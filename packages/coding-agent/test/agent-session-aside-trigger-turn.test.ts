@@ -23,8 +23,9 @@ import { TempDir } from "@oh-my-pi/pi-utils";
  * An extension aside sent with `triggerTurn` that no running turn consumes still gets a turn:
  * in plan mode, while an interrupt that stopped something keeps auto-resume suppressed, and when
  * the user interrupts after it was sent. Only an interrupt that stops the aside's own turn while
- * that turn is being prepared folds it. The run stays open until the promised turn finishes,
- * folds, or is discarded with its transcript.
+ * that turn is being prepared folds it. Outside ACP deferral, the run stays open until the
+ * promised turn finishes, folds, or is discarded with its transcript. An ACP-deferred aside
+ * cannot resume the run: only the client's next prompt can take it.
  */
 describe("AgentSession triggerTurn aside", () => {
 	let tempDir: TempDir;
@@ -612,6 +613,68 @@ describe("AgentSession triggerTurn aside", () => {
 		await settle(session);
 		expect(mock.calls).toHaveLength(2);
 		expect(requestsContaining(mock, "CARD_AFTER_CLIENT_TURN")).toBe(1);
+	});
+
+	it("in an ACP session, ends the run while aside normalization stays held for the next client turn", async () => {
+		const normalizeStarted = Promise.withResolvers<void>();
+		const releaseNormalize = Promise.withResolvers<void>();
+		const normalizeSpy = spyOn(imageLoading, "normalizeModelContextImages").mockImplementation(async images => {
+			if (!images?.length) return images;
+			normalizeStarted.resolve();
+			await releaseNormalize.promise;
+			return images;
+		});
+		let asideSend: Promise<boolean> | undefined;
+		const harness = await createHarness(async () => {
+			if (asideSend) return;
+			asideSend = harness.session.sendCustomMessage(imageCard("CARD_HELD_AFTER_CLIENT_LOOP"), {
+				deliverAs: "aside",
+				triggerTurn: true,
+			});
+			await normalizeStarted.promise;
+		});
+		const { session, mock, runEvents } = harness;
+		// Constant-true bridge models the deferral state the real ACP adapter reports once the
+		// client's prompt has settled or been cancelled, or when no client prompt is open.
+		session.setClientBridge({ capabilities: {}, deferAgentInitiatedTurns: true });
+		let agentStarts = 0;
+		const unsubscribe = session.subscribe(event => {
+			if (event.type === "agent_start") agentStarts++;
+		});
+		try {
+			await session.prompt("CLIENT_PROMPT");
+			await settle(session);
+
+			expect(session.hasAdmittedSubmission).toBe(true);
+			expect(session.isStreaming).toBe(false);
+			expect(session.isRunActive).toBe(false);
+			expect(runEvents).toEqual(["end"]);
+			expect(agentStarts).toBe(1);
+			expect(mock.calls).toHaveLength(1);
+			await session.waitForRunEnd();
+
+			releaseNormalize.resolve();
+			expect(await asideSend).toBe(false);
+			await session.waitForAdmittedSubmissions();
+			await settle(session);
+
+			expect(session.hasAdmittedSubmission).toBe(false);
+			expect(session.isRunActive).toBe(false);
+			expect(runEvents).toEqual(["end"]);
+			expect(agentStarts).toBe(1);
+			expect(mock.calls).toHaveLength(1);
+		} finally {
+			releaseNormalize.resolve();
+			await asideSend?.catch(() => {});
+			normalizeSpy.mockRestore();
+			unsubscribe();
+		}
+
+		await session.prompt("NEXT_CLIENT_PROMPT");
+		await settle(session);
+		expect(mock.calls).toHaveLength(2);
+		expect(requestsContaining(mock, "CARD_HELD_AFTER_CLIENT_LOOP")).toBe(1);
+		expect(runEvents).toEqual(["end", "end"]);
 	});
 
 	it("keeps its run open while image normalization outlasts the loop", async () => {

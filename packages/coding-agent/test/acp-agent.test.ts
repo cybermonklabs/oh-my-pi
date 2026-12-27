@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { setImmediate } from "node:timers/promises";
 import { gzipSync } from "node:zlib";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, AgentBusyError, type AgentTool } from "@oh-my-pi/pi-agent-core";
@@ -44,6 +45,7 @@ import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/p
 import type { AgentSessionEvent, UsageFallbackConfirmation } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentSession, PromptDroppedError } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import {
+	convertToLlm,
 	type CustomMessage,
 	SILENT_ABORT_MARKER,
 	USER_INTERRUPT_LABEL,
@@ -56,6 +58,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
+import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
 import { __saveDirsForTests, postmortem, removeWithRetries, setAgentDir, withTimeout } from "@oh-my-pi/pi-utils";
 import type {
 	AgentSideConnection,
@@ -1944,6 +1947,142 @@ describe("ACP agent", () => {
 				}
 			},
 		);
+	});
+
+	describe("live client-bridge deferral across session/cancel", () => {
+		afterEach(disposeTestSessions);
+
+		it("ends the run on session/cancel while aside image normalization stays held and carries the card to the next client prompt", async () => {
+			const cwd = harnessDir().path();
+			const firstCallStarted = Promise.withResolvers<void>();
+			const releaseFirstCall = Promise.withResolvers<void>();
+			const { session, mock } = createTestSession({
+				mock: {
+					responses: [
+						async () => {
+							firstCallStarted.resolve();
+							await releaseFirstCall.promise;
+							return { content: ["First answer."] };
+						},
+					],
+					handler: { content: ["Second answer."] },
+				},
+				sessionManager: SessionManager.inMemory(cwd),
+				agent: { convertToLlm },
+				settings: { "todo.enabled": false },
+			});
+			const normalizeStarted = Promise.withResolvers<void>();
+			const releaseNormalize = Promise.withResolvers<void>();
+			const normalizeSpy = spyOn(imageLoading, "normalizeModelContextImages").mockImplementation(async images => {
+				if (!images?.length) return images;
+				normalizeStarted.resolve();
+				await releaseNormalize.promise;
+				return images;
+			});
+			const abortController = new AbortController();
+			const connection = {
+				sessionUpdate: async () => {},
+				signal: abortController.signal,
+				closed: Promise.withResolvers<void>().promise,
+			} as unknown as AgentSideConnection;
+			const agent = new AcpAgent(connection, async () => session);
+			const runEvents: Array<"pause" | "end"> = [];
+			let agentStarts = 0;
+			const unsubscribe = session.subscribe(event => {
+				if (event.type === "agent_start") agentStarts++;
+				if (event.type === "agent_pause") runEvents.push("pause");
+				if (event.type === "agent_end") runEvents.push("end");
+			});
+			let asideSend: Promise<boolean> | undefined;
+			let firstPrompt: Promise<unknown> | undefined;
+			try {
+				const { sessionId } = await agent.newSession({ cwd, mcpServers: [] });
+				const promptPromise = agent.prompt({
+					sessionId,
+					prompt: [{ type: "text", text: "CLIENT_PROMPT" }],
+				} as PromptRequest);
+				firstPrompt = promptPromise;
+				let firstPromptSettled = false;
+				void promptPromise.then(
+					() => {
+						firstPromptSettled = true;
+					},
+					() => {
+						firstPromptSettled = true;
+					},
+				);
+				await withTimeout(firstCallStarted.promise, 10_000, "first ACP model call did not start");
+
+				// An open client prompt can own the aside's turn even after its first model loop ends.
+				asideSend = session.sendCustomMessage(
+					{
+						customType: "ext-card",
+						content: [
+							{ type: "text", text: "CARD_HELD_ACROSS_CANCEL" },
+							{ type: "image", data: "iVBORw0KGgo=", mimeType: "image/png" },
+						],
+						display: false,
+						attribution: "agent",
+					},
+					{ deliverAs: "aside", triggerTurn: true },
+				);
+				await withTimeout(normalizeStarted.promise, 10_000, "aside image normalization did not start");
+
+				releaseFirstCall.resolve();
+				await session.waitForStreamEnd();
+				await session.waitForIdle();
+				await setImmediate();
+				expect(session.hasAdmittedSubmission).toBe(true);
+				expect(session.isRunActive).toBe(true);
+				expect(runEvents).toEqual([]);
+				expect(firstPromptSettled).toBe(false);
+
+				// Cancellation removes that ownership; waiting on the aside now cannot produce a turn for this run.
+				await withTimeout(agent.cancel({ sessionId }), 10_000, "session/cancel did not return");
+				expect((await promptPromise).stopReason).toBe("cancelled");
+				await session.waitForIdle();
+				await setImmediate();
+
+				expect(session.hasAdmittedSubmission).toBe(true);
+				expect(session.isStreaming).toBe(false);
+				expect(session.isRunActive).toBe(false);
+				expect(runEvents).toEqual(["end"]);
+				expect(agentStarts).toBe(1);
+				expect(mock.calls).toHaveLength(1);
+				await session.waitForRunEnd();
+
+				releaseNormalize.resolve();
+				expect(await asideSend).toBe(false);
+				await session.waitForAdmittedSubmissions();
+				await session.waitForIdle();
+				await setImmediate();
+
+				expect(session.hasAdmittedSubmission).toBe(false);
+				expect(session.isRunActive).toBe(false);
+				expect(runEvents).toEqual(["end"]);
+				expect(agentStarts).toBe(1);
+				expect(mock.calls).toHaveLength(1);
+
+				const secondResponse = await agent.prompt({
+					sessionId,
+					prompt: [{ type: "text", text: "NEXT_CLIENT_PROMPT" }],
+				} as PromptRequest);
+				expect(secondResponse.stopReason).toBe("end_turn");
+				await session.waitForIdle();
+				expect(mock.calls).toHaveLength(2);
+				expect(JSON.stringify(mock.calls[1]!.context.messages)).toContain("CARD_HELD_ACROSS_CANCEL");
+				expect(runEvents).toEqual(["end", "end"]);
+			} finally {
+				releaseFirstCall.resolve();
+				releaseNormalize.resolve();
+				await asideSend?.catch(() => {});
+				await agent.dispose();
+				await firstPrompt?.catch(() => {});
+				normalizeSpy.mockRestore();
+				unsubscribe();
+				abortController.abort();
+			}
+		});
 	});
 
 	it("replays assistant tool calls and matching results without duplicating the start", async () => {
