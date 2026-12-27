@@ -1,57 +1,49 @@
-/**
- * Biome CLI-based linter client.
- * Uses Biome's CLI with JSON output instead of LSP (which has stale diagnostics issues).
- */
-import * as fs from "node:fs";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { Process, ProcessStatus } from "@oh-my-pi/pi-natives";
-import { logger, postmortem, ptree } from "@oh-my-pi/pi-utils";
-import { hasRootMarkerAncestor } from "../../lsp/config";
-import type { Diagnostic, DiagnosticSeverity, LinterClient, ServerConfig } from "../../lsp/types";
+import { isRecord, logger, ptree } from "@oh-my-pi/pi-utils";
+import type { Diagnostic, DiagnosticSeverity, LinterClient, ServerConfig } from "../types";
+import {
+	BiomeCleanupError,
+	BiomeRunOwner,
+	type BiomeRunState,
+	endRunLeftovers,
+	killGroupOnExit,
+	type LinterCliLimits,
+	linterRunBounds,
+	runBiome,
+	watchTreeMemory,
+} from "./biome-process";
+import { disposeBiomeScans, nextBiomeRequest, scheduleBiomeScan } from "./biome-scheduler";
 
-/**
- * A single diagnostic from Biome's `--reporter=json` output (Biome 2.x).
- * Positions are 1-indexed `{ line, column }` pairs; the path is relative to the CLI's cwd.
- */
-interface BiomeDiagnostic {
-	category: string; // e.g., "lint/correctness/noUnusedVariables"
-	severity: string;
-	message: string;
-	location?: {
-		path?: string;
-		start?: { line: number; column: number };
-		end?: { line: number; column: number };
-	};
+export const BIOME_ROOT_MARKERS = ["biome.json", "biome.jsonc"] as const;
+
+/** The executable, arguments and project directory of the client a lint runs for. */
+export interface BiomeLintClient {
+	readonly command: string;
+	readonly args: string[];
+	readonly cwd: string;
 }
 
-const SEVERITIES: Record<string, DiagnosticSeverity> = { error: 1, warning: 2, info: 3, hint: 4 };
+/**
+ * Runs a lint for `client` on the thread whose scheduler bounds the process's native scans. `budgetMs` is how long
+ * the caller waits for it ({@link LinterClient.lint}).
+ */
+export type BiomeLintRoute = (
+	client: BiomeLintClient,
+	filePath: string,
+	signal: AbortSignal,
+	budgetMs?: number,
+) => Promise<Diagnostic[]>;
+
+let lintRoute: BiomeLintRoute | undefined;
 
 /**
- * Wall-clock bound of one linter run when its caller grants no longer budget ({@link LinterCliLimits.budgetMs}), so
- * that a caller whose signal never fires (`format`) is still bounded. It is the longest budget a caller gives a
- * post-write lint with default settings: the floor of the deferred writethrough fetch (`writethrough.ts`), above its
- * 22 s per-server pipeline (12 s wait + 10 s grace, `diagnostics.ts`). A legitimate lint of one file in a large
- * monorepo took 11 to 16 s on a loaded machine.
+ * Send every lint of this thread's clients through `route`. Each thread loads
+ * its own scheduler, so a subagent worker routes its lints to the main
+ * thread's, which serves the whole process.
  */
-export const LINTER_CLI_TIMEOUT_MS = 25_000;
-
-/**
- * Bound on the resident memory of one linter run's whole process tree (Linux). The largest legitimate run measured,
- * one file in a large monorepo, peaked at 2.5 GiB; Biome runs that ran away reached 39 to 103 GiB.
- */
-export const LINTER_CLI_MAX_RSS_BYTES = 4 * 1024 ** 3;
-
-/** How often the memory cap reads the tree's resident memory; Biome was measured growing up to about 0.4 GiB/s. */
-const RSS_POLL_MS = 250;
-
-/** Bounds of one {@link runLinterCli} run. */
-export interface LinterCliLimits {
-	/** The run's own wall-clock bound in ms; defaults to {@link LINTER_CLI_TIMEOUT_MS}. */
-	timeoutMs?: number;
-	/** How long the caller waits for the run, in ms: the run's wall-clock bound is never shorter. */
-	budgetMs?: number;
-	/** Bound in bytes on the resident memory of the run's process tree (Linux); defaults to {@link LINTER_CLI_MAX_RSS_BYTES}. */
-	maxRssBytes?: number;
+export function setBiomeLintRoute(route: BiomeLintRoute): void {
+	lintRoute = route;
 }
 
 export interface LinterCliResult {
@@ -69,53 +61,6 @@ export interface LinterCliResult {
 export function linterBoundError(linter: string, exceeded: "timeout" | "memory"): Error {
 	const bound = exceeded === "memory" ? "memory cap" : "time limit";
 	return new Error(`${linter} ended at its ${bound}; the file is unverified`);
-}
-
-/** Resident memory of `pid` in bytes, from `/proc/<pid>/status`; 0 when it has ended or cannot be read. */
-function residentBytes(pid: number): number {
-	try {
-		const match = /^VmRSS:\s+(\d+) kB$/m.exec(fs.readFileSync(`/proc/${pid}/status`, "utf8"));
-		return match ? Number(match[1]) * 1024 : 0;
-	} catch {
-		return 0;
-	}
-}
-
-/**
- * Every {@link RSS_POLL_MS}, sum the resident memory of the process tree under `rootPid` and call `onExceeded` once
- * when the sum passes `maxBytes`. A process stays counted from the first poll that sees it until it ends, so a
- * descendant whose parent died (and which the kernel moved out of the tree) still counts. A process whose native
- * handle cannot be read drops out of the watch; the run's timeout still bounds it. Linux only: it reads `/proc`.
- * Returns the function that stops the watch.
- */
-function watchTreeMemory(rootPid: number, maxBytes: number, onExceeded: () => void): () => void {
-	let root: Process | null = null;
-	try {
-		root = Process.fromPid(rootPid);
-	} catch {}
-	if (!root) return () => {};
-	const watched = new Map<number, Process>([[root.pid, root]]);
-	const timer = setInterval(() => {
-		let total = 0;
-		// A Map visits the entries added while it is iterated, so one pass walks the whole tree.
-		for (const [pid, proc] of watched) {
-			try {
-				if (proc.status() !== ProcessStatus.Running) {
-					watched.delete(pid);
-					continue;
-				}
-				for (const child of proc.children()) if (!watched.has(child.pid)) watched.set(child.pid, child);
-			} catch {
-				watched.delete(pid);
-				continue;
-			}
-			total += residentBytes(pid);
-		}
-		if (total <= maxBytes) return;
-		clearInterval(timer);
-		onExceeded();
-	}, RSS_POLL_MS);
-	return () => clearInterval(timer);
 }
 
 /**
@@ -144,8 +89,7 @@ export async function runLinterCli(
 	signal?: AbortSignal,
 	limits: LinterCliLimits = {},
 ): Promise<LinterCliResult> {
-	const { maxRssBytes = LINTER_CLI_MAX_RSS_BYTES } = limits;
-	const timeoutMs = Math.max(limits.timeoutMs ?? LINTER_CLI_TIMEOUT_MS, limits.budgetMs ?? 0);
+	const { timeoutMs, maxRssBytes } = linterRunBounds(limits);
 	const supervised = process.platform === "linux";
 	let child: ptree.ChildProcess;
 	try {
@@ -161,17 +105,7 @@ export async function runLinterCli(
 		return { stdout: "", stderr: String(err), exitCode: -1 };
 	}
 	using running = child;
-	// Synchronous, as a handler of the `exit` event must be.
-	const cancelExitKill = postmortem.register(
-		`linter-cli:${running.pid}`,
-		() => {
-			if (process.platform === "win32") return running.kill();
-			try {
-				process.kill(-running.pid, "SIGKILL");
-			} catch {}
-		},
-		{ exitOnly: true },
-	);
+	const cancelExitKill = killGroupOnExit(running);
 	let overMemory = false;
 	const stopWatch =
 		process.platform === "linux"
@@ -195,20 +129,7 @@ export async function runLinterCli(
 	}
 }
 
-/**
- * End what a POSIX run without a subreaper can leave behind once its CLI exited: a process the CLI started that
- * outlived it (its output sent elsewhere, a daemon), in the run's process group. The group's id is not reused while a
- * member lives, so the signal reaches only that group; once the group is empty, the id reaches another group only if
- * a process took it and made itself a group leader between the leader's reap and this signal.
- */
-function endRunLeftovers(run: ptree.ChildProcess): void {
-	try {
-		process.kill(-run.pid, "SIGKILL");
-	} catch {}
-}
-
-// Surface broken-binary / CLI failures once instead of silently reporting
-// "no diagnostics" forever (and instead of spamming every writethrough).
+// A bound that ends a run is logged once per bound and project directory, not on every writethrough.
 const reportedBiomeFailures = new Set<string>();
 
 function warnBiomeOnce(key: string, message: string, meta: Record<string, unknown>): void {
@@ -217,134 +138,241 @@ function warnBiomeOnce(key: string, message: string, meta: Record<string, unknow
 	logger.warn(message, meta);
 }
 
-/** Biome CLI-based linter client: parses `--reporter=json` output into LSP diagnostics. */
-export class BiomeClient implements LinterClient {
-	#config: ServerConfig;
-	#cwd: string;
-	#limits: LinterCliLimits;
+async function snapshotState(target: string): Promise<string> {
+	return String(Bun.hash(await Bun.file(target).arrayBuffer()));
+}
 
+function parseSeverity(severity: string): DiagnosticSeverity | undefined {
+	switch (severity) {
+		case "fatal":
+		case "error":
+			return 1;
+		case "warning":
+			return 2;
+		case "information":
+		case "info":
+			return 3;
+		case "hint":
+			return 4;
+		default:
+			return undefined;
+	}
+}
+
+function reportError(message: string, stderr = ""): Error {
+	const detail = stderr.trim().replace(/\s+/g, " ").slice(0, 1_000);
+	return new Error(`Biome diagnostics incomplete: ${message}${detail ? ` (${detail})` : ""}`);
+}
+
+function position(value: unknown): { line: number; character: number } | undefined {
+	if (
+		!isRecord(value) ||
+		typeof value.line !== "number" ||
+		typeof value.column !== "number" ||
+		!Number.isInteger(value.line) ||
+		!Number.isInteger(value.column) ||
+		value.line < 1 ||
+		value.column < 1
+	)
+		return undefined;
+	return { line: value.line - 1, character: value.column - 1 };
+}
+
+/** The native CLI preserves configured project/type rules and plugins. */
+export class BiomeClient implements LinterClient {
 	static create(config: ServerConfig, cwd: string): LinterClient {
 		return new BiomeClient(config, cwd);
 	}
 
-	constructor(config: ServerConfig, cwd: string, limits: LinterCliLimits = {}) {
-		this.#config = config;
-		this.#cwd = cwd;
+	readonly #lifetime = new AbortController();
+	/** Caller-facing completions of formats and routed lints, which `dispose` joins. */
+	readonly #pending = new Set<Promise<unknown>>();
+	/** Every native run this client starts, lint and format alike, until its tree's exit is confirmed. */
+	readonly #runs = new BiomeRunOwner();
+	readonly #command: string;
+	readonly #args: string[];
+	readonly #identity: string;
+	readonly #limits: LinterCliLimits;
+
+	constructor(
+		config: Pick<ServerConfig, "command" | "resolvedCommand" | "args"> & Partial<ServerConfig>,
+		private readonly cwd: string,
+		limits: LinterCliLimits = {},
+	) {
+		this.#command = config.resolvedCommand ?? config.command;
+		this.#args = (config.args ?? []).filter(arg => arg !== "lsp-proxy");
+		this.#identity = JSON.stringify([cwd, this.#command, this.#args]);
 		this.#limits = limits;
 	}
 
-	async format(filePath: string, content: string): Promise<string> {
-		// Keep the standalone LinterClient contract: callers supply the content to
-		// format, regardless of what is currently on disk.
+	format(filePath: string, content: string, signal?: AbortSignal): Promise<string> {
+		const combined = signal ? AbortSignal.any([signal, this.#lifetime.signal]) : this.#lifetime.signal;
+		return this.#join(this.#format(filePath, content, combined));
+	}
+
+	#join<T>(pending: Promise<T>): Promise<T> {
+		this.#pending.add(pending);
+		const forget = () => this.#pending.delete(pending);
+		void pending.then(forget, forget);
+		return pending;
+	}
+
+	async #format(filePath: string, content: string, signal: AbortSignal): Promise<string> {
+		signal.throwIfAborted();
 		await Bun.write(filePath, content);
-		const result = await runLinterCli(
-			this.#config.resolvedCommand ?? "biome",
-			["format", "--write", filePath],
-			this.#cwd,
-			undefined,
-			this.#limits,
-		);
-		return result.exitCode === 0 ? await Bun.file(filePath).text() : content;
+		try {
+			const result = await runBiome(
+				["format", "--write", ...this.#args, filePath],
+				this.cwd,
+				this.#command,
+				signal,
+				this.#limits,
+				this.#runs,
+			);
+			return result.ok && !result.exceeded ? await Bun.file(filePath).text() : content;
+		} catch (error) {
+			if (signal.aborted || error instanceof BiomeCleanupError) throw error;
+			return content;
+		}
 	}
 
 	async lint(filePath: string, signal?: AbortSignal, budgetMs?: number): Promise<Diagnostic[]> {
-		if (!(await this.#inBiomeProject(filePath))) {
-			logger.debug("Biome lint skipped: no Biome root marker in the file's directory or above", {
-				cwd: this.#cwd,
-				file: filePath,
-			});
-			return [];
+		const combined = signal ? AbortSignal.any([signal, this.#lifetime.signal]) : this.#lifetime.signal;
+		combined.throwIfAborted();
+		if (lintRoute) {
+			// The route carries the lifetime signal, so disposal cancels the request there.
+			return this.#join(
+				lintRoute({ command: this.#command, args: this.#args, cwd: this.cwd }, filePath, combined, budgetMs),
+			);
 		}
-		const result = await runLinterCli(
-			this.#config.resolvedCommand ?? "biome",
-			["lint", "--reporter=json", filePath],
-			this.#cwd,
-			signal,
-			{ ...this.#limits, budgetMs },
+		// Numbered before the reads below, which can finish after a later request's.
+		const request = nextBiomeRequest();
+		const resolvedCwd = await fs.realpath(this.cwd).catch(() => path.resolve(this.cwd));
+		const target = await fs.realpath(path.resolve(resolvedCwd, filePath));
+		if (!(await fs.stat(target)).isFile()) throw reportError("target is not a regular file");
+		const state = await snapshotState(target);
+		combined.throwIfAborted();
+		const bounds = linterRunBounds({ ...this.#limits, budgetMs });
+		return scheduleBiomeScan(
+			this,
+			request,
+			target,
+			state,
+			// Requests share a native attempt only at equal bounds, so no caller inherits another's shorter limit.
+			JSON.stringify([this.#identity, bounds.timeoutMs, bounds.maxRssBytes]),
+			async scanSignal => {
+				if ((await snapshotState(target)) !== state) {
+					throw reportError("cancelled: target was superseded before analysis");
+				}
+				// `--no-errors-on-unmatched` keeps a target that configuration leaves unprocessed from failing.
+				// `--verbose` makes Biome report why it did not process a target, so the report can be classified.
+				const result = await runBiome(
+					["lint", "--reporter=json", "--no-errors-on-unmatched", "--verbose", ...this.#args, target],
+					this.cwd,
+					this.#command,
+					scanSignal,
+					bounds,
+					this.#runs,
+				);
+				if (result.exceeded) {
+					const error = linterBoundError("Biome lint", result.exceeded);
+					warnBiomeOnce(`${result.exceeded}:${this.cwd}`, error.message, { cwd: this.cwd, file: target });
+					throw error;
+				}
+				if (result.exitCode !== 0 && result.exitCode !== 1) {
+					throw reportError(`command exited with code ${result.exitCode}`, result.stderr);
+				}
+				const diagnostics = this.#parseJsonOutput(result.stdout, target, resolvedCwd, result.stderr);
+				if (result.exitCode === 1 && diagnostics.length === 0) {
+					throw reportError("command failed without target lint findings", result.stderr);
+				}
+				if ((await snapshotState(target)) !== state) {
+					throw reportError("cancelled: target changed during analysis");
+				}
+				return diagnostics;
+			},
+			combined,
 		);
-		if (result.exceeded) {
-			const error = linterBoundError("Biome lint", result.exceeded);
-			warnBiomeOnce(`${result.exceeded}:${this.#cwd}`, error.message, { cwd: this.#cwd, file: filePath });
-			throw error;
+	}
+
+	#parseJsonOutput(output: string, target: string, resolvedCwd: string, stderr: string): Diagnostic[] {
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(output);
+		} catch {
+			throw reportError(output.trim() ? "malformed JSON report" : "no JSON report", stderr);
 		}
-		// Biome exits non-zero when diagnostics are found, so only an empty
-		// stdout signals an actual run failure (missing binary, CLI error).
-		if (result.exitCode !== 0 && result.stdout.trim().length === 0) {
-			warnBiomeOnce(`run:${this.#cwd}`, "Biome lint failed; reporting no diagnostics", {
-				cwd: this.#cwd,
-				stderr: result.stderr.slice(0, 500),
+		if (!isRecord(parsed) || !Array.isArray(parsed.diagnostics))
+			throw reportError("missing diagnostics array", stderr);
+		const diagnostics: Diagnostic[] = [];
+		const summary = parsed.summary;
+		const unprocessed = isRecord(summary) && summary.changed === 0 && summary.unchanged === 0;
+		let protectedNotes = 0;
+		for (const entry of parsed.diagnostics) {
+			if (!isRecord(entry) || typeof entry.message !== "string" || typeof entry.severity !== "string") {
+				throw reportError("unusable diagnostic in JSON report", stderr);
+			}
+			const location = entry.location;
+			if (!isRecord(location) || typeof location.path !== "string" || !location.path) {
+				throw reportError(`diagnostic without a target location: ${entry.message}`, stderr);
+			}
+			if (path.resolve(resolvedCwd, location.path) !== target) continue;
+			if (entry.category === "files/missingHandler") {
+				throw reportError(`unsupported file type: ${entry.message}`, stderr);
+			}
+			if (
+				entry.category === "project" &&
+				parseSeverity(entry.severity) === 3 &&
+				unprocessed &&
+				isRecord(location.start) &&
+				location.start.line === 0 &&
+				location.start.column === 0 &&
+				isRecord(location.end) &&
+				location.end.line === 0 &&
+				location.end.column === 0
+			) {
+				// Biome's protected-file note has no span and leaves the target unprocessed: alone, an empty report.
+				protectedNotes++;
+				continue;
+			}
+			const start = position(location.start);
+			const end = location.end === undefined ? start : position(location.end);
+			if (!start || !end || end.line < start.line || (end.line === start.line && end.character < start.character)) {
+				throw reportError("unusable diagnostic location in JSON report", stderr);
+			}
+			const severity = parseSeverity(entry.severity);
+			if (severity === undefined) {
+				throw reportError(`unrecognized diagnostic severity: ${entry.severity}`, stderr);
+			}
+			diagnostics.push({
+				range: { start, end },
+				severity,
+				message: entry.message,
+				source: "biome",
+				code: typeof entry.category === "string" ? entry.category : undefined,
 			});
-			return [];
 		}
-		return this.#parseJsonOutput(result.stdout, filePath);
+		if (parsed.diagnostics.length > protectedNotes && diagnostics.length === 0) {
+			throw reportError("report has no diagnostics attributable to the requested target", stderr);
+		}
+		return diagnostics;
 	}
 
 	/**
-	 * Whether a directory from `filePath`'s real path up to the filesystem root holds one of this server's root
-	 * markers (`biome.json`, `biome.jsonc` by default), so that some Biome project claims the file. The session's cwd
-	 * is no bound: a session started below a project's root still lints the project's files outside its directory. A
-	 * path that cannot be resolved (missing, a dangling link) belongs to no project; a server configured without root
-	 * markers lints every file, as `filterOrphanProjectDiagnostics` (`diagnostics.ts`) treats one.
+	 * Cancel this client's work, then wait for its caller-facing completions and for its native trees' confirmed
+	 * exit, returning at most 4.5 s after the call ({@link BiomeRunOwner.close}). Runs still unconfirmed stay owned,
+	 * and {@link nativeRuns} lists them.
 	 */
-	async #inBiomeProject(filePath: string): Promise<boolean> {
-		const markers = this.#config.rootMarkers;
-		if (markers.length === 0) return true;
-		try {
-			return hasRootMarkerAncestor(await fs.promises.realpath(path.resolve(this.#cwd, filePath)), markers);
-		} catch {
-			return false;
-		}
+	dispose(): Promise<void> {
+		return this.#runs.close(() => {
+			const scans = disposeBiomeScans(this);
+			this.#lifetime.abort(new Error("Biome client disposed"));
+			return Promise.all([scans, Promise.allSettled(this.#pending)]);
+		});
 	}
 
-	#parseJsonOutput(jsonOutput: string, targetFile: string): Diagnostic[] {
-		let parsed: { diagnostics?: BiomeDiagnostic[] };
-		try {
-			parsed = JSON.parse(jsonOutput);
-		} catch {
-			warnBiomeOnce(`parse:${this.#cwd}`, "Failed to parse Biome JSON output; reporting no diagnostics", {
-				cwd: this.#cwd,
-				file: targetFile,
-			});
-			return [];
-		}
-
-		const emitted = parsed.diagnostics ?? [];
-		const target = path.resolve(targetFile);
-		const diagnostics: Diagnostic[] = [];
-		// Biome's JSON reporter is experimental and may reshape its output in
-		// patch releases. Track whether any diagnostic carried a usable location
-		// so a schema drift surfaces as a warning instead of a silent empty list.
-		let sawUsableLocation = false;
-		for (const diag of emitted) {
-			const location = diag.location;
-			if (!location?.path) continue;
-			sawUsableLocation = true;
-			if (path.resolve(this.#cwd, location.path) !== target) continue;
-
-			// Biome positions are 1-indexed; LSP ranges are 0-indexed.
-			const start = location.start;
-			const end = location.end ?? start;
-			const startLine = start?.line ?? 1;
-			const startColumn = start?.column ?? 1;
-			diagnostics.push({
-				range: {
-					start: { line: startLine - 1, character: startColumn - 1 },
-					end: { line: (end?.line ?? startLine) - 1, character: (end?.column ?? startColumn) - 1 },
-				},
-				severity: Object.hasOwn(SEVERITIES, diag.severity) ? SEVERITIES[diag.severity] : 2,
-				message: diag.message,
-				source: "biome",
-				code: diag.category,
-			});
-		}
-
-		if (emitted.length > 0 && !sawUsableLocation) {
-			warnBiomeOnce(
-				`schema:${this.#cwd}`,
-				"Biome diagnostics had no recognizable location; reporter schema may have changed",
-				{ cwd: this.#cwd, file: targetFile, count: emitted.length },
-			);
-		}
-		return diagnostics;
+	/** Native runs whose trees' exit is not confirmed, with where each stands. */
+	nativeRuns(): { pid: number; state: BiomeRunState }[] {
+		return this.#runs.runs.map(run => ({ pid: run.pid, state: run.state }));
 	}
 }
