@@ -91,7 +91,7 @@ export interface MessageReceipt {
 	 * handler must not await it. Rejects with a `MessageWithdrawnError` when the message is taken back out of its queue
 	 * (Esc/abort, `/new`, switch, tree move, sibling recovery, disposal), and with another error when the startup that
 	 * holds it fails, when the session discards it, or when its row lands in a sibling journal: that row is written by
-	 * then.
+	 * then. A rejection is no proof that the row is missing: look for the row, and confirm it, before sending again.
 	 */
 	readonly durable: Promise<DurableEntry>;
 }

@@ -2936,7 +2936,7 @@ describe(`AgentSession confirmed request durability barrier (${PLAIN_CONTROL ? "
 		it("a quit: the receipt says what the journal holds, and no request carries an undurable card", async () => {
 			const preparation = heldPreparation();
 			const harness = await startHarness({ extension: preparation.extension });
-			const { session, manager, recorder, send } = harness;
+			const { session, manager, recorder, model, send } = harness;
 			const cardText = "row18-quit-card";
 			await seed(harness, "row18-quit-seed");
 			const file = manager.getSessionFile();
@@ -2947,9 +2947,69 @@ describe(`AgentSession confirmed request durability barrier (${PLAIN_CONTROL ? "
 			const disposed = session.dispose();
 			preparation.open();
 			await receipt.durable.catch(() => {});
+			// The turn that was being prepared starts after the quit, and the quit waits for the model's answer to it.
+			model.releaseAll();
 			await disposed;
 			await expectOneEnd(receipt, [file], cardText, "either");
 			assertNoUndurableExposure(recorder, cardText);
+		});
+
+		it("a quit that ends before the preparation does: the receipt rejects with it, and the card goes nowhere", async () => {
+			const preparation = heldPreparation();
+			const harness = await startHarness({ extension: preparation.extension });
+			const { session, manager, recorder, model, send } = harness;
+			const cardText = "row18-quit-first-card";
+			await seed(harness, "row18-quit-first-seed");
+			const file = manager.getSessionFile();
+			preparation.arm();
+			const receipt = send(makeCard(cardText), { binding: manager.getJournalBinding(), triggerTurn: true });
+			await preparation.entered;
+
+			await session.dispose();
+			expect(Bun.peek.status(receipt.durable)).toBe("rejected");
+			model.releaseAll();
+			preparation.open();
+			await session.waitForIdle();
+			await expect(receipt.durable).rejects.toBeInstanceOf(MessageWithdrawnError);
+			await expectOneEnd(receipt, [file], cardText, "rejected");
+			for (const request of recorder.requests) expect(request.serialized).not.toContain(cardText);
+		});
+
+		it("a quit while the store does not confirm the row: the receipt rejects with it, not at the store's deadline", async () => {
+			const preparation = heldPreparation();
+			const entered = Promise.withResolvers<void>();
+			const shutdown = Promise.withResolvers<void>();
+			cleanup.defer(() => shutdown.resolve());
+			const harness = await startHarness({
+				extension: pi => {
+					void preparation.extension(pi);
+					pi.on("session_shutdown", async () => {
+						entered.resolve();
+						await shutdown.promise;
+					});
+				},
+			});
+			const { session, manager, storage, recorder, send } = harness;
+			const cardText = "row18-quit-stalled-card";
+			await seed(harness, "row18-quit-stalled-seed");
+			const file = manager.getSessionFile();
+			preparation.arm();
+			const hold = storage.holdAt("sync", cardText);
+			const receipt = send(makeCard(cardText), { binding: manager.getJournalBinding(), triggerTurn: true });
+			await preparation.entered;
+
+			// The row is written after the quit began and before it stops the turn.
+			const disposed = session.dispose();
+			await entered.promise;
+			preparation.open();
+			await hold.entered;
+			shutdown.resolve();
+			await disposed;
+			expect(Bun.peek.status(receipt.durable)).toBe("rejected");
+			// Its row is there: a sender that took the card for withdrawn would send it twice.
+			await expect(receipt.durable).rejects.not.toBeInstanceOf(MessageWithdrawnError);
+			expect(storedCopies([file], cardText)).toBe(1);
+			for (const request of recorder.requests) expect(request.serialized).not.toContain(cardText);
 		});
 	});
 

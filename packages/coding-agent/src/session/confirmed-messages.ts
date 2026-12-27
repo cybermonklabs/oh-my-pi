@@ -16,6 +16,8 @@ const OUTAGE_NOTICE_MS = 5_000;
 /** The first pause after a confirmation that failed, and the longest: each retry can write the whole journal again. */
 const RETRY_MS = 250;
 const MAX_RETRY_MS = 5_000;
+/** Why a receipt rejects when the session ends before the store has confirmed the row. */
+const UNCONFIRMED_AT_END = "The session was disposed before the confirmed message became durable";
 
 /** A confirmed message was taken back before anything recorded it, and it never showed. That is no failure. */
 export class MessageWithdrawnError extends Error {
@@ -170,7 +172,7 @@ export class ConfirmedMessages {
 			unsubscribe();
 			this.withdraw("The session was disposed before the confirmed message was recorded");
 			// The gate stays shut: a turn that still unwinds must not send these words.
-			const ended = new Error("The session was disposed before the confirmed message became durable");
+			const ended = new Error(UNCONFIRMED_AT_END);
 			for (const card of this.#open) if (card.state !== "accepted") card.durable.reject(ended);
 		};
 		disposed.addEventListener("abort", onDispose, { once: true });
@@ -418,11 +420,17 @@ export class ConfirmedMessages {
 	}
 
 	/**
-	 * The session has ended its runs, and writes no more rows. A turn that was still being prepared can start after
-	 * that, so {@link wait} stays with the agent and refuses its request while a card is open.
+	 * The session has ended its runs, and writes no more rows: a receipt that is still open would wait for a preparation
+	 * or a store that goes on without it. A turn that was still being prepared can start after that, so {@link wait}
+	 * stays with the agent and refuses its request while a card is open.
 	 */
 	end(): void {
 		this.#ended = true;
+		const ended = new Error(UNCONFIRMED_AT_END);
+		// A card written after the quit began still has the reason of its withdrawal, which is no longer true.
+		for (const { state, reason, durable } of this.#open) {
+			durable.reject(state === "accepted" && reason ? reason : ended);
+		}
 	}
 
 	/**

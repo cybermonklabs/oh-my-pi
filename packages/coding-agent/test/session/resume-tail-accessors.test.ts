@@ -42,6 +42,7 @@ const METADATA: Record<string, true> = {
 	getForkBaseline: true,
 	getRecapJournalPath: true,
 	getSessionStorageDirs: true,
+	getJournalBinding: true,
 };
 
 // A reader may answer asynchronously (`readReducerWindow`, `readFullRetentionMessages`); the census compares what it
@@ -139,6 +140,13 @@ describe("partial session entry-accessor census", () => {
 		using dir = TempDir.createSync("@omp-resume-accessors-");
 		const undo = deterministic();
 		const fixture = await generateEveryKindSession(dir.path());
+		// A journal that was bound before: asked for the binding of any other, a manager gives its header an id of its own,
+		// and every open here would answer with another one.
+		const stored = await Bun.file(fixture.file).text();
+		await Bun.write(
+			fixture.file,
+			stored.replace('"type":"session",', '"type":"session","journalId":"bound-before",'),
+		);
 		const bytes = await Bun.file(fixture.file).bytes();
 		undo();
 		const fenced: Record<string, Read> = {
@@ -153,6 +161,7 @@ describe("partial session entry-accessor census", () => {
 			buildSessionContext: manager => manager.buildSessionContext({ transcript: true }),
 			captureState: manager => manager.captureState().entries,
 			getTreePosition: manager => manager.getTreePosition(),
+			getEntryReference: manager => manager.getEntryReference(manager.getJournalBinding(), fixture.olderRequest),
 		};
 		const methods = Object.getOwnPropertyNames(SessionManager.prototype).filter(name => {
 			const descriptor = Object.getOwnPropertyDescriptor(SessionManager.prototype, name);
