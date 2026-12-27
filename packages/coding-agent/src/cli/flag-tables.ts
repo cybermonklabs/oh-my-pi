@@ -443,6 +443,14 @@ export function flagConsumesValue(flag: string, next: string | undefined): boole
  * stale continue/fork/import selector would re-run its one-shot session
  * choice. `--goal` and `--session-id` belong here too: each is refused
  * beside any resume/fork selector, and the relaunch reopens the session itself.
+ *
+ * `--allow-unleased-resume` is one of these: it is the launching person's
+ * consent to resume ONE session on a store that takes no ownership lease, not
+ * a configuration of the process. The relaunch chooses its own session — a
+ * `/new` since the launch makes it a different one — so carrying the flag
+ * would open a journal nobody consented to. A relaunch that reopens the very
+ * session the consent was given for re-supplies it from that session's own
+ * record of the consent ({@link SessionManager.resumedWithUnleasedConsent}).
  */
 const ONE_SHOT_LAUNCH_FLAGS: Readonly<Record<string, true>> = {
 	"--resume": true,
@@ -456,6 +464,7 @@ const ONE_SHOT_LAUNCH_FLAGS: Readonly<Record<string, true>> = {
 	"--from-codex": true,
 	"--goal": true,
 	"--session-id": true,
+	"--allow-unleased-resume": true,
 };
 
 /**

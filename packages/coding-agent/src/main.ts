@@ -144,6 +144,7 @@ import {
 	SessionLeaseUnavailableError,
 	SessionStoreUnleasedError,
 	setDefaultSessionStorage,
+	type UnleasedResumeConsent,
 	unleasedClaimError,
 } from "./session/session-storage";
 import { resolveSessionStorage, SessionStorageConfigError } from "./session/session-storage-config";
@@ -1018,7 +1019,7 @@ async function moveMissingCwdSessionIfNeeded(
 	cwd: string,
 	sessionDir: string | undefined,
 	askToMoveSession: SessionPrompt,
-	allowUnleasedResume = false,
+	allowUnleasedResume: UnleasedResumeConsent = false,
 ): Promise<MissingCwdMoveResult> {
 	const sourceCwd = session.cwd;
 	if (!sourceCwd || fsSync.existsSync(sourceCwd)) {
@@ -1051,7 +1052,7 @@ async function openRelocatedSession(
 	session: SessionInfo,
 	cwd: string,
 	sessionDir: string | undefined,
-	allowUnleasedResume = false,
+	allowUnleasedResume: UnleasedResumeConsent = false,
 ): Promise<SessionManager> {
 	try {
 		return await SessionManager.openRelocated(session.path, session.cwd, cwd, sessionDir, {
@@ -1343,7 +1344,7 @@ async function openResumeTarget(
 	onSessionContinuation: ((continuation: SessionContinuation) => void) | undefined,
 	resumeInCwd = false,
 	deferTransferChecks = false,
-	allowUnleasedResume = false,
+	allowUnleasedResume: UnleasedResumeConsent = false,
 ): Promise<SessionManager | undefined> {
 	const { session, continuation } = target;
 	if (continuation) onSessionContinuation?.(continuation);
@@ -1402,7 +1403,7 @@ async function openOrCreateSessionById(
 	askToMoveSession: SessionPrompt,
 	onSessionContinuation: ((continuation: SessionContinuation) => void) | undefined,
 	deferTransferChecks = false,
-	allowUnleasedResume = false,
+	allowUnleasedResume: UnleasedResumeConsent = false,
 ): Promise<SessionManager | undefined> {
 	// The session `--resume <id>` opens for a whole id: exactly that session, in the same scopes and
 	// storage, with no continuation followed; else a file named for the id that no longer holds it,
@@ -1530,7 +1531,7 @@ export async function createSessionManager(
 			askToMoveSession,
 			options.onSessionContinuation,
 			options.deferTransferChecks,
-			parsed.allowUnleasedResume === true,
+			parsed.allowUnleasedResume ?? false,
 		);
 	}
 	if (parsed.fork) {
@@ -1626,7 +1627,7 @@ export async function createSessionManager(
 			options.onSessionContinuation,
 			parsed.resumeInCwd,
 			options.deferTransferChecks,
-			parsed.allowUnleasedResume === true,
+			parsed.allowUnleasedResume ?? false,
 		);
 	}
 	if (parsed.continue) {

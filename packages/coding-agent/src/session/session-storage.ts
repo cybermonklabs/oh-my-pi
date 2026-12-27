@@ -374,6 +374,23 @@ export function sessionStoreTakesNoLease(storage: SessionStorageReads): boolean 
 }
 
 /**
+ * A caller's explicit opt-in to resume on a store that takes no ownership lease: `true` consents to whatever
+ * session the call opens, and a session id consents to that session alone.
+ *
+ * A relaunch of this process (`/restart`, a terminal `/fork`) carries the id rather than a bare `true`. It
+ * names the session to reopen by its path, and by the time the new process opens it the path can name another
+ * session — a store that keeps keys as given holds `x/./y` and `x/y` apart, and a replacement can land at the
+ * key between the teardown and the reopen. A bare opt-in says consent was given without saying for what, and
+ * then authorises whatever the path names; one that carries the id refuses anything else.
+ */
+export type UnleasedResumeConsent = boolean | string;
+
+/** Whether `consent` covers the session `sessionId`: a bare opt-in covers any, an id covers only itself. */
+export function unleasedConsentCovers(consent: UnleasedResumeConsent | undefined, sessionId: string): boolean {
+	return consent === true || consent === sessionId;
+}
+
+/**
  * The two kinds of refused write. An outage (a full disk, a store that is down, busy or read-only for
  * now) ends when the store comes back, so a session waits for a write to land on the same store. A
  * permission refusal (a directory or database the process may not write, a read-only mount) ends only
