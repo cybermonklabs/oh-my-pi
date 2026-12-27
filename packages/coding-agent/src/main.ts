@@ -99,7 +99,7 @@ import type { MCPManager } from "./mcp";
 import { cfgMcpAllowedServers } from "./mcp/settings";
 import type { InteractiveMode } from "./modes/interactive-mode";
 import { offerForeignConfigMigration, pendingForeignConfigMigration } from "./modes/foreign-config-migration";
-import { formatSessionContinuationNotice } from "./modes/persistence-failure";
+import { formatResumedInLaunchDirectoryNotice, formatSessionContinuationNotice } from "./modes/persistence-failure";
 import { claimRpcInput } from "./modes/rpc/rpc-input";
 import type { NoticeEvent } from "./modes/rpc/wire/rpc-wire.generated";
 import { CURRENT_SETUP_VERSION } from "./config/setup-version";
@@ -135,8 +135,10 @@ import type * as ForeignSessionImport from "./session/foreign-session-import";
 import type { ForeignSessionInfo, ForeignSessionSource, ForeignSessionStore } from "./session/foreign-session-store";
 import { WHOLE_SESSION_ID_RE } from "./session/session-id-format";
 import {
+	findNewestSessionContinuation,
 	findSessionContinuation,
 	findUnlistedSessionContinuation,
+	newestContinuation,
 	type PickerListing,
 	readFamilyTree,
 	readSessionInfo,
@@ -1125,6 +1127,7 @@ async function openSessionIdTarget(
 	sessionDir: string | undefined,
 	askToMoveSession: SessionPrompt,
 	onSessionContinuation: ((continuation: SessionContinuation) => void) | undefined,
+	onNotice: ((message: string) => void) | undefined,
 	deferTransferChecks = false,
 ): Promise<SessionManager | undefined> {
 	const release = await SessionManager.claimStoredSession(target.session.path, target.session.id, {
@@ -1134,7 +1137,7 @@ async function openSessionIdTarget(
 	if (!release) throw sessionOpenElsewhereError(sessionArg);
 	try {
 		if (target.continuation) onSessionContinuation?.(target.continuation);
-		const opened = await openResumeTarget(sessionArg, target.session, cwd, sessionDir, askToMoveSession);
+		const opened = await openResumeTarget(sessionArg, target, cwd, sessionDir, askToMoveSession, onNotice);
 		if (!opened) return undefined;
 		const manager = await forkIfMovedAwayUnlessExclusive(opened, sessionDir, deferTransferChecks);
 		// Take the manager's own claim before releasing the pre-open claim.
@@ -1150,19 +1153,31 @@ async function openSessionIdTarget(
 
 /**
  * Opens a resume target, first moving it into `cwd` when its recorded directory is gone.
+ * A newer copy stored elsewhere (see `newestSessionCopy`) whose recorded directory does not exist here is not moved,
+ * and nothing is asked, when the copy a resume opened before copies elsewhere counted (`continuation.insteadOf`) opens
+ * here without a question: it records no directory or one this machine has, or it is filed under `cwd`. The newer copy
+ * then opens where it is stored with `cwd` as its directory, as `--resume-in-cwd` does, and `onNotice` says so. When
+ * that earlier copy's directory is missing too, the move is asked as before.
  * Returns `undefined` when the user declines the move.
  */
 async function openResumeTarget(
 	sessionArg: string,
-	session: SessionInfo,
+	target: ResumeTarget,
 	cwd: string,
 	sessionDir: string | undefined,
 	askToMoveSession: SessionPrompt,
+	onNotice?: (message: string) => void,
 ): Promise<SessionManager | undefined> {
+	const { session, continuation } = target;
 	const sourceCwd = session.cwd;
 	if (!sourceCwd || fsSync.existsSync(sourceCwd)) return SessionManager.open(session.path, sessionDir);
 	// Filed under this folder (or a removed worktree of it): the session belongs here, no question to ask.
 	if (!(await SessionManager.isStrandedIn(session, cwd, sessionDir))) {
+		const before = continuation?.insteadOf;
+		if (before && (await opensWithoutQuestion(before, cwd, sessionDir))) {
+			onNotice?.(formatResumedInLaunchDirectoryNotice(session.path, sourceCwd, cwd));
+			return SessionManager.open(session.path, sessionDir, undefined, { initialCwd: cwd });
+		}
 		const answer = await askToMoveSession(session);
 		if (answer === "keep") return SessionManager.open(session.path, sessionDir);
 		if (answer === "unavailable") {
@@ -1173,6 +1188,19 @@ async function openResumeTarget(
 		if (answer === "declined") return undefined;
 	}
 	return openRelocatedSession(session, cwd, sessionDir);
+}
+
+/**
+ * Whether `session` would open in `cwd` without a question: it records no directory or one this machine has, or it is
+ * filed under `cwd` ({@link SessionManager.isStrandedIn}).
+ */
+async function opensWithoutQuestion(
+	session: Pick<SessionInfo, "path" | "cwd">,
+	cwd: string,
+	sessionDir: string | undefined,
+): Promise<boolean> {
+	if (!session.cwd || fsSync.existsSync(session.cwd)) return true;
+	return await SessionManager.isStrandedIn(session, cwd, sessionDir);
 }
 
 /** {@link SessionManager.openRelocated} into `cwd`, reporting a live-writer refusal as a CLI error. */
@@ -1414,7 +1442,8 @@ function validateSessionPersistenceArgs(parsed: Pick<Args, "continue" | "noSessi
  * Resolves CLI session flags into an existing, forked, in-memory, new (named by `--session-id`), or cancelled
  * session manager.
  * `"preliminary"` flag ownership is the startup parse, before extensions may claim a built-in-named flag;
- * `onSessionContinuation` hears when the chosen session's conversation went on in a newer file.
+ * `onSessionContinuation` hears when the chosen session's conversation went on in a newer file; `onStartupNotice` hears
+ * when a newer copy stored elsewhere opens in `cwd` because its own directory does not exist here.
  */
 export async function createSessionManager(
 	parsed: Args,
@@ -1424,6 +1453,7 @@ export async function createSessionManager(
 	options: {
 		nativeFlagOwnership?: "preliminary" | "resolved";
 		onSessionContinuation?: (continuation: SessionContinuation) => void;
+		onStartupNotice?: (message: string) => void;
 		/** Saved-id lookup performed before startup read the normalized session flags. */
 		normalizedSessionIdTarget?: ResumeTarget | undefined;
 		/**
@@ -1474,6 +1504,9 @@ export async function createSessionManager(
 			return held !== undefined;
 		});
 		if (creation.status === "created") return creation.manager;
+		if (creation.status === "stored-elsewhere") {
+			throw new SessionResolutionError(`Session id ${id} is already in use.`, SESSION_ID_HINT);
+		}
 		if (creation.status === "owned-elsewhere") {
 			if (!defaultSessionStorage().acquireSessionClaim) {
 				throw new SessionResolutionError(`Session id ${id} is already in use.`, SESSION_ID_HINT);
@@ -1522,6 +1555,7 @@ export async function createSessionManager(
 				sessionDir,
 				askToMoveSession,
 				options.onSessionContinuation,
+				options.onStartupNotice,
 				options.deferTransferChecks,
 			);
 		}
@@ -1529,8 +1563,10 @@ export async function createSessionManager(
 		// exactly that session: no continuation an older build recorded is followed.
 		const followContinuation = !isSessionExclusive();
 		if (isSessionPathArg(sessionArg)) {
-			// The conversation may have gone on in a sibling file while another process held this one.
-			const continuation = followContinuation ? await findSessionContinuation(sessionArg) : undefined;
+			// The conversation may have gone on in a sibling file while another process held this one. The path names
+			// one copy and opens it; when its conversation went on elsewhere, the newest copy of that continuation opens.
+			const local = followContinuation ? await findSessionContinuation(sessionArg) : undefined;
+			const continuation = local ? await newestContinuation(local) : undefined;
 			if (continuation) options.onSessionContinuation?.(continuation);
 			let manager: SessionManager;
 			try {
@@ -1563,7 +1599,14 @@ export async function createSessionManager(
 				),
 			);
 		}
-		const manager = await openResumeTarget(sessionArg, target.session, cwd, sessionDir, askToMoveSession);
+		const manager = await openResumeTarget(
+			sessionArg,
+			{ session: target.session, continuation },
+			cwd,
+			sessionDir,
+			askToMoveSession,
+			options.onStartupNotice,
+		);
 		if (!manager) return undefined;
 		return await claimOpenedSession(
 			await forkIfMovedAwayUnlessExclusive(manager, sessionDir, options.deferTransferChecks),
@@ -2387,8 +2430,10 @@ export async function runRootCommand(
 			parsedArgs.restore ||
 			isForeignSessionImport(parsedArgs),
 		);
-		// A resumed session whose conversation went on in another file resumes that file; say so.
+		// A resumed session whose conversation went on in another file resumes that file, and a copy whose directory is
+		// not on this machine resumes in the launch directory; say so.
 		const resumedContinuations: SessionContinuation[] = [];
+		const resumedNotices: string[] = [];
 		const importForeignSession = async (source: ForeignSessionSource): Promise<SessionManager> => {
 			if (isProtocolMode) throw new SessionResolutionError(`--from-${source} is not supported in ${mode} mode`);
 			const {
@@ -2458,6 +2503,7 @@ export async function runRootCommand(
 							normalizedSessionIdTarget,
 							sessionIdNormalized: true,
 							onSessionContinuation: continuation => resumedContinuations.push(continuation),
+							onStartupNotice: message => resumedNotices.push(message),
 							deferTransferChecks: mode !== "acp",
 						},
 					),
@@ -2541,7 +2587,8 @@ export async function runRootCommand(
 			if (!picked) return exitWithNotice(parsedArgs, "No session selected");
 			// A preliminary row (indexed title, no content read) lacks the recorded cwd the stranded check needs.
 			const selected = (await readSessionInfo(picked.path)) ?? picked;
-			const continuation = await findSessionContinuation(selected.path);
+			// The pick names a conversation: open the newest stored copy of it.
+			const continuation = await findNewestSessionContinuation(selected.path);
 			if (continuation) resumedContinuations.push(continuation);
 			const chosen = continuation?.session ?? selected;
 			// Reuse the auto-resumed manager when picked again; otherwise claim the pick before closing the old one.
@@ -2582,6 +2629,7 @@ export async function runRootCommand(
 		for (const continuation of resumedContinuations) {
 			startupNotice(formatSessionContinuationNotice(continuation), { plainNewline: true });
 		}
+		for (const message of resumedNotices) startupNotice(message, { plainNewline: true });
 		const resuming = Boolean(parsedArgs.continue || parsedArgs.resume || parsedArgs.fork || foreignSource);
 		const warnPendingTools = async (): Promise<void> => {
 			const manager = sessionManager;

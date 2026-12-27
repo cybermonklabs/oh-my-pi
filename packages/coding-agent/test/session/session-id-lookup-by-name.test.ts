@@ -355,13 +355,14 @@ for (const kind of ["file", "memory", "sql"] as const) {
 			expect([found?.from, found?.session.path, found?.session.id]).toEqual([named, continuation, continuedId]);
 		});
 
-		it("prefers the file named for the id over a newer current.jsonl holding the same id", async () => {
+		it("opens a current.jsonl holding the same id whose last turn is newer than the file named for the id", async () => {
 			const fx = await seed(kind);
 			const session = fx.sessions[1];
-			await storeCurrent(fx, fx.localDir, session.id);
+			const current = await storeCurrent(fx, fx.localDir, session.id);
 			const match = await resolveResumableSession(session.id, fx.cwd, fx.localDir, fx.counted.storage);
-			expect(match?.session.path).toBe(session.file);
-			expect([...new Set(fx.counted.reads)]).toEqual([session.file]);
+			// The lookup finds the named file first; the resolver weighs the id's other copy and opens the newer one.
+			expect(match?.session.path).toBe(current);
+			expect([...new Set(fx.counted.reads)].sort()).toEqual([session.file, current].sort());
 		});
 
 		it("reads another id's named file for a whole id only when the id table names it, while short prefixes match its header", async () => {
@@ -549,7 +550,7 @@ for (const kind of ["memory", "sql"] as const) {
 				const fx = await seed(kind);
 				const elsewhere = path.join(getSessionsDir(), PROJECTS[1]);
 				// An older copy of the session, in another project, under the id's name.
-				await storeSession(fx.counted.storage, elsewhere, NEW_ID, NEW_ID, 55, fx.cwd);
+				const older = await storeSession(fx.counted.storage, elsewhere, NEW_ID, NEW_ID, 55, fx.cwd);
 				const current = await storeCurrent(fx, fx.localDir, NEW_ID);
 				const manager = await createSessionManager(parseArgs([flag, NEW_ID]), fx.cwd, Settings.isolated());
 				try {
@@ -558,7 +559,8 @@ for (const kind of ["memory", "sql"] as const) {
 					await manager?.close();
 				}
 				expect(fx.counted.reads, "the start was read").toContain(current);
-				expect(otherReads(fx.counted, current)).toEqual([]);
+				// The older copy is read too: the resolver weighs its last turn against current.jsonl's.
+				expect(otherReads(fx.counted, current, older)).toEqual([]);
 			});
 
 			it(`${flag} starts on another project's file named for the id, reading only it and current.jsonl, when current.jsonl holds another session`, async () => {

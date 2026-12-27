@@ -274,7 +274,8 @@ describe("keyed reads of the session listings", () => {
 				}).toEqual({
 					dirLoads: 1,
 					wholeLoads: 0,
-					idReads: 0,
+					// One id-table read, for the selected session's copies elsewhere (`newestSessionCopy`).
+					idReads: 1,
 					headReads: 0,
 					sessionReads: 3,
 					sessionPaths: [27, 28, 29].map(n => sessionPath(DIR, n, sessionId(n))).sort(),

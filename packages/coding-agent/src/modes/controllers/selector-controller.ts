@@ -73,7 +73,7 @@ import { jobResults } from "../../session/transcript/tool-execution";
 import type { TurnAct, TurnMessage } from "../../session/transcript/transcript-actions";
 import type { ModelFallbackOf, SessionEntry, SessionTreeNode } from "../../session/session-entries";
 import {
-	findSessionContinuation,
+	findNewestSessionContinuation,
 	listSessionsReadOnly,
 	readFamilyTree,
 	readSessionInfo,
@@ -2404,10 +2404,11 @@ export class SelectorController {
 				return false;
 			}
 		}
-		// The conversation may have gone on in a sibling file while another process held this one.
+		// The conversation may have gone on in a sibling file while another process held this one, or in a newer
+		// stored copy elsewhere: a pick names the conversation, so the newest copy of it opens.
 		const continuation =
 			options?.continuation ??
-			(options?.followContinuation ? await findSessionContinuation(sessionPath) : undefined);
+			(options?.followContinuation ? await findNewestSessionContinuation(sessionPath) : undefined);
 		const target = await this.#relocateStranded(continuation?.session.path ?? sessionPath);
 		await this.ctx.prepareSessionSwitch();
 		// AgentSession owns the transaction. It restores the complete source state
