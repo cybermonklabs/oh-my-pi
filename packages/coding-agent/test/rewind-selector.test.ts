@@ -5,7 +5,8 @@
  * never selectable, and componentless tool results fold into the turn that
  * rendered their call so rewinding a turn keeps its tool output. On Tern's
  * page, every transcript replica the selector replays for display is
- * disposed: the tail's as soon as `a` replaces it, the rest when it closes.
+ * disposed: the tail's as soon as `a` replaces it, the rest when it closes,
+ * and the closed page keeps none of the blocks it displayed alive.
  */
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
@@ -17,6 +18,7 @@ import type { BashExecutionMessage } from "@oh-my-pi/pi-coding-agent/session/tra
 import type { TranscriptReplica } from "../src/modes/interactive/transcript-replica";
 import { RewindSelector } from "../src/ui/overlays/pickers/rewind-selector";
 import type { TranscriptBlock } from "../src/ui/shell";
+import { liveAfterGc } from "./helpers/gc";
 import { type LayerTerminal, mountLayer } from "./helpers/layer-terminal";
 import { nativeShell } from "./helpers/native-shell";
 import { interactiveFixture } from "./helpers/ucodingagen25";
@@ -417,5 +419,55 @@ describe("RewindSelector on Tern's page", () => {
 		expect(disposals()).toEqual([1, 1, 1]);
 		expect(listed()).toEqual([0, 0, 0]);
 		expect(live()).toEqual([0, 0, 0]);
+	});
+
+	it("releases the displayed blocks after Tern's rewind page closes", async () => {
+		const manager = fixture.session.sessionManager;
+		const prompt = (content: string) => manager.appendMessage({ role: "user", content, timestamp: 1 });
+		// Longer than the tail the page replays at open, so `a` lays out the whole branch, beside the sibling
+		// branch of its latest turn.
+		for (let index = 0; index < 640; index++) prompt(`prompt ${index}`);
+		const fork = prompt("fork");
+		prompt("left behind");
+		manager.branch(fork);
+		prompt("latest");
+
+		const mode = fixture.mode;
+		// Weak references only: nothing the test holds may keep a replica or a block alive.
+		const replicas: WeakRef<TranscriptReplica>[] = [];
+		const create = mode.createTranscriptReplica.bind(mode);
+		const replay = vi.spyOn(mode, "createTranscriptReplica").mockImplementation((entries, clipped) => {
+			const replica = create(entries, clipped);
+			replicas.push(new WeakRef(replica));
+			return replica;
+		});
+
+		await using ui = await nativeShell(mode.shell);
+		await mode.showUserMessageSelector();
+		expect(ui.surface("screen")!.main.at(-1)!.p.role).toBe("omp.rewind.strip");
+		ui.type("a");
+		expect(replicas).toHaveLength(3);
+		expect(replicas[2]!.deref()?.turns.length).toBe(642);
+		// The page lays out every block of the replicas it lists; the tail's lists none after `a`.
+		const displayed = replicas.flatMap(
+			ref =>
+				ref
+					.deref()
+					?.blocks()
+					.map(block => new WeakRef(block)) ?? [],
+		);
+		expect(displayed.length).toBeGreaterThan(600);
+
+		ui.type(ESCAPE);
+		expect(ui.surface("screen")).toBeUndefined();
+		// The spy's recorded calls and return values would otherwise keep every replica, and its turns' blocks, alive.
+		replay.mockClear();
+		replay.mockRestore();
+		replicas.length = 0;
+		// JSC scans the stack conservatively, so a stale pointer can keep any one block alive through every
+		// collection. A page that kept its blocks keeps all of them, so count the survivors.
+		expect(await liveAfterGc(displayed)).toBeLessThanOrEqual(Math.ceil(displayed.length / 100));
+		// Read after the collection, so the session's shell stayed reachable through it.
+		expect(mode.shell.overlays.open()).toBe(false);
 	});
 });

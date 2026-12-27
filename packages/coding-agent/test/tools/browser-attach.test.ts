@@ -1330,6 +1330,7 @@ describe("probeCdpStatus", () => {
 
 // A connected tab must take the viewport regardless of its committed start page.
 // All three starts work offline: blank, Chromium's own page, and a loopback page.
+// Unlike chrome://newtab, chrome://version/ avoids search-provider routing.
 describe.skipIf(!CHROMIUM_AVAILABLE)("a connected browser's tab takes the viewport an open asks for", () => {
 	let server: Bun.Server<undefined> | undefined;
 	beforeAll(() => {
@@ -1374,7 +1375,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("a connected browser's tab takes the viewpo
 			}
 
 			// Size the adopted tab only after its first navigation commits. While
-			// that navigation is pending, Chromium applies no size at all.
+			// that navigation is pending, Chromium applies no size at all, which is not what these rows test.
 			const app = { cdp_url: chromium.cdpUrl, target: start };
 			const href = { action: "run", name, code: "return await tab.evaluate(() => location.href);" };
 			let committed = false;

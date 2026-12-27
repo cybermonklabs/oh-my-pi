@@ -103,6 +103,12 @@ function transcriptStamp(sessionFile: string, storage: SessionStorage): string |
 	return stat && `${stat.size}:${stat.mtimeMs}`;
 }
 
+/**
+ * Read size, mtime and any filesystem birth time from the transcript's own
+ * storage. ENOENT means a listed transcript vanished; coded non-ENOENT faults
+ * must fail the scan, not look absent, so a foreground roster latch is
+ * dropped and a later call retries.
+ */
 function transcriptStat(sessionFile: string, storage: SessionStorage): SessionStorageStat | undefined {
 	try {
 		return storage.statSync(sessionFile);
@@ -340,10 +346,10 @@ async function readPersistedAgentHistory(
 			);
 		});
 	} catch (error) {
-		// Malformed and truncated records are skipped in-band; a vanished file
-		// (ENOENT) degrades to empty history. Any other filesystem fault is
-		// transient and surfaces to the caller instead of masquerading as a
-		// transcript with no history.
+		// Malformed and truncated records are skipped in-band by the stream
+		// visitor. ENOENT can leave incomplete history; coded non-ENOENT storage
+		// faults and reads raced past their retries surface instead of looking
+		// like a transcript with no history.
 		if (isReadFailure(error)) throw error;
 		return {};
 	}
@@ -459,6 +465,10 @@ async function readPersistedAgentMetadata(
 	nestedPatchPaths: readonly string[] = [],
 	storage: SessionStorage,
 ): Promise<PersistedAgentMetadata> {
+	// Read before the transcript so a coded non-ENOENT stat fault fails the
+	// scan instead of being mistaken for incomplete metadata. A listed
+	// transcript can vanish before this read; ENOENT is a tolerated race that
+	// can leave an incomplete record.
 	const stat = transcriptStat(sessionFile, storage);
 	const artifactBase = sessionFile.slice(0, -".jsonl".length);
 	const outputPath = `${artifactBase}.md`;
@@ -552,13 +562,17 @@ async function readPersistedAgentMetadata(
 			}
 		}
 	} catch (error) {
-		// Malformed records are skipped in-band. Storage faults and rewrites through every retry
-		// surface so the scan fails and a later call scans again.
+		// Malformed and truncated records are skipped in-band by the stream
+		// visitor. ENOENT races can leave incomplete metadata; coded non-ENOENT
+		// storage faults and rewrites through every retry must fail the scan
+		// rather than settle an incomplete roster.
 		if (isReadFailure(error)) throw error;
 	}
 	const [hasOutput, hasPatch] = await artifactFiles;
 	return {
 		activity,
+		// A key-indexed store records no birth time, so creation time must come
+		// from the transcript's header or session_init timestamp instead.
 		createdAt: createdAt ?? stat?.birthtimeMs,
 		lastActivity: stat?.mtimeMs,
 		incomplete: !hasSessionInit && !hasConversation,
@@ -862,6 +876,11 @@ async function registerPersistedSubagentsFromDir(
 	directorySnapshot?: TranscriptDirectorySnapshot,
 ): Promise<void> {
 	if (!shouldContinue()) return;
+	// Transcripts belong to the owning storage, not necessarily the local
+	// directory: with `session.storage: sql` they are rows, while local
+	// artifacts are sidecars. Name order makes the restored roster deterministic.
+	// Listing faults must fail the scan rather than settle an incomplete roster;
+	// a failed foreground scan drops its latch so a later call retries.
 	// A key-indexed store lists only a directory it loaded: one the launch's directory load did not cover (a session
 	// of another project's directory) is loaded here, once.
 	await storage.load?.({ dirs: [dir] });
@@ -871,6 +890,9 @@ async function registerPersistedSubagentsFromDir(
 		.map(file => path.basename(file))
 		.filter(name => !name.includes(".bak"))
 		.sort();
+	// Nested-repo patch sidecars stay local regardless of transcript storage.
+	// Missing local directories are normal for row-backed transcripts; other
+	// listing faults must fail the scan rather than hide sidecars.
 	// Listed only once this scan registers a transcript from here: an awaited
 	// listing is an event-loop turn, and a rescan of a tree whose refs are
 	// registered needs none.

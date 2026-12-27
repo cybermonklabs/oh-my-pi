@@ -1570,6 +1570,9 @@ pub enum TrapKey {
 /// here, so a new key goes last: inserting one before another makes older
 /// stores read that one's records as the new key. Keep an existing layout's
 /// order when adding or renaming keys.
+///
+/// `testkit::suites::control::a_released_stores_keys_keep_their_places`
+/// checks this order against a released store image.
 #[derive(
 	Clone,
 	Copy,

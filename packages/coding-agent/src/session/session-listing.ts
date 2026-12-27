@@ -1648,6 +1648,8 @@ export async function listAllSessionsForPicker(
 	} catch {
 		return settledListing([]);
 	}
+	// Stored rows have no real path to dedupe; keep filesystem alias checks
+	// confined to the on-disk listing.
 	return pickerListing(files, storage, pinnedIds, onDisk);
 }
 

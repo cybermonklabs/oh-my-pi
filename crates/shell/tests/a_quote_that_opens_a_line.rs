@@ -11,6 +11,10 @@ enum Mode {
 	Script,
 }
 
+/// Goldens use `SH` for the shell-name prefix so they do not depend on the
+/// runner's executable path: under `-c`, the shell's name (`$0`) is the path
+/// obash was started by ([`obash_support::obash_path`]); the script prefix
+/// is `s.sh`.
 fn run(script: &str, mode: Mode) -> (String, Option<i32>) {
 	let dir = tempfile::tempdir().expect("a row directory");
 	let script = format!("exec 2>&1; {script}");

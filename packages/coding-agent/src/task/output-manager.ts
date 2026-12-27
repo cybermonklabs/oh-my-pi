@@ -50,6 +50,8 @@ export class AgentOutputManager {
 	 * @param options.parentPrefix The id of the agent whose children this manager names.
 	 * @param options.getSessionFile That agent's session file. Its children's transcripts are
 	 *   written in the file's path without `.jsonl`, so a nested manager scans that folder.
+	 * @param options.storage Storage the session's child transcripts are written
+	 *   to (the owning session's); omitted, the default session storage at scan time.
 	 */
 	constructor(
 		getArtifactsDir: () => string | null,
@@ -94,6 +96,11 @@ export class AgentOutputManager {
 		return this.#getArtifactsDir();
 	}
 
+	/**
+	 * Scan local result markdowns and stored child transcripts to avoid reusing a
+	 * name after resume: the task executor writes `<id>.jsonl` through the owning
+	 * session's storage, so under `session.storage: sql` these are rows, not files.
+	 */
 	async #seedFromPriorOutput(): Promise<void> {
 		const dir = this.#scanDir();
 		if (!dir) return;

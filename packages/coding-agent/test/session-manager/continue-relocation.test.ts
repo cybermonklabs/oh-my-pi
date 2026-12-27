@@ -298,8 +298,10 @@ describe("SessionManager.continueRecent relocation", () => {
 		const index = lines.findIndex(line => line.includes('"type":"session"'));
 		const { type, id, timestamp, parentSession, continuationOf, ...carried } = JSON.parse(lines[index] ?? "{}");
 		expect(id).not.toBe(oldId);
+		expect(parentSession).toBe(oldId);
 		expect(continuationOf).toBeUndefined();
 		// Stands in for an older build's header, whose `continuationOf` the picker and `--continue` still follow.
+		// Put the legacy marker inside the 4 KB the listing reads, before the carried-over fields.
 		lines[index] = JSON.stringify({ type, id, timestamp, parentSession, continuationOf: oldId, ...carried });
 		fs.writeFileSync(sibling, lines.join("\n"));
 		await leaveA(oldFile, "move");

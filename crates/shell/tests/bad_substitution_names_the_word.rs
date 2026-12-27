@@ -9,8 +9,9 @@
 //! Goldens: bash 5.3.20, measured in a cluster Job (bash 5.2.21 agrees but
 //! for `export v=…`, where it names `environment`). Each row runs as `-c`
 //! and as a script file, in a directory of its own: in the expected stderr
-//! `PFX` is the messages' prefix (the shell's name under `-c`, `D/s.sh`
-//! from the script); a row gives its status under `-c` and from a script.
+//! `PFX` is the messages' prefix (the shell's name under `-c`, which is the
+//! path obash was started by, `D/s.sh` from the script); a row gives its
+//! status under `-c` and from a script.
 #![cfg(unix)]
 
 mod obash_support;

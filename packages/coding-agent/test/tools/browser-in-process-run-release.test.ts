@@ -66,6 +66,7 @@ await report("after-late", runInProcessTab(tab("after-late"), { code: "return 6;
 `;
 
 // A run started by a host function called from guest code must not wait on the run that awaits it.
+// The nested run's own 2 s budget bounds the test.
 const nestedProbe = `
 import { CmuxTab } from "@oh-my-pi/pi-coding-agent/tools/browser/cmux/cmux-tab";
 import { runInProcessTab } from "@oh-my-pi/pi-coding-agent/tools/browser/in-process-run";
