@@ -79,6 +79,18 @@ async function untilOwnDaemon(done: () => boolean): Promise<void> {
 	}
 }
 
+/** Backoff measurements start at the failed write, not at its request's reply. */
+async function failureHandled(warned: { failed: number }): Promise<void> {
+	await waitFor(
+		async () => {
+			await expectOwnDaemon();
+			return warned.failed > 0;
+		},
+		"daemon's failed-write warning",
+		5_000,
+	);
+}
+
 async function stateOf(client: DaemonClient): Promise<string | undefined> {
 	await expectOwnDaemon();
 	const { units } = await client.request({ op: "list" });
@@ -191,6 +203,7 @@ it("backs off a write that keeps failing, warns once, and writes once the disk t
 		io.writable = false;
 		const stopped = await client.request({ op: "stop", unit: NAME, timeoutMs: 300 });
 		expect(stopped.unit.state).toBe("stopping");
+		await failureHandled(warned);
 		expect(warned).toEqual({ failed: 1, again: 0 });
 
 		// No requests for 3 s: real retry timers must back off, not write at every poll.
@@ -219,6 +232,7 @@ it("times the backoff on the monotonic clock: a backward step of the wall clock 
 		expect(await stateOf(client)).toBe("running");
 		io.writable = false;
 		const stopped = await client.request({ op: "stop", unit: NAME, timeoutMs: 300 });
+		await failureHandled(warned);
 		expect(warned.failed).toBe(1);
 		expect({ memory: stopped.unit.state, disk: diskState() }).toEqual({ memory: "stopping", disk: "running" });
 		const realNow = Date.now.bind(Date);
@@ -251,6 +265,7 @@ for (const detached of [false, true]) {
 					timedOut: false,
 					settled: true,
 				});
+				await failureHandled(warned);
 				expect(warned.failed).toBe(1);
 				expect(diskState()).toBe("running");
 				io.writable = true;
@@ -288,6 +303,7 @@ for (const kind of ["exit", "ready", "logs"] as const) {
 			try {
 				io.writable = false;
 				await client.request({ op: "mode", unit: NAME, mode: "persist" });
+				await failureHandled(warned);
 				expect(warned.failed).toBe(1);
 				const beforeWait = io.writes;
 				waiting =
