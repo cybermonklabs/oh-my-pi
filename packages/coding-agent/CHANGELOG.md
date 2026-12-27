@@ -288,6 +288,7 @@ The fork's earlier release notes are archived in [packages/coding-agent/CHANGELO
 - `/usage`, `/session` and a fork's recorded baseline now count a resumed session's earlier background subagents on their first read, including when a pre-copy hook moves the source journal.
 - Queued next-turn input survives when branch preparation fails before the conversation is replaced.
 - A subagent scan stopped by disposal or a session switch no longer publishes transcripts from the session it left.
+- `/clear` and `/new` refuse run starters while resetting the conversation. Prompts are reported as dropped, and `!` or `$` commands wait for cancellable admission. Records received after the reset point are saved before display, successor live command output survives display replacement once, and outgoing output stays out. Reset display stays cleared with full-history display enabled; a later reload still recovers history. A failed `/new` clears outgoing queued inputs at the reset point and retires plan approval when the session header changes. Closing the session during the reset still saves the records it accepted.
 - Shared Chromium now stops shortly after its last browser consumer releases it, including failed attaches and cancelled opens, without closing browsers still held by another client.
 - An open tab keeps shared Chromium running after the connection omp used to open it drops, even when another tab is opened and closed afterward.
 - Importing memory-recall helpers no longer fails during session-module initialization.

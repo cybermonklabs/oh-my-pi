@@ -1047,33 +1047,34 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 	}
 
-	/**
-	 * Draw a fleet row at the end of the main transcript now (when it is shown) and save it in the
-	 * session there, a display-only message: it emits no message events (this draws it) and, never
-	 * in context, needs no turn boundary, so a row landing mid-run is saved where it showed.
-	 */
+	/** Fleet rows are display-only records; save them before drawing, including across a reset boundary. */
 	#recordFleetRow(row: FleetRow): void {
 		const timestamp = Date.now();
-		if (this.focusedAgentId === undefined) {
-			this.#presenter.presentMessage({
-				role: "custom",
-				customType: row.customType,
-				content: row.content,
-				display: true,
-				details: row.details,
-				excludeFromContext: true,
-				timestamp,
-			});
-		}
-		this.session.sessionManager.appendCustomMessageEntry(
-			row.customType,
-			row.content,
-			true,
-			row.details,
-			"agent",
-			timestamp,
-			true,
-		);
+		const session = this.session;
+		session.recordIdle({
+			save: () =>
+				session.sessionManager.appendCustomMessageEntry(
+					row.customType,
+					row.content,
+					true,
+					row.details,
+					"agent",
+					timestamp,
+					true,
+				),
+			paint: () => {
+				if (this.focusedAgentId !== undefined) return;
+				this.presentMessage({
+					role: "custom",
+					customType: row.customType,
+					content: row.content,
+					display: true,
+					details: row.details,
+					excludeFromContext: true,
+					timestamp,
+				});
+			},
+		});
 	}
 
 	/**
@@ -4009,17 +4010,22 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	rebuildChatFromMessages(): void {
-		// The rebuild reads the session's branch: of a session read from its newest compaction on, it runs once the
-		// entries before the cut are read, or it meets the session's fence.
+		// Older entries must be loaded before the replay reads the branch.
 		const manager = this.viewSession.sessionManager;
 		if (manager.isHistoryLoaded?.() === false) {
-			void this.#afterSessionHistory(manager, () => this.rebuildChatFromMessages());
+			void this.#afterSessionHistory(manager, () => {
+				if (this.viewSession.sessionManager === manager) this.rebuildChatFromMessages();
+			});
 			return;
 		}
+		this.#rebuildChatFromMessages();
+	}
+
+	#rebuildChatFromMessages(resetLive?: Set<TranscriptBlock>): void {
 		// Mid-stream rebuilds replay committed messages only: the in-flight reply and its pending tool calls keep
 		// their live blocks in place, the replay lands above them (#3656).
 		const transcript = this.shell.transcript;
-		const live = new Set<TranscriptBlock>();
+		const live = resetLive ?? new Set<TranscriptBlock>();
 		const livePendingTools = new Map<string, PendingTool>();
 		if (this.viewSession?.isStreaming) {
 			if (this.streaming) live.add(this.streaming.block);
@@ -4030,7 +4036,13 @@ export class InteractiveMode implements InteractiveModeContext {
 				live.add(tool.block);
 			}
 		}
-		const { context, from } = this.#uiHelpers.buildTranscriptContext();
+		const { context, from } =
+			resetLive === undefined
+				? this.#uiHelpers.buildTranscriptContext()
+				: {
+						context: this.viewSession.buildTranscriptSessionContext({ collapseCompactedHistory: true }),
+						from: undefined,
+					};
 		const preservedLiveToolCallIds = new Set<string>();
 		// A call whose result already landed in the replay is drawn by the replay (#6516), except a running
 		// background job's (later frames still fill its block, unless it follows the viewport only) and a read
@@ -7008,16 +7020,22 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#sessionInfoOverlayHandle?.close();
 	}
 
-	resetTranscript(): void {
-		this.transcriptBlocks = new BlockIndex();
-		this.#frame.welcomeBlock = undefined;
-		this.#headerBlocks = [];
-		this.shell.transcript.clear();
-		this.#frame.showWelcome();
-		this.#syncHeaderExtras();
-		this.#commandController.clearCommandReport();
-		// A replay still building would draw the old session into this transcript, or restore its maps over it.
+	replaceResetDisplay(): void {
+		// Both the off-screen blocks and their maps belong to the superseded replay.
 		this.#uiHelpers.supersedeReplays();
+		this.shell.transcript.abort();
+		const manager = this.viewSession.sessionManager;
+		if (manager.isHistoryLoaded?.() === false) {
+			void this.#afterSessionHistory(manager, () => {
+				if (this.viewSession.sessionManager === manager) this.replaceResetDisplay();
+			});
+			return;
+		}
+		this.#presenter.withResetExecRuns(live => {
+			this.clearTransientSessionUi();
+			this.#rebuildChatFromMessages(live);
+		});
+		this.#commandController.clearCommandReport();
 	}
 
 	showStatus(message: string, options?: ShowStatusOptions): void {

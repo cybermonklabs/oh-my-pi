@@ -1877,17 +1877,18 @@ export class TurnRecovery {
 		return (await recorded).switchedCredential;
 	}
 
-	/** Prompts after transient overlap with a prior agent run. `onClaimed` fires synchronously
-	 *  right after a successful `agent.prompt` claim (before the run is awaited), letting the
-	 *  caller mark the exact moment its own run went live. `beforeClaim` fires synchronously right
-	 *  before each claim attempt, so the first run to start after its last call is the caller's own. */
+	/**
+	 * A refused pass must not claim the agent or arm ownership of an unrelated run.
+	 * `beforeClaim` identifies the next claim attempt; `onClaimed` confirms ownership before that run settles.
+	 */
 	promptAgentWithIdleRetry(
 		messages: AgentMessage[],
-		options?: { toolChoice?: ToolChoice },
-		onClaimed?: () => void,
-		beforeClaim?: () => void,
-	): Promise<void> {
-		return this.#promptAgentWithIdleRetry(messages, options, onClaimed, beforeClaim);
+		options: { toolChoice?: ToolChoice } | undefined,
+		onClaimed: () => void,
+		beforeClaim: (() => void) | undefined,
+		isClaimRefused: () => boolean,
+	): Promise<boolean> {
+		return this.#promptAgentWithIdleRetry(messages, options, onClaimed, beforeClaim, isClaimRefused);
 	}
 
 	/**
@@ -5615,12 +5616,14 @@ export class TurnRecovery {
 
 	async #promptAgentWithIdleRetry(
 		messages: AgentMessage[],
-		options?: { toolChoice?: ToolChoice },
-		onClaimed?: () => void,
-		beforeClaim?: () => void,
-	): Promise<void> {
+		options: { toolChoice?: ToolChoice } | undefined,
+		onClaimed: () => void,
+		beforeClaim: (() => void) | undefined,
+		isClaimRefused: () => boolean,
+	): Promise<boolean> {
 		const deadline = Date.now() + 30_000;
 		for (;;) {
+			if (isClaimRefused()) return false;
 			// A claim whose synchronous prefix throws (busy agent, missing
 			// model) returns an already-rejected promise. Probe for that
 			// before firing `onClaimed`: a busy-retry parked behind an
@@ -5638,9 +5641,9 @@ export class TurnRecovery {
 				// job is queued ahead of this await's continuation, so
 				// `claimFailed` is settled by the time we resume.
 				await Promise.resolve();
-				if (!claimFailed) onClaimed?.();
+				if (!claimFailed) onClaimed();
 				await claim;
-				return;
+				return true;
 			} catch (err) {
 				if (!(err instanceof AgentBusyError)) {
 					throw err;
