@@ -134,8 +134,9 @@ function markTo(mark: SendMark | undefined, instance: string | undefined): boole
 }
 
 /**
- * Per `from` → `to`, the latest mark to each session instance of `to` (keyed by its `toInstance`, `""` for a send
- * by name): a later send to another conversation of `to` never hides the latest one to this conversation.
+ * Per `from` → `to`, the latest mark for each session instance the table is about, keyed by that instance (`""` when
+ * the send recorded none): the recipient's `toInstance` in an answer table, the asker's `fromInstance` in the
+ * question table. A later send for another conversation of the name never hides the latest one for this one.
  */
 type InstanceMarkTable = Map<string, Map<string, Map<string, SendMark>>>;
 
@@ -148,7 +149,21 @@ function latestMarkTo(
 ): SendMark | undefined {
 	let latest: SendMark | undefined;
 	for (const mark of table.get(from)?.get(to)?.values() ?? []) {
-		if (markTo(mark, instance) && (latest?.seq ?? 0) < mark.seq) latest = mark;
+		if (markTo(mark, instance) && (latest === undefined || latest.seq < mark.seq)) latest = mark;
+	}
+	return latest;
+}
+
+/**
+ * The latest of a name pair's questions (one per asking instance) that a caller of session instance `instance`
+ * owns: one it asked, or one that recorded no asker (a send by name). Without `instance`, the latest of all, the
+ * question a table keyed by the name alone kept.
+ */
+function latestQuestionOf(byAsker: Map<string, SendMark>, instance: string | undefined): SendMark | undefined {
+	let latest: SendMark | undefined;
+	for (const mark of byAsker.values()) {
+		const owned = instance === undefined || mark.fromInstance === undefined || mark.fromInstance === instance;
+		if (owned && (latest === undefined || latest.seq < mark.seq)) latest = mark;
 	}
 	return latest;
 }
@@ -196,6 +211,11 @@ interface QueuedRecipient {
 
 interface QueuedSend {
 	from: string;
+	/**
+	 * The session instance that held `from`'s name when the send was reserved: the asker a send that names none is
+	 * filled with, never the holder when it enters the bus later. Undefined when no record held the name.
+	 */
+	fromInstance: string | undefined;
 	at: number;
 	broadcast: boolean;
 	targets: Map<string, QueuedRecipient>;
@@ -333,8 +353,11 @@ export class IrcBus implements IrcBusApi {
 	readonly #waiters = new Map<string, IrcWaiter[]>();
 	/** The latest successful non-progress send per `from` → each session instance of `to`; see {@link sentSince}. */
 	readonly #lastSent: InstanceMarkTable = new Map();
-	/** The latest direct (non-broadcast, non-progress) send per `from` → `to`; see {@link unansweredSends}. */
-	readonly #lastDirect = new Map<string, Map<string, SendMark>>();
+	/**
+	 * The latest direct (non-broadcast, non-progress) send per `from` → `to`, for each asking session instance of
+	 * `from`; see {@link unansweredSends}.
+	 */
+	readonly #lastDirect: InstanceMarkTable = new Map();
 	/** The latest progress message per `from` → each session instance of `to`: a promise that a reply will follow. */
 	readonly #lastProgress: InstanceMarkTable = new Map();
 	/** The latest job-carried reply per agent → each session instance of its owner; see {@link IrcBus.recordReply}. */
@@ -393,7 +416,12 @@ export class IrcBus implements IrcBusApi {
 			const resolved = this.#registry.get(msg.to)?.id ?? msg.to;
 			if (resolved !== msg.to && resolved === msg.from) return ownTranscriptRefusal(msg.to, resolved);
 			const toInstance = msg.toInstance ?? refInstanceId(addressed);
-			const fromInstance = msg.fromInstance ?? refInstanceId(this.#registry.get(msg.from));
+			// The asker a send that names none is filled from evidence that predates it: for a reserved send, the
+			// instance that held the sender's name at the reservation; for a send that enters the bus as it starts,
+			// the holder now. Never the holder at a later bus entry, which a conversation that took the name meanwhile
+			// would be: the reservation's unknown asker stays unknown, and counts for every caller by name.
+			const fromInstance =
+				msg.fromInstance ?? (queued ? queued.fromInstance : refInstanceId(this.#registry.get(msg.from)));
 			const message: IrcMessage = {
 				...msg,
 				to: resolved,
@@ -430,7 +458,7 @@ export class IrcBus implements IrcBusApi {
 			} else {
 				this.#recordSent(this.#lastSent, message.from, receipt.to, { ...mark, run }, hold);
 				if (!recipientForgotten && !message.broadcast && !message.wakeRelay) {
-					this.#record(this.#lastDirect, message.from, receipt.to, mark);
+					this.#recordByInstance(this.#lastDirect, message.from, receipt.to, mark.fromInstance, mark);
 				}
 			}
 			return receipt;
@@ -446,7 +474,7 @@ export class IrcBus implements IrcBusApi {
 		mark: SendMark,
 		hold: SentMarkHold | undefined,
 	): void {
-		this.#recordToInstance(table, from, to, mark);
+		this.#recordByInstance(table, from, to, mark.toInstance, mark);
 		// A later run can overwrite the latest mark while the wake is still settling.
 		if (!hold || mark.seq <= hold.afterSequence || !mark.run) return;
 		let marks = hold.marks.get(to);
@@ -460,18 +488,14 @@ export class IrcBus implements IrcBusApi {
 		if ((marks.get(key)?.seq ?? 0) < mark.seq) marks.set(key, mark);
 	}
 
-	#record(table: Map<string, Map<string, SendMark>>, from: string, to: string, mark: SendMark): void {
-		let sent = table.get(from);
-		if (!sent) {
-			sent = new Map();
-			table.set(from, sent);
-		}
-		// Deliveries can settle out of order; keep the latest send.
-		if ((sent.get(to)?.seq ?? 0) < mark.seq) sent.set(to, mark);
-	}
-
-	/** {@link #record} into an answer table: the latest mark to each session instance of `to`. */
-	#recordToInstance(table: InstanceMarkTable, from: string, to: string, mark: SendMark): void {
+	/** Keep `mark` as the latest send from `from` to `to` for session instance `instance` ({@link InstanceMarkTable}). */
+	#recordByInstance(
+		table: InstanceMarkTable,
+		from: string,
+		to: string,
+		instance: string | undefined,
+		mark: SendMark,
+	): void {
 		let sent = table.get(from);
 		if (!sent) {
 			sent = new Map();
@@ -482,8 +506,8 @@ export class IrcBus implements IrcBusApi {
 			byInstance = new Map();
 			sent.set(to, byInstance);
 		}
-		const key = mark.toInstance ?? "";
-		// Deliveries can settle out of order; keep the latest send to this instance.
+		const key = instance ?? "";
+		// Deliveries can settle out of order; keep the latest send for this instance.
 		if ((byInstance.get(key)?.seq ?? 0) < mark.seq) byInstance.set(key, mark);
 	}
 
@@ -492,7 +516,7 @@ export class IrcBus implements IrcBusApi {
 	 * the owner instance the job's result was for (`AsyncJob.ownerInstanceId`).
 	 */
 	recordReply(from: string, to: string, toInstance?: string): void {
-		this.#recordToInstance(this.#lastJobReply, from, to, {
+		this.#recordByInstance(this.#lastJobReply, from, to, toInstance, {
 			ts: Date.now(),
 			seq: ++this.#sendSeq,
 			...(toInstance !== undefined ? { toInstance } : {}),
@@ -617,7 +641,9 @@ export class IrcBus implements IrcBusApi {
 			});
 		}
 		const seq = ++this.#sendSeq;
-		this.#queuedSends.set(seq, { from, at: Date.now(), broadcast, wakeRelay, targets: legs });
+		// The asker a send of this reservation that names none is filled with ({@link QueuedSend.fromInstance}).
+		const fromInstance = refInstanceId(this.#registry.get(from));
+		this.#queuedSends.set(seq, { from, fromInstance, at: Date.now(), broadcast, wakeRelay, targets: legs });
 		const finish = () => {
 			this.#queuedSends.delete(seq);
 			for (const [target, leg] of legs) {
@@ -733,21 +759,22 @@ export class IrcBus implements IrcBusApi {
 	 * to an earlier question never settles a later one sent within the same
 	 * millisecond.
 	 *
-	 * With `fromInstance`, the asking session instance: a question another
-	 * conversation of `from`'s name asked is left out, since its answer goes to
-	 * that conversation. A replacement's run can start in the same millisecond
-	 * as its predecessor's question, so `sinceTs` cannot tell the two apart. A
-	 * question that recorded no instance counts for every caller, as before.
+	 * With `fromInstance`, the asking session instance: each name pair answers
+	 * with the latest question that instance asked (or that recorded no asker),
+	 * not with one another conversation of `from`'s name asked, whose answer goes
+	 * to that conversation. The questions are kept per asking instance, so one
+	 * another conversation asks later never hides this caller's. A replacement's
+	 * run can start in the same millisecond as its predecessor's question, so
+	 * `sinceTs` cannot tell the two apart. Without `fromInstance`, the latest
+	 * question of the pair, as before.
 	 */
 	unansweredSends(from: string, sinceTs: number, fromInstance?: string): UnansweredSend[] {
 		const sends = this.#lastDirect.get(from);
 		if (!sends) return [];
 		const unanswered: UnansweredSend[] = [];
-		for (const [to, sent] of sends) {
-			if (sent.ts < sinceTs) continue;
-			if (fromInstance !== undefined && sent.fromInstance !== undefined && sent.fromInstance !== fromInstance) {
-				continue;
-			}
+		for (const [to, byAsker] of sends) {
+			const sent = latestQuestionOf(byAsker, fromInstance);
+			if (!sent || sent.ts < sinceTs) continue;
 			// An answer counts only toward the session instance that asked: the latest answer to that instance, also
 			// when the answerer has since messaged another conversation of the asker's name (`latestMarkTo`).
 			const after = (table: InstanceMarkTable) => {

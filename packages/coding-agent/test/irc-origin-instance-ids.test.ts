@@ -1117,7 +1117,100 @@ describe("answer bookkeeping counts an answer only toward the instance that aske
 			text: expect.stringContaining("no agent you messaged this run owes a reply"),
 		});
 	});
+
+	it("keeps a conversation's question when the one before it, still running, asks the same agent later", async () => {
+		// If this regresses, the questions are kept one per name pair: the question the conversation before asks
+		// later overwrites this one's, and this conversation's reply wait, which leaves the other's question out,
+		// finds none and stops waiting for the answer Scout promised it.
+		const bus = IrcBus.global();
+		register("Scout", deliverySession("scout", []), { status: "running" });
+		const a = plannerSession("planner-A");
+		const b = plannerSession("planner-B");
+		register("Planner", b, { kind: "main", status: "running" });
+		const sent = [
+			await bus.send({ from: "Planner", to: "Scout", body: "from B", fromInstance: b.instanceId }),
+			// A held the name before B, still runs, and asks the same agent later.
+			await bus.send({ from: "Planner", to: "Scout", body: "from A", fromInstance: a.instanceId }),
+			// Scout promises the name's holder, B, an answer.
+			await bus.send({ from: "Scout", to: "Planner", body: "soon for B", progress: true }),
+		];
+		expect(sent.map(receipt => receipt.outcome).filter(outcome => outcome === "failed")).toEqual([]);
+		const abort = new AbortController();
+		cleanups.push(() => abort.abort());
+		const waiting = plannerWait(b).execute("wait", {}, abort.signal);
+		expect({
+			b: owedRows(b.instanceId),
+			a: owedRows(a.instanceId),
+			// An older worker's call, by name: the latest question of the pair.
+			byName: owedRows(undefined),
+			bWaits: await stillPending(waiting),
+		}).toEqual({ b: [["Scout", true]], a: [["Scout", false]], byName: [["Scout", false]], bWaits: true });
+	});
+
+	it("fills a reserved send's asker from the reservation, not from the name's holder at bus entry", async () => {
+		// If this regresses, a reserved send that names no asker (an older worker's) takes it from whoever holds the
+		// sender's name when the send enters the bus: a conversation that took the name after the reservation is
+		// recorded as asking, inherits the question, and the conversation that asked loses it.
+		const bus = IrcBus.global();
+		const toScout: IrcMessage[] = [];
+		register("Scout", deliverySession("scout", toScout), { status: "running" });
+		const a = plannerSession("planner-A");
+		register("Planner", a, { kind: "main", status: "running" });
+		const settled = Promise.withResolvers<void>();
+		cleanups.push(() => settled.resolve());
+		const sequence = bus.trackQueuedSend("Planner", ["Scout"], settled.promise);
+		// Another conversation takes the name before the reserved send enters the bus.
+		const b = plannerSession("planner-B");
+		register("Planner", b, { kind: "main", status: "running" });
+		const receipt = await bus.send({ from: "Planner", to: "Scout", body: "from A", sequence });
+		expect({
+			outcome: receipt.outcome,
+			asker: toScout.map(msg => msg.fromInstance),
+			a: owedRows(a.instanceId),
+			b: owedRows(b.instanceId),
+		}).toEqual({ outcome: "injected", asker: [a.instanceId], a: [["Scout", false]], b: [] });
+	});
 });
+
+/** A session fake that admits every IRC message (into `into`) while a turn of it runs. */
+function deliverySession(instanceId: string, into: IrcMessage[]): AgentSession {
+	return {
+		...createSessionDefaults(),
+		instanceId,
+		isStreaming: true,
+		hasQueuedIrcFrom: () => false,
+		deliverIrcMessage: async (msg: IrcMessage) => {
+			into.push(msg);
+			return "injected";
+		},
+	} as unknown as AgentSession;
+}
+
+/** A running `Planner` conversation whose run started before every message of a row. */
+function plannerSession(instanceId: string): AgentSession {
+	return Object.assign(deliverySession(instanceId, []), { runStartedAt: 0 });
+}
+
+/** `Planner`'s questions owed a reply for the session instance `instance` (by name when undefined): [to, promised]. */
+function owedRows(instance: string | undefined): Array<[string, boolean]> {
+	return IrcBus.global()
+		.unansweredSends("Planner", 0, instance)
+		.map(({ to, promised }) => [to, promised]);
+}
+
+/** The `wait` tool of the `Planner` conversation `self`. */
+function plannerWait(self: AgentSession): WaitTool {
+	const asyncJobManager = new AsyncJobManager({});
+	cleanups.push(() => asyncJobManager.dispose());
+	return new WaitTool({
+		cwd: process.cwd(),
+		settings: Settings.isolated({ "launch.enabled": false }),
+		agentRegistry: registry,
+		asyncJobManager,
+		getAgentId: () => "Planner",
+		getAgentSession: () => self,
+	} as unknown as ToolSession);
+}
 
 describe("a binding of the name to a running journal, made while the write waited for discovery", () => {
 	it.each([true, false])(
