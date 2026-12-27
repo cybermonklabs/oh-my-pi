@@ -659,10 +659,14 @@ describe("Hindsight automatic recall after a failure", () => {
 		expect(client.calls).toBe(2);
 		const afterFailure = sessionManager.getBranch();
 		expect(afterFailure).toEqual([]);
+		const pause = state.recallWait.skip();
+		expect(pause?.retryAt).toBe(failedAt + COOLDOWN_MS);
 
+		setSystemTime(failedAt + 1_000);
 		pendingRecall.resolve({ results: [{ id: "old", text: "The old deploy host is alpha-7." }] });
 		expect(await stale).toBeUndefined();
 		expect(sessionManager.getBranch()).toEqual(afterFailure);
+		expect(state.recallWait.skip()).toEqual(pause);
 
 		client.answer = answerWith("The current deploy host is beta-9.");
 		expect(await promptAt(state, failedAt + COOLDOWN_MS - 1)).toMatchObject({ context: undefined });
