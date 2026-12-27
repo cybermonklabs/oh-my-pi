@@ -190,7 +190,7 @@ describe.skipIf(process.platform === "win32")("daemon startup and shutdown bound
 		expect(await start()).toMatchObject({ name: "DaemonStartError", cause: { code: "EEXIST" } });
 		expect(transports).toHaveLength(0);
 		expectLockReleased();
-	}, 15_000);
+	}, 10_000);
 
 	it("closes both endpoints and releases its lock when the runtime dir disappears during bind", async () => {
 		const endpoint = daemonEndpoint();
