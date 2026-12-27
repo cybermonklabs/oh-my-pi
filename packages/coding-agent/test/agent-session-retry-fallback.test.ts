@@ -1653,6 +1653,7 @@ describe("AgentSession retry fallback", () => {
 		const pending = session.prompt("Wait for a person to choose the fallback");
 		try {
 			await opened.promise;
+			if (timeout === undefined || timeout === 0) expect(vi.getTimerCount()).toBe(0);
 			// An overflowing month-long timer would have expired long before this.
 			vi.advanceTimersByTime(5 * 60_000);
 			for (let i = 0; i < 50; i++) await Promise.resolve();

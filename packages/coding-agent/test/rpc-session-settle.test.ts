@@ -374,14 +374,16 @@ describe("AgentSession background-only settlement", () => {
 		await disposeTestSessions();
 	});
 
-	test("waits for a background job and its delivery to finish without any run events", async () => {
+	test("an unowned default-sink delivery cannot hold a session without an agent id open", async () => {
 		const background = Promise.withResolvers<string>();
 		const deliveryEntered = Promise.withResolvers<void>();
 		const deliveryReleased = Promise.withResolvers<void>();
+		const deliveryCompleted = Promise.withResolvers<void>();
 		const jobs = new AsyncJobManager({
 			onJobComplete: async () => {
 				deliveryEntered.resolve();
 				await deliveryReleased.promise;
+				deliveryCompleted.resolve();
 			},
 		});
 		const { session } = createTestSession({ config: { ownedAsyncJobManager: jobs } });
@@ -396,21 +398,24 @@ describe("AgentSession background-only settlement", () => {
 
 		try {
 			expect(session.isRunActive).toBe(false);
-			expect(watcher.isSettled()).toBe(false);
+			expect(session.wakeSources).toBeUndefined();
+			expect(watcher.isSettled()).toBe(true);
 			await settleLoop();
 			expect(frames).toEqual([]);
 
 			background.resolve("finished");
 			await withTimeout(deliveryEntered.promise, 1_000, "background delivery never started");
 			await settleLoop();
-			expect(watcher.isSettled()).toBe(false);
+			expect(session.wakeSources).toBeUndefined();
+			expect(watcher.isSettled()).toBe(true);
 			expect(frames).toEqual([]);
 
 			deliveryReleased.resolve();
 			expect(await jobs.drainDeliveries({ timeoutMs: 1_000 })).toBe(true);
+			await withTimeout(deliveryCompleted.promise, 1_000, "background delivery never completed");
 			await settleLoop();
 			expect(watcher.isSettled()).toBe(true);
-			expect(frames).toEqual([{ type: "session_settled" }]);
+			expect(frames).toEqual([]);
 			expect(runEvents).toEqual([]);
 			expect(session.isRunActive).toBe(false);
 		} finally {
