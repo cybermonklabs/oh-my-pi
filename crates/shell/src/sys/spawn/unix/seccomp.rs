@@ -1466,7 +1466,7 @@ pub mod timed_waits {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
 	use std::{
 		os::unix::process::CommandExt as _,
 		path::{Path, PathBuf},
@@ -1486,6 +1486,22 @@ mod tests {
 
 	fn change(name: &str, before: Option<&str>, after: Option<&str>) -> Change {
 		(name.to_owned(), before.map(str::to_owned), after.map(str::to_owned))
+	}
+
+	/// Where [`supported`] is false, the line that says the kernel has no user
+	/// notifications, for [`crate::testkit::absent::record`]: seccomp(2)
+	/// refuses their check with `EINVAL`, as gVisor's does for every operation
+	/// but `SECCOMP_SET_MODE_FILTER`. `None` where the kernel offers them and
+	/// something else stops the tracking; any other refusal fails the test.
+	pub(in crate::sys::spawn::unix) fn notifications_absent() -> Option<String> {
+		match user_notifications() {
+			Ok(()) => None,
+			Err(e) if e.raw_os_error() == Some(libc::EINVAL) => Some(format!(
+				"ABSENT: seccomp user notifications: SECCOMP_GET_ACTION_AVAIL for \
+				 SECCOMP_RET_USER_NOTIF: {e}"
+			)),
+			Err(e) => panic!("seccomp(SECCOMP_GET_ACTION_AVAIL, SECCOMP_RET_USER_NOTIF): {e}"),
+		}
 	}
 
 	/// Records what a collector asks and tells about paths below `root`, and
@@ -1529,25 +1545,18 @@ mod tests {
 
 	impl Tracked {
 		/// A directory holding `files` (name, text); `None` where the kernel
-		/// cannot track. Where seccomp(2) refuses the user-notification check
-		/// with `EINVAL`, as gVisor's does for every operation but
-		/// `SECCOMP_SET_MODE_FILTER`, `test` records that absence
-		/// (`crate::testkit::absent`), or prints it where nothing records it;
-		/// any other refusal fails `test`.
+		/// cannot track. Where it has no user notifications
+		/// ([`notifications_absent`]), `test` records that absence
+		/// (`crate::testkit::absent`), or prints it where nothing records it.
 		fn new(test: &str, files: &[(&str, &str)]) -> Option<Self> {
 			if !supported() {
-				match user_notifications() {
-					Ok(()) => eprintln!("seccomp user notifications unavailable: skipped"),
-					Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
-						let line = format!(
-							"ABSENT: seccomp user notifications: SECCOMP_GET_ACTION_AVAIL for \
-							 SECCOMP_RET_USER_NOTIF: {e}"
-						);
+				match notifications_absent() {
+					Some(line) => {
 						if !crate::testkit::absent::record(test, &line) {
 							eprintln!("{line}");
 						}
 					},
-					Err(e) => panic!("seccomp(SECCOMP_GET_ACTION_AVAIL, SECCOMP_RET_USER_NOTIF): {e}"),
+					None => eprintln!("seccomp user notifications unavailable: skipped"),
 				}
 				return None;
 			}

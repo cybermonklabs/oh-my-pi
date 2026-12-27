@@ -696,20 +696,21 @@ fn shebang_less_script_fails_with_enoexec_on_both_paths() {
 /// Set in the process [`alone`] starts.
 const ALONE: &str = "PI_SHELL_TEST_ALONE";
 
-/// Set in the process [`alone`] starts, to the file where its test says it
-/// skipped ([`say_skip`]).
+/// Set in the processes [`alone`] and [`glibc_signals::isolated`] start, to
+/// the file where their test says it skipped ([`say_skip`]).
 const ALONE_SKIPS: &str = "PI_SHELL_TEST_ALONE_SKIPS";
 
 /// How long a test run alone ([`alone`]) may take before it is killed.
 const ALONE_FOR: Duration = Duration::from_secs(120);
 
-/// Says that the running test checked nothing, and why: `skipping: <why>`
-/// in its record, and, in a process [`alone`] started, in the file the
-/// test that started it reads back, which says it in its own record. libtest
-/// keeps a passing test's output to itself, so a skip said only there would
-/// reach no reader, and the summary would read a check that could not fail
-/// as a pass. Only this call says a skip there: the other output of the
-/// body stays in its process, whatever its words.
+/// Says that the running test checked nothing, or left a row out, and why:
+/// `skipping: <why>` in its record, and, in a process that names
+/// [`ALONE_SKIPS`], in that file, which the test that started the process
+/// reads back and says in its own record ([`repeat_skips`]). libtest keeps
+/// a passing test's output to itself, so a skip said only there would reach
+/// no reader, and the summary would read a check that could not fail as a
+/// pass. Only this call says a skip there: the other output of the body
+/// stays in its process, whatever its words.
 fn say_skip(why: &str) {
 	use std::io::Write as _;
 
@@ -718,8 +719,17 @@ fn say_skip(why: &str) {
 		let mut skips = std::fs::OpenOptions::new()
 			.append(true)
 			.open(&path)
-			.unwrap_or_else(|e| panic!("open {path:?}, the file alone named: {e}"));
+			.unwrap_or_else(|e| panic!("open {path:?}, which {ALONE_SKIPS} names: {e}"));
 		writeln!(skips, "{}", why.replace('\n', " ")).unwrap();
+	}
+}
+
+/// Says in this test's record each skip that its body said in a process of
+/// its own, in the file `skips` ([`ALONE_SKIPS`]): the body's skip is this
+/// test's skip.
+fn repeat_skips(skips: &std::path::Path) {
+	for why in std::fs::read_to_string(skips).unwrap().lines() {
+		eprintln!("skipping: {why}");
 	}
 }
 
@@ -826,11 +836,7 @@ fn alone_run(name: &str) -> Option<(std::process::ExitStatus, String)> {
 		}
 	}
 	let status = status.unwrap_or_else(|| panic!("the test alone ran past {ALONE_FOR:?}: {said}"));
-	// The body's skip is this test's skip: say it here, in this test's
-	// record.
-	for why in std::fs::read_to_string(skips.path()).unwrap().lines() {
-		eprintln!("skipping: {why}");
-	}
+	repeat_skips(skips.path());
 	Some((status, said))
 }
 
@@ -843,9 +849,7 @@ fn a_body_that_skips_alone() {
 	if !alone("a_body_that_skips_alone") {
 		return;
 	}
-	println!("skipped: this line is the body's own output, not a skip");
-	println!("skipping: this line is the body's own output, not a skip");
-	say_skip("this fixture's body checks no property");
+	skip_after_ordinary_lines();
 }
 
 /// Failure mode: a test whose body skips in the process [`alone`] ran it in
@@ -856,11 +860,30 @@ fn a_body_that_skips_alone() {
 /// alone, as any test does.
 #[test]
 fn a_skip_in_the_process_run_alone_is_said_by_its_test() {
+	assert_only_its_skip_is_said("a_body_that_skips_alone");
+}
+
+/// The body of a fixture of [`assert_only_its_skip_is_said`]: ordinary
+/// lines that start like a skip, and then a skip.
+fn skip_after_ordinary_lines() {
+	println!("skipped: this line is the body's own output, not a skip");
+	println!("skipping: this line is the body's own output, not a skip");
+	say_skip("this fixture's body checks no property");
+}
+
+/// Runs the fixture `name` (its path below this module), whose body is
+/// [`skip_after_ordinary_lines`] in a process of its own, as its own test,
+/// and asserts that its record holds the body's skip and nothing else that
+/// its process wrote, libtest's lines there included.
+#[track_caller]
+fn assert_only_its_skip_is_said(name: &str) {
+	let test = format!("sys::spawn::unix::tests::{name}");
 	let output = std::process::Command::new(std::env::current_exe().unwrap())
-		.args(["--ignored", "--exact", "sys::spawn::unix::tests::a_body_that_skips_alone"])
-		.arg("--show-output")
+		.args(["--ignored", "--exact", &test, "--show-output"])
 		.env_remove(ALONE)
 		.env_remove(ALONE_SKIPS)
+		// It would leave the test without a record.
+		.env_remove("RUST_TEST_NOCAPTURE")
 		.stdin(std::process::Stdio::null())
 		.output()
 		.unwrap();
@@ -882,6 +905,17 @@ fn a_skip_in_the_process_run_alone_is_said_by_its_test() {
 	assert!(
 		!said.contains("the body's own output"),
 		"the body's own output reached its test's record: {said}"
+	);
+	let record = said
+		.split_once(&format!("---- {test} stdout ----\n"))
+		.and_then(|(_, rest)| rest.split_once("\nsuccesses:\n"))
+		.map_or("", |(record, _)| record.trim_end());
+	assert!(
+		!record.is_empty()
+			&& record
+				.lines()
+				.all(|line| line == "skipping: this fixture's body checks no property"),
+		"the test's record is not its body's skip alone: {said}"
 	);
 }
 
@@ -3400,7 +3434,8 @@ mod glibc_signals {
 			internal::{self, IGNORED_AT_LOAD, READ, SIGNALS},
 			seccomp,
 		},
-		GLIBC_SIGNALS, NEW, change_mask, sh, spec, thread_mask, wait,
+		ALONE_SKIPS, GLIBC_SIGNALS, NEW, assert_only_its_skip_is_said, change_mask, repeat_skips,
+		say_skip, sh, skip_after_ordinary_lines, spec, thread_mask, wait,
 	};
 	use crate::{
 		bash::{ChildRedirs, EnvView, ExitStatus},
@@ -3416,24 +3451,22 @@ mod glibc_signals {
 	/// `clone3` with `ENOSYS` ([`refuse_clone3`]), where glibc's
 	/// `posix_spawn` child would set both to `SIG_IGN`: no path may start an
 	/// external that way. True in those processes: the caller runs its body
-	/// there.
+	/// there. A skip the body says there ([`say_skip`]) is said here too.
 	fn isolated(name: &str, entry: libc::sighandler_t) -> bool {
 		if let Some(how) = std::env::var_os(CHILD) {
 			assert!(how != "refused" || clone3_refused(), "clone3 is not refused");
-			if !seccomp::supported() {
-				eprintln!(
-					"seccomp tracking unavailable: the additional tracked fork row is skipped; the \
-					 changed-umask vfork row still runs"
-				);
-			}
 			return true;
 		}
 		let entry = internal::with_handler(entry);
+		let skips = tempfile::NamedTempFile::new().unwrap();
 		for refused in [false, true] {
 			let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
 			cmd.arg("--exact")
 				.arg(format!("sys::spawn::unix::tests::glibc_signals::{name}"))
-				.env(CHILD, if refused { "refused" } else { "host" });
+				// The test may be one that runs only in a child process (#[ignore]).
+				.arg("--include-ignored")
+				.env(CHILD, if refused { "refused" } else { "host" })
+				.env(ALONE_SKIPS, skips.path());
 			// SAFETY: this runs after fork, before exec, and makes only
 			// system calls on data prepared before the fork.
 			unsafe {
@@ -3453,7 +3486,51 @@ mod glibc_signals {
 			assert!(output.status.success(), "clone3 refused: {refused}\n{out}{err}");
 			assert!(out.contains("1 passed"), "the process ran no test: {out}");
 		}
+		repeat_skips(skips.path());
 		false
+	}
+
+	/// [`isolated`] for a test that asks for its [`rows`]. Where spawns cannot
+	/// be tracked the rows leave out the tracked fork, so the process records
+	/// for `name` that the kernel has no user notifications, or says the skip
+	/// where nothing records it or the kernel has them. The second process
+	/// finds the record of the first, and fails where it would record another.
+	fn isolated_rows(name: &str, entry: libc::sighandler_t) -> bool {
+		let here = isolated(name, entry);
+		if here && !seccomp::supported() {
+			match seccomp::tests::notifications_absent() {
+				Some(line) => {
+					if !crate::testkit::absent::record(name, &line) {
+						say_skip(&line);
+					}
+				},
+				None => say_skip("the tracked fork's rows: seccomp tracking is unavailable"),
+			}
+		}
+		here
+	}
+
+	/// The fixture of [`a_skip_in_an_isolated_process_is_said_by_its_test`]:
+	/// a test whose body, in the processes [`isolated`] starts, prints
+	/// ordinary lines that start like a skip, and then skips.
+	#[test]
+	#[ignore = "run as a child process by a_skip_in_an_isolated_process_is_said_by_its_test"]
+	fn a_body_that_skips_isolated() {
+		if !isolated("a_body_that_skips_isolated", libc::SIG_DFL) {
+			return;
+		}
+		skip_after_ordinary_lines();
+	}
+
+	/// Failure mode: a test that leaves a row out in the processes
+	/// [`isolated`] ran it in passes in silence, so a row nobody checked
+	/// reads as a pass; or the body's ordinary output reaches the test's
+	/// record, where a line that starts like a skip reads as one. The
+	/// fixture ([`a_body_that_skips_isolated`]) runs as its own test, which
+	/// runs its body isolated, as this module's tests do.
+	#[test]
+	fn a_skip_in_an_isolated_process_is_said_by_its_test() {
+		assert_only_its_skip_is_said("glibc_signals::a_body_that_skips_isolated");
 	}
 
 	/// Install a seccomp filter that answers `clone3` with `ENOSYS` and
@@ -3635,7 +3712,9 @@ mod glibc_signals {
 	}
 
 	/// Each path and signal with `status(path, signal)`. Only the additional
-	/// tracked fork needs seccomp support; every original row always runs.
+	/// tracked fork needs seccomp support; every original row always runs. A
+	/// test of these rows starts with [`isolated_rows`], which says where the
+	/// tracked fork is left out.
 	fn rows(mut status: impl FnMut(Path, i32) -> ExitStatus) -> Vec<(Path, i32, ExitStatus)> {
 		PATHS
 			.into_iter()
@@ -3651,7 +3730,7 @@ mod glibc_signals {
 	/// their default when this process does not ignore them.
 	#[test]
 	fn a_child_gets_glibc_signals_at_their_default() {
-		if !isolated("a_child_gets_glibc_signals_at_their_default", libc::SIG_DFL) {
+		if !isolated_rows("a_child_gets_glibc_signals_at_their_default", libc::SIG_DFL) {
 			return;
 		}
 		let s = NativeSpawner::default();
@@ -3663,7 +3742,7 @@ mod glibc_signals {
 	/// ignored on entry.
 	#[test]
 	fn glibc_signals_the_process_ignores_stay_ignored() {
-		if !isolated("glibc_signals_the_process_ignores_stay_ignored", libc::SIG_DFL) {
+		if !isolated_rows("glibc_signals_the_process_ignores_stay_ignored", libc::SIG_DFL) {
 			return;
 		}
 		set_actions(libc::SIG_IGN);
@@ -3681,7 +3760,10 @@ mod glibc_signals {
 	/// children get both at the default (the stated limit).
 	#[test]
 	fn glibc_signals_ignored_when_the_process_started_stay_ignored() {
-		if !isolated("glibc_signals_ignored_when_the_process_started_stay_ignored", libc::SIG_IGN) {
+		if !isolated_rows(
+			"glibc_signals_ignored_when_the_process_started_stay_ignored",
+			libc::SIG_IGN,
+		) {
 			return;
 		}
 		let seen = glibc_at_least(2, 34);
@@ -3705,7 +3787,7 @@ mod glibc_signals {
 	fn a_glibc_signal_under_a_handler_stays_ignored_only_if_ignored_at_load() {
 		/// Stands in for glibc's handler.
 		extern "C" fn stand_in(_: libc::c_int) {}
-		if !isolated(
+		if !isolated_rows(
 			"a_glibc_signal_under_a_handler_stays_ignored_only_if_ignored_at_load",
 			libc::SIG_DFL,
 		) {
@@ -3758,7 +3840,7 @@ mod glibc_signals {
 	/// and `sh` would exit 7.
 	#[test]
 	fn a_child_of_a_thread_that_blocks_glibc_signals_starts_with_them_unblocked() {
-		if !isolated(
+		if !isolated_rows(
 			"a_child_of_a_thread_that_blocks_glibc_signals_starts_with_them_unblocked",
 			libc::SIG_DFL,
 		) {
