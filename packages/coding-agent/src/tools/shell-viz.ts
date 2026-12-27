@@ -61,17 +61,33 @@ const PERSISTED_TRACE_BYTES = 1024 * 1024;
  * never printed them
  * must not leave behind, and with its replay history bounded to the newest records. A snapshot bound to a live
  * run stays bound, so a card that drew the run keeps presenting the run itself. Live progress frames are not routed
- * through here: they carry the full trace so live views can draw values while the run is going. Undefined when
- * the structure alone is too large to persist, or when the run executed script text read at run time.
+ * through here: they carry the full trace so live views can draw values while the run is going. The native syntax
+ * archive and diagnostic text are not kept. Undefined when the structure alone is too large to persist, or when
+ * the run executed script text read at run time.
  */
 export function persistedShellTrace(trace: ShellTrace): ShellTrace | undefined {
 	// A unit with a `runner` holds script text read at run time (`eval "$x"`, `. file`): its source and syntax
 	// archive carry expanded values that cannot be told apart from structure, so such a trace is not persisted.
-	if (trace.units.some(unit => unit.runner !== undefined)) return undefined;
-	let bytes = Buffer.byteLength(trace.script);
+	// So does an unlocated unit whose source is not text of this script (a trap body expanded when it was set, a
+	// function an earlier call loaded from a file), which the engine reports without a `runner`.
+	if (
+		trace.units.some(
+			unit =>
+				unit.runner !== undefined || (unit.source !== undefined && !sourceIsScriptText(unit.source, trace.script)),
+		)
+	)
+		return undefined;
+	// The script counts as it serializes: escaping can double it.
+	let bytes = Buffer.byteLength(JSON.stringify(trace.script));
+	if (bytes > PERSISTED_TRACE_BYTES) return undefined;
 	const units: ShellTraceUnit[] = [];
 	for (const unit of trace.units) {
-		const kept = unit.nodes.some(nodeHasValues) ? { ...unit, nodes: unit.nodes.map(nodeWithoutValues) } : unit;
+		// The native syntax archive holds the parser's aliases and the expanded tree (alias bodies and command
+		// substitution results among them), and nothing outside the shell can tell them from structure: never kept.
+		const { syntax: _archive, ...structure } = unit;
+		const kept = structure.nodes.some(nodeHasValues)
+			? { ...structure, nodes: structure.nodes.map(nodeWithoutValues) }
+			: structure;
 		bytes += Buffer.byteLength(JSON.stringify(kept));
 		if (bytes > PERSISTED_TRACE_BYTES) return undefined;
 		units.push(kept);
@@ -99,7 +115,15 @@ export function persistedShellTrace(trace: ShellTrace): ShellTrace | undefined {
 		units,
 		...(history ? { history } : {}),
 		...(evicted ? { historyTruncated: true } : {}),
+		// A diagnostic names expanded values (a command name, a redirect path) even when the run sent stderr nowhere:
+		// only its code is kept.
+		...(trace.diags ? { diags: trace.diags.map(diag => ({ code: diag.code, message: "" })) } : {}),
 	};
+}
+
+/** Whether an unlocated unit's source is text of the script; source that is not UTF-8 cannot be checked. */
+function sourceIsScriptText(source: ShellTraceUnit["source"], script: string): boolean {
+	return typeof source === "string" && script.includes(source);
 }
 
 function nodeHasValues(node: ShellTraceNode): boolean {
@@ -125,10 +149,15 @@ function historyEventWithoutValues(event: ShellTraceHistoryEvent): ShellTraceHis
 		case "CmdExpanded":
 			return { ...event, argv: [], assigns: [], ...(event.redirs ? { redirs: [] } : {}) };
 		case "FuncEnter":
+		case "Spawn":
 			return { ...event, argv: [] };
 		// An unnamed iteration still counts its loop, without binding a value.
 		case "IterStart":
 			return { ...event, name: "", value: "" };
+		// Diagnostic text names expanded values (see the top-level `diags`); the record keeps its place in the replay,
+		// and its `text` stays present because the engine requires it to restore the trace.
+		case "Diag":
+			return { ...event, text: "" };
 		default:
 			return event;
 	}
