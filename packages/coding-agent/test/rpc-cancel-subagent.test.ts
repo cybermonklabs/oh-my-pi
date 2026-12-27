@@ -217,6 +217,14 @@ describe("handleRpcCancelSubagent", () => {
 				errorMessage: "provider exploded",
 				timestamp: Date.now(),
 			};
+			// As the agent loop: an error-stopped reply reaches the session's listeners as
+			// `message_start`/`message_end` (packages/agent/src/agent-loop.ts), and the run monitor
+			// reads the turn's own reply from that event. A reply only the transcript reader answers
+			// with belongs to no run of this turn.
+			for (const listener of listeners) {
+				listener({ type: "message_start", message: lastAssistant } as AgentSessionEvent);
+				listener({ type: "message_end", message: lastAssistant } as AgentSessionEvent);
+			}
 		};
 		const emitYield = () => {
 			for (const listener of listeners) {
@@ -798,11 +806,6 @@ describe("handleRpcCancelSubagent", () => {
 				observer = next;
 			},
 			trackIrcReply: () => {},
-			getLastAssistantMessage: () => {
-				// Read once the turn has ended: the host's cancel lands here.
-				cancelled ??= handleRpcCancelSubagent(registry, id);
-				return undefined;
-			},
 		} as unknown as AgentSession;
 		AgentRegistry.global().register({
 			id,
@@ -811,6 +814,15 @@ describe("handleRpcCancelSubagent", () => {
 			session,
 			sessionFile: path.join(sessionDir, `${id}.jsonl`),
 			status: "idle",
+		});
+		// The host's cancel lands exactly where the turn's end is processed: once the executor has
+		// stamped the run as ended, and before the terminal lifecycle frame prunes the roster.
+		const agents = AgentRegistry.global();
+		const markRunEnded = agents.markRunEnded.bind(agents);
+		vi.spyOn(agents, "markRunEnded").mockImplementation((endedId, expected) => {
+			const stamped = markRunEnded(endedId, expected);
+			if (endedId === id) cancelled ??= handleRpcCancelSubagent(registry, id);
+			return stamped;
 		});
 		const agent: AgentDefinition = { name: "task", description: "test", systemPrompt: "test", source: "bundled" };
 		attachIrcWakeTurnMonitor(session, { id, agent, eventBus, storeMaskCwd: "/tmp" });
@@ -822,6 +834,7 @@ describe("handleRpcCancelSubagent", () => {
 		AgentRegistry.global().setStatus(id, "idle", session);
 
 		await turnEnded();
+		if (!cancelled) throw new Error("the wake turn's end did not stamp the run as ended");
 
 		await expect(cancelled).resolves.toBe(false);
 		expect(AgentRegistry.global().get(id)?.status).toBe("idle");
