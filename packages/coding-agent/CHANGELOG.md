@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- ACP: a client that declares `_meta.omp.turnReports` in `initialize` is told the start and end of every turn with `_omp/turn/start` and `_omp/turn/end`, including whether more work is owed and a typed reason when the turn failed; declaring `_meta.omp.agentTurns` as well lets the turns the agent starts by itself — a plugin's message, a finished background job, an IRC wake — run and stream to the client, where before they were held back because ACP has no update that says a turn began without a prompt. A client that declares neither sees no change.
+
+### Fixed
+
+- ACP: a provider error whose text happens to contain "refused", such as "connection refused", is no longer reported as the model refusing to answer
+
 ## [18.18.6] - 2026-11-09
 
 ### Added

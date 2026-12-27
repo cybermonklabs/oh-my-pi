@@ -28,6 +28,8 @@ export function createAcpClientBridge(
 	connection: AgentSideConnection,
 	sessionId: string,
 	clientCapabilities: ClientCapabilities | undefined,
+	/** The client asked for turns that no prompt of its own started. */
+	agentTurns = false,
 ): ClientBridge {
 	const capabilities: ClientBridgeCapabilities = {
 		readTextFile: clientCapabilities?.fs?.readTextFile === true,
@@ -38,7 +40,7 @@ export function createAcpClientBridge(
 		requestPermission: true,
 	};
 
-	const bridge: ClientBridge = { capabilities, deferAgentInitiatedTurns: true };
+	const bridge: ClientBridge = { capabilities, deferAgentInitiatedTurns: !agentTurns };
 
 	if (capabilities.readTextFile) {
 		bridge.readTextFile = async params => {

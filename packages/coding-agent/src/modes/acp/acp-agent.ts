@@ -2,6 +2,8 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { AgentBusyError, type AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
+import { stripRawHttpRequestDiagnostics } from "@oh-my-pi/pi-ai/utils/http-inspector";
 import { getAgentDir, getBlobsDir, isEnoent, logger, type postmortem, VERSION } from "@oh-my-pi/pi-utils";
 import {
 	type Agent,
@@ -65,6 +67,7 @@ import { theme } from "@oh-my-pi/pi-tui/theme";
 import { normalizePlanTitle, type PlanApprovalDetails, resolveApprovedPlan } from "../../plan-mode/approved-plan";
 import { autosaveApprovedPlan } from "../../plan-mode/plan-autosave";
 import type { AgentSession, AgentSessionEvent } from "../../session/agent-session";
+import { ASYNC_RESULT_MESSAGE_TYPE } from "../../session/async-job-delivery";
 import { BlobStore, resolveImageDataSync } from "../../session/blob-store";
 import { isSilentAbort, SKILL_PROMPT_MESSAGE_TYPE, USER_INTERRUPT_LABEL } from "../../session/messages";
 import type { UsageStatistics } from "../../session/session-entries";
@@ -184,7 +187,101 @@ type PromptQueueState = {
  */
 type PromptDispatchCancellation = { cancelled: boolean };
 
+/**
+ * What the client asked for in `initialize` under `clientCapabilities._meta.omp`, as granted. With
+ * neither flag the agent behaves as it does for any ACP client.
+ */
+type OmpCapabilities = {
+	/** Send `_omp/turn/start` and `_omp/turn/end`, and the typed error of a turn that failed. */
+	turnReports: boolean;
+	/** Run the turns the agent starts itself, and send their session updates. */
+	agentTurns: boolean;
+};
+
+/**
+ * Grant the `_meta.omp` flags a client asked for. `agentTurns` needs `turnReports`: ACP has no update
+ * that says a turn began without a prompt, so the client could not tell such a turn is running.
+ */
+function negotiateOmpCapabilities(requested: unknown): OmpCapabilities {
+	const flags = typeof requested === "object" && requested !== null ? requested : {};
+	const turnReports = "turnReports" in flags && flags.turnReports === true;
+	const agentTurns = "agentTurns" in flags && flags.agentTurns === true;
+	if (agentTurns && !turnReports) {
+		throw RequestError.invalidParams(
+			{ capability: "_meta.omp.agentTurns" },
+			"_meta.omp.agentTurns requires _meta.omp.turnReports",
+		);
+	}
+	return { turnReports, agentTurns };
+}
+
+type AgentEndEvent = Extract<AgentSessionEvent, { type: "agent_end" }>;
+
+/** Why a turn did not end cleanly: `_omp/turn/end.error`, and `_meta.omp.error` of the prompt answer. */
+type TurnError = {
+	kind: "provider" | "refusal" | "aborted" | "length" | "internal";
+	message: string;
+	/** HTTP status the provider answered with. */
+	status?: number;
+	provider?: string;
+	model?: string;
+	/** The same request may succeed later. */
+	retryable?: boolean;
+};
+
+type TurnCause = "prompt" | "message" | "asyncJob" | "sessionStop" | "wake";
+
+/** A turn as the client is told of it, from its `_omp/turn/start` to its `_omp/turn/end`. */
+type TurnReport = {
+	readonly id: string;
+	readonly origin: "client" | "agent";
+	readonly startedAt: number;
+	startSent: boolean;
+	/** The latest `agent_start` has no `agent_end` yet. */
+	running: boolean;
+	/** The latest run's end; a prompt can span several runs. */
+	lastEnd: AgentEndEvent | undefined;
+	/** See {@link PromptTurnState.errorTextDelivery}. */
+	errorTextDelivery: Promise<boolean> | undefined;
+};
+
+function createTurnReport(origin: TurnReport["origin"]): TurnReport {
+	return {
+		id: crypto.randomUUID(),
+		origin,
+		startedAt: Date.now(),
+		startSent: false,
+		running: false,
+		lastEnd: undefined,
+		errorTextDelivery: undefined,
+	};
+}
+
+/** What started an agent run, read from the message it opens with; undefined when that does not say. */
+function agentTurnCause(event: AgentSessionEvent): TurnCause | undefined {
+	if (event.type !== "message_start") return undefined;
+	const { message } = event;
+	if (message.role === "user") return "message";
+	if (message.role !== "custom") return undefined;
+	switch (message.customType) {
+		case ASYNC_RESULT_MESSAGE_TYPE:
+			return "asyncJob";
+		case "session-stop-continuation":
+			return "sessionStop";
+		case "irc:incoming":
+			return "wake";
+		default:
+			return "message";
+	}
+}
+
+function lastAssistantMessage(event: AgentEndEvent | undefined): AssistantMessage | undefined {
+	return event?.messages.findLast(message => message.role === "assistant");
+}
+
 type PromptTurnState = {
+	/** Opened by the prompt's first run when the client reads turn reports; a local command has none. */
+	report: TurnReport | undefined;
 	abortController: AbortController;
 	cancelRequested: boolean;
 	settled: boolean;
@@ -205,7 +302,6 @@ type PromptTurnState = {
 	 */
 	cleanup: Promise<void> | undefined;
 	usageBaseline: UsageStatistics;
-	unsubscribe: (() => void) | undefined;
 	resolve: (value: PromptResponse) => void;
 	reject: (reason?: unknown) => void;
 	promise: Promise<PromptResponse>;
@@ -384,6 +480,13 @@ type ManagedSessionRecord = {
 	// `oauthCapable` marks http/sse servers, the only ones `/mcp reauth` can repair.
 	pendingMcpStartupChunks: Array<{ name: string; message: string; oauthCapable: boolean }>;
 	promptTurn: PromptTurnState | undefined;
+	/** The open turn that no client prompt waits for; its events are not the prompt's. */
+	agentTurn: TurnReport | undefined;
+	/**
+	 * Turn events that must wait their turn on the wire: until the client knows the session, and while
+	 * an agent turn's closing updates are being delivered. Undefined when events go out as they come.
+	 */
+	heldTurnEvents: Array<() => void> | undefined;
 	promptQueue: PromptQueueState;
 	// Cancellation carriers for client prompts accepted on the wire whose
 	// turn slot does not exist yet (queued behind another prompt or still
@@ -1013,6 +1116,7 @@ export class AcpAgent implements Agent {
 	#disposePromise: Promise<void> | undefined;
 	#cleanupRegistered = false;
 	#clientCapabilities: ClientCapabilities | undefined;
+	#ompCapabilities: OmpCapabilities = { turnReports: false, agentTurns: false };
 	#cancelCleanupTimeoutMs = ACP_CANCEL_CLEANUP_TIMEOUT_MS;
 	#blobs = new BlobStore(getBlobsDir());
 
@@ -1028,6 +1132,8 @@ export class AcpAgent implements Agent {
 
 	async initialize(params: InitializeRequest): Promise<InitializeResponse> {
 		this.#registerConnectionCleanup();
+		const requestedOmp = params.clientCapabilities?._meta?.omp;
+		this.#ompCapabilities = negotiateOmpCapabilities(requestedOmp);
 		this.#clientCapabilities = params.clientCapabilities;
 		const authMethods: AuthMethod[] = [
 			{
@@ -1075,6 +1181,7 @@ export class AcpAgent implements Agent {
 			// agent-shell gate `_session/steering` on it.
 			_meta: {
 				steering: { supported: true },
+				...(requestedOmp === undefined ? {} : { omp: this.#ompCapabilities }),
 			},
 		};
 	}
@@ -1269,21 +1376,17 @@ export class AcpAgent implements Agent {
 				const converted = this.#convertPromptBlocks(params.prompt);
 				const pendingPrompt = Promise.withResolvers<PromptResponse>();
 				record.promptTurn = {
+					report: undefined,
 					abortController: new AbortController(),
 					cancelRequested: false,
 					settled: false,
 					errorTextDelivery: undefined,
 					cleanup: undefined,
 					usageBaseline: this.#cloneUsageStatistics(record.session.sessionManager.getUsageStatistics()),
-					unsubscribe: undefined,
 					resolve: pendingPrompt.resolve,
 					reject: pendingPrompt.reject,
 					promise: pendingPrompt.promise,
 				};
-
-				record.promptTurn.unsubscribe = record.session.subscribe(event => {
-					this.#trackPromptEvent(record, event);
-				});
 
 				// Cancelled before the turn ever started (dispatch window or
 				// queued behind a cancelled predecessor): settle the wire
@@ -1367,6 +1470,177 @@ export class AcpAgent implements Agent {
 		void handling.finally(() => {
 			record.promptEventHandlers.delete(handling);
 		});
+	}
+
+	/**
+	 * Give a session event to the turn it belongs to: the open agent turn until its run ends, else the
+	 * client's prompt. An `agent_start` that neither owns opens an agent turn.
+	 */
+	#routeTurnEvent(record: ManagedSessionRecord, event: AgentSessionEvent): void {
+		if (event.type === "agent_start" && !record.agentTurn && this.#startsAgentTurn(record)) {
+			record.agentTurn = createTurnReport("agent");
+		}
+		const turn = record.agentTurn;
+		if (!turn) {
+			if (record.promptTurn) this.#inTurnOrder(record, () => this.#trackPromptEvent(record, event));
+			return;
+		}
+		if (event.type === "agent_end") {
+			record.agentTurn = undefined;
+			const endedAt = Date.now();
+			this.#inTurnOrder(record, () => {
+				this.#noteTurnEvent(record, turn, event);
+				// Closing takes several sends: the next turn's events wait until the end is on the wire.
+				record.heldTurnEvents = [];
+				const closing = this.#closeAgentTurn(record, turn, event, endedAt);
+				this.#trackLifetimeDelivery(
+					record,
+					"_omp/turn/end",
+					closing.finally(() => this.#releaseTurnEvents(record)),
+				);
+			});
+			return;
+		}
+		this.#inTurnOrder(record, () => {
+			this.#noteTurnEvent(record, turn, event);
+			if (this.#ompCapabilities.agentTurns) {
+				this.#trackLifetimeDelivery(record, event.type, this.#deliverTurnEvent(record, turn, event));
+			}
+		});
+	}
+
+	#startsAgentTurn(record: ManagedSessionRecord): boolean {
+		if (!this.#ompCapabilities.turnReports) return false;
+		const { promptTurn } = record;
+		if (!promptTurn) return true;
+		// A cancelled prompt keeps its slot while the abort unwinds. Its own run can still open in that
+		// window, already aborted; any other run there is new, such as a queued message the abort resumes.
+		return promptTurn.cancelRequested && !record.session.isAborting;
+	}
+
+	#inTurnOrder(record: ManagedSessionRecord, handle: () => void): void {
+		if (record.heldTurnEvents) record.heldTurnEvents.push(handle);
+		else handle();
+	}
+
+	#releaseTurnEvents(record: ManagedSessionRecord): void {
+		const held = record.heldTurnEvents;
+		record.heldTurnEvents = undefined;
+		// A released turn end holds the events behind it again.
+		for (const handle of held ?? []) this.#inTurnOrder(record, handle);
+	}
+
+	/** Follow a run through `turn`, and report the turn's start with the first run that belongs to it. */
+	#noteTurnEvent(record: ManagedSessionRecord, turn: TurnReport, event: AgentSessionEvent): void {
+		switch (event.type) {
+			case "agent_start":
+				turn.running = true;
+				// An agent turn's start waits for the message that says what caused it, which every run
+				// opens with before it produces output.
+				if (turn.origin === "client") this.#sendTurnStart(record, turn, "prompt");
+				break;
+			case "message_start":
+			case "tool_execution_start":
+				this.#sendTurnStart(record, turn, agentTurnCause(event));
+				break;
+			case "agent_end":
+				turn.running = false;
+				turn.lastEnd = event;
+				this.#sendTurnStart(record, turn, undefined);
+				break;
+		}
+	}
+
+	#sendTurnStart(record: ManagedSessionRecord, turn: TurnReport, cause: TurnCause | undefined): void {
+		if (turn.startSent) return;
+		turn.startSent = true;
+		const { model } = record.session;
+		this.#trackLifetimeDelivery(
+			record,
+			"_omp/turn/start",
+			this.#connection.extNotification("_omp/turn/start", {
+				sessionId: record.protocolSessionId,
+				turnId: turn.id,
+				origin: turn.origin,
+				startedAt: turn.startedAt,
+				cause,
+				model: model ? { provider: model.provider, id: model.id, name: model.name } : undefined,
+			}),
+		);
+	}
+
+	/** `turn.lastEnd` is the record of the end; a run that published none ends without one. */
+	#sendTurnEnd(
+		record: ManagedSessionRecord,
+		turn: TurnReport,
+		outcome: { stopReason: PromptResponse["stopReason"]; error: TurnError | undefined; endedAt: number },
+	): Promise<void> {
+		const { lastEnd } = turn;
+		const willContinue = lastEnd?.isTerminal === false;
+		// Undefined members drop out of the JSON-RPC payload.
+		return this.#connection.extNotification("_omp/turn/end", {
+			sessionId: record.protocolSessionId,
+			turnId: turn.id,
+			origin: turn.origin,
+			endedAt: outcome.endedAt,
+			stopReason: outcome.stopReason,
+			willContinue: willContinue || undefined,
+			awaitingAsyncWork: (willContinue && lastEnd.awaitingAsyncWork) || undefined,
+			error: outcome.error,
+			record: lastEnd,
+		});
+	}
+
+	/** Deliver what an agent turn still owes, then its end: the counterpart of a prompt's answer. */
+	async #closeAgentTurn(
+		record: ManagedSessionRecord,
+		turn: TurnReport,
+		event: AgentEndEvent,
+		endedAt: number,
+	): Promise<void> {
+		try {
+			if (this.#ompCapabilities.agentTurns) {
+				await this.#flushMissedFinalAssistantText(record, event);
+				await this.#flushUnreportedTurnError(record, turn, event);
+				await this.#emitEndOfTurnUpdates(record);
+			}
+		} finally {
+			record.liveMessageId = undefined;
+			record.liveMessageProgress = undefined;
+			const reply = lastAssistantMessage(event);
+			const stopReason = this.#resolveStopReason(reply, false);
+			await this.#sendTurnEnd(record, turn, { stopReason, error: this.#turnError(stopReason, reply), endedAt });
+		}
+	}
+
+	/**
+	 * End the open agent turn whose run is over but publishes no `agent_end`: a session change or a manual
+	 * compaction detached it, or a client prompt took the session first and its own end replaces the
+	 * unpublished one. A run that still streams publishes its own end, so its turn stays open.
+	 */
+	#abandonAgentTurn(record: ManagedSessionRecord, reply?: AssistantMessage): void {
+		const turn = record.agentTurn;
+		if (!turn || record.session.agent.state.isStreaming) return;
+		record.agentTurn = undefined;
+		const stopReason = reply ? this.#resolveStopReason(reply, false) : "cancelled";
+		const error = this.#turnError(stopReason, reply);
+		const endedAt = Date.now();
+		this.#inTurnOrder(record, () => {
+			this.#sendTurnStart(record, turn, undefined);
+			this.#trackLifetimeDelivery(
+				record,
+				"_omp/turn/end",
+				this.#sendTurnEnd(record, turn, { stopReason, error, endedAt }),
+			);
+		});
+	}
+
+	/** Prompt options that end the agent turn a client prompt found unpublished when it took the session. */
+	#promptAdmission(record: ManagedSessionRecord): { onPromptAdmitted?: () => void } {
+		if (!this.#ompCapabilities.turnReports) return {};
+		return {
+			onPromptAdmitted: () => this.#abandonAgentTurn(record, record.session.getLastAssistantMessage()),
+		};
 	}
 
 	async #waitForPromptEventHandlers(record: ManagedSessionRecord): Promise<void> {
@@ -1467,7 +1741,10 @@ export class AcpAgent implements Agent {
 		if (builtinResult !== false) {
 			if ("prompt" in builtinResult) {
 				const residualBaseline = new Set(record.extensionUserMessageTasks);
-				const residualAgentInvoked = await record.session.prompt(builtinResult.prompt, { images });
+				const residualAgentInvoked = await record.session.prompt(builtinResult.prompt, {
+					images,
+					...this.#promptAdmission(record),
+				});
 				// A residual prompt can itself resolve locally (extension command,
 				// custom-TS command, file prompt template). No agent turn means no
 				// `agent_end`, so the prompt turn must be settled here — same pairing
@@ -1492,7 +1769,7 @@ export class AcpAgent implements Agent {
 		}
 
 		const extensionPromptBaseline = new Set(record.extensionUserMessageTasks);
-		const agentInvoked = await record.session.prompt(text, { images });
+		const agentInvoked = await record.session.prompt(text, { images, ...this.#promptAdmission(record) });
 		// Extension and custom-TS commands are handled locally inside session.prompt().
 		// An ACP extension command can still call pi.sendUserMessage(), which starts
 		// an async nested prompt through the extension runtime. Keep the ACP turn
@@ -1526,7 +1803,9 @@ export class AcpAgent implements Agent {
 				details: built.details,
 				attribution: "user",
 			},
-			{ streamingBehavior: "steer" },
+			// Steered into an agent turn, the prompt would have no run of its own to answer it: refuse it as
+			// busy there, like any other prompt.
+			{ ...(record.agentTurn ? {} : { streamingBehavior: "steer" }), ...this.#promptAdmission(record) },
 		);
 		return true;
 	}
@@ -1598,7 +1877,6 @@ export class AcpAgent implements Agent {
 		}
 		promptTurn.cancelRequested = true;
 		promptTurn.abortController.abort();
-		promptTurn.unsubscribe?.();
 		const cleanup = this.#runCancelCleanup(record, promptTurn);
 		promptTurn.cleanup = cleanup;
 		this.#finishPrompt(record, {
@@ -1935,14 +2213,28 @@ export class AcpAgent implements Agent {
 	): Promise<ManagedSessionRecord> {
 		const record = this.#createManagedSessionRecord(session, setToolUIContext, protocolSessionId);
 		// Registered before extensions start: a `session_start` handler can already replace the durable session.
-		session.registerSessionChangeCallback(() => this.#rememberHandleSession(record));
-		session.setClientBridge({
-			...createAcpClientBridge(this.#connection, record.protocolSessionId, this.#clientCapabilities),
-			get deferAgentInitiatedTurns() {
-				const promptTurn = record.promptTurn;
-				return !promptTurn || promptTurn.settled || promptTurn.cancelRequested;
-			},
+		session.registerSessionChangeCallback(() => {
+			this.#rememberHandleSession(record);
+			this.#abandonAgentTurn(record);
 		});
+		const { agentTurns } = this.#ompCapabilities;
+		const bridge = createAcpClientBridge(
+			this.#connection,
+			record.protocolSessionId,
+			this.#clientCapabilities,
+			agentTurns,
+		);
+		session.setClientBridge(
+			agentTurns
+				? bridge
+				: {
+						...bridge,
+						get deferAgentInitiatedTurns() {
+							const promptTurn = record.promptTurn;
+							return !promptTurn || promptTurn.settled || promptTurn.cancelRequested;
+						},
+					},
+		);
 		// Client-declared servers live in `record.mcpManager`, not the session's
 		// own (ACP sessions run with `enableMCP: false`); read it live so every
 		// reconfiguration's `refreshMCPTools` rebuild renders its instructions.
@@ -1950,6 +2242,7 @@ export class AcpAgent implements Agent {
 		try {
 			const unsubscribeEvents = session.subscribe(event => {
 				this.#handleLifetimeEvent(record, event);
+				this.#routeTurnEvent(record, event);
 			});
 			record.lifetimeUnsubscribe = unsubscribeEvents;
 			await this.#configureExtensions(record);
@@ -1975,6 +2268,8 @@ export class AcpAgent implements Agent {
 			mcpRefreshChain: undefined,
 			pendingMcpStartupChunks: [],
 			promptTurn: undefined,
+			agentTurn: undefined,
+			heldTurnEvents: this.#ompCapabilities.turnReports ? [] : undefined,
 			promptQueue: { promise: Promise.resolve(), release: undefined },
 			liveMessageId: undefined,
 			liveMessageProgress: undefined,
@@ -2014,6 +2309,8 @@ export class AcpAgent implements Agent {
 				},
 			};
 		} else {
+			// The compaction aborted the live run while it was detached from the session's events.
+			if (event.type === "manual_compaction_start") this.#abandonAgentTurn(record);
 			if (
 				record.lifetimeUpdatesReady &&
 				(event.type === "thinking_level_changed" || event.type === "model_changed")
@@ -2041,6 +2338,7 @@ export class AcpAgent implements Agent {
 		const pending = record.pendingCompactionNotifications;
 		record.pendingCompactionNotifications = undefined;
 		for (const notification of pending ?? []) this.#deliverCompactionNotification(record, notification);
+		this.#releaseTurnEvents(record);
 	}
 
 	#trackLifetimeDelivery(record: ManagedSessionRecord, eventType: string, delivery: Promise<void>): void {
@@ -2102,7 +2400,35 @@ export class AcpAgent implements Agent {
 		if (!promptTurn || promptTurn.settled || promptTurn.cancelRequested) {
 			return;
 		}
+		if (this.#ompCapabilities.turnReports) {
+			if (event.type === "agent_start") promptTurn.report ??= createTurnReport("client");
+			if (promptTurn.report) this.#noteTurnEvent(record, promptTurn.report, event);
+		}
+		if (event.type !== "agent_end") {
+			await this.#deliverTurnEvent(record, promptTurn, event);
+			return;
+		}
 
+		await this.#flushMissedFinalAssistantText(record, event);
+		await this.#flushUnreportedTurnError(record, promptTurn, event);
+		await this.#emitEndOfTurnUpdates(record);
+		await this.#waitForAcpPromptIdle(record);
+		record.liveMessageId = undefined;
+		record.liveMessageProgress = undefined;
+		// Runs that followed inside this prompt supersede this one's outcome in a turn report.
+		const reply = lastAssistantMessage(promptTurn.report?.lastEnd ?? event);
+		this.#finishPrompt(record, {
+			stopReason: this.#resolveStopReason(reply, promptTurn.cancelRequested),
+			usage: this.#buildTurnUsage(promptTurn.usageBaseline, record.session.sessionManager.getUsageStatistics()),
+		});
+	}
+
+	/** Send the session updates an event maps to, for a client prompt's turn and an agent turn alike. */
+	async #deliverTurnEvent(
+		record: ManagedSessionRecord,
+		turn: Pick<TurnReport, "errorTextDelivery">,
+		event: AgentSessionEvent,
+	): Promise<void> {
 		if (event.type === "tool_execution_start" || event.type === "tool_execution_update") {
 			record.toolArgsById.set(event.toolCallId, event.args);
 		}
@@ -2136,8 +2462,8 @@ export class AcpAgent implements Agent {
 					() => true,
 					() => false,
 				);
-				const prior = promptTurn.errorTextDelivery;
-				promptTurn.errorTextDelivery = prior ? Promise.all([prior, outcome]).then(([a, b]) => a || b) : outcome;
+				const prior = turn.errorTextDelivery;
+				turn.errorTextDelivery = prior ? Promise.all([prior, outcome]).then(([a, b]) => a || b) : outcome;
 			}
 			await delivery;
 		}
@@ -2145,19 +2471,6 @@ export class AcpAgent implements Agent {
 			record.toolArgsById.delete(event.toolCallId);
 		}
 		this.#clearLiveAssistantMessageAfterEvent(record, event);
-
-		if (event.type === "agent_end") {
-			await this.#flushMissedFinalAssistantText(record, event);
-			await this.#flushUnreportedTurnError(record, event);
-			await this.#emitEndOfTurnUpdates(record);
-			await this.#waitForAcpPromptIdle(record);
-			record.liveMessageId = undefined;
-			record.liveMessageProgress = undefined;
-			this.#finishPrompt(record, {
-				stopReason: this.#resolveStopReason(event, promptTurn.cancelRequested),
-				usage: this.#buildTurnUsage(promptTurn.usageBaseline, record.session.sessionManager.getUsageStatistics()),
-			});
-		}
 	}
 
 	/**
@@ -2217,9 +2530,10 @@ export class AcpAgent implements Agent {
 	 */
 	async #flushUnreportedTurnError(
 		record: ManagedSessionRecord,
-		event: Extract<AgentSessionEvent, { type: "agent_end" }>,
+		turn: Pick<TurnReport, "errorTextDelivery">,
+		event: AgentEndEvent,
 	): Promise<void> {
-		const streamedDelivery = record.promptTurn?.errorTextDelivery;
+		const streamedDelivery = turn.errorTextDelivery;
 		if (streamedDelivery && (await streamedDelivery)) {
 			return;
 		}
@@ -2308,41 +2622,95 @@ export class AcpAgent implements Agent {
 			return;
 		}
 		promptTurn.settled = true;
-		promptTurn.unsubscribe?.();
 		// Keep the slot occupied until cancel cleanup finishes — `#runCancelCleanup`
 		// evicts the slot in its finally block once both flags say it's safe.
 		if (!promptTurn.cleanup && record.promptTurn === promptTurn) {
 			record.promptTurn = undefined;
 		}
+		const answer = response ?? { stopReason: "end_turn" };
+		if (this.#ompCapabilities.turnReports) {
+			const turnError = this.#reportPromptEnd(record, promptTurn, answer.stopReason, error);
+			if (turnError) answer._meta = { ...answer._meta, omp: { error: turnError } };
+		}
 		if (error !== undefined) {
 			promptTurn.reject(error);
 			return;
 		}
-		promptTurn.resolve(response ?? { stopReason: "end_turn" });
+		promptTurn.resolve(answer);
+	}
+
+	/** Report the end of a settling prompt's turn, and return why it did not end cleanly. */
+	#reportPromptEnd(
+		record: ManagedSessionRecord,
+		promptTurn: PromptTurnState,
+		stopReason: PromptResponse["stopReason"],
+		failure: unknown,
+	): TurnError | undefined {
+		const { report } = promptTurn;
+		const error: TurnError | undefined =
+			failure === undefined
+				? this.#turnError(stopReason, lastAssistantMessage(report?.lastEnd))
+				: { kind: "internal", message: failure instanceof Error ? failure.message : String(failure) };
+		if (!report) return error;
+		if (report.running && !promptTurn.cancelRequested && record.session.isStreaming) {
+			// A command can answer before the run it started ends. That turn goes on without the prompt.
+			record.agentTurn = report;
+			return error;
+		}
+		this.#trackLifetimeDelivery(
+			record,
+			"_omp/turn/end",
+			this.#sendTurnEnd(record, report, { stopReason, error, endedAt: Date.now() }),
+		);
+		return error;
+	}
+
+	/** Why a turn that ended with `stopReason` did not end cleanly; undefined for a clean end. */
+	#turnError(stopReason: PromptResponse["stopReason"], reply: AssistantMessage | undefined): TurnError | undefined {
+		if (stopReason === "cancelled") {
+			const message =
+				reply?.stopReason === "aborted" && !isSilentAbort(reply) ? reply.errorMessage : USER_INTERRUPT_LABEL;
+			return { kind: "aborted", message: message ?? USER_INTERRUPT_LABEL };
+		}
+		if (stopReason === "max_tokens") {
+			return { kind: "length", message: reply?.errorMessage ?? "The reply reached its output token limit" };
+		}
+		if (reply?.stopReason !== "error") return undefined;
+		// Classified on a copy: the classifier writes its result back.
+		const errorId = AIError.classifyMessage({ ...reply });
+		return {
+			kind: stopReason === "refusal" ? "refusal" : "provider",
+			message: reply.errorMessage ? stripRawHttpRequestDiagnostics(reply.errorMessage) : "Provider request failed",
+			status: reply.errorStatus,
+			provider: reply.provider,
+			model: reply.model,
+			retryable: AIError.is(errorId, AIError.Flag.Transient),
+		};
 	}
 
 	#resolveStopReason(
-		event: Extract<AgentSessionEvent, { type: "agent_end" }>,
+		lastAssistant: AssistantMessage | undefined,
 		cancelRequested: boolean,
 	): PromptResponse["stopReason"] {
 		if (cancelRequested) {
 			return "cancelled";
 		}
-		const lastAssistant = [...event.messages]
-			.reverse()
-			.find((message): message is AssistantMessage => message.role === "assistant");
-		const reason = lastAssistant?.stopReason;
-		switch (reason) {
+		switch (lastAssistant?.stopReason) {
 			case "aborted":
 				return "cancelled";
 			case "length":
 				return "max_tokens";
 			case "error": {
-				const errorMessage = lastAssistant?.errorMessage ?? "";
-				if (/content[_ ]?filter|refus(al|ed)/i.test(errorMessage)) {
-					return "refusal";
-				}
-				return "end_turn";
+				// Backport of upstream b6c5b030b179 (`#resolvePromptOutcome`); drop it when the base has that
+				// commit. A refused connection is a transport failure, not a model refusal. Upstream also
+				// reads a bare "refused" as a refusal unless the error is transient, but an error that
+				// carries a client-error status never is: a 400 "connection refused" would be a refusal.
+				const { errorMessage = "", stopDetails } = lastAssistant;
+				return stopDetails?.type === "refusal" ||
+					stopDetails?.type === "sensitive" ||
+					/content[_ ]?filter|\brefusal\b/i.test(errorMessage)
+					? "refusal"
+					: "end_turn";
 			}
 			default:
 				return "end_turn";
@@ -3502,6 +3870,8 @@ export class AcpAgent implements Agent {
 		} catch (error) {
 			logger.warn("Failed to dispose ACP session", { error });
 		}
+		// Its events stopped above, so the run that the disposal aborted reports no end here.
+		if (!this.#connection.signal.aborted) this.#abandonAgentTurn(record);
 	}
 
 	async #disposeStandaloneSession(session: AgentSession, reason?: postmortem.Reason): Promise<void> {
