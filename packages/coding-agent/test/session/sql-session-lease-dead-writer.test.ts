@@ -2,7 +2,8 @@
  * On PostgreSQL a process that dies during an append can leave its write open on the server.
  * The fence's locks stop every claim, however stale the dead holder's heartbeat.
  * The idle timeout frees those locks so a restarted process can claim the session within
- * its open's wait. A live holder keeps the session even if its own stalled append times out.
+ * its open's wait. A live holder keeps the session when the server ends its stalled append,
+ * and the append's retry on a fresh, fenced connection lands it once.
  */
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
@@ -235,6 +236,85 @@ function dyingClient(client: SqlSessionStorageClient, fence?: RegExp): DyingClie
 	};
 }
 
+interface ObservedAppendAttempts {
+	armed: boolean;
+	fencedConnections: number;
+	idleEnds: number;
+	endedClosed: number;
+	endedReleased: number;
+	freshCommitted: number;
+	freshReleased: number;
+}
+
+interface ObservedAppendClient {
+	readonly client: SqlSessionStorageClient;
+	readonly observed: ObservedAppendAttempts;
+}
+
+function observeAppendAttempts(client: SqlSessionStorageClient, fence: RegExp): ObservedAppendClient {
+	const reserve = client.reserve?.bind(client);
+	if (!reserve) throw new Error("PostgreSQL test clients must support reserve()");
+	const observed: ObservedAppendAttempts = {
+		armed: false,
+		fencedConnections: 0,
+		idleEnds: 0,
+		endedClosed: 0,
+		endedReleased: 0,
+		freshCommitted: 0,
+		freshReleased: 0,
+	};
+	return {
+		observed,
+		client: {
+			options: client.options,
+			unsafe: (query, values) => client.unsafe(query, values),
+			transaction: callback => client.transaction(callback),
+			end: () => client.end?.() ?? Promise.resolve(),
+			async reserve() {
+				const connection = await reserve();
+				let isAppend = false;
+				let gotIdleEnd = false;
+				let committed = false;
+				return {
+					async unsafe(query, values) {
+						// Heartbeats share this client and can fail during the stall: only the append's fenced
+						// opening marks a connection as the append's.
+						if (observed.armed && !isAppend && fence.test(query)) {
+							isAppend = true;
+							observed.fencedConnections++;
+						}
+						try {
+							const answer = await connection.unsafe(query, values);
+							if (isAppend && !gotIdleEnd && query.trim() === "COMMIT" && answer.command === "COMMIT") {
+								committed = true;
+								observed.freshCommitted++;
+							}
+							return answer;
+						} catch (err) {
+							if (isAppend && err instanceof Error && "errno" in err && err.errno === "25P03") {
+								gotIdleEnd = true;
+								observed.idleEnds++;
+							}
+							throw err;
+						}
+					},
+					release() {
+						if (isAppend) {
+							if (gotIdleEnd) observed.endedReleased++;
+							else if (committed) observed.freshReleased++;
+						}
+						return connection.release();
+					},
+					close() {
+						if (isAppend && gotIdleEnd) observed.endedClosed++;
+						return connection.close();
+					},
+				};
+			},
+		},
+	};
+}
+
 for (const { adapter, url } of ROW_LEASE_BACKENDS.filter(backend => backend.adapter === "postgres")) {
 	describe.skipIf(!url)(`SqlSessionStorage claim after its holder died inside a write (${adapter})`, () => {
 		it("lets the restarted process take the session within its open's wait", async () => {
@@ -319,20 +399,24 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS.filter(backend => backend.adap
 			const lease = STALL_LEASE;
 			const fence = appendFence(db);
 			let gate: GatedClient | undefined;
+			let observed: ObservedAppendAttempts | undefined;
 			const holder = await db.open({
 				lease,
 				wrap: client => {
 					gate = gatedClient(client, fence);
-					return gate.client;
+					const watched = observeAppendAttempts(gate.client, fence);
+					observed = watched.observed;
+					return watched.client;
 				},
 			});
-			if (!gate) throw new Error("the holder's client was not wrapped");
+			if (!gate || !observed) throw new Error("the holder's client was not wrapped");
 			const claimant = await db.open({ lease, load: false });
 			const file = sessionFile(db);
 			const release = await holder.acquireSessionClaim?.(ID, file);
 			expect(typeof release).toBe("function");
 			await holder.writeText(file, transcript(ID, "seed for the stalled append"));
 			const [before] = await db.leases(ID);
+			observed.armed = true;
 			gate.close();
 			const written = append(holder, file, "stalled append").then(
 				() => null,
@@ -344,18 +428,39 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS.filter(backend => backend.adap
 				await Bun.sleep(6000);
 				gate.open();
 				const outcome = await written;
+				observed.armed = false;
 				const claim = await taken;
 				claim?.();
 				const [after] = await db.leases(ID);
 				expect({
+					idleEnds: observed.idleEnds,
+					endedClosed: observed.endedClosed,
+					endedReleased: observed.endedReleased,
+				}).toEqual({ idleEnds: 1, endedClosed: 1, endedReleased: 0 });
+				expect({
 					claim,
-					writeFailed: outcome instanceof Error,
+					outcome,
 					holderKept: after?.holder === before?.holder && (after?.ageMs ?? Infinity) < lease.expiryMs,
-				}).toEqual({ claim: null, writeFailed: true, holderKept: true });
+					fencedConnections: observed.fencedConnections,
+					freshCommitted: observed.freshCommitted,
+					freshReleased: observed.freshReleased,
+				}).toEqual({
+					claim: null,
+					outcome: null,
+					holderKept: true,
+					fencedConnections: 2,
+					freshCommitted: 1,
+					freshReleased: 1,
+				});
 				await append(holder, file, "later append");
 				const row = await db.row(file);
-				expect(row?.content).toContain('"id":"later append"');
-				expect(row?.content).not.toContain('"id":"stalled append"');
+				const records = Bun.JSONL.parse(row?.content ?? "") as Array<{ type?: string; id?: string }>;
+				expect(records.map(record => ({ type: record.type, id: record.id }))).toEqual([
+					{ type: "session", id: ID },
+					{ type: "message", id: "m1" },
+					{ type: "message", id: "stalled append" },
+					{ type: "message", id: "later append" },
+				]);
 			} finally {
 				gate.open();
 				await written;
