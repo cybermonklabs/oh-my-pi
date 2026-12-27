@@ -169,25 +169,54 @@ function journalBinding(registry: AgentRegistryApi, name: string, root: string):
 	return { ref: bound, instanceId: refInstanceId(bound) };
 }
 
-/** Record a send's address: see {@link SendAddress}. Each name is looked up once, or taken as the caller resolved it. */
-async function captureAddress(deps: SendContext, params: SendParams): Promise<SendAddress> {
+/** A send's address as the send starts ({@link captureAddress}). */
+interface CapturedAddress {
+	/**
+	 * The instance of each leg decided as the send starts, with no roster call: the same value `address` records
+	 * for that leg, from the same lookup. A leg left out is decided later (a record whose tree the sender has to
+	 * check), or was not addressed (no holder).
+	 */
+	atStart: Record<string, string>;
+	address: Promise<SendAddress>;
+}
+
+/**
+ * Record a send's address: see {@link SendAddress}. Each name is looked up once, or taken as the caller resolved
+ * it, and each leg's instance is read from that lookup once. Only a leg whose record has no live session but a
+ * journal waits for the sender's tree; every other leg is decided before this returns.
+ */
+function captureAddress(deps: SendContext, params: SendParams): CapturedAddress {
 	const { registry, senderId, senderInstanceId } = deps;
 	const to = params.to.trim();
-	const toInstances = new Map<string, string>();
 	// Each leg is read right after its lookup, before any other registry call (the root below makes some).
 	const legs: Array<[string, ResolvedRecipient | undefined]> =
 		to === "all"
 			? registry.listVisibleTo(senderId).map(ref => [ref.id, resolvedRecipient(ref)])
 			: [[to, params.resolved !== undefined ? (params.resolved ?? undefined) : resolvedRecipient(registry.get(to))]];
+	const atStart: Record<string, string> = {};
 	// Only a record with no live session is tested against the sender's tree, so the root (a roster call of its
 	// own) is resolved only when one of the legs is such a record: a send to a live peer waits for nothing.
-	const needsRoot = legs.some(([, resolved]) => resolved && !resolved.live && resolved.sessionFile);
-	const root = needsRoot ? await senderRoot(deps) : undefined;
+	const later: Array<[string, ResolvedRecipient]> = [];
 	for (const [target, resolved] of legs) {
-		const instance = addressOf(registry, target, resolved, root);
-		if (instance !== undefined) toInstances.set(target, instance);
+		if (resolved && !resolved.live && resolved.sessionFile) {
+			later.push([target, resolved]);
+			continue;
+		}
+		const instance = addressOf(registry, target, resolved);
+		if (instance !== undefined) atStart[target] = instance;
 	}
-	return { targets: legs.map(([target]) => target), fromInstance: senderInstanceId, toInstances };
+	const address = (async (): Promise<SendAddress> => {
+		const toInstances = new Map(Object.entries(atStart));
+		if (later.length > 0) {
+			const root = await senderRoot(deps);
+			for (const [target, resolved] of later) {
+				const instance = addressOf(registry, target, resolved, root);
+				if (instance !== undefined) toInstances.set(target, instance);
+			}
+		}
+		return { targets: legs.map(([target]) => target), fromInstance: senderInstanceId, toInstances };
+	})();
+	return { atStart, address };
 }
 
 /**
@@ -221,19 +250,21 @@ export function enqueueSend(
 		const sendingRun = captureSendingRun(deps);
 		// The address is recorded here, on the sender's thread: its legs and their instances are read before the
 		// first await inside, so nothing that takes a name after this call can become the recipient.
-		const address = captureAddress(deps, params);
+		const { atStart, address } = captureAddress(deps, params);
 		const targets = broadcast ? registry.listVisibleTo(from).map(ref => ref.id) : [to];
 		const lookupRoot =
 			!broadcast && sessionFileHint && storage && !(storage instanceof FileSessionStorage) && !registry.get(to)
 				? () => resolveRosterRoot(registry, sessionFileHint, storage)
 				: undefined;
-		// The queue entry carries the run its delivered message will: a wake turn counts a reply still queued as its
-		// answer only when one of its own runs queued it.
+		// The queue entry carries the run its delivered message will, and the address this send captured: a wake
+		// turn counts a reply still queued as its answer only when one of its own runs queued it, for the
+		// conversation that answer was addressed to.
 		const sequence = IrcBus.global().trackQueuedSend(from, targets, settled.promise, {
 			broadcast,
 			sessionFileHint: broadcast ? undefined : sessionFileHint,
 			lookupRoot,
 			run: sendingRun,
+			toInstances: atStart,
 		});
 		jobId = manager.register(
 			"message",
@@ -276,7 +307,7 @@ export async function executeSend(
 	if (invalid) return invalid;
 	// Both are read where the send starts, before its first await: the sending run, then the address.
 	const sendingRun = captureSendingRun(deps);
-	return await deliverSend(deps, params, await captureAddress(deps, params), sendingRun);
+	return await deliverSend(deps, params, await captureAddress(deps, params).address, sendingRun);
 }
 
 function validateSend(deps: SendContext, params: SendParams): AgentToolResult<CoordinationDetails> | undefined {

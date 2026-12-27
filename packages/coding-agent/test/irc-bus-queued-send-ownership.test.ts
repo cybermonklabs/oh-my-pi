@@ -1,7 +1,7 @@
 /**
- * What a queued reply answers: the run that queued it, and the recipient conversation it was addressed to
- * (`IrcBus.pendingReplyRunsSince`), read the way a wake turn's relay reads a sent one. A reply counts as pending
- * or as sent, never as both.
+ * What a queued reply answers: the run that queued it, and the recipient conversation its sender addressed it to
+ * (`IrcBus.repliesSince`), read in one step with what that run sent. A reply counts as queued or as sent, never as
+ * both, and a leg still being probed as an alias holds up ordering only while it is in flight.
  */
 import { afterEach, beforeEach, expect, it } from "bun:test";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
@@ -41,58 +41,104 @@ function hold(instanceId: string): void {
 	});
 }
 
-it("counts a queued reply for the conversation it was addressed to, not a later holder of the name", async () => {
+it("counts a queued reply for the conversation its sender addressed it to, not a later holder of the name", async () => {
 	// If this regresses, a wake turn whose own run queued a reply to the parent conversation it was answering
 	// reads a reply addressed to the parent's replacement as that conversation's answer, and a report-less wake
 	// completes the job of a conversation it never answered.
 	const bus = IrcBus.global();
 	hold("conversation-A");
 	const settled = Promise.withResolvers<void>();
-	bus.trackQueuedSend(SENDER, [RECIPIENT], settled.promise, { run: RUN });
+	bus.trackQueuedSend(SENDER, [RECIPIENT], settled.promise, {
+		run: RUN,
+		toInstances: { [RECIPIENT]: "conversation-A" },
+	});
+	// A leg its sender could not address answers nobody, whoever holds the name later.
+	bus.trackQueuedSend(SENDER, ["Nobody"], settled.promise, { run: { ...RUN, run: 2 } });
 	// The name moves to another conversation while the reply is still in the queue.
 	hold("conversation-B");
 	try {
 		expect({
-			addressed: bus.pendingReplyRunsSince(SENDER, RECIPIENT, 0, RUN.sessionKey, "conversation-A"),
-			replacement: bus.pendingReplyRunsSince(SENDER, RECIPIENT, 0, RUN.sessionKey, "conversation-B"),
-			byName: bus.pendingReplyRunsSince(SENDER, RECIPIENT, 0, RUN.sessionKey),
-			otherSession: bus.pendingReplyRunsSince(SENDER, RECIPIENT, 0, "another-session", "conversation-A"),
+			addressed: bus.repliesSince(SENDER, RECIPIENT, 0, RUN.sessionKey, "conversation-A").queued,
+			replacement: bus.repliesSince(SENDER, RECIPIENT, 0, RUN.sessionKey, "conversation-B").queued,
+			byName: bus.repliesSince(SENDER, RECIPIENT, 0, RUN.sessionKey).queued,
+			otherSession: bus.repliesSince(SENDER, RECIPIENT, 0, "another-session", "conversation-A").queued,
+			unaddressed: bus.repliesSince(SENDER, "Nobody", 0, RUN.sessionKey).queued,
 		}).toEqual({
 			addressed: [RUN.run],
 			replacement: [],
 			byName: [RUN.run],
 			otherSession: [],
+			unaddressed: [],
 		});
 	} finally {
 		settled.resolve();
 	}
 });
 
+it("ends the ordering wait of a leg whose alias never resolved when that leg ends", async () => {
+	// If this regresses, a peer relay waits behind a settled leg for an alias probe that may never answer.
+	const bus = IrcBus.global();
+	hold("conversation-A");
+	AgentRegistry.global().register({
+		id: RECIPIENT,
+		displayName: RECIPIENT,
+		kind: "sub",
+		status: "idle",
+		sessionFile: "/tmp/root/Alias.jsonl",
+		session: { ...createSessionDefaults(), instanceId: "conversation-A" } as unknown as AgentSession,
+	});
+	const settled = Promise.withResolvers<void>();
+	const probing = Promise.withResolvers<void>();
+	// The probe of this leg's name never answers: only the leg's own end can end the wait.
+	bus.trackQueuedSend(SENDER, ["Alias"], settled.promise, {
+		run: RUN,
+		sessionFileHint: "/tmp/root/Sender.jsonl",
+		lookupRoot: () => {
+			probing.resolve();
+			return new Promise<string>(() => {});
+		},
+	});
+	const waits = bus.pendingReplyDeliveries(SENDER, RECIPIENT, 0);
+	expect(waits).toHaveLength(1);
+	await probing.promise;
+	// A leg still in flight, with its recipient unknown, holds ordering and answers nobody.
+	expect(bus.repliesSince(SENDER, RECIPIENT, 0, RUN.sessionKey, "conversation-A").queued).toEqual([]);
+	settled.resolve();
+	// The wait must end with the leg; if it waits for the probe, this await never returns and the row times out.
+	await waits[0];
+	expect(bus.pendingReplyDeliveries(SENDER, RECIPIENT, 0)).toHaveLength(0);
+});
+
 it("counts a reply as pending or as sent, never as both", async () => {
-	// If this regresses, one reserved leg answers both `pendingReplyRunsSince` and `sentRunsSince` between its
-	// receipt and its job settling, so a wake turn's relay reads one reply as two.
+	// If this regresses, one reserved leg answers both halves of `repliesSince` between its receipt and its job
+	// settling, so a wake turn's relay reads one reply as two.
 	const bus = IrcBus.global();
 	hold("conversation-A");
 	const release = bus.holdSentMarks(SENDER);
 	const settled = Promise.withResolvers<void>();
-	const sequence = bus.trackQueuedSend(SENDER, [RECIPIENT], settled.promise, { run: RUN });
+	const sequence = bus.trackQueuedSend(SENDER, [RECIPIENT], settled.promise, {
+		run: RUN,
+		toInstances: { [RECIPIENT]: "conversation-A" },
+	});
 	try {
-		const queuedOnly = {
-			pending: bus.pendingReplyRunsSince(SENDER, RECIPIENT, 0, RUN.sessionKey, "conversation-A"),
-			sent: bus.sentRunsSince(SENDER, RECIPIENT, 0, RUN.sessionKey, "conversation-A"),
-		};
-		const receipt = await bus.send({ from: SENDER, to: RECIPIENT, body: "the reply", sequence, run: RUN });
+		const queuedOnly = bus.repliesSince(SENDER, RECIPIENT, 0, RUN.sessionKey, "conversation-A");
+		const receipt = await bus.send({
+			from: SENDER,
+			to: RECIPIENT,
+			body: "the reply",
+			sequence,
+			run: RUN,
+			toInstance: "conversation-A",
+		});
 		expect(receipt.outcome).not.toBe("failed");
 		// The job that owns the reservation has not settled: the leg is still in the queue table.
 		expect({
 			queuedOnly,
 			// After the receipt, and before the reservation closes.
-			pending: bus.pendingReplyRunsSince(SENDER, RECIPIENT, 0, RUN.sessionKey, "conversation-A"),
-			sent: bus.sentRunsSince(SENDER, RECIPIENT, 0, RUN.sessionKey, "conversation-A"),
+			delivered: bus.repliesSince(SENDER, RECIPIENT, 0, RUN.sessionKey, "conversation-A"),
 		}).toEqual({
-			queuedOnly: { pending: [RUN.run], sent: [] },
-			pending: [],
-			sent: [RUN.run],
+			queuedOnly: { queued: [RUN.run], sent: [] },
+			delivered: { queued: [], sent: [RUN.run] },
 		});
 	} finally {
 		settled.resolve();
