@@ -708,15 +708,13 @@ const fn cancelled_result(reason: AbortReason, output_incomplete: bool) -> Shell
 /// (a later segment of a chain) starts.
 #[derive(Default)]
 struct RunDeadline {
-	phase:        AtomicU8,
+	phase:      AtomicU8,
 	/// Cancelled once the deadline has passed.
-	past:         CancellationToken,
+	past:       CancellationToken,
 	/// A drain stalled past the deadline and its output was dropped.
-	dropped:      AtomicBool,
+	dropped:    AtomicBool,
 	/// Some output was discarded during finite reader shutdown.
-	incomplete:   AtomicBool,
-	/// Without a run deadline, retain the finite post-exit shutdown bound.
-	has_deadline: bool,
+	incomplete: AtomicBool,
 }
 
 impl RunDeadline {
@@ -726,10 +724,6 @@ impl RunDeadline {
 	const DRAINING: u8 = 1;
 	/// The deadline has passed.
 	const PAST: u8 = 2;
-
-	fn new(ct: &CancelToken) -> Self {
-		Self { has_deadline: ct.has_deadline(), ..Self::default() }
-	}
 
 	/// Before a command starts: false once the deadline has passed.
 	fn start_command(&self) -> bool {
@@ -779,11 +773,13 @@ impl std::fmt::Display for DeadlinePassed {
 impl std::error::Error for DeadlinePassed {}
 
 /// Past a run's deadline, a stalled consumer gets `DRAIN_STALL` to take its
-/// next chunk. Without a deadline, retain the finite reader-shutdown bound.
+/// next chunk. Before the deadline, and in a run with none, the drain waits
+/// at its consumer's pace.
 const DRAIN_STALL: Duration = CANCEL_RUN_GRACE;
 
-/// Drain stopped readers at their consumer's pace before a configured
-/// deadline, then with a per-chunk stall bound. Without a deadline, or after
+/// Drain stopped readers at their consumer's pace until a configured
+/// deadline passes, then with a per-chunk stall bound; a run with no
+/// deadline drains at its consumer's pace until it is aborted. After
 /// explicit cancellation, shutdown has a fixed total bound even when output
 /// keeps arriving. `None` tells the caller to abort the readers; every such
 /// loss is recorded in `deadline`.
@@ -794,15 +790,10 @@ async fn drain_readers<F: Future>(
 	cancel: &CancellationToken,
 ) -> Option<F::Output> {
 	tokio::pin!(readers);
-	let stall_for = if deadline.has_deadline {
-		DRAIN_STALL
-	} else {
-		CANCEL_READER_GRACE
-	};
-	let stall = time::sleep(stall_for);
+	let stall = time::sleep(DRAIN_STALL);
 	let shutdown = time::sleep(CANCEL_READER_GRACE);
 	tokio::pin!(stall, shutdown);
-	let mut armed = !deadline.has_deadline;
+	let mut armed = false;
 	let mut stopping = false;
 	let mut activity_open = true;
 	loop {
@@ -810,7 +801,7 @@ async fn drain_readers<F: Future>(
 			output = &mut readers => return Some(output),
 			msg = activity.recv_async(), if activity_open => {
 				activity_open = msg.is_ok();
-				if activity_open && armed && deadline.has_deadline {
+				if activity_open && armed {
 					stall.as_mut().reset(time::Instant::now() + DRAIN_STALL);
 				}
 			}
@@ -907,7 +898,7 @@ async fn run_shell_session(
 ) -> Result<ShellRunResult> {
 	let tokio_cancel = CancellationToken::new();
 	let run = abort_state.next_run();
-	let deadline = Arc::new(RunDeadline::new(ct));
+	let deadline = Arc::new(RunDeadline::default());
 	let mut run_task = tokio::spawn({
 		let session = session.clone();
 		let abort_state = abort_state.clone();
@@ -970,7 +961,7 @@ async fn run_shell_oneshot(
 	ct: CancelToken,
 ) -> Result<ShellExecuteResult> {
 	let tokio_cancel = CancellationToken::new();
-	let deadline = Arc::new(RunDeadline::new(&ct));
+	let deadline = Arc::new(RunDeadline::default());
 	let mut task = tokio::spawn({
 		let tokio_cancel = tokio_cancel.clone();
 		let deadline = deadline.clone();
@@ -1000,7 +991,7 @@ async fn run_shell_oneshot_streams(
 	ct: CancelToken,
 ) -> Result<ShellExecuteResult> {
 	let tokio_cancel = CancellationToken::new();
-	let deadline = Arc::new(RunDeadline::new(&ct));
+	let deadline = Arc::new(RunDeadline::default());
 	let mut task = tokio::spawn({
 		let tokio_cancel = tokio_cancel.clone();
 		let deadline = deadline.clone();
@@ -2109,12 +2100,13 @@ async fn run_shell_command_once(
 	// The foreground command can complete while background jobs keep the
 	// stdout/stderr pipe open. Don't hang forever waiting for EOF: once the
 	// pipe has been quiet for a short period, stop waiting for more. That
-	// cancel ends the wait, not the drain of bytes already written. With a
-	// configured deadline the consumer sets the pace until it passes, then
-	// `DRAIN_STALL` bounds inactivity. Without a deadline, or after explicit
-	// cancellation, reader shutdown stays finite and records lost output.
-	// Cancelled commands keep their readers open for TERM traps until EOF or
-	// the cancel bridge releases them (`CANCEL_READER_GRACE`).
+	// cancel ends the wait, not the drain of bytes already written. The
+	// consumer sets the pace until a configured deadline passes, then
+	// `DRAIN_STALL` bounds inactivity; a run with no deadline waits at its
+	// pace until it is aborted. After explicit cancellation, reader shutdown
+	// stays finite and records lost output. Cancelled commands keep their
+	// readers open for TERM traps until EOF or the cancel bridge releases them
+	// (`CANCEL_READER_GRACE`).
 	const POST_EXIT_IDLE: Duration = Duration::from_millis(250);
 	const POST_EXIT_MAX: Duration = Duration::from_secs(2);
 

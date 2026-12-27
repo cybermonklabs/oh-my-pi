@@ -1274,13 +1274,19 @@ mod tests {
 		);
 	}
 
-	/// A healthy pump cannot recover bytes left unread when core's bounded
-	/// shutdown aborts a backpressured reader. Both shell entrypoints must keep
-	/// that loss flag even when every accepted bridge chunk is forwarded.
+	/// A healthy pump cannot recover bytes left unread when core ends the
+	/// drain of a backpressured reader. Both shell entrypoints must keep that
+	/// loss flag even when every accepted bridge chunk is forwarded.
 	#[cfg(target_os = "linux")]
 	#[tokio::test(flavor = "multi_thread")]
 	async fn await_drain_preserves_core_incompleteness_after_a_clean_pump_drain() {
 		use std::os::fd::AsRawFd as _;
+
+		// Without a deadline core drains at its consumer's pace, and the held
+		// forward would hold the run. Past this one, core ends the stalled
+		// drain after its 2 s stall bound: long after the command ended, and
+		// well inside the `FORWARD_STALL_TIMEOUT / 2` bound below.
+		const DEADLINE: Duration = Duration::from_secs(5);
 
 		// As in core's output_drain::pipe_capacity, measure a real pipe rather
 		// than assuming a kernel default. Core uses the same std::io::pipe.
@@ -1340,14 +1346,14 @@ mod tests {
 						.run(
 							CoreShellRunOptions { command: command.clone(), ..Default::default() },
 							Some(tx),
-							CancelToken::default(),
+							CancelToken::with_timeout(Some(DEADLINE)),
 						)
 						.await
 				} else {
 					super::core_execute_shell(
 						super::CoreShellExecuteOptions { command: command.clone(), ..Default::default() },
 						Some(tx),
-						CancelToken::default(),
+						CancelToken::with_timeout(Some(DEADLINE)),
 					)
 					.await
 				}
