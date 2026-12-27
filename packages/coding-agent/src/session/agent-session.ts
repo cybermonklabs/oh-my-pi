@@ -2305,7 +2305,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  incremented, so `isStreaming` alone cannot tell a host that a submission is admitted. */
 	#admittedSubmissionCount = 0;
 	#admittedSubmissionsSettled: PromiseWithResolvers<void> | undefined;
-	/** Run-local admission wait; stale aside normalization still belongs to the full submission drain above. */
+	/** Run-local admission wait; excluded aside admissions (replaced transcript or ACP-deferred) still belong to the full submission drain above. */
 	#admittedRunSubmissionsSettled: PromiseWithResolvers<void> | undefined;
 	/** Steers accepted but still being prepared (mentions, images) before they reach the agent queue. */
 	readonly #preparingSteers = new Set<Promise<void>>();
@@ -3417,16 +3417,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#scheduleRunCheck();
 	}
 
-	/** Ignore a still-preparing aside whose transcript was replaced. */
+	/** ACP-deferred asides need the client's next prompt; neither they nor old-transcript asides can resume this run. */
 	#inactiveAsideAdmissionCount(): number {
 		let count = 0;
+		const deferAsideTurns = this.#clientBridge?.deferAgentInitiatedTurns === true;
 		for (const aside of this.#admittedTurnRequestingAsides) {
-			if (aside.sessionGeneration !== this.#sessionGeneration) count++;
+			if (deferAsideTurns || aside.sessionGeneration !== this.#sessionGeneration) count++;
 		}
 		return count;
 	}
 
-	/** Admitted work for this run, excluding asides invalidated by a transcript change. */
+	/** Only admissions that can resume this run hold it open; the full submission drain still tracks every send. */
 	#hasAdmittedRunSubmission(): boolean {
 		return this.#admittedSubmissionCount > 0 && this.#admittedSubmissionCount > this.#inactiveAsideAdmissionCount();
 	}
@@ -6440,7 +6441,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// Remove the aside from the inactive count before removing its matching submission.
 			asideAdmission?.settle();
 			this.#admittedSubmissionCount--;
-			// Old-session asides can remain admitted without holding this run open.
+			// Excluded asides (replaced transcript or ACP-deferred) can remain admitted without holding this run open.
 			this.#scheduleRunCheck();
 			if (this.#admittedSubmissionCount === 0 && this.#admittedSubmissionsSettled) {
 				const settled = this.#admittedSubmissionsSettled;
@@ -9647,7 +9648,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Re-check the open run on the next microtask; triggers coalesce. */
 	#scheduleRunCheck(): void {
-		// A transcript change can release run-local waiters while the old send still normalizes.
+		// A transcript change or ACP deferral can release run-local waiters while an aside still normalizes.
 		if (this.#admittedRunSubmissionsSettled && !this.#hasAdmittedRunSubmission()) {
 			const settled = this.#admittedRunSubmissionsSettled;
 			this.#admittedRunSubmissionsSettled = undefined;
@@ -9664,17 +9665,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Decide the open run's fate once the session is quiet — no loop or prompt in
 	 * flight, no post-prompt work (routing, scheduled continuations, idle flushes),
-	 * no abort unwinding, no admitted submission: continue it once with the
-	 * stall guard's notice while agents stay blocked on this one with nothing to
-	 * wake it ({@link #continueForStalledWaiters}), pause it while
+	 * no abort unwinding, no admission that can resume this run: continue it once
+	 * with the stall guard's notice while agents stay blocked on this one with
+	 * nothing to wake it ({@link #continueForStalledWaiters}), pause it while
 	 * {@link wakeSources} can resume it, otherwise end it.
 	 *
 	 * Runs after every change that can leave the session quiet: a loop end, the
 	 * in-flight bracket or post-prompt work draining, an abort, a job settling or
 	 * its delivery resolving, a child agent's status or any block changing, an IRC
-	 * wake hold or compaction wait ending, the agent reconnecting. A source that
-	 * goes away without waking the run (a cancelled job, a child that finished
-	 * without writing) therefore ends it here.
+	 * wake hold or compaction wait ending, the agent reconnecting. Folding the last
+	 * aside into context without a turn removes its wake source, so it cannot leave
+	 * the run open. A cancelled job or a child that finishes without writing likewise
+	 * ends it here when nothing else can resume it.
 	 */
 	#checkRun(): void {
 		if (!this.#runActive || this.#isDisposed) return;
@@ -9721,7 +9723,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return !last.content.some(content => content.type === "toolCall");
 	}
 
-	/** Close the open run; without a following `agent_end`, a transition or dispose abandons it. */
+	/**
+	 * A transition or disposal abandons the run without `agent_end`, but must still release
+	 * {@link waitForRunEnd} callers: no continuation remains to publish an end for them.
+	 */
 	#closeRun(): void {
 		this.#runActive = false;
 		this.#loopEnd = undefined;
@@ -17510,10 +17515,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// still waiting out a history replacement when disposal begins: that wait drops it with no turn (below).
 		if (this.#isDisposed && (options?.triggerTurn === true || options?.deliverAs === "aside")) return false;
 		// Tied to the session the record goes to: the run check does not wait for an admission a
-		// committed transition has overtaken (#inactiveAsideAdmissionCount).
+		// committed transition has overtaken or an ACP bridge defers (#inactiveAsideAdmissionCount).
 		const admission =
 			options?.deliverAs === "aside" && options.triggerTurn === true ? this.#admitTurnRequestingAside() : undefined;
-		// The submission bracket holds agent_end while this message is being prepared, queued or dispatched.
+		// Admissions hold agent_end only while they can resume this run; ACP-deferred asides wait for the client's prompt.
 		const outcome: PromptDispatchOutcome = { sessionClaimed: false };
 		const started = await this.#admitSubmission(
 			() => this.#sendCustomMessage(message, outcome, options, admission),
