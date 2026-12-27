@@ -135,8 +135,10 @@ import type * as ForeignSessionImport from "./session/foreign-session-import";
 import type { ForeignSessionInfo, ForeignSessionSource, ForeignSessionStore } from "./session/foreign-session-store";
 import { WHOLE_SESSION_ID_RE } from "./session/session-id-format";
 import {
+	findNewestSessionContinuation,
 	findSessionContinuation,
 	findUnlistedSessionContinuation,
+	newestContinuation,
 	type PickerListing,
 	readFamilyTree,
 	readSessionInfo,
@@ -1529,8 +1531,10 @@ export async function createSessionManager(
 		// exactly that session: no continuation an older build recorded is followed.
 		const followContinuation = !isSessionExclusive();
 		if (isSessionPathArg(sessionArg)) {
-			// The conversation may have gone on in a sibling file while another process held this one.
-			const continuation = followContinuation ? await findSessionContinuation(sessionArg) : undefined;
+			// The conversation may have gone on in a sibling file while another process held this one. The path names
+			// one copy and opens it; when its conversation went on elsewhere, the newest copy of that continuation opens.
+			const local = followContinuation ? await findSessionContinuation(sessionArg) : undefined;
+			const continuation = local ? await newestContinuation(local) : undefined;
 			if (continuation) options.onSessionContinuation?.(continuation);
 			let manager: SessionManager;
 			try {
@@ -2541,7 +2545,8 @@ export async function runRootCommand(
 			if (!picked) return exitWithNotice(parsedArgs, "No session selected");
 			// A preliminary row (indexed title, no content read) lacks the recorded cwd the stranded check needs.
 			const selected = (await readSessionInfo(picked.path)) ?? picked;
-			const continuation = await findSessionContinuation(selected.path);
+			// The pick names a conversation: open the newest stored copy of it.
+			const continuation = await findNewestSessionContinuation(selected.path);
 			if (continuation) resumedContinuations.push(continuation);
 			const chosen = continuation?.session ?? selected;
 			// Reuse the auto-resumed manager when picked again; otherwise claim the pick before closing the old one.

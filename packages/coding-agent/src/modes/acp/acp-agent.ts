@@ -83,6 +83,7 @@ import type { UsageStatistics } from "../../session/session-entries";
 import {
 	listProjectsByCwd,
 	listSessionPage,
+	newestSessionCopy,
 	type SessionPageCursor,
 	type SessionInfo as StoredSessionInfo,
 } from "../../session/session-listing";
@@ -3151,11 +3152,15 @@ export class AcpAgent implements Agent {
 		return sessions.sort((left, right) => right.modified.getTime() - left.modified.getTime());
 	}
 
+	/**
+	 * The session `sessionId` names, found in `cwd`'s listing first; of the copies a shared store holds of it, the
+	 * newest ({@link newestSessionCopy}).
+	 */
 	async #findStoredSession(sessionId: string, cwd: string): Promise<StoredSessionInfo | undefined> {
 		const sessions = await this.#listStoredSessions(cwd);
 		const scoped = sessions.find(session => session.id === sessionId);
 		if (scoped) {
-			return scoped;
+			return (await newestSessionCopy(scoped)).session;
 		}
 		// The cwd-derived directory only covers sessions stored under the current
 		// naming scheme. Sessions written under a legacy/hashed project directory
@@ -3165,9 +3170,11 @@ export class AcpAgent implements Agent {
 		return this.#findStoredSessionById(sessionId);
 	}
 
+	/** The newest stored copy of session `sessionId` ({@link newestSessionCopy}), found by listing every session. */
 	async #findStoredSessionById(sessionId: string): Promise<StoredSessionInfo | undefined> {
 		const sessions = await this.#listStoredSessions();
-		return sessions.find(session => session.id === sessionId);
+		const found = sessions.find(session => session.id === sessionId);
+		return found ? (await newestSessionCopy(found)).session : undefined;
 	}
 
 	/**

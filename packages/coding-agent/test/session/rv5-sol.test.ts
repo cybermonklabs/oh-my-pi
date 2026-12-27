@@ -249,6 +249,11 @@ for (const c of configs) {
 					const afterStat = reader.statSync(later);
 					expect([afterStat.size, afterStat.mtimeMs]).toEqual([stat.size, stat.mtimeMs]);
 					results.push({ mode, before, after: await read() });
+					// Both modes store session X. A lookup weighs every stored copy of a session and the copies that
+					// continue them, so this mode's files go before the next mode, which then sees only its own.
+					await reader.unlink(later);
+					await reader.unlink(base);
+					await reader.drain();
 				}
 				console.log("CACHED_LINKS", c.name, JSON.stringify(results));
 				expect(results).toEqual([
