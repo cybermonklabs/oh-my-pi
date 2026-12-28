@@ -41,6 +41,8 @@ const POOLED = Boolean(process.env.OMP_TEST_SQL_POSTGRES_POOLER);
 const SERVER_IDLE_MS = 300;
 /** How long the event loop blocks after an answer: longer than {@link SERVER_IDLE_MS}. */
 const STALL_MS = 800;
+/** How long a held write waits for the run's first model request: a start that waits for the write stands this long. */
+const HOLD_MS = 3000;
 /** The start of every write transaction's first message: the write opening. */
 const WRITE_OPENING = /^BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE\b/;
 
@@ -65,6 +67,8 @@ interface Fault {
 	error: () => Error;
 	/** Write transactions the wrapper stalled or failed. */
 	hits: number;
+	/** What the last write transaction to fail waits for before it is sent (`fail`). */
+	holdLast?: () => Promise<unknown>;
 }
 
 /** A PostgreSQL error as Bun.SQL reports one the server sent: 25P03, which ends the connection. */
@@ -106,6 +110,7 @@ function faultyClient(client: SqlSessionStorageClient, fault: Fault): SqlSession
 				if (write && fault.kind === "fail") {
 					fault.left--;
 					fault.hits++;
+					if (fault.left === 0) await fault.holdLast?.();
 					if (/;\s*COMMIT\s*$/.test(query)) throw fault.error();
 					const answer = await connection.unsafe(query, values);
 					failNext = true;
@@ -154,9 +159,21 @@ describe.skipIf(!URL_ENV)("a subagent whose transcript write fails on PostgreSQL
 		temp.removeSync();
 	});
 
-	async function run(kind: Fault["kind"], count: number, error: () => Error = injected25P03) {
+	async function run(
+		kind: Fault["kind"],
+		count: number,
+		{ error = injected25P03, holdLast = false }: { error?: () => Error; holdLast?: boolean } = {},
+	) {
 		await using db = await openLeaseDb("postgres", URL_ENV ?? "");
 		const fault: Fault = { left: 0, kind, error, hits: 0 };
+		const asked = Promise.withResolvers<true>();
+		const ended = Promise.withResolvers<void>();
+		if (holdLast) {
+			// A run that goes on during the write ends inside it, however slow the machine.
+			fault.holdLast = async () => {
+				if (await Promise.race([asked.promise, Bun.sleep(HOLD_MS)])) await ended.promise;
+			};
+		}
 		const storage = await db.open({
 			dsn: lowIdleDsn(URL_ENV ?? ""),
 			wrap: client => faultyClient(client, fault),
@@ -164,7 +181,12 @@ describe.skipIf(!URL_ENV)("a subagent whose transcript write fails on PostgreSQL
 		const authStorage = createInMemoryAuthStorage();
 		try {
 			authStorage.keys.setRuntime("mock", "test-key");
-			const model = createMockModel({ handler: () => ({ content: ["done"] }) });
+			const model = createMockModel({
+				handler: () => {
+					asked.resolve(true);
+					return { content: ["done"] };
+				},
+			});
 			const modelRegistry = new ModelRegistry(authStorage);
 			vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([model]);
 			const errors: unknown[] = [];
@@ -200,7 +222,7 @@ describe.skipIf(!URL_ENV)("a subagent whose transcript write fails on PostgreSQL
 				enableIrc: false,
 				enableLsp: false,
 				enableMCP: false,
-			});
+			}).finally(ended.resolve);
 			fault.left = 0;
 			logged.mockRestore();
 			await storage.drain().catch(() => undefined);
@@ -240,7 +262,8 @@ describe.skipIf(!URL_ENV)("a subagent whose transcript write fails on PostgreSQL
 	}, 60_000);
 
 	it("goes on when its first transcript writes fail with a server error that is no refusal of writes", async () => {
-		const { result, fault, transcript, errors } = await run("fail", 2, injectedInternal);
+		// No later write sends the entries of a run that ends inside its failing write, so the start has to wait for it.
+		const { result, fault, transcript, errors } = await run("fail", 2, { error: injectedInternal, holdLast: true });
 		expect({ exitCode: result.exitCode, error: result.error ?? result.stderr }).toEqual({
 			exitCode: 0,
 			error: expect.not.stringContaining("could not read block") as unknown as string,
