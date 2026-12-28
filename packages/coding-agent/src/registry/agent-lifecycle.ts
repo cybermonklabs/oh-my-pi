@@ -791,9 +791,10 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 					} catch (error) {
 						const reason = error instanceof Error ? error.message : String(error);
 						this.#registry.setParkError(id, reason, ref);
-						logger.error("AgentLifecycleManager.park: the session could not write what it owes; it stays live", {
+						logger.error("AgentLifecycleManager.park: the session's owed write was not confirmed", {
 							id,
 							error: reason,
+							live: ref.session === session,
 						});
 						if (this.#adopted.get(id) === adopted) this.#armTimer(id, adopted);
 						return;

@@ -2,11 +2,12 @@
 // transcript is `file`, each answered on the channel:
 // - "owe-edit": the session owes the rewrite of an in-place edit, as a store that refused the rewrite leaves it; then
 //   this worker's file storage refuses the next `refusals` whole writes, or, with `crash`, stops the worker at the
-//   whole write of `file` that the session's owed write (`writeOwedTranscript`, a park's pre-write) makes.
+//   whole write of `file` that the session's owed write (`writeOwedTranscript`, a park's pre-write) makes, its exit
+//   record getting as far as `crash` says (`ExitRecordOrder`).
 // - "rewrite-crash": the session rewrites its entries whole (`rewriteEntries`, a write the session makes on its own,
-//   not the owed write), and this worker stops at that rewrite's whole write of `file`. With `edit`, the session first
-//   edits its last answer in place to `edit`, which that rewrite is the first to carry. Nothing answers: the worker
-//   is gone.
+//   not the owed write), and this worker stops at that rewrite's whole write of `file`, its exit record getting as far
+//   as `exitRecord` says. With `edit`, the session first edits its last answer in place to `edit`, which that rewrite
+//   is the first to carry. Nothing answers: the worker is gone.
 // - "compact": the session's transcript grows past the size a resume reads from its newest compaction's cut, and ends
 //   with a compaction, so a revive reads it from that cut on. With `copilotReply`, the entries before the cut start
 //   with a GitHub Copilot reply holding replay history, which a read of them strips and so owes a rewrite.
@@ -55,8 +56,17 @@ export const SUBAGENT_SESSION_FAULT_CHANNEL = "omp-test-subagent-session-fault";
 /** How long a "stall" dispose fault blocks the worker's thread unless the fault gives `stallMs`. */
 export const STALL_MS = 1_500;
 
+/**
+ * How far the exit record of a crashed worker's session gets: a synchronous write its thread makes as it ends, which
+ * carries every change the session owes. Main stops the thread as soon as it hears of the crash, so each can happen:
+ * - "unwritten": main stops the thread before the record is written.
+ * - "written": storage took the record, and the session knows it, before main hears of the crash.
+ * - "unconfirmed": the file holds the record, and main stops the thread before the session knows it.
+ */
+export type ExitRecordOrder = "unwritten" | "written" | "unconfirmed";
+
 export type SubagentSessionFault =
-	| { kind: "owe-edit"; file: string; edit: string; refusals: number; crash?: boolean }
+	| { kind: "owe-edit"; file: string; edit: string; refusals: number; crash?: ExitRecordOrder }
 	| { kind: "compact"; file: string; copilotReply?: boolean }
 	| { kind: "history"; file: string }
 	| { kind: "load-history"; file: string }
@@ -71,7 +81,7 @@ export type SubagentSessionFault =
 	| { kind: "block"; file: string; stallMs: number; edit?: string }
 	| { kind: "stop-stall"; file: string; stallMs?: number; edit?: string }
 	| { kind: "adopt-hung-release"; file: string; id: string; crash?: boolean }
-	| { kind: "rewrite-crash"; file: string; edit?: string }
+	| { kind: "rewrite-crash"; file: string; edit?: string; exitRecord?: ExitRecordOrder }
 	| { kind: "relay-observation"; file: string }
 	| { kind: "refuse-writes"; file: string }
 	| { kind: "allow-writes"; file: string }
@@ -117,11 +127,11 @@ function sessionOf(file: string): AgentSession | undefined {
 
 let refusals = 0;
 /** Transcripts whose owed write stops this worker at its whole write ("owe-edit" with `crash`). */
-const owedWriteCrashes = new Set<string>();
+const owedWriteCrashes = new Map<string, ExitRecordOrder>();
 /** The transcript whose whole write stops this worker: one in {@link owedWriteCrashes}, while its owed write runs. */
 let crashAtWriteOf: string | undefined;
-/** The transcript whose whole write stops this worker while its "rewrite-crash" rewrite runs. */
-let crashAtRewriteOf: string | undefined;
+/** The transcript whose whole write stops this worker while its "rewrite-crash" rewrite runs, and in which order. */
+let crashAtRewriteOf: { file: string; exitRecord: ExitRecordOrder | undefined } | undefined;
 let heldWrite: { released: Promise<void>; reached: () => void; after: "refuse" | "crash" | "write" } | undefined;
 /** Settles once the whole write the last "hold-write" holds began. */
 let heldWriteReached: Promise<void> | undefined;
@@ -159,13 +169,26 @@ FileSessionStorage.prototype.writeLinesAtomic = async function (this: FileSessio
 		if (held.after === "crash") return crash("a held whole write");
 		if (held.after === "refuse") refusals = Number.POSITIVE_INFINITY;
 	}
-	if (crashAtWriteOf !== undefined && args[0] === crashAtWriteOf) return crash("an owed write's whole write");
-	if (crashAtRewriteOf !== undefined && args[0] === crashAtRewriteOf) return crash("a rewrite's whole write");
+	if (crashAtWriteOf !== undefined && args[0] === crashAtWriteOf) {
+		return crash("an owed write's whole write", owedWriteCrashes.get(crashAtWriteOf));
+	}
+	if (args[0] === crashAtRewriteOf?.file) return crash("a rewrite's whole write", crashAtRewriteOf.exitRecord);
 	if (refusals > 0) {
 		refusals--;
 		throw Object.assign(new Error("ENOSPC: synthetic publish failure"), { code: "ENOSPC" });
 	}
 	return writeLinesAtomic.apply(this, args);
+};
+
+/** The error this thread reports inside its next publish, once the body is in place; main then stops the thread there. */
+let crashInPublish: Error | undefined;
+const renameSync = FileSessionStorage.prototype.renameSync;
+FileSessionStorage.prototype.renameSync = function (this: FileSessionStorage, ...args) {
+	renameSync.apply(this, args);
+	if (crashInPublish) {
+		reportError(crashInPublish);
+		holdUntilStopped();
+	}
 };
 
 const disposeFaults = new Map<string, { fault: "hang" | "crash" | "stall" | "hold" | "slow-write"; stallMs: number }>();
@@ -233,10 +256,19 @@ function block(file: string, ms: number): void {
 	Bun.spawnSync(["sh", "-c", ': > "$0" && exec sleep "$1"', `${file}.stalled`, String(ms / 1_000)]);
 }
 
+/** Keep this thread here until main stops it, which takes effect between two turns of the loop. */
+function holdUntilStopped(): never {
+	for (;;) Bun.sleepSync(10);
+}
+
 /** Stop this worker with an uncaught error; what it was doing never settles. */
-function crash(during: string): Promise<never> {
+function crash(during: string, exitRecord: ExitRecordOrder = "unwritten"): Promise<never> {
 	setTimeout(() => {
-		throw new Error(`fixture crash during ${during}`);
+		const error = new Error(`fixture crash during ${during}`);
+		if (exitRecord === "unconfirmed") crashInPublish = error;
+		if (exitRecord === "unwritten") process.prependListener("exit", holdUntilStopped);
+		else process.emit("exit", 1);
+		throw error;
 	}, 0);
 	return Promise.withResolvers<never>().promise;
 }
@@ -301,7 +333,7 @@ async function apply(fault: SubagentSessionFault): Promise<void> {
 			refusals = 1;
 			await manager.rewriteEntries().catch(() => {});
 			refusals = fault.refusals;
-			if (fault.crash) owedWriteCrashes.add(fault.file);
+			if (fault.crash) owedWriteCrashes.set(fault.file, fault.crash);
 			return;
 		}
 		case "compact": {
@@ -370,7 +402,7 @@ async function apply(fault: SubagentSessionFault): Promise<void> {
 		case "rewrite-crash":
 			if (!manager) return;
 			if (fault.edit !== undefined) editLastAnswer(manager, fault.edit);
-			crashAtRewriteOf = fault.file;
+			crashAtRewriteOf = { file: fault.file, exitRecord: fault.exitRecord };
 			await manager.rewriteEntries();
 			return;
 		case "refuse-writes":

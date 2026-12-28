@@ -1238,28 +1238,64 @@ describe("subagent runs routed into pooled workers", () => {
 		TEST_TIMEOUT_MS,
 	);
 
-	it(
-		"records a failed park on a worker-homed subagent whose worker stops while it writes what the session owes",
-		async () => {
+	// The worker's exit record can carry what the session owes, and main's stop of the crashed thread races it.
+	it.each([
+		{
+			exitRecord: "unwritten" as const,
+			outcome: "the change as unconfirmed when it stops before its exit record",
+			parkError: (home: string) => `Subagent worker ${home} ${UNSAVED_CHANGE_LOST}`,
+			edited: false,
+		},
+		{
+			exitRecord: "written" as const,
+			outcome: "only the lost worker when its exit record stored the change",
+			parkError: (home: string) =>
+				expect.stringMatching(new RegExp(`^Agent session OwedCrash on worker ${home} is gone: `)),
+			edited: true,
+		},
+	])(
+		"records a failed park on a worker-homed subagent whose worker stops while it writes what the session owes, naming $outcome",
+		async ({ exitRecord, parkError, edited }) => {
 			useSessionFaultWorkers();
 			const run = await runSubprocess(runOptions("OwedCrash", "ping", { settings: owedParkSettings() }));
 			expect(run.output).toBe("pong");
 			const ref = AgentRegistry.global().get("OwedCrash");
 			const file = ref?.sessionFile;
 			if (!ref || !file) throw new Error("expected the subagent's record and transcript");
-			mirrorOf(ref.session);
+			const { home } = mirrorOf(ref.session);
+			const errors = vi.spyOn(logger, "error");
+			cleanups.push(() => errors.mockRestore());
 
 			// The worker stops at the park's write of the owed rewrite; its end parks the agent, as a crash does.
-			const { owed } = await sessionFault({ kind: "owe-edit", file, edit: OWED_EDIT, refusals: 0, crash: true });
+			const { owed } = await sessionFault({
+				kind: "owe-edit",
+				file,
+				edit: OWED_EDIT,
+				refusals: 0,
+				crash: exitRecord,
+			});
 			await waitFor(() => ref.status === "parked");
-			await waitFor(() => ref.parkError !== undefined, 5_000).catch(() => undefined);
+			// Joins the park in flight and the wait for the stopped thread, after which nothing changes the record.
+			await AgentLifecycleManager.global().park("OwedCrash");
 
 			expect({
 				owed,
 				status: ref.status,
 				parkError: ref.parkError,
 				edited: (await Bun.file(file).text()).includes(OWED_EDIT),
-			}).toEqual({ owed: true, status: "parked", parkError: expect.any(String), edited: false });
+				logged: errors.mock.calls.filter(([message]) => message.startsWith("AgentLifecycleManager.park:")),
+			}).toEqual({
+				owed: true,
+				status: "parked",
+				parkError: parkError(home),
+				edited,
+				logged: [
+					[
+						"AgentLifecycleManager.park: the session's owed write was not confirmed",
+						{ id: "OwedCrash", error: expect.stringContaining(`worker ${home} exited`), live: false },
+					],
+				],
+			});
 		},
 		TEST_TIMEOUT_MS,
 	);
@@ -2468,8 +2504,39 @@ describe("subagent runs routed into pooled workers", () => {
 			expect({ owed, ...(await endedAfterExit(ref, file)) }).toEqual({
 				owed: true,
 				status: "parked",
-				parkError: `Subagent worker ${home} exited before the session wrote a change it owed its transcript; the change is not confirmed written`,
+				parkError: `Subagent worker ${home} ${UNSAVED_CHANGE_LOST}`,
 				edited: false,
+			});
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it.each([
+		{
+			exitRecord: "written" as const,
+			outcome: "parks a worker-homed subagent clean when its crashed worker's exit record stored the change it owed",
+			parkError: () => undefined,
+		},
+		{
+			exitRecord: "unconfirmed" as const,
+			outcome:
+				"does not say a change is missing from a worker-homed subagent's transcript when its crashed worker stops between the write of the change and the session's word of it",
+			parkError: (home: string) =>
+				`Subagent worker ${home} exited before storage confirmed a change the session owed its transcript; the transcript may lack it`,
+		},
+	])(
+		"$outcome",
+		async ({ exitRecord, parkError }) => {
+			const { ref, file, home, worker, owed } = await owingOnWorker("ExitRecord");
+
+			postSessionFault({ kind: "rewrite-crash", file, exitRecord });
+			await worker.ended;
+
+			expect({ owed, ...(await endedAfterExit(ref, file)) }).toEqual({
+				owed: true,
+				status: "parked",
+				parkError: parkError(home),
+				edited: true,
 			});
 		},
 		TEST_TIMEOUT_MS,
@@ -2486,7 +2553,7 @@ describe("subagent runs routed into pooled workers", () => {
 			expect({ owed, ...(await endedAfterExit(ref, file)) }).toEqual({
 				owed: true,
 				status: "parked",
-				parkError: `Subagent worker ${home} exited before the session wrote a change it owed its transcript; the change is not confirmed written`,
+				parkError: `Subagent worker ${home} ${UNSAVED_CHANGE_LOST}`,
 				edited: false,
 			});
 		},
@@ -2507,7 +2574,7 @@ describe("subagent runs routed into pooled workers", () => {
 
 			expect(await endedAfterExit(ref, file)).toEqual({
 				status: "parked",
-				parkError: `Subagent worker ${home} exited before the session wrote a change it owed its transcript; the change is not confirmed written`,
+				parkError: `Subagent worker ${home} ${UNSAVED_CHANGE_LOST}`,
 				edited: false,
 			});
 		},
@@ -2548,7 +2615,7 @@ describe("subagent runs routed into pooled workers", () => {
 				loaded: { owed: false, debt: true, historyLoaded: true },
 				seenBeforeEdit: false,
 				status: "parked",
-				parkError: `Subagent worker ${revived.home} exited before the session wrote a change it owed its transcript; the change is not confirmed written`,
+				parkError: `Subagent worker ${revived.home} ${UNSAVED_CHANGE_LOST}`,
 				edited: false,
 			});
 		},
