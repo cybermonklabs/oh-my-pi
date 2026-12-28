@@ -149,6 +149,8 @@ TS_SMALL = (
     ("catalog", "packages/catalog", 300, ["--isolate", "test"]),
     ("ai", "packages/ai", 1800, ["--isolate", "test"]),
     ("agent", "packages/agent", 600, ["--isolate", "test"]),
+    # Upstream's runner leaves this package out; it runs as the package's own `bun test`.
+    ("browser-relay", "packages/browser-relay", 300, []),
     # From here, and in TS_NATIVE: ten times the first measured run (CI run 51751894150), 300 s or more, in minutes.
     ("omptype", "packages/omptype", 300, ["--parallel=8"]),
     ("snapcompact", "packages/snapcompact", 300, ["--parallel=8"]),
@@ -10808,8 +10810,8 @@ def selftest_in(d):
     exp_ts = [(row, unit) for row, unit, _ in expected_units(build)[0] if row in ("ts-small", "ts-native")]
     check("expected_units: the TypeScript rows' units, upstream's test_workspace and test_ts_native suites and the drift unit",
           ([u for row, u in exp_ts if row == "ts-small"], [u for row, u in exp_ts if row == "ts-native"]),
-          (["natives", "utils", "fix-changelogs", "ci-release-publish", "mnemopi", "catalog", "ai", "agent", "omptype",
-            "snapcompact", "stats", "metaharness", "test-preload"],
+          (["natives", "utils", "fix-changelogs", "ci-release-publish", "mnemopi", "catalog", "ai", "agent",
+            "browser-relay", "omptype", "snapcompact", "stats", "metaharness", "test-preload"],
            ["tui", "collab-web", "typescript-edit-benchmark", ".omp/tests", "upstream's TS lists"]))
 
     # The TypeScript rows' plants, on a hand-made tree with each unit's place: in each bun unit of the
