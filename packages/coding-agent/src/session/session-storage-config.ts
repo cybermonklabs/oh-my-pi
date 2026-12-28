@@ -35,6 +35,7 @@ import { IndexedSessionStorage, SessionOpenRefusal } from "./indexed-session-sto
 import {
 	driverLabels,
 	FileSessionStorage,
+	isHeldClientError,
 	MemorySessionStorage,
 	type SessionStorage,
 	SessionLeaseLostError,
@@ -389,7 +390,7 @@ function openFailure(source: string, dsnFile: string, err: unknown): SessionOpen
 	const driver = SqlDriverError.of(err);
 	const opening = `${source} names ${dsnFile}, but the session database could not be opened`;
 	// The store's own refusal holds no code itself: the client error it was caused by, held, has them.
-	const codes = err instanceof StoreError && driver.cause instanceof SqlDriverError ? driver.cause : driver;
+	const codes = err instanceof StoreError && isHeldClientError(driver.cause) ? driver.cause : driver;
 	const named = driverLabels(codes);
 	const coded = named.length > 0 ? `${opening} (${named})` : opening;
 	const words = err instanceof StoreError ? `${coded}: ${err.message}` : coded;

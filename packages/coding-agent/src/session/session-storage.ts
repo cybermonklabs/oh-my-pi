@@ -396,7 +396,7 @@ export function isSqlStoreError(error: unknown): boolean {
 function sqlStoreErrorIn(error: unknown, depth: number): boolean {
 	if (!(error instanceof Error) || depth > 4 || isWriterFault(error)) return false;
 	if (error instanceof AggregateError) {
-		const errors: unknown[] = error.errors;
+		const errors = classifiedMembers(error);
 		if (errors.some(isWriterFault)) return false;
 		return errors.some(inner => sqlStoreErrorIn(inner, depth + 1));
 	}
@@ -464,43 +464,46 @@ export class SqlDriverError extends Error {
 		this.name = "SqlDriverError";
 		Object.assign(this, fields);
 		Object.defineProperty(this, "driverError", { value: driverError, enumerable: false });
+		reflectApply(weakSetAdd, heldClientErrors, [this]);
 	}
 
 	/**
-	 * `error` held: itself when it is held already; for an `AggregateError`, an `AggregateError` with the client's
-	 * own code fields and its `cause` held as a {@link SqlDriverError} holds them, its errors held one by one, and
-	 * the client's as its `driverError`; else a {@link SqlDriverError} that holds it.
+	 * `error` held: itself when it is held already ({@link isHeldClientError}: this module made it, whatever its
+	 * prototype says); for an `AggregateError`, an `AggregateError` with the client's own code fields and its `cause`
+	 * held as a {@link SqlDriverError} holds them, its errors held one by one, and the client's as its `driverError`;
+	 * else a {@link SqlDriverError} that holds it.
 	 *
 	 * A classifier reads an `AggregateError`'s own fields (a deadlock's `errno` and `sqlState`), or its errors and
 	 * not its own fields or cause (a refusal), as it reads a bare one; so each held one classifies as the bare one
 	 * does. The shape and the codes are kept at every depth a classifier reads (four), and an aggregate there keeps
 	 * its errors, held one level deeper as plain {@link SqlDriverError}s with no cause, where no classifier reads
-	 * them; past that only the cause chain is cut.
+	 * them; past that only the cause chain is cut. A client's aggregate's errors are read by index into an array of
+	 * this module's own ({@link clientMembers}), so no `map` the client's array brings runs.
 	 */
 	static of(error: unknown, ours?: unknown, depth = 0): Error & SqlDriverCodes {
 		return readClientError<Error & SqlDriverCodes>(
 			error,
 			() => {
-				if (error instanceof SqlDriverError || heldAggregates.has(error as object)) return error as Error;
+				if (isHeldClientError(error)) return error;
 				if (!(error instanceof AggregateError) || depth > 4) return new SqlDriverError(error, ours, depth);
-				let inner: unknown[];
-				try {
-					inner = Array.isArray(error.errors) ? error.errors : [];
-				} catch {
-					inner = [];
-				}
+				const inner = clientMembers(error);
 				const { cause, ...fields } = driverCodes(error);
 				const labels = driverLabels(fields);
 				const count = `${inner.length} error${inner.length === 1 ? "" : "s"}`;
 				const held = heldCause(cause, ours, depth);
+				const members: unknown[] = [];
+				for (let index = 0; index < inner.length; index++) {
+					const each = inner[index];
+					members[index] = each === ours ? each : SqlDriverError.of(each, ours, depth + 1);
+				}
 				const aggregate = new AggregateError(
-					inner.map(each => (each === ours ? each : SqlDriverError.of(each, ours, depth + 1))),
+					members,
 					labels ? `SQL client error ${labels} (${count})` : `SQL client errors (${inner.length})`,
 					held === undefined ? undefined : { cause: held },
 				);
 				Object.assign(aggregate, fields);
 				Object.defineProperty(aggregate, "driverError", { value: error, enumerable: false });
-				heldAggregates.add(aggregate);
+				reflectApply(weakSetAdd, heldClientErrors, [aggregate]);
 				return aggregate;
 			},
 			() => new SqlDriverError(error),
@@ -530,14 +533,15 @@ interface HeldParts {
  * error is whatever it throws or rejects with, so each of those reads can run the client's code, and what that
  * code throws can carry the client's text. When a read throws, or one threw before for `error`, this returns
  * `unread()` instead: what was thrown is dropped, shown and kept nowhere, and nothing more of `error` is read.
+ * Each read goes through the engine's own functions, taken when this module loaded ({@link reflectGet}).
  */
 function readClientError<T>(error: unknown, read: () => T, unread: () => T): T {
 	const object = (typeof error === "object" && error !== null) || typeof error === "function" ? error : undefined;
-	if (object !== undefined && unreadableClientErrors.has(object)) return unread();
+	if (object !== undefined && reflectApply(weakSetHas, unreadableClientErrors, [object])) return unread();
 	try {
 		return read();
 	} catch {
-		if (object !== undefined) unreadableClientErrors.add(object);
+		if (object !== undefined) reflectApply(weakSetAdd, unreadableClientErrors, [object]);
 		return unread();
 	}
 }
@@ -559,8 +563,79 @@ export interface SqlDriverCodes {
 	readonly severity?: string;
 }
 
-/** The `AggregateError`s {@link SqlDriverError.of} made, each of a client's `AggregateError`. */
-const heldAggregates = new WeakSet<object>();
+/**
+ * The engine's own functions every read of a client's value in this module goes through, taken when the module
+ * loads, before any client's code runs: that code (a getter, a proxy's trap, a wrapper's module) can replace the
+ * global `Reflect.get`, `Array.isArray` or `WeakSet.prototype.has` later, never these.
+ */
+const reflectGet = Reflect.get;
+const reflectApply = Reflect.apply;
+const isArray = Array.isArray;
+const weakSetHas = WeakSet.prototype.has;
+const weakSetAdd = WeakSet.prototype.add;
+
+/**
+ * The errors this module made to hold a client's: each {@link SqlDriverError} its constructor made, and each
+ * `AggregateError` {@link SqlDriverError.of} made. Only those two add to it, so it answers whether the store holds
+ * an error already, where a prototype cannot: a client's error can take `SqlDriverError.prototype` (or a proxy
+ * can answer it) without this module's constructor ever reading it.
+ */
+const heldClientErrors = new WeakSet<object>();
+
+/**
+ * Whether `value` is a client error this module holds (see {@link heldClientErrors}): a {@link SqlDriverError} its
+ * constructor made, or an `AggregateError` {@link SqlDriverError.of} made. Its prototype is never asked, so nothing
+ * of `value` is read and no code of a client's runs.
+ */
+export function isHeldClientError(value: unknown): value is Error & SqlDriverCodes {
+	return (
+		((typeof value === "object" && value !== null) || typeof value === "function") &&
+		reflectApply(weakSetHas, heldClientErrors, [value])
+	);
+}
+
+/**
+ * The items of a client's `array`, read into an array of this module's own: its `length`, then each index below it,
+ * each read once through {@link reflectGet}. No function found on `array` is called: not its `map`, `some` or
+ * iterator, which it can bring as members of its own or of a prototype of the client's. A `length` that is not a
+ * whole number from 0 to 2^32 - 1 (the most items an array holds) is 0. A getter there, or a proxy's trap, is a
+ * read, and runs: so a caller reads `array` inside a guard, and this throws what a read throws.
+ */
+export function readClientArray(array: object): unknown[] {
+	const length: unknown = reflectGet(array, "length");
+	const count = typeof length === "number" && length >= 0 && length <= 0xffff_ffff && length % 1 === 0 ? length : 0;
+	const items: unknown[] = [];
+	for (let index = 0; index < count; index++) items[index] = reflectGet(array, index);
+	return items;
+}
+
+/**
+ * The members of a client's `AggregateError`, copied by {@link readClientArray}: none when reading its `errors`
+ * throws or they are not an array (`Array.isArray`, which sees through a proxy). Throws what a read of their `length`
+ * or of a member throws, so {@link SqlDriverError.of} holds such an aggregate under the fixed message.
+ */
+function clientMembers(aggregate: object): unknown[] {
+	let errors: unknown;
+	try {
+		errors = reflectGet(aggregate, "errors");
+		if (!isArray(errors)) return [];
+	} catch {
+		return [];
+	}
+	return readClientArray(errors);
+}
+
+/**
+ * An `AggregateError`'s members as a classifier reads them: copied as {@link clientMembers} copies them, so no `some`
+ * or `map` that its array brings runs; none when a read of them throws, which a classifier answers no to.
+ */
+function classifiedMembers(error: AggregateError): unknown[] {
+	try {
+		return clientMembers(error);
+	} catch {
+		return [];
+	}
+}
 
 /**
  * The code fields of a client's error that have the shape of one: a `code` that reads as an identifier or a
@@ -573,7 +648,7 @@ function driverCodes(error: unknown): SqlDriverCodes & { cause?: unknown } {
 	if (!(error instanceof Error)) return {};
 	const field = (name: string): unknown => {
 		try {
-			return Reflect.get(error, name);
+			return reflectGet(error, name);
 		} catch {
 			return undefined;
 		}
@@ -619,10 +694,9 @@ export function driverLabels({ code, errno, sqlState }: SqlDriverCodes): string 
  * "" for a message that cannot be read. For a classifier only, never for a message or a log.
  */
 export function driverText(error: Error): string {
-	const held =
-		error instanceof SqlDriverError || heldAggregates.has(error) ? Reflect.get(error, "driverError") : error;
+	const held = isHeldClientError(error) ? reflectGet(error, "driverError") : error;
 	try {
-		const message: unknown = typeof held === "object" && held !== null ? Reflect.get(held, "message") : held;
+		const message: unknown = typeof held === "object" && held !== null ? reflectGet(held, "message") : held;
 		return typeof message === "string" ? message : "";
 	} catch {
 		return "";
@@ -642,7 +716,7 @@ export function isSessionStoreOutage(error: unknown): boolean {
 function refusalOf(error: unknown, depth: number): StoreRefusal | undefined {
 	if (!(error instanceof Error) || depth > 4 || isWriterFault(error)) return undefined;
 	if (error instanceof AggregateError) {
-		const errors: unknown[] = error.errors;
+		const errors = classifiedMembers(error);
 		if (errors.some(isWriterFault)) return undefined;
 		const kinds = errors.map(inner => refusalOf(inner, depth + 1));
 		return kinds.includes("outage") ? "outage" : kinds.includes("permission") ? "permission" : undefined;
@@ -675,7 +749,7 @@ export function isIdleTransactionTimeout(error: unknown): boolean {
 function idleTimeoutIn(error: unknown, depth: number): boolean {
 	if (!(error instanceof Error) || depth > 4) return false;
 	if (error instanceof AggregateError) {
-		const errors: unknown[] = error.errors;
+		const errors = classifiedMembers(error);
 		return errors.some(inner => idleTimeoutIn(inner, depth + 1));
 	}
 	if ("errno" in error && error.errno === "25P03") return true;

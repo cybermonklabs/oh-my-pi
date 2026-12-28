@@ -10,7 +10,14 @@
 import { SQL } from "bun";
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
-import { SessionLeaseLostError, SqlDriverError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import {
+	driverText,
+	isIdleTransactionTimeout,
+	isSessionStoreWriteRefusal,
+	isSqlStoreError,
+	SessionLeaseLostError,
+	SqlDriverError,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import {
 	SqlSessionStorage,
 	type SqlSessionStorageAdapter,
@@ -717,7 +724,6 @@ const CENSUS_REACHES: Record<SqlSessionStorageAdapter, string[]> = {
 		"client get options",
 		"client get unsafe",
 		"client.end apply",
-		"client.end get call",
 		"client.unsafe apply",
 		"options get adapter",
 		"options get filename",
@@ -726,7 +732,6 @@ const CENSUS_REACHES: Record<SqlSessionStorageAdapter, string[]> = {
 		"client get options",
 		"client get reserve",
 		"client.reserve apply",
-		"client.reserve get call",
 		"options get adapter",
 		"options get filename",
 		"options get max",
@@ -1269,4 +1274,396 @@ describe("the census fails naming each path where the recorder cannot see", () =
 		// `ping` ran to its end in the first run; each planted run stopped it before its write.
 		expect(prototype.raw.pings).toBe(1);
 	});
+});
+
+/**
+ * Whether the store holds an error already is the store's own record of the errors it made, never the error's
+ * prototype: a client's error can take `SqlDriverError.prototype` (or a proxy can answer it) without the store's
+ * constructor ever reading it. And the store calls no function it finds on a client's value: an aggregate's members
+ * and a statement's rows are read by `length` and index, through the engine's own `Reflect.get` taken when the
+ * store's modules loaded, into arrays of the store's own, so a `map`, `some` or iterator that the client's array
+ * brings (as its own member or through a prototype of the client's) never runs; nor does a `call` found on the
+ * client's `end` or `reserve`. Each row counts the calls of what the client's value brings, and expects none.
+ */
+describe("a client's error that takes the store's prototype, or a client's array that brings functions of its own", () => {
+	/**
+	 * What opening a store on a SQLite database of its own ends with, when each statement it sends rejects with
+	 * `error`: what `create` rejected with, how many statements were sent, and every log line and console warning or
+	 * error meanwhile.
+	 */
+	async function refusedOpening(error: unknown): Promise<{ outcome: unknown; sent: number; logged: string }> {
+		const sqlite = new SQL("sqlite://:memory:");
+		const logged = loggedText();
+		let sent = 0;
+		try {
+			const client: SqlSessionStorageClient = {
+				options: sqlite.options,
+				unsafe: () => {
+					sent++;
+					return Promise.reject(error);
+				},
+				transaction: callback => sqlite.transaction(callback),
+			};
+			const outcome = await SqlSessionStorage.create({ client, claims: false }).then(
+				() => "opened",
+				(err: unknown) => err,
+			);
+			return { outcome, sent, logged: logged() };
+		} finally {
+			await sqlite.end();
+		}
+	}
+
+	/** What a row counts: calls of the functions a client's value brings, and reads of a getter of the client's. */
+	interface Counts {
+		calls: number;
+		reads: number;
+	}
+
+	/**
+	 * `list`, given `map`, `filter`, `slice`, `some`, `every`, `forEach` and an iterator of its own, each counting its
+	 * calls in `counts`: `map`, `filter`, `slice` and the iterator answer `raw`, the client's members as they are, as a
+	 * client's array that hands its members back unheld would; `some` and `every` answer `false`.
+	 */
+	function bringing<T extends object>(list: T, raw: unknown[], counts: Pick<Counts, "calls">): T {
+		const own: Array<[PropertyKey, () => unknown]> = [
+			["map", () => raw],
+			["filter", () => raw],
+			["slice", () => raw],
+			["some", () => false],
+			["every", () => false],
+			["forEach", () => undefined],
+			[Symbol.iterator, () => raw[Symbol.iterator]()],
+		];
+		for (const [key, answer] of own) {
+			const value = () => {
+				counts.calls++;
+				return answer();
+			};
+			Object.defineProperty(list, key, { value, configurable: true, writable: true });
+		}
+		return list;
+	}
+
+	const borrowed: Record<string, () => object> = {
+		"an error given SqlDriverError's prototype": () =>
+			Object.setPrototypeOf(new Error(ECHO), SqlDriverError.prototype),
+		"a proxy whose prototype lookup answers SqlDriverError's prototype": () =>
+			new Proxy(new Error(ECHO), { getPrototypeOf: () => SqlDriverError.prototype }),
+	};
+	for (const [shape, make] of Object.entries(borrowed)) {
+		it(`${shape}, never made by the store's constructor: held as any client error, never handed on as it is`, async () => {
+			const supplied = make();
+			// The control: the prototype alone answers `instanceof`, and the store's constructor never ran for it.
+			expect(supplied).toBeInstanceOf(SqlDriverError);
+			expect(Reflect.get(supplied, "driverError")).toBeUndefined();
+			const { outcome, sent, logged } = await refusedOpening(supplied);
+			expect(sent).toBeGreaterThan(0);
+			expect(outcome === supplied).toBe(false);
+			expectHeldOnly(toError(outcome), () => logged);
+			expect(toError(outcome).message).toBe("SQL client error with no code");
+			expect(heldDriver(outcome).driverError === supplied).toBe(true);
+			// The same directly: what the store made it hands back as it is, and only that.
+			const held = SqlDriverError.of(supplied);
+			expect(held === supplied).toBe(false);
+			expect(SqlDriverError.of(held) === held).toBe(true);
+		});
+	}
+
+	it("a proxy whose prototype lookup throws: driverText reads its message without asking its class", () => {
+		let lookups = 0;
+		const planted = new Proxy(new Error(ECHO), {
+			getPrototypeOf() {
+				lookups++;
+				throw new Error(ECHO);
+			},
+		});
+		// For a classifier, the client's own words: a store's record, not the error, says whether it is held.
+		expect(driverText(planted)).toBe(ECHO);
+		expect(lookups).toBe(0);
+		// The control: holding it asks its class, and that lookup throws the planted text, held.
+		const held = SqlDriverError.of(planted);
+		expect(lookups).toBeGreaterThan(0);
+		expect(held.message).toBe("SQL client error that could not be read");
+		expect(driverText(held)).toBe(ECHO);
+		expect(lookups).toBe(1);
+	});
+
+	/** A client's aggregate whose array of members brings functions of its own; `getter` when the shape has a getter. */
+	interface BringingAggregate {
+		getter: boolean;
+		make(inner: Error, counts: Counts): AggregateError;
+	}
+	const bringingAggregates: Record<string, BringingAggregate> = {
+		"its errors array with map, some and an iterator of its own": {
+			getter: false,
+			make(inner, counts) {
+				const aggregate = new AggregateError([inner], ECHO);
+				bringing(aggregate.errors, [inner], counts);
+				return aggregate;
+			},
+		},
+		"its errors a getter answering an array whose prototype is the client's, with map and the rest": {
+			getter: true,
+			make(inner, counts) {
+				const list = Object.setPrototypeOf([inner], bringing(Object.create(Array.prototype), [inner], counts));
+				return Object.defineProperty(new AggregateError([], ECHO), "errors", {
+					get() {
+						counts.reads++;
+						return list;
+					},
+				});
+			},
+		},
+		"a getter at an index of its errors array, which has map and the rest of its own": {
+			getter: true,
+			make(inner, counts) {
+				const aggregate = new AggregateError([undefined], ECHO);
+				Object.defineProperty(bringing(aggregate.errors, [inner], counts), 0, {
+					get() {
+						counts.reads++;
+						return inner;
+					},
+				});
+				return aggregate;
+			},
+		},
+	};
+	for (const [shape, { getter, make }] of Object.entries(bringingAggregates)) {
+		it(`an aggregate, ${shape}: each member read by index and held, nothing the array brings called`, async () => {
+			const inner = new Error(ECHO);
+			const counts = { calls: 0, reads: 0 };
+			const aggregate = make(inner, counts);
+			const { outcome, sent, logged } = await refusedOpening(aggregate);
+			expect(sent).toBeGreaterThan(0);
+			// Each statement's rejection is held once, and a getter read once in each.
+			expect(counts).toEqual({ calls: 0, reads: getter ? sent : 0 });
+			expect(outcome).toBeInstanceOf(AggregateError);
+			const held = toError(outcome);
+			expect(held.message).toBe("SQL client errors (1)");
+			expect(heldDriver(held).driverError === aggregate).toBe(true);
+			const members: unknown[] = (held as AggregateError).errors;
+			expect(members.length).toBe(1);
+			expect(members[0]).toBeInstanceOf(SqlDriverError);
+			expect((members[0] as SqlDriverError).driverError === inner).toBe(true);
+			expectHeldOnly(held, () => logged);
+		});
+	}
+
+	/** A client's aggregate whose errors are a proxy that throws the planted text at the keys `throws` names. */
+	interface ProxiedErrors {
+		throws(key: string): boolean;
+		/** The keys of the proxy one hold reads. */
+		keys: string[];
+		/** Whether a hold reads it: one found unreadable is not read again; one that was read is read at each hold. */
+		readable: boolean;
+		message: string;
+	}
+	/** The first shape is a guard: the store read `length` first before it read members by index too, for its count. */
+	const proxiedErrors: Record<string, ProxiedErrors> = {
+		"whose length throws: held under the fixed message": {
+			throws: key => key === "length",
+			keys: ["length"],
+			readable: false,
+			message: "SQL client error that could not be read",
+		},
+		"that throws at every key but length and an index: its member read by index and held": {
+			throws: key => key !== "length" && !/^\d+$/.test(key),
+			keys: ["length", "0"],
+			readable: true,
+			message: "SQL client errors (1)",
+		},
+	};
+	for (const [shape, { throws, keys, readable, message }] of Object.entries(proxiedErrors)) {
+		it(`an aggregate whose errors are a proxy ${shape}, and nothing else of it is read`, async () => {
+			const read: string[] = [];
+			const errors = new Proxy([new Error(ECHO)], {
+				get(target, key, receiver) {
+					read.push(String(key));
+					if (throws(String(key))) throw new Error(ECHO);
+					return Reflect.get(target, key, receiver);
+				},
+			});
+			const aggregate = Object.defineProperty(new AggregateError([], ECHO), "errors", { value: errors });
+			const { outcome, sent, logged } = await refusedOpening(aggregate);
+			expect(sent).toBeGreaterThan(0);
+			expect(read).toEqual(Array.from({ length: readable ? sent : 1 }, () => keys).flat());
+			expect(toError(outcome).message).toBe(message);
+			expect(heldDriver(outcome).driverError === aggregate).toBe(true);
+			expectHeldOnly(toError(outcome), () => logged);
+		});
+	}
+
+	it("the classifiers read an aggregate's members by index: nothing its array brings is called", () => {
+		const counts = { calls: 0 };
+		const aggregate = (member: Error): AggregateError => {
+			const made = new AggregateError([member], "a client's aggregate");
+			bringing(made.errors, [member], counts);
+			return made;
+		};
+		const answers = {
+			refusal: isSessionStoreWriteRefusal(aggregate(Object.assign(new Error("a full disk"), { code: "ENOSPC" }))),
+			sqlStoreError: isSqlStoreError(
+				aggregate(Object.assign(new Error("a server's error"), { code: "ERR_POSTGRES_SERVER_ERROR" })),
+			),
+			idleTimeout: isIdleTransactionTimeout(aggregate(Object.assign(new Error("idle"), { errno: "25P03" }))),
+		};
+		expect({ answers, calls: counts.calls }).toEqual({
+			answers: { refusal: true, sqlStoreError: true, idleTimeout: true },
+			calls: 0,
+		});
+	});
+
+	it("Reflect.get, Reflect.apply, Array.isArray and WeakSet's has and add replaced after the store loaded: holding reads through the engine's own", () => {
+		const inner = Object.assign(new Error(ECHO), { code: "ERR_POSTGRES_CONNECTION_CLOSED" });
+		const aggregate = Object.assign(new AggregateError([inner], ECHO), {
+			code: "ERR_POSTGRES_SERVER_ERROR",
+			errno: "XX000",
+		});
+		const counts = { calls: 0 };
+		const replaced: Array<[object, string]> = [
+			[Reflect, "get"],
+			[Reflect, "apply"],
+			[Array, "isArray"],
+			[WeakSet.prototype, "has"],
+			[WeakSet.prototype, "add"],
+		];
+		const saved = replaced.map(([owner, key]) => ({ owner, key, kept: Object.getOwnPropertyDescriptor(owner, key) }));
+		let held: unknown;
+		try {
+			for (const { owner, key } of saved) {
+				const value = () => {
+					counts.calls++;
+					throw new Error(ECHO);
+				};
+				Object.defineProperty(owner, key, { value, configurable: true, writable: true });
+			}
+			held = SqlDriverError.of(aggregate);
+		} finally {
+			for (const { owner, key, kept } of saved) if (kept) Object.defineProperty(owner, key, kept);
+		}
+		expect(counts.calls).toBe(0);
+		expect(toError(held).message).toBe("SQL client error ERR_POSTGRES_SERVER_ERROR XX000 (1 error)");
+		const members: unknown[] = (held as AggregateError).errors;
+		expect(members.map(member => toError(member).message)).toEqual([
+			"SQL client error ERR_POSTGRES_CONNECTION_CLOSED",
+		]);
+		expect(Bun.inspect(held, { depth: 8 })).not.toContain(SENTINEL);
+	});
+
+	it("statement results with an iterator, map and the rest of their own: the store reads their rows by index, and calls none of them", async () => {
+		const sqlite = new SQL("sqlite://:memory:");
+		const counts = { calls: 0 };
+		let results = 0;
+		const brought = (result: SqlSessionStorageResult): SqlSessionStorageResult => {
+			results++;
+			return bringing(result, Array.from(result), counts);
+		};
+		try {
+			const client: SqlSessionStorageClient = {
+				options: sqlite.options,
+				unsafe: async (query, values) => brought(await sqlite.unsafe(query, values)),
+				transaction: callback =>
+					sqlite.transaction(transaction =>
+						callback({ unsafe: async (query, values) => brought(await transaction.unsafe(query, values)) }),
+					),
+			};
+			const storage = await SqlSessionStorage.create({ client, claims: false });
+			await storage.writeText(FILE, HEADER);
+			expect(await storage.readText(FILE)).toBe(HEADER);
+			await storage.drain();
+			// The control: the results went through the client, each bringing its functions.
+			expect(results).toBeGreaterThan(0);
+			expect(counts.calls).toBe(0);
+		} finally {
+			await sqlite.end();
+		}
+	}, 30_000);
+
+	it("a SQLite client whose end brings a call of its own: the store calls end itself when it closes the connection", async () => {
+		const sqlite = new SQL("sqlite://:memory:");
+		let refusing = false;
+		const calls = { ended: 0, foreign: 0 };
+		try {
+			const end = Object.assign(
+				async () => {
+					calls.ended++;
+				},
+				{
+					call: async () => {
+						calls.foreign++;
+					},
+				},
+			);
+			const client: SqlSessionStorageClient = {
+				...refusingStatements(
+					sqlite,
+					query => refusing && /^(?:COMMIT|ROLLBACK)$/.test(query),
+					planted({ code: "SQLITE_IOERR" }),
+				),
+				end,
+			};
+			const storage = await SqlSessionStorage.create({ client, claims: false });
+			await storage.writeText(FILE, HEADER);
+			refusing = true;
+			const outcome = await storage.writeText(FILE, `${HEADER}{"type":"note"}\n`).then(
+				() => "written",
+				(err: unknown) => err,
+			);
+			refusing = false;
+			expect(calls.foreign).toBe(0);
+			// The control: the refused COMMIT and ROLLBACKs took the store to close its connection.
+			expect(calls.ended).toBeGreaterThan(0);
+			expect(Bun.inspect(outcome, { depth: 8 })).not.toContain(SENTINEL);
+		} finally {
+			refusing = false;
+			await sqlite.end();
+		}
+	}, 30_000);
+
+	for (const { adapter, url } of LEASE_BACKENDS.filter(backend => backend.adapter === "postgres")) {
+		it.skipIf(!url)(
+			`${adapter}: a client whose reserve brings a call of its own: the store calls reserve itself`,
+			async () => {
+				const db = await openLeaseDb(adapter, url ?? "");
+				const calls = { reserved: 0, foreign: 0 };
+				try {
+					const storage = await db.open({
+						claims: false,
+						wrap: client => {
+							const wrapped = refusingStatements(
+								client,
+								() => false,
+								() => undefined,
+							);
+							const reserve = wrapped.reserve;
+							if (!reserve) throw new Error("the PostgreSQL client has no reserve()");
+							const own = Object.assign(
+								() => {
+									calls.reserved++;
+									return reserve();
+								},
+								{
+									call: () => {
+										calls.foreign++;
+										return reserve();
+									},
+								},
+							);
+							return { ...wrapped, reserve: own };
+						},
+					});
+					await storage.writeText(FILE, HEADER);
+					expect(await storage.readText(FILE)).toBe(HEADER);
+					await storage.drain();
+					expect(calls.foreign).toBe(0);
+					// The control: the store reserved connections, for its writes and its reads.
+					expect(calls.reserved).toBeGreaterThan(0);
+				} finally {
+					await db[Symbol.asyncDispose]();
+				}
+			},
+			60_000,
+		);
+	}
 });

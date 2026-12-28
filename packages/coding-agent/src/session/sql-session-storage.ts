@@ -38,6 +38,7 @@ import {
 	isCanonicalSessionIdPrefix,
 	MAX_SESSION_HEADER_NESTING,
 	MAX_STORED_SESSION_ID_CHARS,
+	readClientArray,
 	type SessionAcquireOptions,
 	type SessionClaimHolder,
 	type SessionClaimOptions,
@@ -4743,6 +4744,14 @@ interface LeaseFence {
 }
 
 /**
+ * The engine's own `Reflect.get` and `Reflect.apply`, taken when this module loads, before any client's code runs:
+ * the client boundary ({@link heldErrorsClient}) reads and calls through them, so a client's code that replaces the
+ * global ones later (a getter, a proxy's trap, a wrapper's module) changes none of its reads.
+ */
+const reflectGet = Reflect.get;
+const reflectApply = Reflect.apply;
+
+/**
  * `client` as the store calls it: every promise that it, a transaction handle it gives, or a connection it
  * reserves rejects, rejects with a {@link SqlDriverError} instead, and every call or property read that throws
  * throws one, at the same moment it would have. A driver's, a pooler's or a wrapped client's text can quote
@@ -4764,9 +4773,13 @@ interface LeaseFence {
  * store's resolved with an object of the client's, as the engine reads the `then` of each object a promise is
  * resolved with, outside any guard: a statement's answer becomes the store's own array of its rows (each row the
  * client's object, which the store reads as data) with the `affectedRows` and `command` the store reads, a reserved
- * connection becomes the store's own wrapper, and every other answer is dropped. The raw client stays the key of
- * everything that is keyed by it (the SQLite queue and write counts), so stores that share one client still share
- * those; a key is found by its identity, and nothing of the client is read or called for it.
+ * connection becomes the store's own wrapper, and every other answer is dropped. The boundary calls no function it
+ * finds on a client's value but the members it calls by name (`unsafe`, `transaction`, `reserve`, `end`, a reserved
+ * connection's `release` and `close`) and an answer's `then`: it calls `reserve` and `end` itself, never a `call`
+ * found on them, and reads a statement's rows by `length` and index ({@link readClientArray}), never by the
+ * answer's own iterator. The raw client stays the key of everything that is keyed by it (the SQLite queue and write
+ * counts), so stores that share one client still share those; a key is found by its identity, and nothing of the
+ * client is read or called for it.
  */
 function heldErrorsClient(client: SqlSessionStorageClient): SqlSessionStorageClient {
 	const held = (err: unknown): never => {
@@ -4787,9 +4800,9 @@ function heldErrorsClient(client: SqlSessionStorageClient): SqlSessionStorageCli
 	// throw rejects. It never throws, as a foreign `then` can call it back.
 	const adopt = (answer: unknown, resolve: (value: unknown) => void, reject: (reason: unknown) => void): void => {
 		try {
-			const then: unknown = foreign(answer) ? Reflect.get(answer, "then") : undefined;
+			const then: unknown = foreign(answer) ? reflectGet(answer, "then") : undefined;
 			if (typeof then === "function") {
-				Reflect.apply(then, answer, [(value: unknown) => adopt(value, resolve, reject), reject]);
+				reflectApply(then, answer, [(value: unknown) => adopt(value, resolve, reject), reject]);
 			} else {
 				resolve(answer);
 			}
@@ -4812,11 +4825,13 @@ function heldErrorsClient(client: SqlSessionStorageClient): SqlSessionStorageCli
 	// read of the answer that throws, as the promise's rejection.
 	const call = <T, R>(run: () => T | PromiseLike<T>, map: (value: T) => R): Promise<R> =>
 		settle(read(run), map, err => SqlDriverError.of(err));
-	// A statement's answer as the store's own array: its rows, and the fields the store reads of it.
+	// A statement's answer as the store's own array: its rows, read by `length` and index, and the fields the store
+	// reads of it.
 	const rows = (result: SqlSessionStorageResult): SqlSessionStorageResult => {
 		if (!foreign(result)) return result;
-		const { affectedRows, command } = result;
-		return Object.assign(Array.from(result), {
+		const affectedRows = reflectGet(result, "affectedRows");
+		const command = reflectGet(result, "command");
+		return Object.assign(readClientArray(result), {
 			...(affectedRows === undefined ? {} : { affectedRows }),
 			...(command === undefined ? {} : { command }),
 		});
@@ -4838,7 +4853,7 @@ function heldErrorsClient(client: SqlSessionStorageClient): SqlSessionStorageCli
 			// The proxy's target is the store's own empty object, never the client's: the engine checks each answer
 			// against the target's own property, and that check of the client's object (a wrapper's proxy there can
 			// throw in it too) would run after `read` returned, where nothing holds it.
-			const field = (_target: object, key: string | symbol) => read(() => Reflect.get(options, key));
+			const field = (_target: object, key: string | symbol) => read(() => reflectGet(options, key));
 			return new Proxy<typeof options>({}, { get: field });
 		},
 		unsafe: (query, values) => call(() => client.unsafe(query, values), rows),
@@ -4866,11 +4881,11 @@ function heldErrorsClient(client: SqlSessionStorageClient): SqlSessionStorageCli
 		},
 		get reserve() {
 			const reserve = read(() => client.reserve);
-			return reserve ? () => call(() => reserve.call(client), reserved) : undefined;
+			return reserve ? () => call(() => reflectApply(reserve, client, []), reserved) : undefined;
 		},
 		get end() {
 			const end = read(() => client.end);
-			return end ? () => call(() => end.call(client), none) : undefined;
+			return end ? () => call(() => reflectApply(end, client, []), none) : undefined;
 		},
 	};
 }
