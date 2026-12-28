@@ -17,6 +17,7 @@ import {
 	PROFILE_BOOTSTRAP_BOUNDARY_ARG,
 	STRING_SETTERS,
 	STRING_VALUE_FLAGS,
+	takesSessionIdValue,
 } from "./flag-tables";
 import { getExtraHelpText } from "./help-extra";
 import { CliUsageError } from "./usage-error";
@@ -63,14 +64,16 @@ export interface Args {
 	resume?: string | true;
 	resumeInCwd?: boolean;
 	/**
-	 * `--allow-unleased-resume[=<session id>]`: this command's explicit opt-in to resume a session on a store that
-	 * takes no ownership lease (Redis, a module's store), where another omp process could write the same session.
-	 * It covers one session. Bare (`true`), the session this command line opens, and only that one: the open binds
-	 * it to the id in that session's header, and nothing the process does later (a switch, a relaunch to another
-	 * session) is covered. With a session id it covers that session alone, which is how a relaunch of a session
-	 * carries its consent: the relaunch names the session by path, and the path can name another session by the
-	 * time the new process opens it. Given with an id and bare, the id decides; an empty id, and two flags that name
-	 * different ids, are usage errors ({@link parseArgs}).
+	 * `--allow-unleased-resume[=<session id>]`, or `--allow-unleased-resume <session id>`: this command's explicit
+	 * opt-in to resume a session on a store that takes no ownership lease (Redis, a module's store), where another omp
+	 * process could write the same session. It covers one session. Bare (`true`), the session this command line opens,
+	 * and only that one: the open binds it to the id in that session's header, and nothing the process does later (a
+	 * switch, a relaunch to another session) is covered. With a session id it covers that session alone, which is how
+	 * a relaunch of a session carries its consent: the relaunch names the session by path, and the path can name
+	 * another session by the time the new process opens it. The id comes after `=`, or as the next argument when that
+	 * argument is a whole session id ({@link takesSessionIdValue}); any other next argument is not the flag's, so a
+	 * prompt after the bare flag stays the prompt. Given with an id and bare, the id decides; an empty id, and two
+	 * flags that name different ids, are usage errors ({@link parseArgs}).
 	 */
 	allowUnleasedResume?: UnleasedResumeConsent;
 	/**
@@ -311,8 +314,8 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 	// literal positional text, so flag-shaped messages are not parsed or rejected.
 	let sawSeparator = false;
 	let trustedFlagCount = 0;
-	// Each `--allow-unleased-resume=<id>` and whether the flag came bare: one consent covers one session, so the loop
-	// collects them and the end of the parse decides (see {@link Args.allowUnleasedResume}).
+	// Each id `--allow-unleased-resume` names (`=<id>` or `<id>`) and whether the flag came bare: one consent covers
+	// one session, so the loop collects them and the end of the parse decides (see {@link Args.allowUnleasedResume}).
 	const unleasedConsentIds = new Set<string>();
 	let bareUnleasedConsent = false;
 	for (let i = 0; i < args.length; i++) {
@@ -409,10 +412,12 @@ export function parseArgs(inputArgs: string[], extensionFlags?: Map<string, { ty
 		} else if (arg === "--resume-in-cwd") {
 			result.resumeInCwd = true;
 		} else if (arg === "--allow-unleased-resume") {
-			// `--allow-unleased-resume=<session id>` consents to that session alone; bare, to the session this command
-			// opens. The id travels inline only — the loop above has already split it off as the next token, so it
-			// is taken here rather than left behind, and a bare flag never swallows the token that follows it.
-			if (equalsValueIndex === i + 1) {
+			// `--allow-unleased-resume=<session id>` and `--allow-unleased-resume <session id>` consent to that session
+			// alone; bare, to the session this command opens. The `=` value is already split off as the next token
+			// (above); a next token after a space is the flag's only when it is a whole session id, and then it is read
+			// as the `=` value is. Any other next token (a prompt word, a partial id) is left for the loop, so the flag
+			// never swallows a prompt and never leaves an id as prompt text with the consent bare.
+			if (equalsValueIndex === i + 1 || (equalsValueIndex === -1 && takesSessionIdValue(arg, args[i + 1]))) {
 				const id = args[++i];
 				if (id.trim().length === 0) {
 					throw new CliUsageError(

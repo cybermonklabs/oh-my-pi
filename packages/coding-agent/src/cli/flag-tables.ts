@@ -37,7 +37,7 @@ import { parseSpinnerInterval } from "@oh-my-pi/pi-tui/spinner-clock";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import type { Args } from "./args";
 import { CliUsageError } from "./usage-error";
-import { CANONICAL_SESSION_ID_RE } from "../session/session-id-format";
+import { CANONICAL_SESSION_ID_RE, WHOLE_SESSION_ID_RE } from "../session/session-id-format";
 
 /**
  * Runtime dependencies injected into setters that need to validate input.
@@ -352,6 +352,21 @@ export const OPTIONAL_VALUE_FLAGS: ReadonlySet<string> = new Set(Object.keys(OPT
 export const PROFILE_BOOTSTRAP_BOUNDARY_ARG = "--omp-profile-boundary";
 
 /**
+ * Long-form launch flags whose value is one session id, given inline (`--flag=<id>`) or as the next argument
+ * (`--flag <id>`). Bare, the flag takes no value. The next argument is the flag's value only when it is a whole
+ * session id ({@link WHOLE_SESSION_ID_RE}: 8-4-4-4-12 hex digits, either case — the form `--resume <id>` opens
+ * exactly, and every id omp mints): a prompt word, a partial id or a path after the bare flag stays the next
+ * argument. A session id meant as prompt text goes after `--`. `parseArgs` reads a value given either way as the
+ * same value; {@link flagConsumesValue} and the profile bootstrap keep that boundary too.
+ */
+export const SESSION_ID_VALUE_FLAGS: ReadonlySet<string> = new Set(["--allow-unleased-resume"]);
+
+/** Whether `next`, the argument after the bare `flag`, is its session id ({@link SESSION_ID_VALUE_FLAGS}). */
+export function takesSessionIdValue(flag: string, next: string | undefined): boolean {
+	return SESSION_ID_VALUE_FLAGS.has(flag) && next !== undefined && WHOLE_SESSION_ID_RE.test(next);
+}
+
+/**
  * Long-form launch flags that take NO value (booleans). The bootstrap pre-parser
  * needs this to tell a known value-less flag (whose successor is a fresh
  * argument — `omp --print --profile work` still selects a profile) apart from an
@@ -369,7 +384,6 @@ export const VALUELESS_FLAGS: ReadonlySet<string> = new Set([
 	"--allow-home",
 	"--continue",
 	"--resume-in-cwd",
-	"--allow-unleased-resume",
 	"--from-claude",
 	"--from-codex",
 	"--no-session",
@@ -408,7 +422,8 @@ export function isUnknownLongValueCandidate(arg: string): boolean {
 		!arg.includes("=") &&
 		!STRING_VALUE_FLAGS.has(arg) &&
 		!OPTIONAL_VALUE_FLAGS.has(arg) &&
-		!VALUELESS_FLAGS.has(arg)
+		!VALUELESS_FLAGS.has(arg) &&
+		!SESSION_ID_VALUE_FLAGS.has(arg)
 	);
 }
 
@@ -429,6 +444,8 @@ export function flagConsumesValue(flag: string, next: string | undefined): boole
 	if (STRING_VALUE_FLAGS.has(flag)) return true;
 	const valueLike = !next.startsWith("-");
 	if (EXTENSION_SHADOWABLE_STRING_FLAGS.has(flag)) return valueLike;
+	// A session-id flag takes the next argument only when it is a whole session id.
+	if (SESSION_ID_VALUE_FLAGS.has(flag)) return takesSessionIdValue(flag, next);
 	if (OPTIONAL_VALUE_FLAGS.has(flag)) {
 		const config = OPTIONAL_FLAGS[flag];
 		return valueLike && !(config.rejectEmpty === true && next.length === 0);

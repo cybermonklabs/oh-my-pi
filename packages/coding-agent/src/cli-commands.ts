@@ -14,6 +14,7 @@ import {
 	EXTENSION_SHADOWABLE_STRING_FLAGS,
 	flagConsumesValue,
 	OPTIONAL_VALUE_FLAGS,
+	SESSION_ID_VALUE_FLAGS,
 	STRING_VALUE_FLAGS,
 	VALUELESS_FLAGS,
 } from "./cli/flag-tables";
@@ -423,6 +424,7 @@ function isLaunchGlobalFlag(arg: string): boolean {
 		STRING_VALUE_FLAGS.has(name) ||
 		OPTIONAL_VALUE_FLAGS.has(name) ||
 		VALUELESS_FLAGS.has(name) ||
+		SESSION_ID_VALUE_FLAGS.has(name) ||
 		EXTENSION_SHADOWABLE_STRING_FLAGS.has(name)
 	);
 }
