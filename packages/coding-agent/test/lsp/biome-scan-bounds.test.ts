@@ -647,7 +647,12 @@ test("the main thread runs a worker's lint with the worker caller's budget", asy
 	const globals = (biomeThreadService.globals as () => BiomeServiceGlobals)();
 	const signal = new AbortController().signal;
 
-	await globals.lint({ command: process.execPath, args: [], cwd: dir }, path.join(dir, "routed.ts"), signal, 15_000);
+	await globals.lint(
+		{ command: process.execPath, args: [], cwd: dir, limits: {}, env: {} },
+		path.join(dir, "routed.ts"),
+		signal,
+		15_000,
+	);
 
 	expect(lint).toHaveBeenCalledWith(path.join(dir, "routed.ts"), signal, 15_000);
 });

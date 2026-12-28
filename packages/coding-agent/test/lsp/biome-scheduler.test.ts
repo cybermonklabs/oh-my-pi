@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { BiomeNativeRun } from "../../src/lsp/clients/biome-process";
 import { disposeBiomeScans, nextBiomeRequest, scheduleBiomeScan } from "../../src/lsp/clients/biome-scheduler";
 import { LspSession } from "../../src/lsp/session";
 import type { Diagnostic } from "../../src/lsp/types";
@@ -254,6 +255,41 @@ describe("Biome process-wide scheduling", () => {
 		} finally {
 			cleanup.resolve();
 			await Promise.allSettled([pending, next, disposal]);
+		}
+	});
+	test("gives a shared scan's native run to its earliest request by number, which the other requests observe", async () => {
+		const blocker = {};
+		const release = Promise.withResolvers<Diagnostic[]>();
+		const blocking = scheduleBiomeScan(
+			blocker,
+			nextBiomeRequest(),
+			"blocker.ts",
+			"b",
+			"project",
+			() => release.promise,
+		);
+		const earlier = nextBiomeRequest();
+		const later = nextBiomeRequest();
+		const events: string[] = [];
+		const sink = (name: string) => ({
+			add: () => events.push(`${name} owns`),
+			observe: () => events.push(`${name} observes`),
+		});
+		const run = new BiomeNativeRun(12_345, Promise.resolve("exited"));
+		const attempt = async (_signal: AbortSignal, track: (run: BiomeNativeRun) => void) => {
+			track(run);
+			return [finding];
+		};
+		// The later request's read finished first, so it joins the queued scan before the earlier one.
+		const first = scheduleBiomeScan({}, later, "shared.ts", "s", "project", attempt, undefined, sink("later"));
+		const second = scheduleBiomeScan({}, earlier, "shared.ts", "s", "project", attempt, undefined, sink("earlier"));
+		try {
+			release.resolve([]);
+			expect(await Promise.all([first, second])).toEqual([[finding], [finding]]);
+			expect(events).toEqual(["earlier owns", "later observes"]);
+		} finally {
+			release.resolve([]);
+			await Promise.allSettled([blocking, first, second]);
 		}
 	});
 });

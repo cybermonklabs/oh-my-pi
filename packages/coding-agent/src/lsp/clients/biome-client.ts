@@ -2,10 +2,14 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { isRecord, logger, ptree, untilAborted } from "@oh-my-pi/pi-utils";
+import { RpcClosedError } from "../../thread/rpc";
 import type { Diagnostic, DiagnosticSeverity, LinterClient, LinterFormatOutcome, ServerConfig } from "../types";
 import {
 	BiomeCleanupError,
+	BiomeNativeRun,
+	BiomeRouteClosedError,
 	BiomeRunOwner,
+	type BiomeRunReport,
 	type BiomeRunState,
 	endRunLeftovers,
 	killGroupOnExit,
@@ -18,33 +22,69 @@ import { disposeBiomeScans, nextBiomeRequest, scheduleBiomeScan } from "./biome-
 
 export const BIOME_ROOT_MARKERS = ["biome.json", "biome.jsonc"] as const;
 
-/** The executable, arguments and project directory of the client a lint runs for. */
-export interface BiomeLintClient {
+/**
+ * The executable, arguments, project directory and run limits of the client a routed
+ * run is for, and for a format the asking thread's environment, which each run of the format takes, as the format's
+ * runs had it there. A lint carries none: it runs in OMP's environment at its spawn, as every lint on that thread does.
+ */
+export interface BiomeRouteClient {
 	readonly command: string;
 	readonly args: string[];
 	readonly cwd: string;
+	readonly limits: LinterCliLimits;
+	readonly env?: Record<string, string | undefined>;
 }
 
 /**
- * Runs a lint for `client` on the thread whose scheduler bounds the process's native scans. `budgetMs` is how long
- * the caller waits for it ({@link LinterClient.lint}).
+ * A routed request whose caller stopped waiting before the native tree's exit was confirmed: the report of that run,
+ * which the route's thread owns until the exit, and the failure the request got there.
  */
-export type BiomeLintRoute = (
-	client: BiomeLintClient,
-	filePath: string,
-	signal: AbortSignal,
-	budgetMs?: number,
-) => Promise<Diagnostic[]>;
-
-let lintRoute: BiomeLintRoute | undefined;
+export interface BiomeRouteCleanup {
+	readonly cleanup: BiomeRunReport;
+	readonly message: string;
+}
 
 /**
- * Send every lint of this thread's clients through `route`. Each thread loads
- * its own scheduler, so a subagent worker routes its lints to the main
- * thread's, which serves the whole process.
+ * Biome's native runs for this thread's clients, on the thread whose scheduler bounds the process's native scans and
+ * whose exit kill ends a run's tree when the process exits.
  */
-export function setBiomeLintRoute(route: BiomeLintRoute): void {
-	lintRoute = route;
+export interface BiomeRoute {
+	/** Lint `filePath` for `client`; `budgetMs` is how long the caller waits ({@link LinterClient.lint}). */
+	lint(
+		client: BiomeRouteClient,
+		filePath: string,
+		signal: AbortSignal,
+		budgetMs?: number,
+	): Promise<{ readonly diagnostics: Diagnostic[] } | BiomeRouteCleanup>;
+	/**
+	 * Format `content` as `filePath` for `client` ({@link LinterClient.format}); `start` is the snapshot of the file
+	 * ({@link fileSnapshot}) the asking thread took as the format began.
+	 */
+	format(
+		client: BiomeRouteClient,
+		filePath: string,
+		content: string,
+		signal: AbortSignal,
+		start: string,
+	): Promise<LinterFormatOutcome | BiomeRouteCleanup>;
+}
+
+let route: BiomeRoute | undefined;
+/** Why the route's link closed, once a routed request found it closed. */
+let routeClosed: string | undefined;
+
+/**
+ * Send every lint and format of this thread's clients through `next`. Each thread loads its own scheduler, and a
+ * worker thread's exit kills do not run when another thread ends the process, so a subagent worker routes its runs
+ * to the main thread, which serves the whole process. `undefined` runs them on this thread again.
+ */
+export function setBiomeRoute(next: BiomeRoute | undefined): void {
+	route = next;
+	routeClosed = undefined;
+}
+
+function isRouteCleanup(outcome: object): outcome is BiomeRouteCleanup {
+	return "cleanup" in outcome;
 }
 
 export interface LinterCliResult {
@@ -657,35 +697,79 @@ export class BiomeClient implements LinterClient {
 	readonly #lifetime = new AbortController();
 	/** Caller-facing completions of formats and routed lints, which `dispose` joins. */
 	readonly #pending = new Set<Promise<unknown>>();
-	/** Every native run this client starts, lint and format alike, until its tree's exit is confirmed. */
-	readonly #runs = new BiomeRunOwner();
+	/**
+	 * Every native run of this client's formats, every lint run the scheduler gives one of its requests at the run's
+	 * spawn, and every routed run another thread reported, until its tree's exit is confirmed.
+	 */
+	readonly #runs: BiomeRunOwner;
 	readonly #command: string;
 	readonly #args: string[];
 	/** {@link formatArgs} of the server's arguments; undefined when the format through standard input cannot take them. */
 	readonly #formatArgs: FormatArgs | undefined;
 	readonly #identity: string;
 	readonly #limits: LinterCliLimits;
+	/** The environment of this client's formats, as a worker's format on main has it; else each run takes OMP's. */
+	readonly #env: Record<string, string | undefined> | undefined;
 
+	/**
+	 * `runs` owns the client's native runs; a client the main thread starts for a worker's request shares one. `env`,
+	 * when given, is the environment of every run of the client's formats, as for a worker's format on main; a lint
+	 * always runs in OMP's environment at its spawn.
+	 */
 	constructor(
 		config: Pick<ServerConfig, "command" | "resolvedCommand" | "args"> & Partial<ServerConfig>,
 		private readonly cwd: string,
 		limits: LinterCliLimits = {},
+		runs: BiomeRunOwner = new BiomeRunOwner(),
+		env?: Record<string, string | undefined>,
 	) {
 		this.#command = config.resolvedCommand ?? config.command;
 		this.#args = (config.args ?? []).filter(arg => arg !== "lsp-proxy");
 		this.#formatArgs = formatArgs(this.#args);
 		this.#identity = JSON.stringify([cwd, this.#command, this.#args]);
 		this.#limits = limits;
+		this.#runs = runs;
+		this.#env = env;
 	}
 
-	format(filePath: string, content: string, signal?: AbortSignal): Promise<string> {
-		return this.formatOutcome(filePath, content, signal).then(outcome => outcome.content);
+	async format(filePath: string, content: string, signal?: AbortSignal): Promise<string> {
+		return (await this.formatOutcome(filePath, content, signal)).content;
 	}
 
-	/** {@link format}, and whether Biome wrote the file itself, as the base's `format --write` did ({@link #format}). */
-	formatOutcome(filePath: string, content: string, signal?: AbortSignal): Promise<LinterFormatOutcome> {
+	/**
+	 * {@link format}, and whether Biome wrote the file itself, as the base's `format --write` did ({@link #format}).
+	 * `start`, for a format a worker sent here, is the snapshot of the file ({@link fileSnapshot}) the worker took as
+	 * the format began, where the base wrote the content on the worker's thread.
+	 */
+	async formatOutcome(
+		filePath: string,
+		content: string,
+		signal?: AbortSignal,
+		start?: string,
+	): Promise<LinterFormatOutcome> {
 		const combined = signal ? AbortSignal.any([signal, this.#lifetime.signal]) : this.#lifetime.signal;
-		return this.#join(this.#format(filePath, content, combined));
+		if (route) {
+			combined.throwIfAborted();
+			// The route carries the lifetime signal, so disposal cancels the request there. A success that arrives after
+			// the caller stopped waiting is not taken: the caller may have written the file since.
+			const current = route;
+			const client = this.#routeClient(this.#env ?? { ...Bun.env });
+			const target = path.isAbsolute(filePath) ? filePath : `${this.cwd}${path.sep}${filePath}`;
+			const formatting = this.#routed(async () => {
+				// The snapshot is taken here, as the format begins, and not where main starts it: a save in between came
+				// after the base's write.
+				const { key } = await fileSnapshot(target);
+				await formatGap("begin", target);
+				return current.format(client, filePath, content, combined, key);
+			});
+			return this.#join(
+				formatting.then(outcome => {
+					combined.throwIfAborted();
+					return outcome;
+				}),
+			);
+		}
+		return this.#join(this.#format(filePath, content, combined, start));
 	}
 
 	#join<T>(pending: Promise<T>): Promise<T> {
@@ -717,12 +801,12 @@ export class BiomeClient implements LinterClient {
 	 * it. A format its caller's abort ends, or whose tree's exit is unconfirmed, rejects, as the base's did. The guide
 	 * (`docs/lsp-config.md`) gives the cases.
 	 */
-	async #format(filePath: string, content: string, signal: AbortSignal): Promise<LinterFormatOutcome> {
+	async #format(filePath: string, content: string, signal: AbortSignal, start?: string): Promise<LinterFormatOutcome> {
 		signal.throwIfAborted();
 		const target = path.isAbsolute(filePath) ? filePath : `${this.cwd}${path.sep}${filePath}`;
-		// Taken where the base wrote `content` as its format began.
-		const key = (await fileSnapshot(target)).key;
-		await formatGap("begin", target);
+		// Taken where the base wrote `content` as its format began: by the worker, for a format it sent here.
+		const key = start ?? (await fileSnapshot(target)).key;
+		if (start === undefined) await formatGap("begin", target);
 		const args = this.#formatArgs;
 		if (
 			args === undefined ||
@@ -763,9 +847,10 @@ export class BiomeClient implements LinterClient {
 	 * change for stays as written: the result is `content`. For a file it names a change for, Biome's format of
 	 * `content` must exit 0 within its bounds with its output read whole, that output must keep `content`'s text
 	 * ({@link isFormatOf}), and a second check after the format must name the change again, as Git's selection
-	 * (`--staged`, `--changed`, `--since`) can change between the checks. Every run has one copy of OMP's environment
-	 * taken as this begins, `BIOME_CONFIG_PATH` included, as `format --write` had OMP's at its one spawn: a change to
-	 * OMP's environment during the format reaches none of its runs.
+	 * (`--staged`, `--changed`, `--since`) can change between the checks. Every run has the client's environment
+	 * ({@link BiomeClient} `env`), else one copy of OMP's taken as this begins, `BIOME_CONFIG_PATH` included, as
+	 * `format --write` had OMP's at its one spawn: a change to OMP's environment during the format reaches none of its
+	 * runs.
 	 */
 	async #throughStdin(
 		target: string,
@@ -774,7 +859,7 @@ export class BiomeClient implements LinterClient {
 		signal: AbortSignal,
 	): Promise<string | undefined> {
 		// One environment for every run, so a change to OMP's during the format reaches none of them.
-		const env = { ...Bun.env };
+		const env = this.#env ?? { ...Bun.env };
 		const executable = await this.#executable(env);
 		// Taken before the first run, as the file key and the command's key are.
 		const configuration = await configurationKey(this.cwd, target, args.format, env);
@@ -825,6 +910,8 @@ export class BiomeClient implements LinterClient {
 				signal,
 				this.#limits,
 				this.#runs,
+				undefined,
+				this.#env,
 			);
 			return { content: result.ok && !result.exceeded ? await Bun.file(target).text() : content, written: true };
 		} catch (error) {
@@ -999,11 +1086,11 @@ export class BiomeClient implements LinterClient {
 	async lint(filePath: string, signal?: AbortSignal, budgetMs?: number): Promise<Diagnostic[]> {
 		const combined = signal ? AbortSignal.any([signal, this.#lifetime.signal]) : this.#lifetime.signal;
 		combined.throwIfAborted();
-		if (lintRoute) {
+		if (route) {
 			// The route carries the lifetime signal, so disposal cancels the request there.
-			return this.#join(
-				lintRoute({ command: this.#command, args: this.#args, cwd: this.cwd }, filePath, combined, budgetMs),
-			);
+			const current = route;
+			const linting = this.#routed(() => current.lint(this.#routeClient(), filePath, combined, budgetMs));
+			return this.#join(linting.then(outcome => outcome.diagnostics));
 		}
 		// Numbered before the reads below, which can finish after a later request's.
 		const request = nextBiomeRequest();
@@ -1020,7 +1107,7 @@ export class BiomeClient implements LinterClient {
 			state,
 			// Requests share a native attempt only at equal bounds, so no caller inherits another's shorter limit.
 			JSON.stringify([this.#identity, bounds.timeoutMs, bounds.maxRssBytes]),
-			async scanSignal => {
+			async (scanSignal, track) => {
 				if ((await snapshotState(target)) !== state) {
 					throw reportError("cancelled: target was superseded before analysis");
 				}
@@ -1032,7 +1119,9 @@ export class BiomeClient implements LinterClient {
 					this.#command,
 					scanSignal,
 					bounds,
-					this.#runs,
+					// The scheduler gives the run, at its spawn, to the client of the earliest request still waiting, and
+					// names it to a request that stops waiting while it goes on. The run takes OMP's environment then.
+					{ add: track },
 				);
 				if (result.exceeded) {
 					const error = linterBoundError("Biome lint", result.exceeded);
@@ -1052,7 +1141,35 @@ export class BiomeClient implements LinterClient {
 				return diagnostics;
 			},
 			combined,
+			this.#runs,
 		);
+	}
+
+	/** The route's view of this client: a format carries the environment its runs take, a lint none. */
+	#routeClient(env?: Record<string, string | undefined>): BiomeRouteClient {
+		return { command: this.#command, args: this.#args, cwd: this.cwd, limits: this.#limits, env };
+	}
+
+	/**
+	 * A run the route started on another thread. One whose exit is unconfirmed when its caller stops waiting is listed
+	 * here until that thread confirms the exit, so the lease of the adapter that asked holds until then. A request the
+	 * route's link closing ends before the other thread answered fails with {@link BiomeRouteClosedError}, and later
+	 * requests fail at once: the link does not reopen.
+	 */
+	async #routed<T extends object>(send: () => Promise<T | BiomeRouteCleanup>): Promise<T> {
+		if (routeClosed !== undefined) throw new Error(routeClosed);
+		let outcome: T | BiomeRouteCleanup;
+		try {
+			outcome = await send();
+		} catch (error) {
+			if (!(error instanceof RpcClosedError)) throw error;
+			routeClosed ??= error.message;
+			throw new BiomeRouteClosedError(error.message, { cause: error });
+		}
+		if (!isRouteCleanup(outcome)) return outcome;
+		const run = BiomeNativeRun.mirror(outcome.cleanup);
+		this.#runs.add(run);
+		throw new BiomeCleanupError(run, outcome.message);
 	}
 
 	#parseJsonOutput(output: string, target: string, resolvedCwd: string, stderr: string): Diagnostic[] {
