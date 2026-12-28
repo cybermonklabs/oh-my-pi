@@ -42,6 +42,7 @@ import { listTranscriptTree } from "../session/session-transcript-tree";
 import { AUTO_THINKING, type TaskEffort } from "@oh-my-pi/pi-tui/thinking";
 import type { AcceptedModelAlias, ToolSession } from "../tools";
 import { isIrcEnabled } from "../irc/messaging";
+import { conversationOf } from "../irc/owner-report";
 import { buildOutputValidator } from "../tools/output-schema-validator";
 import { trackLateCleanup } from "../utils/late-cleanup";
 import { type DiscoveryResult, discoverAgents, getAgent } from "./discovery";
@@ -990,6 +991,8 @@ function buildExecutorOptions(
 		preloadedCustomToolPaths: restrictToolNames ? [] : live.preloadedCustomToolPaths,
 		parentArtifactManager: preparedSession ? undefined : live.parentArtifactManager,
 		parentAgentId: session.getAgentId?.() ?? MAIN_AGENT_ID,
+		// The conversation that spawns the agent, read from its own session now: its wake turns' reports are its.
+		spawner: conversationOf(session.getAgentSession?.()),
 		rootSessionId: spawnRootSessionId(session),
 		parentPromptCacheKey: session.getPromptCacheKey?.(),
 		parentServiceTier: session.getServiceTierByFamily ? (session.getServiceTierByFamily() ?? null) : undefined,

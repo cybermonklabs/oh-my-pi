@@ -55,6 +55,7 @@ export interface AsyncJobWire {
 	readonly agentId?: string;
 	readonly agentInstanceId?: string;
 	readonly ownerInstanceId?: string;
+	readonly ownerConversation?: AsyncJob["ownerConversation"];
 	readonly agentOutputPublished?: boolean;
 	readonly queued?: boolean;
 	readonly foreground?: boolean;
@@ -107,6 +108,7 @@ export interface WireRegisterOptions {
 	readonly agentId?: string;
 	readonly agentInstanceId?: string;
 	readonly ownerInstanceId?: string;
+	readonly ownerConversation?: AsyncJob["ownerConversation"];
 	readonly onProgress?: (text: string, details?: AsyncJobDetails) => void | Promise<void>;
 	readonly queued?: boolean;
 	readonly foreground?: boolean;

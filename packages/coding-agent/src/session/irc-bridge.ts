@@ -6,7 +6,7 @@ import {
 	type CommittableAsideMessage,
 } from "@oh-my-pi/pi-agent-core";
 import { isRecord, prompt } from "@oh-my-pi/pi-utils";
-import { type IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
+import { type IrcMessage, type IrcSessionName } from "@oh-my-pi/pi-tui/tools/irc";
 import parentIrcSteerTemplate from "../prompts/steering/parent-irc.md" with { type: "text" };
 import ircIncomingTemplate from "../prompts/system/irc-incoming.md" with { type: "text" };
 import { AgentRegistry, agentHasAncestor, MAIN_AGENT_ID } from "../registry/agent-registry";
@@ -51,8 +51,11 @@ export function discardRecordReceipts(records: readonly AgentMessage[], error: E
 export class IrcBridge {
 	/** Tracks parent IRC steers by object identity without trusting prompt text or publication on receipt. */
 	readonly #parentSteers = new WeakSet<AgentMessage>();
-	/** The session instance each parent steer's message came from (its `fromInstance`, captured at the send). */
-	readonly #parentSteerInstances = new WeakMap<AgentMessage, string>();
+	/**
+	 * The parent conversation each parent steer's message came from, as the send captured it: its instance
+	 * (`fromInstance`) and its session's id and title (`fromSession`).
+	 */
+	readonly #parentSteerOrigins = new WeakMap<AgentMessage, Pick<IrcMessage, "fromInstance" | "fromSession">>();
 	/** A subagent's records from anyone but its parent: answered in their own turn, never by
 	 *  extending a finished one (whose text is the subagent's result). */
 	readonly #peerMessages = new WeakSet<AgentMessage>();
@@ -82,7 +85,12 @@ export class IrcBridge {
 
 	/** The session instance of the parent conversation that sent the steer `message`, when its message named one. */
 	parentSteerInstance(message: AgentMessage): string | undefined {
-		return this.#parentSteerInstances.get(message);
+		return this.#parentSteerOrigins.get(message)?.fromInstance;
+	}
+
+	/** The session id and title of the parent conversation that sent the steer `message`, when its message named them. */
+	parentSteerSession(message: AgentMessage): IrcSessionName | undefined {
+		return this.#parentSteerOrigins.get(message)?.fromSession;
 	}
 
 	/** Whether `record` came to a subagent from anyone but its parent, or as a broadcast leg. */
@@ -324,6 +332,9 @@ export class IrcBridge {
 				...(msg.replyTo ? { replyTo: msg.replyTo } : {}),
 				// A wake-turn relay answering this record goes to this session instance of the sender only.
 				...(msg.fromInstance ? { fromInstance: msg.fromInstance } : {}),
+				...(msg.fromInstanceGuessed ? { fromInstanceGuessed: true } : {}),
+				// The sender's session, which a report for that conversation names when it cannot reach it.
+				...(msg.fromSession ? { fromSession: msg.fromSession } : {}),
 				...(msg.wakeRelay ? { wakeRelay: true } : {}),
 				...(msg.broadcast ? { broadcast: true } : {}),
 				...(msg.progress ? { progress: true } : {}),
@@ -345,7 +356,12 @@ export class IrcBridge {
 					steering: true,
 				};
 				this.#parentSteers.add(steer);
-				if (msg.fromInstance) this.#parentSteerInstances.set(steer, msg.fromInstance);
+				// The conversation the steer came from, as its send stamped it: an instance the bus read from the
+				// sender's name as the message entered it names none for sure.
+				const fromInstance = msg.fromInstanceGuessed ? undefined : msg.fromInstance;
+				if (fromInstance || msg.fromSession) {
+					this.#parentSteerOrigins.set(steer, { fromInstance, fromSession: msg.fromSession });
+				}
 				this.#host.agent.steer(steer);
 			} else {
 				if (quiet) this.#quietRecords.add(record);

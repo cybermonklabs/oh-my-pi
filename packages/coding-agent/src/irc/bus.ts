@@ -419,6 +419,9 @@ export class IrcBus implements IrcBusApi {
 				to: resolved,
 				...(toInstance !== undefined ? { toInstance } : {}),
 				...(fromInstance !== undefined ? { fromInstance } : {}),
+				// Read here from whatever holds the sender's name, not stamped where the send started: it names
+				// no conversation for sure (`IrcMessage.fromInstanceGuessed`).
+				...(msg.fromInstance === undefined && fromInstance !== undefined ? { fromInstanceGuessed: true } : {}),
 				id: Snowflake.next(),
 				ts: queued?.at ?? Date.now(),
 			};
@@ -511,8 +514,9 @@ export class IrcBus implements IrcBusApi {
 	 * rows, and in the sent and progress rows of every agent not live; each row
 	 * left empty; its mailbox; and its pending waits, which end with `null` as a
 	 * timeout does. A live agent (`running` or `idle`: it has a session) keeps
-	 * its marks, mail and waits, as a turn of it may still read them: the
-	 * wake-turn relay asks {@link sentSince} after the turn has gone idle. For
+	 * its marks, mail and waits, as a turn of it may still read them after the
+	 * turn has gone idle: the wake-turn relay asks {@link repliesSince} (a worker
+	 * older than this bus asks {@link sentSince}). For
 	 * the same reason a live sender keeps its sent and progress marks for the
 	 * forgotten agent, so a waker that parked during the turn that answered it
 	 * is not sent that answer again, which would revive it; those go once the
@@ -552,8 +556,9 @@ export class IrcBus implements IrcBusApi {
 	/**
 	 * Keep `agentId`'s sent and progress marks until the returned release
 	 * runs, whether the agent stays live or not: the task executor holds them
-	 * through a wake turn, whose relay asks {@link sentSince} once the turn's
-	 * owned work has settled, and the idle TTL can park the agent before then.
+	 * through a wake turn, whose relay asks {@link repliesSince} (an older
+	 * worker's asks {@link sentSince}) once the turn's owned work has settled,
+	 * and the idle TTL can park the agent before then.
 	 * Without the hold, forgetting the parked agent drops its mark of the
 	 * answer it sent its waker, and the relay sends that answer again, reviving
 	 * a parked waker. The last release forgets what a forgotten agent kept;
@@ -616,7 +621,7 @@ export class IrcBus implements IrcBusApi {
 			legs.set(target, {
 				id: ref?.id ?? target,
 				journal: ref?.sessionFile ?? null,
-				address: toInstances?.[target],
+				address: toInstances && Object.hasOwn(toInstances, target) ? toInstances[target] : undefined,
 				ended: false,
 				done: Promise.withResolvers<void>(),
 				matchAlias:

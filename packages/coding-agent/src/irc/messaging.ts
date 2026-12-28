@@ -1,5 +1,5 @@
 import { Agent, type AgentToolResult } from "@oh-my-pi/pi-agent-core";
-import type { IrcDeliveryReceipt, IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
+import type { IrcDeliveryReceipt, IrcMessage, IrcSessionName } from "@oh-my-pi/pi-tui/tools/irc";
 import type { CoordinationDetails } from "@oh-my-pi/pi-tui/tools/wait";
 import type { AsyncJobManagerApi } from "../async/job-manager";
 import type { Settings } from "../config/settings";
@@ -74,6 +74,8 @@ interface SendContext {
 	senderId: string;
 	/** Session-instance id of the sending session, read from that session itself (`AgentSession.instanceId`). */
 	senderInstanceId?: string;
+	/** The sending session's id and title, read from that session with {@link senderInstanceId}. */
+	senderSession?: IrcSessionName;
 	sessionFileHint?: string | null;
 	storage?: SessionStorage;
 }
@@ -110,6 +112,7 @@ function captureSendingRun({ registry, senderId }: SendContext): IrcSend["run"] 
 interface SendAddress {
 	targets: string[];
 	fromInstance?: string;
+	fromSession?: IrcSessionName;
 	toInstances: ReadonlyMap<string, string>;
 }
 
@@ -177,6 +180,13 @@ interface CapturedAddress {
 	 * check), or was not addressed (no holder).
 	 */
 	atStart: Record<string, string>;
+	/**
+	 * What the queue entry carries for each leg: `atStart`, and for a record with no live session (a parked one,
+	 * whose tree the address still checks) the instance that same lookup read. The queue counts a reply still
+	 * queued for that instance; once the delivery starts, the leg takes the address the delivery carries, which
+	 * may readdress it or drop it (another tree's record).
+	 */
+	queued: Record<string, string>;
 	address: Promise<SendAddress>;
 }
 
@@ -186,7 +196,7 @@ interface CapturedAddress {
  * journal waits for the sender's tree; every other leg is decided before this returns.
  */
 function captureAddress(deps: SendContext, params: SendParams): CapturedAddress {
-	const { registry, senderId, senderInstanceId } = deps;
+	const { registry, senderId, senderInstanceId, senderSession } = deps;
 	const to = params.to.trim();
 	// Each leg is read right after its lookup, before any other registry call (the root below makes some).
 	const legs: Array<[string, ResolvedRecipient | undefined]> =
@@ -194,16 +204,21 @@ function captureAddress(deps: SendContext, params: SendParams): CapturedAddress 
 			? registry.listVisibleTo(senderId).map(ref => [ref.id, resolvedRecipient(ref)])
 			: [[to, params.resolved !== undefined ? (params.resolved ?? undefined) : resolvedRecipient(registry.get(to))]];
 	const atStart: Record<string, string> = {};
+	const queued: Record<string, string> = {};
 	// Only a record with no live session is tested against the sender's tree, so the root (a roster call of its
 	// own) is resolved only when one of the legs is such a record: a send to a live peer waits for nothing.
 	const later: Array<[string, ResolvedRecipient]> = [];
 	for (const [target, resolved] of legs) {
 		if (resolved && !resolved.live && resolved.sessionFile) {
 			later.push([target, resolved]);
+			if (resolved.instanceId !== undefined) queued[target] = resolved.instanceId;
 			continue;
 		}
 		const instance = addressOf(registry, target, resolved);
-		if (instance !== undefined) atStart[target] = instance;
+		if (instance !== undefined) {
+			atStart[target] = instance;
+			queued[target] = instance;
+		}
 	}
 	const address = (async (): Promise<SendAddress> => {
 		const toInstances = new Map(Object.entries(atStart));
@@ -214,9 +229,14 @@ function captureAddress(deps: SendContext, params: SendParams): CapturedAddress 
 				if (instance !== undefined) toInstances.set(target, instance);
 			}
 		}
-		return { targets: legs.map(([target]) => target), fromInstance: senderInstanceId, toInstances };
+		return {
+			targets: legs.map(([target]) => target),
+			fromInstance: senderInstanceId,
+			...(senderSession ? { fromSession: senderSession } : {}),
+			toInstances,
+		};
 	})();
-	return { atStart, address };
+	return { atStart, queued, address };
 }
 
 /**
@@ -250,7 +270,7 @@ export function enqueueSend(
 		const sendingRun = captureSendingRun(deps);
 		// The address is recorded here, on the sender's thread: its legs and their instances are read before the
 		// first await inside, so nothing that takes a name after this call can become the recipient.
-		const { atStart, address } = captureAddress(deps, params);
+		const { queued, address } = captureAddress(deps, params);
 		const targets = broadcast ? registry.listVisibleTo(from).map(ref => ref.id) : [to];
 		const lookupRoot =
 			!broadcast && sessionFileHint && storage && !(storage instanceof FileSessionStorage) && !registry.get(to)
@@ -264,7 +284,7 @@ export function enqueueSend(
 			sessionFileHint: broadcast ? undefined : sessionFileHint,
 			lookupRoot,
 			run: sendingRun,
-			toInstances: atStart,
+			toInstances: queued,
 		});
 		jobId = manager.register(
 			"message",
@@ -364,7 +384,7 @@ async function deliverSend(
 	}
 
 	order?.signal.throwIfAborted();
-	const { targets, fromInstance } = address;
+	const { targets, fromInstance, fromSession } = address;
 	const toInstances = new Map(address.toInstances);
 	// A name the send could not address where it started (no holder, or a record of another tree without a live
 	// session) is addressed now only to what the discovery of the sender's own tree put under it: the record that
@@ -395,6 +415,7 @@ async function deliverSend(
 						sequence: order?.sequence,
 						run: sendingRun,
 						...(fromInstance !== undefined ? { fromInstance } : {}),
+						...(fromSession ? { fromSession } : {}),
 						...(toInstance !== undefined ? { toInstance } : {}),
 						...(isBroadcast ? { broadcast: true } : {}),
 						...(params.progress ? { progress: true } : {}),

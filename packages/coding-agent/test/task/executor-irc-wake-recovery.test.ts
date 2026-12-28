@@ -4,7 +4,7 @@ import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
-import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import { AsyncJobManager, NO_OWNER_CONVERSATION } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { TtsrManager } from "@oh-my-pi/pi-coding-agent/export/ttsr";
 import { AgentProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/agent-protocol";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
@@ -1560,9 +1560,9 @@ describe("parent-owned wake recovery", () => {
 	);
 
 	// A wake job goes to the conversation that asked. A parent message that named no conversation leaves the
-	// asker unknown while the owner's name holds a conversation: no job is registered, so the owner's new
-	// conversation (after `/new`) gets nothing. "named" is the control: the asker is the conversation that holds
-	// the name.
+	// asker unknown: no job is registered, so the owner's new conversation (after `/new`) gets no task result; the
+	// report reaches the owner's name as one message marked as a report whose conversation could not be identified.
+	// "named" is the control: the asker is the conversation that holds the name.
 	it.each(["named", "unnamed"] as const)(
 		"gives the wake job only to the conversation that asked, after the owner opened a new one: %s",
 		async asker => {
@@ -1610,6 +1610,13 @@ describe("parent-owned wake recovery", () => {
 				} else {
 					expect(job).toBeUndefined();
 					expect(delivered).toEqual([]);
+					await withTimeout(after.waitForIdle(), 5_000, "the owner did not finish");
+					const marked = after.agent.state.messages.filter(message => {
+						const details = message.role === "custom" ? (message.details as Record<string, unknown>) : undefined;
+						return details?.wakeRelay === true && String(details.message).includes("could not be identified");
+					});
+					expect(marked).toHaveLength(1);
+					expect(JSON.stringify(marked[0])).toContain("The answer to the earlier question");
 				}
 			} finally {
 				await manager.dispose({ timeoutMs: 1_000 });
@@ -1617,8 +1624,9 @@ describe("parent-owned wake recovery", () => {
 		},
 	);
 
-	// An owner that holds no conversation at all (no instance) gets a job bound to none, and no message answers
-	// it: an unknown instance does not match every conversation of the parent's name.
+	// An owner that holds no conversation at all (no record) gets a job bound to none (`NO_OWNER_CONVERSATION`),
+	// which no message answers: an unknown instance does not match every conversation of the parent's name, and no
+	// session that takes the name later takes the job as its own.
 	it("does not let a message answer a wake job bound to no parent conversation", async () => {
 		const { manager } = watchWakeJob();
 		const { live } = rows.session({
@@ -1650,7 +1658,7 @@ describe("parent-owned wake recovery", () => {
 			);
 			await settleWake(live, manager);
 			const job = manager.getJob(child)!;
-			expect(job.ownerInstanceId).toBeUndefined();
+			expect(job.ownerInstanceId).toBe(NO_OWNER_CONVERSATION);
 			expect(job.status).toBe("failed");
 			expect(job.errorText).toContain("The subagent returned no report");
 		} finally {

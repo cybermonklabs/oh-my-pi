@@ -1,0 +1,126 @@
+/**
+ * A report for an agent's owner when the owner conversation it answers cannot be confirmed: the one that asked
+ * has ended, or no record named one. The report goes by IRC to the owner's name, with no `toInstance`, so the
+ * conversation that holds the name now receives it, marked as a report for another conversation and naming that
+ * conversation when it is known. It never arrives there as a task result of that conversation.
+ *
+ * An owner name no record holds gets nothing by IRC: the bus refuses a send to an unknown name at once
+ * (`Unknown agent`), so the report never waits for whoever registers the name next.
+ */
+
+import { logger } from "@oh-my-pi/pi-utils";
+import type { IrcSessionName } from "@oh-my-pi/pi-tui/tools/irc";
+import type { AgentSessionHandle } from "../session/agent-session-handle";
+import { IrcBus, type IrcSend } from "./bus";
+
+/** An owner conversation as a report names it: its session-instance id, with its session id and title when read. */
+export interface OwnerConversation extends Partial<IrcSessionName> {
+	instanceId: string;
+}
+
+/**
+ * The session id and title of `session`, read from that session: what a send stamps as `fromSession`. Undefined
+ * when the session names none (a peer handle that lost its home thread, a test double).
+ */
+export function sessionNameOf(session: AgentSessionHandle | null | undefined): IrcSessionName | undefined {
+	if (!session) return undefined;
+	try {
+		const sessionId = session.sessionManager.getSessionId();
+		if (!sessionId) return undefined;
+		const manager = session.sessionManager as typeof session.sessionManager & {
+			getSessionName?: () => string | undefined;
+		};
+		const title = manager.getSessionName?.()?.trim();
+		return title ? { sessionId, title } : { sessionId };
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * The conversation instance `instanceId` of `session`, with the session's id and title when the session runs
+ * that instance as they are read (read twice, around them: a session that changed conversation in between names
+ * the instance only). Without `instanceId`, the one the session runs now.
+ */
+export function conversationOf(
+	session: AgentSessionHandle | null | undefined,
+	instanceId: string | undefined = session?.instanceId,
+): OwnerConversation | undefined {
+	if (instanceId === undefined) return undefined;
+	if (session?.instanceId !== instanceId) return { instanceId };
+	const name = sessionNameOf(session);
+	if (!name || session.instanceId !== instanceId) return { instanceId };
+	return { instanceId, ...name };
+}
+
+function describeConversation(conversation: OwnerConversation): string {
+	if (!conversation.sessionId) return `instance ${conversation.instanceId}`;
+	return `session ${conversation.sessionId}${conversation.title ? ` ("${conversation.title}")` : ""}`;
+}
+
+/**
+ * The body of an unconfirmed owner report: the mark, naming the conversation the report answers when it is known,
+ * then the report as a task result would have carried it.
+ */
+export function unconfirmedOwnerReportBody(
+	agentId: string,
+	report: string,
+	conversation: OwnerConversation | undefined,
+): string {
+	const mark = conversation
+		? `Report from ${agentId} for your conversation ${describeConversation(conversation)}, which no longer holds ` +
+			"your name, so it could not be delivered there."
+		: `Report from ${agentId} for a conversation of yours that could not be identified.`;
+	return `${mark} It is not a task result of this conversation.\n\n${report}`;
+}
+
+/** What an unconfirmed owner report carries besides its report. */
+export interface UnconfirmedOwnerReportOptions {
+	conversation?: OwnerConversation;
+	replyTo?: string;
+	sequence?: number;
+	/** Session-instance id of the reporting agent's conversation: the sender. */
+	fromInstance?: string;
+}
+
+/**
+ * The IRC send of an unconfirmed owner report. It asks nothing (`wakeRelay`), so the owner's turn does not answer
+ * it back, and it carries no `toInstance`: the conversation it is for could not be confirmed.
+ */
+export function unconfirmedOwnerReport(
+	agentId: string,
+	ownerId: string,
+	report: string,
+	options: UnconfirmedOwnerReportOptions = {},
+): IrcSend {
+	return {
+		from: agentId,
+		to: ownerId,
+		body: unconfirmedOwnerReportBody(agentId, report, options.conversation),
+		wakeRelay: true,
+		...(options.replyTo !== undefined ? { replyTo: options.replyTo } : {}),
+		...(options.sequence !== undefined ? { sequence: options.sequence } : {}),
+		...(options.fromInstance !== undefined ? { fromInstance: options.fromInstance } : {}),
+	};
+}
+
+/** Sends {@link unconfirmedOwnerReport}. A failed send is logged: the report has no other route. */
+export async function sendUnconfirmedOwnerReport(
+	agentId: string,
+	ownerId: string,
+	report: string,
+	options?: UnconfirmedOwnerReportOptions,
+): Promise<void> {
+	try {
+		const receipt = await IrcBus.global().send(unconfirmedOwnerReport(agentId, ownerId, report, options));
+		if (receipt.outcome === "failed") {
+			logger.warn("Unconfirmed owner report not delivered", { from: agentId, to: ownerId, error: receipt.error });
+		}
+	} catch (error) {
+		logger.warn("Unconfirmed owner report send threw", {
+			from: agentId,
+			to: ownerId,
+			error: error instanceof Error ? error.message : String(error),
+		});
+	}
+}

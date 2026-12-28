@@ -43,6 +43,7 @@ import type {
 	DeliverySinkOptions,
 	PublishSettledOptions,
 } from "../../async/job-manager";
+import { reportUndeliveredOwnerResult } from "../../async/job-manager";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { JobTextSource, JobWidgetInputs, JobWidgetRegistry } from "../../job-widgets/types";
 import type { RemoteObject } from "../rpc";
@@ -167,6 +168,7 @@ export class RemoteAsyncJob implements AsyncJob {
 	readonly agentId?: string;
 	readonly agentInstanceId?: string;
 	readonly ownerInstanceId?: string;
+	readonly ownerConversation?: AsyncJob["ownerConversation"];
 	readonly agentOutputPublished?: boolean;
 	readonly queued?: boolean;
 	readonly foreground?: boolean;
@@ -194,6 +196,7 @@ export class RemoteAsyncJob implements AsyncJob {
 		this.agentId = wire.agentId;
 		this.agentInstanceId = wire.agentInstanceId;
 		this.ownerInstanceId = wire.ownerInstanceId;
+		this.ownerConversation = wire.ownerConversation;
 		this.agentOutputPublished = wire.agentOutputPublished;
 		this.queued = wire.queued;
 		this.foreground = wire.foreground;
@@ -340,6 +343,7 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 			agentId: options?.agentId,
 			agentInstanceId: options?.agentInstanceId,
 			ownerInstanceId: options?.ownerInstanceId,
+			ownerConversation: options?.ownerConversation,
 			onProgress: options?.onProgress,
 			queued: options?.queued,
 			foreground: options?.foreground,
@@ -461,13 +465,15 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 			this.#remote.callSync("registerDeliverySink", ownerId, (jobId, text, job) => {
 				const row = job ? this.#row(job) : undefined;
 				// The instance check runs here, on the sink's own thread, where its conversation is known: a job
-				// bound to an owner instance goes to that instance only (`sinkTakesJob` in the job manager).
+				// bound to an owner instance goes to that instance only (`sinkTakesJob` in the job manager). A result
+				// it refuses goes to the owner's name by IRC, marked, as the job manager does with one it refuses.
 				const sinkInstance = options?.instanceId;
 				if (row?.ownerInstanceId !== undefined && sinkInstance && sinkInstance() !== row.ownerInstanceId) {
 					logger.warn("Async job delivery refused: the owner's name holds another session instance", {
 						jobId,
 						ownerId,
 					});
+					reportUndeliveredOwnerResult({ ...row, ownerId: row.ownerId ?? ownerId }, text);
 					return;
 				}
 				return sink(jobId, text, row);
