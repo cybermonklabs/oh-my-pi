@@ -5785,6 +5785,11 @@ export class SessionManager {
 		return durable?.generation === this.#entriesGeneration && durable.issued === this.#entries.length;
 	}
 
+	/** Whether a way out of the session has entries to save first, which can refuse. */
+	holdsUnsavedEntries(): boolean {
+		return this.#hasUnsavedEntries();
+	}
+
 	/** Whether entries that belong in the session file have not all been handed to storage. */
 	#hasUnsavedEntries(): boolean {
 		return !this.#allEntriesHandedToStorage() && this.#shouldHaveSessionFile();
@@ -9271,10 +9276,43 @@ export class SessionManager {
 			options?.parentSession !== undefined && isAutomaticForkTrigger(options.forkTrigger)
 				? await this.resolveBranchOrigin(null)
 				: undefined;
+		await this.#saveOrRefuse();
+		this.#refusedSessionSwitch = undefined;
+		this.#recordLeftSession(this.#sessionId, this.#sessionFile);
+		const sessionFile = this.#resetToNewSession(options, undefined, origin, nextClaim);
+		if (options?.drop !== true) await this.ensureOnDisk();
+		return sessionFile;
+	}
+
+	/**
+	 * What {@link newSession} asks first, for a caller that ends other parts of the session for the switch: it asks before
+	 * it does. Each call tries to save. It refuses also where no entry of the session was ever stored, which `newSession`
+	 * alone leaves. Resolves to whether this is the second call for the same unsaved state, which abandons it.
+	 */
+	async saveBeforeNewSession(): Promise<boolean> {
+		try {
+			// flush() only appends, which takes a stored file: where the whole write was refused, it is tried again.
+			if (!this.#durable && !this.#fileIsCurrent && this.#hasUnsavedEntries()) await this.#rewriteAtomically();
+			await this.flush();
+		} catch (error) {
+			if (this.#abandonsUnsaved()) return true;
+			this.#refusedSessionSwitch = { generation: this.#entriesGeneration, count: this.#entries.length };
+			throw error;
+		}
+		return this.#saveOrRefuse();
+	}
+
+	/** Whether a way out was refused for the unsaved state as it is now: the next call leaves it behind. */
+	#abandonsUnsaved(): boolean {
+		const refused = this.#refusedSessionSwitch;
+		return refused?.generation === this.#entriesGeneration && refused.count === this.#entries.length;
+	}
+
+	/** Save what this session has not stored, or refuse to leave it. Resolves as {@link saveBeforeNewSession}. */
+	async #saveOrRefuse(): Promise<boolean> {
 		// The outgoing session's queued whole rewrite settles before its state is read for the checks below.
 		await this.#pendingWholeRewrite;
-		const refused = this.#refusedSessionSwitch;
-		const abandoning = refused?.generation === this.#entriesGeneration && refused.count === this.#entries.length;
+		const abandoning = this.#abandonsUnsaved();
 		// A load still running writes what waited for it when it lands: let it land in the session it belongs to. An
 		// abandoning call loads nothing again.
 		let loadFailure: Error | undefined;
@@ -9312,11 +9350,7 @@ export class SessionManager {
 			);
 		}
 		if (failure !== undefined && !abandoning) throw failure;
-		this.#refusedSessionSwitch = undefined;
-		this.#recordLeftSession(this.#sessionId, this.#sessionFile);
-		const sessionFile = this.#resetToNewSession(options, undefined, origin, nextClaim);
-		if (options?.drop !== true) await this.ensureOnDisk();
-		return sessionFile;
+		return abandoning;
 	}
 
 	/**
