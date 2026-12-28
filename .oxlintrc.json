@@ -33,6 +33,9 @@
 		{
 			"files": ["packages/*/src/**/*.{ts,tsx}"],
 			"rules": {
+				"omp/instance-change-ends-jobs": "error",
+				"omp/instance-change-file-moves": "error",
+				"omp/leaf-move-census": "error",
 				"omp/model-route-census": "error",
 				"omp/owner-report-publish-sites": "error",
 				"omp/task-job-registration": "error",
