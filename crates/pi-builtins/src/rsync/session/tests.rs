@@ -719,12 +719,16 @@ fn cancel_local_copy_reports_like_upstream() {
 	let (dst, run_ended) = (dir.path().join("dst"), Arc::clone(&ended));
 	let canceller = std::thread::spawn(move || {
 		let deadline = Instant::now() + Duration::from_secs(120);
+		// The receiver's file's own size, read through the file: on Windows a
+		// directory entry's size (`DirEntry::metadata`) is the one the listing
+		// recorded, which stays 0 until the receiver closes the file, so the
+		// copy would look under way only once it had ended.
 		let under_way = || {
 			fs::read_dir(&dst)
 				.into_iter()
 				.flatten()
 				.flatten()
-				.any(|entry| entry.metadata().is_ok_and(|meta| meta.len() > 0))
+				.any(|entry| fs::metadata(entry.path()).is_ok_and(|meta| meta.len() > 0))
 		};
 		while !under_way() && !run_ended.load(Ordering::Relaxed) && Instant::now() < deadline {
 			std::thread::sleep(Duration::from_millis(10));
