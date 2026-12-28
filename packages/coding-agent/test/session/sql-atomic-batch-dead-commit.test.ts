@@ -20,6 +20,9 @@
  * show that wait works. The test ends a hold from this process, so a stall can end a hold meant to end inside the
  * store's wait after it: such a run is run again (see `deadCommit`).
  *
+ * The store's bound covers its wait for a connection too: in the `full` pool rows, every other connection of the
+ * store's pool is taken from the lost answer until past the bound, and the batch still fails within it.
+ *
  * The batch's own write is the one held: a rewrite of the session's row, which the session's first write made in
  * the batch's opening. The session's first write, the insert of its row, is held in rows of its own: the store waits
  * for that transaction as it waits for a rewrite, though a plain lock of the row cannot see a row not yet committed.
@@ -40,6 +43,7 @@ import { SESSION_SQL_POOL_MAX } from "@oh-my-pi/pi-coding-agent/session/session-
 import type {
 	SqlSessionStorage,
 	SqlSessionStorageClient,
+	SqlSessionStorageReservedConnection,
 	SqlSessionStorageResult,
 	SqlSessionStorageTransaction,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
@@ -81,12 +85,21 @@ type LockWait = "default" | "short";
 type HoldTarget = "rewrite" | "create";
 
 /**
- * A control of the check of the reads (see {@link CommitHold}): `read-before-end`, a read of the session's row sent
- * like the store's after the lost answer and before the hold ends, which the server answers with the state from before
- * the held COMMIT; `late-answer`, the held COMMIT's answer reaching this process {@link LATE_ANSWER_MS} after the
- * server committed, so the store's reads after the commit are answered before it.
+ * A control of the check of the reads (see {@link CommitHold}):
+ * - `read-before-end`: a read of the session's row sent like the store's after the lost answer and before the hold
+ *   ends, which the server answers with the state from before the held COMMIT;
+ * - `full-read-before-end`: a read of the whole transcript in the shape of the store's `readFull`, sent so;
+ * - `full-read-in-release`: the same read, sent once this process began to end the hold and before the server can
+ *   commit;
+ * - `late-answer`: the held COMMIT's answer reaching this process {@link LATE_ANSWER_MS} after the server committed,
+ *   so the store's reads after the commit are answered before it.
  */
-type Control = "read-before-end" | "late-answer";
+type Control = "read-before-end" | "full-read-before-end" | "full-read-in-release" | "late-answer";
+/**
+ * The store's connection pool while the store waits for the lost transaction: `full`, every other connection taken
+ * from the lost answer until past the store's bound (see {@link CommitHold.occupyPool}); `normal`, as it is.
+ */
+type Pool = "normal" | "full";
 /** How late the held COMMIT's answer reaches this process in the `late-answer` control. */
 const LATE_ANSWER_MS = 1_000;
 
@@ -122,14 +135,19 @@ function memoryIds(manager: SessionManager, ids: readonly string[]): "all" | "no
 }
 
 /**
- * A read of the session's row (`SELECT byte_len …`) the store's client sent after the store heard that its COMMIT
- * answer was lost.
+ * A plain read of the session's rows (its row, its parts; a full read or a window) the store's client sent after the
+ * store heard that its COMMIT answer was lost, as the check judged it (see {@link CommitHold}).
  */
 interface RowRead {
-	/** Sent once the test began to end the hold. */
-	sentAfterEnd: boolean;
-	/** Its answer shows the held write: the row the held insert made, or the size the held rewrite gave the row. */
-	showsWrite: boolean;
+	/** Sent while the server certainly held the COMMIT: before this process let the held transaction go on. */
+	sentWhileHeld: boolean;
+	/**
+	 * What its rows show: `write`, the held write (the session's row or a part of it, which only the held insert makes;
+	 * the size the held rewrite gave the row); `before`, the state from before it (no row of the session before the held
+	 * insert; the size from before the held rewrite); `unknown`, neither (rows with no size, such as a page of parts
+	 * after the held rewrite, or a count).
+	 */
+	shows: "write" | "before" | "unknown";
 	/** Answered before this process saw the answer of the held COMMIT. */
 	beforeAnswer: boolean;
 }
@@ -137,21 +155,34 @@ interface RowRead {
 /**
  * Once armed, the COMMIT of the next write transaction that runs the statement its {@link HoldTarget} names is held
  * on the server, and the store hears that its answer was lost; `release()` ends the hold and the transaction
- * commits. A plain read of the session's rows by the store's client after the lost answer is recorded when it shows
- * the state from before that COMMIT: each one sent before the hold began to end, and each read of the session's row
- * whose answer lacks the held write. What the server showed decides, not when this process saw the COMMIT's answer:
- * a read can show the committed write before that answer reaches this process. A locking read is not recorded: it
- * waits for the held transaction's locks, or skips them.
+ * commits. Each plain read of the session's rows by the store's client after the lost answer, a full read or a
+ * window, is judged by what the server returned and by the server's state when it ran (see {@link RowRead}), never by
+ * when this process began to end the hold or saw the COMMIT's answer. A read whose rows show the state from before the
+ * held write is a read while held, whenever it was sent; a read whose rows show the held write is not. A read whose
+ * rows cannot tell is a read while held when the server certainly held the COMMIT as it was sent (this process had not
+ * let the held transaction go on), and no read while held when the server had certainly committed then (the COMMIT
+ * answered, or an earlier read showed the write); between the two it is recorded as UNKNOWN. A locking read is not
+ * judged: it waits for the held transaction's locks, or skips them.
  */
 abstract class CommitHold {
 	readonly readsWhileHeld: string[] = [];
 	readonly rowReads: RowRead[] = [];
 	/** How long the store's client waits, after the held COMMIT ended, before it gives that COMMIT's answer. */
 	answerDelayMs = 0;
+	/** Take every other connection of the store's pool once the COMMIT's answer is lost (see {@link occupyPool}). */
+	fillPool = false;
+	/** How many connections {@link occupyPool} took. */
+	poolTaken = 0;
+	/** How many statements naming the session the store's client sent after the lost answer, while held. */
+	storeSentWhileHeld = 0;
 	/** The session's file, once armed: the reads of its rows are the ones recorded. */
 	protected file = "";
 	#armed = false;
-	#ending = false;
+	/** This process let the held transaction go on: the server may commit from now on. */
+	#letGo = false;
+	/** The server committed the held write: its COMMIT answered, or a read showed the write. */
+	#serverCommitted = false;
+	#poolFreed: Promise<void> | undefined;
 	/** The session row's size before the held rewrite, as the rewrite's transaction read it under its lock. */
 	#sizeBefore: number | undefined;
 	#lost = Promise.withResolvers<void>();
@@ -202,17 +233,58 @@ abstract class CommitHold {
 		return this.#heldSince !== undefined && !this.#committed;
 	}
 
-	/** End the hold; resolves once the held transaction committed, and fails when it did not. */
-	async release(): Promise<void> {
-		this.#ending = true;
+	/**
+	 * End the hold; resolves once the held transaction committed, and fails when it did not. `beforeEnd` runs first:
+	 * this process began to end the hold, and the server cannot commit yet.
+	 */
+	async release(beforeEnd?: () => Promise<unknown>): Promise<void> {
+		await beforeEnd?.();
+		this.#letGo = true;
 		await this.endHold();
 		await this.#commit;
 	}
 
-	/** A control's read of the session's row, sent as the store's client sends one and recorded the same way. */
+	/** Resolves once the connections {@link occupyPool} took went back to the pool. */
+	get poolFreed(): Promise<void> {
+		return this.#poolFreed ?? Promise.resolve();
+	}
+
+	/**
+	 * With {@link fillPool}, take every other connection of the store's pool with `reserve`, the store's own client's,
+	 * until past the store's bound: the held transaction keeps one of the pool's `SESSION_SQL_POOL_MAX + 1`, these the
+	 * rest. Run when the COMMIT's answer is lost, before the store hears it.
+	 */
+	protected async occupyPool(reserve: () => Promise<SqlSessionStorageReservedConnection>): Promise<void> {
+		if (!this.fillPool) return;
+		const taken = await Promise.all(Array.from({ length: SESSION_SQL_POOL_MAX }, () => reserve()));
+		await Promise.all(taken.map(connection => connection.unsafe("SELECT 1")));
+		this.poolTaken = taken.length;
+		this.#poolFreed = Bun.sleep(STORE_WAIT_MS + SETTLE_SLACK_MS + 1_000).then(async () => {
+			await Promise.all(taken.map(connection => connection.release()));
+		});
+	}
+
+	/** A control's read of the session's row, sent as the store's client sends one and judged the same way. */
 	async readRow(): Promise<void> {
 		const executor = { unsafe: (query: string, values?: unknown[]) => this.db.sql(query, values) };
 		await this.recorded(executor, `SELECT byte_len FROM ${this.db.table} WHERE path = @1`, [this.file]);
+	}
+
+	/**
+	 * A control's read of the whole transcript, in the shape of the store's `readFull`, judged as the store's reads
+	 * are; how many rows it returned.
+	 */
+	async readFull(): Promise<number> {
+		const executor = { unsafe: (query: string, values?: unknown[]) => this.db.sql(query, values) };
+		const table = this.db.table;
+		const rows = await this.recorded(
+			executor,
+			`SELECT 0 AS kind, 0 AS start_offset, content, title, title_source, title_updated_at, byte_len FROM ${table} ` +
+				`WHERE path = @1 UNION ALL SELECT 1, start_offset, content, NULL, NULL, NULL, NULL FROM ${table}_parts ` +
+				"WHERE path = @2",
+			[this.file, this.file],
+		);
+		return rows.length;
 	}
 
 	/** Whether the transaction that ran `query` is the one to hold: it ran the statement of {@link target}. */
@@ -234,7 +306,14 @@ abstract class CommitHold {
 		this.#armed = false;
 		const since = performance.now();
 		this.#heldSince = since;
-		this.#commit = commit.finally(() => {
+		// The server committed once the COMMIT answered, however late this process is told so.
+		commit.then(
+			() => {
+				this.#serverCommitted = true;
+			},
+			() => undefined,
+		);
+		this.#commit = this.answered(commit).finally(() => {
 			this.#committed = true;
 			this.#endedMs = performance.now() - since;
 		});
@@ -256,41 +335,62 @@ abstract class CommitHold {
 	}
 
 	/**
-	 * Run `query` through `executor`, recording it when it is a plain read of the session's rows that shows the state
-	 * from before the held COMMIT.
+	 * Run `query` through `executor`, and judge it when it is a plain read of the session's rows after the lost answer
+	 * (see {@link CommitHold}): record it in {@link readsWhileHeld} when it is a read while held, or UNKNOWN.
 	 */
 	protected async recorded(
 		executor: SqlSessionStorageTransaction,
 		query: string,
 		values: unknown[] | undefined,
 	): Promise<SqlSessionStorageResult> {
-		const sentAfterLoss = this.#heldSince !== undefined;
-		const sentAfterEnd = this.#ending;
+		const afterLoss = this.#heldSince !== undefined;
+		const sentWhileHeld = afterLoss && !this.#letGo;
+		const committedWhenSent = this.#serverCommitted;
+		if (sentWhileHeld && this.#namesSession(query, values)) this.storeSentWhileHeld++;
 		const rowLock = this.target === "rewrite" && this.takesRowLock(query);
 		const result = await executor.unsafe(query, values);
 		if (rowLock) this.#sizeBefore = Number((result[0] as { byte_len?: unknown } | undefined)?.byte_len);
-		if (!sentAfterLoss || !this.#readsSession(query, values)) return result;
-		if (!/^SELECT byte_len\b/.test(query)) {
-			if (!sentAfterEnd) this.readsWhileHeld.push(query.slice(0, 160));
-			return result;
+		if (!afterLoss || !this.#readsSession(query, values)) return result;
+		const shows = this.#shows(query, result);
+		// A later read runs after the server committed: commits do not go back.
+		if (shows === "write") this.#serverCommitted = true;
+		this.rowReads.push({ sentWhileHeld, shows, beforeAnswer: this.held() });
+		if (shows === "before" || (shows === "unknown" && sentWhileHeld)) {
+			this.readsWhileHeld.push(query.slice(0, 160));
+		} else if (shows === "unknown" && !committedWhenSent) {
+			this.readsWhileHeld.push(
+				`UNKNOWN: a read whose rows cannot show the held write, sent after the server could commit and before it was seen to: ${query.slice(0, 100)}`,
+			);
 		}
-		const row = result[0] as { byte_len?: unknown } | undefined;
-		if (this.target === "rewrite" && !Number.isFinite(this.#sizeBefore)) {
-			this.readsWhileHeld.push(`UNKNOWN: the held rewrite's size before it was not read: ${query.slice(0, 120)}`);
-			return result;
-		}
-		const showsWrite = row !== undefined && (this.target === "create" || Number(row.byte_len) !== this.#sizeBefore);
-		this.rowReads.push({ sentAfterEnd, showsWrite, beforeAnswer: this.held() });
-		if (!sentAfterEnd || !showsWrite) this.readsWhileHeld.push(query.slice(0, 160));
 		return result;
 	}
 
-	#readsSession(query: string, values: unknown[] | undefined): boolean {
+	/** What `result`, the rows a read of the session returned, shows of the held write (see {@link RowRead.shows}). */
+	#shows(query: string, result: SqlSessionStorageResult): RowRead["shows"] {
+		const rows = result as unknown as Array<Record<string, unknown>>;
+		// The session's row: the one of kind 0 where a read unites the row with its parts, else a row with a size.
+		const sessionRow = rows.find(row => ("kind" in row ? Number(row.kind) === 0 : "byte_len" in row));
+		if (this.target === "create") {
+			// No row of the session, nor any part of it, is there before the held insert commits. A read of the
+			// session's row then returns none; a read of the parts alone returns none before the commit and may return
+			// none after it.
+			if (rows.length === 0) return new RegExp(`\\bFROM ${this.db.table}\\b`).test(query) ? "before" : "unknown";
+			return sessionRow || rows.some(row => "start_offset" in row) ? "write" : "unknown";
+		}
+		if (!sessionRow || !("byte_len" in sessionRow) || !Number.isFinite(this.#sizeBefore)) return "unknown";
+		return Number(sessionRow.byte_len) === this.#sizeBefore ? "before" : "write";
+	}
+
+	/** Whether `query` reads or writes the session's rows (its row, its parts), whatever it locks. */
+	#namesSession(query: string, values: unknown[] | undefined): boolean {
 		const table = new RegExp(`\\b${this.db.table}(?:_parts)?\\b`);
+		return table.test(query) && ((values ?? []).includes(this.file) || query.includes(this.file));
+	}
+
+	#readsSession(query: string, values: unknown[] | undefined): boolean {
 		const writes = new RegExp(`\\b(?:INSERT INTO|UPDATE|DELETE FROM)\\s+\\S*\\b${this.db.table}(?:_parts)?\\b`, "i");
 		const locks = /\b(?:FOR SHARE|FOR UPDATE|LOCK IN SHARE MODE)\b/i.test(query);
-		const names = (values ?? []).includes(this.file) || query.includes(this.file);
-		return /\bSELECT\b/i.test(query) && table.test(query) && !writes.test(query) && !locks && names;
+		return /\bSELECT\b/i.test(query) && this.#namesSession(query, values) && !writes.test(query) && !locks;
 	}
 }
 
@@ -375,7 +475,8 @@ class PostgresHold extends CommitHold {
 							const commit = Promise.resolve(connection.unsafe(query, values));
 							closeAfter = commit.catch(() => undefined);
 							await until(() => this.#serverHolds(), 20_000, { what: "the server to hold the COMMIT" });
-							this.lose(this.answered(commit));
+							await this.occupyPool(reserve);
+							this.lose(commit);
 							throw Object.assign(new Error("Connection closed: the COMMIT answer was lost"), {
 								code: "ERR_POSTGRES_CONNECTION_CLOSED",
 							});
@@ -426,7 +527,13 @@ class MysqlHold extends CommitHold {
 				});
 				const first = await Promise.race([run.then(() => "done" as const), reached.promise]);
 				if (first === "done") return;
-				this.lose(this.answered(run));
+				if (this.fillPool) {
+					if (!reserve) {
+						throw new Error("UNKNOWN: the MySQL client has no reserve(), so the pool cannot be filled");
+					}
+					await this.occupyPool(reserve);
+				}
+				this.lose(run);
 				throw Object.assign(new Error("Connection closed: the COMMIT answer was lost"), {
 					code: "ERR_MYSQL_CONNECTION_CLOSED",
 				});
@@ -507,8 +614,15 @@ interface DeadCommitRun {
 	 * the batch, then the next write's), and whether memory holds both.
 	 */
 	afterNextWrite?: { batchEntries: number; storedTimes: number[]; inMemory: string };
-	/** With a {@link Control}, each read of the session's row the store's client sent after the lost answer. */
+	/** With a {@link Control}, each read of the session's rows the store's client sent after the lost answer. */
 	rowReads?: RowRead[];
+	/** With a full-read {@link Control}, how many rows the control's read returned. */
+	controlRows?: number;
+	/**
+	 * With a {@link Pool}, how many connections the test took from the store's pool, and whether the store's client
+	 * sent any statement naming the session after the lost answer while the server held the COMMIT.
+	 */
+	pool?: { taken: number; storeSentWhileHeld: boolean };
 }
 
 /** The id of the record {@link appendForeignChild} appends. */
@@ -541,7 +655,7 @@ async function deadCommit(
 	url: string,
 	lockWait: LockWait,
 	heldMs: number,
-	options: { foreignAppend?: boolean; target?: HoldTarget; control?: Control } = {},
+	options: { foreignAppend?: boolean; target?: HoldTarget; control?: Control; pool?: Pool } = {},
 ): Promise<DeadCommitRun> {
 	const late: number[] = [];
 	for (;;) {
@@ -564,7 +678,8 @@ async function deadCommitOnce(
 		foreignAppend = false,
 		target = "rewrite",
 		control,
-	}: { foreignAppend?: boolean; target?: HoldTarget; control?: Control },
+		pool,
+	}: { foreignAppend?: boolean; target?: HoldTarget; control?: Control; pool?: Pool },
 ): Promise<{ run: DeadCommitRun; endedMs: number }> {
 	const temp = TempDir.createSync("@omp-batch-dead-commit-");
 	await using cleanup = new AsyncDisposableStack();
@@ -575,6 +690,10 @@ async function deadCommitOnce(
 	if (lockWait === "short") cleanup.defer(await shortenLockWaits(db));
 	const hold = adapter === "postgres" ? new PostgresHold(db, target) : new MysqlHold(db, target);
 	if (control === "late-answer") hold.answerDelayMs = LATE_ANSWER_MS;
+	if (pool === "full") {
+		hold.fillPool = true;
+		cleanup.defer(() => hold.poolFreed);
+	}
 	// One connection wider than deployed: the held transaction keeps its connection until it commits, where a lost
 	// connection would have left the store's pool.
 	const storage: SqlSessionStorage = await db.open({
@@ -616,13 +735,17 @@ async function deadCommitOnce(
 			throw new Error(`the batch settled (${described(result)}) before its COMMIT was held`);
 		}),
 	]);
+	let controlRows: number | undefined;
 	if (control === "read-before-end") await hold.readRow();
+	if (control === "full-read-before-end") controlRows = await hold.readFull();
 	await until(() => settled || hold.sinceLost() >= heldMs, heldMs + 5_000, { pollMs: 10 });
 	const settledWhileHeld = settled;
 	const storedWhileHeld = await storedIds(db, file, ids);
 	const preBatch = preBatchLeaf === undefined ? [] : [preBatchLeaf];
 	const createdWhileHeld = await storedIds(db, file, preBatch);
-	await hold.release();
+	await hold.release(async () => {
+		if (control === "full-read-in-release") controlRows = await hold.readFull();
+	});
 	const storedAfter = await storedIds(db, file, ids);
 	const createdAfter = await storedIds(db, file, preBatch);
 	const result = await batch;
@@ -647,6 +770,8 @@ async function deadCommitOnce(
 		reported,
 	};
 	if (control) run.rowReads = hold.rowReads;
+	if (controlRows !== undefined) run.controlRows = controlRows;
+	if (pool) run.pool = { taken: hold.poolTaken, storeSentWhileHeld: hold.storeSentWhileHeld > 0 };
 	if (target === "create") {
 		run.created = { whileHeld: createdWhileHeld, after: createdAfter };
 		const content = (await db.row(file))?.content ?? "";
@@ -791,6 +916,43 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			);
 		}
 
+		// The store's bound covers its wait for a connection: a full pool does not hold the batch past it.
+		for (const pool of ["normal", "full"] as const) {
+			it(
+				`fails as indeterminate within the store's bound when the COMMIT of the session's first write outlasts it, with a ${pool} connection pool`,
+				async () => {
+					// If this regresses, the store's wait for the lost transaction first waits for a connection of a full
+					// pool, outside its bound, and the batch settles only once a connection comes back.
+					const run = await deadCommit(adapter, url ?? "", "short", OUTLASTING_MS, { target: "create", pool });
+					expect({
+						batch: run.batch,
+						settledWhileHeld: run.settledWhileHeld,
+						settledWithin: run.settledWithin,
+						readsWhileHeld: run.readsWhileHeld,
+						created: run.created,
+						reported: run.reported,
+						nextWrite: run.nextWrite,
+						pool: run.pool,
+					}).toEqual({
+						batch: "SessionPersistenceIndeterminateError",
+						settledWhileHeld: true,
+						settledWithin: "the store's bound",
+						readsWhileHeld: [],
+						created: { whileHeld: "none", after: "all" },
+						reported: ["SessionWriteOutcomeUnknownError"],
+						nextWrite: "resolved",
+						// With every other connection taken, the store's wait got none while the server held the COMMIT:
+						// it sent nothing then. With a normal pool, its wait ran on the server then.
+						pool:
+							pool === "full"
+								? { taken: SESSION_SQL_POOL_MAX, storeSentWhileHeld: false }
+								: { taken: 0, storeSentWhileHeld: true },
+					});
+				},
+				TIMEOUT,
+			);
+		}
+
 		it(
 			"never takes a rolled-back batch's landed records in, and re-parents another writer's record on them past them",
 			async () => {
@@ -815,8 +977,9 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			TIMEOUT,
 		);
 
-		// Controls of the check of the reads: it judges a read by what the server showed it, so it sees a read sent
-		// while the server holds the COMMIT, and it does not count a read after the commit whose answer came first.
+		// Controls of the check of the reads: it judges each read by what the server returned and by the server's state
+		// when it ran, so it sees a read sent while the server holds the COMMIT, a full read too, also once this process
+		// began to end the hold; and it does not count a read after the commit whose answer came first.
 		it(
 			"control: a read of the session's row sent before the hold ended shows no row, and counts as a read while held",
 			async () => {
@@ -829,11 +992,33 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				expect({
 					batch: run.batch,
 					readsWhileHeld: run.readsWhileHeld,
-					sentBeforeEnd: run.rowReads?.filter(read => !read.sentAfterEnd),
+					sentWhileHeld: run.rowReads?.filter(read => read.sentWhileHeld),
 				}).toEqual({
 					batch: "resolved",
 					readsWhileHeld: [expect.stringMatching(/^SELECT byte_len FROM \S+ WHERE path = @1$/)],
-					sentBeforeEnd: [{ sentAfterEnd: false, showsWrite: false, beforeAnswer: true }],
+					sentWhileHeld: [{ sentWhileHeld: true, shows: "before", beforeAnswer: true }],
+				});
+			},
+			TIMEOUT,
+		);
+
+		it.each(["full-read-before-end", "full-read-in-release"] as const)(
+			"control: a read of the whole transcript before the server can commit shows no row, and counts as a read while held (%s)",
+			async control => {
+				// If this regresses, the check judges a full read by when this process began to end the hold, not by
+				// what the server returned: it would pass a store that reads the whole transcript back while the server
+				// still holds the COMMIT of the session's first write.
+				const run = await deadCommit(adapter, url ?? "", "short", HELD_MS, { target: "create", control });
+				expect({
+					batch: run.batch,
+					created: run.created,
+					controlRows: run.controlRows,
+					readsWhileHeld: run.readsWhileHeld,
+				}).toEqual({
+					batch: "resolved",
+					created: { whileHeld: "none", after: "all" },
+					controlRows: 0,
+					readsWhileHeld: [expect.stringMatching(/^SELECT 0 AS kind, 0 AS start_offset, content, /)],
 				});
 			},
 			TIMEOUT,
@@ -849,15 +1034,19 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 					control: "late-answer",
 				});
 				const beforeAnswer = run.rowReads?.filter(read => read.beforeAnswer) ?? [];
-				if (beforeAnswer.length === 0) {
+				if (!beforeAnswer.some(read => read.shows === "write")) {
 					throw new Error(
-						"UNKNOWN: the store answered no read of the session's row before the late COMMIT answer",
+						`UNKNOWN: the store answered no read that shows the write before the late COMMIT answer (${JSON.stringify(beforeAnswer)})`,
 					);
 				}
-				expect({ batch: run.batch, readsWhileHeld: run.readsWhileHeld, beforeAnswer }).toEqual({
+				expect({
+					batch: run.batch,
+					readsWhileHeld: run.readsWhileHeld,
+					sentWhileHeld: beforeAnswer.filter(read => read.sentWhileHeld),
+				}).toEqual({
 					batch: "resolved",
 					readsWhileHeld: [],
-					beforeAnswer: beforeAnswer.map(() => ({ sentAfterEnd: true, showsWrite: true, beforeAnswer: true })),
+					sentWhileHeld: [],
 				});
 			},
 			TIMEOUT,

@@ -8526,50 +8526,60 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * indexed store's failed publish, `SessionManager`'s) sees what the write left. Every write of a path inserts or
 	 * changes the path's session row before it commits (the upsert, `growRow`), and holds that row until its
 	 * transaction ends; so a statement that waits for such a transaction ({@link DialectQueries.settleRow}), in a
-	 * transaction of its own, returns only once the lost transaction committed or rolled back. The wait ends at
-	 * {@link LEASE_CLAIM_LOCK_BOUND_MS}, as a claim's wait for a write in flight does: on PostgreSQL by the insert's
-	 * `lock_timeout`; on MySQL 8 and MariaDB by retrying a `NOWAIT` read; on an older MySQL-family server, which
-	 * has no `NOWAIT`, by no longer waiting for the read's answer. Returns once the row was free, for the caller
-	 * to throw `err`. A row still held at the bound, or a wait that failed, leaves the write's outcome unknown:
-	 * {@link SessionWriteOutcomeUnknownError}, with `err` as its cause, is thrown. The session's first write inserts
-	 * its row, which no read sees before that write commits: PostgreSQL's wait is an insert for that reason. SQLite
-	 * needs no wait: a failed `COMMIT` is followed by the store's `ROLLBACK` on the one connection, before any read
-	 * (see `#transaction`).
+	 * transaction of its own, returns only once the lost transaction committed or rolled back. One deadline, taken
+	 * when the wait starts, {@link LEASE_CLAIM_LOCK_BOUND_MS} away as a claim's wait for a write in flight is, bounds
+	 * all of it: the wait for a connection of the store's pool (the pool can be full), the server statement (on
+	 * PostgreSQL the insert's `lock_timeout`, set to the time left; on an older MySQL-family server, which has no
+	 * `NOWAIT`, the read's own wait), and the retries of MySQL 8's and MariaDB's `NOWAIT` read. At the deadline the
+	 * store stops waiting, whatever it waits for then; a connection the pool gives after the deadline runs no
+	 * statement of the wait. Returns once the row was free, for the caller to throw `err`. A row still held at the
+	 * deadline, a wait still in progress then (a connection not yet given included), or a wait that failed, leaves the
+	 * write's outcome unknown: {@link SessionWriteOutcomeUnknownError}, with `err` as its cause, is thrown. The
+	 * session's first write inserts its row, which no read sees before that write commits: PostgreSQL's wait is an
+	 * insert for that reason. SQLite needs no wait: a failed `COMMIT` is followed by the store's `ROLLBACK` on the one
+	 * connection, before any read (see `#transaction`).
 	 */
 	async #settleLostWrite(path: string, err: unknown): Promise<void> {
 		const { postgres, waiting, ...nowait } = this.#q.settleRow;
 		if (!postgres && !waiting) return;
 		const deadline = performance.now() + LEASE_CLAIM_LOCK_BOUND_MS;
 		const left = (): number => Math.max(1, Math.ceil(deadline - performance.now()));
-		let settled = false;
-		try {
+		// A connection the pool gave once the deadline passed: the wait stopped then, so it sends nothing more.
+		const lateConnection = (): void => {
+			if (performance.now() >= deadline) {
+				throw new StoreError("SqlSessionStorage: a lost write's wait got its connection past its deadline");
+			}
+		};
+		const settle = async (): Promise<void> => {
 			if (postgres) {
 				await this.#postgres("settle", "write", async transaction => {
+					lateConnection();
 					await transaction.unsafe(`SET LOCAL lock_timeout = ${left()}`);
 					// The insert writes nothing that stays: it is rolled back once its unique check has waited.
 					await transaction.unsafe("SAVEPOINT omp_settle");
 					await run(transaction, postgres, { path });
 					await transaction.unsafe("ROLLBACK TO SAVEPOINT omp_settle");
 				});
-				settled = true;
-			} else if (waiting) {
-				if (!this.#mysqlVersion) {
-					const [row] = (await this.#client.unsafe("SELECT VERSION() AS version")) as Array<{ version: string }>;
-					this.#mysqlVersion = String(row?.version ?? "");
-				}
-				const form = mysqlLockForm(this.#mysqlVersion);
-				const refusing = form ? nowait[form] : undefined;
-				const read = (statement: Statement): Promise<void> =>
-					this.#client.transaction(async transaction => {
-						await run(transaction, statement, { path });
-					});
-				if (refusing) {
-					await retryLockRefusals(left(), () => read(refusing));
-					settled = true;
-				} else {
-					settled = (await withinBound(read(waiting), left())) === "done";
-				}
+				return;
 			}
+			if (!waiting) return;
+			if (!this.#mysqlVersion) {
+				const [row] = (await this.#client.unsafe("SELECT VERSION() AS version")) as Array<{ version: string }>;
+				this.#mysqlVersion = String(row?.version ?? "");
+			}
+			const form = mysqlLockForm(this.#mysqlVersion);
+			const refusing = form ? nowait[form] : undefined;
+			const read = (statement: Statement): Promise<void> =>
+				this.#client.transaction(async transaction => {
+					lateConnection();
+					await run(transaction, statement, { path });
+				});
+			if (refusing) await retryLockRefusals(left(), () => read(refusing));
+			else await read(waiting);
+		};
+		let settled = false;
+		try {
+			settled = (await withinBound(settle(), left())) === "done";
 		} catch (settleError) {
 			logger.warn("SqlSessionStorage could not see a lost write's transaction end", {
 				path,
