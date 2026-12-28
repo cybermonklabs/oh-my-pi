@@ -453,7 +453,8 @@ fn falls_back(err: &io::Error) -> bool {
 	if matches!(err.raw_os_error(), Some(32 | 33)) {
 		return false;
 	}
-	matches!(err.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem)
+	let _ = err.kind();
+	true
 }
 
 /// Whether a failure to lock the open lock file is its filesystem refusing
