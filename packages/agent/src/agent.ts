@@ -67,7 +67,7 @@ import { agentPauseGate } from "./pause";
 import { RepeatedPerCallMessages } from "./repeated-per-call-messages";
 import { isProviderRefusalMessage } from "./replay-policy";
 import { latestToolDeclaration, type RecordedToolDeclaration, SentToolDefinitions } from "./sent-tool-definitions";
-import { Tokenizer } from "./tokenizer";
+import { Tokenizer, tokenizerRefusesForeignThinking } from "./tokenizer";
 import {
 	createAdditionalContextMessage,
 	joinAdditionalContext,
@@ -1408,12 +1408,15 @@ export class Agent {
 	get tokenizer(): Tokenizer {
 		// The provider warms or closes a session inside a request, and the image
 		// placeholder follows host settings, so both are read here rather than
-		// only on model switches.
+		// only on model switches. So is the model's foreign-thinking policy, which
+		// its compat can change in place (`compat.modelRouter`): a Tokenizer reads
+		// it only when built.
 		const model = this.#state.model;
 		if (
 			openAIResponsesReplaysNativeHistory(model, this.#providerSessionState) !==
 				this.#tokenizer.nativeHistoryReplay ||
-			(model ? this.imagePlaceholderFor(model) : undefined) !== this.#tokenizer.imagePlaceholder
+			(model ? this.imagePlaceholderFor(model) : undefined) !== this.#tokenizer.imagePlaceholder ||
+			tokenizerRefusesForeignThinking(model) !== this.#tokenizer.refusesForeignThinking
 		) {
 			this.#syncTokenizer(model);
 		}
