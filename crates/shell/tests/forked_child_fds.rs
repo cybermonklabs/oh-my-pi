@@ -488,10 +488,24 @@ fn the_process_list_of_a_group_names_its_processes() {
 		.spawn()
 		.expect("start sleep");
 	let pid = libc::pid_t::try_from(child.id()).expect("a pid");
-	let list = processes(pid);
+	let own_line = format!("pid {pid} ");
+	// The whole command: a sleeping process's wait channel can say `sleep` too.
+	let named = |list: &str| {
+		list.lines().any(|line| {
+			line.trim_start().starts_with(&own_line) && line.ends_with(" cmd /bin/sleep 30")
+		})
+	};
+	let first = processes(pid);
+	let mut list = first.clone();
+	// Linux ends the start before the new program has its own command line: the
+	// list can show this test program's, then none. The 30 s begin only after.
+	while !named(&list) && child.try_wait().expect("look at sleep").is_none() {
+		std::thread::sleep(Duration::from_millis(5));
+		list = processes(pid);
+	}
 	let _ = child.kill();
 	let _ = child.wait();
-	assert!(list.contains(&format!("pid {pid} ")) && list.contains("sleep"), "{list}");
+	assert!(named(&list), "first list:\n{first}\nlast list:\n{list}");
 	let gone = processes(pid);
 	assert!(gone.starts_with("process list empty: no process of group"), "{gone}");
 	assert!(
