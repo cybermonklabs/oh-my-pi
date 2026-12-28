@@ -5222,17 +5222,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.yieldQueue.register<AsyncResultEntry>("async-result", {
 				// A result queued before a leaf move left the turn that asked for it is not injected: its delivery
 				// fails, and the retry the manager makes finds the conversation refuses it and reports it marked.
-				// Nor is one whose claim another route (a `wait`, a kill, the marked report) took meanwhile.
+				// Nor is one whose claim another route (a `wait`, a kill, the marked report) took meanwhile. Each check
+				// reads the marks of the entry's own registration: a later job that took the id has its own.
 				isStale: entry =>
 					entry.epoch !== this.#asyncDeliveryEpoch ||
-					manager.isDeliverySuppressed(entry.jobId) ||
+					manager.isDeliverySuppressed(entry.jobId, entry.job?.registration) ||
 					manager.isRegistrationRetired(entry.job?.registration) ||
 					!holdsAnAsk(entry.job?.ownerConversation, entryId => this.holdsEntry(entryId)) ||
-					manager.resultClaimHolder(entry.jobId) !== undefined,
+					manager.resultClaimHolder(entry.jobId, entry.job?.registration) !== undefined,
 				// The injection takes each result's claim as it builds the message, the one step that puts the result
-				// in the conversation: an entry another route won the claim of after the stale check is left out. A
-				// row gone meanwhile (or one that holds no result) has no claim to take, and nothing else can hand it over.
-				build: entries =>
+				// in the conversation, and the message carries only what the claim returned. An entry without the claim
+				// (another conversation's, off this branch, another route's, or a result no row or delivery carries any
+				// more) is refused: nothing of it is injected, its receipt rejects, and its delivery stays pending for
+				// its owner instead of counting as delivered. A row that holds no result (an owner's cancel) has no
+				// claim to take; its notice still goes.
+				build: (entries, refuse) =>
 					buildAsyncResultBatchMessage(
 						entries.flatMap(entry => {
 							const claim = manager.claimResult(
@@ -5246,11 +5250,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 							if (claim.won) {
 								return [claim.payload.structured ? { ...entry, structured: claim.payload.structured } : entry];
 							}
-							// The snapshot the delivery carries is all there is of a row gone meanwhile.
-							if (claim.reason === "gone") {
-								return [entry.job?.structured ? { ...entry, structured: entry.job.structured } : entry];
-							}
-							return claim.reason === "empty" ? [entry] : [];
+							if (claim.reason === "empty") return [entry];
+							refuse(entry, new Error(`Async job ${entry.jobId}'s result was not injected: ${claim.reason}`));
+							return [];
 						}),
 					),
 			});
@@ -7194,7 +7196,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		job?: AsyncJob,
 	): Promise<void> {
 		if (this.#isDisposed) return;
-		if (manager.isDeliverySuppressed(jobId)) return;
+		if (manager.isDeliverySuppressed(jobId, job?.registration)) return;
 		// A job of a transcript a switch committed away from: retired with it.
 		if (manager.isRegistrationRetired(job?.registration)) return;
 		// Snapshot the generation before the async format step: a `/new` during it
@@ -7205,7 +7207,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const formatted = await this.#formatAsyncResultForFollowUp(text, job?.latestDetails?.meta);
 		if (this.#isDisposed) return;
 		if (epoch !== this.#asyncDeliveryEpoch) return;
-		if (manager.isDeliverySuppressed(jobId)) return;
+		if (manager.isDeliverySuppressed(jobId, job?.registration)) return;
 		if (manager.isRegistrationRetired(job?.registration)) return;
 		const durationMs = job ? Math.max(0, (job.endTime ?? Date.now()) - job.startTime) : undefined;
 		await this.yieldQueue.enqueueWithReceipt<AsyncResultEntry>("async-result", {

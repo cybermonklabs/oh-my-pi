@@ -194,7 +194,7 @@ export type AsyncJobManagerProtocol = {
 	claimResult: RpcMethod<[ref: AsyncJobResultRef, claimant: ResultClaimantWire], ResultClaimWire>;
 	settleResultClaim: RpcMethod<[ref: AsyncJobResultRef, delivered: boolean], void>;
 	inspectResult: RpcMethod<[ref: AsyncJobResultRef, viewer: { instanceId: string | undefined }], ResultInspection>;
-	resultClaimHolder: RpcMethod<[jobId: string], ResultClaimHolder | undefined>;
+	resultClaimHolder: RpcMethod<[jobId: string, registration?: string], ResultClaimHolder | undefined>;
 	cancelAll: RpcMethod<[filter: AsyncJobFilter | undefined, reason: unknown], void>;
 	evictCompletedJobs: RpcMethod<[filter: AsyncJobFilter | undefined], number>;
 	waitForAll: RpcMethod<[], void>;
@@ -210,7 +210,7 @@ export type AsyncJobManagerProtocol = {
 	getOwnedRegistrations: RpcMethod<[ownerId: string], AsyncJobRegistrationRef[]>;
 	retireRegistrations: RpcMethod<[refs: readonly AsyncJobRegistrationRef[], ownerId: string, reason: unknown], void>;
 	isRegistrationRetired: RpcMethod<[registration: string | undefined], boolean>;
-	isDeliverySuppressed: RpcMethod<[jobId: string], boolean>;
+	isDeliverySuppressed: RpcMethod<[jobId: string, registration?: string], boolean>;
 	isDeliveryPending: RpcMethod<[jobId: string], boolean>;
 	isDeliverySuperseded: RpcMethod<[jobId: string], boolean>;
 	/** Resolves once the job's run promise settled (immediately for unknown ids). */

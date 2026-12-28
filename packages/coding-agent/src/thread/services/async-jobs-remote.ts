@@ -474,8 +474,8 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 		return this.#remote.callSync("inspectResult", ref, { instanceId: viewer.instanceId });
 	}
 
-	resultClaimHolder(jobId: string): ResultClaimHolder | undefined {
-		return this.#remote.callSync("resultClaimHolder", jobId);
+	resultClaimHolder(jobId: string, registration?: string): ResultClaimHolder | undefined {
+		return this.#remote.callSync("resultClaimHolder", jobId, registration);
 	}
 
 	cancelAll(filter?: AsyncJobFilter, reason?: unknown): void {
@@ -546,8 +546,8 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 		return this.#remote.call("drainDeliveries", options);
 	}
 
-	isDeliverySuppressed(jobId: string): boolean {
-		return this.#remote.callSync("isDeliverySuppressed", jobId);
+	isDeliverySuppressed(jobId: string, registration?: string): boolean {
+		return this.#remote.callSync("isDeliverySuppressed", jobId, registration);
 	}
 
 	isDeliveryPending(jobId: string): boolean {

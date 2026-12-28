@@ -19,10 +19,10 @@
  * getter.
  *
  * Routes driven: `wait` (WaitTool), a kill (executeCancel), the session's delivery as its yield queue injects it (a
- * real AgentSession over a mock model), the marked owner report (reportUndeliveredOwnerResult, the IRC bus's send
- * stubbed), `proc://<id>` (ProcProtocolHandler), the jobs sheet (inspectAsyncJob), an eval cell's `wait()`
- * (runEvalWait), and `vibe_wait` (VibeWaitTool over a worker record of the vibe registry's test seam: no worker CLI
- * runs, the wait and its claim are the real ones).
+ * real AgentSession over a mock model), that delivery for a result whose row retention evicted, the marked owner
+ * report (reportUndeliveredOwnerResult, the IRC bus's send stubbed), `proc://<id>` (ProcProtocolHandler), the jobs
+ * sheet (inspectAsyncJob), an eval cell's `wait()` (runEvalWait), and `vibe_wait` (VibeWaitTool over a worker record
+ * of the vibe registry's test seam: no worker CLI runs, the wait and its claim are the real ones).
  */
 import { afterEach, expect, it, vi } from "bun:test";
 import { Agent } from "@oh-my-pi/pi-agent-core";
@@ -32,6 +32,7 @@ import { executeCancel } from "@oh-my-pi/pi-coding-agent/async/job-control";
 import {
 	type AsyncJob,
 	AsyncJobManager,
+	type AsyncJobManagerOptions,
 	type AsyncJobRegisterOptions,
 	type AsyncJobType,
 	reportUndeliveredOwnerResult,
@@ -285,6 +286,8 @@ interface RouteRow {
 	route: string;
 	/** The manager's method the route takes the result through. */
 	api: ResultApi;
+	/** The manager the row runs on, when not the default one. */
+	options?: AsyncJobManagerOptions;
 	/** Settles a job, runs the route over it, and returns the census and what the route handed over or showed. */
 	drive(manager: AsyncJobManager): Promise<{ census: ResultCensus; shown: string }>;
 }
@@ -325,6 +328,30 @@ const ROUTES: RouteRow[] = [
 				const job = startJob(manager, "bash", { id: "census-delivery" });
 				census = job.census;
 				await job.settled;
+				await withTimeout(owner.session.settleAsyncWork(), 10_000, "the owner's session did not settle");
+				job.census.close();
+				return { census: job.census, shown: JSON.stringify(owner.mock.calls.map(call => call.context.messages)) };
+			} finally {
+				await owner.dispose();
+				AsyncJobManager.resetForTests();
+			}
+		},
+	},
+	{
+		// Retention drops the row as the job settles, right after its delivery queued: the delivery keeps the row's
+		// result, and the injection takes it through the claim on that registration, never from a copy of the row.
+		route: "the session's delivery of a result whose row retention evicted",
+		api: "claimResult",
+		options: { retentionMs: 0 },
+		async drive(manager) {
+			let census: ResultCensus | undefined;
+			AsyncJobManager.setInstance(manager);
+			const owner = await ownerSession(manager, () => census?.open());
+			try {
+				const job = startJob(manager, "bash", { id: "census-evicted-delivery" });
+				census = job.census;
+				await job.settled;
+				expect(manager.getJob(job.id)).toBeUndefined();
 				await withTimeout(owner.session.settleAsyncWork(), 10_000, "the owner's session did not settle");
 				job.census.close();
 				return { census: job.census, shown: JSON.stringify(owner.mock.calls.map(call => call.context.messages)) };
@@ -430,7 +457,7 @@ const ROUTES: RouteRow[] = [
 it.each(ROUTES.map(row => [row.route, row] as const))(
 	"%s reads a settled job's result only inside the job manager's claim or inspection",
 	async (_route, row) => {
-		const manager = new AsyncJobManager({});
+		const manager = new AsyncJobManager(row.options ?? {});
 		try {
 			const { census, shown } = await row.drive(manager);
 			expect({

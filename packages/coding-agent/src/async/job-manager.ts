@@ -534,6 +534,8 @@ interface AsyncJobDelivery {
 		| "agentOutputPublished"
 		| "latestDetails"
 	>;
+	/** Set when retention evicted the row of {@link registration} while this delivery was queued or in flight. */
+	evicted?: EvictedResult;
 }
 
 export interface AsyncJobDeliveryState {
@@ -603,6 +605,20 @@ interface HeldResultClaim {
 	holder: ResultClaimHolder;
 	/** {@link ResultClaimant.holder} of the route that took it, which may read it again. */
 	holderId?: string;
+}
+
+/**
+ * A row retention evicted while a delivery of its registration was still queued or in flight: that delivery is then
+ * the only carrier of the result. It keeps the row, the claim the row held and whether its push was acknowledged, so
+ * {@link AsyncJobManagerApi.claimResult} and the stale checks of that registration read them here, never the marks of
+ * the row's id, which a later job may hold. Dropped with the last delivery that carries it.
+ */
+interface EvictedResult {
+	row: AsyncJob;
+	claim: HeldResultClaim | undefined;
+	acknowledged: boolean;
+	/** When retention evicted the row: a failed attempt is retried for one more retention window from then. */
+	evictedAt: number;
 }
 
 /** What a job body receives from {@link AsyncJobManagerApi.register}. */
@@ -687,8 +703,13 @@ export interface AsyncJobManagerApi {
 	 * is not bound to, as for {@link claimResult}. Only those two inspectors call it (the `omp/job-result-claim` rule).
 	 */
 	inspectResult(ref: AsyncJobResultRef, viewer: ResultViewer): ResultInspection;
-	/** Who holds the claim on the result of the row under `jobId`; undefined while nobody does. */
-	resultClaimHolder(jobId: string): ResultClaimHolder | undefined;
+	/**
+	 * Who holds the claim on the result of the row under `jobId`; undefined while nobody does. With `registration`,
+	 * of that registration's result only: a row of another registration under the id (a later job that took it) holds
+	 * its own claim, and a result whose row retention evicted while its delivery was pending keeps its claim with
+	 * that delivery.
+	 */
+	resultClaimHolder(jobId: string, registration?: string): ResultClaimHolder | undefined;
 	/**
 	 * Take the claim on settled results whose caller hands them over in its own output (a work pool's batches) as
 	 * recovered by a foreground snapshot, dropping their queued pushes; returns how many it took.
@@ -741,7 +762,12 @@ export interface AsyncJobManagerApi {
 	/** Cancel every job owned by `ownerId`, aborting each with `reason`, then wait until `deadlineAt`. */
 	cancelAndReapOwnerJobs(ownerId: string, deadlineAt: number, reason: unknown): Promise<AsyncJobReapResult>;
 	drainDeliveries(options?: { timeoutMs?: number; filter?: AsyncJobFilter }): Promise<boolean>;
-	isDeliverySuppressed(jobId: string): boolean;
+	/**
+	 * Whether the push of `jobId`'s result must not reach its owner: acknowledged, watched by a `wait`, or silent. With
+	 * `registration`, of that registration's result only, as {@link resultClaimHolder} reads it; true when no row and no
+	 * pending delivery carries that result any more.
+	 */
+	isDeliverySuppressed(jobId: string, registration?: string): boolean;
 	/** True while a settled job's completion is queued or in flight — its push is on the way. */
 	isDeliveryPending(jobId: string): boolean;
 	/** True when a foreground snapshot consumed this job's result while its push was still queued. */
@@ -1208,13 +1234,19 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 
 		for (const jobId of uniqueJobIds) {
 			this.#suppressedDeliveries.add(jobId);
+			// The id's acknowledgement speaks for the row under it. With none, it speaks for the results its pending
+			// deliveries still carry (a row retention evicted): a later job that takes the id has marks of its own.
+			if (this.#jobs.has(jobId)) continue;
+			for (const delivery of [...this.#deliveries, ...this.#inFlightDeliveries]) {
+				if (delivery.jobId === jobId && delivery.evicted) delivery.evicted.acknowledged = true;
+			}
 		}
 
 		const before = this.#deliveries.length;
 		this.#deliveries.splice(
 			0,
 			this.#deliveries.length,
-			...this.#deliveries.filter(delivery => !this.#isDeliveryIdSuppressed(delivery.jobId)),
+			...this.#deliveries.filter(delivery => !this.#isDeliveryDropped(delivery)),
 		);
 		this.#notifyDeliveryQueueChanged();
 		return before - this.#deliveries.length;
@@ -1264,15 +1296,16 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			payload: payloadOf(job),
 			settle: delivered => this.settleResultClaim(resultRef, delivered),
 		});
-		const held = this.#claims.get(job.id);
+		const held = this.#claimOf(resultRef);
 		if (held) {
 			// The route that holds the claim reads what it claimed again; any other route gets nothing.
 			return claimant.holder !== undefined && held.holderId === claimant.holder
 				? won()
 				: { won: false, reason: held.holder };
 		}
-		if (claimant.route === "snapshot") {
-			// A snapshot supersedes the result's queued push: recorded before the acknowledgement drops it (#16135).
+		// A snapshot supersedes the result's queued push: recorded before the acknowledgement drops it (#16135). The
+		// id's marks are the live row's; an evicted row's delivery reads the claim this takes.
+		if (claimant.route === "snapshot" && this.#jobs.get(job.id) === job) {
 			if (this.isDeliveryPending(job.id)) this.#supersededDeliveries.add(job.id);
 			this.acknowledgeDeliveries([job.id]);
 		}
@@ -1283,17 +1316,17 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	}
 
 	settleResultClaim(ref: AsyncJobResultRef, delivered: boolean): void {
-		const held = this.#claims.get(ref.id);
+		const held = this.#claimOf(ref);
 		if (held?.holder !== "reporting") return;
 		if (ref.registration !== undefined && held.registration !== ref.registration) return;
 		if (!delivered) {
 			// Handed back: the row keeps its result for the next route.
-			this.#claims.delete(ref.id);
+			this.#setClaim(ref, undefined);
 			return;
 		}
 		held.holder = "reported";
 		const job = this.#resultRow(ref);
-		if (job) this.#armConsumedEviction(job);
+		if (job && this.#jobs.get(job.id) === job) this.#armConsumedEviction(job);
 	}
 
 	inspectResult(ref: AsyncJobResultRef, viewer: ResultViewer): ResultInspection {
@@ -1303,14 +1336,54 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		return refusal ? { visible: false, reason: refusal } : { visible: true, payload: payloadOf(job) };
 	}
 
-	resultClaimHolder(jobId: string): ResultClaimHolder | undefined {
-		return this.#claims.get(jobId)?.holder;
+	resultClaimHolder(jobId: string, registration?: string): ResultClaimHolder | undefined {
+		return this.#claimOf({ id: jobId, registration })?.holder;
 	}
 
-	/** The row under `ref.id` while it is still `ref.registration`'s (any row under the id when that is unknown). */
+	/**
+	 * The row of `ref`'s result: the row under `ref.id` while it is still `ref.registration`'s (any row under the id when
+	 * that is unknown), else the row a pending delivery of that registration kept when retention evicted it. None
+	 * for a retired registration ({@link retireRegistrations}): a delivery still parked with its result carries it to
+	 * no one, so no claim or inspection reads it. Retention alone leaves the result readable.
+	 */
 	#resultRow(ref: AsyncJobResultRef): AsyncJob | undefined {
+		const row = this.#isLiveRef(ref) ? this.#jobs.get(ref.id) : this.#evictedResult(ref.registration)?.row;
+		return row && !this.isRegistrationRetired(row.registration) ? row : undefined;
+	}
+
+	/** Whether the row under `ref.id` is `ref`'s (its registration, or any row when that is unknown). */
+	#isLiveRef(ref: AsyncJobResultRef): boolean {
 		const job = this.#jobs.get(ref.id);
-		return job && (ref.registration === undefined || job.registration === ref.registration) ? job : undefined;
+		return job !== undefined && (ref.registration === undefined || job.registration === ref.registration);
+	}
+
+	/**
+	 * The result of `registration` that a pending delivery carries since retention evicted its row
+	 * ({@link EvictedResult}).
+	 */
+	#evictedResult(registration: string | undefined): EvictedResult | undefined {
+		if (registration === undefined) return undefined;
+		for (const delivery of [...this.#inFlightDeliveries, ...this.#deliveries]) {
+			if (delivery.registration === registration && delivery.evicted) return delivery.evicted;
+		}
+		return undefined;
+	}
+
+	/** The claim on `ref`'s result: kept by its row's id while the row is live, else by the delivery that carries it. */
+	#claimOf(ref: AsyncJobResultRef): HeldResultClaim | undefined {
+		if (this.#isLiveRef(ref)) return this.#claims.get(ref.id);
+		return this.#evictedResult(ref.registration)?.claim;
+	}
+
+	/** Record (or, with `held` undefined, hand back) the claim on `ref`'s result where {@link #claimOf} reads it. */
+	#setClaim(ref: AsyncJobResultRef, held: HeldResultClaim | undefined): void {
+		if (this.#isLiveRef(ref)) {
+			if (held) this.#claims.set(ref.id, held);
+			else this.#claims.delete(ref.id);
+			return;
+		}
+		const evicted = this.#evictedResult(ref.registration);
+		if (evicted) evicted.claim = held;
 	}
 
 	/** Why `job` has no result to hand over: still running, or none recorded (an owner's cancel). */
@@ -1322,12 +1395,11 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 
 	/** Record `holder`'s claim on `job`'s result; a claim that holds for good arms the consumed row's short eviction. */
 	#takeClaim(job: AsyncJob, holder: ResultClaimHolder, holderId: string | undefined): void {
-		this.#claims.set(job.id, {
-			registration: job.registration,
-			holder,
-			...(holderId !== undefined ? { holderId } : {}),
-		});
-		if (holder !== "reporting") this.#armConsumedEviction(job);
+		this.#setClaim(
+			{ id: job.id, registration: job.registration },
+			{ registration: job.registration, holder, ...(holderId !== undefined ? { holderId } : {}) },
+		);
+		if (holder !== "reporting" && this.#jobs.get(job.id) === job) this.#armConsumedEviction(job);
 	}
 
 	/**
@@ -1842,6 +1914,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	#evictJob(jobId: string): boolean {
 		clearTimeout(this.#evictionTimers.get(jobId));
 		this.#evictionTimers.delete(jobId);
+		const row = this.#jobs.get(jobId);
+		if (row) this.#keepEvictedResult(row);
 		this.#suppressedDeliveries.delete(jobId);
 		this.#supersededDeliveries.delete(jobId);
 		this.#watchedJobs.delete(jobId);
@@ -1856,6 +1930,26 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		if (job?.agentId !== undefined) this.#forgetAgentWithoutJobs(job.agentId);
 		this.#pruneRetired(job?.registration);
 		return evicted;
+	}
+
+	/**
+	 * Hand `row`'s result to the deliveries of its registration still queued or in flight as its row goes
+	 * ({@link EvictedResult}): the row, its claim and whether its push was acknowledged, read from the marks of its id
+	 * before they go with it.
+	 */
+	#keepEvictedResult(row: AsyncJob): void {
+		const pending = [...this.#deliveries, ...this.#inFlightDeliveries].filter(delivery =>
+			this.#isDeliveryOf(delivery, row),
+		);
+		if (pending.length === 0) return;
+		const held = this.#claims.get(row.id);
+		const evicted: EvictedResult = {
+			row,
+			claim: held?.registration === row.registration ? held : undefined,
+			acknowledged: this.#suppressedDeliveries.has(row.id) || this.#silentResults.has(row),
+			evictedAt: Date.now(),
+		};
+		for (const delivery of pending) delivery.evicted = evicted;
 	}
 
 	/**
@@ -1952,7 +2046,13 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		}
 	}
 
-	isDeliverySuppressed(jobId: string): boolean {
+	isDeliverySuppressed(jobId: string, registration?: string): boolean {
+		if (registration !== undefined && !this.#isLiveRef({ id: jobId, registration })) {
+			// The row of that registration is gone: the id's marks are another row's, or nobody's. Only a pending
+			// delivery that kept its result ({@link EvictedResult}) still carries it.
+			const evicted = this.#evictedResult(registration);
+			return evicted === undefined || evicted.acknowledged;
+		}
 		const job = this.#jobs.get(jobId);
 		return this.#isDeliveryIdSuppressed(jobId) || (job !== undefined && this.#silentResults.has(job));
 	}
@@ -1961,9 +2061,14 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		return this.#suppressedDeliveries.has(jobId) || this.#watchedJobs.has(jobId);
 	}
 
-	/** Whether `delivery` must not reach a sink: its id is acknowledged or watched, or its registration retired. */
+	/** Whether `delivery`'s push was acknowledged or is watched: by its own result's marks once its row is evicted. */
+	#isDeliveryAcknowledged(delivery: AsyncJobDelivery): boolean {
+		return delivery.evicted ? delivery.evicted.acknowledged : this.#isDeliveryIdSuppressed(delivery.jobId);
+	}
+
+	/** Whether `delivery` must not reach a sink: its push is acknowledged or watched, or its registration retired. */
 	#isDeliveryDropped(delivery: AsyncJobDelivery): boolean {
-		return this.#isDeliveryIdSuppressed(delivery.jobId) || this.isRegistrationRetired(delivery.registration);
+		return this.#isDeliveryAcknowledged(delivery) || this.isRegistrationRetired(delivery.registration);
 	}
 
 	/** Whether `delivery` carries the result of `job`'s own registration, not of an earlier job that had its id. */
@@ -2127,7 +2232,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			}
 		}
 		// A result another route already claimed (a `wait` recovered it, its report is on its way) is not handed over.
-		const held = this.#claims.get(delivery.jobId);
+		const ref: AsyncJobResultRef = { id: delivery.jobId, registration: delivery.registration };
+		const held = delivery.evicted ? delivery.evicted.claim : this.#claimOf(ref);
 		if (held && held.registration === delivery.registration) {
 			delivery.promise = Promise.resolve();
 			this.#notifyDeliverySettled(delivery);
@@ -2171,23 +2277,28 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			// Every step below touches the row under this id only while it is still this delivery's
 			// registration's: once retention or a retirement evicted it, a later job may hold the id.
 			try {
-				// The row of this result, or its snapshot once that row is gone: never a later job's row. A session's
-				// sink takes the result's claim as its yield queue injects it (`claimResult`, route `delivery`).
+				// The row of this result, the row it kept once retention evicted it, or its snapshot: never a later
+				// job's row. A session's sink takes the result's claim as its yield queue injects it (`claimResult`,
+				// route `delivery`).
 				outcome = await sink(
 					delivery.jobId,
 					delivery.text,
-					this.#deliveryRow(delivery) ?? this.#reconstructEvictedJob(delivery),
+					this.#deliveryRow(delivery) ?? delivery.evicted?.row ?? this.#reconstructEvictedJob(delivery),
 				);
 			} catch (error) {
 				// An injection that took the claim and then failed hands it back with the attempt.
-				const claim = this.#claims.get(delivery.jobId);
+				const claim = this.#claimOf(ref);
 				if (claim?.holder === "delivered" && claim.registration === delivery.registration) {
-					this.#claims.delete(delivery.jobId);
+					this.#setClaim(ref, undefined);
 				}
 				delivery.attempt += 1;
 				delivery.lastError = error instanceof Error ? error.message : String(error);
 				delivery.nextAttemptAt = Date.now() + this.#getRetryDelay(delivery.attempt);
-				if (!this.#isDeliveryDropped(delivery) && this.#deliveryRow(delivery)) {
+				// A result whose row retention evicted is retried while the delivery still carries it, for one more
+				// retention window: an injection that refused it (its conversation changing) leaves it pending.
+				const carried =
+					delivery.evicted !== undefined && Date.now() - delivery.evicted.evictedAt < this.#retentionMs;
+				if (!this.#isDeliveryDropped(delivery) && (this.#deliveryRow(delivery) || carried)) {
 					this.#queueDelivery(delivery);
 				}
 				logger.warn("Async job completion delivery failed", {

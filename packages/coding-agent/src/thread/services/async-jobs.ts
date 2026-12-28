@@ -316,7 +316,7 @@ function serveManager(threadId: ThreadId): RpcServe<AsyncJobManager, AsyncJobMan
 		},
 		settleResultClaim: (manager, ref, delivered) => manager.settleResultClaim(ref, delivered),
 		inspectResult: (manager, ref, viewer) => manager.inspectResult(ref, { ...viewer, holdsEntry: undefined }),
-		resultClaimHolder: (manager, jobId) => manager.resultClaimHolder(jobId),
+		resultClaimHolder: (manager, jobId, registration) => manager.resultClaimHolder(jobId, registration),
 		cancelAll: (manager, filter, reason) => manager.cancelAll(filter, fromWireReason(reason)),
 		evictCompletedJobs: (manager, filter) => manager.evictCompletedJobs(filter),
 		getOwnedRegistrations: (manager, ownerId) => manager.getOwnedRegistrations(ownerId),
@@ -336,7 +336,7 @@ function serveManager(threadId: ThreadId): RpcServe<AsyncJobManager, AsyncJobMan
 		cancelAndReapOwnerJobs: (manager, ownerId, deadlineAt, reason) =>
 			manager.cancelAndReapOwnerJobs(ownerId, deadlineAt, fromWireReason(reason)),
 		drainDeliveries: (manager, options) => manager.drainDeliveries(options),
-		isDeliverySuppressed: (manager, jobId) => manager.isDeliverySuppressed(jobId),
+		isDeliverySuppressed: (manager, jobId, registration) => manager.isDeliverySuppressed(jobId, registration),
 		isDeliveryPending: (manager, jobId) => manager.isDeliveryPending(jobId),
 		isDeliverySuperseded: (manager, jobId) => manager.isDeliverySuperseded(jobId),
 		whenSettled: async (manager, jobId) => {
