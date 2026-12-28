@@ -302,8 +302,8 @@ async function persistIsolationPatch(
  * stays parked.
  */
 interface RunChanges {
-	/** Every change since the workspace opened. */
-	delta(): Promise<DeltaPatchResult>;
+	/** Every change since the workspace opened; diffed against `baseline` when the caller has read it already. */
+	delta(baseline?: WorktreeBaseline): Promise<DeltaPatchResult>;
 	/** The baseline the workspace opened in, for branch commits. */
 	baseline(): Promise<WorktreeBaseline>;
 }
@@ -328,7 +328,7 @@ async function trackChanges(workspace: IsolationWorkspace, repoRoot: string, fil
 	if (!start) {
 		await keepBaseline(await captureIsolationBaseline(workspace.dir, repoRoot));
 		return {
-			delta: async () => captureDeltaPatch(workspace.dir, await readBaseline()),
+			delta: async known => captureDeltaPatch(workspace.dir, known ?? (await readBaseline())),
 			baseline: readBaseline,
 		};
 	}
@@ -351,10 +351,10 @@ async function trackChanges(workspace: IsolationWorkspace, repoRoot: string, fil
 		return readBaseline();
 	};
 	return {
-		delta: async () => {
+		delta: async known => {
 			const rootPatch = await start.rootPatch();
 			if (rootPatch !== undefined) return { rootPatch, nestedPatches: [] };
-			return captureDeltaPatch(workspace.dir, await baseline());
+			return captureDeltaPatch(workspace.dir, known ?? (await baseline()));
 		},
 		baseline,
 	};
@@ -792,7 +792,7 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 					opts.agentId,
 					opts.description,
 					opts.buildCommitMessage?.(),
-					await runChanges.delta(),
+					await runChanges.delta(baseline),
 				);
 			} catch (mergeErr) {
 				// Agent succeeded but the branch commit failed. `commitToBranch`
