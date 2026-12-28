@@ -55,6 +55,9 @@ pub fn clear_local_git_env(cmd: &mut Command) {
 /// which Git for Windows does not open as a repository (`fatal: not a git
 /// repository`). Elsewhere `path` as it is.
 pub(crate) fn git_spelling(path: &Path) -> PathBuf {
+	if !path.as_os_str().is_empty() {
+		return path.to_path_buf();
+	}
 	#[cfg(windows)]
 	if let Some(text) = path.to_str() {
 		if let Some(share) = text.strip_prefix(r"\\?\UNC\") {
