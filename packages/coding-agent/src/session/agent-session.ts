@@ -18613,7 +18613,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						logger.error("Failed to delete session during /delete", { err });
 					}
 				} else {
-					await this.sessionManager.flush();
+					await this.sessionManager.flush({ leavesChange: true });
 				}
 				await this.sessionManager.newSession({
 					...options,

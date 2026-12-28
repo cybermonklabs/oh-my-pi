@@ -564,19 +564,25 @@ export class SessionLeaseLostError extends Error {
 }
 
 /**
- * The two kinds of refused write. An outage (a full disk, a store that is down, busy or read-only for
- * now) ends when the store comes back, so a session waits for a write to land on the same store. A
- * permission refusal (a directory or database the process may not write, a read-only mount) ends only
- * when someone changes the permission, which no write of another session shows: the session starts, and
- * only its own writes try again.
+ * The kinds of refused write. An outage ends when the store comes back, so a session waits for a write to land on the
+ * same store: one that is `away` (down, turning connections away, a server that is read-only for now) takes no write at
+ * all, while a `partial` one (a full disk, a row another transaction holds) can refuse one write and take a smaller or
+ * another one. A `permission` refusal (a directory or database the process may not write, a read-only mount) ends only
+ * when someone changes the permission, which no write of another session shows: the session starts, and only its own
+ * writes try again.
  */
-type StoreRefusal = "outage" | "permission";
+type StoreRefusal = "away" | "partial" | "permission";
+
+/** Which kind an error that wraps several refusals has: the first of these among them. */
+const REFUSAL_KINDS: readonly StoreRefusal[] = ["away", "partial", "permission"];
 
 /**
  * The code of {@link storeUnavailable}'s errors: a store omp knows no error codes of (a
  * `SessionStorageModuleHost` provider's) that cannot reach its backing service for now.
  */
 const SESSION_STORE_UNAVAILABLE_CODE = "ERR_SESSION_STORE_UNAVAILABLE";
+/** The code of the SQL store's own refusal to write to a database whose default is read-only. */
+export const SESSION_STORE_READ_ONLY_CODE = "ERR_SESSION_STORE_READ_ONLY";
 
 /**
  * Error codes of a store that refuses writes, by kind: a file system that is full (`ENOSPC`, `EDQUOT`),
@@ -585,22 +591,22 @@ const SESSION_STORE_UNAVAILABLE_CODE = "ERR_SESSION_STORE_UNAVAILABLE";
  * cannot reach its service ({@link storeUnavailable}).
  */
 const STORE_REFUSED_CODES: Record<string, StoreRefusal> = {
-	ENOSPC: "outage",
-	EDQUOT: "outage",
+	ENOSPC: "partial",
+	EDQUOT: "partial",
 	EROFS: "permission",
 	EACCES: "permission",
 	EPERM: "permission",
-	ERR_POSTGRES_CONNECTION_REFUSED: "outage",
-	ERR_POSTGRES_CONNECTION_FAILED: "outage",
-	ERR_POSTGRES_CONNECTION_CLOSED: "outage",
-	ERR_POSTGRES_CONNECTION_TIMEOUT: "outage",
-	ERR_MYSQL_CONNECTION_REFUSED: "outage",
-	ERR_MYSQL_CONNECTION_FAILED: "outage",
-	ERR_MYSQL_CONNECTION_CLOSED: "outage",
-	ERR_MYSQL_CONNECTION_TIMEOUT: "outage",
-	SQLITE_FULL: "outage",
+	ERR_POSTGRES_CONNECTION_REFUSED: "away",
+	ERR_POSTGRES_CONNECTION_FAILED: "away",
+	ERR_POSTGRES_CONNECTION_CLOSED: "away",
+	ERR_POSTGRES_CONNECTION_TIMEOUT: "away",
+	ERR_MYSQL_CONNECTION_REFUSED: "away",
+	ERR_MYSQL_CONNECTION_FAILED: "away",
+	ERR_MYSQL_CONNECTION_CLOSED: "away",
+	ERR_MYSQL_CONNECTION_TIMEOUT: "away",
+	SQLITE_FULL: "partial",
 	SQLITE_READONLY: "permission",
-	[SESSION_STORE_UNAVAILABLE_CODE]: "outage",
+	[SESSION_STORE_UNAVAILABLE_CODE]: "away",
 };
 
 /**
@@ -632,14 +638,14 @@ export function storeUnavailable(message: string, cause?: unknown): Error {
  * connections (57P01-57P03). PgBouncer forwards a server's login error to its clients with the
  * server's SQLSTATE, except 57P03, for which they wait.
  */
-const STORE_REFUSED_SQLSTATES: Record<string, true> = {
-	"25006": true,
-	"25P03": true,
-	"53100": true,
-	"53300": true,
-	"57P01": true,
-	"57P02": true,
-	"57P03": true,
+const STORE_REFUSED_SQLSTATES: Record<string, StoreRefusal> = {
+	"25006": "away",
+	"25P03": "away",
+	"53100": "partial",
+	"53300": "away",
+	"57P01": "away",
+	"57P02": "away",
+	"57P03": "away",
 };
 /**
  * PgBouncer sends every error of its own as SQLSTATE 08P01 (protocol violation), which PostgreSQL
@@ -742,7 +748,16 @@ function sqlStoreErrorIn(error: unknown, depth: number): boolean {
  * A permission refusal (`EACCES`, `EPERM`, `EROFS`, `SQLITE_READONLY`) is a refusal but not an outage.
  */
 export function isSessionStoreOutage(error: unknown): boolean {
-	return refusalOf(error, 0) === "outage";
+	const kind = refusalOf(error, 0);
+	return kind === "away" || kind === "partial";
+}
+
+/**
+ * Whether `error` is the refusal of a store that takes no write at all for now: it is away or read-only. A write that
+ * lands after it therefore shows that the store takes whole writes again too, which it does not show of a full disk.
+ */
+export function refusesEveryWrite(error: unknown): boolean {
+	return refusalOf(error, 0) === "away" || isReadOnlyStore(error);
 }
 
 /**
@@ -778,6 +793,19 @@ export function isSessionStoreLockWait(error: unknown): boolean {
 	return errno === "55P03" || errno === 1205 || errno === 3572;
 }
 
+const READ_ONLY_CODES: ReadonlySet<unknown> = new Set(["EROFS", "SQLITE_READONLY", SESSION_STORE_READ_ONLY_CODE]);
+
+/**
+ * Whether `error` says that the store is read-only: a read-only mount, SQLite's `SQLITE_READONLY`, the SQL store's own
+ * refusal of a read-only default, and PostgreSQL's SQLSTATE 25006 for a write or 0A000 for the read-write transaction
+ * the store asks for, which a server in recovery (a standby during a failover) refuses.
+ */
+export function isReadOnlyStore(error: unknown): boolean {
+	if (!(error instanceof Error)) return false;
+	const { code, errno } = error as { code?: unknown; errno?: unknown };
+	return READ_ONLY_CODES.has(code) || errno === "25006" || errno === "0A000";
+}
+
 /** The kind of refusal `error` is, `depth` wrappers in; deeper than four is none. */
 function refusalOf(error: unknown, depth: number): StoreRefusal | undefined {
 	if (!(error instanceof Error) || depth > 4 || isWriterFault(error)) return undefined;
@@ -785,21 +813,21 @@ function refusalOf(error: unknown, depth: number): StoreRefusal | undefined {
 		const errors: unknown[] = error.errors;
 		if (errors.some(isWriterFault)) return undefined;
 		const kinds = errors.map(inner => refusalOf(inner, depth + 1));
-		return kinds.includes("outage") ? "outage" : kinds.includes("permission") ? "permission" : undefined;
+		return REFUSAL_KINDS.find(kind => kinds.includes(kind));
 	}
-	if (isSessionStoreLockWait(error)) return "outage";
+	if (isSessionStoreLockWait(error)) return "partial";
 	const { code } = error as { code?: unknown };
 	if (typeof code !== "string") return refusalOf(error.cause, depth + 1);
 	if (Object.hasOwn(STORE_REFUSED_CODES, code)) return STORE_REFUSED_CODES[code];
-	return code === "ERR_POSTGRES_SERVER_ERROR" && pgSqlStateRefusal(error) ? "outage" : undefined;
+	return code === "ERR_POSTGRES_SERVER_ERROR" ? pgSqlStateRefusal(error) : undefined;
 }
 
-/** Whether a PostgreSQL server error, as Bun's client gives it, is a refusal (its SQLSTATE is `errno`). */
-function pgSqlStateRefusal(error: Error): boolean {
+/** The kind of refusal a PostgreSQL server error, as Bun's client gives it, is (its SQLSTATE is `errno`). */
+function pgSqlStateRefusal(error: Error): StoreRefusal | undefined {
 	const { errno } = error as { errno?: unknown };
-	if (typeof errno !== "string") return false;
-	if (errno === "08P01") return isPgBouncerRefusal(error.message);
-	return Object.hasOwn(STORE_REFUSED_SQLSTATES, errno);
+	if (typeof errno !== "string") return undefined;
+	if (errno === "08P01") return isPgBouncerRefusal(error.message) ? "away" : undefined;
+	return Object.hasOwn(STORE_REFUSED_SQLSTATES, errno) ? STORE_REFUSED_SQLSTATES[errno] : undefined;
 }
 
 /** The process that holds a session's claim, as a waiting claimant is told. */

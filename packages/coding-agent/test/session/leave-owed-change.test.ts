@@ -1,9 +1,9 @@
 /**
- * A session left for another one while it owes an in-place edit whose rewrite a full disk refused. Nothing writes a
- * session once it is left, so each way out tries the whole write once more. When the disk refuses it again the session
- * is not left: a second `newSession()` for the same unsaved state leaves it, and a switch, a fork and a branch refuse
- * until the edit is stored, as each does for entries that cannot be saved. A session that owes nothing, or only the
- * rewrite its load owes, is left at once with no whole write.
+ * A session left for another one while it owes an in-place edit whose rewrite the store refused: a full disk, or a store
+ * that is away. Nothing writes a session once it is left, so each way out tries the whole write once more. When it is
+ * refused again the session is not left: a second `newSession()` for the same unsaved state leaves it, and a switch, a
+ * fork and a branch refuse until the edit is stored, as each does for entries that cannot be saved. A session that owes
+ * nothing, or only the rewrite its load owes, is left at once with no whole write.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
@@ -22,14 +22,18 @@ import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { assistant } from "../helpers/refusing-session-stores";
 
-/** File storage that refuses every whole write of `full`, as a full disk does, and records the path of each. */
+const DISK_FULL = { message: "ENOSPC: the disk is full", code: "ENOSPC" };
+const STORE_AWAY = { message: "Failed to connect", code: "ERR_POSTGRES_CONNECTION_REFUSED" };
+
+/** File storage that refuses every whole write of `full` with `refusal`, and records the path of each. */
 class FullDisk extends FileSessionStorage {
 	full: string | undefined;
+	refusal = DISK_FULL;
 	readonly wholeWrites: string[] = [];
 
 	override async writeLinesAtomic(fpath: string, lines: Iterable<string>, options?: WriteTextAtomicOptions) {
 		this.wholeWrites.push(fpath);
-		if (fpath === this.full) throw Object.assign(new Error("ENOSPC: the disk is full"), { code: "ENOSPC" });
+		if (fpath === this.full) throw Object.assign(new Error(this.refusal.message), { code: this.refusal.code });
 		await super.writeLinesAtomic(fpath, lines, options);
 	}
 }
@@ -54,9 +58,10 @@ const WAYS: Array<{ way: string; leave: (left: Left) => Promise<unknown>; second
 ];
 
 /** What a refused way out says: what is not saved, why, and how to leave all the same. */
-const REFUSED =
-	"The session holds an edit that is not saved (ENOSPC: the disk is full), so it was not left. " +
+const refusedFor = ({ message }: typeof DISK_FULL): string =>
+	`The session holds an edit that is not saved (${message}), so it was not left. ` +
 	"/new leaves it without that edit when it is asked a second time., stayed";
+const REFUSED = refusedFor(DISK_FULL);
 
 describe("a session left for another one", () => {
 	let dir: TempDir;
@@ -111,7 +116,7 @@ describe("a session left for another one", () => {
 		return { session, manager, storage, file, other, question };
 	}
 
-	/** Edit the first answer in place to `text`, its rewrite refused by the full disk. */
+	/** Edit the first answer in place to `text`, its rewrite refused. */
 	async function edit({ manager, storage, file }: Left, text: string): Promise<void> {
 		const answer = manager.getEntries().find(entry => entry.type === "message" && entry.message.role === "assistant");
 		if (!answer) throw new Error("expected an answer");
@@ -121,7 +126,7 @@ describe("a session left for another one", () => {
 			}
 		});
 		storage.full = file;
-		await expect(manager.rewriteEntries()).rejects.toThrow("ENOSPC");
+		await expect(manager.rewriteEntries()).rejects.toThrow(storage.refusal.message);
 	}
 
 	/** Leave by `leave`: how the call ended, and whether the manager holds another session after it. */
@@ -134,25 +139,33 @@ describe("a session left for another one", () => {
 	}
 
 	for (const { way, leave, secondCallLeaves } of WAYS) {
-		it(`is not left by ${way} while the disk refuses the edit it owes${secondCallLeaves ? ", and is by a second call, which logs the loss once" : ""}`, async () => {
-			const left = await stored();
-			await edit(left, "edited in place");
-			const warned = vi.spyOn(logger, "warn");
-			const first = await tryToLeave(left, leave);
-			const unsaved = left.manager.holdsUnsavedChange();
-			const second = await tryToLeave(left, leave);
-			// Whatever refused, /new still gets the user out.
-			const out = [];
-			if (!secondCallLeaves) for (let call = 0; call < 2; call++) out.push(await tryToLeave(left, WAYS[0]!.leave));
-			const losses = warned.mock.calls.filter(([message]) => message.startsWith("Left a session without"));
-			expect({ first, unsaved, second, out, losses: losses.map(([, context]) => context) }).toEqual({
-				first: REFUSED,
-				unsaved: true,
-				second: secondCallLeaves ? "resolved, left" : REFUSED,
-				out: secondCallLeaves ? [] : [REFUSED, "resolved, left"],
-				losses: [expect.objectContaining({ sessionFile: left.file, entries: 0, edit: true })],
+		for (const { store, refusal } of [
+			{ store: "the disk refuses the edit it owes", refusal: DISK_FULL },
+			{ store: "the store of the edit it owes is away", refusal: STORE_AWAY },
+		]) {
+			it(`is not left by ${way} while ${store}${secondCallLeaves ? ", and is by a second call, which logs the loss once" : ""}`, async () => {
+				const left = await stored();
+				left.storage.refusal = refusal;
+				await edit(left, "edited in place");
+				const warned = vi.spyOn(logger, "warn");
+				const first = await tryToLeave(left, leave);
+				const unsaved = left.manager.holdsUnsavedChange();
+				const second = await tryToLeave(left, leave);
+				// Whatever refused, /new still gets the user out.
+				const out = [];
+				if (!secondCallLeaves)
+					for (let call = 0; call < 2; call++) out.push(await tryToLeave(left, WAYS[0]!.leave));
+				const losses = warned.mock.calls.filter(([message]) => message.startsWith("Left a session without"));
+				const refused = refusedFor(refusal);
+				expect({ first, unsaved, second, out, losses: losses.map(([, context]) => context) }).toEqual({
+					first: refused,
+					unsaved: true,
+					second: secondCallLeaves ? "resolved, left" : refused,
+					out: secondCallLeaves ? [] : [refused, "resolved, left"],
+					losses: [expect.objectContaining({ sessionFile: left.file, entries: 0, edit: true })],
+				});
 			});
-		});
+		}
 
 		it(`stores the edit it owes when ${way} leaves it and the disk takes the write`, async () => {
 			const left = await stored();

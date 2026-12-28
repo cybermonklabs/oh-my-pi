@@ -34,10 +34,12 @@ import {
 	isCanonicalSessionIdPrefix,
 	MAX_SESSION_HEADER_NESTING,
 	MAX_STORED_SESSION_ID_CHARS,
+	isReadOnlyStore,
 	isSessionStoreLockWait,
 	type SessionAcquireOptions,
 	type SessionClaimHolder,
 	type SessionClaimOptions,
+	SESSION_STORE_READ_ONLY_CODE,
 	SessionLeaseLostError,
 	SessionReadConflictError,
 	type SessionStorage,
@@ -1477,6 +1479,8 @@ const READ_ONLY_REFUSAL =
 	"SqlSessionStorage: this session keeps a read-only default (default_transaction_read_only = on) " +
 	"that a database, role, server or connection-start setting gives it; the store overrides only " +
 	"a read-only value that a session set over a default that is off, so nothing was written.";
+const readOnlyRefusal = (): Error =>
+	Object.assign(new Error(READ_ONLY_REFUSAL), { code: SESSION_STORE_READ_ONLY_CODE });
 /**
  * The part counts PostgreSQL's append statement is written for (see
  * `DialectQueries.pgAppend`): an append of `n` parts takes the smallest rung
@@ -4134,7 +4138,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	readonly #firstRoundTripErrors = new WeakSet<object>();
 	/** The errors {@link #postgres} threw after its last repairless attempt (see {@link repairsSpent}). */
 	readonly #spentRepairs = new WeakSet<object>();
-	/** The lock waits that ended a whole write before its COMMIT was sent (see {@link storedNothing}). */
+	/** The refusals that ended a whole write before its COMMIT was sent (see {@link storedNothing}). */
 	readonly #unstored = new WeakSet<object>();
 	/** The blob table's writes and reads; every content write below waits for the blobs queued before it. */
 	readonly blobs: SqlBlobTier = new SqlBlobTier(this);
@@ -5604,7 +5608,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				return { indexMade: false, ids: kept };
 			}
 		}
-		if (look?.read_only_setting === "on" && look.read_only_reset_val === "on") throw new Error(READ_ONLY_REFUSAL);
+		if (look?.read_only_setting === "on" && look.read_only_reset_val === "on") throw readOnlyRefusal();
 		const idStatements = await this.#pgIdStatements(look);
 		// Every table there and nothing of the id table to make, or nothing this login may make: no start-up lock.
 		if (look?.session && look.parts && look.lease && look.blobs && look.refs && !idStatements?.length) {
@@ -5944,7 +5948,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					} catch (err) {
 						state = await pgFirstRoundTripEnd(reserved, err);
 						if (state === "refused" || (state === "over" && isPgReadOnlyRefusal(err))) {
-							throw new Error(READ_ONLY_REFUSAL);
+							throw readOnlyRefusal();
 						}
 						if (typeof err === "object" && err !== null) this.#firstRoundTripErrors.add(err);
 						throw err;
@@ -5956,7 +5960,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					if (commit) committed = results[end];
 					state = commit ? "over" : "open";
 				}
-				if (readOnly?.setting === "on" && readOnly.reset_val === "on") throw new Error(READ_ONLY_REFUSAL);
+				if (readOnly?.setting === "on" && readOnly.reset_val === "on") throw readOnlyRefusal();
 				if (mode === "start-up") await reserved.unsafe(`SELECT pg_advisory_xact_lock(${SETUP_LOCK_KEY})`);
 				result = await work(reserved, answers);
 				if (!commit) committed = await reserved.unsafe("COMMIT");
@@ -7129,16 +7133,17 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 
 	/**
 	 * Whether `err`, which {@link writeFull} or {@link writeFullStream} threw,
-	 * is a lock wait past its bound ({@link isSessionStoreLockWait}) that ended
-	 * the write before the COMMIT of the transaction that stores the body was
-	 * sent. Nothing of the body is stored then, on any server: the wait aborts
-	 * a PostgreSQL transaction, and MySQL and MariaDB, which undo only the
-	 * statement that waited with `innodb_rollback_on_timeout` OFF, undo the
-	 * rest by the ROLLBACK the client's `transaction()` sends when its callback
-	 * throws, or when the connection ends. A ROLLBACK that fails is thrown in
-	 * the wait's place. The code alone proves nothing, since a COMMIT can wait
-	 * past a bound and answer it too, so each write notes when its statements
-	 * are done.
+	 * is a refusal that ended the write before the COMMIT of the transaction
+	 * that stores the body was sent: a lock wait past its bound
+	 * ({@link isSessionStoreLockWait}), or a database that is read-only
+	 * ({@link isReadOnlyStore}). Nothing of the body is stored then, on any
+	 * server: either aborts a PostgreSQL transaction, and MySQL and MariaDB,
+	 * which undo only the statement that waited with
+	 * `innodb_rollback_on_timeout` OFF, undo the rest by the ROLLBACK the
+	 * client's `transaction()` sends when its callback throws, or when the
+	 * connection ends. A ROLLBACK that fails is thrown in the refusal's place.
+	 * The code alone proves nothing, since a COMMIT can wait past a bound and
+	 * answer it too, so each write notes when its statements are done.
 	 */
 	storedNothing(err: unknown): boolean {
 		return typeof err === "object" && err !== null && this.#unstored.has(err);
@@ -7146,7 +7151,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 
 	/** Note for {@link storedNothing} what a whole write threw; `commitDue`, once its statements were done. */
 	#noteWholeWriteFailure(err: unknown, commitDue: boolean): void {
-		if (!commitDue && err instanceof Error && isSessionStoreLockWait(err)) this.#unstored.add(err);
+		if (commitDue || !(err instanceof Error)) return;
+		if (isSessionStoreLockWait(err) || isReadOnlyStore(err)) this.#unstored.add(err);
 	}
 
 	async writeFull(
