@@ -67,34 +67,85 @@ function reachBarrier<T>(barrier: Promise<T>, move: Promise<void>): Promise<T> {
 }
 
 /**
- * A writable directory on another filesystem than `os.tmpdir()`, where the test sessions live, so a move into it
- * really crosses devices: `OMP_TEST_CROSS_DEVICE_DIR` when set, else `/dev/shm` (tmpfs on Linux). `undefined` when
- * neither qualifies: whether such a move works is then unknown here. The answer is absolute, as the destination
- * `moveTo` resolves is, so a relative `OMP_TEST_CROSS_DEVICE_DIR` compares equal; and it is a directory, so a
- * configured file or device does not take the place of `/dev/shm`.
+ * A directory on another filesystem than `os.tmpdir()`, where the test sessions live, so a move into it really
+ * crosses devices: `configured` when set (the rows pass `OMP_TEST_CROSS_DEVICE_DIR`), else `/dev/shm` (tmpfs on
+ * Linux). `undefined` when neither qualifies: whether such a move works is then unknown here. The answer is
+ * absolute, as the destination `moveTo` resolves is, so a relative value compares equal. A candidate qualifies only
+ * once this process has made a directory in it and removed it again, as the move row's own `mkdtemp` must: a file,
+ * a device, or a directory it may not write or search falls through to the next candidate.
  */
-function secondFilesystemDir(): string | undefined {
+function secondFilesystemDir(configured: string | undefined): string | undefined {
 	const tmpDevice = fs.statSync(os.tmpdir()).dev;
-	for (const configured of [process.env.OMP_TEST_CROSS_DEVICE_DIR, "/dev/shm"]) {
-		if (!configured) continue;
-		const candidate = path.resolve(configured);
+	for (const value of [configured, "/dev/shm"]) {
+		if (!value) continue;
+		const candidate = path.resolve(value);
 		try {
-			fs.accessSync(candidate, fs.constants.W_OK);
-			const stat = fs.statSync(candidate);
-			if (stat.isDirectory() && stat.dev !== tmpDevice) return candidate;
+			if (fs.statSync(candidate).dev === tmpDevice) continue;
+			fs.rmdirSync(fs.mkdtempSync(path.join(candidate, "omp-move-probe-")));
+			return candidate;
 		} catch {
-			// Absent or not writable: not a candidate.
+			// Absent, or it refused the directory: not a candidate.
 		}
 	}
 	return undefined;
 }
 
-const otherFilesystem = secondFilesystemDir();
+const otherFilesystem = secondFilesystemDir(process.env.OMP_TEST_CROSS_DEVICE_DIR);
 /** With no second filesystem the real cross-device row is skipped, and its name says the result is unknown. */
 const realCrossDeviceRow =
 	otherFilesystem === undefined
 		? "UNKNOWN, skipped (no writable directory on a second filesystem; set OMP_TEST_CROSS_DEVICE_DIR): moves a session and nested artifacts across two real filesystems"
 		: "moves a session and nested artifacts across two real filesystems";
+
+// -- secondFilesystemDir tests ----------------------------------------------
+
+/** The candidate `secondFilesystemDir` falls back to. Each row configures another candidate beside it. */
+const fallbackFilesystem = secondFilesystemDir(undefined);
+/** With no fallback the helper's rows are skipped, and the name of their block says the result is unknown. */
+const helperRows =
+	fallbackFilesystem === undefined
+		? "UNKNOWN, skipped (no writable /dev/shm on a second filesystem): secondFilesystemDir"
+		: "secondFilesystemDir";
+/** A directory's mode refuses root nothing, so as root the mode-0666 row is skipped and says so. */
+const searchRefusalRow =
+	process.getuid?.() === 0
+		? "UNKNOWN, skipped (running as root): passes over a configured directory it may write but not search"
+		: "passes over a configured directory it may write but not search";
+
+describe.skipIf(fallbackFilesystem === undefined)(helperRows, () => {
+	let scratch: string;
+
+	beforeEach(() => {
+		scratch = fs.mkdtempSync(path.join(fallbackFilesystem!, "omp-move-helper-"));
+	});
+
+	afterEach(() => {
+		for (const entry of fs.readdirSync(scratch)) fs.chmodSync(path.join(scratch, entry), 0o700);
+		fs.rmSync(scratch, { recursive: true, force: true });
+	});
+
+	it("returns a relative configured directory as an absolute path", () => {
+		const relative = path.relative(process.cwd(), scratch);
+		expect(path.isAbsolute(relative)).toBe(false);
+		expect(secondFilesystemDir(relative)).toBe(scratch);
+	});
+
+	it("passes over a configured file", () => {
+		const file = path.join(scratch, "not-a-directory");
+		fs.writeFileSync(file, "");
+		fs.accessSync(file, fs.constants.W_OK);
+		expect(secondFilesystemDir(file)).toBe(fallbackFilesystem);
+	});
+
+	it.skipIf(process.getuid?.() === 0)(searchRefusalRow, () => {
+		const unsearchable = path.join(scratch, "no-search");
+		fs.mkdirSync(unsearchable);
+		fs.chmodSync(unsearchable, 0o666);
+		fs.accessSync(unsearchable, fs.constants.W_OK);
+		expect(() => fs.accessSync(unsearchable, fs.constants.X_OK)).toThrow();
+		expect(secondFilesystemDir(unsearchable)).toBe(fallbackFilesystem);
+	});
+});
 
 // -- stripOuterDoubleQuotes tests -------------------------------------------
 
