@@ -70,7 +70,6 @@ impl IsolationBackend for RcopyBackend {
 					git_worktree_add(&lower, &merged, false)?;
 				}
 				git_checkout(&merged)?;
-				git_post_checkout(&merged)?;
 			} else {
 				// Without `git hook run`, only the add itself can run the
 				// `post-checkout` hook: it checks out under the lock.
