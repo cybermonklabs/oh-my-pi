@@ -15,6 +15,7 @@ import {
 	readDecision,
 	type RetireRecord,
 	type SlotMark,
+	type WriteIntent,
 	writeDecision,
 } from "./decision-record";
 import { identityOfStat, O_NOFOLLOW, type SlotRecord, sameIdentity } from "./domain";
@@ -127,6 +128,8 @@ export interface PinnedCandidate {
 	readonly length: number;
 	readonly decisionId: string;
 	readonly revision: number;
+	/** What its proof settles: a create intent (the default) or a pending write. */
+	readonly purpose?: "create" | "write";
 }
 
 /** Open the file at `file` read-only without following a final link; it must be `identity` and `length` long. */
@@ -231,6 +234,89 @@ export function settlePinnedCreate(
 	return writeDecision(domain, slot, record, settledBody(record, intent), intent.operationId);
 }
 
+/** The body a settled write intent leaves: its successor version (and, for a replacement, its installation). */
+export function settledWriteBody(record: DecisionRecord, write: WriteIntent): DecisionBody {
+	const { write: _write, ...rest } = bodyOf(record);
+	if (write.kind === "replace" && write.installation) {
+		return { ...rest, installation: write.installation, version: write.successor };
+	}
+	return { ...rest, version: write.successor };
+}
+
+/** The body a cancelled write intent returns to: the record as it was before the intent. */
+export function clearedWriteBody(record: DecisionRecord): DecisionBody {
+	const { write: _write, ...rest } = bodyOf(record);
+	return rest;
+}
+
+/**
+ * One step of W1.5 for an active record with a pending write (an append, a title edit or a replacement) under the
+ * gate: the file at the name, when it is the installation's or the successor's and has either candidate's length, is
+ * pinned for its proof; anything else is left untouched and reported (a short or uncertain write stays pending).
+ */
+export function stepPendingWrite(
+	gates: GateToken,
+	family: FamilyRef,
+	slot: SlotRecord,
+	record: DecisionRecord,
+): PinnedCandidate | NsRefusal {
+	const write = record.write;
+	if (!write) throw new JournalNsUsageError("stepPendingWrite needs a record with a pending write");
+	const evidence = [family.path, decisionPath(domainUnderGate(gates, family).dir, slot)];
+	const name = nameState(family.path);
+	if (isRefusal(name)) return name;
+	if (!name.present || !name.regular) {
+		return needsRecovery(family.path, `the journal of a pending ${write.kind} is absent`, evidence);
+	}
+	const installed = record.installation!;
+	const successor = write.installation;
+	const known =
+		sameIdentity(name.identity, installed.identity) ||
+		(successor !== undefined && sameIdentity(name.identity, successor.identity));
+	if (!known) return needsRecovery(family.path, `another file holds the name of a pending ${write.kind}`, evidence);
+	if (name.size !== write.predecessor.length && name.size !== write.successor.length) {
+		return needsRecovery(
+			family.path,
+			`the ${write.kind} stays pending: the file is neither its predecessor nor its successor`,
+			evidence,
+		);
+	}
+	const pinned = pinCandidate(family.path, name.identity, name.size, record);
+	return isRefusal(pinned) ? pinned : { ...pinned, purpose: "write" };
+}
+
+/**
+ * Settle or cancel a pending write from its pinned file's streamed proof: the successor's bytes (in the successor's
+ * file) settle it, the predecessor's bytes (in the installed file) cancel it, anything else blocks with the evidence.
+ */
+export function settlePinnedWrite(
+	gates: GateToken,
+	family: FamilyRef,
+	pinned: PinnedCandidate,
+	proof: ByteProof | undefined,
+): DecisionRecord | NsRefusal {
+	const found = revalidatePinned(gates, family, pinned);
+	if (isRefusal(found)) return found;
+	const { slot, record } = found;
+	const write = record.write;
+	const domain = domainUnderGate(gates, family);
+	const evidence = [family.path, decisionPath(domain.dir, slot)];
+	if (!write || !proof) return needsRecovery(family.path, "the pending write's file could not be proved", evidence);
+	const installed = record.installation!.identity;
+	const successorFile = write.installation?.identity ?? installed;
+	if (sameProof(proof, write.successor) && sameIdentity(pinned.identity, successorFile)) {
+		return writeDecision(domain, slot, record, settledWriteBody(record, write), write.operationId);
+	}
+	if (sameProof(proof, write.predecessor) && sameIdentity(pinned.identity, installed)) {
+		return writeDecision(domain, slot, record, clearedWriteBody(record), write.operationId);
+	}
+	return needsRecovery(
+		family.path,
+		`the ${write.kind} stays pending: the file's bytes are neither its predecessor nor its successor`,
+		evidence,
+	);
+}
+
 /** The resolution an installed or vacant record gives, under the gate. */
 function settledResolution(
 	family: FamilyRef,
@@ -288,6 +374,10 @@ function lookupUnderGate(gates: GateToken, family: FamilyRef): LookupStep {
 	}
 	const { slot, record } = found;
 	const dir = domainUnderGate(gates, family).dir;
+	if (record.write) {
+		const pinned = stepPendingWrite(gates, family, slot, record);
+		return isRefusal(pinned) ? done(pinned) : pinned;
+	}
 	if (record.disposition !== "create-pending") return done(settledResolution(family, record, slot, dir));
 	const step = stepPendingCreate(gates, family, slot, record);
 	if (isRefusal(step)) return done(step);
@@ -303,7 +393,9 @@ export function unknownAsRecovery(value: Unknown, file: string): NsRefusal {
 /**
  * Authoritative restart lookup (W1.5). Resolves a pending create first: an absent name cancels it; the intent's exact
  * file has its proof streamed outside the gate and settles when the digest matches; any other file is reported
- * `needs-recovery` and left untouched. A pending retirement is reported until the retirement module resolves it.
+ * `needs-recovery` and left untouched. A pending write (append, title edit, replacement) settles when the file holds
+ * its successor's exact bytes and is cancelled when it holds its predecessor's. A pending retirement is reported until
+ * the retirement module resolves it.
  */
 export async function resolveBinding(family: FamilyRef): Promise<BindingResolution> {
 	const step = await withGatesRetrying([family], gates => lookupUnderGate(gates, family));
@@ -313,7 +405,10 @@ export async function resolveBinding(family: FamilyRef): Promise<BindingResoluti
 	try {
 		const proof = await proveCandidate(step);
 		const settled = await withGatesRetrying([family], (gates): BindingResolution => {
-			const record = settlePinnedCreate(gates, family, step, proof);
+			const record =
+				step.purpose === "write"
+					? settlePinnedWrite(gates, family, step, proof)
+					: settlePinnedCreate(gates, family, step, proof);
 			if (isRefusal(record)) return record;
 			const domain = domainUnderGate(gates, family);
 			return settledResolution(family, record, domain.slots.get(family.slotKey)!, domain.dir);

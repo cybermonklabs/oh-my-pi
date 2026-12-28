@@ -1,6 +1,7 @@
 /**
  * The journal namespace module's public contract (build plan Part D). Callers import only from here.
  */
+export { admitBackupRecovery, recordBackupRecovery } from "./backup";
 export {
 	type BindingReceipt,
 	type BindingResolution,
@@ -22,6 +23,8 @@ export {
 	tryWithGates,
 	withGatesRetrying,
 } from "./gates";
+export { type InitReport, initializeExistingDirectory, registerFirstInstallation } from "./init";
+export { type LiveEntry, probeLiveEntries } from "./live";
 export { checkLocalRootUnit, copyLocalRootUnit } from "./local-root";
 export {
 	type ClassifiedEntry,
@@ -57,4 +60,19 @@ export {
 	sealStage,
 	sealStageSync,
 } from "./stage";
-export { releaseWriter, type WriterBinding } from "./writer";
+export type { MutationReceipt, ProducerCapability, ProducerScope } from "./tree/types";
+export {
+	acquirePreparedBinding,
+	appendOwned,
+	bindWriter,
+	handOverWriter,
+	type JournalSnapshot,
+	type PreparedBinding,
+	prepareWriterBinding,
+	releaseWriter,
+	replaceOwned,
+	snapshot,
+	snapshotReadOnly,
+	updateTitleOwned,
+	type WriterBinding,
+} from "./writer";

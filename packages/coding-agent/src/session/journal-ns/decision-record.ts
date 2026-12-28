@@ -107,6 +107,35 @@ export interface SlotMark {
 	readonly dirs: readonly string[];
 }
 
+/** The changed extent of an in-place write and the SHA-256 (hex) of its intended bytes. */
+export interface WriteExtent {
+	readonly offset: number;
+	readonly length: number;
+	readonly digest: string;
+	/** Title edits: the SHA-256 (hex) of the bytes the edit replaces. */
+	readonly previous?: string;
+}
+
+/**
+ * A W1 write intent of an active slot, committed before the bytes change and cleared by the settlement: an append or
+ * an in-place title edit (an extent of the installed file), or a whole replacement by a sealed stage (W1.4).
+ */
+export interface WriteIntent {
+	readonly operationId: string;
+	readonly kind: "append" | "title" | "replace";
+	/** The confirmed version the write starts from. */
+	readonly predecessor: ByteProof;
+	/** The version the completed write leaves. */
+	readonly successor: ByteProof;
+	/** Appends and title edits. */
+	readonly extent?: WriteExtent;
+	/** Replacements: the successor installation and the protected stage it comes from. */
+	readonly installation?: Installation;
+	readonly stage?: { readonly path: string; readonly identity: FileIdentity };
+}
+
+const WRITE_KINDS: Record<WriteIntent["kind"], true> = { append: true, title: true, replace: true };
+
 /** The fields a decision update replaces; the module keeps the record's identity, revision and operation. */
 export interface DecisionBody {
 	readonly disposition: Disposition;
@@ -118,6 +147,8 @@ export interface DecisionBody {
 	readonly intent?: CreateIntent;
 	readonly retired?: RetireRecord;
 	readonly recovery?: RecoveryRecord;
+	/** A pending append, title edit or replacement of the active installation. */
+	readonly write?: WriteIntent;
 	readonly pendingTreeIntent?: SlotMark;
 }
 
@@ -219,6 +250,38 @@ function isIntent(value: unknown): value is CreateIntent {
 	);
 }
 
+function isExtent(value: unknown): value is WriteExtent {
+	if (!isObject(value) || !("offset" in value) || !("length" in value) || !("digest" in value)) return false;
+	if (typeof value.offset !== "number" || typeof value.length !== "number" || typeof value.digest !== "string") {
+		return false;
+	}
+	return absentOr(value, "previous", field => typeof field === "string");
+}
+
+function isStageRef(value: unknown): value is { path: string; identity: FileIdentity } {
+	return (
+		isObject(value) &&
+		"path" in value &&
+		typeof value.path === "string" &&
+		"identity" in value &&
+		isIdentity(value.identity)
+	);
+}
+
+function isWriteIntent(value: unknown): value is WriteIntent {
+	if (!isObject(value) || !("operationId" in value) || !("kind" in value)) return false;
+	if (!("predecessor" in value) || !("successor" in value)) return false;
+	if (typeof value.operationId !== "string" || typeof value.kind !== "string") return false;
+	if (!Object.hasOwn(WRITE_KINDS, value.kind)) return false;
+	if (!isProof(value.predecessor) || !isProof(value.successor)) return false;
+	if (!absentOr(value, "extent", isExtent) || !absentOr(value, "installation", isInstallation)) return false;
+	if (!absentOr(value, "stage", isStageRef)) return false;
+	const extent = "extent" in value ? value.extent : undefined;
+	const installation = "installation" in value ? value.installation : undefined;
+	const stage = "stage" in value ? value.stage : undefined;
+	return value.kind === "replace" ? installation !== undefined && stage !== undefined : extent !== undefined;
+}
+
 function isMark(value: unknown): value is SlotMark {
 	if (!isObject(value) || !("operationId" in value) || !("intentPath" in value) || !("dirs" in value)) return false;
 	if (typeof value.operationId !== "string" || typeof value.intentPath !== "string") return false;
@@ -249,6 +312,8 @@ export function bodyProblem(body: DecisionBody): string | undefined {
 	if (body.retired !== undefined && !isRetired(body.retired)) return "the retirement is malformed";
 	if (body.recovery !== undefined && !isRecovery(body.recovery)) return "the recovery record is malformed";
 	if (body.pendingTreeIntent !== undefined && !isMark(body.pendingTreeIntent)) return "the tree mark is malformed";
+	if (body.write !== undefined && !isWriteIntent(body.write)) return "the write intent is malformed";
+	if (body.write !== undefined && body.disposition !== "active") return "only an active record holds a write intent";
 	if (body.sessionId !== undefined && typeof body.sessionId !== "string") return "the session ID is malformed";
 	if (body.incarnation !== undefined && typeof body.incarnation !== "string") return "the incarnation is malformed";
 	const installed = body.disposition === "active" || body.disposition === "read-only";

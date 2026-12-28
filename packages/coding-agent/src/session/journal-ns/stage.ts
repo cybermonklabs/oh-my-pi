@@ -70,8 +70,40 @@ export function stagePathOf(stage: StageHandle | SealedStage): string {
 	return stageState(stage).file;
 }
 
-function ownerWindowsKey(dir: FileIdentity, rid: string): string {
+/** The Windows mutex name of a stage's owner lease: the directory identity and the stage ID, never a path spelling. */
+export function stageOwnerWindowsKey(dir: FileIdentity, rid: string): string {
 	return `omp-ns-stage-${dir.volume}-${dir.fileId}-${rid}`;
+}
+
+/**
+ * Under the gate: the sealed stage of `target`'s directory still has its sealed identity, mode 0o400, length and one
+ * link (the stage is private and read-only after sealing, so its proof stands).
+ */
+export function checkSealedStage(
+	target: { readonly dirIdentity: FileIdentity },
+	sealed: SealedStage | null,
+): StageState | NsRefusal {
+	if (!sealed) throw new JournalNsUsageError("this publication needs a sealed stage");
+	const state = stageState(sealed);
+	if (state.sealed !== sealed || state.released) {
+		throw new JournalNsUsageError("a publication takes a sealed stage that is not released");
+	}
+	if (!sameIdentity(state.dirIdentity, target.dirIdentity)) {
+		throw new JournalNsUsageError("a stage publishes only into the directory it was created next to");
+	}
+	let stat: fs.BigIntStats | undefined;
+	try {
+		stat = fs.lstatSync(state.file, { bigint: true, throwIfNoEntry: false });
+	} catch (error) {
+		return ioRefusal(state.file, error);
+	}
+	const intact =
+		stat?.isFile() &&
+		sameIdentity(identityOfStat(stat), sealed.identity) &&
+		Number(stat.mode & 0o777n) === 0o400 &&
+		Number(stat.size) === sealed.proof.length &&
+		stat.nlink === 1n;
+	return intact ? state : { kind: "changed", path: state.file, reason: "the stage file changed after sealing" };
 }
 
 /** Remove `file` only while it is still the file whose identity is `identity`. */
@@ -101,7 +133,7 @@ function allocateStage(dir: string, dirIdentity: FileIdentity): StageHandle | Ns
 		return refusal;
 	};
 	try {
-		owner = journalNsNative().openLease(ownerFile, ownerWindowsKey(dirIdentity, rid));
+		owner = journalNsNative().openLease(ownerFile, stageOwnerWindowsKey(dirIdentity, rid));
 		if (!sameIdentity(owner, ownerIdentity) || !owner.tryLock()) {
 			return abandon({ kind: "changed", path: ownerFile, reason: "the stage owner record changed" });
 		}
@@ -310,7 +342,7 @@ function reapUnderGate(dir: string, dirIdentity: FileIdentity): ReapReport {
 		const ownerFile = path.join(stageRoot, `${rid}.owner`);
 		let owner: NsLeaseHandle;
 		try {
-			owner = journalNsNative().openLease(ownerFile, ownerWindowsKey(dirIdentity, rid));
+			owner = journalNsNative().openLease(ownerFile, stageOwnerWindowsKey(dirIdentity, rid));
 		} catch (error) {
 			const code = errorCode(error) ?? "error";
 			const why =

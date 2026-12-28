@@ -7,7 +7,6 @@
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { parseTitleSlotLine } from "../session-title-slot";
 import {
 	allocateSlot,
 	bodyOf,
@@ -23,7 +22,6 @@ import {
 } from "./decision-record";
 import {
 	type BindingReceipt,
-	bindingReceiptOf,
 	cancelledBody,
 	decisionUnderGate,
 	nameState,
@@ -48,6 +46,7 @@ import {
 	resolveFamily,
 	withGatesRetrying,
 } from "./gates";
+import { headerSessionId } from "./header";
 import { journalNsHooks } from "./hooks";
 import { checkLocalRootUnit } from "./local-root";
 import {
@@ -67,8 +66,8 @@ import { type FileIdentity, journalNsNative } from "./native";
 import { type ByteProof, proofOfBytes, sameProof } from "./proof";
 import { holdsReservation, type IdReservation } from "./reservation";
 import { acquireSlotLease } from "./slots";
-import { type SealedStage, type StageState, stageState } from "./stage";
-import { issueWriter, type WriterBinding } from "./writer";
+import { checkSealedStage, type SealedStage, type StageState } from "./stage";
+import { bindPublished, type WriterBinding } from "./writer";
 
 /**
  * "recorded" exactly when the primary's slot holds an unsettled backup recovery record that names this candidate and
@@ -156,13 +155,6 @@ export interface PublishReceipt {
 	readonly writer?: WriterBinding;
 }
 
-/**
- * The first bytes of a stage read for its header line: the stores' `SESSION_HEADER_PREFIX_BYTES` (64 KiB). Kept here
- * so the module never imports `session-storage.ts`; the publish rows pin it to that constant by behaviour.
- */
-const HEADER_LIMIT = 65_536;
-const NEWLINE = 0x0a;
-
 /** Children walked under a vacant stem before the check gives up and refuses (fail closed, never a long scan). */
 const STEM_WALK_LIMIT = 10_000;
 
@@ -188,64 +180,11 @@ function changed(file: string, reason: string): NsRefusal {
 	return { kind: "changed", path: file, reason };
 }
 
-/** Under the gate: the sealed stage of `target`'s directory still has its sealed identity, mode 0o400 and length. */
-function checkSealedStage(target: FamilyRef, sealed: SealedStage | null): StageState | NsRefusal {
-	if (!sealed) throw new JournalNsUsageError("this publication needs a sealed stage");
-	const state = stageState(sealed);
-	if (state.sealed !== sealed || state.released) {
-		throw new JournalNsUsageError("a publication takes a sealed stage that is not released");
-	}
-	if (!sameIdentity(state.dirIdentity, target.dirIdentity)) {
-		throw new JournalNsUsageError("a stage publishes only into the directory it was created next to");
-	}
-	let stat: fs.BigIntStats | undefined;
-	try {
-		stat = fs.lstatSync(state.file, { bigint: true, throwIfNoEntry: false });
-	} catch (error) {
-		return ioRefusal(state.file, error);
-	}
-	const intact =
-		stat?.isFile() &&
-		sameIdentity(identityOfStat(stat), sealed.identity) &&
-		Number(stat.mode & 0o777n) === 0o400 &&
-		Number(stat.size) === sealed.proof.length &&
-		stat.nlink === 1n;
-	return intact ? state : changed(state.file, "the stage file changed after sealing");
-}
-
-/**
- * The session ID the sealed stage's header line names, read from its pinned descriptor by the stores' own rule
- * (`session-storage.ts`, the id row rule): the header is the first line, or the second when the first is a title slot
- * (`parseTitleSlotLine`, any length), and its newline lies within the first `HEADER_LIMIT` bytes.
- */
+/** The session ID the sealed stage's header line names, read from its pinned descriptor (`headerSessionId`). */
 function stageHeaderId(state: StageState, length: number): string | NsRefusal {
 	const fd = state.readFd;
 	if (fd === undefined) throw new JournalNsUsageError("a sealed stage keeps its pinned descriptor");
-	const buffer = new Uint8Array(Math.min(HEADER_LIMIT, length));
-	let read = 0;
-	while (read < buffer.length) {
-		const got = fs.readSync(fd, buffer, read, buffer.length - read, read);
-		if (got === 0) break;
-		read += got;
-	}
-	const head = buffer.subarray(0, read);
-	const decoder = new TextDecoder();
-	const first = head.indexOf(NEWLINE);
-	if (first < 0) return changed(state.file, "the stage has no header line within its first bytes");
-	const slot = parseTitleSlotLine(decoder.decode(head.subarray(0, first)));
-	const start = slot ? first + 1 : 0;
-	const end = slot ? head.indexOf(NEWLINE, start) : first;
-	if (end < 0) return changed(state.file, "the stage has no header line within its first bytes");
-	let header: unknown;
-	try {
-		header = JSON.parse(decoder.decode(head.subarray(start, end)));
-	} catch {
-		return changed(state.file, "the stage header is not JSON");
-	}
-	if (typeof header !== "object" || header === null || !("type" in header) || header.type !== "session") {
-		return changed(state.file, "the stage does not start with a session header");
-	}
-	return "id" in header && typeof header.id === "string" ? header.id : changed(state.file, "the header names no ID");
+	return headerSessionId(fd, length, state.file, "stage");
 }
 
 /** The other representation of a journal stem in the same directory: `.jsonl` beside `.jsonl.gz`. */
@@ -744,7 +683,14 @@ function publishSlot(
 	const settled = writeDecision(domain, slot, pending, settledBody(pending, createIntent), operationId);
 	if (isRefusal(settled))
 		return fail(needsRecovery(target.path, `the publication is not settled (${settled.kind})`, [target.path]));
-	const writer = lease ? issueWriter(lease, bindingReceiptOf(target, settled), "owner") : undefined;
+	if (!lease) return receiptOf(target, settled);
+	// The journal is settled: a bind failure keeps the name and reports it, never removes it.
+	const writer = bindPublished(gates, target, lease, settled);
+	if (isRefusal(writer)) {
+		return fail(
+			needsRecovery(target.path, `the journal was published but not bound (${writer.kind})`, [target.path]),
+		);
+	}
 	return receiptOf(target, settled, writer);
 }
 

@@ -13,7 +13,7 @@ export interface JournalNsHooks {
 	afterIntent?(path: string): void;
 	/** After the kernel publication, before its verification and settlement. */
 	afterRename?(path: string): void;
-	/** After `updateBindingDecision` commits, before it returns to its caller. */
+	/** After `updateBindingDecision` or `replaceOwned`'s settlement commits, before it returns to its caller. */
 	afterDecisionCommit?(path: string): void;
 	/** The longest wait for the reservation anchor's gate, in milliseconds (a test shortens it). */
 	anchorGateWaitMs?(): number;
@@ -21,6 +21,14 @@ export interface JournalNsHooks {
 	gatedStep?(step: "view" | "gate-only-recheck", dir: string): void;
 	/** A domain read without its gate (resolution, or a gate-only ancestor the token does not cover). */
 	ungatedDomainRead?(dir: string): void;
+	/** After a write intent (append, title edit, replacement) is committed, before the bytes change. */
+	afterWritePending?(path: string): void;
+	/** After an append's or title edit's bytes are written and flushed, before their verification and settlement. */
+	afterWriteBytes?(path: string): void;
+	/** The positioned write of an append or title edit (`fs.writeSync`'s contract); a test returns a short count or throws. */
+	journalWrite?(fd: number, bytes: Uint8Array, offset: number, length: number, position: number): number;
+	/** After a read-only snapshot streamed its proof, before the version is checked again under the gate. */
+	afterSnapshotRead?(path: string): void;
 }
 
 let current: JournalNsHooks = {};

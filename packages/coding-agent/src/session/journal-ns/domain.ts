@@ -60,7 +60,7 @@ const DIR_ROLES: Record<DirRole, true> = {
 };
 
 /** The subdirectories of `.omp-ns/`, all created with the domain (mode 0o700). */
-const NS_SUBDIRS = ["slots", "decisions", "stage", "trees", "tree-intents", "retained", "receipts", "tmp"];
+export const NS_SUBDIRS = ["slots", "decisions", "stage", "trees", "tree-intents", "retained", "receipts", "tmp"];
 
 export const O_NOFOLLOW = fs.constants.O_NOFOLLOW ?? 0;
 
@@ -237,7 +237,7 @@ export function createExclusive(file: string, content: string): FileIdentity {
  * The name policy of a directory whose `.omp-ns` exists: `ascii-fold` when the native identity of `.OMP-NS` is the
  * identity of `.omp-ns` (the volume folds case), else `exact`.
  */
-function probeNamePolicy(dir: string): NamePolicy {
+export function probeNamePolicy(dir: string): NamePolicy {
 	const native = journalNsNative();
 	const exact = native.identity(path.join(dir, NS_DIR), false);
 	const alias = native.identity(path.join(dir, NS_DIR.toUpperCase()), false);
