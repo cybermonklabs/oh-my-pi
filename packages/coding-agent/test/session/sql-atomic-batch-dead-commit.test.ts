@@ -904,14 +904,16 @@ describe("an atomic batch whose COMMIT answer is lost (sqlite)", () => {
 					lost,
 					next,
 					lateCommit,
-					batch: described(result),
+					// Whether the batch rejected, not with what: the class of the lost COMMIT's error is the client's
+					// (a store may give it back as it came, or wrapped).
+					batch: result.ok ? "resolved" : "rejected",
 					stored: await storedIds(db, sessionFile, ids),
 					inMemory: memoryIds(manager, ids),
 				}).toEqual({
 					lost: true,
 					next: "ROLLBACK",
 					lateCommit: landed ? "not sent" : "refused",
-					batch: landed ? "resolved" : "Error",
+					batch: landed ? "resolved" : "rejected",
 					stored: landed ? "all" : "none",
 					inMemory: landed ? "all" : "none",
 				});
