@@ -390,28 +390,44 @@ function endsOnContinueReminder(messages: readonly AgentMessage[]): boolean {
 }
 
 /**
- * The end of the runs' conversation in `messages`: {@link conversationEnd}, before the replies from outside the runs
- * that trail it ({@link isReplyOutsideRuns}). They are no part of the run's turn before them: a retry keeps them.
- */
-function runConversationEnd(messages: readonly AgentMessage[]): number {
-	let end = conversationEnd(messages);
-	while (end > 0 && isReplyOutsideRuns(messages[end - 1]!)) end--;
-	return end;
-}
-
-/**
- * The end of the run's failed or aborted turn that ends `messages` (its synthetic tool results after it), before the
- * replies from outside the runs after it ({@link runConversationEnd}); undefined when no such turn ends them. A reply
- * from outside the runs is never the turn a retry asks again, as the automatic retry finds the run's turn behind it.
+ * The end of the run's failed or aborted turn that ends `messages`, past the replies from outside the runs
+ * ({@link isReplyOutsideRuns}) and the synthetic tool results after it in any order: a reply from outside the runs can
+ * arrive at the turn's message_end, before the loop writes the placeholder results of its calls. Undefined when no
+ * such turn ends them. A reply from outside the runs is never the turn a retry asks again, as the automatic retry finds
+ * the run's turn behind it; it is no part of that turn, and a retry keeps it.
  */
 function retryableAssistantTurnEnd(messages: readonly AgentMessage[]): number | undefined {
-	let turnEnd = runConversationEnd(messages);
-	while (turnEnd > 0 && isSyntheticToolResultMessage(messages[turnEnd - 1])) turnEnd--;
+	let turnEnd = conversationEnd(messages);
+	for (; turnEnd > 0; turnEnd--) {
+		const last = messages[turnEnd - 1]!;
+		if (!isReplyOutsideRuns(last) && !isSyntheticToolResultMessage(last)) break;
+	}
 	const message = messages[turnEnd - 1];
 	if (message?.role !== "assistant") return undefined;
 	if (message.stopReason !== "error" && message.stopReason !== "aborted") return undefined;
 	return turnEnd;
 }
+
+/**
+ * The synthetic tool results in `messages` of the run's turn that ends at `turnEnd`
+ * ({@link retryableAssistantTurnEnd}): the placeholders after it paired with its calls. They belong to the turn
+ * wherever they sit, also past a reply from outside the runs.
+ */
+function syntheticResultsOf(messages: readonly AgentMessage[], turnEnd: number): Set<AgentMessage> {
+	const turn = messages[turnEnd - 1];
+	const callIds = new Set<string>();
+	if (turn?.role === "assistant") {
+		for (const block of turn.content) {
+			if (block.type === "toolCall") callIds.add(block.id);
+		}
+	}
+	const results = new Set<AgentMessage>();
+	for (const message of messages.slice(turnEnd)) {
+		if (isSyntheticToolResultMessage(message) && callIds.has(message.toolCallId)) results.add(message);
+	}
+	return results;
+}
+
 /** An assistant turn cut off before any text or tool call; no provider replays it. */
 function isCutOffAssistant(message: AgentMessage): boolean {
 	return message.role === "assistant" && shouldDropTruncatedThinkingOnlyAssistant(message);
@@ -437,8 +453,7 @@ function unansweredPrompt(messages: readonly AgentMessage[], end: number): Agent
 function abortedToolCallTail(messages: readonly AgentMessage[]): boolean {
 	const turnEnd = retryableAssistantTurnEnd(messages);
 	if (turnEnd === undefined) return false;
-	// Synthetic tool results only ever trail a turn that emitted tool calls.
-	if (isSyntheticToolResultMessage(messages[turnEnd])) return true;
+	if (syntheticResultsOf(messages, turnEnd).size > 0) return true;
 	const beforeTurn = messages[turnEnd - 2];
 	return beforeTurn?.role === "toolResult" && beforeTurn.isError === true;
 }
@@ -2814,10 +2829,11 @@ export class TurnRecovery {
 	/**
 	 * The `continued` stamps for the kept turns a successful turn continued
 	 * from (`taken`, or those kept now): each one the live context still holds
-	 * (matched by persistence key) and the current branch records. Forgets every
-	 * kept turn: one the live context dropped (a compaction, a switch across a
-	 * compaction boundary, a prune) stays unmarked, as the context rebuilt from
-	 * the session leaves it out too.
+	 * (matched by persistence key among the runs' replies: a reply from outside
+	 * the runs with the same key is another reply, and holds no run's turn) and
+	 * the current branch records. Forgets every kept turn: one the live context
+	 * dropped (a compaction, a switch across a compaction boundary, a prune)
+	 * stays unmarked, as the context rebuilt from the session leaves it out too.
 	 */
 	async #continuedStamps(taken?: AssistantMessage[]): Promise<RecoveryStamp[]> {
 		const turns = taken ?? this.#keptTurns;
@@ -2825,7 +2841,7 @@ export class TurnRecovery {
 		if (turns.length === 0) return [];
 		const liveKeys = new Set<string>();
 		for (const message of this.#host.agent.state.messages) {
-			if (message.role !== "assistant") continue;
+			if (message.role !== "assistant" || isReplyOutsideRuns(message)) continue;
 			const key = sessionMessagePersistenceKey(message);
 			if (key) liveKeys.add(key);
 		}
@@ -6429,13 +6445,15 @@ export class TurnRecovery {
 			// never resurrects it even when a non-turn custom row sits between them.
 			if (decision.selected) this.#appendRetryReplacedEntry(decision.selected);
 			// Remove the failed/aborted assistant message plus its synthetic tool
-			// results (same as auto-retry does before re-attempting), keeping the
-			// replies from outside the runs after them, the turns it carries (on the
-			// message before it) and the trailing context deliveries the
-			// continuation is sent with.
+			// results (same as auto-retry does before re-attempting), found by the
+			// calls they answer wherever they sit, keeping the replies from outside
+			// the runs after the turn (also one between it and its results), the
+			// turns it carries (on the message before it) and the trailing context
+			// deliveries the continuation is sent with.
+			const results = syntheticResultsOf(messages, decision.turnEnd);
 			this.#host.agent.replaceMessages(
 				withoutTurnAt(
-					[...messages.slice(0, decision.turnEnd), ...messages.slice(runConversationEnd(messages))],
+					messages.filter(message => !results.has(message)),
 					decision.turnEnd - 1,
 				),
 			);
