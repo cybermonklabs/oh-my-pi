@@ -14,6 +14,12 @@
 //! exceptions (see there).
 
 use super::*;
+use crate::{
+	cancel::Deadline,
+	commands::{
+		SessionCommandFuture, SessionCommandHandler, SessionCommandRequest, SessionCommandResult,
+	},
+};
 
 /// Ten lines of seven bytes each.
 const TEN_LINES: &str = "for i in 0 1 2 3 4 5 6 7 8 9; do echo chunk$i; done";
@@ -24,6 +30,63 @@ const DEADLINE: Duration = Duration::from_millis(1500);
 
 fn deadline() -> CancelToken {
 	CancelToken::with_timeout(Some(DEADLINE))
+}
+
+/// The command `written`, which a test provides and its script ends with: at
+/// its call all the script wrote is in the run's pipe.
+///
+/// The paused clock does not wait for the thread that writes a run's output
+/// on macOS and Windows (`sys::fs::BlockingWriter`), so while the script
+/// writes, the clock can move to any timer that is set. The times of a test
+/// whose script writes therefore start at this call.
+struct Written {
+	deadline: Option<Arc<Deadline>>,
+	called:   CancellationToken,
+}
+
+impl SessionCommandHandler for Written {
+	fn call(&self, _request: SessionCommandRequest) -> SessionCommandFuture {
+		if let Some(deadline) = &self.deadline {
+			deadline.resume();
+		}
+		self.called.cancel();
+		Box::pin(async {
+			Ok(SessionCommandResult {
+				stdout:    String::new(),
+				stderr:    String::new(),
+				exit_code: 0,
+			})
+		})
+	}
+}
+
+/// `written` for one run; the run's token, whose `timeout` starts at the
+/// call; and a token that the call cancels.
+fn from_written(timeout: Option<Duration>) -> (SessionCommands, CancelToken, CancellationToken) {
+	let deadline = timeout.map(|timeout| Arc::new(Deadline::new(timeout)));
+	if let Some(deadline) = &deadline {
+		deadline.pause();
+	}
+	let called = CancellationToken::new();
+	let handler = Written { deadline: deadline.clone(), called: called.clone() };
+	let commands = SessionCommands::new(["written".to_owned()], Arc::new(handler));
+	(commands, CancelToken::with_deadline(deadline), called)
+}
+
+/// What `run` gives, within `limit` of the call that cancels `written`.
+async fn within<T>(
+	limit: Duration,
+	written: &CancellationToken,
+	run: impl Future<Output = T>,
+) -> T {
+	let late = async {
+		written.cancelled().await;
+		time::sleep(limit).await;
+	};
+	tokio::select! {
+		given = run => given,
+		() = late => panic!("the run did not end within {limit:?}"),
+	}
 }
 
 /// Reads of this thread's output pipes take one line each while it lives.
@@ -269,28 +332,38 @@ async fn an_explicit_abort_bounds_a_progressing_drain() {
 	for timeout in [None, Some(Duration::from_secs(60)), Some(DEADLINE)] {
 		let _lines = OneReadPerLine::new();
 		let (tx, rx) = flume::bounded::<String>(0);
-		let consumer = slow_consumer(rx);
-		let mut cancel = CancelToken::with_timeout(timeout);
+		let (commands, mut cancel, written) = from_written(timeout);
 		let abort = cancel.emplace_abort_token();
 		let shell = Shell::new(None);
-		let started = time::Instant::now();
 		let run = shell.run(
-			ShellRunOptions { command: TEN_LINES.into(), ..Default::default() },
+			ShellRunOptions {
+				command: format!("{TEN_LINES}; written"),
+				commands: Some(commands),
+				..Default::default()
+			},
 			Some(tx),
 			cancel,
 		);
-		let aborting = async {
-			time::sleep(Duration::from_secs(2)).await;
-			abort.abort(AbortReason::Signal);
-		};
-		let (result, ()) = tokio::join!(time::timeout(Duration::from_secs(60), run), aborting);
-		let result = result
-			.expect("explicit abort bounds progress")
+		let aborting = tokio::spawn({
+			let written = written.clone();
+			async move {
+				written.cancelled().await;
+				let started = time::Instant::now();
+				let consumer = slow_consumer(rx);
+				time::sleep(Duration::from_secs(2)).await;
+				abort.abort(AbortReason::Signal);
+				(started, consumer)
+			}
+		});
+		let result = within(Duration::from_secs(60), &written, run)
+			.await
 			.expect("run");
-		let ran = started.elapsed();
+		let ended = time::Instant::now();
 		assert_eq!((result.exit_code, result.cancelled, result.timed_out), (None, true, false));
 		assert!(result.output_incomplete);
 		assert!(!result.output_dropped, "explicit cancellation is not a deadline stall");
+		let (started, consumer) = aborting.await.expect("abort");
+		let ran = ended - started;
 		assert!(
 			ran <= Duration::from_secs(2) + CANCEL_RUN_GRACE + Duration::from_millis(250),
 			"progress extended abort shutdown to {ran:?}"
@@ -308,21 +381,28 @@ async fn an_explicit_abort_bounds_a_progressing_drain() {
 async fn an_explicit_abort_bounds_the_drain_and_keeps_its_session() {
 	for timeout in [None, Some(Duration::from_secs(60)), Some(DEADLINE)] {
 		let shell = Shell::new(None);
-		let mut cancel = CancelToken::with_timeout(timeout);
+		let (commands, mut cancel, written) = from_written(timeout);
 		let abort = cancel.emplace_abort_token();
 		let (tx, _unread) = flume::bounded::<String>(0);
 		let run = shell.run(
-			ShellRunOptions { command: "saved=kept; echo parked".into(), ..Default::default() },
+			ShellRunOptions {
+				command: "saved=kept; echo parked; written".into(),
+				commands: Some(commands),
+				..Default::default()
+			},
 			Some(tx),
 			cancel,
 		);
-		let aborting = async {
-			time::sleep(Duration::from_secs(2)).await;
-			abort.abort(AbortReason::Signal);
-		};
-		let (result, ()) = tokio::join!(time::timeout(Duration::from_secs(10), run), aborting);
-		let result = result
-			.expect("explicit abort bounds the drain")
+		tokio::spawn({
+			let written = written.clone();
+			async move {
+				written.cancelled().await;
+				time::sleep(Duration::from_secs(2)).await;
+				abort.abort(AbortReason::Signal);
+			}
+		});
+		let result = within(Duration::from_secs(10), &written, run)
+			.await
 			.expect("run");
 		assert!(result.cancelled);
 		assert!(!result.timed_out);
@@ -367,13 +447,28 @@ async fn a_chain_segment_after_the_deadline_does_not_start() {
 	let root = unique_temp_dir("run-deadline-chain");
 	let minimizer = printf_minimizer(&root.join("minimizer.toml"), None);
 	let shell = Shell::new(Some(ShellOptions { minimizer: Some(minimizer), ..Default::default() }));
+	// The first segment, a function since a segment is one simple command.
+	let first = "first() { printf 'one\\n'; written; }";
+	shell
+		.run(
+			ShellRunOptions { command: first.into(), ..Default::default() },
+			None,
+			CancelToken::default(),
+		)
+		.await
+		.expect("define the first segment");
 	let marker = root.join("second-segment-ran");
-	let command = format!("printf 'one\\n'; : > '{}'", marker.display());
+	let command = format!("first; printf two > '{}'", marker.display());
+	let (commands, cancel, _) = from_written(Some(DEADLINE));
 	// Nobody takes the first segment's output: its drain is still waiting
 	// when the deadline passes.
 	let (tx, _rx) = flume::bounded::<String>(0);
 	let result = shell
-		.run(ShellRunOptions { command, ..Default::default() }, Some(tx), deadline())
+		.run(
+			ShellRunOptions { command, commands: Some(commands), ..Default::default() },
+			Some(tx),
+			cancel,
+		)
 		.await
 		.expect("run");
 	let ran = marker.exists();
@@ -388,10 +483,12 @@ async fn a_chain_segment_after_the_deadline_does_not_start() {
 ///
 /// The clock is paused, as above: the shell runs on the test's runtime, so
 /// no time passes until it waits, and the first wait after the command's
-/// work is the close. The deadline then comes first however slow the
-/// machine is, and the file has been written by then. Unix only: on Windows
-/// the reader's blocking read of the still-open pipe is in flight during
-/// the close, and the paused clock does not move while it does.
+/// work is the close. The command writes nothing to the run's own output,
+/// since a wait for that writer thread would come first. The deadline then
+/// comes first however slow the machine is, and the file has been written by
+/// then. Unix only: on Windows the reader's blocking read of the still-open
+/// pipe is in flight during the close, and the paused clock does not move
+/// while it does.
 #[cfg(unix)]
 mod slow_close {
 	use std::{io::SeekFrom, path::Path};
@@ -403,7 +500,7 @@ mod slow_close {
 
 	const CLOSE_DEADLINE: Duration = Duration::from_secs(1);
 	const SLOW_CLOSE: Duration = Duration::from_secs(10);
-	const COMMAND: &str = "echo x > slow://f; echo done";
+	const COMMAND: &str = "echo x > slow://f";
 
 	/// `slow://`: a directory whose files take what is written to them and
 	/// close after `SLOW_CLOSE`.
