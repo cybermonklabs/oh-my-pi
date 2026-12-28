@@ -23,6 +23,7 @@ import { RedisClient, SQL } from "bun";
 import { RedisSessionStorage } from "../../src/session/redis-session-storage";
 import type { SessionStorage } from "../../src/session/session-storage";
 import { SqlSessionStorage } from "../../src/session/sql-session-storage";
+import { cleanupRedisPrefix } from "../helpers/redis-session-fixture";
 import { cliDatabase, transcript } from "./sql-session-lease-fixture";
 
 const cliEntry = path.resolve(import.meta.dir, "../../src/cli.ts");
@@ -141,6 +142,8 @@ async function setUp(kind: StoreKind, url: string): Promise<Fixture> {
 	}
 	if (kind === "redis") {
 		const prefix = `omp-second-writer:${crypto.randomUUID()}:`;
+		// Runs after the processes this case starts have exited: `toEnd` runs in reverse.
+		toEnd.push(() => cleanupRedisPrefix(new RedisClient(url), prefix));
 		const open = async (): Promise<{ store: SessionStorage; client: RedisClient }> => {
 			const client = new RedisClient(url);
 			return { store: await RedisSessionStorage.create({ client, prefix }), client };

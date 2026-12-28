@@ -29,6 +29,7 @@ import {
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { getAgentDir, getConfigRootDir, getSessionsDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { RedisClient, SQL } from "bun";
+import { cleanupRedisPrefix } from "../helpers/redis-session-fixture";
 import { transcript } from "./sql-session-lease-fixture";
 
 // An agent session's start reads settings, models and extensions: on a loaded machine that takes longer than 5 s.
@@ -50,7 +51,10 @@ function refusal(id: string): string {
 	);
 }
 
-/** A Redis store under a prefix of its own (or `prefix`): shared, and it takes no ownership lease. */
+/**
+ * A Redis store under a prefix of its own (or `prefix`): shared, and it takes no ownership lease. Its cleanup deletes
+ * every key under the prefix, so the last of a prefix's stores to close leaves none.
+ */
 async function sharedStore(prefix = `omp-leaseless-resume:${crypto.randomUUID()}:`): Promise<RedisSessionStorage> {
 	const client = new RedisClient(REDIS_URL);
 	const storage = await RedisSessionStorage.create({ client, prefix });
@@ -58,7 +62,7 @@ async function sharedStore(prefix = `omp-leaseless-resume:${crypto.randomUUID()}
 	// outlives the case would otherwise fail on a closed client and be read as this case's failure.
 	cleanups.push(async () => {
 		await storage.drain().catch(() => undefined);
-		client.close();
+		await cleanupRedisPrefix(client, prefix);
 	});
 	return storage;
 }

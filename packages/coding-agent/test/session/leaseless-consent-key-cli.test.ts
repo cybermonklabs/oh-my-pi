@@ -14,6 +14,7 @@ import * as path from "node:path";
 import { readJsonl, TempDir } from "@oh-my-pi/pi-utils";
 import { RedisClient } from "bun";
 import { RedisSessionStorage } from "../../src/session/redis-session-storage";
+import { cleanupRedisPrefix } from "../helpers/redis-session-fixture";
 import { transcript } from "./sql-session-lease-fixture";
 
 const REDIS_URL = process.env.OMP_TEST_REDIS_URL;
@@ -85,6 +86,8 @@ async function setUp(url: string): Promise<Fixture> {
 	await makeHome(home);
 	fs.mkdirSync(sessionDir, { recursive: true });
 	const prefix = `omp-consent-key-cli:${crypto.randomUUID()}:`;
+	// Runs after the RPC process this case starts has exited: `toEnd` runs in reverse.
+	toEnd.push(() => cleanupRedisPrefix(new RedisClient(url), prefix));
 	const open = async (): Promise<{ store: RedisSessionStorage; client: RedisClient }> => {
 		const client = new RedisClient(url);
 		return { store: await RedisSessionStorage.create({ client, prefix }), client };
