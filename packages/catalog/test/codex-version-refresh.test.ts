@@ -23,7 +23,7 @@ async function inOwnProcess(record: { version: string; ageMs: number } | undefin
 			return Response.json({ version: "999.2.0" });
 		};
 		const { resolveModelCacheProviderId } = await import(${JSON.stringify(path.join(CATALOG, "src/provider-models/cache-provider-id.ts"))});
-		const { getCodexClientVersion } = await import(${JSON.stringify(path.join(CATALOG, "src/wire/codex-version.ts"))});
+		const { __awaitCodexClientVersionRefreshForTests, getCodexClientVersion } = await import(${JSON.stringify(path.join(CATALOG, "src/wire/codex-version.ts"))});
 		const cacheName = () => resolveModelCacheProviderId("openai-codex");
 		const wireVersion = () => getCodexClientVersion();
 		const value = await (async () => { ${body} })();
@@ -47,8 +47,8 @@ async function inOwnProcess(record: { version: string; ageMs: number } | undefin
 }
 
 const NPM = "https://registry.npmjs.org/@openai/codex/latest";
-/** Lets the background refresh write its record. */
-const SETTLE = "await Bun.sleep(200);";
+/** Waits until the background refresh, if one started, has written its record. */
+const SETTLE = "await __awaitCodexClientVersionRefreshForTests();";
 
 describe("the Codex client version's refresh", () => {
 	// If this regresses, every omp process asks npm for a Codex version, also one that uses no Codex.
