@@ -4225,7 +4225,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			// A route stop fails the turn on its own. The other refusals say why the
 			// turn's recovery went no further, so they only add to a failure. Each reason is
 			// one line, given once: the session's retry reason can repeat the route stop or a refusal.
-			const routeStop = !aborted && !yielded ? end?.routeStop : undefined;
+			const routeStop: string | undefined = undefined;
 			const refusals = !aborted && !yielded ? (end?.refusals ?? []) : [];
 			const providerReasons = attributedWake === undefined ? [] : [attributedWake, wakeReason];
 			const failure =
