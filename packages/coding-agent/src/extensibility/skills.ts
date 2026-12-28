@@ -37,6 +37,7 @@ import userInvocationTemplate from "../prompts/skills/user-invocation.md" with {
 import { SKILLSHARE_PROVIDER_ID } from "../discovery/skillshare";
 import type { SkillPromptDetails } from "../session/messages";
 import { expandTilde } from "../tools/path-utils";
+import { PublishedSnapshot, type SnapshotPublication } from "../utils/published-snapshot";
 
 export { allowsSkillTokens, SKILL_TOKEN_RE };
 
@@ -222,24 +223,32 @@ function resolveCollision(
 	};
 }
 
-let activeSkills: readonly Skill[] = [];
+const activeSkills = new PublishedSnapshot<readonly Skill[]>([]);
 
 /**
  * Process-global snapshot of skills the active session loaded.
  * Read by internal URL protocol handlers (skill://).
  */
 export function getActiveSkills(): readonly Skill[] {
-	return activeSkills;
+	return activeSkills.value;
 }
 
-/** Replace the active skill snapshot. Called once per top-level session. */
+/** Replace the active skill snapshot with a live session's skills. */
 export function setActiveSkills(value: readonly Skill[]): void {
-	activeSkills = value;
+	activeSkills.set(value);
+}
+
+/**
+ * Publish a top-level startup's skills before it knows it goes live. The startup commits the publication once
+ * it does, and withdraws it when it fails.
+ */
+export function publishActiveSkills(value: readonly Skill[]): SnapshotPublication<readonly Skill[]> {
+	return activeSkills.publish(value);
 }
 
 /** Reset the active skill snapshot. Test-only. */
 export function resetActiveSkillsForTests(): void {
-	activeSkills = [];
+	activeSkills.set([]);
 }
 
 /** The skill list of every subagent spawned from a session with no skills: one frozen list no holder can change. */

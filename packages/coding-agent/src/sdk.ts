@@ -59,9 +59,9 @@ import { autoresearchControlReducer } from "./autoresearch/state";
 import { loadCapability, reset as resetCapabilities } from "./capability";
 import {
 	MAIN_AGENT_RULE_NAME,
+	publishActiveRules,
 	type Rule,
 	ruleCapability,
-	setActiveRules,
 	SUB_AGENT_RULE_NAME,
 } from "./capability/rule";
 import { bucketRules } from "./capability/rule-buckets";
@@ -156,12 +156,11 @@ import {
 } from "./extensibility/skill-descriptions";
 import { resolvePath } from "./extensibility/utils";
 import {
-	getActiveSkills,
 	type LoadSkillsOptions,
 	loadSkills as loadSkillsInternal,
+	publishActiveSkills,
 	type Skill,
 	type SkillWarning,
-	setActiveSkills,
 } from "./extensibility/skills";
 import { type FileSlashCommand, loadSlashCommands as loadSlashCommandsInternal } from "./extensibility/slash-commands";
 import type { HindsightSessionStateApi } from "./hindsight/state";
@@ -381,6 +380,7 @@ import { EventBus } from "./utils/event-bus";
 import { normalizeProviderContextImagesForModel } from "./utils/image-loading";
 import { formatLocalCalendarDate } from "@oh-my-pi/pi-tui/chrome/local-date";
 import { normalizePromptPath } from "./utils/prompt-path";
+import type { SnapshotPublication } from "./utils/published-snapshot";
 import { buildNamedToolChoice } from "./utils/tool-choice";
 import { VibeSessionRegistry } from "./vibe/runtime";
 import { registerLocalInferenceApi } from "./tiny/local-inference-api";
@@ -3183,20 +3183,24 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// which collapses to the parent's dir for subagents (they adopt the
 		// parent's ArtifactManager) so one lookup hits everything.
 		const getArtifactsDir = () => sessionManager.getArtifactsDir();
+		// Caller extension factories load before this point, so a startup that outlived its caller can publish
+		// here after the next top-level session published its own snapshots, then fail because it cannot take its
+		// agent id from that session. Each publication is withdrawn when its startup fails and committed when it
+		// goes live: a withdrawn one hands the snapshot back to the newest value before it that no failed startup
+		// published, and only while it is still current.
+		let skillsPublication: SnapshotPublication<readonly Skill[]> | undefined;
+		let rulesPublication: SnapshotPublication<readonly Rule[]> | undefined;
 		if (!options.parentTaskPrefix) {
-			// Caller extension factories load before this point, so a startup that outlived its caller can get
-			// here after the next top-level session published its skills. One that then fails (it cannot take
-			// its agent id from that session) hands skill:// back to the snapshot it replaced.
-			const replacedSkills = getActiveSkills();
-			setActiveSkills(skills);
-			startupCleanup.defer(() => {
-				if (getActiveSkills() === skills) setActiveSkills(replacedSkills);
-			});
+			const skillsPublished = publishActiveSkills(skills);
+			skillsPublication = skillsPublished;
+			startupCleanup.defer(() => skillsPublished.withdraw());
 			// Include TTSR rules so `rule://<name>` can resolve them too. They are
 			// registered with the manager and bucketed out before rulebook/always,
 			// so without this a TTSR-only rule (e.g. a triggered builtin) is not
 			// addressable and `rule://` reports "Available: none".
-			setActiveRules([...rulebookRules, ...alwaysApplyRules, ...ttsrManager.getRules()]);
+			const rulesPublished = publishActiveRules([...rulebookRules, ...alwaysApplyRules, ...ttsrManager.getRules()]);
+			rulesPublication = rulesPublished;
+			startupCleanup.defer(() => rulesPublished.withdraw());
 			if (asyncJobManager && !AsyncJobManager.instance()) AsyncJobManager.setInstance(asyncJobManager);
 		}
 		const localProtocolOptions = options.localProtocolOptions ?? {
@@ -4710,9 +4714,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// the read tool rejects and hand children the stale set.
 				toolSession.rules = ruleItems;
 				toolSession.activeRules = nextActiveRules;
-				if (!options.parentTaskPrefix) {
-					setActiveRules(nextActiveRules);
-				}
+				rulesPublication?.update(nextActiveRules);
 			}
 			const memoryBackend = restrictToolNames ? undefined : await resolveMemoryBackend(settings);
 			const backendInstructions = memoryBackend
@@ -6719,6 +6721,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		}
 		startDeferredMCPDiscovery?.(session);
 
+		skillsPublication?.commit();
+		rulesPublication?.commit();
 		startupCleanup.move();
 		return {
 			session,
