@@ -13,6 +13,7 @@ import {
 	isPersistentShellCdCommand,
 	OUTPUT_DROPPED_NOTICE,
 	releaseShellSessions,
+	SETTLED_TRACE_HISTORY_BYTES,
 } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import * as direnvModule from "@oh-my-pi/pi-coding-agent/exec/direnv";
 import { evaluateLoopCondition } from "@oh-my-pi/pi-coding-agent/modes/loop-condition";
@@ -27,7 +28,7 @@ import { encodeTerminalImage } from "@oh-my-pi/pi-coding-agent/utils/terminal-gr
 import type { Shell, ShellRunResult } from "@oh-my-pi/pi-natives";
 import * as piNatives from "@oh-my-pi/pi-natives";
 import { $which, removeSyncWithRetries, withTimeout } from "@oh-my-pi/pi-utils";
-import { isShellTrace } from "@oh-my-pi/pi-wire";
+import { isShellTrace, type ShellTrace } from "@oh-my-pi/pi-wire";
 import { BELOW_TOOL_SCORE, BELOW_TOOL_SCORE_TIMEOUT_MS, belowToolScore } from "../../utils/test/helpers/tool-process";
 
 import { cfgBashDirenvLoadTimeoutMs, cfgShellPath } from "@oh-my-pi/pi-coding-agent/exec/settings";
@@ -121,7 +122,7 @@ describe("executeBash", () => {
 		}
 	});
 
-	it("publishes the same live native owner before each trace callback", async () => {
+	it("publishes the same live native owner before each trace callback and settles to a trace no run holds", async () => {
 		const snapshots: piNatives.RunTrace[] = [];
 		const result = await executeBash("printf 'attached-native\\n'", {
 			cwd: tempDir,
@@ -137,7 +138,46 @@ describe("executeBash", () => {
 		expect(new Set(snapshots).size).toBe(1);
 		expect(result.trace).toBeDefined();
 		if (!result.trace) throw new Error("Expected final native trace");
-		expect(shellVisualization(result.trace)).toBe(snapshots[0]);
+		// The settled trace outlives the run in its tool result: it restores its own owner, not the run's journal.
+		const settled = shellVisualization(result.trace);
+		expect(settled).toBeInstanceOf(piNatives.ShellVisualization);
+		if (!settled) throw new Error("Expected the settled trace to restore");
+		const replay = { ...defaultShellVizPreferences(), cursor: result.trace.history?.length ?? 0 };
+		expect(readShellPresentation(settled, replay, result.trace).output).toBe("attached-native\n");
+	});
+
+	it("settles a long run to its newest history within the settled budget, and it replays", async () => {
+		let live: ShellTrace | undefined;
+		const filler = "x".repeat(64);
+		const result = await executeBash(
+			`i=0; while [ $i -lt 2000 ]; do printf 'line-%04d-%s\\n' "$i" '${filler}'; i=$((i+1)); done`,
+			{
+				cwd: tempDir,
+				timeout: 30_000,
+				onTrace: trace => {
+					live = trace;
+				},
+			},
+		);
+		expect(result.exitCode).toBe(0);
+		const settled = result.trace;
+		if (!settled?.history || !live?.history) throw new Error("Expected live and settled native traces");
+		expect(settled.historyTruncated).toBe(true);
+		expect(live.history.length).toBeGreaterThan(settled.history.length);
+		expect(settled.history).toEqual(live.history.slice(-settled.history.length));
+		const kept = settled.history.reduce((bytes, entry) => bytes + JSON.stringify(entry).length, 0);
+		expect(kept).toBeLessThanOrEqual(SETTLED_TRACE_HISTORY_BYTES);
+		const next = JSON.stringify(live.history[live.history.length - settled.history.length - 1]).length;
+		expect(kept + next).toBeGreaterThan(SETTLED_TRACE_HISTORY_BYTES);
+		// A persisted copy restores and replays the newest output; the evicted start is gone.
+		const restored: unknown = JSON.parse(JSON.stringify(settled));
+		if (!isShellTrace(restored)) throw new Error("Expected the bounded trace to validate");
+		const source = shellVisualization(restored);
+		if (!source) throw new Error("Expected the bounded trace to restore");
+		const replay = { ...defaultShellVizPreferences(), cursor: restored.history?.length ?? 0 };
+		const output = readShellPresentation(source, replay, restored).output;
+		expect(output).toContain(`line-1999-${filler}\n`);
+		expect(output).not.toContain("line-0000-");
 	});
 
 	/** How long a PTY user shell of these tests may run before its spawner kills it. */

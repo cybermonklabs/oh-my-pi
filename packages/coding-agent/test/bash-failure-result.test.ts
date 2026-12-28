@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { SETTLED_TRACE_HISTORY_BYTES } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
@@ -35,12 +36,14 @@ function makeSession(): ToolSession {
 }
 
 describe("BashTool execution results", () => {
-	it("persists the entire bounded trace when its JSON exceeds 200 KB", async () => {
+	it("persists a large trace's newest history within the settled budget, marked truncated", async () => {
 		const tool = new BashTool(makeSession());
 		const result = await tool.execute("call-large-trace", { command: "printf '%0210000d' 0" }, undefined, () => {});
 		const trace = result.details?.trace;
 		expect(trace).toBeDefined();
-		expect(JSON.stringify(trace).length).toBeGreaterThan(200_000);
+		expect(trace?.historyTruncated).toBe(true);
+		const kept = (trace?.history ?? []).reduce((bytes, entry) => bytes + JSON.stringify(entry).length, 0);
+		expect(kept).toBeLessThanOrEqual(SETTLED_TRACE_HISTORY_BYTES);
 		expect(trace?.history?.some(event => event.kind === "Output")).toBe(true);
 	});
 
