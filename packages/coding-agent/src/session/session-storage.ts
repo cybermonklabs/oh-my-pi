@@ -261,22 +261,14 @@ export class SessionLeaseLostError extends Error {
  */
 export class SessionWriteOutcomeUnknownError extends Error {
 	readonly path: string;
-	/**
-	 * Whether the write carried an atomic entry batch (`SessionManager.appendEntriesAtomically`). The manager rolls such
-	 * a batch back: its entries leave memory, and the next write removes them from the store if this write landed after
-	 * all. The store does not know what a write carries, so its error says `false`; the manager reports a batch's
-	 * failure as a copy that says `true`.
-	 */
-	readonly atomicBatch: boolean;
 
-	constructor(path: string, cause: unknown, options: { atomicBatch?: boolean } = {}) {
+	constructor(path: string, cause: unknown) {
 		super(
 			`The outcome of a write to the session store is unknown: the write to ${path} lost its connection, and the store did not see its transaction end within the wait for it.`,
 			{ cause },
 		);
 		this.name = "SessionWriteOutcomeUnknownError";
 		this.path = path;
-		this.atomicBatch = options.atomicBatch ?? false;
 	}
 }
 

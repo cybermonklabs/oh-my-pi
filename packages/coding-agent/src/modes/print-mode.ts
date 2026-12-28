@@ -436,9 +436,9 @@ async function runPrintModeCore(
 
 	// Discriminates a store failure from any other dispose rejection below.
 	let persistenceFailure: Error | undefined;
-	session.sessionManager.onPersistenceError(error => {
+	session.sessionManager.onPersistenceError((error, batch) => {
 		persistenceFailure = error;
-		writeStderrLine(formatPersistenceFailure(error));
+		writeStderrLine(formatPersistenceFailure(error, batch));
 	});
 	session.sessionManager.onPersistenceNotice(notice => {
 		writeStderrLine(`Warning: ${formatPersistenceNotice(notice)}`);

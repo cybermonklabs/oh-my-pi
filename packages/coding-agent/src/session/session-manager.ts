@@ -1897,6 +1897,8 @@ interface TranscriptLoadOptions {
 interface DiskQueueOptions {
 	ignoreEpoch?: boolean;
 	epoch?: number;
+	/** The atomic entry batch the work writes: a failure of the work is that batch's (see {@link AtomicEntryBatch}). */
+	batch?: AtomicEntryBatch;
 }
 
 /**
@@ -1935,18 +1937,35 @@ interface SessionFileRelocation {
 	copying?: boolean;
 }
 
-interface AtomicEntryBatch {
+/**
+ * An atomic entry batch ({@link SessionManager.appendEntriesAtomically}) as an observer of
+ * {@link SessionManager.onPersistenceError} gets it beside a failure of the batch's write, or of the repair after it.
+ * It is the batch's own record: the manager does not mark the failure, which stays the object the store threw.
+ */
+export interface AtomicEntryBatchState {
+	/**
+	 * The batch's write failed, so the manager rolls the batch back: its entries leave memory and no write retries
+	 * them. If its write landed, the repair after it or the next write replaces the batch's records in the store. Set
+	 * before observers hear that failure.
+	 */
+	readonly rolledBack: boolean;
+	/**
+	 * A write that carried the batch failed with an outcome the store could not settle
+	 * ({@link SessionWriteOutcomeUnknownError}): the batch may still land, so its failure is indeterminate, and no
+	 * repair runs.
+	 */
+	readonly outcomeUnknown: boolean;
+}
+
+interface AtomicEntryBatch extends AtomicEntryBatchState {
 	collecting: boolean;
 	entryIds: Set<string>;
 	deferredNotifications: SessionEntry[];
 	preBatchLeafId: string | null;
 	externalLeafChanged: boolean;
 	externalLeafId: string | null;
-	/**
-	 * Set when a write that carried the batch failed with an outcome the store could not settle
-	 * ({@link SessionWriteOutcomeUnknownError}): the batch may still land, so its failure is indeterminate.
-	 */
-	outcomeUnknown?: boolean;
+	rolledBack: boolean;
+	outcomeUnknown: boolean;
 }
 
 /**
@@ -3163,6 +3182,11 @@ export class SessionManager {
 	/** Serializes async disk work (flush/close/atomic rewrite). Appends are synchronous and bypass it. */
 	#diskTail: Promise<void> = Promise.resolve();
 	#diskFailure: Error | undefined;
+	/**
+	 * The atomic entry batch {@link #diskFailure} rolled back, when that failure is the batch's write's or the repair's
+	 * after it: observers get it with that failure, also when one subscribes later. Set and cleared with the failure.
+	 */
+	#diskFailureBatch: AtomicEntryBatch | undefined;
 	#diskFailureLogged = false;
 	/** Set by {@link leaveFailureReportsToOwner}: the owner reports this writer's failures, which it does not log. */
 	#ownerReportsFailures = false;
@@ -3248,7 +3272,7 @@ export class SessionManager {
 	 */
 	#breadcrumbFresh = false;
 	#sessionNameChangedCallbacks = new Set<() => void>();
-	#persistenceErrorCallbacks = new Set<(error: Error) => void>();
+	#persistenceErrorCallbacks = new Set<(error: Error, batch?: AtomicEntryBatchState) => void>();
 	#persistenceNoticeCallbacks = new Set<(notice: SessionPersistenceNotice) => void>();
 	/**
 	 * Observers of the journal this manager writes moving to another path or
@@ -3498,6 +3522,7 @@ export class SessionManager {
 
 	#clearDiskError(): void {
 		this.#diskFailure = undefined;
+		this.#diskFailureBatch = undefined;
 		this.#diskFailureLogged = false;
 		if (!this.#heldBasis) this.#leaveStoreQueue();
 	}
@@ -3516,8 +3541,10 @@ export class SessionManager {
 		}
 	}
 
-	#notifyPersistenceErrorObservers(error: Error): void {
-		for (const observer of this.#persistenceErrorCallbacks) this.#invokePersistenceObserver(observer, error);
+	#notifyPersistenceErrorObservers(error: Error, batch: AtomicEntryBatch | undefined): void {
+		for (const observer of this.#persistenceErrorCallbacks) {
+			this.#invokePersistenceObserver(() => observer(error, batch), undefined);
+		}
 	}
 
 	/**
@@ -3525,9 +3552,10 @@ export class SessionManager {
 	 * so a failure that has since cleared never stands in for the one storage
 	 * is giving now. An indeterminate failure stays latched until
 	 * {@link recoverPersistenceFromCurrentState} settles it. Observers hear
-	 * once per failure episode, so the agent is warned once.
+	 * once per failure episode, so the agent is warned once. `batch` is the
+	 * atomic entry batch whose write this failure is (see {@link DiskQueueOptions.batch}).
 	 */
-	#noteDiskFailure(errorLike: unknown): Error {
+	#noteDiskFailure(errorLike: unknown, batch?: AtomicEntryBatch): Error {
 		// Lease loss moves or stops a live session (see #onSessionClaimLost). A sealed main session instead
 		// reports a refused final write from close(). A stopped session reports its stop and a subagent
 		// follows its parent's lease.
@@ -3554,7 +3582,10 @@ export class SessionManager {
 			this.#unsettledCreate = this.#journalKey(this.#sessionFile);
 		}
 		const error = toError(errorLike);
-		if (!(this.#diskFailure instanceof SessionPersistenceIndeterminateError)) this.#diskFailure = error;
+		if (!(this.#diskFailure instanceof SessionPersistenceIndeterminateError)) {
+			this.#diskFailure = error;
+			this.#diskFailureBatch = batch;
+		}
 		// Only an outage waits for the store to accept writes again. A
 		// permission refusal, a conflict or any other failure of a live session
 		// does not end when another session's write lands: it leaves the queue,
@@ -3575,7 +3606,7 @@ export class SessionManager {
 					stack: error.stack,
 				});
 			}
-			this.#notifyPersistenceErrorObservers(error);
+			this.#notifyPersistenceErrorObservers(error, batch);
 		}
 
 		return this.#diskFailure;
@@ -4918,8 +4949,12 @@ export class SessionManager {
 	 * refused size is refused again, every time.
 	 * While the recovery runs no other write states a size (see
 	 * {@link #rewriteAtomically} and {@link #appendToCurrentSessionFile}).
+	 * `batch` is the atomic entry batch whose own write handed this conflict
+	 * over: the recovery's publish is then that batch's write, and the
+	 * recovery's failure is that batch's, rolled back and reported with its
+	 * record. A recovery already in flight keeps the batch it started with.
 	 */
-	#recoverQueuedConflict(error: unknown, sessionFile: string): boolean {
+	#recoverQueuedConflict(error: unknown, sessionFile: string, batch?: AtomicEntryBatch): boolean {
 		if (!this.#recoversQueuedConflicts() || !(error instanceof SessionWriteConflictError)) return false;
 		if (sessionFile !== this.#sessionFile || !this.#conflictedSessionFile(error, true)) return false;
 		this.#takenOverConflicts.add(error);
@@ -4953,7 +4988,9 @@ export class SessionManager {
 				if (!retryPath) {
 					this.#uncountQueuedRecovery(sessionFile);
 					this.#takenOverConflicts.delete(error);
-					this.#noteDiskFailure(error);
+					// Set before observers hear the failure (see AtomicEntryBatchState.rolledBack).
+					if (batch) batch.rolledBack = true;
+					this.#noteDiskFailure(error, batch);
 					return;
 				}
 				this.#fileIsCurrent = false;
@@ -4963,10 +5000,11 @@ export class SessionManager {
 					return;
 				}
 				// Awaited, so a flush that waits for this recovery sees the transcript durable.
-				await this.#rewriteAtomically(true);
+				await this.#rewriteAtomically(true, batch);
 			})
 			.catch((err: unknown) => {
-				this.#noteDiskFailure(err);
+				if (batch) batch.rolledBack = true;
+				this.#noteDiskFailure(err, batch);
 			})
 			.finally(() => {
 				if (this.#queuedConflictRecovery === recovery) this.#queuedConflictRecovery = undefined;
@@ -5279,7 +5317,7 @@ export class SessionManager {
 			}
 			// The same error the store's drain reports again, for a conflict a recovery took over.
 			if (err instanceof Error && this.#takenOverConflicts.has(err)) return undefined;
-			throw this.#noteDiskFailure(err);
+			throw this.#noteDiskFailure(err, options.batch);
 		});
 		// The tail only orders the queue: it neither fails nor holds the work's result.
 		this.#diskTail = reported.then(
@@ -5348,13 +5386,19 @@ export class SessionManager {
 		}
 	}
 
+	/**
+	 * Latch an indeterminate failure over `operationError`. `batch` is the atomic entry batch whose failure this is:
+	 * its write's, or the repair's after it (see {@link #authoritativelyRewriteCurrentStateLocked}). Every caller names
+	 * it: an open batch is not read here, as a failure of another write while a batch is open is not the batch's.
+	 */
 	#latchIndeterminate(
 		operationError: Error,
 		recoveryErrors: readonly Error[],
-		options: { repairAttempted?: boolean } = {},
+		{ repairAttempted, batch }: { repairAttempted?: boolean; batch?: AtomicEntryBatch } = {},
 	): SessionPersistenceIndeterminateError {
-		const error = new SessionPersistenceIndeterminateError(operationError, recoveryErrors, options);
+		const error = new SessionPersistenceIndeterminateError(operationError, recoveryErrors, { repairAttempted });
 		this.#diskFailure = error;
+		this.#diskFailureBatch = batch;
 		// The frontier stays: a repair body that landed unverified starts with
 		// the same entries, and any other change to the file's size makes the
 		// next append republish instead.
@@ -5367,7 +5411,7 @@ export class SessionManager {
 					error: error.message,
 				});
 			}
-			this.#notifyPersistenceErrorObservers(error);
+			this.#notifyPersistenceErrorObservers(error, batch);
 		}
 		return error;
 	}
@@ -5383,7 +5427,11 @@ export class SessionManager {
 		}
 	}
 
-	async #authoritativelyRewriteCurrentStateLocked(operationError: Error): Promise<void> {
+	/**
+	 * Publish the in-memory journal whole over a failed write. `batch` is the atomic entry batch that write rolled back,
+	 * when this is the repair after it: a failure of the repair is that batch's too, reported with its record.
+	 */
+	async #authoritativelyRewriteCurrentStateLocked(operationError: Error, batch?: AtomicEntryBatch): Promise<void> {
 		if (this.#released) {
 			// Terminal seal: repair would reset the disk tail (escaping the
 			// close() serialization) and atomically publish #serializeBody() — after
@@ -5408,7 +5456,10 @@ export class SessionManager {
 		this.#fileIsCurrent = false;
 		this.#rewriteRequired = true;
 		this.#atomicRewriteFenceEpoch = epoch;
-		if (!this.#diskFailure) this.#diskFailure = operationError;
+		if (!this.#diskFailure) {
+			this.#diskFailure = operationError;
+			this.#diskFailureBatch = batch;
+		}
 		const repair = Promise.withResolvers<void>();
 		this.#authoritativeRepair = repair.promise;
 		try {
@@ -5428,31 +5479,41 @@ export class SessionManager {
 				drainError = toError(error);
 			}
 			if (writer?.isOpen()) {
-				throw this.#latchIndeterminate(operationError, [
-					closeError ?? new Error("Failed to close session writer before authoritative repair."),
-					...(drainError ? [drainError] : []),
-				]);
+				throw this.#latchIndeterminate(
+					operationError,
+					[
+						closeError ?? new Error("Failed to close session writer before authoritative repair."),
+						...(drainError ? [drainError] : []),
+					],
+					{ batch },
+				);
 			}
 
 			do {
 				this.#atomicRewriteDirty = false;
 				const sessionFile = this.#sessionFile;
 				if (!sessionFile) {
-					throw this.#latchIndeterminate(operationError, [
-						new Error("Session file disappeared during authoritative repair."),
-					]);
+					throw this.#latchIndeterminate(
+						operationError,
+						[new Error("Session file disappeared during authoritative repair.")],
+						{ batch },
+					);
 				}
 				await this.#publishAuthoritativeBody(
 					sessionFile,
 					operationError,
 					() => !this.#released && this.#diskEpoch === epoch,
+					0,
+					batch,
 				);
 				if (this.#diskEpoch !== epoch) {
 					// A dropSession() of this file fenced the repair off; a failed delete publishes it.
 					if (this.#deferRewriteForPendingDrop()) return;
-					throw this.#latchIndeterminate(operationError, [
-						new Error("Authoritative session repair was superseded before verification."),
-					]);
+					throw this.#latchIndeterminate(
+						operationError,
+						[new Error("Authoritative session repair was superseded before verification.")],
+						{ batch },
+					);
 				}
 			} while (this.#atomicRewriteDirty);
 
@@ -5462,7 +5523,7 @@ export class SessionManager {
 			this.#clearDiskError();
 		} catch (error) {
 			if (error instanceof SessionPersistenceIndeterminateError) throw error;
-			throw this.#latchIndeterminate(operationError, [toError(error)]);
+			throw this.#latchIndeterminate(operationError, [toError(error)], { batch });
 		} finally {
 			if (this.#atomicRewriteFenceEpoch === epoch) this.#atomicRewriteFenceEpoch = null;
 			if (this.#authoritativeRepair === repair.promise) this.#authoritativeRepair = undefined;
@@ -5480,13 +5541,15 @@ export class SessionManager {
 	 * preserving a newer terminal pointer when this manager is sealed.
 	 * The body is the whole file: the entries before the newest compaction's
 	 * cut of a session read from it on are read first, and nothing moves off
-	 * another writer's file before then.
+	 * another writer's file before then. `batch` is the atomic entry batch
+	 * whose repair this is (see {@link #authoritativelyRewriteCurrentStateLocked}).
 	 */
 	async #publishAuthoritativeBody(
 		sessionFile: string,
 		operationError: Error,
 		commitGuard?: () => boolean,
 		recoveries = 0,
+		batch?: AtomicEntryBatch,
 	): Promise<void> {
 		if (this.#history) await this.loadHistory();
 		// A subagent transcript whose parent's lease it cannot hold publishes under the parent's sibling.
@@ -5505,7 +5568,7 @@ export class SessionManager {
 		// A recovery could not read this journal: read it before stating a size again (see #takeInJournalSync).
 		if (this.#journalUnread(target)) {
 			const read = await this.#takeInJournal(target, false, this.#diskEpoch);
-			if (!read) throw this.#latchIndeterminate(operationError, [this.#unreadJournalFailure(target)]);
+			if (!read) throw this.#latchIndeterminate(operationError, [this.#unreadJournalFailure(target)], { batch });
 			target = read;
 		}
 		const writeToken = this.#beginWholeWrite();
@@ -5541,12 +5604,12 @@ export class SessionManager {
 							: this.#moveOffSessionFile("open-elsewhere");
 					if (!sibling) throw error;
 					this.#settleWholeWrite(writeToken, false);
-					return this.#publishAuthoritativeBody(sibling, operationError, commitGuard, recoveries + 1);
+					return this.#publishAuthoritativeBody(sibling, operationError, commitGuard, recoveries + 1, batch);
 				}
 				const retryPath = await this.#recoverFromWriteConflict(error, recoveries);
 				if (retryPath) {
 					this.#settleWholeWrite(writeToken, false);
-					return this.#publishAuthoritativeBody(retryPath, operationError, commitGuard, recoveries + 1);
+					return this.#publishAuthoritativeBody(retryPath, operationError, commitGuard, recoveries + 1, batch);
 				}
 				const recoveryErrors = [toError(error)];
 				try {
@@ -5556,17 +5619,17 @@ export class SessionManager {
 				}
 				// Not read back: the read could see the state from before a COMMIT of the repair that still lands.
 				if (error instanceof SessionWriteOutcomeUnknownError) {
-					throw this.#latchIndeterminate(operationError, recoveryErrors);
+					throw this.#latchIndeterminate(operationError, recoveryErrors, { batch });
 				}
 				try {
 					if (!(await this.#bodyMatchesStorage(target, body))) {
 						recoveryErrors.push(new Error("Authoritative session repair did not match durable storage."));
-						throw this.#latchIndeterminate(operationError, recoveryErrors);
+						throw this.#latchIndeterminate(operationError, recoveryErrors, { batch });
 					}
 				} catch (readFailure) {
 					if (readFailure instanceof SessionPersistenceIndeterminateError) throw readFailure;
 					recoveryErrors.push(toError(readFailure));
-					throw this.#latchIndeterminate(operationError, recoveryErrors);
+					throw this.#latchIndeterminate(operationError, recoveryErrors, { batch });
 				}
 			}
 			if (refused) return;
@@ -5579,7 +5642,7 @@ export class SessionManager {
 				if ((await this.#reconcileFork()) || this.#forkTakenIn) {
 					this.#rewriteRequired = true;
 					this.#settleWholeWrite(writeToken, true);
-					return this.#publishAuthoritativeBody(target, operationError, commitGuard, recoveries);
+					return this.#publishAuthoritativeBody(target, operationError, commitGuard, recoveries, batch);
 				}
 			}
 			if (target === this.#sessionFile) {
@@ -6736,9 +6799,13 @@ export class SessionManager {
 	 * recovery in flight has read the stored size again, and on a store that
 	 * recovers queued conflicts hands its own refusal to that recovery and
 	 * settles with it, rejecting when it did not publish; elsewhere a rewrite
-	 * that meets a file changed on a deferring store rejects.
+	 * that meets a file changed on a deferring store rejects. `batch` is the
+	 * atomic entry batch whose write this is (its own publish, or the queued
+	 * recovery its publish handed over to): a failure rolls that batch back
+	 * and is reported with its record. Every other rewrite carries none, also
+	 * one that runs while a batch is open, whose failure is its own.
 	 */
-	async #rewriteAtomically(queuedRecovery = false): Promise<void> {
+	async #rewriteAtomically(queuedRecovery = false, batch?: AtomicEntryBatch): Promise<void> {
 		if (!this.#persist || !this.#sessionFile) return;
 		if (this.#released) return;
 		// The body is the whole file: the entries before the newest compaction's cut of a session read from it on are
@@ -6751,15 +6818,22 @@ export class SessionManager {
 		const outcome: FencedRewriteOutcome =
 			(await this.#scheduleDiskWork(
 				async () => {
-					const rewrite = await this.#runFencedAtomicRewrite(startEpoch, queuedRecovery);
-					if (rewrite === "published") {
-						this.#fileIsCurrent = true;
-						this.#materializeBreadcrumb();
-						this.#hasTitleSlot = true;
+					try {
+						const rewrite = await this.#runFencedAtomicRewrite(startEpoch, queuedRecovery, batch);
+						if (rewrite === "published") {
+							this.#fileIsCurrent = true;
+							this.#materializeBreadcrumb();
+							this.#hasTitleSlot = true;
+						}
+						return rewrite;
+					} catch (error) {
+						// Set before the disk queue reports the failure with the batch, so observers hear that the batch
+						// is not kept (see AtomicEntryBatchState.rolledBack).
+						if (batch) batch.rolledBack = true;
+						throw error;
 					}
-					return rewrite;
 				},
-				{ epoch: startEpoch },
+				{ epoch: startEpoch, batch },
 			)) ?? "skipped";
 		switch (outcome) {
 			case "published":
@@ -6813,9 +6887,14 @@ export class SessionManager {
 	 * readback. If seal overtook the reply, a confirmed current body also
 	 * clears its own fresh breadcrumb without replacing a newer pointer.
 	 * A refusal handed to queued-conflict recovery is `handedOver`, not
-	 * thrown: the caller settles with that recovery.
+	 * thrown: the caller settles with that recovery. `batch` is the atomic
+	 * entry batch whose write this is (see {@link #rewriteAtomically}).
 	 */
-	async #runFencedAtomicRewrite(epoch: number, queuedRecovery: boolean): Promise<FencedRewriteOutcome> {
+	async #runFencedAtomicRewrite(
+		epoch: number,
+		queuedRecovery: boolean,
+		batch: AtomicEntryBatch | undefined,
+	): Promise<FencedRewriteOutcome> {
 		if (this.#released) return "skipped";
 		if (this.#deferRewriteForPendingDrop()) return "skipped";
 		this.#atomicRewriteFenceEpoch = epoch;
@@ -6888,14 +6967,14 @@ export class SessionManager {
 						}
 						// A store that recovers queued conflicts reads the stored size again in its recovery,
 						// which publishes this transcript: a size the store refused published nothing to read back.
-						if (!queuedRecovery && this.#recoverQueuedConflict(error, sessionFile)) return "handedOver";
+						// A batch's own write hands the batch over with it: the recovery's publish is then its write.
+						if (!queuedRecovery && this.#recoverQueuedConflict(error, sessionFile, batch)) return "handedOver";
 						// A write whose outcome the store could not settle is not read back: the read could see the
-						// state from before a COMMIT that still lands. An open batch's failure is indeterminate then,
-						// and its observers hear that the write carried the batch, which the batch's failure rolls back.
+						// state from before a COMMIT that still lands. The batch whose write this is fails as
+						// indeterminate then.
 						if (error instanceof SessionWriteOutcomeUnknownError) {
-							if (!this.#atomicEntryBatch) throw error;
-							this.#atomicEntryBatch.outcomeUnknown = true;
-							throw new SessionWriteOutcomeUnknownError(error.path, error.cause, { atomicBatch: true });
+							if (batch) batch.outcomeUnknown = true;
+							throw error;
 						}
 						let landed = false;
 						try {
@@ -10242,6 +10321,8 @@ export class SessionManager {
 			preBatchLeafId: this.#index.leafId(),
 			externalLeafChanged: false,
 			externalLeafId: null,
+			rolledBack: false,
+			outcomeUnknown: false,
 		};
 		this.#atomicEntryBatch = batch;
 		let result!: T;
@@ -10251,7 +10332,8 @@ export class SessionManager {
 			} finally {
 				batch.collecting = false;
 			}
-			await this.#rewriteAtomically();
+			// The batch's own write: only its failure, or the failure of the recovery it hands over to, is the batch's.
+			await this.#rewriteAtomically(false, batch);
 			if (this.#hasUnsavedEntries()) {
 				throw new Error("Atomic session batch was superseded before commit.");
 			}
@@ -10261,6 +10343,11 @@ export class SessionManager {
 		} catch (error) {
 			batch.collecting = false;
 			const operationError = toError(error);
+			// Its failure may never have reached the disk queue (a superseded batch, a history read that failed).
+			batch.rolledBack = true;
+			// The failure latched now is this batch's when the batch failed with it: a queued write's conflict the
+			// batch's rewrite handed over to a recovery another write started, which reported it before.
+			if (this.#diskFailure === operationError) this.#diskFailureBatch = batch;
 			this.#rollbackAtomicEntryBatch(batch);
 			try {
 				// The batch's write may still land: a repair now would wait for it under the session row's lock, and
@@ -10269,7 +10356,7 @@ export class SessionManager {
 				if (batch.outcomeUnknown) {
 					throw new Error("Authoritative session repair was not attempted: the batch's write may still commit.");
 				}
-				await this.#authoritativelyRewriteCurrentStateLocked(operationError);
+				await this.#authoritativelyRewriteCurrentStateLocked(operationError, batch);
 			} catch (repairError) {
 				const retainedNotifications = batch.deferredNotifications.filter(entry => !batch.entryIds.has(entry.id));
 				this.#pendingDurabilityNotifications.push(...retainedNotifications);
@@ -10279,6 +10366,7 @@ export class SessionManager {
 				if (repairError instanceof SessionPersistenceIndeterminateError) throw repairError;
 				throw this.#latchIndeterminate(operationError, [toError(repairError)], {
 					repairAttempted: !batch.outcomeUnknown,
+					batch,
 				});
 			}
 			const retainedNotifications = batch.deferredNotifications.filter(entry => !batch.entryIds.has(entry.id));
@@ -12415,11 +12503,18 @@ export class SessionManager {
 	 * before the host wired its observer — is replayed to the new subscriber.
 	 * Without the replay the host sees only a dispose rejection it cannot
 	 * attribute to persistence (issue #11493).
+	 *
+	 * `batch` is given with the failure of an atomic entry batch's write, or of
+	 * the repair after it: the batch's record, which says the manager rolled
+	 * the batch back (see {@link AtomicEntryBatchState}). The batch's opening
+	 * write (the session's pending entries, written before the batch takes
+	 * any) is not the batch's: those entries stay in memory for the next write.
 	 */
-	onPersistenceError(cb: (error: Error) => void): () => void {
+	onPersistenceError(cb: (error: Error, batch?: AtomicEntryBatchState) => void): () => void {
 		this.#persistenceErrorCallbacks.add(cb);
 		const latched = this.#diskFailure;
-		if (latched) this.#invokePersistenceObserver(cb, latched);
+		const batch = this.#diskFailureBatch;
+		if (latched) this.#invokePersistenceObserver(() => cb(latched, batch), undefined);
 		return () => {
 			this.#persistenceErrorCallbacks.delete(cb);
 		};
@@ -12438,7 +12533,7 @@ export class SessionManager {
 			error: error.message,
 			stack: error.stack,
 		});
-		this.#notifyPersistenceErrorObservers(error);
+		this.#notifyPersistenceErrorObservers(error, undefined);
 	}
 
 	/**

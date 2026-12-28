@@ -19,11 +19,16 @@ import { COLLAB_PROTO, type CollabFrame, parseCollabLink } from "@oh-my-pi/pi-co
 import { CollabSocket } from "@oh-my-pi/pi-coding-agent/collab/relay-client";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { formatPersistenceFailure } from "@oh-my-pi/pi-coding-agent/modes/persistence-failure";
 import { RpcClient } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
 import { selectRpcEntries } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-compat";
 import type { SessionEntry, SessionTreeNode } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
-import { SessionManager, type SessionPersistenceNotice } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import {
+	SessionManager,
+	SessionPersistenceIndeterminateError,
+	type SessionPersistenceNotice,
+} from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { restoreSession } from "@oh-my-pi/pi-coding-agent/task/restore";
 import {
 	FileSessionStorage,
@@ -757,6 +762,46 @@ describe("c-resume-guard: features after a partial resume", () => {
 		},
 		120_000,
 	);
+
+	// If this regresses, a batch whose repair began and then failed at its read of the older entries reads as a
+	// batch no repair was attempted for, in the error flush() and close() report and in the notice.
+	it("reports a batch whose repair failed reading the older entries as a repair that failed", async () => {
+		using dir = TempDir.createSync("@omp-resume-batch-history-unread-");
+		const f = await fixture(dir.path());
+		const manager = await openManager(f, new FileSessionStorage(), "partial");
+		try {
+			const heard: string[] = [];
+			manager.onPersistenceError((error, batch) => heard.push(formatPersistenceFailure(error, batch)));
+			const unread = new Error("older entries unreadable");
+			const leaf = manager.getLeafId();
+			// The batch's publish reads the older entries first, and so does the repair after it.
+			const load = vi.spyOn(manager, "loadHistory").mockRejectedValue(unread);
+			const failure = await manager
+				.appendEntriesAtomically(() => manager.appendCustomEntry("batch-over-unread-history", {}))
+				.catch((error: unknown) => error);
+			load.mockRestore();
+
+			expect(failure).toBeInstanceOf(SessionPersistenceIndeterminateError);
+			const indeterminate = failure as SessionPersistenceIndeterminateError;
+			expect(indeterminate.operationError).toBe(unread);
+			expect(indeterminate.recoveryErrors).toHaveLength(1);
+			expect(indeterminate.recoveryErrors[0]).toBe(unread);
+			expect({ repairAttempted: indeterminate.repairAttempted, message: indeterminate.message }).toEqual({
+				repairAttempted: true,
+				message:
+					'Session persistence is indeterminate after "older entries unreadable" and authoritative repair failed.',
+			});
+			// What the notice says happened: the batch is rolled back out of memory, and its repair failed.
+			expect(manager.getLeafId()).toBe(leaf);
+			expect(heard).toEqual([
+				"Session persistence failed: a batch of session entries was not kept. It was removed from memory, and no write retries it. Authoritative repair failed: the session store may not match memory. older entries unreadable",
+			]);
+			await manager.recoverPersistenceFromCurrentState();
+			expect(manager.getPersistenceFailure()).toBeUndefined();
+		} finally {
+			await manager.close();
+		}
+	}, 120_000);
 
 	it.each(["intact", "inserted junk", "overwritten record"] as const)(
 		"give the results of a full resume: tree, branch switch, rewind, fork, export, --restore, replication (%s)",

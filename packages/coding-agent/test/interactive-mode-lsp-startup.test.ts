@@ -182,7 +182,9 @@ describe("InteractiveMode LSP startup events", () => {
 		expect(warnings).toHaveLength(1);
 		const warning = warnings[0] ?? "";
 		expect(warning).toStartWith("Session persistence failed: a batch of session entries was not kept.");
-		expect(warning).toContain("It may or may not have reached the session store");
+		expect(warning).toContain(
+			"The outcome of its write is unknown: it may or may not have reached the session store",
+		);
 		expect(warning).toContain("the next write removes it");
 		expect(warning).toContain("The outcome of a write to the session store is unknown");
 		expect(warning).not.toContain("remain in memory");
@@ -193,6 +195,37 @@ describe("InteractiveMode LSP startup events", () => {
 		expect((failure as Error).message).not.toContain("repair failed");
 		await manager.recoverPersistenceFromCurrentState();
 		expect(manager.getPersistenceFailure()).toBeUndefined();
+	});
+
+	// If this regresses, the user reads that a batch the store refused stays in memory and is retried, while the
+	// manager rolled it back out of memory and no write retries it.
+	it("says a batch the store refused was not kept and is not retried", async () => {
+		await mode.init();
+		const manager = session.sessionManager;
+		await manager.ensureOnDisk();
+		await manager.flush();
+		const showWarning = vi.spyOn(mode, "showWarning").mockImplementation(() => {});
+		const refusal = new Error(`EACCES: permission denied, open '${TYPICAL_SESSION_PATH}'`);
+		const refuse = vi.spyOn(manager.getStorage(), "writeLinesAtomic").mockRejectedValueOnce(refusal);
+		const failure = await manager
+			.appendEntriesAtomically(() => manager.appendCustomEntry("refused-batch", {}))
+			.catch((error: unknown) => error);
+		refuse.mockRestore();
+
+		expect(failure).toBe(refusal);
+		// What the notice says happened: the batch is rolled back out of memory, and the repair after it worked.
+		expect(JSON.stringify(manager.getEntries())).not.toContain("refused-batch");
+		expect(manager.getPersistenceFailure()).toBeUndefined();
+		const warnings = showWarning.mock.calls.map(([warning]) => warning);
+		expect(warnings).toHaveLength(1);
+		const warning = warnings[0] ?? "";
+		expect(warning).toStartWith(
+			"Session persistence failed: a batch of session entries was not kept. It was removed from memory, and no write retries it. EACCES: permission denied, open '/home/user/.omp/",
+		);
+		// The store's message is cut to one line after the words that say what happened.
+		expect(warning).toEndWith("…");
+		expect(warning).not.toContain("remain in memory");
+		expect(warning).not.toContain("retry on the next entry");
 	});
 
 	// If this regresses, a write outside a batch whose outcome is unknown loses its retry notice, or the notice's cut

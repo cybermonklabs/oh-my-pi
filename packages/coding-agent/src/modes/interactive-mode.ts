@@ -2957,14 +2957,14 @@ export class InteractiveMode implements InteractiveModeContext {
 		// before initHooksAndCustomTools/#reconcileModeFromSession/#enterPlanMode —
 		// all of which can reach setSessionName during init.
 		this.#eventBusUnsubscribers.push(
-			this.sessionManager.onPersistenceError(error => {
+			this.sessionManager.onPersistenceError((error, batch) => {
 				// A transcript a transition left lacks what it could not write: nothing retries it, and this session saves.
 				if (error instanceof LeftTranscriptWriteError) {
 					this.showWarning(formatLeftTranscriptWriteFailure(error));
 					return;
 				}
-				// An atomic batch whose write outcome is unknown is rolled back out of memory: no write retries it.
-				const unkept = formatUnkeptBatchFailure(error);
+				// A failed atomic batch is rolled back out of memory: no write retries it.
+				const unkept = formatUnkeptBatchFailure(error, batch);
 				if (unkept) {
 					this.showWarning(unkept);
 					return;
