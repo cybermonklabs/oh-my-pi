@@ -1260,8 +1260,10 @@ export interface SessionStorage {
 	deleteSessionWithArtifactsIf?(sessionPath: string, shouldDelete: (content: string) => boolean): Promise<boolean>;
 	openWriter(path: string, options?: { flags?: "a" | "w"; onError?: (err: Error) => void }): SessionStorageWriter;
 	/**
-	 * Wait for every backing write scheduled by this storage to become durably
-	 * visible. Sync backends (file, memory) return immediately because their
+	 * Wait for every backing write scheduled by this storage, or with `path`
+	 * for those to that path alone, to become durably visible. With `artifacts`
+	 * also for the writes queued now under the session's artifacts directory
+	 * (its subagents' transcripts), which an owner that closes waits for. Sync backends (file, memory) return immediately because their
 	 * writes complete in-body; async backends (Redis/SQL via
 	 * {@link IndexedSessionStorage}) await their per-path queues so a caller
 	 * driving a graceful shutdown does not exit while a fire-and-forget
@@ -1272,7 +1274,7 @@ export interface SessionStorage {
 	 * Once a later write lands, another session's failed write is never
 	 * reported to `path`'s drain.
 	 */
-	drain(path?: string): Promise<void>;
+	drain(path?: string, options?: { artifacts?: boolean }): Promise<void>;
 	/**
 	 * Resolve once this store may queue more transcript appends, or when `signal` fires; return undefined
 	 * when already admitted. Each store accounts for its own unsettled appends, not another store's.
