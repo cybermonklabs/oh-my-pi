@@ -13,6 +13,7 @@ import { existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import * as natives from "@oh-my-pi/pi-natives";
 
 const PROBE = path.join(import.meta.dir, "../fixtures/worktree-registration-probe.ts");
 
@@ -130,5 +131,31 @@ describe.skipIf(process.platform === "win32")("worktree registrations of isolate
 		while (!ready.every(file => existsSync(file)) && Date.now() < deadline) await Bun.sleep(10);
 		await fs.writeFile(path.join(probe.state, "go"), "");
 		expect(await Promise.all(starts)).toEqual([{ result: "ok" }, { result: "ok" }]);
+	}, 60_000);
+});
+
+describe.skipIf(process.platform === "win32")("an isolated checkout of a git repository", () => {
+	it("runs the post-checkout hook as git worktree add runs it", async () => {
+		const { repo, env } = await makeRepo();
+		const git = (...args: string[]): string => {
+			const run = Bun.spawnSync([env.PROBE_REAL_GIT ?? "git", "-C", repo, ...args], { stderr: "pipe" });
+			expect(run.exitCode, run.stderr.toString()).toBe(0);
+			return run.stdout.toString().trim();
+		};
+		// An absolute hooks path: a relative one would be read from the new worktree.
+		const hooks = path.join(repo, ".git", "hooks");
+		await fs.mkdir(hooks, { recursive: true });
+		git("config", "core.hooksPath", hooks);
+		await fs.writeFile(
+			path.join(hooks, "post-checkout"),
+			`#!/bin/sh\nprintf '%s %s %s\\n' "$1" "$2" "$3" > post-checkout-args\n`,
+			{ mode: 0o755 },
+		);
+		const merged = path.join(root, "iso", "m");
+		await natives.isoStart(natives.IsoBackendKind.Rcopy, repo, merged);
+		const head = git("rev-parse", "HEAD");
+		expect(await fs.readFile(path.join(merged, "post-checkout-args"), "utf8")).toBe(
+			`${"0".repeat(head.length)} ${head} 1\n`,
+		);
 	}, 60_000);
 });

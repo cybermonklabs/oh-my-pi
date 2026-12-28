@@ -3,7 +3,10 @@
 //! When `lower` is a git working tree, [`start`](IsolationBackend::start)
 //! registers `merged` via `git worktree add --detach --no-checkout <merged>
 //! HEAD` under the repository's registration lock (`crate::registration`),
-//! then checks it out with `git reset --hard` outside the lock.
+//! then checks it out with `git reset --hard` outside the lock and runs the
+//! `post-checkout` hook with `git hook run`, as that add would have. A git
+//! older than 2.36 has no `git hook run`; there the add checks out and runs
+//! the hook itself, all under the lock.
 //! Stop tears it down with `git worktree remove --force`. This lets git
 //! itself manage refs/index/HEAD inside `merged`, keeping
 //! [`diff`](IsolationBackend::diff) on the `git diff` path.
@@ -21,7 +24,7 @@ use std::{
 	path::Path,
 	process::{Child, ChildStdin, Command, Output, Stdio},
 	sync::{
-		Arc, Mutex, PoisonError,
+		Arc, Mutex, OnceLock, PoisonError,
 		mpsc::{self, Receiver},
 	},
 	thread,
@@ -57,14 +60,23 @@ impl IsolationBackend for RcopyBackend {
 		let merged = std::path::absolute(merged).unwrap_or_else(|_| merged.to_path_buf());
 		tree::prepare_destination(&merged, "rcopy", tree::remove_existing)?;
 		if is_git_worktree(&lower) {
-			// Only the registration is written under the repository's lock
-			// (`crate::registration`); the checkout of every file runs outside
-			// it, so isolated runs of one repository still check out together.
-			{
+			if git_has_hook_run(&lower) {
+				// Only the registration is written under the repository's lock
+				// (`crate::registration`); the checkout of every file runs
+				// outside it, so isolated runs of one repository still check
+				// out together.
+				{
+					let _registration = crate::lock_worktree_registrations(&git_common_dir(&lower)?);
+					git_worktree_add(&lower, &merged, false)?;
+				}
+				git_checkout(&merged)?;
+				git_post_checkout(&merged)?;
+			} else {
+				// Without `git hook run`, only the add itself can run the
+				// `post-checkout` hook: it checks out under the lock.
 				let _registration = crate::lock_worktree_registrations(&git_common_dir(&lower)?);
-				git_worktree_add(&lower, &merged)?;
+				git_worktree_add(&lower, &merged, true)?;
 			}
-			git_checkout(&merged)?;
 			// `worktree add --detach HEAD` lands on a clean checkout. omp
 			// (and friends) expect `merged` to mirror `lower`'s **live**
 			// working tree, so seed the index + working tree + untracked
@@ -105,26 +117,68 @@ fn is_git_worktree(path: &Path) -> bool {
 	std::fs::symlink_metadata(path.join(".git")).is_ok()
 }
 
-/// Register `merged` as a linked worktree of `lower` at `HEAD`, detached and
-/// with nothing checked out yet ([`git_checkout`] fills it).
-fn git_worktree_add(lower: &Path, merged: &Path) -> IsoResult<()> {
-	let args = [
-		OsStr::new("worktree"),
-		OsStr::new("add"),
-		OsStr::new("--detach"),
-		OsStr::new("--no-checkout"),
-		merged.as_os_str(),
-		OsStr::new("HEAD"),
-	];
+/// Register `merged` as a linked worktree of `lower` at `HEAD`, detached.
+/// With `checkout`, the add also checks it out and runs the `post-checkout`
+/// hook; without, nothing is checked out yet ([`git_checkout`] fills it).
+fn git_worktree_add(lower: &Path, merged: &Path, checkout: bool) -> IsoResult<()> {
+	let mut args = vec![OsStr::new("worktree"), OsStr::new("add"), OsStr::new("--detach")];
+	if !checkout {
+		args.push(OsStr::new("--no-checkout"));
+	}
+	args.extend([merged.as_os_str(), OsStr::new("HEAD")]);
 	checked("git worktree add", run_git(lower, &args, None)?).map(drop)
 }
 
 /// Check out `HEAD` into the worktree [`git_worktree_add`] registered: the
-/// command `git worktree add` itself runs for its checkout. Unlike that add,
-/// it runs no `post-checkout` hook.
+/// command `git worktree add` itself runs for its checkout.
 fn git_checkout(merged: &Path) -> IsoResult<()> {
 	let args = ["reset", "--hard", "--no-recurse-submodules", "--quiet"];
 	checked("git reset --hard", run_git(merged, &args, None)?).map(drop)
+}
+
+/// Run the `post-checkout` hooks as `git worktree add` runs them after its
+/// checkout: in `merged`, with the null object id, the commit checked out and
+/// `1`. None configured runs nothing; one that fails fails the start, as it
+/// fails that add.
+fn git_post_checkout(merged: &Path) -> IsoResult<()> {
+	let head = String::from_utf8(git_capture(merged, &["rev-parse", "HEAD"])?)
+		.map_err(|err| IsoError::other(format!("git HEAD is not valid UTF-8: {err}")))?;
+	let head = head.trim_end();
+	let null = "0".repeat(head.len());
+	let args = ["hook", "run", "--ignore-missing", "post-checkout", "--", null.as_str(), head, "1"];
+	checked("git hook run post-checkout", run_git(merged, &args, None)?).map(drop)
+}
+
+/// The first git release with `git hook run --ignore-missing`.
+const HOOK_RUN_SINCE: (u32, u32) = (2, 36);
+
+/// Whether the `git` on `PATH` has `git hook run` ([`HOOK_RUN_SINCE`]). Asked
+/// once per process; a `git version` that fails or cannot be read counts as
+/// an older git.
+fn git_has_hook_run(cwd: &Path) -> bool {
+	static ANSWER: OnceLock<bool> = OnceLock::new();
+	*ANSWER.get_or_init(|| {
+		run_git(cwd, &["version"], None).is_ok_and(|out| {
+			out.status.success()
+				&& git_version_at_least(&String::from_utf8_lossy(&out.stdout), HOOK_RUN_SINCE)
+		})
+	})
+}
+
+/// Whether `version`, what `git version` prints (`git version 2.39.3 (Apple
+/// Git-145)`, `git version 2.45.1.windows.1`), names release `since` or a
+/// later one.
+fn git_version_at_least(version: &str, since: (u32, u32)) -> bool {
+	let mut numbers = version
+		.trim()
+		.strip_prefix("git version ")
+		.unwrap_or_default()
+		.split(|c: char| !c.is_ascii_digit())
+		.map(str::parse::<u32>);
+	let (Some(Ok(major)), Some(Ok(minor))) = (numbers.next(), numbers.next()) else {
+		return false;
+	};
+	(major, minor) >= since
 }
 
 /// The common git dir of the repository `cwd` is in (a linked worktree's is
@@ -668,5 +722,79 @@ mod tests {
 		assert!(elapsed < Duration::from_secs(10), "took {elapsed:?}");
 		assert!(output.status.success());
 		assert_eq!(output.stdout, b"out");
+	}
+
+	/// What `git version` prints for git releases and vendor builds of them.
+	#[test]
+	fn git_version_at_least_reads_releases_and_vendor_builds() {
+		for (version, has) in [
+			("git version 2.35.8\n", false),
+			("git version 2.36.0\n", true),
+			("git version 2.39.5 (Apple Git-154)\n", true),
+			("git version 2.47.1.windows.2\n", true),
+			("git version 3.0.0\n", true),
+			("git version 1.99.9\n", false),
+			("not git\n", false),
+		] {
+			assert_eq!(git_version_at_least(version, HOOK_RUN_SINCE), has, "{version}");
+		}
+	}
+
+	/// A git checkout runs the repository's `post-checkout` hook as
+	/// `git worktree add` runs it: in the new worktree, with the null object
+	/// id, the commit checked out and `1`.
+	#[test]
+	fn rcopy_runs_the_post_checkout_hook_as_worktree_add_does() {
+		let root = TempDirGuard::new();
+		let lower = root.path().join("lower");
+		fs::create_dir_all(&lower).expect("create lower");
+		let git = |args: &[&str]| {
+			let output = Command::new("git")
+				.arg("-C")
+				.arg(&lower)
+				.args(args)
+				.output()
+				.expect("run git");
+			assert!(
+				output.status.success(),
+				"git {args:?}: {}",
+				String::from_utf8_lossy(&output.stderr)
+			);
+			String::from_utf8(output.stdout)
+				.expect("git prints UTF-8")
+				.trim_end()
+				.to_owned()
+		};
+		git(&["init", "-q"]);
+		git(&[
+			"-c",
+			"user.name=t",
+			"-c",
+			"user.email=t@e.x",
+			"commit",
+			"-q",
+			"--allow-empty",
+			"-m",
+			"base",
+		]);
+		// An absolute hooks path: a global `core.hooksPath` would move the
+		// hook, and a relative one is read from the new worktree.
+		let hooks = lower.join(".git").join("hooks");
+		fs::create_dir_all(&hooks).expect("create the hooks directory");
+		git(&["config", "core.hooksPath", hooks.to_str().expect("a UTF-8 path")]);
+		let hook = hooks.join("post-checkout");
+		let script = "#!/bin/sh\nprintf '%s %s %s\\n' \"$1\" \"$2\" \"$3\" > post-checkout-args\n";
+		#[cfg(unix)]
+		crate::testprog::write(&hook, script);
+		#[cfg(not(unix))]
+		fs::write(&hook, script).expect("write the hook");
+
+		let merged = root.path().join("merged");
+		RcopyBackend.start(&lower, &merged).expect("rcopy start");
+
+		let head = git(&["rev-parse", "HEAD"]);
+		let args = fs::read_to_string(merged.join("post-checkout-args"))
+			.expect("the post-checkout hook ran in the new worktree");
+		assert_eq!(args, format!("{} {head} 1\n", "0".repeat(head.len())));
 	}
 }
