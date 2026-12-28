@@ -247,7 +247,7 @@ export class IrcBridge {
 					continue;
 				}
 				const details = record.details;
-				if (!details || typeof details !== "object") {
+				if (!isRecord(details)) {
 					queue.remaining.push(record);
 					continue;
 				}
@@ -268,6 +268,9 @@ export class IrcBridge {
 					body,
 					ts: record.timestamp,
 					...(typeof replyTo === "string" ? { replyTo } : {}),
+					// A relay's typed fields: a `wait` that reads the record gets the relay as it was sent.
+					...(details.wakeRelay === true ? { wakeRelay: true } : {}),
+					...(typeof details.routeStop === "string" ? { routeStop: details.routeStop } : {}),
 					...(broadcast ? { broadcast: true } : {}),
 					...(progress ? { progress: true } : {}),
 				});
@@ -336,6 +339,8 @@ export class IrcBridge {
 				// The sender's session, which a report for that conversation names when it cannot reach it.
 				...(msg.fromSession ? { fromSession: msg.fromSession } : {}),
 				...(msg.wakeRelay ? { wakeRelay: true } : {}),
+				// A relay's route stop stays typed in the recipient's transcript, apart from the body's prose.
+				...(msg.routeStop !== undefined ? { routeStop: msg.routeStop } : {}),
 				...(msg.broadcast ? { broadcast: true } : {}),
 				...(msg.progress ? { progress: true } : {}),
 				...(fromParent ? { fromParent: true } : {}),
@@ -350,7 +355,11 @@ export class IrcBridge {
 				const steer: AgentMessage = {
 					role: "user",
 					content: prompt.render(parentIrcSteerTemplate, { from: msg.from, message: envelopeBody }),
-					parentIrc: { from: msg.from, body: msg.body },
+					parentIrc: {
+						from: msg.from,
+						body: msg.body,
+						...(msg.routeStop !== undefined ? { routeStop: msg.routeStop } : {}),
+					},
 					attribution: "agent",
 					timestamp: msg.ts,
 					steering: true,

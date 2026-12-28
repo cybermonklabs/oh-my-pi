@@ -97,6 +97,8 @@ export interface ParentIrc {
 	from: string;
 	/** Message body as the parent wrote it. */
 	body: string;
+	/** On a parent's wake-turn relay whose turn ended on a model-route stop: that stop's reason, typed apart from `body`. */
+	routeStop?: string;
 }
 
 export interface UserMessage {

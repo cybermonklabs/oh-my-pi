@@ -235,9 +235,10 @@ export function unconfirmedOwnerReport(
 /**
  * How many times one report is sent again after the name's holder refused it. Each time first waits for that
  * holder's change of conversation to end, so a report runs out of them only against a holder that starts another
- * change each time one ends, or one that goes on refusing outside any change.
+ * change each time one ends, or one that goes on refusing outside any change. A wake-turn relay the waker refused
+ * is sent again under the same bound (task executor `relayWakeTurnOutput`).
  */
-const REFUSED_REPORT_RESENDS = 8;
+export const REFUSED_REPORT_RESENDS = 8;
 
 /**
  * Sends {@link unconfirmedOwnerReport} to the conversation that holds the owner's name, in words true for it. A
@@ -343,13 +344,13 @@ async function holdsEntryOf(
 /**
  * Until the session that holds `name` admits IRC messages again (its change of conversation ended, or it was
  * disposed); at once when no live session holds the name, or when the wait fails (its thread ended): the next send
- * reaches whoever holds the name then, or fails.
+ * reaches whoever holds the name then, or fails. An owner report and a wake-turn relay wait here after a refusal.
  */
-async function admissionOf(name: string): Promise<void> {
+export async function admissionOf(name: string): Promise<void> {
 	try {
 		await AgentRegistry.global().get(name)?.session?.waitForIrcAdmission();
 	} catch (error) {
-		logger.debug("Owner admission wait failed", {
+		logger.debug("IRC admission wait failed", {
 			to: name,
 			error: error instanceof Error ? error.message : String(error),
 		});

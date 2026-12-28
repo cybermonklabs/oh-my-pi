@@ -1180,6 +1180,10 @@
 				"body": {
 					"type": "string",
 					"description": "Message body as the parent wrote it."
+				},
+				"routeStop": {
+					"type": "string",
+					"description": "On a parent's wake-turn relay whose turn ended on a model-route stop: that stop's reason, typed apart from `body`."
 				}
 			},
 			"required": [

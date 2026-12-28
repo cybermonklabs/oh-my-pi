@@ -80,9 +80,15 @@ import {
 import { buildSkillPromptMessage, type Skill } from "../extensibility/skills";
 import type { HindsightSessionStateApi } from "../hindsight/state";
 import type { LocalProtocolOptions } from "../internal-urls";
-import { IrcBus } from "../irc/bus";
-import { conversationOf, type OwnerConversation, sendUnconfirmedOwnerReport } from "../irc/owner-report";
-import type { IrcSessionName } from "@oh-my-pi/pi-tui/tools/irc";
+import { IrcBus, isInstanceChangedRefusal } from "../irc/bus";
+import {
+	admissionOf,
+	conversationOf,
+	type OwnerConversation,
+	REFUSED_REPORT_RESENDS,
+	sendUnconfirmedOwnerReport,
+} from "../irc/owner-report";
+import type { IrcDeliveryReceipt, IrcSessionName } from "@oh-my-pi/pi-tui/tools/irc";
 import type { MCPManagerApi, MCPToolGrant, MCPToolScope } from "../mcp/manager";
 import type { MnemopiSessionStateApi } from "../mnemopi/state";
 import subagentAsyncPendingTemplate from "../prompts/system/subagent-async-pending.md" with { type: "text" };
@@ -3739,8 +3745,9 @@ async function relayWakeTurnOutput(args: {
 		const messagePending = replies.queued === "unchecked" ? "unchecked" : failed && replies.queued;
 		const body = buildWakeRelayBody({ ...args, alreadyMessaged: replies.sent, messagePending });
 		if (!body) continue;
-		const send = async (sequence?: number): Promise<void> => {
-			const receipt = await bus.send({
+		/** One delivery of the relay; `sequence` is its reservation when it waited for this agent's queued replies. */
+		const deliver = (sequence?: number): Promise<IrcDeliveryReceipt> =>
+			bus.send({
 				from: args.id,
 				to: source.from,
 				body,
@@ -3751,13 +3758,43 @@ async function relayWakeTurnOutput(args: {
 				...(args.fromInstance !== undefined ? { fromInstance: args.fromInstance } : {}),
 				...(source.fromInstance !== undefined ? { toInstance: source.fromInstance } : {}),
 			});
-			if (receipt.outcome === "failed") {
-				logger.warn("IRC wake-turn relay failed", { from: args.id, to: source.from, error: receipt.error });
+		// A waker that was changing conversation (`/new`, a switch, a branch) refused the relay and the bus kept nothing.
+		// It goes again once that change ends, as an owner report does, but only while the waker is still the
+		// conversation that asked: a change that committed left a conversation this relay does not answer.
+		const resend = async (first: IrcDeliveryReceipt, sequence?: number): Promise<void> => {
+			let receipt = first;
+			for (let resends = 0; receipt.outcome === "failed"; resends++) {
+				if (resends >= REFUSED_REPORT_RESENDS || !isInstanceChangedRefusal(receipt)) {
+					logger.warn("IRC wake-turn relay failed", {
+						from: args.id,
+						to: source.from,
+						error: receipt.error,
+						resends,
+					});
+					return;
+				}
+				await admissionOf(receipt.to);
+				if (refInstanceId(AgentRegistry.global().get(receipt.to)) !== source.fromInstance) {
+					logger.debug("IRC wake-turn relay not sent again: the waker left the conversation that asked", {
+						from: args.id,
+						to: source.from,
+					});
+					return;
+				}
+				receipt = await deliver(sequence);
 			}
 		};
 		// The relay goes at once only when nothing this agent sent the waker is still queued, by either read.
 		if (failed || (pending.length === 0 && replies.queued !== true)) {
-			await send();
+			const receipt = await deliver();
+			// Sent again apart from this loop: the next waker's relay does not wait for this waker's change to end.
+			if (receipt.outcome === "failed") {
+				args.deferReply(
+					resend(receipt).catch(error => {
+						logger.warn("IRC wake-turn relay threw", { id: args.id, to: source.from, error: String(error) });
+					}),
+				);
+			}
 			continue;
 		}
 		// Set below, before the fallback reads it: its first step awaits.
@@ -3773,7 +3810,7 @@ async function relayWakeTurnOutput(args: {
 				waits = bus.pendingReplyDeliveries(args.id, source.from, args.turnStartTime);
 				if (waits.length === 0) break;
 			}
-			await send(order.sequence);
+			await resend(await deliver(order.sequence), order.sequence);
 		})().catch(error => {
 			logger.warn("IRC wake-turn relay threw", { id: args.id, to: source.from, error: String(error) });
 		});

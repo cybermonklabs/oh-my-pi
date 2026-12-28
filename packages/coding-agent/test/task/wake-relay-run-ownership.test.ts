@@ -25,6 +25,10 @@ import { runSubagentFollowUpTurn, runSubprocess } from "@oh-my-pi/pi-coding-agen
 import { __resetDirsFromEnvForTests, isRecord, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { localSession } from "../helpers/local-session";
+import { useRouteRows } from "../helpers/model-route-rows";
+
+/** Live wakers' sessions: a relay reaches one through its session's IRC bridge, not a bus wait. */
+const wakers = useRouteRows({ name: "wake-relay-live-waker" });
 
 const AGENT_ID = "Reporter";
 const PARENT_ID = "Main";
@@ -115,6 +119,8 @@ function answer(context: Context): MockResponse {
 
 /** Starts a plain (message-result) subagent run that stays alive for its wake turns. */
 async function startRun(options: {
+	/** The peer is a live session, so what the subagent sends it goes through that session's IRC bridge. */
+	livePeer?: boolean;
 	beforeResponse?: (request: number) => Promise<void> | void;
 	respond?: (request: number, context: Context) => MockResponse;
 }) {
@@ -149,9 +155,16 @@ async function startRun(options: {
 	const unregisterSink = manager.registerDeliverySink(PARENT_ID, (_jobId, text) => {
 		deliveries.push(text);
 	});
-	// The peer has no session: what the subagent sends it lands on this bus waiter.
-	AgentRegistry.global().register({ id: PEER_ID, displayName: "peer", kind: "sub", session: null });
-	const peerInbox = IrcBus.global().wait(PEER_ID, { from: AGENT_ID }, 30_000);
+	// Without a live peer, the peer has no session: what the subagent sends it lands on this bus waiter.
+	const peer = options.livePeer
+		? wakers.session({
+				model: wakers.sol,
+				extra: { agentId: PEER_ID, agentKind: "sub" },
+				answer: () => ({ content: ["received"] }),
+			}).live
+		: null;
+	AgentRegistry.global().register({ id: PEER_ID, displayName: "peer", kind: "sub", session: peer });
+	const peerInbox = peer ? undefined : IrcBus.global().wait(PEER_ID, { from: AGENT_ID }, 30_000);
 	const run = runSubprocess({
 		cwd,
 		artifactsDir,
@@ -189,6 +202,7 @@ async function startRun(options: {
 		artifactsDir,
 		deliveries,
 		peerInbox,
+		peer,
 		close,
 		refuseCredentials: (refuse: boolean) => {
 			refuseCredentials = refuse;
@@ -976,6 +990,57 @@ it("tells a waker its failed wake's queued state could not be checked when the r
 	} finally {
 		queued.release();
 		settle.release();
+		child.close();
+	}
+}, 30_000);
+
+it("keeps a relay's route stop typed in a live waker's transcript, through the waker's own IRC bridge", async () => {
+	const child = await startRun({ livePeer: true });
+	try {
+		expect((await child.run).output).toBe(REPORT);
+		const session = localSession(AgentRegistry.global().get(AGENT_ID)?.session);
+		const peer = child.peer;
+		if (!peer) throw new Error("the row needs a live waker");
+		const sends = vi.spyOn(IrcBus.global(), "send");
+		// The only route cools past the wait bound: the wake turn's run ends on that stop and sends no request.
+		child.modelRegistry.suppressSelector("mock/mock-model", Date.now() + 60 * 60_000, "usage: the live waker's hour");
+		const woken = await IrcBus.global().send({
+			from: PEER_ID,
+			to: AGENT_ID,
+			body: PEER_BODY,
+			fromInstance: peer.instanceId,
+		});
+		expect(woken.outcome).toBe("woken");
+		await session.waitForIdle();
+		await session.waitForIrcReplies();
+		await peer.waitForIdle();
+		// One relay went out, the stop typed apart from its body.
+		const relays = sends.mock.calls.map(([message]) => message).filter(message => message.from === AGENT_ID);
+		expect(relays).toHaveLength(1);
+		const stop = relays[0]?.routeStop;
+		expect(stop).toContain("the live waker's hour");
+		// The waker's session took it through its bridge: the record is in the waker's transcript, in memory and
+		// stored, with the stop in its metadata.
+		const record = peer.agent.state.messages.find(
+			message => message.role === "custom" && isRecord(message.details) && message.details.from === AGENT_ID,
+		);
+		const details = record?.role === "custom" && isRecord(record.details) ? record.details : undefined;
+		expect(details).toMatchObject({ wakeRelay: true, routeStop: stop });
+		const stored = peer.sessionManager
+			.getEntries()
+			.find(
+				entry =>
+					entry.type === "custom_message" &&
+					entry.customType === "irc:incoming" &&
+					isRecord(entry.details) &&
+					entry.details.from === AGENT_ID,
+			);
+		expect(stored?.type === "custom_message" ? stored.details : undefined).toMatchObject({ routeStop: stop });
+		// The prose still names the stop, to the model and in the card, and never the run before the wake.
+		expect(String(details?.message)).toContain(stop as string);
+		expect(String(details?.message)).not.toContain(REPORT);
+		expect(JSON.stringify(record?.role === "custom" ? record.content : undefined)).toContain("the live waker's hour");
+	} finally {
 		child.close();
 	}
 }, 30_000);
