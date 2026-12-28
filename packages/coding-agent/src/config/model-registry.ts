@@ -5482,23 +5482,7 @@ export class ModelRegistry {
 		this.#suppressedSelectors.clear();
 		this.#owner?.clearSuppressedSelectors();
 		this.#recordMirrorChange({ kind: "clearCooldowns" });
-		for (const listener of cooldownsClearedListeners) listener();
 	}
-}
-
-/** {@link onSelectorCooldownsCleared} listeners, of every registry of this thread. */
-const cooldownsClearedListeners = new Set<() => void>();
-
-/**
- * Calls `listener` whenever a registry of this thread clears its cooldowns ({@link ModelRegistry.clearSuppressedSelectors}):
- * a route that cooled can serve again before its deadline. A worker's registry clears its owner's too, so a listener on
- * the main thread hears every thread's clear. Returns the unsubscribe.
- */
-export function onSelectorCooldownsCleared(listener: () => void): () => void {
-	cooldownsClearedListeners.add(listener);
-	return () => {
-		cooldownsClearedListeners.delete(listener);
-	};
 }
 
 /** A selector's cooldown, as {@link ModelRegistry.suppressSelector} records it. */

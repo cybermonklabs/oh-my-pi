@@ -475,8 +475,9 @@ function serveBus(bridge: MainSessionBridge): RpcServe<IrcBus, IrcBusProtocol> {
 		forgetAgent: (bus, agentId) => bus.forgetAgent(agentId),
 		// A hold a dead worker took must not keep its agent's marks for the rest of the session.
 		holdSentMarks: (bus, agentId) => bridge.track(bus.holdSentMarks(agentId)),
-		holdUndelivered: (bus, to, messages, retryAtMs) => bus.holdUndelivered(to, messages, retryAtMs),
+		holdUndelivered: (bus, to, messages, stop) => bus.holdUndelivered(to, messages, stop),
 		deliverHeld: (bus, to) => bus.deliverHeld(to),
+		heldEpoch: bus => bus.heldEpoch(),
 	};
 }
 

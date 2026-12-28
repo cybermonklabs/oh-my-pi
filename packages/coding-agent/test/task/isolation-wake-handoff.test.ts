@@ -106,14 +106,16 @@ describe("isolated run's IRC wake hold", () => {
 	/**
 	 * Runs `id` through the real runner with no caller that takes the wake hold over. Its subagent ends with
 	 * `exitCode` (a failed run's changes are not captured), and its workspace cleanup rejects as `cleanupIsolation`'s
-	 * `fs.rm` does on a directory the run left read-only.
+	 * `fs.rm` does on a directory the run left read-only. The workspace is `<artifacts>/slot/m`, which the runner's
+	 * real `retain` moves to a `slot.retained-*` sibling.
 	 */
 	async function runWithFailingCleanup(id: string, exitCode: number) {
 		const artifactsDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-isolation-wake-"));
 		tempRoots.push(artifactsDir);
 		const events: string[] = [];
+		await fs.mkdir(path.join(artifactsDir, "slot", "m"), { recursive: true });
 		vi.spyOn(worktreeModule, "ensureIsolation").mockResolvedValue({
-			mergedDir: "/repo/isolated",
+			mergedDir: path.join(artifactsDir, "slot", "m"),
 			backend: natives.IsoBackendKind.Rcopy,
 			fellBack: false,
 			fallbackReason: null,
@@ -166,7 +168,10 @@ describe("isolated run's IRC wake hold", () => {
 		expect(await fs.readFile(patchPath, "utf8")).toContain("+work");
 		expect(warn).toHaveBeenCalledWith(
 			"Isolated task cleanup failed; its workspace was left",
-			expect.objectContaining({ agentId: "WakeCleanupThrow", path: "/repo/isolated" }),
+			expect.objectContaining({
+				agentId: "WakeCleanupThrow",
+				path: expect.stringContaining(`${path.sep}slot.retained-`),
+			}),
 		);
 		expect(events).toEqual(["wakes released"]);
 	});
@@ -176,7 +181,7 @@ describe("isolated run's IRC wake hold", () => {
 		// as if nothing were lost.
 		const { run, events } = await runWithFailingCleanup("WakeCleanupLoses", 1);
 
-		await expect(run).rejects.toThrow("what it left of the workspace is kept at /repo/isolated: EACCES");
+		await expect(run).rejects.toThrow(/what it left of the workspace is kept at \S*slot\.retained-\S+: EACCES/);
 		expect(events).toEqual(["wakes released"]);
 	});
 });

@@ -234,7 +234,9 @@ async function deliverSend(
 				? `Failed: ${to} ${unavailable ? "is not running" : "could not receive the message"}. ${receipt.error ?? ""}`.trimEnd()
 				: receipt.outcome === "revived"
 					? `Queued for ${to} (was parked; revived).`
-					: `Delivered to ${to}.`;
+					: receipt.outcome === "held"
+						? `Queued for ${to}: it holds earlier messages it could not answer while its model route cools down, and gets this one after them${receipt.heldUntil === undefined ? "" : `, once that ends at ${new Date(receipt.heldUntil).toISOString()}`}.`
+						: `Delivered to ${to}.`;
 	}
 	return {
 		content: [{ type: "text", text }],

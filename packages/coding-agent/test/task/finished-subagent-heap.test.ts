@@ -85,7 +85,7 @@ const PARENT_MARK = "FINISHED-SUBAGENT-HEAP-PARENT";
 const SUBAGENT_PATTERN = /finished-subagent-(\d+)/;
 /** A subagent's registry id (its task's name, `Sub<n>`), whose number its token carries. */
 const SUBAGENT_ID_PATTERN = /Sub(\d+)/;
-/** The probe's cooldown messages, which a subagent answers in a turn that takes one as its newest input. */
+/** The probe's cooldown messages: the first wakes a turn the route stops, the second reaches the subagent after it. */
 const COOLDOWN_MESSAGES = ["A first message", "A second message"];
 const MODEL = "stub-model";
 
@@ -183,28 +183,31 @@ class Stub {
 	readonly summaries = new Map<number, number>();
 	/** Bash calls handed to each subagent, in the compaction scenarios (its context then loses the earlier ones). */
 	readonly #served = new Map<number, number>();
-	/** While set (the probe's control call), every request is counted in {@link coolingRequests}. */
-	cooling = false;
+	/** Until when (epoch ms, the probe's control call) every request is counted in {@link coolingRequests}. */
+	coolingUntil = 0;
 	coolingWindows = 0;
 	readonly coolingRequests: Record<RequestKind, number> = { parent: 0, sub: 0, other: 0 };
 	/** How long each summary request is held before its answer (the probe's control call). */
 	holdSummaryMs = 0;
-	/** Requests of each subagent whose newest input is a {@link COOLDOWN_MESSAGES} message: the turns that answer one. */
-	readonly cooldownAnswers = new Map<number, number>();
-	/** Subagents a request of which holds one {@link COOLDOWN_MESSAGES} message twice. */
-	readonly repeatedCooldownMessages = new Set<number>();
+	/**
+	 * For each subagent, per {@link COOLDOWN_MESSAGES} message: how many of its requests answer it (hold it in their
+	 * input after the conversation's last answer).
+	 */
+	readonly cooldownAnswers = new Map<number, number[]>();
+	/** For each subagent, per {@link COOLDOWN_MESSAGES} message: the most copies of it one of its requests holds. */
+	readonly cooldownCopies = new Map<number, number[]>();
 
 	constructor(payloadPath: string, payload: string) {
 		this.#payloadPath = payloadPath;
 		this.#payload = payload;
 	}
 
-	/** The probe's control call: `cooling=1|0`, `holdSummaryMs=<n>`. */
+	/** The probe's control call: `coolingUntil=<epoch ms>`, `holdSummaryMs=<n>`. */
 	control(params: URLSearchParams): void {
-		const cooling = params.get("cooling");
-		if (cooling !== null) {
-			if (cooling === "1" && !this.cooling) this.coolingWindows++;
-			this.cooling = cooling === "1";
+		const coolingUntil = params.get("coolingUntil");
+		if (coolingUntil !== null) {
+			this.coolingWindows++;
+			this.coolingUntil = Number(coolingUntil);
 		}
 		const hold = params.get("holdSummaryMs");
 		if (hold !== null) this.holdSummaryMs = Number(hold);
@@ -226,7 +229,7 @@ class Stub {
 				SUBAGENT_PATTERN.exec(texts) ??
 				(COMPACTING ? SUBAGENT_PATTERN.exec(raw) : null));
 		const kind: RequestKind = isParent ? "parent" : match ? "sub" : "other";
-		if (this.cooling) this.coolingRequests[kind]++;
+		if (Date.now() < this.coolingUntil) this.coolingRequests[kind]++;
 
 		if (request.max_tokens === 1) {
 			this.warms[kind]++;
@@ -276,12 +279,17 @@ class Stub {
 		}
 		const sub = Number(match[1]);
 		this.started.add(sub);
-		const newest = messages.at(-1);
-		const newestText = newest?.role === "user" ? userTexts([newest]) : "";
-		if (COOLDOWN_MESSAGES.some(body => newestText.includes(body))) {
-			this.cooldownAnswers.set(sub, (this.cooldownAnswers.get(sub) ?? 0) + 1);
+		if (COOLDOWN_MESSAGES.some(body => texts.includes(body))) {
+			const answered = userTexts(messages.slice(messages.findLastIndex(m => m.role === "assistant") + 1));
+			const answers = this.cooldownAnswers.get(sub) ?? COOLDOWN_MESSAGES.map(() => 0);
+			const copies = this.cooldownCopies.get(sub) ?? COOLDOWN_MESSAGES.map(() => 0);
+			COOLDOWN_MESSAGES.forEach((body, index) => {
+				if (answered.includes(body)) answers[index] = (answers[index] ?? 0) + 1;
+				copies[index] = Math.max(copies[index] ?? 0, texts.split(body).length - 1);
+			});
+			this.cooldownAnswers.set(sub, answers);
+			this.cooldownCopies.set(sub, copies);
 		}
-		if (COOLDOWN_MESSAGES.some(body => texts.split(body).length > 2)) this.repeatedCooldownMessages.add(sub);
 		const calls = COMPACTING ? (this.#served.get(sub) ?? 0) : messages.filter(m => m.role === "assistant").length;
 		if (calls < BASH_CALLS) {
 			if (COMPACTING) this.#served.set(sub, calls + 1);
@@ -451,8 +459,11 @@ function isReading(value: unknown): value is Reading {
 	].every(key => typeof fields[key] === "number");
 }
 
-/** Runs the probe against `stub` on `port`; returns its JSON line, its readings and its `queuedTo`. */
-async function probe(root: string, port: number): Promise<{ output: string; readings: Reading[]; queuedTo: string[] }> {
+/** Runs the probe against `stub` on `port`; returns its JSON line, its readings and its `messagedTo`. */
+async function probe(
+	root: string,
+	port: number,
+): Promise<{ output: string; readings: Reading[]; messagedTo: string[] }> {
 	const home = path.join(root, "home");
 	const agentDir = path.join(root, "agent");
 	await fs.mkdir(agentDir, { recursive: true });
@@ -519,11 +530,11 @@ async function probe(root: string, port: number): Promise<{ output: string; read
 	if (!Array.isArray(readings) || readings.length !== BATCHES.length || !readings.every(isReading)) {
 		throw new Error(`Unexpected probe output: ${output}`);
 	}
-	const queuedTo = "queuedTo" in result ? result.queuedTo : undefined;
-	if (!Array.isArray(queuedTo) || !queuedTo.every(id => typeof id === "string")) {
+	const messagedTo = "messagedTo" in result ? result.messagedTo : undefined;
+	if (!Array.isArray(messagedTo) || !messagedTo.every(id => typeof id === "string")) {
 		throw new Error(`Unexpected probe output: ${output}`);
 	}
-	return { output, readings, queuedTo };
+	return { output, readings, messagedTo };
 }
 
 // If this regresses, a long session's memory grows with every subagent it has run, by about the size of each one's
@@ -555,7 +566,7 @@ it(
 			},
 		});
 		try {
-			const { output, readings, queuedTo } = await probe(root, server.port!);
+			const { output, readings, messagedTo } = await probe(root, server.port!);
 			const [first, last] = [readings[0]!, readings[readings.length - 1]!];
 			const added = BATCHES[BATCHES.length - 1]!;
 			const perSubagent = (last.heapSize - first.heapSize) / added;
@@ -565,7 +576,7 @@ it(
 			const parked = last.parkRss;
 			const report = [
 				`finished-subagent-heap: ${Math.round(perSubagent)} B of heap per finished subagent between ${first.subagents} and ${last.subagents} (bound ${MAX_HEAP_BYTES_PER_FINISHED_SUBAGENT}); RSS ${Math.round(rssPerSubagent)} B per subagent; unparked ${readings.map(reading => reading.unparked).join(",")}${readings.some(reading => reading.unparkedEarly !== undefined) ? ` (early ${readings.map(reading => reading.unparkedEarly).join(",")})` : ""}`,
-				`payload ${PAYLOAD_BYTES} B x ${BASH_CALLS} bash calls per subagent; spawn ${SPAWN}; scenario ${SCENARIO}; stub: task calls ${JSON.stringify(stub.taskCalls)}, started ${stub.started.size}, finished ${stub.finished.size}, revived ${stub.revived.size}, revive requests ${stub.reviveRequests}, reads ${stub.reads}, messages ${stub.messages}, other calls ${stub.otherCalls}, warms ${JSON.stringify(stub.warms)}, summaries ${[...stub.summaries.values()].reduce((sum, count) => sum + count, 0)} over ${stub.summaries.size} subagents, cooling windows ${stub.coolingWindows}, requests while cooling ${JSON.stringify(stub.coolingRequests)}, answers to cooldown messages ${JSON.stringify([...stub.cooldownAnswers])}, repeated cooldown messages ${JSON.stringify([...stub.repeatedCooldownMessages])}`,
+				`payload ${PAYLOAD_BYTES} B x ${BASH_CALLS} bash calls per subagent; spawn ${SPAWN}; scenario ${SCENARIO}; stub: task calls ${JSON.stringify(stub.taskCalls)}, started ${stub.started.size}, finished ${stub.finished.size}, revived ${stub.revived.size}, revive requests ${stub.reviveRequests}, reads ${stub.reads}, messages ${stub.messages}, other calls ${stub.otherCalls}, warms ${JSON.stringify(stub.warms)}, summaries ${[...stub.summaries.values()].reduce((sum, count) => sum + count, 0)} over ${stub.summaries.size} subagents, cooling windows ${stub.coolingWindows}, requests while cooling ${JSON.stringify(stub.coolingRequests)}, answers to cooldown messages ${JSON.stringify([...stub.cooldownAnswers])}, most copies of them in a request ${JSON.stringify([...stub.cooldownCopies])}`,
 				`RssAnon ${first.rssAnon === null || last.rssAnon === null ? "UNKNOWN (no RssAnon in /proc/self/status)" : `${Math.round((anon(last) - anon(first)) / added)} B per subagent`}`,
 				...(parked
 					? [
@@ -598,18 +609,19 @@ it(
 			if (COMPACTING) expect(stub.summaries.size, report).toBe(total);
 			// The cooldown held: no request landed while the model cooled, once a batch.
 			if (COOLING) expect([stub.coolingWindows, stub.coolingRequests.sub], report).toEqual([BATCHES.length, 0]);
-			// A peer's message that reached a subagent while its wake turn ran (the turn then ended on the route stop)
-			// is answered once the cooldown ends, once: one turn takes it as its newest input, and no request of the
-			// subagent holds it twice. Its other message was the stopped turn's.
-			if (SCENARIO === "cooldown-peer") {
-				const subs = queuedTo.map(id => Number(SUBAGENT_ID_PATTERN.exec(id)?.[1]));
+			// A peer's two messages to a subagent whose wake turn the route stopped are each answered once, after the
+			// cooldown ends. Each is in the transcript before the stop hands it back to the bus (the stopped turn's input,
+			// or one still queued that the hand-back records), and its delivery after the end records it again; the
+			// model reads one copy: no request holds either twice.
+			if (SCENARIO === "cooldown-peer" || SCENARIO === "cooldown-peer-serial") {
+				const subs = messagedTo.map(id => Number(SUBAGENT_ID_PATTERN.exec(id)?.[1]));
 				expect(subs.length, report).toBe(total - BATCHES.length);
 				expect(
-					subs.map(sub => stub.cooldownAnswers.get(sub) ?? 0),
+					subs.map(sub => stub.cooldownAnswers.get(sub)),
 					report,
-				).toEqual(subs.map(() => 1));
+				).toEqual(subs.map(() => [1, 1]));
 				expect(
-					subs.filter(sub => stub.repeatedCooldownMessages.has(sub)),
+					subs.filter(sub => stub.cooldownCopies.get(sub)?.some(copies => copies > 1)),
 					report,
 				).toEqual([]);
 			}

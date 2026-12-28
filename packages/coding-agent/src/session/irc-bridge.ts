@@ -33,6 +33,8 @@ export interface IrcPendingSnapshot {
 	interrupts: AgentMessage[];
 	asides: AgentMessage[];
 	deferredWakes: AgentMessage[];
+	/** The IRC input of a subagent's route-stopped run, kept for the bus ({@link IrcBridge.keepStoppedRunInput}). */
+	stoppedRunInput: AgentMessage[];
 }
 
 /** Settles, as delivered, the receipt each record carries (a yield-queue delivery's): call it once they are in the
@@ -47,10 +49,17 @@ export function discardRecordReceipts(records: readonly AgentMessage[], error: E
 	for (const record of records) (record as CommittableAsideMessage)[ASIDE_MESSAGE_DISCARD]?.(error);
 }
 
+/** The details of an `irc:incoming` record ({@link IrcBridge.deliver}'s); undefined for any other message. */
+function ircRecordDetails(record: AgentMessage): Record<string, unknown> | undefined {
+	if (record.role !== "custom" || record.customType !== "irc:incoming" || !isRecord(record.details)) return undefined;
+	return record.details;
+}
+
 /** The message {@link IrcBridge.deliver} built `record` from, addressed to `to`; undefined for any other record. */
 function incomingMessage(record: AgentMessage, to: string): IrcMessage | undefined {
-	if (record.role !== "custom" || record.customType !== "irc:incoming" || !isRecord(record.details)) return undefined;
-	const { id, from, message, replyTo, wakeRelay, broadcast, progress } = record.details;
+	const details = ircRecordDetails(record);
+	if (!details) return undefined;
+	const { id, from, message, replyTo, wakeRelay, broadcast, progress } = details;
 	if (typeof id !== "string" || typeof from !== "string" || typeof message !== "string") return undefined;
 	return {
 		id,
@@ -63,6 +72,55 @@ function incomingMessage(record: AgentMessage, to: string): IrcMessage | undefin
 		...(broadcast === true ? { broadcast: true } : {}),
 		...(progress === true ? { progress: true } : {}),
 	};
+}
+
+/** Custom type of the record a hand-back to the bus leaves in the transcript ({@link heldRecord}). */
+const IRC_HELD_TYPE = "irc:held";
+
+/**
+ * The record a hand-back to the bus leaves in the transcript after the messages it held: their ids and the process's
+ * `IrcBusApi.heldEpoch`. The model never reads it ({@link ircRecordsForModel}); its text is for any reader that is
+ * not the model's request (a summary, a side request).
+ */
+export function heldRecord(ids: readonly string[], heldEpoch: string): CustomMessage {
+	return {
+		role: "custom",
+		customType: IRC_HELD_TYPE,
+		content: `IRC messages ${ids.join(", ")} went back to the IRC bus, which delivers them again or tells their senders.`,
+		display: false,
+		details: { ids: [...ids], heldEpoch },
+		attribution: "agent",
+		timestamp: Date.now(),
+	};
+}
+
+/**
+ * `messages` as the model reads them: one copy of each IRC message. A hand-back record ({@link heldRecord}) never
+ * goes. While the process that wrote one runs (its `heldEpoch` is `epoch`), no `irc:incoming` record before it of a
+ * message it names goes either: the bus delivers that message again as a record of its own, or tells its sender it
+ * cannot be answered. Of the records of one message that remain, only the last goes (a route-stopped run's input,
+ * delivered again). The transcript keeps every record; in a new process the epoch differs, so the next turn reads a
+ * message the bus held when the old process ended.
+ */
+export function ircRecordsForModel(messages: AgentMessage[], epoch: string): AgentMessage[] {
+	const held = new Set<unknown>();
+	const seen = new Set<string>();
+	const kept: AgentMessage[] = [];
+	for (let index = messages.length - 1; index >= 0; index--) {
+		const message = messages[index]!;
+		if (message.role === "custom" && message.customType === IRC_HELD_TYPE) {
+			const details = isRecord(message.details) ? message.details : {};
+			if (details.heldEpoch === epoch && Array.isArray(details.ids)) for (const id of details.ids) held.add(id);
+			continue;
+		}
+		const id = ircRecordDetails(message)?.id;
+		if (typeof id === "string") {
+			if (held.has(id) || seen.has(id)) continue;
+			seen.add(id);
+		}
+		kept.push(message);
+	}
+	return kept.length === messages.length ? messages : kept.reverse();
 }
 
 /** Owns incoming IRC queues and the session's non-interrupting aside queue. */
@@ -84,6 +142,10 @@ export class IrcBridge {
 	 *  (no observer would reply to the sender); they resume into a monitored wake once
 	 *  the contract clears or the hold is released. */
 	#deferredWakes: AgentMessage[] = [];
+	/** The IRC records among a subagent's route-stopped run's input ({@link keepStoppedRunInput}). */
+	#stoppedRunInput: AgentMessage[] = [];
+	/** The message {@link deliver} received for each record it built, so a hand-back to the bus returns that object. */
+	readonly #deliveredMessages = new WeakMap<AgentMessage, IrcMessage>();
 	/** In-flight wake-turn relays owed to peers. */
 	readonly #pendingReplies = new Set<Promise<void>>();
 
@@ -111,9 +173,14 @@ export class IrcBridge {
 		return this.#asides.length > 0;
 	}
 
-	/** Whether any undelivered IRC record remains queued. */
+	/** Whether any undelivered IRC record remains queued, or a route-stopped run's IRC input waits for the bus. */
 	hasPending(): boolean {
-		return this.#interrupts.length > 0 || this.#asides.length > 0 || this.#deferredWakes.length > 0;
+		return (
+			this.#interrupts.length > 0 ||
+			this.#asides.length > 0 ||
+			this.#deferredWakes.length > 0 ||
+			this.#stoppedRunInput.length > 0
+		);
 	}
 
 	/** Whether any undelivered IRC record (interrupt, aside or parked wake) satisfies `predicate`. */
@@ -184,10 +251,16 @@ export class IrcBridge {
 	 *  previous session. Pass the snapshot to `restorePending` to undo the clear
 	 *  if the transition is rolled back. */
 	clearPending(): IrcPendingSnapshot {
-		const snapshot = { interrupts: this.#interrupts, asides: this.#asides, deferredWakes: this.#deferredWakes };
+		const snapshot = {
+			interrupts: this.#interrupts,
+			asides: this.#asides,
+			deferredWakes: this.#deferredWakes,
+			stoppedRunInput: this.#stoppedRunInput,
+		};
 		this.#interrupts = [];
 		this.#asides = [];
 		this.#deferredWakes = [];
+		this.#stoppedRunInput = [];
 		return snapshot;
 	}
 
@@ -200,6 +273,7 @@ export class IrcBridge {
 		this.#interrupts = [...snapshot.interrupts, ...this.#interrupts];
 		this.#asides = [...snapshot.asides, ...this.#asides];
 		this.#deferredWakes = [...snapshot.deferredWakes, ...this.#deferredWakes];
+		this.#stoppedRunInput = [...snapshot.stoppedRunInput, ...this.#stoppedRunInput];
 	}
 
 	/** Take matching asides and their hidden companions, leaving unrelated IRC records queued. */
@@ -230,22 +304,34 @@ export class IrcBridge {
 	}
 
 	/**
-	 * Takes every queued message `deliver` built a record from, wake-parked ones first, then interrupts, then asides
-	 * (the order the stranded-aside resume takes them in), each as the message it was delivered as, addressed to
-	 * `agentId`; every other record stays queued. For the bus to deliver them again (`IrcBusApi.holdUndelivered`).
+	 * Keeps the IRC records among `input`, what a subagent's run that its route stop ended recorded in the transcript
+	 * and answered none of (its waking message, a peer interrupt it took), for {@link takeHandBack} to give back first.
+	 * A run that starts passes `[]`: its context holds them.
 	 */
-	takeIncomingMessages(agentId: string): IrcMessage[] {
+	keepStoppedRunInput(input: readonly AgentMessage[]): void {
+		this.#stoppedRunInput = input.filter(record => record.role === "custom" && record.customType === "irc:incoming");
+	}
+
+	/**
+	 * Takes everything held here for a subagent whose last run its route stop ended, for the hand-back to the bus
+	 * (`IrcBusApi.holdUndelivered`). `messages`, oldest first: the stopped run's IRC input ({@link keepStoppedRunInput}),
+	 * then the queued IRC records, wake-parked ones first, then interrupts, then asides (the order the stranded-aside
+	 * resume takes them in), each as the message {@link deliver} received or, for a record it did not build, rebuilt
+	 * from its details and addressed to `agentId`. `unrecorded`: every queued record in that order, IRC or not (an
+	 * extension aside), none of which the transcript holds yet, for the session to record without a turn first.
+	 */
+	takeHandBack(agentId: string): { messages: IrcMessage[]; unrecorded: AgentMessage[] } {
+		const unrecorded = [...this.#deferredWakes, ...this.#interrupts, ...this.#asides];
 		const messages: IrcMessage[] = [];
-		const take = (records: AgentMessage[]): AgentMessage[] =>
-			records.filter(record => {
-				const message = incomingMessage(record, agentId);
-				if (message) messages.push(message);
-				return message === undefined;
-			});
-		this.#deferredWakes = take(this.#deferredWakes);
-		this.#interrupts = take(this.#interrupts);
-		this.#asides = take(this.#asides);
-		return messages;
+		for (const record of [...this.#stoppedRunInput, ...unrecorded]) {
+			const message = this.#deliveredMessages.get(record) ?? incomingMessage(record, agentId);
+			if (message) messages.push(message);
+		}
+		this.#stoppedRunInput = [];
+		this.#deferredWakes = [];
+		this.#interrupts = [];
+		this.#asides = [];
+		return { messages, unrecorded };
 	}
 
 	/** Surfaces and consumes every queued incoming record before automatic injection; with
@@ -361,6 +447,7 @@ export class IrcBridge {
 			timestamp: msg.ts,
 		};
 		if (peerMessage) this.#peerMessages.add(record);
+		this.#deliveredMessages.set(record, msg);
 		void this.#host.emitSessionEvent({ type: "irc_message", message: record });
 		if (streaming) {
 			if (fromParent && !peerMessage) {

@@ -38,10 +38,10 @@ const spawns = spawnArg !== "0";
  * - `reads`: finish and park, then the parent reads `history://<id>` and `agent://<id>` of each.
  * - `messages`: finish and park, then the parent messages each (`write agent://<id>`), which revives it for one
  *   more turn, and it parks again.
- * - `cooldown`: finish and park; then the model cools (a cooldown with no set end, as a rate limit's, longer than
- *   `retry.maxDelayMs`), each gets a message from the parent (its wake turn ends on a route stop, no request sent)
- *   and a second one after that stop; then the cooldown is cleared. The stub counts every request that lands while
- *   it cools.
+ * - `cooldown`: finish and park; then the model cools for {@link COOLDOWN_MS} (past `retry.maxDelayMs`, which these
+ *   scenarios set to 1 s), each gets a message from the parent (its wake turn ends on a route stop, no request sent)
+ *   and a second one after that stop; then the cooldown ends by its time, as a rate limit's does (nothing clears it),
+ *   and the IRC bus's timer delivers what it held. The stub counts every request that lands before that end.
  * - `cooldown-peer` (default, the failing row): as `cooldown`, but the batch's first subagent sends both messages
  *   to each other subagent of the batch at once (a peer's messages, not the parent's), so the second reaches each
  *   while the wake turn the first started runs.
@@ -174,6 +174,8 @@ const settings = Settings.isolated({
 	"compaction.enabled": compacting,
 	...(compacting ? { "compaction.methodOrder": ["soft"] } : {}),
 	"retry.enabled": false,
+	// A run that meets a cooldown longer than this ends on a route stop, as it does past the 30-minute default.
+	...(cooling ? { "retry.maxDelayMs": 1_000 } : {}),
 	// The stub answers a warm request (max_tokens 1) with one short text; the other scenarios send none.
 	"providers.cacheWarming": warming ? "idle" : "off",
 	"todo.enabled": false,
@@ -389,13 +391,16 @@ async function send(from: string, ids: readonly string[], message: string): Prom
 	return results.filter(result => result.isError);
 }
 
-/** In `cooldown-peer`: the subagents a message reached while their wake turn ran, which each owe it an answer. */
-const queuedTo: string[] = [];
+/** In the cooldown scenarios: how long the model cools from the first message; every wake turn must stop before. */
+const COOLDOWN_MS = 60_000;
+
+/** In the peer scenarios: the subagents the batch's first one messaged, which each owe both its messages an answer. */
+const messagedTo: string[] = [];
 
 /**
- * The `cooldown` scenarios: cools the stub model with no set end (the stub counts what lands meanwhile), sends the
- * messages, waits for every wake turn to end on its route stop, and clears the cooldown; then waits until each
- * message the bus held through the cooldown is delivered and answered.
+ * The `cooldown` scenarios: cools the stub model for {@link COOLDOWN_MS} (the stub counts what lands before its end),
+ * sends the messages, and waits for every wake turn to end on its route stop; then waits for the cooldown to end by
+ * its time, and until each message the IRC bus held through it is delivered and answered.
  */
 async function cooldown(ids: readonly string[]): Promise<void> {
 	const parentId = session.getAgentId() ?? "main";
@@ -403,37 +408,35 @@ async function cooldown(ids: readonly string[]): Promise<void> {
 	const together = scenario === "cooldown-peer" || scenario === "cooldown-together";
 	const from = peer ? ids[0]! : parentId;
 	const to = peer ? ids.slice(1) : ids;
-	await stubControl("cooling=1");
-	// An hour: past `retry.maxDelayMs` (5 minutes), so each run that meets it ends on a route stop.
-	modelRegistry.suppressSelector("stub/stub-model", Date.now() + 3_600_000, "probe: a rate limit");
-	try {
-		const failed: unknown[] = [];
-		if (together) {
-			// Both at once: the second reaches each subagent while the wake the first started runs.
-			const [first, second] = await Promise.all([
-				send(from, to, "A first message, while the model cools."),
-				send(from, to, "A second message, right behind the first."),
-			]);
-			failed.push(...first, ...second);
-			await waitForRevival(to);
-		} else {
-			failed.push(...(await send(from, to, "A first message, while the model cools.")));
-			await waitForRevival(to);
-			await Bun.sleep(1_000);
-			await waitUntil("the first wake turns' route stops", noSubagentRunning);
-			failed.push(...(await send(from, to, "A second message, after the route stop.")));
-		}
-		await Bun.sleep(2_000);
-		await waitUntil("the wake turns' route stops", noSubagentRunning);
-		await Bun.sleep(2_000);
-		if (failed.length > 0) throw new Error(`messages failed: ${JSON.stringify(failed).slice(0, 2_000)}`);
-	} finally {
-		modelRegistry.clearSuppressedSelectors();
-		await stubControl("cooling=0");
+	const cooldownEnd = Date.now() + COOLDOWN_MS;
+	await stubControl(`coolingUntil=${cooldownEnd}`);
+	modelRegistry.suppressSelector("stub/stub-model", cooldownEnd, "probe: a rate limit");
+	const failed: unknown[] = [];
+	if (together) {
+		// Both at once: the second reaches each subagent while the wake the first started runs.
+		const [first, second] = await Promise.all([
+			send(from, to, "A first message, while the model cools."),
+			send(from, to, "A second message, right behind the first."),
+		]);
+		failed.push(...first, ...second);
+		await waitForRevival(to);
+	} else {
+		failed.push(...(await send(from, to, "A first message, while the model cools.")));
+		await waitForRevival(to);
+		await Bun.sleep(1_000);
+		await waitUntil("the first wake turns' route stops", noSubagentRunning);
+		failed.push(...(await send(from, to, "A second message, after the route stop.")));
 	}
-	if (peer && together) queuedTo.push(...to);
-	// The cleared cooldown sends what the bus held: each subagent that held a message revives and answers it, and
-	// its answer may revive the sender.
+	await Bun.sleep(2_000);
+	await waitUntil("the wake turns' route stops", noSubagentRunning);
+	await Bun.sleep(2_000);
+	if (failed.length > 0) throw new Error(`messages failed: ${JSON.stringify(failed).slice(0, 2_000)}`);
+	// A wake turn that started after the end found the route instead of stopping: the scenario did not happen.
+	if (Date.now() >= cooldownEnd) throw new Error(`the wake turns outlasted the ${COOLDOWN_MS} ms cooldown`);
+	if (peer) messagedTo.push(...to);
+	// At the end, the bus's timer delivers what each stop handed back: each subagent that held a message revives and
+	// answers it, and its answer may revive the sender.
+	await Bun.sleep(cooldownEnd - Date.now());
 	await waitUntil("the held messages' delivery", () => !bus().hasPendingDeliveries());
 	await Bun.sleep(1_000);
 	await waitUntil("the answers after the cooldown", () => noSubagentRunning() && !bus().hasPendingDeliveries());
@@ -540,5 +543,5 @@ await session.dispose();
 authStorage.close();
 
 process.stdout.write(
-	`${JSON.stringify({ batches, idleTtlMs, spawns, scenario, warmIntervalMs, reviveCycles: REVIVE_CYCLES, queuedTo, readings })}\n`,
+	`${JSON.stringify({ batches, idleTtlMs, spawns, scenario, warmIntervalMs, reviveCycles: REVIVE_CYCLES, messagedTo, readings })}\n`,
 );
