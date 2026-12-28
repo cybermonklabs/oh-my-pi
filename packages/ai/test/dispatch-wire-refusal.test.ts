@@ -930,3 +930,90 @@ describe("a refusal that reads as a retry layer's cause is attempted once", () =
 		expect(got).toBe(refusal);
 	});
 });
+
+/**
+ * A Responses stream stored server-side that drops after reasoning is recovered by polling the stored result
+ * (`GET /responses/{id}`); each poll reads the hold. A poll the hold refuses ends the request, and nothing polls again.
+ */
+describe("the OpenAI Responses resume poll", () => {
+	/** An SSE body that delivers the created event and partial reasoning, then fails like a dropped socket. */
+	function droppedAfterReasoning(responseId: string): ReadableStream<Uint8Array> {
+		const frames = [
+			{
+				type: "response.created",
+				sequence_number: 0,
+				response: { id: responseId, object: "response", status: "in_progress", output: [] },
+			},
+			{
+				type: "response.output_item.added",
+				output_index: 0,
+				sequence_number: 1,
+				item: { id: "rs_1", type: "reasoning", summary: [] },
+			},
+			{
+				type: "response.reasoning_summary_text.delta",
+				output_index: 0,
+				item_id: "rs_1",
+				sequence_number: 2,
+				delta: "partial plan",
+			},
+		];
+		const payload = frames.map(frame => `event: ${frame.type}\ndata: ${JSON.stringify(frame)}\n\n`).join("");
+		let delivered = false;
+		return new ReadableStream({
+			pull(controller) {
+				if (delivered) {
+					controller.error(new Error("The socket connection was closed unexpectedly."));
+					return;
+				}
+				delivered = true;
+				controller.enqueue(new TextEncoder().encode(payload));
+			},
+		});
+	}
+
+	test("a poll the hold refuses ends the request, and nothing polls again", async () => {
+		const target = buildModel({
+			id: "wire-probe-resume-model",
+			name: "wire probe resume model",
+			api: "openai-responses",
+			provider: "wire-probe-resume",
+			baseUrl: "https://resume.invalid/v1",
+			reasoning: true,
+			compat: { storeResponses: true },
+			input: ["text"],
+			contextWindow: 128_000,
+			maxTokens: 16_384,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		} as Parameters<typeof buildModel>[0]) as Model<"openai-responses">;
+		let posted = false;
+		const { hold, refusal, refusals } = staleHold(() => posted);
+		const requests: string[] = [];
+		const wire = Object.assign(
+			async (input: string | URL | Request): Promise<Response> => {
+				const url = input instanceof Request ? input.url : String(input);
+				requests.push(url);
+				if (!url.endsWith("/responses")) return new Response("{}", { status: 404 });
+				posted = true;
+				return new Response(droppedAfterReasoning("resp_wire_probe"), {
+					status: 200,
+					headers: { "content-type": "text/event-stream" },
+				});
+			},
+			{ preconnect: () => {} },
+		);
+		const got = await reached(
+			stream(target, context, {
+				apiKey: "test-key",
+				fetch: wire,
+				beforeDispatch: hold,
+				storeResponses: true,
+				providerRetryWait: async () => {},
+			} as Parameters<typeof stream>[2]).result(),
+		);
+
+		expect(requests).toEqual(["https://resume.invalid/v1/responses"]);
+		expect(refusals()).toBe(1);
+		expect(got).toBe(refusal);
+	});
+});
