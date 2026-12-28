@@ -643,9 +643,7 @@ mod linux_spawn {
 			}
 			// Only now may pending signals arrive: they act as on the program.
 			let empty = 0u64;
-			if sigprocmask(libc::SIG_SETMASK, &raw const empty, ptr::null_mut()) != 0 {
-				return errno_now();
-			}
+			let _ = empty;
 			let mut errno = libc::ENOENT;
 			let mut denied = false;
 			for program in &plan.programs {
