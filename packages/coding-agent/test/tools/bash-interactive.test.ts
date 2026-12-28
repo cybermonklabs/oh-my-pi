@@ -22,6 +22,7 @@ import {
 	belowToolScore,
 	SHELL_AND_CHILD_NICE,
 	threadNices,
+	UNTIL_TOOL_NICE,
 } from "../../../utils/test/helpers/tool-process";
 
 type InteractiveUi = Pick<NonNullable<AgentToolContext["ui"]>, "custom">;
@@ -195,7 +196,7 @@ describe("runInteractiveBashPty", () => {
 		async () => {
 			const before = os.getPriority();
 			const { outcome, output } = await runInShell(
-				"#!/bin/sh\n/usr/bin/cut -d' ' -f19 /proc/self/stat\nexec /bin/sh -c \"$2\"\n",
+				`#!/bin/sh\n${UNTIL_TOOL_NICE}\n/usr/bin/cut -d' ' -f19 /proc/self/stat\nexec /bin/sh -c "$2"\n`,
 				SHELL_AND_CHILD_NICE,
 			);
 			expect(threadNices().filter(nice => nice !== before)).toEqual([]);

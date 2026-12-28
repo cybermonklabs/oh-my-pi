@@ -1529,14 +1529,41 @@ fn launch(
 	}
 	#[cfg(not(target_os = "macos"))]
 	let _ = state;
-	#[cfg(target_os = "linux")]
-	if seccomp.is_none() {
-		return vfork_exec(prog, fds, place);
-	}
 	// Keep file-change tracking's existing fork handshake: its child installs
 	// the listener after all setup, before exec, and receives the same OOM
 	// adjustment.
-	fork_exec(prog, fds, place, seccomp.cloned())
+	#[cfg(target_os = "linux")]
+	let launched = if seccomp.is_none() {
+		vfork_exec(prog, fds, place)
+	} else {
+		fork_exec(prog, fds, place, seccomp.cloned())
+	};
+	#[cfg(not(target_os = "linux"))]
+	let launched = fork_exec(prog, fds, place, seccomp.cloned());
+	// Both return once the program's exec is done.
+	if let Ok((pid, _)) = &launched {
+		#[cfg(test)]
+		if let Some(f) = AFTER_EXEC.with(|b| b.borrow_mut().take()) {
+			f(*pid);
+		}
+		omp_builtins::lower_tool_priority(pid.cast_unsigned());
+	}
+	launched
+}
+
+#[cfg(test)]
+thread_local! {
+	/// Tests: runs once a program this thread launches has exec'd, before it
+	/// gets the nice value of tool processes ([`after_exec`]).
+	static AFTER_EXEC: std::cell::RefCell<Option<Box<dyn FnOnce(i32)>>> =
+		const { std::cell::RefCell::new(None) };
+}
+
+/// Tests: run `f` with the pid of the next program this thread launches, once
+/// it has exec'd and before it gets the nice value of tool processes.
+#[cfg(test)]
+fn after_exec(f: impl FnOnce(i32) + 'static) {
+	AFTER_EXEC.with(|b| *b.borrow_mut() = Some(Box::new(f)));
 }
 
 /// Retry only a refused group join before exec. A failure after the program
@@ -1785,10 +1812,7 @@ fn fork_exec(
 			// of the `Exec` whose `Send`/`Sync` covers the pointers.
 			let exec = &exec;
 			#[cfg(target_os = "linux")]
-			{
-				omp_builtins::prefer_oom_kill();
-				omp_builtins::lower_tool_priority();
-			}
+			omp_builtins::prefer_oom_kill();
 			let rest = || {
 				libc::umask(mask);
 				for &(target, src) in &extra {
@@ -2290,13 +2314,9 @@ fn fork_redirs(
 	if pid == 0 {
 		// SAFETY: as above (the forked child).
 		unsafe {
-			// A fork child has memory of its own and one thread, the one that
-			// execs: these change only its own values.
+			// A fork child has memory of its own: this changes only its value.
 			#[cfg(target_os = "linux")]
-			{
-				omp_builtins::prefer_oom_kill();
-				omp_builtins::lower_tool_priority();
-			}
+			omp_builtins::prefer_oom_kill();
 			match place {
 				Place::Session => {
 					libc::setsid();
@@ -2334,6 +2354,12 @@ fn fork_redirs(
 			// this open (bash's parent keeps no end of another job's pipe).
 			close_all_but(&keep, open_max, sweep);
 			close_reused(&inherited);
+			// The parent does not wait for this child's exec, so the child sets
+			// its own nice value; only now that it holds none of the host's
+			// descriptors ([`omp_builtins::lower_tool_priority`]). It has one
+			// thread, the one that execs.
+			#[cfg(target_os = "linux")]
+			libc::syscall(libc::SYS_setpriority, libc::PRIO_PROCESS, 0, omp_builtins::TOOL_NICE);
 			libc::umask(mask);
 			for (n, &ign) in ignore.iter().enumerate().skip(1) {
 				let n = n as i32;

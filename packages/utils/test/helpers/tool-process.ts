@@ -32,6 +32,12 @@ export const SHELL_AND_CHILD_NICE =
 	"read -r stat < /proc/self/stat; set -- $stat; shift 18; printf '%s\\n' \"$1\"; /usr/bin/cut -d' ' -f19 /proc/self/stat";
 
 /**
+ * Shell code that waits, up to about five seconds, until its shell runs at the nice value of tool processes: the
+ * PTY spawn sets it right after the shell's exec.
+ */
+export const UNTIL_TOOL_NICE = `i=0; while [ "$(/usr/bin/cut -d' ' -f19 /proc/$$/stat)" != ${TOOL_NICE} ] && [ $i -lt 500 ]; do i=$((i+1)); /bin/sleep 0.01; done`;
+
+/**
  * The nice value of each thread of process `pid` (Linux), this one by default: field 19 of its `stat`, counted
  * after the name, which closes at the last `)`. A thread that ended while it was read is left out.
  */

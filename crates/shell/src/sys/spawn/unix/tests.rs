@@ -2,8 +2,10 @@
 //! against real processes (`/bin/sh`, `sleep`, `yes`, `cat`).
 
 use std::{
+	cell::Cell,
 	io,
 	os::{fd::AsRawFd as _, unix::process::CommandExt},
+	rc::Rc,
 	sync::Arc,
 	task::{Context, Poll, Wake, Waker},
 	thread,
@@ -614,8 +616,9 @@ fn thread_nices() -> Vec<i32> {
 }
 
 /// Test `name`'s check that a spawn (with `redirs`, reporting to `changes`)
-/// gives the program and its child the nice value of tool processes, and
-/// leaves each of the host's threads, the launcher's included, at its own.
+/// gives the program and its child the nice value of tool processes, not
+/// before the program's exec where the spawn waits for it, and leaves each of
+/// the host's threads, the launcher's included, at its own.
 #[cfg(target_os = "linux")]
 fn check_tool_nice(name: &str, redirs: Option<ChildRedirs>, changes: Option<SpawnChanges>) {
 	// SAFETY: no pointers.
@@ -629,14 +632,25 @@ fn check_tool_nice(name: &str, redirs: Option<ChildRedirs>, changes: Option<Spaw
 		return;
 	}
 	let env = EnvView::default();
-	let a = sh("read -r stat < /proc/self/stat; set -- $stat; printf '%s\\n' \"${19}\"; \
+	// The value comes right after the exec: the shell waits for it.
+	let a = sh("i=0; while [ \"$(/usr/bin/cut -d' ' -f19 /proc/$$/stat)\" != 19 ] && [ $i -lt 500 ]; do \
+	            i=$((i+1)); /bin/sleep 0.01; done; /usr/bin/cut -d' ' -f19 /proc/$$/stat; \
 	            /usr/bin/cut -d' ' -f19 /proc/self/stat; :");
 	let s = spawner(Sessions::Detach, Duration::from_secs(2));
 	let out = MemFile::default();
 	let mut sp = spec(&a, &env, NEW);
 	sp.stdio = [StdioSpec::Null, out.boxed(), StdioSpec::Null];
+	// A child that installs redirections is not waited for.
+	let waited = redirs.is_none();
 	sp.redirs = redirs;
+	let at_exec = Rc::new(Cell::new(None));
+	super::after_exec({
+		let at_exec = Rc::clone(&at_exec);
+		// SAFETY: no pointers.
+		move |pid| at_exec.set(Some(unsafe { libc::getpriority(libc::PRIO_PROCESS, pid.cast_unsigned()) }))
+	});
 	let mut p = s.spawn_tracked(sp, changes).unwrap();
+	assert_eq!(at_exec.get(), waited.then_some(before), "the program's nice value at its exec");
 	assert_eq!(wait(&mut p), ExitStatus::Exited(0));
 	assert_eq!(String::from_utf8_lossy(&out.captured()), "19\n19\n");
 	let nices = thread_nices();
@@ -646,7 +660,8 @@ fn check_tool_nice(name: &str, redirs: Option<ChildRedirs>, changes: Option<Spaw
 /// Failure mode: a program the shell starts, its child included, runs at
 /// Oh My Pi's nice value, so its threads take CPU from Oh My Pi's own and
 /// stall them; or the spawn lowers the priority of one of Oh My Pi's own
-/// threads.
+/// threads; or it lowers the child before its exec, which on a busy machine
+/// then holds the launcher and other commands' pipes for over a second.
 #[cfg(target_os = "linux")]
 #[test]
 fn ordinary_spawn_sets_tool_nice() {
