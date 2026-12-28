@@ -1,9 +1,39 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { handleArtifactHub } from "@oh-my-pi/pi-coding-agent/web/scrapers/artifacthub";
 import { handleCoinGecko } from "@oh-my-pi/pi-coding-agent/web/scrapers/coingecko";
 import { handleDiscogs } from "@oh-my-pi/pi-coding-agent/web/scrapers/discogs";
 
 const SKIP = !Bun.env.WEB_FETCH_INTEGRATION;
+/**
+ * A Discogs personal access token for the live rows. The test preload removes `DISCOGS_TOKEN`, a
+ * name the product reads, so the run passes it under the test prefix.
+ */
+const DISCOGS_TEST_TOKEN = Bun.env.OMP_TEST_DISCOGS_TOKEN;
+
+/** Runs each test with `DISCOGS_TOKEN` set to `token`, or unset. */
+function withDiscogsToken(token: string | undefined): void {
+	let saved: string | undefined;
+	beforeEach(() => {
+		saved = Bun.env.DISCOGS_TOKEN;
+		if (token === undefined) delete Bun.env.DISCOGS_TOKEN;
+		else Bun.env.DISCOGS_TOKEN = token;
+	});
+	afterEach(() => {
+		if (saved === undefined) delete Bun.env.DISCOGS_TOKEN;
+		else Bun.env.DISCOGS_TOKEN = saved;
+	});
+}
+
+describe("handleDiscogs without a token", () => {
+	withDiscogsToken(undefined);
+
+	it("says DISCOGS_TOKEN is not set instead of sending a request Discogs rejects", async () => {
+		const result = await handleDiscogs("https://www.discogs.com/release/249504-Daft-Punk-Discovery", 20);
+		expect(result?.method).toBe("discogs");
+		expect(result?.content).toContain("`DISCOGS_TOKEN` is not set.");
+		expect(result?.content).toContain("https://www.discogs.com/settings/developers");
+	});
+});
 
 describe.skipIf(SKIP)("handleCoinGecko", () => {
 	it("returns null for non-CoinGecko URLs", async () => {
@@ -56,6 +86,11 @@ describe.skipIf(SKIP)("handleDiscogs", () => {
 		const result = await handleDiscogs("https://www.discogs.com/search/", 20);
 		expect(result).toBeNull();
 	});
+});
+
+// The Discogs API answers 401 to every request without credentials (since December 1, 2026).
+describe.skipIf(SKIP || !DISCOGS_TEST_TOKEN)("handleDiscogs with a token", () => {
+	withDiscogsToken(DISCOGS_TEST_TOKEN);
 
 	it("fetches Daft Punk Discovery release", async () => {
 		// Release 249504: Daft Punk - Discovery
