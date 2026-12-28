@@ -28,6 +28,8 @@ describe("skill:// and rule:// snapshots of top-level startups that fail", () =>
 	const dirs: TempDir[] = [];
 	const sessions: AgentSession[] = [];
 	const pending: Promise<unknown>[] = [];
+	/** Releases every hold a test made, so a failed assertion cannot leave a startup held through teardown. */
+	const releases: Array<() => void> = [];
 
 	beforeAll(() => {
 		registry = new ModelRegistry(createInMemoryAuthStorage());
@@ -41,6 +43,7 @@ describe("skill:// and rule:// snapshots of top-level startups that fail", () =>
 		await Settings.init({ inMemory: true, cwd: settingsDir.path() });
 	});
 	afterEach(async () => {
+		for (const release of releases.splice(0)) release();
 		await Promise.allSettled(pending.splice(0));
 		for (const session of sessions.splice(0)) await session.dispose();
 		for (const dir of dirs.splice(0)) dir.removeSync();
@@ -51,6 +54,13 @@ describe("skill:// and rule:// snapshots of top-level startups that fail", () =>
 		resetActiveRulesForTests();
 		AsyncJobManager.resetForTests();
 	});
+
+	/** A hold the test releases when it chooses; teardown releases it too, before it waits for the startups. */
+	function hold(): PromiseWithResolvers<void> {
+		const held = Promise.withResolvers<void>();
+		releases.push(held.resolve);
+		return held;
+	}
 
 	/**
 	 * Starts a top-level session that takes `Main` only while it is free. `beforePublication` holds it inside its
@@ -121,7 +131,7 @@ describe("skill:// and rule:// snapshots of top-level startups that fail", () =>
 	}
 
 	it("leaves the live session's rules when a startup that published after it fails", async () => {
-		const gate = Promise.withResolvers<void>();
+		const gate = hold();
 		const late = startup([], { beforePublication: gate.promise });
 		await late.enteredFactory;
 		const nextSkills: Skill[] = [];
@@ -135,10 +145,10 @@ describe("skill:// and rule:// snapshots of top-level startups that fail", () =>
 	});
 
 	it("does not restore another failed startup's snapshots when two late startups fail in publication order", async () => {
-		const beforeFirst = Promise.withResolvers<void>();
-		const beforeSecond = Promise.withResolvers<void>();
-		const afterFirst = Promise.withResolvers<void>();
-		const afterSecond = Promise.withResolvers<void>();
+		const beforeFirst = hold();
+		const beforeSecond = hold();
+		const afterFirst = hold();
+		const afterSecond = hold();
 		const first = startup([], { beforePublication: beforeFirst.promise, afterPublication: afterFirst.promise });
 		const second = startup([], { beforePublication: beforeSecond.promise, afterPublication: afterSecond.promise });
 		await Promise.all([first.enteredFactory, second.enteredFactory]);
@@ -164,7 +174,7 @@ describe("skill:// and rule:// snapshots of top-level startups that fail", () =>
 		const earlierSkills: Skill[] = [];
 		setActiveSkills(earlierSkills);
 		const shared: Skill[] = [];
-		const gate = Promise.withResolvers<void>();
+		const gate = hold();
 		const older = startup(shared, { afterPublication: gate.promise });
 		await older.published;
 		await live(shared);
