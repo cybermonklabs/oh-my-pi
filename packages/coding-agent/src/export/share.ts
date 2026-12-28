@@ -492,6 +492,8 @@ function redactShareMessage(
 							{
 								...block,
 								arguments: obfuscateToolArguments(o, block.arguments, sharedRegexSecretValues),
+								// The model's arguments from before a hook revised them: retry state the viewer never reads.
+								originalArguments: undefined,
 								intent:
 									block.intent === undefined ? undefined : o.obfuscate(block.intent, sharedRegexSecretValues),
 								rawBlock:

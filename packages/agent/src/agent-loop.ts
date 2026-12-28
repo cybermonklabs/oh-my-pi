@@ -4316,7 +4316,10 @@ function ensureUniqueToolCallIds(message: ToolCallIdsRepairedCarrier, dispatched
  * tool schema and written back to `toolCall.arguments`; run before
  * `message_start`/`message_end` (the streamed path) that makes the revision the
  * single source of truth — history, execution events, persistence, provider
- * replay, concurrency scheduling, and `tool.execute` all agree. Id repair in
+ * replay, concurrency scheduling, and `tool.execute` all agree. The model's
+ * arguments move to `toolCall.originalArguments`, and a call prepared again (a
+ * retry, in process or read back from storage) starts from them, so the hook
+ * sees what the model sent and its revision applies once. Id repair in
  * {@link ensureUniqueToolCallIds} follows the same rule. Failures are recorded
  * per call and surfaced by `executeToolCalls` at the record's scheduled slot.
  */
@@ -4334,6 +4337,10 @@ async function prepareToolCallDispatch(
 	for (const toolCall of assistantMessage.content) {
 		if (toolCall.type !== "toolCall") continue;
 		if ((toolCall as CursorExecResolvedCarrier)[kCursorExecResolved] === true) continue;
+		if (toolCall.originalArguments !== undefined) {
+			toolCall.arguments = toolCall.originalArguments;
+			delete toolCall.originalArguments;
+		}
 		const tool = resolveToolForCall(context.tools, toolCall, resolveFallbackTool);
 		// A host fallback accepts aliases (`xd://recall`, a mis-separated MCP
 		// name) that providers reject when replayed as a function-call name.
@@ -4412,7 +4419,8 @@ async function prepareToolCallDispatch(
 			if (revised === undefined) continue;
 			// Bake the revision into the message itself. On the streamed path this
 			// precedes every consumer snapshot, so there is exactly one version of
-			// the call anywhere downstream.
+			// the call anywhere downstream; the model's own stays beside it.
+			toolCall.originalArguments = toolCall.arguments;
 			toolCall.arguments = beforeResult.args;
 			entry.args = revised;
 		}
