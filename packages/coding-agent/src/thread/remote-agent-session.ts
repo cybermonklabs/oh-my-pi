@@ -156,6 +156,7 @@ export function emptyMirrorState(): SessionMirrorState {
 		thinkingLevel: undefined,
 		sessionFile: undefined,
 		instanceId: undefined,
+		instanceChanging: false,
 		sessionId: "",
 		cwd: "",
 		artifactsDir: null,
@@ -554,6 +555,10 @@ export class RemoteAgentSession implements AgentViewSession {
 
 	get instanceId(): string | undefined {
 		return this.#state.instanceId;
+	}
+
+	get instanceChanging(): boolean {
+		return this.#state.instanceChanging;
 	}
 
 	get model(): Model | undefined {

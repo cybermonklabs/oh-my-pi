@@ -83,6 +83,8 @@ export interface SessionMirrorState {
 	sessionFile: string | undefined;
 	/** Session-instance id of the conversation the session runs (`AgentSessionHandle.instanceId`). */
 	instanceId: string | undefined;
+	/** Whether a transition to another conversation is still open (`AgentSessionHandle.instanceChanging`). */
+	instanceChanging: boolean;
 	sessionId: string;
 	cwd: string;
 	artifactsDir: string | null;
@@ -422,6 +424,7 @@ export const SESSION_STATE_READERS: {
 	thinkingLevel: session => session.thinkingLevel,
 	sessionFile: session => session.sessionFile,
 	instanceId: session => session.instanceId,
+	instanceChanging: session => session.instanceChanging === true,
 	sessionId: session => session.sessionManager.getSessionId(),
 	cwd: session => session.sessionManager.getCwd(),
 	artifactsDir: session => session.sessionManager.getArtifactsDir(),

@@ -14,6 +14,7 @@ import { logger } from "@oh-my-pi/pi-utils";
 import type { IrcSessionName } from "@oh-my-pi/pi-tui/tools/irc";
 import { AgentRegistry } from "../registry/agent-registry";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
+import { type PeerStateField, readSessionFields, type SessionMirrorState } from "../thread/session-mirror";
 import { IrcBus, type IrcSend, isInstanceChangedRefusal } from "./bus";
 
 /** An owner conversation as a report names it: its session-instance id, with its session id and title when read. */
@@ -40,20 +41,39 @@ export function sessionNameOf(session: AgentSessionHandle | null | undefined): I
 	}
 }
 
+/** The fields of a session that {@link conversationOf} reads together. */
+const CONVERSATION_FIELDS = ["instanceId", "sessionId", "instanceChanging"] as const satisfies readonly PeerStateField[];
+
 /**
- * The conversation instance `instanceId` of `session`, with the session's id and title when the session runs
- * that instance as they are read (read twice, around them: a session that changed conversation in between names
- * the instance only). Without `instanceId`, the one the session runs now.
+ * The conversation instance `instanceId` of `session`, with the session's id and title when the session runs that
+ * instance; without `instanceId`, the one the session runs now. The session's instance, its session id and whether it
+ * is changing conversation are read in one read (one call to a session homed on another thread), so a change of
+ * conversation cannot fall between them. While the session changes conversation (`/new`, a switch, a branch), its
+ * instance id is the one the change would install, which no conversation holds yet: it names no conversation, and is
+ * never an asker. Undefined for it then (without `instanceId`, or when `instanceId` is that id).
  */
 export function conversationOf(
 	session: AgentSessionHandle | null | undefined,
-	instanceId: string | undefined = session?.instanceId,
+	instanceId?: string,
 ): OwnerConversation | undefined {
-	if (instanceId === undefined) return undefined;
-	if (session?.instanceId !== instanceId) return { instanceId };
+	const named = instanceId === undefined ? undefined : { instanceId };
+	if (!session) return named;
+	let identity: Partial<SessionMirrorState>;
+	try {
+		identity = session.readFields?.(CONVERSATION_FIELDS) ?? readSessionFields(session, CONVERSATION_FIELDS);
+	} catch {
+		return named;
+	}
+	const wanted = instanceId ?? identity.instanceId;
+	if (wanted === undefined) return undefined;
+	if (identity.instanceChanging) return wanted === identity.instanceId ? undefined : { instanceId: wanted };
+	const { sessionId } = identity;
+	if (identity.instanceId !== wanted || !sessionId) return { instanceId: wanted };
+	// The title is no identity: it is kept only when it was read from the same session.
 	const name = sessionNameOf(session);
-	if (!name || session.instanceId !== instanceId) return { instanceId };
-	return { instanceId, ...name };
+	return name?.sessionId === sessionId && name.title
+		? { instanceId: wanted, sessionId, title: name.title }
+		: { instanceId: wanted, sessionId };
 }
 
 function describeConversation(conversation: OwnerConversation): string {

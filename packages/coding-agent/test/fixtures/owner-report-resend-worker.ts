@@ -1,7 +1,8 @@
 /**
  * Subagent worker entry for the owner-report resend rows across threads: the real link wiring of
  * `subagent-worker-entry` with the identity, agents and async job services, plus a probe service that holds a
- * `/new` of a real `AgentSession` homed here and sends a marked owner report from here.
+ * `/new` of a real `AgentSession` homed here, sends a marked owner report from here, and reads an owner conversation
+ * from here.
  */
 import { MessagePort, parentPort } from "node:worker_threads";
 import { Agent } from "@oh-my-pi/pi-agent-core";
@@ -9,7 +10,7 @@ import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
-import { sendUnconfirmedOwnerReport } from "../../src/irc/owner-report";
+import { conversationOf, type OwnerConversation, sendUnconfirmedOwnerReport } from "../../src/irc/owner-report";
 import { AgentRegistry } from "../../src/registry/agent-registry";
 import { AgentSession } from "../../src/session/agent-session";
 import { AuthStorage } from "../../src/session/auth-storage";
@@ -42,6 +43,8 @@ export interface ResendProbe {
 	seen(id: string, marker: string, mark: string): Promise<{ marked: number; unmarked: number }>;
 	/** Dispose the session `id`. */
 	disposeLocal(id: string): Promise<void>;
+	/** The owner conversation `conversationOf` reads now, here, from this thread's registry handle of `id`. */
+	conversationOf(id: string): Promise<OwnerConversation | undefined>;
 }
 
 /** Test-only boot globals of the probe service. */
@@ -150,6 +153,7 @@ const probe: ResendProbe = {
 		await entry.held?.newing.catch(() => false);
 		await entry.session.dispose();
 	},
+	conversationOf: async id => conversationOf(AgentRegistry.global().get(id)?.session),
 };
 
 function isProbeGlobals(value: unknown): value is ResendProbeGlobals {

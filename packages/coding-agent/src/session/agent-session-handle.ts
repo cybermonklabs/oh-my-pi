@@ -29,6 +29,7 @@ import type { TokenRateMeter } from "../utils/token-rate";
 import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import { currentThreadId } from "../thread/identity";
+import type { PeerStateField, SessionMirrorState } from "../thread/session-mirror";
 import type { AgentSession } from "./agent-session";
 import type { IrcSessionDelivery } from "./session-instance";
 import type { AgentSessionEvent, AgentSessionEventListener } from "./agent-session-events";
@@ -110,6 +111,17 @@ export interface AgentSessionHandle {
 	 * revive of the same parked record keeps it. Undefined on a mirror that has not heard from its home thread.
 	 */
 	readonly instanceId?: string;
+	/**
+	 * Whether a transition to another conversation can still commit or roll back: {@link instanceId} is then the
+	 * id that transition would install, which no conversation holds yet.
+	 */
+	readonly instanceChanging?: boolean;
+	/**
+	 * Read `fields` together, in one call to the session's home thread: present on a handle each of whose reads is
+	 * such a call (a peer handle), so that no change there falls between two of them. Without it,
+	 * `readSessionFields` reads them in one synchronous step.
+	 */
+	readFields?(fields: readonly PeerStateField[]): Partial<SessionMirrorState>;
 	/** Agent loop pause flag and live state. */
 	readonly agent: AgentSessionLoopHandle;
 	/** Session-manager reads. */

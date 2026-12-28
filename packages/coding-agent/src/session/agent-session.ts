@@ -1865,6 +1865,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	get instanceId(): string {
 		return this.#instanceId;
 	}
+	/** See {@link AgentSessionHandle.instanceChanging}: a transition's {@link #beginInstanceChange} is still open. */
+	get instanceChanging(): boolean {
+		return this.#instanceChanges.size > 0;
+	}
 	readonly agent: Agent;
 	readonly sessionManager: SessionManager;
 	/** The session manager's rollbacks when this session was built (see `dispose`'s `onFinalUsage`). */
