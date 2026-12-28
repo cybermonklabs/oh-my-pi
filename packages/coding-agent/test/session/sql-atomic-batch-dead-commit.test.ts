@@ -17,7 +17,8 @@
  * ends within the bound runs with the 2 s default alone. With the server's defaults, the store's removal of the
  * write's staging parts, after the lost answer, waits for the held transaction with no bound of its own: the batch
  * would then settle as the server settled it without the store's wait for that transaction, and the row would not
- * show that wait works.
+ * show that wait works. The test ends a hold from this process, so a stall can end a hold meant to end inside the
+ * store's wait after it: such a run is run again (see `deadCommit`).
  *
  * The batch's own write is the one held: a rewrite of the session's row, which the session's first write made in
  * the batch's opening. The session's first write, the insert of its row, is held in rows of its own: the store waits
@@ -49,14 +50,22 @@ import { LEASE_BACKENDS, type LeaseDb, openLeaseDb, STILL, until, userTurn } fro
 const TIMEOUT = 120_000;
 /** The lock wait default the `short` cases give the store's connections: shorter than {@link HELD_MS}. */
 const SHORT_LOCK_WAIT_SECONDS = 2;
-/** A held COMMIT that ends inside the store's wait for it ({@link STORE_BOUND_MS}). */
+/** A held COMMIT that ends inside the store's wait for it ({@link STORE_WAIT_MS}). */
 const HELD_MS = 3_000;
 /** A held COMMIT that outlasts the store's wait for it. */
 const OUTLASTING_MS = 8_000;
-/** The store's wait for a lost write's transaction to end (`LEASE_CLAIM_LOCK_BOUND_MS` in the SQL store). */
-const STORE_BOUND_MS = 5_000;
-/** How long past {@link STORE_BOUND_MS} a batch may take to settle once the store stopped waiting. */
+/** The store's wait for a lost write's transaction (`LEASE_CLAIM_LOCK_BOUND_MS`), from when it heard the loss. */
+const STORE_WAIT_MS = 5_000;
+/** How long past {@link STORE_WAIT_MS} a batch may take to settle once the store stopped waiting. */
 const SETTLE_SLACK_MS = 1_500;
+/**
+ * The latest end of a hold meant to end inside the store's wait, after the store heard its COMMIT answer was lost,
+ * that counts as inside it: half a second short of {@link STORE_WAIT_MS}, for the store's last read and the COMMIT's
+ * answer, which this process sees a little after the server committed.
+ */
+const HELD_END_MAX_MS = STORE_WAIT_MS - 500;
+/** How many times a case runs whose hold, meant to end inside the store's wait, a stall ended past it. */
+const HELD_ATTEMPTS = 3;
 /** The first key of the PostgreSQL advisory lock the held COMMIT waits for. */
 const HOLD_CLASS = 0x0bad;
 /** The PostgreSQL setting that arms the hold's trigger, set `on` for the held transaction alone. */
@@ -149,6 +158,7 @@ abstract class CommitHold {
 	#heldSince: number | undefined;
 	#commit: Promise<unknown> | undefined;
 	#committed = false;
+	#endedMs: number | undefined;
 
 	constructor(
 		protected readonly db: LeaseDb,
@@ -177,6 +187,11 @@ abstract class CommitHold {
 	/** Milliseconds since the store heard its COMMIT answer was lost. */
 	sinceLost(): number {
 		return this.#heldSince === undefined ? 0 : performance.now() - this.#heldSince;
+	}
+
+	/** Milliseconds from the lost answer to the end of the held COMMIT, as this process saw it; once it ended. */
+	get endedMs(): number | undefined {
+		return this.#endedMs;
 	}
 
 	/**
@@ -217,9 +232,11 @@ abstract class CommitHold {
 	/** The store heard its COMMIT answer was lost while the server holds the transaction, whose COMMIT is `commit`. */
 	protected lose(commit: Promise<unknown>): void {
 		this.#armed = false;
-		this.#heldSince = performance.now();
+		const since = performance.now();
+		this.#heldSince = since;
 		this.#commit = commit.finally(() => {
 			this.#committed = true;
+			this.#endedMs = performance.now() - since;
 		});
 		this.#commit.catch(() => undefined);
 		this.#lost.resolve();
@@ -456,7 +473,7 @@ interface DeadCommitRun {
 	/** Whether the batch settled before the hold ended. */
 	settledWhileHeld: boolean;
 	/**
-	 * When the batch settled: `the store's bound` when it took at most {@link STORE_BOUND_MS} and
+	 * When the batch settled: `the store's bound` when it took at most {@link STORE_WAIT_MS} and
 	 * {@link SETTLE_SLACK_MS} from the store hearing that its COMMIT answer was lost, else how many milliseconds.
 	 */
 	settledWithin: string;
@@ -512,7 +529,33 @@ async function appendForeignChild(db: LeaseDb, file: string, parentId: string): 
 	await older.drain();
 }
 
+/**
+ * {@link deadCommitOnce}, run again when a hold meant to end inside the store's wait (`heldMs` shorter than
+ * {@link STORE_WAIT_MS}) ended after {@link HELD_END_MAX_MS}. This process ends the hold, and the store's wait is
+ * wall-clock time, so a stall of this process, or of the server's COMMIT, can end the hold after the store stopped
+ * waiting. The store then rightly leaves the write's outcome unknown, and the run does not test its case. A case
+ * fails when none of its {@link HELD_ATTEMPTS} runs ended the hold in time.
+ */
 async function deadCommit(
+	adapter: "postgres" | "mysql",
+	url: string,
+	lockWait: LockWait,
+	heldMs: number,
+	options: { foreignAppend?: boolean; target?: HoldTarget; control?: Control } = {},
+): Promise<DeadCommitRun> {
+	const late: number[] = [];
+	for (;;) {
+		const { run, endedMs } = await deadCommitOnce(adapter, url, lockWait, heldMs, options);
+		if (heldMs >= STORE_WAIT_MS || endedMs <= HELD_END_MAX_MS) return run;
+		late.push(Math.round(endedMs));
+		if (late.length === HELD_ATTEMPTS) {
+			const ends = late.join(", ");
+			throw new Error(`the hold ended past the store's wait in every run: ${ends} ms after the lost answer`);
+		}
+	}
+}
+
+async function deadCommitOnce(
 	adapter: "postgres" | "mysql",
 	url: string,
 	lockWait: LockWait,
@@ -521,8 +564,8 @@ async function deadCommit(
 		foreignAppend = false,
 		target = "rewrite",
 		control,
-	}: { foreignAppend?: boolean; target?: HoldTarget; control?: Control } = {},
-): Promise<DeadCommitRun> {
+	}: { foreignAppend?: boolean; target?: HoldTarget; control?: Control },
+): Promise<{ run: DeadCommitRun; endedMs: number }> {
 	const temp = TempDir.createSync("@omp-batch-dead-commit-");
 	await using cleanup = new AsyncDisposableStack();
 	cleanup.defer(() => temp.removeSync());
@@ -593,8 +636,7 @@ async function deadCommit(
 	const run: DeadCommitRun = {
 		batch: described(result),
 		settledWhileHeld,
-		settledWithin:
-			settledMs <= STORE_BOUND_MS + SETTLE_SLACK_MS ? "the store's bound" : `${Math.round(settledMs)} ms`,
+		settledWithin: settledMs <= STORE_WAIT_MS + SETTLE_SLACK_MS ? "the store's bound" : `${Math.round(settledMs)} ms`,
 		readsWhileHeld: hold.readsWhileHeld,
 		storedWhileHeld,
 		storedAfter,
@@ -629,7 +671,7 @@ async function deadCommit(
 			stored: (await storedIds(db, file, [FOREIGN_ID])) === "all",
 		};
 	}
-	return run;
+	return { run, endedMs: hold.endedMs ?? Number.POSITIVE_INFINITY };
 }
 
 for (const { adapter, url } of LEASE_BACKENDS) {
