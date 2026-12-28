@@ -7,7 +7,8 @@
  *
  * One row per sender of the marked report: the wake monitor's end-of-turn report (task/executor.ts), the job
  * manager's refused and dead-lettered bound results (`reportUndeliveredOwnerResult`), and a worker's delivery sink
- * that refuses a result bound to another conversation (thread/services/async-jobs-remote.ts). Two more rows bound
+ * that refuses a result bound to another conversation (thread/services/async-jobs-remote.ts), called alone and through
+ * main's job manager. Two more rows bound
  * the resend: an owner that is gone gets a logged failure, and a holder that keeps refusing outside a transition
  * stops it.
  */
@@ -32,6 +33,7 @@ import type {
 	AsyncJobWire,
 	WireDeliverySink,
 } from "@oh-my-pi/pi-coding-agent/thread/services/async-jobs-protocol";
+import { toJobWire } from "@oh-my-pi/pi-coding-agent/thread/services/async-jobs";
 import { RemoteAsyncJobManager } from "@oh-my-pi/pi-coding-agent/thread/services/async-jobs-remote";
 import { YieldTool } from "@oh-my-pi/pi-coding-agent/tools/yield";
 import type { IrcDeliveryReceipt } from "@oh-my-pi/pi-tui/tools/irc";
@@ -143,11 +145,13 @@ function seenBy(live: AgentSession): Seen {
  */
 function sendsToParent() {
 	const sends: Array<{ msg: IrcSend; receipt?: IrcDeliveryReceipt }> = [];
+	const withMarker: IrcSend[] = [];
 	const receipts: Array<PromiseWithResolvers<IrcDeliveryReceipt>> = [];
 	const settled = (n: number) => (receipts[n] ??= Promise.withResolvers<IrcDeliveryReceipt>());
 	const bus = IrcBus.global();
 	const send = bus.send.bind(bus);
 	vi.spyOn(bus, "send").mockImplementation(async (msg, signal) => {
+		if (msg.body.includes(marker)) withMarker.push(msg);
 		if (msg.from !== child || msg.to !== parent) return send(msg, signal);
 		const entry: { msg: IrcSend; receipt?: IrcDeliveryReceipt } = { msg };
 		const n = sends.push(entry) - 1;
@@ -157,6 +161,7 @@ function sendsToParent() {
 	});
 	return {
 		sends,
+		withMarker,
 		receipt: (n: number, what: string) => withTimeout(settled(n).promise, 5_000, what),
 		outcomes: () => sends.map(entry => entry.receipt?.outcome ?? "pending"),
 	};
@@ -321,6 +326,90 @@ it.each(["refused by the owner's sink", "dead-lettered with no sink"] as const)(
 	},
 	20_000,
 );
+
+it("reports a result a worker's sink refuses through main's job manager once, and main consumes the job once", async () => {
+	const manager = new AsyncJobManager({});
+	const main = parentSession(manager);
+	const spawner = conversationOf(main)!;
+	// Main's manager that holds the job, with the worker's sink registered on it as the async-jobs service does.
+	const home = new AsyncJobManager({ consumedResultEvictionMs: 0 });
+	const remote = {
+		callSync: (method: string, ...args: unknown[]) => {
+			if (method === "getJob") {
+				const job = home.getJob(args[0] as string);
+				return job ? toJobWire(job) : undefined;
+			}
+			if (method === "isJobResultConsumed") return home.isJobResultConsumed(args[0] as string);
+			// As main serves a worker's report: its claim (the worker checked its own branch, so main's check names no
+			// entry), and the claim's settling once the report is delivered.
+			if (method === "claimResult") {
+				const [ref, claimant] = args as [
+					Parameters<typeof home.claimResult>[0],
+					Omit<Parameters<typeof home.claimResult>[1], "holdsEntry">,
+				];
+				const claim = home.claimResult(ref, { ...claimant, holdsEntry: undefined });
+				return claim.won
+					? { won: true, payload: claim.payload, registration: home.getJob(ref.id)?.registration }
+					: claim;
+			}
+			if (method === "settleResultClaim") {
+				return home.settleResultClaim(...(args as Parameters<typeof home.settleResultClaim>));
+			}
+			if (method !== "registerDeliverySink") throw new Error(`unexpected call ${method}`);
+			const [ownerId, sink, checked] = args as [string, WireDeliverySink, boolean];
+			const unregister = home.registerDeliverySink(
+				ownerId,
+				(jobId, text, job) => sink(jobId, text, job ? toJobWire(job) : undefined),
+				checked ? { instanceCheckedBySink: true } : undefined,
+			);
+			return async () => unregister();
+		},
+	} as unknown as RemoteObject<AsyncJobManagerProtocol>;
+	const delivered: string[] = [];
+	new RemoteAsyncJobManager(remote).registerDeliverySink(parent, (_jobId, text) => void delivered.push(text), {
+		instanceId: () => main.instanceId,
+	});
+	const toParent = sendsToParent();
+	const transition = holdFlush(main);
+	try {
+		const newing = main.newSession();
+		await transition.reached();
+		expect(main.instanceId).not.toBe(spawner.instanceId);
+		const jobId = home.publishCompleted(
+			"task",
+			child,
+			{ text: marker },
+			{
+				id: child,
+				agentId: child,
+				ownerId: parent,
+				ownerInstanceId: spawner.instanceId,
+				ownerConversation: spawner,
+			},
+		);
+		const first = await toParent.receipt(0, "no marked report was sent for the refused result");
+		expect(first.error ?? "").toContain(refusal);
+		transition.release();
+		expect(await newing).toBe(true);
+		const second = await toParent.receipt(1, "the refused report was not sent again once the /new ended");
+		expect(["injected", "woken"]).toContain(second.outcome);
+		await withTimeout(main.waitForIdle(), 5_000, "the parent did not finish");
+		expect(await home.drainDeliveries({ timeoutMs: 2_000 })).toBe(true);
+		await Bun.sleep(20);
+		// One marked report, to the owner's name only: its first send and the one resend after the /new. The parent
+		// took it once, the sink of the conversation the owner runs now took nothing, and main consumed the job once.
+		expect({
+			to: toParent.withMarker.map(msg => msg.to),
+			atMain: seenBy(main),
+			delivered,
+			row: home.getJob(jobId),
+		}).toEqual({ to: [parent, parent], atMain: { marked: 1, unmarked: 0 }, delivered: [], row: undefined });
+	} finally {
+		transition.release();
+		await manager.dispose({ timeoutMs: 1_000 });
+		await home.dispose({ timeoutMs: 1_000 });
+	}
+}, 20_000);
 
 it("sends a result a worker's delivery sink refuses during the owner's /new again once the /new ends", async () => {
 	const manager = new AsyncJobManager({});

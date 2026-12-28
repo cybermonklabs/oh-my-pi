@@ -505,24 +505,34 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 
 	registerDeliverySink(ownerId: string, sink: AsyncJobDeliverySink, options?: DeliverySinkOptions): () => void {
 		return localUnsubscribe(
-			this.#remote.callSync("registerDeliverySink", ownerId, (jobId, text, job) => {
-				const row = job ? this.#row(job) : undefined;
-				// The conversation check runs here, on the sink's own thread, where its conversation is known: a job
-				// bound to an owner instance goes to that instance only, while its branch holds the turn that asked
-				// (`sinkTakesJob` in the job manager). A result it refuses goes to the owner's name by IRC, marked, from
-				// this thread, as the job manager sends one it refuses itself: the report takes the result's claim on
-				// main's row first (`claimResult`, one synchronous call), so no other route hands it over meanwhile.
-				// Main neither counts the result delivered nor sends it again.
-				if (row && !sinkTakesJob(row, options)) {
-					logger.warn("Async job delivery refused: the owner's name holds another conversation", {
-						jobId,
-						ownerId,
-					});
-					reportUndeliveredOwnerResult({ ...row, ownerId: row.ownerId ?? ownerId }, this);
-					return DELIVERY_REFUSED;
-				}
-				return sink(jobId, text, row);
-			}),
+			this.#remote.callSync(
+				"registerDeliverySink",
+				ownerId,
+				(jobId, text, job) => {
+					const row = job ? this.#row(job) : undefined;
+					// The conversation check runs here, on the sink's own thread, where its conversation is known: a
+					// job bound to an owner instance goes to that instance only, while its branch holds the turn that
+					// asked (`sinkTakesJob` in the job manager). A message's failure notice it refuses goes back to
+					// main, which hands it on to the next owner captured with it. Any other result it refuses goes to
+					// the owner's name by IRC, marked, from this thread, as the job manager sends one it refuses
+					// itself: the report takes the result's claim on main's row first (`claimResult`, one synchronous
+					// call), so no other route hands it over meanwhile. Main neither counts the result delivered nor
+					// sends it again.
+					if (row && !sinkTakesJob(row, options)) {
+						logger.warn("Async job delivery refused: the owner's name holds another conversation", {
+							jobId,
+							ownerId,
+						});
+						if (row.type !== "message") {
+							reportUndeliveredOwnerResult({ ...row, ownerId: row.ownerId ?? ownerId }, this);
+						}
+						return DELIVERY_REFUSED;
+					}
+					return sink(jobId, text, row);
+				},
+				// Main hands a job bound to an instance only to a sink that names one.
+				options?.instanceId !== undefined,
+			),
 		);
 	}
 

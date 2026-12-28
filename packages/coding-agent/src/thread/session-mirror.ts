@@ -19,6 +19,7 @@
  * model registry, async job manager, settings), which travel back to main as
  * references to the originals.
  */
+import type { RecordedAncestor } from "../registry/agent-registry";
 import type { AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Effort, ImageContent, Model, ServiceTierByFamily, ToolResultMessage, UsageReport } from "@oh-my-pi/pi-ai";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
@@ -85,6 +86,8 @@ export interface SessionMirrorState {
 	instanceId: string | undefined;
 	/** Whether a transition to another conversation is still open (`AgentSessionHandle.instanceChanging`). */
 	instanceChanging: boolean;
+	/** The session's recorded ancestors (`AgentSessionHandle.lineage`). */
+	lineage: readonly RecordedAncestor[] | undefined;
 	sessionId: string;
 	cwd: string;
 	artifactsDir: string | null;
@@ -429,6 +432,7 @@ export const SESSION_STATE_READERS: {
 	sessionFile: session => session.sessionFile,
 	instanceId: session => session.instanceId,
 	instanceChanging: session => session.instanceChanging === true,
+	lineage: session => session.lineage,
 	sessionId: session => session.sessionManager.getSessionId(),
 	cwd: session => session.sessionManager.getCwd(),
 	artifactsDir: session => session.sessionManager.getArtifactsDir(),

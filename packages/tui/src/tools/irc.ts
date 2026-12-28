@@ -61,12 +61,6 @@ export interface IrcMessage {
 	 */
 	fromInstance?: string;
 	/**
-	 * Whether {@link fromInstance} was not stamped where the send started, but read by the bus from whatever held
-	 * the sender's name as the message entered it. Such an instance names no conversation for sure: a report owed
-	 * to the sender's conversation never counts it as the one that asked.
-	 */
-	fromInstanceGuessed?: boolean;
-	/**
 	 * The sender's conversation as its own session named it where the send started, with {@link fromInstance}:
 	 * its session id, and its title when it has one. A report for that conversation that can no longer reach
 	 * it names the conversation by these.

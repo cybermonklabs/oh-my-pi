@@ -8,6 +8,7 @@ import { AsyncJobManager, NO_OWNER_CONVERSATION } from "@oh-my-pi/pi-coding-agen
 import { TtsrManager } from "@oh-my-pi/pi-coding-agent/export/ttsr";
 import { AgentProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/agent-protocol";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
+import { callingConversation } from "@oh-my-pi/pi-coding-agent/irc/calling-conversation";
 import { enqueueSend } from "@oh-my-pi/pi-coding-agent/irc/messaging";
 import { AgentRegistry, refInstanceId } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -30,6 +31,15 @@ import type { ReplyBusApi } from "../fixtures/wake3-reply-bus";
 
 const rows = useRouteRows({ name: "executor-irc-wake-recovery" });
 const parent = "WakeParent";
+
+/**
+ * The sender of a message the session `self` queues, as a real `agent://` write of its own tool session reads it
+ * where the call starts: the conversation and the run of `self`.
+ */
+function senderOf(self: AgentSession) {
+	const caller = callingConversation({ getAgentSession: () => self });
+	return { senderInstanceId: caller.instanceId, senderSession: caller.session, senderRun: caller.run };
+}
 const child = "WakeChild";
 const report = "The successor verified the change.";
 const rateLimit = "429 rate_limit_error: tokens per minute quota exceeded";
@@ -57,9 +67,14 @@ function watchWakeJob() {
 	const manager = new AsyncJobManager({});
 	const deliveries: string[] = [];
 	const settlements = vi.fn();
-	manager.registerDeliverySink(parent, (_jobId, text) => {
-		deliveries.push(text);
-	});
+	// The sink of the session that holds the parent's name: it names that session's conversation.
+	manager.registerDeliverySink(
+		parent,
+		(_jobId, text) => {
+			deliveries.push(text);
+		},
+		{ instanceId: () => refInstanceId(AgentRegistry.global().get(parent)) },
+	);
 	manager.onJobSettled(settlements);
 	return { manager, deliveries, settlements };
 }
@@ -1170,7 +1185,7 @@ describe("parent-owned wake recovery", () => {
 				execute: async () => {
 					const result = enqueueSend(
 						manager,
-						{ registry: AgentRegistry.global(), senderId: child },
+						{ registry: AgentRegistry.global(), senderId: child, ...senderOf(live) },
 						{ to: parent, message: "A held reply" },
 					);
 					expect(result.isError).toBe(false);
@@ -1272,7 +1287,7 @@ describe("parent-owned wake recovery", () => {
 				execute: async () => {
 					const result = enqueueSend(
 						manager,
-						{ registry: AgentRegistry.global(), senderId: child },
+						{ registry: AgentRegistry.global(), senderId: child, ...senderOf(live) },
 						{ to: parent, message: "A held reply" },
 					);
 					expect(result.isError).toBe(false);
@@ -1383,7 +1398,7 @@ describe("parent-owned wake recovery", () => {
 			execute: async () => {
 				const result = enqueueSend(
 					manager,
-					{ registry: AgentRegistry.global(), senderId: child },
+					{ registry: AgentRegistry.global(), senderId: child, ...senderOf(live) },
 					{ to: parent, message: "From the earlier drive" },
 				);
 				sent = true;
@@ -1451,6 +1466,7 @@ describe("parent-owned wake recovery", () => {
 					{
 						registry: AgentRegistry.global(),
 						senderId: child,
+						...senderOf(live),
 						sessionFileHint: `${rows.dir}/Main/WakeChild.jsonl`,
 					},
 					{ to: "Unrelated", message: "Not for the parent" },
@@ -1506,7 +1522,7 @@ describe("parent-owned wake recovery", () => {
 				execute: async () => {
 					const result = enqueueSend(
 						manager,
-						{ registry: AgentRegistry.global(), senderId: child },
+						{ registry: AgentRegistry.global(), senderId: child, ...senderOf(live) },
 						{ to: parent, message: "A held reply" },
 					);
 					queued = true;
@@ -1696,14 +1712,22 @@ describe("parent-owned wake recovery", () => {
 					// The write resolves the name here; the holder changes while its own lookup is in flight.
 					if (missing) registry.unregister(parent);
 					else bind(addressed);
+					// The holder changes right after the write's own lookup of the name returns.
+					let rebound = false;
+					const lookup = registry.get.bind(registry);
+					vi.spyOn(registry, "get").mockImplementation(id => {
+						const ref = lookup(id);
+						if (id === parent && !missing && !rebound) {
+							rebound = true;
+							bind(afterwards);
+						}
+						return ref;
+					});
 					const session = {
 						taskDepth: 1,
 						agentRegistry: registry,
 						getAgentId: () => child,
-						getAgentSession: () => {
-							if (!missing) bind(afterwards);
-							return live;
-						},
+						getAgentSession: () => live,
 						getSessionFile: () => null,
 						settings: live.settings,
 						asyncJobManager: manager,

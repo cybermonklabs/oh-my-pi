@@ -18,7 +18,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
-import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { AgentRegistry, refInstanceId } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
@@ -145,7 +145,9 @@ async function startRun(respond: (request: number, context: Context) => MockResp
 async function wakeAndReadRelay(child: WakeRunHandle): Promise<string | undefined> {
 	expect((await child.run).output).toBe(REPORT);
 	const bus = IrcBus.global();
-	expect((await bus.send({ from: PEER_ID, to: AGENT_ID, body: PEER_BODY })).outcome).toBe("woken");
+	// Stamped as a real send from the peer is: with the session instance its record names.
+	const fromInstance = refInstanceId(AgentRegistry.global().get(PEER_ID));
+	expect((await bus.send({ from: PEER_ID, to: AGENT_ID, body: PEER_BODY, fromInstance })).outcome).toBe("woken");
 	const relayed = await child.peerInbox;
 	await localSession(AgentRegistry.global().get(AGENT_ID)?.session).waitForIrcReplies();
 	return relayed?.body;

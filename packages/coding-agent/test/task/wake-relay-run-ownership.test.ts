@@ -16,7 +16,8 @@ import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
+import { IrcBus, type IrcSend } from "@oh-my-pi/pi-coding-agent/irc/bus";
+import { callingConversation } from "@oh-my-pi/pi-coding-agent/irc/calling-conversation";
 import { executeSend } from "@oh-my-pi/pi-coding-agent/irc/messaging";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, refInstanceId } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
@@ -115,6 +116,12 @@ function answer(context: Context): MockResponse {
 	if (input.includes(PEER_BODY)) return { content: ["PEER_REPLY"] };
 	if (input.includes(PARENT_BODY)) return { content: ["PARENT_ANSWER"] };
 	return { content: [REPORT] };
+}
+
+/** The peer's question, stamped as a real send from it is: with the session instance its record names. */
+function peerMessage(): IrcSend {
+	const fromInstance = refInstanceId(AgentRegistry.global().get(PEER_ID));
+	return { from: PEER_ID, to: AGENT_ID, body: PEER_BODY, fromInstance };
 }
 
 /** Starts a plain (message-result) subagent run that stays alive for its wake turns. */
@@ -353,7 +360,7 @@ for (const { name, own, progress, reply } of [
 			try {
 				expect((await child.run).output).toBe(REPORT);
 				const bus = IrcBus.global();
-				expect((await bus.send({ from: PEER_ID, to: AGENT_ID, body: PEER_BODY })).outcome).toBe("woken");
+				expect((await bus.send(peerMessage())).outcome).toBe("woken");
 				await settle.turnEnded;
 				const session = localSession(AgentRegistry.global().get(AGENT_ID)?.session);
 				const answered = settle.replied("PARENT_ANSWER");
@@ -454,7 +461,7 @@ for (const foreign of [false, true]) {
 		try {
 			expect((await child.run).output).toBe(REPORT);
 			const bus = IrcBus.global();
-			expect((await bus.send({ from: PEER_ID, to: AGENT_ID, body: PEER_BODY })).outcome).toBe("woken");
+			expect((await bus.send(peerMessage())).outcome).toBe("woken");
 			await settle.turnEnded;
 			const session = localSession(AgentRegistry.global().get(AGENT_ID)?.session);
 			const answered = settle.replied("PARENT_ANSWER");
@@ -497,7 +504,7 @@ it("tells a waker its failed wake's own queued progress is still queued", async 
 	try {
 		expect((await child.run).output).toBe(REPORT);
 		const bus = IrcBus.global();
-		expect((await bus.send({ from: PEER_ID, to: AGENT_ID, body: PEER_BODY })).outcome).toBe("woken");
+		expect((await bus.send(peerMessage())).outcome).toBe("woken");
 		const failure = (await child.peerInbox)?.body;
 		const progress = bus.wait(PEER_ID, { from: AGENT_ID }, 5_000);
 		queued.release();
@@ -521,8 +528,16 @@ for (const laterSends of [false, true]) {
 				if (laterSends) {
 					const registry = AgentRegistry.global();
 					const session = localSession(registry.get(AGENT_ID)?.session);
+					// The sender as a real `agent://` write reads it where the call starts: the later drive's run.
+					const caller = callingConversation({ getAgentSession: () => session });
 					const result = await executeSend(
-						{ registry, senderId: AGENT_ID, senderInstanceId: session.instanceId },
+						{
+							registry,
+							senderId: AGENT_ID,
+							senderInstanceId: caller.instanceId,
+							senderSession: caller.session,
+							senderRun: caller.run,
+						},
 						{ to: PEER_ID, message: "later progress", progress: true },
 					);
 					if (result.isError) throw new Error(JSON.stringify(result.details));
@@ -537,7 +552,7 @@ for (const laterSends of [false, true]) {
 		try {
 			expect((await child.run).output).toBe(REPORT);
 			const bus = IrcBus.global();
-			expect((await bus.send({ from: PEER_ID, to: AGENT_ID, body: PEER_BODY })).outcome).toBe("woken");
+			expect((await bus.send(peerMessage())).outcome).toBe("woken");
 			await queued.fallbackReserved;
 			const session = localSession(AgentRegistry.global().get(AGENT_ID)?.session);
 			const followUp = runSubagentFollowUpTurn({
@@ -584,7 +599,7 @@ it("delivers PEER_REPLY after another drive sends progress to the same peer", as
 	try {
 		expect((await child.run).output).toBe(REPORT);
 		const bus = IrcBus.global();
-		expect((await bus.send({ from: PEER_ID, to: AGENT_ID, body: PEER_BODY })).outcome).toBe("woken");
+		expect((await bus.send(peerMessage())).outcome).toBe("woken");
 		await settle.turnEnded;
 		const session = localSession(AgentRegistry.global().get(AGENT_ID)?.session);
 		const answered = settle.replied("PARENT_ANSWER");
@@ -629,7 +644,7 @@ for (const progress of [false, true]) {
 		try {
 			expect((await child.run).output).toBe(REPORT);
 			const bus = IrcBus.global();
-			expect((await bus.send({ from: PEER_ID, to: AGENT_ID, body: PEER_BODY })).outcome).toBe("woken");
+			expect((await bus.send(peerMessage())).outcome).toBe("woken");
 			expect((await child.peerInbox)?.body).toBe("WAKE_SENT");
 			await settle.turnEnded;
 			const session = localSession(AgentRegistry.global().get(AGENT_ID)?.session);
@@ -664,7 +679,7 @@ it("relays the wake turn's own reply to the peer, not the reply of a run after i
 	const child = await startRun({ beforeResponse: settle.beforeResponse });
 	try {
 		expect((await child.run).output).toBe(REPORT);
-		const woken = await IrcBus.global().send({ from: PEER_ID, to: AGENT_ID, body: PEER_BODY });
+		const woken = await IrcBus.global().send(peerMessage());
 		expect(woken.outcome).toBe("woken");
 		// The wake turn's model turn has ended; its observation is now in settleAsyncWork.
 		await settle.turnEnded;
@@ -705,7 +720,7 @@ it("relays the wake turn's own reply to the peer when a run after it fails", asy
 	});
 	try {
 		expect((await child.run).output).toBe(REPORT);
-		const woken = await IrcBus.global().send({ from: PEER_ID, to: AGENT_ID, body: PEER_BODY });
+		const woken = await IrcBus.global().send(peerMessage());
 		expect(woken.outcome).toBe("woken");
 		await settle.turnEnded;
 		const answered = settle.replied("PARENT_ANSWER");
@@ -724,6 +739,34 @@ it("relays the wake turn's own reply to the peer when a run after it fails", asy
 		expect(relayed).not.toContain("ROUTE_BLOCKED");
 		expect(relayed).not.toContain("Wake turn failed");
 		await followUp;
+	} finally {
+		settle.release();
+		child.close();
+	}
+}, 30_000);
+
+it("sends no automatic reply to a peer message that names no sender instance", async () => {
+	// An unstamped send (an older worker's, or any origin the bus cannot prove) does not say which conversation of
+	// the peer's name asked. If this regresses, the bus or the relay guesses that conversation from whoever holds the
+	// name, and the wake turn's answer reaches a conversation that never asked.
+	const settle = holdSettleOpenDuringWake(2);
+	const child = await startRun({ beforeResponse: settle.beforeResponse });
+	try {
+		expect((await child.run).output).toBe(REPORT);
+		const answered = settle.replied("PEER_REPLY");
+		const unstamped = await IrcBus.global().send({ from: PEER_ID, to: AGENT_ID, body: PEER_BODY });
+		expect(unstamped.outcome).toBe("woken");
+		// The wake turn answers; only its automatic reply is withheld.
+		await answered;
+		await settle.turnEnded;
+		settle.release();
+		await localSession(AgentRegistry.global().get(AGENT_ID)?.session).waitForIrcReplies();
+		const inbox = child.peerInbox;
+		if (!inbox) throw new Error("Expected the run to watch the peer's inbox");
+		const nothing = Promise.withResolvers<string>();
+		setImmediate(() => nothing.resolve("nothing"));
+		const received = await Promise.race([inbox.then(message => message?.body ?? "nothing"), nothing.promise]);
+		expect(received).toBe("nothing");
 	} finally {
 		settle.release();
 		child.close();
@@ -799,7 +842,7 @@ it("relays its own run's route stop, and no text, failure or stop of another dri
 		// The wake turn's run meets the route cooling for another cause: the stop it ends on is its own.
 		child.modelRegistry.suppressSelector("mock/mock-model", Date.now() + 2 * hour, "usage: the wake turn's hours");
 		const requests = child.requests();
-		expect((await IrcBus.global().send({ from: PEER_ID, to: AGENT_ID, body: PEER_BODY })).outcome).toBe("woken");
+		expect((await IrcBus.global().send(peerMessage())).outcome).toBe("woken");
 		const own = await nthStop(2);
 		// During the settle, the parent's next follow-up takes the session and its run ends on a stop of its own: the
 		// stop the session holds when the wake turn's relay is written.
@@ -853,7 +896,7 @@ it("sends a waker a typed notice of the route stop its wake turn ended on, and n
 		// The only route cools past the wait bound: the wake turn's run ends on that stop and sends no request.
 		child.modelRegistry.suppressSelector("mock/mock-model", Date.now() + 60 * 60_000, "usage: the wake turn's hour");
 		const requests = child.requests();
-		expect((await IrcBus.global().send({ from: PEER_ID, to: AGENT_ID, body: PEER_BODY })).outcome).toBe("woken");
+		expect((await IrcBus.global().send(peerMessage())).outcome).toBe("woken");
 		const relay = await child.peerInbox;
 		await session.waitForIdle();
 		await session.waitForIrcReplies();
@@ -897,7 +940,7 @@ it("relays the wake turn's own later continuation when no other drive took the s
 	const child = await startRun({ beforeResponse: settle.beforeResponse, respond: answerWithContinuation });
 	try {
 		expect((await child.run).output).toBe(REPORT);
-		expect((await IrcBus.global().send({ from: PEER_ID, to: AGENT_ID, body: PEER_BODY })).outcome).toBe("woken");
+		expect((await IrcBus.global().send(peerMessage())).outcome).toBe("woken");
 		await settle.turnEnded;
 		settle.release();
 		expect((await child.peerInbox)?.body).toBe(ASYNC_REPLY);
@@ -912,7 +955,7 @@ it("keeps the wake turn's own later continuation when a prompt is refused before
 	const child = await startRun({ beforeResponse: settle.beforeResponse, respond: answerWithContinuation });
 	try {
 		expect((await child.run).output).toBe(REPORT);
-		expect((await IrcBus.global().send({ from: PEER_ID, to: AGENT_ID, body: PEER_BODY })).outcome).toBe("woken");
+		expect((await IrcBus.global().send(peerMessage())).outcome).toBe("woken");
 		await settle.turnEnded;
 		// The follow-up is refused in preflight: it never claims a run, so it takes nothing from the
 		// wake turn - the turn's own continuation below is still the turn's.

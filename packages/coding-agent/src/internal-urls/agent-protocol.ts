@@ -37,8 +37,8 @@ import {
 	rosterLookupDeadline,
 	settledRosterRevision,
 } from "../registry/persisted-agents";
+import { callingConversation } from "../irc/calling-conversation";
 import { enqueueSend, executeSend, isIrcEnabled, type ResolvedRecipient, resolvedRecipient } from "../irc/messaging";
-import { sessionNameOf } from "../irc/owner-report";
 import agentPromptDoc from "../prompts/internal-urls/agent.md" with { type: "text" };
 import agentProgressTemplate from "../prompts/tools/agent-url-progress.md" with { type: "text" };
 import agentSupersededTemplate from "../prompts/tools/agent-url-superseded.md" with { type: "text" };
@@ -250,6 +250,10 @@ export class AgentProtocolHandler implements ProtocolHandler {
 	async write(url: InternalUrl, content: string, context?: WriteContext): Promise<InternalWriteResult> {
 		const session = context?.session;
 		if (!session) throw new Error("agent:// messaging requires a tool session");
+		// The sender is the conversation that made the call, as the call's origin read it (the `write` tool's entry,
+		// before its progress callback). A caller that read none is read here, before any registry lookup: on a
+		// worker each lookup is a call to the main thread, between which another conversation can take the name.
+		const caller = context?.caller ?? callingConversation(session);
 		const registry = session.agentRegistry;
 		const senderId = session.getAgentId?.();
 		if (
@@ -273,9 +277,10 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		const deps = {
 			registry,
 			senderId,
-			// Read from the sending session itself, never from whatever holds the sender's name.
-			senderInstanceId: session.getAgentSession?.()?.instanceId,
-			senderSession: sessionNameOf(session.getAgentSession?.()),
+			senderInstanceId: caller.instanceId,
+			senderSession: caller.session,
+			senderRun: caller.run,
+			senderAncestors: caller.ancestors,
 			sessionFileHint: session.getSessionFile?.(),
 			storage: sessionTreeStorage(session),
 		};

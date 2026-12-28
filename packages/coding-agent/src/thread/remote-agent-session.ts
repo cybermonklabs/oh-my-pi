@@ -41,6 +41,7 @@
  * publisher reports. A closed mirror keeps its last state, rejects commands
  * with an error naming the worker, and treats `dispose` as already done.
  */
+import type { RecordedAncestor } from "../registry/agent-registry";
 import { type AgentMessage, type AgentTool, ThinkingLevel, Tokenizer } from "@oh-my-pi/pi-agent-core";
 import type { Effort, ImageContent, Model, ServiceTier, ToolResultMessage, UsageReport } from "@oh-my-pi/pi-ai";
 import { callsSettledUnseen, isSettledJobFrame } from "@oh-my-pi/pi-tui/chat/tool-execution";
@@ -157,6 +158,7 @@ export function emptyMirrorState(): SessionMirrorState {
 		sessionFile: undefined,
 		instanceId: undefined,
 		instanceChanging: false,
+		lineage: undefined,
 		sessionId: "",
 		cwd: "",
 		artifactsDir: null,
@@ -559,6 +561,10 @@ export class RemoteAgentSession implements AgentViewSession {
 
 	get instanceChanging(): boolean {
 		return this.#state.instanceChanging;
+	}
+
+	get lineage(): readonly RecordedAncestor[] | undefined {
+		return this.#state.lineage;
 	}
 
 	get model(): Model | undefined {

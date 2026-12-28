@@ -261,11 +261,15 @@ function movedReportedLine(asked: OwnerConversation): string {
 function workerOver(manager: AsyncJobManager) {
 	const state = { viaWorker: 0 };
 	const served: Record<string, (...args: never[]) => unknown> = {
-		registerDeliverySink: (ownerId: string, sink: WireDeliverySink) => {
-			const unregister = manager.registerDeliverySink(ownerId, (jobId, text, job) => {
-				state.viaWorker++;
-				return sink(jobId, text, job ? toJobWire(job) : undefined);
-			});
+		registerDeliverySink: (ownerId: string, sink: WireDeliverySink, checked: boolean) => {
+			const unregister = manager.registerDeliverySink(
+				ownerId,
+				(jobId, text, job) => {
+					state.viaWorker++;
+					return sink(jobId, text, job ? toJobWire(job) : undefined);
+				},
+				checked ? { instanceCheckedBySink: true } : undefined,
+			);
 			return async () => unregister();
 		},
 		getJob: (id: string) => {

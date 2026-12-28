@@ -118,8 +118,8 @@ type IrcWakeObserver = (records: CustomMessage[]) => ((error?: unknown) => void 
 /**
  * The session instance and run a revived agent's wake turn works under. A real turn's reply reaches
  * the wake monitor as a `message_end` of its own run, and a real send it makes carries the same run
- * (`captureSendingRun` in `irc/messaging.ts` stamps it); the relay reads both, so the stub stamps
- * both with these.
+ * (`callingConversation` in `irc/calling-conversation.ts` reads it where the call starts); the relay
+ * reads both, so the stub stamps both with these.
  */
 const WAKE_INSTANCE_KEY = "persisted-revive-instance";
 const WAKE_RUN = 1;

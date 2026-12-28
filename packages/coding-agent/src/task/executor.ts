@@ -3617,12 +3617,6 @@ interface WakeSource {
 	 * instance only. Undefined on a record without it, or for a waker no record names.
 	 */
 	fromInstance?: string;
-	/**
-	 * Whether the bus read {@link fromInstance} from the sender's name as the message entered it, instead of the
-	 * send stamping it where it started (`IrcMessage.fromInstanceGuessed`): the relay still answers it, but it
-	 * names no owner conversation that asked.
-	 */
-	instanceGuessed?: boolean;
 	/** The sender's session id and title, as its send captured them with {@link fromInstance}. */
 	fromSession?: IrcSessionName;
 }
@@ -3656,7 +3650,6 @@ function wakeSources(records: AgentMessage[], selfId: string): WakeSource[] {
 			from,
 			messageId: typeof messageId === "string" ? messageId : undefined,
 			...(fromInstance !== undefined ? { fromInstance } : {}),
-			...(details && Reflect.get(details, "fromInstanceGuessed") === true ? { instanceGuessed: true } : {}),
 			...(fromSession ? { fromSession } : {}),
 		});
 	}
@@ -3998,8 +3991,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 		// The owner conversations that asked for this turn's report, by session instance, and every ask of each, oldest
 		// first, captured where it was made: the spawn of the agent, each message that woke the turn, and each steer
 		// that joined it. A conversation keeps all of its asks: a leaf move back past one leaves the others it holds.
-		// A message or a steer that named no conversation adds none, nor does an instance the bus read from the
-		// owner's name as the message entered it (`instanceGuessed`): that is whoever held the name then.
+		// A message or a steer that named no conversation (its sender unknown) adds none.
 		const askers = new Map<string, OwnerConversation[]>();
 		const addAsk = (ask: OwnerConversation): void => {
 			const asks = askers.get(ask.instanceId);
@@ -4008,10 +4000,8 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 		};
 		if (options.spawner) addAsk(options.spawner);
 		const ownerSources = wakeSources(records, id).filter(source => source.from === ownerId);
-		const namedAsker = (source: WakeSource | undefined): string | undefined =>
-			source?.instanceGuessed ? undefined : source?.fromInstance;
 		for (const source of ownerSources) {
-			const instance = namedAsker(source);
+			const instance = source.fromInstance;
 			if (instance !== undefined) addAsk({ instanceId: instance, ...source.fromSession });
 		}
 		const ownerWoken = ownerSources.length > 0;
@@ -4060,7 +4050,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 		// The latest owner request of the turn, which a marked report answers and names: its record's message,
 		// then a consumed steer. Without one, the report no owner message asked for is the spawning conversation's.
 		const lastOwnerSource = ownerSources.at(-1);
-		const lastAsker = namedAsker(lastOwnerSource);
+		const lastAsker = lastOwnerSource?.fromInstance;
 		let ownerRequest: { conversation: OwnerConversation | undefined; messageId?: string } | undefined =
 			lastOwnerSource && {
 				conversation: lastAsker === undefined ? undefined : askers.get(lastAsker)?.at(-1),

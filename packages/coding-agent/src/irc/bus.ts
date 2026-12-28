@@ -141,6 +141,41 @@ function markTo(mark: Pick<SendMark, "toInstance"> | undefined, instance: string
 	);
 }
 
+/**
+ * Per `from` → `to`, the latest mark for each session instance the table is about, keyed by that instance (`""` when
+ * the send recorded none): the recipient's `toInstance` in an answer table, the asker's `fromInstance` in the
+ * question table. A later send for another conversation of the name never hides the latest one for this one.
+ */
+type InstanceMarkTable = Map<string, Map<string, Map<string, SendMark>>>;
+
+/** The latest mark in `table` from `from` to `to` that counts for session instance `instance` ({@link markTo}). */
+function latestMarkTo(
+	table: InstanceMarkTable,
+	from: string,
+	to: string,
+	instance: string | undefined,
+): SendMark | undefined {
+	let latest: SendMark | undefined;
+	for (const mark of table.get(from)?.get(to)?.values() ?? []) {
+		if (markTo(mark, instance) && (latest === undefined || latest.seq < mark.seq)) latest = mark;
+	}
+	return latest;
+}
+
+/**
+ * The latest of a name pair's questions (one per asking instance) that a caller of session instance `instance`
+ * owns: one it asked, or one that recorded no asker (a send by name). Without `instance`, the latest of all, the
+ * question a table keyed by the name alone kept.
+ */
+function latestQuestionOf(byAsker: Map<string, SendMark>, instance: string | undefined): SendMark | undefined {
+	let latest: SendMark | undefined;
+	for (const mark of byAsker.values()) {
+		const owned = instance === undefined || mark.fromInstance === undefined || mark.fromInstance === instance;
+		if (owned && (latest === undefined || latest.seq < mark.seq)) latest = mark;
+	}
+	return latest;
+}
+
 /** A send awaiting its delivery, and whether the bus forgot either end meanwhile (see {@link IrcBus.forgetAgent}). */
 interface InFlightSend {
 	from: string;
@@ -152,7 +187,18 @@ interface InFlightSend {
 /** Mailbox cap per agent; oldest messages are dropped beyond it. */
 const MAILBOX_CAP = 100;
 
-export type IrcSend = Omit<IrcMessage, "id" | "ts"> & { sequence?: number; run?: IrcSendRun };
+export type IrcSend = Omit<IrcMessage, "id" | "ts" | "fromInstance"> & {
+	sequence?: number;
+	run?: IrcSendRun;
+	/**
+	 * The session instance of the sender's conversation ({@link IrcMessage.fromInstance}), stamped where the send
+	 * starts. Omitted: a reserved send takes the asker its reservation carries ({@link QueuedSendOptions.fromInstance});
+	 * any other send's asker is unknown and counts for every caller by name. `null`: the sender is no conversation (a
+	 * runtime that sends under an agent's name without being one of its conversations): no asker is recorded, and the
+	 * send asks nothing a conversation of that name would be owed an answer to.
+	 */
+	fromInstance?: string | null;
+};
 
 export interface UnansweredSend {
 	to: string;
@@ -180,6 +226,12 @@ export interface QueuedSendOptions {
 	 * delivery carries ({@link IrcBus.send}).
 	 */
 	toInstances?: Record<string, string>;
+	/**
+	 * The session instance of the sending conversation, as the caller read it where the send started: the asker a
+	 * send of this reservation that names none records. Omitted, that asker is unknown. The reservation never reads
+	 * it from whatever holds `from`'s name, which can be a conversation that took the name after the send started.
+	 */
+	fromInstance?: string;
 }
 
 interface AliasProbe {
@@ -211,6 +263,11 @@ interface QueuedRecipient {
 
 interface QueuedSend {
 	from: string;
+	/**
+	 * The asker the reserving caller read where the send started ({@link QueuedSendOptions.fromInstance}): what a
+	 * send of this reservation that names none records. Undefined: unknown.
+	 */
+	fromInstance: string | undefined;
 	at: number;
 	broadcast: boolean;
 	targets: Map<string, QueuedRecipient>;
@@ -360,14 +417,17 @@ export class IrcBus implements IrcBusApi {
 	readonly #lifecycle: () => AgentLifecycleApi;
 	readonly #mailboxes = new Map<string, IrcMessage[]>();
 	readonly #waiters = new Map<string, IrcWaiter[]>();
-	/** The latest successful non-progress send per `from` → `to`; see {@link sentSince}. */
-	readonly #lastSent = new Map<string, Map<string, SendMark>>();
-	/** The latest direct (non-broadcast, non-progress) send per `from` → `to`; see {@link unansweredSends}. */
-	readonly #lastDirect = new Map<string, Map<string, SendMark>>();
-	/** The latest progress message per `from` → `to`: a promise that a reply will follow. */
-	readonly #lastProgress = new Map<string, Map<string, SendMark>>();
-	/** The latest job-carried reply per agent → owner; see {@link IrcBus.recordReply}. */
-	readonly #lastJobReply = new Map<string, Map<string, SendMark>>();
+	/** The latest successful non-progress send per `from` → each session instance of `to`; see {@link sentSince}. */
+	readonly #lastSent: InstanceMarkTable = new Map();
+	/**
+	 * The latest direct (non-broadcast, non-progress) send per `from` → `to`, for each asking session instance of
+	 * `from`; see {@link unansweredSends}.
+	 */
+	readonly #lastDirect: InstanceMarkTable = new Map();
+	/** The latest progress message per `from` → each session instance of `to`: a promise that a reply will follow. */
+	readonly #lastProgress: InstanceMarkTable = new Map();
+	/** The latest job-carried reply per agent → each session instance of its owner; see {@link IrcBus.recordReply}. */
+	readonly #lastJobReply: InstanceMarkTable = new Map();
 	/** Last {@link SendMark.seq} handed out, taken at reservation or inline send. */
 	#sendSeq = 0;
 	/** Sends awaiting their delivery; {@link forgetAgent} flags those from or to the agent it forgets. */
@@ -409,7 +469,10 @@ export class IrcBus implements IrcBusApi {
 	 * sent to that agent, so delivery, the receipt and the reply bookkeeping
 	 * all name the agent that received it.
 	 */
-	async send({ sequence, run, ...msg }: IrcSend, orderedSignal?: AbortSignal): Promise<IrcDeliveryReceipt> {
+	async send(
+		{ sequence, run, fromInstance: sentFrom, ...msg }: IrcSend,
+		orderedSignal?: AbortSignal,
+	): Promise<IrcDeliveryReceipt> {
 		const queued = sequence === undefined ? undefined : this.#queuedSends.get(sequence);
 		const leg = queued?.from === msg.from ? queued.targets.get(msg.to) : undefined;
 		if (sequence !== undefined && !leg) {
@@ -424,15 +487,16 @@ export class IrcBus implements IrcBusApi {
 			const resolved = this.#registry.get(msg.to)?.id ?? msg.to;
 			if (resolved !== msg.to && resolved === msg.from) return ownTranscriptRefusal(msg.to, resolved);
 			const toInstance = msg.toInstance ?? refInstanceId(addressed);
-			const fromInstance = msg.fromInstance ?? refInstanceId(this.#registry.get(msg.from));
+			// The asker is recorded only from evidence captured where the send starts: the sender's own stamp, or,
+			// for a reserved send, the asker its reservation carries. A send that enters the bus unstamped and
+			// unreserved carries no proof of who sent it (another conversation may hold the name by now), so its asker
+			// stays unknown and counts for every caller by name.
+			const fromInstance = sentFrom === null ? undefined : (sentFrom ?? queued?.fromInstance);
 			const message: IrcMessage = {
 				...msg,
 				to: resolved,
 				...(toInstance !== undefined ? { toInstance } : {}),
 				...(fromInstance !== undefined ? { fromInstance } : {}),
-				// Read here from whatever holds the sender's name, not stamped where the send started: it names
-				// no conversation for sure (`IrcMessage.fromInstanceGuessed`).
-				...(msg.fromInstance === undefined && fromInstance !== undefined ? { fromInstanceGuessed: true } : {}),
 				id: Snowflake.next(),
 				ts: queued?.at ?? Date.now(),
 			};
@@ -463,8 +527,9 @@ export class IrcBus implements IrcBusApi {
 				this.#recordSent(this.#lastProgress, message.from, receipt.to, { ...mark, run }, hold);
 			} else {
 				this.#recordSent(this.#lastSent, message.from, receipt.to, { ...mark, run }, hold);
-				if (!recipientForgotten && !message.broadcast && !message.wakeRelay) {
-					this.#record(this.#lastDirect, message.from, receipt.to, mark);
+				// A sender that is no conversation (`fromInstance: null`) asks no conversation's question.
+				if (!recipientForgotten && !message.broadcast && !message.wakeRelay && sentFrom !== null) {
+					this.#recordByInstance(this.#lastDirect, message.from, receipt.to, mark.fromInstance, mark);
 				}
 			}
 			return receipt;
@@ -477,13 +542,13 @@ export class IrcBus implements IrcBusApi {
 	}
 
 	#recordSent(
-		table: Map<string, Map<string, SendMark>>,
+		table: InstanceMarkTable,
 		from: string,
 		to: string,
 		mark: SendMark,
 		hold: SentMarkHold | undefined,
 	): void {
-		this.#record(table, from, to, mark);
+		this.#recordByInstance(table, from, to, mark.toInstance, mark);
 		// A later run can overwrite the latest mark while the wake is still settling.
 		if (!hold || mark.seq <= hold.afterSequence || !mark.run) return;
 		let marks = hold.marks.get(to);
@@ -497,14 +562,27 @@ export class IrcBus implements IrcBusApi {
 		if ((marks.get(key)?.seq ?? 0) < mark.seq) marks.set(key, mark);
 	}
 
-	#record(table: Map<string, Map<string, SendMark>>, from: string, to: string, mark: SendMark): void {
+	/** Keep `mark` as the latest send from `from` to `to` for session instance `instance` ({@link InstanceMarkTable}). */
+	#recordByInstance(
+		table: InstanceMarkTable,
+		from: string,
+		to: string,
+		instance: string | undefined,
+		mark: SendMark,
+	): void {
 		let sent = table.get(from);
 		if (!sent) {
 			sent = new Map();
 			table.set(from, sent);
 		}
-		// Deliveries can settle out of order; keep the latest send.
-		if ((sent.get(to)?.seq ?? 0) < mark.seq) sent.set(to, mark);
+		let byInstance = sent.get(to);
+		if (!byInstance) {
+			byInstance = new Map();
+			sent.set(to, byInstance);
+		}
+		const key = instance ?? "";
+		// Deliveries can settle out of order; keep the latest send for this instance.
+		if ((byInstance.get(key)?.seq ?? 0) < mark.seq) byInstance.set(key, mark);
 	}
 
 	/**
@@ -512,7 +590,7 @@ export class IrcBus implements IrcBusApi {
 	 * the owner instance the job's result was for (`AsyncJob.ownerInstanceId`).
 	 */
 	recordReply(from: string, to: string, toInstance?: string): void {
-		this.#record(this.#lastJobReply, from, to, {
+		this.#recordByInstance(this.#lastJobReply, from, to, toInstance, {
 			ts: Date.now(),
 			seq: ++this.#sendSeq,
 			...(toInstance !== undefined ? { toInstance } : {}),
@@ -602,9 +680,10 @@ export class IrcBus implements IrcBusApi {
 	 * `isOwnRunEvent` to check whether a send belongs to the wake turn.
 	 */
 	sentSince(from: string, to: string, sinceTs: number, toInstance?: string): boolean {
+		// No mark is no send, at every cutoff: a negative one must not read an absent mark as a timestamp.
 		return [this.#lastSent, this.#lastProgress].some(table => {
-			const mark = table.get(from)?.get(to);
-			return markTo(mark, toInstance) && (mark?.ts ?? -1) >= sinceTs;
+			const mark = latestMarkTo(table, from, to, toInstance);
+			return mark !== undefined && mark.ts >= sinceTs;
 		});
 	}
 
@@ -624,7 +703,15 @@ export class IrcBus implements IrcBusApi {
 		from: string,
 		targets: string[],
 		settled: Promise<void>,
-		{ broadcast = false, sessionFileHint, lookupRoot, wakeRelay = false, run, toInstances }: QueuedSendOptions = {},
+		{
+			broadcast = false,
+			sessionFileHint,
+			lookupRoot,
+			wakeRelay = false,
+			run,
+			toInstances,
+			fromInstance,
+		}: QueuedSendOptions = {},
 	): number {
 		const legs = new Map<string, QueuedRecipient>();
 		for (const target of targets) {
@@ -640,7 +727,7 @@ export class IrcBus implements IrcBusApi {
 			});
 		}
 		const seq = ++this.#sendSeq;
-		this.#queuedSends.set(seq, { from, at: Date.now(), broadcast, wakeRelay, targets: legs, run });
+		this.#queuedSends.set(seq, { from, fromInstance, at: Date.now(), broadcast, wakeRelay, targets: legs, run });
 		const finish = () => {
 			this.#queuedSends.delete(seq);
 			for (const [target, leg] of legs) {
@@ -794,27 +881,34 @@ export class IrcBus implements IrcBusApi {
 	 * an explicit message answers it (a job settling the turn that sent the
 	 * progress must not). "Since" is by send order, not timestamp, so an answer
 	 * to an earlier question never settles a later one sent within the same
-	 * millisecond. With `fromInstance`, the asking session instance of `from`:
-	 * a question another conversation of the name asked is not its own, and an
-	 * answer, a progress note or a reply in delivery addressed to another
-	 * conversation of the name neither answers it nor promises it a reply
-	 * (`markTo`).
+	 * millisecond.
+	 *
+	 * With `fromInstance`, the asking session instance: each name pair answers
+	 * with the latest question that instance asked (or that recorded no asker),
+	 * not with one another conversation of `from`'s name asked, whose answer goes
+	 * to that conversation. The questions are kept per asking instance, so one
+	 * another conversation asks later never hides this caller's. A replacement's
+	 * run can start in the same millisecond as its predecessor's question, so
+	 * `sinceTs` cannot tell the two apart. An answer, a progress note or a reply
+	 * in delivery addressed to another conversation of the name neither answers
+	 * the question nor promises it a reply (`markTo`); a question sent by name is
+	 * answered toward the caller. Without `fromInstance`, the latest question of
+	 * the pair, as before.
 	 */
 	unansweredSends(from: string, sinceTs: number, fromInstance?: string): UnansweredSend[] {
 		const sends = this.#lastDirect.get(from);
 		if (!sends) return [];
 		const unanswered: UnansweredSend[] = [];
-		for (const [to, sent] of sends) {
-			if (sent.ts < sinceTs) continue;
-			if (fromInstance !== undefined && sent.fromInstance !== undefined && sent.fromInstance !== fromInstance) {
-				continue;
-			}
-			// An answer counts only toward the session instance that asked (`markTo`); a question sent by name, only
-			// toward the asker's.
+		for (const [to, byAsker] of sends) {
+			const sent = latestQuestionOf(byAsker, fromInstance);
+			if (!sent || sent.ts < sinceTs) continue;
+			// An answer counts only toward the session instance that asked: the latest answer to that instance, also
+			// when the answerer has since messaged another conversation of the asker's name (`latestMarkTo`); a
+			// question sent by name, only toward the asker's.
 			const asker = sent.fromInstance ?? fromInstance;
-			const after = (table: Map<string, Map<string, SendMark>>) => {
-				const reply = table.get(to)?.get(from);
-				return markTo(reply, asker) && (reply?.seq ?? 0) > sent.seq;
+			const after = (table: InstanceMarkTable) => {
+				const reply = latestMarkTo(table, to, from, asker);
+				return reply !== undefined && reply.seq > sent.seq;
 			};
 			const promised = after(this.#lastProgress);
 			if (after(this.#lastSent) || (!promised && after(this.#lastJobReply))) continue;
