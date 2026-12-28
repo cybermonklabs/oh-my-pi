@@ -10801,7 +10801,10 @@ export class SessionManager {
 	 * that lands takes this session out of that store's queue of refused
 	 * sessions, so a content change it still owes is dropped, then sends the
 	 * sessions the same store refused and waits for those sends (see
-	 * {@link #sendRefusedSessions}).
+	 * {@link #sendRefusedSessions}). Waits until the store has no write queued
+	 * for this session or for a session this manager left
+	 * ({@link getLeftSessions}), their subagents' transcripts included, since
+	 * the process may exit next; {@link flush} waits for this session alone.
 	 */
 	close(): Promise<void> {
 		return this.#close();
@@ -10882,9 +10885,22 @@ export class SessionManager {
 				// SQL storage deletes its lease row after the release, giving up after
 				// 2 s; waiting for it lets a clean exit free the session at once. The
 				// release reports its own failure, and every write settled above.
-				// The transcripts of this session's subagents land too: the process may exit once its owner closed.
-				const artifacts = !borrowedClaim;
-				for (const file of releasing) await this.#storage.drain(file, { artifacts }).catch(() => undefined);
+				for (const file of releasing) await this.#storage.drain(file).catch(() => undefined);
+				// The transcripts of this session's subagents land too: the process may exit once its owner closed. So
+				// do those of each session this manager left, whose subagents may still write. On SQL such a write has
+				// no claim of its own, so once the left session's claim has gone nothing else at exit waits for it.
+				// All of them are looked at together, again after each wait, until nothing is queued on any: a write
+				// queued on one while this close waits for another counts. A store that cannot look at them alone is
+				// drained as a whole; a failure it reports then can be another session's, so the close does not fail.
+				if (!borrowedClaim) {
+					const closed = [...releasing].filter(file => file !== undefined);
+					if (this.#storage.drainSessions)
+						await this.#storage.drainSessions(() => [
+							...closed,
+							...this.getLeftSessions().map(left => left.file),
+						]);
+					else await this.#storage.drain().catch(() => undefined);
+				}
 				this.#forgetMoveOffs();
 			}
 		} finally {

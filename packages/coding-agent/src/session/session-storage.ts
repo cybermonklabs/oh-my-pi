@@ -1261,9 +1261,7 @@ export interface SessionStorage {
 	openWriter(path: string, options?: { flags?: "a" | "w"; onError?: (err: Error) => void }): SessionStorageWriter;
 	/**
 	 * Wait for every backing write scheduled by this storage, or with `path`
-	 * for those to that path alone, to become durably visible. With `artifacts`
-	 * also for the writes queued now under the session's artifacts directory
-	 * (its subagents' transcripts), which an owner that closes waits for.
+	 * for those to that path alone, to become durably visible.
 	 * Sync backends (file, memory) return immediately because their
 	 * writes complete in-body; async backends (Redis/SQL via
 	 * {@link IndexedSessionStorage}) await their per-path queues so a caller
@@ -1275,7 +1273,18 @@ export interface SessionStorage {
 	 * Once a later write lands, another session's failed write is never
 	 * reported to `path`'s drain.
 	 */
-	drain(path?: string, options?: { artifacts?: boolean }): Promise<void>;
+	drain(path?: string): Promise<void>;
+	/**
+	 * Wait until one look at the store finds no write queued on the session
+	 * files that `files` returns, nor on their subagents' transcripts. `files`
+	 * is called again at each look, so a session or a write added during a
+	 * wait counts too. A write of any other session is not waited for. Reports
+	 * no failure and takes none: each stays for its own path's {@link drain}.
+	 * For an owner that closes, after which the process may exit. A store
+	 * whose writes are complete when the call returns omits it. A store that
+	 * queues writes and omits it is drained as a whole at a close.
+	 */
+	drainSessions?(files: () => readonly string[]): Promise<void>;
 	/**
 	 * Resolve once this store may queue more transcript appends, or when `signal` fires; return undefined
 	 * when already admitted. Each store accounts for its own unsettled appends, not another store's.

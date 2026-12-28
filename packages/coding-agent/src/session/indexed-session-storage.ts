@@ -12,6 +12,7 @@ import {
 	childKeyName,
 	SessionLeaseLostError,
 	sessionLeaseId,
+	sessionLeaseRoot,
 	SessionWriteConflictError,
 	type SessionStorage,
 	type SessionStorageScope,
@@ -997,6 +998,30 @@ function refreshingChunkReads(
 	return reads;
 }
 
+/**
+ * Whether a key belongs to one of the sessions `files`: the session's file itself, a key under its artifacts directory
+ * as its key spells it ({@link artifactsKeyPrefix}), or any key of its lease ({@link sessionLeaseRoot}), which stays
+ * the same when the session's file moves. A subagent's file in `files` brings in itself and its own subagents, not
+ * the session it runs for nor that session's other subagents: they go on writing after it closed.
+ */
+function keysOfSessions(files: readonly string[]): (key: string) => boolean {
+	const own = new Set(files);
+	const leases = new Set<string>();
+	const prefixes: string[] = [];
+	for (const file of own) {
+		if (!file.endsWith(".jsonl")) continue;
+		const stem = file.slice(0, -".jsonl".length);
+		prefixes.push(artifactsKeyPrefix(stem));
+		const root = sessionLeaseRoot(file);
+		if (root?.stem === path.resolve(stem)) leases.add(root.id);
+	}
+	return key => {
+		if (own.has(key) || prefixes.some(prefix => key.startsWith(prefix))) return true;
+		const lease = sessionLeaseId(key);
+		return lease !== undefined && leases.has(lease);
+	};
+}
+
 export class IndexedSessionStorage implements SessionStorage {
 	/**
 	 * Sync writes only update {@link #index} and queue the remote publish, so a
@@ -1510,10 +1535,9 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * path not reported before. With `path`: wait for the ops queued on `path` alone, then report the first failure
 	 * on `path`, else a failure on another path while no write has landed on the store since it (it may be the store
 	 * refusing every write), once per path. A failure on another path after a write landed is never reported to
-	 * `path`'s drain, and a write still in flight on another path is never waited for, except with `artifacts`: then
-	 * also what is queued now on the keys under the session's name ({@link sessionLeaseId}), its subagents' transcripts.
+	 * `path`'s drain, and a write still in flight on another path is never waited for.
 	 */
-	async drain(path?: string, options?: { artifacts?: boolean }): Promise<void> {
+	async drain(path?: string): Promise<void> {
 		if (path === undefined) {
 			// Quiesce EVERY pending backend operation, not just the drain-tracked
 			// fire-and-forget publishes: an atomic write whose commit guard passed
@@ -1540,11 +1564,6 @@ export class IndexedSessionStorage implements SessionStorage {
 		// the ones queued on it before, so the last one queued settles last. With many sessions writing to one
 		// store, a moment with no write in flight on any path need not come, so other paths are not waited for.
 		await this._settlePath(path);
-		const session = options?.artifacts ? sessionLeaseId(path) : undefined;
-		if (session !== undefined) {
-			const queued = this._pathsWithQueuedWrites().filter(file => sessionLeaseId(file) === session);
-			await Promise.all(queued.map(file => this._settleQueuedNow(file)));
-		}
 		const own = this.#drainErrors.get(path);
 		this.#drainErrors.delete(path);
 		const unconfirmed = this.#unconfirmedFailure;
@@ -1556,6 +1575,22 @@ export class IndexedSessionStorage implements SessionStorage {
 			unconfirmed.reportedTo.add(path);
 			throw unconfirmed.error;
 		}
+	}
+
+	/** {@link SessionStorage.drainSessions}. */
+	async drainSessions(files: () => readonly string[]): Promise<void> {
+		for (;;) {
+			const open = this._openWork(files());
+			if (open.length === 0) return;
+			await Promise.allSettled(open);
+		}
+	}
+
+	/** What is open now on the session files `files` and their subagents' transcripts ({@link keysOfSessions}). */
+	protected _openWork(files: readonly string[]): Promise<void>[] {
+		return this._pathsWithQueuedWrites()
+			.filter(keysOfSessions(files))
+			.map(file => this._settleQueuedNow(file));
 	}
 
 	ensureDirSync(_dir: string): void {
