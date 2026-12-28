@@ -4053,6 +4053,8 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 					ownerInstanceId: string;
 					/** The entry the bound conversation asked at ({@link OwnerConversation.entryId}), when named. */
 					entryId: string | undefined;
+					/** Every entry it asked at when more than one ({@link OwnerConversation.askedAt}), one per line. */
+					askedAt: string;
 					/** The job's registration, which a rebind names; unset when the manager did not read it back. */
 					ref: AsyncJobRegistrationRef | undefined;
 					outcome: PromiseWithResolvers<AsyncJobRunResult>;
@@ -4077,11 +4079,20 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			const current = refInstanceId(holder);
 			const asker = current === undefined ? undefined : newestHeldAsk(current, holder.session);
 			if (current === undefined || !asker) return undefined;
+			// Every entry that conversation asked at, when it asked from more than one: the job stays its while its
+			// branch holds any of them (`holdsAnAsk`), so a leaf move after the turn settled that leaves the newest ask
+			// but keeps an older one does not take the report from it.
+			const entries = new Set(askers.get(current)?.flatMap(ask => (ask.entryId === undefined ? [] : [ask.entryId])));
+			const asks = entries.size > 1 ? { askedAt: [...entries] } : {};
 			// What the asker's capture did not name, the holder's session names, read while it runs that instance; the
 			// entry stays the asker's own, never the one the holder is at now: it names where the ask was made.
-			if (asker.sessionId) return { ownerInstanceId: current, ownerConversation: asker };
+			if (asker.sessionId) return { ownerInstanceId: current, ownerConversation: { ...asker, ...asks } };
 			const { entryId: _now, ...named } = conversationOf(holder.session, current) ?? asker;
-			const ownerConversation = asker.entryId === undefined ? named : { ...named, entryId: asker.entryId };
+			const ownerConversation = {
+				...named,
+				...(asker.entryId === undefined ? {} : { entryId: asker.entryId }),
+				...asks,
+			};
 			return { ownerInstanceId: current, ownerConversation };
 		};
 		const registerWakeJob = (): void => {
@@ -4122,6 +4133,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 					ownerId,
 					ownerInstanceId,
 					entryId: ownerConversation?.entryId,
+					askedAt: ownerConversation?.askedAt?.join("\n") ?? "",
 					ref: registration === undefined ? undefined : { id: jobId, registration },
 					outcome,
 				};
@@ -4146,12 +4158,20 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			const binding = ownerBinding();
 			if (!binding || binding.ownerInstanceId === NO_OWNER_CONVERSATION) return;
 			const entryId = binding.ownerConversation?.entryId;
-			if (binding.ownerInstanceId === wakeJob.ownerInstanceId && entryId === wakeJob.entryId) return;
+			const askedAt = binding.ownerConversation?.askedAt?.join("\n") ?? "";
+			if (
+				binding.ownerInstanceId === wakeJob.ownerInstanceId &&
+				entryId === wakeJob.entryId &&
+				askedAt === wakeJob.askedAt
+			) {
+				return;
+			}
 			try {
 				const rebound = manager.rebindOwnerConversation(wakeJob.ref, binding);
 				if (rebound) {
 					wakeJob.ownerInstanceId = binding.ownerInstanceId;
 					wakeJob.entryId = entryId;
+					wakeJob.askedAt = askedAt;
 				}
 			} catch (error) {
 				logger.warn("IRC wake-turn job rebind failed", {

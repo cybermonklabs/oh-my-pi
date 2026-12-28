@@ -26,6 +26,35 @@ import { IrcBus, type IrcSend, isInstanceChangedRefusal } from "./bus";
  */
 export interface OwnerConversation extends Partial<IrcSessionName> {
 	instanceId: string;
+	/**
+	 * Every entry this conversation asked at for the job it is bound to, oldest first, when it asked from more than
+	 * one: a leaf move back past one ask leaves the others, and the job stays this conversation's while its branch
+	 * holds any of them. {@link IrcSessionName.entryId} is the newest of them its branch held when it was bound.
+	 */
+	askedAt?: string[];
+}
+
+/**
+ * The entries `conversation` asked at for the job it is bound to, oldest first: each ask the binding names
+ * ({@link OwnerConversation.askedAt}), else the one entry it names. Empty when it names none.
+ */
+export function askingEntries(conversation: Pick<OwnerConversation, "entryId" | "askedAt"> | undefined): string[] {
+	if (conversation?.askedAt?.length) return conversation.askedAt;
+	return conversation?.entryId === undefined ? [] : [conversation.entryId];
+}
+
+/**
+ * Whether the conversation a job is bound to (`conversation`) still holds one of its asks, as `holdsEntry` reads its
+ * branch: some entry of {@link askingEntries} it does not deny. It holds when the binding names no entry, or when
+ * there is no `holdsEntry` to read the branch with (the check is made again where the branch is).
+ */
+export function holdsAnAsk(
+	conversation: Pick<OwnerConversation, "entryId" | "askedAt"> | undefined,
+	holdsEntry: ((entryId: string) => boolean) | undefined,
+): boolean {
+	if (!holdsEntry) return true;
+	const entries = askingEntries(conversation);
+	return entries.length === 0 || entries.some(entryId => holdsEntry(entryId) !== false);
 }
 
 /**
@@ -242,10 +271,15 @@ export async function sendUnconfirmedOwnerReport(
 			const ref = options.conversation !== undefined ? addressedRecord(AgentRegistry.global(), ownerId) : undefined;
 			const holder = refInstanceId(ref);
 			const asked = options.conversation;
-			const holdsAsk =
-				asked?.entryId !== undefined && holder === asked.instanceId
-					? await holdsEntryOf(ref?.session, asked.entryId)
-					: undefined;
+			// Whether the holder, when it is the conversation that asked, still holds one of its asks: undefined when no
+			// ask names an entry, or when the first read that does not deny it cannot be made.
+			let holdsAsk: boolean | undefined;
+			if (asked && holder === asked.instanceId) {
+				for (const entryId of askingEntries(asked)) {
+					holdsAsk = await holdsEntryOf(ref?.session, entryId);
+					if (holdsAsk !== false) break;
+				}
+			}
 			const receipt = await IrcBus.global().send(
 				unconfirmedOwnerReport(agentId, ownerId, text, options, holder, holdsAsk),
 			);

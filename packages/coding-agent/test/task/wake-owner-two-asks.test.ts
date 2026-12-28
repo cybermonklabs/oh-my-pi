@@ -15,12 +15,15 @@ import { afterEach, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
-import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import { AsyncJobManager, sinkTakesJob } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { IrcBus, type IrcSend } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { sessionNameOf } from "@oh-my-pi/pi-coding-agent/irc/owner-report";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { attachIrcWakeTurnMonitor } from "@oh-my-pi/pi-coding-agent/task/executor";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import type { IrcDeliveryReceipt } from "@oh-my-pi/pi-tui/tools/irc";
 import { withTimeout } from "@oh-my-pi/pi-utils";
 import { useRouteRows } from "../helpers/model-route-rows";
@@ -311,3 +314,75 @@ it.each(HOMES)(
 	},
 	20_000,
 );
+
+/** What a tool call of `main` reads internal URLs with; no service broker, so `proc://` lists jobs and agents only. */
+function toolSessionOf(main: AgentSession, manager: AsyncJobManager): ToolSession {
+	return {
+		cwd: rows.dir,
+		hasUI: false,
+		taskDepth: 0,
+		settings: Settings.isolated({ "launch.enabled": false }),
+		getAgentId: () => parent,
+		getAgentSession: () => main,
+		getSessionFile: () => null,
+		asyncJobManager: manager,
+	} as unknown as ToolSession;
+}
+
+/** Moves `main`'s leaf back to before the turn `prompt` started, and starts a turn on the new branch. */
+async function moveBackPast(main: AgentSession, prompt: string): Promise<void> {
+	expect((await main.navigateTree(promptEntry(main, prompt), { origin: "outside" })).cancelled).toBe(false);
+	await promptAndSettle(main, laterPrompt);
+}
+
+/**
+ * The job of a turn the conversation asked in two of its turns carries every entry it asked at
+ * (`OwnerConversation.askedAt`), so a check made after the turn settled sees each ask, not only the newest: a delivery
+ * sink (`sinkTakesJob`), and the conversation's `proc://` read. A leaf move back past the second turn only keeps the
+ * result that conversation's; the control moves back past both, and then it is not.
+ */
+it("keeps a settled report the asking conversation's while its branch holds any of its asks, not only the newest", async () => {
+	const manager = new AsyncJobManager({});
+	const main = await parentSession(manager, "this thread");
+	await promptAndSettle(main, firstPrompt);
+	const reports = reportsToParent();
+	const { live, one, two } = twiceHeldChild(manager);
+	try {
+		const first = await askFrom(main, "work for the first question");
+		expect(first.outcome).toBe("woken");
+		await withTimeout(one.ready.promise, 3_000, "the first ask did not wake the child");
+		await promptAndSettle(main, secondPrompt);
+		const second = await askFrom(main, "and a detail for the second question");
+		expect(second.outcome).toBe("injected");
+		one.go.resolve();
+		await withTimeout(two.ready.promise, 3_000, "the child did not reach its second step");
+		two.go.resolve();
+		await settle(live, manager, main, reports);
+		expect(seenBy(main)).toEqual({ marked: 0, unmarked: 1 });
+
+		const session = toolSessionOf(main, manager);
+		const sink = { instanceId: () => main.instanceId, holdsEntry: (entryId: string) => main.holdsEntry(entryId) };
+		const reads = async () => ({
+			held: { first: main.holdsEntry(first.entryId), second: main.holdsEntry(second.entryId) },
+			sinkTakes: sinkTakesJob(manager.getJob(child), sink),
+			procShows: (await InternalUrlRouter.instance().resolve(`proc://${child}`, { session })).content.includes(
+				marker,
+			),
+		});
+		await moveBackPast(main, secondPrompt);
+		expect(await reads()).toEqual({ held: { first: true, second: false }, sinkTakes: true, procShows: true });
+		// Control: back past both turns no ask is on the branch, and the result is no longer this conversation's.
+		await moveBackPast(main, firstPrompt);
+		expect(await reads()).toEqual({ held: { first: false, second: false }, sinkTakes: false, procShows: false });
+		expect(reports).toEqual([]);
+		// The binding names the newest ask the branch held when the turn settled, and every ask the conversation made.
+		expect(manager.getJob(child)?.ownerConversation).toMatchObject({
+			entryId: second.entryId,
+			askedAt: [first.entryId, second.entryId],
+		});
+	} finally {
+		one.go.resolve();
+		two.go.resolve();
+		await manager.dispose({ timeoutMs: 1_000 });
+	}
+}, 20_000);

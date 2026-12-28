@@ -5,7 +5,7 @@ import type { StructuredSubagentOutput } from "@oh-my-pi/pi-tui/tools/task";
 import type { EvalHeldAgentResult } from "@oh-my-pi/pi-tui/tools/eval";
 import type { OutputMeta } from "@oh-my-pi/pi-tui/tools/output-meta";
 import { IrcBus } from "../irc/bus";
-import { type OwnerConversation, sendUnconfirmedOwnerReport } from "../irc/owner-report";
+import { holdsAnAsk, type OwnerConversation, sendUnconfirmedOwnerReport } from "../irc/owner-report";
 import type { JobWidgetInputs, JobWidgetRegistry } from "../job-widgets/types";
 
 const DELIVERY_RETRY_BASE_MS = 500;
@@ -307,9 +307,9 @@ export const NO_OWNER_CONVERSATION = "no-owner-conversation";
 
 /**
  * Whether a sink that delivers into the conversation `sink` names may take `job`: a job bound to an owner instance
- * goes to that instance only, and, when its binding names the entry the conversation asked at, only while that
- * conversation still holds the turn that asked there. A sink that names no instance takes it (its own side checks,
- * if any).
+ * goes to that instance only, and, when its binding names the entries the conversation asked at, only while that
+ * conversation still holds a turn that asked at one of them ({@link holdsAnAsk}). A sink that names no instance takes
+ * it (its own side checks, if any).
  */
 export function sinkTakesJob(
 	job: Pick<AsyncJob, "ownerInstanceId" | "ownerConversation"> | undefined,
@@ -317,8 +317,7 @@ export function sinkTakesJob(
 ): boolean {
 	if (job?.ownerInstanceId === undefined || sink?.instanceId === undefined) return true;
 	if (sink.instanceId() !== job.ownerInstanceId) return false;
-	const entryId = job.ownerConversation?.entryId;
-	return entryId === undefined || sink.holdsEntry?.(entryId) !== false;
+	return holdsAnAsk(job.ownerConversation, sink.holdsEntry);
 }
 
 /** The routes that hand a settled job's result to its owner; see {@link AsyncJobManagerApi.claimResult}. */
@@ -405,9 +404,7 @@ function conversationRefusal(
 	) {
 		return "moved";
 	}
-	const entryId = job.ownerConversation?.entryId;
-	if (entryId !== undefined && viewer.holdsEntry?.(entryId) === false) return "left";
-	return undefined;
+	return holdsAnAsk(job.ownerConversation, viewer.holdsEntry) ? undefined : "left";
 }
 
 /** The result `job` holds, as a claim or an inspection returns it. */

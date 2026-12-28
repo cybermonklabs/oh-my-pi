@@ -151,6 +151,7 @@ import type { AdvisorConfig } from "@oh-my-pi/pi-tui/overlays/advisor-config";
 import { formatUsageResetWindow } from "@oh-my-pi/pi-tui/overlays/usage-display";
 import { type LoadAdvisorTranscriptCostsOptions, loadAdvisorTranscriptCosts } from "../advisor";
 import { type AsyncJob, AsyncJobManager, type AsyncJobManagerApi, type AsyncJobRegistrationRef } from "../async";
+import { holdsAnAsk } from "../irc/owner-report";
 import { classifyAutoPrewalk } from "../auto-prewalk/classifier";
 import { reset as resetCapabilities } from "../capability";
 import type { EffectiveExtensionRoots } from "../capability/types";
@@ -5222,16 +5223,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// A result queued before a leaf move left the turn that asked for it is not injected: its delivery
 				// fails, and the retry the manager makes finds the conversation refuses it and reports it marked.
 				// Nor is one whose claim another route (a `wait`, a kill, the marked report) took meanwhile.
-				isStale: entry => {
-					const askedAt = entry.job?.ownerConversation?.entryId;
-					return (
-						entry.epoch !== this.#asyncDeliveryEpoch ||
-						manager.isDeliverySuppressed(entry.jobId) ||
-						manager.isRegistrationRetired(entry.job?.registration) ||
-						(askedAt !== undefined && !this.holdsEntry(askedAt)) ||
-						manager.resultClaimHolder(entry.jobId) !== undefined
-					);
-				},
+				isStale: entry =>
+					entry.epoch !== this.#asyncDeliveryEpoch ||
+					manager.isDeliverySuppressed(entry.jobId) ||
+					manager.isRegistrationRetired(entry.job?.registration) ||
+					!holdsAnAsk(entry.job?.ownerConversation, entryId => this.holdsEntry(entryId)) ||
+					manager.resultClaimHolder(entry.jobId) !== undefined,
 				// The injection takes each result's claim as it builds the message, the one step that puts the result
 				// in the conversation: an entry another route won the claim of after the stale check is left out. A
 				// row gone meanwhile (or one that holds no result) has no claim to take, and nothing else can hand it over.

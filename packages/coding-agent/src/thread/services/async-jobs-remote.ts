@@ -52,6 +52,7 @@ import type {
 } from "../../async/job-manager";
 import { DELIVERY_REFUSED, reportUndeliveredOwnerResult, sinkTakesJob } from "../../async/job-manager";
 import { logger } from "@oh-my-pi/pi-utils";
+import { holdsAnAsk } from "../../irc/owner-report";
 import type { JobTextSource, JobWidgetInputs, JobWidgetRegistry } from "../../job-widgets/types";
 import type { RemoteObject } from "../rpc";
 import {
@@ -449,9 +450,8 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 	 * thread does nothing else until main answers, so that read and main's compare-and-set act as one step.
 	 */
 	claimResult(ref: AsyncJobResultRef, claimant: ResultClaimant): ResultClaim {
-		if (claimant.route !== "report" && claimant.holdsEntry) {
-			const entryId = this.getJob(ref.id)?.ownerConversation?.entryId;
-			if (entryId !== undefined && !claimant.holdsEntry(entryId)) return { won: false, reason: "left" };
+		if (claimant.route !== "report" && !holdsAnAsk(this.getJob(ref.id)?.ownerConversation, claimant.holdsEntry)) {
+			return { won: false, reason: "left" };
 		}
 		const wire: ResultClaimWire = this.#remote.callSync("claimResult", ref, {
 			route: claimant.route,
@@ -469,10 +469,8 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 
 	/** Read on main, as {@link claimResult} is; the asking turn is checked here first, on the viewer's thread. */
 	inspectResult(ref: AsyncJobResultRef, viewer: ResultViewer): ResultInspection {
-		if (viewer.holdsEntry) {
-			const entryId = this.getJob(ref.id)?.ownerConversation?.entryId;
-			if (entryId !== undefined && !viewer.holdsEntry(entryId)) return { visible: false, reason: "left" };
-		}
+		if (!holdsAnAsk(this.getJob(ref.id)?.ownerConversation, viewer.holdsEntry))
+			return { visible: false, reason: "left" };
 		return this.#remote.callSync("inspectResult", ref, { instanceId: viewer.instanceId });
 	}
 

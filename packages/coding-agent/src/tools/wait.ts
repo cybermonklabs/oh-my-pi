@@ -15,6 +15,7 @@ import type { AsyncJob, AsyncJobManagerApi } from "../async/job-manager";
 import { buildJobResult, settledJobIds, snapshotJobs, undeliveredJobs } from "../async/job-control";
 import { hasLiveOwnedService, listServicesTolerant, waitForOwnedServiceCompletion } from "../launch/services";
 import { drainPendingInbox, messageResult } from "../irc/messaging";
+import { holdsAnAsk } from "../irc/owner-report";
 import { USER_AWAIT_ID } from "../registry/agent-awaits";
 import type { AgentRegistryApi } from "../registry/agent-registry";
 import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
@@ -59,8 +60,8 @@ interface WaitWindow {
 
 /**
  * `jobs` without those that are not the conversation of `self`'s: bound to another session instance
- * (`AsyncJob.ownerInstanceId`), or asked for by a turn a leaf move took off its branch (`OwnerConversation.entryId`;
- * a handle that cannot place the entry keeps the job, and the result's claim checks it again where it can).
+ * (`AsyncJob.ownerInstanceId`), or asked for only by turns a leaf move took off its branch (`holdsAnAsk`; a handle
+ * that cannot place an entry keeps the job, and the result's claim checks it again where it can).
  */
 function forCallerInstance<T extends Pick<AsyncJob, "ownerInstanceId" | "ownerConversation">>(
 	jobs: T[],
@@ -71,8 +72,7 @@ function forCallerInstance<T extends Pick<AsyncJob, "ownerInstanceId" | "ownerCo
 		if (instanceId !== undefined && job.ownerInstanceId !== undefined && job.ownerInstanceId !== instanceId) {
 			return false;
 		}
-		const entryId = job.ownerConversation?.entryId;
-		return entryId === undefined || self?.holdsEntry?.(entryId) !== false;
+		return holdsAnAsk(job.ownerConversation, self?.holdsEntry?.bind(self));
 	});
 }
 
