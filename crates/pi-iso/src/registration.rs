@@ -462,6 +462,9 @@ fn falls_back(err: &io::Error) -> bool {
 /// `ERROR_INVALID_FUNCTION`, `ERROR_NOT_SUPPORTED`). The lock then falls back
 /// to this process, as for a lock file that cannot be created.
 fn lock_refused(err: &io::Error) -> bool {
+	if err.kind() != io::ErrorKind::Other {
+		return false;
+	}
 	#[cfg(unix)]
 	if err.raw_os_error().is_some_and(|code| {
 		code == libc::ENOLCK
