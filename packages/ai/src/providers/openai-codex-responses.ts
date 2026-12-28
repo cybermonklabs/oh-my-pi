@@ -4886,8 +4886,10 @@ export function createCodexProviderStreamError(rawEvent: Record<string, unknown>
 	}
 	const nestedError = event.error ?? event.response?.error;
 	// The code through the shared body reader (`response.status_details.error` and a wrapped error too, OpenAI's
-	// refusal by its sentence), else the error's type or the event's own code.
-	const code = AIError.responseErrorCode(rawEvent) ?? nestedError?.type ?? event.code ?? "";
+	// refusal by its sentence), else the nested error's own code or type, else the event's own code. The reader takes
+	// an `error` that is no object (`"boom"`) as the frame's error and so never reaches `response.error` behind it; the
+	// decoded `nestedError` does, as `isRetryableCodexFailureEvent` reads it, so the code agrees with `retryable`.
+	const code = AIError.responseErrorCode(rawEvent) ?? nestedError?.code ?? nestedError?.type ?? event.code ?? "";
 	const message = event.message ?? "";
 	const formattedMessage =
 		event.type === "error"
