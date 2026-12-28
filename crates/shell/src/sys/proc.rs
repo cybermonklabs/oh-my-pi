@@ -361,7 +361,6 @@ mod sys {
 	use std::{ffi::CStr, io, mem, ptr};
 
 	use bstr::BString;
-	use omp_builtins::proc_sys;
 
 	use super::{ProcInfo, ProcState};
 
@@ -407,61 +406,34 @@ mod sys {
 	}
 
 	pub fn info(pid: i32) -> Option<ProcInfo> {
-		let Some(bi) = bsdinfo(pid) else {
-			// The kernel keeps this record of another user's process from us.
-			// Such a process still links ours to their ancestors.
-			return any_users_info(pid);
-		};
+		let bi = bsdinfo(pid)?;
+		// SAFETY: plain syscall without pointer arguments.
+		let sid = unsafe { libc::getsid(pid) };
 		let name = c_name(&bi.pbi_name);
 		let name = if name.is_empty() {
 			c_name(&bi.pbi_comm)
 		} else {
 			name
 		};
-		Some(ProcInfo {
-			pid,
-			ppid: bi.pbi_ppid as i32,
-			pgid: bi.pbi_pgid as i32,
-			sid: session(pid),
-			state: state(bi.pbi_status),
-			name: BString::from(name),
-			start: start(bi.pbi_start_tvsec, bi.pbi_start_tvusec),
-		})
-	}
-
-	/// `pid` from the record that is open to every user, with the same start
-	/// time as in the full one; the name is cut to 16 bytes.
-	fn any_users_info(pid: i32) -> Option<ProcInfo> {
-		let record = proc_sys::kinfo_proc(pid)?;
-		let (seconds, micros) = record.start_time()?;
-		Some(ProcInfo {
-			pid,
-			ppid: record.ppid(),
-			pgid: record.pgid(),
-			sid: session(pid),
-			state: state(record.status()),
-			name: BString::from(record.comm()),
-			start: start(seconds, micros),
-		})
-	}
-
-	fn session(pid: i32) -> i32 {
-		// SAFETY: plain syscall without pointer arguments.
-		unsafe { libc::getsid(pid) }
-	}
-
-	const fn state(status: u32) -> ProcState {
-		match status {
+		let state = match bi.pbi_status {
 			2 => ProcState::Running,  // SRUN
 			3 => ProcState::Sleeping, // SSLEEP
 			4 => ProcState::Stopped,  // SSTOP
 			5 => ProcState::Zombie,   // SZOMB
 			_ => ProcState::Other,
-		}
-	}
-
-	const fn start(seconds: u64, micros: u64) -> u64 {
-		seconds.saturating_mul(1_000_000).saturating_add(micros)
+		};
+		Some(ProcInfo {
+			pid,
+			ppid: bi.pbi_ppid as i32,
+			pgid: bi.pbi_pgid as i32,
+			sid,
+			state,
+			name: BString::from(name),
+			start: bi
+				.pbi_start_tvsec
+				.saturating_mul(1_000_000)
+				.saturating_add(bi.pbi_start_tvusec),
+		})
 	}
 
 	pub fn now() -> io::Result<u64> {
