@@ -42,7 +42,7 @@ import { listTranscriptTree } from "../session/session-transcript-tree";
 import { AUTO_THINKING, type TaskEffort } from "@oh-my-pi/pi-tui/thinking";
 import type { AcceptedModelAlias, ToolSession } from "../tools";
 import { isIrcEnabled } from "../irc/messaging";
-import { conversationOf } from "../irc/owner-report";
+import { conversationOf, type OwnerConversation } from "../irc/owner-report";
 import { buildOutputValidator } from "../tools/output-schema-validator";
 import { trackLateCleanup } from "../utils/late-cleanup";
 import { type DiscoveryResult, discoverAgents, getAgent } from "./discovery";
@@ -907,6 +907,7 @@ function buildExecutorOptions(
 	policy: EffectiveSubagentPolicy,
 	lease: ArtifactLease,
 	id: string,
+	spawner: OwnerConversation | undefined,
 ): ExecutorOptions {
 	const { session } = request;
 	const preparedSession = policy.preparedSession;
@@ -991,8 +992,8 @@ function buildExecutorOptions(
 		preloadedCustomToolPaths: restrictToolNames ? [] : live.preloadedCustomToolPaths,
 		parentArtifactManager: preparedSession ? undefined : live.parentArtifactManager,
 		parentAgentId: session.getAgentId?.() ?? MAIN_AGENT_ID,
-		// The conversation that spawns the agent, read from its own session now: its wake turns' reports are its.
-		spawner: conversationOf(session.getAgentSession?.()),
+		// The conversation that spawns the agent, read where the spawn started: its wake turns' reports are its.
+		spawner,
 		rootSessionId: spawnRootSessionId(session),
 		parentPromptCacheKey: session.getPromptCacheKey?.(),
 		parentServiceTier: session.getServiceTierByFamily ? (session.getServiceTierByFamily() ?? null) : undefined,
@@ -1146,6 +1147,9 @@ function describeSalvagedWork(result: SingleResult): string {
  * lease or child dispatch; callers keep responsibility for their result text.
  */
 export async function runStructuredSubagent(request: StructuredSubagentRequest): Promise<StructuredSubagentResult> {
+	// The conversation that spawns the agent, read from its own session where the spawn starts, before any await
+	// (agent discovery among them): a change of conversation during one cannot make the spawn name the next one.
+	const spawner = conversationOf(request.session.getAgentSession?.());
 	const policy = await applySpawnHook(request, await resolveEffectiveSubagentPolicy(request));
 	const lease = await leaseArtifacts(request.session, request.invocationKind);
 	const cleanupArtifacts = (): Promise<void> => removeTemporaryLease(lease);
@@ -1177,7 +1181,7 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 			label: request.identity?.label ?? (request.invocationKind === "eval" ? "EvalAgent" : undefined),
 		});
 		if (policy.preparedSession === undefined) await refreshSkillsForAutoload(request.session, policy.agent);
-		const baseOptions = buildExecutorOptions(request, policy, lease, id);
+		const baseOptions = buildExecutorOptions(request, policy, lease, id, spawner);
 		baseOptions.onCleanupDeferred = completion => {
 			deferredCleanup = completion;
 		};

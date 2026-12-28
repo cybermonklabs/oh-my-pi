@@ -4,8 +4,8 @@
  * flush) the session's instance id is the one the `/new` would install, which no conversation holds yet: a spawn
  * then names no spawning conversation, so the child's later report reaches the conversation that holds the name as
  * one marked message, never as its task result. Two spawn routes: a real worker reading the main-homed parent through
- * its peer handle ("peer"), and `runStructuredSubagent` started by the parent with agent discovery held until the
- * flush ("structured"). The spawn happens before the `/new` ("after") or during it ("during").
+ * its peer handle ("peer"), and `runStructuredSubagent` started by the parent, its agent discovery held ("structured").
+ * The structured spawn reads it where it starts, before it discovers its agent.
  */
 import { afterEach, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
@@ -193,94 +193,109 @@ function spawnResult(): SingleResult {
 	};
 }
 
-for (const route of ["peer", "structured"] as const) {
-	for (const when of ["after", "during"] as const) {
-		it(`names no spawning conversation for a spawn read during the parent's /new: ${route}, ${when}`, async () => {
-			const worker = route === "peer" ? await startWorker() : undefined;
-			const manager = new AsyncJobManager({});
-			cleanups.push(() => manager.dispose({ timeoutMs: 1_000 }));
-			const main = parentSession(manager);
-			const asked = main.instanceId;
-			const flushing = Promise.withResolvers<void>();
-			const resume = Promise.withResolvers<void>();
-			cleanups.push(() => resume.resolve());
-			const flush = main.sessionManager.flush.bind(main.sessionManager);
-			vi.spyOn(main.sessionManager, "flush").mockImplementation(async () => {
-				flushing.resolve();
-				await resume.promise;
-				return flush();
-			});
-			let renewal: Promise<boolean> | undefined;
-			const startNew = async () => {
-				renewal = main.newSession();
-				await withTimeout(flushing.promise, 4_000, "the /new did not reach its flush");
-				// Held inside its instance change: the session runs the id the /new would install.
-				expect(main.instanceId).not.toBe(asked);
-			};
-			let spawner: OwnerConversation | undefined;
-			if (worker) {
-				if (when === "during") await startNew();
-				spawner = await worker.conversationOf(parent);
-			} else {
-				const discovering = Promise.withResolvers<void>();
-				const discovered = Promise.withResolvers<void>();
-				vi.spyOn(discoveryModule, "discoverAgents").mockImplementation(async () => {
-					discovering.resolve();
-					await discovered.promise;
-					return { agents: [AGENT], projectAgentsDir: null };
-				});
-				vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
-					spawner = options.spawner;
-					return spawnResult();
-				});
-				const spawning = runStructuredSubagent({
-					session: spawningToolSession(main),
-					invocationKind: "task",
-					assignment: "Inspect the target.",
-					agent: "worker",
-				});
-				await withTimeout(Promise.race([discovering.promise, spawning]), 4_000, "the spawn did not discover");
-				if (when === "during") await startNew();
-				discovered.resolve();
-				await spawning;
-			}
-			if (when === "after") {
-				// The spawn named the conversation that ran then, which the /new then ends.
-				expect(spawner?.instanceId).toBe(asked);
-				await startNew();
-			} else {
-				// The spawn read the session during its /new: the instance the /new would install is no conversation.
-				expect(spawner).toBeUndefined();
-			}
+/**
+ * When the spawn reads the spawning conversation, against the parent's `/new`: "after" (the spawn is over before the
+ * `/new` starts), "during" (the spawn starts while the `/new` is held at its flush), "discovering" (the `/new` starts
+ * while the structured spawn discovers its agent and is still held when discovery ends), "committed" (the `/new`
+ * starts and commits while the structured spawn discovers its agent). The spawn names the conversation that ran
+ * where it started, or none when it started inside the `/new`.
+ */
+const CASES = [
+	["peer", "after"],
+	["peer", "during"],
+	["structured", "after"],
+	["structured", "during"],
+	["structured", "discovering"],
+	["structured", "committed"],
+] as const;
+
+for (const [route, when] of CASES) {
+	it(`names the conversation that ran where the spawn started, never the /new's: ${route}, ${when}`, async () => {
+		const worker = route === "peer" ? await startWorker() : undefined;
+		const manager = new AsyncJobManager({});
+		cleanups.push(() => manager.dispose({ timeoutMs: 1_000 }));
+		const main = parentSession(manager);
+		const asked = main.instanceId;
+		const flushing = Promise.withResolvers<void>();
+		const resume = Promise.withResolvers<void>();
+		cleanups.push(() => resume.resolve());
+		const flush = main.sessionManager.flush.bind(main.sessionManager);
+		vi.spyOn(main.sessionManager, "flush").mockImplementation(async () => {
+			flushing.resolve();
+			await resume.promise;
+			return flush();
+		});
+		let renewal: Promise<boolean> | undefined;
+		const startNew = async () => {
+			renewal = main.newSession();
+			await withTimeout(flushing.promise, 4_000, "the /new did not reach its flush");
+			// Held inside its instance change: the session runs the id the /new would install.
+			expect(main.instanceId).not.toBe(asked);
+		};
+		const commitNew = async () => {
 			resume.resolve();
 			expect(await renewal).toBe(true);
-			expect(main.instanceId).not.toBe(asked);
-			const { live, ready, go } = heldChild(manager, {
-				spawner,
-				tools: [new YieldTool({} as never)],
-				reply: call => (call === 2 ? called("yield", { data: { result: marker } }) : { content: ["stop"] }),
+		};
+		let spawner: OwnerConversation | undefined;
+		if (worker) {
+			if (when === "during") await startNew();
+			spawner = await worker.conversationOf(parent);
+		} else {
+			const discovering = Promise.withResolvers<void>();
+			const discovered = Promise.withResolvers<void>();
+			vi.spyOn(discoveryModule, "discoverAgents").mockImplementation(async () => {
+				discovering.resolve();
+				await discovered.promise;
+				return { agents: [AGENT], projectAgentsDir: null };
 			});
-			cleanups.push(() => go.resolve());
-			const woken = await IrcBus.global().send({
-				from: parent,
-				to: child,
-				body: "progress for everyone",
-				broadcast: true,
-				fromInstance: main.instanceId,
+			vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+				spawner = options.spawner;
+				return spawnResult();
 			});
-			expect(woken.outcome).toBe("woken");
-			await withTimeout(ready.promise, 3_000, "the broadcast did not wake the child");
-			go.resolve();
-			await withTimeout(live.waitForIdle(), 5_000, "the child did not finish");
-			await withTimeout(live.waitForIrcReplies(), 5_000, "the child's relay did not settle");
-			await manager.waitForAll();
-			await manager.drainDeliveries({ filter: { ownerId: parent } });
-			await withTimeout(main.waitForIdle(), 5_000, "the parent did not finish");
-			// The conversation after the /new did not spawn the child: the report reaches it once, marked.
-			expect({
-				boundToCurrent: manager.getJob(child)?.ownerInstanceId === main.instanceId,
-				seen: seenBy(main),
-			}).toEqual({ boundToCurrent: false, seen: { marked: 1, unmarked: 0 } });
-		}, 30_000);
-	}
+			if (when === "during") await startNew();
+			const spawning = runStructuredSubagent({
+				session: spawningToolSession(main),
+				invocationKind: "task",
+				assignment: "Inspect the target.",
+				agent: "worker",
+			});
+			await withTimeout(Promise.race([discovering.promise, spawning]), 4_000, "the spawn did not discover");
+			if (when === "discovering" || when === "committed") await startNew();
+			if (when === "committed") await commitNew();
+			discovered.resolve();
+			await spawning;
+		}
+		if (when === "after") await startNew();
+		// A spawn that started inside the /new names no conversation; any other names the one that ran then, which
+		// the /new ends.
+		expect(spawner?.instanceId).toBe(when === "during" ? undefined : asked);
+		if (when !== "committed") await commitNew();
+		expect(main.instanceId).not.toBe(asked);
+		const { live, ready, go } = heldChild(manager, {
+			spawner,
+			tools: [new YieldTool({} as never)],
+			reply: call => (call === 2 ? called("yield", { data: { result: marker } }) : { content: ["stop"] }),
+		});
+		cleanups.push(() => go.resolve());
+		const woken = await IrcBus.global().send({
+			from: parent,
+			to: child,
+			body: "progress for everyone",
+			broadcast: true,
+			fromInstance: main.instanceId,
+		});
+		expect(woken.outcome).toBe("woken");
+		await withTimeout(ready.promise, 3_000, "the broadcast did not wake the child");
+		go.resolve();
+		await withTimeout(live.waitForIdle(), 5_000, "the child did not finish");
+		await withTimeout(live.waitForIrcReplies(), 5_000, "the child's relay did not settle");
+		await manager.waitForAll();
+		await manager.drainDeliveries({ filter: { ownerId: parent } });
+		await withTimeout(main.waitForIdle(), 5_000, "the parent did not finish");
+		// The conversation after the /new did not spawn the child: the report reaches it once, marked.
+		expect({
+			boundToCurrent: manager.getJob(child)?.ownerInstanceId === main.instanceId,
+			seen: seenBy(main),
+		}).toEqual({ boundToCurrent: false, seen: { marked: 1, unmarked: 0 } });
+	}, 30_000);
 }
