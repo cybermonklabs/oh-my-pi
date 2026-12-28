@@ -33,7 +33,8 @@
 		{
 			"files": ["packages/*/src/**/*.{ts,tsx}"],
 			"rules": {
-				"omp/model-route-census": "error"
+				"omp/model-route-census": "error",
+				"omp/provider-send": "error"
 			}
 		}
 	],
