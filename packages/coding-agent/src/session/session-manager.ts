@@ -3793,8 +3793,10 @@ export class SessionManager {
 	 * confirmed it (`acquireSessionClaim`, SQL storage): `held`, `refused` while
 	 * another live omp process holds it (the claim is then left unset, as for a
 	 * refused write-path claim), or `superseded` when another open or switch
-	 * replaced the session while the storage answered. It moves nothing. A
-	 * storage without `acquireSessionClaim` answers `held`.
+	 * replaced the session while the storage answered. A claim the database
+	 * could not answer within `waitMs` rejects with the storage's error, the
+	 * claim left unset. It moves nothing. A storage without
+	 * `acquireSessionClaim` answers `held`.
 	 */
 	async #holdClaim(
 		options: { waitMs?: number; onWait?: (holder: SessionClaimHolder) => void } = {},
@@ -3827,7 +3829,9 @@ export class SessionManager {
 	 * storage): a resume of a session another live process holds then moves
 	 * to a sibling with a new id (or, under `OMP_SESSION_EXCLUSIVE=1`, stops)
 	 * before any hook sees the held id. With `waitMs` it first waits that long
-	 * for the holder's lease to go or expire, `onWait` hearing the holder. Once
+	 * for the holder's lease to go or expire, `onWait` hearing the holder; a
+	 * claim the database could not answer is tried again within the same
+	 * wait, and then rejects with the storage's error, nothing written. Once
 	 * it holds the claim it reads the session again when the stored size is
 	 * not what it loaded, since another holder may have written until it let
 	 * go. Other storages claim at the first write, as before, except a

@@ -10,6 +10,7 @@
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { isSessionStoreOutage, SessionLeaseLostError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { PG_CONDITIONAL_PARAMETERS, pgOpening } from "@oh-my-pi/pi-coding-agent/session/sql-session-postgres-settings";
 import {
@@ -145,6 +146,42 @@ function forgingFence(
 		transaction: callback => client.transaction(transaction => callback(forged(transaction))),
 		end: () => client.end?.() ?? Promise.resolve(),
 		...reserveWrapped(client, forged),
+	};
+}
+
+/** The words a failing claim's client error carries: kept under the held error, printed nowhere. */
+const CLAIM_DRIVER_WORDS = "server closed the connection unexpectedly (claim probe 5f3c)";
+
+/** How many claim statements a {@link failingClaims} client may still fail, and how many it failed. */
+interface ClaimFailures {
+	left: number;
+	failed: number;
+}
+
+/**
+ * `client`, whose claim statement of `db`'s lease table (PostgreSQL's upsert, the MySQL and MariaDB insert) fails
+ * unsent with a closed connection's code while `failures.left` is above zero, as a server that ended the
+ * claimant's connection would; each failure counts `left` down and `failed` up.
+ */
+function failingClaims(client: SqlSessionStorageClient, db: LeaseDb, failures: ClaimFailures): SqlSessionStorageClient {
+	const claim = new RegExp(
+		`^(?:SET STATEMENT innodb_lock_wait_timeout = \\d+ FOR )?INSERT INTO (?:"[^"]+"\\.)?${db.leaseTable} `,
+	);
+	const code = db.adapter === "postgres" ? "ERR_POSTGRES_CONNECTION_CLOSED" : "ERR_MYSQL_CONNECTION_CLOSED";
+	const failing = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+		async unsafe(query, values) {
+			if (failures.left <= 0 || !claim.test(query)) return executor.unsafe(query, values);
+			failures.left--;
+			failures.failed++;
+			throw Object.assign(new Error(CLAIM_DRIVER_WORDS), { code });
+		},
+	});
+	return {
+		options: client.options,
+		unsafe: failing(client).unsafe,
+		transaction: callback => client.transaction(transaction => callback(failing(transaction))),
+		end: () => client.end?.() ?? Promise.resolve(),
+		...reserveWrapped(client, failing),
 	};
 }
 
@@ -1532,6 +1569,69 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			},
 			30_000,
 		);
+
+		// A claim the database could not answer holds nothing. If this regresses, an open whose claim statement met a
+		// client error goes on as if it held the session: it skips the wait for another holder and the refusal after
+		// it, and the error reaches the person only at the session's first write.
+		it("tries an open's claim again within the start-up wait after a client error, and holds the lease", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const failures: ClaimFailures = { left: 0, failed: 0 };
+			const storage = await db.open({ lease: STILL, wrap: client => failingClaims(client, db, failures) });
+			const file = sessionFile(db);
+			await storage.writeText(file, transcript(ID, "before"));
+			await storage.drain();
+			const manager = await SessionManager.open(file, path.dirname(file), storage, { suppressBreadcrumb: true });
+			failures.left = 1;
+			const outcome = await manager.claimOpenedSession({ waitMs: SESSION_OPEN_CLAIM_WAIT_MS }).then(
+				() => "opened",
+				(err: unknown) => err,
+			);
+			expect({
+				outcome,
+				failed: failures.failed,
+				file: manager.getSessionFile(),
+				leases: (await db.leases(ID)).map(lease => lease.pid),
+			}).toEqual({ outcome: "opened", failed: 1, file, leases: [process.pid] });
+			await manager.close();
+		}, 30_000);
+
+		it("refuses an open whose claim meets a client error until the wait ends, naming its codes, with nothing written", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const failures: ClaimFailures = { left: 0, failed: 0 };
+			const storage = await db.open({ lease: STILL, wrap: client => failingClaims(client, db, failures) });
+			const file = sessionFile(db);
+			await storage.writeText(file, transcript(ID, "before"));
+			await storage.drain();
+			const manager = await SessionManager.open(file, path.dirname(file), storage, { suppressBreadcrumb: true });
+			const waitMs = 3000;
+			failures.left = Number.POSITIVE_INFINITY;
+			const started = performance.now();
+			const outcome = await manager.claimOpenedSession({ waitMs }).then(
+				() => "opened",
+				(err: unknown) => err,
+			);
+			const elapsedMs = performance.now() - started;
+			failures.left = 0;
+			const code = adapter === "postgres" ? "ERR_POSTGRES_CONNECTION_CLOSED" : "ERR_MYSQL_CONNECTION_CLOSED";
+			expect({
+				refusal: String(outcome),
+				words: outcome instanceof Error ? heldDriverText(outcome) : undefined,
+				printed: Bun.inspect(outcome, { depth: 8 }).includes(CLAIM_DRIVER_WORDS),
+				triedAgain: failures.failed > 1,
+				answeredOnceTheWaitEnded: elapsedMs >= waitMs && elapsedMs < waitMs + LOCK_SLACK_MS,
+				content: (await db.row(file))?.content,
+				leases: await db.leases(ID),
+			}).toEqual({
+				refusal: `SqlDriverError: SQL client error ${code}`,
+				words: CLAIM_DRIVER_WORDS,
+				printed: false,
+				triedAgain: true,
+				answeredOnceTheWaitEnded: true,
+				content: transcript(ID, "before"),
+				leases: [],
+			});
+			await manager.close().catch(() => undefined);
+		}, 30_000);
 	});
 }
 

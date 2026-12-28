@@ -746,10 +746,13 @@ export interface SessionClaimOptions {
 export interface SessionAcquireOptions extends SessionClaimOptions {
 	/**
 	 * While another process holds the claim, wait up to this long for its
-	 * lease to go or expire, then claim. Without it a held claim refuses at
-	 * once. A SQLite claim, an OS lock that names no lease, does neither:
-	 * either way it keeps trying the lock for a moment, and never tries it
-	 * again past this (see `SQLITE_CLAIM_RELEASE_WINDOW_MS` in
+	 * lease to go or expire, then claim; while the claim statement fails (a
+	 * client error), run it again up to this long, then reject with its
+	 * error. Without it a held claim refuses at once, and a failed one
+	 * rejects. A SQLite claim of a lock another process holds, an OS lock
+	 * that names no lease, neither waits nor refuses at once: either way it
+	 * keeps trying the lock for a moment, and never tries it again past this
+	 * (see `SQLITE_CLAIM_RELEASE_WINDOW_MS` in
 	 * sql-session-storage.ts).
 	 */
 	waitMs?: number;
@@ -1240,7 +1243,9 @@ export interface SessionStorage {
 	 * {@link claimSession} for a session being opened, which answers only once
 	 * the claim is known held or refused: `null` when another process holds
 	 * it (after waiting up to `options.waitMs` for that holder's lease to go or
-	 * expire) or when `sessionPath` now holds a different session. Only SQL
+	 * expire) or when `sessionPath` now holds a different session. A claim
+	 * the database could not answer is neither: it rejects with the client's
+	 * error once `options.waitMs` has passed, and never answers held. Only SQL
 	 * storage implements it; `SessionManager` claims an opened session through
 	 * it before anything else runs, and through `claimSession` at the first
 	 * write on other backends (or at open, for a launcher-named session that

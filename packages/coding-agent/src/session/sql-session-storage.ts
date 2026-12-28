@@ -5273,10 +5273,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * hearing the holder once, and the session claimed then, all within
 	 * `waitMs`: while another process writes, PostgreSQL retries the busy
 	 * advisory lock without queuing; a claim behind a lock is refused once
-	 * its bound has passed. A claim statement that fails for another reason (the
-	 * database is unreachable) counts as held, as a file claim that cannot be
-	 * probed does: it never refuses a session, and the first write under it
-	 * runs the statement again.
+	 * its bound has passed. A claim statement that fails for another reason (a
+	 * client error: the connection ended, the database is unreachable) holds
+	 * nothing: the store drops that claim and runs a new one, a second apart,
+	 * while `waitMs` lasts, and rejects with the last statement's error, held
+	 * as every client error is (its codes, never the driver's text), once it
+	 * has passed. Without `waitMs` the first such error rejects.
 	 */
 	async acquire(
 		sessionId: string,
@@ -5303,7 +5305,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				if (await this.#ensureClaimed(claim)) return claim;
 			} catch (err) {
 				logger.debug("SqlSessionStorage could not claim a session", { sessionId, ...storeErrorFields(err) });
-				return claim;
+				// Not held: drop this registration as a refusal does, and run a new claim while the wait lasts.
+				this.release(claim, file, options.onLost, settle);
+				await this.#releases.get(claim.sessionId);
+				const remaining = deadline - performance.now();
+				if (remaining <= 0) throw err;
+				await Bun.sleep(Math.min(LEASE_WAIT_POLL_MS, remaining));
+				continue;
 			}
 			// Refused: drop this registration; a later claim starts a statement of its own.
 			// A claim another caller of this store still shares stays lost until they release it.
