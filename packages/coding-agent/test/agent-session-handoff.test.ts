@@ -16,11 +16,15 @@ import {
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import type { CompactionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
+import { answer, textOf } from "./helpers/anthropic-gateway";
+import { generateSession, KiB, MiB, type OpenedSession, openAgentSession } from "./session/resume-tail-fixture";
 
 import {
 	cfgCompactionEnabled,
@@ -1441,4 +1445,169 @@ describe("AgentSession handoff", () => {
 		const result = await session.handoff(undefined, { autoTriggered: true });
 		expect(result).toBeUndefined();
 	});
+});
+
+// A resume reads a large session from its newest compaction on: the handoff reads the stored prompt and then the
+// entries before the cut. A prompt sent while it reads must wait for the handoff's compaction as it does on a session
+// read whole, or its request carries the history the handoff replaces and not the handoff's document.
+describe("AgentSession handoff after a resume read the session from its newest compaction", () => {
+	const HANDOFF_TEXT = "## Goal\nContinue from the cold handoff";
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	/**
+	 * A session resumed from its newest compaction on, with every provider request kept. `decided` resolves once a
+	 * prompt either waits behind a handoff or reaches the provider: a test holds the handoff's reads until then.
+	 */
+	async function openCold(dir: TempDir): Promise<{ opened: OpenedSession; decided: Promise<void> }> {
+		const { file } = await generateSession(dir.path(), MiB + 200 * KiB, { lastBefore: 300 * KiB });
+		const sent = Promise.withResolvers<void>();
+		const opened = await openAgentSession(file, dir.path(), new FileSessionStorage(), {}, turn => {
+			sent.resolve();
+			return answer(turn);
+		});
+		if (opened.path !== "partial" || opened.manager.isHistoryLoaded()) {
+			await opened.close();
+			throw new Error(`Expected a resume from the newest compaction on, got a ${opened.path} open`);
+		}
+		vi.spyOn(compactionModule, "generateHandoffFromContext").mockResolvedValue(HANDOFF_TEXT);
+		const parked = Promise.withResolvers<void>();
+		const waitForCleanup = SessionMaintenance.prototype.waitForMaintenanceCleanup;
+		vi.spyOn(SessionMaintenance.prototype, "waitForMaintenanceCleanup").mockImplementation(
+			function (this: SessionMaintenance) {
+				if (this.isCompacting) parked.resolve();
+				return waitForCleanup.call(this);
+			},
+		);
+		return { opened, decided: Promise.race([parked.promise, sent.promise]) };
+	}
+
+	for (const held of ["stored prompt", "history"] as const) {
+		it(`a prompt sent while the handoff reads the ${held} reaches the provider with the handoff's document`, async () => {
+			using dir = TempDir.createSync("@pi-handoff-cold-");
+			const { opened, decided } = await openCold(dir);
+			try {
+				const { session, manager } = opened;
+				const reads: string[] = [];
+				const reading = Promise.withResolvers<void>();
+				const read = async (kind: typeof held): Promise<void> => {
+					reads.push(kind);
+					if (kind !== held) return;
+					reading.resolve();
+					await decided;
+				};
+				const loadHistory = manager.loadHistory.bind(manager);
+				vi.spyOn(manager, "loadHistory").mockImplementation(async (...args) => {
+					await read("history");
+					return loadHistory(...args);
+				});
+				const apply = session.applyPendingPrompt.bind(session);
+				vi.spyOn(session, "applyPendingPrompt").mockImplementation(async reason => {
+					if (reason === "stored prompt handoff") await read("stored prompt");
+					return apply(reason);
+				});
+
+				const handoff = session.handoff();
+				await reading.promise;
+				const prompt = session.prompt("the task after the handoff");
+				await decided;
+				await handoff;
+				await prompt;
+				await session.waitForIdle();
+
+				expect(reads).toEqual(["stored prompt", "history"]);
+				const handedOff = manager
+					.getBranch()
+					.findLast((entry): entry is CompactionEntry => entry.type === "compaction");
+				expect(handedOff?.method).toBe("handoff");
+				expect(opened.requests).toHaveLength(1);
+				const sent = textOf(opened.requests[0]?.messages);
+				expect(sent).toContain("Continue from the cold handoff");
+				expect(sent).toContain("the task after the handoff");
+			} finally {
+				await opened.close();
+			}
+		}, 60_000);
+	}
+
+	for (const [stop, error] of [
+		["the session aborts", "Harness stopped the session"],
+		["Esc aborts the handoff", "Handoff cancelled"],
+	] as const) {
+		it(`cancels a handoff when ${stop} while it reads the history`, async () => {
+			using dir = TempDir.createSync("@pi-handoff-cold-abort-");
+			const { opened } = await openCold(dir);
+			try {
+				const { session, manager } = opened;
+				const reading = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				const loadHistory = manager.loadHistory.bind(manager);
+				vi.spyOn(manager, "loadHistory").mockImplementation(async (...args) => {
+					reading.resolve();
+					await release.promise;
+					return loadHistory(...args);
+				});
+
+				const handoff = session.handoff();
+				const failure = handoff.then(
+					() => "the handoff committed",
+					(cause: unknown) => (cause instanceof Error ? cause.message : String(cause)),
+				);
+				await reading.promise;
+				// Esc stops what these report (InputController): both name the handoff from its call on.
+				expect(session.isCompacting).toBe(true);
+				expect(session.isGeneratingHandoff).toBe(true);
+				const aborted = stop === "the session aborts" ? session.abort({ reason: error }) : session.abortHandoff();
+				release.resolve();
+				await aborted;
+
+				expect(await failure).toBe(error);
+				expect(compactionModule.generateHandoffFromContext).not.toHaveBeenCalled();
+				expect(manager.getBranch().some(entry => entry.type === "compaction" && entry.method === "handoff")).toBe(
+					false,
+				);
+				expect(session.isCompacting).toBe(false);
+				expect(session.isGeneratingHandoff).toBe(false);
+			} finally {
+				await opened.close();
+			}
+		}, 60_000);
+	}
+
+	it("releases a waiting prompt when the handoff's history read fails", async () => {
+		using dir = TempDir.createSync("@pi-handoff-cold-failed-read-");
+		const { opened, decided } = await openCold(dir);
+		try {
+			const { session, manager } = opened;
+			const reading = Promise.withResolvers<void>();
+			vi.spyOn(manager, "loadHistory").mockImplementationOnce(async () => {
+				reading.resolve();
+				await decided;
+				throw new Error("history read failed");
+			});
+
+			const handoff = session.handoff();
+			const failure = handoff.then(
+				() => "the handoff committed",
+				(cause: unknown) => (cause instanceof Error ? cause.message : String(cause)),
+			);
+			await reading.promise;
+			const prompt = session.prompt("the task after the failed handoff");
+			await decided;
+			expect(await failure).toBe("history read failed");
+			await prompt;
+			await session.waitForIdle();
+
+			expect(session.isCompacting).toBe(false);
+			expect(session.isGeneratingHandoff).toBe(false);
+			expect(opened.requests).toHaveLength(1);
+			const sent = textOf(opened.requests[0]?.messages);
+			expect(sent).toContain("the task after the failed handoff");
+			expect(sent).not.toContain("Continue from the cold handoff");
+		} finally {
+			await opened.close();
+		}
+	}, 60_000);
 });

@@ -151,6 +151,7 @@ import {
 } from "./session-context";
 import { type CompactionEntry, entriesAfterLatestReset, type SessionEntry } from "./session-entries";
 import type { SessionContextBuildOptions, SessionManager } from "./session-manager";
+import type { HandoffClaim } from "./session-handoff";
 import type { ContextAnswer, ContextAnswerReader } from "./session-stats";
 import type { ShakeMode, ShakeResult } from "./shake-types";
 import { resolveSpeculationLeadTokens, SPECULATION_LEAD_MIN_TOKENS } from "./speculation-lead";
@@ -701,6 +702,13 @@ export interface SessionMaintenanceHost {
 		preserveCompaction?: boolean;
 	}): Promise<void>;
 	abortHandoff(): void;
+	/** Claim the handoff state for a manual handoff (`SessionHandoff.claim`). */
+	claimHandoff(): HandoffClaim;
+	/**
+	 * Settle the stored prompt a resume left to apply (`AgentSession.applyPendingPrompt`); undefined when none is
+	 * pending. A manual pass calls it after it claims the session, so a prompt sent meanwhile waits for the pass.
+	 */
+	applyPendingPrompt(label: string): Promise<void> | undefined;
 }
 
 /** How a model reads a snapcompact archive: whether it may read reasoning and whether it takes images. */
@@ -1680,6 +1688,8 @@ export class SessionMaintenance {
 
 		try {
 			if (ownsCompactionController) {
+				// Inside the pass's claim: a prompt sent while the stored prompt applies waits for the pass.
+				await this.#host.applyPendingPrompt("stored prompt compact");
 				// A manual compaction aborts the live turn, tool loop included. Without a
 				// resume the agent sits idle on a half-finished loop (an autoresearch run,
 				// a pending tool result) until the user types "continue" by hand.
@@ -2630,34 +2640,42 @@ export class SessionMaintenance {
 	 * history is kept per `compaction.keepRecentTokens`. Unlike `/compact`, the
 	 * live agent is not aborted; generation reads a snapshot of the live
 	 * messages through the cache-friendly side-request pipeline. Prompts wait
-	 * until the commit or failure completes.
+	 * from this call until the commit or failure completes, through the stored
+	 * prompt's apply and the history read.
 	 */
 	async handoff(customInstructions?: string, options?: SessionHandoffOptions): Promise<HandoffResult | undefined> {
 		if (this.isCompacting) throw new Error("Compaction already in progress");
 		this.cancelSpeculation();
 		const model = this.#model;
 		if (!model) throw new Error("No model selected for handoff");
-		// The handoff reads the whole branch: a session read from its newest compaction on reads the entries before
-		// the cut first, or the read meets its fence.
-		if (!this.#host.sessionManager.isHistoryLoaded()) {
-			await this.#host.sessionManager.loadHistory();
-			if (this.isCompacting) throw new Error("Compaction already in progress");
-		}
-		const entries = this.#host.sessionManager.getBranch();
-		const messageCount = entries.filter(e => e.type === "message").length;
-		if (messageCount < 2) throw new Error("Nothing to hand off (no messages yet)");
-		const compactionSettings = this.#compactionSettings;
-		const preparation = prepareCompaction(
-			entries,
-			resolveMethodSettings(compactionSettings, "handoff"),
-			model,
-			this.#tokenizer,
-		);
-		if (!preparation) throw new Error("Nothing to hand off (already compacted)");
+		// The handoff claims the session before its first await: a prompt sent while it reads waits for its compaction
+		// instead of starting on the history it replaces, and an abort cancels it from here on.
 		const cleanup = Promise.withResolvers<void>();
 		this.#handoffCleanup = cleanup.promise;
+		const claim = this.#host.claimHandoff();
 		try {
-			const result = await this.#host.generateHandoffDocument(customInstructions, options);
+			await this.#host.applyPendingPrompt("stored prompt handoff");
+			// The handoff reads the whole branch: a session read from its newest compaction on reads the entries
+			// before the cut first, or the read meets its fence.
+			if (!this.#host.sessionManager.isHistoryLoaded()) await this.#host.sessionManager.loadHistory();
+			claim.throwIfAborted();
+			// An automatic pass a live turn started during the reads owns the history.
+			if (this.#autoCompactionAbortController || this.#compactionAbortController) {
+				throw new Error("Compaction already in progress");
+			}
+			const entries = this.#host.sessionManager.getBranch();
+			const messageCount = entries.filter(e => e.type === "message").length;
+			if (messageCount < 2) throw new Error("Nothing to hand off (no messages yet)");
+			const compactionSettings = this.#compactionSettings;
+			const preparation = prepareCompaction(
+				entries,
+				resolveMethodSettings(compactionSettings, "handoff"),
+				model,
+				this.#tokenizer,
+			);
+			if (!preparation) throw new Error("Nothing to hand off (already compacted)");
+			const signal = options?.signal ? AbortSignal.any([options.signal, claim.signal]) : claim.signal;
+			const result = await this.#host.generateHandoffDocument(customInstructions, { ...options, signal });
 			if (!result) return undefined;
 			const { summary, details } = handoffSummaryFromDocument(result.document, preparation);
 			await this.#commitCompactionEntry({
@@ -2674,6 +2692,7 @@ export class SessionMaintenance {
 			});
 			return result;
 		} finally {
+			claim.release();
 			this.#handoffCleanup = undefined;
 			cleanup.resolve();
 		}

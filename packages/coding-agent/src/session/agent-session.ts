@@ -4661,6 +4661,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			continueInNewRun: source => this.#continueInNewRun(source),
 			abort: options => this.abort(options),
 			abortHandoff: () => this.abortHandoff(),
+			claimHandoff: () => this.#handoff.claim(),
+			applyPendingPrompt: label => (this.#tools.hasPendingPromptApply ? this.applyPendingPrompt(label) : undefined),
 		};
 		this.#maintenance = new SessionMaintenance(maintenanceHost);
 		this.addDisposer(
@@ -11733,11 +11735,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Compact the active session history. */
 	async compact(customInstructions?: string, options?: CompactOptions): Promise<CompactionResult> {
-		return this.#inLogContext(async () => {
-			// With no prompt to apply, the pass claims the session before this call returns, as handoff does.
-			if (this.#tools.hasPendingPromptApply) await this.applyPendingPrompt("stored prompt compact");
-			return this.#maintenance.compact(customInstructions, options);
-		});
+		// The pass claims the session before this call returns and applies a pending stored prompt inside that claim.
+		return this.#inLogContext(() => this.#maintenance.compact(customInstructions, options));
 	}
 
 	/** Cancel active manual, automatic, and handoff maintenance, preserving an optional source reason. */
@@ -18915,12 +18914,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * @returns The handoff document text, or undefined if cancelled/failed
 	 */
 	async handoff(customInstructions?: string, options?: SessionHandoffOptions): Promise<HandoffResult | undefined> {
-		return this.#inLogContext(async () => {
-			// With no prompt to apply, the handoff claims the session before this call returns: a prompt sent
-			// next waits for its compaction instead of starting on the history the handoff replaces.
-			if (this.#tools.hasPendingPromptApply) await this.applyPendingPrompt("stored prompt handoff");
-			return this.#maintenance.handoff(customInstructions, options);
-		});
+		// The handoff claims the session before this call returns and applies a pending stored prompt inside that claim:
+		// a prompt sent next waits for its compaction instead of starting on the history the handoff replaces.
+		return this.#inLogContext(() => this.#maintenance.handoff(customInstructions, options));
 	}
 
 	#isTerminalYieldToolResult(event: { toolName: string; isError?: boolean; result?: { details?: unknown } }): boolean {

@@ -57,6 +57,16 @@ export interface SessionHandoffHost {
 	missingInstructionSectionNotices(messages: readonly AgentMessage[]): AgentMessage[];
 }
 
+/** A manual handoff's hold on the session's handoff state from its call on ({@link SessionHandoff.claim}). */
+export interface HandoffClaim {
+	/** Aborted when the handoff is cancelled before its generation starts; the generation takes it as a source signal. */
+	readonly signal: AbortSignal;
+	/** Throws the error the generation would throw for that cancellation. */
+	throwIfAborted(): void;
+	/** Ends the claim; a generation already started keeps its own. */
+	release(): void;
+}
+
 /** Generates handoff documents with a cache-friendly oneshot LLM call. */
 export class SessionHandoff {
 	#handoffAbortController: AbortController | undefined;
@@ -70,6 +80,22 @@ export class SessionHandoff {
 	 */
 	abortHandoff(reason?: Error): void {
 		this.#handoffAbortController?.abort(reason);
+	}
+
+	/**
+	 * Claim the handoff state for a manual handoff before it reads the stored prompt and the history: from then on
+	 * {@link isGeneratingHandoff} reports it and {@link abortHandoff} cancels it, as during its generation.
+	 */
+	claim(): HandoffClaim {
+		const controller = new AbortController();
+		this.#handoffAbortController = controller;
+		return {
+			signal: controller.signal,
+			throwIfAborted: () => throwIfHandoffAborted(controller.signal),
+			release: () => {
+				if (this.#handoffAbortController === controller) this.#handoffAbortController = undefined;
+			},
+		};
 	}
 
 	/**

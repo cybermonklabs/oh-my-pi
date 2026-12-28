@@ -15,7 +15,9 @@ import {
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import type { CompactionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import {
 	ContextNotesTool,
 	GrepTool,
@@ -26,6 +28,8 @@ import {
 } from "@oh-my-pi/pi-coding-agent/tools";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
+import { answer, textOf } from "./helpers/anthropic-gateway";
+import { generateSession, KiB, MiB, openAgentSession } from "./session/resume-tail-fixture";
 
 import {
 	cfgCompactionAutoContinue,
@@ -337,4 +341,65 @@ describe.each([false, true])("AgentSession compaction cancellation source (exper
 			expect(JSON.stringify(session.agent.state.messages)).toContain("Preserve the rollback decision.");
 		});
 	}
+});
+
+// A resume reads a large session from its newest compaction on, and the first manual pass applies the stored prompt
+// before it reads. A prompt sent while it applies must wait for the compaction, as a prompt sent once it reads does:
+// otherwise it goes out on the history the compaction replaces, and the compaction aborts it and resumes it.
+describe("AgentSession compaction after a resume read the session from its newest compaction", () => {
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	it("a prompt sent while compaction applies the stored prompt reaches the provider once, on the compacted history", async () => {
+		using dir = TempDir.createSync("@pi-compaction-cold-");
+		const { file } = await generateSession(dir.path(), MiB + 200 * KiB, { lastBefore: 300 * KiB });
+		const sent = Promise.withResolvers<void>();
+		const opened = await openAgentSession(file, dir.path(), new FileSessionStorage(), {}, turn => {
+			sent.resolve();
+			return answer(turn);
+		});
+		try {
+			const { session, manager } = opened;
+			expect(opened.path).toBe("partial");
+			// The prompt either waits behind the pass or goes on to the provider: the apply stays held until it has.
+			const parked = Promise.withResolvers<void>();
+			const waitForCleanup = SessionMaintenance.prototype.waitForMaintenanceCleanup;
+			vi.spyOn(SessionMaintenance.prototype, "waitForMaintenanceCleanup").mockImplementation(
+				function (this: SessionMaintenance) {
+					if (this.isCompacting) parked.resolve();
+					return waitForCleanup.call(this);
+				},
+			);
+			const decided = Promise.race([parked.promise, sent.promise]);
+			const applying = Promise.withResolvers<void>();
+			const apply = session.applyPendingPrompt.bind(session);
+			vi.spyOn(session, "applyPendingPrompt").mockImplementation(async reason => {
+				if (reason === "stored prompt compact") {
+					applying.resolve();
+					await decided;
+				}
+				return apply(reason);
+			});
+
+			const compaction = session.compact();
+			await applying.promise;
+			const prompt = session.prompt("the task after the compaction");
+			await decided;
+			await compaction;
+			await prompt;
+			await session.waitForIdle();
+
+			const summary = manager
+				.getBranch()
+				.findLast((entry): entry is CompactionEntry => entry.type === "compaction")?.summary;
+			expect(summary).not.toBe("summary 1");
+			expect(opened.requests).toHaveLength(1);
+			const request = textOf(opened.requests[0]?.messages);
+			expect(request).toContain(summary?.split("\n")[0] ?? "the compaction's summary");
+			expect(request).toContain("the task after the compaction");
+		} finally {
+			await opened.close();
+		}
+	}, 60_000);
 });
