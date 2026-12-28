@@ -87,9 +87,15 @@ export class RpcSessionEventForwarder {
 	/** Ids of started, unfinished messages. External records (advisor cards, IRC) nest inside a streaming reply. */
 	#openMessageIds: string[] = [];
 	readonly #output: (frame: RpcProjectedSessionEventFrame) => void;
+	readonly #excluded: ((frame: RpcAgentSessionEventFrame) => void) | undefined;
 
-	constructor(output: (frame: RpcProjectedSessionEventFrame) => void) {
+	/** `excluded` gets each frame that the filter keeps from `output`. */
+	constructor(
+		output: (frame: RpcProjectedSessionEventFrame) => void,
+		excluded?: (frame: RpcAgentSessionEventFrame) => void,
+	) {
 		this.#output = output;
+		this.#excluded = excluded;
 	}
 
 	/** Forward only the listed event types; `null` forwards everything. Returns the active selection. */
@@ -101,7 +107,10 @@ export class RpcSessionEventForwarder {
 
 	forward(event: AgentSessionEvent): void {
 		const frame = this.#stamp(toWireEvent(event));
-		if (this.#filter && !this.#filter.has(frame.type)) return;
+		if (this.#filter && !this.#filter.has(frame.type)) {
+			this.#excluded?.(frame);
+			return;
+		}
 		if (frame.type === "message_update" && this.#messageUpdates === "delta") {
 			this.#output({
 				...frame,
