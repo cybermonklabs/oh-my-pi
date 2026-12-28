@@ -18,6 +18,7 @@ import { parseFileDiffs, parseFileHunks } from "../../commit/git/diff";
 import { openStandaloneJudge } from "../../judgment/standalone";
 import questionFile from "../../prompts/judge/git-stage.json" with { type: "json" };
 import { mapWithConcurrencyLimitAllSettled } from "../../task/parallel";
+import { topPathspec } from "../../utils/git-pathspec";
 import type { ChangedFile } from "@oh-my-pi/pi-tui/apps/git/state";
 import type { AiStageOutcome } from "@oh-my-pi/pi-tui/apps/git/git-tui";
 
@@ -100,7 +101,8 @@ export async function aiStage(options: AiStageOptions): Promise<AiStageOutcome> 
 	const { judge, close } = await openStandaloneJudge(cwd, "git_stage");
 	try {
 		onProgress?.("Reading changes…");
-		const rawDiff = tracked.length > 0 ? await repo.diffText({ files: tracked.map(file => file.path) }, signal) : "";
+		const rawDiff =
+			tracked.length > 0 ? await repo.diffText({ files: tracked.map(file => topPathspec(file.path)) }, signal) : "";
 		const deleted = new Set(tracked.flatMap(file => (file.kind === "deleted" ? [file.path] : [])));
 		const units: Unit[] = [];
 		const filePaths = new Set<string>();
