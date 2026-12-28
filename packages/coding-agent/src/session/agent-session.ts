@@ -417,6 +417,7 @@ import type {
 } from "./agent-session-types";
 import { AppendOnlyResponses } from "./append-only-responses";
 import { writeArtifact } from "./artifacts";
+import { describeThrown, FailuresAfterCommit, failureAfterCommitMessage } from "./failures-after-commit";
 import { type PowerAssertionHandle, startPowerAssertion } from "./power-assertion-backend";
 import { renderAttachmentSourceNotice } from "./attachment-source-notice";
 import { formatArtifactErrorNotice, type OutputMeta, stripOutputNotice } from "@oh-my-pi/pi-tui/tools/output-meta";
@@ -21172,7 +21173,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	async #newSession({
-		onFailureAfterCommit,
+		failuresAfterCommit,
 		...options
 	}: NewSessionOptions & SessionTransitionReporting = {}): Promise<boolean> {
 		using _transition = this.#beginSessionTransition();
@@ -21356,7 +21357,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#reportFailuresAfterCommit(
 					steps,
 					{ moved: `Started new session ${this.sessionManager.getSessionId()}`, transition: "new session" },
-					{ onFailureAfterCommit },
+					{ failuresAfterCommit },
 				);
 			}
 		}
@@ -21418,7 +21419,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				{
 					copyArtifacts: true,
 					requireIdleFor,
-					onFailureAfterCommit: options?.onFailureAfterCommit,
+					failuresAfterCommit: options?.failuresAfterCommit,
 				},
 			);
 		}
@@ -24150,8 +24151,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Tell the user about each step that failed after a session transition committed: the session stays where the
-	 * transition took it, and the transition resolves as committed. A message names the move and the failure; it goes
-	 * to `onFailureAfterCommit`, or is an `error` notice when there is none or it throws.
+	 * transition took it, and the transition resolves as committed. A message names the move and the failure. It goes
+	 * to the caller's {@link FailuresAfterCommit} when it passed one, which then shows it; otherwise it is an `error`
+	 * notice. Exactly one of the two, so the failure is neither shown twice nor dropped by both.
 	 */
 	#reportFailuresAfterCommit(
 		steps: TransitionSteps,
@@ -24159,25 +24161,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		reporting: SessionTransitionReporting | undefined,
 	): void {
 		for (const error of steps.failures) {
+			const message = failureAfterCommitMessage(what.moved, what.transition, error);
 			logger.warn("A step after a session transition committed failed", {
 				transition: what.transition,
 				sessionFile: this.sessionManager.getSessionFile(),
-				error: String(error),
+				error: describeThrown(error),
 			});
-			const cause = error instanceof Error ? error.message : String(error);
-			const message = `${what.moved}, but finishing the ${what.transition} failed: ${cause}`;
-			if (reporting?.onFailureAfterCommit) {
-				try {
-					reporting.onFailureAfterCommit(message);
-					continue;
-				} catch (callbackError) {
-					logger.warn("A session transition's onFailureAfterCommit callback threw", {
-						transition: what.transition,
-						error: String(callbackError),
-					});
-				}
-			}
-			this.emitNotice("error", message);
+			if (reporting?.failuresAfterCommit) FailuresAfterCommit.record(reporting.failuresAfterCommit, message);
+			else this.emitNotice("error", message);
 		}
 	}
 

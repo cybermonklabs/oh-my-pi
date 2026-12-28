@@ -516,6 +516,7 @@ import {
 	cfgCompactionIdleTimeoutSeconds,
 	cfgCompactionMethodOrder,
 } from "../session/context-settings";
+import { FailuresAfterCommit } from "../session/failures-after-commit";
 
 /**
  * Settings with live interactive-UI side effects, keyed by id. One coalesced listener applies
@@ -10611,9 +10612,9 @@ export class InteractiveMode implements InteractiveModeContext {
 	): Promise<void> {
 		try {
 			// Shown after the transcript rebuild below, which clears a notice the session emitted while it branched.
-			const failedAfterCommit: string[] = [];
+			const failedAfterCommit = new FailuresAfterCommit();
 			const result = await this.session.branchFromBtw(question, assistantMessage, leafId, sessionId, images, {
-				onFailureAfterCommit: message => failedAfterCommit.push(message),
+				failuresAfterCommit: failedAfterCommit,
 			});
 			if (result.cancelled) {
 				this.showStatus("/btw branch cancelled", { dim: true });
@@ -10627,7 +10628,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.showStatus(
 				result.sessionFile ? `Branched /btw to ${path.basename(result.sessionFile)}` : "Branched /btw",
 			);
-			for (const message of failedAfterCommit) this.showError(message);
+			for (const message of failedAfterCommit.messages) this.showError(message);
 		} catch (error) {
 			this.showError(`Cannot branch /btw: ${error instanceof Error ? error.message : String(error)}`);
 		}

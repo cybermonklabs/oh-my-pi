@@ -74,6 +74,7 @@ import { getEditorCommand, openInEditor } from "../../utils/external-editor";
 import { launchTerminal } from "../../subprocess/terminal-launch";
 import { approvalAnswerForChoice, approvalChoiceLabels, approvalOnceLabel } from "../../tools/approval";
 import { createExtensionAgentActions } from "../runtime-init";
+import { FailuresAfterCommit } from "../../session/failures-after-commit";
 
 const MAX_WIDGET_LINES = 10;
 
@@ -332,12 +333,12 @@ export class ExtensionUiController {
 			reload: async () => {
 				// The re-render below clears a notice the session emitted while the reload ran, so a step that failed
 				// after the reload committed is taken here and shown after it.
-				const failedAfterCommit: string[] = [];
-				await this.ctx.session.reload({ onFailureAfterCommit: message => failedAfterCommit.push(message) });
+				const failedAfterCommit = new FailuresAfterCommit();
+				await this.ctx.session.reload({ failuresAfterCommit: failedAfterCommit });
 				await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
 				await this.ctx.reloadTodos();
 				this.ctx.showStatus("Reloaded session");
-				for (const message of failedAfterCommit) this.ctx.showError(message);
+				for (const message of failedAfterCommit.messages) this.ctx.showError(message);
 			},
 			newSession: async options => {
 				await this.ctx.prepareSessionSwitch();
@@ -347,10 +348,10 @@ export class ExtensionUiController {
 				this.clearExtensionTerminalInputListeners();
 				this.clearHookWidgets();
 				// Shown after the transcript reset below, which clears a notice the session emits without this.
-				const failedAfterCommit: string[] = [];
+				const failedAfterCommit = new FailuresAfterCommit();
 				const success = await this.ctx.session.newSession({
 					parentSession: options?.parentSession,
-					onFailureAfterCommit: message => failedAfterCommit.push(message),
+					failuresAfterCommit: failedAfterCommit,
 				});
 				if (!success) {
 					return { cancelled: true };
@@ -374,15 +375,15 @@ export class ExtensionUiController {
 				]);
 				await this.ctx.reloadTodos();
 				this.ctx.ui.requestRender(true, { clearScrollback: true });
-				for (const message of failedAfterCommit) this.ctx.showError(message);
+				for (const message of failedAfterCommit.messages) this.ctx.showError(message);
 
 				return { cancelled: false };
 			},
 			branch: async entryId => {
 				await this.ctx.prepareSessionSwitch();
-				const failedAfterCommit: string[] = [];
+				const failedAfterCommit = new FailuresAfterCommit();
 				const result = await this.ctx.session.branch(entryId, {
-					onFailureAfterCommit: message => failedAfterCommit.push(message),
+					failuresAfterCommit: failedAfterCommit,
 				});
 				if (result.cancelled) {
 					return { cancelled: true };
@@ -393,15 +394,15 @@ export class ExtensionUiController {
 				await this.ctx.reloadTodos();
 				this.ctx.editor.setDraft(result.selectedText, result.selectedImages);
 				this.ctx.showStatus("Branched to new session");
-				for (const message of failedAfterCommit) this.ctx.showError(message);
+				for (const message of failedAfterCommit.messages) this.ctx.showError(message);
 
 				return { cancelled: false };
 			},
 			navigateTree: async (targetId, options) => {
-				const failedAfterCommit: string[] = [];
+				const failedAfterCommit = new FailuresAfterCommit();
 				const result = await this.ctx.session.navigateTree(targetId, {
 					summarize: options?.summarize,
-					onFailureAfterCommit: message => failedAfterCommit.push(message),
+					failuresAfterCommit: failedAfterCommit,
 				});
 				if (result.cancelled) {
 					return { cancelled: true };
@@ -414,7 +415,7 @@ export class ExtensionUiController {
 					this.ctx.editor.setDraft(result.editorText, result.editorImages);
 				}
 				this.ctx.showStatus("Navigated to selected point");
-				for (const message of failedAfterCommit) this.ctx.showError(message);
+				for (const message of failedAfterCommit.messages) this.ctx.showError(message);
 
 				return { cancelled: false };
 			},
@@ -424,14 +425,12 @@ export class ExtensionUiController {
 				this.clearHookWidgets();
 				let modelFallbackWarning: string | undefined;
 				// Shown after the re-render below, which would clear the notice the session emits without this.
-				const failedAfterCommit: string[] = [];
+				const failedAfterCommit = new FailuresAfterCommit();
 				const result = await this.ctx.session.switchSession(sessionPath, {
 					onModelFallback: warning => {
 						modelFallbackWarning = warning;
 					},
-					onFailureAfterCommit: message => {
-						failedAfterCommit.push(message);
-					},
+					failuresAfterCommit: failedAfterCommit,
 				});
 				if (!result) {
 					return { cancelled: true };
@@ -440,7 +439,7 @@ export class ExtensionUiController {
 				await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
 				await this.ctx.reloadTodos();
 				if (modelFallbackWarning) this.ctx.showWarning(modelFallbackWarning);
-				for (const message of failedAfterCommit) this.ctx.showError(message);
+				for (const message of failedAfterCommit.messages) this.ctx.showError(message);
 				return { cancelled: false };
 			},
 		};
@@ -607,12 +606,12 @@ export class ExtensionUiController {
 			waitForIdle: () => this.ctx.session.agent.waitForIdle(),
 			reload: async () => {
 				// As above: a step that failed after the reload committed is shown after the re-render.
-				const failedAfterCommit: string[] = [];
-				await this.ctx.session.reload({ onFailureAfterCommit: message => failedAfterCommit.push(message) });
+				const failedAfterCommit = new FailuresAfterCommit();
+				await this.ctx.session.reload({ failuresAfterCommit: failedAfterCommit });
 				await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
 				await this.ctx.reloadTodos();
 				this.ctx.showStatus("Reloaded session");
-				for (const message of failedAfterCommit) this.ctx.showError(message);
+				for (const message of failedAfterCommit.messages) this.ctx.showError(message);
 			},
 			newSession: async options => {
 				await this.ctx.prepareSessionSwitch();
@@ -622,10 +621,10 @@ export class ExtensionUiController {
 				this.clearExtensionTerminalInputListeners();
 				this.clearHookWidgets();
 				// As above: a step that failed after the new journal opened is shown after the transcript reset.
-				const failedAfterCommit: string[] = [];
+				const failedAfterCommit = new FailuresAfterCommit();
 				const success = await this.ctx.session.newSession({
 					parentSession: options?.parentSession,
-					onFailureAfterCommit: message => failedAfterCommit.push(message),
+					failuresAfterCommit: failedAfterCommit,
 				});
 				if (!success) {
 					return { cancelled: true };
@@ -646,15 +645,15 @@ export class ExtensionUiController {
 				]);
 				await this.ctx.reloadTodos();
 				this.ctx.ui.requestRender(true, { clearScrollback: true });
-				for (const message of failedAfterCommit) this.ctx.showError(message);
+				for (const message of failedAfterCommit.messages) this.ctx.showError(message);
 
 				return { cancelled: false };
 			},
 			branch: async entryId => {
 				await this.ctx.prepareSessionSwitch();
-				const failedAfterCommit: string[] = [];
+				const failedAfterCommit = new FailuresAfterCommit();
 				const result = await this.ctx.session.branch(entryId, {
-					onFailureAfterCommit: message => failedAfterCommit.push(message),
+					failuresAfterCommit: failedAfterCommit,
 				});
 				if (result.cancelled) {
 					return { cancelled: true };
@@ -665,15 +664,15 @@ export class ExtensionUiController {
 				await this.ctx.reloadTodos();
 				this.ctx.editor.setDraft(result.selectedText, result.selectedImages);
 				this.ctx.showStatus("Branched to new session");
-				for (const message of failedAfterCommit) this.ctx.showError(message);
+				for (const message of failedAfterCommit.messages) this.ctx.showError(message);
 
 				return { cancelled: false };
 			},
 			navigateTree: async (targetId, options) => {
-				const failedAfterCommit: string[] = [];
+				const failedAfterCommit = new FailuresAfterCommit();
 				const result = await this.ctx.session.navigateTree(targetId, {
 					summarize: options?.summarize,
-					onFailureAfterCommit: message => failedAfterCommit.push(message),
+					failuresAfterCommit: failedAfterCommit,
 				});
 				if (result.cancelled) {
 					return { cancelled: true };
@@ -686,7 +685,7 @@ export class ExtensionUiController {
 					this.ctx.editor.setDraft(result.editorText, result.editorImages);
 				}
 				this.ctx.showStatus("Navigated to selected point");
-				for (const message of failedAfterCommit) this.ctx.showError(message);
+				for (const message of failedAfterCommit.messages) this.ctx.showError(message);
 
 				return { cancelled: false };
 			},
@@ -696,14 +695,12 @@ export class ExtensionUiController {
 				this.clearHookWidgets();
 				let modelFallbackWarning: string | undefined;
 				// As above: a step that failed after the switch committed is shown after the re-render.
-				const failedAfterCommit: string[] = [];
+				const failedAfterCommit = new FailuresAfterCommit();
 				const result = await this.ctx.session.switchSession(sessionPath, {
 					onModelFallback: warning => {
 						modelFallbackWarning = warning;
 					},
-					onFailureAfterCommit: message => {
-						failedAfterCommit.push(message);
-					},
+					failuresAfterCommit: failedAfterCommit,
 				});
 				if (!result) {
 					return { cancelled: true };
@@ -711,7 +708,7 @@ export class ExtensionUiController {
 				await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
 				await this.ctx.reloadTodos();
 				if (modelFallbackWarning) this.ctx.showWarning(modelFallbackWarning);
-				for (const message of failedAfterCommit) this.ctx.showError(message);
+				for (const message of failedAfterCommit.messages) this.ctx.showError(message);
 				return { cancelled: false };
 			},
 		};

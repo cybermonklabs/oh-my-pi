@@ -151,6 +151,7 @@ import {
 	cfgTreeFilterMode,
 } from "../settings";
 import { cfgTaskAgentModelOverrides } from "../../task/settings";
+import { FailuresAfterCommit } from "../../session/failures-after-commit";
 
 /** First-use boundary for provider auth catalog and dialog components. */
 async function loadProviderAuthUi() {
@@ -1443,11 +1444,11 @@ export class SelectorController {
 		const draft = { text: this.ctx.editor.getText(), images: [...this.ctx.editor.pendingImages] };
 		// The transcript is rebuilt below, which clears a notice the session emitted while the move ran: a step that
 		// failed after the leaf moved is taken here and shown after that.
-		const failedAfterCommit: string[] = [];
+		const failedAfterCommit = new FailuresAfterCommit();
 		try {
 			const result = await this.ctx.session.navigateTree(entryId, {
 				summarize: false,
-				onFailureAfterCommit: message => failedAfterCommit.push(message),
+				failuresAfterCommit: failedAfterCommit,
 			});
 			if (result.cancelled) {
 				done();
@@ -1469,7 +1470,7 @@ export class SelectorController {
 			done();
 			if (resend) {
 				this.ctx.showStatus("Retrying the turn");
-				for (const message of failedAfterCommit) this.ctx.showError(message);
+				for (const message of failedAfterCommit.messages) this.ctx.showError(message);
 				return;
 			}
 			this.ctx.showStatus(
@@ -1482,7 +1483,7 @@ export class SelectorController {
 					},
 				},
 			);
-			for (const message of failedAfterCommit) this.ctx.showError(message);
+			for (const message of failedAfterCommit.messages) this.ctx.showError(message);
 		} catch (error) {
 			done();
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
@@ -1498,11 +1499,11 @@ export class SelectorController {
 		draft: { text: string; images: ImageContent[] } | undefined,
 	): Promise<void> {
 		if (!leafId) return;
-		const failedAfterCommit: string[] = [];
+		const failedAfterCommit = new FailuresAfterCommit();
 		try {
 			const result = await this.ctx.session.navigateTree(leafId, {
 				summarize: false,
-				onFailureAfterCommit: message => failedAfterCommit.push(message),
+				failuresAfterCommit: failedAfterCommit,
 			});
 			if (result.cancelled) {
 				this.ctx.showStatus("Navigation cancelled");
@@ -1512,7 +1513,7 @@ export class SelectorController {
 			await this.ctx.reloadTodos();
 			if (draft) this.ctx.editor.setDraft(draft.text, draft.images);
 			this.ctx.showStatus("Rewind undone");
-			for (const message of failedAfterCommit) this.ctx.showError(message);
+			for (const message of failedAfterCommit.messages) this.ctx.showError(message);
 		} catch (error) {
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
 		}
@@ -1565,9 +1566,9 @@ export class SelectorController {
 		const previous = (await this.ctx.sessionManager.isSessionOnDisk())
 			? this.ctx.sessionManager.getSessionId()
 			: undefined;
-		const failedAfterCommit: string[] = [];
+		const failedAfterCommit = new FailuresAfterCommit();
 		try {
-			if (!(await this.ctx.session.fork(entryId, { onFailureAfterCommit: m => failedAfterCommit.push(m) }))) {
+			if (!(await this.ctx.session.fork(entryId, { failuresAfterCommit: failedAfterCommit }))) {
 				this.ctx.showError("Fork failed (session not persisted or cancelled)");
 				return;
 			}
@@ -1581,7 +1582,7 @@ export class SelectorController {
 		this.ctx.showStatus(
 			previous ? `Forked into a new session · /resume ${previous} returns` : "Forked into a new session",
 		);
-		for (const message of failedAfterCommit) this.ctx.showError(message);
+		for (const message of failedAfterCommit.messages) this.ctx.showError(message);
 	}
 
 	showCopySelector(): void {
@@ -1737,7 +1738,7 @@ export class SelectorController {
 					}
 
 					// Shown after the transcript rebuild below, which clears a notice the session emitted meanwhile.
-					const failedAfterCommit: string[] = [];
+					const failedAfterCommit = new FailuresAfterCommit();
 					try {
 						let result = await this.ctx.session.navigateTree(entryId, {
 							summarize: wantsSummary,
@@ -1745,7 +1746,7 @@ export class SelectorController {
 							allowAskReopen: true,
 							// A person's `/tree` pick: input from outside the session.
 							origin: "outside",
-							onFailureAfterCommit: message => failedAfterCommit.push(message),
+							failuresAfterCommit: failedAfterCommit,
 						});
 
 						// Selecting an `ask` toolResult doesn't land the leaf directly —
@@ -1763,7 +1764,7 @@ export class SelectorController {
 								allowAskReopen: true,
 								reanswerAskResult: reanswer,
 								origin: "outside",
-								onFailureAfterCommit: message => failedAfterCommit.push(message),
+								failuresAfterCommit: failedAfterCommit,
 							});
 						}
 
@@ -1795,7 +1796,7 @@ export class SelectorController {
 							this.ctx.editor.setDraft(result.editorText, result.editorImages);
 						}
 						this.ctx.showStatus("Navigated to selected point");
-						for (const message of failedAfterCommit) this.ctx.showError(message);
+						for (const message of failedAfterCommit.messages) this.ctx.showError(message);
 
 						// Re-answering a past `ask` commits a new sibling answer but,
 						// unlike a live `ask`, leaves the agent idle. Resume it now —
@@ -2122,9 +2123,9 @@ export class SelectorController {
 
 		await this.ctx.prepareSessionSwitch();
 		// Shown after the transcript rebuild below, which clears a notice the session emitted while it moved.
-		const failedAfterCommit: string[] = [];
+		const failedAfterCommit = new FailuresAfterCommit();
 		const detached = await this.ctx.session.newSession({
-			onFailureAfterCommit: message => failedAfterCommit.push(message),
+			failuresAfterCommit: failedAfterCommit,
 		});
 		if (!detached) {
 			return false;
@@ -2140,7 +2141,7 @@ export class SelectorController {
 		await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
 		await this.ctx.reloadTodos();
 		this.ctx.ui.requestRender(true, { clearScrollback: true });
-		for (const message of failedAfterCommit) this.ctx.showError(message);
+		for (const message of failedAfterCommit.messages) this.ctx.showError(message);
 		return true;
 	}
 
@@ -2173,7 +2174,7 @@ export class SelectorController {
 		let modelFallbackWarning: string | undefined;
 		// A step that failed after the switch committed: the session is on the target, so the transcript is
 		// re-rendered for it and the failure is shown after that, as the fallback warning is.
-		const failedAfterCommit: string[] = [];
+		const failedAfterCommit = new FailuresAfterCommit();
 		// Shown after the re-render below, which would clear it; a switch that does not
 		// commit renders nothing more, so a rollback's warning shows at once.
 		let memoryWarning: string | undefined;
@@ -2191,9 +2192,7 @@ export class SelectorController {
 				onModelFallback: warning => {
 					modelFallbackWarning = warning;
 				},
-				onFailureAfterCommit: message => {
-					failedAfterCommit.push(message);
-				},
+				failuresAfterCommit: failedAfterCommit,
 			});
 		} finally {
 			if (!switched && memoryWarning) this.ctx.showWarning(memoryWarning);
@@ -2218,7 +2217,7 @@ export class SelectorController {
 		if (continuation) this.ctx.showWarning(formatSessionContinuationNotice(continuation));
 		if (modelFallbackWarning) this.ctx.showWarning(modelFallbackWarning);
 		if (memoryWarning) this.ctx.showWarning(memoryWarning);
-		for (const message of failedAfterCommit) this.ctx.showError(message);
+		for (const message of failedAfterCommit.messages) this.ctx.showError(message);
 		return true;
 	}
 

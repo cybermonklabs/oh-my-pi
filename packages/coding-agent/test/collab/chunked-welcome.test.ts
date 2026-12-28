@@ -18,6 +18,7 @@ import { COLLAB_PROTO, type CollabFrame, parseCollabLink } from "@oh-my-pi/pi-co
 import { CollabSocket } from "@oh-my-pi/pi-coding-agent/collab/relay-client";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import type { FailuresAfterCommit } from "@oh-my-pi/pi-coding-agent/session/failures-after-commit";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { installInMemoryRelay, uninstallInMemoryRelay } from "./helpers/in-memory-relay";
 
@@ -135,7 +136,7 @@ function makeFailingGuestContext(failure: Error): InteractiveModeContext {
 	} as unknown as InteractiveModeContext;
 	return ctx;
 }
-type TransitionReporting = { onFailureAfterCommit?: (message: string) => void };
+type TransitionReporting = { failuresAfterCommit?: FailuresAfterCommit };
 
 function makeCancelledSwitchGuestContext(
 	switchSession: (path: string, options?: TransitionReporting) => Promise<boolean>,
@@ -360,7 +361,7 @@ describe("collab chunked welcome (#3144)", () => {
 		const failure = "Switched to session replica, but finishing the switch failed: injected failure after the commit";
 		const guest = new CollabGuestLink(
 			makeCancelledSwitchGuestContext(async (_path, options) => {
-				options?.onFailureAfterCommit?.(failure);
+				options?.failuresAfterCommit?.add(failure);
 				return true;
 			}, events),
 		);
@@ -381,7 +382,7 @@ describe("collab chunked welcome (#3144)", () => {
 			"Started new session local, but finishing the new session failed: injected failure after the commit";
 		const newSession = async (options?: TransitionReporting) => {
 			events.push("local-new");
-			options?.onFailureAfterCommit?.(failure);
+			options?.failuresAfterCommit?.add(failure);
 			return true;
 		};
 		// A guest that joined from an unsaved session goes back to a new local session when it leaves.

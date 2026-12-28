@@ -1,7 +1,7 @@
 /**
  * A session transition that committed keeps the session where it took it, and a step after its commit that fails is
- * reported, not thrown. A TUI host that re-renders for the new state takes that failure through
- * `onFailureAfterCommit` and shows it after the re-render, which would clear a notice the session emitted meanwhile.
+ * reported, not thrown. A TUI host that re-renders for the new state takes that failure in a `FailuresAfterCommit`
+ * and shows it after the re-render, which would clear a notice the session emitted meanwhile.
  * Each row drives one re-rendering caller with a step after the commit that fails, and asserts what the user is
  * shown, in order.
  */

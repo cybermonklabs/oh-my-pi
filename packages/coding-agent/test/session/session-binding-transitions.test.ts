@@ -21,6 +21,7 @@ import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { BashRunner } from "@oh-my-pi/pi-coding-agent/session/bash-runner";
+import { FailuresAfterCommit } from "@oh-my-pi/pi-coding-agent/session/failures-after-commit";
 import { SessionAdvisors } from "@oh-my-pi/pi-coding-agent/session/session-advisors";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionMemory } from "@oh-my-pi/pi-coding-agent/session/session-memory";
@@ -1126,33 +1127,28 @@ describe("a transition publishes the agent's journal only with that journal's me
 			});
 		});
 
-		it("a switch whose host failure callback throws after its commit still resolves on B and reports the failure as a notice", async () => {
-			using tempDir = TempDir.createSync("@omp-binding-after-commit-callback-");
+		// One party shows the failure: the caller that passed a FailuresAfterCommit gets it there, and no notice repeats it.
+		it("a switch given a FailuresAfterCommit records the failure after its commit there and emits no notice", async () => {
+			using tempDir = TempDir.createSync("@omp-binding-after-commit-owner-");
 			const { b, session, peer } = await runA(tempDir);
 			failBashSettleAtCommit();
 			const notices = noticesOf(session);
-			const handed: string[] = [];
-			const outcome = await outcomeOf(
-				session.switchSession(b, {
-					onFailureAfterCommit: message => {
-						handed.push(message);
-						throw new Error("the host's failure callback failed");
-					},
-				}),
-			);
-			const message = `Switched to session ${session.sessionManager.getSessionId()}, but finishing the switch failed: injected failure after the commit`;
+			const failures = new FailuresAfterCommit();
+			const outcome = await outcomeOf(session.switchSession(b, { failuresAfterCommit: failures }));
 			expect({
 				outcome,
 				manager: session.sessionManager.getSessionFile(),
 				view: await binding(peer),
-				handed,
+				recorded: failures.messages,
 				notices,
 			}).toEqual({
 				outcome: "ran: true",
 				manager: b,
 				view: whole(b, [B_TEXT]),
-				handed: [message],
-				notices: [`error: ${message}`],
+				recorded: [
+					`Switched to session ${session.sessionManager.getSessionId()}, but finishing the switch failed: injected failure after the commit`,
+				],
+				notices: [],
 			});
 		});
 

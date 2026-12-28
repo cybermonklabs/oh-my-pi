@@ -50,6 +50,7 @@ import {
 	parseCollabLink,
 } from "./protocol";
 import { CollabSocket } from "./relay-client";
+import { FailuresAfterCommit } from "../session/failures-after-commit";
 
 /** Commands a guest may run locally; everything else is host-only. */
 export const COLLAB_GUEST_ALLOWED_COMMANDS: Record<string, true> = {
@@ -567,13 +568,11 @@ export class CollabGuestLink {
 		// keeps its model: #applyHostState mirrors the host's, which runs inference.
 		// A step that fails after the switch committed leaves the guest on the replica:
 		// it is shown once the replica's transcript is rendered, which would clear it.
-		const failedAfterCommit: string[] = [];
+		const failedAfterCommit = new FailuresAfterCommit();
 		const switched = await this.#ctx.session.switchSession(replicaPath, {
 			preserveLocalCwd: true,
 			keepModel: true,
-			onFailureAfterCommit: message => {
-				failedAfterCommit.push(message);
-			},
+			failuresAfterCommit: failedAfterCommit,
 		});
 		if (switched === false) {
 			throw new Error("Collab replica activation was cancelled");
@@ -638,7 +637,7 @@ export class CollabGuestLink {
 		this.#ctx.showStatus(
 			pending.isResync ? `Reconnected to collab session${suffix}` : `Joined collab session${suffix}`,
 		);
-		for (const message of failedAfterCommit) this.#ctx.showError(message);
+		for (const message of failedAfterCommit.messages) this.#ctx.showError(message);
 	}
 
 	#armWelcomeTimer(): void {
@@ -1071,9 +1070,9 @@ export class CollabGuestLink {
 			return;
 		}
 		// Shown after the transcript rebuild below, which clears a notice the session emitted while it moved.
-		const failedAfterCommit: string[] = [];
+		const failedAfterCommit = new FailuresAfterCommit();
 		const started = await this.#ctx.session.newSession({
-			onFailureAfterCommit: message => failedAfterCommit.push(message),
+			failuresAfterCommit: failedAfterCommit,
 		});
 		if (started === false) {
 			throw new Error("Local session restoration was cancelled");
@@ -1086,7 +1085,7 @@ export class CollabGuestLink {
 		await this.#ctx.renderInitialMessages({ clearTerminalHistory: true });
 		await this.#ctx.reloadTodos();
 		this.#ctx.ui.requestRender(true, { clearScrollback: true });
-		for (const message of failedAfterCommit) this.#ctx.showError(message);
+		for (const message of failedAfterCommit.messages) this.#ctx.showError(message);
 	}
 
 	#updateStatusSegment(): void {

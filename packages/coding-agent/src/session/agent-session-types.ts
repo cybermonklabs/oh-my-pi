@@ -41,6 +41,7 @@ import type { ExtensionPathEntry, ExtensionRunner, PreparedExtension } from "../
 import type { AgentSession } from "./agent-session";
 import type { CacheWarmer } from "./cache-warmer";
 import type { DateCwdReminderInjector } from "./date-cwd-reminder";
+import type { FailuresAfterCommit } from "./failures-after-commit";
 import type { ContextUsage } from "../extensibility/extensions/types";
 import type { SkillDescriptionCatalog } from "../extensibility/skill-descriptions";
 import type { Skill, SkillWarning } from "../extensibility/skills";
@@ -950,17 +951,18 @@ export interface ResetSessionContextResult {
 
 /**
  * The caller's side of a session transition's commit: a switch, reload, new session, branch, fork, `/btw` promotion,
- * context reset or tree navigation commits at one step, and the session stays where it took it. A transition that
- * rejects did not commit: the session stayed where it was. A step after the commit that fails does not undo it and
- * does not reject: the transition resolves as committed and reports the failure once every step ran.
+ * context reset, tree navigation or move commits at one step, and the session stays where it took it. A transition
+ * that rejects did not commit: the session, its journal and its conversation are where they were. A step after the
+ * commit that fails does not undo it and does not reject: the transition resolves as committed and reports the failure
+ * once every step ran (see {@link FailuresAfterCommit} for who shows it).
  */
 export interface SessionTransitionReporting {
 	/**
-	 * Receives one message per step that failed after the transition committed, naming the move and the failure,
-	 * instead of an `error` notice; for hosts that re-render the transcript after the transition and show it after
-	 * that. A callback that throws leaves the message to the notice.
+	 * Takes the failures of the steps after the commit, instead of an `error` notice each. The caller that passes it
+	 * shows them, once, after its own work for the transition; a host that re-renders the transcript passes one, since
+	 * the re-render would clear a notice.
 	 */
-	onFailureAfterCommit?: (message: string) => void;
+	failuresAfterCommit?: FailuresAfterCommit;
 }
 
 /** Queued user content restored to the editor. */
