@@ -901,7 +901,14 @@ interface SpendQueries {
 	 * spend row takes first, so the read sees the last committed row.
 	 */
 	rowsOf(count: number): Statement;
-	/** Delete the rows of `count` paths, bound as `@p0` to `@p<count - 1>`. */
+	/**
+	 * Delete the rows of `count` paths, bound as `@p0` to `@p<count - 1>`,
+	 * by their keys. On MySQL and MariaDB the table's primary key is forced,
+	 * as for {@link DialectQueries.deleteRowsOf}: with most spend rows under
+	 * a deleted directory MySQL 8.4 and MariaDB 11.8 planned the statement as
+	 * a scan of the spend table, which at REPEATABLE READ locked every spend
+	 * row until COMMIT.
+	 */
 	deleteOf(count: number): Statement;
 	/**
 	 * `readSpend` of `count` paths, bound as `@p0` to `@p<count - 1>`: each
@@ -3657,7 +3664,7 @@ function buildQueries(
 						`f.mtime_ms AS mtime_ms FROM ${spends} AS s LEFT JOIN ${table} AS f ON f.path = s.path ` +
 						`WHERE s.path IN (${inList("p", count)})`,
 				),
-			deleteOf: count => sql(`DELETE FROM ${spends} WHERE path IN (${inList("p", count)})`),
+			deleteOf: count => sql(`${forcedDelete(spends, `${name}_spend`)} WHERE path IN (${inList("p", count)})`),
 			read: count =>
 				sql(
 					"SELECT f.path AS path, f.byte_len AS byte_len, f.mtime_ms AS mtime_ms, s.summary AS summary, " +

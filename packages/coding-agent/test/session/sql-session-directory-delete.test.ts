@@ -2,6 +2,7 @@ import { expect, it } from "bun:test";
 import { SQL } from "bun";
 import { SessionWriteConflictError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type {
+	SqlSessionStorage,
 	SqlSessionStorageClient,
 	SqlSessionStorageTransaction,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
@@ -9,6 +10,7 @@ import {
 	gatedClient,
 	type GatedClient,
 	LEASE_BACKENDS,
+	type LeaseDb,
 	openLeaseDb,
 	reserveWrapped,
 	transcript,
@@ -677,6 +679,258 @@ for (const share of [95, 99]) {
 				expect(await db.paths()).toEqual(outside);
 			} finally {
 				await writer.end();
+			}
+		},
+		60_000,
+	);
+}
+
+// Every statement a directory delete sends through the store's client, on MySQL and MariaDB at both isolation levels,
+// over a store whose tables hold hundreds of rows, most of them under the deleted directory. Each statement that takes
+// row locks (a DELETE, an UPDATE, a locking read) is EXPLAINed on its own connection, in its transaction, just before
+// it runs, and must read every table by a key: a scan of the table (ALL) or of a whole key (index), or a read with no
+// key, locks rows outside the directory until the delete commits. The rows above each guard one statement; this one
+// guards the statements nobody listed. Before it, the delete of the spend rows (`DELETE FROM <table>_spend WHERE path
+// IN (…)`) was planned as ALL on MySQL 8.4 and MariaDB 11.8.
+
+/** A statement the store sent, and the plan EXPLAIN gave it just before it ran when it takes row locks. */
+interface AuditedStatement extends SentStatement {
+	plan?: Array<Record<string, unknown>>;
+}
+
+/** A statement that takes row locks on MySQL or MariaDB: a DELETE, an UPDATE or a locking read. */
+const TAKES_ROW_LOCKS = /^(?:DELETE|UPDATE)\b|\b(?:FOR UPDATE|FOR SHARE|LOCK IN SHARE MODE)(?: NOWAIT| SKIP LOCKED)?$/i;
+
+/**
+ * `client`, which, while `on()`, records every statement the store sends through it (alone, in a transaction, or on a
+ * reserved connection) into `into`, EXPLAINs each one that takes row locks on the same connection just before it
+ * runs, and records each transaction's isolation level into `levels`.
+ */
+function audited(
+	client: SqlSessionStorageClient,
+	into: AuditedStatement[],
+	levels: string[],
+	on: () => boolean,
+): SqlSessionStorageClient {
+	const exec = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+		async unsafe(query, values) {
+			if (on()) {
+				const sent: AuditedStatement = { sql: query, values: [...(values ?? [])] };
+				if (TAKES_ROW_LOCKS.test(query.trim()))
+					sent.plan = (await executor.unsafe(`EXPLAIN ${query}`, values)) as AuditedStatement["plan"];
+				into.push(sent);
+			}
+			return executor.unsafe(query, values);
+		},
+	});
+	return {
+		options: client.options,
+		unsafe: (query, values) => exec(client).unsafe(query, values),
+		transaction: callback =>
+			client.transaction(async transaction => {
+				if (on()) {
+					const [row] = (await transaction.unsafe("SELECT @@session.transaction_isolation AS level")) as Array<
+						Record<string, unknown>
+					>;
+					levels.push(String(row?.level).replaceAll("-", " "));
+				}
+				return callback(exec(transaction));
+			}),
+		end: () => client.end?.() ?? Promise.resolve(),
+		...reserveWrapped(client, exec),
+	};
+}
+
+/** The session rows outside the deleted directory, written with their spend rows: one sorts before it, one after. */
+const AROUND = ["/outer/left.jsonl", "/z/right.jsonl"];
+/** 399 more session rows under the directory, each with a part, a spend row, a reference and an id row. */
+const BULK = Array.from({ length: 399 }, (_, index) => `${STEM}/bulk/${String(index).padStart(4, "0")}.jsonl`);
+
+/**
+ * Fill `store` for a directory delete of {@link FILE}: the session, {@link UNDER}, {@link BESIDE} and {@link AROUND}
+ * written through the store with a reference to one blob, {@link BULK} and a staged part under the directory inserted
+ * beside them, a spend row for every session row, and fresh statistics on every table. Returns the paths outside the
+ * directory, which the delete keeps.
+ */
+async function fillDirectory(db: LeaseDb, store: SqlSessionStorage): Promise<string[]> {
+	const image = Buffer.alloc(2048, 9);
+	const hash = new Bun.SHA256().update(image).digest("hex");
+	store.blobTier.store(hash, image, "image/png");
+	await store.drain();
+	for (const file of [FILE, ...UNDER, ...BESIDE, ...AROUND])
+		await store.writeText(file, transcript(ID, `blob:sha256:${hash}`));
+	await store.drain();
+	const insert = async (relation: string, columns: string, row: (path: string, index: number) => unknown[]) => {
+		const width = row(BULK[0] ?? "", 0).length;
+		for (let start = 0; start < BULK.length; start += 100) {
+			const batch = BULK.slice(start, start + 100);
+			const tuples = batch.map(
+				(_, index) =>
+					`(${Array.from({ length: width }, (_, column) => `@${index * width + column + 1}`).join(", ")})`,
+			);
+			await db.sql(
+				`INSERT INTO ${relation} (${columns}) VALUES ${tuples.join(", ")}`,
+				batch.flatMap((path, index) => row(path, start + index)),
+			);
+		}
+	};
+	await insert(db.table, "path, content, mtime_ms, byte_len", path => [path, "", 0, 0]);
+	await insert(`${db.table}_parts`, "path, start_offset, content", path => [path, 0, ""]);
+	await insert(`${db.table}_refs`, "path, sha256", path => [path, hash]);
+	await insert(`${db.table}_ids`, "path, session_id", (_, index) => [
+		BULK[index],
+		`01a1f600-0000-7000-8000-${String(index).padStart(12, "0")}`,
+	]);
+	await db.sql(`INSERT INTO ${db.table}_parts (path, start_offset, content) VALUES (@1, 0, 'staged')`, [
+		`${STEM}/Unpublished.jsonl#staging-1796462400000-dead`,
+	]);
+	const spendRows = [...BULK, FILE, ...UNDER, ...BESIDE, ...AROUND];
+	for (let start = 0; start < spendRows.length; start += 100) {
+		const batch = spendRows.slice(start, start + 100);
+		await db.sql(
+			`INSERT IGNORE INTO ${db.table}_spend (path, summary, mtime) VALUES ${batch.map((_, index) => `(@${index + 1}, '{}', 0)`).join(", ")}`,
+			batch,
+		);
+	}
+	for (const suffix of ["", "_parts", "_refs", "_ids", "_spend"]) await db.sql(`ANALYZE TABLE ${db.table}${suffix}`);
+	return [...BESIDE, ...AROUND].sort();
+}
+
+/** The statements of `audited` whose plan reads a table by a scan (ALL), a scan of a whole key (index) or no key. */
+function scanningStatements(audited: readonly AuditedStatement[]): string[] {
+	return audited
+		.filter(({ plan }) =>
+			plan?.some(row => row.table !== null && (["ALL", "index"].includes(String(row.type)) || row.key === null)),
+		)
+		.map(
+			({ sql, plan }) =>
+				`${sql.slice(0, 100)} :: ${plan?.map(row => `${row.table}:${row.type}:${row.key}`).join(" ")}`,
+		);
+}
+
+for (const isolation of ["READ COMMITTED", "REPEATABLE READ"] as const) {
+	it.skipIf(!process.env.OMP_TEST_SQL_MYSQL_URL)(
+		`every statement of a directory delete that takes row locks reads each table by a key, on mysql at ${isolation}`,
+		async () => {
+			await using db = await openLeaseDb("mysql", process.env.OMP_TEST_SQL_MYSQL_URL ?? "");
+			const [global] = await db.sql("SELECT @@global.transaction_isolation AS level");
+			const before = String(global?.level).replaceAll("-", " ");
+			await db.sql(`SET GLOBAL TRANSACTION ISOLATION LEVEL ${isolation}`);
+			try {
+				const statements: AuditedStatement[] = [];
+				const levels: string[] = [];
+				let on = false;
+				const store = await db.open({
+					claims: false,
+					wrap: client => audited(client, statements, levels, () => on),
+				});
+				const outside = await fillDirectory(db, store);
+				on = true;
+				await store.deleteSessionWithArtifacts(FILE);
+				await store.drain();
+				on = false;
+				const locking = statements.filter(({ plan }) => plan !== undefined);
+				// Each table that held rows under the directory, and whether a locking statement of the delete named it.
+				const tables = Object.fromEntries(
+					["", "_parts", "_refs", "_ids", "_spend"].map(suffix => [
+						`${db.table}${suffix}`,
+						locking.some(({ sql }) => new RegExp(`\\b${db.table}${suffix}\\b`).test(sql)),
+					]),
+				);
+				const shapes: Record<string, number> = {};
+				for (const { sql, plan } of locking) {
+					const key = `${sql.slice(0, 80)} :: ${plan?.map(row => `${row.table}:${row.type}:${row.key}:${row.rows}`).join(" ")}`;
+					shapes[key] = (shapes[key] ?? 0) + 1;
+				}
+				console.log(
+					"DIRECTORY_DELETE_STATEMENTS",
+					JSON.stringify({
+						server: db.server,
+						isolation,
+						captured: statements.length,
+						locking: locking.length,
+						levels: [...new Set(levels)],
+						tables,
+						shapes,
+					}),
+				);
+				// An empty capture is no pass: the delete sent statements, some taking row locks on each table it cleared.
+				expect(statements.length).toBeGreaterThan(0);
+				expect(locking.length).toBeGreaterThan(0);
+				expect(Object.values(tables).every(Boolean)).toBe(true);
+				expect([...new Set(levels)]).toEqual([isolation]);
+				expect(scanningStatements(locking)).toEqual([]);
+				expect((await db.paths()).sort()).toEqual(outside);
+				for (const suffix of ["_parts", "_spend", "_refs", "_ids"]) {
+					const paths = await db.sql(`SELECT DISTINCT path FROM ${db.table}${suffix}`);
+					expect(paths.map(row => String(row.path)).sort()).toEqual(outside);
+				}
+			} finally {
+				await db.sql(`SET GLOBAL TRANSACTION ISOLATION LEVEL ${before}`);
+			}
+		},
+		60_000,
+	);
+}
+
+// A directory delete deletes the spend rows of the session rows it locked. Planned as a scan of the spend table, at
+// REPEATABLE READ that DELETE locked every spend row, so a write to any other session's spend row waited until the
+// delete committed (MySQL 8.4 and MariaDB 11.8). The delete is held open after its last statement, before its COMMIT,
+// so the write meets every lock it takes; the same write after the commit is the control. At READ COMMITTED InnoDB
+// releases the locks of rows a scan does not match, so that level is the control for the premise.
+for (const isolation of ["READ COMMITTED", "REPEATABLE READ"] as const) {
+	it.skipIf(!process.env.OMP_TEST_SQL_MYSQL_URL)(
+		`a directory delete leaves the spend rows outside its directory writable, on mysql at ${isolation}`,
+		async () => {
+			await using db = await openLeaseDb("mysql", process.env.OMP_TEST_SQL_MYSQL_URL ?? "");
+			const [global] = await db.sql("SELECT @@global.transaction_isolation AS level");
+			const before = String(global?.level).replaceAll("-", " ");
+			await db.sql(`SET GLOBAL TRANSACTION ISOLATION LEVEL ${isolation}`);
+			const writer = new SQL({ url: db.dsn, max: 1 });
+			try {
+				const sent: SentStatement[] = [];
+				let held: HeldClient | undefined;
+				const store = await db.open({
+					claims: false,
+					wrap: client => {
+						held = heldBeforeCommit(client, LOCK_UNDER, sent);
+						return held.client;
+					},
+				});
+				const gate = held;
+				if (!gate) throw new Error("the deleting store's client was not held");
+				const outside = await fillDirectory(db, store);
+				await writer.unsafe("SET SESSION innodb_lock_wait_timeout = 2");
+				const update = `UPDATE ${db.table}_spend SET mtime = mtime + 1 WHERE path = ?`;
+				gate.close();
+				const deleting = store.deleteSessionWithArtifacts(FILE);
+				let reached = "";
+				const writes: string[] = [];
+				try {
+					reached = await Promise.race([gate.paused().then(() => "held"), deleting.then(() => "finished")]);
+					if (reached === "held") for (const path of AROUND) writes.push(await attempt(writer, update, [path]));
+				} finally {
+					gate.open();
+				}
+				await deleting;
+				// The control: the same writes go through once the delete has committed.
+				const after: string[] = [];
+				for (const path of AROUND) after.push(await attempt(writer, update, [path]));
+				const spendDelete = sent.some(({ sql }) => /^DELETE\b.*_spend\b/.test(sql));
+				console.log(
+					"SPEND_ROWS_LOCK",
+					JSON.stringify({ server: db.server, isolation, reached, spendDelete, writes, after }),
+				);
+				expect({ reached, spendDelete, writes, after }).toEqual({
+					reached: "held",
+					spendDelete: true,
+					writes: AROUND.map(() => "committed"),
+					after: AROUND.map(() => "committed"),
+				});
+				expect((await db.paths()).sort()).toEqual(outside);
+			} finally {
+				await writer.end();
+				await db.sql(`SET GLOBAL TRANSACTION ISOLATION LEVEL ${before}`);
 			}
 		},
 		60_000,
