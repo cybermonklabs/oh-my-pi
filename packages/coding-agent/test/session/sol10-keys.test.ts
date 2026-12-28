@@ -3,9 +3,10 @@ import { type BunPlugin, plugin } from "bun";
 
 // Load the `.source` test and fixture files unchanged and register their tests in this bun:test module.
 // This module runs `sol10-keys.sqlite-holder.test.ts.source`, a copy of `sol10-keys.test.ts.source`
-// that differs only in the SQLite delete-held-alias cases: every store of one process shares that
+// that differs in two places. In the SQLite delete-held-alias cases every store of one process shares that
 // process's SQLite claim locks, so there the session's holder is another process that claims it with
-// this checkout's store.
+// this checkout's store. In the Redis rename-branch-fork-release cases the rename aimed at a path is refused:
+// Redis takes no ownership lease, and the session's manager has closed, so nothing of this process holds it.
 const testSource = path.join(import.meta.dir, "sol10-keys.sqlite-holder.test.ts.source");
 const fixtureSource = path.join(import.meta.dir, "sol8-fixture.ts.source");
 const sourcePaths = [testSource, fixtureSource];
