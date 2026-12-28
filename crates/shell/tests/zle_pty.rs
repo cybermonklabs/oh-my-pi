@@ -293,10 +293,19 @@ fn vared_edits_a_parameter() {
 /// shell sleeps meanwhile.
 #[test]
 fn vared_in_a_zpty_command_edits_on_the_pty() {
-	let rc = "zmodload zsh/zpty\ncap() { zpty v 'vared -c x; print -r -- \"got:$x:end\"'; zpty -w \
-	          v $'typed\\r'; sleep 0.5; zpty -r -m v out '*:end*'; print -r -- st=$? \
-	          ${${out##*got:}%%:end*}; zpty -d v }\n";
-	same(rc, |pty| keys(pty, "cap\r"));
+	// The command inherits the shell's `zle -F` handler. Its editor could take
+	// the request that `Pty::zle_sync` makes to the shell.
+	let rc = "zmodload zsh/zpty\ncap() { zpty v 'zle -F $_zle_sync_fd; vared -c x; print -r -- \
+	          \"got:${x}:end\"'; zpty -w v $'typed\\r'; sleep 0.5; zpty -r -m v out '*:end*'; \
+	          print -r -- st=$? ${${out##*got:}%%:end*}; zpty -d v }\n";
+	let (ours, real) = match screens(rc, |pty| keys(pty, "cap\r")) {
+		Ok(s) => s,
+		Err(e) => panic!("pty session failed: {e}"),
+	};
+	assert!(ours.contains("st=0 typed"), "{ours}");
+	if let Some(real) = real {
+		assert_eq!(ours, real, "obash screen:\n{ours}\n--- zsh screen:\n{real}");
+	}
 }
 
 /// A byte read past a key sequence (`^X` bound, `^Xe` not) is pushed back

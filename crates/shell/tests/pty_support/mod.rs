@@ -769,7 +769,9 @@ impl Pty {
 	/// typed, so the answer comes after the work the keys started (a
 	/// completion function, a command line) and its output. The terminal
 	/// modes are the shell's own business then: zsh 5.9 waits for the key
-	/// after a listing longer than the screen in cooked, echoing mode.
+	/// after a listing longer than the screen in cooked, echoing mode. A
+	/// `zpty` command inherits the handler and must remove it first
+	/// (`zle -F $_zle_sync_fd`), or its own line editor can take the request.
 	///
 	/// # Errors
 	///
