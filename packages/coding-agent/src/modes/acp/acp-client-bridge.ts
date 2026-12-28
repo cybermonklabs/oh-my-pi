@@ -23,6 +23,7 @@ import type {
 	ClientBridgePermissionToolCall,
 	ClientBridgeTerminalHandle,
 } from "../../session/client-bridge";
+import { fitsAcpLine } from "./acp-line-limit";
 
 export function createAcpClientBridge(
 	connection: AgentSideConnection,
@@ -53,6 +54,7 @@ export function createAcpClientBridge(
 	}
 
 	if (capabilities.writeTextFile) {
+		bridge.canWriteTextFile = params => fitsAcpLine({ sessionId, path: params.path, content: params.content });
 		bridge.writeTextFile = async params => {
 			await connection.writeTextFile({
 				sessionId,

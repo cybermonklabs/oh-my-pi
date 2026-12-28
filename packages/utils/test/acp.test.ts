@@ -147,6 +147,115 @@ describe("ACP JSON-RPC transport", () => {
 		writer.releaseLock();
 		reader.releaseLock();
 	});
+
+	describe("with a longest line", () => {
+		const maxBytes = 1_000;
+		const long = "x".repeat(2_000);
+
+		/** A connection that may write lines of at most `maxBytes`, and the lines it wrote. */
+		function limited(
+			answer: (method: string) => unknown = () => ({}),
+			shorten?: (message: AnyMessage) => AnyMessage[],
+		) {
+			const output = new TransformStream<Uint8Array, Uint8Array>();
+			const input = new TransformStream<Uint8Array, Uint8Array>();
+			const connection = new RpcConnection(
+				ndJsonStream(output.writable, input.readable, { maxBytes, shorten }),
+				async method => answer(method),
+			);
+			const written = new Response(output.readable).text();
+			const peer = input.writable.getWriter();
+			return {
+				connection,
+				ask: (message: AnyMessage) => peer.write(new TextEncoder().encode(`${JSON.stringify(message)}\n`)),
+				/** Ends the input, and waits until every request has its answer. */
+				async hangUp() {
+					await peer.close();
+					await connection.closed;
+				},
+				async lines(): Promise<AnyMessage[]> {
+					await connection.notify("last");
+					await output.writable.close();
+					const text = (await written).split("\n").filter(Boolean);
+					for (const line of text) expect(Buffer.byteLength(line) + 1).toBeLessThanOrEqual(maxBytes);
+					return text.map(line => JSON.parse(line)).slice(0, -1);
+				},
+			};
+		}
+
+		it("counts the newline and the escapes, and leaves a line of exactly that length as it is", async () => {
+			const shortened: AnyMessage[] = [];
+			const { connection, lines } = limited(undefined, message => {
+				shortened.push(message);
+				return [];
+			});
+			const empty = JSON.stringify({ jsonrpc: "2.0", method: "a", params: { text: "" } }).length + 1;
+			// U+2028 goes out as six bytes, not as its three.
+			const text = `\u2028${"x".repeat(maxBytes - empty - 6)}`;
+			await connection.notify("a", { text });
+			await connection.notify("a", { text: `${text}x` });
+
+			expect(await lines()).toEqual([{ jsonrpc: "2.0", method: "a", params: { text } }]);
+			expect(shortened).toEqual([{ jsonrpc: "2.0", method: "a", params: { text: `${text}x` } }]);
+		});
+
+		it("sends what a long message is shortened to, with nothing in between", async () => {
+			const { connection, lines } = limited(undefined, message => [
+				{ ...message, params: { part: 1 } } as AnyMessage,
+				{ ...message, params: { part: 2 } } as AnyMessage,
+			]);
+			await Promise.all([connection.notify("a", { long }), connection.notify("b")]);
+
+			expect(await lines()).toEqual([
+				{ jsonrpc: "2.0", method: "a", params: { part: 1 } },
+				{ jsonrpc: "2.0", method: "a", params: { part: 2 } },
+				{ jsonrpc: "2.0", method: "b" },
+			]);
+		});
+
+		it("fails a request that is still too long, and goes on", async () => {
+			const { connection, hangUp, lines } = limited();
+			const failure = connection.request("fs/write", { long }).catch((error: unknown) => error);
+			await connection.notify("next");
+			// Ends a request that is still waiting, so this fails and does not hang when nothing refuses it.
+			await hangUp();
+
+			expect(await failure).toMatchObject({
+				code: -32603,
+				message: expect.stringContaining("longer than the 1000 bytes a line may have"),
+				data: { bytes: expect.any(Number), maxBytes },
+			});
+			expect(await lines()).toEqual([{ jsonrpc: "2.0", method: "next" }]);
+		});
+
+		it("answers a request with an error when the answer is too long", async () => {
+			const { ask, hangUp, lines } = limited(method => (method === "small" ? { ok: true } : { long }));
+			await ask({ jsonrpc: "2.0", id: 7, method: "large" });
+			await ask({ jsonrpc: "2.0", id: 8, method: "small" });
+			await hangUp();
+
+			expect(await lines()).toEqual([
+				{
+					jsonrpc: "2.0",
+					id: 7,
+					error: {
+						code: -32603,
+						message: expect.stringContaining("longer than the 1000 bytes a line may have"),
+						data: { bytes: expect.any(Number), maxBytes },
+					},
+				},
+				{ jsonrpc: "2.0", id: 8, result: { ok: true } },
+			]);
+		});
+
+		it("leaves out a notification that is still too long, and goes on", async () => {
+			const { connection, lines } = limited();
+			await connection.notify("a", { long });
+			await connection.notify("b");
+			expect(await lines()).toEqual([{ jsonrpc: "2.0", method: "b" }]);
+		});
+	});
+
 	it("drains accepted inbound requests before resolving closed on clean EOF", async () => {
 		const { stream, reader, writer } = rpcPair();
 		const sessionStarted = Promise.withResolvers<void>();

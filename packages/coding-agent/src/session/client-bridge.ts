@@ -76,6 +76,8 @@ export interface ClientBridge {
 	readonly deferAgentInitiatedTurns?: boolean;
 	readTextFile?(params: { path: string; line?: number; limit?: number }): Promise<string>;
 	writeTextFile?(params: { path: string; content: string }): Promise<void>;
+	/** False for a write too long for one message to the client: the tool then writes the file itself. */
+	canWriteTextFile?(params: { path: string; content: string }): boolean;
 	createTerminal?(params: ClientBridgeCreateTerminalParams): Promise<ClientBridgeTerminalHandle>;
 	requestPermission?(
 		toolCall: ClientBridgePermissionToolCall,

@@ -43,6 +43,7 @@ import {
 	type SessionStorage,
 	setDefaultSessionStorage,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { getProjectDir, getSessionsDir, setInteractiveHost, setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
@@ -93,7 +94,9 @@ function transcript(
 			data: { reason: "dispose", kind: "normal", recordedAt: exitAt },
 		});
 	}
-	return `${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`;
+	// omp begins each file it writes with a title slot.
+	const slot = serializeTitleSlot({ title: "", updatedAt: "2026-12-24T00:38:45.664Z" });
+	return `${slot}${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`;
 }
 
 let cleanup: AsyncDisposableStack;
@@ -919,6 +922,17 @@ async function lookup(key: string, cwd: string, storage: SessionStorage): Promis
 }
 
 describe("what makes a copy newer: only real conversation entries of the same session, read in one pass", () => {
+	it("weighs copies that begin with their header, as older builds wrote them", async () => {
+		const { storage, cwd, local, other } = await storeTwoCopies("another machine's sessions root", [], []);
+		const untitled = (dir: string, turns: readonly string[]) => transcript(dir, turns).replace(/^.*\n/, "");
+		await store(storage, [
+			[other, untitled(madeDir("pod-work"), NEWER_TURNS)],
+			[local, untitled(cwd, OLDER_TURNS)],
+		]);
+		expect(await storage.readText(other)).toStartWith('{"type":"session"');
+		expect(await lookup(ID, cwd, storage)).toBe(other);
+	});
+
 	it("passes over a copy with no conversation entry, whatever its creation time", async () => {
 		const { storage, cwd, local, other } = await storeTwoCopies("another machine's sessions root", OLDER_TURNS, []);
 		await store(storage, [[other, transcript(madeDir("pod-work"), [], { timestamp: "2026-12-25T06:00:00.000Z" })]]);

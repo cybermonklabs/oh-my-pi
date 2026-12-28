@@ -188,7 +188,14 @@ const emptySnapshot = () => ({
 });
 
 /** Commands whose observable effect is their result and the text they print. */
-const outputCases: Array<{ cmd: string; failed?: boolean; out: Array<string | RegExp>; setup?: (t: Fake) => void }> = [
+const outputCases: Array<{
+	cmd: string;
+	failed?: boolean;
+	/** What stopped a compaction, which the host gets with `failed`. */
+	error?: Error;
+	out: Array<string | RegExp>;
+	setup?: (t: Fake) => void;
+}> = [
 	{
 		cmd: "/session info",
 		out: ["Session: fake-session-id", "Fast tier: off", "Slow mode: off", "Computer use: disabled"],
@@ -251,6 +258,7 @@ const outputCases: Array<{ cmd: string; failed?: boolean; out: Array<string | Re
 		cmd: "/compact",
 		failed: true,
 		out: ["Compaction failed: no available model"],
+		error: new Error("no available model"),
 		setup: t =>
 			(t.session.compact = async () => {
 				throw new Error("no available model");
@@ -275,10 +283,10 @@ describe("ACP builtin slash commands", () => {
 		initTheme();
 	});
 
-	it.each(outputCases)("$cmd prints $out", async ({ cmd, failed, out, setup }) => {
+	it.each(outputCases)("$cmd prints $out", async ({ cmd, failed, error, out, setup }) => {
 		const t = createRuntime();
 		setup?.(t);
-		expect(await run(cmd, t.runtime)).toEqual(failed ? FAILED : CONSUMED);
+		expect(await run(cmd, t.runtime)).toEqual(failed ? { ...FAILED, error } : CONSUMED);
 		for (const text of out) expect(t.output[0]).toMatch(text);
 	});
 

@@ -325,6 +325,8 @@ export interface SessionStorageBackend {
 	 * the backend keeps no id table. Optional: a backend without it keeps none.
 	 */
 	findPathsById?(id: string): Promise<SessionStorageIndexEntry[] | undefined>;
+	/** See {@link SessionStorage.findPathsNamedFor}. */
+	findPathsNamedFor?(id: string): Promise<SessionStorageIndexEntry[]>;
 	/**
 	 * The stored files whose id row's id starts with `prefix`: see
 	 * {@link SessionStorage.findPathsByIdPrefix}, whose rule for `prefix` the
@@ -1824,6 +1826,12 @@ export class IndexedSessionStorage implements SessionStorage {
 	async findPathsById(id: string): Promise<SessionStorageIndexEntry[] | undefined> {
 		if (this.#deferredOpen) await this.pendingOpen();
 		return this.#loadFound(() => this.#backend.findPathsById?.(id));
+	}
+
+	/** {@link SessionStorage.findPathsNamedFor}, each file loaded as {@link findPathsById} loads it. */
+	async findPathsNamedFor(id: string): Promise<SessionStorageIndexEntry[] | undefined> {
+		if (this.#deferredOpen) await this.pendingOpen();
+		return this.#loadFound(() => this.#backend.findPathsNamedFor?.(id));
 	}
 
 	/** {@link SessionStorage.findPathsByIdPrefix}, as the backend's id table answers it, each file loaded as {@link findPathsById} loads it. */

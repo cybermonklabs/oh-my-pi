@@ -296,6 +296,8 @@ interface DialectQueries {
 	loadUnderScan: Statement;
 	/** {@link loadIndex} of `count` paths, bound as `@p0` to `@p<count - 1>`, by the primary key. */
 	loadPaths(count: number): Statement;
+	/** Each stored file whose path is `LIKE @pattern`, with `!` as the escape character. */
+	loadNamed: Statement;
 	/**
 	 * PostgreSQL: the index `<table>_cpath` on `path COLLATE "C"`, which
 	 * {@link loadUnder} reads by; MySQL's and SQLite's `path` compares by code
@@ -1700,6 +1702,7 @@ type PgOperation =
 	| "remove"
 	| "move"
 	| "findPathsById"
+	| "findPathsNamedFor"
 	| "findPathsByIdPrefix"
 	| "claim"
 	| "heartbeat"
@@ -2659,6 +2662,10 @@ function buildQueries(
 				(adapter === "postgres" ? startsWith("path", "@dir") : underDirectory("path")),
 		),
 		loadPaths: count => sql(`SELECT path, mtime_ms, byte_len FROM ${table} WHERE path IN (${inList("p", count)})`),
+		loadNamed: sql(
+			`SELECT path, mtime_ms, byte_len FROM ${table} ` +
+				`WHERE path${adapter === "postgres" ? ' COLLATE "C"' : ""} LIKE @pattern ESCAPE '!'`,
+		),
 		createPathIndex:
 			adapter === "postgres" ? `CREATE INDEX IF NOT EXISTS ${name}_cpath ON ${table} (path COLLATE "C")` : undefined,
 		createPartsPathIndex:
@@ -6186,6 +6193,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		if (!this.#ids) return undefined;
 		const sid = sessionIdRowKey(id);
 		return sid === undefined ? [] : this.#indexRows("findPathsById", this.#q.ids.byId, { sid });
+	}
+
+	/** The stored files whose names end in `_<id>.jsonl`; SQLite's `LIKE` also takes `id` in other letter case. */
+	async findPathsNamedFor(id: string): Promise<SessionStorageIndexEntry[]> {
+		const pattern = `%!_${id.replace(/[!%_]/g, "!$&")}.jsonl`;
+		return this.#indexRows("findPathsNamedFor", this.#q.loadNamed, { pattern });
 	}
 
 	/**

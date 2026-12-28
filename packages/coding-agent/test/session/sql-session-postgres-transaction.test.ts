@@ -2381,6 +2381,12 @@ const OPERATIONS = {
 		},
 		sites: [[/^SELECT f\.path AS path, .* WHERE i\.session_id = \$1$/, "read"]],
 	},
+	findPathsNamedFor: {
+		async drive(fake) {
+			expect(await (await claiming(fake)).findPathsNamedFor(ID)).toEqual([]);
+		},
+		sites: [[/^SELECT path, .* WHERE path COLLATE "C" LIKE \$1 ESCAPE '!'$/, "read"]],
+	},
 	findPathsByIdPrefix: {
 		async drive(fake) {
 			fake.server.ids = true;

@@ -47,17 +47,20 @@ export function parseSlashCommand(text: string): ParsedSlashCommand | null {
  * Pass `failed` when the command consumed the input but did not accomplish
  * what was asked (usage error, unknown server, refused operation): interactive
  * hosts ignore it, print mode turns it into a nonzero exit code so `omp -p`
- * automation does not treat a failed builtin as success.
+ * automation does not treat a failed builtin as success. `error` is what stopped
+ * a compaction: ACP mode answers the prompt with it.
  */
-export function commandConsumed(options?: { agentInvoked?: boolean; failed?: boolean }): {
+export function commandConsumed(options?: { agentInvoked?: boolean; failed?: boolean; error?: unknown }): {
 	consumed: true;
 	agentInvoked?: boolean;
 	failed?: boolean;
+	error?: unknown;
 } {
 	return {
 		consumed: true,
 		...(options?.agentInvoked ? { agentInvoked: true } : {}),
 		...(options?.failed ? { failed: true } : {}),
+		...(options?.error !== undefined ? { error: options.error } : {}),
 	};
 }
 

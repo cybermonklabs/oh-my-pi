@@ -973,6 +973,11 @@ export interface SessionStorage {
 	 */
 	findPathsById?(id: string): Promise<SessionStorageIndexEntry[] | undefined>;
 	/**
+	 * The stored files whose names end in `_<id>.jsonl`, by one search of every stored path. {@link findPathsById} does
+	 * not name a file an older build wrote. Only SQL storage implements it: Redis storage's id table names every file.
+	 */
+	findPathsNamedFor?(id: string): Promise<SessionStorageIndexEntry[] | undefined>;
+	/**
 	 * {@link findPathsById} for the files whose header id starts with `prefix`,
 	 * read by a range of the id table's `session_id` index. That range holds
 	 * only for lower-case canonical ids, so `prefix` must be a lower-case prefix

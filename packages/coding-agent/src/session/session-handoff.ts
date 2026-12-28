@@ -8,6 +8,7 @@ import {
 	renderHandoffPrompt,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, DispatchHold, Message, Model, ServiceTier, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { logger, ptree, Snowflake } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
@@ -194,7 +195,11 @@ export class SessionHandoff {
 				if (autoTriggered) {
 					return undefined;
 				}
-				throw new Error(`Handoff generation produced ${failure}`);
+				// Another answer to the same request can be a document.
+				throw AIError.attach(
+					new Error(`Handoff generation produced ${failure}`),
+					AIError.create(AIError.Flag.Transient),
+				);
 			}
 
 			if (autoTriggered && cfgCompactionHandoffSaveToDisk.get(this.#host.settings)) {

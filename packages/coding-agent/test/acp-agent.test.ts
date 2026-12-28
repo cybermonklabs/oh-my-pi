@@ -6,10 +6,12 @@ import { setImmediate } from "node:timers/promises";
 import { gzipSync } from "node:zlib";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, AgentBusyError, type AgentTool } from "@oh-my-pi/pi-agent-core";
+import { CompactionCancelledError, ManualCompactionNoOpError } from "@oh-my-pi/pi-agent-core/compaction";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import { Database } from "bun:sqlite";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
 import type { Message, Model } from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -82,7 +84,7 @@ import {
 	zSessionNotification,
 } from "@oh-my-pi/pi-utils/acp";
 import { TOOL_NAME as DELAYED_MCP_TOOL_NAME } from "./fixtures/delayed-tool-mcp";
-import { createTestSession, disposeTestSessions, harnessDir } from "./helpers/t-agent-session-7";
+import { createTestSession, disposeTestSessions, harnessDir, sonnet } from "./helpers/t-agent-session-7";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { rejectionOf } from "./helpers/rejection";
 
@@ -465,7 +467,7 @@ class FakeAgentSession {
 	/** Each compaction the session was asked for: its instructions and options. */
 	compactCalls: Array<[string | undefined, unknown]> = [];
 
-	async compact(instructions?: string, options?: unknown): Promise<void> {
+	async compact(instructions?: string, options?: { signal?: AbortSignal }): Promise<void> {
 		this.compactCalls.push([instructions, options]);
 	}
 }
@@ -1786,22 +1788,72 @@ describe("ACP agent", () => {
 		},
 		{ name: "streamed", errorMessage: "upstream stream failed", errorStatus: 500, streamed: true },
 		{ name: "missing text", streamed: false },
+		// The next four read like a refusal of the model, and each is a failed call.
+		{
+			name: "filter that rejects over HTTP",
+			errorMessage: "400 content_filter: the prompt was filtered",
+			errorStatus: 400,
+			streamed: false,
+			retryable: false,
+		},
+		{
+			name: "key without the model",
+			errorMessage: "Request refused: this key may not use the model",
+			errorStatus: 403,
+			streamed: false,
+			retryable: false,
+		},
+		{
+			name: "content filter that is down",
+			errorMessage: "upstream content filter service unavailable, try again later",
+			errorStatus: 503,
+			streamed: false,
+			retryable: true,
+		},
+		{
+			name: "call that a host held back",
+			errorMessage: "refused: this host holds the model",
+			heldByModelCallGuard: true,
+			streamed: false,
+			retryable: false,
+		},
 	])(
 		"reports the terminal provider failure without duplicating error text ($name)",
-		async ({ errorMessage, errorStatus, streamed }) => {
+		async ({ errorMessage, errorStatus, streamed, retryable, heldByModelCallGuard }) => {
 			const { harness, sessionId, session } = await openSession();
-			const message = { ...makeAssistantMessage(""), stopReason: "error", errorMessage, errorStatus };
+			const message = {
+				...makeAssistantMessage(""),
+				stopReason: "error",
+				errorMessage,
+				errorStatus,
+				heldByModelCallGuard,
+			};
 			const events = streamed ? [messageUpdate(message, { type: "error", error: message })] : [];
 			scriptPrompt(session, () => session.finishTurn(message, events));
 
 			await expect(promptText(harness, sessionId, "Say hello")).rejects.toMatchObject({
 				code: -32603,
-				...(errorStatus === undefined ? {} : { data: { httpStatus: errorStatus } }),
+				data: {
+					message: errorMessage ?? "Provider request failed",
+					retryable: retryable ?? expect.any(Boolean),
+					...(errorStatus === undefined ? {} : { httpStatus: errorStatus }),
+				},
 			});
 			expectAcpNotifications(harness.updates);
 			expect(chunkTexts(harness, sessionId)).toEqual(errorMessage === undefined ? [] : [errorMessage]);
 		},
 	);
+
+	it.each(["context_overflow", "no_route"] as const)("answers with %s when no model can take the turn", async code => {
+		const { harness, sessionId, session } = await openSession();
+		const stop = { code, reason: "The turn ends without a request.", retryable: false, route: "openai/small" };
+		scriptPrompt(session, () => session.emit({ type: "agent_end", messages: [], stop }));
+
+		await expect(promptText(harness, sessionId, "Say hello")).rejects.toMatchObject({
+			code: -32603,
+			data: { code, message: stop.reason, retryable: false, route: stop.route },
+		});
+	});
 
 	describe("provider outcomes over the ACP transport", () => {
 		afterEach(disposeTestSessions);
@@ -1815,11 +1867,25 @@ describe("ACP agent", () => {
 		const toolCall = (name: string): MockResponse => ({
 			content: [{ type: "toolCall", id: "toolu_probe", name, arguments: {} }],
 		});
+		const emptyAnswer = { content: [], stopReason: "stop" } satisfies MockResponse;
+		const onlyReasoning = {
+			content: [{ type: "thinking", thinking: "I should look first.", thinkingSignature: "reasoning_content" }],
+			stopReason: "stop",
+		} satisfies MockResponse;
+		const providerEmpty = {
+			content: [{ type: "thinking", thinking: "I finished reasoning." }],
+			stopReason: "error",
+			errorMessage: "Gemini API returned a thought-only response without final output",
+		} satisfies MockResponse;
 		const cases: Array<{
 			name: string;
 			responses: MockResponse[];
 			outcome: "error" | "end_turn" | "refusal" | "max_tokens";
 			retry?: boolean;
+			/** What the error tells the client about a new try. */
+			retryable?: boolean;
+			message?: RegExp;
+			settings?: Record<string, unknown>;
 			text?: string[];
 			nextPrompt?: boolean;
 			toolStatus?: "completed" | "failed";
@@ -1843,8 +1909,21 @@ describe("ACP agent", () => {
 					{ stopReason: "error", errorMessage: "Couldn't connect to the API host (connection refused)." },
 				],
 				outcome: "error",
+				retryable: true,
 			},
-			{ name: "retry exhaustion", responses: [transientError, transientError], retry: true, outcome: "error" },
+			{
+				name: "refused API key",
+				responses: [{ stopReason: "error", errorMessage: "401 invalid x-api-key" }],
+				outcome: "error",
+				retryable: false,
+			},
+			{
+				name: "retry exhaustion",
+				responses: [transientError, transientError],
+				retry: true,
+				outcome: "error",
+				retryable: true,
+			},
 			{ name: "retry recovery", responses: [transientError, answer], retry: true, outcome: "end_turn" },
 			{
 				name: "provider failure after a completed tool",
@@ -1864,6 +1943,21 @@ describe("ACP agent", () => {
 				outcome: "refusal",
 			},
 			{
+				name: "content filter that only the finish reason names",
+				responses: [{ stopReason: "error", errorMessage: "Provider finish_reason: content_filter" }],
+				outcome: "refusal",
+			},
+			{
+				name: "content filter that only the text names",
+				responses: [
+					{
+						stopReason: "error",
+						errorMessage: "Response filtered by Amazon Bedrock content filters (stop reason: content_filtered).",
+					},
+				],
+				outcome: "refusal",
+			},
+			{
 				name: "structured content filter without error text",
 				responses: [{ stopReason: "error", stopDetails: { type: "sensitive" }, errorMessage: "" }],
 				outcome: "refusal",
@@ -1873,11 +1967,74 @@ describe("ACP agent", () => {
 				responses: [{ stopReason: "length", content: ["Partial answer."] }],
 				outcome: "max_tokens",
 			},
+			// omp asks again three times, then gives up.
+			{
+				name: "an empty answer to every try",
+				responses: [emptyAnswer, emptyAnswer, emptyAnswer, emptyAnswer],
+				outcome: "error",
+				retryable: true,
+				message: /empty stop after retry cap/,
+				nextPrompt: true,
+			},
+			{
+				name: "an answer of only reasoning to every try",
+				responses: [onlyReasoning, onlyReasoning, onlyReasoning, onlyReasoning],
+				outcome: "error",
+				retryable: true,
+				message: /only reasoning after retry cap/,
+				nextPrompt: true,
+			},
+			{
+				name: "an answer its provider calls empty to every try",
+				responses: [providerEmpty, providerEmpty, providerEmpty, providerEmpty],
+				outcome: "error",
+				retryable: true,
+				message: /no final output after retry cap/,
+			},
+			{ name: "an answer after an empty one", responses: [emptyAnswer, answer], outcome: "end_turn" },
+			{ name: "an answer after only reasoning", responses: [onlyReasoning, answer], outcome: "end_turn" },
+			{
+				name: "only reasoning where omp takes it for an answer",
+				responses: [onlyReasoning],
+				settings: { "features.unexpectedStopDetection": "none" },
+				outcome: "end_turn",
+				text: [],
+			},
 		];
+
+		/** Runs `use` with a client that is connected to `session` over the ACP transport. */
+		async function overTransport(
+			session: AgentSession,
+			use: (client: ClientSideConnection, updates: SessionUpdate[]) => Promise<void>,
+		): Promise<void> {
+			const updates: SessionUpdate[] = [];
+			const clientToAgent = new TransformStream<Uint8Array>();
+			const agentToClient = new TransformStream<Uint8Array>();
+			const client = new ClientSideConnection(
+				() => ({
+					requestPermission: async () => ({ outcome: { outcome: "selected", optionId: "allow_once" } }),
+					sessionUpdate: async ({ update }) => void updates.push(update),
+				}),
+				ndJsonStream(clientToAgent.writable, agentToClient.readable),
+			);
+			const server = createAcpConnection(
+				ndJsonStream(agentToClient.writable, clientToAgent.readable),
+				async () => session,
+			);
+			try {
+				await client.initialize({ protocolVersion: 1, clientCapabilities: {} });
+				await use(client, updates);
+			} finally {
+				await clientToAgent.writable.close();
+				await server.closed;
+				await agentToClient.writable.close();
+				await client.closed;
+			}
+		}
 
 		it.each(cases)(
 			"reports $outcome for $name",
-			async ({ responses, outcome, retry, text, nextPrompt, toolStatus }) => {
+			async ({ responses, outcome, retry, retryable, message, settings, text, nextPrompt, toolStatus }) => {
 				const cwd = harnessDir().path();
 				const probe: AgentTool = {
 					name: "probe",
@@ -1895,32 +2052,23 @@ describe("ACP agent", () => {
 						"retry.maxDelayMs": 100,
 						"retry.maxRetries": 1,
 						"retry.modelFallback": false,
+						...settings,
 					},
 					tools: [probe],
 					config: { toolRegistry: new Map([[probe.name, probe]]) },
 				});
-				const updates: SessionUpdate[] = [];
-				const clientToAgent = new TransformStream<Uint8Array>();
-				const agentToClient = new TransformStream<Uint8Array>();
-				const client = new ClientSideConnection(
-					() => ({
-						requestPermission: async () => ({ outcome: { outcome: "selected", optionId: "allow_once" } }),
-						sessionUpdate: async ({ update }) => void updates.push(update),
-					}),
-					ndJsonStream(clientToAgent.writable, agentToClient.readable),
-				);
-				const server = createAcpConnection(
-					ndJsonStream(agentToClient.writable, clientToAgent.readable),
-					async () => session,
-				);
-				try {
-					await client.initialize({ protocolVersion: 1, clientCapabilities: {} });
+				await overTransport(session, async (client, updates) => {
 					const { sessionId } = await client.newSession({ cwd, mcpServers: [] });
 					const prompt = () => client.prompt({ sessionId, prompt: [{ type: "text", text: "Respond." }] });
 					if (outcome === "error") {
-						await expect(prompt()).rejects.toMatchObject({
+						expect(await rejectionOf(prompt())).toMatchObject({
 							code: -32603,
-							data: { provider: mock.provider, model: mock.id },
+							data: {
+								provider: mock.provider,
+								model: mock.id,
+								retryable: retryable ?? expect.any(Boolean),
+								message: message ? expect.stringMatching(message) : expect.any(String),
+							},
 						});
 					} else {
 						expect((await prompt()).stopReason).toBe(outcome);
@@ -1932,21 +2080,123 @@ describe("ACP agent", () => {
 							: [],
 					);
 					if (text !== undefined) expect(chunks).toEqual(text);
-					if (outcome === "end_turn") expect(chunks.at(-1)).toBe("Final answer.");
+					else if (outcome === "end_turn") expect(chunks.at(-1)).toBe("Final answer.");
 					if (toolStatus) expect(toolUpdates(updates, "toolu_probe").at(-1)?.status).toBe(toolStatus);
 					if (nextPrompt) {
 						// A rejected prompt releases the turn so a client can prompt again.
 						expect((await prompt()).stopReason).toBe("end_turn");
 					}
 					await client.closeSession({ sessionId });
-				} finally {
-					await clientToAgent.writable.close();
-					await server.closed;
-					await agentToClient.writable.close();
-					await client.closed;
-				}
+				});
 			},
 		);
+
+		it("reports an error when omp ends a turn whose model never calls the tool it must call", async () => {
+			const cwd = harnessDir().path();
+			const tools = ["probe", "confirm"].map((name): AgentTool => ({
+				name,
+				label: name,
+				description: name,
+				parameters: type({}),
+				execute: async () => ({ content: [{ type: "text", text: "ok" }], details: undefined }),
+			}));
+			let asked = 0;
+			const { session, mock } = createTestSession({
+				mock: {
+					// The bound ends a run that never stops by itself.
+					handler: () =>
+						++asked > 8
+							? answer
+							: { content: [{ type: "toolCall", id: `call_${asked}`, name: "probe", arguments: {} }] },
+				},
+				sessionManager: SessionManager.inMemory(cwd),
+				tools,
+				agent: { getToolChoice: () => ({ soft: true, id: "preview", toolName: "confirm", reminder: [] }) },
+				config: { toolRegistry: new Map(tools.map(tool => [tool.name, tool])) },
+			});
+			await overTransport(session, async client => {
+				const { sessionId } = await client.newSession({ cwd, mcpServers: [] });
+				const failure = await rejectionOf(
+					client.prompt({ sessionId, prompt: [{ type: "text", text: "Respond." }] }),
+				);
+				expect(failure).toMatchObject({
+					code: -32603,
+					message: expect.stringContaining("Soft tool requirement 'confirm' was not satisfied"),
+					data: { retryable: false, message: expect.stringContaining("Soft tool requirement 'confirm'") },
+				});
+				expect(mock.calls).toHaveLength(4);
+			});
+		});
+
+		it("answers with the cooldown's end, and asks no model, while every model of the turn is held back", async () => {
+			const cwd = harnessDir().path();
+			const { session, mock, modelRegistry } = createTestSession({
+				responses: [answer],
+				sessionManager: SessionManager.inMemory(cwd),
+				settings: { "retry.enabled": true, "retry.maxDelayMs": 100, "retry.modelFallback": false },
+			});
+			const retryAtMs = Date.now() + 3_600_000;
+			const route = `${session.model!.provider}/${session.model!.id}`;
+			modelRegistry.suppressSelector(route, retryAtMs);
+			await overTransport(session, async client => {
+				const { sessionId } = await client.newSession({ cwd, mcpServers: [] });
+				await expect(
+					client.prompt({ sessionId, prompt: [{ type: "text", text: "Respond." }] }),
+				).rejects.toMatchObject({
+					code: -32603,
+					data: { code: "model_cooldown", retryable: true, route, retryAtMs, message: expect.any(String) },
+				});
+				expect(mock.calls).toHaveLength(0);
+			});
+		});
+
+		it("answers with cost_cap when the cap refuses the turn's first request or a later one, and still runs a local command", async () => {
+			const cwd = harnessDir().path();
+			const spend: AgentTool = {
+				name: "spend",
+				label: "Spend",
+				description: "Reach the cap",
+				parameters: type({}),
+				execute: async () => {
+					session.costGate.record(1);
+					return { content: [{ type: "text", text: "Spent." }], details: undefined };
+				},
+			};
+			const { session, mock } = createTestSession({
+				responses: [answer, toolCall("spend"), answer],
+				sessionManager: SessionManager.inMemory(cwd),
+				settings: { "session.maxCost": 1 },
+				tools: [spend],
+				config: { toolRegistry: new Map([[spend.name, spend]]) },
+			});
+			await overTransport(session, async client => {
+				const { sessionId } = await client.newSession({ cwd, mcpServers: [] });
+				const prompt = (text: string) => client.prompt({ sessionId, prompt: [{ type: "text", text }] });
+				const capped = { code: -32603, data: { code: "cost_cap", retryable: false, message: expect.any(String) } };
+				expect((await prompt("Below the cap.")).stopReason).toBe("end_turn");
+				await expect(prompt("Reach the cap.")).rejects.toMatchObject(capped);
+				expect(mock.calls).toHaveLength(2);
+				await expect(prompt("Over the cap.")).rejects.toMatchObject(capped);
+				expect(mock.calls).toHaveLength(2);
+				expect((await prompt("/session")).stopReason).toBe("end_turn");
+			});
+		});
+
+		it("says that a new try does not help when the model's provider has no login", async () => {
+			const cwd = harnessDir().path();
+			const model = { ...sonnet(), provider: "nobody" };
+			const { session, authStorage } = createTestSession({ model, sessionManager: SessionManager.inMemory(cwd) });
+			authStorage.keys.removeRuntime(model.provider);
+			await overTransport(session, async client => {
+				const { sessionId } = await client.newSession({ cwd, mcpServers: [] });
+				await expect(
+					client.prompt({ sessionId, prompt: [{ type: "text", text: "Respond." }] }),
+				).rejects.toMatchObject({
+					code: -32603,
+					data: { message: expect.stringContaining("No API key found for nobody"), retryable: false },
+				});
+			});
+		});
 	});
 
 	describe("live client-bridge deferral across session/cancel", () => {
@@ -2906,6 +3156,59 @@ describe("ACP agent", () => {
 		await promptText(harness, sessionId, "/compact");
 
 		expect(session.compactCalls).toEqual([[undefined, { origin: "outside", signal: expect.any(AbortSignal) }]]);
+	});
+
+	it.each([
+		{
+			name: "a server failure",
+			error: new AIError.ProviderHttpError("Summarization failed: 500 Internal Server Error", 500),
+			data: { retryable: true, httpStatus: 500 },
+		},
+		{
+			name: "a refused login",
+			error: new AIError.ProviderHttpError("Summarization failed: 401 invalid x-api-key", 401),
+			data: { retryable: false, httpStatus: 401 },
+		},
+		{ name: "no model", error: new Error("No model available for compaction"), data: { retryable: false } },
+		{
+			name: "a conversation that is changing",
+			error: AIError.attach(
+				new ManualCompactionNoOpError("Conversation is changing; cannot compact"),
+				AIError.create(AIError.Flag.Transient),
+			),
+			data: { retryable: true },
+		},
+	])("reports an error when /compact fails on $name", async ({ error, data }) => {
+		const { harness, sessionId, session } = await openSession();
+		session.compact = async () => {
+			throw error;
+		};
+		expect(await rejectionOf(promptText(harness, sessionId, "/compact"))).toMatchObject({
+			code: -32603,
+			data: { ...data, message: `Compaction failed: ${error.message}` },
+		});
+		expect(chunkTexts(harness, sessionId)).toContain(`Compaction failed: ${error.message}`);
+	});
+
+	it("ends the turn as before when /compact finds nothing to do or is mistyped, and when the client cancels it", async () => {
+		const { harness, sessionId, session } = await openSession();
+		session.compact = async () => {
+			throw new ManualCompactionNoOpError("Nothing to compact (session too small)");
+		};
+		expect((await promptText(harness, sessionId, "/compact")).stopReason).toBe("end_turn");
+		expect((await promptText(harness, sessionId, "/compact snapcompact and a focus")).stopReason).toBe("end_turn");
+
+		const compacting = Promise.withResolvers<void>();
+		session.compact = async (_instructions, options) => {
+			const cancelled = Promise.withResolvers<never>();
+			options?.signal?.addEventListener("abort", () => cancelled.reject(new CompactionCancelledError()));
+			compacting.resolve();
+			await cancelled.promise;
+		};
+		const answer = promptText(harness, sessionId, "/compact");
+		await compacting.promise;
+		await harness.agent.cancel({ sessionId });
+		expect((await answer).stopReason).toBe("cancelled");
 	});
 
 	it("settles the prompt turn when a force residual prompt resolves locally (#9206)", async () => {

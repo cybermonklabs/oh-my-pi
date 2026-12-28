@@ -771,7 +771,13 @@ import {
 	sessionMessagePersistenceKey,
 	turnPersistenceReducer,
 } from "./turn-persistence";
-import { type RetryFallbackStateSnapshot, type RouteHolds, TurnRecovery, type TurnRecoveryHost } from "./turn-recovery";
+import {
+	type AbandonedAnswer,
+	type RetryFallbackStateSnapshot,
+	type RouteHolds,
+	TurnRecovery,
+	type TurnRecoveryHost,
+} from "./turn-recovery";
 import { type IdleDelivery, YieldQueue } from "./yield-queue";
 
 export * from "./agent-session-events";
@@ -1016,7 +1022,7 @@ class AgentStartPolicyChangedError extends Error {
 }
 
 /** A missing model or credential rejects a prompt before it reaches the agent. */
-class PromptPreflightError extends Error {}
+export class PromptPreflightError extends Error {}
 
 /**
  * A user prompt was dropped before reaching the agent or session file.
@@ -5873,6 +5879,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** The latest model request the cost gate refused; print and RPC modes report it as the run's stop reason. */
 	get costCapRefusal(): CostCapRefusal | undefined {
 		return this.#costCapRefusal;
+	}
+
+	/** The latest answer without content that omp stopped asking again for; ACP mode reports it as the turn's failure. */
+	get abandonedAnswer(): AbandonedAnswer | undefined {
+		return this.#recovery.abandonedAnswer;
 	}
 
 	/** Records and announces a refused request of this session's own agent loop. */
@@ -22335,6 +22346,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			/** Collab snapshot adoption keeps the guest's process cwd and marks the replica runtime-only. */
 			preserveLocalCwd?: boolean;
 			/**
+			 * Stay in the current directory when the session was recorded in another. The file stays where it is,
+			 * so the session still opens from the recorded directory; a new session goes to the current session directory.
+			 */
+			keepCwd?: boolean;
+			/**
 			 * Use this model instead of the target's saved one, like an explicit
 			 * `--model` at startup, and record it in the session when it differs.
 			 */
@@ -22490,6 +22506,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const recordedCwd = this.sessionManager.getRecordedCwd() ?? previousSessionState.cwd;
 			if (options?.preserveLocalCwd) {
 				this.sessionManager.setCwdWithoutRelocation(previousSessionState.cwd);
+			} else if (options?.keepCwd) {
+				// Only for a directory that differs: it also keeps changes of the workspace out of the file.
+				if (path.resolve(recordedCwd) !== path.resolve(previousSessionState.cwd)) {
+					const { cwd, sessionDir } = previousSessionState;
+					this.sessionManager.setCwdWithoutRelocation(cwd, sessionDir);
+				}
 			} else {
 				if (!options?.onCwdChange && path.resolve(recordedCwd) !== path.resolve(previousSessionState.cwd)) {
 					throw SESSION_CWD_CHANGE_REJECTED;

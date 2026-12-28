@@ -944,6 +944,11 @@ function snapcompactTextReserveTokens(shape: snapcompact.Shape): number {
  */
 type ShapedRender = snapcompact.ArchiveView | "undrawable" | "failed";
 
+/** `error`, which the session's state at this moment caused, marked as one a later try can get past. */
+function passing<E extends Error>(error: E): E {
+	return AIError.attach(error, AIError.create(AIError.Flag.Transient));
+}
+
 /**
  * End a manual compaction as a cancellation, carrying the cancel's reason, once `signal` is aborted: a cancel that
  * lands before the summary request ends the pass as one, never as a refusal the pass decides after it.
@@ -1864,10 +1869,10 @@ export class SessionMaintenance {
 			(this.#compactionAbortController && this.#compactionAbortController !== retryController) ||
 			(background && (this.isCompacting || this.#idleCompactionCleanup))
 		) {
-			throw new Error("Compaction already in progress");
+			throw passing(new Error("Compaction already in progress"));
 		}
 		if (background && (this.#host.isSessionTransitioning() || this.#host.isDisposed())) {
-			throw new ManualCompactionNoOpError("Conversation is changing; cannot compact");
+			throw passing(new ManualCompactionNoOpError("Conversation is changing; cannot compact"));
 		}
 		// Modes that produce no LLM summary (snapcompact) have nothing to focus.
 		// Reject focus text loudly so programmatic callers don't silently lose
@@ -1943,9 +1948,10 @@ export class SessionMaintenance {
 				if (background) {
 					// A background pass leaves the session's prompts and auto compaction running: either can have
 					// started another compaction or a session change while the reads above waited.
-					if (this.isCompacting || this.#idleCompactionCleanup) throw new Error("Compaction already in progress");
+					if (this.isCompacting || this.#idleCompactionCleanup)
+						throw passing(new Error("Compaction already in progress"));
 					if (this.#host.isSessionTransitioning() || this.#host.isDisposed()) {
-						throw new ManualCompactionNoOpError("Conversation is changing; cannot compact");
+						throw passing(new ManualCompactionNoOpError("Conversation is changing; cannot compact"));
 					}
 				}
 			} catch (error) {
@@ -2383,7 +2389,7 @@ export class SessionMaintenance {
 						firstKept < 0 ||
 						firstKept > last
 					) {
-						throw new Error("Conversation changed while compacting; discarded the summary");
+						throw passing(new Error("Conversation changed while compacting; discarded the summary"));
 					}
 				}
 				markCommitted();

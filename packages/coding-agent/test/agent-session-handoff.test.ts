@@ -4,6 +4,7 @@ import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentMessage, type AgentOptions, type StreamFn } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, Message, Model } from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createMockModel, type MockModel, type MockModelOptions } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -921,6 +922,33 @@ describe("AgentSession handoff", () => {
 		expect(spy).toHaveBeenCalledTimes(1);
 		expect(hasCompaction()).toBe(false);
 		expect(session.isBackgroundCompacting).toBe(false);
+	});
+
+	// A client that reads the failure (ACP mode's `retryable`) learns from the flag that it can ask again.
+	it.each(["   \n  ", "Here are the exact texts."])(
+		"marks a handoff without a document (%j) as transient",
+		async outcome => {
+			vi.spyOn(compactionModule, "generateHandoffFromContext").mockResolvedValue(outcome);
+			const error = await rejectionOf(session.compact(undefined, { mode: "handoff" }));
+			expect(AIError.is(AIError.classify(error), AIError.Flag.Transient)).toBe(true);
+		},
+	);
+
+	it("marks a handoff that meets a changing conversation or another compaction as transient", async () => {
+		const handoff = async () => {
+			const error = await rejectionOf(session.compact(undefined, { mode: "handoff" }));
+			return [error instanceof Error && error.message, AIError.is(AIError.classify(error), AIError.Flag.Transient)];
+		};
+		const apply = gateStoredPromptApply(session, []);
+		const first = handoff();
+		await apply.applying;
+		expect(await handoff()).toEqual(["Compaction already in progress", true]);
+		Object.defineProperty(session, "isSessionTransitioning", { configurable: true, value: true });
+		apply.release();
+		// The conversation began to change while the first one read the stored prompt, and changes still at the next call.
+		expect(await first).toEqual(["Conversation is changing; cannot compact", true]);
+		expect(await handoff()).toEqual(["Conversation is changing; cannot compact", true]);
+		Reflect.deleteProperty(session, "isSessionTransitioning");
 	});
 
 	it("falls through to soft after an oversized cross-provider handoff without sending it", async () => {

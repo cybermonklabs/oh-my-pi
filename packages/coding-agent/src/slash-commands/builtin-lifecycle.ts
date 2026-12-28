@@ -2,7 +2,8 @@ import { clearSubmittedText, refuseImages, restoreDetachedDraft, runWithDetached
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import { CompactionCancelledError } from "@oh-my-pi/pi-agent-core/compaction";
+import * as AIError from "@oh-my-pi/pi-ai/error";
+import { CompactionCancelledError, ManualCompactionNoOpError } from "@oh-my-pi/pi-agent-core/compaction";
 import { errorMessage, logger, setProjectDir } from "@oh-my-pi/pi-utils";
 import { type CwdRescopeOptions, rescopeSessionToCwd } from "../session/cwd-rescope";
 import { memoryStatsUnavailableMessage, resolveMemoryBackend } from "../memory-backend";
@@ -44,6 +45,7 @@ async function handleCompact(command: ParsedSlashCommand, runtime: SlashCommandR
 	const parsed = parseCompactionCommand(command);
 	if ("error" in parsed) return usage(parsed.error, runtime);
 	let failed = false;
+	let error: unknown;
 	const run = async (): Promise<void> => {
 		const before = runtime.session.getContextUsage?.()?.tokens;
 		try {
@@ -64,6 +66,10 @@ async function handleCompact(command: ParsedSlashCommand, runtime: SlashCommandR
 			const message = errorMessage(err);
 			logger.error("Compaction failed", { error: message });
 			failed = true;
+			// With nothing to compact, the conversation is as compact as the command can make it. One that is changing is
+			// not: that refusal says a later try can compact it.
+			const canPass = AIError.is(AIError.classify(err), AIError.Flag.Transient);
+			if (canPass || !(err instanceof ManualCompactionNoOpError)) error = err;
 			await runtime.output(`Compaction failed: ${message}`);
 			return;
 		}
@@ -79,7 +85,7 @@ async function handleCompact(command: ParsedSlashCommand, runtime: SlashCommandR
 		return;
 	}
 	await run();
-	return commandConsumed({ failed });
+	return commandConsumed({ failed, error });
 }
 
 async function handleCompactTui(command: ParsedSlashCommand, runtime: TuiSlashCommandRuntime): Promise<void> {

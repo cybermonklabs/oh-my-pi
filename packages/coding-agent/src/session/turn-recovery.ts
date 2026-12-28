@@ -166,6 +166,12 @@ import {
 	cfgRetryUsageReservePolicy,
 } from "./settings";
 
+/** The answer without content to the last of omp's tries, and what omp says of it. */
+export interface AbandonedAnswer {
+	message: AssistantMessage;
+	error: string;
+}
+
 const MODEL_FALLBACK_REASON_MAX_CHARS = 400;
 
 const UNEXPECTED_STOP_MAX_RETRIES = 3;
@@ -1053,6 +1059,7 @@ export class TurnRecovery {
 	#usageLimitFailedCredentialIds = new Set<number>();
 	#emptyStopRetryCount = 0;
 	#unexpectedStopRetryCount = 0;
+	#abandonedAnswer: AbandonedAnswer | undefined;
 	#malformedFunctionCallRetryCount = 0;
 	#streamStallContinueCount = 0;
 	#keyCommandRetryCount = 0;
@@ -1478,6 +1485,11 @@ export class TurnRecovery {
 	/** Persists an otherwise skipped terminal empty error turn. */
 	persistTerminalEmptyErrorTurn(message: AssistantMessage): Promise<void> {
 		return this.#persistTerminalEmptyErrorTurn(message);
+	}
+
+	/** The latest answer without content that recovery stopped asking again for. */
+	get abandonedAnswer(): AbandonedAnswer | undefined {
+		return this.#abandonedAnswer;
 	}
 
 	/** Handles empty terminal assistant turns and schedules bounded recovery. */
@@ -2299,6 +2311,7 @@ export class TurnRecovery {
 					"Assistant returned empty stop after retry cap; try switching models or `/shake images` to remove archived frames";
 			}
 			assistantMessage.errorMessage = finalError;
+			this.#abandonedAnswer = { message: assistantMessage, error: finalError };
 			if (providerEmptyOutput) assistantMessage.errorId = AIError.create();
 			logger.warn(finalError, {
 				attempts,
@@ -2438,6 +2451,11 @@ export class TurnRecovery {
 				model: assistantMessage.model,
 				provider: assistantMessage.provider,
 			});
+			// Only a stop with no visible text gets here: one with text ends the nudges above.
+			this.#abandonedAnswer = {
+				message: assistantMessage,
+				error: "Assistant returned only reasoning after retry cap; try switching models",
+			};
 			this.#unexpectedStopRetryCount = 0;
 			return false;
 		}

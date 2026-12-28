@@ -3,7 +3,16 @@ import { AgentBusyError, type AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
-import { getAgentDir, getBlobsDir, isEnoent, logger, type postmortem, prompt, VERSION } from "@oh-my-pi/pi-utils";
+import {
+	errorMessage,
+	getAgentDir,
+	getBlobsDir,
+	isEnoent,
+	logger,
+	type postmortem,
+	prompt,
+	VERSION,
+} from "@oh-my-pi/pi-utils";
 import {
 	type Agent,
 	type AgentSideConnection,
@@ -71,7 +80,13 @@ import { normalizePlanTitle, type PlanApprovalDetails, resolveApprovedPlan } fro
 import { resolvePlanModelTransition } from "../../plan-mode/model-transition";
 import { autosaveApprovedPlan } from "../../plan-mode/plan-autosave";
 import { MAIN_AGENT_ID } from "../../registry/agent-registry";
-import { type AgentSession, type AgentSessionEvent, cutsTurnOff } from "../../session/agent-session";
+import {
+	type AgentSession,
+	type AgentSessionEvent,
+	cutsTurnOff,
+	PromptPreflightError,
+} from "../../session/agent-session";
+import type { CostCapRefusal } from "../../session/cost-gate";
 import { INTERRUPTED_TURN_ERROR } from "../../session/exit-diagnostics";
 import { computeSessionContextBreakdownWithSavings } from "../../session/context-usage-runtime";
 import { requestUsageReports } from "../../slash-commands/helpers/usage-report";
@@ -82,6 +97,7 @@ import { isSilentAbort, USER_INTERRUPT_LABEL } from "../../session/messages";
 import { createSkillPromptMessage } from "../skill-command";
 import type { UsageStatistics } from "../../session/session-entries";
 import {
+	findSessionByIdTable,
 	listProjectsByCwd,
 	listSessionPage,
 	newestSessionCopy,
@@ -90,6 +106,7 @@ import {
 } from "../../session/session-listing";
 import { loadPinnedSessionIds } from "../../session/session-pins";
 import { defaultSessionStorage } from "../../session/session-storage";
+import { sessionMessagePersistenceKey } from "../../session/turn-persistence";
 import { SessionManager } from "../../session/session-manager";
 import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins";
 import { buildAvailableSlashCommands, toAcpAvailableCommands } from "../../slash-commands/available-commands";
@@ -126,6 +143,8 @@ import {
 } from "../../tts/models";
 import type { ConfiguredThinkingLevel } from "../../utils/render-utils";
 import { canonicalizeMessage } from "../../session/transcript/thinking-display";
+import { costCapError, promptError, routeStopError } from "../rpc/rpc-prompt-results";
+import type { RpcPromptError } from "../rpc/rpc-types";
 import { createExtensionAgentActions } from "../runtime-init";
 import { createAcpClientBridge } from "./acp-client-bridge";
 import {
@@ -230,6 +249,37 @@ type PromptQueueState = {
  */
 type PromptDispatchCancellation = { cancelled: boolean };
 
+/** What `session/prompt` answers for a prompt that failed: `data` is the `error` of RPC mode's `prompt_result`. */
+function promptFailure(error: RpcPromptError, summary = error.message): RequestError {
+	return RequestError.internalError(error, summary);
+}
+
+/** What `session/prompt` answers for a `/compact` that `error` stopped. */
+function compactionFailure(error: unknown): RequestError {
+	const httpStatus = AIError.status(error);
+	return promptFailure({
+		message: `Compaction failed: ${errorMessage(error)}`,
+		retryable: AIError.is(AIError.classify(error), AIError.Flag.Transient) && !AIError.isCyberPolicyRefusal(error),
+		...(httpStatus !== undefined ? { httpStatus } : {}),
+	});
+}
+
+/**
+ * Whether `message` failed because the model or its content filter refused the request, and not because the call
+ * failed: an HTTP status, a failure that can pass and one that omp has a code for are failed calls, whatever their
+ * text says. Some providers name a refusal only in the text, which counts when omp classes the failure as nothing else.
+ */
+function isModelRefusal(message: AssistantMessage, error: RpcPromptError): boolean {
+	const type = message.stopDetails?.type;
+	if (type === "refusal" || type === "sensitive") return true;
+	if (error.httpStatus !== undefined || error.retryable || error.code || message.heldByModelCallGuard) return false;
+	const errorId = AIError.classifyMessage({ ...message });
+	if (errorId !== 0) {
+		return AIError.is(errorId, AIError.Flag.ContentBlocked) && !AIError.is(errorId, AIError.Flag.AccountPolicy);
+	}
+	return /content[_ ]?filter|\brefus(?:al|ed)\b/i.test(error.message);
+}
+
 type PromptTurnState = {
 	abortController: AbortController;
 	cancelRequested: boolean;
@@ -251,6 +301,8 @@ type PromptTurnState = {
 	 */
 	cleanup: Promise<void> | undefined;
 	usageBaseline: UsageStatistics;
+	/** The cost gate's latest refusal when the turn began; a newer one is the turn's outcome. */
+	refusalAtBegin: CostCapRefusal | undefined;
 	unsubscribe: (() => void) | undefined;
 	resolve: (value: PromptResponse) => void;
 	reject: (reason?: unknown) => void;
@@ -513,6 +565,8 @@ export interface AcpAgentOptions {
 	 * Defaults to true.
 	 */
 	persistSessions?: boolean;
+	/** Where this run keeps its sessions (`--session-dir`), in place of a directory for each cwd. */
+	sessionDir?: string;
 }
 
 function normalizeCreatedAcpSession(created: AgentSession | AcpSessionHandle): {
@@ -1086,6 +1140,7 @@ export class AcpAgent implements Agent {
 	#handleWrites: Promise<void> = Promise.resolve();
 	#disposePromise: Promise<void> | undefined;
 	readonly #persistSessions: boolean;
+	readonly #sessionDir: string | undefined;
 	#cleanupRegistered = false;
 	#clientCapabilities: ClientCapabilities | undefined;
 	#cancelCleanupTimeoutMs = ACP_CANCEL_CLEANUP_TIMEOUT_MS;
@@ -1101,6 +1156,7 @@ export class AcpAgent implements Agent {
 		this.#initialSession = initialSession;
 		this.#createSession = createSession;
 		this.#persistSessions = options.persistSessions ?? true;
+		this.#sessionDir = options.sessionDir;
 	}
 
 	setCancelCleanupTimeoutForTesting(timeoutMs: number): void {
@@ -1371,6 +1427,7 @@ export class AcpAgent implements Agent {
 					errorTextDelivery: undefined,
 					cleanup: undefined,
 					usageBaseline: this.#cloneUsageStatistics(record.session.sessionManager.getUsageStatistics()),
+					refusalAtBegin: record.session.costCapRefusal,
 					unsubscribe: undefined,
 					resolve: pendingPrompt.resolve,
 					reject: pendingPrompt.reject,
@@ -1416,7 +1473,9 @@ export class AcpAgent implements Agent {
 									reason: "session_busy",
 									hint: "steer|followUp|wait",
 								})
-							: error,
+							: error instanceof PromptPreflightError
+								? promptFailure({ message: error.message, retryable: false })
+								: error,
 					);
 				});
 
@@ -1610,6 +1669,10 @@ export class AcpAgent implements Agent {
 					await this.#waitForPromptEventHandlers(record);
 					this.#finishPrompt(record, { stopReason: "end_turn" });
 				}
+				return;
+			}
+			if (builtinResult.error !== undefined) {
+				this.#finishPrompt(record, undefined, compactionFailure(builtinResult.error));
 				return;
 			}
 			this.#finishPrompt(record, {
@@ -2003,14 +2066,14 @@ export class AcpAgent implements Agent {
 	}
 
 	async #forkManagedSession(params: ForkSessionRequest): Promise<ManagedSessionRecord> {
-		const sourcePath = await this.#resolveForkSourceSessionPath(params.sessionId);
+		const sourcePath = await this.#resolveForkSourceSessionPath(params.sessionId, params.cwd);
 		const { session, setToolUIContext } = normalizeCreatedAcpSession(
 			await this.#createSession(path.resolve(params.cwd), {
 				interactivePrompts: this.#clientCapabilities?.elicitation?.form != null,
 			}),
 		);
 		try {
-			const success = await session.switchSession(sourcePath);
+			const success = await session.switchSession(sourcePath, { keepCwd: true });
 			if (!success) {
 				throw new Error(`ACP session fork was cancelled: ${params.sessionId}`);
 			}
@@ -2037,7 +2100,7 @@ export class AcpAgent implements Agent {
 			}),
 		);
 		try {
-			const success = await session.switchSession(sessionPath);
+			const success = await session.switchSession(sessionPath, { keepCwd: true });
 			if (!success) {
 				throw new Error(`ACP session load was cancelled: ${protocolSessionId}`);
 			}
@@ -2217,7 +2280,7 @@ export class AcpAgent implements Agent {
 		}
 	}
 
-	async #resolveForkSourceSessionPath(sessionId: string): Promise<string> {
+	async #resolveForkSourceSessionPath(sessionId: string, cwd: string): Promise<string> {
 		const loaded = this.#sessions.get(sessionId);
 		if (loaded) {
 			if (isPromptTurnInFlight(loaded.promptTurn)) {
@@ -2231,7 +2294,7 @@ export class AcpAgent implements Agent {
 			return sessionPath;
 		}
 
-		const storedSession = await this.#findStoredSessionById(sessionId);
+		const storedSession = await this.#findStoredSession(sessionId, cwd);
 		if (!storedSession) {
 			throw new Error(`ACP session not found: ${sessionId}`);
 		}
@@ -2297,7 +2360,7 @@ export class AcpAgent implements Agent {
 			if (promptTurn.settled) return;
 			record.liveMessageId = undefined;
 			record.liveMessageProgress = undefined;
-			const outcome = this.#resolvePromptOutcome(event, promptTurn.cancelRequested);
+			const outcome = this.#resolvePromptOutcome(record.session, event, promptTurn.cancelRequested);
 			if (outcome instanceof RequestError) {
 				this.#finishPrompt(record, undefined, outcome);
 				return;
@@ -2464,6 +2527,11 @@ export class AcpAgent implements Agent {
 		if (!promptTurn.cleanup && record.promptTurn === promptTurn) {
 			record.promptTurn = undefined;
 		}
+		// However the turn ended, a model request that the cost cap refused during it is its outcome.
+		const refusal = record.session.costCapRefusal;
+		if (refusal && refusal !== promptTurn.refusalAtBegin && !promptTurn.cancelRequested) {
+			error = promptFailure(costCapError(refusal));
+		}
 		if (error !== undefined) {
 			promptTurn.reject(error);
 			return;
@@ -2472,41 +2540,33 @@ export class AcpAgent implements Agent {
 	}
 
 	#resolvePromptOutcome(
+		session: AgentSession,
 		event: Extract<AgentSessionEvent, { type: "agent_end" }>,
 		cancelRequested: boolean,
 	): PromptResponse["stopReason"] | RequestError {
 		if (cancelRequested) {
 			return "cancelled";
 		}
+		if (event.stop) return promptFailure(routeStopError(event.stop));
 		const lastAssistant = event.messages.findLast(message => message.role === "assistant");
+		// omp asked again for an answer without content and gave up: a failed call, whatever its stop reason says.
+		const abandoned = session.abandonedAnswer;
+		if (
+			lastAssistant &&
+			abandoned &&
+			sessionMessagePersistenceKey(abandoned.message) === sessionMessagePersistenceKey(lastAssistant)
+		) {
+			return promptFailure({ ...promptError(lastAssistant), message: abandoned.error, retryable: true });
+		}
 		switch (lastAssistant?.stopReason) {
 			case "aborted":
 				return "cancelled";
 			case "length":
 				return "max_tokens";
 			case "error": {
-				const { errorMessage = "", stopDetails } = lastAssistant;
-				// A refused connection is a transport failure, not a model refusal.
-				if (
-					stopDetails?.type === "refusal" ||
-					stopDetails?.type === "sensitive" ||
-					/content[_ ]?filter|\brefusal\b/i.test(errorMessage) ||
-					(/\brefused\b/i.test(errorMessage) &&
-						!AIError.is(lastAssistant.errorId ?? AIError.classify(errorMessage), AIError.Flag.Transient))
-				) {
-					return "refusal";
-				}
-				if (lastAssistant.errorFromAgentLoop) {
-					return "end_turn";
-				}
-				return RequestError.internalError(
-					{
-						provider: lastAssistant.provider,
-						model: lastAssistant.model,
-						httpStatus: lastAssistant.errorStatus,
-					},
-					"Provider request failed",
-				);
+				const error = promptError(lastAssistant);
+				if (isModelRefusal(lastAssistant, error)) return "refusal";
+				return promptFailure(error, lastAssistant.errorFromAgentLoop ? error.message : "Provider request failed");
 			}
 			default:
 				return "end_turn";
@@ -3149,32 +3209,26 @@ export class AcpAgent implements Agent {
 	}
 
 	async #listStoredSessions(cwd?: string): Promise<StoredSessionInfo[]> {
-		const sessions = cwd ? await SessionManager.list(cwd) : await SessionManager.listAll();
+		const sessions = cwd ? await SessionManager.list(cwd, this.#sessionDir) : await SessionManager.listAll();
 		return sessions.sort((left, right) => right.modified.getTime() - left.modified.getTime());
 	}
 
 	/**
-	 * The session `sessionId` names, found in `cwd`'s listing first; of the copies a shared store holds of it, the
-	 * newest ({@link newestSessionCopy}).
+	 * The session `sessionId` names, found first in the directory this run keeps its sessions in, or else `cwd`'s,
+	 * then in every project's; of the copies a shared store holds of it, the newest ({@link newestSessionCopy}). A
+	 * listing reads every session it lists, so a store with an id table is asked by id before.
 	 */
 	async #findStoredSession(sessionId: string, cwd: string): Promise<StoredSessionInfo | undefined> {
-		const sessions = await this.#listStoredSessions(cwd);
-		const scoped = sessions.find(session => session.id === sessionId);
-		if (scoped) {
-			return (await newestSessionCopy(scoped)).session;
-		}
+		const sessionDir = this.#sessionDir ?? (await SessionManager.getDefaultSessionDirAsync(cwd));
+		const stored = await findSessionByIdTable(sessionId, sessionDir);
+		if (stored) return stored;
+		let found = (await this.#listStoredSessions(cwd)).find(session => session.id === sessionId);
 		// The cwd-derived directory only covers sessions stored under the current
 		// naming scheme. Sessions written under a legacy/hashed project directory
 		// (the 17.2.5+ scheme reverted in #7656) live elsewhere, so fall back to a
 		// global by-id scan: the session id is globally unique, and
 		// #openStoredSession reopens the file with the request cwd. See #7779.
-		return this.#findStoredSessionById(sessionId);
-	}
-
-	/** The newest stored copy of session `sessionId` ({@link newestSessionCopy}), found by listing every session. */
-	async #findStoredSessionById(sessionId: string): Promise<StoredSessionInfo | undefined> {
-		const sessions = await this.#listStoredSessions();
-		const found = sessions.find(session => session.id === sessionId);
+		found ??= (await this.#listStoredSessions()).find(session => session.id === sessionId);
 		return found ? (await newestSessionCopy(found)).session : undefined;
 	}
 

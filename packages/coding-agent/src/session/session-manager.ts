@@ -1690,6 +1690,7 @@ interface SessionManagerStateSnapshot {
 	durable: { count: number; size: number } | undefined;
 	draftOnlySessionCleanupArmed: boolean;
 	fallbackRuntimeOnly: boolean;
+	fallbackSessionDir: string | undefined;
 	/** Stashed sibling family candidate; moveTo drops it, so a rollback must restore it. */
 	taskSiblingCandidate: string | undefined;
 	header: SessionHeader;
@@ -2706,6 +2707,8 @@ export class SessionManager {
 	/** Additional workspace directories beyond cwd (multi-root). Normalized absolute, deduped, excludes cwd. */
 	#additionalDirectories: string[] = [];
 	#fallbackRuntimeOnly = false;
+	/** Where a new session goes during a fallback; unset, the default directory of the runtime cwd. */
+	#fallbackSessionDir: string | undefined;
 	#sessionDir: string;
 	// A picked session file may sit beside project source. Its inferred parent
 	// is not a storage directory; only directories designated for sessions are.
@@ -7234,6 +7237,7 @@ export class SessionManager {
 					: undefined,
 			draftOnlySessionCleanupArmed: this.#draftOnlySessionCleanupArmed,
 			fallbackRuntimeOnly: this.#fallbackRuntimeOnly,
+			fallbackSessionDir: this.#fallbackSessionDir,
 			taskSiblingCandidate: this.#taskSiblingCandidate,
 			// Entries are snapshotted by reference (switch/reload replaces the
 			// array wholesale). The header is cloned: moveTo mutates it in place
@@ -7347,6 +7351,7 @@ export class SessionManager {
 		this.#forceFileCreation = snapshot.onDisk;
 		this.#draftOnlySessionCleanupArmed = snapshot.draftOnlySessionCleanupArmed;
 		this.#fallbackRuntimeOnly = snapshot.fallbackRuntimeOnly;
+		this.#fallbackSessionDir = snapshot.fallbackSessionDir;
 		// A completed moveTo drops the stash, so a rollback restores it here.
 		this.#taskSiblingCandidate = snapshot.taskSiblingCandidate;
 		// A snapshot of a session read from its newest compaction on holds the entries from the cut on.
@@ -7610,6 +7615,7 @@ export class SessionManager {
 			titleUpdatedAt: snapshot.titleUpdatedAt,
 			hasTitleSlot: snapshot.hasTitleSlot,
 			fallbackRuntimeOnly: snapshot.fallbackRuntimeOnly,
+			fallbackSessionDir: snapshot.fallbackSessionDir,
 			taskSiblingCandidate: snapshot.taskSiblingCandidate,
 		});
 		// Persist the captured header so disk and memory agree after a fresh open.
@@ -8163,6 +8169,7 @@ export class SessionManager {
 			// so workspace changes stay runtime-only until the transcript
 			// is relocated.
 			this.#fallbackRuntimeOnly = true;
+			this.#fallbackSessionDir = undefined;
 		} else {
 			this.#fallbackRuntimeOnly = false;
 		}
@@ -8991,8 +8998,7 @@ export class SessionManager {
 		const sessionId = options?.sessionId;
 		if (!this.#persist || sessionId === undefined || !this.#storage.claimSession) return undefined;
 		const sessionDir =
-			options?.sessionDir ??
-			(this.#fallbackRuntimeOnly ? computeDefaultSessionDir(this.#cwd, this.#storage) : this.#sessionDir);
+			options?.sessionDir ?? (this.#fallbackRuntimeOnly ? this.#newSessionDirInFallback() : this.#sessionDir);
 		const timestamp = nowIso();
 		const sessionFile = path.join(path.resolve(sessionDir), `${fileSafeTimestamp(timestamp)}_${sessionId}.jsonl`);
 		const workspace = normalizeSessionWorkspace({
@@ -11313,8 +11319,14 @@ export class SessionManager {
 		return this.#header?.cwd;
 	}
 
-	setCwdWithoutRelocation(newCwd: string): void {
+	/**
+	 * `newSessionDir`: the session directory from here on, where a new session goes and a lookup starts. Without it a
+	 * new session goes to the default directory of `newCwd`, and a lookup starts where the open session is stored.
+	 */
+	setCwdWithoutRelocation(newCwd: string, newSessionDir?: string): void {
 		const resolvedCwd = path.resolve(newCwd);
+		this.#fallbackSessionDir = newSessionDir;
+		if (newSessionDir) this.#sessionDir = newSessionDir;
 		if (resolvedCwd === path.resolve(this.#cwd)) {
 			this.#fallbackRuntimeOnly = true;
 			return;
@@ -11345,9 +11357,13 @@ export class SessionManager {
 	 */
 	#reconcileSessionDirForFallback(): void {
 		if (this.#fallbackRuntimeOnly) {
-			this.#sessionDir = computeDefaultSessionDir(this.#cwd, this.#storage);
+			this.#sessionDir = this.#newSessionDirInFallback();
 			this.#fallbackRuntimeOnly = false;
 		}
+	}
+
+	#newSessionDirInFallback(): string {
+		return this.#fallbackSessionDir ?? computeDefaultSessionDir(this.#cwd, this.#storage);
 	}
 
 	/** Additional workspace directories beyond cwd (multi-root), absolute and normalized. */
