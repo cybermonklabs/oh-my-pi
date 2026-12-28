@@ -472,6 +472,8 @@ describe("AgentSession prompt admission racing abort", () => {
 			missingKeyMayRecover: async () => false,
 			// The router reads each candidate's cooldown: none cools here.
 			selectorSuppression: () => undefined,
+			// The route walk reads the available models; this fake has none.
+			getAvailable: () => [],
 		};
 		const { session } = await createSession(
 			[
@@ -529,6 +531,7 @@ describe("AgentSession prompt admission racing abort", () => {
 			},
 			missingKeyMayRecover: async () => false,
 			selectorSuppression: () => undefined,
+			getAvailable: () => [],
 		};
 		const { session } = await createSession(
 			[
