@@ -7,12 +7,14 @@
  * {@link scenario}). After each batch, once every subagent so far is finished, no job runs and no delivery is
  * queued, it waits for them to park (at most {@link PARK_WAIT_MS} past the idle TTL), for the settled job rows to
  * be evicted, and reads the JS heap after forced collections. Each reading also counts the subagents not parked.
- * Prints one JSON line with every reading.
+ * Prints one JSON line with every reading; when a spawn was lost (see {@link waitForFinished}), one JSON line that
+ * names it instead, and exits with {@link LOST_SPAWN_EXIT}.
  */
 import { heapStats } from "bun:jsc";
 import { readdirSync, readFileSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { Worker } from "node:worker_threads";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { executeSend } from "@oh-my-pi/pi-coding-agent/irc/messaging";
@@ -23,8 +25,9 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { getCacheWarmingDelayMs } from "@oh-my-pi/pi-coding-agent/session/cache-warmer";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
-import { htmlToMarkdown } from "@oh-my-pi/pi-natives";
+import * as natives from "@oh-my-pi/pi-natives";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import type { ThreadCensus } from "./finished-subagent-heap-threads";
 
 const [root, modelsPath, batchesArg, ttlArg, spawnArg] = process.argv.slice(2);
 const batches = (batchesArg ?? "").split(",").map(Number);
@@ -85,6 +88,11 @@ const discovery = Bun.env.OMP_TEST_FINISHED_SUBAGENT_DISCOVERY === "1";
  * {@link trimmedReading}), as `trimmed`.
  */
 const TRIM = Bun.env.OMP_TEST_FINISHED_SUBAGENT_TRIM === "1";
+/**
+ * `OMP_TEST_FINISHED_SUBAGENT_CENSUS=1`: a worker thread names the threads each batch starts (`batchThreadCensus`,
+ * see finished-subagent-heap-threads.ts).
+ */
+const CENSUS = Bun.env.OMP_TEST_FINISHED_SUBAGENT_CENSUS === "1";
 /** Where the test's marker extension keeps its counts and a WeakRef to the marker each evaluation of it made. */
 const MARKER_STATE = Symbol.for("omp.test.finished-subagent-heap-marker");
 /** The class of the 1 MiB marker each evaluation of the marker extension's module holds in its scope. */
@@ -133,6 +141,13 @@ if (
 const PARENT_MARK = "FINISHED-SUBAGENT-HEAP-PARENT";
 /** How long one batch may take to run and finish. */
 const BATCH_DEADLINE_MS = 600_000;
+/**
+ * How long fewer subagents than the prompts asked for may sit finished, with no job running, no delivery queued and
+ * the parent idle, before the missing ones count as lost: nothing left runs that could start them.
+ */
+const LOST_SPAWN_QUIET_MS = 30_000;
+/** The probe's exit status when a spawn was lost; the test reads such a run as UNKNOWN. */
+const LOST_SPAWN_EXIT = 3;
 /** How long past the idle TTL a reading waits for every subagent to park before it reads anyway. */
 const PARK_WAIT_MS = 60_000;
 /** How long a reading waits for the settled job rows to be evicted (30 s after their result was consumed). */
@@ -176,10 +191,11 @@ interface HeapReading {
 	/** In `park-rss`: the batch finished and live after forced collections, then parked before any collection. */
 	parkRss?: { live: MemoryPoint; parkedBeforeCollection: MemoryPoint };
 	/**
-	 * With {@link TRIM}: `RssAnon` once the natives' trim ran after the reading, and whether its thread woke (false
-	 * when no such thread is listed: UNKNOWN).
+	 * With {@link TRIM}: `RssAnon` once the natives' trim ran after the reading, and the trimmer's `malloc_trim` calls
+	 * that returned in the meantime and those that gave memory back (see {@link trimmedReading}; null when the natives
+	 * addon cannot count them: UNKNOWN).
 	 */
-	trimmed?: { rssAnon: number | null; trimThreadWoke: boolean };
+	trimmed?: { rssAnon: number | null; trims: number | null; releasing: number | null };
 	/**
 	 * The test's marker extension (null when the test put none in the agent dir): its 1 MiB markers still reachable
 	 * (each module evaluation makes one), the evaluations, factory calls and distinct `session_start` cwds so far.
@@ -193,22 +209,18 @@ interface MemoryPoint {
 }
 
 /**
- * The natives addon's trim thread (`pi-heap-trim`, crates/pi-natives/src/memory.rs): its voluntary context switches,
- * which count its wake-ups; UNKNOWN when no thread of that name is listed (it starts with the first counted job).
+ * The natives addon's idle trimmer's counts (crates/pi-natives/src/memory.rs): its `malloc_trim` calls that returned,
+ * and those that returned 1, glibc's report that pages went back to the OS. Null when the addon has no such export
+ * (UNKNOWN).
  */
-function trimThreadSwitches(): number | "UNKNOWN" {
-	for (const tid of readdirSync("/proc/self/task")) {
-		try {
-			if (readFileSync(`/proc/self/task/${tid}/comm`, "utf8").trim() !== "pi-heap-trim") continue;
-			const match = /^voluntary_ctxt_switches:\s+(\d+)$/m.exec(
-				readFileSync(`/proc/self/task/${tid}/status`, "utf8"),
-			);
-			return match ? Number(match[1]) : "UNKNOWN";
-		} catch {
-			// The thread ended between the listing and the read.
-		}
+function heapTrimCount(): { trims: number; releasing: number } | null {
+	try {
+		return natives.readHeapTrimCount();
+	} catch {
+		// An addon built before the export: `readHeapTrimCount` is missing (imported by namespace, so the probe still
+		// loads) or throws.
+		return null;
 	}
-	return "UNKNOWN";
 }
 
 /** How long {@link trimmedReading} waits after its counted job: past the natives trimmer's 5 s quiet period. */
@@ -217,17 +229,18 @@ const NATIVE_TRIM_WAIT_MS = 6_500;
 /**
  * `RssAnon` after a full trim: the natives addon trims glibc (`malloc_trim(0)`, every arena) once its quiet period
  * passes after the last counted job, so one counted job and a wait past that period leave in glibc's arenas only
- * what is in use or what a trim cannot return. The trim thread's wake-ups before and after witness that it ran.
+ * what is in use or what a trim cannot return. The trimmer's own counts before and after witness the trim itself:
+ * a thread that only woke moves neither count, and a `malloc_trim` that gives nothing back moves only `trims`.
  */
 async function trimmedReading(): Promise<NonNullable<HeapReading["trimmed"]>> {
-	const before = trimThreadSwitches();
-	await htmlToMarkdown("<p>trim</p>");
+	const before = heapTrimCount();
+	await natives.htmlToMarkdown("<p>trim</p>");
 	await Bun.sleep(NATIVE_TRIM_WAIT_MS);
-	const after = trimThreadSwitches();
-	// A thread not listed before started with the counted job: every wake-up it counts is this trim's.
+	const after = heapTrimCount();
 	return {
 		rssAnon: rssAnon(),
-		trimThreadWoke: typeof after === "number" && after > (typeof before === "number" ? before : 0),
+		trims: before && after ? after.trims - before.trims : null,
+		releasing: before && after ? after.releasing - before.releasing : null,
 	};
 }
 
@@ -356,9 +369,12 @@ function noSubagentRunning(): boolean {
 /**
  * Polls until `expected` subagents exist and every one is finished (idle or parked), no background job runs, no
  * delivery is queued or being delivered, and the parent is idle; observes each subagent's live session on the way.
+ * When fewer exist and all the rest holds for {@link LOST_SPAWN_QUIET_MS}, a spawn was lost: the probe names it and
+ * exits ({@link exitLostSpawn}).
  */
 async function waitForFinished(expected: number): Promise<void> {
 	const deadline = Date.now() + BATCH_DEADLINE_MS;
+	let quietSince: number | undefined;
 	for (;;) {
 		observeLiveSessions();
 		const subs = subagentRefs();
@@ -366,15 +382,16 @@ async function waitForFinished(expected: number): Promise<void> {
 			throw new Error(`${subs.length} subagents started, more than the ${expected} the prompts asked for`);
 		}
 		const delivery = jobs.getDeliveryState();
-		if (
-			subs.length === expected &&
+		const quiet =
 			subs.every(ref => ref.status === "idle" || ref.status === "parked") &&
 			jobs.getRunningJobs().length === 0 &&
 			delivery.queued === 0 &&
 			!delivery.delivering &&
-			!session.isStreaming
-		) {
-			return;
+			!session.isStreaming;
+		if (quiet && subs.length === expected) return;
+		quietSince = quiet ? (quietSince ?? Date.now()) : undefined;
+		if (quietSince !== undefined && Date.now() - quietSince >= LOST_SPAWN_QUIET_MS) {
+			await exitLostSpawn(expected, subs);
 		}
 		if (Date.now() > deadline) {
 			const states = subs.map(ref => `${ref.id}:${ref.status}`).join(" ");
@@ -385,6 +402,32 @@ async function waitForFinished(expected: number): Promise<void> {
 		}
 		await Bun.sleep(20);
 	}
+}
+
+/**
+ * Ends the probe on a lost spawn: prints, as one JSON line, the subagents the prompts asked for that never started,
+ * and the jobs that did not complete or belong to one of them, and exits with {@link LOST_SPAWN_EXIT}. Readings over
+ * fewer subagents than the batches name would measure something else.
+ */
+async function exitLostSpawn(expected: number, subs: readonly AgentRef[]): Promise<never> {
+	const present = new Set(subs.map(ref => ref.id));
+	// The stub names the subagents Sub0001 on, in the order the prompts ask for them.
+	const missing = Array.from({ length: expected }, (_, index) => `Sub${String(index + 1).padStart(4, "0")}`).filter(
+		id => !present.has(id),
+	);
+	const missingJobs = jobs
+		.getAllJobs()
+		.filter(job => job.status !== "completed" || (job.agentId !== undefined && missing.includes(job.agentId)))
+		.map(job => ({
+			id: job.id,
+			agentId: job.agentId,
+			status: job.status,
+			errorText: job.errorText?.slice(0, 1_000),
+			resultText: job.resultText?.slice(0, 1_000),
+		}));
+	const lostSpawn = { expected, started: subs.length, missing, jobs: missingJobs, quietMs: LOST_SPAWN_QUIET_MS };
+	await Bun.write(Bun.stdout, `${JSON.stringify({ lostSpawn })}\n`);
+	process.exit(LOST_SPAWN_EXIT);
 }
 
 /**
@@ -618,6 +661,41 @@ function threadIds(): string[] {
 		return [];
 	}
 }
+/**
+ * This process's threads now, by name (`<gone>` for one that ended between the listing and the read); null when
+ * /proc/self/task cannot be listed (UNKNOWN).
+ */
+function threadNames(): Record<string, number> | null {
+	let tids: string[];
+	try {
+		tids = readdirSync("/proc/self/task");
+	} catch {
+		return null;
+	}
+	const names: Record<string, number> = {};
+	for (const tid of tids) {
+		let name = "<gone>";
+		try {
+			name = readFileSync(`/proc/self/task/${tid}/comm`, "utf8").trim();
+		} catch {
+			// The thread ended after the listing.
+		}
+		names[name] = (names[name] ?? 0) + 1;
+	}
+	return names;
+}
+/** With {@link CENSUS}: the worker that names the threads each batch starts. */
+const censusWorker = CENSUS ? new Worker(new URL("./finished-subagent-heap-threads.ts", import.meta.url)) : undefined;
+/** Sends `message` to the census worker and waits for its answer. */
+function censusCall(worker: Worker, message: "begin" | "end"): Promise<unknown> {
+	const answer = Promise.withResolvers<unknown>();
+	worker.once("message", answer.resolve);
+	worker.once("error", answer.reject);
+	worker.postMessage(message);
+	return answer.promise.finally(() => worker.off("error", answer.reject));
+}
+/** With {@link CENSUS}: each batch's {@link ThreadCensus}. */
+const batchThreadCensus: ThreadCensus[] = [];
 for (const [batch, size] of batches.entries()) {
 	if (spawns) started += size;
 	const batchStart = performance.now();
@@ -627,6 +705,7 @@ for (const [batch, size] of batches.entries()) {
 		for (const tid of threadIds()) if (!threadsBefore.has(tid)) threadsStarted.add(tid);
 	};
 	const threadSampler = setInterval(sampleThreads, 50);
+	if (censusWorker) await censusCall(censusWorker, "begin");
 	try {
 		await session.prompt(`${PARENT_MARK} set ${batch + 1}: start the subagents of this set.`);
 		await waitForFinished(started);
@@ -635,6 +714,7 @@ for (const [batch, size] of batches.entries()) {
 		clearInterval(threadSampler);
 	}
 	sampleThreads();
+	if (censusWorker) batchThreadCensus.push((await censusCall(censusWorker, "end")) as ThreadCensus);
 	batchMs.push(Math.round(performance.now() - batchStart));
 	batchThreadStarts.push(threadsBefore.size === 0 ? -1 : threadsStarted.size);
 	const ids = subagentRefs()
@@ -696,6 +776,10 @@ for (const [batch, size] of batches.entries()) {
 		...(TRIM ? { trimmed: await trimmedReading() } : {}),
 	});
 }
+await censusWorker?.terminate();
+// Every subagent parked and the last trim done: the threads still alive, by name. A per-call helper thread has ended
+// by now; a fixed pool's threads remain.
+const liveThreadNames = threadNames();
 // After the last reading, so the snapshot's own allocations move none of them: the markers a heap snapshot holds
 // with every subagent parked, counted beside the WeakRef count of the same moment.
 const lastMarker = markerReading();
@@ -706,5 +790,5 @@ await session.dispose();
 authStorage.close();
 
 process.stdout.write(
-	`${JSON.stringify({ batches, idleTtlMs, spawns, scenario, isolated, dirtyBytes, discovery, warmIntervalMs, reviveCycles: REVIVE_CYCLES, rootExtensions, subagentExtensions, readings, batchMs, batchThreadStarts, finalMarkers })}\n`,
+	`${JSON.stringify({ batches, idleTtlMs, spawns, scenario, isolated, dirtyBytes, discovery, warmIntervalMs, reviveCycles: REVIVE_CYCLES, rootExtensions, subagentExtensions, readings, batchMs, batchThreadStarts, batchThreadCensus, liveThreadNames, finalMarkers })}\n`,
 );

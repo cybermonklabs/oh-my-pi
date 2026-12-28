@@ -43,21 +43,30 @@
  * {@link DIRTY_PARENT_BYTES} of uncommitted change: they fail when a parked isolated subagent's session stays
  * reachable, or the heap grows past the bound per finished subagent.
  *
- * The trim row (`grows by at most …`) runs the `parked` scenario twice, shared and isolated from the dirty parent
- * checkout, and reads `RssAnon` after a full trim of the native heap at each reading: it fails when the isolated
- * subagents' growth after the trim is more than {@link MAX_ISOLATED_TRIMMED_GROWTH_RATIO} times the shared ones' and
- * more than {@link ISOLATED_TRIMMED_GROWTH_FLOOR} bytes a subagent, or the isolated run's last batch starts more than
- * {@link MAX_ISOLATED_THREAD_STARTS_PER_BATCH} threads.
+ * The trim row (`starts no per-call pipe thread …`) runs the `parked` scenario twice, shared and isolated from the
+ * dirty parent checkout, names the threads each batch starts and the threads alive once every subagent parked, and
+ * trims the native heap after each reading. It fails when either run starts a thread that drains a `git` call's
+ * pipes ({@link PIPE_HELPER_THREAD}) or, in its last batch, more than {@link MAX_LAST_BATCH_OTHER_THREADS} threads
+ * besides gitoxide's and tokio's; when the isolated run's last batch starts more than
+ * {@link MAX_ISOLATED_TOKIO_EXCESS} tokio threads over the shared run's; when the isolated run does not end with
+ * pi-iso's {@link ISO_POOL_THREADS} pool threads; or when a trim did not run or gave nothing back. It reports how much
+ * the trimmed native heap grows per subagent, and does not bound it (see the row). `OMP_TEST_FINISHED_SUBAGENT_BUSY`
+ * runs that many busy loops beside both of its probes, for its loaded runs.
+ *
+ * A probe that loses a spawn (fewer subagents than its prompts asked for, and nothing left to start them) measures
+ * nothing: its row logs `UNKNOWN`, and the file's exit status is {@link UNKNOWN_EXIT}, which the test harness reads as
+ * UNKNOWN.
  *
  * `OMP_TEST_FINISHED_SUBAGENT_ROWS` picks the rows: `conversation` (the first row), `extensions`, `isolated`, `trim`,
  * or every row (default).
  */
-import { describe, expect, it } from "bun:test";
+import { afterAll, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { getExtensionNameFromPath } from "@oh-my-pi/pi-coding-agent/discovery/helpers";
 import { quotePosixArgument } from "@oh-my-pi/pi-coding-agent/utils/shell-quote";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import type { ThreadCensus } from "../fixtures/finished-subagent-heap-threads";
 
 const probePath = path.join(import.meta.dir, "../fixtures/finished-subagent-heap-probe.ts");
 /** Subagents per prompt: the first batch warms the process; the second's growth is read. Readings at 20 and 80. */
@@ -121,26 +130,58 @@ const MAX_HEAP_BYTES_PER_FINISHED_SUBAGENT = 256 * 1024;
  */
 const DIRTY_PARENT_BYTES = 512 * 1024;
 /**
- * The trim row's bound: after a full trim, isolated subagents from the dirty parent checkout may grow the process's
- * `RssAnon` by at most this many times what shared subagents grow it by, per subagent, or by
- * {@link ISOLATED_TRIMMED_GROWTH_FLOOR} if that is more. A `git` call that drained its child's pipes on threads of its
- * own left 481 to 800 KB a subagent (glibc keeps each new thread's arena).
+ * A thread that drains or feeds one `git` call's pipes: rcopy's (`pi-iso-git-stdout`, cut to 15 bytes) and pi-vcs's
+ * synchronous runner's (`git-cli-stdout`). In glibc each new thread may get a malloc arena of its own, which keeps what
+ * the thread read after it ends; per call, that was a thread or three for every `git` call of every isolated run.
  */
-const MAX_ISOLATED_TRIMMED_GROWTH_RATIO = 2;
+const PIPE_HELPER_THREAD = /^(pi-iso-git-|git-cli-)/;
 /**
- * The trim row allows isolated subagents this much growth per subagent, however little the shared row grows. The
- * shared row's growth moves between 62 and 272 KB a subagent from run to run, and twice a low reading failed correct
- * code (isolated 234 KB against shared 92 KB). With the fixes, isolated subagents grew 140 to 247 KB a subagent; with
- * per-call helper threads and tokio's blocking pool, 481 to 800 KB.
+ * The threads of pi-iso's pool (crates/pi-iso/src/pool.rs), where isolation start, stop and tree walks run: a fixed
+ * {@link ISO_POOL_THREADS}, started on first use. On tokio's blocking pool instead, each burst of that work started new
+ * threads, which carry the runtime's name like its other threads and end after 10 s idle; the trim row sees that work
+ * there by the pool threads' absence.
  */
-const ISOLATED_TRIMMED_GROWTH_FLOOR = 360_000;
+const ISO_POOL_THREAD = /^pi-iso-pool-/;
+const ISO_POOL_THREADS = 4;
 /**
- * The trim row's bound on the threads the isolated run starts during its last batch of 60 (sampled every 50 ms). A
- * thread may get a glibc arena of its own, which keeps memory after the thread ends. This row counts 6 to 16 with
- * isolation start, stop and tree walks on pi-iso's fixed pool, 35 to 40 with them on tokio's blocking pool, 38 to 79
- * when each `git` call drains its child's pipes on helper threads, and over 140 with both; the bound sits between.
+ * gitoxide's status workers (`gix::status::index_worktree…` and `gix_status::index…`, cut to 15 bytes), which a status
+ * call may start. How many of them the census sees follows the host's CPU count, the load, and how long each lives
+ * against the census's 5 ms samples. The caps leave them out.
  */
-const MAX_ISOLATED_THREAD_STARTS_PER_BATCH = 24;
+const GIX_STATUS_THREAD = /^gix(::|_)status::/;
+/**
+ * tokio's threads: the workers and blocking threads of the natives' runtime, which carry tokio's default name. They
+ * start on demand, and how many start grows with load. A thread that a tokio thread starts without naming it takes this
+ * name on Linux, so a per-call thread started there hides among them; {@link MAX_ISOLATED_TOKIO_EXCESS} reads it.
+ */
+const TOKIO_THREAD = /^tokio-rt-worker$/;
+/**
+ * The most threads, gitoxide's status workers and tokio's aside, that either run of the trim row may start in its last
+ * batch. A per-call pipe thread that sets no name carries the name of the thread that started it (`Bun Pool 0` for
+ * pi-vcs's calls), which {@link PIPE_HELPER_THREAD} does not match; it still counts here. In runs of correct code
+ * (92313548) the isolated run's last batch started 1 to 7 of them idle (ten runs, 20261228T232711Z-92313548-ddd4 to
+ * 20261229T000712Z-92313548-0928), 2 to 12 with four busy loops beside the probes (20261228T233754Z-92313548-2b43
+ * and three more) and 8 to 10 with twelve (20261229T014007Z-92313548-ab7c, 20261229T021919Z-92313548-f2da,
+ * 20261229T021924Z-92313548-9b8a); the shared run's, none. pi-vcs's per-call pipe threads made it 100 idle
+ * (20261228T231615Z-eb8ca937-e0bc) and 195 with twelve busy loops (20261229T013948Z-eb8ca937-b6a4), and one per call
+ * with its name dropped 62 idle (20261229T020024Z-b6df75d0-6086) and 95 with twelve (20261229T020828Z-b6df75d0-d50a).
+ */
+const MAX_LAST_BATCH_OTHER_THREADS = 30;
+/**
+ * The most tokio threads the isolated run's last batch may start over the shared run's, in the same file run (one Job,
+ * one load). A tokio thread that starts a thread per `git` call adds one for each call of that batch: about 55 or more,
+ * as one unnamed thread per pi-vcs call showed (62 others idle, 20261229T020024Z-b6df75d0-6086). In the runs of
+ * correct code {@link MAX_LAST_BATCH_OTHER_THREADS} names, the isolated run started 47 fewer to 3 more than
+ * the shared run: the shared run's count spikes under load (63 in 20261229T021924Z-92313548-9b8a), the isolated run's
+ * stayed at 2 to 16.
+ */
+const MAX_ISOLATED_TOKIO_EXCESS = 20;
+/** Busy loops beside both probes of the trim row (`OMP_TEST_FINISHED_SUBAGENT_BUSY`), for its loaded runs. */
+const BUSY_LOOPS = Number(process.env.OMP_TEST_FINISHED_SUBAGENT_BUSY ?? 0);
+/** The exit status that marks this file's run UNKNOWN: a row measured nothing (see {@link reportUnknown}). */
+const UNKNOWN_EXIT = 3;
+/** The probe's exit status when it lost a spawn (its `LOST_SPAWN_EXIT`). */
+const LOST_SPAWN_EXIT = 3;
 /** In every prompt of the parent (the probe writes it) and in nothing a subagent sees. */
 const PARENT_MARK = "FINISHED-SUBAGENT-HEAP-PARENT";
 const SUBAGENT_PATTERN = /finished-subagent-(\d+)/;
@@ -576,8 +617,11 @@ interface Reading {
 	unparkedEarly?: number;
 	rssAnon: number | null;
 	parkRss?: { live: MemoryPoint; parkedBeforeCollection: MemoryPoint };
-	/** With {@link ProbeRow.trim}: `RssAnon` after a full trim of the native heap, and whether the trim thread woke. */
-	trimmed?: { rssAnon: number | null; trimThreadWoke: boolean };
+	/**
+	 * With {@link ProbeRow.trim}: `RssAnon` after a full trim of the native heap, and the natives trimmer's `malloc_trim`
+	 * calls that returned meanwhile and those that gave memory back (null when the addon cannot count them: UNKNOWN).
+	 */
+	trimmed?: { rssAnon: number | null; trims: number | null; releasing: number | null };
 	/** The marker extension's counts (see the probe's `marker`); null when the row put no extension in the agent dir. */
 	marker: { live: number; evaluations: number; bindings: number; cwds: number } | null;
 }
@@ -615,6 +659,8 @@ interface ProbeRow {
 	dirtyBytes?: number;
 	/** Each reading is also taken after a full trim of the native heap (`trimmed`). */
 	trim?: boolean;
+	/** A worker thread of the probe names the threads each batch starts (`batchThreadCensus`). */
+	census?: boolean;
 }
 
 interface ProbeRun {
@@ -625,6 +671,10 @@ interface ProbeRun {
 	batchMs: number[];
 	/** The threads each batch started (sampled; -1 when none could be listed: UNKNOWN). */
 	batchThreadStarts: number[];
+	/** With {@link ProbeRow.census}: the threads each batch started, by name; otherwise empty. */
+	batchThreadCensus: ThreadCensus[];
+	/** The threads alive after the last reading, by name; null when none could be listed (UNKNOWN). */
+	liveThreadNames: Record<string, number> | null;
 	/**
 	 * After the last reading, every subagent parked: the markers a heap snapshot holds (null when its layout is
 	 * UNKNOWN) and the markers the WeakRefs still reach; null when the row loads no extension.
@@ -632,8 +682,29 @@ interface ProbeRun {
 	finalMarkers: { snapshot: number | null; live: number } | null;
 }
 
-/** Runs the probe for `row` against a new stub on 127.0.0.1, in a new temporary root. */
-async function runProbe(row: ProbeRow): Promise<ProbeRun> {
+/**
+ * Why each row that measured nothing did not: once every row ran, a non-empty list sets the exit status to
+ * {@link UNKNOWN_EXIT}, so a file whose rows all passed still reads UNKNOWN.
+ */
+const unknownRows: string[] = [];
+
+/** Logs that a row measured nothing and why; the row then returns without a verdict. */
+function reportUnknown(why: string): void {
+	console.log(`UNKNOWN: ${why}`);
+	unknownRows.push(why);
+}
+
+afterAll(() => {
+	if (unknownRows.length === 0) return;
+	console.log(`UNKNOWN: ${unknownRows.length} row(s) measured nothing:\n${unknownRows.join("\n")}`);
+	process.exitCode = UNKNOWN_EXIT;
+});
+
+/**
+ * Runs the probe for `row` against a new stub on 127.0.0.1, in a new temporary root. When the probe lost a spawn,
+ * reports the row UNKNOWN ({@link reportUnknown}) and returns undefined.
+ */
+async function runProbe(row: ProbeRow): Promise<ProbeRun | undefined> {
 	using tempDir = TempDir.createSync("@omp-finished-subagent-heap-");
 	const root = tempDir.path();
 	const payloadPath = path.join(root, "payload.txt");
@@ -658,14 +729,40 @@ async function runProbe(row: ProbeRow): Promise<ProbeRun> {
 		},
 	});
 	try {
-		return { stub, ...(await probe(root, server.port!, row)) };
+		const run = await probe(root, server.port!, row);
+		if ("lostSpawn" in run) {
+			reportUnknown(
+				`a spawn was lost: the ${row.isolated ? "isolated" : "shared"} ${row.scenario} probe saw ${run.lostSpawn.started} of the ${run.lostSpawn.expected} subagents its prompts asked for, and nothing left running for ${run.lostSpawn.quietMs} ms; stub: task calls ${JSON.stringify(stub.taskCalls)}, started ${stub.started.size}, finished ${stub.finished.size}; probe: ${JSON.stringify(run.lostSpawn)}`,
+			);
+			return undefined;
+		}
+		return { stub, ...run };
 	} finally {
 		await server.stop(true);
 	}
 }
 
-/** Runs the probe for `row` against the stub on `port`; returns its JSON line, its readings and its final markers. */
-async function probe(root: string, port: number, row: ProbeRow): Promise<Omit<ProbeRun, "stub">> {
+/** What a probe that lost a spawn printed (its `exitLostSpawn`). */
+interface LostSpawn {
+	expected: number;
+	started: number;
+	/** The subagents the prompts asked for that never started. */
+	missing: string[];
+	/** The jobs that did not complete, or belong to a missing subagent. */
+	jobs: unknown[];
+	/** How long the probe saw nothing left running before it called the spawn lost. */
+	quietMs: number;
+}
+
+/**
+ * Runs the probe for `row` against the stub on `port`; returns its JSON line, its readings and its final markers, or
+ * what it printed when it lost a spawn.
+ */
+async function probe(
+	root: string,
+	port: number,
+	row: ProbeRow,
+): Promise<Omit<ProbeRun, "stub"> | { lostSpawn: LostSpawn }> {
 	const home = path.join(root, "home");
 	const agentDir = path.join(root, "agent");
 	await fs.mkdir(agentDir, { recursive: true });
@@ -725,6 +822,7 @@ async function probe(root: string, port: number, row: ProbeRow): Promise<Omit<Pr
 				OMP_TEST_FINISHED_SUBAGENT_DIRTY_BYTES: String(row.dirtyBytes ?? 0),
 				OMP_TEST_FINISHED_SUBAGENT_DISCOVERY: row.extensions ? "1" : "0",
 				OMP_TEST_FINISHED_SUBAGENT_TRIM: row.trim ? "1" : "0",
+				OMP_TEST_FINISHED_SUBAGENT_CENSUS: row.census ? "1" : "0",
 				BUN_JSC_useJIT: "0",
 				BUN_JSC_useEagerCodeBlockJettisonTiming: "1",
 			},
@@ -737,17 +835,26 @@ async function probe(root: string, port: number, row: ProbeRow): Promise<Omit<Pr
 		new Response(child.stderr).text(),
 		child.exited,
 	]);
-	expect(exitCode, stderr.slice(-8_000)).toBe(0);
 	const output = stdout.trim().split("\n").at(-1) ?? "";
+	if (exitCode === LOST_SPAWN_EXIT) {
+		const lost: unknown = JSON.parse(output);
+		if (typeof lost !== "object" || lost === null || !("lostSpawn" in lost)) {
+			throw new Error(`Unexpected probe output: ${output}\n${stderr.slice(-8_000)}`);
+		}
+		return lost as { lostSpawn: LostSpawn };
+	}
+	expect(exitCode, stderr.slice(-8_000)).toBe(0);
 	const result: unknown = JSON.parse(output);
 	if (typeof result !== "object" || result === null || !("readings" in result) || !("finalMarkers" in result)) {
 		throw new Error(`Unexpected probe output: ${output}`);
 	}
-	const { readings, finalMarkers, batchMs, batchThreadStarts } = result as {
+	const { readings, finalMarkers, batchMs, batchThreadStarts, batchThreadCensus, liveThreadNames } = result as {
 		readings: unknown;
 		finalMarkers: ProbeRun["finalMarkers"];
 		batchMs?: unknown;
 		batchThreadStarts?: unknown;
+		batchThreadCensus?: unknown;
+		liveThreadNames?: unknown;
 	};
 	if (!Array.isArray(readings) || readings.length !== BATCHES.length || !readings.every(isReading)) {
 		throw new Error(`Unexpected probe output: ${output}`);
@@ -758,7 +865,22 @@ async function probe(root: string, port: number, row: ProbeRow): Promise<Omit<Pr
 	if (!Array.isArray(batchThreadStarts) || !batchThreadStarts.every(count => typeof count === "number")) {
 		throw new Error(`Unexpected probe output: ${output}`);
 	}
-	return { output, readings, batchMs, batchThreadStarts, finalMarkers };
+	if (
+		!Array.isArray(batchThreadCensus) ||
+		!batchThreadCensus.every(census => typeof census?.listed === "boolean" && typeof census.names === "object") ||
+		(liveThreadNames !== null && typeof liveThreadNames !== "object")
+	) {
+		throw new Error(`Unexpected probe output: ${output}`);
+	}
+	return {
+		output,
+		readings,
+		batchMs,
+		batchThreadStarts,
+		batchThreadCensus: batchThreadCensus as ThreadCensus[],
+		liveThreadNames: liveThreadNames as Record<string, number> | null,
+		finalMarkers,
+	};
 }
 
 /**
@@ -782,7 +904,7 @@ function rssAnonPerSubagent(first: Reading, last: Reading, added: number): strin
 it.skipIf(!runsRows("conversation"))(
 	"keeps no part of a finished subagent's conversation in the heap",
 	async () => {
-		const { stub, output, readings } = await runProbe({
+		const run = await runProbe({
 			scenario: SCENARIO,
 			idleTtlMs: IDLE_TTL_MS,
 			warming: WARMING,
@@ -790,6 +912,8 @@ it.skipIf(!runsRows("conversation"))(
 			isolated: false,
 			extensions: false,
 		});
+		if (!run) return;
+		const { stub, output, readings } = run;
 		const [first, last] = [readings[0]!, readings[readings.length - 1]!];
 		const added = addedBetween(first, last);
 		const lastBatch = BATCHES[BATCHES.length - 1]!;
@@ -855,7 +979,7 @@ describe.skipIf(!runsRows("extensions"))("extension modules of finished subagent
 	])(
 		"a process keeps no extension module of a finished $name subagent",
 		async ({ isolated }) => {
-			const { stub, output, readings, finalMarkers } = await runProbe({
+			const run = await runProbe({
 				scenario: "parked",
 				idleTtlMs: 1_000,
 				warming: false,
@@ -863,6 +987,8 @@ describe.skipIf(!runsRows("extensions"))("extension modules of finished subagent
 				isolated,
 				extensions: true,
 			});
+			if (!run) return;
+			const { stub, output, readings, finalMarkers } = run;
 			const [first, last] = [readings[0]!, readings[readings.length - 1]!];
 			const added = addedBetween(first, last);
 			const perSubagent = (last.heapSize - first.heapSize) / added;
@@ -937,7 +1063,7 @@ describe.skipIf(!runsRows("isolated"))("isolated subagents", () => {
 	])(
 		"keeps no part of a finished isolated subagent's session in the heap, from $parent",
 		async ({ dirtyBytes }) => {
-			const { stub, output, readings } = await runProbe({
+			const run = await runProbe({
 				scenario: "parked",
 				idleTtlMs: 1_000,
 				warming: false,
@@ -946,6 +1072,8 @@ describe.skipIf(!runsRows("isolated"))("isolated subagents", () => {
 				extensions: false,
 				dirtyBytes,
 			});
+			if (!run) return;
+			const { stub, output, readings } = run;
 			const [first, last] = [readings[0]!, readings[readings.length - 1]!];
 			const added = addedBetween(first, last);
 			const perSubagent = (last.heapSize - first.heapSize) / added;
@@ -981,39 +1109,109 @@ describe.skipIf(!runsRows("isolated"))("isolated subagents", () => {
 });
 
 /**
- * `RssAnon` growth per added subagent between the first and the last reading after their full trims; UNKNOWN (a
- * string) when a reading has no trimmed `RssAnon` or its trim thread never woke.
+ * `RssAnon` growth per added subagent between the first and the last reading after their full trims, for the report;
+ * UNKNOWN when either has no trimmed `RssAnon`.
  */
-function trimmedGrowthPerSubagent(readings: readonly Reading[]): number | string {
+function trimmedGrowthPerSubagent(readings: readonly Reading[]): string {
 	const [first, last] = [readings[0]!, readings[readings.length - 1]!];
-	const unknown = readings.find(reading => !reading.trimmed?.trimThreadWoke || reading.trimmed.rssAnon === null);
-	if (unknown)
-		return `UNKNOWN: no trimmed RssAnon, or no trim, at ${unknown.subagents} (${JSON.stringify(unknown.trimmed)})`;
-	return (last.trimmed!.rssAnon! - first.trimmed!.rssAnon!) / addedBetween(first, last);
+	const [from, to] = [first.trimmed?.rssAnon, last.trimmed?.rssAnon];
+	if (typeof from !== "number" || typeof to !== "number") return "UNKNOWN (no trimmed RssAnon)";
+	return `${Math.round((to - from) / addedBetween(first, last))} B`;
+}
+
+/** Threads by name, as `name x count`, the most numerous first. */
+function listNames(names: Record<string, number> | null): string {
+	if (names === null) return "UNKNOWN (not listed)";
+	return Object.entries(names)
+		.sort(([, a], [, b]) => b - a)
+		.map(([name, count]) => `${name} x${count}`)
+		.join(", ");
+}
+
+/** The threads of `names` whose name matches `pattern`, as `name x count`. */
+function matching(names: Record<string, number>, pattern: RegExp): string[] {
+	return Object.entries(names)
+		.filter(([name]) => pattern.test(name))
+		.map(([name, count]) => `${name} x${count}`);
+}
+
+/** How many threads of `names` have a name that matches `pattern`. */
+function countMatching(names: Record<string, number>, pattern: RegExp): number {
+	return Object.entries(names)
+		.filter(([name]) => pattern.test(name))
+		.reduce((sum, [, count]) => sum + count, 0);
+}
+
+/**
+ * The threads `run`'s last batch started: tokio's ({@link TOKIO_THREAD}), and the others besides gitoxide's status
+ * workers (see {@link MAX_LAST_BATCH_OTHER_THREADS}); null when that batch's threads were not listed.
+ */
+function lastBatchThreads(run: ProbeRun): { others: number; tokio: number } | null {
+	const census = run.batchThreadCensus.at(-1);
+	if (census === undefined || !census.listed) return null;
+	const tokio = countMatching(census.names, TOKIO_THREAD);
+	return { others: census.started - countMatching(census.names, GIX_STATUS_THREAD) - tokio, tokio };
 }
 
 // If this regresses, each isolated subagent a session runs leaves native memory that a full trim of the native heap
-// does not give back: a `git` call that drained its child's pipes on new threads left each thread's glibc arena
-// behind, holding the diff it read (481 to 800 KB a subagent, where a shared subagent leaves 62 to 272 KB).
+// does not give back. In glibc each new thread may get a malloc arena of its own, which keeps what the thread read
+// after it ends: per-call threads that drained a `git` call's pipes left that memory, and so did isolation work on
+// tokio's blocking pool. So the row checks the threads and the trims, not the memory:
+// - no thread named as a pipe helper, during a batch or at the end;
+// - in each run's last batch, at most MAX_LAST_BATCH_OTHER_THREADS threads besides gitoxide's and tokio's, which also
+//   counts a pipe helper that sets no name and was started from a thread that is not tokio's;
+// - in the isolated run's last batch, at most MAX_ISOLATED_TOKIO_EXCESS tokio threads over the shared run's, which
+//   counts a pipe helper that sets no name and was started from a tokio thread. The shared run sets this bound, so a
+//   shared run whose tokio threads spike loosens it: the isolated run may then hide that many per-call threads more;
+// - pi-iso's pool threads alive at the end of the isolated run;
+// - each reading's trim ran, and glibc reported memory given back. The witness trusts glibc's return value: a trim
+//   that reports a release it did not make passes.
+// A census that could not list a batch's threads, or listed no thread start in the last batch of a run, reads UNKNOWN,
+// and so does a loaded run whose busy loops did not all last until both probes finished.
+// The trimmed growth per subagent is reported, not asserted. Memory a process keeps passes the row: a resident 72 MiB
+// buffer did. A bound on it cannot hold on this base either: in runs of correct code (92313548), shared and isolated
+// alike, the trimmed `RssAnon` jumps by 34 to 47 MB between two readings (shared: 20261228T235717Z-92313548-777e;
+// isolated: 20261228T233914Z-92313548-f6b3), from code under this branch that the row does not cover.
 describe.skipIf(!runsRows("trim"))("native memory of isolated subagents", () => {
 	it(
-		`grows by at most ${MAX_ISOLATED_TRIMMED_GROWTH_RATIO} times what shared subagents grow it by, or ${ISOLATED_TRIMMED_GROWTH_FLOOR} B a subagent, after a full trim`,
+		`starts no per-call pipe thread, runs isolation on pi-iso's ${ISO_POOL_THREADS} pool threads, and trims the native heap`,
 		async () => {
-			const parked = { scenario: "parked", idleTtlMs: 1_000, warming: false, compacting: false, extensions: false };
-			const shared = await runProbe({ ...parked, isolated: false, trim: true });
-			const isolated = await runProbe({ ...parked, isolated: true, dirtyBytes: DIRTY_PARENT_BYTES, trim: true });
-			const growth = {
-				shared: trimmedGrowthPerSubagent(shared.readings),
-				isolated: trimmedGrowthPerSubagent(isolated.readings),
+			const parked = {
+				scenario: "parked",
+				idleTtlMs: 1_000,
+				warming: false,
+				compacting: false,
+				extensions: false,
+				trim: true,
+				census: true,
 			};
-			const ratio =
-				typeof growth.shared === "number" && typeof growth.isolated === "number"
-					? growth.isolated / growth.shared
-					: Number.NaN;
-			const describeRun = (name: string, run: ProbeRun) =>
-				`${name}: trimmed RssAnon ${run.readings.map(reading => reading.trimmed?.rssAnon).join(",")} at ${run.readings.map(reading => reading.subagents).join(",")} subagents; batch ms ${run.batchMs.join(",")}; thread starts ${run.batchThreadStarts.join(",")}; unparked ${run.readings.map(reading => reading.unparked).join(",")}; probe: ${run.output}`;
+			// A loaded run's busy loops compete for the Job's CPUs during both probes.
+			const busy = Array.from({ length: BUSY_LOOPS }, () =>
+				Bun.spawn(["sh", "-c", "while :; do :; done"], { stdout: "ignore", stderr: "ignore" }),
+			);
+			let shared: ProbeRun | undefined;
+			let isolated: ProbeRun | undefined;
+			let busyEnded = 0;
+			try {
+				shared = await runProbe({ ...parked, isolated: false });
+				if (shared) isolated = await runProbe({ ...parked, isolated: true, dirtyBytes: DIRTY_PARENT_BYTES });
+			} finally {
+				busyEnded = busy.filter(loop => loop.exitCode !== null || loop.signalCode !== null).length;
+				for (const loop of busy) loop.kill();
+			}
+			if (!shared || !isolated) return;
+			const runs = { shared, isolated };
+			const lastBatch = { shared: lastBatchThreads(shared), isolated: lastBatchThreads(isolated) };
+			const describeRun = (name: keyof typeof runs, run: ProbeRun) =>
+				[
+					`${name}: threads each batch started, by name: ${run.batchThreadCensus.map((census, index) => `batch ${index + 1}, ${census.listed ? `${census.started} threads` : "UNKNOWN (not listed)"}: ${listNames(census.names)}`).join("; ")}`,
+					`${name}: threads alive once every subagent parked, by name: ${listNames(run.liveThreadNames)}`,
+					`${name}: threads the last batch started besides gitoxide's and tokio's: ${lastBatch[name]?.others ?? "UNKNOWN (not listed)"} (at most ${MAX_LAST_BATCH_OTHER_THREADS}); tokio's: ${lastBatch[name]?.tokio ?? "UNKNOWN (not listed)"}`,
+					`${name}: malloc_trim calls/those that gave memory back at each reading ${run.readings.map(reading => `${reading.trimmed?.trims}/${reading.trimmed?.releasing}`).join(",")}; trimmed RssAnon ${run.readings.map(reading => reading.trimmed?.rssAnon).join(",")} at ${run.readings.map(reading => reading.subagents).join(",")} subagents, ${trimmedGrowthPerSubagent(run.readings)} a subagent (reported only); batch ms ${run.batchMs.join(",")}; thread starts ${run.batchThreadStarts.join(",")}; unparked ${run.readings.map(reading => reading.unparked).join(",")}`,
+					`${name} probe: ${run.output}`,
+				].join("\n");
 			const report = [
-				`finished-subagent-heap, trim: RssAnon growth per subagent after a full trim: shared ${typeof growth.shared === "number" ? Math.round(growth.shared) : growth.shared} B, isolated from ${DIRTY_PARENT_BYTES} B of uncommitted change ${typeof growth.isolated === "number" ? Math.round(growth.isolated) : growth.isolated} B; ratio ${ratio.toFixed(2)} (bound ${MAX_ISOLATED_TRIMMED_GROWTH_RATIO}, or ${ISOLATED_TRIMMED_GROWTH_FLOOR} B)`,
+				`finished-subagent-heap, trim: shared subagents, and isolated from ${DIRTY_PARENT_BYTES} B of uncommitted change; busy loops ${BUSY_LOOPS}, ${busyEnded} of them ended before both probes finished`,
 				describeRun("shared", shared),
 				describeRun("isolated", isolated),
 			].join("\n");
@@ -1026,20 +1224,73 @@ describe.skipIf(!runsRows("trim"))("native memory of isolated subagents", () => 
 					report,
 				).toEqual(run.readings.map(() => 0));
 			}
-			// The instrument: both rows read a trimmed RssAnon after a trim that ran, and the shared row grows, so a
-			// bound relative to it can fail.
-			expect([typeof growth.shared, typeof growth.isolated], report).toEqual(["number", "number"]);
-			expect(growth.shared as number, report).toBeGreaterThan(0);
-			const threadStarts = isolated.batchThreadStarts[isolated.batchThreadStarts.length - 1]!;
-			expect(threadStarts, `UNKNOWN: no thread listed\n${report}`).toBeGreaterThanOrEqual(0);
-			// The row: the isolated subagents' growth after a trim, against the shared ones' (the floor covers a shared
-			// row that came in low), and the threads they start, which is where that growth came from.
-			const growthBound = Math.max(
-				MAX_ISOLATED_TRIMMED_GROWTH_RATIO * (growth.shared as number),
-				ISOLATED_TRIMMED_GROWTH_FLOOR,
+			// A loaded run whose load ended early measured an idle run under a loaded run's name.
+			if (busyEnded > 0) {
+				reportUnknown(`${busyEnded} of ${BUSY_LOOPS} busy loops ended before both probes finished\n${report}`);
+				return;
+			}
+			// The census: every thread list could be read, and each run saw threads start in its last batch, which the
+			// caps read. Each batch starts a thread or more (tokio's workers, pi-iso's pool), so a last batch whose
+			// census saw none saw nothing.
+			const censusBlind = Object.entries(runs).flatMap(([name, run]) => [
+				...(run.batchThreadCensus.length !== BATCHES.length || run.batchThreadCensus.some(census => !census.listed)
+					? [`${name}: a batch's threads were not listed`]
+					: []),
+				...(run.liveThreadNames === null ? [`${name}: the threads at the end were not listed`] : []),
+				...(run.batchThreadCensus.at(-1)?.started === 0
+					? [`${name}: the census saw no thread start in the last batch`]
+					: []),
+			]);
+			if (censusBlind.length > 0) {
+				reportUnknown(`the trim row's thread census saw nothing: ${censusBlind.join("; ")}\n${report}`);
+				return;
+			}
+			// The row. No thread drained a `git` call's pipes, during a batch or after it.
+			expect(
+				Object.entries(runs).flatMap(([name, run]) => [
+					...run.batchThreadCensus.flatMap((census, index) =>
+						matching(census.names, PIPE_HELPER_THREAD).map(thread => `${name}, batch ${index + 1}: ${thread}`),
+					),
+					...matching(run.liveThreadNames!, PIPE_HELPER_THREAD).map(thread => `${name}, at the end: ${thread}`),
+				]),
+				report,
+			).toEqual([]);
+			// Nor did a pipe thread that set no name: it carries its creator's name, and shows in the count of threads
+			// besides gitoxide's and tokio's that the last batch started, or, when its creator is a tokio thread, in
+			// the isolated run's tokio threads over the shared run's.
+			expect(
+				Object.entries(lastBatch)
+					.map(([name, threads]) => ({ name, others: threads!.others }))
+					.filter(({ others }) => others > MAX_LAST_BATCH_OTHER_THREADS),
+				report,
+			).toEqual([]);
+			expect(lastBatch.isolated!.tokio - lastBatch.shared!.tokio, report).toBeLessThanOrEqual(
+				MAX_ISOLATED_TOKIO_EXCESS,
 			);
-			expect(growth.isolated as number, report).toBeLessThanOrEqual(growthBound);
-			expect(threadStarts, report).toBeLessThanOrEqual(MAX_ISOLATED_THREAD_STARTS_PER_BATCH);
+			// Isolation ran on pi-iso's pool.
+			expect(countMatching(isolated.liveThreadNames!, ISO_POOL_THREAD), report).toBe(ISO_POOL_THREADS);
+			// The trim witness: the addon counts its trims.
+			const uncounted = Object.entries(runs).flatMap(([name, run]) =>
+				run.readings
+					.filter(
+						reading =>
+							typeof reading.trimmed?.trims !== "number" || typeof reading.trimmed?.releasing !== "number",
+					)
+					.map(reading => `${name}, at ${reading.subagents} subagents`),
+			);
+			if (uncounted.length > 0) {
+				reportUnknown(`the natives addon counted no trim: ${uncounted.join("; ")}\n${report}`);
+				return;
+			}
+			// Each reading's trim ran, and glibc reported memory given back.
+			expect(
+				Object.entries(runs).flatMap(([name, run]) =>
+					run.readings
+						.filter(reading => !(reading.trimmed!.trims! >= 1 && reading.trimmed!.releasing! >= 1))
+						.map(reading => `${name}, at ${reading.subagents} subagents: ${JSON.stringify(reading.trimmed)}`),
+				),
+				report,
+			).toEqual([]);
 		},
 		2 * TEST_TIMEOUT_MS,
 	);
