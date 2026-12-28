@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Changed
+
+- A memory write no longer waits for a disk sync on every commit: file memory banks use `synchronous=NORMAL` under WAL, so SQLite syncs the WAL when a new WAL starts and at checkpoints, which still run on omp's main thread. An OS crash or power loss can drop the newest memories; a crash of omp alone loses none (backport of upstream [#17973](https://github.com/can1357/oh-my-pi/pull/17973))
+
+### Fixed
+
+- Fixed opening a memory bank waiting on another process that is writing it: `initBeam` dropped and recreated the `wm_ai` and `wm_au` triggers on every open, taking the write lock; a current bank is now only read, and an outdated trigger is replaced in one transaction (backport of the mnemopi part of upstream [#17968](https://github.com/can1357/oh-my-pi/pull/17968))
+
 ## [18.18.4] - 2026-11-09
 
 ### Fixed

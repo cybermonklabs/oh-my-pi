@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `initializeSqliteSchema`, which brings a store's schema up to date without taking the write lock when it is already current (backport of upstream [#17968](https://github.com/can1357/oh-my-pi/pull/17968))
+
 ## [18.18.2] - 2026-11-08
 
 ### Added
