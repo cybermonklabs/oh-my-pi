@@ -1833,18 +1833,19 @@ describe("a refused same-id launch in an isolated run leaves the owner's workspa
 });
 
 // If this regresses, every parked branch-mode agent on a checkout that reads its own baseline (ovnfs) keeps that
-// baseline, the parent checkout's uncommitted change, for as long as it stays parked.
+// baseline, the parent checkout's uncommitted change, for as long as it stays parked: the copy its checkout read, or
+// the copy read back for its branch commit.
 it("keeps no baseline of a parked branch-mode agent whose checkout reads its own", async () => {
 	const id = "ParkedOwnBaseline";
 	const artifactsDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-isolation-release-"));
 	tempRoots.push(artifactsDir);
 	vi.spyOn(worktreeModule, "ensureIsolation").mockResolvedValue(await isolationHandle());
 	vi.spyOn(worktreeModule, "cleanupIsolation").mockResolvedValue();
-	const commitSpy = vi.spyOn(worktreeModule, "commitToBranch").mockResolvedValue({
-		branchName: `omp/task/${id}`,
-		baseSha: "base",
-		rootPatch: WORK_PATCH,
-		nestedPatches: [],
+	/** The baseline each branch commit was given. */
+	const committed: WeakRef<object>[] = [];
+	const commitSpy = vi.spyOn(worktreeModule, "commitToBranch").mockImplementation(async (_dir, baseline) => {
+		committed.push(new WeakRef(baseline));
+		return { branchName: `omp/task/${id}`, baseSha: "base", rootPatch: WORK_PATCH, nestedPatches: [] };
 	});
 	const session = agentSession(async () => {});
 	vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
@@ -1888,7 +1889,7 @@ it("keeps no baseline of a parked branch-mode agent whose checkout reads its own
 		artifactsDir,
 		buildFailureResult: error => ({ ...result(id), exitCode: 1, error: String(error) }),
 	});
-	const committed = commitSpy.mock.calls.length;
+	await AgentLifecycleManager.global().park(id);
 	// The spy's record of the commit's arguments is not the run's to keep.
 	commitSpy.mockClear();
 	// A WeakRef keeps its target until the job that made or read it ends; each turn of the event loop ends one. No
@@ -1901,12 +1902,23 @@ it("keeps no baseline of a parked branch-mode agent whose checkout reads its own
 	}
 	const reading = {
 		error: settled.error,
-		committed,
+		status: AgentRegistry.global().get(id)?.status,
 		adopted: AgentLifecycleManager.global().has(id),
 		read: read !== undefined,
 		kept: read?.deref() !== undefined,
+		committed: committed.length,
+		keptCommitted: committed.filter(ref => ref.deref() !== undefined).length,
 	};
-	// The row: the agent is parked and its release hook kept, and nothing keeps the baseline its checkout read.
-	expect(reading).toEqual({ error: undefined, committed: 1, adopted: true, read: true, kept: false });
+	// The row: the agent is parked and its release hook kept, and nothing keeps the baseline its checkout read, nor
+	// the copy its branch commit was given.
+	expect(reading).toEqual({
+		error: undefined,
+		status: "parked",
+		adopted: true,
+		read: true,
+		kept: false,
+		committed: 1,
+		keptCommitted: 0,
+	});
 	await AgentLifecycleManager.global().release(id);
 });
