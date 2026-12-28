@@ -462,7 +462,8 @@ describe("ovnfs checkout recovery", () => {
 		expect(start?.base).toBe("b_1");
 		expect(captured.mock.calls).toEqual([[`/mnt/ovnfs/${start?.name}`, repo]]);
 		expect(committed).toHaveBeenCalledTimes(1);
-		expect(committed.mock.calls[0]?.[1]).toBe(baseline);
+		// The run keeps its baseline in a file and reads it back to commit, so the commit gets an equal copy.
+		expect(committed.mock.calls[0]?.[1]).toEqual(baseline);
 		expect(committed.mock.calls[0]?.[5]).toEqual({ rootPatch: binaryPatch, nestedPatches: [] });
 	});
 });

@@ -1821,3 +1821,87 @@ describe("a refused same-id launch in an isolated run leaves the owner's workspa
 		});
 	}, 90_000);
 });
+
+// If this regresses, every parked branch-mode agent on a checkout that reads its own baseline (ovnfs) keeps that
+// baseline, the parent checkout's uncommitted change, for as long as it stays parked.
+it("keeps no baseline of a parked branch-mode agent whose checkout reads its own", async () => {
+	const id = "ParkedOwnBaseline";
+	const artifactsDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-isolation-release-"));
+	tempRoots.push(artifactsDir);
+	vi.spyOn(worktreeModule, "ensureIsolation").mockResolvedValue({
+		mergedDir: "/repo/isolated",
+		backend: natives.IsoBackendKind.Rcopy,
+		fellBack: false,
+		fallbackReason: null,
+	});
+	vi.spyOn(worktreeModule, "cleanupIsolation").mockResolvedValue();
+	const commitSpy = vi.spyOn(worktreeModule, "commitToBranch").mockResolvedValue({
+		branchName: `omp/task/${id}`,
+		baseSha: "base",
+		rootPatch: WORK_PATCH,
+		nestedPatches: [],
+	});
+	const session = agentSession(async () => {});
+	vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+		AgentRegistry.global().register({
+			id: options.id,
+			displayName: options.id,
+			kind: "sub",
+			session,
+			sessionFile: `/tmp/${options.id}.jsonl`,
+			status: "running",
+		});
+		await finalizeFinished(options.id, session, options.onRelease);
+		return result(options.id);
+	});
+	let read: WeakRef<object> | undefined;
+	const openWorkspace: OpenWorkspace = async (repoRoot, agentId) =>
+		Object.assign(await nativeWorkspace(undefined)(repoRoot, agentId), {
+			start: {
+				rootPatch: async () => WORK_PATCH,
+				baseline: async () => {
+					const unstaged = "an uncommitted line of the parent checkout\n".repeat(1_024);
+					const baseline = { ...BASELINE, root: { ...BASELINE.root, unstaged } };
+					read = new WeakRef(baseline);
+					return baseline;
+				},
+			},
+		});
+
+	const settled = await runIsolatedSubprocess({
+		baseOptions: {
+			cwd: "/repo",
+			agent: { name: "task", description: "Task agent", systemPrompt: "test", source: "bundled" },
+			task: "Do work",
+			index: 0,
+			id,
+		},
+		context: { repoRoot: "/repo" },
+		openWorkspace,
+		agentId: id,
+		mergeMode: "branch",
+		artifactsDir,
+		buildFailureResult: error => ({ ...result(id), exitCode: 1, error: String(error) }),
+	});
+	const committed = commitSpy.mock.calls.length;
+	// The spy's record of the commit's arguments is not the run's to keep.
+	commitSpy.mockClear();
+	// A WeakRef keeps its target until the job that made or read it ends; each turn of the event loop ends one. No
+	// time passes: the wait is for the loop, not the clock.
+	for (let turn = 0; turn < 3; turn++) {
+		const { promise: turnEnded, resolve } = Promise.withResolvers<void>();
+		setImmediate(resolve);
+		await turnEnded;
+		Bun.gc(true);
+	}
+	const reading = {
+		error: settled.error,
+		committed,
+		adopted: AgentLifecycleManager.global().has(id),
+		read: read !== undefined,
+		kept: read?.deref() !== undefined,
+	};
+	// The row: the agent is parked and its release hook kept, and nothing keeps the baseline its checkout read.
+	expect(reading).toEqual({ error: undefined, committed: 1, adopted: true, read: true, kept: false });
+	await AgentLifecycleManager.global().release(id);
+});
