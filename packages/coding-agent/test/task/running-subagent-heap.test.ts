@@ -84,6 +84,9 @@ interface Reading {
 	rss: number;
 	rssAnon: number | null;
 	statuses: Record<string, number>;
+	/** Whether the CLI went quiet before the reading, and after how long; absent under the control. */
+	settled?: boolean;
+	settleMs?: number;
 }
 
 function pad(index: number): string {
@@ -367,6 +370,8 @@ it(
 				OMP_SESSION_STORAGE: "sql",
 				OMP_SESSION_SQL_DSN_FILE: dsnFile,
 				OMP_TEST_HEAP_HOOK_DIR: hookDir,
+				// `0` is the control: readings that do not wait for work in flight to end.
+				OMP_TEST_HEAP_HOOK_SETTLE: Bun.env.OMP_TEST_RUNNING_HEAP_SETTLE ?? "1",
 				NO_COLOR: "1",
 				// JIT on by default: without it the CLI's start passes RpcClient's 30 s ready deadline. The readings
 				// compare turns well after the first ones, when the compiled code no longer grows per turn.
@@ -381,8 +386,17 @@ it(
 		try {
 			await client.start();
 			const port = Number(await Bun.file(path.join(hookDir, "port")).text());
-			const heap = async (): Promise<Reading> =>
-				(await fetch(`http://127.0.0.1:${port}/heap`)).json() as Promise<Reading>;
+			const heap = async (): Promise<Reading> => {
+				const reading = (await (await fetch(`http://127.0.0.1:${port}/heap`)).json()) as Reading;
+				// A reading taken while work is in flight counts that work as heap a turn kept.
+				if (reading.settled === false)
+					throw new Error(
+						`The CLI did not go quiet within ${reading.settleMs} ms, so its heap reading is not settled`,
+					);
+				const waited = reading.settleMs === undefined ? "none (control)" : `${reading.settleMs} ms`;
+				console.log(`heap reading: settle wait ${waited}`);
+				return reading;
+			};
 			const snapshot = async (name: string): Promise<void> => {
 				if (!SNAPSHOTS) return;
 				const file = path.join(root, `${name}.heapsnapshot`);
