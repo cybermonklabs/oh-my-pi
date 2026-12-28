@@ -923,6 +923,60 @@ for (const { name, missing, open } of JOURNAL_STORES) {
 			}, 30_000);
 		}
 
+		for (const held of [false, true]) {
+			it(`takes its transcript to no other file where the host writes whole during each read of its ${held ? "held copy's send" : "close"}`, async () => {
+				await using late = await handOver();
+				const plain = times(await late.content(), MADE_UP_SECRET) > 0;
+				await late.comeBack();
+				await late.host.rewriteEntries();
+				if (held) await late.lateSaveRefused();
+				const readChunks = late.storage.readChunks?.bind(late.storage) as (
+					...args: unknown[]
+				) => AsyncIterable<Uint8Array>;
+				let crossed = 0;
+				let writing = false;
+				const reads = vi.spyOn(late.storage, "readChunks").mockImplementation(async function* (...args: unknown[]) {
+					let cross = args[0] === late.file && !writing;
+					for await (const chunk of readChunks(...args)) {
+						if (cross) {
+							cross = false;
+							writing = true;
+							crossed++;
+							await late.edit(late.other, `second: ${"x".repeat(crossed)}`);
+							writing = false;
+						}
+						yield chunk;
+					}
+				} as typeof late.storage.readChunks & {});
+				if (held) late.host.appendMessage(userTurn("the host goes on"));
+				else {
+					late.copy.appendMessage(commandOutput);
+					await late.copy.close().catch(() => undefined);
+				}
+				await until(() => crossed >= 3, 10_000, { what: "three crossed reads" });
+				reads.mockRestore();
+				// The next write that lands once the crossed send has ended sends the copy again.
+				await until(
+					async () => {
+						late.host.appendMessage(userTurn("the host goes on"));
+						await late.host.flush();
+						return !late.copy.holdsTranscript();
+					},
+					10_000,
+					{ what: "the send after the crossed one" },
+				);
+				await late.storage.drain();
+				const content = await late.content();
+				const file = late.copy.getSessionFile() ?? "";
+				expect({
+					plain,
+					sameFile: file === late.file,
+					secret: times(content, MADE_UP_SECRET),
+					output: times(content, "the command's output"),
+				}).toEqual({ plain: true, sameFile: true, secret: 0, output: 1 });
+			}, 30_000);
+		}
+
 		it("sends the held copy once more, and not once for each, where several closes joined a send that left it held", async () => {
 			await using late = await handOver();
 			await late.comeBack();

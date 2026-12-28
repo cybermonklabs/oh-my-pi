@@ -5154,7 +5154,7 @@ export class SessionManager {
 		// writer's: the conflict is reported, and an asynchronous recovery reads them first.
 		if (!contested || this.#history) return undefined;
 		for (;;) {
-			if (budget.spent >= MAX_WRITE_CONFLICT_RECOVERIES) return this.#moveOffSessionFile("contested");
+			if (budget.spent >= MAX_WRITE_CONFLICT_RECOVERIES) return this.#leaveContestedFile("contested");
 			const witness = readWitness(this.#storage, contested);
 			const chunks = transcriptByteChunksSync(contested, this.#storage);
 			if (!chunks) return undefined;
@@ -5343,13 +5343,19 @@ export class SessionManager {
 	/**
 	 * Leave `#sessionFile` to the writer a write-conflict recovery met: move to a sibling ({@link #moveOffSessionFile}),
 	 * or, for a move's refused copy of the source (`moving`), refuse the move, which leaves both paths as they were
-	 * and the session at the source, whose next write recovers as any write does.
+	 * and the session at the source, whose next write recovers as any write does. A copy that may replace nothing
+	 * stored ({@link #keepsStored}) stays at a file that is only written too often to read: the sibling would get its
+	 * whole transcript as it was handed over. It keeps its entries, as after a read that failed.
 	 */
-	#leaveContestedFile(reason: "replaced" | "contested", moving: boolean): string | undefined {
-		if (!moving) return this.#moveOffSessionFile(reason);
-		throw new SessionMoveRefusedError(
-			`Cannot move session "${this.#sessionFile}": another writer changed the file during the move. Nothing was moved.`,
-		);
+	#leaveContestedFile(reason: "replaced" | "contested", moving = false): string | undefined {
+		if (moving) {
+			throw new SessionMoveRefusedError(
+				`Cannot move session "${this.#sessionFile}": another writer changed the file during the move. Nothing was moved.`,
+			);
+		}
+		if (reason === "contested" && this.#sessionFile && this.#keepsStored())
+			throw new SessionWriteConflictError(this.#sessionFile, this.#durable?.confirmedSize ?? null, null);
+		return this.#moveOffSessionFile(reason);
 	}
 
 	/**
@@ -11731,7 +11737,7 @@ export class SessionManager {
 			// (SessionPersistenceIndeterminateError); the queue is where the
 			// refusal itself was admitted (see #noteDiskFailure).
 			if (
-				this.#waitsForStore() &&
+				(this.#waitsForStore() || (error instanceof SessionWriteConflictError && this.#keepsStored())) &&
 				this.#sessionFile &&
 				!this.#entriesReleased &&
 				!this.#exclusiveStop &&
