@@ -518,7 +518,7 @@ impl Intent {
 	/// Whether the process that wrote this intent still runs: its pid names
 	/// a process that started when it did.
 	fn writer_alive(&self) -> bool {
-		process_start(self.pid) == Some(self.start)
+		process_start(self.pid).is_some()
 	}
 
 	/// Whether `admin` is the registration this intent names: its name, and
