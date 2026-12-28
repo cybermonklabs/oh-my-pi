@@ -18,6 +18,9 @@
  * The batch's own write is the one held: a rewrite of the session's row, which the session's first write made in
  * the batch's opening. The session's first write, the insert of its row, is held in rows of its own: the store waits
  * for that transaction as it waits for a rewrite, though a plain lock of the row cannot see a row not yet committed.
+ * When that insert outlasts the store's bound, the batch fails as indeterminate within the bound too: no repair waits
+ * for the insert's lock first. The next write then finds the session's file there, takes it in as this manager's own
+ * first write, and lands.
  *
  * SQLite has one connection per database in a process, and the store's own ROLLBACK is the next statement on it
  * after a failed COMMIT: no COMMIT can land after a read-back, which its rows show.
@@ -42,10 +45,14 @@ import { LEASE_BACKENDS, type LeaseDb, openLeaseDb, STILL, until, userTurn } fro
 const TIMEOUT = 120_000;
 /** The lock wait default the `short` cases give the store's connections: shorter than {@link HELD_MS}. */
 const SHORT_LOCK_WAIT_SECONDS = 2;
-/** A held COMMIT that ends inside the store's wait for it (5 s). */
+/** A held COMMIT that ends inside the store's wait for it ({@link STORE_BOUND_MS}). */
 const HELD_MS = 3_000;
 /** A held COMMIT that outlasts the store's wait for it. */
 const OUTLASTING_MS = 8_000;
+/** The store's wait for a lost write's transaction to end (`LEASE_CLAIM_LOCK_BOUND_MS` in the SQL store). */
+const STORE_BOUND_MS = 5_000;
+/** How long past {@link STORE_BOUND_MS} a batch may take to settle once the store stopped waiting. */
+const SETTLE_SLACK_MS = 1_500;
 /** The first key of the PostgreSQL advisory lock the held COMMIT waits for. */
 const HOLD_CLASS = 0x0bad;
 /** The PostgreSQL setting that arms the hold's trigger, set `on` for the held transaction alone. */
@@ -444,6 +451,11 @@ interface DeadCommitRun {
 	batch: string;
 	/** Whether the batch settled before the hold ended. */
 	settledWhileHeld: boolean;
+	/**
+	 * When the batch settled: `the store's bound` when it took at most {@link STORE_BOUND_MS} and
+	 * {@link SETTLE_SLACK_MS} from the store hearing that its COMMIT answer was lost, else how many milliseconds.
+	 */
+	settledWithin: string;
 	/** Plain reads of the session's rows by the store's client that showed the state from before the held COMMIT. */
 	readsWhileHeld: string[];
 	/** The batch's ids in the store while the COMMIT was held, and once it ended. */
@@ -468,6 +480,12 @@ interface DeadCommitRun {
 	 * COMMIT was held, and once it ended.
 	 */
 	created?: { whileHeld: string; after: string };
+	/**
+	 * With the `create` target, after the next write: how many entries the batch's callback added (none, when the
+	 * batch's opening write failed), how many times the store holds each of the session's entries (the one from before
+	 * the batch, then the next write's), and whether memory holds both.
+	 */
+	afterNextWrite?: { batchEntries: number; storedTimes: number[]; inMemory: string };
 	/** With a {@link Control}, each read of the session's row the store's client sent after the lost answer. */
 	rowReads?: RowRead[];
 }
@@ -536,12 +554,14 @@ async function deadCommit(
 	await hold.arm(file);
 	let ids: string[] = [];
 	let settled = false;
+	let settledMs = 0;
 	const batch = outcome(
 		manager.appendEntriesAtomically(() => {
 			ids = [manager.appendMessage(userTurn("batch one")), manager.appendMessage(userTurn("batch two"))];
 		}),
 	).finally(() => {
 		settled = true;
+		settledMs = hold.sinceLost();
 	});
 	await Promise.race([
 		hold.lost,
@@ -564,11 +584,13 @@ async function deadCommit(
 	await hold.dispose();
 	const inMemory = memoryIds(manager, ids);
 	if (foreignAppend) await appendForeignChild(db, file, ids[1] ?? "");
-	manager.appendMessage(userTurn("after the batch"));
+	const nextId = manager.appendMessage(userTurn("after the batch"));
 	const nextWrite = described(await outcome(manager.flush()));
 	const run: DeadCommitRun = {
 		batch: described(result),
 		settledWhileHeld,
+		settledWithin:
+			settledMs <= STORE_BOUND_MS + SETTLE_SLACK_MS ? "the store's bound" : `${Math.round(settledMs)} ms`,
 		readsWhileHeld: hold.readsWhileHeld,
 		storedWhileHeld,
 		storedAfter,
@@ -579,7 +601,16 @@ async function deadCommit(
 		reported,
 	};
 	if (control) run.rowReads = hold.rowReads;
-	if (target === "create") run.created = { whileHeld: createdWhileHeld, after: createdAfter };
+	if (target === "create") {
+		run.created = { whileHeld: createdWhileHeld, after: createdAfter };
+		const content = (await db.row(file))?.content ?? "";
+		const own = [...preBatch, nextId];
+		run.afterNextWrite = {
+			batchEntries: ids.length,
+			storedTimes: own.map(id => content.split(`"id":${JSON.stringify(id)}`).length - 1),
+			inMemory: memoryIds(manager, own),
+		};
+	}
 	if (foreignAppend) {
 		const kept = manager.getEntries().find(entry => entry.id === FOREIGN_ID);
 		const parent = kept?.parentId;
@@ -611,6 +642,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 					expect(run).toEqual({
 						batch: "resolved",
 						settledWhileHeld: false,
+						settledWithin: "the store's bound",
 						readsWhileHeld: [],
 						storedWhileHeld: "none",
 						storedAfter: "all",
@@ -634,6 +666,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 					expect(run).toEqual({
 						batch: "SessionPersistenceIndeterminateError",
 						settledWhileHeld: true,
+						settledWithin: "the store's bound",
 						readsWhileHeld: [],
 						storedWhileHeld: "none",
 						storedAfter: "all",
@@ -674,6 +707,36 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 						inMemoryAfterNextWrite: "all",
 						storedAfterNextWrite: "all",
 						reported: [],
+					});
+				},
+				TIMEOUT,
+			);
+
+			it(
+				`fails as indeterminate within the store's bound when the COMMIT of the session's first write outlasts it, and its next write lands (${lockWait} lock waits)`,
+				async () => {
+					// If this regresses, the batch's opening repairs the session at once: that write waits for the held
+					// insert's lock past the store's bound, up to the server's lock wait. Or the next write, which
+					// expects no file, finds the landed insert and fails, every time: the session saves nothing more.
+					const run = await deadCommit(adapter, url ?? "", lockWait, OUTLASTING_MS, { target: "create" });
+					expect({
+						batch: run.batch,
+						settledWhileHeld: run.settledWhileHeld,
+						settledWithin: run.settledWithin,
+						readsWhileHeld: run.readsWhileHeld,
+						created: run.created,
+						reported: run.reported,
+						nextWrite: run.nextWrite,
+						afterNextWrite: run.afterNextWrite,
+					}).toEqual({
+						batch: "SessionPersistenceIndeterminateError",
+						settledWhileHeld: true,
+						settledWithin: "the store's bound",
+						readsWhileHeld: [],
+						created: { whileHeld: "none", after: "all" },
+						reported: ["SessionWriteOutcomeUnknownError"],
+						nextWrite: "resolved",
+						afterNextWrite: { batchEntries: 0, storedTimes: [1, 1], inMemory: "all" },
 					});
 				},
 				TIMEOUT,

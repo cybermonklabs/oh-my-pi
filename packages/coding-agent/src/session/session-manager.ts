@@ -3406,6 +3406,15 @@ export class SessionManager {
 	 */
 	readonly #disownedEntries = new Map<string, string | null>();
 	/**
+	 * This manager's journal whose creation may have landed unseen: a write that expected no file there failed with an
+	 * outcome the store could not settle ({@link SessionWriteOutcomeUnknownError}), and no body of this manager's has
+	 * landed there since. A file found there may then be that write's, so a later write refused because the file is
+	 * there recovers as a write refused for another writer's change does: it reads the file, takes it in, and
+	 * publishes against its size (see {@link #conflictedSessionFile}). A file that holds another session moves this
+	 * one to a sibling, as such a read always does.
+	 */
+	#unsettledCreate: JournalKey | undefined;
+	/**
 	 * Set once a running agent loop took this manager over
 	 * ({@link claimForWriting}). Every session it switches to afterwards is
 	 * claimed as that loop writes it, rather than waiting for the first append.
@@ -3535,6 +3544,15 @@ export class SessionManager {
 		}
 		// A queued write's conflict a recovery took over is no failure either (see #recoverQueuedConflict).
 		if (errorLike instanceof Error && this.#takenOverConflicts.has(errorLike)) return errorLike;
+		// A write that expected no file and may still land: the file a later write finds can be this one's.
+		if (
+			errorLike instanceof SessionWriteOutcomeUnknownError &&
+			this.#expectedDiskSize === null &&
+			this.#sessionFile &&
+			path.resolve(errorLike.path) === path.resolve(this.#sessionFile)
+		) {
+			this.#unsettledCreate = this.#journalKey(this.#sessionFile);
+		}
 		const error = toError(errorLike);
 		if (!(this.#diskFailure instanceof SessionPersistenceIndeterminateError)) this.#diskFailure = error;
 		// Only an outage waits for the store to accept writes again. A
@@ -4333,20 +4351,21 @@ export class SessionManager {
 	 * `#sessionFile` when `error` reports that it changed since this manager
 	 * last wrote it, which the caller can recover from; `undefined` reports the
 	 * conflict as before. A fresh file that already exists is never recovered,
-	 * so a colliding sibling cannot move again. Backends that defer sync
-	 * publishes also report as before: there a conflict can be this manager
-	 * racing its own unconfirmed publish, not another writer. The one
-	 * exception is a write this manager queued (`queued`) on a store that
-	 * recovers queued conflicts (see {@link #recoversQueuedConflicts}), which
-	 * lets this manager's own writes settle before it reads the file again; a
-	 * refused full rewrite on such a store goes to that recovery too (see
-	 * {@link #recoverQueuedConflict}).
+	 * so a colliding sibling cannot move again, unless this manager's own
+	 * creation of it may have landed unseen (see {@link #unsettledCreate}).
+	 * Backends that defer sync publishes also report as before: there a
+	 * conflict can be this manager racing its own unconfirmed publish, not
+	 * another writer. The one exception is a write this manager queued
+	 * (`queued`) on a store that recovers queued conflicts (see
+	 * {@link #recoversQueuedConflicts}), which lets this manager's own writes
+	 * settle before it reads the file again; a refused full rewrite on such a
+	 * store goes to that recovery too (see {@link #recoverQueuedConflict}).
 	 */
 	#conflictedSessionFile(error: unknown, queued = false): string | undefined {
 		const sessionFile = this.#sessionFile;
 		if (
 			!(error instanceof SessionWriteConflictError) ||
-			error.expectedSize === null ||
+			(error.expectedSize === null && !(sessionFile && this.#isJournal(this.#unsettledCreate, sessionFile))) ||
 			!sessionFile ||
 			path.resolve(error.path) !== path.resolve(sessionFile) ||
 			!this.#persist ||
@@ -6154,6 +6173,7 @@ export class SessionManager {
 				if (this.#owesForkReconcile()) this.#forkProtectedIds.add(id);
 			}
 			this.#unreadJournal = undefined;
+			this.#unsettledCreate = undefined;
 			// A body that carries the records the reconcile took in is durable: the debt the fork owed is settled.
 			if (this.#forkTakenIn && this.#owesForkReconcile()) {
 				this.#forkedSource = undefined;
@@ -10198,6 +10218,18 @@ export class SessionManager {
 			await this.flush();
 		} catch (error) {
 			const operationError = toError(error);
+			// The write may still land: a repair now would wait for it under the session row's lock, past the store's
+			// bound, and could not tell what it then found. The next write takes the file in if that write landed
+			// (see #unsettledCreate).
+			if (operationError instanceof SessionWriteOutcomeUnknownError) {
+				this.#fileIsCurrent = false;
+				this.#rewriteRequired = true;
+				throw this.#latchIndeterminate(
+					operationError,
+					[new Error("Authoritative session repair was not attempted: the session's write may still commit.")],
+					{ repairAttempted: false },
+				);
+			}
 			await this.#authoritativelyRewriteCurrentStateLocked(operationError);
 			this.#notifyDurableEntries();
 			throw error;
