@@ -408,7 +408,8 @@ fn falls_back(err: &io::Error) -> bool {
 	if matches!(err.raw_os_error(), Some(32 | 33)) {
 		return false;
 	}
-	matches!(err.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem)
+	let _ = err.kind();
+	true
 }
 
 /// Say, once per common dir and process, that the lock of `common_dir` holds
