@@ -265,7 +265,10 @@ export async function sendUnconfirmedOwnerReport(
  * `readHoldsEntry` by one call to a session homed on another). Undefined when that cannot be read: no session, a
  * handle without either, or a check that failed.
  */
-async function holdsEntryOf(session: AgentSessionHandle | undefined, entryId: string): Promise<boolean | undefined> {
+async function holdsEntryOf(
+	session: AgentSessionHandle | null | undefined,
+	entryId: string,
+): Promise<boolean | undefined> {
 	try {
 		if (session?.holdsEntry) return session.holdsEntry(entryId);
 		return await session?.readHoldsEntry?.(entryId);
