@@ -380,6 +380,7 @@ fn file_holder(common_dir: &Path) -> String {
 }
 
 fn lock(common_dir: &Path, policy: &Policy) -> Result<RegistrationGuard, RegistrationLockError> {
+	let plant_t0 = Instant::now();
 	let key = fs::canonicalize(common_dir).unwrap_or_else(|_| common_dir.to_path_buf());
 	let mut wait = Wait {
 		common_dir,
@@ -398,6 +399,7 @@ fn lock(common_dir: &Path, policy: &Policy) -> Result<RegistrationGuard, Registr
 	}
 	held.insert(key.clone());
 	drop(held);
+	let plant_inproc = plant_t0.elapsed();
 	// From here on the guard lets go of `key` however this ends. One thread of
 	// this process at a time waits for the file; the others wait above.
 	let mut guard = RegistrationGuard { key, file: None, intended: false };
@@ -433,6 +435,7 @@ fn lock(common_dir: &Path, policy: &Policy) -> Result<RegistrationGuard, Registr
 		},
 		None => None,
 	};
+	let plant_file = plant_t0.elapsed();
 	if let Some(file) = file {
 		let _ = fs::write(guard.key.join(HOLDER_FILE), format!("{}\n", std::process::id()));
 		guard.file = Some(file);
@@ -440,6 +443,7 @@ fn lock(common_dir: &Path, policy: &Policy) -> Result<RegistrationGuard, Registr
 		// process may be writing a registration now.
 		remove_dead_writers_registration(&guard.key);
 	}
+	crate::plant_set_lock(plant_inproc, plant_file - plant_inproc, plant_t0.elapsed() - plant_file);
 	Ok(guard)
 }
 
