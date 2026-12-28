@@ -107,6 +107,11 @@ const cases: Array<[string, unknown, Kind]> = [
 		"outage",
 	],
 	[
+		"PgBouncer, a login that took longer than client_login_timeout (08P01)",
+		pgServerError("08P01", "client_login_timeout"),
+		"outage",
+	],
+	[
 		"PgBouncer losing the server connection mid-query (08P01)",
 		pgServerError("08P01", "server conn crashed?"),
 		"outage",
@@ -275,6 +280,7 @@ const openWriteCases: Array<[string, unknown, boolean]> = [
 	["a backend the server ends (57P01)", pgServerError("57P01", "terminating connection"), true],
 	["a server that crashes (57P02)", pgServerError("57P02", "terminating connection"), true],
 	["a pooler that lost its server", pgServerError("08P01", "query_wait_timeout"), true],
+	["a pooler whose login took too long", pgServerError("08P01", "client_login_timeout"), true],
 	["a provider's store that cannot reach its service", storeUnavailable("not reachable"), true],
 	[
 		"an error whose cause is one",

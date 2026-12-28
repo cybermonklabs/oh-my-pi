@@ -23,7 +23,9 @@ import {
 	type LeaseDb,
 	openLeaseDb,
 	STILL,
+	TcpProxy,
 	transcript,
+	until,
 	userTurn,
 } from "./sql-session-lease-fixture";
 
@@ -253,6 +255,66 @@ function exclusiveExits(): () => number {
 	const exit = vi.spyOn(process, "exit").mockImplementation((() => undefined) as unknown as typeof process.exit);
 	return () => exit.mock.calls.length;
 }
+
+const POSTGRES = LEASE_BACKENDS.find(backend => backend.adapter === "postgres")?.url;
+
+/** Wait until `manager` has stored all it owes: a login refused just before logins pass again can still fail a flush. */
+const storedAgain = (manager: SessionManager): Promise<void> =>
+	until(async () => (await settled(manager.flush())) === "stored", 5000);
+
+describe.skipIf(!POSTGRES)("a pooler that ends a session's logins with client_login_timeout (postgres)", () => {
+	it("answers no claim, append, read-back or heartbeat: the session keeps its id and its claim, and stores each entry once", async () => {
+		await using db = await openLeaseDb("postgres", POSTGRES ?? "");
+		const proxy = TcpProxy.for(POSTGRES ?? "");
+		try {
+			const lease = { expiryMs: 6000, heartbeatMs: 500 };
+			const storage = await db.open({ dsn: proxy.urlFor(POSTGRES ?? ""), lease });
+			const file = path.join(sessionsDir(db), `${STEM}.jsonl`);
+			await storage.writeText(file, transcript(ID, "before"));
+			const manager = await SessionManager.open(file, sessionsDir(db), storage, { suppressBreadcrumb: true });
+			const notices: SessionPersistenceNotice[] = [];
+			manager.onPersistenceNotice(notice => notices.push(notice));
+
+			proxy.refuseLogins("client_login_timeout");
+			manager.appendMessage(userTurn("claimed first"));
+			const claim = await settled(manager.flush());
+			proxy.refuseLogins(undefined);
+			await storedAgain(manager);
+
+			proxy.refuseLogins("client_login_timeout");
+			manager.appendMessage(userTurn("appended"));
+			const append = await settled(manager.flush());
+			const readBack = await settled(manager.flush());
+			// Two intervals with nothing sent but the heartbeat.
+			const refused = proxy.loginsRefused;
+			await until(() => proxy.loginsRefused >= refused + 2, 5000);
+			proxy.refuseLogins(undefined);
+			await storedAgain(manager);
+
+			const refusal = "PostgresError: client_login_timeout";
+			expect({
+				claim,
+				append,
+				readBack,
+				lost: storage.sessionClaimLost?.(ID),
+				id: manager.getSessionId(),
+				notices,
+				turns: await storedTurns(db, file),
+			}).toEqual({
+				claim: refusal,
+				append: refusal,
+				readBack: refusal,
+				lost: false,
+				id: ID,
+				notices: [],
+				turns: ["before", "claimed first", "appended"],
+			});
+			await manager.close();
+		} finally {
+			proxy.stop();
+		}
+	}, 40_000);
+});
 
 for (const { adapter, url } of LEASE_BACKENDS) {
 	describe.skipIf(!url)(`a session's write that a ${adapter} store commits without its answer`, () => {

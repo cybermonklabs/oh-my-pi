@@ -638,15 +638,18 @@ const STORE_REFUSED_SQLSTATES: Record<string, true> = {
 /**
  * PgBouncer sends every error of its own as SQLSTATE 08P01 (protocol violation), which PostgreSQL
  * sends for a malformed message. These texts mean it cannot reach the server, has no room for the
- * client or the query, lost the server connection mid-query, or is shutting down, for now; every other
- * 08P01 is not a refusal. Read from PgBouncer's source at every release from 1.22.0 to 1.26.1; each
- * text names the releases that send it and where it is in 1.26.1.
+ * client or the query, gave up a login, lost the server connection mid-query, or is shutting down, for
+ * now; every other 08P01 is not a refusal. Read from PgBouncer's source at every release from 1.22.0 to
+ * 1.26.1; each text names the releases that send it and where it is in 1.26.1.
  */
 const PGBOUNCER_REFUSALS: readonly string[] = [
 	// 1.22.0 and later, janitor.c:344: a query waited query_wait_timeout for a server.
 	"query_wait_timeout",
 	// 1.22.0 and later, janitor.c:369: a login waited client_login_timeout for a server that is down.
 	"client_login_timeout (server down)",
+	// 1.22.0 and later, janitor.c:620 (:726 in 1.25.2): a login took longer than client_login_timeout, which a
+	// client can meet alone while the server is well.
+	"client_login_timeout",
 	// Client limits: max_client_conn since 1.22.0 (client.c:1088), the per-database and per-user
 	// limits since 1.24.0 (client.c:478, :514).
 	"no more connections allowed (max_client_conn)",

@@ -159,7 +159,7 @@ describe("a session the store refused is sent again once another session's write
 		});
 	});
 
-	for (const refusal of ["read-only", "connection", "mysql connection"] as const) {
+	for (const refusal of ["read-only", "connection", "mysql connection", "pooler login"] as const) {
 		it(`a live session's entries a SQL store refused (${refusal}) are written by the next write another session lands`, async () => {
 			const client = new RefusingSqlClient(new SQL("sqlite::memory:"));
 			const storage = await SqlSessionStorage.create({ client });
@@ -264,7 +264,7 @@ describe("a session the store refused is sent again once another session's write
 		expect({ holds: child.holdsTranscript(), free: claimFree(id) }).toEqual({ holds: false, free: true });
 	});
 
-	for (const refusal of ["read-only", "connection", "mysql connection"] as const) {
+	for (const refusal of ["read-only", "connection", "mysql connection", "pooler login"] as const) {
 		it(`a transcript whose close a SQL store refused (${refusal}) is kept, and written once another session's write and close land`, async () => {
 			const client = new RefusingSqlClient(new SQL("sqlite::memory:"));
 			const storage = await SqlSessionStorage.create({ client });
