@@ -632,3 +632,64 @@ it("keeps the wake turn's own later continuation when a prompt is refused before
 		child.close();
 	}
 }, 30_000);
+
+it("relays no reply of a drive that takes the session during the settle when the wake turn's own run sends no request", async () => {
+	const child = await startRun({});
+	// Holds the wake turn's post-turn settle open: an owner-scoped job that is still running when the turn ends.
+	const job = Promise.withResolvers<void>();
+	try {
+		expect((await child.run).output).toBe(REPORT);
+		const session = localSession(AgentRegistry.global().get(AGENT_ID)?.session);
+		manager.register(
+			"bash",
+			"background build",
+			async () => {
+				await job.promise;
+				return "build done";
+			},
+			{ ownerId: AGENT_ID, agentId: AGENT_ID },
+		);
+		const turnEnded = Promise.withResolvers<void>();
+		const answered = Promise.withResolvers<void>();
+		session.subscribe(event => {
+			if (event.type === "agent_end") turnEnded.resolve();
+			if (event.type !== "message_end" || event.message?.role !== "assistant") return;
+			const content = event.message.content;
+			if (!Array.isArray(content)) return;
+			const text = content
+				.map(part => (part.type === "text" && typeof part.text === "string" ? part.text : ""))
+				.join("");
+			if (text.includes("PARENT_ANSWER")) answered.resolve();
+		});
+		// The only route cools past the wait bound, so the wake turn's run ends before its first request.
+		child.modelRegistry.suppressSelector("mock/mock-model", Date.now() + 60 * 60_000, "usage: the test's hour");
+		const requests = child.requests();
+		expect((await IrcBus.global().send({ from: PEER_ID, to: AGENT_ID, body: PEER_BODY })).outcome).toBe("woken");
+		await turnEnded.promise;
+		expect(child.requests()).toBe(requests);
+		// The wake turn's observation now waits on the job. The route is back and the parent's follow-up takes the
+		// session: its run answers, and the job's result lands in that run, which answers again. Either reply can be
+		// the session's newest run reply when the wake turn ends, and neither is the wake turn's.
+		child.modelRegistry.clearSuppressedSelectors();
+		const followUp = runSubagentFollowUpTurn({
+			id: AGENT_ID,
+			agent: { ...AGENT, tools: [...AGENT.tools] },
+			message: PARENT_BODY,
+			structured: false,
+			artifactsDir: child.artifactsDir,
+			storeMaskCwd: child.cwd,
+		}).catch(() => undefined);
+		await answered.promise;
+		job.resolve();
+		const relayed = (await child.peerInbox)?.body ?? "";
+		expect(relayed).not.toContain("PARENT_ANSWER");
+		expect(relayed).not.toContain(REPORT);
+		expect(relayed).not.toContain("PEER_REPLY");
+		// The relay is the wake turn's own outcome: its run produced no reply.
+		expect(relayed).toStartWith("Wake turn ");
+		await followUp;
+	} finally {
+		job.resolve();
+		child.close();
+	}
+}, 30_000);
