@@ -69,7 +69,10 @@ import {
 } from "./session-title-slot";
 import { applyEntryPatches } from "./entry-patches";
 import { applyToolResultPrunes } from "./tool-result-prunes";
-import { rememberStoredSessionLine, type StoredSessionLine } from "./session-entry-ranges";
+import { rememberStoredSessionLine, type StoredSessionLine, withLineDigest } from "./session-entry-ranges";
+
+/** The line ending a stored line's digest includes (see `storedLineDigest`). */
+const LINE_FEED = Buffer.from("\n");
 
 const LF = new Uint8Array([0x0a]);
 
@@ -281,7 +284,8 @@ export function parseSessionContent(content: string, title?: SessionTitleUpdate)
 				return;
 			}
 			byteAt += Buffer.byteLength(body.slice(rangedThrough, lineStart), "utf8");
-			const range = { start: byteAt, bytes: Buffer.byteLength(body.slice(lineStart, lineEnd), "utf8") };
+			const line = body.slice(lineStart, lineEnd);
+			const range = withLineDigest({ start: byteAt, bytes: Buffer.byteLength(line, "utf8") }, line);
 			rememberStoredSessionLine(entry as FileEntry, range);
 			previousLine = { start: lineStart, end: lineEnd, range };
 			rangedThrough = lineEnd;
@@ -562,7 +566,13 @@ export async function visitSessionSuffix(
 			malformedRecords++;
 			return;
 		}
-		rememberStoredSessionLine(entry, { start: offset, bytes: line.byteLength + (terminated ? 1 : 0) });
+		rememberStoredSessionLine(
+			entry,
+			withLineDigest(
+				{ start: offset, bytes: line.byteLength + (terminated ? 1 : 0) },
+				terminated ? Buffer.concat([line, LINE_FEED]) : line,
+			),
+		);
 		visit(entry, offset);
 	};
 	try {
@@ -893,7 +903,10 @@ class TranscriptRecordParser {
 					const lineEnd = newline === -1 ? input.length : newline + 1;
 					const from = this.#bytesConsumed + consumed + lineStart;
 					const to = Math.min(this.#bytesReceived, this.#bytesConsumed + consumed + lineEnd);
-					rememberStoredSessionLine(value as FileEntry, { start: from, bytes: to - from });
+					rememberStoredSessionLine(
+						value as FileEntry,
+						withLineDigest({ start: from, bytes: to - from }, input.subarray(lineStart, lineStart + (to - from))),
+					);
 				});
 				for (const value of values) {
 					if (this.recordsSeen >= this.#maxRecords) {

@@ -466,6 +466,11 @@ const userTurn = (content: string) => ({ role: "user" as const, content, timesta
 const userTurnsOf = (entries: readonly SessionEntry[]) =>
 	entries.flatMap(entry => (entry.type === "message" && entry.message.role === "user" ? [entry.message.content] : []));
 
+function foreignProbeLine(id: string, parentId: string | null): string {
+	const probe = { type: "custom", customType: "foreign_probe", id, parentId, timestamp: new Date().toISOString() };
+	return `${JSON.stringify(probe)}\n`;
+}
+
 /** A file-backed session whose journal holds an assistant turn and the user turn "before". */
 async function fileSession(): Promise<{
 	storage: ControlledRewriteStorage;
@@ -1847,7 +1852,7 @@ describe("a turn appended after another writer's entries", () => {
 		expect(userTurnsOf((await reopen(movedTo, sessionDir)).getBranch())).toEqual(["own turn"]);
 	});
 
-	it("reads the bounded header plus only the bytes the other writer appended", async () => {
+	it("reads only the bounded header, the frontier line, and another writer's appended bytes", async () => {
 		const storage = new ReadCountingStorage();
 		const first = await fileSession();
 		// History the read-back must not touch.
@@ -1857,21 +1862,158 @@ describe("a turn appended after another writer's entries", () => {
 			suppressBreadcrumb: true,
 		});
 		managers.push(resumed);
+		const frontier = fs.readFileSync(first.sessionFile, "utf8").trimEnd().split("\n").at(-1)!;
+		const frontierBytes = Buffer.byteLength(`${frontier}\n`);
 		const sizeAtResume = fs.statSync(first.sessionFile).size;
 		first.manager.appendCustomEntry("previous-writer-tail", { n: 1 });
 		await first.manager.close();
 		const appendedBytes = fs.statSync(first.sessionFile).size - sizeAtResume;
 		storage.bytesRead = 0;
+		storage.rangeReadBytes.length = 0;
 
 		resumed.appendMessage(userTurn("latest turn"));
 		await expect(resumed.flush()).resolves.toBeUndefined();
-		expect(storage.bytesRead).toBeGreaterThan(0);
-		expect(storage.bytesRead).toBeLessThanOrEqual(SESSION_HEADER_PREFIX_BYTES + appendedBytes);
+		const expectedReads = [Math.min(SESSION_HEADER_PREFIX_BYTES, sizeAtResume), frontierBytes, appendedBytes];
+		expect(storage.rangeReadBytes).toEqual(expectedReads);
+		expect(storage.bytesRead).toBe(expectedReads.reduce((total, bytes) => total + bytes, 0));
 		const reopened = await reopen(first.sessionFile, first.sessionDir);
 		expect(userTurnsOf(reopened.getBranch())).toEqual(["before", "latest turn"]);
 		expect(reopened.getEntries()).toContainEqual(
 			expect.objectContaining({ type: "custom", customType: "previous-writer-tail" }),
 		);
+	});
+
+	it.each(["loaded", "rewritten", "appended"] as const)(
+		"keeps successive plain foreign appends bounded after the frontier line was %s",
+		async frontier => {
+			const first = await fileSession();
+			await first.manager.close();
+			const storage = new ReadCountingStorage();
+			const manager = await SessionManager.open(first.sessionFile, first.sessionDir, storage, {
+				suppressBreadcrumb: true,
+			});
+			managers.push(manager);
+			if (frontier === "rewritten") await manager.rewriteEntries();
+			if (frontier === "appended") {
+				manager.appendCustomEntry("local_before_probe", {});
+				await manager.flush();
+			}
+			const notices: string[] = [];
+			manager.onForeignEntryPatches(ids => notices.push(...ids));
+			const file = first.sessionFile;
+			for (const id of ["probe0001", "probe0002"]) {
+				const text = fs.readFileSync(file, "utf8");
+				const last = text.trimEnd().split("\n").at(-1)!;
+				const line = foreignProbeLine(id, JSON.parse(last).id);
+				fs.appendFileSync(file, line);
+				storage.rangeReadBytes.length = 0;
+				expect(await manager.takeInForeignWrites()).toBe(true);
+				expect(manager.getEntry(id)?.type).toBe("custom");
+				expect(storage.rangeReadBytes).toEqual([
+					Math.min(SESSION_HEADER_PREFIX_BYTES, Buffer.byteLength(text)),
+					Buffer.byteLength(`${last}\n`),
+					Buffer.byteLength(line),
+				]);
+			}
+			expect(notices).toEqual([]);
+		},
+	);
+
+	it("reads the whole journal when a shortened line leaves a valid append at the old offset", async () => {
+		const { manager, sessionFile } = await fileSession();
+		const padding = "z".repeat(512);
+		const target = manager.appendCustomEntry("padding", { padding });
+		manager.appendMessage(userTurn("frontier message"));
+		await manager.flush();
+		const first = foreignProbeLine("probe0001", manager.getLeafId());
+		const second = foreignProbeLine("probe0002", manager.getLeafId());
+		const text = fs.readFileSync(sessionFile, "utf8");
+		const shortened = padding.slice(Buffer.byteLength(first));
+		const prefix = text.replace(padding, shortened) + first;
+		expect(Buffer.byteLength(prefix)).toBe(Buffer.byteLength(text));
+		fs.writeFileSync(sessionFile, prefix + second);
+
+		expect(await manager.takeInForeignWrites()).toBe(true);
+		expect(manager.getEntry("probe0001")?.type).toBe("custom");
+		expect(manager.getEntry("probe0002")?.type).toBe("custom");
+		expect(manager.getEntry(target)).toMatchObject({ data: { padding: shortened } });
+	});
+
+	it("keeps the same message object and refreshes a rebuilt line before the next whole read", async () => {
+		const { manager, sessionFile } = await fileSession();
+		const reply = manager.getEntries().find(entry => entry.type === "message" && entry.message.role === "assistant");
+		if (reply?.type !== "message") throw new Error("Expected the stored assistant reply");
+		const message = reply.message;
+		const notices: string[] = [];
+		manager.onForeignEntryPatches(ids => notices.push(...ids));
+		fs.writeFileSync(
+			sessionFile,
+			fs.readFileSync(sessionFile, "utf8").replace('"text":"seed"', '"text":"edited reply"'),
+		);
+		expect(await manager.takeInForeignWrites()).toBe(true);
+		expect(reply.message).toBe(message);
+		expect(notices.splice(0)).toEqual([reply.id]);
+
+		fs.appendFileSync(sessionFile, foreignProbeLine("probe0001", manager.getLeafId()));
+		expect(await manager.takeInForeignWrites()).toBe(true);
+		expect(notices).toEqual([]);
+	});
+
+	it.each(["retired", "removed", "removed during rewrite"])(
+		"restores the former target of a %s patch record",
+		async scenario => {
+			const { manager, sessionFile } = await fileSession();
+			const id = manager.getLeafId()!;
+			await manager.patchEntries([{ entryId: id, message: { content: "patched before" } }]);
+			expect(manager.getEntry(id)).toMatchObject({ message: { content: "patched before" } });
+			const text = fs.readFileSync(sessionFile, "utf8");
+			const retired =
+				scenario === "retired"
+					? text.replace('"customType":"entry_patch"', '"customType":"retired_patch"')
+					: text
+							.split("\n")
+							.map(line => (line.includes('"customType":"entry_patch"') ? "" : line))
+							.join("\n");
+			expect(retired).not.toBe(text);
+			fs.writeFileSync(sessionFile, retired);
+
+			if (scenario !== "removed during rewrite") expect(await manager.takeInForeignWrites()).toBe(true);
+			await manager.rewriteEntries();
+			expect(manager.getEntry(id)).toMatchObject({ message: { content: "before" } });
+			const reopened = await reopen(sessionFile, manager.getSessionDir());
+			expect(reopened.getEntry(id)).toMatchObject({ message: { content: "before" } });
+		},
+	);
+
+	it("refuses a foreign rewrite of an entry with a pending local in-place edit", async () => {
+		const { manager, sessionFile } = await fileSession();
+		const id = manager.getLeafId()!;
+		const persistenceErrors: Error[] = [];
+		manager.onPersistenceError(error => persistenceErrors.push(error));
+		manager.updateEntryBody(id, entry => {
+			if (entry.type !== "message" || entry.message.role !== "user") throw new Error("Expected the user turn");
+			entry.message.content = "locally edited";
+		});
+		const foreign = fs.readFileSync(sessionFile, "utf8").replace('"content":"before"', '"content":"foreign edit"');
+		fs.writeFileSync(sessionFile, foreign);
+
+		await expect(manager.takeInForeignWrites()).rejects.toThrow("unsaved in-place edit");
+		expect(persistenceErrors).toEqual([]);
+		expect(manager.getEntry(id)).toMatchObject({ message: { content: "locally edited" } });
+		expect(fs.readFileSync(sessionFile, "utf8")).toBe(foreign);
+
+		await manager.rewriteEntries();
+		const sibling = manager.getSessionFile()!;
+		expect(sibling).not.toBe(sessionFile);
+		expect(fs.readFileSync(sessionFile, "utf8")).toBe(foreign);
+		expect(await manager.takeInForeignWrites()).toBe(false);
+		manager.appendMessage(userTurn("after the contested rewrite"));
+		await manager.flush();
+		expect(userTurnsOf((await reopen(sibling, manager.getSessionDir())).getBranch())).toEqual([
+			"locally edited",
+			"after the contested rewrite",
+		]);
+		expect(persistenceErrors).toEqual([]);
 	});
 
 	it("adopts a foreign tail larger than three chunks without a transcript-sized range read", async () => {
