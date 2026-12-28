@@ -8313,7 +8313,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#lastAssistantReply = { message: event.message, order: replyOrder };
 			// An external reply never settles a retry nor stands for a run: it does not outrank a kept failure. Its
 			// stamp is stored with it (persistence is queued below, after this), so every copy of it a rebuild, a
-			// reload or a resume hands back is still no run's reply ({@link isReplyOutsideRuns}).
+			// reload or a resume hands back is still no run's reply ({@link isReplyOutsideRuns}). One that arrives while
+			// a transition holds the events never reaches this handler: the pause stamps it ({@link #pauseAgentEvents}).
 			if (replyOrder.external) markReplyOutsideRuns(event.message);
 			else this.#lastReply = { message: event.message, order: replyOrder };
 			// A reply with output to a request sent after the open retry's failure answers that retry: it is over now,
@@ -11367,8 +11368,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * session's journal may move, where a disconnect dropped them. The pause holds until the transition publishes
 	 * ("committed") or rolls back ("rolledBack"), on every exit: disposing it ends it as a rollback, and waits for the
 	 * write of the events it kept, so the transition gives up its session only once they are journaled. What the
-	 * session owes a kept event is its journal record: the messages are journaled (see {@link AgentEventPause}); the
-	 * run bookkeeping of an event the transition's abort produced is not replayed, as it was not while disconnected.
+	 * session owes a kept event is its journal record: the messages are journaled (see {@link AgentEventPause}), and a
+	 * reply from outside the agent's runs is stamped as one as it is kept, so the record says whose it is; the run
+	 * bookkeeping of an event the transition's abort produced is not replayed, as it was not while disconnected.
 	 * A disposal meanwhile writes them to the journal the transition started on ({@link #eventPause}).
 	 */
 	#pauseAgentEvents(): AgentEventPause {
@@ -11378,6 +11380,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const kept: AgentEvent[] = [];
 		const drainedWrites = new Set<DrainedAgentEvent>();
 		const unsubscribeKeep = this.agent.subscribe(event => {
+			// The stamp the subscription's handler gives a reply from outside the runs, by the same rule
+			// ({@link #processAgentEvent}), given here, before the event is kept: each write of a kept event (the drain,
+			// the release, a disposal) stores its message alone, and the event's order, which says whose the reply is,
+			// does not go with it. Unstamped, the record would read back as a run's reply.
+			if (event.type === "message_end" && event.message.role === "assistant") {
+				const order = eventOrderOf(event);
+				if (order === undefined || order.external) markReplyOutsideRuns(event.message);
+			}
 			kept.push(event);
 		});
 		let released = false;
