@@ -180,6 +180,44 @@ describe("executeBash", () => {
 		expect(output).not.toContain("line-0000-");
 	});
 
+	it("saves a long run's whole snapshot once beside the bounded trace, and nothing for a run that fits", async () => {
+		const saved: string[] = [];
+		const saveTrace = async (json: string): Promise<void> => {
+			saved.push(json);
+		};
+		let live: ShellTrace | undefined;
+		const result = await executeBash(
+			`i=0; while [ $i -lt 2000 ]; do printf 'line-%04d-%s\\n' "$i" '${"x".repeat(64)}'; i=$((i+1)); done`,
+			{
+				cwd: tempDir,
+				timeout: 30_000,
+				onTrace: trace => {
+					live = trace;
+				},
+				saveTrace,
+			},
+		);
+		expect(result.exitCode).toBe(0);
+		expect(saved).toHaveLength(1);
+		const whole: unknown = JSON.parse(saved[0] ?? "null");
+		if (!isShellTrace(whole) || !whole.history || !live?.history || !result.trace?.history)
+			throw new Error("Expected the saved, live and settled native traces");
+		// The artifact holds the run's last snapshot whole; the result keeps its newest history.
+		expect(whole.history).toEqual(live.history);
+		expect(result.trace.historyTruncated).toBe(true);
+		expect(result.trace.history).toEqual(whole.history.slice(-result.trace.history.length));
+		expect(whole.history.length).toBeGreaterThan(result.trace.history.length);
+
+		const short = await executeBash("printf 'fits\\n'", {
+			cwd: tempDir,
+			timeout: 5000,
+			onTrace: () => {},
+			saveTrace,
+		});
+		expect(short.trace?.historyTruncated).toBeUndefined();
+		expect(saved).toHaveLength(1);
+	});
+
 	/** How long a PTY user shell of these tests may run before its spawner kills it. */
 	const PTY_DEADLINE_MS = 10_000;
 	/** How long past that deadline a run may stay unsettled before the test ends it itself. */
