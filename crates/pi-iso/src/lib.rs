@@ -41,6 +41,7 @@ mod hooks;
 mod identity;
 mod linux_reflink;
 mod overlayfs;
+mod pipes;
 mod projfs;
 mod rcopy;
 mod registration;

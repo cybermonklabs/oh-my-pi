@@ -20,14 +20,10 @@ use std::{
 	ffi::{OsStr, OsString},
 	fmt,
 	fs::FileType,
-	io::{self, Write as _},
+	io,
 	path::{Path, PathBuf},
-	process::{ChildStdin, Command, Output},
-	sync::{
-		Arc, Mutex, PoisonError,
-		mpsc::{self, Receiver},
-	},
-	thread,
+	process::{Command, Output},
+	sync::Arc,
 	time::{Duration, Instant},
 };
 
@@ -37,6 +33,7 @@ use crate::{
 	BackendKind, CloneExclusions, IsoError, IsoResult, IsolationBackend, ProbeResult,
 	command_failed,
 	git_process::{Spawned, spawn_piped},
+	pipes::{self, ChildIo},
 	tree::{self, TreeCopy},
 };
 
@@ -310,7 +307,8 @@ const GIT_LIMITS: Limits = Limits { exit: Duration::from_mins(10), drain: Durati
 pub(crate) const HOOK_LIMITS: Limits =
 	Limits { exit: Duration::MAX, drain: Duration::from_secs(5) };
 
-/// Exit-status poll interval while waiting under [`Limits::exit`].
+/// The longest wait for the child's pipes before its exit status is read
+/// again, while waiting under [`Limits::exit`].
 const EXIT_POLL: Duration = Duration::from_millis(10);
 
 /// Run `git` in the checkout `repo` with `args` under [`GIT_LIMITS`],
@@ -366,9 +364,9 @@ fn run_git_spawned(
 /// # Errors
 /// - [`IsoError::Unavailable`] when `program` is not on `PATH`.
 /// - [`IsoError::Other`] when the child cannot be spawned or waited on, its
-///   pipe threads cannot start, it is still running after `limits.exit` (it is
-///   killed; on Windows the job it ran in goes with omp), or it exits 0 without
-///   consuming all of `stdin`.
+///   pipes cannot be set up or waited on, it is still running after
+///   `limits.exit` (it is killed; on Windows the job it ran in goes with omp),
+///   or it exits 0 without consuming all of `stdin`.
 fn run_program(
 	program: &Path,
 	cwd: &Path,
@@ -405,6 +403,10 @@ pub(crate) enum RunFailure {
 /// Run `cmd` (labelled `label` in errors) under `limits` with piped output,
 /// started by `spawn`, feeding `stdin` when given. A non-zero exit is
 /// returned, not raised.
+///
+/// The calling thread drains the child's stdout and stderr and writes its
+/// stdin ([`ChildIo`]), between reads of its exit status: a call starts no
+/// thread.
 pub(crate) fn run_command(
 	mut cmd: Command,
 	label: &str,
@@ -413,15 +415,22 @@ pub(crate) fn run_command(
 	spawn: Spawn,
 ) -> Result<Output, RunFailure> {
 	let mut child = spawn(&mut cmd, stdin.is_some()).map_err(RunFailure::Spawn)?;
-	let pipes = Pipes::attach(&mut child, stdin).map_err(|err| {
+	let mut io = ChildIo::attach(&mut child, stdin).map_err(|err| {
 		reap(&mut child);
-		RunFailure::Run(IsoError::other(format!("{label}: start pipe threads: {err}")))
+		RunFailure::Run(IsoError::other(format!("{label}: set up its pipes: {err}")))
 	})?;
 	let started = Instant::now();
 	let status = loop {
 		match child.try_wait() {
 			Ok(Some(status)) => break status,
-			Ok(None) if started.elapsed() < limits.exit => thread::sleep(EXIT_POLL),
+			Ok(None) if started.elapsed() < limits.exit => {
+				if let Err(err) = io.pump(EXIT_POLL) {
+					reap(&mut child);
+					return Err(RunFailure::Run(IsoError::other(format!(
+						"wait for the pipes of {label}: {err}"
+					))));
+				}
+			},
 			Ok(None) => {
 				reap(&mut child);
 				return Err(RunFailure::Run(IsoError::other(format!(
@@ -435,18 +444,26 @@ pub(crate) fn run_command(
 			},
 		}
 	};
+	// The output is complete once the child exits, unless another process
+	// still holds a write end: read on until EOF or `limits.drain`.
 	let deadline = Instant::now() + limits.drain;
-	let stdout = pipes.stdout.collect(deadline);
-	let stderr = pipes.stderr.collect(deadline);
-	if status.success()
-		&& let Some(written) = pipes.stdin
-	{
-		match written.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-			Ok(Ok(())) => {},
-			Ok(Err(err)) => {
+	while !io.is_finished() {
+		let left = deadline.saturating_duration_since(Instant::now());
+		if left.is_zero() {
+			break;
+		}
+		io.pump(left).map_err(|err| {
+			RunFailure::Run(IsoError::other(format!("wait for the pipes of {label}: {err}")))
+		})?;
+	}
+	let (stdout, stderr, written) = io.finish();
+	if status.success() {
+		match written {
+			pipes::Stdin::None | pipes::Stdin::Written => {},
+			pipes::Stdin::Failed(err) => {
 				return Err(RunFailure::Run(IsoError::other(format!("write stdin to {label}: {err}"))));
 			},
-			Err(_) => {
+			pipes::Stdin::Unfinished => {
 				return Err(RunFailure::Run(IsoError::other(format!(
 					"{label} exited before reading all of stdin"
 				))));
@@ -461,81 +478,6 @@ pub(crate) fn run_command(
 fn reap(child: &mut Spawned) {
 	let _ = child.kill();
 	let _ = child.wait();
-}
-
-/// Helper threads that own a child's pipes, so a pipe that never closes parks
-/// only its thread, never the caller.
-struct Pipes {
-	stdout: Drain,
-	stderr: Drain,
-	/// Result of writing stdin, when the child was given any.
-	stdin:  Option<Receiver<io::Result<()>>>,
-}
-
-impl Pipes {
-	fn attach(child: &mut Spawned, stdin: Option<Arc<Vec<u8>>>) -> io::Result<Self> {
-		let stdout = Drain::spawn("pi-iso-git-stdout", child.stdout.take())?;
-		let stderr = Drain::spawn("pi-iso-git-stderr", child.stderr.take())?;
-		let stdin = match (stdin, child.stdin.take()) {
-			(Some(bytes), Some(pipe)) => Some(feed(pipe, bytes)?),
-			_ => None,
-		};
-		Ok(Self { stdout, stderr, stdin })
-	}
-}
-
-/// Write `bytes` to `pipe` on a helper thread, then close it.
-fn feed(mut pipe: ChildStdin, bytes: Arc<Vec<u8>>) -> io::Result<Receiver<io::Result<()>>> {
-	let (tx, rx) = mpsc::channel();
-	thread::Builder::new()
-		.name("pi-iso-git-stdin".into())
-		.spawn(move || {
-			// A child that exits early closes the pipe; its exit status is the
-			// answer, so the receiver may already be gone.
-			let _ = tx.send(pipe.write_all(&bytes));
-		})?;
-	Ok(rx)
-}
-
-/// One child output stream, accumulated on a helper thread.
-struct Drain {
-	bytes: Arc<Mutex<Vec<u8>>>,
-	/// Disconnects when the thread reaches EOF.
-	eof:   Receiver<()>,
-}
-
-impl Drain {
-	fn spawn(name: &str, stream: Option<impl io::Read + Send + 'static>) -> io::Result<Self> {
-		let bytes = Arc::new(Mutex::new(Vec::new()));
-		let (done, eof) = mpsc::channel();
-		if let Some(mut stream) = stream {
-			let sink = Arc::clone(&bytes);
-			thread::Builder::new().name(name.into()).spawn(move || {
-				let _done = done;
-				let mut buf = [0u8; 8 * 1024];
-				loop {
-					match stream.read(&mut buf) {
-						Ok(0) => break,
-						Ok(n) => sink
-							.lock()
-							.unwrap_or_else(PoisonError::into_inner)
-							.extend_from_slice(&buf[..n]),
-						Err(err) if err.kind() == io::ErrorKind::Interrupted => {},
-						Err(_) => break,
-					}
-				}
-			})?;
-		}
-		Ok(Self { bytes, eof })
-	}
-
-	/// Everything read by EOF or `deadline`, whichever comes first.
-	fn collect(self, deadline: Instant) -> Vec<u8> {
-		let _ = self
-			.eof
-			.recv_timeout(deadline.saturating_duration_since(Instant::now()));
-		std::mem::take(&mut *self.bytes.lock().unwrap_or_else(PoisonError::into_inner))
-	}
 }
 
 /// Copy a single path (regular file, symlink, or directory) from `src`
@@ -818,6 +760,69 @@ mod tests {
 		assert!(elapsed < Duration::from_secs(10), "took {elapsed:?}");
 		assert!(output.status.success());
 		assert_eq!(output.stdout, b"out");
+	}
+
+	/// A `git` call drains the child's pipes on the calling thread and starts
+	/// no thread, however it is spawned: a helper thread per pipe and call
+	/// could each get a glibc arena of its own, which keeps its memory after
+	/// the thread ends.
+	///
+	/// The stub reports its parent's thread count while the call waits on it.
+	/// The test runs alone, in a test process of its own, so no other test's
+	/// threads are counted.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn run_program_starts_no_thread() {
+		const ALONE: &str = "PI_ISO_RUN_PROGRAM_ALONE";
+		const NAME: &str = "rcopy::tests::run_program_starts_no_thread";
+		const REPORT: &str = "threads while the call waited on the child:";
+		if std::env::var_os(ALONE).is_none() {
+			let exe = std::env::current_exe().expect("the test binary");
+			let output = Command::new(exe)
+				.args(["--exact", NAME, "--test-threads=1", "--nocapture"])
+				.env(ALONE, "1")
+				.output()
+				.expect("run the test alone");
+			let text = format!(
+				"{}{}",
+				String::from_utf8_lossy(&output.stdout),
+				String::from_utf8_lossy(&output.stderr)
+			);
+			assert!(output.status.success(), "{text}");
+			// A filter that matches no test passes too: the report says this one
+			// ran.
+			assert!(text.contains(REPORT), "UNKNOWN: the test did not run alone: {text}");
+			return;
+		}
+		let root = TempDirGuard::new();
+		// Time for the call to start any thread it starts, the count, output on
+		// both pipes, and stdin read to its end.
+		let git = stub(&root, "sleep 0.3\nls /proc/$PPID/task | wc -l\necho err >&2\ncat >/dev/null");
+		let spawns: [(&str, Spawn); 2] = [
+			("spawn_piped", spawn_piped),
+			("spawn_dying_with_this_process", crate::git_process::spawn_dying_with_this_process),
+		];
+		for (name, spawn) in spawns {
+			let before = fs::read_dir("/proc/self/task")
+				.expect("list threads")
+				.count();
+			let output = run_program(
+				&git,
+				root.path(),
+				&["apply"],
+				Some(Arc::new(b"patch".to_vec())),
+				GIT_LIMITS,
+				spawn,
+			)
+			.expect("the stub exits 0");
+			let during: usize = String::from_utf8_lossy(&output.stdout)
+				.trim()
+				.parse()
+				.expect("the stub's thread count");
+			println!("{REPORT} {during}, before it: {before} ({name})");
+			assert_eq!(during, before, "{name}");
+			assert_eq!(output.stderr, b"err\n", "{name}");
+		}
 	}
 
 	/// Run the installed git in `repo` (this test process has no Git
