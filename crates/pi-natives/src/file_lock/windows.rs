@@ -23,15 +23,18 @@ pub struct PlatformFileLock {
 	handle: Option<OwnedHandle>,
 }
 
-fn wide_name(path: &str) -> Vec<u16> {
-	format!(r"Global\{}", super::memory_lock_name(path))
-		.encode_utf16()
-		.chain(std::iter::once(0))
-		.collect()
+fn wide_name(name: &str) -> Vec<u16> {
+	format!(r"Global\{name}").encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 pub fn try_acquire(path: &str) -> io::Result<Option<PlatformFileLock>> {
-	let wide_name = wide_name(path);
+	try_acquire_name(&super::memory_lock_name(path))
+}
+
+/// Take the `Global\<name>` lease. Shared with the journal namespace, which
+/// names its gates and leases by file identity instead of by path.
+pub(crate) fn try_acquire_name(name: &str) -> io::Result<Option<PlatformFileLock>> {
+	let wide_name = wide_name(name);
 
 	// The name's existence, not thread-affine mutex ownership, is the lease.
 	// A handle can therefore be released from a different native worker thread.
@@ -100,7 +103,12 @@ fn nt_result(status: NTSTATUS) -> io::Result<()> {
 // where an insert between pages can skip the name and misreport a held lease
 // as free (never blocking a claim).
 pub fn is_held(path: &str) -> io::Result<bool> {
-	let name: Vec<u16> = super::memory_lock_name(path).encode_utf16().collect();
+	is_name_held(&super::memory_lock_name(path))
+}
+
+/// Whether `Global\<name>` exists, by the listing described on [`is_held`].
+pub(crate) fn is_name_held(name: &str) -> io::Result<bool> {
+	let name: Vec<u16> = name.encode_utf16().collect();
 	let directory_name: Vec<u16> = BASE_NAMED_OBJECTS.encode_utf16().collect();
 	let directory_bytes = u16::try_from(directory_name.len() * 2).expect("short directory name");
 	let directory_unicode = UNICODE_STRING {
