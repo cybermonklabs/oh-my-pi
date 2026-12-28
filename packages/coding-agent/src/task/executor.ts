@@ -3799,6 +3799,12 @@ function joinReasons(reasons: ReadonlyArray<string | undefined>): string {
 	].join("\n");
 }
 
+/** `text` closed as a sentence: a reason that already ends one (a route stop's does) gets no second period. */
+function asSentence(text: string): string {
+	const trimmed = text.trimEnd();
+	return /[.!?]$/.test(trimmed) ? trimmed : `${trimmed}.`;
+}
+
 /**
  * Body for a wake-turn relay, distinguishing the terminal outcomes a waiter
  * would otherwise see as the same generic "stopped without replying" note:
@@ -3836,7 +3842,7 @@ export function buildWakeRelayBody(args: {
 			: undefined;
 
 	const headline = args.error
-		? `Wake turn failed: ${args.error}.`
+		? `Wake turn failed: ${asSentence(args.error)}`
 		: args.aborted
 			? `Wake turn was cancelled${args.abortReason?.trim() ? `: ${args.abortReason.trim()}` : ""}.`
 			: undefined;

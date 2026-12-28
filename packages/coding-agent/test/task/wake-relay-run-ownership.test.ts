@@ -192,6 +192,9 @@ async function startRun(options: {
 		refuseCredentials: (refuse: boolean) => {
 			refuseCredentials = refuse;
 		},
+		modelRegistry,
+		/** How many requests reached the model so far. */
+		requests: () => request,
 	};
 }
 
@@ -708,6 +711,54 @@ it("relays the wake turn's own reply to the peer when a run after it fails", asy
 		await followUp;
 	} finally {
 		settle.release();
+		child.close();
+	}
+}, 30_000);
+
+/** Text of the failed reply the drive before the wake ends with; the wake turn must not relay it as its own. */
+const TEXT_BEFORE_WAKE = "TEXT of the failed reply the drive before the wake ended with";
+
+it("relays no text and no failure of the turn before it when the wake turn's own run sends no request", async () => {
+	// The parent's follow-up ends in a provider error, so the session's newest run reply is that drive's failure.
+	const child = await startRun({
+		respond: (_request, context) =>
+			latestInput(context).includes(PARENT_BODY)
+				? { content: [TEXT_BEFORE_WAKE], stopReason: "error", errorMessage: "ROUTE_BLOCKED" }
+				: answer(context),
+	});
+	try {
+		expect((await child.run).output).toBe(REPORT);
+		await runSubagentFollowUpTurn({
+			id: AGENT_ID,
+			agent: { ...AGENT, tools: [...AGENT.tools] },
+			message: PARENT_BODY,
+			structured: false,
+			artifactsDir: child.artifactsDir,
+			storeMaskCwd: child.cwd,
+		}).catch(() => undefined);
+		// What the session's reader of its runs answers when the wake begins: the failure of the drive before it.
+		// Without this, a relay that read the session would have nothing earlier to relay, and the row could not fail.
+		const session = localSession(AgentRegistry.global().get(AGENT_ID)?.session);
+		expect(session.getLastAssistantMessage({ runsOnly: true })?.errorMessage).toBe("ROUTE_BLOCKED");
+		// No run before the wake ended on a route stop, so the stop the session holds after it is the wake turn's own.
+		expect(session.lastRouteStop).toBeUndefined();
+		// The only route now cools past the wait bound, so the wake turn's run ends before its first request.
+		child.modelRegistry.suppressSelector("mock/mock-model", Date.now() + 60 * 60_000, "usage: the test's hour");
+		const requests = child.requests();
+		expect((await IrcBus.global().send({ from: PEER_ID, to: AGENT_ID, body: PEER_BODY })).outcome).toBe("woken");
+		const relayed = (await child.peerInbox)?.body ?? "";
+		expect(child.requests()).toBe(requests);
+		expect(relayed).not.toContain("ROUTE_BLOCKED");
+		expect(relayed).not.toContain(TEXT_BEFORE_WAKE);
+		// A turn whose run stopped before its first request says why: the stop names the route and its deadline, so
+		// the peer knows what to wait for. It is the turn's own stop, not the drive before it, failed or answered.
+		const stop = session.lastRouteStop;
+		expect(stop?.code).toBe("model_cooldown");
+		expect(relayed).toContain(stop!.reason);
+		// The stop's reason is a sentence of its own: the relay closes it with no second period.
+		expect(stop!.reason).toEndWith(".");
+		expect(relayed).not.toContain(`${stop!.reason}.`);
+	} finally {
 		child.close();
 	}
 }, 30_000);
