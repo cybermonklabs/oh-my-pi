@@ -130,6 +130,7 @@ import {
 	resolveResumeTarget,
 	resolveResumableSession,
 	type SessionContinuation,
+	type ResolvedSession,
 	type SessionInfo,
 } from "./session/session-listing";
 import {
@@ -918,9 +919,9 @@ async function runInteractiveMode(
  */
 type SessionPromptResult = "accepted" | "declined" | "unavailable" | "keep";
 
-type SessionPrompt = (session: SessionInfo) => Promise<SessionPromptResult>;
+type SessionPrompt = (session: ResolvedSession) => Promise<SessionPromptResult>;
 
-async function promptMoveSession(session: SessionInfo): Promise<SessionPromptResult> {
+async function promptMoveSession(session: ResolvedSession): Promise<SessionPromptResult> {
 	if (!process.stdin.isTTY) {
 		return "unavailable";
 	}
@@ -995,7 +996,7 @@ type MissingCwdMoveResult =
 
 async function moveMissingCwdSessionIfNeeded(
 	sessionArg: string,
-	session: SessionInfo,
+	session: ResolvedSession,
 	cwd: string,
 	sessionDir: string | undefined,
 	askToMoveSession: SessionPrompt,
@@ -1025,7 +1026,7 @@ async function moveMissingCwdSessionIfNeeded(
 
 /** {@link SessionManager.openRelocated} into `cwd`, reporting a live-writer refusal as a CLI error. */
 async function openRelocatedSession(
-	session: SessionInfo,
+	session: ResolvedSession,
 	cwd: string,
 	sessionDir: string | undefined,
 ): Promise<SessionManager> {

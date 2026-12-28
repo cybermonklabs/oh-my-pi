@@ -58,6 +58,7 @@ import { createAutoresearchExtension } from "./autoresearch";
 import { autoresearchControlReducer } from "./autoresearch/state";
 import { loadCapability, reset as resetCapabilities } from "./capability";
 import {
+	getActiveRules,
 	MAIN_AGENT_RULE_NAME,
 	type Rule,
 	ruleCapability,
@@ -157,6 +158,7 @@ import {
 } from "./extensibility/skill-descriptions";
 import { resolvePath } from "./extensibility/utils";
 import {
+	getActiveSkills,
 	type LoadSkillsOptions,
 	loadSkills as loadSkillsInternal,
 	type Skill,
@@ -3195,12 +3197,22 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// parent's ArtifactManager) so one lookup hits everything.
 		const getArtifactsDir = () => sessionManager.getArtifactsDir();
 		if (!options.parentTaskPrefix) {
+			const previousSkills = getActiveSkills();
+			const previousRules = getActiveRules();
 			setActiveSkills(skills);
 			// Include TTSR rules so `rule://<name>` can resolve them too. They are
 			// registered with the manager and bucketed out before rulebook/always,
 			// so without this a TTSR-only rule (e.g. a triggered builtin) is not
 			// addressable and `rule://` reports "Available: none".
-			setActiveRules([...rulebookRules, ...alwaysApplyRules, ...ttsrManager.getRules()]);
+			const publishedRules = [...rulebookRules, ...alwaysApplyRules, ...ttsrManager.getRules()];
+			setActiveRules(publishedRules);
+			// A startup that fails after this (`Main` registered by another session while this one waited, as for a
+			// startup that outlived its caller) hands each snapshot it still holds back to the one it replaced, so
+			// `skill://` and `rule://` keep reading the live session's.
+			startupCleanup.defer(() => {
+				if (getActiveSkills() === skills) setActiveSkills(previousSkills);
+				if (getActiveRules() === publishedRules) setActiveRules(previousRules);
+			});
 			if (asyncJobManager && !AsyncJobManager.instance()) AsyncJobManager.setInstance(asyncJobManager);
 		}
 		const localProtocolOptions = options.localProtocolOptions ?? {

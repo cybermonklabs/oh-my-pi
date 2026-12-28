@@ -930,6 +930,43 @@ class SubagentMessages:
     """`fromByte` exceeded the file size and reading restarted at zero."""
     entries: tuple[JsonObject, ...]
     messages: tuple[AgentMessage, ...]
+    projection_revision: str | None = None
+    """Changes when entries from an earlier page need to be read again."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class WithheldJournalReference:
+    path: str
+    session_id: str
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class WithheldEntryInfo:
+    conflict_id: str
+    entry_id: str
+    journal: WithheldJournalReference
+    take_left_available: bool
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class WithheldLeftPreview:
+    fields: JsonObject
+    preview_token: str
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class PreviewWithheldOutcome:
+    ok: bool
+    reason: Literal["stale-conflict", "source-unavailable"] | None = None
+    preview: WithheldLeftPreview | None = None
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class ResolveWithheldOutcome:
+    ok: bool
+    reason: Literal["stale-conflict", "source-unavailable", "preview-changed"] | None = None
+    preview: WithheldLeftPreview | None = None
+    """The new current version when the preview changed."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -2363,6 +2400,51 @@ def parse_subagent_messages(value: object, path: str = "SubagentMessages") -> Su
         reset=required(payload, "reset", decode_bool, path),
         entries=required(payload, "entries", array(decode_json_object), path),
         messages=required(payload, "messages", array(parse_agent_message), path),
+        projection_revision=optional(payload, "projectionRevision", decode_str, path),
+    )
+
+
+def parse_withheld_journal_reference(value: object, path: str = "WithheldJournalReference") -> WithheldJournalReference:
+    payload = expect_object(value, path)
+    return WithheldJournalReference(
+        path=required(payload, "path", decode_str, path),
+        session_id=required(payload, "sessionId", decode_str, path),
+    )
+
+
+def parse_withheld_entry_info(value: object, path: str = "WithheldEntryInfo") -> WithheldEntryInfo:
+    payload = expect_object(value, path)
+    return WithheldEntryInfo(
+        conflict_id=required(payload, "conflictId", decode_str, path),
+        entry_id=required(payload, "entryId", decode_str, path),
+        journal=required(payload, "journal", parse_withheld_journal_reference, path),
+        take_left_available=required(payload, "takeLeftAvailable", decode_bool, path),
+    )
+
+
+def parse_withheld_left_preview(value: object, path: str = "WithheldLeftPreview") -> WithheldLeftPreview:
+    payload = expect_object(value, path)
+    return WithheldLeftPreview(
+        fields=required(payload, "fields", decode_json_object, path),
+        preview_token=required(payload, "previewToken", decode_str, path),
+    )
+
+
+def parse_preview_withheld_outcome(value: object, path: str = "PreviewWithheldOutcome") -> PreviewWithheldOutcome:
+    payload = expect_object(value, path)
+    return PreviewWithheldOutcome(
+        ok=required(payload, "ok", decode_bool, path),
+        reason=optional(payload, "reason", cast('Decoder[Literal["stale-conflict", "source-unavailable"]]', literal(frozenset({"stale-conflict", "source-unavailable"}))), path),
+        preview=optional(payload, "preview", parse_withheld_left_preview, path),
+    )
+
+
+def parse_resolve_withheld_outcome(value: object, path: str = "ResolveWithheldOutcome") -> ResolveWithheldOutcome:
+    payload = expect_object(value, path)
+    return ResolveWithheldOutcome(
+        ok=required(payload, "ok", decode_bool, path),
+        reason=optional(payload, "reason", cast('Decoder[Literal["stale-conflict", "source-unavailable", "preview-changed"]]', literal(frozenset({"stale-conflict", "source-unavailable", "preview-changed"}))), path),
+        preview=optional(payload, "preview", parse_withheld_left_preview, path),
     )
 
 
@@ -3515,7 +3597,7 @@ class WireClient:
         params: dict[str, object] = {}
         return required(expect_object(self._command("get_subagents", params), "get_subagents"), "subagents", array(parse_subagent_snapshot), "get_subagents")
 
-    def get_subagent_messages(self, *, subagent_id: str | None = None, session_file: str | None = None, from_byte: int | None = None) -> SubagentMessages:
+    def get_subagent_messages(self, *, subagent_id: str | None = None, session_file: str | None = None, from_byte: int | None = None, projection_revision: str | None = None) -> SubagentMessages:
         """Read a subagent transcript by id or registered session file (`subagentId` wins)."""
         params: dict[str, object] = {}
         if subagent_id is not None:
@@ -3524,6 +3606,8 @@ class WireClient:
             params["sessionFile"] = session_file
         if from_byte is not None:
             params["fromByte"] = from_byte
+        if projection_revision is not None:
+            params["projectionRevision"] = projection_revision
         return parse_subagent_messages(self._command("get_subagent_messages", params), "get_subagent_messages")
 
     def cancel_subagent(self, subagent_id: str) -> bool:
@@ -3687,6 +3771,24 @@ class WireClient:
         params: dict[str, object] = {}
         params["sessionIds"] = list(session_ids)
         return parse_get_session_lease_result(self._command("get_session_lease", params), "get_session_lease")
+
+    def list_withheld_entries(self) -> tuple[WithheldEntryInfo, ...]:
+        """List session entries withheld after conflicting journal edits."""
+        params: dict[str, object] = {}
+        return required(expect_object(self._command("list_withheld_entries", params), "list_withheld_entries"), "entries", array(parse_withheld_entry_info), "list_withheld_entries")
+
+    def preview_withheld_left(self, conflict_id: str) -> PreviewWithheldOutcome:
+        """Read the current left journal's entry for confirmation before choosing take-left."""
+        params: dict[str, object] = {}
+        params["conflictId"] = conflict_id
+        return parse_preview_withheld_outcome(self._command("preview_withheld_left", params), "preview_withheld_left")
+
+    def resolve_withheld_entry(self, conflict_id: str, choice: JsonObject) -> ResolveWithheldOutcome:
+        """Resolve a still-open conflict, using the preview token when choosing take-left."""
+        params: dict[str, object] = {}
+        params["conflictId"] = conflict_id
+        params["choice"] = choice
+        return parse_resolve_withheld_outcome(self._command("resolve_withheld_entry", params), "resolve_withheld_entry")
 
     def export_html(self, output_path: str | Path | None = None) -> Path:
         """Export the session as HTML; returns the written path."""
@@ -4186,6 +4288,7 @@ __all__ = [
     "OpenSessionResult",
     "OpenUrlUiRequest",
     "ParentIrc",
+    "PreviewWithheldOutcome",
     "PromoteQueuedMessageResult",
     "PromptAck",
     "PromptError",
@@ -4199,6 +4302,7 @@ __all__ = [
     "ReadyEvent",
     "RedactedThinkingContent",
     "RemoveQueuedMessageResult",
+    "ResolveWithheldOutcome",
     "RestoredQueuedMessage",
     "RetryFallbackAppliedEvent",
     "RetryFallbackSucceededEvent",
@@ -4268,6 +4372,9 @@ __all__ = [
     "UserWaitEndEvent",
     "UserWaitStartEvent",
     "WidgetPlacement",
+    "WithheldEntryInfo",
+    "WithheldJournalReference",
+    "WithheldLeftPreview",
     "parse_abort_and_restore_queue_result",
     "parse_advisor_cost_changed_event",
     "parse_advisor_yielded_event",
@@ -4372,6 +4479,7 @@ __all__ = [
     "parse_open_session_result",
     "parse_open_url_ui_request",
     "parse_parent_irc",
+    "parse_preview_withheld_outcome",
     "parse_promote_queued_message_result",
     "parse_prompt_ack",
     "parse_prompt_error",
@@ -4382,6 +4490,7 @@ __all__ = [
     "parse_ready_event",
     "parse_redacted_thinking_content",
     "parse_remove_queued_message_result",
+    "parse_resolve_withheld_outcome",
     "parse_restored_queued_message",
     "parse_retry_fallback_applied_event",
     "parse_retry_fallback_succeeded_event",
@@ -4439,4 +4548,7 @@ __all__ = [
     "parse_user_message",
     "parse_user_wait_end_event",
     "parse_user_wait_start_event",
+    "parse_withheld_entry_info",
+    "parse_withheld_journal_reference",
+    "parse_withheld_left_preview",
 ]

@@ -787,8 +787,9 @@ impl Drop for Collector<'_> {
 /// returns it: `entry_patch` records applied within the reply and not listed.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SubagentTranscriptRead {
-	/// The reply. `entries` lists no record; an entry whose parent is a record
-	/// takes the record's parent. `messages` are the messages of `entries`.
+	/// The reply. `entries` lists no patch record. A child of a patch record
+	/// takes the record's parent. `messages` includes the server's withheld
+	/// placeholders.
 	pub reply:         SubagentMessages,
 	/// The patches of this reply's records that name an entry not in this
 	/// reply (one an earlier call returned), in file order, as
@@ -1339,8 +1340,14 @@ impl Client {
 			let parents = transcripts.entry(file.to_owned()).or_default();
 			let entries = entries_past_records(entries, parents);
 			drop(transcripts);
-			let messages = entries.iter().filter_map(message_of).cloned().collect();
-			object.insert("messages".to_owned(), Value::Array(messages));
+			if object
+				.get("projectionRevision")
+				.and_then(Value::as_str)
+				.is_none()
+			{
+				let messages = entries.iter().filter_map(message_of).cloned().collect();
+				object.insert("messages".to_owned(), Value::Array(messages));
+			}
 			object.insert(
 				"entries".to_owned(),
 				Value::Array(entries.into_iter().map(Value::Object).collect()),

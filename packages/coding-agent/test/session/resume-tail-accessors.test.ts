@@ -1,10 +1,14 @@
 import { describe, expect, it } from "bun:test";
+import * as fs from "node:fs";
 import { memoryTranscriptReducer, memoryTranscriptWindow } from "@oh-my-pi/pi-coding-agent/hindsight/memory-transcript";
 import { extractMessagesFrom } from "@oh-my-pi/pi-coding-agent/hindsight/transcript";
 import { branchFactsReducer } from "@oh-my-pi/pi-coding-agent/session/open-facts";
+import type { SessionMessageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { sessionMessagePersistenceKey } from "@oh-my-pi/pi-coding-agent/session/turn-persistence";
+import { FORK_CONFLICT_CUSTOM_TYPE, type ForkConflictData } from "@oh-my-pi/pi-coding-agent/session/withheld";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { semanticSessionValue } from "./reducer-readers";
 import {
@@ -14,6 +18,7 @@ import {
 	generateEveryKindSession,
 	openAgentSession,
 	openFullReference,
+	recordsWithOffsets,
 	registerFoldedCards,
 	REOPEN_IDS,
 } from "./resume-tail-fixture";
@@ -41,6 +46,8 @@ const METADATA: Record<string, true> = {
 	getLeafId: true,
 	getHeader: true,
 	getTaskSiblingCandidate: true,
+	// A count of this manager's own content changes, which its readers compare with itself across an await.
+	getContentRevision: true,
 };
 
 // A reader may answer asynchronously (`readReducerWindow`, `readFullRetentionMessages`); the census compares what it
@@ -130,11 +137,45 @@ const REDUCED: Record<string, Read> = {
 		extractMessagesFrom((await manager.readFullRetentionMessages()).messages, 0),
 };
 
+/**
+ * Withhold the newest user request of the session at `file` as another writer's merge does: a `fork_conflict` record
+ * appended at the end, parented to the last record, that names the request. The request lies after the newest
+ * compaction's cut, so the session still opens from that cut (a decision that names an entry before the cut has the
+ * session read whole). Returns the request's id and the persistence key that a live copy of its message carries,
+ * which `getWithheldEntryIdByMessageKey` maps back to the request.
+ */
+async function withholdNewestRequest(file: string): Promise<{ id: string; key: string }> {
+	const records = (await recordsWithOffsets(file)).map(record => record.entry);
+	const header = records.find(entry => entry.type === "session");
+	const request = records.findLast(
+		(entry): entry is SessionMessageEntry => entry.type === "message" && entry.message.role === "user",
+	);
+	const key = request && sessionMessagePersistenceKey(request.message);
+	if (!header || !request || key === undefined) throw new Error("The fixture must have a header and a user request");
+	const data: ForkConflictData = {
+		conflictId: "census-withheld-request",
+		entryId: request.id,
+		journal: { path: file, sessionId: header.id },
+		linePosition: 0,
+	};
+	const record = {
+		type: "custom",
+		customType: FORK_CONFLICT_CUSTOM_TYPE,
+		data,
+		id: "censwith",
+		parentId: records.at(-1)!.id,
+		timestamp: new Date(FIXED_NOW).toISOString(),
+	};
+	fs.appendFileSync(file, `${JSON.stringify(record)}\n`);
+	return { id: request.id, key };
+}
+
 describe("partial session entry-accessor census", () => {
 	it("exercises every runtime entry reader against a full open and fences older-history queries", async () => {
 		using dir = TempDir.createSync("@omp-resume-accessors-");
 		const undo = deterministic();
-		const fixture = await generateEveryKindSession(dir.path());
+		const fixture = await generateEveryKindSession(dir.path(), { invalidOlder: true });
+		const withheld = await withholdNewestRequest(fixture.file);
 		const bytes = await Bun.file(fixture.file).bytes();
 		undo();
 		const fenced: Record<string, Read> = {
@@ -149,6 +190,14 @@ describe("partial session entry-accessor census", () => {
 			buildSessionContext: manager => manager.buildSessionContext({ transcript: true }),
 			captureState: manager => manager.captureState().entries,
 		};
+		// The cases that name what this session holds.
+		const answered: Record<string, Read> = {
+			...REDUCED,
+			// The entry that a live copy of the withheld request maps to, by the key the copy carries.
+			getWithheldEntryIdByMessageKey: manager => manager.getWithheldEntryIdByMessageKey(withheld.key),
+			// The summaries the session takes as invalid, those before the cut included, as a set.
+			getInvalidCompactionIds: manager => [...manager.getInvalidCompactionIds()].sort(),
+		};
 		const methods = Object.getOwnPropertyNames(SessionManager.prototype).filter(name => {
 			const descriptor = Object.getOwnPropertyDescriptor(SessionManager.prototype, name);
 			return typeof descriptor?.value === "function" && /^(get|build|snapshot|read|capture)[A-Z]/.test(name);
@@ -156,7 +205,7 @@ describe("partial session entry-accessor census", () => {
 		const reads: [string, Read, boolean][] = [];
 		for (const name of methods) {
 			if (Object.hasOwn(METADATA, name)) continue;
-			const read = fenced[name] ?? REDUCED[name];
+			const read = fenced[name] ?? answered[name];
 			if (!read) throw new Error(`Public entry reader ${name} needs a behavioral census case`);
 			reads.push([name, read, Object.hasOwn(fenced, name)]);
 		}
@@ -171,6 +220,10 @@ describe("partial session entry-accessor census", () => {
 		let oracle: SessionManager | undefined;
 		try {
 			oracle = await openFullReference(fixture.file, dir.path(), bytes);
+			// The request is withheld: the reader names it, where a session that withholds nothing answers undefined.
+			expect(full.getWithheldEntryIdByMessageKey(withheld.key)).toBe(withheld.id);
+			// The older compaction is invalid: the reader names it, where a session with no invalid summary names none.
+			expect([...full.getInvalidCompactionIds()]).toEqual([fixture.older]);
 			for (const [name, read, mustFence] of reads) {
 				await Bun.write(fixture.file, bytes);
 				const manager = await SessionManager.open(fixture.file, dir.path(), new FileSessionStorage(), {

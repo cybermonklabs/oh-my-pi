@@ -59,6 +59,28 @@ export interface AgentTranscriptStat {
 	mtimeMs: number;
 }
 
+const transcriptWindowContents = new WeakMap<
+	AgentTranscriptWindow,
+	{ text: string; parseEntries: AgentTranscriptSource["parseEntries"] }
+>();
+
+/** The viewer uses the original bytes for its cursor and rewrite check. Callers receive only projected entries. */
+export class AgentTranscriptWindow {
+	constructor(
+		text: string,
+		readonly projectionRevision: string,
+		parseEntries: AgentTranscriptSource["parseEntries"],
+	) {
+		transcriptWindowContents.set(this, { text, parseEntries });
+	}
+
+	entriesFrom(skipBytes = 0): AgentTranscriptEntry[] {
+		const { text, parseEntries } = transcriptWindowContents.get(this)!;
+		const tail = skipBytes === 0 ? text : Buffer.from(text, "utf8").subarray(skipBytes).toString("utf8");
+		return parseEntries(tail.slice(0, tail.lastIndexOf("\n") + 1));
+	}
+}
+
 /** Transcript reads and session parsing supplied by the host. */
 export interface AgentTranscriptSource {
 	/**
@@ -76,6 +98,7 @@ export interface AgentTranscriptSource {
 	 * brings it a line it has not rendered.
 	 */
 	readFrom(path: string, offset: number): Promise<string>;
+	readProjectedFrom?(path: string, offset: number): Promise<AgentTranscriptWindow>;
 	/**
 	 * The entries of `text`, complete lines of a transcript: its messages and
 	 * model changes, each carrying the `entry_patch` records of `text`, and
@@ -131,6 +154,7 @@ interface LocalTranscriptState {
 	/** The rendered text that ends at {@link offset}, starting at byte {@link anchorOffset}. */
 	anchor: string;
 	anchorOffset: number;
+	projectionRevision?: string;
 }
 
 /** The last {@link ANCHOR_CHARS} of `text`, rendered text that ends at byte `offset`, and the byte it starts at. */
@@ -180,6 +204,7 @@ export class AgentTranscriptViewer implements Component {
 	#localUnavailable = "";
 	// Remote transcript state (incremental; the host caps each read).
 	#remoteBytes = 0;
+	#remoteProjectionRevision: string | undefined;
 	#remoteFetchInFlight = false;
 	#remoteToken = 0;
 	#remoteUnavailable = false;
@@ -315,21 +340,31 @@ export class AgentTranscriptViewer implements Component {
 	#readLocal(sessionFile: string, stat: AgentTranscriptStat, state: LocalTranscriptState | undefined): void {
 		this.#localReadInFlight = true;
 		const from = state?.anchorOffset ?? 0;
-		void this.#deps.transcript
-			.readFrom(sessionFile, from)
-			.then(text => {
+		const source = this.#deps.transcript;
+		const read = source.readProjectedFrom?.(sessionFile, from) ?? source.readFrom(sessionFile, from);
+		void read
+			.then(read => {
 				this.#localReadInFlight = false;
 				if (this.#disposed) return;
+				const { text, parseEntries } =
+					typeof read === "string"
+						? { text: read, parseEntries: source.parseEntries }
+						: transcriptWindowContents.get(read)!;
+				const revision = typeof read === "string" ? undefined : read.projectionRevision;
 				// A window that stops short of the size the stat saw answers only for
 				// the bytes it read, so the next poll reads on instead of idling.
 				const answered = {
 					size: Math.min(stat.size, from + Buffer.byteLength(text, "utf-8")),
 					mtimeMs: stat.mtimeMs,
 				};
-				if (state && text.startsWith(state.anchor))
-					this.#appendLocal(state, answered, text.slice(state.anchor.length));
-				else if (from > 0) this.#readLocal(sessionFile, stat, undefined);
-				else this.#applyLocalFull(sessionFile, answered, text);
+				if (state && state.projectionRevision === revision && text.startsWith(state.anchor)) {
+					this.#appendLocal(state, answered, text.slice(state.anchor.length), parseEntries);
+				} else if (from > 0) {
+					if (state?.projectionRevision !== revision) this.#clearLocal("");
+					this.#readLocal(sessionFile, stat, undefined);
+				} else {
+					this.#applyLocalFull(sessionFile, answered, text, parseEntries, revision);
+				}
 			})
 			.catch((err: unknown) => {
 				// Leave #localState unchanged so a transient read error retries next poll.
@@ -338,7 +373,13 @@ export class AgentTranscriptViewer implements Component {
 			});
 	}
 
-	#applyLocalFull(sessionFile: string, stat: AgentTranscriptStat, text: string): void {
+	#applyLocalFull(
+		sessionFile: string,
+		stat: AgentTranscriptStat,
+		text: string,
+		parse: AgentTranscriptSource["parseEntries"],
+		projectionRevision: string | undefined,
+	): void {
 		// A read that lands mid-append ends in a partial line (no terminating
 		// newline). It stays unrendered past the offset; the next read starts
 		// before the offset and takes it whole once its newline arrives. The
@@ -351,23 +392,29 @@ export class AgentTranscriptViewer implements Component {
 			path: sessionFile,
 			seen: { size: stat.size, mtimeMs: stat.mtimeMs },
 			offset,
+			projectionRevision,
 			...anchorAt(complete, offset),
 		};
 		this.#model = undefined;
 		this.#patches.clear();
-		const entries = this.#deps.transcript.parseEntries(complete);
+		const entries = parse(complete);
 		this.#patches.add(entries, 0);
 		this.#rebuild(this.#extractMessages(entries));
 	}
 
 	/** Render the complete lines of `rest`, the text that follows the rendered end of `state`. */
-	#appendLocal(state: LocalTranscriptState, stat: AgentTranscriptStat, rest: string): void {
+	#appendLocal(
+		state: LocalTranscriptState,
+		stat: AgentTranscriptStat,
+		rest: string,
+		parse: AgentTranscriptSource["parseEntries"],
+	): void {
 		const complete = rest.slice(0, rest.lastIndexOf("\n") + 1);
 		const offset = state.offset + Buffer.byteLength(complete, "utf-8");
 		const previousModel = this.#model;
-		const entries = complete ? this.#deps.transcript.parseEntries(complete) : [];
+		const entries = complete ? parse(complete) : [];
 		this.#localState = {
-			path: state.path,
+			...state,
 			seen: { size: stat.size, mtimeMs: stat.mtimeMs },
 			offset,
 			// A long append holds the whole anchor; a short one extends the previous one.
@@ -405,11 +452,15 @@ export class AgentTranscriptViewer implements Component {
 					this.#deps.requestRender();
 					return;
 				}
-				if (result.newSize < fromByte) {
+				if (
+					result.newSize < fromByte ||
+					(fromByte > 0 && result.projectionRevision !== this.#remoteProjectionRevision)
+				) {
 					// Host transcript rotated/truncated — drop the stale rendered rows
 					// before restarting; otherwise the post-rotation fetch would stack
 					// new content under the pre-rotation history.
 					this.#remoteBytes = 0;
+					this.#remoteProjectionRevision = undefined;
 					this.#remoteError = "";
 					this.#hasRemoteData = false;
 					this.#model = undefined;
@@ -419,13 +470,14 @@ export class AgentTranscriptViewer implements Component {
 					return;
 				}
 				this.#remoteUnavailable = false;
+				this.#remoteProjectionRevision = result.projectionRevision;
 				this.#remoteError = "";
 				const firstData = !this.#hasRemoteData;
 				this.#hasRemoteData = true;
 				const lastNewline = result.text.lastIndexOf("\n");
 				if (lastNewline >= 0) {
 					const completeChunk = result.text.slice(0, lastNewline + 1);
-					this.#remoteBytes = fromByte + Buffer.byteLength(completeChunk, "utf-8");
+					this.#remoteBytes = result.nextByte ?? fromByte + Buffer.byteLength(completeChunk, "utf-8");
 					const previousModel = this.#model;
 					if (this.#renderWindow(this.#deps.transcript.parseEntries(completeChunk), fromByte)) return;
 					if (this.#model !== previousModel) {

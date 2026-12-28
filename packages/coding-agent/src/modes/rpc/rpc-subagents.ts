@@ -1,11 +1,20 @@
 import { isEnoent } from "@oh-my-pi/pi-utils";
-import { applyEntryPatches } from "@oh-my-pi/pi-utils/entry-patches";
 import { type AgentRef, AgentRegistry } from "../../registry/agent-registry";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
-import { WINDOW_ENTRY_PATCH_HOOKS } from "../../session/entry-patches";
-import type { FileEntry, SessionMessageEntry } from "../../session/session-entries";
-import { parseSessionEntries } from "../../session/session-loader";
-import { defaultSessionStorage, readSessionLinesFrom, type SessionStorage } from "../../session/session-storage";
+import { invalidSummaryIds } from "../../session/compaction-provenance";
+import { parseSessionEntries, readSessionReaderProjection } from "../../session/session-loader";
+import {
+	applyRecordsForReader,
+	readerJournalLineage,
+	readerProjectionRevision,
+	transcriptMessageForReader,
+} from "../../session/withheld";
+import {
+	defaultSessionStorage,
+	readSessionLinesFrom,
+	retryRacedRead,
+	type SessionStorage,
+} from "../../session/session-storage";
 import { type AgentProgress } from "@oh-my-pi/pi-tui/tools/task";
 import {
 	type SubagentEventPayload,
@@ -15,6 +24,7 @@ import {
 	TASK_SUBAGENT_LIFECYCLE_CHANNEL,
 	TASK_SUBAGENT_PROGRESS_CHANNEL,
 } from "../../task";
+import type { SubagentLifecycleEvent } from "../../task/types";
 import type { EventBus } from "../../utils/event-bus";
 import type {
 	RpcSubagentEventFrame,
@@ -33,10 +43,6 @@ export interface RpcSubagentTranscriptSelector {
 type RpcSubagentOutput = (frame: RpcSubagentFrame) => void;
 
 const MAX_RETAINED_TRANSCRIPT_REFERENCES = 256;
-
-function isSessionMessageEntry(entry: FileEntry): entry is SessionMessageEntry {
-	return entry.type === "message";
-}
 
 function statusFromLifecycle(status: SubagentLifecyclePayload["status"]): AgentProgress["status"] {
 	return status === "started" ? "running" : status;
@@ -85,12 +91,25 @@ export async function readRpcSubagentTranscript(
 	sessionFile: string,
 	fromByte = 0,
 	storage: SessionStorage = defaultSessionStorage(),
+	expectedProjectionRevision?: string,
+): Promise<RpcSubagentMessagesResult> {
+	return retryRacedRead(() =>
+		readRpcSubagentTranscriptAttempt(sessionFile, fromByte, storage, expectedProjectionRevision),
+	);
+}
+
+async function readRpcSubagentTranscriptAttempt(
+	sessionFile: string,
+	fromByte: number,
+	storage: SessionStorage,
+	expectedProjectionRevision?: string,
 ): Promise<RpcSubagentMessagesResult> {
 	let startByte = Number.isFinite(fromByte) ? Math.max(0, Math.trunc(fromByte)) : 0;
+	let size: number;
 	let text: string;
 	try {
 		// From the byte before the cursor: the newline of the record the caller read last.
-		({ text } = await readSessionLinesFrom(storage, sessionFile, Math.max(0, startByte - 1)));
+		({ text, size } = await readSessionLinesFrom(storage, sessionFile, Math.max(0, startByte - 1)));
 	} catch (err) {
 		if (!isEnoent(err)) throw err;
 		return {
@@ -109,13 +128,23 @@ export async function readRpcSubagentTranscript(
 		// The transcript was rewritten shorter, or with no record ending at the cursor: read it again from the start.
 		startByte = 0;
 		reset = true;
-		text = (await readSessionLinesFrom(storage, sessionFile, 0)).text;
+		({ text, size } = await readSessionLinesFrom(storage, sessionFile, 0));
 	}
 
 	const lastNewline = text.lastIndexOf("\n");
 	const completeText = lastNewline >= 0 ? text.slice(0, lastNewline + 1) : "";
-	const entries = completeText.length > 0 ? parseSessionEntries(completeText) : [];
-	applyEntryPatches(entries, WINDOW_ENTRY_PATCH_HOOKS);
+	const parsed = completeText.length > 0 ? parseSessionEntries(completeText) : [];
+	const projection =
+		startByte === 0 && Buffer.byteLength(completeText, "utf8") >= size
+			? undefined
+			: await readSessionReaderProjection(sessionFile, storage, parsed, { fromByte: startByte, text: completeText });
+	const lineage = readerJournalLineage(parsed.find(entry => entry.type === "session"));
+	const invalid = projection?.invalid ?? invalidSummaryIds(parsed, { journalLineage: lineage });
+	const projectionRevision = readerProjectionRevision(projection?.decisions ?? parsed, invalid);
+	if (startByte > 0 && expectedProjectionRevision !== undefined && expectedProjectionRevision !== projectionRevision) {
+		return { ...(await readRpcSubagentTranscriptAttempt(sessionFile, 0, storage)), reset: true };
+	}
+	const entries = applyRecordsForReader(parsed, { ...projection, window: true, invalid });
 	const nextByte = startByte + Buffer.byteLength(completeText, "utf8");
 
 	return {
@@ -124,7 +153,11 @@ export async function readRpcSubagentTranscript(
 		nextByte,
 		reset,
 		entries,
-		messages: entries.filter(isSessionMessageEntry).map(entry => entry.message),
+		messages: entries.flatMap(entry => {
+			const projected = transcriptMessageForReader(entry);
+			return projected ? [projected.message] : [];
+		}),
+		projectionRevision,
 	};
 }
 
@@ -144,7 +177,7 @@ export class RpcSubagentRegistry {
 		this.#output = output;
 		this.#unsubscribers.push(
 			observabilityBus.on(TASK_SUBAGENT_LIFECYCLE_CHANNEL, data => {
-				this.handleLifecycle(data as SubagentLifecyclePayload);
+				this.handleLifecycle(data as SubagentLifecycleEvent);
 			}),
 			observabilityBus.on(TASK_SUBAGENT_PROGRESS_CHANNEL, data => {
 				this.handleProgress(data as SubagentProgressPayload);
@@ -233,14 +266,20 @@ export class RpcSubagentRegistry {
 		return false;
 	}
 
-	handleLifecycle(payload: SubagentLifecyclePayload): void {
+	handleLifecycle({ initialSessionFile, ...payload }: SubagentLifecycleEvent): void {
 		const existing = this.#subagents.get(payload.id);
-		if (existing && !hasSameOwner(payload, existing)) return;
+		if (existing && !hasSameOwner({ ...payload, sessionFile: initialSessionFile ?? payload.sessionFile }, existing)) {
+			return;
+		}
 		if (!existing && payload.status !== "started") return;
 		if (payload.status === "started") {
 			this.#staleSubagentIds.delete(payload.id);
 		}
-		const sessionFile = payload.sessionFile ?? existing?.sessionFile;
+		const sessionFile =
+			initialSessionFile === undefined ? (payload.sessionFile ?? existing?.sessionFile) : payload.sessionFile;
+		if (initialSessionFile !== undefined && sessionFile === undefined) {
+			this.#transcriptSessionFilesBySubagentId.delete(payload.id);
+		}
 		const snapshot: RpcSubagentSnapshot = {
 			id: payload.id,
 			index: payload.index,

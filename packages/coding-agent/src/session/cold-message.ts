@@ -200,12 +200,37 @@ export function coldStoredPromptDigestMark(entry: object): string | null | undef
 	return slots[COLD_STORED_PROMPT_DIGEST];
 }
 
+/**
+ * The mark a cold `custom` entry carries: the ids of the entries whose
+ * summarized input its record changes (`compactionRecordTargets`: a patch's,
+ * a prune's or a withholding decision's targets), decided as the entry went
+ * cold. A session derives which summaries are invalid from every record that
+ * follows them, which it does again after each append (`getInvalidCompactionIds`
+ * in `session-manager.ts`), and the targets are in the record's `data`, which a
+ * cold entry reads back from the store; the mark answers for it from memory.
+ * Kept here, as {@link COLD_OWNER} is, so the session can read it without
+ * importing the store.
+ */
+export const COLD_SUMMARY_TARGETS = Symbol("omp.coldSummaryTargets");
+
+/** The hidden slot of a cold `custom` entry. */
+export interface ColdSummaryTargetsSlots {
+	[COLD_SUMMARY_TARGETS]?: readonly string[];
+}
+
+/** {@link COLD_SUMMARY_TARGETS} of `entry`; undefined unless it is a cold `custom` entry. */
+export function coldSummaryTargetsMark(entry: object): readonly string[] | undefined {
+	const slots: ColdSummaryTargetsSlots = entry;
+	return slots[COLD_SUMMARY_TARGETS];
+}
+
 /** The hidden slots of every mark a cold entry can carry ({@link COLD_ENTRY_MARKS}). */
 export type ColdEntryMarkSlots = ColdCustomMessageSlots &
 	ColdCustomMessageKindSlots &
 	ColdModeChangeSlots &
 	ColdAssistantEntrySlots &
-	ColdStoredPromptSlots;
+	ColdStoredPromptSlots &
+	ColdSummaryTargetsSlots;
 
 /**
  * Every mark a cold entry can carry, each set as the entry went cold
@@ -218,4 +243,5 @@ export const COLD_ENTRY_MARKS: readonly (keyof ColdEntryMarkSlots)[] = [
 	COLD_APPROVED_PLAN_FILE,
 	COLD_EVAL_CALL,
 	COLD_STORED_PROMPT_DIGEST,
+	COLD_SUMMARY_TARGETS,
 ];

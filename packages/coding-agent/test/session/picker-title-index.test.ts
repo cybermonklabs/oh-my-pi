@@ -146,7 +146,8 @@ describe("resume picker title index", () => {
 		]);
 	});
 
-	// The first rows must not wait for body/tail reads; completion must still return prompt and status metadata.
+	// The first rows must not wait for body/tail reads; completion must still return prompt and status metadata. The
+	// complete scan also reads each journal past its windows for the withheld decisions that may project what it shows.
 	it("reads one 4 KiB header prefix for each of 50 indexed rows and accounts for the separate complete scan", async () => {
 		const sessionDir = SessionManager.getDefaultSessionDir(cwd);
 		fs.mkdirSync(sessionDir, { recursive: true });
@@ -201,7 +202,12 @@ describe("resume picker title index", () => {
 			files.map((file): SessionRead => ["readTextSlices", file, 4096, 0]).toSorted(byFile),
 		);
 		expect(storage.reads.slice(files.length).toSorted(byFile)).toEqual(
-			files.map((file): SessionRead => ["readTextSlices", file, 4096, 32768]).toSorted(byFile),
+			files
+				.flatMap((file): SessionRead[] => [
+					["readTextSlices", file, 4096, 32768],
+					["scanLines", file],
+				])
+				.toSorted(byFile),
 		);
 		expect(
 			completed.map(session => ({
@@ -213,5 +219,64 @@ describe("resume picker title index", () => {
 				status: session.status,
 			})),
 		).toEqual(newest.map(row => ({ ...row, status: "complete" })));
+	});
+
+	it("shows the complete scan's prompt withheld by a decision between its windows", async () => {
+		const sessionDir = SessionManager.getDefaultSessionDir(cwd);
+		fs.mkdirSync(sessionDir, { recursive: true });
+		const id = Bun.randomUUIDv7();
+		const file = path.join(sessionDir, `2024-01-01T00-00-00-000Z_${id}.jsonl`);
+		const disputed = "The disputed prompt is cedar.";
+		const stamp = "2024-01-01T00:00:00.000Z";
+		const header = { type: "session", version: 4, id, timestamp: stamp, cwd, title: "Withheld prompt" };
+		const user = {
+			type: "message",
+			id: "u1",
+			parentId: null,
+			timestamp: stamp,
+			message: { role: "user", content: disputed, timestamp: 1 },
+		};
+		const assistant = {
+			type: "message",
+			id: "a1",
+			parentId: "u1",
+			timestamp: stamp,
+			message: makeAssistantMessage(),
+		};
+		const padding = (entryId: string, parentId: string) => ({
+			type: "custom",
+			id: entryId,
+			parentId,
+			timestamp: stamp,
+			customType: "picker-read-fixture",
+			data: "body ".repeat(16_384),
+		});
+		// The decision lies past the 4 KiB head and before the 32 KiB tail: only a read of the journal finds it.
+		const decision = {
+			type: "custom",
+			id: "conflict-u1",
+			parentId: "p1",
+			timestamp: stamp,
+			customType: "fork_conflict",
+			data: {
+				conflictId: "conflict-u1",
+				entryId: "u1",
+				journal: { path: path.join(sessionDir, "left.jsonl"), sessionId: Bun.randomUUIDv7() },
+				linePosition: 1,
+			},
+		};
+		const last = { type: "message", id: "a2", parentId: "p2", timestamp: stamp, message: makeAssistantMessage() };
+		const entries = [header, user, assistant, padding("p1", "a1"), decision, padding("p2", "conflict-u1"), last];
+		const body = `${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`;
+		fs.writeFileSync(file, body);
+		const storage = new ReadCountingStorage();
+
+		const listing = await SessionManager.listForPicker(cwd, sessionDir, storage, "directory");
+		const [row] = await listing.complete;
+		expect(row?.path).toBe(file);
+		expect(row?.firstMessage).not.toContain(disputed);
+		expect(row?.allMessagesText).not.toContain(disputed);
+		expect(storage.reads).toContainEqual(["scanLines", file]);
+		expect(row?.firstMessage).toContain("Entry u1 withheld");
 	});
 });

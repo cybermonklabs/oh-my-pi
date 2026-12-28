@@ -18,7 +18,11 @@ import {
 	setDefaultSessionStorage,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
-import { type AgentTranscriptSource, AgentTranscriptViewer } from "@oh-my-pi/pi-tui/overlays/agent-transcript-viewer";
+import {
+	type AgentTranscriptSource,
+	AgentTranscriptViewer,
+	type AgentTranscriptWindow,
+} from "@oh-my-pi/pi-tui/overlays/agent-transcript-viewer";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { LEASE_BACKENDS, openLeaseDb, STILL } from "./session/sql-session-lease-fixture";
@@ -269,11 +273,13 @@ describe("Agent Hub transcript viewer storage", () => {
 				await holder.drain();
 				const reader = await db.open({ lease: STILL });
 				const { transcript } = createAgentHubRuntime({ storage: reader, registry: new AgentRegistry() });
-				const reads: Promise<string>[] = [];
+				const readProjectedFrom = transcript.readProjectedFrom;
+				if (!readProjectedFrom) throw new Error("UNKNOWN: no projected transcript reader for this runtime");
+				const reads: Promise<AgentTranscriptWindow>[] = [];
 				const source: AgentTranscriptSource = {
 					...transcript,
-					readFrom: (file, offset) => {
-						const read = transcript.readFrom(file, offset);
+					readProjectedFrom: (file, offset) => {
+						const read = readProjectedFrom(file, offset);
 						reads.push(read);
 						return read;
 					},
@@ -292,7 +298,9 @@ describe("Agent Hub transcript viewer storage", () => {
 					sessionFile,
 					status: "parked",
 				});
-				vi.useFakeTimers();
+				// Drive only the viewer poll. The journal scan and SQL driver still need real timers.
+				const interval = vi.spyOn(globalThis, "setInterval");
+				cleanups.push(() => interval.mockRestore());
 				const viewer = new AgentTranscriptViewer({
 					transcript: source,
 					agentId: AGENT_ID,
@@ -307,6 +315,13 @@ describe("Agent Hub transcript viewer storage", () => {
 					onHubClose: () => {},
 				});
 				cleanups.push(() => viewer.dispose());
+				const pollCall = interval.mock.calls.findIndex(([, delay]) => delay === 250);
+				const pollViewer = interval.mock.calls[pollCall]?.[0];
+				const pollTimer = interval.mock.results[pollCall]?.value;
+				if (typeof pollViewer !== "function" || pollTimer == null) {
+					throw new Error("UNKNOWN: the Agent Hub viewer did not schedule a transcript poll");
+				}
+				clearInterval(pollTimer as NodeJS.Timeout);
 				await settle();
 				const shown = (tag: string) => {
 					const rendered = viewer
@@ -321,7 +336,7 @@ describe("Agent Hub transcript viewer storage", () => {
 				await holder.writeLinesAtomic(sessionFile, body("b"), { expectedSize: holder.statSync(sessionFile).size });
 				await holder.drain();
 				for (let poll = 0; poll < 8; poll++) {
-					vi.advanceTimersByTime(250);
+					pollViewer();
 					await settle();
 				}
 

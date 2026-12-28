@@ -179,12 +179,20 @@ function nextRequest(manager: SessionManager): string {
  * An agent session on `manager`, resumed with the messages the session holds, whose model answers each request
  * with a short reply; `lastRequest()` is the newest request's messages as the model's stream got them.
  */
-function liveSession(manager: SessionManager): { session: AgentSession; lastRequest: () => string } {
+function liveSession(
+	manager: SessionManager,
+	options: { onRequest?: () => void } = {},
+): { session: AgentSession; lastRequest: () => string } {
 	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 	if (!model) throw new Error("Expected the bundled anthropic model");
 	const authStorage = createInMemoryAuthStorage();
 	authStorage.keys.setRuntime("anthropic", "test-key");
-	const mock = createMockModel({ handler: () => ({ content: ["ok"], stopReason: "stop" }) });
+	const mock = createMockModel({
+		handler: () => {
+			options.onRequest?.();
+			return { content: ["ok"], stopReason: "stop" };
+		},
+	});
 	const session = new AgentSession({
 		agent: new Agent({
 			getApiKey: () => "test-key",
@@ -391,13 +399,14 @@ describe("recovery of a refused write whose read of the journal fails, on file s
 	/** A session file this session opened; the other writer then pruned its tool result. */
 	async function prunedSession(
 		dir: TempDir,
-		options: { tornTail?: boolean; id?: string; claim?: boolean } = {},
+		options: { tornTail?: boolean; id?: string; claim?: boolean; pruneLater?: boolean } = {},
 	): Promise<{
 		file: string;
 		storage: FileSessionStorage;
 		ours: SessionManager;
 		expected: number;
 		written: string;
+		prune: () => void;
 	}> {
 		const file = path.join(dir.path(), "session.jsonl");
 		fs.writeFileSync(file, transcript(options.id ?? ID, dir.path()) + (options.tornTail ? TORN_LINE : ""));
@@ -407,9 +416,11 @@ describe("recovery of a refused write whose read of the journal fails, on file s
 		if (options.claim !== false) ours.claimForWriting();
 		// The size this session expects its journal to hold: what it read when it opened it.
 		const expected = fs.statSync(file).size;
-		// The other writer appends after the journal's last line, as a writer without the lease does.
-		fs.appendFileSync(file, pruneLine("r1"));
-		return { file, storage, ours, expected, written: fs.readFileSync(file, "utf8") };
+		// The other writer appends after the journal's last line, as a writer without the lease does: now, or when the
+		// caller calls `prune` (`pruneLater`).
+		const prune = () => fs.appendFileSync(file, pruneLine("r1"));
+		if (!options.pruneLater) prune();
+		return { file, storage, ours, expected, written: fs.readFileSync(file, "utf8"), prune };
 	}
 
 	it("reads the journal again after a read error in an atomic rewrite's recovery: the next request carries the prune", async () => {
@@ -451,11 +462,22 @@ describe("recovery of a refused write whose read of the journal fails, on file s
 
 	it("reads the journal again after a read error in a synchronous rewrite's recovery: the next request carries the prune", async () => {
 		using dir = TempDir.createSync("@omp-recovery-read-error-");
-		const { file, ours } = await prunedSession(dir, { tornTail: true });
+		const { file, ours, prune } = await prunedSession(dir, { tornTail: true, pruneLater: true });
 		const observed = observe(ours);
-		const { session, lastRequest } = liveSession(ours);
-		// The first prompt's turn is the refused write; the request it makes may go out before its recovery.
-		failSyncReads(file, open => open === 1);
+		// The other writer prunes while the first request is out: after the take-in before that request
+		// (`takeInForeignWrites`), which would otherwise take the prune in before the turn's rewrite and leave that
+		// rewrite no conflict to recover from.
+		let pruned = false;
+		const { session, lastRequest } = liveSession(ours, {
+			onRequest: () => {
+				if (pruned) return;
+				pruned = true;
+				prune();
+			},
+		});
+		// The first prompt's turn is the refused write. Its recovery's first read is the first read of the journal, and
+		// fails; a read error anywhere else would fail the rewrite and show in `errors`.
+		const { opens } = failSyncReads(file, open => open === 1);
 		await session.prompt("first");
 		await ours.flush();
 		await session.prompt("second");
@@ -464,6 +486,8 @@ describe("recovery of a refused write whose read of the journal fails, on file s
 		const request = lastRequest();
 		const stored = journal(fs.readFileSync(file, "utf8"));
 		expect({
+			pruned,
+			readAgain: opens() >= 2,
 			sessionId: ours.getSessionId(),
 			sessionFile: ours.getSessionFile(),
 			...observed,
@@ -471,6 +495,8 @@ describe("recovery of a refused write whose read of the journal fails, on file s
 			noticeInRequest: request.includes(NOTICE),
 			stored: { ...stored, toolBody: stored.toolBody.includes(REVOKED) },
 		}).toEqual({
+			pruned: true,
+			readAgain: true,
 			sessionId: ID,
 			sessionFile: file,
 			notices: [],
@@ -579,6 +605,67 @@ describe("recovery of a refused write whose read of the journal fails, on file s
 				toolBody: false,
 				turns: ["run the probe", "mine during the failure", "mine after the failure"],
 			},
+		});
+		await ours.close();
+	});
+
+	// If this regresses, a synchronous rewrite whose check of the stored header cannot read it publishes anyway, over a
+	// journal it could not tell is this session's, or the failure goes unreported.
+	it("reports, and publishes nothing, while every read of a synchronous rewrite's header check fails; the next write publishes", async () => {
+		using dir = TempDir.createSync("@omp-recovery-read-error-");
+		const { file, ours } = await prunedSession(dir, { tornTail: true });
+		const observed = observe(ours);
+		// Every read of the stored header fails until the fault clears; every other read of the journal succeeds.
+		let failing = true;
+		let headerReads = 0;
+		failSyncReads(file, () => {
+			if (!failing || !new Error().stack?.includes("readHeadSync")) return false;
+			headerReads++;
+			return true;
+		});
+
+		const writes: string[] = [];
+		const turns = [
+			"mine during the fault 1",
+			"mine during the fault 2",
+			"mine during the fault 3",
+			"mine during the fault 4",
+		];
+		for (const turn of turns) {
+			ours.appendMessage(userTurn(turn));
+			writes.push(await outcomeOf(ours.flush()));
+		}
+		const during = {
+			writes,
+			headerReads,
+			errors: observed.errors.length,
+			readError: observed.errors.every(error => error.includes(READ_ERROR)),
+			stored: journal(fs.readFileSync(file, "utf8")).turns,
+		};
+		failing = false;
+		ours.appendMessage(userTurn("mine after the fault"));
+		const flushed = await outcomeOf(ours.flush());
+
+		expect({
+			during,
+			flushed,
+			sessionFile: ours.getSessionFile(),
+			notices: observed.notices,
+			stored: journal(fs.readFileSync(file, "utf8")).turns,
+		}).toEqual({
+			during: {
+				writes: Array(4).fill(expect.stringContaining(READ_ERROR)),
+				headerReads: 4,
+				// The failure is latched and its observers are told once; every flush during the fault rejects with it,
+				// and each one tries the rewrite again (`headerReads`).
+				errors: 1,
+				readError: true,
+				stored: ["run the probe"],
+			},
+			flushed: "resolved",
+			sessionFile: file,
+			notices: [],
+			stored: ["run the probe", ...turns, "mine after the fault"],
 		});
 		await ours.close();
 	});
@@ -2351,15 +2438,16 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				await ours.claimOpenedSession();
 				const { session, lastRequest } = liveSession(ours);
 				await appendAsOlderBuild(db, file, racingTurn(0));
-				// The first prompt's turn is refused at confirmation. Its recovery reads once, then its publish and that
-				// publish's own recoveries read three more times; the older build appends again after each of those four
-				// reads, so every publish is refused and the next recovery is past the bound. Its last append prunes the
-				// tool result.
+				// The first read is the take-in before the first prompt's request (`takeInForeignWrites`), which takes in
+				// racing turn 0; the older build appends again after it. The prompt's turn is then refused at
+				// confirmation. Its recovery reads once, then its publish and that publish's own recoveries read three
+				// more times; the older build appends again after each of those four reads, so every publish is refused
+				// and the next recovery is past the bound. Its last append prunes the tool result.
 				let left = "";
 				const { reads } = failReads(storage, file, () => undefined, {
 					afterRead: async read => {
-						if (read > 4) return;
-						await appendAsOlderBuild(db, file, read < 4 ? racingTurn(read) : pruneLine("r1"));
+						if (read > 5) return;
+						await appendAsOlderBuild(db, file, read < 5 ? racingTurn(read) : pruneLine("r1"));
 						left = (await db.row(file))?.content ?? "";
 					},
 				});
@@ -2381,7 +2469,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 					untouched: (await db.row(file))?.content === left,
 				}).toEqual({
 					flushed: "resolved",
-					reads: 6,
+					reads: 7,
 					notices: [{ reason: "contested", from: file, to: sibling }],
 					errors: [],
 					revokedInRequest: false,
@@ -2395,6 +2483,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 							"racing turn 1",
 							"racing turn 2",
 							"racing turn 3",
+							"racing turn 4",
 							"first",
 							"second",
 						],

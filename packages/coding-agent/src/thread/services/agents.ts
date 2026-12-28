@@ -404,6 +404,7 @@ export function serveRegistry(bridge: MainSessionBridge): RpcServe<AgentRegistry
 		reserveLaunch: (registry, id, token) => bridge.reserveLaunch(registry, id, token),
 		releaseLaunch: (registry, id, token) => bridge.releaseLaunch(registry, id, token),
 		setHistory: (registry, id, history, expectedSessionFile) => registry.setHistory(id, history, expectedSessionFile),
+		setParkedRosterMetadata: (registry, expected, metadata) => registry.setParkedRosterMetadata(expected, metadata),
 		setStatus: (registry, id, status, expected) => registry.setStatus(id, status, expected),
 		markResultAccepted: (registry, id, expected, responseAt) => registry.markResultAccepted(id, expected, responseAt),
 		markRunEnded: (registry, id, expected) => registry.markRunEnded(id, expected),

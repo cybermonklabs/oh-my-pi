@@ -24,6 +24,7 @@ import {
 	type SessionStorageIndexEntry,
 	type SessionStorageReadTitle,
 } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
+import { sessionBodyDigest } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { type SessionTitleUpdate, serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 
 function deferred<T = void>() {
@@ -163,46 +164,53 @@ class ChunkedGatedBackend extends GatedBackend {
 }
 
 describe("late atomic rollback preserves a newer durable write", () => {
-	it("keeps B durable when A's gated readback settles after B commits", async () => {
-		const backend = new GatedBackend();
-		const storage = new IndexedSessionStorage(backend);
-		await storage.initialize();
-		const path = "session.jsonl";
-		const base = "base-line\n";
-		storage.writeTextSync(path, base);
-		await storage.drain();
-		const baseSize = Buffer.byteLength(base, "utf8");
+	// A publishes with no condition, or checked against the size it replaces as a session's full rewrite is: either
+	// reads back what the store holds after its write failed. Only a publish the store refused as a conflict, or one
+	// that checks a body or ancestors, makes no read-back (see the fenced rows below).
+	for (const sized of [false, true]) {
+		const a = sized ? "a size-checked A" : "A";
+		it(`keeps B durable when ${a}'s gated readback settles after B commits`, async () => {
+			const backend = new GatedBackend();
+			const storage = new IndexedSessionStorage(backend);
+			await storage.initialize();
+			const path = "session.jsonl";
+			const base = "base-line\n";
+			storage.writeTextSync(path, base);
+			await storage.drain();
+			const options = sized ? { expectedSize: Buffer.byteLength(base, "utf8") } : undefined;
 
-		backend.failWrites = 1;
-		backend.gateReadFull = true;
-		// Never rejects, so the case waits for the write however it ends, after its read-back is let through.
-		const outcome = storage.writeTextAtomic(path, "atomic-A-body\n", { expectedSize: baseSize }).then(
-			() => "landed",
-			(err: unknown) => (err instanceof Error ? err.message : String(err)),
-		);
-		const bBody = "B-replacement-with-a-different-size\n";
-		try {
-			await backend.writeFullAttempted.promise;
-			await backend.readFullGated.promise;
-			storage.writeTextSync(path, bBody);
-			await storage.confirmWrites(path);
-		} finally {
-			backend.releaseReadFull();
-		}
-		expect(await outcome).toBe("transient backend write failure");
+			backend.failWrites = 1;
+			backend.gateReadFull = true;
+			// Never rejects, so the case waits for the write however it ends, after its read-back is let through.
+			const outcome = storage.writeTextAtomic(path, "atomic-A-body\n", options).then(
+				() => "landed",
+				(err: unknown) => (err instanceof Error ? err.message : String(err)),
+			);
+			const bBody = "B-replacement-with-a-different-size\n";
+			try {
+				await backend.writeFullAttempted.promise;
+				await backend.readFullGated.promise;
+				storage.writeTextSync(path, bBody);
+				await storage.confirmWrites(path);
+			} finally {
+				backend.releaseReadFull();
+			}
+			expect(await outcome).toBe("transient backend write failure");
 
-		const bSize = Buffer.byteLength(bBody, "utf8");
-		expect(backend.files.get(path)).toBe(bBody);
-		expect(storage.statSync(path).size).toBe(bSize);
-		storage.writeTextSync(path, "C\n", { expectedSize: bSize });
-	}, 10_000);
+			const bSize = Buffer.byteLength(bBody, "utf8");
+			expect(backend.files.get(path)).toBe(bBody);
+			expect(storage.statSync(path).size).toBe(bSize);
+			storage.writeTextSync(path, "C\n", { expectedSize: bSize });
+		}, 10_000);
+	}
 });
 
 describe("a failed atomic publish's read-back compares the stored bytes, not the title over them", () => {
 	// If this regresses, an atomic rewrite whose answer is lost after it stored its body (a dropped connection)
 	// counts as failed whenever the session's title metadata differs from the title slot the body carries (another
 	// store renamed the session meanwhile): the index rolls back to the old size, and the next guarded write of the
-	// session is refused as a conflict with what is stored.
+	// session is refused as a conflict with what is stored. A session's full rewrite states the size it replaces
+	// (`expectedSize`), so a size-checked publish reads back as an unconditional one does.
 	const BODY_LINES = [
 		serializeTitleSlot({ title: "Title in the body", source: "auto", updatedAt: "2026-11-01T00:00:00.000Z" }),
 		`${JSON.stringify({ type: "session", version: 3, id: "rollback", timestamp: "t0", cwd: "/cwd" })}\n`,
@@ -229,10 +237,7 @@ describe("a failed atomic publish's read-back compares the stored bytes, not the
 
 			backend.storeThenFail = 1;
 			backend.titleAfterStore = RENAMED;
-			const expectedSize = Buffer.byteLength(base);
-			const published = lines
-				? storage.writeLinesAtomic(path, BODY_LINES, { expectedSize })
-				: storage.writeTextAtomic(path, body, { expectedSize });
+			const published = lines ? storage.writeLinesAtomic(path, BODY_LINES) : storage.writeTextAtomic(path, body);
 			const outcome = await published.then(
 				() => "landed",
 				(err: unknown) => `failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -249,6 +254,86 @@ describe("a failed atomic publish's read-back compares the stored bytes, not the
 			storage.writeTextSync(path, "next\n", { expectedSize: size });
 			await storage.drain();
 			expect(backend.files.get(path)).toBe("next\n");
+		}, 10_000);
+
+		it(`tells a size-checked ${how} whose answer was lost that it landed, from its read-back`, async () => {
+			const backend = new Backend();
+			const storage = new IndexedSessionStorage(backend);
+			await storage.initialize();
+			const path = "titled.jsonl";
+			const base = "base-line\n";
+			await storage.writeText(path, base);
+			const body = BODY_LINES.join("");
+
+			backend.storeThenFail = 1;
+			backend.titleAfterStore = RENAMED;
+			const expectedSize = Buffer.byteLength(base);
+			const published = lines
+				? storage.writeLinesAtomic(path, BODY_LINES, { expectedSize })
+				: storage.writeTextAtomic(path, body, { expectedSize });
+			const outcome = await published.then(
+				() => "landed",
+				(err: unknown) => `failed: ${err instanceof Error ? err.message : String(err)}`,
+			);
+
+			// The store answered with a failure, so only the read-back, finding this body, can make it land.
+			const size = Buffer.byteLength(body);
+			expect({
+				outcome,
+				stored: backend.files.get(path) === body,
+				size: storage.statSync(path).size,
+				title: (await storage.readText(path)).slice(0, serializeTitleSlot(RENAMED).length),
+			}).toEqual({ outcome: "landed", stored: true, size, title: serializeTitleSlot(RENAMED) });
+			storage.writeTextSync(path, "next\n", { expectedSize: size });
+			await storage.drain();
+			expect(backend.files.get(path)).toBe("next\n");
+		}, 10_000);
+	}
+});
+
+/** A {@link GatedBackend} that takes a body's and its ancestors' conditions, as a carry's destination store does. */
+class FencingBackend extends GatedBackend {
+	readonly comparesSessionBody = true;
+}
+
+describe("a failed publish that checks a body or ancestors fails, even when its body is stored", () => {
+	// If this regresses, a carry whose fenced publish lost its answer takes a destination that another writer of the
+	// same journal filled with the same body for its own placement, and goes on to the keys below it
+	// (`placeCarriedTranscript`): the read-back that lets a size-checked rewrite count as landed above must not
+	// answer for a publish that checks a body or ancestors.
+	for (const condition of ["expectedBody", "expectedAncestors"] as const) {
+		it(`reports the lost answer of a publish with ${condition}`, async () => {
+			const backend = new FencingBackend();
+			const storage = new IndexedSessionStorage(backend);
+			await storage.initialize();
+			const parent = "parent.jsonl";
+			const path = "parent/child.jsonl";
+			const base = "base-line\n";
+			await storage.writeText(parent, base);
+			await storage.writeText(path, base);
+			const size = Buffer.byteLength(base);
+			const fingerprint = { digest: sessionBodyDigest(base), title: undefined };
+			const body = "carried-body\n";
+
+			backend.storeThenFail = 1;
+			const outcome = await storage
+				.writeTextAtomic(
+					path,
+					body,
+					condition === "expectedBody"
+						? { expectedSize: size, expectedBody: fingerprint }
+						: { expectedSize: size, expectedAncestors: [{ path: parent, size, fingerprint }] },
+				)
+				.then(
+					() => "landed",
+					(err: unknown) => `failed: ${err instanceof Error ? err.message : String(err)}`,
+				);
+
+			// The body is stored, so a read-back would find it: only the condition decides the outcome.
+			expect({ outcome, stored: backend.files.get(path) === body }).toEqual({
+				outcome: "failed: the stored write's answer was lost",
+				stored: true,
+			});
 		}, 10_000);
 	}
 });

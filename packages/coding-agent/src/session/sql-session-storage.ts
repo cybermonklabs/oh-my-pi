@@ -36,17 +36,21 @@ import {
 	MAX_SESSION_HEADER_NESTING,
 	MAX_STORED_SESSION_ID_CHARS,
 	type SessionAcquireOptions,
+	type SessionAncestorCondition,
+	type SessionBodyFingerprint,
 	type SessionClaimHolder,
 	type SessionClaimOptions,
 	SessionLeaseLostError,
 	SessionReadConflictError,
 	type SessionStorage,
 	SessionWriteConflictError,
+	sessionBodyDigest,
 	sessionHeaderIdInPrefix,
 	sessionIdRowKey,
 	sessionLeaseId,
 	storeUnavailable,
 	storedSessionHeader,
+	storedHeaderNamesAnotherSession,
 	storedSessionId,
 	tryAcquireSessionLease,
 } from "./session-storage";
@@ -94,7 +98,13 @@ export interface SqlSessionStorageTransaction {
  * On MySQL the store runs on it a chunked read's snapshot transaction, which
  * it opens and ends itself: `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ`,
  * `START TRANSACTION`, the statements that read the title and the bytes, then
- * `COMMIT`; the check at the read's end runs after that, on the client.
+ * `COMMIT`; the check at the read's end runs after that, on the client. On
+ * another it runs, at start-up, the optional kept table's open (see
+ * `#openKeptTable`): it reads the connection's `innodb_lock_wait_timeout` and
+ * `lock_wait_timeout`, sets both to 2 s, sends the open's statements outside
+ * any transaction, and sets the two back before `release()`; it calls
+ * `close()` instead where they cannot be set back, or where a statement does
+ * not answer within the open's bound.
  * So a wrapper's `reserve()` must hand back one real server connection that
  * sends each message of the store to that connection, and nothing else:
  * `SET LOCAL`, the transaction, its level, its snapshot and its locks hold
@@ -116,7 +126,8 @@ export interface SqlSessionStorageReservedConnection extends SqlSessionStorageTr
  * or `transaction()`: it runs every statement on a connection that
  * `reserve()` gives it (see {@link SqlSessionStorageReservedConnection}), so
  * a PostgreSQL client must provide `reserve()`. On MySQL the store calls it
- * only for a chunked read's snapshot (see `reserve`); SQLite never calls it.
+ * for a chunked read's snapshot and for the kept table's open at start-up
+ * (see `reserve`); SQLite never calls it.
  */
 export interface SqlSessionStorageClient extends SqlSessionStorageTransaction {
 	transaction(callback: (transaction: SqlSessionStorageTransaction) => Promise<void>): Promise<void>;
@@ -127,7 +138,8 @@ export interface SqlSessionStorageClient extends SqlSessionStorageTransaction {
 	 * read from inside the title slot runs its snapshot transaction on one, at
 	 * REPEATABLE READ whatever the server's default level is; without
 	 * `reserve()` that transaction runs in `transaction()`, at the server's
-	 * default level. SQLite never calls it.
+	 * default level. The kept table's open at start-up runs on one too, and
+	 * without `reserve()` on the client. SQLite never calls it.
 	 */
 	reserve?(): Promise<SqlSessionStorageReservedConnection>;
 	/**
@@ -403,15 +415,34 @@ interface DialectQueries {
 	deleteRow: Statement;
 	/** Whether `path` has any parts, read without locking. */
 	hasParts: Statement;
+	/**
+	 * Delete every part of `@path`. On MySQL and MariaDB with the parts'
+	 * primary key forced, as in {@link deleteRowsOf}: MySQL 8.4 planned this
+	 * statement as a scan of every part once purge had a backlog of the path's
+	 * deleted parts (a full write replaces them all), and MariaDB 11.8 did so
+	 * when the path held most of the parts; either scan locked every part of
+	 * every session until COMMIT.
+	 */
 	deleteParts: Statement;
 	/**
 	 * Delete the session rows of `count` paths, bound as `@p0` to
 	 * `@p<count - 1>`, and exactly those rows' parts, each by its key: the
 	 * rows under a directory that its delete locked (on SQLite read, inside
-	 * `BEGIN IMMEDIATE`, where no other writer runs). PostgreSQL and MySQL
-	 * delete them in one statement, SQLite in two. A row another client
-	 * commits under the directory after the delete's lock is none of these:
-	 * it keeps its row, its parts, its id row and its references.
+	 * `BEGIN IMMEDIATE`, where no other writer runs). PostgreSQL deletes them
+	 * in one statement, MySQL and SQLite in two, the parts first. On MySQL and
+	 * MariaDB each is a DELETE of one table with the table's primary key
+	 * forced: MySQL 8.4 forces it on a DELETE of one table by the optimizer
+	 * hint `INDEX(<table> PRIMARY)`, MariaDB 11.8, which reads no optimizer
+	 * hint, by FORCE INDEX in the multi-table form, which the statement takes
+	 * there by MariaDB's executable comments (see `forcedDelete` in
+	 * {@link buildQueries}). Each row this delete removes lowers InnoDB's
+	 * estimate of the table's rows at once, so after most rows of the table
+	 * MySQL 8.4 planned a statement of the last 100 keys, which joined the
+	 * parts, as a scan of the whole session table, and MariaDB 11.8 planned a
+	 * DELETE of 100 rows of a table of 400 so; either scan locked every row of
+	 * every session until COMMIT. A row another client commits under the
+	 * directory after the delete's lock is none of these: it keeps its row,
+	 * its parts, its id row and its references.
 	 */
 	deleteRowsOf(count: number): Statement[];
 	/**
@@ -443,9 +474,23 @@ interface DialectQueries {
 	 * so the range starts at `@stem`. For the same reason MySQL and MariaDB
 	 * compare the prefix as bytes: MariaDB 11.8 finds no such path by
 	 * `substr(path, 1, n) = @dir`, as a key range from `@dir` in PAD SPACE
-	 * order would not. A part whose row another client commits before this
-	 * statement keeps its row, so it stays; one it commits after is not in
-	 * the statement's view.
+	 * order would not. On PostgreSQL and SQLite a part whose row another
+	 * client commits before this statement keeps its row, so it stays; one it
+	 * commits after is not in the statement's view. MySQL and MariaDB read the
+	 * session row of each part the range finds with the same meaning, by a
+	 * scalar subquery, `(SELECT COUNT(*) …) = 0`, with the parts' primary key
+	 * forced as in {@link deleteRowsOf}. The check stays although the delete
+	 * has removed every session row it locked under `@dir`: at READ COMMITTED
+	 * the lock takes no gap, so another client can commit a new row under
+	 * `@dir`, and its parts, before this statement. MySQL 8.4 planned every
+	 * form of the check that it turns into a join (a LEFT JOIN, a NOT EXISTS,
+	 * with or without NO_SEMIJOIN) as a scan of every part once purge had a
+	 * backlog of deleted parts in the range (InnoDB's estimate of the range
+	 * counts them, the table's statistics do not), and MariaDB 11.8 planned
+	 * the range so when it held most of the parts; either scan locked every
+	 * part of every session until COMMIT. A scalar subquery is never made a
+	 * join, so on MySQL the statement stays a DELETE of one table, whose key
+	 * the hint forces.
 	 */
 	deleteStagedUnder: Statement;
 	/**
@@ -457,7 +502,10 @@ interface DialectQueries {
 	 * finds two paths equal, can never reach another path's parts. A staging
 	 * name has a digit after `@low`, and a "-" after the epoch `@high` ends
 	 * with, both above the space, so MySQL's PAD SPACE orders these names as
-	 * code-point order does.
+	 * code-point order does. On MySQL and MariaDB the primary key is forced
+	 * as in {@link deleteRowsOf}, for the same reasons: MySQL 8.4 planned this
+	 * statement as a scan of every part after a large delete of a path's
+	 * staging parts, and MariaDB 11.8 when they were most of the parts.
 	 */
 	deleteStaging: Statement;
 	/** Whether {@link deleteStaging} would find any part, read without locking. */
@@ -467,6 +515,15 @@ interface DialectQueries {
 	/** Insert a part; on SQLite with a rowid from `@now` (see {@link partRowids}). */
 	insertPart: Statement;
 	renameRow: Statement;
+	/**
+	 * Move every part of `@src` to `@dst`: a rename's, and a staged write's
+	 * swap of its staging parts. On MySQL and MariaDB with the parts' primary
+	 * key forced by FORCE INDEX, which an UPDATE of one table names on both:
+	 * MySQL 8.4 planned this statement as a scan of the whole key when `@src`
+	 * held most of the parts, or after a large delete of them that purge had
+	 * not yet removed, and the scan locked every part of every session until
+	 * COMMIT.
+	 */
 	renameParts: Statement;
 	exists: Statement;
 	/**
@@ -663,17 +720,18 @@ interface DialectQueries {
 	 * places a dialect can carry one.
 	 * - `inTransaction`: `SET LOCAL`s a probe's own transaction runs first
 	 *   (PostgreSQL), which end with it and reach no other caller.
-	 * - `onOwn`: session `SET`s for the connection a MySQL open reserves for
-	 *   itself and closes afterwards. There the kept table's statements take a
-	 *   METADATA lock, whose wait is `lock_wait_timeout` (a day on MariaDB and
-	 *   a year on MySQL by default, whatever a deployment configures) and not
-	 *   `innodb_lock_wait_timeout`, so both are set; on a pooled
-	 *   connection these would reach the next caller, which is why that open
-	 *   reserves one. See {@link SqlSessionStorageBackend.#openKeptTable}.
+	 * - `onOwn`: session variables, and the whole seconds they are set to, on
+	 *   the connection a MySQL open reserves for itself. There the kept table's
+	 *   statements take a METADATA lock, whose wait is `lock_wait_timeout` (a
+	 *   day on MariaDB and a year on MySQL by default, whatever a deployment
+	 *   configures) and not `innodb_lock_wait_timeout`, so both are set; on a
+	 *   pooled connection these would reach the next caller, which is why that
+	 *   open reserves one, reads them first, and sets them back before it gives
+	 *   the connection back. See {@link SqlSessionStorageBackend.#openKeptTable}.
 	 *
 	 * SQLite has neither.
 	 */
-	keptProbeWaits: { inTransaction: readonly string[]; onOwn: readonly string[] };
+	keptProbeWaits: { inTransaction: readonly string[]; onOwn: readonly SessionWait[] };
 	/**
 	 * PostgreSQL and MySQL: lock exclusive, in path order, the session rows of
 	 * `count` paths, with `under` every row under `@dir` too, by the
@@ -684,7 +742,22 @@ interface DialectQueries {
 	 * `@dir_end`, with the prefix compared as bytes too. A compare as bytes is
 	 * no key range, and an `OR` with no key range on one side scans the whole
 	 * session table, on MySQL and MariaDB locking every row and gap until
-	 * COMMIT. The rows it returns are the only ones the delete takes.
+	 * COMMIT. With both sides key ranges the optimizer can still choose that
+	 * scan by cost: InnoDB's estimate of the range counts the deleted rows its
+	 * purge has not removed yet, which the table's statistics leave out, so
+	 * after a large delete under the directory a scan of the whole primary key
+	 * looks cheaper. So on MySQL and MariaDB the statement with `under` names
+	 * `FORCE INDEX (PRIMARY)`, which takes a scan of the table out of the
+	 * optimizer's choices, and reads `mtime_ms` beside the key, which takes
+	 * out a scan of the whole key: FORCE INDEX still allows that scan when the
+	 * key alone answers the read, and with `path` alone read MySQL 8.4
+	 * planned the lock so for a session table of a single row, every time.
+	 * The key's range is then the only plan left. A long `IN` list beside the
+	 * range did the same: with 3,800 listed keys, all under the directory,
+	 * MySQL 8.4 planned the statement that read `path` alone as a scan of the
+	 * whole key, hinted or not. So with `under` the caller names no path the
+	 * directory's range takes already, and with `count` 0 the statement has
+	 * no `IN` at all. The rows it returns are the only ones the delete takes.
 	 */
 	lockSessionRowsForWrite: ((count: number, under: boolean) => Statement) | undefined;
 	/** MySQL: the paths of `count` paths that have a session row, read without a lock. */
@@ -1770,6 +1843,49 @@ const KEPT_PAUSE_DELETES = 64;
  */
 const KEPT_OPEN_BOUND_MS = 10_000;
 
+/** A session variable a statement's wait is bounded by, and the whole seconds a start-up sets it to. */
+interface SessionWait {
+	variable: string;
+	seconds: number;
+}
+
+/**
+ * The `SET`s that put `connection`'s own `waits` back as they are now (see
+ * `#openKeptTable`); undefined when the read fails or a value is not whole
+ * seconds, so the caller closes the connection rather than give it back with
+ * a wait it changed.
+ */
+async function sessionWaitsNow(
+	connection: SqlSessionStorageTransaction,
+	waits: readonly SessionWait[],
+): Promise<string[] | undefined> {
+	if (waits.length === 0) return [];
+	const read = `SELECT ${waits.map(({ variable }) => `@@SESSION.${variable} AS ${variable}`).join(", ")}`;
+	try {
+		const [row] = (await connection.unsafe(read)) as Array<Record<string, unknown> | undefined>;
+		const sets: string[] = [];
+		for (const { variable } of waits) {
+			// A number, or a bigint or a string of digits, as the driver reads an integer; anything else fails the test.
+			const seconds = String(row?.[variable] ?? "");
+			if (!/^\d+$/.test(seconds)) return undefined;
+			sets.push(`SET SESSION ${variable} = ${seconds}`);
+		}
+		return sets;
+	} catch {
+		return undefined;
+	}
+}
+
+/** Send `statements` on `connection` in order: true when every one answered, false at the first that failed. */
+async function runEach(connection: SqlSessionStorageTransaction, statements: readonly string[]): Promise<boolean> {
+	try {
+		for (const statement of statements) await connection.unsafe(statement);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 /**
  * Key of the PostgreSQL advisory lock every start-up statement takes (see
  * `#setup`): the ASCII bytes of "omp_sess" read as one big-endian 64-bit
@@ -2606,7 +2722,8 @@ const PG_TABLE_COLUMNS = statement(
  * alone) is refused too, so the check fails closed. And a foreign key of
  * another table that references it: the store's updates and deletes fire that
  * key's referential action on the other table, and so the other table's
- * triggers.
+ * triggers. Beside those, an index entry in a collation the store does not
+ * support: neither PostgreSQL's own nor an ICU one.
  */
 const PG_TABLE_OBJECTS = statement(
 	"postgres",
@@ -2626,19 +2743,27 @@ const PG_TABLE_OBJECTS = statement(
 		"WHERE i.indrelid = pg_catalog.to_regclass(@table) AND (i.indexprs IS NOT NULL OR i.indpred IS NOT NULL) " +
 		// An ordinary btree index whose operator class is the planter's runs that class's functions on every row
 		// the store inserts, and has neither an expression nor a predicate. A planter cannot make an operator class
-		// or a collation in `pg_catalog`, so the namespace alone is the test: PostgreSQL's own non-default classes
+		// in `pg_catalog`, so the namespace alone is the test: PostgreSQL's own non-default classes
 		// (`text_pattern_ops`, the standard remedy for `LIKE 'prefix%'` on a non-C database, and `pg_trgm`'s once
-		// installed there) run PostgreSQL's code and stay accepted, as its own collations do.
+		// installed there) run PostgreSQL's code and stay accepted.
 		"UNION ALL SELECT 'index class', i.indexrelid::pg_catalog.regclass::text FROM pg_catalog.pg_index i " +
-		"WHERE i.indrelid = pg_catalog.to_regclass(@table) AND (" +
+		"WHERE i.indrelid = pg_catalog.to_regclass(@table) AND " +
 		"EXISTS (SELECT FROM pg_catalog.unnest(i.indclass::pg_catalog.oid[]) AS u(oid) " +
 		"JOIN pg_catalog.pg_opclass o ON o.oid = u.oid " +
 		"JOIN pg_catalog.pg_namespace n ON n.oid = o.opcnamespace " +
 		"WHERE n.nspname <> 'pg_catalog') " +
-		"OR EXISTS (SELECT FROM pg_catalog.unnest(i.indcollation::pg_catalog.oid[]) AS v(oid) " +
+		// The one list of the collations an index entry may have, those docs/session.md says the store supports:
+		// PostgreSQL's own, every collation in `pg_catalog` (the database default, `C`, `POSIX`, the libc locales
+		// and the ICU collations initdb made), and any ICU collation, deterministic or not, wherever
+		// `CREATE COLLATION` made it (a case-insensitive `path` column: its directory reads compare in
+		// `COLLATE "C"`, `startsWith` and `underDirectory`). Every other collation, a libc or builtin one made
+		// outside `pg_catalog`, is refused.
+		"UNION ALL SELECT DISTINCT 'index collation', " +
+		"i.indexrelid::pg_catalog.regclass::text || ' in collation ' || l.oid::pg_catalog.regcollation::text " +
+		"FROM pg_catalog.pg_index i CROSS JOIN LATERAL pg_catalog.unnest(i.indcollation::pg_catalog.oid[]) AS v(oid) " +
 		"JOIN pg_catalog.pg_collation l ON l.oid = v.oid " +
 		"JOIN pg_catalog.pg_namespace m ON m.oid = l.collnamespace " +
-		"WHERE m.nspname <> 'pg_catalog')) " +
+		"WHERE i.indrelid = pg_catalog.to_regclass(@table) AND m.nspname <> 'pg_catalog' AND l.collprovider <> 'i' " +
 		"UNION ALL SELECT 'inheritance', h.inhrelid::pg_catalog.regclass::text FROM pg_catalog.pg_inherits h " +
 		"WHERE h.inhparent = pg_catalog.to_regclass(@table) " +
 		"UNION ALL SELECT CASE WHEN c.relispartition THEN 'partition of' ELSE 'inherits from' END, " +
@@ -2848,6 +2973,16 @@ function buildQueries(
 	const nextRowid =
 		`CASE WHEN coalesce(max(rowid), 0) < ${SQLITE_MAX_ROWID} ` +
 		"THEN max(coalesce(max(rowid), 0) + 1, CAST(@now AS INTEGER) * 1024) END";
+	// The head of a DELETE of `relation` alone (named `relationName` in the statement) that MySQL and MariaDB read by
+	// its primary key alone, whatever the row estimates (see DialectQueries.deleteRowsOf). MySQL 8.4 forces the key of a
+	// DELETE of one table only by the optimizer hint `INDEX(<table> PRIMARY)`, and planned the multi-table form with
+	// FORCE INDEX as a scan; MariaDB 11.8 reads no optimizer hint and forces the key only in the multi-table form, which
+	// its executable comments `/*M! … */` make of the statement while MySQL skips them as comments. That form names
+	// `relation` itself, so a subquery names it as `relation` on both. Elsewhere a plain DELETE.
+	const forcedDelete = (relation: string, relationName: string): string =>
+		mysql
+			? `DELETE /*+ INDEX(${relationName} PRIMARY) */ /*M! ${relation} */ FROM ${relation} /*M! FORCE INDEX (PRIMARY) */`
+			: `DELETE FROM ${relation}`;
 	// The session rows of `count` locked paths and exactly their parts, by their keys (DialectQueries.deleteRowsOf).
 	const deleteRowsOf = (count: number): Statement[] => {
 		if (adapter === "postgres") {
@@ -2858,27 +2993,20 @@ function buildQueries(
 				),
 			];
 		}
-		if (adapter === "mysql") {
-			return [
-				sql(
-					`DELETE r, p FROM ${table} AS r LEFT JOIN ${parts} AS p ON p.path = r.path ` +
-						`WHERE r.path IN (${inList("p", count)})`,
-				),
-			];
-		}
 		return [
-			sql(`DELETE FROM ${parts} WHERE path IN (${inList("p", count)})`),
-			sql(`DELETE FROM ${table} WHERE path IN (${inList("p", count)})`),
+			sql(`${forcedDelete(parts, `${name}_parts`)} WHERE path IN (${inList("p", count)})`),
+			sql(`${forcedDelete(table, name)} WHERE path IN (${inList("p", count)})`),
 		];
 	};
-	// The parts under `@dir` that have no session row (DialectQueries.deleteStagedUnder).
+	// The parts under `@dir` that have no session row (DialectQueries.deleteStagedUnder). On MySQL and MariaDB the check
+	// is a scalar subquery, which MySQL never makes a join, so the statement stays a DELETE of one table there.
 	const deleteStagedUnder = {
 		postgres:
 			`DELETE FROM ${parts} AS p WHERE ${underDirectory("p.path")} ` +
 			`AND NOT EXISTS (SELECT 1 FROM ${table} AS r WHERE r.path = p.path)`,
 		mysql:
-			`DELETE p FROM ${parts} AS p LEFT JOIN ${table} AS r ON r.path = p.path ` +
-			`WHERE ${underDirectory("p.path")} AND r.path IS NULL`,
+			`${forcedDelete(parts, `${name}_parts`)} WHERE ${underDirectory("path")} ` +
+			`AND (SELECT COUNT(*) FROM ${table} AS r WHERE r.path = ${parts}.path) = 0`,
 		sqlite:
 			`DELETE FROM ${parts} WHERE ${underDirectory("path")} ` +
 			`AND NOT EXISTS (SELECT 1 FROM ${table} AS r WHERE r.path = ${parts}.path)`,
@@ -3114,12 +3242,14 @@ function buildQueries(
 		),
 		deleteRow: sql(`DELETE FROM ${table} WHERE path = @path`),
 		hasParts: sql(`SELECT 1 AS found FROM ${parts} WHERE path = @path LIMIT 1`),
-		deleteParts: sql(`DELETE FROM ${parts} WHERE path = @path`),
+		deleteParts: sql(`${forcedDelete(parts, `${name}_parts`)} WHERE path = @path`),
 		deleteRowsOf,
 		sessionRowsUnder:
 			adapter === "sqlite" ? sql(`SELECT path FROM ${table} WHERE ${underDirectory("path")}`) : undefined,
 		deleteStagedUnder: sql(deleteStagedUnder),
-		deleteStaging: sql(`DELETE FROM ${parts} WHERE path >= @low AND path < @high AND ${startsWith("path", "@low")}`),
+		deleteStaging: sql(
+			`${forcedDelete(parts, `${name}_parts`)} WHERE path >= @low AND path < @high AND ${startsWith("path", "@low")}`,
+		),
 		hasStaging: sql(
 			`SELECT 1 AS found FROM ${parts} WHERE path >= @low AND path < @high AND ${startsWith("path", "@low")} LIMIT 1`,
 		),
@@ -3135,7 +3265,7 @@ function buildQueries(
 		renameRow: sql(
 			`UPDATE ${table} SET path = @dst, mtime_ms = @mtime WHERE path = @src${mysql ? "" : " RETURNING path"}`,
 		),
-		renameParts: sql(`UPDATE ${parts} SET path = @dst WHERE path = @src`),
+		renameParts: sql(`UPDATE ${parts}${mysql ? " FORCE INDEX (PRIMARY)" : ""} SET path = @dst WHERE path = @src`),
 		exists: sql(`SELECT path FROM ${table} WHERE path = @path`),
 		updateTitle: sql(
 			`UPDATE ${table} SET title = @title, title_source = @title_source, title_updated_at = @title_updated_at, ` +
@@ -3377,11 +3507,11 @@ function buildQueries(
 					],
 		// How the kept table's own statements bound a lock they meet. PostgreSQL's go inside the probe's own
 		// transaction as `SET LOCAL`, which ends with it and touches no other caller. MySQL's and MariaDB's are the
-		// connection's, so they go on the connection the kept open reserves for itself and closes afterwards (see
-		// #openKeptTable): there the kept table's statements take a METADATA lock, bounded by `lock_wait_timeout`
-		// (a day on MariaDB and a year on MySQL by default), not by `innodb_lock_wait_timeout`, so both are set.
-		// Measured with the table locked: the probe shows as `Waiting for table metadata lock` and this 2 s ends
-		// it. SQLite has no such knob.
+		// connection's, so they go on the connection the kept open reserves for itself, which sets them back before
+		// it gives the connection back (see #openKeptTable): there the kept table's statements take a METADATA
+		// lock, bounded by `lock_wait_timeout` (a day on MariaDB and a year on MySQL by default), not by
+		// `innodb_lock_wait_timeout`, so both are set. Measured with the table locked: the probe shows as `Waiting
+		// for table metadata lock` and this 2 s ends it. SQLite has no such knob.
 		keptProbeWaits: {
 			postgres: {
 				inTransaction: ["SET LOCAL lock_timeout = '2s'", "SET LOCAL statement_timeout = '5s'"],
@@ -3389,7 +3519,10 @@ function buildQueries(
 			},
 			mysql: {
 				inTransaction: [],
-				onOwn: ["SET SESSION innodb_lock_wait_timeout = 2", "SET SESSION lock_wait_timeout = 2"],
+				onOwn: [
+					{ variable: "innodb_lock_wait_timeout", seconds: 2 },
+					{ variable: "lock_wait_timeout", seconds: 2 },
+				],
 			},
 			sqlite: { inTransaction: [], onOwn: [] },
 		}[adapter],
@@ -3398,11 +3531,20 @@ function buildQueries(
 				? undefined
 				: (count, under) =>
 						sql(
-							`SELECT path FROM ${table} WHERE path IN (${inList("p", count)})` +
-								// The rows under `@dir`, the only ones the directory delete takes: those whose prefix is
-								// exactly `@dir`, by the directory's range (on PostgreSQL of `path COLLATE "C"`), so the lock
-								// reads and locks only those rows (on MySQL and MariaDB, and the gaps around them).
-								(under ? ` OR (${underDirectory("path")})` : "") +
+							// MySQL and MariaDB: the directory's range by the primary key whatever the row estimates, as a
+							// scan of the whole key would lock every row of the table: FORCE INDEX takes out a scan of the
+							// table and `mtime_ms`, which only the row holds, a scan of the key alone (see
+							// DialectQueries.lockSessionRowsForWrite).
+							`SELECT path${under && mysql ? `, mtime_ms FROM ${table} FORCE INDEX (PRIMARY)` : ` FROM ${table}`}` +
+								" WHERE " +
+								[
+									// The paths named beside the directory, if any (never `IN ()`, which no dialect accepts).
+									...(count > 0 ? [`path IN (${inList("p", count)})`] : []),
+									// The rows under `@dir`, the only ones the directory delete takes: those whose prefix is
+									// exactly `@dir`, by the directory's range (on PostgreSQL of `path COLLATE "C"`), so the
+									// lock reads and locks only those rows (on MySQL and MariaDB, and the gaps around them).
+									...(under ? [`(${underDirectory("path")})`] : []),
+								].join(" OR ") +
 								" ORDER BY path FOR UPDATE",
 						),
 		sessionRowsOf: mysql
@@ -4655,6 +4797,7 @@ interface LeaseFence {
 }
 
 class SqlSessionStorageBackend implements SessionStorageBackend {
+	readonly comparesSessionBody = true;
 	readonly #client: SqlSessionStorageClient;
 	readonly #adapter: SqlSessionStorageAdapter;
 	readonly #table: string;
@@ -6414,11 +6557,16 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		// and 86,400 s on MariaDB (a day), and a deployment may configure anything. On a pooled connection a
 		// blocked statement of this optional step held the pool for that whole wait, and every required check
 		// queued behind it, so at a one-connection pool a start-up took the configured wait where the step's own
-		// bound says 10 s. Reserved, the step's bound means what it says at any pool size: the store closes that
-		// connection, which ends the statement on the server and frees the slot, and the settings go with it
-		// rather than onto the next caller. Measured at a one-connection pool with the table locked: a signed
-		// start-up takes 2.013 s on MySQL 8.4.13 and 2.009 s on MariaDB 11.8.10, against 15.011 s and 15.008 s
-		// for the pooled shape under a 15 s configured wait.
+		// bound says 10 s. Reserved, the step's bound means what it says at any pool size: a step that does not
+		// answer within it closes that connection, which ends the statement on the server and frees the slot, and
+		// the tightened settings go with it. A step that answers gives the connection back with both settings as
+		// they were before this open set them, so the pool's next caller gets it as the client left it, its
+		// isolation level and every other session setting with it: closed there too, a client's one connection
+		// came back new, at the server's defaults. One whose settings cannot be read, or set back within the
+		// bound, is closed.
+		// Measured at a one-connection pool with the table locked: a signed start-up takes 2.013 s on MySQL
+		// 8.4.13 and 2.009 s on MariaDB 11.8.10, against 15.011 s and 15.008 s for the pooled shape under a 15 s
+		// configured wait.
 		//
 		// PostgreSQL does not reserve: its statements go through the store's own read and transaction helpers, so
 		// each keeps the `pg_catalog` search_path lock every statement of this store runs under, and its bounds
@@ -6428,19 +6576,43 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			this.#adapter === "mysql"
 				? await (this.#client.reserve?.() ?? Promise.resolve(undefined)).catch(() => undefined)
 				: undefined;
+		const waits = this.#q.keptProbeWaits.onOwn;
+		// The `SET`s that put the reserved connection's waits back, read before this open changes them; undefined
+		// leaves the connection to be closed.
+		let restore: string[] | undefined;
+		let answered = false;
 		let dropped = false;
+		const bound = Promise.withResolvers<"unanswered">();
+		const timer = setTimeout(() => bound.resolve("unanswered"), KEPT_OPEN_BOUND_MS);
 		const drop = async (): Promise<void> => {
 			if (!reserved || dropped) return;
 			dropped = true;
-			// Closed, never released: its wait settings are tightened, and the next caller of a pooled connection
-			// must not inherit them.
+			// Set back within the same bound as the step, so a reply that never comes closes the connection too.
+			const setBack = answered && restore ? runEach(reserved, restore) : Promise.resolve(false);
+			if ((await Promise.race([setBack, bound.promise])) === true) {
+				await Promise.resolve()
+					.then(() => reserved.release())
+					.catch(() => undefined);
+				return;
+			}
+			// Closed otherwise: the next caller of a pooled connection must not inherit the tightened waits, and a
+			// statement still waiting there ends with it.
 			await Promise.resolve(reserved.close()).catch(() => undefined);
 		};
-		const bound = Promise.withResolvers<"unanswered">();
-		const timer = setTimeout(() => bound.resolve("unanswered"), KEPT_OPEN_BOUND_MS);
+		// The read of the waits and their `SET`s run within the bound too. A `SET` that fails records nothing, as a
+		// failure of the step does, rather than refusing the start-up. Waits that cannot be read change nothing
+		// else: the step runs as before, and the connection is closed at the end instead of given back.
+		const open = async (): Promise<boolean> => {
+			if (reserved) {
+				restore = await sessionWaitsNow(reserved, waits);
+				for (const { variable, seconds } of waits) {
+					await reserved.unsafe(`SET SESSION ${variable} = ${seconds}`);
+				}
+			}
+			return this.#keptTableUsable(name, reserved, without);
+		};
 		try {
-			if (reserved) for (const set of this.#q.keptProbeWaits.onOwn) await reserved.unsafe(set);
-			const opening = this.#keptTableUsable(name, reserved, without).catch(err => {
+			const opening = open().catch(err => {
 				without(toError(err).message);
 				return false;
 			});
@@ -6453,10 +6625,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				without(`it did not answer within ${KEPT_OPEN_BOUND_MS} ms`);
 				return;
 			}
+			answered = true;
 			this.#kept = answer;
 		} finally {
-			clearTimeout(timer);
 			await drop();
+			clearTimeout(timer);
 		}
 	}
 
@@ -7302,7 +7475,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					"relation kind": `relation kind ${object.name}, not an ordinary table`,
 					constraint: `constraint ${object.name}, not a primary key, unique or not-null constraint`,
 					index: `index ${object.name} on an expression or with a predicate`,
-					"index class": `index ${object.name} on an operator class or collation the store does not declare`,
+					"index class": `index ${object.name} on an operator class outside pg_catalog`,
+					"index collation": `index ${object.name}, which the store does not support (it takes PostgreSQL's own collations and ICU ones)`,
 					inheritance: `table ${object.name} inheriting from it`,
 					"referenced by": `a foreign key of table ${object.name} referencing it`,
 				}[object.kind] ?? `${object.kind} ${object.name}`,
@@ -7674,6 +7848,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 
 	async readFull(path: string): Promise<SessionStorageFullRead | null> {
 		const rows = (await this.#exclusive(() => this.#readOne("readFull", this.#q.readFull, { path }))) as ContentRow[];
+		return this.#fullReadFromRows(path, rows);
+	}
+
+	#fullReadFromRows(path: string, rows: ContentRow[]): SessionStorageFullRead | null {
 		let session: ContentRow | undefined;
 		const parts: Array<{ offset: number; content: string }> = [];
 		for (const row of rows) {
@@ -8303,6 +8481,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		title?: SessionTitleUpdate,
 		expectedSize?: number | null,
 		spend?: SessionSpend,
+		expectedBody?: SessionBodyFingerprint,
+		expectedAncestors?: readonly SessionAncestorCondition[],
+		sessionId?: string,
 	): Promise<void> {
 		const bytes = Buffer.from(content, "utf8");
 		// The blobs this content names land first (see SqlBlobTier). A blob queued before them whose write's
@@ -8315,7 +8496,17 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		await this.#withBlobRefs(named, allowGone =>
 			this.#fencedTransaction("writeFull", fences, async transaction => {
 				this.#wrote(path);
-				await this.#replaceRow(transaction, path, mtimeMs, title, bytes.byteLength, expectedSize);
+				await this.#replaceRow(
+					transaction,
+					path,
+					mtimeMs,
+					title,
+					bytes.byteLength,
+					expectedSize,
+					expectedBody,
+					expectedAncestors,
+					sessionId,
+				);
 				// A created session also drops parts orphaned under its path.
 				await this.#replaceParts(transaction, path, bytes);
 				await this.#setIdRow(transaction, path, sid);
@@ -8347,6 +8538,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		title?: SessionTitleUpdate,
 		expectedSize?: number | null,
 		spend?: SessionSpend,
+		sessionId?: string,
 	): Promise<void> {
 		const now = Date.now();
 		const prefix = this.#stagingPrefix(path);
@@ -8398,7 +8590,17 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					// The session's size as this write finds it under the row lock: the
 					// size check's, or, for a write without one, read here.
 					const sessionSize = expectedSize === undefined ? await this.#lockSize(transaction, path) : expectedSize;
-					await this.#replaceRow(transaction, path, mtimeMs, title, byteLength, expectedSize);
+					await this.#replaceRow(
+						transaction,
+						path,
+						mtimeMs,
+						title,
+						byteLength,
+						expectedSize,
+						undefined,
+						undefined,
+						sessionId,
+					);
 					await this.#deleteStaging(transaction, prefix, stagingAt(now - STALE_STAGING_MS));
 					const stagedParts = (await run(transaction, this.#q.stagedBytes, { path: staging })) as StagedPartRow[];
 					const found = stagedParts.reduce((total, part) => total + rowNumber(part.len), 0);
@@ -8428,7 +8630,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	/**
 	 * Lock `path`'s row for a full write and give it the new metadata: insert
 	 * it when `expectedSize` is null (a conflict when it exists), otherwise
-	 * check its `byte_len` against `expectedSize` when given, then upsert it.
+	 * check its `byte_len` against `expectedSize` when given, and that the
+	 * bytes it holds name no other session than `sessionId`, the session the
+	 * caller writes ({@link #checkSameSession}; a caller that replaces a path
+	 * with another session's content passes none), then upsert it.
 	 */
 	async #replaceRow(
 		transaction: SqlSessionStorageTransaction,
@@ -8437,6 +8642,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		title: SessionTitleUpdate | undefined,
 		byteLength: number,
 		expectedSize: number | null | undefined,
+		expectedBody?: SessionBodyFingerprint,
+		expectedAncestors?: readonly SessionAncestorCondition[],
+		sessionId?: string,
 	): Promise<void> {
 		const row = {
 			path,
@@ -8446,20 +8654,91 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			title_updated_at: title?.updatedAt ?? null,
 			len: byteLength,
 		};
-		if (expectedSize === null) {
-			const result = await run(transaction, this.#q.insertRowIfMissing, row);
-			const inserted = this.#adapter === "mysql" ? result.affectedRows === 1 : result.length === 1;
-			if (!inserted) throw new SessionWriteConflictError(path, null, await this.#lockSize(transaction, path));
-			return;
+		const destination = { path, size: expectedSize, fingerprint: expectedBody };
+		const checks = expectedAncestors?.length
+			? [...expectedAncestors, destination].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
+			: [destination];
+		// Lock in path order before the first consistent body read fixes MySQL's repeatable-read snapshot.
+		for (const check of checks) {
+			if (check.size === null) {
+				const result = await run(transaction, this.#q.insertRowIfMissing, row);
+				const inserted = this.#adapter === "mysql" ? result.affectedRows === 1 : result.length === 1;
+				if (!inserted) throw new SessionWriteConflictError(path, null, await this.#lockSize(transaction, path));
+			} else if (check.size !== undefined || expectedAncestors?.length) {
+				const actual = await this.#lockSize(transaction, check.path);
+				if (check.size !== undefined && actual !== check.size) {
+					throw new SessionWriteConflictError(check.path, check.size, actual);
+				}
+			}
 		}
-		// The size check reads `byte_len` under the row lock rather than
-		// trusting a conditional UPDATE's row count, which MySQL reports
-		// as 0 for a matched row whose values did not change.
-		if (expectedSize !== undefined) {
-			const actualSize = await this.#lockSize(transaction, path);
-			if (actualSize !== expectedSize) throw new SessionWriteConflictError(path, expectedSize, actualSize);
+		for (const check of checks) {
+			if (check.fingerprint && typeof check.size === "number") {
+				await this.#assertLockedBody(transaction, check.path, check.size, check.fingerprint);
+			}
 		}
-		await run(transaction, this.#q.upsertRow, row);
+		// The caller's own session, checked after the locks and with the body reads: another writer may have put
+		// another session's journal at the path, of the length this write expects.
+		if (typeof expectedSize === "number") await this.#checkSameSession(transaction, path, sessionId, expectedSize);
+		if (expectedSize !== null) await run(transaction, this.#q.upsertRow, row);
+	}
+
+	async #assertLockedBody(
+		transaction: SqlSessionStorageTransaction,
+		path: string,
+		expectedSize: number,
+		expectedBody: SessionBodyFingerprint,
+	): Promise<void> {
+		const rows = (await run(transaction, this.#q.readFull, { path })) as ContentRow[];
+		const current = this.#fullReadFromRows(path, rows);
+		if (
+			!current ||
+			sessionBodyDigest(current.text) !== expectedBody.digest ||
+			current.title?.title !== expectedBody.title?.title ||
+			current.title?.source !== expectedBody.title?.source ||
+			current.title?.updatedAt !== expectedBody.title?.updatedAt
+		) {
+			throw new SessionWriteConflictError(path, expectedSize, expectedSize);
+		}
+	}
+
+	/**
+	 * Refuse ({@link SessionWriteConflictError}) a write of session
+	 * `sessionId` checked at `size` when the bytes `path` holds start with a
+	 * header naming another session ({@link storedHeaderNamesAnotherSession}):
+	 * another writer put another session's journal at the path, of that
+	 * length. The caller holds the session row's lock, which every writer of
+	 * the bytes takes first, so this statement, after it in the same
+	 * transaction, reads the committed head: PostgreSQL takes a snapshot per
+	 * statement; on MySQL it is a plain consistent read, not a locking one, so
+	 * at REPEATABLE READ it fixes the transaction's snapshot for every
+	 * consistent read after it, the update's own read-back among them. That
+	 * snapshot is taken under the row lock, so it holds the committed head
+	 * and the committed row alike. The header is read from the
+	 * bytes, not the id row, which is a hint and which no-ids mode lacks; a
+	 * header that cannot be read refuses nothing.
+	 */
+	async #checkSameSession(
+		transaction: SqlSessionStorageTransaction,
+		path: string,
+		sessionId: string | undefined,
+		size: number,
+	): Promise<void> {
+		if (sessionId === undefined) return;
+		const rows = (await run(transaction, this.#q.readSlices, {
+			path,
+			prefix: SESSION_HEADER_PREFIX_BYTES,
+			suffix: 0,
+		})) as SliceRow[];
+		const head = utf8DecoderKeepingBom.decode(
+			joinSliceBytes(
+				rows.find(row => rowNumber(row.kind) === 0)?.head ?? null,
+				rows
+					.filter(row => rowNumber(row.kind) === 1)
+					.map(row => ({ offset: rowNumber(row.start_offset), bytes: row.head })),
+			),
+		);
+		const found = storedHeaderNamesAnotherSession(head, sessionId);
+		if (found !== undefined) throw new SessionWriteConflictError(path, size, size, found);
 	}
 
 	async #lockSize(transaction: SqlSessionStorageTransaction, path: string): Promise<number | null> {
@@ -8499,19 +8778,32 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	/**
 	 * Rejects with `ENOENT`, writing nothing, when the table holds no row at
 	 * `path` as the update runs; on MySQL also when the update changes no row
-	 * and the row read after it does not hold every value the update set. A
-	 * spend summary valid for the row before the update is valid after it,
-	 * judged by the row's size and time from before the update as the update
-	 * proved them. On PostgreSQL the update answers them itself
-	 * ({@link SpendQueries.updateTitleReturning}). On SQLite they are read as
-	 * the transaction's first statement, and on MySQL before the transaction
-	 * (so that no consistent read fixes its REPEATABLE READ snapshot before the
-	 * update, see the read after it); the update then runs only while the row
-	 * still holds them ({@link SpendQueries.updateTitleIf}), and unconditionally
-	 * when it does not, carrying no summary. A summary bound to them takes the
-	 * new time ({@link #carrySpend}).
+	 * and the row read after it does not hold every value the update set. With
+	 * `expectedSize`, a store that claims sessions first checks the row's size
+	 * under its lock, as an append does ({@link #checkAppendSize}), and that
+	 * the bytes name no other session than `sessionId`
+	 * ({@link #checkSameSession}), and rejects with
+	 * {@link SessionWriteConflictError}, writing nothing, when another writer
+	 * changed the session since the title was decided, or put another session
+	 * at the path. A spend summary valid for the row before the update is
+	 * valid after it, judged by the row's size and time from before the update
+	 * as the update proved them. On PostgreSQL the update answers them itself
+	 * ({@link SpendQueries.updateTitleReturning}). On SQLite they are read in
+	 * the transaction, before the update, and on MySQL before the transaction
+	 * (so that no consistent read of this method's own fixes its REPEATABLE
+	 * READ snapshot before the update, see the read after it); the update then
+	 * runs only while the row still holds them
+	 * ({@link SpendQueries.updateTitleIf}), and unconditionally when it does
+	 * not, carrying no summary. A summary bound to them takes the new time
+	 * ({@link #carrySpend}).
 	 */
-	async updateSessionTitle(path: string, title: SessionTitleUpdate, mtimeMs: number): Promise<void> {
+	async updateSessionTitle(
+		path: string,
+		title: SessionTitleUpdate,
+		mtimeMs: number,
+		expectedSize?: number,
+		sessionId?: string,
+	): Promise<void> {
 		const fences = this.#fencesOf([path]);
 		await this.#awaitClaims(fences);
 		const values = {
@@ -8526,6 +8818,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const before =
 			this.#spend && this.#adapter === "mysql" ? await this.#read("updateSessionTitle", stateIn) : undefined;
 		await this.#fencedTransaction("updateSessionTitle", fences, async transaction => {
+			await this.#checkAppendSize(transaction, path, expectedSize, sessionId);
 			const updated = (result: SqlSessionStorageResult): boolean =>
 				this.#adapter === "mysql" ? result.affectedRows === 1 : result.length === 1;
 			const returning = this.#spend ? this.#q.spend.updateTitleReturning : undefined;
@@ -8552,9 +8845,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				// MySQL reports `affectedRows: 0` both for no row and for a matched row the update left as it was (the
 				// same title, source, time and `mtime_ms`), so only a read tells them apart. A row the read finds may be
 				// one another client created after the update matched none (no gap lock holds that insert back at READ
-				// COMMITTED): only a row that holds every value the update set counts as stored. The fences read with
-				// locks, so at REPEATABLE READ this read is the transaction's first consistent read, taken after the
-				// update: it sees the row the update matched as committed, and the check holds at either level.
+				// COMMITTED): only a row that holds every value the update set counts as stored. At REPEATABLE READ this
+				// is a consistent read of the transaction's snapshot, which is not always fixed here: a checked update's
+				// header read (`#checkSameSession`) is a plain read before the update, and fixes it first. Either way the
+				// snapshot is taken while this transaction holds the session row's lock (the size read and the update
+				// both lock it), which every writer of the row takes first, so no other writer changed the row between
+				// that snapshot and this read; it is the row the update matched, as committed, and the check holds at
+				// either level.
 				const [row] =
 					this.#adapter === "mysql" ? ((await run(transaction, this.#q.titleRow, { path })) as TitleRow[]) : [];
 				const stored =
@@ -9427,16 +9724,22 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * write (another writer that claims nothing, such as an older omp, changed
 	 * or replaced the file), so `SessionManager` can read the file back and
 	 * keep that writer's entries, or move off, instead of mixing this
-	 * session's lines into whatever the file now holds.
+	 * session's lines into whatever the file now holds; and to set a title it
+	 * decided from bytes another writer has changed since, or that name
+	 * another session than `sessionId` ({@link #checkSameSession}; appends
+	 * pass none). The size is read under the row's lock, held to the end of
+	 * the transaction.
 	 */
 	async #checkAppendSize(
 		transaction: SqlSessionStorageTransaction,
 		path: string,
 		expectedSize: number | undefined,
+		sessionId?: string,
 	): Promise<void> {
 		if (expectedSize === undefined || !this.#gate) return;
 		const actualSize = await this.#lockSize(transaction, path);
 		if ((actualSize ?? 0) !== expectedSize) throw new SessionWriteConflictError(path, expectedSize, actualSize);
+		await this.#checkSameSession(transaction, path, sessionId, expectedSize);
 	}
 
 	async truncate(path: string, mtimeMs: number): Promise<void> {
@@ -9814,12 +10117,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * it locked, and the caller changes only those. Otherwise (PostgreSQL, and
 	 * MySQL with `under`) it answers, as `locked`, every row it locked, and no
 	 * `present`: the caller changes every path. On MySQL and MariaDB the rows under the directory are read
-	 * by the directory's key range (see
+	 * by the directory's key range, with the primary key forced (see
 	 * {@link DialectQueries.lockSessionRowsForWrite}): the lock takes those
 	 * rows, the gaps between them and the gaps at either end of the range, up
 	 * to the nearest row outside it (MariaDB locks the first row past the
-	 * range too), and no other row or gap. PostgreSQL locks no gap.
-	 * Elsewhere nothing is answered; SQLite runs one writer at a time.
+	 * range too), and no other row or gap. PostgreSQL locks no gap. With
+	 * `under` the statement names only the paths outside the directory: the
+	 * range takes the rest. Elsewhere nothing is answered; SQLite runs one
+	 * writer at a time.
 	 */
 	async #lockSessionRowsForWrite(
 		transaction: SqlSessionStorageTransaction,
@@ -9831,8 +10136,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		if (!lock) return { present: undefined, locked: [] };
 		const ordered = [...new Set(paths)].sort();
 		if (!there || under) {
-			const rows = (await run(transaction, lock(ordered.length, under !== undefined), {
-				...listValues("p", ordered),
+			// With `under`, a path under its directory is not named: the directory's range reads and locks it already
+			// (`startsWith` is the test the delete splits its paths by), and on MySQL a long list of such keys beside
+			// the range made the forced read a scan of the whole key (see DialectQueries.lockSessionRowsForWrite).
+			const named = under ? ordered.filter(path => !path.startsWith(under.dir)) : ordered;
+			const rows = (await run(transaction, lock(named.length, under !== undefined), {
+				...listValues("p", named),
 				...under,
 			})) as PathRow[];
 			return { present: undefined, locked: rows };

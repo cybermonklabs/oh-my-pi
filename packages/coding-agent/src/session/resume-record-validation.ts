@@ -40,10 +40,16 @@ export function validatedResumeRecord(
 	) {
 		return undefined;
 	}
-	const { entryCount, cutEntryId, ids, carried } = record;
+	const { entryCount, cutEntryId, ids, carried, invalidSummaries } = record;
 	if (!isCount(entryCount)) return undefined;
 	if (typeof cutEntryId !== "string" || cutEntryId === "") return undefined;
 	if (ids !== undefined && !isIdSetOf(ids, entryCount)) return undefined;
+	if (
+		invalidSummaries !== undefined &&
+		(!Array.isArray(invalidSummaries) || !invalidSummaries.every(id => typeof id === "string"))
+	) {
+		return undefined;
+	}
 	if (!Array.isArray(carried)) return undefined;
 	for (const item of carried) {
 		if (!isRecord(item) || !isRecord(item.entry) || typeof item.onPath !== "boolean") return undefined;

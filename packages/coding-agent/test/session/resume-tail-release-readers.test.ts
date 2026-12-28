@@ -1389,10 +1389,79 @@ describe("release readers after a partial resume", () => {
 		expect(partial.stored).toBe(full.stored);
 		expect(partial.result).toBe(full.result);
 		expect(partial).toMatchObject({ fences: 0, loaded: true });
-		// Both failed turns were stamped continued and recovered in the full run (a stamp shows twice: in the entry the
-		// reopen patched and in the `entry_patch` record that names it).
-		expect((full.stored!.match(/"continued":true/g) ?? []).length).toBe(4);
+		// Both failed turns were stamped continued and recovered in the full run. The stamp shows five times: in the
+		// second turn's entry the reopen patched (the first turn's entry is older than the newest entries compared), twice
+		// in the `entry_patch` record that names both turns, and in both turns of the rebuilt context. The first turn's
+		// stamp patches an entry the public compaction covers, so that compaction is invalid from then on and the context
+		// sends the turn in place of its summary (round 4b design, 5.4a); before, the context held the summary and the
+		// second turn only.
+		expect((full.stored!.match(/"continued":true/g) ?? []).length).toBe(5);
 		expect((full.stored!.match(/"status":"recovered"/g) ?? []).length).toBeGreaterThanOrEqual(2);
+	}, 120_000);
+
+	// A `continued` stamp is an `entry_patch` record that targets the stamped turn. A public compaction appended while the
+	// retry waits, kept from a hidden message after the failed turn, covers that turn: the stamp makes the compaction
+	// invalid, its write records `compaction_invalidated` for it, and a reopen sends the stamped turn in place of the
+	// summary (round 4b design, 5.4a). The same after a partial resume as after a full one.
+	it("invalidates a public compaction whose covered turn a continued stamp patches, as after a full resume, retry on", async () => {
+		using dir = TempDir.createSync("@omp-resume-release-stamp-invalidates-");
+		const f = await generateCompactedSession(dir.path(), { afterCompaction: appendLastTurn });
+		const [partial, full] = await onBothPaths(
+			f,
+			async ({ session, manager, requests }) => {
+				let compactionId: string | null | undefined;
+				const unsubscribe = session.subscribe(event => {
+					if (event.type !== "auto_retry_start" || compactionId !== undefined) return;
+					appendPublicCompaction(
+						{ at: "auto_retry_start", keptFrom: "custom_message", rebuild: false },
+						session,
+						manager,
+					);
+					compactionId = manager.getLeafId();
+				});
+				try {
+					await session.prompt("the next request");
+					await session.waitForIdle();
+				} finally {
+					unsubscribe();
+				}
+				if (!compactionId) throw new Error("Expected a public compaction while the retry waits");
+				const read = manager.getEntry(compactionId);
+				return {
+					requests: withMintedIdsNamed(requests),
+					invalid: manager.getInvalidCompactionIds().has(compactionId),
+					read: read?.type === "custom" ? `custom:${read.customType}` : read?.type,
+				};
+			},
+			{
+				options: retryOn(),
+				reply: turn => (turn === 1 ? RECOVERED_REPLIES["a rate limit after visible text"]!() : answer(turn)),
+				reopen: true,
+			},
+		);
+		expect(partial.stored).toBe(full.stored);
+		expect(partial.result).toEqual(full.result);
+		expect(partial).toMatchObject({ fences: 0, loaded: true });
+		// The live session reads the compaction as invalid, and the stored session holds the record that says so.
+		expect(full.result).toMatchObject({ invalid: true, read: "custom:invalidated_compaction" });
+		const reopened = JSON.parse(full.stored!) as {
+			stored: { newest: { type: string; customType?: string; data?: { compactionIds?: unknown[] } }[] };
+			context: { role: string; stopReason?: string; continued?: boolean }[];
+		};
+		expect(
+			reopened.stored.newest.flatMap(entry =>
+				entry.type === "custom" && entry.customType === "compaction_invalidated"
+					? (entry.data?.compactionIds ?? [])
+					: [],
+			),
+		).toHaveLength(1);
+		// The rebuilt context sends the stamped turn, not the summary.
+		expect(reopened.context.some(message => message.role === "compactionSummary")).toBe(false);
+		expect(
+			reopened.context.some(
+				message => message.role === "assistant" && message.stopReason === "error" && message.continued === true,
+			),
+		).toBe(true);
 	}, 120_000);
 
 	// A resume record as the build before `core.last-message` wrote it, without that reducer's state and under the

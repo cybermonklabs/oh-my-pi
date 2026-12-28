@@ -39,6 +39,8 @@ import type {
 	AgentRefExpectation,
 	AgentRegistryApi,
 	AgentStatus,
+	ParkedRosterMetadata,
+	ParkedRosterTarget,
 	RegisterInput,
 	RegistryEvent,
 	RegistryListener,
@@ -180,6 +182,10 @@ export class RemoteAgentRegistry implements AgentRegistryApi {
 
 	setHistory(id: string, history: AgentHistorySummary, expectedSessionFile?: string): boolean {
 		return this.#remote.callSync("setHistory", id, history, expectedSessionFile);
+	}
+
+	setParkedRosterMetadata(expected: ParkedRosterTarget, metadata: ParkedRosterMetadata): AgentRef | undefined {
+		return this.#remote.callSync("setParkedRosterMetadata", expected, metadata);
 	}
 
 	setStatus(id: string, status: AgentStatus, expected?: AgentRefExpectation): boolean {

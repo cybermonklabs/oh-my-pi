@@ -228,6 +228,7 @@ describe("session maintenance compares models by serving route, API included", (
 			shake: async () => ({ modified: false, tokensRemoved: 0 }),
 			dropImages: async () => ({ removed: 0 }),
 			applyPendingPrompt: async () => {},
+			takeInForeignWrites: async () => {},
 			generateHandoffDocument: async () => undefined,
 			removeAssistantMessageFromActiveContext: () => {},
 			retainTerminalFailure: () => {},

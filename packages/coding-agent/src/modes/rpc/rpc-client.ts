@@ -9,20 +9,17 @@ import type { AgentEvent, AgentMessage, AgentToolResult, ThinkingLevel } from "@
 import type { CompactionResult } from "@oh-my-pi/pi-agent-core/compaction";
 import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { isRecord, ptree, readJsonl, toError } from "@oh-my-pi/pi-utils";
-import {
-	applyEntryPatches,
-	type EntryPatch,
-	entryPatchesOf,
-	isEntryPatchRecord,
-} from "@oh-my-pi/pi-utils/entry-patches";
+import { type EntryPatch, entryPatchesOf, isEntryPatchRecord } from "@oh-my-pi/pi-utils/entry-patches";
 import type { LogoutAccount } from "@oh-my-pi/pi-tui/overlays/logout-account-selector";
 import type { TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
 import type { FileSink } from "bun";
 import type { BashResult } from "../../exec/bash-executor";
 import type { AgentSessionEvent, SessionStats } from "../../session/agent-session";
 import type { CacheWarmingMode } from "../../session/cache-warmer";
-import type { FileEntry, SessionEntry, SessionMessageEntry, SessionTreeNode } from "../../session/session-entries";
+import type { FileEntry, SessionEntry, SessionTreeNode } from "../../session/session-entries";
+import type { WithheldEntryInfo } from "../../session/session-manager";
 import type { SessionLeaseReport } from "../../session/session-storage";
+import { applyRecordsForReader, transcriptMessageForReader } from "../../session/withheld";
 import { MAX_RPC_FRAME_BYTES, MAX_RPC_REASSEMBLED_BYTES, RpcFrameDecoder, type RpcProtocolVersion } from "./rpc-frame";
 import type { RpcGoalOp, RpcGoalResult } from "./rpc-goal";
 import {
@@ -51,8 +48,11 @@ import type {
 	RpcLiveFrame,
 	RpcNavigateTreeResult,
 	RpcOpenSessionResult,
+	RpcPreviewWithheldOutcome,
 	RpcPromptResultFrame,
 	RpcRemoveQueuedMessageResult,
+	RpcResolveWithheldChoice,
+	RpcResolveWithheldOutcome,
 	RpcResponse,
 	RpcSessionSettledFrame,
 	RpcSessionState,
@@ -479,6 +479,7 @@ export class RpcClient {
 	 * its parent past records.
 	 */
 	readonly #subagentRecordParents = new Map<string, Map<string, string | null>>();
+	readonly #subagentProjectionRevisions = new Map<string, string>();
 
 	constructor(private options: RpcClientOptions = {}) {
 		this.#customTools = [...(options.customTools ?? [])];
@@ -1100,34 +1101,59 @@ export class RpcClient {
 		subagentId?: string;
 		sessionFile?: string;
 		fromByte?: number;
+		projectionRevision?: string;
 	}): Promise<RpcSubagentMessagesRead> {
+		const priorProjection =
+			selector.projectionRevision ??
+			(selector.sessionFile === undefined ? undefined : this.#subagentProjectionRevisions.get(selector.sessionFile));
 		const response = await this.#send({
 			type: "get_subagent_messages",
 			subagentId: selector.subagentId,
 			sessionFile: selector.sessionFile,
 			fromByte: selector.fromByte,
+			projectionRevision: selector.fromByte ? priorProjection : undefined,
 		});
-		const read = this.#getData<RpcSubagentMessagesResult>(response);
-		const ids = new Set<string>();
-		for (const entry of read.entries) if (entry.type !== "session") ids.add(entry.id);
-		const entryPatches: EntryPatch[] = [];
-		for (const entry of read.entries) {
-			if (!isEntryPatchRecord(entry)) continue;
-			for (const patch of entryPatchesOf(entry) ?? []) if (!ids.has(patch.entryId)) entryPatches.push(patch);
+		let read = this.#getData<RpcSubagentMessagesResult>(response);
+		if (read.projectionRevision !== undefined) {
+			const prior = this.#subagentProjectionRevisions.get(read.sessionFile);
+			if (!read.reset && read.fromByte > 0 && prior !== undefined && prior !== read.projectionRevision) {
+				const restarted = await this.#send({
+					type: "get_subagent_messages",
+					sessionFile: read.sessionFile,
+					fromByte: 0,
+				});
+				read = { ...this.#getData<RpcSubagentMessagesResult>(restarted), reset: true };
+			}
+			if (read.projectionRevision !== undefined) {
+				this.#subagentProjectionRevisions.set(read.sessionFile, read.projectionRevision);
+			}
 		}
-		applyEntryPatches(read.entries);
+		// A current server projected the complete journal before it selected this window.
+		const projected =
+			read.projectionRevision === undefined ? applyRecordsForReader(read.entries, { window: true }) : read.entries;
+		const ids = new Set<string>();
+		for (const entry of projected) if (entry.type !== "session") ids.add(entry.id);
+		const entryPatches: EntryPatch[] = [];
+		for (const entry of projected) {
+			if (!isEntryPatchRecord(entry)) continue;
+			for (const patch of entryPatchesOf(entry) ?? []) {
+				if (!ids.has(patch.entryId) && (patch.entry !== undefined || patch.message !== undefined))
+					entryPatches.push(patch);
+			}
+		}
 		let recordParents = this.#subagentRecordParents.get(read.sessionFile);
 		if (recordParents === undefined || read.fromByte === 0 || read.reset) {
 			recordParents = new Map();
 			this.#subagentRecordParents.set(read.sessionFile, recordParents);
 		}
-		const entries = entriesPastRecords(read.entries, recordParents);
+		const entries = entriesPastRecords(projected, recordParents);
 		return {
 			...read,
 			entries,
-			messages: entries
-				.filter((entry): entry is SessionMessageEntry => entry.type === "message")
-				.map(entry => entry.message),
+			messages: entries.flatMap(entry => {
+				const message = transcriptMessageForReader(entry);
+				return message ? [message.message] : [];
+			}),
 			entryPatches,
 		};
 	}
@@ -1238,6 +1264,24 @@ export class RpcClient {
 		const response = await this.#send({ type: "get_tree" });
 		const read = this.#getData<{ tree: SessionTreeNode[]; leafId: string | null }>(response);
 		return treePastRecords(read.tree, read.leafId);
+	}
+
+	async listWithheldEntries(): Promise<WithheldEntryInfo[]> {
+		const response = await this.#send({ type: "list_withheld_entries" });
+		return this.#getData<{ entries: WithheldEntryInfo[] }>(response).entries;
+	}
+
+	async previewWithheldLeft(conflictId: string): Promise<RpcPreviewWithheldOutcome> {
+		const response = await this.#send({ type: "preview_withheld_left", conflictId });
+		return this.#getData(response);
+	}
+
+	async resolveWithheldEntry(
+		conflictId: string,
+		choice: RpcResolveWithheldChoice,
+	): Promise<RpcResolveWithheldOutcome> {
+		const response = await this.#send({ type: "resolve_withheld_entry", conflictId, choice });
+		return this.#getData(response);
 	}
 
 	/**

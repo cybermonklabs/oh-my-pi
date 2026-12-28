@@ -1546,11 +1546,20 @@ describe("archive helpers", () => {
 		const frame = { data: "ZmFrZQ==", mimeType: "image/png", cols: 64, rows: 40, chars: 10 };
 
 		it("reads the stored variant, or the original when its summary declares no reasoning", () => {
+			const text = "¶ai: public reply";
+			const renderedSummary = "plain";
 			const variant: snapcompact.ArchiveView = {
-				summary: "plain",
-				archive: { frames: [frame], totalChars: 10, truncatedChars: 0 },
+				summary: snapcompact.viewSummary(THINKING_SUMMARY, renderedSummary, true),
+				renderedSummary,
+				archive: { frames: [frame], totalChars: text.length, truncatedChars: 0, text },
 			};
-			const archive = { frames: [frame], totalChars: 10, truncatedChars: 0, withoutThinking: variant };
+			const archive = {
+				frames: [frame],
+				totalChars: text.length,
+				truncatedChars: 0,
+				text,
+				withoutThinking: variant,
+			};
 			expect(snapcompact.viewWithoutThinking(THINKING_SUMMARY, archive)).toBe(variant);
 			const plain = { frames: [frame], totalChars: 10, truncatedChars: 0 };
 			expect(snapcompact.viewWithoutThinking("no scopes", plain)).toEqual({ summary: "no scopes", archive: plain });

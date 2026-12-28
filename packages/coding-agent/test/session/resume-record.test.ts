@@ -710,7 +710,7 @@ describe("compaction resume records", () => {
 	it.each([false, true])(
 		"builds the full record and composes only from usable prior state (patch before cut: %s)",
 		async patchBeforeCut => {
-			const { session, c1, c2 } = await generatedSession({ patchBeforeCut });
+			const { session, c1, c2, r1 } = await generatedSession({ patchBeforeCut });
 			const compaction = session.getEntry(c2) as CompactionEntry;
 			// The session as the second compaction found it, with no compaction holding a record.
 			const held = session.getEntries();
@@ -728,9 +728,22 @@ describe("compaction resume records", () => {
 				compaction: { ...compaction, resume: undefined },
 				copy: entry => JSON.parse(JSON.stringify(entry)),
 				now: compaction.resume!.builtAt,
+				invalidSummaries: session.getInvalidCompactionIds(),
 			});
 			expect(anew).toEqual(compaction.resume);
-			const firstRecord = (session.getEntry(c1) as CompactionEntry).resume!;
+			// The invalid first compaction is before the second cut: the record names it, so a resume from that cut
+			// takes it as invalid, as a full read does.
+			expect(compaction.resume!.invalidSummaries).toEqual(patchBeforeCut ? [c1] : undefined);
+			// A patch before the first cut makes the first compaction invalid: every public read then gives its
+			// placeholder, which holds no record, so its record is the one it was written with.
+			const first = session.getEntry(c1);
+			if (patchBeforeCut) {
+				expect(first).toMatchObject({ id: c1, type: "custom", customType: "invalidated_compaction" });
+				expect(first).not.toHaveProperty("resume");
+			} else {
+				expect((first as CompactionEntry).resume).toEqual(r1);
+			}
+			const firstRecord = r1;
 			const between = held.slice(
 				held.findIndex(entry => entry.id === firstRecord.cutEntryId),
 				held.indexOf(compaction),

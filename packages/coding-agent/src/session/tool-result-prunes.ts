@@ -24,25 +24,20 @@
  */
 import { blankToolResult, type ToolResultPrune } from "@oh-my-pi/pi-agent-core/compaction/pruning";
 import { logger } from "@oh-my-pi/pi-utils";
+import {
+	isToolResultPruneData,
+	TOOL_RESULT_PRUNE_CUSTOM_TYPE,
+	type ToolResultPruneData,
+} from "@oh-my-pi/pi-utils/session-reader-projection";
 import type { EntryPatchTargets } from "./entry-patches";
 import type { FileEntry, SessionEntry } from "./session-entries";
 
-export const TOOL_RESULT_PRUNE_CUSTOM_TYPE = "tool_result_prune";
-
-/** One blanked tool result as persisted in a prune record. */
-export interface ToolResultPruneRecord {
-	/** Id of the `toolResult` message entry to blank. */
-	readonly entryId: string;
-	/** Placeholder text that replaces the result's content. */
-	readonly notice: string;
-	/** `prunedAt` stamped on the result. */
-	readonly prunedAt: number;
-}
-
-/** `data` of a `tool_result_prune` custom entry. */
-export interface ToolResultPruneData {
-	readonly results: readonly ToolResultPruneRecord[];
-}
+export {
+	isToolResultPruneData,
+	TOOL_RESULT_PRUNE_CUSTOM_TYPE,
+	type ToolResultPruneData,
+	type ToolResultPruneRecord,
+} from "@oh-my-pi/pi-utils/session-reader-projection";
 
 /** `data` of a `tool_result_prune` record that blanks no result. */
 export const EMPTY_TOOL_RESULT_PRUNE_DATA: ToolResultPruneData = { results: [] };
@@ -54,29 +49,6 @@ export const EMPTY_TOOL_RESULT_PRUNE_DATA: ToolResultPruneData = { results: [] }
  */
 export function toToolResultPruneData(pruned: readonly ToolResultPrune[]): ToolResultPruneData {
 	return { results: pruned.map(({ entryId, notice, prunedAt }) => ({ entryId, notice, prunedAt })) };
-}
-
-function isToolResultPruneRecord(value: unknown): value is ToolResultPruneRecord {
-	return (
-		typeof value === "object" &&
-		value !== null &&
-		"entryId" in value &&
-		typeof value.entryId === "string" &&
-		"notice" in value &&
-		typeof value.notice === "string" &&
-		"prunedAt" in value &&
-		typeof value.prunedAt === "number"
-	);
-}
-
-export function isToolResultPruneData(value: unknown): value is ToolResultPruneData {
-	return (
-		typeof value === "object" &&
-		value !== null &&
-		"results" in value &&
-		Array.isArray(value.results) &&
-		value.results.every(isToolResultPruneRecord)
-	);
 }
 
 /**

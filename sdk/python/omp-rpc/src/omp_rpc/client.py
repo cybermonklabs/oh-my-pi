@@ -569,9 +569,10 @@ class _PromptLifecycleCoordinator:
 class SubagentTranscriptRead(SubagentMessages):
     """A `get_subagent_messages` reply as `RpcClient.get_subagent_messages` returns it.
 
-    Its `entry_patch` records are applied within the reply and not listed; an
-    entry whose parent is a record takes the record's parent, and `messages`
-    are the `message` objects of `entries`.
+    Its `entry_patch` records are applied within the reply and filtered from
+    `entries`. An entry whose parent is a record takes that record's parent.
+    `messages` includes the server's withheld placeholders alongside the
+    message objects of `entries`.
     """
 
     entry_patches: tuple[JsonObject, ...] = ()
@@ -580,13 +581,27 @@ class SubagentTranscriptRead(SubagentMessages):
     them: `{"entryId", "entry"?, "message"?}`."""
 
 
-def _messages_of(entries: Sequence[JsonObject]) -> tuple[AgentMessage, ...]:
-    """The `message` objects of the `message` entries among `entries`."""
-    return tuple(
-        cast(AgentMessage, entry["message"])
-        for entry in entries
-        if entry.get("type") == "message" and isinstance(entry.get("message"), dict)
+def _messages_of(
+    entries: Sequence[JsonObject], projected: Sequence[AgentMessage]
+) -> tuple[AgentMessage, ...]:
+    withheld = iter(
+        message
+        for message in projected
+        if message.get("role") == "custom"
+        and message.get("customType") == "withheld_entry"
     )
+    messages: list[AgentMessage] = []
+    for entry in entries:
+        if entry.get("type") == "message" and isinstance(entry.get("message"), dict):
+            messages.append(cast(AgentMessage, entry["message"]))
+        elif (
+            entry.get("type") == "custom_message"
+            and entry.get("customType") == "withheld_entry"
+        ):
+            placeholder = next(withheld, None)
+            if placeholder is not None:
+                messages.append(placeholder)
+    return tuple(messages)
 
 
 class RpcClient(WireClient):
@@ -1240,11 +1255,13 @@ class RpcClient(WireClient):
         subagent_id: str | None = None,
         session_file: str | None = None,
         from_byte: int | None = None,
+        projection_revision: str | None = None,
     ) -> SubagentTranscriptRead:
         """Read a subagent transcript by id or registered session file (`subagent_id` wins).
 
-        Pass the last reply's `next_byte` as `from_byte` to read on. The server
-        reads the transcript file in windows. The `entry_patch` records of this
+        Pass the last reply's `next_byte` as `from_byte` and its
+        `projection_revision` with it. If `reset` is set, discard earlier
+        pages before applying this reply. The `entry_patch` records of this
         reply apply to its entries, as the server applies them, and are not
         listed; an entry whose parent is a record takes the record's parent,
         also for a record an earlier call returned from the same session file
@@ -1260,7 +1277,10 @@ class RpcClient(WireClient):
         returned in `messages`, with it.
         """
         read = super().get_subagent_messages(
-            subagent_id=subagent_id, session_file=session_file, from_byte=from_byte
+            subagent_id=subagent_id,
+            session_file=session_file,
+            from_byte=from_byte,
+            projection_revision=projection_revision,
         )
         ids = {
             entry["id"]
@@ -1286,7 +1306,8 @@ class RpcClient(WireClient):
             next_byte=read.next_byte,
             reset=read.reset,
             entries=entries,
-            messages=_messages_of(entries),
+            messages=_messages_of(entries, read.messages),
+            projection_revision=read.projection_revision,
             entry_patches=patches,
         )
 
