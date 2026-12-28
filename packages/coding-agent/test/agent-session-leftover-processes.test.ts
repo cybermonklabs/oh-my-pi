@@ -44,16 +44,20 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 	/** Leftover pids a case started, killed after it whatever it asserted. */
 	const spawned: number[] = [];
 	beforeAll(async () => {
+		// Says that this process runs, under which tag, and its pid: the name of a file (see `taggedPids`).
+		const report = 'await Bun.write(import.meta.dir + "/" + process.env.OMP_BASH_SESSION + "." + process.pid, "");\n';
 		const scripts = {
-			"sleeper.ts": "await Bun.sleep(300_000);\n",
+			"sleeper.ts": `${report}await Bun.sleep(300_000);\n`,
 			"parent.ts":
-				'Bun.spawn([process.execPath, import.meta.dir + "/sleeper.ts", "sub-child"], { stdio: ["ignore", "ignore", "ignore"] });\nawait Bun.sleep(300_000);\n',
+				'Bun.spawn([process.execPath, import.meta.dir + "/sleeper.ts", "sub-child"], { stdio: ["ignore", "ignore", "ignore"] });\n' +
+				`${report}await Bun.sleep(300_000);\n`,
 			// As `ovnfs start` does: setsid the daemon and exit. The daemon keeps the inherited tag.
 			"daemonize.ts":
 				'Bun.spawn([process.execPath, import.meta.dir + "/sleeper.ts", "daemon"], { detached: true, stdio: ["ignore", "ignore", "ignore"] }).unref();\n',
 			// service (tagged) -> untagged wrapper (its env stripped, as macOS hides Apple-signed
 			// binaries) -> tagged leaf the env scan sees but the tagged chain misses.
 			"service-tree.ts":
+				report +
 				"const env: Record<string, string | undefined> = { ...process.env };\n" +
 				"const sid = env.OMP_BASH_SESSION;\n" +
 				"delete env.OMP_BASH_SESSION;\n" +
@@ -109,24 +113,71 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 		expect(result.exitCode).toBe(0);
 	}
 
-	/** What the tracker sees: env-tagged processes plus the externals the session's shells hold. */
-	function sessionProcesses() {
-		const sessionId = sessionManager.getSessionId();
-		const held = heldShellProcesses(sessionId).map(proc => proc.pid);
-		const tag = bashSessionTag(sessionId);
-		const tagged = natives.listProcessesWithEnvPrefix(BASH_SESSION_ENV, tag).filter(proc => proc.envValue === tag);
-		return [...tagged, ...natives.processInfo(held)];
+	/** Pids of the session's bun leftovers: each names a file by the tag it inherited and its pid once it runs. */
+	function taggedPids(): number[] {
+		const tag = bashSessionTag(sessionManager.getSessionId());
+		return Array.from(new Bun.Glob(`${tag}.*`).scanSync(harness.cwd), name => Number(name.slice(tag.length + 1)));
 	}
 
-	/** Waits for the session process whose command ends with `suffix`; it is killed after the test. */
+	/**
+	 * Those of `pids` that are alive, each read by itself. `natives.processInfo` reads the machine's whole process
+	 * table instead, which takes as long as the machine has processes.
+	 */
+	function readProcesses(pids: number[]): TaggedProcess[] {
+		return pids.flatMap(pid => {
+			const proc = natives.Process.fromPid(pid);
+			if (!proc) return [];
+			const command = proc.args().join(" ");
+			return {
+				pid,
+				ppid: proc.ppid ?? 0,
+				sid: -1,
+				startedAt: proc.startTime() ?? 0,
+				command,
+				// Only the table tells how a process takes SIGHUP; this one was started under `nohup`.
+				ignoresHangup: command.endsWith("sleeper.ts nohup"),
+				stopped: false,
+			};
+		});
+	}
+
+	/** What the tracker sees: env-tagged processes plus the externals the session's shells hold. */
+	function sessionProcesses() {
+		const held = heldShellProcesses(sessionManager.getSessionId()).map(proc => proc.pid);
+		return readProcesses([...taggedPids(), ...held]);
+	}
+
+	/**
+	 * Waits for the session process whose command ends with `suffix`; it is killed after the test. Only the case's own
+	 * limit bounds the wait: how long bun takes to start depends on the machine.
+	 */
 	async function pidOf(suffix: string): Promise<number> {
-		let pid = 0;
-		await waitFor(() => {
-			pid = sessionProcesses().find(proc => proc.command.endsWith(suffix))?.pid ?? 0;
-			return pid > 0;
-		}, suffix);
-		spawned.push(pid);
-		return pid;
+		for (;;) {
+			const pid = sessionProcesses().find(proc => proc.command.endsWith(suffix))?.pid;
+			if (pid) {
+				spawned.push(pid);
+				return pid;
+			}
+			await Bun.sleep(10);
+		}
+	}
+
+	/**
+	 * Gives the case a process table of its own, the session's processes, for every read and kill of the product. Each
+	 * native call reads the machine's whole table; the cases that do not call this cover those.
+	 */
+	function useOwnTable(): void {
+		const tag = bashSessionTag(sessionManager.getSessionId());
+		vi.spyOn(natives, "listProcessesWithEnvPrefix").mockImplementation((name, prefix) =>
+			name === BASH_SESSION_ENV && tag.startsWith(prefix)
+				? readProcesses(taggedPids()).map(proc => ({ ...proc, envValue: tag }))
+				: [],
+		);
+		vi.spyOn(natives, "processInfo").mockImplementation(readProcesses);
+		vi.spyOn(natives, "killProcessFamily").mockImplementation(pids => {
+			for (const pid of pids) process.kill(pid, "SIGKILL");
+			return pids.length;
+		});
 	}
 
 	/**
@@ -177,6 +228,9 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 		}
 	});
 
+	// The cases with a limit of 120 s, the one that CI's runner sets, read the machine's whole process table, which
+	// takes as long as the machine has processes. For those that start real processes the native read and kill are part
+	// of the check; those with a stubbed table read it once, as their session ends.
 	it("reminds the main agent once per leftover root, then kills `&` leftovers at session end, sparing nohup", async () => {
 		const session = createSession();
 		const { plain, sub, subChild, nohup, held, heldNohup } = await spawnLeftovers();
@@ -196,7 +250,7 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 		await session.dispose();
 		await waitFor(() => !alive(plain) && !alive(sub) && !alive(subChild) && !alive(held), "the `&` leftovers to die");
 		expect([alive(nohup), alive(heldNohup)]).toEqual([true, true]);
-	});
+	}, 120_000);
 
 	it("reaps and reminds nothing with bash.reapBackground forced off, as non-interactive runs do", async () => {
 		const session = createSession();
@@ -218,10 +272,11 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 		expect(reminder).not.toContain("o2ctl services add");
 		expect(reminder).toContain("stop them if no longer needed");
 		await session.dispose();
-	});
+	}, 120_000);
 
 	it("leaves service processes out of the reminder and the session-end kill", async () => {
 		const session = createSession({ withServices: true });
+		useOwnTable();
 		const { plain, sub, subChild } = await spawnLeftovers();
 		vi.spyOn(services, "listServices").mockResolvedValue([{ pids: [sub] } as UnitSnapshot]);
 
@@ -239,7 +294,9 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 		await runTagged(`'${process.execPath}' service-tree.ts >/dev/null 2>&1 &`);
 		const service = await pidOf("service-tree.ts");
 		const leaf = await pidOf("sleeper.ts svc-leaf");
-		const wrapper = natives.processInfo([leaf])[0]?.ppid ?? 0;
+		const wrapper = natives.Process.fromPid(leaf)?.ppid ?? 0;
+		// The cleanup kills what `spawned` holds, and pid 0 there is the whole process group of the test run.
+		expect(wrapper, "pid of the leaf's untagged parent").toBeGreaterThan(0);
 		spawned.push(wrapper);
 		expect(wrapper).not.toBe(service);
 		vi.spyOn(services, "listServices").mockResolvedValue([{ pids: [service] } as UnitSnapshot]);
@@ -247,7 +304,7 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 		expect(await stopTurn(session)).toEqual([]);
 		await session.dispose();
 		expect(alive(leaf)).toBe(true);
-	});
+	}, 120_000);
 
 	it("leaves a daemon that detached itself out of the reminder and the session-end kill", async () => {
 		const session = createSession();
@@ -257,7 +314,7 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 		expect(await stopTurn(session)).toEqual([]);
 		await session.dispose();
 		expect(alive(daemon)).toBe(true);
-	});
+	}, 120_000);
 
 	/** A process of this session's tag for a stubbed scan; pids above 2^31 - 1, which no process can have. */
 	function sentinel(n: number, ppid: number, command: string, tagged = true): TaggedProcess {
@@ -348,7 +405,7 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 			},
 			[listing],
 		);
-	});
+	}, 120_000);
 
 	it("leaves out a child a running async job starts during the process-table scan", async () => {
 		const jobs = new AsyncJobManager({});
@@ -374,7 +431,7 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 				expect(reminder).not.toContain(`pid ${child.pid}`);
 			},
 		);
-	});
+	}, 120_000);
 
 	it("leaves out a tagged child under an untagged wrapper a running async job starts during the scan", async () => {
 		const jobs = new AsyncJobManager({});
@@ -402,7 +459,7 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 				expect(reminder).not.toContain(`pid ${child.pid}`);
 			},
 		);
-	});
+	}, 120_000);
 
 	/**
 	 * Waits for the runs of earlier cases to end (a disposed session hands its shells over to retention): a
@@ -546,7 +603,7 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 	});
 
 	// The cases below reach a leftover only through a later yield's listing: each fails if that yield skips it.
-	// Each listing and each `pidOf` poll reads the host's process table, seconds on a busy host: hence the timeouts.
+	// Their limits are for starting real processes; the process table is the case's own, except where the limit is 120 s.
 	it("reminds about a leftover a bash run started after a yield that found none, and kills it at session end", async () => {
 		const session = createSession();
 		expect(await stopTurn(session)).toEqual([]);
@@ -559,10 +616,11 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 
 		await session.dispose();
 		await waitFor(() => !alive(plain), "the `&` leftover to die");
-	}, 30_000);
+	}, 120_000);
 
 	it("reminds about a process a user shell command left on the session's shell after a yield that found none", async () => {
 		const session = createSession();
+		useOwnTable();
 		expect(await stopTurn(session)).toEqual([]);
 
 		// The user's `!` command runs on the session's shell, which holds what it leaves; it issues no bash tool tag.
@@ -577,6 +635,7 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 
 	it("reminds about a process whose tag was taken before a yield and that started after it", async () => {
 		const session = createSession();
+		useOwnTable();
 		const sessionId = sessionManager.getSessionId();
 		// As a bash tool call does: the session's tag is read when the call starts, and the call may wait on earlier
 		// work before it spawns anything.
@@ -631,10 +690,11 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 			await running;
 			await session.dispose();
 		}
-	}, 40_000);
+	}, 120_000);
 
 	it("reminds about a released shell's background job once retention publishes the shell", async () => {
 		const session = createSession();
+		useOwnTable();
 		const sessionId = sessionManager.getSessionId();
 		// A user `!` command leaves an untagged process its shell holds: between `releaseShellSessions`
 		// dropping the shell and retention publishing it, the process is in neither map and no scan sees it.
@@ -690,7 +750,7 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 				expect(reminder).toContain(`pid ${child.pid} (&,`);
 			},
 		);
-	});
+	}, 120_000);
 
 	it("reminds about the child of an earlier omp of the session once that omp has exited", async () => {
 		const jobs = new AsyncJobManager({});
@@ -717,13 +777,14 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 				expect(reminder).toContain(`pid ${child.pid} (&,`);
 			},
 		);
-	});
+	}, 120_000);
 
 	it("does not remind subagents", async () => {
 		const session = createSession({ agentKind: "sub" });
 		await spawnLeftovers();
 		expect(await stopTurn(session)).toEqual([]);
-	});
+		await session.dispose();
+	}, 120_000);
 
 	it("still runs session_stop hooks when listing the leftovers throws, and lists again at the next yield", async () => {
 		// As a native addon built before `listProcessesWithEnvPrefix` existed does.
