@@ -12,7 +12,7 @@ use std::time::Duration;
 
 #[cfg(unix)]
 use bytes::Bytes;
-use omp_shell::{Shell, ShellRunOptions, cancel::CancelToken};
+use omp_shell::{Shell, ShellRunOptions, testkit::checkpoint::Checkpoint};
 #[cfg(unix)]
 use omp_shell::{ShellExecuteOptions, StreamSinks, execute_shell_streams};
 
@@ -22,13 +22,12 @@ use omp_shell::{ShellExecuteOptions, StreamSinks, execute_shell_streams};
 const COMMAND: &str = "echo one; sleep 1; echo two";
 const WRITTEN: &str = "one\ntwo\n";
 
-/// When the consumer starts taking output: well past the post-exit wait.
+/// When the consumer starts taking output, counted from the script's last
+/// write: well past the post-exit wait.
 const CONSUMER_LATE: Duration = Duration::from_secs(10);
 
 /// The run's own bound, far past everything else here.
-fn cancel() -> CancelToken {
-	CancelToken::new(Some(600_000))
-}
+const RUN_BOUND: Duration = Duration::from_secs(600);
 
 /// `Shell::run`'s reader, parked on a consumer that takes its first chunk
 /// after the post-exit wait, still delivers all the command wrote.
@@ -36,7 +35,10 @@ fn cancel() -> CancelToken {
 async fn a_run_keeps_what_a_late_consumer_takes() {
 	// No room in the channel: every chunk waits for the consumer.
 	let (tx, rx) = flume::bounded::<String>(0);
+	let (checkpoint, cancel) = Checkpoint::new(Some(RUN_BOUND));
+	let written = checkpoint.reached();
 	let consumer = tokio::spawn(async move {
+		written.cancelled().await;
 		tokio::time::sleep(CONSUMER_LATE).await;
 		let mut taken = String::new();
 		while let Ok(chunk) = rx.recv_async().await {
@@ -46,9 +48,13 @@ async fn a_run_keeps_what_a_late_consumer_takes() {
 	});
 	let result = Shell::new(None)
 		.run(
-			ShellRunOptions { command: COMMAND.to_owned(), ..Default::default() },
+			ShellRunOptions {
+				command: format!("{COMMAND}; written"),
+				commands: Some(checkpoint.commands()),
+				..Default::default()
+			},
 			Some(tx),
-			cancel(),
+			cancel,
 		)
 		.await
 		.expect("run");
@@ -68,7 +74,10 @@ async fn a_run_keeps_what_a_late_consumer_takes() {
 #[tokio::test(start_paused = true)]
 async fn streams_keep_what_a_late_consumer_takes() {
 	let (tx, rx) = flume::bounded::<Bytes>(0);
+	let (checkpoint, cancel) = Checkpoint::new(Some(RUN_BOUND));
+	let written = checkpoint.reached();
 	let consumer = tokio::spawn(async move {
+		written.cancelled().await;
 		tokio::time::sleep(CONSUMER_LATE).await;
 		let mut taken = Vec::new();
 		while let Ok(chunk) = rx.recv_async().await {
@@ -77,9 +86,13 @@ async fn streams_keep_what_a_late_consumer_takes() {
 		taken
 	});
 	let result = execute_shell_streams(
-		ShellExecuteOptions { command: COMMAND.to_owned(), ..Default::default() },
+		ShellExecuteOptions {
+			command: format!("{COMMAND}; test -e written://done"),
+			filesystem: checkpoint.filesystem(),
+			..Default::default()
+		},
 		StreamSinks { stdout: Some(tx), stderr: None },
-		cancel(),
+		cancel,
 	)
 	.await
 	.expect("execute");

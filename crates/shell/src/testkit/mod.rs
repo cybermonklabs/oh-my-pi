@@ -5,6 +5,8 @@
 //!   callouts and native tasks, recorded events.
 //! - [`MemFs`]: an in-memory filesystem with seeded latency
 //!   ([`MemFs::with_latency`]) and EIO/EAGAIN/ENOSPC injection.
+//! - [`checkpoint`]: the point after a script's last write, from which a test
+//!   on the paused clock counts its times.
 //! - [`child`]: fixture processes that outlive the test runner's bound and die
 //!   with the test, and (Unix) a pipe gate for coordinating them.
 //! - [`fault`]: the fault injector (pause/resume and externalize → drop →
@@ -17,6 +19,7 @@
 //!   missing (sami checks' gVisor rows).
 
 pub mod absent;
+pub mod checkpoint;
 pub mod child;
 mod conformance;
 pub mod fault;
