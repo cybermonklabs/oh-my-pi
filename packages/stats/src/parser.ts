@@ -16,7 +16,6 @@ import {
 import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import { getSessionsDir, isEnoent, isRecord, readFileRange, readLines, stringifyDeepJson } from "@oh-my-pi/pi-utils";
 import {
-	applyEntryPatches,
 	type EntryPatch,
 	entryAcceptsPatch,
 	entryPatchesOf,
@@ -25,6 +24,19 @@ import {
 	isEntryPatchRecord,
 	setPatchedFields,
 } from "@oh-my-pi/pi-utils/entry-patches";
+import { observeSessionRead } from "@oh-my-pi/pi-utils/session-reader-census";
+import {
+	applyRecordsForReader,
+	COMPACTION_INVALIDATED_CUSTOM_TYPE,
+	FORK_CONFLICT_CUSTOM_TYPE,
+	isToolResultPruneData,
+	isWithheldDecision,
+	projectWithheld,
+	TOOL_RESULT_PRUNE_CUSTOM_TYPE,
+	type WithheldState,
+	withheldState,
+} from "@oh-my-pi/pi-utils/session-reader-projection";
+import { invalidSummaryIds } from "@oh-my-pi/pi-utils/session-summary-provenance";
 import type {
 	AgentType,
 	MessageErrorUpdate,
@@ -540,6 +552,64 @@ function collectEntryPatches(bytes: Uint8Array): EntryPatchesById {
 	return byId;
 }
 
+interface StatsReaderProjection {
+	decisions: SessionEntry[];
+	state: WithheldState;
+	invalid: Set<string>;
+	replacements: Set<string>;
+}
+
+function isCustomRecord(
+	entry: SessionEntry,
+	customType: string,
+): entry is SessionEntry & { type: "custom"; customType: string; data?: unknown } {
+	return entry.type === "custom" && "customType" in entry && entry.customType === customType;
+}
+
+function statsReaderProjection(
+	decisions: SessionEntry[],
+	entries: readonly SessionEntry[] = decisions,
+): StatsReaderProjection {
+	const header = entries.find(entry => entry.type === "session" && "id" in entry && typeof entry.id === "string");
+	const lineage = header && "id" in header && typeof header.id === "string" ? [header.id] : [];
+	if (header && "summaryJournalLineage" in header && Array.isArray(header.summaryJournalLineage)) {
+		for (const id of header.summaryJournalLineage) if (typeof id === "string") lineage.push(id);
+	}
+	const invalid = invalidSummaryIds(decisions, { journalLineage: lineage });
+	const replacements = new Set<string>();
+	const state = withheldState(decisions, resolution => {
+		if (resolution.fields) replacements.add(resolution.entryId);
+	});
+	for (const entry of entries) {
+		const discarded = discardMarker(entry);
+		if (discarded && state.open.has(discarded.discardedEntryId) && "id" in entry && typeof entry.id === "string") {
+			invalid.add(entry.id);
+		}
+	}
+	return { decisions, state, invalid, replacements };
+}
+
+function projectionInBytes(bytes: Uint8Array): StatsReaderProjection | undefined {
+	const buffer = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+	if (
+		!buffer.includes(FORK_CONFLICT_CUSTOM_TYPE) &&
+		!buffer.includes(COMPACTION_INVALIDATED_CUSTOM_TYPE) &&
+		!buffer.includes("\\u")
+	)
+		return undefined;
+	const records: SessionEntry[] = [];
+	let hasDecisions = false;
+	visitSessionEntriesLenient(bytes, entry => {
+		if (isWithheldDecision(entry) || isCustomRecord(entry, COMPACTION_INVALIDATED_CUSTOM_TYPE)) {
+			hasDecisions = true;
+			records.push(entry);
+		} else if (isEntryPatchRecord(entry) || isCustomRecord(entry, TOOL_RESULT_PRUNE_CUSTOM_TYPE)) {
+			records.push(entry);
+		}
+	});
+	return hasDecisions ? statsReaderProjection(records) : undefined;
+}
+
 /**
  * The patches a read applies ({@link EntryPatchesById}), with the offset, in the bytes the read collected
  * them from, of the line of the entry each id names. When entries share an id, a record sets fields on the
@@ -795,8 +865,8 @@ function userLinkUpdate(sessionFile: string, entry: SessionEntry, change: ReplyC
 export function parseAllSessionEntries(bytes: Uint8Array): SessionEntry[] {
 	const entries: SessionEntry[] = [];
 	visitSessionEntriesLenient(bytes, entry => entries.push(entry));
-	applyEntryPatches(entries);
-	return withoutEntryPatchRecords(entries);
+	const { state, invalid } = statsReaderProjection(entries);
+	return withoutEntryPatchRecords(applyRecordsForReader(entries, { state, invalid }));
 }
 
 /**
@@ -857,6 +927,8 @@ export interface SessionParserState {
 	 * transcript again. Absent when there is none, and in cursors persisted before it.
 	 */
 	patchTargets?: string[];
+	/** Decisions affect earlier rows and can name entries in subsequent tails. */
+	withheldRecords?: true;
 }
 
 export interface ParseSessionResult {
@@ -919,6 +991,7 @@ function deriveRows(
 	patches: EntryPatches,
 	replies: ReplyTracker,
 	targets: ReadonlySet<string>,
+	projection?: StatsReaderProjection,
 ): DerivedRows {
 	const folder = extractFolderFromPath(sessionPath);
 	const agentType = classifyAgentType(sessionPath);
@@ -943,6 +1016,19 @@ function deriveRows(
 			const id = entryPatchTargetId(entry);
 			rows.targetArrived = id !== undefined && targets.has(id);
 		}
+		const patchRecord = isEntryPatchRecord(entry);
+		if (!patchRecord) {
+			const patched = patchEntry(entry, patches, offset + at);
+			if (patched !== undefined) rows.patched.add(patched);
+		}
+		if (projection) {
+			const id = entryPatchTargetId(entry);
+			if (id !== undefined && projection.replacements.has(id) && patches.targetAt.get(id) === offset + at) {
+				entry = applyRecordsForReader([entry], projection)[0]!;
+			} else {
+				entry = projectWithheld([entry], projection.state, projection.invalid)[0]!;
+			}
+		}
 		// Persist links even when the user entry was ingested in an earlier tail read. They apply in order: a discarded
 		// reply keeps its request row, but its retraction clears the stored link, and the retry's link, which comes later
 		// in this list, fills the row again.
@@ -953,14 +1039,12 @@ function deriveRows(
 		}
 		// The discarded message's row can come from an earlier tail read or from this one: the update applies after both.
 		const error = messageErrorUpdate(sessionPath, entry);
+		if (error && projection?.state.open.has(error.entryId)) return;
 		if (error) {
 			rows.messageErrors.push(error);
 			return;
 		}
-		// A record is no entry of the session: the entries it names carry its fields.
-		if (isEntryPatchRecord(entry)) return;
-		const patched = patchEntry(entry, patches, offset + at);
-		if (patched !== undefined) rows.patched.add(patched);
+		if (patchRecord) return;
 		spotlight.visit(entry);
 		if (isServiceTierChange(entry)) {
 			rows.serviceTier = coerceServiceTierByFamily(entry.serviceTier);
@@ -1022,12 +1106,14 @@ export async function parseSessionFile(
 	let checkpoint: string;
 	let rows: DerivedRows;
 	let patchTargets: string[];
+	let projection: StatsReaderProjection | undefined;
 	let spotlight: SpotlightCollector;
 	let replies: ReplyTracker;
 	const folder = extractFolderFromPath(sessionPath);
 
 	try {
 		const handle = await fs.open(sessionPath, "r");
+		observeSessionRead("readRawFile", sessionPath);
 		try {
 			info = await handle.stat();
 			let resume = state?.version === 1 && state.offset === fromOffset;
@@ -1048,10 +1134,25 @@ export async function parseSessionFile(
 			start = reset || replay ? 0 : Math.max(0, fromOffset);
 			let readStart = resume ? start : 0;
 			let bytes = await readFileRange(handle, readStart, info.size);
+			projection = projectionInBytes(bytes);
+			// Decisions can revoke content already in the database. Rebuild any
+			// changed transcript with decisions, retaining only records across rows.
+			if (start > 0 && (projection || state?.withheldRecords)) {
+				reset = true;
+				resume = false;
+				start = 0;
+				if (readStart > 0) {
+					readStart = 0;
+					bytes = await readFileRange(handle, 0, info.size);
+					projection = projectionInBytes(bytes);
+				}
+			}
 			const tail = bytes.subarray(start - readStart);
 			const tailPatches = collectEntryPatches(tail);
 			// A record in the prefix names entries of the prefix scan, or of the tail.
-			const patches = entryPatches(bytes, readStart === start ? tailPatches : collectEntryPatches(bytes));
+			const patchesById = readStart === start ? tailPatches : collectEntryPatches(bytes);
+			for (const id of projection?.replacements ?? []) if (!patchesById.has(id)) patchesById.set(id, []);
+			const patches = entryPatches(bytes, patchesById);
 			// The ids the records of earlier reads name: a tail entry with one makes the read derive every row again.
 			const targets: ReadonlySet<string> = resume ? new Set(state?.patchTargets) : NO_TARGETS;
 			let serviceTier: ServiceTierByFamily | undefined;
@@ -1089,6 +1190,7 @@ export async function parseSessionFile(
 				patches,
 				replies,
 				targets,
+				projection,
 			);
 			rows = tailRows;
 			rows.userLinks.unshift(...prefixLinks);
@@ -1167,6 +1269,7 @@ export async function parseSessionFile(
 			replyLink: replies.replyLink,
 			replyVersion: REPLY_VERSION,
 			patchTargets: patchTargets.length > 0 ? patchTargets : undefined,
+			withheldRecords: projection ? true : undefined,
 		},
 	};
 }
@@ -1233,20 +1336,41 @@ export async function listAllSessionFiles(): Promise<string[]> {
 export async function getSessionEntry(sessionPath: string, entryId: string): Promise<SessionEntry | null> {
 	let found: SessionEntry | null = null;
 	let superseded = false;
-	const held: EntryPatch[] = [];
+	const records: SessionEntry[] = [];
 	const idBytes = Buffer.from(JSON.stringify(entryId));
 	try {
+		observeSessionRead("readRawFile", sessionPath);
 		for await (const line of readLines(Bun.file(sessionPath).stream())) {
-			if (found && entryPatchMarkerAt(line) === -1) {
-				// Past the entry, only a record, or a later entry with its id, can still change what it carries.
-				if (Buffer.from(line.buffer, line.byteOffset, line.byteLength).indexOf(idBytes) === -1) continue;
-			}
+			const bytes = Buffer.from(line.buffer, line.byteOffset, line.byteLength);
+			if (
+				found &&
+				entryPatchMarkerAt(line) === -1 &&
+				!bytes.includes(idBytes) &&
+				!bytes.includes(FORK_CONFLICT_CUSTOM_TYPE) &&
+				!bytes.includes(COMPACTION_INVALIDATED_CUSTOM_TYPE) &&
+				!bytes.includes("\\u")
+			)
+				continue;
 			const entry = parseJsonLine(line, 0, line.length);
 			if (!entry) continue;
+			if (isWithheldDecision(entry) || isCustomRecord(entry, COMPACTION_INVALIDATED_CUSTOM_TYPE)) {
+				records.push(entry);
+			}
 			if (isEntryPatchRecord(entry)) {
-				for (const patch of recordPatches(entry)) if (patch.entryId === entryId) held.push(patch);
+				const patches = recordPatches(entry).filter(patch => patch.entryId === entryId);
+				if (patches.length > 0) records.push({ ...entry, data: { patches } } as SessionEntry);
+			} else if (isCustomRecord(entry, TOOL_RESULT_PRUNE_CUSTOM_TYPE) && isToolResultPruneData(entry.data)) {
+				const results = entry.data.results.filter(result => result.entryId === entryId);
+				if (results.length > 0) records.push({ ...entry, data: { results } } as SessionEntry);
 			} else if (!found && "id" in entry && entry.id === entryId) {
 				found = entry;
+				if (found.type === "compaction" || found.type === "branch_summary") {
+					return (
+						parseAllSessionEntries(await Bun.file(sessionPath).bytes()).find(
+							entry => "id" in entry && entry.id === entryId,
+						) ?? null
+					);
+				}
 			} else if (found && entryPatchTargetId(entry) === entryId) {
 				superseded = true;
 			}
@@ -1255,6 +1379,8 @@ export async function getSessionEntry(sessionPath: string, entryId: string): Pro
 		if (isEnoent(err)) return null;
 		throw err;
 	}
-	if (found && !superseded && entryPatchTargetId(found) !== undefined) setFieldsOf(found, held);
-	return found;
+	if (!found) return null;
+	const projection = statsReaderProjection(records, [found]);
+	if (superseded) return projectWithheld([found], projection.state, projection.invalid)[0]!;
+	return applyRecordsForReader([found, ...records], projection)[0]!;
 }

@@ -524,6 +524,52 @@ def _result_content(messages: tuple[Any, ...]) -> object:
 
 
 class ClientReadTests(unittest.TestCase):
+    def test_get_subagent_messages_preserves_projected_reset(self) -> None:
+        visible = _user("visible", "held", "visible neighbor")
+        first = _subagent_reply("/s.jsonl", 0, 100, [_user("held"), visible])
+        first["projectionRevision"] = ""
+        placeholder: JsonObject = {
+            "role": "custom",
+            "customType": "withheld_entry",
+            "content": "held is withheld",
+            "display": True,
+            "timestamp": 1,
+        }
+        held: JsonObject = {
+            "type": "custom_message",
+            "customType": "withheld_entry",
+            "id": "held",
+            "parentId": None,
+            "timestamp": _TIMESTAMP,
+            "content": "held is withheld",
+            "display": True,
+        }
+        reset = _subagent_reply("/s.jsonl", 0, 175, [held, visible], reset=True)
+        reset["projectionRevision"] = "conflict"
+        reset["messages"] = [placeholder, visible["message"]]
+        client = _ScriptedClient({"get_subagent_messages": [first, reset]})
+
+        page = client.get_subagent_messages(session_file="/s.jsonl")
+        self.assertEqual(page.projection_revision, "")
+        page = client.get_subagent_messages(
+            session_file="/s.jsonl",
+            from_byte=page.next_byte,
+            projection_revision=page.projection_revision,
+        )
+
+        self.assertEqual(
+            client.sent[1],
+            (
+                "get_subagent_messages",
+                {"sessionFile": "/s.jsonl", "fromByte": 100, "projectionRevision": ""},
+            ),
+        )
+        self.assertTrue(page.reset)
+        self.assertEqual(page.projection_revision, "conflict")
+        self.assertEqual(page.entries, (held, visible))
+        self.assertEqual(page.messages, (placeholder, visible["message"]))
+        self.assertIs(page.messages[1], page.entries[1]["message"])
+
     # A subagent transcript is read in windows: a record that an elide pass
     # appends lands in a later window than the tool result it shortens. If this
     # regresses, a host polling the transcript keeps the heavy result, and

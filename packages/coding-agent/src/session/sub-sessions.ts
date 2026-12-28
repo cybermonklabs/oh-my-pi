@@ -13,9 +13,8 @@ import { isAdvisorTranscriptName } from "../advisor/transcript-recorder";
 import { getAgentTombstonePath } from "../registry/agent-tombstone";
 import { resolveSessionLeafId, type SessionEntry, type SessionHeader } from "./session-entries";
 import { loadEntriesFromFileStream, loadSessionFile, type SessionLoadResult } from "./session-loader";
-import { applyEntryPatches } from "./entry-patches";
-import { applyToolResultPrunes } from "./tool-result-prunes";
 import { defaultSessionStorage, FileSessionStorage, type SessionStorage } from "./session-storage";
+import { applyRecordsForReader } from "./withheld";
 
 /** Persisted child transcript (subagent or opted-in advisor), keyed by slash-joined path. */
 export interface SubSession {
@@ -189,10 +188,9 @@ export async function loadSubSession(
 	const { entries: fileEntries, malformedRecords, invalidHeader } = loaded;
 	if (invalidHeader) onUnreadable?.(file.key);
 	if (invalidHeader || fileEntries.length === 0) return undefined;
-	applyToolResultPrunes(fileEntries);
-	applyEntryPatches(fileEntries);
-	const header = (fileEntries.find(e => e.type === "session") as SessionHeader | undefined) ?? null;
-	const entries = fileEntries.filter((e): e is SessionEntry => e.type !== "session");
+	const projected = applyRecordsForReader(fileEntries);
+	const header = projected.find((entry): entry is SessionHeader => entry.type === "session") ?? null;
+	const entries = projected.filter((entry): entry is SessionEntry => entry.type !== "session");
 	return {
 		agentId: file.agentId,
 		parent: file.parent,

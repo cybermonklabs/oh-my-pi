@@ -6,7 +6,7 @@
  * an error instead of the transcript's bytes.
  */
 import { SQL } from "bun";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, it, spyOn } from "bun:test";
 import { FETCH_TRANSCRIPT_FROM_BYTE_REFUSAL, importRoomKey } from "@oh-my-pi/pi-coding-agent/collab/crypto";
 import { CollabHost } from "@oh-my-pi/pi-coding-agent/collab/host";
 import {
@@ -27,6 +27,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { LEASE_BACKENDS, openLeaseDb } from "../session/sql-session-lease-fixture";
 import { installInMemoryRelay, uninstallInMemoryRelay } from "./helpers/in-memory-relay";
 
 /** Storage the host session's manager reports; each test points it at its backend. */
@@ -138,9 +139,9 @@ describe("collab host transcript fetch storage", () => {
 		for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 	});
 
-	async function serve(kind: "file" | "sql", text: string, fileStorage = new FileSessionStorage()) {
+	async function serve(kind: "file" | "sql", text: string, initialStorage: SessionStorage = new FileSessionStorage()) {
 		const previous = defaultSessionStorage();
-		let storage: SessionStorage = fileStorage;
+		let storage = initialStorage;
 		if (kind === "sql") {
 			const client = new SQL("sqlite::memory:");
 			storage = await SqlSessionStorage.create({ client });
@@ -208,6 +209,158 @@ describe("collab host transcript fetch storage", () => {
 			expect(rest.newSize).toBe(Buffer.byteLength(text));
 			expect(first.text + rest.text).toBe(text);
 		});
+	}
+
+	for (const { adapter, url } of [{ adapter: "file" as const, url: "file" }, ...LEASE_BACKENDS]) {
+		it.skipIf(!url)(`projects a conflict after the first collaboration page on ${adapter}`, async () => {
+			await using db = adapter === "file" ? undefined : await openLeaseDb(adapter, url!);
+			const storage = db ? await db.open({ claims: false }) : new FileSessionStorage();
+			const disputed = "COLLAB_DISPUTED_BODY";
+			const disputedPatch = "COLLAB_DISPUTED_PATCH";
+			const visible = "COLLAB_VISIBLE_BODY";
+			const visiblePatch = "COLLAB_VISIBLE_PATCH";
+			const sessionId = "01a1f900-0000-7000-8000-0000000000a4";
+			const timestamp = "2026-01-01T00:00:00.000Z";
+			const jsonl = (entry: object) => `${JSON.stringify(entry)}\n`;
+			const note = (id: string, parentId: string | null, content: string) => ({
+				type: "message",
+				id,
+				parentId,
+				timestamp,
+				message: { role: "user", content, timestamp: 1 },
+			});
+			const part = "x".repeat(64 * 1024);
+			const padding = Array.from({ length: TRANSCRIPT_READ_CAP / part.length + 1 }, (_, index) =>
+				note(`pad-${index}`, index === 0 ? "visible" : `pad-${index - 1}`, part),
+			);
+			const text = [
+				{ type: "session", version: 3, id: sessionId, timestamp, cwd: "/tmp" },
+				note("held", null, disputed),
+				note("visible", "held", visible),
+				...padding,
+				{
+					type: "custom",
+					customType: "fork_conflict",
+					id: "conflict",
+					parentId: padding.at(-1)!.id,
+					timestamp,
+					data: { conflictId: "c1", entryId: "held", journal: { path: "left.jsonl", sessionId }, linePosition: 1 },
+				},
+				{
+					type: "custom",
+					customType: "entry_patch",
+					id: "patch",
+					parentId: "conflict",
+					timestamp,
+					data: {
+						patches: [
+							{ entryId: "held", message: { content: disputedPatch } },
+							{ entryId: "visible", message: { content: visiblePatch } },
+						],
+					},
+				},
+			]
+				.map(jsonl)
+				.join("");
+			const fetchPage = await serve("file", text, storage);
+			const first = await fetchPage(0);
+			expect(first.error).toBeUndefined();
+			expect(first.text).not.toContain(disputed);
+			expect(first.text).toContain("withheld_entry");
+			expect(first.text).toContain(visible);
+			expect(first.text).not.toContain('"id":"conflict"');
+			if (!first.projectionRevision || first.nextByte === undefined) {
+				throw new Error("UNKNOWN: host did not return a projected cursor");
+			}
+			expect(first.nextByte).toBeGreaterThan(0);
+			expect(first.nextByte).toBeLessThan(first.newSize);
+
+			const rest = await fetchPage(first.nextByte);
+			expect(rest.error).toBeUndefined();
+			expect(rest.projectionRevision).toBe(first.projectionRevision);
+			expect(rest.nextByte).toBe(rest.newSize);
+			expect(rest.text).toContain('"id":"conflict"');
+			expect(rest.text).toContain(visiblePatch);
+			expect(rest.text).not.toContain(disputedPatch);
+		});
+	}
+
+	for (const { adapter, url } of [{ adapter: "file" as const, url: "file" }, ...LEASE_BACKENDS]) {
+		it.skipIf(!url)(
+			`does not serve a discarded collaboration page after an equal-size rewrite on ${adapter}`,
+			async () => {
+				await using db = adapter === "file" ? undefined : await openLeaseDb(adapter, url!);
+				const storage: SessionStorage = db ? await db.open({ claims: false }) : new FileSessionStorage();
+				const sessionId = "01a1f900-0000-7000-8000-0000000000a5";
+				const timestamp = "2026-01-01T00:00:00.000Z";
+				const line = (entry: object) => `${JSON.stringify(entry)}\n`;
+				const header = line({ type: "session", version: 3, id: sessionId, timestamp, cwd: "/tmp/é" });
+				const note = (id: string, parentId: string | null, content: string) =>
+					line({ type: "message", id, parentId, timestamp, message: { role: "user", content, timestamp: 1 } });
+				const record = (id: string, parentId: string, customType: string, data: object) =>
+					line({ type: "custom", id, parentId, timestamp, customType, data });
+				const disputed = "COLLAB_RACED_DISPUTED_BODY";
+				const patched = "COLLAB_RACED_DISPUTED_PATCH";
+				const accepted = "COLLAB_RACED_ACCEPTED_BODY";
+				const visible = "COLLAB_RACED_VISIBLE_NEIGHBOR";
+				const conflict = record("conflict", "patch", "fork_conflict", {
+					conflictId: "c1",
+					entryId: "held",
+					journal: { path: "left.jsonl", sessionId },
+					linePosition: 1,
+				});
+				const neighbor = note("visible", "held", visible);
+				const patch = record("patch", "visible", "entry_patch", {
+					patches: [{ entryId: "held", message: { content: patched } }],
+				});
+				const resolution = record("resolved", "conflict", "fork_conflict_resolved", {
+					conflictId: "c1",
+					entryId: "held",
+					choice: "replace",
+				});
+				const before = header + note("held", null, disputed) + neighbor + patch + conflict;
+				const after =
+					header +
+					note("held", null, accepted) +
+					neighbor +
+					record("patch", "visible", "entry_patch", { patches: [] }) +
+					conflict +
+					resolution;
+				const size = Math.max(Buffer.byteLength(before), Buffer.byteLength(after));
+				const pad = (text: string) => `${text}${"\n".repeat(size - Buffer.byteLength(text))}`;
+				const fetchPage = await serve("file", pad(before), storage);
+				const readFrom = storage.readTextFrom?.bind(storage);
+				if (!readFrom) throw new Error("UNKNOWN: could not instrument the host's storage read");
+				const start = Buffer.byteLength(header);
+				let rewrote = false;
+				const spy = spyOn(storage, "readTextFrom").mockImplementation(async (path, offset, maxBytes) => {
+					const page = await readFrom(path, offset, maxBytes);
+					if (!rewrote && offset === start) {
+						expect(page.text).toContain(patched);
+						await storage.writeText(path, pad(after));
+						await storage.drain();
+						await storage.refresh?.({ paths: [path] });
+						expect((await readFrom(path, offset)).size).toBe(page.size);
+						rewrote = true;
+					}
+					return page;
+				});
+				try {
+					const page = await fetchPage(start);
+					expect(rewrote).toBe(true);
+					expect(page.error).toBeUndefined();
+					expect(page.text).toContain(visible);
+					expect(page.text).not.toContain(disputed);
+					expect(page.text).not.toContain(patched);
+					expect(page.text).toContain(accepted);
+					expect(page.newSize).toBe(size);
+					expect(page.nextByte).toBe(size);
+					expect(page.projectionRevision).toBeTruthy();
+				} finally {
+					spy.mockRestore();
+				}
+			},
+		);
 	}
 
 	// If this regresses, a guest's fetch-transcript whose fromByte is not a safe integer goes unanswered (the guest

@@ -162,7 +162,8 @@ describe("FileSessionStorage.writeTextAtomic commitGuard cleanup", () => {
 
 	it("discards the staged temp when the EPERM move-aside fallback's commitGuard rejects", async () => {
 		let epermAttempted = false;
-		let guardCalls = 0;
+		let guardCallsBeforeEperm = 0;
+		let guardCallsAfterEperm = 0;
 		class EpermThenGuardStorage extends FileSessionStorage {
 			override renameSync(source: string, targetPath: string): void {
 				if (source.includes(".tmp") && targetPath.endsWith(".jsonl") && !epermAttempted) {
@@ -178,15 +179,21 @@ describe("FileSessionStorage.writeTextAtomic commitGuard cleanup", () => {
 
 		await storage.writeTextAtomic(target, "next\n", {
 			commitGuard: () => {
-				guardCalls += 1;
-				// First call (before primary rename): pass so we hit EPERM.
-				// Second call (inside EPERM fallback, after move-aside): reject.
-				return guardCalls === 1;
+				// Before the primary rename the guard passes, so the rename runs and hits EPERM. The backend checks
+				// it twice there: before it takes the publish lock and again under the lock, immediately before the
+				// rename. Once the rename has failed, the call inside the EPERM fallback (after the move-aside) rejects.
+				if (!epermAttempted) {
+					guardCallsBeforeEperm += 1;
+					return true;
+				}
+				guardCallsAfterEperm += 1;
+				return false;
 			},
 		});
 
 		expect(epermAttempted).toBe(true);
-		expect(guardCalls).toBe(2);
+		expect(guardCallsBeforeEperm).toBe(2);
+		expect(guardCallsAfterEperm).toBe(1);
 		expect(await listTempFiles()).toEqual([]);
 		// Backup was restored, so target still holds the seed content.
 		expect(await Bun.file(target).text()).toBe("seed\n");
@@ -196,7 +203,8 @@ describe("FileSessionStorage.writeTextAtomic commitGuard cleanup", () => {
 
 	it("discards the staged temp when the ENOENT move-aside branch's commitGuard rejects", async () => {
 		let epermAttempted = false;
-		let guardCalls = 0;
+		let guardCallsBeforeEperm = 0;
+		let guardCallsAfterEperm = 0;
 		class EpermMissingTargetStorage extends FileSessionStorage {
 			override renameSync(source: string, targetPath: string): void {
 				if (source.includes(".tmp") && targetPath.endsWith(".jsonl") && !epermAttempted) {
@@ -211,13 +219,19 @@ describe("FileSessionStorage.writeTextAtomic commitGuard cleanup", () => {
 		// Target does not exist, so the move-aside step raises ENOENT.
 		await storage.writeTextAtomic(target, "next\n", {
 			commitGuard: () => {
-				guardCalls += 1;
-				return guardCalls === 1;
+				// As above: pass both checks before the primary rename, reject the one in the ENOENT branch.
+				if (!epermAttempted) {
+					guardCallsBeforeEperm += 1;
+					return true;
+				}
+				guardCallsAfterEperm += 1;
+				return false;
 			},
 		});
 
 		expect(epermAttempted).toBe(true);
-		expect(guardCalls).toBe(2);
+		expect(guardCallsBeforeEperm).toBe(2);
+		expect(guardCallsAfterEperm).toBe(1);
 		expect(await listTempFiles()).toEqual([]);
 		expect(await Bun.file(target).exists()).toBe(false);
 	});

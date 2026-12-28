@@ -307,9 +307,28 @@ export const stateDefs = {
 			reset: doc("boolean", "`fromByte` exceeded the file size and reading restarted at zero."),
 			entries: `${JSON_OBJECT}[]`,
 			messages: "AgentMessage[]",
+			"projectionRevision?": doc("string", "Changes when entries from an earlier page need to be read again."),
 		},
 		"Incremental subagent transcript read.",
 	),
+	WithheldJournalReference: { path: "string", sessionId: "string" },
+	WithheldEntryInfo: {
+		conflictId: "string",
+		entryId: "string",
+		journal: "WithheldJournalReference",
+		takeLeftAvailable: "boolean",
+	},
+	WithheldLeftPreview: { fields: JSON_OBJECT, previewToken: "string" },
+	PreviewWithheldOutcome: {
+		ok: "boolean",
+		"reason?": "'stale-conflict' | 'source-unavailable'",
+		"preview?": "WithheldLeftPreview",
+	},
+	ResolveWithheldOutcome: {
+		ok: "boolean",
+		"reason?": "'stale-conflict' | 'source-unavailable' | 'preview-changed'",
+		"preview?": doc("WithheldLeftPreview", "The new current version when the preview changed."),
+	},
 	BtwStatus: doc(
 		"'running' | 'complete' | 'cancelled' | 'error' | 'interrupted'",
 		"Side-question turn lifecycle; `interrupted` marks a turn whose process died while it ran.",

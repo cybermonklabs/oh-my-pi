@@ -322,6 +322,27 @@ for (const kind of ["file", "memory", "sql"] as const) {
 			});
 		}
 
+		// If this regresses, a caller of `--resume <id>`'s lookup can read a message count, a prompt, a search
+		// text or a status the lookup never read: for a session whose first 4 KiB do not hold it whole, the
+		// prefix's count reported as the session's, and placeholders.
+		it("hands back the head of the session it finds, with no message count, prompt, search text or status", async () => {
+			const fx = await seed(kind);
+			const file = await storeLargeFirst(fx.counted.storage, fx.localDir, NEW_ID, fx.cwd, "entry");
+			const unread = ["messageCount", "firstMessage", "allMessagesText", "status"];
+			const found = [
+				(await resolveResumableSession(NEW_ID, fx.cwd, undefined, fx.counted.storage))?.session,
+				(await resolveResumableSession(NEW_ID, fx.cwd, undefined, fx.counted.storage, { exactId: true }))?.session,
+				(await resolveResumeTarget(NEW_ID, fx.cwd, undefined, { exactId: true }))?.session,
+			];
+			expect(
+				found.map(session => [session?.path, Object.keys(session ?? {}).filter(key => unread.includes(key))]),
+			).toEqual([
+				[file, []],
+				[file, []],
+				[file, []],
+			]);
+		});
+
 		it("reads no session for an id no file is named for", async () => {
 			const fx = await seed(kind);
 			expect(await resolveResumableSession(NEW_ID, fx.cwd, undefined, fx.counted.storage)).toBeUndefined();

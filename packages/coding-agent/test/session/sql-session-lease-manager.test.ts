@@ -17,8 +17,10 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { COMPACTION_INVALIDATED_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/compaction-provenance";
 import { SESSION_EXIT_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import type { FileEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import {
 	SessionExclusiveStopError,
 	SessionManager,
@@ -170,6 +172,21 @@ async function readWhole(db: LeaseDb, file: string): Promise<{ id: string; paren
 	} finally {
 		await manager.close();
 	}
+}
+
+async function readJournalAfterCompactionCrossesDebt(db: LeaseDb, file: string) {
+	const body = (await db.row(file))?.content;
+	if (!body) throw new Error("UNKNOWN: could not read the sibling journal");
+	const records = Bun.JSONL.parse(body) as FileEntry[];
+	const compactions = records.filter(entry => entry.type === "compaction").map(entry => entry.id);
+	expect(compactions.length).toBeGreaterThan(0);
+	const markers = records.flatMap(entry =>
+		entry.type === "custom" && entry.customType === COMPACTION_INVALIDATED_CUSTOM_TYPE ? [entry] : [],
+	);
+	expect(markers.map(entry => entry.data)).toEqual([{ compactionIds: compactions }]);
+	const marker = markers[0]!;
+	const sibling = await readWhole(db, file);
+	return { ...sibling, ids: sibling.ids.filter(id => id !== marker.id) };
 }
 
 /**
@@ -840,7 +857,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			const appended = second.appendMessage(userTurn("from the second"));
 			await second.flush();
 
-			expect(await readWhole(db, sibling)).toEqual({
+			expect(await readJournalAfterCompactionCrossesDebt(db, sibling)).toEqual({
 				id: second.getSessionId(),
 				parentSession: atOpen.id,
 				ids: [...atOpen.ids, appended],
@@ -1202,7 +1219,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 
 			const sibling = manager.getSessionFile() ?? "";
 			expect(moves).toEqual([{ notice: { reason: "open-elsewhere", from: file, to: sibling }, loaded: true }]);
-			expect(await readWhole(db, sibling)).toEqual({
+			expect(await readJournalAfterCompactionCrossesDebt(db, sibling)).toEqual({
 				id: manager.getSessionId(),
 				parentSession: atOpen.id,
 				ids: [...atOpen.ids, kept, refused],

@@ -25,6 +25,7 @@ import {
 	generateEveryKindSession,
 	pathSince,
 	recordsWithOffsets,
+	rewriteCompaction,
 	user,
 } from "./resume-tail-fixture";
 
@@ -96,6 +97,42 @@ describe("another writer's append to a session read from its newest compaction o
 		}
 	}, 120_000);
 
+	it("reads the unloaded prefix when a conflict withholds an input to a legacy compaction", async () => {
+		using dir = TempDir.createSync("@omp-foreign-partial-conflict-");
+		const undo = deterministic();
+		const { file, newest, olderRequest } = await generateEveryKindSession(dir.path()).finally(undo);
+		await rewriteCompaction(file, newest, entry => {
+			delete entry.provenance;
+		});
+		const before = { ...sessionManager.SessionManager.transcriptLoads };
+		const manager = await sessionManager.SessionManager.open(file, dir.path(), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+		});
+		try {
+			expect(pathSince(before)).toBe("partial");
+			expect(JSON.stringify(manager.buildSessionContext().messages)).toContain("summary two");
+			expect(manager.getLoadedBranch().some(entry => entry.id === olderRequest)).toBe(false);
+			await appendByHand(file, {
+				type: "custom",
+				customType: "fork_conflict",
+				data: {
+					conflictId: "partial-prefix-conflict",
+					entryId: olderRequest,
+					journal: { path: file, sessionId: manager.getSessionId() },
+					linePosition: 0,
+				},
+			});
+			expect(await manager.takeInForeignWrites()).toBe(true);
+			expect(manager.isHistoryLoaded()).toBe(true);
+			expect(manager.getEntry(olderRequest)).toMatchObject({ customType: "withheld_entry" });
+			const rebuilt = JSON.stringify(manager.buildSessionContext().messages);
+			expect(rebuilt).toContain("the last request");
+			expect(rebuilt).not.toContain("summary two");
+		} finally {
+			await manager.close();
+		}
+	}, 120_000);
+
 	it("takes in a patch that also names an entry before the cut by its bytes alone, then reads the older entries for the request", async () => {
 		using dir = TempDir.createSync("@omp-foreign-partial-patch-");
 		const { file, manager } = await openPartly(dir.path());
@@ -107,7 +144,7 @@ describe("another writer's append to a session read from its newest compaction o
 			const newest = records.findLastIndex(record => record.entry.type === "compaction");
 			const isNote = (entry: (typeof records)[number]["entry"]): boolean =>
 				entry.type === "custom_message" && typeof entry.content === "string" && entry.content.startsWith("note ");
-			// A note before the cut (only in a summary: no request carries it) and one after it (in the context).
+			// A covered note before the cut and a note kept after the compaction.
 			const older = records.find((record, at) => at < newest && isNote(record.entry))?.entry;
 			const recent = records.findLast((record, at) => at > newest && isNote(record.entry))?.entry;
 			if (older?.type !== "custom_message" || recent?.type !== "custom_message") {
@@ -164,6 +201,7 @@ describe("another writer's append to a session read from its newest compaction o
 				recentSent: sent.includes(patchedRecent),
 				recentOldSent: new RegExp(`${recentText}(?![0-9])`).test(sent),
 				olderSent: sent.includes(patchedOlder),
+				staleSummarySent: sent.includes("summary two"),
 			};
 			await manager.loadHistory();
 			const loaded = manager.getEntry(older.id);
@@ -175,7 +213,8 @@ describe("another writer's append to a session read from its newest compaction o
 				named: [false, true],
 				recentSent: true,
 				recentOldSent: false,
-				olderSent: false,
+				olderSent: true,
+				staleSummarySent: false,
 				olderContent: patchedOlder,
 			});
 		} finally {

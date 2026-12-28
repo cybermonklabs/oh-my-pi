@@ -37,6 +37,7 @@ import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-ti
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import * as utils from "@oh-my-pi/pi-utils";
 import { getConfigRootDir, isRecord, setAgentDir, stringifyJson, TempDir } from "@oh-my-pi/pi-utils";
+import { viewSummary } from "@oh-my-pi/snapcompact";
 import { SQL } from "bun";
 import { installInMemoryRelay, uninstallInMemoryRelay } from "../collab/helpers/in-memory-relay";
 import { failNextReads, plainYml, settledClock, sourceReadWarnings, YML_MARKER } from "../helpers/masker-sources";
@@ -1318,7 +1319,8 @@ const SNAPCOMPACT_SLOT: StoredRecord = {
 	textHead: "plain head",
 	textTail: "plain tail",
 	withoutThinking: {
-		summary: "plain summary",
+		summary: viewSummary("plain summary", "plain rendered summary", true),
+		renderedSummary: "plain rendered summary",
 		archive: {
 			frames: [
 				{
@@ -1334,7 +1336,7 @@ const SNAPCOMPACT_SLOT: StoredRecord = {
 			],
 			totalChars: 1,
 			truncatedChars: 0,
-			text: "plain inner archive",
+			text: "plain archive",
 		},
 	},
 };
@@ -2688,7 +2690,7 @@ const KEEP_ROWS: readonly KeepRow[] = [
 	{
 		rule: "KR9",
 		position: "a snapcompact slot",
-		record: COMPACTION_ENTRY,
+		record: { ...COMPACTION_ENTRY, summary: "plain summary" },
 		shape: "preserveData.snapcompact",
 		kept: [
 			"frames.0.data",

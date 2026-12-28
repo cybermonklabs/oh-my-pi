@@ -105,8 +105,12 @@ function gptAssistant(text: string): AssistantMessage {
 	};
 }
 
-/** A session file whose newest compaction is an OpenAI remote compaction: gpt-5.4 reads it, Claude reads behind it. */
-async function seedSession(dir: TempDir): Promise<string> {
+/**
+ * A session file whose newest compaction is an OpenAI remote compaction: gpt-5.4 reads it, Claude reads behind it. Its
+ * writer closes, so the session that opens the file writes it. A `held` writer keeps the journal and is returned, for the
+ * caller to close: the session that opens the file then goes on in a sibling.
+ */
+async function seedSession(dir: TempDir, held = false): Promise<{ file: string; writer?: SessionManager }> {
 	const seed = SessionManager.create(dir.path(), dir.join("sessions"));
 	seed.appendMessage({ role: "user", content: FACT, timestamp: Date.now() });
 	const compactedId = seed.appendMessage(gptAssistant(FACT_REPLY));
@@ -128,7 +132,9 @@ async function seedSession(dir: TempDir): Promise<string> {
 	await seed.flush();
 	const file = seed.getSessionFile();
 	if (!file) throw new Error("Expected a persisted seed session");
-	return file;
+	if (held) return { file, writer: seed };
+	await seed.close();
+	return { file };
 }
 
 describe("the request after a model switch across a compaction boundary", () => {
@@ -139,17 +145,19 @@ describe("the request after a model switch across a compaction boundary", () => 
 
 	/**
 	 * Prompts a session on `start` whose first reply calls `read` and is held open until `whileStreaming` returns; every
-	 * later request gets a text reply. Returns every request the gateway received, in order.
+	 * later request gets a text reply. Returns every request the gateway received, in order. With `heldSeed`, the seed's
+	 * writer keeps the journal through the run, and `heldSeed` gets the session and that writer once the session is idle.
 	 */
 	async function runWithSwitch(
 		start: Route,
 		whileStreaming: (session: AgentSession) => Promise<void>,
 		extensions: ExtensionFactory[] = [],
+		heldSeed?: (session: AgentSession, writer: SessionManager) => void,
 	): Promise<SentRequest[]> {
 		using dir = TempDir.createSync("@pi-model-switch-no-resend-");
 		await Bun.write(dir.join("models.yml"), MODELS_YML);
 		await Bun.write(dir.join("sample.txt"), "alpha\n");
-		const sessionFile = await seedSession(dir);
+		const { file: sessionFile, writer } = await seedSession(dir, heldSeed !== undefined);
 		const requests: SentRequest[] = [];
 		const firstArrived = Promise.withResolvers<void>();
 		const firstReleased = Promise.withResolvers<void>();
@@ -206,10 +214,12 @@ describe("the request after a model switch across a compaction boundary", () => 
 			firstReleased.resolve();
 			await run;
 			await session.waitForIdle();
+			if (heldSeed && writer) heldSeed(session, writer);
 			return requests;
 		} finally {
 			firstReleased.resolve();
 			await session.dispose();
+			await writer?.close();
 			authStorage.close();
 		}
 	}
@@ -283,6 +293,37 @@ describe("the request after a model switch across a compaction boundary", () => 
 		const steerAt = turnsOf(next).findIndex(turn => JSON.stringify(turn).includes(STEER));
 		expect(steerAt).toBe(turnsOf(next).length - 1);
 		expect(steerAt).toBeGreaterThan(turnWith(next, "function_call_output"));
+	}, 60_000);
+
+	// A session that opens a journal another writer holds goes on in a sibling with a debt to that journal, and a summary
+	// that crosses a debt is invalid until a compaction regenerates it: a request sends the turns it covered instead.
+	it("a Claude run's /model gpt-5.4 choice on a session another writer holds: gpt-5.4's first request sends the compacted turn once and no compaction", async () => {
+		const requests = await runWithSwitch(
+			"claude",
+			session => chooseModel(session, "gpt"),
+			[],
+			(session, writer) => {
+				// Preconditions: the session went on in a sibling of the held journal, where its compaction crossed the debt.
+				expect(session.sessionManager.getSessionFile()).not.toBe(writer.getSessionFile());
+				expect(session.sessionManager.getHeader()?.parentSession).toBe(writer.getSessionId());
+				expect(session.sessionManager.getInvalidCompactionIds().size).toBe(1);
+			},
+		);
+		expect(requests).toHaveLength(2);
+		const [first, next] = requests as [SentRequest, SentRequest];
+		expect(first.body.model).toBe("claude-opus-5-5");
+		expect(copiesOf(first, FACT)).toBe(1);
+		expect(next.body.model).toBe("gpt-5.4");
+		expect(blocksOfType(turnsOf(next), "compaction")).toHaveLength(0);
+		expect(copiesOf(next, "opaque-native-state")).toBe(0);
+		expect(copiesOf(next, "Remote compaction preserved provider-native history.")).toBe(0);
+		expect(copiesOf(next, FACT)).toBe(1);
+		expect(copiesOf(next, FACT_REPLY)).toBe(1);
+		expect(copiesOf(next, "Post-compaction reply.")).toBe(1);
+		expect(copiesOf(next, PROMPT)).toBe(1);
+		expect(blocksOfType(turnsOf(next), "function_call")).toHaveLength(1);
+		expect(blocksOfType(turnsOf(next), "function_call_output")).toHaveLength(1);
+		expect(turnWith(next, "function_call_output")).toBe(turnsOf(next).length - 1);
 	}, 60_000);
 
 	// The session refits its model when the registry refreshes that model's row (`#refreshActiveModelDescription`): a

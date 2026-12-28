@@ -10,6 +10,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { isColdEntry } from "@oh-my-pi/pi-coding-agent/session/cold-entries";
 import { ColdEntryStore } from "@oh-my-pi/pi-coding-agent/session/cold-entry-store";
+import { COMPACTION_INVALIDATED_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/compaction-provenance";
 import {
 	describePendingToolCalls,
 	SESSION_EXIT_CUSTOM_TYPE,
@@ -255,7 +256,7 @@ describe("readers of the recent turns read no older body", () => {
 		expect(cold).toEqual(await exitRecord(false));
 	});
 
-	it("elides a block of an entry before the cut, which goes back to the store with the placeholder", async () => {
+	it("elides a block of an entry before the cut, which invalidates the compaction and keeps the entry whole with the placeholder", async () => {
 		using dir = TempDir.createSync("@omp-cold-readers-");
 		const fence = `\`\`\`ts\n${"const value = compute(a, b, c, d, e);\n".repeat(200)}\`\`\``;
 		// A compaction that names a kept entry off the branch cuts at itself, and the shake boundary it gives
@@ -301,17 +302,35 @@ describe("readers of the recent turns read no older body", () => {
 		const result = await session.shake("elide");
 
 		expect(result.blocksDropped).toBe(1);
-		expect(isColdEntry(a1)).toBe(true);
+		// The elide is the session's own edit of `a1`, an entry `c1` summarized: the write that lands it also writes
+		// `compaction_invalidated` for `c1`, and `c1` is invalid on every surface, so the request sends the entries it
+		// summarized (design 5.4a). The context reads `a1`, which stays whole.
+		expect([...sessionManager.getInvalidCompactionIds()]).toEqual(["c1"]);
+		expect(isColdEntry(a1)).toBe(false);
 		const text = (entry: typeof a1) =>
 			entry.type === "message" && entry.message.role === "assistant"
 				? entry.message.content.map(block => (block.type === "text" ? block.text : "")).join("")
 				: "";
 		expect(text(a1)).not.toContain("const value = compute");
+		const sent = JSON.stringify(session.messages);
+		expect(sent).toContain(JSON.stringify(text(a1)).slice(1, -1));
+		expect(sent).not.toContain(`c1 ${BODY}`);
 		const persisted = await open(file, false);
 		const persistedA1 = persisted.getEntry("a1");
+		const persistedInvalid = [...persisted.getInvalidCompactionIds()];
 		await persisted.close();
 		if (!persistedA1) throw new Error("persisted a1 missing");
 		expect(text(persistedA1)).toBe(text(a1));
+		expect(persistedInvalid).toEqual(["c1"]);
+		// The marker is stored, ahead of the patch record, so a later fold of that record keeps `c1` invalid.
+		const stored = (await Bun.file(file).text())
+			.trim()
+			.split("\n")
+			.map(line => JSON.parse(line) as { customType?: unknown; data?: unknown });
+		expect(stored.filter(line => line.customType !== undefined).map(line => [line.customType, line.data])).toEqual([
+			[COMPACTION_INVALIDATED_CUSTOM_TYPE, { compactionIds: ["c1"] }],
+			["entry_patch", expect.anything()],
+		]);
 	});
 
 	/**

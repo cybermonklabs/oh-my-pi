@@ -297,8 +297,15 @@ describe("resume-record equivalence with independent readers", () => {
 			),
 		).toBeDefined();
 		s.appendCustomEntry("tool_result_prune", { results: [{ entryId: todo, notice: "pruned", prunedAt: NOW }] });
+		// The prune targets an entry the compaction summarized, which makes the compaction invalid (design 5.4a).
+		expect([...s.getInvalidCompactionIds()]).toEqual([c]);
 		await s.patchEntries([{ entryId: note, entry: { content: "patched" } }]);
-		const v = view(s, c);
+		// Invalid on every surface: a reader gets a placeholder in its place, which carries no resume record.
+		expect([...s.getInvalidCompactionIds()]).toEqual([c]);
+		expect(s.getEntry(c)).toMatchObject({ id: c, type: "custom", customType: "invalidated_compaction" });
+		expect(s.getEntry(c)).not.toHaveProperty("resume");
+		const all = s.getEntries();
+		const v = { all, path: s.getBranch(), fileCut: all.findIndex(entry => entry.id === v0.all[v0.fileCut]!.id) };
 		// Its states folded those entries as they were: no reducer starts from it.
 		expect(
 			reducerResumeBase(

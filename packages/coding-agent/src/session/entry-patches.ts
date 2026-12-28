@@ -105,6 +105,7 @@ import {
 	maskSessionEntry,
 	maskStoredData,
 } from "./session-entry-mask";
+import { observeSessionRead } from "./session-reader-census";
 
 // The record's own vocabulary lives in `@oh-my-pi/pi-utils/entry-patches`, with the
 // apply logic every package shares; the SDK publishes it from here, as it always has.
@@ -237,6 +238,7 @@ export function setPatchedFields(entry: SessionEntry, patch: EntryPatch): void {
  * Returns whether any field was set.
  */
 export function applyEntryPatches(entries: readonly FileEntry[], targets?: EntryPatchTargets): boolean {
+	observeSessionRead("applyEntryPatchesWrapper");
 	return applyPatchRecords(entries, { ...SESSION_ENTRY_PATCH_HOOKS, targets });
 }
 

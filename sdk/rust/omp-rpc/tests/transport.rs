@@ -1381,6 +1381,57 @@ fn subagent_reply(file: &str, from_byte: i64, next_byte: i64, entries: Vec<Value
 	json!({"sessionFile": file, "fromByte": from_byte, "nextByte": next_byte, "reset": false, "entries": entries, "messages": messages})
 }
 
+#[test]
+fn get_subagent_messages_keeps_the_projected_reset_messages() {
+	let (client, _events, mut server) = connect(ready_v1(), Vec::new());
+	let script = thread::spawn(move || {
+		let request = server.expect("get_subagent_messages");
+		assert_eq!(request["fromByte"], 100);
+		assert_eq!(request["projectionRevision"], "");
+		let held = json!({
+			"type": "custom_message", "customType": "withheld_entry", "id": "held",
+			"parentId": null, "timestamp": "t", "content": "held is withheld", "display": true
+		});
+		let mut reply = subagent_reply("/s.jsonl", 0, 175, vec![
+			held,
+			user_entry("visible", Some("held"), "visible neighbor"),
+		]);
+		reply["reset"] = json!(true);
+		reply["projectionRevision"] = json!("conflict");
+		reply["messages"].as_array_mut().unwrap().insert(
+			0,
+			json!({
+				"role": "custom", "customType": "withheld_entry", "content": "held is withheld",
+				"timestamp": 1, "display": true
+			}),
+		);
+		server.respond(&request, reply);
+		server
+	});
+	let read = client
+		.get_subagent_messages(&GetSubagentMessagesCommand {
+			session_file: Some("/s.jsonl".into()),
+			from_byte: Some(100),
+			projection_revision: Some(String::new()),
+			..GetSubagentMessagesCommand::default()
+		})
+		.unwrap();
+	drop(script.join().unwrap());
+
+	assert!(read.reply.reset);
+	assert_eq!(read.reply.projection_revision.as_deref(), Some("conflict"));
+	assert_eq!(read.reply.entries[0]["id"], "held");
+	let messages = serde_json::to_value(&read.reply.messages).unwrap();
+	assert!(
+		messages
+			.as_array()
+			.unwrap()
+			.iter()
+			.any(|message| message["content"] == "visible neighbor")
+	);
+	assert_eq!(messages[0]["customType"], "withheld_entry");
+}
+
 fn ids_and_parents(entries: &[Map<String, Value>]) -> Vec<(Value, Value)> {
 	entries
 		.iter()
@@ -1428,6 +1479,7 @@ fn get_subagent_messages_returns_the_patch_of_a_later_record() {
 		subagent_id: None,
 		session_file: Some(file.to_owned()),
 		from_byte,
+		..GetSubagentMessagesCommand::default()
 	};
 	let mut first = client
 		.get_subagent_messages(&command("/s.jsonl", None))
@@ -1496,6 +1548,7 @@ fn get_subagent_messages_applies_a_record_within_its_reply() {
 		subagent_id: None,
 		session_file: Some(file.to_owned()),
 		from_byte,
+		..GetSubagentMessagesCommand::default()
 	};
 	let read = client
 		.get_subagent_messages(&command("/s.jsonl", Some(100)))
@@ -1560,6 +1613,7 @@ fn get_subagent_messages_relinks_past_a_record_that_ended_an_earlier_reply() {
 		subagent_id: None,
 		session_file: Some(file.to_owned()),
 		from_byte,
+		..GetSubagentMessagesCommand::default()
 	};
 	let mut reads = Vec::new();
 	for (file, from_byte) in [

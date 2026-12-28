@@ -971,7 +971,21 @@ for (const backend of backends) {
 				creator.appendMessage({ role: "user", content: `${turn}: ${older}`, timestamp: Date.now() });
 			}
 			const keptId = creator.appendMessage({ role: "user", content: "seed kept prompt", timestamp: Date.now() });
-			const slot = { probe: "archive" };
+			// A text-only archive, and a no-reasoning variant of it whose rendered part shows the summary it was built from.
+			const archiveText = "¶ai: SEED ARCHIVE";
+			const slot = { frames: [], totalChars: archiveText.length, truncatedChars: 0, text: archiveText };
+			const variantText = snapcompact.archiveTextWithoutThinking(slot);
+			const variant = {
+				renderedSummary: "VARIANT",
+				summary: snapcompact.viewSummary("SEED SUMMARY", "VARIANT", true),
+				archive: {
+					frames: [],
+					totalChars: variantText.length,
+					truncatedChars: 0,
+					text: variantText,
+					textHead: variantText,
+				},
+			};
 			const compactionId = creator.appendCompaction("SEED SUMMARY", "Earlier work.", keptId, 100, {
 				preserveData: { [snapcompact.PRESERVE_KEY]: slot },
 			});
@@ -1004,7 +1018,7 @@ for (const backend of backends) {
 					{
 						entryId: compactionId,
 						entry: {
-							preserveData: { [snapcompact.PRESERVE_KEY]: { ...slot, withoutThinking: { summary: "VARIANT" } } },
+							preserveData: { [snapcompact.PRESERVE_KEY]: { ...slot, withoutThinking: variant } },
 						},
 					},
 				],
@@ -1400,7 +1414,7 @@ for (const backend of backends) {
 				}
 				await manager.flush();
 				expect(payloads).toHaveLength(2);
-				expect(payloads.every(payload => payload.includes(localReply))).toBe(true);
+				expect(payloads.every(payload => payload.includes(foreignReply))).toBe(true);
 				const original = await storage.readText(file);
 				expect(original).toContain(foreignReply);
 				expect(original).toContain(thinking);

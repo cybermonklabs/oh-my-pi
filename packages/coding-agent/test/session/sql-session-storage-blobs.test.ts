@@ -67,6 +67,10 @@ const REF_DELETE = /^DELETE FROM \S*_refs WHERE path = /;
 const BLOB_SHARE_LOCK = /^SELECT sha256 FROM \S*_blobs WHERE .* (?:FOR SHARE|LOCK IN SHARE MODE)$/;
 /** An exclusive lock on blob rows. */
 const BLOB_EXCLUSIVE_LOCK = /^SELECT sha256 FROM \S*_blobs WHERE .* FOR UPDATE$/;
+/** The index hint of a directory delete's lock of session rows on MySQL and MariaDB, as a pattern. */
+const FORCED = "(?: FORCE INDEX \\(PRIMARY\\))?";
+/** The move of a path's parts to another path (on MySQL and MariaDB with the primary key forced). */
+const PARTS_RENAME = /^UPDATE \S*_parts(?: FORCE INDEX \(PRIMARY\))? SET path\b/;
 
 function sha256(data: Buffer): string {
 	return new Bun.SHA256().update(data).digest("hex");
@@ -1049,8 +1053,8 @@ describe("session blobs in the SQL session storage", () => {
 				);
 			}
 
-			// A planter cannot make an operator class or a collation in `pg_catalog` (it needs catalog
-			// modification), so the audit refuses an index entry whose operator class or collation is in another
+			// A planter cannot make an operator class in `pg_catalog` (it needs catalog
+			// modification), so the audit refuses an index entry whose operator class is in another
 			// schema, and that namespace test is the whole of it: PostgreSQL's own non-default classes run
 			// PostgreSQL's code and are kept. `text_pattern_ops`, the standard remedy for `LIKE 'prefix%'` on a
 			// non-C database, is `opcdefault = f` with its support functions in `pg_catalog`, so it is accepted —
@@ -1178,8 +1182,8 @@ describe("session blobs in the SQL session storage", () => {
 			// reserved connection's 2 s `lock_wait_timeout` is what ends it. On a pooled connection, at a pool of
 			// one, the open's 10 s cutoff released the step while its statement kept the only connection, and
 			// everything after queued behind it for that whole wait. The open now runs on a connection of its own,
-			// bounded there and closed when it ends, so at one connection the store opens and deletes with the
-			// table locked.
+			// bounded there and given back with its waits set back when it ends, so at one connection the store opens
+			// and deletes with the table locked.
 			it.skipIf(adapter !== "mysql")(
 				"opens and deletes at a one-connection pool while another client holds the kept table locked",
 				async () => {
@@ -1218,6 +1222,47 @@ describe("session blobs in the SQL session storage", () => {
 					// The lock is gone, so the kept table can be read: the open recorded nothing, since its probe
 					// could not write the table.
 					expect(await keptHashes(db)).toEqual([]);
+				},
+				60_000,
+			);
+
+			// The kept open sets its reserved connection's two lock waits to 2 s, so it reads them first and sets them
+			// back before it gives the connection back to the pool: the pool's next caller gets the connection as the
+			// client left it. Closed instead, a client's one connection came back new, at the server's defaults, and
+			// lost what the client had set on it: a READ COMMITTED connection read at REPEATABLE READ after a store
+			// started on it, and a wait the client had shortened was the server's again.
+			it.skipIf(adapter !== "mysql")(
+				"gives a one-connection pool its connection back with the client's own lock waits and isolation level",
+				async () => {
+					await using db = await openLeaseDb(adapter, url ?? "");
+					await db.open();
+					const client = new SQL({ url: db.dsn, max: 1 });
+					const session = async (): Promise<Record<string, string>> => {
+						const [row] = (await client.unsafe(
+							"SELECT CONNECTION_ID() AS id, @@SESSION.innodb_lock_wait_timeout AS innodb_wait, " +
+								"@@SESSION.lock_wait_timeout AS lock_wait, @@SESSION.transaction_isolation AS level",
+						)) as Array<Record<string, unknown>>;
+						return Object.fromEntries(Object.entries(row ?? {}).map(([key, value]) => [key, String(value)]));
+					};
+					try {
+						await client.unsafe("SET SESSION innodb_lock_wait_timeout = 7");
+						await client.unsafe("SET SESSION lock_wait_timeout = 11");
+						await client.unsafe("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED");
+						const before = await session();
+						await SqlSessionStorage.create({
+							client,
+							table: db.table,
+							leaseTable: db.leaseTable,
+							createTable: false,
+							claims: false,
+						});
+						expect({ before, after: await session() }).toEqual({
+							before: { id: before.id, innodb_wait: "7", lock_wait: "11", level: "READ-COMMITTED" },
+							after: before,
+						});
+					} finally {
+						await client.end();
+					}
 				},
 				60_000,
 			);
@@ -1605,7 +1650,7 @@ describe("session blobs in the SQL session storage", () => {
 				await storage.writeLinesAtomic(file, body.split(/(?<=\n)/));
 				await storage.drain();
 				// The staged swap ran: its rename of the staging parts is the only `UPDATE … SET path` here.
-				expect(queries.filter(query => /^UPDATE \S*_parts SET path\b/.test(query))).toHaveLength(1);
+				expect(queries.filter(query => PARTS_RENAME.test(query))).toHaveLength(1);
 				expect((await db.row(file))?.content).toBe(body);
 				const refs = await db.sql(`SELECT sha256 FROM ${db.table}_refs WHERE path = @1`, [file]);
 				expect(refs.map(row => String(row.sha256))).toEqual([sha256(named)]);
@@ -1639,7 +1684,7 @@ describe("session blobs in the SQL session storage", () => {
 				expect((await db.row(file))?.content).toBe("");
 				// The swap ran (its look at the staged parts), and renamed nothing.
 				expect(queries.filter(query => /AS len FROM \S*_parts WHERE path = /.test(query))).toHaveLength(1);
-				expect(queries.filter(query => /^UPDATE \S*_parts SET path\b/.test(query))).toEqual([]);
+				expect(queries.filter(query => PARTS_RENAME.test(query))).toEqual([]);
 			});
 
 			// A copy (`copyTranscript`, as a session's subagent transcripts are copied to a fork) appends the source's
@@ -2807,7 +2852,9 @@ describe("session blobs in the SQL session storage", () => {
 						wrap: client => {
 							gate = gatedClient(
 								deadlockLog(client, deadlocks),
-								new RegExp(`^SELECT path FROM \\S*\\b${db.table}\\b WHERE path IN \\(.*FOR UPDATE$`),
+								new RegExp(
+									`^SELECT path(?:, mtime_ms)? FROM \\S*\\b${db.table}\\b${FORCED} WHERE path IN \\(.*FOR UPDATE$`,
+								),
 								"after",
 							);
 							return gate.client;
@@ -3103,7 +3150,9 @@ describe("session blobs in the SQL session storage", () => {
 						wrap: client => {
 							gate = gatedClient(
 								client,
-								new RegExp(`^SELECT path FROM \\S*\\b${db.table} WHERE path IN \\(.* FOR UPDATE$`),
+								new RegExp(
+									`^SELECT path(?:, mtime_ms)? FROM \\S*\\b${db.table}${FORCED} WHERE path IN \\(.* FOR UPDATE$`,
+								),
 							);
 							return gate.client;
 						},

@@ -552,6 +552,7 @@ import {
 	sanitizeAssistantForReparentedHistory,
 	USER_INTERRUPT_LABEL,
 	VIBE_MODE_CONTEXT_MESSAGE_TYPE,
+	copyEntryProvenance,
 	invalidateConvertToLlmArrayCache,
 	markProjectedEntry,
 	projectedEntryId,
@@ -605,7 +606,7 @@ import {
 	isOrphanedSyntheticResult,
 	isTranscriptEntry,
 } from "./session-context";
-import { samePreserveDataBesideVariant } from "./compaction-summary-entry";
+import { compactionSummaryEntry, samePreserveDataBesideVariant } from "./compaction-summary-entry";
 import { CONTEXT_NOTES_ENTRY_TYPE } from "./context-notes";
 import {
 	type CacheRefreshOutcome,
@@ -651,6 +652,7 @@ import { SessionHandoff, type SessionHandoffHost } from "./session-handoff";
 import {
 	COMPACTION_CHECK_NONE,
 	createCodexCompactionContext as createMaintenanceCodexCompactionContext,
+	type DropImagesOptions,
 	SessionMaintenance,
 	type SessionMaintenanceHost,
 	type StagedReleaseMessage,
@@ -698,6 +700,7 @@ import {
 	sessionMessagePersistenceKey,
 	turnPersistenceReducer,
 } from "./turn-persistence";
+import { WITHHELD_ENTRY_CUSTOM_TYPE, withheldPlaceholderText } from "./withheld";
 import {
 	MODEL_FALLBACK_NOTICE_TYPE,
 	type RequestBodyReadTimeoutRecovery,
@@ -1321,6 +1324,12 @@ type FailureRoute = {
 	end: number | undefined;
 	readonly stopState: AgentRunStopState;
 	readonly deferredEnd: DeferredAgentEnd;
+	/**
+	 * Where the stored branch ends once the messages its run emitted are stored, before any write queued after the end
+	 * began, also for its resumes: the failed turn is written only while the branch still ends there
+	 * ({@link AgentSession} `#appendEndFailure`).
+	 */
+	readonly branchEnd: Promise<string | undefined> | undefined;
 	readonly ttsrAbortPendingAtAgentEnd: boolean;
 	readonly emptyOutputRecovery: "continue" | "terminal" | undefined;
 	readonly activeGoal: boolean;
@@ -2498,6 +2507,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * ({@link SessionManager.onForeignEntryPatches}), held until the live messages' copies of them are updated.
 	 */
 	#foreignPatches: { sessionId: string; entryIds: Set<string> } | undefined;
+	#withheldChangeRevision = 0;
 	/**
 	 * A refresh for {@link #foreignPatches}, {@link #foreignReplayChanged} or {@link #foreignReloadReplay} waits on a
 	 * settle (a transition, a run).
@@ -5400,7 +5410,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			retainsAppendOnlyPrefix: () => this.#appendOnlyResponses.retainsPrefix(),
 			getContextAnswer: reader => this.#stats.getContextAnswer(reader),
 			shake: (mode, options) => this.shake(mode, options),
-			dropImages: () => this.dropImages(),
+			dropImages: options => this.dropImages(options),
 			applyPendingPrompt: label => this.applyPendingPrompt(label),
 			takeInForeignWrites: async () => {
 				await this.#takeInForeignWrites();
@@ -5486,6 +5496,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A patch another writer made, which a write of this session took in, reaches the live messages' copies.
 		this.addDisposer(
 			this.sessionManager.onForeignEntryPatches((entryIds, before) => this.#noteForeignPatches(entryIds, before)),
+		);
+		let priorConflicts = new Set(this.sessionManager.listWithheldEntries().map(entry => entry.conflictId));
+		this.addDisposer(
+			this.sessionManager.onWithheldChange(({ withheld }) => {
+				const nextConflicts = new Set(withheld.map(entry => entry.conflictId));
+				const changed =
+					nextConflicts.size !== priorConflicts.size ||
+					[...nextConflicts].some(conflictId => !priorConflicts.has(conflictId));
+				if (!changed) return;
+				this.#withheldChangeRevision++;
+				this.#foreignReloadReplay = this.sessionManager.getSessionId();
+				this.#armForeignPatchRefresh(Promise.resolve());
+				for (const { entryId, conflictId } of withheld) {
+					if (!priorConflicts.has(conflictId))
+						this.emitNotice("warning", withheldPlaceholderText(entryId), "withheld");
+				}
+				priorConflicts = nextConflicts;
+			}),
 		);
 		// A request past the cap mid-run stops the run before it is sent: no turn opens, nothing is billed. The gate is
 		// registered only while a cap is set. A registered gate leaves a user abort before the next request as it is: the
@@ -8268,6 +8296,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				: undefined;
 		// The end routine this agent_end runs in ({@link #dispatchAgentEvent}): its retry decisions carry this token.
 		const endToken = event.type === "agent_end" ? this.#recovery.currentEnd : undefined;
+		// Where the stored branch ends once this run's own messages are stored ({@link FailureRoute} `branchEnd`): read
+		// in a reaction on the persistence tail registered now, before any await, so it runs after every write queued
+		// so far (the run's input and its replies, still being written as its end begins) and before any write queued
+		// later.
+		const branchEnd =
+			event.type === "agent_end"
+				? this.#messageEndPersistenceTail.then(() => this.#recovery.storedBranchEnd())
+				: undefined;
 		if (event.type === "agent_end") {
 			if (endReply) this.#lastAssistantReply = undefined;
 			stopState.deferredEnd = undefined;
@@ -8940,8 +8976,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// tool_result and corrupts message history. The handler also
 			// schedules its own retry, so a real empty stop never needs the
 			// active-goal threshold pre-empt below.
-			// A cancelled end decides nothing: no empty-stop prune, reminder or continuation, nor anything after.
+			// A cancelled end decides nothing: no empty-stop prune, reminder or continuation, nor anything after. Its
+			// failure is still the turn's outcome, recorded as the route's cancelled exits record it.
 			if (endToken !== undefined && this.#recovery.isEndCancelled(endToken)) {
+				await this.#writeFailureRecord(msg, branchEnd);
 				await stop("aborted");
 				return;
 			}
@@ -8970,6 +9008,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					end: endToken,
 					stopState,
 					deferredEnd: end,
+					branchEnd,
 					ttsrAbortPendingAtAgentEnd,
 					emptyOutputRecovery,
 					activeGoal,
@@ -8998,7 +9037,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		for (let index = ROUTE_STEPS.indexOf(from.step); index < ROUTE_STEPS.length; index++) {
 			// A cancelled end decides nothing: it stops before any step's effect.
 			if (this.#routeCancelled(route)) {
-				await this.#routeStop(route, "aborted");
+				await this.#routeCancelledStop(route);
 				return;
 			}
 			const result = await this.#runRouteStep(route, ROUTE_STEPS[index]!, checkpoint);
@@ -9026,6 +9065,44 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Publishes the end as stopped: also after a continuing publication, as a deferred end can. */
 	#routeStop(route: FailureRoute, stop: StopRoute): Promise<void> {
 		return this.#settleStoppedAgentEnd(route.stopState, route.deferredEnd, stop);
+	}
+
+	/** Publishes a cancelled end as stopped, after the record of the failure it ends ({@link #writeFailureRecord}). */
+	async #routeCancelledStop(route: FailureRoute): Promise<void> {
+		await this.#writeFailureRecord(route.msg, route.branchEnd);
+		await this.#routeStop(route, "aborted");
+	}
+
+	/**
+	 * The writer of the failed turn a run's end leaves: a content-less error turn is not written at its message_end,
+	 * and without this the session file stops at the turn's input and the provider's error is lost (#6249). The
+	 * terminal step writes it, and so does an end a stop or a retry cancellation cut short, at any step: a cancelled
+	 * end decides nothing (no retry, prune, compaction, continuation or stop hook), but the failure it ends is still the
+	 * turn's outcome. Nothing is written for a classifier refusal or a content-less context overflow (persisted, one
+	 * would replay an empty assistant turn on reload); a payload refusal a blocked compaction ends is written by its
+	 * step ({@link #appendEndFailure}).
+	 */
+	async #writeFailureRecord(msg: AssistantMessage, branchEnd: Promise<string | undefined> | undefined): Promise<void> {
+		if (this.#recovery.isClassifierRefusal(msg) || AIError.isContextOverflow(msg, this.model?.contextWindow ?? 0)) {
+			return;
+		}
+		await this.#appendEndFailure(msg, branchEnd);
+	}
+
+	/**
+	 * Appends the failed turn a run's end leaves, the one way every write of that end goes. Idempotent, and a no-op for
+	 * a turn with content. Nothing is written for a failed turn whose stop record a retry close took (that close writes
+	 * it with its abort record), or once the stored branch no longer ends where it ended once the run's own messages
+	 * were stored (`branchEnd`): appended after a newer turn's input, the old failure would read as that turn's outcome,
+	 * as a saga close's would. Both are read just before the append, after every wait (a compaction check, the request
+	 * capture).
+	 */
+	async #appendEndFailure(msg: AssistantMessage, branchEnd: Promise<string | undefined> | undefined): Promise<void> {
+		const end = await branchEnd;
+		await this.#recovery.persistTerminalEmptyErrorTurn(
+			msg,
+			() => !this.#recovery.stopRecordTaken(msg) && this.#recovery.storedBranchEnd() === end,
+		);
 	}
 
 	/** Whether the routine's end (or resume) was cancelled: it then decides nothing more. */
@@ -9078,7 +9155,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			case "parked":
 				return "parked";
 			case "cancelled":
-				await this.#routeStop(route, "aborted");
+				await this.#routeCancelledStop(route);
 				return "done";
 			case "decided-elsewhere":
 				await this.#routeDecidedElsewhere(route);
@@ -9195,7 +9272,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (msg.stopReason !== "error") return "next";
 				const decision = this.#recovery.decideTerminal(route.order, route.end);
 				if (decision === "cancelled") {
-					await this.#routeStop(route, "aborted");
+					await this.#routeCancelledStop(route);
 					return "done";
 				}
 				if (decision !== "superseded") return "next";
@@ -9223,7 +9300,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (result !== "declined") return this.#afterRoutePolicy(route, result);
 		}
 		if (route.end !== undefined && this.#recovery.isEndCancelled(route.end)) {
-			await this.#routeStop(route, "aborted");
+			await this.#routeCancelledStop(route);
 			return "done";
 		}
 		route.log("active-goal-pre-empt-checkCompaction");
@@ -9231,18 +9308,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#trackPostPromptTask(compactionTask);
 		const compactionResult = await compactionTask;
 		if (this.#routeCancelled(route)) {
-			await this.#routeStop(route, "aborted");
+			await this.#routeCancelledStop(route);
 			return "done";
 		}
 		route.compactionResult = compactionResult;
 		route.checkedCompaction = true;
 		if (!compactionResult.continuationScheduled && !compactionResult.automaticContinuationBlocked) return "next";
 		// Early return skips the error tail; persist the terminal 413 so the JSONL records why the goal stopped (#9235).
+		// The compaction check awaited: a newer turn's input may end the branch now ({@link #appendEndFailure}).
 		if (
 			compactionResult.automaticContinuationBlocked &&
 			(AIError.isPayloadRejection(msg) || !AIError.isContextOverflow(msg, this.model?.contextWindow ?? 0))
 		) {
-			await this.#recovery.persistTerminalEmptyErrorTurn(msg);
+			await this.#appendEndFailure(msg, route.branchEnd);
 		}
 		// Like the error tail it skips: a dead end that took the stored turn out of the live context
 		// records the drop, so a rebuild drops the turn too.
@@ -9323,15 +9401,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#recovery.isClassifierRefusal(msg)) {
 			this.#prunedTerminalFailure = msg;
 			this.#recovery.removeAssistantMessageFromActiveContext(msg);
-		} else if (!AIError.isContextOverflow(msg, this.model?.contextWindow ?? 0)) {
-			// No retry, fallback, or compaction continuation fired: this errored
-			// turn ends the run. #persistSessionMessageIfMissing dropped it as an
-			// empty error turn, so record it here — otherwise the JSONL stops at
-			// the last tool result and the provider's errorMessage is lost (#6249).
-			// Idempotent and a no-op for non-empty turns. Content-less overflow
-			// rejections stay live-UI only per the auto-compaction progress guard:
-			// persisting one would replay an empty assistant turn on reload.
-			await this.#recovery.persistTerminalEmptyErrorTurn(msg);
+		} else {
+			// No retry, fallback, or compaction continuation fired: this errored turn ends the run, and its record is
+			// written here, before the cancel checks below (#6249).
+			await this.#writeFailureRecord(msg, route.branchEnd);
 		}
 		this.#recovery.releaseRetry(route.end);
 
@@ -9351,8 +9424,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return;
 		}
 		const compactionResult = route.compactionResult;
+		// The compaction check awaited: a newer turn's input may end the branch now ({@link #appendEndFailure}).
 		if (compactionResult.automaticContinuationBlocked && AIError.isPayloadRejection(msg)) {
-			await this.#recovery.persistTerminalEmptyErrorTurn(msg);
+			await this.#appendEndFailure(msg, route.branchEnd);
 		}
 		// A dead end or a terminal timeout that took the stored turn out of the live context leaves no retry to
 		// record it: record the drop, so a rebuild drops the turn too.
@@ -12749,6 +12823,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#maintenance.clearPrefixToolCalls();
 		// The newest request's arm holds a copy of the messages; the warmer let go of its own at dispose's cancel.
 		this.#lastRequestArm = undefined;
+		// The last replies the session holds by reference: the one the turn end links the loop's own object to
+		// (#linkLoopReply), and the newest one a kept retry failure is ordered against (retryFailureOutranks).
+		this.#lastAssistantSnapshot = undefined;
+		this.#lastReply = undefined;
 	}
 
 	/** Close this session's edit stores after the terminal dispose flush, on every dispose path. */
@@ -13781,7 +13859,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (
 			model &&
 			isAppendOnlyModel(model) &&
-			(replacesPrefix || this.#tools.appendOnlyPrompt.hasReasoningBoundary(model)) &&
+			(replacesPrefix ||
+				this.#tools.appendOnlyPrompt.hasReasoningBoundary(model) ||
+				this.sessionManager.listWithheldEntries().length > 0) &&
 			context.messages.some(
 				message =>
 					message.role === "compactionSummary" && message.providerPayload?.type === "openaiResponsesHistory",
@@ -13905,7 +13985,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const merged: AgentMessage[] = [];
 		let liveTail: AgentMessage[] = [];
 		let cursor = 0;
-		for (const message of live) {
+		const projected = this.#projectWithheldLiveMessages(live) ?? live;
+		for (const message of projected) {
+			// The saved branch gives the placeholder its place instead of appending the live copy.
+			if (message.role === "custom" && message.customType === WITHHELD_ENTRY_CUSTOM_TYPE) continue;
 			if (message.role === "compactionSummary" && message.providerPayload?.type === "openaiResponsesHistory")
 				continue;
 			const index = positions.get(keyOf(message))?.find(position => {
@@ -14055,11 +14138,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	get compactionSpeculation(): "idle" | "running" | "armed" {
 		return this.#maintenance.speculationState;
 	}
-	/** Strip image content from the current branch and persist the rewrite. */
-	async dropImages(): Promise<{ removed: number; tokensFreed: number }> {
+	/** Strip image content from the current branch (`options.sentOnly`: from what the request sends) and persist it. */
+	async dropImages(options?: DropImagesOptions): Promise<{ removed: number; tokensFreed: number }> {
 		// The rewrite writes every entry: those before the newest compaction's cut are read first.
 		if (this.sessionManager.isHistoryLoaded?.() === false) await this.sessionManager.loadHistory();
-		return this.#maintenance.dropImages();
+		return this.#maintenance.dropImages(options);
 	}
 
 	/** Reduce stored context with the selected shake strategy. */
@@ -14214,7 +14297,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	get messages(): AgentMessage[] {
 		const hold = this.#conversationHold;
-		return hold?.state === "held" ? hold.checkpoint.messages : this.agent.state.messages;
+		const messages = hold?.state === "held" ? hold.checkpoint.messages : this.agent.state.messages;
+		return this.#projectWithheldLiveMessages(messages) ?? messages;
 	}
 
 	/** Latest image attachments addressable by tools as `Image #N` or `attachment://N`. */
@@ -14290,6 +14374,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	async #takeInForeignPatchesForRequest(): Promise<void> {
 		await this.#takeInForeignWrites();
+		this.#projectAgentMessages();
 	}
 
 	/**
@@ -14327,6 +14412,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#refreshForeignPatchCopies();
 			this.#updateLoopCopiesBeforeModelCall(context);
 			const replacedSummary = this.#reshapeForeignReplayBeforeModelCall(context);
+			this.#projectAgentMessages();
+			const request = this.#projectWithheldLiveMessages(context.messages);
+			if (request) replaceLiveMessages(context.messages, request);
 			const lists = [this.agent.state.messages, context.messages];
 			if (!replacedSummary && !this.#maintenance.summaryScanBehind(lists)) return;
 			if (renders >= MAX_ARCHIVE_RENDERS_PER_REQUEST) {
@@ -14376,6 +14464,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#foreignReloadReplay = sessionId;
 			}
 		}
+		this.#projectAgentMessages();
 		// The copies serve only a run's own array, and a reload replay pending now: idle with none, they go.
 		if (this.#foreignReloadReplay === undefined && !this.agent.state.isStreaming && this.#promptInFlightCount === 0) {
 			this.#foreignPatchedBefore = undefined;
@@ -14391,7 +14480,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * {@link #settleForeignPatches} once `after` settles. A failure (a context build that cannot read the session)
-	 * is logged: the held ids and the pending reshapes stay, for the next write, settle or model call.
+	 * is logged: the held ids and the pending reshapes stay, for the next write, settle or model call. Work armed
+	 * here and in {@link #armForeignSummaryRender} is detached and can be armed inside a transition (a take-in during a
+	 * summarizing tree navigation): it waits with {@link #transitionsSettled}, never {@link waitForSessionTransition},
+	 * which refuses at once inside a transition, so a re-arm on that refusal would run on every microtask and starve
+	 * the transition's own reads.
 	 */
 	#armForeignPatchRefresh(after: Promise<unknown>): void {
 		if (this.#foreignPatchRefreshArmed) return;
@@ -14424,7 +14517,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#foreignSummaryRenderArmed = false;
 			if (this.#isDisposed) return;
 			if (this.isSessionTransitioning) {
-				this.#armForeignSummaryRender(this.waitForSessionTransition());
+				this.#armForeignSummaryRender(this.#transitionsSettled());
 				return;
 			}
 			if (this.agent.state.isStreaming) return;
@@ -14441,7 +14534,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async #settleForeignPatches(): Promise<void> {
 		if (this.#isDisposed) return;
 		if (this.isSessionTransitioning) {
-			this.#armForeignPatchRefresh(this.waitForSessionTransition());
+			this.#armForeignPatchRefresh(this.#transitionsSettled());
 			return;
 		}
 		const historyLoad = this.#loadHistoryForReloadReplay();
@@ -14460,7 +14553,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const held = this.#foreignPatches;
 		if (this.#isDisposed || !held) return;
 		if (this.isSessionTransitioning) {
-			this.#armForeignPatchRefresh(this.waitForSessionTransition());
+			this.#armForeignPatchRefresh(this.#transitionsSettled());
 			return;
 		}
 		if (held.sessionId === this.sessionManager.getSessionId()) this.#updateForeignPatchCopies(held);
@@ -14712,6 +14805,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#storedEntryIdOf(message: AgentMessage): string | undefined {
 		const tagged = projectedEntryId(message);
 		if (tagged !== undefined) return tagged;
+		if (message.role === "compactionSummary") return compactionSummaryEntry(message)?.entryId;
 		const snapshot = this.#loopReplySnapshots.get(message);
 		return snapshot ? projectedEntryId(snapshot) : undefined;
 	}
@@ -14737,8 +14831,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (!storedByKey) {
 				storedByKey = new Map();
 				for (const entry of this.sessionManager.getLoadedBranch()) {
-					if (entry.type !== "message") continue;
-					const read = before?.get(entry.id) ?? entry.message;
+					const read = before?.get(entry.id) ?? (entry.type === "message" ? entry.message : undefined);
+					if (!read) continue;
 					const entryKey = sessionMessagePersistenceKey(read);
 					if (entryKey === undefined) continue;
 					const sharing = storedByKey.get(entryKey);
@@ -14746,8 +14840,70 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					else storedByKey.set(entryKey, [{ entryId: entry.id, message: read }]);
 				}
 			}
-			return storedByKey.get(key)?.find(candidate => sameMessageContent(candidate.message, message))?.entryId;
+			return (
+				storedByKey.get(key)?.find(candidate => sameMessageContent(candidate.message, message))?.entryId ??
+				this.sessionManager.getWithheldEntryIdByMessageKey(key)
+			);
 		};
+	}
+
+	#projectWithheldLiveMessages(live: readonly AgentMessage[]): AgentMessage[] | undefined {
+		const manager = this.sessionManager;
+		const invalid = manager.getInvalidCompactionIds();
+		if (invalid.size === 0 && manager.listWithheldEntries().length === 0) return undefined;
+		const entryIdOf = this.#reloadEntryIdOf();
+		const excluded = (id: string) => manager.isEntryWithheld(id) || invalid.has(id);
+		let changed = false;
+		const messages: AgentMessage[] = [];
+		for (const message of live) {
+			const entryId = entryIdOf(message);
+			if (entryId !== undefined && excluded(entryId)) {
+				if (message.role === "custom" && message.customType === WITHHELD_ENTRY_CUSTOM_TYPE) {
+					messages.push(message);
+					continue;
+				}
+				const placeholder = this.#projectedCustomMessage(entryId);
+				if (placeholder) messages.push(placeholder);
+				changed = true;
+				continue;
+			}
+			const carried = getLeftOutTurns(message);
+			const kept = carried?.filter(turn => {
+				const id = entryIdOf(turn);
+				return id === undefined || !excluded(id);
+			});
+			if (carried && kept && carried.length !== kept.length) {
+				const copy = { ...message };
+				copyEntryProvenance(copy, message);
+				setLeftOutTurns(copy, kept);
+				messages.push(copy);
+				changed = true;
+			} else {
+				messages.push(message);
+			}
+		}
+		return changed ? messages : undefined;
+	}
+
+	/**
+	 * Project the agent's live messages ({@link #projectWithheldLiveMessages}). A summary that goes takes the turns it
+	 * stood for with it, so the live messages then take the whole replay a reload builds ({@link #foreignReloadReplay}),
+	 * which holds the summary's covered entries in its place, as a request rebuilt from the session does.
+	 */
+	#projectAgentMessages(): void {
+		const live = this.agent.state.messages;
+		const projected = this.#projectWithheldLiveMessages(live);
+		if (!projected) return;
+		const kept = new Set(projected);
+		if (
+			live.some(
+				message => (message.role === "compactionSummary" || message.role === "branchSummary") && !kept.has(message),
+			)
+		) {
+			this.#foreignReloadReplay = this.sessionManager.getSessionId();
+			this.#armForeignPatchRefresh(Promise.resolve());
+		}
+		this.agent.replaceMessages(projected);
 	}
 
 	/**
@@ -23660,6 +23816,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.sessionManager.loadHistory();
 			assertChosenTurnReady();
 		}
+		await this.#takeInForeignWrites();
+		assertChosenTurnReady();
+		const withheldRevision = this.#withheldChangeRevision;
+		const invalidCompactions = new Set(this.sessionManager.getInvalidCompactionIds());
+		const assertSideContextCurrent = () => {
+			assertChosenTurnReady();
+			if (
+				this.#withheldChangeRevision !== withheldRevision ||
+				Array.from(this.sessionManager.getInvalidCompactionIds()).some(id => !invalidCompactions.has(id))
+			) {
+				throw new Error("Session entries were withheld while preparing the side request. Retry the question.");
+			}
+		};
 		const snapshot = this.#buildEphemeralSnapshot(
 			args.promptText,
 			history,
@@ -23733,7 +23902,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// re-dispatches on its own after a rotation. The side stream
 				// parks each of those dispatches at the gate first, so what
 				// changed under the pause is checked here, after the wait.
-				beforeDispatch: assertChosenTurnReady,
+				beforeDispatch: assertSideContextCurrent,
 				signal: args.signal ? AbortSignal.any([args.signal, streamAbort.signal]) : streamAbort.signal,
 			},
 			model.provider,
@@ -23769,7 +23938,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				});
 			}
 		};
-		assertChosenTurnReady();
+		assertSideContextCurrent();
 		try {
 			const stream = await this.#sideStreamFn(model, context, options);
 			for await (const event of stream) {
@@ -23898,7 +24067,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	} {
 		const keyed = noticesKey !== undefined;
 		// The agent's own list: it goes with the manager's leaf read below, also while a transition holds what it publishes.
-		const messages = [...this.agent.state.messages];
+		const liveMessages = this.agent.state.messages;
+		const messages = this.#projectWithheldLiveMessages(liveMessages) ?? [...liveMessages];
 		let streamingBase = false;
 		const streaming = this.agent.state.streamMessage;
 		if (streaming && streaming.role === "assistant" && Array.isArray(streaming.content)) {
@@ -25318,6 +25488,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// The target and the branch it starts can be older than the newest compaction's cut: those entries are read first.
 		if (this.sessionManager.isHistoryLoaded?.() === false) await this.sessionManager.loadHistory();
 		await this.#bash.flushPending();
+		if (options.summarize) await this.sessionManager.takeInForeignWrites();
 		const oldLeafId = this.sessionManager.getLeafId();
 
 		const targetEntry = this.sessionManager.getEntry(targetId);
@@ -25348,10 +25519,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (options.summarize && !this.model) {
 			throw new Error("No model available for summarization");
 		}
-		// The summary's request is prepared from history that holds what another writer committed, as a run's is. This
-		// navigation holds the session transition, so it takes in through the manager itself (a read that writes nothing);
-		// the live messages' copies follow once the transition settles.
-		if (options.summarize) await this.sessionManager.takeInForeignWrites();
+		const summaryRevision = this.sessionManager.getContentRevision();
 
 		// `ask` toolResult, first pass: hand control back to the caller to
 		// re-open the picker instead of landing on the stale answer in place.
@@ -25451,6 +25619,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// Same per-provider concurrency cap rationale as the compaction
 				// path above (chatgpt-codex review on #3751).
 				completeImpl: async (requestModel, requestContext, requestOptions) => {
+					if (this.sessionManager.getContentRevision() !== summaryRevision) {
+						throw new Error("Session entries changed while preparing the branch summary. Retry navigation.");
+					}
 					const stream = await this.#sideStreamFn(requestModel, requestContext, requestOptions);
 					return stream.result();
 				},
@@ -25470,6 +25641,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		} else if (hookSummary) {
 			summaryText = hookSummary.summary;
 			summaryDetails = hookSummary.details;
+		}
+		if (summaryText) {
+			await this.sessionManager.takeInForeignWrites();
+			if (this.sessionManager.getContentRevision() !== summaryRevision) {
+				throw new Error("Session entries changed while generating the branch summary. Retry navigation.");
+			}
 		}
 
 		// A run admitted during the hook or summary awaits would keep writing into the branch the leaf leaves.
@@ -25558,6 +25735,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					summaryText,
 					summaryDetails,
 					fromExtension,
+					entriesToSummarize.map(entry => entry.id),
 				);
 				summaryEntry = this.sessionManager.getEntry(summaryId) as BranchSummaryEntry;
 			} else if (newLeafId === null) {

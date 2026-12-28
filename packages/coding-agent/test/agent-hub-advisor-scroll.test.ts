@@ -173,7 +173,7 @@ function gutter(line: string): number {
 }
 
 /**
- * Await every transcript read `reads` (a spy on `agentTranscriptSource.readFrom`)
+ * Await every transcript read `reads` (a spy on `agentTranscriptSource.readProjectedFrom`)
  * has started, including reads a landed read chains (a rewrite's rebuild). A
  * read's own continuation registered first, so it has run when the await resumes.
  */
@@ -187,7 +187,7 @@ async function withViewer(fn: (viewer: AgentTranscriptViewer) => void): Promise<
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "adv-view-"));
 	const file = path.join(dir, "__advisor.jsonl");
 	fs.writeFileSync(file, buildJsonl());
-	const reads = vi.spyOn(agentTranscriptSource, "readFrom");
+	const reads = vi.spyOn(agentTranscriptSource, "readProjectedFrom");
 	const viewer = makeViewer(file);
 	try {
 		await settleReads(reads);
@@ -223,7 +223,7 @@ async function renderSyntheticAssistant(usage?: { input: number; output: number 
 		].join("\n") + "\n",
 	);
 	try {
-		const reads = vi.spyOn(agentTranscriptSource, "readFrom");
+		const reads = vi.spyOn(agentTranscriptSource, "readProjectedFrom");
 		const viewer = makeViewer(file);
 		try {
 			await settleReads(reads);
@@ -340,7 +340,7 @@ describe("AgentTranscriptViewer", () => {
 			}),
 		].join("\n");
 		fs.writeFileSync(file, `${jsonl}\n`);
-		const reads = vi.spyOn(agentTranscriptSource, "readFrom");
+		const reads = vi.spyOn(agentTranscriptSource, "readProjectedFrom");
 		const viewer = makeViewer(file);
 		try {
 			await settleReads(reads);
@@ -399,7 +399,7 @@ describe("AgentTranscriptViewer", () => {
 			requestRender: () => {},
 			requestComponentRender: () => {},
 		} as unknown as TUI;
-		const reads = vi.spyOn(agentTranscriptSource, "readFrom");
+		const reads = vi.spyOn(agentTranscriptSource, "readProjectedFrom");
 		const viewer = makeViewer(file, undefined, ui);
 		try {
 			await settleReads(reads);
@@ -422,7 +422,7 @@ describe("AgentTranscriptViewer", () => {
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "adv-view-"));
 		const file = path.join(dir, "__advisor.jsonl");
 		fs.writeFileSync(file, buildJsonl());
-		const reads = vi.spyOn(agentTranscriptSource, "readFrom");
+		const reads = vi.spyOn(agentTranscriptSource, "readProjectedFrom");
 		const viewer = makeViewer(file);
 		const body = () =>
 			viewer
@@ -449,7 +449,7 @@ describe("AgentTranscriptViewer", () => {
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "adv-view-"));
 		const file = path.join(dir, "__advisor.jsonl");
 		fs.writeFileSync(file, `${buildJsonl()}${messageLine("tail-before", "BEFORETAIL")}\n`);
-		const reads = vi.spyOn(agentTranscriptSource, "readFrom");
+		const reads = vi.spyOn(agentTranscriptSource, "readProjectedFrom");
 		const viewer = makeViewer(file);
 		try {
 			await settleReads(reads);
@@ -485,17 +485,17 @@ describe("AgentTranscriptViewer", () => {
 		// next poll replays them.
 		const baselineStat = agentTranscriptSource.stat(file);
 		const realStat = agentTranscriptSource.stat;
-		const realReadFrom = agentTranscriptSource.readFrom;
+		const realReadProjectedFrom = agentTranscriptSource.readProjectedFrom;
 		let raceArmed = true;
 		const statSpy = vi
 			.spyOn(agentTranscriptSource, "stat")
 			.mockImplementation(p => (raceArmed && p === file ? baselineStat : realStat(p)));
-		const reads = vi.spyOn(agentTranscriptSource, "readFrom").mockImplementation((p, offset) => {
+		const reads = vi.spyOn(agentTranscriptSource, "readProjectedFrom").mockImplementation((p, offset) => {
 			if (raceArmed && p === file) {
 				fs.appendFileSync(file, `${messageLine("race", "RACEMARK")}\n`);
 				raceArmed = false;
 			}
-			return realReadFrom(p, offset);
+			return realReadProjectedFrom(p, offset);
 		});
 
 		const viewer = makeViewer(file);
@@ -529,7 +529,7 @@ describe("AgentTranscriptViewer", () => {
 		const file = path.join(dir, "__advisor.jsonl");
 		fs.writeFileSync(file, `${buildJsonl()}${messageLine("same", "OLDMARKER")}\n`);
 		const original = fs.statSync(file);
-		const reads = vi.spyOn(agentTranscriptSource, "readFrom");
+		const reads = vi.spyOn(agentTranscriptSource, "readProjectedFrom");
 		const viewer = makeViewer(file);
 		try {
 			const body = () =>
@@ -596,7 +596,7 @@ describe("AgentTranscriptViewer", () => {
 		const partialLine = messageLine("a1", "PARTIALMARK");
 		fs.writeFileSync(file, header + completeLine + partialLine);
 
-		const reads = vi.spyOn(agentTranscriptSource, "readFrom");
+		const reads = vi.spyOn(agentTranscriptSource, "readProjectedFrom");
 		const viewer = makeViewer(file);
 		try {
 			await settleReads(reads);
@@ -748,7 +748,7 @@ describe("AgentTranscriptViewer", () => {
 		const file = path.join(dir, "__advisor.jsonl");
 		fs.writeFileSync(file, buildJsonl());
 		const realStat = agentTranscriptSource.stat(file);
-		const reads = vi.spyOn(agentTranscriptSource, "readFrom");
+		const reads = vi.spyOn(agentTranscriptSource, "readProjectedFrom");
 		const viewer = makeViewer(file);
 		try {
 			await settleReads(reads);

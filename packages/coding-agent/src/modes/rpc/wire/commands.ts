@@ -169,7 +169,15 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	{
 		name: "get_subagent_messages",
 		doc: "Read a subagent transcript by id or registered session file (`subagentId` wins).",
-		params: { "subagentId?": "string", "sessionFile?": "string", "fromByte?": "number.integer" },
+		params: {
+			"subagentId?": "string",
+			"sessionFile?": "string",
+			"fromByte?": "number.integer",
+			"projectionRevision?": doc(
+				"string",
+				"Pass the last reply's projection revision to reset if an older entry changed.",
+			),
+		},
 		result: "SubagentMessages",
 	},
 	{
@@ -278,6 +286,30 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 		doc: "Which of these sessions a running process (this one included) owns, probed without taking ownership. Ids in neither list are free; `unknown` could not be probed.",
 		params: { sessionIds: "string[]" },
 		result: { held: "string[]", unknown: "string[]" },
+	},
+	{
+		name: "list_withheld_entries",
+		doc: "List session entries withheld after conflicting journal edits.",
+		result: { entries: "WithheldEntryInfo[]" },
+		unwrap: "entries",
+	},
+	{
+		name: "preview_withheld_left",
+		doc: "Read the current left journal's entry for confirmation before choosing take-left.",
+		params: { conflictId: "string" },
+		result: "PreviewWithheldOutcome",
+	},
+	{
+		name: "resolve_withheld_entry",
+		doc: "Resolve a still-open conflict, using the preview token when choosing take-left.",
+		params: {
+			conflictId: "string",
+			choice: doc(
+				"Record<string, unknown>",
+				"Choose `{kind: 'keep'}`, `{kind: 'retire'}`, `{kind: 'replace', text}`, or `{kind: 'take-left', previewToken}`.",
+			),
+		},
+		result: "ResolveWithheldOutcome",
 	},
 	{
 		name: "export_html",

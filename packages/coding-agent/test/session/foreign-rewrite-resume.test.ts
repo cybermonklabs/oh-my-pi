@@ -142,10 +142,41 @@ describe("another writer's in-place change of a session read from its newest com
 			});
 			try {
 				expect(await manager.takeInForeignWrites()).toBe(true);
-				const rebuilt = manager.getEntry(compaction.id);
-				expect(rebuilt).toMatchObject({ summary: editedCompaction.summary });
-				expect(rebuilt?.type === "compaction" ? rebuilt.resume : null).toBeUndefined();
+				// The take-in changed a reply the compaction covers: the compaction is invalid on every surface until it is
+				// regenerated, so a read of it gets the invalidated placeholder, not the summary.
+				expect(manager.getEntry(compaction.id)).toEqual({
+					id: compaction.id,
+					parentId: compaction.parentId,
+					timestamp: compaction.timestamp,
+					type: "custom",
+					customType: "invalidated_compaction",
+				});
 				expect(manager.getUsageStatistics()).toEqual(full.getUsageStatistics());
+				// The session's own next whole write stores the summary the take-in took, without the resume record, and
+				// the record that invalidates the compaction.
+				await manager.rewriteEntries();
+				await manager.flush();
+				const stored = fs
+					.readFileSync(file, "utf8")
+					.trimEnd()
+					.split("\n")
+					.map(
+						line =>
+							JSON.parse(line) as {
+								id: string;
+								customType?: string;
+								data?: { compactionIds?: string[] };
+								resume?: unknown;
+							},
+					);
+				const rebuilt = stored.find(record => record.id === compaction.id);
+				expect(rebuilt).toMatchObject({ type: "compaction", summary: editedCompaction.summary });
+				expect(rebuilt?.resume).toBeUndefined();
+				expect(
+					stored.flatMap(record =>
+						record.customType === "compaction_invalidated" ? (record.data?.compactionIds ?? []) : [],
+					),
+				).toContain(compaction.id);
 			} finally {
 				await full.close();
 			}

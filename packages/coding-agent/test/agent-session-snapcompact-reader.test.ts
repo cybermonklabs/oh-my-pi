@@ -337,6 +337,7 @@ describe("snapcompact archive read by another model", () => {
 		const refs = [...slot.frames, ...slot.withoutThinking.archive.frames].map(frame => frame.data);
 		expect(refs.length).toBeGreaterThan(slot.frames.length);
 		expect(refs.every(data => data.startsWith("blob:sha256:"))).toBe(true);
+		await session.dispose();
 
 		const resumedManager = await SessionManager.open(sessionFile, sessionDir, undefined, {
 			suppressBreadcrumb: true,
@@ -554,7 +555,12 @@ describe("snapcompact archive read by another model", () => {
 				if (!compaction) throw new Error("Expected the loaded compaction");
 				foreignPatches.push({
 					entryId: compaction.id,
-					entry: { preserveData: withVariant(compaction, textVariant(competingVariant)) },
+					entry: {
+						preserveData: withVariant(
+							compaction,
+							textVariant(compaction, competingVariant, original.preserveData),
+						),
+					},
 				});
 			}
 			let adoptedWithHistoryUnread = false;
@@ -587,13 +593,11 @@ describe("snapcompact archive read by another model", () => {
 				const sent = JSON.stringify(mock.calls[0]?.context.messages);
 				expect(sent).toContain("RECENT NOTE AFTER PATCH");
 				expect(sent).not.toContain("RECENT NOTE BEFORE PATCH");
-				expect(sent).not.toContain("OLDER NOTE AFTER PATCH");
+				expect(sent).toContain("OLDER NOTE AFTER PATCH");
+				expect(sent).not.toContain("OLDER NOTE BEFORE PATCH");
 				expect(manager.getEntry(older)).toMatchObject({ content: "OLDER NOTE AFTER PATCH" });
-				if (nextReader === "rereading a competing variant") {
-					expect(requestContent(mock.calls[0]?.context.messages).text).toContain(competingVariant);
-				} else {
-					expectVariantSent(manager, original, mock.calls[0]?.context);
-				}
+				expect(sent).not.toContain(competingVariant);
+				expect(manager.getBranch().some(entry => entry.type === "compaction")).toBe(false);
 			} finally {
 				Object.defineProperty(SessionTools.prototype, "keepsStoredPromptBytes", keptPrompt);
 				// Dispose reads the active branch to record the exit. Leave it readable even when the request failed.
@@ -651,7 +655,7 @@ describe("snapcompact archive read by another model", () => {
 		const compaction = latestCompaction(manager);
 		const marker = "VARIANT ALREADY COMMITTED";
 		await patchElsewhere(manager, [
-			{ entryId: compaction.id, entry: { preserveData: withVariant(compaction, textVariant(marker)) } },
+			{ entryId: compaction.id, entry: { preserveData: withVariant(compaction, textVariant(compaction, marker)) } },
 		]);
 		const render = vi.spyOn(snapcompact, "compact");
 
@@ -720,12 +724,14 @@ describe("snapcompact archive read by another model", () => {
 		await session.prompt("Continue.");
 		await sessionManager.flush();
 		const compaction = latestCompaction(sessionManager);
-		type Slot = { withoutThinking: { summary: string } };
+		type Slot = { withoutThinking: snapcompact.ArchiveView };
 		const preserveData = structuredClone(compaction.preserveData) as Record<string, Slot>;
 		const slot = preserveData[snapcompact.PRESERVE_KEY];
 		if (!slot?.withoutThinking) throw new Error("Expected the stored no-reasoning variant");
 		// Only the variant changes: the original archive, and the summary every other reader sees, stay.
-		slot.withoutThinking.summary = `${slot.withoutThinking.summary}\nVARIANT PATCHED BY ANOTHER WRITER`;
+		const renderedSummary = `${slot.withoutThinking.renderedSummary}\nVARIANT PATCHED BY ANOTHER WRITER`;
+		slot.withoutThinking.renderedSummary = renderedSummary;
+		slot.withoutThinking.summary = snapcompact.viewSummary(compaction.summary, renderedSummary, true);
 		// After the second request's regular archive render, the other writer patches the stored variant, and an own
 		// write takes it in, before conversion.
 		const render = SessionMaintenance.prototype.renderArchiveForModel;
@@ -1357,11 +1363,19 @@ describe("snapcompact archive read by another model", () => {
 		expect(sent.images).toEqual(variant?.archive.frames.map(frame => frame.data) ?? []);
 	});
 
-	/** A no-reasoning variant of `marker` as text, as another writer may store one beside an archive. */
-	function textVariant(marker: string): { summary: string; archive: snapcompact.Archive } {
-		const text = `¶ai: ${marker}`;
+	/** A distinguishable text-only layout of the same accepted archive source. */
+	function textVariant(
+		compaction: CompactionEntry,
+		renderedSummary: string,
+		preserveData = compaction.preserveData,
+	): snapcompact.ArchiveView {
+		const source = snapcompact.getPreservedArchive(preserveData);
+		if (!source) throw new Error("Expected archive source for the variant");
+		const text = snapcompact.archiveTextWithoutThinking(source);
 		return {
-			summary: EXTENSION_SUMMARY,
+			forEntry: compaction.id,
+			renderedSummary,
+			summary: snapcompact.viewSummary(compaction.summary, renderedSummary, true),
 			archive: { frames: [], totalChars: text.length, truncatedChars: 0, text, textHead: text },
 		};
 	}
@@ -1387,7 +1401,7 @@ describe("snapcompact archive read by another model", () => {
 
 		const MARKER = "variant-only marker: deployment window confirmed";
 		await sessionManager.patchEntries([
-			{ entryId: compaction.id, entry: { preserveData: withVariant(compaction, textVariant(MARKER)) } },
+			{ entryId: compaction.id, entry: { preserveData: withVariant(compaction, textVariant(compaction, MARKER)) } },
 		]);
 		const after = await request();
 		expect(after.text).toContain(MARKER);
@@ -1403,7 +1417,10 @@ describe("snapcompact archive read by another model", () => {
 		const render = snapcompact.compact;
 		vi.spyOn(snapcompact, "compact").mockImplementationOnce(async (...args) => {
 			await sessionManager.patchEntries([
-				{ entryId: compaction.id, entry: { preserveData: withVariant(compaction, textVariant(MARKER)) } },
+				{
+					entryId: compaction.id,
+					entry: { preserveData: withVariant(compaction, textVariant(compaction, MARKER)) },
+				},
 			]);
 			return render(...args);
 		});
@@ -1414,7 +1431,7 @@ describe("snapcompact archive read by another model", () => {
 		expect(first.text).toContain(MARKER);
 		expect(first.text).not.toContain(REASONING);
 		const stored = snapcompact.getPreservedArchive(latestCompaction(sessionManager).preserveData)?.withoutThinking;
-		expect(stored?.archive.text).toContain(MARKER);
+		expect(stored?.summary).toContain(MARKER);
 		expect((await request()).text).toContain(MARKER);
 	});
 
@@ -1775,6 +1792,7 @@ describe("snapcompact archive read by another model", () => {
 		for (const model of [deepseek, claude]) expect((await request(model)).text).toContain(FIRST);
 
 		// A later compaction holds the same preserveData object under a summary of its own.
+		sessionManager.branch(keptId);
 		compact(SECOND, sessionManager.appendMessage({ role: "user", content: "Later turn.", timestamp: Date.now() }));
 		expect(latestCompaction(sessionManager)).not.toBe(first);
 		expect(latestCompaction(sessionManager).preserveData).toBe(first.preserveData);
@@ -1937,7 +1955,7 @@ describe("snapcompact archive read by another model", () => {
 		await seedArchive(sessionManager, { summary: EXTENSION_SUMMARY });
 		const compaction = latestCompaction(sessionManager);
 		// A variant with no summary, which the archive reads past: a reader renders one.
-		const malformed = { ...textVariant("malformed variant"), summary: "" };
+		const malformed = { ...textVariant(compaction, "malformed variant"), summary: "" };
 		await sessionManager.patchEntries([
 			{ entryId: compaction.id, entry: { preserveData: withVariant(compaction, malformed) } },
 		]);
@@ -1971,7 +1989,7 @@ describe("snapcompact archive read by another model", () => {
 		const REPAIRED = "variant-only marker: repaired in place";
 		render.mockImplementationOnce(async (...args) => {
 			const slot = target.preserveData?.[snapcompact.PRESERVE_KEY] as { withoutThinking: object };
-			Object.assign(slot.withoutThinking, textVariant(REPAIRED));
+			Object.assign(slot.withoutThinking, textVariant(target, REPAIRED));
 			await repaired.patchEntries([{ entryId: target.id, entry: { preserveData: target.preserveData } }]);
 			return compact(...args);
 		});
@@ -1982,7 +2000,7 @@ describe("snapcompact archive read by another model", () => {
 		expect(read.text).not.toContain(REASONING);
 		expect(render).toHaveBeenCalledTimes(1);
 		const kept = snapcompact.getPreservedArchive(latestCompaction(repaired).preserveData)?.withoutThinking;
-		expect(kept?.archive.text).toContain(REPAIRED);
+		expect(kept?.summary).toContain(REPAIRED);
 		// The request that saw it reads the summary again and sends that variant, as the next request does.
 		expect(read.text).toContain(REPAIRED);
 		const next = requestContent(
@@ -2839,23 +2857,7 @@ describe("snapcompact archive read by another model", () => {
 					? await renderArchive(compaction.firstKeptEntryId, "FOREIGN_REPLACED_ARCHIVE ")
 					: undefined;
 			const preserveData = replacementArchive?.preserveData ?? compaction.preserveData!;
-			const variantText = `¶ai: ${note}`;
-			const foreign = {
-				...preserveData,
-				[snapcompact.PRESERVE_KEY]: {
-					...(preserveData[snapcompact.PRESERVE_KEY] as object),
-					withoutThinking: {
-						summary: note,
-						archive: {
-							frames: [],
-							totalChars: variantText.length,
-							truncatedChars: 0,
-							text: variantText,
-							textHead: variantText,
-						},
-					},
-				},
-			};
+			const foreign = withVariant({ ...compaction, preserveData }, textVariant(compaction, note, preserveData));
 			const childScript = path.join(root, "foreign.ts");
 			const childData = path.join(root, "foreign.json");
 			const patchModule = path.join(import.meta.dir, "../src/session/entry-patches.ts");
@@ -2920,10 +2922,8 @@ process.stdout.write(JSON.stringify({ id: record.id, pid: process.pid }));
 				const stored = snapcompact.getPreservedArchive(entry.preserveData);
 				return stored && snapcompact.archiveSourceText(stored);
 			};
-			const textOfVariant = (entry: CompactionEntry): string | undefined => {
-				const variant = snapcompact.getPreservedArchive(entry.preserveData)?.withoutThinking;
-				return variant && snapcompact.archiveSourceText(variant.archive);
-			};
+			const textOfVariant = (entry: CompactionEntry): string | undefined =>
+				snapcompact.getPreservedArchive(entry.preserveData)?.withoutThinking?.summary;
 			const raw = await Bun.file(sessionFile).text();
 			const patches = (Bun.JSONL.parse(raw) as { customType?: string; id: string; data?: unknown }[])
 				.filter(entry => entry.customType === "entry_patch")
@@ -2979,23 +2979,7 @@ process.stdout.write(JSON.stringify({ id: record.id, pid: process.pid }));
 		const sessionFile = manager.getSessionFile()!;
 		const compaction = latestCompaction(manager);
 		const note = "FOREIGN_VARIANT_BEFORE_STORE";
-		const variantText = `¶ai: ${note}`;
-		const foreign = {
-			...compaction.preserveData!,
-			[snapcompact.PRESERVE_KEY]: {
-				...(compaction.preserveData![snapcompact.PRESERVE_KEY] as object),
-				withoutThinking: {
-					summary: note,
-					archive: {
-						frames: [],
-						totalChars: variantText.length,
-						truncatedChars: 0,
-						text: variantText,
-						textHead: variantText,
-					},
-				},
-			},
-		};
+		const foreign = withVariant(compaction, textVariant(compaction, note));
 		const childScript = path.join(root, "foreign.ts");
 		const childData = path.join(root, "foreign.json");
 		const patchModule = path.join(import.meta.dir, "../src/session/entry-patches.ts");
@@ -3070,11 +3054,15 @@ process.stdout.write(JSON.stringify({ id: record.id, pid: process.pid }));
 		const older = latestCompaction(sessionManager);
 		const stored = await renderArchive(older.firstKeptEntryId, "STORED-VARIANT ");
 		const variantArchive = snapcompact.getPreservedArchive(stored.preserveData)!;
+		const source = textVariant(older, "STORED-VARIANT");
 		await sessionManager.patchEntries([
 			{
 				entryId: older.id,
 				entry: {
-					preserveData: withVariant(older, { summary: EXTENSION_SUMMARY, archive: variantArchive }),
+					preserveData: withVariant(older, {
+						...source,
+						archive: { ...source.archive, frames: variantArchive.frames },
+					}),
 				},
 			},
 		]);
@@ -3136,13 +3124,20 @@ process.stdout.write(JSON.stringify({ id: record.id, pid: process.pid }));
 			expect(second.getSessionId()).not.toBe(sessionId);
 			const rendered = await renderArchive("kept");
 			await second.patchEntries([{ entryId: "c-move", entry: { preserveData: rendered.preserveData } }]);
+			// The move off left a debt on the file. Its reconcile counts the compaction, held at the leave, as crossing it:
+			// no request sends that summary, or the archive the patch gave it, until a compaction regenerates it.
+			expect(second.getInvalidCompactionIds().has("c-move")).toBe(true);
 			const { session } = startSession(second, gpt);
 
-			const own = requestContent(await session.convertMessagesToLlm(session.messages, undefined, claude));
-			expect(own.images.length).toBeGreaterThan(0);
+			const ownSent = await session.convertMessagesToLlm(session.messages, undefined, claude);
+			const own = requestContent(ownSent);
+			expect(own.images).toEqual([]);
+			// The request reads the session's turns with no summary.
+			expect(JSON.stringify(ownSent)).toContain("Second turn.");
+			expect(JSON.stringify(ownSent)).not.toContain(EXTENSION_FACT);
 			const fromBefore = requestContent(await session.convertMessagesToLlm([held], undefined, claude));
 			expect(fromBefore.images).toEqual([]);
-			expect(fromBefore.text).toContain(EXTENSION_FACT);
+			expect(fromBefore.text).not.toContain(EXTENSION_FACT);
 		} finally {
 			await owner.close();
 		}

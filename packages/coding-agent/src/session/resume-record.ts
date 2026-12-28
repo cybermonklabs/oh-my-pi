@@ -106,6 +106,11 @@ export interface ResumeRecordSource {
 	readonly stateMaskChanged?: (id: string, state: unknown) => boolean;
 	/** Whether the base compaction's journal provenance is unverified; runs with masking on or off. */
 	readonly baseProvenanceInvalid?: (base: CompactionEntry) => boolean;
+	/**
+	 * The summaries the session takes as invalid when the record is built (`getInvalidCompactionIds`): the record names
+	 * those before its cut. Without it, the record names none.
+	 */
+	readonly invalidSummaries?: Iterable<string>;
 }
 
 /** Where a compaction's cut lies: the index on the path and in the file of the first entry its context keeps. */
@@ -127,11 +132,12 @@ interface Candidate {
 /**
  * The record of `source.compaction`: every registered reducer's state after every entry before its cut, on every
  * branch, in file order, bounded as each reducer declares; the copies the extensions' carry rules keep of those
- * entries; the session's id, the carry rules' digest, the build time, the entry count, the cut's first entry and the
- * set of every id. Where the newest compaction on the path with a record this build reads, of the same session and
- * built under the same rules and reducers no later than this build's `now`, cuts no later in the file at the entry
- * its record names as its cut, and no patch or prune after its cut changes an entry before it, this record is built
- * on that one: its states fold the entries between the two cuts, and its copies and id set are carried on. A record
+ * entries; the session's id, the carry rules' digest, the build time, the entry count, the cut's first entry, the
+ * set of every id and the summaries before the cut that `source.invalidSummaries` names. Where the newest compaction
+ * on the path with a record this build reads, of the same session and built under the same rules and reducers no
+ * later than this build's `now`, cuts no later in the file at the entry its record names as its cut, and no patch or
+ * prune after its cut changes an entry before it, this record is built on that one: its states fold the entries
+ * between the two cuts, and its copies and id set are carried on. A record
  * whose JSON text passes {@link RESUME_RECORD_MAX_BYTES} is written without its id set when that brings it within the
  * cap (and one built on such a record has none either), else not at all; either way a warning names what overflowed.
  * Where `maskChanged` finds a changed entry or carried copy, the record is left out. With masking on, a base whose rule
@@ -268,6 +274,7 @@ export function buildResumeRecordCandidate(source: ResumeRecordSource): ResumeRe
 		return kept;
 	});
 	const idSet = ids?.finish();
+	const invalidSummaries = invalidSummariesBefore(source, cut.fileIndex);
 	return {
 		version: RESUME_RECORD_VERSION,
 		sessionId,
@@ -278,8 +285,16 @@ export function buildResumeRecordCandidate(source: ResumeRecordSource): ResumeRe
 		entryCount: (base?.record.entryCount ?? 0) + (cut.fileIndex - from),
 		cutEntryId: cut.fileIndex < entries.length ? entries[cut.fileIndex]!.id : source.compaction.id,
 		...(idSet && { ids: idSet }),
+		...(invalidSummaries.length > 0 && { invalidSummaries }),
 		carried,
 	};
+}
+
+/** The summaries of `source.invalidSummaries` before the cut at `cutIndex` of `source.entries`, sorted. */
+function invalidSummariesBefore(source: ResumeRecordSource, cutIndex: number): string[] {
+	if (source.invalidSummaries === undefined) return [];
+	const fromCut = new Set([source.compaction.id, ...source.entries.slice(cutIndex).map(entry => entry.id)]);
+	return [...new Set(source.invalidSummaries)].filter(id => !fromCut.has(id)).sort();
 }
 
 export function recordWithinCap(record: ResumeRecord): ResumeRecord | undefined {

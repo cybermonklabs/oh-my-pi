@@ -217,6 +217,14 @@ describe("handleRpcCancelSubagent", () => {
 				errorMessage: "provider exploded",
 				timestamp: Date.now(),
 			};
+			// As the agent loop: an error-stopped reply reaches the session's listeners as
+			// `message_start`/`message_end` (packages/agent/src/agent-loop.ts), and the run monitor
+			// reads the turn's own reply from that event. A reply only the transcript reader answers
+			// with belongs to no run of this turn.
+			for (const listener of listeners) {
+				listener({ type: "message_start", message: lastAssistant } as AgentSessionEvent);
+				listener({ type: "message_end", message: lastAssistant } as AgentSessionEvent);
+			}
 		};
 		const emitYield = () => {
 			for (const listener of listeners) {
@@ -237,7 +245,7 @@ describe("handleRpcCancelSubagent", () => {
 			agent: { state: { systemPrompt: ["test"] } },
 			model: undefined,
 			extensionRunner: undefined,
-			sessionManager: { appendSessionInit: () => {} },
+			sessionManager: { appendSessionInit: () => {}, getSessionFile: () => path.join(sessionDir, `${id}.jsonl`) },
 			getActiveToolNames: () => ["eval", "yield"],
 			getEnabledToolNames: () => (options.setupFails ? ["eval", "yield", "todo"] : ["eval", "yield"]),
 			getMountedXdevToolNames: () => [],
@@ -521,7 +529,7 @@ describe("handleRpcCancelSubagent", () => {
 			agent: { state: { systemPrompt: ["test"] } },
 			model: undefined,
 			extensionRunner: undefined,
-			sessionManager: { appendSessionInit: () => {} },
+			sessionManager: { appendSessionInit: () => {}, getSessionFile: () => path.join(artifactsDir, `${id}.jsonl`) },
 			getActiveToolNames: () => ["read", "yield"],
 			getEnabledToolNames: () => ["read", "yield"],
 			getMountedXdevToolNames: () => [],
@@ -790,7 +798,12 @@ describe("handleRpcCancelSubagent", () => {
 	test("cancel_subagent leaves a subagent idle whose IRC wake turn ended while the turn's end is processed", async () => {
 		const id = "Worker";
 		let observer: ((records: unknown[]) => ((turnError?: unknown) => Promise<void>) | undefined) | undefined;
-		let cancelled: Promise<boolean> | undefined;
+		// Armed only for the turn's end, so the cancel lands in the cleanup's salvage read and not in
+		// the monitor's reply boundary, which reads the same method when the turn starts. The probe is
+		// bound to a step of the cleanup, never to the run-ended stamp the case is about: a probe hung
+		// off that stamp travels with it and cannot see it move.
+		let ending = false;
+		let atCleanup: { listed: string | undefined; cancelled: Promise<boolean> } | undefined;
 		const session = {
 			...createSessionDefaults(),
 			subscribe: () => () => {},
@@ -799,8 +812,12 @@ describe("handleRpcCancelSubagent", () => {
 			},
 			trackIrcReply: () => {},
 			getLastAssistantMessage: () => {
-				// Read once the turn has ended: the host's cancel lands here.
-				cancelled ??= handleRpcCancelSubagent(registry, id);
+				if (ending) {
+					atCleanup ??= {
+						listed: registry.getSubagents().find(row => row.id === id)?.status,
+						cancelled: handleRpcCancelSubagent(registry, id),
+					};
+				}
 				return undefined;
 			},
 		} as unknown as AgentSession;
@@ -821,9 +838,18 @@ describe("handleRpcCancelSubagent", () => {
 		AgentRegistry.global().setStatus(id, "running", session);
 		AgentRegistry.global().setStatus(id, "idle", session);
 
-		await turnEnded();
+		ending = true;
+		const finishing = turnEnded();
+		// A host can cancel the moment the cleanup first yields, which is before the salvage read: the
+		// stamp has to be written before that suspension point, not merely somewhere in the cleanup.
+		const atFirstYield = handleRpcCancelSubagent(registry, id);
+		await finishing;
+		await expect(atFirstYield).resolves.toBe(false);
 
-		await expect(cancelled).resolves.toBe(false);
+		// The roster still lists the agent, so the cancel landed before the terminal lifecycle frame
+		// pruned it: a probe that never fired, or fired after the prune, reads something else here.
+		expect(atCleanup?.listed).toBe("running");
+		await expect(atCleanup?.cancelled).resolves.toBe(false);
 		expect(AgentRegistry.global().get(id)?.status).toBe("idle");
 	}, 30_000);
 

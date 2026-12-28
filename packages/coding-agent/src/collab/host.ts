@@ -28,7 +28,9 @@ import type { AgentSessionEvent } from "../session/agent-session";
 import { CONTEXT_NOTES_ENTRY_TYPE } from "../session/context-notes";
 import { stripImagesFromMessage, USER_INTERRUPT_LABEL } from "../session/messages";
 import type { SessionEntry as StoredSessionEntry } from "../session/session-entries";
-import { readSessionTextFrom } from "../session/session-storage";
+import { parseSessionEntries, readSessionReaderProjection } from "../session/session-loader";
+import { readSessionTextFrom, retryRacedRead } from "../session/session-storage";
+import { applyRecordsForReader, readerProjectionRevision } from "../session/withheld";
 import { TASK_SUBAGENT_LIFECYCLE_CHANNEL, TASK_SUBAGENT_PROGRESS_CHANNEL } from "../task/types";
 import { type CollabFrameRefusedError, generateRoomKey, generateWriteToken, importRoomKey } from "./crypto";
 import { collabDisplayName } from "./display-name";
@@ -321,6 +323,7 @@ export class CollabHost {
 	/** Rejects the in-flight first-open wait when `stop()` overtakes `start()`. */
 	#abortStart: ((reason: Error) => void) | null = null;
 	#unsubscribe?: () => void;
+	#unsubscribeWithheld?: () => void;
 	/**
 	 * Guest identity and permission, keyed by relay peer id. Drives the
 	 * participant list, notices, the status segment and the writable-peer fan-out.
@@ -599,7 +602,9 @@ export class CollabHost {
 			}
 		}
 		this.#registryUnsubscribe = AgentRegistry.global().onChange(() => this.#scheduleAgentsBroadcast());
-		this.#ctx.sessionManager.onEntryAppended = entry => {
+		this.#ctx.sessionManager.onEntryAppended = raw => {
+			const entry = this.#ctx.sessionManager.getEntry(raw.id);
+			if (!entry) return;
 			if (isWireSessionEntry(entry) && this.#broadcastAllowed()) {
 				const bounded = serializeReplicatedEntry(entryForGuests(entry, this.#hostEntry));
 				const shrunk = bounded.value;
@@ -618,6 +623,10 @@ export class CollabHost {
 			// guest state promptly (debounce + JSON diff dedupe).
 			this.#scheduleStateBroadcast();
 		};
+		this.#unsubscribeWithheld = this.#ctx.sessionManager.onWithheldChange?.(() => {
+			if (!this.#broadcastAllowed()) return;
+			this.#sendSnapshot([...this.#peers].map(([id, { canWrite }]) => ({ id, canWrite })));
+		});
 		this.#updateStatusSegment();
 
 		// Publish to the local host registry only after the relay connection
@@ -707,6 +716,8 @@ export class CollabHost {
 		this.#ctx.sessionManager.onEntryAppended = undefined;
 		this.#unsubscribe?.();
 		this.#unsubscribe = undefined;
+		this.#unsubscribeWithheld?.();
+		this.#unsubscribeWithheld = undefined;
 		for (const unsubscribe of this.#busUnsubscribers) unsubscribe();
 		this.#busUnsubscribers = [];
 		this.#registryUnsubscribe?.();
@@ -977,7 +988,17 @@ export class CollabHost {
 		const canWrite = this.#verifyWriteToken(writeToken);
 		const firstPeer = this.#peers.size === 0;
 		this.#peers.set(fromPeer, { name: cleanName, canWrite });
+		this.#sendSnapshot([{ id: fromPeer, canWrite }], firstPeer);
+		this.#ctx.session.emitNotice(
+			"info",
+			`${cleanName} joined the collab session${canWrite ? "" : " (read-only)"}`,
+			"collab",
+		);
+		this.#updateStatusSegment();
+		this.#scheduleStateBroadcast();
+	}
 
+	#sendSnapshot(peers: readonly { id: number; canWrite: boolean }[], resetStateBaseline = false): void {
 		const socket = this.#socket;
 		if (!socket) return;
 		// Serialize the snapshot synchronously: live traffic queued after this
@@ -995,33 +1016,29 @@ export class CollabHost {
 		// State broadcasts pause while no guest is joined, so the dedupe baseline
 		// may predate this welcome; with no other peer to keep current, the welcome
 		// becomes the baseline.
-		if (firstPeer) this.#lastStateJson = JSON.stringify(state);
-		this.#send(
-			{
-				t: "welcome",
-				proto: COLLAB_PROTO,
-				header: snapshot.header,
-				state,
-				agents: this.#snapshotAgents(),
-				entryCount: snapshotEntries.json.length,
-				readOnly: canWrite ? undefined : true,
-			},
-			fromPeer,
-		);
-		socket.sendBatch(this.#snapshotChunks(snapshotEntries.json, snapshotEntries.bytes), fromPeer);
-		if (canWrite) {
-			for (const pending of this.#pendingUi.values()) {
-				if (pending.responsePending) continue;
-				this.#send({ t: "ui-request", request: pending.request }, fromPeer);
+		if (resetStateBaseline) this.#lastStateJson = JSON.stringify(state);
+		const agents = this.#snapshotAgents();
+		for (const { id, canWrite } of peers) {
+			this.#send(
+				{
+					t: "welcome",
+					proto: COLLAB_PROTO,
+					header: snapshot.header,
+					state,
+					agents,
+					entryCount: snapshotEntries.json.length,
+					readOnly: canWrite ? undefined : true,
+				},
+				id,
+			);
+			socket.sendBatch(this.#snapshotChunks(snapshotEntries.json, snapshotEntries.bytes), id);
+			if (canWrite) {
+				for (const pending of this.#pendingUi.values()) {
+					if (pending.responsePending) continue;
+					this.#send({ t: "ui-request", request: pending.request }, id);
+				}
 			}
 		}
-		this.#ctx.session.emitNotice(
-			"info",
-			`${cleanName} joined the collab session${canWrite ? "" : " (read-only)"}`,
-			"collab",
-		);
-		this.#updateStatusSegment();
-		this.#scheduleStateBroadcast();
 	}
 
 	/**
@@ -1408,26 +1425,38 @@ export class CollabHost {
 			return;
 		}
 		try {
-			// Through the session's storage, which holds its subagent tree: under
-			// `session.storage: sql` the transcript is a row, not a file.
-			const { text, size } = await readSessionTextFrom(
-				this.#ctx.sessionManager.getStorage(),
-				ref.sessionFile,
-				fromByte,
-				TRANSCRIPT_READ_CAP,
-			);
-			if (fromByte + TRANSCRIPT_READ_CAP >= size) {
-				reply(text, size);
-				return;
-			}
-			// A capped read can end inside a line or a character: serve whole lines only.
-			const lastNewline = text.lastIndexOf("\n");
-			if (lastNewline < 0) {
-				reply("", fromByte, TRANSCRIPT_ENTRY_TOO_LARGE_ERROR);
-				return;
-			}
-			const complete = text.slice(0, lastNewline + 1);
-			reply(complete, fromByte + Buffer.byteLength(complete, "utf-8"));
+			const storage = this.#ctx.sessionManager.getStorage();
+			const sessionFile = ref.sessionFile;
+			const page = await retryRacedRead(async () => {
+				const { text, size } = await readSessionTextFrom(storage, sessionFile, fromByte, TRANSCRIPT_READ_CAP);
+				if (fromByte > size) return { text: "", newSize: size };
+				// A capped read can end inside a line or a character: serve whole lines only.
+				const lastNewline = text.lastIndexOf("\n");
+				if (lastNewline < 0 && fromByte + TRANSCRIPT_READ_CAP < size) {
+					return { text: "", newSize: fromByte, error: TRANSCRIPT_ENTRY_TOO_LARGE_ERROR };
+				}
+				const complete = text.slice(0, lastNewline + 1);
+				const entries = parseSessionEntries(complete);
+				const atEnd = fromByte + TRANSCRIPT_READ_CAP >= size;
+				const projection = await readSessionReaderProjection(sessionFile, storage, entries, {
+					fromByte,
+					text: atEnd ? text : complete,
+				});
+				const narrowed = applyRecordsForReader(entries, { ...projection, window: true });
+				const revision = readerProjectionRevision(projection.decisions, projection.invalid);
+				const nextByte = fromByte + Buffer.byteLength(complete, "utf8");
+				if (!revision) {
+					// With no affected entries the existing clients can still consume the original byte stream.
+					return atEnd ? { text, newSize: size } : { text: complete, newSize: nextByte };
+				}
+				return {
+					text: narrowed.map(entry => `${JSON.stringify(entry)}\n`).join(""),
+					newSize: size,
+					nextByte,
+					projectionRevision: revision,
+				};
+			});
+			this.#send({ t: "transcript", reqId, ...page }, fromPeer);
 		} catch (err) {
 			logger.debug("collab transcript read failed", { agentId, error: String(err) });
 			reply("", fromByte, String(err));

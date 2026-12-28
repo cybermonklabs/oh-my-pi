@@ -4,7 +4,8 @@
  * continuation waits: a patch that changes the replay makes the live messages the replay a reload builds, which leaves
  * the kept turn and its reminder out until the continuation succeeds. The continuation's request still carries the
  * partial reply, each tool call with its result, and the reminder, as a run without the patch does. A patch of the
- * no-reasoning variant stored beside an archive alone changes no replay: the live messages are not built again.
+ * no-reasoning variant stored beside an archive alone changes no replay: the live messages are not built again. A
+ * variant that does not show which summary it was built from is dropped when it is taken in.
  */
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
@@ -67,10 +68,29 @@ function anthropicNative(signature: string): Record<string, unknown> {
 	return { anthropicCompaction: { provider: "anthropic", content: "MARK_SUMMARY", signature } };
 }
 
-const ARCHIVE_SLOT = { [snapcompact.PRESERVE_KEY]: { probe: "archive" } };
-const ARCHIVE_SLOT_WITH_VARIANT = {
-	[snapcompact.PRESERVE_KEY]: { probe: "archive", withoutThinking: { summary: "MARK_VARIANT" } },
+const ARCHIVE_TEXT = "¶ai: MARK_ARCHIVE";
+/** A text-only archive: the source a no-reasoning variant stored beside it must describe. */
+const ARCHIVE = { frames: [], totalChars: ARCHIVE_TEXT.length, truncatedChars: 0, text: ARCHIVE_TEXT };
+const VARIANT_TEXT = snapcompact.archiveTextWithoutThinking(ARCHIVE);
+/** A no-reasoning variant of {@link ARCHIVE} under the summary `MARK_SUMMARY`, with the rendered part it was built from. */
+const VARIANT = {
+	renderedSummary: "MARK_VARIANT",
+	summary: snapcompact.viewSummary("MARK_SUMMARY", "MARK_VARIANT", true),
+	archive: {
+		frames: [],
+		totalChars: VARIANT_TEXT.length,
+		truncatedChars: 0,
+		text: VARIANT_TEXT,
+		textHead: VARIANT_TEXT,
+	},
 };
+
+/** The archive's slot, with `withoutThinking` beside it when given; a new object each call. */
+function archiveSlot(withoutThinking?: Record<string, unknown>): Record<string, unknown> {
+	return structuredClone({
+		[snapcompact.PRESERVE_KEY]: { ...ARCHIVE, ...(withoutThinking ? { withoutThinking } : {}) },
+	});
+}
 
 describe("a patch of a compaction's replay taken in while a kept turn waits for its continuation", () => {
 	const sessions = useKeptTurnSessions();
@@ -206,7 +226,7 @@ describe("a patch of a compaction's replay taken in while a kept turn waits for 
 	}, 60_000);
 
 	it("builds nothing again for a patch of the stored no-reasoning variant alone while the continuation waited", async () => {
-		const patched = await run(CUT_AFTER_TEXT, ARCHIVE_SLOT, ARCHIVE_SLOT_WITH_VARIANT);
+		const patched = await run(CUT_AFTER_TEXT, archiveSlot(), archiveSlot(VARIANT));
 
 		const continuation = patched.requests[1] ?? [];
 		expect({
@@ -218,7 +238,28 @@ describe("a patch of a compaction's replay taken in while a kept turn waits for 
 			reminder: continuation.some(message => message.role === "developer"),
 		}).toEqual({
 			requests: 2,
-			takenIn: ARCHIVE_SLOT_WITH_VARIANT,
+			takenIn: archiveSlot(VARIANT),
+			sameSummary: true,
+			partial: true,
+			reminder: true,
+		});
+	}, 60_000);
+
+	it("drops a patched no-reasoning variant without its rendered part, and builds nothing again, while the continuation waited", async () => {
+		// As an older build stored it: nothing shows which summary it was built from, so it is not valid.
+		const { renderedSummary: _rendered, ...older } = VARIANT;
+		const patched = await run(CUT_AFTER_TEXT, archiveSlot(), archiveSlot(older));
+
+		const continuation = patched.requests[1] ?? [];
+		expect({
+			requests: patched.requests.length,
+			takenIn: preserveDataOf(patched.sessionManager, patched.compactionId),
+			sameSummary: patched.summaries[0] !== undefined && patched.summaries[0] === patched.summaries[1],
+			partial: JSON.stringify(continuation).includes(FIRST_TEXT),
+			reminder: continuation.some(message => message.role === "developer"),
+		}).toEqual({
+			requests: 2,
+			takenIn: archiveSlot(),
 			sameSummary: true,
 			partial: true,
 			reminder: true,

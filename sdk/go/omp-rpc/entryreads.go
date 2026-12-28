@@ -68,9 +68,9 @@ func (c *Client) GetTree(ctx context.Context) (SessionTree, error) {
 }
 
 // SubagentTranscriptRead is a get_subagent_messages reply as
-// Client.GetSubagentMessages returns it: `entry_patch` records applied within
-// the reply and not listed. An entry whose parent is a record takes the
-// record's parent, and Messages are the messages of Entries.
+// Client.GetSubagentMessages returns it. The client applies patch records
+// within the reply and filters them from Entries. Messages includes the
+// server's withheld placeholders for projected replies.
 type SubagentTranscriptRead struct {
 	SubagentMessages
 	// EntryPatches are the patches of this reply's records that name an entry
@@ -80,7 +80,8 @@ type SubagentTranscriptRead struct {
 }
 
 // GetSubagentMessages sends "get_subagent_messages": the entries of a
-// subagent transcript from FromByte (pass the last reply's NextByte).
+// subagent transcript from FromByte. Pass the last reply's NextByte and
+// ProjectionRevision to read on. Discard earlier pages when Reset is set.
 //
 // The server reads the transcript file in windows. The `entry_patch` records
 // of this reply apply to its entries, as the server applies them, and are not
@@ -130,7 +131,7 @@ func (c *Client) GetSubagentMessages(ctx context.Context, p GetSubagentMessagesC
 	}
 	reply.Entries = entriesPastRecords(reply.Entries, parents)
 	c.entryPatchMu.Unlock()
-	if changed {
+	if changed && reply.ProjectionRevision == nil {
 		messages := make([]AgentMessage, 0, len(reply.Messages))
 		for _, entry := range reply.Entries {
 			if kind, _ := rawString(entry["type"]); kind != "message" {

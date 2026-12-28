@@ -212,7 +212,7 @@ describe("handleRpcSteerSubagent", () => {
 			get isStreaming() {
 				return streaming;
 			},
-			sessionManager: { appendSessionInit: () => {} },
+			sessionManager: { appendSessionInit: () => {}, getSessionFile: () => path.join(sessionDir, `${id}.jsonl`) },
 			// `todo` belongs to the parent: the executor drops it between listing
 			// the run and sending its first prompt, and this stub holds it there.
 			getActiveToolNames: () => ["read", "todo", "yield"],

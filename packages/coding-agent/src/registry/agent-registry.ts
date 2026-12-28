@@ -14,7 +14,7 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { MCPToolGrant } from "../mcp/manager";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
-import type { SessionStorage } from "../session/session-storage";
+import { sessionJournalLiveness, type SessionStorage } from "../session/session-storage";
 import { mintSessionInstanceId } from "../session/session-instance";
 import { AgentAwaits, type AgentAwaitsApi } from "./agent-awaits";
 import { oneLineLabel } from "@oh-my-pi/pi-tui/tools/task";
@@ -467,6 +467,15 @@ export interface RegisterInput {
 	instanceId?: string;
 }
 
+export interface ParkedRosterMetadata extends Pick<AgentHistorySummary, "agent" | "modelRole" | "readOnly"> {
+	activity?: string;
+	lastActivity?: number;
+}
+
+export type ParkedRosterTarget = Pick<AgentRef, "id" | "generation" | "instanceId" | "lastActivity"> & {
+	sessionFile: string;
+};
+
 /** Public surface of the process-global agent registry, implemented locally on main and by a proxy in workers. */
 export interface AgentRegistryApi {
 	/** Which of these agents are blocked until others finish. */
@@ -489,6 +498,8 @@ export interface AgentRegistryApi {
 	releaseLaunch(id: string, token: string): void;
 	/** Attach transcript-derived identity and telemetry without changing lifecycle state. */
 	setHistory(id: string, history: AgentHistorySummary, expectedSessionFile?: string): boolean;
+	/** Update the projected preview of the exact detached subagent the scan read. */
+	setParkedRosterMetadata(expected: ParkedRosterTarget, metadata: ParkedRosterMetadata): AgentRef | undefined;
 	/** Transition `id` to `status` when it still matches `expected`. */
 	setStatus(id: string, status: AgentStatus, expected?: AgentRefExpectation): boolean;
 	/** Record that the current run handed over its final result. */
@@ -720,6 +731,38 @@ export class AgentRegistry implements AgentRegistryApi {
 		ref.history = historyAsKept({ ...ref.history, ...definedHistory }, ref);
 		this.#emit({ type: "metadata_changed", ref });
 		return true;
+	}
+
+	setParkedRosterMetadata(expected: ParkedRosterTarget, metadata: ParkedRosterMetadata): AgentRef | undefined {
+		const ref = this.#refs.get(expected.id);
+		if (
+			!ref ||
+			ref.kind !== "sub" ||
+			ref.status !== "parked" ||
+			ref.session !== null ||
+			ref.generation !== expected.generation ||
+			ref.sessionFile !== expected.sessionFile ||
+			ref.instanceId !== expected.instanceId ||
+			ref.lastActivity !== expected.lastActivity ||
+			sessionJournalLiveness(expected.sessionFile) !== "free"
+		) {
+			return undefined;
+		}
+		const previewChanged =
+			ref.activity !== metadata.activity ||
+			ref.history?.agent !== metadata.agent ||
+			ref.history?.modelRole !== metadata.modelRole ||
+			ref.history?.readOnly !== metadata.readOnly;
+		ref.lastActivity = Math.max(ref.lastActivity, metadata.lastActivity ?? ref.lastActivity);
+		if (previewChanged) {
+			ref.activity = metadata.activity;
+			ref.history = historyAsKept(
+				{ ...ref.history, agent: metadata.agent, modelRole: metadata.modelRole, readOnly: metadata.readOnly },
+				ref,
+			);
+			this.#emit({ type: "metadata_changed", ref });
+		}
+		return ref;
 	}
 
 	setStatus(id: string, status: AgentStatus, expected?: AgentRefExpectation): boolean {

@@ -498,7 +498,7 @@ for (const { adapter, url } of [{ adapter: "file" as const, url: "file" }, ...LE
 						}).toEqual({
 							moved: fork,
 							editedInWindow: fork ? true : null,
-							fieldCopies: fork && change.how === "rewrite" ? 1 : 0,
+							fieldCopies: fork && (change.how === "rewrite" || !change.title) ? 1 : 0,
 							errors: failsFirstRead ? [expect.stringContaining(READ_ERROR)] : [],
 							source: true,
 							stored: true,
@@ -688,13 +688,13 @@ for (const { adapter, url } of [{ adapter: "file" as const, url: "file" }, ...LE
 						secondMove: true,
 						notices: ["contested", leaves],
 						revoked: { source: at === "source", sibling: at !== "source" },
-						// A revocation the session takes in from the journal it writes is rebuilt, not copied field by field,
-						// and the first reconcile copies nothing. Through a patch record, the first sibling still holds the
-						// note's line from before the patch, which the second reconcile copies once more (the patch, which
-						// the session holds, applies over it again): one copy and one more notice, the body unchanged.
+						// The first sibling's effective value already includes the inline change or patch.
+						// Reconcile skips that unchanged value, so the notice from the original take-in is enough.
+						// A later revocation first reaches this session through reconcile and copies the new fields.
+						// In each case the session reports the accepted revocation once.
 						paidOnce: {
-							fieldCopies: at !== "sibling" ? 1 : how === "rewrites the note's body" ? 0 : 1,
-							told: at === "sibling" && how !== "rewrites the note's body" ? 2 : 1,
+							fieldCopies: at === "sibling" ? 0 : 1,
+							told: 1,
 							readsAfter: 0,
 						},
 						toldStale: false,

@@ -227,8 +227,12 @@ describe("AgentSession retry whose own run a TTSR rule interrupts", () => {
 		const secondTurnRequestSent = Promise.withResolvers<void>();
 		/** For each run end settled after `beginSecondTurn`: whether it was published as continuing. */
 		const secondTurnEnds: boolean[] = [];
-		/** The assistant replies the agent published after `beginSecondTurn`. */
+		/** The assistant replies the agent published after `beginSecondTurn`, one entry for each published event. */
 		const secondTurnReplies: AssistantMessage[] = [];
+		// The session subscribes to the agent more than once (its own handler, and the one that records which reply a
+		// tool result answers), and the spy below wraps every listener, so one published event reaches this collector
+		// once for each subscriber. Count the event, not the delivery: a second publish is a different event.
+		const countedReplyEvents = new Set<AgentEvent>();
 		let secondTurnStarted = false;
 		if (options.ttsrDelay) {
 			const wait = scheduler.wait.bind(scheduler);
@@ -296,7 +300,13 @@ describe("AgentSession retry whose own run a TTSR rule interrupts", () => {
 					handlersOf.set(event, handlers);
 				}
 				if (event.type === "message_end" && isInterruptedReply(event.message)) interruptedReplyEnd.resolve(event);
-				if (event.type === "message_end" && event.message.role === "assistant" && secondTurnStarted) {
+				if (
+					event.type === "message_end" &&
+					event.message.role === "assistant" &&
+					secondTurnStarted &&
+					!countedReplyEvents.has(event)
+				) {
+					countedReplyEvents.add(event);
 					secondTurnReplies.push(event.message);
 				}
 				if (event.type === "agent_end" && event.messages.some(isInterruptedReply)) {

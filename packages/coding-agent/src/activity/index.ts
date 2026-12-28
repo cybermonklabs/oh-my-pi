@@ -7,12 +7,23 @@ import type {
 import { type EntryPatchContent, entryPatchesOf, isEntryPatchRecord } from "@oh-my-pi/pi-utils/entry-patches";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { assistantTurnContent } from "../session/entry-patches";
+import type { FileEntry, SessionEntry } from "../session/session-entries";
+import { readSessionReaderProjection, visitEntriesFromFileStream } from "../session/session-loader";
 import {
 	defaultSessionStorage,
 	readSessionTextFrom,
 	type SessionStorage,
 	type SessionStorageStat,
 } from "../session/session-storage";
+import {
+	applyRecordsForReader,
+	applyWithheldResolutions,
+	projectWithheld,
+	WITHHELD_ENTRY_CUSTOM_TYPE,
+	type WithheldState,
+	withheldPlaceholderText,
+	withheldState,
+} from "../session/withheld";
 export type {
 	AgentActivityRow,
 	AgentActivityQuery,
@@ -24,6 +35,8 @@ export { activityRowsFromProgress } from "@oh-my-pi/pi-tui/overlays/agent-activi
 export interface AgentActivityTranscript {
 	text: string;
 	newSize: number;
+	nextByte?: number;
+	projectionRevision?: string;
 	error?: string;
 }
 
@@ -33,11 +46,14 @@ export interface AgentActivityRemote {
 
 interface TranscriptState {
 	path?: string;
+	/** The initial tail start. A remote projection change replays from here so earlier retained rows are covered. */
+	start: number;
 	offset: number;
 	/** `offset` may fall inside a line: the next read drops the text before its first newline. */
 	midLine: boolean;
 	mtimeMs: number;
 	pending: string;
+	projectionRevision?: string;
 	rows: AgentActivityRow[];
 	toolRows: Map<string, AgentActivityRow>;
 	/**
@@ -58,6 +74,7 @@ interface TranscriptState {
 interface TurnRows {
 	readonly timestamp: number;
 	readonly status: AgentActivityStatus;
+	withheld?: boolean;
 	/** Ids of the rows its content yielded, shown or since trimmed. */
 	rowIds: readonly string[];
 }
@@ -86,6 +103,45 @@ function recordOf(value: unknown): Record<string, unknown> | undefined {
 	return value !== null && typeof value === "object" && !Array.isArray(value)
 		? (value as Record<string, unknown>)
 		: undefined;
+}
+
+function transcriptState(start: number, path?: string): TranscriptState {
+	return {
+		path,
+		start,
+		offset: start,
+		midLine: start > 0,
+		mtimeMs: 0,
+		pending: "",
+		rows: [],
+		toolRows: new Map(),
+		turns: new Map(),
+		contentBeforeTurn: new LRUCache({ max: MAX_CONTENT_BEFORE_TURN }),
+		settled: new LRUCache({ max: MAX_ROWS_PER_AGENT }),
+	};
+}
+
+function readActivityChunk(state: TranscriptState, chunk: string, projected = false) {
+	let text = projected ? chunk : state.pending + chunk;
+	let midLine = !projected && state.midLine;
+	if (midLine) {
+		const newline = text.indexOf("\n");
+		midLine = newline < 0;
+		text = midLine ? "" : text.slice(newline + 1);
+	}
+	const lines = text.split("\n");
+	const pending = lines.pop() ?? "";
+	const entries: FileEntry[] = [];
+	for (const line of lines) {
+		if (!line.trim()) continue;
+		try {
+			const entry: unknown = JSON.parse(line);
+			if (recordOf(entry)) entries.push(entry as FileEntry);
+		} catch {
+			// Keep reading past a malformed line.
+		}
+	}
+	return { entries, pending, midLine };
 }
 
 function timestampOf(value: unknown, fallback: number): number {
@@ -346,7 +402,11 @@ function showTurnRows(
 	if (gone.length === 0) return changed;
 	for (const id of gone) {
 		const row = state.rows[index.get(id)!]!;
-		if (row.toolCallId !== undefined && state.toolRows.get(row.toolCallId) === row) {
+		if (row.toolCallId === undefined) continue;
+		if (turn.withheld && (row.status === "success" || row.status === "error")) {
+			state.settled.set(row.toolCallId, { status: row.status, timestamp: row.timestamp });
+		}
+		if (state.toolRows.get(row.toolCallId) === row) {
 			state.toolRows.delete(row.toolCallId);
 		}
 	}
@@ -365,6 +425,7 @@ interface QueryCacheEntry {
 
 export class AgentActivityIndex {
 	#states = new Map<string, TranscriptState>();
+	#reads = new Map<string, Promise<void>>();
 	#liveRows = new Map<string, AgentActivityRow[]>();
 	#listeners = new Set<() => void>();
 	#remote: AgentActivityRemote | undefined;
@@ -399,12 +460,21 @@ export class AgentActivityIndex {
 	}
 
 	async sync(agentId: string, sessionFile?: string | null): Promise<void> {
-		if (this.#remote) {
-			await this.#syncRemote(agentId);
-			return;
+		const file = this.#remote ? undefined : (sessionFile ?? undefined);
+		if (!file && !this.#remote) return;
+		const isCurrent = () => this.#reads.get(agentId) === pending;
+		const pending: Promise<void> = Promise.resolve().then(() =>
+			file === undefined ? this.#syncRemote(agentId, isCurrent) : this.#syncLocal(agentId, file, isCurrent),
+		);
+		this.#reads.set(agentId, pending);
+		try {
+			if (file !== undefined && this.#states.get(agentId)?.path !== file && this.#states.delete(agentId)) {
+				this.#notify();
+			}
+			await pending;
+		} finally {
+			if (isCurrent()) this.#reads.delete(agentId);
 		}
-		if (!sessionFile) return;
-		await this.#syncLocal(agentId, sessionFile);
 	}
 
 	/** Test/diag helper: number of toolCallId mappings retained for an agent. */
@@ -497,146 +567,174 @@ export class AgentActivityIndex {
 	}
 
 	clear(): void {
+		this.#reads.clear();
 		this.#states.clear();
 		this.#liveRows.clear();
 		this.#notify();
 	}
 
-	async #syncLocal(agentId: string, sessionFile: string): Promise<void> {
+	async #syncLocal(agentId: string, sessionFile: string, isCurrent: () => boolean): Promise<void> {
 		// Through the session storage: under `session.storage: sql` the transcript is a row, not a file.
 		const storage = this.#storage ?? defaultSessionStorage();
-		let stat: SessionStorageStat;
 		try {
 			// A key-indexed store answers the synchronous stat only for a path it loaded.
 			await storage.load?.({ paths: [sessionFile] });
-			stat = storage.statSync(sessionFile);
-		} catch {
-			return;
-		}
-		let state = this.#states.get(agentId);
-		if (
-			!state ||
-			state.path !== sessionFile ||
-			stat.size < state.offset ||
-			(stat.size === state.offset && stat.mtimeMs !== state.mtimeMs)
-		) {
-			const hadRows = (state?.rows.length ?? 0) > 0;
-			const offset = Math.max(0, stat.size - INITIAL_TAIL_BYTES);
-			state = {
-				path: sessionFile,
-				offset,
-				midLine: offset > 0,
-				mtimeMs: 0,
-				pending: "",
-				rows: [],
-				toolRows: new Map(),
-				turns: new Map(),
-				contentBeforeTurn: new LRUCache({ max: MAX_CONTENT_BEFORE_TURN }),
-				settled: new LRUCache({ max: MAX_ROWS_PER_AGENT }),
-			};
-			this.#states.set(agentId, state);
-			// The rotated transcript's rows are gone even if the new one yields none.
-			if (hadRows) this.#notify();
-		}
-		if (stat.size === state.offset && stat.mtimeMs === state.mtimeMs) return;
-		const start = state.offset;
-		let text: string;
-		try {
-			// The bytes the stat saw, so the offset and mtime below describe what was read.
-			({ text } = await readSessionTextFrom(storage, sessionFile, start, stat.size - start));
-		} catch {
-			return;
-		}
-		state.offset = stat.size;
-		state.mtimeMs = stat.mtimeMs;
-		this.#consume(agentId, state, text);
-	}
-
-	async #syncRemote(agentId: string): Promise<void> {
-		let state = this.#states.get(agentId);
-		if (!state) {
-			state = {
-				offset: 0,
-				midLine: false,
-				mtimeMs: 0,
-				pending: "",
-				rows: [],
-				toolRows: new Map(),
-				turns: new Map(),
-				contentBeforeTurn: new LRUCache({ max: MAX_CONTENT_BEFORE_TURN }),
-				settled: new LRUCache({ max: MAX_ROWS_PER_AGENT }),
-			};
-			this.#states.set(agentId, state);
-			// The host returns the actual EOF when asked beyond it. Probe once so
-			// historical sessions start at the same bounded tail as local files.
-			let probe: AgentActivityTranscript | null | undefined;
-			try {
-				probe = await this.#remote?.readTranscript(agentId, Number.MAX_SAFE_INTEGER);
-			} catch {
+			const stat: SessionStorageStat = storage.statSync(sessionFile);
+			const previous = this.#states.get(agentId);
+			const state =
+				!previous ||
+				previous.path !== sessionFile ||
+				stat.size < previous.offset ||
+				(stat.size === previous.offset && stat.mtimeMs !== previous.mtimeMs)
+					? transcriptState(Math.max(0, stat.size - INITIAL_TAIL_BYTES), sessionFile)
+					: previous;
+			if (!isCurrent() || (stat.size === state.offset && stat.mtimeMs === state.mtimeMs)) return;
+			const start = state.offset;
+			const { text, size } = await readSessionTextFrom(storage, sessionFile, start, stat.size - start);
+			if (size !== stat.size) {
+				await storage.refresh?.({ paths: [sessionFile] });
 				return;
 			}
-			if (!probe || probe.error) return;
-			state.offset = Math.max(0, probe.newSize - INITIAL_TAIL_BYTES);
-			state.midLine = state.offset > 0;
+			const chunk = readActivityChunk(state, text);
+			let projection = await readSessionReaderProjection(sessionFile, storage, chunk.entries);
+			const reopening = new Set<string>();
+			for (const [id, turn] of state.turns) {
+				if (turn.withheld && !projection.state.open.has(id)) reopening.add(id);
+			}
+			let originals: SessionEntry[] = [];
+			if (reopening.size) {
+				// A released body may predate the tail. Read just the retained turns that had placeholders.
+				const byId = new Map<string, SessionEntry>();
+				await visitEntriesFromFileStream(
+					sessionFile,
+					entry => {
+						if (entry.type !== "session" && reopening.has(entry.id)) byId.set(entry.id, entry);
+					},
+					{ storage, throwIfMissing: true },
+				);
+				originals = [...byId.values()];
+				if (originals.length) {
+					projection = await readSessionReaderProjection(sessionFile, storage, [...originals, ...chunk.entries]);
+				}
+			}
+			// The cursor and the deciding records must describe the same observed journal.
+			await storage.refresh?.({ paths: [sessionFile] });
+			const after = storage.statSync(sessionFile);
+			if (
+				!isCurrent() ||
+				after.size !== stat.size ||
+				after.mtimeMs !== stat.mtimeMs ||
+				after.birthtimeMs !== stat.birthtimeMs
+			) {
+				return;
+			}
+			const recovered = originals.length
+				? applyRecordsForReader([...originals, ...projection.decisions], { ...projection, window: true }).slice(
+						0,
+						originals.length,
+					)
+				: [];
+			// Keep ordinary patches in arrival order for the activity index's tool-result pairing.
+			if (projection.state.conflictToEntry.size) {
+				const targets = new Map<string, SessionEntry>();
+				for (const entry of chunk.entries) if (entry.type !== "session") targets.set(entry.id, entry);
+				applyWithheldResolutions(projection.decisions, targets);
+			}
+			const entries = projectWithheld(chunk.entries, projection.state, projection.invalid);
+			const replaced = state !== previous && (previous?.rows.length ?? 0) > 0;
+			state.offset = stat.size;
+			state.mtimeMs = stat.mtimeMs;
+			state.pending = chunk.pending;
+			state.midLine = chunk.midLine;
+			this.#states.set(agentId, state);
+			this.#consume(agentId, state, [...recovered, ...entries], projection.state, reopening, replaced);
+		} catch {
+			// A failed read leaves the cursor at the last view that was read successfully.
+			return;
 		}
-		let result: AgentActivityTranscript | null | undefined;
+	}
+
+	async #syncRemote(agentId: string, isCurrent: () => boolean): Promise<void> {
+		if (!this.#remote || !isCurrent()) return;
+		let state = this.#states.get(agentId);
 		try {
-			result = await this.#remote?.readTranscript(agentId, state.offset);
+			if (!state) {
+				// The host returns the actual EOF when asked beyond it, so start at a bounded tail.
+				const probe = await this.#remote.readTranscript(agentId, Number.MAX_SAFE_INTEGER);
+				if (!isCurrent() || !probe || probe.error) return;
+				state = transcriptState(Math.max(0, probe.newSize - INITIAL_TAIL_BYTES));
+			}
+			let replayed = false;
+			let through: number | undefined;
+			while (isCurrent()) {
+				const fromByte = state.offset;
+				const result = await this.#remote.readTranscript(agentId, fromByte);
+				if (!isCurrent() || !result || result.error) return;
+				const revision = result.projectionRevision ?? "";
+				const truncated = result.newSize < fromByte;
+				if (truncated || (state.projectionRevision !== undefined && state.projectionRevision !== revision)) {
+					const hadRows = state.rows.length > 0;
+					const start = truncated ? Math.max(0, result.newSize - INITIAL_TAIL_BYTES) : state.start;
+					state = transcriptState(start);
+					this.#states.set(agentId, state);
+					// Revoke the earlier pages even if the read of their replacements has to be retried.
+					if (hadRows) this.#notify();
+					if (replayed) return;
+					replayed = true;
+					through = result.newSize;
+					continue;
+				}
+				const projected = result.projectionRevision !== undefined;
+				const chunk = readActivityChunk(state, result.text, projected);
+				const projection = projected ? undefined : withheldState(chunk.entries);
+				const entries = projected ? chunk.entries : projectWithheld(chunk.entries, projection);
+				state.pending = chunk.pending;
+				state.midLine = chunk.midLine;
+				state.projectionRevision = revision;
+				state.offset = result.nextByte ?? result.newSize;
+				this.#states.set(agentId, state);
+				this.#consume(agentId, state, entries, projection);
+				// A hub may only sync once for this roster update. Finish pages through the observed end.
+				through ??= result.newSize;
+				if (state.offset <= fromByte || state.offset >= through) return;
+			}
 		} catch {
 			return;
 		}
-		if (!result || result.error) return;
-		if (result.newSize < state.offset) {
-			state.offset = Math.max(0, result.newSize - INITIAL_TAIL_BYTES);
-			state.midLine = state.offset > 0;
-			state.pending = "";
-			const hadRows = state.rows.length > 0;
-			state.rows = [];
-			state.toolRows.clear();
-			state.turns.clear();
-			state.contentBeforeTurn.clear();
-			state.settled.clear();
-			// The truncated transcript's rows are gone even if the new tail yields none.
-			if (hadRows) this.#notify();
-			try {
-				result = await this.#remote?.readTranscript(agentId, state.offset);
-			} catch {
-				return;
-			}
-			if (!result || result.error) return;
-		}
-		if (result.newSize === state.offset && !result.text) return;
-		this.#consume(agentId, state, result.text);
-		state.offset = result.newSize;
 	}
 
-	#consume(agentId: string, state: TranscriptState, chunk: string): void {
-		let text = state.pending + chunk;
-		if (state.midLine) {
-			// Until the line the read started inside of ends, nothing read is a whole line.
-			const newline = text.indexOf("\n");
-			state.midLine = newline < 0;
-			text = newline < 0 ? "" : text.slice(newline + 1);
-		}
-		const complete = text.endsWith("\n");
-		const lines = text.split("\n");
-		state.pending = complete ? "" : (lines.pop() ?? "");
-		let changed = false;
+	#consume(
+		agentId: string,
+		state: TranscriptState,
+		entries: readonly FileEntry[],
+		withheld?: WithheldState,
+		reopening?: ReadonlySet<string>,
+		changed = false,
+	): void {
 		const index = rowIndex(state.rows);
-		for (const line of lines) {
-			if (!line.trim()) continue;
-			let entry: Record<string, unknown> | undefined;
-			try {
-				entry = recordOf(JSON.parse(line));
-			} catch {
-				continue;
+		for (const entryId of withheld?.open.keys() ?? []) state.contentBeforeTurn.delete(entryId);
+		for (const [entryId, turn] of state.turns) {
+			if (withheld?.open.has(entryId)) {
+				turn.withheld = true;
+				if (showTurnRows(state, index, agentId, entryId, turn, withheldPlaceholderText(entryId))) changed = true;
+			} else if (reopening?.has(entryId)) {
+				if (showTurnRows(state, index, agentId, entryId, turn, undefined)) changed = true;
+				state.turns.delete(entryId);
+			}
+		}
+		for (const entry of entries) {
+			// A backlog may hold far more rows than are kept: trim as it grows.
+			if (state.rows.length >= MAX_ROWS_PER_AGENT * 2) {
+				trimRows(state);
+				rowIndex(state.rows, index);
 			}
 			// An `entry_patch` record sets the content of a turn: the rows it shows follow it.
-			if (entry && isEntryPatchRecord(entry)) {
+			if (isEntryPatchRecord(entry)) {
 				for (const patch of entryPatchesOf(entry) ?? []) {
 					const content = assistantTurnContent(patch);
 					if (content === undefined) continue;
 					const turn = state.turns.get(patch.entryId);
+					if (turn?.withheld) continue;
 					if (turn) {
 						if (showTurnRows(state, index, agentId, patch.entryId, turn, content)) changed = true;
 						continue;
@@ -647,12 +745,28 @@ export class AgentActivityIndex {
 				}
 				continue;
 			}
-			if (entry?.type !== "message" || typeof entry.id !== "string") continue;
+			if (
+				entry.type === "custom_message" &&
+				entry.customType === WITHHELD_ENTRY_CUSTOM_TYPE &&
+				typeof entry.id === "string"
+			) {
+				let turn = state.turns.get(entry.id);
+				if (!turn) {
+					turn = { timestamp: timestampOf(entry.timestamp, Date.now()), status: "success", rowIds: [] };
+					state.turns.set(entry.id, turn);
+				}
+				turn.withheld = true;
+				state.contentBeforeTurn.delete(entry.id);
+				if (showTurnRows(state, index, agentId, entry.id, turn, withheldPlaceholderText(entry.id))) changed = true;
+				continue;
+			}
+			if (entry.type !== "message" || typeof entry.id !== "string") continue;
 			const message = recordOf(entry.message) as ActivityMessage | undefined;
 			if (!message) continue;
 			const timestamp = timestampOf(message.timestamp, timestampOf(entry.timestamp, Date.now()));
 			if (message.role === "assistant") {
 				let turn = state.turns.get(entry.id);
+				if (turn?.withheld) continue;
 				let content = message.content;
 				if (!turn) {
 					turn = { timestamp, status: message.isError ? "error" : "success", rowIds: [] };
@@ -665,11 +779,6 @@ export class AgentActivityIndex {
 					}
 				}
 				if (showTurnRows(state, index, agentId, entry.id, turn, content)) changed = true;
-				// A backlog may hold far more rows than are kept: trim as it grows, not once at the end.
-				if (state.rows.length >= MAX_ROWS_PER_AGENT * 2) {
-					trimRows(state);
-					rowIndex(state.rows, index);
-				}
 				continue;
 			}
 			if (message.role === "toolResult" && typeof message.toolCallId === "string") {

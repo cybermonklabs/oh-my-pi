@@ -357,7 +357,7 @@ describe("tool path arrays", () => {
 			status: "parked",
 		});
 
-		const reads = vi.spyOn(agentTranscriptSource, "readFrom");
+		const reads = vi.spyOn(agentTranscriptSource, "readProjectedFrom");
 		const viewer = new AgentTranscriptViewer({
 			transcript: agentTranscriptSource,
 			agentId: "search-overlay-session",
@@ -371,8 +371,13 @@ describe("tool path arrays", () => {
 			onClose: () => {},
 			onHubClose: () => {},
 		});
-		await reads.mock.results[0]?.value;
-		reads.mockRestore();
+		try {
+			const firstRead = reads.mock.results[0];
+			if (!firstRead || firstRead.type !== "return") throw new Error("UNKNOWN: no projected transcript read");
+			await firstRead.value;
+		} finally {
+			reads.mockRestore();
+		}
 		const rendered = Bun.stripANSI(viewer.render(120).join("\n"));
 		viewer.dispose();
 

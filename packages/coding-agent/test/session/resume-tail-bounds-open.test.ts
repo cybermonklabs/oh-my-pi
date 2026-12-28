@@ -2,10 +2,11 @@ import { describe, expect, it } from "bun:test";
 import { withoutResumeRecord } from "@oh-my-pi/pi-coding-agent/collab/replication-shrink";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { registerCarryRule } from "@oh-my-pi/pi-coding-agent/session/cold-entry-policy";
+import { COMPACTION_INVALIDATED_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/compaction-provenance";
 import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { SessionManager, type SessionPersistenceNotice } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import type { CompactionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import type { CompactionEntry, FileEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { usageReducer } from "@oh-my-pi/pi-coding-agent/session/session-usage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import {
@@ -179,8 +180,18 @@ describe("real bounded open beside a host that holds the session", () => {
 			});
 			const oracle = await openFullReference(sibling, dir.path(), await Bun.file(sibling).text());
 			try {
+				// The move crosses the debt its leave opened: every summary the sibling holds is invalid, and the
+				// sibling stores one record that names them, after the guest's two entries (design 3.2; 5.4a).
+				const records = Bun.JSONL.parse(await Bun.file(sibling).text()) as FileEntry[];
+				const compactions = records.filter(entry => entry.type === "compaction").map(entry => entry.id);
+				expect(compactions).toContain(id);
+				const markers = records.flatMap(entry =>
+					entry.type === "custom" && entry.customType === COMPACTION_INVALIDATED_CUSTOM_TYPE ? [entry] : [],
+				);
+				expect(markers.map(entry => entry.data)).toEqual([{ compactionIds: compactions }]);
+				expect(JSON.stringify(manager.buildSessionContext())).not.toContain("a later summary the host holds");
 				// The sibling read whole is the guest's session: every entry the guest had at open, then its two.
-				expect(whole.getEntries().map(entry => entry.id)).toEqual([...idsAtOpen, id, request]);
+				expect(whole.getEntries().map(entry => entry.id)).toEqual([...idsAtOpen, id, request, markers[0]!.id]);
 				expect(JSON.stringify(whole.getEntries())).toBe(JSON.stringify(manager.getEntries()));
 				expect(whole.getSessionId()).toBe(manager.getSessionId());
 				expect(whole.getHeader()?.parentSession).toBe(guestId);
