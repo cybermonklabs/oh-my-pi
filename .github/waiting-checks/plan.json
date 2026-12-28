@@ -1,23 +1,40 @@
 {
  "jobs": [
   {
-   "id": "change1",
+   "id": "measure",
    "os": "ubuntu-24.04",
-   "addon": true,
-   "commit": "281feb6b037b40e980b6a35a60d5ccbc1e79298c",
+   "addon": false,
+   "commit": "f3cc39e49d92a9c5f9e8010fc326cd6c701117a4",
    "steps": [
     {
-     "name": "with the change",
-     "cwd": "packages/coding-agent",
-     "cmd": ["bun", "test", "--timeout=120000", "--isolate", "./test/eval/worker-core.test.ts", "./test/tools/browser-tab-worker-early-close.test.ts", "./test/tools/computer.test.ts"],
-     "expect": "pass"
+     "name": "the line",
+     "cmd": [
+      "bun",
+      "{here}/measure.ts"
+     ],
+     "expect": "report"
     },
     {
-     "name": "without the change",
-     "from": ["f3cc39e49d92a9c5f9e8010fc326cd6c701117a4", "packages/coding-agent/src/eval/js/worker-core.ts", "packages/coding-agent/src/tools/browser/tab-worker.ts", "packages/coding-agent/src/tools/computer/worker.ts"],
-     "cwd": "packages/coding-agent",
-     "cmd": ["bun", "test", "--timeout=120000", "--isolate", "./test/eval/worker-core.test.ts", "./test/tools/browser-tab-worker-early-close.test.ts", "./test/tools/computer.test.ts"],
-     "expect": {"fail": ["answers a close replayed before the constructor returns and takes nothing queued after it", "answers a close replayed before the constructor returns and sends nothing after it"]}
+     "name": "the member's clean-up on the line",
+     "files": {
+      "scripts/test-env.ts": "member-test-env.ts"
+     },
+     "cmd": [
+      "bun",
+      "{here}/measure.ts"
+     ],
+     "expect": "report"
+    },
+    {
+     "name": "the line's own test-env test",
+     "cmd": [
+      "bun",
+      "test",
+      "--timeout=120000",
+      "scripts/test-env.test.ts",
+      "scripts/test-preload.test.ts"
+     ],
+     "expect": "report"
     }
    ]
   }

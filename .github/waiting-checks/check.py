@@ -3,7 +3,7 @@
 usage: python3 -I check.py ID
 
 A step may take files from another commit first ("from": [commit, path, ...]); a path that commit does not have is
-removed. Before each step the tree is put back to its own commit. "expect" is "pass" (exit 0, at least one test passed,
+removed. "files" then puts files of this branch's files/ in place. Before each step the tree is put back to its own commit. "expect" is "pass" (exit 0, at least one test passed,
 none failed), {"fail": [name, ...]} (exactly these tests failed, and no other), or "report" (never decides).
 A step that ran no test is UNKNOWN, never PASS. Exit: 0 when every step showed what it must.
 """
@@ -35,11 +35,13 @@ def run(step):
     git("reset", "-q", "--hard", "HEAD")
     if "from" in step:
         swap(*step["from"])
+    for path, name in step.get("files", {}).items():  # a file of this branch in place of the tree's
+        shutil.copyfile(f"{HERE}/files/{name}", f"{TREE}/{path}")
     env = {"PATH": os.path.dirname(BUN) + ":/usr/bin:/bin", "HOME": tempfile.mkdtemp(dir=SC, prefix="home."), "OMP_TEST_TIMEOUT": "120"}
     if "tmp" in step:
         env["TMPDIR"] = tempfile.mkdtemp(dir=SC, prefix="tmp.")
     env.update(step.get("env", {}))
-    cmd = [BUN if w == "bun" else w for w in step["cmd"]]
+    cmd = [BUN if w == "bun" else w.replace("{here}", HERE) for w in step["cmd"]]
     log = f"{RES}/{re.sub(r'[^A-Za-z0-9_.-]', '_', step['name'])}.log"
     t = time.time()
     print(f"::group::{step['name']}: {' '.join(step['cmd'])}", flush=True)
