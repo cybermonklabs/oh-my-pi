@@ -2285,7 +2285,8 @@ export function storedJournalLiveness(
  * Whether {@link storedJournalLiveness} of `sessionPath` on `storage` rests on the id in the store's own row: a live
  * session here writes the file at that path, and `storage` is not file storage. A caller reads that id
  * (`readSessionHeaderId`) only then, so a path no session here writes costs no store read. The read yields: ask
- * {@link storedJournalLiveness} after it, and act on that answer with nothing awaited in between.
+ * {@link storedJournalLiveness} after it, and act on that answer with nothing awaited in between. An id does not
+ * outlive a wait: another writer can replace the row meanwhile, so a question after one asks this, and reads, again.
  */
 export function livenessNeedsStoredId(sessionPath: string, storage: SessionStorage): boolean {
 	return (
