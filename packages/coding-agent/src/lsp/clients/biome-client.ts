@@ -79,8 +79,11 @@ export function linterBoundError(linter: string, exceeded: "timeout" | "memory")
  *
  * An abort of `signal` ends the run and rejects. The run's own wall-clock bound (the longer of `limits.timeoutMs`
  * and the caller's `limits.budgetMs`) and memory cap end it whatever the caller's signal does, and resolve with
- * `exceeded` set and no output. On POSIX the exit of this process kills the run's process group, which is not this
- * process's, so a hangup of this process's terminal does not reach it; a process that left that group survives.
+ * `exceeded` set and no output. On POSIX the exit of this process kills the processes the native walk of parent links
+ * from the run's first process finds, then the run's process group, which is not this process's, so a hangup of this
+ * process's terminal does not reach it. A process that the walk does not find and that is not in the group survives,
+ * such as one that left the group and that no parent link joins to the run any longer. That kill runs in the thread that
+ * started the run ({@link killGroupOnExit}): a run a worker thread started survives this process's exit.
  */
 export async function runLinterCli(
 	command: string,
@@ -178,6 +181,89 @@ function position(value: unknown): { line: number; character: number } | undefin
 	return { line: value.line - 1, character: value.column - 1 };
 }
 
+/**
+ * Biome writes its own logs to standard output, where `format` writes the formatted content and `lint` its report,
+ * unless their level is `none`. This option sets it so, over `BIOME_LOG_LEVEL` too.
+ */
+const BIOME_NO_LOGS = "--log-level=none";
+
+/**
+ * The server's configured arguments as a Biome run takes them. Dropped: the built-in `lsp-proxy` mode; every
+ * `--log-level`, which Biome refuses beside {@link BIOME_NO_LOGS}; and help options, on which Biome writes its usage
+ * text to standard output, where `format` writes the formatted content and `lint` its report, and exits 0.
+ */
+function runArgs(args: readonly string[]): string[] {
+	const kept: string[] = [];
+	for (let index = 0; index < args.length; index++) {
+		const arg = args[index]!;
+		if (arg === "--log-level") index++;
+		else if (arg !== "lsp-proxy" && !arg.startsWith("--log-level=") && !isHelpOption(arg)) kept.push(arg);
+	}
+	return kept;
+}
+
+/**
+ * Whether Biome 2.5.15 prints its usage text for `arg`, wherever it stands: `--help`, `--help=<value>`, or a group of
+ * short options holding `h` (`-h`, `-hV`).
+ */
+function isHelpOption(arg: string): boolean {
+	return arg === "--help" || arg.startsWith("--help=") || (/^-[^-]/.test(arg) && arg.includes("h"));
+}
+
+/**
+ * The `--config-path` options of `args` (`--config-path=<path>` or `--config-path <path>`), the only ones a format
+ * takes: others can make Biome write files (`--write`, a path after `--`) or print other text where the formatted
+ * content goes.
+ */
+function configPathArgs(args: readonly string[]): string[] {
+	const kept: string[] = [];
+	for (let index = 0; index < args.length; index++) {
+		const arg = args[index]!;
+		if (arg.startsWith("--config-path=")) kept.push(arg);
+		else if (arg === "--config-path" && index + 1 < args.length) kept.push(arg, args[++index]!);
+	}
+	return kept;
+}
+
+const BYTE_ORDER_MARK = "\uFEFF";
+
+/**
+ * Whether OMP takes `output` as the format of `input`: it must keep every character other than printable ASCII and
+ * ASCII layout (space, tab, line breaks), in order, and be empty only for blank content. Biome breaks both for content
+ * on standard input in some versions, exiting 0: 1.9.4 to 2.2.7 drop a zero-width joiner, a variation selector or a
+ * combining mark; 1.9.4 to 2.5.0 print a control character or a byte-order mark as U+FFFD; 2.4.0 prints nothing. A
+ * format that turns other whitespace in code, such as a no-break space, into a space is refused too.
+ */
+function isFormatOf(output: string, input: string): boolean {
+	const kept = (text: string) => text.replace(/[\t\n\r\x20-\x7e]+/g, "");
+	return kept(output) === kept(input) && (output.trim() !== "" || input.trim() === "");
+}
+
+/**
+ * The first Biome version whose `format --stdin-file-path` applies the project's configuration as `format --write`
+ * does. Checked from 2.0.0 to 2.5.15: before 2.1.2 the stdin format formats a file `.gitignore` excludes under
+ * `vcs.useIgnoreFile` (2.0.0 to 2.1.1), skips a nested `root: false` configuration (2.0.0 to 2.0.6) or skips a
+ * matching override (2.0.0). Biome 1 was not checked.
+ */
+const STDIN_FORMAT_SINCE = [2, 1, 2] as const;
+
+/**
+ * The version of a `biome --version` output that is Biome's alone, one line `Version: 2.5.15` with blank lines around
+ * it, or undefined. A command that prints anything else there, such as a launcher's line of its own, can print it into
+ * a format's output too, where it would pass for formatted content.
+ */
+function biomeVersion(output: string): readonly number[] | undefined {
+	const named = /^Version:[ \t]*v?(\d+\.\d+\.\d+)$/.exec(output.trim())?.[1];
+	return named?.split(".").map(Number);
+}
+
+function versionAtLeast(version: readonly number[], least: readonly number[]): boolean {
+	for (let index = 0; index < least.length; index++) {
+		if (version[index] !== least[index]) return version[index]! > least[index]!;
+	}
+	return true;
+}
+
 /** The native CLI preserves configured project/type rules and plugins. */
 export class BiomeClient implements LinterClient {
 	static create(config: ServerConfig, cwd: string): LinterClient {
@@ -191,6 +277,7 @@ export class BiomeClient implements LinterClient {
 	readonly #runs = new BiomeRunOwner();
 	readonly #command: string;
 	readonly #args: string[];
+	readonly #formatArgs: string[];
 	readonly #identity: string;
 	readonly #limits: LinterCliLimits;
 
@@ -200,7 +287,8 @@ export class BiomeClient implements LinterClient {
 		limits: LinterCliLimits = {},
 	) {
 		this.#command = config.resolvedCommand ?? config.command;
-		this.#args = (config.args ?? []).filter(arg => arg !== "lsp-proxy");
+		this.#args = runArgs(config.args ?? []);
+		this.#formatArgs = configPathArgs(this.#args);
 		this.#identity = JSON.stringify([cwd, this.#command, this.#args]);
 		this.#limits = limits;
 	}
@@ -217,23 +305,83 @@ export class BiomeClient implements LinterClient {
 		return pending;
 	}
 
+	/**
+	 * Biome reads `content` from its standard input and writes the formatted content to its standard output;
+	 * `--stdin-file-path` names the file only for Biome's configuration, ignore rules and language. Of the server's
+	 * arguments the format takes only `--config-path`, so nothing here or in Biome writes a file: a format that fails,
+	 * that a bound or an abort ends, or whose tree's exit is unconfirmed leaves the file as its caller wrote it. A
+	 * format whose output read failed part way returns `content` too, not the part read, and so does a format whose
+	 * output is not a format of `content` (see {@link isFormatOf}). Biome gets `content` without a leading byte-order
+	 * mark, which the formatted content gets back. Only Biome {@link STDIN_FORMAT_SINCE} or later formats; with an
+	 * earlier Biome, or one that names no version, `content` stays as written. `biome --version` runs again after the
+	 * format, and the output counts only when that probe names the version the first one named; otherwise `content`
+	 * stays as written, with a warning. The command opens its executable anew for each run, so one replaced between the
+	 * probe and the format (a retargeted link, a launcher's `BIOME_BINARY`) would format as another Biome, or as a
+	 * launcher that prints its own line. A replacement undone within the format, before the second probe, is not
+	 * detected.
+	 */
 	async #format(filePath: string, content: string, signal: AbortSignal): Promise<string> {
 		signal.throwIfAborted();
-		await Bun.write(filePath, content);
+		const target = path.resolve(this.cwd, filePath);
+		const mark = content.startsWith(BYTE_ORDER_MARK) ? BYTE_ORDER_MARK : "";
+		const input = content.slice(mark.length);
 		try {
+			const version = await this.#stdinFormatVersion(signal);
+			if (version === undefined) return content;
 			const result = await runBiome(
-				["format", "--write", ...this.#args, filePath],
+				["format", BIOME_NO_LOGS, `--stdin-file-path=${target}`, ...this.#formatArgs],
 				this.cwd,
 				this.#command,
 				signal,
 				this.#limits,
 				this.#runs,
+				input,
 			);
-			return result.ok && !result.exceeded ? await Bun.file(filePath).text() : content;
+			if (result.ok && !result.exceeded && result.outputError === undefined) {
+				if (!isFormatOf(result.stdout, input)) {
+					logger.warn("Biome format output is not a format of the content; the content is kept as written", {
+						path: target,
+					});
+					return content;
+				}
+				const after = await this.#version(signal);
+				if (after === version) return mark + result.stdout;
+				warnBiomeOnce(
+					`format-version-changed:${this.#command}:${version}:${after ?? "unknown"}`,
+					"`biome --version` named another version, or none, after the format than before it; the content is kept as written",
+					{ command: this.#command, before: version, after: after ?? "unknown" },
+				);
+			}
 		} catch (error) {
 			if (signal.aborted || error instanceof BiomeCleanupError) throw error;
-			return content;
 		}
+		return content;
+	}
+
+	/**
+	 * The version this client's `biome --version` names with Biome's version line alone ({@link biomeVersion}), as
+	 * `X.Y.Z`, or undefined. Owned and bounded as every run of this client.
+	 */
+	async #version(signal: AbortSignal): Promise<string | undefined> {
+		const result = await runBiome(["--version"], this.cwd, this.#command, signal, this.#limits, this.#runs);
+		if (!result.ok || result.exceeded || result.outputError !== undefined) return undefined;
+		return biomeVersion(result.stdout)?.join(".");
+	}
+
+	/**
+	 * The version of this client's Biome when it is {@link STDIN_FORMAT_SINCE} or later, as its `biome --version` says
+	 * before each format ({@link #version}); otherwise undefined, with a warning. The answer is not remembered: the Biome
+	 * a command runs can change while the command's own file does not (a launcher's `BIOME_BINARY`, a retargeted link).
+	 */
+	async #stdinFormatVersion(signal: AbortSignal): Promise<string | undefined> {
+		const named = await this.#version(signal);
+		if (named !== undefined && versionAtLeast(named.split(".").map(Number), STDIN_FORMAT_SINCE)) return named;
+		warnBiomeOnce(
+			`format-version:${this.#command}:${named ?? "unknown"}`,
+			`Biome formats through standard input from ${STDIN_FORMAT_SINCE.join(".")}, when \`biome --version\` prints only its version line; this command leaves the content as written`,
+			{ command: this.#command, version: named ?? "unknown" },
+		);
+		return undefined;
 	}
 
 	async lint(filePath: string, signal?: AbortSignal, budgetMs?: number): Promise<Diagnostic[]> {
@@ -267,7 +415,15 @@ export class BiomeClient implements LinterClient {
 				// `--no-errors-on-unmatched` keeps a target that configuration leaves unprocessed from failing.
 				// `--verbose` makes Biome report why it did not process a target, so the report can be classified.
 				const result = await runBiome(
-					["lint", "--reporter=json", "--no-errors-on-unmatched", "--verbose", ...this.#args, target],
+					[
+						"lint",
+						"--reporter=json",
+						"--no-errors-on-unmatched",
+						"--verbose",
+						BIOME_NO_LOGS,
+						...this.#args,
+						target,
+					],
 					this.cwd,
 					this.#command,
 					scanSignal,

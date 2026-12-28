@@ -451,6 +451,12 @@ export interface ExecResult {
 	exitCode: number | null;
 	ok: boolean;
 	exitError?: Exception;
+	/**
+	 * The failure that ended the read of standard output before its end; `stdout` then holds only the bytes read
+	 * before it. A failure with no reason (`undefined` or `null`) is reported as an `Error`, so this is set exactly when
+	 * the read failed. A read that an explicit deadline or abort cut off is not a failure.
+	 */
+	outputError?: unknown;
 }
 
 // ── ChildProcess ─────────────────────────────────────────────────────────────
@@ -840,9 +846,10 @@ export class ChildProcess<In extends InMask = InMask> {
 	}
 
 	/**
-	 * Read a pipe fully, stopping early only at an explicit command deadline or abort.
+	 * Read a pipe fully, stopping early only at an explicit command deadline or abort. A read that fails otherwise
+	 * keeps what it collected and hands the failure to `onError`.
 	 */
-	async #readStream(stream: ReadableStream<Uint8Array>): Promise<string> {
+	async #readStream(stream: ReadableStream<Uint8Array>, onError?: (error: unknown) => void): Promise<string> {
 		const reader = stream.getReader();
 		this.#openPipeReaders++;
 		this.#pipeReaders.add(reader);
@@ -859,8 +866,9 @@ export class ChildProcess<In extends InMask = InMask> {
 				if (r.done) break;
 				out += dec.decode(r.value, { stream: true });
 			}
-		} catch {
+		} catch (error) {
 			// A cancelled or failed read keeps whatever was already collected.
+			if (!this.#cutoff) onError?.(error);
 		}
 		const tail = dec.decode();
 		this.#pipeReaders.delete(reader);
@@ -938,7 +946,10 @@ export class ChildProcess<In extends InMask = InMask> {
 			throw new Error('Full stderr capture must be requested when spawning the process (pass stderr: "full")');
 		}
 
-		const stdoutP = this.#readStream(this.proc.stdout);
+		let outputError: unknown;
+		const stdoutP = this.#readStream(this.proc.stdout, error => {
+			outputError = error ?? new Error("the read of standard output failed without a reason");
+		});
 		const stderrP =
 			stderrMode === "full" && stderrChunks
 				? this.#stderrDone.then(() => new TextDecoder().decode(Buffer.concat(stderrChunks)))
@@ -970,7 +981,7 @@ export class ChildProcess<In extends InMask = InMask> {
 			if ((exitError.aborted && !allowAbort) || (!exitError.aborted && !allowNonZero)) throw exitError;
 		}
 
-		return { stdout, stderr, exitCode, ok, exitError };
+		return { stdout, stderr, exitCode, ok, exitError, ...(outputError !== undefined && { outputError }) };
 	}
 
 	// ── Signal / timeout ─────────────────────────────────────────────────
