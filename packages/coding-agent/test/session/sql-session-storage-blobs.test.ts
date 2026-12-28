@@ -1049,12 +1049,12 @@ describe("session blobs in the SQL session storage", () => {
 				);
 			}
 
-			// A planter cannot make an operator class or a collation in `pg_catalog` (it needs catalog
-			// modification), so the audit refuses an index entry whose operator class or collation is in another
-			// schema, and that namespace test is the whole of it: PostgreSQL's own non-default classes run
-			// PostgreSQL's code and are kept. `text_pattern_ops`, the standard remedy for `LIKE 'prefix%'` on a
-			// non-C database, is `opcdefault = f` with its support functions in `pg_catalog`, so it is accepted —
-			// a DBA may index the kept table that way and the store still records.
+			// A planter cannot make an operator class in `pg_catalog` (it needs catalog modification), so the audit
+			// refuses an index entry whose operator class is in another schema, and that namespace test is the whole
+			// of it: PostgreSQL's own non-default classes run PostgreSQL's code and are kept. `text_pattern_ops`, the
+			// standard remedy for `LIKE 'prefix%'` on a non-C database, is `opcdefault = f` with its support
+			// functions in `pg_catalog`, so it is accepted — a DBA may index the kept table that way and the store
+			// still records.
 			it.skipIf(adapter !== "postgres")(
 				"records with a built-in non-default operator class on the kept table (text_pattern_ops)",
 				async () => {
