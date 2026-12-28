@@ -7,8 +7,9 @@
  * registered provider — must still give a fresh, correct array, and a caller that
  * mutates the shared array must not poison later calls.
  */
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test, vi } from "bun:test";
 import * as path from "node:path";
+import * as catalogModels from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resolveModelOverride } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { cfgDisabledProviders } from "@oh-my-pi/pi-coding-agent/config/model-settings";
@@ -30,6 +31,7 @@ describe("ModelRegistry.getAvailable snapshot", () => {
 	const authStorages: AuthStorage[] = [];
 
 	afterEach(async () => {
+		vi.restoreAllMocks();
 		for (const authStorage of authStorages.splice(0)) authStorage.close();
 		await Promise.all(tempDirs.splice(0).map(tempDir => tempDir.remove().catch(() => {})));
 	});
@@ -203,5 +205,87 @@ describe("ModelRegistry.getAvailable snapshot", () => {
 		const reordered = registry.getAvailable();
 		reordered.reverse();
 		if (reordered.length > 1) expect(registry.getAvailable()).not.toBe(reordered);
+	});
+	test("an availability read composes no catalog: it reads the bundled models of available providers only", async () => {
+		const tempDir = TempDir.createSync("@model-registry-available-early-");
+		tempDirs.push(tempDir);
+		const authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
+		authStorages.push(authStorage);
+		authStorage.keys.setRuntime("anthropic", "key-anthropic");
+		const registry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"), {
+			settings: Settings.isolated(),
+		});
+		const bundled = vi.spyOn(catalogModels, "getBundledModels");
+		const early = registry.getAvailable();
+		const available = new Set(early.map(model => model.provider));
+		expect(available.has("anthropic")).toBe(true);
+		const read = new Set(bundled.mock.calls.map(([provider]) => provider as string));
+		// A full composition reads every bundled provider's models; the lazy one reads those of the available
+		// providers and of the implicit keyless ones (local, web).
+		const unavailable = [...read].filter(
+			provider => !available.has(provider) && provider !== "local" && provider !== "web",
+		);
+		expect(unavailable).toEqual([]);
+		expect(registry.getAvailable()).toBe(early);
+	});
+
+	test("a disabled spelling of an available provider stays out of the lazy list", async () => {
+		const tempDir = TempDir.createSync("@model-registry-available-case-");
+		tempDirs.push(tempDir);
+		const authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
+		authStorages.push(authStorage);
+		const settings = Settings.isolated();
+		cfgDisabledProviders.set(settings, ["CASE-FIXTURE"]);
+		const registry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"), { settings });
+		for (const [provider, id] of [
+			["case-fixture", "enabled-model"],
+			["CASE-FIXTURE", "disabled-model"],
+		]) {
+			registry.registerProvider(provider, {
+				api: "openai-completions",
+				baseUrl: "https://case.example.invalid/v1",
+				apiKey: `key-${id}`,
+				models: [{ ...definition, id }],
+			});
+		}
+		const caseIds = (models: readonly { provider: string; id: string }[]) =>
+			models.filter(model => model.provider.toLowerCase() === "case-fixture").map(model => model.id);
+		expect(caseIds(registry.getAvailableForProviders(new Set(["case-fixture", "CASE-FIXTURE"]), "all"))).toEqual([
+			"enabled-model",
+		]);
+		expect(caseIds(registry.getAvailable("all"))).toEqual(["enabled-model"]);
+		expect(registry.find("CASE-FIXTURE", "disabled-model")).toBeUndefined();
+	});
+
+	test("a mixed-case provider registered again replaces its models in the lazy list", async () => {
+		const tempDir = TempDir.createSync("@model-registry-available-reregister-");
+		tempDirs.push(tempDir);
+		const authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
+		authStorages.push(authStorage);
+		const registry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"), {
+			settings: Settings.isolated(),
+		});
+		const register = (id: string) =>
+			registry.registerProvider("Upper-fixture", {
+				api: "openai-completions",
+				baseUrl: "https://upper.example.invalid/v1",
+				apiKey: "key-upper",
+				models: [{ ...definition, id }],
+			});
+		const upperIds = () =>
+			registry
+				.getAvailable("all")
+				.filter(model => model.provider === "Upper-fixture")
+				.map(model => model.id);
+		register("old-model");
+		expect(registry.getAvailableForProviders(new Set(["Upper-fixture"]), "all").map(model => model.id)).toEqual([
+			"old-model",
+		]);
+		expect(upperIds()).toEqual(["old-model"]);
+		register("new-model");
+		expect(registry.getAvailableForProviders(new Set(["Upper-fixture"]), "all").map(model => model.id)).toEqual([
+			"new-model",
+		]);
+		expect(upperIds()).toEqual(["new-model"]);
 	});
 });

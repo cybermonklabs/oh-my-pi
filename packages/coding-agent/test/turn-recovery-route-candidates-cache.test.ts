@@ -39,7 +39,7 @@ describe("TurnRecovery.routeCandidates cache", () => {
 		await Promise.all(tempDirs.splice(0).map(tempDir => tempDir.remove().catch(() => {})));
 	});
 
-	async function setup() {
+	async function setup(options: { registrySettings?: Settings } = {}) {
 		const tempDir = TempDir.createSync("@route-candidates-cache-");
 		tempDirs.push(tempDir);
 		const authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
@@ -47,7 +47,9 @@ describe("TurnRecovery.routeCandidates cache", () => {
 		const settings = Settings.isolated({
 			"retry.fallbackChains": { "route-a/alpha": ["route-b/beta", "route-c/gamma"] },
 		});
-		const registry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"), { settings });
+		const registry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"), {
+			settings: options.registrySettings ?? settings,
+		});
 		for (const [provider, id] of [
 			["route-a", "alpha"],
 			["route-b", "beta"],
@@ -82,6 +84,49 @@ describe("TurnRecovery.routeCandidates cache", () => {
 			new TurnRecovery(host, { deferFallbackChainValidation: true }).routeCandidates(requested).map(c => c.spelling);
 		return { settings, registry, authStorage, requested, router, recovery, fresh };
 	}
+
+	/** A bundled route with no credential in this environment (asserted): a Cerebras model. */
+	function unconfiguredRoute(registry: ModelRegistry): { route: string; provider: string } {
+		expect(registry.getAvailable().some(model => model.provider === "cerebras")).toBe(false);
+		const model = registry.getAll().find(candidate => candidate.provider === "cerebras") as Model;
+		return { route: `cerebras/${model.id}`, provider: "cerebras" };
+	}
+
+	test("a provider its registry's own settings disable leaves the candidates at the next call", async () => {
+		// A session and its registry can hold different settings. The route has configured auth (an alias
+		// credential, as an XAI_API_KEY for xai-oauth) and no available model, so disabling its provider leaves
+		// the available-model snapshot as it was.
+		const registrySettings = Settings.isolated();
+		const { settings, registry, recovery, requested, fresh } = await setup({ registrySettings });
+		const { route, provider } = unconfiguredRoute(registry);
+		cfgRetryFallbackChains.override(settings, { "route-a/alpha": [route, "route-c/gamma"] });
+		const configured = registry.hasConfiguredAuth.bind(registry);
+		vi.spyOn(registry, "hasConfiguredAuth").mockImplementation(
+			model => model.provider === provider || configured(model),
+		);
+		const spellings = () => recovery.routeCandidates(requested).map(c => c.spelling);
+		expect(spellings()).toEqual(["route-a/alpha", route, "route-c/gamma"]);
+		const available = registry.getAvailable();
+		cfgDisabledProviders.set(registrySettings, [provider]);
+		expect(registry.getAvailable()).toBe(available);
+		expect(spellings()).toEqual(fresh());
+		expect(spellings()).toEqual(["route-a/alpha", "route-c/gamma"]);
+	});
+
+	test("a usage order read back as a new array with the same entries does not walk again", async () => {
+		// A worker's storage (RemoteAgentStorage) drops its copy at the next event-loop turn and reads a new array.
+		const { settings, recovery, requested } = await setup();
+		let order = ["route-c/gamma", "route-b/beta"];
+		vi.spyOn(settings, "getStorage").mockImplementation(() => ({ getModelUsageOrder: () => [...order] }) as never);
+		const walk = vi.spyOn(recovery, "findRetryFallbackCandidates");
+		recovery.routeCandidates(requested);
+		const walks = walk.mock.calls.length;
+		recovery.routeCandidates(requested);
+		expect(walk.mock.calls.length).toBe(walks);
+		order = ["route-b/beta", "route-c/gamma"];
+		recovery.routeCandidates(requested);
+		expect(walk.mock.calls.length).toBeGreaterThan(walks);
+	});
 
 	/** The route the router would send the next run of `requested` to now. */
 	function chosenRoute(recovery: TurnRecovery, router: ModelRouter, requested: Model): string | undefined {

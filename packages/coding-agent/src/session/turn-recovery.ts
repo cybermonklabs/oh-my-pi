@@ -3000,27 +3000,35 @@ export class TurnRecovery {
 	 * Every input of the chain walk besides the requested route and selector, the
 	 * configured-auth checks it made ({@link #sameAuth}) and the registry's catalog
 	 * and credentials (its available-model snapshot, which changes with either:
-	 * {@link #routeWalksSnapshot}): the requested model, the settings (chains, roles,
-	 * provider order), the model usage order the resolver ranks matches by, the
-	 * registry's runtime registrations (its composition epoch: a discovery-only
-	 * provider changes which wildcard chain applies without changing the snapshot),
-	 * the session's recorded role, and its list candidates, by value, since their
-	 * arrays are exposed.
+	 * {@link #routeWalksSnapshot}): the requested model, the session's settings
+	 * (chains, roles, provider order), the registry's runtime registrations (its
+	 * composition epoch: a discovery-only provider changes which wildcard chain
+	 * applies without changing the snapshot), the session's recorded role, its
+	 * list candidates, by value, since their arrays are exposed, and two lists by
+	 * value, each after its length: the providers the registry's own settings
+	 * disable (its `find` reads them, and a session can hold other settings than
+	 * its registry) and the model usage order the resolver ranks matches by (a
+	 * worker's storage reads a new array at each event-loop turn).
 	 */
 	#routeWalkKey(requested: Model): unknown[] {
 		const settings = this.#host.settings;
 		const registry = this.#host.modelRegistry;
 		const candidates = this.#modelCandidates;
+		const disabled = registry.disabledProviderList();
+		const order = settings.getStorage()?.getModelUsageOrder() ?? [];
 		return [
 			requested,
 			settings.revision,
-			settings.getStorage()?.getModelUsageOrder(),
 			registry.compositionEpoch,
 			this.#host.sessionManager?.getLastModelChangeRole?.({ skipEphemeral: true }),
 			candidates?.role,
 			candidates?.primary,
 			candidates && JSON.stringify(candidates.chain),
 			candidates && JSON.stringify(candidates.tail),
+			disabled.length,
+			...disabled,
+			order.length,
+			...order,
 		];
 	}
 
