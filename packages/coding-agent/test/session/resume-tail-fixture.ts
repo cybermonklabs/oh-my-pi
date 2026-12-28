@@ -13,6 +13,7 @@ import type { AssistantMessage, ToolResultMessage, Usage } from "@oh-my-pi/pi-ai
 import { withoutResumeRecord } from "@oh-my-pi/pi-coding-agent/collab/replication-shrink";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { createAgentSession, type CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { registerCarryRule } from "@oh-my-pi/pi-coding-agent/session/cold-entry-policy";
@@ -298,17 +299,19 @@ export interface GeneratedSession {
  * A session of about `bytes` bytes at a new file under `dir`, written through `SessionManager` on file storage:
  * request and reply messages of about 3.9 KB each, a compaction every `every` bytes (8 MiB) and the last one
  * `lastBefore` bytes (300 KB) before the end, each keeping the entries of the last 100 KB. With `lastBefore`
- * undefined, no compaction comes after the first `every` bytes; with `every` undefined, there is none.
+ * undefined, no compaction comes after the first `every` bytes; with `every` undefined, there is none. With `manager`,
+ * the session goes on from what that manager holds.
  */
 export async function generateSession(
 	dir: string,
 	bytes: number,
-	options: { every?: number; lastBefore?: number; firstAt?: number } = {},
+	options: { every?: number; lastBefore?: number; firstAt?: number; manager?: SessionManager } = {},
 ): Promise<GeneratedSession> {
 	await declareResumeExtensions(dir);
 	const every = options.every;
 	const lastBefore = options.lastBefore;
-	const manager = SessionManager.create(dir, dir, new FileSessionStorage(), { suppressBreadcrumb: true });
+	const manager =
+		options.manager ?? SessionManager.create(dir, dir, new FileSessionStorage(), { suppressBreadcrumb: true });
 	manager.appendModelChange("anthropic/claude-opus-5-5");
 	await manager.ensureOnDisk();
 	const file = manager.getSessionFile()!;
@@ -342,6 +345,38 @@ export async function generateSession(
 	}
 	await manager.close();
 	return { file, compactions, cut };
+}
+
+/** With these a session's prompt lists the skills of the folders its plugins give at start-up, as a role's does. */
+export const PROMPTED_OPTIONS: Partial<CreateAgentSessionOptions> = {
+	toolNames: ["read"],
+	mergeDiscoveredSkillPaths: true,
+};
+
+/** A {@link generateSession} that begins with a turn of a real session, which stores its prompt before every cut. */
+export async function generatePromptedSession(
+	dir: string,
+	bytes: number,
+	options: { every?: number; lastBefore?: number },
+): Promise<GeneratedSession> {
+	const storage = new FileSessionStorage();
+	const created = SessionManager.create(dir, dir, storage, { suppressBreadcrumb: true });
+	created.appendModelChange("anthropic/claude-opus-5-5");
+	const opened = await openAgentSession("", dir, storage, { ...PROMPTED_OPTIONS, sessionManager: created });
+	try {
+		const fail = (error: unknown) => {
+			throw error instanceof Error ? error : new Error(JSON.stringify(error));
+		};
+		await initializeExtensions(opened.session, {
+			reportSendError: (_action, error) => fail(error),
+			reportRuntimeError: fail,
+		});
+		await opened.session.prompt("the first request");
+	} finally {
+		await opened.close();
+	}
+	const manager = await SessionManager.open(created.getSessionFile()!, dir, storage, { suppressBreadcrumb: true });
+	return generateSession(dir, bytes, { ...options, manager });
 }
 
 /** Appends one entry of each kind a resume reads at the leaf, with `round` in their values; returns the request id. */

@@ -60,6 +60,7 @@ import { watchFullHistoryReads } from "./reducer-readers";
 import {
 	ANTHROPIC_NATIVE_KEPT_NONE,
 	assistant,
+	declareResumeExtensions,
 	deterministic,
 	FIXED_NOW,
 	FullReadStorage,
@@ -105,6 +106,7 @@ interface FixtureSteps {
  * keeps the last 25 requests and replies and what `kept` appended (or keeps none), then `afterCompaction` appends.
  */
 async function generateCompactedSession(dir: string, steps: FixtureSteps): Promise<Fixture> {
+	await declareResumeExtensions(dir);
 	const undo = deterministic();
 	try {
 		const manager = SessionManager.create(dir, dir, new FileSessionStorage(), { suppressBreadcrumb: true });
@@ -1036,7 +1038,8 @@ describe("release readers after a partial resume", () => {
 				},
 			);
 			expect(partial.result.outcome).toBe(full.result.outcome);
-			expect(partial.result.requests).toBe(2);
+			// With plugins loaded, both opens can take the rewind one turn later, after one checkpoint reminder more.
+			expect(partial.result.requests).toBe(full.result.requests);
 		},
 		120_000,
 	);

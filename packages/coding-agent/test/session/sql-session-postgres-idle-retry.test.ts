@@ -10,13 +10,15 @@
  */
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type {
 	SqlSessionStorageClient,
 	SqlSessionStorageResult,
 	SqlSessionStorageTransaction,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { isSessionStoreOutage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { openLeaseDb, rejection, reserveWrapped, transcript } from "./sql-session-lease-fixture";
+import { createAssistantMessage } from "../helpers/agent-session-setup";
+import { openLeaseDb, rejection, reserveWrapped, transcript, userTurn } from "./sql-session-lease-fixture";
 
 const URL_ENV = process.env.OMP_TEST_SQL_POSTGRES_URL;
 /** A transaction-mode pooler may not pass the `options` startup parameter the real idle cases set (see the lease fixture). */
@@ -118,6 +120,154 @@ describe.skipIf(!URL_ENV || POOLED)("a PostgreSQL store transaction the server e
 		expect(error).toMatchObject({ errno: "25P03" });
 		expect(row).toBeUndefined();
 	}, 60_000);
+});
+
+/** Write idle cap 3000 - 2 * 1200 = 600 ms (`postgresWriteIdleCapMs`), and a block longer than that. */
+const CAPPED_LEASE = { expiryMs: 3000, heartbeatMs: 1200 };
+const PAST_CAP_MS = 1000;
+
+/** Holds one session's transactions right before a statement `before` matches, as many times as it is armed for. */
+class SessionGate {
+	/** Holds still to come. */
+	armed = 0;
+	/** Answers that were SQLSTATE 25P03. */
+	idleEnds = 0;
+	#reached = Promise.withResolvers<void>();
+	#go = Promise.withResolvers<void>();
+
+	constructor(
+		readonly sessionId: string,
+		readonly before: RegExp,
+	) {}
+
+	reached(): Promise<void> {
+		return this.#reached.promise;
+	}
+
+	go(): void {
+		const go = this.#go;
+		this.#reached = Promise.withResolvers<void>();
+		this.#go = Promise.withResolvers<void>();
+		go.resolve();
+	}
+
+	readonly wrap = (client: SqlSessionStorageClient): SqlSessionStorageClient => ({
+		options: client.options,
+		unsafe: (query, values) => client.unsafe(query, values),
+		transaction: callback => client.transaction(callback),
+		end: () => client.end?.() ?? Promise.resolve(),
+		...reserveWrapped(client, connection => {
+			let ours = false;
+			return {
+				unsafe: async (query, values) => {
+					ours ||= query.includes(this.sessionId) || (values?.includes(this.sessionId) ?? false);
+					if (ours && this.armed > 0 && this.before.test(query)) {
+						this.armed--;
+						this.#reached.resolve();
+						await this.#go.promise;
+					}
+					try {
+						return await connection.unsafe(query, values);
+					} catch (err) {
+						if ((err as { errno?: unknown }).errno === "25P03") this.idleEnds++;
+						throw err;
+					}
+				},
+			};
+		}),
+	});
+}
+
+describe.skipIf(!URL_ENV)("a session's write open across another session's synchronous step", () => {
+	const OTHER = "01a2a555-9126-7000-8000-0000000000d2";
+	const APPENDED = "appended across the step";
+	const EDITED = "edited across the step";
+	const append = (session: SessionManager): Promise<unknown> => {
+		session.appendMessage(userTurn(APPENDED));
+		return session.flush();
+	};
+	const rewrite = (session: SessionManager): Promise<unknown> => {
+		for (const entry of session.getEntries()) {
+			if (entry.type === "message" && entry.message.role === "user") entry.message.content = EDITED;
+		}
+		return session.rewriteEntries();
+	};
+
+	/**
+	 * One session settles its own writes and blocks the event loop past the idle cap, `ends` times, while `write` of
+	 * another session on the same store stands open before the statement `before`. Answers what the store holds once
+	 * that session has flushed, and once it has closed.
+	 */
+	async function acrossTheStep(write: (session: SessionManager) => Promise<unknown>, before: RegExp, ends: number) {
+		await using db = await openLeaseDb("postgres", URL_ENV ?? "");
+		const gate = new SessionGate(OTHER, before);
+		const storage = await db.open({ lease: CAPPED_LEASE, wrap: gate.wrap });
+		const sessions = path.join(db.dir.path(), "sessions");
+		const open = async (id: string): Promise<SessionManager> => {
+			const file = path.join(sessions, `2026-12-25T00-00-00-000Z_${id}.jsonl`);
+			await storage.writeText(file, transcript(id, "before the step"));
+			return SessionManager.open(file, sessions, storage, { suppressBreadcrumb: true });
+		};
+		const stored = async (session: SessionManager) => {
+			const content = (await db.row(session.getSessionFile() ?? ""))?.content ?? "";
+			const ids = content
+				.trim()
+				.split("\n")
+				.flatMap(line => {
+					const entry = JSON.parse(line) as { id?: string; type: string };
+					return entry.type === "session" || entry.type === "title" ? [] : [entry.id];
+				});
+			return { ids, written: content.split(APPENDED).length + content.split(EDITED).length - 2 };
+		};
+		const stepping = await open(ID);
+		const writing = await open(OTHER);
+		try {
+			writing.appendMessage(createAssistantMessage("answered before the step"));
+			await writing.flush();
+			gate.armed = ends;
+			const outcome = write(writing).then(
+				() => undefined,
+				(err: unknown) => err,
+			);
+			for (let end = 0; end < ends; end++) {
+				await gate.reached();
+				await stepping.settleOwnWrites();
+				block(PAST_CAP_MS);
+				gate.go();
+			}
+			await outcome;
+			await writing.flush();
+			const flushed = await stored(writing);
+			const entries = writing.getEntries().map(entry => entry.id);
+			const sameFile = writing.getSessionFile()?.includes(OTHER);
+			await writing.close();
+			return { idleEnds: gate.idleEnds, sameFile, entries, flushed, closed: await stored(writing) };
+		} finally {
+			await writing.close();
+			await stepping.close();
+		}
+	}
+
+	it.each([
+		["an append the server ends before its statement", append, /_parts\b/, 1],
+		["an append the server ends before its COMMIT", append, /^COMMIT$/, 1],
+		["an append the server ends twice", append, /^COMMIT$/, 2],
+		["a whole rewrite the server ends before its first change", rewrite, /^(UPDATE|INSERT|DELETE|WITH)\b/, 1],
+		["a whole rewrite the server ends before its COMMIT", rewrite, /^COMMIT$/, 1],
+		["a whole rewrite the server ends twice", rewrite, /^COMMIT$/, 2],
+	] as const)(
+		"stores once what %s carries",
+		async (_name, write, before, ends) => {
+			const { idleEnds, sameFile, entries, flushed, closed } = await acrossTheStep(write, before, ends);
+
+			expect(idleEnds).toBeGreaterThanOrEqual(ends);
+			expect(sameFile).toBe(true);
+			expect(flushed).toEqual({ ids: entries, written: 1 });
+			// The close adds only its own entries, after these.
+			expect({ ids: closed.ids.slice(0, entries.length), written: closed.written }).toEqual(flushed);
+		},
+		60_000,
+	);
 });
 
 /** A PostgreSQL error as Bun.SQL reports the server's end of an idle transaction. */

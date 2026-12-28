@@ -43,6 +43,10 @@
  *   included, holds the session's lease then.
  * - `{ op: "write", path, content }`: write `content` as the whole file at `path` through this process's store and
  *   drain it, so the answer comes once the store committed the write.
+ * - `{ op: "refuse", refusal? }`: from now on this process's connections refuse as `RefusingLink` says, or, without
+ *   `refusal`, nothing any more.
+ * - `{ op: "edit", entryId, text }`: change the text of the held session's user turn `entryId` in place and publish its
+ *   whole transcript (`rewriteEntries`); `error` names a failure.
  *
  * It closes its sessions and exits when stdin ends.
  */
@@ -54,6 +58,7 @@ import { openRpcSession } from "../../src/modes/rpc/rpc-mode";
 import { initializeExtensions } from "../../src/modes/runtime-init";
 import { createAgentSession } from "../../src/sdk";
 import { SessionManager, type SessionPersistenceNotice } from "../../src/session/session-manager";
+import { SESSION_SQL_POOL_MAX } from "../../src/session/session-storage-config";
 import {
 	FileSessionStorage,
 	isSessionLeaseHeld,
@@ -62,6 +67,7 @@ import {
 } from "../../src/session/session-storage";
 import { SqlSessionStorage } from "../../src/session/sql-session-storage";
 import { SQL } from "bun";
+import { type LinkRefusal, RefusingLink } from "../helpers/refusing-sql-link";
 
 interface Config {
 	dsn: string;
@@ -75,10 +81,14 @@ interface Config {
 }
 
 const config = JSON.parse(process.argv[2] ?? "{}") as Config;
-const client = config.storage === "file" ? undefined : new SQL(config.dsn);
+const client = config.storage === "file" ? undefined : new SQL(config.dsn, { max: SESSION_SQL_POOL_MAX });
+const link = new RefusingLink(
+	client?.options.adapter,
+	() => new SQL(config.dsn, { max: 1, connection: { default_transaction_read_only: "on" } }),
+);
 const storage: SessionStorage & { refresh?: () => Promise<void> } = client
 	? await SqlSessionStorage.create({
-			client,
+			client: link.wrap(client),
 			table: config.table,
 			leaseTable: config.leaseTable,
 			claims: true,
@@ -208,7 +218,7 @@ async function contest(file: string): Promise<() => Promise<void>> {
 		config.storage === "file"
 			? new FileSessionStorage()
 			: await SqlSessionStorage.create({
-					client: new SQL(config.dsn),
+					client: new SQL(config.dsn, { max: SESSION_SQL_POOL_MAX }),
 					table: config.table,
 					leaseTable: config.leaseTable,
 				});
@@ -341,6 +351,16 @@ async function handle(command: Record<string, unknown>): Promise<Record<string, 
 			subagent = await SessionManager.open(String(command.file), undefined, storage, { suppressBreadcrumb: true });
 			managers.push(subagent);
 			return { sessionFile: subagent.getSessionFile() };
+		}
+		case "refuse":
+			link.refusal = command.refusal as LinkRefusal | undefined;
+			return {};
+		case "edit": {
+			const text = String(command.text);
+			held?.updateEntryBody(String(command.entryId), entry => {
+				if (entry.type === "message" && entry.message.role === "user") entry.message.content = text;
+			});
+			return rewrite(false);
 		}
 		case "rewrite":
 			return rewrite(command.contested === true);

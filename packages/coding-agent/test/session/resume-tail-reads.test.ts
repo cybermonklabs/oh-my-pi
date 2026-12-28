@@ -50,6 +50,7 @@ import {
 	deterministic,
 	FIXED_NOW,
 	generateEveryKindSession,
+	generatePromptedSession,
 	generateSession,
 	type GeneratedSession,
 	KiB,
@@ -58,8 +59,10 @@ import {
 	type OpenedSession,
 	openFullReference,
 	pathSince,
+	PROMPTED_OPTIONS,
 	recordsWithOffsets,
 	REOPEN_IDS,
+	RESUME_EXTENSIONS,
 	registerFoldedCards,
 	rewriteCompaction,
 	shapeOf,
@@ -305,7 +308,10 @@ class Counter {
 			for (const result of results) {
 				for (const row of result as Array<Record<string, unknown>>) {
 					this.rows++;
-					for (const value of Object.values(row)) this.bytes += byteSize(value);
+					for (const [column, value] of Object.entries(row)) {
+						// On PostgreSQL a part's identity is the transaction that wrote it, whose digits grow with the server's use.
+						if (column !== "first_id") this.bytes += byteSize(value);
+					}
 				}
 			}
 			return rows;
@@ -404,7 +410,7 @@ describe("c-resume-reads: what a resume reads of the store", () => {
 		] as const) {
 			cases.push({
 				name,
-				session: await generateSession(at(name), bytes, { every: 8 * MiB, lastBefore: 300 * KiB }),
+				session: await generatePromptedSession(at(name), bytes, { every: 8 * MiB, lastBefore: 300 * KiB }),
 				partial: true,
 			});
 		}
@@ -649,8 +655,12 @@ describe("c-resume-reads: what a resume reads of the store", () => {
 								statements: db.counter.statements,
 							});
 						capture("open");
+						const openBytes = db.counter.bytes;
 						if (item.partial) {
-							opened = await openAgentSession(target, root.path(), reader, { sessionManager: manager });
+							opened = await openAgentSession(target, path.dirname(item.session.file), reader, {
+								...PROMPTED_OPTIONS,
+								sessionManager: manager,
+							});
 							capture("SDK");
 							const errors: unknown[] = [];
 							await initializeExtensions(opened.session, {
@@ -682,14 +692,22 @@ describe("c-resume-reads: what a resume reads of the store", () => {
 							)!;
 							const tail = size - cut.offset;
 							const window = windowHolding(size, cut.offset);
+							const prompt = records.find(
+								({ entry }) => entry.type !== "session" && storedPromptDigestOf(entry) !== undefined,
+							)!;
+							expect(prompt.offset).toBeLessThan(cut.offset);
+							const promptBytes = Buffer.byteLength(prompt.line) + 1;
+							report.push(
+								`${adapter} | ${item.name} bound | tail ${tail} + window ${window} = ${tail + window} bytes | ${bytes} bytes read, ${bytes - openBytes} of them after the open | stored prompt's line ${promptBytes} bytes at ${prompt.offset}, cut at ${cut.offset}`,
+							);
 							const fromCut = entries.slice(entries.findIndex(entry => entry.id === item.session.cut));
 							observed.push({
 								name: item.name,
 								took,
-								// The tail from the cut and one window, the parts the window's start and the cut fall in, and
-								// the header's slice.
-								bytesWithinTailAndWindow: bytes <= tail + window + 2 * PART_BYTES + 8 * KiB,
+								bytesWithinTailAndWindow: bytes <= tail + window,
+								// Also the parts the window's start and the cut fall in, the header's slice and the prompt's.
 								rowsWithinTailAndWindow: rows <= Math.ceil((tail + window) / PART_BYTES) + 4,
+								bytesAfterOpen: bytes - openBytes,
 								loaded: manager.isHistoryLoaded(),
 								// Every entry from the cut on is held; the accessors that list entries meet the fence.
 								entriesFromCut: shapeOf(fromCut.flatMap(entry => manager.getEntry(entry.id) ?? [])),
@@ -699,6 +717,8 @@ describe("c-resume-reads: what a resume reads of the store", () => {
 								took: "partial",
 								bytesWithinTailAndWindow: true,
 								rowsWithinTailAndWindow: true,
+								// The plugins' skill folders have start-up read the stored prompt's line, inside the bound above.
+								bytesAfterOpen: RESUME_EXTENSIONS.length > 0 ? promptBytes : 0,
 								loaded: false,
 								entriesFromCut: shapeOf(fromCut),
 							});
@@ -829,8 +849,16 @@ describe("c-resume-reads: what a resume reads of the store", () => {
 			{ context: "Build with make.", sameInputs: true },
 		].map(scenario => ({ ...backend, ...scenario })),
 	)) {
+		// The plugins give skill folders at start-up, so the prompt is built again there even where no other input changed,
+		// and that build reads the stored prompt's line once.
+		const hooksRebuildPrompt = !sameInputs || RESUME_EXTENSIONS.length > 0;
+		const hookReads = !hooksRebuildPrompt
+			? "and zero through same-input hooks"
+			: sameInputs
+				? "then one exact clamped range for the plugins' skill folders"
+				: "then one exact clamped range before session_start";
 		it.skipIf(!url)(
-			`reads zero extra rows or bytes at open for a stored prompt before the cut, ${sameInputs ? "and zero through same-input hooks" : "then one exact clamped range before session_start"} (${adapter})`,
+			`reads zero extra rows or bytes at open for a stored prompt before the cut, ${hookReads} (${adapter})`,
 			async () => {
 				const { workDir, baseline, prompted, fullSystem, hookSystem, hookUsage } = await loadVariantFixtures(
 					context,
@@ -972,13 +1000,13 @@ describe("c-resume-reads: what a resume reads of the store", () => {
 							`/sessions/m6/v-prmt-${tag}.jsonl`,
 							boundary === "get_state" ? 2000 : 3000,
 						);
-						for (const phase of sameInputs ? ["open", "SDK", "hooks"] : ["open", "SDK"]) {
+						for (const phase of hooksRebuildPrompt ? ["open", "SDK"] : ["open", "SDK", "hooks"]) {
 							expect(promptedResult.byPhase[phase]!.rows).toBe(baselineResult.byPhase[phase]!.rows);
 							expect(promptedResult.byPhase[phase]!.bytes).toBe(baselineResult.byPhase[phase]!.bytes);
 							expect(promptedResult.byPhase[phase]!.statements).toBe(baselineResult.byPhase[phase]!.statements);
 						}
 						expect(promptedResult.byPhase.SDK).toMatchObject({ rows: 0, bytes: 0, statements: 0 });
-						if (sameInputs) {
+						if (!hooksRebuildPrompt) {
 							expect(promptedResult.byPhase.hooks).toMatchObject({ rows: 0, bytes: 0, statements: 0 });
 						}
 						expect(baselineResult.rangeCalls).toEqual([]);
@@ -989,10 +1017,10 @@ describe("c-resume-reads: what a resume reads of the store", () => {
 						const line = promptedResult.line;
 						if (!line) throw new Error("Expected the stored prompt's physical range");
 						expect(line.start + line.bytes).toBeLessThan(VARIANT_PREFIX_END);
-						expect(promptedResult.rangeCalls).toEqual(sameInputs ? [] : [line]);
+						expect(promptedResult.rangeCalls).toEqual(hooksRebuildPrompt ? [line] : []);
 						expect(promptedResult.chunksCalls).toBe(0);
 						expect(promptedResult.wholeCalls).toBe(0);
-						if (!sameInputs) {
+						if (hooksRebuildPrompt) {
 							const applyPhase = promptedResult.byPhase.hooks!;
 							expect(applyPhase.statements).toBe(1);
 							expect(applyPhase.bytes).toBe(line.bytes);

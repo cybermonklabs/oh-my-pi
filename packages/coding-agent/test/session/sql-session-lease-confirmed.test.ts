@@ -42,6 +42,8 @@ const SHORT = { expiryMs: 3000, heartbeatMs: 500 };
  * interval, and so the retry pause (a tenth of it), is a delay no other timer of the process uses.
  */
 const RETRIED = { expiryMs: 3009, heartbeatMs: 1003 };
+/** The default lease's proportions, on an interval long enough that a busy machine's delays stay well under half of it. */
+const BUSY = { expiryMs: 9000, heartbeatMs: 3000 };
 /** How long a test blocks the process's event loop: longer than the PostgreSQL heartbeat's 500 ms lock and idle bounds. */
 const STALL_MS = 900;
 const HEARTBEAT_FAILED = "SqlSessionStorage lease heartbeat failed";
@@ -137,7 +139,7 @@ function hookedClient(
 ): SqlSessionStorageClient {
 	const heartbeat = heartbeatStatement(leaseTable);
 	const heldFence = new RegExp(
-		`(?:^|; )SELECT holder FROM (?:"[^"]+"\\.)?${leaseTable} WHERE session_id = [^;]* AND holder = [^;]* FOR SHARE`,
+		`(?:^|; )SELECT holder FROM (?:"[^"]+"\\.)?${leaseTable} WHERE session_id = [^;]* AND holder = [^;]* (?:FOR SHARE|LOCK IN SHARE MODE)`,
 	);
 	const hooked = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
 		async unsafe(query, values) {
@@ -775,6 +777,66 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			release?.();
 		}, 30_000);
 
+		it("keeps its interval, and its lease row younger than two, while the store's own short writes keep every connection of its pool busy", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			using logged = heartbeatFailures();
+			let streaming = false;
+			const answered: number[] = [];
+			const storage = await db.open({
+				lease: BUSY,
+				wrap: client =>
+					hookedClient(client, db.leaseTable, {
+						async heartbeat(send) {
+							const result = await send();
+							answered.push(performance.now());
+							return result;
+						},
+						fenced: () => (streaming ? Bun.sleep(100) : Promise.resolve()),
+					}),
+			});
+			const file = sessionFile(db);
+			const release = await storage.acquireSessionClaim?.(ID, file);
+			await storage.writeText(file, transcript(ID, "parent"));
+			// Transcripts of subagents, whose writes read the one lease row of their parent. A write waits longer for one of
+			// the four connections than the 500 ms that a heartbeat holds it back, so one is always open.
+			const files = Array.from({ length: 24 }, (_, index) =>
+				path.join(file.replace(/\.jsonl$/, ""), `Worker${index}.jsonl`),
+			);
+			for (const worker of files) await storage.writeText(worker, transcript(ID, "worker"));
+			await storage.drain();
+			const writers = files.map(worker => storage.openWriter(worker));
+			streaming = true;
+			const start = performance.now();
+			const chains = writers.map(async writer => {
+				let appends = 0;
+				for (; streaming; appends++) await writer.append(APPENDED_LINE);
+				return appends;
+			});
+			let oldestRow = 0;
+			while (performance.now() < start + 6 * BUSY.heartbeatMs) {
+				oldestRow = Math.max(oldestRow, ...(await db.leases(ID)).map(row => row.ageMs));
+				await Bun.sleep(20);
+			}
+			const end = performance.now();
+			streaming = false;
+			await Promise.all(chains);
+			for (const writer of writers) await writer.close();
+			const marks = [start, ...answered.filter(at => at > start && at < end), end];
+			const longestGap = Math.max(...marks.slice(1).map((at, index) => at - marks[index]!));
+			expect({
+				longestGap: longestGap < 1.6 * BUSY.heartbeatMs ? "near the interval" : longestGap,
+				oldestRow: oldestRow < 2 * BUSY.heartbeatMs ? "under two intervals" : oldestRow,
+				failures: logged.failures,
+				confirmed: storage.sessionClaimConfirmed!(ID, file),
+			}).toEqual({
+				longestGap: "near the interval",
+				oldestRow: "under two intervals",
+				failures: [],
+				confirmed: true,
+			});
+			release?.();
+		}, 60_000);
+
 		it.skipIf(adapter !== "postgres")(
 			"sends no heartbeat while this store's own write under the claim is open, until its claims' deadline, and sends one then though the write is still open",
 			async () => {
@@ -1303,6 +1365,149 @@ describe.skipIf(!POSTGRES_URL)("SqlSessionStorage heartbeats and the store's own
 		for (const release of releases) release?.();
 	}, 30_000);
 
+	it("keeps no connection from an append for longer than its bound when a claim, waiting for a row that another client locks, opened while the heartbeat waited for its connection", async () => {
+		await using db = await openLeaseDb("postgres", POSTGRES_URL ?? "");
+		using logged = heartbeatFailures();
+		const claiming = new RegExp(`INSERT INTO (?:"[^"]+"\\.)?${db.leaseTable} `);
+		let holdReserve: PromiseWithResolvers<void> | undefined;
+		const reserveHeld = Promise.withResolvers<void>();
+		const claimSent = Promise.withResolvers<void>();
+		let granting: PromiseWithResolvers<void> | undefined;
+		const storage = await db.open({
+			// The claim's own lock bound, 5 s, ends well before the claims' deadline does.
+			lease: { expiryMs: 12_000, heartbeatMs: 2000 },
+			max: 2,
+			wrap: client =>
+				hookedClient(
+					watchedClient(client, query => {
+						if (granting && claiming.test(query)) claimSent.resolve();
+					}),
+					db.leaseTable,
+					{
+						async reserving() {
+							const hold = holdReserve;
+							if (!hold) return;
+							holdReserve = undefined;
+							reserveHeld.resolve();
+							await hold.promise;
+						},
+						reserved: () => granting?.resolve(),
+					},
+				),
+		});
+		const file = sessionFile(db);
+		const release = await storage.acquireSessionClaim?.(ID, file);
+		await storage.writeText(file, transcript(ID, "before"));
+		await storage.drain();
+		await db.sql(
+			`INSERT INTO ${db.leaseTable} (session_id, holder, host, pid, acquired_at, heartbeat_at) ` +
+				"VALUES (@1, 'another-holder', 'elsewhere', 1, 0, 0)",
+			[SECOND_ID],
+		);
+		const unlock = await db.lockLeaseRow(SECOND_ID);
+		let claimed: Promise<(() => void) | null | undefined> | undefined;
+		try {
+			// The store runs nothing else, so the next reservation is the next heartbeat's.
+			const heartbeatReserve = Promise.withResolvers<void>();
+			holdReserve = heartbeatReserve;
+			await reserveHeld.promise;
+			granting = Promise.withResolvers<void>();
+			claimed = storage.acquireSessionClaim?.(SECOND_ID, sessionFile(db, SECOND_ID));
+			await claimSent.promise;
+			granting = Promise.withResolvers<void>();
+			heartbeatReserve.resolve();
+			await granting.promise;
+			// The claim and the heartbeat hold both connections of the pool.
+			const writer = storage.openWriter(file);
+			const startedAt = performance.now();
+			await writer.append(APPENDED_LINE);
+			const wentOnAfterMs = performance.now() - startedAt;
+			await writer.close();
+			expect({
+				wentOn: wentOnAfterMs < 2000 ? "well before the claim gave up" : wentOnAfterMs,
+				failures: logged.failures,
+				confirmed: storage.sessionClaimConfirmed!(ID, file),
+			}).toEqual({ wentOn: "well before the claim gave up", failures: [], confirmed: true });
+		} finally {
+			await unlock();
+			(await claimed)?.();
+		}
+		release?.();
+	}, 30_000);
+
+	it("fails once, not again and again, behind an append that opened while the heartbeat waited for its connection and holds the lease row past its bounds, then confirms the claim", async () => {
+		await using db = await openLeaseDb("postgres", POSTGRES_URL ?? "");
+		using logged = heartbeatFailures();
+		let holdReserve: PromiseWithResolvers<void> | undefined;
+		const reserveHeld = Promise.withResolvers<void>();
+		let holdAppend: PromiseWithResolvers<void> | undefined;
+		const appendOpen = Promise.withResolvers<void>();
+		let heartbeats = 0;
+		const storage = await db.open({
+			lease: { expiryMs: 12_000, heartbeatMs: 2000 },
+			wrap: client =>
+				hookedClient(client, db.leaseTable, {
+					async reserving() {
+						const hold = holdReserve;
+						if (!hold) return;
+						holdReserve = undefined;
+						reserveHeld.resolve();
+						await hold.promise;
+					},
+					heartbeat(send) {
+						heartbeats++;
+						return send();
+					},
+					async fenced() {
+						if (!holdAppend) return;
+						appendOpen.resolve();
+						await holdAppend.promise;
+					},
+				}),
+		});
+		const file = sessionFile(db);
+		const release = await storage.acquireSessionClaim?.(ID, file);
+		await storage.writeText(file, transcript(ID, "before"));
+		await storage.drain();
+		// The store runs nothing else, so the next reservation is the next heartbeat's.
+		const heartbeatReserve = Promise.withResolvers<void>();
+		holdReserve = heartbeatReserve;
+		await reserveHeld.promise;
+		const appendHold = Promise.withResolvers<void>();
+		holdAppend = appendHold;
+		const writer = storage.openWriter(file);
+		const appended = writer.append(APPENDED_LINE);
+		await appendOpen.promise;
+		const before = heartbeats;
+		heartbeatReserve.resolve();
+		let sentWhileHeld: number;
+		try {
+			// Its wait and then its update's lock wait, 500 ms each, end well inside this. The retry starts at once, and a
+			// heartbeat that comes due meanwhile finds it under way.
+			await Bun.sleep(3500);
+			sentWhileHeld = heartbeats - before;
+		} finally {
+			holdAppend = undefined;
+			appendHold.resolve();
+		}
+		await appended;
+		await writer.close();
+		const atCommit = await heartbeatAt(db);
+		await until(async () => (await heartbeatAt(db)) > atCommit, 10_000, {
+			what: "a heartbeat after the append committed",
+		});
+		expect({
+			sentWhileHeld,
+			failures: logged.failures,
+			confirmed: storage.sessionClaimConfirmed!(ID, file),
+		}).toEqual({
+			sentWhileHeld: 1,
+			failures: [expect.objectContaining({ attempt: 1 })],
+			confirmed: true,
+		});
+		release?.();
+	}, 30_000);
+
 	it("lets an append waiting for a heartbeat go on as soon as that heartbeat fails", async () => {
 		await using db = await openLeaseDb("postgres", POSTGRES_URL ?? "");
 		let refuse: PromiseWithResolvers<void> | undefined;
@@ -1404,7 +1609,11 @@ describe.skipIf(!POSTGRES_URL)("SqlSessionStorage heartbeats and the store's own
 		release?.();
 	}, 30_000);
 
-	it("lets an append go on within one heartbeat bound in all when the attempt it waits for ends early and the next attempt sends before the append is counted", async () => {
+	/**
+	 * An append waits 300 ms for a heartbeat attempt, which then fails, and gets its connection `queuedMs` after the next
+	 * attempt sent. What is left of its bound, and no more, goes to that attempt.
+	 */
+	async function appendBetweenAttempts(queuedMs: number): Promise<void> {
 		const proxy = TcpProxy.for(POSTGRES_URL ?? "");
 		const wire = proxy.recordPostgres();
 		try {
@@ -1462,6 +1671,7 @@ describe.skipIf(!POSTGRES_URL)("SqlSessionStorage heartbeats and the store's own
 								},
 							);
 							// The append gets its connection only after this attempt's final check.
+							await Bun.sleep(queuedMs);
 							heldReservation?.resolve();
 							await hold.promise;
 							const outcome = await answer;
@@ -1507,8 +1717,8 @@ describe.skipIf(!POSTGRES_URL)("SqlSessionStorage heartbeats and the store's own
 			// Waits for both attempts take one 500 ms bound in all: the second takes what the first left.
 			expect({
 				wentOn: wentOnAfterMs !== undefined,
-				waitedForTheSecondAttempt: (wentOnAfterMs ?? 0) >= 450,
-				withinOneBound: (wentOnAfterMs ?? Number.POSITIVE_INFINITY) < ONE_BOUND_LIMIT_MS,
+				waitedForTheSecondAttempt: (wentOnAfterMs ?? 0) - queuedMs >= 450,
+				withinOneBound: (wentOnAfterMs ?? Number.POSITIVE_INFINITY) - queuedMs < ONE_BOUND_LIMIT_MS,
 				failures: logged.failures,
 			}).toEqual({
 				wentOn: true,
@@ -1520,5 +1730,17 @@ describe.skipIf(!POSTGRES_URL)("SqlSessionStorage heartbeats and the store's own
 		} finally {
 			proxy.stop();
 		}
-	}, 30_000);
+	}
+
+	it(
+		"lets an append go on within one heartbeat bound in all when the attempt it waits for ends early and the next attempt sends before the append is counted",
+		() => appendBetweenAttempts(0),
+		30_000,
+	);
+
+	it(
+		"holds an append back for what is left of its bound where it queued longer than the bound for its connection between the two attempts it waits for",
+		() => appendBetweenAttempts(700),
+		30_000,
+	);
 });

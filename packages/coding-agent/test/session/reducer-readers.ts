@@ -668,7 +668,8 @@ export interface FullHistoryReadChecks {
  * `answer` of the reducer `reducerId` as its callers read it, for the comparison with the record-free full fold; the
  * answer of any other reducer whole. `core.prompt-records`: a `{ record }` read by its live digest and id with the
  * prompt resolved through the same body reader consumers use. Physical ranges and stored-form digests are storage
- * provenance, not consumer prompt content.
+ * provenance, not consumer prompt content. `pi-envoy.live-context`: it gives the branch's own entries, and the fold's
+ * compactions have no resume record, so its live entries are compared without theirs.
  */
 function callerAnswer(reducerId: string, answer: unknown, entries: readonly SessionEntry[], now: number): unknown {
 	if (reducerId === promptRecordsReducer.id) {
@@ -682,6 +683,10 @@ function callerAnswer(reducerId: string, answer: unknown, entries: readonly Sess
 			entriesReader(entries),
 		).storedPrompt;
 		return { ...prompts, storedPromptRecord: { digest: record.digest, id: record.id, resolvedPrompt } };
+	}
+	if (reducerId === "pi-envoy.live-context") {
+		const { pictures, branch } = answer as { pictures: unknown; branch: { live: readonly SessionEntry[] } };
+		return { pictures, branch: { ...branch, live: branch.live.map(withoutResume) } };
 	}
 	return answer;
 }

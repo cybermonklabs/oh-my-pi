@@ -1,11 +1,11 @@
 /**
  * A run whose `agent_start` Mnemopi lookup folds the whole memory transcript in one synchronous step starts only once
- * the store holds every queued write: a write transaction left open across that fold idles past the store's cap, and
- * PostgreSQL ends it. Each case appends an entry one event-loop turn before its run's `agent_start` (in a
+ * the store holds every write its session queued: a write transaction left open across that fold idles past the
+ * store's cap, and PostgreSQL ends it. It waits for no other session's write. Each case appends an entry one event-loop turn before its run's `agent_start` (in a
  * `before_agent_start` handler for a wake and for a prompt whose Mnemopi preparation failed, in a before-dequeue hook
  * for a continuation, in a pending before-run gate for a wake) on a claiming PostgreSQL store whose write idle cap is
- * 600 ms, while the lookup's transcript read holds the event loop for 1000 ms. A run whose lookup is not due flushes
- * nothing before it starts.
+ * 600 ms, while the lookup's transcript read holds the event loop for 1000 ms. A run whose lookup is not due waits
+ * for nothing before it starts.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
@@ -30,14 +30,15 @@ import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { PREWALK_MODEL_CHANGE_ROLE } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
-import { type LeaseDb, openLeaseDb } from "./sql-session-lease-fixture";
+import { type LeaseDb, openLeaseDb, reserveWrapped } from "./sql-session-lease-fixture";
 
 await Promise.all([loadMnemopi(), loadMnemopiCore()]);
 
 const POSTGRES_URL = process.env.OMP_TEST_SQL_POSTGRES_URL;
 const ID = "01a1f700-0000-7000-8000-0000000000f1";
+const OTHER_ID = "01a1f700-0000-7000-8000-0000000000f2";
 /** Write idle cap 3000 - 2 * 1200 = 600 ms (`postgresWriteIdleCapMs`). */
 const LEASE = { expiryMs: 3000, heartbeatMs: 1200 };
 /** How long the lookup's transcript read holds the event loop: past the cap, short of the lease's expiry. */
@@ -117,8 +118,13 @@ interface Case {
 	failRecalls(): void;
 	/** Lookup transcript reads that held the event loop for {@link FOLD_MS}. */
 	folds(): number;
-	/** `SessionManager.flush()` calls before the first `agent_start`, or so far when none came yet. */
-	flushesBeforeStart(): number;
+	/** Waits for stored writes (`flush()`, `settleOwnWrites()`) before the first `agent_start`, or so far when none came yet. */
+	waitsBeforeStart(): number;
+	/** Queues a write of another session on the same store that the store holds back until {@link releaseOther}. */
+	holdOther(): Promise<void>;
+	releaseOther(): void;
+	/** Whether that write waits. */
+	otherWaits(): boolean;
 	continues(): number;
 	settle(): Promise<void>;
 }
@@ -127,7 +133,31 @@ interface Case {
 async function openCase(url: string): Promise<Case> {
 	const db: LeaseDb = await openLeaseDb("postgres", url);
 	cleanup.push(() => db[Symbol.asyncDispose]());
-	const storage = await db.open({ lease: LEASE });
+	let held = false;
+	let waiting = false;
+	const reached = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const storage = await db.open({
+		lease: LEASE,
+		// The first statement of an append names the session its fence checks: held there, no transaction is open yet.
+		wrap: client => ({
+			options: client.options,
+			unsafe: (query, values) => client.unsafe(query, values),
+			transaction: callback => client.transaction(callback),
+			end: () => client.end?.() ?? Promise.resolve(),
+			...reserveWrapped(client, connection => ({
+				unsafe: async (query, values) => {
+					if (held && query.includes(OTHER_ID)) {
+						waiting = true;
+						reached.resolve();
+						await release.promise;
+						waiting = false;
+					}
+					return connection.unsafe(query, values);
+				},
+			})),
+		}),
+	});
 	const file = path.join(db.dir.path(), "sessions", "-project-", `2026-11-17T00-00-00-000Z_${ID}.jsonl`);
 	await storage.writeText(file, answeredTranscript(ID));
 	await storage.drain();
@@ -244,15 +274,17 @@ async function openCase(url: string): Promise<Case> {
 	}) as typeof read);
 	state.attachSessionListeners();
 
-	let flushes = 0;
-	let flushesAtStart: number | undefined;
-	const flush = manager.flush.bind(manager);
-	vi.spyOn(manager, "flush").mockImplementation(() => {
-		flushes++;
-		return flush();
-	});
+	let waits = 0;
+	let waitsAtStart: number | undefined;
+	for (const wait of ["flush", "settleOwnWrites"] as const) {
+		const original = manager[wait].bind(manager);
+		vi.spyOn(manager, wait).mockImplementation(() => {
+			waits++;
+			return original();
+		});
+	}
 	session.subscribe((event: AgentSessionEvent) => {
-		if (event.type === "agent_start") flushesAtStart ??= flushes;
+		if (event.type === "agent_start") waitsAtStart ??= waits;
 	});
 	let continues = 0;
 	const resume = session.agent.continue.bind(session.agent);
@@ -278,7 +310,22 @@ async function openCase(url: string): Promise<Case> {
 			recallsFail = true;
 		},
 		folds: () => folds,
-		flushesBeforeStart: () => flushesAtStart ?? flushes,
+		waitsBeforeStart: () => waitsAtStart ?? waits,
+		holdOther: async () => {
+			const otherFile = path.join(path.dirname(file), `2026-11-17T00-00-00-000Z_${OTHER_ID}.jsonl`);
+			await storage.writeText(otherFile, answeredTranscript(OTHER_ID));
+			const other = await SessionManager.open(otherFile, path.dirname(otherFile), storage, {
+				suppressBreadcrumb: true,
+			});
+			cleanup.push(() => other.close());
+			await other.claimOpenedSession();
+			held = true;
+			cleanup.push(() => release.resolve());
+			other.appendCustomEntry(WRITE_ENTRY, { at: Date.now() });
+			await reached.promise;
+		},
+		releaseOther: () => release.resolve(),
+		otherWaits: () => waiting,
 		continues: () => continues,
 		settle: async () => {
 			do {
@@ -357,7 +404,30 @@ describe.skipIf(!POSTGRES_URL)("a run whose agent-start Mnemopi lookup folds the
 		expect(run.manager.getPersistenceFailure()?.message).toBeUndefined();
 	}, 60_000);
 
-	it("flushes nothing before a run whose lookup is not due", async () => {
+	it("starts a wake while another session's write is under way", async () => {
+		const run = await openCase(POSTGRES_URL ?? "");
+		await run.holdOther();
+
+		expect(
+			await withTimeout(
+				run.session.sendCustomMessage(
+					{ customType: "test-card", content: "card", display: false, attribution: "agent" },
+					{ triggerTurn: true },
+				),
+				10_000,
+				"The wake waited for the other session's write",
+			),
+		).toBe(true);
+		await withTimeout(run.session.waitForIdle(), 10_000, "The wake's run waited for the other session's write");
+
+		expect(run.folds()).toBe(1);
+		expect(run.otherWaits()).toBe(true);
+		run.releaseOther();
+		await run.settle();
+		expect(run.manager.getPersistenceFailure()?.message).toBeUndefined();
+	}, 60_000);
+
+	it("waits for nothing before a run whose lookup is not due", async () => {
 		const run = await openCase(POSTGRES_URL ?? "");
 		run.state.hasRecalledForFirstTurn = true;
 		run.writeBeforeStart();
@@ -371,6 +441,6 @@ describe.skipIf(!POSTGRES_URL)("a run whose agent-start Mnemopi lookup folds the
 		await run.settle();
 
 		expect(run.folds()).toBe(0);
-		expect(run.flushesBeforeStart()).toBe(0);
+		expect(run.waitsBeforeStart()).toBe(0);
 	}, 60_000);
 });

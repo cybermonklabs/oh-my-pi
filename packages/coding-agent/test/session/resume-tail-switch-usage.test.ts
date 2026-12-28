@@ -9,7 +9,14 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { USAGE_ORIGIN_BUCKET, usageReducer } from "@oh-my-pi/pi-coding-agent/session/session-usage";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { assistant, deterministic, openAgentSession, usage, user } from "./resume-tail-fixture";
+import {
+	assistant,
+	declareResumeExtensions,
+	deterministic,
+	openAgentSession,
+	usage,
+	user,
+} from "./resume-tail-fixture";
 
 /** Side calls past the first 1 MiB a resume reads whole, and past the two buckets of origins a record keeps. */
 const SIDE_CALLS = 5 * USAGE_ORIGIN_BUCKET;
@@ -18,6 +25,7 @@ const COST = 0.25 + SIDE_CALLS * 0.125;
 
 /** A session whose newest compaction's record dropped the first reply's origin, with a copy of that reply after it. */
 async function writeTarget(dir: string): Promise<string> {
+	await declareResumeExtensions(dir);
 	const undo = deterministic();
 	const manager = SessionManager.create(dir, dir, new FileSessionStorage(), { suppressBreadcrumb: true });
 	try {

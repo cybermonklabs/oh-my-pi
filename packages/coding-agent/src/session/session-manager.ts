@@ -292,6 +292,7 @@ import {
 	namesFiles,
 	type ReadWitness,
 	readWitness,
+	refusesEveryWrite,
 	retryRacedRead,
 	SESSION_DRAFT_NAME,
 	SESSION_HEADER_PREFIX_BYTES,
@@ -1394,6 +1395,13 @@ interface WholeWriteToken {
 	settled: boolean;
 }
 
+/** A whole write that got no answer, and the time it sent with its body, where the store told one that names it. */
+interface UnansweredRewrite {
+	readonly body: SessionFileBody;
+	readonly token: WholeWriteToken;
+	readonly sentAt: number | undefined;
+}
+
 /** Active in-place patch token on a shared {@link JournalProvenance} cell. */
 interface PatchWriteToken {
 	readonly cell: JournalProvenance;
@@ -2037,6 +2045,8 @@ interface ForeignEntries {
 	/** How many of this manager's entries, in order from the first, the file holds before them. */
 	shared: number;
 	extendsFrontier: boolean;
+	/** For a copy that only appends ({@link SessionManager.#appendsOnly}): the ids of its entries the file holds. */
+	held?: ReadonlySet<string>;
 }
 
 /**
@@ -2685,6 +2695,14 @@ export class SessionManager {
 	#landedRevision = 0;
 	/** The highest {@link #wantedRevision} that a lock wait past its bound kept from storage ({@link #owedChange}). */
 	#refusedRevision = 0;
+	/** The highest {@link #wantedRevision} that a store taking no write at all kept out ({@link #owedChange}). */
+	#outageRevision = 0;
+	/** The highest {@link #wantedRevision} whose body went after an append that landed ({@link #followAppend}). */
+	#followedRevision = 0;
+	/** The highest {@link #wantedRevision} whose refusal the log names ({@link #keptFromStorage}). */
+	#namedRevision = 0;
+	/** The same as {@link #loadOwed} for a title that its slot can still take ({@link #oweTitle}). */
+	#titleOwed: { held: number | undefined; wanted: number } | undefined;
 	/**
 	 * {@link #heldRevision} and {@link #wantedRevision} when the only rewrite owed was the one a load owes: a
 	 * migration, a torn or malformed record, or a sanitize ({@link #oweLoadRewrite}).
@@ -2764,6 +2782,12 @@ export class SessionManager {
 	 * landed. {@link close} publishes the transcript once its drain settles.
 	 */
 	#closeOwesPublish = false;
+	/**
+	 * This manager is the copy its journal was handed to while the host left ({@link cloneCurrentSession}), for the output
+	 * of a command still running. A stored entry is the host's: it can come back and change one, or mask it by the
+	 * secrets of a project this copy is not in, and a change it owed when it left stays its own to write.
+	 */
+	#handedCopy = false;
 	/** Lazy gate crossed (ensureOnDisk / loaded file): every entry must persist from now on. */
 	#forceFileCreation = false;
 	/**
@@ -3019,10 +3043,13 @@ export class SessionManager {
 	 * ({@link #recoversQueuedConflicts}).
 	 */
 	#unreadFile: string | undefined;
-	/** The whole write whose lost answer left {@link #unreadFile} unread: the row's length tells whether it landed. */
-	#unansweredRewrite: { body: SessionFileBody; token: WholeWriteToken } | undefined;
-	/** Whether {@link #pendingWholeRewrite} only sends missing entries once the unread file is settled. */
-	#pendingReadBackAppends = false;
+	/** The whole write whose lost answer left {@link #unreadFile} unread: the row tells whether it landed. */
+	#unansweredRewrite: UnansweredRewrite | undefined;
+	/**
+	 * What {@link #pendingWholeRewrite} sends: the `whole` body, only the missing entries (`append`) once the unread
+	 * file is settled, or the body that follows an append that landed (`followUp`, {@link #followAppend}).
+	 */
+	#pendingSends: "whole" | "append" | "followUp" = "whole";
 	/** How many flushes, closes and batches a caller waits for ({@link #waitedFor}). */
 	#waitingCallers = 0;
 	/** Ends the random wait before a read-back ({@link READ_BACK_SPREAD_MS}). */
@@ -3747,6 +3774,11 @@ export class SessionManager {
 		return owed !== undefined && owed.file === this.#sessionFile && owed.sessionId === this.#sessionId;
 	}
 
+	/** Whether this is a copy that writes nothing but the entries its session's file lacks, after them (`#handedCopy`). */
+	#appendsOnly(): boolean {
+		return this.#handedCopy && !this.#rewriteRequired && !this.#owesMoveOff() && !this.#sessionOwnedElsewhere();
+	}
+
 	/**
 	 * Hold the claim on `#sessionId` at `#sessionFile` once the storage has
 	 * confirmed it (`acquireSessionClaim`, SQL storage): `held`, `refused` while
@@ -4394,14 +4426,23 @@ export class SessionManager {
 	 * - `"now"`: the session's next send, whoever makes it, is the whole body. A lock wait past its bound kept the
 	 *   change from storage: it refused a whole write that carried it ({@link #settleWholeWrite}), or the change was
 	 *   made while a lock-wait window held the session's writes back.
+	 * - `"afterAppend"`: a store that takes no write at all, away or read-only, refused it. The entries go first, as
+	 *   appends, and the body once after the first that lands ({@link #followAppend}). A {@link flush} sends it too.
 	 * - `"later"`: the next full rewrite carries it, which {@link close} makes at the latest. Appends stay incremental,
 	 *   so that a store that takes appends and refuses whole writes keeps the entries.
 	 *
 	 * What a load alone owes is no such change: the next load owes it again.
 	 */
-	#owedChange(): "now" | "later" | undefined {
+	#owedChange(): "now" | "afterAppend" | "later" | undefined {
 		if (this.#wantedRevision <= this.#landedRevision || this.#owesLoadRewriteOnly()) return undefined;
-		return this.#refusedRevision > this.#landedRevision ? "now" : "later";
+		if (this.#refusedRevision > this.#landedRevision) return "now";
+		return this.#outageRevision > this.#landedRevision ? "afterAppend" : "later";
+	}
+
+	/** Whether {@link flush} sends the owed change, and rejects while storage lacks it. */
+	#flushOwesChange(): boolean {
+		const owed = this.#owedChange();
+		return owed === "now" || owed === "afterAppend";
 	}
 
 	/** The session file starts with a title slot, which a title change then writes in place. */
@@ -4413,6 +4454,7 @@ export class SessionManager {
 	#oweRewrite(): void {
 		this.#wantedRevision++;
 		if (this.#lockWait) this.#refusedRevision = this.#wantedRevision;
+		else if (refusesEveryWrite(this.#diskFailure)) this.#outageRevision = this.#wantedRevision;
 		this.#noteUnsaved(false);
 	}
 
@@ -4429,8 +4471,39 @@ export class SessionManager {
 
 	/** Whether the only rewrite owed is the one a load owes ({@link #oweLoadRewrite}). */
 	#owesLoadRewriteOnly(): boolean {
-		const owed = this.#loadOwed;
+		return this.#owesOnly(this.#loadOwed);
+	}
+
+	/** Whether nothing was owed or written since `owed` was the only rewrite owed. */
+	#owesOnly(owed: { held: number | undefined; wanted: number } | undefined): boolean {
 		return owed !== undefined && owed.held === this.#heldRevision && owed.wanted === this.#wantedRevision;
+	}
+
+	/** A title the store did not take is owed ({@link #oweRewrite}); while nothing else is, its slot can still take it. */
+	#oweTitle(): void {
+		const titleOnly = !this.#rewriteRequired || this.#owesOnly(this.#titleOwed);
+		this.#oweRewrite();
+		if (titleOnly) this.#titleOwed = { held: this.#heldRevision, wanted: this.#wantedRevision };
+	}
+
+	/**
+	 * Note that `refusal` kept the changes up to `wanted` from storage, which the log says once for each. They go once a
+	 * store that took no write at all takes one again ({@link #owedChange}). One that can still take appends leaves them
+	 * to the next full rewrite, so neither an entry nor a flush waits for a body that it may refuse for good. A lock wait
+	 * past its bound has its own window and answer.
+	 */
+	#keptFromStorage(wanted: number, refusal: unknown): void {
+		if (isSessionStoreLockWait(refusal)) return;
+		const everyWrite = refusesEveryWrite(refusal);
+		if (!everyWrite && !isSessionStoreWriteRefusal(refusal) && !isSqlStoreError(refusal)) return;
+		this.#outageRevision = everyWrite ? Math.max(this.#outageRevision, wanted) : 0;
+		if (this.#namedRevision >= wanted || this.#owedChange() === undefined) return;
+		this.#namedRevision = wanted;
+		logger.warn("A change of the session is not stored: its storage refused the write", {
+			sessionId: this.#sessionId,
+			sessionFile: this.#sessionFile,
+			error: toError(refusal).message,
+		});
 	}
 
 	/**
@@ -4558,14 +4631,19 @@ export class SessionManager {
 		published: () => ExpectedFile | undefined;
 		landed: (proven?: ExpectedFile) => ExpectedFile | undefined;
 		issueDeferred: () => number;
+		sentAt: () => number | undefined;
 	} {
 		const epoch = this.#diskEpoch;
 		let deferred = this.#deferredPublishGen;
 		let published: ExpectedFile | undefined;
+		let sentAt: number | undefined;
 		const options = this.#expected.writeOptions(this.#storage, target, next => {
 			published = next;
 			this.#adopt(next, "own", this.#revisionOf(body, target));
 		});
+		options.onSent = mtimeMs => {
+			sentAt = mtimeMs;
+		};
 		const landed = (proven?: ExpectedFile): ExpectedFile | undefined => {
 			const superseded = this.#storage.defersSyncPublish
 				? this.#deferredPublishGen !== deferred
@@ -4582,7 +4660,7 @@ export class SessionManager {
 			deferred = ++this.#deferredPublishGen;
 			return deferred;
 		};
-		return { options, published: () => published, landed, issueDeferred };
+		return { options, published: () => published, landed, issueDeferred, sentAt: () => sentAt };
 	}
 
 	/**
@@ -4660,7 +4738,7 @@ export class SessionManager {
 	 * that write when it was a whole one. Returns whether it did. An open atomic batch rolls its entries back instead,
 	 * so its write is its repair's to settle ({@link #latchIndeterminate}).
 	 */
-	#noteUnanswered(file: string, error: unknown, rewrite?: { body: SessionFileBody; token: WholeWriteToken }): boolean {
+	#noteUnanswered(file: string, error: unknown, rewrite?: UnansweredRewrite): boolean {
 		if (file !== this.#sessionFile || this.#atomicEntryBatch || !this.#recoversQueuedConflicts()) return false;
 		if (!leavesWriteOpen(error)) return false;
 		this.#unreadFile = file;
@@ -4678,9 +4756,9 @@ export class SessionManager {
 
 	/**
 	 * Settle {@link #unreadFile} from its row, its header and the bytes past the size storage last confirmed, which cost
-	 * the same however long the session is. A file of that size holds nothing new. A whole write that got no answer
-	 * landed when the file has its body's size, and when both sizes are equal the retry writes that body again. Other
-	 * bytes past the confirmed size must be this session's next entries, then ones another writer appended
+	 * the same however long the session is. A whole write that got no answer landed when the file has its body's size and
+	 * the time that write sent. Any other file of the confirmed size holds nothing new, so the retry writes that body
+	 * again. Other bytes past it must be this session's next entries, then ones another writer appended
 	 * ({@link #tailScan}). `false` when these do not tell, as for a shorter file or another session's: then only a whole
 	 * read does. Rejects when the store cannot be read, and changes nothing. Bytes another writer changed before the
 	 * confirmed size without moving it stay unseen, as they are to the size check of every append.
@@ -4692,19 +4770,23 @@ export class SessionManager {
 		await this.#storage.confirmWrites?.(file).catch(() => undefined);
 		await this.#storage.refresh?.({ paths: [file] });
 		if (!this.#storage.existsSync(file)) return false;
-		const { size } = this.#storage.statSync(file);
+		const { size, mtimeMs } = this.#storage.statSync(file);
 		const [head] = await this.#storage.readTextSlices(file, SESSION_HEADER_PREFIX_BYTES, 0);
 		if (sessionHeaderIdInPrefix(head) !== this.#sessionId) return false;
 		const current = (): boolean =>
 			this.#unreadFile === file && this.#sessionFile === file && this.#expected.at(file) === confirmed;
 		if (!current()) return false;
 		const rewrite = this.#unansweredRewrite;
-		if (size === confirmed?.size) {
+		// The size alone proves nothing: an older build's append can reach it, and the body before the edit can have it.
+		// Two stores can still give a write the same time, so a writer without the lease that also reaches this size in
+		// the same millisecond is taken for this write.
+		const landed = rewrite?.sentAt !== undefined && size === rewrite.body.bytes && mtimeMs === rewrite.sentAt;
+		if (size === confirmed?.size && !landed) {
 			this.#fileRead();
 			return true;
 		}
 		const witness = readWitness(this.#storage, file);
-		if (rewrite && size === rewrite.body.bytes) {
+		if (rewrite && landed) {
 			const stored = witness.end(size, true);
 			this.#fileRead();
 			this.#adoptMeasured(stored, this.#revisionOf(rewrite.body, file));
@@ -4778,7 +4860,8 @@ export class SessionManager {
 				}
 				const entry = raw as SessionEntry;
 				if (!this.#index.has(entry.id)) {
-					foreign.push(entry);
+					// Of a session read from its newest compaction's cut on, those before the first one it holds are its own.
+					if (!this.#history || shared.size > 0) foreign.push(entry);
 					return true;
 				}
 				shared.add(entry.id);
@@ -4812,7 +4895,13 @@ export class SessionManager {
 					shared.size >= durable.confirmed;
 				let at = this.#entries.length;
 				while (at > 0 && !shared.has(this.#entries[at - 1]!.id)) at--;
-				return { foreign, at, shared: shared.size, extendsFrontier };
+				return {
+					foreign,
+					at,
+					shared: shared.size,
+					extendsFrontier,
+					held: this.#appendsOnly() ? shared : undefined,
+				};
 			},
 		};
 	}
@@ -4826,7 +4915,8 @@ export class SessionManager {
 	 * rewrite republishes them with the rest. `holds` gives, from whether it extended, the wanted revision the file
 	 * carries ({@link #adopt}). A `tool_result_prune` record among them blanks the tool results it names, and an
 	 * `entry_patch` record sets its fields on the entries it names, as a load does: the rewrite writes those effects
-	 * inline and the patch record empty.
+	 * inline and the patch record empty. The entries a copy that only appends holds and the file
+	 * lacks (`held`) go last: they follow as an append, whatever else the host changed.
 	 */
 	#adoptForeignEntries(
 		found: ForeignEntries,
@@ -4835,6 +4925,9 @@ export class SessionManager {
 	): void {
 		const leaf = this.#index.leafId();
 		const durable = this.#durable;
+		const { held } = found;
+		const from = durable?.generation === this.#entriesGeneration ? durable.confirmed : 0;
+		const lacking = held && this.#entries.slice(from).filter(entry => !held.has(entry.id));
 		const kept: SessionEntry[] = [];
 		for (const entry of found.foreign) {
 			// A recovery that raced this one may already have kept it.
@@ -4847,9 +4940,16 @@ export class SessionManager {
 			kept.push(entry);
 		}
 		this.#index.setLeaf(leaf);
-		this.#entries = [...this.#entries.slice(0, found.at), ...kept, ...this.#entries.slice(found.at)];
+		if (lacking) {
+			const last = new Set(lacking);
+			this.#entries = [...this.#entries.filter(entry => !last.has(entry)), ...kept, ...lacking];
+			// No record built on this copy's lines vouches for the file's.
+			this.#provenanceInvalid = true;
+		} else {
+			this.#entries = [...this.#entries.slice(0, found.at), ...kept, ...this.#entries.slice(found.at)];
+		}
 		const extended = found.extendsFrontier && durable !== undefined && kept.length === found.foreign.length;
-		const adopted = this.#adoptMeasured(file, holds(extended));
+		const adopted = this.#adoptMeasured(file, lacking ? this.#wantedRevision : holds(extended));
 		// A cold target is made whole without reading its images, and goes back to the store with the values
 		// the records set, as `updateEntryBody` does; one that stays whole gets its images, as whole entries hold them.
 		const hydrated: SessionEntry[] = [];
@@ -4865,8 +4965,12 @@ export class SessionManager {
 			this.#noteEntriesChanged("another writer's patch or prune");
 		}
 		this.#durable =
-			adopted && extended && file.size !== null
-				? durableFrontier(this.#entriesGeneration, found.shared + kept.length, file.size)
+			adopted && (lacking || extended) && file.size !== null
+				? durableFrontier(
+						this.#entriesGeneration,
+						lacking ? this.#entries.length - lacking.length : found.shared + kept.length,
+						file.size,
+					)
 				: undefined;
 		if (kept.length > 0)
 			logger.warn("Kept session entries another writer added", {
@@ -5148,7 +5252,7 @@ export class SessionManager {
 		}
 		// The scan tells this manager's entries from another writer's: the ones before the newest compaction's cut
 		// are read first, or all of them would read as the other writer's.
-		if (this.#history) await this.loadHistory();
+		if (this.#history && !this.#appendsOnly()) await this.loadHistory();
 		const epoch = this.#diskEpoch;
 		let scan = this.#foreignEntryScan();
 		let witness = readWitness(this.#storage, contested);
@@ -5247,7 +5351,7 @@ export class SessionManager {
 		if (!this.#recoversQueuedConflicts() || !(error instanceof SessionWriteConflictError)) return false;
 		if (sessionFile !== this.#sessionFile || !this.#conflictedSessionFile(error, true)) return false;
 		this.#takenOverConflicts.add(error);
-		this.#oweRewrite();
+		if (!this.#appendsOnly()) this.#oweRewrite();
 		this.#unreadFile = sessionFile;
 		this.#unansweredRewrite = undefined;
 		if (this.#queuedConflictRecovery) return true;
@@ -5270,6 +5374,11 @@ export class SessionManager {
 				if (!retryPath) {
 					this.#takenOverConflicts.delete(error);
 					this.#noteDiskFailure(error, wait);
+					return;
+				}
+				if (this.#appendsOnly()) {
+					// A close appends what is missing once this recovery ended.
+					if (!this.#released && !this.#expiredSince(baseline)) await this.#appendToCurrentSessionFile(true);
 					return;
 				}
 				this.#oweRewrite();
@@ -5669,14 +5778,27 @@ export class SessionManager {
 		commitGuard?: () => boolean,
 		budget: RecoveryBudget = { spent: 0 },
 	): Promise<void> {
-		if (this.#history) await this.loadHistory();
+		if (this.#history && !this.#appendsOnly()) await this.loadHistory();
 		// A subagent transcript whose parent's lease it cannot hold publishes under the parent's sibling.
 		if (sessionFile === this.#sessionFile && this.#holdForParentMove()) {
 			throw new SessionLeaseLostError(sessionFile, this.#leaseId());
 		}
+		let target = sessionFile;
+		if (this.#appendsOnly()) {
+			const read = await this.#readSessionFileBack(sessionFile, budget);
+			if (!read) throw operationError;
+			if (this.#appendsOnly()) {
+				this.#healMissingEntries(true);
+				await this.#closeWriterHandle();
+				await this.#storage.drain(sessionFile);
+				await Promise.all(this.#pendingAppendConfirmations);
+				if (this.#hasUnsavedEntries()) throw operationError;
+				return;
+			}
+			target = read;
+		}
 		// The fence refuses before a move changes the id and the file.
 		this.#assertHistoryLoaded("write the session file whole");
-		let target = sessionFile;
 		if (sessionFile === this.#sessionFile && this.#sessionOwnedElsewhere()) {
 			const sibling = this.#moveOffSessionFile("open-elsewhere");
 			// A session that stops instead publishes nothing more, at its old path least of all.
@@ -5755,7 +5877,7 @@ export class SessionManager {
 						throw this.#latchIndeterminate(operationError, recoveryErrors);
 					}
 				} catch (readFailure) {
-					this.#noteUnanswered(target, error, { body, token: writeToken });
+					this.#noteUnanswered(target, error, { body, token: writeToken, sentAt: write.sentAt() });
 					if (readFailure instanceof SessionPersistenceIndeterminateError) throw readFailure;
 					recoveryErrors.push(toError(readFailure));
 					throw this.#latchIndeterminate(operationError, recoveryErrors);
@@ -5974,15 +6096,16 @@ export class SessionManager {
 	}
 
 	/**
-	 * Settle a whole write. One that did not land because a lock wait past its bound refused it (`refusal`) leaves its
-	 * changes owed now ({@link #owedChange}).
+	 * Settle a whole write. One that `refusal` kept from landing leaves its changes owed: now after a lock wait past its
+	 * bound, else as {@link #keptFromStorage} says ({@link #owedChange}).
 	 */
 	#settleWholeWrite(token: WholeWriteToken, succeeded: boolean, refusal?: unknown): void {
 		if (token.settled) return;
 		token.settled = true;
 		this.#ownActiveWholeTokens.delete(token);
-		if (!succeeded && isSessionStoreLockWait(refusal) && token.wanted > this.#refusedRevision)
-			this.#refusedRevision = token.wanted;
+		if (!succeeded && isSessionStoreLockWait(refusal)) {
+			if (token.wanted > this.#refusedRevision) this.#refusedRevision = token.wanted;
+		} else if (!succeeded) this.#keptFromStorage(token.wanted, refusal);
 		const { cell } = token;
 		// Bump wholeRevision BEFORE releasing activeWholeWrites so peers observe no gap between active and stale.
 		// An unpublished unsuccessful write leaves an already advanced wholeRevision untouched.
@@ -6811,7 +6934,7 @@ export class SessionManager {
 		if (this.#holdForParentMove()) return;
 		// Older entries to read, or a file to read back, before anything is written.
 		if (
-			(this.#history || this.#unreadFile === targetPath) &&
+			(this.#history || this.#unreadFile === targetPath || this.#appendsOnly()) &&
 			!(isSessionExclusive() && this.#sessionOwnedElsewhere())
 		) {
 			this.#rewriteWithHistory(baseline, issuer);
@@ -6925,7 +7048,11 @@ export class SessionManager {
 						(succeeded, refusal) => {
 							this.#settleWholeWrite(deferredToken, succeeded, refusal);
 							if (refusal)
-								this.#noteUnanswered(deferredTarget, refusal, { body: deferredBody, token: deferredToken });
+								this.#noteUnanswered(deferredTarget, refusal, {
+									body: deferredBody,
+									token: deferredToken,
+									sentAt: deferredWrite.sentAt(),
+								});
 						},
 						issuer,
 					);
@@ -6972,17 +7099,22 @@ export class SessionManager {
 	}
 
 	/** Queue {@link #rewriteAtomically}, or join the one queued. `issuer` is the lock-wait window whose send this is. */
-	#queueWholeRewrite(baseline: LockWait | undefined, issuer?: LockWait, reconcileAt?: number, appends = false): void {
+	#queueWholeRewrite(
+		baseline: LockWait | undefined,
+		issuer?: LockWait,
+		reconcileAt?: number,
+		sends: "whole" | "append" | "followUp" = "whole",
+	): void {
 		if (issuer) this.#pendingWholeRewriteWait = issuer;
 		if (this.#pendingWholeRewrite) {
-			if (!appends) this.#pendingReadBackAppends = false;
+			if (sends === "whole" && this.#pendingSends === "append") this.#pendingSends = "whole";
 			return;
 		}
-		this.#pendingReadBackAppends = appends;
+		this.#pendingSends = sends;
 		const rewrite: Promise<void> = (
-			this.#unreadFile === undefined
+			this.#unreadFile === undefined && this.#owedChange() !== "afterAppend"
 				? this.#rewriteAtomically(baseline, false, reconcileAt)
-				: this.#rewriteUnread(baseline, reconcileAt)
+				: this.#rewriteAfterOutage(baseline, reconcileAt)
 		)
 			.catch((error: unknown) => {
 				if (error !== this.#expiredSince(baseline)?.error)
@@ -6998,18 +7130,54 @@ export class SessionManager {
 	}
 
 	/**
-	 * The queued rewrite of an unread file, after its random wait. Where the row, the header and the tail settle the
-	 * file and only missing entries are to be sent, they go as an append, and the older entries stay unread.
+	 * The queued rewrite of an unread file, or of a change that a store taking no write kept out, after its random wait.
+	 * The older entries stay unread and no body goes where less is enough: missing entries, once the row, the header and
+	 * the tail settle the file, go as an append; a body whose answer was lost can be the one the row holds; and the slot
+	 * takes a title.
 	 */
-	async #rewriteUnread(baseline: LockWait | undefined, reconcileAt: number | undefined): Promise<void> {
+	async #rewriteAfterOutage(baseline: LockWait | undefined, reconcileAt: number | undefined): Promise<void> {
 		await this.#spreadReadBack();
 		if (this.#released) return;
-		if (!(await this.#settleUnreadFile()) || !this.#pendingReadBackAppends)
+		const owed = this.#owedChange() !== undefined;
+		if (this.#unreadFile !== undefined && !(await this.#settleUnreadFile()))
 			return this.#rewriteAtomically(baseline, false, reconcileAt);
+		if (this.#pendingSends !== "append") {
+			if (this.#owesOnly(this.#titleOwed) && this.#hasTitleSlot) {
+				await this.#writeTitleSlot({
+					title: this.#sessionName,
+					source: this.#titleSource,
+					updatedAt: this.#titleUpdatedAt,
+				});
+			}
+			if (!owed || this.#owedChange() !== undefined) return this.#rewriteAtomically(baseline, false, reconcileAt);
+		}
 		if (!this.#lockWait && !this.#expiredSince(baseline)) this.#appendToCurrentSessionFile();
 	}
 
-	/** The random wait before a read-back no caller waits for ({@link READ_BACK_SPREAD_MS}). */
+	/**
+	 * A write that landed shows that a store which took none takes them again: send the change it kept out, after the
+	 * entries. Once for each change: a body that is refused again goes by a {@link flush} or the next full rewrite.
+	 */
+	#followAppend(): void {
+		if (this.#owedChange() !== "afterAppend" || this.#followedRevision >= this.#wantedRevision) return;
+		if (this.#released || this.#closing || this.#pendingWholeRewrite || this.#atomicEntryBatch || this.#lockWait)
+			return;
+		this.#queueWholeRewrite(this.#expiredLockWait, undefined, undefined, "followUp");
+	}
+
+	/**
+	 * Ask a store that took no write for the length of the session's row. While the store is away that fails before the
+	 * older entries are read and the body is sent.
+	 */
+	async #askStore(): Promise<void> {
+		const file = this.#sessionFile;
+		if (!file) return;
+		await this.#storage.readStoredStat?.(file).catch((error: unknown) => {
+			if (!isEnoent(error)) throw this.#noteDiskFailure(error);
+		});
+	}
+
+	/** The random wait before a send to a store that was away, when no caller waits for it ({@link READ_BACK_SPREAD_MS}). */
 	#spreadReadBack(): Promise<void> | undefined {
 		if (this.#waitingCallers > 0) return undefined;
 		const { promise, resolve } = Promise.withResolvers<void>();
@@ -7060,15 +7228,19 @@ export class SessionManager {
 		if (!this.#persist || !this.#sessionFile) return;
 		if (this.#released) return;
 		this.#rejectExpiredLockWait(baseline);
+		const wanted = this.#wantedRevision;
+		const refused = (error: unknown): never => {
+			this.#keptFromStorage(wanted, error);
+			throw error;
+		};
 		// Before the older entries: the row, the header and the tail settle most unread files ({@link #unreadFile}).
 		if (this.#unreadFile !== undefined && !queuedRecovery) {
-			await this.#settleUnreadFile().catch(error => {
-				throw this.#noteDiskFailure(error);
-			});
-		}
+			await this.#settleUnreadFile().catch(error => refused(this.#noteDiskFailure(error)));
+		} else if (this.#owedChange() === "afterAppend") await this.#askStore().catch(refused);
+		if (this.#pendingWholeRewrite && this.#pendingSends === "followUp") this.#followedRevision = this.#wantedRevision;
 		// The body is the whole file: the entries before the newest compaction's cut of a session read from it on are
 		// read first, or the body's serialization refuses (SessionHistoryNotLoadedError).
-		if (this.#history) await this.loadHistory();
+		if (this.#history && !this.#appendsOnly()) await this.loadHistory().catch(refused);
 		// A publish now would state the size the recovery is reading again.
 		if (!queuedRecovery && this.#queuedConflictRecovery) await this.#queuedConflictRecovery;
 		this.#rejectExpiredLockWait(baseline);
@@ -7089,7 +7261,7 @@ export class SessionManager {
 					return rewrite;
 				},
 				{ epoch: startEpoch },
-			)) ?? "skipped";
+			).catch(refused)) ?? "skipped";
 		if (outcome === "expired") this.#rejectExpiredLockWait(baseline);
 		switch (outcome) {
 			case "published":
@@ -7170,20 +7342,26 @@ export class SessionManager {
 				}
 				if (this.#expiredSince(baseline)) return "expired";
 				if (this.#holdForParentMove()) return "skipped";
+				const appendsOnly = this.#appendsOnly();
 				// The fence refuses before a move off another writer's file changes the id and the file.
-				this.#assertHistoryLoaded("write the session file whole");
+				if (!appendsOnly) this.#assertHistoryLoaded("write the session file whole");
 				if (this.#sessionOwnedElsewhere() && !this.#moveOffSessionFile("open-elsewhere")) return "skipped";
 				const sessionFile = this.#sessionFile;
 				if (!sessionFile) return "skipped";
 				if (this.#diskEpoch !== epoch) return "skipped";
-				const unread = this.#unreadFile === sessionFile;
+				const unread = appendsOnly || this.#unreadFile === sessionFile;
 				const replaced = reconciling && !unread ? this.#replacedSinceExpected(sessionFile) : undefined;
 				reconciling = false;
 				if (unread || replaced) {
 					const held = this.#entries.length;
 					const retryPath = replaced
 						? await this.#recoverFromWriteConflict(replaced, budget, queuedRecovery, false, reconcileAt)
-						: await this.#readSessionFileBack(sessionFile, { spent: 0 }, false, reconcileAt);
+						: await this.#readSessionFileBack(
+								sessionFile,
+								appendsOnly ? budget : { spent: 0 },
+								false,
+								reconcileAt,
+							);
 					// Kept only while the file read holds this manager's entries in order and nothing is owed against it,
 					// a title or history change made while the rewrite waited included.
 					if (retryPath === sessionFile && !this.#rewriteRequired && this.#frontierMatchingSessionFile()) {
@@ -7192,6 +7370,9 @@ export class SessionManager {
 						return "reconciled";
 					}
 					if (retryPath) {
+						// The host wrote again after each read: the next append or the close reads once more.
+						if (this.#appendsOnly() && budget.spent >= MAX_WRITE_CONFLICT_RECOVERIES)
+							throw new SessionWriteConflictError(sessionFile, this.#durable?.confirmedSize ?? null, null);
 						this.#atomicRewriteDirty = true;
 						continue;
 					}
@@ -7236,7 +7417,8 @@ export class SessionManager {
 						const batch = this.#atomicEntryBatch !== undefined;
 						// Its row tells later whether it landed ({@link #settleUnreadFile}): the body is not read for it here.
 						if (!batch && this.#diskEpoch === epoch) {
-							if (this.#noteUnanswered(sessionFile, error, { body, token: writeToken })) throw error;
+							const rewrite = { body, token: writeToken, sentAt: write.sentAt() };
+							if (this.#noteUnanswered(sessionFile, error, rewrite)) throw error;
 						}
 						// A body proven durable despite its failed acknowledgement has published, except while an
 						// atomic entry batch is open: the body carries the batch's uncommitted entries, so the
@@ -7406,7 +7588,7 @@ export class SessionManager {
 			if (this.#unreadFile !== this.#sessionFile || this.#sessionOwnedElsewhere())
 				return this.#rewriteSynchronously(issuer);
 			const reconcileAt = !this.#rewriteRequired && this.#fileIsCurrent ? this.#wantedRevision : undefined;
-			this.#queueWholeRewrite(this.#expiredLockWait, issuer, reconcileAt, true);
+			this.#queueWholeRewrite(this.#expiredLockWait, issuer, reconcileAt, "append");
 			return this.#pendingWholeRewrite;
 		}
 		const started: Promise<void>[] | undefined = waitForWrite ? [] : undefined;
@@ -7567,6 +7749,7 @@ export class SessionManager {
 			if (end === this.#entries.length && !this.#rewriteRequired) this.#clearDiskError();
 			SessionManager.#storeAccepted(this.#storage, this);
 			this.#noteUnsaved(true);
+			this.#followAppend();
 			return undefined;
 		}
 		// A backend that only queues the publish (indexed) confirms later: the
@@ -7618,6 +7801,7 @@ export class SessionManager {
 				}
 				SessionManager.#storeAccepted(this.#storage, this);
 				this.#noteUnsaved(true);
+				this.#followAppend();
 				this.#flushPendingDurabilityNotifications();
 			},
 			err => {
@@ -7677,7 +7861,7 @@ export class SessionManager {
 		// A batch's or a move's own full rewrite publishes the slot, and while an
 		// entry is missing from storage a full rewrite would only fail again.
 		if (this.#atomicEntryBatch || this.#sessionFileRelocating || this.#hasUnsavedEntries()) {
-			this.#oweRewrite();
+			this.#oweTitle();
 			return;
 		}
 		// The file has no slot to take the title in place: only a full rewrite carries it.
@@ -7708,6 +7892,7 @@ export class SessionManager {
 					drop.titleHeld = true;
 					return false;
 				}
+				const owed = this.#titleOwed;
 				try {
 					await this.#storage.updateSessionTitle(
 						sessionFile,
@@ -7716,9 +7901,16 @@ export class SessionManager {
 							this.#adopt(next, "own", this.#heldRevision);
 						}),
 					);
+					if (this.#owesOnly(owed)) {
+						this.#heldRevision = this.#landedRevision = this.#wantedRevision;
+						this.#noteUnsaved(true);
+						if (this.#entriesStored()) this.#clearDiskError();
+					}
 					return false;
-				} catch {
-					this.#oweRewrite();
+				} catch (error) {
+					// A title that was owed already is counted, and a refused try of it changes nothing.
+					if (!this.#owesOnly(owed)) this.#oweTitle();
+					if (refusesEveryWrite(error)) this.#keptFromStorage(this.#wantedRevision, error);
 					return true;
 				}
 			},
@@ -8526,11 +8718,12 @@ export class SessionManager {
 		const persist = options?.persist ?? this.#persist;
 		const clone = new SessionManager(this.#cwd, this.#sessionDir, persist, this.#storage, this.#coldStoreEnabled);
 		clone.#storeMasking = this.#storeMasking;
+		clone.#handedCopy = persist;
 		clone.#suppressBreadcrumb = true;
 		// The clone is another writer of the journal: it starts from the file this manager expects there, which storage
 		// measured, as one it observed, never as a write of its own.
 		const handed = persist ? this.#expected.at(this.#sessionFile) : undefined;
-		clone.#restoreState(this.#captureState(), handed && { file: handed, whole: !this.#rewriteRequired }, false);
+		clone.#restoreState(this.#captureState(), handed && { file: handed, whole: true }, false);
 		if (!persist) {
 			clone.#sessionFile = undefined;
 			clone.#oversizedLines = new Set();
@@ -11097,7 +11290,12 @@ export class SessionManager {
 	}
 
 	/** {@link #healMissingEntries} on the disk queue, then wait until a deferring backend confirms what it wrote. */
-	async #healMissingEntriesAndSettle(afterSeal = false, checkExpired = false, baseline?: LockWait): Promise<void> {
+	async #healMissingEntriesAndSettle(
+		afterSeal = false,
+		checkExpired = false,
+		baseline?: LockWait,
+		ownWrites = false,
+	): Promise<void> {
 		await this.#scheduleDiskWork(
 			async () => {
 				if (checkExpired && (this.#lockWait || this.#expiredSince(baseline))) return;
@@ -11108,10 +11306,20 @@ export class SessionManager {
 			{ ignoreEpoch: true },
 		).catch(() => undefined);
 		await this.#pendingWholeRewrite;
-		await this.#scheduleDiskWork(async () => {
-			await this.#storage.drain(this.#sessionFile);
-		}).catch(() => undefined);
+		await this.#settleStorage(ownWrites);
 		await Promise.all(this.#pendingAppendConfirmations);
+	}
+
+	/**
+	 * Wait until the storage has settled every write it has queued, any session's, or with `ownWrites` those of this
+	 * session's file. A failure stays with the write path, which latched it.
+	 */
+	async #settleStorage(ownWrites: boolean): Promise<void> {
+		await this.#scheduleDiskWork(async () => {
+			const file = this.#sessionFile;
+			if (ownWrites && file && this.#storage.confirmWrites) await this.#storage.confirmWrites(file);
+			else await this.#storage.drain(file);
+		}).catch(() => undefined);
 	}
 
 	/**
@@ -11119,7 +11327,7 @@ export class SessionManager {
 	 * ({@link #writeOwedChange}).
 	 */
 	async flushBeforeLeaving(): Promise<void> {
-		await this.flush();
+		await this.flush({ leavesChange: true });
 		await this.#writeOwedChange();
 	}
 
@@ -11127,12 +11335,15 @@ export class SessionManager {
 	 * Flush pending writes. Call before switching sessions or on shutdown.
 	 * Entries storage is missing (an append that failed, a snapshot restored
 	 * past them) are written first, or the session whole when a lock wait past
-	 * its bound refused a change no append carries ({@link #owedChange}).
-	 * Rejects with the latched failure only while storage is still not proven
-	 * to hold every entry and every such change; content a rewrite could not
-	 * publish for another reason (a maintenance edit, a header change) waits
-	 * for the next full rewrite instead, and counts too once the sealed
-	 * session's close is over without it. While a {@link dropSession} deletes
+	 * its bound refused a change no append carries ({@link #owedChange}). A
+	 * change that a store taking no write kept out goes after them, once for
+	 * each call. Rejects with the latched failure only while storage is still
+	 * not proven to hold every entry and every such change; content a rewrite
+	 * could not publish for another reason (a full disk) waits for the next full
+	 * rewrite instead, and counts too once the sealed session's close is over
+	 * without it. A caller that writes an owed change itself next, and refuses
+	 * while storage lacks it, leaves it out (`leavesChange`). While a
+	 * {@link dropSession} deletes
 	 * the current file, this waits for the delete to settle first. After an
 	 * `OMP_SESSION_EXCLUSIVE=1` stop it rejects with the stop
 	 * ({@link SessionExclusiveStopError}) while storage does not hold all of that.
@@ -11142,10 +11353,40 @@ export class SessionManager {
 	 * send lands, or the store's {@link SessionStorage.lockWaitWindowMs}
 	 * passes, a send then on its way settles for at most one fence wait, and
 	 * the failure is latched.
+	 *
+	 * On a storage that queues its writes this waits until no session has one
+	 * pending, which busy sessions on a few connections seldom leave. With
+	 * `ownWrites` it waits for those of this session alone, and all else holds.
 	 */
-	async flush(): Promise<void> {
+	async flush(options?: { leavesChange?: boolean; ownWrites?: boolean }): Promise<void> {
 		const baseline = this.#expiredLockWait;
-		await this.#waitedFor(() => this.#flush(false, baseline));
+		await this.#waitedFor(() => this.#flush(false, baseline, options?.leavesChange, options?.ownWrites));
+	}
+
+	/**
+	 * Wait until the writes this session has under way have settled, for a caller about to run a long synchronous step:
+	 * a write transaction left open across it can idle past the store's cap, and the server ends it. Unlike
+	 * {@link flush}, which waits until no session of the store has a pending write, a moment that busy sessions on a
+	 * few connections seldom leave, this waits for no other session: a store runs such a write of another one again.
+	 * Never rejects: a failed write stays with the write path, which latched it.
+	 */
+	async settleOwnWrites(): Promise<void> {
+		await this.#waitedFor(async () => {
+			for (let pass = 0; pass < GAP_DRAIN_PASSES; pass++) {
+				const file = this.#sessionFile;
+				if (!this.#persist || !file) return;
+				await this.#pendingWholeRewrite?.catch(() => undefined);
+				await this.#scheduleDiskWork(async () => {
+					const writer = this.#writer;
+					if (writer?.isOpen() && !writer.getError()) await writer.flush();
+				}).catch(() => undefined);
+				await this.#storage.confirmWrites?.(file).catch(() => undefined);
+				await Promise.all(this.#pendingAppendConfirmations);
+				if (!this.#parentMoveFollow && !this.#queuedConflictRecovery && !this.#pendingWholeRewrite) return;
+				await this.#parentMoveFollow?.catch(() => undefined);
+				await this.#queuedConflictRecovery?.catch(() => undefined);
+			}
+		});
 	}
 
 	/**
@@ -11154,10 +11395,15 @@ export class SessionManager {
 	 * wait latched: the steps after it would wait behind a send still on its way while the holder keeps every other
 	 * write of the session out. Every other caller waits for the window. While a window is open its sends carry all
 	 * that storage lacks, so this sends nothing; nor does it once a window this call waited for passed with something
-	 * unsaved, since the window already sent it again for its whole length. The lock's holder leaves a change owed now
-	 * to its atomic batch, whose own whole write carries it.
+	 * unsaved, since the window already sent it again for its whole length. The lock's holder leaves an owed change
+	 * (`leavesChange`) to its atomic batch, whose own whole write carries it.
 	 */
-	async #flush(holdsLock: boolean, baseline: LockWait | undefined): Promise<void> {
+	async #flush(
+		holdsLock: boolean,
+		baseline: LockWait | undefined,
+		leavesChange = holdsLock,
+		ownWrites = false,
+	): Promise<void> {
 		await this.#pendingDrop?.settled.promise;
 		// Entries waiting for the store to load the session's directory are written once it has.
 		if (this.#scopeLoad) await this.#scopeSettled();
@@ -11165,6 +11411,8 @@ export class SessionManager {
 		this.#rejectExpiredLockWait(baseline);
 		let windowPassed = false;
 		let joined: LockWait | undefined;
+		const followed = this.#followedRevision;
+		let sentChange = false;
 		do {
 			if (this.#lockWait) {
 				joined = this.#lockWait;
@@ -11186,9 +11434,7 @@ export class SessionManager {
 				// Drain any fire-and-forget backing writes (e.g. `writeTextSync` queued
 				// on IndexedSessionStorage during `flushSync`) so callers relying on
 				// flush() see the write durably visible to readers.
-				await this.#scheduleDiskWork(async () => {
-					await this.#storage.drain(this.#sessionFile);
-				}).catch(() => undefined);
+				await this.#settleStorage(ownWrites);
 				await Promise.all(this.#pendingAppendConfirmations);
 				await this.#pendingArtifactCopy?.done;
 				const expired = this.#expiredSince(baseline);
@@ -11202,13 +11448,22 @@ export class SessionManager {
 						!this.#sendsStored())
 				)
 					throw expired.error;
+				const windowSends = this.#lockWait !== undefined || windowPassed || expired !== undefined;
+				if (!windowSends && (this.#hasUnsavedEntries() || (!leavesChange && this.#owedChange() === "now")))
+					await this.#healMissingEntriesAndSettle(false, true, baseline, ownWrites);
+				// The body may have gone already, after an entry that this call saw land.
 				if (
-					(this.#hasUnsavedEntries() || (!holdsLock && this.#owedChange() === "now")) &&
-					!this.#lockWait &&
-					!windowPassed &&
-					!expired
-				)
-					await this.#healMissingEntriesAndSettle(false, true, baseline);
+					!windowSends &&
+					!leavesChange &&
+					!sentChange &&
+					this.#owedChange() === "afterAppend" &&
+					this.#followedRevision === followed &&
+					!this.#pendingWholeRewrite &&
+					!this.#hasUnsavedEntries()
+				) {
+					sentChange = true;
+					this.#queueWholeRewrite(baseline);
+				}
 				if (!this.#parentMoveFollow && !this.#queuedConflictRecovery && !this.#pendingWholeRewrite) break;
 				await this.#parentMoveFollow;
 				await this.#queuedConflictRecovery;
@@ -11226,7 +11481,7 @@ export class SessionManager {
 		)
 			throw expiredAfter.error;
 		await this.#rejectIfStopLeftEntriesUnsaved();
-		if (!holdsLock && (this.#owedChange() === "now" || this.#endedOwingChange()))
+		if ((!leavesChange && this.#flushOwesChange()) || (!holdsLock && this.#endedOwingChange()))
 			throw this.#diskFailure ?? new Error("A rewrite of the session is still owed.");
 		if (this.#diskFailure && !this.#allEntriesHandedToStorage()) throw this.#diskFailure;
 	}
@@ -11583,7 +11838,7 @@ export class SessionManager {
 				await this.#startLockWaitSend(wait);
 				return;
 			}
-			const rewrite = this.#owedChange() === "now";
+			const rewrite = this.#flushOwesChange();
 			await this.#resendRefusedEntriesLocked();
 			if (!rewrite) return;
 			// While the store loads the file's directory the rewrite is only queued once that load lands.
@@ -11602,7 +11857,10 @@ export class SessionManager {
 	 */
 	#resendRefusedEntriesLocked(issuer?: LockWait): Promise<void> | undefined {
 		if (this.#released || !this.#sessionFile) return undefined;
-		if (!this.#owesSend()) return undefined;
+		if (!this.#owesSend()) {
+			this.#followAppend();
+			return undefined;
+		}
 		if (this.#atomicEntryBatch) {
 			const baseline = this.#expiredLockWait;
 			return this.#rewriteAtomically(baseline).catch(error => {
@@ -14415,8 +14673,10 @@ export class SessionManager {
 	 * Rewrite the session file after in-place entry updates such as pruning tool output.
 	 * Entry parents must stay the same. Use {@link patchEntries} for changes it can describe.
 	 * After a lock wait past its bound, the next append or {@link flush}, or a successful write by
-	 * another session on the same store, retries the rewrite. After other failures, appends stay
-	 * incremental until the next full rewrite carries the edits, which {@link close} makes at the latest.
+	 * another session on the same store, retries the rewrite. After a refusal by a store that takes no
+	 * write at all, it follows the first append that lands, once, and each {@link flush} sends it. After other
+	 * failures, appends stay incremental until the next full rewrite carries the edits, which {@link close}
+	 * makes at the latest.
 	 */
 	async rewriteEntries(): Promise<void> {
 		this.#noteEntriesChanged("the session's entries were rewritten in place");
@@ -14429,7 +14689,12 @@ export class SessionManager {
 		this.#oweRewrite();
 		// The file is written whole: the entries before the newest compaction's cut are read first, and their size
 		// marks drop with the rest.
-		if (this.#history) await this.loadHistory();
+		if (this.#history) {
+			await this.loadHistory().catch(error => {
+				this.#keptFromStorage(this.#wantedRevision, error);
+				throw error;
+			});
+		}
 		this.#dropSizeMarks();
 		await this.#rewriteAtomically(this.#expiredLockWait);
 	}
