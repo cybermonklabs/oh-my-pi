@@ -363,6 +363,20 @@ function declaresOwnAuthority(providerId: string): boolean {
 	return declares;
 }
 
+/** Whether two {@link ModelRegistry} availability keys hold the same inputs, entry by entry (`Object.is`). */
+function sameSnapshotKey(a: readonly unknown[], b: readonly unknown[]): boolean {
+	if (a.length !== b.length) return false;
+	for (let i = 0; i < a.length; i++) if (!Object.is(a[i], b[i])) return false;
+	return true;
+}
+
+/** Whether `models` still holds exactly `members`, in order: nobody mutated the shared snapshot. */
+function sameModels(models: readonly Model<Api>[], members: readonly Model<Api>[]): boolean {
+	if (models.length !== members.length) return false;
+	for (let i = 0; i < models.length; i++) if (models[i] !== members[i]) return false;
+	return true;
+}
+
 /**
  * How long a redirected endpoint's model list stands: its cache lifetime, and
  * the period at which a running registry asks the endpoint again.
@@ -996,6 +1010,15 @@ export class ModelRegistry {
 	#snapshotCompositions = 0;
 	// Sliced work must restart when a reload, registration or landing changes the inputs it read.
 	#compositionEpoch = 0;
+	/**
+	 * Last {@link getAvailable} result per kind: the key of the inputs it was
+	 * filtered from ({@link #availableSnapshotKey}) and a private copy of its
+	 * members, so a caller that mutates the shared array cannot poison it.
+	 */
+	#availableSnapshots = new Map<
+		ModelKind | "all",
+		{ key: readonly unknown[]; models: Model<Api>[]; members: readonly Model<Api>[] }
+	>();
 	#startupCatalog?: StartupCatalog;
 	#cachedStandardModelsByProvider: Map<string, Model<Api>[]> = new Map();
 	#pendingStandardCacheProviders: Set<string> = new Set();
@@ -6773,12 +6796,91 @@ export class ModelRegistry {
 	}
 
 	/**
+	 * Advances on every static reload, runtime registration change (a
+	 * discovery-only provider included) and discovery landing. A caller caching
+	 * what it derived from the catalog's providers keys on it together with
+	 * {@link getAvailable}'s snapshot.
+	 */
+	get compositionEpoch(): number {
+		return this.#compositionEpoch;
+	}
+
+	/**
 	 * Get available models of one catalog kind.
 	 * This is a fast auth check that doesn't refresh OAuth tokens. The default
 	 * is chat-only; pass `"all"` to include authenticated and keyless runners.
+	 *
+	 * The first call composes the full catalog (as {@link getAll} does) unless it
+	 * is composed already: a filtered lazy composition answers the same models in
+	 * the same order, but builds them again on every call, and sessions call this
+	 * on every model resolution. The exception is a registry with whole-catalog
+	 * modifiers (an extension's `oauth.modifyModels`) that is not composed yet: its
+	 * lazy composition reruns the modifiers with the live credentials on every
+	 * call, which a full snapshot taken before a login would not. From then on the
+	 * same array comes back until an input of the filter changes
+	 * ({@link #availableSnapshotKey}): the catalog snapshot, the known providers
+	 * and their availability (credentials, keyless markers, `disabledProviders`),
+	 * and the endpoint rosters, gateway decisions, runtime keys and API scopes the
+	 * availability filter reads. Model resolution caches its indexes on this
+	 * array, so a stable array is what keeps a resolve from refiltering the whole
+	 * catalog and rebuilding those indexes. Treat the result as read-only: a
+	 * mutated snapshot is detected and recomputed, but other holders of it see
+	 * the change.
 	 */
 	getAvailable(kind: ModelKind | "all" = "chat"): Model<Api>[] {
-		return this.getAvailableForProviders(new Set(this.#knownStaticProviders()), kind);
+		const lazy = !this.#hasFullSnapshot && this.#runtimeModelModifiers.size > 0;
+		if (lazy) return this.getAvailableForProviders(new Set(this.#knownStaticProviders()), kind);
+		this.#ensureFullSnapshot();
+		const providers = this.#knownStaticProviders();
+		const key = this.#availableSnapshotKey(providers);
+		const cached = this.#availableSnapshots.get(kind);
+		if (cached && sameSnapshotKey(cached.key, key) && sameModels(cached.models, cached.members)) {
+			return cached.models;
+		}
+		const models = this.getAvailableForProviders(new Set(providers), kind);
+		this.#availableSnapshots.set(kind, { key, models, members: models.slice() });
+		return models;
+	}
+
+	/**
+	 * Everything {@link getAvailableForProviders} reads on the full-catalog path,
+	 * by identity or value, one entry per input in a fixed order: the catalog
+	 * snapshot, each known provider's availability, and for each provider override
+	 * what its endpoint roster and API scope read (`#createAvailabilityFilter`):
+	 * the rows its roster lists, whether it lists at a gateway (`#atGateway`) and
+	 * whether a runtime key is in use for it (`#runtimeKeyInUse`). Building it
+	 * costs one availability check per known provider and two per provider
+	 * override, not a pass over the catalog.
+	 */
+	#availableSnapshotKey(providers: readonly string[]): unknown[] {
+		const isProviderAvailable = this.#createProviderAvailabilityCheck();
+		const key: unknown[] = [
+			this.#models,
+			this.#customModelOverlays,
+			this.#runtimeModelOverlays,
+			this.#discoverableProviders,
+			this.#discoverableProviders.length,
+		];
+		for (const provider of providers) key.push(provider, isProviderAvailable(provider));
+		for (const overrides of [this.#providerOverrides, this.#runtimeProviderOverrides]) {
+			key.push(overrides.size);
+			for (const [providerId, override] of overrides) {
+				key.push(
+					providerId,
+					override,
+					this.#providerOverrides.get(providerId),
+					this.#runtimeProviderOverrides.get(providerId),
+					this.#runtimeModelManagers.has(providerId),
+					this.#runtimeAuthoritativeProviders.has(providerId) ? this.#runtimeDiscoveredModels : undefined,
+					this.#cachedAuthoritativeProviders.has(providerId)
+						? this.#cachedStandardModelsByProvider.get(providerId)
+						: undefined,
+					this.#atGateway(providerId),
+					this.#runtimeKeyInUse(providerId),
+				);
+			}
+		}
+		return key;
 	}
 
 	/**

@@ -123,6 +123,7 @@ import {
 	retryFallbackAdmits,
 	type ServingModel,
 	selectorChainContinuation,
+	type UnservedChainRegistry,
 	validateRetryFallbackChains,
 } from "./retry-fallback-chains";
 import { settleRequestCapture } from "./provider-request-capture";
@@ -904,6 +905,19 @@ function isUsageSpent(health: ModelUsageHealth): boolean {
  */
 type RouteAfterFailure = "switch" | "await" | "same" | "end" | "cancelled";
 
+/** Whether two cache keys hold the same inputs, entry by entry (`Object.is`). */
+function sameEntries(a: readonly unknown[], b: readonly unknown[]): boolean {
+	if (a.length !== b.length) return false;
+	for (let i = 0; i < a.length; i++) if (!Object.is(a[i], b[i])) return false;
+	return true;
+}
+
+/**
+ * A check a {@link TurnRecovery.routeCandidates} walk made whose answer no key entry covers (a configured-auth
+ * check, the session's dispatch policy), with the answer it gave: asked again before the walk is reused.
+ */
+type RouteWalkCheck = readonly [ask: () => boolean, answer: boolean];
+
 /** Owns terminal-stop recovery, automatic retries, and fallback routing. */
 export class TurnRecovery {
 	readonly #host: TurnRecoveryHost;
@@ -911,6 +925,18 @@ export class TurnRecovery {
 	readonly #exclusiveRetryFallbackRole: string | undefined;
 	/** The session's own list candidates ({@link modelCandidates}); a session switch replaces them. */
 	#modelCandidates: ModelCandidates | undefined;
+	/**
+	 * The chain walk of {@link routeCandidates} per requested route and selector:
+	 * the candidates after the requested model, the checks the walk made whose
+	 * answers no key entry covers, and the key of every other input it read
+	 * ({@link #routeWalkKey}). A rate-limit check, the compaction window and the
+	 * continue hook each ask for the candidates, often several times per turn
+	 * event, and each walk resolves every chain entry.
+	 */
+	#routeWalks = new Map<
+		string,
+		{ key: readonly unknown[]; rest: readonly RouteCandidate[]; checks: readonly RouteWalkCheck[] }
+	>();
 	#retryAbortController: AbortController | undefined;
 	/**
 	 * Whether the latest {@link abortRetry} stops the turn (the user's Esc, an abort)
@@ -3353,24 +3379,107 @@ export class TurnRecovery {
 		);
 		const first: RouteCandidate = { model: requested, spelling: requestedSelector, requested: true };
 		const sessionRequested = this.#host.requestedModel();
+		const requestedRoute = formatModelStringWithRouting(requested);
 		if (
 			!pending &&
 			this.#fallbackRouted &&
 			sessionRequested !== undefined &&
-			formatModelStringWithRouting(sessionRequested) === formatModelStringWithRouting(requested)
+			formatModelStringWithRouting(sessionRequested) === requestedRoute
 		) {
 			first.returning = true;
 		}
-		const candidates: RouteCandidate[] = [first];
-		const routes = new Set([formatModelStringWithRouting(requested)]);
+		// With model fallback off the walk reads no chain and no catalog snapshot: nothing to cache.
+		if (!cfgRetryModelFallback.get(this.#host.settings) || this.#host.modelFallbackDisabled?.()) {
+			return [first, ...this.#walkRouteCandidates(requested, requestedSelector, requestedRoute, undefined).rest];
+		}
+		// While the requested model serves a selector's fallback, the rest of that selector's chain follows it, as when
+		// startup served the chain: a failure of the served entry moves on to the selector's next usable entry, not
+		// only to the served model's own chain. A session held to its own chain walks that chain alone.
+		const selectorFallback =
+			this.#exclusiveRetryFallbackRole === undefined ? this.requestedSelectorFallback(requested) : undefined;
+		const walkId = `${requestedRoute}\u0000${requestedSelector}`;
+		const key = this.#routeWalkKey(requested, selectorFallback);
+		let walk = this.#routeWalks.get(walkId);
+		if (!walk || !sameEntries(walk.key, key) || !walk.checks.every(([ask, answer]) => ask() === answer)) {
+			if (this.#routeWalks.size >= 32) this.#routeWalks.clear();
+			walk = {
+				key,
+				...this.#walkRouteCandidates(requested, requestedSelector, requestedRoute, selectorFallback?.fallbackOf),
+			};
+			this.#routeWalks.set(walkId, walk);
+		}
+		// Each caller gets its own records, so the cached walk stays as it was read.
+		return [first, ...walk.rest.map(candidate => ({ ...candidate }))];
+	}
+
+	/**
+	 * Every input of the chain walk besides the requested route and selector and the
+	 * checks it records ({@link RouteWalkCheck}): the requested model, the settings
+	 * (chains, roles, disabled providers, provider order, offline mode), the model
+	 * usage order the resolver ranks matches by, the registry's catalog and
+	 * credentials (its available-model snapshot, which changes with either), its
+	 * runtime registrations (its composition epoch: a discovery-only provider
+	 * changes which wildcard chain applies without changing the snapshot), the
+	 * session's recorded role, the session's requested model (a role's own selector
+	 * is read against it), the active model's provider while offline (offline chains
+	 * keep its provider alone), the selector fallback the requested model serves,
+	 * and the session's list candidates, by value, since their arrays are exposed.
+	 */
+	#routeWalkKey(
+		requested: Model,
+		selectorFallback: { fallbackOf: ModelFallbackOf; entryId: string } | undefined,
+	): unknown[] {
+		const settings = this.#host.settings;
+		const registry = this.#host.modelRegistry;
+		const candidates = this.#modelCandidates;
+		return [
+			requested,
+			settings.revision,
+			settings.getStorage()?.getModelUsageOrder(),
+			registry.getAvailable(),
+			registry.compositionEpoch,
+			this.#host.sessionManager?.getLastModelChangeRole?.({ skipEphemeral: true }),
+			this.#host.requestedModel(),
+			cfgOffline.get(settings) ? this.#host.model()?.provider : undefined,
+			selectorFallback?.entryId,
+			selectorFallback && JSON.stringify(selectorFallback.fallbackOf),
+			candidates?.role,
+			candidates?.primary,
+			candidates && JSON.stringify(candidates.chain),
+			candidates && JSON.stringify(candidates.tail),
+		];
+	}
+
+	/**
+	 * The candidates {@link routeCandidates} lists after `requested`, read from the settings and the registry,
+	 * and each check the walk made whose answer no key entry covers, with that answer: a configured-auth check
+	 * counts credential aliases (an `XAI_API_KEY` for `xai-oauth`), which the available-model snapshot does
+	 * not, and the session's dispatch policy reads state of its own.
+	 */
+	#walkRouteCandidates(
+		requested: Model,
+		requestedSelector: string,
+		requestedRoute: string,
+		fallbackOf: ModelFallbackOf | undefined,
+	): { rest: RouteCandidate[]; checks: RouteWalkCheck[] } {
+		const candidates: RouteCandidate[] = [];
+		const checks: RouteWalkCheck[] = [];
+		const walk = { rest: candidates, checks };
+		const checked = (ask: () => boolean): boolean => {
+			const answer = ask();
+			checks.push([ask, answer]);
+			return answer;
+		};
+		const routes = new Set([requestedRoute]);
 		const add = (candidate: RouteCandidate): boolean => {
 			const route = formatModelStringWithRouting(candidate.model);
-			if (routes.has(route) || !this.#dispatchAllows(candidate.model)) return false;
+			if (routes.has(route) || !checked(() => this.#dispatchAllows(candidate.model))) return false;
 			routes.add(route);
 			candidates.push(candidate);
 			return true;
 		};
 		const registry = this.#host.modelRegistry;
+		const configured = (model: Model): boolean => checked(() => registry.hasConfiguredAuth(model));
 		if (
 			this.#exclusiveRetryFallbackRole === undefined &&
 			requested.provider === "fireworks" &&
@@ -3379,7 +3488,7 @@ export class TurnRecovery {
 			const standard = registry.find("fireworks", toFireworksBaseModelId(requested.id));
 			if (standard) add({ model: standard, spelling: formatModelStringWithRouting(standard) });
 		}
-		if (!cfgRetryModelFallback.get(this.#host.settings) || this.#host.modelFallbackDisabled?.()) return candidates;
+		if (!cfgRetryModelFallback.get(this.#host.settings) || this.#host.modelFallbackDisabled?.()) return walk;
 		// A model on a provider the settings disable is no route, as a typed selector's chain reads it
 		// (`resolveUnservedSelectorChain`): a chain entry, or a role's model it names, is skipped there.
 		const disabled = disabledProviderIds(this.#host.settings);
@@ -3387,19 +3496,24 @@ export class TurnRecovery {
 		// The session's own role (a list's or a spawn's, recorded with the requested model) leads the requested
 		// model's chains: its own chain key, possibly empty, does not hide the candidates the list gave it.
 		const sessionRole = this.#sessionListRole();
-		// While the requested model serves a selector's fallback, the rest of that selector's chain follows it, as when
-		// startup served the chain: a failure of the served entry moves on to the selector's next usable entry, not
-		// only to the served model's own chain. A session held to its own chain walks that chain alone.
-		const selectorFallback =
-			this.#exclusiveRetryFallbackRole === undefined ? this.requestedSelectorFallback(requested) : undefined;
 		for (let index = 0; index < walked.length; index++) {
 			const { selector, model: from } = walked[index];
-			if (index === 0 && selectorFallback) {
+			if (index === 0 && fallbackOf) {
+				// The continuation's own credential checks are recorded too.
+				const continuationLookup: UnservedChainRegistry = {
+					getAll: kind => registry.getAll(kind),
+					getAvailable: kind => registry.getAvailable(kind),
+					find: (provider, modelId) => registry.find(provider, modelId),
+					hasProvider: providerId => registry.hasProvider(providerId),
+					getProviderId: name => registry.getProviderId(name),
+					hasConfiguredAuth: configured,
+					hasConfiguredProviderNameAuth: name => checked(() => registry.hasConfiguredProviderNameAuth(name)),
+				};
 				for (const { model, candidate } of selectorChainContinuation({
-					fallbackOf: selectorFallback.fallbackOf,
+					fallbackOf,
 					served: requested,
 					settings: this.#host.settings,
-					modelRegistry: registry,
+					modelRegistry: continuationLookup,
 				})) {
 					const autoThinking = candidate.thinkingLevel === AUTO_THINKING;
 					const thinkingLevel = candidate.thinkingLevel === AUTO_THINKING ? undefined : candidate.thinkingLevel;
@@ -3420,7 +3534,7 @@ export class TurnRecovery {
 					const model =
 						resolveModelOverride([entry.raw], registry, this.#host.settings).model ??
 						registry.find(entry.provider, entry.id);
-					if (!model || disabled.has(model.provider) || !registry.hasConfiguredAuth(model)) continue;
+					if (!model || disabled.has(model.provider) || !configured(model)) continue;
 					const autoThinking = entry.thinkingLevel === AUTO_THINKING;
 					const thinkingLevel = entry.thinkingLevel === AUTO_THINKING ? undefined : entry.thinkingLevel;
 					if (add({ model, spelling: entry.raw, thinkingLevel, autoThinking }))
@@ -3435,10 +3549,9 @@ export class TurnRecovery {
 			const model =
 				resolveModelOverride([selector], registry, this.#host.settings).model ??
 				resolveSpawnModelIdentity(selector, registry);
-			if (model && !disabled.has(model.provider) && registry.hasConfiguredAuth(model))
-				add({ model, spelling: selector });
+			if (model && !disabled.has(model.provider) && configured(model)) add({ model, spelling: selector });
 		}
-		return candidates;
+		return walk;
 	}
 
 	/** Whether the session's dispatch policy ({@link TurnRecoveryHost.assertDispatchModel}) lets a request go to `model`. */
