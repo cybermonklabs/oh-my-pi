@@ -158,6 +158,12 @@ export interface AgentSessionHandle {
 	 * addressed to another session instance ({@link IrcMessage.toInstance}) and nothing was delivered.
 	 */
 	deliverIrcMessage(msg: IrcMessage): Promise<IrcSessionDelivery>;
+	/**
+	 * Resolves once the session admits IRC messages again: at once unless a transition to another conversation is
+	 * open, else when it ends, or when the session is disposed. A message `deliverIrcMessage` refused during a
+	 * transition can be sent again from then.
+	 */
+	waitForIrcAdmission(): Promise<void>;
 	/** Wait for any in-flight IRC wake-turn relays. */
 	waitForIrcReplies(): Promise<void>;
 	/** Send a prompt (or steer/follow up while streaming, per `options.streamingBehavior`). */

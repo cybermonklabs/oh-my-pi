@@ -418,8 +418,8 @@ export class RemoteIrcBus implements IrcBusApi {
 		return this.#remote.callSync("sentRunsSince", from, to, sinceTs, sessionKey, toInstance);
 	}
 
-	unansweredSends(from: string, sinceTs: number): UnansweredSend[] {
-		return this.#remote.callSync("unansweredSends", from, sinceTs);
+	unansweredSends(from: string, sinceTs: number, fromInstance?: string): UnansweredSend[] {
+		return this.#remote.callSync("unansweredSends", from, sinceTs, fromInstance);
 	}
 
 	pendingReplyDeliveries(from: string, to: string, sinceTs: number): Promise<void>[] {

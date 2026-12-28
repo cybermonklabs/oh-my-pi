@@ -373,6 +373,7 @@ function serveBridge(): RpcServe<MainSessionBridge, SessionBridgeProtocol> {
 		abort: (_bridge, session, options) => session.abort(options),
 		dispose: (_bridge, session, options) => session.dispose(options),
 		deliverIrcMessage: (_bridge, session, msg) => session.deliverIrcMessage(msg),
+		waitForIrcAdmission: (_bridge, session) => session.waitForIrcAdmission(),
 		waitForIrcReplies: (_bridge, session) => session.waitForIrcReplies(),
 		setWorkPoolYieldItems: (_bridge, session, items) => session.setWorkPoolYieldItems(items),
 		emitIrcRelayObservation: (_bridge, session, record) => session.emitIrcRelayObservation(record),
@@ -466,7 +467,7 @@ function serveBus(bridge: MainSessionBridge): RpcServe<IrcBus, IrcBusProtocol> {
 		sentSince: (bus, from, to, sinceTs, toInstance) => bus.sentSince(from, to, sinceTs, toInstance),
 		sentRunsSince: (bus, from, to, sinceTs, sessionKey, toInstance) =>
 			bus.sentRunsSince(from, to, sinceTs, sessionKey, toInstance),
-		unansweredSends: (bus, from, sinceTs) => bus.unansweredSends(from, sinceTs),
+		unansweredSends: (bus, from, sinceTs, fromInstance) => bus.unansweredSends(from, sinceTs, fromInstance),
 		trackQueuedSend: (bus, from, targets, settled, options) => bus.trackQueuedSend(from, targets, settled, options),
 		pendingReplyDeliveries: (bus, from, to, sinceTs) => bus.pendingReplyDeliveries(from, to, sinceTs),
 		repliesSince: (bus, from, to, sinceTs, sessionKey, toInstance) =>

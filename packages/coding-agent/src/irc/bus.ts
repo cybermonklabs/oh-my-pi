@@ -60,6 +60,14 @@ function instanceChangedRefusal(to: string): IrcDeliveryReceipt {
 	};
 }
 
+/**
+ * Whether `receipt` is an {@link instanceChangedRefusal}: the name's holder refused the message, so nothing was
+ * delivered and nothing was kept for it, and a send again reaches whoever holds the name then.
+ */
+export function isInstanceChangedRefusal(receipt: IrcDeliveryReceipt): boolean {
+	return receipt.outcome === "failed" && receipt.error === instanceChangedRefusal(receipt.to).error;
+}
+
 /** Whether an endpoint of instance `instanceId` (undefined: unknown) may admit `msg`. */
 function addressedTo(msg: IrcMessage, instanceId: string | undefined): boolean {
 	return msg.toInstance === undefined || instanceId === undefined || msg.toInstance === instanceId;
@@ -237,8 +245,11 @@ export interface IrcBusApi {
 	 * a run whose send went to that session instance of `to` (or was addressed by name) counts.
 	 */
 	sentRunsSince(from: string, to: string, sinceTs: number, sessionKey: string, toInstance?: string): number[];
-	/** Agents `from` messaged directly at or after `sinceTs` that have not answered since. */
-	unansweredSends(from: string, sinceTs: number): UnansweredSend[];
+	/**
+	 * Agents `from` messaged directly at or after `sinceTs` that have not answered since; with `fromInstance`, only
+	 * the questions that session instance of `from` asked (or that were sent by name), answered toward it.
+	 */
+	unansweredSends(from: string, sinceTs: number, fromInstance?: string): UnansweredSend[];
 	/** Reserve one sequence for all legs before discovery or revival. */
 	trackQueuedSend(from: string, targets: string[], settled: Promise<void>, options?: QueuedSendOptions): number;
 	/**
@@ -783,25 +794,34 @@ export class IrcBus implements IrcBusApi {
 	 * an explicit message answers it (a job settling the turn that sent the
 	 * progress must not). "Since" is by send order, not timestamp, so an answer
 	 * to an earlier question never settles a later one sent within the same
-	 * millisecond.
+	 * millisecond. With `fromInstance`, the asking session instance of `from`:
+	 * a question another conversation of the name asked is not its own, and an
+	 * answer, a progress note or a reply in delivery addressed to another
+	 * conversation of the name neither answers it nor promises it a reply
+	 * (`markTo`).
 	 */
-	unansweredSends(from: string, sinceTs: number): UnansweredSend[] {
+	unansweredSends(from: string, sinceTs: number, fromInstance?: string): UnansweredSend[] {
 		const sends = this.#lastDirect.get(from);
 		if (!sends) return [];
 		const unanswered: UnansweredSend[] = [];
 		for (const [to, sent] of sends) {
 			if (sent.ts < sinceTs) continue;
-			// An answer counts only toward the session instance that asked (`markTo`).
+			if (fromInstance !== undefined && sent.fromInstance !== undefined && sent.fromInstance !== fromInstance) {
+				continue;
+			}
+			// An answer counts only toward the session instance that asked (`markTo`); a question sent by name, only
+			// toward the asker's.
+			const asker = sent.fromInstance ?? fromInstance;
 			const after = (table: Map<string, Map<string, SendMark>>) => {
 				const reply = table.get(to)?.get(from);
-				return markTo(reply, sent.fromInstance) && (reply?.seq ?? 0) > sent.seq;
+				return markTo(reply, asker) && (reply?.seq ?? 0) > sent.seq;
 			};
 			const promised = after(this.#lastProgress);
 			if (after(this.#lastSent) || (!promised && after(this.#lastJobReply))) continue;
 			const row: UnansweredSend = { to, sentAt: sent.ts, promised };
-			if (this.#pendingReplies(to, from, Number.NEGATIVE_INFINITY, sent.seq).length > 0) {
-				row.pendingReply = true;
-			}
+			// A leg not addressed yet may still be for the asker (`markTo`).
+			const inDelivery = this.#pendingReplies(to, from, Number.NEGATIVE_INFINITY, sent.seq);
+			if (inDelivery.some(reply => markTo({ toInstance: reply.leg.address }, asker))) row.pendingReply = true;
 			unanswered.push(row);
 		}
 		return unanswered;

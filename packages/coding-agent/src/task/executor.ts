@@ -29,6 +29,7 @@ import {
 	AsyncJobCancelledError,
 	AsyncJobError,
 	type AsyncJobManagerApi,
+	type AsyncJobRegistrationRef,
 	type AsyncJobRunResult,
 	NO_OWNER_CONVERSATION,
 } from "../async";
@@ -3937,8 +3938,10 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 		// conversation that asked for it, bound by session instance, through an owner-routed job: ordinary
 		// async-result delivery, and what its `wait` blocks on. A parent wake owns the whole turn; a mid-turn parent
 		// request owns it only after its steer is consumed; otherwise only an accepted yield registers a job, before
-		// the ref goes idle. When the conversation that holds the owner's name did not ask, no job is registered and
-		// the report goes to the owner's name by IRC, marked as one whose conversation could not be confirmed.
+		// the ref goes idle. When two conversations of the owner asked, the report is for the one that holds the
+		// owner's name as the turn settles: a later asker's consumed steer rebinds the job to it. When the
+		// conversation that holds the owner's name did not ask, no job is registered and the report goes to the
+		// owner's name by IRC, marked as one whose conversation could not be confirmed.
 		const registry = AgentRegistry.global();
 		const ownerId = registry.get(id)?.parentId;
 		// The owner conversations that asked for this turn's report, by session instance, each captured where it
@@ -3973,7 +3976,13 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 		const tools = new TextTap(TOOLS_SOURCE_ID, TOOLS_SOURCE_LABEL);
 		let reportJobProgress: ((progress: AgentProgress) => void) | undefined;
 		let wakeJob:
-			| { ownerId: string; ownerInstanceId: string; outcome: PromiseWithResolvers<AsyncJobRunResult> }
+			| {
+					ownerId: string;
+					ownerInstanceId: string;
+					/** The job's registration, which a rebind names; unset when the manager did not read it back. */
+					ref: AsyncJobRegistrationRef | undefined;
+					outcome: PromiseWithResolvers<AsyncJobRunResult>;
+			  }
 			| undefined;
 		// The binding a report of this turn takes now, or none. A report goes to the conversation that holds the
 		// owner's name only when that conversation asked (it is among `askers`), bound to its instance, never to
@@ -4002,7 +4011,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			const { ownerInstanceId, ownerConversation } = binding;
 			const outcome = Promise.withResolvers<AsyncJobRunResult>();
 			try {
-				manager.register(
+				const jobId = manager.register(
 					"task",
 					id,
 					({ signal, reportProgress }) => {
@@ -4027,9 +4036,36 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 						}),
 					},
 				);
-				wakeJob = { ownerId, ownerInstanceId, outcome };
+				const registration = manager.getJob(jobId)?.registration;
+				wakeJob = {
+					ownerId,
+					ownerInstanceId,
+					ref: registration === undefined ? undefined : { id: jobId, registration },
+					outcome,
+				};
 			} catch (error) {
 				logger.warn("IRC wake-turn job registration failed", {
+					id,
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		};
+		// A job bound before another asker took the owner's name goes to that asker, which holds the name now
+		// (`ownerBinding` binds only a conversation that asked): the report is for the asker that holds the name when
+		// the turn settles. Its row and its queued deliveries are rebound where the manager keeps them (on main for a
+		// worker), so the conversation bound before, or none, never takes it. With no asker under the name, the job
+		// keeps its binding: a conversation that asked is never unbound for one that did not.
+		const rebindWakeJob = (): void => {
+			const manager = session.asyncJobManager;
+			if (!wakeJob?.ref || !manager) return;
+			const binding = ownerBinding();
+			if (!binding || binding.ownerInstanceId === NO_OWNER_CONVERSATION) return;
+			if (binding.ownerInstanceId === wakeJob.ownerInstanceId) return;
+			try {
+				const rebound = manager.rebindOwnerConversation(wakeJob.ref, binding);
+				if (rebound) wakeJob.ownerInstanceId = binding.ownerInstanceId;
+			} catch (error) {
+				logger.warn("IRC wake-turn job rebind failed", {
 					id,
 					error: error instanceof Error ? error.message : String(error),
 				});
@@ -4096,7 +4132,9 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 					: { instanceId: instance, ...session.parentIrcSteerSession?.(event.message) };
 			if (conversation) askers.set(conversation.instanceId, conversation);
 			ownerRequest = { conversation };
-			registerWakeJob();
+			// A job bound before this steer goes to the steering conversation when it holds the owner's name.
+			if (wakeJob) rebindWakeJob();
+			else registerWakeJob();
 		});
 		// A focused-session user prompt is the operator driving this agent (#14428):
 		// like a parent follow-up, its message-result reply is the agent's new result.
@@ -4282,6 +4320,8 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 				// A report no job carries yet takes one when the owner rule binds it now (a message result is
 				// published below instead, without reserving an execution slot).
 				if (ownerDue && !wakeJob && !messageResult) registerWakeJob();
+				// A job registered earlier goes to the asker that holds the owner's name as the turn settles.
+				else rebindWakeJob();
 				// `agentOutputPublished` tells the delivery whether this turn wrote `<id>.md`: a turn that neither
 				// yielded nor produced a message result leaves the previous turn's output there, which
 				// `agent://<id>` must not be offered for.

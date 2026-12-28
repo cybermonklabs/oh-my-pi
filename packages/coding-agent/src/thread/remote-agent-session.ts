@@ -1043,6 +1043,12 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#command("deliverIrcMessage", msg);
 	}
 
+	/** A session that is already gone admits nothing more: the wait is over. */
+	waitForIrcAdmission(): Promise<void> {
+		if (this.#closed !== undefined) return Promise.resolve();
+		return this.#command("waitForIrcAdmission");
+	}
+
 	waitForIrcReplies(): Promise<void> {
 		if (this.#closed !== undefined) return Promise.resolve();
 		return this.#command("waitForIrcReplies");

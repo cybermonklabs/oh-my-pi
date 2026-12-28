@@ -1855,6 +1855,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * tell which conversation would receive it.
 	 */
 	readonly #instanceChanges = new Set<InstanceChangeState>();
+	/** Settled, and cleared, once no instance change is open or the session is disposed ({@link waitForIrcAdmission}). */
+	#ircAdmission: PromiseWithResolvers<void> | undefined;
 	/**
 	 * Session-instance id of the conversation this session runs (`session/session-instance.ts`): the id IRC
 	 * delivery admits by. Set at construction (a revive passes its parked record's), and renewed when the
@@ -12273,6 +12275,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#settledEverything = true;
 		this.#wakeDispatchLiveWaiters();
 		this.#wakeQueueDrainWaiters();
+		// A sender waiting to send again what a transition refused stops waiting: this session admits nothing more,
+		// and the next send reaches whoever holds the name, or fails.
+		this.#openIrcAdmission();
 		for (const dispose of this.#disposers.splice(0)) dispose();
 		this.#modelDiscoveryAbortController.abort();
 		this.#queuedMessageDrainBlocked = false;
@@ -22673,7 +22678,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Delivers an IRC message into this recipient session. The session admits it only while it is the
 	 * conversation the send addressed ({@link IrcMessage.toInstance} is its {@link instanceId}) and no
 	 * transition to another conversation is pending, checked here, on its home thread, in the same step that
-	 * queues it; otherwise nothing is delivered (`"refused"`).
+	 * queues it; otherwise nothing is delivered (`"refused"`). What a transition refused can be sent again once
+	 * {@link waitForIrcAdmission} resolves.
 	 */
 	deliverIrcMessage(msg: IrcMessage): Promise<IrcSessionDelivery> {
 		const transitioning = this.#instanceChanges.size > 0;
@@ -22708,10 +22714,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (!this.#instanceChanges.delete(change)) return;
 			this.#instanceId = restore ? change.previous : change.next;
 			this.#announceInstanceChange();
+			if (this.#instanceChanges.size === 0) this.#openIrcAdmission();
 		};
 		this.#instanceChanges.add(change);
 		this.#announceInstanceChange();
 		return { commit: () => end(false), rollBack: () => end(true), [Symbol.dispose]: () => end(true) };
+	}
+
+	/**
+	 * Resolves once this session admits IRC messages again: at once when no transition to another conversation is
+	 * open, else when the last open one ends (it commits or rolls back), or when the session is disposed. A message
+	 * refused during a transition can be sent again from then, to whichever conversation holds the name.
+	 */
+	waitForIrcAdmission(): Promise<void> {
+		if (this.#instanceChanges.size === 0 || this.#isDisposed) return Promise.resolve();
+		this.#ircAdmission ??= Promise.withResolvers<void>();
+		return this.#ircAdmission.promise;
+	}
+
+	#openIrcAdmission(): void {
+		const admission = this.#ircAdmission;
+		this.#ircAdmission = undefined;
+		admission?.resolve();
 	}
 
 	/** A worker's publisher flushes on these: main's mirror (and registry) learns the id at once. */
@@ -24264,6 +24288,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// A turn or user command may have started while the hook awaited.
 			if (requireIdleFor) this.#assertIdleForSnapshot(requireIdleFor);
 		}
+		// The copy is another conversation, as a /new is: what the conversation left asked for is not this one's (a
+		// whole-session fork, which keeps every entry, keeps the id). From here until the commit the session refuses
+		// IRC messages, and the copy gets its own id; a branch that does not commit keeps the original (a refusal or
+		// an exception before the commit rolls the change back on disposal).
+		using instanceChange = this.#beginInstanceChange();
 
 		if (this.#tools.hasPendingPromptApply) await this.applyPendingPrompt(`stored prompt ${reason}`);
 		await this.#bash.flushPending();
@@ -24361,7 +24390,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				bashSettled = true;
 				throw error;
 			}
-			// Committed: the effects that belong to the copy alone.
+			// Committed: the effects that belong to the copy alone. Its id first: it is the session's from here,
+			// whatever a step below does.
+			instanceChange.commit();
 			this.#bash.finishSessionTransition(bashTransition, true);
 			bashSettled = true;
 			this.#recordActivation();

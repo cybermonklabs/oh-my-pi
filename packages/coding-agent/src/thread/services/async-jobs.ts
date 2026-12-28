@@ -322,6 +322,7 @@ function serveManager(threadId: ThreadId): RpcServe<AsyncJobManager, AsyncJobMan
 					sink(jobId, text, job ? toJobWire(job) : undefined),
 				),
 			),
+		rebindOwnerConversation: (manager, ref, binding) => manager.rebindOwnerConversation(ref, binding),
 		waitForOwnerJobs: (manager, ownerId, options) => manager.waitForOwnerJobs(ownerId, options),
 		cancelAndReapOwnerJobs: (manager, ownerId, deadlineAt, reason) =>
 			manager.cancelAndReapOwnerJobs(ownerId, deadlineAt, fromWireReason(reason)),

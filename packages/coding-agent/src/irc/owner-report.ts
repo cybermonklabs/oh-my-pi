@@ -5,13 +5,16 @@
  * conversation when it is known. It never arrives there as a task result of that conversation.
  *
  * An owner name no record holds gets nothing by IRC: the bus refuses a send to an unknown name at once
- * (`Unknown agent`), so the report never waits for whoever registers the name next.
+ * (`Unknown agent`), so the report never waits for whoever registers the name next. A session that holds the name
+ * but is changing conversation (`/new`, a switch, a reset) refuses the report and keeps nothing; it is sent again
+ * once that change ends, so it is never dropped there.
  */
 
 import { logger } from "@oh-my-pi/pi-utils";
 import type { IrcSessionName } from "@oh-my-pi/pi-tui/tools/irc";
+import { AgentRegistry } from "../registry/agent-registry";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
-import { IrcBus, type IrcSend } from "./bus";
+import { IrcBus, type IrcSend, isInstanceChangedRefusal } from "./bus";
 
 /** An owner conversation as a report names it: its session-instance id, with its session id and title when read. */
 export interface OwnerConversation extends Partial<IrcSessionName> {
@@ -104,22 +107,60 @@ export function unconfirmedOwnerReport(
 	};
 }
 
-/** Sends {@link unconfirmedOwnerReport}. A failed send is logged: the report has no other route. */
+/**
+ * How many times one report is sent again after the name's holder refused it. Each time first waits for that
+ * holder's change of conversation to end, so a report runs out of them only against a holder that starts another
+ * change each time one ends, or one that goes on refusing outside any change.
+ */
+const REFUSED_REPORT_RESENDS = 8;
+
+/**
+ * Sends {@link unconfirmedOwnerReport}. A refusal by the session that holds the owner's name delivered and kept
+ * nothing (it was changing conversation): the report is sent again once that change ends, to the conversation that
+ * holds the name then. Any other failed send is logged: the report has no other route.
+ */
 export async function sendUnconfirmedOwnerReport(
 	agentId: string,
 	ownerId: string,
 	report: string,
 	options?: UnconfirmedOwnerReportOptions,
 ): Promise<void> {
+	const send = unconfirmedOwnerReport(agentId, ownerId, report, options);
 	try {
-		const receipt = await IrcBus.global().send(unconfirmedOwnerReport(agentId, ownerId, report, options));
-		if (receipt.outcome === "failed") {
-			logger.warn("Unconfirmed owner report not delivered", { from: agentId, to: ownerId, error: receipt.error });
+		for (let resends = 0; ; resends++) {
+			const receipt = await IrcBus.global().send(send);
+			if (receipt.outcome !== "failed") return;
+			if (resends >= REFUSED_REPORT_RESENDS || !isInstanceChangedRefusal(receipt)) {
+				logger.warn("Unconfirmed owner report not delivered", {
+					from: agentId,
+					to: ownerId,
+					error: receipt.error,
+					resends,
+				});
+				return;
+			}
+			await admissionOf(receipt.to);
 		}
 	} catch (error) {
 		logger.warn("Unconfirmed owner report send threw", {
 			from: agentId,
 			to: ownerId,
+			error: error instanceof Error ? error.message : String(error),
+		});
+	}
+}
+
+/**
+ * Until the session that holds `name` admits IRC messages again (its change of conversation ended, or it was
+ * disposed); at once when no live session holds the name, or when the wait fails (its thread ended): the next send
+ * reaches whoever holds the name then, or fails.
+ */
+async function admissionOf(name: string): Promise<void> {
+	try {
+		await AgentRegistry.global().get(name)?.session?.waitForIrcAdmission();
+	} catch (error) {
+		logger.debug("Owner admission wait failed", {
+			to: name,
 			error: error instanceof Error ? error.message : String(error),
 		});
 	}

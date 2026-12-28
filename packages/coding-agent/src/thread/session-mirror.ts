@@ -295,6 +295,7 @@ export type SessionHostProtocol = {
 	 */
 	dispose: RpcMethod<[options?: AgentSessionDisposeOptions], SessionFinalUsage | undefined>;
 	deliverIrcMessage: RpcMethod<[msg: IrcMessage], IrcSessionDelivery>;
+	waitForIrcAdmission: RpcMethod<[], void>;
 	waitForIrcReplies: RpcMethod<[], void>;
 	setWorkPoolYieldItems: RpcMethod<[items: readonly WorkPoolYieldItem[]], void>;
 	emitIrcRelayObservation: RpcMethod<[record: CustomMessage], void>;
@@ -394,6 +395,7 @@ export type SessionBridgeProtocol = {
 	abort: RpcMethod<[session: AgentSessionHandle, options?: SessionAbortOptions], void>;
 	dispose: RpcMethod<[session: AgentSessionHandle, options?: AgentSessionDisposeOptions], void>;
 	deliverIrcMessage: RpcMethod<[session: AgentSessionHandle, msg: IrcMessage], IrcSessionDelivery>;
+	waitForIrcAdmission: RpcMethod<[session: AgentSessionHandle], void>;
 	waitForIrcReplies: RpcMethod<[session: AgentSessionHandle], void>;
 	setWorkPoolYieldItems: RpcMethod<[session: AgentSessionHandle, items: readonly WorkPoolYieldItem[]], void>;
 	emitIrcRelayObservation: RpcMethod<[session: AgentSessionHandle, record: CustomMessage], void>;

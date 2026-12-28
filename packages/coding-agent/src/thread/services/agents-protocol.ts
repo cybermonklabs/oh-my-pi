@@ -120,7 +120,7 @@ export type IrcBusProtocol = {
 		[from: string, to: string, sinceTs: number, sessionKey: string, toInstance?: string],
 		number[]
 	>;
-	unansweredSends: RpcMethod<[from: string, sinceTs: number], UnansweredSend[]>;
+	unansweredSends: RpcMethod<[from: string, sinceTs: number, fromInstance?: string], UnansweredSend[]>;
 	trackQueuedSend: RpcMethod<
 		[from: string, targets: string[], settled: Promise<void>, options?: QueuedSendOptions],
 		number

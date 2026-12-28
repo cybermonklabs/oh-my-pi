@@ -218,6 +218,10 @@ export class PeerAgentSession implements AgentSessionHandle {
 		return mainBridge().remote.call("deliverIrcMessage", this, msg);
 	}
 
+	waitForIrcAdmission(): Promise<void> {
+		return mainBridge().remote.call("waitForIrcAdmission", this);
+	}
+
 	waitForIrcReplies(): Promise<void> {
 		return mainBridge().remote.call("waitForIrcReplies", this);
 	}

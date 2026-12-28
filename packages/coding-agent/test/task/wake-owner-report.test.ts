@@ -319,12 +319,20 @@ it.each(["explicit", "optional", "reregister", "normal"] as const)(
 	},
 );
 
-/** Astra's round-4 unasked-yield probe: a broadcast wakes the child, which yields a report nobody asked for. */
-it.each(["same", "new"] as const)(
+/**
+ * The round-4 unasked-yield probe: a broadcast wakes the child, which yields a report nobody asked for. Before the
+ * yield the owner stays ("same"), runs `/new` ("new"), or runs `/branch` from the spawning conversation's first prompt
+ * into a session file that never spawned the child ("branch"): a branch is another conversation, as a `/new` is.
+ */
+it.each(["same", "new", "branch"] as const)(
 	"reports an unasked yield to the conversation that spawned the child, never to a later one: %s",
 	async conversation => {
 		const manager = new AsyncJobManager({});
 		const main = parentSession(manager);
+		if (conversation === "branch") {
+			await main.prompt("First question of the spawning conversation");
+			await withTimeout(main.waitForIdle(), 5_000, "the parent's first turn did not finish");
+		}
 		const spawner = conversationOf(main);
 		const spawnedIn = main.sessionManager.getSessionId();
 		const { live, ready, go } = heldChild(manager, {
@@ -345,6 +353,12 @@ it.each(["same", "new"] as const)(
 			await withTimeout(ready.promise, 3_000, "the broadcast did not wake the child");
 			expect(manager.getJob(child)).toBeUndefined();
 			if (conversation === "new") expect(await main.newSession()).toBe(true);
+			if (conversation === "branch") {
+				const first = main.getUserMessagesForBranching()[0];
+				if (!first) throw new Error("Expected the spawning conversation's first prompt");
+				expect((await main.branch(first.entryId)).cancelled).toBe(false);
+				expect(main.sessionManager.getSessionId()).not.toBe(spawnedIn);
+			}
 			go.resolve();
 			await settle(live, manager, main);
 			const job = manager.getJob(child);
@@ -491,5 +505,207 @@ it("routes every publish site of an owner's report through the owner rule, as fo
 	for (const { file, text } of files) {
 		if (file === "task/executor.ts" || file === "irc/owner-report.ts") continue;
 		expect({ file, relays: /^\s*wakeRelay: true,$/m.test(text) }).toEqual({ file, relays: false });
+	}
+});
+
+/** Whether `index` in `text` is on a comment line: a line comment, or a line of a block comment. */
+function onCommentLine(text: string, index: number): boolean {
+	const line = text.slice(text.lastIndexOf("\n", index) + 1, index).trimStart();
+	return line.startsWith("//") || line.startsWith("*") || line.startsWith("/*");
+}
+
+interface Member {
+	name: string;
+	static: boolean;
+	start: number;
+	end: number;
+	body: string;
+}
+
+/**
+ * The members of the class `className` in `text`, each from its signature (one tab in, as the class body's members
+ * are) to the next member's. A member written otherwise is not seen.
+ */
+function membersOf(text: string, className: string): Member[] {
+	const open = new RegExp(`^export class ${className}\\b`, "m").exec(text);
+	if (!open) throw new Error(`No class ${className} in the source`);
+	const close = text.indexOf("\n}\n", open.index);
+	const signature =
+		/^\t((?:(?:public|private|protected|static|async|override|readonly|get|set)\s+)*)(#?[A-Za-z_$][\w$]*)\s*(?:<.*>)?\(/gm;
+	signature.lastIndex = open.index;
+	const members: Member[] = [];
+	for (let match = signature.exec(text); match && match.index < close; match = signature.exec(text)) {
+		const previous = members.at(-1);
+		if (previous) previous.end = match.index;
+		members.push({ name: match[2]!, static: /\bstatic\b/.test(match[1]!), start: match.index, end: close, body: "" });
+	}
+	for (const member of members) member.body = text.slice(member.start, member.end);
+	return members;
+}
+
+/**
+ * Each member of the session manager that assigns its session file, as found in the source. `undefined`: it moves the
+ * session to another conversation's file, and each transition that reaches it is classified below. Text: it keeps the
+ * conversation, and why.
+ */
+const MANAGER_FILE_CHANGES: Record<string, string | undefined> = {
+	"#resetToNewSession": undefined,
+	"#loadSessionFile": undefined,
+	"#endDroppedSessionFile": undefined,
+	createBranchedSession: undefined,
+	fork: undefined,
+	"#moveTo": "a move: the same transcript in another directory",
+	"#moveOffSessionFile": "a move off a file another process writes: the same transcript in a file of its own",
+	"#runParentMoveFollow": "follows the parent session's move: the same transcript in the moved directory",
+	restoreState: "a transition's rollback: the state the transition left, whose id its instance change puts back",
+};
+
+/** The call sites of a session-file change that keep the conversation, by file (and member), with why. */
+const KEEPS_THE_CONVERSATION: Record<string, string> = {
+	"session/agent-session.ts #fork fork":
+		"a whole-session fork copies every entry, and the conversation goes on in the copy",
+	"session/agent-session.ts #branchFromBtw createBranchedSession":
+		"a /btw branch starts at the session's leaf, which it requires unchanged: the copy holds the whole conversation, which goes on in it with the /btw exchange",
+	"slash-commands/builtin-session.ts dropSession":
+		"/session delete ends the file, not the conversation: the session goes on in memory as the same instance",
+	"task/executor.ts dropSession":
+		"removes the file of a subagent session fork that never became ready: nothing ran in it",
+	"main.ts claimOpenedSession": "claims the session startup opened, before any session runs on it",
+};
+
+it("gives a new instance to each change to another conversation's file unless it keeps the conversation", async () => {
+	const files = await sources();
+	expect(files.length).toBeGreaterThan(100);
+	// The session manager's ways to change its file: every member that assigns it.
+	const manager = new Map<string, { static: boolean; body: string }>();
+	const managerSource = files.find(entry => entry.file === "session/session-manager.ts")!.text;
+	for (const member of membersOf(managerSource, "SessionManager")) {
+		const seen = manager.get(member.name);
+		manager.set(member.name, {
+			static: (seen?.static ?? false) || member.static,
+			body: (seen?.body ?? "") + member.body,
+		});
+	}
+	const assigning = [...manager].filter(([, member]) => /\b(?:this|manager)\.#sessionFile = /.test(member.body));
+	expect(assigning.map(([name]) => name).sort()).toEqual(Object.keys(MANAGER_FILE_CHANGES).sort());
+	// The members that reach a change to another conversation's file, through the manager's own calls.
+	const leaving = new Set(Object.keys(MANAGER_FILE_CHANGES).filter(name => MANAGER_FILE_CHANGES[name] === undefined));
+	const reaches = (name: string, seen = new Set([name])): boolean => {
+		if (leaving.has(name)) return true;
+		for (const call of manager.get(name)!.body.matchAll(/\b(?:this|manager)\.(#?[\w$]+)\(/g)) {
+			const callee = call[1]!;
+			if (!manager.has(callee) || seen.has(callee)) continue;
+			seen.add(callee);
+			if (reaches(callee, seen)) return true;
+		}
+		return false;
+	};
+	const reaching = [...manager].filter(([name]) => reaches(name));
+	// A static member makes a manager of its own: no session runs on it yet.
+	expect(
+		reaching
+			.filter(([, member]) => member.static)
+			.map(([name]) => name)
+			.sort(),
+	).toEqual(["#open", "continueRecent", "create", "forkFrom", "inMemory"]);
+	const entries = reaching.filter(([name, member]) => !member.static && !name.startsWith("#")).map(([name]) => name);
+	expect(entries.length).toBeGreaterThan(0);
+	// Every call of one on a session manager (a receiver named `…sessionManager` or `…manager`; one named otherwise
+	// is not seen) moves a session to another conversation's file. In AgentSession the member making the call gives
+	// the session a new instance, or the call keeps the conversation.
+	const session = membersOf(files.find(entry => entry.file === "session/agent-session.ts")!.text, "AgentSession");
+	const call = new RegExp(String.raw`(#?[\w$]+)\??\.(${entries.join("|")})\(`, "g");
+	const begins: string[] = [];
+	const kept = new Set<string>();
+	const unclassified: string[] = [];
+	for (const { file, text: source } of files) {
+		if (file === "session/session-manager.ts") continue;
+		for (const match of source.matchAll(call)) {
+			const [, receiver, entry] = match;
+			if (onCommentLine(source, match.index!) || !/(?:sessionManager|[mM]anager)$/.test(receiver!)) continue;
+			if (receiver === "SessionManager") continue;
+			const member =
+				file === "session/agent-session.ts"
+					? session.find(candidate => candidate.start <= match.index! && match.index! < candidate.end)
+					: undefined;
+			if (member?.body.includes("this.#beginInstanceChange()")) {
+				begins.push(`${member.name} ${entry}`);
+				continue;
+			}
+			const site = member ? `${file} ${member.name} ${entry}` : `${file} ${entry}`;
+			if (KEEPS_THE_CONVERSATION[site]) kept.add(site);
+			else unclassified.push(site);
+		}
+	}
+	expect(unclassified).toEqual([]);
+	// Each keep names a site still in the source.
+	expect([...kept].sort()).toEqual(Object.keys(KEEPS_THE_CONVERSATION).sort());
+	expect(begins).toEqual(
+		expect.arrayContaining([
+			"#newSession newSession",
+			"#switchSession setSessionFile",
+			"#branchIntoNewSession createBranchedSession",
+			"#branchIntoNewSession newSession",
+		]),
+	);
+});
+
+/**
+ * Every task job a production file registers with no conversation bound, by file, with why its result never reaches
+ * another conversation as its task result: the job is owned by a session's agent id (its `ownerId`), and every
+ * transition that gives a session another conversation cancels or retires that owner's jobs with their pending
+ * deliveries (`AgentSession.#cancelOwnAsyncJobs`, `#retireOwnAsyncWork`), checked below. The wake monitor's job,
+ * in `task/executor.ts`, is bound by the owner rule (checked above).
+ */
+const UNBOUND_TASK_JOBS: Record<string, { sites: number; why: string }> = {
+	"task/index.ts": { sites: 1, why: "the task tool's subagent run, owned by the calling session" },
+	"task/restore.ts": { sites: 1, why: "a restored subagent's run, owned by its parent, the session that resumed it" },
+	"task/workpool.ts": { sites: 2, why: "a work pool and its batches, owned by the pool's session" },
+	"vibe/runtime.ts": { sites: 1, why: "a vibe turn, owned by the session that started the vibe" },
+	"eval/agent-bridge.ts": { sites: 1, why: "an eval cell's agent run, owned by the evaluating session" },
+	"modes/controllers/tan-command-controller.ts": {
+		sites: 1,
+		why: "a /tan clone's run, owned by the session that forked it",
+	},
+	"security/coordinator.ts": { sites: 1, why: "a security scan, owned by the session that started it" },
+};
+
+it("names every task job a production file registers, and why an unbound one stays with its conversation", async () => {
+	const files = await sources();
+	expect(files.length).toBeGreaterThan(100);
+	const found: Record<string, number> = {};
+	const unowned: string[] = [];
+	const typeFromCaller: string[] = [];
+	for (const { file, text } of files) {
+		for (const match of text.matchAll(/(#?[\w$]+)\.register\(\s*([^\s,)]+)/g)) {
+			if (onCommentLine(text, match.index!)) continue;
+			const [, receiver, type] = match;
+			if (type === '"task"') {
+				found[file] = (found[file] ?? 0) + 1;
+				const registration = callAt(text, match.index! + match[0].indexOf("("));
+				if (file !== "task/executor.ts" && !/\bownerId\b/.test(registration)) unowned.push(file);
+			} else if (/manager$/i.test(receiver!) && !type!.startsWith('"')) {
+				// A job manager's registration whose type its caller names: a task job registered there is not seen here.
+				typeFromCaller.push(file);
+			}
+		}
+	}
+	expect(found).toEqual({
+		"task/executor.ts": 1,
+		...Object.fromEntries(Object.entries(UNBOUND_TASK_JOBS).map(([file, { sites }]) => [file, sites])),
+	});
+	expect(unowned).toEqual([]);
+	// The worker side's wire forwarder registers the type its worker's call named: that call is one of the sites above.
+	expect(typeFromCaller).toEqual(["thread/services/async-jobs.ts"]);
+	// Why an owned job stays with its conversation: each transition that gives the session another conversation (its
+	// instance change) cancels or retires the owner's jobs.
+	const session = membersOf(files.find(entry => entry.file === "session/agent-session.ts")!.text, "AgentSession");
+	const changing = session.filter(member => member.body.includes("this.#beginInstanceChange()"));
+	expect(changing.map(member => member.name)).toEqual(expect.arrayContaining(["#newSession", "#switchSession"]));
+	for (const member of changing) {
+		expect({
+			member: member.name,
+			retires: /this\.#(?:cancelOwnAsyncJobs|retireOwnAsyncWork)\(/.test(member.body),
+		}).toEqual({ member: member.name, retires: true });
 	}
 });
