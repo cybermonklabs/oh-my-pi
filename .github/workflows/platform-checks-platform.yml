@@ -115,15 +115,17 @@ jobs:
         if: always()
         env:
           PC_SCAN_TOKEN: ${{ github.token }}
+        # The attempt is in the name: a re-run job uploads beside the older attempt's artifact
+        # instead of under its name, and the report reads each job's newest attempt.
         run: |
-          d="$PC/upload/pc-build-$PC_PLATFORM-$PC_TREE"
+          d="$PC/upload/pc-build-$PC_PLATFORM-$PC_TREE-a$GITHUB_RUN_ATTEMPT"
           mkdir -p "$d" && cp -R "$PC"/logs/. "$d/"
           $PY .github/platform-checks/pc.py scan "$PC/upload"
       - name: Build logs
         if: always() && steps.scan.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: pc-build-${{ matrix.platform }}-${{ matrix.tree }}
+          name: pc-build-${{ matrix.platform }}-${{ matrix.tree }}-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/pc/upload/
           retention-days: 14
       - name: Build errors (after the scan)
@@ -233,14 +235,15 @@ jobs:
         if: always()
         env:
           PC_SCAN_TOKEN: ${{ github.token }}
+        # The attempt is in the name, as for the build logs.
         run: |
-          d="$PC/upload/pc-results-$PC_PLATFORM-$PC_TREE-$PC_WHO-$PC_LEG"
+          d="$PC/upload/pc-results-$PC_PLATFORM-$PC_TREE-$PC_WHO-$PC_LEG-a$GITHUB_RUN_ATTEMPT"
           mkdir -p "$d" && cp -R "$PC"/results/. "$d/"
           $PY .github/platform-checks/pc.py scan "$PC/upload"
       - name: Results
         if: always() && steps.scan.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: pc-results-${{ matrix.platform }}-${{ matrix.tree }}-${{ matrix.who }}-${{ matrix.leg }}
+          name: pc-results-${{ matrix.platform }}-${{ matrix.tree }}-${{ matrix.who }}-${{ matrix.leg }}-a${{ github.run_attempt }}
           path: ${{ runner.temp }}/pc/upload/
           retention-days: 14

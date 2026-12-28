@@ -27,10 +27,13 @@
 # each test that did not pass every repeat with its count n/N, head-only failures, and whether
 # the plant was caught. The run passes when head (and base) pass everywhere and, with a plant,
 # some test fails at the plant and passes at head on every platform. Artifacts: pc-report
-# (summary.md, verdicts.tsv, tests.tsv), pc-results-<platform>-<tree>-<user>-<leg> (nextest's
-# list, JUnit report and log) and pc-build-<platform>-<tree> (build log and record). Each is
-# uploaded only after the scan step finds no private key, token shape or value of this run's
-# own token in it. pc-archive-* holds the built tests for the test legs and expires after a day.
+# (summary.md, verdicts.tsv, tests.tsv), pc-results-<platform>-<tree>-<user>-<leg>-a<attempt>
+# (nextest's list, JUnit report and log) and pc-build-<platform>-<tree>-a<attempt> (build log
+# and record). Each is uploaded only after the scan step finds no private key, token shape or
+# value of this run's own token in it. pc-archive-* holds the built tests for the test legs and
+# expires after a day. A re-run of failed jobs keeps the older attempts' artifacts; the report
+# of a re-run reads, for each build and leg, the attempt that job last ran in (from the run's job
+# list), and a job with no artifact from that attempt reads UNKNOWN.
 #
 # How it is fast. Each tree (head, base, head plus the plant) is built once per platform by
 # `cargo nextest archive`; the test legs (user, root, repeats) run that archive and build
@@ -58,7 +61,8 @@
 #
 # Security boundary. These jobs run member code: build scripts, proc macros and tests. They
 # run on disposable GitHub-hosted runners with no secrets, no environment and no broker; the
-# token can only read the repository (permissions: contents: read), and every checkout drops
+# token can only read the repository (permissions: contents: read; the report job, which runs no
+# member code, may also read this run's job list), and every checkout drops
 # it (persist-credentials: false) before member code runs. Publishing and anything privileged
 # stays outside this workflow. Member code can still reach the job's own runtime token (the
 # runner gives passwordless sudo), so a hostile member could write this ref's cargo cache from
@@ -315,12 +319,15 @@ jobs:
     if: ${{ always() && github.event_name == 'workflow_dispatch' && needs.plan.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    permissions:
+      actions: read # the run's job list, read on a re-run; this job runs no member code
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # Each artifact's root holds one folder named after it, so merging them keeps them apart
-      # (download-artifact puts a single match straight into `path`).
+      # Each artifact's root holds one folder named after it, attempt included, so merging them
+      # keeps them apart (download-artifact puts a single match straight into `path`).
       - name: Leg results
         continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -335,11 +342,31 @@ jobs:
           pattern: pc-build-*
           merge-multiple: true
           path: ${{ runner.temp }}/builds
+      # A re-run keeps each job's older artifacts. The job list of this attempt copies a job that
+      # did not run again with its own start time, so each job's start time, set against each
+      # attempt's start, names the attempt it last ran in. A failed read leaves the files
+      # incomplete, and the report then says it could not tell.
+      - name: Attempts (re-runs only)
+        if: github.run_attempt != '1'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          d="$RUNNER_TEMP/attempts"
+          mkdir -p "$d"
+          for n in $(seq 1 "$GITHUB_RUN_ATTEMPT"); do
+            started=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$n" -q .run_started_at)
+            printf '%s\t%s\n' "$n" "$started" >> "$d/starts.tsv"
+          done
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" \
+            -q '.jobs[] | [.name, (.started_at // "")] | @tsv' > "$d/jobs.tsv"
+          echo "ATTEMPTS $(wc -l < "$d/starts.tsv") attempt start times, $(wc -l < "$d/jobs.tsv") jobs"
       - name: Verdicts
         env:
           PC_LEGS_JSON: ${{ needs.plan.outputs.legs }}
           PC_BUILDS_JSON: ${{ needs.plan.outputs.builds }}
           PC_PLANT_TREE: ${{ needs.plan.outputs.plant_tree }}
+          PC_ATTEMPTS_DIR: ${{ runner.temp }}/attempts
         run: |
           python3 .github/platform-checks/pc.py report "$RUNNER_TEMP/results" "$RUNNER_TEMP/builds" "$RUNNER_TEMP/report/pc-report" >> "$GITHUB_STEP_SUMMARY"
       - name: Scan the report

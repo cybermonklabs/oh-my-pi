@@ -15,7 +15,9 @@
                            junit.xml), then one line per test
   pc.py report RESULTS BUILDS OUT
                            the verdicts as markdown on stdout, plus OUT/summary.md,
-                           OUT/verdicts.tsv and OUT/tests.tsv; exit 1 unless the run passed
+                           OUT/verdicts.tsv and OUT/tests.tsv; exit 1 unless the run passed.
+                           Each build and leg reads its folder NAME-a<attempt> for the attempt
+                           its job last ran in (on a re-run, from PC_ATTEMPTS_DIR)
   pc.py test-features CRATE...
                            `CRATE/test-support` a line for each CRATE that declares that
                            feature, from `cargo metadata --no-deps` on stdin: the features its
@@ -38,6 +40,8 @@ and JUnit report instead of libtest's text. Per tree, platform and user, over ev
            #[ignore] tests are counted apart, never as a pass or a failure
 """
 
+import contextlib
+import io
 import json
 import os
 import random
@@ -47,6 +51,7 @@ import sys
 import tempfile
 import xml.etree.ElementTree as ET
 from collections import defaultdict
+from datetime import datetime
 from pathlib import Path
 
 SHA = re.compile(r"^[0-9a-f]{40}$")
@@ -322,6 +327,53 @@ def verdict(d):
 # ---------------------------------------------------------------- report
 
 
+def job_attempts(attempts_dir, run_attempt):
+    """({job name: the attempt it last ran in}, "") for attempt run_attempt of a re-run, or
+    (None, why) when the files the report job wrote cannot tell. starts.tsv: attempt, its start
+    time. jobs.tsv: the job list of attempt run_attempt, name and start time. That list copies a
+    job that did not run again with its own start time, so a job last ran in the latest attempt
+    that started at or before it; a job with no start time has not started in this attempt."""
+    def when(text):
+        return datetime.fromisoformat(text.replace("Z", "+00:00"))
+
+    d = Path(attempts_dir or "")
+    try:
+        starts = {}
+        for line in (d / "starts.tsv").read_text(encoding="utf-8").splitlines():
+            n, _, t = line.partition("\t")
+            starts[int(n)] = when(t)
+        rows = [line.split("\t") for line in (d / "jobs.tsv").read_text(encoding="utf-8").splitlines() if line]
+    except (OSError, ValueError) as err:
+        return None, f"the run's job list was not read ({type(err).__name__})"
+    missing = [n for n in range(1, run_attempt + 1) if n not in starts]
+    if missing or not rows or any(len(r) != 2 for r in rows):
+        return None, f"the run's job list is incomplete (start time missing for attempts {missing}, {len(rows)} jobs)"
+    out = {}
+    try:
+        for name, started in rows:
+            t = when(started) if started else None
+            out[name] = run_attempt if t is None else max([n for n, s in starts.items() if s <= t and n <= run_attempt], default=1)
+    except ValueError as err:
+        return None, f"a start time in the run's job list is unreadable ({err})"
+    return out, ""
+
+
+def newest_folder(root, stem, job, run_attempt, attempts, attempts_why):
+    """(folder, attempt, note) for the artifact folder <stem>-a<attempt> of the attempt `job`
+    last ran in; the folder may not exist. On a re-run whose job list could not tell (attempts
+    None, or no row for `job`), the newest attempt with a folder, and a note that says so."""
+    if run_attempt == 1:
+        return Path(root) / f"{stem}-a1", 1, ""
+    if attempts is not None and job in attempts:
+        n = attempts[job]
+        return Path(root) / f"{stem}-a{n}", n, ""
+    found = [int(m.group(1)) for d in Path(root).glob(f"{stem}-a*")
+             if d.is_dir() and (m := re.fullmatch(re.escape(stem) + r"-a([1-9][0-9]*)", d.name))]
+    n = max(found, default=run_attempt)
+    why = attempts_why or f"the run's job list has no job named {job!r}"
+    return Path(root) / f"{stem}-a{n}", n, f"the attempt it last ran in is UNKNOWN ({why}); read attempt {n}, its newest artifact"
+
+
 def report(results_dir, builds_dir, out_dir):
     env = os.environ
     repeat = int(env["PC_REPEAT"])
@@ -333,6 +385,11 @@ def report(results_dir, builds_dir, out_dir):
     out_dir.mkdir(parents=True, exist_ok=True)
     md = []
     ok = True
+    # A re-run keeps the older attempts' artifacts beside the new ones: each build and leg reads
+    # the attempt its job last ran in, and says which.
+    run_attempt = int(env.get("GITHUB_RUN_ATTEMPT") or "1")
+    attempts, attempts_why = job_attempts(env.get("PC_ATTEMPTS_DIR"), run_attempt) if run_attempt > 1 else ({}, "")
+    read_from = []
 
     md.append("## Commits")
     md.append("")
@@ -349,6 +406,7 @@ def report(results_dir, builds_dir, out_dir):
               f"{'counts as a pass' if flaky_passes else 'fails the run'}), time bound per test "
               f"{env['PC_TIMEOUT_MINUTES']} min, as root on ubuntu: {env['PC_AS_ROOT']}")
     md.append("")
+    attempts_at = len(md)
 
     images = defaultdict(set)
     md.append("## Builds")
@@ -356,10 +414,14 @@ def report(results_dir, builds_dir, out_dir):
     md.append("| platform | tree | result | cargo cache | build s | plant build s | image | rustc |")
     md.append("|---|---|---|---|---|---|---|---|")
     for b in builds:
-        kv = read_kv(Path(builds_dir) / f"pc-build-{b['platform']}-{b['tree']}" / "build.env")
+        job = f"{b['platform']} / build {b['tree']}"
+        d, n, why = newest_folder(builds_dir, f"pc-build-{b['platform']}-{b['tree']}", job, run_attempt, attempts, attempts_why)
+        read_from.append((job, n, d.is_dir(), why))
+        kv = read_kv(d / "build.env")
         if not kv:
             ok = False
-            md.append(f"| {b['platform']} | {b['tree']} | UNKNOWN (no build record: the job failed early, "
+            where = f" from attempt {n}, the one it last ran in" if run_attempt > 1 else ""
+            md.append(f"| {b['platform']} | {b['tree']} | UNKNOWN (no build record{where}: the job failed early, "
                       "or the scan refused its logs) | | | | | |")
             continue
         images[b["platform"]].add(kv.get("image", "?"))
@@ -399,8 +461,10 @@ def report(results_dir, builds_dir, out_dir):
         listed, cut = True, False
         reports, notes = {}, []
         for leg in members:
-            name = f"pc-results-{platform}-{tree}-{who}-{leg['leg']}"
-            d = Path(results_dir) / name
+            job = f"{platform} / test {tree} {who} {leg['leg']}"
+            d, n, why = newest_folder(results_dir, f"pc-results-{platform}-{tree}-{who}-{leg['leg']}", job,
+                                      run_attempt, attempts, attempts_why)
+            read_from.append((job, n, d.is_dir(), why))
             meta = read_kv(d / "meta.env")
             if meta.get("image"):
                 images[platform].add(meta["image"])
@@ -409,6 +473,9 @@ def report(results_dir, builds_dir, out_dir):
                 notes.append(f"leg {leg['leg']}: its meta.env names another leg")
                 continue
             r, ig, reps, leg_cut, note = leg_results(d, leg["offset"], leg["count"])
+            if run_attempt > 1 and not d.is_dir():
+                note = (f"no results from attempt {n}, the one it last ran in (it failed early, was cancelled, "
+                        "or the scan refused its logs)")
             reports.update(reps)
             cut = cut or leg_cut
             if note:
@@ -432,6 +499,14 @@ def report(results_dir, builds_dir, out_dir):
             test_rows.append((platform, tree, who, binary, test, t["verdict"], f"{t['passed']}/{t['of']}",
                               t["FLAKY"], t["FAIL"], t["TIMEOUT"], t["ERROR"] + t["MISSING"]))
     md.append("")
+    if run_attempt > 1:
+        section = ["## Attempts", "",
+                   f"Attempt {run_attempt} of this run. A re-run keeps the older attempts' artifacts; each build "
+                   "and leg reads the artifact of the attempt its job last ran in.", "",
+                   "| job | attempt read | artifact |", "|---|---|---|"]
+        for job, n, there, why in read_from:
+            section.append(f"| {job} | {n} | {'found' if there else 'none: UNKNOWN'}{'; ' + why if why else ''} |")
+        md[attempts_at:attempts_at] = section + [""]
 
     # The run passes when head and base pass everywhere and, with a plant, the plant is caught
     # everywhere: some test fails or times out at the plant and passes at head.
@@ -769,8 +844,113 @@ def classifier_selftest():
     return bad
 
 
+def attempts_selftest():
+    """The re-run control: a leg that failed early in attempt 1 and ran again in attempt 2 reads
+    attempt 2; a leg whose job last ran in attempt 3 and left nothing reads UNKNOWN, though an
+    older attempt's folder exists; a first attempt reads attempt 1 only."""
+    head, base, plant, planted = "1" * 40, "2" * 40, "3" * 40, "4" * 40
+    two = [("pi-shell", "a::x"), ("pi-shell", "a::y")]
+    listing = json.dumps({"rust-suites": {"pi-shell": {"testcases": {
+        n: {"ignored": False, "filter-match": {"status": "matches"}} for _, n in two}}}})
+    rows = []
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+
+        def leg(tree, attempt, kinds=None, note=None):
+            d = root / "results" / f"pc-results-macos-{tree}-user-1-a{attempt}"
+            d.mkdir(parents=True)
+            meta = f"platform=macos\ntree={tree}\nwho=user\nleg=1\noffset=0\ncount=1\nimage=macos15/1\n"
+            if note:
+                (d / "meta.env").write_text(meta + f"note={note}\n", encoding="utf-8")
+                return
+            (d / "meta.env").write_text(meta + "list_exit=0\nrun_exit=0\n", encoding="utf-8")
+            (d / "list.json").write_text(listing, encoding="utf-8")
+            (d / "junit.xml").write_bytes(_junit([[("pi-shell", n, k) for (_, n), k in zip(two, kinds)]]))
+
+        def build(tree, attempt, code, sha):
+            d = root / "builds" / f"pc-build-macos-{tree}-a{attempt}"
+            d.mkdir(parents=True)
+            (d / "build.env").write_text(f"exit={code}\nsha={sha}\nplant_tree={planted}\nimage=macos15/1\n", encoding="utf-8")
+
+        leg("head", 1, ["pass", "pass"])
+        leg("plant", 1, note="no archive of plant: its build failed or did not run")
+        leg("plant", 2, ["pass", "fail"])
+        leg("base", 1, ["pass", "pass"])
+        build("head", 1, 1, head)
+        build("head", 2, 0, head)
+        build("base", 1, 0, base)
+        att = root / "attempts"
+        att.mkdir()
+        (att / "starts.tsv").write_text("1\t2026-01-01T10:00:00Z\n2\t2026-01-01T11:00:00Z\n3\t2026-01-01T12:00:00Z\n",
+                                        encoding="utf-8")
+        (att / "jobs.tsv").write_text("plan\t2026-01-01T10:00:02Z\nmacos / build head\t2026-01-01T11:00:00Z\n"
+                                      "macos / build base\t2026-01-01T10:01:00Z\nmacos / test head user 1\t2026-01-01T10:10:00Z\n"
+                                      "macos / test plant user 1\t2026-01-01T11:20:00Z\nmacos / test base user 1\t\n",
+                                      encoding="utf-8")
+        got, _ = job_attempts(att, 3)
+        rows.append(("each job's attempt from its start time", "build head 2, build base 1, plant 2, base 3",
+                     f"build head {got['macos / build head']}, build base {got['macos / build base']}, "
+                     f"plant {got['macos / test plant user 1']}, base {got['macos / test base user 1']}"))
+        got, why = job_attempts(att, 4)
+        rows.append(("a job list without every attempt's start cannot tell", "None: the run's job list is incomplete",
+                     f"{got}: {why}"))
+
+        def run_report(attempt, attempts_dir):
+            legs = [{"platform": "macos", "runner": "macos-15", "tree": t, "build": "base" if t == "base" else "head",
+                     "who": "user", "leg": 1, "offset": 0, "count": 1} for t in ("head", "plant", "base")]
+            env = {"PC_REPEAT": "1", "PC_LEGS": "1", "PC_LEGS_JSON": json.dumps(legs),
+                   "PC_BUILDS_JSON": json.dumps([{"platform": "macos", "runner": "macos-15", "tree": t} for t in ("head", "base")]),
+                   "PC_HEAD": head, "PC_BASE": base, "PC_PLANT": plant, "PC_PLANT_TREE": planted, "PC_CRATES": "pi-shell",
+                   "PC_FILTER": "all()", "PC_RETRIES": "0", "PC_TIMEOUT_MINUTES": "10", "PC_AS_ROOT": "false",
+                   "PC_FLAKY_PASSES": "false", "GITHUB_RUN_ATTEMPT": str(attempt), "PC_ATTEMPTS_DIR": str(attempts_dir)}
+            saved = {k: os.environ.get(k) for k in env}
+            os.environ.update(env)
+            out = root / f"report-{attempt}-{Path(attempts_dir).name}"
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    report(root / "results", root / "builds", out)
+            finally:
+                for k, v in saved.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+            lines = (out / "verdicts.tsv").read_text(encoding="utf-8").splitlines()[1:]
+            return {r.split("\t")[1]: r.split("\t")[3] for r in lines}, (out / "summary.md").read_text(encoding="utf-8")
+
+        v, md = run_report(3, att)
+        rows.append(("re-run: the plant leg reads attempt 2, not attempt 1's early failure",
+                     "FAIL (1 failed: pi-shell a::y)", v["plant"]))
+        rows.append(("re-run: the head leg reads attempt 1, its last run", "PASS (2 passed", v["head"]))
+        rows.append(("re-run: a leg that ran again and left nothing is UNKNOWN, named, not its older result",
+                     "UNKNOWN (no test list: no archive, the list failed, or the leg did not run) run=? ignored=? "
+                     "(leg 1: no results from attempt 3", v["base"]))
+        rows.append(("re-run: the head build reads attempt 2's record, not attempt 1's failure", "| macos | head | built |",
+                     next((l for l in md.splitlines() if l.startswith("| macos | head |")), "no row")))
+        rows.append(("re-run: the report names the attempt each job read", "| macos / test plant user 1 | 2 | found |",
+                     next((l for l in md.splitlines() if l.startswith("| macos / test plant user 1 |")), "no row")))
+        v, md = run_report(3, root / "no-such-dir")
+        rows.append(("re-run without the job list: the newest artifact, and the report says it could not tell",
+                     "| macos / test base user 1 | 1 | found; the attempt it last ran in is UNKNOWN",
+                     next((l for l in md.splitlines() if l.startswith("| macos / test base user 1 |")), "no row")))
+        v, md = run_report(1, root / "no-such-dir")
+        rows.append(("first attempt: attempt 1 only, no attempts section",
+                     "no attempts section; UNKNOWN (no test list: no archive, the list failed, or the leg did not run) "
+                     "run=? ignored=? (leg 1: no archive of plant",
+                     ("attempts section; " if "## Attempts" in md else "no attempts section; ") + v["plant"]))
+    bad = 0
+    for name, want, got in rows:
+        if got.startswith(want):
+            print(f"OK       {name}: {got[:160]}")
+        else:
+            print(f"MISMATCH {name}: want {want!r}, got {got!r}")
+            bad = 1
+    return bad
+
+
 def selftest():
     bad = classifier_selftest()
+    bad = attempts_selftest() or bad
     problems = scan_selftest()
     for p in problems:
         print(f"MISMATCH scan control: {p}")
