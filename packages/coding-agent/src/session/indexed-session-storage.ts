@@ -10,6 +10,7 @@ import {
 	byteWindow,
 	SessionLeaseLostError,
 	SessionWriteConflictError,
+	SessionWriteOutcomeUnknownError,
 	type SessionStorage,
 	type SessionStoragePresence,
 	type SessionStorageScope,
@@ -2247,13 +2248,17 @@ export class IndexedSessionStorage implements SessionStorage {
 				this.#dropFrame(path, mtimeMs);
 			} catch (err) {
 				const error = toError(err);
-				try {
-					if (await ready.isStored()) {
-						this.#dropFrame(path, mtimeMs);
-						return;
+				// A write whose outcome the store could not settle is not read back: the read could see the state from
+				// before a COMMIT that still lands (see SessionWriteOutcomeUnknownError).
+				if (!(error instanceof SessionWriteOutcomeUnknownError)) {
+					try {
+						if (await ready.isStored()) {
+							this.#dropFrame(path, mtimeMs);
+							return;
+						}
+					} catch {
+						// Preserve the original write failure; verification was unavailable.
 					}
-				} catch {
-					// Preserve the original write failure; verification was unavailable.
 				}
 				this.#failFrame(path, mtimeMs);
 				throw error;

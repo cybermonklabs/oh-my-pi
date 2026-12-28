@@ -287,6 +287,7 @@ import {
 	type SessionStorage,
 	type SessionStorageWriter,
 	SessionWriteConflictError,
+	SessionWriteOutcomeUnknownError,
 	sessionHeaderIdInPrefix,
 	sessionIdRowKey,
 	sessionLeaseId,
@@ -1941,6 +1942,11 @@ interface AtomicEntryBatch {
 	preBatchLeafId: string | null;
 	externalLeafChanged: boolean;
 	externalLeafId: string | null;
+	/**
+	 * Set when a write that carried the batch failed with an outcome the store could not settle
+	 * ({@link SessionWriteOutcomeUnknownError}): the batch may still land, so its failure is indeterminate.
+	 */
+	outcomeUnknown?: boolean;
 }
 
 /**
@@ -3381,6 +3387,14 @@ export class SessionManager {
 	/** Write conflicts a recovery took over: the store's drain reports them again, and they are no failure. */
 	readonly #takenOverConflicts = new WeakSet<Error>();
 	/**
+	 * The entries of the atomic batches this manager rolled back, each with the retained entry the rollback put in
+	 * its place as a parent. Such a batch reported a failure, but its write can land all the same (a `COMMIT` whose
+	 * answer was lost, see {@link SessionWriteOutcomeUnknownError}). A recovery that finds these records in the file
+	 * never takes them in as another writer's: it re-parents another writer's records on them as the rollback did,
+	 * and the next publish, which knows the file's size then, replaces them.
+	 */
+	readonly #disownedEntries = new Map<string, string | null>();
+	/**
 	 * Set once a running agent loop took this manager over
 	 * ({@link claimForWriting}). Every session it switches to afterwards is
 	 * claimed as that loop writes it, rather than waiting for the first append.
@@ -4453,8 +4467,16 @@ export class SessionManager {
 		const durable = this.#durable;
 		const kept: SessionEntry[] = [];
 		for (const entry of found.foreign) {
+			// A record of a batch this manager rolled back, landed after all, is no other writer's (see #disownedEntries).
+			if (this.#disownedEntries.has(entry.id)) continue;
 			// A recovery that raced this one may already have kept it.
 			if (this.#index.has(entry.id)) continue;
+			if (entry.parentId !== null && this.#disownedEntries.has(entry.parentId)) {
+				entry.parentId = this.#disownedEntries.get(entry.parentId) ?? null;
+			}
+			if (typeof entry.activeLeafId === "string" && this.#disownedEntries.has(entry.activeLeafId)) {
+				entry.activeLeafId = this.#disownedEntries.get(entry.activeLeafId) ?? null;
+			}
 			// Each insert moves the leaf onto the entry it keeps, and the leaf goes back below: a branch view handed
 			// out before must not grow with entries off its branch. Detached at the first record kept, so an adoption
 			// that keeps none leaves the view, which reads in flight compare, as it was.
@@ -5497,6 +5519,10 @@ export class SessionManager {
 					await this.#storage.drain(target);
 				} catch (drainFailure) {
 					recoveryErrors.push(toError(drainFailure));
+				}
+				// Not read back: the read could see the state from before a COMMIT of the repair that still lands.
+				if (error instanceof SessionWriteOutcomeUnknownError) {
+					throw this.#latchIndeterminate(operationError, recoveryErrors);
 				}
 				try {
 					if (!(await this.#bodyMatchesStorage(target, body))) {
@@ -6828,6 +6854,12 @@ export class SessionManager {
 						// A store that recovers queued conflicts reads the stored size again in its recovery,
 						// which publishes this transcript: a size the store refused published nothing to read back.
 						if (!queuedRecovery && this.#recoverQueuedConflict(error, sessionFile)) return "handedOver";
+						// A write whose outcome the store could not settle is not read back: the read could see the
+						// state from before a COMMIT that still lands. An open batch's failure is indeterminate then.
+						if (error instanceof SessionWriteOutcomeUnknownError) {
+							if (this.#atomicEntryBatch) this.#atomicEntryBatch.outcomeUnknown = true;
+							throw error;
+						}
 						let landed = false;
 						try {
 							landed = await this.#bodyMatchesStorage(sessionFile, body);
@@ -7619,6 +7651,10 @@ export class SessionManager {
 			if (typeof entry.activeLeafId === "string") {
 				entry.activeLeafId = retainedAncestor(entry.activeLeafId);
 			}
+		}
+		// The batch's write can land all the same: its records are never another writer's (see #disownedEntries).
+		for (const id of batch.entryIds) {
+			this.#disownedEntries.set(id, retainedAncestor(this.#index.get(id)?.parentId ?? null));
 		}
 		const restoredLeaf = retainedAncestor(batch.externalLeafChanged ? batch.externalLeafId : batch.preBatchLeafId);
 		// The rolled-back entries never reached the file (a batch defers its
@@ -10125,6 +10161,11 @@ export class SessionManager {
 	 * journal with one atomic replace. A failed publish removes only the staged
 	 * entries, preserves/reparents entries appended concurrently, restores the
 	 * prior durable file view, and clears the failed writer latch for retry.
+	 * A publish whose outcome the store could not settle (see
+	 * {@link SessionWriteOutcomeUnknownError}) rejects with
+	 * {@link SessionPersistenceIndeterminateError} and repairs nothing yet; the
+	 * staged entries, if that publish landed after all, are never taken back in,
+	 * and the next write replaces them.
 	 *
 	 * The callback MUST be synchronous.
 	 */
@@ -10173,6 +10214,12 @@ export class SessionManager {
 			const operationError = toError(error);
 			this.#rollbackAtomicEntryBatch(batch);
 			try {
+				// The batch's write may still land: a repair now would wait for it under the session row's lock, and
+				// could not tell what it then found. The next write replaces the batch's records if they landed (see
+				// #disownedEntries).
+				if (batch.outcomeUnknown) {
+					throw new Error("Authoritative session repair was not attempted: the batch's write may still commit.");
+				}
 				await this.#authoritativelyRewriteCurrentStateLocked(operationError);
 			} catch (repairError) {
 				const retainedNotifications = batch.deferredNotifications.filter(entry => !batch.entryIds.has(entry.id));

@@ -1,0 +1,853 @@
+/**
+ * An atomic entry batch (`appendEntriesAtomically`) whose COMMIT answer is lost while the server still runs that
+ * transaction. SQL storage learns the batch's outcome only once the transaction has ended: before any read of the
+ * session after the lost answer, it waits for the lost transaction's lock of the session row, within its bound. So
+ * no read-back holds the state from before the COMMIT, and the batch settles as the server settled it. A
+ * transaction that outlasts the bound leaves the outcome unknown: the batch fails as indeterminate, and the manager
+ * never takes the batch's records in as another writer's when they appear in the store; its next write replaces them.
+ *
+ * PostgreSQL holds the COMMIT itself: a deferred constraint trigger on the session table waits for an advisory lock
+ * the test holds, in the one transaction whose COMMIT the test holds (a transaction-local setting, set just before
+ * that COMMIT, arms the trigger), so no other write of the table waits for the test's lock. MySQL and MariaDB have
+ * no deferred trigger: there the server keeps the transaction open, with its locks, after the store hears that its
+ * COMMIT answer was lost, and commits it when the hold ends. Each case runs
+ * with the server's lock wait defaults, and with a 2 s default (a deployment's `lock_timeout` or
+ * `innodb_lock_wait_timeout`), shorter than the held COMMIT. With the server's defaults, the store's removal of the
+ * write's staging parts also waits for the held transaction, with no bound of its own.
+ *
+ * The batch's own write is the one held: a rewrite of the session's row, which the session's first write made in
+ * the batch's opening. The session's first write, the insert of its row, is held in rows of its own: the store waits
+ * for that transaction as it waits for a rewrite, though a plain lock of the row cannot see a row not yet committed.
+ *
+ * SQLite has one connection per database in a process, and the store's own ROLLBACK is the next statement on it
+ * after a failed COMMIT: no COMMIT can land after a read-back, which its rows show.
+ *
+ * Runs on SQLite always, on PostgreSQL when `OMP_TEST_SQL_POSTGRES_URL` names a throwaway database, and on MySQL or
+ * MariaDB when `OMP_TEST_SQL_MYSQL_URL` does.
+ */
+import { describe, expect, it } from "bun:test";
+import * as fs from "node:fs";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SESSION_SQL_POOL_MAX } from "@oh-my-pi/pi-coding-agent/session/session-storage-config";
+import type {
+	SqlSessionStorage,
+	SqlSessionStorageClient,
+	SqlSessionStorageResult,
+	SqlSessionStorageTransaction,
+} from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { useAgentDir } from "../helpers/settings-test-state";
+import { LEASE_BACKENDS, type LeaseDb, openLeaseDb, STILL, until, userTurn } from "./sql-session-lease-fixture";
+
+const TIMEOUT = 120_000;
+/** The lock wait default the `short` cases give the store's connections: shorter than {@link HELD_MS}. */
+const SHORT_LOCK_WAIT_SECONDS = 2;
+/** A held COMMIT that ends inside the store's wait for it (5 s). */
+const HELD_MS = 3_000;
+/** A held COMMIT that outlasts the store's wait for it. */
+const OUTLASTING_MS = 8_000;
+/** The first key of the PostgreSQL advisory lock the held COMMIT waits for. */
+const HOLD_CLASS = 0x0bad;
+/** The PostgreSQL setting that arms the hold's trigger, set `on` for the held transaction alone. */
+const HOLD_SETTING = "omp_test.hold_commit";
+
+type LockWait = "default" | "short";
+
+/**
+ * Which write's COMMIT is held: `rewrite`, the batch's write of the session's row (its size check, `SELECT byte_len
+ * … FOR UPDATE`); `create`, the session's first write, the insert of its row (`INSERT IGNORE` on MySQL, `ON CONFLICT
+ * (path) DO NOTHING` on PostgreSQL), which the batch's opening makes.
+ */
+type HoldTarget = "rewrite" | "create";
+
+/**
+ * A control of the check of the reads (see {@link CommitHold}): `read-before-end`, a read of the session's row sent
+ * like the store's after the lost answer and before the hold ends, which the server answers with the state from before
+ * the held COMMIT; `late-answer`, the held COMMIT's answer reaching this process {@link LATE_ANSWER_MS} after the
+ * server committed, so the store's reads after the commit are answered before it.
+ */
+type Control = "read-before-end" | "late-answer";
+/** How late the held COMMIT's answer reaches this process in the `late-answer` control. */
+const LATE_ANSWER_MS = 1_000;
+
+/** What a promise settled as: its value, or the error it rejected with. */
+type Outcome<T> = { ok: true; value: T } | { ok: false; error: unknown };
+
+function outcome<T>(promise: Promise<T>): Promise<Outcome<T>> {
+	return promise.then(
+		value => ({ ok: true, value }),
+		(error: unknown) => ({ ok: false, error }),
+	);
+}
+
+function described(result: Outcome<unknown>): string {
+	if (result.ok) return "resolved";
+	return result.error instanceof Error ? result.error.name : String(result.error);
+}
+
+/** Whether `content` holds every id of `ids` (`all`), none of them (`none`), or some. */
+function idsIn(content: string, ids: readonly string[]): "all" | "none" | "some" {
+	const found = ids.filter(id => content.includes(`"id":${JSON.stringify(id)}`)).length;
+	return found === ids.length ? "all" : found === 0 ? "none" : "some";
+}
+
+async function storedIds(db: LeaseDb, file: string, ids: readonly string[]): Promise<"all" | "none" | "some"> {
+	return idsIn((await db.row(file))?.content ?? "", ids);
+}
+
+function memoryIds(manager: SessionManager, ids: readonly string[]): "all" | "none" | "some" {
+	const held = new Set(manager.getEntries().map(entry => entry.id));
+	const found = ids.filter(id => held.has(id)).length;
+	return found === ids.length ? "all" : found === 0 ? "none" : "some";
+}
+
+/**
+ * A read of the session's row (`SELECT byte_len …`) the store's client sent after the store heard that its COMMIT
+ * answer was lost.
+ */
+interface RowRead {
+	/** Sent once the test began to end the hold. */
+	sentAfterEnd: boolean;
+	/** Its answer shows the held write: the row the held insert made, or the size the held rewrite gave the row. */
+	showsWrite: boolean;
+	/** Answered before this process saw the answer of the held COMMIT. */
+	beforeAnswer: boolean;
+}
+
+/**
+ * Once armed, the COMMIT of the next write transaction that runs the statement its {@link HoldTarget} names is held
+ * on the server, and the store hears that its answer was lost; `release()` ends the hold and the transaction
+ * commits. A plain read of the session's rows by the store's client after the lost answer is recorded when it shows
+ * the state from before that COMMIT: each one sent before the hold began to end, and each read of the session's row
+ * whose answer lacks the held write. What the server showed decides, not when this process saw the COMMIT's answer:
+ * a read can show the committed write before that answer reaches this process. A locking read is not recorded: it
+ * waits for the held transaction's locks, or skips them.
+ */
+abstract class CommitHold {
+	readonly readsWhileHeld: string[] = [];
+	readonly rowReads: RowRead[] = [];
+	/** How long the store's client waits, after the held COMMIT ended, before it gives that COMMIT's answer. */
+	answerDelayMs = 0;
+	/** The session's file, once armed: the reads of its rows are the ones recorded. */
+	protected file = "";
+	#armed = false;
+	#ending = false;
+	/** The session row's size before the held rewrite, as the rewrite's transaction read it under its lock. */
+	#sizeBefore: number | undefined;
+	#lost = Promise.withResolvers<void>();
+	#heldSince: number | undefined;
+	#commit: Promise<unknown> | undefined;
+	#committed = false;
+
+	constructor(
+		protected readonly db: LeaseDb,
+		readonly target: HoldTarget,
+	) {}
+
+	/** The store's client, its statements recorded and the held transaction's COMMIT intercepted. */
+	abstract wrap(client: SqlSessionStorageClient): SqlSessionStorageClient;
+	/** Make the server able to hold a COMMIT (PostgreSQL's trigger); before the batch, after the store made its tables. */
+	async install(): Promise<void> {}
+	/** Let the held transaction go on to commit. */
+	protected abstract endHold(): Promise<void>;
+	/** Take the hold away from the server (the trigger); after the case. */
+	async dispose(): Promise<void> {}
+
+	/** Hold the COMMIT of the next full write of `file`. */
+	async arm(file: string): Promise<void> {
+		this.file = file;
+		this.#armed = true;
+	}
+
+	get lost(): Promise<void> {
+		return this.#lost.promise;
+	}
+
+	/** Milliseconds since the store heard its COMMIT answer was lost. */
+	sinceLost(): number {
+		return this.#heldSince === undefined ? 0 : performance.now() - this.#heldSince;
+	}
+
+	/**
+	 * Whether the store heard its COMMIT answer was lost and this process has not seen that COMMIT end: the server may
+	 * have committed already.
+	 */
+	held(): boolean {
+		return this.#heldSince !== undefined && !this.#committed;
+	}
+
+	/** End the hold; resolves once the held transaction committed, and fails when it did not. */
+	async release(): Promise<void> {
+		this.#ending = true;
+		await this.endHold();
+		await this.#commit;
+	}
+
+	/** A control's read of the session's row, sent as the store's client sends one and recorded the same way. */
+	async readRow(): Promise<void> {
+		const executor = { unsafe: (query: string, values?: unknown[]) => this.db.sql(query, values) };
+		await this.recorded(executor, `SELECT byte_len FROM ${this.db.table} WHERE path = @1`, [this.file]);
+	}
+
+	/** Whether the transaction that ran `query` is the one to hold: it ran the statement of {@link target}. */
+	protected takesRowLock(query: string): boolean {
+		if (!this.#armed) return false;
+		const table = new RegExp(`\\b${this.db.table}\\b`);
+		if (this.target === "create") {
+			return (
+				/^INSERT (?:IGNORE )?INTO \S+ \(/.test(query) &&
+				table.test(query.slice(0, query.indexOf(" ("))) &&
+				(query.startsWith("INSERT IGNORE ") || query.endsWith(" ON CONFLICT (path) DO NOTHING RETURNING path"))
+			);
+		}
+		return query.startsWith("SELECT byte_len FROM ") && table.test(query) && query.endsWith(" FOR UPDATE");
+	}
+
+	/** The store heard its COMMIT answer was lost while the server holds the transaction, whose COMMIT is `commit`. */
+	protected lose(commit: Promise<unknown>): void {
+		this.#armed = false;
+		this.#heldSince = performance.now();
+		this.#commit = commit.finally(() => {
+			this.#committed = true;
+		});
+		this.#commit.catch(() => undefined);
+		this.#lost.resolve();
+	}
+
+	/**
+	 * `commit`, answered {@link answerDelayMs} after the held COMMIT ended: a COMMIT answer that reaches this process
+	 * late, as under load. A real delay: the server commits on its own clock, and the store's reads go to it meanwhile.
+	 */
+	protected answered<T>(commit: Promise<T>): Promise<T> {
+		const delay = this.answerDelayMs;
+		if (delay === 0) return commit;
+		return commit.then(async value => {
+			await Bun.sleep(delay);
+			return value;
+		});
+	}
+
+	/**
+	 * Run `query` through `executor`, recording it when it is a plain read of the session's rows that shows the state
+	 * from before the held COMMIT.
+	 */
+	protected async recorded(
+		executor: SqlSessionStorageTransaction,
+		query: string,
+		values: unknown[] | undefined,
+	): Promise<SqlSessionStorageResult> {
+		const sentAfterLoss = this.#heldSince !== undefined;
+		const sentAfterEnd = this.#ending;
+		const rowLock = this.target === "rewrite" && this.takesRowLock(query);
+		const result = await executor.unsafe(query, values);
+		if (rowLock) this.#sizeBefore = Number((result[0] as { byte_len?: unknown } | undefined)?.byte_len);
+		if (!sentAfterLoss || !this.#readsSession(query, values)) return result;
+		if (!/^SELECT byte_len\b/.test(query)) {
+			if (!sentAfterEnd) this.readsWhileHeld.push(query.slice(0, 160));
+			return result;
+		}
+		const row = result[0] as { byte_len?: unknown } | undefined;
+		if (this.target === "rewrite" && !Number.isFinite(this.#sizeBefore)) {
+			this.readsWhileHeld.push(`UNKNOWN: the held rewrite's size before it was not read: ${query.slice(0, 120)}`);
+			return result;
+		}
+		const showsWrite = row !== undefined && (this.target === "create" || Number(row.byte_len) !== this.#sizeBefore);
+		this.rowReads.push({ sentAfterEnd, showsWrite, beforeAnswer: this.held() });
+		if (!sentAfterEnd || !showsWrite) this.readsWhileHeld.push(query.slice(0, 160));
+		return result;
+	}
+
+	#readsSession(query: string, values: unknown[] | undefined): boolean {
+		const table = new RegExp(`\\b${this.db.table}(?:_parts)?\\b`);
+		const writes = new RegExp(`\\b(?:INSERT INTO|UPDATE|DELETE FROM)\\s+\\S*\\b${this.db.table}(?:_parts)?\\b`, "i");
+		const locks = /\b(?:FOR SHARE|FOR UPDATE|LOCK IN SHARE MODE)\b/i.test(query);
+		const names = (values ?? []).includes(this.file) || query.includes(this.file);
+		return /\bSELECT\b/i.test(query) && table.test(query) && !writes.test(query) && !locks && names;
+	}
+}
+
+/**
+ * PostgreSQL: a deferred constraint trigger holds the COMMIT on the server until the test's advisory lock goes, in
+ * the transaction that set {@link HOLD_SETTING} on: the held one alone.
+ */
+class PostgresHold extends CommitHold {
+	readonly #key = Math.floor(Math.random() * 0x7fff_ffff);
+	readonly #fn: string;
+
+	constructor(db: LeaseDb, target: HoldTarget) {
+		super(db, target);
+		this.#fn = `${db.table}_hold`;
+	}
+
+	override async install(): Promise<void> {
+		// Only a transaction that set the hold's setting waits, so no other write of the table (the session's first
+		// write in the batch's opening, a repair) is held by a COMMIT nothing reports lost. The trigger sets its own
+		// lock bound off: a `short` case's 2 s default would otherwise end the held COMMIT.
+		await this.db.sql(
+			`CREATE FUNCTION ${this.#fn}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN ` +
+				`IF pg_catalog.current_setting('${HOLD_SETTING}', true) = 'on' THEN ` +
+				"PERFORM pg_catalog.set_config('lock_timeout', '0', true); " +
+				`PERFORM pg_catalog.pg_advisory_xact_lock_shared(${HOLD_CLASS}, ${this.#key}); END IF; RETURN NULL; END $$`,
+		);
+		await this.db.sql(
+			`CREATE CONSTRAINT TRIGGER ${this.#fn} AFTER INSERT OR UPDATE ON ${this.db.table} ` +
+				`DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION ${this.#fn}()`,
+		);
+	}
+
+	/** From now on the COMMIT of a transaction that set {@link HOLD_SETTING} on waits for the advisory lock this takes. */
+	override async arm(file: string): Promise<void> {
+		await this.db.sql(`SELECT pg_catalog.pg_advisory_lock(${HOLD_CLASS}, ${this.#key})`);
+		await super.arm(file);
+	}
+
+	override async dispose(): Promise<void> {
+		await this.db.sql("SELECT pg_catalog.pg_advisory_unlock_all()").catch(() => undefined);
+		await this.db.sql(`DROP FUNCTION IF EXISTS ${this.#fn}() CASCADE`);
+	}
+
+	protected override async endHold(): Promise<void> {
+		await this.db.sql(`SELECT pg_catalog.pg_advisory_unlock(${HOLD_CLASS}, ${this.#key})`);
+	}
+
+	/** Whether the server waits for the hold's lock: a COMMIT ran the trigger. */
+	async #serverHolds(): Promise<boolean> {
+		const [row] = await this.db.sql(
+			"SELECT count(*)::int AS waiting FROM pg_catalog.pg_locks WHERE locktype = 'advisory' AND NOT granted " +
+				`AND classid = ${HOLD_CLASS} AND objid = ${this.#key} AND objsubid = 2`,
+		);
+		return Number(row?.waiting) > 0;
+	}
+
+	override wrap(client: SqlSessionStorageClient): SqlSessionStorageClient {
+		const reserve = client.reserve?.bind(client);
+		if (!reserve) throw new Error("the PostgreSQL client has no reserve()");
+		return {
+			options: client.options,
+			unsafe: (query, values) => this.recorded(client, query, values),
+			transaction: callback =>
+				client.transaction(transaction =>
+					callback({ unsafe: (query, values) => this.recorded(transaction, query, values) }),
+				),
+			end: () => client.end?.() ?? Promise.resolve(),
+			reserve: async () => {
+				const connection = await reserve();
+				let target = false;
+				// The held COMMIT's connection closes once that COMMIT has ended: the store's close() of it does not
+				// wait, as a close of a connection that is gone does not.
+				let closeAfter: Promise<unknown> | undefined;
+				return {
+					unsafe: async (query, values) => {
+						if (/^\s*BEGIN\b/i.test(query)) target = false;
+						if (this.takesRowLock(query)) target = true;
+						if (target && query === "COMMIT") {
+							target = false;
+							// Arms the trigger for this transaction's COMMIT alone (see install()).
+							await connection.unsafe(`SELECT pg_catalog.set_config('${HOLD_SETTING}', 'on', true)`);
+							const commit = Promise.resolve(connection.unsafe(query, values));
+							closeAfter = commit.catch(() => undefined);
+							await until(() => this.#serverHolds(), 20_000, { what: "the server to hold the COMMIT" });
+							this.lose(this.answered(commit));
+							throw Object.assign(new Error("Connection closed: the COMMIT answer was lost"), {
+								code: "ERR_POSTGRES_CONNECTION_CLOSED",
+							});
+						}
+						return this.recorded(connection, query, values);
+					},
+					release: () => connection.release(),
+					close: async () => {
+						if (!closeAfter) return connection.close();
+						void closeAfter.then(() => connection.close());
+					},
+				};
+			},
+		};
+	}
+}
+
+/**
+ * MySQL and MariaDB: the server keeps the held transaction open, with its locks, after the store hears that its
+ * COMMIT answer was lost; it commits when the hold ends. The store runs every write through `transaction()`.
+ */
+class MysqlHold extends CommitHold {
+	#gate = Promise.withResolvers<void>();
+
+	protected override async endHold(): Promise<void> {
+		this.#gate.resolve();
+	}
+
+	override wrap(client: SqlSessionStorageClient): SqlSessionStorageClient {
+		const reserve = client.reserve?.bind(client);
+		return {
+			options: client.options,
+			unsafe: (query, values) => this.recorded(client, query, values),
+			transaction: async callback => {
+				let target = false;
+				const reached = Promise.withResolvers<"held">();
+				const run = client.transaction(async transaction => {
+					await callback({
+						unsafe: (query, values) => {
+							if (this.takesRowLock(query)) target = true;
+							return this.recorded(transaction, query, values);
+						},
+					});
+					if (!target) return;
+					reached.resolve("held");
+					// The transaction stays open on the server, its locks held, until the hold ends; then it commits.
+					await this.#gate.promise;
+				});
+				const first = await Promise.race([run.then(() => "done" as const), reached.promise]);
+				if (first === "done") return;
+				this.lose(this.answered(run));
+				throw Object.assign(new Error("Connection closed: the COMMIT answer was lost"), {
+					code: "ERR_MYSQL_CONNECTION_CLOSED",
+				});
+			},
+			end: () => client.end?.() ?? Promise.resolve(),
+			reserve: reserve
+				? async () => {
+						const connection = await reserve();
+						return {
+							unsafe: (query, values) => this.recorded(connection, query, values),
+							release: () => connection.release(),
+							close: () => connection.close(),
+						};
+					}
+				: undefined,
+		};
+	}
+}
+
+/**
+ * Give the store's connections opened from now on a lock wait default of {@link SHORT_LOCK_WAIT_SECONDS}, as a
+ * deployment may; returns what puts the server's default back.
+ */
+async function shortenLockWaits(db: LeaseDb): Promise<() => Promise<void>> {
+	if (db.adapter === "postgres") {
+		const [row] = await db.sql("SELECT current_database() AS name");
+		const name = String(row?.name);
+		await db.sql(`ALTER DATABASE "${name}" SET lock_timeout = '${SHORT_LOCK_WAIT_SECONDS}s'`);
+		return async () => {
+			await db.sql(`ALTER DATABASE "${name}" RESET lock_timeout`);
+		};
+	}
+	const [row] = await db.sql("SELECT @@GLOBAL.innodb_lock_wait_timeout AS seconds");
+	const seconds = Number(row?.seconds);
+	await db.sql(`SET GLOBAL innodb_lock_wait_timeout = ${SHORT_LOCK_WAIT_SECONDS}`);
+	return async () => {
+		await db.sql(`SET GLOBAL innodb_lock_wait_timeout = ${seconds}`);
+	};
+}
+
+interface DeadCommitRun {
+	/** The batch's settlement: `resolved`, or the name of the error it rejected with. */
+	batch: string;
+	/** Whether the batch settled before the hold ended. */
+	settledWhileHeld: boolean;
+	/** Plain reads of the session's rows by the store's client that showed the state from before the held COMMIT. */
+	readsWhileHeld: string[];
+	/** The batch's ids in the store while the COMMIT was held, and once it ended. */
+	storedWhileHeld: string;
+	storedAfter: string;
+	/** The batch's ids in memory once the batch settled. */
+	inMemory: string;
+	/** The flush of the next entry, after the hold ended, and the batch's ids in memory and in the store then. */
+	nextWrite: string;
+	inMemoryAfterNextWrite: string;
+	storedAfterNextWrite: string;
+	/** The names of the errors the manager reported to its persistence observers. */
+	reported: string[];
+	/**
+	 * With `foreignAppend`, the record another writer appended after the batch landed, parented on the batch's last
+	 * record: whether the manager holds it after the next write, which entry is its parent then, and whether the store
+	 * holds it.
+	 */
+	foreign?: { inMemory: boolean; parent: string; stored: boolean };
+	/**
+	 * With the `create` target, the entry from before the batch, which the held insert writes: in the store while the
+	 * COMMIT was held, and once it ended.
+	 */
+	created?: { whileHeld: string; after: string };
+	/** With a {@link Control}, each read of the session's row the store's client sent after the lost answer. */
+	rowReads?: RowRead[];
+}
+
+/** The id of the record {@link appendForeignChild} appends. */
+const FOREIGN_ID = "f0e1d2c3";
+
+/**
+ * As an older build, which claims nothing, does: append a user turn with id {@link FOREIGN_ID}, parented on `parentId`,
+ * to the session at `file`.
+ */
+async function appendForeignChild(db: LeaseDb, file: string, parentId: string): Promise<void> {
+	const older = await db.open({ claims: false });
+	const writer = older.openWriter(file);
+	const message = userTurn("another writer's turn");
+	await writer.append(
+		`${JSON.stringify({ type: "message", id: FOREIGN_ID, parentId, timestamp: "2026-11-17T00:00:09.000Z", message })}\n`,
+	);
+	await writer.close();
+	await older.drain();
+}
+
+async function deadCommit(
+	adapter: "postgres" | "mysql",
+	url: string,
+	lockWait: LockWait,
+	heldMs: number,
+	{
+		foreignAppend = false,
+		target = "rewrite",
+		control,
+	}: { foreignAppend?: boolean; target?: HoldTarget; control?: Control } = {},
+): Promise<DeadCommitRun> {
+	const temp = TempDir.createSync("@omp-batch-dead-commit-");
+	await using cleanup = new AsyncDisposableStack();
+	cleanup.defer(() => temp.removeSync());
+	useAgentDir(cleanup, temp.join("agent"));
+	const db = await openLeaseDb(adapter, url);
+	cleanup.defer(() => db[Symbol.asyncDispose]());
+	if (lockWait === "short") cleanup.defer(await shortenLockWaits(db));
+	const hold = adapter === "postgres" ? new PostgresHold(db, target) : new MysqlHold(db, target);
+	if (control === "late-answer") hold.answerDelayMs = LATE_ANSWER_MS;
+	// One connection wider than deployed: the held transaction keeps its connection until it commits, where a lost
+	// connection would have left the store's pool.
+	const storage: SqlSessionStorage = await db.open({
+		lease: STILL,
+		wrap: client => hold.wrap(client),
+		poolMax: SESSION_SQL_POOL_MAX + 1,
+	});
+	cleanup.defer(() => hold.dispose());
+	await hold.install();
+	const cwd = temp.join("project");
+	fs.mkdirSync(cwd, { recursive: true });
+	const manager = SessionManager.create(cwd, SessionManager.getDefaultSessionDir(cwd, undefined, storage), storage, {
+		suppressBreadcrumb: true,
+	});
+	cleanup.defer(() => manager.close().catch(() => undefined));
+	const reported: string[] = [];
+	manager.onPersistenceError(error => reported.push(error.name));
+	manager.appendMessage(userTurn("before the batch"));
+	await manager.flush();
+	const file = manager.getSessionFile();
+	if (!file) throw new Error("the session has no file");
+	const preBatchLeaf = manager.getEntries().at(-1)?.id;
+
+	await hold.arm(file);
+	let ids: string[] = [];
+	let settled = false;
+	const batch = outcome(
+		manager.appendEntriesAtomically(() => {
+			ids = [manager.appendMessage(userTurn("batch one")), manager.appendMessage(userTurn("batch two"))];
+		}),
+	).finally(() => {
+		settled = true;
+	});
+	await Promise.race([
+		hold.lost,
+		batch.then(result => {
+			throw new Error(`the batch settled (${described(result)}) before its COMMIT was held`);
+		}),
+	]);
+	if (control === "read-before-end") await hold.readRow();
+	await until(() => settled || hold.sinceLost() >= heldMs, heldMs + 5_000, { pollMs: 10 });
+	const settledWhileHeld = settled;
+	const storedWhileHeld = await storedIds(db, file, ids);
+	const preBatch = preBatchLeaf === undefined ? [] : [preBatchLeaf];
+	const createdWhileHeld = await storedIds(db, file, preBatch);
+	await hold.release();
+	const storedAfter = await storedIds(db, file, ids);
+	const createdAfter = await storedIds(db, file, preBatch);
+	const result = await batch;
+	// The hold has done its work. A store refuses to start on a table that carries a trigger, so PostgreSQL's trigger
+	// goes before another store (the older writer's) opens the table.
+	await hold.dispose();
+	const inMemory = memoryIds(manager, ids);
+	if (foreignAppend) await appendForeignChild(db, file, ids[1] ?? "");
+	manager.appendMessage(userTurn("after the batch"));
+	const nextWrite = described(await outcome(manager.flush()));
+	const run: DeadCommitRun = {
+		batch: described(result),
+		settledWhileHeld,
+		readsWhileHeld: hold.readsWhileHeld,
+		storedWhileHeld,
+		storedAfter,
+		inMemory,
+		nextWrite,
+		inMemoryAfterNextWrite: memoryIds(manager, ids),
+		storedAfterNextWrite: await storedIds(db, file, ids),
+		reported,
+	};
+	if (control) run.rowReads = hold.rowReads;
+	if (target === "create") run.created = { whileHeld: createdWhileHeld, after: createdAfter };
+	if (foreignAppend) {
+		const kept = manager.getEntries().find(entry => entry.id === FOREIGN_ID);
+		const parent = kept?.parentId;
+		run.foreign = {
+			inMemory: kept !== undefined,
+			parent:
+				parent === preBatchLeaf
+					? "the entry before the batch"
+					: ids.includes(parent ?? "")
+						? "a batch record"
+						: String(parent),
+			stored: (await storedIds(db, file, [FOREIGN_ID])) === "all",
+		};
+	}
+	return run;
+}
+
+for (const { adapter, url } of LEASE_BACKENDS) {
+	if (adapter === "sqlite") continue;
+	describe.skipIf(!url)(`an atomic batch whose COMMIT answer is lost while the server runs it (${adapter})`, () => {
+		for (const lockWait of ["short", "default"] as const) {
+			it(
+				`settles as the server settled it, with no read before the COMMIT ended (${lockWait} lock waits)`,
+				async () => {
+					// If this regresses, the store reads the session back while the lost transaction still holds its
+					// COMMIT, finds none of the batch, and fails the batch; the batch then lands, and the next recovery
+					// takes its records in: the API reported a failure for a batch that is stored.
+					const run = await deadCommit(adapter, url ?? "", lockWait, HELD_MS);
+					expect(run).toEqual({
+						batch: "resolved",
+						settledWhileHeld: false,
+						readsWhileHeld: [],
+						storedWhileHeld: "none",
+						storedAfter: "all",
+						inMemory: "all",
+						nextWrite: "resolved",
+						inMemoryAfterNextWrite: "all",
+						storedAfterNextWrite: "all",
+						reported: [],
+					});
+				},
+				TIMEOUT,
+			);
+
+			it(
+				`fails as indeterminate within the store's bound, and never takes the batch in, when the COMMIT outlasts it (${lockWait} lock waits)`,
+				async () => {
+					// If this regresses, the batch waits as long as the lost COMMIT does, or reads the session back
+					// before it ended and decides from that read; or, once the batch appears, the next write's recovery
+					// takes its records in as another writer's.
+					const run = await deadCommit(adapter, url ?? "", lockWait, OUTLASTING_MS);
+					expect(run).toEqual({
+						batch: "SessionPersistenceIndeterminateError",
+						settledWhileHeld: true,
+						readsWhileHeld: [],
+						storedWhileHeld: "none",
+						storedAfter: "all",
+						inMemory: "none",
+						nextWrite: "resolved",
+						inMemoryAfterNextWrite: "none",
+						storedAfterNextWrite: "none",
+						reported: ["SessionWriteOutcomeUnknownError"],
+					});
+				},
+				TIMEOUT,
+			);
+
+			it(
+				`settles a lost COMMIT of the session's first write as the server settled it, with no read before it ended (${lockWait} lock waits)`,
+				async () => {
+					// If this regresses, the store's wait for the lost transaction does not see the row that transaction
+					// inserted, so it reads the session back while the insert's COMMIT is still held, finds no row, and
+					// fails the write that then lands; the batch fails with it.
+					const run = await deadCommit(adapter, url ?? "", lockWait, HELD_MS, { target: "create" });
+					expect({
+						batch: run.batch,
+						settledWhileHeld: run.settledWhileHeld,
+						readsWhileHeld: run.readsWhileHeld,
+						created: run.created,
+						inMemory: run.inMemory,
+						nextWrite: run.nextWrite,
+						inMemoryAfterNextWrite: run.inMemoryAfterNextWrite,
+						storedAfterNextWrite: run.storedAfterNextWrite,
+						reported: run.reported,
+					}).toEqual({
+						batch: "resolved",
+						settledWhileHeld: false,
+						readsWhileHeld: [],
+						created: { whileHeld: "none", after: "all" },
+						inMemory: "all",
+						nextWrite: "resolved",
+						inMemoryAfterNextWrite: "all",
+						storedAfterNextWrite: "all",
+						reported: [],
+					});
+				},
+				TIMEOUT,
+			);
+		}
+
+		it(
+			"never takes a rolled-back batch's landed records in, and re-parents another writer's record on them past them",
+			async () => {
+				// If this regresses, the recovery of the next write takes the batch's records in as another writer's
+				// (memory and store hold them again after the API reported the batch failed), or keeps the other
+				// writer's record parented on a record that is gone.
+				const run = await deadCommit(adapter, url ?? "", "default", OUTLASTING_MS, { foreignAppend: true });
+				expect({
+					batch: run.batch,
+					nextWrite: run.nextWrite,
+					inMemoryAfterNextWrite: run.inMemoryAfterNextWrite,
+					storedAfterNextWrite: run.storedAfterNextWrite,
+					foreign: run.foreign,
+				}).toEqual({
+					batch: "SessionPersistenceIndeterminateError",
+					nextWrite: "resolved",
+					inMemoryAfterNextWrite: "none",
+					storedAfterNextWrite: "none",
+					foreign: { inMemory: true, parent: "the entry before the batch", stored: true },
+				});
+			},
+			TIMEOUT,
+		);
+
+		// Controls of the check of the reads: it judges a read by what the server showed it, so it sees a read sent
+		// while the server holds the COMMIT, and it does not count a read after the commit whose answer came first.
+		it(
+			"control: a read of the session's row sent before the hold ended shows no row, and counts as a read while held",
+			async () => {
+				// If this regresses, the check cannot see a read of the session sent while the server holds the
+				// COMMIT: it would pass a store that reads the session back before the write it lost committed.
+				const run = await deadCommit(adapter, url ?? "", "short", HELD_MS, {
+					target: "create",
+					control: "read-before-end",
+				});
+				expect({
+					batch: run.batch,
+					readsWhileHeld: run.readsWhileHeld,
+					sentBeforeEnd: run.rowReads?.filter(read => !read.sentAfterEnd),
+				}).toEqual({
+					batch: "resolved",
+					readsWhileHeld: [expect.stringMatching(/^SELECT byte_len FROM \S+ WHERE path = @1$/)],
+					sentBeforeEnd: [{ sentAfterEnd: false, showsWrite: false, beforeAnswer: true }],
+				});
+			},
+			TIMEOUT,
+		);
+
+		it(
+			"control: a read that shows the committed write before this process gets the COMMIT's answer is no read while held",
+			async () => {
+				// If this regresses, the check counts the store's read after the server committed as a read while held
+				// whenever the COMMIT's answer reaches this process late, as under load: a false failure.
+				const run = await deadCommit(adapter, url ?? "", "short", HELD_MS, {
+					target: "create",
+					control: "late-answer",
+				});
+				const beforeAnswer = run.rowReads?.filter(read => read.beforeAnswer) ?? [];
+				if (beforeAnswer.length === 0) {
+					throw new Error(
+						"UNKNOWN: the store answered no read of the session's row before the late COMMIT answer",
+					);
+				}
+				expect({ batch: run.batch, readsWhileHeld: run.readsWhileHeld, beforeAnswer }).toEqual({
+					batch: "resolved",
+					readsWhileHeld: [],
+					beforeAnswer: beforeAnswer.map(() => ({ sentAfterEnd: true, showsWrite: true, beforeAnswer: true })),
+				});
+			},
+			TIMEOUT,
+		);
+	});
+}
+
+describe("an atomic batch whose COMMIT answer is lost (sqlite)", () => {
+	for (const landed of [true, false]) {
+		it(
+			`the store's ROLLBACK is the next statement on the transaction's connection, so no COMMIT lands after a read-back (COMMIT ${landed ? "ran" : "never ran"})`,
+			async () => {
+				// If this regresses, a SQLite batch can be read back before its COMMIT ends, as on a server.
+				const temp = TempDir.createSync("@omp-batch-dead-commit-sqlite-");
+				await using cleanup = new AsyncDisposableStack();
+				cleanup.defer(() => temp.removeSync());
+				useAgentDir(cleanup, temp.join("agent"));
+				const db = await openLeaseDb("sqlite", "sqlite");
+				cleanup.defer(() => db[Symbol.asyncDispose]());
+				let file: string | undefined;
+				let open = false;
+				let target = false;
+				let lost = false;
+				let next: string | undefined;
+				let connection: SqlSessionStorageClient | undefined;
+				const storage = await db.open({
+					lease: STILL,
+					wrap: client => {
+						connection = client;
+						return {
+							options: client.options,
+							transaction: callback => client.transaction(callback),
+							end: () => client.end?.() ?? Promise.resolve(),
+							unsafe: async (query, values) => {
+								if (lost && next === undefined) next = query;
+								if (query === "BEGIN IMMEDIATE") {
+									open = true;
+									target = false;
+								} else if (
+									open &&
+									file &&
+									query.startsWith("SELECT byte_len FROM ") &&
+									query.includes(db.table)
+								) {
+									target = (values ?? []).includes(file);
+								} else if (open && (query === "COMMIT" || query === "ROLLBACK")) {
+									open = false;
+									if (query === "COMMIT" && target) {
+										file = undefined;
+										if (landed) await client.unsafe(query, values);
+										lost = true;
+										throw new Error("the COMMIT answer was lost");
+									}
+								}
+								return client.unsafe(query, values);
+							},
+						};
+					},
+				});
+				const raw = connection;
+				if (!raw) throw new Error("the store opened no client");
+				const cwd = temp.join("project");
+				fs.mkdirSync(cwd, { recursive: true });
+				const manager = SessionManager.create(
+					cwd,
+					SessionManager.getDefaultSessionDir(cwd, undefined, storage),
+					storage,
+					{ suppressBreadcrumb: true },
+				);
+				cleanup.defer(() => manager.close().catch(() => undefined));
+				manager.appendMessage(userTurn("before the batch"));
+				await manager.flush();
+				const sessionFile = manager.getSessionFile();
+				if (!sessionFile) throw new Error("the session has no file");
+				file = sessionFile;
+				let ids: string[] = [];
+				const result = await outcome(
+					manager.appendEntriesAtomically(() => {
+						ids = [manager.appendMessage(userTurn("batch one")), manager.appendMessage(userTurn("batch two"))];
+					}),
+				);
+				// A COMMIT that never ran, sent once the batch settled: the transaction is no longer there to commit.
+				const late = landed ? undefined : await outcome(Promise.resolve(raw.unsafe("COMMIT")));
+				const lateCommit = late === undefined ? "not sent" : late.ok ? "committed" : "refused";
+				expect({
+					lost,
+					next,
+					lateCommit,
+					batch: described(result),
+					stored: await storedIds(db, sessionFile, ids),
+					inMemory: memoryIds(manager, ids),
+				}).toEqual({
+					lost: true,
+					next: "ROLLBACK",
+					lateCommit: landed ? "not sent" : "refused",
+					batch: landed ? "resolved" : "Error",
+					stored: landed ? "all" : "none",
+					inMemory: landed ? "all" : "none",
+				});
+			},
+			TIMEOUT,
+		);
+	}
+});

@@ -249,6 +249,29 @@ export class SessionLeaseLostError extends Error {
 }
 
 /**
+ * A write to `path` that may have committed, and that a read cannot settle: the store lost the write's
+ * connection after its transaction began (its `COMMIT` may have been sent), and its bounded wait for the
+ * database to end that transaction did not see it end (the transaction still held its lock at the bound, or the
+ * wait itself failed). While that transaction is open, a read of `path` sees the state from before it, and the
+ * write can still commit after that read. So nothing reads `path` back to decide the write's outcome:
+ * `SessionManager` reports its persistence as indeterminate, and never takes the write's entries in as another
+ * writer's when they appear. `cause` is the write's own failure, so the write is still the refusal it was (an
+ * outage, say; see {@link isSessionStoreOutage}).
+ */
+export class SessionWriteOutcomeUnknownError extends Error {
+	readonly path: string;
+
+	constructor(path: string, cause: unknown) {
+		super(
+			`The outcome of a write to ${path} is unknown: its connection to the session store ended, and the store did not see its transaction end within the wait for it.`,
+			{ cause },
+		);
+		this.name = "SessionWriteOutcomeUnknownError";
+		this.path = path;
+	}
+}
+
+/**
  * The two kinds of refused write. An outage (a full disk, a store that is down, busy or read-only for
  * now) ends when the store comes back, so a session waits for a write to land on the same store. A
  * permission refusal (a directory or database the process may not write, a read-only mount) ends only

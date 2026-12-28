@@ -42,6 +42,7 @@ import {
 	SessionReadConflictError,
 	type SessionStorage,
 	SessionWriteConflictError,
+	SessionWriteOutcomeUnknownError,
 	sessionHeaderIdInPrefix,
 	sessionIdRowKey,
 	sessionLeaseId,
@@ -396,6 +397,18 @@ interface DialectQueries {
 	pgAppend: ((rung: number, idRows: boolean, spendRow: boolean) => Statement) | undefined;
 	/** The session's `byte_len`, row-locked for the rest of the transaction where the dialect can. */
 	lockSize: Statement;
+	/**
+	 * A statement on the session row that returns only once a transaction that wrote the row ended (see
+	 * `#settleLostWrite`), in each form the dialect has. PostgreSQL's is an insert of the row that does nothing when
+	 * the row is there, which `#settleLostWrite` runs in a savepoint it rolls back: its unique check waits, as the
+	 * transaction's `lock_timeout` says, for a transaction that inserted the row or changed it and has not ended. A
+	 * share-locking read could not wait for the first: no read sees a row another transaction has not committed.
+	 * MySQL and MariaDB lock a row another transaction inserted as they lock one it changed, so there it is a
+	 * share-locking read: MySQL 8's (`FOR SHARE NOWAIT`) and MariaDB's (`LOCK IN SHARE MODE NOWAIT`) refuse at once,
+	 * for the store to retry within its bound; `waiting`, for a MySQL-family server with neither, waits as the
+	 * server's `innodb_lock_wait_timeout` says. SQLite has none.
+	 */
+	settleRow: Partial<Record<"postgres" | MysqlLockForm | "waiting", Statement>>;
 	/** Insert or replace the session row of a full write. */
 	upsertRow: Statement;
 	/** Insert the session row of a full write only when `path` has none. */
@@ -1542,6 +1555,16 @@ function isLockTimeoutError(error: unknown): boolean {
 }
 
 /**
+ * Bun's client lost the connection a statement ran on (`ERR_POSTGRES_CONNECTION_CLOSED`,
+ * `ERR_MYSQL_CONNECTION_CLOSED`): a write that failed so may have sent its `COMMIT`, which the server can still be
+ * running (see `#settleLostWrite`).
+ */
+function isConnectionLoss(error: unknown): boolean {
+	const code = pgErrorCode(error);
+	return code === "ERR_POSTGRES_CONNECTION_CLOSED" || code === "ERR_MYSQL_CONNECTION_CLOSED";
+}
+
+/**
  * Run `attempt`, one whole transaction that takes a lease lock with a MySQL
  * or MariaDB `NOWAIT` read, again from its start while a lock wait is
  * refused, until `boundMs` passed; the last refusal is thrown then. A
@@ -1976,6 +1999,7 @@ type PgOperation =
 	| "writeFullStream"
 	| "append"
 	| "appendBatch"
+	| "settle"
 	| "updateSessionTitle"
 	| "remove"
 	| "move"
@@ -3098,6 +3122,21 @@ function buildQueries(
 		growRow: sql(mysql ? growRow : `${growRow} RETURNING byte_len`),
 		pgAppend: adapter === "postgres" ? pgAppend : undefined,
 		lockSize: sql(`SELECT byte_len FROM ${table} WHERE path = @path${adapter === "sqlite" ? "" : " FOR UPDATE"}`),
+		settleRow:
+			adapter === "sqlite"
+				? {}
+				: mysql
+					? {
+							mysql: sql(`SELECT 1 AS settled FROM ${table} WHERE path = @path FOR SHARE NOWAIT`),
+							mariadb: sql(`SELECT 1 AS settled FROM ${table} WHERE path = @path LOCK IN SHARE MODE NOWAIT`),
+							waiting: sql(`SELECT 1 AS settled FROM ${table} WHERE path = @path LOCK IN SHARE MODE`),
+						}
+					: {
+							postgres: sql(
+								`INSERT INTO ${table} (path, content, mtime_ms, byte_len) VALUES (@path, '', 0, 0) ` +
+									"ON CONFLICT (path) DO NOTHING",
+							),
+						},
 		upsertRow: sql(
 			`INSERT INTO ${table} (${rowColumns}) VALUES (${rowValues}) ` +
 				(mysql
@@ -4717,7 +4756,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	#leaseSweeping = false;
 	/** How this MySQL-family server bounds a lease row's lock wait (see {@link MysqlLockForm}); set at start-up. */
 	#mysqlLocks: MysqlLockForm | undefined;
-	/** The version a MySQL-family server reported at start-up, as a refusal names it. */
+	/**
+	 * The version a MySQL-family server reported, as a refusal names it: read at start-up by a store that claims
+	 * sessions, else by the first wait for a lost write (see `#settleLostWrite`).
+	 */
 	#mysqlVersion = "";
 	/**
 	 * PostgreSQL: whether the id table has an index on `path COLLATE "C"`
@@ -8312,18 +8354,24 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const fences = this.#fencesOf([path]);
 		await this.#awaitClaims(fences);
 		const sid = this.#ids ? storedSessionId(content) : undefined;
-		await this.#withBlobRefs(named, allowGone =>
-			this.#fencedTransaction("writeFull", fences, async transaction => {
-				this.#wrote(path);
-				await this.#replaceRow(transaction, path, mtimeMs, title, bytes.byteLength, expectedSize);
-				// A created session also drops parts orphaned under its path.
-				await this.#replaceParts(transaction, path, bytes);
-				await this.#setIdRow(transaction, path, sid);
-				await this.#setSpendRow(transaction, path, mtimeMs, spend);
-				// The content is replaced whole, and so are its references: dropped only after the blob rows' locks.
-				await this.#addRefs(transaction, path, named, allowGone, true);
-			}),
-		);
+		try {
+			await this.#withBlobRefs(named, allowGone =>
+				this.#fencedTransaction("writeFull", fences, async transaction => {
+					this.#wrote(path);
+					await this.#replaceRow(transaction, path, mtimeMs, title, bytes.byteLength, expectedSize);
+					// A created session also drops parts orphaned under its path.
+					await this.#replaceParts(transaction, path, bytes);
+					await this.#setIdRow(transaction, path, sid);
+					await this.#setSpendRow(transaction, path, mtimeMs, spend);
+					// The content is replaced whole, and so are its references: dropped only after the blob rows' locks.
+					await this.#addRefs(transaction, path, named, allowGone, true);
+				}),
+			);
+		} catch (err) {
+			// Before the caller reads the path back: the lost transaction's COMMIT may still be running.
+			if (isConnectionLoss(err)) await this.#settleLostWrite(path, err);
+			throw err;
+		}
 	}
 
 	/**
@@ -8416,6 +8464,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				}),
 			);
 		} catch (err) {
+			// Before the caller reads the path back, and before this write's staging set goes: the swap's COMMIT may
+			// still be running. A write whose outcome stays unknown leaves the set to the path's next full write.
+			if (isConnectionLoss(err)) await this.#settleLostWrite(path, err);
 			try {
 				await fenced(transaction => this.#deleteParts(transaction, staging));
 			} catch {
@@ -8466,6 +8517,66 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const rows = (await run(transaction, this.#q.lockSize, { path })) as SizeRow[];
 		const row = rows[0];
 		return row ? this.#measured(path, row.byte_len) : null;
+	}
+
+	/**
+	 * After `err`, the failure of a write of `path` whose connection ended ({@link isConnectionLoss}), maybe with
+	 * its `COMMIT` sent: wait until the database ended that write's transaction, so that no read of `path` from
+	 * then on sees the state from before a `COMMIT` the server is still running, and the caller's read-back (an
+	 * indexed store's failed publish, `SessionManager`'s) sees what the write left. Every write of a path inserts or
+	 * changes the path's session row before it commits (the upsert, `growRow`), and holds that row until its
+	 * transaction ends; so a statement that waits for such a transaction ({@link DialectQueries.settleRow}), in a
+	 * transaction of its own, returns only once the lost transaction committed or rolled back. The wait ends at
+	 * {@link LEASE_CLAIM_LOCK_BOUND_MS}, as a claim's wait for a write in flight does: on PostgreSQL by the insert's
+	 * `lock_timeout`; on MySQL 8 and MariaDB by retrying a `NOWAIT` read; on an older MySQL-family server, which
+	 * has no `NOWAIT`, by no longer waiting for the read's answer. Returns once the row was free, for the caller
+	 * to throw `err`. A row still held at the bound, or a wait that failed, leaves the write's outcome unknown:
+	 * {@link SessionWriteOutcomeUnknownError}, with `err` as its cause, is thrown. The session's first write inserts
+	 * its row, which no read sees before that write commits: PostgreSQL's wait is an insert for that reason. SQLite
+	 * needs no wait: a failed `COMMIT` is followed by the store's `ROLLBACK` on the one connection, before any read
+	 * (see `#transaction`).
+	 */
+	async #settleLostWrite(path: string, err: unknown): Promise<void> {
+		const { postgres, waiting, ...nowait } = this.#q.settleRow;
+		if (!postgres && !waiting) return;
+		const deadline = performance.now() + LEASE_CLAIM_LOCK_BOUND_MS;
+		const left = (): number => Math.max(1, Math.ceil(deadline - performance.now()));
+		let settled = false;
+		try {
+			if (postgres) {
+				await this.#postgres("settle", "write", async transaction => {
+					await transaction.unsafe(`SET LOCAL lock_timeout = ${left()}`);
+					// The insert writes nothing that stays: it is rolled back once its unique check has waited.
+					await transaction.unsafe("SAVEPOINT omp_settle");
+					await run(transaction, postgres, { path });
+					await transaction.unsafe("ROLLBACK TO SAVEPOINT omp_settle");
+				});
+				settled = true;
+			} else if (waiting) {
+				if (!this.#mysqlVersion) {
+					const [row] = (await this.#client.unsafe("SELECT VERSION() AS version")) as Array<{ version: string }>;
+					this.#mysqlVersion = String(row?.version ?? "");
+				}
+				const form = mysqlLockForm(this.#mysqlVersion);
+				const refusing = form ? nowait[form] : undefined;
+				const read = (statement: Statement): Promise<void> =>
+					this.#client.transaction(async transaction => {
+						await run(transaction, statement, { path });
+					});
+				if (refusing) {
+					await retryLockRefusals(left(), () => read(refusing));
+					settled = true;
+				} else {
+					settled = (await withinBound(read(waiting), left())) === "done";
+				}
+			}
+		} catch (settleError) {
+			logger.warn("SqlSessionStorage could not see a lost write's transaction end", {
+				path,
+				...storeErrorFields(settleError),
+			});
+		}
+		if (!settled) throw new SessionWriteOutcomeUnknownError(path, err);
 	}
 
 	/**
