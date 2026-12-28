@@ -1,9 +1,26 @@
 import { postmortem } from "@oh-my-pi/pi-utils";
 import type { Diagnostic } from "../types";
-import { BIOME_EXIT_UNOBSERVABLE, BiomeCleanupError } from "./biome-process";
+import {
+	BIOME_EXIT_UNOBSERVABLE,
+	BiomeCleanupError,
+	BiomeLeftRunError,
+	type BiomeNativeRun,
+	type BiomeRunSink,
+} from "./biome-process";
+
+type ScanRun = (signal: AbortSignal, track: (run: BiomeNativeRun) => void) => Promise<Diagnostic[]>;
 
 interface Consumer {
 	owner: object;
+	/** The request's {@link nextBiomeRequest} number. */
+	request: number;
+	/** The attempt this request's client would start. */
+	run: ScanRun;
+	/**
+	 * Takes the attempt's native run when this request is the earliest still waiting at the run's spawn; observes it
+	 * when another request takes it.
+	 */
+	runs?: BiomeRunSink;
 	signal?: AbortSignal;
 	cancel: () => void;
 	resolve: (diagnostics: Diagnostic[]) => void;
@@ -18,7 +35,8 @@ interface Scan {
 	request: number;
 	controller: AbortController;
 	consumers: Set<Consumer>;
-	run: (signal: AbortSignal) => Promise<Diagnostic[]>;
+	/** The native run the active attempt started, once it started one. */
+	native?: BiomeNativeRun;
 	done: Promise<void>;
 	finish: () => void;
 	failure?: unknown;
@@ -44,13 +62,21 @@ export function nextBiomeRequest(): number {
 	return ++lastRequest;
 }
 
-function cancellationReason(signal?: AbortSignal): Error {
+/** The failure of a Biome lint whose caller stopped waiting, from the abort's reason. */
+export function cancellationReason(signal?: AbortSignal): Error {
 	const reason = signal?.reason;
 	return new Error(
 		reason instanceof Error && reason.name === "TimeoutError"
 			? `Biome diagnostics timed out: ${reason.message}`
 			: `Biome diagnostics cancelled: ${reason instanceof Error ? reason.message : String(reason ?? "request cancelled")}`,
 	);
+}
+
+/** The scan's earliest request still waiting, by {@link nextBiomeRequest} number, not by when it joined. */
+function earliestConsumer(scan: Scan): Consumer | undefined {
+	let earliest: Consumer | undefined;
+	for (const consumer of scan.consumers) if (!earliest || consumer.request < earliest.request) earliest = consumer;
+	return earliest;
 }
 
 function settle(consumer: Consumer, diagnostics?: Diagnostic[], error?: unknown): void {
@@ -62,7 +88,9 @@ function settle(consumer: Consumer, diagnostics?: Diagnostic[], error?: unknown)
 function cancel(scan: Scan, consumer: Consumer, reason: Error): void {
 	if (!scan.consumers.delete(consumer)) return;
 	if (scan.consumers.size > 0) {
-		settle(consumer, undefined, reason);
+		// The attempt goes on for the scan's other requests; one that started a native run names it to the leaver.
+		const left = scan === active && scan.native ? new BiomeLeftRunError(reason.message, scan.native) : reason;
+		settle(consumer, undefined, left);
 		return;
 	}
 	if (scan === active) {
@@ -96,7 +124,20 @@ async function drain(): Promise<void> {
 	active = scan;
 	try {
 		if (cleanupFailure) throw new Error(cleanupFailure);
-		const diagnostics = await scan.run(scan.controller.signal);
+		// The attempt is the one the earliest request still waiting would start; the scan's requests share its target,
+		// state and identity (project, executable, arguments and bounds), so each would start the same run.
+		// The native run goes, at its spawn, to the earliest request still waiting then, by request number: a request
+		// that left before the spawn, while the scan queued or while the attempt read the target, owns nothing, so cache
+		// pressure may dispose of its adapter. `runBiome` checks the scan's signal, which the last request's leaving
+		// aborts, with no await before the spawn, so some request still waits whenever a run spawns.
+		const attending = earliestConsumer(scan);
+		if (!attending) return;
+		const diagnostics = await attending.run(scan.controller.signal, run => {
+			scan.native = run;
+			const owner = earliestConsumer(scan) ?? attending;
+			owner.runs?.add(run);
+			for (const consumer of scan.consumers) if (consumer !== owner) consumer.runs?.observe?.(run);
+		});
 		scan.controller.signal.throwIfAborted();
 		for (const consumer of scan.consumers) settle(consumer, diagnostics);
 	} catch (error) {
@@ -119,7 +160,10 @@ async function drain(): Promise<void> {
 
 /**
  * One native diagnostic tree per process, shared across clients and projects.
- * `request` is the request's {@link nextBiomeRequest} number.
+ * `request` is the request's {@link nextBiomeRequest} number. Requests coalesce into one attempt, the `run` of the
+ * earliest request still waiting when the attempt starts. `run` hands `track` the native run it starts, at its spawn,
+ * and `track` gives it to the `runs` of the earliest request still waiting then; a request that stops waiting while
+ * the attempt goes on for other requests is rejected with a {@link BiomeLeftRunError} that names that run.
  */
 export function scheduleBiomeScan(
 	owner: object,
@@ -127,8 +171,9 @@ export function scheduleBiomeScan(
 	target: string,
 	state: string,
 	identity: string,
-	run: (signal: AbortSignal) => Promise<Diagnostic[]>,
+	run: ScanRun,
 	signal?: AbortSignal,
+	runs?: BiomeRunSink,
 ): Promise<Diagnostic[]> {
 	if (signal?.aborted) return Promise.reject(cancellationReason(signal));
 	if (stopping || cleanupFailure) {
@@ -160,7 +205,6 @@ export function scheduleBiomeScan(
 			state,
 			identity,
 			request,
-			run,
 			controller: new AbortController(),
 			consumers: new Set(),
 			done,
@@ -174,6 +218,9 @@ export function scheduleBiomeScan(
 	const requestedScan = scan;
 	const consumer: Consumer = {
 		owner,
+		request,
+		run,
+		runs,
 		signal,
 		resolve,
 		reject,

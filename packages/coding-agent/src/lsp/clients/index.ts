@@ -3,7 +3,7 @@ import type { LspSourcePolicy } from "../config";
 import type { LspSession } from "../session";
 import type { LinterClient, ServerConfig } from "../types";
 import { BiomeClient } from "./biome-client";
-import { BiomeCleanupError } from "./biome-process";
+import { BiomeCleanupError, BiomeLeftRunError, BiomeRouteClosedError } from "./biome-process";
 import { resolveBiomeProject } from "./biome-project";
 import { LspLinterClient } from "./lsp-linter-client";
 
@@ -69,13 +69,16 @@ export function runLinterRequest<T>(
 	const run = async (requestSignal?: AbortSignal): Promise<T> => {
 		requestSignal?.throwIfAborted();
 		const lease = await acquireLinterClient(serverName, config, cwd, target, sourcePolicy);
-		// A request can end while its native tree is still exiting; the adapter stays leased until its exit is confirmed.
+		// A request can end while its native tree is still exiting, or while the tree runs on for another request that
+		// joined it; the adapter stays leased until that tree's exit is confirmed, and for good when the link to the
+		// thread that ran the request closed before it answered.
 		let exiting: Promise<void> | undefined;
 		try {
 			requestSignal?.throwIfAborted();
 			return await request(lease.client, requestSignal);
 		} catch (error) {
-			if (error instanceof BiomeCleanupError) exiting = error.run.exited;
+			if (error instanceof BiomeCleanupError || error instanceof BiomeLeftRunError) exiting = error.run.exited;
+			else if (error instanceof BiomeRouteClosedError) exiting = error.exited;
 			throw error;
 		} finally {
 			if (exiting) void exiting.then(lease.release);

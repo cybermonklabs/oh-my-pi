@@ -292,6 +292,32 @@ describe("RpcLink", () => {
 		expect(Reflect.get(graphSecond ?? {}, "ref")).toBe(graphFirst);
 	});
 
+	it("settles every import of a promise the owner sends more than once, before and after it settles", async () => {
+		const pair = new MessageChannel();
+		channel = pair;
+		type ReportApi = { report: RpcMethod<[], { outcome: Promise<string> }>; flush: RpcMethod<[], void> };
+		const owner = new RpcLink<ReportApi, RpcApi>(portEndpoint(pair.port1), { name: "owner" });
+		const importer = new RpcLink<RpcApi, ReportApi>(portEndpoint(pair.port2), { name: "importer" });
+		const outcome = Promise.withResolvers<string>();
+		owner.handle("report", () => ({ outcome: outcome.promise }));
+		// Its reply leaves the owner after every settle frame the owner sent before it.
+		owner.handle("flush", () => {});
+		const settled: string[] = [];
+		const watch = async (name: string) => {
+			const { outcome: imported } = await importer.call("report");
+			void imported.then(value => settled.push(`${name}: ${value}`));
+		};
+
+		await watch("first");
+		await watch("second");
+		outcome.resolve("exited");
+		await importer.call("flush");
+		await watch("after settling");
+		await importer.call("flush");
+
+		expect(settled.sort()).toEqual(["after settling: exited", "first: exited", "second: exited"]);
+	});
+
 	it("rejects pending calls when the link closes", async () => {
 		const { link } = await startFixture();
 		const pending = link.call("hang");
