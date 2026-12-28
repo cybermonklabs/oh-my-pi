@@ -1,0 +1,21 @@
+# What a Chrome with a window does with a download when DevTools asks for its default behaviour
+# with events, with "Ask where to save each file" off and on. Builds nothing. A push starts it,
+# because GitHub dispatches only a workflow file that has run before.
+name: evidence, downloads in a Chrome with a window (Linux)
+on:
+  push:
+    branches: [legion/INFRA-8093-evidence-window]
+permissions:
+  contents: read
+jobs:
+  probe:
+    name: default downloads with a window (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/evidence-window
+      - name: The EVIDENCE lines
+        run: xvfb-run -a -s "-screen 0 1280x1024x24" python3 .github/evidence-window/probe.py
