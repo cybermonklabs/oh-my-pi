@@ -105,13 +105,18 @@ export interface SessionStorageStoredWindow {
 
 /**
  * What {@link SessionStorageBackend.readChunks} yields first, before any
- * byte: the title metadata of the snapshot its bytes come from, and, with
- * {@link SessionStorageBackend.readsStoredRows}, that snapshot's stored size
- * and time.
+ * byte: the title metadata of the snapshot its bytes come from, with
+ * {@link SessionStorageBackend.readsStoredRows} that snapshot's stored size
+ * and time, and when the read was asked for a head, that snapshot's first
+ * stored bytes.
  */
 export interface SessionStorageChunksStart {
 	readonly title: SessionStorageReadTitle;
 	readonly stored?: { readonly size: number; readonly mtimeMs: number };
+	/** {@link SessionStorage.readChunksWithHead}: the snapshot's first stored bytes, as many as asked for or fewer. */
+	readonly head?: Uint8Array;
+	/** {@link SessionStorage.readChunksWithHead} on a storage that names revisions: the name of the one read. */
+	readonly revision?: string;
 }
 
 /** An item of {@link SessionStorageBackend.readChunks}: its start record, then stored bytes. */
@@ -235,10 +240,21 @@ export interface SessionStorageBackend {
 	 * may fetch and yield bytes past it: the storage's stored view yields none
 	 * of them and closes the read at the first chunk that crosses the limit,
 	 * though the backend may have fetched more by then. Iterating rejects
-	 * with ENOENT when `path` holds no session. Optional: without it the
-	 * storage has no readChunks, and its callers read the whole text.
+	 * with ENOENT when `path` holds no session. With `headBytes`, the start
+	 * record also holds the session's first `headBytes` stored bytes, or
+	 * fewer when it is shorter (`head`), from the snapshot the record
+	 * describes, so every check the read makes of its later bytes holds them
+	 * to that snapshot ({@link SessionStorage.readChunksWithHead}); a backend
+	 * that gives none leaves its caller to read the session whole. Optional:
+	 * without it the storage has no readChunks, and its callers read the whole
+	 * text.
 	 */
-	readChunks?(path: string, fromByte: number, maxBytes?: number): AsyncIterable<SessionStorageChunk>;
+	readChunks?(
+		path: string,
+		fromByte: number,
+		maxBytes?: number,
+		headBytes?: number,
+	): AsyncIterable<SessionStorageChunk>;
 	/**
 	 * Replace content, atomically rejecting when the shared backend's current
 	 * UTF-8 byte length differs from `expectedSize`. With `spend`, the writer's
@@ -904,6 +920,11 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * past it even from a backend that ignores it ({@link SessionStorage.readChunks}).
 	 */
 	readonly readChunks?: SessionStorage["readChunks"];
+	/**
+	 * {@link SessionStorage.readChunksWithHead}: the backend's read with its start record asked for the head, set as
+	 * {@link readChunks} is; a backend that gives no head leaves its caller to read the session whole.
+	 */
+	readonly readChunksWithHead?: SessionStorage["readChunksWithHead"];
 	readonly readBytesRange?: SessionStorage["readBytesRange"];
 	/**
 	 * {@link SessionStorage.refreshAndFindPathsById}. Set only when the backend reads a scope and the id table in
@@ -1021,6 +1042,8 @@ export class IndexedSessionStorage implements SessionStorage {
 				(path, fromByte) => this.#readChunks(path, fromByte),
 				(path, fromByte, maxBytes) => this.#readStoredChunks(path, fromByte, maxBytes),
 			);
+			this.readChunksWithHead = (path, fromByte, headBytes) =>
+				this.#readStoredChunks(path, fromByte, undefined, byteLimit(headBytes));
 		}
 		if (backend.readRange) {
 			this.readBytesRange = async (path, start, bytes) => {
@@ -2071,17 +2094,19 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * {@link readChunks} with the `"stored"` view: the backend's start record, then its stored bytes from
 	 * `fromByte`, at most `maxBytes` of them, made whole here. The backend's read takes the limit and, when it
 	 * keeps to it, fetches no more; {@link storedChunksWithin} cuts the bytes one that ignores it yields past it
-	 * (see {@link SessionStorageBackend.readChunks}). Without a limit, the backend's read as it is.
+	 * (see {@link SessionStorageBackend.readChunks}). Without a limit, the backend's read as it is, its start record
+	 * asked for `headBytes` of the head when given ({@link readChunksWithHead}).
 	 */
 	async *#readStoredChunks(
 		path: string,
 		fromByte: number,
 		maxBytes: number | undefined,
+		headBytes?: number,
 	): AsyncGenerator<SessionStorageChunk> {
 		await this.#prepareChunkRead(path);
 		const start = Math.max(0, fromByte);
 		if (maxBytes === undefined) {
-			yield* this.#backendChunks(path, start);
+			yield* this.#backend.readChunks!(path, start, undefined, headBytes);
 			return;
 		}
 		const limit = byteLimit(maxBytes);

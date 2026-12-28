@@ -201,21 +201,38 @@ interface HistoryAnswer {
 const lastHistoryAnswers = new WeakMap<object, Map<SessionHistoryRead, HistoryAnswer>>();
 
 /** What {@link readSessionHistory} reads of a session manager: whether history is loaded, and what keeps an answer. */
-type HistoryIdentity = Pick<
+export type HistoryIdentity = Pick<
 	StatusLineSession["sessionManager"],
 	"isHistoryLoaded" | "getJournal" | "readRevision" | "bodyRevision" | "getLeafId"
 >;
 
+/** The entries an answer of a session's history was read from ({@link sessionHistoryKey}). */
+export interface SessionHistoryKey {
+	/** The session's journal: a copy under the same header id is another one. */
+	journal: object;
+	/** The journal's read and body revisions, and for a read that follows the branch the active leaf. */
+	state: string;
+}
+
 /**
- * The entries an answer of `what` was read from: the read and body revisions of the journal, and for context use and
- * the prompt cache the active branch's leaf. Undefined when the manager names no journal or revision, as a session
- * adapter may not: such an answer is kept by nothing, and no other answer stands in for it.
+ * The entries an answer of `what` reads: the session's journal, its read and body revisions, and for context use and
+ * the prompt cache the active branch's leaf, written as JSON, so a leaf id (a quoted string, whatever it spells, even
+ * `"root"`) never names the reset leaf (`null`, bare). Undefined when the manager names no journal or revision, as a
+ * session adapter may not, or, for a read that follows the branch, cannot name its leaf: such an answer is kept by
+ * nothing, and no other answer stands in for it. Every cached answer of a render is kept by this key
+ * ({@link readSessionHistory}, the status line's own memos).
  */
-function historyState(sessionManager: HistoryIdentity, what: SessionHistoryRead): string | undefined {
+export function sessionHistoryKey(
+	sessionManager: HistoryIdentity | undefined,
+	what: SessionHistoryRead,
+): SessionHistoryKey | undefined {
+	const journal = sessionManager?.getJournal?.();
+	if (!sessionManager || !journal) return undefined;
 	const { readRevision, bodyRevision } = sessionManager;
 	if (readRevision === undefined || bodyRevision === undefined) return undefined;
-	const leaf = what === "usage" ? "" : `:${sessionManager.getLeafId?.() ?? "root"}`;
-	return `${readRevision}:${bodyRevision}${leaf}`;
+	if (what === "usage") return { journal, state: `${readRevision}:${bodyRevision}` };
+	if (typeof sessionManager.getLeafId !== "function") return undefined;
+	return { journal, state: `${readRevision}:${bodyRevision}:${JSON.stringify(sessionManager.getLeafId())}` };
 }
 
 /**
@@ -225,9 +242,10 @@ function historyState(sessionManager: HistoryIdentity, what: SessionHistoryRead)
  * bound, or a reducer's setting changed, since the record was built) answers nothing until the session is read whole:
  * the read throws. A render is not a caller that can wait for that, and an uncaught error of a render reaches the
  * process, which treats it as fatal. So while the session is without its history ({@link historyStillLoading}), the
- * render gets what this read last answered for the same journal at the same read and body revisions (and, for context
- * use and the prompt cache, the same branch), or `none`: a copy under the same header id is another journal, and a
- * new cut read at the same path is another read revision. Every other failure is thrown.
+ * render gets what this read last answered for the same entries ({@link sessionHistoryKey}: the same journal at the
+ * same read and body revisions, and for context use and the prompt cache the same branch), or `none`: a copy under
+ * the same header id is another journal, and a new cut read at the same path is another read revision. Every other
+ * failure is thrown.
  */
 export function readSessionHistory<T>(
 	sessionManager: HistoryIdentity | undefined,
@@ -235,21 +253,20 @@ export function readSessionHistory<T>(
 	read: () => T,
 	none: T,
 ): T {
-	const journal = sessionManager?.getJournal?.();
 	try {
 		const answer = read();
-		const state = sessionManager && historyState(sessionManager, what);
-		if (journal && state !== undefined) {
-			let answers = lastHistoryAnswers.get(journal);
-			if (!answers) lastHistoryAnswers.set(journal, (answers = new Map()));
-			answers.set(what, { state, answer });
+		const key = sessionHistoryKey(sessionManager, what);
+		if (key) {
+			let answers = lastHistoryAnswers.get(key.journal);
+			if (!answers) lastHistoryAnswers.set(key.journal, (answers = new Map()));
+			answers.set(what, { state: key.state, answer });
 		}
 		return answer;
 	} catch (error) {
 		if (!sessionManager || !historyStillLoading(sessionManager, error)) throw error;
-		const last = journal ? lastHistoryAnswers.get(journal)?.get(what) : undefined;
-		const state = historyState(sessionManager, what);
-		return last && state !== undefined && last.state === state ? (last.answer as T) : none;
+		const key = sessionHistoryKey(sessionManager, what);
+		const last = key && lastHistoryAnswers.get(key.journal)?.get(what);
+		return last && last.state === key.state ? (last.answer as T) : none;
 	}
 }
 

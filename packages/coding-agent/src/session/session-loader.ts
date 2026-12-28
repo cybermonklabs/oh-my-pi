@@ -405,12 +405,14 @@ export const SESSION_TAIL_WINDOW_GROWTH = 4;
 
 /**
  * Whether a resume may read the session at `filePath`, of `size` bytes, from its newest compaction on
- * (`SessionManager.open`'s partial read): the storage reads from an offset in chunks (file storage, SQL, Redis; not
- * memory storage), the path is no archived `.jsonl.gz` copy, and the first suffix window starts no earlier than half
- * the session.
+ * (`SessionManager.open`'s partial read): the storage reads one revision's head with the bytes from an offset
+ * ({@link SessionStorage.readChunksWithHead}: file, SQL and Redis storage; not memory storage) and reads in chunks
+ * and ranges for the entries before the cut, the path is no archived `.jsonl.gz` copy, and the first suffix window
+ * starts no earlier than half the session.
  */
 export function canReadSessionTail(storage: SessionStorage, filePath: string, size: number): boolean {
 	return (
+		storage.readChunksWithHead !== undefined &&
 		storage.readChunks !== undefined &&
 		storage.readBytesRange !== undefined &&
 		!isArchivedSessionPath(filePath) &&
@@ -544,6 +546,16 @@ export async function visitSessionSuffix(
 	if (!storage.readChunks) throw new Error("visitSessionSuffix: the storage cannot read from an offset");
 	// From the byte before `from`: a line that starts at `from` follows the newline there, and is visited.
 	const start = Math.max(0, from - 1);
+	return visitSuffixChunks(filePath, storage.readChunks(filePath, start), start, visit);
+}
+
+/** {@link visitSessionSuffix} of `chunks`, the session's bytes from byte `start`, the byte before the window. */
+async function visitSuffixChunks(
+	filePath: string,
+	chunks: AsyncIterable<Uint8Array>,
+	start: number,
+	visit: (entry: FileEntry, offset: number) => void,
+): Promise<SessionSuffixVisit> {
 	const lines = new ConcatSink();
 	const decoder = new TextDecoder();
 	let position = start;
@@ -566,7 +578,7 @@ export async function visitSessionSuffix(
 		visit(entry, offset);
 	};
 	try {
-		for await (const chunk of storage.readChunks(filePath, start)) {
+		for await (const chunk of chunks) {
 			size += chunk.byteLength;
 			hasher.update(chunk);
 			for (const line of lines.appendAndFlushLines(chunk)) {
@@ -586,6 +598,100 @@ export async function visitSessionSuffix(
 	const rest = lines.flush();
 	if (rest && !skipping) take(rest, position, false);
 	return { size, malformedRecords, from: start, sha256: hasher.digest("hex") };
+}
+
+/** What {@link readSessionCut} read: the suffix, with the head and the revision of the session it came from. */
+export interface SessionCutVisit extends SessionSuffixVisit {
+	/** The header and title slot the revision's head gives a load, as {@link readSessionHead} reads them, if any. */
+	head: SessionHead | undefined;
+	/** The revision read, where the storage names revisions ({@link SessionStorageStat.revision}). */
+	revision: string | undefined;
+}
+
+/**
+ * {@link visitSessionSuffix} of one revision of the session at `filePath`, with that revision's head: one
+ * {@link SessionStorage.readChunksWithHead}, whose start record gives the head and whose bytes give the suffix, so
+ * the header a resume adopts and the entries it reads are one revision's bytes, whatever replaces the session
+ * meanwhile. The head's lines are taken as {@link readSessionHead} takes the bytes it reads ({@link adoptedHead}).
+ * Undefined, for the caller to read the session whole, where the storage gives no head (a backend that cannot) or
+ * the read fails before its start record (a path removed since the caller found it, which the whole load's
+ * missing-file rules then judge); a conflict (`SessionReadConflictError`) rejects, for the caller to read again.
+ */
+export async function readSessionCut(
+	filePath: string,
+	storage: SessionStorage,
+	from: number,
+	visit: (entry: FileEntry, offset: number) => void,
+): Promise<SessionCutVisit | undefined> {
+	if (!storage.readChunksWithHead) return undefined;
+	const start = Math.max(0, from - 1);
+	let chunks: AsyncIterator<SessionStorageChunk>;
+	let first: IteratorResult<SessionStorageChunk>;
+	try {
+		chunks = storage.readChunksWithHead(filePath, start, SESSION_HEADER_PROBE_BYTES)[Symbol.asyncIterator]();
+		first = await chunks.next();
+	} catch (err) {
+		if (err instanceof SessionReadConflictError) throw err;
+		return undefined;
+	}
+	const record = first.done ? undefined : first.value;
+	if (record === undefined || record instanceof Uint8Array || record.head === undefined) {
+		await chunks.return?.();
+		return undefined;
+	}
+	const suffix = await visitSuffixChunks(filePath, bytesAfterStart(chunks), start, visit);
+	return {
+		...suffix,
+		// The size of the revision read: the suffix's size is where its last byte ends, the `start` bytes before it
+		// counted, so the head is judged by the parse the load of a session of that size runs.
+		head: adoptedHead(storage, filePath, suffix.size, record.head, record.title),
+		revision: record.revision,
+	};
+}
+
+/** The stored bytes of a chunked read whose start record was taken already; the read closes with this one. */
+async function* bytesAfterStart(chunks: AsyncIterator<SessionStorageChunk>): AsyncGenerator<Uint8Array> {
+	let ended = false;
+	try {
+		for (let next = await chunks.next(); !next.done; next = await chunks.next()) {
+			if (next.value instanceof Uint8Array) yield next.value;
+		}
+		ended = true;
+	} finally {
+		if (!ended) await chunks.return?.();
+	}
+}
+
+/**
+ * The header and title slot a load of the session at `filePath`, of `size` bytes, adopts from `raw`, its first
+ * stored bytes, with `title`, the title its storage keeps beside them: the head {@link readAdoptionSlices} gives
+ * read from those bytes rather than read again, then parsed as {@link readSessionHead} parses it. On file storage
+ * the display view drops one byte-order mark, a second one stays as the physical head's, and a streamed load's
+ * blank first line reads the bytes as stored; on other storage the bytes as stored, with the title beside them.
+ */
+function adoptedHead(
+	storage: SessionStorage,
+	filePath: string,
+	size: number,
+	raw: Uint8Array,
+	title: SessionStorageReadTitle,
+): SessionHead | undefined {
+	const streamed = shouldStreamEntries(storage, filePath, size);
+	const stored = new TextDecoder("utf-8", { ignoreBOM: true }).decode(raw);
+	let prefix = stored;
+	let beside = title;
+	if (storage instanceof FileSessionStorage) {
+		// File storage keeps its title in the transcript itself.
+		beside = undefined;
+		const display = new TextDecoder().decode(raw);
+		const newline = display.indexOf("\n");
+		const blankFirstLine = streamed && newline !== -1 && !display.slice(0, newline).trim();
+		prefix = display.startsWith("\uFEFF") ? `\uFEFF${display}` : blankFirstLine ? stored : display;
+	}
+	// The transcript goes on past these bytes, so only the lines they end are whole.
+	const lines = prefix.slice(0, prefix.lastIndexOf("\n") + 1);
+	const head = headOfLines(lines, beside, streamed);
+	return head && isValidSessionHeader(head.header) ? { header: head.header, titleSlot: head.titleSlot } : undefined;
 }
 
 /**
@@ -1637,7 +1743,7 @@ export async function visitSessionFile(
  * {@link SESSION_HEADER_PROBE_BYTES} are read as a load adopts them
  * ({@link readSessionHead}, through {@link readAdoptionSlices}), which hold the
  * title slot and any ordinary header, with the title a storage lays over their
- * head, judged by the parse its load runs, and `head` holds what they gave.
+ * head, judged by the parse its load runs.
  * With `tail`, so is a transcript a resume may read from its newest compaction
  * on ({@link canReadSessionTail}), which that read then reads in part. A header
  * that is not whole and valid in them is read as the load reads it: streamed
@@ -1660,7 +1766,7 @@ export async function probeSessionFile(
 	filePath: string,
 	storage: SessionStorage,
 	options: LoadSessionOptions & { tail?: boolean } = {},
-): Promise<SessionHeaderAdoption & { loaded: SessionLoadResult | undefined; head?: SessionHead }> {
+): Promise<SessionHeaderAdoption & { loaded: SessionLoadResult | undefined }> {
 	let streamed = false;
 	let size: number | undefined;
 	if (options.refresh) {
@@ -1709,7 +1815,7 @@ export async function probeSessionFile(
 		try {
 			// The transcript is 1 MiB or more, so the prefix is never the whole of it.
 			const head = await readSessionHead(filePath, storage, size);
-			if (head) return { header: head.header, titleSlot: head.titleSlot, loaded: undefined, head };
+			if (head) return { header: head.header, titleSlot: head.titleSlot, loaded: undefined };
 		} catch (caught) {
 			await missingSessionVisit(caught, filePath, storage, options);
 			return { header: undefined, titleSlot: undefined, loaded: undefined };

@@ -506,6 +506,10 @@ interface DialectQueries {
 	 * one. On MySQL also the session's last part, the last one starting before
 	 * the size: its start (`tail_part`) and the SHA-256 in hex of its start in
 	 * decimal, ":" and its bytes (`tail_digest`), both null when there is none.
+	 * With `@lead` above 0, the session's first `@lead` bytes, from the same
+	 * state: those of the row's own content (`lead_row`), and the rest from the
+	 * part that starts where that content ends (`lead_part`, null when the row's
+	 * content holds them all).
 	 */
 	readChunksStart: Statement;
 	/**
@@ -1253,6 +1257,10 @@ interface ChunksStartRow extends TitleColumns {
 	tail_part?: number | bigint | string | null;
 	/** MySQL: the SHA-256 in hex of that part's start in decimal, ":" and its bytes. */
 	tail_digest?: string | null;
+	/** The session's first `@lead` bytes that the row's own content holds (empty when none are asked for). */
+	lead_row: Uint8Array | null;
+	/** The rest of them, from the part that starts where the row's own content ends; null when none are asked for. */
+	lead_part: Uint8Array | null;
 }
 
 /**
@@ -1309,6 +1317,10 @@ interface ChunksPass {
 	snapshot?: SqlSessionStorageTransaction;
 	/** The title metadata the first query read with the size: what the read's start record gives. */
 	title?: SessionTitleUpdate;
+	/** How many of the session's first bytes the read was asked for (`SessionStorage.readChunksWithHead`), if any. */
+	readonly leadBytes?: number;
+	/** Those bytes, as the first query read them with the size: the start record's head. */
+	lead?: Buffer;
 	/**
 	 * MySQL: the session's last part as the first query saw it, its start and
 	 * its {@link partDigest}, and whether the pass fetched it.
@@ -2772,11 +2784,14 @@ function buildQueries(
 	const mysql = adapter === "mysql";
 	const integer = adapter === "sqlite" ? "INTEGER" : "BIGINT";
 	const mysqlTable = ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin";
-	const contentBytes = {
-		postgres: "convert_to(content, 'UTF8')",
-		mysql: "cast(content AS binary)",
-		sqlite: "cast(content AS blob)",
-	}[adapter];
+	// A column's text as its UTF-8 bytes.
+	const bytesOf = (column: string): string =>
+		({
+			postgres: `convert_to(${column}, 'UTF8')`,
+			mysql: `cast(${column} AS binary)`,
+			sqlite: `cast(${column} AS blob)`,
+		})[adapter];
+	const contentBytes = bytesOf("content");
 	const byteLengthOf = (column: string): string =>
 		({
 			postgres: `octet_length(${column})`,
@@ -3225,6 +3240,10 @@ function buildQueries(
 				`CASE WHEN ${bigint("@offset")} < ${contentByteLength} ` +
 				`THEN substr(${contentBytes}, ${position("@row_from")}, ${position("@take")}) ` +
 				`ELSE ${emptyBytes} END AS head, ` +
+				`CASE WHEN @lead > 0 THEN substr(${contentBytes}, 1, ${position("@lead")}) ELSE ${emptyBytes} END AS lead_row, ` +
+				`CASE WHEN @lead > ${byteLengthOf("r.content")} THEN (SELECT substr(${bytesOf("l.content")}, 1, ` +
+				`${position(`@lead - ${byteLengthOf("r.content")}`)}) FROM ${parts} AS l WHERE l.path = @path ` +
+				`AND l.start_offset = ${byteLengthOf("r.content")}) END AS lead_part, ` +
 				`(SELECT coalesce(max(p.start_offset), -1) ${startPart}) AS first_part, ` +
 				`${partId ? `(SELECT ${partId} ${startPart} ORDER BY p.start_offset DESC LIMIT 1)` : "NULL"} AS first_id` +
 				(mysql
@@ -7928,8 +7947,24 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * the snapshot its first one fixed; it ends with the read, and the digest
 	 * check at the read's end runs after it, outside the snapshot, so a
 	 * rewrite made during the read still fails the read.
+	 *
+	 * With `headBytes` ({@link SessionStorage.readChunksWithHead}) the first
+	 * query also reads the session's first `headBytes` stored bytes, from the
+	 * row's own content and the part that starts where it ends, and the start
+	 * record gives them (`head`): they come from the state the size and the
+	 * row identity of the part the read starts at come from, which every page
+	 * is checked against as above, and they count as a query of what the read
+	 * gives, so the check at its end runs for one page too. On SQLite a check
+	 * pass reads them again and must find the same bytes; on MySQL such a read
+	 * runs in one snapshot transaction, as a read from inside the title slot
+	 * does.
 	 */
-	async *readChunks(path: string, fromByte: number, maxBytes?: number): AsyncGenerator<SessionStorageChunk> {
+	async *readChunks(
+		path: string,
+		fromByte: number,
+		maxBytes?: number,
+		headBytes?: number,
+	): AsyncGenerator<SessionStorageChunk> {
 		const digestQuery = this.#q.readChunksDigest;
 		const pass: ChunksPass = {
 			digest: digestQuery ? Buffer.alloc(CHUNKS_DIGEST_BYTES) : undefined,
@@ -7939,10 +7974,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			first: 0,
 			next: 0,
 			sources: 0,
+			leadBytes: headBytes,
 		};
 		let failed = false;
 		try {
-			if (this.#adapter === "mysql" && fromByte < SESSION_TITLE_SLOT_BYTES) {
+			if (this.#adapter === "mysql" && (fromByte < SESSION_TITLE_SLOT_BYTES || headBytes !== undefined)) {
 				yield* this.#inReadSnapshot(snapshot => this.#readChunksIn(path, fromByte, maxBytes, pass, snapshot));
 			} else {
 				yield* this.#readChunksIn(path, fromByte, maxBytes, pass, undefined);
@@ -7985,7 +8021,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		pass.snapshot = snapshot;
 		try {
 			const start = await this.#startPass(path, fromByte, pass, maxBytes);
-			yield { title: pass.title };
+			yield pass.lead ? { title: pass.title, head: pass.lead } : { title: pass.title };
 			yield* this.#passBytes(path, fromByte, pass, start, maxBytes);
 		} finally {
 			// The snapshot transaction ends right after this; nothing at the read's end runs in it.
@@ -8093,8 +8129,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	/**
 	 * The first query of a pass of {@link readChunks} over `path` from
 	 * `fromByte`, of at most `maxBytes` bytes when given ({@link readFromBounds}):
-	 * its row, with the session's size, and the title it read, recorded in
-	 * `pass`.
+	 * its row, with the session's size, the title it read and, when the pass
+	 * asks for them, the session's first bytes, recorded in `pass`.
 	 */
 	async #startPass(
 		path: string,
@@ -8106,11 +8142,15 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const [row] = (await this.#exclusive(async () => {
 			// The read's own pass on SQLite: its start mark, with no write of this client between it and the query.
 			if (pass.hash) pass.mark = await this.#sqliteMark(path);
-			return this.#readChunksOne(pass, this.#q.readChunksStart, { path, offset: fromByte, row_from, take });
+			const lead = pass.leadBytes ?? 0;
+			return this.#readChunksOne(pass, this.#q.readChunksStart, { path, offset: fromByte, row_from, take, lead });
 		})) as ChunksStartRow[];
 		if (!row) throw enoent(path);
 		const size = this.#measured(path, row.byte_len);
 		pass.title = rowTitle(row);
+		if (pass.leadBytes !== undefined) {
+			pass.lead = Buffer.concat([row.lead_row ?? new Uint8Array(0), row.lead_part ?? new Uint8Array(0)]);
+		}
 		return { row, size };
 	}
 
@@ -8155,9 +8195,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		// SQLite: the last part fetched, which the next page's query finds unchanged; none yet.
 		let last = this.#adapter === "sqlite" ? { last: -1, last_content: "" } : undefined;
 		const head = row.head && row.head.byteLength > 0 ? row.head : undefined;
-		// The first query gave the head, or, for a read whose storage lays the title over its bytes and that
-		// runs in no snapshot, the title: the end check pairs it with the pages, as a head.
-		if (head || (pass.title && fromByte < SESSION_TITLE_SLOT_BYTES && !pass.snapshot)) pass.sources++;
+		// The first query gave the head, the session's first bytes (a read asked for them), or, for a read whose
+		// storage lays the title over its bytes and that runs in no snapshot, the title: the end check pairs it with
+		// the pages, as a head.
+		if (head || pass.lead || (pass.title && fromByte < SESSION_TITLE_SLOT_BYTES && !pass.snapshot)) pass.sources++;
 		if (head) {
 			if (pass.digest) addChunkDigest(pass.digest, partDigest(fromByte, head));
 			const out = head.subarray(0, Math.max(0, stop - fromByte));
@@ -8231,7 +8272,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	/**
 	 * SQLite: fail with {@link SessionReadConflictError} unless the bytes a
 	 * chunked read yielded (`read`, from `fromByte`) are still stored there,
-	 * and, for a read from inside the title slot, with the title it gave,
+	 * and, for a read from inside the title slot, with the title it gave, and
+	 * for a read asked for the session's first bytes, with those bytes,
 	 * when the database or this client's writes of `path` moved since the read
 	 * took `read.mark` (see {@link #sqliteMark}). A check pass then reads exactly
 	 * that range again, with the checks of every page, and must give as many
@@ -8246,7 +8288,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const yieldedHash = read.hash?.digest("hex");
 		const titled = fromByte < SESSION_TITLE_SLOT_BYTES;
 		const check = async (): Promise<void> => {
-			const checked: ChunksPass = { yielded: 0, first: 0, next: 0, sources: 0 };
+			const checked: ChunksPass = { yielded: 0, first: 0, next: 0, sources: 0, leadBytes: read.leadBytes };
 			let stored: { hash: string; bytes: number };
 			try {
 				stored = await digestStream(this.#readPass(path, fromByte, checked, read.yielded));
@@ -8256,6 +8298,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				throw err;
 			}
 			if (stored.bytes !== read.yielded || stored.hash !== yieldedHash) throw new SessionReadConflictError(path);
+			if (read.lead && !checked.lead?.equals(read.lead)) throw new SessionReadConflictError(path);
 			const { title } = checked;
 			if (
 				titled &&

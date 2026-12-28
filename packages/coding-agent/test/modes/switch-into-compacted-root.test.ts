@@ -22,19 +22,27 @@ import {
 import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { registerSessionReducer } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import type { SessionReducer } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
+import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import {
+	FileSessionStorage,
+	SessionReadConflictError,
+	type SessionStorage,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "@oh-my-pi/pi-coding-agent/task";
 import { createTodoHudStateData } from "@oh-my-pi/pi-coding-agent/tools/todo";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import { renderComposerShapePreview } from "@oh-my-pi/pi-tui/overlays/composer-shape-preview";
+import { COMPOSER_SHAPE_VALUES } from "@oh-my-pi/pi-tui/overlays/composer-shape-registry";
 import { StatusLineComponent } from "@oh-my-pi/pi-tui/status-line";
 import { FooterComponent } from "@oh-my-pi/pi-tui/status-line/footer";
 import * as statusLineHostModule from "@oh-my-pi/pi-tui/status-line/host";
+import { ALL_SEGMENT_IDS } from "@oh-my-pi/pi-tui/status-line/segments";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import type { TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
 import { isRecord, logger, TempDir } from "@oh-my-pi/pi-utils";
-import { SQL } from "bun";
+import { RedisClient, SQL } from "bun";
 import { fileCliDatabase } from "../helpers/file-cli-database";
 import { type LeaseDb, openLeaseDb, STILL, transcript, until, userTurn } from "../session/sql-session-lease-fixture";
 
@@ -462,7 +470,9 @@ describe("a switch into a compacted root", () => {
 		 * at the read whose own stack names it, so no count of reads and no timer decides when it happens.
 		 */
 		const CHANGES = ["after the admission", "in a microtask of the last check", "none"] as const;
-		let change: (typeof CHANGES)[number] = "none";
+		let change: (typeof CHANGES)[number] | "in a microtask of the second admission" = "none";
+		/** The admission reads met while `change` is "in a microtask of the second admission". */
+		let admissions = 0;
 		let setting = 1;
 		let changedAt: string | undefined;
 		/** Runs where the change after the admission lands: after the first read, before the read the change forces. */
@@ -500,6 +510,15 @@ describe("a switch into a compacted root", () => {
 					queueMicrotask(() => {
 						setting = 2;
 					});
+				} else if (
+					change === "in a microtask of the second admission" &&
+					stack.includes("admissionRefusal") &&
+					++admissions === 2
+				) {
+					changedAt = "second admission";
+					queueMicrotask(() => {
+						setting = 2;
+					});
 				}
 				return answer;
 			},
@@ -510,6 +529,7 @@ describe("a switch into a compacted root", () => {
 			setting = 1;
 			changedAt = undefined;
 			onChange = undefined;
+			admissions = 0;
 		});
 
 		/**
@@ -612,7 +632,16 @@ describe("a switch into a compacted root", () => {
 						held = manager.isExclusiveStopped();
 					};
 					const reads = storage as unknown as Record<string, (...args: unknown[]) => unknown>;
-					for (const method of ["readText", "readChunks", "readTextFrom", "readStart", "readBytes", "readTail"]) {
+					const chunked: Record<string, true> = { readChunks: true, readChunksWithHead: true };
+					for (const method of [
+						"readText",
+						"readChunks",
+						"readChunksWithHead",
+						"readTextFrom",
+						"readStart",
+						"readBytes",
+						"readTail",
+					]) {
 						const own = reads[method];
 						if (typeof own !== "function") continue;
 						Object.defineProperty(storage, method, {
@@ -623,7 +652,7 @@ describe("a switch into a compacted root", () => {
 									return own.apply(storage, args);
 								}
 								injected = method;
-								if (method === "readChunks") {
+								if (chunked[method]) {
 									return (async function* () {
 										await inject();
 										yield* own.apply(storage, args) as AsyncIterable<Uint8Array>;
@@ -948,81 +977,529 @@ describe("a switch into a compacted root", () => {
 		}
 
 		/**
-		 * A read from a compaction's cut reads the session's head, then its suffix: both must be of one revision of
-		 * the file, on every attempt. Another writer replaces the file between the reads with one of the same size and
-		 * header id but another cwd and other entries (twice, for strict open's retry); the session must hold the
-		 * replacement's header and entries together, as a whole read of it would.
+		 * Another writer replaces the root while a switch or an open reads it from its cut: `into` runs once, before
+		 * that read opens the root (`at: "open"`) or once it gave the head (`at: "head"`), and `after` once the read
+		 * ended. A build that reads the head and the suffix in two reads meets `into` right before its suffix read and
+		 * `after` right after it, before anything it reads next. `into` and `after` report whether they ran.
 		 */
-		const HEAD_CASES = [
-			"a stable switch (the control)",
-			"strict open",
-			"default open",
-			"an admitted switch",
-			"strict open, replaced twice",
+		function raceCutRead(
+			storage: SessionStorage,
+			root: string,
+			at: "open" | "head",
+			steps: { into?: () => void; after?: () => void },
+		): Disposable & { into: boolean; after: boolean } {
+			const saved = new Map<string, PropertyDescriptor | undefined>();
+			const race = {
+				into: false,
+				after: false,
+				[Symbol.dispose]() {
+					for (const [name, descriptor] of saved) {
+						if (descriptor) Object.defineProperty(storage, name, descriptor);
+						else Reflect.deleteProperty(storage, name);
+					}
+				},
+			};
+			const enter = () => {
+				race.into = true;
+				steps.into?.();
+			};
+			const leave = () => {
+				if (!race.into || race.after) return;
+				race.after = true;
+				steps.after?.();
+			};
+			for (const name of ["readChunks", "readChunksWithHead"] as const) {
+				const original = Reflect.get(storage, name) as ((...args: unknown[]) => AsyncIterable<unknown>) | undefined;
+				if (typeof original !== "function") continue;
+				saved.set(name, Object.getOwnPropertyDescriptor(storage, name));
+				const oneRead = name === "readChunksWithHead";
+				Object.defineProperty(storage, name, {
+					configurable: true,
+					writable: true,
+					value: (...args: unknown[]) => {
+						const suffix = oneRead || Number(args[1]) > 0;
+						if (race.into || args[0] !== root || !suffix) return original.apply(storage, args);
+						if (oneRead && at === "open") enter();
+						return (async function* () {
+							if (!oneRead) enter();
+							try {
+								for await (const item of original.apply(storage, args)) {
+									yield item;
+									if (!race.into) enter();
+								}
+							} finally {
+								leave();
+							}
+						})();
+					},
+				});
+			}
+			return race;
+		}
+
+		/**
+		 * A read from a compaction's cut takes the header and the entries from one revision of the file, and the
+		 * session it adopts is the revision the path holds then: never a header of one file with the entries of
+		 * another, and never entries the file no longer holds, whose next append would name a parent the file lacks.
+		 * Another writer publishes B (another cwd, another last entry id and answer, the same size) over the root A, at
+		 * the read's open or between its head and its suffix, and then A's own file back, a copy of A, or C (A's
+		 * header with another answer) once the read ended. Each switch and open must hold what the path holds, and
+		 * its next append must land after an entry the file holds. Where the path holds another revision than the
+		 * one read, the read is made again or the file read whole; nothing is written before the session is adopted.
+		 */
+		const CUT_RACES = [
+			{ name: "nothing replaces the root (the control)", at: "open", into: undefined, after: undefined, holds: "A" },
+			{ name: "B before the read (the control)", at: "open", into: "B", after: undefined, holds: "B" },
+			{ name: "B before the read, then a copy of A", at: "open", into: "B", after: "a copy of A", holds: "A" },
+			{ name: "B after the head, then a copy of A", at: "head", into: "B", after: "a copy of A", holds: "A" },
+			{ name: "B after the head, then A's own file", at: "head", into: "B, A aside", after: "A back", holds: "A" },
+			{ name: "B before the read, then C", at: "open", into: "B", after: "C", holds: "C" },
+			{ name: "B after the head, then C", at: "head", into: "B", after: "C", holds: "C" },
 		] as const;
-		for (const which of HEAD_CASES) {
-			it(`a cut read binds the head to the suffix it read: ${which}`, async () => {
-				using dir = TempDir.createSync("@omp-switch-cut-head-");
-				const storage = new FileSessionStorage();
-				const projects = ["project-a", "project-b", "project-c"].map(name => dir.join(name));
-				for (const project of projects) fs.mkdirSync(project);
-				const root = await seedRoot(storage, projects[0]!, dir.join("sessions"), "cut");
-				const old = await storage.readText(root);
-				const cwdOf = (cwd: string) => `"cwd":${JSON.stringify(cwd)}`;
-				const replacements = [1, 2].map(n =>
-					old.replace(cwdOf(projects[0]!), cwdOf(projects[n]!)).replace("the last answer", `the answer of ${n}`),
-				);
-				for (const replacement of replacements) {
-					expect(Buffer.byteLength(replacement)).toBe(Buffer.byteLength(old));
-				}
-				const writes =
-					which === "a stable switch (the control)"
-						? []
-						: which === "strict open, replaced twice"
-							? replacements
-							: replacements.slice(0, 1);
-				const read = storage.readChunks.bind(storage);
-				let suffixReads = 0;
-				const chunks = (file: string, from?: number, view?: "stored", max?: number) => {
-					if (file === root && from && from > 0) {
-						const next = writes[suffixReads++];
-						if (next) storage.writeTextSync(root, next);
-					}
-					return view === "stored" ? read(file, from!, view, max) : read(file, from);
-				};
-				const spy = vi.spyOn(storage, "readChunks").mockImplementation(chunks as typeof storage.readChunks);
-				let manager: SessionManager | undefined;
-				try {
-					if (which === "an admitted switch" || which === "a stable switch (the control)") {
-						manager = SessionManager.create(dir.path(), dir.join("sessions"), storage, {
-							suppressBreadcrumb: true,
-						});
-						await manager.setSessionFile(root, { admit: true });
-					} else {
-						manager = await SessionManager.open(root, undefined, storage, {
-							throwIfMissing: which !== "default open",
-							suppressBreadcrumb: true,
-						});
-					}
-					const last = writes.length;
-					const answer = last === 0 ? "the last answer" : `the answer of ${last}`;
-					const project = path.basename(projects[last]!);
-					const tail = JSON.stringify(manager.getBranchFromCut().findLast(entry => entry.type === "message"));
-					const seen = {
-						suffixReads,
-						answer: tail.includes(answer),
-						recorded: path.basename(manager.getRecordedCwd() ?? ""),
-						runtime: path.basename(manager.getCwd()),
+		for (const how of ["a switch", "a default open", "a strict open"] as const) {
+			for (const race of CUT_RACES) {
+				it(`${how} holds one revision of a root replaced during its cut read: ${race.name}`, async () => {
+					using dir = TempDir.createSync("@omp-switch-cut-race-");
+					const storage = new FileSessionStorage();
+					const projectA = dir.join("project-a");
+					const projectB = dir.join("project-b");
+					fs.mkdirSync(projectA);
+					fs.mkdirSync(projectB);
+					const root = await seedRoot(storage, projectA, dir.join("sessions"), "cut");
+					const texts: Record<"A" | "B" | "C", string> = { A: await storage.readText(root), B: "", C: "" };
+					const lastLine: unknown = JSON.parse(
+						texts.A.split("\n").find(line => line.includes("the last answer"))!,
+					);
+					if (!isRecord(lastLine) || typeof lastLine.id !== "string") throw new Error("the last answer has no id");
+					const lastId = lastLine.id;
+					const movedId = "b".repeat(lastId.length);
+					texts.B = texts.A.replace(lastId, movedId)
+						.replace(`"cwd":${JSON.stringify(projectA)}`, `"cwd":${JSON.stringify(projectB)}`)
+						.replace("the last answer", "the answer of B");
+					texts.C = texts.A.replace("the last answer", "the answer of C");
+					for (const text of [texts.B, texts.C]) expect(Buffer.byteLength(text)).toBe(Buffer.byteLength(texts.A));
+					expect(texts.B.includes(lastId) || !texts.B.includes(movedId)).toBe(false);
+					const publish = (text: string) => {
+						fs.writeFileSync(`${root}.next`, text);
+						fs.renameSync(`${root}.next`, root);
 					};
-					// The control that each replacement landed in a suffix read.
-					expect(suffixReads, JSON.stringify(seen)).toBeGreaterThanOrEqual(Math.max(1, last));
-					expect(await storage.readText(root)).toBe(last === 0 ? old : replacements[last - 1]!);
-					expect(seen).toEqual({ suffixReads, answer: true, recorded: project, runtime: project });
-				} finally {
-					spy.mockRestore();
-					await manager?.close();
-				}
+					const step = (name: string | undefined) => {
+						if (name === "B") publish(texts.B);
+						else if (name === "B, A aside") {
+							fs.renameSync(root, `${root}.a`);
+							publish(texts.B);
+						} else if (name === "A back") fs.renameSync(`${root}.a`, root);
+						else if (name === "a copy of A") publish(texts.A);
+						else if (name === "C") publish(texts.C);
+					};
+					using raced = raceCutRead(storage, root, race.at, {
+						into: () => step(race.into),
+						after: () => step(race.after),
+					});
+					let manager: SessionManager | undefined;
+					try {
+						if (how === "a switch") {
+							manager = SessionManager.create(dir.path(), dir.join("sessions"), storage, {
+								suppressBreadcrumb: true,
+							});
+							await manager.setSessionFile(root, { admit: true, claim: { waitMs: 0 } });
+						} else {
+							manager = await SessionManager.open(root, undefined, storage, {
+								throwIfMissing: how === "a strict open",
+								suppressBreadcrumb: true,
+							});
+						}
+						const disk = await storage.readText(root);
+						const tail = JSON.stringify(manager.getBranchFromCut().findLast(entry => entry.type === "message"));
+						const project = race.holds === "B" ? projectB : projectA;
+						const answer = { A: "the last answer", B: "the answer of B", C: "the answer of C" }[race.holds];
+						const added = manager.appendMessage({
+							role: "user",
+							content: "the next turn",
+							timestamp: Date.now(),
+						});
+						const flushed = await outcome(manager.flush());
+						const stored = (await storage.readText(root))
+							.split("\n")
+							.filter(Boolean)
+							.map(line => JSON.parse(line) as { id?: string; parentId?: string | null });
+						const entry = stored.find(row => row.id === added);
+						const seen = {
+							raced: { into: raced.into, after: raced.after },
+							disk: (["A", "B", "C"] as const).find(name => texts[name] === disk) ?? "another",
+							answer: tail.includes(answer),
+							recorded: path.basename(manager.getRecordedCwd() ?? ""),
+							runtime: path.basename(manager.getCwd()),
+							flushed,
+							appended: entry !== undefined,
+							parentInFile: entry !== undefined && stored.some(row => row.id === entry.parentId),
+							loaded: manager.isHistoryLoaded(),
+						};
+						expect(seen, JSON.stringify(seen)).toEqual({
+							// The control that the race landed in a read of the root from its cut.
+							raced: { into: true, after: true },
+							disk: race.holds,
+							answer: true,
+							recorded: path.basename(project),
+							runtime: path.basename(project),
+							flushed: "resolved",
+							appended: true,
+							parentInFile: true,
+							loaded: seen.loaded,
+						});
+					} finally {
+						await manager?.close();
+					}
+				});
+			}
+		}
+
+		/**
+		 * The read a resume makes from a cut is one read of one revision: the head and the bytes come from the file it
+		 * opened, whatever is published over the path after the head, and the revision it names is the one the path's
+		 * stat names until something writes or moves that file.
+		 */
+		it("a read with its head gives the head and the bytes of the one file it opened (file storage)", async () => {
+			using dir = TempDir.createSync("@omp-one-read-");
+			const storage = new FileSessionStorage();
+			const file = dir.join("one.jsonl");
+			const body = (name: string) => `HEAD-${name}\n${"x".repeat(2 * 1024 * 1024)}\nTAIL-${name}\n`;
+			fs.writeFileSync(file, body("A"));
+			const before = storage.statSync(file).revision;
+			const chunks = storage.readChunksWithHead(file, 1024, 7)[Symbol.asyncIterator]();
+			const first = await chunks.next();
+			const record = first.done || first.value instanceof Uint8Array ? undefined : first.value;
+			// B published over the path, A's own file kept aside, between the head and the bytes.
+			fs.renameSync(file, `${file}.a`);
+			fs.writeFileSync(`${file}.next`, body("B"));
+			fs.renameSync(`${file}.next`, file);
+			const parts: Uint8Array[] = [];
+			for (let next = await chunks.next(); !next.done; next = await chunks.next()) {
+				if (next.value instanceof Uint8Array) parts.push(next.value);
+			}
+			const replaced = storage.statSync(file).revision;
+			fs.renameSync(`${file}.a`, file);
+			const movedBack = storage.statSync(file).revision;
+			fs.appendFileSync(file, "appended\n");
+			expect({
+				head: record?.head ? Buffer.from(record.head).toString() : undefined,
+				named: record?.revision === before,
+				tail: Buffer.concat(parts).toString().endsWith("TAIL-A\n"),
+				replaced: replaced === before,
+				movedBack: movedBack === before,
+				appended: storage.statSync(file).revision === movedBack,
+			}).toEqual({ head: "HEAD-A\n", named: true, tail: true, replaced: false, movedBack: false, appended: false });
+		});
+
+		/**
+		 * The same on the other stores that read a cut with its head: another store rewrites the session to B between
+		 * the head and the bytes of a read, or to B and then back to A. The read fails as raced, or gives one
+		 * revision's head with that revision's bytes, never A's head with B's bytes; a read after it gives A.
+		 */
+		const ONE_READ_STORES = [
+			{ kind: "sqlite", url: "sqlite" },
+			{ kind: "postgres", url: process.env.OMP_TEST_SQL_POSTGRES_URL },
+			{ kind: "mysql", url: process.env.OMP_TEST_SQL_MYSQL_URL },
+			{ kind: "redis", url: process.env.OMP_TEST_REDIS_URL },
+		] as const;
+		for (const store of ONE_READ_STORES) {
+			for (const race of ["B", "B, then A again"] as const) {
+				const name = `a read with its head is of one revision on ${store.kind} storage: ${race}`;
+				it.skipIf(!store.url)(name, async () => {
+					await using cleanup = new AsyncDisposableStack();
+					let open: () => Promise<SessionStorage>;
+					if (store.kind === "redis") {
+						const client = new RedisClient(store.url ?? "");
+						const prefix = `omp-one-read:${crypto.randomUUID()}:`;
+						cleanup.defer(() => client.close());
+						cleanup.defer(async () => {
+							const keys = (await client.send("KEYS", [`${prefix}*`])) as string[];
+							if (keys.length > 0) await client.send("DEL", keys);
+						});
+						open = () => RedisSessionStorage.create({ client, prefix });
+					} else {
+						const db = cleanup.use(await openLeaseDb(store.kind, store.url ?? ""));
+						open = () => db.open({ claims: false });
+					}
+					const writer = await open();
+					const storage = await open();
+					cleanup.defer(async () => {
+						await writer.drain?.();
+						await storage.drain?.();
+					});
+					const file = "/sessions/one-read/one.jsonl";
+					const body = (name: string) =>
+						`HEAD-${name}\n${Array.from({ length: 64 }, (_, n) => `${name}${n} ${"x".repeat(32 * 1024)}\n`).join("")}TAIL-${name}\n`;
+					const write = async (name: string) => {
+						await writer.writeText(file, body(name));
+						await writer.drain?.();
+					};
+					await write("A");
+					await storage.refresh?.({ paths: [file] });
+					const read = async (racing: boolean) => {
+						const parts: Uint8Array[] = [];
+						let head: string | undefined;
+						try {
+							for await (const item of storage.readChunksWithHead!(file, 1024 * 1024, 7)) {
+								if (item instanceof Uint8Array) parts.push(item);
+								else {
+									head = item.head ? Buffer.from(item.head).toString().trim() : undefined;
+									if (racing) await write("B");
+									if (racing && race === "B, then A again") await write("A");
+								}
+							}
+						} catch (error) {
+							return error instanceof SessionReadConflictError ? "raced" : String(error);
+						}
+						const text = Buffer.concat(parts).toString();
+						const tail = text.endsWith("TAIL-A\n") ? "TAIL-A" : text.endsWith("TAIL-B\n") ? "TAIL-B" : "other";
+						return `${head} ${tail}`;
+					};
+					const raced = await read(true);
+					await write("A");
+					const after = await read(false);
+					expect(["raced", "HEAD-A TAIL-A", "HEAD-B TAIL-B"]).toContain(raced);
+					expect(after).toBe("HEAD-A TAIL-A");
+				});
+			}
+		}
+
+		/**
+		 * The settings preview draws every built-in composer shape through the live status line, with the stand-in
+		 * title it passes, and a bar configured with every segment (the prompt cache's among them) draws through its
+		 * native, ANSI and box paths: a session that answers no history read draws in each, and the prompt cache
+		 * segment reads its accessor through the guard.
+		 */
+		it("every settings preview shape and every configured segment draws a session without history", async () => {
+			using dir = TempDir.createSync("@omp-switch-previews-");
+			await using cleanup = new AsyncDisposableStack();
+			const storage = new FileSessionStorage();
+			const root = await seedRoot(storage, dir.path(), dir.join("sessions"), "cut");
+			const thrown: string[] = [];
+			const drawn: string[] = [];
+			const reads = { answered: 0, refused: 0 };
+			let titled = false;
+			const run = await switchInto(storage, dir, root, {
+				afterSwitch: async (_mode, session) => {
+					const manager = session.sessionManager;
+					expect(manager.isHistoryLoaded()).toBe(false);
+					const bar = new StatusLineComponent(session, statusLineHost);
+					let cacheReads = 0;
+					const cache = vi.spyOn(session, "getPromptCacheStatus").mockImplementation(() => {
+						cacheReads++;
+						manager.getUsageStatistics();
+						return undefined;
+					});
+					const watched = vi.spyOn(bar, "getTopBorder");
+					const draw = (label: string) => {
+						const calls: [string, () => unknown][] = [
+							["native", () => bar.describePreview()],
+							["ansi", () => bar.render(120)],
+							["box", () => bar.getTopBorder(120)],
+							...COMPOSER_SHAPE_VALUES.map(
+								shape =>
+									[`${shape} preview`, () => renderComposerShapePreview(shape, 120, bar)] as [
+										string,
+										() => unknown,
+									],
+							),
+						];
+						for (const [name, call] of calls) {
+							bar.invalidate();
+							try {
+								call();
+								drawn.push(`${label} ${name}`);
+							} catch (error) {
+								thrown.push(`${label} ${name}: ${error instanceof Error ? error.name : String(error)}`);
+							}
+						}
+					};
+					try {
+						bar.updateSettings({
+							...statusLineHost.getSettings(),
+							preset: "custom",
+							leftSegments: [...ALL_SEGMENT_IDS],
+							rightSegments: [],
+						});
+						draw("answered");
+						reads.answered = cacheReads;
+						setting = 2;
+						expect(() => manager.getUsageStatistics()).toThrow(SessionHistoryNotLoadedError);
+						draw("refused");
+						reads.refused = cacheReads - reads.answered;
+						// The previews' own stand-in title: the only titled draws here are theirs.
+						titled = watched.mock.calls.some(args => args[1] === "omp");
+					} finally {
+						setting = 1;
+						cache.mockRestore();
+						watched.mockRestore();
+						bar.dispose();
+					}
+				},
 			});
+			cleanup.defer(() => run.stop());
+			const shown = JSON.stringify({ thrown, drawn, reads, titled, errors: run.errors });
+			// The controls: every shape was drawn, the previews passed their title, and the cache segment read.
+			expect(drawn.length, shown).toBe(2 * (3 + COMPOSER_SHAPE_VALUES.length));
+			expect(titled, shown).toBe(true);
+			expect(reads.answered, shown).toBeGreaterThan(0);
+			expect(reads.refused, shown).toBeGreaterThan(0);
+			expect(thrown, shown).toEqual([]);
+			expect(run.errors, shown).toEqual([]);
+		}, 120_000);
+
+		/**
+		 * A switch into another session whose record its second admission refuses, read whole meanwhile: the status
+		 * line's context meter must not show the session left's answer (here 80,002 tokens it was charged), as a new
+		 * status line drawn at that moment shows none. Into another session, and into a copy under the same id.
+		 */
+		for (const copy of [false, true]) {
+			it(`a refused switch keeps no context meter of the session left: ${copy ? "a copy under the same id" : "another session"}`, async () => {
+				using dir = TempDir.createSync("@omp-switch-meter-");
+				await using cleanup = new AsyncDisposableStack();
+				const storage = new FileSessionStorage();
+				const a = await seedRoot(storage, dir.path(), dir.join("sessions"), "cut");
+				const b = copy
+					? dir.join("sessions", "copy.jsonl")
+					: await seedRoot(storage, dir.path(), dir.join("sessions"), "cut");
+				if (copy) fs.copyFileSync(a, b);
+				const writer = await SessionManager.open(a, dir.join("sessions"), storage, { suppressBreadcrumb: true });
+				const paid = reply("charge only A");
+				paid.usage.input = 80_001;
+				paid.usage.totalTokens = 80_002;
+				writer.appendMessage(paid);
+				await writer.close();
+				let seen: { previous: number; during: number; fresh: number; sameMeter: boolean } | undefined;
+				let show: (() => void) | undefined;
+				const whole = storage.readChunks.bind(storage);
+				let held = false;
+				vi.spyOn(storage, "readChunks").mockImplementation(((file: string, ...rest: unknown[]) => {
+					if (!held && file === b && changedAt) {
+						held = true;
+						show?.();
+					}
+					return Reflect.apply(whole, storage, [file, ...rest]);
+				}) as typeof storage.readChunks);
+				const run = await switchInto(storage, dir, a, {
+					afterSwitch: async (mode, session) => {
+						const previous = mode.statusLine.getCachedContextBreakdown().usedTokens;
+						mode.statusLine.describeComposerFacts();
+						show = () => {
+							const fresh = new StatusLineComponent(session, statusLineHost);
+							try {
+								seen = {
+									previous,
+									during: mode.statusLine.getCachedContextBreakdown().usedTokens,
+									fresh: fresh.getCachedContextBreakdown().usedTokens,
+									sameMeter:
+										JSON.stringify(mode.statusLine.describeComposerFacts().context) ===
+										JSON.stringify(fresh.describeComposerFacts().context),
+								};
+							} finally {
+								fresh.dispose();
+							}
+						};
+						change = "in a microtask of the second admission";
+						try {
+							expect(await session.switchSession(b, { keepModel: true })).toBe(true);
+						} finally {
+							change = "none";
+							setting = 1;
+						}
+					},
+				});
+				cleanup.defer(() => run.stop());
+				const shown = JSON.stringify({ seen, held, changedAt, errors: run.errors });
+				// The controls: the session left showed its charge, and the second admission's change forced a whole read.
+				expect(changedAt, shown).toBe("second admission");
+				expect(held, shown).toBe(true);
+				expect(seen?.previous, shown).toBeGreaterThan(70_000);
+				expect({ during: seen?.during, sameMeter: seen?.sameMeter }, shown).toEqual({
+					during: seen?.fresh,
+					sameMeter: true,
+				});
+				expect(run.errors, shown).toEqual([]);
+			}, 60_000);
+		}
+
+		/**
+		 * What stands in for a refused context read follows the branch: a leaf id that spells "root", or any other,
+		 * never names the reset leaf, and a session that cannot name its leaf keeps no answer for context use or the
+		 * prompt cache. On a real session read from its cut, through the guard and through a new status line.
+		 */
+		for (const kind of ["a leaf named leaf-a", "a leaf named root", "an adapter with no leaf getter"]) {
+			it(`a refused context read after a branch change stands in with nothing: ${kind}`, async () => {
+				using dir = TempDir.createSync("@omp-switch-leaf-");
+				await using cleanup = new AsyncDisposableStack();
+				const storage = new FileSessionStorage();
+				const root = await seedRoot(storage, dir.path(), dir.join("sessions"), "cut");
+				const lines = (await storage.readText(root)).split("\n");
+				const at = lines.findLastIndex(line => line.includes("the last answer"));
+				const leaf = kind === "a leaf named root" ? "root" : "leaf-a";
+				const message: unknown = JSON.parse(lines[at]!);
+				if (!isRecord(message) || !isRecord(message.message) || !isRecord(message.message.usage)) {
+					throw new Error("the last answer has no usage");
+				}
+				message.id = leaf;
+				message.message.usage.input = 80_001;
+				message.message.usage.totalTokens = 80_002;
+				lines[at] = JSON.stringify(message);
+				await storage.writeText(root, lines.join("\n"));
+				const seen: Record<string, unknown> = {};
+				const run = await switchInto(storage, dir, root, {
+					afterSwitch: async (_mode, session) => {
+						const manager = session.sessionManager;
+						expect(manager.isHistoryLoaded()).toBe(false);
+						const initial = manager.getLeafId();
+						manager.branch(leaf);
+						const adapter =
+							kind === "an adapter with no leaf getter"
+								? {
+										getJournal: () => manager.getJournal(),
+										readRevision: manager.readRevision,
+										bodyRevision: manager.bodyRevision,
+										isHistoryLoaded: () => manager.isHistoryLoaded(),
+									}
+								: manager;
+						const read = (what: "context" | "prompt cache") =>
+							statusLineHostModule.readSessionHistory(
+								adapter,
+								what,
+								() => {
+									if (setting === 2) throw new SessionHistoryNotLoadedError("read context");
+									return manager.getLeafId();
+								},
+								null,
+							);
+						const before = new StatusLineComponent(session, statusLineHost);
+						try {
+							seen.answered = [read("context"), read("prompt cache")];
+							seen.previous = before.getCachedContextBreakdown().usedTokens;
+							manager.resetLeaf();
+							setting = 2;
+							seen.refused = [read("context"), read("prompt cache")];
+							const fresh = new StatusLineComponent(session, statusLineHost);
+							seen.fresh = fresh.getCachedContextBreakdown().usedTokens;
+							seen.cached = before.getCachedContextBreakdown().usedTokens;
+							fresh.dispose();
+						} finally {
+							setting = 1;
+							before.dispose();
+							if (initial !== null) manager.branch(initial);
+						}
+					},
+				});
+				cleanup.defer(() => run.stop());
+				expect(seen, JSON.stringify(seen)).toEqual({
+					answered: [leaf, leaf],
+					previous: seen.previous,
+					refused: [null, null],
+					fresh: 0,
+					cached: 0,
+				});
+				expect(seen.previous as number).toBeGreaterThan(70_000);
+				expect(run.errors).toEqual([]);
+			}, 60_000);
 		}
 
 		/**
@@ -1055,7 +1532,7 @@ describe("a switch into a compacted root", () => {
 					const value = Reflect.get(target, property, target) as unknown;
 					if (typeof value !== "function") return value;
 					const call = value as (...a: unknown[]) => unknown;
-					if (property === "readChunks") {
+					if (property === "readChunks" || property === "readChunksWithHead") {
 						return (...args: unknown[]) => {
 							const chunks = call.apply(target, args) as AsyncIterable<Uint8Array>;
 							if (!holdOpen(args)) return chunks;

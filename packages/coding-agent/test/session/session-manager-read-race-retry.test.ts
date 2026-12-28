@@ -13,6 +13,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { ColdEntryStore } from "@oh-my-pi/pi-coding-agent/session/cold-entry-store";
 import { assertStoredSessionRange } from "@oh-my-pi/pi-coding-agent/session/session-entry-ranges";
+import type { SessionStorageChunk } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import { loadSessionFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { type ColdStoreStats, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
@@ -58,11 +59,12 @@ function fileMissing(file: string): Error {
  *
  * A stream from a byte past the start is a resume's suffix probe, a window
  * read back from the end to find the newest compaction
- * (`SessionManager.#readTranscriptTail`): it counts in `probes`, apart from
- * the load's `passes`, and `probeRaced` names the probes raced as above. A
- * resume reads those windows only from a storage that also reads an exact
- * stored range (`readBytesRange`, `canReadSessionTail`): this one reads the
- * same stored bytes its streams read, unraced and uncounted.
+ * (`SessionManager.#readTranscriptTail`, a `readChunksWithHead` that gives the
+ * head of the version it reads first): it counts in `probes`, apart from the
+ * load's `passes`, and `probeRaced` names the probes raced as above. A resume
+ * reads those windows only from a storage that also reads an exact stored
+ * range (`readBytesRange`, `canReadSessionTail`): this one reads the same
+ * stored bytes its streams read, unraced and uncounted.
  */
 class RacedStorage extends MemorySessionStorage {
 	passes = 0;
@@ -84,24 +86,39 @@ class RacedStorage extends MemorySessionStorage {
 		return Buffer.from(super.readTextSync(path), "utf8");
 	}
 
-	/** Both views read the stored text, which holds its own title; the stored view takes a limit. */
-	async *readChunks(path: string, fromByte = 0, view?: "stored", maxBytes?: number): AsyncGenerator<Uint8Array> {
-		// A probe: its own count and race rule. A load pass: the pass's.
-		let raced: boolean;
+	/** A probe (a stream from past the start) counts and races as a probe; any other stream as a load pass. */
+	#raced(fromByte: number): boolean {
 		if (fromByte > 0) {
+			// Counted first: an optional call skips its arguments when there is no rule.
 			const probe = ++this.probes;
-			raced = this.probeRaced?.(probe) ?? false;
-		} else {
-			const pass = ++this.passes;
-			this.onPass?.(pass);
-			raced = this.raced(pass);
+			return this.probeRaced?.(probe) ?? false;
 		}
-		const end = view === "stored" && maxBytes !== undefined ? fromByte + maxBytes : undefined;
-		const bytes = this.#storedBytes(path).subarray(fromByte, end);
+		const pass = ++this.passes;
+		this.onPass?.(pass);
+		return this.raced(pass);
+	}
+
+	/** `bytes` 1 MiB at a time, failing after the first chunk when `raced`. */
+	async *#windows(path: string, bytes: Buffer, raced: boolean): AsyncGenerator<Uint8Array> {
 		for (let start = 0; start < bytes.byteLength; start += MiB) {
 			if (start > 0 && raced) throw this.conflict ? await this.conflict(path) : new SessionReadConflictError(path);
 			yield bytes.subarray(start, start + MiB);
 		}
+	}
+
+	/** Both views read the stored text, which holds its own title; the stored view takes a limit. */
+	async *readChunks(path: string, fromByte = 0, view?: "stored", maxBytes?: number): AsyncGenerator<Uint8Array> {
+		const raced = this.#raced(fromByte);
+		const end = view === "stored" && maxBytes !== undefined ? fromByte + maxBytes : undefined;
+		yield* this.#windows(path, this.#storedBytes(path).subarray(fromByte, end), raced);
+	}
+
+	/** A resume's read of a cut: one version's first `headBytes` bytes, then its bytes from `fromByte`, as a probe. */
+	async *readChunksWithHead(path: string, fromByte: number, headBytes: number): AsyncGenerator<SessionStorageChunk> {
+		const raced = this.#raced(fromByte);
+		const stored = this.#storedBytes(path);
+		yield { title: undefined, head: stored.subarray(0, headBytes) };
+		yield* this.#windows(path, stored.subarray(fromByte), raced);
 	}
 
 	/** Only `[start, start + bytes)` of the stored bytes, fewer past their end, as file storage reads a range. */

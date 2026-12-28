@@ -2180,8 +2180,23 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 	 * bytes asks its only window for a byte past any session's end, so the
 	 * script reads the size, the generation and the title and no byte. The
 	 * checks above compare the windows as fetched, those bytes included.
+	 *
+	 * With `headBytes` ({@link SessionStorage.readChunksWithHead}) one window
+	 * first reads the session's first `headBytes` bytes (fewer where a
+	 * character would be cut) with its generation, and the start record gives
+	 * them (`head`) only when the read's first window finds that generation: a
+	 * full write between the two fails the read with
+	 * {@link SessionReadConflictError}, and the later windows hold to the same
+	 * generation as above, so the head and the bytes come from one session. A
+	 * session no generation names (an earlier version wrote it last) gives no
+	 * head, and its reader reads it whole.
 	 */
-	async *readChunks(path: string, fromByte: number, maxBytes?: number): AsyncGenerator<SessionStorageChunk> {
+	async *readChunks(
+		path: string,
+		fromByte: number,
+		maxBytes?: number,
+		headBytes?: number,
+	): AsyncGenerator<SessionStorageChunk> {
 		const key = this.#fileKey(path);
 		const base = [key, this.#metaKey(), this.#generationKey(), this.#titleMetaKey()];
 		const wide = [...base, this.#sizesKey(), this.#markKey(), this.#idsKey(), this.#idOrderKey(), this.#pathsKey()];
@@ -2193,6 +2208,22 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 		// Whether this read's first window found this user limited to the base's keys: the rest go narrow at once.
 		let refused = false;
 		try {
+			// The session's first bytes and the generation they were read at, for a read asked for them.
+			let head: { bytes: Uint8Array; generation: string } | undefined;
+			if (headBytes !== undefined) {
+				const window = await this.#read(
+					READ_WINDOW_SCRIPT,
+					wide,
+					base,
+					["0", String(Math.max(1, Math.min(READ_WINDOW_BYTES, Math.trunc(headBytes)))), "", path],
+					true,
+				);
+				refused = window.refused;
+				if (!Array.isArray(window.reply)) throw enoent(path);
+				const generation = String(window.reply[1]);
+				const bytes = Buffer.from(String(window.reply[4]), "utf8");
+				if (generation !== UNVERSIONED) head = { bytes: bytes.subarray(0, Number(window.reply[2])), generation };
+			}
 			let at = Math.max(0, Math.trunc(fromByte));
 			// The byte a read with a limit yields none from.
 			const limit = maxBytes === undefined ? undefined : at + maxBytes;
@@ -2221,10 +2252,13 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 				const size = Number(reply[0]);
 				const generation = String(reply[1]);
 				if (first === undefined) {
+					// A full write since the head was read: the head is another session's.
+					if (head && generation !== head.generation) throw new SessionReadConflictError(path);
 					first = { stop: size, generation, title: reply[6] };
 					yield {
 						title: decodeTitleMeta(first.title),
 						stored: { size, mtimeMs: storedMtime(reply[7], Date.now()) },
+						...(head ? { head: head.bytes } : {}),
 					};
 				} else if (size < first.stop || generation !== first.generation) {
 					// Without a token at either window both read `UNVERSIONED`, and the check at the read's end decides.
