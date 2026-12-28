@@ -269,21 +269,29 @@ describe.skipIf(noJournalGate)("publish lock OS gate beside a journal", () => {
 		});
 	}
 
-	// Between the check that the journal is writable and the claim of its lock, the directory takes new entries
-	// again and the journal is deleted: the claim must not create an empty journal and write a title into it.
-	it("refuses the journal's lock once the journal is gone, and creates no journal", async () => {
-		const sessionPath = readOnlyJournal(serializeTitleSlot(before) + body, false);
+	/**
+	 * Between the check that the journal `sessionPath` is writable and the claim of its lock, the directory takes new
+	 * entries again and the journal is deleted. Counts the checks.
+	 */
+	function deleteJournalAfterWritableCheck(sessionPath: string): { checked: number } {
+		const checks = { checked: 0 };
 		const realAccessSync = fs.accessSync;
-		let checked = 0;
 		vi.spyOn(fs, "accessSync").mockImplementation(((target: fs.PathLike, mode?: number) => {
 			Reflect.apply(realAccessSync, fs, [target, mode]);
 			if (target !== sessionPath || mode !== fs.constants.W_OK) return;
-			checked++;
+			checks.checked++;
 			fs.chmodSync(tempDir, 0o755);
 			fs.unlinkSync(sessionPath);
 		}) as typeof fs.accessSync);
+		return checks;
+	}
+
+	// The journal goes before its claim: the claim must not create an empty journal and write a title into it.
+	it("refuses the journal's lock once the journal is gone, and creates no journal", async () => {
+		const sessionPath = readOnlyJournal(serializeTitleSlot(before) + body, false);
+		const deleted = deleteJournalAfterWritableCheck(sessionPath);
 		await expect(new FileSessionStorage().updateSessionTitle(sessionPath, after)).rejects.toThrow("ENOENT");
-		expect(checked).toBe(1);
+		expect(deleted.checked).toBe(1);
 		expect(fs.existsSync(sessionPath)).toBe(false);
 	});
 
@@ -302,11 +310,14 @@ describe.skipIf(noJournalGate)("publish lock OS gate beside a journal", () => {
 		return claims;
 	}
 
-	/** The error code a title update fails with, or "resolved". */
-	function titleUpdateOutcome(sessionPath: string): Promise<string> {
+	/** The error code and message a title update fails with, or the code "resolved". */
+	function titleUpdateOutcome(sessionPath: string): Promise<{ code: string; message: string }> {
 		return new FileSessionStorage().updateSessionTitle(sessionPath, after).then(
-			() => "resolved",
-			(err: unknown) => (err as NodeJS.ErrnoException).code ?? String(err),
+			() => ({ code: "resolved", message: "" }),
+			(err: unknown) => ({
+				code: (err as NodeJS.ErrnoException).code ?? String(err),
+				message: err instanceof Error ? err.message : String(err),
+			}),
 		);
 	}
 
@@ -316,18 +327,23 @@ describe.skipIf(noJournalGate)("publish lock OS gate beside a journal", () => {
 		const sessionPath = readOnlyJournal(serializeTitleSlot(before) + body, true);
 		fs.chmodSync(gateFileOf(sessionPath), 0o000);
 		const claims = countJournalClaims(sessionPath);
-		const code = await titleUpdateOutcome(sessionPath);
+		const { code } = await titleUpdateOutcome(sessionPath);
 		expect({ code, journalClaims: claims.count }).toEqual({ code: "EACCES", journalClaims: 0 });
 		expect(fs.readFileSync(sessionPath, "utf8")).toBe(serializeTitleSlot(before) + body);
 	});
 
-	// A journal this process may not write gets no journal claim either: the gate file's own error comes back.
+	// A journal this process may not write gets no journal claim either: the gate file's own error comes back, and
+	// it names the gate file. A claim of the journal would fail with the journal's own EACCES.
 	it("refuses beside a journal it may not write, without claiming the journal", async () => {
 		const sessionPath = readOnlyJournal(serializeTitleSlot(before) + body, false);
 		fs.chmodSync(sessionPath, 0o400);
 		const claims = countJournalClaims(sessionPath);
-		const code = await titleUpdateOutcome(sessionPath);
-		expect({ code, journalClaims: claims.count }).toEqual({ code: "EACCES", journalClaims: 0 });
+		const { code, message } = await titleUpdateOutcome(sessionPath);
+		expect({ code, message, journalClaims: claims.count }).toEqual({
+			code: "EACCES",
+			message: expect.stringContaining(path.basename(gateFileOf(sessionPath))),
+			journalClaims: 0,
+		});
 		expect(fs.readFileSync(sessionPath, "utf8")).toBe(serializeTitleSlot(before) + body);
 	});
 
@@ -358,5 +374,27 @@ describe.skipIf(noJournalGate)("publish lock OS gate beside a journal", () => {
 		expect(claims.count).toBe(1);
 		expect(seen).toEqual([{ gateFree: false, journalFree: true }]);
 		expect(fs.readFileSync(sessionPath, "utf8")).toBe(serializeTitleSlot(after) + body);
+	});
+
+	// A writer's open meets the journal gone between the writable check and the claim, and a directory that takes new
+	// entries again: the journal claim gives way, and the next attempt claims the gate file there. The writer then
+	// opens as in any directory that takes new entries.
+	it("claims the gate file on the next attempt when the journal goes before its claim", async () => {
+		const sessionPath = readOnlyJournal("before\n", false);
+		const deleted = deleteJournalAfterWritableCheck(sessionPath);
+		const claims = countJournalClaims(sessionPath);
+		const writer = new FileSessionStorage().openWriter(sessionPath);
+		try {
+			await writer.append("after\n");
+		} finally {
+			await writer.close();
+		}
+		const gateFile = fs.existsSync(gateFileOf(sessionPath));
+		expect({ checked: deleted.checked, journalClaims: claims.count, gateFile }).toEqual({
+			checked: 1,
+			journalClaims: 1,
+			gateFile: true,
+		});
+		expect(fs.readFileSync(sessionPath, "utf8")).toBe("after\n");
 	});
 });
