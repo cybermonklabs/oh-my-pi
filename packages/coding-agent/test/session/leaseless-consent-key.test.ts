@@ -5,13 +5,21 @@
  * path-aimed rename or custom-entry append) re-checks that the key still holds that session, and is refused, with
  * nothing written and no move to a sibling, when it does not.
  *
+ * The tree's consent (a subagent transcript under a journal this thread holds) covers, at each key in the tree, only
+ * the session a writer of this thread created there: a key another process stored a session at, or one whose
+ * session was replaced since, is refused as any resume without the opt-in is.
+ *
  * One process; a second Redis store under the same prefix stands for the other omp process.
  */
 import { afterEach, describe, expect, it, setDefaultTimeout } from "bun:test";
 import * as path from "node:path";
 import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { defaultSessionStorage, setDefaultSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import {
+	defaultSessionStorage,
+	type SessionStorage,
+	setDefaultSessionStorage,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { RedisClient } from "bun";
 import { transcript } from "./sql-session-lease-fixture";
@@ -24,6 +32,15 @@ const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
 	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
+
+function refusal(id: string): string {
+	return (
+		`Session ${id} cannot be resumed: its session store takes no ownership lease, so another omp process could ` +
+		`write the same session. To open it anyway, pass --allow-unleased-resume to the command that opens ` +
+		`it, or set allowUnleasedResume to true in the RPC command, the ACP request's _meta or the SDK call. ` +
+		`Each command that opens a session names the flag in its own help.`
+	);
+}
 
 async function sharedStore(prefix: string): Promise<RedisSessionStorage> {
 	const client = new RedisClient(REDIS_URL);
@@ -82,6 +99,29 @@ async function resumedWithOptIn() {
 		return { other, body };
 	};
 	return { dir, prefix, storage, id, file, manager, storeElsewhere };
+}
+
+/** A turn with an answer, so the session is kept (a session with only a draft is dropped at a close). */
+async function appendTurn(manager: SessionManager): Promise<void> {
+	manager.appendMessage({ role: "user", content: "a turn", timestamp: Date.now() });
+	manager.appendMessage({
+		role: "assistant",
+		content: [{ type: "text", text: "an answer" }],
+		api: "openai-completions",
+		provider: "loopback",
+		model: "default-model",
+		usage: {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		stopReason: "stop",
+		timestamp: Date.now(),
+	});
+	await manager.flush();
 }
 
 /** The keys the store holds under `dir`. */
@@ -161,5 +201,93 @@ describe.skipIf(!REDIS_URL)("writes through an opt-in, once another process stor
 		await manager.close().catch(() => undefined);
 		expect(await freshRead(prefix, file)).toBe(body);
 		expect(await keysUnder(prefix, path.dirname(file))).toEqual(keysBefore);
+	});
+});
+
+describe.skipIf(!REDIS_URL)("a transcript under a tree resumed with an opt-in", () => {
+	/** A subagent transcript a writer of this thread creates under the held tree, written and closed. */
+	async function createdChild(storage: SessionStorage, cwd: string, childDir: string) {
+		const child = SessionManager.create(cwd, childDir, storage);
+		child.claimForWriting({ entryPoint: true });
+		await appendTurn(child);
+		const created = { id: child.getSessionId(), file: child.getSessionFile() ?? "" };
+		await child.close();
+		return created;
+	}
+
+	it("revives a transcript this thread created there, and refuses it once another process replaced it", async () => {
+		// The control for the rows below: the tree still vouches for this thread's own transcript.
+		const { dir, prefix, storage, file, storeElsewhere } = await resumedWithOptIn();
+		const childDir = file.slice(0, -".jsonl".length);
+		const own = await createdChild(storage, dir.path(), childDir);
+		const revived = await SessionManager.open(own.file, undefined, storage, { suppressBreadcrumb: true });
+		cleanups.push(() => revived.close().catch(() => undefined));
+		expect(() => revived.claimForWriting({ entryPoint: true })).not.toThrow();
+		revived.appendCustomEntry("revived-turn", {});
+		await revived.flush();
+		expect((await freshRead(prefix, own.file)) ?? "").toContain("revived-turn");
+
+		// Another process stores a session at that key: the revived manager's next write is refused, and so is a
+		// path-aimed append for the session now there.
+		const { other, body } = await storeElsewhere(own.file);
+		revived.appendCustomEntry("for-the-child-only", {});
+		const failure = await revived.flush().then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+		expect((failure as Error | undefined)?.name).toBe("SessionKeyReplacedError");
+		expect(
+			await SessionManager.appendCustomEntriesToFile(other, own.file, [{ customType: "probe", data: {} }], storage),
+		).toBe("refused");
+		expect(await freshRead(prefix, own.file)).toBe(body);
+		await revived.close().catch(() => undefined);
+
+		// A later revive of the key finds another session than the one created there: refused.
+		const again = await SessionManager.open(own.file, undefined, storage, { suppressBreadcrumb: true });
+		cleanups.push(() => again.close().catch(() => undefined));
+		expect(() => again.claimForWriting({ entryPoint: true })).toThrow(refusal(other));
+	});
+
+	it("refuses a switch onto a key another process stored a session at", async () => {
+		const { dir, prefix, storage, file, storeElsewhere } = await resumedWithOptIn();
+		const target = `${file.slice(0, -".jsonl".length)}/child.jsonl`;
+		const { other, body } = await storeElsewhere(target);
+		const second = SessionManager.create(dir.path(), path.dirname(file), storage);
+		cleanups.push(() => second.close().catch(() => undefined));
+		second.claimForWriting({ entryPoint: true });
+		await expect(second.setSessionFile(target, { entryPoint: true })).rejects.toThrow(refusal(other));
+		expect(second.getSessionId()).not.toBe(other);
+		expect(await freshRead(prefix, target)).toBe(body);
+	});
+
+	it("refuses an open of a key another process stored a session at", async () => {
+		const { prefix, storage, file, storeElsewhere } = await resumedWithOptIn();
+		const target = `${file.slice(0, -".jsonl".length)}/child.jsonl`;
+		const { other, body } = await storeElsewhere(target);
+		const opened = await SessionManager.open(target, undefined, storage, { suppressBreadcrumb: true });
+		cleanups.push(() => opened.close().catch(() => undefined));
+		expect(() => opened.claimForWriting({ entryPoint: true })).toThrow(refusal(other));
+		expect(await freshRead(prefix, target)).toBe(body);
+	});
+
+	it("refuses a path-aimed append to a key another process stored a session at", async () => {
+		const { prefix, storage, file, storeElsewhere } = await resumedWithOptIn();
+		const target = `${file.slice(0, -".jsonl".length)}/child.jsonl`;
+		const { other, body } = await storeElsewhere(target);
+		expect(
+			await SessionManager.appendCustomEntriesToFile(other, target, [{ customType: "probe", data: {} }], storage),
+		).toBe("refused");
+		expect(await freshRead(prefix, target)).toBe(body);
+	});
+
+	it("refuses an open of such a key after the root's manager closed", async () => {
+		const { prefix, storage, file, manager, storeElsewhere } = await resumedWithOptIn();
+		const target = `${file.slice(0, -".jsonl".length)}/child.jsonl`;
+		const { other, body } = await storeElsewhere(target);
+		await manager.close();
+		const opened = await SessionManager.open(target, undefined, storage, { suppressBreadcrumb: true });
+		cleanups.push(() => opened.close().catch(() => undefined));
+		expect(() => opened.claimForWriting({ entryPoint: true })).toThrow(refusal(other));
+		expect(await freshRead(prefix, target)).toBe(body);
 	});
 });

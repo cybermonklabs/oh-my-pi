@@ -544,7 +544,21 @@ describe.skipIf(!REDIS_URL)("a subagent transcript on a store that takes no owne
 		return { manager, childDir: rootFile.slice(0, -".jsonl".length) };
 	}
 
+	/**
+	 * A transcript a writer of this thread creates under `childDir`, as a subagent's session does: the tree's consent
+	 * covers it, at its key, for as long as the key holds it.
+	 */
 	async function child(storage: SessionStorage, childDir: string): Promise<{ id: string; file: string }> {
+		const created = SessionManager.create(childDir, childDir, storage);
+		created.claimForWriting({ entryPoint: true });
+		await appendTurn(created);
+		const result = { id: created.getSessionId(), file: created.getSessionFile() ?? "" };
+		await created.close();
+		return result;
+	}
+
+	/** A transcript another omp process stored under `childDir`: no writer of this thread created it. */
+	async function foreignChild(storage: SessionStorage, childDir: string): Promise<{ id: string; file: string }> {
 		const id = Bun.randomUUIDv7();
 		const file = path.join(childDir, `0-task.jsonl`);
 		storage.ensureDirSync(childDir);
@@ -585,7 +599,7 @@ describe.skipIf(!REDIS_URL)("a subagent transcript on a store that takes no owne
 		const root = await heldRoot(storage, dir, false);
 		const own = await child(storage, root.childDir);
 		const foreignRoot = await stored(storage, dir.path());
-		const foreign = await child(storage, foreignRoot.file.slice(0, -".jsonl".length));
+		const foreign = await foreignChild(storage, foreignRoot.file.slice(0, -".jsonl".length));
 		await root.manager.newSession();
 
 		const mine = await SessionManager.open(own.file, undefined, storage, { suppressBreadcrumb: true });
@@ -605,7 +619,7 @@ describe.skipIf(!REDIS_URL)("a subagent transcript on a store that takes no owne
 		// A root this process holds on the same store, which the transcript is not under.
 		await heldRoot(storage, dir, false);
 		const otherRoot = await stored(storage, dir.path());
-		const sub = await child(storage, otherRoot.file.slice(0, -".jsonl".length));
+		const sub = await foreignChild(storage, otherRoot.file.slice(0, -".jsonl".length));
 		const revived = await SessionManager.open(sub.file, undefined, storage, { suppressBreadcrumb: true });
 		cleanups.push(() => revived.close());
 		expect(() => revived.claimForWriting({ entryPoint: true })).toThrow(refusal(sub.id));
@@ -616,7 +630,7 @@ describe.skipIf(!REDIS_URL)("a subagent transcript on a store that takes no owne
 		const storage = await sharedStore();
 		const root = await heldRoot(storage, dir, true);
 		const otherStore = await sharedStore();
-		const sub = await child(otherStore, root.childDir);
+		const sub = await foreignChild(otherStore, root.childDir);
 		const revived = await SessionManager.open(sub.file, undefined, otherStore, { suppressBreadcrumb: true });
 		cleanups.push(() => revived.close());
 		expect(() => revived.claimForWriting({ entryPoint: true })).toThrow(refusal(sub.id));
