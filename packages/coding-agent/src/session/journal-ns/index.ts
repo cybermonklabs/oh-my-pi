@@ -64,7 +64,6 @@ export {
 	sealStage,
 	sealStageSync,
 } from "./stage";
-export type { MutationReceipt, ProducerCapability, ProducerScope } from "./tree/types";
 export {
 	acquirePreparedBinding,
 	appendOwned,
@@ -80,3 +79,48 @@ export {
 	updateTitleOwned,
 	type WriterBinding,
 } from "./writer";
+export { resolveTreeIntents, withGatesResolving } from "./tree/file-store";
+export {
+	admitProducer,
+	beginTreeOperation,
+	certifyTreeSpend,
+	checkCoverage,
+	classifySlotScope,
+	commitJournalMutation,
+	forkTree,
+	placeOrPay,
+	readSettledFrontier,
+	readTreeScope,
+	rebindProducer,
+	recordObservation,
+	reserveCapture,
+	resolveTreeBinding,
+	retainFrontier,
+	retargetTree,
+	retireMark,
+	sealSourceScope,
+	settleProducer,
+	treeStoreFor,
+} from "./tree/ops";
+export {
+	type CaptureReservation,
+	type CoverageResult,
+	type LegacyCause,
+	type MutationReceipt,
+	type Obligation,
+	type PaymentReceipt,
+	type ProducerCapability,
+	type ProducerRecord,
+	type ProducerScope,
+	type RetainedRef,
+	type ScopeCertificate,
+	type ScopeChainEntry,
+	type SlotScope,
+	type SourceScope,
+	type StoreNamespace,
+	TREE_TOKEN_FIELD,
+	type TreeBinding,
+	type TreeRecord,
+	type TreeSpend,
+	type TreeStore,
+} from "./tree/types";

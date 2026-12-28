@@ -67,6 +67,8 @@ import { type ByteProof, proofOfBytes, sameProof } from "./proof";
 import { holdsReservation, type IdReservation } from "./reservation";
 import { acquireSlotLease, probeSlotLease } from "./slots";
 import { checkSealedStage, type SealedStage, type StageState } from "./stage";
+import { fileAdmissionCheck } from "./tree/file-store";
+import type { CapabilityState, ProducerCapability } from "./tree/types";
 import { bindPublished, type WriterBinding } from "./writer";
 
 /**
@@ -102,6 +104,8 @@ export type PublishIntent =
 			readonly sessionId: string;
 			readonly reservation: IdReservation;
 			readonly reason: JournalReason;
+			/** L1: the current capability of a managed child, checked in this commit (`not-admitted` otherwise). */
+			readonly admission?: ProducerCapability;
 			readonly bind?: "owner";
 			readonly backup?: BackupCandidate;
 	  }
@@ -603,6 +607,7 @@ function publishSlot(
 	target: FamilyRef,
 	sealed: SealedStage | null,
 	intent: SlotIntent,
+	rebindOperationId?: string,
 ): PublishReceipt | NsRefusal {
 	if (target.entry !== SLOT_ENTRY[intent.kind]) return { kind: "protected", path: target.path, entry: target.entry };
 	const state = checkSealedStage(target, sealed);
@@ -610,6 +615,8 @@ function publishSlot(
 	const stage = sealed!;
 	const planned = planIntent(gates, target, state, stage, intent);
 	if (isRefusal(planned)) return planned;
+	const admitted = intent.kind === "journal" ? admissionUnderGates(gates, target, intent, rebindOperationId) : {};
+	if (isRefusal(admitted)) return admitted;
 	const domain = domainUnderGate(gates, target);
 	const alternate = checkAlternate(domain, target, intent);
 	if (alternate) return alternate;
@@ -661,7 +668,7 @@ function publishSlot(
 		domain,
 		slot,
 		decided.record,
-		{ ...bodyOf(decided.record), disposition: "create-pending", intent: createIntent },
+		{ ...bodyOf(decided.record), disposition: "create-pending", intent: createIntent, ...admitted },
 		operationId,
 	);
 	if (isRefusal(pending)) return fail(pending);
@@ -810,7 +817,7 @@ export function publishMoveStage(
 	gates: GateToken,
 	target: FamilyRef,
 	sealed: SealedStage,
-	move: { readonly operationId: string; readonly sessionId: string },
+	move: { readonly operationId: string; readonly sessionId: string; readonly capability?: CapabilityState },
 ): MovePublication | NsRefusal {
 	if (!gateCovers(gates, target)) throw new JournalNsUsageError(`the gate token does not cover ${target.path}`);
 	if (target.entry !== "journal") return { kind: "protected", path: target.path, entry: target.entry };
@@ -856,7 +863,12 @@ export function publishMoveStage(
 		stage: { path: state.file, identity: sealed.identity },
 		previous: read.disposition,
 	};
-	const body = { ...bodyOf(read), disposition: "create-pending" as const, intent: createIntent };
+	const body = {
+		...bodyOf(read),
+		disposition: "create-pending" as const,
+		intent: createIntent,
+		...(move.capability ? { capability: move.capability } : {}),
+	};
 	const pending = writeDecision(domain, slot, read, body, operationId);
 	if (isRefusal(pending)) return pending;
 	journalNsHooks().afterIntent?.(target.path);
@@ -886,6 +898,37 @@ export function publishMoveStage(
 		return needsRecovery(target.path, `the publication is not settled (${settled.kind})`, [target.path]);
 	}
 	return { receipt: receiptOf(target, settled), record: settled, singleLink };
+}
+
+/**
+ * The L1 check of a journal publication (D.6), under the caller's gates and before any allocation: `classifySlotScope`
+ * on the physical route, then the capability against every scope record of the re-derived chain. Returns the
+ * capability state the slot's decision record keeps, so the writer's next append reads it.
+ */
+function admissionUnderGates(
+	gates: GateToken,
+	target: FamilyRef,
+	intent: Extract<PublishIntent, { readonly kind: "journal" }>,
+	rebindOperationId: string | undefined,
+): { readonly capability?: CapabilityState } | NsRefusal {
+	const checked = fileAdmissionCheck(gates, target, intent.admission, rebindOperationId);
+	if (!isRefusal(checked)) journalNsHooks().treeStep?.("admission-checked", target.path);
+	return checked;
+}
+
+/**
+ * The destination publication inside a move that prepared a rebind (D.6 "A rebinding entry"): the only publication a
+ * `rebinding` producer entry admits, the one whose move operation ID it names. Not exported from `index.ts`.
+ */
+export function publishAbsentForRebind(
+	gates: GateToken,
+	target: FamilyRef,
+	source: SealedStage,
+	intent: Extract<PublishIntent, { readonly kind: "journal" }>,
+	rebindOperationId: string,
+): PublishReceipt | NsRefusal {
+	if (!gateCovers(gates, target)) throw new JournalNsUsageError(`the gate token does not cover ${target.path}`);
+	return publishSlot(gates, target, source, intent, rebindOperationId);
 }
 
 export interface RecoverExpectation {

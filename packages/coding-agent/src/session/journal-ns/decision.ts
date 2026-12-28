@@ -577,6 +577,8 @@ function successorBody(next: unknown, current: DecisionRecord): DecisionBody | s
 	if (current.pendingTreeIntent) body.pendingTreeIntent = current.pendingTreeIntent;
 	// A move record is written and cleared only by the move module: an update keeps the current one.
 	if (current.move) body.move = current.move;
+	// The capability state is written only by the tree ledger's guarded commits (L1): an update keeps it.
+	if (current.capability) body.capability = current.capability;
 	const candidate = body as unknown as DecisionBody;
 	return bodyProblem(candidate) ?? candidate;
 }

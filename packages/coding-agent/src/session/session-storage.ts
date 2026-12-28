@@ -19,6 +19,7 @@ import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
 import { toError } from "@oh-my-pi/pi-utils/type-guards";
 import { inflateArchivedBytes, isArchivedSessionPath } from "./session-archive";
 import type { SessionBlobTier } from "./blob-store";
+import type { MemoryJournalNsMap } from "./journal-ns/tree/memory-store";
 import type {
 	SessionStorageChunk,
 	SessionStorageFullRead,
@@ -4323,6 +4324,36 @@ export class MemorySessionStorage implements SessionStorage {
 	#files = new Map<string, MemoryFileEntry>();
 	/** The spend summary each entry's last write published ({@link readSpend}); a rename keeps the entry and it. */
 	#spend = new WeakMap<MemoryFileEntry, SessionSpend>();
+	/** The journal-ns tree ledger's maps, kept beside the backing map and gone with it. */
+	#journalNsLedger = new Map<string, unknown>();
+	/** Each path's journal incarnation: kept across appends and rewrites, dropped by an unlink or a rename. */
+	#incarnations = new Map<string, string>();
+
+	/**
+	 * The journal-ns tree ledger's view of this store (build plan D.11, memory): the backing map is the namespace,
+	 * every key is an exact string, and the ledger lives and dies with the map.
+	 */
+	journalNsMap(): MemoryJournalNsMap {
+		return {
+			map: this.#files,
+			ledger: this.#journalNsLedger,
+			keys: () => [...this.#files.keys()],
+			read: key => {
+				const entry = this.#files.get(key);
+				return entry ? materializeMemoryEntry(entry) : undefined;
+			},
+			incarnation: key => {
+				if (!this.#files.has(key)) return undefined;
+				let incarnation = this.#incarnations.get(key);
+				if (!incarnation) {
+					incarnation = crypto.randomUUID();
+					this.#incarnations.set(key, incarnation);
+				}
+				return incarnation;
+			},
+			append: (key, text) => this.appendSync(key, text),
+		};
+	}
 
 	#requireEntry(path: string): MemoryFileEntry {
 		const entry = this.#files.get(path);
@@ -4496,11 +4527,14 @@ export class MemorySessionStorage implements SessionStorage {
 		if (!entry) return Promise.reject(memoryFileNotFound(path));
 		this.#files.set(nextPath, entry);
 		this.#files.delete(path);
+		this.#incarnations.delete(path);
+		this.#incarnations.delete(nextPath);
 		return Promise.resolve();
 	}
 
 	unlink(path: string): Promise<void> {
 		this.#files.delete(path);
+		this.#incarnations.delete(path);
 		return Promise.resolve();
 	}
 	deleteSessionWithArtifacts(_sessionPath: string): Promise<void> {

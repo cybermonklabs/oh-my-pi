@@ -15,10 +15,12 @@ import {
 	type FamilyRef,
 	type IdReservation,
 	isRefusal,
+	type ProducerCapability,
 	type PublishReceipt,
 	publishAbsent,
 	releaseStage,
 	reserveSessionId,
+	resolveDirectory,
 	resolveFamily,
 	type SealedStage,
 	sealStageSync,
@@ -160,19 +162,32 @@ export function sealedStage(target: FamilyRef | { readonly dir: string }, bytes:
 
 /**
  * Publish `bytes` (by default the bare header) as journal `sessionId` at `file` through `publishAbsent`, holding the
- * ID's reservation for the publication only; a refusal fails the row.
+ * ID's reservation for the publication only; a refusal fails the row. A managed child passes its `admission`, and
+ * the publication then also holds the gate of every scope directory the capability names.
  */
 export function publishJournal(
 	file: string,
 	sessionId: string,
 	bytes: string = sessionHeader(sessionId),
+	admission?: ProducerCapability,
 ): PublishReceipt {
 	const family = mutableFamily(file);
+	const scopeDirs = (admission?.scopes ?? []).map(scope => {
+		const ref = resolveDirectory(path.dirname(scope.rootKey), "mutate");
+		if (isRefusal(ref)) throw new Error(`${scope.rootKey}: ${JSON.stringify(ref)}`);
+		return ref;
+	});
 	const reservation = reserved(sessionId);
 	const sealed = sealedStage(family, bytes);
 	try {
-		const receipt = tryWithGates([family], gates =>
-			publishAbsent(gates, family, sealed, { kind: "journal", sessionId, reservation, reason: "create" }),
+		const receipt = tryWithGates([family, ...scopeDirs], gates =>
+			publishAbsent(gates, family, sealed, {
+				kind: "journal",
+				sessionId,
+				reservation,
+				reason: "create",
+				...(admission ? { admission } : {}),
+			}),
 		);
 		if (isRefusal(receipt)) throw new Error(`${file} not published: ${JSON.stringify(receipt)}`);
 		return receipt;
