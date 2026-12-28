@@ -2808,6 +2808,12 @@ export function transcriptStorageKey(storage: SessionStorage): object {
 	return Object.getPrototypeOf(storage) === FileSessionStorage.prototype ? FileSessionStorage : storage;
 }
 
+/**
+ * What a claim of the publish lockfile found: the claim taken, another
+ * holder, or a directory that refuses to create the lockfile.
+ */
+type PublishLockClaim = "claimed" | "held" | "refused";
+
 export class FileSessionStorage implements SessionStorage {
 	readonly crossesWorkerBoundary = true;
 
@@ -2833,13 +2839,18 @@ export class FileSessionStorage implements SessionStorage {
 	 * Run `task` (the freshness check through the final rename) while holding
 	 * the cross-process publish lock for `fpath`. The OS gate is acquired
 	 * first and released last, so the lockfile claim below only ever runs
-	 * while this process provably owns the name.
+	 * while this process provably owns the name. Where the directory refuses
+	 * to create the lockfile (a read-only directory, see
+	 * {@link #acquirePublishLock}), `task` runs under the gate alone: a task
+	 * that writes inside an existing file (a writer's open, a title write)
+	 * still lands, and one that changes the directory (an unlink, a rename)
+	 * fails with its own error.
 	 */
 	#withPublishLock<T>(fpath: string, task: () => T): T {
 		const lockPath = this.#publishLockPath(fpath);
 		const osGate = this.#acquireOsPublishLock(fpath, this.#osGatePath(lockPath));
 		try {
-			this.#acquirePublishLock(fpath, lockPath);
+			if (!this.#acquirePublishLock(fpath, lockPath)) return task();
 			try {
 				return task();
 			} finally {
@@ -2899,11 +2910,11 @@ export class FileSessionStorage implements SessionStorage {
 				// the path off our descriptor.
 				if (!fs.existsSync(lockPath) && landed()) return;
 			}
-			this.#acquirePublishLock(fpath, lockPath);
+			const claimed = this.#acquirePublishLock(fpath, lockPath);
 			try {
 				if (!appended || !landed()) append();
 			} finally {
-				this.#releasePublishLock(fpath, lockPath);
+				if (claimed) this.#releasePublishLock(fpath, lockPath);
 			}
 		} finally {
 			osGate.release();
@@ -2954,10 +2965,19 @@ export class FileSessionStorage implements SessionStorage {
 		return `${lockPath}.os`;
 	}
 
-	#acquirePublishLock(fpath: string, lockPath: string): void {
+	/**
+	 * Claim the lockfile at `lockPath`, waiting out its holder for the bounded
+	 * wait. Returns false, holding nothing, where the directory refuses to
+	 * create it (`EACCES`: a read-only directory). A previous binary's
+	 * publisher, which takes only the lockfile, cannot take it there either,
+	 * and one that holds it already makes the claim meet `EEXIST`, which is
+	 * waited out as before.
+	 */
+	#acquirePublishLock(fpath: string, lockPath: string): boolean {
 		const deadline = Date.now() + SESSION_PUBLISH_LOCK_WAIT_MS;
 		for (;;) {
-			if (this.#createPublishLock(lockPath)) return;
+			const claim = this.#createPublishLock(lockPath);
+			if (claim !== "held") return claim === "claimed";
 			if (Date.now() >= deadline) {
 				throw new SessionLockError(fpath, "another writer holds the publish lock");
 			}
@@ -2965,25 +2985,28 @@ export class FileSessionStorage implements SessionStorage {
 		}
 	}
 
-	#createPublishLock(lockPath: string): boolean {
-		if (this.#tryCreatePublishLock(lockPath)) return true;
-		if (!this.#stealStalePublishLock(lockPath)) return false;
+	#createPublishLock(lockPath: string): PublishLockClaim {
+		const claim = this.#tryCreatePublishLock(lockPath);
+		if (claim !== "held" || !this.#stealStalePublishLock(lockPath)) return claim;
 		return this.#tryCreatePublishLock(lockPath);
 	}
 
 	/**
-	 * Claim the lock name and record its holder. Returns false when another
-	 * holder already owns the name. A failure to record the holder removes the
+	 * Claim the lock name and record its holder. Returns "held" when another
+	 * holder already owns the name, and "refused" when the directory refuses
+	 * to create it. A failure to record the holder removes the
 	 * file it just created, so no caller meets a contentless lock it can
 	 * neither attribute to a live pid nor safely steal.
 	 */
-	#tryCreatePublishLock(lockPath: string): boolean {
+	#tryCreatePublishLock(lockPath: string): PublishLockClaim {
 		let fd: number;
 		try {
 			fd = fs.openSync(lockPath, "wx", 0o600);
 		} catch (err) {
-			if (!hasFsCode(err, "EEXIST")) throw toError(err);
-			return false;
+			// A name that exists reads EEXIST even in a directory that refuses new names.
+			if (hasFsCode(err, "EEXIST")) return "held";
+			if (hasFsCode(err, "EACCES")) return "refused";
+			throw toError(err);
 		}
 		const record = `${process.pid}:${Date.now()}\n`;
 		try {
@@ -3014,11 +3037,11 @@ export class FileSessionStorage implements SessionStorage {
 		try {
 			const held = fs.fstatSync(fd, { bigint: true });
 			const named = statPathByHandle(lockPath);
-			if (!named) return false;
-			return held.ino === named.ino && held.dev === named.dev;
+			if (!named) return "held";
+			return held.ino === named.ino && held.dev === named.dev ? "claimed" : "held";
 		} catch {
 			// Removed under us: hold nothing, retry.
-			return false;
+			return "held";
 		} finally {
 			try {
 				fs.closeSync(fd);
