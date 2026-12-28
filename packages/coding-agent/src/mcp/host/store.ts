@@ -9,10 +9,10 @@
  * Keys are the hashed identities of `contract.ts`; no configuration, header or
  * environment value is stored.
  */
-import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { getAgentDbPath, isRecord, logger, stableStringifyJson } from "@oh-my-pi/pi-utils";
+import { Database } from "@oh-my-pi/pi-utils/sqlite-database";
 import { MCP_CLIENT_CAPABILITIES, MCPMeta } from "../protocol";
 import type { McpEra } from "./contract";
 import type { MCPServerConfig, MCPToolDefinition } from "../types";

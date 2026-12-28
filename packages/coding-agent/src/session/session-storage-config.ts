@@ -27,6 +27,11 @@
 import * as path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { logger, postmortem, toError } from "@oh-my-pi/pi-utils";
+import {
+	requireSqliteLocksForDsn,
+	SqliteLegacyConnectionError,
+	SqliteLockProtectionError,
+} from "@oh-my-pi/pi-utils/sqlite-database";
 import { SQL } from "bun";
 import { Settings } from "../config/settings";
 import { IndexedSessionStorage } from "./indexed-session-storage";
@@ -335,8 +340,10 @@ export async function resolveSessionStorage({
 
 	let client: SQL;
 	try {
+		requireSqliteLocksForDsn(dsn);
 		client = new SQL(dsn, { max: SESSION_SQL_POOL_MAX, idleTimeout: SESSION_SQL_POOL_IDLE_TIMEOUT_SECONDS });
-	} catch {
+	} catch (err) {
+		if (err instanceof SqliteLockProtectionError) throw openFailure(source, dsnFile, err);
 		throw new SessionStorageConfigError(
 			`${source} names ${dsnFile}, but its contents are not a connection URL the database driver accepts`,
 		);
@@ -367,8 +374,14 @@ function openFailure(source: string, dsnFile: string, err: unknown): SessionStor
 		(label): label is string => typeof label === "string" && label.length > 0,
 	);
 	const detail = labels.length > 0 ? `${error.message} (${labels.join(" ")})` : error.message;
+	const hint =
+		error instanceof SqliteLegacyConnectionError
+			? " Call requireSqliteLocksForDsn before opening any Bun.SQL SQLite connection."
+			: process.platform === "linux" && code === "SQLITE_IOERR_LOCK"
+				? " If this process opened the database before SQLite lock protection was installed, close those connections. Call requireSqliteLocksForDsn before opening any Bun.SQL SQLite connection."
+				: "";
 	return new SessionStorageConfigError(
-		`${source} names ${dsnFile}, but the session database could not be opened: ${detail}`,
+		`${source} names ${dsnFile}, but the session database could not be opened: ${detail}${hint}`,
 		{ cause: error },
 	);
 }

@@ -20,6 +20,7 @@
  */
 
 import { createAgentSession, SessionManager, SqlSessionStorage } from "@oh-my-pi/pi-coding-agent";
+import { requireSqliteLocksForDsn } from "@oh-my-pi/pi-utils/sqlite-database";
 import { SQL } from "bun";
 
 // Pick one — Bun.SQL auto-detects the dialect from the URL scheme.
@@ -28,7 +29,9 @@ import { SQL } from "bun";
 //   mysql://user:pass@host:3306/db
 //   sqlite:/absolute/path/to/sessions.sqlite
 //   sqlite::memory:                                // ephemeral
-const client = new SQL(process.env.SESSIONS_DB_URL ?? "sqlite::memory:");
+const dsn = process.env.SESSIONS_DB_URL ?? "sqlite::memory:";
+requireSqliteLocksForDsn(dsn);
+const client = new SQL(dsn);
 
 // `create()` creates the session, parts, blob and reference tables (with dialect-specific DDL),
 // migrates a table an older Oh My Pi created, and warms the in-memory mirror

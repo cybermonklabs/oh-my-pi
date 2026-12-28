@@ -9,6 +9,7 @@
 import * as path from "node:path";
 import { TouchSession } from "@oh-my-pi/pi-natives";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
 import { getFileChangePrivacy } from "../exec/file-change-privacy";
 import type { ToolSession } from "../tools";
 import { ToolError } from "../tools/tool-errors";
@@ -37,12 +38,15 @@ export async function runEvalWrite(
 	}
 	const { path: file, content } = args;
 	if (!path.isAbsolute(file)) throw new ToolError(`write() bridge expects an absolute path: ${file}`);
+	// Journaling can open the destination before the write; check both operations.
+	assertNotHeldOpen(file);
 	const { session, onFileChange, touchLog } = options;
 	const snapshot = touchLog
 		? await touchLog.beforeWrite(file)
 		: session.recordFileChange || onFileChange
 			? await TouchSession.snapshot(file, getFileChangePrivacy({ session }))
 			: undefined;
+	assertNotHeldOpen(file);
 	await Bun.write(file, content);
 	if (snapshot) {
 		for (const change of await snapshot.close()) recordEvalChange(change, session, onFileChange);

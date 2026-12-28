@@ -1,4 +1,4 @@
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import { copyFileSync, existsSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -95,7 +95,7 @@ export function resolveDefaultTripleDb(env: ProcessEnv = process.env): string {
 export function initTriples(dbOrPath?: Database | DatabasePath | null): void {
 	let db: Database;
 	let owned = false;
-	if (dbOrPath instanceof Database) {
+	if (dbOrPath != null && typeof dbOrPath !== "string") {
 		db = dbOrPath;
 	} else {
 		db = openDatabase(dbOrPath ?? resolveDefaultTripleDb());
@@ -151,7 +151,7 @@ export class TripleStore {
 	#ownsConnection: boolean;
 
 	constructor(dbPath?: DatabasePath | Database | null) {
-		if (dbPath instanceof Database) {
+		if (dbPath != null && typeof dbPath !== "string") {
 			this.dbPath = ":memory:";
 			this.conn = dbPath;
 			this.#ownsConnection = false;

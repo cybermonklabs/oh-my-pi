@@ -421,15 +421,25 @@ impl NativeSpawner {
 		measured: bool,
 		changes: Option<SpawnChanges>,
 	) -> Started {
+		self.start_tracked_with_child_open(spec, measured, changes, None)
+	}
+
+	pub(crate) fn start_tracked_with_child_open(
+		&self,
+		spec: SpawnSpec<'_>,
+		measured: bool,
+		changes: Option<SpawnChanges>,
+		child_open: Option<omp_vfs::NativeChildOpen>,
+	) -> Started {
 		#[cfg(any(test, feature = "test-support"))]
 		crate::sys::work::spawned();
 		#[cfg(unix)]
 		{
-			imp::start(&self.shared, spec, measured, changes)
+			imp::start(&self.shared, spec, measured, changes, child_open)
 		}
 		#[cfg(windows)]
 		{
-			let _ = measured;
+			let _ = (measured, child_open);
 			drop(changes);
 			Started::Done(imp::spawn(&self.shared, spec))
 		}
