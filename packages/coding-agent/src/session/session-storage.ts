@@ -2814,6 +2814,35 @@ export function transcriptStorageKey(storage: SessionStorage): object {
  */
 type PublishLockClaim = "claimed" | "held" | "refused";
 
+/**
+ * Take the OS gate at `gatePath` without waiting. The native lock reports a
+ * sidecar it cannot open with the OS's text alone (`Permission denied (os
+ * error 13)`) and no `code`, so a directory that may not be searched, or that
+ * is gone, would read as neither `EACCES` nor `ENOENT` to a caller that tells
+ * them apart (a delete counts `ENOENT` as done). Where the lock is a sidecar
+ * (not on Windows, where it is a named mutex), the sidecar's open is made
+ * again through `fs`, read-write and created 0600 as the native lock opens
+ * it, and that open's coded error is thrown; when it succeeds, the native
+ * error stands. Closing that second descriptor releases no lock: the native
+ * lock belongs to its own open file description (OFD lock on Linux, `flock`
+ * elsewhere).
+ */
+function tryAcquireOsGate(gatePath: string): NativeFileLock {
+	try {
+		return NativeFileLock.tryAcquire(gatePath);
+	} catch (err) {
+		if (process.platform === "win32") throw err;
+		let fd: number;
+		try {
+			fd = fs.openSync(gatePath, fs.constants.O_RDWR | fs.constants.O_CREAT, 0o600);
+		} catch (openErr) {
+			throw toError(openErr);
+		}
+		fs.closeSync(fd);
+		throw err;
+	}
+}
+
 export class FileSessionStorage implements SessionStorage {
 	readonly crossesWorkerBoundary = true;
 
@@ -2927,7 +2956,8 @@ export class FileSessionStorage implements SessionStorage {
 	 * uses. The native handle keeps ownership, never the file content, so
 	 * suspension and SIGKILL cannot strand it as stealable. On Linux every
 	 * attempt but the last probes the gate first and claims only one the probe
-	 * finds free; the last attempt claims without the probe.
+	 * finds free; the last attempt claims without the probe. A sidecar the OS
+	 * refuses to open throws the OS's coded error ({@link tryAcquireOsGate}).
 	 */
 	#acquireOsPublishLock(fpath: string, gatePath: string): NativeFileLock {
 		const deadline = Date.now() + SESSION_PUBLISH_LOCK_WAIT_MS;
@@ -2942,7 +2972,7 @@ export class FileSessionStorage implements SessionStorage {
 				}
 			}
 			if (!held) {
-				const gate = NativeFileLock.tryAcquire(gatePath);
+				const gate = tryAcquireOsGate(gatePath);
 				if (gate.acquired) return gate;
 				gate.release();
 			}
