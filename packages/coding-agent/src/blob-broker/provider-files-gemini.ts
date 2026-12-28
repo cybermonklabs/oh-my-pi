@@ -1,4 +1,5 @@
 import type { Model } from "@oh-my-pi/pi-ai";
+import { type SendTicket, ticketedFetch } from "../session/provider-send";
 import type { ProviderFileClient, ProviderFileHandle, ProviderFileUploadRequest } from "./provider-file-types";
 import type { FetchImpl } from "./uploader-runtime";
 
@@ -88,11 +89,13 @@ export function createGeminiProviderFileClient(
 
 	return {
 		provider: "google",
-		async upload(request: ProviderFileUploadRequest): Promise<ProviderFileHandle> {
+		async upload(request: ProviderFileUploadRequest, ticket: SendTicket): Promise<ProviderFileHandle> {
 			const byteLength = request.bytes.byteLength;
+			// Both steps of the resumable upload go out under the request's ticket.
+			const send = ticketedFetch(ticket, fetchImpl);
 			let startResponse: Response;
 			try {
-				startResponse = await fetchImpl(GEMINI_FILES_UPLOAD_URL, {
+				startResponse = await send(GEMINI_FILES_UPLOAD_URL, {
 					method: "POST",
 					headers: {
 						"Content-Type": "application/json",
@@ -118,7 +121,7 @@ export function createGeminiProviderFileClient(
 
 			let finalizeResponse: Response;
 			try {
-				finalizeResponse = await fetchImpl(uploadUrl, {
+				finalizeResponse = await send(uploadUrl, {
 					method: "POST",
 					headers: {
 						"Content-Length": String(byteLength),
@@ -150,7 +153,7 @@ export function createGeminiProviderFileClient(
 				},
 			};
 		},
-		async delete(handle: ProviderFileHandle): Promise<void> {
+		async delete(handle: ProviderFileHandle, ticket: SendTicket): Promise<void> {
 			if (handle.provider !== "google")
 				throw new Error("Gemini Files API cannot delete a handle from another provider");
 			const name = handle.id;
@@ -159,7 +162,7 @@ export function createGeminiProviderFileClient(
 			}
 			let response: Response;
 			try {
-				response = await fetchImpl(`${GEMINI_FILES_RESOURCE_URL}/${name}`, {
+				response = await ticketedFetch(ticket, fetchImpl)(`${GEMINI_FILES_RESOURCE_URL}/${name}`, {
 					method: "DELETE",
 					headers: { "x-goog-api-key": credential },
 				});

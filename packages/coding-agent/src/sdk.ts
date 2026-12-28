@@ -288,7 +288,13 @@ import { pendingRequestCaptures, ProviderRequestCaptureTurn } from "./session/pr
 import { StaleRequestError } from "./session/session-request-census";
 import { anthropicSlowModeHasNoSiblingHeadroom } from "./session/anthropic-slow-mode";
 import { CacheWarmer } from "./session/cache-warmer";
-import { carrySendTicket, noConversation, type SessionSend, sendCodexPrewarm } from "./session/provider-send";
+import {
+	carrySendTicket,
+	noConversation,
+	type SendTicket,
+	type SessionSend,
+	sendCodexPrewarm,
+} from "./session/provider-send";
 import { createSettingsAwareStreamFn, promptCacheModelKey, resolveKimiApiFormat } from "./session/settings-stream-fn";
 import { SnapcompactInlineTransformer } from "./session/snapcompact-inline";
 import { createSnapcompactSavingsRecorder } from "./session/snapcompact-savings-journal";
@@ -5259,10 +5265,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// journals its reminders in the session, and only its injector hears of the
 		// session's compactions: an advisor's history is not the session's. A side
 		// request (`buildSideRequestContext`) is no part of the history either: it
-		// reads the conversation's image drops and changes none.
+		// reads the conversation's image drops and changes none. `loopTicket` is the
+		// ticket of the loop's current model call, for that loop's own requests: only
+		// the main loop's transform has one.
 		const createTransformProviderContext = (
 			injector = new DateCwdReminderInjector(),
 			imageClamp = new ProviderImageClamp(),
+			loopTicket?: () => SendTicket | undefined,
 		) => {
 			const sideImageClamp = imageClamp.sideRequestClamp();
 			return async (context: Context, transformModel: Model, request?: ProviderContextRequest): Promise<Context> => {
@@ -5279,7 +5288,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// cases they own (STB WebP), so this stays the backstop for everything
 				// else, and it runs before the blob broker uploads any of these bytes.
 				transformed = await dropUnreadableContextImages(transformed, transformModel);
-				transformed = await blobBroker.decorateContext(transformed, transformModel);
+				// Provider-file uploads go out under the request's ticket: a side request's own, or the ticket of the
+				// loop's model call the session admitted. A request without one uploads nothing (`provider-files.ts`).
+				transformed = await blobBroker.decorateContext(
+					transformed,
+					transformModel,
+					(request?.ticket as SendTicket | undefined) ?? (request?.sideRequest ? undefined : loopTicket?.()),
+				);
 				// Byte budget after decoration: URL/file-referenced images carry no inline bytes.
 				transformed = clamp.clampImageBytes(transformed, transformModel);
 				// Keep per-request volatility out of the system prompt: the date/cwd
@@ -5295,7 +5310,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		const dateCwdReminder = new DateCwdReminderInjector(createSessionDateCwdReminderJournal(sessionManager));
 		// Each forced drop is kept in the session, so a resumed process drops the same images.
 		const mainImageClamp = new ProviderImageClamp(undefined, sessionImageDropRecord(sessionManager));
-		const transformProviderContext = createTransformProviderContext(dateCwdReminder, mainImageClamp);
+		const transformProviderContext = createTransformProviderContext(dateCwdReminder, mainImageClamp, () =>
+			session?.modelCallTicket(),
+		);
 		const onPayload = async (payload: unknown, model?: Model, signal?: AbortSignal) => {
 			return await extensionRunner.emitBeforeProviderRequest(payload, model, signal);
 		};
