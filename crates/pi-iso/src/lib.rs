@@ -462,3 +462,64 @@ pub fn resolve(preferred: Option<BackendKind>) -> Resolution {
 
 	Resolution { kind, candidates, fell_back, reason }
 }
+
+/// PHASE PLANT (a measurement commit, never merged): elapsed ms per phase of one call, printed as one stderr
+/// line `LISTRACE-PHASE <kind> <key> <phase>=<ms> ... total=<ms>`.
+#[doc(hidden)]
+pub struct PhasePlant {
+	t0:    std::time::Instant,
+	mark:  std::time::Instant,
+	laps:  Vec<(&'static str, f64)>,
+	extra: Vec<(&'static str, f64)>,
+}
+
+thread_local! {
+	static PLANT_LOCK: std::cell::Cell<[f64; 3]> = const { std::cell::Cell::new([0.0; 3]) };
+}
+
+/// What the last registration-lock take of this thread spent: in-process wait, lock file, holder file and scan.
+#[doc(hidden)]
+pub fn plant_set_lock(inproc: std::time::Duration, file: std::time::Duration, scan: std::time::Duration) {
+	PLANT_LOCK.with(|c| c.set([inproc, file, scan].map(|d| d.as_secs_f64() * 1000.0)));
+}
+
+impl PhasePlant {
+	/// Starts the clock.
+	#[must_use]
+	pub fn new() -> Self {
+		let now = std::time::Instant::now();
+		Self { t0: now, mark: now, laps: Vec::new(), extra: Vec::new() }
+	}
+
+	/// Ends the phase `name` now.
+	pub fn lap(&mut self, name: &'static str) {
+		let now = std::time::Instant::now();
+		self.laps.push((name, (now - self.mark).as_secs_f64() * 1000.0));
+		self.mark = now;
+	}
+
+	/// Adds the split of this thread's last registration-lock take.
+	pub fn lock_detail(&mut self) {
+		let [inproc, file, scan] = PLANT_LOCK.with(std::cell::Cell::get);
+		self.extra.push(("lock_inproc", inproc));
+		self.extra.push(("lock_file", file));
+		self.extra.push(("lock_scan", scan));
+	}
+
+	/// Prints the line.
+	pub fn emit(&self, kind: &str, key: &std::path::Path) {
+		use std::io::Write as _;
+		let mut line = format!("LISTRACE-PHASE {kind} {}", key.display());
+		for (name, ms) in self.laps.iter().chain(&self.extra) {
+			line.push_str(&format!(" {name}={ms:.1}"));
+		}
+		line.push_str(&format!(" total={:.1}\n", self.t0.elapsed().as_secs_f64() * 1000.0));
+		let _ = std::io::stderr().write_all(line.as_bytes());
+	}
+}
+
+impl Default for PhasePlant {
+	fn default() -> Self {
+		Self::new()
+	}
+}
