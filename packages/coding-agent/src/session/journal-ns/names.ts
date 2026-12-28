@@ -296,6 +296,24 @@ export function localRootRefusal(dir: string, refusalPath: string): NsRefusal | 
 	return typeof root === "string" ? { kind: "protected", path: refusalPath, entry: "local-root" } : root;
 }
 
+/**
+ * `protected` `local-root` for `refusalPath` when the existing directory `dir` is, or lies under, a local root, or when a
+ * directory named `name` made in it would be one: `name` is the local folder under `dir`'s policy and `dir` is an
+ * artifact directory (D.2). For a check before the directory exists, and for an entry a listing found.
+ */
+export function prospectiveLocalRootRefusal(dir: string, name: string, refusalPath: string): NsRefusal | undefined {
+	const above = localRootRefusal(dir, refusalPath);
+	if (above) return above;
+	const physical = physicalPath(dir);
+	if (isRefusal(physical)) return physical;
+	const registry = readNameRegistry(physical);
+	if (registry !== undefined && "kind" in registry) return registry;
+	if (!sameName(name, LOCAL_ROOT_FOLDER, registry?.namePolicy ?? "exact")) return undefined;
+	const owned = isArtifactDirectory(physical);
+	if (isRefusal(owned)) return owned;
+	return owned ? { kind: "protected", path: refusalPath, entry: "local-root" } : undefined;
+}
+
 /** Characters no name under `ascii-fold` may hold: path separators, a stream separator and Windows-reserved ones. */
 const FOLD_RESERVED = /[\\/:<>"|?*]/;
 

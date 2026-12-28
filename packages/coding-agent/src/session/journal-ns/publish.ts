@@ -820,6 +820,11 @@ export function publishMoveStage(
 	move: { readonly operationId: string; readonly sessionId: string; readonly capability?: CapabilityState },
 ): MovePublication | NsRefusal {
 	if (!gateCovers(gates, target)) throw new JournalNsUsageError(`the gate token does not cover ${target.path}`);
+	// D.2, as publishAbsent: the destination may have become a local root (its owner appeared) since the move staged.
+	const unit = localRootRefusal(target.dir, target.path);
+	if (unit) return unit;
+	const localStem = localStemRefusal(target.path, target.dir, target.entry, target.stem);
+	if (localStem) return localStem;
 	if (target.entry !== "journal") return { kind: "protected", path: target.path, entry: target.entry };
 	const state = checkSealedStage(target, sealed);
 	if (isRefusal(state)) return state;

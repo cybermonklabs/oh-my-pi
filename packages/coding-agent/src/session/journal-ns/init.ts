@@ -34,7 +34,7 @@ import { errorCode, ioRefusal, isRefusal, JournalNsUsageError, type NsRefusal } 
 import { pauseSync, resolveFamily } from "./gates";
 import { headerSessionId } from "./header";
 import { journalNsHooks } from "./hooks";
-import { classifyNameUnder, NS_DIR, nsPath, slotKeyFor } from "./names";
+import { classifyNameUnder, localRootRefusal, NS_DIR, nsPath, slotKeyFor } from "./names";
 import { type FileIdentity, journalNsNative, type NsDirectoryHandle } from "./native";
 import { type ByteProof, proofOfFile, sameProof } from "./proof";
 import { isLiveMigration, type OfflineMigration } from "./reservation";
@@ -322,6 +322,9 @@ export async function initializeExistingDirectory(
 	if (!isLiveMigration(migration))
 		throw new JournalNsUsageError("initialization needs the held offline migration lock");
 	const abs = path.resolve(dir);
+	// D.2: a local root is one opaque unit; no primitive classifies or writes inside it.
+	const unit = localRootRefusal(abs, abs);
+	if (unit) return unit;
 	const custom = (customJournals ?? []).map(name => (path.isAbsolute(name) ? path.basename(name) : name));
 	const started = withMigrationGate(abs, (_domain, identity, loaded) => {
 		const { registry, status } = loaded;

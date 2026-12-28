@@ -12,6 +12,7 @@ import {
 	reserved,
 	sealedStage,
 	sessionHeader,
+	spawnNsChild,
 	type TmpDomain,
 	tmpDomain,
 } from "../../helpers/journal-ns";
@@ -395,5 +396,238 @@ describe("journal-ns local root", () => {
 		fs.mkdirSync(path.join(folding, "b", "local"), { recursive: true });
 		fs.writeFileSync(path.join(folding, "b", "local", "notes.jsonl"), "{}\n");
 		expect(publishAttempt(path.join(folding, "b.jsonl"))).toMatchObject({ path: path.join(folding, "b.jsonl") });
+	});
+
+	it("createInitializedDirectory refuses the local root itself when its owner is present", () => {
+		const dir = scratch.dir;
+		publishJournal(path.join(dir, "s.jsonl"), randomUUID());
+		fs.mkdirSync(path.join(dir, "s"));
+		const unit = path.join(dir, "s", "local");
+		expect(ns.createInitializedDirectory(unit, "export")).toEqual(insideUnit(unit));
+		expect(fs.existsSync(unit)).toBe(false);
+
+		// Controls: a holder with no owner takes a domain at local; a directory under a local root is refused.
+		fs.mkdirSync(path.join(dir, "t"));
+		expect(ns.createInitializedDirectory(path.join(dir, "t", "local"), "export")).toMatchObject({ state: "ready" });
+		fs.mkdirSync(unit);
+		const under = path.join(unit, "a");
+		expect(ns.createInitializedDirectory(under, "export")).toEqual(insideUnit(under));
+		expect(fs.existsSync(under)).toBe(false);
+	});
+
+	it("initializeExistingDirectory refuses a local root and writes no boundary inside it", async () => {
+		const dir = scratch.dir;
+		publishJournal(path.join(dir, "s.jsonl"), randomUUID());
+		const unit = path.join(dir, "s", "local");
+		fs.mkdirSync(unit, { recursive: true });
+		fs.writeFileSync(path.join(unit, "notes.jsonl"), "{}\n");
+		expect(ns.classifyEntry(path.join(dir, "s"), "local")).toEqual({ kind: "local-root" });
+		const migration = ns.acquireOfflineMigration();
+		if (ns.isRefusal(migration)) throw new Error(`setup: ${JSON.stringify(migration)}`);
+		let report: unknown;
+		try {
+			report = await ns.initializeExistingDirectory(unit, "sessions", migration);
+		} finally {
+			migration.release();
+		}
+		expect(report).toEqual(insideUnit(unit));
+		expect(fs.existsSync(path.join(unit, ns.NS_DIR))).toBe(false);
+	});
+
+	it("gate-only resolution and its recheck see a local root in an uninitialized artifact directory", () => {
+		const dir = scratch.dir;
+		const artifact = path.join(dir, "s");
+		fs.mkdirSync(path.join(artifact, "local"), { recursive: true });
+		// No owner yet: the holder is gate-only.
+		const ref = ns.resolveDirectory(artifact, "mutate");
+		if (ns.isRefusal(ref)) throw new Error(`setup: ${JSON.stringify(ref)}`);
+		expect(ref.gateOnly).toBe(true);
+		// The owner appears as a legacy file: the recheck under the gate refuses and the body never runs.
+		fs.writeFileSync(path.join(dir, "s.jsonl"), sessionHeader(randomUUID()));
+		expect(ns.classifyEntry(artifact, "local")).toEqual({ kind: "local-root" });
+		let ran = false;
+		const result = ns.tryWithGates([ref], () => {
+			ran = true;
+			return "ran";
+		});
+		expect(ran).toBe(false);
+		expect(result).toMatchObject({ kind: "lock-domain-unavailable", dir: artifact });
+		// A fresh resolution refuses too.
+		fs.writeFileSync(path.join(artifact, "local", "notes.md"), "notes");
+		expect(ns.resolveDirectory(artifact, "mutate")).toMatchObject({ kind: "lock-domain-unavailable", dir: artifact });
+
+		// Control: a local directory whose holder has no owner leaves the holder gate-only.
+		const holder = path.join(dir, "t");
+		fs.mkdirSync(path.join(holder, "local"), { recursive: true });
+		const free = ns.resolveDirectory(holder, "mutate");
+		expect(free).toMatchObject({ __brand: "DirectoryRef", gateOnly: true });
+		expect(ns.tryWithGates([free as ns.DirectoryRef], () => "ran")).toBe("ran");
+	});
+
+	it("a read-only directory inside the unit copies whole and keeps its mode", () => {
+		if (process.getuid?.() === 0) throw new Error("UNKNOWN: running as root, directory modes are not enforced");
+		const dir = scratch.dir;
+		publishJournal(path.join(dir, "s.jsonl"), randomUUID());
+		const unit = path.join(dir, "s", "local");
+		const ro = path.join(unit, "pkg");
+		fs.mkdirSync(path.join(ro, "inner"), { recursive: true });
+		fs.writeFileSync(path.join(ro, "inner", "a.go"), "package a");
+		fs.writeFileSync(path.join(ro, "b.go"), "package b");
+		const copy = path.join(scratch.root, "copy");
+		const readOnly = [path.join(ro, "inner"), ro, path.join(copy, "pkg", "inner"), path.join(copy, "pkg")];
+		try {
+			// Control first: the same tree with writable directories copies whole.
+			const control = path.join(scratch.root, "control");
+			expect(ns.copyLocalRootUnit(unit, control)).toBeUndefined();
+			expect(fs.readFileSync(path.join(control, "pkg", "inner", "a.go"), "utf8")).toBe("package a");
+			fs.chmodSync(path.join(ro, "inner"), 0o555);
+			fs.chmodSync(ro, 0o555);
+			expect(ns.checkLocalRootUnit(unit)).toBeUndefined();
+			expect(ns.copyLocalRootUnit(unit, copy)).toBeUndefined();
+			expect(fs.readFileSync(path.join(copy, "pkg", "inner", "a.go"), "utf8")).toBe("package a");
+			expect(fs.readFileSync(path.join(copy, "pkg", "b.go"), "utf8")).toBe("package b");
+			expect(fs.statSync(path.join(copy, "pkg")).mode & 0o777).toBe(0o555);
+			expect(fs.statSync(path.join(copy, "pkg", "inner")).mode & 0o777).toBe(0o555);
+		} finally {
+			for (const entry of readOnly) if (fs.existsSync(entry)) fs.chmodSync(entry, 0o755);
+		}
+	});
+
+	it("a refused unit copy leaves no partial destination", () => {
+		const dir = scratch.dir;
+		publishJournal(path.join(dir, "s.jsonl"), randomUUID());
+		const unit = path.join(dir, "s", "local");
+		fs.mkdirSync(path.join(unit, "sub"), { recursive: true });
+		for (let n = 0; n < 20; n++) fs.writeFileSync(path.join(unit, `note-${n}.md`), `note ${n}`);
+		const made = Bun.spawnSync(["mkfifo", path.join(unit, "sub", "pipe")]);
+		if (made.exitCode !== 0) throw new Error(`setup: mkfifo failed: ${made.stderr.toString()}`);
+		const copy = path.join(scratch.root, "copy");
+		expect(ns.copyLocalRootUnit(unit, copy)).toMatchObject({ kind: "unsupported" });
+		expect(fs.existsSync(copy)).toBe(false);
+		// Control: a destination that already exists is refused and left as it was.
+		fs.rmSync(path.join(unit, "sub", "pipe"));
+		fs.mkdirSync(copy);
+		fs.writeFileSync(path.join(copy, "theirs.md"), "theirs");
+		expect(ns.isRefusal(ns.copyLocalRootUnit(unit, copy) as ns.NsRefusal)).toBe(true);
+		expect(fs.readdirSync(copy)).toEqual(["theirs.md"]);
+	});
+
+	it("a namespace boundary added to the source during the copy is not carried into the destination", async () => {
+		const dir = scratch.dir;
+		publishJournal(path.join(dir, "s.jsonl"), randomUUID());
+		const unit = path.join(dir, "s", "local");
+		const subs = Array.from({ length: 50 }, (_, n) => `sub-${n}`);
+		for (const sub of subs) {
+			fs.mkdirSync(path.join(unit, sub), { recursive: true });
+			for (let n = 0; n < 60; n++) fs.writeFileSync(path.join(unit, sub, `f-${n}.md`), `${sub} ${n}`);
+		}
+		const copy = path.join(scratch.root, "copy");
+		const child = spawnNsChild(`
+const unit = ${JSON.stringify(unit)};
+const copy = ${JSON.stringify(copy)};
+const subs = ${JSON.stringify(subs)};
+say("ready");
+holdUntilFile(copy);
+let created = 0;
+for (const sub of subs) {
+	if (fs.existsSync(path.join(copy, sub))) continue;
+	fs.mkdirSync(path.join(unit, sub, ".omp-ns"));
+	created++;
+}
+say(created);`);
+		expect(await child.next()).toBe("ready");
+		const result = ns.copyLocalRootUnit(unit, copy);
+		const created = (await child.next()) as number;
+		expect(await child.finish()).toBe(0);
+		if (created === 0) throw new Error("UNKNOWN: the child made no boundary while the copy ran");
+		const carried = fs.existsSync(copy)
+			? namesWithoutFollowing(copy).filter(name => path.basename(name) === ns.NS_DIR)
+			: [];
+		expect(carried).toEqual([]);
+		expect(result).toMatchObject({ kind: "needs-recovery", reason: "the local root holds a namespace boundary" });
+	});
+
+	it("a link whose target is not UTF-8 keeps its target bytes", () => {
+		const dir = scratch.dir;
+		publishJournal(path.join(dir, "s.jsonl"), randomUUID());
+		const unit = path.join(dir, "s", "local");
+		fs.mkdirSync(unit, { recursive: true });
+		const target = Buffer.from([0x2e, 0x2e, 0x2f, 0x66, 0xff, 0x6f]); // "../f\xffo"
+		fs.symlinkSync(target as unknown as string, path.join(unit, "odd"));
+		expect(Buffer.compare(fs.readlinkSync(path.join(unit, "odd"), { encoding: "buffer" }), target)).toBe(0);
+		expect(ns.checkLocalRootUnit(unit)).toBeUndefined();
+		const copy = path.join(scratch.root, "copy");
+		expect(ns.copyLocalRootUnit(unit, copy)).toBeUndefined();
+		expect(Buffer.compare(fs.readlinkSync(path.join(copy, "odd"), { encoding: "buffer" }), target)).toBe(0);
+	});
+});
+
+describe("journal-ns local root: a move's publication", () => {
+	let scratch: TmpDomain;
+	const cleanups: (() => void)[] = [];
+
+	beforeEach(() => {
+		scratch = tmpDomain();
+	});
+
+	afterEach(() => {
+		for (const cleanup of cleanups.splice(0).reverse()) cleanup();
+		scratch.remove();
+	});
+
+	function ok<T extends object>(value: T | ns.NsRefusal | ns.Unknown): T {
+		if (ns.isRefusal(value) || ("kind" in value && value.kind === "unknown")) {
+			throw new Error(`refused: ${JSON.stringify(value)}`);
+		}
+		return value as T;
+	}
+
+	async function moveTo(destination: string, hooks?: ns.MoveHooks): Promise<ns.MoveSettlement> {
+		const sessionId = randomUUID();
+		const file = path.join(scratch.dir, "a.jsonl");
+		publishJournal(file, sessionId, `${sessionHeader(sessionId)}${JSON.stringify({ type: "message", n: 1 })}\n`);
+		const held = reserved(sessionId);
+		cleanups.push(() => held.release());
+		const writer = ok(await ns.bindWriter({ path: file, sessionId, reservation: held, mode: "owner" }));
+		cleanups.push(() => ns.releaseWriter(writer));
+		const settled = await ns.moveOwnedNoReplace({
+			writer,
+			destination,
+			reservation: held,
+			drainAtSource: async () => {},
+			hooks,
+		});
+		if (settled.binding !== "unresolved" && settled.binding !== writer) {
+			const moved = settled.binding;
+			cleanups.push(() => ns.releaseWriter(moved));
+		}
+		return settled;
+	}
+
+	/** A ready domain at E/t/local, made while t had no owner. */
+	function unitDomain(): { holder: string; unit: string } {
+		const holder = scratch.domain("dest").dir;
+		fs.mkdirSync(path.join(holder, "t"));
+		const unit = path.join(holder, "t", "local");
+		ok(ns.createInitializedDirectory(unit, "sessions"));
+		return { holder, unit };
+	}
+
+	it("a move whose destination lies in a local root once its owner appears after staging publishes nothing", async () => {
+		const { holder, unit } = unitDomain();
+		const destination = path.join(unit, "b.jsonl");
+		const settled = await moveTo(destination, {
+			afterStage: () => fs.writeFileSync(path.join(holder, "t.jsonl"), sessionHeader(randomUUID())),
+		});
+		expect(ns.classifyEntry(path.join(holder, "t"), "local")).toEqual({ kind: "local-root" });
+		expect(fs.existsSync(destination)).toBe(false);
+		expect(settled).toMatchObject({ disposition: "refused" });
+	});
+
+	it("the same move with no owner appearing moves", async () => {
+		const { unit } = unitDomain();
+		const destination = path.join(unit, "b.jsonl");
+		expect(await moveTo(destination)).toMatchObject({ disposition: "moved" });
+		expect(fs.existsSync(destination)).toBe(true);
 	});
 });

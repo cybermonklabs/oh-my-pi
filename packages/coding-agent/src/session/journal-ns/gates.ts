@@ -34,6 +34,7 @@ import {
 	isProtected,
 	LOCAL_ROOT_FOLDER,
 	localRootRefusal,
+	prospectiveLocalRootRefusal,
 	NS_DIR,
 	slotKeyFor,
 } from "./names";
@@ -239,15 +240,26 @@ function readyAncestor(dir: string, uninitialized: NsRefusal, covered?: GatedDom
 	}
 }
 
-/** The first protected entry a listing of `dir` holds, or a refusal when it cannot be listed. */
+/**
+ * The first protected entry a listing of `dir` holds, or a refusal when it cannot be listed. A local folder that is a
+ * local root (D.2: `dir` is an artifact directory whose owner is present) is protected too.
+ */
 function protectedEntry(dir: string): string | undefined | NsRefusal {
-	let names: string[];
+	let entries: fs.Dirent[];
 	try {
-		names = fs.readdirSync(dir);
+		entries = fs.readdirSync(dir, { withFileTypes: true });
 	} catch (error) {
 		return ioRefusal(dir, error);
 	}
-	return names.find(name => isProtected(classifyName(name).kind) || isProtected(classifyName(asciiFold(name)).kind));
+	for (const entry of entries) {
+		const name = entry.name;
+		if (isProtected(classifyName(name).kind) || isProtected(classifyName(asciiFold(name)).kind)) return name;
+		if (entry.isDirectory() && asciiFold(name) === LOCAL_ROOT_FOLDER) {
+			const unit = prospectiveLocalRootRefusal(dir, name, path.join(dir, name));
+			if (unit) return unit.kind === "protected" ? name : unit;
+		}
+	}
+	return undefined;
 }
 
 /**

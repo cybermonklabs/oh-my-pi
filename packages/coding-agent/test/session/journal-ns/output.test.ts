@@ -271,4 +271,48 @@ describe("journal-ns ordinary output", () => {
 		expect(commitOrdinaryOutput(admitted(control), () => replaceFile(control, "note"))).toBe("replaced");
 		admitted(path.join(ownerless, "a", "b.txt"));
 	});
+
+	// N.3 and O: a target spelled with `..` after a directory link names what the kernel resolves, not its lexical fold.
+	it("admission classifies the kernel's route of a target spelled with .. after a directory link into .omp-ns", () => {
+		const registry = path.join(dir, NS_DIR, "registry");
+		const hop = path.join(plain, "hop");
+		fs.symlinkSync(path.join(dir, NS_DIR, "tmp"), hop, "dir");
+		const target = [hop, "..", "registry"].join(path.sep);
+		// Setup: the kernel resolves the spelling to the registry; the lexical form names plain/registry.
+		expect(fs.statSync(target).ino).toBe(fs.statSync(registry).ino);
+		expect(path.resolve(target)).toBe(path.join(plain, "registry"));
+		expect(refusalOf(target)).toMatchObject({ kind: "protected", entry: "ns-metadata" });
+	});
+
+	it("a caller writing its spelled target with .. after a directory link leaves the registry intact", () => {
+		const registry = path.join(dir, NS_DIR, "registry");
+		const hop = path.join(plain, "hop");
+		fs.symlinkSync(path.join(dir, NS_DIR, "tmp"), hop, "dir");
+		const target = [hop, "..", "registry"].join(path.sep);
+		const before = fs.readFileSync(registry, "utf8");
+		const admission = admitOrdinaryOutput(target);
+		if (!isRefusal(admission)) commitOrdinaryOutput(admission, () => replaceFile(target, "clobber\n"));
+		expect(fs.readFileSync(registry, "utf8")).toBe(before);
+	});
+
+	it("the same .. spelling through a directory link into a local root is refused", () => {
+		const unit = path.join(dir, "s", "local");
+		fs.mkdirSync(path.join(unit, "a"), { recursive: true });
+		fs.writeFileSync(path.join(unit, "notes.md"), "note");
+		const hop = path.join(plain, "hop2");
+		fs.symlinkSync(path.join(unit, "a"), hop, "dir");
+		const target = [hop, "..", "notes.md"].join(path.sep);
+		expect(fs.statSync(target).ino).toBe(fs.statSync(path.join(unit, "notes.md")).ino);
+		expect(refusalOf(target)).toMatchObject({ kind: "protected", entry: "local-root" });
+
+		// Controls: the same links spelled without `..` are refused, and `..` with no link before it is ordinary output.
+		const hop1 = path.join(plain, "hop");
+		fs.symlinkSync(path.join(dir, NS_DIR, "tmp"), hop1, "dir");
+		expect(refusalOf(path.join(hop1, "registry"))).toMatchObject({ kind: "protected", entry: "ns-metadata" });
+		expect(refusalOf(path.join(hop, "notes.md"))).toMatchObject({ kind: "protected", entry: "local-root" });
+		fs.mkdirSync(path.join(plain, "sub"));
+		const ok = [plain, "sub", "..", "ok.txt"].join(path.sep);
+		expect(commitOrdinaryOutput(admitted(ok), () => replaceFile(ok, "ok"))).toBe("replaced");
+		expect(fs.readFileSync(path.join(plain, "ok.txt"), "utf8")).toBe("ok");
+	});
 });

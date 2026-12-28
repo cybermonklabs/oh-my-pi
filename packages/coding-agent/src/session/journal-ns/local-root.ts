@@ -139,7 +139,23 @@ export function checkLocalRootUnit(dir: string): NsRefusal | undefined {
 	return scanUnit(unit, budget);
 }
 
-function copyEntry(from: string, to: string): NsRefusal | undefined {
+/**
+ * The children of the directory `from` into the directory `to` this copy made; then `to` takes `mode`. `to` is made
+ * writable first, so a read-only directory still copies whole. The check ran before the copy, so an entry it would
+ * refuse that appears since (a namespace boundary, a hard link) refuses here and is never carried.
+ */
+function copyChildren(unit: string, from: string, to: string, mode: number): NsRefusal | undefined {
+	for (const name of fs.readdirSync(from)) {
+		const entry = path.join(from, name);
+		if (asciiFold(name) === NS_DIR) return unitRefusal(unit, "the local root holds a namespace boundary", [entry]);
+		const refusal = copyEntry(unit, entry, path.join(to, name));
+		if (refusal) return refusal;
+	}
+	fs.chmodSync(to, mode & 0o777);
+	return undefined;
+}
+
+function copyEntry(unit: string, from: string, to: string): NsRefusal | undefined {
 	let stat: fs.Stats;
 	try {
 		stat = unitEntryStat(from);
@@ -149,7 +165,8 @@ function copyEntry(from: string, to: string): NsRefusal | undefined {
 	try {
 		if (stat.isSymbolicLink()) {
 			try {
-				fs.symlinkSync(fs.readlinkSync(from), to);
+				// The target's stored bytes: a target that is not UTF-8 must not pass through a string.
+				fs.symlinkSync(fs.readlinkSync(from, { encoding: "buffer" }) as unknown as string, to);
 			} catch (error) {
 				const code = errorCode(error);
 				if (code && SYMLINK_UNSUPPORTED[code]) {
@@ -160,14 +177,11 @@ function copyEntry(from: string, to: string): NsRefusal | undefined {
 			return undefined;
 		}
 		if (stat.isDirectory()) {
-			fs.mkdirSync(to, { mode: stat.mode & 0o777 });
-			for (const name of fs.readdirSync(from)) {
-				const refusal = copyEntry(path.join(from, name), path.join(to, name));
-				if (refusal) return refusal;
-			}
-			return undefined;
+			fs.mkdirSync(to, { mode: 0o700 });
+			return copyChildren(unit, from, to, stat.mode);
 		}
 		if (stat.isFile()) {
+			if (stat.nlink > 1) return unitRefusal(unit, "the local root holds a hard-linked entry", [from]);
 			fs.copyFileSync(from, to, fs.constants.COPYFILE_EXCL);
 			return undefined;
 		}
@@ -177,14 +191,47 @@ function copyEntry(from: string, to: string): NsRefusal | undefined {
 	}
 }
 
+/** Remove a refused copy's destination, read-only directories included; what cannot be removed stays. */
+function removeCopy(dir: string): void {
+	try {
+		const pending = [dir];
+		while (pending.length > 0) {
+			const current = pending.pop()!;
+			fs.chmodSync(current, 0o700);
+			for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+				if (entry.isDirectory()) pending.push(path.join(current, entry.name));
+			}
+		}
+		fs.rmSync(dir, { recursive: true, force: true });
+	} catch {
+		// The refusal is the answer; a partial destination that cannot be removed is left for its owner.
+	}
+}
+
 /**
  * Copy the local root `source` to the absent path `destination` as one unit, after {@link checkLocalRootUnit} passes
- * (D.2 amendment 2): directories as directories, files byte for byte, and a symbolic link as a link (its target
- * string; the target untouched). Any other entry type, or a link the platform cannot create, refuses `unsupported`.
+ * (D.2 amendment 2): directories as directories with their modes, files byte for byte, and a symbolic link as a link
+ * (its target bytes; the target untouched). Any other entry type, or a link the platform cannot create, refuses
+ * `unsupported`. A refused copy removes the destination directory it made, so nothing partial is left there.
  */
 export function copyLocalRootUnit(source: string, destination: string): NsRefusal | undefined {
 	const from = path.resolve(source);
 	const checked = checkLocalRootUnit(from);
 	if (checked) return checked;
-	return copyEntry(from, path.resolve(destination));
+	const to = path.resolve(destination);
+	let mode: number;
+	try {
+		mode = unitEntryStat(from).mode;
+		fs.mkdirSync(to, { mode: 0o700 });
+	} catch (error) {
+		return ioRefusal(to, error);
+	}
+	let refusal: NsRefusal | undefined;
+	try {
+		refusal = copyChildren(from, from, to, mode);
+	} catch (error) {
+		refusal = ioRefusal(to, error);
+	}
+	if (refusal) removeCopy(to);
+	return refusal;
 }

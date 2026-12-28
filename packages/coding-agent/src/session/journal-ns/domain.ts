@@ -11,7 +11,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { activeAnchor, type ReservationBinding } from "./anchor";
 import { errorCode, ioRefusal, isRefusal, type NsRefusal } from "./errors";
-import { localRootRefusal, type NamePolicy, NS_DIR, nsPath } from "./names";
+import { type NamePolicy, NS_DIR, nsPath, prospectiveLocalRootRefusal } from "./names";
 import { type FileIdentity, journalNsNative, type NsDirectoryHandle } from "./native";
 
 export type DirRole = "sessions" | "archive" | "replicas" | "export" | "download-staging" | "reservations";
@@ -247,12 +247,13 @@ export function probeNamePolicy(dir: string): NamePolicy {
 /**
  * Create `dir` (its parent must exist) and make it a ready domain under its own gate: `.omp-ns/` (mode 0o700) with its
  * subdirectories, an empty allocation log and a registry naming the directory's identity, its probed name policy and
- * the activated reservation anchor. An existing directory is `occupied` and is not initialized. A directory inside a
- * local root is `protected` `local-root` (D.2). Without a usable, activated anchor nothing is created.
+ * the activated reservation anchor. An existing directory is `occupied` and is not initialized. A directory that is, or
+ * lies inside, a local root is `protected` `local-root` (D.2), and nothing is made. Without a usable, activated anchor
+ * nothing is created.
  */
 export function createInitializedDirectory(dir: string, role: DirRole, mode = 0o777): DomainStatus | NsRefusal {
 	const abs = path.resolve(dir);
-	const unit = localRootRefusal(path.dirname(abs), abs);
+	const unit = prospectiveLocalRootRefusal(path.dirname(abs), path.basename(abs), abs);
 	if (unit) return unit;
 	const anchor = activeAnchor();
 	if ("kind" in anchor) return anchor;

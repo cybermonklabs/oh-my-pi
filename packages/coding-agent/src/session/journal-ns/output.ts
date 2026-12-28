@@ -45,6 +45,15 @@ function inMetadata(route: string): boolean {
 	return route.split(path.sep).some(component => asciiFold(component) === NS_DIR);
 }
 
+/**
+ * `spelled` as an absolute route the kernel walks: relative to `base`, with `.` and `..` left for the kernel. A lexical
+ * fold (`path.resolve`) would drop a directory link before a `..` and name a different directory than the open does.
+ */
+function kernelRoute(base: string, spelled: string): string {
+	if (path.isAbsolute(spelled)) return spelled;
+	return base.endsWith(path.sep) ? `${base}${spelled}` : `${base}${path.sep}${spelled}`;
+}
+
 /** The physical directory `dir` by handle and its real route; a route inside `.omp-ns` is protected. */
 function locate(dir: string, target: string): (Located & { readonly real: string }) | NsRefusal {
 	let identity: FileIdentity;
@@ -53,7 +62,8 @@ function locate(dir: string, target: string): (Located & { readonly real: string
 		const handle = journalNsNative().openDirectory(dir);
 		identity = { volume: handle.volume, fileId: handle.fileId };
 		handle.close();
-		real = fs.realpathSync(dir);
+		// The native realpath walks `..` as the kernel does; the JavaScript one folds it lexically first.
+		real = fs.realpathSync.native(dir);
 	} catch (error) {
 		return ioRefusal(dir, error);
 	}
@@ -77,14 +87,16 @@ function entryRefusal(dir: string, name: string, target: string): NsRefusal | un
  * chain is classified in its own physical directory; a dangling alias, a loop or a longer chain refuses.
  */
 function classifyTarget(target: string): Located | NsRefusal {
-	let current = path.resolve(target);
+	let current = kernelRoute(process.cwd(), target);
 	let first: Located | undefined;
 	for (let hop = 0; hop <= ALIAS_HOPS; hop++) {
 		const dir = path.dirname(current);
 		if (dir === current) return { kind: "unsupported", path: target, reason: "a filesystem root names no entry" };
+		const name = path.basename(current);
+		if (name === "." || name === "..")
+			return { kind: "unsupported", path: target, reason: "a route that names no entry" };
 		const located = locate(dir, target);
 		if (isRefusal(located)) return located;
-		const name = path.basename(current);
 		const refusal = entryRefusal(located.real, name, target);
 		if (refusal) return refusal;
 		first ??= { dir: located.dir, dirIdentity: located.dirIdentity };
@@ -105,7 +117,7 @@ function classifyTarget(target: string): Located | NsRefusal {
 		} catch (error) {
 			return ioRefusal(current, error);
 		}
-		current = path.resolve(located.real, link);
+		current = kernelRoute(located.real, link);
 	}
 	return { kind: "unsupported", path: target, reason: "a leaf alias chain that cannot be proved" };
 }
@@ -117,7 +129,10 @@ function classifyTarget(target: string): Located | NsRefusal {
 export function admitOrdinaryOutput(target: string): OutputAdmission | NsRefusal {
 	const located = classifyTarget(target);
 	if (isRefusal(located)) return located;
-	const admission: OutputAdmission = Object.freeze({ __brand: "OutputAdmission", path: path.resolve(target) });
+	const admission: OutputAdmission = Object.freeze({
+		__brand: "OutputAdmission",
+		path: kernelRoute(process.cwd(), target),
+	});
 	admitted.set(admission, located);
 	return admission;
 }
