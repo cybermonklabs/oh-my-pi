@@ -9,24 +9,29 @@
 // - keep: the move cannot cut an asking prompt, and why;
 // - delegates: the member moves no leaf itself and hands listed movers on (its `calls` still name them).
 //
-// A leaf move is a call, on a receiver named `…sessionManager` or `…manager`/`…Manager` (one named otherwise is
-// not seen), of one of LEAF_MOVES, or of `appendMessageToBranch` with `preserveActiveLeaf: false` (or options it
-// cannot read). In `AgentSession` (session/agent-session.ts) and `TurnRecovery` (session/turn-recovery.ts) each
-// member that makes one is in LEAF_MOVERS. Anywhere else in packages/coding-agent/src (outside session-manager.ts,
-// which implements the moves) a leaf move is reported: the commands, modes and controllers move the leaf through
-// AgentSession (`session.branch`, `navigateTree`, `fork`), a rolled-back move restores through the session
-// manager's own `rollbackMove`, and the bash runner appends to the branch a command started on without moving the
-// active leaf. A listed member that no longer moves the leaf, or a delegate that no longer makes a call it names,
-// is reported too.
-import {
-	calledName,
-	calleePath,
-	classMemberTracker,
-	keyName,
-	mergeVisitors,
-	receiverName,
-	unwrap,
-} from "../lib/class-members.mjs";
+// A leaf move is a call of one of the session manager's leaf-moving members (LEAF_MOVES), or of
+// `appendMessageToBranch` with `preserveActiveLeaf: false` (or options the rule cannot read). The rule keys it on the
+// member's name and options, not on the receiver's name: no class of packages/*/src but SessionManager declares the
+// names of MANAGER_ONLY, so a call of one is a leaf move on any receiver (`const journal = destination.manager;
+// journal.appendMessageToBranch(…)` included). AgentSession, Shell and the tern client declare `branch` and `fork`
+// too, so a call of one of SHARED is a leaf move only on a receiver that holds a session manager
+// (scripts/oxlint/lib/receivers.mjs: a name ending in `sessionManager` or `manager`/`Manager`, a name or property
+// declared `SessionManager`, or one given such an expression, as `const sm = this.sessionManager`). A leaf-moving
+// member taken off the session manager rather than called (`journal.resetLeaf.bind(journal)`,
+// `const { resetLeaf } = journal`) counts as a leaf move where it is taken. In `AgentSession`
+// (session/agent-session.ts) and `TurnRecovery` (session/turn-recovery.ts) each member that makes one is in
+// LEAF_MOVERS. Anywhere else in packages/coding-agent/src (outside session-manager.ts, which implements the moves) a
+// leaf move is reported: the commands, modes and controllers move the leaf through AgentSession (`session.branch`,
+// `navigateTree`, `fork`), a rolled-back move restores through the session manager's own `rollbackMove`, and the bash
+// runner appends to the branch a command started on without moving the active leaf. A listed member that no longer
+// moves the leaf, or a delegate that no longer makes a call it names, is reported too.
+//
+// What it cannot see: `branch` or `fork` called on a session manager the file reaches only through an untyped call
+// result, an untyped callback parameter or a collection (lib/receivers.mjs names those); a member called by a computed
+// name (`journal[name](…)`); and a class of packages/*/src outside session-manager.ts that declares a name of
+// MANAGER_ONLY (a call of it would be read as a leaf move: move the name to SHARED).
+import { calledName, calleePath, classMemberTracker, keyName, mergeVisitors, unwrap } from "../lib/class-members.mjs";
+import { receiverTracker } from "../lib/receivers.mjs";
 import { repoPath } from "../repo-path.mjs";
 
 const SCOPE = "packages/coding-agent/src/";
@@ -50,6 +55,12 @@ const LEAF_MOVES = new Set([
 	"createBranchedSession",
 	"fork",
 ]);
+
+/** The leaf-moving members whose names other classes declare too: a move only on a receiver that holds a manager. */
+const SHARED = new Set(["branch", "fork"]);
+
+/** The leaf-moving members whose names no class of packages/ but SessionManager declares: a move on any receiver. */
+const MANAGER_ONLY = new Set([...[...LEAF_MOVES].filter(name => !SHARED.has(name)), "appendMessageToBranch"]);
 
 const NEVER_CUTS_AN_ASK = "it drops only the newest reply or tool batch of the current turn, and the prompt stays";
 
@@ -127,6 +138,7 @@ const LEAF_MOVERS = {
 	},
 };
 
+/** The names a receiver that holds a session manager may end with (scripts/oxlint/lib/receivers.mjs reads the rest). */
 const MANAGER_RECEIVER = /(?:sessionManager|[mM]anager)$/;
 
 /** Whether an `appendMessageToBranch` call's options (its third argument) select the new entry as the leaf. */
@@ -148,14 +160,9 @@ function selectsNewLeaf(call) {
 	return selects;
 }
 
-/** The leaf move `call` makes through a session manager, by name; undefined when it makes none. */
-function leafMove(call) {
-	const name = calledName(call.callee);
-	if (name === undefined) return undefined;
-	if (!LEAF_MOVES.has(name) && !(name === "appendMessageToBranch" && selectsNewLeaf(call))) return undefined;
-	const receiver = receiverName(call.callee);
-	return receiver !== undefined && MANAGER_RECEIVER.test(receiver) ? name : undefined;
-}
+/** How a finding names a move: the call, or the member taken off the manager. */
+const callSite = name => `\`.${name}(\``;
+const takenSite = name => `\`.${name}\` (taken off the session manager, to be called elsewhere)`;
 
 export default {
 	meta: {
@@ -170,18 +177,18 @@ export default {
 				"No class {{className}} in this file: omp/leaf-move-census cannot read its leaf moves. Point the " +
 				"rule at the class that holds them.",
 			unlisted:
-				"{{className}}.{{member}} moves the active leaf (`.{{move}}(` through the session manager) and is not " +
+				"{{className}}.{{member}} moves the active leaf ({{site}} through the session manager) and is not " +
 				`in the leaf-move census. Add it to LEAF_MOVERS in ${RULE_FILE} as apply (the owner report's asker ` +
 				"check at bind and delivery covers the move) or keep (why the move cannot cut an asking prompt); " +
 				"delegates is only for a member that moves no leaf itself and hands listed movers on.",
 			delegateMoves:
 				"{{className}}.{{member}} is in the leaf-move census as delegates but moves the active leaf itself " +
-				`(\`.{{move}}(\`). Classify it apply or keep in ${RULE_FILE}.`,
+				`({{site}}). Classify it apply or keep in ${RULE_FILE}.`,
 			staleMover:
 				"The leaf-move census lists {{className}}.{{member}}, which {{why}}. Update LEAF_MOVERS in " +
 				`${RULE_FILE}.`,
 			outside:
-				"`.{{move}}(` moves the active leaf through the session manager outside the AgentSession and " +
+				"{{site}} moves the active leaf through the session manager outside the AgentSession and " +
 				"TurnRecovery members the leaf-move census reads. Move the leaf through an AgentSession member, and " +
 				`add that member to LEAF_MOVERS in ${RULE_FILE} as apply or keep.`,
 		},
@@ -192,20 +199,52 @@ export default {
 		if (!file.startsWith(SCOPE) || file === MANAGER_FILE) return {};
 		const classNames = Object.keys(LEAF_MOVERS).filter(className => LEAF_MOVERS[className].file === file);
 		const tracker = classMemberTracker(classNames);
-		return mergeVisitors(classNames.length > 0 ? tracker.visitors : {}, {
+		const managers = receiverTracker({ types: ["SessionManager"], names: MANAGER_RECEIVER });
+		/** Each possible move, in source order: a SHARED one is a move once its receiver is known to hold a manager. */
+		const candidates = [];
+		/** The member expressions that are a call's callee, so a member read anywhere else is a member taken. */
+		const callees = new Set();
+		const currentMember = () => {
+			let member;
+			for (const className of classNames) member ??= tracker.current(className);
+			return member;
+		};
+		const consider = (node, name, receiver, site) => {
+			if (MANAGER_ONLY.has(name)) candidates.push({ node, member: currentMember(), site });
+			else if (SHARED.has(name)) candidates.push({ node, member: currentMember(), site, receiver });
+		};
+		return mergeVisitors(classNames.length > 0 ? tracker.visitors : {}, managers.visitors, {
 			CallExpression(node) {
-				let member;
-				for (const className of classNames) member ??= tracker.current(className);
+				const member = currentMember();
 				if (member) {
 					const path = calleePath(node.callee);
 					if (path !== undefined) (member.facts.paths ??= new Set()).add(path);
 				}
-				const move = leafMove(node);
-				if (move === undefined) return;
-				if (member) member.facts.move ??= { node, move };
-				else context.report({ node, messageId: "outside", data: { move } });
+				const callee = unwrap(node.callee);
+				if (callee?.type !== "MemberExpression") return;
+				callees.add(callee);
+				const name = calledName(node.callee);
+				if (name === "appendMessageToBranch" && !selectsNewLeaf(node)) return;
+				if (name !== undefined) consider(node, name, callee.object, callSite(name));
+			},
+			MemberExpression(node) {
+				if (callees.has(node)) return;
+				const name = keyName(node.property, node.computed);
+				if (name !== undefined) consider(node, name, node.object, takenSite(name));
+			},
+			VariableDeclarator(node) {
+				if (node.id.type !== "ObjectPattern" || !node.init) return;
+				for (const property of node.id.properties) {
+					const name = property.type === "Property" ? keyName(property.key, property.computed) : undefined;
+					if (name !== undefined) consider(property, name, node.init, takenSite(name));
+				}
 			},
 			"Program:exit"() {
+				for (const { node, member, site, receiver } of candidates) {
+					if (receiver !== undefined && !managers.holds(receiver)) continue;
+					if (member) member.facts.move ??= { node, site };
+					else context.report({ node, messageId: "outside", data: { site } });
+				}
 				for (const className of classNames) {
 					if (!tracker.found(className)) {
 						context.report({ loc: { line: 1, column: 0 }, messageId: "noClass", data: { className } });
@@ -217,7 +256,7 @@ export default {
 						const found = record.facts.move;
 						if (!found) continue;
 						const entry = listed[record.key];
-						const data = { className, member: record.key, move: found.move };
+						const data = { className, member: record.key, site: found.site };
 						if (!entry) context.report({ node: found.node, messageId: "unlisted", data });
 						else if (entry.class === "delegates") {
 							context.report({ node: found.node, messageId: "delegateMoves", data });

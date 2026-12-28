@@ -23,6 +23,12 @@ export class AgentSession {
 		await this.sessionManager?.setSessionFile(path);
 		await this.#sessionManager!.dropSession(previous);
 	}
+
+	// The session manager under another name.
+	async #restartThroughAlias(): Promise<void> {
+		const sm = this.sessionManager;
+		await sm.newSession();
+	}
 }
 
 export async function forkOutsideTheClass(manager: SessionManager): Promise<void> {

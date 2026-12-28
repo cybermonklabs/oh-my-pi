@@ -10,23 +10,40 @@
 //   exactly FILE_CHANGE_ENTRIES, and the static members that do are exactly STATIC_MANAGERS: a rule linting another
 //   file cannot read session-manager.ts, so the entries are a list here, and linting session-manager.ts reports the
 //   list once it goes stale.
-// - Every other file of packages/coding-agent/src: each call of an entry on a session manager (a receiver named
-//   `…sessionManager` or `…manager`/`…Manager`, not the class `SessionManager`; a receiver named otherwise is not
-//   seen) is inside an `AgentSession` member that calls `this.#beginInstanceChange()`, or is listed in
-//   KEEPS_THE_CONVERSATION with why it keeps the conversation. A listed keep whose call is gone is reported too.
+// - Every other file of packages/coding-agent/src: each call of an entry on a session manager is inside an
+//   `AgentSession` member that calls `this.#beginInstanceChange()`, or is one of the calls KEEPS_THE_CONVERSATION
+//   counts at its site, with why it keeps the conversation. The rule keys a call on the entry's name, not on the
+//   receiver's name: no class of packages/*/src but SessionManager declares an entry other than those of
+//   SHARED_ENTRIES, so a call of one is the session manager's on any receiver (a static call `SessionManager.x(`
+//   excepted).
+//   AgentSession and the extension and hook contexts declare `fork` and `newSession` too, so a call of one of those is
+//   the session manager's only on a receiver that holds one (scripts/oxlint/lib/receivers.mjs: a name ending in
+//   `sessionManager` or `manager`/`Manager`, a name or property declared `SessionManager`, or one given such an
+//   expression, as `const sm = this.sessionManager`). An entry taken off the session manager rather than called
+//   (`sm.dropSession.bind(sm)`, `const { dropSession } = sm`) counts as a call where it is taken. A site with more
+//   calls than its keep counts, or fewer, is reported too.
 //
 // In session-manager.ts a member's call is followed when it is `this.x(` (a member of the caller's staticness),
 // `SessionManager.x(` (a static member) or `manager.x(` (an instance member: the manager a static member makes). A
 // call on another manager (`clone.x(`) is that manager's, and an instance member's walk never enters a static
 // member: a static member makes a manager of its own.
+//
+// What it cannot see: `fork` or `newSession` called on a session manager the file reaches only through an untyped
+// call result, an untyped callback parameter or a collection (lib/receivers.mjs names those); an entry called by a
+// computed name (`sm[name](…)`); in session-manager.ts, a member reached through a manager the walk does not follow
+// (a name other than `this`, `SessionManager` or `manager`); and a class of packages/*/src outside session-manager.ts
+// that declares an entry other than those of SHARED_ENTRIES (a call of it would be read as the session manager's: add
+// the name there).
 import {
 	calledName,
 	callsOwnPrivate,
 	classMemberTracker,
+	keyName,
 	mergeVisitors,
 	receiverName,
 	unwrap,
 } from "../lib/class-members.mjs";
+import { receiverTracker } from "../lib/receivers.mjs";
 import { repoPath } from "../repo-path.mjs";
 
 const SCOPE = "packages/coding-agent/src/";
@@ -80,23 +97,47 @@ const STATIC_MANAGERS = [
 
 /**
  * The calls of a file-change entry that keep the conversation, by file, then by site (`<AgentSession member> <entry>`
- * in agent-session.ts, `<entry>` elsewhere), with why.
+ * in agent-session.ts, `<entry>` elsewhere): how many calls the site holds, and why each keeps the conversation.
  */
 const KEEPS_THE_CONVERSATION = {
 	"packages/coding-agent/src/session/agent-session.ts": {
-		"#fork fork": "a whole-session fork copies every entry, and the conversation goes on in the copy",
+		"#fork fork": {
+			sites: 1,
+			why: "a whole-session fork copies every entry, and the conversation goes on in the copy",
+		},
 	},
 	"packages/coding-agent/src/slash-commands/builtin-session.ts": {
-		dropSession:
-			"/session delete ends the file, not the conversation: the session goes on in memory as the same instance",
+		dropSession: {
+			sites: 1,
+			why: "/session delete ends the file, not the conversation: the session goes on in memory as the same instance",
+		},
 	},
 	"packages/coding-agent/src/task/executor.ts": {
-		dropSession: "removes the file of a subagent session fork that never became ready: nothing ran in it",
+		dropSession: {
+			sites: 1,
+			why: "removes the file of a subagent session fork that never became ready: nothing ran in it",
+		},
 	},
 	"packages/coding-agent/src/main.ts": {
-		claimOpenedSession: "claims the session startup opened, before any session runs on it",
+		claimOpenedSession: {
+			sites: 2,
+			why: "claims the session startup opened, at once or after waiting out its holder, before any session runs on it",
+		},
+	},
+	"packages/coding-agent/src/session/foreign-session-import.ts": {
+		persistCopy: {
+			sites: 1,
+			why: "persists an imported foreign session under a fresh identity: no session runs on the manager the store loaded",
+		},
 	},
 };
+
+/**
+ * The entries that other classes declare too (AgentSession's `fork` and `newSession`, the extension and hook
+ * contexts' `newSession`): the session manager's only on a receiver that holds one. Every other entry of
+ * FILE_CHANGE_ENTRIES is declared by SessionManager alone, so a call of it is the session manager's on any receiver.
+ */
+const SHARED_ENTRIES = new Set(["fork", "newSession"]);
 
 const MANAGER_RECEIVER = /(?:sessionManager|[mM]anager)$/;
 const RULE_FILE = "scripts/oxlint/rules/instance-change-file-moves.mjs";
@@ -225,13 +266,20 @@ export default {
 				"STATIC_MANAGERS lists SessionManager.{{member}}, which is no longer a static member reaching a move " +
 				`to another conversation's file. Remove it from ${RULE_FILE}.`,
 			unclassified:
-				"`.{{entry}}(` moves the session to another conversation's file ({{site}}). Call it from an " +
+				"{{what}} moves the session to another conversation's file ({{site}}). Call it from an " +
 				"AgentSession transition that calls this.#beginInstanceChange(), which cancels or retires the " +
 				`owner's jobs, or add the site to KEEPS_THE_CONVERSATION in ${RULE_FILE} with why it keeps the ` +
 				"conversation.",
 			staleKeep:
 				'KEEPS_THE_CONVERSATION lists the site "{{site}}" in this file, which no longer calls a file-change ' +
 				`entry there. Remove it from ${RULE_FILE}.`,
+			moreKeep:
+				'{{what}} at the site "{{site}}" is a call beyond the {{expected}} KEEPS_THE_CONVERSATION counts there ' +
+				`in ${RULE_FILE}: a keep covers only the calls it counts. Make this call in an AgentSession transition ` +
+				"that calls this.#beginInstanceChange(), or count it at the site with why it keeps the conversation.",
+			fewerKeep:
+				'KEEPS_THE_CONVERSATION counts {{expected}} call(s) at the site "{{site}}" in this file, which holds ' +
+				`{{found}}. Update the count in ${RULE_FILE}.`,
 		},
 		schema: [],
 	},
@@ -265,31 +313,72 @@ export default {
 		}
 
 		const keeps = KEEPS_THE_CONVERSATION[file] ?? {};
-		const kept = new Set();
 		const tracker = classMemberTracker(["AgentSession"]);
-		/** Calls inside an AgentSession member, judged once the member is read whole. */
-		const sessionCalls = [];
-		const classify = (node, entry, site) => {
-			if (Object.hasOwn(keeps, site)) kept.add(site);
-			else context.report({ node, messageId: "unclassified", data: { entry, site: `${file} ${site}` } });
+		const managers = receiverTracker({ types: ["SessionManager"], names: MANAGER_RECEIVER });
+		/** Each call or taking of an entry, in source order, with the AgentSession member it is in. */
+		const sites = [];
+		/** The member expressions that are a call's callee, so a member read anywhere else is a member taken. */
+		const callees = new Set();
+		const consider = (node, entry, receiver, what) => {
+			if (!Object.hasOwn(FILE_CHANGE_ENTRIES, entry)) return;
+			const object = unwrap(receiver);
+			// `SessionManager.x(` is a static member's call, which makes a manager of its own.
+			if (object?.type === "Identifier" && object.name === "SessionManager") return;
+			const member = file === SESSION_FILE ? tracker.current("AgentSession") : undefined;
+			sites.push({ node, entry, member, what, receiver: SHARED_ENTRIES.has(entry) ? receiver : undefined });
 		};
-		return mergeVisitors(file === SESSION_FILE ? tracker.visitors : {}, {
+		return mergeVisitors(file === SESSION_FILE ? tracker.visitors : {}, managers.visitors, {
 			CallExpression(node) {
 				const member = file === SESSION_FILE ? tracker.current("AgentSession") : undefined;
 				if (member && callsOwnPrivate(node, "beginInstanceChange")) member.facts.begins = true;
+				const callee = unwrap(node.callee);
+				if (callee?.type !== "MemberExpression") return;
+				callees.add(callee);
 				const entry = calledName(node.callee);
-				if (entry === undefined || !Object.hasOwn(FILE_CHANGE_ENTRIES, entry)) return;
-				const receiver = receiverName(node.callee);
-				if (receiver === undefined || receiver === "SessionManager" || !MANAGER_RECEIVER.test(receiver)) return;
-				if (member) sessionCalls.push({ node, entry, member });
-				else classify(node, entry, entry);
+				if (entry !== undefined) consider(node, entry, callee.object, `\`.${entry}(\``);
+			},
+			MemberExpression(node) {
+				if (callees.has(node)) return;
+				const entry = keyName(node.property, node.computed);
+				if (entry !== undefined)
+					consider(node, entry, node.object, `\`.${entry}\` (taken off the session manager)`);
+			},
+			VariableDeclarator(node) {
+				if (node.id.type !== "ObjectPattern" || !node.init) return;
+				for (const property of node.id.properties) {
+					const entry = property.type === "Property" ? keyName(property.key, property.computed) : undefined;
+					if (entry !== undefined)
+						consider(property, entry, node.init, `\`.${entry}\` (taken off the session manager)`);
+				}
 			},
 			"Program:exit"() {
-				for (const { node, entry, member } of sessionCalls) {
-					if (!member.facts.begins) classify(node, entry, `${member.key} ${entry}`);
+				/** The calls outside a transition, by site. */
+				const bySite = new Map();
+				for (const { node, entry, member, what, receiver } of sites) {
+					if (receiver !== undefined && !managers.holds(receiver)) continue;
+					if (member?.facts.begins) continue;
+					const site = member ? `${member.key} ${entry}` : entry;
+					if (!bySite.has(site)) bySite.set(site, []);
+					bySite.get(site).push({ node, what });
+				}
+				for (const [site, calls] of bySite) {
+					const keep = keeps[site];
+					if (!Object.hasOwn(keeps, site)) {
+						for (const { node, what } of calls) {
+							context.report({ node, messageId: "unclassified", data: { what, site: `${file} ${site}` } });
+						}
+						continue;
+					}
+					for (const { node, what } of calls.slice(keep.sites)) {
+						context.report({ node, messageId: "moreKeep", data: { what, site, expected: keep.sites } });
+					}
+					if (calls.length < keep.sites) {
+						const data = { site, expected: keep.sites, found: calls.length };
+						context.report({ loc: { line: 1, column: 0 }, messageId: "fewerKeep", data });
+					}
 				}
 				for (const site of Object.keys(keeps)) {
-					if (!kept.has(site)) {
+					if (!bySite.has(site)) {
 						context.report({ loc: { line: 1, column: 0 }, messageId: "staleKeep", data: { site } });
 					}
 				}

@@ -1,9 +1,10 @@
 /**
  * omp/instance-change-file-moves (scripts/oxlint/rules/instance-change-file-moves.mjs): each change of the session
- * file to another conversation's file gives the session a new instance, unless the change keeps the conversation.
- * Real oxlint over scripts/oxlint/fixtures/instance-change-file-moves: `bad` plants each way the census breaks (a
- * file change outside a transition, a stale keep, and the session manager's lists gone stale both ways) and each is
- * found at its line; `good`, which holds the census's session manager and its listed keeps, is clean.
+ * file to another conversation's file gives the session a new instance, unless the change is one of the calls a keep
+ * counts. Real oxlint over scripts/oxlint/fixtures/instance-change-file-moves: `bad` plants each way the census
+ * breaks (a file change outside a transition, under any name of the session manager, a keep with a call more or
+ * fewer than it counts or none, and the session manager's lists gone stale both ways) and each is found at its line;
+ * `good`, which holds the census's session manager and its listed keeps, is clean.
  */
 import { describe, expect, it } from "bun:test";
 import { lintFixture } from "./oxlint";
@@ -17,9 +18,14 @@ describe("omp/instance-change-file-moves", () => {
 
 		// Each finding's place, and the words in its message that name what broke there.
 		const expected: Array<[string, string]> = [
+			// The listed startup claim holds one call where the keep counts two.
+			["packages/coding-agent/src/main.ts:1", 'counts 2 call(s) at the site "claimOpenedSession"'],
 			// A branch copy through a nested session-manager receiver, and a computed call on another manager.
-			["packages/coding-agent/src/modes/controllers/planted.ts:8", "`.createBranchedSession(`"],
-			["packages/coding-agent/src/modes/controllers/planted.ts:9", "`.persistCopy(`"],
+			["packages/coding-agent/src/modes/controllers/planted.ts:9", "`.createBranchedSession(`"],
+			["packages/coding-agent/src/modes/controllers/planted.ts:10", "`.persistCopy(`"],
+			// Through a name declared a session manager: a member taken off it, and a call of a shared entry.
+			["packages/coding-agent/src/modes/controllers/planted.ts:14", "`.dropSession` (taken off"],
+			["packages/coding-agent/src/modes/controllers/planted.ts:16", "planted.ts newSession"],
 			// The listed whole-session fork is gone from the session.
 			[`${SESSION}:1`, '"#fork fork"'],
 			// A transition that gives no new instance.
@@ -27,8 +33,10 @@ describe("omp/instance-change-file-moves", () => {
 			// Through an optional call and a non-null private receiver.
 			[`${SESSION}:23`, "agent-session.ts #reloadFrom setSessionFile"],
 			[`${SESSION}:24`, "agent-session.ts #reloadFrom dropSession"],
+			// The session manager under another local name.
+			[`${SESSION}:30`, "agent-session.ts #restartThroughAlias newSession"],
 			// Outside the class: the site is the file and the call.
-			[`${SESSION}:29`, "agent-session.ts fork)"],
+			[`${SESSION}:35`, "agent-session.ts fork)"],
 			// The session manager's lists: a listed file change that is gone (reported at the class), one that no
 			// longer assigns the file, one that assigns it unlisted, a stale entry, an unlisted entry, an unlisted
 			// static member and a stale one.
@@ -42,6 +50,8 @@ describe("omp/instance-change-file-moves", () => {
 			// The listed /session delete is gone, and a new session from a command is no keep.
 			["packages/coding-agent/src/slash-commands/builtin-session.ts:1", '"dropSession"'],
 			["packages/coding-agent/src/slash-commands/builtin-session.ts:5", "builtin-session.ts newSession"],
+			// A second call at a keep that counts one.
+			["packages/coding-agent/src/task/executor.ts:6", "beyond the 1 KEEPS_THE_CONVERSATION counts"],
 		];
 		expect(findings.map(({ rule, file, line }) => `${rule} ${file}:${line}`)).toEqual(
 			expected.map(([at]) => `omp/instance-change-file-moves ${at}`),

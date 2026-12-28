@@ -2,15 +2,25 @@
 // that ends the owner's jobs gives the session a new instance, and one that gives it a new instance ends the owner's
 // jobs.
 //
-// - A member that calls `this.#cancelOwnAsyncJobs(` or `this.#retireOwnAsyncWork(` ends what its conversation asked
-//   for, so it is another conversation: it also calls `this.#beginInstanceChange()`, or is listed in
-//   ENDS_JOBS_WITHOUT_ANOTHER_CONVERSATION with why no conversation goes on as this one. A session that kept its
-//   instance would lose the report its conversation still waits for.
-// - A member that calls `this.#beginInstanceChange()` also cancels or retires the owner's jobs: a task job a session
-//   registers with no conversation bound is owned by the session's agent id, and stays with its conversation only
-//   because each instance change ends that owner's jobs with their pending deliveries.
-// A listed member that no longer ends the jobs, or now begins an instance change, is reported too.
-import { callsOwnPrivate, classMemberTracker, mergeVisitors } from "../lib/class-members.mjs";
+// - A member that ends the owner's jobs ends what its conversation asked for, so it is another conversation: it also
+//   calls `this.#beginInstanceChange()`, or is listed in ENDS_JOBS_WITHOUT_ANOTHER_CONVERSATION with why no
+//   conversation goes on as this one. A session that kept its instance would lose the report its conversation still
+//   waits for. A member ends the owner's jobs when it calls (or takes, as `this.#cancelOwnAsyncJobs.bind(this)`) one
+//   of OWNER_JOB_ENDERS, or calls (or takes) a job-ending member (JOB_ENDING) on a receiver that holds a job manager
+//   (scripts/oxlint/lib/receivers.mjs: a name ending in `JobManager`/`jobManager`, a name or property declared
+//   `AsyncJobManager` or `AsyncJobManagerApi`, or one given such an expression, as
+//   `const manager = this.#asyncJobManager`), so `this.#asyncJobManager?.cancelAll({ ownerId })` counts.
+// - A member that calls `this.#beginInstanceChange()` also ends the owner's jobs: a task job a session registers with
+//   no conversation bound is owned by the session's agent id, and stays with its conversation only because each
+//   instance change ends that owner's jobs with their pending deliveries.
+// The members of OWNER_JOB_ENDERS call the job manager directly and are read through their callers. A listed member
+// that no longer ends the jobs, or now begins an instance change, is reported too.
+//
+// What it cannot see: a job manager the file reaches only through an untyped call result, an untyped callback
+// parameter or a collection (lib/receivers.mjs names those); a job-ending member called by a computed name; and
+// jobs ended outside AgentSession on the session's behalf (a helper of another file that the member calls).
+import { callsOwnPrivate, classMemberTracker, keyName, mergeVisitors, unwrap } from "../lib/class-members.mjs";
+import { receiverTracker } from "../lib/receivers.mjs";
 import { repoPath } from "../repo-path.mjs";
 
 const SESSION_FILE = "packages/coding-agent/src/session/agent-session.ts";
@@ -20,6 +30,28 @@ const RULE_FILE = "scripts/oxlint/rules/instance-change-ends-jobs.mjs";
 const ENDS_JOBS_WITHOUT_ANOTHER_CONVERSATION = {
 	"#disposeOwnedAsyncJobs": "disposal ends the session itself: no conversation goes on in it",
 };
+
+/** The AgentSession members that end the owner's jobs on the job manager, read through each member that calls them. */
+const OWNER_JOB_ENDERS = {
+	"#cancelOwnAsyncJobs": "cancels the owner's jobs (`cancelAll({ ownerId })`) and drops their deliveries",
+	"#retireOwnAsyncWork": "retires the owner's registrations of the conversation left (`retireRegistrations`)",
+};
+
+/** The job manager's members that end jobs. */
+const JOB_ENDING = new Set(["cancel", "cancelAll", "cancelAndReapOwnerJobs", "retireRegistrations", "dispose"]);
+
+const JOB_MANAGER_RECEIVER = /[jJ]obManager$/;
+
+/** `this.#<name>`, any of `names`. */
+function ownPrivate(node, names) {
+	const member = unwrap(node);
+	return (
+		member?.type === "MemberExpression" &&
+		unwrap(member.object)?.type === "ThisExpression" &&
+		member.property.type === "PrivateIdentifier" &&
+		Object.hasOwn(names, `#${member.property.name}`)
+	);
+}
 
 export default {
 	meta: {
@@ -44,49 +76,96 @@ export default {
 			staleKeep:
 				"ENDS_JOBS_WITHOUT_ANOTHER_CONVERSATION lists AgentSession.{{member}}, which {{why}}. " +
 				`Remove it from ${RULE_FILE}.`,
+			staleEnder:
+				"OWNER_JOB_ENDERS lists AgentSession.{{member}}, which {{why}}. Update the list in " +
+				`${RULE_FILE}: a member that ends no job on the job manager is not read through its callers.`,
 		},
 		schema: [],
 	},
 	create(context) {
 		if (repoPath(context) !== SESSION_FILE) return {};
 		const tracker = classMemberTracker(["AgentSession"]);
-		return mergeVisitors(tracker.visitors, {
+		const jobManagers = receiverTracker({
+			types: ["AsyncJobManager", "AsyncJobManagerApi"],
+			names: JOB_MANAGER_RECEIVER,
+		});
+		/** Each job-ending member called or taken in an AgentSession member, with its receiver. */
+		const direct = [];
+		/** The member expressions that are a call's callee, so a member read anywhere else is a member taken. */
+		const callees = new Set();
+		const consider = (node, member) => {
+			if (ownPrivate(node, OWNER_JOB_ENDERS)) member.facts.ends = true;
+			const name = node.type === "MemberExpression" ? keyName(node.property, node.computed) : undefined;
+			if (name !== undefined && JOB_ENDING.has(name)) direct.push({ member, receiver: node.object });
+		};
+		return mergeVisitors(tracker.visitors, jobManagers.visitors, {
 			CallExpression(node) {
 				const member = tracker.current("AgentSession");
 				if (!member) return;
 				if (callsOwnPrivate(node, "beginInstanceChange")) member.facts.begins = true;
-				if (callsOwnPrivate(node, "cancelOwnAsyncJobs") || callsOwnPrivate(node, "retireOwnAsyncWork")) {
-					member.facts.ends = true;
-				}
+				const callee = unwrap(node.callee);
+				if (callee?.type !== "MemberExpression") return;
+				callees.add(callee);
+				consider(callee, member);
+			},
+			MemberExpression(node) {
+				const member = tracker.current("AgentSession");
+				if (member && !callees.has(node)) consider(node, member);
 			},
 			"Program:exit"() {
 				if (!tracker.found("AgentSession")) {
 					context.report({ loc: { line: 1, column: 0 }, messageId: "noSessionClass" });
 					return;
 				}
+				for (const { member, receiver } of direct) {
+					if (jobManagers.holds(receiver)) member.facts.direct = true;
+				}
 				const records = tracker.members("AgentSession");
 				for (const record of records.values()) {
 					const at = record.node.key ?? record.node;
-					const listed = Object.hasOwn(ENDS_JOBS_WITHOUT_ANOTHER_CONVERSATION, record.key);
-					if (record.facts.ends && !record.facts.begins && !listed) {
+					const ends = record.facts.ends || record.facts.direct;
+					const listed =
+						Object.hasOwn(ENDS_JOBS_WITHOUT_ANOTHER_CONVERSATION, record.key) ||
+						Object.hasOwn(OWNER_JOB_ENDERS, record.key);
+					if (ends && !record.facts.begins && !listed) {
 						context.report({ node: at, messageId: "endsWithoutChange", data: { member: record.key } });
 					}
-					if (record.facts.begins && !record.facts.ends) {
+					if (record.facts.begins && !ends) {
 						context.report({ node: at, messageId: "changeWithoutEnd", data: { member: record.key } });
 					}
 				}
+				const classId = tracker.classNode("AgentSession").id;
 				for (const key of Object.keys(ENDS_JOBS_WITHOUT_ANOTHER_CONVERSATION)) {
 					const record = records.get(key);
 					const why = !record
 						? "is no member of the class"
-						: !record.facts.ends
+						: !record.facts.ends && !record.facts.direct
 							? "no longer ends the owner's jobs"
 							: record.facts.begins
 								? "now gives the session a new instance"
 								: undefined;
 					if (why === undefined) continue;
-					const at = record?.node.key ?? tracker.classNode("AgentSession").id;
-					context.report({ node: at, messageId: "staleKeep", data: { member: key, why } });
+					context.report({
+						node: record?.node.key ?? classId,
+						messageId: "staleKeep",
+						data: { member: key, why },
+					});
+				}
+				for (const key of Object.keys(OWNER_JOB_ENDERS)) {
+					const record = records.get(key);
+					const why = !record
+						? "is no member of the class"
+						: !record.facts.direct
+							? "no longer ends a job on the job manager"
+							: record.facts.begins
+								? "now gives the session a new instance itself"
+								: undefined;
+					if (why === undefined) continue;
+					context.report({
+						node: record?.node.key ?? classId,
+						messageId: "staleEnder",
+						data: { member: key, why },
+					});
 				}
 			},
 		});

@@ -72,6 +72,11 @@ export class AgentSession {
 	#appendWith(parentId: string | null, options: { preserveActiveLeaf?: boolean }): void {
 		this.sessionManager.appendMessageToBranch({ role: "toolResult" }, parentId, options);
 	}
+
+	#jumpThroughAlias(entryId: string): void {
+		const sm = this.sessionManager;
+		sm.branch(entryId);
+	}
 }
 
 export function resetOutsideTheClass(sessionManager: SessionManager): void {

@@ -10,6 +10,7 @@ here instead. `oxlint .` runs these rules with the others, so `bun run lint:tool
 | `omp-plugin.mjs` | The plugin `.oxlintrc.json` loads (`jsPlugins`). Every `rules/<name>.mjs` is the rule `omp/<name>`; no list names it. |
 | `rules/<name>.mjs` | One rule per file. |
 | `repo-path.mjs` | `repoPath(context)`: the linted file's path from the repository root, for rules that key on it. |
+| `lib/<name>.mjs` | Helpers the rules share; the plugin loads no rule from here. `receivers.mjs` reads which expressions of a file hold an object of a type (a session manager, the IRC bus, a job manager). |
 | `fixtures/<name>/<tree>/` | Each rule's fixture trees. `oxlint .` ignores them (`ignorePatterns`). |
 | `packages/coding-agent/test/oxlint/<name>.test.ts` | Each rule's test; the helper is `packages/coding-agent/test/oxlint/oxlint.ts`. |
 
@@ -43,6 +44,9 @@ export default {
   lint a fixture tree that mirrors the repository's paths.
 - A rule with options declares `meta.schema` (and `meta.defaultOptions` for defaults); `context.options`
   holds them.
+- oxlint gives a plugin no type information. A rule that keys a call on its receiver's type, not its name,
+  reads the type from the file with `lib/receivers.mjs` (`receiverTracker`), and its header names what it
+  cannot see.
 - A message says which invariant broke and what to do: the person reading it has only the message.
 
 ## Test it

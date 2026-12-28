@@ -1,9 +1,16 @@
 // A transition that ends the owner's jobs and keeps the instance, one that begins an instance change and leaves the
-// jobs running, and the listed disposal now beginning an instance change.
+// jobs running, the listed disposal now beginning an instance change, a listed job ender that no longer ends a job,
+// and two members that cancel the owner's jobs on the job manager directly, one through an alias, and keep the
+// instance.
 export class AgentSession {
+	#asyncJobManager: AsyncJobManager | undefined;
+	#agentId = "agent";
+
 	#beginInstanceChange(): void {}
 
-	#cancelOwnAsyncJobs(): void {}
+	#cancelOwnAsyncJobs(): void {
+		this.#asyncJobManager?.cancelAll({ ownerId: this.#agentId });
+	}
 
 	#retireOwnAsyncWork(): Promise<void> {
 		return Promise.resolve();
@@ -25,5 +32,14 @@ export class AgentSession {
 	#disposeOwnedAsyncJobs(): void {
 		this.#beginInstanceChange();
 		this.#cancelOwnAsyncJobs();
+	}
+
+	#stopOwnJobs(): void {
+		this.#asyncJobManager?.cancelAll({ ownerId: this.#agentId });
+	}
+
+	#stopThroughAlias(): void {
+		const jobs = this.#asyncJobManager;
+		jobs?.cancelAll({ ownerId: this.#agentId });
 	}
 }

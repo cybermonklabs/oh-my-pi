@@ -1,6 +1,10 @@
-// The worker wire's forwarder passes its caller's arguments on unchanged.
-export function forward(manager: Manager, type: string, label: string, result: Result, options: Options): string {
-	return manager.publishCompleted(type, label, result, options);
+// The worker wire's forwarder: the root serves a worker's call on its own manager, its arguments unchanged.
+export function serveManager(threadId: string): Serve {
+	return {
+		threadId,
+		publishCompleted: (manager, type, label, result, options) =>
+			manager.publishCompleted(type, label, result, options),
+	};
 }
 
 export function ping(bus: Bus, to: string): void {

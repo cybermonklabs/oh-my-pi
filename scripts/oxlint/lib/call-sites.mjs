@@ -87,6 +87,74 @@ export function literalString(node) {
 	return undefined;
 }
 
+/**
+ * The string a name always holds, read file-wide: `const kind = "task"` (or `let`, `var`) makes `kind` read
+ * `"task"`, when every declaration of the name in the file gives it the same string literal and nothing assigns it
+ * again. A name declared otherwise anywhere in the file (a parameter, a non-literal value, an assignment, a
+ * destructuring) reads no string. Merge `visitors` into the rule's visitors; call `stringOf(node)` once the walk is
+ * done (in `Program:exit`): a string literal's text, a name's string, or undefined.
+ */
+export function stringConstants() {
+	/** each name, with the strings its declarations give it; undefined once anything else declares or assigns it */
+	const values = new Map();
+	const spoil = name => values.set(name, undefined);
+	const spoilPattern = pattern => {
+		if (!pattern) return;
+		if (pattern.type === "Identifier") spoil(pattern.name);
+		else if (pattern.type === "AssignmentPattern") spoilPattern(pattern.left);
+		else if (pattern.type === "RestElement") spoilPattern(pattern.argument);
+		else if (pattern.type === "ArrayPattern") for (const element of pattern.elements) spoilPattern(element);
+		else if (pattern.type === "ObjectPattern") {
+			for (const property of pattern.properties)
+				spoilPattern(property.type === "Property" ? property.value : property);
+		} else if (pattern.type === "TSParameterProperty") spoilPattern(pattern.parameter);
+	};
+	const spoilParams = node => {
+		for (const param of node.params) spoilPattern(param);
+	};
+	return {
+		visitors: {
+			VariableDeclarator(node) {
+				const value = literalString(node.init);
+				if (node.id.type !== "Identifier" || value === undefined) {
+					spoilPattern(node.id);
+					return;
+				}
+				const name = node.id.name;
+				if (!values.has(name)) values.set(name, new Set());
+				values.get(name)?.add(value);
+			},
+			AssignmentExpression(node) {
+				spoilPattern(unwrap(node.left));
+			},
+			UpdateExpression(node) {
+				spoilPattern(unwrap(node.argument));
+			},
+			FunctionDeclaration: spoilParams,
+			FunctionExpression: spoilParams,
+			ArrowFunctionExpression: spoilParams,
+			CatchClause(node) {
+				spoilPattern(node.param);
+			},
+			ForOfStatement(node) {
+				if (node.left.type !== "VariableDeclaration") spoilPattern(unwrap(node.left));
+			},
+			ForInStatement(node) {
+				if (node.left.type !== "VariableDeclaration") spoilPattern(unwrap(node.left));
+			},
+		},
+		/** The string `node` always spells: a string literal's, or a name's that every declaration gives one string. */
+		stringOf(node) {
+			const literal = literalString(node);
+			if (literal !== undefined) return literal;
+			const expression = unwrap(node);
+			if (expression?.type !== "Identifier") return undefined;
+			const strings = values.get(expression.name);
+			return strings?.size === 1 ? [...strings][0] : undefined;
+		},
+	};
+}
+
 /** The key a property spells: `name: x`, `name`, `"name": x`, `["name"]: x`. */
 export function keyName(property) {
 	const key = property.key;

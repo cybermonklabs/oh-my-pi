@@ -6,27 +6,34 @@
 // `#cancelOwnAsyncJobs` and `#retireOwnAsyncWork`), so an owned job's result stays with the conversation that
 // started it. The wake monitor's job in task/executor.ts is bound to its conversation by the owner rule instead
 // (omp/wake-turn-owner-route). In packages/coding-agent/src this rule holds:
-// - every `<x>.register("task", …)` outside task/executor.ts passes `ownerId` in its options object. A registration
-//   is a job's when it has the job manager's shape, `register(type, label, run, options?)`: a renderer registry's
-//   `register("task", renderer)` starts no job;
-// - the files with such calls, and how many each holds, are exactly TASK_JOBS below;
-// - a registration on a job manager (a receiver whose name ends in `manager`, any case) whose type is not a string
-//   literal is in CALLER_TYPED: a task job registered there is not counted above, so each such site says where its
-//   task jobs are counted.
+// - a registration is a job's when it has the job manager's shape, `register(type, label, run, options?)`, on any
+//   receiver other than a `FinalizationRegistry` (scripts/oxlint/lib/receivers.mjs reads the receiver's type): a
+//   renderer registry's `register("task", renderer)` starts no job;
+// - its type is a task job's when it spells `"task"`: a string literal, or a name that every declaration in the file
+//   gives `"task"` and nothing assigns again (`const kind = "task" as const`, lib/call-sites.mjs `stringConstants`);
+// - every task job's registration outside task/executor.ts passes `ownerId` in its options object;
+// - the files with task jobs, and how many each holds, are exactly TASK_JOBS below;
+// - every other registration whose type spells no string (a parameter, a call's result) is in CALLER_TYPED, whatever
+//   its receiver is named: a task job registered there is not counted above, so each such site says where its task
+//   jobs are counted, or why it registers none.
 // A comment is no call, so a commented-out registration does not count. task/executor.ts also reports each listed
 // file that no longer exists.
+// What it cannot see: a registration through a computed member (`manager[method](…)`) or a bound `register` taken
+// off the manager (`const { register } = manager`), a type spelled by a call or a template with a value, and a
+// `FinalizationRegistry` the file declares under another name than its type.
 import { existsSync } from "node:fs";
 import {
 	calledMember,
-	endName,
 	FIRST_LINE,
 	isJobRegistration,
-	literalString,
 	propertyOf,
 	reportCensus,
 	sourceFile,
 	sourcePath,
+	stringConstants,
 } from "../lib/call-sites.mjs";
+import { mergeVisitors } from "../lib/class-members.mjs";
+import { receiverTracker } from "../lib/receivers.mjs";
 
 /** The files that register task jobs, with how many calls each holds and why each job stays with its conversation. */
 const TASK_JOBS = {
@@ -46,11 +53,24 @@ const TASK_JOBS = {
 	"security/coordinator.ts": { sites: 1, why: "a security scan, owned by the session that started it" },
 };
 
-/** The job-manager registrations whose type their caller names, with where the task jobs they register are counted. */
+/**
+ * The registrations of the job manager's shape whose type spells no string, with where the task jobs they register
+ * are counted, or why they register no job.
+ */
 const CALLER_TYPED = {
 	"thread/services/async-jobs.ts": {
 		sites: 1,
 		why: "the worker side's wire forwarder registers the type its worker's call named: that call is one of TASK_JOBS",
+	},
+	"async/auto-background.ts": {
+		sites: 1,
+		why:
+			"a `ToolCallBackgrounder` hook (session id, tool call id, promote) starts no job: the promotion moves a " +
+			"running tool call into a job the tool's own call registered",
+	},
+	"task/isolation-runner.ts": {
+		sites: 1,
+		why: "a `postmortem` exit hook (label, cleanup, options) starts no job: it waits for an isolated task's cleanup",
 	},
 };
 
@@ -81,15 +101,16 @@ export default {
 				`This file holds {{found}} \`.register("task", …)\` call(s); TASK_JOBS in ${RULE_FILE} lists ` +
 				"{{expected}}. Update the list to the calls the file holds.",
 			callerTyped:
-				"A job manager's registration whose type is not a string literal, in a file CALLER_TYPED does not list: " +
-				"a task job registered here is not counted. Name the type as a literal, or add this file to " +
-				`CALLER_TYPED in ${RULE_FILE} with where its task jobs are counted.`,
+				"A registration of the job manager's shape, `register(type, label, run, options?)`, whose type spells " +
+				"no string (on any receiver), in a file CALLER_TYPED does not list: a task job registered here is not " +
+				`counted. Name the type as a literal, or add this file to CALLER_TYPED in ${RULE_FILE} with where its ` +
+				"task jobs are counted, or why it registers no job.",
 			callerTypedMore:
-				"A job manager's registration with a non-literal type beyond the {{expected}} CALLER_TYPED lists for " +
-				`this file in ${RULE_FILE}. Update the list with where its task jobs are counted.`,
+				"A registration of the job manager's shape whose type spells no string, beyond the {{expected}} " +
+				`CALLER_TYPED lists for this file in ${RULE_FILE}. Update the list with where its task jobs are counted.`,
 			callerTypedFewer:
-				"This file holds {{found}} job-manager registration(s) with a non-literal type; CALLER_TYPED in " +
-				`${RULE_FILE} lists {{expected}}. Update the list to the calls the file holds.`,
+				"This file holds {{found}} registration(s) of the job manager's shape whose type spells no string; " +
+				`CALLER_TYPED in ${RULE_FILE} lists {{expected}}. Update the list to the calls the file holds.`,
 			missingFile:
 				`{{file}} is listed in ${RULE_FILE} but does not exist. Remove it from the list, or move its entry to ` +
 				"the file that now holds its registrations.",
@@ -99,22 +120,28 @@ export default {
 	create(context) {
 		const file = sourcePath(context);
 		if (file === undefined) return {};
-		const taskJobs = [];
-		const callerTyped = [];
-		return {
+		const strings = stringConstants();
+		const finalizers = receiverTracker({ types: ["FinalizationRegistry"] });
+		const registrations = [];
+		return mergeVisitors(strings.visitors, finalizers.visitors, {
 			CallExpression(node) {
-				if (!isJobRegistration(node)) return;
-				const type = literalString(node.arguments[0]);
-				if (type === "task") {
-					taskJobs.push(node);
-					if (file !== ANCHOR && !propertyOf(node.arguments[3], "ownerId")) {
-						context.report({ node, messageId: "unowned" });
-					}
-				} else if (type === undefined && /manager$/i.test(endName(calledMember(node).receiver) ?? "")) {
-					callerTyped.push(node);
-				}
+				if (isJobRegistration(node)) registrations.push(node);
 			},
 			"Program:exit"() {
+				const taskJobs = [];
+				const callerTyped = [];
+				for (const node of registrations) {
+					if (finalizers.holds(calledMember(node).receiver)) continue;
+					const type = strings.stringOf(node.arguments[0]);
+					if (type === "task") {
+						taskJobs.push(node);
+						if (file !== ANCHOR && !propertyOf(node.arguments[3], "ownerId")) {
+							context.report({ node, messageId: "unowned" });
+						}
+					} else if (type === undefined) {
+						callerTyped.push(node);
+					}
+				}
 				reportCensus(context, taskJobs, TASK_JOBS[file]?.sites ?? 0, {
 					unlisted: "unlisted",
 					more: "more",
@@ -132,6 +159,6 @@ export default {
 					}
 				}
 			},
-		};
+		});
 	},
 };
