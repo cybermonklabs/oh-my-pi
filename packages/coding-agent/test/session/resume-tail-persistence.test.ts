@@ -11,6 +11,7 @@ import {
 import { TempDir } from "@oh-my-pi/pi-utils";
 import {
 	assistant,
+	declareResumeExtensions,
 	deterministic,
 	FIXED_NOW,
 	FullReadStorage,
@@ -30,6 +31,7 @@ describe("message persistence after a partial resume", () => {
 	// content; or an exact older duplicate is appended a second time.
 	it("persists a same-millisecond prompt without older history and refuses an exact older duplicate", async () => {
 		using dir = TempDir.createSync("@omp-resume-persistence-");
+		await declareResumeExtensions(dir.path());
 		// Each release is registered as its resource is taken and runs newest first on every exit: the writer closes
 		// before the fixed ids and clock are restored, and both before the directory is removed.
 		await using generation = new AsyncDisposableStack();
@@ -134,6 +136,7 @@ describe("message persistence after a partial resume", () => {
 	// session's filters are full, though every message before the open's cut is stamped earlier.
 	it("persists a reply after a compaction it wrote without older history while the stored filters are full", async () => {
 		using dir = TempDir.createSync("@omp-resume-persistence-after-compaction-");
+		await declareResumeExtensions(dir.path());
 		await using generation = new AsyncDisposableStack();
 		generation.defer(deterministic());
 		setSystemTime(new Date(FIXED_NOW - 3_600_000));
