@@ -539,7 +539,7 @@ describe("retry.rateLimitMaxTotalDelayMs", () => {
 			settings: TOTAL,
 			chains: {},
 		});
-		modelRegistry.suppressSelector(`anthropic/${FIRST}`, Date.now() + WAIT_MS, "rate-limit: 429");
+		modelRegistry.suppressSelector(`anthropic/${FIRST}`, Date.now() + WAIT_MS, "error: 429", undefined, true);
 		expectWaited(await run.turn("Use the tool"), 2 * WAIT_MS);
 
 		expect(run.modelsOf(1)).toEqual([FIRST, FIRST, FIRST]);
@@ -554,7 +554,8 @@ describe("retry.rateLimitMaxTotalDelayMs", () => {
 			chains: {},
 		});
 		// While the turn waits for its model, another session's refusal cools that model for as long again.
-		const cool = () => modelRegistry.suppressSelector(`anthropic/${FIRST}`, Date.now() + WAIT_MS, "rate-limit: 429");
+		const cool = () =>
+			modelRegistry.suppressSelector(`anthropic/${FIRST}`, Date.now() + WAIT_MS, "error: 429", undefined, true);
 		cool();
 		const advance = waits.getMockImplementation();
 		waits.mockImplementationOnce(async (delayMs, options) => {

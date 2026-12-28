@@ -305,7 +305,10 @@ export interface RpcPromptError {
 	 * `no_route`: the model the turn asked for.
 	 */
 	route?: string;
-	/** For `model_cooldown`: when that cooldown ends (epoch ms). */
+	/**
+	 * When to try again (epoch ms). For `model_cooldown`: when that cooldown ends. For a provider's HTTP 429, when what
+	 * was left of `retry.rateLimitMaxTotalDelayMs` ended the turn: the time the provider named, if it named one.
+	 */
 	retryAtMs?: number;
 }
 

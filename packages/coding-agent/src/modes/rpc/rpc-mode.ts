@@ -2007,6 +2007,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	const settleWatcher = new RpcSessionSettleWatcher(session, output, goalTurnScheduled);
 	const promptResults = new RpcPromptResults(session, output, goalTurnScheduled, {
 		costCapRefusal: () => session.costCapRefusal,
+		rateLimitEnd: () => session.rateLimitEnd,
 		// A follow-up an IRC wake parks off the queue is put back after the wake turn, which never read it.
 		isQueued: message =>
 			session.agent.peekSteeringQueue().includes(message) ||

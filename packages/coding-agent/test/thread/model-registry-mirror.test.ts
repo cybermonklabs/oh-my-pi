@@ -192,6 +192,13 @@ describe("worker model registry mirror", () => {
 		expect(await probe.hasConfiguredAuth(registry, "openai", "gpt-4o-mini")).toBe(true);
 	});
 
+	// A subagent on a worker thread is refused, and the turn of a session on main counts its wait for that model.
+	it("keeps on main that a worker's cooldown follows a rate limit", async () => {
+		const cooldown = { untilMs: Date.now() + 60_000, cause: "error: 429", rateLimited: true as const };
+		expect(await probe.coolForRateLimit(registry, "openai/gpt-4o-mini", cooldown.untilMs)).toEqual(cooldown);
+		expect(registry.selectorSuppression("openai/gpt-4o-mini")).toEqual(cooldown);
+	});
+
 	/** Main batches changes per microtask; let that flush post them ahead of the next probe call. */
 	async function flushToMirrors(): Promise<void> {
 		await Promise.resolve();

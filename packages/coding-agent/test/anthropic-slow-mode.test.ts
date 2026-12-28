@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as path from "node:path";
 import type { AnthropicSlowModeFailure, AnthropicSlowModeHooks, AnthropicSlowModeSignal, Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "../src/config/settings";
@@ -8,6 +9,11 @@ import {
 	formatUsageLimitLabel,
 } from "../src/session/anthropic-slow-mode";
 import { createSettingsAwareStreamFn } from "../src/session/settings-stream-fn";
+import { ModelRegistry } from "../src/config/model-registry";
+import { createAgentSession } from "../src/sdk";
+import { SessionManager } from "../src/session/session-manager";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { withOfficialAnthropicEndpoint } from "./helpers/anthropic-endpoint";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 
@@ -315,5 +321,138 @@ describe("createSettingsAwareStreamFn slow-mode wiring", () => {
 			errorStatus: 400,
 			waits: 1,
 		});
+	});
+});
+
+/** An Anthropic reply of one text block, as its server-sent events. */
+function served(): Response {
+	const usage = { input_tokens: 1, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 };
+	const events = [
+		{ type: "message_start", message: { id: "msg_served", usage } },
+		{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+		{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "served" } },
+		{ type: "content_block_stop", index: 0 },
+		{ type: "message_delta", delta: { stop_reason: "end_turn" }, usage },
+		{ type: "message_stop" },
+	];
+	return new Response(events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), {
+		headers: { "content-type": "text/event-stream" },
+	});
+}
+
+function refused(message: string, headers: Record<string, string>): Response {
+	const error = { type: "rate_limit_error", message };
+	return Response.json({ type: "error", error }, { status: 429, headers });
+}
+
+describe("a session whose slow lane is busy", () => {
+	withOfficialAnthropicEndpoint();
+	const cleanups: Array<() => Promise<void> | void> = [];
+	afterEach(async () => {
+		try {
+			for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+		} finally {
+			vi.restoreAllMocks();
+		}
+	});
+
+	/**
+	 * One prompt of a whole session on a Claude subscription. Its first request meets the session limit, whose offer
+	 * takes the slow lane; the lane then has no capacity once, and says in its own header alone when to ask again.
+	 */
+	async function promptThroughBusyLane(statedS: number, retry: Record<string, unknown>) {
+		mockSchedulerWaitWithClock();
+		const root = TempDir.createSync("@pi-slow-lane-session-");
+		cleanups.push(() => root.removeSync());
+		const authStorage = createInMemoryAuthStorage();
+		cleanups.push(() => authStorage.close());
+		// The program has one slow lane for each account: an account of its own keeps the runs apart.
+		authStorage.keys.setRuntime("anthropic", `sk-ant-oat-${path.basename(root.path())}`);
+		const modelRegistry = new ModelRegistry(authStorage, root.join("models.yml"), {
+			cacheDbPath: root.join("models.db"),
+		});
+		const { session } = await createAgentSession({
+			cwd: root.path(),
+			agentDir: root.path(),
+			modelRegistry,
+			model: modelRegistry.find("anthropic", "claude-sonnet-4-5"),
+			sessionManager: SessionManager.inMemory(root.path()),
+			settings: Settings.isolated({
+				"compaction.enabled": false,
+				"providers.anthropic.slowMode": "auto",
+				"retry.maxDelayMs": 600_000,
+				...retry,
+			}),
+			disableExtensionDiscovery: true,
+			skills: [],
+			contextFiles: [],
+			promptTemplates: [],
+			slashCommands: [],
+			enableMCP: false,
+			enableLsp: false,
+			skipPythonPreflight: true,
+			toolNames: [],
+			cacheWarming: "off",
+		});
+		cleanups.push(() => session.dispose());
+		const replies = [
+			() =>
+				refused("This request would exceed your account's rate limit.", {
+					"anthropic-ratelimit-unified-slow-offer": "treatment",
+					"anthropic-ratelimit-unified-reset": String(nowSec() + 3_600),
+					"anthropic-ratelimit-unified-representative-claim": "five_hour",
+				}),
+			() =>
+				refused("Number of requests has exceeded the rate limit.", {
+					"anthropic-ratelimit-unified-slow-status": "slot_busy",
+					"anthropic-ratelimit-unified-slow-retry-after": String(statedS),
+				}),
+		];
+		/** Each HTTP request: when it was sent, and whether it asked for the slow lane. */
+		const requests: { atMs: number; slow: boolean }[] = [];
+		const send = session.agent.streamFn;
+		session.agent.streamFn = (model, context, options) =>
+			send(model, context, {
+				...options,
+				fetch: async (_input, init) => {
+					const slow = new Headers(init?.headers).get("anthropic-usage-limit") === "slow";
+					requests.push({ atMs: Date.now(), slow });
+					return (replies[requests.length - 1] ?? served)();
+				},
+			});
+		const sessionWaits: number[] = [];
+		session.subscribe(event => {
+			if (event.type === "auto_retry_start") sessionWaits.push(event.delayMs);
+		});
+		await session.prompt("Answer.");
+		await session.waitForIdle();
+		return {
+			sessionWaits,
+			slow: requests.map(request => request.slow),
+			/** The time between the lane's refusal and the request after it. */
+			waitedMs: (requests[2]?.atMs ?? 0) - (requests[1]?.atMs ?? 0),
+			error: session.getLastAssistantMessage()?.errorMessage,
+		};
+	}
+
+	it("waits as long as the lane said, and counts it, when the turn limits its waits", async () => {
+		const run = await promptThroughBusyLane(100, { "retry.rateLimitMaxTotalDelayMs": 310_000 });
+
+		expect(run.error).toBeUndefined();
+		expect(run.slow).toEqual([false, true, true]);
+		expect(run.sessionWaits).toEqual([100_000]);
+		expect(run.waitedMs).toBeGreaterThanOrEqual(100_000);
+		expect(run.waitedMs).toBeLessThan(105_000);
+	});
+
+	it("leaves the wait to the lane when the turn has no limit", async () => {
+		const run = await promptThroughBusyLane(100, {});
+
+		expect(run.error).toBeUndefined();
+		expect(run.slow).toEqual([false, true, true]);
+		expect(run.sessionWaits).toEqual([]);
+		// The lane spreads its own waits by 30 percent.
+		expect(run.waitedMs).toBeGreaterThanOrEqual(70_000);
+		expect(run.waitedMs).toBeLessThan(135_000);
 	});
 });

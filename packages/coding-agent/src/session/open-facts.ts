@@ -42,6 +42,8 @@ export interface ModelCooldownEntryData {
 	cause?: string;
 	/** Only walks read the route's cooldown (`RouteFailure.walkOnly`); absent for one that holds every request. */
 	walkOnly?: true;
+	/** A rate limit caused it (`RouteFailure.rateLimited`); absent for another cause and in files of older versions. */
+	rateLimited?: true;
 }
 
 /**

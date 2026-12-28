@@ -209,6 +209,33 @@ describe("Anthropic provider slow mode", () => {
 		});
 	});
 
+	// The caller makes this wait, so it needs the time: the lane's own header states it, or the generic one a longer one.
+	it.each([
+		{ name: "the slow lane's own header", generic: {}, errorRetryAfterMs: 20_000 },
+		{ name: "the longer generic header", generic: { "retry-after": "45" }, errorRetryAfterMs: 45_000 },
+	])(
+		"ends a request the hook hands back after one try, with the wait of $name",
+		async ({ generic, errorRetryAfterMs }) => {
+			const waits: number[] = [];
+			const run = await runSlowMode(
+				[
+					() => {
+						const refusal = rateLimited({ "slow-status": "slot_busy", "slow-retry-after": "20" });
+						for (const [name, value] of Object.entries(generic)) refusal.headers.set(name, value);
+						return refusal;
+					},
+					() => successResponse(),
+				],
+				() => true,
+				failure => ({ delayMs: failure.signal?.retryAfterMs ?? 0, capacityWait: true, handBack: true }),
+				{ providerRetryWait: async delayMs => void waits.push(delayMs) },
+			);
+			expect(run.usageLimitHeaders).toEqual(["slow"]);
+			expect(waits).toEqual([]);
+			expect(run.result).toMatchObject({ stopReason: "error", errorStatus: 429, errorRetryAfterMs });
+		},
+	);
+
 	it("resends immediately with the slow header when the hook accepts a session-limit offer", async () => {
 		let accepted = false;
 		const offer = {

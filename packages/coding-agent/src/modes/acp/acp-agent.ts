@@ -2564,7 +2564,7 @@ export class AcpAgent implements Agent {
 			case "length":
 				return "max_tokens";
 			case "error": {
-				const error = promptError(lastAssistant);
+				const error = promptError(lastAssistant, session.rateLimitEnd);
 				if (isModelRefusal(lastAssistant, error)) return "refusal";
 				return promptFailure(error, lastAssistant.errorFromAgentLoop ? error.message : "Provider request failed");
 			}

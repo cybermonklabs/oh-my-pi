@@ -7979,13 +7979,23 @@ export class ModelRegistry {
 	 * subagent in a worker thread and its root see each other's cooldowns. A mirror keeps, of the owner's cooldown
 	 * and its own for each selector, the one that stands: an owner change sent before the worker's write reached the
 	 * owner never hides that write, nor drops the owner's answer to it. A mirror whose link to the owner closed or
-	 * timed out keeps, of its own cooldown and the write, the one that stands.
+	 * timed out keeps, of its own cooldown and the write, the one that stands. `rateLimited` records that a rate
+	 * limit caused it ({@link SelectorCooldown.rateLimited}).
 	 */
-	suppressSelector(selector: string, untilMs: number, cause?: string, walkOnly?: true): SelectorCooldown {
+	suppressSelector(
+		selector: string,
+		untilMs: number,
+		cause?: string,
+		walkOnly?: true,
+		rateLimited?: true,
+	): SelectorCooldown {
 		const key = normalizeSuppressedSelector(selector, (provider, id) => this.find(provider, id) !== undefined);
-		const standing: SelectorCooldown =
-			this.#owner?.suppressSelector(key, untilMs, cause, walkOnly) ??
-			(walkOnly ? { untilMs, cause, walkOnly } : { untilMs, cause });
+		const standing: SelectorCooldown = this.#owner?.suppressSelector(key, untilMs, cause, walkOnly, rateLimited) ?? {
+			untilMs,
+			cause,
+			...(walkOnly && { walkOnly }),
+			...(rateLimited && { rateLimited }),
+		};
 		const existing = this.#suppressedSelectors.get(key);
 		if (existing && cooldownStands(existing, standing.untilMs, standing.walkOnly)) return existing;
 		this.#suppressedSelectors.set(key, standing);
@@ -8067,6 +8077,12 @@ export interface SelectorCooldown {
 	 * router records one for a usage limit of a model that has no other candidate (`model-router.ts`).
 	 */
 	readonly walkOnly?: true;
+	/**
+	 * A rate limit (an HTTP 429 that is not a usage limit) caused it: a turn that limits the sum of its rate-limit
+	 * waits counts a wait for it. Kept apart from `cause`, and recorded whether or not the writer's own session has
+	 * such a limit, because the sessions that share this record can have different settings.
+	 */
+	readonly rateLimited?: true;
 }
 
 /**
@@ -8097,7 +8113,13 @@ export interface ModelRegistryOwner {
 	 * {@link ModelRegistry.suppressSelector} on the owner: one cooldown record for every thread. Answers with the
 	 * cooldown that stands there, or undefined when the owner could not answer (its link closed or timed out).
 	 */
-	suppressSelector(selector: string, untilMs: number, cause?: string, walkOnly?: true): SelectorCooldown | undefined;
+	suppressSelector(
+		selector: string,
+		untilMs: number,
+		cause?: string,
+		walkOnly?: true,
+		rateLimited?: true,
+	): SelectorCooldown | undefined;
 	/** {@link ModelRegistry.clearSuppressedSelectors} on the owner. */
 	clearSuppressedSelectors(): void;
 	/** {@link ModelRegistry.refresh} on the owner. */

@@ -66,7 +66,7 @@ import { cfgRetry } from "./settings";
 export const DEFAULT_FAILURE_COOLDOWN_MS = 5 * 60 * 1000;
 
 /** Why a route cools. */
-export type RouteFailureCause = "error" | "rate-limit" | "usage" | "credential" | "extension" | "refusal";
+export type RouteFailureCause = "error" | "usage" | "credential" | "extension" | "refusal";
 
 /** A failure {@link ModelRouter.recordFailure} records. */
 export interface RouteFailure {
@@ -80,6 +80,8 @@ export interface RouteFailure {
 	errorMessage?: string;
 	/** Only walks read the cooldown: see the module's doc comment. */
 	walkOnly?: true;
+	/** The failure is a rate limit: an HTTP 429 that is not a usage limit. */
+	rateLimited?: true;
 }
 
 /** A model a run may go to, the spelling (a chain entry) that named it, and the effort that spelling names. */
@@ -103,13 +105,10 @@ export interface CoolingRoute {
 	route: string;
 	untilMs: number;
 	cause: string | undefined;
+	/** It follows a rate limit ({@link RouteFailure.rateLimited}), whichever session recorded it. */
+	rateLimited?: true;
 	/** The limit a `blocked` answer's wait is past, when it is the request's own ({@link RouteRequest.rateLimitWait}). */
 	pastLimit?: string;
-}
-
-/** Whether `cooling` follows a rate limit of a turn that limits the sum of its rate-limit waits. */
-export function coolsForRateLimit(cooling: CoolingRoute): boolean {
-	return cooling.cause?.startsWith("rate-limit") === true;
 }
 
 /** A candidate the effort cap passed over before the one that serves: its route and the reason naming the cap. */
@@ -168,7 +167,8 @@ export interface RouteRequest<T extends RouteCandidate> {
 	keySessionId?: string;
 	/**
 	 * What the turn may still wait after rate limits (`retry.rateLimitMaxTotalDelayMs`), and the words that name it: a
-	 * second bound, beside `retry.maxDelayMs`, on the wait for a route that {@link coolsForRateLimit}.
+	 * second bound, beside `retry.maxDelayMs`, on the wait for a route that cools after one
+	 * ({@link CoolingRoute.rateLimited}).
 	 */
 	rateLimitWait?: { leftMs: number; name: string };
 }
@@ -180,6 +180,8 @@ export interface RecordedCooldown {
 	cause?: string;
 	/** Only walks read it ({@link RouteFailure.walkOnly}). */
 	walkOnly?: true;
+	/** It follows a rate limit ({@link RouteFailure.rateLimited}). */
+	rateLimited?: true;
 }
 
 /**
@@ -283,7 +285,13 @@ export class ModelRouter {
 	recordFailure(route: Model | string, failure: RouteFailure): number {
 		const key = typeof route === "string" ? route : formatModelStringWithRouting(route);
 		const untilMs = failure.untilMs ?? Date.now() + this.#cooldownMs(failure);
-		const kept = this.#registry.suppressSelector(key, untilMs, this.#describeCause(failure), failure.walkOnly);
+		const kept = this.#registry.suppressSelector(
+			key,
+			untilMs,
+			this.#describeCause(failure),
+			failure.walkOnly,
+			failure.rateLimited,
+		);
 		this.#onRecord?.({ route: key, ...kept });
 		return kept.untilMs;
 	}
@@ -313,6 +321,7 @@ export class ModelRouter {
 			if (!suppression || (suppression.walkOnly && !walk)) continue;
 			if (!cooling || suppression.untilMs > cooling.untilMs) {
 				cooling = { route, untilMs: suppression.untilMs, cause: suppression.cause };
+				if (suppression.rateLimited) cooling.rateLimited = true;
 			}
 		}
 		return cooling;
@@ -367,7 +376,7 @@ export class ModelRouter {
 		if (!soonest) return keyless?.length ? { kind: "none", keyless } : NONE;
 		const waitMs = soonest.untilMs - Date.now();
 		if (waitMs > this.waitBoundMs()) return { kind: "blocked", cooling: soonest };
-		if (rateLimitWait && waitMs > rateLimitWait.leftMs && coolsForRateLimit(soonest)) {
+		if (rateLimitWait && waitMs > rateLimitWait.leftMs && soonest.rateLimited) {
 			return { kind: "blocked", cooling: { ...soonest, pastLimit: rateLimitWait.name } };
 		}
 		return { kind: "wait", cooling: soonest };

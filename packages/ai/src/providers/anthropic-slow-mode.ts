@@ -91,6 +91,11 @@ export interface AnthropicSlowModeRetry {
 	delayMs: number;
 	/** True when the delay is a capacity wait (counts toward the max-wait budget). */
 	capacityWait: boolean;
+	/**
+	 * The caller makes the wait: the request ends with the failure, not resent, and `delayMs`, the wait the response
+	 * stated, reaches the caller as the message's `errorRetryAfterMs`.
+	 */
+	handBack?: true;
 }
 
 /**

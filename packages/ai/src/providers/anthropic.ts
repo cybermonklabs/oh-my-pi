@@ -1632,6 +1632,8 @@ const streamAnthropicOnce = (
 		let rawRequestDump: RawHttpRequestDump | undefined;
 		let transportPayload: unknown;
 		let activeAbortTracker = createAbortSourceTracker(options?.signal);
+		/** The wait a slow-lane refusal stated, when the caller makes that wait (`AnthropicSlowModeRetry.handBack`). */
+		let slowStatedWaitMs: number | undefined;
 
 		const onSseEvent = options?.onSseEvent;
 		const rawSseObserver = onSseEvent ? (event: RawSseEvent) => onSseEvent(event, sourceModel) : undefined;
@@ -3239,6 +3241,10 @@ const streamAnthropicOnce = (
 							waitedMs: slowWaitSinceMs === undefined ? 0 : Date.now() - slowWaitSinceMs,
 							attempts: slowWaitAttempts,
 						});
+						if (slowRetry?.handBack) {
+							slowStatedWaitMs = slowRetry.delayMs;
+							throw streamFailure;
+						}
 						if (slowRetry) {
 							if (slowRetry.capacityWait) {
 								slowWaitSinceMs ??= Date.now();
@@ -3374,6 +3380,7 @@ const streamAnthropicOnce = (
 				provider: sourceModel.provider,
 				abortTracker: activeAbortTracker,
 				rawRequestDump,
+				statedRetryAfterMs: slowStatedWaitMs,
 			});
 			const shown = result.displayMessage ?? result.message;
 			applyFinalizeResult(

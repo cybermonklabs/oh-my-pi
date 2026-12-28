@@ -773,6 +773,7 @@ import {
 } from "./turn-persistence";
 import {
 	type AbandonedAnswer,
+	type RateLimitEnd,
 	type RetryFallbackStateSnapshot,
 	type RouteHolds,
 	TurnRecovery,
@@ -5897,6 +5898,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#recovery.abandonedAnswer;
 	}
 
+	/** The latest turn `retry.rateLimitMaxTotalDelayMs` ended, when its provider named a time; ACP and RPC mode report it. */
+	get rateLimitEnd(): RateLimitEnd | undefined {
+		return this.#recovery.rateLimitEnd;
+	}
+
 	/** Records and announces a refused request of this session's own agent loop. */
 	reportCostCapRefusal(refusal: CostCapRefusal): void {
 		this.#costCapRefusal = refusal;
@@ -6383,6 +6389,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#recordCooldownEntry(cooldown: RecordedCooldown): void {
 		const data: ModelCooldownEntryData = { route: cooldown.route, untilMs: cooldown.untilMs, cause: cooldown.cause };
 		if (cooldown.walkOnly) data.walkOnly = true;
+		if (cooldown.rateLimited) data.rateLimited = true;
 		this.sessionManager.appendCustomEntry(MODEL_COOLDOWN_ENTRY_TYPE, data);
 	}
 
@@ -6393,7 +6400,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#restoreRecordedCooldowns(): void {
 		for (const { data } of this.sessionManager.readReducer(sessionFactsReducer).cooldowns) {
 			if (data.route) {
-				this.#modelRegistry.suppressSelector(data.route, data.untilMs, data.cause, data.walkOnly);
+				this.#modelRegistry.suppressSelector(data.route, data.untilMs, data.cause, data.walkOnly, data.rateLimited);
 			}
 		}
 	}

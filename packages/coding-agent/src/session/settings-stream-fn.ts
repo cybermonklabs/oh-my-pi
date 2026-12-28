@@ -220,7 +220,8 @@ export function createSettingsAwareStreamFn(
 					})
 				: undefined;
 		// A turn that limits the sum of its rate-limit waits makes them itself: the slow lane's wait for capacity
-		// after a 429 is handed to it too, once the lane has read the refusal. Its waits after an overload stay.
+		// after a 429 is handed to it too, with the time the refusal stated, once the lane has read the refusal. Its
+		// waits after an overload stay.
 		if (
 			slowModeHooks &&
 			streamOptions?.retryRateLimits === false &&
@@ -229,7 +230,9 @@ export function createSettingsAwareStreamFn(
 			const onFailure = slowModeHooks.onFailure;
 			slowModeHooks.onFailure = async failure => {
 				const retry = await onFailure(failure);
-				return failure.httpStatus === 429 && retry?.capacityWait ? undefined : retry;
+				if (failure.httpStatus !== 429 || !retry?.capacityWait) return retry;
+				const statedMs = failure.signal?.retryAfterMs;
+				return statedMs === undefined ? undefined : { ...retry, delayMs: statedMs, handBack: true };
 			};
 		}
 		// Opt-in: storage keeps prompts and outputs on Meta's side. The setting

@@ -1399,6 +1399,7 @@ class PromptError:
     """`cost_cap`: the session reached `session.maxCost` (`--max-cost`) and omp did not send the next request. `session_busy`: the agent was busy: the prompt was refused, or it waited at least 30 s and another run still held the agent. `cyber_policy`: OpenAI refused the content for cybersecurity risk; resubmitting the same content is refused again. `model_cooldown`: every model the turn can use is cooling past `retry.maxDelayMs`, or after a rate limit past what is left of `retry.rateLimitMaxTotalDelayMs` when that is set, so omp sent nothing; retryable after `retryAtMs` (`route` names the cooldown that ends soonest). `context_overflow`: the model the turn chose (`route`) cannot hold its context, compacted or not, so omp sent nothing. `no_route`: no model the turn can use may serve it (each is above the effort cap or held back by the turn) and none is cooling, so omp sent nothing (`route` names the model the turn asked for)."""
     route: str | None = None
     retry_at_ms: int | None = None
+    """When to try again (epoch ms). For `model_cooldown`: when that cooldown ends. For a provider's HTTP 429, when what was left of `retry.rateLimitMaxTotalDelayMs` ended the turn: the time the provider named, if it named one."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
