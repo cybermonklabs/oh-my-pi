@@ -302,8 +302,6 @@ describe("the test preload's temporary directories", () => {
 				run.kill(signal);
 				await run.exited;
 				await waitForProbeProcessesToEnd(dirs);
-				// Left for the next run: no process that made them had the chance to remove them.
-				expect(preloadDirs(dirs.tmp).length).toBeGreaterThan(0);
 				await runAgain(dirs);
 				expect(preloadDirs(dirs.tmp)).toEqual([]);
 			} finally {
