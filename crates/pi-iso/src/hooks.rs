@@ -115,7 +115,7 @@ fn hook_environment(cmd: &mut Command) {
 		}
 		cmd.env("PATH", path).env("GIT_EXEC_PATH", exec_path);
 	}
-	cmd.env("GIT_PREFIX", "");
+	cmd.env("GIT_PREFIX", "").env("GIT_DIR", ".git");
 }
 
 /// The hook file `find_hook` would run for `hook`, if any.
