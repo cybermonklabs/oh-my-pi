@@ -1,32 +1,212 @@
 {
  "jobs": [
   {
-   "id": "measure",
+   "id": "cleanup",
    "os": "ubuntu-24.04",
-   "addon": false,
-   "commit": "f3cc39e49d92a9c5f9e8010fc326cd6c701117a4",
+   "addon": true,
+   "commit": "281feb6b037b40e980b6a35a60d5ccbc1e79298c",
    "steps": [
     {
-     "name": "the line",
+     "name": "new",
+     "files": {
+      "scripts/test-preload-cleanup.test.ts": "test-preload-cleanup.test.ts",
+      "scripts/test-preload-isolation.test.ts": "test-preload-isolation.test.ts",
+      "scripts/test-preload-isolation.fixture.ts": "test-preload-isolation.fixture.ts",
+      "scripts/test-env.ts": "new-test-env.ts"
+     },
      "cmd": [
       "bun",
-      "{here}/measure.ts"
+      "test",
+      "--timeout=120000",
+      "scripts/test-preload-cleanup.test.ts"
      ],
-     "expect": "report"
+     "expect": "pass",
+     "tmp": 1
     },
     {
-     "name": "the member's clean-up on the line",
+     "name": "new, all three files as CI runs them",
      "files": {
+      "scripts/test-preload-cleanup.test.ts": "test-preload-cleanup.test.ts",
+      "scripts/test-preload-isolation.test.ts": "test-preload-isolation.test.ts",
+      "scripts/test-preload-isolation.fixture.ts": "test-preload-isolation.fixture.ts",
+      "scripts/test-env.ts": "new-test-env.ts"
+     },
+     "cmd": [
+      "bun",
+      "test",
+      "scripts/test-preload.test.ts",
+      "scripts/test-preload-cleanup.test.ts",
+      "scripts/test-preload-isolation.test.ts"
+     ],
+     "expect": "pass",
+     "tmp": 1
+    },
+    {
+     "name": "the line",
+     "files": {
+      "scripts/test-preload-cleanup.test.ts": "test-preload-cleanup.test.ts",
+      "scripts/test-preload-isolation.test.ts": "test-preload-isolation.test.ts",
+      "scripts/test-preload-isolation.fixture.ts": "test-preload-isolation.fixture.ts"
+     },
+     "cmd": [
+      "bun",
+      "test",
+      "--timeout=120000",
+      "scripts/test-preload-cleanup.test.ts"
+     ],
+     "expect": "report",
+     "tmp": 1
+    },
+    {
+     "name": "the member's version",
+     "files": {
+      "scripts/test-preload-cleanup.test.ts": "test-preload-cleanup.test.ts",
+      "scripts/test-preload-isolation.test.ts": "test-preload-isolation.test.ts",
+      "scripts/test-preload-isolation.fixture.ts": "test-preload-isolation.fixture.ts",
       "scripts/test-env.ts": "member-test-env.ts"
      },
      "cmd": [
       "bun",
-      "{here}/measure.ts"
+      "test",
+      "--timeout=120000",
+      "scripts/test-preload-cleanup.test.ts"
      ],
-     "expect": "report"
+     "expect": "report",
+     "tmp": 1
     },
     {
-     "name": "the line's own test-env test",
+     "name": "broken: no owner check",
+     "files": {
+      "scripts/test-preload-cleanup.test.ts": "test-preload-cleanup.test.ts",
+      "scripts/test-preload-isolation.test.ts": "test-preload-isolation.test.ts",
+      "scripts/test-preload-isolation.fixture.ts": "test-preload-isolation.fixture.ts",
+      "scripts/test-env.ts": "broken-no-owner-check.ts"
+     },
+     "cmd": [
+      "bun",
+      "test",
+      "--timeout=120000",
+      "scripts/test-preload-cleanup.test.ts"
+     ],
+     "expect": "report",
+     "tmp": 1
+    },
+    {
+     "name": "broken: no use check",
+     "files": {
+      "scripts/test-preload-cleanup.test.ts": "test-preload-cleanup.test.ts",
+      "scripts/test-preload-isolation.test.ts": "test-preload-isolation.test.ts",
+      "scripts/test-preload-isolation.fixture.ts": "test-preload-isolation.fixture.ts",
+      "scripts/test-env.ts": "broken-no-use-check.ts"
+     },
+     "cmd": [
+      "bun",
+      "test",
+      "--timeout=120000",
+      "scripts/test-preload-cleanup.test.ts"
+     ],
+     "expect": "report",
+     "tmp": 1
+    },
+    {
+     "name": "broken: a failed removal throws",
+     "files": {
+      "scripts/test-preload-cleanup.test.ts": "test-preload-cleanup.test.ts",
+      "scripts/test-preload-isolation.test.ts": "test-preload-isolation.test.ts",
+      "scripts/test-preload-isolation.fixture.ts": "test-preload-isolation.fixture.ts",
+      "scripts/test-env.ts": "broken-throws.ts"
+     },
+     "cmd": [
+      "bun",
+      "test",
+      "--timeout=120000",
+      "scripts/test-preload-cleanup.test.ts"
+     ],
+     "expect": "report",
+     "tmp": 1
+    },
+    {
+     "name": "broken: the default hook limit",
+     "files": {
+      "scripts/test-preload-cleanup.test.ts": "test-preload-cleanup.test.ts",
+      "scripts/test-preload-isolation.test.ts": "test-preload-isolation.test.ts",
+      "scripts/test-preload-isolation.fixture.ts": "test-preload-isolation.fixture.ts",
+      "scripts/test-env.ts": "broken-default-limit.ts"
+     },
+     "cmd": [
+      "bun",
+      "test",
+      "--timeout=120000",
+      "scripts/test-preload-cleanup.test.ts"
+     ],
+     "expect": "report",
+     "tmp": 1
+    },
+    {
+     "name": "pin",
+     "files": {
+      "scripts/test-preload-cleanup.test.ts": "test-preload-cleanup.test.ts",
+      "scripts/test-preload-isolation.test.ts": "test-preload-isolation.test.ts",
+      "scripts/test-preload-isolation.fixture.ts": "test-preload-isolation.fixture.ts",
+      "scripts/test-env.ts": "new-test-env.ts",
+      ".github/sami-checks/sc.py": "sc.py"
+     },
+     "cmd": [
+      "bash",
+      "-c",
+      "python3 .github/sami-checks/sc.py ts-drift-pin . && cp .github/sami-checks/ts-drift-pin.json {here}/../../../sc/res/"
+     ],
+     "expect": "exit0",
+     "tmp": 1
+    }
+   ]
+  },
+  {
+   "id": "others",
+   "os": "ubuntu-24.04",
+   "addon": true,
+   "commit": "281feb6b037b40e980b6a35a60d5ccbc1e79298c",
+   "steps": [
+    {
+     "name": "isolation, the line",
+     "files": {
+      "scripts/test-preload-cleanup.test.ts": "test-preload-cleanup.test.ts",
+      "scripts/test-preload-isolation.test.ts": "test-preload-isolation.test.ts",
+      "scripts/test-preload-isolation.fixture.ts": "test-preload-isolation.fixture.ts"
+     },
+     "cmd": [
+      "bun",
+      "test",
+      "--timeout=120000",
+      "scripts/test-preload-isolation.test.ts"
+     ],
+     "expect": "report",
+     "tmp": 1
+    },
+    {
+     "name": "isolation, new",
+     "files": {
+      "scripts/test-preload-cleanup.test.ts": "test-preload-cleanup.test.ts",
+      "scripts/test-preload-isolation.test.ts": "test-preload-isolation.test.ts",
+      "scripts/test-preload-isolation.fixture.ts": "test-preload-isolation.fixture.ts",
+      "scripts/test-env.ts": "new-test-env.ts"
+     },
+     "cmd": [
+      "bun",
+      "test",
+      "--timeout=120000",
+      "scripts/test-preload-isolation.test.ts"
+     ],
+     "expect": "report",
+     "tmp": 1
+    },
+    {
+     "name": "test-env and test-preload, the line",
+     "files": {
+      "scripts/test-preload-cleanup.test.ts": "test-preload-cleanup.test.ts",
+      "scripts/test-preload-isolation.test.ts": "test-preload-isolation.test.ts",
+      "scripts/test-preload-isolation.fixture.ts": "test-preload-isolation.fixture.ts"
+     },
      "cmd": [
       "bun",
       "test",
@@ -34,7 +214,67 @@
       "scripts/test-env.test.ts",
       "scripts/test-preload.test.ts"
      ],
-     "expect": "report"
+     "expect": "report",
+     "tmp": 1
+    },
+    {
+     "name": "test-env and test-preload, new",
+     "files": {
+      "scripts/test-preload-cleanup.test.ts": "test-preload-cleanup.test.ts",
+      "scripts/test-preload-isolation.test.ts": "test-preload-isolation.test.ts",
+      "scripts/test-preload-isolation.fixture.ts": "test-preload-isolation.fixture.ts",
+      "scripts/test-env.ts": "new-test-env.ts"
+     },
+     "cmd": [
+      "bun",
+      "test",
+      "--timeout=120000",
+      "scripts/test-env.test.ts",
+      "scripts/test-preload.test.ts"
+     ],
+     "expect": "report",
+     "tmp": 1
+    }
+   ]
+  },
+  {
+   "id": "macos",
+   "os": "macos-15",
+   "addon": false,
+   "commit": "281feb6b037b40e980b6a35a60d5ccbc1e79298c",
+   "steps": [
+    {
+     "name": "new, macOS",
+     "files": {
+      "scripts/test-preload-cleanup.test.ts": "test-preload-cleanup.test.ts",
+      "scripts/test-preload-isolation.test.ts": "test-preload-isolation.test.ts",
+      "scripts/test-preload-isolation.fixture.ts": "test-preload-isolation.fixture.ts",
+      "scripts/test-env.ts": "new-test-env.ts"
+     },
+     "cmd": [
+      "bun",
+      "test",
+      "--timeout=120000",
+      "scripts/test-preload-cleanup.test.ts"
+     ],
+     "expect": "report",
+     "tmp": 1
+    },
+    {
+     "name": "the line, macOS",
+     "files": {
+      "scripts/test-preload-cleanup.test.ts": "test-preload-cleanup.test.ts",
+      "scripts/test-preload-isolation.test.ts": "test-preload-isolation.test.ts",
+      "scripts/test-preload-isolation.fixture.ts": "test-preload-isolation.fixture.ts"
+     },
+     "cmd": [
+      "bun",
+      "test",
+      "--timeout=120000",
+      "scripts/test-preload-cleanup.test.ts"
+     ],
+     "expect": "report",
+     "tmp": 1
     }
    ]
   }
