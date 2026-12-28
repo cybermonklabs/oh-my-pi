@@ -2193,11 +2193,11 @@ exports[`compaction / claude-opus-5-5 1`] = `
     ],
   },
   {
-    "bytes": 2374,
+    "bytes": 2375,
     "messages": [
       "user",
     ],
-    "sha256": "dca3d67bc03541c05975e2089c179d3ec7d6329adea536bcff6a78e30585b26a",
+    "sha256": "bb7e88b9b4384661cb6b6badb2b1c67e0e585ad4f0b7822607d8564071df6bc8",
     "systemBlocks": 1,
     "tools": [],
   },
