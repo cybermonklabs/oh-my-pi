@@ -13,6 +13,7 @@ import {
 	type AsyncJobType,
 	agentProgress,
 	type JobResultPayload,
+	NO_OWNER_CONVERSATION,
 	type ResultClaimHolder,
 	type ResultRefusal,
 	type ResultViewer,
@@ -661,6 +662,7 @@ export async function executeCancel(
 	// first, so stamping here would miss a job that settled during that await.
 	const callStartedAt = options.startedAtMs ?? Date.now();
 	const settledAtEntry = options.settledAtEntry ?? settledJobIds(manager, ownerId);
+	const callerInstance = callerConversation(session).instanceId;
 	const cancelOutcomes: CancelOutcome[] = [];
 	for (const id of ids) {
 		const existing = manager.getJob(id);
@@ -669,6 +671,17 @@ export async function executeCancel(
 			// keep-alive subagent lives on as a jobless registration long after its
 			// job row is reaped, so let cancel reach the agent registration too.
 			cancelOutcomes.push(await cancelAgentRegistration(session, ownerId, id));
+			continue;
+		}
+		// A kill acts only on the jobs of the caller's own conversation. A job bound to another session instance of
+		// the caller's name (the conversation a `/new` or a switch left, or one bound to no conversation) is that one's:
+		// neither its run nor the agent behind it is touched, running or settled.
+		if (
+			existing.ownerInstanceId !== undefined &&
+			callerInstance !== undefined &&
+			existing.ownerInstanceId !== callerInstance
+		) {
+			cancelOutcomes.push({ id, status: "refused", message: refusedKill(existing) });
 			continue;
 		}
 		if (existing.status !== "running") {
@@ -700,6 +713,16 @@ export async function executeCancel(
 		startedAtMs: callStartedAt,
 		settledAtEntry,
 	});
+}
+
+/** Why a kill left `row` alone: it is bound to another conversation of the caller's name, named by its instance. */
+function refusedKill(row: Pick<AsyncJob, "id" | "ownerInstanceId" | "ownerConversation">): string {
+	if (row.ownerInstanceId === NO_OWNER_CONVERSATION) {
+		return `Did not cancel background job ${row.id}: it is bound to no conversation of your name, and a kill acts only on this conversation's jobs.`;
+	}
+	const { sessionId, title } = row.ownerConversation ?? {};
+	const session = sessionId ? `, session ${sessionId}${title ? ` "${title}"` : ""}` : "";
+	return `Did not cancel background job ${row.id}: it is bound to another conversation under your name (instance ${row.ownerInstanceId}${session}), and a kill acts only on this conversation's jobs.`;
 }
 
 /**

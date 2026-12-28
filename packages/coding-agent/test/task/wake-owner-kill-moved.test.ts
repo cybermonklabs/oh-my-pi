@@ -12,6 +12,8 @@ import type { MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { executeCancel } from "@oh-my-pi/pi-coding-agent/async/job-control";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { parseInternalUrl } from "@oh-my-pi/pi-coding-agent/internal-urls/parse";
+import { ProcProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/proc-protocol";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { sessionNameOf } from "@oh-my-pi/pi-coding-agent/irc/owner-report";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
@@ -176,3 +178,58 @@ it("a kill by a conversation the settled job moved away from neither hands its r
 		await manager.dispose({ timeoutMs: 1_000 });
 	}
 }, 20_000);
+
+/**
+ * After a real `/new`, a `proc://` kill acts on the caller's conversation only: a running job still bound to the
+ * instance the `/new` left keeps running, its abort signal unfired, and the kill says whose job it is (that
+ * instance); one bound to the current instance is cancelled.
+ */
+it.each(["old", "current"] as const)(
+	"a proc kill after /new stops a running job only when it is bound to the caller's instance (%s)",
+	async binding => {
+		const manager = new AsyncJobManager({});
+		const main = await parentSession(manager, "owner before new");
+		const previous = main.instanceId;
+		const guard = Promise.withResolvers<string>();
+		let signal: AbortSignal | undefined;
+		try {
+			expect(await main.newSession()).toBe(true);
+			expect(main.instanceId).not.toBe(previous);
+			const ownerInstanceId = binding === "old" ? previous : main.instanceId;
+			const id = manager.register(
+				"task",
+				"worker registered with a captured owner",
+				context => {
+					signal = context.signal;
+					return guard.promise;
+				},
+				{ id: "instance-bound-running", ownerId: parent, ownerInstanceId },
+			);
+			expect(manager.getJob(id)?.status).toBe("running");
+			const killed = await new ProcProtocolHandler().write(parseInternalUrl(`proc://${id}/kill`), "", {
+				session: ownerToolSession(main, manager),
+			});
+			const text = killed.content.map(block => (block.type === "text" ? block.text : "")).join("\n");
+			const observed = {
+				status: manager.getJob(id)?.status,
+				aborted: signal?.aborted === true,
+				outcome: text.includes("Did not cancel")
+					? "refused"
+					: text.includes("Cancelled background job")
+						? "cancelled"
+						: text,
+				namesTheOldInstance: text.includes(previous),
+			};
+			console.log(`proc kill (${binding}): ${JSON.stringify({ ...observed, text })}`);
+			expect(observed).toEqual(
+				binding === "old"
+					? { status: "running", aborted: false, outcome: "refused", namesTheOldInstance: true }
+					: { status: "cancelled", aborted: true, outcome: "cancelled", namesTheOldInstance: false },
+			);
+		} finally {
+			guard.resolve("done");
+			await manager.dispose({ timeoutMs: 1_000 });
+		}
+	},
+);
+

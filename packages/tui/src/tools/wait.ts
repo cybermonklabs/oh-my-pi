@@ -113,8 +113,11 @@ export interface JobSnapshot {
 	agentResults?: EvalHeldAgentResult[];
 }
 
-/** Outcome of cancelling one background job. */
-export type CancelStatus = "cancelled" | "not_found" | "already_completed";
+/**
+ * Outcome of cancelling one background job. `refused`: the job is bound to another conversation of the caller's name
+ * (another session instance), and a kill acts only on the caller's own conversation's jobs.
+ */
+export type CancelStatus = "cancelled" | "not_found" | "already_completed" | "refused";
 
 /** Cancellation outcome and its model-facing explanation. */
 export interface CancelOutcome {
