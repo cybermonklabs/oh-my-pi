@@ -1066,8 +1066,14 @@ impl GitRepo {
 			return Ok(false);
 		}
 		let admin = linked.info().git_dir.clone();
+		// Git writes the registration's path resolved: through no symlink,
+		// and on Windows with the long name of a directory `TEMP` may name
+		// short. So the two paths are compared resolved.
+		let resolve = |dir: &Path| fs::canonicalize(dir).unwrap_or_else(|_| normalize_path(dir));
+		let registered =
+			resolve(&admin).starts_with(resolve(&self.info().common_dir.join("worktrees")));
 		fs::remove_dir_all(path)?;
-		if admin.starts_with(self.info().common_dir.join("worktrees")) {
+		if registered {
 			fs::remove_dir_all(admin)?;
 		}
 		Ok(true)
@@ -5865,6 +5871,31 @@ mod tests {
 		);
 		assert!(repo.worktree_prune().is_ok());
 		let _ = fs::remove_dir_all(linked);
+	}
+
+	/// `worktree_remove` deletes the registration of a repository opened by a
+	/// path that spells its directory otherwise than git wrote it: through a
+	/// symlink here, as through a short (8.3) directory name on Windows.
+	#[cfg(unix)]
+	#[test]
+	fn worktree_remove_deletes_the_registration_of_a_repository_opened_through_a_symlink() {
+		let (temp, repo) = fixture();
+		let links = tempfile::tempdir().unwrap();
+		let alias = links.path().join("repo");
+		std::os::unix::fs::symlink(temp.path(), &alias).unwrap();
+		let trees = tempfile::tempdir().unwrap();
+		let tree = trees.path().join("wt");
+		git(temp.path(), &["worktree", "add", "-q", "--detach", tree.to_str().unwrap(), "HEAD"]);
+		let through = GitRepo::require(&alias).unwrap();
+		assert!(
+			through.info().common_dir.starts_with(&alias),
+			"control: the repository was not opened by the symlink's path: {:?}",
+			through.info().common_dir
+		);
+		assert!(through.worktree_remove(&tree, true).unwrap());
+		assert!(!tree.exists());
+		let left = fs::read_dir(repo.info().common_dir.join("worktrees")).map_or(0, Iterator::count);
+		assert_eq!(left, 0, "worktree_remove left the registration behind");
 	}
 
 	/// A `working-tree-encoding` gix cannot apply fails the restore and leaves
