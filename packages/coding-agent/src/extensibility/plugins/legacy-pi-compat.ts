@@ -4910,9 +4910,10 @@ interface CommonJsContext {
 	readonly modules: Map<string, CommonJsModuleMetadata>;
 	readonly cache: Map<string, NodeJS.Module>;
 	/**
-	 * What the body of a file threw when an import ran it. Bun keeps the failed
-	 * evaluation of a module that an import reached: every later import or
-	 * `require` of the file throws that same value, and no body runs again.
+	 * What the body of a file threw when an import of the file's key ran it.
+	 * Bun keeps the failed evaluation of a module that an import reached: every
+	 * later import or `require` of the file that would run its body throws that
+	 * same value instead, and the body does not run again.
 	 */
 	readonly rejected: Map<string, unknown>;
 }
@@ -5316,11 +5317,11 @@ function mintNativeImportMeta(contextKey: string, metaGraphRequire: NodeJS.Requi
  * loaded=true inside both bodies of a cycle, including require entry.
  *
  * A body that throws runs again on the next reach, as Bun's `require` runs
- * it again. When an import ran it (`imported`), the context keeps what it
- * threw ({@link CommonJsContext.rejected}) and every later reach that finds
- * no other entry under the key throws that value. A failure before the body
- * runs, in a rebuild's read or in compiling the body, is not kept: Bun reads
- * and parses the file again on the next reach.
+ * it again. When an import of the file's key ran it (`imported`), the
+ * context keeps what it threw ({@link CommonJsContext.rejected}) and every
+ * later reach that would run the body throws that value instead. A failure
+ * before the body runs, in a rebuild's read or in compiling the body, is not
+ * kept: Bun reads and parses the file again on the next reach.
  *
  * `requestedKey` is the key whose request the evaluation answers: an owned
  * `require`'s key ({@link requireOwned}), or the key that the load's table
