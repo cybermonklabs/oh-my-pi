@@ -8054,7 +8054,13 @@ export class SessionManager {
 	 * snapshot with the journal elsewhere would split the transcript across a
 	 * recreated source and the stranded target. A move back that failed with
 	 * the journal at the snapshot's file (a tree it could not put back) restores
-	 * the captured metadata as a landed one does, and then rejects.
+	 * the captured metadata as a landed one does, and then rejects. A move off
+	 * during either move (another writer changed the journal or took its lease,
+	 * see {@link #moveOffSessionFile}) is not undone: the session left that
+	 * journal for a sibling with a new id. The manager names the sibling where
+	 * the move back put it, with its id, keeps that leave in
+	 * {@link getLeftSessions}, and restores the rest of the captured metadata
+	 * under the sibling's identity.
 	 */
 	async rollbackMove(snapshot: SessionManagerStateSnapshot): Promise<void> {
 		let moveBackError: unknown;
@@ -8076,18 +8082,34 @@ export class SessionManager {
 		// snapshot's: a record another writer appended that either move took in, which a rewrite of the snapshot's
 		// entries against that size would erase.
 		if (moveBackError === undefined || this.#sessionFile === snapshot.sessionFile) {
+			const current = this.#captureState();
+			// A move off during either move left the snapshot's session for a sibling with a new id, which the move back
+			// carried into the snapshot's directory. That leave stands, as a move off at any other write does: the journal
+			// left is another writer's now, or holds another session. The manager keeps the sibling's id, its file and
+			// the record of the leave, and takes the snapshot's metadata under that id. The snapshot's id and file would
+			// put a second journal of the session left beside it, and leave any journal the move back wrote for the
+			// sibling to nobody.
+			const leftForSibling = current.header.id !== snapshot.header.id;
+			let header = snapshot.header;
+			if (leftForSibling) {
+				// The identity a move off gives the sibling (#moveOffSessionFile), which has no continuationOf.
+				const { id, timestamp, parentSession, providerPromptCacheKey } = current.header;
+				const { continuationOf: _continuationOf, ...metadata } = snapshot.header;
+				header = { ...metadata, id, timestamp, parentSession, providerPromptCacheKey };
+			}
 			this.restoreState({
-				...this.#captureState(),
+				...current,
 				cwd: snapshot.cwd,
 				sessionDir: snapshot.sessionDir,
-				sessionFile: snapshot.sessionFile,
-				header: snapshot.header,
+				sessionFile: leftForSibling ? current.sessionFile : snapshot.sessionFile,
+				header,
 				sessionName: snapshot.sessionName,
 				titleSource: snapshot.titleSource,
 				titleUpdatedAt: snapshot.titleUpdatedAt,
 				hasTitleSlot: snapshot.hasTitleSlot,
 				fallbackRuntimeOnly: snapshot.fallbackRuntimeOnly,
-				taskSiblingCandidate: snapshot.taskSiblingCandidate,
+				// The stash is the pre-move conversation's, which the move off dropped.
+				taskSiblingCandidate: leftForSibling ? current.taskSiblingCandidate : snapshot.taskSiblingCandidate,
 			});
 			// Persist the captured header so disk and memory agree after a fresh open.
 			if (this.#persist && this.#sessionFile) {
@@ -12126,7 +12148,8 @@ export class SessionManager {
 	 * manager goes on in another one: a resume, `/new`, a whole-session fork, a fork or branch from
 	 * an entry, or the move to a new file when another process holds the old one. A work pool
 	 * stopped after such a change writes its discards into the sessions among these that hold its
-	 * spawn records. A transition that rolls back ({@link restoreState}) leaves no session here.
+	 * spawn records. A transition that rolls back ({@link restoreState}) leaves no session here, except a
+	 * move off another writer forced while a move ran, which its {@link rollbackMove} keeps.
 	 */
 	getLeftSessions(since = 0): Array<{ id: string; file: string }> {
 		const left: Array<{ id: string; file: string; mark: number }> = [];

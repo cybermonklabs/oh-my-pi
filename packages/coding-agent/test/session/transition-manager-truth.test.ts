@@ -2,7 +2,8 @@
  * What a session transition leaves in its manager. A move names the file its journal is in, with the directory and
  * working directory that go with it, also when its undo could not put the journal back; the session's caller reads
  * these fields to learn whether the session moved. A transition that rolls back leaves no session in the manager's
- * history of sessions left, which a stopped work pool writes its discards into.
+ * history of sessions left, which a stopped work pool writes its discards into; a move whose session another writer
+ * moved off its journal keeps that leave, and names the sibling with its id.
  *
  * Every row runs a real session on real journals, and injects one fault at one point of one transition.
  */
@@ -302,6 +303,143 @@ describe("a session transition leaves its manager naming what is true", () => {
 				nextInSource: true,
 			});
 		});
+
+		/** The id in the header of the journal at `file`, none when there is no file. */
+		function headerIdAt(file: string): string | undefined {
+			if (!fs.existsSync(file)) return undefined;
+			for (const line of fs.readFileSync(file, "utf8").split("\n")) {
+				if (!line.trim()) continue;
+				const record = JSON.parse(line) as { type?: string; id?: string };
+				if (record.type === "session") return record.id;
+			}
+			return undefined;
+		}
+
+		/**
+		 * Fail every whole write of a journal in `dir` other than `destination` with `destination unavailable`, and run
+		 * `beforeDestination` before each whole write of `destination`.
+		 */
+		function failSiblingWritesIn(
+			manager: SessionManager,
+			dir: string,
+			destination: string,
+			beforeDestination: () => void,
+		) {
+			const storage = manager.getStorage();
+			const write = storage.writeTextAtomic.bind(storage);
+			return spyOn(storage, "writeTextAtomic").mockImplementation(async (file, body, options) => {
+				const target = path.resolve(file);
+				if (target === path.resolve(destination)) beforeDestination();
+				else if (file.endsWith(".jsonl") && path.dirname(target) === path.resolve(dir)) {
+					throw new Error("destination unavailable");
+				}
+				return write(file, body, options);
+			});
+		}
+
+		/** Another writer the move's rewrite meets at the destination, and the session the destination holds after. */
+		interface OtherWriter {
+			name: string;
+			/** Set the writer up; it returns what the writer does before each whole write of the destination. */
+			meet: (world: World, destination: string) => () => void;
+			holder: (world: World, idA: string) => string | undefined;
+		}
+		const otherWriters: OtherWriter[] = [
+			{
+				name: "another session's journal replaced A's",
+				meet: ({ manager, a, b }, destination) => {
+					afterRename(manager, a, destination, () => fs.copyFileSync(b, destination));
+					return () => {};
+				},
+				holder: ({ b }) => headerIdAt(b),
+			},
+			{
+				name: "another writer appends to A's journal before each whole write",
+				meet: ({ manager }, destination) => {
+					const parentId = manager.getLeafId();
+					let turn = 0;
+					return () => {
+						turn++;
+						const message = { role: "user", content: `their turn ${turn}`, timestamp: 1 };
+						const entry = {
+							type: "message",
+							id: `their${turn}`,
+							parentId,
+							timestamp: "2026-01-01T00:00:00.000Z",
+							message,
+						};
+						fs.appendFileSync(destination, `${JSON.stringify(entry)}\n`);
+					};
+				},
+				holder: (_world, idA) => idA,
+			},
+		];
+
+		// The move's rewrite at the destination leaves A's journal for a sibling with a new id there, as any write does
+		// when another writer changed its journal, and the sibling's first publish fails, so the session moves back. The
+		// leave is real: A's journal is the other writer's, or holds another session. The manager keeps the sibling's id
+		// and names the journal the move back put in the source's directory, the only one there, with A recorded as left
+		// at the destination; it brings back neither A's id nor A's file, which would put a second journal of A beside
+		// the one left.
+		it.each(otherWriters)(
+			"a move whose rewrite at the destination finds that $name rejects on the sibling it moved back, with its id, and keeps A left",
+			async ({ meet, holder }) => {
+				using tempDir = TempDir.createSync("@omp-manager-truth-left-at-destination-");
+				const world = await runA(tempDir);
+				const { a, session, manager } = world;
+				const movedCwd = tempDir.join("moved-cwd");
+				fs.mkdirSync(movedCwd);
+				const movedDir = tempDir.join("moved");
+				fs.mkdirSync(movedDir);
+				const destination = path.join(movedDir, path.basename(a));
+				const before = {
+					id: manager.getSessionId(),
+					cwd: manager.getCwd(),
+					dir: manager.getSessionDir(),
+					mark: manager.getLeftSessionsMark(),
+				};
+				const writes = failSiblingWritesIn(manager, movedDir, destination, meet(world, destination));
+
+				const outcome = await outcomeOf(session.moveSession(movedCwd, movedDir));
+				writes.mockRestore();
+				const file = manager.getSessionFile() ?? "";
+				const after = {
+					sibling: manager.getSessionId() !== before.id,
+					named: {
+						id: headerIdAt(file) === manager.getSessionId(),
+						dir: path.dirname(file),
+						marks: marksAt(file),
+					},
+					cwd: manager.getCwd(),
+					dir: manager.getSessionDir(),
+					left: manager.getLeftSessions(before.mark),
+					inSource: fs
+						.readdirSync(path.dirname(a))
+						.filter(name => name.endsWith(".jsonl"))
+						.map(name => path.join(path.dirname(a), name)),
+					source: fs.existsSync(a),
+					destination: headerIdAt(destination),
+				};
+				manager.appendMessage({ role: "user", content: C_TEXT, timestamp: Date.now() });
+				await manager.flush();
+
+				expect(outcome).toStartWith("failed: ");
+				expect(outcome).toContain("destination unavailable");
+				expect({ after, next: holds(file, C_TEXT) }).toEqual({
+					after: {
+						sibling: true,
+						named: { id: true, dir: path.dirname(a), marks: A_WHOLE },
+						cwd: before.cwd,
+						dir: before.dir,
+						left: [{ id: before.id, file: destination }],
+						inSource: [file],
+						source: false,
+						destination: holder(world, before.id),
+					},
+					next: true,
+				});
+			},
+		);
 	});
 
 	describe("a transition that rolls back leaves no session in the history of sessions left", () => {
