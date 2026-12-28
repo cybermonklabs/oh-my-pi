@@ -1,0 +1,487 @@
+{
+ "a652578c4009": {
+  "head": "a652578c40096f1a248c7c29c4b2d376684b3d17",
+  "types": true,
+  "tests": [],
+  "py": false,
+  "sql": false,
+  "chrome": false,
+  "natives": false
+ },
+ "9a5f81570d3b": {
+  "head": "9a5f81570d3ba25ed01fa84d3c868df7d23da333",
+  "types": true,
+  "tests": [],
+  "py": false,
+  "sql": false,
+  "chrome": false,
+  "natives": false
+ },
+ "02b27d1c301a": {
+  "head": "02b27d1c301a1cf9ecd86570e0f9240e0507a307",
+  "types": true,
+  "tests": [],
+  "py": true,
+  "sql": false,
+  "chrome": false,
+  "natives": false
+ },
+ "391109e60e14": {
+  "head": "391109e60e14f443e77683130305e1cb4dead69b",
+  "types": true,
+  "tests": [
+   "packages/coding-agent/test/acp-agent.test.ts",
+   "packages/coding-agent/test/gc-cli.test.ts",
+   "packages/coding-agent/test/session-archive.test.ts",
+   "packages/coding-agent/test/session-ranking.test.ts",
+   "packages/natives/test/fs-publication.test.ts"
+  ],
+  "py": false,
+  "rust": {
+   "pkgs": [
+    "omp-natives"
+   ],
+   "filter": "test(/fs_publication::/)"
+  },
+  "sql": false,
+  "chrome": false,
+  "natives": true
+ },
+ "eed0ab9a70da": {
+  "head": "eed0ab9a70dab64f6ab37326b39dcaeb13611ca7",
+  "types": true,
+  "tests": [],
+  "py": false,
+  "sql": false,
+  "chrome": false,
+  "natives": false
+ },
+ "643224737b35": {
+  "head": "643224737b35bab00ba7ed34331aa38dffda5f4f",
+  "types": false,
+  "tests": [],
+  "py": false,
+  "rust": {
+   "pkgs": [
+    "omp-shell"
+   ],
+   "filter": "test(/suites::vars::/)"
+  },
+  "sql": false,
+  "chrome": false,
+  "natives": false
+ },
+ "267fdb5ee00e": {
+  "head": "267fdb5ee00ef7dcc52b3ef553558ce061fa875e",
+  "types": false,
+  "tests": [],
+  "py": false,
+  "mac": {
+   "pkgs": [
+    "omp-iso"
+   ],
+   "filter": "test(/apfs/)"
+  },
+  "sql": false,
+  "chrome": false,
+  "natives": false
+ },
+ "9e9cac31324a": {
+  "head": "9e9cac31324a30364f13813a2317b33d01262bad",
+  "types": true,
+  "tests": [],
+  "py": false,
+  "sql": false,
+  "chrome": false,
+  "natives": false
+ },
+ "8de0856eb0a5": {
+  "head": "8de0856eb0a51a0adb8d1aa968a7e7034ab50f5f",
+  "types": true,
+  "tests": [],
+  "py": false,
+  "sql": false,
+  "chrome": false,
+  "natives": false
+ },
+ "1762cbd4caed": {
+  "head": "1762cbd4caed2fadc5f1f7cfd357e99216f29d2c",
+  "types": true,
+  "tests": [
+   "packages/coding-agent/test/acp-agent.test.ts",
+   "packages/coding-agent/test/acp-no-session-store.test.ts",
+   "packages/coding-agent/test/cli-non-tty-launch.test.ts",
+   "packages/coding-agent/test/main-no-session-resume-picker.test.ts",
+   "packages/coding-agent/test/main-resume-cancel-exit.test.ts",
+   "packages/coding-agent/test/main-resume-missing-path.test.ts",
+   "packages/coding-agent/test/session/postgres-left-settings.test.ts",
+   "packages/coding-agent/test/session/session-storage-config.test.ts",
+   "packages/coding-agent/test/session/session-storage-postgres-pool.test.ts",
+   "packages/coding-agent/test/session/sql-move-no-replace.test.ts",
+   "packages/coding-agent/test/session/sql-session-lease-picker.test.ts",
+   "packages/coding-agent/test/session/sql-session-lease.test.ts",
+   "packages/coding-agent/test/session/sql-session-postgres-hardening.test.ts",
+   "packages/coding-agent/test/session/sql-session-postgres-settings.test.ts",
+   "packages/coding-agent/test/session/sql-session-postgres-transaction-gate.test.ts",
+   "packages/coding-agent/test/session/sql-session-postgres-transaction.test.ts",
+   "packages/coding-agent/test/session/sql-session-storage-blobs.test.ts",
+   "packages/coding-agent/test/session/sql-session-storage-deadlock-soak.test.ts",
+   "packages/coding-agent/test/session/sql-session-storage-dialects.test.ts",
+   "packages/coding-agent/test/session/sql-session-storage-first-use.test.ts",
+   "packages/coding-agent/test/session/sql-session-storage-lock-order.test.ts",
+   "packages/coding-agent/test/session/sql-session-storage-manager.test.ts",
+   "packages/coding-agent/test/session/sql-session-storage-read-write.test.ts",
+   "packages/coding-agent/test/session/sql-session-storage.test.ts",
+   "packages/coding-agent/test/task/structured-subagent-temp-lease-storage.test.ts"
+  ],
+  "py": false,
+  "sql": true,
+  "chrome": false,
+  "natives": true
+ },
+ "d1cacc0e8103": {
+  "head": "d1cacc0e81034fe59e88aa44d524729f622fe11d",
+  "types": false,
+  "tests": [],
+  "py": false,
+  "rust": {
+   "pkgs": [
+    "omp-builtins",
+    "omp-shell"
+   ],
+   "filter": "test(/^grep::/) | test(/^rg::/) | test(/grep_only_matching/)"
+  },
+  "sql": false,
+  "chrome": false,
+  "natives": false
+ },
+ "fbd925e1a471": {
+  "head": "fbd925e1a4717e090aa23c8297fce38ae61505ee",
+  "types": true,
+  "tests": [],
+  "py": false,
+  "rust": {
+   "pkgs": [
+    "omp-shell",
+    "omp-vcs"
+   ],
+   "filter": ""
+  },
+  "sql": false,
+  "chrome": false,
+  "natives": false
+ },
+ "89e34d3a5dcf": {
+  "head": "89e34d3a5dcf18c747850d1b489bacc42dbab126",
+  "types": true,
+  "tests": [
+   "packages/coding-agent/test/acp-descendant-extension-revive.test.ts",
+   "packages/coding-agent/test/activity-index-storage.test.ts",
+   "packages/coding-agent/test/advisor/transcript-costs-session-storage.test.ts",
+   "packages/coding-agent/test/agent-hub-advisor-scroll.test.ts",
+   "packages/coding-agent/test/agent-hub-transcript-storage.test.ts",
+   "packages/coding-agent/test/agent-transcript-viewer-focus.test.ts",
+   "packages/coding-agent/test/archive-prelude.test.ts",
+   "packages/coding-agent/test/autocomplete/unified-mentions.test.ts",
+   "packages/coding-agent/test/cli-non-tty-launch.test.ts",
+   "packages/coding-agent/test/collab/controller.test.ts",
+   "packages/coding-agent/test/collab/host-compaction-guest-sync.test.ts",
+   "packages/coding-agent/test/collab/host-transcript-storage.test.ts",
+   "packages/coding-agent/test/debug/artifact-cache-clear.test.ts",
+   "packages/coding-agent/test/debug/artifact-cache.test.ts",
+   "packages/coding-agent/test/debug/report-bundle-session-storage.test.ts",
+   "packages/coding-agent/test/export-subsessions.test.ts",
+   "packages/coding-agent/test/gc-cli-sql-storage.test.ts",
+   "packages/coding-agent/test/gc-cli.test.ts",
+   "packages/coding-agent/test/internal-urls/hyperlink-targets-storage.test.ts",
+   "packages/coding-agent/test/memories/collect-threads.test.ts",
+   "packages/coding-agent/test/memories/session-storage-threads.test.ts",
+   "packages/coding-agent/test/modes/controllers/fork-command.test.ts",
+   "packages/coding-agent/test/modes/controllers/picker-rename-lease.test.ts",
+   "packages/coding-agent/test/modes/controllers/tan-clone-cleanup-storage.test.ts",
+   "packages/coding-agent/test/modes/controllers/tan-command-controller.test.ts",
+   "packages/coding-agent/test/registry/agent-tombstone-storage.test.ts",
+   "packages/coding-agent/test/registry/persisted-roster-latch.test.ts",
+   "packages/coding-agent/test/rpc-cancel-subagent.test.ts",
+   "packages/coding-agent/test/session/indexed-session-storage-refresh.test.ts",
+   "packages/coding-agent/test/session/picker-all-projects-storage.test.ts",
+   "packages/coding-agent/test/session/picker-worktrees-session-storage.test.ts",
+   "packages/coding-agent/test/session/redis-session-storage-manager.test.ts",
+   "packages/coding-agent/test/session/redis-session-storage.test.ts",
+   "packages/coding-agent/test/session/session-delete-purge-order.test.ts",
+   "packages/coding-agent/test/session/session-loader-explicit-storage.test.ts",
+   "packages/coding-agent/test/session/session-manager-dispose-recovers-write-race.test.ts",
+   "packages/coding-agent/test/session/session-manager-unconfirmed-publish.test.ts",
+   "packages/coding-agent/test/session/session-storage-config.test.ts",
+   "packages/coding-agent/test/session/session-storage-matrix.test.ts",
+   "packages/coding-agent/test/session/session-storage-postgres-pool.test.ts",
+   "packages/coding-agent/test/session/sql-move-no-replace.test.ts",
+   "packages/coding-agent/test/session/sql-move-transcript-tree.test.ts",
+   "packages/coding-agent/test/session/sql-session-storage-dialects.test.ts",
+   "packages/coding-agent/test/session/sql-session-storage-manager.test.ts",
+   "packages/coding-agent/test/session/sql-session-storage-mysql-noop.test.ts",
+   "packages/coding-agent/test/session/sql-session-storage-read-from.test.ts",
+   "packages/coding-agent/test/session/sql-session-storage.test.ts",
+   "packages/coding-agent/test/session/sql-storage-discovery.test.ts",
+   "packages/coding-agent/test/session/sql-storage-refusals.test.ts",
+   "packages/coding-agent/test/session/sql-storage-resume.test.ts",
+   "packages/coding-agent/test/share.test.ts",
+   "packages/coding-agent/test/silent-abort-overlay-render.test.ts",
+   "packages/coding-agent/test/task/executor-transcript-storage.test.ts",
+   "packages/coding-agent/test/task/output-manager-session-storage.test.ts",
+   "packages/coding-agent/test/task/structured-subagent-temp-lease-storage.test.ts",
+   "packages/coding-agent/test/thread/executor-routing.test.ts",
+   "packages/coding-agent/test/ui/overlays/panels/agent-transcript-viewer.test.tsx"
+  ],
+  "py": false,
+  "sql": true,
+  "chrome": false,
+  "natives": true
+ },
+ "0ddff5f56cc7": {
+  "head": "0ddff5f56cc7542a1e346a0d66274f82ce45efdd",
+  "types": true,
+  "tests": [
+   "packages/coding-agent/test/cli/ttsr-cli.test.ts",
+   "packages/coding-agent/test/discovery/helpers.test.ts",
+   "packages/coding-agent/test/tools/jfind-linked-files.test.ts",
+   "packages/coding-agent/test/tools/jfind.test.ts",
+   "packages/natives/test/native.test.ts"
+  ],
+  "py": false,
+  "rust": {
+   "pkgs": [
+    "omp-builtins",
+    "omp-iso",
+    "omp-vfs"
+   ],
+   "filter": "test(/^cp::tests::/) | test(/^deep_tree::tests::/) | test(/^file_backup::tests::/) | test(/^rsync::log::/) | test(/^rsync::transport::/) | test(/^cow::tests::/) | test(/open_native_at_/) | test(/fifo_/) | test(/pool/) | test(/remove_tree::tests::/)",
+   "features": [
+    "util.cp",
+    "util.ln"
+   ]
+  },
+  "mac": {
+   "pkgs": [
+    "omp-builtins",
+    "omp-vfs"
+   ],
+   "nolint": true,
+   "filter": "test(=cp::tests::copies_a_tree_whose_short_paths_expand_past_path_max) | test(=cp::tests::copies_a_tree_deeper_than_the_descriptor_limit) | test(=cp::tests::an_overlong_native_clone_reports_its_destination_write) | test(=cp::tests::copies_a_socket_between_sun_path_and_path_max) | test(=cp::tests::cancels_a_short_fifo_with_populated_cursors_and_four_free_descriptors) | test(=cp::tests::expanded_symlinks_keep_hard_links_and_parent_attributes) | test(=file::tests::native_rebinding_replaces_and_clears_the_read_token) | test(=tests::fifo_path_hook_only_precedes_a_cancellable_wait) | test(=native::remove_tree::tests::removes_from_a_writable_searchable_but_unreadable_parent)"
+  },
+  "sql": false,
+  "chrome": false,
+  "natives": true
+ },
+ "c69e08a1cc89": {
+  "head": "c69e08a1cc89633cdcac3ae4bfb0652c12671def",
+  "types": true,
+  "tests": [
+   "packages/coding-agent/test/collab/crypto.test.ts",
+   "packages/coding-agent/test/collab/host-transcript-storage.test.ts",
+   "packages/coding-agent/test/gc-cli-sql-storage.test.ts",
+   "packages/coding-agent/test/memory-session-storage.test.ts",
+   "packages/coding-agent/test/registry/agent-tombstone-storage.test.ts",
+   "packages/coding-agent/test/registry/persisted-roster-prefix.test.ts",
+   "packages/coding-agent/test/render-cli-session-storage.test.ts",
+   "packages/coding-agent/test/rpc-cancel-subagent.test.ts",
+   "packages/coding-agent/test/session-manager-atomic-rewrite-race.test.ts",
+   "packages/coding-agent/test/session-manager-close-drain-latch.test.ts",
+   "packages/coding-agent/test/session-storage.test.ts",
+   "packages/coding-agent/test/session/indexed-late-atomic-rollback.test.ts",
+   "packages/coding-agent/test/session/indexed-session-index-entry.test.ts",
+   "packages/coding-agent/test/session/indexed-session-storage-refresh.test.ts",
+   "packages/coding-agent/test/session/redis-session-storage-manager.test.ts",
+   "packages/coding-agent/test/session/redis-session-storage.test.ts",
+   "packages/coding-agent/test/session/session-byte-windows.test.ts",
+   "packages/coding-agent/test/session/session-delete-purge-order.test.ts",
+   "packages/coding-agent/test/session/session-manager-dispose-recovers-write-race.test.ts",
+   "packages/coding-agent/test/session/session-manager-fork.test.ts",
+   "packages/coding-agent/test/session/session-manager-indexed-durability.test.ts",
+   "packages/coding-agent/test/session/sql-session-exclusive-stop-flush.test.ts",
+   "packages/coding-agent/test/session/sql-session-lease-manager.test.ts",
+   "packages/coding-agent/test/session/sql-session-lease.test.ts",
+   "packages/coding-agent/test/session/sql-session-postgres-hardening.test.ts",
+   "packages/coding-agent/test/session/sql-session-postgres-transaction.test.ts",
+   "packages/coding-agent/test/session/sql-session-read-bom.test.ts",
+   "packages/coding-agent/test/session/sql-session-storage-dialects.test.ts",
+   "packages/coding-agent/test/session/sql-session-storage-mysql-noop.test.ts",
+   "packages/coding-agent/test/session/sql-session-storage-read-from.test.ts",
+   "packages/coding-agent/test/session/sql-session-storage.test.ts"
+  ],
+  "py": false,
+  "sql": true,
+  "chrome": false,
+  "natives": true
+ },
+ "0abbc6b5e9dc": {
+  "head": "0abbc6b5e9dc2b1f79f32899d0e385d9c3018077",
+  "types": true,
+  "tests": [
+   "packages/ai/test/anthropic-head-caching.test.ts",
+   "packages/ai/test/factory-droid-anthropic.test.ts",
+   "packages/coding-agent/test/agent-session-aside-delivery.test.ts",
+   "packages/coding-agent/test/agent-session-before-agent-start-tool-registration-abort.test.ts",
+   "packages/coding-agent/test/agent-session-queued-policy.test.ts",
+   "packages/coding-agent/test/agent-session-streaming-edit-recovery.test.ts",
+   "packages/coding-agent/test/agent-session-triggered-custom-message-before-agent-start.test.ts",
+   "packages/coding-agent/test/session/infra-6536-prefix-causes.test.ts",
+   "packages/coding-agent/test/streaming-edit-abort.test.ts",
+   "packages/coding-agent/test/streaming-edit-recovery.test.ts",
+   "packages/coding-agent/test/task/revived-subagent-extension-tools.test.ts",
+   "packages/coding-agent/test/tools/irc.test.ts"
+  ],
+  "py": false,
+  "sql": false,
+  "chrome": false,
+  "natives": true
+ },
+ "83de272ccebf": {
+  "head": "83de272ccebfafdcba827733be59e6f4d8103cb4",
+  "types": true,
+  "tests": [],
+  "py": false,
+  "sql": false,
+  "chrome": false,
+  "natives": false
+ },
+ "3e698099603f": {
+  "head": "3e698099603fb73a278c02961da8785cd7362c7d",
+  "types": true,
+  "tests": [
+   "packages/agent/test/tokenizer.test.ts",
+   "packages/ai/test/anthropic-fallback-handoff.test.ts",
+   "packages/ai/test/anthropic-prefill.test.ts",
+   "packages/ai/test/anthropic-prior-turn-thinking.test.ts",
+   "packages/ai/test/anthropic-server-side-fallback.test.ts",
+   "packages/ai/test/anthropic-signature-drop-all-escalation.test.ts",
+   "packages/ai/test/claude-foreign-thinking.test.ts",
+   "packages/ai/test/transform-messages-thinking-dialect.test.ts",
+   "packages/coding-agent/test/tools/browser-attach.test.ts",
+   "packages/metaharness/test/runner.test.ts"
+  ],
+  "py": false,
+  "sql": false,
+  "chrome": true,
+  "natives": true
+ },
+ "5867b3053656": {
+  "head": "5867b3053656acdf08fedbb1977e8ca30ce663c8",
+  "types": false,
+  "tests": [],
+  "py": false,
+  "rust": {
+   "pkgs": [
+    "omp-builtins"
+   ],
+   "filter": "test(/^locale::tests::/) | test(/^proc_snapshot::tests::/) | test(/^rsync::session::tests::/) | test(/^rsync::transport::tests::/) | test(/^own_process::tests::/) | test(/^sort::/)"
+  },
+  "sql": false,
+  "chrome": false,
+  "natives": false
+ },
+ "3a3b9454fd9c": {
+  "head": "3a3b9454fd9ca19c307ce288c04bd89066136852",
+  "types": false,
+  "tests": [],
+  "py": false,
+  "rust": {
+   "pkgs": [
+    "omp-iso"
+   ],
+   "filter": "test(/^diff::/)"
+  },
+  "sql": false,
+  "chrome": false,
+  "natives": false
+ },
+ "b491da81120a": {
+  "head": "b491da81120a9b1e38132ba613e642d765832459",
+  "types": true,
+  "tests": [
+   "packages/coding-agent/test/agent-session-new-session-claim.test.ts",
+   "packages/coding-agent/test/cli/completions.test.ts",
+   "packages/coding-agent/test/cli/session-id.test.ts",
+   "packages/coding-agent/test/session/resume-follows-continuation.test.ts",
+   "packages/coding-agent/test/session/session-id-lookup-by-name.test.ts"
+  ],
+  "py": false,
+  "sql": false,
+  "chrome": false,
+  "natives": true
+ },
+ "4334428d61a9": {
+  "head": "4334428d61a960a644303cc99532ef6935a981c3",
+  "types": true,
+  "tests": [
+   "packages/coding-agent/test/cli/ttsr-cli.test.ts",
+   "packages/coding-agent/test/discovery/helpers.test.ts",
+   "packages/coding-agent/test/tools/jfind-linked-files.test.ts",
+   "packages/coding-agent/test/tools/jfind.test.ts",
+   "packages/natives/test/native.test.ts"
+  ],
+  "py": false,
+  "rust": {
+   "pkgs": [
+    "omp-builtins",
+    "omp-iso",
+    "omp-vfs"
+   ],
+   "filter": "test(/^cp::tests::/) | test(/^deep_tree::tests::/) | test(/^file_backup::tests::/) | test(/^rsync::log::/) | test(/^rsync::transport::/) | test(/^cow::tests::/) | test(/open_native_at_/) | test(/fifo_/) | test(/pool/) | test(/remove_tree::tests::/)",
+   "features": [
+    "util.cp",
+    "util.ln"
+   ]
+  },
+  "sql": false,
+  "chrome": false,
+  "natives": true
+ },
+ "363e1c640091": {
+  "head": "363e1c64009178cc25e522cc327a5210fc102038",
+  "types": true,
+  "tests": [],
+  "py": false,
+  "sql": false,
+  "chrome": false,
+  "natives": false
+ },
+ "control-rust": {
+  "head": "3a3b9454fd9ca19c307ce288c04bd89066136852",
+  "types": false,
+  "tests": [],
+  "py": false,
+  "sql": false,
+  "chrome": false,
+  "natives": false,
+  "rust": {
+   "pkgs": [
+    "omp-iso"
+   ],
+   "filter": "test(/^diff::/)",
+   "nolint": true
+  },
+  "swap": [
+   "crates/iso/src/diff.rs",
+   "target.into_os_string().into_encoded_bytes()",
+   "target.to_string_lossy().into_owned().into_bytes()"
+  ],
+  "must_fail": "link_targets_that_differ_outside_utf8_are_a_change"
+ },
+ "control-ts": {
+  "head": "3e698099603fb73a278c02961da8785cd7362c7d",
+  "types": false,
+  "py": false,
+  "sql": false,
+  "chrome": false,
+  "natives": true,
+  "tests": [
+   "packages/ai/test/claude-foreign-thinking.test.ts"
+  ],
+  "from": "eb1436866133ef2d637d6feed7c25d0ea13ae6a4",
+  "paths": [
+   "packages/ai/src"
+  ],
+  "must_fail": ""
+ }
+}

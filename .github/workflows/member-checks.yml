@@ -1,0 +1,176 @@
+name: member checks
+
+# Scratch branch infra-8609/member-checks only. INFRA-8609: 23 commits that go into the release have no full record of
+# their own tests or type check. Each job checks one of them at its own commit: .github/member-checks/plan.json says what
+# is missing, check.py runs it. Two jobs are controls: the repair is taken out and the commit's own test must fail.
+on:
+  push:
+    branches: [infra-8609/member-checks]
+
+permissions:
+  contents: read
+
+cache-mode: none
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  SC: ${{ github.workspace }}/sc
+  SC_TREE: ${{ github.workspace }}/tree
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target
+  SC_TEST_PATH: /opt/sc-ref/bin:/usr/local/bin:/usr/bin:/bin
+  SC_STICKY_FIFO: /mnt/sc/sticky/report.txt
+  OMP_NATIVE_BUILD_BACKEND: cargo
+
+jobs:
+  linux:
+    name: ${{ matrix.id }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {"id": "a652578c4009", "bun": true, "natives": false, "sql": false, "chrome": false, "rust": false}
+          - {"id": "9a5f81570d3b", "bun": true, "natives": false, "sql": false, "chrome": false, "rust": false}
+          - {"id": "02b27d1c301a", "bun": true, "natives": false, "sql": false, "chrome": false, "rust": false}
+          - {"id": "391109e60e14", "bun": true, "natives": true, "sql": false, "chrome": false, "rust": true}
+          - {"id": "eed0ab9a70da", "bun": true, "natives": false, "sql": false, "chrome": false, "rust": false}
+          - {"id": "643224737b35", "bun": false, "natives": false, "sql": false, "chrome": false, "rust": true}
+          - {"id": "9e9cac31324a", "bun": true, "natives": false, "sql": false, "chrome": false, "rust": false}
+          - {"id": "8de0856eb0a5", "bun": true, "natives": false, "sql": false, "chrome": false, "rust": false}
+          - {"id": "1762cbd4caed", "bun": true, "natives": true, "sql": true, "chrome": false, "rust": false}
+          - {"id": "d1cacc0e8103", "bun": false, "natives": false, "sql": false, "chrome": false, "rust": true}
+          - {"id": "fbd925e1a471", "bun": true, "natives": false, "sql": false, "chrome": false, "rust": true}
+          - {"id": "89e34d3a5dcf", "bun": true, "natives": true, "sql": true, "chrome": false, "rust": false}
+          - {"id": "0ddff5f56cc7", "bun": true, "natives": true, "sql": false, "chrome": false, "rust": true}
+          - {"id": "c69e08a1cc89", "bun": true, "natives": true, "sql": true, "chrome": false, "rust": false}
+          - {"id": "0abbc6b5e9dc", "bun": true, "natives": true, "sql": false, "chrome": false, "rust": false}
+          - {"id": "83de272ccebf", "bun": true, "natives": false, "sql": false, "chrome": false, "rust": false}
+          - {"id": "3e698099603f", "bun": true, "natives": true, "sql": false, "chrome": true, "rust": false}
+          - {"id": "5867b3053656", "bun": false, "natives": false, "sql": false, "chrome": false, "rust": true}
+          - {"id": "3a3b9454fd9c", "bun": false, "natives": false, "sql": false, "chrome": false, "rust": true}
+          - {"id": "b491da81120a", "bun": true, "natives": true, "sql": false, "chrome": false, "rust": false}
+          - {"id": "4334428d61a9", "bun": true, "natives": true, "sql": false, "chrome": false, "rust": true}
+          - {"id": "363e1c640091", "bun": true, "natives": false, "sql": false, "chrome": false, "rust": false}
+          - {"id": "control-rust", "bun": false, "natives": false, "sql": false, "chrome": false, "rust": true}
+          - {"id": "control-ts", "bun": true, "natives": true, "sql": false, "chrome": false, "rust": false}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      ID: ${{ matrix.id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tool
+          persist-credentials: false
+      - id: head
+        run: jq -r --arg k "$ID" '"commit=" + .[$k].head' tool/.github/member-checks/plan.json >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tree
+          ref: ${{ steps.head.outputs.commit }}
+          persist-credentials: false
+      - name: Toolchain (the tree's rust-toolchain.toml channel)
+        if: ${{ matrix.rust || matrix.natives }}
+        run: |
+          ch=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$SC_TREE/rust-toolchain.toml" | head -n 1)
+          [ -n "$ch" ] || { echo "::error::no channel in the tree's rust-toolchain.toml"; exit 1; }
+          rustup toolchain install "$ch" --profile minimal --component rustfmt,clippy --no-self-update
+          echo "RUSTUP_TOOLCHAIN=$ch" >> "$GITHUB_ENV"
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        if: ${{ matrix.rust }}
+        with:
+          tool: cargo-nextest@0.9.151
+      - name: The reference programs and places the Rust tests compare with
+        if: ${{ matrix.rust }}
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          mkdir -p "$SC"
+          bash tool/.github/sami-checks/tools.sh
+          bash tool/.github/sami-checks/host.sh "$SC/up/sc-tools.tgz"
+      - name: bun 1.4.5
+        if: ${{ matrix.bun }}
+        run: bash tool/.github/sami-checks/bun.sh
+      - name: bun install
+        if: ${{ matrix.bun }}
+        working-directory: tree
+        run: bun install --frozen-lockfile
+      - name: Build the addon
+        if: ${{ matrix.natives }}
+        working-directory: tree
+        run: |
+          bun run build:native
+          bash ../tool/.github/sami-checks/bun.sh addon
+      - name: Chrome
+        if: ${{ matrix.chrome }}
+        run: bash tool/.github/sami-checks/bun.sh chrome
+      - name: Databases
+        if: ${{ matrix.sql }}
+        run: bash tool/.github/member-checks/databases.sh
+      - name: Check
+        run: mkdir -p "$SC" && python3 -I tool/.github/member-checks/check.py "$ID" linux
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: mc-${{ matrix.id }}-linux
+          path: ${{ github.workspace }}/sc/res/
+          retention-days: 30
+
+  mac:
+    name: ${{ matrix.id }} (macOS)
+    strategy:
+      fail-fast: false
+      matrix:
+        id: [267fdb5ee00e, 0ddff5f56cc7]
+    runs-on: macos-15
+    timeout-minutes: 120
+    env:
+      ID: ${{ matrix.id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tool
+          persist-credentials: false
+      - id: head
+        run: jq -r --arg k "$ID" '"commit=" + .[$k].head' tool/.github/member-checks/plan.json >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tree
+          ref: ${{ steps.head.outputs.commit }}
+          persist-credentials: false
+      - name: Toolchain (the tree's rust-toolchain.toml channel)
+        run: |
+          ch=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$SC_TREE/rust-toolchain.toml" | head -n 1)
+          [ -n "$ch" ] || { echo "::error::no channel in the tree's rust-toolchain.toml"; exit 1; }
+          rustup toolchain install "$ch" --profile minimal --component rustfmt,clippy --no-self-update
+          echo "RUSTUP_TOOLCHAIN=$ch" >> "$GITHUB_ENV"
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-nextest@0.9.151
+      - name: Check
+        run: mkdir -p "$SC" && python3 -I tool/.github/member-checks/check.py "$ID" mac
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: mc-${{ matrix.id }}-mac
+          path: ${{ github.workspace }}/sc/res/
+          retention-days: 30
+
+  summary:
+    needs: [linux, mac]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tool
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: mc-*
+          path: got
+      - run: python3 -I tool/.github/member-checks/check.py summary got
