@@ -16,7 +16,8 @@
  * rows: compaction outer / switch or /new inner (the transition's abort cancels the compaction, which releases first),
  * switch outer / compaction inner (started by a before-switch reconciler or a `session_switch` hook, released first),
  * each also disposed while the outer pause holds, and a switch that releases while the compaction its
- * `session_switch` hook started still holds on B.
+ * `session_switch` hook started still holds on B. Then, once every pause released: the session hears the agent
+ * again (E9 is seen live and written once, to the journal it holds).
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
@@ -643,5 +644,133 @@ describe("nested agent-event pauses", () => {
 			notes: LEFT_THEN_HELD,
 		});
 		expect(observed).toEqual(HANDED_OFF);
+	}, 40_000);
+
+	// ---- Once the last pause released, the session hears the agent again, on the journal it holds, and a later pause
+	// takes a keep of its own. ----
+
+	/** E9, emitted after every pause released: seen live, written once to `current`, never to A. */
+	async function liveAgain(p: Probe, current: string | undefined) {
+		p.emit("E9");
+		await settle(p.session);
+		return {
+			live: p.seen.has("E9"),
+			a: (await countsIn(p.a, ["E9"])).E9,
+			current: (await countsIn(current, ["E9"])).E9,
+		};
+	}
+	const LIVE_AGAIN = { live: true, a: 0, current: 1 };
+
+	it("after a switch alone, the session hears the agent again on B", async () => {
+		using tempDir = TempDir.createSync("@omp-nested-pause-l0-");
+		const p = await start(tempDir);
+		hooks.onSwitch = () => p.emit("E1");
+		const switched = await bounded(outcomeOf(p.session.switchSession(p.b)));
+		await settle(p.session);
+		expect({ switched, again: await liveAgain(p, p.b) }).toEqual({ switched: "ran: true", again: LIVE_AGAIN });
+	}, 30_000);
+
+	it("compaction outer, switch inner: the session hears the agent again on B once both released", async () => {
+		using tempDir = TempDir.createSync("@omp-nested-pause-l1-");
+		const p = await start(tempDir);
+		const reached = Promise.withResolvers<void>();
+		hooks.beforeCompact = async signal => {
+			p.emit("E1");
+			const cancelled = Promise.withResolvers<void>();
+			signal.addEventListener(
+				"abort",
+				() => {
+					p.emit("E2");
+					cancelled.resolve();
+				},
+				{ once: true },
+			);
+			reached.resolve();
+			await cancelled.promise;
+		};
+		hooks.onSwitch = () => p.emit("E4");
+		const compacting = outcomeOf(p.session.compact());
+		await bounded(reached.promise.then(() => "reached"));
+		const transitioning = outcomeOf(p.session.switchSession(p.b));
+		const compact = await bounded(compacting);
+		const transition = await bounded(transitioning);
+		await settle(p.session);
+		expect({ compact, transition, again: await liveAgain(p, p.b) }).toEqual({
+			compact: "failed: Compaction cancelled",
+			transition: "ran: true",
+			again: LIVE_AGAIN,
+		});
+	}, 30_000);
+
+	it.each(["reconciler", "session_switch"] as const)(
+		"switch outer, compaction inner (started by the %s): the session hears the agent again on B once both released",
+		async where => {
+			using tempDir = TempDir.createSync(`@omp-nested-pause-l2-${where}-`);
+			const p = await start(tempDir);
+			let compact = "not run";
+			const inner = async (): Promise<void> => {
+				p.emit("E1");
+				const compacting = outcomeOf(p.session.compact());
+				p.emit("E2");
+				compact = await bounded(compacting);
+				p.emit("E3");
+			};
+			hooks.beforeCompact = () => p.emit("E2h");
+			if (where === "reconciler") p.session.setSessionBeforeSwitchReconciler(inner);
+			else hooks.onSwitch = inner;
+			const switched = await bounded(outcomeOf(p.session.switchSession(p.b)));
+			p.session.setSessionBeforeSwitchReconciler(null);
+			await settle(p.session);
+			const compactSettled = compact !== "not run" && compact !== "timed out";
+			expect({ switched, compactSettled, again: await liveAgain(p, p.b) }).toEqual({
+				switched: "ran: true",
+				compactSettled: true,
+				again: LIVE_AGAIN,
+			});
+		},
+		30_000,
+	);
+
+	it("a switch released while the compaction its session_switch hook started holds: the session hears the agent again on B once the compaction released, and a later compaction keeps its own", async () => {
+		using tempDir = TempDir.createSync("@omp-nested-pause-l3-");
+		const p = await start(tempDir);
+		const g = held();
+		const { switched, reached, compacted } = await switchLeavingCompaction(p, g);
+		g.open();
+		const compact = await compacted();
+		await settle(p.session);
+		const again = await liveAgain(p, p.b);
+		// A later compaction alone, on B: its keep is its own, and it journals what it kept once, in B.
+		hooks.beforeCompact = () => p.emit("E5");
+		const compacting = outcomeOf(p.session.compact());
+		p.emit("E5s");
+		const compact2 = await bounded(compacting);
+		await settle(p.session);
+		const later = {
+			live: { E5s: p.seen.has("E5s"), E5: p.seen.has("E5") },
+			a: await countsIn(p.a, ["E5s", "E5"]),
+			b: await countsIn(p.b, ["E5s", "E5"]),
+		};
+		p.emit("E10");
+		await settle(p.session);
+		expect({
+			switched,
+			reached,
+			compact,
+			again,
+			compact2,
+			later,
+			liveAfterLater: p.seen.has("E10"),
+			e10InB: (await countsIn(p.b, ["E10"])).E10,
+		}).toEqual({
+			switched: "ran: true",
+			reached: "reached",
+			compact: "failed: Compaction cancelled",
+			again: LIVE_AGAIN,
+			compact2: "failed: Compaction cancelled",
+			later: { live: { E5s: false, E5: false }, a: { E5s: 0, E5: 0 }, b: { E5s: 1, E5: 1 } },
+			liveAfterLater: true,
+			e10InB: 1,
+		});
 	}, 40_000);
 });
