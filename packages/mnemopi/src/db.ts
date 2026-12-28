@@ -132,11 +132,12 @@ export function enablePragmas(db: Database, path?: DatabasePath, pageSize?: Sqli
 	db.exec("PRAGMA busy_timeout=5000");
 	if (path !== ":memory:") {
 		applyPageSize(db, path ?? dbPath(), pageSize);
-		db.exec("PRAGMA journal_mode=WAL");
 		// WAL keeps every commit across a process crash without syncing it. NORMAL syncs the WAL only
 		// when a new WAL starts and at checkpoints (the default FULL synced it on every commit), as
 		// omp's other stores do. A power loss can drop the newest commits, never corrupt the bank.
-		db.exec("PRAGMA synchronous=NORMAL");
+		// Only under WAL: a database that cannot use it (an in-memory one) keeps SQLite's default.
+		const journal = db.query<{ journal_mode: string }, []>("PRAGMA journal_mode=WAL").get();
+		if (journal?.journal_mode === "wal") db.exec("PRAGMA synchronous=NORMAL");
 	}
 }
 
