@@ -308,12 +308,29 @@ export function withFailedRepliesOutsideRunsLeftOut(
 	const kept = [...messages.slice(0, start), ...messages.slice(replyIndex)];
 	// With no message before them, a rebuild drops them too.
 	const previous = messages[start - 1];
-	if (previous) {
-		const carrier: AgentMessage & LeftOutTurnsCarrier = { ...previous };
-		copyCompactionSummaryEntry(carrier, previous);
-		setLeftOutTurns(carrier, [...(getLeftOutTurns(previous) ?? []), ...leftOut]);
-		kept[start - 1] = carrier;
-	}
+	if (previous) kept[start - 1] = withTurnsCarried(previous, leftOut);
+	return kept;
+}
+
+/** A copy of `message` that carries `turns` after the turns it carries already ({@link getLeftOutTurns}). */
+function withTurnsCarried(message: AgentMessage, turns: readonly LeftOutTurn[]): AgentMessage {
+	const carrier: AgentMessage & LeftOutTurnsCarrier = { ...message };
+	copyCompactionSummaryEntry(carrier, message);
+	setLeftOutTurns(carrier, [...(getLeftOutTurns(message) ?? []), ...turns]);
+	return carrier;
+}
+
+/**
+ * `messages` without the turn at `index`. The turns it carries ({@link getLeftOutTurns}: the failed replies from outside
+ * the runs a later reply came after, {@link withFailedRepliesOutsideRunsLeftOut}) are no part of it and stay: they move
+ * onto the message before it, where a rebuild of the session, which leaves the turn out, carries them
+ * (`buildSessionContext`). With no message before it, a rebuild drops them too.
+ */
+function withoutTurnAt(messages: readonly AgentMessage[], index: number): AgentMessage[] {
+	const kept = [...messages.slice(0, index), ...messages.slice(index + 1)];
+	const carried = getLeftOutTurns(messages[index]!);
+	const previous = messages[index - 1];
+	if (carried?.length && previous) kept[index - 1] = withTurnsCarried(previous, carried);
 	return kept;
 }
 
@@ -3069,7 +3086,8 @@ export class TurnRecovery {
 	): void {
 		const messages = this.#host.agent.state.messages;
 		// Replies from outside the agent's runs that arrived after a run's turn (an external event's) are no part of it
-		// and stay: the turn is the newest message before them ({@link isReplyOutsideRuns}).
+		// and stay: the turn is the newest message before them ({@link isReplyOutsideRuns}). So do the failed ones the
+		// turn carries, on the message before it ({@link withoutTurnAt}).
 		let turnIndex = messages.length - 1;
 		if (!isReplyOutsideRuns(assistantMessage)) {
 			while (turnIndex >= 0 && isReplyOutsideRuns(messages[turnIndex]!)) turnIndex--;
@@ -3077,7 +3095,7 @@ export class TurnRecovery {
 		const lastMessage = messages[turnIndex];
 		const lastAssistant: AssistantMessage | undefined = lastMessage?.role === "assistant" ? lastMessage : undefined;
 		if (lastAssistant !== undefined && this.#isSameAssistantMessage(lastAssistant, assistantMessage)) {
-			this.#host.agent.replaceMessages([...messages.slice(0, turnIndex), ...messages.slice(turnIndex + 1)]);
+			this.#host.agent.replaceMessages(withoutTurnAt(messages, turnIndex));
 			return;
 		}
 		// A miss means the failed turn is still in active context (or was never
@@ -6140,7 +6158,7 @@ export class TurnRecovery {
 			stopReason: turn.stopReason,
 			timestamp: turn.timestamp,
 		});
-		this.#host.agent.replaceMessages([...messages.slice(0, turnIndex), ...messages.slice(turnIndex + 1)]);
+		this.#host.agent.replaceMessages(withoutTurnAt(messages, turnIndex));
 	}
 
 	/**

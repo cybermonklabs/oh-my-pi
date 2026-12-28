@@ -30,6 +30,8 @@ import { mockSchedulerWaitWithClock } from "../helpers/mock-scheduler-clock";
 
 const RETRIABLE_SERVER_ERROR = "503 service unavailable: overloaded_error";
 const RATE_LIMIT_429 = "429 Too Many Requests: rate limit exceeded, retry-after-ms=1";
+/** The text of a reply from outside the runs, with output, that a row sends after the failed copy. */
+const OUTSIDE_NOTE = "Outside note.";
 
 describe("a run's turn beside an outside reply with the same persistence key", () => {
 	let tempDir: TempDir;
@@ -74,13 +76,18 @@ describe("a run's turn beside an outside reply with the same persistence key", (
 
 	/**
 	 * A session whose model answers `responses` in order, the first written at its message_end (a failed turn with
-	 * content, or an empty stop), whose HTTP status is `errorStatus` when given. At that message_end a reply from
-	 * outside the agent's runs arrives: a separate copy of the first reply, with the same persistence key, content and
-	 * error text, after it in the live context. The session stamps it as no run's reply and queues its write after the
-	 * first reply's, so both entries are on the branch when the recovery looks for the run's turn. The session writes
-	 * to `storage` (the default storage when not given).
+	 * content, or an empty stop), whose HTTP status is `errorStatus` when given. At that message_end the replies from
+	 * outside the agent's runs `outsides` gives arrive, after it in the live context; by default one, a separate copy of
+	 * the first reply, with the same persistence key, content and error text. The session stamps them as no run's
+	 * replies and queues their writes after the first reply's, so all the entries are on the branch when the recovery
+	 * looks for the run's turn. The session writes to `storage` (the default storage when not given).
 	 */
-	function startSession(responses: MockHandler[], errorStatus?: number, storage?: SessionStorage) {
+	function startSession(
+		responses: MockHandler[],
+		errorStatus?: number,
+		storage?: SessionStorage,
+		outsides: (first: AssistantMessage) => AssistantMessage[] = first => [structuredClone(first)],
+	) {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("Expected bundled Anthropic test model to exist");
 		authStorage.keys.setRuntime("anthropic", "test-key");
@@ -130,8 +137,10 @@ describe("a run's turn beside an outside reply with the same persistence key", (
 			if (event.type === "auto_retry_end") run.retryEnds.push({ success: event.success, attempt: event.attempt });
 			if (event.type !== "message_end" || event.message.role !== "assistant" || run.firstReply) return;
 			run.firstReply = event.message;
-			session.agent.emitExternalEvent({ type: "message_end", message: structuredClone(event.message) });
-			// The session stamps the copy as it handles its message_end, after this: the stamps are read at the end.
+			for (const outside of outsides(event.message)) {
+				session.agent.emitExternalEvent({ type: "message_end", message: outside });
+			}
+			// The session stamps each as it handles its message_end, after this: the stamps are read at the end.
 			run.contextAtFirstReply = [...session.agent.state.messages];
 		});
 
@@ -383,6 +392,127 @@ describe("a run's turn beside an outside reply with the same persistence key", (
 		},
 	);
 
+	it.each([
+		{ storageKind: "file", second: false, removal: "identity" },
+		{ storageKind: "file", second: true, removal: "identity" },
+		{ storageKind: "file", second: false, removal: "position" },
+		{ storageKind: "file", second: true, removal: "position" },
+		{ storageKind: "SQL", second: false, removal: "identity" },
+		{ storageKind: "SQL", second: true, removal: "identity" },
+	] as const)(
+		"keeps each reply from outside the runs the journal holds where a reload and a reopen carry it, once the retry answered (a reply with output after the failed copy: $second; the retry finds its failed turn by $removal), on $storageKind storage",
+		async ({ storageKind, second, removal }) => {
+			const client =
+				storageKind === "SQL" ? new SQL(`sqlite://${path.join(tempDir.path(), "sessions.db")}`) : undefined;
+			const storage = client ? await SqlSessionStorage.create({ client }) : new FileSessionStorage();
+			// The failed copy of the run's reply arrives from outside the runs; with `second`, an outside reply with
+			// output follows it, which the failed copy then rides on the run's failed turn before.
+			const { session, sessionManager, mock, run } = startSession(
+				[
+					{ content: ["Partial answer."], stopReason: "error", errorMessage: RETRIABLE_SERVER_ERROR },
+					{ content: ["Recovered."] },
+				],
+				undefined,
+				storage,
+				first => [
+					structuredClone(first),
+					...(second
+						? [
+								{
+									...structuredClone(first),
+									content: [{ type: "text" as const, text: OUTSIDE_NOTE }],
+									stopReason: "stop" as const,
+									errorMessage: undefined,
+									timestamp: first.timestamp + 7,
+								},
+							]
+						: []),
+				],
+			);
+			if (removal === "position") {
+				// As a context rebuild between the failure and the retry leaves it (issue #5382): the live context holds a
+				// copy of the run's failed turn that its identity check does not match, so the retry takes it out by its
+				// position after the wait.
+				session.subscribe(event => {
+					if (event.type !== "auto_retry_start") return;
+					const messages = session.agent.state.messages;
+					const index = messages.findIndex(
+						message =>
+							message.role === "assistant" && !isReplyOutsideRuns(message) && message.stopReason === "error",
+					);
+					const failed = messages[index];
+					if (failed?.role !== "assistant") throw new Error("Expected the run's failed turn in the live context");
+					const copied = [...messages];
+					copied[index] = { ...failed, timestamp: failed.timestamp + 1 };
+					session.agent.replaceMessages(copied);
+				});
+			}
+			try {
+				// Buffered text is not committed to the output, so the failed turn with text is dropped and its input
+				// replayed.
+				session.setTextOutputCommitted(false);
+
+				await session.prompt("First task.");
+				await session.waitForIdle();
+				await sessionManager.flush();
+				if (storage instanceof SqlSessionStorage) await storage.drain();
+
+				const sessionFile = sessionManager.getSessionFile();
+				if (!sessionFile) throw new Error("Expected a session file");
+				const reopened = await SessionManager.open(sessionFile, sessionManager.getSessionDir(), storage, {
+					suppressBreadcrumb: true,
+				});
+				let reopenedContext: AgentMessage[];
+				try {
+					reopenedContext = reopened.buildSessionContext().messages;
+				} finally {
+					await reopened.close();
+				}
+
+				const failedCopy: Turn = { role: "assistant", text: "Partial answer.", outsideRuns: true };
+				const note: Turn = { role: "assistant", text: OUTSIDE_NOTE, outsideRuns: true };
+				// The retried answer came after the failed copy without it: the copy rides on the message before it, which
+				// sends it in no later request.
+				const carried: CarryingTurn[] = [
+					{ role: "user", text: "First task.", carries: [failedCopy] },
+					...(second ? [note] : []),
+					{ role: "assistant", text: "Recovered." },
+				];
+				const live = session.agent.state.messages;
+				expect({
+					calls: mock.calls.length,
+					retryEnds: run.retryEnds,
+					retryRequest: conversation(mock.calls[1]?.context.messages ?? []),
+					journal: conversation(
+						sessionManager
+							.getBranch()
+							.flatMap(entry =>
+								entry.type === "message" && isReplyOutsideRuns(entry.message) ? [entry.message] : [],
+							),
+					),
+					live: carryingConversation(live),
+					reloaded: carryingConversation(sessionManager.buildSessionContext().messages),
+					reopened: carryingConversation(reopenedContext),
+					reopenedNextRequest: await nextRequest(reopenedContext),
+				}).toEqual({
+					calls: 2,
+					retryEnds: [{ success: true, attempt: 1 }],
+					// The retry replays the input its failed turn answered, with no reply from outside the runs.
+					retryRequest: [{ role: "user", text: "First task." }],
+					journal: second ? [failedCopy, note] : [failedCopy],
+					live: carried,
+					reloaded: carried,
+					reopened: carried,
+					reopenedNextRequest: await nextRequest(live),
+				});
+			} finally {
+				sessions.splice(sessions.indexOf(session), 1);
+				await session.dispose();
+				client?.close();
+			}
+		},
+	);
+
 	it("takes the run's empty reply out of the live context and keeps the outside reply after it", async () => {
 		const { session, sessionManager, mock, run, sameKeyStamps } = startSession([
 			{ content: [] },
@@ -420,6 +550,11 @@ describe("a run's turn beside an outside reply with the same persistence key", (
 		outsideRuns?: true;
 	}
 
+	/** A {@link Turn}, with the turns the message carries ({@link getLeftOutTurns}) when it carries any. */
+	interface CarryingTurn extends Turn {
+		carries?: Turn[];
+	}
+
 	/** Each of `messages` as a {@link Turn}. */
 	function conversation(messages: readonly AgentMessage[]): Turn[] {
 		return messages.map(message => {
@@ -427,6 +562,15 @@ describe("a run's turn beside an outside reply with the same persistence key", (
 			return isReplyOutsideRuns(message)
 				? { role: message.role, text, outsideRuns: true }
 				: { role: message.role, text };
+		});
+	}
+
+	/** Each of `messages` as a {@link CarryingTurn}: where each reply from outside the runs is, listed or carried. */
+	function carryingConversation(messages: readonly AgentMessage[]): CarryingTurn[] {
+		return messages.map(message => {
+			const turn = conversation([message])[0]!;
+			const carries = getLeftOutTurns(message);
+			return carries?.length ? { ...turn, carries: conversation(carries) } : turn;
 		});
 	}
 

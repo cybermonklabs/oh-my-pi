@@ -32,6 +32,7 @@ import {
 	createCompactionSummaryMessage,
 	createCustomMessage,
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
+	isReplyOutsideRuns,
 	kPersistedSessionEntryId,
 	messageAfterLeftOutTurns,
 	type PersistedAssistantMessage,
@@ -119,9 +120,11 @@ function withTurnsLeftOutAfter(turn: LeftOutTurn): LeftOutTurn[] {
 
 /**
  * `turns`, left out of a rebuilt context after one message in this order with `next` the message after them, without
- * each failed turn a retry replaced: one that an assistant turn follows (the retry's answer), past the tool results
- * paired with its calls. The live context dropped such a turn and its results before the retry asked again, so no
- * later request carried them.
+ * each failed turn a retry replaced: one of the runs' turns that an assistant turn follows (the retry's answer), past
+ * the tool results paired with its calls. The live context dropped such a turn and its results before the retry asked
+ * again, so no later request carried them. A failed reply from outside the runs ({@link isReplyOutsideRuns}) is no
+ * turn a retry replaced: the live context keeps it on the message before it also where an assistant turn follows it
+ * (`withFailedRepliesOutsideRunsLeftOut`), so it is held here too.
  */
 function turnsHeldBefore(turns: readonly LeftOutTurn[], next: AgentMessage | undefined): LeftOutTurn[] {
 	const held: LeftOutTurn[] = [];
@@ -138,7 +141,7 @@ function turnsHeldBefore(turns: readonly LeftOutTurn[], next: AgentMessage | und
 				if (result.role !== "toolResult" || !callIds.has(result.toolCallId)) break;
 				end++;
 			}
-			if ((end < turns.length ? turns[end] : next)?.role === "assistant") {
+			if (!isReplyOutsideRuns(turn) && (end < turns.length ? turns[end] : next)?.role === "assistant") {
 				index = end;
 				continue;
 			}
