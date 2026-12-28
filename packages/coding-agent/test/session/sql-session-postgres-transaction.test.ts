@@ -2125,11 +2125,15 @@ type MethodKeys<T> = {
 }[keyof T];
 
 /**
- * SQL backend operations, blob operations and claims. `claimsPath` reads only local claim state.
- * `loadIndexAndFindPathsById` and `readFullCapped` are optional Redis-only backend capabilities, not SQL operations.
+ * SQL backend operations, blob operations and claims. `claimsPath` reads only local claim state, and `storedNothing`
+ * only the store's own note of an error: neither sends a statement. `loadIndexAndFindPathsById` and `readFullCapped`
+ * are optional Redis-only backend capabilities, not SQL operations.
  */
 type Operation =
-	| Exclude<MethodKeys<SessionStorageBackend>, "claimsPath" | "loadIndexAndFindPathsById" | "readFullCapped">
+	| Exclude<
+			MethodKeys<SessionStorageBackend>,
+			"claimsPath" | "storedNothing" | "loadIndexAndFindPathsById" | "readFullCapped"
+	  >
 	| MethodKeys<SessionBlobTier>
 	| "claim"
 	| "acquire"

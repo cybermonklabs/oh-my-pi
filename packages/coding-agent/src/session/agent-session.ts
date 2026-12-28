@@ -18781,7 +18781,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 
 		if (this.#tools.hasPendingPromptApply) await this.applyPendingPrompt("stored prompt fork");
-		await this.flushToDisk();
+		await this.#bash.flushPending();
+		await this.sessionManager.flushBeforeLeaving();
 		// Work admitted during the hook or flush awaits would be copied mid-flight.
 		if (requireIdleFor) this.#assertIdleForSnapshot(requireIdleFor);
 		let advisorRecordersDetached = false;
@@ -20875,7 +20876,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		await this.#bash.flushPending();
 		// Flush pending writes before switching so restore snapshots reflect committed state.
-		await this.sessionManager.flush();
+		await this.sessionManager.flushBeforeLeaving();
 		if (!this.sessionManager.isHistoryLoaded()) await this.sessionManager.loadHistory();
 		const previousSessionState = this.sessionManager.captureState();
 		const bashTransition = this.#bash.beginSessionTransition();
@@ -21534,7 +21535,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#tools.hasPendingPromptApply) await this.applyPendingPrompt(`stored prompt ${reason}`);
 		await this.#bash.flushPending();
 		// Flush pending writes before branching
-		await this.sessionManager.flush();
+		await this.sessionManager.flushBeforeLeaving();
 		// Last refusal point. Nothing below is rolled back when the transition stops, so an
 		// idle-only snapshot refuses here, after the flush awaits but before any state of the
 		// old session (pending messages, auto-learn capture) is discarded.
@@ -21701,7 +21702,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#usagePreflightReadyForNextModelCall = false;
 		if (this.#tools.hasPendingPromptApply) await this.applyPendingPrompt("stored prompt btw branch");
 		await this.#bash.flushPending();
-		await this.sessionManager.flush();
+		await this.sessionManager.flushBeforeLeaving();
 		const bashTransition = this.#bash.beginSessionTransition();
 		this.#abortAutolearnCapture();
 		await this.#drainAutolearnCapture();

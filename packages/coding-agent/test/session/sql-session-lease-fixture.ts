@@ -704,12 +704,16 @@ function startupParameters(bytes: Uint8Array): Record<string, string> {
 /**
  * A TCP proxy in front of a database, so a store's connection can be frozen
  * (nothing passes either way) or its responses delayed while requests pass,
- * and what PostgreSQL clients send through it recorded.
+ * its new logins refused as PgBouncer refuses them, and what PostgreSQL
+ * clients send through it recorded.
  */
 export class TcpProxy {
 	readonly #server: TCPSocketListener<ProxyPair>;
 	readonly #pairs = new Set<ProxyPair>();
 	#frozen = false;
+	#loginRefusal: Uint8Array | undefined;
+	/** How many logins {@link refuseLogins} refused. */
+	loginsRefused = 0;
 	#delayMs = 0;
 	#record: WireRecord | undefined;
 	#connections = 0;
@@ -720,6 +724,8 @@ export class TcpProxy {
 			port: 0,
 			socket: {
 				open: client => {
+					// Answered once its login arrives: an end before that can reset the connection and lose the refusal.
+					if (this.#loginRefusal) return;
 					const pair: ProxyPair = {
 						toUpstream: { socket: undefined, pending: [] },
 						toClient: { socket: client, pending: [] },
@@ -757,18 +763,26 @@ export class TcpProxy {
 					);
 				},
 				data: (client, data) => {
+					if (!client.data) {
+						if (this.#loginRefusal) this.loginsRefused++;
+						client.end(this.#loginRefusal);
+						return;
+					}
 					const side = client.data.toUpstream;
 					client.data.wire?.fromClient(new Uint8Array(data));
 					side.pending.push(new Uint8Array(data));
 					if (!this.#frozen) this.#flush(side);
 				},
-				drain: client => this.#flush(client.data.toClient, client),
+				drain: client => {
+					if (client.data) this.#flush(client.data.toClient, client);
+				},
 				close: client => {
+					if (!client.data) return;
 					client.data.toUpstream.socket?.end();
 					this.#pairs.delete(client.data);
 				},
 				error: client => {
-					client.data.toUpstream.socket?.end();
+					client.data?.toUpstream.socket?.end();
 				},
 			},
 		});
@@ -806,6 +820,25 @@ export class TcpProxy {
 	recordPostgres(): WireRecord {
 		this.#record = { statements: [], startups: [] };
 		return this.#record;
+	}
+
+	/**
+	 * End every connection and answer each new one as PgBouncer refuses a login: a FATAL error of its own, SQLSTATE
+	 * 08P01 with `text`, and the end of the connection. With no `text`, logins pass again. A client learns of the end of
+	 * its connections only later: until then a statement can still go out on one and fail with "Connection closed".
+	 */
+	refuseLogins(text: string | undefined): void {
+		if (text === undefined) {
+			this.#loginRefusal = undefined;
+			return;
+		}
+		const fields = Buffer.from(`SFATAL\0VFATAL\0C08P01\0M${text}\0\0`);
+		const message = Buffer.alloc(5 + fields.byteLength);
+		message.write("E");
+		message.writeInt32BE(4 + fields.byteLength, 1);
+		fields.copy(message, 5);
+		this.#loginRefusal = message;
+		for (const pair of this.#pairs) pair.toClient.socket?.end();
 	}
 
 	/** Stop passing bytes either way; they queue until {@link thaw}. */

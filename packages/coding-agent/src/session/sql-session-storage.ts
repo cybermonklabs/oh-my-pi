@@ -4134,6 +4134,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	readonly #firstRoundTripErrors = new WeakSet<object>();
 	/** The errors {@link #postgres} threw after its last repairless attempt (see {@link repairsSpent}). */
 	readonly #spentRepairs = new WeakSet<object>();
+	/** The lock waits that ended a whole write before its COMMIT was sent (see {@link storedNothing}). */
+	readonly #unstored = new WeakSet<object>();
 	/** The blob table's writes and reads; every content write below waits for the blobs queued before it. */
 	readonly blobs: SqlBlobTier = new SqlBlobTier(this);
 
@@ -4386,8 +4388,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * `waitMs`: while another process writes, PostgreSQL retries the busy
 	 * advisory lock without queuing; a claim behind a lock is refused once
 	 * its bound has passed, unless the lease row, read with no lock then,
-	 * is this store's with a fresh heartbeat. A claim statement that fails for another reason (the
-	 * database is unreachable) counts as held, as a file claim that cannot be
+	 * is this store's. A claim statement that fails for another reason (the
+	 * database is unreachable, also for that read) counts as held, as a file claim that cannot be
 	 * probed does: it never refuses a session, and the first write under it
 	 * runs the statement again.
 	 */
@@ -4735,9 +4737,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * lock wait is bounded (the claim's `lockBoundMs`, see
 	 * {@link LEASE_CLAIM_LOCK_BOUND_MS}): a claim that waited that long behind
 	 * another transaction reads the lease row with no lock, and holds only
-	 * when the row is this store's with a fresh heartbeat, lapsed until the
-	 * next heartbeat confirms it; else it is refused, the session held by the
-	 * other process. Each of its transactions may take a row
+	 * when the row is this store's, lapsed until the next heartbeat confirms
+	 * it; else it is refused, the session held by the other process. A row it
+	 * cannot read answers nothing: the claim fails and stays unanswered. Each of its transactions may take a row
 	 * this store already holds, so it waits for a heartbeat under way and a
 	 * heartbeat waits for it while it is open (see {@link #beat}); a wait
 	 * between attempts holds no transaction, and no heartbeat waits for it.
@@ -4834,23 +4836,16 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 
 	/**
 	 * Whether a claim whose statement waited past its bound holds: only when the lease row, read with no lock, is this
-	 * store's with a fresh heartbeat. Held then from the read's start only, lapsed, so its writes wait for the next
-	 * heartbeat to confirm the row. Never throws: {@link acquire} counts a claim statement that throws as held.
+	 * store's, since nobody took the session over then, however old its heartbeat. Held from the read's start only,
+	 * lapsed, so its writes wait for the next heartbeat to confirm the row. A read that fails rejects with its own error:
+	 * nobody answered the claim, so it is neither held nor lost, as one whose statement never reached the database, and
+	 * the next write under it runs the statement again.
 	 */
 	async #claimedAfterLockWait(claim: LeaseClaim): Promise<boolean> {
 		logger.debug("SqlSessionStorage claim waited past its lock bound", { sessionId: claim.sessionId });
 		const probedAt = performance.now();
-		let row: LeaseProbeRow | undefined;
-		try {
-			[row] = await this.#probeLease(claim.sessionId);
-		} catch (err) {
-			logger.debug("SqlSessionStorage could not read a session lease", {
-				sessionId: claim.sessionId,
-				error: toError(err).message,
-			});
-			return false;
-		}
-		if (row?.holder !== this.#holder || rowNumber(row.stale) === 1) return false;
+		const [row] = await this.#probeLease(claim.sessionId);
+		if (row?.holder !== this.#holder) return false;
 		claim.validUntil = probedAt;
 		return true;
 	}
@@ -7132,6 +7127,28 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		return rowNumber(byteLen);
 	}
 
+	/**
+	 * Whether `err`, which {@link writeFull} or {@link writeFullStream} threw,
+	 * is a lock wait past its bound ({@link isSessionStoreLockWait}) that ended
+	 * the write before the COMMIT of the transaction that stores the body was
+	 * sent. Nothing of the body is stored then, on any server: the wait aborts
+	 * a PostgreSQL transaction, and MySQL and MariaDB, which undo only the
+	 * statement that waited with `innodb_rollback_on_timeout` OFF, undo the
+	 * rest by the ROLLBACK the client's `transaction()` sends when its callback
+	 * throws, or when the connection ends. A ROLLBACK that fails is thrown in
+	 * the wait's place. The code alone proves nothing, since a COMMIT can wait
+	 * past a bound and answer it too, so each write notes when its statements
+	 * are done.
+	 */
+	storedNothing(err: unknown): boolean {
+		return typeof err === "object" && err !== null && this.#unstored.has(err);
+	}
+
+	/** Note for {@link storedNothing} what a whole write threw; `commitDue`, once its statements were done. */
+	#noteWholeWriteFailure(err: unknown, commitDue: boolean): void {
+		if (!commitDue && err instanceof Error && isSessionStoreLockWait(err)) this.#unstored.add(err);
+	}
+
 	async writeFull(
 		path: string,
 		content: string,
@@ -7143,21 +7160,30 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		// The blobs this content names land first (see SqlBlobTier). A blob queued before them whose write's
 		// repairs are spent ends that land's pass, so this write is rejected for a named blob the pass did not try.
 		const named = namedBlobHashes(content);
-		await this.blobs.land(named);
-		const fences = this.#fencesOf([path]);
-		await this.#awaitClaims(fences);
-		const sid = this.#ids ? storedSessionId(content) : undefined;
-		await this.#withBlobRefs(named, allowGone =>
-			this.#fencedTransaction("writeFull", fences, async transaction => {
-				this.#wrote(path);
-				await this.#replaceRow(transaction, path, mtimeMs, title, bytes.byteLength, expectedSize);
-				// A created session also drops parts orphaned under its path.
-				await this.#replaceParts(transaction, path, bytes);
-				await this.#setIdRow(transaction, path, sid);
-				// The content is replaced whole, and so are its references: dropped only after the blob rows' locks.
-				await this.#addRefs(transaction, path, named, allowGone, true);
-			}),
-		);
+		let commitDue = false;
+		try {
+			await this.blobs.land(named);
+			const fences = this.#fencesOf([path]);
+			await this.#awaitClaims(fences);
+			const sid = this.#ids ? storedSessionId(content) : undefined;
+			await this.#withBlobRefs(named, allowGone =>
+				this.#fencedTransaction("writeFull", fences, async transaction => {
+					// An attempt runs again only after one that committed nothing.
+					commitDue = false;
+					this.#wrote(path);
+					await this.#replaceRow(transaction, path, mtimeMs, title, bytes.byteLength, expectedSize);
+					// A created session also drops parts orphaned under its path.
+					await this.#replaceParts(transaction, path, bytes);
+					await this.#setIdRow(transaction, path, sid);
+					// The content is replaced whole, and so are its references: dropped only after the blob rows' locks.
+					await this.#addRefs(transaction, path, named, allowGone, true);
+					commitDue = true;
+				}),
+			);
+		} catch (err) {
+			this.#noteWholeWriteFailure(err, commitDue);
+			throw err;
+		}
 	}
 
 	/**
@@ -7192,6 +7218,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			await this.#fencedTransaction("writeFullStream", fences, work);
 		};
 		let stagingAttempted = false;
+		let commitDue = false;
 		try {
 			let staged = 0;
 			let batch: Array<{ offset: number; content: string }> = [];
@@ -7228,6 +7255,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			const sid = this.#ids ? storedSessionId(head) : undefined;
 			await this.#withBlobRefs(named.hashes, allowGone =>
 				fenced(async transaction => {
+					// As in writeFull, an attempt runs again only after one that committed nothing.
+					commitDue = false;
 					this.#wrote(path);
 					// The session's size as this write finds it under the row lock: the
 					// size check's, or, for a write without one, read here.
@@ -7246,9 +7275,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					// As in writeFull, the content is replaced whole, and so are its references: dropped only after
 					// the blob rows' locks.
 					await this.#addRefs(transaction, path, named.hashes, allowGone, true);
+					commitDue = true;
 				}),
 			);
 		} catch (err) {
+			this.#noteWholeWriteFailure(err, commitDue);
 			if (!stagingAttempted) throw err;
 			try {
 				await fenced(transaction => this.#deleteParts(transaction, staging));

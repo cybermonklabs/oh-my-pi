@@ -1675,6 +1675,16 @@ function replaceableParkedRef(ref: AgentRef | undefined, rootSessionFile: string
 	);
 }
 
+/**
+ * The read of the session id in `storage`'s own row at `sessionFile`, for the {@link storedJournalLiveness} question
+ * that follows it; `undefined`, with nothing read, where the answer does not rest on the row
+ * ({@link livenessNeedsStoredId}). Await only a read: an `await` of `undefined` yields too, and a session could take
+ * the file in that turn and be asked about with no id.
+ */
+function storedIdRead(sessionFile: string, storage: SessionStorage): Promise<string | undefined> | undefined {
+	return livenessNeedsStoredId(sessionFile, storage) ? readSessionHeaderId(sessionFile, storage) : undefined;
+}
+
 async function transcriptTombstoned(sessionFile: string): Promise<boolean> {
 	try {
 		await fs.promises.access(getAgentTombstonePath(sessionFile));
@@ -1734,9 +1744,8 @@ export async function registerRestoreTranscript(
 	};
 	if (!sessionFileBelongsToRoot(sessionFile, rootSessionFile)) return "ownership-conflict";
 	if (await transcriptTombstoned(sessionFile)) return unavailable();
-	let storedId = livenessNeedsStoredId(sessionFile, storage)
-		? await readSessionHeaderId(sessionFile, storage)
-		: undefined;
+	let idRead = storedIdRead(sessionFile, storage);
+	let storedId = idRead && (await idRead);
 	if (!parentsMatch()) return "ownership-conflict";
 	const matching = (ref: AgentRef | undefined) =>
 		ref?.kind === "sub" && ref.sessionFile === sessionFile && ref.parentId === parentId && ref.status !== "aborted"
@@ -1760,9 +1769,8 @@ export async function registerRestoreTranscript(
 		rootSessionId(),
 	]);
 	if (metadata.incomplete || (await transcriptTombstoned(sessionFile))) return unavailable();
-	storedId ??= livenessNeedsStoredId(sessionFile, storage)
-		? await readSessionHeaderId(sessionFile, storage)
-		: undefined;
+	idRead = storedIdRead(sessionFile, storage);
+	storedId = idRead && (await idRead);
 	if (!parentsMatch()) return "ownership-conflict";
 	if (storedJournalLiveness(sessionFile, storage, storedId) !== "free") return unavailable();
 	return (
@@ -2073,10 +2081,8 @@ async function registerPersistedSubagentsFromDir(
 			clock.lastYield = performance.now();
 		}
 		const sessionFile = path.join(dir, name);
-		// Read by the first question about this transcript that needs it, and kept for the later ones.
-		let storedId = livenessNeedsStoredId(sessionFile, storage)
-			? await readSessionHeaderId(sessionFile, storage)
-			: undefined;
+		let idRead = storedIdRead(sessionFile, storage);
+		let storedId = idRead && (await idRead);
 		if (!shouldContinue()) return;
 		const entryLiveness = storedJournalLiveness(sessionFile, storage, storedId);
 		if (entryLiveness !== "free") {
@@ -2102,9 +2108,8 @@ async function registerPersistedSubagentsFromDir(
 					readPersistedAgentMetadata(sessionFile, [], storage),
 					rootSessionId(),
 				]);
-				storedId ??= livenessNeedsStoredId(sessionFile, storage)
-					? await readSessionHeaderId(sessionFile, storage)
-					: undefined;
+				idRead = storedIdRead(sessionFile, storage);
+				storedId = idRead && (await idRead);
 				clock.lastYield = performance.now();
 				if (!shouldContinue()) return;
 				// The metadata read yields, and a session can take this journal
@@ -2160,9 +2165,8 @@ async function registerPersistedSubagentsFromDir(
 			// Not a turn of the loop when the scan's memo already holds the ids.
 			const vibeIds = await vibeOwned();
 			if (vibeIds.has(fsId)) continue;
-			storedId ??= livenessNeedsStoredId(sessionFile, storage)
-				? await readSessionHeaderId(sessionFile, storage)
-				: undefined;
+			idRead = storedIdRead(sessionFile, storage);
+			storedId = idRead && (await idRead);
 		}
 		const ownerId = parentId ?? MAIN_AGENT_ID;
 		// A bare filename-derived id can collide with an unrelated top-level
@@ -2247,9 +2251,8 @@ async function registerPersistedSubagentsFromDir(
 				readPersistedAgentMetadata(sessionFile, nestedPatchFiles(dir, fsId, await readNestedPatchNames()), storage),
 				rootSessionId(),
 			]);
-			storedId ??= livenessNeedsStoredId(sessionFile, storage)
-				? await readSessionHeaderId(sessionFile, storage)
-				: undefined;
+			idRead = storedIdRead(sessionFile, storage);
+			storedId = idRead && (await idRead);
 			clock.lastYield = performance.now();
 			if (!shouldContinue()) return;
 			// Metadata reads yield, and a session can take this journal while

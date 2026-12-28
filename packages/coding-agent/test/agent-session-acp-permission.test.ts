@@ -123,7 +123,7 @@ async function createSession(
 		agent,
 		sessionManager,
 		settings,
-		modelRegistry: { selectorSuppression: () => undefined } as never,
+		modelRegistry: { selectorSuppression: () => undefined, getAvailable: () => [] } as never,
 		toolRegistry,
 		xdev: options?.xdev,
 		builtInToolNames: options?.builtInToolNames,
@@ -1564,7 +1564,7 @@ async function createSessionWithMockModel(
 		agent,
 		sessionManager,
 		settings,
-		modelRegistry: { getApiKey, selectorSuppression: () => undefined } as never,
+		modelRegistry: { getApiKey, selectorSuppression: () => undefined, getAvailable: () => [] } as never,
 		toolRegistry: new Map(tools.map(t => [t.name, t])),
 	});
 	sess.setClientBridge(bridge);

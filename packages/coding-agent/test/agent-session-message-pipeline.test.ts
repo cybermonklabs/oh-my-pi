@@ -81,6 +81,7 @@ function createModelRegistryStub(key = "key") {
 		authStorage: { usage: { ingestHeaders: vi.fn() }, oauth: { identity: vi.fn() } },
 		hasLazyRuntimeMetadata: vi.fn(() => false),
 		selectorSuppression: vi.fn(() => undefined),
+		getAvailable: vi.fn(() => []),
 	};
 }
 
@@ -1969,6 +1970,7 @@ describe("AgentSession message pipeline", () => {
 				getApiKey: vi.fn(async () => "old-key"),
 				resolver,
 				selectorSuppression: () => undefined,
+				getAvailable: () => [],
 			} as never,
 		});
 		sessions.push(session);

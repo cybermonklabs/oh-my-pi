@@ -1267,21 +1267,26 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 		}, 30_000);
 
 		for (const stale of [false, true]) {
-			it(`${stale ? "refuses" : "holds"} a claim whose statement waits past its bound on this store's own ${stale ? "stale" : "fresh"} lease row, left by a release that gave up behind the same lock`, async () => {
+			it(`holds a claim whose statement waits past its bound on this store's own ${stale ? "stale" : "fresh"} lease row, left by a release that gave up behind a lock`, async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
-				const lease = stale ? STILL : { expiryMs: 60_000, heartbeatMs: 1000 };
+				const lease = { expiryMs: 60_000, heartbeatMs: 1000 };
 				const storage = await db.open({ lease });
 				const file = sessionFile(db);
 				const release = await storage.acquireSessionClaim?.(ID, file);
 				await storage.writeText(file, transcript(ID, "owner"));
 				await storage.drain();
-				if (stale) await db.ageLease(ID, lease.expiryMs + 60_000);
-				const unlock = await db.lockLeaseRow(ID);
+				let unlock = await db.lockLeaseRow(ID);
 				let again: (() => void) | null | undefined;
 				let elapsedMs = 0;
 				try {
 					release?.();
 					await storage.drain();
+					if (stale) {
+						// No claim is left whose heartbeat could refresh the row between the two locks.
+						await unlock();
+						await db.ageLease(ID, lease.expiryMs + 60_000);
+						unlock = await db.lockLeaseRow(ID);
+					}
 					const started = performance.now();
 					again = await storage.acquireSessionClaim?.(ID, file);
 					elapsedMs = performance.now() - started;
@@ -1292,8 +1297,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					held: again === null ? "refused" : typeof again,
 					afterItsBound: elapsedMs >= 4500,
 					lost: storage.sessionClaimLost?.(ID),
-				}).toEqual({ held: stale ? "refused" : "function", afterItsBound: true, lost: false });
-				if (stale) return;
+				}).toEqual({ held: "function", afterItsBound: true, lost: false });
 				await storage.writeText(file, transcript(ID, "after the claim"));
 				await storage.drain();
 				expect((await db.row(file))?.content).toBe(transcript(ID, "after the claim"));

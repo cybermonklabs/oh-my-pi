@@ -184,6 +184,7 @@ const OPTIONAL_STORAGE_METHODS = {
 	readChunksRefreshing: true,
 	scanLines: true,
 	writeLinesAtomic: true,
+	storedNothing: true,
 	renameNoReplace: true,
 	withSessionFileLockSync: true,
 	claimSession: true,

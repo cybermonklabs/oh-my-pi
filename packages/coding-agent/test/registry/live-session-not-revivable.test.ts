@@ -20,6 +20,7 @@ import {
 	AgentRegistry,
 	type AgentRegistryApi,
 	MAIN_AGENT_ID,
+	qualifyPersistedAgentId,
 } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import {
 	ensurePersistedRoster,
@@ -352,22 +353,24 @@ describe("a session this process is running is not a revivable transcript", () =
 		return main;
 	}
 
+	/** The transcript in `file` as another session's: its own id, and its own task. */
+	async function asAnotherSession(file: string): Promise<string> {
+		const id = await readSessionHeaderId(file);
+		if (id === undefined) throw new Error(`Expected a session id in ${file}`);
+		const text = await Bun.file(file).text();
+		return text.replaceAll(id, Bun.randomUUIDv7()).replaceAll("lane task", "stored task");
+	}
+
 	/**
 	 * A SQL store that holds `tree`'s transcripts under the paths of their
 	 * files. The `Parked` row is the session in the file at its path; the `Lane`
-	 * row is another session, with its own id and task.
+	 * row is another session.
 	 */
 	async function storeTreeInSql(tree: Tree): Promise<{ storage: SqlSessionStorage } & AsyncDisposable> {
 		const client = new SQL("sqlite::memory:");
 		const storage = await SqlSessionStorage.create({ client });
-		const laneId = await readSessionHeaderId(tree.laneFile);
-		if (laneId === undefined) throw new Error("Expected a session id in the lane transcript");
-		const lane = await Bun.file(tree.laneFile).text();
 		await storage.writeText(tree.rootFile, await Bun.file(tree.rootFile).text());
-		await storage.writeText(
-			tree.laneFile,
-			lane.replaceAll(laneId, Bun.randomUUIDv7()).replaceAll("lane task", "stored task"),
-		);
+		await storage.writeText(tree.laneFile, await asAnotherSession(tree.laneFile));
 		await storage.writeText(tree.parkedFile, await Bun.file(tree.parkedFile).text());
 		await storage.drain();
 		return {
@@ -781,6 +784,153 @@ describe("a session this process is running is not a revivable transcript", () =
 		expect(registry.get("Parked")).toBeUndefined();
 	});
 
+	it.each(["Lane", "__advisor"])(
+		"registers no ref for the %s row when it becomes the running session's while a scan reads its metadata",
+		async name => {
+			using tempDir = TempDir.createSync("@omp-live-session-row-becomes-");
+			const tree = await buildTree(tempDir);
+			const file =
+				name === "Lane" ? tree.laneFile : await writeTranscript(path.dirname(tree.laneFile), name, tree.dir);
+			await using store = await storeTreeInSql(tree);
+			const running = await Bun.file(file).text();
+			await store.storage.writeText(file, await asAnotherSession(file));
+			await runLaneHere(file);
+			const changes = new Map([[file, () => store.storage.writeText(file, running)]]);
+			onFirstMetadataRead(store.storage, changes);
+
+			await registerPersistedSubagents(registry, tree.rootFile, { hydrateHistory: false, storage: store.storage });
+
+			expect(changes.size).toBe(0);
+			expect(
+				registry
+					.list()
+					.filter(ref => ref.sessionFile === file)
+					.map(ref => ref.id),
+			).toEqual([MAIN_AGENT_ID]);
+		},
+	);
+
+	it("latches no parked ref whose row becomes the running session's while a scan looks up vibe children", async () => {
+		using tempDir = TempDir.createSync("@omp-live-session-row-becomes-vibe-");
+		const tree = await buildTree(tempDir);
+		await using store = await storeTreeInSql(tree);
+		const { storage } = store;
+		// Another owner's agent holds the bare name, so this owner's `Lane` is parked under its qualified id, and the
+		// scan looks the bare name up among the vibe children before it latches that ref.
+		const parkedId = qualifyPersistedAgentId("Owner", "Lane");
+		registry.register({ id: "Lane", displayName: "Lane", kind: "sub", session: makeFakeSession().session });
+		registry.register({
+			id: parkedId,
+			displayName: "Lane",
+			kind: "sub",
+			parentId: "Owner",
+			session: null,
+			sessionFile: tree.laneFile,
+			status: "parked",
+			storage,
+		});
+		const running = await Bun.file(tree.laneFile).text();
+		await runLaneHere(tree.laneFile);
+		let changed = false;
+		const readChunks = storage.readChunks.bind(storage) as (...args: unknown[]) => AsyncIterable<Uint8Array>;
+		spyOn(storage, "readChunks").mockImplementation(async function* (...args: unknown[]) {
+			if (args[0] === tree.rootFile && !changed) {
+				changed = true;
+				await storage.writeText(tree.laneFile, running);
+			}
+			yield* readChunks(...args);
+		});
+		const owned = new Map<string, string>();
+
+		await registerPersistedSubagents(registry, tree.rootFile, {
+			hydrateHistory: false,
+			rootParentId: "Owner",
+			storage,
+			owned,
+		});
+
+		expect(changed).toBe(true);
+		expect(owned.has(parkedId)).toBe(false);
+	});
+
+	it("restores no ref for a row that becomes the running session's while the restore reads its metadata", async () => {
+		using tempDir = TempDir.createSync("@omp-live-session-row-becomes-restore-");
+		const tree = await buildTree(tempDir);
+		await using store = await storeTreeInSql(tree);
+		const running = await Bun.file(tree.laneFile).text();
+		await runLaneHere(tree.laneFile);
+		const changes = new Map([[tree.laneFile, () => store.storage.writeText(tree.laneFile, running)]]);
+		onFirstMetadataRead(store.storage, changes);
+
+		expect(await restoreRow(tree, store.storage, "Lane")).toBeUndefined();
+		expect(changes.size).toBe(0);
+		expect(registry.get("Lane")).toBeUndefined();
+	});
+
+	it("reaches the session running a stored transcript that moved while a revive read the id at its old path", async () => {
+		using tempDir = TempDir.createSync("@omp-live-session-row-moves-");
+		const tree = await buildTree(tempDir);
+		await using store = await storeTreeInSql(tree);
+		const { storage } = store;
+		const movedDir = tempDir.join("moved");
+		const movedFile = await writeTranscript(movedDir, "Lane", tree.dir);
+		await storage.writeText(movedFile, await Bun.file(movedFile).text());
+		await runLaneHere(tree.laneFile);
+		const pane = await runLaneHere(movedFile, "Pane");
+		const lane = registry.register({
+			id: "Lane",
+			displayName: "Lane",
+			kind: "sub",
+			parentId: MAIN_AGENT_ID,
+			session: null,
+			sessionFile: tree.laneFile,
+			status: "parked",
+			storage,
+		});
+		const readStoredSlices = storage.readStoredSlices.bind(storage);
+		storage.readStoredSlices = async (file, ...rest) => {
+			const slices = await readStoredSlices(file, ...rest);
+			if (file === tree.laneFile) {
+				await storage.unlink(file);
+				registry.relocateTranscripts(path.dirname(file), movedDir);
+			}
+			return slices;
+		};
+
+		expect(await lifecycle.ensureLive("Lane")).toBe(pane.session);
+		expect(lane.sessionFile).toBe(movedFile);
+		expect(revived).toEqual([]);
+	});
+
+	it("registers a row that stops being the running session's while a scan reads its metadata", async () => {
+		using tempDir = TempDir.createSync("@omp-live-session-row-leaves-");
+		const tree = await buildTree(tempDir);
+		await using store = await storeTreeInSql(tree);
+		const { storage } = store;
+		const row = await storage.readText(tree.laneFile);
+		const next = await asAnotherSession(tree.laneFile);
+		await runLaneHere(tree.laneFile);
+		const changes = new Map([
+			[
+				tree.laneFile,
+				async () => {
+					// The row's own session replaces the one running the file, and then the row takes a third one.
+					for (const manager of openManagers.splice(0)) await manager.close();
+					registry.unregister(MAIN_AGENT_ID);
+					await Bun.write(tree.laneFile, row);
+					await runLaneHere(tree.laneFile);
+					await storage.writeText(tree.laneFile, next);
+				},
+			],
+		]);
+		onFirstMetadataRead(storage, changes);
+
+		await registerPersistedSubagents(registry, tree.rootFile, { hydrateHistory: false, storage });
+
+		expect(changes.size).toBe(0);
+		expect(registry.get("Lane")).toMatchObject({ id: "Lane", status: "parked", activity: "stored task" });
+	});
+
 	it("reads a row's session id only at the path of a file a session here runs", async () => {
 		using tempDir = TempDir.createSync("@omp-live-session-row-reads-");
 		const tree = await buildTree(tempDir);
@@ -806,7 +956,9 @@ describe("a session this process is running is not a revivable transcript", () =
 		expect(
 			await readsOf(() => registerPersistedSubagents(registry, tree.rootFile, { hydrateHistory: false, storage })),
 		).toEqual([
-			// The id of the one row whose path a session here writes.
+			// The id of the one row whose path a session here writes, for each of the scan's questions about it.
+			"Lane.jsonl readStoredSlices",
+			"Lane.jsonl readStoredSlices",
 			"Lane.jsonl readStoredSlices",
 			"Lane.jsonl readTextSlices",
 			"Parked.jsonl readTextSlices",
@@ -1385,7 +1537,7 @@ describe("a session this process is running is not a revivable transcript", () =
 	 * session could have overturned. When `claimAtProbe` is set, the microtask
 	 * queued by that read of `Lane` claims the journal for a live `Main`.
 	 */
-	async function latchesOfLane(tree: Tree, claimAtProbe?: number): Promise<boolean[]> {
+	async function latchesOfLane(tree: Tree, claimAtProbe?: number, storage?: SessionStorage): Promise<boolean[]> {
 		const manager = await SessionManager.open(tree.laneFile, path.dirname(tree.laneFile), new FileSessionStorage(), {
 			suppressBreadcrumb: true,
 			throwIfMissing: true,
@@ -1429,7 +1581,7 @@ describe("a session this process is running is not a revivable transcript", () =
 			return realSet(id, sessionFile);
 		};
 		try {
-			await registerPersistedSubagents(registry, tree.rootFile, { hydrateHistory: false, owned });
+			await registerPersistedSubagents(registry, tree.rootFile, { hydrateHistory: false, owned, storage });
 		} finally {
 			open.mockRestore();
 		}
@@ -2826,6 +2978,14 @@ describe("a session this process is running is not a revivable transcript", () =
 		const latches = await latchesOfLane(tree);
 		expect(latches).toEqual([true]);
 		expect(registry.get("Lane")).toMatchObject({ status: "parked", sessionFile: tree.laneFile });
+	});
+
+	it("registers a stored transcript only on the answer it has just read of the file at its path", async () => {
+		using tempDir = TempDir.createSync("@omp-live-session-row-register-answer-");
+		const tree = await buildTree(tempDir);
+		await using store = await storeTreeInSql(tree);
+		await runLaneHere(tree.parkedFile);
+		expect(await latchesOfLane(tree, undefined, store.storage)).toEqual([true]);
 	});
 
 	it("follows the journal a running session is moved to", async () => {

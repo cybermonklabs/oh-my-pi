@@ -22,6 +22,7 @@ import {
 	SessionMoveRefusedError,
 	SessionPersistenceIndeterminateError,
 	type SessionPersistenceNotice,
+	SessionExclusiveStopError,
 	WRITE_CONFLICT_READ,
 } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
@@ -368,6 +369,148 @@ describe("conflict recovery whose read-back another writer's full write cut off"
 			reads: reads(),
 			unchanged: (await new FileSessionStorage().readText(file)) === written,
 		}).toEqual({ reasons: ["contested"], reads: 3, unchanged: true });
+		await ours.close();
+	});
+});
+
+/** The error a file system call fails with, as Node gives it. */
+function fsFailure(code: string): Error {
+	return Object.assign(new Error(`${code}: synthetic read failure`), { code });
+}
+
+describe("conflict recovery whose read-back fails", () => {
+	/** A session another writer appended a turn to after it was opened, with a line cut off after that turn if `torn`. */
+	async function appendedSession(dir: TempDir, storage: SessionStorage, other: SessionStorage, torn: boolean) {
+		const file = path.join(dir.path(), "session.jsonl");
+		const content = transcriptAcrossWindows(path.basename(dir.path()), dir.path());
+		await other.writeText(file, torn ? content + TORN_LINE : content);
+		const ours = await open(file, storage);
+		const theirs = await open(file, other);
+		theirs.appendMessage(userTurn("their turn"));
+		await theirs.close();
+		const notices: SessionPersistenceNotice[] = [];
+		ours.onPersistenceNotice(notice => notices.push(notice));
+		return { file, ours, notices, written: await other.readText(file) };
+	}
+
+	const userTexts = (session: SessionManager): string[] =>
+		session
+			.getEntries()
+			.flatMap(entry => (entry.type === "message" && entry.message.role === "user" ? [entry.message.content] : []))
+			.filter((content): content is string => typeof content === "string" && content.length < 100);
+
+	it("keeps the session's id and what it owes after an asynchronous read that failed, and takes in the other writer's turn at the next write", async () => {
+		using dir = TempDir.createSync("@omp-conflict-unread-");
+		const storage = new FileSessionStorage();
+		const { file, ours, notices, written } = await appendedSession(dir, storage, new FileSessionStorage(), false);
+		const id = ours.getSessionId();
+		const readChunks = storage.readChunks.bind(storage);
+		vi.spyOn(storage, "readChunks").mockImplementationOnce(() => {
+			throw fsFailure("EIO");
+		});
+
+		const refused = await ours.rewriteEntries().catch((error: unknown) => error);
+		const left = await new FileSessionStorage().readText(file);
+		storage.readChunks = readChunks;
+		ours.appendMessage(userTurn("our turn after it"));
+		await ours.rewriteEntries();
+		const reopened = await open(file, new FileSessionStorage());
+
+		expect({
+			refused: String(refused),
+			unchanged: left === written,
+			id: ours.getSessionId(),
+			notices,
+			stored: userTexts(reopened),
+		}).toEqual({
+			refused: "Error: EIO: synthetic read failure",
+			unchanged: true,
+			id,
+			notices: [],
+			stored: ["their turn", "our turn after it"],
+		});
+		await reopened.close();
+		await ours.close();
+	});
+
+	it("keeps the session's id and what it owes after a synchronous read that failed, and takes in the other writer's turn at the next write", async () => {
+		using dir = TempDir.createSync("@omp-conflict-unread-");
+		const memory = new MemorySessionStorage();
+		const { file, ours, notices, written } = await appendedSession(dir, memory, memory, true);
+		const id = ours.getSessionId();
+		let failures = 1;
+		(memory as SessionStorage).readTextRangeSync = (filePath, start, end) => {
+			if (failures-- > 0) throw fsFailure("EIO");
+			const bytes = Buffer.from(memory.readTextSync(filePath), "utf8");
+			return bytes.toString("utf8", Math.min(start, bytes.length), Math.min(end, bytes.length));
+		};
+		const errors: Error[] = [];
+		ours.onPersistenceError(error => errors.push(error));
+
+		ours.appendMessage(userTurn("our turn"));
+		const left = memory.readTextSync(file);
+		ours.appendMessage(userTurn("our turn after it"));
+		await ours.flush();
+		const reopened = await open(file, memory);
+
+		expect({
+			errors: errors.map(String),
+			unchanged: left === written,
+			id: ours.getSessionId(),
+			notices,
+			stored: userTexts(reopened).sort(),
+		}).toEqual({
+			errors: ["Error: EIO: synthetic read failure"],
+			unchanged: true,
+			id,
+			notices: [],
+			stored: ["our turn", "our turn after it", "their turn"],
+		});
+		await reopened.close();
+		await ours.close();
+	});
+
+	it("moves to a sibling as replaced when a directory is in the file's place", async () => {
+		using dir = TempDir.createSync("@omp-conflict-unread-");
+		const storage = new FileSessionStorage();
+		const { ours, notices } = await appendedSession(dir, storage, new FileSessionStorage(), false);
+		vi.spyOn(storage, "readChunks").mockImplementationOnce(() => {
+			throw fsFailure("EISDIR");
+		});
+		await ours.rewriteEntries();
+		expect(notices.map(notice => notice.reason)).toEqual(["replaced"]);
+		await ours.close();
+	});
+
+	it("refuses a move across filesystems with the read's own error, and changes neither path", async () => {
+		using dir = TempDir.createSync("@omp-conflict-unread-");
+		const file = await paddedSession(dir);
+		const original = fs.readFileSync(file, "utf8");
+		const storage = new ReplacedBeforeCrossDeviceCopy();
+		const ours = await open(file, storage);
+		const id = ours.getSessionId();
+		// The same bytes in another file: only a read of it tells that they are this session's.
+		storage.replace = () => renameOver(file, original);
+		vi.spyOn(storage, "readChunks").mockImplementationOnce(() => {
+			throw fsFailure("EACCES");
+		});
+		const cwd = movedDirectory(dir);
+
+		const refusal = await ours.moveTo(cwd, cwd).catch((error: unknown) => error);
+
+		expect({
+			refusal: String(refusal),
+			id: ours.getSessionId(),
+			sessionFile: ours.getSessionFile(),
+			source: fs.readFileSync(file, "utf8") === original,
+			destination: fs.existsSync(path.join(cwd, path.basename(file))),
+		}).toEqual({
+			refusal: "Error: EACCES: synthetic read failure",
+			id,
+			sessionFile: file,
+			source: true,
+			destination: false,
+		});
 		await ours.close();
 	});
 });
@@ -2064,7 +2207,7 @@ describe("a session file deleted after the append's frontier check, before its w
 });
 
 describe("a close after an OMP_SESSION_EXCLUSIVE=1 stop that left a rewrite owed", () => {
-	it("writes nothing over the file another session holds now, and resolves", async () => {
+	it("writes nothing over the file another session holds now, and rejects with the stop, the edit unsaved", async () => {
 		using dir = TempDir.createSync("@omp-exclusive-owed-rewrite-");
 		const file = await paddedSession(dir);
 		const storage = new FileSessionStorage();
@@ -2099,7 +2242,7 @@ describe("a close after an OMP_SESSION_EXCLUSIVE=1 stop that left a rewrite owed
 			const publishes = vi.spyOn(storage, "writeLinesAtomic");
 			const closed = await manager.close().then(
 				() => "resolved",
-				(error: unknown) => error,
+				(error: unknown) => error instanceof SessionExclusiveStopError,
 			);
 
 			expect({
@@ -2109,7 +2252,7 @@ describe("a close after an OMP_SESSION_EXCLUSIVE=1 stop that left a rewrite owed
 				closed,
 				closePublishes: publishes.mock.calls.length,
 				stored: fs.readFileSync(file, "utf8"),
-			}).toEqual({ stopped: true, owed: true, exitCode: 1, closed: "resolved", closePublishes: 0, stored: theirs });
+			}).toEqual({ stopped: true, owed: true, exitCode: 1, closed: true, closePublishes: 0, stored: theirs });
 		} finally {
 			// A stop made anywhere above ends the process once its line is out: let that exit reach the spy first.
 			if (manager.isExclusiveStopped()) await exited.promise;

@@ -977,11 +977,15 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		return this.#ensureLiveTarget(id, coldRevive);
 	}
 
-	/** {@link ensureLiveTarget}; `stored` is the id an earlier pass read in the store's own row of `ref`'s transcript. */
+	/**
+	 * {@link ensureLiveTarget}; `stored` is the id the pass before this one read in the store's own row at
+	 * `sessionFile`, `ref`'s path then. A move can give the same ref another path during that read
+	 * ({@link AgentRegistryApi.relocateTranscripts}).
+	 */
 	async #ensureLiveTarget(
 		id: string,
 		coldRevive?: ColdReviveOptions,
-		stored?: { ref: AgentRef; id: string | undefined },
+		stored?: { ref: AgentRef; sessionFile: string; id: string | undefined },
 	): Promise<LiveAgentTarget> {
 		const expectedFile = coldRevive?.expectedSessionFile;
 		const parked = this.#registry.get(id);
@@ -1051,16 +1055,18 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		// agent loop on a running session. A store that keeps keys as given has
 		// its own claim, which keeps a second writer off the session it names
 		// (SQL claims it at the revived session's first write).
-		if (ref.sessionFile) {
+		const { sessionFile } = ref;
+		if (sessionFile) {
 			const storage = transcriptStorage(ref);
-			if (stored?.ref !== ref && livenessNeedsStoredId(ref.sessionFile, storage)) {
+			const idKnown = stored?.ref === ref && stored.sessionFile === sessionFile;
+			if (!idKnown && livenessNeedsStoredId(sessionFile, storage)) {
 				// The read yields, so the next pass makes every check above again: another call can have started the
 				// revive to join, or the ref can be gone.
-				const storedId = await readSessionHeaderId(ref.sessionFile, storage);
-				return this.#ensureLiveTarget(id, coldRevive, { ref, id: storedId });
+				const storedId = await readSessionHeaderId(sessionFile, storage);
+				return this.#ensureLiveTarget(id, coldRevive, { ref, sessionFile, id: storedId });
 			}
-			const holder = storedJournalLiveness(ref.sessionFile, storage, stored?.id);
-			if (holder !== "free") return this.#liveJournalTarget(ref.id, ref.sessionFile, holder);
+			const holder = storedJournalLiveness(sessionFile, storage, stored?.id);
+			if (holder !== "free") return this.#liveJournalTarget(ref.id, sessionFile, holder);
 		}
 		// Until the agent it brings back parks, is killed or goes, it is a live child of that session, which refuses a
 		// move: a transcript's claim, which the move's check reads, comes on file storage only with its first write,

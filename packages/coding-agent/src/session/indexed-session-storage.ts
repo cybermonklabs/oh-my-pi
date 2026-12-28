@@ -274,6 +274,14 @@ export interface SessionStorageBackend {
 		expectedSize?: number | null,
 	): Promise<void>;
 	/**
+	 * Whether `error`, which {@link writeFull} or {@link writeFullStream} threw,
+	 * proves that the write stored nothing, so nothing is read back to look for
+	 * its body. Answer `true` only for an error no write can end with once its
+	 * commit was sent. Optional: without it every failed full write that a
+	 * caller waits for is read back.
+	 */
+	storedNothing?(error: unknown): boolean;
+	/**
 	 * Append `line`. `expectedSize` is the size this store's index held for
 	 * `path` before the append, which a backend that guards appends (SQL
 	 * storage that claims sessions) checks the shared backend's size against,
@@ -2147,6 +2155,11 @@ export class IndexedSessionStorage implements SessionStorage {
 		await this.#publishAtomic(path, options, () => this.#bodies.lines(path, lines));
 	}
 
+	/** {@link SessionStorage.storedNothing}, on the backend's word. */
+	storedNothing(error: unknown): boolean {
+		return this.#backend.storedNothing?.(error) ?? false;
+	}
+
 	/**
 	 * Publish the body `prepare` makes once the guards pass, then settle the
 	 * optimistic index frame and report the file the write left: a failed
@@ -2216,10 +2229,12 @@ export class IndexedSessionStorage implements SessionStorage {
 			} catch (err) {
 				const error = toError(err);
 				let stored = false;
-				try {
-					stored = await ready.isStored();
-				} catch {
-					// Preserve the original write failure; verification was unavailable.
+				if (!this.storedNothing(error)) {
+					try {
+						stored = await ready.isStored();
+					} catch {
+						// Preserve the original write failure; verification was unavailable.
+					}
 				}
 				if (!stored) {
 					this.#failFrame(path, mtimeMs);

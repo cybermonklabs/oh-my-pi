@@ -263,6 +263,7 @@ describe("compaction queued for the next yield", () => {
 		const manager = {
 			getSessionId: () => "s1",
 			getLoadedBranch: () => (loaded ? [{ id: "older" }, { id: "tip" }] : [{ id: "tip" }]),
+			hasLoadedEntry: (id: string) => id === "tip" || (loaded && id === "older"),
 			isHistoryLoaded: () => loaded,
 			loadHistory: vi.fn(() => {
 				const read = Promise.withResolvers<void>();

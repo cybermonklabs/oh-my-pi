@@ -126,6 +126,7 @@ function newSession(
 			getApiKey: async () => "test-key",
 			find: (provider: string, id: string) => (provider === model.provider && id === model.id ? model : undefined),
 			isUsingOAuth: () => false,
+			getAvailable: () => [model],
 			selectorSuppression: () => undefined,
 		} as never,
 		toolRegistry,
