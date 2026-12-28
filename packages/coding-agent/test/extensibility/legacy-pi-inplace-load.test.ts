@@ -625,6 +625,51 @@ describe("legacy-pi in-place module loading (issue #1674)", () => {
 		expect(second.importedObject).not.toBe(first.importedObject);
 	});
 
+	// A reload that starts while an earlier load of the same extension is still evaluating must run the CommonJS modules
+	// its own walk read. Reusing the earlier load's copy of a module whose source did not change would also reuse what
+	// that copy required: here the earlier `wrapper.cjs` holds the edited `leaf.cjs`'s old exports.
+	it("runs an edited CommonJS leaf behind an unchanged wrapper when a reload starts while an earlier load is still evaluating", async () => {
+		const key = `__ompLegacyInplaceWrapperLeaf${Bun.hash(String(Math.random()))}`;
+		const gate = Promise.withResolvers<void>();
+		const reached = [Promise.withResolvers<string>(), Promise.withResolvers<string>()];
+		let reachedCount = 0;
+		Reflect.set(globalThis, key, {
+			gate: gate.promise,
+			reached: (label: string) => reached[reachedCount++]?.resolve(label),
+		});
+		const leafSource = (label: string) => `module.exports = { label: ${JSON.stringify(label)} };\n`;
+		const dir = await writePackage({
+			"package.json": JSON.stringify({ name: "wrapper-leaf-ext", version: "1.0.0", type: "module" }),
+			"leaf.cjs": leafSource("old"),
+			"wrapper.cjs": 'module.exports = { label: require("./leaf.cjs").label };\n',
+			// Each load's entry reports the label it got, then holds its load open until both loads have.
+			"index.ts": [
+				'import wrapper from "./wrapper.cjs";',
+				`const overlap = globalThis[${JSON.stringify(key)}];`,
+				"overlap.reached(wrapper.label);",
+				"await overlap.gate;",
+				"export const label = wrapper.label;",
+				"export default function (pi) { void pi; }",
+			].join("\n"),
+		});
+		const entry = path.join(dir, "index.ts");
+		try {
+			const first = loadLegacyPiModule(entry);
+			expect(await reached[0].promise).toBe("old");
+			await fs.writeFile(path.join(dir, "leaf.cjs"), leafSource("new"), "utf8");
+			const second = loadLegacyPiModule(entry);
+			expect(await reached[1].promise).toBe("new");
+			gate.resolve();
+			const [firstModule, secondModule] = await Promise.all([first, second]);
+			assert(isRecord(firstModule) && isRecord(secondModule));
+			expect(firstModule.label).toBe("old");
+			expect(secondModule.label).toBe("new");
+		} finally {
+			gate.resolve();
+			Reflect.deleteProperty(globalThis, key);
+		}
+	});
+
 	it("preserves named imports from CommonJS defineProperty and exportStar patterns", async () => {
 		const dir = await writePackage({
 			"package.json": JSON.stringify({ name: "cjs-export-helper-ext", version: "1.0.0", type: "module" }),

@@ -5,6 +5,8 @@ import {
 	bindPreparedExtensions,
 	importExtensionModule,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import type { PreparedExtension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import { __resetLegacyPiResolutionCache } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/legacy-pi-compat";
 import { buildResumeRecordCandidate, readResumeRecord } from "@oh-my-pi/pi-coding-agent/session/resume-record";
 import type { CompactionEntry, SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -188,7 +190,7 @@ it("runs a reloaded extension's reducer from the source its module hash names wh
 	const snapshot = foldSessionReducers([], new Set(), 0);
 	expect(decodeReducerState(snapshot, id)).toBe("old");
 
-	// The reload's first read of the file returns the old source and then leaves the new one on disk.
+	// The reload's first read of the file returns the old content and then leaves the new one on disk.
 	const realPath = fs.realpathSync(file);
 	const realFile = Bun.file.bind(Bun);
 	let edited = false;
@@ -196,13 +198,16 @@ it("runs a reloaded extension's reducer from the source its module hash names wh
 		const handle = realFile(target, options);
 		if (edited || target !== realPath) return handle;
 		return new Proxy(handle, {
-			get(blob, prop, receiver) {
-				if (prop !== "text") return Reflect.get(blob, prop, receiver);
+			get(blob, prop) {
+				if (prop !== "text" && prop !== "bytes") {
+					const value: unknown = Reflect.get(blob, prop);
+					return typeof value === "function" ? value.bind(blob) : value;
+				}
 				return async () => {
-					const text = await blob.text();
+					const content = prop === "text" ? await blob.text() : await blob.bytes();
 					edited = true;
 					await Bun.write(realPath, source("new"));
-					return text;
+					return content;
 				};
 			},
 		});
@@ -220,6 +225,283 @@ it("runs a reloaded extension's reducer from the source its module hash names wh
 	expect(await load()).not.toBe(oldHash);
 	expect(label()).toBe("new");
 	expect(reducerRegistry.validReducerSnapshot(snapshot)).toBe(false);
+});
+
+const sha256 = (content: Uint8Array | string): string => new Bun.CryptoHasher("sha256").update(content).digest("hex");
+
+/** A reducer whose state is the label its module was written with. */
+function labelReducerSource(id: string, label: string): string {
+	return `{
+	id: ${JSON.stringify(id)},
+	version: 1,
+	scope: "file",
+	retains: "the label its module was written with",
+	init: () => ${JSON.stringify(label)},
+	step: () => undefined,
+	read: state => state,
+	validate: state => typeof state === "string",
+}`;
+}
+
+/** Bind prepared extension `prepared` in `root` and return its module hash; the import and the binding must succeed. */
+async function bindForHash(root: TempDir, prepared: PreparedExtension): Promise<string | undefined> {
+	expect(prepared.error).toBeNull();
+	expect((await bindPreparedExtensions([prepared], root.path())).errors).toEqual([]);
+	return prepared.moduleHash;
+}
+
+// Two reloads overlap when the second reads an edited file before the first has run the source it read. The first must
+// still run its own source: if it ran the second's, it would put new reducer code under the old module hash, and a
+// state stored by the old code would be read as current. `editDependencies` edits other files of the graph alongside
+// the entry; what each load runs of them falls under the reducer's `version`, so only the entry's result is checked.
+async function expectOverlappingReloadsToRunTheirOwnSource(
+	root: TempDir,
+	file: string,
+	id: string,
+	source: (label: string) => string,
+	editDependencies: () => Promise<void> = async () => {},
+): Promise<void> {
+	const label = () => decodeReducerState(foldSessionReducers([], new Set(), 0), id);
+	await Bun.write(file, source("old"));
+	const oldHash = await bindForHash(root, await importExtensionModule(file, root.path()));
+	expect(oldHash).toBe(sha256(source("old")));
+	const snapshot = foldSessionReducers([], new Set(), 0);
+	expect(label()).toBe("old");
+
+	// Each reload stops at its read of held/package.json: it reads that file after it read the extension's source
+	// and before it runs it.
+	const manifest = fs.realpathSync(root.join("held", "package.json"));
+	const holds = [0, 1].map(() => ({ reached: Promise.withResolvers<void>(), release: Promise.withResolvers<void>() }));
+	let reads = 0;
+	const realFile = Bun.file.bind(Bun);
+	const spy = spyOn(Bun, "file").mockImplementation(((target: string | URL, options?: BlobPropertyBag) => {
+		const handle = realFile(target, options);
+		if (target !== manifest) return handle;
+		return new Proxy(handle, {
+			get(blob, prop) {
+				const hold = prop === "json" ? holds[reads] : undefined;
+				if (!hold) {
+					const value: unknown = Reflect.get(blob, prop);
+					return typeof value === "function" ? value.bind(blob) : value;
+				}
+				reads++;
+				return async () => {
+					hold.reached.resolve();
+					await hold.release.promise;
+					return blob.json();
+				};
+			},
+		});
+	}) as typeof Bun.file);
+	const startReload = async (hold: (typeof holds)[number]) => {
+		// The first load cached what it read of the dependency's package; without that cache the reload reads it again.
+		__resetLegacyPiResolutionCache();
+		const pending = importExtensionModule(file, root.path());
+		const finishedWithoutHold = await Promise.race([
+			hold.reached.promise.then(() => false),
+			pending.then(() => true),
+		]);
+		expect(finishedWithoutHold).toBe(false);
+		return { pending };
+	};
+	try {
+		const first = await startReload(holds[0]);
+		await Bun.write(file, source("new"));
+		await editDependencies();
+		const second = await startReload(holds[1]);
+
+		holds[0].release.resolve();
+		expect(await bindForHash(root, await first.pending)).toBe(oldHash);
+		expect(label()).toBe("old");
+		expect(reducerRegistry.validReducerSnapshot(snapshot)).toBe(true);
+
+		holds[1].release.resolve();
+		expect(await bindForHash(root, await second.pending)).toBe(sha256(source("new")));
+		expect(label()).toBe("new");
+		expect(reducerRegistry.validReducerSnapshot(snapshot)).toBe(false);
+	} finally {
+		for (const hold of holds) hold.release.resolve();
+		spy.mockRestore();
+	}
+}
+
+it("runs each overlapping reload of a CommonJS extension from the source its module hash names", async () => {
+	using root = TempDir.createSync("@reducer-overlap-cjs-");
+	await Bun.write(root.join("held", "package.json"), "{}\n");
+	await Bun.write(root.join("held", "dependency.cjs"), "module.exports = {};\n");
+	const id = `fixture.overlap-cjs.${root.path()}`;
+	await expectOverlappingReloadsToRunTheirOwnSource(
+		root,
+		root.join("extension.cjs"),
+		id,
+		label => `require("./held/dependency.cjs");
+module.exports = api => api.registerSessionReducer(${labelReducerSource(id, label)});
+`,
+	);
+});
+
+it("runs each overlapping reload of an extension another extension require()s from the source its module hash names", async () => {
+	using root = TempDir.createSync("@reducer-overlap-required-");
+	await Bun.write(root.join("held", "package.json"), "{}\n");
+	await Bun.write(root.join("held", "dependency.cjs"), "module.exports = {};\n");
+	const file = root.join("extension.ts");
+	const id = `fixture.overlap-required.${root.path()}`;
+	const source = (label: string) => `import "./held/dependency.cjs";
+export default api => api.registerSessionReducer(${labelReducerSource(id, label)});
+`;
+	// Another extension's require() of the file makes every later load of it take the synchronous source path.
+	await Bun.write(file, source("old"));
+	await Bun.write(root.join("requirer.ts"), `require("./extension.ts");\nexport default () => {};\n`);
+	expect((await importExtensionModule(root.join("requirer.ts"), root.path())).error).toBeNull();
+	await expectOverlappingReloadsToRunTheirOwnSource(root, file, id, source);
+});
+
+it("runs each overlapping reload of an ES module extension from the source its module hash names while its third-party dependency changes", async () => {
+	using root = TempDir.createSync("@reducer-overlap-esm-");
+	await Bun.write(root.join("package.json"), JSON.stringify({ name: "overlap-esm", type: "module" }));
+	await Bun.write(root.join("held", "package.json"), "{}\n");
+	await Bun.write(root.join("held", "dependency.cjs"), "module.exports = {};\n");
+	// Imports inside a third-party package carry no reload tag: Bun evaluates `inner` once per process.
+	await Bun.write(
+		root.join("node_modules", "outer", "package.json"),
+		JSON.stringify({ name: "outer", type: "module", main: "index.js" }),
+	);
+	await Bun.write(root.join("node_modules", "outer", "index.js"), 'export { inner } from "inner";\n');
+	await Bun.write(
+		root.join("node_modules", "inner", "package.json"),
+		JSON.stringify({ name: "inner", type: "module", main: "index.js" }),
+	);
+	await Bun.write(root.join("node_modules", "inner", "index.js"), 'export const inner = "old";\n');
+	const id = `fixture.overlap-esm.${root.path()}`;
+	await expectOverlappingReloadsToRunTheirOwnSource(
+		root,
+		root.join("extension.ts"),
+		id,
+		label => `import "./held/dependency.cjs";
+import { inner } from "outer";
+void inner;
+export default api => api.registerSessionReducer(${labelReducerSource(id, label)});
+`,
+		() => Bun.write(root.join("node_modules", "inner", "index.js"), 'export const inner = "new";\n').then(() => {}),
+	);
+});
+
+// Load-time hooks stay installed for the life of the process, and Bun asks only the first one whose filter matches a
+// path. A file another extension's graph hooked as a CommonJS dependency is therefore served by that older hook when
+// it is loaded as an extension itself; the hook must still run the bytes this load read, in the form this load gave
+// them, not a later read of the file.
+it("runs a .js extension from the bytes its module hash names when another extension's graph hooked it as CommonJS", async () => {
+	using root = TempDir.createSync("@reducer-hooked-js-");
+	// The package type makes another graph's walk take every `.js` file for CommonJS; an extension entry is not.
+	await Bun.write(root.join("package.json"), JSON.stringify({ name: "hooked-js", type: "commonjs" }));
+	const file = root.join("shared.js");
+	const id = `fixture.hooked-js.${root.path()}`;
+	const source = (label: string) =>
+		`export default api => api.registerSessionReducer(${labelReducerSource(id, label)});\n`;
+	await Bun.write(file, source("old"));
+	// The other extension reaches the file only through an import it never runs, so it never evaluates it.
+	await Bun.write(
+		root.join("importer.ts"),
+		'export const later = () => import("./shared.js");\nexport default () => {};\n',
+	);
+	expect((await importExtensionModule(root.join("importer.ts"), root.path())).error).toBeNull();
+
+	// The load's read of the file returns the old content and then leaves the new one on disk.
+	const realPath = fs.realpathSync(file);
+	const realFile = Bun.file.bind(Bun);
+	let edited = false;
+	const spy = spyOn(Bun, "file").mockImplementation(((target: string | URL, options?: BlobPropertyBag) => {
+		const handle = realFile(target, options);
+		if (edited || target !== realPath) return handle;
+		return new Proxy(handle, {
+			get(blob, prop) {
+				if (prop !== "text" && prop !== "bytes") {
+					const value: unknown = Reflect.get(blob, prop);
+					return typeof value === "function" ? value.bind(blob) : value;
+				}
+				return async () => {
+					const content = prop === "text" ? await blob.text() : await blob.bytes();
+					edited = true;
+					await Bun.write(realPath, source("new"));
+					return content;
+				};
+			},
+		});
+	}) as typeof Bun.file);
+	let prepared: PreparedExtension;
+	try {
+		prepared = await importExtensionModule(file, root.path());
+	} finally {
+		spy.mockRestore();
+	}
+	expect(edited).toBe(true);
+	expect(await bindForHash(root, prepared)).toBe(sha256(source("old")));
+	expect(decodeReducerState(foldSessionReducers([], new Set(), 0), id)).toBe("old");
+});
+
+it("hashes the exact bytes of an extension whose file starts with a byte-order mark", async () => {
+	using root = TempDir.createSync("@reducer-bom-");
+	const file = root.join("extension.ts");
+	const id = `fixture.bom.${root.path()}`;
+	const bytes = Buffer.concat([
+		Buffer.from([0xef, 0xbb, 0xbf]),
+		Buffer.from(`export default api => api.registerSessionReducer(${labelReducerSource(id, "bom")});\n`),
+	]);
+	await Bun.write(file, bytes);
+	expect(await bindForHash(root, await importExtensionModule(file, root.path()))).toBe(sha256(bytes));
+	expect(decodeReducerState(foldSessionReducers([], new Set(), 0), id)).toBe("bom");
+});
+
+it("loads .ts, .cjs and .js extensions cold, again and in overlapping parallel loads, each under the hash of its bytes", async () => {
+	using root = TempDir.createSync("@reducer-entry-kinds-");
+	await Bun.write(root.join("package.json"), JSON.stringify({ name: "entry-kinds" }));
+	await Bun.write(root.join("esm", "package.json"), JSON.stringify({ name: "entry-kinds-esm", type: "module" }));
+	const files = [
+		{ file: root.join("typescript.ts"), source: "export default (api: unknown) => { void api; };\n" },
+		{ file: root.join("commonjs.cjs"), source: "module.exports = api => { void api; };\n" },
+		{ file: root.join("untyped.js"), source: "export default function (api) { void api; }\n" },
+		{ file: root.join("esm", "module.js"), source: "export default function (api) { void api; }\n" },
+	].map(({ file, source }) => ({ file, source, hash: sha256(source) }));
+	for (const { file, source } of files) await Bun.write(file, source);
+	const loadAll = (entries: typeof files) =>
+		Promise.all(
+			entries.map(async ({ file, hash }) => {
+				const prepared = await importExtensionModule(file, root.path());
+				expect(prepared.error).toBeNull();
+				expect(prepared.moduleHash).toBe(hash);
+			}),
+		);
+
+	for (const entry of files) await loadAll([entry]);
+	for (const entry of files) await loadAll([entry]);
+	await loadAll([...files, ...files, ...files]);
+});
+
+// A hook another plugin registered first serves the entry in place of the extension graph's hooks, so the code that
+// runs is not the bytes the load read. The load must fail rather than report those bytes' hash.
+it("fails the load instead of naming bytes it did not run when a hook outside the extension graph serves the entry", async () => {
+	using root = TempDir.createSync("@reducer-foreign-hook-");
+	const file = root.join("extension.ts");
+	await Bun.write(file, "export default () => {};\n");
+	const realPath = fs.realpathSync(file);
+	// The hook matches only this fixture's path, so it changes nothing else in the process it stays registered in.
+	Bun.plugin({
+		name: `fixture-foreign-entry-hook:${realPath}`,
+		setup(build) {
+			build.onLoad({ filter: new RegExp(`^${RegExp.escape(realPath)}\\?mtime=\\d+$`), namespace: "file" }, () => ({
+				contents: "export default () => {};\n",
+				loader: "ts",
+			}));
+		},
+	});
+
+	const prepared = await importExtensionModule(file, root.path());
+
+	expect(prepared.factory).toBeNull();
+	expect(prepared.moduleHash).toBeUndefined();
+	expect(prepared.error).toBe(
+		`Failed to load extension: Extension entry ${realPath} did not load from the bytes this load read`,
+	);
 });
 
 it("preserves first branch times, including numeric keys, prototype names and nonfinite ledger values", () => {
