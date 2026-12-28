@@ -17,17 +17,28 @@ import {
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { nextTurn, until } from "../helpers/refusing-session-stores";
 
-/** An in-memory backend whose writes to `failing` fail while it is set. */
+/** An in-memory backend whose writes to `failing` fail while it is set, and whose appends to `held` wait for `release()`. */
 class PathFailingBackend implements SessionStorageBackend {
 	failing: string | undefined;
 	/** Writes it failed. */
 	refused = 0;
+	/** Appends to this path wait until {@link release}. */
+	held: string | undefined;
+	/** Appends to `held` waiting now. */
+	holding = 0;
+	readonly #gate = Promise.withResolvers<void>();
 	readonly files = new Map<string, string>();
 
 	#write(path: string): void {
 		if (path !== this.failing) return;
 		this.refused++;
 		throw new Error(`the store refused a write to ${path}`);
+	}
+
+	/** Let the held appends land. */
+	release(): void {
+		this.held = undefined;
+		this.#gate.resolve();
 	}
 
 	init(): Promise<void> {
@@ -53,6 +64,11 @@ class PathFailingBackend implements SessionStorageBackend {
 	}
 
 	async append(path: string, line: string): Promise<void> {
+		if (path === this.held) {
+			this.holding++;
+			await this.#gate.promise;
+			this.holding--;
+		}
 		this.#write(path);
 		this.files.set(path, (this.files.get(path) ?? "") + line);
 	}
@@ -204,5 +220,39 @@ describe("IndexedSessionStorage.drain", () => {
 
 		await expect(storage.drain(childFile)).rejects.toThrow(`the store refused a write to ${childFile}`);
 		backend.failing = undefined;
+	});
+});
+
+describe("IndexedSessionStorage.drain of one path", () => {
+	it("waits for that path's writes only, never for another path's write still on the wire", async () => {
+		// If this regresses, a drain of one session waits until no session of the store has a write in flight. With
+		// many sessions writing to one store, each write retried after the server ended it for idleness, that moment
+		// need not come, and a read or an open that drains its own session never returns.
+		const { backend, storage } = await indexedStore();
+		const a = "/sessions/a.jsonl";
+		const b = "/sessions/b.jsonl";
+		await storage.writeTextAtomic(a, "a\n");
+		await storage.writeTextAtomic(b, "b\n");
+		backend.held = b;
+		storage.openWriter(b).appendSync?.("b, held\n");
+		await until(() => backend.holding > 0, "the append to b reaching the backend");
+		await storage.openWriter(a).append("a, later\n");
+
+		const settled = new Set<string>();
+		const drainA = storage.drain(a).then(() => settled.add("a"));
+		const drainB = storage.drain(b).then(() => settled.add("b"));
+		const drainAll = storage.drain().then(() => settled.add("all"));
+		try {
+			await until(() => settled.has("a"), "the drain of a while b's append is on the wire");
+			// b's own drain, and a drain of every path, still wait for b's append.
+			await nextTurn();
+			expect([...settled]).toEqual(["a"]);
+		} finally {
+			backend.release();
+			await Promise.all([drainA, drainB, drainAll]);
+		}
+		expect([...settled].sort()).toEqual(["a", "all", "b"]);
+		expect(backend.files.get(a)).toBe("a\na, later\n");
+		expect(backend.files.get(b)).toBe("b\nb, held\n");
 	});
 });
