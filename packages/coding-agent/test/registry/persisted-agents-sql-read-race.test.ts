@@ -13,7 +13,10 @@
 import { describe, expect, it, spyOn } from "bun:test";
 import * as path from "node:path";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
+import {
+	registerPersistedSubagents,
+	waitForPersistedMetadataForTests,
+} from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import { line, MiB, type PartRace, partRace, raceAfterFirstChunk, TIMESTAMP } from "../session/chunked-read-race";
 import { LEASE_BACKENDS, type LeaseDb, openLeaseDb, STILL } from "../session/sql-session-lease-fixture";
 
@@ -126,6 +129,8 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				race.arm(() => rewrite(body("reviewer", "b")));
 
 				await registerPersistedSubagents(registry, sessionFile, { hydrateHistory: false, storage: reader });
+				// A transcript this large is registered from the store's index and read after the scan.
+				await waitForPersistedMetadataForTests();
 
 				expect(race.ran).toBe(true);
 				expect(["scout", "reviewer"]).toContain(registry.get("Worker")?.history?.agent ?? "no row");

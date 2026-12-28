@@ -12,11 +12,13 @@
 import { type IrcDeliveryReceipt, type IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
 import { logger, Snowflake } from "@oh-my-pi/pi-utils";
 import { type AgentLifecycleApi, AgentLifecycleManager } from "../registry/agent-lifecycle";
-import { AgentRegistry, type AgentRegistryApi, isLive, MAIN_AGENT_ID } from "../registry/agent-registry";
+import { type AgentRef, AgentRegistry, type AgentRegistryApi, isLive, MAIN_AGENT_ID } from "../registry/agent-registry";
 import {
 	type PersistedJournalAliasMatch,
 	persistedJournalAliasMatcher,
+	recipientReplacedNote,
 	samePersistedPeer,
+	sameTranscriptAgent,
 	suppressedTranscriptNote,
 } from "../registry/persisted-agents";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
@@ -83,7 +85,13 @@ interface InFlightSend {
 /** Mailbox cap per agent; oldest messages are dropped beyond it. */
 const MAILBOX_CAP = 100;
 
-export type IrcSend = Omit<IrcMessage, "id" | "ts"> & { sequence?: number };
+/**
+ * `expectGeneration`: the {@link AgentRef.generation} of the recipient the sender chose. The bus takes that
+ * ref when the send reaches it, and a send that waits (behind earlier sends, or for the agent to park)
+ * delivers only to it or to a later generation of its transcript (a killed agent reopened): another agent
+ * that took the name meanwhile, another tree's or another store's, is not the one the sender chose.
+ */
+export type IrcSend = Omit<IrcMessage, "id" | "ts"> & { sequence?: number; expectGeneration?: number };
 
 export interface UnansweredSend {
 	to: string;
@@ -279,15 +287,22 @@ export class IrcBus implements IrcBusApi {
 	 * sent to that agent, so delivery, the receipt and the reply bookkeeping
 	 * all name the agent that received it.
 	 */
-	async send({ sequence, ...msg }: IrcSend, orderedSignal?: AbortSignal): Promise<IrcDeliveryReceipt> {
+	async send(
+		{ sequence, expectGeneration, ...msg }: IrcSend,
+		orderedSignal?: AbortSignal,
+	): Promise<IrcDeliveryReceipt> {
 		const queued = sequence === undefined ? undefined : this.#queuedSends.get(sequence);
 		const leg = queued?.from === msg.from ? queued.targets.get(msg.to) : undefined;
 		if (sequence !== undefined && !leg) {
 			return { to: msg.to, outcome: "failed", error: "Message reservation has closed." };
 		}
 		try {
-			const resolved = this.#registry.get(msg.to)?.id ?? msg.to;
+			const current = this.#registry.get(msg.to);
+			const resolved = current?.id ?? msg.to;
 			if (resolved !== msg.to && resolved === msg.from) return ownTranscriptRefusal(msg.to, resolved);
+			// The ref the sender chose, while the name still gives it; null when another took the name already.
+			const chosen =
+				expectGeneration === undefined ? undefined : current?.generation === expectGeneration ? current : null;
 			const message: IrcMessage = { ...msg, to: resolved, id: Snowflake.next(), ts: queued?.at ?? Date.now() };
 			const mark: SendMark = { ts: message.ts, seq: sequence ?? ++this.#sendSeq };
 			const flight: InFlightSend = { from: message.from, to: message.to, fromForgotten: false, toForgotten: false };
@@ -295,7 +310,7 @@ export class IrcBus implements IrcBusApi {
 			let receipt: IrcDeliveryReceipt;
 			try {
 				if (leg) await this.#waitForEarlierSends(message, mark.seq, leg);
-				receipt = await this.#deliver(message, flight, orderedSignal);
+				receipt = await this.#deliver(message, flight, orderedSignal, chosen);
 			} finally {
 				this.#inFlight.delete(flight);
 			}
@@ -575,6 +590,7 @@ export class IrcBus implements IrcBusApi {
 		incoming: IrcMessage,
 		flight: InFlightSend,
 		orderedSignal?: AbortSignal,
+		chosen?: AgentRef | null,
 	): Promise<IrcDeliveryReceipt> {
 		orderedSignal?.throwIfAborted();
 		let message = incoming;
@@ -587,6 +603,9 @@ export class IrcBus implements IrcBusApi {
 					suppressedTranscriptNote(message.to) ??
 					`Unknown agent "${message.to}" — check the subagent roster or read history:// for known peers.`,
 			};
+		}
+		if (chosen !== undefined && !(chosen && sameTranscriptAgent(chosen, ref))) {
+			return { to: message.to, outcome: "failed", error: recipientReplacedNote(message.to) };
 		}
 		// Advisor refs are observability-only transcripts, never messageable peers.
 		if (ref.kind === "advisor") {
@@ -616,7 +635,8 @@ export class IrcBus implements IrcBusApi {
 		let live: AgentSessionHandle | undefined;
 		if (needsLifecycleGate) {
 			try {
-				const target = await lifecycle.ensureLiveTarget(message.to);
+				// A park it waits for can end with another agent under the name: the lifecycle checks it again.
+				const target = await lifecycle.ensureLiveTarget(message.to, chosen ? { expectedAgent: chosen } : undefined);
 				revived = target.revived;
 				live = target.session;
 				// The lifecycle can answer under another id: a ref left on the
@@ -638,10 +658,10 @@ export class IrcBus implements IrcBusApi {
 			}
 		}
 
-		if (!orderedSignal) return this.#handOff(message, flight, revived, live);
+		if (!orderedSignal) return this.#handOff(message, flight, revived, live, chosen);
 		return inOrder(this.#deliveryTails, JSON.stringify([message.from, message.to]), () => {
 			orderedSignal.throwIfAborted();
-			return this.#handOff(message, flight, revived, live);
+			return this.#handOff(message, flight, revived, live, chosen);
 		});
 	}
 
@@ -650,7 +670,14 @@ export class IrcBus implements IrcBusApi {
 		flight: InFlightSend,
 		revived: boolean,
 		live?: AgentSessionHandle,
+		chosen?: AgentRef | null,
 	): Promise<IrcDeliveryReceipt> {
+		// No session from the lifecycle, and maybe after earlier deliveries: another agent that holds the name
+		// now is not the recipient the sender chose.
+		const named = live ? undefined : this.#registry.get(message.to);
+		if (named !== undefined && chosen && !sameTranscriptAgent(chosen, named)) {
+			return { to: message.to, outcome: "failed", error: recipientReplacedNote(message.to) };
+		}
 		// A pending `wait` from the recipient consumes the message directly —
 		// it is returned from their irc tool call and never hits the inbox or
 		// the session injection path.
@@ -661,7 +688,7 @@ export class IrcBus implements IrcBusApi {
 			return { to: message.to, outcome: revived ? "revived" : "injected" };
 		}
 
-		const session = live ?? this.#registry.get(message.to)?.session;
+		const session = live ?? named?.session;
 		if (!session) {
 			return { to: message.to, outcome: "failed", error: `Agent "${message.to}" has no live session.` };
 		}

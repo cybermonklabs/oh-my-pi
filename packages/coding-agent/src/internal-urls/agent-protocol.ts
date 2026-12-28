@@ -27,8 +27,9 @@ import { formatDuration, isEnoent, prompt } from "@oh-my-pi/pi-utils";
 import { type AgentRef, AgentRegistry, type AgentRegistryApi } from "../registry/agent-registry";
 import {
 	lookOnceMore,
-	resolveRosterRoot,
 	type RosterLookupScope,
+	resolveRosterRootWithin,
+	rosterCallBound,
 	sessionFileBelongsToRoot,
 	settledRosterRevision,
 } from "../registry/persisted-agents";
@@ -206,7 +207,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		const params = { to, message: content, progress };
 		const result = session.asyncJobManager
 			? enqueueSend(session.asyncJobManager, deps, params)
-			: await executeSend(deps, params);
+			: await executeSend(deps, params, context?.signal);
 		return {
 			content: [
 				{
@@ -381,9 +382,11 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		const globalRegistry = AgentRegistry.global();
 		const registry = context?.agentRegistry ?? globalRegistry;
 		const storage = context?.storage ?? defaultSessionStorage();
-		const scope: RosterLookupScope = { sessionFile: context?.sessionFile, storage };
+		// One bound for the root lookup and the look that may wait for the roster.
+		const bound = rosterCallBound(context?.signal);
+		const scope: RosterLookupScope = { sessionFile: context?.sessionFile, storage, bound };
 		const rootSessionFile = scope.sessionFile
-			? await resolveRosterRoot(globalRegistry, scope.sessionFile, scope.storage)
+			? await resolveRosterRootWithin(globalRegistry, scope.sessionFile, scope.storage, bound)
 			: undefined;
 		const preferredDir = rootSessionFile?.slice(0, -".jsonl".length);
 		let scan: OutputScan | undefined;

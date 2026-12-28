@@ -26,7 +26,8 @@ import {
 	ensurePersistedRoster,
 	isCurrentSessionRosterRef,
 	lookOnceMore,
-	resolveRosterRoot,
+	resolveRosterRootWithin,
+	rosterCallBound,
 	settledRosterRevision,
 } from "../registry/persisted-agents";
 import { formatSessionHistoryMarkdown } from "../session/session-history-format";
@@ -448,7 +449,11 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 
 		const registry = AgentRegistry.global();
 		const sessionFile = context?.sessionFile;
-		const rootSessionFile = sessionFile ? await resolveRosterRoot(registry, sessionFile, storage) : undefined;
+		// One bound for the root lookup and the look that may wait for the roster.
+		const bound = rosterCallBound(context?.signal);
+		const rootSessionFile = sessionFile
+			? await resolveRosterRootWithin(registry, sessionFile, storage, bound)
+			: undefined;
 		const preferredArtifactDir = rootSessionFile?.slice(0, -".jsonl".length);
 		const exact = await lookOnceMore(
 			registry,
@@ -468,7 +473,7 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 				}
 				return undefined;
 			},
-			{ sessionFile, storage },
+			{ sessionFile, storage, bound },
 		);
 		if (exact) return { ref: exact, preferredArtifactDir, storage };
 
@@ -623,7 +628,13 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		// The index includes parked transcripts that have not been registered yet.
 		const rootSessionFile =
 			!seanceDir && context?.sessionFile
-				? await ensurePersistedRoster(registry, context.sessionFile, storage)
+				? await ensurePersistedRoster(
+						registry,
+						context.sessionFile,
+						storage,
+						false,
+						rosterCallBound(context.signal),
+					)
 				: undefined;
 		const refs = seanceDir ? [] : registry.list().filter(ref => ref.kind !== "advisor");
 		const preferredArtifactDir = rootSessionFile?.slice(0, -".jsonl".length);

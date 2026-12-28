@@ -2,7 +2,11 @@ import { expect, it, spyOn } from "bun:test";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import { ensurePersistedRoster, registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
+import {
+	ensurePersistedRoster,
+	registerPersistedSubagents,
+	waitForPersistedMetadataForTests,
+} from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import { ReadTool, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -241,6 +245,8 @@ it("reads a parked SQL transcript whose init lies past its first MiB a window at
 		});
 		try {
 			await registerPersistedSubagents(registry, root, { hydrateHistory: false, storage });
+			// A transcript this large is registered from the store's index and read after the scan.
+			await waitForPersistedMetadataForTests();
 			expect(registry.get("WindowWorker")?.activity).toBe("Review the change.");
 			// The header, the pad and the init, not the 6 MiB after the init.
 			expect(parserBytes).toBeLessThan(3 * 1024 * 1024);
@@ -252,11 +258,14 @@ it("reads a parked SQL transcript whose init lies past its first MiB a window at
 	}
 });
 
-it("lets the next roster call read again a transcript that changed size through every window retry", async () => {
+it("reads again, after the others, a transcript that changed size through every window retry", async () => {
 	using dir = TempDir.createSync("@omp-roster-window-raced-");
 	const cwd = dir.path();
 	const root = path.join(cwd, "root.jsonl");
-	const child = path.join(root.slice(0, -".jsonl".length), "WindowWorker.jsonl");
+	const agentDir = root.slice(0, -".jsonl".length);
+	// The scan meets the raced transcript first: its retry must wait for the steady one.
+	const child = path.join(agentDir, "RacedWorker.jsonl");
+	const steady = path.join(agentDir, "SteadyWorker.jsonl");
 	const timestamp = "2026-11-25T00:00:00.000Z";
 	const header = (sessionId: string) =>
 		JSON.stringify({ type: "session", version: CURRENT_SESSION_VERSION, id: sessionId, timestamp, cwd });
@@ -279,14 +288,29 @@ it("lets the next roster call read again a transcript that changed size through 
 		tools: ["read"],
 	});
 	const journal = `${[header(crypto.randomUUID()), pad, init].join("\n")}\n`;
+	// Past a header's size, so its read is deferred too; its init lies in its first read.
+	const steadyInit = JSON.stringify({ ...JSON.parse(init), parentId: null, task: "Hold steady." });
+	const steadyBody = JSON.stringify({
+		type: "custom",
+		customType: "pad",
+		id: "body",
+		parentId: "init",
+		timestamp,
+		data: "s".repeat(32 * 1024),
+	});
+	const steadyJournal = `${[header(crypto.randomUUID()), steadyInit, steadyBody].join("\n")}\n`;
 	const client = new SQL("sqlite::memory:");
 	try {
 		const storage = await SqlSessionStorage.create({ client });
 		await storage.writeText(root, `${header(crypto.randomUUID())}\n`);
 		await storage.writeText(child, journal);
+		await storage.writeText(steady, steadyJournal);
 		const readTextFrom = storage.readTextFrom.bind(storage);
+		const readTextSlices = storage.readTextSlices.bind(storage);
 		let attempts = 0;
 		let windowOfAttempt = 0;
+		// How many reads of the raced transcript had started when the steady one was read.
+		let attemptsAtSteadyRead: number | undefined;
 		const windows = spyOn(storage, "readTextFrom").mockImplementation(async (file, offset, maxBytes) => {
 			const read = await readTextFrom(file, offset, maxBytes);
 			if (file !== child) return read;
@@ -298,16 +322,28 @@ it("lets the next roster call read again a transcript that changed size through 
 			// The second window of each of the first four reads sees another size, as a rewrite between two windows does.
 			return attempts <= 4 && windowOfAttempt === 2 ? { ...read, size: read.size + 1 } : read;
 		});
+		// The raced transcript's reads wait for the scan to queue both rows, as a scan of many transcripts does.
+		const scanned = Promise.withResolvers<void>();
+		const slices = spyOn(storage, "readTextSlices").mockImplementation(async (file, ...rest) => {
+			if (file === child) await scanned.promise;
+			if (file === steady) attemptsAtSteadyRead ??= attempts;
+			return readTextSlices(file, ...rest);
+		});
 		try {
 			const registry = new AgentRegistry();
 			await ensurePersistedRoster(registry, root, storage);
-			// The first read and its three retries all met a change.
-			expect(attempts).toBe(4);
-			// Reads are stable again: the next roster call reads the transcript again instead of keeping the first scan.
-			await ensurePersistedRoster(registry, root, storage);
-			expect(registry.get("WindowWorker")?.activity).toBe("Review the change.");
+			scanned.resolve();
+			await waitForPersistedMetadataForTests();
+			// The first read and its three retries all met a change; the read after them found it stable.
+			expect(attempts).toBe(5);
+			// That read waited for the rest of the queue: the steady transcript was read after the first four reads.
+			expect(attemptsAtSteadyRead).toBe(4);
+			expect(registry.get("RacedWorker")?.activity).toBe("Review the change.");
+			expect(registry.get("SteadyWorker")?.activity).toBe("Hold steady.");
 		} finally {
+			scanned.resolve();
 			windows.mockRestore();
+			slices.mockRestore();
 		}
 	} finally {
 		await client.end();
@@ -368,6 +404,7 @@ it("reads each byte past a parked SQL transcript's first MiB once", async () => 
 		try {
 			const registry = new AgentRegistry();
 			await registerPersistedSubagents(registry, root, { hydrateHistory: false, storage });
+			await waitForPersistedMetadataForTests();
 			expect(registry.get("WindowOnceWorker")?.activity).toBe("Review the change.");
 			// Each byte through the init once, and at most one 1 MiB window past it.
 			expect(windowBytes).toBeLessThan(Buffer.byteLength(throughInit) + 1024 * 1024);
@@ -427,6 +464,7 @@ it("assembles an init that a window read cuts inside a character", async () => {
 		await client`DELETE FROM omp_session_files_parts WHERE path = ${child}`;
 		const registry = new AgentRegistry();
 		await registerPersistedSubagents(registry, root, { hydrateHistory: false, storage });
+		await waitForPersistedMetadataForTests();
 		// A lost line start leaves no init; a character read twice or not at all puts U+FFFD in the task.
 		expect(registry.get("WindowCutWorker")?.activity).toBe(task.slice(0, 1_000));
 	} finally {
@@ -483,6 +521,7 @@ it("keeps a U+FEFF of the transcript that a window read starts at", async () => 
 		await client`DELETE FROM omp_session_files_parts WHERE path = ${child}`;
 		const registry = new AgentRegistry();
 		await registerPersistedSubagents(registry, root, { hydrateHistory: false, storage });
+		await waitForPersistedMetadataForTests();
 		// The summary turns the U+FEFF, white space to it, into a space; a read that takes it for a byte order mark drops it.
 		expect(registry.get("WindowBomWorker")?.activity).toBe(task.replace("\uFEFF", " ").slice(0, 1_000));
 	} finally {

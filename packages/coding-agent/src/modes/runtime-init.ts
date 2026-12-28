@@ -225,9 +225,11 @@ export function createExtensionAgentActions(
 			// transition mid-scan stops it from registering (and thus attributing
 			// to this scope) anything more from the now-foreign transcript.
 			if (scanEligible && (priorRef === undefined || stale)) {
+				// The revive needs the ref, not the cost and model of every other subagent of the tree.
 				await registerPersistedSubagents(registry, parentSessionFile, {
 					rootParentId: scopeAgentId,
 					shouldContinue: ownsCurrentTranscript,
+					hydrateHistory: false,
 				});
 			}
 			// Revalidate after the scan: a scan the predicate above cut short can

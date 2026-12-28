@@ -41,6 +41,7 @@ import { type AgentRef, AgentRegistry, type RegisterInput, type RegistryListener
 import {
 	ensurePersistedRoster,
 	noteRemoteWriterChange,
+	RosterLoadingError,
 	rosterLookupMark,
 	rosterLookupWait,
 	rosterRestorePending,
@@ -106,6 +107,8 @@ function registerSessionErrors(): void {
 	registerRpcError("SessionBusyError", message => Object.assign(new SessionBusyError("continue"), { message }));
 	// A worker's warm reviver throws it to main's lifecycle, which then revives cold.
 	registerRpcError("WarmReviveInputsMissingError", message => new WarmReviveInputsMissingError(message));
+	// Main's roster wait for a worker's lookup ends past the bound: the worker's send tells it from other faults.
+	registerRpcError("RosterLoadingError", message => new RosterLoadingError(message));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

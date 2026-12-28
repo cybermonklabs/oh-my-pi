@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { MessageChannel, type MessagePort } from "node:worker_threads";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { AgentRegistry, type AgentRegistryApi } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 // The SDK first, as the session runtime loads it: the thread services below import it back.
@@ -8,6 +9,7 @@ import "@oh-my-pi/pi-coding-agent/sdk";
 import {
 	ensurePersistedRoster,
 	lookOnceMore,
+	RosterLoadingError,
 	settledRosterRevision,
 	waitForPersistedRosterRefresh,
 } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
@@ -23,8 +25,20 @@ import {
 	setDefaultSessionStorage,
 	tryAcquireSessionLease,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import type { RemoteObject } from "@oh-my-pi/pi-coding-agent/thread/rpc";
-import { MainSessionBridge, serveRegistry } from "@oh-my-pi/pi-coding-agent/thread/services/agents";
+import type { WorkerThreadLink } from "@oh-my-pi/pi-coding-agent/thread/protocol";
+import {
+	type RemoteObject,
+	type RpcApi,
+	type RpcEndpoint,
+	type RpcFrame,
+	RpcLink,
+	type RpcMethod,
+} from "@oh-my-pi/pi-coding-agent/thread/rpc";
+import {
+	agentsThreadService,
+	MainSessionBridge,
+	serveRegistry,
+} from "@oh-my-pi/pi-coding-agent/thread/services/agents";
 import type { AgentRegistryProtocol } from "@oh-my-pi/pi-coding-agent/thread/services/agents-protocol";
 import { RemoteAgentRegistry } from "@oh-my-pi/pi-coding-agent/thread/services/agents-remote";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -78,9 +92,14 @@ async function buildLargeTree(tempDir: TempDir): Promise<{ rootFile: string; cou
 
 /**
  * A worker thread's proxy of `main`, its calls served in place by main's side
- * of the link; `calls` records each method the proxy calls.
+ * of the link; `calls` records each method the proxy calls. `hold` keeps an
+ * asynchronous call from reaching main until the promise it returns settles.
  */
-function workerProxyOf(main: AgentRegistry, calls: string[] = []): RemoteAgentRegistry {
+function workerProxyOf(
+	main: AgentRegistry,
+	calls: string[] = [],
+	hold?: (method: string) => Promise<void> | undefined,
+): RemoteAgentRegistry {
 	const serve = serveRegistry({} as never) as unknown as Record<
 		string,
 		(target: AgentRegistry, ...args: unknown[]) => unknown
@@ -91,7 +110,10 @@ function workerProxyOf(main: AgentRegistry, calls: string[] = []): RemoteAgentRe
 	};
 	const remote = {
 		id: 1,
-		call: async (method: string, ...args: unknown[]) => invoke(method, args),
+		call: async (method: string, ...args: unknown[]) => {
+			await hold?.(method);
+			return invoke(method, args);
+		},
 		callSync: (method: string, ...args: unknown[]) => invoke(method, args),
 		notify: (method: string, ...args: unknown[]) => {
 			invoke(method, args);
@@ -119,6 +141,17 @@ function rosterIds(registry: AgentRegistryApi): string[] {
 		.list()
 		.map(ref => ref.id)
 		.sort();
+}
+
+function portEndpoint(port: MessagePort): RpcEndpoint {
+	return {
+		send: frame => port.postMessage(frame),
+		listen: handler => {
+			const listener = (frame: RpcFrame): void => handler(frame);
+			port.on("message", listener);
+			return () => port.off("message", listener);
+		},
+	};
 }
 
 describe("a subagent worker's roster", () => {
@@ -168,6 +201,167 @@ describe("a subagent worker's roster", () => {
 		using worker = workerProxyOf(main);
 		const found = await lookOnceMore(worker, () => worker.get("Sibling"), { sessionFile: rootFile });
 		expect(found?.sessionFile).toBe(siblingFile);
+	}, 30_000);
+
+	it("ends a worker's bounded roster call at its deadline while the main thread's call for it waits", async () => {
+		using tempDir = TempDir.createSync("@omp-worker-roster-bound-");
+		const dir = tempDir.path();
+		const rootFile = await writeTranscript(dir, "root", dir);
+		// Main finds the root of the worker's tree first; hold that.
+		const gate = Promise.withResolvers<void>();
+		const real = FileSessionStorage.prototype.exists;
+		const exists = spyOn(FileSessionStorage.prototype, "exists").mockImplementation(async function (
+			this: FileSessionStorage,
+			file: string,
+		) {
+			await gate.promise;
+			return Reflect.apply(real, this, [file]);
+		});
+		try {
+			using worker = workerProxyOf(main);
+			const call = ensurePersistedRoster(worker, rootFile, undefined, false, { deadline: performance.now() + 100 });
+			// The bound is real time: a hung call is told from a bounded one by the clock.
+			const outcome = await Promise.race([
+				call.then(
+					() => "answered",
+					(error: unknown) => error,
+				),
+				Bun.sleep(3_000).then(() => "pending"),
+			]);
+			expect(outcome).toBeInstanceOf(RosterLoadingError);
+		} finally {
+			exists.mockRestore();
+			gate.resolve();
+		}
+	}, 30_000);
+
+	it("brings a roster wait that passed its bound across a worker link as RosterLoadingError", async () => {
+		type ProbeApi = { probe: RpcMethod<[], void> };
+		const pair = new MessageChannel();
+		const mainLink = new RpcLink<ProbeApi, RpcApi>(portEndpoint(pair.port1), { name: "main" });
+		const workerLink = new RpcLink<RpcApi, ProbeApi>(portEndpoint(pair.port2), { name: "worker" });
+		try {
+			// The agents service registers the errors a worker's roster calls get back from main.
+			agentsThreadService.installWorker?.(workerLink as unknown as WorkerThreadLink);
+			mainLink.handle("probe", () => {
+				throw new RosterLoadingError(undefined, "/sessions/root.jsonl");
+			});
+			const error = await workerLink.call("probe").then(
+				() => undefined,
+				(failure: unknown) => failure,
+			);
+			expect(error).toBeInstanceOf(RosterLoadingError);
+			expect((error as RosterLoadingError).rootSessionFile).toBe("/sessions/root.jsonl");
+		} finally {
+			mainLink.close();
+			workerLink.close();
+			pair.port1.close();
+		}
+	});
+
+	it("ends a worker's look at its call's deadline when main's answer does not come", async () => {
+		using tempDir = TempDir.createSync("@omp-worker-roster-reply-");
+		const dir = tempDir.path();
+		const rootFile = await writeTranscript(dir, "root", dir);
+		await ensurePersistedRoster(main, rootFile);
+		// Main has not answered the worker's wait, or its answer is still on the link.
+		const gate = Promise.withResolvers<void>();
+		using worker = workerProxyOf(main, [], method => (method === "rosterLookupWait" ? gate.promise : undefined));
+		try {
+			const look = lookOnceMore(worker, () => undefined, {
+				sessionFile: rootFile,
+				bound: { deadline: performance.now() + 100 },
+			});
+			// The bound is real time: a hung look is told from a bounded one by the clock.
+			const outcome = await Promise.race([
+				look.then(
+					() => "answered",
+					(error: unknown) => error,
+				),
+				Bun.sleep(3_000).then(() => "pending"),
+			]);
+			expect(outcome).toBeInstanceOf(RosterLoadingError);
+		} finally {
+			gate.resolve();
+		}
+	}, 30_000);
+
+	it("asks main nothing for a worker's look whose call's deadline passed, and leaves no late failure unhandled", async () => {
+		using tempDir = TempDir.createSync("@omp-worker-roster-expired-");
+		const dir = tempDir.path();
+		const rootFile = await writeTranscript(dir, "root", dir);
+		await ensurePersistedRoster(main, rootFile);
+		// Main's answer to a wait, were one asked for, fails once the gate opens.
+		const gate = Promise.withResolvers<void>();
+		let asked = 0;
+		using worker = workerProxyOf(main, [], method => {
+			if (method !== "rosterLookupWait") return undefined;
+			asked++;
+			return gate.promise.then(() => {
+				throw new Error("main's late failure");
+			});
+		});
+		const unhandled: unknown[] = [];
+		const onUnhandled = (reason: unknown) => {
+			unhandled.push(reason);
+		};
+		process.on("unhandledRejection", onUnhandled);
+		try {
+			// The call's other waits spent its deadline before this look.
+			const outcome = await lookOnceMore(worker, () => undefined, {
+				sessionFile: rootFile,
+				bound: { deadline: performance.now() - 1 },
+			}).then(
+				() => "answered",
+				(error: unknown) => error,
+			);
+			expect(outcome).toBeInstanceOf(RosterLoadingError);
+			expect(asked).toBe(0);
+			gate.resolve();
+			// A rejection nobody handles is reported a turn after it settles.
+			await Bun.sleep(50);
+			expect(unhandled).toEqual([]);
+		} finally {
+			gate.resolve();
+			process.off("unhandledRejection", onUnhandled);
+		}
+	}, 30_000);
+
+	it("leaves no late failure of main's roster call unhandled when the worker's call's deadline had passed", async () => {
+		using tempDir = TempDir.createSync("@omp-worker-roster-late-ensure-");
+		const dir = tempDir.path();
+		const rootFile = await writeTranscript(dir, "root", dir);
+		// Main's answer to the worker's roster call fails once the gate opens.
+		const gate = Promise.withResolvers<void>();
+		using worker = workerProxyOf(main, [], method =>
+			method === "rosterEnsure"
+				? gate.promise.then(() => {
+						throw new Error("main's late failure");
+					})
+				: undefined,
+		);
+		const unhandled: unknown[] = [];
+		const onUnhandled = (reason: unknown) => {
+			unhandled.push(reason);
+		};
+		process.on("unhandledRejection", onUnhandled);
+		try {
+			// The call's other waits spent its deadline before this roster call.
+			const outcome = await ensurePersistedRoster(worker, rootFile, undefined, false, {
+				deadline: performance.now() - 1,
+			}).then(
+				() => "answered",
+				(error: unknown) => error,
+			);
+			expect(outcome).toBeInstanceOf(RosterLoadingError);
+			gate.resolve();
+			// A rejection nobody handles is reported a turn after it settles.
+			await Bun.sleep(50);
+			expect(unhandled).toEqual([]);
+		} finally {
+			gate.resolve();
+			process.off("unhandledRejection", onUnhandled);
+		}
 	}, 30_000);
 
 	it("resolves a worker's roster root in the worker transcripts' files, whatever main's default storage is", async () => {

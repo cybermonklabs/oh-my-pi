@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
-import { logger } from "@oh-my-pi/pi-utils";
+import { logger, untilAborted } from "@oh-my-pi/pi-utils";
 import { type EntryPatchContent, entryPatchesOf, isEntryPatchRecord } from "@oh-my-pi/pi-utils/entry-patches";
 import { ADVISOR_TRANSCRIPT_FILENAME, isAdvisorTranscriptName } from "../advisor/transcript-recorder";
 import { resolveExplicitModelRole } from "../config/model-resolver";
@@ -32,11 +32,14 @@ import {
 	type AgentHistorySummary,
 	type AgentMetricsSummary,
 	type AgentRef,
+	AgentRegistry,
 	type AgentRegistryApi,
 	collectAgentFamily,
 	MAIN_AGENT_ID,
 	qualifyPersistedAgentId,
+	onRefReopened,
 	type RegisterInput,
+	refSessionStorage,
 } from "./agent-registry";
 import { getAgentTombstonePath } from "./agent-tombstone";
 import { metadataPrefixChunks, metadataWindowChunks } from "./persisted-agent-prefix";
@@ -69,6 +72,15 @@ interface ScanYieldClock {
 const METADATA_FIRST_READ_BYTES = 64 * 1024;
 /** Bytes of the bounded prefix read after it, and of each window read past it. */
 const MAX_METADATA_PREFIX_BYTES = 1024 * 1024;
+/**
+ * Largest transcript in a key-indexed store that a roster scan reads before it
+ * registers it. `SessionManager.open` writes a title and a session line before
+ * the agent's own records, and a transcript holding only those is not offered
+ * ({@link PersistedAgentMetadata.incomplete}); those two lines stay under this
+ * even with long paths. A larger transcript is registered from the store's
+ * index, and its other metadata is read later ({@link deferPersistedMetadata}).
+ */
+const HEADER_ONLY_MAX_BYTES = 16 * 1024;
 /**
  * Upper bound on records scanned to compute an advisor transcript's Hub metrics.
  * Well above any healthy advisor file (post issue #9553 the file grows O(new
@@ -145,6 +157,12 @@ interface PersistedAgentMetadata {
 	history?: AgentHistorySummary;
 	/** True when the file is only a SessionManager header (no session_init, no messages). */
 	incomplete?: boolean;
+	/**
+	 * True when the row comes from the store's index alone: the transcript was
+	 * not read, so its task, its start time and its agent and model are still to
+	 * read ({@link deferPersistedMetadata}).
+	 */
+	deferred?: boolean;
 }
 
 interface PersistedTranscript {
@@ -662,10 +680,7 @@ async function readPersistedAgentMetadata(
 	// the scan can be deleted before its metadata is read — and degrades to an
 	// incomplete record.
 	const stat = transcriptStat(sessionFile, storage);
-	const artifactBase = sessionFile.slice(0, -".jsonl".length);
-	const outputPath = `${artifactBase}.md`;
-	const patchPath = `${artifactBase}.patch`;
-	const artifactFiles = Promise.all([Bun.file(outputPath).exists(), Bun.file(patchPath).exists()]);
+	const sidecars = transcriptSidecars(sessionFile, nestedPatchPaths);
 	let createdAt: number | undefined;
 	let activity: string | undefined;
 	let history: AgentHistorySummary = {};
@@ -772,7 +787,6 @@ async function readPersistedAgentMetadata(
 		// what it can.
 		if (isReadFailure(error)) throw error;
 	}
-	const [hasOutput, hasPatch] = await artifactFiles;
 	return {
 		activity,
 		// A key-indexed store records no birth time, so a transcript there
@@ -780,13 +794,263 @@ async function readPersistedAgentMetadata(
 		createdAt: createdAt ?? stat?.birthtimeMs,
 		lastActivity: stat?.mtimeMs,
 		incomplete: !hasSessionInit && !hasConversation,
-		history: {
-			...history,
-			...(hasOutput ? { outputPath } : {}),
-			...(hasPatch ? { patchPath } : {}),
-			...(nestedPatchPaths.length > 0 ? { nestedPatchPaths: [...nestedPatchPaths] } : {}),
-		},
+		history: { ...history, ...(await sidecars) },
 	};
+}
+
+/**
+ * The output, patch and nested-repo patch files beside a transcript, as a
+ * roster row names them. They are local files whatever the session storage.
+ */
+async function transcriptSidecars(
+	sessionFile: string,
+	nestedPatchPaths: readonly string[],
+): Promise<AgentHistorySummary> {
+	const artifactBase = sessionFile.slice(0, -".jsonl".length);
+	const outputPath = `${artifactBase}.md`;
+	const patchPath = `${artifactBase}.patch`;
+	const [hasOutput, hasPatch] = await Promise.all([Bun.file(outputPath).exists(), Bun.file(patchPath).exists()]);
+	return {
+		...(hasOutput ? { outputPath } : {}),
+		...(hasPatch ? { patchPath } : {}),
+		...(nestedPatchPaths.length > 0 ? { nestedPatchPaths: [...nestedPatchPaths] } : {}),
+	};
+}
+
+/**
+ * The metadata a roster scan registers a subagent transcript with. A
+ * key-indexed store pays a round trip for each transcript it reads, and a
+ * first scan that read thousands of them one at a time held every lookup that
+ * waited for it for many minutes. So a transcript there that is larger than a
+ * header ({@link HEADER_ONLY_MAX_BYTES}) is registered from what the store's
+ * index and the local sidecars say, and its task, its start time and its agent
+ * and model are read later ({@link deferPersistedMetadata}). Until then the row
+ * dates itself by the store's write time. A transcript the deferred read found
+ * holding no record of its own is read before a later scan offers it, as a
+ * short one is ({@link incompleteTranscripts}).
+ */
+async function rosterMetadata(
+	sessionFile: string,
+	nestedPatchPaths: readonly string[],
+	storage: SessionStorage,
+	canDefer: boolean,
+): Promise<PersistedAgentMetadata> {
+	if (!canDefer || storage instanceof FileSessionStorage) {
+		return readPersistedAgentMetadata(sessionFile, nestedPatchPaths, storage);
+	}
+	const stat = transcriptStat(sessionFile, storage);
+	if (
+		!stat ||
+		stat.size <= HEADER_ONLY_MAX_BYTES ||
+		incompleteTranscripts.get(transcriptStorageKey(storage))?.get(sessionFile) === `${stat.size}:${stat.mtimeMs}`
+	) {
+		return readPersistedAgentMetadata(sessionFile, nestedPatchPaths, storage);
+	}
+	return {
+		createdAt: stat.birthtimeMs ?? stat.mtimeMs,
+		lastActivity: stat.mtimeMs,
+		history: await transcriptSidecars(sessionFile, nestedPatchPaths),
+		deferred: true,
+	};
+}
+
+/** What the deferred metadata read of a parked ref needs ({@link deferPersistedMetadata}). */
+interface DeferredMetadata {
+	registry: AgentRegistry;
+	storage: SessionStorage;
+	sessionFile: string;
+	nestedPatchPaths: readonly string[];
+	/**
+	 * The ref's {@link AgentRegistry.attachCount} when the scan registered it. A session that ran it since,
+	 * even one detached again, wrote what is newer than its transcript's task and identity: only the start
+	 * time is left to read then.
+	 */
+	attaches: number;
+	/**
+	 * The start time the scan gave the ref from the store's write time. A session that ran the ref keeps it,
+	 * so the read still replaces it with the transcript's own start while the ref still has it.
+	 */
+	indexCreatedAt: number;
+	/**
+	 * Moved here from the killed generation this ref reopens ({@link AgentRegistry.reopen}), which copied that
+	 * start time: only the start time is left to read, as for a ref a session ran.
+	 */
+	reopened: boolean;
+	/** The read once it started: one read per ref at a time, whoever asks for it. */
+	loading?: Promise<void>;
+	/** Reads of it that failed; the background reader tries it again until {@link MAX_DEFERRED_READS}. */
+	failures: number;
+}
+
+/**
+ * Reads the background reader makes of one transcript's metadata. A read that
+ * failed (a storage fault, or rewrites raced every retry of it) is tried again
+ * after the rest of the queue, as a failed eager scan was tried again by the
+ * next roster call; past this, only a caller that needs it asks again
+ * ({@link loadPersistedAgentMetadata}).
+ */
+const MAX_DEFERRED_READS = 3;
+
+/** Refs a roster scan registered from a store's index, whose metadata is still to read. */
+const deferredMetadata = new WeakMap<AgentRef, DeferredMetadata>();
+/** The refs of {@link deferredMetadata} in the order scans met them, for the background reader. */
+const deferredQueue: AgentRef[] = [];
+/**
+ * The background reader of {@link deferredQueue} while it runs. There is one,
+ * and it reads one transcript at a time, so it takes one store connection.
+ */
+let deferredReader: Promise<void> | undefined;
+
+/**
+ * Transcripts a deferred read found holding only a header, by store
+ * ({@link transcriptStorageKey}: two stores can hold the same path) and path,
+ * with the size and write time they had then: a later scan of that store reads
+ * one before it offers it while both stay the same, as it reads a short one.
+ * So it is offered again once it holds a record, also one another process
+ * wrote after the read, which this store's index may not show yet. Bounded per
+ * store: past the bound the least recently found is forgotten, and a scan that
+ * meets it again offers it until its read.
+ */
+const incompleteTranscripts = new WeakMap<object, Map<string, string>>();
+const MAX_INCOMPLETE_TRANSCRIPTS = 1024;
+
+function noteIncompleteTranscript(storage: SessionStorage, sessionFile: string, stamp: string): void {
+	const key = transcriptStorageKey(storage);
+	let found = incompleteTranscripts.get(key);
+	if (!found) {
+		found = new Map();
+		incompleteTranscripts.set(key, found);
+	}
+	found.delete(sessionFile);
+	found.set(sessionFile, stamp);
+	for (const oldest of found.keys()) {
+		if (found.size <= MAX_INCOMPLETE_TRANSCRIPTS) break;
+		found.delete(oldest);
+	}
+}
+
+/** Queue the metadata read {@link rosterMetadata} deferred for `ref`, for the background reader. */
+function deferPersistedMetadata(
+	ref: AgentRef,
+	entry: Omit<DeferredMetadata, "failures" | "attaches" | "indexCreatedAt" | "reopened">,
+): void {
+	deferredMetadata.set(ref, {
+		...entry,
+		attaches: entry.registry.attachCount(ref),
+		indexCreatedAt: ref.createdAt,
+		reopened: false,
+		failures: 0,
+	});
+	deferredQueue.push(ref);
+	startDeferredReader();
+}
+
+// A killed row reopened before its deferred read copies the start time the scan took from the store's
+// write time: the read moves to the reopened generation and puts its transcript's start on it.
+onRefReopened((killed, reopened) => {
+	const entry = deferredMetadata.get(killed);
+	if (!entry || reopened.sessionFile !== entry.sessionFile) return;
+	deferredMetadata.delete(killed);
+	deferredMetadata.set(reopened, { ...entry, reopened: true, loading: undefined, failures: 0 });
+	deferredQueue.push(reopened);
+	startDeferredReader();
+});
+
+function startDeferredReader(): void {
+	if (deferredReader) return;
+	deferredReader = (async () => {
+		for (let ref = deferredQueue.shift(); ref; ref = deferredQueue.shift()) {
+			await loadPersistedAgentMetadata(ref);
+			const entry = deferredMetadata.get(ref);
+			if (entry && !entry.loading && entry.failures < MAX_DEFERRED_READS) deferredQueue.push(ref);
+		}
+	})().finally(() => {
+		deferredReader = undefined;
+		if (deferredQueue.length > 0) startDeferredReader();
+	});
+}
+
+/**
+ * Read now the metadata a roster scan deferred for `ref` ({@link rosterMetadata}),
+ * and put it on the ref while it is still the detached generation the scan
+ * registered. Resolves at once for a ref with nothing deferred. One read per
+ * ref at a time, whoever asks; the background reader asks for each in turn.
+ * A read that fails leaves the row as the store's index gave it, and a later
+ * call reads again.
+ */
+export function loadPersistedAgentMetadata(ref: AgentRef): Promise<void> {
+	const entry = deferredMetadata.get(ref);
+	if (!entry) return Promise.resolve();
+	entry.loading ??= readDeferredMetadata(ref, entry).then(done => {
+		entry.loading = undefined;
+		if (done) deferredMetadata.delete(ref);
+		else entry.failures++;
+	});
+	return entry.loading;
+}
+
+/** Waits until the background reader has read the metadata of every row a scan deferred. For tests. */
+export async function waitForPersistedMetadataForTests(): Promise<void> {
+	while (deferredReader) await deferredReader;
+}
+
+/** Whether the deferred read of `ref` is done: read, or no longer `ref`'s to make. False when it failed. */
+async function readDeferredMetadata(ref: AgentRef, entry: DeferredMetadata): Promise<boolean> {
+	const { registry, storage, sessionFile } = entry;
+	// Still this id's ref, on the transcript the scan registered: a ref revived on another transcript,
+	// replaced or released since has its session or its successor to say what is true.
+	const current = () => registry.get(ref.id) === ref && ref.sessionFile === sessionFile;
+	// The generation the scan registered, and no session has run it since.
+	const untouched = () =>
+		!entry.reopened && current() && ref.session === null && registry.attachCount(ref) === entry.attaches;
+	// A session ran it, or it reopens a killed generation, and it still dates itself by the store's write time.
+	const startOnly = () => current() && !untouched() && ref.createdAt === entry.indexCreatedAt;
+	if (!untouched() && !startOnly()) return true;
+	let metadata: PersistedAgentMetadata;
+	let stamp: string | undefined;
+	try {
+		stamp = transcriptStamp(sessionFile, storage);
+		metadata = await readPersistedAgentMetadata(sessionFile, entry.nestedPatchPaths, storage);
+	} catch (error) {
+		logger.warn("Persisted subagent metadata read failed; its roster row keeps what the store's index gave", {
+			sessionFile,
+			error: rosterScanError(error),
+		});
+		return false;
+	}
+	if (!untouched()) {
+		if (startOnly() && metadata.createdAt !== undefined) {
+			registry.setPersistedStart(ref, entry.indexCreatedAt, metadata.createdAt);
+		}
+		return true;
+	}
+	// Only a header after all: not a transcript to offer, as an eager scan finds. A killed one stays listed.
+	if (metadata.incomplete) {
+		if (ref.status !== "parked") return true;
+		// Another process can have written it since the read: judge by its row as the store has it now.
+		try {
+			await storage.refresh?.({ paths: [sessionFile] });
+		} catch (error) {
+			logger.warn("Persisted subagent row refresh failed; its roster row stays and is read again", {
+				sessionFile,
+				error: rosterScanError(error),
+			});
+			return false;
+		}
+		// A session ran it or a kill ended it meanwhile: a killed one stays listed.
+		if (!untouched() || ref.status !== "parked") return true;
+		// Written since the read began: it may hold its records now, so the row stays and is read again.
+		if (transcriptStamp(sessionFile, storage) !== stamp) return false;
+		if (stamp !== undefined) noteIncompleteTranscript(storage, sessionFile, stamp);
+		registry.unregister(ref.id, ref);
+		return true;
+	}
+	registry.setPersistedMetadata(ref, {
+		activity: metadata.activity,
+		createdAt: metadata.createdAt,
+		history: metadata.history,
+	});
+	return true;
 }
 
 /**
@@ -1135,6 +1399,36 @@ export function sessionFileBelongsToRoot(sessionFile: string, rootSessionFile: s
 	return file === root || file.startsWith(`${artifactRoot}${path.sep}`);
 }
 
+/**
+ * Whether `ref`'s transcript is in `storage`: two key-indexed stores can hold the same path. A ref whose
+ * storage this thread does not know (a worker's copy of main's ref) counts only for file storage, where a
+ * path names one file.
+ */
+export function refTranscriptInStore(ref: AgentRef, storage: SessionStorage = defaultSessionStorage()): boolean {
+	const known = refSessionStorage(ref);
+	const key = transcriptStorageKey(storage);
+	return known ? transcriptStorageKey(known) === key : key === FileSessionStorage;
+}
+
+/**
+ * Whether `ref` is `chosen`, or a later generation of `chosen`'s transcript in the same store (a killed agent
+ * reopened): what a message addressed to `chosen` may still go to after it waited. Another agent that took the
+ * name meanwhile, another tree's or another store's, is not.
+ */
+export function sameTranscriptAgent(chosen: AgentRef, ref: AgentRef | undefined): boolean {
+	if (ref === undefined) return false;
+	if (ref === chosen) return true;
+	if (chosen.sessionFile === null || ref.sessionFile !== chosen.sessionFile) return false;
+	const chosenStorage = refSessionStorage(chosen);
+	const refStorage = refSessionStorage(ref);
+	return (chosenStorage && transcriptStorageKey(chosenStorage)) === (refStorage && transcriptStorageKey(refStorage));
+}
+
+/** Why a message to `id` was refused: another agent took the name while the message waited. */
+export function recipientReplacedNote(id: string): string {
+	return `The agent "${id}" this message was for left the roster while the message waited, and another agent of that name took its place. Nothing was delivered; send again in a moment.`;
+}
+
 /** Keep old parked trees out of a new/current session's model-facing roster. */
 export function isCurrentSessionRosterRef(
 	ref: { status: string; sessionFile: string | null },
@@ -1165,22 +1459,28 @@ export function isCurrentSessionRosterRef(
  * a stream of changes cannot hold one call through scan after scan. The latch
  * cache is bounded by forgetting settled roots oldest-first, so a switch back
  * to an old root re-scans only once its latch was pruned. IO failure degrades
- * roster counts, never task startup, and remains retryable.
+ * roster counts, never task startup, and remains retryable. With `bound`,
+ * a call that would wait for a scan waits until its deadline at most and
+ * ends when its signal aborts ({@link waitForRosterScan}); a call the roster
+ * answers at once is not held to it.
  */
 export async function ensurePersistedRoster(
 	registry: AgentRegistryApi,
 	sessionFileHint?: string | null,
 	storage: SessionStorage = defaultSessionStorage(),
 	verifyDirectories = false,
+	bound?: RosterCallBound,
 ): Promise<string | undefined> {
 	const owner = (registry as RegistryWithPersistedRosterLatches)[kPersistedRosterOwner];
-	// Another thread keeps this roster: its latch answers, and nothing scans here.
-	if (owner) return owner.ensure(sessionFileHint ?? null, verifyDirectories);
+	// Another thread keeps this roster: its latch answers, and nothing scans here. The wait for it is
+	// bounded as a scan here would be.
+	if (owner) return waitForRosterScan(owner.ensure(sessionFileHint ?? null, verifyDirectories), bound);
 	(registry as RegistryWithPersistedRosterLatches)[kPersistedRosterLastCall] = performance.now();
 	// A scan whose body starts after this count moved read everything this
 	// call could ask about.
 	const calledAt = rosterScanStarts;
-	const root = await resolveRosterRoot(registry, sessionFileHint, storage);
+	// On a key-indexed store the climb asks the store for each parent's key: the bound covers it too.
+	const root = await waitForRosterScan(resolveRosterRoot(registry, sessionFileHint, storage), bound);
 	if (!root) return undefined;
 	const storageKey = transcriptStorageKey(storage);
 
@@ -1193,7 +1493,7 @@ export async function ensurePersistedRoster(
 	for (;;) {
 		const existing = latches.get(root);
 		if (!existing) break;
-		await existing.pending;
+		await waitForRosterScan(existing.pending, existing.settled ? undefined : bound, root);
 		// A failed scan already dropped its own latch; degrade to in-memory
 		// peers and let the next call retry.
 		if (!existing.settled) return root;
@@ -1238,7 +1538,7 @@ export async function ensurePersistedRoster(
 			// A re-scan that succeeded and started after the call came answers
 			// it, also when other roots' calls evicted this latch meanwhile, so
 			// the latch it filled was dropped; a failed one answers nothing.
-			const refreshed = await existing.refresh;
+			const refreshed = await waitForRosterScan(existing.refresh, bound, root);
 			if (!verifyDirectories && (refreshed ?? 0) > calledAt) return root;
 			continue;
 		}
@@ -1278,7 +1578,7 @@ export async function ensurePersistedRoster(
 		},
 	);
 	latches.set(root, latch);
-	await latch.pending;
+	await waitForRosterScan(latch.pending, bound, root);
 	return root;
 }
 
@@ -1308,15 +1608,88 @@ export function setRosterLookupWaitForTests(ms: number | undefined): void {
 	lookupWaitMs = ms ?? LOOKUP_WAIT_DEFAULT_MS;
 }
 
+/**
+ * A roster lookup's wait ended while the scan it waited for still ran: the
+ * name may be on its way, so the caller is told to ask again, not that no
+ * such agent exists. The scan goes on in the background. It crosses a worker
+ * link as itself (registered in the agents thread service).
+ */
+export class RosterLoadingError extends Error {
+	/**
+	 * The root transcript of the caller's tree, when the wait got past finding it: a ref the
+	 * roster holds already is the caller's only when its transcript is in that tree.
+	 */
+	rootSessionFile?: string;
+
+	constructor(
+		message = "The parked agents of this session are still loading; try again in a moment.",
+		rootSessionFile?: string,
+	) {
+		super(message);
+		this.name = "RosterLoadingError";
+		if (rootSessionFile !== undefined) this.rootSessionFile = rootSessionFile;
+	}
+}
+
+/** How long a roster call may wait for a scan ({@link ensurePersistedRoster}), and what ends the wait early. */
+export interface RosterCallBound {
+	/** A `performance.now()` time. */
+	deadline: number;
+	signal?: AbortSignal;
+}
+
+/**
+ * The bound of a tool call's roster waits, from its root lookup to its last
+ * look: the lookup bound ({@link lookOnceMore}) from now, ended early by `signal`.
+ */
+export function rosterCallBound(signal?: AbortSignal): RosterCallBound {
+	return { deadline: performance.now() + lookupWaitMs, signal };
+}
+
+/**
+ * Wait for a roster scan or root lookup: past `bound`'s deadline throw
+ * {@link RosterLoadingError} (naming `rootSessionFile` when the caller found
+ * it), and on its signal's abort an abort error. What it waited for goes on
+ * in the background.
+ */
+async function waitForRosterScan<T>(
+	scan: Promise<T>,
+	bound: RosterCallBound | undefined,
+	rootSessionFile?: string,
+): Promise<T> {
+	if (bound && !(await untilAborted(bound.signal, settlesBefore(scan, bound.deadline)))) {
+		throw new RosterLoadingError(undefined, rootSessionFile);
+	}
+	return scan;
+}
+
+/**
+ * {@link resolveRosterRoot} within `bound`: a key-indexed store asks for each
+ * parent's key, so a slow store ends the call as a scan past the bound does.
+ */
+export function resolveRosterRootWithin(
+	registry: AgentRegistryApi,
+	hint: string | null | undefined,
+	storage: SessionStorage | undefined,
+	bound: RosterCallBound,
+): Promise<string | undefined> {
+	return waitForRosterScan(resolveRosterRoot(registry, hint, storage), bound);
+}
+
 /** The roster a lookup answers from: the caller's session file and the storage its tree is in. */
 export interface RosterLookupScope {
 	sessionFile?: string | null;
 	storage?: SessionStorage;
 	/** A foreign fallback must first check the caller tree against current storage. */
 	verifyDirectories?: boolean;
+	/**
+	 * The tool call's bound ({@link rosterCallBound}): its deadline ends the lookup's wait (else the lookup bound
+	 * from the lookup's start), and its signal ends it with an abort error. The scans it waited for go on.
+	 */
+	bound?: RosterCallBound;
 }
 
-export type RosterWaitScope = Omit<RosterLookupScope, "storage"> & { sessionFile: string };
+export type RosterWaitScope = Omit<RosterLookupScope, "storage" | "bound"> & { sessionFile: string };
 
 /**
  * Look for what a roster lookup needs. When it is missing, wait until the
@@ -1338,6 +1711,9 @@ export type RosterWaitScope = Omit<RosterLookupScope, "storage"> & { sessionFile
  * just ended, so a miss for one also pays that wait after a writer change. A
  * re-scan that never settles is waited for at most {@link LOOKUP_WAIT_DEFAULT_MS};
  * {@link rosterRestorePending} then says whether the name is still on its way.
+ * A first scan of the root that has not settled by then throws
+ * {@link RosterLoadingError}, and so does a worker's wait that main has not
+ * answered by then. `scope.bound` sets the deadline and ends the wait on its signal.
  * A miss also looks once more when a scan of this registry ended while the
  * lookup ran: a re-scan that settled mid-look leaves nothing to wait for, but
  * may have registered what that look had already missed.
@@ -1349,15 +1725,33 @@ export async function lookOnceMore<T>(
 ): Promise<T | undefined> {
 	const owner = (registry as RegistryWithPersistedRosterLatches)[kPersistedRosterOwner];
 	const mark = owner ? owner.lookupMark() : rosterLookupMark(registry);
-	const deadline = performance.now() + lookupWaitMs;
+	const deadline = scope.bound?.deadline ?? performance.now() + lookupWaitMs;
 	const found = await look();
 	if (found !== undefined || !scope.sessionFile) return found;
 	const lookup = { sessionFile: scope.sessionFile, verifyDirectories: scope.verifyDirectories };
 	const waitMs = Math.max(0, deadline - performance.now());
-	const again = owner
-		? await owner.lookupWait(lookup, mark, waitMs)
-		: await rosterLookupWait(registry, { ...lookup, storage: scope.storage }, mark, waitMs);
+	const again = await untilAborted(
+		scope.bound?.signal,
+		owner
+			? replyBefore(() => owner.lookupWait(lookup, mark, waitMs), deadline)
+			: rosterLookupWait(registry, { ...lookup, storage: scope.storage }, mark, waitMs),
+	);
 	return again ? look() : found;
+}
+
+/**
+ * Main's answer to a worker's roster wait, by the worker's `deadline`: main counts the wait from when it
+ * takes the call, and the answer crosses the link after that. Past the deadline the name may still be on
+ * its way: {@link RosterLoadingError}. A deadline already past asks main nothing. An answer that comes
+ * after the deadline is dropped, a failure in it too. (The worker's sync calls, the lookup mark and the
+ * looks, hold the thread until main answers them, and main answers them from what it holds, waiting for
+ * no scan.)
+ */
+async function replyBefore(ask: () => Promise<boolean>, deadline: number): Promise<boolean> {
+	if (deadline <= performance.now()) throw new RosterLoadingError();
+	const reply = ask();
+	if (await settlesBefore(reply, deadline)) return reply;
+	throw new RosterLoadingError();
 }
 
 /** `registry`'s {@link RosterLookupMark} now: what a lookup reads before its first look. */
@@ -1399,7 +1793,7 @@ async function skipIndexedRosterWait(
 	deadline: number,
 ): Promise<boolean> {
 	if (!storage.trackTranscriptIndex || !storage.refresh) return false;
-	const root = await resolveRosterRoot(registry, sessionFile, storage);
+	const root = await resolveRosterRootWithin(registry, sessionFile, storage, { deadline });
 	if (!root) return false;
 	const latch = (registry as RegistryWithPersistedRosterLatches)[kPersistedRosterLatches]?.get(root);
 	if (!latch?.indexedTranscriptsCurrent || latch.storageKey !== transcriptStorageKey(storage)) return false;
@@ -1428,7 +1822,8 @@ async function skipIndexedRosterWait(
  * read the writer generation at `since` or later and freed no journal it
  * refused since: the re-scan running now, and at most one more, which this
  * wait starts when the settled latch is still old and no re-scan runs.
- * Resolves whether it waited; stops at `deadline`.
+ * Resolves whether it waited; stops at `deadline`. A first roster call that
+ * would wait for a scan past it throws {@link RosterLoadingError}.
  */
 async function waitForRosterCovering(
 	registry: AgentRegistryApi,
@@ -1445,7 +1840,16 @@ async function waitForRosterCovering(
 	}
 	let waited = false;
 	for (let round = 0; round < 2; round++) {
-		const root = await ensurePersistedRoster(registry, sessionFile, scope.storage, scope.verifyDirectories);
+		let root: string | undefined;
+		try {
+			root = await ensurePersistedRoster(registry, sessionFile, scope.storage, scope.verifyDirectories, {
+				deadline,
+			});
+		} catch (error) {
+			// After a re-scan this wait waited for, a roster busy again answers with what it holds.
+			if (round > 0 && error instanceof RosterLoadingError) return waited;
+			throw error;
+		}
 		const latches = (registry as RegistryWithPersistedRosterLatches)[kPersistedRosterLatches];
 		const latch = root ? latches?.get(root) : undefined;
 		if (!root || !latches || !latch?.settled) return waited;
@@ -1485,14 +1889,22 @@ export function rosterRestorePending(registry: AgentRegistryApi, rootSessionFile
 	return sessionFile !== undefined && fs.existsSync(sessionFile) && sessionJournalLiveness(sessionFile) === "free";
 }
 
-/** Whether `promise` settles before `deadline` (`performance.now()` time). */
+/**
+ * Whether `promise` settles (fulfils or fails) before `deadline` (`performance.now()` time). The caller
+ * that wants its value or error awaits `promise` itself; a failure after the deadline is nobody's to report.
+ */
 async function settlesBefore(promise: Promise<unknown>, deadline: number): Promise<boolean> {
+	// Subscribed first: a deadline already past still leaves the promise handled.
+	const settled = promise.then(
+		() => true,
+		() => true,
+	);
 	const remaining = deadline - performance.now();
 	if (remaining <= 0) return false;
 	const { promise: timedOut, resolve } = Promise.withResolvers<boolean>();
 	const timer = setTimeout(() => resolve(false), remaining);
 	try {
-		return await Promise.race([promise.then(() => true), timedOut]);
+		return await Promise.race([settled, timedOut]);
 	} finally {
 		clearTimeout(timer);
 	}
@@ -1878,6 +2290,13 @@ export async function registerPersistedSubagents(
 			if (!ref || ref.sessionFile !== transcript.sessionFile) continue;
 			const stamp = transcriptStamp(transcript.sessionFile, storage);
 			if (stamp !== undefined && historyStamps.get(ref) === stamp) continue;
+			// A row the scan registered from the store's index takes its start time from its metadata, which
+			// the history's duration counts from. When that read failed, the row still dates itself by the
+			// store's write time: its history is kept without a stamp, so the next hydration reads both again.
+			await loadPersistedAgentMetadata(ref);
+			if (!shouldContinue()) return;
+			const metadataRead = !deferredMetadata.has(ref);
+			transcript.createdAt = ref.createdAt;
 			let history: AgentHistorySummary;
 			try {
 				history = await readPersistedAgentHistory(transcript, shouldContinue, storage);
@@ -1892,7 +2311,11 @@ export async function registerPersistedSubagents(
 				continue;
 			}
 			if (!shouldContinue()) return;
-			if (registry.setHistory(transcript.id, history, transcript.sessionFile) && stamp !== undefined) {
+			if (
+				registry.setHistory(transcript.id, history, transcript.sessionFile) &&
+				stamp !== undefined &&
+				metadataRead
+			) {
 				historyStamps.set(ref, stamp);
 			}
 		}
@@ -2223,8 +2646,9 @@ async function registerPersistedSubagentsFromDir(
 			// is an awaited filesystem call, and a registered ref needs no answer from it.
 			const tombstoned = await transcriptTombstoned(sessionFile);
 			if (!shouldContinue()) return;
+			const nestedPatchPaths = nestedPatchFiles(dir, fsId, await readNestedPatchNames());
 			const [metadata, rootId] = await Promise.all([
-				readPersistedAgentMetadata(sessionFile, nestedPatchFiles(dir, fsId, await readNestedPatchNames()), storage),
+				rosterMetadata(sessionFile, nestedPatchPaths, storage, registry instanceof AgentRegistry),
 				rootSessionId(),
 			]);
 			clock.lastYield = performance.now();
@@ -2299,6 +2723,9 @@ async function registerPersistedSubagentsFromDir(
 						createdAt: ref.createdAt,
 						lastActivity: ref.lastActivity,
 					});
+					if (metadata.deferred && registry instanceof AgentRegistry) {
+						deferPersistedMetadata(ref, { registry, storage, sessionFile, nestedPatchPaths });
+					}
 				}
 			}
 		}

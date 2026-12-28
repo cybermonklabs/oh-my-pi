@@ -258,6 +258,20 @@ export function refSessionStorage(ref: AgentRef): SessionStorage | undefined {
 	return refStorages.get(ref);
 }
 
+/** Told of each {@link AgentRegistry.reopen}: the killed ref, and the generation that reopens its transcript. */
+export type RefReopenListener = (killed: AgentRef, reopened: AgentRef) => void;
+
+const reopenListeners = new Set<RefReopenListener>();
+
+/**
+ * Listen to the reopens of every registry: state kept beside a killed ref that its reopened generation still
+ * needs moves to it. Returns the unsubscribe.
+ */
+export function onRefReopened(listener: RefReopenListener): () => void {
+	reopenListeners.add(listener);
+	return () => reopenListeners.delete(listener);
+}
+
 /**
  * Whether messaging `ref` resumes it: a live `idle` agent, or a `parked` or
  * killed one whose transcript is on disk. Task summaries use it to tell the
@@ -443,6 +457,8 @@ export class AgentRegistry implements AgentRegistryApi {
 	#generation = 0;
 	/** Launch reservations: the token of the launch holding each reserved id. */
 	readonly #launches = new Map<string, string>();
+	/** Sessions attached to each ref so far ({@link attachCount}). */
+	readonly #attaches = new WeakMap<AgentRef, number>();
 	/** Which of these agents are blocked until others finish. */
 	readonly awaits: AgentAwaitsApi = new AgentAwaits();
 
@@ -537,7 +553,7 @@ export class AgentRegistry implements AgentRegistryApi {
 		const current = this.#refs.get(id);
 		if (current !== expected || current.status !== "aborted" || current.session) return undefined;
 		// The killed generation's ancestry, recorded while its parents were registered: they may be gone since.
-		return this.#mint(
+		const reopened = this.#mint(
 			{
 				id,
 				displayName: current.displayName,
@@ -552,6 +568,8 @@ export class AgentRegistry implements AgentRegistryApi {
 			},
 			agentAncestors(this, current),
 		);
+		for (const listener of reopenListeners) listener(current, reopened);
+		return reopened;
 	}
 
 	/** Attach transcript-derived identity and telemetry without changing lifecycle state. */
@@ -580,6 +598,40 @@ export class AgentRegistry implements AgentRegistryApi {
 		// Every empty grant list, a worker's copy included, becomes the one shared array.
 		if (definedHistory.mcpToolGrants?.length === 0) definedHistory.mcpToolGrants = NO_MCP_TOOL_GRANTS;
 		ref.history = historyAsKept({ ...ref.history, ...definedHistory }, ref);
+		this.#emit({ type: "metadata_changed", ref });
+		return true;
+	}
+
+	/**
+	 * Put the task, start time and transcript-derived identity a persisted roster read after it
+	 * registered `expected` from its store's index (`loadPersistedAgentMetadata`) on that ref, while
+	 * it is still this id's ref and no session runs it. A field left undefined keeps its value.
+	 */
+	setPersistedMetadata(
+		expected: AgentRef,
+		metadata: { activity?: string; createdAt?: number; history?: AgentHistorySummary },
+	): boolean {
+		const ref = this.#refs.get(expected.id);
+		if (ref !== expected || ref.session) return false;
+		if (metadata.activity !== undefined) ref.activity = metadata.activity;
+		if (metadata.createdAt !== undefined) ref.createdAt = metadata.createdAt;
+		const history = Object.fromEntries(
+			Object.entries(metadata.history ?? {}).filter(([, value]) => value !== undefined),
+		) as AgentHistorySummary;
+		ref.history = historyAsKept({ ...ref.history, ...history }, ref);
+		this.#emit({ type: "metadata_changed", ref });
+		return true;
+	}
+
+	/**
+	 * Put the start time its transcript gives on `expected` while it is this id's ref and still has the start
+	 * time `from` that a persisted roster scan took from its store's write time, also when a session runs it:
+	 * attaching a session keeps the ref's start time.
+	 */
+	setPersistedStart(expected: AgentRef, from: number, createdAt: number): boolean {
+		const ref = this.#refs.get(expected.id);
+		if (ref !== expected || ref.createdAt !== from) return false;
+		ref.createdAt = createdAt;
 		this.#emit({ type: "metadata_changed", ref });
 		return true;
 	}
@@ -733,6 +785,7 @@ export class AgentRegistry implements AgentRegistryApi {
 		// createAgentSession after an explicit kill.
 		if (!ref || ref.status === "aborted" || !this.#matchesExpected(ref, expected)) return false;
 		ref.session = session;
+		this.#attaches.set(ref, this.attachCount(ref) + 1);
 		recordRefSessionStorage(ref, session.sessionManager?.getStorage?.());
 		if (sessionFile !== undefined) {
 			// A replacement transcript starts a new cumulative-cost identity.
@@ -750,6 +803,15 @@ export class AgentRegistry implements AgentRegistryApi {
 		if (!ref || !this.#matchesExpected(ref, expected)) return false;
 		ref.session = null;
 		return true;
+	}
+
+	/**
+	 * How many times a session attached to `ref`. A delayed write about a detached ref (a persisted roster's read of
+	 * its transcript) compares the count it saw with this: a session that ran the ref meanwhile, even one detached
+	 * again since, wrote what is newer.
+	 */
+	attachCount(ref: AgentRef): number {
+		return this.#attaches.get(ref) ?? 0;
 	}
 
 	unregister(id: string, expected?: AgentRefExpectation): boolean {

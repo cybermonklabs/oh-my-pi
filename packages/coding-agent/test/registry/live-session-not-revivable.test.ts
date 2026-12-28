@@ -1801,8 +1801,9 @@ describe("a session this process is running is not a revivable transcript", () =
 		} finally {
 			sibling.release();
 		}
-		// The bound is spent at once, and the re-scan that offers Sibling is held.
-		setRosterLookupWaitForTests(0);
+		// The bound covers the climb to the root too, which a local tree ends at once; the re-scan that offers
+		// Sibling is held past it.
+		setRosterLookupWaitForTests(1_000);
 		gated.hold();
 		try {
 			const first = await unlessHeld(
@@ -1827,6 +1828,143 @@ describe("a session this process is running is not a revivable transcript", () =
 			setRosterLookupWaitForTests(undefined);
 			gated.release();
 			await waitForPersistedRosterRefresh(registry);
+		}
+	}, 30_000);
+
+	it("does not hand a queued message to another tree's agent that took the name while it waited behind an earlier one", async () => {
+		using tempDir = TempDir.createSync("@omp-live-session-queued-recipient-");
+		const tree = await buildTree(tempDir);
+		const foreignRoot = await writeTranscript(tempDir.join("foreign"), "root", tree.dir);
+		const foreignParked = await writeTranscript(foreignRoot.slice(0, -".jsonl".length), "Parked", tree.dir);
+		await ensurePersistedRoster(registry, tree.rootFile);
+		const mine = registry.get("Parked");
+		if (mine?.sessionFile !== tree.parkedFile) throw new Error("Expected the tree's parked sibling");
+		const jobs = new AsyncJobManager({});
+		// An earlier message from the lane to its sibling holds the queue.
+		const earlier = Promise.withResolvers<void>();
+		bus.trackQueuedSend("Lane", ["Parked"], earlier.promise);
+		// Observes the send reaching the bus; the real bus delivers it.
+		const reached = Promise.withResolvers<void>();
+		const send = bus.send.bind(bus);
+		const spy = spyOn(bus, "send").mockImplementation((message, signal) => {
+			reached.resolve();
+			return send(message, signal);
+		});
+		try {
+			const queued = enqueueSend(
+				jobs,
+				{ registry, senderId: "Lane", sessionFileHint: tree.laneFile },
+				{ to: "Parked", message: "for the lane's sibling" },
+			);
+			const job = jobs.getJob(queued.details?.jobId ?? "");
+			if (!job) throw new Error("Expected a queued message job");
+			await withTimeout(reached.promise, 5_000, "The queued message never reached the bus");
+			// Another tree's scan puts its own parked agent of that name in the sibling's place meanwhile.
+			expect(registry.unregister("Parked", mine)).toBe(true);
+			registry.register({
+				id: "Parked",
+				displayName: "Parked",
+				kind: "sub",
+				session: null,
+				sessionFile: foreignParked,
+				status: "parked",
+			});
+			earlier.resolve();
+			await withTimeout(jobs.waitForAll(), 5_000, "The queued message did not settle");
+			expect(job.status).toBe("failed");
+			expect(job.errorText).toMatch(/send again/);
+			expect(revived).toEqual([]);
+		} finally {
+			spy.mockRestore();
+			earlier.resolve();
+			await jobs.dispose();
+		}
+	}, 30_000);
+
+	it("does not hand a message to another tree's agent that took the name while it waited for the recipient to park", async () => {
+		using tempDir = TempDir.createSync("@omp-live-session-park-recipient-");
+		const tree = await buildTree(tempDir);
+		const foreignRoot = await writeTranscript(tempDir.join("foreign"), "root", tree.dir);
+		const foreignParked = await writeTranscript(foreignRoot.slice(0, -".jsonl".length), "Parked", tree.dir);
+		await ensurePersistedRoster(registry, tree.rootFile);
+		const mine = registry.get("Parked");
+		if (mine?.sessionFile !== tree.parkedFile) throw new Error("Expected the tree's parked sibling");
+		// The sibling is still parking: the end of its session is held.
+		const ended = Promise.withResolvers<void>();
+		(lifecycle as AgentLifecycleManager).parkUntil("Parked", mine, ended.promise);
+		// Observes the message reaching the lifecycle, which then waits for the park; the real lifecycle runs it.
+		const reached = Promise.withResolvers<void>();
+		const ensure = lifecycle.ensureLiveTarget.bind(lifecycle);
+		const spy = spyOn(lifecycle, "ensureLiveTarget").mockImplementation((id, options) => {
+			const target = ensure(id, options);
+			reached.resolve();
+			return target;
+		});
+		try {
+			const send = executeSend(
+				{ registry, senderId: "Lane", sessionFileHint: tree.laneFile },
+				{ to: "Parked", message: "for the lane's sibling" },
+			);
+			await withTimeout(reached.promise, 5_000, "The message never reached the lifecycle");
+			// Another tree's scan puts its own parked agent of that name in the sibling's place meanwhile.
+			expect(registry.unregister("Parked", mine)).toBe(true);
+			registry.register({
+				id: "Parked",
+				displayName: "Parked",
+				kind: "sub",
+				session: null,
+				sessionFile: foreignParked,
+				status: "parked",
+			});
+			ended.resolve();
+			const result = await withTimeout(send, 5_000, "The message did not settle");
+			expect(result.isError).toBe(true);
+			expect(result.content.map(part => (part.type === "text" ? part.text : "")).join("")).toMatch(/send again/);
+			expect(revived).toEqual([]);
+		} finally {
+			spy.mockRestore();
+			ended.resolve();
+		}
+	}, 30_000);
+
+	it("hands a queued message to the agent it was for when its kill was undone while the message waited", async () => {
+		using tempDir = TempDir.createSync("@omp-live-session-queued-reopen-");
+		const tree = await buildTree(tempDir);
+		await ensurePersistedRoster(registry, tree.rootFile);
+		const killed = registry.get("Parked");
+		if (killed?.sessionFile !== tree.parkedFile) throw new Error("Expected the tree's parked sibling");
+		expect(registry.setStatus("Parked", "aborted", killed)).toBe(true);
+		const jobs = new AsyncJobManager({});
+		// An earlier message from the lane to its sibling holds the queue.
+		const earlier = Promise.withResolvers<void>();
+		bus.trackQueuedSend("Lane", ["Parked"], earlier.promise);
+		const reached = Promise.withResolvers<void>();
+		const send = bus.send.bind(bus);
+		const spy = spyOn(bus, "send").mockImplementation((message, signal) => {
+			reached.resolve();
+			return send(message, signal);
+		});
+		try {
+			const queued = enqueueSend(
+				jobs,
+				{ registry, senderId: "Lane", sessionFileHint: tree.laneFile },
+				{ to: "Parked", message: "for the lane's sibling" },
+			);
+			const job = jobs.getJob(queued.details?.jobId ?? "");
+			if (!job) throw new Error("Expected a queued message job");
+			await withTimeout(reached.promise, 5_000, "The queued message never reached the bus");
+			// A revive of the killed sibling reopens its transcript as a new generation meanwhile.
+			const reopened = registry.reopen("Parked", killed);
+			expect(reopened?.sessionFile).toBe(tree.parkedFile);
+			earlier.resolve();
+			await withTimeout(jobs.waitForAll(), 5_000, "The queued message did not settle");
+			expect(job.errorText).toBeUndefined();
+			expect(job.status).not.toBe("failed");
+			expect(revived).toEqual(["Parked"]);
+		} finally {
+			spy.mockRestore();
+			earlier.resolve();
+			await jobs.dispose();
 		}
 	}, 30_000);
 

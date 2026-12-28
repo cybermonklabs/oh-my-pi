@@ -3,12 +3,16 @@ import type { IrcDeliveryReceipt, IrcMessage } from "@oh-my-pi/pi-tui/tools/irc"
 import type { CoordinationDetails } from "@oh-my-pi/pi-tui/tools/wait";
 import type { AsyncJobManagerApi } from "../async/job-manager";
 import type { Settings } from "../config/settings";
-import { agentAncestors, type AgentRegistryApi } from "../registry/agent-registry";
+import { type AgentRef, agentAncestors, type AgentRegistryApi, isLive } from "../registry/agent-registry";
 import {
 	ensurePersistedRoster,
 	lookOnceMore,
+	RosterLoadingError,
+	refTranscriptInStore,
 	resolveRosterRoot,
+	rosterCallBound,
 	rosterRestorePending,
+	sessionFileBelongsToRoot,
 } from "../registry/persisted-agents";
 import { FileSessionStorage, type SessionStorage } from "../session/session-storage";
 import { canSpawnAtDepth } from "../task/types";
@@ -131,12 +135,14 @@ export function enqueueSend(
  * Send a direct message or, from a top-level agent only, a broadcast; delivery never waits for a reply.
  * `deps.storage` is the sender's session tree storage, where a parked
  * recipient's transcript is found; omitted, the default session storage.
+ * `signal` ends a wait for the roster and stops a delivery that has not started.
  */
 export async function executeSend(
 	deps: SendContext,
 	params: SendParams,
+	signal?: AbortSignal,
 ): Promise<AgentToolResult<CoordinationDetails>> {
-	return validateSend(deps, params) ?? (await deliverSend(deps, params));
+	return validateSend(deps, params) ?? (await deliverSend(deps, params, undefined, signal));
 }
 
 function validateSend(deps: SendContext, params: SendParams): AgentToolResult<CoordinationDetails> | undefined {
@@ -162,19 +168,48 @@ async function deliverSend(
 	{ registry, senderId, sessionFileHint, storage }: SendContext,
 	params: SendParams,
 	order?: SendOrder,
+	signal: AbortSignal | undefined = order?.signal,
 ): Promise<AgentToolResult<CoordinationDetails>> {
 	const to = params.to.trim();
 	const isBroadcast = to === "all";
-	order?.signal.throwIfAborted();
+	signal?.throwIfAborted();
+	// The recipient a roster wait past its bound let through: the one the send is for, read once (a worker's reads
+	// each cross to main, and the name can change between two of them).
+	let admitted: AgentRef | undefined;
 	// Restore parked recipients only when needed; never delay delivery to a live peer.
 	if (!isBroadcast && sessionFileHint) {
 		const recipient = registry.get(to);
 		if (!recipient || recipient.status === "parked") {
-			const root = await ensurePersistedRoster(registry, sessionFileHint, storage);
-			// The recipient's ref is what delivery needs: a miss waits until the
-			// roster covers every writer change from before this send, so an
-			// agent that just ended is offered as parked.
-			await lookOnceMore(registry, () => registry.get(to), { sessionFile: sessionFileHint, storage });
+			// One bound for the whole wait: the roster call, then the look that may wait for a re-scan.
+			const bound = rosterCallBound(signal);
+			let root: string | undefined;
+			try {
+				root = await ensurePersistedRoster(registry, sessionFileHint, storage, false, bound);
+				// The recipient's ref is what delivery needs: a miss waits until the
+				// roster covers every writer change from before this send, so an
+				// agent that just ended is offered as parked.
+				await lookOnceMore(registry, () => registry.get(to), { sessionFile: sessionFileHint, storage, bound });
+			} catch (error) {
+				if (!(error instanceof RosterLoadingError)) throw error;
+				// The roster's scan outlasted the bound. A stopped ref of this name may be another
+				// tree's or another store's, which this tree's scan has yet to replace: only a live ref,
+				// or a stopped one whose transcript is in the caller's tree and store, takes it now.
+				const ref = registry.get(to);
+				const callerRoot = root ?? error.rootSessionFile;
+				const callers =
+					ref !== undefined &&
+					(isLive(ref) ||
+						(callerRoot !== undefined &&
+							ref.sessionFile !== null &&
+							sessionFileBelongsToRoot(ref.sessionFile, callerRoot) &&
+							refTranscriptInStore(ref, storage)));
+				if (callers) admitted = ref;
+				else
+					return coordinationErrorResult(
+						`No agent "${to}" is in the roster yet: the session's parked agents are still loading. Send again in a moment.`,
+						{ op: "send", from: senderId, to },
+					);
+			}
 			// A re-scan of this root that may add it outlasted the lookup's
 			// bound: say that, and neither that no such agent exists nor that
 			// the re-scan will add it.
@@ -186,8 +221,11 @@ async function deliverSend(
 		}
 	}
 
-	order?.signal.throwIfAborted();
+	signal?.throwIfAborted();
 	const targets = order?.targets ?? (isBroadcast ? registry.listVisibleTo(senderId).map(ref => ref.id) : [to]);
+	// The recipient chosen now: a send that waits (behind earlier ones, or for the agent to park) goes to it, or to
+	// a later generation of its transcript.
+	const chosen = isBroadcast ? undefined : (admitted ?? registry.get(to))?.generation;
 	const bus = IrcBus.global();
 	const receipts = await Promise.all(
 		targets.map(async (target): Promise<IrcDeliveryReceipt> => {
@@ -198,9 +236,11 @@ async function deliverSend(
 						to: target,
 						body: params.message,
 						sequence: order?.sequence,
+						...(target === to && chosen !== undefined ? { expectGeneration: chosen } : {}),
 						...(isBroadcast ? { broadcast: true } : {}),
 						...(params.progress ? { progress: true } : {}),
 					},
+					// A queued send's signal orders its legs too; a direct send hands off at once.
 					order?.signal,
 				);
 			} catch (error) {

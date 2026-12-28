@@ -41,7 +41,13 @@ import {
 } from "./agent-registry";
 import { defaultSessionStorage, FileSessionStorage, type SessionStorage } from "../session/session-storage";
 import { getAgentTombstonePath } from "./agent-tombstone";
-import { type LiveJournalHolder, liveJournalRefusal, suppressedTranscriptNote } from "./persisted-agents";
+import {
+	type LiveJournalHolder,
+	liveJournalRefusal,
+	recipientReplacedNote,
+	sameTranscriptAgent,
+	suppressedTranscriptNote,
+} from "./persisted-agents";
 
 /** Recreates a parked session. When `wait` aborts, the lifecycle no longer needs the worker held for its reply. */
 export type AgentReviver = (expected: AgentRef, wait?: AbortSignal) => Promise<AgentSessionHandle>;
@@ -156,6 +162,11 @@ export interface ColdReviveOptions {
 	expectedSessionFile?: string;
 	/** TTL of the cold-revived adoption; defaults to 0 (immediately re-parkable). */
 	idleTtlMs?: number;
+	/**
+	 * Delivery must never follow a reused name to another agent: the ref a message was addressed to. After
+	 * a park it waits for, the name must still give it or a later generation of its transcript (a reopen).
+	 */
+	expectedAgent?: AgentRef;
 }
 
 export interface AdoptOptions {
@@ -740,6 +751,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	 */
 	async ensureLiveTarget(id: string, coldRevive?: ColdReviveOptions): Promise<LiveAgentTarget> {
 		const expectedFile = coldRevive?.expectedSessionFile;
+		const expectedAgent = coldRevive?.expectedAgent;
 		if (expectedFile !== undefined) this.#assertRestoreTarget(id, this.#registry.get(id), expectedFile);
 		const park = this.#parks.get(id);
 		if (park) {
@@ -750,6 +762,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 				await park.promise;
 				const kept = this.#registry.get(id);
 				if (expectedFile !== undefined) this.#assertRestoreTarget(id, kept, expectedFile);
+				if (expectedAgent !== undefined) this.#assertExpectedAgent(id, kept, expectedAgent);
 				if (kept?.session && !this.#releasing.has(parked)) {
 					// Park cleared the idle timer; re-arm so TTL park still works.
 					const adopted = this.#adopted.get(id);
@@ -765,6 +778,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 
 		let ref = this.#registry.get(id);
 		if (expectedFile !== undefined) this.#assertRestoreTarget(id, ref, expectedFile);
+		if (expectedAgent !== undefined) this.#assertExpectedAgent(id, ref, expectedAgent);
 		if (!ref) {
 			throw new Error(
 				suppressedTranscriptNote(id) ??
@@ -811,6 +825,11 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		if (ref?.sessionFile !== expectedFile || ref.status === "aborted") {
 			throw new Error(`Subagent "${id}" no longer names the journal selected by restore.`);
 		}
+	}
+
+	/** Another agent holds the name now (none at all is told as before): not the one a message was for. */
+	#assertExpectedAgent(id: string, ref: AgentRef | undefined, expected: AgentRef): void {
+		if (ref !== undefined && !sameTranscriptAgent(expected, ref)) throw new Error(recipientReplacedNote(id));
 	}
 
 	/**
