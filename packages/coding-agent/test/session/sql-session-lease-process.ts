@@ -4,8 +4,8 @@
  * `LeaseProcessConfig`; the process opens its own store with claims on, then
  * answers each JSON command line on stdin with one JSON report line:
  *
- * - `{ op: "claim", sessionId, path, read? }`: claim the session at open, as a resume does; `held`,
- *   and with `read` the session's stored content read right after the claim.
+ * - `{ op: "claim", sessionId, path, read?, waitMs? }`: claim the session at open, as a resume does, waiting up to
+ *   `waitMs` for another holder; `held`, and with `read` the session's stored content read right after the claim.
  * - `{ op: "release", sessionId }`: give that claim up and drain.
  * - `{ op: "hold", file, sessionDir, subagent? }`: open the session file, claim it at open and write one
  *   turn; with `subagent`, also open that subagent transcript (under the session's artifacts directory).
@@ -84,6 +84,8 @@ interface Config {
 	durable?: boolean;
 	/** See `LeaseProcessConfig.ageLeaseOnWait`. */
 	ageLeaseOnWait?: { adapter: "postgres" | "mysql"; ms: number };
+	/** See `LeaseProcessConfig.claimWaitMs`. */
+	claimWaitMs?: number;
 }
 
 interface AcquisitionClock {
@@ -155,6 +157,12 @@ if (config.holderLookupMs !== undefined) {
 		await Bun.sleep(delayMs);
 		return lookup?.(sessionId);
 	};
+}
+if (config.claimWaitMs !== undefined && storage.acquireSessionClaim) {
+	const acquire = storage.acquireSessionClaim.bind(storage);
+	const waitMs = config.claimWaitMs;
+	storage.acquireSessionClaim = (sessionId, sessionPath, options) =>
+		acquire(sessionId, sessionPath, options?.waitMs === undefined ? options : { ...options, waitMs });
 }
 
 const releases = new Map<string, () => void>();
@@ -449,7 +457,8 @@ async function handle(command: Record<string, unknown>): Promise<Record<string, 
 		case "claim": {
 			const sessionId = String(command.sessionId);
 			const file = String(command.path);
-			const release = await storage.acquireSessionClaim?.(sessionId, file);
+			const waitMs = typeof command.waitMs === "number" ? command.waitMs : undefined;
+			const release = await storage.acquireSessionClaim?.(sessionId, file, { waitMs });
 			if (release) releases.set(sessionId, release);
 			if (command.read !== true) return { held: Boolean(release) };
 			await storage.refresh?.();

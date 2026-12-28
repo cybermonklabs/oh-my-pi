@@ -282,6 +282,16 @@ export interface DaemonCompletionUnregisterOptions {
 	preservePending?: boolean;
 }
 
+/** Options of {@link DaemonClient.onUnit}. */
+export interface DaemonUnitSinkOptions {
+	/**
+	 * Receive the board's transitions without owning the connection: the sink neither keeps the process alive nor
+	 * makes a lost connection redial on its own, as an owner's sink does. It is served again once something else
+	 * reconnects.
+	 */
+	observer?: boolean;
+}
+
 /**
  * Process-wide connection to the daemon, from `daemonClient()` in `client.ts`.
  * It spawns the daemon when none answers, asks an older daemon to `upgrade`,
@@ -308,7 +318,7 @@ export interface DaemonClient {
 	): (options?: DaemonCompletionUnregisterOptions) => void;
 	onNotify(owner: string, sink: (event: DaemonNotifyEvent) => void): () => void;
 	/** Board subscription; sends `watch` on first use. */
-	onUnit(sink: (event: DaemonUnitEvent) => void): () => void;
+	onUnit(sink: (event: DaemonUnitEvent) => void, options?: DaemonUnitSinkOptions): () => void;
 	/** Fires after the connection was re-established to a (possibly new) daemon; leases are gone. */
 	onReconnect(sink: () => void): () => void;
 	close(): void;

@@ -9,6 +9,7 @@ import { getAgentDbPath, getProjectDir, logger, untilAborted } from "@oh-my-pi/p
 import type { EffectiveExtensionRoots, SourceMeta } from "../capability/types";
 import { invalidateCommandConfig, isCommandConfigValue, resolveConfigValue } from "../config/resolve-config-value";
 import type { CustomTool } from "../extensibility/custom-tools/types";
+import { holdActorWork, joinActorWork } from "../session/actor-work";
 import type { AuthStorage } from "../session/auth-storage";
 import {
 	buildServerSpec,
@@ -2204,6 +2205,7 @@ export class MCPManager implements MCPManagerApi {
 		// This attempt settles the startup retry armed now, whoever started it; a retry that a newer
 		// startup arms meanwhile is not this attempt's to settle.
 		const retry = this.#startupRetries.get(name);
+		const releaseWork = retry ? holdActorWork() : undefined;
 		const attempt = this.#doReconnect(name, options);
 		this.#pendingReconnections.set(name, attempt);
 		let connection: MCPServerConnection | null = null;
@@ -2211,6 +2213,7 @@ export class MCPManager implements MCPManagerApi {
 			connection = await attempt;
 			return connection;
 		} finally {
+			releaseWork?.();
 			if (this.#pendingReconnections.get(name) === attempt) this.#pendingReconnections.delete(name);
 			if (connection) {
 				this.#forgetStartupRetry(name);
@@ -2294,8 +2297,19 @@ export class MCPManager implements MCPManagerApi {
 	#scheduleStartupRetry(name: string, delayMs: number): void {
 		this.#startupRetries.get(name)?.cancel();
 		const setTimer = this.startupRetry.setTimer ?? setUnrefTimer;
-		const cancel = setTimer(() => void this.#reconnect(name, { scheduled: true }), delayMs);
-		this.#startupRetries.set(name, { cancel, delayMs });
+		const wakeAt = Date.now() + delayMs;
+		const releaseWake = joinActorWork({ actorWork: () => ({ busy: false, backgroundJobs: 0, wakeAt }) });
+		const cancelTimer = setTimer(() => {
+			releaseWake();
+			void this.#reconnect(name, { scheduled: true });
+		}, delayMs);
+		this.#startupRetries.set(name, {
+			cancel: () => {
+				cancelTimer();
+				releaseWake();
+			},
+			delayMs,
+		});
 		logger.debug("MCP startup retry scheduled", { path: `mcp:${name}`, delayMs });
 	}
 

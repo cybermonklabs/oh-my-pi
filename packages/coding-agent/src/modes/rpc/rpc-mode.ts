@@ -21,6 +21,7 @@ import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { $env, isRecord, logger, postmortem, Snowflake, stringifyJsonLine, toError } from "@oh-my-pi/pi-utils";
 import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../../discovery/helpers";
+import { lspSessionOwners } from "../../lsp/session";
 import {
 	type ExtensionAskDialogQuestion,
 	type ExtensionAskDialogResult,
@@ -1946,7 +1947,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	const output = (obj: RpcResponse | RpcExtensionUIRequest | object) => {
 		const delta = streamDeltaOf(obj, encodeFrames);
 		if (delta) outputWriter.writeDelta(delta);
-		else outputWriter.write(frameEncoder.encodeFrames(obj));
+		else outputWriter.write(frameEncoder.encodeFrames(obj), obj);
 		if (isRecord(obj) && obj.type === "response" && obj.command === "negotiate_protocol" && obj.success === true)
 			frameEncoder.setProtocolVersion(2);
 	};
@@ -1989,7 +1990,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		sessionSettled: () => settleWatcher.isSettled(),
 		settledWithoutRun: () => void settleWatcher.check(),
 	});
-	const sessionEvents = new RpcSessionEventForwarder(output);
+	const sessionEvents = new RpcSessionEventForwarder(output, frame => outputWriter.closeUpdate(frame));
 
 	const pendingExtensionRequests = new RpcPendingExtensionRequests();
 	const hostToolBridge = new RpcHostToolBridge(output);
@@ -3762,8 +3763,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 	await inputRead;
 
-	// stdin closed — RPC client is gone. Fail pending side-channel requests
-	// first so active/queued commands can settle, then drain accepted work.
+	// Cancel current native requests without invalidating accepted-input reports.
+	// Final session disposal below still owns permanent report invalidation.
+	const lspCancelled = lspSessionOwners.get(session)?.cancelRequests();
 	pendingExtensionRequests.rejectAll("RPC client disconnected before extension UI response completed");
 	hostToolBridge.close("RPC client disconnected before host tool execution completed");
 	hostUriBridge.clear("RPC client disconnected before host URI request completed");
@@ -3773,6 +3775,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	// runs. The roster stays live through the drains: commands the client sent
 	// before closing stdin still run against it.
 	betweenTurnSteers.abort();
+	await lspCancelled;
 	await liveBridge.stop();
 	await inputDispatcher.drain();
 	// A backgrounded builtin (e.g. a /mcp reauth browser wait) must not park

@@ -938,22 +938,26 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			ROW_GUARD_MS,
 		);
 
-		it("moves off without a write as soon as a heartbeat finds another holder", async () => {
-			await using db = await openLeaseDb(adapter, url ?? "");
-			const storage = await db.open({ lease: SHORT });
-			const file = sessionFile(db);
-			await storage.writeText(file, transcript(ID, "before"));
-			const { manager, notices } = await resume(storage, file);
-			await manager.flush();
-			const before = await db.row(file);
+		it(
+			"moves off without a write as soon as a heartbeat finds another holder",
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const storage = await db.open({ lease: SHORT });
+				const file = sessionFile(db);
+				await storage.writeText(file, transcript(ID, "before"));
+				const { manager, notices } = await resume(storage, file);
+				await manager.flush();
+				const before = await db.row(file);
 
-			await db.sql(`UPDATE ${db.leaseTable} SET holder = 'another-holder' WHERE session_id = @1`, [ID]);
-			await until(() => manager.getSessionId() !== ID, 5000);
+				await db.sql(`UPDATE ${db.leaseTable} SET holder = 'another-holder' WHERE session_id = @1`, [ID]);
+				await until(() => manager.getSessionId() !== ID, ROW_GUARD_MS);
 
-			expect(notices).toEqual([{ reason: "open-elsewhere", from: file, to: manager.getSessionFile() ?? "" }]);
-			expect(await db.row(file)).toEqual(before);
-			await manager.close();
-		}, 30_000);
+				expect(notices).toEqual([{ reason: "open-elsewhere", from: file, to: manager.getSessionFile() ?? "" }]);
+				expect(await db.row(file)).toEqual(before);
+				await manager.close();
+			},
+			ROW_GUARD_MS,
+		);
 
 		it(
 			"counts its lease row gone after a stall as lost: it moves off, and X holds the other holder's turns",
@@ -1064,40 +1068,47 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			}
 		}, 30_000);
 
-		it("writes an entry the fence refused in a sibling, and nothing more in the session taken over", async () => {
-			await using db = await openLeaseDb(adapter, url ?? "");
-			const storage = await db.open({ lease: STILL });
-			const file = sessionFile(db);
-			await storage.writeText(file, transcript(ID, "before"));
-			const { manager, notices } = await resume(storage, file);
-			manager.appendMessage(userTurn("kept in the session"));
-			await manager.flush();
-			const before = await db.row(file);
-			await db.ageLease(ID, STILL.expiryMs + 60_000);
-			const next = await db.open({ lease: STILL });
-			const releaseNext = await next.acquireSessionClaim?.(ID, file);
-			expect(releaseNext).toBeFunction();
+		it(
+			"writes an entry the fence refused in a sibling, and nothing more in the session taken over",
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const storage = await db.open({ lease: STILL });
+				const file = sessionFile(db);
+				await storage.writeText(file, transcript(ID, "before"));
+				const { manager, notices } = await resume(storage, file);
+				manager.appendMessage(userTurn("kept in the session"));
+				await manager.flush();
+				const before = await db.row(file);
+				await db.ageLease(ID, STILL.expiryMs + 60_000);
+				const next = await db.open({ lease: STILL });
+				const releaseNext = await next.acquireSessionClaim?.(ID, file);
+				expect(releaseNext).toBeFunction();
 
-			manager.appendMessage(userTurn("refused by the fence"));
-			await until(() => manager.getSessionId() !== ID);
-			await manager.flush();
+				manager.appendMessage(userTurn("refused by the fence"));
+				await until(() => manager.getSessionId() !== ID, ROW_GUARD_MS);
+				await manager.flush();
 
-			const sibling = manager.getSessionFile() ?? "";
-			expect(notices).toEqual([{ reason: "open-elsewhere", from: file, to: sibling }]);
-			const moved = (await db.row(sibling))?.content ?? "";
-			expect([moved.includes("kept in the session"), moved.includes("refused by the fence")]).toEqual([true, true]);
-			// The sibling is a fork: it names the session it left, and nothing points a resume of it here.
-			const header = JSON.parse(
-				moved.slice(moved.indexOf('{"type":"session"'), moved.indexOf("\n", moved.indexOf('{"type":"session"'))),
-			);
-			expect({ parentSession: header.parentSession, continuationOf: header.continuationOf }).toEqual({
-				parentSession: ID,
-				continuationOf: undefined,
-			});
-			expect(await db.row(file)).toEqual(before);
-			await manager.close();
-			releaseNext?.();
-		});
+				const sibling = manager.getSessionFile() ?? "";
+				expect(notices).toEqual([{ reason: "open-elsewhere", from: file, to: sibling }]);
+				const moved = (await db.row(sibling))?.content ?? "";
+				expect([moved.includes("kept in the session"), moved.includes("refused by the fence")]).toEqual([
+					true,
+					true,
+				]);
+				// The sibling is a fork: it names the session it left, and nothing points a resume of it here.
+				const header = JSON.parse(
+					moved.slice(moved.indexOf('{"type":"session"'), moved.indexOf("\n", moved.indexOf('{"type":"session"'))),
+				);
+				expect({ parentSession: header.parentSession, continuationOf: header.continuationOf }).toEqual({
+					parentSession: ID,
+					continuationOf: undefined,
+				});
+				expect(await db.row(file)).toEqual(before);
+				await manager.close();
+				releaseNext?.();
+			},
+			ROW_GUARD_MS,
+		);
 
 		// If this regresses, a session read from its newest compaction on that another holder took over moves to a
 		// sibling before it reads the entries before the cut: the sibling's whole body meets the history fence, and the

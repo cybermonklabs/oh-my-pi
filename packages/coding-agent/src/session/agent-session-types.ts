@@ -64,9 +64,37 @@ import type { SettingsGatedToolDelta, SystemPromptRebuilder } from "./session-to
 import type { AdvisorToolFactory } from "./session-advisors";
 import type { CostGateApi } from "./cost-gate";
 import type { ProcessSnapshotHold } from "./process-snapshots";
-import type { SessionManager } from "./session-manager";
+import type { DurableEntry, JournalBinding, SessionManager } from "./session-manager";
 import type { CustomMessage } from "./messages";
 import type { ModelCandidates } from "./retry-fallback-chains";
+
+export interface ConfirmedMessageOptions {
+	/** The journal the message belongs in, taken when the sender decided to send it. */
+	readonly binding: JournalBinding;
+	readonly triggerTurn?: boolean;
+	readonly deliverAs?: "steer" | "followUp" | "nextTurn" | "aside";
+	readonly origin?: InputOrigin;
+}
+
+/** What became of a confirmed message. A promise left unobserved raises no unhandled rejection. */
+export interface MessageReceipt {
+	/**
+	 * Resolves once the session has accepted the message: into its queue or turn, or at once for a send the host holds
+	 * until its `session_start` or `resources_discover` handlers return. It says nothing about a row. Rejects, with
+	 * `durable`, when the session cannot take the message: disposed, unable to confirm rows, or already on another
+	 * journal.
+	 */
+	readonly admitted: Promise<void>;
+	/**
+	 * Resolves once the journal durably holds the recorded row (for a busy session, after a turn takes it) and before
+	 * any model request of the session sends it. A held send settles it only after those handlers return, so such a
+	 * handler must not await it. Rejects with a `MessageWithdrawnError` when the message is taken back out of its queue
+	 * (Esc/abort, `/new`, switch, tree move, sibling recovery, disposal), and with another error when the startup that
+	 * holds it fails, when the session discards it, or when its row lands in a sibling journal: that row is written by
+	 * then. A rejection is no proof that the row is missing: look for the row, and confirm it, before sending again.
+	 */
+	readonly durable: Promise<DurableEntry>;
+}
 
 /** Maximum time the interactive shutdown path waits for memory-backend writes (Mnemopi consolidation, Hindsight's last retain). */
 export const SHUTDOWN_CONSOLIDATE_BUDGET_MS = 1_500;
@@ -149,6 +177,8 @@ export interface HandedOffJob {
 
 /** A no-turn append. Held records are all made and saved before any of their paints run. */
 export interface IdleRecord {
+	/** The messages it appends: a held record that is dropped takes the confirmed ones back. */
+	readonly messages?: readonly AgentMessage[];
 	readonly make?: () => void;
 	readonly save?: () => void;
 	readonly paint?: () => void;

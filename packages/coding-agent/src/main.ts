@@ -1883,7 +1883,7 @@ export async function buildSessionOptions(
 			: undefined;
 		// A slash can also belong to a flat id (an aggregator roster): only an exact provider-local winner skips the fallback.
 		if (!exact) await hydrateModelCaches();
-		const resolved =
+		let resolved =
 			exact ??
 			resolveCliModel({
 				cliProvider: parsed.provider,
@@ -1892,6 +1892,52 @@ export async function buildSessionOptions(
 				settings: activeSettings,
 				preferences: modelMatchPreferences,
 			});
+		// A suffix miss can still be a literal id or a model the endpoint has not listed yet.
+		// Retry discovery once, then take only an exact match. Do not defer a miss to extensions.
+		if (resolved.error && !resolved.disabledProvider && !resolved.configuredPatterns?.length) {
+			const { base, level } = splitThinkingSuffix(selector, -1, MAX_THINKING_SUFFIX_OPTIONS);
+			if (base && level && (!provider || modelRegistry.hasProvider(provider))) {
+				const match = await logger.time("resolveSuffixedModelDiscovery", async () => {
+					if (provider) {
+						await modelRegistry.refreshDiscoverableProviders([provider], "online-if-uncached");
+					} else {
+						await modelRegistry.refresh("online-if-uncached");
+					}
+					const findExact = (value: string) => {
+						if (provider) {
+							const match = tryResolveExplicitProviderCliModel(
+								provider,
+								value,
+								modelRegistry,
+								disabledProviders,
+							);
+							if (match?.model) return match;
+							// Some endpoints include the provider prefix in the wire id itself.
+							const prefix = `${provider}/`;
+							const wireId = value.toLowerCase().startsWith(prefix) ? value : `${prefix}${value}`;
+							return tryResolveExplicitProviderCliModel(
+								provider,
+								`${prefix}${wireId}`,
+								modelRegistry,
+								disabledProviders,
+							);
+						}
+						const match = resolveCliModel({
+							cliModel: value,
+							modelRegistry,
+							settings: activeSettings,
+							preferences: modelMatchPreferences,
+						});
+						return match.model?.id.toLowerCase() === value.toLowerCase() ? match : undefined;
+					};
+					const literal = findExact(selector);
+					if (literal?.model) return literal;
+					const bare = findExact(base);
+					return bare?.model ? { ...bare, thinkingLevel: level } : undefined;
+				});
+				if (match) resolved = match;
+			}
+		}
 		if (resolved.warning) warn(resolved.warning);
 		// Refuse a disabled selector unless a disabled role's chain serves the list, or names an entry not in the
 		// launch catalog yet (`resolveListDisabledRoleChain`): extensions may register that entry, so session
@@ -2113,6 +2159,8 @@ export interface RunRootCommandDependencies {
 	createForeignSessionStore?: (source: ForeignSessionSource) => ForeignSessionStore;
 	settings?: Settings;
 	forceSetupWizard?: boolean;
+	/** The model cache database of the command's registry; unset, the shared default `models.db`. */
+	modelCacheDbPath?: string;
 }
 
 /**
@@ -2290,7 +2338,11 @@ export async function runRootCommand(
 
 		const modelRegistry = logger.time(
 			"modelRegistry:init",
-			() => new ModelRegistry(authStorage, undefined, { settings: settingsInstance }),
+			() =>
+				new ModelRegistry(authStorage, undefined, {
+					settings: settingsInstance,
+					cacheDbPath: deps.modelCacheDbPath,
+				}),
 		);
 		createAuthStorageSettingsSync(settingsInstance, authStorage, modelRegistry);
 		if (parsedArgs.noPty || parsedArgs.mode === "rpc-ui") Bun.env.PI_NO_PTY = "1";

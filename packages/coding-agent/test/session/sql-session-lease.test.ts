@@ -634,7 +634,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				let gate: GatedClient | undefined;
 				const fence = new RegExp(`FROM (?:"[^"]+"\\.)?${db.leaseTable} WHERE session_id = .* AND holder = `);
 				const owner = await db.open({
-					lease: STILL,
+					lease: HELD_LEASE,
 					wrap: client => {
 						gate = gatedClient(client, fence);
 						return gate.client;
@@ -645,17 +645,20 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				const release = await owner.acquireSessionClaim?.(ID, file);
 				expect(release).toBeFunction();
 				await owner.writeText(file, transcript(ID, "before"));
-				await db.ageLease(ID, STILL.expiryMs + 60_000);
-				await using next = await LeaseProcess.start(processConfig(db), db.dir.join("home"));
+				await db.ageLease(ID, HELD_LEASE.expiryMs + 60_000);
+				await using next = await LeaseProcess.start(processConfig(db, HELD_LEASE), db.dir.join("home"));
 
 				// The owner's write has checked its lease and holds its transaction open.
 				gate.close();
 				const written = owner.writeText(file, `${transcript(ID, "before")}{"type":"from-owner"}\n`);
 				await gate.paused();
 				let settled = false;
-				const takeover = next.run({ op: "claim", sessionId: ID, path: file, read: true }).finally(() => {
-					settled = true;
-				});
+				// Without a wait of its own the claim gives up 5 s behind the write, and only this process opens the gate.
+				const takeover = next
+					.run({ op: "claim", sessionId: ID, path: file, read: true, waitMs: ROW_GUARD_MS })
+					.finally(() => {
+						settled = true;
+					});
 				await Bun.sleep(1500);
 				const takenBeforeCommit = settled;
 				gate.open();
@@ -826,28 +829,29 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				await using db = await openLeaseDb(adapter, url ?? "");
 				const lease = { expiryMs: 20_000, heartbeatMs: 1000 };
 				const heartbeat = new RegExp(`^UPDATE (?:"[^"]+"\\.)?${db.leaseTable} SET heartbeat_at`);
-				// The heartbeat's own bounds, which only a heartbeat sends, after its opening and read-only check.
-				const heartbeatBounds =
-					/^SET LOCAL lock_timeout = \d+; SET LOCAL idle_in_transaction_session_timeout = \d+$/;
 				const heartbeatPids: number[] = [];
 				let recordBeats = false;
-				let pauseNextHeartbeat = false;
+				let landed = false;
+				const laterBeats = Promise.withResolvers<void>();
 				const heartbeatPaused = Promise.withResolvers<void>();
 				const heartbeatGate = Promise.withResolvers<void>();
 				const trace = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
 					async unsafe(query, values) {
+						// A beat after the one that landed would move the heartbeat time between the two reads of it below.
+						if (landed && heartbeat.test(query)) await laterBeats.promise;
 						const result = await executor.unsafe(query, values);
-						if (recordBeats && heartbeatBounds.test(query)) {
+						if (recordBeats && heartbeat.test(query)) {
 							const [row] = (await executor.unsafe("SELECT pg_backend_pid() AS pid")) as Array<{
 								pid: number | string;
 							}>;
 							heartbeatPids.push(Number(row?.pid));
+							if (heartbeatPids.length === 1) {
+								heartbeatPaused.resolve();
+								await heartbeatGate.promise;
+							}
 						}
-						if (pauseNextHeartbeat && heartbeat.test(query)) {
-							pauseNextHeartbeat = false;
-							heartbeatPaused.resolve();
-							await heartbeatGate.promise;
-						}
+						// The case writes nothing between the first beat and the one that lands, so this commits a beat.
+						if (query === "COMMIT" && heartbeatPids.length > 1) landed = true;
 						return result;
 					},
 				});
@@ -870,36 +874,43 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 						(await db.sql(`SELECT heartbeat_at FROM ${db.leaseTable} WHERE session_id = @1`, [ID]))[0]
 							?.heartbeat_at,
 					);
-				const before = await heartbeatAt();
-
 				// PostgreSQL's real idle-in-transaction clock, not a fake timer, ends the first beat after UPDATE.
 				recordBeats = true;
-				pauseNextHeartbeat = true;
-				await heartbeatPaused.promise;
-				await Bun.sleep(lease.heartbeatMs);
-				heartbeatGate.resolve();
-				await until(async () => heartbeatPids.length >= 2 && (await heartbeatAt()) > before, lease.heartbeatMs * 5);
-				recordBeats = false;
-				const secondHeartbeatAt = await heartbeatAt();
-				await storage.writeText(file, transcript(ID, "after the server-ended beat"));
+				try {
+					await heartbeatPaused.promise;
+					await until(
+						async () =>
+							(await db.sql("SELECT pid FROM pg_catalog.pg_stat_activity WHERE pid = @1", [heartbeatPids[0]]))
+								.length === 0,
+						ROW_GUARD_MS,
+					);
+					const before = await heartbeatAt();
+					heartbeatGate.resolve();
+					await until(async () => heartbeatPids.length >= 2 && (await heartbeatAt()) > before, ROW_GUARD_MS);
+					const secondHeartbeatAt = await heartbeatAt();
+					await storage.writeText(file, transcript(ID, "after the server-ended beat"));
 
-				expect({
-					held: storage.sessionClaimLost?.(ID),
-					newBackend: heartbeatPids[0] !== heartbeatPids.at(-1),
-					secondBeatLanded: secondHeartbeatAt > before,
-					fencedWriteLanded: (await db.row(file))?.content === transcript(ID, "after the server-ended beat"),
-					heartbeatAtSecondBeat: (await heartbeatAt()) === secondHeartbeatAt,
-				}).toEqual({
-					held: false,
-					newBackend: true,
-					secondBeatLanded: true,
-					fencedWriteLanded: true,
-					heartbeatAtSecondBeat: true,
-				});
+					expect({
+						held: storage.sessionClaimLost?.(ID),
+						newBackend: heartbeatPids[0] !== heartbeatPids.at(-1),
+						secondBeatLanded: secondHeartbeatAt > before,
+						fencedWriteLanded: (await db.row(file))?.content === transcript(ID, "after the server-ended beat"),
+						heartbeatAtSecondBeat: (await heartbeatAt()) === secondHeartbeatAt,
+					}).toEqual({
+						held: false,
+						newBackend: true,
+						secondBeatLanded: true,
+						fencedWriteLanded: true,
+						heartbeatAtSecondBeat: true,
+					});
+				} finally {
+					heartbeatGate.resolve();
+					laterBeats.resolve();
+				}
 				release?.();
 				await storage.drain();
 			},
-			30_000,
+			ROW_GUARD_MS,
 		);
 		it.skipIf(adapter !== "postgres")(
 			"sends a heartbeat as five messages on one connection: opening, read-only check, both bounds in one, update, COMMIT",
@@ -1094,25 +1105,29 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			expect((await db.row(file))?.content).toContain("unclaimed");
 		});
 
-		it("counts a lease row that is gone as lost, and writes nothing more under it", async () => {
-			await using db = await openLeaseDb(adapter, url ?? "");
-			const storage = await db.open({ lease: SHORT });
-			const file = sessionFile(db);
-			const release = await storage.acquireSessionClaim?.(ID, file);
-			expect(release).toBeFunction();
-			await storage.writeText(file, transcript(ID, "held"));
-			await storage.drain();
-			const before = await db.row(file);
-			// Another holder came, wrote and released: only a release deletes a row.
-			await db.sql(`DELETE FROM ${db.leaseTable} WHERE session_id = @1`, [ID]);
-			await until(() => storage.sessionClaimLost?.(ID) === true, 5000);
+		it(
+			"counts a lease row that is gone as lost, and writes nothing more under it",
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const storage = await db.open({ lease: SHORT });
+				const file = sessionFile(db);
+				const release = await storage.acquireSessionClaim?.(ID, file);
+				expect(release).toBeFunction();
+				await storage.writeText(file, transcript(ID, "held"));
+				await storage.drain();
+				const before = await db.row(file);
+				// Another holder came, wrote and released: only a release deletes a row.
+				await db.sql(`DELETE FROM ${db.leaseTable} WHERE session_id = @1`, [ID]);
+				await until(() => storage.sessionClaimLost?.(ID) === true, ROW_GUARD_MS);
 
-			expect(await rejection(storage.writeText(file, transcript(ID, "after")))).toBeInstanceOf(
-				SessionLeaseLostError,
-			);
-			expect(await db.row(file)).toEqual(before);
-			release?.();
-		}, 30_000);
+				expect(await rejection(storage.writeText(file, transcript(ID, "after")))).toBeInstanceOf(
+					SessionLeaseLostError,
+				);
+				expect(await db.row(file)).toEqual(before);
+				release?.();
+			},
+			ROW_GUARD_MS,
+		);
 
 		it("refuses createTable: false without the lease table when it claims, and needs none when it does not", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
@@ -1544,7 +1559,10 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					await storage.drain();
 					expect((await db.row(file))?.content).toContain("written by the agent login");
 					await db.ageLease(ID, SHORT.expiryMs);
-					await until(async () => ((await db.leases(ID))[0]?.ageMs ?? Number.POSITIVE_INFINITY) < SHORT.expiryMs);
+					await until(
+						async () => ((await db.leases(ID))[0]?.ageMs ?? Number.POSITIVE_INFINITY) < SHORT.expiryMs,
+						ROW_GUARD_MS,
+					);
 					release?.();
 					await storage.drain();
 					expect(await db.leases(ID)).toEqual([]);
@@ -1555,7 +1573,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					await db.sql(`DROP ROLE IF EXISTS ${role}`);
 				}
 			},
-			30_000,
+			ROW_GUARD_MS,
 		);
 
 		it.skipIf(adapter !== "mysql")(
@@ -1623,7 +1641,10 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					// undefined here.
 					expect((await storage.findPathsById(ID))?.map(entry => entry.path)).toEqual([file]);
 					await db.ageLease(ID, SHORT.expiryMs);
-					await until(async () => ((await db.leases(ID))[0]?.ageMs ?? Number.POSITIVE_INFINITY) < SHORT.expiryMs);
+					await until(
+						async () => ((await db.leases(ID))[0]?.ageMs ?? Number.POSITIVE_INFINITY) < SHORT.expiryMs,
+						ROW_GUARD_MS,
+					);
 					release?.();
 					await storage.drain();
 					expect(await db.leases(ID)).toEqual([]);
@@ -1633,7 +1654,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					await db.sql(`DROP USER IF EXISTS ${account}`);
 				}
 			},
-			30_000,
+			ROW_GUARD_MS,
 		);
 	});
 }

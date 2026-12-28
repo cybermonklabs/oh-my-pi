@@ -73,6 +73,7 @@ import type {
 	AssistantMessage,
 	CodexCompactionContext,
 	Context,
+	DispatchHold,
 	ImageContent,
 	Judge,
 	Message,
@@ -438,6 +439,7 @@ import type {
 	BtwAssistantMessage,
 	BtwUsageOrigin,
 	CommandMetadataChangedListener,
+	ConfirmedMessageOptions,
 	ContextUsageBreakdown,
 	DequeuedMessage,
 	DroppedPrompt,
@@ -448,6 +450,7 @@ import type {
 	HandedOffJob,
 	IdleRecord,
 	InputOrigin,
+	MessageReceipt,
 	ModelCycleResult,
 	OwnedJobsEnd,
 	Prewalk,
@@ -522,6 +525,7 @@ import {
 } from "./codex-auto-reset";
 import { computeSessionContextBreakdownWithSavings } from "./context-usage-runtime";
 import { approvedPlanFileOf } from "./cold-message";
+import { ConfirmedMessages } from "./confirmed-messages";
 import { promptCacheEntryLapsed } from "./prompt-cache-entry";
 import { COST_GATE_NOTICE_SOURCE, CostCapError, type CostCapRefusal, CostGate, type CostGateApi } from "./cost-gate";
 import { installModelCooldownGuard } from "./model-cooldown-guard";
@@ -888,7 +892,6 @@ import {
 	cfgTodoEnabled,
 	NATIVE_TODO_BACKEND,
 	cfgToolsApproval,
-	cfgLaunchEnabled,
 } from "../tools/settings";
 import { cfgTtsrJudge } from "../export/ttsr-settings";
 
@@ -1937,6 +1940,8 @@ export class AgentSession implements SettingsScope, AgentViewSession, ActorWorkS
 	>();
 	/** Wake records waiting for history replacement, before they own a run. */
 	readonly #parkedIrcWakes = new Set<AgentMessage[]>();
+	/** The records of each wake from its start until its turn has ended or it has given them back. */
+	readonly #runningIrcWakes = new Set<AgentMessage[]>();
 	/** Tagged inputs opening their own runs, until emission starts or the run ends. */
 	readonly #runOpeners = new Set<AgentMessage>();
 	#drainedAsideRun?: DrainedAsideRun;
@@ -2059,6 +2064,7 @@ export class AgentSession implements SettingsScope, AgentViewSession, ActorWorkS
 	#toolChoiceQueue = new ToolChoiceQueue();
 
 	readonly #bash: BashRunner;
+	readonly #confirmed: ConfirmedMessages;
 
 	readonly #eval: EvalRunner;
 	readonly #evalToolSession: ToolSession | undefined;
@@ -2648,6 +2654,7 @@ export class AgentSession implements SettingsScope, AgentViewSession, ActorWorkS
 	 *  queue was consumed normally or a new turn already started. */
 	#drainStrandedQueuedMessages(): void {
 		if (this.#abortInProgress) return;
+		this.#confirmed.sweep();
 		// Session transitions (newSession/`/new`, compact, model-switch, session-switch,
 		// dispose) call #disconnectFromAgent() BEFORE `await abort()`, so abort's own
 		// finally lands here with no listener attached. Auto-resuming now would snapshot
@@ -2785,7 +2792,7 @@ export class AgentSession implements SettingsScope, AgentViewSession, ActorWorkS
 	#recordWithoutTurn(records: readonly AgentMessage[]): void {
 		if (records.length === 0) return;
 		if (this.#holdsIdleRecords()) {
-			this.recordIdle({ make: () => this.#recordWithoutTurn(records) });
+			this.recordIdle({ messages: records, make: () => this.#recordWithoutTurn(records) });
 			return;
 		}
 		if (!this.#unsubscribeAgent) {
@@ -3094,6 +3101,7 @@ export class AgentSession implements SettingsScope, AgentViewSession, ActorWorkS
 		let prepared = false;
 		const setupAbort = new AbortController();
 		this.#turnSetupAbortControllers.add(setupAbort);
+		this.#runningIrcWakes.add(records);
 		void (async () => {
 			try {
 				// Join the pooled-yield rebuild before preparing policy from its winning base.
@@ -3207,6 +3215,7 @@ export class AgentSession implements SettingsScope, AgentViewSession, ActorWorkS
 			} finally {
 				releaseOpeners?.();
 				this.#turnSetupAbortControllers.delete(setupAbort);
+				this.#runningIrcWakes.delete(records);
 				dispatched();
 				try {
 					await this.#waitForPostPromptRecovery(generation);
@@ -3586,6 +3595,17 @@ export class AgentSession implements SettingsScope, AgentViewSession, ActorWorkS
 			recordIdle: record => this.recordIdle(record),
 		};
 		this.#bash = new BashRunner(bashHost);
+		this.#confirmed = new ConfirmedMessages({
+			sessionManager: this.sessionManager,
+			disposed: this.#disposeAbortController.signal,
+			warn: message => this.emitNotice("warning", message, "session-durability"),
+			unqueue: messages => this.#unqueueMessages(messages),
+			transitioning: () => this.isSessionTransitioning,
+			transitionEnd: () => this.waitForSessionTransition(),
+			atRest: () => !this.isStreaming && !this.#abortInProgress,
+			delivers: message => this.#canStillDeliver(message),
+			context: () => this.agent.state.messages,
+		});
 		// Power assertions are taken per turn (see #beginInFlight); nothing acquired here.
 		const evalHost: EvalRunnerHost = {
 			agent: this.agent,
@@ -3988,8 +4008,6 @@ export class AgentSession implements SettingsScope, AgentViewSession, ActorWorkS
 					retryAtMs: cooling.untilMs,
 				});
 			}
-			const disposed = this.#disposeAbortController.signal;
-			const lifetime = options?.signal ? AbortSignal.any([options.signal, disposed]) : disposed;
 			return sideStreamFn(model, context, {
 				...options,
 				...(this.#recovery.omitsDemotedReasoning(model) ? { omitDemotedReasoning: true } : {}),
@@ -3999,7 +4017,7 @@ export class AgentSession implements SettingsScope, AgentViewSession, ActorWorkS
 				thinkingBudgets:
 					options?.thinkingBudgets ?? this.agent.thinkingBudgets ?? cfgThinkingBudgets.get(this.settings),
 				kimiApiFormat: resolveKimiApiFormat(this.settings, options?.kimiApiFormat),
-				beforeDispatch: agentPauseGate.dispatchHold(lifetime, options?.beforeDispatch),
+				beforeDispatch: this.confirmedDurabilityHold(options?.signal, options?.beforeDispatch),
 			});
 		};
 		this.#onPayload = config.onPayload;
@@ -4250,6 +4268,8 @@ export class AgentSession implements SettingsScope, AgentViewSession, ActorWorkS
 		this.agent.hasPendingDrainedAside = this.#hasPendingDrainedAside;
 		this.agent.commitInputThinking = this.#commitInputThinking;
 		this.agent.withInputToolChoice = this.#withTaggedInputToolChoice;
+		this.agent.waitForDurableInputs = this.#confirmed.wait;
+		this.agent.isLiveSteeringExcluded = this.#confirmed.owesRow;
 		const sessionToolsHost: SessionToolsHost = {
 			agent: this.agent,
 			sessionManager: this.sessionManager,
@@ -4280,6 +4300,7 @@ export class AgentSession implements SettingsScope, AgentViewSession, ActorWorkS
 			toolDefinitionsDigest: (tools, model) => this.agent.declaredToolsFingerprint(model ?? this.model, tools),
 			clearMemoryPromotionSnapshot: () => this.#memory.clearPromotionSnapshot(),
 			captureMemoryPromotionSnapshot: prompt => this.#memory.capturePromotionSnapshot(prompt),
+			setAdvisorMemoryPrompt: memoryPrompt => this.setAdvisorMemoryPrompt(memoryPrompt),
 			adoptMemoryRecall: (recall, changes) => this.#memory.adoptRecall(recall, changes),
 			memoryRecall: () => this.#memory.recall,
 			memoryRecallScope: () => this.#memory.recallScope(),
@@ -4589,6 +4610,7 @@ export class AgentSession implements SettingsScope, AgentViewSession, ActorWorkS
 			abortInProgress: () => this.#abortInProgress,
 			planModeState: () => this.#planModeState,
 			clientBridge: () => this.#clientBridge,
+			dispatchHold: (signal, inner) => this.confirmedDurabilityHold(signal, inner),
 			emitSessionEvent: event => this.#emitSessionEvent(event),
 			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
 			sendCustomMessage: (message, options) => this.sendCustomMessage(message, options),
@@ -4646,6 +4668,7 @@ export class AgentSession implements SettingsScope, AgentViewSession, ActorWorkS
 			modelRegistry: this.#modelRegistry,
 			extensionRunner: this.#extensionRunner,
 			sideStreamFn: this.#sideStreamFn,
+			dispatchHold: (signal, inner, messages) => this.confirmedDurabilityHold(signal, inner, messages),
 			chooseSideRoute: (models, signal, tried, walk) => this.#chooseSideRoute(models, signal, tried, walk),
 			sideRouteServes: async (models, signal, tried, walk) =>
 				(await this.#router.choose({ ...this.#sideRouteRequest(models, tried, walk), signal })).kind === "model",
@@ -4923,6 +4946,7 @@ export class AgentSession implements SettingsScope, AgentViewSession, ActorWorkS
 			prepareSimpleStreamOptions: (options, provider) => this.prepareSimpleStreamOptions(options, provider),
 			effectiveServiceTier: model => this.#models.effectiveServiceTier(model),
 			missingInstructionSectionNotices: messages => this.#sideInstructionSectionNotices(messages),
+			dispatchHold: (signal, messages) => this.confirmedDurabilityHold(signal, undefined, messages),
 		};
 		this.#handoff = new SessionHandoff(handoffHost);
 
@@ -4984,8 +5008,9 @@ export class AgentSession implements SettingsScope, AgentViewSession, ActorWorkS
 		this.#watchModelAvailabilitySettings();
 		// Left only once disposal has finished: a disposing session's teardown is work of its actor.
 		this.#leaveActorWork = joinActorWork(this);
-		// The actor counts every live service of the daemon on this machine, an earlier process's included.
-		if (this.#ownedAsyncJobManager && cfgLaunchEnabled.get(this.settings)) seedServiceBoard();
+		// The actor counts every live service of the daemon on this machine, an earlier process's included, whether or
+		// not this session may launch services itself.
+		if (this.#ownedAsyncJobManager) seedServiceBoard();
 		// Last: makes the session addressable by its instance key (and, on a worker, published to main).
 		registerLocalSession(this);
 	}
@@ -5849,9 +5874,9 @@ export class AgentSession implements SettingsScope, AgentViewSession, ActorWorkS
 	/**
 	 * This session's own work, read on its thread, without the jobs its manager counts. Busy from its turn's admission
 	 * through every tail of it, while it compacts, retries, runs a side turn or a user command, while an advisor
-	 * reviews, while a delivered result or message waits for the turn it starts, and from the start of its disposal;
-	 * its live owned services are background work; it wakes at the earliest of its scheduled prompts, idle recap and
-	 * compaction, cache warm, advisor quota recheck and extension timers.
+	 * reviews, while a delivered result or message waits for the turn it starts, during a transcript reset window,
+	 * and from the start of disposal. Its live owned services are background work; it wakes at the earliest of its
+	 * scheduled prompts, idle recap and compaction, cache warm, advisor quota recheck and extension timers.
 	 */
 	actorWork(): ActorWorkReading {
 		const own: ActorWorkReading = {
@@ -5867,6 +5892,7 @@ export class AgentSession implements SettingsScope, AgentViewSession, ActorWorkS
 				this.isRetrying ||
 				this.#ttsr.resumeGate !== undefined ||
 				this.#isRewritingHistory ||
+				this.#resetWindowDepth > 0 ||
 				this.#maintenance.speculationState === "running" ||
 				this.#sideTurns > 0 ||
 				this.isBashRunning ||
@@ -7505,7 +7531,10 @@ export class AgentSession implements SettingsScope, AgentViewSession, ActorWorkS
 	async #persistMessageEnd(message: AgentMessage, promptGeneration: number): Promise<void> {
 		// Session transitions may replace the transcript before a queued commit
 		// runs. Never append the previous conversation to the replacement session.
-		if (this.#promptGeneration !== promptGeneration) {
+		const owesRow = this.#confirmed.owesRow(message);
+		// The words of a confirmed message that an abort leaves in the live context still get their row.
+		const keepsRow = owesRow && !this.isSessionTransitioning && this.agent.state.messages.includes(message);
+		if (this.#promptGeneration !== promptGeneration && !keepsRow) {
 			const captured = this.#interruptedCaptureResults;
 			if (
 				message.role === "toolResult" &&
@@ -7533,6 +7562,12 @@ export class AgentSession implements SettingsScope, AgentViewSession, ActorWorkS
 			if (message.role === "custom" && message.customType === "ttsr-injection") {
 				this.#ttsr.releaseDeferredReservationFromDetails(message.details);
 			}
+			// The end of the transition decides whether the live context keeps the words: a rolled-back one does.
+			if (owesRow && this.isSessionTransitioning) {
+				void this.waitForSessionTransition()
+					.then(() => this.#queueMessageEndPersistence(message, promptGeneration))
+					.catch(error => logger.warn("Persisting a confirmed message failed", { error: String(error) }));
+			} else this.#confirmed.unwritten(message);
 			return;
 		}
 		if (message.role === "hookMessage" || message.role === "custom") {
@@ -7547,7 +7582,7 @@ export class AgentSession implements SettingsScope, AgentViewSession, ActorWorkS
 					message.role === "custom"
 						? message.startedTurn || (!isExcludedFromContext(message) && !this.#withoutTurnRecords.has(message))
 						: undefined;
-				this.sessionManager.appendCustomMessageEntry(
+				const entryId = this.sessionManager.appendCustomMessageEntry(
 					message.customType,
 					message.content,
 					message.display,
@@ -7561,6 +7596,7 @@ export class AgentSession implements SettingsScope, AgentViewSession, ActorWorkS
 					message.role === "custom" ? message.tag : undefined,
 					startedTurn || undefined,
 				);
+				this.#confirmed.recorded(message, entryId);
 			}
 			if (message.role === "custom" && message.customType === "ttsr-injection") {
 				this.#ttsr.markInjectedFromDetails(message.details);
@@ -10464,7 +10500,12 @@ export class AgentSession implements SettingsScope, AgentViewSession, ActorWorkS
 		const paints: Array<() => void> = [];
 		this.#heldPaints = paints;
 		for (const entry of idle) {
-			if (entry.generation !== generation) continue;
+			if (entry.generation !== generation) {
+				for (const message of entry.record.messages ?? []) {
+					this.#confirmed.withdrawn(message, "The session was replaced before the confirmed message was recorded");
+				}
+				continue;
+			}
 			try {
 				entry.record.make?.();
 				entry.record.save?.();
@@ -10623,6 +10664,7 @@ export class AgentSession implements SettingsScope, AgentViewSession, ActorWorkS
 		while (turn.nested.size > 0) await Promise.allSettled(turn.nested);
 		turn.released = true;
 		if (fromOutside) this.#queuedSessionTransitions--;
+		this.#confirmed.sweep();
 		done.resolve();
 	}
 
@@ -11263,6 +11305,8 @@ export class AgentSession implements SettingsScope, AgentViewSession, ActorWorkS
 		if (this.agent.withInputToolChoice === this.#withTaggedInputToolChoice) {
 			this.agent.withInputToolChoice = undefined;
 		}
+		this.#confirmed.end();
+		if (this.agent.isLiveSteeringExcluded === this.#confirmed.owesRow) this.agent.isLiveSteeringExcluded = undefined;
 		// beginDispose() drained the rest; this catches registrations made during teardown.
 		for (const dispose of this.#disposers.splice(0)) dispose();
 		this.#eventListeners = [];
@@ -12688,10 +12732,28 @@ export class AgentSession implements SettingsScope, AgentViewSession, ActorWorkS
 	 * Rebuilds the stable base prompt, optionally discarding a stale asynchronous rebuild. A rebuild a settings
 	 * change started passes `settingsChange`, which holds it on a bound prompt, and one that finishes such a change,
 	 * or this process's startup, in the background passes `joinsHeldChange`, which joins a held one or the kept
-	 * restored transcript prompt (see {@link SessionTools.refreshBaseSystemPrompt}).
+	 * restored transcript prompt (see {@link SessionTools.refreshBaseSystemPrompt}). `onCommit` runs as the render
+	 * becomes the committed base or the live build beside a kept one, or is again the build a kept one stands in for,
+	 * or, without a renderer, as the rebuild commits, after every other step that can throw, and a throw from it
+	 * leaves the prompt as it was.
 	 */
 	refreshBaseSystemPrompt(commitIf?: () => boolean, options?: BasePromptRebuildOptions): Promise<void> {
 		return this.#tools.refreshBaseSystemPrompt(commitIf, options);
+	}
+
+	/** States that {@link refreshBaseSystemPrompt} runs `onCommit`, for callers that publish state with the prompt. */
+	get basePromptCommitHook(): true {
+		return true;
+	}
+
+	/** Whether nothing binds the prompt yet: the transcript holds no reply, and no primary model call captured it. */
+	get promptUnanswered(): boolean {
+		return this.#tools.promptUnanswered;
+	}
+
+	/** Whether the base withholds a change from the model: a held settings rebuild, or a kept restored prompt. */
+	get withholdsPromptChange(): boolean {
+		return this.#tools.withholdsPromptChange;
 	}
 
 	/**
@@ -17606,7 +17668,7 @@ export class AgentSession implements SettingsScope, AgentViewSession, ActorWorkS
 	}
 
 	#saveCustomMessage<T>(message: CustomMessage<T>): void {
-		this.sessionManager.appendCustomMessageEntry(
+		const entryId = this.sessionManager.appendCustomMessageEntry(
 			message.customType,
 			message.content,
 			message.display,
@@ -17617,10 +17679,12 @@ export class AgentSession implements SettingsScope, AgentViewSession, ActorWorkS
 			message.timestamp,
 			message.excludeFromContext,
 		);
+		this.#confirmed.recorded(message, entryId);
 	}
 
 	#appendIdleMessage(message: CustomMessage, paint: boolean): void {
 		this.recordIdle({
+			messages: [message],
 			make: () => this.agent.appendMessage(message),
 			save: () => this.#saveCustomMessage(message),
 			paint: paint
@@ -17630,6 +17694,67 @@ export class AgentSession implements SettingsScope, AgentViewSession, ActorWorkS
 					}
 				: undefined,
 		});
+	}
+
+	/**
+	 * Send `message` through the session's ordinary queues to the journal `options.binding` names, and hold each model
+	 * request of this session from the moment the live context carries its words until its row is durable.
+	 *
+	 * `dispatch` runs the send at once, or later when the host holds its sends.
+	 */
+	sendCustomMessageConfirmed<T = unknown>(
+		message: CustomMessagePayload<T>,
+		options: ConfirmedMessageOptions,
+		dispatch: (send: () => Promise<boolean>) => Promise<boolean> = send => send(),
+	): MessageReceipt {
+		return this.#confirmed.send(options.binding, dispatch, () => {
+			// The caller can still change its own objects while the send is held.
+			const payload = normalizeCustomMessagePayload<T>(message);
+			const delivery = { ...options };
+			return { payload, submit: () => this.sendCustomMessage(payload, delivery) };
+		});
+	}
+
+	/** The hold of a request that carries this session's words ({@link ConfirmedMessages.hold}). */
+	confirmedDurabilityHold(
+		signal?: AbortSignal,
+		inner?: DispatchHold,
+		messages?: readonly AgentMessage[],
+	): DispatchHold {
+		return this.#confirmed.hold(signal, inner, messages);
+	}
+
+	/** Take those of `messages` that wait in a queue out of it. What a take, a preparation or the loop holds stays there. */
+	#unqueueMessages(messages: ReadonlySet<AgentMessage>): ReadonlySet<AgentMessage> {
+		const matches = (message: AgentMessage): boolean => messages.has(message);
+		const removed = new Set([...this.agent.peekSteeringQueue(), ...this.agent.peekFollowUpQueue()].filter(matches));
+		for (const message of messages) {
+			if (this.agent.hasHandedOffQueuedMessages(undefined, parked => parked === message)) removed.add(message);
+		}
+		if (removed.size > 0) {
+			this.agent.removePendingQueuedMessages(removed);
+			this.#reconcileQueuedMessageDrain();
+		}
+		const nextTurn = this.#pendingNextTurnMessages;
+		if (nextTurn.some(matches)) this.#pendingNextTurnMessages = nextTurn.filter(message => !matches(message));
+		const asides = this.#irc.withdrawAsides(matches);
+		if (asides.length > 0 && this.#ircRollbackSnapshots.size === 0) this.#scheduleRunCheck();
+		const parked = [...this.#parkedIrcWakes].flatMap(records => takeQueuedGroups(records, matches));
+		return new Set([...removed, ...nextTurn.filter(matches), ...asides, ...parked]);
+	}
+
+	#canStillDeliver(message: AgentMessage): boolean {
+		if (this.#isDisposed) return false;
+		return (
+			this.agent.peekSteeringQueue().includes(message) ||
+			this.agent.peekFollowUpQueue().includes(message) ||
+			this.agent.peekUndeliveredQueuedMessages().includes(message) ||
+			this.#pendingExcludedRows.some(row => row === message) ||
+			this.#logicalPendingNextTurnMessages().some(pending => pending === message) ||
+			this.#heldQueuedMessages.has(message) ||
+			this.#irc.somePending(record => record === message) ||
+			[...this.#parkedIrcWakes, ...this.#runningIrcWakes].some(records => records.includes(message))
+		);
 	}
 
 	async #sendCustomMessage<T = unknown>(
@@ -17734,6 +17859,7 @@ export class AgentSession implements SettingsScope, AgentViewSession, ActorWorkS
 		if (this.activeVoiceCall) markDuringLiveCall(appMessage);
 		const normalizedAppMessage = await this.#normalizeAgentMessageImages(appMessage);
 		if (options?.isCurrent?.() === false) return false;
+		if (!this.#confirmed.accept(message, normalizedAppMessage)) return false;
 		if (normalizedAppMessage.excludeFromContext) {
 			// The model never sees this row, so it must not start or extend a turn: a steer or aside would
 			// buy a provider call on unchanged context. Mid-run (prompt setup included) it is queued like
@@ -18289,6 +18415,7 @@ export class AgentSession implements SettingsScope, AgentViewSession, ActorWorkS
 		for (const message of [...steeringAll, ...followUpAll]) {
 			if (!kept.has(message)) {
 				this.#providerBoundary.discardImageDescriptionFiles(message);
+				this.#confirmed.withdrawn(message, "Aborted before the confirmed message was recorded");
 				this.#dropInputModelMentions(message);
 				if (message.role === "custom" && message.customType === "ttsr-injection") {
 					this.#ttsr.releaseDeferredReservationFromDetails(message.details);
@@ -18871,7 +18998,10 @@ export class AgentSession implements SettingsScope, AgentViewSession, ActorWorkS
 			// Keep them out of memory too, so rollback cannot replay a tagged input or an unowned alias.
 			const staged = matchingQueuedGroups(
 				messages,
-				record => queuedInputTag(record) !== undefined || this.#pendingModelMentions.has(record),
+				record =>
+					queuedInputTag(record) !== undefined ||
+					this.#pendingModelMentions.has(record) ||
+					this.#confirmed.owesRow(record),
 			);
 			for (const { message, companions } of staged) {
 				this.agent.suppressCurrentRunMessages([message, ...companions, ...(replacements?.get(message) ?? [])]);
@@ -18886,6 +19016,7 @@ export class AgentSession implements SettingsScope, AgentViewSession, ActorWorkS
 		// The loop commits these inputs before it sends a request. This hook also runs when
 		// a queued input folds into the transcript without a request.
 		for (const message of messages) {
+			this.#confirmed.emitted(message);
 			this.#runOpeners.delete(message);
 			asides?.delete(message);
 			this.#queuedPrewalkSwitches.delete(message);
@@ -19771,6 +19902,9 @@ export class AgentSession implements SettingsScope, AgentViewSession, ActorWorkS
 			if (this.agent.state.isStreaming || this.agent.hasQueuedMessages() || pausedRun) {
 				this.#turnSettledSinceUserInterrupt = false;
 			}
+		}
+		if (options?.preserveCompaction !== true) {
+			this.#confirmed.withdraw("Aborted before the confirmed message was recorded");
 		}
 		// Pull the agent work an editor-restoring interrupt withdrew (clearQueue({ forInterrupt:
 		// true })), and on a user interrupt advisor concerns, out of the steer/follow-up queues
@@ -21928,7 +22062,7 @@ export class AgentSession implements SettingsScope, AgentViewSession, ActorWorkS
 				// re-dispatches on its own after a rotation. The side stream
 				// parks each of those dispatches at the gate first, so what
 				// changed under the pause is checked here, after the wait.
-				beforeDispatch: assertChosenTurnReady,
+				beforeDispatch: this.confirmedDurabilityHold(args.signal, assertChosenTurnReady, snapshot.messages),
 				signal: args.signal ? AbortSignal.any([args.signal, streamAbort.signal]) : streamAbort.signal,
 			},
 			model.provider,
@@ -23184,6 +23318,8 @@ export class AgentSession implements SettingsScope, AgentViewSession, ActorWorkS
 				this.#tools.followBranchDeclarations();
 				this.#advisors.resetSessionState();
 				this.#closeCodexProviderSessionsForHistoryRewrite();
+			} else {
+				this.#confirmed.writeAgain();
 			}
 
 			this.#advisors.reattachRecorderFeeds();
@@ -23676,6 +23812,7 @@ export class AgentSession implements SettingsScope, AgentViewSession, ActorWorkS
 		// All cancellation/no-op exits are behind us. Invalidate prompt setup
 		// admitted on the abandoned branch before committing any tree changes.
 		this.#promptGeneration++;
+		this.#confirmed.withdraw("Moving in the session tree dropped the queued confirmed message");
 
 		// Determine the new leaf position based on target type
 		let newLeafId: string | null;

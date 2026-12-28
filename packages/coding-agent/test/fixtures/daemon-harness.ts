@@ -186,8 +186,8 @@ export class IsolatedDaemon {
 	readonly #root: string;
 	readonly #previousDir: string | undefined;
 	readonly #previousTcp: string | undefined;
-	/** The processes {@link track} opened, each signalled through that reference on teardown. */
-	readonly #tracked: Process[] = [];
+	/** The processes {@link track} opened, by pid, each signalled through that reference on teardown. */
+	readonly #tracked = new Map<number, Process>();
 	/** The daemons this process had started, by pid, when create() set the dir: none is the dir's. */
 	readonly #earlierDaemons: ReadonlyMap<number, Process>;
 
@@ -245,13 +245,15 @@ export class IsolatedDaemon {
 	/**
 	 * Processes to kill on teardown if they are still alive (daemon, units). Each is opened here, as
 	 * the caller just saw it, and teardown signals and waits on that reference: by then the pid may
-	 * name another process.
+	 * name another process. The first process tracked under a pid stays: {@link dispose} tracks the pid
+	 * a daemon's welcome reported, and once that process exited its pid may name one the test never
+	 * started. A process that already exited is not kept, so it does not hold its pid against a later one.
 	 */
 	track(...pids: number[]): void {
 		for (const pid of pids) {
-			if (pid === process.pid) continue;
+			if (pid === process.pid || this.#tracked.has(pid)) continue;
 			const tracked = Process.fromPid(pid);
-			if (tracked) this.#tracked.push(tracked);
+			if (tracked?.status() === ProcessStatus.Running) this.#tracked.set(pid, tracked);
 		}
 	}
 
@@ -331,7 +333,9 @@ export class IsolatedDaemon {
 				else process.env[DAEMON_DIR_ENV] = this.#previousDir;
 				if (this.#previousTcp !== undefined) process.env[DAEMON_TCP_ENV] = this.#previousTcp;
 			}
-			await killDaemonsOf(this.dir, [...this.#tracked, ...started, ...(await recordedDaemons(this.dir))]);
+			await killDaemonsOf(this.dir, [...this.#tracked.values(), ...started, ...(await recordedDaemons(this.dir))]);
+			// Each has exited: a second dispose must not signal them again.
+			this.#tracked.clear();
 			await fs.rm(this.#root, { recursive: true, force: true });
 		}
 	}

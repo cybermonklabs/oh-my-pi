@@ -128,7 +128,7 @@ Core methods:
 - `registerMessageRenderer`, `registerAssistantThinkingRenderer`, `registerAssistantTextRenderer`, `registerTranscriptPresenter`, `registerLinkScheme`
 - `registerComposerShape`
 - `setLabel`, `getFlag`
-- `sendMessage`, `sendUserMessage`, `sendUserInput`, `appendEntry`, `registerCarryRule`, `registerSessionReducer`, `exec`
+- `sendMessage`, `sendMessageConfirmed`, `sendUserMessage`, `sendUserInput`, `appendEntry`, `appendEntryConfirmed`, `registerCarryRule`, `registerSessionReducer`, `exec`
 - `getActiveTools`, `getAllTools`, `setActiveTools` — tool selection belongs to `pi`, not to handler contexts (`ctx` has no tool-selection methods). They throw while the factory runs and work from `session_start` on: every session, subagents included, activates its initial tools before `session_start`, so `pi.getActiveTools()` there returns the starting set and `await pi.setActiveTools(...)` there shapes what the model sees from the first turn (e.g. hide tools when `ctx.agent.kind === "sub"`).
 - `getCommands`
 - `getSessionName`, `setSessionName`
@@ -421,6 +421,43 @@ a `session_start` or `resources_discover` handler) is held until those handlers
 return, so a handler can await it: it resolves once accepted, and only the host
 reports how it ends.
 
+### Confirmed delivery
+
+An extension that acknowledges a message to its source, or acts once on an entry it wrote, needs to know that the entry is stored. `pi.sendMessageConfirmed` and `pi.appendEntryConfirmed` say so:
+
+```ts
+pi.on("session_start", async (_event, ctx) => {
+	if (!pi.sendMessageConfirmed || !pi.appendEntryConfirmed) return; // this host confirms nothing
+	const binding = ctx.sessionManager.getJournalBinding();
+	await pi.appendEntryConfirmed(binding, "com.example.bridge.seen", { id: "42" });
+	const { admitted, durable } = pi.sendMessageConfirmed(
+		{ customType: "com.example.bridge", content: "Hello", display: true, details: { id: "42" } },
+		{ binding, deliverAs: "steer", triggerTurn: true },
+	);
+	durable.then(
+		entry => acknowledge(entry), // the journal durably holds the message
+		error => keepAtSource(error), // it was not confirmed
+	);
+	await admitted; // accepted; never await `durable` in this handler, it settles only after startup
+});
+```
+
+- Both are `undefined` on a host whose session cannot confirm rows (an in-memory session, a `volatile` store such as `sqlite::memory:` or Redis, whose server answers a write before it has persisted it, or a custom storage module that does not set `volatile: false` or has neither `syncDurable` nor `confirmWrites`), and on every host until its session starts, so test for them in `session_start` or later, not while the extension loads. Once present, a rejection is a failure of the session or its store, or a withdrawal, not a missing feature.
+- `binding` names one journal. Take it when you decide to write. A call with the binding of a journal the session has left rejects and stores nothing.
+- `durable` says what happened to the message. Esc or another abort, `/new`, a switch, a fork, a branch, a tree move, disposal, or a conflict recovery to a sibling journal takes back a confirmed message that still waits in a queue: it is never shown, and `durable` rejects with an error named `MessageWithdrawnError`, which the host does not report to the user. A message that a turn has already taken stays with that turn. If its row is recorded, with or without a turn, `durable` resolves once the row is durable; if the session discards it, `durable` rejects.
+- When a conflict recovery moves the session to a sibling journal, a message that a turn has taken is recorded in the sibling. `durable` then rejects, but only once that row is written, so look for the message with `getEntries()` before you send it again.
+- A rejection of `durable` is no proof that the row is missing: the session can end, for example, before the store has confirmed a row that it already holds. Look for the row with `getEntries()`, and confirm it with `confirmEntry()`, before you send the message again.
+- `admitted` resolves once the session has accepted the message into its ordinary queue or turn, or holds it for its startup or for a change of session that still runs; it says nothing about a row. The row is recorded once when the turn takes it (or immediately for an idle no-turn card), in the exact order the agent took it.
+- A confirmed send made while startup or `/reload-plugins` discovery runs (from a `session_start` or `resources_discover` handler) is held until those handlers return, as `sendMessage` is, and then runs in call order with the other held sends. Await `admitted` in such a handler, and never `durable`: `durable` settles only after the handlers returned, so a handler that awaits it waits on itself until the handler timeout. If startup fails, or the session ends, is interrupted or leaves the journal before the held send runs, `durable` rejects and no row is recorded. `pi.appendEntryConfirmed` is not held, so such a handler can await it.
+- A confirmed send made while the session still changes (a resume, `/new`, a fork, a branch or a tree move, from a `session_switch` or `session_branch` handler, say) is held in the same way until that change has ended, since the change puts its own context in place after its handlers. The same rule holds in such a handler: await `admitted`, never `durable`. If the change fails and the session goes back to another journal, `durable` rejects and no row is recorded. An ordinary `sendMessage` is not held.
+- While any recorded row of a confirmed message is not yet durable (file and directory `fsync` on file storage, committed write on SQL/indexed storage, plus read-back verification), every acting and summarizing model request of that session waits at one session durability barrier (main loop, side turns, handoff, branch summaries, local and remote compaction, advisors including advisor overflow compaction, and auto-learn capture; confirmed messages also never ride live steering).
+- A confirmed row with `excludeFromContext: true` holds no request, since no request carries it. Sent during a run, it is recorded when the run ends or the next prompt starts, also after Esc, and `durable` settles then.
+- Each sync and read-back attempt has a bounded timeout (`SESSION_LEASE_EXPIRY_MS`) and is retried until the store answers. The waiting request itself has no timeout: while a request waits on a stalled store, the session emits a warning notice naming the kind of store (never credentials, paths, or DSNs), explaining that the user's prompt is kept and will go out once the store answers, and that aborting (Esc) ends the turn. Aborting ends the waiting turn while leaving the recorded row in the journal so the next request still waits for it first. Ending the session ends the waiting request too, and sends nothing.
+- Ordinary `sendMessage`, prompts, and sessions with no pending confirmed row return from the barrier synchronously with zero `fsync` calls and zero extra microtasks.
+- Known limit: when the session has left a confirmed message before its row was durable, an ordinary message with the same `customType` and the same millisecond timestamp is taken for that one, and each request that carries it ends with an error until the process restarts.
+- Known limit: do not send the types the session keeps for itself (`plan-mode-context`, `vibe-mode-context` and the prewalk nudge) as a confirmed message: the session writes no row of one that a turn takes, so `durable` does not settle and the next request waits until it is aborted.
+- Known limit: A confirmation that has to rewrite the whole file waits in the session's own write queue. The first confirmation of a journal does, since it stores the journal's id, and so does one after an edit in place. An ordinary `flush()` can hold that queue for as long as another session's write on the same store hangs. An extension should confirm an entry of its own before a message depends on it.
+
 `pi.sendUserMessage(content, { deliverAs })` submits text/images without slash-command
 or prompt-template expansion. Omit `deliverAs` to start a prompt when idle;
 while streaming, omission queues a steer. Explicit `"steer"` or `"followUp"`
@@ -480,7 +517,7 @@ Handlers and tool `execute` receive `ctx` with:
 - `getContextBreakdown()` resolves to the session's context-usage breakdown, the same one the status line and the ACP `/context` report read: `categories` (a fixed-order array of `{ id, label, tokens }`, with ids `systemPrompt`, `systemTools`, `systemContext`, `instructionFiles`, `skills` and `messages`, whose `tokens` sum to `usedTokens`), `usedTokens`, `freeTokens`, `autoCompactBufferTokens`, `contextWindow`, `thresholdTokens` and `snapcompact` (estimated wire savings, set only while a `snapcompact.*` setting is enabled and the estimate succeeds), or `undefined` when the host has no session. The interactive `/context` viewer derives a finer split from the same data, so treat these six categories as the coarse split, not what that viewer displays. Each call re-estimates those savings over the system prompt and message list on a worker thread, so await it on a timer rather than per frame when snapcompact is on
 - `getAsyncJobSnapshot()` returns the current session's read-only async-job snapshot, or `null` when no session owns the context; a running task job carries `completionPercent` (0–100), the subagent's latest self-estimate from `task.completionProbe`, once it reports one
 - `cancelAsyncJob(id)` cancels a running async job (e.g. a background `task` worker) this session owns, like `/jobs kill <id>`; returns `false` when the session owns no running job by that id. To stop them all, loop over `getAsyncJobSnapshot()?.running`
-- `pendingWork()` reports whether work runs now (`turnRunning`: a turn or its tail, a job result still waiting to be delivered, a compaction, a side turn until it has delivered its output, an advisor review, a user command, a timer callback until the promise or thenable it returned settles, a model request in flight, a session's teardown), how many background jobs are running (`backgroundJobs`: async jobs, live services, live subagent worker threads), and the earliest moment work starts on its own as an ISO 8601 timestamp, or `null` (`earliestWakeup`: a `ctx.setTimeout` or `ctx.setInterval` timer, a scheduled prompt once its host has started the scheduler, an idle recap or idle compaction, a cache warm, a quota-paused advisor's recheck). The top-level session, which owns the async job manager, reports its whole actor: every agent's running jobs and pending job results, the work of every live session and timer on its thread, subagents' and disposing sessions' included, and every live service of the daemon on this machine, whoever owns or holds it, one an earlier process left running included (asked of a daemon already running when the session starts, without starting one); each live subagent worker thread counts as one background job until the thread stops, since its sessions' work cannot be read from the main thread. A subagent's session counts only its own work and the services it owns or holds on its lease. It does not inspect raw JavaScript timers.
+- `pendingWork()` reports whether work runs now (`turnRunning`, including transcript resets and in-flight model requests), the count of background jobs (`backgroundJobs`), and the next time work starts on its own (`earliestWakeup`, an ISO 8601 timestamp or `null`). The top-level session owns the async job manager and reports the whole actor. It includes all agents' async jobs and pending job results, work on its own thread including MCP startup retries, and one background job for each live subagent worker thread until it stops. It also counts live project services on the daemon, including services an earlier process left running. The startup probe checks for a running daemon without starting one. A subagent reports its own work and the services it owns or holds on its lease. Scheduled prompts, idle recaps, idle compactions, cache warms, advisor rechecks, and timers created with `ctx.setTimeout` or `ctx.setInterval` can set the next wake time. An armed MCP startup retry can also set the top-level session's next wake time. Raw JavaScript timers do not count.
 - `compact(instructionsOrOptions?)`: accepts summary focus text or `CompactOptions`, including one-off `mode: "soft" | "remote" | "snapcompact"`, `onComplete`, `onError`, `suppressContinuation`, and `origin`. Pass `origin: "outside"` only when the compaction relays a person's request. An extension's own compaction leaves it unset
 - `isIdle()`, `hasPendingMessages()`, `abort()`
 - `withdrawQueued(tags, options?)` (optional): synchronously removes matching tagged input and its hidden companions from queues. It returns `{ withdrawn, taken }`. Each removed input includes its tag, queue, state, message, and companions (`admitting` entries have no message).
@@ -1433,7 +1470,7 @@ autocomplete stacking) is inert; `notify` logs a debug notification.
 
 For durable extension state:
 
-1. Persist with `pi.appendEntry("com.example.my-extension.state", data)`. The `customType` namespace is global: use a package- or reverse-domain-qualified value and avoid the core-reserved values in the [`custom` session-entry reference](./session.md#custom).
+1. Persist with `pi.appendEntry("com.example.my-extension.state", data)`, or with `pi.appendEntryConfirmed` when what you do next must not happen unless the entry survives ([Confirmed delivery](#confirmed-delivery)). The `customType` namespace is global: use a package- or reverse-domain-qualified value and avoid the core-reserved values in the [`custom` session-entry reference](./session.md#custom).
 2. Rebuild state from `ctx.sessionManager.getBranch()` on `session_start`, `session_branch`, `session_tree`.
 3. Keep tool result `details` structured when state should be visible/reconstructible from tool result history.
 

@@ -78,6 +78,18 @@ async function replaceAfterWindowsRenameFailure(
 	}
 }
 
+/** Sync the directory `dir`, so a file created in it or renamed into it survives a power loss. */
+export async function syncDirectory(dir: string): Promise<void> {
+	// Windows cannot open a directory for fsync.
+	if (process.platform === "win32") return;
+	const handle = await fs.promises.open(dir, "r");
+	try {
+		await handle.sync();
+	} finally {
+		await handle.close();
+	}
+}
+
 /**
  * Write a file through a private temp sibling and publish it with a single
  * rename, so a reader never observes a half-written file and a failed write

@@ -12,10 +12,13 @@ import { wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { diagnosticOrder, type FileDiagnostics, type ParsedDiagnostic, parseDiagnostic } from "../../tools/file-common";
 import { fileUriForTerminal } from "../../../utils/file-links";
+import { shortenEmbeddedPaths } from "../../../utils/render-utils";
 import { imageLinkTarget, READ_IMAGE_ROLE, RESULT_IMAGE_ROLE } from "../../transcript/image-links";
 import type { ImagePlaceholderLink } from "../../transcript/tool-block";
 import { expandHint } from "./frame";
 import { toolProps } from "./look";
+import { hasUnverifiedDiagnostics } from "../../../tools/details/lsp";
+import { cleanText } from "../../tools/agent-common";
 
 /** Diagnostics shown while collapsed. */
 const COLLAPSED_DIAGNOSTICS = 5;
@@ -125,7 +128,7 @@ export function diagnosticsRows(
 	langIcon: (filePath: string) => string,
 	title = "Diagnostics",
 ): string[] {
-	if (diag.messages.length === 0) return [];
+	if (diag.messages.length === 0 && !hasUnverifiedDiagnostics(diag)) return [];
 	const tree = theme.symbols;
 	const branchGlyph = tree.symbol("tree.branch");
 	const lastGlyph = tree.symbol("tree.last");
@@ -146,7 +149,7 @@ export function diagnosticsRows(
 	const icon = diag.errored
 		? theme.fg("error", tree.symbol("status.error"))
 		: theme.fg("warning", tree.symbol("status.warning"));
-	const summary = diag.summary.replaceAll("\t", "   ");
+	const summary = shortenEmbeddedPaths(cleanText(diag.summary));
 	const rows = [`${icon} ${theme.fg("toolTitle", title)}${summary ? ` ${theme.fg("dim", `(${summary})`)}` : ""}`];
 	const max = expanded ? diag.messages.length : COLLAPSED_DIAGNOSTICS;
 	const files = [...byFile.entries()];

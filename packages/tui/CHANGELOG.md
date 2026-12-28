@@ -19,6 +19,7 @@
 - Added optional `StreamSink.flushSync()`, `discard()`, and `close()` hooks for unbounded synchronous exit draining, permanent no-write disconnects, and private-descriptor cleanup ([#13794](https://github.com/can1357/oh-my-pi/pull/13794) by [@sjawhar](https://github.com/sjawhar)).
 - Added an optional final-output drain callback to `releaseTerminal()`, with a returned disposer, so emergency cleanup can drain a stopped driver's output after terminal ownership is released ([#13794](https://github.com/can1357/oh-my-pi/pull/13794) by [@sjawhar](https://github.com/sjawhar)).
 - Added `HostOptions.exitFlush`, `HistoryFlushOptions` and `EXIT_FLUSH_MAX_ROWS` (2,000) to bound an exiting host's eligible transcript flush without truncating blocks. Non-signal emergency restoration reads the same policy; signals and disconnects always use the cap ([#13799](https://github.com/can1357/oh-my-pi/pull/13799) by [@sjawhar](https://github.com/sjawhar)).
+- Test harnesses can observe input held by the terminal tokenizer through `TokenizerOptions.observePending` without changing key delivery or timers ([#23928](https://github.com/can1357/oh-my-pi/pull/23928) by [@sjawhar](https://github.com/sjawhar)).
 
 ### Fixed
 

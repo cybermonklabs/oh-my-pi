@@ -166,7 +166,7 @@ describe.skipIf(process.platform === "win32")("daemon client dialling", () => {
 		} finally {
 			vi.restoreAllMocks();
 		}
-	});
+	}, IsolatedDaemon.DISPOSE_TIMEOUT_MS);
 
 	// A listener that takes the client's connection and never answers its hello (a wedged daemon, or one whose
 	// endpoint another took over) must not hold the client's whole connect window: the client also dials again and

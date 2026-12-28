@@ -29,6 +29,7 @@ import {
 	stringifyJson,
 	toError,
 	withLoopPhase,
+	withTimeout,
 } from "@oh-my-pi/pi-utils";
 import { applyEntryPatches as applyStoredEntryPatches, isEntryPatchData } from "@oh-my-pi/pi-utils/entry-patches";
 import { isTaskToolDetails } from "../task/task-details";
@@ -38,6 +39,7 @@ import { sessionAiu } from "./aiu-billing";
 import type { SessionTreePosition } from "../modes/view-model/status-line/host";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { moveFileAcrossDevices } from "../utils/atomic-file";
+import { noteMintedSessionId } from "../exec/session-processes";
 import { hasAnnotationDraftsSync } from "../extensibility/custom-commands/bundled/annotate/draft-store";
 import { resolveLocalRoot } from "../internal-urls/local-root";
 import { isSettingsInitialized, Settings } from "../config/settings";
@@ -309,6 +311,7 @@ import {
 	isSqlStoreError,
 	isWriterFault,
 	MemorySessionStorage,
+	readSessionTextFrom,
 	readStoredSlices,
 	relocateArtifactsDirectory,
 	retryRacedRead,
@@ -327,6 +330,7 @@ import {
 	sessionLeaseId,
 	sessionLeaseRoot,
 } from "./session-storage";
+import { SESSION_LEASE_EXPIRY_MS } from "./sql-session-storage";
 import { type SessionTitleUpdate, serializeTitleSlot } from "./session-title-slot";
 import {
 	copyTranscriptTree,
@@ -412,7 +416,7 @@ type StoredTranscriptState =
 
 /** A fresh session id. */
 export function mintSessionId(): string {
-	return Bun.randomUUIDv7();
+	return noteMintedSessionId(Bun.randomUUIDv7());
 }
 
 /**
@@ -443,6 +447,12 @@ const EXCLUSIVE_STOP_HOLDER_LOOKUP_MS = 2000;
 
 /** How often an open that waits on a session's file lease (see `#waitForOpenFileClaim`) tries to take it again. */
 const OPEN_FILE_CLAIM_RETRY_MS = 100;
+/** How often a sync of the journal looks whether a move of its file has settled. */
+const RELOCATION_POLL_MS = 20;
+/** Syncs and read-backs one row's confirmation makes while other writes keep changing the file under it. */
+const CONFIRM_PASSES = 8;
+/** Upper bound on one row's confirmation so a store that never answers does not stall later rows. */
+const CONFIRM_ROW_TIMEOUT_MS = SESSION_LEASE_EXPIRY_MS;
 
 /**
  * `moveTo` refused and left the session where it was: another live omp
@@ -1464,6 +1474,43 @@ export type CustomEntriesAppend = "appended" | "no-records" | "refused";
  */
 export type SessionPersistenceView = "confirmed" | "pending" | "absent" | "unknown";
 
+const journalBindingBrand: unique symbol = Symbol("journal-binding");
+const entryReferenceBrand: unique symbol = Symbol("entry-reference");
+const durableEntryBrand: unique symbol = Symbol("durable-entry");
+
+/**
+ * The journal a session wrote when {@link SessionManager.getJournalBinding} made this: one incarnation of it, which a
+ * fork, a branch, a switch and a conflict recovery's sibling all leave.
+ */
+export interface JournalBinding {
+	readonly sessionId: string;
+	/** The header's `journalId`: the same after a restart and after a move of the file. */
+	readonly journalId: string;
+	readonly [journalBindingBrand]: true;
+}
+
+/** One entry of one journal, as it was when {@link SessionManager.getEntryReference} made this. Not a durability claim. */
+export interface EntryReference {
+	readonly binding: JournalBinding;
+	readonly entryId: string;
+	readonly [entryReferenceBrand]: true;
+}
+
+/** The receipt of {@link SessionManager.confirmEntry}: the journal durably held that revision of the entry. */
+export interface DurableEntry extends EntryReference {
+	readonly [durableEntryBrand]: true;
+}
+
+/** The identity of one journal in this process. A move, a rename and a reload keep it, and each copy gets its own. */
+type Journal = object;
+
+/** The live journal each binding was made for: ids alone would accept a journal this process has since left. */
+const boundJournals = new WeakMap<JournalBinding, Journal>();
+/** The `journalId` minted for each live journal: a reload before its first confirmation reads a header without it. */
+const mintedJournalIds = new WeakMap<Journal, string>();
+/** The stored line each reference names. */
+const referencedLines = new WeakMap<EntryReference, string>();
+
 export type ReadonlySessionManager = Pick<
 	SessionManager,
 	| "getCwd"
@@ -1490,6 +1537,9 @@ export type ReadonlySessionManager = Pick<
 	| "readReducer"
 	| "isHistoryLoaded"
 	| "loadHistory"
+	| "getJournalBinding"
+	| "getEntryReference"
+	| "confirmEntry"
 	| "putBlob"
 	| "putBlobSync"
 >;
@@ -1626,6 +1676,10 @@ interface SessionManagerStateSnapshot {
 	archiveLineage?: ArchiveRestoreLineage;
 	expectedDiskSize: number | null;
 	titleUpdatedAt: string;
+	journal: Journal;
+	/** See `#editsUnpublished` and `#storedJournalId`. */
+	editsUnpublished: boolean;
+	storedJournalId: string | undefined;
 	hasTitleSlot: boolean;
 	onDisk: boolean;
 	needsRewrite: boolean;
@@ -1902,6 +1956,19 @@ function durableFrontier(generation: number, count: number, size: number): Durab
 		issuedSize: size,
 		confirmedAhead: new Map(),
 	};
+}
+
+/**
+ * The first `count` entries as a sync of `file` found them durable. It vouches for nothing once the journal, its file,
+ * the entries, one entry's body or the whole stored file changed since.
+ */
+interface SyncedJournal {
+	readonly journal: Journal;
+	readonly file: string;
+	readonly generation: number;
+	readonly bodyRevision: number;
+	readonly wholeRevision: number;
+	readonly count: number;
 }
 
 /** Where a resume's suffix window cuts its session ({@link findTailCut}): indexes in the window's records. */
@@ -2465,6 +2532,25 @@ export class SessionExclusiveStopError extends Error {
 }
 
 /**
+ * No row of the session can be confirmed: it is in memory, or its persistent storage says nothing about durability.
+ * The session runs as usual; only confirmations are refused.
+ */
+export class SessionDurabilityUnsupportedError extends Error {
+	constructor() {
+		super("The session cannot confirm rows: it is in memory, or its storage cannot tell what it durably holds");
+		this.name = "SessionDurabilityUnsupportedError";
+	}
+}
+
+/** The journal changed or dropped the row after its reference was made. A fresh reference names it as it is now. */
+export class EntryChangedError extends Error {
+	constructor(entryId: string) {
+		super(`Entry ${entryId} changed after it was referenced`);
+		this.name = "EntryChangedError";
+	}
+}
+
+/**
  * Thrown by {@link SessionManager.forkFrom} when the fork source is missing.
  * The CLI maps this to a clean session-resolution failure at its own boundary
  * (this module must not import `main.ts`, where `SessionResolutionError` lives).
@@ -2537,8 +2623,10 @@ function openReducerReads(): SessionReducerReads {
  * Durability is software-crash safe but not power-loss safe: completed entries
  * (user/assistant/toolResult messages, tool_execution_start markers, custom
  * entries) are handed to the OS synchronously in-body on append and never
- * `fsync`'d. In-flight streaming text is intentionally not durable until
- * `message_end` persists the finished message.
+ * `fsync`'d there. In-flight streaming text is intentionally not durable until
+ * `message_end` persists the finished message. {@link confirmEntry} goes
+ * further, to a synced file or a committed store, for a caller that acts on
+ * one row.
  *
  * On file and memory storage, a concurrent completed append supersedes an
  * in-place atomic rewrite with a synchronous full-body rewrite. Its
@@ -2748,6 +2836,19 @@ export class SessionManager {
 	#durable: DurableFrontier | undefined;
 	/** Outstanding confirmations of appends a deferring backend accepted. */
 	readonly #pendingAppendConfirmations = new Set<Promise<void>>();
+	/** What the latest sync of the session file covers ({@link #syncJournal}). */
+	#synced: SyncedJournal | undefined;
+	/** The {@link #syncJournal} in flight, which later waiters join. */
+	#journalSync: Promise<void> | undefined;
+	/**
+	 * Only a whole rewrite makes the file hold the entries as they are: one was edited in place since the last rewrite,
+	 * or a sync of the file failed.
+	 */
+	#editsUnpublished = false;
+	/** The `journalId` of the stored header. */
+	#storedJournalId: string | undefined;
+	#journal: Journal = {};
+
 	/**
 	 * The unsaved entries a {@link newSession} refused to abandon, as the
 	 * entries generation and length then; a second call for the same entries
@@ -3815,6 +3916,10 @@ export class SessionManager {
 		SessionManager.#releaseClaimRef(this.#sessionClaim);
 		this.#sessionClaim = undefined;
 		this.#sessionFile = next;
+		// The parent's copy holds a copy of this transcript, which this manager goes on in.
+		this.#journal = {};
+		this.#header = { ...this.#header, journalId: undefined };
+		this.#storedJournalId = undefined;
 		this.#heldAdoptionFile = undefined;
 		if (this.#activeSwitch) this.#activeSwitch.left = { id: this.#sessionId, file: next };
 		// The parent's copy holds this transcript's durable bytes; the publish replaces them. The frontier
@@ -4465,9 +4570,12 @@ export class SessionManager {
 			parentSession: place?.parentSession ?? previousSessionId,
 			...carried,
 			providerPromptCacheKey: SessionManager.getInheritedProviderPromptCacheKey(this.#header),
+			journalId: undefined,
 		};
+		this.#storedJournalId = undefined;
 		this.#closeWriterEventually();
 		this.#sessionFile = to;
+		this.#journal = {};
 		this.#moveOffOwed = undefined;
 		// A switch loading its new file leaves this sibling, not the session moved off (see #activeSwitch).
 		if (this.#activeSwitch) this.#activeSwitch.left = { id: this.#sessionId, file: to };
@@ -4842,7 +4950,12 @@ export class SessionManager {
 		return settingsStoreMask(Settings.instance, this.#cwd);
 	}
 
-	#resetJournalProvenance(cell: JournalProvenance = createJournalProvenance(), invalid = false): void {
+	#resetJournalProvenance(
+		cell: JournalProvenance = createJournalProvenance(),
+		invalid = false,
+		journal: Journal = {},
+	): void {
+		this.#journal = journal;
 		this.#journalProvenance = cell;
 		this.#provenanceWholeRevision = cell.wholeRevision;
 		this.#provenancePatchRevision = cell.patchRevision;
@@ -5461,11 +5574,10 @@ export class SessionManager {
 		if (emptiedPatchRecords) this.#coreFoldRevision++;
 		this.#durable = durableFrontier(stamp.generation, stamp.entryCount, bytes);
 		const allEntries = stamp.entryCount === this.#entries.length;
-		if (
-			(allEntries || this.#owesLeaseFenceRewrite()) &&
-			stamp.revision === this.#bodyRevision &&
-			stamp.prefix === this.#titleSlotLine() + this.#lineFor(this.#header)
-		) {
+		const prefixStored = stamp.prefix === this.#titleSlotLine() + this.#lineFor(this.#header);
+		if (prefixStored) this.#storedJournalId = this.#header.journalId;
+		if (stamp.revision === this.#bodyRevision) this.#editsUnpublished = false;
+		if ((allEntries || this.#owesLeaseFenceRewrite()) && stamp.revision === this.#bodyRevision && prefixStored) {
 			this.#rewriteRequired = false;
 			this.#sealSupersededRewrite = false;
 			// The body edit has landed even if appends that raced it still need confirmation.
@@ -6578,6 +6690,8 @@ export class SessionManager {
 		this.#resetColdCut(undefined, false);
 		this.#fileIsCurrent = false;
 		this.#rewriteRequired = false;
+		this.#editsUnpublished = false;
+		this.#storedJournalId = undefined;
 		this.#loadedMalformedRecords = 0;
 		this.#forceFileCreation = false;
 		this.#draftOnlySessionCleanupArmed = false;
@@ -6677,6 +6791,7 @@ export class SessionManager {
 	/** Take the session's identity and title from a loaded `header`. */
 	#adoptHeader(header: SessionHeader): void {
 		this.#header = header;
+		this.#storedJournalId = header.journalId;
 		this.#sessionId = header.id;
 		this.#sessionName = header.title;
 		this.#titleSource = header.titleSource;
@@ -7102,6 +7217,9 @@ export class SessionManager {
 			oversizedLines: new Set(this.#oversizedLines),
 			onDisk: this.#fileIsCurrent,
 			needsRewrite: this.#rewriteRequired,
+			journal: this.#journal,
+			editsUnpublished: this.#editsUnpublished,
+			storedJournalId: this.#storedJournalId,
 			durable:
 				this.#durable?.generation === this.#entriesGeneration && this.#durable.issued === this.#durable.confirmed
 					? { count: this.#durable.confirmed, size: this.#durable.confirmedSize }
@@ -7230,8 +7348,12 @@ export class SessionManager {
 		// The leaf the snapshot had, not the newest entry the replay above leaves it on.
 		if (snapshot.leafId === null || this.#index.has(snapshot.leafId)) this.#index.setLeaf(snapshot.leafId);
 		this.#storedLines = new Map(snapshot.storedLines);
+		this.#editsUnpublished = snapshot.editsUnpublished;
+		this.#storedJournalId = snapshot.storedJournalId;
 		// Replace (never merge) provenance cell and per-entry provenance classes from the snapshot.
 		this.#journalProvenance = snapshot.provenance;
+		this.#journal = snapshot.journal;
+		this.#keepMintedJournalId();
 		this.#provenanceWholeRevision = snapshot.provenanceWholeRevision;
 		this.#provenancePatchRevision = snapshot.provenancePatchRevision;
 		this.#provenanceInvalid = snapshot.provenanceInvalid;
@@ -7806,6 +7928,7 @@ export class SessionManager {
 		const priorSessionId = this.#sessionId;
 		const priorSessionFile = this.#sessionFile;
 		const priorCellBeforeRead = {
+			journal: this.#journal,
 			cell: this.#journalProvenance,
 			wholeRevision: this.#journalProvenance.wholeRevision,
 			patchRevision: this.#journalProvenance.patchRevision,
@@ -7813,7 +7936,13 @@ export class SessionManager {
 		};
 		const peerCellsBeforeRead = new Map<
 			string,
-			{ cell: JournalProvenance; wholeRevision: number; patchRevision: number; quiescent: boolean }
+			{
+				journal: Journal;
+				cell: JournalProvenance;
+				wholeRevision: number;
+				patchRevision: number;
+				quiescent: boolean;
+			}
 		>();
 		let requestedFile = path.resolve(sessionFile);
 		let resolvedSessionFile = requestedFile;
@@ -7864,6 +7993,7 @@ export class SessionManager {
 				if (liveClone) {
 					const peerCell = liveClone.#journalProvenance;
 					peerCellsBeforeRead.set(handedId, {
+						journal: liveClone.#journal,
 						cell: peerCell,
 						wholeRevision: peerCell.wholeRevision,
 						patchRevision: peerCell.patchRevision,
@@ -8047,9 +8177,9 @@ export class SessionManager {
 				cell.activePatches === 0 &&
 				cell.wholeRevision === retainedRead.wholeRevision &&
 				cell.patchRevision === retainedRead.patchRevision;
-			this.#resetJournalProvenance(cell, !quiescentAcrossRead);
+			this.#resetJournalProvenance(cell, !quiescentAcrossRead, retainedRead.journal);
 		} else if (lateReclaimedClone) {
-			this.#resetJournalProvenance(lateReclaimedClone.#journalProvenance, true);
+			this.#resetJournalProvenance(lateReclaimedClone.#journalProvenance, true, lateReclaimedClone.#journal);
 		} else {
 			this.#resetJournalProvenance();
 		}
@@ -8080,6 +8210,8 @@ export class SessionManager {
 		if (loaded.sanitized) this.#noteBodyChanged();
 		// Before the claim adoption below: a move off a session another process holds clears the notice.
 		this.#setArchiveRestoreNotice(archiveNotice);
+		// What the load changed in memory is derived from the stored rows: it alone owes no rewrite before a confirmation.
+		this.#editsUnpublished = false;
 		// Adopt a lease taken before the load with the id, before any await:
 		// nothing observes the id without its claim, or a held id at all.
 		const claimed = options?.claimed;
@@ -8163,6 +8295,7 @@ export class SessionManager {
 	/** Make a {@link LoadedTranscript} this manager's entries, under `header`. */
 	#adoptLoadedTranscript(header: SessionHeader, loaded: LoadedTranscript): void {
 		this.#adoptHeader(header);
+		this.#keepMintedJournalId();
 		this.#history = loaded.history;
 		this.#historyLoad = undefined;
 		this.#entries = loaded.entries;
@@ -9391,6 +9524,7 @@ export class SessionManager {
 		this.#artifactManager = null;
 		this.#artifactManagerLocalRoot = null;
 		this.#rememberBreadcrumb(this.#cwd, this.#sessionFile);
+		this.#storedJournalId = undefined;
 		this.#resetJournalProvenance();
 
 		const reservedCopy = options?.copyArtifacts ? reserveArtifactCopy(this.#sessionFile) : undefined;
@@ -10051,14 +10185,15 @@ export class SessionManager {
 		if (durable) this.#appendTailPastFrontier(durable);
 	}
 
-	/** {@link #healMissingEntries} on the disk queue, then wait until a deferring backend confirms what it wrote. */
-	async #healMissingEntriesAndSettle(afterSeal = false): Promise<void> {
+	/** {@link #healMissingEntries} on the disk queue, then wait with `settle` until a deferring backend confirms it. */
+	async #healMissingEntriesAndSettle(
+		afterSeal = false,
+		settle: () => Promise<void> = () => this.#storage.drain(this.#sessionFile),
+	): Promise<void> {
 		await this.#scheduleDiskWork(async () => this.#healMissingEntries(afterSeal), { ignoreEpoch: true }).catch(
 			() => undefined,
 		);
-		await this.#scheduleDiskWork(async () => {
-			await this.#storage.drain(this.#sessionFile);
-		}).catch(() => undefined);
+		await this.#scheduleDiskWork(settle).catch(() => undefined);
 		await Promise.all(this.#pendingAppendConfirmations);
 	}
 
@@ -10077,7 +10212,12 @@ export class SessionManager {
 	 * and that sibling's artifact copy included, and so does a whole rewrite an
 	 * append queued (see {@link #owesLeaseFenceRewrite}).
 	 */
-	async flush(): Promise<void> {
+	flush(): Promise<void> {
+		return this.#flush(() => this.#storage.drain(this.#sessionFile));
+	}
+
+	/** {@link flush}, where `settle` waits for the writes that the store has queued. */
+	async #flush(settle: () => Promise<void>): Promise<void> {
 		await this.#pendingDrop?.settled.promise;
 		// Entries waiting for the store to load the session's directory are written once it has.
 		if (this.#scopeLoad) await this.#scopeSettled();
@@ -10096,18 +10236,27 @@ export class SessionManager {
 			// Drain any fire-and-forget backing writes (e.g. `writeTextSync` queued
 			// on IndexedSessionStorage during `flushSync`) so callers relying on
 			// flush() see the write durably visible to readers.
-			await this.#scheduleDiskWork(async () => {
-				await this.#storage.drain(this.#sessionFile);
-			}).catch(() => undefined);
+			await this.#scheduleDiskWork(settle).catch(() => undefined);
 			await Promise.all(this.#pendingAppendConfirmations);
 			await this.#pendingArtifactCopy?.done;
-			if (this.#hasUnsavedEntries()) await this.#healMissingEntriesAndSettle();
+			if (this.#hasUnsavedEntries()) await this.#healMissingEntriesAndSettle(false, settle);
 			if (!this.#parentMoveFollow && !this.#queuedConflictRecovery && !this.#pendingWholeRewrite) break;
 			await this.#parentMoveFollow;
 			await this.#queuedConflictRecovery;
 		}
 		await this.#rejectIfStopLeftEntriesUnsaved();
 		if (this.#diskFailure && !this.#allEntriesHandedToStorage()) throw this.#diskFailure;
+	}
+
+	/**
+	 * Wait for the writes the store has queued for this session's file, and for no other: with several sessions on one
+	 * store, one of them can write all the time, or wait on a write that hangs. A write that fails reports itself.
+	 */
+	async #settleOwnWrites(): Promise<void> {
+		const file = this.#sessionFile;
+		if (!file || !this.#storage.confirmWrites) return this.#storage.drain(file);
+		await this.#storage.confirmWrites(file).catch(() => undefined);
+		await Promise.all(this.#pendingAppendConfirmations);
 	}
 
 	/**
@@ -10212,6 +10361,280 @@ export class SessionManager {
 	 */
 	waitForAppendAdmission(signal?: AbortSignal): Promise<void> | undefined {
 		return this.#storage.waitForAppendAdmission?.(signal);
+	}
+
+	/** Whether a row of this session can be confirmed: its store outlives the process and can say what it durably holds. */
+	get confirmsRows(): boolean {
+		const storage = this.#storage;
+		return (
+			this.#persist &&
+			storage.volatile === false &&
+			(storage.syncDurable !== undefined ||
+				(storage.defersSyncPublish === true && storage.confirmWrites !== undefined))
+		);
+	}
+
+	/** Non-secret kind label of the backing session store for user-facing notices. */
+	get storeLabel(): string {
+		return this.#storage.storeLabel ?? "session store";
+	}
+
+	#assertConfirmsRows(): void {
+		if (!this.confirmsRows) throw new SessionDurabilityUnsupportedError();
+	}
+
+	/** Throws unless a row written now can be confirmed in the journal `binding` names. */
+	assertConfirms(binding: JournalBinding): void {
+		this.#assertConfirmsRows();
+		this.#assertHoldsJournal(binding);
+	}
+
+	/**
+	 * The journal this manager writes now, for a row that must be confirmed in it or not at all. A journal nobody asked
+	 * for before gets its `journalId` here; the first confirmation stores it.
+	 */
+	getJournalBinding(): JournalBinding {
+		let { journalId } = this.#header;
+		if (journalId === undefined) {
+			journalId = mintedJournalIds.get(this.#journal) ?? Bun.randomUUIDv7();
+			mintedJournalIds.set(this.#journal, journalId);
+			this.#header.journalId = journalId;
+		}
+		const binding: JournalBinding = Object.freeze({
+			sessionId: this.#sessionId,
+			journalId,
+			[journalBindingBrand]: true as const,
+		});
+		boundJournals.set(binding, this.#journal);
+		return binding;
+	}
+
+	/** Give a header read, or copied, before a write stored it the id that bindings of this journal name. */
+	#keepMintedJournalId(): void {
+		const minted = mintedJournalIds.get(this.#journal);
+		if (minted !== undefined) this.#header.journalId ??= minted;
+	}
+
+	/**
+	 * Whether this manager still writes the journal `binding` names: false after a switch, a fork or a move to a sibling,
+	 * and after a reload that found another writer's `journalId` stored.
+	 */
+	holdsJournal(binding: JournalBinding): boolean {
+		return (
+			boundJournals.get(binding) === this.#journal &&
+			binding.journalId === this.#header.journalId &&
+			!this.#released &&
+			!this.#pendingDrop
+		);
+	}
+
+	#assertHoldsJournal(binding: JournalBinding): void {
+		if (!this.holdsJournal(binding)) {
+			throw new Error(`Journal ${binding.journalId} of session ${binding.sessionId} is no longer written here`);
+		}
+	}
+
+	/** Name the entry `entryId` as it is now. Says nothing about durability: {@link confirmEntry} does. */
+	getEntryReference(binding: JournalBinding, entryId: string): EntryReference {
+		this.#assertHoldsJournal(binding);
+		const entry = this.getEntry(entryId);
+		if (!entry) throw new Error(`Journal ${binding.journalId} holds no entry ${entryId}`);
+		const reference: EntryReference = Object.freeze({ binding, entryId, [entryReferenceBrand]: true as const });
+		referencedLines.set(reference, this.#lineFor(entry));
+		return reference;
+	}
+
+	/**
+	 * Resolve once the journal `reference` names durably holds that row as it was when the reference was made: file
+	 * storage has synced it, a deferring store has committed it, and a read of the stored row gives it back within
+	 * {@link CONFIRM_ROW_TIMEOUT_MS}. Appends nothing, so it also confirms a row an earlier process wrote. Rejects when
+	 * the store fails or times out, when the row changed since, and when the session went on in another journal.
+	 */
+	async confirmEntry(reference: EntryReference): Promise<DurableEntry> {
+		const line = referencedLines.get(reference);
+		if (line === undefined) throw new Error("The entry reference was not made by a session manager");
+		await this.#confirmRow(() => {
+			this.#assertHoldsJournal(reference.binding);
+			const entry = this.getEntry(reference.entryId);
+			if (!entry || this.#lineFor(entry) !== line) {
+				throw new EntryChangedError(reference.entryId);
+			}
+			return { entry, line };
+		});
+		const durable: DurableEntry = Object.freeze({
+			binding: reference.binding,
+			entryId: reference.entryId,
+			[entryReferenceBrand]: true as const,
+			[durableEntryBrand]: true as const,
+		});
+		referencedLines.set(durable, line);
+		return durable;
+	}
+
+	/** Drive the store until it durably holds the row `current` gives, asked again after every wait. */
+	async #confirmRow(current: () => { entry: SessionEntry; line: string }): Promise<void> {
+		this.#assertConfirmsRows();
+		const deadline = Date.now() + CONFIRM_ROW_TIMEOUT_MS;
+		const timeoutMessage = `Session storage did not confirm the entry within ${CONFIRM_ROW_TIMEOUT_MS}ms`;
+		const waitWithin = <T>(work: Promise<T>): Promise<T> => {
+			const remaining = deadline - Date.now();
+			if (remaining <= 0) {
+				work.catch(() => undefined);
+				return Promise.reject(new Error(timeoutMessage));
+			}
+			return withTimeout(work, remaining, timeoutMessage);
+		};
+		// A resume or a reload can read the journal from its newest compaction on: a row before that is not lost.
+		const read = () => waitWithin(this.withHistory(current));
+		let republished = false;
+		for (let pass = 0; pass < CONFIRM_PASSES; pass++) {
+			const { entry, line } = await read();
+			const count = this.#entries.lastIndexOf(entry) + 1;
+			if (!this.#syncCovers(count)) {
+				// A sync already running may have begun before this row: only one started here speaks for it.
+				const joined = this.#journalSync !== undefined;
+				const sync = this.#syncJournalOnce();
+				try {
+					await waitWithin(sync);
+				} catch (error) {
+					if (this.#journalSync === sync && Date.now() >= deadline) this.#journalSync = undefined;
+					throw error;
+				}
+				if (!joined && this.#diskFailure && !this.#syncCovers(count)) {
+					await read();
+					throw this.#diskFailure;
+				}
+				continue;
+			}
+			const stored = await waitWithin(this.#storedRowIs(entry.id, line));
+			if (stored) await waitWithin(this.#blobs.syncReferenced(line));
+			const next = await read();
+			if (next.entry !== entry || next.line !== line || !this.#syncCovers(count)) continue;
+			if (stored) return;
+			if (republished) break;
+			// The file holds an older revision under this id: an edit no rewrite carried, or patches kept beside the row.
+			republished = true;
+			this.#bodyRevision++;
+			this.#editsUnpublished = true;
+		}
+		throw this.#diskFailure ?? new Error("Session storage did not confirm the entry");
+	}
+
+	/** Whether the stored row of `entryId` reads back as `line`. */
+	async #storedRowIs(entryId: string, line: string): Promise<boolean> {
+		const range = this.#storedLines.get(entryId);
+		const file = this.#sessionFile;
+		if (!range || !file) return false;
+		const text = this.#storage.readBytesRange
+			? Buffer.from(await this.#storage.readBytesRange(file, range.start, range.bytes)).toString("utf8")
+			: (await readSessionTextFrom(this.#storage, file, range.start, range.bytes)).text;
+		if (text === line) return true;
+		try {
+			return Bun.deepEquals(JSON.parse(text), JSON.parse(line), true);
+		} catch {
+			return false;
+		}
+	}
+
+	/** Whether the stored file misses more than appended entries: an in-place edit, or the header's `journalId`. */
+	#owesRewrite(): boolean {
+		return this.#editsUnpublished || this.#header.journalId !== this.#storedJournalId;
+	}
+
+	/** Whether the latest sync still vouches for the first `count` entries as they are now. */
+	#syncCovers(count: number): boolean {
+		const synced = this.#synced;
+		return (
+			synced !== undefined &&
+			synced.count >= count &&
+			synced.journal === this.#journal &&
+			synced.file === this.#sessionFile &&
+			synced.generation === this.#entriesGeneration &&
+			synced.bodyRevision === this.#bodyRevision &&
+			synced.wholeRevision === this.#journalProvenance.wholeRevision &&
+			this.#journalProvenance.activeWholeWrites === 0 &&
+			!this.#sessionFileRelocating &&
+			!this.#pendingDrop &&
+			!this.#owesRewrite()
+		);
+	}
+
+	/** The {@link #syncJournal} in flight, or a new one. */
+	#syncJournalOnce(): Promise<void> {
+		if (this.#journalSync) return this.#journalSync;
+		const sync = this.#syncJournal().finally(() => {
+			if (this.#journalSync === sync) this.#journalSync = undefined;
+		});
+		this.#journalSync = sync;
+		return sync;
+	}
+
+	async #syncJournal(): Promise<void> {
+		// Never inside an atomic batch. The store's own sync runs outside the lock: a slow one holds up no other write.
+		const synced = await this.#withAtomicPersistenceLock(() => this.#storeJournal());
+		if (!synced) return;
+		try {
+			await this.#syncStoredFile(synced.file);
+		} catch (error) {
+			// The file moved away under the sync, which says nothing about its rows: the caller asks again.
+			if (this.#sessionFileRelocating || this.#sessionFile !== synced.file) return;
+			throw error;
+		}
+		if (!this.#syncCovers(synced.count)) this.#synced = synced;
+		if (this.#syncCovers(this.#entries.length)) this.#clearDiskError();
+	}
+
+	/**
+	 * Hand the store what it misses, as a flush or, where only a whole rewrite can, as one. Returns what a sync of the
+	 * file covers then, or `undefined` once the manager writes another journal. Creates the file of a session that has
+	 * none yet.
+	 */
+	async #storeJournal(): Promise<SyncedJournal | undefined> {
+		const journal = this.#journal;
+		await this.#pendingDrop?.settled.promise;
+		while (this.#sessionFileRelocating) await Bun.sleep(RELOCATION_POLL_MS);
+		if (journal !== this.#journal) return undefined;
+		this.#forceFileCreation = true;
+		const settle = () => this.#settleOwnWrites();
+		const queues = this.#storage.confirmWrites !== undefined;
+		if (queues) await settle();
+		// With every entry stored and no rewrite under way it needs no place in the disk queue, which a `flush()` can
+		// hold for the writes of other sessions.
+		const stored = queues && this.#journalProvenance.activeWholeWrites === 0 && this.#allEntriesHandedToStorage();
+		// What this flush could not write is written or reported below.
+		if (!stored) await this.#flush(settle).catch(() => undefined);
+		if (!this.#released && (this.#owesRewrite() || !this.#frontierMatchingSessionFile())) {
+			await this.#rewriteAtomically();
+			await this.#flush(settle);
+		}
+		const file = this.#sessionFile;
+		const durable = this.#durable;
+		if (!file || this.#released || durable?.generation !== this.#entriesGeneration) {
+			throw this.#diskFailure ?? new Error("Session storage has not confirmed the session's entries");
+		}
+		return {
+			journal: this.#journal,
+			file,
+			generation: durable.generation,
+			bodyRevision: this.#bodyRevision,
+			wholeRevision: this.#journalProvenance.wholeRevision,
+			count: durable.confirmed,
+		};
+	}
+
+	async #syncStoredFile(file: string): Promise<void> {
+		const storage = this.#storage;
+		if (!storage.syncDurable) {
+			await storage.confirmWrites?.(file);
+			return;
+		}
+		try {
+			await storage.syncDurable(file);
+		} catch (error) {
+			// The kernel can drop the pages it failed to write and report the next sync of the same file as done.
+			if (this.#sessionFile === file) this.#editsUnpublished = true;
+			throw error;
+		}
 	}
 
 	/**
@@ -12588,6 +13011,21 @@ export class SessionManager {
 	}
 
 	/**
+	 * Append a custom entry to the journal `binding` names and resolve once it is durable there
+	 * ({@link confirmEntry}). Appends nothing when this manager has left that journal; rejects too when a conflict
+	 * recovery moves the row to a sibling before the original journal stored it.
+	 */
+	async appendEntryConfirmed<T = unknown>(
+		binding: JournalBinding,
+		customType: string,
+		data?: T,
+	): Promise<DurableEntry> {
+		this.assertConfirms(binding);
+		const entryId = this.appendCustomEntry(customType, data);
+		return this.confirmEntry(this.getEntryReference(binding, entryId));
+	}
+
+	/**
 	 * Announce in-place entry updates whose persistence is handled separately. A prune announces itself through
 	 * {@link notifyPruned} instead. The changed entries are not named, so the branch facts are found again, the cut is
 	 * computed again and the next re-cool decides every entry.
@@ -12683,6 +13121,7 @@ export class SessionManager {
 	 */
 	async rewriteEntries(): Promise<void> {
 		this.notifyBodyMutated();
+		this.#editsUnpublished = true;
 		if (!this.#persist || !this.#sessionFile) return;
 		// The file is written whole: the entries before the newest compaction's cut are read first.
 		if (this.#history) await this.loadHistory();
@@ -13676,6 +14115,7 @@ export class SessionManager {
 		this.#titleSource = header.titleSource;
 		this.#titleUpdatedAt = timestamp;
 		this.#hasTitleSlot = true;
+		this.#storedJournalId = undefined;
 		this.#reindexEntries();
 		if (options?.subagentTree) header.forkBaseline = this.#forkBaseline(options.subagentTree);
 		this.#resetJournalProvenance();

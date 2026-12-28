@@ -19,8 +19,11 @@
 #                         see what a wrapper function's callers pass it, a process call inside a
 #                         template's ${...}, one made through globalThis or a re-export, or a call's
 #                         cwd: option.
-#   ts.sh ca SHARD        coding-agent --isolate, the files whose index (sorted) mod N is SHARD - 1, in
-#                         processes of at most 10 consecutive files, one unit read from all of them
+#   ts.sh ca SHARD        coding-agent --isolate, the files whose index (sorted) mod N is SHARD - 1, but
+#                         sql_files, in processes of at most 10 consecutive files, one unit read from all
+#                         of them
+#   ts.sh sql             coding-agent --isolate, sql_files in one process, one after another, against
+#                         the server OMP_TEST_SQL_MYSQL_URL names
 #   ts.sh checkts         bun run check:ts
 # SC_PLANT=ts-small or ts-native (the row of `small` or `native`) first puts that row's control in the
 # tree (sc.py plant: a failing test for each bun unit, and for ts-native a package the drift unit must
@@ -34,6 +37,12 @@ mkdir -p "$SC/res/logs"
 # The Chrome the browser tests launch: the pinned Chrome for Testing (bun.sh chrome), when set.
 chrome_env=()
 [ -n "${PUPPETEER_EXECUTABLE_PATH:-}" ] && chrome_env=(PUPPETEER_EXECUTABLE_PATH="$PUPPETEER_EXECUTABLE_PATH")
+# The MySQL-family server ts.sh sql runs sql_files against (sami-checks.yml's ts-sql service), when set.
+sql_env=()
+[ -n "${OMP_TEST_SQL_MYSQL_URL:-}" ] && sql_env=(OMP_TEST_SQL_MYSQL_URL="$OMP_TEST_SQL_MYSQL_URL")
+# The coding-agent files ts.sh sql runs. Every case of theirs needs that server and skips without its URL, so
+# ts.sh ca, whose job has no server, leaves them out.
+sql_files=(test/session/rv3-sql.test.ts test/session/rv4-rv3sql-trace.test.ts)
 # The per-test timeout the tree's own runner gives `bun test`: scripts/ci-test-ts.ts (testTimeoutMs,
 # applyChunkBudget) passes --timeout=OMP_TEST_TIMEOUT seconds, 30 when unset, and the tree's
 # .github/workflows/ci.yml sets OMP_TEST_TIMEOUT for its whole run (120 at 509a2d77). bun's own
@@ -83,7 +92,7 @@ bunrun() { # <dir> <bound seconds> <JUnit report> <log> <bun test args...>: one 
 	shift 4
 	home=$(mktemp -d "$SC/home.XXXXXXXXXX")
 	(cd "$SC_TREE/$dir" && timeout -k 10 "$bound" env -i PATH="$(dirname "$bun"):/usr/bin:/bin" HOME="$home" \
-		OMP_TEST_TIMEOUT="$omp_timeout" ${chrome_env[@]+"${chrome_env[@]}"} \
+		OMP_TEST_TIMEOUT="$omp_timeout" ${chrome_env[@]+"${chrome_env[@]}"} ${sql_env[@]+"${sql_env[@]}"} \
 		"$bun" test --timeout="$((omp_timeout * 1000))" --reporter=junit --reporter-outfile="$junit" "$@" < /dev/null) > "$log" 2>&1
 	rc=$?
 	rm -rf "${home:?}"
@@ -123,16 +132,19 @@ native)
 ca)
 	shard=$2
 	mapfile -t files < <(cd "$SC_TREE/packages/coding-agent" && find test -type f \( -name '*.test.ts' -o -name '*.test.tsx' \) | LC_ALL=C sort)
+	# sql_files keep their index, so every other file stays in the shard it had with them.
 	mine=()
 	for i in "${!files[@]}"; do
-		[ $((i % SC_CA_SHARDS + 1)) = "$shard" ] && mine+=("./${files[$i]}")
+		[ $((i % SC_CA_SHARDS + 1)) = "$shard" ] || continue
+		case " ${sql_files[*]} " in *" ${files[$i]} "*) continue ;; esac
+		mine+=("./${files[$i]}")
 	done
 	# At most 10 files share a process, as upstream's scripts/ci-test-ts.ts chunks the coding-agent suites: under
 	# --isolate a process keeps memory from every file it ran, and one over a whole shard grows to many GB, where the
 	# tests that bound the process's RSS or read a whole-heap snapshot fail and Bun aborts building one.
 	part_files=10
 	parts=$(((${#mine[@]} + part_files - 1) / part_files))
-	echo "SHARD coding-agent $shard/$SC_CA_SHARDS: ${#mine[@]} of ${#files[@]} files, in $parts processes"
+	echo "SHARD coding-agent $shard/$SC_CA_SHARDS: ${#mine[@]} of ${#files[@]} files, in $parts processes (ts.sh sql runs ${sql_files[*]})"
 	[ "${#mine[@]}" -gt 0 ] || { echo "::error::no coding-agent test file in this shard"; exit 1; }
 	unit="shard $shard/$SC_CA_SHARDS"
 	mkdir -p "$SC/ca-parts"
@@ -148,6 +160,15 @@ ca)
 	safe=$(printf '%s' "ts-ca-$unit" | tr -c 'A-Za-z0-9_.-' '_')
 	python3 "$tool/sc.py" bun-parts ts-ca "$unit" "${results[@]}" > "$SC/res/$safe.json"
 	;;
+sql)
+	# Each file must be able to run: with no URL its every case skips, and bun, given a file that is gone and one that
+	# is there, runs the second and can end 0.
+	[ "${#sql_env[@]}" -gt 0 ] || { echo "::error::OMP_TEST_SQL_MYSQL_URL is not set, so every case of ${sql_files[*]} would skip"; exit 1; }
+	for file in "${sql_files[@]}"; do
+		[ -f "$SC_TREE/packages/coding-agent/$file" ] || { echo "::error::packages/coding-agent/$file, which ts.sh sql runs, is not in the tree"; exit 1; }
+	done
+	one ts-sql mysql packages/coding-agent 900 --isolate "${sql_files[@]/#/./}"
+	;;
 checkts)
 	s=$(date +%s)
 	(cd "$SC_TREE" && timeout -k 10 2400 "$bun" run check:ts) > "$SC/res/logs/checkts.log" 2>&1 < /dev/null
@@ -157,7 +178,7 @@ checkts)
 	tail -n 40 "$SC/res/logs/checkts.log"
 	;;
 *)
-	echo "usage: ts.sh small | native | ca SHARD | checkts" >&2
+	echo "usage: ts.sh small | native | ca SHARD | sql | checkts" >&2
 	exit 2
 	;;
 esac

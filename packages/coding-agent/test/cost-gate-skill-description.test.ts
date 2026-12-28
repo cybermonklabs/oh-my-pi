@@ -1,15 +1,27 @@
-import { expect, it } from "bun:test";
+import { afterAll, beforeAll, expect, it } from "bun:test";
 import * as path from "node:path";
 import * as os from "node:os";
 import { createProductionChildEnv } from "../../../scripts/test-env";
+import { IsolatedDaemon } from "./fixtures/daemon-harness";
 
 const fixture = path.join(import.meta.dir, "fixtures/cost-gate-skill-description.ts");
 
+// The fixture is not a test runner, so its skill compression needs a daemon this file can shut down.
+let daemon: IsolatedDaemon | undefined;
+beforeAll(async () => {
+	daemon = await IsolatedDaemon.create();
+});
+afterAll(async () => {
+	await daemon?.dispose();
+}, IsolatedDaemon.DISPOSE_TIMEOUT_MS);
+
 async function run(mode: "supplied" | "root" | "metered" | "queued"): Promise<{ calls: number; spent: number }> {
+	if (!daemon) throw new Error("The isolated daemon was not created");
 	// Production fixtures get a private home and no machine credentials or test-runtime marker.
 	const child = Bun.spawn([process.execPath, fixture, mode], {
 		env: {
 			...createProductionChildEnv(),
+			OMP_DAEMON_DIR: daemon.dir,
 			// Share only Bun's transpiler cache, not the developer's configuration or state.
 			BUN_RUNTIME_TRANSPILER_CACHE_PATH: path.join(os.homedir(), ".bun", "install", "cache", "@t@"),
 		},

@@ -107,12 +107,22 @@ import type * as PiCodingAgent from "../../index";
 import type { LocalProtocolOptions } from "../../internal-urls/local-protocol";
 import type { LoopLimitConfig } from "../../modes/loop-limit";
 import type { MemoryRuntimeContext } from "../../memory-backend";
-import type { AsyncJobSnapshot, SendUserMessageOptions } from "../../session/agent-session";
+import type {
+	AsyncJobSnapshot,
+	ConfirmedMessageOptions,
+	MessageReceipt,
+	SendUserMessageOptions,
+} from "../../session/agent-session";
 import type { EphemeralTurnOptions, EphemeralTurnResult, InputOrigin } from "../../session/agent-session-types";
 import type { CarryRule, CarryRuleOptions, CarryRuleSpec } from "../../session/cold-entry-policy";
 import type { CompactMode } from "../../session/compact-modes";
 import type { CustomMessagePayload } from "../../session/messages";
-import type { ReadonlySessionManager, SessionManager } from "../../session/session-manager";
+import type {
+	DurableEntry,
+	JournalBinding,
+	ReadonlySessionManager,
+	SessionManager,
+} from "../../session/session-manager";
 import type { SessionReducer } from "../../session/session-reducers";
 import type { BashToolInput, GlobToolInput, GrepToolInput, ReadToolInput, WriteToolInput } from "../../tools";
 import type { TodoOperation, TodoPhase } from "../../tools/details/todo";
@@ -952,7 +962,8 @@ export interface WithdrawQueuedResult {
 export interface PendingWork {
 	/**
 	 * Work runs now: a turn or its tail, a job result waiting for its turn, a compaction, a side turn, an advisor review,
-	 * a user command, a timer callback, a model request in flight, a session's teardown.
+	 * a user command, a timer callback, a model request in flight, a transcript reset, a session's teardown.
+	 * The top-level session also counts a startup retry reconnecting to an MCP server.
 	 */
 	turnRunning: boolean;
 	/**
@@ -963,7 +974,8 @@ export interface PendingWork {
 	backgroundJobs: number;
 	/**
 	 * The earliest moment work starts on its own (ISO 8601), or null: a `ctx.setTimeout` or `ctx.setInterval` timer, a
-	 * scheduled prompt, an idle recap or idle compaction, a cache warm, a quota-paused advisor's recheck.
+	 * scheduled prompt, an idle recap or idle compaction, a cache warm, a quota-paused advisor's recheck, and (for the
+	 * top-level session) an armed MCP startup retry.
 	 */
 	earliestWakeup: string | null;
 }
@@ -2545,6 +2557,17 @@ export interface ExtensionAPI {
 		},
 	): Promise<void>;
 
+	/**
+	 * {@link sendMessage} bound to the journal `options.binding` names (`ctx.sessionManager.getJournalBinding()`), with
+	 * separate promises for accepting the message and for confirming its recorded row; see {@link MessageReceipt}.
+	 * While any recorded row of a confirmed message is not yet durable, all acting and summarizing model requests of
+	 * this session wait before sending. Present under the same conditions as {@link appendEntryConfirmed}.
+	 */
+	sendMessageConfirmed?<T = unknown>(
+		message: CustomMessagePayload<T>,
+		options: ConfirmedMessageOptions,
+	): MessageReceipt;
+
 	/** Send a user prompt: idle starts a turn; streaming queues as steer unless deliverAs is set.
 	 *  `deliverAs: "aside"` injects at the next step boundary without interrupting the in-flight tool
 	 *  batch while streaming, except that it ends a running interruptible `wait`; idle still starts a turn.
@@ -2564,6 +2587,17 @@ export interface ExtensionAPI {
 
 	/** Append a custom entry to the session for state persistence (not sent to LLM). */
 	appendEntry<T = unknown>(customType: string, data?: T): void;
+
+	/**
+	 * {@link appendEntry} to the journal `binding` names (`ctx.sessionManager.getJournalBinding()`), resolving once that
+	 * journal durably holds the entry. Rejects, appending nothing, when the session is in-memory or has left that
+	 * journal, and rejects when the store fails or a conflict recovery moves the entry to another journal first. The
+	 * entry can then still be stored: look for it with `getEntries()` and ask `confirmEntry()` before appending it again.
+	 *
+	 * `undefined` on a host whose session cannot confirm rows (in-memory, Redis, or storage without `syncDurable` or
+	 * `confirmWrites`), and on every host until its session starts: read it in `session_start` or later.
+	 */
+	appendEntryConfirmed?<T = unknown>(binding: JournalBinding, customType: string, data?: T): Promise<DurableEntry>;
 
 	/**
 	 * Declare what a compaction's resume record carries of the entries named `name`: the `custom` entries and
@@ -2914,6 +2948,19 @@ export type SendUserInputHandler = (text: string, options?: SendUserInputOptions
 
 export type AppendEntryHandler = <T = unknown>(customType: string, data?: T) => void;
 
+/** A host's {@link ExtensionAPI.sendMessageConfirmed}. */
+export type SendMessageConfirmedHandler = <T = unknown>(
+	message: CustomMessagePayload<T>,
+	options: ConfirmedMessageOptions,
+) => MessageReceipt;
+
+/** A host's {@link ExtensionAPI.appendEntryConfirmed}. */
+export type AppendEntryConfirmedHandler = <T = unknown>(
+	binding: JournalBinding,
+	customType: string,
+	data?: T,
+) => Promise<DurableEntry>;
+
 export type AgentsListHandler = () => ExtensionAgentInfo[];
 
 export type AgentsGetHandler = (id: string) => ExtensionAgentInfo | undefined;
@@ -2967,6 +3014,9 @@ export interface ExtensionActions {
 	/** Optional so SDK embedders that build their own actions keep compiling; unwired, the API answers `unavailable`. */
 	sendUserInput?: SendUserInputHandler;
 	appendEntry: AppendEntryHandler;
+	/** Wire both or neither: together they tell an extension that this host confirms what it stores. */
+	sendMessageConfirmed?: SendMessageConfirmedHandler;
+	appendEntryConfirmed?: AppendEntryConfirmedHandler;
 	agentsList?: AgentsListHandler;
 	agentsGet?: AgentsGetHandler;
 	agentsEnsureLive?: AgentsEnsureLiveHandler;

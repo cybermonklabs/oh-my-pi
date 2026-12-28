@@ -75,7 +75,7 @@ function liveHolder(config: LeaseProcessConfig): LeaseProcessConfig {
 	return { ...config, lease: HELD_LEASE };
 }
 
-/** The exit code of `process`, once it exits within `ms`. */
+/** The exit code of `process` when it exits within `ms`, else `undefined`: for a check that it still runs. */
 async function exitOf(process: LeaseProcess, ms: number): Promise<number | undefined> {
 	return Promise.race([process.exited, Bun.sleep(ms).then(() => undefined)]);
 }
@@ -144,7 +144,10 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				expect((await holder.run({ op: "hold", file: session.file, sessionDir: session.dir })).sessionId).toBe(ID);
 				const held = await db.row(session.file);
 
-				const second = await LeaseProcess.start(liveHolder(session.config), db.dir.join("second"));
+				const second = await LeaseProcess.start(
+					{ ...liveHolder(session.config), ...(adapter === "sqlite" ? { claimWaitMs: ROW_GUARD_MS } : {}) },
+					db.dir.join("second"),
+				);
 				const resumed = await second.run(resumeById(session, { turns: 2 }));
 				await second[Symbol.asyncDispose]();
 
@@ -165,8 +168,8 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				expect({ parentSession, continuationOf }).toEqual({ parentSession: ID, continuationOf: undefined });
 				expect((await db.paths()).filter(file => file.endsWith(".continuation"))).toEqual([]);
 				if (adapter === "sqlite") {
-					// A held OS lock always means a live holder: no wait.
-					expect(resumed.elapsedMs).toBeLessThan(5000);
+					// A held OS lock always means a live holder. A claim that waited for it as long as its caller allows would run
+					// into the case limit (`claimWaitMs`).
 					expect(resumed.stderr).not.toContain("held by another omp process");
 				} else {
 					expect(resumed.elapsedMs).toBeGreaterThanOrEqual(RESUME_WAIT_MS - 1000);
@@ -244,53 +247,65 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			ROW_GUARD_MS,
 		);
 
-		it("opens exactly the session an exact --resume id names, following no continuation header or marker", async () => {
-			await using db = await openLeaseDb(adapter, url ?? "");
-			const session = await storedSession(db);
-			await plantContinuation(db, session);
+		it(
+			"opens exactly the session an exact --resume id names, following no continuation header or marker",
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const session = await storedSession(db);
+				await plantContinuation(db, session);
 
-			await using resumed = await LeaseProcess.start(session.config, db.dir.join("resumed"));
-			const opened = await resumed.run(resumeById(session));
+				await using resumed = await LeaseProcess.start(session.config, db.dir.join("resumed"));
+				const opened = await resumed.run(resumeById(session));
 
-			expect([opened.error, opened.sessionId, opened.sessionFile]).toEqual([undefined, ID, session.file]);
-		}, 60_000);
+				expect([opened.error, opened.sessionId, opened.sessionFile]).toEqual([undefined, ID, session.file]);
+			},
+			ROW_GUARD_MS,
+		);
 
-		it("with OMP_SESSION_EXCLUSIVE=1, opens exactly the session a --resume path names, following no continuation", async () => {
-			await using db = await openLeaseDb(adapter, url ?? "");
-			const session = await storedSession(db);
-			await plantContinuation(db, session);
+		it(
+			"with OMP_SESSION_EXCLUSIVE=1, opens exactly the session a --resume path names, following no continuation",
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const session = await storedSession(db);
+				await plantContinuation(db, session);
 
-			await using resumed = await LeaseProcess.start(session.config, db.dir.join("resumed"), EXCLUSIVE);
-			const opened = await resumed.run({
-				op: "resume",
-				args: ["--session-dir", session.dir, "--resume", session.file],
-				cwd: session.cwd,
-				sessionStart: true,
-			});
+				await using resumed = await LeaseProcess.start(session.config, db.dir.join("resumed"), EXCLUSIVE);
+				const opened = await resumed.run({
+					op: "resume",
+					args: ["--session-dir", session.dir, "--resume", session.file],
+					cwd: session.cwd,
+					sessionStart: true,
+				});
 
-			expect([opened.error, opened.sessionId, opened.sessionFile]).toEqual([undefined, ID, session.file]);
-		}, 60_000);
+				expect([opened.error, opened.sessionId, opened.sessionFile]).toEqual([undefined, ID, session.file]);
+			},
+			ROW_GUARD_MS,
+		);
 
-		it("with OMP_SESSION_EXCLUSIVE=1, logs a departed entry and opens the session, writing its next turn there", async () => {
-			await using db = await openLeaseDb(adapter, url ?? "");
-			const session = await storedSession(db);
-			await appendDeparted(db, session);
-			const before = await db.paths();
+		it(
+			"with OMP_SESSION_EXCLUSIVE=1, logs a departed entry and opens the session, writing its next turn there",
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const session = await storedSession(db);
+				await appendDeparted(db, session);
+				const before = await db.paths();
 
-			await using resumed = await LeaseProcess.start(session.config, db.dir.join("resumed"), EXCLUSIVE);
-			const opened = await resumed.run(resumeById(session)).catch((err: unknown) => ({ error: String(err) }));
+				await using resumed = await LeaseProcess.start(session.config, db.dir.join("resumed"), EXCLUSIVE);
+				const opened = await resumed.run(resumeById(session)).catch((err: unknown) => ({ error: String(err) }));
 
-			expect({
-				error: opened.error,
-				sessionId: "sessionId" in opened ? opened.sessionId : undefined,
-				logged:
-					"stderr" in opened &&
-					opened.stderr?.includes(`Session ${ID} holds a departed entry (moved to another-box)`),
-			}).toEqual({ error: undefined, sessionId: ID, logged: true });
-			expect((await db.row(session.file))?.content).toContain(`resumed by ${resumed.pid}`);
-			expect(await db.paths()).toEqual(before);
-			expect(await exitOf(resumed, 1000)).toBeUndefined();
-		}, 60_000);
+				expect({
+					error: opened.error,
+					sessionId: "sessionId" in opened ? opened.sessionId : undefined,
+					logged:
+						"stderr" in opened &&
+						opened.stderr?.includes(`Session ${ID} holds a departed entry (moved to another-box)`),
+				}).toEqual({ error: undefined, sessionId: ID, logged: true });
+				expect((await db.row(session.file))?.content).toContain(`resumed by ${resumed.pid}`);
+				expect(await db.paths()).toEqual(before);
+				expect(await exitOf(resumed, 1000)).toBeUndefined();
+			},
+			ROW_GUARD_MS,
+		);
 
 		it(
 			"with the automatic resume, claims the newest session at open without waiting, moving a held one off before session_start",
@@ -415,7 +430,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					opened => `opened ${opened.sessionId}`,
 					(err: unknown) => String(err),
 				);
-				const exitCode = await exitOf(resumed, 60_000);
+				const exitCode = await resumed.exited;
 
 				expect({
 					exitCode,
@@ -429,63 +444,76 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			ROW_GUARD_MS,
 		);
 
-		it("exits non-zero when a heartbeat finds its lease taken over, instead of moving to a sibling", async () => {
-			await using db = await openLeaseDb(adapter, url ?? "");
-			const session = await storedSession(db);
-			await using resumed = await LeaseProcess.start(session.config, db.dir.join("resumed"), EXCLUSIVE);
-			const opened = await resumed.run(resumeById(session));
-			expect([opened.sessionId, opened.notices]).toEqual([ID, []]);
-			const before = await db.row(session.file);
+		it(
+			"exits non-zero when a heartbeat finds its lease taken over, instead of moving to a sibling",
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const session = await storedSession(db);
+				await using resumed = await LeaseProcess.start(session.config, db.dir.join("resumed"), EXCLUSIVE);
+				const opened = await resumed.run(resumeById(session));
+				expect([opened.sessionId, opened.notices]).toEqual([ID, []]);
+				const before = await db.row(session.file);
 
-			// Another holder took the lease over; the next heartbeat (every 10 s) finds it.
-			await db.sql(`UPDATE ${db.leaseTable} SET holder = 'another-holder' WHERE session_id = @1`, [ID]);
-			const exitCode = await exitOf(resumed, 20_000);
+				// Another holder took the lease over; the next heartbeat (every 10 s) finds it.
+				await db.sql(`UPDATE ${db.leaseTable} SET holder = 'another-holder' WHERE session_id = @1`, [ID]);
+				const exitCode = await resumed.exited;
 
-			expect(exitCode).toBe(1);
-			expect(await resumed.stderr()).toContain(
-				`Session ${ID} stops (open-elsewhere): another omp process took its lease over`,
-			);
-			expect(await db.paths()).toEqual([session.file]);
-			expect(await db.row(session.file)).toEqual(before);
-		}, 60_000);
+				expect(exitCode).toBe(1);
+				expect(await resumed.stderr()).toContain(
+					`Session ${ID} stops (open-elsewhere): another omp process took its lease over`,
+				);
+				expect(await db.paths()).toEqual([session.file]);
+				expect(await db.row(session.file)).toEqual(before);
+			},
+			ROW_GUARD_MS,
+		);
 
-		it("exits non-zero when a heartbeat finds its lease row gone, instead of moving to a sibling", async () => {
-			await using db = await openLeaseDb(adapter, url ?? "");
-			const session = await storedSession(db);
-			await using resumed = await LeaseProcess.start(session.config, db.dir.join("resumed"), EXCLUSIVE);
-			const opened = await resumed.run(resumeById(session));
-			expect([opened.sessionId, opened.notices]).toEqual([ID, []]);
-			const before = await db.row(session.file);
+		it(
+			"exits non-zero when a heartbeat finds its lease row gone, instead of moving to a sibling",
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const session = await storedSession(db);
+				await using resumed = await LeaseProcess.start(session.config, db.dir.join("resumed"), EXCLUSIVE);
+				const opened = await resumed.run(resumeById(session));
+				expect([opened.sessionId, opened.notices]).toEqual([ID, []]);
+				const before = await db.row(session.file);
 
-			// Another holder came, wrote and released: only a release deletes a row.
-			await db.sql(`DELETE FROM ${db.leaseTable} WHERE session_id = @1`, [ID]);
-			const exitCode = await exitOf(resumed, 20_000);
+				// Another holder came, wrote and released: only a release deletes a row.
+				await db.sql(`DELETE FROM ${db.leaseTable} WHERE session_id = @1`, [ID]);
+				const exitCode = await resumed.exited;
 
-			expect(exitCode).toBe(1);
-			expect(await resumed.stderr()).toContain(`Session ${ID} stops (open-elsewhere)`);
-			expect(await db.paths()).toEqual([session.file]);
-			expect(await db.row(session.file)).toEqual(before);
-		}, 60_000);
+				expect(exitCode).toBe(1);
+				expect(await resumed.stderr()).toContain(`Session ${ID} stops (open-elsewhere)`);
+				expect(await db.paths()).toEqual([session.file]);
+				expect(await db.row(session.file)).toEqual(before);
+			},
+			ROW_GUARD_MS,
+		);
 
-		it("takes over a lease whose heartbeat another login set far in the future, within its wait, and runs", async () => {
-			await using db = await openLeaseDb(adapter, url ?? "");
-			const session = await storedSession(db);
-			await db.sql(
-				`INSERT INTO ${db.leaseTable} (session_id, holder, host, pid, acquired_at, heartbeat_at) ` +
-					"VALUES (@1, 'another-login', 'elsewhere', 1, 0, 9223372036854775807)",
-				[ID],
-			);
+		it(
+			"takes over a lease whose heartbeat another login set far in the future, without waiting for it, and runs",
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const session = await storedSession(db);
+				await db.sql(
+					`INSERT INTO ${db.leaseTable} (session_id, holder, host, pid, acquired_at, heartbeat_at) ` +
+						"VALUES (@1, 'another-login', 'elsewhere', 1, 0, 9223372036854775807)",
+					[ID],
+				);
 
-			await using resumed = await LeaseProcess.start(session.config, db.dir.join("resumed"), EXCLUSIVE);
-			const opened = await resumed
-				.run(resumeById(session))
-				.catch((err: unknown) => ({ error: String(err), sessionId: undefined, elapsedMs: undefined }));
+				await using resumed = await LeaseProcess.start(session.config, db.dir.join("resumed"), EXCLUSIVE);
+				const opened = await resumed
+					.run(resumeById(session))
+					.catch((err: unknown) => ({ error: String(err), sessionId: undefined, stderr: undefined }));
 
-			expect({ error: opened.error, sessionId: opened.sessionId }).toEqual({ error: undefined, sessionId: ID });
-			expect(opened.elapsedMs).toBeLessThan(RESUME_WAIT_MS);
-			expect((await db.leases(ID)).map(lease => lease.pid)).toEqual([resumed.pid]);
-			expect(await exitOf(resumed, 1000)).toBeUndefined();
-		}, 90_000);
+				expect({ error: opened.error, sessionId: opened.sessionId }).toEqual({ error: undefined, sessionId: ID });
+				// A claim that starts to wait for the holder says so.
+				expect(opened.stderr).not.toContain("held by another omp process");
+				expect((await db.leases(ID)).map(lease => lease.pid)).toEqual([resumed.pid]);
+				expect(await exitOf(resumed, 1000)).toBeUndefined();
+			},
+			ROW_GUARD_MS,
+		);
 	});
 
 	describe.skipIf(!url)(`a stopped holder of a SQL session (${adapter})`, () => {
@@ -530,48 +558,56 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		`omp --resume <id> under OMP_SESSION_EXCLUSIVE=1 when an older build writes the file (${adapter})`,
 		() => {
 			// Through an append; a rewrite a caller asks for recovers the same way (see the manager rows).
-			it("exits non-zero naming contested when an append and every full write meet a file an older build changed", async () => {
-				await using db = await openLeaseDb(adapter, url ?? "", { durable: true });
-				const session = await storedSession(db);
-				await using resumed = await LeaseProcess.start(session.config, db.dir.join("resumed"), EXCLUSIVE);
-				expect((await resumed.run(resumeById(session))).sessionId).toBe(ID);
+			it(
+				"exits non-zero naming contested when an append and every full write meet a file an older build changed",
+				async () => {
+					await using db = await openLeaseDb(adapter, url ?? "", { durable: true });
+					const session = await storedSession(db);
+					await using resumed = await LeaseProcess.start(session.config, db.dir.join("resumed"), EXCLUSIVE);
+					expect((await resumed.run(resumeById(session))).sessionId).toBe(ID);
 
-				const failure = await resumed.run({ op: "append", text: "after the older build", contested: true }).then(
-					done => `appended ${done.sessionId} ${done.error ?? ""}`,
-					(err: unknown) => String(err),
-				);
-				const exitCode = await exitOf(resumed, 20_000);
+					const failure = await resumed.run({ op: "append", text: "after the older build", contested: true }).then(
+						done => `appended ${done.sessionId} ${done.error ?? ""}`,
+						(err: unknown) => String(err),
+					);
+					const exitCode = await resumed.exited;
 
-				expect({ exitCode, reason: failure.includes(`Session ${ID} stops (contested)`) }).toEqual({
-					exitCode: 1,
-					reason: true,
-				});
-				expect(await db.paths()).toEqual([session.file]);
-			}, 60_000);
+					expect({ exitCode, reason: failure.includes(`Session ${ID} stops (contested)`) }).toEqual({
+						exitCode: 1,
+						reason: true,
+					});
+					expect(await db.paths()).toEqual([session.file]);
+				},
+				ROW_GUARD_MS,
+			);
 
-			it("exits non-zero naming replaced when an older build put another session over its file", async () => {
-				await using db = await openLeaseDb(adapter, url ?? "", { durable: true });
-				const session = await storedSession(db);
-				await using resumed = await LeaseProcess.start(session.config, db.dir.join("resumed"), EXCLUSIVE);
-				expect((await resumed.run(resumeById(session))).sessionId).toBe(ID);
-				const older = await db.open({ claims: false });
-				const replacement = transcript("01a1f200-0000-7000-8000-0000000000d4", "another session", session.cwd);
-				await older.writeText(session.file, replacement);
-				await older.drain();
+			it(
+				"exits non-zero naming replaced when an older build put another session over its file",
+				async () => {
+					await using db = await openLeaseDb(adapter, url ?? "", { durable: true });
+					const session = await storedSession(db);
+					await using resumed = await LeaseProcess.start(session.config, db.dir.join("resumed"), EXCLUSIVE);
+					expect((await resumed.run(resumeById(session))).sessionId).toBe(ID);
+					const older = await db.open({ claims: false });
+					const replacement = transcript("01a1f200-0000-7000-8000-0000000000d4", "another session", session.cwd);
+					await older.writeText(session.file, replacement);
+					await older.drain();
 
-				const failure = await resumed.run({ op: "append", text: "after the older build" }).then(
-					done => `appended ${done.sessionId} ${done.error ?? ""}`,
-					(err: unknown) => String(err),
-				);
-				const exitCode = await exitOf(resumed, 20_000);
+					const failure = await resumed.run({ op: "append", text: "after the older build" }).then(
+						done => `appended ${done.sessionId} ${done.error ?? ""}`,
+						(err: unknown) => String(err),
+					);
+					const exitCode = await resumed.exited;
 
-				expect({ exitCode, reason: failure.includes(`Session ${ID} stops (replaced)`) }).toEqual({
-					exitCode: 1,
-					reason: true,
-				});
-				expect(await db.paths()).toEqual([session.file]);
-				expect((await db.row(session.file))?.content).toBe(replacement);
-			}, 60_000);
+					expect({ exitCode, reason: failure.includes(`Session ${ID} stops (replaced)`) }).toEqual({
+						exitCode: 1,
+						reason: true,
+					});
+					expect(await db.paths()).toEqual([session.file]);
+					expect((await db.row(session.file))?.content).toBe(replacement);
+				},
+				ROW_GUARD_MS,
+			);
 		},
 	);
 }
@@ -587,51 +623,59 @@ describe("omp --resume <id> under OMP_SESSION_EXCLUSIVE=1 on file storage", () =
 		return { dir: sessions, file, cwd, config: { dsn: "", table: "", leaseTable: "", storage: "file" } };
 	}
 
-	it("exits non-zero naming contested when every full write meets a file another writer changed", async () => {
-		using dir = TempDir.createSync("@omp-exclusive-contested-");
-		const session = await fileSession(dir);
-		await using resumed = await LeaseProcess.start(session.config, dir.join("resumed"), EXCLUSIVE);
-		expect((await resumed.run(resumeById(session))).sessionId).toBe(ID);
+	it(
+		"exits non-zero naming contested when every full write meets a file another writer changed",
+		async () => {
+			using dir = TempDir.createSync("@omp-exclusive-contested-");
+			const session = await fileSession(dir);
+			await using resumed = await LeaseProcess.start(session.config, dir.join("resumed"), EXCLUSIVE);
+			expect((await resumed.run(resumeById(session))).sessionId).toBe(ID);
 
-		const failure = await resumed.run({ op: "rewrite", contested: true }).then(
-			done => `rewrote ${done.sessionId} ${done.error ?? ""}`,
-			(err: unknown) => String(err),
-		);
-		const exitCode = await exitOf(resumed, 20_000);
+			const failure = await resumed.run({ op: "rewrite", contested: true }).then(
+				done => `rewrote ${done.sessionId} ${done.error ?? ""}`,
+				(err: unknown) => String(err),
+			);
+			const exitCode = await resumed.exited;
 
-		expect({ exitCode, reason: failure.includes(`Session ${ID} stops (contested)`) }).toEqual({
-			exitCode: 1,
-			reason: true,
-		});
-		expect(fs.readdirSync(session.dir).filter(name => name.endsWith(".jsonl"))).toEqual([
-			path.basename(session.file),
-		]);
-	}, 60_000);
+			expect({ exitCode, reason: failure.includes(`Session ${ID} stops (contested)`) }).toEqual({
+				exitCode: 1,
+				reason: true,
+			});
+			expect(fs.readdirSync(session.dir).filter(name => name.endsWith(".jsonl"))).toEqual([
+				path.basename(session.file),
+			]);
+		},
+		ROW_GUARD_MS,
+	);
 
-	it("exits non-zero naming replaced when its file now holds another session", async () => {
-		using dir = TempDir.createSync("@omp-exclusive-replaced-");
-		const session = await fileSession(dir);
-		await using resumed = await LeaseProcess.start(session.config, dir.join("resumed"), EXCLUSIVE);
-		expect((await resumed.run(resumeById(session))).sessionId).toBe(ID);
-		// Another writer puts another session over the file.
-		const replacement = transcript("01a1f200-0000-7000-8000-0000000000d4", "another session", session.cwd);
-		await Bun.write(session.file, replacement);
+	it(
+		"exits non-zero naming replaced when its file now holds another session",
+		async () => {
+			using dir = TempDir.createSync("@omp-exclusive-replaced-");
+			const session = await fileSession(dir);
+			await using resumed = await LeaseProcess.start(session.config, dir.join("resumed"), EXCLUSIVE);
+			expect((await resumed.run(resumeById(session))).sessionId).toBe(ID);
+			// Another writer puts another session over the file.
+			const replacement = transcript("01a1f200-0000-7000-8000-0000000000d4", "another session", session.cwd);
+			await Bun.write(session.file, replacement);
 
-		const failure = await resumed.run({ op: "rewrite" }).then(
-			done => `rewrote ${done.sessionId} ${done.error ?? ""}`,
-			(err: unknown) => String(err),
-		);
-		const exitCode = await exitOf(resumed, 20_000);
+			const failure = await resumed.run({ op: "rewrite" }).then(
+				done => `rewrote ${done.sessionId} ${done.error ?? ""}`,
+				(err: unknown) => String(err),
+			);
+			const exitCode = await resumed.exited;
 
-		expect({ exitCode, reason: failure.includes(`Session ${ID} stops (replaced)`) }).toEqual({
-			exitCode: 1,
-			reason: true,
-		});
-		expect(fs.readdirSync(session.dir).filter(name => name.endsWith(".jsonl"))).toEqual([
-			path.basename(session.file),
-		]);
-		expect(await Bun.file(session.file).text()).toBe(replacement);
-	}, 60_000);
+			expect({ exitCode, reason: failure.includes(`Session ${ID} stops (replaced)`) }).toEqual({
+				exitCode: 1,
+				reason: true,
+			});
+			expect(fs.readdirSync(session.dir).filter(name => name.endsWith(".jsonl"))).toEqual([
+				path.basename(session.file),
+			]);
+			expect(await Bun.file(session.file).text()).toBe(replacement);
+		},
+		ROW_GUARD_MS,
+	);
 
 	/** What a resume that waits on another holder's file lease says on stderr when it starts to wait. */
 	const WAIT_LINE = `Session ${ID} is held by another omp process; waiting up to 35 s for its lease to go`;
@@ -706,7 +750,7 @@ describe("omp --resume <id> under OMP_SESSION_EXCLUSIVE=1 on file storage", () =
 				done => `resumed ${done.sessionId} ${done.error ?? ""}`,
 				(err: unknown) => String(err),
 			);
-			const exitCode = await exitOf(resumed, 20_000);
+			const exitCode = await resumed.exited;
 			const elapsedMs = performance.now() - started;
 
 			expect({

@@ -87,6 +87,12 @@ export interface SessionHeader {
 	type: "session";
 	version?: number; // v1 sessions don't have this
 	id: string;
+	/**
+	 * This journal's own id: a move keeps it, and no copy (a fork, a branch, the sibling a conflict recovery goes on in)
+	 * carries it over. Names the journal a confirmed row was written to; omitted from shares and HTML. Absent until
+	 * `SessionManager.getJournalBinding` mints one and a write stores it.
+	 */
+	journalId?: string;
 	title?: string; // Auto-generated title from first message
 	titleSource?: SessionTitleSource;
 	timestamp: string;

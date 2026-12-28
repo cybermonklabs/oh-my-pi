@@ -10,6 +10,7 @@ import {
 	type HeldProcess,
 	type MinimizerOptions,
 	type PipeStreams,
+	type PtyRunResult,
 	PtySession,
 	RunTrace,
 	Shell,
@@ -43,6 +44,7 @@ import { appendImageLinks } from "../utils/image-temp";
 import { loadDirenvEnv } from "./direnv";
 import { attachShellTrace } from "../tools/shell-viz";
 import { buildNonInteractiveEnv } from "./non-interactive-env";
+import { beginSessionRun, noteSessionProcessesVisible } from "./session-processes";
 import { openDaemonTouch, type DaemonTouchRoute } from "../daemon/touch-client";
 import { TOUCH_ID_ENV, TOUCH_SOCK_ENV, TOUCH_SYNC_ENV, touchHookEnv } from "../eval/touch-hook/env";
 import { touchHookDir } from "../eval/touch-hook/stage";
@@ -423,7 +425,10 @@ async function retainShellWithLiveBackgroundJobs(shell: Shell, sessionKey: strin
 		return false;
 	}
 	if (live <= 0) return false;
+	// The shell was in neither map while this ran, so no listing could see what it holds: publishing it
+	// makes those processes visible again, and a listing taken before it is not read as quiet (session-processes.ts).
 	retainedShells.set(shell, sessionKey);
+	noteSessionProcessesVisible();
 	const interval = setInterval(() => {
 		void shell
 			.liveBackgroundJobCount()
@@ -549,7 +554,8 @@ export function releaseShellSessions(agentSessionKey: string | undefined): void 
 	for (const [key, shell] of shellSessions) {
 		if (!isShellSessionOwnedBy(key, agentSessionKey)) continue;
 		shellSessions.delete(key);
-		if (!shellSessionsInUse.has(key)) void retainShellWithLiveBackgroundJobs(shell, key);
+		if (shellSessionsInUse.has(key)) continue;
+		void retainShellWithLiveBackgroundJobs(shell, key);
 	}
 }
 
@@ -750,44 +756,51 @@ async function executeUserShellPty(run: {
 	const responder = new TerminalQueryResponder({ hostCursorHandshake: process.platform === "win32" });
 	// The user's rc files run first; the command and its children are tool processes.
 	const command = toolShellScript(run.command, shellBasename(run.shell).includes("fish") ? "fish" : "posix");
-	const result = await session.startArgv(
-		{
-			application: run.shell,
-			args: [...ensureInteractiveShellArgs(run.shell, run.args), command],
-			cwd: run.cwd,
-			env: run.env,
-			timeoutMs: run.timeoutMs,
-			signal: run.signal,
-			cols: run.pty.cols,
-			rows: run.pty.rows,
-		},
-		(err, chunk) => {
-			if (err || !chunk) return;
-			const reply = responder.feed(chunk);
-			if (reply) {
-				try {
-					session.write(reply);
-				} catch {
-					// The command exited between its output and the reply.
+	// Count the PTY run through native settlement. startArgv can also throw before returning a promise.
+	const ptyRunEnded = beginSessionRun();
+	let result: PtyRunResult;
+	try {
+		result = await session.startArgv(
+			{
+				application: run.shell,
+				args: [...ensureInteractiveShellArgs(run.shell, run.args), command],
+				cwd: run.cwd,
+				env: run.env,
+				timeoutMs: run.timeoutMs,
+				signal: run.signal,
+				cols: run.pty.cols,
+				rows: run.pty.rows,
+			},
+			(err, chunk) => {
+				if (err || !chunk) return;
+				const reply = responder.feed(chunk);
+				if (reply) {
+					try {
+						session.write(reply);
+					} catch {
+						// The command exited between its output and the reply.
+					}
 				}
-			}
-			run.pty.onChunk(chunk);
-			// Preserve raw bytes for the terminal display, but extract graphics
-			// before the transcript sink sanitizes or truncates the clean text.
-			const clean = run.graphics.push(chunk);
-			if (clean) run.sink.push(newlines.push(clean));
-		},
-		err => {
-			if (err) return;
-			run.pty.onStdin?.(data => {
-				try {
-					session.write(data);
-				} catch {
-					// The command exited between the keystroke and the write.
-				}
-			});
-		},
-	);
+				run.pty.onChunk(chunk);
+				// Preserve raw bytes for the terminal display, but extract graphics
+				// before the transcript sink sanitizes or truncates the clean text.
+				const clean = run.graphics.push(chunk);
+				if (clean) run.sink.push(newlines.push(clean));
+			},
+			err => {
+				if (err) return;
+				run.pty.onStdin?.(data => {
+					try {
+						session.write(data);
+					} catch {
+						// The command exited between the keystroke and the write.
+					}
+				});
+			},
+		);
+	} finally {
+		ptyRunEnded();
+	}
 	if (result.timedOut) {
 		return {
 			exitCode: undefined,
@@ -810,7 +823,17 @@ async function executeUserShellPty(run: {
 	};
 }
 
+/**
+ * Runs `command` on a shell. The run is counted ({@link beginSessionRun}) from the moment its
+ * child is spawned until that child settles, not from this call: before the spawn the run can
+ * have left nothing, and after it the command can leave a process its shell holds or one that
+ * carries a session's tag at any moment, with no event here.
+ */
 export async function executeBash(command: string, options?: BashExecutorOptions): Promise<BashResult> {
+	return await runBash(command, options);
+}
+
+async function runBash(command: string, options?: BashExecutorOptions): Promise<BashResult> {
 	const settings = await Settings.init();
 	const baseShellConfig = settings.getShellConfig();
 	const shellConfig =
@@ -1117,6 +1140,10 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 				}
 			},
 		);
+		// The command's child exists from here: the run counts from its spawn until it settles, which
+		// outlasts this call when a timeout or an abort leaves it running (session-processes.ts).
+		const runEnded = beginSessionRun();
+		void runPromise.then(runEnded, runEnded);
 		options?.onStart?.(() => executionShell.pids());
 
 		const winner = await Promise.race<
