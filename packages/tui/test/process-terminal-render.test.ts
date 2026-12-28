@@ -112,12 +112,16 @@ describe("ProcessTerminal geometry reflow through the renderer", () => {
 
 	it("does not wait for terminal output to drain after input ends on Windows", async () => {
 		Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+		// Both exits are mocked: an unmocked one runs cleanup and then ends this test process.
+		const exitAfterCleanup = vi.spyOn(postmortem, "exitAfterCleanup").mockResolvedValue(undefined as never);
 		const quit = vi.spyOn(postmortem, "quit").mockResolvedValue(undefined);
 		harness = createProcessTerminalRenderHarness(100, 30);
 
 		await harness.endInput();
 
-		expect(quit).toHaveBeenCalledWith(129, { drainStdout: false });
+		// A disconnect is a host-owned exit, so it ends through the native exit, past an extension's exit guard.
+		expect(exitAfterCleanup).toHaveBeenCalledWith(129, { exit: "native", drainStdout: false });
+		expect(quit).not.toHaveBeenCalled();
 		expect(harness.signals).toHaveLength(0);
 	});
 
