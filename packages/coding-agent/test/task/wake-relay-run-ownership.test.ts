@@ -557,6 +557,8 @@ it("relays no text and no failure of the turn before it when the wake turn's own
 		// Without this, a relay that read the session would have nothing earlier to relay, and the row could not fail.
 		const session = localSession(AgentRegistry.global().get(AGENT_ID)?.session);
 		expect(session.getLastAssistantMessage({ runsOnly: true })?.errorMessage).toBe("ROUTE_BLOCKED");
+		// The drive before the wake failed at the provider, not at its route: no route stop is left for a relay to name.
+		expect(session.lastRouteStop).toBeUndefined();
 		// The only route now cools past the wait bound, so the wake turn's run ends before its first request.
 		child.modelRegistry.suppressSelector("mock/mock-model", Date.now() + 60 * 60_000, "usage: the test's hour");
 		const requests = child.requests();
