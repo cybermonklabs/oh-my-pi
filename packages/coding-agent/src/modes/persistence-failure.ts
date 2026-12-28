@@ -83,10 +83,18 @@ export function formatLeftTranscriptWriteFailure(error: LeftTranscriptWriteError
 /**
  * Teardown-time durability claim, emitted only while the store failure is
  * still latched at dispose: the retry never landed, so the transcript is not
- * durable and the in-memory entries are gone with the process.
+ * durable and the in-memory entries are gone with the process. A latched
+ * {@link SessionPersistenceIndeterminateError} is no such loss: what the store
+ * holds is unknown (a write whose outcome is unknown may have landed, a repair
+ * that failed may have left the store unlike memory), so the line says that
+ * instead.
  */
-export function formatPersistenceDurabilityFailure(message: string): string {
+export function formatPersistenceDurabilityFailure(failure: Error | string): string {
+	const message = typeof failure === "string" ? failure : failure.message;
 	const detail = truncateToWidth(replaceTabs(sanitizeText(message)).replace(/[\r\n]+/g, " "), TRUNCATE_LENGTHS.LINE);
+	if (failure instanceof SessionPersistenceIndeterminateError) {
+		return `Session persistence is still failing at shutdown: ${detail}. What the session store holds is unknown: the last entries may or may not have reached it.`;
+	}
 	return `Session persistence is still failing at shutdown: ${detail}. The session transcript is not durable; unsaved entries are lost.`;
 }
 

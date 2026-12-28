@@ -722,7 +722,7 @@ async function runPrintModeCore(
 			durabilityFailure = true;
 			// The store is still failing at teardown, so this is the moment the
 			// transcript stops being retryable and becomes lost.
-			writeStderrLine(formatPersistenceDurabilityFailure(latched.message));
+			writeStderrLine(formatPersistenceDurabilityFailure(latched));
 			await stderrTail;
 		}
 	}

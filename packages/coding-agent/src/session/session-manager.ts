@@ -1967,6 +1967,10 @@ interface AtomicEntryBatch extends AtomicEntryBatchState {
 	externalLeafId: string | null;
 	rolledBack: boolean;
 	outcomeUnknown: boolean;
+	/** Live observers heard a failure of this batch with its record (see #reportBatchFailure). */
+	reportedLive: boolean;
+	/** The batch failed in storage: its own write, or the recovery that took over its write's conflict (see #reportBatchFailure). */
+	storeFailed: boolean;
 }
 
 /**
@@ -3543,6 +3547,7 @@ export class SessionManager {
 	}
 
 	#notifyPersistenceErrorObservers(error: Error, batch: AtomicEntryBatch | undefined): void {
+		if (batch) batch.reportedLive = true;
 		for (const observer of this.#persistenceErrorCallbacks) {
 			this.#invokePersistenceObserver(() => observer(error, batch), undefined);
 		}
@@ -3583,6 +3588,7 @@ export class SessionManager {
 			this.#unsettledCreate = this.#journalKey(this.#sessionFile);
 		}
 		const error = toError(errorLike);
+		if (batch) batch.storeFailed = true;
 		if (!(this.#diskFailure instanceof SessionPersistenceIndeterminateError)) {
 			this.#diskFailure = error;
 			this.#diskFailureBatch = batch;
@@ -10332,6 +10338,8 @@ export class SessionManager {
 			externalLeafId: null,
 			rolledBack: false,
 			outcomeUnknown: false,
+			reportedLive: false,
+			storeFailed: false,
 		};
 		this.#atomicEntryBatch = batch;
 		let result!: T;
@@ -10356,7 +10364,10 @@ export class SessionManager {
 			batch.rolledBack = true;
 			// The failure latched now is this batch's when the batch failed with it: a queued write's conflict the
 			// batch's rewrite handed over to a recovery another write started, which reported it before.
-			if (this.#diskFailure === operationError) this.#diskFailureBatch = batch;
+			if (this.#diskFailure === operationError) {
+				this.#diskFailureBatch = batch;
+				batch.storeFailed = true;
+			}
 			this.#rollbackAtomicEntryBatch(batch);
 			try {
 				// The batch's write may still land: a repair now would wait for it under the session row's lock, and
@@ -10372,17 +10383,36 @@ export class SessionManager {
 				this.#atomicEntryBatch = undefined;
 				this.#fileIsCurrent = false;
 				this.#rewriteRequired = true;
-				if (repairError instanceof SessionPersistenceIndeterminateError) throw repairError;
-				throw this.#latchIndeterminate(operationError, [toError(repairError)], {
-					repairAttempted: !batch.outcomeUnknown,
-					batch,
-				});
+				const failure =
+					repairError instanceof SessionPersistenceIndeterminateError
+						? repairError
+						: this.#latchIndeterminate(operationError, [toError(repairError)], {
+								repairAttempted: !batch.outcomeUnknown,
+								batch,
+							});
+				this.#reportBatchFailure(failure, batch);
+				throw failure;
 			}
 			const retainedNotifications = batch.deferredNotifications.filter(entry => !batch.entryIds.has(entry.id));
 			this.#atomicEntryBatch = undefined;
 			this.#notifyDurableEntries(retainedNotifications);
+			// The repair kept the store as memory is: only a failure the store gave is a persistence failure. The
+			// callback's own throw, a superseded batch or a failed history read reaches the caller alone.
+			if (batch.storeFailed) this.#reportBatchFailure(operationError, batch);
 			throw error;
 		}
+	}
+
+	/**
+	 * Tell the live observers about `batch`'s failure, `error`, with the batch's record, when none heard it with the
+	 * record: observers hear once per failure episode, so a batch that failed after another write's failure in the
+	 * same episode, or whose conflict a recovery another write started took over and then failed, was told to them
+	 * only by that other failure, whose notice says unsaved entries stay in memory. This notice says the batch was not
+	 * kept.
+	 */
+	#reportBatchFailure(error: Error, batch: AtomicEntryBatch): void {
+		if (batch.reportedLive) return;
+		this.#notifyPersistenceErrorObservers(error, batch);
 	}
 
 	/**

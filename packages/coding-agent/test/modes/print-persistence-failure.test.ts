@@ -1169,3 +1169,98 @@ describe("a batch notice's cut of a multi-byte store message", () => {
 		expect(cutProblems(family, `${family.slice(0, 108)}…`).join(" ")).toContain("split grapheme");
 	});
 });
+
+describe("print shutdown with a latched failure", () => {
+	// If this regresses, print tells the user that entries are lost when the store may hold them: a batch whose write
+	// outcome is unknown can be on disk.
+	const marker = "uncertain-commit-already-on-disk";
+	const lateRetainedMarker = "retained-entry-already-on-disk";
+
+	it("says the store holds an unknown state, not that entries are lost, when close() rethrows a batch's unknown outcome at shutdown", async () => {
+		const manager = makeSessionManager();
+		await manager.ensureOnDisk();
+		manager.appendMessage(assistant("seed"));
+		await manager.flush();
+		const file = manager.getSessionFile();
+		const storage = manager.getStorage();
+		const write = storage.writeLinesAtomic?.bind(storage);
+		if (!file || !write) throw new Error("UNKNOWN: no durable session to test");
+		const injected = spyOn(storage, "writeLinesAtomic").mockImplementationOnce(async (path, lines, options) => {
+			await write(path, lines, options);
+			// This entry arrives after the batch body was serialized. Keep it in memory and model a write that
+			// reached disk without updating the manager's durability record.
+			const id = manager.appendCustomEntry(lateRetainedMarker, {});
+			const entry = manager.getEntry(id);
+			if (!entry) throw new Error("UNKNOWN: outside entry was not staged");
+			fs.appendFileSync(path, `${JSON.stringify(entry)}\n`);
+			throw new SessionWriteOutcomeUnknownError(path, new Error("the acknowledgement was lost"));
+		});
+		try {
+			const error = await manager
+				.appendEntriesAtomically(() => manager.appendCustomEntry(marker, {}))
+				.catch((error: unknown) => error);
+			expect(error).toBeInstanceOf(SessionPersistenceIndeterminateError);
+			expect(manager.getPersistenceFailure() as unknown).toBe(error);
+		} finally {
+			injected.mockRestore();
+		}
+		const failure = manager.getPersistenceFailure();
+		let thrownByClose: unknown;
+		const restoreWrites = failWrites();
+		const stderr = captureStderr();
+		let exitCode: number;
+		try {
+			exitCode = await runPrintMode(
+				assistantSession(manager, async () => {
+					manager.seal();
+					try {
+						await manager.close();
+					} catch (error) {
+						thrownByClose = error;
+						throw error;
+					}
+				}),
+				{ mode: "text" },
+			);
+		} finally {
+			restoreWrites();
+			stderr.restore();
+		}
+		const transcript = fs.readFileSync(file, "utf8");
+		const durable = [marker, lateRetainedMarker].every(entry => transcript.includes(entry));
+		if (thrownByClose !== failure)
+			throw new Error(`UNKNOWN: close did not reject with the batch's latch (${thrownByClose})`);
+		const notice = stderr.written();
+		console.info(JSON.stringify({ durable, exitCode, notice }));
+		expect(durable).toBe(true);
+		expect(exitCode).toBe(1);
+		expect(notice).toContain(OUTCOME_UNKNOWN);
+		expect(notice).toContain("What the session store holds is unknown");
+		expect(notice).not.toContain("unsaved entries are lost");
+	});
+
+	it("control: says unsaved entries are lost when close() rethrows a refused append at shutdown", async () => {
+		const manager = makeSessionManager();
+		await manager.ensureOnDisk();
+		manager.appendMessage(assistant("seed"));
+		await manager.flush();
+		const file = manager.getSessionFile();
+		if (!file) throw new Error("UNKNOWN: no durable session to test");
+		const restore = failWrites();
+		const stderr = captureStderr();
+		let exitCode: number;
+		try {
+			manager.appendMessage({ role: "user", content: "confirmed-refusal", timestamp: Date.now() } as never);
+			exitCode = await runPrintMode(assistantSession(manager, memoizingDispose(manager)), { mode: "text" });
+		} finally {
+			restore();
+			stderr.restore();
+		}
+		const durable = fs.readFileSync(file, "utf8").includes("confirmed-refusal");
+		const notice = stderr.written();
+		console.info(JSON.stringify({ durable, exitCode, notice }));
+		expect(durable).toBe(false);
+		expect(exitCode).toBe(1);
+		expect(notice).toContain("unsaved entries are lost");
+	});
+});
