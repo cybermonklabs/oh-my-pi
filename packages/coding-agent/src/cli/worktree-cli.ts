@@ -14,6 +14,10 @@
  *     removed without `--all`, so `clear` reclaims only crashed leftovers.
  *     An ovnfs-backed sandbox has no `m`; its record names the ovnfs checkout,
  *     which `clear` removes first (`task/ovnfs.ts`).
+ *   - **Task-isolation baselines** (`task/isolation-runner.ts`): the private
+ *     dir `<sandbox>.baseline-XXXXXX` beside a sandbox, where its run keeps the
+ *     parent checkout's uncommitted change. `clear` keeps it while a live
+ *     process owns that sandbox and removes it once none does.
  *
  * Legacy entries from before the encoding change keep working because git still
  * tracks them by branch name. This command exists to GC them on demand.
@@ -25,13 +29,18 @@ import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { getWorktreesDir, isEnoent } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { Settings } from "../config/settings";
-import { hasLiveIsolationOwner, ISOLATION_OWNER_FILE, readRetainedMountBackend } from "../task/isolation-ownership";
+import {
+	hasLiveIsolationOwner,
+	ISOLATION_OWNER_FILE,
+	isolationBaselineSlot,
+	readRetainedMountBackend,
+} from "../task/isolation-ownership";
 import { releaseOvnfsCheckout } from "../task/ovnfs";
 import { formatIsolationBackend, parseIsolationBackend } from "../task/worktree";
 
 import { cfgIsolationBackend, cfgWorktreeClone } from "../task/settings";
 
-type WorktreeKind = "pr-checkout" | "task-isolation" | "empty" | "stray";
+type WorktreeKind = "pr-checkout" | "task-isolation" | "task-baseline" | "empty" | "stray";
 
 const TASK_ISOLATION_MOUNT_DIRS = ["m", "merged"] as const;
 
@@ -319,7 +328,7 @@ async function scanWorktrees(): Promise<WorktreeEntry[]> {
 		const stat = await fs.stat(dir).catch(() => null);
 		if (!stat?.isDirectory()) continue;
 
-		const direct = await classifyDir(dir);
+		const direct = (await classifyDir(dir)) ?? (await classifyBaseline(dir));
 		if (direct) {
 			entries.push(direct);
 			continue;
@@ -386,6 +395,23 @@ async function classifyDir(dir: string): Promise<WorktreeEntry | null> {
 	};
 }
 
+/**
+ * The dir an isolated run keeps its baseline in, beside its sandbox (see `isolationBaselineSlot`): in use while a live
+ * process owns that sandbox, else left over from a run whose process died, whose workspace was retained and moved
+ * away, or whose removal of it failed.
+ */
+async function classifyBaseline(dir: string): Promise<WorktreeEntry | null> {
+	const slot = isolationBaselineSlot(dir);
+	if (slot === undefined) return null;
+	return {
+		path: dir,
+		kind: "task-baseline",
+		orphanReason: (await hasLiveIsolationOwner(slot))
+			? undefined
+			: "task-isolation baseline leftover (no live task owns its sandbox)",
+	};
+}
+
 async function classifyPrCheckout(dir: string, gitEntry: string): Promise<WorktreeEntry> {
 	let contents: string;
 	try {
@@ -447,6 +473,8 @@ function formatEntryDetail(entry: WorktreeEntry): string {
 		parts.push(`${repo} · ${branch}`);
 	} else if (entry.kind === "task-isolation") {
 		parts.push("task-isolation sandbox");
+	} else if (entry.kind === "task-baseline") {
+		parts.push("task-isolation baseline");
 	} else if (entry.kind === "empty") {
 		parts.push("legacy project shell");
 	} else {

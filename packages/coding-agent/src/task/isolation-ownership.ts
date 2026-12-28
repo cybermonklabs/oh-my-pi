@@ -113,6 +113,33 @@ export async function hasLiveIsolationOwner(baseDir: string): Promise<boolean> {
 	return true;
 }
 
+/**
+ * Infix of the private dir an isolated run keeps its baseline in (the parent checkout's uncommitted change). The dir
+ * is beside the run's task-isolation dir, as `<task-isolation dir>.baseline-XXXXXX` (`fs.mkdtemp`, mode 0700): outside
+ * the dir a retained workspace moves, so the move never carries the baseline with it. Its name ties it to that dir,
+ * which is named for the run's repository and agent id (`taskIsolationBaseDir`).
+ */
+const BASELINE_DIR_INFIX = ".baseline-";
+
+/** The prefix `fs.mkdtemp` completes into the baseline dir of the run whose task-isolation dir is `baseDir`. */
+export function isolationBaselinePrefix(baseDir: string): string {
+	return `${baseDir}${BASELINE_DIR_INFIX}`;
+}
+
+/**
+ * The task-isolation dir of the run whose baseline dir is `dir`, or `undefined` when `dir` is not named as one (see
+ * {@link isolationBaselinePrefix}). The baseline is in use while a live process owns that dir
+ * ({@link hasLiveIsolationOwner}). Once none does (the run's process died, its workspace was retained and moved away,
+ * or the run ended and could not remove the baseline), `omp worktree clear` removes it.
+ */
+export function isolationBaselineSlot(dir: string): string | undefined {
+	const name = path.basename(dir);
+	const at = name.lastIndexOf(BASELINE_DIR_INFIX);
+	const suffix = name.slice(at + BASELINE_DIR_INFIX.length);
+	if (at <= 0 || suffix.length === 0 || suffix.includes(".")) return undefined;
+	return path.join(path.dirname(dir), name.slice(0, at));
+}
+
 /** Sidecar recording the native-teardown backend of a retained workspace. */
 export const RETAINED_BACKEND_FILE = ".omp-retained-backend.json";
 

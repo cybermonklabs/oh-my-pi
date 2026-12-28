@@ -149,4 +149,46 @@ describe("worktree clear task-isolation ownership", () => {
 		expect(isoStopSpy).not.toHaveBeenCalled();
 		expect(await Bun.file(path.join(retained, "m", "work.txt")).exists()).toBe(true);
 	});
+
+	// If this regresses, `clear` removes a running isolated run's baseline (the parent checkout's uncommitted change)
+	// under it, or never removes the baseline a crashed, retained or failed run left beside its sandbox.
+	it("keeps a live sandbox's baseline and reclaims the baselines no live run owns", async () => {
+		const baseline = async (sandbox: string): Promise<string> => {
+			const dir = await fs.mkdtemp(`${sandbox}.baseline-`);
+			await Bun.write(path.join(dir, "baseline.json"), "{}");
+			return dir;
+		};
+		const live = await makeSandbox("tlive0011");
+		await writeIsolationOwner(live, "live0011");
+		const dead = await makeSandbox("tdead0012");
+		await Bun.write(path.join(dead, ISOLATION_OWNER_FILE), JSON.stringify({ pid: await deadPid(), id: "dead0012" }));
+		// A retained workspace moved its sandbox away, so nothing is at the name its baseline was made beside.
+		const moved = path.join(base, "tgone0013");
+		const baselines = {
+			live: await baseline(live),
+			dead: await baseline(dead),
+			moved: await baseline(moved),
+		};
+		const exists = (p: string): Promise<boolean> =>
+			fs.stat(p).then(
+				() => true,
+				() => false,
+			);
+
+		const cleared = await clearWorktrees({ all: false, dryRun: false, json: true });
+
+		expect({
+			cleared,
+			live: await exists(baselines.live),
+			dead: await exists(baselines.dead),
+			moved: await exists(baselines.moved),
+			liveSandbox: await exists(live),
+		}).toEqual({
+			cleared: { removed: 3, failed: 0 },
+			live: true,
+			dead: false,
+			moved: false,
+			liveSandbox: true,
+		});
+	});
 });

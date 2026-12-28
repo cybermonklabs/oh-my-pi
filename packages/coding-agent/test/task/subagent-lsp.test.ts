@@ -23,6 +23,11 @@ import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { createSessionDefaults } from "../helpers/session-defaults";
 
 const TEST_TASK: TaskParams = { agent: "task", name: "CheckLsp", task: "Inspect LSP tools." };
+/**
+ * The isolated subagent's cwd: the merged dir inside a task-isolation dir, as `ensureIsolation` makes them. The run
+ * keeps its baseline beside the task-isolation dir, so that dir's parent must be writable.
+ */
+const ISOLATED_CWD = path.join(os.tmpdir(), "omp-subagent-lsp-slot", "m");
 
 function createAssistantStopMessage(text: string): AssistantMessage {
 	return {
@@ -155,7 +160,7 @@ function mockIsolation(): void {
 		nested: [],
 	};
 	const isolationHandle: IsolationHandle = {
-		mergedDir: "/tmp/isolated-subagent",
+		mergedDir: ISOLATED_CWD,
 		backend: worktreeModule.parseIsolationBackend("rcopy")!,
 		fellBack: false,
 		fallbackReason: null,
@@ -236,7 +241,7 @@ describe("subagent LSP availability", () => {
 		const tool = await TaskTool.create(createSession({ isolationEnabled: true }));
 		await tool.execute("tool-call", { ...TEST_TASK, isolated: true });
 
-		expect(getOptions()?.cwd).toBe("/tmp/isolated-subagent");
+		expect(getOptions()?.cwd).toBe(ISOLATED_CWD);
 		expect(getOptions()?.enableLsp).toBe(false);
 	});
 
@@ -257,8 +262,8 @@ describe("subagent LSP availability", () => {
 			await tool.execute("tool-call", { ...TEST_TASK, isolated: true });
 
 			const sessionManager = getOptions()?.sessionManager as { getCwd?: () => string } | undefined;
-			expect(getOptions()?.cwd).toBe("/tmp/isolated-subagent");
-			expect(sessionManager?.getCwd?.()).toBe("/tmp/isolated-subagent");
+			expect(getOptions()?.cwd).toBe(ISOLATED_CWD);
+			expect(sessionManager?.getCwd?.()).toBe(ISOLATED_CWD);
 		} finally {
 			await removeWithRetries(tempDir);
 		}

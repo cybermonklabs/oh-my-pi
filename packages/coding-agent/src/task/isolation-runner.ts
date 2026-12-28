@@ -32,7 +32,7 @@ import { generateCommitMessage } from "../utils/commit-message-generator";
 import { trackLateCleanup } from "../utils/late-cleanup";
 import type { ExecutorOptions } from "./executor";
 import { runSubprocess } from "./executor";
-import { needsNativeTeardown, writeRetainedBackend } from "./isolation-ownership";
+import { isolationBaselinePrefix, needsNativeTeardown, writeRetainedBackend } from "./isolation-ownership";
 import { releaseAfterRunEnd, type RunEndRelease } from "./run-end-release";
 import type { NestedRepoPatch, SingleResult } from "@oh-my-pi/pi-tui/tools/task";
 import {
@@ -309,12 +309,12 @@ interface RunChanges {
 }
 
 /**
- * Prefix of the dir an isolated run keeps its baseline in: a new dir, mode 0700, in the workspace's task-isolation dir
- * beside its owner marker ({@link IsolationWorkspace.baseDir}). The workspace's cleanup removes it with that dir, and so
- * does `omp worktree clear` once no live process owns the dir, after a crash too. Not in the run's artifacts dir: a
- * caller may remove that once the run ends, while a parked agent's release still reads the baseline.
+ * How many times {@link removeBaseline} tries to remove a baseline dir before it leaves it, and the wait before each
+ * retry grows by {@link BASELINE_REMOVAL_BACKOFF_MS}: a file another process holds open (a virus scanner, an indexer)
+ * can make a removal fail with EBUSY for a moment.
  */
-const BASELINE_DIR_PREFIX = ".omp-baseline-";
+const BASELINE_REMOVAL_ATTEMPTS = 3;
+const BASELINE_REMOVAL_BACKOFF_MS = 20;
 
 /**
  * Read `workspace`'s changes, keeping the baseline in `file` (mode 0600). A workspace that keeps its own starting state
@@ -448,7 +448,8 @@ export interface IsolationWorkspace {
 	readonly dir: string;
 	/**
 	 * The workspace's task-isolation dir, which holds its owner marker (see `taskIsolationBaseDir`): the workspace's
-	 * cleanup removes it, and so does `omp worktree clear` once no live process owns it. {@link retain} moves it.
+	 * cleanup removes it, and so does `omp worktree clear` once no live process owns it. {@link retain} moves it. The
+	 * run keeps its baseline in a dir beside it (`isolationBaselinePrefix`), which the move leaves where it is.
 	 */
 	readonly baseDir: string;
 	/** Set when the workspace keeps the state it opened in; then no baseline is taken at start. */
@@ -513,8 +514,8 @@ interface IsolationRunState {
 	/** The caller's own release hook (`ExecutorOptions.onRelease`), run before the workspace is removed. */
 	readonly baseRelease: (() => Promise<void>) | undefined;
 	/**
-	 * The dir {@link changes} keeps the baseline in (see {@link BASELINE_DIR_PREFIX}), until it is removed: with the
-	 * workspace, or before a retained workspace moves.
+	 * The dir {@link changes} keeps the baseline in, a new private dir beside the workspace's task-isolation dir (see
+	 * `isolationBaselinePrefix`), until a removal of it succeeds.
 	 */
 	baselineDir?: string;
 	workspace?: IsolationWorkspace;
@@ -552,29 +553,40 @@ function cleanUpIsolatedRun(state: IsolationRunState): Promise<void> {
 	return state.cleanupPromise;
 }
 
-/** Remove the dir {@link RunChanges} kept the run's baseline in, once: nothing reads the baseline again. */
+/**
+ * Remove the dir {@link RunChanges} kept the run's baseline in: nothing reads the baseline again. The removal is tried
+ * up to {@link BASELINE_REMOVAL_ATTEMPTS} times. If every attempt fails, `baselineDir` keeps the dir and a warning names
+ * it: the run's next cleanup tries again, and `omp worktree clear` removes it once no live run owns its slot.
+ */
 async function removeBaseline(state: IsolationRunState): Promise<void> {
 	const dir = state.baselineDir;
 	if (dir === undefined) return;
-	state.baselineDir = undefined;
-	try {
-		await fs.rm(dir, { recursive: true, force: true });
-	} catch (error) {
-		logger.warn("Isolated task baseline could not be removed", {
-			agentId: state.agentId,
-			path: dir,
-			error: error instanceof Error ? error.message : String(error),
-		});
+	let lastError: unknown;
+	for (let attempt = 1; attempt <= BASELINE_REMOVAL_ATTEMPTS; attempt++) {
+		try {
+			await fs.rm(dir, { recursive: true, force: true });
+			if (state.baselineDir === dir) state.baselineDir = undefined;
+			return;
+		} catch (error) {
+			lastError = error;
+			if (attempt < BASELINE_REMOVAL_ATTEMPTS) await Bun.sleep(BASELINE_REMOVAL_BACKOFF_MS * attempt);
+		}
 	}
+	logger.warn("Isolated task baseline could not be removed; `omp worktree clear` removes it once the run is gone", {
+		agentId: state.agentId,
+		path: dir,
+		attempts: BASELINE_REMOVAL_ATTEMPTS,
+		error: lastError instanceof Error ? lastError.message : String(lastError),
+	});
 }
 
 /**
- * Keep the run's workspace past the run, its changes not captured. They never are again, so the baseline goes first,
- * before {@link IsolationWorkspace.retain} moves the dir it is in.
+ * Keep the run's workspace past the run, its changes not captured. The baseline is not in the dir
+ * {@link IsolationWorkspace.retain} moves, so the workspace is always kept, whatever becomes of the baseline: the run's
+ * end removes the baseline after this.
  */
 async function retainWorkspace(state: IsolationRunState, workspace: IsolationWorkspace): Promise<RetainedWorkspace> {
 	state.retainWorkspace = true;
-	await removeBaseline(state);
 	return workspace.retain();
 }
 
@@ -747,7 +759,7 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 		const workspace = await opts.openWorkspace(opts.context.repoRoot, opts.agentId, opts.baseOptions.signal);
 		state.workspace = workspace;
 		const isolationDir = workspace.dir;
-		state.baselineDir = await fs.mkdtemp(path.join(workspace.baseDir, BASELINE_DIR_PREFIX));
+		state.baselineDir = await fs.mkdtemp(isolationBaselinePrefix(workspace.baseDir));
 		const runChanges = await trackChanges(
 			workspace,
 			opts.context.repoRoot,
@@ -938,7 +950,12 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 						error: error instanceof Error ? error.message : String(error),
 					});
 				});
-			} else if (!state.workspace || state.retainWorkspace || (keptAlive && lifecycle.has(opts.agentId))) {
+			} else if (state.retainWorkspace) {
+				// The retained workspace keeps the changes, and nothing reads the
+				// baseline again. A removal that fails leaves it to a kept-alive
+				// run's release, and to `omp worktree clear`.
+				await removeBaseline(state);
+			} else if (!state.workspace || (keptAlive && lifecycle.has(opts.agentId))) {
 				// Nothing is left to clean up here, or an adoption holds the agent:
 				// its release captures and cleans up. Read before `isReleasing` (on a
 				// worker each read is a synchronous round trip to the main thread,

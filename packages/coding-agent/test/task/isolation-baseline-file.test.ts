@@ -1,21 +1,24 @@
 /**
  * Where an isolated run keeps its baseline (the parent checkout's uncommitted change), and that it goes: a private dir
- * in the workspace's task-isolation dir, beside the owner marker, that every cleanup removes, whatever the caller's
- * release hook does, and that `omp worktree clear` removes with the dir after a crash.
+ * beside the workspace's task-isolation dir, outside what a retained workspace moves, that every cleanup removes,
+ * whatever the caller's release hook does, tried again when a removal fails, and that `omp worktree clear` removes
+ * once no live run owns the task-isolation dir.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { clearWorktrees } from "@oh-my-pi/pi-coding-agent/cli/worktree-cli";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
+import { writeIsolationOwner } from "@oh-my-pi/pi-coding-agent/task/isolation-ownership";
 import {
 	nativeWorkspace,
 	type OpenWorkspace,
 	runIsolatedSubprocess,
+	vacateIsolationSlot,
 } from "@oh-my-pi/pi-coding-agent/task/isolation-runner";
 import { taskIsolationBaseDir } from "@oh-my-pi/pi-coding-agent/task/worktree";
 import * as natives from "@oh-my-pi/pi-natives";
@@ -76,18 +79,33 @@ async function dirtyCheckout(dir: string): Promise<void> {
 	await Bun.write(path.join(dir, "README.md"), `seed\n${MARKER}\n`);
 }
 
-/** A baseline dir in a task-isolation dir: its mode, and each file's mode and whether it holds {@link MARKER}. */
+/**
+ * A dirty checkout, and a task-isolation dir for its runs in a worktrees dir of its own, where `omp worktree clear`
+ * finds what the runs leave once `OMP_WORKTREE_DIR` names it.
+ */
+async function fixture(scratch: TempDir): Promise<{ repo: string; worktrees: string; baseDir: string }> {
+	const repo = scratch.join("repo");
+	const worktrees = scratch.join("wt");
+	const baseDir = path.join(worktrees, "tslot");
+	await dirtyCheckout(repo);
+	await fs.mkdir(baseDir, { recursive: true });
+	return { repo, worktrees, baseDir };
+}
+
+/** A baseline dir: its mode, and each file's mode and whether it holds {@link MARKER}. */
 interface BaselineDir {
 	mode: number;
 	files: { mode: number; holdsMarker: boolean }[];
 }
 
-/** What `baseDir` holds of a run's baseline. */
-async function baselinesIn(baseDir: string): Promise<BaselineDir[]> {
-	const names = (await fs.readdir(baseDir).catch(() => [])).filter(name => name.startsWith(".omp-baseline-"));
+/** The baseline dirs beside the task-isolation dir `baseDir`, named `<baseDir>.baseline-XXXXXX`. */
+async function baselinesBeside(baseDir: string): Promise<BaselineDir[]> {
+	const parent = path.dirname(baseDir);
+	const prefix = `${path.basename(baseDir)}.baseline-`;
+	const names = (await fs.readdir(parent).catch(() => [])).filter(name => name.startsWith(prefix));
 	return Promise.all(
 		names.map(async name => {
-			const dir = path.join(baseDir, name);
+			const dir = path.join(parent, name);
 			const files = await Promise.all(
 				(await fs.readdir(dir)).map(async file => ({
 					mode: (await fs.stat(path.join(dir, file))).mode & 0o777,
@@ -105,7 +123,7 @@ const ONE_PRIVATE_BASELINE: BaselineDir[] = [{ mode: 0o700, files: [{ mode: 0o60
 /** The files under `dir` that hold {@link MARKER}, by path from `root`. */
 async function filesHoldingMarker(dir: string, root = dir): Promise<string[]> {
 	const found: string[] = [];
-	for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
+	for (const entry of await fs.readdir(dir, { withFileTypes: true }).catch(() => [])) {
 		const file = path.join(dir, entry.name);
 		if (entry.isDirectory()) found.push(...(await filesHoldingMarker(file, root)));
 		else if (entry.isFile() && (await fs.readFile(file)).includes(MARKER)) found.push(path.relative(root, file));
@@ -113,21 +131,46 @@ async function filesHoldingMarker(dir: string, root = dir): Promise<string[]> {
 	return found;
 }
 
+/** The baseline dirs beside a task-isolation dir, and the files in that dir that hold {@link MARKER}. */
+interface BaselinesOf {
+	beside: BaselineDir[];
+	inSlot: string[];
+}
+
 /**
- * A workspace that is the checkout `repo` itself, with task-isolation dir `baseDir`. Its cleanup removes nothing, so
- * what `baseDir` holds after a run is what the run itself left. `retained` gets what `baseDir` holds when the run
- * retains it.
+ * Where the run whose task-isolation dir is `baseDir` keeps its baseline: the baseline dirs beside that dir, and the
+ * files in it that hold {@link MARKER} (a checkout workspace's dir is the checkout itself, so none should).
  */
-function checkoutWorkspace(repo: string, baseDir: string, retained: { atRetain?: BaselineDir[] }): OpenWorkspace {
-	return async () => ({
-		dir: repo,
-		baseDir,
-		retain: async () => {
-			retained.atRetain = await baselinesIn(baseDir);
-			return { dir: repo, sidecarOk: true };
-		},
-		cleanup: async () => {},
-	});
+async function baselinesOf(baseDir: string): Promise<BaselinesOf> {
+	return { beside: await baselinesBeside(baseDir), inSlot: await filesHoldingMarker(baseDir) };
+}
+
+/** What a retained checkout workspace's task-isolation dir held as it moved, and where it moved to. */
+interface Retained {
+	carried?: string[];
+	slot?: string;
+}
+
+/**
+ * A workspace that is the checkout `repo` itself, with task-isolation dir `baseDir`, which it marks as this process's
+ * when it opens. Its cleanup removes nothing, so what `baseDir` and the dirs beside it hold after a run is what the run
+ * itself left. Its retain moves `baseDir` aside as a native workspace's does; `retained` gets the files holding
+ * {@link MARKER} the move carried, and where it went.
+ */
+function checkoutWorkspace(repo: string, baseDir: string, retained: Retained): OpenWorkspace {
+	return async (_repoRoot, agentId) => {
+		await writeIsolationOwner(baseDir, agentId);
+		return {
+			dir: repo,
+			baseDir,
+			retain: async () => {
+				retained.carried = await filesHoldingMarker(baseDir);
+				retained.slot = await vacateIsolationSlot(baseDir);
+				return { dir: repo, sidecarOk: true };
+			},
+			cleanup: async () => {},
+		};
+	};
 }
 
 /** Registers agent `id` and finishes its run kept alive, as `runSubprocess` does for an isolated agent. */
@@ -154,10 +197,53 @@ async function finishKeptAlive(options: executorModule.ExecutorOptions): Promise
 	return result(options.id);
 }
 
+/**
+ * Makes the first `failures` removals of a baseline dir fail with EBUSY, as a file another process holds open makes
+ * them fail, and counts the failures it injected: a row that expects them reads UNKNOWN unless all of them happened.
+ * Both names count: `<task-isolation dir>.baseline-XXXXXX` and the earlier `.omp-baseline-XXXXXX` inside that dir.
+ */
+function failBaselineRemovals(failures: number): { injected: number } {
+	const counts = { injected: 0 };
+	const realRm = fs.rm.bind(fs);
+	vi.spyOn(fs, "rm").mockImplementation(async (target, options) => {
+		if (
+			typeof target === "string" &&
+			/\.(omp-)?baseline-/.test(path.basename(target)) &&
+			counts.injected < failures
+		) {
+			counts.injected++;
+			throw Object.assign(new Error(`EBUSY: resource busy or locked, rm '${target}'`), { code: "EBUSY" });
+		}
+		return realRm(target, options);
+	});
+	return counts;
+}
+
+/** The paths the runner's warnings say it could not remove a baseline at. */
+function baselineWarnings(): () => unknown[] {
+	const warn = vi.spyOn(logger, "warn");
+	return () =>
+		warn.mock.calls
+			.filter(([message]) => String(message).includes("baseline could not be removed"))
+			.map(([, context]) => (context as { path?: unknown } | undefined)?.path);
+}
+
+/** Runs `fn` with `OMP_WORKTREE_DIR` naming `dir`, as `omp worktree clear` reads it. */
+async function withWorktreesDir<T>(dir: string, fn: () => Promise<T>): Promise<T> {
+	const previous = process.env.OMP_WORKTREE_DIR;
+	process.env.OMP_WORKTREE_DIR = dir;
+	try {
+		return await fn();
+	} finally {
+		if (previous === undefined) delete process.env.OMP_WORKTREE_DIR;
+		else process.env.OMP_WORKTREE_DIR = previous;
+	}
+}
+
 // If this regresses, a process that dies while an isolated run is open leaves the parent checkout's uncommitted
-// change on disk where nothing removes it (the OS temp dir), readable by other accounts.
+// change on disk where nothing removes it, or `omp worktree clear` removes a live run's baseline under it.
 it.skipIf(CHILD_ROOT !== undefined)(
-	"keeps a killed run's baseline where `omp worktree clear` removes it",
+	"keeps a live run's baseline from `omp worktree clear`, and lets it remove a killed run's",
 	async () => {
 		using scratch = TempDir.createSync("@omp-isolation-baseline-kill-");
 		const root = scratch.absolute();
@@ -173,48 +259,56 @@ it.skipIf(CHILD_ROOT !== undefined)(
 			stderr: "pipe",
 		});
 		const stderr = new Response(child.stderr).text();
-		const previousWorktrees = process.env.OMP_WORKTREE_DIR;
-		process.env.OMP_WORKTREE_DIR = worktrees;
 		try {
-			const signal = /^BASELINE_KEPT (.+)$/m;
-			let stdout = "";
-			const decoder = new TextDecoder();
-			for await (const chunk of child.stdout) {
-				stdout += decoder.decode(chunk, { stream: true });
-				if (signal.test(stdout)) break;
-			}
-			const baseDir = signal.exec(stdout)?.[1];
-			if (baseDir === undefined) {
-				throw new Error(`UNKNOWN: the child never kept a baseline\n${stdout}\n${(await stderr).slice(-4_000)}`);
-			}
-			const live = {
-				baseDir: baseDir === taskIsolationBaseDir(repo, "BaselineKill"),
-				baselines: await baselinesIn(baseDir),
-				inTemp: await filesHoldingMarker(tmp),
-				cleared: await clearWorktrees({ all: false, dryRun: false, json: true }),
-			};
-			child.kill("SIGKILL");
-			await child.exited;
-			const cleared = await clearWorktrees({ all: false, dryRun: false, json: true });
-			const afterKill = {
-				cleared,
-				baseDirLeft: await fs.stat(baseDir).then(
-					() => true,
-					() => false,
-				),
-				inTemp: await filesHoldingMarker(tmp),
-			};
-			// The row: while the run is open, its baseline is one private file in its task-isolation dir and nowhere in
-			// the temp dir; once its process is killed, `omp worktree clear` removes it with that dir.
-			expect({ live, afterKill }).toEqual({
-				live: { baseDir: true, baselines: ONE_PRIVATE_BASELINE, inTemp: [], cleared: { removed: 0, failed: 0 } },
-				afterKill: { cleared: { removed: 1, failed: 0 }, baseDirLeft: false, inTemp: [] },
+			await withWorktreesDir(worktrees, async () => {
+				const signal = /^BASELINE_KEPT (.+)$/m;
+				let stdout = "";
+				const decoder = new TextDecoder();
+				for await (const chunk of child.stdout) {
+					stdout += decoder.decode(chunk, { stream: true });
+					if (signal.test(stdout)) break;
+				}
+				const baseDir = signal.exec(stdout)?.[1];
+				if (baseDir === undefined) {
+					throw new Error(`UNKNOWN: the child never kept a baseline\n${stdout}\n${(await stderr).slice(-4_000)}`);
+				}
+				// `clear` first: the baseline read after it is the one `clear` left.
+				const cleared = await clearWorktrees({ all: false, dryRun: false, json: true });
+				const live = {
+					baseDir: baseDir === taskIsolationBaseDir(repo, "BaselineKill"),
+					cleared,
+					baselines: await baselinesBeside(baseDir),
+					// The checkout itself (`m`) holds the uncommitted change; nothing else in the slot may.
+					inSlot: (await filesHoldingMarker(baseDir)).filter(file => !file.startsWith(`m${path.sep}`)),
+					inTemp: await filesHoldingMarker(tmp),
+				};
+				child.kill("SIGKILL");
+				await child.exited;
+				const afterKill = {
+					cleared: await clearWorktrees({ all: false, dryRun: false, json: true }),
+					baseDirLeft: await fs.stat(baseDir).then(
+						() => true,
+						() => false,
+					),
+					baselines: await baselinesBeside(baseDir),
+					inTemp: await filesHoldingMarker(tmp),
+				};
+				// The row: while the run is open, its baseline is one private file in a dir beside its task-isolation
+				// dir, nowhere else, and `omp worktree clear` leaves it; once its process is killed, `clear` removes both.
+				expect({ live, afterKill }).toEqual({
+					live: {
+						baseDir: true,
+						cleared: { removed: 0, failed: 0 },
+						baselines: ONE_PRIVATE_BASELINE,
+						inSlot: [],
+						inTemp: [],
+					},
+					afterKill: { cleared: { removed: 2, failed: 0 }, baseDirLeft: false, baselines: [], inTemp: [] },
+				});
 			});
 		} finally {
 			if (child.exitCode === null) child.kill("SIGKILL");
 			await child.exited;
-			if (previousWorktrees === undefined) delete process.env.OMP_WORKTREE_DIR;
-			else process.env.OMP_WORKTREE_DIR = previousWorktrees;
 		}
 	},
 	90_000,
@@ -248,25 +342,22 @@ it.skipIf(CHILD_ROOT === undefined)(
 
 describe.skipIf(CHILD_ROOT !== undefined)("an isolated run's baseline at its end", () => {
 	// If this regresses, a run's end leaves the parent checkout's uncommitted change on disk, in a dir only `omp worktree
-	// clear` removes, and readable by other accounts while the run is open.
+	// clear` removes, readable by other accounts while the run is open, or moved with a retained workspace.
 	it.each([
 		{ name: "a one-shot run", id: "BaselineOneShot", retains: false },
 		{ name: "a run whose workspace is retained", id: "BaselineRetained", retains: true },
 	])("keeps the baseline of $name private, and removes it at the run's end", async ({ id, retains }) => {
 		using scratch = TempDir.createSync("@omp-isolation-baseline-cleanup-");
-		const repo = scratch.join("repo");
-		const baseDir = scratch.join("slot");
-		await dirtyCheckout(repo);
-		await fs.mkdir(baseDir);
+		const { repo, baseDir } = await fixture(scratch);
 		// A file where the artifacts dir should be: the patch cannot be written, so the run retains its workspace.
 		const artifactsDir = scratch.join("artifacts");
 		await (retains ? Bun.write(artifactsDir, "") : fs.mkdir(artifactsDir));
-		let duringRun: BaselineDir[] = [];
+		let duringRun: BaselinesOf | undefined;
 		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
-			duringRun = await baselinesIn(baseDir);
+			duringRun = await baselinesOf(baseDir);
 			return result(options.id);
 		});
-		const retained: { atRetain?: BaselineDir[] } = {};
+		const retained: Retained = {};
 		const previousUmask = process.umask(0);
 		let settled: SingleResult;
 		try {
@@ -283,17 +374,18 @@ describe.skipIf(CHILD_ROOT !== undefined)("an isolated run's baseline at its end
 			process.umask(previousUmask);
 		}
 		// The row: with no umask to narrow it, the baseline is one file only this account can read, in a dir only it can
-		// list; a retained workspace's goes before the workspace moves; none is left once the run ends.
+		// list, beside the task-isolation dir; a retained workspace's move carries none of it; none is left once the run
+		// ends.
 		expect({
 			retainedError: settled.error?.includes("artifacts") ?? false,
 			duringRun,
-			atRetain: retained.atRetain,
-			afterRun: await baselinesIn(baseDir),
+			carried: retained.carried,
+			afterRun: await baselinesOf(baseDir),
 		}).toEqual({
 			retainedError: retains,
-			duringRun: ONE_PRIVATE_BASELINE,
-			atRetain: retains ? [] : undefined,
-			afterRun: [],
+			duringRun: { beside: ONE_PRIVATE_BASELINE, inSlot: [] },
+			carried: retains ? [] : undefined,
+			afterRun: { beside: [], inSlot: [] },
 		});
 	});
 
@@ -301,10 +393,7 @@ describe.skipIf(CHILD_ROOT !== undefined)("an isolated run's baseline at its end
 	it("keeps a parked agent's baseline until its release, and removes it then", async () => {
 		const id = "BaselineParked";
 		using scratch = TempDir.createSync("@omp-isolation-baseline-parked-");
-		const repo = scratch.join("repo");
-		const baseDir = scratch.join("slot");
-		await dirtyCheckout(repo);
-		await fs.mkdir(baseDir);
+		const { repo, baseDir } = await fixture(scratch);
 		vi.spyOn(executorModule, "runSubprocess").mockImplementation(finishKeptAlive);
 		const settled = await runIsolatedSubprocess({
 			baseOptions: baseOptions(id, true),
@@ -319,13 +408,13 @@ describe.skipIf(CHILD_ROOT !== undefined)("an isolated run's baseline at its end
 		const whileParked = {
 			status: AgentRegistry.global().get(id)?.status,
 			adopted: AgentLifecycleManager.global().has(id),
-			baselines: await baselinesIn(baseDir),
+			baselines: await baselinesOf(baseDir),
 		};
 		await AgentLifecycleManager.global().release(id);
-		expect({ error: settled.error, whileParked, afterRelease: await baselinesIn(baseDir) }).toEqual({
+		expect({ error: settled.error, whileParked, afterRelease: await baselinesOf(baseDir) }).toEqual({
 			error: undefined,
-			whileParked: { status: "parked", adopted: true, baselines: ONE_PRIVATE_BASELINE },
-			afterRelease: [],
+			whileParked: { status: "parked", adopted: true, baselines: { beside: ONE_PRIVATE_BASELINE, inSlot: [] } },
+			afterRelease: { beside: [], inSlot: [] },
 		});
 	});
 
@@ -335,18 +424,15 @@ describe.skipIf(CHILD_ROOT !== undefined)("an isolated run's baseline at its end
 		{ name: "a parked agent", id: "BaselineRefusedParked", keepAlive: true },
 	])("removes the baseline of $name whose caller's release hook rejects", async ({ id, keepAlive }) => {
 		using scratch = TempDir.createSync("@omp-isolation-baseline-refused-");
-		const repo = scratch.join("repo");
-		const baseDir = scratch.join("slot");
-		await dirtyCheckout(repo);
-		await fs.mkdir(baseDir);
+		const { repo, baseDir } = await fixture(scratch);
 		let hookCalls = 0;
 		const onRelease = async () => {
 			hookCalls++;
 			throw new Error("the caller's release hook failed");
 		};
-		let duringRun: BaselineDir[] = [];
+		let duringRun: BaselinesOf | undefined;
 		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
-			duringRun = await baselinesIn(baseDir);
+			duringRun = await baselinesOf(baseDir);
 			return keepAlive ? finishKeptAlive(options) : result(options.id);
 		});
 		// The run's end may throw with the hook's failure; the row reads the disk either way.
@@ -366,10 +452,115 @@ describe.skipIf(CHILD_ROOT !== undefined)("an isolated run's baseline at its end
 				.catch(() => undefined);
 		}
 		// The row: the hook ran and failed, and the baseline went all the same.
-		expect({ duringRun, hookCalls, afterRelease: await baselinesIn(baseDir) }).toEqual({
-			duringRun: ONE_PRIVATE_BASELINE,
+		expect({ duringRun, hookCalls, afterRelease: await baselinesOf(baseDir) }).toEqual({
+			duringRun: { beside: ONE_PRIVATE_BASELINE, inSlot: [] },
 			hookCalls: 1,
-			afterRelease: [],
+			afterRelease: { beside: [], inSlot: [] },
+		});
+	});
+});
+
+describe.skipIf(CHILD_ROOT !== undefined)("an isolated run's baseline whose removal fails", () => {
+	// If this regresses, one removal that fails for a moment (a file another process holds open) leaves the parent
+	// checkout's uncommitted change on disk after the run.
+	it("removes the baseline on a retry when its first removal fails", async () => {
+		const id = "BaselineBusyOnce";
+		using scratch = TempDir.createSync("@omp-isolation-baseline-busy-once-");
+		const { repo, baseDir } = await fixture(scratch);
+		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => result(options.id));
+		const removals = failBaselineRemovals(1);
+		const warned = baselineWarnings();
+		const settled = await runIsolatedSubprocess({
+			baseOptions: baseOptions(id, false),
+			context: { repoRoot: repo },
+			openWorkspace: checkoutWorkspace(repo, baseDir, {}),
+			agentId: id,
+			mergeMode: "patch",
+			artifactsDir: scratch.path(),
+			buildFailureResult: error => ({ ...result(id), exitCode: 1, error: String(error) }),
+		});
+		// The row: the one injected failure happened, the retry removed the baseline, and nothing was left to warn of.
+		expect({
+			error: settled.error,
+			injected: removals.injected,
+			afterRun: await baselinesOf(baseDir),
+			warned: warned(),
+		}).toEqual({ error: undefined, injected: 1, afterRun: { beside: [], inSlot: [] }, warned: [] });
+	});
+
+	// If this regresses, a retained workspace whose run cannot remove its baseline carries the parent checkout's
+	// uncommitted change into the retained dir, or is not retained at all, or the baseline stays on disk for good.
+	it.each([
+		{ name: "a one-shot run", id: "BaselineBusyOneShot", keepAlive: false },
+		{ name: "a parked agent", id: "BaselineBusyParked", keepAlive: true },
+	])("retains the workspace of $name without its baseline when every removal fails", async ({ id, keepAlive }) => {
+		using scratch = TempDir.createSync("@omp-isolation-baseline-busy-");
+		const { repo, worktrees, baseDir } = await fixture(scratch);
+		// A file where the artifacts dir should be: the patch cannot be written, so the run retains its workspace.
+		const artifactsDir = scratch.join("artifacts");
+		await Bun.write(artifactsDir, "");
+		let baselineDir: string | undefined;
+		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+			const [name] = (await fs.readdir(worktrees)).filter(entry => entry.startsWith("tslot.baseline-"));
+			baselineDir = name === undefined ? undefined : path.join(worktrees, name);
+			return keepAlive ? finishKeptAlive(options) : result(options.id);
+		});
+		const removals = failBaselineRemovals(3);
+		const warned = baselineWarnings();
+		const retained: Retained = {};
+		const settled = await runIsolatedSubprocess({
+			baseOptions: baseOptions(id, keepAlive),
+			context: { repoRoot: repo },
+			openWorkspace: checkoutWorkspace(repo, baseDir, retained),
+			agentId: id,
+			mergeMode: "patch",
+			artifactsDir,
+			buildFailureResult: error => ({ ...result(id), exitCode: 1, error: String(error) }),
+		});
+		const afterRun = {
+			retainedError: settled.error?.includes("artifacts") ?? false,
+			carried: retained.carried,
+			inRetainedSlot: retained.slot === undefined ? undefined : await filesHoldingMarker(retained.slot),
+			injected: removals.injected,
+			warned: warned(),
+			baselines: await baselinesBeside(baseDir),
+		};
+		if (keepAlive) {
+			await AgentLifecycleManager.global().park(id);
+			await AgentLifecycleManager.global().release(id);
+		}
+		const afterRelease = await baselinesBeside(baseDir);
+		const cleared = await withWorktreesDir(worktrees, () =>
+			clearWorktrees({ all: false, dryRun: false, json: true }),
+		);
+		// The row: the workspace is retained all the same, and its move carries no baseline; the run's end tried three
+		// times, warned with the baseline's path and left it beside the moved dir; a parked agent's release removes it,
+		// and otherwise `omp worktree clear` does, since no live run owns its task-isolation dir any more.
+		expect({
+			afterRun,
+			afterRelease,
+			cleared,
+			afterClear: await baselinesBeside(baseDir),
+			retainedSlotKept:
+				retained.slot === undefined
+					? undefined
+					: await fs.stat(retained.slot).then(
+							() => true,
+							() => false,
+						),
+		}).toEqual({
+			afterRun: {
+				retainedError: true,
+				carried: [],
+				inRetainedSlot: [],
+				injected: 3,
+				warned: [baselineDir],
+				baselines: ONE_PRIVATE_BASELINE,
+			},
+			afterRelease: keepAlive ? [] : ONE_PRIVATE_BASELINE,
+			cleared: { removed: keepAlive ? 0 : 1, failed: 0 },
+			afterClear: [],
+			retainedSlotKept: true,
 		});
 	});
 });
