@@ -150,7 +150,8 @@ class OvnfsWorkspace implements IsolationWorkspace {
 
 	constructor(
 		readonly dir: string,
-		private baseDir: string,
+		/** The task-isolation dir recording the checkout; {@link retain} moves it. */
+		public baseDir: string,
 		private readonly command: string,
 		private readonly checkout: string,
 		/** The checkout's capture when it is the run's starting state; then no baseline is taken at start. */
