@@ -40,7 +40,7 @@
 
 ### Fixed
 
-- Every local compaction writes a fresh summary with `compaction-summary.md`, given the previous summary as the head of the conversation, and may write up to the model's own output limit (16,384 tokens or less when the catalog has none, and never more than the summarizer's context window has left). A custom `remoteEndpoint`, and a retry after a context-overflow rejection, keep the old cap of `min(0.8 × reserveTokens, 16,384)`. `compaction-update-summary.md`, whose first rule kept all of the previous summary, is gone: under it the summary grew every compaction until it passed the 16,384-token cap and ended in `stopReason: "length"`. A conversation folded over several windows carries each window's summary into the next the same way, and packs each window against that summary's real size, leaving each window at least the minimum input budget.
+- Every local compaction writes a fresh summary with `compaction-summary.md`, given the previous summary as the head of the conversation, and may write up to the model's own output limit (16,384 tokens or less when the catalog has none). The prompt and all the output, with any thinking the provider adds, stay inside the summarizer's context window: a window that leaves too little room is cut smaller before it is sent. A custom `remoteEndpoint` keeps the old cap of `min(0.8 × reserveTokens, 16,384)` and is not held to the session model's window. After a context-overflow rejection the rest of the fold keeps that cap too; a retry asks for no more output than the request it replaces and is smaller than it, or it is not sent. `compaction-update-summary.md`, whose first rule kept all of the previous summary, is gone: under it the summary grew every compaction until it passed the 16,384-token cap and ended in `stopReason: "length"`. A conversation folded over several windows carries each window's summary into the next the same way, and packs each window against that summary's real size, leaving each window at least the minimum input budget unless the output room or a rejection makes it drop whole messages, down to one.
 - OpenAI's `cyber_policy` refusal of a native compaction request ends `compact()` with a `NativeCompactionError` carrying the refusal: the same history is no longer sent again over the other protocol (V1 after V2), before the kept tail, to a configured `remoteEndpoint` or to a local summary. The caller's own walk decides where the compaction goes next. A refusal that arrives inside the V2 stream after its HTTP 200 (a `response.failed` event, or an `error` event, at a retryable status too) counts as well: the V2 failure carries the event's code, read through pi-ai's shared body reader, so it is neither retried nor sent over V1. A call a model-call guard held sent nothing, so it is no refusal whatever its reason names, and `compact()` goes on as for any other native failure
 - The reply of a model call a guard held stays a held call's reply in every copy the agent loop publishes or returns (`message_end`, a streaming update, the run's result and its context): pi-ai's held mark is a field of the reply (`heldByModelCallGuard`), which the loop's snapshot copies with the other fields, so a guard's reason that names a refusal code (`code=cyber_policy`) is never read as OpenAI's refusal
 - Input a continuation adopted from a stopped run, and has not taken into a turn while its route is chosen, is treated like parked input by queue edits: a snapshot replace keeps it, and clearing its queue removes it and releases the queue gate's claim once, where both used to delete it without a release. A run with nothing to answer at its first request sends no request: a run whose opening input was all taken back, and also `Agent.prompt([])` or `agentLoop([], …)` on a history that is empty or ends on an assistant reply with no unanswered tool call, with no steering queued. Such a run goes to its stop poll and ends there unless input arrived meanwhile, where it used to send one request with no new input.
@@ -1342,7 +1342,7 @@
 
 ### Added
 
-- Added a non-interrupting "aside" message channel to the agent loop (`AgentLoopConfig.getAsideMessages` / `Agent.setAsideMessageProvider`). Asides are drained at each step boundary (after a tool batch, before the next model call) and at the yield check, so passive notifications (e.g. background-job completions, late LSP diagnostics) reach the model *between requests* without waiting for the agent to stop and without aborting in-flight tools the way steering does.
+- Added a non-interrupting "aside" message channel to the agent loop (`AgentLoopConfig.getAsideMessages` / `Agent.setAsideMessageProvider`). Asides are drained at each step boundary (after a tool batch, before the next model call) and at the yield check, so passive notifications (e.g. background-job completions, late LSP diagnostics) reach the model _between requests_ without waiting for the agent to stop and without aborting in-flight tools the way steering does.
 
 ### Changed
 
@@ -1938,14 +1938,14 @@ Initial release under @oh-my-pi scope. See previous releases at [badlogic/pi-mon
 ### Breaking Changes
 
 - **Queue API replaced with steer/followUp**: The `queueMessage()` method has been split into two methods with different delivery semantics ([#403](https://github.com/badlogic/pi-mono/issues/403)):
-  - `steer(msg)`: Interrupts the agent mid-run. Delivered after current tool execution, skips remaining tools.
-  - `followUp(msg)`: Waits until the agent finishes. Delivered only when there are no more tool calls or steering messages.
+   - `steer(msg)`: Interrupts the agent mid-run. Delivered after current tool execution, skips remaining tools.
+   - `followUp(msg)`: Waits until the agent finishes. Delivered only when there are no more tool calls or steering messages.
 - **Queue mode renamed**: `queueMode` option renamed to `steeringMode`. Added new `followUpMode` option. Both control whether messages are delivered one-at-a-time or all at once.
 - **AgentLoopConfig callbacks renamed**: `getQueuedMessages` split into `getSteeringMessages` and `getFollowUpMessages`.
 - **Agent methods renamed**:
-  - `queueMessage()` → `steer()` and `followUp()`
-  - `clearMessageQueue()` → `clearSteeringQueue()`, `clearFollowUpQueue()`, `clearAllQueues()`
-  - `setQueueMode()`/`getQueueMode()` → `setSteeringMode()`/`getSteeringMode()` and `setFollowUpMode()`/`getFollowUpMode()`
+   - `queueMessage()` → `steer()` and `followUp()`
+   - `clearMessageQueue()` → `clearSteeringQueue()`, `clearFollowUpQueue()`, `clearAllQueues()`
+   - `setQueueMode()`/`getQueueMode()` → `setSteeringMode()`/`getSteeringMode()` and `setFollowUpMode()`/`getFollowUpMode()`
 
 ### Fixed
 
@@ -1957,9 +1957,9 @@ Initial release under @oh-my-pi scope. See previous releases at [badlogic/pi-mon
 
 - **Transport abstraction removed**: `ProviderTransport`, `AppTransport`, and `AgentTransport` interface have been removed. Use the `streamFn` option directly for custom streaming implementations.
 - **Agent options renamed**:
-  - `transport` → removed (use `streamFn` instead)
-  - `messageTransformer` → `convertToLlm`
-  - `preprocessor` → `transformContext`
+   - `transport` → removed (use `streamFn` instead)
+   - `messageTransformer` → `convertToLlm`
+   - `preprocessor` → `transformContext`
 - **`AppMessage` renamed to `AgentMessage`**: All references to `AppMessage` have been renamed to `AgentMessage` for consistency.
 - **`CustomMessages` renamed to `CustomAgentMessages`**: The declaration merging interface has been renamed.
 - **`UserMessageWithAttachments` and `Attachment` types removed**: Attachment handling is now the responsibility of the `convertToLlm` function.
