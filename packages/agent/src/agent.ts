@@ -63,6 +63,7 @@ import {
 	toolKeyForPrefix,
 	toolSpecsFingerprint,
 } from "./append-only-context";
+import { holdModelCall } from "./model-call-hold";
 import { agentPauseGate } from "./pause";
 import { RepeatedPerCallMessages } from "./repeated-per-call-messages";
 import { isProviderRefusalMessage } from "./replay-policy";
@@ -3782,10 +3783,18 @@ export class Agent {
 			beforeModelCall:
 				this.#beforeModelCall || this.#additionalBeforeModelCalls.size > 0
 					? async (context, signal, call) => {
-							const result = (await this.#beforeModelCall?.(context, signal, call)) || undefined;
+							// Each gate holds its answers on a call of its own for the same request, taken until that gate
+							// returns and settled before the next gate runs: a stop it held is its answer, and the first stop
+							// wins ({@link AgentModelCall.hold}). The host gate is called as the agent's member, as before;
+							// each added gate bare.
+							const result = this.#beforeModelCall
+								? await holdModelCall(call).ask(gateCall => this.#beforeModelCall?.(context, signal, gateCall))
+								: undefined;
 							if (result?.stop) return result;
 							for (const callback of this.#additionalBeforeModelCalls) {
-								const callbackResult = (await callback(context, signal, call)) || undefined;
+								const callbackResult = await holdModelCall(call).ask(gateCall =>
+									callback(context, signal, gateCall),
+								);
 								if (callbackResult?.stop) return callbackResult;
 							}
 							return undefined;

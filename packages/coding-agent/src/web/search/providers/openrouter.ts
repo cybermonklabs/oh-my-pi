@@ -1,5 +1,5 @@
 import { type Api, type AuthStorage, type Model, withAuth } from "@oh-my-pi/pi-ai";
-import { guardModelRequest } from "@oh-my-pi/pi-ai/model-call-guard";
+import { guardedFetch, guardModelRequest } from "@oh-my-pi/pi-ai/model-call-guard";
 import type { SearchCitation, SearchResponse, SearchSource, SearchUsage } from "../types";
 import { asRecord } from "@oh-my-pi/pi-utils";
 import { SearchProviderError } from "../../../web/search/types";
@@ -182,7 +182,8 @@ export async function searchOpenRouterGrounded(params: SearchParams): Promise<Se
 		apiKey =>
 			guardModelRequest(params.model, async () => {
 				const configuredHeaders = await params.modelRegistry.resolveModelHeaders(params.model, params.signal);
-				const httpResponse = await (params.fetch ?? fetch)(
+				// The send reads the model-call guards in its own step, after the headers it waits for.
+				const httpResponse = await guardedFetch(params.model, params.fetch ?? fetch)(
 					`${params.model.baseUrl.replace(/\/+$/, "")}/chat/completions`,
 					{
 						method: "POST",

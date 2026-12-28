@@ -6,7 +6,7 @@
  */
 import { type Api, type AuthStorage, type FetchImpl, type Model, withAuth, withOAuthAccess } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
-import { guardModelRequest } from "@oh-my-pi/pi-ai/model-call-guard";
+import { guardedFetch, guardModelRequest } from "@oh-my-pi/pi-ai/model-call-guard";
 import { resolveCodexResponsesUrl } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import {
 	applyCodexResidencyHeader,
@@ -580,7 +580,8 @@ export async function searchCodex(params: SearchParams): Promise<SearchResponse>
 				systemPrompt: params.systemPrompt,
 				searchContextSize: "high",
 				modelId: params.model.id,
-				fetch: params.fetch,
+				// The send reads the model-call guards in its own step, after the transport it waits for.
+				fetch: guardedFetch(params.model, params.fetch ?? fetch),
 				transport: requestTransport,
 			}),
 		);

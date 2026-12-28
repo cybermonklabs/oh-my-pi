@@ -100,7 +100,7 @@ import type {
 	UsageReport,
 	UserMessage,
 } from "@oh-my-pi/pi-ai";
-import { type Effort, runInModelCallScope, serviceTierFamily, streamSimple } from "@oh-my-pi/pi-ai";
+import { addModelCallGuard, type Effort, runInModelCallScope, serviceTierFamily, streamSimple } from "@oh-my-pi/pi-ai";
 import { AuthBrokerRemovalNotRecordedError } from "@oh-my-pi/pi-ai/auth-broker/remote-store";
 import { pendingRequestCaptures, settleRequestCapture } from "./provider-request-capture";
 import * as AIError from "@oh-my-pi/pi-ai/error";
@@ -1832,6 +1832,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** False for a subagent, whose gate belongs to its session tree's root. */
 	readonly #ownsCostGate: boolean;
 	#costCapRefusal: CostCapRefusal | undefined;
+	/**
+	 * The message of every refusal {@link reportCostCapRefusal} recorded: turn recovery knows a held reply as the cap's
+	 * by any of them, since a later refusal names another spend.
+	 */
+	readonly #costCapRefusalMessages = new Set<string>();
 	/**
 	 * This session's model-call scope token: the agent's runs, its advisors' runs and the session's own work enter
 	 * it, so the process's model-cooldown guard keys their calls on this session (`model-cooldown-guard.ts`).
@@ -4466,6 +4471,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			thinkingLevelCeiling: () => this.#models.thinkingLevelCeiling,
 			modelFallbackDisabled: () => this.#disableModelFallback,
 			hasUsageFallbackConfirmer: () => this.#usageFallbackConfirmer !== undefined,
+			isCostCapRefusal: reason => this.#costCapRefusalMessages.has(reason),
 			requestedModel: () => this.#requestedModel,
 			modelRouter: () => this.#router,
 			isDisposed: () => this.#isDisposed,
@@ -5499,12 +5505,29 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.addDisposer(() => removeCostCapGate?.());
 		// A run that serves a route other than the requested model ends before the request that opens its next turn once
 		// the router would choose the requested model again, and the task goes on on it in a new run
-		// ({@link #returnToRequestedModel}). Added after the cost cap's gate, so a session capped from its start stops there.
+		// ({@link #returnToRequestedModel}). Added after the cost cap's gate when the session is capped from its start, so
+		// it stops there; a cap set later adds its gate after this one, which a stop held here skips, so the return reads
+		// the cap itself, once its router has answered and again in `accept`, and answers the cap's stop.
 		this.addDisposer(
 			this.agent.addBeforeModelCall((_context, signal, call) => this.#returnToRequestedModel(call, signal)),
 		);
 		// Refuse requests to routes cooling in the shared registry within this session's scope.
 		this.addDisposer(installModelCooldownGuard(this.#modelRegistry, this.#modelCallScope));
+		// The cost cap's last read, at pi-ai's model-call checkpoint (`addModelCallGuard`, as the cooldown guard above):
+		// every model call made in this session's scope reads the cap where pi-ai reads its guards: when the call starts,
+		// after every gate, and in the synchronous step that sends each request (the transport fetch's, and each
+		// request-style call's), after the extensions' payload hook, every dispatch hold (`/pause`) and a key
+		// resolution. So spend that crosses the cap while those run sends nothing, whatever stream function the agent was
+		// given. The refusal is reported as the cap's gate reports it, and it is final: the held call is not sent again
+		// (`fetchWithRetry` and the providers' own retries do not retry a held send), and turn recovery neither retries
+		// it nor falls back. Only this session's scope (`ownScopeOnly`): a call made outside every scope (a standalone
+		// `completeSimple` of the process) is no call of this session, so its cap neither holds nor reports it. The
+		// cooldown guard above still holds such calls: a cooling route is the process's, not one session's.
+		this.addDisposer(
+			addModelCallGuard({ refuse: () => this.#refuseOverCostCap()?.message }, this.#modelCallScope, {
+				ownScopeOnly: true,
+			}),
+		);
 		// Restore provider fallback state before conversion, independently of input preparation and recording.
 		this.addDisposer(this.agent.addBeforeModelCallHook(() => this.#providerFallbacks.sync()));
 		this.agent.setRouteHook(
@@ -6281,6 +6304,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Records and announces a refused request of this session's own agent loop. */
 	reportCostCapRefusal(refusal: CostCapRefusal): void {
 		this.#costCapRefusal = refusal;
+		this.#costCapRefusalMessages.add(refusal.message);
 		this.emitNotice("error", refusal.message, COST_GATE_NOTICE_SOURCE);
 	}
 
@@ -9889,12 +9913,27 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * whose hook installs the requested model with its own provider state, prompt, tools and fitted history
 	 * ({@link #installRoute}). The check sends no request, installs nothing and records nothing: no failure, cooldown,
 	 * retry or `model_change`. An aborted, disposed or capped session, a superseded prompt, or a requested model changed
-	 * while the router answered starts nothing, and the run goes on where it is.
+	 * while the router answered starts nothing, and the run goes on where it is; but a session that may no longer start
+	 * a run once the router has answered (an abort, a disposal, a stop, or the cost cap reached by other spend meanwhile)
+	 * sends this request nothing either: the return answers a stop, as `accept` does below.
+	 *
+	 * The answer is held on the call at once, before the first `await` ({@link AgentModelCall.hold}), so the loop takes
+	 * the stop whatever the gate's callback returns or throws after it; a hold is taken only until the callback
+	 * returns, so the callback asks the return before it awaits anything. Nothing is committed until the loop takes
+	 * the stop for the request it was made for ({@link AgentPreModelCallStop.accept}): read again then, the return ends
+	 * the run at this turn ({@link #continueInNewRun}) and marks itself pending, once; a stop the loop does not take
+	 * (an aborted or retired run), or takes for another request, commits nothing. A session that may not start a run
+	 * by then (the cost cap reached by other spend, a disposal, a stop) sends no request either: the cap's refusal is
+	 * reported as the cap's gate reports it, which a gate composed after this one does not get to do.
 	 */
-	async #returnToRequestedModel(
-		call: AgentModelCall,
-		signal: AbortSignal | undefined,
-	): Promise<AgentPreModelCallResult> {
+	#returnToRequestedModel(call: AgentModelCall, signal: AbortSignal | undefined): Promise<AgentPreModelCallResult> {
+		const answer = this.#modelReturnStop(call, signal);
+		call.hold(answer);
+		return answer;
+	}
+
+	/** The stop {@link #returnToRequestedModel} holds, decided with no state changed; its `accept` commits it. */
+	async #modelReturnStop(call: AgentModelCall, signal: AbortSignal | undefined): Promise<AgentPreModelCallResult> {
 		const requested = this.#requestedModel;
 		if (!call.turnBoundary || !requested) return undefined;
 		const requestedRoute = formatModelStringWithRouting(requested);
@@ -9914,37 +9953,66 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			!this.#stopEnded(this.#activeAgentPromptGeneration) &&
 			this.#costGate.check() === undefined;
 		if (!mayStart()) return undefined;
+		// The answer once the session may no longer start a run: the request may not go out either, so this is a stop,
+		// the cap's refusal reported as the cap's gate reports it when the cap is why, else a bare stop.
+		const refused = (): { stop: true; reason?: string } => {
+			const refusal = this.#refuseOverCostCap();
+			return refusal ? { stop: true, reason: refusal.message } : { stop: true };
+		};
 		const request = this.#recovery.routeRequest(requested);
 		const candidates = [...request.candidates];
 		// The cheap test first: a requested model that still cools is read no further (no key, no usage).
 		if (candidates[0] && this.#router.cooldownOf(candidates[0])) return undefined;
 		const generation = this.#promptGeneration;
 		const revision = this.#modelSelectionRevision;
+		// Read after the router's key read and again when the loop takes the stop: a resolver the host set meanwhile can
+		// put the requested model on this run's route, which the next run's hook would install again.
+		const current = () =>
+			!isSameServingRoute(call.model, this.agent.resolveModel(requested)) &&
+			this.#requestedModel === requested &&
+			this.#modelSelectionRevision === revision &&
+			this.#promptGeneration === generation &&
+			mayStart();
 		const answer = await this.#router.choose({ ...request, candidates, signal });
-		if (
-			answer.kind !== "model" ||
-			// The router's key read awaited: a resolver the host set meanwhile can put the requested model on this run's
-			// route, which the next run's hook would install again.
-			isSameServingRoute(call.model, this.agent.resolveModel(requested)) ||
-			!isSameServingRoute(answer.candidate.model, requested) ||
-			this.#requestedModel !== requested ||
-			this.#modelSelectionRevision !== revision ||
-			this.#promptGeneration !== generation ||
-			!mayStart() ||
-			!this.#continueInNewRun("model-return")
-		) {
+		// Read again once the router has answered: spend that reached the cap meanwhile stops this request here, as
+		// `accept` stops it, whatever the router answered; the cap's gate may have run, and passed, before this one.
+		if (!mayStart()) return refused();
+		if (answer.kind !== "model" || !isSameServingRoute(answer.candidate.model, requested) || !current()) {
 			return undefined;
 		}
-		// Do not pre-install the between-run view: the next run's route hook must fit the chosen route.
-		this.#modelReturnPending = { session: this.#sessionGeneration, prompt: this.#promptGeneration };
-		logger.debug("The run hands the task to the requested model at a turn boundary", {
-			from: formatModelStringWithRouting(call.model),
-			to: requestedRoute,
-		});
+		let committed = false;
 		return {
 			stop: true,
 			requeueUndelivered: true,
 			reason: `${requestedRoute} can serve: the task goes on on it in a new run.`,
+			// Commits once, for the request this stop was made for: a turn-boundary request on the route it was decided
+			// for (`call.request`, which a stop kept and returned for a later request on the same route does not
+			// carry), while the requested model is still not cooling (another request can have cooled it meanwhile)
+			// and the rest still holds. Committed, it answers that request again with true and commits nothing more.
+			accept: taken => {
+				const made =
+					taken.request === call.request && taken.turnBoundary && isSameServingRoute(taken.model, call.model);
+				if (committed && made) return true;
+				// The request may not go out either, whichever request this stop was made for.
+				if (!mayStart()) return refused();
+				if (
+					committed ||
+					!made ||
+					(candidates[0] && this.#router.cooldownOf(candidates[0])) ||
+					!current() ||
+					!this.#continueInNewRun("model-return")
+				) {
+					return false;
+				}
+				committed = true;
+				// Do not pre-install the between-run view: the next run's route hook must fit the chosen route.
+				this.#modelReturnPending = { session: this.#sessionGeneration, prompt: this.#promptGeneration };
+				logger.debug("The run hands the task to the requested model at a turn boundary", {
+					from: formatModelStringWithRouting(call.model),
+					to: requestedRoute,
+				});
+				return true;
+			},
 		};
 	}
 

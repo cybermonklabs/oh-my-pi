@@ -8,6 +8,7 @@ import { getAntigravityHeaders } from "@oh-my-pi/pi-catalog/wire/gemini-headers"
 import { readSseJson } from "@oh-my-pi/pi-utils";
 import { withAuth } from "../auth-retry";
 import * as AIError from "../error";
+import { guardedFetch } from "../model-call-guard";
 import { imageResponseError, type ImageApiError, usageFromWire, validateImageInput } from "./shared";
 import type { GeneratedImage, ImageGenerationOptions, ImageGenerationRequest, ImageGenerationResult } from "./types";
 
@@ -141,7 +142,8 @@ export async function generateAntigravityImage(
 	options: ImageGenerationOptions,
 ): Promise<ImageGenerationResult> {
 	for (const image of request.inputImages ?? []) validateImageInput(image);
-	const fetchImpl = options.fetch ?? fetch;
+	// Each POST reads the model-call guards in its own step, after the key and the target lookup it waits for.
+	const fetchImpl = guardedFetch(model, options.fetch ?? fetch);
 	const response = await withAuth(
 		options.apiKey,
 		async rawKey => {

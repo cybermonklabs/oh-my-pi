@@ -1,4 +1,5 @@
-// Planted: the session keeps its census counts, but neither added gate returns to the requested model.
+// Planted: the session keeps its census counts, but neither added gate calls the return to the requested model; the
+// route hook does, which is no gate.
 interface Agent {
 	setRouteHook(hook: (() => void) | undefined): void;
 	addBeforeModelCall(gate: () => unknown): () => void;

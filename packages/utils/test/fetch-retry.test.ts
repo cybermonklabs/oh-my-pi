@@ -163,6 +163,28 @@ describe("fetchWithRetry", () => {
 
 		expect(error.message).toBe("Network error: getaddrinfo ENOTFOUND api.openai.com");
 	});
+
+	it.each([
+		{ label: "a model-call guard held it (its mark on the error)", held: true, wrapped: false, attempts: 1 },
+		{ label: "a held error wrapped as another's cause", held: true, wrapped: true, attempts: 1 },
+		{ label: "control: the same failure with no hold mark is retried", held: false, wrapped: false, attempts: 3 },
+	])("a request that throws as it is sent: $label", async ({ held, wrapped, attempts }) => {
+		let sent = 0;
+		const failure = Object.assign(new Error("Cost cap reached (test)."), held ? { heldByModelCallGuard: true } : {});
+		const error = await rejectionOf(
+			fetchWithRetry("https://example.invalid/held", {
+				fetch: async () => {
+					sent += 1;
+					throw wrapped ? new Error("send failed", { cause: failure }) : failure;
+				},
+				defaultDelayMs: 1,
+				maxAttempts: 3,
+			}),
+		);
+
+		expect(sent).toBe(attempts);
+		expect(wrapped ? error.cause : error).toBe(failure);
+	});
 });
 
 describe("extractRetryHint", () => {

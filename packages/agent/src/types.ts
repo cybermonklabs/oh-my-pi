@@ -205,9 +205,29 @@ export interface AgentPreModelCallStop {
 	reason?: string;
 	/** Preserve unaccepted queued inputs for the continuation committed by this stop. */
 	requeueUndelivered?: boolean;
+	/**
+	 * Commits what the stop starts (a continuation in a new run). The loop calls it with the call it takes the stop
+	 * for, once the gate has answered, and not when the run was aborted or `Agent.reset` retired it. It answers
+	 * {@link AgentPreModelCallTake}: true when it committed (the loop takes the stop), false when it refuses the stop
+	 * and the request goes out (a stop made for another request, or state that changed since), or a bare stop when
+	 * it refuses the stop and the request may not go out either (a cost cap reached since): the loop takes that stop,
+	 * which commits nothing. A stop the loop does not take commits nothing. The stop's own maker binds it to the
+	 * request it was made for ({@link AgentModelCall.request}) and commits it once.
+	 */
+	accept?: (call: AgentModelCallRequest) => AgentPreModelCallTake;
 }
 
 export type AgentPreModelCallResult = AgentPreModelCallStop | undefined;
+
+/**
+ * What {@link AgentPreModelCallStop.accept} answers: `true`, it committed and the loop takes the stop; `false`, it
+ * refuses the stop and the request goes out; a bare stop, it refuses the stop and the loop stops with this one,
+ * which commits nothing (its `reason` is logged as a gate's is).
+ */
+export type AgentPreModelCallTake = boolean | { stop: true; reason?: string };
+
+/** The request a stop's `accept` is asked for: its route, its turn-boundary flag and its identity. */
+export type AgentModelCallRequest = Pick<AgentModelCall, "model" | "turnBoundary" | "request">;
 
 /**
  * What a pre-model-call gate is told about the request it gates ({@link AgentBeforeModelCall}).
@@ -226,6 +246,22 @@ export interface AgentModelCall {
 	 * continuation. A host can go on in a new run, whose route hook chooses again.
 	 */
 	turnBoundary: boolean;
+	/**
+	 * The request this call gates: one value per pre-model call, the same for every gate composed on it. A stop that
+	 * commits for one request compares it in its `accept`, so a stop kept and returned for a later request is refused
+	 * there. `{ ...call }` keeps it.
+	 */
+	request: symbol;
+	/**
+	 * Holds an answer for this call: the loop waits for it once the gate has answered, and the first held stop is the
+	 * gate's answer, whatever the gate returned or threw after it (the throw is logged, and thrown again if the stop's
+	 * `accept` refuses it and the request goes out). A held answer that rejects, with no held stop, fails the call as
+	 * a throw of the gate would. Holds are taken until the gate returns, before anything is awaited: a hold made later
+	 * (by an async gate after its first `await`, or by a task the gate queued) is ignored, and logged. Hold the answer
+	 * as soon as it exists, so a caller that drops or replaces it cannot lose it; the answer is copied when it
+	 * settles. `{ ...call }` keeps the hold.
+	 */
+	hold(answer: AgentPreModelCallResult | Promise<AgentPreModelCallResult>): void;
 }
 
 /**

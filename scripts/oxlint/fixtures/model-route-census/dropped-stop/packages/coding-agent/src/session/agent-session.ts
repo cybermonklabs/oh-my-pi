@@ -1,5 +1,5 @@
-// Planted: the session keeps its census counts, and its gate calls the return to the requested model, but drops the
-// stop it gives: the gate's callback returns nothing, so the run goes on on the route it was asked to leave.
+// The census's session, its return gate a callback that calls the return to the requested model and drops what it
+// answers: the return holds its stop on the call, which the agent loop takes whatever the callback returns.
 interface Agent {
 	setRouteHook(hook: (() => void) | undefined, onRouteChange?: () => void): void;
 	addBeforeModelCall(gate: (context: unknown, signal: unknown, call: unknown) => unknown): () => void;

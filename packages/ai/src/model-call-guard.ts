@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { markHeldModelCall, runModelCall } from "./error/flags";
-import type { Api, AssistantMessage, Model, Usage } from "./types";
+import type { Api, AssistantMessage, FetchImpl, Model, Usage } from "./types";
 import { AssistantMessageEventStream } from "./utils/event-stream";
 
 /**
@@ -13,6 +13,8 @@ import { AssistantMessageEventStream } from "./utils/event-stream";
  * A guard registered with a scope sees only the calls made inside {@link runInModelCallScope} with
  * that scope, and the calls made outside every scope; a guard without one sees every call. So one
  * host's guard does not hold another host's calls in the same process when both enter their scopes.
+ * A guard registered with `ownScopeOnly` sees its scope's calls alone, not the calls made outside every
+ * scope either: a session's cost cap holds that session's calls, never a standalone call of the process.
  */
 export interface ModelCallGuard {
 	/** A reason when no request may go to `model` now; `undefined` lets the call through. */
@@ -46,6 +48,8 @@ export class ModelCallRefusedError extends Error {
 interface GuardEntry {
 	readonly guard: ModelCallGuard;
 	readonly scope: object | undefined;
+	/** With a scope: sees that scope's calls alone, not the calls made outside every scope. */
+	readonly ownScopeOnly: boolean;
 }
 
 const guards = new Set<GuardEntry>();
@@ -53,10 +57,15 @@ const scopeStorage = new AsyncLocalStorage<object>();
 
 /**
  * Registers `guard` for the model calls of this process: with `scope`, only those made inside that
- * scope or outside every scope. Returns its removal.
+ * scope or outside every scope, and with `options.ownScopeOnly` as well, only those made inside that
+ * scope. Returns its removal.
  */
-export function addModelCallGuard(guard: ModelCallGuard, scope?: object): () => void {
-	const entry: GuardEntry = { guard, scope };
+export function addModelCallGuard(
+	guard: ModelCallGuard,
+	scope?: object,
+	options?: { ownScopeOnly?: boolean },
+): () => void {
+	const entry: GuardEntry = { guard, scope, ownScopeOnly: scope !== undefined && options?.ownScopeOnly === true };
 	guards.add(entry);
 	return () => {
 		guards.delete(entry);
@@ -70,8 +79,9 @@ export function runInModelCallScope<T>(scope: object | undefined, fn: () => T): 
 
 function applicable(): GuardEntry[] {
 	const scope = scopeStorage.getStore();
-	const entries = Array.from(guards);
-	return scope === undefined ? entries : entries.filter(entry => entry.scope === undefined || entry.scope === scope);
+	return Array.from(guards).filter(
+		entry => entry.scope === undefined || entry.scope === scope || (scope === undefined && !entry.ownScopeOnly),
+	);
 }
 
 function refusal(entries: readonly GuardEntry[], model: Model<Api>): string | undefined {
@@ -155,9 +165,13 @@ export function guardModelCall(
  * stream retry, HTTP/1 and wire-model fallbacks, after their `onPayload` hooks and proxy tunnel), each
  * GitLab Duo workflow socket run (and again on open, in the same step as its goal) and each tool result it
  * returns on a live socket, each pass of the Anthropic provider's retry loop, and pi-agent's remote
- * compaction. A transport not named here reads them once, when its call starts. A send this read holds
- * still ends the call with an error that carries the guard's reason (GitLab Duo's goal-overflow rewrite leaves
- * it as it is). The held call keeps the output
+ * compaction. The transport fetch (`transportFetch`) reads them in the step of every POST it sends but its
+ * unheld traffic (a workflow stop, a cancellation, a token mint), so a chat transport that sends through it
+ * reads them there with no dispatch hold too. A request-style call (an embedding, a rerank, an image, speech,
+ * a video job, a web search) reads them in the step of each POST it sends ({@link guardedFetch}), after the
+ * key resolution and the headers it waits for. A transport not named here reads them once, when its call
+ * starts. A send this read holds still ends the call with an error that carries the guard's reason (GitLab
+ * Duo's goal-overflow rewrite leaves it as it is). The held call keeps the output
  * streamed before it, with its open text and thinking blocks closed (a held Cursor retry closes the ones the
  * first request left open; GitLab Duo closes them on every error). A held empty-response resend keeps the
  * answer before the resend: Google and Vertex reset the output only once the resend's response is accepted,
@@ -180,6 +194,41 @@ export function heldModelCall(model: Model<Api>): AssistantMessageEventStream | 
 export function assertModelCallAllowed(model: Model<Api>): void {
 	const reason = modelCallHoldReason(model);
 	if (reason !== undefined) throw new ModelCallRefusedError(model, reason);
+}
+
+/**
+ * The method a fetch call sends, as the runtime puts it on the wire. The runtime's own `Request` decides it, so this
+ * answers what goes out for every spelling: `post` and `POST` go out as `POST`; any other spelling of a standard
+ * method (`pOsT`, `poſt` with a long s, `post ` with a space) and an empty method go out as `GET` in Bun, and are not a
+ * POST here either. No locale or Unicode case folding applies: `poſt` upper-cases to `POST` in JavaScript, but it is
+ * not sent as one. Every read of the guards that keys on the method compares this, at the step that sends, from the
+ * request as it goes out. A method the runtime refuses (its `Request` throws) sends nothing; it is answered with ASCII
+ * letters upper-cased.
+ */
+export function requestMethod(input: string | URL | Request, init?: RequestInit): string {
+	const method = init?.method;
+	if (method === undefined) return input instanceof Request ? input.method : "GET";
+	try {
+		return new Request("http://method.invalid/", { method }).method;
+	} catch {
+		return method.replace(/[a-z]/g, letter => letter.toUpperCase());
+	}
+}
+
+/**
+ * `fetchImpl` reading the guards right before each POST it sends for `model`, in the same synchronous step as the
+ * call to `fetchImpl`: a held POST is not made, and the returned promise rejects with {@link ModelCallRefusedError}.
+ * A request-style call reads the guards when it starts ({@link guardModelRequest}), then may wait (a key resolution,
+ * configured headers) before it sends; this read holds a send whose guard started refusing during that wait. Any other
+ * method (a job poll, a download) goes out as before.
+ */
+export function guardedFetch(model: Model<Api>, fetchImpl: FetchImpl): FetchImpl {
+	const guarded: FetchImpl = async (input, init) => {
+		if (requestMethod(input, init) === "POST") assertModelCallAllowed(model);
+		return fetchImpl(input, init);
+	};
+	if (fetchImpl.preconnect) guarded.preconnect = fetchImpl.preconnect;
+	return guarded;
 }
 
 /**
