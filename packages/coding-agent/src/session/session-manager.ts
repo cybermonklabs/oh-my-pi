@@ -13243,6 +13243,10 @@ export class SessionManager {
 
 		const sourceHeader = loaded.header;
 		if (options?.sourceSessionId !== undefined && sourceHeader?.id !== options.sourceSessionId) {
+			// As a failed write below: no caller gets the refused fork to close, so the cold store its load opened
+			// closes now, not at a collection.
+			manager.#adoptColdStore(loaded.coldStore);
+			manager.#releaseColdStore();
 			throw new Error(
 				`Cannot fork "${sourcePath}": it holds session ${sourceHeader?.id ?? "(no header)"}, not session ` +
 					`${options.sourceSessionId} the fork was opened for. Nothing was forked.`,
