@@ -22,7 +22,7 @@ use std::{
 	fs::FileType,
 	io::{self, Write as _},
 	path::{Path, PathBuf},
-	process::{Child, ChildStdin, Command, Output, Stdio},
+	process::{ChildStdin, Command, Output},
 	sync::{
 		Arc, Mutex, PoisonError,
 		mpsc::{self, Receiver},
@@ -36,6 +36,7 @@ use async_trait::async_trait;
 use crate::{
 	BackendKind, CloneExclusions, IsoError, IsoResult, IsolationBackend, ProbeResult,
 	command_failed,
+	git_process::{Spawned, spawn_piped},
 	tree::{self, TreeCopy},
 };
 
@@ -318,26 +319,30 @@ fn run_git(
 	args: &[impl AsRef<OsStr>],
 	stdin: Option<Arc<Vec<u8>>>,
 ) -> IsoResult<Output> {
-	run_git_spawned(repo, args, stdin, Command::spawn)
+	run_git_spawned(repo, args, stdin, spawn_piped)
 }
 
 /// [`run_git`] for a git that writes or deletes a registration (`worktree
 /// add`, `worktree remove`), which dies with this process
 /// ([`crate::git_process::spawn_dying_with_this_process`]): one that outlived
 /// omp would go on writing after the registration lock was released with omp.
-/// The other git processes of a start spawn plainly: on Linux the parent-death
-/// signal needs a hook between fork and exec, which makes std fork this
-/// (large) process instead of using `posix_spawn`.
+/// The other git processes of a start write no registration and spawn
+/// plainly.
 fn run_registration_git(repo: &Path, args: &[impl AsRef<OsStr>]) -> IsoResult<Output> {
 	run_git_spawned(repo, args, None, crate::git_process::spawn_dying_with_this_process)
 }
+
+/// How [`run_command`] starts its child: `cmd`, its stdout and stderr to
+/// pipes, its stdin to a pipe when the flag says so, else to the null device
+/// ([`spawn_piped`], [`crate::git_process::spawn_dying_with_this_process`]).
+pub(crate) type Spawn = fn(&mut Command, bool) -> io::Result<Spawned>;
 
 /// [`run_git`], started by `spawn`.
 fn run_git_spawned(
 	repo: &Path,
 	args: &[impl AsRef<OsStr>],
 	stdin: Option<Arc<Vec<u8>>>,
-	spawn: fn(&mut Command) -> io::Result<Child>,
+	spawn: Spawn,
 ) -> IsoResult<Output> {
 	let repo = crate::git_process::git_spelling(repo);
 	let mut git_dir = OsString::from("--git-dir=");
@@ -365,7 +370,7 @@ fn run_program(
 	args: &[impl AsRef<OsStr>],
 	stdin: Option<Arc<Vec<u8>>>,
 	limits: Limits,
-	spawn: fn(&mut Command) -> io::Result<Child>,
+	spawn: Spawn,
 ) -> IsoResult<Output> {
 	let mut label = String::from("git");
 	for arg in args {
@@ -400,16 +405,9 @@ pub(crate) fn run_command(
 	label: &str,
 	stdin: Option<Arc<Vec<u8>>>,
 	limits: Limits,
-	spawn: impl FnOnce(&mut Command) -> io::Result<Child>,
+	spawn: Spawn,
 ) -> Result<Output, RunFailure> {
-	cmd.stdin(if stdin.is_some() {
-		Stdio::piped()
-	} else {
-		Stdio::null()
-	})
-	.stdout(Stdio::piped())
-	.stderr(Stdio::piped());
-	let mut child = spawn(&mut cmd).map_err(RunFailure::Spawn)?;
+	let mut child = spawn(&mut cmd, stdin.is_some()).map_err(RunFailure::Spawn)?;
 	let pipes = Pipes::attach(&mut child, stdin).map_err(|err| {
 		reap(&mut child);
 		RunFailure::Run(IsoError::other(format!("{label}: start pipe threads: {err}")))
@@ -455,7 +453,7 @@ pub(crate) fn run_command(
 
 /// Kill `child` and reap it. Only the direct child: on Windows a killed `git`
 /// launcher leaves its descendants running.
-fn reap(child: &mut Child) {
+fn reap(child: &mut Spawned) {
 	let _ = child.kill();
 	let _ = child.wait();
 }
@@ -470,7 +468,7 @@ struct Pipes {
 }
 
 impl Pipes {
-	fn attach(child: &mut Child, stdin: Option<Arc<Vec<u8>>>) -> io::Result<Self> {
+	fn attach(child: &mut Spawned, stdin: Option<Arc<Vec<u8>>>) -> io::Result<Self> {
 		let stdout = Drain::spawn("pi-iso-git-stdout", child.stdout.take())?;
 		let stderr = Drain::spawn("pi-iso-git-stderr", child.stderr.take())?;
 		let stdin = match (stdin, child.stdin.take()) {
@@ -624,6 +622,7 @@ mod tests {
 	use std::{
 		fs,
 		path::{Path, PathBuf},
+		process::Stdio,
 		sync::atomic::{AtomicU64, Ordering},
 		time::{SystemTime, UNIX_EPOCH},
 	};

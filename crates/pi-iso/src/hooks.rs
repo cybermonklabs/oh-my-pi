@@ -35,7 +35,7 @@ use std::{
 
 use crate::{
 	IsoError, IsoResult,
-	git_process::clear_local_git_env,
+	git_process::{clear_local_git_env, spawn_piped},
 	rcopy::{HOOK_LIMITS, RunFailure, run_command},
 };
 
@@ -81,7 +81,7 @@ pub(crate) fn run_post_checkout_hook(
 		let mut cmd = Command::new(program);
 		hook_environment(&mut cmd);
 		cmd.args(leading).args(args).current_dir(checkout);
-		run_command(cmd, &label, None, HOOK_LIMITS, Command::spawn)
+		run_command(cmd, &label, None, HOOK_LIMITS, spawn_piped)
 	};
 	#[cfg(windows)]
 	let result = match interpreter(&hook) {
