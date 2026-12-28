@@ -3694,6 +3694,11 @@ async function relayWakeTurnOutput(args: {
 	aborted: boolean;
 	/** Reason text for an aborted turn, from {@link SubagentRunMonitor.resolveAbortReasonText}. */
 	abortReason: string | undefined;
+	/**
+	 * The route stop the turn's own last run ended with, when that stop is the turn's outcome: each relay carries it
+	 * as {@link IrcMessage.routeStop}, the stop typed apart from the reply text.
+	 */
+	routeStop: string | undefined;
 	/** A {@link finalizeRunResult} throw, so the waiter is notified instead of stranded. */
 	finalizeError: unknown;
 	/**
@@ -3741,6 +3746,7 @@ async function relayWakeTurnOutput(args: {
 				body,
 				replyTo: source.messageId,
 				wakeRelay: true,
+				...(args.routeStop !== undefined ? { routeStop: args.routeStop } : {}),
 				sequence,
 				...(args.fromInstance !== undefined ? { fromInstance: args.fromInstance } : {}),
 				...(source.fromInstance !== undefined ? { toInstance: source.fromInstance } : {}),
@@ -4302,6 +4308,9 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			// A route stop fails the turn on its own. The other refusals say why the
 			// turn's recovery went no further, so they only add to a failure. Each reason is
 			// one line, given once: the session's retry reason can repeat the route stop or a refusal.
+			// The stop is the one the turn's own last run ended with, as the session recorded it for that run
+			// (`end`). `session.lastRouteStop` is the session's: a drive before the wake, or one that took the
+			// session during this turn's settle, can have left it there.
 			const routeStop = !aborted && !yielded ? end?.routeStop : undefined;
 			const refusals = !aborted && !yielded ? (end?.refusals ?? []) : [];
 			const providerReasons = attributedWake === undefined ? [] : [attributedWake, wakeReason];
@@ -4329,10 +4338,16 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			// The monitor's report of the last request that finished: not narration it discarded
 			// before a tool call, and not what a request an error or an abort cut off left behind,
 			// whether that was partial text or a tool call the run never made. An earlier report
-			// stands when a later run of the turn writes nothing.
+			// stands when a later run of the turn writes nothing. A turn that ended on a route stop
+			// sent no request after the stop and takes no salvaged text: what the session's last reply
+			// holds then can be the result of a run before the turn, and the turn's outcome is the stop.
 			const report = turnMonitor.lastValidReportTurnText();
 			const turnText =
-				report ?? (turnMonitor.sawAssistantMessage() ? undefined : turnMonitor.lastAssistantSalvageText()) ?? "";
+				report ??
+				(routeStop !== undefined || turnMonitor.sawAssistantMessage()
+					? undefined
+					: turnMonitor.lastAssistantSalvageText()) ??
+				"";
 			// The parent owns this turn when its message woke the agent or its
 			// queued steer entered the turn a peer started.
 			const parentStructuredWake = (ownerWoken || ownerPrompted) && options.structured !== false;
@@ -4540,6 +4555,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 						error: errorForPeer,
 						aborted,
 						abortReason,
+						routeStop,
 						finalizeError,
 						ownerReportedId: wakeJob || ownerDue ? ownerId : undefined,
 						fromInstance: wokenInstance,

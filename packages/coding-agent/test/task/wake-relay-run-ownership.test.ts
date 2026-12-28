@@ -8,6 +8,7 @@ import { afterEach, beforeEach, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { AgentRouteStop } from "@oh-my-pi/pi-agent-core";
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import type { Context } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockResponse, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
@@ -21,7 +22,7 @@ import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-
 import { AgentRegistry, refInstanceId } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { runSubagentFollowUpTurn, runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
-import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
+import { __resetDirsFromEnvForTests, isRecord, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { localSession } from "../helpers/local-session";
 
@@ -718,47 +719,151 @@ it("relays the wake turn's own reply to the peer when a run after it fails", asy
 /** Text of the failed reply the drive before the wake ends with; the wake turn must not relay it as its own. */
 const TEXT_BEFORE_WAKE = "TEXT of the failed reply the drive before the wake ended with";
 
-it("relays no text and no failure of the turn before it when the wake turn's own run sends no request", async () => {
-	// The parent's follow-up ends in a provider error, so the session's newest run reply is that drive's failure.
+it("relays its own run's route stop, and no text, failure or stop of another drive, when the wake turn's own run sends no request", async () => {
+	// The parent's first follow-up ends in a provider error, so the session's newest run reply is that drive's failure.
+	// Every later run meets the only route cooling past the wait bound and sends no request.
 	const child = await startRun({
 		respond: (_request, context) =>
 			latestInput(context).includes(PARENT_BODY)
 				? { content: [TEXT_BEFORE_WAKE], stopReason: "error", errorMessage: "ROUTE_BLOCKED" }
 				: answer(context),
 	});
+	const job = Promise.withResolvers<void>();
+	let unsubscribe: (() => void) | undefined;
 	try {
 		expect((await child.run).output).toBe(REPORT);
-		await runSubagentFollowUpTurn({
-			id: AGENT_ID,
-			agent: { ...AGENT, tools: [...AGENT.tools] },
-			message: PARENT_BODY,
-			structured: false,
-			artifactsDir: child.artifactsDir,
-			storeMaskCwd: child.cwd,
-		}).catch(() => undefined);
+		const followUp = () =>
+			runSubagentFollowUpTurn({
+				id: AGENT_ID,
+				agent: { ...AGENT, tools: [...AGENT.tools] },
+				message: PARENT_BODY,
+				structured: false,
+				artifactsDir: child.artifactsDir,
+				storeMaskCwd: child.cwd,
+			}).catch(() => undefined);
+		await followUp();
 		// What the session's reader of its runs answers when the wake begins: the failure of the drive before it.
 		// Without this, a relay that read the session would have nothing earlier to relay, and the row could not fail.
 		const session = localSession(AgentRegistry.global().get(AGENT_ID)?.session);
 		expect(session.getLastAssistantMessage({ runsOnly: true })?.errorMessage).toBe("ROUTE_BLOCKED");
-		// No run before the wake ended on a route stop, so the stop the session holds after it is the wake turn's own.
 		expect(session.lastRouteStop).toBeUndefined();
-		// The only route now cools past the wait bound, so the wake turn's run ends before its first request.
-		child.modelRegistry.suppressSelector("mock/mock-model", Date.now() + 60 * 60_000, "usage: the test's hour");
+		// Each run that meets the cooling route ends on a stop of its own: its `agent_end` carries it, in run order.
+		const stops: AgentRouteStop[] = [];
+		const stopWaiters: Array<() => void> = [];
+		unsubscribe = session.agent.subscribe(event => {
+			if (event.type !== "agent_end" || !event.stop) return;
+			stops.push(event.stop);
+			for (const resume of stopWaiters.splice(0)) resume();
+		});
+		const nthStop = async (n: number): Promise<AgentRouteStop> => {
+			while (stops.length < n) {
+				const next = Promise.withResolvers<void>();
+				stopWaiters.push(next.resolve);
+				await next.promise;
+			}
+			return stops[n - 1]!;
+		};
+		const hour = 60 * 60_000;
+		// A drive before the wake meets the cooling route: its stop is left on the session. It adds no reply, so the
+		// session's newest run reply is still the failure before it. (Of two cooldowns, the later deadline stands, so
+		// each cooling below gets its own cause.)
+		child.modelRegistry.suppressSelector("mock/mock-model", Date.now() + hour, "usage: the earlier drive's hour");
+		await followUp();
+		const earlier = await nthStop(1);
+		expect(session.lastRouteStop?.reason).toBe(earlier.reason);
+		expect(session.getLastAssistantMessage({ runsOnly: true })?.errorMessage).toBe("ROUTE_BLOCKED");
+		// A job of the agent's own holds the wake turn's settle open (`settleAsyncWork`) after its run ends.
+		manager.register(
+			"bash",
+			"background build",
+			async () => {
+				await job.promise;
+				return "build done";
+			},
+			{ ownerId: AGENT_ID, agentId: AGENT_ID },
+		);
+		// The wake turn's run meets the route cooling for another cause: the stop it ends on is its own.
+		child.modelRegistry.suppressSelector("mock/mock-model", Date.now() + 2 * hour, "usage: the wake turn's hours");
 		const requests = child.requests();
 		expect((await IrcBus.global().send({ from: PEER_ID, to: AGENT_ID, body: PEER_BODY })).outcome).toBe("woken");
+		const own = await nthStop(2);
+		// During the settle, the parent's next follow-up takes the session and its run ends on a stop of its own: the
+		// stop the session holds when the wake turn's relay is written.
+		child.modelRegistry.suppressSelector("mock/mock-model", Date.now() + 3 * hour, "usage: the later drive's hours");
+		const later = followUp();
+		const another = await nthStop(3);
+		expect(session.lastRouteStop?.reason).toBe(another.reason);
+		job.resolve();
 		const relayed = (await child.peerInbox)?.body ?? "";
+		await later;
 		expect(child.requests()).toBe(requests);
+		// Each stop names its own run's cooldown.
+		expect(own.code).toBe("model_cooldown");
+		expect(own.reason).toContain("the wake turn's hours");
+		expect(earlier.reason).toContain("the earlier drive's hour");
+		expect(another.reason).toContain("the later drive's hours");
+		// The relay is the wake turn's own outcome: not the failure of the drive before it, nor its text.
 		expect(relayed).not.toContain("ROUTE_BLOCKED");
 		expect(relayed).not.toContain(TEXT_BEFORE_WAKE);
-		// A turn whose run stopped before its first request says why: the stop names the route and its deadline, so
-		// the peer knows what to wait for. It is the turn's own stop, not the drive before it, failed or answered.
-		const stop = session.lastRouteStop;
-		expect(stop?.code).toBe("model_cooldown");
-		expect(relayed).toContain(stop!.reason);
+		// A turn whose run stopped before its first request says why: the stop its own run ended with names the route
+		// and its deadline, so the peer knows what to wait for.
+		expect(relayed).toContain(own.reason);
+		// No stop another drive left on the session is the wake turn's: neither the one before the wake nor the one
+		// the session holds as the relay is written.
+		expect(relayed).not.toContain(earlier.reason);
+		expect(relayed).not.toContain(another.reason);
 		// The stop's reason is a sentence of its own: the relay closes it with no second period.
-		expect(stop!.reason).toEndWith(".");
-		expect(relayed).not.toContain(`${stop!.reason}.`);
+		expect(own.reason).toEndWith(".");
+		expect(relayed).not.toContain(`${own.reason}.`);
 	} finally {
+		unsubscribe?.();
+		job.resolve();
+		child.close();
+	}
+}, 30_000);
+
+it("sends a waker a typed notice of the route stop its wake turn ended on, and never the result of the run before the wake", async () => {
+	const child = await startRun({});
+	let unsubscribe: (() => void) | undefined;
+	try {
+		// The finished run's result is the session's last reply when the wake begins: the text a fallback to that
+		// reply would hand the waker. Without it, the row could not tell a relay that reads it.
+		expect((await child.run).output).toBe(REPORT);
+		const session = localSession(AgentRegistry.global().get(AGENT_ID)?.session);
+		expect(JSON.stringify(session.getLastAssistantMessage({ runsOnly: true })?.content)).toContain(REPORT);
+		const stops: AgentRouteStop[] = [];
+		unsubscribe = session.agent.subscribe(event => {
+			if (event.type === "agent_end" && event.stop) stops.push(event.stop);
+		});
+		const sends = vi.spyOn(IrcBus.global(), "send");
+		// The only route cools past the wait bound: the wake turn's run ends on that stop and sends no request.
+		child.modelRegistry.suppressSelector("mock/mock-model", Date.now() + 60 * 60_000, "usage: the wake turn's hour");
+		const requests = child.requests();
+		expect((await IrcBus.global().send({ from: PEER_ID, to: AGENT_ID, body: PEER_BODY })).outcome).toBe("woken");
+		const relay = await child.peerInbox;
+		await session.waitForIdle();
+		await session.waitForIrcReplies();
+		// The waking message as the subagent took it: the id a reply to it names.
+		const waking = session.agent.state.messages.find(
+			message => message.role === "custom" && isRecord(message.details) && message.details.from === PEER_ID,
+		);
+		const wakingId = waking?.role === "custom" && isRecord(waking.details) ? waking.details.id : undefined;
+		expect(typeof wakingId).toBe("string");
+		// Precondition: the wake turn's own run met the cooling route and sent no request.
+		expect(child.requests()).toBe(requests);
+		const own = stops.at(-1);
+		expect(own?.code).toBe("model_cooldown");
+		expect(own?.reason).toContain("the wake turn's hour");
+		// The waker gets one relay, answering its message: a notice that names the stop in a field of its own.
+		const toPeer = sends.mock.calls.map(([message]) => message).filter(message => message.from === AGENT_ID);
+		expect(toPeer.map(message => message.to)).toEqual([PEER_ID]);
+		expect(relay?.wakeRelay).toBe(true);
+		expect(relay?.replyTo).toBe(wakingId as string);
+		expect(relay?.routeStop).toBe(own?.reason);
+		// No message to the waker carries the result of the run before the wake.
+		for (const message of toPeer) expect(message.body).not.toContain(REPORT);
+	} finally {
+		unsubscribe?.();
 		child.close();
 	}
 }, 30_000);

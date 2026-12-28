@@ -36,6 +36,13 @@ export interface IrcMessage {
 	 */
 	wakeRelay?: boolean;
 	/**
+	 * On a wake-turn relay ({@link wakeRelay}) whose turn ended on a model-route stop: that stop's reason, as the
+	 * subagent's session recorded it for the turn's own run. The relay answers the waking message ({@link replyTo})
+	 * with no answer of the turn: a stop sends no request, so the turn wrote nothing, and no earlier run's text
+	 * stands in for it.
+	 */
+	routeStop?: string;
+	/**
 	 * One leg of an `all` broadcast. Like relays, broadcasts never draw an
 	 * automatic wake-turn reply: every woken idle peer would otherwise answer
 	 * the broadcaster, mostly to say the message was not for it.
