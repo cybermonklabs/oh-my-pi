@@ -1,0 +1,27 @@
+# What macOS lets a user read of, and send to, a `login` and a `sudo` above their own
+# processes. Builds nothing. A push starts it, because GitHub dispatches only a workflow
+# file that has run before.
+name: evidence, login above a user's processes (macOS)
+on:
+  push:
+    branches: [legion/INFRA-8093-evidence-login]
+permissions:
+  contents: read
+jobs:
+  probe:
+    name: login and sudo above (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/evidence-login
+      - name: The EVIDENCE lines
+        run: |
+          sw_vers
+          python3 .github/evidence-login/probe.py run
