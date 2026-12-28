@@ -22,7 +22,7 @@ import {
 import { type AgentSessionHandle, isLocalAgentSession } from "../session/agent-session-handle";
 import { FileSessionStorage, type SessionStorage } from "../session/session-storage";
 import { canSpawnAtDepth } from "../task/types";
-import { IrcBus, type IrcSend } from "./bus";
+import { type BroadcastStopReason, broadcastStopReason, IrcBus, type IrcSend, isBroadcastStoppedRefusal } from "./bus";
 
 import { cfgTaskMaxRecursionDepth } from "../task/settings";
 
@@ -111,6 +111,8 @@ interface SendAddress {
 	targets: string[];
 	fromInstance?: string;
 	toInstances: ReadonlyMap<string, string>;
+	/** Of a broadcast: the visible peers it left out because they were not running ({@link broadcastRecipients}). */
+	skipped?: readonly string[];
 }
 
 /**
@@ -169,16 +171,88 @@ function journalBinding(registry: AgentRegistryApi, name: string, root: string):
 	return { ref: bound, instanceId: refInstanceId(bound) };
 }
 
-/** Record a send's address: see {@link SendAddress}. Each name is looked up once, or taken as the caller resolved it. */
-async function captureAddress(deps: SendContext, params: SendParams): Promise<SendAddress> {
-	const { registry, senderId, senderInstanceId } = deps;
+/** The peers an `agent://all` broadcast reaches, and the visible ones it leaves out, from one roster read. */
+interface BroadcastRecipients {
+	/** Each running peer's name, with its record as the roster read returned it ({@link resolvedRecipient}). */
+	running: Array<[string, ResolvedRecipient | undefined]>;
+	/** The visible peers left out because they were not running, for the broadcast's report. */
+	skipped: string[];
+}
+
+/**
+ * The peers an `agent://all` broadcast from `senderId` reaches, from one {@link AgentRegistryApi.listVisibleTo}
+ * read: each listed peer that {@link AgentRegistryApi.isRunning} finds running a turn when the broadcast is sent.
+ * That is the live session's own running state, not a registry status that waits for the session's idle notice, so
+ * an agent whose run finished is left out at once. A broadcast starts no agent. It does not wake an idle one (an
+ * agent that finished, or whose run a kill stopped and left resumable), and it reopens no parked or killed one,
+ * which that list leaves out already. A direct message still resumes an idle agent. Each record is read right after
+ * the list, before any other registry call. The send and its reservation both use this one read, so a peer that
+ * stops running after it keeps its leg, which the bus refuses ({@link isBroadcastStoppedRefusal}).
+ */
+function broadcastRecipients(registry: AgentRegistryApi, senderId: string): BroadcastRecipients {
+	const visible = registry.listVisibleTo(senderId).map(ref => [ref, resolvedRecipient(ref)] as const);
+	const running: BroadcastRecipients["running"] = [];
+	const skipped: string[] = [];
+	for (const [ref, resolved] of visible) {
+		if (registry.isRunning(ref)) running.push([ref.id, resolved]);
+		else skipped.push(ref.id);
+	}
+	return { running, skipped };
+}
+
+/**
+ * Why a broadcast left a visible peer out: it was not running when the broadcast was sent (`idle`), or it stopped
+ * running before its leg reached it ({@link BroadcastStopReason}).
+ */
+type BroadcastSkipReason = "idle" | BroadcastStopReason;
+
+/** Each {@link BroadcastSkipReason}, in report order, with the cause its line gives. */
+const SKIP_CAUSES: Readonly<Record<BroadcastSkipReason, string>> = {
+	idle: "because a broadcast starts no agent",
+	parked: "because they parked before the broadcast reached them",
+	stopped: "because they were stopped before the broadcast reached them",
+	removed: "because their records were removed before the broadcast reached them",
+};
+
+/**
+ * The lines of a broadcast's report that name the peers it left out, one line per reason; empty when it left out
+ * none. Only the idle line says to message a peer directly: that resumes an idle peer, and fails for a stopped one.
+ */
+function skippedNote(skipped: ReadonlyArray<readonly [string, BroadcastSkipReason]>): string {
+	let note = "";
+	for (const reason of Object.keys(SKIP_CAUSES) as BroadcastSkipReason[]) {
+		const names = skipped.filter(([, why]) => why === reason).map(([name]) => name);
+		if (names.length === 0) continue;
+		note += `\nNot sent to ${names.length} ${reason} peer(s), ${SKIP_CAUSES[reason]}: ${names.join(", ")}.`;
+		if (reason === "idle") note += " To resume one, message it directly.";
+	}
+	return note;
+}
+
+/**
+ * Whether `receipt` is a failed leg of a send. A broadcast leg whose recipient stopped running after the broadcast
+ * chose it ({@link isBroadcastStoppedRefusal}) is a peer the broadcast left out, which its report names: no failure.
+ */
+function failedLeg(receipt: IrcDeliveryReceipt, broadcast: boolean): boolean {
+	return receipt.outcome === "failed" && !(broadcast && isBroadcastStoppedRefusal(receipt));
+}
+
+/**
+ * Record a send's address: see {@link SendAddress}. Each name is looked up once, or taken as the caller resolved it;
+ * a broadcast's legs are `recipients`, the one roster read of the send.
+ */
+async function captureAddress(
+	deps: SendContext,
+	params: SendParams,
+	recipients: BroadcastRecipients | undefined,
+): Promise<SendAddress> {
+	const { registry, senderInstanceId } = deps;
 	const to = params.to.trim();
 	const toInstances = new Map<string, string>();
 	// Each leg is read right after its lookup, before any other registry call (the root below makes some).
-	const legs: Array<[string, ResolvedRecipient | undefined]> =
-		to === "all"
-			? registry.listVisibleTo(senderId).map(ref => [ref.id, resolvedRecipient(ref)])
-			: [[to, params.resolved !== undefined ? (params.resolved ?? undefined) : resolvedRecipient(registry.get(to))]];
+	const legs: Array<[string, ResolvedRecipient | undefined]> = recipients
+		? recipients.running
+		: [[to, params.resolved !== undefined ? (params.resolved ?? undefined) : resolvedRecipient(registry.get(to))]];
 	// Only a record with no live session is tested against the sender's tree, so the root (a roster call of its
 	// own) is resolved only when one of the legs is such a record: a send to a live peer waits for nothing.
 	const needsRoot = legs.some(([, resolved]) => resolved && !resolved.live && resolved.sessionFile);
@@ -187,7 +261,12 @@ async function captureAddress(deps: SendContext, params: SendParams): Promise<Se
 		const instance = addressOf(registry, target, resolved, root);
 		if (instance !== undefined) toInstances.set(target, instance);
 	}
-	return { targets: legs.map(([target]) => target), fromInstance: senderInstanceId, toInstances };
+	return {
+		targets: legs.map(([target]) => target),
+		fromInstance: senderInstanceId,
+		toInstances,
+		...(recipients ? { skipped: recipients.skipped } : {}),
+	};
 }
 
 /**
@@ -216,13 +295,17 @@ export function enqueueSend(
 
 	const settled = Promise.withResolvers<void>();
 	let jobId: string;
+	let skipped: readonly string[] = [];
 	const broadcast = to === "all";
 	try {
 		const sendingRun = captureSendingRun(deps);
 		// The address is recorded here, on the sender's thread: its legs and their instances are read before the
-		// first await inside, so nothing that takes a name after this call can become the recipient.
-		const address = captureAddress(deps, params);
-		const targets = broadcast ? registry.listVisibleTo(from).map(ref => ref.id) : [to];
+		// first await inside, so nothing that takes a name after this call can become the recipient. A broadcast
+		// reads the roster once: its address, its report and the reservation below all take their legs from it.
+		const recipients = broadcast ? broadcastRecipients(registry, from) : undefined;
+		const address = captureAddress(deps, params, recipients);
+		skipped = recipients?.skipped ?? [];
+		const targets = recipients ? recipients.running.map(([target]) => target) : [to];
 		const lookupRoot =
 			!broadcast && sessionFileHint && storage && !(storage instanceof FileSessionStorage) && !registry.get(to)
 				? () => resolveRosterRoot(registry, sessionFileHint, storage)
@@ -239,10 +322,14 @@ export function enqueueSend(
 				try {
 					const result = await deliverSend(deps, params, await address, sendingRun, { sequence, signal });
 					const text = result.content.find(part => part.type === "text")?.text ?? "Message delivery failed.";
-					if (result.isError || result.details?.receipts?.some(receipt => receipt.outcome === "failed")) {
+					if (result.isError || result.details?.receipts?.some(receipt => failedLeg(receipt, broadcast))) {
 						throw new Error(text);
 					}
-					return { text, silent: true };
+					// A broadcast whose legs all delivered stays silent: its queued report named the idle peers it left
+					// out. One with a leg whose recipient stopped running after the roster read delivers its result, which
+					// names that peer and why, so the sender always learns who did not get it.
+					const skippedLeg = broadcast && result.details?.receipts?.some(isBroadcastStoppedRefusal) === true;
+					return { text, silent: !skippedLeg };
 				} finally {
 					settled.resolve();
 				}
@@ -254,7 +341,12 @@ export function enqueueSend(
 		return coordinationErrorResult(error instanceof Error ? error.message : String(error), details);
 	}
 	return {
-		content: [{ type: "text", text: `Queued message to ${to} (${jobId}).` }],
+		content: [
+			{
+				type: "text",
+				text: `Queued message to ${to} (${jobId}).${skippedNote(skipped.map(name => [name, "idle"] as const))}`,
+			},
+		],
 		details: { ...details, jobId },
 		isError: false,
 	};
@@ -273,7 +365,8 @@ export async function executeSend(
 	if (invalid) return invalid;
 	// Both are read where the send starts, before its first await: the sending run, then the address.
 	const sendingRun = captureSendingRun(deps);
-	return await deliverSend(deps, params, await captureAddress(deps, params), sendingRun);
+	const recipients = params.to.trim() === "all" ? broadcastRecipients(deps.registry, deps.senderId) : undefined;
+	return await deliverSend(deps, params, await captureAddress(deps, params, recipients), sendingRun);
 }
 
 function validateSend(deps: SendContext, params: SendParams): AgentToolResult<CoordinationDetails> | undefined {
@@ -374,12 +467,25 @@ async function deliverSend(
 		}),
 	);
 	const delivered = receipts.filter(receipt => receipt.outcome !== "failed");
+	const failed = receipts.some(receipt => failedLeg(receipt, isBroadcast));
 	let text: string;
 	if (isBroadcast) {
+		// The report names each leg, and a recipient that stopped running after the roster read is also named, with
+		// its reason, beside the idle peers the broadcast left out: its leg is refused, the others still receive, and
+		// the send does not fail.
+		const skipped: Array<readonly [string, BroadcastSkipReason]> = (address.skipped ?? []).map(
+			name => [name, "idle"] as const,
+		);
+		for (const receipt of receipts) {
+			const reason = broadcastStopReason(receipt);
+			if (reason) skipped.push([receipt.to, reason]);
+		}
 		text =
-			targets.length === 0
-				? "No live peers to broadcast to."
-				: `Broadcast delivered to ${delivered.length} of ${targets.length} peer(s).`;
+			targets.length > 0
+				? `Broadcast delivered to ${delivered.length} of ${targets.length} peer(s).`
+				: skipped.length > 0
+					? "No running peers to broadcast to."
+					: "No live peers to broadcast to.";
 		if (receipts.length) {
 			text += `\n${receipts
 				.map(receipt =>
@@ -389,6 +495,7 @@ async function deliverSend(
 				)
 				.join("\n")}`;
 		}
+		text += skippedNote(skipped);
 	} else {
 		const receipt = receipts[0]!;
 		const recipient = registry.get(to);
@@ -403,6 +510,6 @@ async function deliverSend(
 	return {
 		content: [{ type: "text", text }],
 		details: { op: "send", from: senderId, to, receipts },
-		isError: delivered.length === 0 && targets.length > 0,
+		isError: delivered.length === 0 && failed,
 	};
 }

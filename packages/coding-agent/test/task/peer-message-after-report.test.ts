@@ -1,8 +1,9 @@
 /**
  * An IRC message that reaches a message-result subagent from anyone but its
- * parent (or as a broadcast) during or right after its final report turn is
- * answered in its own wake turn: the report stays the run's result, and a
- * direct sender still gets the reply.
+ * parent during or right after its final report turn is answered in its own
+ * wake turn: the report stays the run's result, and a direct sender still gets
+ * the reply. A broadcast leg that arrives then goes into the conversation
+ * without a turn: a broadcast starts no agent (INFRA-10195).
  */
 import { afterEach, beforeEach, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
@@ -542,15 +543,9 @@ it("still answers the parent's own message that arrives right after the final re
 }, 20_000);
 
 for (const from of [PEER_ID, PARENT_ID]) {
-	it(`keeps the report when a broadcast from ${from === PARENT_ID ? "the parent" : "a peer"} arrives during the final report turn, without replying to it`, async () => {
+	it(`keeps the report when a broadcast from ${from === PARENT_ID ? "the parent" : "a peer"} arrives during the final report turn, and gives the broadcast no turn`, async () => {
 		const report = gate(1);
-		const broadcastTurn = gate(2);
-		const child = await startRun({
-			beforeResponse: async request => {
-				await report.beforeResponse(request);
-				await broadcastTurn.beforeResponse(request);
-			},
-		});
+		const child = await startRun({ beforeResponse: report.beforeResponse });
 		try {
 			await report.started;
 			const receipt = await IrcBus.global().send({ from, to: AGENT_ID, body: PEER_BODY, broadcast: true });
@@ -558,16 +553,27 @@ for (const from of [PEER_ID, PARENT_ID]) {
 			report.release();
 			const result = await child.run;
 			expect(result.output).toBe(REPORT);
-			// The broadcast still gets its own turn; nothing is sent back for it.
-			broadcastTurn.release();
-			await broadcastTurn.started;
+			// A turn the broadcast started would be request 2. One that never starts sends no event to await, so
+			// this waits a bound that such a turn comes well within.
+			const deadline = Date.now() + 3_000;
+			while (child.mock.calls.length < 2 && Date.now() < deadline) await Bun.sleep(25);
 			await settle();
+			expect(child.mock.calls).toHaveLength(1);
+			// The broadcast went into the conversation, for the subagent's next turn to read.
+			const messages = localSession(AgentRegistry.global().get(AGENT_ID)?.session).agent.state.messages;
+			expect(
+				messages.some(
+					message =>
+						message.role === "custom" &&
+						message.customType === "irc:incoming" &&
+						JSON.stringify(message.details).includes(PEER_BODY),
+				),
+			).toBe(true);
 			expect(await Bun.file(child.artifact).text()).toBe(REPORT);
 			expect(IrcBus.global().sentSince(AGENT_ID, from, 0)).toBe(false);
 			expect(child.deliveries.join("\n")).not.toContain("PEER_REPLY");
 		} finally {
 			report.release();
-			broadcastTurn.release();
 			child.close();
 		}
 	}, 20_000);

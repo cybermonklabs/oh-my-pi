@@ -15,5 +15,9 @@ export function mintSessionInstanceId(): string {
 	return crypto.randomUUID();
 }
 
-/** What a recipient session did with a message: queued it into a turn, woke for it, or refused it as addressed to another instance. */
-export type IrcSessionDelivery = "injected" | "woken" | "refused";
+/**
+ * What a recipient session did with a message: queued it into a turn, woke for it, refused it as addressed to another
+ * instance (`"refused"`), or refused a broadcast leg because its agent stopped running (`"stopped"`: killed, parked,
+ * or no longer registered), since a broadcast starts no agent.
+ */
+export type IrcSessionDelivery = "injected" | "woken" | "refused" | "stopped";

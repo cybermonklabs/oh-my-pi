@@ -353,7 +353,9 @@ export class IrcBridge {
 			}
 			return "injected";
 		}
-		if (this.#host.planModeEnabled()) {
+		// A broadcast starts no agent: a leg that reaches a session no longer streaming (its run ended after the
+		// send) goes into the conversation without a turn, which the session's next turn reads.
+		if (msg.broadcast === true || this.#host.planModeEnabled()) {
 			this.#host.agent.appendMessage(record);
 			this.#host.sessionManager.appendCustomMessage(record);
 			return "injected";

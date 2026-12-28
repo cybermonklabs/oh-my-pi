@@ -284,6 +284,7 @@ import {
 } from "../secrets/message-transform";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import { USER_AWAIT_ID } from "../registry/agent-awaits";
+import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry, type AgentRegistryApi } from "../registry/agent-registry";
 import { cfgSecretsEnabled } from "../secrets/settings";
 import { releaseSharpshooterSession } from "../sharpshooter/backend";
@@ -3136,7 +3137,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** IRC records that arrive after the loop's final aside poll — or while an abort skipped that
 	 *  poll — land in pending IRC queues with no loop left to drain them; the queued-message drain's
 	 *  gate (#hasDrainableQueuedMessages()) does not count peer IRC interrupts. Once idle, wake a turn
-	 *  so the agent responds to the peer. Skip only when a queued steer/follow-up will itself drive a
+	 *  so the agent responds to the peer; a broadcast leg goes into context without one
+	 *  (#strandedRecordWakes). Skip only when a queued steer/follow-up will itself drive a
 	 *  resume turn whose aside poll already consumes these (no double-wake). */
 	#resumeStrandedIrcAsides(): void {
 		// One bracket over every exit, drain or not. Each guard below leaves the records somewhere
@@ -3243,6 +3245,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// with `triggerTurn` does, so neither plan mode nor a user interrupt, before or after the
 		// send, folds it: a user who does not want that turn interrupts it once it runs.
 		if (this.#turnRequestingAsides.has(record)) return true;
+		// A broadcast starts no agent (INFRA-10195). A broadcast leg still queued when the run ends (it came after
+		// the run's last aside poll, or a kill or stop skipped that poll) goes into the conversation without a turn,
+		// also when the agent finished or was killed. A direct message stranded the same way keeps its turn.
+		if (record.role === "custom" && record.customType === "irc:incoming" && isRecord(record.details)) {
+			if (record.details.broadcast === true) return false;
+		}
 		// Plan mode: fold stranded IRC asides into context without waking an
 		// autonomous turn. Convergence to ask/resolve stays user-driven.
 		if (this.#planModeState?.enabled) return false;
@@ -22659,7 +22667,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Delivers an IRC message into this recipient session. The session admits it only while it is the
 	 * conversation the send addressed ({@link IrcMessage.toInstance} is its {@link instanceId}) and no
 	 * transition to another conversation is pending, checked here, on its home thread, in the same step that
-	 * queues it; otherwise nothing is delivered (`"refused"`).
+	 * queues it; otherwise nothing is delivered (`"refused"`). A broadcast leg is also refused once this
+	 * session's agent stopped running (`"stopped"`, see {@link #stoppedForBroadcast}).
 	 */
 	deliverIrcMessage(msg: IrcMessage): Promise<IrcSessionDelivery> {
 		const transitioning = this.#instanceChanges.size > 0;
@@ -22672,8 +22681,33 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			});
 			return Promise.resolve("refused");
 		}
+		// A broadcast starts no agent (INFRA-10195). The bus checks the recipient before it calls here, but this
+		// call can wait for admission (a worker's RPC, this thread's queue) while an Agent Hub kill or a park
+		// stops the agent. Checked again here, in the step that would queue the leg.
+		if (msg.broadcast === true && this.#stoppedForBroadcast()) {
+			logger.debug("IRC broadcast leg refused: its agent stopped running", {
+				from: msg.from,
+				to: msg.to,
+				id: msg.id,
+			});
+			return Promise.resolve("stopped");
+		}
 		// The sender's context is active here; the delivery is the recipient's work.
 		return this.#inLogContext(() => this.#irc.deliver(msg));
+	}
+
+	/**
+	 * Whether this session's agent stopped running, as its registry records it: killed (`aborted`), parked, or no
+	 * longer registered; or began to park under the lifecycle that manages that registry. A park publishes that it
+	 * began at once and detaches the session only after a yield, so a leg admitted in between would reach an agent
+	 * that is leaving. A session with no agent id or registry has no such record and never reads as stopped.
+	 */
+	#stoppedForBroadcast(): boolean {
+		if (!this.#agentId || !this.#agentRegistry) return false;
+		const ref = this.#agentRegistry.get(this.#agentId);
+		if (!ref || ref.status === "aborted" || ref.status === "parked") return true;
+		const lifecycle = AgentLifecycleManager.global();
+		return lifecycle.manages(this.#agentRegistry) && lifecycle.isParking(this.#agentId);
 	}
 
 	/**
