@@ -22,6 +22,7 @@ import type { LspSession } from "./session";
 import type {
 	Diagnostic,
 	Location,
+	LinterFormatOutcome,
 	LocationLink,
 	LspClient,
 	Position,
@@ -756,6 +757,12 @@ export type FormatContentResult = {
 	content: string;
 	failed: boolean;
 	unsupported: boolean;
+	/** The configuration of the custom formatter whose result `content` is, when one formatted it. */
+	formatter?: ServerConfig;
+	/** Set when that formatter wrote the file itself (`LinterClient.formatOutcome`), as Biome's `format --write` does. */
+	written?: boolean;
+	/** The snapshot of the file the formatter's result is for ({@link LinterFormatOutcome.snapshot}). */
+	snapshot?: string;
 };
 
 /**
@@ -800,17 +807,29 @@ export async function formatContent(
 			throwIfAborted(signal);
 			// Use custom linter client if configured
 			if (serverConfig.createClient) {
-				const formattedContent = await runLinterRequest(
+				const outcome = await runLinterRequest(
 					serverName,
 					serverConfig,
 					cwd,
 					absolutePath,
-					(client, requestSignal) => client.format(absolutePath, content, requestSignal),
+					(client, requestSignal) =>
+						client.formatOutcome
+							? client.formatOutcome(absolutePath, content, requestSignal)
+							: client
+									.format(absolutePath, content, requestSignal)
+									.then((formatted): LinterFormatOutcome => ({ content: formatted, written: false })),
 					signal,
 					lspSession,
 					sourcePolicy,
 				);
-				return { content: formattedContent, failed: false, unsupported: false };
+				return {
+					content: outcome.content,
+					failed: false,
+					unsupported: false,
+					formatter: serverConfig,
+					written: outcome.written,
+					snapshot: outcome.snapshot,
+				};
 			}
 
 			// Default: use LSP. Initialization failures are formatter failures;
