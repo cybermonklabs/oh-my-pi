@@ -1,5 +1,4 @@
 import { expect, it } from "bun:test";
-import { SQL } from "bun";
 import { SessionWriteConflictError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type {
 	SqlSessionStorageClient,
@@ -37,6 +36,11 @@ function scans(node: PlanNode): PlanNode[] {
 	];
 }
 
+type PlanRow = Record<string, unknown>;
+const EXPLAIN = { sqlite: "EXPLAIN QUERY PLAN", postgres: "EXPLAIN (FORMAT JSON)", mysql: "EXPLAIN" } as const;
+/** A read, or a lock, of every row under the directory. */
+const DIRECTORY_READ = /^SELECT path(?:, mtime_ms, byte_len)? FROM .*substr\(/s;
+
 for (const { adapter, url } of LEASE_BACKENDS) {
 	for (const indexed of adapter === "postgres" ? [true, false] : [true]) {
 		it.skipIf(!url)(
@@ -44,6 +48,11 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
 				const sent: SentStatement[] = [];
+				const plans = new Map<SentStatement, PlanRow[]>();
+				const planned =
+					adapter === "postgres"
+						? /^(SELECT path |SELECT path, |SELECT sha256, path |DELETE FROM |WITH gone )/
+						: DIRECTORY_READ;
 				let active = false;
 				const wrap = (client: SqlSessionStorageClient): SqlSessionStorageClient => {
 					const exec = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
@@ -55,8 +64,21 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 							}
 							if (adapter === "postgres" && query === "COMMIT")
 								await executor.unsafe("SELECT pg_catalog.pg_stat_force_next_flush()");
-							if (active) sent.push({ sql: query, values: [...(values ?? [])] });
-							return executor.unsafe(query, values);
+							if (!active) return executor.unsafe(query, values);
+							const statement: SentStatement = { sql: query, values: [...(values ?? [])] };
+							sent.push(statement);
+							// Asked in the statement's own transaction, as a plan depends on the rows there: after a read or a lock,
+							// whose rows are still there, and before a removal. After the delete MySQL can plan a scan of the few
+							// rows left, as it counts the removed rows it has not purged yet in the range.
+							const ask = async (): Promise<void> => {
+								const plan = await executor.unsafe(`${EXPLAIN[adapter]} ${query}`, values);
+								plans.set(statement, plan as PlanRow[]);
+							};
+							const removes = /^(DELETE|WITH) /.test(query);
+							if (planned.test(query) && removes) await ask();
+							const answer = await executor.unsafe(query, values);
+							if (planned.test(query) && !removes) await ask();
+							return answer;
 						},
 					});
 					return {
@@ -122,51 +144,31 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 						),
 					).toBe(true);
 				}
-				const rangeReads = sent.filter(
-					({ sql }) => /^SELECT path(?:, mtime_ms, byte_len)? FROM /.test(sql) && sql.includes("substr("),
-				);
+				const rangeReads = sent.filter(({ sql }) => DIRECTORY_READ.test(sql));
 				expect(rangeReads.length).toBeGreaterThan(0);
 				if (adapter === "postgres") {
 					for (const read of rangeReads) {
 						expect(read.sql).toContain('path COLLATE "C" >= ');
 						if (read.sql.startsWith("SELECT path, mtime_ms, byte_len ")) expect(read.values[0]).toBe(`${STEM}/`);
 					}
-					const queries = sent.filter(({ sql }) =>
-						/^(SELECT path |SELECT path, |SELECT sha256, path |DELETE FROM |WITH gone )/.test(sql),
-					);
-					const plans: Array<{ sql: string; scans: string[] }> = [];
-					const planner = new SQL({ url: db.dsn, max: 1 });
-					try {
-						for (const query of queries) {
-							const [row] = await planner.transaction(async transaction => {
-								await transaction.unsafe("SET LOCAL enable_seqscan = off");
-								return (await transaction.unsafe(`EXPLAIN (FORMAT JSON) ${query.sql}`, query.values)) as Array<{
-									"QUERY PLAN": unknown;
-								}>;
-							});
-							const value = row?.["QUERY PLAN"];
-							const [plan] = (typeof value === "string" ? JSON.parse(value) : value) as Array<{
-								Plan: PlanNode;
-							}>;
-							const found = scans(plan.Plan);
-							plans.push({
-								sql: query.sql,
-								scans: found.map(node => `${node["Node Type"]}:${node["Relation Name"] ?? node["Index Name"]}`),
-							});
-							expect(found.filter(node => indexed || node["Relation Name"] !== `${db.table}_parts`)).toEqual([]);
-						}
-					} finally {
-						await planner.end();
+					const found: Array<{ sql: string; scans: string[] }> = [];
+					for (const [{ sql }, [row]] of plans) {
+						const value = row?.["QUERY PLAN"];
+						const [plan] = (typeof value === "string" ? JSON.parse(value) : value) as Array<{ Plan: PlanNode }>;
+						const scanned = scans(plan.Plan);
+						found.push({
+							sql,
+							scans: scanned.map(node => `${node["Node Type"]}:${node["Relation Name"] ?? node["Index Name"]}`),
+						});
+						expect(scanned.filter(node => indexed || node["Relation Name"] !== `${db.table}_parts`)).toEqual([]);
 					}
 					if (!indexed)
-						expect(plans.some(plan => plan.scans.some(scan => scan.includes(`${db.table}_parts`)))).toBe(true);
-					console.log("DIRECTORY_PLANS", JSON.stringify({ indexed, plans, scanDeltas }));
+						expect(found.some(plan => plan.scans.some(scan => scan.includes(`${db.table}_parts`)))).toBe(true);
+					console.log("DIRECTORY_PLANS", JSON.stringify({ indexed, plans: found, scanDeltas }));
 				} else {
 					for (const query of rangeReads) {
-						const plan = await db.sql(
-							`${adapter === "sqlite" ? "EXPLAIN QUERY PLAN" : "EXPLAIN"} ${query.sql}`,
-							query.values,
-						);
+						const plan = plans.get(query) ?? [];
+						console.log("DIRECTORY_RANGE", adapter, JSON.stringify(plan));
 						if (adapter === "sqlite")
 							expect(
 								plan.some(
@@ -178,7 +180,6 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 							expect(
 								plan.some(row => row.key === "PRIMARY" && ["range", "index_merge"].includes(String(row.type))),
 							).toBe(true);
-						console.log("DIRECTORY_RANGE", adapter, JSON.stringify(plan));
 					}
 				}
 			},
