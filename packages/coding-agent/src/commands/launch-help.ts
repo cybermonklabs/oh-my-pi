@@ -69,7 +69,7 @@ export const launchHelp = {
 		}),
 		"allow-unleased-resume": Flags.boolean({
 			description:
-				"Resume on a session store that takes no ownership lease (Redis, a module's store), although another omp process could write the same session",
+				"Resume one session on a session store that takes no ownership lease (Redis, a module's store), although another omp process could write it: bare, the session this command opens; =<id>, that session alone",
 		}),
 		restore: Flags.string({
 			description:
