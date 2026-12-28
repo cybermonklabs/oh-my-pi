@@ -6,7 +6,13 @@ import { formatDuration } from "@oh-my-pi/pi-utils";
 import { ToolError } from "../tools/tool-errors";
 import { logger, untilAborted } from "@oh-my-pi/pi-utils";
 import { compileNotifyPattern } from "../async/notify";
-import { canonicalProjectDir, DaemonTimeoutError, daemonClient, probeDaemon } from "../daemon/client";
+import {
+	canonicalProjectDir,
+	DaemonTimeoutError,
+	daemonClient,
+	observeSharedDaemonClient,
+	probeDaemon,
+} from "../daemon/client";
 import { daemonDir, unitLogDir } from "../daemon/paths";
 import {
 	DAEMON_OUTPUT_PATTERN_FLAGS,
@@ -184,11 +190,23 @@ function trackUnownedLease(session: ToolSession, unit: UnitSnapshot): void {
 const liveServiceUnits = new Map<string, UnitSnapshot>();
 /** Unit ids a transition updated while a full listing was in flight: the listing's older snapshot must not undo it. */
 let unitsTouchedDuringListing: Set<string> | undefined;
-/** The client whose unit transitions update {@link liveServiceUnits}. */
+/** The client whose unit transitions update {@link liveServiceUnits}, and the release of that subscription. */
 let watchedClient: DaemonClient | undefined;
-/** A listing of the daemon's units in flight: until it answers, units this process has not seen may be live. */
+let unwatchBoard: (() => void) | undefined;
+/** Listings of the daemon's units in flight, and the startup probe: until they answer, units this process has not seen may be live. */
 let boardListings = 0;
 let boardSeeding = false;
+/** First and longest wait before a failed listing is tried again. */
+const INVENTORY_RETRY_MIN_MS = 250;
+const INVENTORY_RETRY_MAX_MS = 30_000;
+/**
+ * A listing failed and none has answered since: the daemon's inventory is unknown, so a unit this process has not
+ * seen may be live. Tried again through a probe, which never starts a daemon, until a listing answers, no daemon is
+ * found, or the followed client reconnects and lists again.
+ */
+let inventoryUnknown = false;
+let inventoryRetry: NodeJS.Timeout | undefined;
+let inventoryRetryMs = INVENTORY_RETRY_MIN_MS;
 
 function noteServiceUnit(unit: UnitSnapshot, removed = false): void {
 	if (unit.kind !== SERVICE_KIND || unit.scope.kind !== "project") return;
@@ -196,18 +214,32 @@ function noteServiceUnit(unit: UnitSnapshot, removed = false): void {
 	else liveServiceUnits.set(unit.id, unit);
 }
 
-/** Follow `client`'s unit transitions, and list its units again after it reconnects to a (possibly new) daemon. */
-function watchServiceBoard(client: DaemonClient): void {
-	if (watchedClient === client) return;
+/**
+ * Follow `client`'s unit transitions as an observer, which keeps no process alive, and list its units again after it
+ * reconnects to a (possibly new) daemon. True when `client` was not followed before: its units still need a listing.
+ */
+function watchServiceBoard(client: DaemonClient): boolean {
+	if (watchedClient === client) return false;
+	unwatchBoard?.();
 	watchedClient = client;
-	client.onUnit(event => {
-		unitsTouchedDuringListing?.add(event.unit.id);
-		noteServiceUnit(event.unit, event.removed);
-	});
-	client.onReconnect(() => {
+	// Another client can reach another daemon: what the previous one reported no longer stands.
+	liveServiceUnits.clear();
+	const offUnit = client.onUnit(
+		event => {
+			unitsTouchedDuringListing?.add(event.unit.id);
+			noteServiceUnit(event.unit, event.removed);
+		},
+		{ observer: true },
+	);
+	const offReconnect = client.onReconnect(() => {
 		liveServiceUnits.clear();
 		void listServiceBoard(client);
 	});
+	unwatchBoard = () => {
+		offUnit();
+		offReconnect();
+	};
+	return true;
 }
 
 async function listServiceBoard(client: DaemonClient): Promise<void> {
@@ -217,18 +249,67 @@ async function listServiceBoard(client: DaemonClient): Promise<void> {
 	try {
 		const { units } = await client.request({ op: "list", kind: SERVICE_KIND });
 		for (const unit of units) if (!touched.has(unit.id)) noteServiceUnit(unit);
+		inventoryKnown();
 	} catch (error) {
-		logger.warn("Failed to list the daemon's services for the actor's background work", { error: String(error) });
+		logger.warn("Failed to list the daemon's services for the actor's background work; trying again", {
+			error: String(error),
+		});
+		inventoryUnknown = true;
+		scheduleInventoryRetry();
 	} finally {
 		if (unitsTouchedDuringListing === touched) unitsTouchedDuringListing = undefined;
 		boardListings--;
 	}
 }
 
+function inventoryKnown(): void {
+	inventoryUnknown = false;
+	clearTimeout(inventoryRetry);
+	inventoryRetry = undefined;
+	inventoryRetryMs = INVENTORY_RETRY_MIN_MS;
+}
+
+function scheduleInventoryRetry(): void {
+	if (inventoryRetry) return;
+	const delay = inventoryRetryMs;
+	inventoryRetryMs = Math.min(delay * 2, INVENTORY_RETRY_MAX_MS);
+	inventoryRetry = setTimeout(() => {
+		inventoryRetry = undefined;
+		void retryInventory();
+	}, delay);
+	// The board observes; its retries never keep the process alive.
+	inventoryRetry.unref();
+}
+
+/** List the daemon's services again through a probe, which never starts a daemon: none answering holds none. */
+async function retryInventory(): Promise<void> {
+	if (!inventoryUnknown) return;
+	boardListings++;
+	try {
+		const probe = await probeDaemon();
+		if (!probe) {
+			liveServiceUnits.clear();
+			inventoryKnown();
+			return;
+		}
+		try {
+			await listServiceBoard(probe);
+		} finally {
+			probe.close();
+		}
+	} catch (error) {
+		logger.warn("Failed to probe the daemon for its services; trying again", { error: String(error) });
+		scheduleInventoryRetry();
+	} finally {
+		boardListings--;
+	}
+}
+
 /**
  * Learn the services a daemon already running on this machine holds, without starting one: after a cold resume, a
- * service an earlier process started can still run before any session of this process asks about it. Skipped while
- * a client's transitions already keep the count; the actor reads busy until the daemon answers or is found absent.
+ * service an earlier process started can still run before any session of this process asks about it, whether or not
+ * this session may launch services itself. Skipped while a client's transitions already keep the count; the actor
+ * reads busy until the daemon answers or is found absent.
  */
 export function seedServiceBoard(): void {
 	if (boardSeeding || watchedClient) return;
@@ -239,8 +320,7 @@ export function seedServiceBoard(): void {
 		if (!probe) return;
 		probe.close();
 		const client = await daemonClient();
-		watchServiceBoard(client);
-		await listServiceBoard(client);
+		if (watchServiceBoard(client)) await listServiceBoard(client);
 	})()
 		.catch(error => logger.warn("Failed to learn the daemon's running services", { error: String(error) }))
 		.finally(() => {
@@ -249,8 +329,19 @@ export function seedServiceBoard(): void {
 		});
 }
 
+// A daemon this process reaches later, through any path (a service, the shared browser, a module), is followed from
+// its first connection on.
+observeSharedDaemonClient(client => {
+	if (watchServiceBoard(client)) void listServiceBoard(client);
+});
+
+// A probe or listing in flight, or an unknown inventory, can hide a live unit: the actor reads busy meanwhile.
 joinActorWork({
-	actorWork: () => ({ busy: boardListings > 0, backgroundJobs: liveServiceUnits.size, wakeAt: undefined }),
+	actorWork: () => ({
+		busy: boardListings > 0 || inventoryUnknown,
+		backgroundJobs: liveServiceUnits.size,
+		wakeAt: undefined,
+	}),
 });
 
 function notifyListeners(session: ToolSession): void {

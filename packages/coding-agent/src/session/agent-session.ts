@@ -874,7 +874,6 @@ import {
 	cfgTodoEnabled,
 	NATIVE_TODO_BACKEND,
 	cfgToolsApproval,
-	cfgLaunchEnabled,
 } from "../tools/settings";
 import { cfgTtsrJudge } from "../export/ttsr-settings";
 
@@ -5032,8 +5031,9 @@ export class AgentSession implements SettingsScope, AgentViewSession, ActorWorkS
 		this.#watchModelAvailabilitySettings();
 		// Left only once disposal has finished: a disposing session's teardown is work of its actor.
 		this.#leaveActorWork = joinActorWork(this);
-		// The actor counts every live service of the daemon on this machine, an earlier process's included.
-		if (this.#ownedAsyncJobManager && cfgLaunchEnabled.get(this.settings)) seedServiceBoard();
+		// The actor counts every live service of the daemon on this machine, an earlier process's included, whether or
+		// not this session may launch services itself.
+		if (this.#ownedAsyncJobManager) seedServiceBoard();
 		// Last: makes the session addressable by its instance key (and, on a worker, published to main).
 		registerLocalSession(this);
 	}

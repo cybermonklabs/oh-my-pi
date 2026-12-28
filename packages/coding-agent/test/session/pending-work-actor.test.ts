@@ -32,6 +32,7 @@ import {
 	userMessage,
 	useSessionHarness,
 } from "../helpers/agent-session-8";
+import { until } from "../fixtures/daemon-proc-harness";
 
 const harness = useSessionHarness();
 const managers: AsyncJobManager[] = [];
@@ -49,10 +50,16 @@ function runnerFor(sessionManager: SessionManager): ExtensionRunner {
 }
 
 /**
- * A top-level session that owns `jobs`, and its extension context. Its own services are off, so it does not ask a
- * daemon on this machine for the services an earlier process left running (see the cold-resume test).
+ * Waits out the startup probe with which a top-level session asks the daemon on this machine (none in these tests)
+ * for the services an earlier process left running: the actor reads busy until it answers, and a later busy reading
+ * must come from the work under test.
  */
-function actor() {
+async function boardProbed(read: () => { turnRunning: boolean }): Promise<void> {
+	await until(() => (read().turnRunning ? undefined : true), "the service board's startup probe");
+}
+
+/** A top-level session that owns `jobs`, and its extension context, once its service board's startup probe ended. */
+async function actor() {
 	const jobs = new AsyncJobManager({});
 	managers.push(jobs);
 	const sessionManager = SessionManager.inMemory(harness.cwd);
@@ -62,7 +69,9 @@ function actor() {
 		settings: { "launch.enabled": false },
 		config: { extensionRunner: runner, ownedAsyncJobManager: jobs, agentId: "Main" },
 	});
-	return { jobs, session, ctx: runner.createContext() };
+	const ctx = runner.createContext();
+	await boardProbed(() => ctx.pendingWork());
+	return { jobs, session, ctx };
 }
 
 /** A subagent of `jobs`'s actor on this thread, with its own extension runner. */
@@ -89,7 +98,7 @@ async function settle(): Promise<void> {
 }
 
 it("reports an idle subagent's live timer as the actor's next wakeup", async () => {
-	const { jobs, ctx } = actor();
+	const { jobs, ctx } = await actor();
 	const { session: child, ctx: childCtx } = subagent(jobs);
 	ctx.setTimeout(() => {}, 120_000);
 	const before = Date.now();
@@ -109,7 +118,7 @@ it("reports an idle subagent's live timer as the actor's next wakeup", async () 
 });
 
 it("reports a subagent's own turn while the top-level session is idle", async () => {
-	const { jobs, ctx } = actor();
+	const { jobs, ctx } = await actor();
 	const started = Promise.withResolvers<void>();
 	const { session: child } = harness.create({
 		mock: {
@@ -133,7 +142,7 @@ it("reports a subagent's own turn while the top-level session is idle", async ()
 });
 
 it("counts a fired one-shot timer's callback as work until the promise it returned settles", async () => {
-	const { jobs, ctx } = actor();
+	const { jobs, ctx } = await actor();
 	const { ctx: childCtx } = subagent(jobs);
 	const began = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
@@ -154,7 +163,7 @@ it("counts a fired one-shot timer's callback as work until the promise it return
 });
 
 it("counts an interval's running callback as work and its next tick as the actor's wakeup", async () => {
-	const { jobs, ctx } = actor();
+	const { jobs, ctx } = await actor();
 	const { ctx: childCtx } = subagent(jobs);
 	const tick = Promise.withResolvers<number>();
 	const release = Promise.withResolvers<void>();
@@ -181,7 +190,7 @@ it("counts an interval's running callback as work and its next tick as the actor
 });
 
 it("keeps a disposing subagent busy until its teardown ends", async () => {
-	const { jobs, ctx } = actor();
+	const { jobs, ctx } = await actor();
 	const { session: child, runner, ctx: childCtx } = subagent(jobs);
 	const entered = Promise.withResolvers<void>();
 	const teardown = Promise.withResolvers<void>();
@@ -204,7 +213,7 @@ it("keeps a disposing subagent busy until its teardown ends", async () => {
 });
 
 it("counts a timer callback that outlives its subagent's disposal until it settles", async () => {
-	const { jobs, ctx } = actor();
+	const { jobs, ctx } = await actor();
 	const { session: child, ctx: childCtx } = subagent(jobs);
 	const began = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
@@ -226,7 +235,7 @@ it("counts a timer callback that outlives its subagent's disposal until it settl
 });
 
 it("counts a fired timer's callback as work until the promise-like value it returned settles", async () => {
-	const { jobs, ctx } = actor();
+	const { jobs, ctx } = await actor();
 	const { ctx: childCtx } = subagent(jobs);
 	const began = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
@@ -252,8 +261,64 @@ it("counts a fired timer's callback as work until the promise-like value it retu
 	expect(ctx.pendingWork()).toEqual({ turnRunning: false, backgroundJobs: 0, earliestWakeup: null });
 });
 
-it("reports a started prompt scheduler's next prompt as the actor's wakeup, and none before it starts", () => {
-	const { session, ctx } = actor();
+it("counts a returned thenable's work through the one then it gave, even if its then getter changes after one read", async () => {
+	const { jobs, ctx } = await actor();
+	const { ctx: childCtx } = subagent(jobs);
+	const began = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const returned = Promise.withResolvers<void>();
+	let reads = 0;
+	childCtx.setTimeout(() => {
+		const work = (async () => {
+			began.resolve();
+			await release.promise;
+			returned.resolve();
+		})();
+		// `Promise.resolve` reads `then` once and follows that function; a second read finds none.
+		return {
+			// oxlint-disable-next-line unicorn/no-thenable -- that thenable is the case under test
+			get then() {
+				reads++;
+				return reads === 1 ? work.then.bind(work) : undefined;
+			},
+		};
+	}, 1);
+	await began.promise;
+	await settle();
+	try {
+		expect(reads).toBe(1);
+		expect(ctx.pendingWork()).toEqual({ turnRunning: true, backgroundJobs: 0, earliestWakeup: null });
+	} finally {
+		release.resolve();
+	}
+	await returned.promise;
+	await settle();
+	expect(ctx.pendingWork()).toEqual({ turnRunning: false, backgroundJobs: 0, earliestWakeup: null });
+});
+
+it("reports a callback whose returned value's then getter throws as the callback's error, not as pending work", async () => {
+	const { jobs, ctx } = await actor();
+	const errors: string[] = [];
+	const { ctx: childCtx, runner } = subagent(jobs);
+	runner.onError(error => errors.push(error.error));
+	const ran = Promise.withResolvers<void>();
+	childCtx.setTimeout(() => {
+		ran.resolve();
+		return {
+			// oxlint-disable-next-line unicorn/no-thenable -- that thenable is the case under test
+			get then(): never {
+				throw new Error("then getter refused");
+			},
+		};
+	}, 1);
+	await ran.promise;
+	await settle();
+	expect(errors).toEqual(["then getter refused"]);
+	expect(ctx.pendingWork()).toEqual({ turnRunning: false, backgroundJobs: 0, earliestWakeup: null });
+});
+
+it("reports a started prompt scheduler's next prompt as the actor's wakeup, and none before it starts", async () => {
+	const { session, ctx } = await actor();
 	const due = Date.now() + 60_000;
 	const prompt = session.scheduledPrompts.add("wake", due);
 	// Inert until its host starts it: no timer is armed, so nothing wakes.
@@ -270,7 +335,7 @@ it("reports a started prompt scheduler's next prompt as the actor's wakeup, and 
 });
 
 it("reports a subagent's armed idle recap as the actor's wakeup", async () => {
-	const { jobs, ctx } = actor();
+	const { jobs, ctx } = await actor();
 	const { session: child, agent } = subagent(jobs, {
 		settings: { "recap.enabled": true, "recap.idleSeconds": 60 },
 	});
@@ -287,7 +352,7 @@ it("reports a subagent's armed idle recap as the actor's wakeup", async () => {
 });
 
 it("reports a subagent's armed idle compaction as the actor's wakeup", async () => {
-	const { jobs, ctx } = actor();
+	const { jobs, ctx } = await actor();
 	const { session: child, agent } = subagent(jobs, {
 		settings: {
 			"recap.enabled": false,
@@ -309,8 +374,8 @@ it("reports a subagent's armed idle compaction as the actor's wakeup", async () 
 	expect(wake).toBeLessThanOrEqual(after + 60_000);
 });
 
-it("reports a subagent's next cache warm as the actor's wakeup, before its cache entry expires", () => {
-	const { jobs, ctx } = actor();
+it("reports a subagent's next cache warm as the actor's wakeup, before its cache entry expires", async () => {
+	const { jobs, ctx } = await actor();
 	const warmer = new CacheWarmer({
 		stream: () => {
 			throw new Error("this test sends no warm request");
@@ -336,7 +401,7 @@ it("reports a subagent's next cache warm as the actor's wakeup, before its cache
 });
 
 it("counts a subagent's work after its turn until it settles", async () => {
-	const { jobs, ctx } = actor();
+	const { jobs, ctx } = await actor();
 	const { session: child } = subagent(jobs);
 	const tail = Promise.withResolvers<void>();
 	child.trackPostPromptTaskForTests(tail.promise);
@@ -361,7 +426,7 @@ function chatCompletion(text: string): string {
 }
 
 it("counts a model request in flight on this thread as work until its response ends, whoever sent it", async () => {
-	const { ctx } = actor();
+	const { ctx } = await actor();
 	const received = Promise.withResolvers<void>();
 	const respond = Promise.withResolvers<void>();
 	const server = Bun.serve({
@@ -420,6 +485,7 @@ it("counts an advisor's review as work after the turn it reviews has settled, un
 		mock: { responses: [{ content: ["answer"] }] },
 		config: { ownedAsyncJobManager: jobs, agentId: "Main", advisorStreamFn: heldReview },
 	});
+	await boardProbed(() => session.pendingWork());
 	settings.setModelRole("advisor", "anthropic/claude-sonnet-4-5");
 	expect(session.setAdvisorEnabled(true)).toBe(true);
 	await session.prompt("answer in one line");
@@ -436,7 +502,7 @@ it("counts an advisor's review as work after the turn it reviews has settled, un
 });
 
 it("counts a subagent's side turn as work until it settles", async () => {
-	const { jobs, ctx } = actor();
+	const { jobs, ctx } = await actor();
 	const started = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
 	const heldStream: StreamFn = () => {
@@ -466,7 +532,7 @@ it("counts a subagent's side turn as work until it settles", async () => {
 });
 
 it("counts a subagent's side turn as work while it still delivers output after the subagent's disposal", async () => {
-	const { jobs, ctx } = actor();
+	const { jobs, ctx } = await actor();
 	const delivering = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
 	const { session: child } = subagent(jobs, {
@@ -510,7 +576,7 @@ it("counts a subagent's side turn as work while it still delivers output after t
 });
 
 it("counts a subagent's manual compaction as work until it settles", async () => {
-	const { jobs, ctx } = actor();
+	const { jobs, ctx } = await actor();
 	const began = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
 	vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => {
@@ -540,7 +606,7 @@ it("counts a subagent's manual compaction as work until it settles", async () =>
 });
 
 it("counts the top-level session's own bash command as work until it ends", async () => {
-	const { session, ctx } = actor();
+	const { session, ctx } = await actor();
 	const output = Promise.withResolvers<void>();
 	const running = session.executeBash("echo started; sleep 30", () => output.resolve());
 	try {
@@ -555,7 +621,7 @@ it("counts the top-level session's own bash command as work until it ends", asyn
 });
 
 it("counts each live subagent worker thread as the actor's background work until the thread stops", async () => {
-	const { ctx } = actor();
+	const { ctx } = await actor();
 	expect(ctx.pendingWork().backgroundJobs).toBe(0);
 
 	const worker = new SubagentWorker();
@@ -647,7 +713,7 @@ it("counts a service an earlier process left running once the daemon on this mac
 });
 
 it("counts a running service held on a lease without an owner as the actor's background work until it ends", async () => {
-	const { jobs, ctx } = actor();
+	const { jobs, ctx } = await actor();
 	const proc = Bun.spawn(["sh", "-c", "exec sleep 60"], { stdout: "ignore", stderr: "ignore" });
 	const watcher = { ...serviceUnit("watcher", "child-session", "running"), pids: [proc.pid], owner: undefined };
 	const { client, transition } = daemonDouble(async operation => {
@@ -685,7 +751,7 @@ it("counts a running service held on a lease without an owner as the actor's bac
 });
 
 it("counts a live service a subagent owns as the actor's background work", async () => {
-	const { jobs, ctx } = actor();
+	const { jobs, ctx } = await actor();
 	let state: UnitSnapshot["state"] = "running";
 	vi.spyOn(daemonClient, "daemonClient").mockResolvedValue({
 		onCompletion: () => () => {},

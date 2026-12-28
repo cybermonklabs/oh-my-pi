@@ -45,6 +45,7 @@ import {
 	type DaemonResult,
 	type DaemonTunnel,
 	type DaemonUnitEvent,
+	type DaemonUnitSinkOptions,
 	type DaemonWelcome,
 	type OpenRequest,
 	type OpenResult,
@@ -441,6 +442,8 @@ class DaemonConnection implements DaemonClient {
 	readonly #completionSinks = new Map<string, (event: DaemonCompletionEvent) => Promise<void> | void>();
 	readonly #notifySinks = new Map<string, (event: DaemonNotifyEvent) => void>();
 	readonly #unitSinks = new Set<(event: DaemonUnitEvent) => void>();
+	/** Unit sinks that observe without owning: they neither ref the connection nor schedule a redial. */
+	readonly #observerUnitSinks = new Set<(event: DaemonUnitEvent) => void>();
 	readonly #reconnectSinks = new Set<() => void>();
 	/** Owners detached with `preservePending`: the daemon keeps their completions for a later replay. */
 	readonly #preservedOwners = new Set<string>();
@@ -672,12 +675,14 @@ class DaemonConnection implements DaemonClient {
 		};
 	}
 
-	onUnit(sink: (event: DaemonUnitEvent) => void): () => void {
-		this.#unitSinks.add(sink);
+	onUnit(sink: (event: DaemonUnitEvent) => void, options?: DaemonUnitSinkOptions): () => void {
+		const watching = this.#unitSinks.size > 0 || this.#observerUnitSinks.size > 0;
+		const sinks = options?.observer ? this.#observerUnitSinks : this.#unitSinks;
+		sinks.add(sink);
 		this.#updateRef();
-		if (this.#unitSinks.size === 1) this.#watch();
+		if (!watching) this.#watch();
 		return () => {
-			if (!this.#unitSinks.delete(sink)) return;
+			if (!sinks.delete(sink)) return;
 			this.#updateRef();
 			this.#cancelReconnectIfUnused();
 		};
@@ -705,6 +710,7 @@ class DaemonConnection implements DaemonClient {
 		this.#completionSinks.clear();
 		this.#notifySinks.clear();
 		this.#unitSinks.clear();
+		this.#observerUnitSinks.clear();
 		this.#reconnectSinks.clear();
 		this.#rejectPending(new Error("Daemon client closed"));
 	}
@@ -906,7 +912,7 @@ class DaemonConnection implements DaemonClient {
 			// A new connection: the daemon redelivers every pending completion of the owners.
 			this.#publishSubscription();
 		}
-		if (this.#unitSinks.size > 0) this.#watch();
+		if (this.#unitSinks.size > 0 || this.#observerUnitSinks.size > 0) this.#watch();
 		for (const sink of this.#reconnectSinks) {
 			try {
 				sink();
@@ -1101,7 +1107,7 @@ class DaemonConnection implements DaemonClient {
 				}
 				return;
 			case "unit":
-				for (const sink of this.#unitSinks) {
+				for (const sink of [...this.#unitSinks, ...this.#observerUnitSinks]) {
 					try {
 						sink(event);
 					} catch (error) {
@@ -1168,6 +1174,37 @@ class DaemonConnection implements DaemonClient {
 
 let shared: Promise<DaemonConnection> | undefined;
 let cancelExitCleanup: (() => void) | undefined;
+/** Observers of every process-shared client {@link daemonClient} connects, whatever path asked for it. */
+const sharedClientObservers = new Set<(client: DaemonClient) => void>();
+
+/**
+ * Call `observer` with each process-shared client {@link daemonClient} connects from now on, and with the one already
+ * connected or connecting, if any, until the returned release. A daemon that starts after the observer registers is
+ * seen through the first caller that connects to it, whichever module that is. A client still connecting when the
+ * observer registers can reach it twice, so the observer must be idempotent per client.
+ */
+export function observeSharedDaemonClient(observer: (client: DaemonClient) => void): () => void {
+	sharedClientObservers.add(observer);
+	shared?.then(
+		client => {
+			if (sharedClientObservers.has(observer)) observer(client);
+		},
+		() => {},
+	);
+	return () => {
+		sharedClientObservers.delete(observer);
+	};
+}
+
+function notifySharedClientObservers(client: DaemonConnection): void {
+	for (const observer of sharedClientObservers) {
+		try {
+			observer(client);
+		} catch (error) {
+			logger.warn("Shared daemon client observer failed", { error: toError(error).message });
+		}
+	}
+}
 
 /**
  * Process-shared daemon client; spawns the daemon if absent and upgrades an older one.
@@ -1182,7 +1219,10 @@ export function daemonClient(mode?: "startup-only"): Promise<DaemonClient> {
 		pending.catch(() => client.close());
 	} else {
 		shared = pending;
-		pending.then(bindBoardEntries, () => {});
+		pending.then(client => {
+			bindBoardEntries(client);
+			notifySharedClientObservers(client);
+		}, () => {});
 		pending.catch(() => {
 			client.close();
 			if (shared === pending) shared = undefined;

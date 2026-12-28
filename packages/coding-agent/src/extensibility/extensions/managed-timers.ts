@@ -98,15 +98,27 @@ export class ManagedTimers implements ActorWorkSource {
 		return ms >= 1 && ms <= 2_147_483_647 ? Math.trunc(ms) : 1;
 	}
 
-	/** Busy from the callback's entry until it returns, or until the promise-like value it returned settles. */
+	/**
+	 * Busy from the callback's entry until it returns, or until the promise-like value it returned settles. The value's
+	 * `then` is read once and that one function assimilates it, as `Promise.resolve` would: a getter that answers
+	 * differently on a second read cannot end the work early. A `then` getter that throws is the callback's error.
+	 */
 	#run(kind: "interval" | "timeout", callback: (...args: unknown[]) => void, args: unknown[]): void {
 		this.#running++;
 		let pending = false;
 		try {
 			const result = callback(...args) as unknown;
-			if (isPromiseLike(result)) {
+			const then = thenOf(result);
+			if (then) {
 				pending = true;
-				Promise.resolve(result)
+				const settled = Promise.withResolvers<unknown>();
+				try {
+					then.call(result, settled.resolve, settled.reject);
+				} catch (err) {
+					// As in a promise's resolution: a throw after the value settled changes nothing.
+					settled.reject(err);
+				}
+				settled.promise
 					.catch((err: unknown) => this.#report(kind, err))
 					.finally(() => {
 						this.#running--;
@@ -139,11 +151,12 @@ export class ManagedTimers implements ActorWorkSource {
 	}
 }
 
-function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
-	return (
-		(typeof value === "object" || typeof value === "function") &&
-		value !== null &&
-		"then" in value &&
-		typeof value.then === "function"
-	);
+type Then = (onFulfilled: (value: unknown) => void, onRejected: (reason: unknown) => void) => unknown;
+
+/** `value`'s `then` when it is a function, read exactly once; undefined for anything that is not promise-like. */
+function thenOf(value: unknown): Then | undefined {
+	if ((typeof value !== "object" && typeof value !== "function") || value === null) return undefined;
+	if (!("then" in value)) return undefined;
+	const then: unknown = value.then;
+	return typeof then === "function" ? (then as Then) : undefined;
 }
