@@ -67,6 +67,8 @@ const REF_DELETE = /^DELETE FROM \S*_refs WHERE path = /;
 const BLOB_SHARE_LOCK = /^SELECT sha256 FROM \S*_blobs WHERE .* (?:FOR SHARE|LOCK IN SHARE MODE)$/;
 /** An exclusive lock on blob rows. */
 const BLOB_EXCLUSIVE_LOCK = /^SELECT sha256 FROM \S*_blobs WHERE .* FOR UPDATE$/;
+/** The index hint of a directory delete's lock of session rows on MySQL and MariaDB, as a pattern. */
+const FORCED = "(?: FORCE INDEX \\(PRIMARY\\))?";
 
 function sha256(data: Buffer): string {
 	return new Bun.SHA256().update(data).digest("hex");
@@ -2807,7 +2809,7 @@ describe("session blobs in the SQL session storage", () => {
 						wrap: client => {
 							gate = gatedClient(
 								deadlockLog(client, deadlocks),
-								new RegExp(`^SELECT path FROM \\S*\\b${db.table}\\b WHERE path IN \\(.*FOR UPDATE$`),
+								new RegExp(`^SELECT path FROM \\S*\\b${db.table}\\b${FORCED} WHERE path IN \\(.*FOR UPDATE$`),
 								"after",
 							);
 							return gate.client;
@@ -3103,7 +3105,7 @@ describe("session blobs in the SQL session storage", () => {
 						wrap: client => {
 							gate = gatedClient(
 								client,
-								new RegExp(`^SELECT path FROM \\S*\\b${db.table} WHERE path IN \\(.* FOR UPDATE$`),
+								new RegExp(`^SELECT path FROM \\S*\\b${db.table}${FORCED} WHERE path IN \\(.* FOR UPDATE$`),
 							);
 							return gate.client;
 						},

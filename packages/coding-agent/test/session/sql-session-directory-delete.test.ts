@@ -37,6 +37,23 @@ function scans(node: PlanNode): PlanNode[] {
 	];
 }
 
+/** `client`, which also records each statement `match` finds, with its values, into `into`. */
+function recording(client: SqlSessionStorageClient, match: RegExp, into: SentStatement[]): SqlSessionStorageClient {
+	const exec = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+		unsafe(query, values) {
+			if (match.test(query)) into.push({ sql: query, values: [...(values ?? [])] });
+			return executor.unsafe(query, values);
+		},
+	});
+	return {
+		options: client.options,
+		unsafe: (query, values) => exec(client).unsafe(query, values),
+		transaction: callback => client.transaction(transaction => callback(exec(transaction))),
+		end: () => client.end?.() ?? Promise.resolve(),
+		...reserveWrapped(client, exec),
+	};
+}
+
 for (const { adapter, url } of LEASE_BACKENDS) {
 	for (const indexed of adapter === "postgres" ? [true, false] : [true]) {
 		it.skipIf(!url)(
@@ -186,6 +203,80 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		);
 	}
 }
+
+// On MySQL and MariaDB a directory delete's lock takes the directory's key range, and no row outside it, also after a
+// large delete under the directory. Until InnoDB's purge removes deleted rows, its estimate of a key range still
+// counts them, while the table's statistics leave them out, so a scan of the whole primary key looks cheaper than the
+// range: planned so, the lock takes every row of the table, and a write to any other session waits for the delete to
+// commit. Here a snapshot, open on another connection from before the large delete to the end, keeps purge from
+// removing the deleted rows, and ANALYZE TABLE brings the statistics up to date at once, as InnoDB's own
+// recalculation does in the background after so many changed rows.
+it.skipIf(!process.env.OMP_TEST_SQL_MYSQL_URL)(
+	"a directory delete after a large delete under its directory locks no row outside the directory, on mysql",
+	async () => {
+		await using db = await openLeaseDb("mysql", process.env.OMP_TEST_SQL_MYSQL_URL ?? "");
+		const lockRead = /^SELECT path FROM .* OR \(.*\) ORDER BY path FOR UPDATE$/;
+		const locks: SentStatement[] = [];
+		let gate: GatedClient | undefined;
+		const deleter = await db.open({
+			claims: false,
+			wrap: client => {
+				gate = gatedClient(recording(client, lockRead, locks), lockRead);
+				return gate.client;
+			},
+		});
+		if (!gate) throw new Error("the deleting store's client was not gated");
+		// Another session, whose row sorts before the directory's range.
+		const otherId = "01a1f600-0000-7000-8000-00000000000b";
+		const other = `/sessions/o/2026-12-05T00-00-00-000Z_${otherId}.jsonl`;
+		await deleter.writeText(other, transcript(otherId, "kept"));
+		for (const file of [FILE, ...UNDER]) await deleter.writeText(file, transcript(ID, "kept"));
+		await deleter.drain();
+		const gone = Array.from({ length: 400 }, (_, index) => `${STEM}/gone/${String(index).padStart(3, "0")}.jsonl`);
+		const rows = gone.map((_, index) => `(@${index + 1}, '', 0, 0)`).join(", ");
+		await db.sql(`INSERT INTO ${db.table} (path, content, mtime_ms, byte_len) VALUES ${rows}`, gone);
+		const reader = new SQL({ url: db.dsn, max: 1 });
+		const writer = new SQL({ url: db.dsn, max: 1 });
+		const snapshot = await reader.reserve();
+		try {
+			await snapshot.unsafe("START TRANSACTION WITH CONSISTENT SNAPSHOT");
+			await db.sql(`DELETE FROM ${db.table} WHERE path >= @1 AND path < @2`, [`${STEM}/gone/`, `${STEM}/gone0`]);
+			await db.sql(`ANALYZE TABLE ${db.table}`);
+			// A write that waits for a lock fails after 2 s; one that takes no lock of the delete's commits at once.
+			await writer.unsafe("SET SESSION innodb_lock_wait_timeout = 2");
+			gate.close();
+			const deleting = deleter.deleteSessionWithArtifacts(FILE);
+			let reached = "";
+			let write = "";
+			let plans: Record<string, unknown> = {};
+			try {
+				reached = await Promise.race([gate.paused().then(() => "locked"), deleting.then(() => "finished")]);
+				const [lock] = locks;
+				if (reached === "locked" && lock) {
+					// The plan of the lock as the store sent it, and without the index hint: logged, not asserted.
+					plans = {
+						sent: await db.sql(`EXPLAIN ${lock.sql}`, lock.values),
+						unhinted: await db.sql(`EXPLAIN ${lock.sql.replace(" FORCE INDEX (PRIMARY)", "")}`, lock.values),
+					};
+					const update = `UPDATE ${db.table} SET mtime_ms = mtime_ms + 1 WHERE path = ?`;
+					write = await writer.unsafe(update, [other]).then(() => "committed", String);
+				}
+			} finally {
+				gate.open();
+			}
+			await deleting;
+			console.log("LARGE_DELETE_LOCK", JSON.stringify({ reached, write, plans }));
+			expect({ reached, write }).toEqual({ reached: "locked", write: "committed" });
+			expect(await db.paths()).toEqual([other]);
+		} finally {
+			await snapshot.unsafe("COMMIT").catch(() => undefined);
+			snapshot.release();
+			await reader.end();
+			await writer.end();
+		}
+	},
+	60_000,
+);
 
 for (const indexed of [true, false]) {
 	it.skipIf(!process.env.OMP_TEST_SQL_POSTGRES_URL)(
