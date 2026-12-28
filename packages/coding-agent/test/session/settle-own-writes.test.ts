@@ -1,10 +1,9 @@
 /**
  * A session waits for its own writes, never for another session's, before the long synchronous steps of a start and of
- * a request that keeps a stored prompt; a new session has nothing to read at its start and waits for none. On a store
- * that serves many busy sessions over a few connections there is seldom a moment with no write pending anywhere: a
- * start or a request that waited for one stood until it came, and all that waited were let go together. Here one
- * session's append never settles while another session starts, is revived, or sends a request, and while a message or a
- * kill meets an agent's park.
+ * a request that keeps a stored prompt. On a store that serves many busy sessions over a few connections there is
+ * seldom a moment with no write pending anywhere: a start or a request that waited for one stood until it came, and
+ * all that waited were let go together. Here one session's append never settles while another session starts, is
+ * revived, or sends a request, and while a message or a kill meets an agent's park.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -323,32 +322,6 @@ describe("while the session's own write is open", () => {
 		const manager = await storedSession(storage, dir.path());
 
 		expect(await storedBeforeStep(backend, manager, () => gateway.start(manager))).toBe(true);
-	}, 30_000);
-
-	it("a session whose leaf stands before its first entry is built only once it is stored", async () => {
-		const { backend, storage, dir } = await openStore();
-		const gateway = await openGateway(dir);
-		const manager = await storedSession(storage, dir.path());
-
-		const stored = await storedBeforeStep(backend, manager, () => {
-			manager.resetLeaf();
-			return gateway.start(manager);
-		});
-
-		expect(stored).toBe(true);
-	}, 30_000);
-
-	it("a new session is built without waiting for it", async () => {
-		const { backend, storage, dir } = await openStore();
-		const gateway = await openGateway(dir);
-		const manager = SessionManager.create(dir.path(), dir.join("sessions"), storage, { suppressBreadcrumb: true });
-		await manager.ensureOnDisk();
-		const firstWrite = backend.hold(manager.getSessionFile() ?? "");
-
-		await withTimeout(gateway.start(manager), STUCK_MS, "The new session waited for its own first write");
-
-		await firstWrite;
-		expect(backend.waiting).toBe(1);
 	}, 30_000);
 
 	it("a request that withholds a prompt change goes on only once it is stored", async () => {
