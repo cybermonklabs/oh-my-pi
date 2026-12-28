@@ -484,30 +484,34 @@ export function buildJobResult(
 	// claims below, which drop the queued pushes they supersede.
 	const heldBefore = new Map<string, ResultClaimHolder>();
 	for (const job of uniqueJobs) {
-		const holder = manager.resultClaimHolder(job.id);
+		const holder = manager.resultClaimHolder(job.id, job.registration);
 		if (holder !== undefined) heldBefore.set(job.id, holder);
 	}
 	const watchedByWait = new Set(
 		op === "wait"
-			? uniqueJobs.filter(job => !heldBefore.has(job.id) && manager.isDeliverySuppressed(job.id)).map(job => job.id)
+			? uniqueJobs
+					.filter(job => !heldBefore.has(job.id) && manager.isDeliverySuppressed(job.id, job.registration))
+					.map(job => job.id)
 			: [],
 	);
 	// Take the claim on each settled result for the caller's conversation BEFORE anything is built from it: of every
 	// route that hands a result over (another `wait`, a kill, the marked IRC report, the completion push) exactly
 	// one gets it, and the payload this call shows is only what its claim returned. A result bound to another
 	// conversation of the caller's name, or asked for by a turn a leaf move took off the caller's branch, is
-	// neither claimed nor shown.
+	// neither claimed nor shown. The claim names the registration the caller tracked: a later job under the id is
+	// not its result, and a result whose row is gone is claimed where a pending delivery kept it, or not at all.
 	const payloads = new Map<string, JobResultPayload>();
 	const refused = new Map<string, ResultRefusal>();
 	for (const job of uniqueJobs) {
 		const row = manager.getJob(job.id);
-		if (!row || row.status === "running") continue;
+		const status = row?.registration === job.registration || job.registration === undefined ? row?.status : undefined;
+		if ((status ?? job.status) === "running") continue;
 		const claim = manager.claimResult(
-			{ id: row.id, registration: row.registration },
+			{ id: job.id, registration: job.registration ?? row?.registration },
 			{ route: "snapshot", ...viewer },
 		);
-		if (claim.won) payloads.set(row.id, claim.payload);
-		else refused.set(row.id, claim.reason);
+		if (claim.won) payloads.set(job.id, claim.payload);
+		else refused.set(job.id, claim.reason);
 	}
 	const snapshot = snapshotJobs(session, uniqueJobs, payloads);
 	// The jobs not the caller's conversation's. A running one bound to another conversation is listed as moved too:
@@ -528,6 +532,14 @@ export function buildJobResult(
 		}
 	}
 	const jobResults = snapshot.filter(job => !away.has(job.id));
+	// A settled result this call tracked whose claim found no row and no delivery that kept it: dropped, never
+	// delivered here or anywhere this call can name. Reported as an error, never as handed over. An owner's cancel
+	// had no result to lose.
+	const lost = new Set(
+		uniqueJobs
+			.filter(job => refused.get(job.id) === "gone" && (job.status !== "cancelled" || job.cancelledByRun))
+			.map(job => job.id),
+	);
 
 	// Read AFTER the claims: a snapshot's claim is what supersedes a queued push,
 	// so reading before it would always miss the jobs this snapshot handed over
@@ -571,7 +583,12 @@ export function buildJobResult(
 			}
 			// A cancellation the job's own run reported is delivered, as a failure is, so it has a delivery line;
 			// a cancel the owner asked for delivers nothing.
-			if (j.status !== "cancelled" || j.cancelledByRun) {
+			if (lost.has(j.id)) {
+				const surface = op === "wait" ? "this wait" : "this call";
+				lines.push(
+					`Delivery: failed — its result was dropped before ${surface} could take it (its row is gone and no delivery carries it); nothing was delivered.`,
+				);
+			} else if (j.status !== "cancelled" || j.cancelledByRun) {
 				lines.push(
 					describeDelivery(
 						j,
@@ -641,6 +658,7 @@ export function buildJobResult(
 	return {
 		content: [{ type: "text", text: lines.join("\n").trimEnd() }],
 		details,
+		...(lost.size > 0 ? { isError: true } : {}),
 		// A wait where everything is still running carries no new information
 		// once a later wait exists — same predicate the TUI uses to displace
 		// stale waiting frames. A job that moved to another conversation is news.

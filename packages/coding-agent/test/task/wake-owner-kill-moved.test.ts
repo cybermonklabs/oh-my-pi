@@ -314,3 +314,35 @@ it.each(["waiter aborts", "waiter accepts"] as const)(
 	},
 	20_000,
 );
+
+/**
+ * A committed `/new` retires what the conversation it left still holds: a completed job a live `wait` watches, bound
+ * to no entry, is not kept for that wait, so the replacement's `proc://` neither shows its result nor finds its row.
+ */
+it("a committed /new cannot expose a watched, unbound result from the previous conversation through proc", async () => {
+	const manager = new AsyncJobManager({ retentionMs: 60_000 });
+	const main = await parentSession(manager, "owner before new");
+	const original = main.instanceId;
+	const release = Promise.withResolvers<string>();
+	const id = manager.register("task", "prior conversation work", () => release.promise, { ownerId: parent });
+	manager.watchJobs([id]);
+	try {
+		release.resolve(marker);
+		await manager.getJob(id)?.promise;
+		expect(manager.getJob(id)?.status).toBe("completed");
+		expect(await main.newSession()).toBe(true);
+		expect(main.instanceId).not.toBe(original);
+		const inspected = await new ProcProtocolHandler()
+			.resolve(parseInternalUrl(`proc://${id}`), { session: ownerToolSession(main, manager) })
+			.then(
+				resource => resource.content,
+				error => String(error),
+			);
+		console.log(`replacement proc: ${JSON.stringify({ row: manager.getJob(id)?.status, inspected })}`);
+		expect(inspected).not.toContain(marker);
+		expect(manager.getJob(id)).toBeUndefined();
+	} finally {
+		manager.unwatchJobs([id]);
+		await manager.dispose({ timeoutMs: 1_000 });
+	}
+});

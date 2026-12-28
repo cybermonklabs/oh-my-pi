@@ -6324,7 +6324,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * cleans up its own background work without touching its parent's jobs.
 	 *
 	 * Cleanup runs against this session's scoped manager: running jobs are
-	 * cancelled, finished rows are evicted with their pending deliveries, and any
+	 * cancelled, then every registration the agent holds is retired
+	 * ({@link AsyncJobManagerApi.retireRegistrations}): finished rows go at once, a
+	 * row a live `wait` watches too, with their queued and parked deliveries, and any
 	 * async-result follow-up already queued for injection is dropped. Subagents have
 	 * unique agent ids and inherit the parent's manager to clean up their own
 	 * jobs. A secondary in-process top-level session gets no scoped manager,
@@ -6346,7 +6348,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		WorkPoolRegistry.global().releaseOwner(this.#agentId);
 		const manager = this.#asyncJobManager;
 		manager?.cancelAll({ ownerId: this.#agentId }, reason);
-		manager?.evictCompletedJobs({ ownerId: this.#agentId });
+		// Retired, not only evicted: a watched row is not held for its wait, and a parked delivery carries its result to
+		// no one, so the next conversation can neither read (`proc://`) nor receive a result of the one left.
+		if (manager) manager.retireRegistrations(manager.getOwnedRegistrations(this.#agentId), this.#agentId, reason);
 		// Invalidate this owner's in-flight/drained deliveries against the new
 		// generation, then drop any async-result follow-up already queued, so a
 		// prior session's background result cannot inject into the next transcript.

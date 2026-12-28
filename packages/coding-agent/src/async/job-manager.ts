@@ -807,6 +807,12 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	readonly #supersededDeliveries = new Set<string>();
 	readonly #watchedJobs = new Set<string>();
 	/**
+	 * Evictions of settled rows a live `wait` watches, held until the watch ends, with the delay each takes then
+	 * (`"now"` for one already due). A watched row is a delivery still pending, its push held for the wait, so neither
+	 * retention nor {@link evictCompletedJobs} drops it under the wait: the wait's claim finds the row, not `gone`.
+	 */
+	readonly #evictionsAfterWatch = new Map<string, number | "now">();
+	/**
 	 * The claims taken on settled results, by job id ({@link AsyncJobManagerApi.claimResult}): one per row, dropped
 	 * with the row or when a route hands it back.
 	 */
@@ -1209,7 +1215,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	/**
 	 * Stop watching jobs. Settled jobs whose delivery was skipped while watched and not consumed are re-enqueued: a
 	 * completion, a failure, and a cancellation the job's own run reported ({@link AsyncJob.cancelledByRun}). A
-	 * cancellation the owner asked for stays silent, as it does when nothing watched the job.
+	 * cancellation the owner asked for stays silent, as it does when nothing watched the job. An eviction the watch
+	 * held runs then ({@link #evictionsAfterWatch}), after the re-enqueue, so a result the wait left keeps its delivery.
 	 */
 	unwatchJobs(jobIds: string[]): number {
 		const uniqueJobIds = Array.from(new Set(jobIds.map(id => id.trim()).filter(id => id.length > 0)));
@@ -1219,11 +1226,20 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			removed += 1;
 			const job = this.#jobs.get(jobId);
 			const owed = job?.status === "completed" || job?.status === "failed" || job?.cancelledByRun === true;
-			if (!job || !owed) continue;
-			if (this.isDeliverySuppressed(jobId) || this.#claims.has(jobId)) continue;
-			if (!this.#hasPendingDelivery(job)) {
+			if (
+				job &&
+				owed &&
+				!this.isDeliverySuppressed(jobId) &&
+				!this.#claims.has(jobId) &&
+				!this.#hasPendingDelivery(job)
+			) {
 				this.#enqueueDelivery(job, job.status === "completed" ? (job.resultText ?? "") : (job.errorText ?? ""));
 			}
+			const held = this.#evictionsAfterWatch.get(jobId);
+			if (held === undefined) continue;
+			this.#evictionsAfterWatch.delete(jobId);
+			if (held === "now") this.#evictJob(jobId);
+			else this.#scheduleEviction(jobId, held);
 		}
 		return removed;
 	}
@@ -1538,6 +1554,11 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		for (const job of this.#filterJobs(this.#jobs.values(), filter)) {
 			if (job.status !== "completed" && job.status !== "failed") continue;
 			this.acknowledgeDeliveries([job.id]);
+			// A row a live `wait` watches goes when the watch ends: the wait takes its result first.
+			if (this.#watchedJobs.has(job.id)) {
+				this.#evictionsAfterWatch.set(job.id, "now");
+				continue;
+			}
 			if (this.#evictJob(job.id)) evicted += 1;
 		}
 		return evicted;
@@ -1737,6 +1758,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		this.#suppressedDeliveries.clear();
 		this.#supersededDeliveries.clear();
 		this.#watchedJobs.clear();
+		this.#evictionsAfterWatch.clear();
 		this.#claims.clear();
 		this.#releasedForegroundJobs.clear();
 		this.#deliverySinks.clear();
@@ -1919,6 +1941,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		this.#suppressedDeliveries.delete(jobId);
 		this.#supersededDeliveries.delete(jobId);
 		this.#watchedJobs.delete(jobId);
+		this.#evictionsAfterWatch.delete(jobId);
 		this.#claims.delete(jobId);
 		const job = this.#jobs.get(jobId);
 		if (job) {
@@ -1967,6 +1990,15 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 */
 	#scheduleEviction(jobId: string, delayMs: number = this.#retentionMs): void {
 		if (this.#disposed) return;
+		// A row a live `wait` watches is held for it: the eviction waits for the watch to end (`unwatchJobs`).
+		if (this.#watchedJobs.has(jobId)) {
+			clearTimeout(this.#evictionTimers.get(jobId));
+			this.#evictionTimers.delete(jobId);
+			if (this.#evictionsAfterWatch.get(jobId) !== "now") {
+				this.#evictionsAfterWatch.set(jobId, this.#retentionMs <= 0 ? "now" : delayMs);
+			}
+			return;
+		}
 		if (this.#retentionMs <= 0) {
 			this.#evictJob(jobId);
 			return;
@@ -1974,6 +2006,11 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		const delay = Math.max(0, Math.min(this.#retentionMs, delayMs));
 		clearTimeout(this.#evictionTimers.get(jobId));
 		const timer = setTimeout(() => {
+			if (this.#watchedJobs.has(jobId)) {
+				this.#evictionTimers.delete(jobId);
+				this.#evictionsAfterWatch.set(jobId, "now");
+				return;
+			}
 			// Only the in-flight delivery of this row's own registration holds the row.
 			const row = this.#jobs.get(jobId);
 			const inFlight = row
