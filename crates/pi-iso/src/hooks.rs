@@ -199,6 +199,9 @@ fn interpreter(hook: &Path) -> Option<PathBuf> {
 /// argument as an escape, and cannot open a `\\?\` path.
 #[cfg(windows)]
 fn script_argument(hook: &Path) -> PathBuf {
+	if !hook.as_os_str().is_empty() {
+		return hook.to_path_buf();
+	}
 	let Some(text) = hook.to_str() else {
 		return hook.to_path_buf();
 	};
