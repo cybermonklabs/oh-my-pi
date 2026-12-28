@@ -40,19 +40,19 @@ const READ_BACK_SPREAD_MS = 3000;
 const STUCK_MS = 10_000;
 
 /**
- * A {@link MemoryBackend} whose appends to one path wait until they are let go. It lists what it holds and reads
+ * A {@link MemoryBackend} whose writes to one path wait until they are let go. It lists what it holds and reads
  * slices of it, as a start and a revive load the index and read a transcript's head.
  */
-class HeldAppendsBackend extends MemoryBackend {
+class HeldWritesBackend extends MemoryBackend {
 	#held: string | undefined;
 	#gate = Promise.withResolvers<void>();
 	#reached = Promise.withResolvers<void>();
-	/** Appends that wait now. */
+	/** Writes that wait now. */
 	waiting = 0;
 	/** The backend takes no whole write, as a store that is away. */
 	away = false;
 
-	/** Holds the appends to `path` from now on; resolves once one waits. */
+	/** Holds the writes to `path` from now on; resolves once one waits. */
 	hold(path: string): Promise<void> {
 		this.#held = path;
 		this.#gate = Promise.withResolvers<void>();
@@ -84,22 +84,26 @@ class HeldAppendsBackend extends MemoryBackend {
 
 	override async writeFull(path: string, content: string): Promise<void> {
 		if (this.away) throw storeUnavailable("the store is away");
+		await this.#passes(path);
 		await super.writeFull(path, content);
 	}
 
 	override async append(path: string, line: string): Promise<void> {
-		if (path === this.#held) {
-			this.waiting++;
-			this.#reached.resolve();
-			await this.#gate.promise;
-			this.waiting--;
-		}
+		await this.#passes(path);
 		await super.append(path, line);
+	}
+
+	async #passes(path: string): Promise<void> {
+		if (path !== this.#held) return;
+		this.waiting++;
+		this.#reached.resolve();
+		await this.#gate.promise;
+		this.waiting--;
 	}
 }
 
 const cleanups: Array<() => unknown> = [];
-let store: HeldAppendsBackend | undefined;
+let store: HeldWritesBackend | undefined;
 
 afterEach(async () => {
 	// First: disposing a session waits until the whole store has no write pending.
@@ -108,10 +112,10 @@ afterEach(async () => {
 	vi.restoreAllMocks();
 });
 
-async function openStore(): Promise<{ backend: HeldAppendsBackend; storage: IndexedSessionStorage; dir: TempDir }> {
+async function openStore(): Promise<{ backend: HeldWritesBackend; storage: IndexedSessionStorage; dir: TempDir }> {
 	const dir = TempDir.createSync("@omp-settle-own-writes-");
 	cleanups.push(() => dir.remove());
-	const backend = new HeldAppendsBackend();
+	const backend = new HeldWritesBackend();
 	store = backend;
 	const storage = new IndexedSessionStorage(backend);
 	await storage.refresh();
@@ -128,7 +132,7 @@ async function storedSession(storage: IndexedSessionStorage, dir: string): Promi
 }
 
 /** Makes an append of `manager`'s wait in the store until the test ends, or until the backend lets it go. */
-async function leaveAppendOpen(backend: HeldAppendsBackend, manager: SessionManager): Promise<void> {
+async function leaveAppendOpen(backend: HeldWritesBackend, manager: SessionManager): Promise<void> {
 	const file = manager.getSessionFile();
 	if (!file) throw new Error("Expected a session file");
 	const waits = backend.hold(file);
@@ -290,7 +294,7 @@ describe("while the session's own write is open", () => {
 	 * without waiting. Answers whether the append was stored by the time `step` went on past that wait.
 	 */
 	async function storedBeforeStep(
-		backend: HeldAppendsBackend,
+		backend: HeldWritesBackend,
 		manager: SessionManager,
 		step: () => Promise<unknown>,
 	): Promise<boolean> {
@@ -331,6 +335,26 @@ describe("while the session's own write is open", () => {
 		expect(await storedBeforeStep(backend, manager, () => session.prompt("second"))).toBe(true);
 		expect(gateway.requests).toHaveLength(2);
 	}, 30_000);
+
+	// The first write of a session is a whole one that the storage only queues: no append's confirmation tells of it.
+	it.each([
+		["settleOwnWrites()", (manager: SessionManager) => manager.settleOwnWrites()],
+		["flush() for the own writes", (manager: SessionManager) => manager.flush({ ownWrites: true })],
+	] as const)("%s waits for a whole write that is queued", async (_name, settle) => {
+		const { backend, storage, dir } = await openStore();
+		const manager = SessionManager.create(dir.path(), dir.join("sessions"), storage, { suppressBreadcrumb: true });
+		const file = manager.getSessionFile() ?? "";
+		const waits = backend.hold(file);
+		manager.appendMessage({ role: "user", content: "first question", timestamp: Date.now() });
+		manager.appendMessage(createAssistantMessage("first answer"));
+		await waits;
+		expect(backend.sessions.has(file)).toBe(false);
+
+		const storedOnceSettled = settle(manager).then(() => backend.sessions.has(file));
+		setImmediate(() => backend.release());
+
+		expect(await storedOnceSettled).toBe(true);
+	});
 
 	it("a park lets the session go only once it is stored", async () => {
 		const { backend, storage } = await openStore();
