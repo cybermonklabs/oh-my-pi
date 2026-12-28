@@ -9,7 +9,8 @@
 import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { errorCode, ioRefusal, type NsRefusal } from "./errors";
+import { activeAnchor, type ReservationBinding } from "./anchor";
+import { errorCode, ioRefusal, isRefusal, type NsRefusal } from "./errors";
 import { type NamePolicy, NS_DIR, nsPath } from "./names";
 import { type FileIdentity, journalNsNative, type NsDirectoryHandle } from "./native";
 
@@ -34,6 +35,8 @@ export interface Registry {
 	readonly state: "initializing" | "ready";
 	readonly allocationLog: FileIdentity;
 	readonly customJournals: readonly string[];
+	/** The host reservation anchor this directory was activated against (design N1). */
+	readonly reservation: ReservationBinding;
 }
 
 /** One line of `D/.omp-ns/allocations`: the slot a key selects and its lease record `slots/<slotId>.<nonce>.lease`. */
@@ -59,7 +62,7 @@ const DIR_ROLES: Record<DirRole, true> = {
 /** The subdirectories of `.omp-ns/`, all created with the domain (mode 0o700). */
 const NS_SUBDIRS = ["slots", "decisions", "stage", "trees", "tree-intents", "retained", "receipts", "tmp"];
 
-const O_NOFOLLOW = fs.constants.O_NOFOLLOW ?? 0;
+export const O_NOFOLLOW = fs.constants.O_NOFOLLOW ?? 0;
 
 /** The command an operator runs to make an existing directory writable. */
 export function rerunCommand(dir: string): string {
@@ -70,11 +73,11 @@ export function identityKey(identity: FileIdentity): string {
 	return `${identity.volume}:${identity.fileId}`;
 }
 
-function sameIdentity(a: FileIdentity, b: FileIdentity): boolean {
+export function sameIdentity(a: FileIdentity, b: FileIdentity): boolean {
 	return a.volume === b.volume && a.fileId === b.fileId;
 }
 
-function identityOfStat(stat: fs.BigIntStats): FileIdentity {
+export function identityOfStat(stat: fs.BigIntStats): FileIdentity {
 	return { volume: String(stat.dev), fileId: String(stat.ino) };
 }
 
@@ -82,7 +85,7 @@ function isDirRole(value: unknown): value is DirRole {
 	return typeof value === "string" && Object.hasOwn(DIR_ROLES, value);
 }
 
-function isIdentity(value: unknown): value is FileIdentity {
+export function isIdentity(value: unknown): value is FileIdentity {
 	if (typeof value !== "object" || value === null || !("volume" in value) || !("fileId" in value)) return false;
 	return typeof value.volume === "string" && typeof value.fileId === "string";
 }
@@ -109,6 +112,17 @@ function parseRegistry(text: string): Registry | string {
 	if (!Array.isArray(custom) || !custom.every(name => typeof name === "string")) {
 		return "the registry custom journals are malformed";
 	}
+	const reservation = record.reservation;
+	if (
+		typeof reservation !== "object" ||
+		reservation === null ||
+		!("anchor" in reservation) ||
+		!isIdentity(reservation.anchor) ||
+		!("account" in reservation) ||
+		typeof reservation.account !== "string"
+	) {
+		return "the registry names no session reservation anchor";
+	}
 	return {
 		format: NS_FORMAT,
 		registryId: record.registryId,
@@ -118,6 +132,10 @@ function parseRegistry(text: string): Registry | string {
 		state: record.state,
 		allocationLog: { volume: record.allocationLog.volume, fileId: record.allocationLog.fileId },
 		customJournals: custom,
+		reservation: {
+			anchor: { volume: reservation.anchor.volume, fileId: reservation.anchor.fileId },
+			account: reservation.account,
+		},
 	};
 }
 
@@ -192,7 +210,7 @@ export function gatePrimitiveRefusal(dir: string, error: unknown): NsRefusal {
 	return ioRefusal(dir, error);
 }
 
-function fsyncDirectory(dir: string): void {
+export function fsyncDirectory(dir: string): void {
 	// Windows cannot open a directory for fsync; its metadata writes are ordered by the filesystem.
 	if (process.platform === "win32") return;
 	const fd = fs.openSync(dir, "r");
@@ -204,7 +222,7 @@ function fsyncDirectory(dir: string): void {
 }
 
 /** Create `file` exclusively with `content`, flushed; returns its identity. */
-function createExclusive(file: string, content: string): FileIdentity {
+export function createExclusive(file: string, content: string): FileIdentity {
 	const fd = fs.openSync(file, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY | O_NOFOLLOW, 0o600);
 	try {
 		if (content.length > 0) fs.writeSync(fd, content);
@@ -228,11 +246,14 @@ function probeNamePolicy(dir: string): NamePolicy {
 
 /**
  * Create `dir` (its parent must exist) and make it a ready domain under its own gate: `.omp-ns/` (mode 0o700) with its
- * subdirectories, an empty allocation log and a registry naming the directory's identity and probed name policy. An
- * existing directory is `occupied` and is not initialized.
+ * subdirectories, an empty allocation log and a registry naming the directory's identity, its probed name policy and
+ * the activated reservation anchor. An existing directory is `occupied` and is not initialized. Without a usable,
+ * activated anchor nothing is created.
  */
 export function createInitializedDirectory(dir: string, role: DirRole, mode = 0o777): DomainStatus | NsRefusal {
 	const abs = path.resolve(dir);
+	const anchor = activeAnchor();
+	if ("kind" in anchor) return anchor;
 	try {
 		fs.mkdirSync(abs, { mode });
 	} catch (error) {
@@ -273,6 +294,7 @@ export function createInitializedDirectory(dir: string, role: DirRole, mode = 0o
 			state: "ready",
 			allocationLog,
 			customJournals: [],
+			reservation: { anchor: anchor.identity, account: anchor.anchor.account },
 		};
 		const staged = nsPath(abs, "tmp", `registry.${randomBytes(8).toString("hex")}`);
 		createExclusive(staged, `${JSON.stringify(registry)}\n`);
@@ -292,7 +314,7 @@ export function createInitializedDirectory(dir: string, role: DirRole, mode = 0o
 	}
 }
 
-/** The allocation log as this process last read it under the gate. */
+/** The allocation log as this process last read it under its gate. */
 interface AllocationCache {
 	readonly key: string;
 	offset: number;
@@ -303,15 +325,38 @@ interface AllocationCache {
 
 const allocationCaches = new Map<string, AllocationCache>();
 
-/** A domain read under its held gate: only gate code builds one, and only a covering token hands it out. */
-export interface GatedDomain {
+/**
+ * An append-only allocation log and the lease records its lines register: a directory's `.omp-ns/allocations` with
+ * `slots/`, or the reservation anchor's `allocations` with `ids/`.
+ */
+export interface AllocationLog {
+	/** The directory a refusal names. */
 	readonly dir: string;
+	readonly path: string;
+	/** The log's registered identity. */
 	readonly identity: FileIdentity;
-	readonly registry: Registry;
+	/** The registry the log belongs to: a new registry starts a new cache. */
+	readonly registryId: string;
+	/** One cache per physical directory. */
+	readonly cacheKey: string;
+	readonly leaseDir: string;
+	leasePath(record: { readonly slotKey: string; readonly slotId: string; readonly nonce: string }): string;
+}
+
+/** A log read under its held gate. */
+export interface AllocationView {
+	readonly log: AllocationLog;
 	readonly slots: ReadonlyMap<string, SlotRecord>;
 }
 
-function unavailable(dir: string, reason: string): NsRefusal {
+/** A domain read under its held gate: only gate code builds one, and only a covering token hands it out. */
+export interface GatedDomain extends AllocationView {
+	readonly dir: string;
+	readonly identity: FileIdentity;
+	readonly registry: Registry;
+}
+
+export function unavailable(dir: string, reason: string): NsRefusal {
 	return { kind: "lock-domain-unavailable", dir, reason };
 }
 
@@ -375,6 +420,47 @@ function readAllocationTail(dir: string, cache: AllocationCache, fd: number, siz
 	return undefined;
 }
 
+/** Read `log` under its held gate: once in full, then only its new tail. */
+export function readAllocationLog(log: AllocationLog): AllocationView | NsRefusal {
+	let fd: number;
+	try {
+		fd = fs.openSync(log.path, fs.constants.O_RDONLY | O_NOFOLLOW);
+	} catch (error) {
+		return unavailable(log.dir, `the allocation log cannot be opened: ${errorCode(error) ?? "error"}`);
+	}
+	try {
+		const stat = fs.fstatSync(fd, { bigint: true });
+		const logIdentity = identityOfStat(stat);
+		if (!sameIdentity(logIdentity, log.identity)) {
+			return unavailable(log.dir, "the allocation log is not the registered one");
+		}
+		const key = `${log.registryId}:${identityKey(logIdentity)}`;
+		let cache = allocationCaches.get(log.cacheKey);
+		if (!cache || cache.key !== key) {
+			cache = { key, offset: 0, seq: 0, slots: new Map(), slotIds: new Set() };
+			allocationCaches.set(log.cacheKey, cache);
+		}
+		const refusal = readAllocationTail(log.dir, cache, fd, Number(stat.size));
+		if (refusal) return refusal;
+		return { log, slots: cache.slots };
+	} finally {
+		fs.closeSync(fd);
+	}
+}
+
+/** The allocation log of `dir`'s domain. */
+export function domainLog(dir: string, identity: FileIdentity, registry: Registry): AllocationLog {
+	return {
+		dir,
+		path: nsPath(dir, "allocations"),
+		identity: registry.allocationLog,
+		registryId: registry.registryId,
+		cacheKey: identityKey(identity),
+		leaseDir: nsPath(dir, "slots"),
+		leasePath: record => nsPath(dir, "slots", `${record.slotId}.${record.nonce}.lease`),
+	};
+}
+
 /**
  * Under `dir`'s held gate (the handle reported `identity`): the registry, which must be ready and this directory's,
  * and the allocation log, read once and then only its new tail.
@@ -385,32 +471,9 @@ export function readDomainUnderGate(dir: string, identity: FileIdentity): GatedD
 		const reason = status.problem ?? `the directory is ${status.state}`;
 		return { kind: "lock-domain-unavailable", dir, reason, rerun: rerunCommand(dir) };
 	}
-	const logPath = nsPath(dir, "allocations");
-	let fd: number;
-	try {
-		fd = fs.openSync(logPath, fs.constants.O_RDONLY | O_NOFOLLOW);
-	} catch (error) {
-		return unavailable(dir, `the allocation log cannot be opened: ${errorCode(error) ?? "error"}`);
-	}
-	try {
-		const stat = fs.fstatSync(fd, { bigint: true });
-		const logIdentity = identityOfStat(stat);
-		if (!sameIdentity(logIdentity, registry.allocationLog)) {
-			return unavailable(dir, "the allocation log is not the registered one");
-		}
-		const key = `${registry.registryId}:${identityKey(logIdentity)}`;
-		const cacheKey = identityKey(identity);
-		let cache = allocationCaches.get(cacheKey);
-		if (!cache || cache.key !== key) {
-			cache = { key, offset: 0, seq: 0, slots: new Map(), slotIds: new Set() };
-			allocationCaches.set(cacheKey, cache);
-		}
-		const refusal = readAllocationTail(dir, cache, fd, Number(stat.size));
-		if (refusal) return refusal;
-		return { dir, identity, registry, slots: cache.slots };
-	} finally {
-		fs.closeSync(fd);
-	}
+	const view = readAllocationLog(domainLog(dir, identity, registry));
+	if (isRefusal(view)) return view;
+	return { ...view, dir, identity, registry };
 }
 
 /** The lease record path of an allocated slot. */
@@ -419,51 +482,59 @@ export function leaseRecordPath(dir: string, slot: SlotRecord): string {
 }
 
 /**
- * An established slot's lease record must still be the file its allocation registered. A missing or substituted
- * record is `lock-domain-unavailable`: it is never recreated, and the slot is never allocated again.
+ * An established lease record must still be the file its allocation registered. A missing or substituted record is
+ * `lock-domain-unavailable`: it is never recreated, and the key is never allocated again.
  */
-export function verifyEstablishedLease(domain: GatedDomain, slot: SlotRecord): NsRefusal | undefined {
-	const record = journalNsNative().identity(leaseRecordPath(domain.dir, slot), false);
-	if (!record) return unavailable(domain.dir, `the established lease record of slot ${slot.slotId} is missing`);
-	if (record.kind !== "file" || !sameIdentity(record, slot.lease)) {
-		return unavailable(domain.dir, `the established lease record of slot ${slot.slotId} was substituted`);
+export function verifyLeaseRecord(log: AllocationLog, record: SlotRecord): NsRefusal | undefined {
+	const found = journalNsNative().identity(log.leasePath(record), false);
+	if (!found) return unavailable(log.dir, `the established lease record of ${record.slotId} is missing`);
+	if (found.kind !== "file" || !sameIdentity(found, record.lease)) {
+		return unavailable(log.dir, `the established lease record of ${record.slotId} was substituted`);
 	}
 	return undefined;
 }
 
+/** {@link verifyLeaseRecord} for a slot of a gated domain. */
+export function verifyEstablishedLease(domain: GatedDomain, slot: SlotRecord): NsRefusal | undefined {
+	return verifyLeaseRecord(domain.log, slot);
+}
+
 /**
- * Allocate the slot `slotKey` selects, under the domain's held gate: create its lease record exclusively, flush it,
- * then append one allocation line in one write. `occupied` when the registry has already allocated the key. Slot
- * leases (Task 4, `slots.ts`) decide when to allocate; this only writes the record and the log.
+ * Register `key` in a log read under its held gate: create its lease record exclusively, flush it, run `prepare`
+ * (records that must exist before the key is registered), then append one allocation line in one write. `occupied`
+ * when the log already registers the key.
  */
-export function allocateSlot(domain: GatedDomain, slotKey: string): SlotRecord | NsRefusal {
-	const cache = allocationCaches.get(identityKey(domain.identity));
-	if (!cache || cache.slots !== domain.slots) {
-		return unavailable(domain.dir, "the domain was not read under this gate");
-	}
-	if (cache.slots.has(slotKey)) return { kind: "occupied", path: path.join(domain.dir, slotKey) };
+export function appendAllocation(
+	view: AllocationView,
+	key: string,
+	prepare?: (record: SlotRecord) => void,
+): SlotRecord | NsRefusal {
+	const { log } = view;
+	const cache = allocationCaches.get(log.cacheKey);
+	if (!cache || cache.slots !== view.slots) return unavailable(log.dir, "the log was not read under this gate");
+	if (cache.slots.has(key)) return { kind: "occupied", path: path.join(log.dir, key) };
 	const slotId = randomBytes(8).toString("hex");
 	const nonce = randomBytes(8).toString("hex");
-	const leasePath = nsPath(domain.dir, "slots", `${slotId}.${nonce}.lease`);
-	const logPath = nsPath(domain.dir, "allocations");
+	const leasePath = log.leasePath({ slotKey: key, slotId, nonce });
 	try {
 		const lease = createExclusive(leasePath, "");
-		fsyncDirectory(nsPath(domain.dir, "slots"));
-		const record: SlotRecord = { seq: cache.seq + 1, slotKey, slotId, nonce, lease };
+		fsyncDirectory(log.leaseDir);
+		const record: SlotRecord = { seq: cache.seq + 1, slotKey: key, slotId, nonce, lease };
+		prepare?.(record);
 		const line = Buffer.from(`${JSON.stringify(record)}\n`);
-		const fd = fs.openSync(logPath, fs.constants.O_WRONLY | fs.constants.O_APPEND | O_NOFOLLOW);
+		const fd = fs.openSync(log.path, fs.constants.O_WRONLY | fs.constants.O_APPEND | O_NOFOLLOW);
 		try {
 			const stat = fs.fstatSync(fd, { bigint: true });
-			if (!sameIdentity(identityOfStat(stat), domain.registry.allocationLog) || Number(stat.size) !== cache.offset) {
-				return unavailable(domain.dir, "the allocation log changed under the gate");
+			if (!sameIdentity(identityOfStat(stat), log.identity) || Number(stat.size) !== cache.offset) {
+				return unavailable(log.dir, "the allocation log changed under the gate");
 			}
 			const written = fs.writeSync(fd, line);
-			if (written !== line.length) return unavailable(domain.dir, "a short write tore the allocation log");
+			if (written !== line.length) return unavailable(log.dir, "a short write tore the allocation log");
 			fs.fsyncSync(fd);
 		} finally {
 			fs.closeSync(fd);
 		}
-		cache.slots.set(slotKey, record);
+		cache.slots.set(key, record);
 		cache.slotIds.add(slotId);
 		cache.seq = record.seq;
 		cache.offset += line.length;
@@ -471,4 +542,16 @@ export function allocateSlot(domain: GatedDomain, slotKey: string): SlotRecord |
 	} catch (error) {
 		return ioRefusal(leasePath, error);
 	}
+}
+
+/**
+ * Allocate the slot `slotKey` selects, under the domain's held gate (see {@link appendAllocation}). Slot leases
+ * (`slots.ts`) decide when to allocate; this only writes the records and the log.
+ */
+export function allocateSlot(
+	domain: GatedDomain,
+	slotKey: string,
+	prepare?: (record: SlotRecord) => void,
+): SlotRecord | NsRefusal {
+	return appendAllocation(domain, slotKey, prepare);
 }

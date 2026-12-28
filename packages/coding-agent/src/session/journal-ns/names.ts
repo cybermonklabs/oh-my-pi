@@ -14,6 +14,8 @@ export type EntryKind =
 	| "rewrite-backup"
 	| "uncopied-mark"
 	| "derived-mark"
+	/** `<stem>.jsonl.tombstone`, `<stem>.jsonl.gz.tombstone`: a child's kill marker (restore reads it). */
+	| "lifecycle-mark"
 	| "legacy-stage"
 	| "compat-lock"
 	| "ns-metadata"
@@ -61,6 +63,7 @@ const FAMILY_FORMS: readonly { readonly kind: EntryKind; readonly form: RegExp; 
 	{ kind: "legacy-stage", form: /^(.+?)\.jsonl(?:\.gz)?(?:\.spend)?(?:\..+)?\.move$/, dotted: false },
 	{ kind: "rewrite-backup", form: /^(.+)\.jsonl\.\d+\.bak$/, dotted: false },
 	{ kind: "uncopied-mark", form: /^(.+)\.jsonl\.uncopied$/, dotted: false },
+	{ kind: "lifecycle-mark", form: /^(.+)\.jsonl(?:\.gz)?\.tombstone$/, dotted: false },
 	{ kind: "archive-spend", form: /^(.+)\.jsonl\.gz\.spend$/, dotted: false },
 	{ kind: "spend", form: /^(.+)\.jsonl\.spend$/, dotted: false },
 	{ kind: "archive", form: /^(.+)\.jsonl\.gz$/, dotted: false },

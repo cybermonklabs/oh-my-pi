@@ -16,7 +16,7 @@ import {
 } from "../../../src/session/journal-ns";
 import { domainUnderGate } from "../../../src/session/journal-ns/gates";
 import { defaultJournalNsNative } from "../../../src/session/journal-ns/native";
-import { allocationLines, spawnNsChild } from "../../helpers/journal-ns";
+import { allocationLines, spawnNsChild, testAnchor } from "../../helpers/journal-ns";
 
 const CASEFOLD_DIR = process.env.OMP_TEST_CASEFOLD_DIR;
 if (!CASEFOLD_DIR) console.log("skip: OMP_TEST_CASEFOLD_DIR unset");
@@ -39,6 +39,7 @@ describe("journal-ns on a case-folding directory", () => {
 				const alias = fs.statSync(path.join(root, "PROBE"), { bigint: true, throwIfNoEntry: false });
 				expect(alias?.ino).toBe(probe.ino);
 
+				testAnchor();
 				const sess = createInitializedDirectory(path.join(root, "Sess"), "sessions");
 				expect(sess).toMatchObject({ state: "ready", namePolicy: "ascii-fold" });
 				const other = createInitializedDirectory(path.join(root, "Other"), "sessions");

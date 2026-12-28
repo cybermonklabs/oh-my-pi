@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import {
 	createInitializedDirectory,
+	type DirectoryRef,
 	type FamilyRef,
 	gateCovers,
 	type GateToken,
@@ -10,11 +11,12 @@ import {
 	isRefusal,
 	JournalNsUsageError,
 	NS_DIR,
+	resolveDirectory,
 	resolveFamily,
 	tryWithGates,
 } from "../../../src/session/journal-ns";
 import { allocateSlot, leaseRecordPath } from "../../../src/session/journal-ns/domain";
-import { domainUnderGate } from "../../../src/session/journal-ns/gates";
+import { ambientGateToken, domainUnderGate } from "../../../src/session/journal-ns/gates";
 import {
 	allocationLines,
 	appendBulkAllocations,
@@ -30,6 +32,12 @@ import {
 function family(target: string): FamilyRef {
 	const resolved = resolveFamily(target, "mutate");
 	if (isRefusal(resolved)) throw new Error(`${target} did not resolve: ${JSON.stringify(resolved)}`);
+	return resolved;
+}
+
+function directoryRef(dir: string): DirectoryRef {
+	const resolved = resolveDirectory(dir, "mutate");
+	if (isRefusal(resolved)) throw new Error(`${dir} did not resolve: ${JSON.stringify(resolved)}`);
 	return resolved;
 }
 
@@ -330,5 +338,151 @@ say(ns.tryWithGates([fam], gates => nsDomain.allocateSlot(nsGates.domainUnderGat
 		// The token is dead once its commit ends, and both gates are free.
 		expect(gateCovers(token!, outer)).toBe(false);
 		expect(tryWithGates([outer, inner], () => "ran")).toBe("ran");
+	});
+
+	it("a directory ref gates an empty directory", () => {
+		const empty = scratch.domain("empty").dir;
+		const ref = directoryRef(empty);
+		const stat = fs.statSync(empty, { bigint: true });
+		expect(ref).toEqual({
+			__brand: "DirectoryRef",
+			path: empty,
+			dirIdentity: { volume: String(stat.dev), fileId: String(stat.ino) },
+			gateOnly: false,
+		});
+		expect(tryWithGates([ref], gates => gateCovers(gates, ref))).toBe(true);
+		// While this process holds the directory's own gate, another process is busy on it.
+		const seen = tryWithGates([ref], () =>
+			runNsChildSync(`
+const ref = ns.resolveDirectory(${JSON.stringify(empty)}, "mutate");
+say(ns.isRefusal(ref) ? ref : ns.tryWithGates([ref], () => "ran"));`),
+		);
+		expect(seen).toEqual([{ kind: "busy", path: empty }]);
+		expect(tryWithGates([ref], () => "ran")).toBe("ran");
+	});
+
+	it("an uninitialized ordinary subdirectory under a ready domain resolves gate-only", () => {
+		const sub = path.join(scratch.dir, "a", "tools");
+		fs.mkdirSync(sub, { recursive: true });
+		fs.writeFileSync(path.join(sub, "0.bash.log"), "output");
+		const ref = directoryRef(sub);
+		expect(ref).toMatchObject({ __brand: "DirectoryRef", path: sub, gateOnly: true });
+		expect(inspectDirectory(sub)).toMatchObject({ state: "uninitialized" });
+		// It is a gate target: this process holds it, another process is busy on it.
+		const seen = tryWithGates([ref], gates => {
+			expect(gateCovers(gates, ref)).toBe(true);
+			// A gate-only directory holds no domain: no primitive allocates, publishes or stages there.
+			expect(() => domainUnderGate(gates, ref)).toThrow(JournalNsUsageError);
+			return runNsChildSync(`
+const ref = ns.resolveDirectory(${JSON.stringify(sub)}, "mutate");
+say(ns.isRefusal(ref) ? ref : ns.tryWithGates([ref], () => "ran"));`);
+		});
+		expect(seen).toEqual([{ kind: "busy", path: sub }]);
+		// A family in it does not resolve for mutation.
+		expect(resolveFamily(path.join(sub, "a.jsonl"), "mutate")).toMatchObject({
+			kind: "lock-domain-unavailable",
+			dir: sub,
+		});
+	});
+
+	it("an uninitialized directory holding a journal-family name, or with no ready ancestor, refuses for mutate", () => {
+		const holding = path.join(scratch.dir, "holding");
+		fs.mkdirSync(holding);
+		fs.writeFileSync(path.join(holding, "child.jsonl"), "{}\n");
+		expect(resolveDirectory(holding, "mutate")).toEqual({
+			kind: "lock-domain-unavailable",
+			dir: holding,
+			reason: "the uninitialized directory holds the protected entry child.jsonl",
+			rerun: `omp session init-file-storage --apply --session-dir ${holding}`,
+		});
+		const plain = path.join(scratch.root, "plain");
+		fs.mkdirSync(plain);
+		expect(resolveDirectory(plain, "mutate")).toEqual({
+			kind: "lock-domain-unavailable",
+			dir: plain,
+			reason: "the directory is uninitialized",
+			rerun: `omp session init-file-storage --apply --session-dir ${plain}`,
+		});
+		expect(resolveDirectory(plain, "read")).toMatchObject({ __brand: "DirectoryRef", path: plain, gateOnly: false });
+	});
+
+	it("a protected entry added to a gate-only directory after resolution makes tryWithGates refuse and the commit never runs", () => {
+		const sub = path.join(scratch.dir, "a");
+		fs.mkdirSync(sub);
+		const ref = directoryRef(sub);
+		expect(ref.gateOnly).toBe(true);
+		fs.writeFileSync(path.join(sub, "late.jsonl"), "{}\n");
+		let ran = false;
+		expect(
+			tryWithGates([ref], () => {
+				ran = true;
+			}),
+		).toEqual({
+			kind: "lock-domain-unavailable",
+			dir: sub,
+			reason: "the gate-only directory now holds the protected entry late.jsonl",
+			rerun: `omp session init-file-storage --apply --session-dir ${sub}`,
+		});
+		expect(ran).toBe(false);
+		// The gate was released: the same directory's own gate is free for another target.
+		fs.unlinkSync(path.join(sub, "late.jsonl"));
+		expect(tryWithGates([ref], () => "ran")).toBe("ran");
+	});
+
+	it("a directory ref and a family of the same directory take one gate", () => {
+		const alias = path.join(scratch.root, "alias");
+		fs.symlinkSync(scratch.dir, alias);
+		const ref = directoryRef(alias);
+		const fam = family(path.join(scratch.dir, "a.jsonl"));
+		const locks = countGateLocks();
+		try {
+			expect(tryWithGates([ref, fam], gates => gateCovers(gates, ref) && gateCovers(gates, fam))).toBe(true);
+			expect(locks.calls()).toBe(1);
+		} finally {
+			locks.restore();
+		}
+	});
+
+	it("a directory ref inside .omp-ns refuses protected", () => {
+		for (const inside of [path.join(scratch.dir, NS_DIR), path.join(scratch.dir, NS_DIR, "slots")]) {
+			expect(resolveDirectory(inside, "mutate")).toEqual({ kind: "protected", path: inside, entry: "ns-metadata" });
+		}
+	});
+
+	it("resolveFamily mutate returns a ref for every entry kind of a ready directory", () => {
+		const entries: [string, string][] = [
+			["a.jsonl", "journal"],
+			["a.jsonl.gz", "archive"],
+			["a.jsonl.spend", "spend"],
+			["a.jsonl.gz.spend", "archive-spend"],
+			["a.jsonl.1234567890123456789.bak", "rewrite-backup"],
+			["a.jsonl.uncopied", "uncopied-mark"],
+			["a.jsonl.tombstone", "lifecycle-mark"],
+			["uncopied-0a1b2c3d.jsonl", "derived-mark"],
+			[".a.jsonl.123.tmp", "legacy-stage"],
+			[".a.jsonl.lock", "compat-lock"],
+			["notes.txt", "ordinary"],
+		];
+		for (const [name] of entries) fs.writeFileSync(path.join(scratch.dir, name), "x");
+		fs.mkdirSync(path.join(scratch.dir, "a"));
+		entries.push(["a", "artifact-dir"]);
+		for (const [name, kind] of entries) {
+			const resolved = resolveFamily(path.join(scratch.dir, name), "mutate");
+			expect({ name, resolved }).toMatchObject({ name, resolved: { __brand: "FamilyRef", entry: kind } });
+		}
+	});
+
+	it("the running commit's token is the ambient token of its call stack, and none outside a commit", () => {
+		const fam = family(path.join(scratch.dir, "a.jsonl"));
+		expect(ambientGateToken()).toBeUndefined();
+		const same = tryWithGates([fam], gates => ambientGateToken() === gates);
+		expect(same).toBe(true);
+		expect(ambientGateToken()).toBeUndefined();
+		expect(() =>
+			tryWithGates([fam], () => {
+				throw new Error("body failed");
+			}),
+		).toThrow("body failed");
+		expect(ambientGateToken()).toBeUndefined();
 	});
 });

@@ -8,18 +8,30 @@
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { anchorBindingRefusal } from "./anchor";
 import {
 	type GatedDomain,
 	gatePrimitiveRefusal,
 	identityKey,
+	type LoadedDomain,
 	loadDomain,
 	readDomainUnderGate,
 	rerunCommand,
 	type SlotRecord,
+	sameIdentity,
 	verifyEstablishedLease,
 } from "./domain";
 import { errorCode, ioRefusal, isRefusal, JournalNsUsageError, type NsRefusal, type Unknown } from "./errors";
-import { asciiFold, type ClassifiedEntry, classifyEntryWith, type EntryKind, NS_DIR, slotKeyFor } from "./names";
+import {
+	asciiFold,
+	type ClassifiedEntry,
+	classifyEntryWith,
+	classifyName,
+	type EntryKind,
+	isProtected,
+	NS_DIR,
+	slotKeyFor,
+} from "./names";
 import { type FileIdentity, journalNsNative, type NsDirectoryHandle } from "./native";
 
 export interface FamilyRef {
@@ -32,33 +44,52 @@ export interface FamilyRef {
 	readonly slotKey: string;
 }
 
+/**
+ * A directory as a container: its own gate, with no slot (the subtree gate of a recursive removal or copy).
+ * `gateOnly`: an uninitialized directory under a ready domain, which is a gate target only.
+ */
+export interface DirectoryRef {
+	readonly __brand: "DirectoryRef";
+	readonly path: string;
+	readonly dirIdentity: FileIdentity;
+	readonly gateOnly: boolean;
+}
+
+/** What a gated call names. A `DirectoryRef` contributes its directory's gate and no decision record. */
+export type GateTarget = FamilyRef | DirectoryRef;
+
 export interface GateToken {
 	readonly __brand: "GateToken";
 }
 
-/**
- * Resolve `path` to its family in its physical parent directory. `"read"` resolves in any domain state.
- * `"mutate"` requires a ready domain, a name the directory's policy maps to one slot, and a provable leaf alias (a
- * dangling or unprovable one refuses); a path inside `.omp-ns/` is `protected`. Takes no lock.
- */
-export function resolveFamily(target: string, purpose: "read" | "mutate"): FamilyRef | NsRefusal {
-	const abs = path.resolve(target);
-	const dir = path.dirname(abs);
-	const name = path.basename(abs);
-	if (dir === abs) return { kind: "unsupported", path: abs, reason: "a filesystem root names no entry" };
-	const inMetadata = abs.split(path.sep).some(component => asciiFold(component) === NS_DIR);
-	if (inMetadata && purpose === "mutate") return { kind: "protected", path: abs, entry: "ns-metadata" };
-	const native = journalNsNative();
+/** The directory whose gate `target` needs: a family's parent, or the directory a ref names. */
+export function gateDirOf(target: GateTarget): string {
+	return target.__brand === "FamilyRef" ? target.dir : target.path;
+}
+
+function inMetadata(abs: string): boolean {
+	return abs.split(path.sep).some(component => asciiFold(component) === NS_DIR);
+}
+
+/** Open `dir` by handle for its identity, then read its domain. */
+function openDomain(dir: string): { readonly identity: FileIdentity; readonly loaded: LoadedDomain } | NsRefusal {
 	let handle: NsDirectoryHandle;
 	try {
-		handle = native.openDirectory(dir);
+		handle = journalNsNative().openDirectory(dir);
 	} catch (error) {
 		return ioRefusal(dir, error);
 	}
-	const dirIdentity = { volume: handle.volume, fileId: handle.fileId };
+	const identity = { volume: handle.volume, fileId: handle.fileId };
 	handle.close();
-	const { status, registry } = loadDomain(dir, dirIdentity);
-	if (purpose === "mutate" && (!registry || status.state !== "ready" || status.problem)) {
+	return { identity, loaded: loadDomain(dir, identity) };
+}
+
+/**
+ * For mutation: a ready domain whose registry is this directory's and whose reservation anchor is the one this
+ * process uses. Anything else refuses with the directory and the command that makes it writable.
+ */
+function mutationRefusal(dir: string, { status, registry }: LoadedDomain): NsRefusal | undefined {
+	if (!registry || status.state !== "ready" || status.problem) {
 		return {
 			kind: "lock-domain-unavailable",
 			dir,
@@ -66,10 +97,34 @@ export function resolveFamily(target: string, purpose: "read" | "mutate"): Famil
 			rerun: rerunCommand(dir),
 		};
 	}
+	return anchorBindingRefusal(dir, registry.reservation);
+}
+
+/**
+ * Resolve `path` to its family in its physical parent directory. `"read"` resolves in any domain state.
+ * `"mutate"` requires a ready domain whose reservation anchor matches, a name the directory's policy maps to one
+ * slot, and a provable leaf alias (a dangling or unprovable one refuses); a path inside `.omp-ns/` is `protected`.
+ * Every other entry kind resolves: the primitives that publish, replace or retire enforce protection. Takes no lock.
+ */
+export function resolveFamily(target: string, purpose: "read" | "mutate"): FamilyRef | NsRefusal {
+	const abs = path.resolve(target);
+	const dir = path.dirname(abs);
+	const name = path.basename(abs);
+	if (dir === abs) return { kind: "unsupported", path: abs, reason: "a filesystem root names no entry" };
+	const metadata = inMetadata(abs);
+	if (metadata && purpose === "mutate") return { kind: "protected", path: abs, entry: "ns-metadata" };
+	const opened = openDomain(dir);
+	if (isRefusal(opened)) return opened;
+	const { identity: dirIdentity, loaded } = opened;
+	const { registry } = loaded;
+	if (purpose === "mutate") {
+		const refusal = mutationRefusal(dir, loaded);
+		if (refusal) return refusal;
+	}
 	const policy = registry?.namePolicy ?? "exact";
 	const slotKey = slotKeyFor(name, policy, abs);
 	if (typeof slotKey !== "string") return slotKey;
-	const entry: ClassifiedEntry | NsRefusal = inMetadata
+	const entry: ClassifiedEntry | NsRefusal = metadata
 		? { kind: "ns-metadata" }
 		: classifyEntryWith(dir, name, policy, registry?.customJournals ?? []);
 	if (isRefusal(entry)) return entry;
@@ -81,7 +136,7 @@ export function resolveFamily(target: string, purpose: "read" | "mutate"): Famil
 			return ioRefusal(abs, error);
 		}
 		if (leaf?.isSymbolicLink()) {
-			const referent = native.identity(abs, true);
+			const referent = journalNsNative().identity(abs, true);
 			if (!referent) return { kind: "unsupported", path: abs, reason: "a dangling leaf alias" };
 			if (referent.kind !== "file" && referent.kind !== "directory") {
 				return { kind: "unsupported", path: abs, reason: "a leaf alias that cannot be proved" };
@@ -89,6 +144,107 @@ export function resolveFamily(target: string, purpose: "read" | "mutate"): Famil
 		}
 	}
 	return { __brand: "FamilyRef", path: abs, dir, dirIdentity, stem: entry.stem ?? name, entry: entry.kind, slotKey };
+}
+
+/** The nearest initialized ancestor a gate-only ref was resolved under: rechecked under the gate. */
+interface GateOnlyAncestor {
+	readonly dir: string;
+	readonly identity: FileIdentity;
+	readonly registryId: string;
+}
+
+const gateOnlyAncestors = new WeakMap<DirectoryRef, GateOnlyAncestor>();
+
+/**
+ * The nearest initialized ancestor of `dir` when it is a ready domain this process may mutate; anything else (an
+ * ancestor that is initializing, foreign or bound to another anchor, or no initialized ancestor at all) refuses.
+ */
+function readyAncestor(dir: string, uninitialized: NsRefusal): GateOnlyAncestor | NsRefusal {
+	for (let parent = path.dirname(dir); ; parent = path.dirname(parent)) {
+		const opened = openDomain(parent);
+		if (isRefusal(opened)) return opened;
+		const { loaded } = opened;
+		if (loaded.status.state !== "uninitialized") {
+			const refusal = mutationRefusal(parent, loaded);
+			if (refusal || !loaded.registry) return refusal ?? uninitialized;
+			return { dir: parent, identity: opened.identity, registryId: loaded.registry.registryId };
+		}
+		if (path.dirname(parent) === parent) return uninitialized;
+	}
+}
+
+/** The first protected entry a listing of `dir` holds, or a refusal when it cannot be listed. */
+function protectedEntry(dir: string): string | undefined | NsRefusal {
+	let names: string[];
+	try {
+		names = fs.readdirSync(dir);
+	} catch (error) {
+		return ioRefusal(dir, error);
+	}
+	return names.find(name => isProtected(classifyName(name).kind) || isProtected(classifyName(asciiFold(name)).kind));
+}
+
+/**
+ * Resolve `dir` as a container whose own gate a gated call takes (the C3 bridge's subtree gate, also of an empty
+ * directory). `"read"` resolves in any state. `"mutate"` requires what `resolveFamily` requires of a directory (a
+ * ready domain whose reservation anchor matches), or resolves an uninitialized directory as a gate-only ref when its
+ * nearest initialized ancestor is such a domain and a listing of it holds no protected entry (an uninitialized
+ * directory holds no module state, and no journal can be published into it). A directory inside `.omp-ns` is
+ * `protected`. Takes no lock.
+ */
+export function resolveDirectory(dir: string, purpose: "read" | "mutate"): DirectoryRef | NsRefusal {
+	const abs = path.resolve(dir);
+	if (purpose === "mutate" && inMetadata(abs)) return { kind: "protected", path: abs, entry: "ns-metadata" };
+	const opened = openDomain(abs);
+	if (isRefusal(opened)) return opened;
+	const ref = (gateOnly: boolean): DirectoryRef => ({
+		__brand: "DirectoryRef",
+		path: abs,
+		dirIdentity: opened.identity,
+		gateOnly,
+	});
+	if (purpose === "read") return ref(false);
+	const refusal = mutationRefusal(abs, opened.loaded);
+	if (!refusal) return ref(false);
+	if (opened.loaded.status.state !== "uninitialized") return refusal;
+	const ancestor = readyAncestor(abs, refusal);
+	if (isRefusal(ancestor)) return ancestor;
+	const found = protectedEntry(abs);
+	if (isRefusal(found)) return initRefusal(abs, `the directory cannot be listed (${found.kind})`);
+	if (found !== undefined) return initRefusal(abs, `the uninitialized directory holds the protected entry ${found}`);
+	const gateOnly = ref(true);
+	gateOnlyAncestors.set(gateOnly, ancestor);
+	return gateOnly;
+}
+
+/**
+ * Under the held gate of a gate-only ref (design N.6): the directory is still uninitialized, its nearest initialized
+ * ancestor is still the same ready domain, and a fresh listing holds no protected entry.
+ */
+function recheckGateOnly(ref: DirectoryRef): NsRefusal | undefined {
+	const ancestor = gateOnlyAncestors.get(ref);
+	const refusal = (reason: string): NsRefusal => initRefusal(ref.path, reason);
+	if (!ancestor) return refusal("the gate-only ref was not issued by resolveDirectory");
+	const { status } = loadDomain(ref.path, ref.dirIdentity);
+	if (status.state !== "uninitialized") return refusal(`the gate-only directory became ${status.state}`);
+	const current = readyAncestor(ref.path, refusal("the directory is uninitialized"));
+	if (isRefusal(current)) return current;
+	if (!sameIdentity(current.identity, ancestor.identity) || current.registryId !== ancestor.registryId) {
+		return refusal("the gate-only directory's ready ancestor changed");
+	}
+	const found = protectedEntry(ref.path);
+	if (isRefusal(found)) return refusal(`the gate-only directory cannot be listed (${found.kind})`);
+	if (found !== undefined) return refusal(`the gate-only directory now holds the protected entry ${found}`);
+	return undefined;
+}
+
+/** `lock-domain-unavailable` for `dir`, with the command that initializes it. */
+function initRefusal(dir: string, reason: string): NsRefusal {
+	return { kind: "lock-domain-unavailable", dir, reason, rerun: rerunCommand(dir) };
+}
+
+function isGateOnly(target: GateTarget): boolean {
+	return target.__brand === "DirectoryRef" && target.gateOnly;
 }
 
 /** A pending multi-scope tree intent marked on a child slot's decision record (D.6 "Multi-scope commits"). */
@@ -108,6 +264,9 @@ function readSlotMarks(_domain: GatedDomain, _slot: SlotRecord): readonly SlotMa
 
 interface TokenState {
 	valid: boolean;
+	/** The identity keys of every directory whose gate the token holds. */
+	readonly covered: ReadonlySet<string>;
+	/** The domains of the covered directories that are ready (a gate-only directory has none). */
 	readonly domains: ReadonlyMap<string, GatedDomain>;
 }
 
@@ -116,9 +275,21 @@ const tokenStates = new WeakMap<GateToken, TokenState>();
 /** Above zero while a gated commit runs: a gate cannot be taken inside one. */
 let commitDepth = 0;
 
+/** The token of the commit running on this synchronous call stack, if any. */
+let ambientToken: GateToken | undefined;
+
+/**
+ * The running commit's token: the ambient token of this synchronous call stack (D.3). A writer called inside a
+ * commit uses it and never takes a second gate; outside every commit there is none.
+ */
+export function ambientGateToken(): GateToken | undefined {
+	return ambientToken;
+}
+
 interface DirectoryGroup {
 	readonly identity: FileIdentity;
-	readonly families: FamilyRef[];
+	readonly dir: string;
+	readonly targets: GateTarget[];
 }
 
 function compareIdentity(a: FileIdentity, b: FileIdentity): number {
@@ -128,12 +299,8 @@ function compareIdentity(a: FileIdentity, b: FileIdentity): number {
 	return fileId === 0n ? 0 : fileId < 0n ? -1 : 1;
 }
 
-function sameIdentity(a: FileIdentity, b: FileIdentity): boolean {
-	return a.volume === b.volume && a.fileId === b.fileId;
-}
-
 /**
- * Under the held gates, every family's route must still reach the directory it resolved to, and the handle that took
+ * Under the held gates, every target's route must still reach the directory it resolved to, and the handle that took
  * the gate must be that directory. A directory renamed away and replaced is not an alias.
  */
 function revalidateRoutes(
@@ -143,10 +310,10 @@ function revalidateRoutes(
 	const native = journalNsNative();
 	for (const [index, group] of groups.entries()) {
 		const handle = handles[index]!;
-		for (const family of group.families) {
-			const routed = native.identity(family.dir, true);
+		for (const target of group.targets) {
+			const routed = native.identity(gateDirOf(target), true);
 			if (!sameIdentity(handle, group.identity) || !routed || !sameIdentity(routed, group.identity)) {
-				return { kind: "changed", path: family.path, reason: "the directory route changed after resolution" };
+				return { kind: "changed", path: target.path, reason: "the directory route changed after resolution" };
 			}
 		}
 	}
@@ -155,15 +322,15 @@ function revalidateRoutes(
 
 type GateOutcome<T> = { readonly ran: true; readonly value: T } | { readonly ran: false; readonly refusal: NsRefusal };
 
-function gateOutcome<T>(families: readonly FamilyRef[], commit: (gates: GateToken) => T): GateOutcome<T> {
+function gateOutcome<T>(targets: readonly GateTarget[], commit: (gates: GateToken) => T): GateOutcome<T> {
 	if (commitDepth > 0) throw new JournalNsUsageError("a gate was taken inside another gate's commit");
-	if (families.length === 0) throw new JournalNsUsageError("a gate needs at least one family");
+	if (targets.length === 0) throw new JournalNsUsageError("a gate needs at least one target");
 	const byIdentity = new Map<string, DirectoryGroup>();
-	for (const family of families) {
-		const key = identityKey(family.dirIdentity);
+	for (const target of targets) {
+		const key = identityKey(target.dirIdentity);
 		const group = byIdentity.get(key);
-		if (group) group.families.push(family);
-		else byIdentity.set(key, { identity: family.dirIdentity, families: [family] });
+		if (group) group.targets.push(target);
+		else byIdentity.set(key, { identity: target.dirIdentity, dir: gateDirOf(target), targets: [target] });
 	}
 	const groups = [...byIdentity.values()].sort((a, b) => compareIdentity(a.identity, b.identity));
 	const native = journalNsNative();
@@ -171,7 +338,7 @@ function gateOutcome<T>(families: readonly FamilyRef[], commit: (gates: GateToke
 	const refuse = (refusal: NsRefusal): GateOutcome<T> => ({ ran: false, refusal });
 	try {
 		for (const group of groups) {
-			const dir = group.families[0]!.dir;
+			const dir = group.dir;
 			let handle: NsDirectoryHandle;
 			try {
 				handle = native.openDirectory(dir);
@@ -196,11 +363,22 @@ function gateOutcome<T>(families: readonly FamilyRef[], commit: (gates: GateToke
 		const domains = new Map<string, GatedDomain>();
 		for (const [index, group] of groups.entries()) {
 			const handle = held[index]!;
-			const domain = readDomainUnderGate(group.families[0]!.dir, { volume: handle.volume, fileId: handle.fileId });
+			if (group.targets.some(isGateOnly)) {
+				for (const target of group.targets) {
+					const refusal =
+						target.__brand === "DirectoryRef" && target.gateOnly
+							? recheckGateOnly(target)
+							: initRefusal(group.dir, "a gate-only directory holds no family or domain");
+					if (refusal) return refuse(refusal);
+				}
+				continue;
+			}
+			const domain = readDomainUnderGate(group.dir, { volume: handle.volume, fileId: handle.fileId });
 			if (isRefusal(domain)) return refuse(domain);
 			domains.set(identityKey(group.identity), domain);
-			for (const family of group.families) {
-				const slot = domain.slots.get(family.slotKey);
+			for (const target of group.targets) {
+				if (target.__brand !== "FamilyRef") continue;
+				const slot = domain.slots.get(target.slotKey);
 				if (!slot) continue;
 				const leaseRefusal = verifyEstablishedLease(domain, slot);
 				if (leaseRefusal) return refuse(leaseRefusal);
@@ -210,7 +388,7 @@ function gateOutcome<T>(families: readonly FamilyRef[], commit: (gates: GateToke
 				if (mark) {
 					return refuse({
 						kind: "pending-tree-intent",
-						path: family.path,
+						path: target.path,
 						operationId: mark.operationId,
 						dirs: mark.dirs,
 					});
@@ -218,13 +396,16 @@ function gateOutcome<T>(families: readonly FamilyRef[], commit: (gates: GateToke
 			}
 		}
 		const token: GateToken = Object.freeze({ __brand: "GateToken" });
-		const state: TokenState = { valid: true, domains };
+		const covered = new Set(groups.map(group => identityKey(group.identity)));
+		const state: TokenState = { valid: true, covered, domains };
 		tokenStates.set(token, state);
 		commitDepth++;
+		ambientToken = token;
 		let value: T;
 		try {
 			value = commit(token);
 		} finally {
+			ambientToken = undefined;
 			commitDepth--;
 			state.valid = false;
 		}
@@ -248,14 +429,14 @@ function isThenable(value: unknown): value is PromiseLike<unknown> {
 }
 
 /**
- * Take the gates of every family's physical directory without waiting (deduplicated and ordered by identity),
+ * Take the gates of every target's physical directory without waiting (deduplicated and ordered by identity),
  * revalidate every route under them, check each allocated slot's established lease record and decision-record mark,
  * then run `commit` synchronously and release. Contention anywhere releases all and returns `busy`. A marked record
  * returns `pending-tree-intent` without running `commit`. A commit that returns a thenable, or a gate taken inside a
  * commit, throws `JournalNsUsageError`; the gates are released either way.
  */
-export function tryWithGates<T>(families: readonly FamilyRef[], commit: (gates: GateToken) => T): T | NsRefusal {
-	const outcome = gateOutcome(families, commit);
+export function tryWithGates<T>(targets: readonly GateTarget[], commit: (gates: GateToken) => T): T | NsRefusal {
+	const outcome = gateOutcome(targets, commit);
 	return outcome.ran ? outcome.value : outcome.refusal;
 }
 
@@ -263,10 +444,10 @@ export function tryWithGates<T>(families: readonly FamilyRef[], commit: (gates: 
  * `tryWithGates`, retried outside the gate while the gate is busy, at most `attempts` times (default 250) with
  * `delayMs` between them (default 2), then the last `busy`. A refusal from `commit` itself is returned as is, never
  * retried. A `pending-tree-intent` refusal is returned until tree intent resolution (`resolveTreeIntents`) joins this
- * loop; no slot carries a mark before decision records exist.
+ * loop.
  */
 export async function withGatesRetrying<T>(
-	families: readonly FamilyRef[],
+	targets: readonly GateTarget[],
 	commit: (gates: GateToken) => T,
 	opts?: { attempts?: number; delayMs?: number },
 ): Promise<T | NsRefusal | Unknown> {
@@ -275,7 +456,7 @@ export async function withGatesRetrying<T>(
 	let last: NsRefusal | undefined;
 	for (let attempt = 0; attempt < attempts; attempt++) {
 		if (attempt > 0) await Bun.sleep(delayMs);
-		const outcome = gateOutcome(families, commit);
+		const outcome = gateOutcome(targets, commit);
 		if (outcome.ran) return outcome.value;
 		if (outcome.refusal.kind !== "busy") return outcome.refusal;
 		last = outcome.refusal;
@@ -283,16 +464,19 @@ export async function withGatesRetrying<T>(
 	return last!;
 }
 
-/** True when `token` is live (inside its commit) and covers `family`'s physical directory. */
-export function gateCovers(token: GateToken, family: FamilyRef): boolean {
+/** True when `token` is live (inside its commit) and covers `target`'s physical directory. */
+export function gateCovers(token: GateToken, target: GateTarget): boolean {
 	const state = tokenStates.get(token);
-	return state !== undefined && state.valid && state.domains.has(identityKey(family.dirIdentity));
+	return state !== undefined && state.valid && state.covered.has(identityKey(target.dirIdentity));
 }
 
-/** The domain `token` holds for `family`'s directory. A token that does not cover it is a usage error. */
-export function domainUnderGate(token: GateToken, family: FamilyRef): GatedDomain {
+/**
+ * The domain `token` holds for `target`'s directory. A token that does not cover it, or a gate-only directory (which
+ * holds no domain), is a usage error: no primitive publishes, binds, allocates or stages there.
+ */
+export function domainUnderGate(token: GateToken, target: GateTarget): GatedDomain {
 	const state = tokenStates.get(token);
-	const domain = state?.valid ? state.domains.get(identityKey(family.dirIdentity)) : undefined;
-	if (!domain) throw new JournalNsUsageError(`the gate token does not cover ${family.dir}`);
+	const domain = state?.valid ? state.domains.get(identityKey(target.dirIdentity)) : undefined;
+	if (!domain) throw new JournalNsUsageError(`the gate token holds no ready domain for ${gateDirOf(target)}`);
 	return domain;
 }

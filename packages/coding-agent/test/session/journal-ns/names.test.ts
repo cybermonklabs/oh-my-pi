@@ -118,4 +118,14 @@ describe("journal-ns names", () => {
 		expect(classifyEntry(root, "A.JSONL")).toEqual({ kind: "journal", stem: "A" });
 		expect(classifyEntry(root, ".OMP-NS")).toEqual({ kind: "ns-metadata" });
 	});
+
+	it("a kill tombstone beside a journal or an archive is a lifecycle-mark", () => {
+		expect(classifyName("a.jsonl.tombstone")).toEqual({ kind: "lifecycle-mark", stem: "a" });
+		expect(classifyName("a.jsonl.gz.tombstone")).toEqual({ kind: "lifecycle-mark", stem: "a" });
+		expect(isProtected("lifecycle-mark")).toBe(true);
+		// An absent tombstone is classified by its name, so ordinary output can refuse it before it exists.
+		expect(classifyEntry(root, "child.jsonl.tombstone")).toEqual({ kind: "lifecycle-mark", stem: "child" });
+		// Only the two family forms are marks.
+		expect(classifyName("a.tombstone")).toEqual({ kind: "ordinary" });
+	});
 });

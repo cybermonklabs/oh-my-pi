@@ -6,7 +6,14 @@ import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { createInitializedDirectory, type DirRole, type DomainStatus, isRefusal } from "../../src/session/journal-ns";
+import {
+	acquireOfflineMigration,
+	createInitializedDirectory,
+	type DirRole,
+	type DomainStatus,
+	isRefusal,
+} from "../../src/session/journal-ns";
+import { TEST_RESERVATION_ANCHOR_ENV } from "../../src/session/journal-ns/anchor";
 import { NS_DIR } from "../../src/session/journal-ns/names";
 import {
 	__setJournalNsNativeForTests,
@@ -28,7 +35,50 @@ export interface TmpDomain {
 	remove(): void;
 }
 
+/** Run `body` with `anchor` as this process's reservation anchor, then restore the previous one. */
+export function withTestAnchor<T>(anchor: string | undefined, body: () => T): T {
+	const previous = process.env[TEST_RESERVATION_ANCHOR_ENV];
+	if (anchor === undefined) delete process.env[TEST_RESERVATION_ANCHOR_ENV];
+	else process.env[TEST_RESERVATION_ANCHOR_ENV] = anchor;
+	try {
+		return body();
+	} finally {
+		if (previous === undefined) delete process.env[TEST_RESERVATION_ANCHOR_ENV];
+		else process.env[TEST_RESERVATION_ANCHOR_ENV] = previous;
+	}
+}
+
+/**
+ * A new provisioned reservation anchor (a mode 0o700 scratch directory this account owns), activated by the offline
+ * migration as `omp session init-file-storage --apply` activates the platform one. Not made current.
+ */
+export function makeTestAnchor(): string {
+	const anchor = fs.mkdtempSync(path.join(os.tmpdir(), "omp-ns-anchor-"));
+	fs.chmodSync(anchor, 0o700);
+	withTestAnchor(anchor, () => {
+		const migration = acquireOfflineMigration();
+		if (isRefusal(migration)) throw new Error(`test anchor not activated: ${JSON.stringify(migration)}`);
+		migration.release();
+	});
+	return anchor;
+}
+
+let sharedAnchor: string | undefined;
+
+/**
+ * The reservation anchor of this test process, made once and current through `OMP_TEST_RESERVATION_ANCHOR`, which
+ * child processes inherit.
+ */
+export function testAnchor(): string {
+	if (!sharedAnchor) {
+		sharedAnchor = makeTestAnchor();
+		process.env[TEST_RESERVATION_ANCHOR_ENV] = sharedAnchor;
+	}
+	return sharedAnchor;
+}
+
 export function tmpDomain(role: DirRole = "sessions"): TmpDomain {
+	testAnchor();
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), "omp-ns-"));
 	const domain = (name: string, domainRole: DirRole = role): DomainStatus => {
 		const status = createInitializedDirectory(path.join(root, name), domainRole);
@@ -74,7 +124,10 @@ import * as ns from ${JSON.stringify(path.join(MODULE_DIR, "index.ts"))};
 import * as nsDomain from ${JSON.stringify(path.join(MODULE_DIR, "domain.ts"))};
 import * as nsGates from ${JSON.stringify(path.join(MODULE_DIR, "gates.ts"))};
 import * as nsNative from ${JSON.stringify(path.join(MODULE_DIR, "native.ts"))};
-void fs; void path; void ns; void nsDomain; void nsGates; void nsNative;
+import * as nsReservation from ${JSON.stringify(path.join(MODULE_DIR, "reservation.ts"))};
+import * as nsSlots from ${JSON.stringify(path.join(MODULE_DIR, "slots.ts"))};
+import * as nsAnchor from ${JSON.stringify(path.join(MODULE_DIR, "anchor.ts"))};
+void fs; void path; void ns; void nsDomain; void nsGates; void nsNative; void nsReservation; void nsSlots; void nsAnchor;
 /** One JSON line on stdout. */
 const say = (value: unknown) => process.stdout.write(JSON.stringify(value) + "\\n");
 const stdinLines = (async function* () {
@@ -98,6 +151,15 @@ const holdUntilFile = (file: string) => {
 void say; void waitLine; void holdUntilFile;
 `;
 
+/** This process's environment with `env` applied; an `undefined` value removes the variable. */
+function childEnv(env: Record<string, string | undefined>): Record<string, string> {
+	const merged: Record<string, string> = {};
+	for (const [key, value] of Object.entries({ ...process.env, ...env })) {
+		if (value !== undefined) merged[key] = value;
+	}
+	return merged;
+}
+
 function writeChildScript(body: string): string {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-ns-child-"));
 	const file = path.join(dir, "child.ts");
@@ -108,14 +170,15 @@ function writeChildScript(body: string): string {
 /**
  * Run `body` in a second process to completion and return the JSON values it printed with `say`. Synchronous, so a
  * gate body of this process can hold its gate while the child runs. The body sees `ns` (the public module),
- * `nsDomain`, `nsGates`, `nsNative`, `fs`, `path`, `say`, `waitLine` and `holdUntilFile`.
+ * `nsDomain`, `nsGates`, `nsNative`, `nsReservation`, `nsSlots`, `nsAnchor`, `fs`, `path`, `say`, `waitLine`
+ * and `holdUntilFile`. An `env` value of `undefined` removes that variable from the child's environment.
  */
 export function runNsChildSync(body: string, env: Record<string, string | undefined> = {}): unknown[] {
 	const file = writeChildScript(body);
 	try {
 		const child = Bun.spawnSync([process.execPath, file], {
 			cwd: PACKAGE_DIR,
-			env: { ...process.env, ...env },
+			env: childEnv(env),
 			stdin: "ignore",
 			stdout: "pipe",
 			stderr: "pipe",
@@ -146,7 +209,7 @@ export function spawnNsChild(body: string, env: Record<string, string | undefine
 	const file = writeChildScript(body);
 	const child = Bun.spawn([process.execPath, file], {
 		cwd: PACKAGE_DIR,
-		env: { ...process.env, ...env },
+		env: childEnv(env),
 		stdin: "pipe",
 		stdout: "pipe",
 		stderr: "pipe",

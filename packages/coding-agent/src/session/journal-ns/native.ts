@@ -46,6 +46,8 @@ export interface JournalNsNative {
 	openLease(path: string, windowsKey: string): NsLeaseHandle;
 	probeLease(path: string, windowsKey: string): "held" | "free" | "absent";
 	reservationAnchor(): NsReservationAnchor;
+	/** `lstat` of a test reservation anchor (the Bun test runtime's override path only); `undefined` when absent. */
+	anchorStat(path: string): fs.Stats | undefined;
 	/** A positioned read of the module's own metadata (the allocation log), as `fs.readSync`. */
 	readSync(fd: number, buffer: Uint8Array, offset: number, length: number, position: number): number;
 }
@@ -57,6 +59,7 @@ export const defaultJournalNsNative: JournalNsNative = {
 	openLease: (path, windowsKey) => NsLease.openExisting(path, windowsKey),
 	probeLease: (path, windowsKey) => NsLease.probe(path, windowsKey),
 	reservationAnchor: () => nsReservationAnchor(),
+	anchorStat: path => fs.lstatSync(path, { throwIfNoEntry: false }),
 	readSync: (fd, buffer, offset, length, position) => fs.readSync(fd, buffer, offset, length, position),
 };
 
