@@ -82,6 +82,11 @@ export async function createMode(
 		rebuildSystemPrompt: async () => ({ systemPrompt: ["Test"] }),
 	});
 	const mode = new InteractiveMode(session, "test");
+	// Subscribed as a running TUI is, so a notice the session emits reaches the lines a row asserts on: a failure the
+	// session both hands its caller and emits shows twice. The rows never start the terminal, so the mode counts as
+	// past its init, and a session event goes to its handler rather than into init.
+	mode.isInitialized = true;
+	mode.eventController.subscribeToAgent();
 	vi.spyOn(mode, "addMessageToChat").mockReturnValue([]);
 	vi.spyOn(mode, "ensureLoadingAnimation").mockImplementation(() => {});
 	mode.ui.requestRender = vi.fn();
@@ -96,6 +101,7 @@ export async function createMode(
 		session,
 		extensionRunner,
 		cleanup: async () => {
+			mode.unsubscribe?.();
 			resetSettingsForTest();
 			authStorage.close();
 			await tempDir.remove();

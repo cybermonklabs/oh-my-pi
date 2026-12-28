@@ -10,7 +10,7 @@
  * forwarding contract exactly; only the TUI context and the network transport
  * are stubbed.
  */
-import { afterAll, afterEach, beforeAll, describe, expect, it, spyOn } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, it, spyOn, vi } from "bun:test";
 import { importRoomKey } from "@oh-my-pi/pi-coding-agent/collab/crypto";
 import { CollabGuestLink } from "@oh-my-pi/pi-coding-agent/collab/guest";
 import { CollabHost } from "@oh-my-pi/pi-coding-agent/collab/host";
@@ -20,6 +20,8 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import type { FailuresAfterCommit } from "@oh-my-pi/pi-coding-agent/session/failures-after-commit";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { createMode, failBashSettleAtCommit, surfaceOf } from "../helpers/interactive-transition-mode";
 import { installInMemoryRelay, uninstallInMemoryRelay } from "./helpers/in-memory-relay";
 
 // In-memory transport: shared FakeWebSocket + InMemoryRelay harness (see
@@ -438,5 +440,61 @@ describe("collab chunked welcome (#3144)", () => {
 
 		const shown = events.filter(event => event === "local-new" || event === "render" || event.startsWith("error:"));
 		expect(shown).toEqual(["local-new", "render", `error:${failure}`]);
+	});
+});
+
+// The rows above stub the guest's session. Here the guest drives a real one, subscribed to its events as a running TUI
+// is, so a failure after a commit that the session both hands the guest and emits as a notice shows twice.
+describe("a collab guest over a real session", () => {
+	beforeAll(async () => {
+		await initTheme();
+	});
+
+	it("shows a failure after the replica activation committed once", async () => {
+		const { mode, session, cleanup } = await createMode({ extensions: true });
+		const guest = new CollabGuestLink(mode);
+		try {
+			failBashSettleAtCommit();
+			const seen = surfaceOf(mode, session);
+
+			await guest.join(host.link);
+
+			const moved = `Switched to session ${session.sessionManager.getSessionId()}`;
+			const joined = "status: Joined collab session";
+			expect(seen.map(line => (line.startsWith(joined) ? joined : line))).toEqual([
+				`render: ${session.sessionFile}`,
+				joined,
+				`error: ${moved}, but finishing the switch failed: injected failure after the commit`,
+			]);
+		} finally {
+			await guest.leave("test cleanup").catch(() => {});
+			vi.restoreAllMocks();
+			await cleanup();
+		}
+	});
+
+	it("shows a failure after the local session's /new committed once when the guest leaves", async () => {
+		const { mode, session, cleanup } = await createMode();
+		const guest = new CollabGuestLink(mode);
+		try {
+			const seen = surfaceOf(mode, session);
+			// A guest that joined from a session with no journal goes back to a new local session when it leaves.
+			vi.spyOn(session.sessionManager, "getSessionFile").mockReturnValueOnce(undefined);
+			await guest.join(host.link);
+			failBashSettleAtCommit();
+			seen.length = 0;
+
+			await guest.leave("test done");
+
+			const moved = `Started new session ${session.sessionManager.getSessionId()}`;
+			expect(seen).toEqual([
+				`render: ${session.sessionFile}`,
+				`error: ${moved}, but finishing the new session failed: injected failure after the commit`,
+			]);
+		} finally {
+			await guest.leave("test cleanup").catch(() => {});
+			vi.restoreAllMocks();
+			await cleanup();
+		}
 	});
 });

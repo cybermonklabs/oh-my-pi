@@ -875,7 +875,8 @@ describe("/move", () => {
 });
 
 // The rows above stub the transcript render. Here it is the real one, which rebuilds the chat: a failure shown
-// before it finished would be cleared, and one shown twice would be there twice.
+// before it finished would be cleared, and one shown twice after it would be there twice. A notice the session emits
+// during the switch lands before the rebuild, which clears it, so the rows also count each time the failure is shown.
 describe("/resume with the real transcript renderer", () => {
 	it.each([
 		["normal-render", false],
@@ -883,12 +884,11 @@ describe("/resume with the real transcript renderer", () => {
 	] as const)("%s: the rendered chat shows the failure after the switch's commit once", async (id, todosFail) => {
 		const { mode, session, cleanup } = await createMode();
 		try {
-			// Notices the session emits reach the chat as they do in a running TUI.
-			mode.eventController.subscribeToAgent();
 			mode.ui.requestComponentRender = vi.fn();
 			const target = await writeTarget(session, id);
 			failBashSettleAtCommit();
 			const reload = vi.spyOn(mode, "reloadTodos");
+			const shownErrors = vi.spyOn(mode, "showError");
 			if (todosFail) reload.mockRejectedValueOnce(new Error(TODOS_FAILED));
 			else reload.mockResolvedValue(undefined);
 
@@ -896,15 +896,16 @@ describe("/resume with the real transcript renderer", () => {
 			// A notice the session emitted mounts through the event controller's queue: let it run first.
 			await mode.eventController.runSerialized(async () => {});
 
+			const failure = "injected failure after the commit";
 			const chat = stripVTControlCharacters(mode.chatContainer.render(240).join("\n"));
 			expect({
 				outcome,
 				onTarget: session.sessionFile === target,
-				copies: chat.split("injected failure after the commit").length - 1,
+				copies: chat.split(failure).length - 1,
+				shown: shownErrors.mock.calls.filter(([message]) => message.includes(failure)).length,
 				todosShown: chat.includes(TODOS_FAILED),
-			}).toEqual({ outcome: "ran: true", onTarget: true, copies: 1, todosShown: todosFail });
+			}).toEqual({ outcome: "ran: true", onTarget: true, copies: 1, shown: 1, todosShown: todosFail });
 		} finally {
-			mode.unsubscribe?.();
 			await cleanup();
 		}
 	});
