@@ -12,7 +12,8 @@ Behaviours: "pass", "fail", "slow:S" (passes after S s), "hang" (never ends),
 cut its result event in two on stdout, as a child writing to the same pipe can, just after its
 test's name, or at the byte "split_at" gives; the child's line is "child_line" or a default),
 "spawnhang" (starts a `sleep 300` in a session of its own and, through a shell that exits at once, a
-`sleep 300` left in the binary's process group, then never ends), "namehang" (starts a
+`sleep 300` left in the binary's process group, then never ends; with "until", both once that file
+exists), "namehang" (starts a
 `sleep 300` in the binary's process group whose name, the kernel's comm, is ODD, then never ends),
 "until" (notes "waiting <its name>", waits until the file "until" names exists, passes, and then
 makes the file "wrote" names), "promptuntil" (first writes a child's prompt with no newline,
@@ -314,6 +315,8 @@ def run(name):
         if b == "lockhang":
             lock.acquire()
         if b == "spawnhang":
+            if spec.get("until"):
+                wait_for("until")
             child = subprocess.Popen(["sleep", "300"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                      stderr=subprocess.DEVNULL, start_new_session=True)
             note(f"child {child.pid}")

@@ -90,18 +90,21 @@ that is not a whole number above 0, or not below TEST_TIMEOUT (Bazel would stop 
 is refused before the binary starts. A command the runner runs as it is (below) runs without the
 budget, and says so on stderr. With the variable unset, nothing changes.
 
-The binary runs in a process group apart from its caller's: the group of a guard process, which
-the runner forks and places in a group of its own before the binary starts. The runner stays in its
-caller's group and session, so the binary's group is not orphaned while the runner lives. To stop
-the binary, the runner sends SIGKILL to the binary, to the group's members and to every process
-descended from them that the process table shows (/proc, or ps where there is no /proc, as on
-macOS), in any group or session, and then to the group, which still holds a descendant whose
-parent ended. A process that left the group and whose parent ended before the stop (setsid, then
-its parent's exit) is reached by neither. A subreaper would keep such a process in reach, but it
-changes the reparenting that omp-shell's proctree tests observe, so the runner takes none. A kill of
-the caller's group (`timeout -k`, Bazel after SIGTERM's grace) does not reach the binary's group;
-the guard, which ignores SIGTERM, SIGINT and SIGHUP, outlives the runner, and when the runner ends
-without saying the run is over, the guard stops the group the same way.
+The binary runs in a process group apart from its caller's, which a kill of the caller's group
+(`timeout -k`, Bazel after SIGTERM's grace) does not reach. A guard process, in a group of its own
+and ignoring SIGTERM, SIGINT and SIGHUP, outlives such a kill, and when the runner ends without
+saying the run is over, it stops the binary's group as the runner would. The runner stays in its
+caller's group and session, and a child of the guard's leads the binary's group: while the guard or
+the runner lives that group is not orphaned, so the kernel does not send it SIGHUP and SIGCONT when
+the runner is killed while members are halted.
+
+To stop the binary, the runner finds the binary, the group's members and every process descended from
+them that the process table shows (/proc, or ps where there is no /proc, as on macOS), in any group
+or session. It halts each with SIGSTOP, reads the table again while one of them runs, at most four
+times, and then sends SIGKILL to each, and to the group, which still holds a descendant whose parent
+ended. A process that left the group and whose parent ended before the stop (setsid, then its
+parent's exit) is reached by neither. A subreaper would keep such a process in reach, but it changes
+the reparenting that omp-shell's proctree tests observe, so the runner takes none.
 
 A binary that dies on its own keeps its exit status (128 plus the signal, as a shell reports it),
 and the runner adds nothing to its record. A command that does not ask for JSON runs as it is,
@@ -322,36 +325,51 @@ def proc_table():
 def stop(pgid, pid=None):
     """SIGKILL to pid, to each process in group pgid, and to every process descended from those that
     the process table shows, in any group or session; then to the group, which still holds a member
-    whose parent ended. Returns how many it found."""
+    whose parent ended.
+
+    Each is halted first: a process that still ran could start another after the last read of the
+    table, and its own death would leave that one to init, out of reach. The deepest is killed first
+    and the group's leader last, so that when the runner is killed in here, the group is not orphaned
+    and each survivor is still below it for the guard to find."""
     me = os.getpid()
-    killed = set()
+    found = set()
     for _ in range(4):
         table = proc_table()
         kids = {}
         for q, (pp, _, _) in table.items():
             kids.setdefault(pp, []).append(q)
-        todo = [*(q for q, (_, g, _) in table.items() if g == pgid), *([pid] if pid else []), *killed]
+        todo = [*(q for q, (_, g, _) in table.items() if g == pgid), *([pid] if pid else []), *found]
         found = set()
         while todo:
             q = todo.pop()
-            if q in found or q == me:
+            if q in found or q == me or not (q in table or q == pid):
                 continue
             found.add(q)
             todo += kids.get(q, [])
-        new = {q for q in found - killed if q in table or q == pid}
-        if not new:
+        running = [q for q in found if q in table and table[q][2] not in "TtZX"]
+        if not running:
             break
-        for q in new:
+        for q in running:
             try:
-                os.kill(q, signal.SIGKILL)
+                os.kill(q, signal.SIGSTOP)
             except OSError:
                 pass
-        killed |= new
+
+    def depth(q):
+        n = 0
+        while q in table and n < len(table):
+            q, n = table[q][0], n + 1
+        return n
+
+    for q in sorted(found, key=lambda q: (q == pgid, -depth(q))):
+        try:
+            os.kill(q, signal.SIGKILL)
+        except OSError:
+            pass
     try:
         os.killpg(pgid, signal.SIGKILL)
     except OSError:
         pass
-    return len(killed)
 
 
 def hold_stdio():
@@ -365,25 +383,24 @@ def hold_stdio():
 
 
 def guard():
-    """Starts the guard, before the binary: a process that leads a process group of its own, out of
-    reach of a kill of the caller's group, which the binary then joins. When the runner ends without
-    writing to the returned pipe (it was killed), the guard stops the group as the runner would.
-    While the guard lives its pid, the group's id, names no other process. The runner's own stop()
-    kills the guard with the group. Returns (the group's id, the pipe's write end)."""
+    """Starts the guard, before the binary, in a process group out of reach of a kill of the caller's
+    group. The guard starts a child that leads the group the binary then joins; the child ends with
+    the guard. When the runner ends without writing to the returned pipe (it was killed), the guard
+    stops that group as the runner would. The guard never reaps the child, so while it lives the
+    group's id names no other process. Returns (the group's id, or 0 when there is none, the pipe's
+    write end)."""
     r, w = os.pipe()
-    g = os.fork()
-    if g:
+    told, tell = os.pipe()
+    if os.fork():
         os.close(r)
-        try:
-            os.setpgid(g, g)  # here as well as in the guard: the group exists before the binary starts
-        except OSError:
-            pass
-        return g, w
+        os.close(tell)
+        group = int(os.read(told, 32) or 0)
+        os.close(told)
+        return group, w
     try:
         os.setpgid(0, 0)
         for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             signal.signal(s, signal.SIG_IGN)
-        os.close(w)
         null = os.open(os.devnull, os.O_RDWR)
         for fd in (0, 1, 2):
             os.dup2(null, fd)
@@ -394,11 +411,25 @@ def guard():
         except OSError:
             fds = range(3, os.sysconf("SC_OPEN_MAX"))
         for fd in fds:
-            if fd > 2 and fd != r:
+            if fd > 2 and fd not in (r, tell):
                 try:
                     os.close(fd)
                 except OSError:
                     pass
+        held, hold = os.pipe()
+        group = os.fork()
+        if not group:
+            os.setpgid(0, 0)
+            for fd in (r, tell, hold):
+                os.close(fd)
+            os.read(held, 1)
+            os._exit(0)
+        try:
+            os.setpgid(group, group)  # here as well as in the child: the group exists before the binary starts
+        except OSError:
+            pass
+        os.write(tell, str(group).encode())
+        os.close(tell)
         said = b""
         while True:
             try:
@@ -408,8 +439,8 @@ def guard():
             if not data:
                 break
             said += data
-        if not said and os.getpgrp() == os.getpid():  # never the caller's group
-            stop(os.getpid())
+        if not said and os.getpgid(group) == group:
+            stop(group)
     finally:
         os._exit(0)
 
@@ -419,7 +450,7 @@ def release(w):
     try:
         os.write(w, b"done")
     except OSError:
-        pass  # the runner's stop() already killed it with the binary's group
+        pass  # the guard was killed
     os.close(w)
 
 

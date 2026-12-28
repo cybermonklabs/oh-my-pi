@@ -37,9 +37,15 @@ ODD = b"p) q\xff"  # fake-libtest.py's process name: a space, a ")" and a byte t
 # runner's run (a file the hook makes), not after a guessed time. A hook makes its file ENTERED,
 # then waits until the file WAIT exists (and holds the text _TEXT, when given; texts joined by "|"
 # must each be there), at most SECS s (default 20; WAIT "-": SECS s):
-#   HOOK_TABLE_ENTERED, _WAIT, _TEXT, _SECS: at the runner's first read of the process table (stop()).
+#   HOOK_TABLE_ENTERED, _WAIT, _TEXT, _SECS: at the runner's first read of the process table (stop()),
+#     or at the read that HOOK_TABLE_READ counts.
 #   HOOK_GUARD_SECS: the guard's first read waits that long, as a host with a large process table
 #     makes it wait (about 1 s for 24,000 processes).
+#   HOOK_GUARD_READ_ENTERED, _WAIT, _TEXT, _SECS: once the guard has made its first read, before it acts
+#     on what it read.
+#   HOOK_GUARD_AGAIN_SECS: the guard's second read waits that long.
+#   HOOK_KILL_ENTERED, _WAIT, _TEXT, _SECS: before the guard's first SIGKILL.
+#   HOOK_END_AT_KILL: the runner ends, by SIGKILL, right after it has sent that many.
 #   HOOK_CLOSE_ENTERED, _WAIT, _TEXT, _SECS: at the runner's first Binary.close(), its decision,
 #     before close() does anything.
 #   HOOK_QUIET_FILE: at that first close(), the file gets how long libtest had reported nothing, on
@@ -244,19 +250,37 @@ def hook(name):
         time.sleep(0.02)
 
 
-if env.get("HOOK_TABLE_ENTERED") or env.get("HOOK_GUARD_SECS"):
-    real_table, first_table = mod.proc_table, [True]
+if any(env.get(f"HOOK_{n}") for n in ("TABLE_ENTERED", "GUARD_SECS", "GUARD_READ_ENTERED", "GUARD_AGAIN_SECS")):
+    real_table, reads = mod.proc_table, [0]
 
     def table():
-        if first_table:
-            first_table.clear()
-            if os.getpid() != me:
+        reads[0] += 1
+        if os.getpid() != me:
+            if reads[0] == 1:
                 time.sleep(float(env.get("HOOK_GUARD_SECS", "0")))
-            elif env.get("HOOK_TABLE_ENTERED"):
-                hook("TABLE")
+                if env.get("HOOK_GUARD_READ_ENTERED"):
+                    read = real_table()
+                    hook("GUARD_READ")
+                    return read
+            elif reads[0] == 2:
+                time.sleep(float(env.get("HOOK_GUARD_AGAIN_SECS", "0")))
+        elif env.get("HOOK_TABLE_ENTERED") and reads[0] == int(env.get("HOOK_TABLE_READ", "1")):
+            hook("TABLE")
         return real_table()
 
     mod.proc_table = table
+if env.get("HOOK_KILL_ENTERED") or env.get("HOOK_END_AT_KILL"):
+    kills = [0]
+
+    def kill_k(pid, sig):
+        kills[0] += sig == signal.SIGKILL
+        if os.getpid() != me and sig == signal.SIGKILL and kills[0] == 1 and env.get("HOOK_KILL_ENTERED"):
+            hook("KILL")
+        real_kill(pid, sig)
+        if os.getpid() == me and str(kills[0]) == env.get("HOOK_END_AT_KILL"):
+            real_kill(me, signal.SIGKILL)
+
+    os.kill = kill_k
 if any(env.get(f"HOOK_{n}") for n in ("CLOSE_ENTERED", "QUIET_FILE", "LOG_ENTERED", "READ_ENTERED",
                                       "CLOSED_MAKE", "CLOSED_LOG")) and hasattr(mod.Binary, "close"):
     real_close, real_log, real_read = mod.Binary.close, mod.Binary.read_log, mod.Binary.read
@@ -1821,41 +1845,68 @@ def main():
         everyone = ("binary", "child", "orphan")
         case("caller-group-killed-mid-test", *kill_callers_group("mid-test", "orphan", everyone))
 
-        # The same SIGKILL while the runner's stop() reads the process table (Bazel's SIGKILL after
-        # SIGTERM's grace, `timeout -k`), here at a silence bound: the runner has killed nothing yet,
-        # and the guard stops the binary and its descendants, the one in a session of its own too.
-        # The runner leads a session here, as under Bazel. The guard's first read takes 2 s here, as
-        # on a host with a large process table: a binary that died meanwhile would leave its
-        # descendants to init, out of the guard's reach.
-        pf, entered = os.path.join(td, "pids-stop-in-group"), os.path.join(td, "stop-entered-in-group")
-        spec, log = write_spec(td, {**base, "m::spawner": "spawnhang"}, {"pids_file": pf})
-        p = subprocess.Popen([sys.executable, *hooked,
-                              "--nextest-config", os.path.join(td, "nextest.toml"), "--package", "pkg", "--",
-                              fake, *JSON, "--test-threads", "1"],
-                             env=env_for(spec, log, {"HOOK_TABLE_ENTERED": entered, "HOOK_TABLE_SECS": "60",
-                                                     "HOOK_GUARD_SECS": "2"}),
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
-                             preexec_fn=os.setsid)
-        pids, under_way, done = {}, False, False
-        try:
-            for _ in range(600):
-                if os.path.exists(entered):
-                    break
-                time.sleep(0.05)
-            under_way = os.path.exists(entered)
-            os.killpg(p.pid, signal.SIGKILL)
-            p.wait(timeout=10)
-            time.sleep(3.0)  # the guard's first read of the table (2 s here), then its kills
-            pids = {k: pid_of(pf, k) for k in ("binary", "child", "orphan")}
-            done = under_way and all(pids.values()) and wait_gone(list(pids.values()), 5.0)
-        except subprocess.TimeoutExpired:
-            done = False
-        finally:
-            if p.poll() is None:
-                p.kill()
-            left = clean_up([v for v in pids.values() if v] or [pid_of(pf, "binary")])
-        case("caller-group-killed-during-stop", done,
-             f"stop() under way {under_way}, pids {pids}, left running {left}")
+        # The runner dies at a chosen point, and the guard stops the binary and each process below it,
+        # also one in a session of its own. The runner leads a session here, as under Bazel. Its group
+        # gets SIGKILL once kill_at() is true; without kill_at the runner ends by itself.
+        def guard_stops(name, hooks, kill_at=None, until=None, cfg="nextest.toml", need=everyone):
+            pf = os.path.join(td, f"pids-{name}")
+            spec, log = write_spec(td, {**base, "m::spawner": "spawnhang"},
+                                   {"pids_file": pf, **({"until": until} if until else {})})
+            p = subprocess.Popen([sys.executable, *hooked, "--nextest-config", os.path.join(td, cfg),
+                                  "--package", "pkg", "--", fake, *JSON, "--test-threads", "1"],
+                                 env=env_for(spec, log, hooks), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 stdin=subprocess.DEVNULL, preexec_fn=os.setsid)
+            pids, reached, stopped = {}, kill_at is None, False
+            try:
+                if kill_at is not None:
+                    end = time.monotonic() + 60
+                    while not reached and time.monotonic() < end:
+                        time.sleep(0.05)
+                        reached = bool(kill_at(pf))
+                    os.killpg(p.pid, signal.SIGKILL)
+                p.wait(timeout=60)
+                binary = pid_of(pf, "binary")
+                if binary:
+                    wait_gone([binary], 30.0)
+                pids = {k: pid_of(pf, k) for k in everyone}
+                stopped = (reached and p.returncode == -signal.SIGKILL and all(pids[k] for k in need)
+                           and wait_gone([v for v in pids.values() if v], 10.0))
+            except subprocess.TimeoutExpired:
+                stopped = False
+            finally:
+                if p.poll() is None:
+                    p.kill()
+                left = clean_up([v for v in pids.values() if v] or [pid_of(pf, "binary")])
+            case(name, stopped, f"the point reached {reached}, exit {p.returncode}, pids {pids}, left running {left}")
+
+        # At the first read of the process table in the runner's stop(), which has reached nothing yet,
+        # and at its second, where the binary and its descendants are halted. The guard's first read
+        # takes 2 s, as on a host with a large process table: a binary that died meanwhile would leave
+        # its descendants to init.
+        for name, read in (("caller-group-killed-during-stop", "1"), ("caller-group-killed-once-halted", "2")):
+            entered = os.path.join(td, f"stop-entered-{read}")
+            guard_stops(name, {"HOOK_TABLE_ENTERED": entered, "HOOK_TABLE_SECS": "120", "HOOK_TABLE_READ": read,
+                               "HOOK_GUARD_SECS": "2"}, kill_at=lambda _, f=entered: os.path.exists(f))
+        # After each of the first three SIGKILLs of the runner's stop(), of four: to the binary, its two
+        # descendants and the group's leader. The guard's first read waits 1 s, so that each process the
+        # runner's death ends has ended by then: until it has, the table still shows it as a parent.
+        for n in ("1", "2", "3"):
+            guard_stops(f"runner-killed-after-its-kill-{n}", {"HOOK_END_AT_KILL": n, "HOOK_GUARD_SECS": "1"})
+        # The binary starts a child in a session of its own after the guard's first read, before the
+        # guard acts on it.
+        read = os.path.join(td, "guard-read")
+        guard_stops("child-started-after-the-guards-read",
+                    {"HOOK_GUARD_READ_ENTERED": read, "HOOK_GUARD_READ_WAIT": os.path.join(
+                        td, "pids-child-started-after-the-guards-read"), "HOOK_GUARD_READ_TEXT": "child "},
+                    kill_at=lambda pf: pid_of(pf, "binary"), until=read, cfg="long.toml", need=("binary", "child"))
+        # The binary would start that child once the guard is about to kill: it is halted by then. The
+        # guard's second read waits 1 s, so that a process killed before it has ended by then: until it
+        # has, the table still shows it as its child's parent.
+        kill = os.path.join(td, "guard-kill")
+        guard_stops("halted-before-the-guards-kill",
+                    {"HOOK_KILL_ENTERED": kill, "HOOK_KILL_WAIT": os.path.join(td, "pids-halted-before-the-guards-kill"),
+                     "HOOK_KILL_TEXT": "child ", "HOOK_KILL_SECS": "2", "HOOK_GUARD_AGAIN_SECS": "1"},
+                    kill_at=lambda pf: pid_of(pf, "binary"), until=kill, cfg="long.toml", need=("binary",))
 
         # A caller that closed stdin: the guard's pipe must not land on fd 0, where the guard puts
         # /dev/null (the guard would read the run's end there and quit before the binary starts, or
