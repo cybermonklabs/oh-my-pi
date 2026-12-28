@@ -2174,6 +2174,8 @@ interface ForeignEntries {
 	/** How many of this manager's entries, in order from the first, the file holds before them. */
 	shared: number;
 	extendsFrontier: boolean;
+	/** For a copy that only appends ({@link SessionManager.#appendsOnly}): the ids of its entries the file holds. */
+	held?: ReadonlySet<string>;
 }
 
 /**
@@ -2896,6 +2898,14 @@ export class SessionManager {
 	/** The `journalId` of the stored header. */
 	#storedJournalId: string | undefined;
 	#journal: Journal = {};
+	/**
+	 * The session whose journal this manager, a copy, was handed while the host left it ({@link cloneCurrentSession}), for
+	 * the output of a command still running. A stored entry there is the host's: it can come back and change one, or mask
+	 * it by the secrets of a project this copy is not in.
+	 */
+	#handedId: string | undefined;
+	/** A caller asked for a whole body ({@link rewriteEntries}) that has not landed yet. */
+	#askedWhole = false;
 
 	/**
 	 * The unsaved entries a {@link newSession} refused to abandon, as the
@@ -3591,6 +3601,20 @@ export class SessionManager {
 	}
 
 	/**
+	 * Whether this is a copy that writes nothing but the entries its session's file lacks, after them (`#handedId`). It
+	 * writes a whole body only where no file is there, at the sibling it moves to, or where a caller asked for one.
+	 */
+	#appendsOnly(): boolean {
+		return (
+			this.#handedId === this.#sessionId &&
+			!this.#askedWhole &&
+			this.#expectedDiskSize !== null &&
+			!this.#owesMoveOff() &&
+			!this.#sessionOwnedElsewhere()
+		);
+	}
+
+	/**
 	 * Hold the claim on `#sessionId` at `#sessionFile` once the storage has
 	 * confirmed it (`acquireSessionClaim`, SQL storage): `held`, `refused` while
 	 * another live omp process holds it (the claim is then left unset, as for a
@@ -4180,7 +4204,8 @@ export class SessionManager {
 				}
 				const entry = raw as SessionEntry;
 				if (!this.#index.has(entry.id)) {
-					foreign.push(entry);
+					// Of a session read from its newest compaction's cut on, those before the first one it holds are its own.
+					if (!this.#history || shared.size > 0) foreign.push(entry);
 					return true;
 				}
 				shared.add(entry.id);
@@ -4214,7 +4239,13 @@ export class SessionManager {
 					shared.size >= durable.confirmed;
 				let at = this.#entries.length;
 				while (at > 0 && !shared.has(this.#entries[at - 1]!.id)) at--;
-				return { foreign, at, shared: shared.size, extendsFrontier };
+				return {
+					foreign,
+					at,
+					shared: shared.size,
+					extendsFrontier,
+					held: this.#appendsOnly() ? shared : undefined,
+				};
 			},
 		};
 	}
@@ -4230,7 +4261,9 @@ export class SessionManager {
 	 * them with the rest. A `tool_result_prune` record among them blanks the
 	 * tool results it names, and an `entry_patch` record sets its fields on
 	 * the entries it names, as a load does: the rewrite writes those effects
-	 * inline and the patch record empty.
+	 * inline and the patch record empty. The entries a copy that only appends
+	 * holds and the file lacks (`held`) go last: they follow as an append,
+	 * whatever else the host changed.
 	 */
 	#adoptForeignEntries(found: ForeignEntries, diskSize: number): void {
 		// Foreign bytes have not passed the archive's content proof. Preserve
@@ -4238,6 +4271,9 @@ export class SessionManager {
 		this.#archiveLineage = undefined;
 		const leaf = this.#index.leafId();
 		const durable = this.#durable;
+		const { held } = found;
+		const from = durable?.generation === this.#entriesGeneration ? durable.confirmed : 0;
+		const lacking = held && this.#entries.slice(from).filter(entry => !held.has(entry.id));
 		const kept: SessionEntry[] = [];
 		for (const entry of found.foreign) {
 			// A recovery that raced this one may already have kept it.
@@ -4252,7 +4288,16 @@ export class SessionManager {
 			kept.push(entry);
 		}
 		this.#index.setLeaf(leaf);
-		this.#entries = [...this.#entries.slice(0, found.at), ...kept, ...this.#entries.slice(found.at)];
+		if (lacking) {
+			const last = new Set(lacking);
+			this.#entries = [...this.#entries.filter(entry => !last.has(entry)), ...kept, ...lacking];
+			// No record built on this copy's lines vouches for the file's.
+			this.#provenanceInvalid = true;
+			this.#fileIsCurrent = true;
+			this.#rewriteRequired = false;
+		} else {
+			this.#entries = [...this.#entries.slice(0, found.at), ...kept, ...this.#entries.slice(found.at)];
+		}
 		// The spliced entries move every later one: the indexes start afresh over the whole list.
 		this.#renoteEntries();
 		this.#expectedDiskSize = diskSize;
@@ -4269,10 +4314,14 @@ export class SessionManager {
 				resolveBlobRefsInEntriesSync([target], this.#blobs);
 		}
 		if (pruned || patched) this.#noteBodyChanged();
-		this.#durable =
-			found.extendsFrontier && durable && kept.length === found.foreign.length
-				? durableFrontier(this.#entriesGeneration, found.shared + kept.length, diskSize)
-				: undefined;
+		if (lacking) {
+			this.#durable = durableFrontier(this.#entriesGeneration, this.#entries.length - lacking.length, diskSize);
+		} else {
+			this.#durable =
+				found.extendsFrontier && durable && kept.length === found.foreign.length
+					? durableFrontier(this.#entriesGeneration, found.shared + kept.length, diskSize)
+					: undefined;
+		}
 		if (kept.length > 0)
 			logger.warn("Kept session entries another writer added", {
 				sessionFile: this.#sessionFile,
@@ -4455,6 +4504,15 @@ export class SessionManager {
 			}
 			return this.#moveOffSessionFile("contested");
 		}
+		return this.#readSessionFileBack(contested);
+	}
+
+	/**
+	 * Read `contested`, the session file, whole and take what it holds: another writer's entries are kept beside this
+	 * manager's ({@link #adoptForeignEntries}), and its size is the one the next write states. Returns the path to write,
+	 * or `undefined` for a session that stops.
+	 */
+	async #readSessionFileBack(contested: string): Promise<string | undefined> {
 		if (this.#storage.defersSyncPublish) {
 			await this.#storage.confirmWrites?.(contested).catch(() => undefined);
 			await this.#storage.refresh?.({ paths: [contested] });
@@ -4462,7 +4520,7 @@ export class SessionManager {
 		}
 		// The scan tells this manager's entries from another writer's: the ones before the newest compaction's cut
 		// are read first, or all of them would read as the other writer's.
-		if (this.#history) await this.loadHistory();
+		if (this.#history && !this.#appendsOnly()) await this.loadHistory();
 		const epoch = this.#diskEpoch;
 		let scan = this.#foreignEntryScan();
 		for (let reads = 1; ; reads++) {
@@ -4482,6 +4540,8 @@ export class SessionManager {
 					scan = this.#foreignEntryScan();
 					continue;
 				}
+				// A store that is away says nothing of the file, and the sibling would get the copy's whole transcript.
+				if (this.#appendsOnly() && isSessionStoreOutage(readError)) throw readError;
 				if (!isEnoent(readError)) return this.#moveOffSessionFile("replaced");
 				this.#expectedDiskSize = null;
 				this.#oversizedLines = new Set();
@@ -4497,6 +4557,25 @@ export class SessionManager {
 		// An append during the await may have moved the frontier past what was read; the retry republishes.
 		this.#adoptForeignEntries({ ...found, extendsFrontier: false }, scan.bytes());
 		return contested;
+	}
+
+	/**
+	 * Append the entries of a copy that only appends ({@link #appendsOnly}) which its file lacks, after whatever else the
+	 * file holds now, on the disk queue. Resolves to `false` where the copy has to write a whole body after all: no file
+	 * is there now, or it moved to a sibling. Rejects with `refusal` once the host wrote during each of
+	 * {@link MAX_WRITE_CONFLICT_RECOVERIES} reads: such a read no longer says what the file lacks.
+	 */
+	async #appendLacking(sessionFile: string, refusal: Error): Promise<boolean> {
+		for (let reads = 0; reads < MAX_WRITE_CONFLICT_RECOVERIES; reads++) {
+			if (!(await this.#readSessionFileBack(sessionFile))) throw refusal;
+			if (!this.#appendsOnly()) return false;
+			this.#healMissingEntries(true);
+			await this.#closeWriterHandle();
+			await this.#storage.drain(sessionFile);
+			await Promise.all(this.#pendingAppendConfirmations);
+			if (!this.#hasUnsavedEntries()) return true;
+		}
+		throw refusal;
 	}
 
 	/**
@@ -4523,8 +4602,10 @@ export class SessionManager {
 		if (!this.#recoversQueuedConflicts() || !(error instanceof SessionWriteConflictError)) return false;
 		if (sessionFile !== this.#sessionFile || !this.#conflictedSessionFile(error, true)) return false;
 		this.#takenOverConflicts.add(error);
-		this.#fileIsCurrent = false;
-		this.#rewriteRequired = true;
+		if (!this.#appendsOnly()) {
+			this.#fileIsCurrent = false;
+			this.#rewriteRequired = true;
+		}
 		if (this.#queuedConflictRecovery) return true;
 		const recoveries = this.#queuedConflictRecoveries++;
 		const generation = this.#switchGeneration;
@@ -4543,6 +4624,11 @@ export class SessionManager {
 				if (!retryPath) {
 					this.#takenOverConflicts.delete(error);
 					this.#noteDiskFailure(error);
+					return;
+				}
+				if (this.#appendsOnly()) {
+					// A close appends what is missing once this recovery ended.
+					if (!this.#released) this.#appendToCurrentSessionFile();
 					return;
 				}
 				this.#fileIsCurrent = false;
@@ -4885,15 +4971,20 @@ export class SessionManager {
 		commitGuard?: () => boolean,
 		recoveries = 0,
 	): Promise<void> {
-		if (this.#history) await this.loadHistory();
+		if (this.#history && !this.#appendsOnly()) await this.loadHistory();
 		// A subagent transcript whose parent's lease it cannot hold publishes under the parent's sibling.
 		if (sessionFile === this.#sessionFile && this.#holdForParentMove()) {
 			throw new SessionLeaseLostError(sessionFile, this.#leaseId());
 		}
+		let target = sessionFile;
+		if (this.#appendsOnly()) {
+			if (await this.#appendLacking(sessionFile, operationError)) return;
+			if (this.#history) await this.loadHistory();
+			target = this.#sessionFile ?? sessionFile;
+		}
 		// The fence refuses before a move changes the id and the file.
 		this.#assertHistoryLoaded("write the session file whole");
-		let target = sessionFile;
-		if (sessionFile === this.#sessionFile && this.#sessionOwnedElsewhere()) {
+		if (target === this.#sessionFile && this.#sessionOwnedElsewhere()) {
 			const sibling = this.#moveOffSessionFile("open-elsewhere");
 			// A session that stops instead publishes nothing more, at its old path least of all.
 			if (!sibling) throw new SessionLeaseLostError(sessionFile, this.#leaseId());
@@ -5642,6 +5733,7 @@ export class SessionManager {
 		if (stamp.layout.resumes.size > 0) this.#loadRevision++;
 		if (emptiedPatchRecords) this.#coreFoldRevision++;
 		this.#durable = durableFrontier(stamp.generation, stamp.entryCount, bytes);
+		this.#askedWhole = false;
 		const allEntries = stamp.entryCount === this.#entries.length;
 		const prefixStored = stamp.prefix === this.#titleSlotLine() + this.#lineFor(this.#header);
 		if (prefixStored) this.#storedJournalId = this.#header.journalId;
@@ -5942,6 +6034,11 @@ export class SessionManager {
 
 		// A subagent transcript whose parent's lease it cannot hold publishes under the parent's sibling, once it exists.
 		if (this.#holdForParentMove()) return;
+		if (this.#appendsOnly()) {
+			// It reads the file before it appends, which waits: a write here would be a whole body.
+			this.#queueWholeRewrite();
+			return;
+		}
 		if (this.#history && !(isSessionExclusive() && this.#sessionOwnedElsewhere())) {
 			this.#rewriteWithHistory();
 			return;
@@ -6108,9 +6205,15 @@ export class SessionManager {
 		if (this.#released) return;
 		// The body is the whole file: the entries before the newest compaction's cut of a session read from it on are
 		// read first, or the body's serialization refuses (SessionHistoryNotLoadedError).
-		if (this.#history) await this.loadHistory();
+		if (this.#history && !this.#appendsOnly()) await this.loadHistory();
 		// A publish now would state the size the recovery is reading again.
 		if (!queuedRecovery && this.#queuedConflictRecovery) await this.#queuedConflictRecovery;
+		if (this.#appendsOnly()) {
+			const sessionFile = this.#sessionFile;
+			const refusal = new SessionWriteConflictError(sessionFile, this.#expectedDiskSize, null);
+			if ((await this.#scheduleDiskWork(() => this.#appendLacking(sessionFile, refusal))) !== false) return;
+			if (this.#history) await this.loadHistory();
+		}
 
 		const startEpoch = this.#diskEpoch;
 		const outcome: FencedRewriteOutcome =
@@ -7339,6 +7442,9 @@ export class SessionManager {
 		clone.#storeMasking = this.#storeMasking;
 		clone.#suppressBreadcrumb = true;
 		clone.restoreState(this.#captureState());
+		clone.#handedId = persist ? this.#sessionId : undefined;
+		// A change the host still owes stays the host's.
+		clone.#rewriteRequired = false;
 		if (!persist) {
 			clone.#sessionFile = undefined;
 			clone.#setArchiveRestoreNotice(undefined);
@@ -13224,6 +13330,7 @@ export class SessionManager {
 		// The file is written whole: the entries before the newest compaction's cut are read first.
 		if (this.#history) await this.loadHistory();
 		this.#rewriteRequired = true;
+		this.#askedWhole = true;
 		await this.#rewriteAtomically();
 	}
 
