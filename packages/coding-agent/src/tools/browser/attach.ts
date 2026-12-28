@@ -364,6 +364,25 @@ function normalizeCandidateArgs(args: string[]): string[] {
 	return split;
 }
 
+/**
+ * Whether another user's socket answers at 127.0.0.1:`port`, by the uid column of `/proc/net/tcp` and
+ * `tcp6` (Linux). False when they cannot be read or show no such listener: only a proven one counts.
+ */
+async function answeredByAnotherUser(port: number): Promise<boolean> {
+	const uid = process.getuid?.();
+	if (process.platform !== "linux" || uid === undefined) return false;
+	const read = (file: string) => fs.readFile(file, "utf8").catch(() => "");
+	const tables = `${await read("/proc/net/tcp")}\n${await read("/proc/net/tcp6")}`;
+	const rows = tables.split("\n").map(row => row.trim().split(/\s+/));
+	const hexPort = port.toString(16).toUpperCase().padStart(4, "0");
+	// 127.0.0.1, every IPv4 address, every address: the first of these that is bound gets the connection.
+	for (const address of ["0100007F", "00000000", "0".repeat(32)]) {
+		const listener = rows.find(([, local, , state]) => local === `${address}:${hexPort}` && state === "0A");
+		if (listener) return Number(listener[7]) !== uid;
+	}
+	return false;
+}
+
 /** Whether process `pid` runs as `uid`, real and effective, by `/proc/<pid>/status` (Linux). */
 async function runsAsUid(pid: number, uid: number): Promise<boolean> {
 	const status = await fs.readFile(`/proc/${pid}/status`, "utf8").catch(() => null);
@@ -484,6 +503,7 @@ export async function findReusableCdp(
 	}
 	const candidateArgs: string[][] = [];
 	let hasUnreadableCandidate = false;
+	let portOfAnotherUser: number | null = null;
 	for (const process of candidates) {
 		let args: string[];
 		try {
@@ -506,6 +526,11 @@ export async function findReusableCdp(
 		const port = findCdpPortInArgs(args);
 		if (port === null) continue;
 		if (await probeCdpAt(port, options.signal)) {
+			// A browser whose port was taken when it started runs on without one.
+			if (await answeredByAnotherUser(port)) {
+				portOfAnotherUser = port;
+				continue;
+			}
 			const running = new Set(args.slice(1));
 			const missing = (options.appArgs ?? []).filter(
 				arg =>
@@ -533,6 +558,11 @@ export async function findReusableCdp(
 		});
 	if (!canLaunchIsolatedProfile && candidates.length > 0) {
 		const name = path.basename(exe);
+		if (portOfAnotherUser !== null) {
+			throw new ToolError(
+				`Cannot use the running ${name}: another user's program answers at its CDP port ${portOfAnotherUser}. Close ${name} and relaunch it with a --remote-debugging-port that is free.`,
+			);
+		}
 		throw new ToolError(
 			`Cannot launch ${name} because it is already running without a reusable CDP endpoint. Close ${name}, relaunch it with --remote-debugging-port, or pass its CDP endpoint URL as app.`,
 		);
