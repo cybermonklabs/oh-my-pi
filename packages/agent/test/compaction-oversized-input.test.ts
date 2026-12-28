@@ -6,6 +6,7 @@ import {
 	findReadableCompactionIndex,
 	generateSummary,
 	prepareCompaction,
+	remoteCompactionBindsReaders,
 	type SessionEntry,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import { Tokenizer } from "@oh-my-pi/pi-agent-core/tokenizer";
@@ -221,4 +222,22 @@ test("canReplayRemoteCompactionFrom", () => {
 	const completions: Model = { ...openai, api: "openai-completions", remoteCompaction: { api: "openai-responses" } };
 	expect(canReplayRemoteCompactionFrom(completions, claude)).toBe(false);
 	expect(canReplayRemoteCompactionFrom(completions, completions)).toBe(false);
+});
+
+test("remoteCompactionBindsReaders", () => {
+	// An OpenAI lane's payload binds its readers, also through a Responses override; the Anthropic lane's does not.
+	expect(remoteCompactionBindsReaders(codex)).toBe(true);
+	expect(
+		remoteCompactionBindsReaders({
+			...openai,
+			api: "openai-completions",
+			remoteCompaction: { api: "openai-responses" },
+		}),
+	).toBe(true);
+	expect(remoteCompactionBindsReaders(claude)).toBe(false);
+	// Only a payload that binds its readers can refuse one.
+	for (const compactor of [codex, openai, claude]) {
+		if (remoteCompactionBindsReaders(compactor)) continue;
+		for (const reader of [codex, openai, claude]) expect(canReplayRemoteCompactionFrom(compactor, reader)).toBe(true);
+	}
 });

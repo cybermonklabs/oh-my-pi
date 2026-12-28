@@ -363,6 +363,20 @@ function declaresOwnAuthority(providerId: string): boolean {
 	return declares;
 }
 
+/** Whether two {@link ModelRegistry} availability keys hold the same inputs, entry by entry (`Object.is`). */
+function sameSnapshotKey(a: readonly unknown[], b: readonly unknown[]): boolean {
+	if (a.length !== b.length) return false;
+	for (let i = 0; i < a.length; i++) if (!Object.is(a[i], b[i])) return false;
+	return true;
+}
+
+/** Whether `models` still holds exactly `members`, in order: nobody mutated the shared snapshot. */
+function sameModels(models: readonly Model<Api>[], members: readonly Model<Api>[]): boolean {
+	if (models.length !== members.length) return false;
+	for (let i = 0; i < models.length; i++) if (models[i] !== members[i]) return false;
+	return true;
+}
+
 /**
  * How long a redirected endpoint's model list stands: its cache lifetime, and
  * the period at which a running registry asks the endpoint again.
@@ -996,6 +1010,18 @@ export class ModelRegistry {
 	#snapshotCompositions = 0;
 	// Sliced work must restart when a reload, registration or landing changes the inputs it read.
 	#compositionEpoch = 0;
+	// Moves wherever the provider lookup slices (`#providerLookupSnapshots`) are dropped: the inputs of a
+	// lazy composition changed, so a getAvailable snapshot taken from one is stale too.
+	#lookupGeneration = 0;
+	/**
+	 * Last {@link getAvailable} result per kind: the key of the inputs it was
+	 * filtered from ({@link #availableSnapshotKey}) and a private copy of its
+	 * members, so a caller that mutates the shared array cannot poison it.
+	 */
+	#availableSnapshots = new Map<
+		ModelKind | "all",
+		{ key: readonly unknown[]; models: Model<Api>[]; members: readonly Model<Api>[] }
+	>();
 	#startupCatalog?: StartupCatalog;
 	#cachedStandardModelsByProvider: Map<string, Model<Api>[]> = new Map();
 	#pendingStandardCacheProviders: Set<string> = new Set();
@@ -2533,6 +2559,7 @@ export class ModelRegistry {
 		this.#hasFullSnapshot = false;
 		this.#internedStaticModels.clear();
 		this.#providerLookupSnapshots.clear();
+		this.#lookupGeneration++;
 	}
 
 	#resetStaticComposition(): void {
@@ -2573,12 +2600,15 @@ export class ModelRegistry {
 
 	#invalidateProviderModelCache(providerName: string): void {
 		const prefix = `${providerName}\u0000`;
+		// Lookup slices are stored under the lowercased id (`#modelsForProviderLookup`).
+		this.#providerLookupSnapshots.delete(providerName.trim().toLowerCase());
 		for (const key of this.#internedStaticModels.keys()) {
 			if (key.startsWith(prefix)) {
 				this.#internedStaticModels.delete(key);
 			}
 		}
 		this.#providerLookupSnapshots.delete(providerName);
+		this.#lookupGeneration++;
 	}
 
 	/** A modifier runs only for a provider holding OAuth credentials; without one it cannot touch the catalog. */
@@ -6763,9 +6793,12 @@ export class ModelRegistry {
 		// catalog modifiers can inspect live credentials, so keep reprojecting
 		// those rather than extending the lifetime of their output.
 		if (availableProviders.size === 1 && !this.#modelModifierCanApply()) {
-			const models = this.#modelsForProviderLookup(availableProviders.values().next().value!);
+			// The slice matches the id case-insensitively, so it can hold rows of another spelling of it (a
+			// provider of its own, possibly unavailable): keep the available provider's rows only.
+			const provider = availableProviders.values().next().value!;
+			const models = this.#modelsForProviderLookup(provider);
 			const include = this.#createAvailabilityFilter(kind);
-			return include ? models.filter(include) : models.slice();
+			return models.filter(model => model.provider === provider && (include?.(model) ?? true));
 		}
 		const models = this.#composeStaticModels(availableProviders);
 		const include = this.#createAvailabilityFilter(kind);
@@ -6773,12 +6806,112 @@ export class ModelRegistry {
 	}
 
 	/**
+	 * Advances on every static reload, runtime registration change (a
+	 * discovery-only provider included) and discovery landing. A caller caching
+	 * what it derived from the catalog's providers keys on it together with
+	 * {@link getAvailable}'s snapshot.
+	 */
+	get compositionEpoch(): number {
+		return this.#compositionEpoch;
+	}
+
+	/**
 	 * Get available models of one catalog kind.
 	 * This is a fast auth check that doesn't refresh OAuth tokens. The default
 	 * is chat-only; pass `"all"` to include authenticated and keyless runners.
+	 *
+	 * The same array comes back until an input of the filter changes
+	 * ({@link #availableSnapshotKey}). Model resolution caches its indexes on
+	 * this array and sessions call this on every resolve, so a new array on
+	 * every call refilters the catalog and rebuilds those indexes. A call
+	 * composes no full catalog: a registry not composed yet answers with the
+	 * lazy composition of its available providers, as before, and keeps that
+	 * answer until a lookup slice is dropped or the composition epoch moves.
+	 * While a whole-catalog modifier (an extension's `oauth.modifyModels`) can
+	 * apply to such a registry, every call composes again, since the modifier
+	 * reads the live credentials. Treat the result as read-only: a mutated
+	 * snapshot is detected and recomputed, but other holders of it see the
+	 * change.
 	 */
 	getAvailable(kind: ModelKind | "all" = "chat"): Model<Api>[] {
-		return this.getAvailableForProviders(new Set(this.#knownStaticProviders()), kind);
+		if (!this.#hasFullSnapshot && this.#modelModifierCanApply()) {
+			return this.getAvailableForProviders(new Set(this.#knownStaticProviders()), kind);
+		}
+		let key = this.#availableSnapshotKey();
+		const cached = this.#availableSnapshots.get(kind);
+		if (cached && sameModels(cached.models, cached.members) && sameSnapshotKey(cached.key, key)) {
+			return cached.models;
+		}
+		let models = this.getAvailableForProviders(new Set(this.#knownStaticProviders()), kind);
+		// An input that changed while the filter ran (a lazy composition loading a pending provider cache, a
+		// credential answer) leaves the result older than the inputs: filter once more from the inputs as they
+		// now stand. The result is stored under the key read before its filter, so a later change still shows.
+		const after = this.#availableSnapshotKey();
+		if (!sameSnapshotKey(key, after)) {
+			key = after;
+			models = this.getAvailableForProviders(new Set(this.#knownStaticProviders()), kind);
+		}
+		this.#availableSnapshots.set(kind, { key, models, members: models.slice() });
+		return models;
+	}
+
+	/**
+	 * Everything {@link getAvailableForProviders} reads for the known providers,
+	 * by identity or value, one entry per input in a fixed order: whether the
+	 * catalog is composed and its snapshot; the composition epoch and the
+	 * lookup slices' generation, which reloads, registrations and landings
+	 * move; the rows a lazy composition reads; each known provider's
+	 * availability; and for each provider override what its endpoint roster and
+	 * API scope read (`#endpointRoster`, `#createAvailabilityFilter`), under the
+	 * same conditions: whether it lists at a gateway, and then whether a runtime
+	 * key is in use for it, only for a provider that takes its roster from its
+	 * endpoint (on a worker, each answer is a call to the owner). Building it
+	 * costs one availability check per known provider, not a pass over the
+	 * catalog.
+	 */
+	#availableSnapshotKey(): unknown[] {
+		const isProviderAvailable = this.#createProviderAvailabilityCheck();
+		const key: unknown[] = [
+			this.#hasFullSnapshot,
+			this.#models,
+			this.#compositionEpoch,
+			this.#lookupGeneration,
+			this.#startupCatalog,
+			this.#customModelOverlays,
+			this.#runtimeModelOverlays,
+			this.#cachedDiscoverableModels,
+			this.#runtimeDiscoveredModels,
+			this.#runtimeDiscoveredModels.length,
+			this.#cachedStandardModelsByProvider.size,
+			this.#pendingStandardCacheProviders.size,
+			this.#discoverableProviders,
+			this.#discoverableProviders.length,
+		];
+		for (const provider of this.#knownStaticProviders()) key.push(provider, isProviderAvailable(provider));
+		for (const overrides of [this.#providerOverrides, this.#runtimeProviderOverrides]) {
+			key.push(overrides.size);
+			for (const [providerId, override] of overrides) {
+				const listed = this.#runtimeAuthoritativeProviders.has(providerId)
+					? this.#runtimeDiscoveredModels
+					: this.#cachedAuthoritativeProviders.has(providerId)
+						? this.#cachedStandardModelsByProvider.get(providerId)
+						: undefined;
+				const roster = listed !== undefined && this.#takesRosterFromEndpoint(providerId);
+				const gateway = roster && this.#atGateway(providerId);
+				key.push(
+					providerId,
+					override,
+					this.#providerOverrides.get(providerId),
+					this.#runtimeProviderOverrides.get(providerId),
+					this.#runtimeModelManagers.has(providerId),
+					listed,
+					roster,
+					gateway,
+					roster && !gateway && this.#runtimeKeyInUse(providerId),
+				);
+			}
+		}
+		return key;
 	}
 
 	/**
@@ -7115,6 +7248,15 @@ export class ModelRegistry {
 	/** Whether settings disable `provider` (`disabledProviders`). */
 	#isProviderDisabled(provider: string): boolean {
 		return getDisabledProviderIdsFromSettings(this.#settings).has(provider);
+	}
+
+	/**
+	 * The providers this registry's settings disable (`disabledProviders`),
+	 * sorted. {@link find} and the availability filter read them on every call,
+	 * and a session can hold other settings than its registry.
+	 */
+	disabledProviderList(): string[] {
+		return [...getDisabledProviderIdsFromSettings(this.#settings)].sort();
 	}
 
 	/**
@@ -7821,6 +7963,7 @@ export class ModelRegistry {
 				// provider slice; an ordinary overlay only invalidates its provider.
 				if (config.oauth?.modifyModels) {
 					this.#providerLookupSnapshots.clear();
+					this.#lookupGeneration++;
 					this.#internedStaticModels.clear();
 				} else {
 					this.#invalidateProviderModelCache(providerName);

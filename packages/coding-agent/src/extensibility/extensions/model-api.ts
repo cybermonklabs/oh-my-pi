@@ -34,7 +34,8 @@ export function createExtensionModelQuery(
 	cooldowns: ExtensionModelCooldowns,
 ): ExtensionModelQuery {
 	return {
-		list: () => modelRegistry.getAvailable(),
+		// A copy: the registry's array is shared by every caller until an input changes.
+		list: () => modelRegistry.getAvailable().slice(),
 		current: () => cooldowns.current?.() ?? getModel(),
 		// resolveModelRoleValue expands a role alias (`@slow`) to its full configured
 		// priority list and tries each pattern — the same path core selection uses — so a

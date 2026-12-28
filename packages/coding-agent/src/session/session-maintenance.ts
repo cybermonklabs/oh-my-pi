@@ -44,6 +44,7 @@ import {
 	prepareCompaction,
 	promptBudgetTokens,
 	RESCUE_SHAKE_CONFIG,
+	remoteCompactionBindsReaders,
 	remoteCompactionPolicyModel,
 	remotePreserveReusable,
 	resolveBudgetReserveTokens,
@@ -1110,9 +1111,12 @@ export class SessionMaintenance {
 			if (local.length !== methods.length && !local.includes("soft")) local.push("soft");
 			return { ...settings, methodOrder: local, remoteEnabled: false, remoteEndpoint: undefined };
 		}
+		// Only a compactor whose native payload binds its readers (the OpenAI Responses lanes) needs the routes: any
+		// other leaves a summary every route reads, and the route walk resolves the whole fallback chain.
 		if (
 			!model ||
 			!methods.includes("remote") ||
+			!remoteCompactionBindsReaders(model) ||
 			(this.#host.routeReaders?.() ?? []).every(reader => canReplayRemoteCompactionFrom(model, reader))
 		) {
 			return settings;
