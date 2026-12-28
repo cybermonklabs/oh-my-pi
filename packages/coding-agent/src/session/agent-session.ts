@@ -18566,6 +18566,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#agentKind === "main") recordSessionActivation(this.sessionManager);
 	}
 
+	/** Go on in this session after a way out of it was refused, with the agent records that the abort left queued. */
+	#stayInSession(): void {
+		this.#reconnectToAgent();
+		this.#resumeIrcRecordsAfterSessionTransition(this.#sessionGeneration);
+	}
+
 	/**
 	 * Start a new session, optionally with initial messages and parent tracking.
 	 * Clears all messages and starts a new session.
@@ -18594,19 +18600,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		this.#disconnectFromAgent();
 		let advisorRecordersDetached = false;
-		await this.abort();
-		this.#cancelOwnAsyncJobs(plainTurnAbortReason("stop"));
-		this.#closeAllProviderSessions("new session");
-		await this.#bash.flushPending();
-		const bashTransition = this.#bash.beginSessionTransition({ persistDetached: options?.drop !== true });
 		let sessionTransitioned = false;
+		const endOutgoingWork = (): void => {
+			this.#cancelOwnAsyncJobs(plainTurnAbortReason("stop"));
+			this.#closeAllProviderSessions("new session");
+		};
 		try {
+			await this.abort();
+			// A job must not write into the session while it is deleted.
+			if (options?.drop) endOutgoingWork();
+			await this.#bash.flushPending();
+			const bashTransition = this.#bash.beginSessionTransition({ persistDetached: options?.drop !== true });
 			advisorRecordersDetached = true;
 			await this.#advisors.drainAndDetachRecorders();
 			try {
-				this.#releaseQueuedInputReservations();
-				this.agent.reset();
-				this.tokenRate.reset();
 				if (options?.drop && previousSessionFile) {
 					try {
 						await this.sessionManager.dropSession(previousSessionFile);
@@ -18616,10 +18623,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				} else {
 					await this.sessionManager.flush({ leavesChange: true });
 				}
-				await this.sessionManager.newSession({
-					...options,
-					additionalDirectories: cfgWorkspaceAdditionalDirectories.get(this.settings),
-				});
+				await this.sessionManager.newSession(
+					{ ...options, additionalDirectories: cfgWorkspaceAdditionalDirectories.get(this.settings) },
+					() => {
+						// As on a switch, the jobs end once the session is left: a refusal keeps them, and their deliveries
+						// wait until then.
+						endOutgoingWork();
+						this.#releaseQueuedInputReservations();
+						this.agent.reset();
+						this.tokenRate.reset();
+					},
+				);
 				this.#recordActivation();
 				this.#bash.markSessionTransition(bashTransition);
 				// The new session owns the transcript from here, so the previous
@@ -18707,6 +18721,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (sessionTransitioned) this.#advisors.resetSessionState();
 				else this.#advisors.reattachRecorderFeeds();
 			}
+			if (!sessionTransitioned) this.#stayInSession();
 		}
 	}
 
@@ -20872,13 +20887,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 
 		this.#disconnectFromAgent();
-		await this.abort({ goalReason: "internal" });
-		await this.#sessionBeforeSwitchReconciler?.();
-
-		await this.#bash.flushPending();
-		// Flush pending writes before switching so restore snapshots reflect committed state.
-		await this.sessionManager.flushBeforeLeaving();
-		if (!this.sessionManager.isHistoryLoaded()) await this.sessionManager.loadHistory();
+		try {
+			await this.abort({ goalReason: "internal" });
+			await this.#sessionBeforeSwitchReconciler?.();
+			await this.#bash.flushPending();
+			// Flush pending writes before switching so restore snapshots reflect committed state.
+			await this.sessionManager.flushBeforeLeaving();
+			if (!this.sessionManager.isHistoryLoaded()) await this.sessionManager.loadHistory();
+		} catch (error) {
+			this.#stayInSession();
+			await this.#reconcileModeAfterTransition();
+			throw error;
+		}
 		const previousSessionState = this.sessionManager.captureState();
 		const bashTransition = this.#bash.beginSessionTransition();
 		// Only same-session reloads compare against the prior context to detect
@@ -21692,6 +21712,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			POST_PROMPT_DRAIN_TIMEOUT_MS,
 			"Timed out draining post-prompt tasks before /btw branch",
 		);
+		// A refusal must come before the queued messages go. Only an unsaved session waits here, since a prompt that
+		// starts meanwhile stops the branch.
+		if (this.sessionManager.holdsUnsavedChange()) await this.sessionManager.flushBeforeLeaving();
 		this.#assertIdleForSnapshot("branch /btw");
 
 		this.#clearPendingNextTurnMessages();

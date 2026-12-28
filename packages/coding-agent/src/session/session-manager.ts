@@ -4541,14 +4541,18 @@ export class SessionManager {
 			this.#shouldHaveSessionFile()
 		);
 	}
+	/** Whether a way out of the session writes it whole first. */
+	#owesWholeWrite(): boolean {
+		// A transcript adopted under a refused claim was never this manager's: it owes only its move to a sibling.
+		return this.#owesFileChange() && this.#heldAdoptionFile !== this.#sessionFile;
+	}
 
 	/**
 	 * Write the session whole when it owes a change no append carries, before it is left for another session: nothing
 	 * writes it afterwards. Rejects while storage still lacks the change, naming the failure and the way out.
 	 */
 	async #writeOwedChange(): Promise<void> {
-		// A transcript adopted under a refused claim was never this manager's: it owes only its move to a sibling.
-		if (!this.#owesFileChange() || this.#heldAdoptionFile === this.#sessionFile) return;
+		if (!this.#owesWholeWrite()) return;
 		let failure: unknown;
 		try {
 			await this.#rewriteAtomically(this.#expiredLockWait);
@@ -10243,9 +10247,10 @@ export class SessionManager {
 	 * load lands (see {@link #writeEntriesWaitingForLoad}). A change no append
 	 * carries is written whole, except for a `drop`. When any of that fails,
 	 * this rejects with the failure and switches nothing; calling again for the
-	 * same unsaved state switches anyway, abandoning it.
+	 * same unsaved state switches anyway, abandoning it. `leaving` runs in the
+	 * step that leaves the session, after everything that can refuse.
 	 */
-	async newSession(options?: NewSessionOptions): Promise<string | undefined> {
+	async newSession(options?: NewSessionOptions, leaving?: () => void): Promise<string | undefined> {
 		const refused = this.#refusedSessionSwitch;
 		const abandoning =
 			refused?.generation === this.#entriesGeneration &&
@@ -10302,7 +10307,9 @@ export class SessionManager {
 				edit: this.#owesFileChange(),
 				error: this.#diskFailure?.message,
 			});
-		} else if (!abandoning && options?.drop !== true) {
+		}
+		// Asked again after each answer: an edit can come up while the answer is on its way.
+		while (!abandoning && options?.drop !== true && this.#owesWholeWrite()) {
 			try {
 				await this.#writeOwedChange();
 			} catch (error) {
@@ -10313,6 +10320,7 @@ export class SessionManager {
 		this.#refusedSessionSwitch = undefined;
 		this.#recordLeftSession(this.#sessionId, this.#sessionFile);
 		const sessionFile = this.#resetToNewSession(options);
+		leaving?.();
 		if (options?.drop !== true) await this.ensureOnDisk();
 		return sessionFile;
 	}
