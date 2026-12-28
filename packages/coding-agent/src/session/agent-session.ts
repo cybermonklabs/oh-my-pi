@@ -12450,8 +12450,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#usagePreflightReadyForNextModelCall = false;
 		this.#detachUsageBeforeQueueDequeue?.();
 		this.#detachUsageBeforeQueueDequeue = undefined;
+		// The usage admission ends here, but not the request builder's ticket: a run this dispose lets finish was admitted
+		// before it began (prompt() and sendCustomMessage() refuse a new one from here, and no continuation starts), so
+		// its model calls still take their ticket, which the send point checks, until the session leaves its agent.
 		this.#detachUsageBeforeModelCall?.();
-		this.#detachUsageBeforeModelCall = undefined;
+		this.#detachUsageBeforeModelCall = this.agent.addBeforeModelCallHook(() => this.#admitDisposingModelCall());
 		if (this.agent.prepareQueuedMessages === this.#prepareQueuedUserMessages) {
 			this.agent.prepareQueuedMessages = undefined;
 		}
@@ -12771,6 +12774,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// settles inside it still reaches subscribers (issue #18450); detach now
 		// so events past the deadline are neither forwarded nor persisted.
 		this.#disconnectFromAgent();
+		// A run past the drain deadline outlives the session: its later model calls take no ticket, so none goes out.
+		this.#detachUsageBeforeModelCall?.();
+		this.#detachUsageBeforeModelCall = undefined;
 		// So does a transition's pause, which kept what the agent emitted while it ran: those events go to the journal
 		// the transition started on, written before the writer closes below (a revival may reopen that file right after).
 		// A refused write is reported once the teardown below is done: nothing is left that could write them later.
@@ -14545,6 +14551,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	modelCallTicket(): SessionRequestTicket | undefined {
 		return this.#modelCallTickets.get(Agent.executingRunOrdinal(this.agent));
+	}
+
+	/**
+	 * The admission of a model call made while the session disposes ({@link beginDispose}): its run was admitted before
+	 * the dispose began, so no usage admission or wake preparation runs, but the call takes a `model-call` ticket from
+	 * the request builder as any other does. The builder still refuses while a transition holds a staged conversation,
+	 * or while the run's history is stale.
+	 */
+	#admitDisposingModelCall(): void {
+		const run = Agent.executingRunOrdinal(this.agent);
+		this.#modelCallTickets.delete(run);
+		this.#modelCallTickets.set(run, this.#requestConversation("model-call").ticket);
 	}
 
 	/**
