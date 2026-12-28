@@ -4462,7 +4462,8 @@ export class SessionManager {
 	 * writes it afterwards. Rejects while storage still lacks the change, naming the failure and the way out.
 	 */
 	async #writeOwedChange(): Promise<void> {
-		if (!this.#owesFileChange()) return;
+		// A transcript adopted under a refused claim was never this manager's: it owes only its move to a sibling.
+		if (!this.#owesFileChange() || this.#heldAdoptionFile === this.#sessionFile) return;
 		let failure: unknown;
 		try {
 			await this.#rewriteAtomically(this.#expiredLockWait);
