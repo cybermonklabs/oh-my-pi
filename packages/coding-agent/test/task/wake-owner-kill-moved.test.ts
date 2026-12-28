@@ -20,6 +20,7 @@ import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { attachIrcWakeTurnMonitor } from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
 import { withTimeout } from "@oh-my-pi/pi-utils";
 import { useRouteRows } from "../helpers/model-route-rows";
 
@@ -233,3 +234,83 @@ it.each(["old", "current"] as const)(
 	},
 );
 
+/**
+ * A marked report the IRC bus admits into a pending owner wait that ends before the hand-off completes is kept in
+ * the owner's mailbox (`IrcDeliveryReceipt.kept`): the report keeps its claim, so the owner gets the result once,
+ * from its next read, and no later `wait` hands it over again. A wait that takes the report keeps it once too.
+ */
+it.each(["waiter aborts", "waiter accepts"] as const)(
+	"delivers one report when an IRC admission race ends and the %s",
+	async mode => {
+		const manager = new AsyncJobManager({});
+		const main = await parentSession(manager, "owner during admission");
+		const publisher = new AsyncJobManager({});
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const settled = Promise.withResolvers<boolean>();
+		const controller = new AbortController();
+		const waiting = IrcBus.global()
+			.wait(
+				parent,
+				{
+					from: child,
+					instanceId: main.instanceId,
+					admit: async () => {
+						entered.resolve();
+						await release.promise;
+						return "injected";
+					},
+				},
+				0,
+				controller.signal,
+			)
+			.catch(() => null);
+		const settle = publisher.settleResultClaim.bind(publisher);
+		vi.spyOn(publisher, "settleResultClaim").mockImplementation((ref, delivered) => {
+			settle(ref, delivered);
+			settled.resolve(delivered);
+		});
+		try {
+			const id = publisher.publishCompleted(
+				"task",
+				"bound result",
+				{ text: marker },
+				{
+					id: "buffered-owner-report",
+					ownerId: parent,
+					agentId: child,
+					ownerInstanceId: main.instanceId,
+					ownerConversation: { instanceId: main.instanceId },
+				},
+			);
+			await withTimeout(entered.promise, 5_000, "the real bus did not admit the report into its pending wait");
+			expect(publisher.resultClaimHolder(id)).toBe("reporting");
+			if (mode === "waiter aborts") controller.abort();
+			release.resolve();
+			const directly = await withTimeout(waiting, 5_000, "the first bus wait did not settle");
+			const delivered = await withTimeout(settled.promise, 5_000, "the report did not settle its real claim");
+			const tool = new WaitTool(ownerToolSession(main, publisher));
+			const first = await tool.execute("first", {});
+			const second = await tool.execute("second", {});
+			const saw = {
+				directly: directly?.body.includes(marker) ?? false,
+				first: JSON.stringify(first.content).includes(marker),
+				second: JSON.stringify(second.content).includes(marker),
+				delivered,
+				holder: publisher.resultClaimHolder(id),
+			};
+			console.log(`admission race (${mode}): ${JSON.stringify(saw)}`);
+			expect(saw).toEqual(
+				mode === "waiter aborts"
+					? { directly: false, first: true, second: false, delivered: true, holder: "reported" }
+					: { directly: true, first: false, second: false, delivered: true, holder: "reported" },
+			);
+		} finally {
+			controller.abort();
+			release.resolve();
+			await publisher.dispose({ timeoutMs: 1_000 });
+			await manager.dispose({ timeoutMs: 1_000 });
+		}
+	},
+	20_000,
+);

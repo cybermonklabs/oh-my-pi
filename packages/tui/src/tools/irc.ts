@@ -85,6 +85,12 @@ export interface IrcDeliveryReceipt {
 	to: string;
 	outcome: "injected" | "woken" | "revived" | "failed";
 	error?: string;
+	/**
+	 * With `failed`: the recipient's session did not take the message, but the bus kept it in the recipient's mailbox,
+	 * and the recipient's next `wait` or inbox read returns it. A sender that must not hand the same content over twice
+	 * counts it as on its way, not as lost.
+	 */
+	kept?: true;
 }
 /** Status ordering for peer rosters in child prompts. */
 export const LIST_STATUS_ORDER: Record<string, number> = { running: 0, idle: 1, parked: 2 };

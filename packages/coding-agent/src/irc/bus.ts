@@ -933,13 +933,14 @@ export class IrcBus implements IrcBusApi {
 			// The wait ended (timed out, aborted, or its signal fired) while admission was in flight: the message
 			// never reached it, so `waiter.resolve` below would be a no-op and the body would be lost. Keep it in
 			// the mailbox for a later wait/inbox and report failure, so the sender is not told of a delivery that
-			// did not happen.
+			// did not happen, marked as kept: the recipient's next read returns it.
 			if (!waiter.active()) {
 				this.#enqueue(message);
 				return {
 					to: message.to,
 					outcome: "failed",
 					error: `Agent "${message.to}"'s wait ended before the message was delivered; it was kept for a later read.`,
+					kept: true,
 				};
 			}
 			waiter.resolve(message);
@@ -976,13 +977,16 @@ export class IrcBus implements IrcBusApi {
 			// Live hand-off failed (e.g. recipient disposed mid-shutdown): buffer
 			// the message so a later `wait`/`inbox` from the recipient can still
 			// pick it up. The receipt stays "failed" — the recipient has not
-			// seen it. A recipient forgotten during this delivery and not live
-			// again keeps no mailbox (see forgetAgent), so nothing is buffered.
-			if (!flight.toForgotten || isLive(this.#registry.get(message.to))) this.#enqueue(message);
+			// seen it — and says it was kept. A recipient forgotten during this
+			// delivery and not live again keeps no mailbox (see forgetAgent), so
+			// nothing is buffered.
+			const kept = !flight.toForgotten || isLive(this.#registry.get(message.to));
+			if (kept) this.#enqueue(message);
 			return {
 				to: message.to,
 				outcome: "failed",
 				error: error instanceof Error ? error.message : String(error),
+				...(kept ? { kept: true as const } : {}),
 			};
 		}
 	}

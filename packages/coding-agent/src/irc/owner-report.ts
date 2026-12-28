@@ -245,8 +245,9 @@ const REFUSED_REPORT_RESENDS = 8;
  * route claimed first (a `wait`, a kill, a delivery) is not sent, and while the report holds the claim no other route
  * hands the result over. A refusal by the session that holds the name delivered and kept nothing (it was changing
  * conversation): the report is sent again once that change ends, to the conversation that holds the name then,
- * still under the claim. A delivered report keeps the claim for good; one that fails for good hands it back, and is
- * logged: the report has no other route.
+ * still under the claim. A delivered report, and one the bus kept in the owner's mailbox for its next read
+ * (`IrcDeliveryReceipt.kept`), keeps the claim for good; one that fails for good hands it back, and is logged: the
+ * report has no other route.
  */
 export async function sendUnconfirmedOwnerReport(
 	agentId: string,
@@ -283,7 +284,9 @@ export async function sendUnconfirmedOwnerReport(
 			const receipt = await IrcBus.global().send(
 				unconfirmedOwnerReport(agentId, ownerId, text, options, holder, holdsAsk),
 			);
-			if (receipt.outcome !== "failed") {
+			// A message the bus kept in the owner's mailbox reaches the owner's next read: the report holds the claim, so
+			// no `wait` or kill hands the same result over again beside it.
+			if (receipt.outcome !== "failed" || receipt.kept) {
 				delivered = true;
 				return;
 			}
