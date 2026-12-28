@@ -1793,19 +1793,22 @@ class FileSessionStorageWriter implements SessionStorageWriter {
  * reclaims it on process exit (including SIGKILL), so no wall-clock age
  * heuristic decides liveness and no unlink races ownership (F2). The inner
  * layer is the lockfile protocol below, kept so writers on a previous
- * binary still interoperate through the same file they always have; among
- * current writers the gate serializes the whole claim, which also closes
- * the two-reclaimer unlink race (rJDh). Against a previous-binary peer the
- * protocol degrades to its released semantics, documented on the steal
- * path. Appends claim the lockfile only when a previous-binary publisher
- * can be in flight (see `#withAppendLock`), so a transcript line does not
- * create and unlink a file beside the session. The window that remains is
- * non-cooperating writers (plain editors), against which the size check
- * still fails closed whenever the skew is detectable.
+ * binary still interoperate through the same file they always have. Its
+ * record names only the process, and a worker thread stopped inside the
+ * region runs no `finally`, so its holder also keeps a kernel lock on the
+ * lockfile, which ends with the thread. Among current writers the gate
+ * serializes the whole claim, which also closes the two-reclaimer unlink
+ * race (rJDh). Against a previous-binary peer the protocol degrades to its
+ * released semantics, documented on the steal path. Appends claim the
+ * lockfile only when a previous-binary publisher can be in flight (see
+ * `#withAppendLock`), so a transcript line does not create and unlink a file
+ * beside the session. The window that remains is non-cooperating writers
+ * (plain editors), against which the size check still fails closed whenever
+ * the skew is detectable.
  *
- * The region is held for microseconds and never yields, so in-process
- * contention is impossible; cross-process contention fails closed after a
- * short bounded wait instead of blocking the turn loop.
+ * The region is held for microseconds and never yields, so no thread meets
+ * its own claim; contention with another thread or process fails closed
+ * after a short bounded wait instead of blocking the turn loop.
  */
 const SESSION_PUBLISH_LOCK_WAIT_MS = 500;
 const SESSION_PUBLISH_LOCK_POLL_MS = 2;
@@ -2591,18 +2594,18 @@ export class FileSessionStorage implements SessionStorage {
 		this.ensureDirSync(path.dirname(lockPath));
 		const osGate = this.#acquireOsPublishLock(fpath, this.#osGatePath(lockPath));
 		try {
-			this.#acquirePublishLock(fpath, lockPath);
+			const claim = this.#acquirePublishLock(fpath, lockPath);
 			try {
 				task();
 			} finally {
-				this.#releasePublishLock(fpath, lockPath);
+				this.#releasePublishLock(fpath, lockPath, claim);
 			}
 		} finally {
 			osGate.release();
 		}
 	}
 
-	#releasePublishLock(fpath: string, lockPath: string): void {
+	#releasePublishLock(fpath: string, lockPath: string, claim: NativeFileLock): void {
 		try {
 			fs.unlinkSync(lockPath);
 		} catch (err) {
@@ -2610,6 +2613,7 @@ export class FileSessionStorage implements SessionStorage {
 				logger.warn("Failed to remove session publish lock", { sessionFile: fpath, lockPath });
 			}
 		}
+		claim.release();
 	}
 
 	/**
@@ -2651,11 +2655,11 @@ export class FileSessionStorage implements SessionStorage {
 				// the path off our descriptor.
 				if (!fs.existsSync(lockPath) && landed()) return;
 			}
-			this.#acquirePublishLock(fpath, lockPath);
+			const claim = this.#acquirePublishLock(fpath, lockPath);
 			try {
 				if (!appended || !landed()) append();
 			} finally {
-				this.#releasePublishLock(fpath, lockPath);
+				this.#releasePublishLock(fpath, lockPath, claim);
 			}
 		} finally {
 			osGate.release();
@@ -2706,10 +2710,12 @@ export class FileSessionStorage implements SessionStorage {
 		return `${lockPath}.os`;
 	}
 
-	#acquirePublishLock(fpath: string, lockPath: string): void {
+	/** Claim the lockfile and return the kernel lock its holder keeps on it ({@link #releasePublishLock}). */
+	#acquirePublishLock(fpath: string, lockPath: string): NativeFileLock {
 		const deadline = Date.now() + SESSION_PUBLISH_LOCK_WAIT_MS;
 		for (;;) {
-			if (this.#createPublishLock(lockPath)) return;
+			const claim = this.#createPublishLock(lockPath);
+			if (claim) return claim;
 			if (Date.now() >= deadline) {
 				throw new SessionLockError(fpath, "another writer holds the publish lock");
 			}
@@ -2717,30 +2723,33 @@ export class FileSessionStorage implements SessionStorage {
 		}
 	}
 
-	#createPublishLock(lockPath: string): boolean {
-		if (this.#tryCreatePublishLock(lockPath)) return true;
-		if (!this.#stealStalePublishLock(lockPath)) return false;
+	#createPublishLock(lockPath: string): NativeFileLock | undefined {
+		const claim = this.#tryCreatePublishLock(lockPath);
+		if (claim || !this.#stealStalePublishLock(lockPath)) return claim;
 		return this.#tryCreatePublishLock(lockPath);
 	}
 
 	/**
-	 * Claim the lock name and record its holder. Returns false when another
+	 * Claim the lock name and record its holder. Returns nothing when another
 	 * holder already owns the name. A failure to record the holder removes the
 	 * file it just created, so no caller meets a contentless lock it can
 	 * neither attribute to a live pid nor safely steal.
 	 */
-	#tryCreatePublishLock(lockPath: string): boolean {
+	#tryCreatePublishLock(lockPath: string): NativeFileLock | undefined {
 		let fd: number;
 		try {
 			fd = fs.openSync(lockPath, "wx", 0o600);
 		} catch (err) {
 			if (!hasFsCode(err, "EEXIST")) throw toError(err);
-			return false;
+			return undefined;
 		}
-		const record = `${process.pid}:${Date.now()}\n`;
+		let claim: NativeFileLock | undefined;
 		try {
-			fs.writeFileSync(fd, record);
+			// Before the record: one that names this process, on a file no thread has locked, was left by a stopped thread.
+			claim = NativeFileLock.tryAcquire(lockPath);
+			fs.writeFileSync(fd, `${process.pid}:${Date.now()}\n`);
 		} catch (err) {
+			claim?.release();
 			try {
 				fs.closeSync(fd);
 			} catch {
@@ -2766,11 +2775,9 @@ export class FileSessionStorage implements SessionStorage {
 		try {
 			const held = fs.fstatSync(fd, { bigint: true });
 			const named = statPathByHandle(lockPath);
-			if (!named) return false;
-			return held.ino === named.ino && held.dev === named.dev;
+			if (claim.acquired && named && held.ino === named.ino && held.dev === named.dev) return claim;
 		} catch {
 			// Removed under us: hold nothing, retry.
-			return false;
 		} finally {
 			try {
 				fs.closeSync(fd);
@@ -2778,10 +2785,13 @@ export class FileSessionStorage implements SessionStorage {
 				// Ignore close errors; the lock content is already written.
 			}
 		}
+		claim.release();
+		return undefined;
 	}
 
 	/**
-	 * Remove the lock only when its holder is verifiably dead. Returns whether
+	 * Remove the lock only when its holder is verifiably dead: its process, or,
+	 * where it names this process, the thread that took it. Returns whether
 	 * the caller should retry acquisition: true when the lock vanished (ours
 	 * to take) or was stolen, false when a live holder owns it.
 	 */
@@ -2794,7 +2804,7 @@ export class FileSessionStorage implements SessionStorage {
 		}
 		const pid = publishLockPid(content);
 		if (pid !== undefined) {
-			if (isPidAlive(pid)) return false;
+			if (pid === process.pid ? this.#publishLockClaimed(lockPath) : isPidAlive(pid)) return false;
 		} else if (!this.#isOrphanedPublishLock(lockPath)) {
 			// Contentless or malformed with a fresh mtime: a live acquirer may
 			// still be between create and record. Only a file older than any
@@ -2814,6 +2824,15 @@ export class FileSessionStorage implements SessionStorage {
 			return true;
 		} catch (err) {
 			return !!isEnoent(err);
+		}
+	}
+
+	/** Whether a running thread keeps the kernel lock of the lockfile's holder; one that cannot be probed counts as kept. */
+	#publishLockClaimed(lockPath: string): boolean {
+		try {
+			return NativeFileLock.isHeld(lockPath);
+		} catch {
+			return true;
 		}
 	}
 

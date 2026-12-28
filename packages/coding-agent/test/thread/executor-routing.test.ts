@@ -2543,6 +2543,46 @@ describe("subagent runs routed into pooled workers", () => {
 	);
 
 	it(
+		"stores the next turn of a subagent revived after its worker stopped inside a whole write of its transcript",
+		async () => {
+			const { ref, file, worker, owed } = await owingOnWorker("StoppedInPublish");
+			AgentLifecycleManager.global().setPersistedSubagentReviverFactory(
+				createPersistedSubagentReviverFactory({
+					session: rootSession(),
+					authStorage,
+					modelRegistry,
+					settings,
+					enableLsp: false,
+					eventBus,
+				}),
+				() => 0,
+			);
+			postSessionFault({ kind: "rewrite-crash", file, exitRecord: "unconfirmed" });
+			await worker.ended;
+			const before = storedMessageIds(await Bun.file(file).text());
+
+			const again = await runSubagentFollowUpTurn({
+				id: "StoppedInPublish",
+				agent: AGENT,
+				message: "again",
+				structured: false,
+				storeMaskCwd: cwd,
+			});
+			await mirrorOf(ref.session).sessionManager.flush();
+			const after = storedMessageIds(await Bun.file(file).text());
+
+			expect({
+				owed,
+				output: again.output,
+				sessionFile: ref.sessionFile,
+				kept: after.slice(0, before.length),
+				added: after.length - before.length,
+			}).toEqual({ owed: true, output: "pong", sessionFile: file, kept: before, added: 2 });
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
 		"records the change a worker-homed subagent's session owed as not confirmed written when its worker stops with nothing in flight",
 		async () => {
 			const { ref, file, home, worker, owed } = await owingOnWorker("IdleStop");

@@ -21,6 +21,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { FileLock as NativeFileLock } from "@oh-my-pi/pi-natives";
 import { FileSessionStorage, SessionLockError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import type { PublishLockRequest } from "../fixtures/publish-lock-worker";
 import { startNativeLockHolder } from "../helpers/native-lock-holder";
 
 /** Mirrors the OS-gate sidecar derived in `#withPublishLock`. */
@@ -119,4 +120,71 @@ describe("publish lock OS gate", () => {
 		},
 		10_000,
 	);
+
+	/** A worker thread that renamed its rewrite over `file` and stays inside that publish; with `exit` it ends there. */
+	function publishOnWorker(file: string, exit: boolean) {
+		const worker = new Worker(new URL("../fixtures/publish-lock-worker.ts", import.meta.url).href);
+		const published = Promise.withResolvers<void>();
+		const ended = Promise.withResolvers<void>();
+		worker.addEventListener("message", () => published.resolve());
+		worker.addEventListener("error", event => published.reject(new Error(event.message)));
+		worker.addEventListener("close", () => ended.resolve());
+		worker.postMessage({ file, content: "from the worker\n", exit } satisfies PublishLockRequest);
+		return { worker, published: published.promise, ended: ended.promise };
+	}
+
+	// If this regresses, a subagent whose worker omp stopped inside a transcript rewrite stores nothing more, revived or
+	// not, until omp exits: every write waits on a lock file that names omp's own live process.
+	it.each([
+		{ end: "main stopped", exit: false },
+		{ end: "ended itself", exit: true },
+	])("writes on after a worker thread that $end inside its publish", async ({ exit }) => {
+		const storage = new FileSessionStorage();
+		const sessionPath = path.join(tempDir, "session.jsonl");
+		const lockPath = path.join(tempDir, ".session.jsonl.lock");
+		storage.writeTextSync(sessionPath, "original\n");
+		const { worker, published, ended } = publishOnWorker(sessionPath, exit);
+		if (!exit) {
+			await published;
+			worker.terminate();
+		}
+		await ended;
+		const left = { transcript: fs.readFileSync(sessionPath, "utf8"), lock: fs.existsSync(lockPath) };
+
+		const writer = storage.openWriter(sessionPath);
+		writer.appendSync?.("an append\n");
+		await writer.close();
+		const appended = fs.readFileSync(sessionPath, "utf8");
+		storage.writeTextSync(sessionPath, "a rewrite\n");
+
+		expect({ left, appended, rewritten: fs.readFileSync(sessionPath, "utf8") }).toEqual({
+			left: { transcript: "from the worker\n", lock: true },
+			appended: "from the worker\nan append\n",
+			rewritten: "a rewrite\n",
+		});
+		expect(fs.existsSync(lockPath)).toBe(false);
+	});
+
+	it("refuses a write while a running worker thread holds the lock file alone, and takes it once the thread has ended", async () => {
+		const storage = new FileSessionStorage();
+		const sessionPath = path.join(tempDir, "session.jsonl");
+		const lockPath = path.join(tempDir, ".session.jsonl.lock");
+		storage.writeTextSync(sessionPath, "original\n");
+		const { worker, published, ended } = publishOnWorker(sessionPath, false);
+		await published;
+		// A move away from the path removes the gate's sidecar, where the platform has one, before it lets the lock file go.
+		fs.rmSync(osGatePath(lockPath), { force: true });
+		const record = fs.readFileSync(lockPath, "utf8");
+
+		expect(() => storage.writeTextSync(sessionPath, "from main\n")).toThrow(SessionLockError);
+		expect([fs.readFileSync(sessionPath, "utf8"), fs.readFileSync(lockPath, "utf8")]).toEqual([
+			"from the worker\n",
+			record,
+		]);
+
+		worker.terminate();
+		await ended;
+		storage.writeTextSync(sessionPath, "from main\n");
+		expect(fs.readFileSync(sessionPath, "utf8")).toBe("from main\n");
+	});
 });
