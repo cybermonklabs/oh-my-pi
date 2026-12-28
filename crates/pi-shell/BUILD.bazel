@@ -264,7 +264,8 @@ rust_test(
 # (`#[path = "../src/sys/spawn/unix/vfork.rs"]`), a file none of the suite's
 # sources hold, so its target lists that file too: Bazel's sandbox has only a
 # target's inputs, and rustc reads the included file at compile time. The
-# child sets its OOM adjustment through `pi_builtins::prefer_oom_kill`, so
+# child sets its OOM adjustment and its nice value through
+# `pi_builtins::prefer_oom_kill` and `pi_builtins::lower_tool_priority`, so
 # the target depends on pi-builtins too, which the suite's deps do not list.
 rust_test(
     name = "pi-shell_integration_tests_tests/vfork_child_test",

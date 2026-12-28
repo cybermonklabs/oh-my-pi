@@ -16,8 +16,8 @@
  * {@link runBoundedProbe} spawns with stdin/stdout/stderr detached, enforces a
  * wall-clock timeout, and honors an optional AbortSignal so a turn abort tears
  * the probe down instead of leaking the subprocess. The probe is a tool
- * process: on Linux it runs with the OOM adjustment of tool processes from
- * its first instruction (`ptree.spawnToolProcess`).
+ * process: on Linux it runs with the OOM adjustment and the nice value of
+ * tool processes from its first instruction (`ptree.spawnToolProcess`).
  */
 
 import { ptree } from "@oh-my-pi/pi-utils";
