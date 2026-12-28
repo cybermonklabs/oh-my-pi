@@ -223,7 +223,7 @@ const settings = Settings.isolated({
 		: {}),
 	modelRoles: { default: "stub/stub-model" },
 });
-const { session } = await createAgentSession({
+const { session, extensionsResult } = await createAgentSession({
 	cwd,
 	authStorage,
 	modelRegistry,
@@ -239,6 +239,11 @@ const { session } = await createAgentSession({
 	enableMCP: false,
 	enableLsp: false,
 });
+/** What the root loaded of the agent dir's extensions, and what it failed to load, by file name. */
+const rootExtensions = {
+	loaded: extensionsResult.extensions.map(extension => path.basename(extension.path)),
+	failed: extensionsResult.errors.map(({ path: file, error }) => `${path.basename(file)}: ${error}`),
+};
 // As main.ts installs it: a parked subagent revives from its transcript.
 AgentLifecycleManager.global().setPersistedSubagentReviverFactory(
 	createPersistedSubagentReviverFactory({ session, authStorage, modelRegistry, settings, enableLsp: false }),
@@ -601,5 +606,5 @@ await session.dispose();
 authStorage.close();
 
 process.stdout.write(
-	`${JSON.stringify({ batches, idleTtlMs, spawns, scenario, isolated, discovery, warmIntervalMs, reviveCycles: REVIVE_CYCLES, readings, finalMarkers })}\n`,
+	`${JSON.stringify({ batches, idleTtlMs, spawns, scenario, isolated, discovery, warmIntervalMs, reviveCycles: REVIVE_CYCLES, rootExtensions, readings, finalMarkers })}\n`,
 );

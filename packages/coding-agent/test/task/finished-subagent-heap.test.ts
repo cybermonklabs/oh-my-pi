@@ -33,8 +33,9 @@
  * extension discovery on, and run the `parked` scenario twice: with each subagent bound to the root's imported
  * extensions (`shared`), and with each isolated in its own checkout (`isolated`, as production's
  * `task.isolation.enabled: true` allows), where the subagent's session discovers and loads its extensions itself. They
- * fail when the markers the process holds grow with the finished subagents. `OMP_TEST_FINISHED_SUBAGENT_EXTENSIONS`
- * names more extension files to put beside the marker (comma-separated; e.g. pi-envoy's `dist/envoy.js`).
+ * fail when the markers the process holds grow with the finished subagents, and when the root failed to load an
+ * extension the row put there. `OMP_TEST_FINISHED_SUBAGENT_EXTENSIONS` names more extension files to put beside the
+ * marker (comma-separated; e.g. pi-envoy's `dist/envoy.js`), each with the `skills/` directory beside it if any.
  *
  * The isolated row (`keeps no part of a finished isolated subagent's session in the heap`) runs the `parked` scenario
  * with each subagent isolated and no extension: it fails when a parked isolated subagent's session stays reachable,
@@ -563,7 +564,19 @@ async function probe(root: string, port: number, row: ProbeRow): Promise<Omit<Pr
 		await fs.mkdir(extensionsDir, { recursive: true });
 		await Bun.write(path.join(extensionsDir, "finished-subagent-heap-marker.js"), MARKER_EXTENSION);
 		for (const file of EXTRA_EXTENSIONS) {
-			await fs.copyFile(path.resolve(file), path.join(extensionsDir, path.basename(file)));
+			const source = path.resolve(file);
+			await fs.copyFile(source, path.join(extensionsDir, path.basename(file)));
+			// A bundle that reads its own directory as it loads gets that too: pi-envoy's `dist/envoy.js` fails to
+			// load without the `skills/` beside it. Discovery loads no directory without an index or a manifest.
+			const skills = path.join(path.dirname(source), "skills");
+			if (
+				await fs.stat(skills).then(
+					stat => stat.isDirectory(),
+					() => false,
+				)
+			) {
+				await fs.cp(skills, path.join(extensionsDir, "skills"), { recursive: true });
+			}
 		}
 	}
 	const modelsPath = path.join(agentDir, "models.yml");
@@ -746,6 +759,15 @@ describe.skipIf(!runsRows("extensions"))("extension modules of finished subagent
 				readings.map(reading => reading.unparked),
 				report,
 			).toEqual(readings.map(() => 0));
+			// The root loaded each extension the row put in the agent dir: one that failed to load measures nothing.
+			const { rootExtensions } = JSON.parse(output) as { rootExtensions: { loaded: string[]; failed: string[] } };
+			expect(rootExtensions, report).toEqual({
+				loaded: expect.arrayContaining([
+					"finished-subagent-heap-marker.js",
+					...EXTRA_EXTENSIONS.map(file => path.basename(file)),
+				]),
+				failed: [],
+			});
 			// The instruments see the extension: the root loaded it, every subagent's session bound it, each isolated
 			// one in its own checkout, and the heap snapshot finds the markers the WeakRefs reach.
 			const markers = readings.map(reading => reading.marker);
