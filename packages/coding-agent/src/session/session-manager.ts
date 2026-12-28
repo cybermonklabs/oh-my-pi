@@ -3977,18 +3977,19 @@ export class SessionManager {
 	 */
 	#forkReconcileRetried = false;
 	/**
-	 * The ids of entries this session changed in place and published to the sibling, or still holds unpublished,
-	 * since the fork — what the journal this session left ({@link #forkedSource}) does not have. The reconcile keeps
-	 * this session's copy of each, rather than taking the source's older one back. Empty when no fork is owed.
+	 * The ids of entries this session changed since the fork — in place, published to the sibling or still held
+	 * unpublished, or by taking in another writer's change of the journal it writes since — what the journal this
+	 * session left ({@link #forkedSource}) does not have. The reconcile keeps this session's copy of each, rather than
+	 * taking the source's older one back ({@link #keepFromForkDebts}). Empty when no fork is owed.
 	 */
 	#forkProtectedIds = new Set<string>();
 	/**
 	 * Debts opened while the one {@link #forkedSource} names was still owed: a session that leaves its sibling for
 	 * another (a second `contested` move) owes the sibling it left one reconcile too, and that move pays nothing of
 	 * the first debt. Each waits, in the order the moves opened it, with the ids it protects (as
-	 * {@link #forkProtectedIds}, and also each entry a reconcile before it changes, whose older copy that journal
-	 * holds), and is owed once the debt before it settles ({@link #settleForkDebt}). They belong to
-	 * {@link #forkOwner}, as the owed debt does.
+	 * {@link #forkProtectedIds}; each change the session takes in or makes later is added, see
+	 * {@link #keepFromForkDebts}), and is owed once the debt before it settles ({@link #settleForkDebt}). They belong
+	 * to {@link #forkOwner}, as the owed debt does.
 	 */
 	#queuedForkDebts: Array<{ source: JournalKey; protectedIds: Set<string> }> = [];
 	/**
@@ -5330,12 +5331,15 @@ export class SessionManager {
 			this.#bodyRevision++;
 			this.#notifyForeignEntryPatches([...kept, ...copiedRecords], before, [...(rebuiltIds ?? []), ...rewritten]);
 		}
-		// What a reconcile changed is newer than the copy a journal this session left after the fork holds: a debt
-		// queued behind this one (#queuedForkDebts) keeps this session's copy of each.
-		if (found.kind === "fork") {
-			const changed = [...rewritten, ...[...kept, ...copiedRecords].flatMap(patchedEntryIds)];
-			for (const debt of this.#queuedForkDebts) for (const id of changed) debt.protectedIds.add(id);
-		}
+		// What this take-in changed, from the journal this session writes or from a reconcile, is newer than the copy
+		// each journal a debt still names holds: every reconcile still owed keeps this session's copy.
+		this.#keepFromForkDebts([
+			...kept.map(entry => entry.id),
+			...[...kept, ...copiedRecords].flatMap(patchedEntryIds),
+			...rewritten,
+			...(rebuiltIds ?? []),
+			...(found.whole?.removed ?? []).map(record => record.id),
+		]);
 		if (kept.length > 0)
 			logger.warn("Kept session entries another writer added", {
 				sessionFile: this.#sessionFile,
@@ -6488,6 +6492,21 @@ export class SessionManager {
 	}
 
 	/**
+	 * Keep this session's copy of each of `ids` from every reconcile still owed: the owed one
+	 * ({@link #forkProtectedIds}) and each queued behind it ({@link #queuedForkDebts}). A change the session holds
+	 * now is newer than the copy any journal it left holds, whatever made it: an in-place edit a landed body carried,
+	 * a take-in of the journal it writes, or a reconcile of an earlier debt. Without this an older journal's copy,
+	 * read later, would undo it.
+	 */
+	#keepFromForkDebts(ids: Iterable<string>): void {
+		if (!this.#owesForkReconcile()) return;
+		for (const id of ids) {
+			this.#forkProtectedIds.add(id);
+			for (const debt of this.#queuedForkDebts) debt.protectedIds.add(id);
+		}
+	}
+
+	/**
 	 * Leave `sessionFile` for the writer that keeps changing it and continue in a sibling (`contested`), and owe
 	 * that journal one reconcile: the sibling's first whole body is the moment the fork happens, and a read of the
 	 * source that STARTS after that body lands sees every record committed before it, whatever store holds the
@@ -6580,13 +6599,15 @@ export class SessionManager {
 			logger.warn("The journal this session left no longer holds it; nothing was taken in", {
 				sessionFile: source?.file,
 			});
-			return false;
+			// A debt queued behind this one is owed now: the publish this asks for reaches the hook that reads it, so a
+			// session that writes nothing more still pays it before it closes.
+			return this.#owesForkReconcile();
 		}
 		const before = this.#entries.length;
 		resolveBlobRefsInEntriesSync([...found.foreign, ...(found.edited ?? [])], this.#blobs);
-		// An entry this session changed in place and published to the sibling but never to the source is the
+		// An entry this session changed since the fork (in place, or by a take-in) and never wrote to the source is the
 		// session's own, newer than the source's copy: the reconcile must not take the source's stale copy back.
-		// `#forkProtectedIds` is every such id, captured at the fork and grown with each sibling body since.
+		// `#forkProtectedIds` is every such id, captured at the fork and grown with each change since.
 		const edited = (found.edited ?? []).filter(entry => !this.#forkProtectedIds.has(entry.id));
 		// The sibling's own size stays this manager's expectation: the read measured the journal it left, not this one.
 		this.#adoptForeignEntries(
@@ -6620,7 +6641,9 @@ export class SessionManager {
 	#oweForkReconcile(readError: unknown): boolean {
 		if (isEnoent(readError)) {
 			this.#settleForkDebt();
-			return false;
+			// As for a journal that no longer holds the session: the debt queued behind this one is read by the publish
+			// this asks for.
+			return this.#owesForkReconcile();
 		}
 		this.#noteDiskFailure(readError);
 		this.#rewriteRequired = true;
@@ -7684,13 +7707,9 @@ export class SessionManager {
 			// body carried are the journal's: one made while it was written is still this manager's own.
 			for (const [id, change] of writeToken.localChanges ?? []) {
 				if (this.#localEntryChanges.get(id) === change) this.#localEntryChanges.delete(id);
-				// This edit went to the sibling, not to the journal this session left, nor to one a debt queued behind
-				// it names: each reconcile keeps it.
-				if (this.#owesForkReconcile()) {
-					this.#forkProtectedIds.add(id);
-					for (const debt of this.#queuedForkDebts) debt.protectedIds.add(id);
-				}
 			}
+			// These edits went to the sibling, not to any journal a debt names: each reconcile keeps them.
+			this.#keepFromForkDebts(writeToken.localChanges?.keys() ?? []);
 			this.#unreadJournal = undefined;
 			// A body that carries the records the reconcile took in is durable: the debt the fork owed is settled.
 			if (this.#forkTakenIn && this.#owesForkReconcile()) this.#settleForkDebt();

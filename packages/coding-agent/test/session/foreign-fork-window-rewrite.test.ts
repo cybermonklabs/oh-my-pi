@@ -20,7 +20,9 @@
  * A reconcile that stays owed (its read and its one retry both fail) belongs to the entries that owe it, not to the
  * session id they had: when the session then moves off its sibling (the sibling now holds another session:
  * `replaced`; or another writer races the sibling too: `contested`, which owes the sibling a reconcile of its own),
- * the next sibling owes the first reconcile and pays it there, once, and a second one is paid after it, not instead.
+ * the next sibling owes the first reconcile and pays it there, once, and a second one is paid after it, not instead,
+ * before the session closes, also when the first is settled because its journal is gone. A change the session took in
+ * from its first sibling is newer than the copy the journal it left first holds: the first reconcile keeps it.
  */
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
@@ -521,10 +523,27 @@ for (const { adapter, url } of [{ adapter: "file" as const, url: "file" }, ...LE
 	});
 }
 
+/**
+ * Where and how the other writer revokes the note in the owed-debt rows, and how the session leaves its first sibling.
+ * `source`: in the journal the session first left, after the fork, so the first reconcile takes it in. `sibling`: in
+ * the first sibling before the session leaves it, so the session takes it in from the journal it writes, and the
+ * first reconcile, of a journal that still holds the note's older copy, must keep it. `sibling, late`: in the first
+ * sibling after the session left it, so the second reconcile takes it in. `how` names the change in {@link CHANGES}.
+ */
+const REVOCATIONS = [
+	{ leaves: "replaced", at: "source", how: "rewrites the note's body" },
+	{ leaves: "contested", at: "source", how: "rewrites the note's body" },
+	{ leaves: "contested", at: "source", how: "rewrites a held patch record to patch the note" },
+	{ leaves: "contested", at: "sibling", how: "rewrites the note's body" },
+	{ leaves: "contested", at: "sibling", how: "rewrites a held patch record to patch the note" },
+	{ leaves: "contested", at: "sibling", how: "appends a patch of the note" },
+	{ leaves: "contested", at: "sibling, late", how: "rewrites the note's body" },
+] as const;
+
 for (const { adapter, url } of [{ adapter: "file" as const, url: "file" }, ...LEASE_BACKENDS]) {
 	describe.skipIf(!url)(`a reconcile still owed when the session moves off its sibling, on ${adapter} storage`, () => {
-		for (const leaves of ["replaced", "contested"] as const) {
-			it(`goes with the session to the next sibling (${leaves}), which pays it once`, async () => {
+		for (const { leaves, at, how } of REVOCATIONS) {
+			it(`goes with the session to the next sibling (${leaves}), which pays it once: ${how} (${at})`, async () => {
 				using dir = TempDir.createSync("@omp-fork-debt-carried-");
 				await using db = adapter === "file" ? undefined : await openLeaseDb(adapter, url ?? "");
 				const storage = db ? await db.open({ lease: STILL }) : new FileSessionStorage();
@@ -544,7 +563,13 @@ for (const { adapter, url } of [{ adapter: "file" as const, url: "file" }, ...LE
 					const notices: string[] = [];
 					manager.onPersistenceNotice(notice => notices.push(notice.reason));
 					const told: string[] = [];
-					manager.onForeignEntryPatches(entryIds => told.push(...entryIds));
+					// Whether a notice of the note ever showed it with the revoked body again.
+					let toldStale = false;
+					manager.onForeignEntryPatches(entryIds => {
+						told.push(...entryIds);
+						const note = JSON.stringify(manager.getEntry("n1"));
+						if (entryIds.has("n1") && note.includes(REVOKED_NOTE)) toldStale = true;
+					});
 					const read = async (at: string) =>
 						(db ? (await db.row(at))?.content : fs.readFileSync(at, "utf8")) ?? "";
 					const append = async (record: string) => {
@@ -553,12 +578,19 @@ for (const { adapter, url } of [{ adapter: "file" as const, url: "file" }, ...LE
 						await writer.close();
 						await other.drain();
 					};
+					const change = CHANGES[how];
+					const revoke = async (journalAt: string) => {
+						const stored = await read(journalAt);
+						const revoked = change.how === "append" ? stored + change.apply(stored) : change.apply(stored);
+						await other.writeText(journalAt, revoked);
+						await other.drain();
+					};
 					const warn = spyOn(logger, "warn");
 					cleanups.push(() => warn.mockRestore());
 
-					// Racing turns move the session to a first sibling. The other writer revokes the note after the move,
-					// and every read of the journal left fails part-way while the session writes that sibling: the
-					// reconcile and its retry both fail, so the reconcile stays owed.
+					// Racing turns move the session to a first sibling. Every read of the journal left fails part-way while
+					// the session writes that sibling: the reconcile and its retry both fail, so the reconcile stays owed.
+					// A `source` case revokes the note there after the move.
 					let firstSibling: string | undefined;
 					let sourceReads = 0;
 					await append(racingTurn(0));
@@ -569,8 +601,7 @@ for (const { adapter, url } of [{ adapter: "file" as const, url: "file" }, ...LE
 							sourceReads++;
 							if (firstSibling === undefined) {
 								firstSibling = now;
-								await other.writeText(file, (await read(file)).replace(REVOKED_NOTE, PUBLIC_NOTE));
-								await other.drain();
+								if (at === "source") await revoke(file);
 							}
 							return now === firstSibling ? Object.assign(new Error(READ_ERROR), { code: "EIO" }) : undefined;
 						},
@@ -585,7 +616,8 @@ for (const { adapter, url } of [{ adapter: "file" as const, url: "file" }, ...LE
 
 					// The session's next write moves it off the first sibling: another writer put another session there
 					// (`replaced`), or it keeps appending turns there before each of the session's writes (`contested`),
-					// which opens a second reconcile, of the first sibling, while the first is still owed.
+					// which opens a second reconcile, of the first sibling, while the first is still owed. A `sibling`
+					// case revokes the note there before that write, a `sibling, late` case once the session left it.
 					const firstAt = owed.sibling ?? "";
 					let lastRace = 0;
 					if (leaves === "replaced") {
@@ -599,9 +631,17 @@ for (const { adapter, url } of [{ adapter: "file" as const, url: "file" }, ...LE
 							await other.drain();
 							lastRace = index;
 						};
+						if (at === "sibling") await revoke(firstAt);
 						await raceAt(100);
+						let lateRevoked = false;
 						aroundReads(storage, firstAt, {
-							before: async () => undefined,
+							before: async () => {
+								const late = at === "sibling, late" && !lateRevoked && manager.getSessionFile() !== firstAt;
+								if (!late) return undefined;
+								lateRevoked = true;
+								await revoke(firstAt);
+								return undefined;
+							},
 							after: async n => {
 								if (manager.getSessionFile() === firstAt) await raceAt(100 + n);
 							},
@@ -628,11 +668,16 @@ for (const { adapter, url } of [{ adapter: "file" as const, url: "file" }, ...LE
 						errors: errors.length > 0 && errors.every(error => error.includes(READ_ERROR)),
 						secondMove: paid.sibling !== file && paid.sibling !== owed.sibling,
 						notices,
+						revoked: {
+							source: (await read(file)).includes(PUBLIC_NOTE),
+							sibling: (await read(firstAt)).includes(PUBLIC_NOTE),
+						},
 						paidOnce: {
 							fieldCopies,
 							told: told.filter(id => id === "n1").length,
 							readsAfter: sourceReads - paid.reads,
 						},
+						toldStale,
 						stored: [stored.includes(REVOKED_NOTE), stored.includes(PUBLIC_NOTE)],
 						request: [sent.includes(REVOKED_NOTE), sent.includes(PUBLIC_NOTE)],
 						secondPaid,
@@ -642,7 +687,17 @@ for (const { adapter, url } of [{ adapter: "file" as const, url: "file" }, ...LE
 						errors: true,
 						secondMove: true,
 						notices: ["contested", leaves],
-						paidOnce: { fieldCopies: 1, told: 1, readsAfter: 0 },
+						revoked: { source: at === "source", sibling: at !== "source" },
+						// A revocation the session takes in from the journal it writes is rebuilt, not copied field by field,
+						// and the first reconcile copies nothing. Through a patch record, the first sibling still holds the
+						// note's line from before the patch, which the second reconcile copies once more (the patch, which
+						// the session holds, applies over it again): one copy and one more notice, the body unchanged.
+						paidOnce: {
+							fieldCopies: at !== "sibling" ? 1 : how === "rewrites the note's body" ? 0 : 1,
+							told: at === "sibling" && how !== "rewrites the note's body" ? 2 : 1,
+							readsAfter: 0,
+						},
+						toldStale: false,
 						stored: [false, true],
 						request: [false, true],
 						secondPaid: leaves === "contested" ? true : null,
@@ -650,6 +705,97 @@ for (const { adapter, url } of [{ adapter: "file" as const, url: "file" }, ...LE
 				} finally {
 					await session.dispose();
 					await manager.close();
+					await other.drain();
+				}
+			}, 60_000);
+		}
+
+		// The session writes nothing after its second move and closes: the debt queued behind the first is paid before
+		// that, also when the first is settled without a read because its journal is gone (`replaced`: it holds another
+		// session; `deleted`). The first paid by its read is the control.
+		for (const first of ["paid", "replaced", "deleted"] as const) {
+			it(`pays the debt queued behind the first before it closes, the first ${first}`, async () => {
+				using dir = TempDir.createSync("@omp-fork-debt-close-");
+				await using db = adapter === "file" ? undefined : await openLeaseDb(adapter, url ?? "");
+				const storage = db ? await db.open({ lease: STILL }) : new FileSessionStorage();
+				const other: SessionStorage = db ? await db.open({ claims: false }) : new FileSessionStorage();
+				const file = db
+					? path.join(db.dir.path(), "sessions", "-project-", `2026-12-25T00-00-00-000Z_${ID}.jsonl`)
+					: dir.join("session.jsonl");
+				await storage.writeText(file, journal());
+				await storage.drain();
+				const manager = await SessionManager.open(file, path.dirname(file), storage, { suppressBreadcrumb: true });
+				let closed = false;
+				try {
+					if (db) await manager.claimOpenedSession();
+					else manager.claimForWriting();
+					const notices: string[] = [];
+					manager.onPersistenceNotice(notice => notices.push(notice.reason));
+					const read = async (at: string) =>
+						(db ? (await db.row(at))?.content : fs.existsSync(at) ? fs.readFileSync(at, "utf8") : "") ?? "";
+					const append = async (at: string, record: string) => {
+						const writer = other.openWriter(at);
+						await writer.append(record);
+						await writer.close();
+						await other.drain();
+					};
+					// First move, with every reconcile read of the journal left failing while the session writes the
+					// first sibling: the first debt stays owed. The failed read rejects the write that met it.
+					let firstSibling: string | undefined;
+					await append(file, racingTurn(0));
+					aroundReads(storage, file, {
+						before: async () => {
+							const now = manager.getSessionFile();
+							if (now === file) return undefined;
+							firstSibling ??= now;
+							return now === firstSibling ? Object.assign(new Error(READ_ERROR), { code: "EIO" }) : undefined;
+						},
+						after: async n => {
+							if (manager.getSessionFile() === file) await append(file, racingTurn(n));
+						},
+					});
+					await manager.rewriteEntries().catch(() => undefined);
+					await manager.flush().catch(() => undefined);
+					const firstAt = manager.getSessionFile() ?? "";
+					if (first === "replaced") {
+						await other.writeText(file, journal().replaceAll(ID, OTHER_ID));
+						await other.drain();
+					} else if (first === "deleted") {
+						await other.unlink(file);
+						await other.drain();
+					}
+					// Second move: the other writer appends to the first sibling after each read of it, so the session
+					// leaves it as contested, and the second debt queues behind the first.
+					let lastRace = 0;
+					const raceAt = async (index: number) => {
+						await append(firstAt, racingTurn(index));
+						lastRace = index;
+					};
+					await raceAt(100);
+					aroundReads(storage, firstAt, {
+						before: async () => undefined,
+						after: async n => {
+							if (manager.getSessionFile() === firstAt) await raceAt(100 + n);
+						},
+					});
+					await manager.rewriteEntries().catch(() => undefined);
+					await manager.flush().catch(() => undefined);
+					const finalAt = manager.getSessionFile() ?? "";
+					await manager.close();
+					closed = true;
+					expect({
+						moves: [firstAt !== file, finalAt !== firstAt && finalAt !== file],
+						notices,
+						firstGone: first === "paid" ? null : !(await read(file)).includes(ID),
+						lastRaceStored: (await read(finalAt)).includes(`"race${lastRace}"`),
+					}).toEqual({
+						moves: [true, true],
+						notices: ["contested", "contested"],
+						firstGone: first === "paid" ? null : true,
+						lastRaceStored: true,
+					});
+				} finally {
+					if (!closed) await manager.close().catch(() => undefined);
 					await other.drain();
 				}
 			}, 60_000);
