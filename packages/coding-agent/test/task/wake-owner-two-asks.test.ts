@@ -1,0 +1,313 @@
+/**
+ * A conversation that asked a wake turn for its report in two of its turns, then moved its leaf back. The report binds
+ * to the newest ask still on that conversation's branch: a leaf move back past the second turn only keeps the first
+ * turn's ask, and the report is that conversation's task result, once. Only when none of its asks is on the branch
+ * does the conversation count as moved back past the asking turn: the report then goes by one marked message that says
+ * so, and is no task result.
+ *
+ * The first ask wakes the child, whose first step holds; the second, sent in the conversation's next turn, joins the
+ * child's turn as a steer, which rebinds the job to it. Each row moves the leaf while the child's second step holds.
+ * The owner's session is homed on this thread, or on another: the registry's handle of a session homed on another
+ * thread reads its branch only by a call to that thread (`readHoldsEntry`; it has no `holdsEntry`), which this file
+ * stands in for with a handle of the real session that hides `holdsEntry`.
+ */
+import { afterEach, expect, it, vi } from "bun:test";
+import { type } from "@oh-my-pi/omptype";
+import type { AgentTool } from "@oh-my-pi/pi-agent-core";
+import type { MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import { IrcBus, type IrcSend } from "@oh-my-pi/pi-coding-agent/irc/bus";
+import { sessionNameOf } from "@oh-my-pi/pi-coding-agent/irc/owner-report";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { attachIrcWakeTurnMonitor } from "@oh-my-pi/pi-coding-agent/task/executor";
+import type { IrcDeliveryReceipt } from "@oh-my-pi/pi-tui/tools/irc";
+import { withTimeout } from "@oh-my-pi/pi-utils";
+import { useRouteRows } from "../helpers/model-route-rows";
+
+const rows = useRouteRows({ name: "wake-owner-two-asks" });
+const parent = "WakeParent";
+const child = "WakeChild";
+const marker = "REPORT-FOR-A-CONVERSATION-THAT-ASKED-TWICE-2203";
+const unconfirmed = "It is not a task result of this conversation.";
+const firstPrompt = "First question of the asking conversation";
+const secondPrompt = "Second question of the asking conversation";
+const laterPrompt = "A different topic on another branch";
+
+afterEach(() => {
+	vi.restoreAllMocks();
+	IrcBus.resetGlobalForTests();
+	AgentRegistry.resetGlobalForTests();
+});
+
+/** Where the owner's session is homed, as the child's thread sees it. */
+type Home = "this thread" | "another thread";
+
+const HOMES: Home[] = ["this thread", "another thread"];
+
+/**
+ * The registry's handle of `live` as a thread other than its home sees it: it reads the branch by a call to the home
+ * thread (`readHoldsEntry`), never at once (`holdsEntry` is absent). Every other member is the session's own.
+ */
+function homedElsewhere(live: AgentSession): AgentSession {
+	return new Proxy(live, {
+		get(target, key) {
+			if (key === "holdsEntry") return undefined;
+			if (key === "readHoldsEntry") return async (entryId: string) => target.holdsEntry(entryId);
+			const value = Reflect.get(target, key, target);
+			return typeof value === "function" ? value.bind(target) : value;
+		},
+	});
+}
+
+/** A parent conversation under the owner's name: a main session whose delivery sink takes its own conversation only. */
+async function parentSession(manager: AsyncJobManager, home: Home): Promise<AgentSession> {
+	const { live } = rows.session({
+		model: rows.sol,
+		extra: { agentId: parent, agentKind: "main", asyncJobManager: manager },
+		answer: () => ({ content: ["parent acknowledges"] }),
+	});
+	AgentRegistry.global().register({
+		id: parent,
+		kind: "main",
+		displayName: parent,
+		status: "idle",
+		session: home === "this thread" ? live : homedElsewhere(live),
+	});
+	await live.sessionManager.setSessionName("asking owner", "user");
+	return live;
+}
+
+function holdStep(name: string) {
+	const ready = Promise.withResolvers<void>();
+	const go = Promise.withResolvers<void>();
+	const step: AgentTool = {
+		name,
+		label: "hold",
+		description: "hold until released",
+		parameters: type({}),
+		execute: async () => {
+			ready.resolve();
+			await go.promise;
+			return { content: [{ type: "text", text: "done" }] };
+		},
+	};
+	return { ready, go, step };
+}
+
+const called = (name: string) => ({ content: [{ type: "toolCall" as const, name, arguments: {} }] });
+
+/** A kept-alive child of `parent` whose wake runs two held tool calls, one after the other, then answers with the marker. */
+function twiceHeldChild(manager: AsyncJobManager) {
+	const one = holdStep("hold_one");
+	const two = holdStep("hold_two");
+	let calls = 0;
+	const { live } = rows.session({
+		model: rows.sol,
+		tools: [one.step, two.step],
+		extra: { agentId: child, agentKind: "sub", asyncJobManager: manager },
+		answer: (): MockResponse => {
+			const call = ++calls;
+			if (call === 1) return called(one.step.name);
+			if (call === 2) return called(two.step.name);
+			return { content: [marker] };
+		},
+	});
+	AgentRegistry.global().register({
+		id: child,
+		displayName: child,
+		kind: "sub",
+		parentId: parent,
+		session: live,
+		status: "idle",
+	});
+	attachIrcWakeTurnMonitor(live, {
+		id: child,
+		agent: { name: "task", description: "test", systemPrompt: "test", source: "bundled" },
+		structured: false,
+		storeMaskCwd: rows.dir,
+	});
+	return { live, one, two };
+}
+
+interface Seen {
+	/** Records that hold the marker as a marked report: a direct IRC message that says it is no task result here. */
+	marked: number;
+	/** Every other message that holds the marker: a job result, or an unmarked message. */
+	unmarked: number;
+}
+
+function seenBy(live: AgentSession): Seen {
+	const seen: Seen = { marked: 0, unmarked: 0 };
+	for (const message of live.agent.state.messages) {
+		if (!JSON.stringify(message).includes(marker)) continue;
+		const details =
+			message.role === "custom" && message.details && typeof message.details === "object"
+				? message.details
+				: undefined;
+		const body = details ? Reflect.get(details, "message") : undefined;
+		if (typeof body === "string" && Reflect.get(details!, "wakeRelay") === true && body.includes(unconfirmed)) {
+			seen.marked++;
+		} else {
+			seen.unmarked++;
+		}
+	}
+	return seen;
+}
+
+/** A send of the child to the parent, with the receipt the bus gave it. */
+interface ReportSend {
+	msg: IrcSend;
+	receipt: Promise<IrcDeliveryReceipt>;
+}
+
+/** The sends of the child to the parent that carry the marker. */
+function reportsToParent(): ReportSend[] {
+	const sends: ReportSend[] = [];
+	const bus = IrcBus.global();
+	const send = bus.send.bind(bus);
+	vi.spyOn(bus, "send").mockImplementation((msg, signal) => {
+		const receipt = send(msg, signal);
+		if (msg.from === child && msg.to === parent && msg.body.includes(marker)) sends.push({ msg, receipt });
+		return receipt;
+	});
+	return sends;
+}
+
+/** The child's turn, its relay, the job and its delivery, then each marked report and the parent's turn it starts. */
+async function settle(
+	live: AgentSession,
+	manager: AsyncJobManager,
+	main: AgentSession,
+	reports: readonly ReportSend[],
+): Promise<void> {
+	await withTimeout(live.waitForIdle(), 5_000, "the child did not finish");
+	await withTimeout(live.waitForIrcReplies(), 5_000, "the child's relay did not settle");
+	await manager.waitForAll();
+	await manager.drainDeliveries({ filter: { ownerId: parent } });
+	await Promise.all(reports.map(report => report.receipt));
+	await withTimeout(main.waitForIdle(), 5_000, "the parent did not finish");
+}
+
+async function promptAndSettle(main: AgentSession, text: string): Promise<void> {
+	await main.prompt(text);
+	await withTimeout(main.waitForIdle(), 5_000, "the parent's turn did not finish");
+}
+
+/** The id of the user entry `text` started its turn with. */
+function promptEntry(main: AgentSession, text: string): string {
+	const entry = main.getUserMessagesForBranching().find(message => message.text === text);
+	if (!entry) throw new Error(`Expected the prompt "${text}"`);
+	return entry.entryId;
+}
+
+/** A stamped message from the asking conversation to the child, made where its leaf is now. */
+async function askFrom(main: AgentSession, body: string): Promise<{ entryId: string; outcome: string }> {
+	const asking = sessionNameOf(main);
+	if (asking?.entryId === undefined) throw new Error("the asking conversation named no entry");
+	const receipt = await IrcBus.global().send({
+		from: parent,
+		to: child,
+		body,
+		fromInstance: main.instanceId,
+		fromSession: asking,
+	});
+	return { entryId: asking.entryId, outcome: receipt.outcome };
+}
+
+type Move = "does not move" | "moves back past the second turn" | "moves back past both turns";
+
+interface Observed {
+	/** The ask the job was bound to before the leaf moved ("first", "second", else the entry it names). */
+	boundBefore: string | undefined;
+	/** Whether the conversation's branch holds each ask once the leaf moved. */
+	held: { first: boolean; second: boolean };
+	/** The ask the job is bound to once its result was delivered. */
+	boundAtEnd: string | undefined;
+	/** The marked reports the child sent the parent. */
+	reports: string[];
+	seen: Seen;
+}
+
+/** The conversation asks in two turns, the child takes both, the conversation's leaf makes `move`, the turn settles. */
+async function askTwiceThen(home: Home, move: Move): Promise<Observed> {
+	const manager = new AsyncJobManager({});
+	const main = await parentSession(manager, home);
+	await promptAndSettle(main, firstPrompt);
+	const reports = reportsToParent();
+	const { live, one, two } = twiceHeldChild(manager);
+	try {
+		const first = await askFrom(main, "work for the first question");
+		expect(first.outcome).toBe("woken");
+		await withTimeout(one.ready.promise, 3_000, "the first ask did not wake the child");
+		await promptAndSettle(main, secondPrompt);
+		const second = await askFrom(main, "and a detail for the second question");
+		expect(second.outcome).toBe("injected");
+		one.go.resolve();
+		await withTimeout(two.ready.promise, 3_000, "the child did not reach its second step");
+		const askAt = (entryId: string | undefined): string | undefined =>
+			entryId === first.entryId ? "first" : entryId === second.entryId ? "second" : entryId;
+		const boundBefore = askAt(manager.getJob(child)?.ownerConversation?.entryId);
+		if (move !== "does not move") {
+			const before = move === "moves back past both turns" ? firstPrompt : secondPrompt;
+			expect((await main.navigateTree(promptEntry(main, before), { origin: "outside" })).cancelled).toBe(false);
+			await promptAndSettle(main, laterPrompt);
+		}
+		const held = { first: main.holdsEntry(first.entryId), second: main.holdsEntry(second.entryId) };
+		two.go.resolve();
+		await settle(live, manager, main, reports);
+		return {
+			boundBefore,
+			held,
+			boundAtEnd: askAt(manager.getJob(child)?.ownerConversation?.entryId),
+			reports: reports.map(report => report.msg.body),
+			seen: seenBy(main),
+		};
+	} finally {
+		one.go.resolve();
+		two.go.resolve();
+		await manager.dispose({ timeoutMs: 1_000 });
+	}
+}
+
+it.each(HOMES)(
+	"a conversation that asked in two turns and moved back past the second only gets the report as its task result, once (owner on %s)",
+	async home => {
+		expect(await askTwiceThen(home, "moves back past the second turn")).toEqual({
+			boundBefore: "second",
+			held: { first: true, second: false },
+			// The first turn's ask is still on the branch: the report binds to it, and is the conversation's own.
+			boundAtEnd: "first",
+			reports: [],
+			seen: { marked: 0, unmarked: 1 },
+		});
+	},
+	20_000,
+);
+
+it.each(HOMES)(
+	"a conversation that asked in two turns and moved back past both gets one marked report that says so, no task result (owner on %s)",
+	async home => {
+		const observed = await askTwiceThen(home, "moves back past both turns");
+		expect(observed.held).toEqual({ first: false, second: false });
+		expect(observed.reports).toHaveLength(1);
+		expect(observed.reports[0]).toContain(unconfirmed);
+		expect(observed.reports[0]).toContain("moved back past");
+		expect(observed.seen).toEqual({ marked: 1, unmarked: 0 });
+	},
+	20_000,
+);
+
+it.each(HOMES)(
+	"a conversation that asked in two turns and did not move gets the report as its task result, once (owner on %s)",
+	async home => {
+		expect(await askTwiceThen(home, "does not move")).toEqual({
+			boundBefore: "second",
+			held: { first: true, second: true },
+			boundAtEnd: "second",
+			reports: [],
+			seen: { marked: 0, unmarked: 1 },
+		});
+	},
+	20_000,
+);

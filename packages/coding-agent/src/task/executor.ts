@@ -112,7 +112,7 @@ import {
 	PromptDroppedError,
 	type PromptOptions,
 } from "../session/agent-session";
-import { isLocalAgentSession } from "../session/agent-session-handle";
+import { type AgentSessionHandle, isLocalAgentSession } from "../session/agent-session-handle";
 import type { AgentSessionDisposeOptions } from "../session/agent-session-types";
 import { type ArtifactManagerApi, writeArtifact } from "../session/artifacts";
 import { ASYNC_RESULT_MESSAGE_TYPE } from "../session/async-job-delivery";
@@ -3952,32 +3952,90 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 		// owner's name by IRC, marked as one whose conversation could not be confirmed.
 		const registry = AgentRegistry.global();
 		const ownerId = registry.get(id)?.parentId;
-		// The owner conversations that asked for this turn's report, by session instance, each captured where it
-		// asked: the one that spawned the agent, each whose message woke the turn, and each whose steer joined it.
+		// The owner conversations that asked for this turn's report, by session instance, and every ask of each, oldest
+		// first, captured where it was made: the spawn of the agent, each message that woke the turn, and each steer
+		// that joined it. A conversation keeps all of its asks: a leaf move back past one leaves the others it holds.
 		// A message or a steer that named no conversation adds none, nor does an instance the bus read from the
 		// owner's name as the message entered it (`instanceGuessed`): that is whoever held the name then.
-		const askers = new Map<string, OwnerConversation>();
-		if (options.spawner) askers.set(options.spawner.instanceId, options.spawner);
+		const askers = new Map<string, OwnerConversation[]>();
+		const addAsk = (ask: OwnerConversation): void => {
+			const asks = askers.get(ask.instanceId);
+			if (asks) asks.push(ask);
+			else askers.set(ask.instanceId, [ask]);
+		};
+		if (options.spawner) addAsk(options.spawner);
 		const ownerSources = wakeSources(records, id).filter(source => source.from === ownerId);
 		const namedAsker = (source: WakeSource | undefined): string | undefined =>
 			source?.instanceGuessed ? undefined : source?.fromInstance;
 		for (const source of ownerSources) {
 			const instance = namedAsker(source);
-			if (instance !== undefined) askers.set(instance, { instanceId: instance, ...source.fromSession });
+			if (instance !== undefined) addAsk({ instanceId: instance, ...source.fromSession });
 		}
 		const ownerWoken = ownerSources.length > 0;
+		// Whether the branch of the conversation `instanceId` names still holds each entry its asks were made at, read
+		// as the turn settles from that conversation's session when it is homed on another thread: its handle answers
+		// only by a call there (`readHoldsEntry`). A session homed on this thread is read at once ({@link newestHeldAsk}).
+		let askHolds: { instanceId: string; held: ReadonlyMap<string, boolean> } | undefined;
+		const readAskHolds = (): Promise<typeof askHolds> | undefined => {
+			const holder = ownerId === undefined ? undefined : registry.get(ownerId);
+			const instanceId = refInstanceId(holder);
+			const session = holder?.session;
+			const asks = instanceId === undefined ? undefined : askers.get(instanceId);
+			if (instanceId === undefined || !asks || !session?.readHoldsEntry || session.holdsEntry) return undefined;
+			const readHoldsEntry = session.readHoldsEntry.bind(session);
+			const held = new Map<string, boolean>();
+			const entries = new Set(asks.flatMap(ask => (ask.entryId === undefined ? [] : [ask.entryId])));
+			const reads = [...entries].map(async entryId => {
+				try {
+					held.set(entryId, await readHoldsEntry(entryId));
+				} catch (error) {
+					// Not read: the ask counts as held, as an entry the session cannot place does.
+					logger.warn("IRC wake-turn owner branch read failed", {
+						id,
+						error: error instanceof Error ? error.message : String(error),
+					});
+				}
+			});
+			return Promise.all(reads).then(() => ({ instanceId, held }));
+		};
+		// The newest ask of the conversation `instanceId` names that its branch still holds, read from `session`, which
+		// runs it: the ask a report for that conversation answers. An ask that named no entry, and an entry the session
+		// cannot place or whose read failed, count as held. None when the leaf moved back past every ask of that
+		// conversation: only then does it count as moved back past the turn that asked.
+		const newestHeldAsk = (
+			instanceId: string,
+			session: AgentSessionHandle | null | undefined,
+		): OwnerConversation | undefined => {
+			const read = askHolds?.instanceId === instanceId ? askHolds.held : undefined;
+			return askers
+				.get(instanceId)
+				?.findLast(
+					({ entryId }) =>
+						entryId === undefined || (read?.get(entryId) ?? session?.holdsEntry?.(entryId)) !== false,
+				);
+		};
 		// The latest owner request of the turn, which a marked report answers and names: its record's message,
 		// then a consumed steer. Without one, the report no owner message asked for is the spawning conversation's.
 		const lastOwnerSource = ownerSources.at(-1);
 		const lastAsker = namedAsker(lastOwnerSource);
 		let ownerRequest: { conversation: OwnerConversation | undefined; messageId?: string } | undefined =
 			lastOwnerSource && {
-				conversation: lastAsker === undefined ? undefined : askers.get(lastAsker),
+				conversation: lastAsker === undefined ? undefined : askers.get(lastAsker)?.at(-1),
 				messageId: lastOwnerSource.messageId,
 			};
-		/** The conversation a report that cannot reach the one it is for names. */
-		const reportedConversation = (): OwnerConversation | undefined =>
-			ownerRequest ? ownerRequest.conversation : options.spawner;
+		/**
+		 * The conversation a report that cannot reach the one it is for names: at the newest of its asks still on its
+		 * branch while it holds the owner's name, else at its newest ask.
+		 */
+		const reportedConversation = (): OwnerConversation | undefined => {
+			const asked = ownerRequest ? ownerRequest.conversation : options.spawner;
+			const holder = asked === undefined || ownerId === undefined ? undefined : registry.get(ownerId);
+			const held =
+				asked && refInstanceId(holder) === asked.instanceId
+					? newestHeldAsk(asked.instanceId, holder?.session)
+					: undefined;
+			return held ?? asked;
+		};
 		// Cancelling the job cancels the turn it stands for.
 		const jobCancel = new AbortController();
 		// The turn's finished tool calls, which the job's widget reads like a first run's.
@@ -4006,13 +4064,13 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 				const ownerConversation = reportedConversation();
 				return { ownerInstanceId: NO_OWNER_CONVERSATION, ...(ownerConversation ? { ownerConversation } : {}) };
 			}
+			// The report answers the newest ask of the conversation that holds the name still on its branch. A leaf move
+			// to before the message that started an asking turn leaves that ask; one back past every ask removes the
+			// asker, and the report is not its own. (A session homed on another thread is read as the turn settles, and
+			// its delivery sink checks the bound ask where it runs.)
 			const current = refInstanceId(holder);
-			const asker = current === undefined ? undefined : askers.get(current);
+			const asker = current === undefined ? undefined : newestHeldAsk(current, holder.session);
 			if (current === undefined || !asker) return undefined;
-			// A leaf move to before the message that started the asking turn removes the asker: that conversation's
-			// branch no longer holds the ask, so the report is not its own. (A session homed on another thread checks
-			// it where its delivery sink runs.)
-			if (asker.entryId !== undefined && holder.session?.holdsEntry?.(asker.entryId) === false) return undefined;
 			// What the asker's capture did not name, the holder's session names, read while it runs that instance; the
 			// entry stays the asker's own, never the one the holder is at now: it names where the ask was made.
 			if (asker.sessionId) return { ownerInstanceId: current, ownerConversation: asker };
@@ -4071,9 +4129,11 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 		// A job bound before another asker took the owner's name goes to that asker, which holds the name now
 		// (`ownerBinding` binds only a conversation that asked): the report is for the asker that holds the name when
 		// the turn settles. So does one bound before the same conversation asked again from another entry: the
-		// report answers the newest ask. Its row and its queued deliveries are rebound where the manager keeps them
-		// (on main for a worker), so the conversation bound before, or none, never takes it. With no asker under the
-		// name, the job keeps its binding: a conversation that asked is never unbound for one that did not.
+		// report answers the newest ask still on that conversation's branch, so a job bound to an ask the leaf then
+		// moved back past goes, as the turn settles, to an older ask the branch still holds. Its row and its queued
+		// deliveries are rebound where the manager keeps them (on main for a worker), so the conversation bound before,
+		// or none, never takes it. With no asker under the name, the job keeps its binding: a conversation that asked
+		// is never unbound for one that did not.
 		const rebindWakeJob = (): void => {
 			const manager = session.asyncJobManager;
 			if (!wakeJob?.ref || !manager) return;
@@ -4153,7 +4213,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 				instance === undefined
 					? undefined
 					: { instanceId: instance, ...session.parentIrcSteerSession?.(event.message) };
-			if (conversation) askers.set(conversation.instanceId, conversation);
+			if (conversation) addAsk(conversation);
 			ownerRequest = { conversation };
 			// A job bound before this steer goes to the steering conversation when it holds the owner's name.
 			if (wakeJob) rebindWakeJob();
@@ -4340,10 +4400,15 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 					ownerId !== undefined &&
 					ownerManager !== undefined &&
 					(ownerWoken || ownerPrompted || yielded || messageResult);
+				// A session homed on another thread tells which asks its branch holds by a call there: read before the
+				// report is bound below. (One on this thread is read as each binding is made.)
+				const askHoldsRead = readAskHolds();
+				if (askHoldsRead) askHolds = await askHoldsRead;
 				// A report no job carries yet takes one when the owner rule binds it now (a message result is
 				// published below instead, without reserving an execution slot).
 				if (ownerDue && !wakeJob && !messageResult) registerWakeJob();
-				// A job registered earlier goes to the asker that holds the owner's name as the turn settles.
+				// A job registered earlier goes to the asker that holds the owner's name as the turn settles, at the
+				// newest of its asks still on its branch.
 				else rebindWakeJob();
 				// `agentOutputPublished` tells the delivery whether this turn wrote `<id>.md`: a turn that neither
 				// yielded nor produced a message result leaves the previous turn's output there, which
