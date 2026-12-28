@@ -1965,7 +1965,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#unsubscribeQueueChange?: () => void;
 	/** Agent message count when {@link #disconnectFromAgent} unsubscribed; messages past it reached no persisting handler. */
 	#disconnectedMessageCount?: number;
-	/** The pause of the transition that runs, until its kept events are written; a disposal ends it. */
+	/**
+	 * The pause of the transition or manual compaction that runs, until its kept events are written; a disposal
+	 * ends it.
+	 */
 	#eventPause?: EventPauseForDispose;
 	#cancelExitRecorder?: () => void;
 	#cancelFatalRecoveryHint?: () => void;
@@ -5293,8 +5296,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			hasDrainableQueuedMessages: () => this.#hasDrainableQueuedMessages(),
 			persistTurnMessagesForMidRunCompaction: context => this.#persistTurnMessagesForMidRunCompaction(context),
 			findLastAssistantMessage: () => this.#findLastAssistantMessage(),
-			disconnectFromAgent: () => this.#disconnectFromAgent(),
-			reconnectToAgent: () => this.#reconnectToAgent(),
+			// A manual pass keeps its journal: what the pause kept goes back to the session, as at a rollback.
+			pauseAgentEvents: () => {
+				const pause = this.#pauseAgentEvents();
+				return { release: () => pause.release("current") };
+			},
 			drainStrandedQueuedMessages: () => this.#drainStrandedQueuedMessages(),
 			whenReleasedRunStarted: () => this.#whenRunPassedStart(),
 			continueReleasedBatch: (pass, hold, staged) => {
@@ -8321,7 +8327,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// An external reply never settles a retry nor stands for a run: it does not outrank a kept failure. Its
 			// stamp is stored with it (persistence is queued below, after this), so every copy of it a rebuild, a
 			// reload or a resume hands back is still no run's reply ({@link isReplyOutsideRuns}). One that arrives while
-			// a transition holds the events never reaches this handler: the pause stamps it ({@link #pauseAgentEvents}).
+			// a transition or a manual compaction holds the events never reaches this handler: the pause stamps it
+			// ({@link #pauseAgentEvents}).
 			if (replyOrder.external) markReplyOutsideRuns(event.message);
 			else this.#lastReply = { message: event.message, order: replyOrder };
 			// A reply with output to a request sent after the open retry's failure answers that retry: it is over now,
@@ -11378,7 +11385,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * session owes a kept event is its journal record: the messages are journaled (see {@link AgentEventPause}), and a
 	 * reply from outside the agent's runs is stamped as one as it is kept, so the record says whose it is; the run
 	 * bookkeeping of an event the transition's abort produced is not replayed, as it was not while disconnected.
-	 * A disposal meanwhile writes them to the journal the transition started on ({@link #eventPause}).
+	 * A disposal meanwhile writes them to the journal the transition started on ({@link #eventPause}). A manual
+	 * compaction takes the same pause from before its abort until its pass ends, and releases it as "current": its
+	 * journal does not move, and the kept messages are journaled after any entry it appended.
 	 */
 	#pauseAgentEvents(): AgentEventPause {
 		this.#disconnectFromAgent();

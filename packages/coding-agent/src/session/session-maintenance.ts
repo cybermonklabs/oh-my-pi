@@ -622,6 +622,16 @@ class ManualPassRecord implements ManualPass {
 	}
 }
 
+/** A manual pass's hold of the agent's events ({@link SessionMaintenanceHost.pauseAgentEvents}). */
+export interface ManualPassEventPause {
+	/**
+	 * End the hold: the session takes its agent's events again, and the messages kept meanwhile are journaled once,
+	 * into the journal the session holds, and stay in the agent's list (put back after a rebuild left them out).
+	 * Settles once they are written.
+	 */
+	release(): Promise<void>;
+}
+
 /** Capabilities borrowed from the owning AgentSession. */
 export interface SessionMaintenanceHost {
 	agent: Agent;
@@ -718,8 +728,11 @@ export interface SessionMaintenanceHost {
 	hasDrainableQueuedMessages(): boolean;
 	persistTurnMessagesForMidRunCompaction(context: AgentTurnEndContext | undefined): Promise<boolean>;
 	findLastAssistantMessage(): AssistantMessage | undefined;
-	disconnectFromAgent(): void;
-	reconnectToAgent(): void;
+	/**
+	 * Take the session away from its agent's events for a manual pass, as a session transition's pause does: each
+	 * event is kept, and a reply from outside the agent's runs is stamped as one as it is kept.
+	 */
+	pauseAgentEvents(): ManualPassEventPause;
 	drainStrandedQueuedMessages(): void;
 	/**
 	 * A terminal release's walk completed with staged messages still queued on `hold`: deliver them first, with one
@@ -2282,6 +2295,8 @@ export class SessionMaintenance {
 		// re-decide with this pass's generation instead of stranding the turn.
 		const inheritedResume = ownsPass && this.#deferredResumeGeneration !== undefined;
 		if (ownsPass) this.#deferredResumeGeneration = undefined;
+		// The owning pass holds the agent's events from before its abort until its body ends (see the `finally`).
+		let eventPause: ManualPassEventPause | undefined;
 		try {
 			if (ownsPass) {
 				// A manual compaction aborts the live turn, tool loop included. Without a
@@ -2292,7 +2307,9 @@ export class SessionMaintenance {
 				// reaches the agent). The abort bump drops that prompt, so resuming on
 				// its behalf would nudge the model on the previous transcript instead.
 				const interruptedActiveTurn = this.#host.agent.state.isStreaming;
-				this.#host.disconnectFromAgent();
+				// Away from the agent until the body ends, the session keeps what the agent emits meanwhile: the
+				// abort's end of the live turn, and a reply from outside the runs (an extension hook's), stamped as one.
+				eventPause = this.#host.pauseAgentEvents();
 				// The old turn unwinds fully, unraced: this abort cancels no record, it stops the live turn and
 				// supersedes an automatic pass. The record is read right after it.
 				await this.#host.abort({ goalReason: "internal", preserveCompaction: true });
@@ -2732,9 +2749,15 @@ export class SessionMaintenance {
 				// `xd://` mount notice, an SDK/RPC steer) was suppressed while disconnected
 				// (issue #5800). Unlike `/new`/switchSession, compaction preserves the agent
 				// queues: the record's release drains them once the listener is back.
-				this.#endManualPassBody(pass, outcome, owesResume ? interruptedTurnGeneration : undefined, () =>
-					this.#host.reconnectToAgent(),
-				);
+				// The pause's release brings the listener back and journals what it kept, after any entry this
+				// pass appended.
+				let keptEventsWritten: Promise<void> | undefined;
+				this.#endManualPassBody(pass, outcome, owesResume ? interruptedTurnGeneration : undefined, () => {
+					keptEventsWritten = eventPause?.release();
+				});
+				await keptEventsWritten?.catch(error => {
+					logger.warn("Journaling the events a manual compaction kept failed", { error: String(error) });
+				});
 			}
 		}
 	}
