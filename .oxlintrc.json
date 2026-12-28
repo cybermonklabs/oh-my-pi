@@ -33,7 +33,10 @@
 		{
 			"files": ["packages/*/src/**/*.{ts,tsx}"],
 			"rules": {
-				"omp/model-route-census": "error"
+				"omp/model-route-census": "error",
+				"omp/owner-report-publish-sites": "error",
+				"omp/task-job-registration": "error",
+				"omp/wake-turn-owner-route": "error"
 			}
 		}
 	],
