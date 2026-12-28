@@ -7687,6 +7687,7 @@ export class SessionManager {
 		"readMaintenanceReducerWindow",
 		"readReducerAsync",
 		"appendCompactionBuilt",
+		"hasLoadedEntry",
 	]);
 
 	/** Callback members core calls on the manager that an extension may assign through the view. */
@@ -14590,6 +14591,14 @@ export class SessionManager {
 			if (entry.type === "message" && ++count >= minimum) return true;
 		}
 		return count >= minimum;
+	}
+
+	/**
+	 * Whether this manager holds the entry `id`, on any branch, read without the fence: false says nothing of the
+	 * entries before the cut.
+	 */
+	hasLoadedEntry(id: string): boolean {
+		return this.#index.has(id);
 	}
 
 	/** How much of the session lives in its cold entry store; for diagnostics and tests. */

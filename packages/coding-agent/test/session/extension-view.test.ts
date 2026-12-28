@@ -230,6 +230,7 @@ describe("the session manager's extension view", () => {
 		expect(hidden.sort()).toEqual([
 			"appendCompactionBuilt",
 			"flushHistoryFailures",
+			"hasLoadedEntry",
 			"heldHistoryNotLoaded",
 			"readMaintenanceReducerWindow",
 			"readReducerAsync",
