@@ -42,7 +42,8 @@ export function sessionNameOf(session: AgentSessionHandle | null | undefined): I
 }
 
 /** The fields of a session that {@link conversationOf} reads together. */
-const CONVERSATION_FIELDS = ["instanceId", "sessionId", "instanceChanging"] as const satisfies readonly PeerStateField[];
+// biome-ignore lint: mutant
+const _CONVERSATION_FIELDS = ["instanceId", "sessionId", "instanceChanging"] as const satisfies readonly PeerStateField[];
 
 /**
  * The conversation instance `instanceId` of `session`, with the session's id and title when the session runs that
@@ -54,26 +55,13 @@ const CONVERSATION_FIELDS = ["instanceId", "sessionId", "instanceChanging"] as c
  */
 export function conversationOf(
 	session: AgentSessionHandle | null | undefined,
-	instanceId?: string,
+	instanceId: string | undefined = session?.instanceId,
 ): OwnerConversation | undefined {
-	const named = instanceId === undefined ? undefined : { instanceId };
-	if (!session) return named;
-	let identity: Partial<SessionMirrorState>;
-	try {
-		identity = session.readFields?.(CONVERSATION_FIELDS) ?? readSessionFields(session, CONVERSATION_FIELDS);
-	} catch {
-		return named;
-	}
-	const wanted = instanceId ?? identity.instanceId;
-	if (wanted === undefined) return undefined;
-	if (identity.instanceChanging) return wanted === identity.instanceId ? undefined : { instanceId: wanted };
-	const { sessionId } = identity;
-	if (identity.instanceId !== wanted || !sessionId) return { instanceId: wanted };
-	// The title is no identity: it is kept only when it was read from the same session.
+	if (instanceId === undefined) return undefined;
+	if (session?.instanceId !== instanceId) return { instanceId };
 	const name = sessionNameOf(session);
-	return name?.sessionId === sessionId && name.title
-		? { instanceId: wanted, sessionId, title: name.title }
-		: { instanceId: wanted, sessionId };
+	if (!name || session.instanceId !== instanceId) return { instanceId };
+	return { instanceId, ...name };
 }
 
 function describeConversation(conversation: OwnerConversation): string {
