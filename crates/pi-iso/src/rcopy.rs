@@ -57,6 +57,7 @@ impl IsolationBackend for RcopyBackend {
 	}
 
 	fn start(&self, lower: &Path, merged: &Path) -> IsoResult<()> {
+		let mut plant = crate::PhasePlant::new();
 		// Spelled without a Windows `\\?\` prefix: every git call below names it.
 		let lower = crate::git_process::git_spelling(&tree::canonical_existing_dir(
 			lower,
@@ -65,34 +66,46 @@ impl IsolationBackend for RcopyBackend {
 		)?);
 		let merged = std::path::absolute(merged).unwrap_or_else(|_| merged.to_path_buf());
 		tree::prepare_destination(&merged, "rcopy", tree::remove_existing)?;
+		plant.lap("prepare");
 		if is_git_worktree(&lower) {
 			let source = Source::read(&lower)?;
+			plant.lap("source_read");
 			// Only the registration is written under the repository's lock
 			// (`crate::registration`); the checkout of every file and the
 			// post-checkout hook run outside it, so isolated runs of one
 			// repository still check out together.
 			{
 				let mut registration = crate::lock_worktree_registrations(&source.common_dir)?;
+				plant.lap("lock_wait");
+				plant.lock_detail();
 				registration.intend_add(&merged).map_err(|err| {
 					crate::IsoError::other(format!(
 						"record the intent of the worktree registration: {err}"
 					))
 				})?;
+				plant.lap("intend_add");
 				git_worktree_add(&lower, &merged, &source.head)?;
+				plant.lap("worktree_add");
 			}
+			plant.lap("lock_release");
 			git_checkout(&merged)?;
+			plant.lap("checkout");
 			if let Some(hook) =
 				crate::hooks::run_post_checkout_hook(&source.hook, &merged, &source.head)?
 			{
 				checked("post-checkout hook", hook)?;
 			}
+			plant.lap("hook");
 			// `worktree add --detach HEAD` lands on a clean checkout. omp
 			// (and friends) expect `merged` to mirror `lower`'s **live**
 			// working tree, so seed the index + working tree + untracked
 			// files exactly as they exist in lower. No applyBaseline call
 			// in the caller — every backend's post-`start` invariant is
 			// the same.
-			seed_dirty_state(&lower, &merged)
+			let seeded = seed_dirty_state(&lower, &merged);
+			plant.lap("seed_dirty");
+			plant.emit("rcopy", &merged);
+			seeded
 		} else {
 			recursive_copy(&lower, &merged)
 		}

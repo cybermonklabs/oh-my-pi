@@ -671,11 +671,21 @@ export async function ensureIsolation(
 	preferred?: IsoBackendKind,
 	signal?: AbortSignal,
 ): Promise<IsolationHandle> {
+	const plantT0 = performance.now();
+	const plantLaps: string[] = [];
+	let plantMark = plantT0;
+	const plantLap = (name: string): void => {
+		const now = performance.now();
+		plantLaps.push(`${name}=${(now - plantMark).toFixed(1)}`);
+		plantMark = now;
+	};
 	const repoRoot = await getRepoRoot(baseCwd);
 	const sourceCommonDir = vcs.requireGit(repoRoot).info().commonDir;
+	plantLap("root");
 	const baseDir = taskIsolationBaseDir(repoRoot, id);
 	const mergedDir = path.join(baseDir, TASK_ISOLATION_MOUNT_DIR);
 	const resolution = await natives.isoResolve(preferred ?? null);
+	plantLap("resolve");
 	const candidates = resolution.candidates.length > 0 ? resolution.candidates : [resolution.kind];
 	let fallbackReason = resolution.reason ?? null;
 	const onNotice: RegistrationNotice = (_error, notice) => {
@@ -691,8 +701,10 @@ export async function ensureIsolation(
 		// even while a large clone is still in progress.
 		await fs.mkdir(baseDir, { recursive: true });
 		await writeIsolationOwner(baseDir, id);
+		plantLap("prep");
 		try {
 			await natives.isoStart(candidate, repoRoot, mergedDir, signal, onNotice);
+			plantLap("iso_start");
 			// Sever the isolation's git metadata from the source checkout. Copy
 			// backends duplicate `repoRoot`'s `.git` verbatim — a linked-worktree
 			// pointer file (or the rcopy `git worktree add` registration) leaves
@@ -701,7 +713,10 @@ export async function ensureIsolation(
 			// parallel task branches. Detaching gives each isolation a private,
 			// frozen repo that still borrows the source object DB via alternates.
 			await detachSubmodules(repoRoot, mergedDir, signal, onNotice);
+			plantLap("detach_sub");
 			await vcs.detachGitDir(mergedDir, sourceCommonDir, signal, onNotice);
+			plantLap("detach_git");
+			process.stderr.write(`LISTRACE-PHASE ts ${mergedDir} agent=${id} ${plantLaps.join(" ")} total=${(performance.now() - plantT0).toFixed(1)}\n`);
 			return {
 				mergedDir,
 				backend: candidate,

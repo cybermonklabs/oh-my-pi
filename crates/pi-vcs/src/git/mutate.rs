@@ -1320,6 +1320,7 @@ pub fn detach_git_dir(
 	worktree_root: &Path,
 	source_common_dir: &Path,
 ) -> Result<DetachGitDirResult> {
+	let mut plant = pi_iso::PhasePlant::new();
 	let git_entry = worktree_root.join(".git");
 	let meta = match fs::symlink_metadata(&git_entry) {
 		Ok(meta) => meta,
@@ -1369,10 +1370,15 @@ pub fn detach_git_dir(
 	// registration lock (`pi_iso::lock_worktree_registrations`), taken before
 	// anything is deleted, so a wait that ends in an error leaves the checkout
 	// as it was.
+	plant.lap("pre");
 	let registration = match own_admin {
 		Some(_) => Some(pi_iso::lock_worktree_registrations(&source_common)?),
 		None => None,
 	};
+	plant.lap("lock_wait");
+	if registration.is_some() {
+		plant.lock_detail();
+	}
 	if meta.is_dir() {
 		fs::remove_dir_all(&git_entry)?;
 	} else {
@@ -1382,6 +1388,7 @@ pub fn detach_git_dir(
 		fs::remove_dir_all(admin)?;
 	}
 	drop(registration);
+	plant.lap("under_lock");
 	gix::init(worktree_root).map_err(|e| Error::backend("git init", e))?;
 	let objects_info = git_entry.join("objects/info");
 	fs::create_dir_all(&objects_info)?;
@@ -1433,6 +1440,8 @@ pub fn detach_git_dir(
 	{
 		detached.read_tree("HEAD", None)?;
 	}
+	plant.lap("post");
+	plant.emit("detach", worktree_root);
 	Ok(DetachGitDirResult::Detached)
 }
 
