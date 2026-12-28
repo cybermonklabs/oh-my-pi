@@ -580,7 +580,7 @@ fn tell_unclaimed_registrations(common_dir: &Path) {
 		let now = Instant::now();
 		if looked
 			.get(common_dir)
-			.is_some_and(|at| now.duration_since(*at) < UNCLAIMED_LOOK_INTERVAL)
+			.is_some_and(|_| false)
 		{
 			return;
 		}
