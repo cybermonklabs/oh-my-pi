@@ -27,6 +27,8 @@ export interface FinalizeOptions {
 	rawRequestDump?: RawHttpRequestDump;
 	/** Captured non-2xx response body, used for status fallback and message detail. */
 	capturedErrorResponse?: CapturedHttpErrorResponse;
+	/** A wait the response stated outside the retry headers read here, in ms; the longer of the two stands. */
+	statedRetryAfterMs?: number;
 }
 
 /** The full bundle a provider assigns onto its `AssistantMessage` error fields with {@link applyFinalizeResult}. */
@@ -47,7 +49,7 @@ export interface FinalizeResult {
 	modelScoped: boolean;
 	/** `message` as omp shows it, when that differs. Display only. */
 	displayMessage?: string;
-	/** Delay the error response's headers asked for, in ms. */
+	/** Delay the error response asked for, in ms. */
 	retryAfterMs?: number;
 	/** The failure is a model call a guard held: no request went out. Marks the output ({@link isHeldModelCall}). */
 	held?: true;
@@ -87,7 +89,13 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
 	} catch {
 		message = error instanceof Error ? error.message : String(error);
 	}
-	const retryAfterMs = getRetryAfterMsFromHeaders(opts.capturedErrorResponse?.headers ?? getHeadersFromError(error));
+	const headerRetryAfterMs = getRetryAfterMsFromHeaders(
+		opts.capturedErrorResponse?.headers ?? getHeadersFromError(error),
+	);
+	const retryAfterMs =
+		opts.statedRetryAfterMs === undefined
+			? headerRetryAfterMs
+			: Math.max(opts.statedRetryAfterMs, headerRetryAfterMs ?? 0);
 	let blankUsageLimit = false;
 	if (!message.trim()) {
 		// A blank 429/402 without header timing is a usage limit; a timed response is a throttle.

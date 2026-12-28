@@ -80,7 +80,6 @@ import { isModelCooldownHold } from "./model-cooldown-guard";
 import {
 	type CappedRoute,
 	type CoolingRoute,
-	coolsForRateLimit,
 	ModelCooldownError,
 	type ModelRouter,
 	noRouteStop,
@@ -172,6 +171,12 @@ import {
 export interface AbandonedAnswer {
 	message: AssistantMessage;
 	error: string;
+}
+
+/** A failed turn that `retry.rateLimitMaxTotalDelayMs` ended, and the time (epoch ms) its provider named for a new try. */
+export interface RateLimitEnd {
+	message: AssistantMessage;
+	retryAtMs: number;
 }
 
 const MODEL_FALLBACK_REASON_MAX_CHARS = 400;
@@ -1000,6 +1005,7 @@ export class TurnRecovery {
 	 * the router's for a route that cools after one. Counted while `retry.rateLimitMaxTotalDelayMs` is set.
 	 */
 	#rateLimitWaitedMs = 0;
+	#rateLimitEnd: RateLimitEnd | undefined;
 	/** Per-model account walk allowance, snapshotted once and cleared when the retry saga ends. */
 	readonly #accountPolicyRotationsRemaining = new Map<string, number>();
 	#requestBodyReadTimeoutRecoveryPromptSequence: number | undefined;
@@ -1499,6 +1505,11 @@ export class TurnRecovery {
 	/** The latest answer without content that recovery stopped asking again for. */
 	get abandonedAnswer(): AbandonedAnswer | undefined {
 		return this.#abandonedAnswer;
+	}
+
+	/** The latest turn the limit on its rate-limit waits ended after its provider named a time for a new try. */
+	get rateLimitEnd(): RateLimitEnd | undefined {
+		return this.#rateLimitEnd;
 	}
 
 	/** Handles empty terminal assistant turns and schedules bounded recovery. */
@@ -3502,7 +3513,7 @@ export class TurnRecovery {
 
 	/** Counts a wait the run's route hook makes for `cooling`, when that follows a rate limit. */
 	noteRouteWait(cooling: CoolingRoute, waitMs: number): void {
-		if (coolsForRateLimit(cooling)) this.#rateLimitWaitedMs += waitMs;
+		if (cooling.rateLimited && this.#rateLimitWait()) this.#rateLimitWaitedMs += waitMs;
 	}
 
 	/**
@@ -5261,13 +5272,10 @@ export class TurnRecovery {
 					failure: classifierRefusal
 						? { cause: "refusal", errorMessage }
 						: {
-								cause: AIError.is(id, AIError.Flag.UsageLimit)
-									? "usage"
-									: rateLimitWait
-										? "rate-limit"
-										: "error",
+								cause: AIError.is(id, AIError.Flag.UsageLimit) ? "usage" : "error",
 								retryAfterMs: usageCooldownMs ?? parsedRetryAfterMs,
 								errorMessage,
+								...(rateLimited && { rateLimited }),
 							},
 					refusalWalk: classifierRefusal,
 					preserveFailedTurn,
@@ -5304,6 +5312,12 @@ export class TurnRecovery {
 			);
 		}
 
+		// A turn that ends here while its next wait does not fit the setting: the prompt's error names the time.
+		const noteRateLimitEnd = (resetAtMs: number | undefined): void => {
+			if (resetAtMs !== undefined && rateLimitWait && delayMs > rateLimitWait.leftMs) {
+				this.#rateLimitEnd = { message, retryAtMs: resetAtMs };
+			}
+		};
 		if (retryBudgetExhausted && staleUsageLimit) {
 			// The spent attempts and their backoff belong to the replaced provider.
 			// Give the selected model its first request without inheriting the old
@@ -5320,13 +5334,15 @@ export class TurnRecovery {
 						? terminalText
 						: `Retry budget exhausted after ${attempt} ${attempt === 1 ? "retry" : "retries"}: ${terminalText || "Unknown error"}`;
 				});
+				const resetAtMs = providerStatedResetAtMs(parsedRetryAtMs, recordedUsageLimitOutcome);
+				noteRateLimitEnd(resetAtMs);
 				await this.#closeRetrySaga(
 					{
 						success: false,
 						attempt,
 						finalError: withFitSkipped(terminalError),
 						kind: retryFailureKind(id),
-						resetAtMs: providerStatedResetAtMs(parsedRetryAtMs, recordedUsageLimitOutcome),
+						resetAtMs,
 					},
 					{ terminalTurn: message, retryErrors: { status: "superseded" } },
 				);
@@ -5403,6 +5419,8 @@ export class TurnRecovery {
 		if (!switchedCredential && !switchedModel && (billingCap || exceedsDelayCap(delayMs))) {
 			const attempt = this.#retryAttempt;
 			this.#retryAttempt = 0;
+			const resetAtMs = providerStatedResetAtMs(parsedRetryAtMs, recordedUsageLimitOutcome);
+			noteRateLimitEnd(resetAtMs);
 			await this.#closeRetrySaga(
 				{
 					success: false,
@@ -5413,7 +5431,7 @@ export class TurnRecovery {
 						? errorMessage
 						: `${delayMs === parsedRetryAfterMs ? "Provider requested" : "Retry requires"} ${Math.ceil(delayMs)}ms wait, exceeds ${rateLimitWait && !(maxDelayMs > 0 && delayMs > maxDelayMs) ? rateLimitWait.name : `retry.maxDelayMs (${maxDelayMs}ms)`}.${fitSkipped ? ` ${fitSkipped}` : ""} Original error: ${errorMessage}`,
 					kind: retryFailureKind(id),
-					resetAtMs: providerStatedResetAtMs(parsedRetryAtMs, recordedUsageLimitOutcome),
+					resetAtMs,
 				},
 				{ terminalTurn: message },
 			);

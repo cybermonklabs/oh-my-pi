@@ -4,7 +4,7 @@
  * {@link newestThinkingLevelReducer}, {@link memorySnapshotReducer}, {@link compactionCountReducer}) and the newest
  * sampling snapshot ({@link samplingOverridesReducer}). Each field names the reader it replaces.
  */
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { extractHttpStatusFromError, isRecord } from "@oh-my-pi/pi-utils";
 import type { CompletedRewindState } from "../tools/checkpoint";
 import {
 	checkpointStartedAtFromEntry,
@@ -42,6 +42,14 @@ export interface ModelCooldownEntryData {
 	cause?: string;
 	/** Only walks read the route's cooldown (`RouteFailure.walkOnly`); absent for one that holds every request. */
 	walkOnly?: true;
+	/** A rate limit caused it (`RouteFailure.rateLimited`); absent for another cause and in files of older versions. */
+	rateLimited?: true;
+}
+
+/** Whether a rate limit caused a stored cooldown; one of a version without the flag shows it in its cause's text. */
+export function cooldownRateLimited({ rateLimited, cause }: ModelCooldownEntryData): true | undefined {
+	if (rateLimited) return true;
+	return cause?.startsWith("error: ") && extractHttpStatusFromError({ message: cause }) === 429 ? true : undefined;
 }
 
 /**

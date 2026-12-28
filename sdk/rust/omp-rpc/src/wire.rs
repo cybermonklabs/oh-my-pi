@@ -4356,6 +4356,7 @@ pub struct PromptError {
 	pub code: Option<PromptErrorCode>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub route: Option<String>,
+	/// When to try again (epoch ms). For `model_cooldown`: when that cooldown ends. For a provider's HTTP 429, when what was left of `retry.rateLimitMaxTotalDelayMs` ended the turn: the time the provider named, if it named one.
 	#[serde(rename = "retryAtMs", default, skip_serializing_if = "Option::is_none")]
 	pub retry_at_ms: Option<i64>,
 }
