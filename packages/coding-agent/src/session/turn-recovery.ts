@@ -94,6 +94,7 @@ import {
 	type CustomMessage,
 	isEmptyAssistantStop,
 	isExcludedFromContext,
+	isReplyOutsideRuns,
 	isUserAuthoredMessage,
 	operatorTitleText,
 	RETRY_REPLACED_TURN_ENTRY_TYPE,
@@ -741,7 +742,9 @@ type RecoveryStamp = RecoveryTarget & {
 
 /**
  * The assistant entry of `branch` that `entryId` names, else the newest one
- * whose message has `persistenceKey`.
+ * whose message has `persistenceKey` and is a run's reply: every caller looks
+ * for a run's turn, and a reply from outside the runs is never one, even with
+ * the same key and content ({@link isReplyOutsideRuns}).
  */
 function branchAssistantEntry(
 	branch: readonly SessionEntry[],
@@ -754,6 +757,7 @@ function branchAssistantEntry(
 		if (entry.type !== "message" || entry.message.role !== "assistant") continue;
 		if (entry.id === entryId) return { entryId: entry.id };
 		if (byKey || sessionMessagePersistenceKey(entry.message) !== persistenceKey) continue;
+		if (isReplyOutsideRuns(entry.message)) continue;
 		byKey = { entryId: entry.id };
 		if (entryId === undefined) break;
 	}
@@ -2634,10 +2638,13 @@ export class TurnRecovery {
 		await this.#persistTerminalEmptyErrorTurn(message, () => this.#ownership.owns({ kind: "policy", attempt }));
 		const persistenceKey = sessionMessagePersistenceKey(message);
 		if (!persistenceKey) return;
+		// A run's failed turn never matches a reply from outside the runs, even with the same key and content: the stamp
+		// stored with each says whose it is ({@link isReplyOutsideRuns}), as the journal's write check reads it.
 		const isFailedTurnEntry = (entry: SessionEntry): boolean =>
 			entry.type === "message" &&
 			entry.message.role === "assistant" &&
 			sessionMessagePersistenceKey(entry.message) === persistenceKey &&
+			isReplyOutsideRuns(entry.message) === isReplyOutsideRuns(message) &&
 			(sameMessageContent(entry.message, message) || this.#isSameAssistantMessage(entry.message, message));
 		// The failed turn was written by this run, in the branch's newest part unless a compaction appended since put the
 		// cut past it.
@@ -3010,10 +3017,16 @@ export class TurnRecovery {
 		reason = "assistant-context-cleanup",
 	): void {
 		const messages = this.#host.agent.state.messages;
-		const lastMessage = messages[messages.length - 1];
+		// Replies from outside the agent's runs that arrived after a run's turn (an external event's) are no part of it
+		// and stay: the turn is the newest message before them ({@link isReplyOutsideRuns}).
+		let turnIndex = messages.length - 1;
+		if (!isReplyOutsideRuns(assistantMessage)) {
+			while (turnIndex >= 0 && isReplyOutsideRuns(messages[turnIndex]!)) turnIndex--;
+		}
+		const lastMessage = messages[turnIndex];
 		const lastAssistant: AssistantMessage | undefined = lastMessage?.role === "assistant" ? lastMessage : undefined;
 		if (lastAssistant !== undefined && this.#isSameAssistantMessage(lastAssistant, assistantMessage)) {
-			this.#host.agent.replaceMessages(messages.slice(0, -1));
+			this.#host.agent.replaceMessages([...messages.slice(0, turnIndex), ...messages.slice(turnIndex + 1)]);
 			return;
 		}
 		// A miss means the failed turn is still in active context (or was never
@@ -3188,6 +3201,12 @@ export class TurnRecovery {
 		return branchEntry.id;
 	}
 
+	/**
+	 * Whether `left` and `right` are one reply: the same object, or copies of it (a rebuilt context's, a stored entry's)
+	 * with the same fields, content and error text. A reply from outside the agent's runs is never a run's, even when
+	 * all of those agree: the stamp stored with each says whose it is ({@link isReplyOutsideRuns}), as the journal's
+	 * write check reads it.
+	 */
 	#isSameAssistantMessage(left: AssistantMessage, right: AssistantMessage): boolean {
 		return (
 			left === right ||
@@ -3196,6 +3215,7 @@ export class TurnRecovery {
 				left.model === right.model &&
 				left.stopReason === right.stopReason &&
 				left.errorMessage === right.errorMessage &&
+				isReplyOutsideRuns(left) === isReplyOutsideRuns(right) &&
 				Bun.hash(JSON.stringify(left.content)) === Bun.hash(JSON.stringify(right.content)))
 		);
 	}
