@@ -1043,11 +1043,11 @@ impl crate::bash::Host for PiHost {
 /// that proves nothing ([`crate::sys::proc::read`]: no descriptor left, an
 /// `ENOENT` while it still exists, say) refuses every signal the ancestors
 /// read so far do not already refuse, since the target may be one above
-/// it. One that exited, or another user's, ends the walk: no signal of ours
-/// reaches it. Without `/proc` (this process's own entry is `ENOENT`: none
-/// is mounted, or a sandbox hides it) there is no chain to walk: only this
-/// process and its group are refused, as in a shell without the guard; the
-/// guard needs a mounted `/proc`.
+/// it. One that exited ends the walk, and so does another user's that cannot
+/// be read: no signal of ours reaches it. Without `/proc` (this process's own
+/// entry is `ENOENT`: none is mounted, or a sandbox hides it) there is no
+/// chain to walk: only this process and its group are refused, as in a shell
+/// without the guard; the guard needs a mounted `/proc`.
 ///
 /// # Errors
 ///
@@ -1106,7 +1106,8 @@ fn protected_processes() -> (Vec<(i32, i32)>, Option<io::Error>) {
 		}
 		let parent = match proc::read(ppid) {
 			Ok(Some(parent)) => parent,
-			// Exited, or another user's: no signal of ours reaches it.
+			// Exited, or another user's and unreadable: no signal of ours
+			// reaches it.
 			Ok(None) => break,
 			Err(error) => {
 				if start.is_none() {
