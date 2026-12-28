@@ -78,7 +78,7 @@ function isOwnerSkip(statement, item) {
 function skipsOwnerBefore(loop, send) {
 	const item = loopVariable(loop);
 	const body = loop.body.type === "BlockStatement" ? loop.body.body : [loop.body];
-	return body.some(statement => endOf(statement) <= startOf(send) && isOwnerSkip(statement, item));
+	return body.some(statement => isOwnerSkip(statement, item));
 }
 
 export default {
