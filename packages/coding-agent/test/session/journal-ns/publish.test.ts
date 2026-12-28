@@ -45,6 +45,7 @@ import {
 	sealedStage,
 	sessionHeader,
 	spawnNsChild,
+	testAnchor,
 	type TmpDomain,
 	tmpDomain,
 } from "../../helpers/journal-ns";
@@ -144,11 +145,11 @@ describe("journal-ns publication", () => {
 		const contender = (id: string) =>
 			spawnNsChild(`
 const fam = ns.resolveFamily(${JSON.stringify(target)}, "mutate");
-const reservation = ns.reserveSessionId(${JSON.stringify(id)});
+const reservation = reserveOrStop(${JSON.stringify(id)});
 const bytes = ${JSON.stringify(sessionHeader(id) + message(1))};
 const stage = ns.createStage(fam);
 // Each setup step reports its refusal instead of racing with it.
-const setup = [fam, reservation, stage].find(step => ns.isRefusal(step));
+const setup = [fam, stage].find(step => ns.isRefusal(step));
 if (setup) {
 	say({ setup });
 	process.exit(0);
@@ -198,6 +199,50 @@ ns.releaseStage(sealed);`);
 		}
 	});
 
+	it("a child whose reservation is refused because the anchor gate stayed held stops and publishes nothing", async () => {
+		const anchor = testAnchor();
+		const release = path.join(scratch.root, "release");
+		const target = path.join(scratch.dir, "refused.jsonl");
+		const id = randomUUID();
+		const holder = spawnNsChild(`
+const handle = nsNative.journalNsNative().openDirectory(${JSON.stringify(anchor)});
+say(handle.tryLockGate() ? "holding" : "not held");
+holdUntilFile(${JSON.stringify(release)});
+handle.close();`);
+		try {
+			expect(await holder.next()).toBe("holding");
+			// The publisher waits 300 ms for the anchor's gate (the bound, shortened), is refused, and must stop there.
+			const said = runNsChildSync(`
+nsHooks.__setJournalNsHooksForTests({ anchorGateWaitMs: () => 300 });
+const fam = ns.resolveFamily(${JSON.stringify(target)}, "mutate");
+const reservation = reserveOrStop(${JSON.stringify(id)});
+const stage = ns.createStage(fam);
+fs.writeSync(stage.fd, ${JSON.stringify(sessionHeader(id))});
+const sealed = ns.sealStageSync(stage);
+const result = ns.tryWithGates([fam], gates =>
+	ns.publishAbsent(gates, fam, sealed, { kind: "journal", sessionId: ${JSON.stringify(id)}, reservation, reason: "create" }),
+);
+say({ published: result });`);
+			expect(said).toEqual([
+				{
+					refused: {
+						kind: "lock-domain-unavailable",
+						dir: expect.any(String),
+						reason: "the reservation anchor's gate stayed held for 300 ms; the ID's state is unknown",
+					},
+				},
+			]);
+		} finally {
+			fs.writeFileSync(release, "");
+			expect(await holder.finish()).toBe(0);
+		}
+		// Nothing was published, staged or allocated for the refused session.
+		expect(fs.existsSync(target)).toBe(false);
+		expect(allocationLines(scratch.dir).filter(line => line.includes("refused.jsonl"))).toEqual([]);
+		const stageRoot = path.join(scratch.dir, NS_DIR, "stage");
+		expect(fs.existsSync(stageRoot) ? fs.readdirSync(stageRoot) : []).toEqual([]);
+	});
+
 	it("the kernel decides: a writer outside the gate that creates the name after the intent keeps it", async () => {
 		const target = path.join(scratch.dir, "kernel.jsonl");
 		const go = path.join(scratch.root, "go");
@@ -205,7 +250,7 @@ ns.releaseStage(sealed);`);
 		const publisher = spawnNsChild(`
 nsHooks.__setJournalNsHooksForTests({ afterIntent: () => { say("intent"); holdUntilFile(${JSON.stringify(go)}); } });
 const fam = ns.resolveFamily(${JSON.stringify(target)}, "mutate");
-const reservation = ns.reserveSessionId(${JSON.stringify(id)});
+const reservation = reserveOrStop(${JSON.stringify(id)});
 const stage = ns.createStage(fam);
 fs.writeSync(stage.fd, ${JSON.stringify(sessionHeader(id))});
 const sealed = ns.sealStageSync(stage);
@@ -538,7 +583,9 @@ ns.releaseStage(sealed);`);
 		released.release();
 		const elsewhere = reserved(other);
 		const sealed = sealedStage(family, sessionHeader(ours));
-		for (const reservation of [released, elsewhere]) {
+		// A caller that ignores a refused reservation and passes the refusal on still publishes nothing.
+		const refusal = { kind: "busy", path: family.path } as unknown as IdReservation;
+		for (const reservation of [released, elsewhere, refusal]) {
 			expect(
 				tryWithGates([family], gates => publishAbsent(gates, family, sealed, journal(ours, reservation))),
 			).toEqual({

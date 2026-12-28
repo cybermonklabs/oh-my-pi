@@ -50,7 +50,7 @@ describe("journal-ns decisions: W1 restart controls", () => {
 		const child = spawnNsChild(`
 nsHooks.__setJournalNsHooksForTests({ ${hook}: () => process.kill(process.pid, "SIGKILL") });
 const fam = ns.resolveFamily(${JSON.stringify(target)}, "mutate");
-const reservation = ns.reserveSessionId(${JSON.stringify(id)});
+const reservation = reserveOrStop(${JSON.stringify(id)});
 const stage = ns.createStage(fam);
 fs.writeSync(stage.fd, ${JSON.stringify(bytes)});
 const sealed = ns.sealStageSync(stage);

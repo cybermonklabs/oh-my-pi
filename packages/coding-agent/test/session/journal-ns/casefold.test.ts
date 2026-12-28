@@ -55,7 +55,7 @@ describe("journal-ns on a case-folding directory", () => {
 				const processA = spawnNsChild(`
 const fam = ns.resolveFamily(${JSON.stringify(path.join(root, "SESS", "Alpha.jsonl"))}, "mutate");
 if (ns.isRefusal(fam)) { say(fam); process.exit(0); }
-const reservation = ns.reserveSessionId("alpha");
+const reservation = reserveOrStop("alpha");
 const stage = ns.createStage(fam);
 fs.writeSync(stage.fd, ${JSON.stringify(alphaBytes)});
 const sealed = ns.sealStageSync(stage);

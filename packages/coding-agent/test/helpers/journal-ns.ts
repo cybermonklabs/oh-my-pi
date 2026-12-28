@@ -233,7 +233,20 @@ const holdUntilFile = (file: string) => {
 	const cell = new Int32Array(new SharedArrayBuffer(4));
 	while (!fs.existsSync(file)) Atomics.wait(cell, 0, 0, 2);
 };
-void say; void waitLine; void holdUntilFile;
+/**
+ * The session ID reservation every child takes before it stages or publishes: a refusal (\`busy\`, or
+ * \`lock-domain-unavailable\` for a missing anchor or one whose gate stayed held) is reported as \`{ refused }\` and the
+ * child exits at once, so nothing is staged or published under a reservation it does not hold.
+ */
+const reserveOrStop = (sessionId: string) => {
+	const reservation = ns.reserveSessionId(sessionId);
+	if (ns.isRefusal(reservation)) {
+		say({ refused: reservation });
+		process.exit(0);
+	}
+	return reservation;
+};
+void say; void waitLine; void holdUntilFile; void reserveOrStop;
 `;
 
 /** This process's environment with `env` applied; an `undefined` value removes the variable. */
@@ -256,8 +269,9 @@ function writeChildScript(body: string): string {
  * Run `body` in a second process to completion and return the JSON values it printed with `say`. Synchronous, so a
  * gate body of this process can hold its gate while the child runs. The body sees `ns` (the public module),
  * `nsDomain`, `nsGates`, `nsNative`, `nsReservation`, `nsSlots`, `nsAnchor`, `nsStage`, `nsHooks`, `nsRecord`
- * (decision records), `nsDecision`, `fs`, `path`, `say`, `waitLine` and `holdUntilFile`. An `env` value of
- * `undefined` removes that variable from the child's environment.
+ * (decision records), `nsDecision`, `fs`, `path`, `say`, `waitLine`, `holdUntilFile` and `reserveOrStop` (every
+ * child that publishes reserves through it). An `env` value of `undefined` removes that variable from the child's
+ * environment.
  */
 export function runNsChildSync(body: string, env: Record<string, string | undefined> = {}): unknown[] {
 	const file = writeChildScript(body);

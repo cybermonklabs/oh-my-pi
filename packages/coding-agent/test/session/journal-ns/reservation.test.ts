@@ -45,7 +45,11 @@ function slotLease(target: string): SlotLease {
 	return lease;
 }
 
-/** In another process: what a reservation of `id` and the slot lease of `target` answer, released at once. */
+/**
+ * In another process: what a reservation of `id` and the slot lease of `target` answer, released at once. A probe: it
+ * stages and publishes nothing, and it reports the slot's answer after a refused ID too, since the rows compare the
+ * two answers.
+ */
 function childTries(id: string, target: string, env: Record<string, string | undefined> = {}): unknown[] {
 	return runNsChildSync(
 		`
@@ -89,10 +93,10 @@ describe("journal-ns ID reservation and slot leases", () => {
 		};
 		const holder = spawnNsChild(
 			`
-const reservation = ns.reserveSessionId("shared-session");
+const reservation = reserveOrStop("shared-session");
 const fam = ns.resolveFamily(${JSON.stringify(target)}, "mutate");
 const lease = ns.tryWithGates([fam], gates => nsSlots.acquireSlotLease(gates, fam));
-say([ns.isRefusal(reservation) ? reservation : "reserved", ns.isRefusal(lease) ? lease : "leased"]);
+say(["reserved", ns.isRefusal(lease) ? lease : "leased"]);
 holdUntilFile(${JSON.stringify(release)});`,
 			stateRoot("first"),
 		);
