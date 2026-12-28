@@ -752,13 +752,13 @@ describe("session blobs in the SQL session storage", () => {
 				plain.appendMessage({ role: "user", content: "no image here", timestamp: 1 });
 				plain.appendMessage(assistant("fine"));
 
-				// A flush drains the whole store, whose first failed write (the image session's) it may report;
+				// A flush may report the store's first failed write (the image session's) while no write landed since;
 				// what this test holds is that the plain session's transcript landed.
 				await plain.flush().catch(() => undefined);
 				expect((await db.row(plain.getSessionFile() ?? ""))?.content ?? "").toContain("no image here");
 				await withImage.flush().catch(() => undefined);
 				expect((await db.row(withImage.getSessionFile() ?? ""))?.content ?? "").not.toContain(IMAGE_HASH);
-				// Closing drains the shared store, which reports the image session's failed write again.
+				// The close may report the image session's failed write again.
 				await withImage.close().catch(() => undefined);
 				await plain.close().catch(() => undefined);
 				// Each blob write that fails is tried 3 times, 250 and 500 ms apart, and this test waits on four
