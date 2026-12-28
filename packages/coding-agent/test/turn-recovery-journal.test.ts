@@ -1,5 +1,7 @@
 import { describe, expect, it } from "bun:test";
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Message } from "@oh-my-pi/pi-ai";
+import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
+import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { type JournalGuard, journalPlace, RecoveryJournal } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 
@@ -34,6 +36,7 @@ function journalOnInput(): { sessionManager: SessionManager; journal: RecoveryJo
 		appendSessionMessage: message => {
 			sessionManager.appendMessage(message);
 		},
+		withBashBranchTransition: operation => operation(),
 	});
 	return { sessionManager, journal };
 }
@@ -46,6 +49,59 @@ function storedFailures(sessionManager: SessionManager): (string | undefined)[] 
 	}
 	return failures;
 }
+
+/** Each row on the stored branch, in order: a message by its role, any other entry by its type. */
+function storedRows(sessionManager: SessionManager): string[] {
+	return sessionManager.getBranch().map(entry => (entry.type === "message" ? entry.message.role : entry.type));
+}
+
+/** A hidden message as recovery writes one: the empty-stop retry's reminder. */
+function hiddenReminder(): Message {
+	return {
+		role: "developer",
+		content: [{ type: "text", text: "Reminder." }],
+		attribution: "agent",
+		timestamp: Date.now(),
+	};
+}
+
+/** A custom message as recovery sends one: a hidden redirect or reminder. */
+function hiddenCustomMessage(text: string): CustomMessage {
+	return {
+		role: "custom",
+		customType: "test.recovery",
+		content: text,
+		display: false,
+		attribution: "agent",
+		timestamp: Date.now(),
+	};
+}
+
+/** A failed turn's entry from another session, as a recovery compaction's restore copies one. */
+function failedTurnEntry(): SessionEntry {
+	const other = SessionManager.inMemory();
+	other.appendMessage(failedTurn("Restored error"));
+	return other.getBranch().at(-1)!;
+}
+
+/** A write of a row the journal checks against its guard, and the row it stores. */
+type RowWrite = [write: string, row: string, append: (journal: RecoveryJournal, guard: JournalGuard) => boolean];
+
+const ROW_WRITES: RowWrite[] = [
+	["appendTurn", "assistant", (journal, guard) => journal.appendTurn(guard, failedTurn("Old error"))],
+	["appendMessage", "developer", (journal, guard) => journal.appendMessage(guard, hiddenReminder())],
+	["appendEntryCopies", "assistant", (journal, guard) => journal.appendEntryCopies(guard, [failedTurnEntry()])],
+	[
+		"appendCustomMessage",
+		"custom_message",
+		(journal, guard) => journal.appendCustomMessage(guard, hiddenCustomMessage("Redirect.")),
+	],
+	[
+		"appendCustomMessageEntry",
+		"custom_message",
+		(journal, guard) => journal.appendCustomMessageEntry(guard, hiddenCustomMessage("Continue.")),
+	],
+];
 
 describe("RecoveryJournal", () => {
 	it("appends a row only while its writer still owns the decision", () => {
@@ -98,5 +154,40 @@ describe("RecoveryJournal", () => {
 		await journal.settle(guard.place);
 		expect(journal.appendTurn(guard, failedTurn("written at the place"))).toBe(true);
 		expect(storedFailures(sessionManager)).toEqual(["written at the place"]);
+	});
+
+	// A row the guard admits is on the branch when its write returns: nothing is awaited between the check and the
+	// append, so no write queued meanwhile (a newer turn's input) goes ahead of it and makes it that turn's outcome.
+	it.each(ROW_WRITES)(
+		"stores the row of %s in the step its guard admits it, before a newer input queued then",
+		async (_write, row, append) => {
+			const { sessionManager, journal } = journalOnInput();
+			const guard: JournalGuard = { owns: () => true, place: journal.here() };
+			const input = Promise.withResolvers<void>();
+			queueMicrotask(() => {
+				sessionManager.appendMessage({ role: "user", content: "New prompt.", timestamp: Date.now() });
+				input.resolve();
+			});
+			const admitted = append(journal, guard);
+			const atReturn = storedRows(sessionManager);
+			await input.promise;
+			expect({ admitted, atReturn, after: storedRows(sessionManager) }).toEqual({
+				admitted: true,
+				atReturn: ["user", row],
+				after: ["user", row, "user"],
+			});
+		},
+	);
+
+	it("moves the branch's leaf only for a writer that still owns the decision", () => {
+		const { sessionManager, journal } = journalOnInput();
+		const input = journal.branchEnd()!;
+		expect(journal.appendTurn({ owns: () => true, place: journal.here() }, failedTurn("the failed turn"))).toBe(true);
+		expect(journal.moveLeaf(() => false, input)).toBe(false);
+		expect(storedRows(sessionManager)).toEqual(["user", "assistant"]);
+		expect(journal.moveLeaf(() => true, input)).toBe(true);
+		expect(storedRows(sessionManager)).toEqual(["user"]);
+		expect(journal.moveLeaf(() => true, null)).toBe(true);
+		expect(storedRows(sessionManager)).toEqual([]);
 	});
 });

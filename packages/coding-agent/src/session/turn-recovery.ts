@@ -534,7 +534,7 @@ export type RequestBodyReadTimeoutRecovery =
 /** Capabilities borrowed from the owning AgentSession. */
 export interface TurnRecoveryHost {
 	agent: Agent;
-	/** Read through a {@link RecoverySessionView}: only the {@link RecoveryJournal} appends to it. */
+	/** Read through a {@link RecoverySessionView}: only the {@link RecoveryJournal} appends to it or moves its leaf. */
 	sessionManager: SessionManager;
 	settings: Settings;
 	modelRegistry: ModelRegistry;
@@ -792,20 +792,39 @@ async function storedBranchFor(
 }
 
 /**
- * The session as recovery code reads it ({@link TurnRecovery}): the session manager without the methods that add a row
- * to the journal (each `append*`, a branch summary, a durable discard, a patch or rewrite). Every row recovery adds
- * goes through {@link RecoveryJournal}, which alone holds them, so an append anywhere else on a recovery or retry path
- * does not type-check.
+ * The session as recovery code reads it ({@link TurnRecovery}): the session manager's reads that recovery makes, and
+ * nothing that changes the session. Every row recovery adds and every move of the branch's leaf go through
+ * {@link RecoveryJournal}, which alone holds the whole manager, so an append, a leaf move (`branch`, `resetLeaf`), a
+ * title write (`setSessionName`) or any other change anywhere else on a recovery or retry path does not type-check
+ * (`test/turn-recovery-session-view.types.ts`). The view names what it keeps, so a method added to the session manager
+ * is not in it until it is named here. `loadHistory` reads the entries before the newest compaction's cut into memory;
+ * it adds no row and moves no leaf.
  */
-export type RecoverySessionView = Omit<
+export type RecoverySessionView = Pick<
 	SessionManager,
-	`append${string}` | "branchWithSummary" | "discardEntryDurably" | "patchEntries" | "rewriteEntries"
+	| "buildTranscriptSinceCompaction"
+	| "getBranch"
+	| "getBranchFromCut"
+	| "getBranchView"
+	| "getEntry"
+	| "getLastModelChangeRole"
+	| "getLeafId"
+	| "getSessionId"
+	| "isHistoryLoaded"
+	| "loadHistory"
+	| "readReducer"
 >;
 
 /** The host as recovery code holds it: its session read-only, no `appendSessionMessage` ({@link RecoveryJournal}). */
 type RecoveryHostView = Omit<TurnRecoveryHost, "sessionManager" | "appendSessionMessage"> & {
 	readonly sessionManager: RecoverySessionView;
 };
+
+/** What the {@link RecoveryJournal} holds of the host: the whole session, its message write and its leaf moves. */
+type RecoveryJournalHost = Pick<
+	TurnRecoveryHost,
+	"sessionManager" | "appendSessionMessage" | "withBashBranchTransition"
+>;
 
 /**
  * Where a decision's rows belong in the journal: the stored branch's end (the entry id of its last message; undefined:
@@ -859,25 +878,29 @@ export interface JournalGuard {
  */
 const HELD = (): boolean => true;
 
-/** A turn {@link RecoveryJournal.discardTurn} takes out: its entry, and the rows after it the branch keeps. */
+/**
+ * A turn {@link RecoveryJournal.discardTurn} takes out: its entry, the entry the leaf moves back to (`null`: the
+ * session's root), and the rows after it the branch keeps.
+ */
 interface TakenOutTurn {
 	entryId: string;
+	parentId: string | null;
 	kept: SessionEntry[];
 }
 
 /**
  * The one writer of the session journal on the recovery and retry paths. {@link TurnRecovery} keeps its host's session
- * as a {@link RecoverySessionView} and its host without `appendSessionMessage`; only this writer holds them. A row that
- * records an outcome at a place (a failed turn, an abort record, a reminder, a restored turn) is checked at the moment
- * it is appended, with nothing awaited between the check and the append: its writer still owns the decision (`owns`),
- * and the stored branch still ends at the decision's place. The place then moves past the row, so a write of several
- * rows across awaits (a failed attempt, then the abort record after it) checks again before each one and finds its own
- * rows where it left them. A row its guard refuses is not written.
+ * as a {@link RecoverySessionView} and its host without `appendSessionMessage`; only this writer holds them, and only
+ * it moves the branch's leaf. A row that records an outcome at a place (a failed turn, an abort record, a reminder, a
+ * restored turn) is checked at the moment it is appended, with nothing awaited between the check and the append: its
+ * writer still owns the decision (`owns`), and the stored branch still ends at the decision's place. The place then
+ * moves past the row, so a write of several rows across awaits (a failed attempt, then the abort record after it)
+ * checks again before each one and finds its own rows where it left them. A row its guard refuses is not written.
  */
 export class RecoveryJournal {
-	readonly #host: Pick<TurnRecoveryHost, "sessionManager" | "appendSessionMessage">;
+	readonly #host: RecoveryJournalHost;
 
-	constructor(host: Pick<TurnRecoveryHost, "sessionManager" | "appendSessionMessage">) {
+	constructor(host: RecoveryJournalHost) {
 		this.#host = host;
 	}
 
@@ -972,11 +995,29 @@ export class RecoveryJournal {
 	}
 
 	/**
-	 * Takes a turn out of the stored branch: `takeOut` moves the leaf past it, in the step this runs in, and the rows
-	 * written then keep every other row in its place (the durable discard's marker and copies, else the copies alone).
-	 * An edit that records no outcome, so only ownership is checked; the place moves past the rows only when the branch
-	 * ended at it, so a newer turn's input never becomes the decision's place. `flushed` settles once a durable discard
-	 * is on disk.
+	 * Moves the branch's leaf back to `parentId` (the session's root when null), nothing kept after it: an accepted
+	 * terminal empty stop and its prompt, a tool replay's cut to its anchor. The caller found `parentId` on the branch
+	 * it read; the move records no outcome at a place, so only ownership is checked.
+	 */
+	moveLeaf(owns: () => boolean, parentId: string | null): boolean {
+		if (!owns()) return false;
+		this.#moveLeaf(parentId);
+		return true;
+	}
+
+	#moveLeaf(parentId: string | null): void {
+		this.#host.withBashBranchTransition(() => {
+			if (parentId === null) this.#host.sessionManager.resetLeaf();
+			else this.#host.sessionManager.branch(parentId);
+		});
+	}
+
+	/**
+	 * Takes a turn out of the stored branch: `takeOut` takes it out of the live context and names its entry, its parent
+	 * and the rows after it to keep; in the same step the leaf moves back to the parent and the rows written then keep
+	 * every other row in its place (the durable discard's marker and copies, else the copies alone). An edit that
+	 * records no outcome, so only ownership is checked; the place moves past the rows only when the branch ended at it,
+	 * so a newer turn's input never becomes the decision's place. `flushed` settles once a durable discard is on disk.
 	 */
 	discardTurn(
 		guard: JournalGuard,
@@ -987,6 +1028,7 @@ export class RecoveryJournal {
 		const atPlace = this.admits(guard);
 		const turn = takeOut();
 		if (!turn) return undefined;
+		this.#moveLeaf(turn.parentId);
 		let flushed: Promise<void> | undefined;
 		if (durably) flushed = this.#host.sessionManager.discardEntryDurably(turn.entryId, turn.kept, durably);
 		else if (turn.kept.length > 0) this.#host.sessionManager.appendEntryCopies(turn.kept);
@@ -2153,13 +2195,16 @@ export class TurnRecovery {
 	/**
 	 * Handles empty terminal assistant turns and schedules bounded recovery. At the cap, an open attempt closes only when
 	 * the stop's end routine `end` owns it. `cancelled`: the end was cancelled while the stop's drop was written, and
-	 * nothing was appended or scheduled.
+	 * nothing was appended or scheduled. `place` is the end's own ({@link JournalPlace}, `FailureRoute.branchEnd`, read
+	 * behind the run's own writes as the end began): the retry's reminder is written there, past the dropped turn, or
+	 * not at all. Without one (no run's end), the reminder goes to the live context only; no place is read for it later.
 	 */
 	handleEmptyAssistantStop(
 		message: AssistantMessage,
 		end?: number,
+		place?: JournalPlace,
 	): Promise<"continue" | "terminal" | "cancelled" | undefined> {
-		return this.#handleEmptyAssistantStop(message, end);
+		return this.#handleEmptyAssistantStop(message, end, place);
 	}
 
 	/**
@@ -2390,16 +2435,19 @@ export class TurnRecovery {
 	 * {@link dropPersistedAssistantTurn}, with the move past the turn persisted at once: a branch marker
 	 * (`discardEntryDurably`) moves the leaf on disk, so the turn cannot resurface on reload or after a process kill
 	 * when this path appends no successor, and the rows kept after the turn follow the marker. `place`, when given, is
-	 * read where the drop leaves the branch, before its flush is awaited: a row the caller writes after the drop (the
-	 * empty-stop reminder) then finds a newer turn's input stored during the flush.
+	 * the caller's decision's (the empty-stop reminder's: its end's own), read before this drop began: it is settled,
+	 * never read again, and moves past the turn only when the branch still ends there, so a row the caller writes after
+	 * the drop is refused once a newer turn's input is stored, during the end's waits or this drop's.
 	 */
 	async dropPersistedAssistantTurnDurably(message: AssistantMessage, place?: JournalPlace): Promise<void> {
 		await this.#host.waitForSessionMessagePersistence(message);
 		// The turn's entry is found on the whole stored branch: the entries before the newest compaction's cut are
 		// read first.
 		if (this.#host.sessionManager.isHistoryLoaded?.() === false) await this.#host.sessionManager.loadHistory();
-		// The drop is made in the step that read the branch: the place moves past its rows.
-		const guard: JournalGuard = { owns: HELD, place: this.#journal.here(place) };
+		const reading = place && this.#journal.settle(place);
+		if (reading) await reading;
+		// The drop is made in the step that reads the branch; without a given place, that read is its place.
+		const guard: JournalGuard = { owns: HELD, place: place ?? this.#journal.here() };
 		await this.#journal.discardTurn(guard, () => this.#takeOutAssistantTurn(message), {})?.flushed;
 	}
 
@@ -2982,6 +3030,7 @@ export class TurnRecovery {
 	async #handleEmptyAssistantStop(
 		assistantMessage: AssistantMessage,
 		end: number | undefined,
+		place: JournalPlace | undefined,
 	): Promise<"continue" | "terminal" | "cancelled" | undefined> {
 		const providerEmptyOutput = this.#isRecoverableProviderEmptyOutput(assistantMessage);
 		if (!isEmptyAssistantStop(assistantMessage) && !providerEmptyOutput) {
@@ -3056,8 +3105,8 @@ export class TurnRecovery {
 		// the loader rebuilds the active branch from the last physical entry, so an
 		// in-memory-only reparent lets the empty stop resurface on reload or after
 		// a mid-retry process kill.
-		// The drop reads the reminder's place where it leaves the branch.
-		const place = this.#journal.here();
+		// The reminder's place is the end's own, read as the end began: the drop moves it past the empty turn, and
+		// nothing reads it again after an await.
 		await this.dropPersistedAssistantTurnDurably(assistantMessage, place);
 		// The drop awaited: a cancelled end appends no reminder and schedules no retry.
 		if (end !== undefined && this.#ownership.isCancelled(end)) return "cancelled";
@@ -3070,12 +3119,14 @@ export class TurnRecovery {
 			timestamp: Date.now(),
 		};
 		this.#host.agent.appendMessage(reminder);
-		// It follows the drop, at the place the drop left: a newer turn's input stored during the drop's flush, or a
-		// cancellation of this end, gets no reminder appended.
-		this.#journal.appendMessage(
-			{ owns: () => end === undefined || !this.#ownership.isCancelled(end), place },
-			reminder,
-		);
+		// It follows the drop, at the place the drop left: a newer turn's input stored during the end's waits or the
+		// drop's, or a cancellation of this end, gets no reminder appended.
+		if (place) {
+			this.#journal.appendMessage(
+				{ owns: () => end === undefined || !this.#ownership.isCancelled(end), place },
+				reminder,
+			);
+		}
 		this.#host.scheduleAgentContinue({
 			source: "empty-stop-retry",
 			generation: this.#host.promptGeneration(),
@@ -3314,13 +3365,7 @@ export class TurnRecovery {
 
 		if (!branchEntry) return;
 		const targetParentId = prunePrompt ? parentEntry.parentId : branchEntry.parentId;
-		this.#host.withBashBranchTransition(() => {
-			if (targetParentId === null) {
-				this.#host.sessionManager.resetLeaf();
-			} else {
-				this.#host.sessionManager.branch(targetParentId);
-			}
-		});
+		this.#journal.moveLeaf(HELD, targetParentId);
 		this.#journal.appendMark(HELD, "accepted-terminal-empty-stop");
 	}
 
@@ -3345,12 +3390,13 @@ export class TurnRecovery {
 
 	/**
 	 * Takes `assistantMessage` and the results of its tool calls out of the agent's messages, wherever the turn sits,
-	 * and moves the stored branch to the turn's parent, as {@link #dropRefusedTurn} does. Every other row stored after
-	 * the turn (a resumed session's `session_start` message saved after a stopped last turn, for one) stays in the live
-	 * context: it is returned as `kept`, for the caller to copy onto the branch in its place, so a rebuild sends what
-	 * the live requests send. Returns the turn's entry id with them, or undefined when the session never stored it.
+	 * and names the turn's entry on the stored branch and its parent, where the journal moves the leaf
+	 * ({@link RecoveryJournal.discardTurn}), as {@link #dropRefusedTurn} does. Every other row stored after the turn (a
+	 * resumed session's `session_start` message saved after a stopped last turn, for one) stays in the live context: it
+	 * is returned as `kept`, for the journal to copy onto the branch in its place, so a rebuild sends what the live
+	 * requests send. Undefined when the session never stored the turn.
 	 */
-	#takeOutAssistantTurn(assistantMessage: AssistantMessage): { entryId: string; kept: SessionEntry[] } | undefined {
+	#takeOutAssistantTurn(assistantMessage: AssistantMessage): TakenOutTurn | undefined {
 		const callIds = new Set(assistantMessage.content.flatMap(block => (block.type === "toolCall" ? [block.id] : [])));
 		// A result whose call leaves goes with it: kept alone, it would answer no call.
 		const isTurnResult = (candidate: AgentMessage): boolean =>
@@ -3364,29 +3410,24 @@ export class TurnRecovery {
 				messages.filter((candidate, at) => at < index || (at > index && !isTurnResult(candidate))),
 			);
 		}
-		const branch = this.#host.sessionManager.getBranch();
-		const entryId = this.#branchPastAssistantTurn(assistantMessage);
-		if (entryId === undefined) return undefined;
-		const kept = branch
-			.slice(branch.findIndex(entry => entry.id === entryId) + 1)
-			.filter(entry => entry.type !== "message" || !isTurnResult(entry.message));
-		return { entryId, kept };
+		return this.#turnTakenOut(this.#host.sessionManager.getBranch(), assistantMessage, isTurnResult);
 	}
 
-	/** Moves the stored branch to the parent of `assistantMessage`'s entry; returns that entry's id, if stored. */
-	#branchPastAssistantTurn(assistantMessage: AssistantMessage): string | undefined {
-		const branchEntry = this.#assistantBranchEntry(this.#host.sessionManager.getBranchView(), assistantMessage);
-		if (!branchEntry) {
-			return undefined;
-		}
-		this.#host.withBashBranchTransition(() => {
-			if (branchEntry.parentId === null) {
-				this.#host.sessionManager.resetLeaf();
-			} else {
-				this.#host.sessionManager.branch(branchEntry.parentId);
-			}
-		});
-		return branchEntry.id;
+	/**
+	 * `assistantMessage`'s entry on `branch`, the stored branch as read now, with its parent and the rows after it the
+	 * branch keeps: each but the messages that leave with the turn (`leaves`); undefined when the turn was never stored.
+	 */
+	#turnTakenOut(
+		branch: readonly SessionEntry[],
+		assistantMessage: AssistantMessage,
+		leaves: (message: AgentMessage) => boolean,
+	): TakenOutTurn | undefined {
+		const branchEntry = this.#assistantBranchEntry(branch, assistantMessage);
+		if (!branchEntry) return undefined;
+		const kept = branch
+			.slice(branch.indexOf(branchEntry) + 1)
+			.filter(entry => entry.type !== "message" || !leaves(entry.message));
+		return { entryId: branchEntry.id, parentId: branchEntry.parentId, kept };
 	}
 
 	#isSameAssistantMessage(left: AssistantMessage, right: AssistantMessage): boolean {
@@ -4425,15 +4466,7 @@ export class TurnRecovery {
 		// keeps: no part of the reply stays on the branch.
 		const dropped = this.#journal.discardTurn(
 			guard,
-			() => {
-				const branch = [...this.#host.sessionManager.getBranchView()];
-				const entryId = this.#branchPastAssistantTurn(message);
-				if (entryId === undefined) return undefined;
-				const kept = branch
-					.slice(branch.findIndex(entry => entry.id === entryId) + 1)
-					.filter(entry => entry.type !== "message" || !isRefusedCallResult(entry.message));
-				return { entryId, kept };
-			},
+			() => this.#turnTakenOut([...this.#host.sessionManager.getBranchView()], message, isRefusedCallResult),
 			{ recordErrorMessage: false },
 		);
 		await dropped?.flushed;
@@ -6588,11 +6621,7 @@ export class TurnRecovery {
 	#stripForToolReplay(messages: readonly AgentMessage[], replayStart: number): void {
 		const anchor = messages[replayStart - 1] as AssistantMessage;
 		const anchorEntry = this.#assistantBranchEntry(this.#host.sessionManager.getBranchView(), anchor);
-		if (anchorEntry) {
-			this.#host.withBashBranchTransition(() => {
-				this.#host.sessionManager.branch(anchorEntry.id);
-			});
-		}
+		if (anchorEntry) this.#journal.moveLeaf(HELD, anchorEntry.id);
 		this.#host.agent.replaceMessages(messages.slice(0, replayStart));
 	}
 

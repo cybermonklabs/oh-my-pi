@@ -1054,6 +1054,56 @@ describe("AgentSession retry cancellation", () => {
 		});
 	});
 
+	// The retry's own run ends on an empty stop; a newer input is stored while the empty turn's durable drop is held,
+	// before it starts. The reminder's place is its end's own, read as the end began; the drop never reads it again
+	// after its waits, so it cannot take in the newer input, and the old reminder is not written after that input.
+	for (const newerInput of [false, true]) {
+		it(`writes no empty-stop reminder after input stored while its drop waits (newer: ${newerInput})`, async () => {
+			const dropHeld = Promise.withResolvers<void>();
+			const releaseDrop = Promise.withResolvers<void>();
+			let holdDrop = true;
+			const drop = TurnRecovery.prototype.dropPersistedAssistantTurnDurably;
+			vi.spyOn(TurnRecovery.prototype, "dropPersistedAssistantTurnDurably").mockImplementation(async function (
+				this: TurnRecovery,
+				...args: Parameters<TurnRecovery["dropPersistedAssistantTurnDurably"]>
+			) {
+				if (holdDrop && args[1] && args[0].stopReason === "stop" && args[0].content.length === 0) {
+					holdDrop = false;
+					dropHeld.resolve();
+					await releaseDrop.promise;
+				}
+				return drop.apply(this, args);
+			});
+			const held = createCancelSession(
+				[{ throw: RETRIABLE_SERVER_ERROR }, { content: [] }, { content: ["Finished."] }],
+				[],
+			);
+			const newer = "Input stored while the empty-stop drop is held";
+			const first = held.session.prompt("First task.");
+			try {
+				await withTimeout(dropHeld.promise, BOUND_MS, "Never reached the empty-stop drop");
+				expect(held.mock.calls.length).toBe(2);
+				if (newerInput) held.sessionManager.appendMessage({ role: "user", content: newer, timestamp: Date.now() });
+			} finally {
+				releaseDrop.resolve();
+				await withTimeout(first, BOUND_MS, "First task never settled");
+				await withTimeout(held.session.waitForIdle(), BOUND_MS, "Session never became idle");
+			}
+			await held.sessionManager.flush();
+			const branch = held.sessionManager.getBranch();
+			const newerAt = branch.findIndex(
+				entry => entry.type === "message" && entry.message.role === "user" && entry.message.content === newer,
+			);
+			const reminders = branch.flatMap((entry, index) =>
+				entry.type === "message" && entry.message.role === "developer" ? [index] : [],
+			);
+			expect({ newerStored: newerAt >= 0, reminders: reminders.length }).toEqual({
+				newerStored: newerInput,
+				reminders: newerInput ? 0 : 1,
+			});
+		});
+	}
+
 	/**
 	 * A retry whose own run fails with a context overflow. Its end compacts the history (the summary is not held),
 	 * queues the compaction's continuation ("compaction-retry", which first waits 100 ms) and finishes, publishing the

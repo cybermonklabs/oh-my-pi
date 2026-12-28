@@ -8192,7 +8192,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				await stop("aborted");
 				return;
 			}
-			const emptyOutputRecovery = await this.#recovery.handleEmptyAssistantStop(msg, endToken);
+			// The retry's reminder is written at this end's own place, as its failure record is.
+			const emptyOutputRecovery = await this.#recovery.handleEmptyAssistantStop(msg, endToken, branchEnd);
 			if (emptyOutputRecovery === "cancelled") {
 				// The end was cancelled while the stop's drop was written: it decides nothing more.
 				await stop("aborted");

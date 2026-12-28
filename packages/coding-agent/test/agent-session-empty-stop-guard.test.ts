@@ -914,3 +914,70 @@ describe("AgentSession retry close records", () => {
 		}
 	}
 });
+
+// The empty-stop retry's reminder is a row the journal guards: it is written at its end's own place (the stored
+// branch's end once the run's messages were stored, read as the end began), past the dropped empty turn, and that
+// place is never read again after an await. A newer turn's input stored while the end waits, before its empty-stop
+// handling or while the empty turn's drop waits, would otherwise be read as the reminder's place, and the old reminder
+// written after it would read as that newer turn's instruction. The control (no newer input) writes it once.
+describe("AgentSession empty-stop reminder place", () => {
+	const holds = ["handleEmptyAssistantStop", "dropPersistedAssistantTurnDurably"] as const;
+	for (const hold of holds) {
+		for (const newerInput of [false, true]) {
+			it(`writes no empty-stop reminder after a newer input (held in ${hold}, newer: ${newerInput})`, async () => {
+				const { session } = await createHarness(
+					[emptyStop(), { content: ["done"], stopReason: "stop" }, { content: ["spare"], stopReason: "stop" }],
+					{},
+					{ persistSession: true },
+				);
+				const entered = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				let held = false;
+				const original = TurnRecovery.prototype[hold] as (...args: unknown[]) => Promise<unknown>;
+				vi.spyOn(TurnRecovery.prototype, hold).mockImplementation(async function (
+					this: TurnRecovery,
+					...args: unknown[]
+				) {
+					if (!held) {
+						held = true;
+						// The end reads its place on the persistence tail as it begins: once the writes in flight
+						// settle, that read is done, and the input lands after it.
+						await session.settleInFlightMessagePersistence();
+						entered.resolve();
+						await release.promise;
+					}
+					return original.apply(this, args);
+				} as never);
+				const prompt = session.prompt("Answer the question.");
+				try {
+					await withTimeout(entered.promise, 5_000, `The empty stop's ${hold} did not run`);
+					if (newerInput) {
+						session.sessionManager.appendMessage({ role: "user", content: NEWER_INPUT, timestamp: Date.now() });
+					}
+				} finally {
+					release.resolve();
+					await prompt.catch(() => undefined);
+					await session.waitForIdle();
+				}
+				const stored: string[] = [];
+				for (const entry of session.sessionManager.getBranch()) {
+					if (entry.type !== "message") continue;
+					const { message } = entry;
+					if (message.role === "user" && message.content === NEWER_INPUT) stored.push(NEWER_INPUT);
+					else if (message.role === "user") stored.push("user");
+					else if (message.role === "developer") stored.push("reminder");
+					else if (message.role === "assistant") stored.push(`reply: ${message.stopReason}`);
+				}
+				const newerAt = stored.indexOf(NEWER_INPUT);
+				const reminders = stored.filter(row => row === "reminder").length;
+				const afterNewer = newerAt < 0 ? [] : stored.slice(newerAt + 1);
+				const remindersAfterNewer = afterNewer.filter(row => row === "reminder").length;
+				expect({ reminders, remindersAfterNewer, newerStored: newerAt >= 0 }).toEqual({
+					reminders: newerInput ? 0 : 1,
+					remindersAfterNewer: 0,
+					newerStored: newerInput,
+				});
+			});
+		}
+	}
+});
