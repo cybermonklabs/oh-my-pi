@@ -535,7 +535,6 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 				const result = buildJobResult(this.session, manager, "wait", jobs, [], [], {
 					startedAtMs,
 					settledAtEntry,
-					instanceId: waitInstance,
 				});
 				if (wake === "timeout") {
 					// The report is one text block (`buildJobResult`); the timeout line joins it.
