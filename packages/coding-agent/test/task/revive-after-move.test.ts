@@ -24,6 +24,7 @@ import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import * as artifactsModule from "@oh-my-pi/pi-coding-agent/session/artifacts";
+import { recordSessionActivation } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { SessionManager, SessionMoveRefusedError } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as transcriptTree from "@oh-my-pi/pi-coding-agent/session/session-transcript-tree";
 import * as startGate from "@oh-my-pi/pi-coding-agent/session/subagent-start-gate";
@@ -174,6 +175,7 @@ async function sessionWithParkedChildren(cutContract?: ChildContract) {
 		modelRoles: { default: "mock/mock-model" },
 	});
 	const manager = SessionManager.create(cwd, path.join(root, "sessions"));
+	recordSessionActivation(manager); // the run the children were cut off in starts
 	manager.appendMessage({ role: "user", content: "fan out", timestamp: Date.now() });
 	await manager.ensureOnDisk();
 	const mainFile = manager.getSessionFile();
@@ -336,8 +338,11 @@ it("revives a parked agent a message reaches while /move holds the session once 
 
 it("revives a subagent --restore relaunched, whose start waited out a /move, from its moved transcript", async () => {
 	const { session, manager, settings, movedCwd } = await sessionWithParkedChildren();
+	recordSessionActivation(manager); // the restoring process starts, as `main.ts` records it
 	const revived = Promise.withResolvers<string | undefined | Error>();
+	const expected: (string | undefined)[] = [];
 	vi.spyOn(executorModule, "runSubagentFollowUpTurn").mockImplementation(async options => {
+		expected.push(options.expectedSessionFile);
 		revived.resolve(await revivedFile(options.id));
 		return { index: 0, id: options.id, exitCode: 0, output: "the notes" } as SingleResult;
 	});
@@ -355,10 +360,12 @@ it("revives a subagent --restore relaunched, whose start waited out a /move, fro
 	});
 	const moved = manager.getSessionFile()?.slice(0, -".jsonl".length);
 	if (!moved) throw new Error("Expected the session to move");
+	const movedChild = path.join(moved, "Cut.jsonl");
 
-	expect({ relaunched, revived: await revived.promise }).toEqual({
+	expect({ relaunched, expected, revived: await revived.promise }).toEqual({
 		relaunched: ["Cut"],
-		revived: path.join(moved, "Cut.jsonl"),
+		expected: [movedChild],
+		revived: movedChild,
 	});
 }, 30_000);
 
@@ -382,6 +389,7 @@ it("publishes the result of a subagent --restore relaunched, whose start waited 
 	// subagents' results: every root session owns one.
 	const parentJobs = session.asyncJobManager;
 	if (!parentJobs) throw new Error("expected the parent session's job manager");
+	recordSessionActivation(manager); // the restoring process starts, as `main.ts` records it
 	const restoring = {
 		sessionManager: manager,
 		asyncJobManager: parentJobs,

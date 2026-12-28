@@ -41,11 +41,11 @@ import type {
 	RegistryListener,
 } from "../../registry/agent-registry";
 import { kPersistedRosterOwner, type PersistedRosterOwner } from "../../registry/persisted-agents";
-import type { IrcBusApi, IrcWaitFilter } from "../../irc/bus";
+import type { IrcBusApi, IrcSend, IrcWaitFilter, QueuedSendOptions, UnansweredSend } from "../../irc/bus";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import { onSessionWriterRelease } from "../../session/session-storage";
 import type { RemoteObject } from "../rpc";
-import type { AgentLifecycleProtocol, AgentRegistryProtocol, IrcBusProtocol, UnansweredSend } from "./agents-protocol";
+import type { AgentLifecycleProtocol, AgentRegistryProtocol, IrcBusProtocol } from "./agents-protocol";
 
 /**
  * No storage instance crosses the RPC: none encodes (RpcEncodeError, file
@@ -134,14 +134,19 @@ export class RemoteAgentRegistry implements AgentRegistryApi {
 		this.awaits = new RemoteAgentAwaits(remote);
 		this.#listeners = new ForwardedListeners("agent-registry", forward => remote.callSync("subscribe", forward));
 		this[kPersistedRosterOwner] = {
-			ensure: sessionFileHint => remote.call("rosterEnsure", sessionFileHint),
+			ensure: (sessionFileHint, verifyDirectories) =>
+				remote.call("rosterEnsure", sessionFileHint, verifyDirectories),
 			lookupMark: () => remote.callSync("rosterLookupMark"),
 			lookupWait: (scope, mark, waitMs) => remote.call("rosterLookupWait", scope, mark, waitMs),
+			settledRevision: (rootSessionFile, verifyDirectories) =>
+				remote.callSync("rosterSettledRevision", rootSessionFile, verifyDirectories),
 			restorePending: (rootSessionFile, id) => remote.callSync("rosterRestorePending", rootSessionFile, id),
 		};
 		// Main's roster cannot see this thread's journal leases: report each
 		// writer that stops or moves, once the lease is settled.
-		this.#stopWriterReports = onSessionWriterRelease(() => remote.callSync("rosterWriterChanged"));
+		this.#stopWriterReports = onSessionWriterRelease((before, after) =>
+			remote.callSync("rosterWriterChanged", before, after),
+		);
 	}
 
 	/** Stops reporting this thread's journal writer changes to main. */
@@ -285,12 +290,16 @@ export function reviveTableEntriesForTests(id: string): number {
  * Revive `expected` from the table entry `entry` names. Main calls it for every adoption of this thread's agents.
  * An entry that is gone leaves nothing to revive warm: main's lifecycle then revives cold.
  */
-async function reviveParked(expected: AgentRef, entry: ParkedReviveEntry): Promise<AgentSessionHandle> {
+async function reviveParked(
+	expected: AgentRef,
+	entry: ParkedReviveEntry,
+	wait?: AbortSignal,
+): Promise<AgentSessionHandle> {
 	const parked = parkedRevives.get(entry.token);
 	if (parked?.agentId !== entry.agentId) {
 		throw new WarmReviveInputsMissingError(`This worker keeps no revive state of ${entry.agentId}'s adoption`);
 	}
-	return runReviver(parked.revive, expected);
+	return runReviver(parked.revive, expected, wait);
 }
 
 /** Drop the table entry `entry` names, once main's adoption let go of it; every other adoption's entry stays. */
@@ -388,8 +397,8 @@ export class RemoteIrcBus implements IrcBusApi {
 		this.#remote = remote;
 	}
 
-	send(msg: Omit<IrcMessage, "id" | "ts">): Promise<IrcDeliveryReceipt> {
-		return this.#remote.call("send", msg);
+	send(msg: IrcSend, signal?: AbortSignal): Promise<IrcDeliveryReceipt> {
+		return this.#remote.call("send", msg, signal);
 	}
 
 	sentSince(from: string, to: string, sinceTs: number): boolean {
@@ -398,6 +407,18 @@ export class RemoteIrcBus implements IrcBusApi {
 
 	unansweredSends(from: string, sinceTs: number): UnansweredSend[] {
 		return this.#remote.callSync("unansweredSends", from, sinceTs);
+	}
+
+	pendingReplyDeliveries(from: string, to: string, sinceTs: number): Promise<void>[] {
+		return this.#remote.callSync("pendingReplyDeliveries", from, to, sinceTs);
+	}
+
+	trackQueuedSend(from: string, targets: string[], settled: Promise<void>, options?: QueuedSendOptions): number {
+		return this.#remote.callSync("trackQueuedSend", from, targets, settled, options);
+	}
+
+	onQueuedSendSettled(to: string, listener: () => void): () => void {
+		return this.#remote.callSync("onQueuedSendSettled", to, listener);
 	}
 
 	wait(

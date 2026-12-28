@@ -48,6 +48,7 @@ import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { __resetDirsFromEnvForTests, isRecord, logger, removeWithRetries } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { localSession } from "../helpers/local-session";
+import { restoringSessionManager } from "../helpers/restoring-session-manager";
 import { restoreEnvValue } from "../helpers/settings-test-state";
 import {
 	editStoredSpawnSpecs,
@@ -1076,9 +1077,7 @@ describe("omp --restore of a subagent its process left mid-turn", () => {
 		const cwd = env.cwd;
 		root = {
 			sessionManager: {
-				getSessionFile: () => mainFile,
-				getEntries: () => [],
-				getLeafId: () => null,
+				...restoringSessionManager(mainFile, [], null),
 				getCwd: () => cwd,
 				getArtifactManager: () => undefined,
 			},

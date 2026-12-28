@@ -332,7 +332,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS.filter(backend => backend.adap
 			release?.();
 		}, 60_000);
 
-		it("keeps a live holder's lease when the server ends its stalled append", async () => {
+		it("keeps a live holder's lease when the server ends its stalled append, which runs again and is stored once", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const lease = STALL_LEASE;
 			const fence = appendFence(db);
@@ -367,13 +367,13 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS.filter(backend => backend.adap
 				const [after] = await db.leases(ID);
 				expect({
 					claim,
-					writeFailed: outcome instanceof Error,
+					writeError: outcome,
 					holderKept: after?.holder === before?.holder && (after?.ageMs ?? Infinity) < lease.expiryMs,
-				}).toEqual({ claim: null, writeFailed: true, holderKept: true });
+				}).toEqual({ claim: null, writeError: null, holderKept: true });
 				await append(holder, file, "later append");
 				const row = await db.row(file);
 				expect(row?.content).toContain('"id":"later append"');
-				expect(row?.content).not.toContain('"id":"stalled append"');
+				expect((row?.content ?? "").split('"id":"stalled append"').length - 1).toBe(1);
 			} finally {
 				gate.open();
 				await written;

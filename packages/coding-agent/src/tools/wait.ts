@@ -97,9 +97,10 @@ function pendingReplies(messaging: WaitMessaging): PendingReplies {
 	const { registry, senderId } = messaging;
 	const replies: PendingReplies = { from: [], blocked: [], onUser: [], stopped: [] };
 	const since = registry.get(senderId)?.session?.runStartedAt ?? 0;
-	for (const { to, sentAt, promised } of IrcBus.global().unansweredSends(senderId, since)) {
+	for (const { to, sentAt, promised, pendingReply } of IrcBus.global().unansweredSends(senderId, since)) {
 		const session = registry.get(to)?.session;
-		if (session && registry.awaits.blocksOn(to, senderId, sentAt)) replies.blocked.push(to);
+		if (pendingReply) replies.from.push(to);
+		else if (session && registry.awaits.blocksOn(to, senderId, sentAt)) replies.blocked.push(to);
 		else if (session && registry.awaits.blocksOn(to, USER_AWAIT_ID, sentAt)) replies.onUser.push(to);
 		else if (session && (promised || session.isStreaming || session.hasQueuedIrcFrom(senderId)))
 			replies.from.push(to);
@@ -295,6 +296,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			};
 			unsubscribers.push(messaging.registry.awaits.onChange(checkReplies));
 			unsubscribers.push(messaging.registry.onChange(checkReplies));
+			unsubscribers.push(IrcBus.global().onQueuedSendSettled(messaging.senderId, checkReplies));
 			for (const id of asked) {
 				const session = messaging.registry.get(id)?.session;
 				if (!session) continue;
@@ -306,6 +308,8 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 					}),
 				);
 			}
+			// A remote receipt or alias check can settle between the snapshot and subscription.
+			checkReplies();
 		}
 		// A wait that only these subagents' results can end blocks the caller on
 		// them, which their own reply waits read. A bash job or service is

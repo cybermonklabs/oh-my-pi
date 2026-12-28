@@ -195,7 +195,7 @@ export class SubagentWorker implements WorkerPeer {
 		return this.#runs;
 	}
 
-	/** Runs plus resident holds ({@link retain}); a worker at 0 is idle. */
+	/** Runs plus holds for open or closing sessions and awaited calls ({@link retain}). A worker at 0 is idle. */
 	get load(): number {
 		return this.#runs + this.#holds;
 	}
@@ -225,8 +225,9 @@ export class SubagentWorker implements WorkerPeer {
 	}
 
 	/**
-	 * Hold the worker for a resident (an open session, a revive): keeps it and the process
-	 * alive and its idle shutdown off, without counting for placement. The release fn is idempotent.
+	 * Keep the worker and process alive and defer idle shutdown for an open or closing session, or for an
+	 * awaited call such as a release hook or a revive. The hold does not count toward placement.
+	 * The returned release is idempotent.
 	 */
 	retain(): () => void {
 		this.#holds++;

@@ -298,6 +298,8 @@ export interface RemoteAgentSessionInit {
 	readonly homeEnded?: () => Promise<void> | undefined;
 	/** The worker's word for the session ({@link SessionOpened.unsavedChange}); absent for a mirror never opened. */
 	readonly unsavedChange?: SharedArrayBuffer;
+	/** End main's hold of the home worker for this session, which else lasts until its close settled there. Idempotent. */
+	readonly releaseHome?: () => void;
 }
 
 /** Content-addressed blob store shared by every session of this process (the worker writes to the same directory). */
@@ -442,6 +444,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	readonly sessionManager: AgentViewSessionManager;
 	readonly tokenRate: TokenRateMeter;
 	readonly #host: SessionHostClient | undefined;
+	readonly #releaseHome: (() => void) | undefined;
 	readonly #modelRegistry: ModelRegistry | undefined;
 	readonly #asyncJobs: AsyncJobManagerApi | undefined;
 	#state: SessionMirrorState;
@@ -497,6 +500,7 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.home = init.home;
 		this.agentId = init.agentId;
 		this.#host = init.host;
+		this.#releaseHome = init.releaseHome;
 		this.#modelRegistry = init.modelRegistry ?? undefined;
 		this.#asyncJobs = init.asyncJobManager ?? undefined;
 		this.#abandon = init.abandon;
@@ -1155,11 +1159,25 @@ export class RemoteAgentSession implements AgentViewSession {
 	 * fails, unless its thread did not end within {@link threadEndTimeout}: then this fails with the
 	 * {@link ThreadNotEndedError} that names that thread, which still holds the session's transcript. One whose worker
 	 * ended holding a change of the session its storage had not durably taken ({@link holdsUnsavedChange}) says the
-	 * change is not confirmed written.
+	 * change is not confirmed written. `wait` aborts when the caller stops waiting: main's hold of the home worker then
+	 * ends before the close has settled ({@link RemoteAgentSessionInit.releaseHome}).
 	 */
-	dispose(options?: AgentSessionDisposeOptions): Promise<void> {
-		this.#disposeCall ??= this.#disposeOnHome(options);
-		return this.#disposeCall;
+	dispose(options?: AgentSessionDisposeOptions, wait?: AbortSignal): Promise<void> {
+		const disposing = (this.#disposeCall ??= this.#disposeOnHome(options).finally(() => this.#releaseHome?.()));
+		if (wait) this.#releaseHomeOn(wait, disposing);
+		return disposing;
+	}
+
+	/** End main's hold of the home worker once `wait` aborts, unless `disposing` settled first. */
+	#releaseHomeOn(wait: AbortSignal, disposing: Promise<void>): void {
+		const release = this.#releaseHome;
+		if (!release) return;
+		if (wait.aborted) {
+			release();
+			return;
+		}
+		wait.addEventListener("abort", release, { once: true });
+		void disposing.catch(() => {}).then(() => wait.removeEventListener("abort", release));
 	}
 
 	async #disposeOnHome(options?: AgentSessionDisposeOptions): Promise<void> {

@@ -473,6 +473,9 @@ describe("overlapping session switches", () => {
 		// observe the rejection now, so the event loop does not report it as unhandled before the assertion below.
 		void starting.catch(() => {});
 		const disposing = target.dispose();
+		// The new session is refused once the held switch settles, while the dispose still runs: observe the refusal
+		// now, or bun fails the test with it as an unhandled rejection before the test reads it below.
+		void starting.catch(() => {});
 		pending.refuse();
 		await Promise.allSettled([pending.done, disposing]);
 		await expect(starting).rejects.toThrow("disposed before this session transition could run");

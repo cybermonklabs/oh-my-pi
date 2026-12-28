@@ -1741,13 +1741,16 @@ describe("SessionManager lock-wait window interleavings", () => {
 								(backend.files.get(originalFile) ?? "").split("atomic batch concurrent retained tail").length -
 								1,
 						}).toEqual({
-							notices: ["committed-batch-marker"],
+							// The copy's write lands on the store that refused the original, which then sends its own tail.
+							notices: persist
+								? ["committed-batch-marker"]
+								: ["committed-batch-marker", "concurrent-tail-marker"],
 							cloneNotices: [],
 							copyNotices: [],
 							separateCopy: true,
 							batch: 1,
 							tail: 1,
-							originalTail: persist ? 1 : 0,
+							originalTail: 1,
 						});
 						await manager.ensureOnDisk();
 						await manager.flush();

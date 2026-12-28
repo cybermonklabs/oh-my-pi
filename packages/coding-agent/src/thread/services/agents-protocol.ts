@@ -3,7 +3,7 @@
  * worker's proxies to the main thread's instances (see `./agents`).
  */
 import type { IrcDeliveryReceipt, IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
-import type { IrcWaitFilter } from "../../irc/bus";
+import type { IrcSend, IrcWaitFilter, QueuedSendOptions, UnansweredSend } from "../../irc/bus";
 import type {
 	AdoptOptions,
 	AgentLifecycleDisposeOptions,
@@ -20,7 +20,7 @@ import type {
 	RegisterInput,
 	RegistryListener,
 } from "../../registry/agent-registry";
-import type { RosterLookupMark } from "../../registry/persisted-agents";
+import type { RosterLookupMark, RosterWaitScope } from "../../registry/persisted-agents";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import type { RpcMethod } from "../rpc";
 
@@ -69,12 +69,13 @@ export type AgentRegistryProtocol = {
 	/** One forwarding subscription per worker; returns a sync unsubscribe. */
 	awaitsSubscribe: RpcMethod<[listener: () => void], () => void>;
 	/** The persisted roster main keeps for every thread (`PersistedRosterOwner`). */
-	rosterEnsure: RpcMethod<[sessionFileHint: string | null], string | undefined>;
+	rosterEnsure: RpcMethod<[sessionFileHint: string | null, verifyDirectories?: boolean], string | undefined>;
 	rosterLookupMark: RpcMethod<[], RosterLookupMark>;
-	rosterLookupWait: RpcMethod<[scope: { sessionFile: string }, mark: RosterLookupMark, waitMs: number], boolean>;
+	rosterLookupWait: RpcMethod<[scope: RosterWaitScope, mark: RosterLookupMark, waitMs: number], boolean>;
+	rosterSettledRevision: RpcMethod<[rootSessionFile: string, verifyDirectories?: boolean], number | undefined>;
 	rosterRestorePending: RpcMethod<[rootSessionFile: string, id: string], boolean>;
 	/** A journal writer on the worker stopped or moved: main's roster is old. */
-	rosterWriterChanged: RpcMethod<[], void>;
+	rosterWriterChanged: RpcMethod<[before?: string, after?: string], void>;
 };
 
 /** `AgentLifecycleApi` over the link (the persisted reviver factory and the process exit's teardown stay main-only). */
@@ -94,18 +95,17 @@ export type AgentLifecycleProtocol = {
 	releaseUnder: RpcMethod<[ancestorId: string, options?: AgentLifecycleDisposeOptions], void>;
 };
 
-/** Result row of `IrcBusApi.unansweredSends`. */
-export interface UnansweredSend {
-	to: string;
-	sentAt: number;
-	promised: boolean;
-}
-
 /** `IrcBusApi` over the link. */
 export type IrcBusProtocol = {
-	send: RpcMethod<[msg: Omit<IrcMessage, "id" | "ts">], IrcDeliveryReceipt>;
+	send: RpcMethod<[msg: IrcSend, signal?: AbortSignal], IrcDeliveryReceipt>;
 	sentSince: RpcMethod<[from: string, to: string, sinceTs: number], boolean>;
 	unansweredSends: RpcMethod<[from: string, sinceTs: number], UnansweredSend[]>;
+	trackQueuedSend: RpcMethod<
+		[from: string, targets: string[], settled: Promise<void>, options?: QueuedSendOptions],
+		number
+	>;
+	pendingReplyDeliveries: RpcMethod<[from: string, to: string, sinceTs: number], Promise<void>[]>;
+	onQueuedSendSettled: RpcMethod<[to: string, listener: () => void], () => void>;
 	wait: RpcMethod<
 		[
 			agentId: string,

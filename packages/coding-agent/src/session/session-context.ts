@@ -43,6 +43,7 @@ import {
 	withoutLeftOutTurns,
 } from "./messages";
 import { coldRolloverRequestMark } from "./cold-message";
+import { copyCompactionSummaryEntry, type Journal, setCompactionSummaryEntry } from "./compaction-summary-entry";
 import {
 	CONTEXT_NOTES_ENTRY_TYPE,
 	contextNotesEntriesRead,
@@ -381,6 +382,12 @@ export interface BuildSessionContextOptions {
 	 * a compaction's cut on passes one that throws there ({@link PathFence}).
 	 */
 	fence?: PathFence;
+	/**
+	 * The journal the entries belong to (`SessionManager.getJournal`). Each compaction summary the build makes is linked
+	 * to its compaction in that journal, for the reader of the compaction's snapcompact archive; unset, a summary is
+	 * linked to none.
+	 */
+	journal?: Journal;
 }
 
 /** Options for `AgentSession.buildTranscriptSessionContext` (via `SessionProviderBoundary`). */
@@ -521,7 +528,7 @@ export function compactionContextStart(
 }
 
 export function buildSessionContext(
-	entries: SessionEntry[],
+	entries: readonly SessionEntry[],
 	leafId?: string | null,
 	byId?: Map<string, SessionEntry>,
 	options?: BuildSessionContextOptions,
@@ -731,6 +738,7 @@ export function buildSessionContext(
 		const previous = messages.at(-1);
 		if (previous && (leftOutTurns.length > 0 || replyLeftOut)) {
 			const carrier: AgentMessage & LeftOutTurnsCarrier & ReplyLeftOutCarrier = { ...previous };
+			copyCompactionSummaryEntry(carrier, previous);
 			if (leftOutTurns.length > 0) {
 				setLeftOutTurns(carrier, [...(getLeftOutTurns(previous) ?? []), ...leftOutTurns]);
 			}
@@ -921,6 +929,10 @@ export function buildSessionContext(
 				historyRewriteAt,
 			},
 		);
+		// The archive's reader finds this compaction, in this journal, through the message or a copy that keeps its blocks.
+		if (options?.journal !== undefined) {
+			setCompactionSummaryEntry(compactionSummaryMsg, { journal: options.journal, entryId: compaction.id });
+		}
 		// Agent context (non-transcript): summary first so the LLM sees the
 		// compacted context before recent messages.
 		if (!options?.transcript) {
@@ -1157,6 +1169,7 @@ export function buildSessionContext(
 			const previous = messages[i - 1];
 			if (previous) {
 				const carrier: AgentMessage & LeftOutTurnsCarrier & ReplyLeftOutCarrier = { ...previous };
+				copyCompactionSummaryEntry(carrier, previous);
 				// Only a reply that wrote no text and no tool call, as the provider drops it from a live request: a
 				// stand-in in a written reply's place would tell the model that the turn wrote nothing.
 				if (shouldDropTruncatedThinkingOnlyAssistant(message)) markReplyLeftOut(carrier);

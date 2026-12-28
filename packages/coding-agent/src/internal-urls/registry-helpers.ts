@@ -5,11 +5,21 @@
 
 import * as path from "node:path";
 import { AgentRegistry } from "../registry/agent-registry";
-import { defaultSessionStorage, type SessionStorage } from "../session/session-storage";
+import {
+	defaultSessionStorage,
+	type SessionStorage,
+	type TranscriptDirectorySnapshot,
+} from "../session/session-storage";
 
 const extraArtifactsDirs = new Set<string>();
 /** Deepest nesting `sessionFilesFromDisk` descends below an artifacts dir. */
 const MAX_SCAN_DEPTH = 8;
+
+interface SessionFilesScanOptions {
+	onlyPreferred?: boolean;
+	storage?: SessionStorage;
+	directorySnapshot?: TranscriptDirectorySnapshot;
+}
 
 export function registerArtifactsDir(dir: string): () => void {
 	extraArtifactsDirs.add(dir);
@@ -42,10 +52,10 @@ export function resetRegisteredArtifactDirsForTests(): void {
  * ordering is preserved unchanged.
  */
 export function artifactsDirsFromRegistry(options?: { preferredDir?: string }): string[] {
-	const dirs: string[] = [];
+	// A set keeps first-insertion order and dedupes each dir in constant time.
+	const dirs = new Set<string>();
 	const addDir = (dir: string | null | undefined) => {
-		if (!dir) return;
-		if (!dirs.includes(dir)) dirs.push(dir);
+		if (dir) dirs.add(dir);
 	};
 	if (options?.preferredDir) addDir(options.preferredDir);
 	for (const ref of AgentRegistry.global().list()) {
@@ -53,7 +63,7 @@ export function artifactsDirsFromRegistry(options?: { preferredDir?: string }): 
 		if (ref.sessionFile) addDir(ref.sessionFile.slice(0, -6));
 	}
 	for (const dir of extraArtifactsDirs) addDir(dir);
-	return dirs;
+	return [...dirs];
 }
 
 /**
@@ -79,19 +89,20 @@ export function artifactsDirsFromRegistry(options?: { preferredDir?: string }): 
  */
 export function sessionFilesFromDisk(
 	preferredDir: string | undefined,
-	options: { onlyPreferred?: boolean; preserveDuplicates: true; storage?: SessionStorage },
+	options: SessionFilesScanOptions & { preserveDuplicates: true },
 ): Promise<Map<string, string[]>>;
 export function sessionFilesFromDisk(
 	preferredDir?: string,
-	options?: { onlyPreferred?: boolean; preserveDuplicates?: false; storage?: SessionStorage },
+	options?: SessionFilesScanOptions & { preserveDuplicates?: false },
 ): Promise<Map<string, string>>;
 export async function sessionFilesFromDisk(
 	preferredDir?: string,
-	options?: { onlyPreferred?: boolean; preserveDuplicates?: boolean; storage?: SessionStorage },
+	options?: SessionFilesScanOptions & { preserveDuplicates?: boolean },
 ): Promise<Map<string, string> | Map<string, string[]>> {
 	const storage = options?.storage ?? defaultSessionStorage();
 	const dirs = options?.onlyPreferred ? [] : artifactsDirsFromRegistry();
 	if (preferredDir) dirs.unshift(preferredDir);
+	const snapshot = options?.directorySnapshot;
 
 	const found = options?.preserveDuplicates ? new Map<string, string[]>() : new Map<string, string>();
 	const seenDirs = new Set<string>();
@@ -112,12 +123,24 @@ export async function sessionFilesFromDisk(
 	const scan = (dir: string, depth: number): void => {
 		if (depth > MAX_SCAN_DEPTH || seenDirs.has(dir)) return;
 		seenDirs.add(dir);
+		snapshot?.observe(dir);
 		for (const file of storage.listFilesSync(dir, "*.jsonl")) recordFile(file);
-		for (const name of storage.listDirsSync(dir)) scan(path.join(dir, name), depth + 1);
+		const children = storage.listDirsSync(dir, snapshot);
+		for (const name of children) scan(path.join(dir, name), depth + 1);
 	};
 	// A key-indexed store lists only directories it loaded; each artifacts dir is loaded once, with its subtree.
 	await storage.load?.({ dirs });
-	for (const dir of dirs) scan(dir, 0);
+	for (const dir of dirs) {
+		// Most registered agents are leaves whose artifacts dir never got a
+		// child: a store that knows a listing of one names nothing is spared
+		// listing it, and the dir counts as walked, as a listing would leave it.
+		// A snapshot walk observes every dir it is given.
+		if (!snapshot && !seenDirs.has(dir) && storage.listsNothingSync?.(dir)) {
+			seenDirs.add(dir);
+			continue;
+		}
+		scan(dir, 0);
+	}
 	return found;
 }
 

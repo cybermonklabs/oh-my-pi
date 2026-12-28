@@ -62,6 +62,7 @@ import { AUTO_THINKING, type ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/th
 import type { EditModeSetting } from "../edit/settings";
 import type { AgentSessionEvent } from "./agent-session-events";
 import type { ResetRecoveryResult } from "./codex-auto-reset";
+import { copyCompactionSummaryEntry } from "./compaction-summary-entry";
 import { createTurnAbortRecord } from "./exit-diagnostics";
 import type { UsageFallbackConfirmation, UsageFallbackConfirmer } from "./agent-session-types";
 import { isModelCooldownHold } from "./model-cooldown-guard";
@@ -1561,19 +1562,24 @@ export class TurnRecovery {
 	 * ({@link heldBranch}) where `unanswered` finds they give it, else, after the history is read under the reason
 	 * `unanswered` returns, the whole branch. Each caller awaits this before the turn goes on. Undefined, for the caller
 	 * to write nothing, where the session changed during that read.
+	 *
+	 * It is a copy of the branch as it stood at the call, to the leaf of that moment. The manager's views grow when an
+	 * entry is appended, and the caller searches only after its await, so an entry appended meanwhile (a later reply
+	 * equal to the one the recovery looks for) must not be in what it searches.
 	 */
 	async #storedBranchFor(
 		unanswered: (held: readonly SessionEntry[]) => string | undefined,
 	): Promise<readonly SessionEntry[] | undefined> {
 		const manager = this.#host.sessionManager;
 		const held = heldBranch(manager);
-		if (manager.isHistoryLoaded?.() !== false) return held;
+		if (manager.isHistoryLoaded?.() !== false) return held.slice();
 		const reason = unanswered(held);
-		if (reason === undefined) return held;
+		if (reason === undefined) return held.slice();
 		const sessionId = manager.getSessionId();
+		const leafId = manager.getLeafId();
 		await manager.loadHistory(reason);
 		if (this.#host.sessionManager !== manager || manager.getSessionId() !== sessionId) return undefined;
-		return manager.getBranchView();
+		return leafId === null ? [] : manager.getBranch(leafId);
 	}
 
 	/**
@@ -5511,10 +5517,12 @@ export class TurnRecovery {
 			if (remaining.length === 0) {
 				const bare: AgentMessage & ReplyLeftOutCarrier = { ...withoutLeftOutTurns(message) };
 				delete bare[kReplyLeftOut];
+				copyCompactionSummaryEntry(bare, message);
 				return bare;
 			}
 			const updated: AgentMessage & LeftOutTurnsCarrier = { ...withoutLeftOutTurns(message) };
 			setLeftOutTurns(updated, remaining);
+			copyCompactionSummaryEntry(updated, message);
 			return updated;
 		});
 		return changed ? next : undefined;

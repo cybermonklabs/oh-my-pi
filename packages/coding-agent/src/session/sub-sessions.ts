@@ -66,7 +66,11 @@ export async function collectSubSessions(
 	const subdirectory = transcriptName.slice(0, -6);
 	// A key-indexed store lists only directories it loaded: the session's own subdirectory, with every level under it.
 	await storage.load?.({ dirs: [subdirectory] });
-	await collectSubSessionsFromDir(subdirectory, null, result, options, storage);
+	await visitSubSessionFiles(subdirectory, null, options, storage, async file => {
+		const sub = await loadSubSession(file, storage, options.onUnreadable);
+		if (sub) result[file.key] = sub;
+		return sub !== null;
+	});
 	return result;
 }
 
@@ -151,41 +155,69 @@ async function subSessionFiles(listed: ListedDirectory): Promise<StoredSubSessio
 	);
 }
 
-async function collectSubSessionsFromDir(
+/** A discovered transcript and its position in the subagent tree, before reading its contents. */
+export interface SubSessionFile {
+	key: string;
+	parent: string | null;
+	agentId: string;
+	file: string;
+	compressed: boolean;
+	aborted: boolean;
+}
+
+/** Discover live subagent paths without opening their transcripts. */
+export async function listSubSessionFiles(sessionFile: string, storage: SessionStorage): Promise<SubSessionFile[]> {
+	if (!sessionFile.endsWith(".jsonl")) return [];
+	const dir = sessionFile.slice(0, -6);
+	await storage.load?.({ dirs: [dir] });
+	const files: SubSessionFile[] = [];
+	await visitSubSessionFiles(dir, null, {}, storage, file => {
+		files.push(file);
+		return true;
+	});
+	return files;
+}
+
+/** Load one discovered transcript. `null` means a compressed file vanished; `undefined` means no usable entries. */
+export async function loadSubSession(
+	file: SubSessionFile,
+	storage: SessionStorage,
+	onUnreadable?: UnreadableSubSessionHandler,
+): Promise<SubSession | null | undefined> {
+	const loaded = await loadCollectedSession(file.file, file.compressed, storage);
+	if (!loaded) return null;
+	const { entries: fileEntries, malformedRecords, invalidHeader } = loaded;
+	if (invalidHeader) onUnreadable?.(file.key);
+	if (invalidHeader || fileEntries.length === 0) return undefined;
+	applyToolResultPrunes(fileEntries);
+	applyEntryPatches(fileEntries);
+	const header = (fileEntries.find(e => e.type === "session") as SessionHeader | undefined) ?? null;
+	const entries = fileEntries.filter((e): e is SessionEntry => e.type !== "session");
+	return {
+		agentId: file.agentId,
+		parent: file.parent,
+		header,
+		entries,
+		leafId: resolveSessionLeafId(entries),
+		aborted: file.aborted,
+		malformedRecords,
+	};
+}
+
+async function visitSubSessionFiles(
 	dir: string,
 	parentKey: string | null,
-	out: Record<string, SubSession>,
 	options: CollectSubSessionsOptions,
 	storage: SessionStorage,
+	visit: (file: SubSessionFile) => boolean | Promise<boolean>,
 ): Promise<void> {
 	const files =
 		storage instanceof FileSessionStorage ? await listDirectoryFiles(dir) : await listStoredFiles(dir, storage);
 	for (const { agentId, file, compressed, advisor, aborted, descend } of files) {
 		if ((compressed && !options.includeCompressed) || (advisor && !options.includeAdvisors)) continue;
 		const key = parentKey ? `${parentKey}/${agentId}` : agentId;
-		const loaded = await loadCollectedSession(file, compressed, storage);
-		if (!loaded) continue;
-		const { entries: fileEntries, malformedRecords, invalidHeader } = loaded;
-		// Empty files load as [] and are skipped; a corrupt or missing header is reported so exports do
-		// not look complete while omitting the transcript.
-		if (!invalidHeader && fileEntries.length > 0) {
-			applyToolResultPrunes(fileEntries);
-			applyEntryPatches(fileEntries);
-			const header = (fileEntries.find(e => e.type === "session") as SessionHeader | undefined) ?? null;
-			const entries = fileEntries.filter((e): e is SessionEntry => e.type !== "session");
-			out[key] = {
-				agentId,
-				parent: parentKey,
-				header,
-				entries,
-				leafId: resolveSessionLeafId(entries),
-				aborted,
-				malformedRecords,
-			};
-		} else if (invalidHeader) {
-			options.onUnreadable?.(key);
-		}
-		if (descend) await collectSubSessionsFromDir(path.join(dir, agentId), key, out, options, storage);
+		const present = await visit({ key, parent: parentKey, agentId, file, compressed, aborted });
+		if (present && descend) await visitSubSessionFiles(path.join(dir, agentId), key, options, storage, visit);
 	}
 }
 

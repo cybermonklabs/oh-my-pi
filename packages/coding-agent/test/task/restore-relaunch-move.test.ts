@@ -17,6 +17,7 @@ import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
+import { recordSessionActivation } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { SessionManager, SessionMoveRefusedError } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { holdSubagentStarts } from "@oh-my-pi/pi-coding-agent/session/subagent-start-gate";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
@@ -97,6 +98,7 @@ async function sessionWithCutOffChild() {
 	const cwd = path.join(root, "home", "work");
 	await fs.mkdir(cwd, { recursive: true });
 	const main = SessionManager.create(cwd, path.join(root, "sessions"));
+	recordSessionActivation(main); // the run the child was cut off in starts
 	main.appendMessage({ role: "user", content: "fan out", timestamp: Date.now() });
 	const mainFile = main.getSessionFile();
 	if (!mainFile) throw new Error("Expected a persisted session file");
@@ -143,6 +145,7 @@ async function sessionWithCutOffChild() {
 		suppressBreadcrumb: true,
 		throwIfMissing: true,
 	});
+	recordSessionActivation(manager); // the restoring process starts, as `main.ts` records it
 	opened.push(manager);
 	const settings = Settings.isolated({ "advisor.enabled": false });
 	const restoring = {
@@ -210,4 +213,30 @@ it("starts a subagent --restore relaunches while a move holds the session only o
 		startedDuringHold: 0,
 		started: 1,
 	});
+});
+
+it("holds a relaunch that waited out a move to the journal --restore read when another session took its id meanwhile", async () => {
+	// If this regresses, the relaunched turn runs in the other session's subagent, or publishes its result there.
+	const { manager, mainFile, restoring } = await sessionWithCutOffChild();
+	const started = Promise.withResolvers<{ expected?: string; artifacts?: string }>();
+	vi.spyOn(executorModule, "runSubagentFollowUpTurn").mockImplementation(async options => {
+		started.resolve({ expected: options.expectedSessionFile, artifacts: options.artifactsDir });
+		return relaunchResult(options.id);
+	});
+	const release = holdSubagentStarts(manager);
+	await restoreSession(restoring);
+	const registry = AgentRegistry.global();
+	registry.unregister(AGENT_ID);
+	registry.register({
+		id: AGENT_ID,
+		displayName: AGENT_ID,
+		kind: "sub",
+		status: "parked",
+		session: null,
+		sessionFile: path.join(root, "other", `${AGENT_ID}.jsonl`),
+	});
+	release();
+
+	const artifacts = mainFile.slice(0, -".jsonl".length);
+	expect(await started.promise).toEqual({ expected: path.join(artifacts, `${AGENT_ID}.jsonl`), artifacts });
 });

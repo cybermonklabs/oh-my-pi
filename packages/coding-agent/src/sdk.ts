@@ -52,7 +52,7 @@ import {
 	formatAdvisorContextPrompt,
 	formatAdvisorMemoryPrompt,
 } from "./advisor";
-import { AsyncJobManager, type AsyncJobManagerApi } from "./async";
+import { AsyncJobManager, type AsyncJobManagerApi, ToolCallBackgrounder } from "./async";
 import { AutoLearnController, buildAutoLearnInstructions } from "./autolearn/controller";
 import { createAutoresearchExtension } from "./autoresearch";
 import { autoresearchControlReducer } from "./autoresearch/state";
@@ -3154,6 +3154,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// Tools and nested subagents use this root's manager, never another root's singleton.
 			asyncJobManager: scopedAsyncJobManager,
 		};
+		const toolCallBackgrounder = scopedAsyncJobManager ? new ToolCallBackgrounder(toolSession) : undefined;
 		// The Spotlight experiment starts before the first prompt build: its shaping rule rides the system prompt
 		// and its shaping replaces the native read summarizer / bash minimizer for the session.
 		// Helper sessions (security scan, spec generation) stay out of it.
@@ -4148,6 +4149,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				...(options.parentAgentId ? { parentId: options.parentAgentId } : {}),
 			}),
 			createAnnotationsAPI,
+			(sessionId, toolCallId) =>
+				hasSession ? toolCallBackgrounder?.backgroundToolCall(sessionId, toolCallId) : undefined,
 		);
 		// A dialog waits for the user, not the agent: the session lets the display sleep while one is open.
 		const trackUserWait: UserWaitTracker = (dialog, frame) =>

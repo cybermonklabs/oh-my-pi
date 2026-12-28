@@ -46,8 +46,8 @@ import { defaultSessionStorage, FileSessionStorage, type SessionStorage } from "
 import { getAgentTombstonePath } from "./agent-tombstone";
 import { type LiveJournalHolder, liveJournalRefusal, suppressedTranscriptNote } from "./persisted-agents";
 
-/** Recreates a parked agent's live session from its sessionFile. */
-export type AgentReviver = (expected: AgentRef) => Promise<AgentSessionHandle>;
+/** Recreates a parked session. When `wait` aborts, the lifecycle no longer needs the worker held for its reply. */
+export type AgentReviver = (expected: AgentRef, wait?: AbortSignal) => Promise<AgentSessionHandle>;
 
 /** Where a request to reach an agent by name landed. */
 export interface LiveAgentTarget {
@@ -74,7 +74,7 @@ export interface LiveAgentTarget {
  */
 export interface AgentReviveState<S = unknown> {
 	// Method syntax: an `AgentReviveState<Inputs>` stands where an `AgentReviveState<unknown>` is expected.
-	reviver(expected: AgentRef, state: S): Promise<AgentSessionHandle>;
+	reviver(expected: AgentRef, state: S, wait?: AbortSignal): Promise<AgentSessionHandle>;
 	/**
 	 * Called once with `state` when the adoption stops holding it (released, replaced by a re-adopt, removed from
 	 * the registry, forgotten, or refused), so whoever keeps what `state` names can let go of it. Module-level, as
@@ -88,8 +88,12 @@ export interface AgentReviveState<S = unknown> {
 export type AdoptedReviver = AgentReviver | AgentReviveState;
 
 /** Runs `revive` for the parked ref `expected`. */
-export function runReviver(revive: AdoptedReviver, expected: AgentRef): Promise<AgentSessionHandle> {
-	return typeof revive === "function" ? revive(expected) : revive.reviver(expected, revive.state);
+export function runReviver(
+	revive: AdoptedReviver,
+	expected: AgentRef,
+	wait?: AbortSignal,
+): Promise<AgentSessionHandle> {
+	return typeof revive === "function" ? revive(expected, wait) : revive.reviver(expected, revive.state, wait);
 }
 
 /**
@@ -188,11 +192,12 @@ async function removeAgentTombstone(id: string, sessionFile: string): Promise<vo
 export type PersistedSubagentReviverFactory = (ref: AgentRef) => Promise<AgentReviver | undefined>;
 
 /**
- * A reviver scoped to one {@link AgentLifecycleApi.ensureLive} call, for a host that
- * cannot install one process-global {@link PersistedSubagentReviverFactory} (ACP).
+ * Constraints or a scoped reviver for one {@link AgentLifecycleApi.ensureLive} call.
  */
 export interface ColdReviveOptions {
-	reviverFactory: PersistedSubagentReviverFactory;
+	reviverFactory?: PersistedSubagentReviverFactory;
+	/** Restore must never follow a reused name to another journal or reopen a killed generation. */
+	expectedSessionFile?: string;
 	/** TTL of the cold-revived adoption; defaults to 0 (immediately re-parkable). */
 	idleTtlMs?: number;
 }
@@ -205,8 +210,11 @@ export interface AdoptOptions {
 	 * agent stays adopted: an adopter of many agents passes the plain-data form.
 	 */
 	revive?: AdoptedReviver;
-	/** Releases resources that must survive parking but end with the agent lifecycle. */
-	onRelease?: () => Promise<void>;
+	/**
+	 * Releases resources that survive parking and end with the adoption. When `wait` aborts,
+	 * the lifecycle stops holding the worker for the hook's reply.
+	 */
+	onRelease?: (wait?: AbortSignal) => Promise<void>;
 }
 
 interface AdoptedAgent {
@@ -221,16 +229,16 @@ interface AdoptedAgent {
 	reviveState?: unknown;
 	/** A plain-data reviver's {@link AgentReviveState.dropped}, until it is called with {@link reviveState}. */
 	reviveDropped?: (state: unknown) => void;
-	onRelease?: () => Promise<void>;
+	onRelease?: AdoptOptions["onRelease"];
 	timer?: NodeJS.Timeout;
 }
 
 /** How an adoption holds every reviver: a function called with the parked ref and the adoption's revive state. */
-type HeldReviver = (expected: AgentRef, state: unknown) => Promise<AgentSessionHandle>;
+type HeldReviver = (expected: AgentRef, state: unknown, wait?: AbortSignal) => Promise<AgentSessionHandle>;
 
 /** The {@link HeldReviver} of a closure reviver, which an adoption keeps as its revive state. */
-function reviveWithClosure(expected: AgentRef, revive: unknown): Promise<AgentSessionHandle> {
-	return (revive as AgentReviver)(expected);
+function reviveWithClosure(expected: AgentRef, revive: unknown, wait?: AbortSignal): Promise<AgentSessionHandle> {
+	return (revive as AgentReviver)(expected, wait);
 }
 
 /** The {@link HeldReviver} an adoption holds for `revive`: {@link reviveWithClosure} for a closure, else its `reviver`. */
@@ -499,6 +507,9 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	#persistedReviveTtlMs: () => number = () => 0;
 	/** Set once {@link dispose} runs; blocks late revivals from adopting into a torn-down manager. */
 	#disposed = false;
+	/** The process teardown deadline also ends holds taken by earlier parks, releases and revives. */
+	readonly #teardown = new AbortController();
+	#teardownAt = 0;
 
 	constructor(registry: AgentRegistryApi = AgentRegistry.global()) {
 		this.#registry = registry;
@@ -540,7 +551,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		}
 		if (this.#releasing.has(ref)) {
 			dropRefusedReviver(opts.revive);
-			if (opts.onRelease) trackLateCleanup(opts.onRelease(), { id, resource: "adopted-agent" });
+			if (opts.onRelease) trackLateCleanup(opts.onRelease(this.#teardown.signal), { id, resource: "adopted-agent" });
 			return;
 		}
 		const existing = this.#adopted.get(id);
@@ -810,7 +821,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 					// A park happens while the process runs: it stops the agent's own jobs, so
 					// their subagents end stopped and stay revivable, and `omp --restore` leaves
 					// them. Only the process teardown cuts them off.
-					await session.dispose({ ownedJobsEnd: "stop" });
+					await session.dispose({ ownedJobsEnd: "stop" }, this.#teardown.signal);
 				} catch (error) {
 					const reason = error instanceof Error ? error.message : String(error);
 					this.#registry.setParkError(id, reason, ref);
@@ -956,7 +967,9 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	 * was rebuilt to get there.
 	 */
 	async ensureLiveTarget(id: string, coldRevive?: ColdReviveOptions): Promise<LiveAgentTarget> {
+		const expectedFile = coldRevive?.expectedSessionFile;
 		const parked = this.#registry.get(id);
+		if (expectedFile !== undefined) this.#assertRestoreTarget(id, parked, expectedFile);
 		const park = parked && this.#parkHolding(parked);
 		if (parked && park) {
 			// Cancel if the live session is still attached — keep it instead of
@@ -964,6 +977,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			if (parked.session && !park.detached && park.cancel()) {
 				await park.promise;
 				const kept = this.#registry.get(id);
+				if (expectedFile !== undefined) this.#assertRestoreTarget(id, kept, expectedFile);
 				if (kept?.session && !this.#releasing.has(parked)) {
 					// Park cleared the idle timer; re-arm so TTL park still works.
 					const adopted = this.#adopted.get(id);
@@ -980,6 +994,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		}
 
 		let ref = this.#registry.get(id);
+		if (expectedFile !== undefined) this.#assertRestoreTarget(id, ref, expectedFile);
 		if (!ref) {
 			throw new Error(
 				suppressedTranscriptNote(id) ??
@@ -1048,6 +1063,12 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			throw error;
 		} finally {
 			if (this.#revivals.get(id) === pending) this.#revivals.delete(id);
+		}
+	}
+
+	#assertRestoreTarget(id: string, ref: AgentRef | undefined, expectedFile: string): void {
+		if (ref?.sessionFile !== expectedFile || ref.status === "aborted") {
+			throw new Error(`Subagent "${id}" no longer names the journal selected by restore.`);
 		}
 	}
 
@@ -1164,13 +1185,18 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		if (this.#registry.get(id) !== ref) {
 			throw new Error(`Agent "${id}" changed while its persisted session was being prepared.`);
 		}
+		if (coldRevive?.expectedSessionFile !== undefined) {
+			this.#assertRestoreTarget(id, ref, coldRevive.expectedSessionFile);
+		}
 		if (this.#releasing.has(ref)) {
 			throw new Error(`Agent "${id}" was released while its persisted session was being prepared.`);
 		}
 		if (coldReviver) {
 			adoption = {
 				ref,
-				idleTtlMs: coldRevive ? (coldRevive.idleTtlMs ?? 0) : (prior?.idleTtlMs ?? this.#persistedReviveTtlMs()),
+				idleTtlMs: coldRevive?.reviverFactory
+					? (coldRevive.idleTtlMs ?? 0)
+					: (prior?.idleTtlMs ?? this.#persistedReviveTtlMs()),
 				reviver: reviveWithClosure,
 				reviveState: coldReviver,
 				onRelease: prior?.onRelease,
@@ -1310,6 +1336,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 					try {
 						await live.dispose(
 							options?.tombstone ? { ownedJobsEnd: "stop", ...options.dispose } : options?.dispose,
+							this.#teardown.signal,
 						);
 					} catch (error) {
 						if (options?.onDisposeGuardFailure && isHistoryGuardFailure(error)) {
@@ -1323,7 +1350,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 					}
 				}
 				try {
-					await onRelease?.();
+					await onRelease?.(this.#teardown.signal);
 				} catch (error) {
 					if (error instanceof ReleaseCleanupOwedError) {
 						fail(error, "the release cleanup is still owed");
@@ -1372,7 +1399,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		this.#disposed = true;
 		this.#unsubscribe = undefined;
 		const parked = Array.from(this.#parks.keys(), ref => ref.id);
-		await this.#releaseAll([...new Set([...this.#adopted.keys(), ...parked])], options);
+		await this.#releaseAll([...new Set([...this.#adopted.keys(), ...parked])], options, true);
 		this.#revivals.clear();
 		this.#parks.clear();
 		this.#persistedReviverFactory = undefined;
@@ -1403,8 +1430,25 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	 * Release each of `ids`, distinct, as `options` says, waiting for each until the deadline; a release
 	 * past it goes on as late cleanup.
 	 */
-	async #releaseAll(ids: readonly string[], options: AgentLifecycleDisposeOptions): Promise<void> {
+	async #releaseAll(
+		ids: readonly string[],
+		options: AgentLifecycleDisposeOptions,
+		processExit = false,
+	): Promise<void> {
 		const deadlineAt = options.deadlineAt ?? Date.now() + AGENT_RELEASE_GRACE_MS;
+		// The deadline must fire while a worker is held without keeping an otherwise drained process alive.
+		const deadline = AbortSignal.timeout(Math.max(0, deadlineAt - Date.now()));
+		if (processExit) {
+			// Scoped releases keep their own deadline. Concurrent process disposals drop shared holds at the latest one.
+			this.#teardownAt = Math.max(this.#teardownAt, deadlineAt);
+			deadline.addEventListener(
+				"abort",
+				() => {
+					if (deadlineAt === this.#teardownAt) this.#teardown.abort();
+				},
+				{ once: true },
+			);
+		}
 		const ownedJobsEnd = options.ownedJobsEnd ?? "shutdown";
 		// At the process exit, the subagents of an agent's own jobs are parked, not stopped, so
 		// `omp --restore` goes on with them. A turn still running (a revived or woken agent) is
@@ -1419,7 +1463,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 				const releaseOptions = this.#registry.get(id)?.status === "running" ? running : idle;
 				const release = this.release(id, undefined, releaseOptions).then(() => {});
 				try {
-					await untilAborted(AbortSignal.timeout(Math.max(0, deadlineAt - Date.now())), () => release);
+					await untilAborted(deadline, release);
 				} catch (error) {
 					if (Date.now() >= deadlineAt) {
 						trackLateCleanup(release, { id, resource: "adopted-agent" });
@@ -1440,11 +1484,11 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		reviver: HeldReviver,
 		reviveState: unknown,
 	): Promise<AgentSessionHandle> {
-		const session = await reviver(ref, reviveState);
+		const session = await reviver(ref, reviveState, this.#teardown.signal);
 		if (this.#disposed || this.#releasing.has(ref)) {
 			// The owning lifecycle tore down, or a release of this agent began, while the reviver was
 			// in flight; dispose the freshly built session instead of attaching it, and fail the waiter.
-			await session.dispose();
+			await session.dispose(undefined, this.#teardown.signal);
 			throw new Error(
 				this.#disposed
 					? `Agent "${id}" revival aborted: its lifecycle was disposed while its persisted session was reviving.`
@@ -1456,7 +1500,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			// A simple reviver returned a session without claiming the parked ref;
 			// attach it here while the exact ref is still revivable.
 			if (!this.#registry.attachSession(id, session, ref.sessionFile, ref)) {
-				await session.dispose();
+				await session.dispose(undefined, this.#teardown.signal);
 				throw new Error(`Agent "${id}" changed before its persisted session could attach.`);
 			}
 			liveRef = ref;
@@ -1471,13 +1515,13 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			// createAgentSession may have already claimed this exact parked ref and
 			// attached the returned session. Any other state — especially an
 			// `aborted` tombstone set while revive() was in flight — is stale.
-			await session.dispose();
+			await session.dispose(undefined, this.#teardown.signal);
 			throw new Error(`Agent "${id}" was replaced or became terminal while its persisted session was reviving.`);
 		}
 		adopted.ref = liveRef;
 		// Emits status_changed → "idle", which re-arms the TTL timer below.
 		if (!this.#registry.setStatus(id, "idle", liveRef)) {
-			await session.dispose();
+			await session.dispose(undefined, this.#teardown.signal);
 			throw new Error(`Agent "${id}" changed before its persisted session became idle.`);
 		}
 		return session;

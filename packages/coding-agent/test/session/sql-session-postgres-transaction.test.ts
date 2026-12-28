@@ -36,7 +36,11 @@ import { BlobStore, type SessionBlobTier } from "@oh-my-pi/pi-coding-agent/sessi
 import type { SessionStorageBackend } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import type { SessionMessageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { resolveBlobRefsInEntries } from "@oh-my-pi/pi-coding-agent/session/session-loader";
-import { SessionLeaseLostError, SessionWriteConflictError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import {
+	isSessionStoreOutage,
+	SessionLeaseLostError,
+	SessionWriteConflictError,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { PG_CONDITIONAL_PARAMETERS, pgOpening } from "@oh-my-pi/pi-coding-agent/session/sql-session-postgres-settings";
 import {
 	postgresWriteIdleCapMs,
@@ -1585,6 +1589,7 @@ describe("the lease", () => {
 		const error = await rejection(writer.append("line\n"));
 		fake.server.refuse.length = 0;
 		expect(error).not.toBeInstanceOf(SessionLeaseLostError);
+		expect(isSessionStoreOutage(error)).toBe(true);
 		expect(error).toMatchObject({ errno: "55P03" });
 		const [timedOut, probe, ...more] = fake.connections.slice(from);
 		expect(more).toEqual([]);

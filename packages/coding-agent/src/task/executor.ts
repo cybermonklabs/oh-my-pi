@@ -3517,6 +3517,8 @@ async function relayWakeTurnOutput(args: {
 	finalizeError: unknown;
 	/** Waker already receiving this turn's outcome as an async job delivery. */
 	jobOwnerId: string | undefined;
+	/** Takes a relay that waits on the turn's own queued sends: whether it reached the waker. It never rejects. */
+	deferReply: (reply: Promise<boolean>) => void;
 }): Promise<boolean> {
 	const bus = IrcBus.global();
 	const sources = wakeSources(args.records, args.id);
@@ -3526,27 +3528,41 @@ async function relayWakeTurnOutput(args: {
 	for (const source of sources) {
 		if (source.from === args.jobOwnerId) continue;
 		const alreadyMessaged = bus.sentSince(args.id, source.from, args.turnStartTime);
-		// A completed turn's answer would duplicate what the agent already sent
-		// this waker, so dedup stays. A failed/cancelled turn is a distinct
-		// lifecycle fact: `sentSince` cannot tell "already answered you" from
-		// "pinged you 'on it'", and suppressing the failure notice on a mere ping
-		// strands the waker exactly as before — one message later. So the failure
-		// lane always notifies, flavoured to acknowledge the earlier message.
 		if (alreadyMessaged && !failed) continue;
-		const body = buildWakeRelayBody({ ...args, alreadyMessaged });
+		const pending = bus.pendingReplyDeliveries(args.id, source.from, args.turnStartTime);
+		const body = buildWakeRelayBody({ ...args, alreadyMessaged, messagePending: failed && pending.length > 0 });
 		if (!body) continue;
-		const receipt = await bus.send({
-			from: args.id,
-			to: source.from,
-			body,
-			replyTo: source.messageId,
-			wakeRelay: true,
-		});
-		if (receipt.outcome === "failed") {
+		const send = async (sequence?: number): Promise<boolean> => {
+			const receipt = await bus.send({
+				from: args.id,
+				to: source.from,
+				body,
+				replyTo: source.messageId,
+				wakeRelay: true,
+				sequence,
+			});
+			if (receipt.outcome !== "failed") return true;
 			logger.warn("IRC wake-turn relay failed", { from: args.id, to: source.from, error: receipt.error });
-		} else {
-			relayed = true;
+			return false;
+		};
+		if (failed || pending.length === 0) {
+			if (await send()) relayed = true;
+			continue;
 		}
+		const fallback = Promise.all(pending)
+			.then(() => !bus.sentSince(args.id, source.from, args.turnStartTime) && send(sequence))
+			.catch(error => {
+				logger.warn("IRC wake-turn relay threw", { id: args.id, to: source.from, error: String(error) });
+				return false;
+			});
+		// Keep reply waits open between the explicit send settling and the fallback's receipt.
+		const sequence = bus.trackQueuedSend(
+			args.id,
+			[source.from],
+			fallback.then(() => {}),
+			{ wakeRelay: true },
+		);
+		args.deferReply(fallback);
 	}
 	return relayed;
 }
@@ -3581,6 +3597,7 @@ export function buildWakeRelayBody(args: {
 	abortReason: string | undefined;
 	finalizeError: unknown;
 	alreadyMessaged: boolean;
+	messagePending?: boolean;
 }): string {
 	const transcript = `See history://${args.id} for details.`;
 	// Computed once, above the completed/failed split: a turn that yielded an
@@ -3599,9 +3616,11 @@ export function buildWakeRelayBody(args: {
 		if (summary) {
 			return `${headline} A result was recorded before the turn ended:\n\n${summary}\n\n${transcript}`;
 		}
-		const context = args.alreadyMessaged
-			? "You received a message earlier in this turn, but that was not the answer and nothing further was sent."
-			: "No answer was produced.";
+		const context = args.messagePending
+			? "A message from this turn is still queued."
+			: args.alreadyMessaged
+				? "You received a message earlier in this turn, but that was not the answer and nothing further was sent."
+				: "No answer was produced.";
 		return `${headline} ${context} ${transcript}`;
 	}
 
@@ -3612,6 +3631,9 @@ export function buildWakeRelayBody(args: {
 	if (args.finalizeError) {
 		const message = args.finalizeError instanceof Error ? args.finalizeError.message : String(args.finalizeError);
 		return `Wake turn failed to finalize: ${message}. No answer was produced. ${transcript}`;
+	}
+	if (args.messagePending) {
+		return `Wake turn completed; ${args.id} queued a message during this turn. ${transcript}`;
 	}
 	if (args.alreadyMessaged) {
 		return `Wake turn completed; ${args.id} sent a message during this turn. ${transcript}`;
@@ -3972,12 +3994,15 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 							turnText,
 							abortReason,
 							alreadyMessaged: IrcBus.global().sentSince(id, wakeJob.ownerId, turnStartTime),
+							messagePending:
+								IrcBus.global().pendingReplyDeliveries(id, wakeJob.ownerId, turnStartTime).length > 0,
 						});
 						if (wakeTurnFailed(outcome)) wakeJob.outcome.reject(new Error(text));
 						else wakeJob.outcome.resolve({ text, agentOutputPublished: outputPublished });
 						if (!jobCancel.signal.aborted)
 							jobDelivery = markHandled(wakeJob.manager.awaitDelivery(wakeJob.jobId));
 					}
+					const deferredReplies: Promise<boolean>[] = [];
 					// Unconditional: a failed, cancelled, empty, or even un-finalized
 					// wake turn must still tell whoever woke it, or a `send await:true`
 					// waiter mistakes a dead peer for a healthy-but-silent one.
@@ -3994,6 +4019,9 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 							abortReason,
 							finalizeError,
 							jobOwnerId: wakeJob?.ownerId,
+							deferReply: reply => {
+								deferredReplies.push(reply);
+							},
 						});
 						outcomeDelivered ||= relayed;
 					} catch (relayError) {
@@ -4002,24 +4030,37 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 							error: relayError instanceof Error ? relayError.message : String(relayError),
 						});
 					} finally {
-						if (outcomeDelivered || !jobDelivery) {
+						if (outcomeDelivered || (!jobDelivery && deferredReplies.length === 0)) {
 							turnMonitor.settleResultGuardFailures(outcomeDelivered);
 						} else {
 							settleDeferred = true;
-							void jobDelivery.then(
-								delivered => turnMonitor.settleResultGuardFailures(delivered),
-								(receiptError: unknown) => {
-									// A receipt lost with the worker link proves no delivery.
-									logger.warn("Wake job delivery receipt failed", {
-										id,
-										error: receiptError instanceof Error ? receiptError.message : String(receiptError),
-									});
-									turnMonitor.settleResultGuardFailures(false);
-								},
+							const jobDelivered = jobDelivery?.catch((receiptError: unknown) => {
+								// A receipt lost with the worker link proves no delivery.
+								logger.warn("Wake job delivery receipt failed", {
+									id,
+									error: receiptError instanceof Error ? receiptError.message : String(receiptError),
+								});
+								return false;
+							});
+							void Promise.all([jobDelivered, ...deferredReplies]).then(delivered =>
+								turnMonitor.settleResultGuardFailures(delivered.includes(true)),
 							);
 						}
-						releaseSentMarks();
-						relay.resolve();
+						const finishRelay = () => {
+							try {
+								releaseSentMarks();
+							} finally {
+								relay.resolve();
+							}
+						};
+						if (deferredReplies.length === 0) finishRelay();
+						else {
+							void Promise.all(deferredReplies)
+								.then(finishRelay)
+								.catch(error =>
+									logger.warn("IRC wake-turn send marks release failed", { id, error: String(error) }),
+								);
+						}
 					}
 				}
 			} finally {
@@ -4191,6 +4232,8 @@ export interface FollowUpTurnOptions {
 	 * `message` (`omp --restore`: {@link AgentSession.restoreInterruptedTurn}).
 	 */
 	restore?: boolean;
+	/** The journal selected by restore; a reused registry id must not wake a different session. */
+	expectedSessionFile?: string;
 	/**
 	 * With {@link restore}: the cut-off calls of the interrupted turn that started subagents, each
 	 * with their ids ({@link RestoreSkippedCalls}); the turn does not run those calls again.
@@ -4264,8 +4307,11 @@ function observeTakenAnswer<T extends { id: string; resultTaken?: Promise<boolea
  * on the subagent's home thread, where its live session is the local
  * {@link AgentSession}.
  */
-async function ensureLocalLive(id: string): Promise<AgentSession> {
-	const session = await AgentLifecycleManager.global().ensureLive(id);
+async function ensureLocalLive(id: string, expectedSessionFile?: string): Promise<AgentSession> {
+	const session = await AgentLifecycleManager.global().ensureLive(
+		id,
+		expectedSessionFile === undefined ? undefined : { expectedSessionFile },
+	);
 	if (!isLocalAgentSession(session)) {
 		throw new Error(`Subagent ${id} is homed on another thread; its follow-up turn must run there.`);
 	}
@@ -4291,7 +4337,10 @@ async function ensureLocalLive(id: string): Promise<AgentSession> {
 export async function runSubagentFollowUpTurn(options: FollowUpTurnOptions): Promise<SingleResult> {
 	const startTime = Date.now();
 	const observed = observeTakenAnswer(options);
-	const session = await AgentLifecycleManager.global().ensureLive(observed.id);
+	const session = await AgentLifecycleManager.global().ensureLive(
+		observed.id,
+		observed.expectedSessionFile === undefined ? undefined : { expectedSessionFile: observed.expectedSessionFile },
+	);
 	if (!isLocalAgentSession(session)) return runFollowUpTurnOnHome(session, withWireSignal(observed));
 	// A turn of a main-homed session loads the main thread like a placed run.
 	const endMainRun = isMainThread() ? existingSubagentWorkerPool()?.beginMainRun() : undefined;
@@ -4310,7 +4359,7 @@ export async function runSubagentFollowUpTurn(options: FollowUpTurnOptions): Pro
 export async function runFollowUpTurnOnThisThread(options: FollowUpTurnOptions): Promise<SingleResult> {
 	const startTime = Date.now();
 	const observed = withLocalSignal(observeTakenAnswer(options));
-	return driveFollowUpTurn(observed, await ensureLocalLive(observed.id), startTime);
+	return driveFollowUpTurn(observed, await ensureLocalLive(observed.id, observed.expectedSessionFile), startTime);
 }
 
 /**
@@ -4366,8 +4415,14 @@ async function driveFollowUpTurn(
 	// a released worker throws instead of driving a corpse. A replacement may
 	// already be streaming a wake, so ownership is reacquired every round.
 	for (let acquireAttempts = 0; ; acquireAttempts++) {
+		if (
+			options.expectedSessionFile !== undefined &&
+			session.sessionManager.getSessionFile() !== options.expectedSessionFile
+		) {
+			throw new Error(`Subagent "${id}" no longer runs the journal selected by restore.`);
+		}
 		await session.setWorkPoolYieldItems(options.workPoolYieldItems ?? []);
-		const live = await ensureLocalLive(id);
+		const live = await ensureLocalLive(id, options.expectedSessionFile);
 		if (live === session) break;
 		if (acquireAttempts >= 2) {
 			throw new Error(

@@ -14,10 +14,12 @@ import {
 	hasResolvableTranscript,
 	registerArtifactsDir,
 	resetRegisteredArtifactDirsForTests,
+	sessionFilesFromDisk,
 } from "@oh-my-pi/pi-coding-agent/internal-urls/registry-helpers";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { removeWithRetries, TempDir } from "@oh-my-pi/pi-utils";
 
 function fakeLiveSession(): AgentSession {
 	return { messages: [] } as unknown as AgentSession;
@@ -130,4 +132,25 @@ describe("hasResolvableTranscript", () => {
 		});
 		expect(await hasResolvableTranscript("__advisor1")).toBe(false);
 	});
+});
+
+it.skipIf(process.platform === "win32")("invalidates directory snapshots that list transcript symlinks", async () => {
+	using temp = TempDir.createSync("@omp-transcript-symlink-");
+	const dir = temp.join("artifacts");
+	const target = temp.join("source", "Transcript.jsonl");
+	const linked = path.join(dir, "Linked.jsonl");
+	await Bun.write(path.join(dir, "Regular.jsonl"), "{}\n");
+	await Bun.write(target, "{}\n");
+	const storage = new FileSessionStorage();
+	const regularSnapshot = storage.trackTranscriptDirectories();
+	if (!regularSnapshot) throw new Error("Expected a file directory snapshot");
+	await sessionFilesFromDisk(dir, { onlyPreferred: true, storage, directorySnapshot: regularSnapshot });
+	expect(regularSnapshot.isCurrent()).toBe(true);
+
+	await fs.symlink(target, linked);
+	const linkedSnapshot = storage.trackTranscriptDirectories();
+	if (!linkedSnapshot) throw new Error("Expected a file directory snapshot");
+	const files = await sessionFilesFromDisk(dir, { onlyPreferred: true, storage, directorySnapshot: linkedSnapshot });
+	expect(files.get("Linked")).toBe(linked);
+	expect(linkedSnapshot.isCurrent()).toBe(false);
 });

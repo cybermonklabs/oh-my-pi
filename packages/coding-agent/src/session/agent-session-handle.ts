@@ -178,8 +178,11 @@ export interface AgentSessionHandle {
 	 * a worker writes it there, and a worker that is gone or does not answer fails it.
 	 */
 	writeOwedTranscript?(): Promise<void>;
-	/** Dispose the session and release its resources. */
-	dispose(options?: AgentSessionDisposeOptions): Promise<void>;
+	/**
+	 * Dispose the session and release its resources. When `wait` aborts, the caller has stopped
+	 * waiting and a worker-homed session lets its worker go.
+	 */
+	dispose(options?: AgentSessionDisposeOptions, wait?: AbortSignal): Promise<void>;
 }
 
 /** Session-manager surface the TUI uses on the session it shows (transcript, todo HUD, /btw, image chips). */

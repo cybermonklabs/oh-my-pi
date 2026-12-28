@@ -61,6 +61,7 @@ import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import type { SingleResult } from "@oh-my-pi/pi-tui/tools/task";
 import { __resetDirsFromEnvForTests, postmortem, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { restoringSessionManager } from "./helpers/restoring-session-manager";
 import { restoreEnvValue } from "./helpers/settings-test-state";
 
 const MOCK_API_SOURCE = "restore-under-stopped-subagent-test";
@@ -395,7 +396,7 @@ async function restoreInNewProcess(
 	manager.registerDeliverySink(MAIN_AGENT_ID, () => {});
 	vi.spyOn(executorModule, "runSubagentFollowUpTurn").mockImplementation(async options => subagentResult(options.id));
 	const outcome = await restoreSession({
-		sessionManager: { getSessionFile: () => parentFile, getEntries: () => parentEntries, getLeafId: () => leafId },
+		sessionManager: restoringSessionManager(parentFile, parentEntries, leafId),
 		asyncJobManager: manager,
 		settings: Settings.isolated(),
 		restoreInterruptedTurn: vi.fn(async () => false),
@@ -991,8 +992,9 @@ describe("omp --restore reads how the last turn of a subagent above a stranded s
 			vi.spyOn(executorModule, "runSubagentFollowUpTurn").mockImplementation(async options =>
 				subagentResult(options.id),
 			);
-			const sessionManager = await SessionManager.open(mainFile);
-			cleanups.push(() => sessionManager.close());
+			const reopened = await SessionManager.open(mainFile);
+			const sessionManager = restoringSessionManager(mainFile, reopened.getEntries(), reopened.getLeafId());
+			await reopened.close();
 			const outcome = await restoreSession({
 				sessionManager,
 				asyncJobManager: manager,

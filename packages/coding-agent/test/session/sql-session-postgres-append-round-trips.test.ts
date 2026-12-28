@@ -23,6 +23,7 @@ import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as net from "node:net";
 import * as path from "node:path";
 import {
+	isSessionStoreOutage,
 	SessionLeaseLostError,
 	type SessionStorageWriter,
 	SessionWriteConflictError,
@@ -1002,6 +1003,7 @@ describe.skipIf(!URL_ENV)("SqlSessionStorage on PostgreSQL appends in three roun
 			}
 			const waitedMs = performance.now() - started;
 			expect(error).not.toBeInstanceOf(SessionLeaseLostError);
+			expect(isSessionStoreOutage(error)).toBe(true);
 			expect(error).toMatchObject({ errno: "55P03" });
 			expect({ withinTheFenceBound: waitedMs >= 1900 && waitedMs < 4500 }).toEqual({ withinTheFenceBound: true });
 			expect(rig.storage.sessionClaimLost?.(ID)).toBe(false);

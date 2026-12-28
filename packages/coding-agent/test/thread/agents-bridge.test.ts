@@ -3,6 +3,7 @@ import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { AsyncJobManager } from "../../src/async/job-manager";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
 import type { ExtensionRunner } from "../../src/extensibility/extensions/runner";
@@ -26,6 +27,7 @@ import { type SubagentLifecyclePayload, TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "
 import { RemoteAgentSession } from "../../src/thread/remote-agent-session";
 import type { ThreadService } from "../../src/thread/services";
 import { agentsThreadService } from "../../src/thread/services/agents";
+import { asyncJobsThreadService } from "../../src/thread/services/async-jobs";
 import { identityThreadService } from "../../src/thread/services/identity";
 import { SubagentWorker } from "../../src/thread/subagent-worker";
 import { EventBus } from "../../src/utils/event-bus";
@@ -65,7 +67,7 @@ async function startWorker(): Promise<{ worker: SubagentWorker; probe: AgentsPro
 	};
 	const worker = new SubagentWorker({
 		entry: new URL("../fixtures/agents-bridge-worker.ts", import.meta.url),
-		services: [identityThreadService, agentsThreadService, probeService],
+		services: [identityThreadService, agentsThreadService, asyncJobsThreadService, probeService],
 		initTimeoutMs: 20_000,
 	});
 	cleanups.push(() => worker.terminate("test end"));
@@ -506,6 +508,133 @@ describe("agent bridging across subagent workers", () => {
 		);
 	}, 60_000);
 
+	it("queues a worker's native write on main and delivers it once to another worker", async () => {
+		const [{ probe: sender }, { probe: recipient }] = await Promise.all([startWorker(), startWorker()]);
+		await sender.open("Sender", {});
+		await recipient.open("W1", {});
+		const manager = new AsyncJobManager({});
+		cleanups.push(() => manager.dispose());
+		const notices: string[] = [];
+		manager.registerDeliverySink("Sender", jobId => {
+			notices.push(jobId);
+		});
+		const sent = await sender.writePeer(manager, "Sender", "W1", "queued across threads");
+		const failed = await sender.writePeer(manager, "Sender", "Missing", "private payload");
+		if (!sent || !failed) throw new Error("Expected both peer sends to return a queued job");
+		await manager.waitForAll();
+		await manager.drainDeliveries();
+		expect(manager.getJob(sent)?.status).toBe("completed");
+		expect(manager.getJob(failed)?.status).toBe("failed");
+		await waitFor(async () => (await recipient.localCustomTypes("W1")).includes("irc:incoming"));
+		expect((await recipient.localCustomTypes("W1")).filter(type => type === "irc:incoming")).toHaveLength(1);
+		expect(notices).toEqual([failed]);
+	}, 60_000);
+
+	it("keeps a second question unanswered after a worker's older queued reply arrives", async () => {
+		const { probe } = await startWorker();
+		await probe.open("Responder", {});
+		const received: string[] = [];
+		AgentRegistry.global().register({
+			id: "Asker",
+			displayName: "Asker",
+			kind: "main",
+			session: {
+				deliverIrcMessage: async (message: { body: string }) => {
+					received.push(message.body);
+					return "injected";
+				},
+			} as unknown as AgentSession,
+		});
+		const manager = new AsyncJobManager({});
+		cleanups.push(() => manager.dispose());
+		const bus = IrcBus.global();
+		const send = bus.send.bind(bus);
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		expect((await send({ from: "Asker", to: "Responder", body: "first question" })).outcome).not.toBe("failed");
+		const hold = vi.spyOn(bus, "send").mockImplementation(async (...args) => {
+			if (args[0].from === "Responder" && args[0].to === "Asker") {
+				entered.resolve();
+				await release.promise;
+			}
+			return send(...args);
+		});
+		try {
+			const id = await probe.writePeer(manager, "Responder", "Asker", "first answer");
+			expect(id).toBeDefined();
+			await entered.promise;
+			expect(bus.unansweredSends("Asker", 0)).toMatchObject([{ to: "Responder", pendingReply: true }]);
+			expect((await send({ from: "Asker", to: "Responder", body: "second question" })).outcome).not.toBe("failed");
+			expect(bus.unansweredSends("Asker", 0)[0]?.pendingReply).toBeUndefined();
+			release.resolve();
+			await manager.waitForAll();
+			expect(manager.getJob(id!)?.status).toBe("completed");
+			expect(received).toEqual(["first answer"]);
+			expect(bus.unansweredSends("Asker", 0)).toMatchObject([{ to: "Responder", sentAt: expect.any(Number) }]);
+		} finally {
+			release.resolve();
+			await manager.waitForAll();
+			hold.mockRestore();
+		}
+	}, 60_000);
+
+	it("reports an accepted send to the live parent when its originating worker disconnects", async () => {
+		const { worker, probe } = await startWorker();
+		const registry = AgentRegistry.global();
+		registry.register({ id: "Main", displayName: "Main", kind: "main", session: null });
+		const received: string[] = [];
+		registry.register({
+			id: "Recipient",
+			displayName: "Recipient",
+			kind: "sub",
+			session: {
+				deliverIrcMessage: async (message: { body: string }) => {
+					received.push(message.body);
+					return "injected";
+				},
+			} as unknown as AgentSession,
+		});
+		await probe.open("Sender", { parentId: "Main" });
+		const manager = new AsyncJobManager({});
+		cleanups.push(() => manager.dispose());
+		const notices: string[] = [];
+		manager.registerDeliverySink("Main", id => {
+			notices.push(id);
+		});
+		await probe.registerPeerNoticeSink(manager, "Sender");
+		const bus = IrcBus.global();
+		const send = bus.send.bind(bus);
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const attempted = Promise.withResolvers<void>();
+		const spy = vi.spyOn(bus, "send").mockImplementation(async (...args) => {
+			entered.resolve();
+			await release.promise;
+			try {
+				return await send(...args);
+			} finally {
+				attempted.resolve();
+			}
+		});
+		try {
+			const id = await probe.writePeer(manager, "Sender", "Recipient", "held before hand-off");
+			if (!id) throw new Error("Expected the peer send to return a queued job");
+			await entered.promise;
+			worker.terminate("origin disconnected during a queued send");
+			await worker.ended;
+			await manager.waitForAll();
+			await manager.drainDeliveries();
+			expect(manager.getJob(id)?.status).toBe("failed");
+			expect(notices).toEqual([id]);
+			release.resolve();
+			await attempted.promise;
+			expect(received).toEqual([]);
+		} finally {
+			release.resolve();
+			spy.mockRestore();
+		}
+	}, 60_000);
+
 	it("tells IRC delivered on a worker a message from a descendant past an ended parent", async () => {
 		// If this regresses, a worker reads refs without their recorded ancestry: a keep-alive subagent under a
 		// subagent that has ended (unregistered) reaches its worker-homed ancestor as a peer, its question waiting
@@ -639,6 +768,162 @@ describe("agent bridging across subagent workers", () => {
 		expect(await release).toBe(true);
 		await waited;
 		expect(await probe.isReleasing("Releasing")).toBe(false);
+	}, 60_000);
+
+	it("holds the home worker until the closed session's dispose reply arrives", async () => {
+		const { worker, probe } = await startWorker();
+		await probe.open("Only", {});
+		await probe.holdDispose("Only");
+		const remote = mirrorOf(liveRef("Only").session);
+		expect(worker.load).toBe(1);
+
+		const disposing = remote.dispose();
+		try {
+			await waitFor(async () => remote.closed && (await probe.held()) === 1);
+			expect(worker.load).toBe(1);
+		} finally {
+			await probe.releaseTeardown();
+			await disposing;
+		}
+		expect(worker.load).toBe(0);
+	}, 60_000);
+
+	it("holds the home worker until a worker agent's release hook answers", async () => {
+		const { worker, probe } = await startWorker();
+		await probe.open("Owned", {});
+		await probe.adopt("Owned", { holdRelease: true });
+		const lifecycle = AgentLifecycleManager.global();
+		await waitFor(() => lifecycle.has("Owned"));
+
+		const releasing = lifecycle.release("Owned");
+		try {
+			await waitFor(async () => (await probe.held()) === 1);
+			expect(worker.load).toBe(1);
+		} finally {
+			await probe.releaseTeardown();
+			await releasing;
+		}
+		expect(worker.load).toBe(0);
+	}, 60_000);
+
+	it.each([
+		{ held: "its dispose", holdRelease: false, before: undefined },
+		{ held: "its release hook", holdRelease: true, before: undefined },
+		{ held: "a park started before teardown", holdRelease: false, before: "park" },
+		{ held: "a release started before teardown", holdRelease: false, before: "release" },
+	] as const)(
+		"stops holding the home worker at the lifecycle teardown deadline for $held",
+		async ({ holdRelease, before }) => {
+			const { worker, probe } = await startWorker();
+			await probe.open("Stuck", {});
+			await probe.adopt("Stuck", { holdRelease });
+			const lifecycle = AgentLifecycleManager.global();
+			await waitFor(() => lifecycle.has("Stuck"));
+			if (!holdRelease) await probe.holdDispose("Stuck");
+			const pending =
+				before === "park" ? lifecycle.park("Stuck") : before === "release" ? lifecycle.release("Stuck") : undefined;
+			try {
+				if (pending) {
+					await waitFor(async () => (await probe.held()) === 1);
+					expect(worker.load).toBe(1);
+				}
+				await lifecycle.dispose({ deadlineAt: Date.now() + 100 });
+				await waitFor(async () => worker.load === 0 && (await probe.held()) === 1, 2_000);
+				expect(worker.alive).toBe(true);
+			} finally {
+				await probe.releaseTeardown();
+				await pending;
+			}
+		},
+		60_000,
+	);
+
+	it("cuts off the worker hold for a warm revive started before lifecycle teardown", async () => {
+		const { worker, probe } = await startWorker();
+		await probe.open("Stuck", {});
+		await probe.adopt("Stuck", { holdRevive: true });
+		const lifecycle = AgentLifecycleManager.global();
+		await waitFor(() => lifecycle.has("Stuck"));
+		await lifecycle.park("Stuck");
+
+		const revival = lifecycle.ensureLive("Stuck");
+		const observed = revival.catch(() => {});
+		try {
+			await waitFor(async () => (await probe.held()) === 1);
+			expect(worker.load).toBe(1);
+			await lifecycle.dispose({ deadlineAt: Date.now() + 100 });
+			await waitFor(async () => (await probe.abortsSeen()) === 1);
+			expect(await probe.held()).toBe(1);
+			expect(worker.load).toBe(0);
+		} finally {
+			await probe.releaseTeardown();
+			await observed;
+		}
+		await expect(revival).rejects.toThrow("its lifecycle was disposed");
+	}, 60_000);
+
+	it.each([
+		{ first: "earlier", earlierFirst: true },
+		{ first: "later", earlierFirst: false },
+	] as const)(
+		"keeps the worker hold until the latest concurrent lifecycle teardown deadline, $first deadline first",
+		async ({ earlierFirst }) => {
+			const { worker, probe } = await startWorker();
+			await probe.open("Stuck", {});
+			await probe.adopt("Stuck");
+			await probe.holdDispose("Stuck");
+			const lifecycle = AgentLifecycleManager.global();
+			await waitFor(() => lifecycle.has("Stuck"));
+			const remote = mirrorOf(liveRef("Stuck").session);
+			const pending = [lifecycle.park("Stuck")];
+			try {
+				await waitFor(async () => remote.closed && (await probe.held()) === 1);
+				expect(worker.load).toBe(1);
+				const started = Date.now();
+				const earlier = { deadlineAt: started + 100 };
+				const later = { deadlineAt: started + 1_000 };
+				const first = lifecycle.dispose(earlierFirst ? earlier : later);
+				const second = lifecycle.dispose(earlierFirst ? later : earlier);
+				pending.push(first, second);
+
+				await (earlierFirst ? first : second);
+				expect(worker.load).toBe(1);
+				await (earlierFirst ? second : first);
+				expect(worker.load).toBe(0);
+				expect(await probe.held()).toBe(1);
+			} finally {
+				await probe.releaseTeardown();
+				await Promise.all(pending);
+			}
+		},
+		60_000,
+	);
+
+	it("holds an unrelated worker's later park after releaseUnder reaches its deadline", async () => {
+		const [{ probe: scoped }, { worker, probe }] = await Promise.all([startWorker(), startWorker()]);
+		AgentRegistry.global().register({ id: "Owner", displayName: "Owner", kind: "main", session: null });
+		await scoped.open("Scoped", { parentId: "Owner" });
+		await scoped.adopt("Scoped");
+		await scoped.holdDispose("Scoped");
+		await probe.open("Later", {});
+		await probe.adopt("Later");
+		await probe.holdDispose("Later");
+		const lifecycle = AgentLifecycleManager.global();
+		await waitFor(() => lifecycle.has("Scoped") && lifecycle.has("Later"));
+		const remote = mirrorOf(liveRef("Later").session);
+		let parking: Promise<void> | undefined;
+		try {
+			await lifecycle.releaseUnder("Owner", { deadlineAt: Date.now() + 100, ownedJobsEnd: "stop" });
+			await waitFor(async () => (await scoped.held()) === 1);
+			expect(lifecycle.isReleasing("Scoped")).toBe(true);
+			parking = lifecycle.park("Later");
+			await waitFor(async () => remote.closed && (await probe.held()) === 1);
+			expect(worker.load).toBe(1);
+		} finally {
+			await Promise.all([scoped.releaseTeardown(), probe.releaseTeardown()]);
+			await Promise.all([lifecycle.whenReleased("Scoped"), parking]);
+		}
+		expect(worker.load).toBe(0);
 	}, 60_000);
 
 	it("detaches refs and rejects in-flight commands when the worker dies", async () => {

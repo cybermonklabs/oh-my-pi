@@ -1301,6 +1301,111 @@ describe("release readers after a partial resume", () => {
 		expect(full.stored).toContain("accepted-terminal-empty-stop");
 	}, 120_000);
 
+	/**
+	 * Where a reply equal to the accepted empty one lands, after a request of its own, while
+	 * `#discardAcceptedTerminalEmptyStop` waits on the stored branch it searches (`#storedBranchFor`): in the wait on
+	 * the branch as far as the session holds it, also with another reader reading that branch again before the recovery
+	 * goes on; in that wait of a session read whole; and as the history load resolves that a reply needs whose parent
+	 * is not held. The branch the recovery searches must be the one it asked for, so it discards the reply it was
+	 * asked about.
+	 */
+	const EMPTY_STOP_INTERLEAVINGS = {
+		"as far as it is held": { storage: "partial", loads: false, rereads: false },
+		"as far as it is held, read again by another reader": { storage: "partial", loads: false, rereads: true },
+		"of a session read whole": { storage: "full", loads: false, rereads: false },
+		"after the history load a reply with no parent held needs": { storage: "partial", loads: true, rereads: false },
+	} as const;
+	for (const [where, interleaving] of Object.entries(EMPTY_STOP_INTERLEAVINGS)) {
+		it(`discards the accepted empty stop it was asked about when an equal reply lands as it reads the branch ${where}`, async () => {
+			using dir = TempDir.createSync("@omp-resume-release-empty-stop-interleaved-");
+			const f = await generateCompactedSession(dir.path(), { afterCompaction: appendLastTurn });
+			const reset = deterministic(REOPEN_IDS);
+			try {
+				const storage = interleaving.storage === "full" ? new FullReadStorage() : new FileSessionStorage();
+				const opened = await openAgentSession(f.file, f.dir, storage, retryOn(), () => sse(EMPTY_STOP_FRAMES));
+				try {
+					expect(opened.path).toBe(interleaving.storage);
+					const { manager, session } = opened;
+					const readHeld = manager.getLoadedBranch.bind(manager);
+					let originalId: string | undefined;
+					let laterId: string | undefined;
+					// Called from the recovery's own read of the stored branch, before it awaits.
+					const fromRecovery = () => {
+						const stack = new Error().stack ?? "";
+						return (
+							originalId === undefined &&
+							stack.includes("storedBranchFor") &&
+							stack.includes("discardAcceptedTerminalEmptyStop")
+						);
+					};
+					// Before the recovery goes on, a request and a reply equal to the empty one land on the branch.
+					const landLaterReply = (branch: readonly SessionEntry[]) => {
+						const original = branch.findLast(
+							entry => entry.type === "message" && entry.message.role === "assistant",
+						);
+						if (original?.type !== "message" || original.message.role !== "assistant") {
+							throw new Error("Expected the accepted empty reply on the branch the recovery reads");
+						}
+						expect(original.message.content).toEqual([]);
+						originalId = original.id;
+						const reply = { ...original.message };
+						queueMicrotask(() => {
+							manager.appendMessage(user("a request written while the recovery waits"));
+							laterId = manager.appendMessage(reply);
+							if (interleaving.rereads) {
+								readHeld();
+								manager.getBranchFromCut();
+							}
+						});
+					};
+					const load = manager.loadHistory.bind(manager);
+					vi.spyOn(manager, "loadHistory").mockImplementation(async (...args) => {
+						const asked = fromRecovery();
+						await load(...args);
+						if (asked) landLaterReply(readHeld());
+					});
+					vi.spyOn(manager, "getLoadedBranch").mockImplementation(() => {
+						const branch = readHeld();
+						if (!fromRecovery()) return branch;
+						// A session holds every entry its process appended, so only an answer that starts at the reply
+						// makes the recovery load the history for the reply's parent.
+						if (interleaving.loads) {
+							return branch.slice(
+								branch.findLastIndex(entry => entry.type === "message" && entry.message.role === "assistant"),
+							);
+						}
+						landLaterReply(branch);
+						return branch;
+					});
+					try {
+						await session.sendCustomMessage(
+							{ customType: "test.advisor", content: "an advisor's note", display: false, attribution: "agent" },
+							{ deliverAs: "nextTurn", triggerTurn: true, acceptTerminalEmptyStop: true },
+						);
+						await session.waitForIdle();
+					} finally {
+						vi.restoreAllMocks();
+					}
+					expect(originalId).toBeDefined();
+					expect(laterId).toBeDefined();
+					expect(manager.getEntry(laterId!)).toBeDefined();
+					expect(manager.isHistoryLoaded()).toBe(interleaving.storage === "full" || interleaving.loads);
+					const active = manager.getLoadedBranch();
+					expect(
+						active.some(entry => entry.type === "custom" && entry.customType === "accepted-terminal-empty-stop"),
+					).toBe(true);
+					// The empty reply the recovery was asked about left the branch, with the request and reply after it.
+					expect(active.some(entry => entry.id === originalId)).toBe(false);
+					expect(active.some(entry => entry.id === laterId)).toBe(false);
+				} finally {
+					await opened.close();
+				}
+			} finally {
+				reset();
+			}
+		}, 120_000);
+	}
+
 	// Two failed turns the live context keeps, a public compaction between them. The first lies before the cut, the
 	// second after it: the newest part holds one of the two kept turns, and the entries held hold both, so
 	// `#continuedStamps` stamps both with no history read. The cases above keep one failed turn.

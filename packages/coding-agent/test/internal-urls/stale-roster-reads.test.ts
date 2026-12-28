@@ -80,7 +80,7 @@ function writeTree(root: string): { rootFile: string; rootDir: string } {
 	return { rootFile, rootDir };
 }
 
-it("agent:// and history:// reads after an agent ends probe no unchanged transcript", async () => {
+it("known reads skip a stale roster and a history miss probes only the ended agent", async () => {
 	const root = tempDir.path();
 	const { rootFile } = writeTree(root);
 	const registry = AgentRegistry.global();
@@ -106,6 +106,11 @@ it("agent:// and history:// reads after an agent ends probe no unchanged transcr
 	expect(output.content).toBe("helper output\n");
 	const history = await router.resolve("history://Lead.Helper", context);
 	expect(history.content).toContain("Lead.Helper (parked)");
+	expect(registry.get("Worker")).toBeUndefined();
+	expect(probed.filter(target => target.endsWith(".tombstone"))).toHaveLength(0);
+
+	const worker = await router.resolve("history://Worker", context);
+	expect(worker.content).toContain("Worker (parked)");
 
 	expect(registry.get("Worker")?.status).toBe("parked");
 	expect(probed.filter(target => target.endsWith(".tombstone"))).toEqual([

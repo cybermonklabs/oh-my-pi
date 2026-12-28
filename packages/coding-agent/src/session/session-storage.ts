@@ -601,14 +601,17 @@ export function storeUnavailable(message: string, cause?: unknown): Error {
 	const error = new Error(message, cause === undefined ? undefined : { cause });
 	return Object.assign(error, { code: SESSION_STORE_UNAVAILABLE_CODE });
 }
+
 /**
  * PostgreSQL SQLSTATEs of a server that refuses writes for now (see {@link pgSqlStateRefusal}): a
- * read-only transaction (25006, a pooled backend left read-only), a full disk (53100), too many
- * connections (53300), and a server that ends or refuses connections (57P01-57P03). PgBouncer forwards a
- * server's login error to its clients with the server's SQLSTATE, except 57P03, for which they wait.
+ * read-only transaction (25006, a pooled backend left read-only), a transaction ended for idleness
+ * (25P03), a full disk (53100), too many connections (53300), and a server that ends or refuses
+ * connections (57P01-57P03). PgBouncer forwards a server's login error to its clients with the
+ * server's SQLSTATE, except 57P03, for which they wait.
  */
 const STORE_REFUSED_SQLSTATES: Record<string, true> = {
 	"25006": true,
+	"25P03": true,
 	"53100": true,
 	"53300": true,
 	"57P01": true,
@@ -659,7 +662,7 @@ function isPgBouncerRefusal(message: string): boolean {
 }
 
 /** A write conflict, a held publish lock and a lost lease are faults in who writes, never the store refusing. */
-function isWriterFault(error: unknown): boolean {
+export function isWriterFault(error: unknown): boolean {
 	return (
 		error instanceof SessionWriteConflictError ||
 		error instanceof SessionLockError ||
@@ -681,9 +684,35 @@ export function isSessionStoreWriteRefusal(error: unknown): boolean {
 	return refusalOf(error, 0) !== undefined;
 }
 
+/** The codes Bun's SQL clients give their own errors and the servers' answers, and SQLite's result codes. */
+const SQL_STORE_CODE_RE = /^(?:ERR_POSTGRES_|ERR_MYSQL_|ERR_SQLITE_|SQLITE_)/;
+
+/**
+ * Whether `error`, or an error it wraps (an `AggregateError`'s errors, a `cause`; four levels at most), is an error of
+ * a SQL session store's database or of its client: a server's answer, a connection refused, ended or closed. A file
+ * system's error (`ENOTDIR`, `ENOENT`, `EACCES`, ...) is not one, nor a fault in who writes ({@link isWriterFault}),
+ * nor an `AggregateError` that holds one.
+ */
+export function isSqlStoreError(error: unknown): boolean {
+	return sqlStoreErrorIn(error, 0);
+}
+
+function sqlStoreErrorIn(error: unknown, depth: number): boolean {
+	if (!(error instanceof Error) || depth > 4 || isWriterFault(error)) return false;
+	if (error instanceof AggregateError) {
+		const errors: unknown[] = error.errors;
+		if (errors.some(isWriterFault)) return false;
+		return errors.some(inner => sqlStoreErrorIn(inner, depth + 1));
+	}
+	const { code } = error as { code?: unknown };
+	if (typeof code === "string" && SQL_STORE_CODE_RE.test(code)) return true;
+	return sqlStoreErrorIn(error.cause, depth + 1);
+}
+
 /**
  * Whether `error` is a refusal that ends when the store comes back (a full disk, a store that is down,
- * busy or read-only for now), so a later write that lands on the same store is the time to try again.
+ * busy or read-only for now, a lock another transaction held past a write's bound), so a later write that lands on
+ * the same store is the time to try again.
  * A permission refusal (`EACCES`, `EPERM`, `EROFS`, `SQLITE_READONLY`) is a refusal but not an outage.
  */
 export function isSessionStoreOutage(error: unknown): boolean {
@@ -710,6 +739,7 @@ function refusalOf(error: unknown, depth: number): StoreRefusal | undefined {
 		const kinds = errors.map(inner => refusalOf(inner, depth + 1));
 		return kinds.includes("outage") ? "outage" : kinds.includes("permission") ? "permission" : undefined;
 	}
+	if (isSessionStoreLockWait(error)) return "outage";
 	const { code } = error as { code?: unknown };
 	if (typeof code !== "string") return refusalOf(error.cause, depth + 1);
 	if (Object.hasOwn(STORE_REFUSED_CODES, code)) return STORE_REFUSED_CODES[code];
@@ -831,6 +861,57 @@ export interface SessionStorageScope {
 	readonly prefixes?: readonly string[];
 }
 
+function directoryStamp(dir: string): fs.BigIntStats | null | undefined {
+	try {
+		const stat = fs.lstatSync(dir, { bigint: true, throwIfNoEntry: false });
+		return stat === undefined ? null : stat.isDirectory() ? stat : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/** Stamps taken before listing each directory, including an absent artifact root. */
+class FileTranscriptDirectorySnapshot implements TranscriptDirectorySnapshot {
+	readonly #stamps = new Map<string, fs.BigIntStats | null>();
+	#valid = true;
+
+	observe(dir: string): void {
+		if (!this.#valid) return;
+		const stamp = directoryStamp(dir);
+		if (stamp === undefined) this.invalidate();
+		else this.#stamps.set(dir, stamp);
+	}
+
+	invalidate(): void {
+		this.#valid = false;
+		this.#stamps.clear();
+	}
+
+	isCurrent(): boolean {
+		if (!this.#valid || this.#stamps.size === 0) return false;
+		for (const [dir, before] of this.#stamps) {
+			const now = directoryStamp(dir);
+			if (before === null && now === null) continue;
+			if (
+				!before ||
+				!now ||
+				before.dev !== now.dev ||
+				before.ino !== now.ino ||
+				before.mtimeNs !== now.mtimeNs ||
+				before.ctimeNs !== now.ctimeNs
+			)
+				return false;
+		}
+		return true;
+	}
+}
+/** Stored directory observations for a transcript walk; unsupported stores omit this capability. */
+export interface TranscriptDirectorySnapshot {
+	observe(dir: string): void;
+	invalidate(): void;
+	isCurrent(): boolean;
+}
+
 export interface SessionStorage {
 	/** A worker may use its own file-storage default for these same transcripts; omitted means keep runs inline. */
 	readonly crossesWorkerBoundary?: boolean;
@@ -930,7 +1011,22 @@ export interface SessionStorage {
 	 * derive the names from the keys below `dir`. A missing `dir` lists as
 	 * empty; any other fault throws, as in {@link listFilesSync}.
 	 */
-	listDirsSync(dir: string): string[];
+	listDirsSync(dir: string, snapshot?: TranscriptDirectorySnapshot): string[];
+	/**
+	 * True when the store knows, without listing `dir`, that {@link listFilesSync}
+	 * and {@link listDirsSync} of it would name nothing and throw nothing: `dir`
+	 * is loaded and its index holds no key either listing would name. False
+	 * when they would name something, or the store cannot tell. A walk handed
+	 * many directories (every registered agent's artifacts directory, most of
+	 * which never got a child) skips those it says so of. File storage has no
+	 * such index: a probe of the file system would answer at another moment
+	 * than the listings, and without their faults, so it lists every directory.
+	 */
+	listsNothingSync?(dir: string): boolean;
+	/** File-directory evidence, when this storage can detect changes made by another process. */
+	trackTranscriptDirectories?(): TranscriptDirectorySnapshot | undefined;
+	/** Capture loaded transcript rows; after refresh, compare size and time only for unregistered paths. */
+	trackTranscriptIndex?(dir: string): ((registeredPaths: ReadonlySet<string>) => boolean) | undefined;
 	/**
 	 * Bring the synchronous view ({@link existsSync}, {@link statSync}, the
 	 * listings) up to date with writes other processes made to a shared
@@ -1752,8 +1848,32 @@ interface SessionLease {
 const sessionLeases = new Map<string, SessionLease>();
 const unverifiedSessionRelease = () => {};
 
-/** Bumped each time a holder here starts or stops writing a journal, or moves its writer to another file. */
-let writerClaimGeneration = 0;
+/** Bounded writer history. An unknown path or a change that aged out cannot prove a tree unchanged. */
+export class SessionWriterChanges {
+	readonly #recent: ({ before?: string; after?: string } | undefined)[] = Array.from({ length: 64 });
+	#generation = 0;
+
+	get generation(): number {
+		return this.#generation;
+	}
+
+	record(before?: string, after?: string): void {
+		this.#recent[this.#generation++ % this.#recent.length] =
+			before || after ? { before: before && path.resolve(before), after: after && path.resolve(after) } : undefined;
+	}
+
+	affectsSince(since: number, belongs: (file: string) => boolean): boolean {
+		if (this.#generation - since > this.#recent.length) return true;
+		for (let at = since; at < this.#generation; at++) {
+			const change = this.#recent[at % this.#recent.length];
+			if (!change || (change.before && belongs(change.before)) || (change.after && belongs(change.after)))
+				return true;
+		}
+		return false;
+	}
+}
+
+export const localSessionWriterChanges = new SessionWriterChanges();
 
 /**
  * A count that changes whenever a holder in this process starts or stops
@@ -1762,10 +1882,10 @@ let writerClaimGeneration = 0;
  * from those answers is stale once the count has moved since it was built.
  */
 export function sessionWriterClaimGeneration(): number {
-	return writerClaimGeneration;
+	return localSessionWriterChanges.generation;
 }
 
-const writerClaimListeners = new Set<() => void>();
+const writerClaimListeners = new Set<(before?: string, after?: string) => void>();
 
 /**
  * Call `listener` after a holder here stops writing a journal or moves its
@@ -1776,15 +1896,18 @@ const writerClaimListeners = new Set<() => void>();
  * reported. A listener that throws is logged and changes nothing here.
  * Returns the unsubscribe.
  */
-export function onSessionWriterRelease(listener: () => void): () => void {
+export function onSessionWriterRelease(listener: (before?: string, after?: string) => void): () => void {
 	writerClaimListeners.add(listener);
 	return () => writerClaimListeners.delete(listener);
 }
 
-function notifyWriterClaimChange(): void {
+function notifyWriterClaimChange(before: string | undefined, after?: string): void {
+	if (writerClaimListeners.size === 0) return;
+	const priorFile = before && path.resolve(before);
+	const nextFile = after && path.resolve(after);
 	for (const listener of writerClaimListeners) {
 		try {
-			listener();
+			listener(priorFile, nextFile);
 		} catch (err) {
 			// A lost report leaves another thread's roster blind to this change.
 			logger.warn("Session writer change listener failed", { error: toError(err).message });
@@ -2130,11 +2253,13 @@ export function sessionJournalLiveness(sessionPath: string): SessionJournalLiven
 
 /**
  * {@link sessionJournalLiveness} of the transcript at `sessionPath` on `storage`. Only a file's journal has a lease on
- * disk: a store that keeps keys as given (SQL, Redis, memory) keeps none there, and a file at the same path spelling is
- * another transcript. Its own claim keeps a second writer off the session it names, so its transcript reads `free`.
+ * disk: a store that keeps keys as given (SQL, Redis, memory) keeps none there, so a lease another process holds, or
+ * one of a copy, says nothing about its transcript. Its own claim keeps a second writer off the session it names. The
+ * file a live session here writes is that session under any name, so its path reads `here` on every store.
  */
 export function storedJournalLiveness(sessionPath: string, storage: SessionStorage): SessionJournalLiveness {
-	return storage instanceof FileSessionStorage ? sessionJournalLiveness(sessionPath) : "free";
+	if (storage instanceof FileSessionStorage) return sessionJournalLiveness(sessionPath);
+	return sessionLeases.size > 0 && sessionJournalLiveness(sessionPath) === "here" ? "here" : "free";
 }
 
 /**
@@ -2398,6 +2523,14 @@ async function* readFileWindow(path: string, fromByte: number, limit: number): A
 	} finally {
 		await handle.close();
 	}
+}
+
+/**
+ * Compare this key with a resolved tree path. Plain file stores read the same
+ * filesystem; an indexed store or a custom subclass keeps its own identity.
+ */
+export function transcriptStorageKey(storage: SessionStorage): object {
+	return Object.getPrototypeOf(storage) === FileSessionStorage.prototype ? FileSessionStorage : storage;
 }
 
 export class FileSessionStorage implements SessionStorage {
@@ -2812,6 +2945,10 @@ export class FileSessionStorage implements SessionStorage {
 		return { size: Number(stats.size), identity: fileIdentity(stats) };
 	}
 
+	trackTranscriptDirectories(): TranscriptDirectorySnapshot | undefined {
+		return transcriptStorageKey(this) === FileSessionStorage ? new FileTranscriptDirectorySnapshot() : undefined;
+	}
+
 	listFilesSync(dir: string, pattern: string): string[] {
 		try {
 			// Bun.Glob walks no symlink unless asked, and a transcript placed in
@@ -2828,13 +2965,17 @@ export class FileSessionStorage implements SessionStorage {
 		}
 	}
 
-	listDirsSync(dir: string): string[] {
+	listDirsSync(dir: string, snapshot?: TranscriptDirectorySnapshot): string[] {
 		let entries: fs.Dirent[];
 		try {
 			entries = fs.readdirSync(dir, { withFileTypes: true });
 		} catch (err) {
 			if (isMissingDirectory(err)) return [];
 			throw err;
+		}
+		// A transcript symlink's target can appear or vanish without changing this directory.
+		if (snapshot && entries.some(entry => entry.name.endsWith(".jsonl") && entry.isSymbolicLink())) {
+			snapshot.invalidate();
 		}
 		// Real directories only: a transcript stem such as "." or ".." would
 		// revisit an ancestor, and a symlinked directory can loop back into the
@@ -3329,23 +3470,24 @@ export class FileSessionStorage implements SessionStorage {
 			// One writer per journal, so one path: it tells a journal this
 			// process is running from a copy of it that shares the session id.
 			claim.writerPath = sessionPath;
-			writerClaimGeneration++;
+			localSessionWriterChanges.record(undefined, sessionPath);
 		}
 		let released = false;
 		const release = () => {
 			if (released) return;
 			released = true;
+			const writerPath = claim.writerPath;
 			if (writer) {
 				claim.writers--;
 				if (claim.writers === 0) claim.writerPath = undefined;
-				writerClaimGeneration++;
+				localSessionWriterChanges.record(writerPath);
 			}
 			if (--claim.holders === 0) {
 				sessionLeases.delete(sessionId);
 				claim.lease.release();
 			}
 			// Told once the lease is settled, so a listener cannot hold it.
-			if (writer) notifyWriterClaimChange();
+			if (writer) notifyWriterClaimChange(writerPath);
 		};
 		return release;
 	}
@@ -3364,9 +3506,10 @@ export class FileSessionStorage implements SessionStorage {
 	retargetWriterClaim(sessionId: string, sessionPath: string): void {
 		const held = sessionLeases.get(sessionId);
 		if (held && held.writers > 0) {
+			const priorPath = held.writerPath;
 			held.writerPath = sessionPath;
-			writerClaimGeneration++;
-			notifyWriterClaimChange();
+			localSessionWriterChanges.record(priorPath, sessionPath);
+			notifyWriterClaimChange(priorPath, sessionPath);
 		}
 	}
 

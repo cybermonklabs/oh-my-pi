@@ -23,7 +23,7 @@ import { initializeExtensions } from "../modes/runtime-init";
 import { isHistoryGuardFailure } from "../session/session-history-error";
 import subagentSystemPromptTemplate from "../prompts/system/subagent-system-prompt.md" with { type: "text" };
 import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "../registry/agent-registry";
-import { ensurePersistedRoster, isCurrentSessionRosterRef } from "../registry/persisted-agents";
+import { isCurrentSessionRosterRef, resolveRosterRoot } from "../registry/persisted-agents";
 import { type CreateAgentSessionOptions, type CreateAgentSessionResult, createAgentSession } from "../sdk";
 import type { AgentSession } from "../session/agent-session";
 import { isLocalAgentSession } from "../session/agent-session-handle";
@@ -134,7 +134,7 @@ export interface SubagentPromptInputs {
 	outputSchema: unknown;
 	outputSchemaOverridesAgent: boolean;
 	ircEnabled: boolean;
-	/** Root resolved by the latest roster ensure; peer rows render scoped to it, so a session switch hides stale parked trees. */
+	/** Session tree root for the parked peer count. Live peer rows use registry visibility. */
 	ircRoot: { sessionFile?: string };
 	/**
 	 * Peer roster each prompt block the live session rendered shows, keyed by that block. Made by each build: a warm
@@ -297,7 +297,7 @@ export interface SubagentBuildInput {
 	spec: SubagentSpawnSpec;
 	live: SubagentLiveInputs;
 	sessionManager: SessionManager;
-	/** The store the subagent's transcripts live in, whose persisted roster its prompt's peer rows scope to. */
+	/** The transcript store used to resolve the root for the parked count. Live peer rows use registry visibility. */
 	storage: SessionStorage | undefined;
 	model: SubagentBuildModel;
 	/** The model `spec.prewalk.target` names; without it the build arms no prewalk. */
@@ -381,7 +381,7 @@ export async function buildSubagentSession(input: SubagentBuildInput): Promise<A
 			ircRenders: rosters?.renders ?? new Map(),
 			ircRecorded: rosters?.recorded,
 		};
-		await refreshSubagentIrcRoot(inputs, sessionManager, input.storage);
+		await resolveSubagentIrcRoot(inputs, sessionManager, input.storage);
 		const options = subagentBaseOptions(input);
 		const customTools = options.customTools ?? [];
 		// Subscribe before the builder mints proxies so a manager change during session startup is replayed
@@ -890,17 +890,17 @@ function pruneIrcRenders(ircRenders: Map<string, IrcPeerRosterData>, held: reado
 }
 
 /**
- * Re-resolves the IRC roster root a subagent's prompt scopes its peer rows to,
- * scanning the persisted roster in `storage`, where the tree's transcripts live.
+ * Resolves the root used to count parked peers already in the registry. Live peer rows use registry
+ * visibility, not the root. This does not restore parked transcripts; lookups discover them on demand.
  */
-async function refreshSubagentIrcRoot(
+async function resolveSubagentIrcRoot(
 	inputs: SubagentPromptInputs,
 	sessionManager: SessionManager,
 	storage: SessionStorage | undefined,
 ): Promise<void> {
 	if (!inputs.ircEnabled) return;
 	const registry = AgentRegistry.global();
-	inputs.ircRoot.sessionFile = await ensurePersistedRoster(
+	inputs.ircRoot.sessionFile = await resolveRosterRoot(
 		registry,
 		sessionManager.getSessionFile() ??
 			registry.get(inputs.id)?.sessionFile ??

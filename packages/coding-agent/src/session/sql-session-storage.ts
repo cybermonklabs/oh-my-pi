@@ -1258,9 +1258,10 @@ const LEASE_SWEEP_LOCK_BOUND_MS = 2000;
 const LEASE_CLAIM_LOCK_BOUND_MS = 5000;
 /**
  * How long a write's fence waits for another transaction's lock of the
- * lease row (a takeover's update in flight). A fence of a session this store
- * holds no claim on that waited this long refuses the write, the session held
- * by the other process. A held claim's fence that waited this long reads the
+ * lease row, which a heartbeat or a takeover can hold. A fence of a session
+ * this store holds no claim on that waited this long fails the write: on
+ * PostgreSQL with the lock wait's own error, elsewhere refused as held by the
+ * other process. A held claim's fence that waited this long reads the
  * lease row with no lock once the write's transaction has ended: another
  * holder's row, or none, refuses the write and the claim is lost; a row of
  * this store's fails the write with the lock wait's own error, and the claim
@@ -4129,6 +4130,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * has read at start-up which of them this server takes, then with those.
 	 */
 	#openings = PG_PROBE_OPENINGS;
+	/** Errors that answered the first round trip of a {@link #postgres} attempt (its opening, checks and `after`). */
+	readonly #firstRoundTripErrors = new WeakSet<object>();
 	/** The errors {@link #postgres} threw after its last repairless attempt (see {@link repairsSpent}). */
 	readonly #spentRepairs = new WeakSet<object>();
 	/** The blob table's writes and reads; every content write below waits for the blobs queued before it. */
@@ -4911,8 +4914,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * its statement fails. A heartbeat of a session id that is not canonical
 	 * binds them instead, in round trips of their own (the opening, the
 	 * read-only read, the bounds, the update, `COMMIT`), the bound then also
-	 * its idle-in-transaction bound: a stall between those round trips can
-	 * still fail it. On MySQL the update runs on its own, in autocommit,
+	 * its idle-in-transaction bound: one the server ends for a stall between
+	 * those round trips (SQLSTATE 25P03) runs once more within the attempt
+	 * (see {@link #postgres}), its claims' validity still counted from the
+	 * first send. On MySQL the update runs on its own, in autocommit,
 	 * right after the last check, then the read of the rows still held. A
 	 * heartbeat whose transaction fails, or whose answer is lost (the server
 	 * ended its connection and the runner closed it), is a failed beat: it
@@ -5335,13 +5340,15 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * hold, PostgreSQL's fence takes the shared advisory lock instead, and
 	 * MySQL's fence locks the row or its gap.
 	 * A fence waits at most {@link LEASE_FENCE_LOCK_BOUND_MS} for
-	 * another transaction's lock (a takeover in flight). A fence of a session
-	 * this store holds no claim on refuses the write then: another process
-	 * holds the session. A held claim's fence throws {@link FenceLockUndecided}
-	 * then; once the transaction has ended, the lease row read with no lock
-	 * decides ({@link #heldFenceAfterLockWait}): another holder's row, or none,
-	 * refuses the write, and a row of this store's fails it with the lock
-	 * wait's own error, the claim kept. On MySQL and MariaDB a fence
+	 * another transaction's lock (a takeover in flight). A held claim's fence
+	 * throws {@link FenceLockUndecided} then; once the transaction has ended,
+	 * the lease row read with no lock decides ({@link #heldFenceAfterLockWait}):
+	 * another holder's row, or none, refuses the write, and a row of this
+	 * store's fails it with the lock wait's own error, the claim kept. A fence
+	 * of a session this store holds no claim on fails the write too: on
+	 * PostgreSQL with the lock wait's own error, since a claim still in flight
+	 * leaves the holder unconfirmed, and on MySQL and MariaDB with the refusal.
+	 * On MySQL and MariaDB a fence
 	 * read refused by another transaction's lock throws the whole transaction
 	 * away, and the write runs again from its start within that bound, so no
 	 * statement of the write ever runs after a refusal in the same
@@ -5390,9 +5397,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * the transaction (the login's, the database's or the server's), so the
 	 * write that follows waits as that default says. On MySQL and MariaDB a
 	 * refused read before `deadline` throws {@link FenceLockRefused}, so the
-	 * caller runs the whole transaction again. A wait at or past it refuses the
-	 * write of a session this store holds no claim on, and throws
-	 * {@link FenceLockUndecided} for a held claim's fence.
+	 * caller runs the whole transaction again. A wait at or past it throws
+	 * {@link FenceLockUndecided} for a held claim's fence; for a session this
+	 * store holds no claim on it refuses the write, and PostgreSQL's wait is
+	 * thrown as it is, the holder unconfirmed.
 	 */
 	async #runFences(
 		transaction: SqlSessionStorageTransaction,
@@ -5418,6 +5426,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				if (!postgres && performance.now() < deadline) throw new FenceLockRefused(err);
 				logger.debug("SqlSessionStorage fence waited past its lock bound", { sessionId });
 				if (claim) throw new FenceLockUndecided(err, fence);
+				if (postgres) throw err;
 			}
 			throw this.#fenceRefusal(fence);
 		}
@@ -5491,13 +5500,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			];
 		}
 		return this.#retryConflicts(async () => {
-			let fenced = false;
 			try {
 				await this.#postgres(
 					operation,
 					"write",
 					async (transaction, answers) => {
-						fenced = true;
 						if (fence) {
 							// The fence's last statement, before the bound goes back: a held row, or another holder's.
 							const found = (answers.at(-2) ?? []).length > 0;
@@ -5508,10 +5515,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					{ after, locksLeaseRows: fence?.claim !== undefined },
 				);
 			} catch (err) {
-				// In the first round trip only the fence waits for a lock.
-				if (!fence || fenced || !isSessionStoreLockWait(err)) throw err;
+				// In the first round trip only the fence waits for a lock. Whether the lock timeout answered the first
+				// round trip is the last attempt's: a transaction the server ended for idleness ran again from its opening.
+				const inFirstRoundTrip = typeof err === "object" && err !== null && this.#firstRoundTripErrors.has(err);
+				if (!fence || !inFirstRoundTrip || !isSessionStoreLockWait(err)) throw err;
 				logger.debug("SqlSessionStorage fence waited past its lock bound", { sessionId: fence.sessionId });
-				throw fence.claim ? await this.#heldFenceAfterLockWait(fence, err) : this.#fenceRefusal(fence);
+				throw fence.claim ? await this.#heldFenceAfterLockWait(fence, err) : err;
 			}
 		});
 	}
@@ -5609,6 +5618,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		let indexMade = false;
 		let idsMade = idStatements !== undefined;
 		await this.#postgres("open", "start-up", async transaction => {
+			// Each attempt decides afresh: a transaction the server ended for idleness runs again (see #postgres).
+			indexMade = false;
+			idsMade = idStatements !== undefined;
 			const [now] = (await run(transaction, PG_TABLES_PRESENT, this.#pgTableNames())) as TablesPresentRow[];
 			const missing: string[] = [];
 			// The path index goes with the table, so the login that makes the table owns both.
@@ -5875,9 +5887,15 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 *   there is closed and its error thrown. The read-only check's refusal is
 	 *   no such end, though under `exit_on_error` it arrives as a `FATAL`: the
 	 *   store closes the connection and throws {@link READ_ONLY_REFUSAL}, once.
-	 * - With `commit`, a connection that ended in its one query: the store
-	 *   closes it and throws, and runs nothing again, since whether the query
-	 *   committed is unknown.
+	 * - SQLSTATE 25P03 at any later step, `COMMIT` included: the server ended
+	 *   the transaction while it sat idle before its `COMMIT` (the client
+	 *   stalled between two statements past `idle_in_transaction_session_timeout`),
+	 *   so nothing of it committed. The store closes the connection and runs
+	 *   the attempt once more on a new one, from its opening; a second 25P03 is
+	 *   thrown.
+	 * - With `commit`, a connection that ended any other way in its one query:
+	 *   the store closes it and throws, and runs nothing again, since whether
+	 *   the query committed is unknown.
 	 * - The connection ended after the opening's answer, `COMMIT` included:
 	 *   the store closes it and throws, and runs nothing again, since whether
 	 *   `work` committed is unknown and an append is not idempotent.
@@ -5901,6 +5919,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const opening = mode === "read" ? this.#openings.read : this.#openings.write;
 		// Whether the attempt ran again once already because its connection ended in the first round trip.
 		let endedOnce = false;
+		// Whether the attempt ran again once already because the server ended it for idleness (SQLSTATE 25P03).
+		let idleOnce = false;
 		for (let attempt = 1; ;) {
 			const reserving = this.#client.reserve?.();
 			if (!reserving) throw new Error(PG_NO_RESERVE);
@@ -5931,6 +5951,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 						if (state === "refused" || (state === "over" && isPgReadOnlyRefusal(err))) {
 							throw new Error(READ_ONLY_REFUSAL);
 						}
+						if (typeof err === "object" && err !== null) this.#firstRoundTripErrors.add(err);
 						throw err;
 					}
 					// A simple query of several statements answers one result each.
@@ -5948,6 +5969,19 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				const sqlstate = pgSqlstate(err);
 				// Any state: the first round trip's catch sets it from its COMMIT, which flow analysis does not follow.
 				const left = state as PgTransactionState;
+				// The server ended the transaction while it sat idle before its COMMIT, so nothing of it committed:
+				// it runs once more, from its opening, on a new connection, wherever the answer arrived. A second such
+				// end is thrown, before any other run-again could spend its own budget on it.
+				if (sqlstate === "25P03") {
+					await reserved.close();
+					if (idleOnce) throw err;
+					idleOnce = true;
+					logger.warn("SqlSessionStorage runs a transaction again: the server ended it for idleness", {
+						operation,
+						sqlstate,
+					});
+					continue;
+				}
 				if (left === "ended") {
 					await reserved.close();
 					if (endedOnce || commit) throw err;
@@ -6237,6 +6271,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const problems: string[] = [];
 		let pathIndexed = true;
 		await this.#read("open", async executor => {
+			// Each attempt reads afresh: a transaction the server ended for idleness runs again (see #postgres).
+			problems.length = 0;
+			pathIndexed = true;
 			const [cpath] = (await run(executor, PG_C_PATH_INDEXED, { table: this.#relation(this.#table) })) as Array<{
 				indexed: boolean;
 			}>;

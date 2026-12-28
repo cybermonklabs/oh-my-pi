@@ -117,9 +117,10 @@ describe("AgentSession.newSession boundary", () => {
 				const target = await createHarness();
 				target.sessionManager.appendMessage({ role: "user", content: "target conversation", timestamp: 1 });
 				await target.sessionManager.ensureOnDisk();
-				await target.sessionManager.flush();
 				const file = target.sessionManager.getSessionFile();
 				if (!file) throw new Error("Expected a persisted switch target");
+				// A switch writes the target's activation record, which needs the claim an open target still holds.
+				await target.sessionManager.close();
 				if (operation === "switch") {
 					expect(await session.switchSession(file, { onCwdChange: async () => true })).toBe(true);
 					expect(session.sessionId).toBe(target.session.sessionId);

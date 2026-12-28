@@ -7,6 +7,8 @@
  * (including `!command` config indirection) from coding-agent's config layer.
  *
  * Precedence (highest first):
+ *   An explicit `OMP_AUTH_BROKER_TOKEN_FILE` supplies both the URL and the token.
+ *   Otherwise:
  *   1. `OMP_AUTH_BROKER_URL` / `OMP_AUTH_BROKER_TOKEN` env vars.
  *   2. `auth.broker.url` / `auth.broker.token` in `~/.omp/agent/config.yml`
  *      (hidden from the settings UI; `!command` resolution supported).
@@ -105,17 +107,22 @@ let cachedConfigPromise: Promise<AuthBrokerClientConfig | null> | null = null;
  * token is available — the caller cannot fall back silently because the
  * user explicitly asked to use the broker.
  *
- * Successful resolutions (including "no broker configured") are memoized for
- * the process lifetime; failures are not, so a missing token can be fixed and
- * retried. Concurrent callers share one in-flight resolution.
+ * Explicit credentials are re-read on each resolution: the file can be
+ * replaced or become unreadable while its path stays the same. Other
+ * successful resolutions are memoized for the process lifetime.
  */
 export function resolveAuthBrokerConfig(): Promise<AuthBrokerClientConfig | null> {
-	const key = `${process.env.OMP_AUTH_BROKER_URL ?? ""}\u0000${process.env.OMP_AUTH_BROKER_TOKEN ?? ""}\u0000${getAgentDir()}\u0000${getAuthBrokerDeclarationGeneration()}`;
-	if (cachedConfigPromise && cachedConfigKey === key) return cachedConfigPromise;
+	const agentDir = getAgentDir();
+	const fileMode = process.env.OMP_AUTH_BROKER_TOKEN_FILE !== undefined;
+	const key = fileMode
+		? null
+		: `${process.env.OMP_AUTH_BROKER_URL ?? ""}\u0000${process.env.OMP_AUTH_BROKER_TOKEN ?? ""}\u0000${agentDir}\u0000${getAuthBrokerDeclarationGeneration()}`;
+	if (key !== null && cachedConfigPromise && cachedConfigKey === key) return cachedConfigPromise;
 	const promise = resolveAuthBrokerConfigShared({
-		agentDir: getAgentDir(),
+		agentDir,
 		configValueResolver: resolveConfigValue,
 	});
+	if (key === null) return promise;
 	cachedConfigKey = key;
 	cachedConfigPromise = promise;
 	promise.catch(() => {
@@ -258,6 +265,6 @@ export async function describeAuthBrokerStartupError(error: unknown): Promise<st
 		"omp is configured to use this broker for credentials and will not fall back to local credentials automatically.\n" +
 		"Start the broker with `omp auth-broker serve`, or disable it with " +
 		"`omp config reset auth.broker.url` and `omp config reset auth.broker.token` " +
-		"(or unset OMP_AUTH_BROKER_URL / OMP_AUTH_BROKER_TOKEN)."
+		"(or unset OMP_AUTH_BROKER_URL / OMP_AUTH_BROKER_TOKEN / OMP_AUTH_BROKER_TOKEN_FILE)."
 	);
 }

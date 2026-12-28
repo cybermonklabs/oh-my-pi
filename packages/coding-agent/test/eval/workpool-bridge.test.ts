@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import type { SingleResult } from "@oh-my-pi/pi-tui/tools/task";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { restoringSessionManager } from "../helpers/restoring-session-manager";
 import { ASYNC_JOB_MANAGER_SHUTDOWN_REASON, AsyncJobManager } from "../../src/async";
 import { Settings } from "../../src/config/settings";
 import { runEvalWorkpool } from "../../src/eval/workpool-bridge";
@@ -693,7 +694,7 @@ describe("workpool model validation", () => {
 			requests: 1,
 		}));
 		const outcome = await restoreSession({
-			sessionManager: { getSessionFile: () => file, getEntries: () => entries, getLeafId: () => leafId },
+			sessionManager: restoringSessionManager(file, entries, leafId),
 			asyncJobManager: jobs,
 			settings: Settings.isolated(),
 			restoreInterruptedTurn: async () => false,

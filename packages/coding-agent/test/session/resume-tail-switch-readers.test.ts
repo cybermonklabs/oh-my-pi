@@ -11,7 +11,10 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EVAL_STATE_CONTEXT_TYPE } from "@oh-my-pi/pi-coding-agent/eval/state";
 import { runEvalWorkpool } from "@oh-my-pi/pi-coding-agent/eval/workpool-bridge";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import { plainTurnAbortReason } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
+import {
+	plainTurnAbortReason,
+	SESSION_ACTIVATION_CUSTOM_TYPE,
+} from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -159,7 +162,10 @@ describe("a session a switch read from its newest compaction's cut on", () => {
 		try {
 			expect(await opened.session.switchSession(long.file)).toBe(true);
 			const manager = opened.session.sessionManager;
-			const snapshot = manager.getLeafEntry();
+			// The switch records the session's activation after the snapshot.
+			const activation = manager.getLeafEntry();
+			expect(activation).toMatchObject({ type: "custom", customType: SESSION_ACTIVATION_CUSTOM_TYPE });
+			const snapshot = manager.getEntry(activation?.parentId ?? "");
 			expect(snapshot).toMatchObject({
 				type: "custom_message",
 				customType: EVAL_STATE_CONTEXT_TYPE,

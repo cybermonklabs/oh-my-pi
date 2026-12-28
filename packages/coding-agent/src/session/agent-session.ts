@@ -482,6 +482,7 @@ import {
 	restoreSkippedCallReason,
 	type RestoreSkippedCalls,
 	plainTurnAbortReason,
+	recordSessionActivation,
 	SESSION_EXIT_CUSTOM_TYPE,
 	type SessionExitData,
 	summarizeToolArguments,
@@ -539,7 +540,6 @@ import {
 	SKILL_PROMPT_MESSAGE_TYPE,
 	sanitizeAssistantForReparentedHistory,
 	USER_INTERRUPT_LABEL,
-	replaceLiveMessages,
 	VIBE_MODE_CONTEXT_MESSAGE_TYPE,
 } from "./messages";
 import {
@@ -2026,10 +2026,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#pendingWithdrawnBatchRestore: (() => Promise<void>) | undefined;
 	/** How many times anyone wrote the model, the thinking level and the retry-fallback state ({@link #noteStateWrite}). */
 	readonly #stateWrites: Record<PreparationValue, number> = { model: 0, thinking: 0, retryFallback: 0 };
-	/** Model whose compaction boundary the running loop's `context.messages` currently reflects. */
-	#activeLoopHistoryModel: Model | undefined;
-	/** Messages already persisted/recorded in the active loop; anything else in `context.messages` is staged. */
-	#activeLoopBaseMessages = new Set<AgentMessage>();
 	readonly #preparedMemoryRecalls = new WeakMap<PreparedInputContext, PreparedMemoryRecall>();
 	/**
 	 * Next-run steers (`SteerOptions.holdUntilNextRun`): they wait on the steering
@@ -3880,9 +3876,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Single request admission point before each model call, in fixed order:
 		// (a) settle what governs the run (an open turn's preparation, a confirmed delivered batch, or else the wake);
 		// (b) run that wake preparation if needed;
-		// (c) reconcile `context.messages` with any model switch across a native-compaction boundary while
-		//     preserving messages staged for this request and not yet persisted;
-		// (d) run usage admission on the model the request goes to (reconciling again if fallback switches models).
+		// (c) run usage admission on the model the request goes to.
 		this.#detachUsageBeforeModelCall = this.agent.addBeforeModelCallHook((signal, context) =>
 			this.#admitModelCall(signal, context),
 		);
@@ -4738,7 +4732,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#maintenance = new SessionMaintenance(maintenanceHost);
 		this.addDisposer(
 			this.agent.addBeforeModelCallHook((_signal, context) =>
-				this.#maintenance.renderArchiveForModel(context.messages),
+				this.sessionManager.withHistoryAsync(() => this.#maintenance.renderArchiveForModel(context.messages)),
 			),
 		);
 		// A request waits for a model switch in progress, so the first request on the new model carries its prompt.
@@ -4775,11 +4769,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}),
 		);
 		// A move off a file another process writes copies the transcript into a sibling under a new id, which the
-		// conversation goes on in, as on every other copy.
+		// conversation goes on in, as on every other copy. A subagent transcript that follows its parent's copy names no
+		// moved-off id: its summaries follow the copy's journal here too, so a side request before the next model call
+		// reads them linked to it.
 		this.addDisposer(
 			this.sessionManager.onPersistenceNotice(notice => {
 				const from = this.sessionManager.movedOffSessionId(notice);
 				if (from) this.#followSessionCopy(from);
+				this.#maintenance.followJournalCopy();
 			}),
 		);
 		// A request past the cap mid-run stops the run before it is sent: no turn opens, nothing is billed. The gate is
@@ -7298,8 +7295,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// prepared for that run, with the handlers' answer of that moment.
 			this.#preparedRun = undefined;
 			this.#visibleCompactionPreview = undefined;
-			this.#activeLoopHistoryModel = undefined;
-			this.#activeLoopBaseMessages.clear();
 			if (this.#pendingWithdrawnBatchRestore) {
 				const pending = this.#pendingWithdrawnBatchRestore;
 				this.#pendingWithdrawnBatchRestore = undefined;
@@ -7310,8 +7305,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// turn: state-based lookups take over again.
 		if (event.type === "agent_start") {
 			this.#runEpoch++;
-			this.#activeLoopHistoryModel = this.model;
-			this.#activeLoopBaseMessages = new Set(this.agent.state.messages);
 			this.#agentRunStopState.deferredEnd = undefined;
 			stopState.hiddenContinuationEnd = undefined;
 			this.#agentRunStopState = {};
@@ -7338,9 +7331,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// turn) so planned-but-aborted or permission-denied calls never count,
 		// and only successful mutating tools tick — read-only exploration is
 		// not progress an agent could mark done.
-		if (event.type === "message_end") {
-			this.#activeLoopBaseMessages.add(event.message);
-		}
 		if (event.type === "message_end" && event.message.role === "toolResult") {
 			this.#todo.onToolResult(event.message.toolName, event.message.isError);
 		}
@@ -8394,9 +8384,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Single request admission point executed right before each model call:
 	 * 1. Settle what governs the run (an open turn's preparation, a confirmed delivered batch, or else the wake).
 	 * 2. Run wake preparation when no governing preparation is active for a continued run.
-	 * 3. Reconcile `context.messages` if preparation switched models across a native-compaction boundary, keeping
-	 *    every staged message not yet persisted to the session store.
-	 * 4. Run usage admission on the model the request actually goes to (and reconcile again if fallback switches).
+	 * 3. Run usage admission on the model the request actually goes to.
+	 * Nothing here rebuilds `context.messages`: a model chosen during the run serves from the next run, whose route hook
+	 * installs the history that route reads before its first request, and a refit of the running model goes on with the
+	 * messages the run holds.
 	 */
 	async #admitModelCall(signal: AbortSignal | undefined, context: AgentContext): Promise<void> {
 		if (this.#pendingWithdrawnBatchRestore) {
@@ -8409,72 +8400,63 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			signal?.throwIfAborted();
 			throw new DOMException("Session disposed before model call", "AbortError");
 		}
-		if (this.#activeLoopHistoryModel === undefined) {
-			this.#activeLoopHistoryModel = this.model;
-			this.#activeLoopBaseMessages = new Set(this.agent.state.messages);
-		}
 		const needsWake = this.#continueNeedsWakePreparation;
 		this.#continueNeedsWakePreparation = false;
-		try {
-			// Steps 1 & 2: run wake preparation if this continued run has no confirmed governing preparation
-			// (neither an open turn's preparation nor a confirmed delivered batch's).
-			if (needsWake && !this.#tools.turnPromptPrepared) {
-				const tail = context.messages.at(-1);
-				if (tail) {
-					const rollback: PreparationRollback = {
-						model: this.#requestedModel ?? this.model,
-						thinking: this.#models.snapshotThinkingState(),
-						retryFallback: this.#recovery.snapshotRetryFallbackState(),
-						writes: { start: { ...this.#stateWrites }, own: {} },
-					};
-					try {
-						for (let attempt = 0; attempt < AGENT_START_POLICY_MAX_ATTEMPTS; attempt++) {
-							if (this.#isDisposed) {
-								this.#preparedRun = undefined;
-								this.#tools.clearTurnSystemPromptOverride();
-								this.agent.abort("Session disposed");
-								signal?.throwIfAborted();
-								throw new DOMException("Session disposed during wake preparation", "AbortError");
-							}
-							if (this.#tools.turnPromptPrepared || signal?.aborted) break;
-							const preparation = await preparationWriteScope.run(rollback.writes, () =>
-								this.#prepareAgentStart(tail, "", undefined, this.#promptGeneration, signal, "direct", "wake"),
-							);
-							if (this.#isDisposed) {
-								this.#preparedRun = undefined;
-								this.#tools.clearTurnSystemPromptOverride();
-								this.agent.abort("Session disposed");
-								signal?.throwIfAborted();
-								throw new DOMException("Session disposed during wake preparation", "AbortError");
-							}
-							if (this.#tools.turnPromptPrepared) break;
-							if (preparationWriteScope.run(rollback.writes, () => preparation.commit()) !== undefined) break;
-							if (signal?.aborted) {
-								signal.throwIfAborted();
-								return;
-							}
-							if (attempt === AGENT_START_POLICY_MAX_ATTEMPTS - 1) {
-								throw new AgentStartPolicyChangedError();
-							}
+		// Steps 1 & 2: run wake preparation if this continued run has no confirmed governing preparation
+		// (neither an open turn's preparation nor a confirmed delivered batch's).
+		if (needsWake && !this.#tools.turnPromptPrepared) {
+			const tail = context.messages.at(-1);
+			if (tail) {
+				const rollback: PreparationRollback = {
+					model: this.#requestedModel ?? this.model,
+					thinking: this.#models.snapshotThinkingState(),
+					retryFallback: this.#recovery.snapshotRetryFallbackState(),
+					writes: { start: { ...this.#stateWrites }, own: {} },
+				};
+				try {
+					for (let attempt = 0; attempt < AGENT_START_POLICY_MAX_ATTEMPTS; attempt++) {
+						if (this.#isDisposed) {
+							this.#preparedRun = undefined;
+							this.#tools.clearTurnSystemPromptOverride();
+							this.agent.abort("Session disposed");
+							signal?.throwIfAborted();
+							throw new DOMException("Session disposed during wake preparation", "AbortError");
 						}
-					} catch (error) {
-						// A wake that throws or aborts leaves nothing it set itself behind: a handler's model switch,
-						// thinking level and retry-fallback change are rolled back, as for a queued batch.
-						if (!this.#isDisposed) await this.#rollBackPreparation(rollback);
-						throw error;
+						if (this.#tools.turnPromptPrepared || signal?.aborted) break;
+						const preparation = await preparationWriteScope.run(rollback.writes, () =>
+							this.#prepareAgentStart(tail, "", undefined, this.#promptGeneration, signal, "direct", "wake"),
+						);
+						if (this.#isDisposed) {
+							this.#preparedRun = undefined;
+							this.#tools.clearTurnSystemPromptOverride();
+							this.agent.abort("Session disposed");
+							signal?.throwIfAborted();
+							throw new DOMException("Session disposed during wake preparation", "AbortError");
+						}
+						if (this.#tools.turnPromptPrepared) break;
+						if (preparationWriteScope.run(rollback.writes, () => preparation.commit()) !== undefined) break;
+						if (signal?.aborted) {
+							signal.throwIfAborted();
+							return;
+						}
+						if (attempt === AGENT_START_POLICY_MAX_ATTEMPTS - 1) {
+							throw new AgentStartPolicyChangedError();
+						}
 					}
+				} catch (error) {
+					// A wake that throws or aborts leaves nothing it set itself behind: a handler's model switch,
+					// thinking level and retry-fallback change are rolled back, as for a queued batch.
+					if (!this.#isDisposed) await this.#rollBackPreparation(rollback);
+					throw error;
 				}
 			}
-		} finally {
-			// Step 3: reconcile history after any preparation model switch (wake or queued batch), preserving staged input.
-			await this.#reconcileLiveHistoryForModelSwitch(context);
 		}
 		if (this.#isDisposed) {
 			this.agent.abort("Session disposed");
 			signal?.throwIfAborted();
 			throw new DOMException("Session disposed before model call", "AbortError");
 		}
-		// Step 4: run usage admission on the model the request will actually go to, and refuse here.
+		// Step 3: run usage admission on the model the request will actually go to, and refuse here.
 		if (!cfgRetryUsageAwareFallback.get(this.settings)) return;
 		if (this.#usagePreflightReadyForNextModelCall) {
 			const checkedModel = this.#usagePreflightReadyModel;
@@ -8504,34 +8486,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			signal?.throwIfAborted();
 			throw new DOMException("Session disposed during usage preflight", "AbortError");
 		}
-		await this.#reconcileLiveHistoryForModelSwitch(context);
-	}
-
-	/**
-	 * Reconciles the running loop's `context.messages` after a model switch across a native-compaction boundary,
-	 * keeping every message staged for the outgoing request that is not yet persisted in the session store.
-	 */
-	async #reconcileLiveHistoryForModelSwitch(context: AgentContext): Promise<void> {
-		await this.sessionManager.withHistoryBeforeWrite(
-			guard => {
-				if (this.model !== this.#activeLoopHistoryModel && !this.sessionManager.isHistoryLoaded()) {
-					this.#providerBoundary.readsOtherCompaction(guard, this.#activeLoopHistoryModel, this.model);
-				}
-				return undefined;
-			},
-			guard => {
-				const currentModel = this.model;
-				if (
-					currentModel !== this.#activeLoopHistoryModel &&
-					this.#providerBoundary.readsOtherCompaction(guard, this.#activeLoopHistoryModel, currentModel)
-				) {
-					const staged = context.messages.filter(message => !this.#activeLoopBaseMessages.has(message));
-					replaceLiveMessages(context.messages, [...this.agent.state.messages, ...staged]);
-					this.#activeLoopBaseMessages = new Set(this.agent.state.messages);
-				}
-				this.#activeLoopHistoryModel = currentModel;
-			},
-		);
 	}
 
 	async #runAgentContinue(
@@ -12289,7 +12243,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * and the images go out as that model reads them.
 	 */
 	async convertMessagesToLlm(messages: AgentMessage[], signal?: AbortSignal, model = this.model): Promise<Message[]> {
-		const readable = model ? await this.#maintenance.messagesForModel(messages, model) : messages;
+		const readable = model
+			? await this.sessionManager.withHistoryAsync(() => this.#maintenance.messagesForModel(messages, model))
+			: messages;
 		return filterAppendOnlyMessages(
 			await this.#providerBoundary.convertMessagesToLlm(readable, signal, model),
 			model,
@@ -15087,6 +15043,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			openPlanReview: async () => false,
 			getContextUsage: () => this.getContextUsage(),
 			getAsyncJobSnapshot: () => this.getAsyncJobSnapshot(),
+			backgroundToolCall: () => undefined,
 			waitForIdle: () => this.waitForIdle(),
 			newSession: async options => {
 				const success = await this.newSession({ parentSession: options?.parentSession });
@@ -18603,6 +18560,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
+	/** Records the `--restore` boundary when the top-level session becomes active on another transcript. */
+	#recordActivation(): void {
+		if (this.#agentKind === "main") recordSessionActivation(this.sessionManager);
+	}
+
 	/**
 	 * Start a new session, optionally with initial messages and parent tracking.
 	 * Clears all messages and starts a new session.
@@ -18657,6 +18619,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					...options,
 					additionalDirectories: cfgWorkspaceAdditionalDirectories.get(this.settings),
 				});
+				this.#recordActivation();
 				this.#bash.markSessionTransition(bashTransition);
 				// The new session owns the transcript from here, so the previous
 				// conversation's advisor spend is retired with it. Clearing at the commit
@@ -18838,6 +18801,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				forkResult = await this.sessionManager.fork();
 			} catch (error) {
 				this.#bash.finishSessionTransition(bashTransition, false);
+				// A fork whose file failed to publish has still taken up the copy's journal, which this conversation
+				// goes on in.
+				this.#maintenance.followJournalCopy();
 				throw error;
 			}
 			if (!forkResult) {
@@ -18866,6 +18832,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#advisors.reattachRecorderFeeds();
 			advisorRecordersDetached = false;
 			await this.#memory.resetContextForNewTranscript();
+			this.#recordActivation();
 
 			// Emit session_switch event with reason "fork" to hooks
 			if (this.#extensionRunner) {
@@ -19806,7 +19773,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#syncAppendOnlyContext(model);
 
 		try {
-			await this.#maintenance.renderArchiveForModel(undefined, isCurrent);
+			await this.sessionManager.withHistoryAsync(() =>
+				this.#maintenance.renderArchiveForModel(undefined, isCurrent),
+			);
 		} catch (error) {
 			logger.warn("snapcompact archive view after model change failed", { error: String(error) });
 		}
@@ -21004,6 +20973,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						}),
 				},
 			});
+			// A target read from its newest compaction on answers its readers from the states its resume record
+			// stored: admit them as an open does, which reads the history before the cut when they no longer serve.
+			await this.sessionManager.admitHistory();
 			this.#bash.markSessionTransition(bashTransition);
 			const newCwd = this.sessionManager.getCwd();
 			const recordedCwd = this.sessionManager.getRecordedCwd() ?? previousSessionState.cwd;
@@ -21035,8 +21007,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#syncAgentSessionId(undefined, false);
 			this.#memory.rekeyForCurrentSessionId();
 
-			// A target read from its newest compaction on reads the entries before the cut only when a context built
-			// for the model that reads it needs them: these builds are the reads that can ask for them.
+			// The context the model reads can start before the cut of a target read from its newest compaction on
+			// (a model that cannot replay that compaction reads an older one): the build reads that history if so.
 			let sessionContext = await this.sessionManager.withHistory(() => this.buildDisplaySessionContext());
 			// So can the usage totals: the cost gate reads them synchronously, after the outgoing session's jobs are cancelled.
 			await this.sessionManager.withHistory(() => this.sessionManager.readReducer(usageReducer));
@@ -21289,6 +21261,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (options?.onModelFallback) options.onModelFallback(modelFallbackWarning);
 				else this.emitNotice("warning", modelFallbackWarning);
 			}
+			if (switchingToDifferentSession) this.#recordActivation();
 			return true;
 		} catch (error) {
 			// A switch an OMP_SESSION_EXCLUSIVE=1 stop refused changed nothing in the manager, which holds the stopped
@@ -21508,10 +21481,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * (a whole-session fork, a fork or branch at an entry, a `/btw` branch, a move off a file another process writes):
 	 * every copy path follows it the same way. The records of a change the prompt withholds follow it
 	 * ({@link SessionTools.followTranscriptCopy}), and, where `imageDrops` holds the image drops the session
-	 * recorded before a copy of part of it, those of the conversations the copy holds ({@link carryImageDrops}).
+	 * recorded before a copy of part of it, those of the conversations the copy holds ({@link carryImageDrops}). The
+	 * conversation's compaction summaries are linked to the copy's journal ({@link SessionMaintenance.followJournalCopy}).
 	 */
 	#followSessionCopy(fromSessionId: string, imageDrops?: ReadonlyMap<string, RecordedImageDrop>): void {
 		this.#tools.followTranscriptCopy(fromSessionId);
+		this.#maintenance.followJournalCopy();
 		if (imageDrops && imageDrops.size > 0) {
 			const messages = this.#providerBoundary.buildDisplaySessionContext(this.model).messages;
 			carryImageDrops(this.sessionManager, imageDrops, convertToLlm(messages));
@@ -21595,6 +21570,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					imageDrops = recordedImageDrops(this.sessionManager.getEntries());
 					this.sessionManager.createBranchedSession(leafId, { copyArtifacts: options?.copyArtifacts });
 				}
+				this.#recordActivation();
 				this.#bash.markSessionTransition(bashTransition);
 				this.#advisors.clearCost();
 				sessionTransitioned = true;
@@ -21746,6 +21722,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#promptGeneration++;
 				imageDrops = recordedImageDrops(this.sessionManager.getEntries());
 				this.sessionManager.createBranchedSession(leafId);
+				this.#recordActivation();
 				this.#bash.markSessionTransition(bashTransition);
 				this.#advisors.clearCost();
 				sessionTransitioned = true;
