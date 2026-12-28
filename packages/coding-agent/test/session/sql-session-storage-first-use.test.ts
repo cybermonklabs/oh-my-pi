@@ -13,6 +13,7 @@
 
 import { SQL } from "bun";
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import { runInNewContext } from "node:vm";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { SessionOpenAttempt, SessionOpenRefusal } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import { resolveSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage-config";
@@ -438,12 +439,15 @@ describe("a blob repeats the description of the opening it waited on, and of no 
 		}, 30_000);
 	}
 
-	for (const mode of [
+	for (const [mode, describer] of [
 		"an immediate rejection",
 		"a synchronous throw",
 		"a synchronous throw of the same error",
-	] as const) {
-		it(`gives a blob the words of the opening it waited on while another waiter retries with ${mode}`, async () => {
+	].flatMap(mode => [
+		[mode, "a fresh description for each opening"] as const,
+		[mode, "one description object it updates for each opening"] as const,
+	])) {
+		it(`gives a blob the words of the opening it waited on while another waiter retries with ${mode}, given ${describer}`, async () => {
 			const reached = Promise.withResolvers<void>();
 			const fifth = Promise.withResolvers<never>();
 			const sixth = Promise.withResolvers<never>();
@@ -472,10 +476,15 @@ describe("a blob repeats the description of the opening it waited on, and of no 
 				},
 				transaction: () => Promise.reject(new Error("an unexpected transaction")),
 			};
-			const storage = SqlSessionStorage.createOnFirstUse({ client, claims: true }, err => ({
-				error: toError(err),
-				words: `OPENING ${++openings}`,
-			}));
+			// One object the describer updates in place for every call, or a fresh one each call: the run
+			// must keep the words returned for it either way.
+			const reused: SessionOpenRefusal = { error: new Error("not described yet"), words: "" };
+			const storage = SqlSessionStorage.createOnFirstUse({ client, claims: true }, err => {
+				const described = describer === "a fresh description for each opening" ? { ...reused } : reused;
+				described.error = toError(err);
+				described.words = `OPENING ${++openings}`;
+				return described;
+			});
 			// Watch for the blob joining one run of the open, without changing it or scheduling work in it.
 			const attempts = storage.pendingOpenAttempt.bind(storage);
 			const watch: { run?: SessionOpenAttempt } = {};
@@ -513,5 +522,33 @@ describe("a blob repeats the description of the opening it waited on, and of no 
 			expect(error.cause).toBe(sixthRefusal);
 			expect(error.message).toBe(`${blobFailure(storage, hash)}: OPENING 6`);
 		}, 30_000);
+	}
+
+	for (const realm of ["this realm", "another realm"] as const) {
+		for (const describer of ["returns the error itself", "returns a description of it"] as const) {
+			it(`takes an error from ${realm} that a describer ${describer} as the refusal, not as a description`, async () => {
+				// `node:vm` gives a native Error whose constructor is another realm's: not `instanceof Error`.
+				const refusal: Error =
+					realm === "this realm" ? new Error(PLANTED) : runInNewContext(`new Error(${JSON.stringify(PLANTED)})`);
+				// A control: the realm really differs, and `toError` keeps the error as it is.
+				expect(refusal instanceof Error).toBe(realm === "this realm");
+				expect(toError(refusal)).toBe(refusal);
+				const storage = alwaysRefusing(
+					refusal,
+					describer === "returns the error itself"
+						? toError
+						: err => ({ error: toError(err), words: "DESCRIBED" }),
+				);
+				expect(await rejection(storage.pendingOpen() ?? Promise.resolve())).toBe(refusal);
+				const { error, hash } = await failedBlob(storage);
+				expect(error.cause).toBe(refusal);
+				expect(error.message).toBe(
+					describer === "returns a description of it"
+						? `${blobFailure(storage, hash)}: DESCRIBED`
+						: blobFailure(storage, hash),
+				);
+				expect(error.message).not.toContain(SENTINEL);
+			}, 30_000);
+		}
 	}
 });

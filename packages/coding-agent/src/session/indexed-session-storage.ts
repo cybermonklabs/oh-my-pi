@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { ConcatSink, isEnoent, logger, toError } from "@oh-my-pi/pi-utils";
+import { ConcatSink, isEnoent, isError, logger, toError } from "@oh-my-pi/pi-utils";
 import { mapWithConcurrencyLimitAllSettled } from "../task/parallel";
 import { encodeLines, type FullBody, FullBodies } from "./session-body";
 import {
@@ -1124,11 +1124,15 @@ export class IndexedSessionStorage implements SessionStorage {
 			} catch (err) {
 				// The description comes from THIS call of the describer, for THIS run of the open, and is
 				// kept on the run its waiters hold. A describer that throws here describes nothing, and
-				// nothing of what it threw is repeated.
+				// nothing of what it threw is repeated. An error from another realm is still an error, not a
+				// description: `instanceof Error` would miss it and throw its missing `.error`.
 				const described = describeFailure(err);
-				if (described instanceof Error) throw described;
-				attempt.refusal = described;
-				throw described.error;
+				if (isError(described)) throw described;
+				// Copied out, not kept: a describer may hand back one object and update it for every call,
+				// and a run's words must stay the ones returned for that run.
+				const { error, words } = described;
+				attempt.refusal = { error, words };
+				throw error;
 			}
 		};
 	}
