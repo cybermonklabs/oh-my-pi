@@ -373,7 +373,6 @@ fn run_program(
 		label.push_str(&arg.as_ref().to_string_lossy());
 	}
 	let mut cmd = Command::new(program);
-	crate::git_process::clear_local_git_env(&mut cmd);
 	cmd.arg("-C").arg(cwd).args(args);
 	run_command(cmd, &label, stdin, limits, spawn).map_err(|failure| match failure {
 		RunFailure::Spawn(err) if err.kind() == io::ErrorKind::NotFound => IsoError::unavailable(
