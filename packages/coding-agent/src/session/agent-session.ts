@@ -651,6 +651,7 @@ import {
 } from "./session-tools";
 import { promptCacheModelKey, resolveKimiApiFormat, resolveWebsocketPreference } from "./settings-stream-fn";
 import type { ShakeMode, ShakeResult } from "./shake-types";
+import type { UnleasedResumeConsent } from "./session-storage";
 import { SESSION_OPEN_CLAIM_WAIT_MS } from "./sql-session-storage";
 import { ProviderFallbackRecord } from "./provider-fallback-record";
 import { carryImageDrops, type RecordedImageDrop, recordedImageDrops } from "./provider-image-budget";
@@ -20361,9 +20362,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			onModelFallback?: (warning: string) => void;
 			/**
 			 * The call's explicit opt-in to resume the target on a store that takes no ownership lease (Redis, a module's
-			 * store). Without it such a switch is refused (`SessionStoreUnleasedError`) and the session stays.
+			 * store): `true` for whatever session the target holds, or a session id for that session alone (the TUI
+			 * picker passes the id the person confirmed). Without it such a switch is refused
+			 * (`SessionStoreUnleasedError`) and the session stays.
 			 */
-			allowUnleasedResume?: boolean;
+			allowUnleasedResume?: UnleasedResumeConsent;
 		},
 	): Promise<boolean> {
 		const queued = this.#enterSessionTransition(() => this.switchSession(sessionPath, options));

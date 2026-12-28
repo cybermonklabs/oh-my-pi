@@ -1,6 +1,7 @@
 /**
- * The TUI's `/resume <id>` has no per-call opt-in: on a session store that takes no ownership lease (Redis) it is
- * refused, the current session stays, and the error says how to resume the session anyway (the CLI flag).
+ * The TUI's `/resume` on a session store that takes no ownership lease (Redis) asks the person first: another
+ * process may write the session while this one does. A yes resumes that one session, with an opt-in scoped to its
+ * id; a no keeps the current session and writes nothing. A store that leases never asks.
  *
  * `/restart` relaunches this process with the launch argv, and the launch's `--allow-unleased-resume` is the
  * person's consent to one session, not a setting of the process: the relaunch carries it only when the session it
@@ -19,7 +20,12 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { defaultSessionStorage, setDefaultSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import {
+	defaultSessionStorage,
+	FileSessionStorage,
+	type SessionStorage,
+	setDefaultSessionStorage,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import * as natives from "@oh-my-pi/pi-natives";
 import { getConfigRootDir, postmortem, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
@@ -42,61 +48,115 @@ afterEach(async () => {
 	resetSettingsForTest();
 });
 
-describe.skipIf(!REDIS_URL)("/resume <id> on a store that takes no ownership lease", () => {
-	it("is refused, keeps the current session, and says how to resume it with the CLI flag", async () => {
+/** An interactive mode on a fresh session in `storage`, beside a stored session `id` at `target` it can resume. */
+async function pickerOn(storage: SessionStorage, tempDir: TempDir) {
+	setDefaultSessionStorage(storage);
+	resetSettingsForTest();
+	await Settings.init({ inMemory: true, cwd: tempDir.path() });
+	const settings = Settings.isolated({ "compaction.enabled": false });
+	const authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
+	cleanups.push(() => authStorage.close());
+	const modelRegistry = new ModelRegistry(authStorage);
+	const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
+	if (!model) throw new Error("Expected claude-sonnet-4-5 to exist in registry");
+
+	const sessionDir = tempDir.join("sessions");
+	const id = Bun.randomUUIDv7();
+	const target = path.join(sessionDir, `2026-11-17T00-00-00-000Z_${id}.jsonl`);
+	storage.ensureDirSync(sessionDir);
+	await storage.writeText(target, transcript(id, "stored", tempDir.path()));
+	await storage.drain();
+
+	const session = new AgentSession({
+		agent: new core.Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
+		sessionManager: SessionManager.create(tempDir.path(), sessionDir, storage),
+		settings,
+		modelRegistry,
+		toolRegistry: new Map(),
+		rebuildSystemPrompt: async () => ({ systemPrompt: ["Test"] }),
+	});
+	cleanups.push(() => session.dispose());
+	const mode = new InteractiveMode(session, "test");
+	vi.spyOn(mode, "addMessageToChat").mockReturnValue([]);
+	vi.spyOn(mode, "ensureLoadingAnimation").mockImplementation(() => {});
+	vi.spyOn(mode.settings, "flush").mockResolvedValue(undefined);
+	mode.ui.requestRender = vi.fn();
+	const showError = vi.spyOn(mode, "showError");
+	const switches = vi.spyOn(session, "switchSession");
+	return { session, mode, showError, switches, id, target, body: transcript(id, "stored", tempDir.path()) };
+}
+
+describe.skipIf(!REDIS_URL)("/resume on a store that takes no ownership lease", () => {
+	async function redisPicker() {
 		const tempDir = TempDir.createSync("@pi-resume-leaseless-");
 		cleanups.push(() => tempDir.remove());
 		const client = new RedisClient(REDIS_URL);
-		cleanups.push(() => client.close());
 		const storage = await RedisSessionStorage.create({
 			client,
 			prefix: `omp-resume-leaseless:${crypto.randomUUID()}:`,
 		});
-		setDefaultSessionStorage(storage);
-
-		resetSettingsForTest();
-		await Settings.init({ inMemory: true, cwd: tempDir.path() });
-		const settings = Settings.isolated({ "compaction.enabled": false });
-		const authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
-		cleanups.push(() => authStorage.close());
-		const modelRegistry = new ModelRegistry(authStorage);
-		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected claude-sonnet-4-5 to exist in registry");
-
-		const sessionDir = tempDir.join("sessions");
-		const id = Bun.randomUUIDv7();
-		const target = path.join(sessionDir, `2026-11-17T00-00-00-000Z_${id}.jsonl`);
-		storage.ensureDirSync(sessionDir);
-		await storage.writeText(target, transcript(id, "stored", tempDir.path()));
-		await storage.drain();
-
-		const session = new AgentSession({
-			agent: new core.Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
-			sessionManager: SessionManager.create(tempDir.path(), sessionDir, storage),
-			settings,
-			modelRegistry,
-			toolRegistry: new Map(),
-			rebuildSystemPrompt: async () => ({ systemPrompt: ["Test"] }),
+		cleanups.push(async () => {
+			await storage.drain().catch(() => undefined);
+			client.close();
 		});
-		cleanups.push(() => session.dispose());
-		const mode = new InteractiveMode(session, "test");
-		vi.spyOn(mode, "addMessageToChat").mockReturnValue([]);
-		vi.spyOn(mode, "ensureLoadingAnimation").mockImplementation(() => {});
-		vi.spyOn(mode.settings, "flush").mockResolvedValue(undefined);
-		mode.ui.requestRender = vi.fn();
-		const showErrorSpy = vi.spyOn(mode, "showError");
+		return { storage, ...(await pickerOn(storage, tempDir)) };
+	}
+
+	it("asks first, and a no keeps the current session and writes nothing", async () => {
+		const { session, mode, showError, switches, id, target, body, storage } = await redisPicker();
+		const confirm = vi.spyOn(mode, "showHookConfirm").mockResolvedValue(false);
 		const before = { id: session.sessionManager.getSessionId(), file: session.sessionFile };
 
 		expect(await executeBuiltinSlashCommand(`/resume ${id}`, { ctx: mode })).toBe(true);
 
-		expect(showErrorSpy).toHaveBeenCalledWith(
-			`Session ${id} cannot be resumed: its session store takes no ownership lease, so another omp process could ` +
-				`write the same session. To open it anyway, pass --allow-unleased-resume to the command that opens ` +
-				`it, or set allowUnleasedResume to true in the RPC command, the ACP request's _meta or the SDK call. ` +
-				`Each command that opens a session names the flag in its own help.`,
+		expect(confirm).toHaveBeenCalledTimes(1);
+		expect(confirm.mock.calls[0]?.[0]).toBe("Resume Session");
+		expect(confirm.mock.calls[0]?.[1]).toContain(
+			`Session ${id} is kept in a session store that takes no ownership lease`,
 		);
+		expect(confirm.mock.calls[0]?.[1]).toContain("another omp process may write to it");
+		expect(switches).not.toHaveBeenCalled();
+		expect(showError).not.toHaveBeenCalled();
 		expect({ id: session.sessionManager.getSessionId(), file: session.sessionFile }).toEqual(before);
-		expect(await storage.readText(target)).toBe(transcript(id, "stored", tempDir.path()));
+		expect(await storage.readText(target)).toBe(body);
+	});
+
+	it("resumes on a yes, with an opt-in for that one session", async () => {
+		const { session, mode, showError, switches, id, target } = await redisPicker();
+		const confirm = vi.spyOn(mode, "showHookConfirm").mockResolvedValue(true);
+
+		expect(await executeBuiltinSlashCommand(`/resume ${id}`, { ctx: mode })).toBe(true);
+
+		expect(confirm).toHaveBeenCalledTimes(1);
+		expect(showError).not.toHaveBeenCalled();
+		// `switchSession` enters a session transition by calling itself again, so a switch is one or two calls.
+		expect(switches).toHaveBeenCalled();
+		for (const [sessionPath, options] of switches.mock.calls) {
+			expect(sessionPath).toBe(target);
+			expect(options?.allowUnleasedResume).toBe(id);
+		}
+		expect({ id: session.sessionManager.getSessionId(), file: session.sessionFile }).toEqual({ id, file: target });
+		expect(session.sessionManager.resumedWithUnleasedConsent()).toBe(true);
+	});
+});
+
+describe("/resume on a store that leases", () => {
+	it("never asks, and resumes the session", async () => {
+		const tempDir = TempDir.createSync("@pi-resume-leased-");
+		cleanups.push(() => tempDir.remove());
+		const { session, mode, showError, switches, id, target } = await pickerOn(new FileSessionStorage(), tempDir);
+		const confirm = vi.spyOn(mode, "showHookConfirm").mockResolvedValue(false);
+
+		expect(await executeBuiltinSlashCommand(`/resume ${id}`, { ctx: mode })).toBe(true);
+
+		expect(confirm).not.toHaveBeenCalled();
+		expect(showError).not.toHaveBeenCalled();
+		expect(switches).toHaveBeenCalled();
+		for (const [sessionPath, options] of switches.mock.calls) {
+			expect(sessionPath).toBe(target);
+			expect(options?.allowUnleasedResume).toBeUndefined();
+		}
+		expect({ id: session.sessionManager.getSessionId(), file: session.sessionFile }).toEqual({ id, file: target });
 	});
 });
 
