@@ -67,6 +67,7 @@ import type { EditModeSetting } from "../edit/settings";
 import type { AgentSessionEvent } from "./agent-session-events";
 import type { ResetRecoveryResult } from "./codex-auto-reset";
 import { copyCompactionSummaryEntry } from "./compaction-summary-entry";
+import type { ContinuationClaim, ContinuationRequest } from "./continuation-sources";
 import { createTurnAbortRecord } from "./exit-diagnostics";
 import type { UsageFallbackConfirmation, UsageFallbackConfirmer } from "./agent-session-types";
 import { isModelCooldownHold } from "./model-cooldown-guard";
@@ -602,19 +603,18 @@ export interface TurnRecoveryHost {
 		content: string;
 		details?: Record<string, unknown>;
 	}): Promise<void>;
-	scheduleAgentContinue(options: {
-		source: string;
-		delayMs?: number;
-		generation?: number;
-		shouldContinue?: () => boolean;
-		/** The continuation was skipped (`reason`, the scheduler's): one of its terminal callbacks, called once. */
-		onSkip?: (reason?: string) => void;
-		onError?: (error: unknown) => void;
-		/** The continuation's claim ran to its end: its third terminal callback. */
-		onCompleted?: () => void;
-		/** Called with the ordinal of the run the continuation claims the agent with ({@link Agent.eventOrdinal}). */
-		onRunClaimed?: (runOrdinal: number) => void;
-	}): void;
+	scheduleAgentContinue(
+		options: ContinuationRequest<{
+			delayMs?: number;
+			generation?: number;
+			shouldContinue?: () => boolean;
+			/** The continuation was skipped (`reason`, the scheduler's): one of its terminal callbacks, called once. */
+			onSkip?: (reason?: string) => void;
+			onError?: (error: unknown) => void;
+			/** The continuation's claim ran to its end: its third terminal callback. */
+			onCompleted?: () => void;
+		}>,
+	): void;
 	waitForSessionMessagePersistence(message: AgentMessage): Promise<void>;
 	appendSessionMessage(message: AssistantMessage): void;
 	persistedAssistantEntryId(message: AssistantMessage): string | undefined;
@@ -1908,10 +1908,8 @@ export class TurnRecovery {
 	 * still holds it, so a context rebuilt from the session keeps it, and the
 	 * reminder after it, too.
 	 * Bounded per prompt; past the cap the error surfaces as before.
-	 * `end` is the end routine that routes the turn: the continuation's run takes
-	 * the retry attempt it holds ({@link #carryAttempt}).
 	 */
-	handleMalformedFunctionCallStop(message: AssistantMessage, end?: number): boolean {
+	handleMalformedFunctionCallStop(message: AssistantMessage): boolean {
 		if (message.stopReason !== "error") return false;
 		const id = this.#classifyRetryMessage(message);
 		if (!AIError.is(id, AIError.Flag.MalformedFunctionCall)) {
@@ -1946,7 +1944,6 @@ export class TurnRecovery {
 		this.#host.scheduleAgentContinue({
 			source: "malformed-function-call-retry",
 			generation: this.#host.promptGeneration(),
-			onRunClaimed: this.#carryAttempt(end),
 		});
 		return true;
 	}
@@ -1969,10 +1966,8 @@ export class TurnRecovery {
 	 * is no executed side effect whose resumption policy it could change. So does a
 	 * Codex native-lane steer rejection: the server dropped the response over our
 	 * own `response.steer`, and the rejected steer drains as ordinary input next.
-	 * `end` is the end routine that routes the turn: the continuation's run takes
-	 * the retry attempt it holds ({@link #carryAttempt}).
 	 */
-	handleCommittedTextStreamStall(message: AssistantMessage, end?: number): boolean {
+	handleCommittedTextStreamStall(message: AssistantMessage): boolean {
 		// Only a failure is classified: classification writes `errorId` onto the
 		// reply, and a completed turn's reply is already stored without one. A
 		// steer rejection is a failure by its text, whatever its stop reason.
@@ -2023,7 +2018,6 @@ export class TurnRecovery {
 		this.#host.scheduleAgentContinue({
 			source: "stream-stall-continue",
 			generation: this.#host.promptGeneration(),
-			onRunClaimed: this.#carryAttempt(end),
 		});
 		return true;
 	}
@@ -2805,7 +2799,6 @@ export class TurnRecovery {
 		this.#host.scheduleAgentContinue({
 			source: "empty-stop-retry",
 			generation: this.#host.promptGeneration(),
-			onRunClaimed: this.#carryAttempt(end),
 		});
 		return "continue";
 	}
@@ -2818,15 +2811,30 @@ export class TurnRecovery {
 	}
 
 	/**
-	 * The `onRunClaimed` of a continuation that end `end` schedules to carry on its turn (an empty-stop, malformed-call,
-	 * stream-stall or unexpected-stop retry): the run the continuation claims the agent with takes the retry attempt
-	 * the end holds, if one is open (`successor-claimed`), whether or not that run's request reports that it left. That
-	 * run's end then decides, the retry budget stays the attempt's, and a cap closes the attempt once. Without it, a run
-	 * whose request never reports leaves the attempt with the end that scheduled it, and the attempt closes twice.
+	 * What the run that serves continuation `request` takes as it claims the agent, read as the request is scheduled
+	 * ({@link ContinuationRequest}): the claim it states, then, scheduled within the scope of an end routine (or the
+	 * resume of one), the attempt that end holds. A retry's continuation takes the attempt its policy began (`claimed`).
+	 * A continuation held for an end (a TTSR interruption's child), and every continuation scheduled within an end's
+	 * scope, take the attempt that end, or the handoff it left, holds (`successor-claimed`, with that end's token),
+	 * whether or not the run's request reports that it left. Each step keeps its own guards (an open attempt that owner
+	 * holds, a run newer than every holder, a live run), so a claim of an end that holds nothing changes nothing. Without
+	 * the scope's claim, a run whose request never reports leaves the attempt with the end that scheduled it: the end's
+	 * handoff closes it when the continuation's work ends while the run goes on, and the attempt publishes a second end.
 	 */
-	#carryAttempt(end: number | undefined): ((run: number) => void) | undefined {
-		if (end === undefined) return undefined;
-		return run => this.#step({ type: "successor-claimed", token: end, run });
+	continuationClaim(request: { readonly claim?: ContinuationClaim }): (run: number) => void {
+		const scope = this.currentEnd;
+		const stated = request.claim;
+		return run => {
+			if (stated !== undefined && stated !== "none") {
+				if ("retryAttempt" in stated) {
+					this.#step({ type: "claimed", attempt: stated.retryAttempt, run });
+				} else {
+					const held = stated.heldFor();
+					if (held !== undefined) this.#step({ type: "successor-claimed", token: held, run });
+				}
+			}
+			if (scope !== undefined) this.#step({ type: "successor-claimed", token: scope, run });
+		};
 	}
 
 	async #handleUnexpectedAssistantStop(assistantMessage: AssistantMessage, end?: number): Promise<boolean> {
@@ -2917,7 +2925,6 @@ export class TurnRecovery {
 		this.#host.scheduleAgentContinue({
 			source: "unexpected-stop-retry",
 			generation: this.#host.promptGeneration(),
-			onRunClaimed: this.#carryAttempt(end),
 		});
 		return true;
 	}
@@ -5694,9 +5701,7 @@ export class TurnRecovery {
 				delayMs: 1,
 				generation,
 				// The run this continuation claims the agent with owns the attempt.
-				onRunClaimed: run => {
-					this.#step({ type: "claimed", attempt, run });
-				},
+				claim: { retryAttempt: attempt },
 				shouldContinue: () => this.#ownership.owns(continuation) && !retryAbortController.signal.aborted,
 				onSkip: reason =>
 					ended("was skipped", (settled, context) => {
@@ -6106,6 +6111,8 @@ export class TurnRecovery {
 			source: "manual-retry",
 			delayMs: 1,
 			generation: this.#host.promptGeneration(),
+			// An operator's retry: the attempt still open closed above, and the turn starts a fresh one.
+			claim: "none",
 		});
 
 		return true;

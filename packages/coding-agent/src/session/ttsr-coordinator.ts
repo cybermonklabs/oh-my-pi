@@ -29,6 +29,7 @@ import ttsrInterruptTemplate from "../prompts/system/ttsr-interrupt.md" with { t
 import ttsrToolReminderTemplate from "../prompts/system/ttsr-tool-reminder.md" with { type: "text" };
 import ttsrWarningTemplate from "../prompts/system/ttsr-warning.md" with { type: "text" };
 import type { AgentSessionEvent } from "./agent-session-events";
+import type { ContinuationRequest } from "./continuation-sources";
 import { escapeHarnessTags } from "./harness-tags";
 import type { CustomMessage } from "./messages";
 import type { SessionManager } from "./session-manager";
@@ -47,8 +48,7 @@ const JUDGED_SETTLE_TIMEOUT_MS = 5_000;
 const PARTIAL_CHECK: TtsrCheckOptions = { final: false };
 const FINAL_CHECK: TtsrCheckOptions = { final: true };
 
-interface TtsrContinueOptions {
-	source: string;
+type TtsrContinueOptions = ContinuationRequest<{
 	delayMs?: number;
 	generation?: number;
 	shouldContinue?: () => boolean;
@@ -58,7 +58,7 @@ interface TtsrContinueOptions {
 	onCompleted?: () => void;
 	/** The child's claim boundary: false claims nothing, as a skip (its follow-up work was cancelled). */
 	mayClaim?: () => boolean;
-}
+}>;
 
 /**
  * A TTSR interruption's follow-up work: the delayed task that drops the interrupted turn and schedules the child
@@ -602,6 +602,8 @@ export class TtsrCoordinator {
 			source: "ttsr-injection",
 			delayMs: 1,
 			generation: this.#host.promptGeneration(),
+			// A rule's deferred reminder, queued as follow-up input: new input, not a turn carried on.
+			claim: "none",
 			onSkip: reason => {
 				if (reason !== "should-continue-false") releaseReservation();
 			},
@@ -871,6 +873,9 @@ export class TtsrCoordinator {
 							generation,
 							// Its follow-up work cancelled with the handoff (a receipt bound later included) claims nothing.
 							mayClaim: () => !this.#receiptCancelled(interruption.childReceipt),
+							// It carries on the interrupted run's turn outside every end's scope: the run that serves it
+							// takes the attempt of the end it is bound to, read as that run claims the agent.
+							claim: { heldFor: () => interruption.boundTo },
 							onSkip: childEnded,
 							onError: childEnded,
 							onCompleted: childEnded,

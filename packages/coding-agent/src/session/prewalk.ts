@@ -25,6 +25,7 @@ import {
 import type { PlanProposalHandler } from "../tools/resolve";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import type { PlanYolo, Prewalk } from "./agent-session-types";
+import type { NewRunSource } from "./continuation-sources";
 import { PREWALK_PLAN_MESSAGE_TYPE } from "./messages";
 import { PREWALK_MODEL_CHANGE_ROLE } from "./session-entries";
 import type { SessionManager } from "./session-manager";
@@ -109,7 +110,7 @@ export interface PrewalkCoordinatorHost {
 	 * the hand-off target as its serving route without mutating the run that made the hand-off. `source` names the
 	 * continuation.
 	 */
-	continueInNewRun(source: string): void;
+	continueInNewRun(source: NewRunSource): void;
 }
 
 type AutoPrewalkMode = "off" | "suggest" | "on";
