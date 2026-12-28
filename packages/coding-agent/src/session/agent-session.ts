@@ -2251,7 +2251,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#postPromptTasksAbortController = new AbortController();
 	/**
 	 * Cancels each turn's pre-dispatch setup (memory-backend auto-recall and other awaited
-	 * preparation in {@link #prepareAgentStart}) when {@link abort} runs. Bumping
+	 * preparation in {@link #prepareAgentStart}) when {@link abort} runs, and where {@link #doDispose}
+	 * aborts the running turn. Bumping
 	 * {@link #promptGeneration} only makes the cooperative `isCurrent()` checks return false; a
 	 * blocking network recall cannot observe that until it resolves, so Esc would otherwise stall
 	 * for the full recall timeout (issue #12668). Setups can overlap (a prompt, a hidden next-turn
@@ -2259,6 +2260,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * message), so each keeps its own controller here while it runs.
 	 */
 	readonly #turnSetupAbortControllers = new Set<AbortController>();
+	/**
+	 * The reason the dispose ends the session's turns with, set where {@link #doDispose} aborts the running one. From
+	 * then on no turn starts: a setup still running commits nothing, and one that begins later begins cancelled
+	 * ({@link #beginTurnSetup}), so none sends a request from the closing session, and the dispose's drain has no answer
+	 * of one to wait for.
+	 */
+	#disposeAbortReason: string | DOMException | undefined;
 	/**
 	 * Deferred UI/RPC MCP discovery still in flight (see `sdk.ts`). A turn waits on it,
 	 * bounded, so its system prompt already carries the MCP routes and instructions;
@@ -3084,8 +3092,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let turnError: unknown;
 		let delivery: IdleDelivery | undefined;
 		let prepared = false;
-		const setupAbort = new AbortController();
-		this.#turnSetupAbortControllers.add(setupAbort);
+		const setupAbort = this.#beginTurnSetup();
 		this.#runningIrcWakes.add(records);
 		void (async () => {
 			try {
@@ -11110,6 +11117,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			: cutsTurnOff(options.reason)
 				? INTERRUPTED_TURN_ERROR
 				: plainTurnAbortReason("cutOff");
+		// A turn still in preparation has sent nothing: end it with the running turn, as an abort does, so it sends no
+		// request after this abort and the drain below has no answer of it to wait for. Here, not in beginDispose(): a
+		// turn admitted before the dispose runs until this point.
+		this.#disposeAbortReason = abortReason;
+		for (const controller of this.#turnSetupAbortControllers) controller.abort(abortReason);
 		const postPromptDrain = this.#cancelPostPromptTasks(abortReason);
 		this.agent.abort(abortReason);
 		try {
@@ -14267,6 +14279,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				inputAdmission: admission,
 				assertCurrent: options?.assertCurrent,
 				inputEffects,
+				refuseWhileDisposing: true,
 			});
 			// A held steer starts no turn, so it claims nothing.
 			outcome.sessionClaimed = queued && !heldSteer;
@@ -14363,6 +14376,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				preparedInput: input,
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				onPromptQueued: options?.onPromptQueued,
+				refuseWhileDisposing: true,
 			});
 			if (admission?.withdrawn) return false;
 			outcome.sessionClaimed = queued;
@@ -14604,6 +14618,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				onPromptQueued: options?.onPromptQueued,
 				inputAdmission: admission,
 				inputEffects,
+				refuseWhileDisposing: true,
 			});
 			if (admission?.withdrawn) return false;
 			// Still held only if the message was not queued (an aside whose session changed while it was prepared).
@@ -14665,6 +14680,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				onPromptQueued: options?.onPromptQueued,
 				inputAdmission: admission,
 				inputEffects,
+				refuseWhileDisposing: true,
 			});
 			if (admission?.withdrawn) return false;
 			// Still held only if the message was not queued (an aside whose session changed while it was prepared).
@@ -15294,7 +15310,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * `origin` decides the disposal contract: a direct preparation that begins on a disposing session commits, for a
 	 * prompt or send admitted before {@link beginDispose} (`prompt()` and `sendCustomMessage()` refuse one made after
 	 * it), while a queued turn never starts on a disposed session. A direct preparation a dispose begins during does not
-	 * commit: its caller prepares again or drops the prompt.
+	 * commit: its caller prepares again or drops the prompt. None commits once the dispose has ended the session's turns
+	 * ({@link #disposeAbortReason}).
 	 * `reason: "wake"` prepares a run that a message starts, not a prompt, or that `agent.continue()` starts with no
 	 * governing preparation ({@link #continueAgent}): it builds no memory recall, gives the handlers an empty `prompt`
 	 * on the base system prompt, and applies their system prompt without their messages.
@@ -15334,6 +15351,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#promptGeneration === generation &&
 			this.#sessionGeneration === sessionGeneration &&
 			(!this.#isDisposed || alreadyDisposing) &&
+			this.#disposeAbortReason === undefined &&
 			(!signal?.aborted || (staging !== undefined && handedOff));
 		const isOwned = (recordAborted = false) => isAttached() && !recordAborted && isCurrent();
 		const cancelled = { commit: () => undefined };
@@ -15564,8 +15582,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// deliberately do not claim it.
 		const generation = this.#promptGeneration;
 		this.#promptSequence++;
-		const setupAbort = new AbortController();
-		this.#turnSetupAbortControllers.add(setupAbort);
+		const setupAbort = this.#beginTurnSetup();
 		// What this prompt committed until its run actually starts.
 		let unstartedRun: { systemPrompt: string[] | undefined } | undefined;
 		let nextTurnTake: NextTurnTake | undefined;
@@ -15575,6 +15592,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let claimed = false;
 		try {
 			options?.onPromptAdmitted?.();
+			// Begun after the dispose ended the session's turns ({@link #beginTurnSetup}).
+			if (setupAbort.signal.aborted) return false;
 			if (this.#prewalkRollbacks.size > 0) await Promise.all(this.#prewalkRollbacks);
 			// Auto-prewalk: return from the previous task's handoff before a pending route is served and the cost cap's
 			// usage check reads the model, then judge this task alongside the rest of setup; the decision is applied
@@ -15615,6 +15634,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (refusal) return refusal;
 				firstCheckedModel = this.model;
 			}
+			// The judges below send requests of their own: none for a setup cancelled during the waits above.
+			if (setupAbort.signal.aborted) return false;
 			// Auto-parallel splits typed prompts only; a skill prompt's body is instructions, not a list of tasks.
 			const autoParallel =
 				userTask && message.role === "user" ? this.#autoParallel.start(expandedText, setupAbort.signal) : undefined;
@@ -15708,7 +15729,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#bash.flushPending();
 			this.#eval.flushPending();
 			this.#flushExcludedRows();
-			if (this.#resetWindowDepth > 0 || this.#promptGeneration !== generation) return false;
+			if (this.#resetWindowDepth > 0 || this.#promptGeneration !== generation || setupAbort.signal.aborted) {
+				return false;
+			}
 			// This turn carries the assignment: IRC asides parked for it fold in ahead of the message.
 			if (this.#ircAwaitingAssignment) {
 				assignmentOwner = Symbol();
@@ -15766,7 +15789,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 			// Early bail-out: if a newer abort/prompt cycle started during setup,
 			// return before mutating shared state (nextTurn messages, system prompt).
-			if (this.#promptGeneration !== generation) {
+			if (this.#promptGeneration !== generation || setupAbort.signal.aborted) {
 				return false;
 			}
 
@@ -15841,12 +15864,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await logger.time("prompt:prePromptCompaction", () =>
 				this.#maintenance.runPrePromptCompactionIfNeeded(maintenanceMessages),
 			);
-			if (this.#promptGeneration !== generation || this.#resetWindowDepth > 0) {
+			if (this.#promptGeneration !== generation || this.#resetWindowDepth > 0 || setupAbort.signal.aborted) {
 				return false;
 			}
 			if (autoParallel) {
 				const plan = await autoParallel;
-				if (this.#promptGeneration !== generation || this.#resetWindowDepth > 0) return false;
+				if (this.#promptGeneration !== generation || this.#resetWindowDepth > 0 || setupAbort.signal.aborted) {
+					return false;
+				}
 				const hint = this.#autoParallel.apply(plan);
 				if (hint) messages.push(hint);
 			}
@@ -15864,20 +15889,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// `chillax` settles the turn's effort itself, so classification is skipped.
 			const relaxed = isUserTurn && this.#models.applyChillax(expandedText);
 			if (this.isAutoThinking && isUserTurn && !relaxed) {
-				await this.#models.applyAutoThinkingLevel(expandedText, generation, options?.solutionSpace);
-				if (this.#promptGeneration !== generation || this.#resetWindowDepth > 0) {
+				await this.#models.applyAutoThinkingLevel(
+					expandedText,
+					generation,
+					options?.solutionSpace,
+					setupAbort.signal,
+				);
+				if (this.#promptGeneration !== generation || this.#resetWindowDepth > 0 || setupAbort.signal.aborted) {
 					return false;
 				}
 			}
 			// A withheld prompt change that is due (a held settings rebuild, a kept restored transcript prompt) goes
 			// into this request's prompt, a held one instead of its notice.
 			await this.#releaseWithheldPromptChangesIfDue();
-			if (this.#promptGeneration !== generation || this.#resetWindowDepth > 0) {
+			if (this.#promptGeneration !== generation || this.#resetWindowDepth > 0 || setupAbort.signal.aborted) {
 				return false;
 			}
 			if (autoPrewalk) {
 				const decision = await autoPrewalk.decision;
-				if (this.#promptGeneration !== generation || this.#resetWindowDepth > 0) {
+				if (this.#promptGeneration !== generation || this.#resetWindowDepth > 0 || setupAbort.signal.aborted) {
 					return false;
 				}
 				// Synchronous from here to dispatch, so the arm and its plan nudge travel with this task.
@@ -15952,10 +15982,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						this.#models.commitAutoThinkingLevel();
 					},
 					options?.onRunClaim,
-					() => this.#resetWindowDepth > 0,
+					() => this.#resetWindowDepth > 0 || this.#disposeAbortReason !== undefined,
 				);
 				if (!started) {
-					if (options?.queuedTake) options.queuedTake.resetHeld = true;
+					if (options?.queuedTake && this.#resetWindowDepth > 0) options.queuedTake.resetHeld = true;
 					return false;
 				}
 			} finally {
@@ -16509,6 +16539,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			 * message is not queued, matching prompt()'s idle drop.
 			 */
 			promptGeneration?: number;
+			/**
+			 * Not published once the session is disposing: the dispose ends the turn that would take it, and the caller
+			 * hands back the input it was refused.
+			 */
+			refuseWhileDisposing?: boolean;
 		},
 	): Promise<boolean> {
 		const attribution = options?.attribution ?? "user";
@@ -16557,7 +16592,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (normalizedImages?.length) {
 			content.push(...normalizedImages);
 		}
-		if (options?.inputAdmission?.withdrawn || (this.#isDisposed && tagField !== undefined)) return false;
+		const refusedForDisposal = (): boolean =>
+			this.#isDisposed && (tagField !== undefined || options?.refuseWhileDisposing === true);
+		if (options?.inputAdmission?.withdrawn || refusedForDisposal()) return false;
 		if (
 			(mode !== "aside" && this.#sessionGeneration !== sessionGeneration) ||
 			(options?.promptGeneration !== undefined && this.#promptGeneration !== options.promptGeneration)
@@ -16586,7 +16623,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (
 				(await this.#sessionGenerationChanged(sessionGeneration)) ||
 				options?.inputAdmission?.withdrawn ||
-				(this.#isDisposed && tagField !== undefined)
+				refusedForDisposal()
 			) {
 				return false;
 			}
@@ -16791,6 +16828,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			...(reason !== undefined && { reason }),
 			...(unsent.length > 0 && { followUps: unsent }),
 		});
+	}
+
+	/**
+	 * A turn setup's controller, which {@link abort} and the dispose's abort point cancel. One that begins after that
+	 * point begins cancelled, so it starts none of the work the dispose has ended.
+	 */
+	#beginTurnSetup(): AbortController {
+		const setupAbort = new AbortController();
+		if (this.#disposeAbortReason !== undefined) setupAbort.abort(this.#disposeAbortReason);
+		this.#turnSetupAbortControllers.add(setupAbort);
+		return setupAbort;
 	}
 
 	/**
@@ -17284,8 +17332,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (this.#abortUnwinds.delete(dispatch.promise)) dispatch.resolve();
 		};
 		const sessionGeneration = this.#sessionGeneration;
-		const setupAbort = new AbortController();
-		this.#turnSetupAbortControllers.add(setupAbort);
+		const setupAbort = this.#beginTurnSetup();
 		let runStartedMeanwhile = false;
 		let turnError: unknown;
 		let observation: TurnObservation | undefined;
@@ -17472,6 +17519,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			onPromptQueued?: (queued: readonly AgentMessage[]) => void;
 			inputAdmission?: QueuedInputAdmission;
 			inputEffects?: TaggedInputEffects;
+			/** See the same option of {@link #queueUserMessage}. */
+			refuseWhileDisposing?: boolean;
 		},
 	): Promise<boolean> {
 		// Captured before the normalization await below — see #sessionGeneration's doc comment.
@@ -17507,14 +17556,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			: await this.#normalizeAgentMessageImages(appMessage);
 		if (options?.inputAdmission?.withdrawn) return false;
 		const tagged = queuedInputTag(normalizedAppMessage) !== undefined;
-		if (tagged && this.#isDisposed) return false;
+		const refusedForDisposal = (): boolean => this.#isDisposed && (tagged || options?.refuseWhileDisposing === true);
+		if (refusedForDisposal()) return false;
 		this.#bindInputModelMentions(options?.inputAdmission, normalizedAppMessage);
 		if (options?.inputEffects) this.#taggedInputEffects.set(normalizedAppMessage, options.inputEffects);
 		if (deliverAs === "aside") {
 			if (
 				(await this.#sessionGenerationChanged(sessionGeneration)) ||
 				options?.inputAdmission?.withdrawn ||
-				(tagged && this.#isDisposed)
+				refusedForDisposal()
 			) {
 				this.#discardInputReservations([normalizedAppMessage]);
 				return false;
