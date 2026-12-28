@@ -20,8 +20,13 @@
  * Controls, set through the environment: `OMP_TEST_FINISHED_SUBAGENT_PAYLOAD_BYTES` sets the bytes each bash call
  * prints (default 40,960); `OMP_TEST_FINISHED_SUBAGENT_BASH_CALLS` the calls (default 25);
  * `OMP_TEST_FINISHED_SUBAGENT_SPAWN=0` answers the parent's prompts with text, so no subagent starts, and the
- * growth is divided by the same count; `OMP_TEST_FINISHED_SUBAGENT_SCENARIO` is `parked` (default), `live` (the
- * default 7-minute idle TTL, so no subagent parks), `reads` or `messages` (see the probe).
+ * growth is divided by the same count; `OMP_TEST_FINISHED_SUBAGENT_BATCHES` the batch sizes (default `20,60`);
+ * `OMP_TEST_FINISHED_SUBAGENT_SCENARIO` is `cooldown-peer` (default: the failing row, a peer's two messages reach
+ * each finished subagent while the model cools past `retry.maxDelayMs`), `parked` (its control), `live` (the
+ * default 7-minute idle TTL, so no subagent parks), `reads`, `messages`, `cooldown`, `cooldown-together`,
+ * `cooldown-peer-serial`, `warm`, `warm-ttl`, `compaction`, `compaction-message`, `revived` or `park-rss` (see the
+ * probe).
+ * Every scenario but `live` also fails when a subagent has not parked at a reading.
  */
 import { expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
@@ -31,19 +36,41 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 
 const probePath = path.join(import.meta.dir, "../fixtures/finished-subagent-heap-probe.ts");
 /** Subagents per prompt: the first batch warms the process; the second's growth is read. Readings at 20 and 80. */
-const BATCHES = [20, 60] as const;
+const BATCHES = (Bun.env.OMP_TEST_FINISHED_SUBAGENT_BATCHES ?? "20,60").split(",").map(Number);
 /** Bash calls each subagent makes before it yields. */
 const BASH_CALLS = Number(Bun.env.OMP_TEST_FINISHED_SUBAGENT_BASH_CALLS ?? 25);
 /** Bytes each bash call prints: under the 50 KiB a tool result keeps inline, so the whole text is in the conversation. */
 const PAYLOAD_BYTES = Number(Bun.env.OMP_TEST_FINISHED_SUBAGENT_PAYLOAD_BYTES ?? 40 * 1024);
 const SPAWN = Bun.env.OMP_TEST_FINISHED_SUBAGENT_SPAWN !== "0";
 /** What each batch's subagents go through before the reading; see the probe's `scenario`. */
-const SCENARIO = Bun.env.OMP_TEST_FINISHED_SUBAGENT_SCENARIO ?? "parked";
+const SCENARIO = Bun.env.OMP_TEST_FINISHED_SUBAGENT_SCENARIO ?? "cooldown-peer";
+const WARMING = SCENARIO === "warm" || SCENARIO === "warm-ttl";
+const COMPACTING = SCENARIO === "compaction" || SCENARIO === "compaction-message";
+const COOLING = SCENARIO.startsWith("cooldown");
+/** In `revived`: how many times each subagent is revived by a message (the probe reads the same variable). */
+const REVIVE_CYCLES = Number(Bun.env.OMP_TEST_FINISHED_SUBAGENT_REVIVE_CYCLES ?? 3);
 /**
- * The lifecycle's own idle timer parks each subagent this long after it finishes; in `live`, the default of 7
- * minutes, which outlasts the test, so no subagent parks.
+ * The lifecycle's own idle timer parks each subagent this long after it finishes; in `live`, `warm-ttl` and
+ * `park-rss`, the default of 7 minutes (`live` reads before it passes, so no subagent parks; `park-rss` parks by
+ * hand); in `compaction-message`, long enough that every subagent of a batch is still live when the probe compacts it.
  */
-const IDLE_TTL_MS = SCENARIO === "live" ? 420_000 : 1_000;
+const IDLE_TTL_MS =
+	SCENARIO === "live" || SCENARIO === "warm-ttl" || SCENARIO === "park-rss"
+		? 420_000
+		: SCENARIO === "compaction-message"
+			? 120_000
+			: 1_000;
+/**
+ * The stub model's short prompt-cache lifetime in the warming scenarios, in seconds. The warmer refreshes at
+ * `min(0.9 x lifetime, lifetime - 10 s)` (`getCacheWarmingDelayMs`): 10 s for 20 s; 270 s for Anthropic's 300 s,
+ * which `warm-ttl` uses so a warm request lands inside the 7-minute idle window.
+ */
+const PROMPT_CACHE_SECONDS = SCENARIO === "warm-ttl" ? 300 : 20;
+/** The stub model's context window in the compaction scenarios: each 2.3 MB conversation compacts several times. */
+const COMPACTION_CONTEXT_WINDOW = 100_000;
+const TEST_TIMEOUT_MS = Number(
+	Bun.env.OMP_TEST_FINISHED_SUBAGENT_TIMEOUT_MS ?? (SCENARIO === "warm-ttl" ? 3_000_000 : 900_000),
+);
 /**
  * A fixed process keeps for a finished, parked subagent only plain records: its registry entry (about 1 KB, see
  * parked-subagent-heap.test.ts), its task item and async result in the parent's conversation (a few hundred bytes
@@ -60,7 +87,13 @@ const MODEL = "stub-model";
 
 type Block = { type: "text"; text: string } | { type: "tool_use"; name: string; input: Record<string, unknown> };
 type Message = { role?: string; content?: unknown };
-type MessagesRequest = { system?: unknown; tools?: Array<{ name?: string }>; messages?: Message[] };
+type MessagesRequest = {
+	system?: unknown;
+	tools?: Array<{ name?: string }>;
+	messages?: Message[];
+	max_tokens?: number;
+};
+type RequestKind = "parent" | "sub" | "other";
 type ContentBlock = {
 	type?: string;
 	id?: string;
@@ -118,7 +151,9 @@ function toolResult(block: ContentBlock): ToolResult {
  * An Anthropic Messages stub, from INFRA-3530's subagent-stub.ts by way of subagent-memory.integration.test.ts.
  * Requests are told apart by their text, never by order: the parent's carry {@link PARENT_MARK} in a user text; a
  * subagent's carry its `finished-subagent-<n>` token and offer `bash`; anything else (titles, job captions) gets
- * plain text. It keeps counters and the problems it found, never a request.
+ * plain text. A warm request (`max_tokens: 1`) gets one short text first, whoever sent it; a summary request (the
+ * compaction system prompt) gets a summary that keeps the subagent's token. It keeps counters and the problems it
+ * found, never a request.
  */
 class Stub {
 	readonly #payloadPath: string;
@@ -136,60 +171,116 @@ class Stub {
 	messages = 0;
 	/** Subagents that asked for a turn after they had finished: revived by a message. */
 	readonly revived = new Set<number>();
+	/** Requests of finished subagents: one per turn a message revived. */
+	reviveRequests = 0;
+	/** Warm requests (`max_tokens: 1`), by who sent them. */
+	readonly warms: Record<RequestKind, number> = { parent: 0, sub: 0, other: 0 };
+	/** Summary requests, by subagent. */
+	readonly summaries = new Map<number, number>();
+	/** Bash calls handed to each subagent, in the compaction scenarios (its context then loses the earlier ones). */
+	readonly #served = new Map<number, number>();
+	/** While set (the probe's control call), every request is counted in {@link coolingRequests}. */
+	cooling = false;
+	coolingWindows = 0;
+	readonly coolingRequests: Record<RequestKind, number> = { parent: 0, sub: 0, other: 0 };
+	/** How long each summary request is held before its answer (the probe's control call). */
+	holdSummaryMs = 0;
 
 	constructor(payloadPath: string, payload: string) {
 		this.#payloadPath = payloadPath;
 		this.#payload = payload;
 	}
 
-	answer(raw: string): Response {
+	/** The probe's control call: `cooling=1|0`, `holdSummaryMs=<n>`. */
+	control(params: URLSearchParams): void {
+		const cooling = params.get("cooling");
+		if (cooling !== null) {
+			if (cooling === "1" && !this.cooling) this.coolingWindows++;
+			this.cooling = cooling === "1";
+		}
+		const hold = params.get("holdSummaryMs");
+		if (hold !== null) this.holdSummaryMs = Number(hold);
+	}
+
+	async answer(raw: string): Promise<Response> {
 		const inputTokens = Math.ceil(Buffer.byteLength(raw) / 4);
 		const request = JSON.parse(raw) as MessagesRequest;
 		const messages = request.messages ?? [];
 		const tools = (request.tools ?? []).map(tool => tool.name ?? "");
 		const texts = userTexts(messages);
+		const system = systemText(request.system);
+		const isParent = texts.includes(PARENT_MARK) && tools.includes("task");
+		// After a compaction a subagent's token may be only in its summary; a summary request holds it in the
+		// conversation it sends.
+		const match = isParent
+			? null
+			: (SUBAGENT_PATTERN.exec(system) ??
+				SUBAGENT_PATTERN.exec(texts) ??
+				(COMPACTING ? SUBAGENT_PATTERN.exec(raw) : null));
+		const kind: RequestKind = isParent ? "parent" : match ? "sub" : "other";
+		if (this.cooling) this.coolingRequests[kind]++;
 
-		if (texts.includes(PARENT_MARK) && tools.includes("task")) {
+		if (request.max_tokens === 1) {
+			this.warms[kind]++;
+			return this.#stream([{ type: "text", text: "Warm." }], "end_turn", inputTokens);
+		}
+		if (COMPACTING && system.startsWith("Summarize user")) {
+			const sub = match ? Number(match[1]) : 0;
+			this.summaries.set(sub, (this.summaries.get(sub) ?? 0) + 1);
+			// A real delay on purpose: the compaction runs in the probe's process, which fake timers here cannot
+			// reach, and the probe's messages must land while the compaction waits for this answer.
+			if (this.holdSummaryMs > 0) await Bun.sleep(this.holdSummaryMs);
+			const summary =
+				`## Goal\nfinished-subagent-${pad(sub)}: run the payload command ${BASH_CALLS} times with bash, ` +
+				`then yield.\n\n## Progress\nThe payload command ran; its output was the fixed payload each time.`;
+			return this.#stream([{ type: "text", text: summary }], "end_turn", inputTokens);
+		}
+
+		if (isParent) {
 			const prompt = messages.findLastIndex(m => m.role === "user" && userTexts([m]).includes(PARENT_MARK));
 			const answered = messages.slice(prompt + 1).some(m => m.role === "assistant");
 			const promptText = userTexts(messages.slice(prompt, prompt + 1));
-			const [, kind, set, idList] = / (set|reads|messages) (\d+): (.*)/.exec(promptText) ?? [];
-			if (!answered && SPAWN && kind === "set" && Number(set) >= 1 && Number(set) <= BATCHES.length) {
+			const [, promptKind, set, idList] = / (set|reads|messages) (\d+): (.*)/.exec(promptText) ?? [];
+			if (!answered && SPAWN && promptKind === "set" && Number(set) >= 1 && Number(set) <= BATCHES.length) {
 				this.taskCalls.push(Number(set));
 				return this.#stream([this.#taskCall(Number(set))], "tool_use", inputTokens);
 			}
-			if (!answered && (kind === "reads" || kind === "messages")) {
+			if (!answered && (promptKind === "reads" || promptKind === "messages")) {
 				const ids = (idList ?? "").trim().split(",").filter(Boolean);
 				const call = (name: string, input: Record<string, unknown>): Block => ({ type: "tool_use", name, input });
 				const calls =
-					kind === "reads"
+					promptKind === "reads"
 						? ids.flatMap(id => [
 								call("read", { path: `history://${id}` }),
 								call("read", { path: `agent://${id}` }),
 							])
 						: ids.map(id => call("write", { path: `agent://${id}`, content: "One more turn: yield again." }));
-				if (kind === "reads") this.reads += calls.length;
+				if (promptKind === "reads") this.reads += calls.length;
 				else this.messages += calls.length;
 				return this.#stream(calls, "tool_use", inputTokens);
 			}
 			return this.#stream([{ type: "text", text: "Done." }], "end_turn", inputTokens);
 		}
 
-		const match = SUBAGENT_PATTERN.exec(systemText(request.system)) ?? SUBAGENT_PATTERN.exec(texts);
 		if (!match || !tools.includes("bash")) {
 			this.otherCalls++;
 			return this.#stream([{ type: "text", text: "Stub reply." }], "end_turn", inputTokens);
 		}
 		const sub = Number(match[1]);
 		this.started.add(sub);
-		const calls = messages.filter(m => m.role === "assistant").length;
+		const calls = COMPACTING ? (this.#served.get(sub) ?? 0) : messages.filter(m => m.role === "assistant").length;
 		if (calls < BASH_CALLS) {
+			if (COMPACTING) this.#served.set(sub, calls + 1);
 			const command = this.#bashCommand(sub, calls + 1);
 			return this.#stream([{ type: "tool_use", name: "bash", input: { command } }], "tool_use", inputTokens);
 		}
-		const problem = this.#bashProblem(messages, sub);
+		// A compacted conversation no longer holds every bash result; the served count stands for it.
+		const problem = COMPACTING ? undefined : this.#bashProblem(messages, sub);
 		if (problem) this.bashFailed.set(sub, problem);
-		if (this.finished.has(sub)) this.revived.add(sub);
+		if (this.finished.has(sub)) {
+			this.revived.add(sub);
+			this.reviveRequests++;
+		}
 		this.finished.add(sub);
 		const done = `finished subagent ${pad(sub)} done`;
 		return tools.includes("yield")
@@ -272,7 +363,16 @@ class Stub {
 					content: [],
 					stop_reason: null,
 					stop_sequence: null,
-					usage: { input_tokens: inputTokens, output_tokens: 0 },
+					// In the warming scenarios every prompt reads the cache, so each warm refresh is a hit and the
+					// warmer goes on refreshing, as it does against a provider that keeps the entry.
+					usage: WARMING
+						? {
+								input_tokens: 1,
+								cache_read_input_tokens: inputTokens,
+								cache_creation_input_tokens: 0,
+								output_tokens: 0,
+							}
+						: { input_tokens: inputTokens, output_tokens: 0 },
 				},
 			},
 		];
@@ -312,14 +412,29 @@ interface Reading {
 	liveSubagentSessions: number;
 	jobRows: number;
 	minSubagentTranscriptBytes: number;
+	unparked: number;
+	unparkedEarly?: number;
+	rssAnon: number | null;
+	parkRss?: { live: MemoryPoint; parkedBeforeCollection: MemoryPoint };
+}
+
+interface MemoryPoint {
+	heapSize: number;
+	rssAnon: number | null;
 }
 
 function isReading(value: unknown): value is Reading {
 	if (typeof value !== "object" || value === null) return false;
 	const fields: Record<string, unknown> = { ...value };
-	return ["subagents", "heapSize", "rss", "liveSubagentSessions", "jobRows", "minSubagentTranscriptBytes"].every(
-		key => typeof fields[key] === "number",
-	);
+	return [
+		"subagents",
+		"heapSize",
+		"rss",
+		"liveSubagentSessions",
+		"jobRows",
+		"minSubagentTranscriptBytes",
+		"unparked",
+	].every(key => typeof fields[key] === "number");
 }
 
 /** Runs the probe against `stub` on `port`; returns its JSON line and its readings. */
@@ -343,9 +458,14 @@ async function probe(root: string, port: number): Promise<{ output: string; read
 			"        name: Stub",
 			"        reasoning: false",
 			"        input: [text]",
-			"        contextWindow: 1000000",
+			`        contextWindow: ${COMPACTING ? COMPACTION_CONTEXT_WINDOW : 1_000_000}`,
 			"        maxTokens: 8192",
-			"        cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0}",
+			// The warmer refreshes only a model with a cache lifetime, and only when the expected saving clears
+			// $0.05: with 15% odds of a next request while idle, the write price must outweigh the read price.
+			WARMING
+				? "        cost: {input: 3, output: 15, cacheRead: 30, cacheWrite: 3750}"
+				: "        cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0}",
+			...(WARMING ? [`        promptCache: {short: ${PROMPT_CACHE_SECONDS}}`] : []),
 			"",
 		].join("\n"),
 	);
@@ -362,6 +482,7 @@ async function probe(root: string, port: number): Promise<{ output: string; read
 				HOME: home,
 				USERPROFILE: home,
 				PI_CODING_AGENT_DIR: agentDir,
+				OMP_TEST_FINISHED_SUBAGENT_SCENARIO: SCENARIO,
 				BUN_JSC_useJIT: "0",
 				BUN_JSC_useEagerCodeBlockJettisonTiming: "1",
 			},
@@ -389,53 +510,86 @@ async function probe(root: string, port: number): Promise<{ output: string; read
 
 // If this regresses, a long session's memory grows with every subagent it has run, by about the size of each one's
 // conversation, and is never given back: a busy session fills its pod's memory.
-it("keeps no part of a finished subagent's conversation in the heap", async () => {
-	using tempDir = TempDir.createSync("@omp-finished-subagent-heap-");
-	const root = tempDir.path();
-	const payloadPath = path.join(root, "payload.txt");
-	const line = "the payload line: a fixed text that every bash call prints, about one hundred bytes of it.\n";
-	const payload = line.repeat(Math.ceil(PAYLOAD_BYTES / line.length)).slice(0, PAYLOAD_BYTES);
-	await Bun.write(payloadPath, payload);
-	const stub = new Stub(payloadPath, payload);
-	const server = Bun.serve({
-		hostname: "127.0.0.1",
-		port: 0,
-		idleTimeout: 0,
-		async fetch(request) {
-			if (request.method === "POST" && new URL(request.url).pathname.endsWith("/v1/messages")) {
-				return stub.answer(await request.text());
+it(
+	"keeps no part of a finished subagent's conversation in the heap",
+	async () => {
+		using tempDir = TempDir.createSync("@omp-finished-subagent-heap-");
+		const root = tempDir.path();
+		const payloadPath = path.join(root, "payload.txt");
+		const line = "the payload line: a fixed text that every bash call prints, about one hundred bytes of it.\n";
+		const payload = line.repeat(Math.ceil(PAYLOAD_BYTES / line.length)).slice(0, PAYLOAD_BYTES);
+		await Bun.write(payloadPath, payload);
+		const stub = new Stub(payloadPath, payload);
+		const server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			idleTimeout: 0,
+			async fetch(request) {
+				const url = new URL(request.url);
+				if (request.method === "POST" && url.pathname.endsWith("/v1/messages")) {
+					return stub.answer(await request.text());
+				}
+				if (url.pathname.endsWith("/control")) {
+					stub.control(url.searchParams);
+					return Response.json({ ok: true });
+				}
+				return Response.json({ data: [], has_more: false });
+			},
+		});
+		try {
+			const { output, readings } = await probe(root, server.port!);
+			const [first, last] = [readings[0]!, readings[readings.length - 1]!];
+			const added = BATCHES[BATCHES.length - 1]!;
+			const perSubagent = (last.heapSize - first.heapSize) / added;
+			const rssPerSubagent = (last.rss - first.rss) / added;
+			const total = SPAWN ? BATCHES.reduce((sum, size) => sum + size, 0) : 0;
+			const anon = (point: { rssAnon: number | null }) => point.rssAnon ?? Number.NaN;
+			const parked = last.parkRss;
+			const report = [
+				`finished-subagent-heap: ${Math.round(perSubagent)} B of heap per finished subagent between ${first.subagents} and ${last.subagents} (bound ${MAX_HEAP_BYTES_PER_FINISHED_SUBAGENT}); RSS ${Math.round(rssPerSubagent)} B per subagent; unparked ${readings.map(reading => reading.unparked).join(",")}${readings.some(reading => reading.unparkedEarly !== undefined) ? ` (early ${readings.map(reading => reading.unparkedEarly).join(",")})` : ""}`,
+				`payload ${PAYLOAD_BYTES} B x ${BASH_CALLS} bash calls per subagent; spawn ${SPAWN}; scenario ${SCENARIO}; stub: task calls ${JSON.stringify(stub.taskCalls)}, started ${stub.started.size}, finished ${stub.finished.size}, revived ${stub.revived.size}, revive requests ${stub.reviveRequests}, reads ${stub.reads}, messages ${stub.messages}, other calls ${stub.otherCalls}, warms ${JSON.stringify(stub.warms)}, summaries ${[...stub.summaries.values()].reduce((sum, count) => sum + count, 0)} over ${stub.summaries.size} subagents, cooling windows ${stub.coolingWindows}, requests while cooling ${JSON.stringify(stub.coolingRequests)}`,
+				`RssAnon ${first.rssAnon === null || last.rssAnon === null ? "UNKNOWN (no RssAnon in /proc/self/status)" : `${Math.round((anon(last) - anon(first)) / added)} B per subagent`}`,
+				...(parked
+					? [
+							`park-rss, last batch of ${added}: live ${parked.live.heapSize} B heap, ${parked.live.rssAnon} B RssAnon; parked before collection ${parked.parkedBeforeCollection.heapSize} B, ${parked.parkedBeforeCollection.rssAnon} B; parked after collection ${last.heapSize} B, ${last.rssAnon} B; parking freed ${Math.round((parked.live.heapSize - last.heapSize) / added)} B heap and ${Math.round((anon(parked.live) - anon(last)) / added)} B RssAnon per subagent`,
+						]
+					: []),
+				`probe: ${output}`,
+			].join("\n");
+			console.log(report);
+			// The run did what the measurement assumes: every subagent ran all its calls, its last request carried the
+			// whole payload of each (so its conversation held all of it), it finished, and it parked.
+			expect(
+				[...stub.bashFailed].map(([sub, problem]) => `${sub}: ${problem}`),
+				report,
+			).toEqual([]);
+			expect(stub.finished.size, report).toBe(total);
+			expect(stub.taskCalls, report).toEqual(SPAWN ? BATCHES.map((_, index) => index + 1) : []);
+			expect(last.subagents, report).toBe(total);
+			expect(stub.reads, report).toBe(SCENARIO === "reads" ? 2 * total : 0);
+			expect(stub.messages, report).toBe(SCENARIO === "messages" ? total : 0);
+			// Each message revives its subagent for one turn; a cooldown's wake turns end on a route stop and send
+			// nothing, though a record they left may wake one once the cooldown ends.
+			const revivals = { messages: total, "compaction-message": total, revived: total * REVIVE_CYCLES };
+			if (!COOLING) {
+				expect(stub.reviveRequests, report).toBe(revivals[SCENARIO as keyof typeof revivals] ?? 0);
 			}
-			return Response.json({ data: [], has_more: false });
-		},
-	});
-	try {
-		const { output, readings } = await probe(root, server.port!);
-		const [first, last] = [readings[0]!, readings[readings.length - 1]!];
-		const added = BATCHES[BATCHES.length - 1]!;
-		const perSubagent = (last.heapSize - first.heapSize) / added;
-		const rssPerSubagent = (last.rss - first.rss) / added;
-		const total = SPAWN ? BATCHES.reduce((sum, size) => sum + size, 0) : 0;
-		const report = [
-			`finished-subagent-heap: ${Math.round(perSubagent)} B of heap per finished subagent between ${first.subagents} and ${last.subagents} (bound ${MAX_HEAP_BYTES_PER_FINISHED_SUBAGENT}); RSS ${Math.round(rssPerSubagent)} B per subagent`,
-			`payload ${PAYLOAD_BYTES} B x ${BASH_CALLS} bash calls per subagent; spawn ${SPAWN}; scenario ${SCENARIO}; stub: task calls ${JSON.stringify(stub.taskCalls)}, started ${stub.started.size}, finished ${stub.finished.size}, revived ${stub.revived.size}, reads ${stub.reads}, messages ${stub.messages}, other calls ${stub.otherCalls}`,
-			`probe: ${output}`,
-		].join("\n");
-		console.log(report);
-		// The run did what the measurement assumes: every subagent ran all its calls, its last request carried the
-		// whole payload of each (so its conversation held all of it), it finished, and it parked.
-		expect(
-			[...stub.bashFailed].map(([sub, problem]) => `${sub}: ${problem}`),
-			report,
-		).toEqual([]);
-		expect(stub.finished.size, report).toBe(total);
-		expect(stub.taskCalls, report).toEqual(SPAWN ? BATCHES.map((_, index) => index + 1) : []);
-		expect(last.subagents, report).toBe(total);
-		expect(stub.reads, report).toBe(SCENARIO === "reads" ? 2 * total : 0);
-		expect(stub.messages, report).toBe(SCENARIO === "messages" ? total : 0);
-		// In `cooldown` the wake turns end on a route stop and send nothing, so no finished subagent asks again.
-		expect(stub.revived.size, report).toBe(SCENARIO === "messages" ? total : 0);
-		expect(perSubagent, report).toBeLessThan(MAX_HEAP_BYTES_PER_FINISHED_SUBAGENT);
-	} finally {
-		await server.stop(true);
-	}
-}, 900_000);
+			// Subagents never warm (`cacheWarming: false` at spawn); the parent warmed at least once a batch.
+			if (WARMING) expect([stub.warms.parent >= BATCHES.length, stub.warms.sub], report).toEqual([true, 0]);
+			// Every subagent's conversation compacted at least once.
+			if (COMPACTING) expect(stub.summaries.size, report).toBe(total);
+			// The cooldown held: no request landed while the model cooled, once a batch.
+			if (COOLING) expect([stub.coolingWindows, stub.coolingRequests.sub], report).toEqual([BATCHES.length, 0]);
+			if (SCENARIO !== "live") {
+				expect(
+					readings.map(reading => reading.unparked),
+					report,
+				).toEqual(readings.map(() => 0));
+			}
+			expect(perSubagent, report).toBeLessThan(MAX_HEAP_BYTES_PER_FINISHED_SUBAGENT);
+		} finally {
+			await server.stop(true);
+		}
+	},
+	TEST_TIMEOUT_MS,
+);
