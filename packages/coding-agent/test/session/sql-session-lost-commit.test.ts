@@ -104,7 +104,7 @@ class Link {
 
 const KINDS = ["session", "subagent's transcript"] as const;
 
-interface Rig {
+interface Rig extends AsyncDisposable {
 	db: LeaseDb;
 	link: Link;
 	storage: SqlSessionStorage;
@@ -112,7 +112,6 @@ interface Rig {
 	id: string;
 	file: string;
 	notices: SessionPersistenceNotice[];
-	close(): Promise<void>;
 }
 
 const sessionsDir = (db: LeaseDb): string => path.join(db.dir.path(), "sessions", "-project-");
@@ -151,7 +150,7 @@ function rigOf(opened: Awaited<ReturnType<typeof openParent>>, manager: SessionM
 		id: manager.getSessionId(),
 		file: manager.getSessionFile() ?? "",
 		notices,
-		async close() {
+		async [Symbol.asyncDispose]() {
 			link.away = false;
 			link.goesAway = false;
 			link.loseAnswers = 0;
@@ -259,7 +258,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 	describe.skipIf(!url)(`a session's write that a ${adapter} store commits without its answer`, () => {
 		for (const kind of KINDS) {
 			it(`leaves a ${kind} its id and each entry stored once, in order, when more entries come before and during the read-back`, async () => {
-				const rig = await openRig(adapter, url ?? "", kind);
+				await using rig = await openRig(adapter, url ?? "", kind);
 				const { db, storage, manager, id, file, notices } = rig;
 				await appendUnanswered(rig, "answer lost");
 				const landed = (await db.row(file))?.content ?? "";
@@ -282,11 +281,10 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 					turns: ["before", "answer lost", "after it", "during the read-back"],
 					landedLinesKept: true,
 				});
-				await rig.close();
 			}, 30_000);
 
 			it(`leaves a ${kind} its id while the store is away, with the store's own error from flush(), and stores the rest after it`, async () => {
-				const rig = await openRig(adapter, url ?? "", kind);
+				await using rig = await openRig(adapter, url ?? "", kind);
 				const { db, link, storage, manager, id, file, notices } = rig;
 				await appendUnanswered(rig, "answer lost");
 				onReadBack(storage, file, "after", () => {
@@ -316,12 +314,11 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 					id,
 					turns: ["before", "answer lost", "after it", "while the store is away"],
 				});
-				await rig.close();
 			}, 30_000);
 
 			it(`does not end the process of a ${kind} under OMP_SESSION_EXCLUSIVE=1`, async () => {
 				const exits = exclusiveExits();
-				const rig = await openRig(adapter, url ?? "", kind);
+				await using rig = await openRig(adapter, url ?? "", kind);
 				const { db, link, storage, manager, id, file } = rig;
 				await appendUnanswered(rig, "answer lost");
 				onReadBack(storage, file, "after", () => {
@@ -337,12 +334,11 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 					id: manager.getSessionId(),
 					turns: await storedTurns(db, file),
 				}).toEqual({ exits: 0, flushed: "stored", id, turns: ["before", "answer lost", "after it"] });
-				await rig.close();
 			}, 30_000);
 		}
 
 		it("keeps an in-place edit owed, and stores it once the store is back", async () => {
-			const rig = await openRig(adapter, url ?? "");
+			await using rig = await openRig(adapter, url ?? "");
 			const { db, link, manager, id, file, notices } = rig;
 			link.goesAway = true;
 			await appendUnanswered(rig, "answer lost");
@@ -369,11 +365,10 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				id,
 				turns: ["edited in place", "answer lost", "after it"],
 			});
-			await rig.close();
 		}, 30_000);
 
 		it("stores a whole rewrite whose own answer was lost, by the close at the latest, and the entries after it", async () => {
-			const rig = await openRig(adapter, url ?? "");
+			await using rig = await openRig(adapter, url ?? "");
 			const { db, link, manager, id, file, notices } = rig;
 			manager.updateEntryBody("m1", entry => {
 				if (entry.type === "message" && entry.message.role === "user") entry.message.content = "edited in place";
@@ -400,11 +395,10 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				id,
 				turns: ["edited in place", "after it"],
 			});
-			await rig.close();
 		}, 30_000);
 
 		it("never counts as another writer's race: the session keeps its id through more lost answers than those would take to move it", async () => {
-			const rig = await openRig(adapter, url ?? "");
+			await using rig = await openRig(adapter, url ?? "");
 			const { db, link, manager, id, file, notices } = rig;
 			const turns = ["before"];
 			for (let n = 1; n <= 6; n++) {
@@ -421,7 +415,6 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				id: manager.getSessionId(),
 				turns: await storedTurns(db, file),
 			}).toEqual({ lost: 6, flushed: "stored", notices: [], id, turns });
-			await rig.close();
 		}, 30_000);
 
 		for (const started of ["a new session", "a session under a launcher's id", "a subagent"] as const) {
@@ -440,7 +433,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 								storage,
 								started === "a new session" ? undefined : { sessionId: "01a1f200-0000-7000-8000-0000000000aa" },
 							);
-				const rig = rigOf(opened, manager);
+				await using rig = rigOf(opened, manager);
 				const { id, file, notices } = rig;
 				manager.appendMessage(userTurn("first"));
 				await manager.ensureOnDisk().catch(() => undefined);
@@ -462,7 +455,6 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 					id,
 					turns: ["first", "second"],
 				});
-				await rig.close();
 			}, 30_000);
 		}
 
@@ -474,7 +466,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				const opened = await openParent(adapter, url ?? "");
 				const { db, link, storage } = opened;
 				const manager = SessionManager.create("/project", sessionsDir(db), storage);
-				const rig = rigOf(opened, manager);
+				await using rig = rigOf(opened, manager);
 				const { id, file, notices } = rig;
 				link.goesAway = true;
 				link.loseAnswers = 1;
@@ -504,12 +496,11 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 								ours: undefined,
 							},
 				);
-				await rig.close();
 			}, 30_000);
 		}
 
 		it("is reported by flush() and close() as not stored when the process ends before the store is back, and the closed transcript is sent after it", async () => {
-			const rig = await openRig(adapter, url ?? "", "subagent's transcript");
+			await using rig = await openRig(adapter, url ?? "", "subagent's transcript");
 			const { db, link, storage, manager, file } = rig;
 			link.goesAway = true;
 			await appendUnanswered(rig, "answer lost");
@@ -529,14 +520,13 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				held: true,
 				turns: ["before", "answer lost", "after it"],
 			});
-			await rig.close();
 		}, 30_000);
 
 		// A SQLite claim is an OS lock this process keeps while it runs: no other holder can take it.
 		it.skipIf(adapter === "sqlite")(
 			"still leaves the session to a holder that took its lease meanwhile, with every entry in the sibling",
 			async () => {
-				const rig = await openRig(adapter, url ?? "");
+				await using rig = await openRig(adapter, url ?? "");
 				const { db, link, manager, id, file, notices } = rig;
 				link.goesAway = true;
 				await appendUnanswered(rig, "answer lost");
@@ -564,7 +554,6 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 					turns: ["before", "answer lost", "after it"],
 				});
 				release?.();
-				await rig.close();
 			},
 			30_000,
 		);
@@ -573,7 +562,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			"is reported as not stored by flush() and close() when a holder that took the lease stops the session under OMP_SESSION_EXCLUSIVE=1",
 			async () => {
 				const exits = exclusiveExits();
-				const rig = await openRig(adapter, url ?? "");
+				await using rig = await openRig(adapter, url ?? "");
 				const { db, link, manager, id, file } = rig;
 				link.goesAway = true;
 				await appendUnanswered(rig, "answer lost");
@@ -598,13 +587,12 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 					turns: ["before", "answer lost"],
 				});
 				release?.();
-				await rig.close();
 			},
 			30_000,
 		);
 
 		it("still leaves the file to another session that replaced it meanwhile", async () => {
-			const rig = await openRig(adapter, url ?? "");
+			await using rig = await openRig(adapter, url ?? "");
 			const { db, manager, id, file, notices } = rig;
 			await appendUnanswered(rig, "answer lost");
 			const theirs = transcript(
@@ -628,11 +616,10 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				left: theirs,
 				turns: ["before", "answer lost", "after it"],
 			});
-			await rig.close();
 		}, 30_000);
 
 		it("keeps the turn an older build appended meanwhile, beside its own", async () => {
-			const rig = await openRig(adapter, url ?? "");
+			await using rig = await openRig(adapter, url ?? "");
 			const { db, manager, id, file, notices } = rig;
 			await appendUnanswered(rig, "answer lost");
 			await appendAsOlderBuild(db, file, "older", "the older build's turn");
@@ -644,7 +631,6 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				id,
 				turns: ["after it", "answer lost", "before", "the older build's turn"],
 			});
-			await rig.close();
 		}, 30_000);
 	});
 
@@ -654,7 +640,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			{ what: "the store goes away while it reads", when: "after", away: true },
 		] as const) {
 			it(`keeps the session's id, and every entry stored once, when ${what}`, async () => {
-				const rig = await openRig(adapter, url ?? "");
+				await using rig = await openRig(adapter, url ?? "");
 				const { db, link, storage, manager, id, file, notices } = rig;
 				await appendAsOlderBuild(db, file, "older", "the older build's turn");
 				onReadBack(storage, file, when, () => {
@@ -675,7 +661,6 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 						turns: ["before", "refused", "the older build's turn", "while it reads"],
 					},
 				);
-				await rig.close();
 			}, 30_000);
 		}
 	});
