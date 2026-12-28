@@ -192,25 +192,30 @@ function deterministicEntryIds(): () => void {
 	};
 }
 
-/**
- * One run of a feature: its result, the history fence hits during it, whether the history was loaded after it, and,
- * when asked for, what a full open of the stored session gives after the run's close.
- */
-interface Run<T> {
-	result: T;
+/** The history reads of a run so far: the history fence hits during it, and whether the history is loaded. */
+interface HistoryReads {
 	fences: number;
 	loaded: boolean;
+}
+
+/**
+ * One run of a feature: its result, its history reads, and, when asked for, what a full open of the stored session
+ * gives after the run's close.
+ */
+interface Run<T> extends HistoryReads {
+	result: T;
 	stored?: string;
 }
 
 /**
  * `feature` on an `AgentSession` over the fixture, once after a partial resume and once after a full one, each opened
  * with `open`'s SDK options and provider replies ({@link openAgentSession}), ids and both clocks fixed
- * ({@link deterministic}, {@link fixMonotonicClock}).
+ * ({@link deterministic}, {@link fixMonotonicClock}). A feature whose result reads every entry ({@link sessionOutcome})
+ * takes its own `reads` before that.
  */
 async function onBothPaths<T>(
 	f: Fixture,
-	feature: (opened: OpenedSession) => Promise<T>,
+	feature: (opened: OpenedSession, reads: () => HistoryReads) => Promise<T>,
 	open: {
 		options?: Partial<CreateAgentSessionOptions>;
 		reply?: (turn: number) => Response;
@@ -250,13 +255,14 @@ async function onBothPaths<T>(
 			);
 			expect(opened.path).toBe(expected);
 			expect(opened.manager.isHistoryLoaded()).toBe(expected === "full");
-			const result = await feature(opened);
-			semantic?.check();
-			run = {
-				result,
+			const { manager: resumed } = opened;
+			const reads = (): HistoryReads => ({
 				fences: SessionManager.historyFenceHits.total - fences,
-				loaded: opened.manager.isHistoryLoaded(),
-			};
+				loaded: resumed.isHistoryLoaded(),
+			});
+			const result = await feature(opened, reads);
+			semantic?.check();
+			run = { result, ...reads() };
 		} finally {
 			semantic?.restore();
 			await opened?.close();
@@ -407,9 +413,13 @@ async function reopenedOutcome(f: Fixture): Promise<string> {
 
 /**
  * `feature` on a `SessionManager` over the fixture, once after a partial resume and once after a full one, ids and
- * clock fixed: each run's result, the partial run's first.
+ * clock fixed: each run's result, the partial run's first. A feature takes its `reads` before its result reads every
+ * entry ({@link storedOutcome}).
  */
-async function onBothManagers<T>(f: Fixture, feature: (manager: SessionManager) => Promise<T>): Promise<[T, T]> {
+async function onBothManagers<T>(
+	f: Fixture,
+	feature: (manager: SessionManager, reads: () => HistoryReads) => Promise<T>,
+): Promise<[T, T]> {
 	const results: T[] = [];
 	for (const [storage, full] of [
 		[new FileSessionStorage(), false],
@@ -417,11 +427,17 @@ async function onBothManagers<T>(f: Fixture, feature: (manager: SessionManager) 
 	] as const) {
 		await Bun.write(f.file, f.bytes);
 		const undo = deterministicEntryIds();
+		const fences = SessionManager.historyFenceHits.total;
 		const manager = await SessionManager.open(f.file, f.dir, storage, { suppressBreadcrumb: true });
 		const semantic = full ? watchFullHistoryReads(manager) : undefined;
 		try {
 			expect(manager.isHistoryLoaded()).toBe(full);
-			results.push(await feature(manager));
+			results.push(
+				await feature(manager, () => ({
+					fences: SessionManager.historyFenceHits.total - fences,
+					loaded: manager.isHistoryLoaded(),
+				})),
+			);
 			semantic?.check();
 		} finally {
 			semantic?.restore();
@@ -486,23 +502,39 @@ const RETRY_TAILS: Record<string, (manager: SessionManager) => void> = {
 	},
 };
 
-/** The recoveries that drop a stored failed turn, each called with the turn and the request before it. */
+/**
+ * The recoveries that drop a stored failed turn, each called with the turn and the request before it, and whether the
+ * drop copies the rows after the turn.
+ */
 const DROPS: Record<
 	string,
-	(manager: SessionManager, prompt: AgentMessage, turn: AssistantMessage) => Promise<unknown>
+	{
+		copiesRows: boolean;
+		drop: (manager: SessionManager, prompt: AgentMessage, turn: AssistantMessage) => Promise<unknown>;
+	}
 > = {
-	dropPersistedAssistantTurn: (manager, prompt, turn) =>
-		recoveryOver(manager, [prompt, turn]).dropPersistedAssistantTurn(turn),
-	dropPersistedAssistantTurnDurably: (manager, prompt, turn) =>
-		recoveryOver(manager, [prompt, turn]).dropPersistedAssistantTurnDurably(turn),
+	dropPersistedAssistantTurn: {
+		copiesRows: true,
+		drop: (manager, prompt, turn) => recoveryOver(manager, [prompt, turn]).dropPersistedAssistantTurn(turn),
+	},
+	dropPersistedAssistantTurnDurably: {
+		copiesRows: true,
+		drop: (manager, prompt, turn) => recoveryOver(manager, [prompt, turn]).dropPersistedAssistantTurnDurably(turn),
+	},
 	// The live context no longer holds the turn: the drop is recorded by a mark.
-	recordDroppedTurn: (manager, prompt, turn) => recoveryOver(manager, [prompt]).recordDroppedTurn(turn),
+	recordDroppedTurn: {
+		copiesRows: false,
+		drop: (manager, prompt, turn) => recoveryOver(manager, [prompt]).recordDroppedTurn(turn),
+	},
 	// No compaction runs: the turn is taken out, then restored.
-	runRecoveryCompactionWithRollback: (manager, prompt, turn) =>
-		recoveryOver(manager, [prompt, turn]).runRecoveryCompactionWithRollback("overflow", turn, {
-			autoContinue: false,
-			owner: "maintenance",
-		}),
+	runRecoveryCompactionWithRollback: {
+		copiesRows: true,
+		drop: (manager, prompt, turn) =>
+			recoveryOver(manager, [prompt, turn]).runRecoveryCompactionWithRollback("overflow", turn, {
+				autoContinue: false,
+				owner: "maintenance",
+			}),
+	},
 };
 
 /** A turn that started a checkpoint: the request, the reply that called `checkpoint`, and the call's result. */
@@ -906,8 +938,9 @@ describe("release readers after a partial resume", () => {
 	// first; the drop's mark (`recordDroppedTurn`) copies nothing and reads none.
 	it.each(Object.keys(DROPS))(
 		"%s changes the stored session as after a full resume",
-		async drop => {
+		async name => {
 			using dir = TempDir.createSync("@omp-resume-release-drop-");
+			const { copiesRows, drop } = DROPS[name]!;
 			let prompt = "";
 			let failed = "";
 			const f = await generateCompactedSession(dir.path(), {
@@ -921,12 +954,13 @@ describe("release readers after a partial resume", () => {
 					manager.appendMessage(assistant("an answer after the compaction", "anthropic"));
 				},
 			});
-			const [partial, full] = await onBothManagers(f, async manager => {
+			const [partial, full] = await onBothManagers(f, async (manager, reads) => {
 				const turn = storedMessage(manager, failed) as AssistantMessage;
-				await DROPS[drop]!(manager, storedMessage(manager, prompt), turn);
-				return JSON.stringify(await storedOutcome(manager));
+				await drop(manager, storedMessage(manager, prompt), turn);
+				return { ...reads(), outcome: JSON.stringify(await storedOutcome(manager)) };
 			});
-			expect(partial).toBe(full);
+			expect(partial.outcome).toBe(full.outcome);
+			expect(partial.loaded).toBe(copiesRows);
 		},
 		120_000,
 	);
@@ -938,13 +972,18 @@ describe("release readers after a partial resume", () => {
 		async tail => {
 			using dir = TempDir.createSync("@omp-resume-release-retry-");
 			const f = await generateCompactedSession(dir.path(), { afterCompaction: RETRY_TAILS[tail] });
-			const [partial, full] = await onBothPaths(f, async ({ session, manager, requests }) => {
+			const [partial, full] = await onBothPaths(f, async ({ session, manager, requests }, reads) => {
 				const retried = await session.retry();
 				await session.waitForIdle();
-				return { retried, requests: requests.length, outcome: await sessionOutcome(manager, requests) };
+				return {
+					...reads(),
+					retried,
+					requests: requests.length,
+					outcome: await sessionOutcome(manager, requests),
+				};
 			});
 			expect(partial.result.outcome).toBe(full.result.outcome);
-			expect(partial.result).toMatchObject({ retried: true, requests: 1 });
+			expect(partial.result).toMatchObject({ retried: true, requests: 1, fences: 0, loaded: false });
 		},
 		120_000,
 	);
@@ -959,13 +998,13 @@ describe("release readers after a partial resume", () => {
 				manager.appendMessage({ ...assistant("", "anthropic"), content: [], stopReason: "aborted" });
 			},
 		});
-		const [partial, full] = await onBothPaths(f, async ({ session, manager, requests }) => {
+		const [partial, full] = await onBothPaths(f, async ({ session, manager, requests }, reads) => {
 			await session.resume();
 			await session.waitForIdle();
-			return { requests: requests.length, outcome: await sessionOutcome(manager, requests) };
+			return { ...reads(), requests: requests.length, outcome: await sessionOutcome(manager, requests) };
 		});
 		expect(partial.result.outcome).toBe(full.result.outcome);
-		expect(partial.result.requests).toBe(1);
+		expect(partial.result).toMatchObject({ requests: 1, fences: 0, loaded: false });
 	}, 120_000);
 
 	// A rewind reads the exploration branch whole and moves back to the checkpoint; it reads the history first, as the
@@ -1093,7 +1132,7 @@ describe("release readers after a partial resume", () => {
 		authStorage.keys.setRuntime("openrouter", "openrouter-test-key");
 		const modelRegistry = new ModelRegistry(authStorage, path.join(dir.path(), "models.yml"));
 		try {
-			const [partial, full] = await onBothManagers(f, async manager => {
+			const [partial, full] = await onBothManagers(f, async (manager, reads) => {
 				const model = createMockModel({ provider: "openrouter", id: "google/gemini-3.5-flash" }).model;
 				let calls = 0;
 				const agent = new Agent({
@@ -1120,12 +1159,13 @@ describe("release readers after a partial resume", () => {
 					await session.waitForIdle();
 					// The runaway was interrupted, and the reminder's continuation answered.
 					expect(calls).toBe(2);
-					return await sessionOutcome(manager, []);
+					return { ...reads(), outcome: await sessionOutcome(manager, []) };
 				} finally {
 					await session.dispose();
 				}
 			});
-			expect(partial).toBe(full);
+			expect(partial.outcome).toBe(full.outcome);
+			expect(partial).toMatchObject({ fences: 0, loaded: false });
 		} finally {
 			authStorage.close();
 		}
@@ -1535,7 +1575,7 @@ describe("release readers after a partial resume", () => {
 			const gatewayRoute = `${gateway.provider}/${gateway.id}`;
 			const sonnetRoute = `${sonnet.provider}/${sonnet.id}`;
 			try {
-				const [partial, full] = await onBothManagers(f, async manager => {
+				const [partial, full] = await onBothManagers(f, async (manager, reads) => {
 					const requested: string[] = [];
 					// Each run starts with no route cooling: the first request reaches the gateway, which holds it.
 					modelRegistry.clearSuppressedSelectors();
@@ -1576,12 +1616,13 @@ describe("release readers after a partial resume", () => {
 						await session.prompt("Review this change");
 						await session.waitForIdle();
 						expect(requested).toEqual([gatewayRoute, sonnetRoute]);
-						return await sessionOutcome(manager, requested);
+						return { ...reads(), outcome: await sessionOutcome(manager, requested) };
 					} finally {
 						await session.dispose();
 					}
 				});
-				expect(partial).toBe(full);
+				expect(partial.outcome).toBe(full.outcome);
+				expect(partial).toMatchObject({ fences: 0, loaded: false });
 			} finally {
 				authStorage.close();
 			}
