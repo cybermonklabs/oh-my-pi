@@ -55,6 +55,7 @@ import {
 } from "./types";
 import { detectLanguageId, LspOutcomeError, mergeDiagnosticLists, readTextFromDisk } from "./utils";
 import { EquivalentUriMap, fileToUri, uriToFile } from "./uri";
+import { HeldFileChanges } from "./held-changes";
 import { WATCHED_FILES_METHOD, WatchedFilesForwarder } from "./watched-files";
 
 /**
@@ -565,14 +566,19 @@ class LspDrainAbortError extends Error {
 }
 
 async function writeMessage(
-	sink: LspWriteSink,
+	client: LspClient,
 	message: LspJsonRpcRequest | LspJsonRpcNotification | LspJsonRpcResponse,
 	signal?: AbortSignal,
 ): Promise<void> {
 	if (signal?.aborted) {
 		throw abortReason(signal);
 	}
-	const write = Promise.resolve(sink.write(encodeMessageFrame(message)));
+	const sink = client.proc.stdin;
+	// One write: an abort between an opening and its closing would leave the file open.
+	const before = client.heldFileChanges?.before(message) ?? [];
+	const frame = encodeMessageFrame(message);
+	const frames = before.length > 0 ? Buffer.concat([...before.map(encodeMessageFrame), frame]) : frame;
+	const write = Promise.resolve(sink.write(frames));
 	// Attach before flush(): it may throw synchronously after write() returned a
 	// rejected Promise, and leaving that rejection unobserved kills the host.
 	void write.catch(() => {});
@@ -641,7 +647,7 @@ function queueWriteMessage(
 		.catch(() => {})
 		.then(() =>
 			writeMessage(
-				client.proc.stdin,
+				client,
 				message,
 				deliverQueued && signal?.aborted ? AbortSignal.timeout(DELIVER_QUEUED_TIMEOUT_MS) : signal,
 			),
@@ -1984,6 +1990,7 @@ export async function getOrCreateClient(
 			}
 
 			client.serverCapabilities = initResult.capabilities as LspClient["serverCapabilities"];
+			if (!client.proc.sharedMux) client.heldFileChanges = HeldFileChanges.for(initResult);
 
 			// Finish the initialize handshake before publishing the client as ready.
 			await sendNotification(client, "initialized", {}, startupSignal);

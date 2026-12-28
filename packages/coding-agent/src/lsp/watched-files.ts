@@ -76,7 +76,7 @@ export function advertisesWatchedFiles(initializeParams: unknown): boolean {
 }
 
 /** `DidChangeWatchedFilesParams`, as the client sends them for its own writes. */
-const ChangeParams = type({ changes: type({ uri: "string", type: "number" }).array() });
+export const ChangeParams = type({ changes: type({ uri: "string", type: "number" }).array() });
 
 /**
  * Whether `rel` (relative to a watched base, case-folded, `/`-separated) lies

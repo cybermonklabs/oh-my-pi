@@ -1,6 +1,7 @@
 import { type } from "@oh-my-pi/omptype";
 import { TOOL_TIMEOUTS } from "../tools/tool-timeouts";
 import type { LspIdentitySplit } from "./mux/protocol";
+import type { HeldFileChanges } from "./held-changes";
 import type { WatchedFilesForwarder } from "./watched-files";
 
 // =============================================================================
@@ -465,6 +466,8 @@ export interface LspClient {
 	dynamicCapabilityRegistrations?: Map<string, string>;
 	/** Reports changes to the files the server registered to watch; absent on mux-shared servers, whose mux owns it. */
 	watchedFiles?: WatchedFilesForwarder;
+	/** Set for a gopls this client started; the daemon has its own for one it hosts. */
+	heldFileChanges?: HeldFileChanges;
 	openFiles: Map<string, OpenFile>;
 	/**
 	 * Documents OMP closed and will reopen (for idleness, or mid diagnostics reopen),

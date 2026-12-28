@@ -16,6 +16,7 @@ import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import { encodeMessageFrame, MessageFramer } from "../../jsonrpc/message-framing";
+import { HeldFileChanges } from "../../lsp/held-changes";
 import {
 	LSP_ACQUIRE_METHOD,
 	LSP_MODULE_KIND,
@@ -33,7 +34,13 @@ import {
 	type MuxServerExit,
 	muxServerKey,
 } from "../../lsp/mux/protocol";
-import type { LspJsonRpcId, LspJsonRpcNotification, LspJsonRpcRequest, LspJsonRpcResponse } from "../../lsp/types";
+import type {
+	FileChangeType,
+	LspJsonRpcId,
+	LspJsonRpcNotification,
+	LspJsonRpcRequest,
+	LspJsonRpcResponse,
+} from "../../lsp/types";
 import { uriToFile } from "../../lsp/uri";
 import { advertisesWatchedFiles, WATCHED_FILES_METHOD, WatchedFilesForwarder } from "../../lsp/watched-files";
 import type {
@@ -131,6 +138,8 @@ interface LspUnitState {
 	/** Workspace folders sessions added; removed on restore. */
 	workspaceFolders: unknown[];
 	watchFiles: boolean;
+	/** {@link HeldFileChanges.snapshot}; absent from a daemon older than it, and for other servers than gopls. */
+	heldFileChanges?: Array<[string, FileChangeType]>;
 	nextId: number;
 	nextClientId: number;
 	stderrTail: string;
@@ -303,6 +312,7 @@ class LspServerUnit implements ModuleUnit {
 	 * attached session at once; created when the initialize asked the server to hand watching over.
 	 */
 	#watchedFiles?: WatchedFilesForwarder;
+	#heldFileChanges?: HeldFileChanges;
 
 	constructor(options: LspServerUnitOptions) {
 		this.#child = options.child;
@@ -416,6 +426,7 @@ class LspServerUnit implements ModuleUnit {
 			documents: [...this.#documents],
 			workspaceFolders,
 			watchFiles: this.#watchedFiles !== undefined,
+			heldFileChanges: this.#heldFileChanges?.snapshot(),
 			nextId: this.#nextId,
 			nextClientId: this.#nextClientId,
 			stderrTail: this.#stderrTail,
@@ -426,6 +437,7 @@ class LspServerUnit implements ModuleUnit {
 	/** Adopt re-exec state; the sessions it belonged to are gone, so their documents and folders are released. */
 	#restoreState(state: LspUnitState): void {
 		this.#initializeResult = state.initializeResult;
+		this.#heldFileChanges = HeldFileChanges.for(state.initializeResult, state.heldFileChanges);
 		this.#initializeCached = state.initializeCached;
 		this.#initializedSent = state.initializedSent;
 		this.#registrations = state.registrations;
@@ -707,6 +719,7 @@ class LspServerUnit implements ModuleUnit {
 				return;
 			}
 			this.#initializeResult = message.result;
+			this.#heldFileChanges = HeldFileChanges.for(message.result);
 			this.#initializeCached = true;
 			for (const [session, id] of this.#initializeWaiters) session.send(rpcResult(id, message.result));
 			this.#initializeWaiters.clear();
@@ -816,6 +829,8 @@ class LspServerUnit implements ModuleUnit {
 	#writeServer(message: RpcMessage): void {
 		if (this.#gone) return;
 		try {
+			for (const earlier of this.#heldFileChanges?.before(message) ?? [])
+				this.#child.write(encodeMessageFrame(earlier));
 			this.#child.write(encodeMessageFrame(message));
 		} catch (error) {
 			logger.warn("LSP server write failed", { server: this.#slot, error: String(error) });

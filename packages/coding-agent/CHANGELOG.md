@@ -1036,6 +1036,7 @@ The fork's earlier release notes are archived in [packages/coding-agent/CHANGELO
 - Failures, cancellations and pipeline timeouts from any diagnostic server now remain visible as incomplete, including late reports with no findings ([#22572](https://github.com/can1357/oh-my-pi/pull/22572) by [@sjawhar](https://github.com/sjawhar)).
 - A successful explicit `lsp` diagnostics call supersedes a file's older late diagnostics; later late diagnostics do not repeat the findings it showed, and still report an error it no longer showed when a write brings it back ([#22572](https://github.com/can1357/oh-my-pi/pull/22572) by [@sjawhar](https://github.com/sjawhar)).
 - Retired advisor edit/write tool slates no longer keep session-change callbacks on the primary session, and advisor tool-name discovery registers none ([#22572](https://github.com/can1357/oh-my-pi/pull/22572) by [@sjawhar](https://github.com/sjawhar)).
+- With gopls v0.25.0, an `lsp` rename or code action right after another edit no longer writes its changes at positions of the old text, which broke the Go code. gopls holds a notice of changed files for 50 ms; omp now makes it read them before the next request.
 
 ### Security
 
