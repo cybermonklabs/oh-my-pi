@@ -1,0 +1,62 @@
+# macfix's tests of omp-shell on an Intel Mac. A push starts it, because GitHub dispatches only a workflow file that ran before.
+name: evidence, macfix on an Intel Mac
+
+on:
+  push:
+    branches: [legion/INFRA-8093-evidence-intel-macfix]
+
+permissions:
+  contents: read
+
+# The tests run with passwordless sudo and could read the job's token.
+cache-mode: none
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  tests:
+    name: macfix (macos-15-intel)
+    runs-on: macos-15-intel
+    timeout-minutes: 120
+    env:
+      CARGO_TARGET_DIR: /Users/runner/target
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      NEXTEST_PROFILE: ci
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 9f32f3f8bdb60a3df3d75fb00ea3eb8749a0bcfe
+          path: with
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 3233b4cbf48998f23a8bdb30899f94c44ac145fe
+          path: without
+          persist-credentials: false
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-nextest@0.9.151
+      - name: Toolchain (rust-toolchain.toml's channel, minimal profile)
+        run: |
+          ch=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' with/rust-toolchain.toml | head -n 1)
+          rustup toolchain install "$ch" --profile minimal --no-self-update
+          echo "RUSTUP_TOOLCHAIN=$ch" >> "$GITHUB_ENV"
+          sw_vers; uname -m
+      - name: with
+        if: ${{ !cancelled() }}
+        working-directory: with
+        run: |
+          rc=0
+          cargo nextest run -p omp-shell -E 'test(below_login)|test(links_ours_below_it)' --no-fail-fast --retries 0 --success-output final || rc=$?
+          echo "EVIDENCE with $(git rev-parse HEAD) exit=$rc"
+          [ "$rc" = 0 ]
+      - name: without
+        if: ${{ !cancelled() }}
+        working-directory: without
+        run: |
+          rc=0
+          cargo nextest run -p omp-shell -E 'test(below_login)|test(links_ours_below_it)' --no-fail-fast --retries 0 --success-output final || rc=$?
+          echo "EVIDENCE without $(git rev-parse HEAD) exit=$rc"
+          [ "$rc" = 100 ]
