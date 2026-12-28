@@ -2258,11 +2258,35 @@ export function sessionJournalLiveness(sessionPath: string): SessionJournalLiven
  * {@link sessionJournalLiveness} of the transcript at `sessionPath` on `storage`. Only a file's journal has a lease on
  * disk: a store that keeps keys as given (SQL, Redis, memory) keeps none there, so a lease another process holds, or
  * one of a copy, says nothing about its transcript. Its own claim keeps a second writer off the session it names. The
- * file a live session here writes is that session under any name, so its path reads `here` on every store.
+ * file a live session here writes at that path is the store's transcript only when both hold one session, so such a
+ * path reads `here` when `storedId`, the id in the store's own row, is that session's, and `free` when it is another
+ * or `undefined`. `storedId` counts only where {@link livenessNeedsStoredId} says so; file storage ignores it.
  */
-export function storedJournalLiveness(sessionPath: string, storage: SessionStorage): SessionJournalLiveness {
+export function storedJournalLiveness(
+	sessionPath: string,
+	storage: SessionStorage,
+	storedId: string | undefined,
+): SessionJournalLiveness {
 	if (storage instanceof FileSessionStorage) return sessionJournalLiveness(sessionPath);
-	return sessionLeases.size > 0 && sessionJournalLiveness(sessionPath) === "here" ? "here" : "free";
+	return storedId !== undefined &&
+		storedId === readSessionHeaderIdSync(sessionPath) &&
+		sessionJournalLiveness(sessionPath) === "here"
+		? "here"
+		: "free";
+}
+
+/**
+ * Whether {@link storedJournalLiveness} of `sessionPath` on `storage` rests on the id in the store's own row: a live
+ * session here writes the file at that path, and `storage` is not file storage. A caller reads that id
+ * (`readSessionHeaderId`) only then, so a path no session here writes costs no store read. The read yields: ask
+ * {@link storedJournalLiveness} after it, and act on that answer with nothing awaited in between.
+ */
+export function livenessNeedsStoredId(sessionPath: string, storage: SessionStorage): boolean {
+	return (
+		!(storage instanceof FileSessionStorage) &&
+		sessionLeases.size > 0 &&
+		sessionJournalLiveness(sessionPath) === "here"
+	);
 }
 
 /**

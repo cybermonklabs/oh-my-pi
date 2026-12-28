@@ -13,6 +13,7 @@ import {
 	defaultSessionStorage,
 	FileSessionStorage,
 	isSameJournalFile,
+	livenessNeedsStoredId,
 	localSessionWriterChanges,
 	retryRacedRead,
 	type SessionJournalLiveness,
@@ -1733,13 +1734,16 @@ export async function registerRestoreTranscript(
 	};
 	if (!sessionFileBelongsToRoot(sessionFile, rootSessionFile)) return "ownership-conflict";
 	if (await transcriptTombstoned(sessionFile)) return unavailable();
+	let storedId = livenessNeedsStoredId(sessionFile, storage)
+		? await readSessionHeaderId(sessionFile, storage)
+		: undefined;
 	if (!parentsMatch()) return "ownership-conflict";
 	const matching = (ref: AgentRef | undefined) =>
 		ref?.kind === "sub" && ref.sessionFile === sessionFile && ref.parentId === parentId && ref.status !== "aborted"
 			? ref
 			: undefined;
 	const existing = registry.get(id);
-	const holder = storedJournalLiveness(sessionFile, storage);
+	const holder = storedJournalLiveness(sessionFile, storage, storedId);
 	if (holder !== "free") {
 		return (holder === "here" && existing?.session ? matching(existing) : undefined) ?? unavailable();
 	}
@@ -1756,8 +1760,11 @@ export async function registerRestoreTranscript(
 		rootSessionId(),
 	]);
 	if (metadata.incomplete || (await transcriptTombstoned(sessionFile))) return unavailable();
+	storedId ??= livenessNeedsStoredId(sessionFile, storage)
+		? await readSessionHeaderId(sessionFile, storage)
+		: undefined;
 	if (!parentsMatch()) return "ownership-conflict";
-	if (storedJournalLiveness(sessionFile, storage) !== "free") return unavailable();
+	if (storedJournalLiveness(sessionFile, storage, storedId) !== "free") return unavailable();
 	return (
 		matching(registry.get(id)) ??
 		registerPersistedGeneration(
@@ -2065,9 +2072,13 @@ async function registerPersistedSubagentsFromDir(
 			await Bun.sleep(0);
 			clock.lastYield = performance.now();
 		}
-		if (!shouldContinue()) return;
 		const sessionFile = path.join(dir, name);
-		const entryLiveness = storedJournalLiveness(sessionFile, storage);
+		// Read by the first question about this transcript that needs it, and kept for the later ones.
+		let storedId = livenessNeedsStoredId(sessionFile, storage)
+			? await readSessionHeaderId(sessionFile, storage)
+			: undefined;
+		if (!shouldContinue()) return;
+		const entryLiveness = storedJournalLiveness(sessionFile, storage, storedId);
 		if (entryLiveness !== "free") {
 			await takeLiveJournal(name, sessionFile, entryLiveness);
 			continue;
@@ -2091,12 +2102,15 @@ async function registerPersistedSubagentsFromDir(
 					readPersistedAgentMetadata(sessionFile, [], storage),
 					rootSessionId(),
 				]);
+				storedId ??= livenessNeedsStoredId(sessionFile, storage)
+					? await readSessionHeaderId(sessionFile, storage)
+					: undefined;
 				clock.lastYield = performance.now();
 				if (!shouldContinue()) return;
 				// The metadata read yields, and a session can take this journal
 				// while it does: register on a free answer with nothing awaited
 				// in between, as for a subagent transcript below.
-				const advisorLiveness = storedJournalLiveness(sessionFile, storage);
+				const advisorLiveness = storedJournalLiveness(sessionFile, storage, storedId);
 				if (advisorLiveness !== "free") {
 					await takeLiveJournal(name, sessionFile, advisorLiveness);
 					continue;
@@ -2146,6 +2160,9 @@ async function registerPersistedSubagentsFromDir(
 			// Not a turn of the loop when the scan's memo already holds the ids.
 			const vibeIds = await vibeOwned();
 			if (vibeIds.has(fsId)) continue;
+			storedId ??= livenessNeedsStoredId(sessionFile, storage)
+				? await readSessionHeaderId(sessionFile, storage)
+				: undefined;
 		}
 		const ownerId = parentId ?? MAIN_AGENT_ID;
 		// A bare filename-derived id can collide with an unrelated top-level
@@ -2184,7 +2201,7 @@ async function registerPersistedSubagentsFromDir(
 		// one latches the ref it finds, the other goes on to register a new
 		// one — so ask again here, and decide on a free answer before anything
 		// else can run.
-		const liveness = storedJournalLiveness(sessionFile, storage);
+		const liveness = storedJournalLiveness(sessionFile, storage, storedId);
 		if (liveness !== "free") {
 			await takeLiveJournal(name, sessionFile, liveness);
 			continue;
@@ -2230,6 +2247,9 @@ async function registerPersistedSubagentsFromDir(
 				readPersistedAgentMetadata(sessionFile, nestedPatchFiles(dir, fsId, await readNestedPatchNames()), storage),
 				rootSessionId(),
 			]);
+			storedId ??= livenessNeedsStoredId(sessionFile, storage)
+				? await readSessionHeaderId(sessionFile, storage)
+				: undefined;
 			clock.lastYield = performance.now();
 			if (!shouldContinue()) return;
 			// Metadata reads yield, and a session can take this journal while
@@ -2239,7 +2259,7 @@ async function registerPersistedSubagentsFromDir(
 			// latch it, so later scans keep it instead of replacing it. Ask
 			// again, as late as anything is derived from the answer, and
 			// register on a free answer with nothing awaited in between.
-			const registerLiveness = storedJournalLiveness(sessionFile, storage);
+			const registerLiveness = storedJournalLiveness(sessionFile, storage, storedId);
 			if (registerLiveness !== "free") {
 				await takeLiveJournal(name, sessionFile, registerLiveness);
 				continue;
