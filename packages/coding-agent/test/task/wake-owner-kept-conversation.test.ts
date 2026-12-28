@@ -58,7 +58,9 @@ function seenBy(live: AgentSession): { marked: number; unmarked: number } {
 		const text = JSON.stringify(message);
 		if (!text.includes(marker)) continue;
 		const details =
-			message.role === "custom" && message.details && typeof message.details === "object" ? message.details : undefined;
+			message.role === "custom" && message.details && typeof message.details === "object"
+				? message.details
+				: undefined;
 		const body = details ? Reflect.get(details, "message") : undefined;
 		if (typeof body === "string" && body.includes(unconfirmed)) seen.marked++;
 		else seen.unmarked++;
@@ -104,7 +106,9 @@ it.each([
 			tools: [step],
 			extra: { agentId: child, agentKind: "sub", asyncJobManager: manager },
 			answer: () =>
-				++calls === 1 ? { content: [{ type: "toolCall" as const, name: step.name, arguments: {} }] } : { content: [marker] },
+				++calls === 1
+					? { content: [{ type: "toolCall" as const, name: step.name, arguments: {} }] }
+					: { content: [marker] },
 		});
 		AgentRegistry.global().register({
 			id: child,
