@@ -19,11 +19,10 @@
  * Step 1 happens once per top-level call; steps 2 and 3 are per-spawn.
  */
 import * as fs from "node:fs/promises";
-import * as os from "node:os";
 import * as path from "node:path";
 import type * as natives from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { logger, postmortem, prompt, Snowflake } from "@oh-my-pi/pi-utils";
+import { logger, postmortem, prompt } from "@oh-my-pi/pi-utils";
 import isolationErrorTemplate from "../prompts/tools/isolation-error.md" with { type: "text" };
 import isolationSummaryTemplate from "../prompts/tools/isolation-summary.md" with { type: "text" };
 import { AgentIdOwnedError, AgentLifecycleManager, freeAgentIdForSpawn } from "../registry/agent-lifecycle";
@@ -310,23 +309,24 @@ interface RunChanges {
 }
 
 /**
- * A new file in the OS temp directory for an isolated run's baseline, kept until the run's cleanup. Not in the run's
- * artifacts directory: a caller may remove that once the run ends, while a parked agent's release still reads it.
+ * Prefix of the dir an isolated run keeps its baseline in: a new dir, mode 0700, in the workspace's task-isolation dir
+ * beside its owner marker ({@link IsolationWorkspace.baseDir}). The workspace's cleanup removes it with that dir, and so
+ * does `omp worktree clear` once no live process owns the dir, after a crash too. Not in the run's artifacts dir: a
+ * caller may remove that once the run ends, while a parked agent's release still reads the baseline.
  */
-function newBaselinePath(agentId: string): string {
-	return path.join(os.tmpdir(), `omp-isolation-baseline-${agentId}-${Snowflake.next()}.json`);
-}
+const BASELINE_DIR_PREFIX = ".omp-baseline-";
 
 /**
- * Read `workspace`'s changes, keeping the baseline at `file`. A workspace that keeps its own starting state
+ * Read `workspace`'s changes, keeping the baseline in `file` (mode 0600). A workspace that keeps its own starting state
  * ({@link IsolationWorkspace.start}) needs nothing taken now: its baseline is read once, when first needed, and kept
  * there; any other gets its baseline captured before the run begins.
  */
 async function trackChanges(workspace: IsolationWorkspace, repoRoot: string, file: string): Promise<RunChanges> {
 	const readBaseline = async (): Promise<WorktreeBaseline> => JSON.parse(await Bun.file(file).text());
+	const keepBaseline = (baseline: WorktreeBaseline) => fs.writeFile(file, JSON.stringify(baseline), { mode: 0o600 });
 	const start = workspace.start;
 	if (!start) {
-		await Bun.write(file, JSON.stringify(await captureIsolationBaseline(workspace.dir, repoRoot)));
+		await keepBaseline(await captureIsolationBaseline(workspace.dir, repoRoot));
 		return {
 			delta: async () => captureDeltaPatch(workspace.dir, await readBaseline()),
 			baseline: readBaseline,
@@ -338,7 +338,7 @@ async function trackChanges(workspace: IsolationWorkspace, repoRoot: string, fil
 			pending ??
 			start
 				.baseline()
-				.then(read => Bun.write(file, JSON.stringify(read)))
+				.then(keepBaseline)
 				.then(
 					() => undefined,
 					(err: unknown) => {
@@ -446,6 +446,11 @@ export interface WorkspaceStart {
 export interface IsolationWorkspace {
 	/** The checkout the subagent runs in. */
 	readonly dir: string;
+	/**
+	 * The workspace's task-isolation dir, which holds its owner marker (see `taskIsolationBaseDir`): the workspace's
+	 * cleanup removes it, and so does `omp worktree clear` once no live process owns it. {@link retain} moves it.
+	 */
+	readonly baseDir: string;
 	/** Set when the workspace keeps the state it opened in; then no baseline is taken at start. */
 	readonly start?: WorkspaceStart;
 	/** Keep the workspace past the run (its changes could not be captured) and say where it stays. */
@@ -463,6 +468,7 @@ export function nativeWorkspace(backend: IsoBackendKind | undefined): OpenWorksp
 		const handle = await ensureIsolation(repoRoot, agentId, backend);
 		return {
 			dir: handle.mergedDir,
+			baseDir: path.dirname(handle.mergedDir),
 			retain: () => retainIsolationWorkspace(handle.mergedDir, handle.backend),
 			cleanup: () => cleanupIsolation(handle),
 		};
@@ -495,7 +501,7 @@ function renderIsolationError(context: IsolationErrorContext): string {
  * reaches neither the run's options nor the baseline. The options carry the caller's callbacks, which reach the
  * spawning task job's tap of the subagent's tool output, and the caller's `deferIrcWakeRelease`, whose scope keeps the
  * run's IRC wake release and through it the subagent's session. The baseline is the parent checkout's uncommitted
- * change, up to the isolation-snapshot budget of diff text; {@link RunChanges} keeps it in the file at `baselinePath`.
+ * change, up to the isolation-snapshot budget of diff text; {@link RunChanges} keeps it in the dir at `baselineDir`.
  */
 interface IsolationRunState {
 	readonly agentId: string;
@@ -503,8 +509,11 @@ interface IsolationRunState {
 	readonly description: string | undefined;
 	/** The caller's own release hook (`ExecutorOptions.onRelease`), run before the workspace is removed. */
 	readonly baseRelease: (() => Promise<void>) | undefined;
-	/** The file {@link changes} keeps the baseline in; removed with the workspace. */
-	readonly baselinePath: string;
+	/**
+	 * The dir {@link changes} keeps the baseline in (see {@link BASELINE_DIR_PREFIX}), until it is removed: with the
+	 * workspace, or before a retained workspace moves.
+	 */
+	baselineDir?: string;
 	workspace?: IsolationWorkspace;
 	changes?: RunChanges;
 	/** Fingerprint of the delta handed to the caller at run end; a release writes and commits only a changed delta. */
@@ -527,11 +536,11 @@ function releaseRunBase(state: IsolationRunState): Promise<void> {
 	return state.baseReleasePromise;
 }
 
-/** Run the caller's release hook, then remove the workspace unless it is retained, and the baseline file; once. */
+/** Run the caller's release hook, then remove the workspace unless it is retained; once. The baseline goes either way. */
 function cleanUpIsolatedRun(state: IsolationRunState): Promise<void> {
 	state.cleanupPromise ??= (async () => {
-		await releaseRunBase(state);
 		try {
+			await releaseRunBase(state);
 			if (state.workspace && !state.retainWorkspace) await state.workspace.cleanup();
 		} finally {
 			await removeBaseline(state);
@@ -540,17 +549,30 @@ function cleanUpIsolatedRun(state: IsolationRunState): Promise<void> {
 	return state.cleanupPromise;
 }
 
-/** Remove the file {@link RunChanges} kept the run's baseline in: nothing reads it once the run is cleaned up. */
+/** Remove the dir {@link RunChanges} kept the run's baseline in, once: nothing reads the baseline again. */
 async function removeBaseline(state: IsolationRunState): Promise<void> {
+	const dir = state.baselineDir;
+	if (dir === undefined) return;
+	state.baselineDir = undefined;
 	try {
-		await fs.rm(state.baselinePath, { force: true });
+		await fs.rm(dir, { recursive: true, force: true });
 	} catch (error) {
 		logger.warn("Isolated task baseline could not be removed", {
 			agentId: state.agentId,
-			path: state.baselinePath,
+			path: dir,
 			error: error instanceof Error ? error.message : String(error),
 		});
 	}
+}
+
+/**
+ * Keep the run's workspace past the run, its changes not captured. They never are again, so the baseline goes first,
+ * before {@link IsolationWorkspace.retain} moves the dir it is in.
+ */
+async function retainWorkspace(state: IsolationRunState, workspace: IsolationWorkspace): Promise<RetainedWorkspace> {
+	state.retainWorkspace = true;
+	await removeBaseline(state);
+	return workspace.retain();
 }
 
 /**
@@ -598,8 +620,7 @@ async function releaseKeptAliveRun(state: IsolationRunState): Promise<void> {
 			if (captured.fingerprint === state.handedOff) return;
 			patchResult = await persistIsolationPatch(captured.delta, state.artifactsDir, state.agentId);
 		} catch (captureErr) {
-			state.retainWorkspace = true;
-			const retained = await workspace.retain();
+			const retained = await retainWorkspace(state, workspace);
 			throw new Error(
 				renderIsolationError({
 					kind: "patch-capture-failed",
@@ -680,7 +701,6 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 		artifactsDir: opts.artifactsDir,
 		description: opts.description,
 		baseRelease: opts.baseOptions.onRelease,
-		baselinePath: newBaselinePath(opts.agentId),
 		retainWorkspace: false,
 	};
 	/** Set once the run's end has waited for the cleanup the run deferred; a failed run's end goes on without it. */
@@ -724,7 +744,12 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 		const workspace = await opts.openWorkspace(opts.context.repoRoot, opts.agentId);
 		state.workspace = workspace;
 		const isolationDir = workspace.dir;
-		const runChanges = await trackChanges(workspace, opts.context.repoRoot, state.baselinePath);
+		state.baselineDir = await fs.mkdtemp(path.join(workspace.baseDir, BASELINE_DIR_PREFIX));
+		const runChanges = await trackChanges(
+			workspace,
+			opts.context.repoRoot,
+			path.join(state.baselineDir, "baseline.json"),
+		);
 		state.changes = runChanges;
 		const result = await runSubprocess({
 			...opts.baseOptions,
@@ -794,8 +819,7 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 						error: renderIsolationError({ kind: "merge-failed", message: msg, rescueBranch }),
 					});
 				} catch (patchErr) {
-					state.retainWorkspace = true;
-					const retained = await workspace.retain();
+					const retained = await retainWorkspace(state, workspace);
 					return rememberAgentArtifacts({
 						...result,
 						error: renderIsolationError({
@@ -842,8 +866,7 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 					nestedPatchPaths,
 				});
 			} catch (persistErr) {
-				state.retainWorkspace = true;
-				const retained = await workspace.retain();
+				const retained = await retainWorkspace(state, workspace);
 				return rememberAgentArtifacts({
 					...result,
 					branchName: commitResult?.branchName,
@@ -863,8 +886,7 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 				const artifacts = await handOffPatch(runChanges);
 				return rememberAgentArtifacts({ ...result, ...artifacts });
 			} catch (patchErr) {
-				state.retainWorkspace = true;
-				const retained = await workspace.retain();
+				const retained = await retainWorkspace(state, workspace);
 				return rememberAgentArtifacts({
 					...result,
 					error: renderIsolationError({
@@ -915,9 +937,7 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 				// synchronous step, and cannot end before the second read, since it
 				// awaits the hook, which on a worker needs this thread. A release
 				// that starts between the reads finds no adoption, calls no hook and
-				// leaves the cleanup to this run's end. A retained workspace's
-				// changes are never captured again: its baseline is of no more use.
-				if (state.retainWorkspace) await removeBaseline(state);
+				// leaves the cleanup to this run's end.
 			} else if (keptAlive && lifecycle.isReleasing(opts.agentId)) {
 				// A release of the agent is in flight, and nothing called the hook
 				// yet. One that took the agent's adoption calls it once it has

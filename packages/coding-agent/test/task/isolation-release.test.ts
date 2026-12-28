@@ -108,6 +108,21 @@ function finalizeFinished(id: string, session: AgentSession, onRelease?: () => P
 }
 
 /**
+ * The handle `ensureIsolation` returns for a native workspace in a new task-isolation dir, which the run keeps its
+ * baseline in; the dir goes after the test.
+ */
+async function isolationHandle(): Promise<worktreeModule.IsolationHandle> {
+	const baseDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-isolation-slot-"));
+	tempRoots.push(baseDir);
+	return {
+		mergedDir: path.join(baseDir, "m"),
+		backend: natives.IsoBackendKind.Rcopy,
+		fellBack: false,
+		fallbackReason: null,
+	};
+}
+
+/**
  * Runs the kept-alive isolated agent `id` in `mergeMode`, its patch files written to `artifactsDir`, for a caller that
  * takes the run's deferred cleanup over through `onCleanupDeferred` when given.
  */
@@ -148,12 +163,7 @@ async function commitsAcrossRelease(
 ): Promise<number> {
 	const artifactsDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-isolation-release-"));
 	tempRoots.push(artifactsDir);
-	vi.spyOn(worktreeModule, "ensureIsolation").mockResolvedValue({
-		mergedDir: "/repo/isolated",
-		backend: natives.IsoBackendKind.Rcopy,
-		fellBack: false,
-		fallbackReason: null,
-	});
+	vi.spyOn(worktreeModule, "ensureIsolation").mockResolvedValue(await isolationHandle());
 	vi.spyOn(worktreeModule, "captureIsolationBaseline").mockResolvedValue(BASELINE);
 	vi.spyOn(worktreeModule, "cleanupIsolation").mockImplementation(options.cleanup ?? (async () => {}));
 	vi.spyOn(worktreeModule, "captureDeltaPatch").mockResolvedValue({ rootPatch: releasePatch, nestedPatches: [] });
@@ -1828,12 +1838,7 @@ it("keeps no baseline of a parked branch-mode agent whose checkout reads its own
 	const id = "ParkedOwnBaseline";
 	const artifactsDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-isolation-release-"));
 	tempRoots.push(artifactsDir);
-	vi.spyOn(worktreeModule, "ensureIsolation").mockResolvedValue({
-		mergedDir: "/repo/isolated",
-		backend: natives.IsoBackendKind.Rcopy,
-		fellBack: false,
-		fallbackReason: null,
-	});
+	vi.spyOn(worktreeModule, "ensureIsolation").mockResolvedValue(await isolationHandle());
 	vi.spyOn(worktreeModule, "cleanupIsolation").mockResolvedValue();
 	const commitSpy = vi.spyOn(worktreeModule, "commitToBranch").mockResolvedValue({
 		branchName: `omp/task/${id}`,
