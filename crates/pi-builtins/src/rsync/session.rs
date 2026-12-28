@@ -556,7 +556,11 @@ pub(crate) fn run(host: &mut Host, argv: Vec<OsString>) -> i32 {
 			}
 		}
 	};
-	if io.cancel.load(Ordering::Relaxed) { RERR_SIGNAL } else { code }
+	// A cancel that landed after the exit was logged is upstream's signal
+	// inside exit_cleanup, which keeps the first nonzero code (cleanup.c,
+	// "Preserve first error exit info when recursing"): only a zero status
+	// becomes the signal's.
+	if io.cancel.load(Ordering::Relaxed) && code == 0 { RERR_SIGNAL } else { code }
 }
 
 /// The charset the shell's locale lets printed messages carry (upstream
@@ -1610,6 +1614,18 @@ fn setup_failed(logger: &Logger, err: &RsyncError, streams: Streams, mut peer: P
 	code
 }
 
+#[cfg(test)]
+thread_local! {
+	/// Runs once on the client's thread after the client has its peer's
+	/// status: tests place a cancel there that lands after the copy.
+	pub(crate) static AFTER_PEER_STATUS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+		const { std::cell::RefCell::new(None) };
+	/// Runs once on the client's thread right after it logs its exit: tests
+	/// place a cancel there that lands after the exit is logged.
+	pub(crate) static AFTER_EXIT_LOGGED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+		const { std::cell::RefCell::new(None) };
+}
+
 impl ClientRun<'_> {
 	/// upstream `client_run` + the client's exit_cleanup.
 	fn run(self, mut streams: Streams, mut peer: PeerKind) -> i32 {
@@ -1782,6 +1798,10 @@ impl ClientRun<'_> {
 		let failed = failure.is_some() || cancelled;
 		// The peer's status (wait_process_with_flush / cleanup_child_pid).
 		let status = peer.status(failed);
+		#[cfg(test)]
+		if let Some(hook) = AFTER_PEER_STATUS.take() {
+			hook();
+		}
 		let mut stats = lock(&outcome.ctx.stats).clone();
 		if let Some(totals) = outcome.totals {
 			stats.total_read = totals.0;
@@ -1794,6 +1814,16 @@ impl ClientRun<'_> {
 		// The log-file exit line (log_exit) reports the live counters, which
 		// include the goodbye exchanged after handle_stats took its snapshot.
 		let stats = live_totals(stats, &outcome.ctx.counters);
+		// A cancel that lands after the check above, while the client waits
+		// for its peer or after it has the peer's status, is upstream's signal
+		// before exit_cleanup logs the exit: sig_int's exit_cleanup(RERR_SIGNAL)
+		// logs the signal trailer. A run that has already failed is inside
+		// exit_cleanup for its first code by then (the receiver's
+		// MSG_ERROR_EXIT, io.c), so the signal changes neither the code nor
+		// the messages. One that lands after the exit is logged changes only a
+		// zero status (`run`'s last check), because exit_cleanup does not
+		// repeat the logging step it already took and keeps the first code.
+		let cancelled = cancelled || (failure.is_none() && self.io.host_cancel.load(Ordering::Relaxed));
 		let (code, role) = if cancelled {
 			let err = RsyncError::cancelled();
 			let role = failure.as_ref().map_or(outcome.role, |f| f.role);
@@ -1816,6 +1846,10 @@ impl ClientRun<'_> {
 				}
 			}
 		};
+		#[cfg(test)]
+		if let Some(hook) = AFTER_EXIT_LOGGED.take() {
+			hook();
+		}
 		if !cancelled {
 			let tail = Tail {
 				writer,
