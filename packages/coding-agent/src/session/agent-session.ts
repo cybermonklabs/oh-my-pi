@@ -1104,6 +1104,11 @@ type FailureRoute = {
 	end: number | undefined;
 	readonly stopState: AgentRunStopState;
 	readonly deferredEnd: DeferredAgentEnd;
+	/**
+	 * Where the stored branch ended as the end began, before its first await, also for its resumes: the failed turn is
+	 * written only while the branch still ends there ({@link AgentSession} `#writeFailureRecord`).
+	 */
+	readonly branchEnd: string | undefined;
 	readonly ttsrAbortPendingAtAgentEnd: boolean;
 	readonly emptyOutputRecovery: "continue" | "terminal" | undefined;
 	readonly activeGoal: boolean;
@@ -7500,6 +7505,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				: undefined;
 		// The end routine this agent_end runs in ({@link #dispatchAgentEvent}): its retry decisions carry this token.
 		const endToken = event.type === "agent_end" ? this.#recovery.currentEnd : undefined;
+		// Where the stored branch ended as this end began, read before any await ({@link FailureRoute} `branchEnd`).
+		const branchEnd = event.type === "agent_end" ? this.#recovery.storedBranchEnd() : undefined;
 		if (event.type === "agent_end") {
 			if (endReply) this.#lastAssistantReply = undefined;
 			stopState.deferredEnd = undefined;
@@ -8168,8 +8175,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// tool_result and corrupts message history. The handler also
 			// schedules its own retry, so a real empty stop never needs the
 			// active-goal threshold pre-empt below.
-			// A cancelled end decides nothing: no empty-stop prune, reminder or continuation, nor anything after.
+			// A cancelled end decides nothing: no empty-stop prune, reminder or continuation, nor anything after. Its
+			// failure is still the turn's outcome, recorded as the route's cancelled exits record it.
 			if (endToken !== undefined && this.#recovery.isEndCancelled(endToken)) {
+				await this.#writeFailureRecord(msg, branchEnd);
 				await stop("aborted");
 				return;
 			}
@@ -8198,6 +8207,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					end: endToken,
 					stopState,
 					deferredEnd: end,
+					branchEnd,
 					ttsrAbortPendingAtAgentEnd,
 					emptyOutputRecovery,
 					activeGoal,
@@ -8226,7 +8236,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		for (let index = ROUTE_STEPS.indexOf(from.step); index < ROUTE_STEPS.length; index++) {
 			// A cancelled end decides nothing: it stops before any step's effect.
 			if (this.#routeCancelled(route)) {
-				await this.#routeStop(route, "aborted");
+				await this.#routeCancelledStop(route);
 				return;
 			}
 			const result = await this.#runRouteStep(route, ROUTE_STEPS[index]!, checkpoint);
@@ -8254,6 +8264,34 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Publishes the end as stopped: also after a continuing publication, as a deferred end can. */
 	#routeStop(route: FailureRoute, stop: StopRoute): Promise<void> {
 		return this.#settleStoppedAgentEnd(route.stopState, route.deferredEnd, stop);
+	}
+
+	/** Publishes a cancelled end as stopped, after the record of the failure it ends ({@link #writeFailureRecord}). */
+	async #routeCancelledStop(route: FailureRoute): Promise<void> {
+		await this.#writeFailureRecord(route.msg, route.branchEnd);
+		await this.#routeStop(route, "aborted");
+	}
+
+	/**
+	 * The one writer of the failed turn a run's end leaves: a content-less error turn is not written at its
+	 * message_end, and without this the session file stops at the turn's input and the provider's error is lost
+	 * (#6249). The terminal step writes it, and so does an end a stop or a retry cancellation cut short, at any step: a
+	 * cancelled end decides nothing (no retry, prune, compaction, continuation or stop hook), but the failure it ends is
+	 * still the turn's outcome. Idempotent, and a no-op for a turn with content. Nothing is written for a classifier
+	 * refusal or a content-less context overflow (persisted, one would replay an empty assistant turn on reload), for a
+	 * failed turn whose stop record a retry close took (that close writes it with its abort record), or once the stored
+	 * branch no longer ends where it ended as the end began (`branchEnd`): appended after a newer turn's input, the old
+	 * failure would read as that turn's outcome, as a saga close's would. Both are read just before the append, after
+	 * every wait.
+	 */
+	async #writeFailureRecord(msg: AssistantMessage, branchEnd: string | undefined): Promise<void> {
+		if (this.#recovery.isClassifierRefusal(msg) || AIError.isContextOverflow(msg, this.model?.contextWindow ?? 0)) {
+			return;
+		}
+		await this.#recovery.persistTerminalEmptyErrorTurn(
+			msg,
+			() => !this.#recovery.stopRecordTaken(msg) && this.#recovery.storedBranchEnd() === branchEnd,
+		);
 	}
 
 	/** Whether the routine's end (or resume) was cancelled: it then decides nothing more. */
@@ -8306,7 +8344,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			case "parked":
 				return "parked";
 			case "cancelled":
-				await this.#routeStop(route, "aborted");
+				await this.#routeCancelledStop(route);
 				return "done";
 			case "decided-elsewhere":
 				await this.#routeDecidedElsewhere(route);
@@ -8423,7 +8461,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (msg.stopReason !== "error") return "next";
 				const decision = this.#recovery.decideTerminal(route.order, route.end);
 				if (decision === "cancelled") {
-					await this.#routeStop(route, "aborted");
+					await this.#routeCancelledStop(route);
 					return "done";
 				}
 				if (decision !== "superseded") return "next";
@@ -8451,7 +8489,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (result !== "declined") return this.#afterRoutePolicy(route, result);
 		}
 		if (route.end !== undefined && this.#recovery.isEndCancelled(route.end)) {
-			await this.#routeStop(route, "aborted");
+			await this.#routeCancelledStop(route);
 			return "done";
 		}
 		route.log("active-goal-pre-empt-checkCompaction");
@@ -8459,7 +8497,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#trackPostPromptTask(compactionTask);
 		const compactionResult = await compactionTask;
 		if (this.#routeCancelled(route)) {
-			await this.#routeStop(route, "aborted");
+			await this.#routeCancelledStop(route);
 			return "done";
 		}
 		route.compactionResult = compactionResult;
@@ -8551,15 +8589,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#recovery.isClassifierRefusal(msg)) {
 			this.#prunedTerminalFailure = msg;
 			this.#recovery.removeAssistantMessageFromActiveContext(msg);
-		} else if (!AIError.isContextOverflow(msg, this.model?.contextWindow ?? 0)) {
-			// No retry, fallback, or compaction continuation fired: this errored
-			// turn ends the run. #persistSessionMessageIfMissing dropped it as an
-			// empty error turn, so record it here — otherwise the JSONL stops at
-			// the last tool result and the provider's errorMessage is lost (#6249).
-			// Idempotent and a no-op for non-empty turns. Content-less overflow
-			// rejections stay live-UI only per the auto-compaction progress guard:
-			// persisting one would replay an empty assistant turn on reload.
-			await this.#recovery.persistTerminalEmptyErrorTurn(msg);
+		} else {
+			// No retry, fallback, or compaction continuation fired: this errored turn ends the run, and its record is
+			// written here, before the cancel checks below (#6249).
+			await this.#writeFailureRecord(msg, route.branchEnd);
 		}
 		this.#recovery.releaseRetry(route.end);
 

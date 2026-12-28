@@ -1404,6 +1404,23 @@ export class TurnRecovery {
 	}
 
 	/**
+	 * Where the stored branch ends now: the entry id of its last message ({@link storedLastMessage}). A run's end reads
+	 * it as it begins, before its first await, as a saga close does ({@link #endTakenSaga}): the end then writes its
+	 * failure only while the branch still ends there, not after a newer turn's input.
+	 */
+	storedBranchEnd(): string | undefined {
+		return storedLastMessage(this.#host.sessionManager)?.entryId;
+	}
+
+	/**
+	 * Whether a retry close took the stop record of `failed` ({@link #cancelClose}): that close writes the failed turn
+	 * and the abort record after it together, so no other writer writes the failed turn.
+	 */
+	stopRecordTaken(failed: AssistantMessage): boolean {
+		return this.#stopRecordsTaken.has(failed);
+	}
+
+	/**
 	 * Registers follow-up work of end `token` (by default the end whose scope runs now): its receipt, or undefined when no
 	 * live end, nor one with follow-up work pending, takes it. Report the work's end with {@link successorDone}.
 	 */
@@ -1870,9 +1887,12 @@ export class TurnRecovery {
 		});
 	}
 
-	/** Persists an otherwise skipped terminal empty error turn. */
-	persistTerminalEmptyErrorTurn(message: AssistantMessage): Promise<void> {
-		return this.#persistTerminalEmptyErrorTurn(message);
+	/**
+	 * Persists an otherwise skipped terminal empty error turn. `mayWrite`, read once just before the write, is the
+	 * caller's branch-tail guard: when it says no, nothing is written.
+	 */
+	persistTerminalEmptyErrorTurn(message: AssistantMessage, mayWrite?: () => boolean): Promise<void> {
+		return this.#persistTerminalEmptyErrorTurn(message, mayWrite);
 	}
 
 	/**
@@ -2483,6 +2503,12 @@ export class TurnRecovery {
 	 * writes it again on purpose (a recovery compaction that freed nothing, before its dead end) still writes it.
 	 */
 	readonly #walkDroppedTurns = new WeakMap<AssistantMessage, string | undefined>();
+
+	/**
+	 * The failed turns whose stop record a retry close took ({@link #cancelClose}): taken at the cancellation's step,
+	 * before any write, so a run's end that the same stop cut short leaves the failed turn to that close.
+	 */
+	readonly #stopRecordsTaken = new WeakSet<AssistantMessage>();
 
 	/**
 	 * Durably record a terminal empty error turn (`stopReason: "error"` with no
@@ -3195,6 +3221,9 @@ export class TurnRecovery {
 			return "not-applicable";
 		}
 		const generation = this.#host.promptGeneration();
+		// The generation of the run that ended with this failure, read before the shake: a run started during the shake
+		// takes the live one, and a stop that ended this run ends it still.
+		const runGeneration = this.#host.activeRunGeneration();
 		const promptSequence = this.#host.promptSequence();
 		const replayUnsafe = this.#hasReplayUnsafeOutput(message);
 		const retrySettings = cfgRetry.get(this.#host.settings);
@@ -3203,7 +3232,7 @@ export class TurnRecovery {
 			!retrySettings.enabled ||
 			retrySettings.maxRetries <= this.#retryAttempt ||
 			this.#host.isDisposed() ||
-			this.#host.stopEnded(this.#host.activeRunGeneration()) ||
+			this.#host.stopEnded(runGeneration) ||
 			this.#host.isCompacting() ||
 			replayUnsafe
 		) {
@@ -3217,16 +3246,18 @@ export class TurnRecovery {
 		}
 		this.#requestBodyReadTimeoutRecoveryPromptSequence = promptSequence;
 		const shook = await this.#host.shakeForRequestBodyReadTimeout(generation);
+		// As before the shake, a stop that ended this run, or a disposal, takes the terminal outcome. The stop cancelled
+		// this end as well, but only a cancellation with no stop behind it (`abortRetry`) leaves the turn where it is:
+		// read first, the cancelled check would keep the failed turn in the live context for a stop that lands during
+		// the shake, and prune it for the same stop landing a moment earlier.
+		if (this.#host.isDisposed() || this.#host.stopEnded(runGeneration)) {
+			return this.#requestBodyTimeoutTerminal(message, replayUnsafe);
+		}
 		if (options?.end !== undefined && this.#ownership.isCancelled(options.end)) {
 			this.#noteOutcome(options);
 			return "cancelled";
 		}
-		if (
-			!shook ||
-			this.#host.promptGeneration() !== generation ||
-			this.#host.isDisposed() ||
-			this.#host.stopEnded(this.#host.activeRunGeneration())
-		) {
+		if (!shook || this.#host.promptGeneration() !== generation) {
 			return this.#requestBodyTimeoutTerminal(message, replayUnsafe);
 		}
 		return this.resumeResponsesRequestBodyReadTimeout(message, replayUnsafe, options);
@@ -5746,8 +5777,10 @@ export class TurnRecovery {
 		stopped: boolean,
 	): SagaClose {
 		const owner = settled.owner.kind;
+		const stopRecord = stopped && owner !== "run" && owner !== "end" ? failed : undefined;
+		if (stopRecord) this.#stopRecordsTaken.add(stopRecord);
 		return {
-			stopRecord: stopped && owner !== "run" && owner !== "end" ? failed : undefined,
+			stopRecord,
 			end: settled.announced ? { success: false, attempt: context.attempt, finalError: RETRY_CANCELLED } : undefined,
 		};
 	}

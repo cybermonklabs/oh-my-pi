@@ -786,6 +786,36 @@ describe("AgentSession Responses request-body timeout recovery", () => {
 		}
 	});
 
+	it("writes no failed turn after a newer turn's input that landed before the stop", async () => {
+		const artifactStarted = Promise.withResolvers<void>();
+		const releaseArtifact = Promise.withResolvers<{ id?: string; path?: string }>();
+		const harness = await createSessionHarness();
+		const allocateArtifactPath = vi
+			.spyOn(harness.sessionManager, "allocateArtifactPath")
+			.mockImplementation(async () => {
+				artifactStarted.resolve();
+				return await releaseArtifact.promise;
+			});
+		try {
+			const prompt = harness.session.prompt("continue");
+			await artifactStarted.promise;
+			// A newer turn's input is stored while the shake waits: the old failure, written after it, would read as the
+			// newer turn's outcome.
+			harness.sessionManager.appendMessage({ role: "user", content: "newer turn's input", timestamp: Date.now() });
+			const abort = harness.session.abort({ reason: "negative-test-cancel-after-newer-input" });
+			releaseArtifact.resolve({});
+			await abort;
+			await prompt;
+			await harness.session.waitForIdle();
+			expect(harness.requests).toHaveLength(1);
+			expect(persistedAssistantErrors(harness)).toHaveLength(0);
+			expect(activeAssistantErrors(harness)).toHaveLength(0);
+		} finally {
+			allocateArtifactPath.mockRestore();
+			await harness.cleanup();
+		}
+	});
+
 	it("keeps the committed rewrite authoritative after abort during the durable write", async () => {
 		const recordStarted = Promise.withResolvers<void>();
 		const releaseRecord = Promise.withResolvers<void>();
