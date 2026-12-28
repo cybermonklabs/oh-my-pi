@@ -1,5 +1,5 @@
 import { addModelCallGuard, type Model } from "@oh-my-pi/pi-ai";
-import type { ModelRegistry } from "../config/model-registry";
+import type { ModelRegistry, SelectorCooldownRecord } from "../config/model-registry";
 import { formatModelStringWithRouting } from "../config/model-resolver";
 
 const HOLD_PREFIX = "The route is cooling; no request goes to ";
@@ -32,10 +32,15 @@ const installed = new WeakMap<ModelRegistry, Map<object, InstalledGuard>>();
  * checkpoint runs before each send, a provider's own resends included, so a call can be held after it sent.
  * A walk-only cooldown (`SelectorCooldown.walkOnly`) refuses none: only the router's choices read it, and the
  * session that asks for the route's model still sends to it. The route is the model's `provider/id` with its
- * `@upstream`. `scope` is the session's model-call scope token. One guard per registry and scope;
- * returns the release.
+ * `@upstream`. `scope` is the session's model-call scope token; `recorded`, the cooldowns that session's own
+ * transcript records, which hold its requests before the registry shares them (a session switch shares the target's
+ * only at its commit). One guard per registry and scope; returns the release.
  */
-export function installModelCooldownGuard(registry: ModelRegistry, scope: object): () => void {
+export function installModelCooldownGuard(
+	registry: ModelRegistry,
+	scope: object,
+	recorded?: () => Iterable<SelectorCooldownRecord>,
+): () => void {
 	let byScope = installed.get(registry);
 	if (!byScope) {
 		byScope = new Map();
@@ -47,7 +52,7 @@ export function installModelCooldownGuard(registry: ModelRegistry, scope: object
 			{
 				refuse: (model: Model) => {
 					const route = formatModelStringWithRouting(model);
-					const cooling = registry.selectorSuppression(route);
+					const cooling = registry.selectorSuppression(route, recorded?.());
 					return cooling && !cooling.walkOnly
 						? modelCooldownHoldMessage(route, cooling.untilMs, cooling.cause)
 						: undefined;

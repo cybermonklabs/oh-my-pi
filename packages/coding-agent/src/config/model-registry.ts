@@ -5446,19 +5446,27 @@ export class ModelRegistry {
 		return this.selectorSuppression(selector)?.untilMs;
 	}
 
-	/** The running cooldown of a selector (its deadline, cause and kind), or undefined when none runs. */
-	selectorSuppression(selector: string): SelectorCooldown | undefined {
-		const normalizedSelector = normalizeSuppressedSelector(
-			selector,
-			(provider, id) => this.find(provider, id) !== undefined,
-		);
-		const suppression = this.#suppressedSelectors.get(normalizedSelector);
-		if (!suppression) return undefined;
-		if (suppression.untilMs <= Date.now()) {
+	/**
+	 * The running cooldown of a selector (its deadline, cause and kind), or undefined when none runs. With `records`
+	 * (a session's own transcript records, which hold that session's requests before {@link suppressSelector} shares
+	 * them: a session switch shares the target's only at its commit), the one that stands ({@link cooldownStands}) of
+	 * this record and the records of the same selector.
+	 */
+	selectorSuppression(selector: string, records?: Iterable<SelectorCooldownRecord>): SelectorCooldown | undefined {
+		const hasLiveModel = (provider: string, id: string): boolean => this.find(provider, id) !== undefined;
+		const normalizedSelector = normalizeSuppressedSelector(selector, hasLiveModel);
+		let standing = this.#suppressedSelectors.get(normalizedSelector);
+		if (standing && standing.untilMs <= Date.now()) {
 			this.#suppressedSelectors.delete(normalizedSelector);
-			return undefined;
+			standing = undefined;
 		}
-		return suppression;
+		for (const record of records ?? []) {
+			if (!record.route || record.untilMs <= Date.now()) continue;
+			if (normalizeSuppressedSelector(record.route, hasLiveModel) !== normalizedSelector) continue;
+			if (standing && cooldownStands(standing, record.untilMs, record.walkOnly)) continue;
+			standing = { untilMs: record.untilMs, cause: record.cause, ...(record.walkOnly ? { walkOnly: true } : {}) };
+		}
+		return standing;
 	}
 
 	/**
@@ -5498,6 +5506,15 @@ export interface SelectorCooldown {
 	 * router records one for a usage limit of a model that has no other candidate (`model-router.ts`).
 	 */
 	readonly walkOnly?: true;
+}
+
+/**
+ * A cooldown a session's transcript records (a `model-cooldown` entry): its selector, and the cooldown as
+ * {@link SelectorCooldown} holds it. {@link ModelRegistry.selectorSuppression} reads such records beside its own.
+ */
+export interface SelectorCooldownRecord extends SelectorCooldown {
+	/** The cooling selector (`provider/id` with its `@upstream`); a record without one holds nothing. */
+	readonly route?: string;
 }
 
 /**

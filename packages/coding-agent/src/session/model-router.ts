@@ -56,7 +56,7 @@ import type { AgentRouteStop, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Effort, Model } from "@oh-my-pi/pi-ai";
 import { calculateRateLimitBackoffMs, parseRateLimitReason } from "@oh-my-pi/pi-ai";
 import { modelSupportsEffortCeiling } from "@oh-my-pi/pi-tui/thinking";
-import { type ModelRegistry, probeModelApiKey } from "../config/model-registry";
+import { type ModelRegistry, probeModelApiKey, type SelectorCooldownRecord } from "../config/model-registry";
 import { formatModelStringWithRouting } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import { cfgRetry } from "./settings";
@@ -207,6 +207,8 @@ export class ModelRouter {
 	readonly #settings: Settings;
 	readonly #sessionId: () => string | undefined;
 	readonly #onRecord: ((cooldown: RecordedCooldown) => void) | undefined;
+	readonly #recorded: (() => Iterable<SelectorCooldownRecord>) | undefined;
+	readonly #loadMissing: ((error: unknown) => Promise<boolean>) | undefined;
 
 	constructor(deps: {
 		registry: ModelRegistry;
@@ -215,11 +217,24 @@ export class ModelRouter {
 		sessionId?: () => string | undefined;
 		/** Hears each cooldown {@link recordFailure} records (the session writes it to its transcript). */
 		onRecord?: (cooldown: RecordedCooldown) => void;
+		/**
+		 * The cooldowns the asking session's own transcript records: each choice reads them beside the registry's, so
+		 * they hold that session's routes before the registry shares them (a session switch shares the target's only
+		 * at its commit).
+		 */
+		recorded?: () => Iterable<SelectorCooldownRecord>;
+		/**
+		 * Loads what a host test of a candidate read and the session has not loaded yet (the history before a
+		 * compaction's cut): true once it did, so {@link choose} asks again; false leaves the error to the asker.
+		 */
+		loadMissing?: (error: unknown) => Promise<boolean>;
 	}) {
 		this.#registry = deps.registry;
 		this.#settings = deps.settings;
 		this.#sessionId = deps.sessionId ?? (() => undefined);
 		this.#onRecord = deps.onRecord;
+		this.#recorded = deps.recorded;
+		this.#loadMissing = deps.loadMissing;
 	}
 
 	/**
@@ -254,14 +269,16 @@ export class ModelRouter {
 
 	/**
 	 * The running cooldown of `model` (and of `spelling`, a chain entry that names it) that holds every request to
-	 * it: the later of the registry's deadline for either key. With `walk`, a walk-only record of either key
-	 * counts too: what a choice reads for a candidate it walks to ({@link cooldownOf}). Undefined while none runs.
+	 * it: the later of the registry's deadline for either key, or of the asking session's own records (`recorded`).
+	 * With `walk`, a walk-only record of either key counts too: what a choice reads for a candidate it walks to
+	 * ({@link cooldownOf}). Undefined while none runs.
 	 */
 	cooldown(model: Model, spelling?: string, walk = false): CoolingRoute | undefined {
 		const route = formatModelStringWithRouting(model);
+		const recorded = this.#recorded && [...this.#recorded()];
 		let cooling: CoolingRoute | undefined;
 		for (const key of spelling !== undefined && spelling !== route ? [route, spelling] : [route]) {
-			const suppression = this.#registry.selectorSuppression(key);
+			const suppression = this.#registry.selectorSuppression(key, recorded);
 			if (!suppression || (suppression.walkOnly && !walk)) continue;
 			if (!cooling || suppression.untilMs > cooling.untilMs) {
 				cooling = { route, untilMs: suppression.untilMs, cause: suppression.cause };
@@ -309,8 +326,23 @@ export class ModelRouter {
 			: { kind: "blocked", cooling: soonest };
 	}
 
-	/** The one answer for `request`: see the module's doc comment. */
+	/**
+	 * The one answer for `request`: see the module's doc comment. A host test that reads what the session has not
+	 * loaded yet (a fit check of a model that stands before the newest compaction's cut reads the history before it)
+	 * waits for the session to load it (`loadMissing`), and the choice starts again; no route is chosen on a test that
+	 * could not read.
+	 */
 	async choose<T extends RouteCandidate>(request: RouteRequest<T>): Promise<RouteAnswer<T>> {
+		for (;;) {
+			try {
+				return await this.#chooseOnce(request);
+			} catch (error) {
+				if (!(await this.#loadMissing?.(error))) throw error;
+			}
+		}
+	}
+
+	async #chooseOnce<T extends RouteCandidate>(request: RouteRequest<T>): Promise<RouteAnswer<T>> {
 		const { signal } = request;
 		let soonest: CoolingRoute | undefined;
 		// Why the first candidate passed over did not serve: a route change names it as its reason.

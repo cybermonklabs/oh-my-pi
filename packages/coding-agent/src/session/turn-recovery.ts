@@ -114,6 +114,7 @@ import { settleRequestCapture } from "./provider-request-capture";
 import { describeUsageFallback } from "./retry-fallback-reason";
 import { CONTINUE_REMINDER_MESSAGE_TYPE, getLatestCompactionEntry } from "./session-context";
 import type { SessionEntry } from "./session-entries";
+import { SessionHistoryNotLoadedError } from "./session-history-error";
 import type { SessionManager } from "./session-manager";
 import { isUserQueuedMessage } from "./queued-messages";
 import {
@@ -3396,7 +3397,10 @@ export class TurnRecovery {
 	 * route whose key a walk of this saga did not find missing: the walk's
 	 * synchronous checks ({@link routeRequest}, `ModelRouter.chooseNow`). The
 	 * session then asks the provider not to resend a 429 itself, so the refusal
-	 * reaches the chain walk after one request.
+	 * reaches the chain walk after one request. A fit check that needs history the
+	 * session has not loaded (a route that reads before the newest compaction's
+	 * cut) answers no: the provider keeps its own resends, and the walk's own
+	 * choice reads that history.
 	 */
 	hasRateLimitFallback(model: Model): boolean {
 		const retrySettings = cfgRetry.get(this.#host.settings);
@@ -3407,18 +3411,23 @@ export class TurnRecovery {
 		if ((this.#host.getContextUsage()?.tokens ?? 0) > retrySettings.rateLimitFallbackMaxContextTokens) return false;
 		const route = formatModelStringWithRouting(model);
 		const request = this.routeRequest(this.#host.requestedModel() ?? model);
-		const answer = this.#host.modelRouter().chooseNow({
-			...request,
-			excludes: candidate => {
-				const candidateRoute = formatModelStringWithRouting(candidate.model);
-				return (
-					candidateRoute === route ||
-					(this.#retryAttempt > 0 && this.#retryWalkKeyless.has(candidateRoute)) ||
-					request.excludes?.(candidate) === true
-				);
-			},
-		});
-		return answer.kind === "model";
+		try {
+			const answer = this.#host.modelRouter().chooseNow({
+				...request,
+				excludes: candidate => {
+					const candidateRoute = formatModelStringWithRouting(candidate.model);
+					return (
+						candidateRoute === route ||
+						(this.#retryAttempt > 0 && this.#retryWalkKeyless.has(candidateRoute)) ||
+						request.excludes?.(candidate) === true
+					);
+				},
+			});
+			return answer.kind === "model";
+		} catch (error) {
+			if (error instanceof SessionHistoryNotLoadedError) return false;
+			throw error;
+		}
 	}
 
 	async #maybeApplyUsageAwareFallback(signal: AbortSignal, confirmer?: UsageFallbackConfirmer): Promise<boolean> {

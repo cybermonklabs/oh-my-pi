@@ -200,11 +200,16 @@ export interface ModelControlsHost {
 	 * step that main requests wait for: one sent between the two would go out on the new model with the old prompt.
 	 */
 	trackModelSwitch<T>(modelSwitch: () => Promise<T>): Promise<T>;
+	/**
+	 * Writes the requested model and serves it. `record` writes the choice to the transcript in the step that publishes
+	 * it, and only when the choice is made: a choice that publishes later records later.
+	 */
 	setModelWithProviderSessionReset(
 		model: Model,
 		selection?: "explicit" | "automatic",
 		onModelSelected?: () => void,
 		isCurrent?: () => boolean,
+		record?: () => void,
 	): Promise<void>;
 	/**
 	 * Applies the session's effort to the agent at the effort the serving route runs at under it (the requested
@@ -431,8 +436,10 @@ export class ModelControls {
 		await this.#host.trackModelSwitch(async () => {
 			// The route the requests went to (the agent's model), not the requested model `#model` names.
 			const previousModel = this.#host.agent.state.model;
-			await this.#host.setModelWithProviderSessionReset(targetModel);
-			this.#host.sessionManager.appendModelChange(`${targetModel.provider}/${targetModel.id}`, role);
+			// Recorded in the step that publishes it: an older choice still awaiting records nothing after this one.
+			await this.#host.setModelWithProviderSessionReset(targetModel, undefined, undefined, undefined, () =>
+				this.#host.sessionManager.appendModelChange(`${targetModel.provider}/${targetModel.id}`, role),
+			);
 			if (options?.persist) {
 				this.#host.settings.setModelRole(
 					role,
@@ -500,17 +507,28 @@ export class ModelControls {
 			// The route the requests went to (the agent's model), not the requested model `#model` names.
 			const previousModel = this.#host.agent.state.model;
 			const isCurrent = options?.selectionIsCurrent;
-			await this.#host.setModelWithProviderSessionReset(targetModel, selection, options?.onModelSelected, isCurrent);
-			if (isCurrent?.() === false) return;
-			this.#host.sessionManager.appendModelChange(
-				`${targetModel.provider}/${targetModel.id}`,
-				options?.prewalk
-					? PREWALK_MODEL_CHANGE_ROLE
-					: options?.ephemeral
-						? EPHEMERAL_MODEL_CHANGE_ROLE
-						: "temporary",
+			let recorded = false;
+			// Recorded in the step that publishes it, with `onModelRecorded`: a withdrawal that undoes this choice then
+			// records the model it restores after it.
+			await this.#host.setModelWithProviderSessionReset(
+				targetModel,
+				selection,
+				options?.onModelSelected,
+				isCurrent,
+				() => {
+					this.#host.sessionManager.appendModelChange(
+						`${targetModel.provider}/${targetModel.id}`,
+						options?.prewalk
+							? PREWALK_MODEL_CHANGE_ROLE
+							: options?.ephemeral
+								? EPHEMERAL_MODEL_CHANGE_ROLE
+								: "temporary",
+					);
+					recorded = true;
+					options?.onModelRecorded?.();
+				},
 			);
-			options?.onModelRecorded?.();
+			if (!recorded || isCurrent?.() === false) return;
 			this.#host.settings.getStorage()?.recordModelUsage(`${targetModel.provider}/${targetModel.id}`);
 
 			// Apply explicit thinking level if given; otherwise prefer the model's
@@ -632,8 +650,9 @@ export class ModelControls {
 		await this.#host.trackModelSwitch(async () => {
 			// The route the requests went to (the agent's model), not the requested model `#model` names.
 			const previousModel = this.#host.agent.state.model;
-			await this.#host.setModelWithProviderSessionReset(next.model);
-			this.#host.sessionManager.appendModelChange(`${next.model.provider}/${next.model.id}`);
+			await this.#host.setModelWithProviderSessionReset(next.model, undefined, undefined, undefined, () =>
+				this.#host.sessionManager.appendModelChange(`${next.model.provider}/${next.model.id}`),
+			);
 			this.#host.settings.getStorage()?.recordModelUsage(`${next.model.provider}/${next.model.id}`);
 
 			// Apply the scoped model's configured thinking level, preserving auto.
@@ -665,8 +684,9 @@ export class ModelControls {
 		await this.#host.trackModelSwitch(async () => {
 			// The route the requests went to (the agent's model), not the requested model `#model` names.
 			const previousModel = this.#host.agent.state.model;
-			await this.#host.setModelWithProviderSessionReset(nextModel);
-			this.#host.sessionManager.appendModelChange(`${nextModel.provider}/${nextModel.id}`);
+			await this.#host.setModelWithProviderSessionReset(nextModel, undefined, undefined, undefined, () =>
+				this.#host.sessionManager.appendModelChange(`${nextModel.provider}/${nextModel.id}`),
+			);
 			this.#host.settings.getStorage()?.recordModelUsage(`${nextModel.provider}/${nextModel.id}`);
 			// Re-apply the current thinking level (or auto) for the newly selected model
 			this.#reapplyThinkingLevel();
