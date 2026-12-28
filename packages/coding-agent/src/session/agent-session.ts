@@ -24482,6 +24482,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.sessionManager.getSessionId() !== sessionId || this.sessionManager.getLeafId() !== leafId) {
 			throw new Error("Cannot branch /btw: session changed since /btw started");
 		}
+		// A promoted /btw is a branch: its commit clears the queues and cancels the jobs of the conversation left, so
+		// the copy is another conversation, as in {@link #branchIntoNewSession}. From here until the commit the session
+		// refuses IRC messages, and the copy gets its own id; a branch that does not commit keeps the original (an
+		// exception before the commit rolls the change back on disposal).
+		using instanceChange = this.#beginInstanceChange();
 
 		// The promoted question gets a prompt's image handling, description included.
 		const promotedImages = await this.#normalizeImagesForModel(images);
@@ -24581,7 +24586,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				bashSettled = true;
 				throw error;
 			}
-			// Committed: the effects that belong to the copy alone.
+			// Committed: the effects that belong to the copy alone. The copy holds its own id from here.
+			instanceChange.commit();
 			this.#bash.finishSessionTransition(bashTransition, true);
 			bashSettled = true;
 			this.#recordActivation();

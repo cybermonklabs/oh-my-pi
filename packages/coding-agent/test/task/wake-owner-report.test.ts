@@ -564,8 +564,6 @@ const MANAGER_FILE_CHANGES: Record<string, string | undefined> = {
 const KEEPS_THE_CONVERSATION: Record<string, string> = {
 	"session/agent-session.ts #fork fork":
 		"a whole-session fork copies every entry, and the conversation goes on in the copy",
-	"session/agent-session.ts #branchFromBtw createBranchedSession":
-		"a /btw branch starts at the session's leaf, which it requires unchanged: the copy holds the whole conversation, which goes on in it with the /btw exchange",
 	"slash-commands/builtin-session.ts dropSession":
 		"/session delete ends the file, not the conversation: the session goes on in memory as the same instance",
 	"task/executor.ts dropSession":
@@ -646,8 +644,30 @@ it("gives a new instance to each change to another conversation's file unless it
 			"#switchSession setSessionFile",
 			"#branchIntoNewSession createBranchedSession",
 			"#branchIntoNewSession newSession",
+			"#branchFromBtw createBranchedSession",
 		]),
 	);
+});
+
+/** The transitions that end the owner's jobs and keep the instance, with why: none may go on as the conversation. */
+const ENDS_JOBS_WITHOUT_ANOTHER_CONVERSATION: Record<string, string> = {
+	"#disposeOwnedAsyncJobs": "disposal ends the session itself: no conversation goes on in it",
+};
+
+it("gives a new instance to each transition that ends the owner's jobs", async () => {
+	const files = await sources();
+	const session = membersOf(files.find(entry => entry.file === "session/agent-session.ts")!.text, "AgentSession");
+	// A transition that cancels or retires the owner's jobs ends what its conversation asked for, so it is another
+	// conversation: a session that kept the instance would lose the report its conversation still waits for.
+	const ending = session.filter(member => /this\.#(?:cancelOwnAsyncJobs|retireOwnAsyncWork)\(/.test(member.body));
+	expect(ending.map(member => member.name)).toEqual(
+		expect.arrayContaining(["#newSession", "#switchSession", "#branchIntoNewSession", "#resetSessionContext"]),
+	);
+	const keeping = ending
+		.filter(member => !member.body.includes("this.#beginInstanceChange()"))
+		.map(member => member.name)
+		.sort();
+	expect(keeping).toEqual(Object.keys(ENDS_JOBS_WITHOUT_ANOTHER_CONVERSATION).sort());
 });
 
 /**
