@@ -1,5 +1,6 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { $ } from "bun";
 import { afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import type { TextContent } from "@oh-my-pi/pi-ai";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
@@ -58,6 +59,25 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 				"const sid = env.OMP_BASH_SESSION;\n" +
 				"delete env.OMP_BASH_SESSION;\n" +
 				`Bun.spawn(["sh", "-c", \`OMP_BASH_SESSION='\${sid}' '${process.execPath}' \${import.meta.dir}/sleeper.ts svc-leaf >/dev/null 2>&1\`], { env, stdio: ["ignore", "ignore", "ignore"] });\n` +
+				"await Bun.sleep(300_000);\n",
+			// Names its service and itself in `<name>.pids` once it is ready, and answers each SIGUSR2 with `<name>.answer`.
+			"answering.ts":
+				'import * as fs from "node:fs";\n' +
+				"const [name, service] = process.argv.slice(2);\n" +
+				'const file = import.meta.dir + "/" + name;\n' +
+				'process.on("SIGUSR2", () => fs.writeFileSync(file + ".answer", ""));\n' +
+				'fs.writeFileSync(file + ".tmp", service + " " + process.pid);\n' +
+				'fs.renameSync(file + ".tmp", file + ".pids");\n' +
+				"await Bun.sleep(300_000);\n",
+			// service (tagged) -> the command `between`, untagged -> answering.ts, tagged. `env` hands it the tag, because
+			// sudo clears the environment. `<name>.ended` says why a chain that ended did so.
+			"service-between.ts":
+				"const { OMP_BASH_SESSION: tag, ...env } = process.env;\n" +
+				"const [name, ...between] = process.argv.slice(2);\n" +
+				'const last = ["env", "OMP_BASH_SESSION=" + tag, process.execPath, import.meta.dir + "/answering.ts", name, String(process.pid)];\n' +
+				'const child = Bun.spawn([...between, ...last], { env, stdio: ["ignore", "ignore", "pipe"] });\n' +
+				"const said = await new Response(child.stderr).text();\n" +
+				'await Bun.write(import.meta.dir + "/" + name + ".ended", "exit " + (await child.exited) + ": " + said);\n' +
 				"await Bun.sleep(300_000);\n",
 		};
 		for (const [name, body] of Object.entries(scripts)) await Bun.write(path.join(harness.cwd, name), body);
@@ -258,6 +278,128 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 		await session.dispose();
 		expect(alive(daemon)).toBe(true);
 	});
+
+	/** Looks until another process has done something, which sends no event here; only the case's limit ends the wait. */
+	async function until<T>(look: () => Promise<T | undefined>): Promise<T> {
+		for (;;) {
+			const fact = await look();
+			if (fact !== undefined) return fact;
+			await Bun.sleep(10);
+		}
+	}
+
+	interface PsRow {
+		pid: number;
+		ppid: number;
+		uid: number;
+		command: string;
+	}
+
+	/** `pid` as `ps` reports it, whoever owns it; undefined once it has exited. */
+	async function ps(pid: number): Promise<PsRow | undefined> {
+		const row = (await $`ps -o ppid= -o uid= -o state= -o comm= -p ${pid}`.nothrow().quiet()).text().trim();
+		const [ppid, uid, state, ...command] = row.split(/\s+/);
+		if (!state || state.startsWith("Z")) return undefined;
+		return { pid, ppid: Number(ppid), uid: Number(uid), command: command.join(" ") };
+	}
+
+	/** The pids `answering.ts` left under `name`: its service's and its own. */
+	async function reportedPids(name: string): Promise<number[]> {
+		const file = path.join(harness.cwd, name);
+		return until(async () => {
+			const ended = Bun.file(`${file}.ended`);
+			if (await ended.exists()) throw new Error(`the chain through ${name} ended early: ${await ended.text()}`);
+			const pids = Bun.file(`${file}.pids`);
+			return (await pids.exists()) ? (await pids.text()).split(" ").map(Number) : undefined;
+		});
+	}
+
+	/** The processes from the service `name` down to its last one, once that one runs. */
+	async function chainThrough(name: string): Promise<PsRow[]> {
+		const [service, last] = await reportedPids(name);
+		spawned.push(last, service);
+		const chain: PsRow[] = [];
+		for (let pid = last; pid > 1; pid = chain[0].ppid) {
+			const row = await ps(pid);
+			if (!row) throw new Error(`ps finds no process ${pid} above ${last}`);
+			chain.unshift(row);
+			if (pid === service) return chain;
+		}
+		throw new Error(`${last} is not below its service ${service}: ${JSON.stringify(chain)}`);
+	}
+
+	/** Whether `pid` still runs: it answers a signal or it is gone, so no time has to pass to tell. */
+	async function answers(name: string, pid: number): Promise<boolean> {
+		try {
+			process.kill(pid, "SIGUSR2");
+		} catch {
+			return false;
+		}
+		const answer = Bun.file(path.join(harness.cwd, `${name}.answer`));
+		return until(async () => ((await answer.exists()) ? true : (await ps(pid)) ? undefined : false));
+	}
+
+	it("shows what becomes of a service's process below one of root's, beside the same chain without root", async () => {
+		const allowed = await $`sudo -n true`.nothrow().quiet();
+		if (allowed.exitCode !== 0) {
+			throw new Error(`sudo needs a password here, so there is no chain to test: ${allowed.stderr.toString()}`);
+		}
+		const uid = process.getuid?.();
+		const bun = `'${process.execPath}'`;
+		const session = createSession({ withServices: true });
+		await runTagged(`sh -c "${bun} answering.ts plain 0 >/dev/null 2>&1 &"`);
+		await runTagged(`${bun} service-between.ts sudo sudo -n -u '#${uid}' >/dev/null 2>&1 &`);
+		await runTagged(`${bun} service-between.ts control sh -c '"$@" & wait' sh >/dev/null 2>&1 &`);
+		const [, plain] = await reportedPids("plain");
+		spawned.push(plain);
+		const chains = { sudo: await chainThrough("sudo"), control: await chainThrough("control") };
+		const rootOwned = chains.sudo.slice(1, -1);
+		try {
+			const launchd = await ps(1);
+			for (const [name, chain] of Object.entries(chains)) {
+				const read = [...chain, ...(launchd ? [launchd] : [])].map(row => {
+					const [found] = natives.processInfo([row.pid]);
+					const answer = found ? `pid ${found.pid} ppid ${found.ppid}` : "nothing";
+					return `${row.command} (ps: pid ${row.pid} ppid ${row.ppid} uid ${row.uid}) -> ${answer}`;
+				});
+				console.log(`EVIDENCE Q1 ${name}: processInfo answers ${read.join("; ")}`);
+			}
+			// Unchanged after the reads: a process that they missed was there.
+			for (const chain of Object.values(chains)) {
+				expect(await Promise.all(chain.map(row => ps(row.pid)))).toEqual(chain);
+			}
+			expect(rootOwned.length).toBeGreaterThan(0);
+			expect(chains.sudo.map(row => row.uid)).toEqual([uid, ...rootOwned.map(() => 0), uid]);
+			expect(chains.control.map(row => row.uid)).toEqual([uid, uid, uid]);
+			const lasts = { sudo: chains.sudo.at(-1)!.pid, control: chains.control.at(-1)!.pid, plain };
+			const tag = bashSessionTag(sessionManager.getSessionId());
+			const tagged = natives.listProcessesWithEnvPrefix(BASH_SESSION_ENV, tag).map(proc => proc.pid);
+			expect(tagged).toEqual(expect.arrayContaining(Object.values(lasts)));
+
+			vi.spyOn(services, "listServices").mockResolvedValue(
+				Object.values(chains).map(([service]) => ({ pids: [service.pid] })) as UnitSnapshot[],
+			);
+			const reminder = (await stopTurn(session)).join("\n");
+			await session.dispose();
+			const outcome: Record<string, { named: boolean; lives: boolean }> = {};
+			for (const [name, pid] of Object.entries(lasts)) {
+				outcome[name] = { named: reminder.includes(`pid ${pid} (`), lives: await answers(name, pid) };
+				const { named, lives } = outcome[name];
+				console.log(
+					`EVIDENCE Q2 ${name}: last process ${pid} named as a leftover: ${named ? "yes" : "no"}; ` +
+						`lives after the session's end: ${lives ? "yes" : "no"}`,
+				);
+			}
+			// What `sudo` shows means something only if omp did list and kill here, and spares the chain without root.
+			expect(outcome.plain).toEqual({ named: true, lives: false });
+			expect(outcome.control).toEqual({ named: false, lives: true });
+		} finally {
+			for (const { pid, ppid } of rootOwned) {
+				const now = await ps(pid);
+				if (now?.uid === 0 && now.ppid === ppid) await $`sudo -n kill -KILL ${pid}`.nothrow().quiet();
+			}
+		}
+	}, 120_000);
 
 	/** A process of this session's tag for a stubbed scan; pids above 2^31 - 1, which no process can have. */
 	function sentinel(n: number, ppid: number, command: string, tagged = true): TaggedProcess {
