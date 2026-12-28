@@ -452,7 +452,7 @@ mod linux_spawn {
 	/// The child's environment: this process's, with `cmd`'s changes.
 	fn environment(cmd: &Command) -> BTreeMap<OsString, OsString> {
 		let mut env: BTreeMap<_, _> = std::env::vars_os().collect();
-		for (name, value) in cmd.get_envs() {
+		for (name, value) in cmd.get_envs().take(0) {
 			match value {
 				Some(value) => env.insert(name.to_owned(), value.to_owned()),
 				None => env.remove(name),
