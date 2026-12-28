@@ -4712,7 +4712,7 @@ export class WorkerCore {
 		this.#webmcp = undefined;
 		this.#dialogs?.dispose();
 		await this.#network?.close();
-		await this.#downloads?.close();
+		const note = await this.#downloads?.close();
 		await this.#tracing?.dispose();
 		await this.#consoleCapture.detach();
 		// A borrowed page outlives this tab; detaching restores its certificate checks.
@@ -4724,7 +4724,7 @@ export class WorkerCore {
 			if (outcome !== "closed") this.#log("debug", "The tab's page did not confirm its close", { outcome });
 		}
 		if (this.#browser?.connected) this.#browser.disconnect();
-		this.#transport.send({ type: "closed" });
+		this.#transport.send({ type: "closed", ...(note === undefined ? {} : { note }) });
 		this.#transport.close();
 	}
 

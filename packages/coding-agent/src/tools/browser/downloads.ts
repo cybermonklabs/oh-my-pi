@@ -86,6 +86,14 @@ interface DownloadWaiter {
 /** How much older than the moment omp began to listen a new file can look, on a file system with coarse times. */
 const FILE_TIME_SLACK_MS = 2_000;
 
+/**
+ * Chromium saves into a folder of this name, one per tab, inside the folder the user named. It tells no client of the
+ * files it fetches for itself, so omp could not clear those from among the user's own.
+ */
+const HIDDEN_FOLDER_PREFIX = ".omp-downloads-";
+/** How long nobody has written to an unfinished download before the next tab in its folder takes it for abandoned. */
+const ABANDONED_AFTER_MS = 24 * 60 * 60 * 1000;
+
 /** Chromium names an `allowAndName` download after its GUID, a lowercase UUID. */
 const DOWNLOAD_GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -112,6 +120,8 @@ export class DownloadManager {
 	readonly #relay: boolean;
 	readonly #notice: (text: string) => boolean;
 	#directory?: string;
+	/** Where Chromium saves when `#directory` is a folder the user named. */
+	#hidden?: string;
 	#arming?: Promise<void>;
 	#session?: CDPSession;
 	/**
@@ -171,10 +181,11 @@ export class DownloadManager {
 
 	/**
 	 * Point the browser's one download folder at this tab's folder. Per tab, files are saved under their download GUID
-	 * so tabs never overwrite each other's, and each tab moves its own into its folder under the suggested name. A
-	 * connected browser with a window keeps its own folder, since the user's downloads and Chrome's own files go there
-	 * too, and Chrome replaces same-named files in a folder a client names. The relay cannot point Chrome anywhere (the
-	 * tab supervisor refuses a folder for it).
+	 * so tabs never overwrite each other's, and each tab moves its own into its folder under the suggested name. In a
+	 * folder the user named, they stay in a hidden one until they are complete. A connected browser with a window keeps
+	 * its own folder, since the user's downloads and Chrome's own files go there too, and Chrome replaces same-named
+	 * files in a folder a client names. The relay cannot point Chrome anywhere (the tab supervisor refuses a folder for
+	 * it).
 	 */
 	async enable(directory?: string): Promise<void> {
 		if (this.#relay) return;
@@ -188,9 +199,17 @@ export class DownloadManager {
 		const folder = directory ?? (this.#perTab ? this.#defaultDirectory : undefined);
 		const resolved = folder && path.resolve(folder);
 		if (resolved) await fs.mkdir(resolved, { recursive: true });
+		if (this.#perTab && resolved && resolved !== this.#defaultDirectory && resolved !== this.#directory) {
+			// Not again at each wait: Chromium may be about to save into a hidden folder that looks empty.
+			await sweepHiddenFolders(resolved);
+			// Chromium makes the folder when it first saves there.
+			this.#hidden = path.join(resolved, `${HIDDEN_FOLDER_PREFIX}${this.#targetId}`);
+		}
 		const context = this.#page.browserContext() as { id?: string };
 		await this.#session.send("Browser.setDownloadBehavior", {
-			...(this.#perTab ? { behavior: "allowAndName", downloadPath: resolved } : { behavior: "default" }),
+			...(this.#perTab
+				? { behavior: "allowAndName", downloadPath: this.#hidden ?? resolved }
+				: { behavior: "default" }),
 			eventsEnabled: true,
 			...(context.id ? { browserContextId: context.id } : {}),
 		});
@@ -318,8 +337,11 @@ export class DownloadManager {
 		this.#rearm();
 	}
 
-	/** Detach event listeners and reject outstanding waits. */
-	async close(): Promise<void> {
+	/**
+	 * Detach event listeners and reject outstanding waits. Resolves with what to tell of a download still running, whose
+	 * file is where its user would not look.
+	 */
+	async close(): Promise<string | undefined> {
 		this.#closed = true;
 		this.#page.off("response", this.#onResponse);
 		const connection = this.#connection;
@@ -333,11 +355,17 @@ export class DownloadManager {
 			waiter.reject(new ToolError("Tab closed while waiting for a download"));
 		}
 		const session = this.#session;
-		if (!session) return;
+		if (!session) return undefined;
 		this.#session = undefined;
 		session.off("Browser.downloadWillBegin", this.#willBegin);
 		session.off("Browser.downloadProgress", this.#progress);
 		await session.detach().catch(() => undefined);
+		if (!this.#hidden) return undefined;
+		// Fails while a file is there or when Chromium never saved: nothing to tidy up either way.
+		await fs.rmdir(this.#hidden).catch(() => undefined);
+		if (this.#pending.size === 0) return undefined;
+		const urls = Array.from(this.#pending.values(), pending => pending.url).join(", ");
+		return `The tab closed during the download of ${urls}. Its unfinished file is in ${this.#hidden}. If Chrome still completes it, omp moves it to ${this.#directory}, at the latest when a tab next downloads there.`;
 	}
 
 	#note(text: string): void {
@@ -479,7 +507,11 @@ export class DownloadManager {
 
 	readonly #progress = (event: DownloadProgress): void => {
 		const pending = this.#pending.get(event.guid);
-		if (!pending) return;
+		if (!pending) {
+			// Perhaps no tab is left to move it: its page can be one no tab tracks, or its tab closed.
+			if (event.state === "completed" && event.filePath) void leaveHiddenFolder(event.filePath, event.guid);
+			return;
+		}
 		pending.receivedBytes = event.receivedBytes;
 		if (event.state === "inProgress") return;
 		this.#pending.delete(event.guid);
@@ -511,9 +543,9 @@ export class DownloadManager {
 
 	async #complete(pending: PendingDownload, filePath: string | undefined): Promise<void> {
 		const directory = this.#directory ?? this.#defaultDirectory;
-		const source = filePath ?? (this.#perTab ? path.join(directory, pending.guid) : "");
+		const source = filePath ?? (this.#perTab ? path.join(this.#hidden ?? directory, pending.guid) : "");
 		// Chromium saves on its own machine: a browser reached through an `app` CDP URL may run on another one.
-		if (!(await savedFileAppears(source))) {
+		if (!(await savedFileAppears(source, outsideHiddenFolder(source)))) {
 			this.#settle(
 				new ToolError(
 					`Download failed: ${pending.url}: the browser finished it, but ${source ? `no file is at ${source} on this machine` : "did not say where it saved the file (Chrome does from version 138). It is probably in the browser's own download folder; tab.fetchFile(url) saves it where omp can find it"}`,
@@ -521,11 +553,12 @@ export class DownloadManager {
 			);
 			return;
 		}
+		const found = await leaveHiddenFolder(source, pending.guid);
 		const name = path.basename(pending.suggestedFilename);
 		// Only the last segment of the suggested name is used; anything else, or a download that cannot be moved, is
 		// reported where Chromium saved it.
-		const movable = this.#perTab && !["", ".", ".."].includes(name) && (await isGuidFile(source, pending.guid));
-		const downloadPath = movable ? await moveToFreeName(source, directory, name).catch(() => source) : source;
+		const movable = this.#perTab && !["", ".", ".."].includes(name) && (await isGuidFile(found, pending.guid));
+		const downloadPath = movable ? await moveToFreeName(found, directory, name).catch(() => found) : found;
 		const download: BrowserDownload = {
 			path: downloadPath,
 			suggestedFilename: pending.suggestedFilename,
@@ -947,20 +980,66 @@ export async function fetchFileFromPage(
 }
 
 /**
- * Whether a regular file shows at `file` within about a second, the time Chromium's rename into place can take.
+ * Whether a regular file shows at one of `files` within about a second, the time Chromium's rename into place can take.
  * Anything else already there, such as a directory, is no download.
  */
-async function savedFileAppears(file: string): Promise<boolean> {
-	if (!file) return false;
+async function savedFileAppears(...files: string[]): Promise<boolean> {
+	if (files.includes("")) return false;
 	for (let attempt = 0; attempt < 100; attempt++) {
-		try {
-			return (await fs.stat(file)).isFile();
-		} catch (error) {
-			if (!isEnoent(error)) return false;
+		for (const candidate of files) {
+			try {
+				return (await fs.stat(candidate)).isFile();
+			} catch (error) {
+				if (!isEnoent(error)) return false;
+			}
 		}
 		await Bun.sleep(10);
 	}
 	return false;
+}
+
+/** Where a download saved in a hidden folder goes: the user's folder around it. One saved elsewhere stays there. */
+function outsideHiddenFolder(saved: string): string {
+	const folder = path.dirname(saved);
+	return path.basename(folder).startsWith(HIDDEN_FOLDER_PREFIX)
+		? path.join(path.dirname(folder), path.basename(saved))
+		: saved;
+}
+
+/**
+ * Move a finished download out of the hidden folder it was saved in; resolves with where it is. Every session of the
+ * browser hears it finish and tries, since the tab it was saved for can be closed: the first one moves it.
+ */
+async function leaveHiddenFolder(saved: string, guid: string): Promise<string> {
+	const target = outsideHiddenFolder(saved);
+	if (target === saved) return saved;
+	try {
+		if (!(await isGuidFile(saved, guid))) return saved;
+		await fs.rename(saved, target);
+		return target;
+	} catch (error) {
+		return isEnoent(error) ? target : saved;
+	}
+}
+
+/**
+ * Clear what tabs and browsers that ended during a download left in the hidden folders of `folder`. Another omp can have
+ * one of them open, so only age tells that an unfinished download is abandoned.
+ */
+async function sweepHiddenFolders(folder: string): Promise<void> {
+	for (const entry of await fs.readdir(folder, { withFileTypes: true })) {
+		if (!entry.isDirectory() || !entry.name.startsWith(HIDDEN_FOLDER_PREFIX)) continue;
+		const hidden = path.join(folder, entry.name);
+		for (const file of await fs.readdir(hidden).catch(() => [])) {
+			const saved = path.join(hidden, file);
+			await leaveHiddenFolder(saved, file);
+			if (!file.endsWith(".crdownload")) continue;
+			const stat = await fs.stat(saved).catch(() => undefined);
+			if (stat && stat.mtimeMs < Date.now() - ABANDONED_AFTER_MS) await fs.rm(saved, { force: true });
+		}
+		// Chromium makes the folder again if its tab is open; one that still holds a file stays.
+		await fs.rmdir(hidden).catch(() => undefined);
+	}
 }
 
 /**
