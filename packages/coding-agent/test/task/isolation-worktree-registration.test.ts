@@ -74,8 +74,8 @@ exec "$PROBE_REAL_GIT" "$@"
  * waits that many seconds before it runs. With PROBE_PARTIAL it stops half-way, as a `git worktree add` killed while
  * it registers stops: it writes its own pid to `git-pid`, writes the registration git would (named for the base name
  * of the add's path, with the first free number appended, and its `gitdir` `<path>/.git`) with an empty `commondir`
- * (and `locked` still `initializing`), writes that name to `partial-name` and then `entered`, and waits for `release`
- * before it finishes that registration and exits 92.
+ * (and `locked` still `initializing`), writes that name to `partial-name` and that `gitdir` to `partial-gitdir`, then
+ * `entered`, and waits for `release` before it finishes that registration and exits 92.
  */
 const PAUSE_GIT = `#!/bin/sh
 ${GIT_SUBCOMMAND}if [ "$sub" = "worktree" ] && [ "$sub2" = "add" ]; then
@@ -103,6 +103,7 @@ ${GIT_SUBCOMMAND}if [ "$sub" = "worktree" ] && [ "$sub2" = "add" ]; then
 		echo "$PROBE_HEAD" > "$reg/HEAD"
 		: > "$reg/commondir"
 		echo "$name" > "$PROBE_STATE/partial-name"
+		echo "$checkout/.git" > "$PROBE_STATE/partial-gitdir"
 		: > "$PROBE_STATE/entered"
 		n=0
 		while [ ! -e "$PROBE_STATE/release" ] && [ "$n" -lt 600 ]; do
@@ -748,8 +749,15 @@ describe.skipIf(process.platform !== "linux")("an omp process killed while its g
 		try {
 			await waitUntil("half-written registration", () => existsSync(path.join(probe.state, "entered")), a);
 			pidOfGit = Number(await fs.readFile(path.join(probe.state, "git-pid"), "utf8"));
-			// Control: the paused git reads as alive before the kill.
+			// The registration git was writing, as `gitdir` names its checkout: the next start registers its own under the
+			// same name once that one is gone, so the name alone does not tell them apart.
+			const partialName = (await fs.readFile(path.join(probe.state, "partial-name"), "utf8")).trim();
+			const partial = path.join(probe.repo, ".git", "worktrees", partialName);
+			const partialGitdir = (await fs.readFile(path.join(probe.state, "partial-gitdir"), "utf8")).trim();
+			const partialThere = async () => (await readIfExists(path.join(partial, "gitdir")))?.trim() === partialGitdir;
+			// Controls: the paused git reads as alive, and its half-written registration as there, before the kill.
 			const aliveBeforeKill = processAlive(pidOfGit);
+			const partialBeforeKill = await partialThere();
 			a.process.kill("SIGKILL");
 			await a.process.exited;
 			// Real time: the row measures how soon the git child dies after omp, which no fake timer reaches.
@@ -759,12 +767,14 @@ describe.skipIf(process.platform !== "linux")("an omp process killed while its g
 			const next = await spawnProbe(probe, "start", "b").done;
 			expect({
 				aliveBeforeKill,
+				partialBeforeKill,
 				goneWithin2s,
 				next: resultOf(next),
 				notices: noticesOf(next).map(notice => notice.notice),
-				partialLeft: existsSync(path.join(probe.repo, ".git", "worktrees", "partial")),
+				partialLeft: await partialThere(),
 			}).toEqual({
 				aliveBeforeKill: true,
+				partialBeforeKill: true,
 				goneWithin2s: true,
 				next: "ok",
 				notices: [expect.stringContaining("removed the incomplete worktree registration")],
@@ -776,6 +786,94 @@ describe.skipIf(process.platform !== "linux")("an omp process killed while its g
 			const deadline = Date.now() + 5_000;
 			while (pidOfGit > 0 && processAlive(pidOfGit) && Date.now() < deadline) await Bun.sleep(20);
 		}
+	}, 60_000);
+});
+
+describe.skipIf(process.platform === "win32")("a half-written registration that no omp process's intent names", () => {
+	it("stays, and the starts of one omp process say so once, as stock git worktree add leaves it", async () => {
+		const probe = await makeRepo(PAUSE_GIT);
+		// Written by hand, as a `git worktree add` run outside omp (which takes no lock) leaves one while it registers:
+		// `locked` still `initializing` and no `HEAD` yet. Git adds past a registration without `HEAD` (not past one
+		// with an empty `commondir`), so the starts can succeed and the row sees what they do with it.
+		const outside = path.join(probe.repo, ".git", "worktrees", "outside");
+		const outsideCheckout = path.join(root, "outside");
+		await fs.mkdir(outside, { recursive: true });
+		await fs.mkdir(outsideCheckout);
+		await fs.writeFile(path.join(outside, "locked"), "initializing\n");
+		await fs.writeFile(path.join(outside, "gitdir"), `${path.join(outsideCheckout, ".git")}\n`);
+		await fs.writeFile(path.join(outside, "commondir"), "../..\n");
+		await fs.writeFile(path.join(outsideCheckout, ".git"), `gitdir: ${outside}\n`);
+		const written = (await fs.readdir(outside)).sort();
+		const run = await spawnProbe(probe, "pair").done;
+		const afterStarts = existsSync(outside) ? (await fs.readdir(outside)).sort() : null;
+		// Control: stock git adds past the same registration and leaves it as it was.
+		const stock = gitIn(probe, ["worktree", "add", "--detach", path.join(root, "stock"), "HEAD"]);
+		const report: Record<string, unknown> = {
+			...(run.out ?? { exitCode: run.exitCode, stderr: run.stderr }),
+			afterStarts,
+			stock: { exitCode: stock.exitCode, after: existsSync(outside) ? (await fs.readdir(outside)).sort() : null },
+		};
+		expect(report).toEqual({
+			results: ["ok", "ok"],
+			notices: [
+				expect.stringMatching(/^left the incomplete worktree registration \S*\/worktrees\/outside\b.* alone/),
+			],
+			afterStarts: written,
+			stock: { exitCode: 0, after: written },
+		});
+	}, 60_000);
+});
+
+describe.skipIf(process.platform !== "linux")("a half-written registration whose writer's pid names a process", () => {
+	it("stays while its writer runs, and goes once its pid names a process that started at another time", async () => {
+		const probe = await makeRepo(PAUSE_GIT);
+		// What an omp process killed while it registered `killed` leaves: the registration, half-written (`locked`
+		// still `initializing`, no `HEAD` yet; git adds past it), and its intent in the common dir (the registration's
+		// name, the writer's pid and that pid's start time in clock ticks since boot, the checkout). The intent is
+		// written by hand, as no row can make the system give a dead writer's pid to another process. The pid is this
+		// test process's, which runs throughout: only the start time tells whether it is the writer.
+		const killed = path.join(probe.repo, ".git", "worktrees", "killed");
+		const target = path.join(root, "killed");
+		await fs.mkdir(killed, { recursive: true });
+		await fs.mkdir(target);
+		await fs.writeFile(path.join(killed, "locked"), "initializing\n");
+		await fs.writeFile(path.join(killed, "gitdir"), `${path.join(target, ".git")}\n`);
+		await fs.writeFile(path.join(killed, "commondir"), "../..\n");
+		await fs.writeFile(path.join(target, ".git"), `gitdir: ${killed}\n`);
+		// The fields after the command (it may hold spaces and parentheses): the state first, the start time 20th.
+		const stat = readFileSync(`/proc/${process.pid}/stat`, "utf8");
+		const fields = stat.slice(stat.lastIndexOf(")") + 1);
+		const ownStart = Number(fields.trim().split(/\s+/)[19]);
+		const intend = (start: number) =>
+			fs.writeFile(
+				path.join(probe.repo, ".git", "omp-worktree-registrations.intent"),
+				`killed\n${process.pid}\n${start}\n${target}\n`,
+			);
+		const startOf = async (name: string) => {
+			const run = await spawnProbe(probe, "start", name).done;
+			const notices = noticesOf(run).map(notice => notice.notice);
+			return { result: resultOf(run), notices, left: existsSync(killed) };
+		};
+		// Control: the same intent naming this process as it runs, a live writer, keeps the registration.
+		await intend(ownStart);
+		const live = await startOf("a");
+		await intend(ownStart + 1);
+		const reused = await startOf("b");
+		expect({ ownStart: Number.isSafeInteger(ownStart) && ownStart > 0, live, reused }).toEqual({
+			ownStart: true,
+			live: {
+				result: "ok",
+				notices: [
+					expect.stringMatching(/^left the incomplete worktree registration \S*\/worktrees\/killed\b.* alone/),
+				],
+				left: true,
+			},
+			reused: {
+				result: "ok",
+				notices: [expect.stringContaining("removed the incomplete worktree registration")],
+				left: false,
+			},
+		});
 	}, 60_000);
 });
 
