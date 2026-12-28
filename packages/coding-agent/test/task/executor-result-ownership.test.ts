@@ -48,6 +48,7 @@ import type { CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { sessionMessagePersistenceKey } from "@oh-my-pi/pi-coding-agent/session/turn-persistence";
 import { runSubprocess, SUBAGENT_WARNING_MISSING_YIELD } from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
@@ -805,6 +806,60 @@ describe("subagent drive result ownership", () => {
 			await live.dispose();
 		}
 	}, 30_000);
+
+	for (const keys of ["share", "do not share"] as const) {
+		it(`salvages ${keys === "share" ? "neither of two replies from different drives that share" : "its own cut-off reply when it does not share"} the persistence key of the reply it began with`, async () => {
+			// The boundary tells the reply the drive began with from a later one by the persistence key stored
+			// with each (`isSameReply`), because a rebuilt context hands the stored reply back as a copy. Two
+			// different replies can share that key: one millisecond, one provider and model, one stop reason,
+			// and no response id. Then nothing tells whose the newest one is, and the salvage takes neither:
+			// the drive reports no last activity, as it does for a drive that left no reply. A collision must
+			// never pick a run, and taking the newest as this drive's would pick one. The other case is the
+			// control that the drive's own cut-off reply reaches the salvage at all on this path.
+			const live = liveSession();
+			try {
+				const began = assistantMessage({
+					stopReason: "aborted",
+					content: [{ type: "text", text: PREVIOUS_DRIVE_TEXT }],
+				});
+				const own = assistantMessage({
+					stopReason: "aborted",
+					content: [{ type: "text", text: OWN_PARTIAL_TEXT }],
+					...(keys === "share" ? { timestamp: began.timestamp } : {}),
+				});
+				live.agent.appendMessage(began);
+				const cancel = new AbortController();
+				vi.spyOn(live, "prompt").mockImplementation(async () => {
+					// The half-written reply an abort cuts off before its `message_end`: in the transcript, and
+					// never seen by the drive's monitor.
+					live.agent.appendMessage(own);
+					cancel.abort();
+					return true;
+				});
+
+				const result = await drive(live, cancel.signal);
+
+				const everything = `${result.error ?? ""}\n${result.stderr}\n${result.output ?? ""}`;
+				expect({
+					sameKey: sessionMessagePersistenceKey(own) === sessionMessagePersistenceKey(began),
+					newest: textOf(live.getLastAssistantMessage({ runsOnly: true })),
+					exitCode: result.exitCode,
+					lastActivity: String(result.output ?? "").includes("last activity:"),
+					own: everything.includes(OWN_PARTIAL_TEXT),
+					earlier: everything.includes(PREVIOUS_DRIVE_TEXT),
+				}).toEqual({
+					sameKey: keys === "share",
+					newest: OWN_PARTIAL_TEXT,
+					exitCode: 1,
+					lastActivity: keys !== "share",
+					own: keys !== "share",
+					earlier: false,
+				});
+			} finally {
+				await live.dispose();
+			}
+		}, 30_000);
+	}
 
 	it("does not report a terminal failure retained before it began that no run of its own cleared", async () => {
 		// The retained-failure bound taken at drive start (`retainedFailureAtStart`): a record the session

@@ -16,6 +16,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
@@ -23,8 +24,10 @@ import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { isReplyOutsideRuns } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { sessionMessagePersistenceKey } from "@oh-my-pi/pi-coding-agent/session/turn-persistence";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
 
@@ -33,6 +36,8 @@ const RUN_REPLY = "RUN_REPLY the agent's own run gave";
 /** The texts of the two replies from outside the agent's runs, oldest first. */
 const FIRST_OUTSIDE = "FIRST_OUTSIDE reply from outside the agent's runs";
 const LAST_OUTSIDE = "LAST_OUTSIDE reply from outside the agent's runs";
+/** The text of a reply an earlier run gave: what a run-only reader that lost the run's own reply answers with. */
+const EARLIER_RUN_REPLY = "EARLIER_RUN_REPLY an earlier run of the agent gave";
 
 function textOf(message: AssistantMessage | undefined): string {
 	const content = message?.content;
@@ -188,5 +193,103 @@ describe("the run-only reader skips replies from outside the agent's runs", () =
 		const second = await open(file);
 
 		expect(reads(second)).toEqual({ anyReply: LAST_OUTSIDE, runsOnly: RUN_REPLY });
+	}, 30_000);
+
+	/**
+	 * Gives the session an earlier run's reply, then a reply from outside the runs, then runs one turn whose reply
+	 * shares the outside reply's persistence key: one millisecond, one provider and model, one stop reason, and no
+	 * response id. The outside reply carries `outsideText`. Returns the run's live reply and the shared key.
+	 */
+	async function runAfterCollidingOutsideReply(session: AgentSession, outsideText: string) {
+		const model = session.model;
+		if (!model) throw new Error("Expected the session's model");
+		const route = { api: model.api, provider: model.provider, model: model.id };
+		const earlier = reply(EARLIER_RUN_REPLY, route);
+		session.agent.appendMessage(earlier);
+		session.sessionManager.appendMessage(earlier);
+		const run = reply(RUN_REPLY, route);
+		const outside: AssistantMessage = { ...run, content: [{ type: "text", text: outsideText }] };
+		session.agent.emitExternalEvent({ type: "message_end", message: outside });
+		await session.settleInFlightMessagePersistence();
+		session.agent.streamFn = () => {
+			const stream = new AssistantMessageEventStream();
+			queueMicrotask(() => {
+				stream.push({ type: "start", partial: run });
+				stream.push({ type: "done", reason: "stop", message: run });
+			});
+			return stream;
+		};
+		await session.prompt("go");
+		await session.waitForIdle();
+		await session.settleInFlightMessagePersistence();
+		await session.sessionManager.flush();
+		const live = session.getLastAssistantMessage({ runsOnly: true });
+		if (!live) throw new Error("Expected the run's reply");
+		return { live, key: sessionMessagePersistenceKey(outside) };
+	}
+
+	/** The stored replies with `key`, oldest first: each one's text and whether it is stamped as from outside the runs. */
+	function storedWithKey(session: AgentSession, key: string | undefined) {
+		return session.sessionManager
+			.getBranch()
+			.flatMap(entry =>
+				entry.type === "message" && sessionMessagePersistenceKey(entry.message) === key
+					? [{ text: textOf(entry.message as AssistantMessage), outside: isReplyOutsideRuns(entry.message) }]
+					: [],
+			);
+	}
+
+	it("keeps a run's reply that shares its persistence key with a reply from outside the runs", async () => {
+		// The stamp is a field of each reply, read off the reply itself: no set of keys stands for it, so two replies
+		// the key cannot tell apart keep their own stamps, live, after a reload, and in a resumed session. A set of
+		// the outside replies' keys would skip the run's reply here and answer with the earlier run's.
+		const file = await writeJournal();
+		const first = await open(file);
+		const { live, key } = await runAfterCollidingOutsideReply(first, LAST_OUTSIDE);
+		expect({ sameKey: sessionMessagePersistenceKey(live) === key, ...reads(first) }).toEqual({
+			sameKey: true,
+			anyReply: RUN_REPLY,
+			runsOnly: RUN_REPLY,
+		});
+		expect(storedWithKey(first, key)).toEqual([
+			{ text: LAST_OUTSIDE, outside: true },
+			{ text: RUN_REPLY, outside: false },
+		]);
+
+		await first.reload();
+		expect(reads(first)).toEqual({ anyReply: RUN_REPLY, runsOnly: RUN_REPLY });
+		await first.dispose();
+		openSessions.splice(openSessions.indexOf(first), 1);
+		for (const manager of openManagers.splice(0)) await manager.close();
+
+		const second = await open(file);
+		expect(reads(second)).toEqual({ anyReply: RUN_REPLY, runsOnly: RUN_REPLY });
+	}, 30_000);
+
+	it("stores a run's reply that shares its persistence key and its text with a reply from outside the runs", async () => {
+		// The journal writes a message once: one it already holds with the same key, content and error text is not
+		// written again. A run's reply and a reply from outside the runs are two replies even then, as their stamps
+		// say. Stored as one, the run's reply is gone from the journal, and the stamped entry left in its place makes
+		// the run-only reader answer with the earlier run's reply after a reload: a collision would pick that run.
+		const file = await writeJournal();
+		const first = await open(file);
+		const { live, key } = await runAfterCollidingOutsideReply(first, RUN_REPLY);
+		expect({ sameKey: sessionMessagePersistenceKey(live) === key, runsOnly: reads(first).runsOnly }).toEqual({
+			sameKey: true,
+			runsOnly: RUN_REPLY,
+		});
+		expect(storedWithKey(first, key)).toEqual([
+			{ text: RUN_REPLY, outside: true },
+			{ text: RUN_REPLY, outside: false },
+		]);
+
+		await first.reload();
+		expect(reads(first).runsOnly).toBe(RUN_REPLY);
+		await first.dispose();
+		openSessions.splice(openSessions.indexOf(first), 1);
+		for (const manager of openManagers.splice(0)) await manager.close();
+
+		const second = await open(file);
+		expect(reads(second).runsOnly).toBe(RUN_REPLY);
 	}, 30_000);
 });

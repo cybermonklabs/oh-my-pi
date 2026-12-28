@@ -20,6 +20,7 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import { isReplyOutsideRuns } from "./messages";
 import type { SessionEntry } from "./session-entries";
 import { pastReducerBound, type SessionReducer } from "./session-reducers";
 
@@ -232,12 +233,16 @@ export const turnPersistenceReducer: SessionReducer<
 		for (let index = state.pending.length - 1; index >= 0; index--) {
 			const entry = state.pending[index]!;
 			if (entry.type !== "message" || sessionMessagePersistenceKey(entry.message) !== key) continue;
+			// A reply from outside the agent's runs and a run's reply are two replies even when the key, the content and
+			// the error text agree: the stamp stored with each says whose it is ({@link isReplyOutsideRuns}). Read as one,
+			// the run's reply is never written, and every context read back from the journal holds only the stamped one.
 			if (
 				"key" in query ||
 				(sameMessageContent(entry.message, query.message) &&
 					(entry.message.role !== "assistant" ||
 						query.message.role !== "assistant" ||
-						entry.message.errorMessage === query.message.errorMessage))
+						(entry.message.errorMessage === query.message.errorMessage &&
+							isReplyOutsideRuns(entry.message) === isReplyOutsideRuns(query.message))))
 			)
 				return { present: true, beforeCut: null };
 		}
