@@ -1,3 +1,4 @@
+import { heapStats } from "bun:jsc";
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -108,6 +109,21 @@ function finalizeFinished(id: string, session: AgentSession, onRelease?: () => P
 }
 
 /**
+ * The handle `ensureIsolation` returns for a native workspace in a new task-isolation dir, which the run keeps its
+ * baseline in; the dir goes after the test.
+ */
+async function isolationHandle(): Promise<worktreeModule.IsolationHandle> {
+	const baseDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-isolation-slot-"));
+	tempRoots.push(baseDir);
+	return {
+		mergedDir: path.join(baseDir, "m"),
+		backend: natives.IsoBackendKind.Rcopy,
+		fellBack: false,
+		fallbackReason: null,
+	};
+}
+
+/**
  * Runs the kept-alive isolated agent `id` in `mergeMode`, its patch files written to `artifactsDir`, for a caller that
  * takes the run's deferred cleanup over through `onCleanupDeferred` when given.
  */
@@ -148,12 +164,7 @@ async function commitsAcrossRelease(
 ): Promise<number> {
 	const artifactsDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-isolation-release-"));
 	tempRoots.push(artifactsDir);
-	vi.spyOn(worktreeModule, "ensureIsolation").mockResolvedValue({
-		mergedDir: "/repo/isolated",
-		backend: natives.IsoBackendKind.Rcopy,
-		fellBack: false,
-		fallbackReason: null,
-	});
+	vi.spyOn(worktreeModule, "ensureIsolation").mockResolvedValue(await isolationHandle());
 	vi.spyOn(worktreeModule, "captureIsolationBaseline").mockResolvedValue(BASELINE);
 	vi.spyOn(worktreeModule, "cleanupIsolation").mockImplementation(options.cleanup ?? (async () => {}));
 	vi.spyOn(worktreeModule, "captureDeltaPatch").mockResolvedValue({ rootPatch: releasePatch, nestedPatches: [] });
@@ -1820,4 +1831,183 @@ describe("a refused same-id launch in an isolated run leaves the owner's workspa
 			reservable: true,
 		});
 	}, 90_000);
+});
+
+// If this regresses, every parked branch-mode agent on a checkout that reads its own baseline (ovnfs) keeps that
+// baseline, the parent checkout's uncommitted change, for as long as it stays parked: the copy its checkout read, or
+// the copy read back for its branch commit.
+it("keeps no baseline of a parked branch-mode agent whose checkout reads its own", async () => {
+	const id = "ParkedOwnBaseline";
+	const artifactsDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-isolation-release-"));
+	tempRoots.push(artifactsDir);
+	vi.spyOn(worktreeModule, "ensureIsolation").mockResolvedValue(await isolationHandle());
+	vi.spyOn(worktreeModule, "cleanupIsolation").mockResolvedValue();
+	/** The baseline each branch commit was given. */
+	const committed: WeakRef<object>[] = [];
+	const commitSpy = vi.spyOn(worktreeModule, "commitToBranch").mockImplementation(async (_dir, baseline) => {
+		committed.push(new WeakRef(baseline));
+		return { branchName: `omp/task/${id}`, baseSha: "base", rootPatch: WORK_PATCH, nestedPatches: [] };
+	});
+	const session = agentSession(async () => {});
+	vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+		AgentRegistry.global().register({
+			id: options.id,
+			displayName: options.id,
+			kind: "sub",
+			session,
+			sessionFile: `/tmp/${options.id}.jsonl`,
+			status: "running",
+		});
+		await finalizeFinished(options.id, session, options.onRelease);
+		return result(options.id);
+	});
+	let read: WeakRef<object> | undefined;
+	const openWorkspace: OpenWorkspace = async (repoRoot, agentId) =>
+		Object.assign(await nativeWorkspace(undefined)(repoRoot, agentId), {
+			start: {
+				rootPatch: async () => WORK_PATCH,
+				baseline: async () => {
+					const unstaged = "an uncommitted line of the parent checkout\n".repeat(1_024);
+					const baseline = { ...BASELINE, root: { ...BASELINE.root, unstaged } };
+					read = new WeakRef(baseline);
+					return baseline;
+				},
+			},
+		});
+
+	const settled = await runIsolatedSubprocess({
+		baseOptions: {
+			cwd: "/repo",
+			agent: { name: "task", description: "Task agent", systemPrompt: "test", source: "bundled" },
+			task: "Do work",
+			index: 0,
+			id,
+		},
+		context: { repoRoot: "/repo" },
+		openWorkspace,
+		agentId: id,
+		mergeMode: "branch",
+		artifactsDir,
+		buildFailureResult: error => ({ ...result(id), exitCode: 1, error: String(error) }),
+	});
+	await AgentLifecycleManager.global().park(id);
+	// The spy's record of the commit's arguments is not the run's to keep.
+	commitSpy.mockClear();
+	// A WeakRef keeps its target until the job that made or read it ends; each turn of the event loop ends one. No
+	// time passes: the wait is for the loop, not the clock.
+	for (let turn = 0; turn < 3; turn++) {
+		const { promise: turnEnded, resolve } = Promise.withResolvers<void>();
+		setImmediate(resolve);
+		await turnEnded;
+		Bun.gc(true);
+	}
+	const reading = {
+		error: settled.error,
+		status: AgentRegistry.global().get(id)?.status,
+		adopted: AgentLifecycleManager.global().has(id),
+		read: read !== undefined,
+		kept: read?.deref() !== undefined,
+		committed: committed.length,
+		keptCommitted: committed.filter(ref => ref.deref() !== undefined).length,
+	};
+	// The row: the agent is parked and its release hook kept, and nothing keeps the baseline its checkout read, nor
+	// the copy its branch commit was given.
+	expect(reading).toEqual({
+		error: undefined,
+		status: "parked",
+		adopted: true,
+		read: true,
+		kept: false,
+		committed: 1,
+		keptCommitted: 0,
+	});
+	await AgentLifecycleManager.global().release(id);
+});
+
+// If this regresses, a branch-mode run's end holds two parsed copies of its baseline at once: near the
+// isolation-snapshot budget (1 GiB of diff text), twice the memory one copy takes.
+it("holds one copy of a branch-mode run's baseline at the run's end", async () => {
+	const id = "BaselinePeak";
+	/** The baseline's uncommitted diff text. */
+	const bytes = 16 * 1024 * 1024;
+	const artifactsDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-isolation-release-"));
+	tempRoots.push(artifactsDir);
+	vi.spyOn(worktreeModule, "ensureIsolation").mockResolvedValue(await isolationHandle());
+	vi.spyOn(worktreeModule, "cleanupIsolation").mockResolvedValue();
+	let raw: WeakRef<object> | undefined;
+	const capture = vi.spyOn(worktreeModule, "captureIsolationBaseline").mockImplementation(async () => {
+		const baseline = { ...BASELINE, root: { ...BASELINE.root, unstaged: "u".repeat(bytes) } };
+		raw = new WeakRef(baseline);
+		return baseline;
+	});
+	/** The heap before the run, each reading taken while the run's end used the baseline, and the copies it used. */
+	let before = 0;
+	const readings: { where: string; growth: number; extra: number; rawKept: boolean; sameAsFirst: boolean }[] = [];
+	const used: WeakRef<object>[] = [];
+	/** The heap after full collections, each from a fresh turn of the event loop, with no frame of the caller on the stack. */
+	const settledHeap = async () => {
+		for (let turn = 0; turn < 3; turn++) {
+			const { promise: turnEnded, resolve } = Promise.withResolvers<void>();
+			setImmediate(resolve);
+			await turnEnded;
+			Bun.gc(true);
+		}
+		return heapStats();
+	};
+	const measure = async (where: string, baseline: object) => {
+		const sameAsFirst = used.length > 0 && used[0]!.deref() === baseline;
+		used.push(new WeakRef(baseline));
+		// The spies' records of the baselines they saw are not the run's to keep.
+		for (const spy of [capture, deltaSpy, commitSpy]) spy.mockClear();
+		const stats = await settledHeap();
+		readings.push({
+			where,
+			growth: stats.heapSize - before,
+			extra: stats.extraMemorySize,
+			rawKept: raw?.deref() !== undefined,
+			sameAsFirst,
+		});
+	};
+	const deltaSpy = vi.spyOn(worktreeModule, "captureDeltaPatch").mockImplementation(async (_dir, baseline) => {
+		await measure("delta", baseline);
+		return { rootPatch: WORK_PATCH, nestedPatches: [] };
+	});
+	const commitSpy = vi.spyOn(worktreeModule, "commitToBranch").mockImplementation(async (_dir, baseline) => {
+		await measure("commit", baseline);
+		return { branchName: `omp/task/${id}`, baseSha: "base", rootPatch: WORK_PATCH, nestedPatches: [] };
+	});
+	vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => result(options.id));
+	before = (await settledHeap()).heapSize;
+
+	const settled = await runIsolatedSubprocess({
+		baseOptions: {
+			cwd: "/repo",
+			agent: { name: "task", description: "Task agent", systemPrompt: "test", source: "bundled" },
+			task: "Do work",
+			index: 0,
+			id,
+			keepAlive: false,
+		},
+		context: { repoRoot: "/repo" },
+		openWorkspace: nativeWorkspace(undefined),
+		agentId: id,
+		mergeMode: "branch",
+		artifactsDir,
+		buildFailureResult: error => ({ ...result(id), exitCode: 1, error: String(error) }),
+	});
+	const peak = Math.max(...readings.map(reading => reading.growth));
+	const report = `heap growth at the run's end over ${before} B before it, the baseline's diff text ${bytes} B: ${JSON.stringify(readings)}`;
+	console.log(report);
+	// The instrument sees the copy in use (`seen`). The row: the delta and the branch commit get one copy, and no
+	// second copy is alive beside it.
+	expect(
+		{
+			error: settled.error,
+			readings: readings.map(reading => reading.where),
+			commitGotDeltaCopy: readings[1]?.sameAsFirst,
+			seen: peak > bytes / 2,
+			oneCopy: peak < bytes * 1.5,
+		},
+		report,
+	).toEqual({ error: undefined, readings: ["delta", "commit"], commitGotDeltaCopy: true, seen: true, oneCopy: true });
 });
