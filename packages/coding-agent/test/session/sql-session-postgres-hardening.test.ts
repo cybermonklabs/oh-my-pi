@@ -902,7 +902,7 @@ describe.skipIf(!pgUrl)("SqlSessionStorage on PostgreSQL against planted objects
 		});
 	}
 
-	// The audit reads every index entry's operator class and collation, over the six required tables as over the
+	// The audit reads every index entry's operator class, over the six required tables as over the
 	// kept one, and refuses an entry whose class is in another schema — a planter cannot make one in
 	// `pg_catalog`. The namespace alone is the test, so a built-in non-default class a DBA might add, like
 	// `text_pattern_ops` for `LIKE 'prefix%'` on `path`, runs PostgreSQL's own code and is accepted: the store

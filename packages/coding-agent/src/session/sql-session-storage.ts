@@ -2216,19 +2216,18 @@ const PG_TABLE_OBJECTS = statement(
 		"WHERE i.indrelid = pg_catalog.to_regclass(@table) AND (i.indexprs IS NOT NULL OR i.indpred IS NOT NULL) " +
 		// An ordinary btree index whose operator class is the planter's runs that class's functions on every row
 		// the store inserts, and has neither an expression nor a predicate. A planter cannot make an operator class
-		// or a collation in `pg_catalog`, so the namespace alone is the test: PostgreSQL's own non-default classes
+		// in `pg_catalog`, so the namespace alone is the test: PostgreSQL's own non-default classes
 		// (`text_pattern_ops`, the standard remedy for `LIKE 'prefix%'` on a non-C database, and `pg_trgm`'s once
-		// installed there) run PostgreSQL's code and stay accepted, as its own collations do.
+		// installed there) run PostgreSQL's code and stay accepted. An index entry's collation is not tested: a
+		// collation names a provider and a locale and runs no function of anyone's, and a column in a collation
+		// that `CREATE COLLATION` made (in the login's schema, never `pg_catalog`) is a deployment the store
+		// supports, a nondeterministic ICU one included (see DialectQueries.deleteStagedUnder and docs/session.md).
 		"UNION ALL SELECT 'index class', i.indexrelid::pg_catalog.regclass::text FROM pg_catalog.pg_index i " +
-		"WHERE i.indrelid = pg_catalog.to_regclass(@table) AND (" +
+		"WHERE i.indrelid = pg_catalog.to_regclass(@table) AND " +
 		"EXISTS (SELECT FROM pg_catalog.unnest(i.indclass::pg_catalog.oid[]) AS u(oid) " +
 		"JOIN pg_catalog.pg_opclass o ON o.oid = u.oid " +
 		"JOIN pg_catalog.pg_namespace n ON n.oid = o.opcnamespace " +
 		"WHERE n.nspname <> 'pg_catalog') " +
-		"OR EXISTS (SELECT FROM pg_catalog.unnest(i.indcollation::pg_catalog.oid[]) AS v(oid) " +
-		"JOIN pg_catalog.pg_collation l ON l.oid = v.oid " +
-		"JOIN pg_catalog.pg_namespace m ON m.oid = l.collnamespace " +
-		"WHERE m.nspname <> 'pg_catalog')) " +
 		"UNION ALL SELECT 'inheritance', h.inhrelid::pg_catalog.regclass::text FROM pg_catalog.pg_inherits h " +
 		"WHERE h.inhparent = pg_catalog.to_regclass(@table) " +
 		"UNION ALL SELECT CASE WHEN c.relispartition THEN 'partition of' ELSE 'inherits from' END, " +
@@ -6202,7 +6201,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					"relation kind": `relation kind ${object.name}, not an ordinary table`,
 					constraint: `constraint ${object.name}, not a primary key, unique or not-null constraint`,
 					index: `index ${object.name} on an expression or with a predicate`,
-					"index class": `index ${object.name} on an operator class or collation the store does not declare`,
+					"index class": `index ${object.name} on an operator class the store does not declare`,
 					inheritance: `table ${object.name} inheriting from it`,
 					"referenced by": `a foreign key of table ${object.name} referencing it`,
 				}[object.kind] ?? `${object.kind} ${object.name}`,
