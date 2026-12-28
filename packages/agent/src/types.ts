@@ -240,6 +240,13 @@ export type AgentBeforeModelCall = (
 ) => AgentPreModelCallResult | void | Promise<AgentPreModelCallResult | void>;
 
 /**
+ * A check of one provider call an agent's run is about to make ({@link Agent.setProviderCallGuard}). It is called
+ * synchronously right before the run's stream function, with the same arguments; a throw fails the call before
+ * anything is sent.
+ */
+export type AgentProviderCallGuard = (...args: Parameters<StreamFn>) => void;
+
+/**
  * Why a run's route hook let no request go out ({@link AgentRouteChoice} `blocked`, or the stop an
  * {@link AgentRouteChange} returns). The run's `agent_end` carries it (`stop`), so every caller that started the run
  * reads one code:

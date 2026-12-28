@@ -11,6 +11,7 @@ import { obfuscateProviderContext } from "../secrets/message-transform";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import type { HandoffResult, SessionHandoffOptions } from "./agent-session-types";
 import type { SessionManager } from "./session-manager";
+import { carryRequestTicket, type SessionRequestTicket } from "./session-request-census";
 
 import { cfgCompactionHandoffSaveToDisk } from "./context-settings";
 
@@ -41,7 +42,14 @@ export interface SessionHandoffHost {
 	sessionManager: SessionManager;
 	settings: Settings;
 	modelRegistry: ModelRegistry;
+	/** The session's side stream; a request on it carries the ticket {@link requestConversation} issued. */
 	sideStreamFn: StreamFn;
+	/**
+	 * The conversation the handoff sends, from the session's request builder: the live history while it holds what
+	 * the journal holds, rebuilt from the journal after a failed install; it throws, and nothing is sent, when it
+	 * cannot be rebuilt or a run streams on it.
+	 */
+	requestConversation(): { readonly messages: readonly AgentMessage[]; readonly ticket: SessionRequestTicket };
 	/**
 	 * The route a side request of the session's conversation goes to: the router's choice from the session's
 	 * requested model (not the route that served the last run), made before the request is built (it waits within
@@ -148,7 +156,8 @@ export class SessionHandoff {
 			// mirror exactly what the live turn populated the cache under.
 			const handoffPromptCacheKey = this.#host.getPromptCacheKeyForModel(model) ?? this.#host.agent.sessionId;
 			const handoffPromptText = renderHandoffPrompt(this.#host.obfuscateTextForProvider(customInstructions));
-			const history = this.#host.agent.state.messages;
+			const conversation = this.#host.requestConversation();
+			const history = conversation.messages;
 			const handoffSnapshot: AgentMessage[] = [
 				...history,
 				...this.#host.missingInstructionSectionNotices(history),
@@ -187,7 +196,11 @@ export class SessionHandoff {
 				{
 					streamOptions: handoffStreamOptions,
 					completeImpl: async (requestModel, requestContext, requestOptions) => {
-						const stream = await this.#host.sideStreamFn(requestModel, requestContext, requestOptions);
+						const stream = await this.#host.sideStreamFn(
+							requestModel,
+							requestContext,
+							carryRequestTicket(requestOptions, conversation.ticket),
+						);
 						return stream.result();
 					},
 					telemetry: resolveTelemetry(this.#host.agent.telemetry, this.#host.sessionId()),

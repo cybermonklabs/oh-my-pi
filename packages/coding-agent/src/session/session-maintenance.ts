@@ -171,6 +171,7 @@ import {
 import { type CompactionEntry, entriesAfterLatestReset, type SessionEntry } from "./session-entries";
 import { SessionHistoryNotLoadedError } from "./session-history-error";
 import type { SessionContextBuildOptions, SessionManager } from "./session-manager";
+import { carryRequestTicket, type SessionRequestPath, type SessionRequestTicket } from "./session-request-census";
 import type { ContextAnswer, ContextAnswerReader } from "./session-stats";
 import { resolveKimiApiFormat } from "./settings-stream-fn";
 import type { ShakeMode, ShakeResult } from "./shake-types";
@@ -631,7 +632,10 @@ export interface SessionMaintenanceHost {
 	settings: Settings;
 	modelRegistry: ModelRegistry;
 	extensionRunner: ExtensionRunner | undefined;
+	/** The session's side stream; a request on it carries a ticket from {@link requestTicket}. */
 	sideStreamFn: StreamFn;
+	/** A ticket from the session's request builder for one request of `path` (`session-request-census.ts`). */
+	requestTicket(path: SessionRequestPath): SessionRequestTicket;
 	/**
 	 * The route the next summary request goes to, chosen before it is built: one choice of the router over every
 	 * model of `models` and its chain, in order, passing over the routes of `tried` (each a {@link servingRouteKey})
@@ -1054,10 +1058,12 @@ export class SessionMaintenance {
 	 * the session's other requests outside the agent loop do: under the provider concurrency cap that brackets the
 	 * live turn (e.g. `providers.ollama-cloud.maxConcurrency`), and with the main loop's thinking budgets and Kimi
 	 * Code API format, on which a summary request that sends the main request's prefix reads its cache. A remote
-	 * compaction's requests fetch on their own and never reach it.
+	 * compaction's requests fetch on their own and never reach it. It summarizes the branch's entries, so its ticket
+	 * is the journal's (`compaction-summary`).
 	 */
 	readonly #completeOnSideStream: NonNullable<SummaryOptions["completeImpl"]> = async (model, context, options) => {
-		const stream = await this.#host.sideStreamFn(model, context, options);
+		const ticket = this.#host.requestTicket("compaction-summary");
+		const stream = await this.#host.sideStreamFn(model, context, carryRequestTicket(options, ticket));
 		return stream.result();
 	};
 

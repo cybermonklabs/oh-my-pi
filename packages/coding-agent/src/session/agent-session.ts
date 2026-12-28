@@ -23,7 +23,7 @@ import { isPromise } from "node:util/types";
 import {
 	type AfterToolCallContext,
 	type AfterToolCallResult,
-	type Agent,
+	Agent,
 	AgentBusyError,
 	type AgentContext,
 	type AgentContinueOptions,
@@ -660,6 +660,14 @@ import { type IrcSessionDelivery, mintSessionInstanceId } from "./session-instan
 import { SessionMemory, type SessionMemoryHost } from "./session-memory";
 import { buildSessionMetadata } from "./session-metadata";
 import { SessionProviderBoundary, type SessionProviderBoundaryHost } from "./session-provider-boundary";
+import {
+	carryRequestTicket,
+	SESSION_REQUEST_PATHS,
+	SessionRequestCensus,
+	type SessionRequestPath,
+	type SessionRequestTicket,
+	takeRequestTicket,
+} from "./session-request-census";
 import { kRequestImagePlaceholder, SessionStatsTracker, type SessionStatsTrackerHost } from "./session-stats";
 import {
 	type BasePromptRebuildOptions,
@@ -2548,6 +2556,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#usageRefusal: AgentRouteStop | undefined;
 	#detachUsageBeforeQueueDequeue: (() => void) | undefined;
 	#detachUsageBeforeModelCall: (() => void) | undefined;
+	#detachProviderCallGuard: (() => void) | undefined;
 	/**
 	 * The run a user prompt started went live after the prompt sent what was due of the withheld prompt changes and
 	 * wrote its hidden notices from what stayed withheld: the run's first model call carries what those notices say,
@@ -2738,7 +2747,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#promptGeneration = 0;
 	// abort() can finish in a message_end listener before queued settle work runs.
 	#activeAgentPromptGeneration = this.#promptGeneration;
+	/** Set when a committed transition failed to install its context: the live history lacks what the journal holds. */
 	#contextStale: { cause: unknown } | undefined;
+	/** How many times a failed install marked the context stale: a ticket issued before the latest mark is void. */
+	#staleMarks = 0;
+	/** This session's request tickets, and the check each of its provider calls passes ({@link #requestConversation}). */
+	readonly #requestCensus = new SessionRequestCensus();
+	/** The ticket each run's latest model-call admission took, by run ordinal, for the provider call it admitted. */
+	readonly #modelCallTickets = new Map<number | undefined, SessionRequestTicket>();
 	/** Bumped by newSession()/switchSession() at the same point they clear the pending IRC/aside
 	 *  queue (restored on a rolled-back switchSession()). A message-queueing call that spans an
 	 *  await (image normalization, vision description) captures this before the await and checks
@@ -3673,7 +3689,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#discardIrcRecords(records, new Error(RECORDS_LEFT_WITH_DISPOSED_SESSION));
 				return;
 			}
-			this.#ensureContextMatchesJournal();
+			this.#requestConversation("irc-wake");
 			// The turn owns the records from here, and its own `agent_end` is what a subscriber
 			// waits for. Hand the custody over before the prompt rather than holding it across the
 			// turn, where it would make that turn's end look as if it had a continuation of its own.
@@ -4629,9 +4645,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// (a) settle what governs the run (an open turn's preparation, a confirmed delivered batch, or else the wake);
 		// (b) run that wake preparation if needed;
 		// (c) run usage admission on the model the request goes to.
-		this.#detachUsageBeforeModelCall = this.agent.addBeforeModelCallHook((signal, context) =>
-			this.#admitModelCall(signal, context),
-		);
+		this.#detachUsageBeforeModelCall = this.agent.addBeforeModelCallHook(async (signal, context) => {
+			try {
+				await this.#admitModelCall(signal, context);
+			} catch (error) {
+				this.#modelCallTickets.delete(Agent.executingRunOrdinal(this.agent));
+				throw error;
+			}
+		});
+		// The census at the main loop's provider calls: each shows the ticket its run's admission took from the request
+		// builder, and one call takes one ticket. A model call no admission saw is refused before anything is sent.
+		this.#detachProviderCallGuard = this.agent.setProviderCallGuard(() => {
+			const run = Agent.executingRunOrdinal(this.agent);
+			const ticket = this.#modelCallTickets.get(run);
+			this.#modelCallTickets.delete(run);
+			this.#admitProviderCall(ticket, "A model call of the agent's run");
+		});
 		const statsHost: SessionStatsTrackerHost = {
 			session: this,
 			agent: this.agent,
@@ -4688,7 +4717,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// check of what changed under the pause sees the state after it.
 		// Each side request names the route its caller chose (`#chooseSideRoute`) before it built the request; one
 		// that names a cooling route is refused here, before anything is sent.
-		this.#sideStreamFn = (model, context, options) => {
+		// The census of side requests: each carries the ticket the request builder issued for what it sends
+		// ({@link carryRequestTicket}); one without it is refused here, before anything is sent.
+		this.#sideStreamFn = (model, context, ticketedOptions) => {
+			const { ticket, options } = takeRequestTicket(ticketedOptions);
+			this.#admitProviderCall(ticket, "A side request");
 			const cooling = this.#router.cooldown(model);
 			if (cooling) {
 				throw new ModelCooldownError({
@@ -4836,7 +4869,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						this.#discardIrcRecords(messages, new Error(RECORDS_LEFT_WITH_DISPOSED_SESSION));
 						return;
 					}
-					this.#ensureContextMatchesJournal();
+					this.#requestConversation("idle-delivery");
 					await this.agent.prompt(messages.length === 1 ? first : messages);
 				} catch (error) {
 					turnError = error;
@@ -5305,6 +5338,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			modelRegistry: this.#modelRegistry,
 			extensionRunner: this.#extensionRunner,
 			sideStreamFn: this.#sideStreamFn,
+			requestTicket: path => this.#requestConversation(path).ticket,
 			chooseSideRoute: (models, signal, tried, walk) => this.#chooseSideRoute(models, signal, tried, walk),
 			sideRouteServes: async (models, signal, tried, walk) =>
 				(await this.#router.choose({ ...this.#sideRouteRequest(models, tried, walk), signal })).kind === "model",
@@ -5601,6 +5635,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			settings: this.settings,
 			modelRegistry: this.#modelRegistry,
 			sideStreamFn: this.#sideStreamFn,
+			requestConversation: () => this.#requestConversation("handoff"),
 			chooseSideRoute: async signal => (await this.#chooseConversationSideRoute(signal)).route,
 			obfuscator: () => this.#obfuscator,
 			model: () => this.model,
@@ -9619,7 +9654,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// turn never starts on a disposed session.
 		if (this.#isDisposed) return "unavailable";
 		if (mayClaim && !mayClaim()) return "declined";
-		this.#ensureContextMatchesJournal();
+		this.#requestConversation("continuation");
 		const epochBefore = this.#runEpoch;
 		const preparedBefore = this.#preparedRun;
 		this.#continueNeedsWakePreparation = true;
@@ -9693,6 +9728,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * messages the run holds.
 	 */
 	async #admitModelCall(signal: AbortSignal | undefined, context: AgentContext): Promise<void> {
+		// A ticket an earlier admission of the run left (its call stopped at a later gate) admits no later call.
+		this.#modelCallTickets.delete(Agent.executingRunOrdinal(this.agent));
 		if (this.#pendingWithdrawnBatchRestore) {
 			const pending = this.#pendingWithdrawnBatchRestore;
 			this.#pendingWithdrawnBatchRestore = undefined;
@@ -9713,8 +9750,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			signal?.throwIfAborted();
 			throw new DOMException("Session disposed before model call", "AbortError");
 		}
-		// An existing run has already captured its history. A failed rewind can leave that history stale.
-		if (this.#contextStale) throw this.#staleContextError(this.#contextStale.cause);
+		// The run captured its history when it started: a stale one is refused here, by the request builder, which
+		// issues the ticket the provider-call guard takes for this call.
+		this.#modelCallTickets.set(Agent.executingRunOrdinal(this.agent), this.#requestConversation("model-call").ticket);
 		const needsWake = this.#continueNeedsWakePreparation;
 		this.#continueNeedsWakePreparation = false;
 		// Steps 1 & 2: run wake preparation if this continued run has no confirmed governing preparation
@@ -12345,6 +12383,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#detachUsageBeforeQueueDequeue = undefined;
 		this.#detachUsageBeforeModelCall?.();
 		this.#detachUsageBeforeModelCall = undefined;
+		// The census goes with the admission that issues its tickets.
+		this.#detachProviderCallGuard?.();
+		this.#detachProviderCallGuard = undefined;
 		if (this.agent.prepareQueuedMessages === this.#prepareQueuedUserMessages) {
 			this.agent.prepareQueuedMessages = undefined;
 		}
@@ -14328,6 +14369,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	#markContextStale(cause: unknown): void {
 		this.#contextStale = { cause };
+		this.#staleMarks++;
 	}
 
 	#staleContextError(cause: unknown): Error {
@@ -14336,16 +14378,47 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		});
 	}
 
-	/** Refresh before the agent snapshots its history for a new run. */
-	#ensureContextMatchesJournal(): void {
-		if (!this.#contextStale) return;
-		if (this.agent.state.isStreaming) throw new AgentBusyError();
-		try {
-			this.replaceMessagesFromSessionContext(this.buildDisplaySessionContext().messages);
-		} catch (error) {
-			this.#markContextStale(error);
-			throw this.#staleContextError(error);
+	/**
+	 * The request builder: every provider request this session sends takes what it sends from here, by its path
+	 * ({@link SESSION_REQUEST_PATHS}). It is the one reader of the stale mark: while the live history lacks a committed
+	 * transition, a path that sends the live history (`turn`, `side`) rebuilds it from the journal first, and a model
+	 * call of a run in flight (`run`), whose history the run captured at its start, is refused. A rebuild that fails
+	 * refuses with its cause, and nothing is sent. A `journal` path builds from the journal's entries and needs no
+	 * rebuild. The ticket it returns is what the request shows the census at the provider ({@link SessionRequestCensus});
+	 * a path that starts a run uses none, since each model call of the run takes its own (`model-call`).
+	 */
+	#requestConversation(path: SessionRequestPath): {
+		readonly messages: readonly AgentMessage[];
+		readonly ticket: SessionRequestTicket;
+	} {
+		const stale = this.#contextStale;
+		const { source } = SESSION_REQUEST_PATHS[path];
+		if (stale && source !== "journal") {
+			if (source === "run") throw this.#staleContextError(stale.cause);
+			// A rebuild would replace the history a streaming run holds: a run start waits as for any busy agent.
+			if (this.agent.state.isStreaming) {
+				throw source === "turn" ? new AgentBusyError() : this.#staleContextError(stale.cause);
+			}
+			try {
+				this.replaceMessagesFromSessionContext(this.buildDisplaySessionContext().messages);
+			} catch (error) {
+				this.#markContextStale(error);
+				throw this.#staleContextError(error);
+			}
 		}
+		return { messages: this.agent.state.messages, ticket: this.#requestCensus.issue(path, this.#staleMarks) };
+	}
+
+	/**
+	 * The census at a provider call of this session: `ticket`, which the call shows, must be one the request builder
+	 * issued, and no stale mark may have come since unless the path builds from the journal. A transition that
+	 * committed and failed its install while the request was built left what the builder handed out behind the journal.
+	 * Throws before anything is sent.
+	 */
+	#admitProviderCall(ticket: unknown, call: string): void {
+		const admitted = this.#requestCensus.admit(ticket, call);
+		if (SESSION_REQUEST_PATHS[admitted.path].source === "journal" || admitted.staleMarks === this.#staleMarks) return;
+		throw this.#staleContextError(this.#contextStale?.cause ?? new Error("a transition's install failed meanwhile"));
 	}
 
 	#installContextAfterCommit(install: () => void): void {
@@ -14717,7 +14790,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#memory.rekeyForCurrentSessionId();
 			}
 			if (this.#isDisposed) return;
-			this.#contextStale = contextStale;
+			// The history found comes back, and with it the mark that it lacks a committed transition: a mark counted
+			// anew, since a request built on the conversation the transition installed meanwhile is behind it now.
+			if (contextStale) this.#markContextStale(contextStale.cause);
+			else this.#contextStale = undefined;
 			if (this.agent.state.messages !== hold.checkpoint.messages)
 				this.agent.replaceMessages(hold.checkpoint.messages);
 		};
@@ -15513,7 +15589,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// The resume marks each cut-off turn it drops by its entry, found on the whole stored branch: the entries before
 		// the newest compaction's cut are read first.
 		if (this.sessionManager.isHistoryLoaded?.() === false) await this.sessionManager.loadHistory();
-		this.#ensureContextMatchesJournal();
+		this.#requestConversation("resume");
 		// The resume's runs start after this point.
 		const firstRun = this.#runCount + 1;
 		const prompt = this.#recovery.prepareResume();
@@ -17062,7 +17138,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		try {
 			options?.onPromptAdmitted?.();
 			if (this.#prewalkRollbacks.size > 0) await Promise.all(this.#prewalkRollbacks);
-			if (!this.agent.state.isStreaming) this.#ensureContextMatchesJournal();
+			if (!this.agent.state.isStreaming) this.#requestConversation("prompt");
 			// Auto-prewalk: return from the previous task's handoff before setup and preparation run,
 			// then judge this task alongside the rest of setup; the decision is applied right before dispatch.
 			const autoPrewalkTask = this.#isAutoPrewalkTask(message);
@@ -17448,7 +17524,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// that passes its own boundary is asked as well.
 					() => {
 						if (this.#stopEnded(generation) || options?.mayClaim?.() === false) return false;
-						if (!this.agent.state.isStreaming) this.#ensureContextMatchesJournal();
+						if (!this.agent.state.isStreaming) this.#requestConversation("prompt");
 						return true;
 					},
 				);
@@ -18929,7 +19005,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 				return false;
 			}
-			this.#ensureContextMatchesJournal();
+			this.#requestConversation("custom-message");
 			const preparedMessages = preparation.commit();
 			if (!preparedMessages) {
 				// Kept in the transcript without a turn, dropped only when the session it belonged to is gone.
@@ -23407,7 +23483,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.sessionManager.loadHistory();
 			assertChosenTurnReady();
 		}
+		// The conversation the side turn sends comes from the request builder: the live history while it holds what the
+		// journal holds, rebuilt from the journal while a failed install left it stale, refused while a run streams on it.
+		const request = this.#requestConversation("ephemeral");
 		const snapshot = this.#buildEphemeralSnapshot(
+			request.messages,
 			args.promptText,
 			history,
 			promptImages,
@@ -23518,7 +23598,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		assertChosenTurnReady();
 		try {
-			const stream = await this.#sideStreamFn(model, context, options);
+			const stream = await this.#sideStreamFn(model, context, carryRequestTicket(options, request.ticket));
 			for await (const event of stream) {
 				if (event.type === "text_delta") {
 					providerReplyText += event.delta;
@@ -23631,6 +23711,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * from `savedNotices`, and the returned `notices` add this turn's new ones.
 	 */
 	#buildEphemeralSnapshot(
+		base: readonly AgentMessage[],
 		promptText: string,
 		history?: readonly AgentMessage[],
 		images?: ImageContent[],
@@ -23644,8 +23725,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		baseLastMessage: AgentMessage | undefined;
 	} {
 		const keyed = noticesKey !== undefined;
-		// The agent's own list: it goes with the manager's leaf read below, also while a transition holds what it publishes.
-		const messages = [...this.agent.state.messages];
+		// The builder's conversation, the agent's own list: it goes with the manager's leaf read below, also while a
+		// transition holds what it publishes.
+		const messages = [...base];
 		let streamingBase = false;
 		const streaming = this.agent.state.streamMessage;
 		if (streaming && streaming.role === "assistant" && Array.isArray(streaming.content)) {
@@ -25420,8 +25502,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				telemetry: resolveTelemetry(this.agent.telemetry, this.sessionId),
 				// Same per-provider concurrency cap rationale as the compaction
 				// path above (chatgpt-codex review on #3751).
+				// It summarizes the left branch's entries, so its ticket is the journal's.
 				completeImpl: async (requestModel, requestContext, requestOptions) => {
-					const stream = await this.#sideStreamFn(requestModel, requestContext, requestOptions);
+					const { ticket } = this.#requestConversation("branch-summary");
+					const stream = await this.#sideStreamFn(
+						requestModel,
+						requestContext,
+						carryRequestTicket(requestOptions, ticket),
+					);
 					return stream.result();
 				},
 			});
