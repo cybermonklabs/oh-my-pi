@@ -147,8 +147,8 @@ function reportsToParent(): ReportSend[] {
 	const sends: ReportSend[] = [];
 	const bus = IrcBus.global();
 	const send = bus.send.bind(bus);
-	vi.spyOn(bus, "send").mockImplementation((msg, signal) => {
-		const receipt = send(msg, signal);
+	vi.spyOn(bus, "send").mockImplementation((msg, signal, onKept) => {
+		const receipt = send(msg, signal, onKept);
 		if (msg.from === child && msg.to === parent && msg.body.includes(marker)) sends.push({ msg, receipt });
 		return receipt;
 	});

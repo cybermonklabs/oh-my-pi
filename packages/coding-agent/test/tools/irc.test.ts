@@ -199,7 +199,8 @@ describe("IRC", () => {
 			registry.register({ id: "0-Sub", displayName: "task", kind: "sub", session: sub.session });
 			sub.setError(new Error("boom"));
 			const receipt = await bus.send({ from: "0-Main", to: "0-Sub", body: "ping" });
-			expect(receipt).toEqual({ to: "0-Sub", outcome: "failed", error: "boom" });
+			// The failed hand-off is kept in the recipient's mailbox for its next read, and the receipt says so.
+			expect(receipt).toEqual({ to: "0-Sub", outcome: "failed", error: "boom", kept: true });
 			expect((await bus.wait("0-Sub", {}, 5))?.body).toBe("ping");
 		});
 

@@ -160,11 +160,11 @@ function sendsToParent() {
 	const settled = (n: number) => (receipts[n] ??= Promise.withResolvers<IrcDeliveryReceipt>());
 	const bus = IrcBus.global();
 	const send = bus.send.bind(bus);
-	vi.spyOn(bus, "send").mockImplementation(async (msg, signal) => {
-		if (msg.from !== child || msg.to !== parent) return send(msg, signal);
+	vi.spyOn(bus, "send").mockImplementation(async (msg, signal, onKept) => {
+		if (msg.from !== child || msg.to !== parent) return send(msg, signal, onKept);
 		const entry: { msg: IrcSend; receipt?: IrcDeliveryReceipt } = { msg };
 		const n = sends.push(entry) - 1;
-		entry.receipt = await send(msg, signal);
+		entry.receipt = await send(msg, signal, onKept);
 		settled(n).resolve(entry.receipt);
 		return entry.receipt;
 	});

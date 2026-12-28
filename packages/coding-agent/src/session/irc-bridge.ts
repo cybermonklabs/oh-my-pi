@@ -379,8 +379,11 @@ export class IrcBridge {
 			return "injected";
 		}
 		if (this.#host.planModeEnabled()) {
-			this.#host.agent.appendMessage(record);
+			// Admission into the context decides the message's fate, so it is the last step: a journal write that throws
+			// admitted nothing, and the bus keeps the message for a later read; once admitted, nothing after it can throw
+			// and make the bus keep (and later deliver) a second copy.
 			this.#host.sessionManager.appendCustomMessage(record);
+			this.#host.agent.appendMessage(record);
 			return "injected";
 		}
 		this.#host.wakeForIrc([record]);

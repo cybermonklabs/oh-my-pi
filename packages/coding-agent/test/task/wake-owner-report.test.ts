@@ -131,9 +131,9 @@ function sendsOf(from: string, to: string): IrcSend[] {
 	const sends: IrcSend[] = [];
 	const bus = IrcBus.global();
 	const send = bus.send.bind(bus);
-	vi.spyOn(bus, "send").mockImplementation((msg, signal) => {
+	vi.spyOn(bus, "send").mockImplementation((msg, signal, onKept) => {
 		if (msg.from === from && msg.to === to) sends.push(msg);
-		return send(msg, signal);
+		return send(msg, signal, onKept);
 	});
 	return sends;
 }

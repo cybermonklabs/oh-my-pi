@@ -121,8 +121,8 @@ it.each(["checked", "unchecked", "queued-after-first-read"] as const)(
 			});
 			const relays: IrcSend[] = [];
 			const realSend = bus.send.bind(bus);
-			vi.spyOn(bus, "send").mockImplementation(async (msg, signal) => {
-				if (!msg.wakeRelay || msg.from !== child) return realSend(msg, signal);
+			vi.spyOn(bus, "send").mockImplementation(async (msg, signal, onKept) => {
+				if (!msg.wakeRelay || msg.from !== child) return realSend(msg, signal, onKept);
 				relays.push(msg);
 				return { to: msg.to, outcome: "injected" };
 			});

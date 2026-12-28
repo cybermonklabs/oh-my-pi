@@ -30,6 +30,7 @@
  * peer handles, and a `SessionPublisher` for every session constructed here.
  */
 import { logger } from "@oh-my-pi/pi-utils";
+import { ReportCustody } from "../../async/job-manager";
 import { IrcBus } from "../../irc/bus";
 import {
 	type AdoptOptions,
@@ -465,7 +466,32 @@ function serveLifecycle(bridge: MainSessionBridge): RpcServe<AgentLifecycleManag
 
 function serveBus(bridge: MainSessionBridge): RpcServe<IrcBus, IrcBusProtocol> {
 	return {
-		send: (bus, msg, signal) => bus.send(msg, signal ? AbortSignal.any([signal, bridge.exited.signal]) : undefined),
+		// A kept message's fate goes back to the sending worker; a worker that died meanwhile is told nothing. A fate the
+		// worker gave as a function of main (a report claim's `rowThreadFate`, its `ReportCustody`) crosses back as that
+		// function and runs here, also after the worker is gone. Main counts each such copy in its custody and settles
+		// the claim from the receipt too, before the bus returns it: a delivered copy reached the owner, and a failed one
+		// the bus did not keep is lost once the worker is gone. A copy of a report whose claim settled is not sent.
+		send: async (bus, msg, signal, onKept) => {
+			const custody = ReportCustody.of(onKept);
+			if (custody?.ended) {
+				return { to: msg.to, outcome: "failed", error: "The report's claim settled before this copy was sent." };
+			}
+			custody?.sending();
+			try {
+				return await bus.send(
+					msg,
+					signal ? AbortSignal.any([signal, bridge.exited.signal]) : undefined,
+					onKept &&
+						(read => {
+							Promise.resolve(onKept(read)).catch(() => undefined);
+						}),
+					custody && (receipt => custody.received(receipt)),
+				);
+			} catch (error) {
+				custody?.received(undefined);
+				throw error;
+			}
+		},
 		sentSince: (bus, from, to, sinceTs, toInstance) => bus.sentSince(from, to, sinceTs, toInstance),
 		sentRunsSince: (bus, from, to, sinceTs, sessionKey, toInstance) =>
 			bus.sentRunsSince(from, to, sinceTs, sessionKey, toInstance),

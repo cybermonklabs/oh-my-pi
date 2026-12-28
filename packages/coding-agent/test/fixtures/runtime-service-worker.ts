@@ -13,11 +13,13 @@ import { runEvalWait } from "../../src/eval/handle-bridge";
 import type { JsStatusEvent } from "../../src/eval/js/shared/types";
 import { parseInternalUrl } from "../../src/internal-urls/parse";
 import { ProcProtocolHandler } from "../../src/internal-urls/proc-protocol";
+import { IrcBus, type IrcBusApi } from "../../src/irc/bus";
 import { TextTap } from "../../src/job-widgets/text-tap";
 import type { ArtifactManagerApi } from "../../src/session/artifacts";
 import { CostCapError, type CostGateApi } from "../../src/session/cost-gate";
 import type { SubagentMainApi, SubagentWorkerApi, WorkerThreadLink } from "../../src/thread/protocol";
 import { type RpcFrame, RpcLink } from "../../src/thread/rpc";
+import type { ThreadService } from "../../src/thread/services";
 import { asyncJobsThreadService } from "../../src/thread/services/async-jobs";
 import { RemoteAsyncJob, RemoteAsyncJobManager } from "../../src/thread/services/async-jobs-remote";
 import { runtimeThreadService } from "../../src/thread/services/runtime";
@@ -202,6 +204,39 @@ const probe: RuntimeProbe = async (op, ...args) => {
 				asyncJobManager: manager(args[0]),
 			};
 			return new ProcProtocolHandler().write(parseInternalUrl(`proc://${String(args[2])}/kill`), "", { session });
+		}
+		case "plainRefusingSink": {
+			// Owner `args[1]`'s delivery sink of the manager of `args[0]` refuses every result for conversation `args[2]`,
+			// so a result goes to the owner as a report sent from here on this worker's own bus.
+			manager(args[0]).registerDeliverySink(
+				String(args[1]),
+				() => {
+					throw new Error("wrong conversation accepted the result");
+				},
+				{ instanceId: () => String(args[2]) },
+			);
+			return true;
+		}
+		case "refusingSink": {
+			// This worker's bus sends through main's bus (`args[3]`, a function of main, as the agents service's bus does),
+			// and owner `args[1]`'s delivery sink of the manager of `args[0]` refuses every result, so a result goes to
+			// the owner as a report sent from here.
+			if (typeof args[3] !== "function") throw new Error("refusingSink: no send on main");
+			const sendOnMain = args[3] as IrcBusApi["send"];
+			class SendOnMain extends IrcBus {
+				override send(...params: Parameters<IrcBusApi["send"]>): ReturnType<IrcBusApi["send"]> {
+					return sendOnMain(...params);
+				}
+			}
+			IrcBus.installGlobal(new SendOnMain());
+			manager(args[0]).registerDeliverySink(
+				String(args[1]),
+				() => {
+					throw new Error("the sink refuses the result");
+				},
+				{ instanceId: () => String(args[2]) },
+			);
+			return true;
 		}
 		case "noop":
 			return true;
@@ -434,7 +469,19 @@ function isRegister(value: unknown): value is (probe: RuntimeProbe) => Promise<v
 	return typeof value === "function";
 }
 
-port.once("message", (init: { sync: MessagePort; counter: SharedArrayBuffer }) => {
+port.once("message", async (init: { sync: MessagePort; counter: SharedArrayBuffer; agents?: true }) => {
+	// With `agents`, the identity and agents services too, as a subagent worker has them (its `IrcBus.global()` is a
+	// `RemoteIrcBus`), all in the product's order. The list comes from the services index, loaded before any service
+	// module of its import cycle, and only in those workers: a static import would load the whole index, agent sessions
+	// included, into every worker of this shared fixture.
+	let services: readonly ThreadService[] = [settingsThreadService, runtimeThreadService, asyncJobsThreadService];
+	let agentsService: ThreadService | undefined;
+	if (init.agents) {
+		const { THREAD_SERVICES } = await import("../../src/thread/services/index");
+		const names = new Set(["identity", "agents", ...services.map(service => service.name)]);
+		services = THREAD_SERVICES.filter(service => names.has(service.name));
+		agentsService = services.find(service => service.name === "agents");
+	}
 	const link: WorkerThreadLink = new RpcLink<SubagentWorkerApi, SubagentMainApi>(
 		{
 			send: frame => port.postMessage(frame),
@@ -446,11 +493,10 @@ port.once("message", (init: { sync: MessagePort; counter: SharedArrayBuffer }) =
 		},
 		{ name: "runtime-fixture", sync: { port: init.sync, counter: new Int32Array(init.counter) } },
 	);
-	settingsThreadService.installWorker?.(link);
-	runtimeThreadService.installWorker?.(link);
-	asyncJobsThreadService.installWorker?.(link);
+	for (const service of services) service.installWorker?.(link);
 	link.handle("boot", async globals => {
 		await settingsThreadService.boot?.(globals.settings, link);
+		await agentsService?.boot?.(globals.agents, link);
 		const register = globals.probe;
 		if (!isRegister(register)) throw new Error("boot expects a probe registrar");
 		await register(probe);

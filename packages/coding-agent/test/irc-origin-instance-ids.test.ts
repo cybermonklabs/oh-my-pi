@@ -204,8 +204,8 @@ function relayReceipts(): Array<{ message: IrcMessage; receipt: IrcDeliveryRecei
 	const bus = IrcBus.global();
 	const send = bus.send.bind(bus);
 	const relays: Array<{ message: IrcMessage; receipt: IrcDeliveryReceipt }> = [];
-	vi.spyOn(bus, "send").mockImplementation(async (message, signal) => {
-		const receipt = await send(message, signal);
+	vi.spyOn(bus, "send").mockImplementation(async (message, signal, onKept) => {
+		const receipt = await send(message, signal, onKept);
 		if (message.wakeRelay) relays.push({ message: { ...message, id: "", ts: 0 }, receipt });
 		return receipt;
 	});

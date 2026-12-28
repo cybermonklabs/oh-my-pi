@@ -39,6 +39,7 @@ import {
 	type ResultInspection,
 	type ResultRefusal,
 } from "../../async/job-manager";
+import type { KeptMessageFate } from "../../irc/bus";
 import type { JobWidgetBrief } from "../../job-widgets/types";
 import type { RpcMethod } from "../rpc";
 import type { WireCallback, WireUnsubscribe } from "./support";
@@ -46,9 +47,18 @@ import type { WireCallback, WireUnsubscribe } from "./support";
 /** A {@link ResultClaimant} as it crosses to main: without `holdsEntry`, which the claimant's thread checks. */
 export type ResultClaimantWire = Omit<ResultClaimant, "holdsEntry">;
 
-/** A `ResultClaim` as main returns it: `settle` is a call back to main, made with the claimed registration. */
+/**
+ * A `ResultClaim` as main returns it: the worker's `settle` is a call back to main, made with the claimed
+ * registration. A report's claim carries `fate`, main's own {@link ResultClaim.rowThreadFate} (its `ReportCustody`),
+ * which the report hands back to main's bus with each copy, so main settles the claim from each copy's end.
+ */
 export type ResultClaimWire =
-	| { won: true; payload: JobResultPayload; registration: string | undefined }
+	| {
+			won: true;
+			payload: JobResultPayload;
+			registration: string | undefined;
+			fate?: KeptMessageFate;
+	  }
 	| { won: false; reason: ResultRefusal };
 
 /** Remote-object kind of the root `AsyncJobManager`. */

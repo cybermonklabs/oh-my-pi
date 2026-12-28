@@ -3,9 +3,15 @@ import type { PipeStreams } from "@oh-my-pi/pi-natives";
 import { isRecord, logger, Snowflake } from "@oh-my-pi/pi-utils";
 import type { StructuredSubagentOutput } from "@oh-my-pi/pi-tui/tools/task";
 import type { EvalHeldAgentResult } from "@oh-my-pi/pi-tui/tools/eval";
+import type { IrcDeliveryReceipt } from "@oh-my-pi/pi-tui/tools/irc";
 import type { OutputMeta } from "@oh-my-pi/pi-tui/tools/output-meta";
-import { IrcBus } from "../irc/bus";
-import { holdsAnAsk, type OwnerConversation, sendUnconfirmedOwnerReport } from "../irc/owner-report";
+import { IrcBus, type KeptMessageFate } from "../irc/bus";
+import {
+	holdsAnAsk,
+	type OwnerConversation,
+	sendLostOwnerReportNotice,
+	sendUnconfirmedOwnerReport,
+} from "../irc/owner-report";
 import type { JobWidgetInputs, JobWidgetRegistry } from "../job-widgets/types";
 
 const DELIVERY_RETRY_BASE_MS = 500;
@@ -374,8 +380,94 @@ export type ResultRefusal =
  * hand it back, so the next route may take it.
  */
 export type ResultClaim =
-	| { won: true; payload: JobResultPayload; settle(delivered: boolean): void }
+	| {
+			won: true;
+			payload: JobResultPayload;
+			settle(delivered: boolean): void;
+			/**
+			 * A report claim's {@link ReportCustody.fate}, a function of the thread that holds the job's row (main). A
+			 * report gives it to the bus as the fate of a copy the bus keeps, so the claim settles where that copy is,
+			 * also after the claimant's thread is gone; it crosses a worker link and back as that function. Only a
+			 * report's claim carries one.
+			 */
+			rowThreadFate?: KeptMessageFate;
+	  }
 	| { won: false; reason: ResultRefusal };
+
+/** Why a report was lost: the bus dropped its kept copy unread, or the thread that sent it ended first. */
+export type LostReportCause = "dropped unread" | "sender gone";
+
+/** The report custody each kept-copy fate belongs to, so the bus service on the row's thread finds it. */
+const custodyOfFate = new WeakMap<KeptMessageFate, ReportCustody>();
+
+/**
+ * Where the copies of one report are, kept by the thread that holds the job's row (main) for the report's claim on
+ * the job's result: on their way through that thread's bus, kept in a mailbox there, or with the thread that sends
+ * the report (a subagent worker). The claim settles from each copy's end on that thread, also when the sending
+ * thread is gone by then. A copy that reached the owner settles it as reported. One the bus dropped unread loses the
+ * report, and so does the sending thread's end while no copy is on its way or kept: nothing can send another. The
+ * manager then hands the claim back, lets any conversation of the owner's name take the result, logs a warning and
+ * tells the owner. A failed copy the bus did not keep goes back to the sender, which sends it again or gives up.
+ */
+export class ReportCustody {
+	/** Copies in this thread's bus: sends on their way ({@link sending}) and copies a mailbox kept. */
+	#copies = 0;
+	#senderGone = false;
+	#ended = false;
+	readonly #reached: () => void;
+	readonly #lost: (cause: LostReportCause) => void;
+
+	constructor(reached: () => void, lost: (cause: LostReportCause) => void) {
+		this.#reached = reached;
+		this.#lost = lost;
+		custodyOfFate.set(this.fate, this);
+	}
+
+	/** The custody whose {@link fate} `fate` is, on the thread that made it; undefined for any other value. */
+	static of(fate: unknown): ReportCustody | undefined {
+		return typeof fate === "function" ? custodyOfFate.get(fate as KeptMessageFate) : undefined;
+	}
+
+	/** Whether the report reached the owner or was lost: no later copy may go. */
+	get ended(): boolean {
+		return this.#ended;
+	}
+
+	/** The fate of a copy the bus kept: a read took it (reached), or the bus dropped it unread (lost). */
+	readonly fate: KeptMessageFate = read => {
+		this.#copies = Math.max(0, this.#copies - 1);
+		this.#end(read ? this.#reached : () => this.#lost("dropped unread"));
+	};
+
+	/** A copy from the sending thread starts on its way through this thread's bus. */
+	sending(): void {
+		this.#copies += 1;
+	}
+
+	/**
+	 * The bus's receipt for a copy {@link sending} counted (undefined: the send threw). A kept copy stays counted until
+	 * its {@link fate}; a delivered one reached the owner; a failed one goes back to the sender, and is lost when the
+	 * sender is gone.
+	 */
+	received(receipt: Pick<IrcDeliveryReceipt, "outcome" | "kept"> | undefined): void {
+		if (receipt?.kept) return;
+		this.#copies = Math.max(0, this.#copies - 1);
+		if (receipt && receipt.outcome !== "failed") this.#end(this.#reached);
+		else if (this.#senderGone && this.#copies === 0) this.#end(() => this.#lost("sender gone"));
+	}
+
+	/** The sending thread ended: it sends no other copy, and with none in this thread's bus the report is lost. */
+	senderGone(): void {
+		this.#senderGone = true;
+		if (this.#copies === 0) this.#end(() => this.#lost("sender gone"));
+	}
+
+	#end(outcome: () => void): void {
+		if (this.#ended) return;
+		this.#ended = true;
+		outcome();
+	}
+}
 
 /** The outcome of `inspectResult`: the payload for its conversation, without taking the claim, else why none. */
 export type ResultInspection = { visible: true; payload: JobResultPayload } | { visible: false; reason: ResultRefusal };
@@ -387,13 +479,18 @@ export type ResultViewer = Pick<ResultClaimant, "instanceId" | "holdsEntry">;
 const REPORT_CLAIMANT: ResultClaimant = { route: "report", instanceId: undefined, holdsEntry: undefined };
 
 /**
- * Why a conversation `viewer` names may not take or see `job`'s result: bound to another instance (`moved`), or its
- * asking entry is off that conversation's branch (`left`). Undefined when it may.
+ * Rows whose report was lost ({@link ReportCustody}). The report would have reached whoever holds the owner's name, so
+ * its result is open to any conversation of that name: no `moved` or `left` refusal keeps it from the conversation
+ * the owner told about it.
  */
-function conversationRefusal(
-	job: Pick<AsyncJob, "ownerInstanceId" | "ownerConversation">,
-	viewer: ResultViewer,
-): "moved" | "left" | undefined {
+const lostReportRows = new WeakSet<AsyncJob>();
+
+/**
+ * Why a conversation `viewer` names may not take or see `job`'s result: bound to another instance (`moved`), or its
+ * asking entry is off that conversation's branch (`left`). Undefined when it may, and for a row whose report was lost.
+ */
+function conversationRefusal(job: AsyncJob, viewer: ResultViewer): "moved" | "left" | undefined {
+	if (lostReportRows.has(job)) return undefined;
 	if (
 		viewer.instanceId !== undefined &&
 		job.ownerInstanceId !== undefined &&
@@ -627,6 +724,8 @@ interface HeldResultClaim {
 	holder: ResultClaimHolder;
 	/** {@link ResultClaimant.holder} of the route that took it, which may read it again. */
 	holderId?: string;
+	/** A report's claim: where its report's copies are. */
+	custody?: ReportCustody;
 }
 
 /**
@@ -1330,11 +1429,11 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			this.#resultRefusal(job) ?? (claimant.route === "report" ? undefined : conversationRefusal(job, claimant));
 		if (refusal) return { won: false, reason: refusal };
 		const resultRef: AsyncJobResultRef = { id: job.id, registration: job.registration };
-		const won = (): ResultClaim => ({
-			won: true,
-			payload: payloadOf(job),
-			settle: delivered => this.settleResultClaim(resultRef, delivered),
-		});
+		const won = (): ResultClaim => {
+			const settle = (delivered: boolean) => this.settleResultClaim(resultRef, delivered);
+			const custody = this.#claimOf(resultRef)?.custody;
+			return { won: true, payload: payloadOf(job), settle, ...(custody ? { rowThreadFate: custody.fate } : {}) };
+		};
 		const held = this.#claimOf(resultRef);
 		if (held) {
 			// The route that holds the claim reads what it claimed again; any other route gets nothing.
@@ -1435,11 +1534,53 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 
 	/** Record `holder`'s claim on `job`'s result; a claim that holds for good arms the consumed row's short eviction. */
 	#takeClaim(job: AsyncJob, holder: ResultClaimHolder, holderId: string | undefined): void {
-		this.#setClaim(
-			{ id: job.id, registration: job.registration },
-			{ registration: job.registration, holder, ...(holderId !== undefined ? { holderId } : {}) },
-		);
+		const ref: AsyncJobResultRef = { id: job.id, registration: job.registration };
+		const held: HeldResultClaim = {
+			registration: job.registration,
+			holder,
+			...(holderId !== undefined ? { holderId } : {}),
+		};
+		if (holder === "reporting") held.custody = this.#reportCustody(ref);
+		this.#setClaim(ref, held);
 		if (holder !== "reporting" && this.#jobs.get(job.id) === job) this.#armConsumedEviction(job);
+	}
+
+	/**
+	 * The custody of a report's claim on `ref`'s result: each end it reaches settles the claim, as long as the claim
+	 * held on `ref` is still that report's.
+	 */
+	#reportCustody(ref: AsyncJobResultRef): ReportCustody {
+		const custody: ReportCustody = new ReportCustody(
+			() => {
+				if (this.#claimOf(ref)?.custody === custody) this.settleResultClaim(ref, true);
+			},
+			cause => this.#reportLost(ref, custody, cause),
+		);
+		return custody;
+	}
+
+	/**
+	 * A report that holds the claim on `ref`'s result reached no one, and none of its copies can still reach the owner
+	 * ({@link ReportCustody}). The claim goes back to the row, any conversation of the owner's name may take the result
+	 * (the report would have reached whoever holds the name), and the owner is told by IRC that the report was lost
+	 * and which job keeps its result. The message carries no result, so the owner gets it once, from the row.
+	 */
+	#reportLost(ref: AsyncJobResultRef, custody: ReportCustody, cause: LostReportCause): void {
+		const held = this.#claimOf(ref);
+		if (held?.custody !== custody || held.holder !== "reporting") return;
+		this.settleResultClaim(ref, false);
+		const job = this.#resultRow(ref);
+		if (!job) return;
+		lostReportRows.add(job);
+		logger.warn("Unconfirmed owner report lost; the job row keeps the result", {
+			jobId: job.id,
+			from: job.agentId,
+			to: job.ownerId,
+			cause,
+		});
+		if (job.ownerId !== undefined && job.agentId !== undefined) {
+			sendLostOwnerReportNotice(job.agentId, job.ownerId, job.id, job.ownerConversation);
+		}
 	}
 
 	/**

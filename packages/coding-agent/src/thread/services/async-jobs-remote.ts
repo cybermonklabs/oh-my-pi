@@ -458,7 +458,13 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 		});
 		if (!wire.won) return wire;
 		const settled: AsyncJobResultRef = { id: ref.id, registration: wire.registration };
-		return { won: true, payload: wire.payload, settle: delivered => this.settleResultClaim(settled, delivered) };
+		return {
+			won: true,
+			payload: wire.payload,
+			settle: delivered => this.settleResultClaim(settled, delivered),
+			// Main's custody of a report's claim: given to main's bus with each copy, it crosses back as that function.
+			...(wire.fate ? { rowThreadFate: wire.fate } : {}),
+		};
 	}
 
 	settleResultClaim(ref: AsyncJobResultRef, delivered: boolean): void {

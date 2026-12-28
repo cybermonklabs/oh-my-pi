@@ -147,7 +147,15 @@ interface InFlightSend {
 	to: string;
 	fromForgotten: boolean;
 	toForgotten: boolean;
+	/** What the sender is told of the message once the bus kept it for the recipient's next read. */
+	onKept?: KeptMessageFate;
 }
+
+/**
+ * Called once for a message the bus kept in the recipient's mailbox for its next read ({@link IrcDeliveryReceipt.kept}):
+ * `true` when a read took it, `false` when the bus dropped it unread (it forgot the recipient, or the mailbox was full).
+ */
+export type KeptMessageFate = (read: boolean) => void;
 
 /** Mailbox cap per agent; oldest messages are dropped beyond it. */
 const MAILBOX_CAP = 100;
@@ -230,8 +238,11 @@ function inOrder<T>(tails: Map<string, Promise<void>>, key: string, run: () => P
 
 /** Public surface of the process-global IRC bus, implemented locally on main and by a proxy in workers. */
 export interface IrcBusApi {
-	/** Fire-and-forget delivery; the receipt reports how the message reached the recipient. */
-	send(msg: IrcSend, orderedSignal?: AbortSignal): Promise<IrcDeliveryReceipt>;
+	/**
+	 * Fire-and-forget delivery; the receipt reports how the message reached the recipient. With `onKept`, a message
+	 * the bus kept for the recipient's next read reports, once, whether a read took it or the bus dropped it unread.
+	 */
+	send(msg: IrcSend, orderedSignal?: AbortSignal, onKept?: KeptMessageFate): Promise<IrcDeliveryReceipt>;
 	/**
 	 * Superseded for wake-turn ownership. This checks only sender, recipient, and time, including progress; with
 	 * `toInstance`, only a send to that session instance of `to` (or one addressed by name) counts.
@@ -314,12 +325,17 @@ export class IrcBus implements IrcBusApi {
 		return IrcBus.#global;
 	}
 
-	/** Install the process-global bus. Worker bootstrap only. */
+	/**
+	 * Install the process-global bus. Worker bootstrap only. A bus it replaces is read no more: each message it kept
+	 * reached no one, so it drops them and tells each one's sender ({@link KeptMessageFate}).
+	 */
 	static installGlobal(api: IrcBusApi): void {
+		const previous = IrcBus.#global;
 		IrcBus.#replaceGlobal(api);
+		if (previous instanceof IrcBus && previous !== api) previous.#dropKept();
 	}
 
-	/** Reset the global bus. Test-only. */
+	/** Reset the global bus. Test-only: the bus it replaces keeps its mailboxes and tells no sender anything. */
 	static resetGlobalForTests(): void {
 		IrcBus.#replaceGlobal(undefined);
 	}
@@ -332,6 +348,13 @@ export class IrcBus implements IrcBusApi {
 		const previous = IrcBus.#global;
 		if (previous instanceof IrcBus && previous !== next) previous.#unsubscribe();
 		IrcBus.#global = next;
+	}
+
+	/** Drop every message this bus kept, each sender told it was dropped unread. */
+	#dropKept(): void {
+		const mailboxes = [...this.#mailboxes.values()];
+		this.#mailboxes.clear();
+		for (const message of mailboxes.flat()) this.#settleKept(message, false);
 	}
 
 	/**
@@ -359,6 +382,8 @@ export class IrcBus implements IrcBusApi {
 	readonly #registry: AgentRegistryApi;
 	readonly #lifecycle: () => AgentLifecycleApi;
 	readonly #mailboxes = new Map<string, IrcMessage[]>();
+	/** What each kept message's sender is told once a read takes it or the bus drops it ({@link KeptMessageFate}). */
+	readonly #keptFates = new WeakMap<IrcMessage, KeptMessageFate>();
 	readonly #waiters = new Map<string, IrcWaiter[]>();
 	/** The latest successful non-progress send per `from` → `to`; see {@link sentSince}. */
 	readonly #lastSent = new Map<string, Map<string, SendMark>>();
@@ -409,7 +434,31 @@ export class IrcBus implements IrcBusApi {
 	 * sent to that agent, so delivery, the receipt and the reply bookkeeping
 	 * all name the agent that received it.
 	 */
-	async send({ sequence, run, ...msg }: IrcSend, orderedSignal?: AbortSignal): Promise<IrcDeliveryReceipt> {
+	async send(
+		msg: IrcSend,
+		orderedSignal?: AbortSignal,
+		onKept?: KeptMessageFate,
+		onReceipt?: (receipt: IrcDeliveryReceipt) => void,
+	): Promise<IrcDeliveryReceipt> {
+		const receipt = await this.#send(msg, orderedSignal, onKept);
+		// Told on this thread before the send returns, so what it settles from the receipt is settled for anyone who
+		// holds the receipt: the agents service settles a worker report's claim from it.
+		try {
+			onReceipt?.(receipt);
+		} catch (error) {
+			logger.warn("IrcBus: a send's receipt hook threw", {
+				to: receipt.to,
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
+		return receipt;
+	}
+
+	async #send(
+		{ sequence, run, ...msg }: IrcSend,
+		orderedSignal?: AbortSignal,
+		onKept?: KeptMessageFate,
+	): Promise<IrcDeliveryReceipt> {
 		const queued = sequence === undefined ? undefined : this.#queuedSends.get(sequence);
 		const leg = queued?.from === msg.from ? queued.targets.get(msg.to) : undefined;
 		if (sequence !== undefined && !leg) {
@@ -443,7 +492,13 @@ export class IrcBus implements IrcBusApi {
 				...(message.toInstance !== undefined ? { toInstance: message.toInstance } : {}),
 			};
 			const hold = this.#sentMarkHolds.get(message.from);
-			const flight: InFlightSend = { from: message.from, to: message.to, fromForgotten: false, toForgotten: false };
+			const flight: InFlightSend = {
+				from: message.from,
+				to: message.to,
+				fromForgotten: false,
+				toForgotten: false,
+				...(onKept ? { onKept } : {}),
+			};
 			this.#inFlight.add(flight);
 			let receipt: IrcDeliveryReceipt;
 			try {
@@ -554,7 +609,10 @@ export class IrcBus implements IrcBusApi {
 				if (marks.delete(agentId) && marks.size === 0) table.delete(from);
 			}
 		}
+		const mailbox = this.#mailboxes.get(agentId);
 		this.#mailboxes.delete(agentId);
+		// A kept message dropped unread reached no one: its sender learns that (a report hands its claim back).
+		for (const message of mailbox ?? []) this.#settleKept(message, false);
 		const waiters = this.#waiters.get(agentId);
 		this.#waiters.delete(agentId);
 		for (const waiter of waiters ?? []) waiter.cancel();
@@ -935,7 +993,7 @@ export class IrcBus implements IrcBusApi {
 			// the mailbox for a later wait/inbox and report failure, so the sender is not told of a delivery that
 			// did not happen, marked as kept: the recipient's next read returns it.
 			if (!waiter.active()) {
-				this.#enqueue(message);
+				this.#enqueue(message, flight.onKept);
 				return {
 					to: message.to,
 					outcome: "failed",
@@ -981,7 +1039,7 @@ export class IrcBus implements IrcBusApi {
 			// delivery and not live again keeps no mailbox (see forgetAgent), so
 			// nothing is buffered.
 			const kept = !flight.toForgotten || isLive(this.#registry.get(message.to));
-			if (kept) this.#enqueue(message);
+			if (kept) this.#enqueue(message, flight.onKept);
 			return {
 				to: message.to,
 				outcome: "failed",
@@ -1089,19 +1147,37 @@ export class IrcBus implements IrcBusApi {
 		return this.#mailboxes.get(agentId)?.length ?? 0;
 	}
 
-	#enqueue(message: IrcMessage): void {
+	#enqueue(message: IrcMessage, onKept?: KeptMessageFate): void {
 		let mailbox = this.#mailboxes.get(message.to);
 		if (!mailbox) {
 			mailbox = [];
 			this.#mailboxes.set(message.to, mailbox);
 		}
 		mailbox.push(message);
+		if (onKept) this.#keptFates.set(message, onKept);
 		if (mailbox.length > MAILBOX_CAP) {
 			const dropped = mailbox.shift();
 			logger.debug("IrcBus: mailbox full, dropped oldest message", {
 				agentId: message.to,
 				droppedId: dropped?.id,
 				droppedFrom: dropped?.from,
+			});
+			if (dropped) this.#settleKept(dropped, false);
+		}
+	}
+
+	/** Tell a kept message's sender, once, whether a read took it (`read`) or the bus dropped it unread. */
+	#settleKept(message: IrcMessage, read: boolean): void {
+		const fate = this.#keptFates.get(message);
+		if (!fate) return;
+		this.#keptFates.delete(message);
+		try {
+			fate(read);
+		} catch (error) {
+			logger.warn("IrcBus: a kept message's sender could not be told its fate", {
+				id: message.id,
+				read,
+				error: error instanceof Error ? error.message : String(error),
 			});
 		}
 	}
@@ -1140,6 +1216,7 @@ export class IrcBus implements IrcBusApi {
 		if (index === -1) return undefined;
 		const [message] = mailbox.splice(index, 1);
 		if (mailbox.length === 0) this.#mailboxes.delete(agentId);
+		if (message) this.#settleKept(message, true);
 		return message;
 	}
 

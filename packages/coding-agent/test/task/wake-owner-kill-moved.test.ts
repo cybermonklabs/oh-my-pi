@@ -238,10 +238,18 @@ it.each(["old", "current"] as const)(
 
 /**
  * A marked report the IRC bus admits into a pending owner wait that ends before the hand-off completes is kept in
- * the owner's mailbox (`IrcDeliveryReceipt.kept`): the report keeps its claim, so the owner gets the result once,
- * from its next read, and no later `wait` hands it over again. A wait that takes the report keeps it once too.
+ * the owner's mailbox (`IrcDeliveryReceipt.kept`). That copy is the report's one route, and the claim follows it: a
+ * read that takes it settles the claim as reported, so the owner gets the result once, from its next read, and no
+ * later `wait` hands it over again. When the bus drops the copy unread (the owner parks before its next read, and the
+ * bus forgets it; or the owner's mailbox overflows), the claim goes back to the row, and the owner's next `wait`
+ * takes the result from the row, once. A wait that takes the report keeps it once too.
  */
-it.each(["waiter aborts", "waiter accepts"] as const)(
+it.each([
+	"waiter aborts",
+	"waiter accepts",
+	"waiter aborts, then the owner parks before its next read",
+	"waiter aborts, then the owner's mailbox overflows before its next read",
+] as const)(
 	"delivers one report when an IRC admission race ends and the %s",
 	async mode => {
 		const manager = new AsyncJobManager({});
@@ -287,14 +295,34 @@ it.each(["waiter aborts", "waiter accepts"] as const)(
 			);
 			await withTimeout(entered.promise, 5_000, "the real bus did not admit the report into its pending wait");
 			expect(publisher.resultClaimHolder(id)).toBe("reporting");
-			if (mode === "waiter aborts") controller.abort();
+			if (mode !== "waiter accepts") controller.abort();
 			release.resolve();
 			const directly = await withTimeout(waiting, 5_000, "the first bus wait did not settle");
-			const delivered = await withTimeout(settled.promise, 5_000, "the report did not settle its real claim");
+			const kept = IrcBus.global().unreadCount(parent);
+			if (mode === "waiter aborts, then the owner parks before its next read") {
+				// The idle TTL parks the owner: the bus forgets it and its mailbox. A later message revives it.
+				AgentRegistry.global().setStatus(parent, "parked");
+				AgentRegistry.global().setStatus(parent, "idle");
+			}
+			if (mode === "waiter aborts, then the owner's mailbox overflows before its next read") {
+				// Hand-offs to the owner's session fail, so the bus keeps each message until the mailbox is full and
+				// drops its oldest, the report.
+				const busy = vi.spyOn(main, "deliverIrcMessage").mockRejectedValue(new Error("owner session busy"));
+				for (let filler = 0; filler < 100; filler++) {
+					const receipt = await IrcBus.global().send({ from: "Filler", to: parent, body: `filler ${filler}` });
+					expect(receipt.kept).toBe(true);
+				}
+				busy.mockRestore();
+			}
+			if (mode !== "waiter aborts" && mode !== "waiter accepts") {
+				await withTimeout(settled.promise, 5_000, "the report dropped unread did not hand its claim back");
+			}
 			const tool = new WaitTool(ownerToolSession(main, publisher));
 			const first = await tool.execute("first", {});
 			const second = await tool.execute("second", {});
+			const delivered = await withTimeout(settled.promise, 5_000, "the report did not settle its real claim");
 			const saw = {
+				kept,
 				directly: directly?.body.includes(marker) ?? false,
 				first: JSON.stringify(first.content).includes(marker),
 				second: JSON.stringify(second.content).includes(marker),
@@ -302,10 +330,16 @@ it.each(["waiter aborts", "waiter accepts"] as const)(
 				holder: publisher.resultClaimHolder(id),
 			};
 			console.log(`admission race (${mode}): ${JSON.stringify(saw)}`);
+			// Once the mailbox overflowed, the first wait returns the mail that filled it, and the job's result waits
+			// for the next one.
 			expect(saw).toEqual(
-				mode === "waiter aborts"
-					? { directly: false, first: true, second: false, delivered: true, holder: "reported" }
-					: { directly: true, first: false, second: false, delivered: true, holder: "reported" },
+				mode === "waiter accepts"
+					? { kept: 0, directly: true, first: false, second: false, delivered: true, holder: "reported" }
+					: mode === "waiter aborts"
+						? { kept: 1, directly: false, first: true, second: false, delivered: true, holder: "reported" }
+						: mode === "waiter aborts, then the owner parks before its next read"
+							? { kept: 1, directly: false, first: true, second: false, delivered: false, holder: "recovered" }
+							: { kept: 1, directly: false, first: false, second: true, delivered: false, holder: "recovered" },
 			);
 		} finally {
 			controller.abort();

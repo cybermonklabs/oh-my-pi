@@ -36,6 +36,7 @@ import {
 	type AsyncJobProcess,
 	type AsyncJobRegisterOptions,
 	type AsyncJobRunContext,
+	ReportCustody,
 } from "../../async/job-manager";
 import { TextTap } from "../../job-widgets/text-tap";
 import type { JobTextSource, JobWidgetBrief, JobWidgetInputs } from "../../job-widgets/types";
@@ -309,7 +310,16 @@ function serveManager(threadId: ThreadId): RpcServe<AsyncJobManager, AsyncJobMan
 		claimResult: (manager, ref, claimant): ResultClaimWire => {
 			const claim = manager.claimResult(ref, { ...claimant, holdsEntry: undefined });
 			if (!claim.won) return claim;
-			return { won: true, payload: claim.payload, registration: manager.getJob(ref.id)?.registration };
+			// A report this worker sends: main holds its custody, and the worker's end, while no copy of the report is
+			// in main's bus, loses the report. A custody that ended first ignores the exit.
+			const custody = ReportCustody.of(claim.rowThreadFate);
+			if (custody && !custody.ended) cleanups.track(threadId, () => custody.senderGone());
+			return {
+				won: true,
+				payload: claim.payload,
+				registration: manager.getJob(ref.id)?.registration,
+				...(claim.rowThreadFate ? { fate: claim.rowThreadFate } : {}),
+			};
 		},
 		settleResultClaim: (manager, ref, delivered) => manager.settleResultClaim(ref, delivered),
 		inspectResult: (manager, ref, viewer) => manager.inspectResult(ref, { ...viewer, holdsEntry: undefined }),

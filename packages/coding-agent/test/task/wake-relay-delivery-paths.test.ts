@@ -183,8 +183,8 @@ describe("a relay the waker refused while it was changing conversation", () => {
 		const relays: Promise<IrcDeliveryReceipt>[] = [];
 		const firstRelay = Promise.withResolvers<IrcDeliveryReceipt>();
 		const send = bus.send.bind(bus);
-		vi.spyOn(bus, "send").mockImplementation((message, signal) => {
-			const receipt = send(message, signal);
+		vi.spyOn(bus, "send").mockImplementation((message, signal, onKept) => {
+			const receipt = send(message, signal, onKept);
 			if (message.from === CHILD && message.to === PEER) {
 				relays.push(receipt);
 				if (relays.length === 1) void receipt.then(firstRelay.resolve, firstRelay.reject);

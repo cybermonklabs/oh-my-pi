@@ -183,6 +183,57 @@ export function unconfirmedOwnerReportBody(
 	return `${mark} It is not a task result of this conversation.\n\n${report}`;
 }
 
+/**
+ * The body of the message that tells an owner a report was lost ({@link sendLostOwnerReportNotice}). It names the
+ * job that keeps the result and how to take it, and carries no result itself.
+ */
+export function lostOwnerReportBody(agentId: string, jobId: string, conversation?: OwnerConversation): string {
+	const of = conversation
+		? `for your conversation ${describeConversation(conversation)}`
+		: "for a conversation of yours";
+	return (
+		`A report from ${agentId} ${of} was lost before it was read. Job ${jobId} keeps its result: \`wait\` for job ` +
+		`${jobId} takes it here, once.`
+	);
+}
+
+/**
+ * Tell `ownerId` by IRC that `agentId`'s report of job `jobId` was lost (`ReportCustody`): the job row keeps the
+ * result, open to any conversation of the owner's name. The message asks nothing (`wakeRelay`) and holds no claim.
+ * It is sent once the current call returns, since a report is lost inside the bus's own bookkeeping (a forget, a full
+ * mailbox) or a thread's exit, and nothing sends to the bus from inside its own bookkeeping. A message that reaches no
+ * one is logged.
+ */
+export function sendLostOwnerReportNotice(
+	agentId: string,
+	ownerId: string,
+	jobId: string,
+	conversation?: OwnerConversation,
+): void {
+	queueMicrotask(() => {
+		IrcBus.global()
+			.send({ from: agentId, to: ownerId, body: lostOwnerReportBody(agentId, jobId, conversation), wakeRelay: true })
+			.then(receipt => {
+				if (receipt.outcome === "failed" && !receipt.kept) {
+					logger.warn("Lost owner report notice not delivered", {
+						from: agentId,
+						to: ownerId,
+						jobId,
+						error: receipt.error,
+					});
+				}
+			})
+			.catch(error => {
+				logger.warn("Lost owner report notice send threw", {
+					from: agentId,
+					to: ownerId,
+					jobId,
+					error: error instanceof Error ? error.message : String(error),
+				});
+			});
+	});
+}
+
 /** What an unconfirmed owner report carries besides its report. */
 export interface UnconfirmedOwnerReportOptions {
 	conversation?: OwnerConversation;
@@ -246,9 +297,15 @@ export const REFUSED_REPORT_RESENDS = 8;
  * route claimed first (a `wait`, a kill, a delivery) is not sent, and while the report holds the claim no other route
  * hands the result over. A refusal by the session that holds the name delivered and kept nothing (it was changing
  * conversation): the report is sent again once that change ends, to the conversation that holds the name then,
- * still under the claim. A delivered report, and one the bus kept in the owner's mailbox for its next read
- * (`IrcDeliveryReceipt.kept`), keeps the claim for good; one that fails for good hands it back, and is logged: the
- * report has no other route.
+ * still under the claim. A delivered report keeps the claim for good. One the bus kept in the owner's mailbox for its
+ * next read (`IrcDeliveryReceipt.kept`) holds it until that copy's fate is known: a read that takes it keeps the
+ * claim for good; the bus dropping it unread (it forgot the owner, or the mailbox was full) loses the report: the
+ * claim goes back to the row, any conversation of the owner's name may take the result, and the owner is told
+ * (`ReportCustody`, {@link sendLostOwnerReportNotice}). One that fails for good hands it back, and is logged: the
+ * report has no other route. The thread that holds the job's row settles a claim this thread took there (a subagent
+ * worker's report) from each copy's end, also after this thread is gone. The send returns once the bus delivered,
+ * kept or refused the copy for good: it never waits for a kept copy's fate, which settles the claim (when the report
+ * holds one) on its own, so the owner's mailbox never holds back the sender's relay to anyone else.
  */
 export async function sendUnconfirmedOwnerReport(
 	agentId: string,
@@ -282,13 +339,24 @@ export async function sendUnconfirmedOwnerReport(
 					if (holdsAsk !== false) break;
 				}
 			}
+			// A report that holds a claim gives the bus, as the fate of a copy it keeps, the claim's custody on the thread
+			// that holds the job's row (`rowThreadFate`): the bus settles the claim from that fate where the copy is, also
+			// when this thread is gone by then.
 			const receipt = await IrcBus.global().send(
 				unconfirmedOwnerReport(agentId, ownerId, text, options, holder, holdsAsk),
+				undefined,
+				claim ? (claim.rowThreadFate ?? claim.settle) : undefined,
 			);
-			// A message the bus kept in the owner's mailbox reaches the owner's next read: the report holds the claim, so
-			// no `wait` or kill hands the same result over again beside it.
-			if (receipt.outcome !== "failed" || receipt.kept) {
+			if (receipt.outcome !== "failed") {
 				delivered = true;
+				return;
+			}
+			// A message the bus kept in the owner's mailbox is the report's one copy: the claim stays the report's, so no
+			// `wait` or kill hands the same result over beside it, until a read takes that copy (delivered) or the bus
+			// drops it unread (the report is lost). The bus settles the claim from that fate; a report with no claim has
+			// nothing to settle. Either way the send is done here.
+			if (receipt.kept) {
+				claim = undefined;
 				return;
 			}
 			if (resends >= REFUSED_REPORT_RESENDS || !isInstanceChangedRefusal(receipt)) {
@@ -309,15 +377,25 @@ export async function sendUnconfirmedOwnerReport(
 			error: error instanceof Error ? error.message : String(error),
 		});
 	} finally {
-		try {
-			claim?.settle(delivered);
-		} catch (error) {
-			logger.warn("Owner report could not settle its claim on the job's result", {
-				from: agentId,
-				to: ownerId,
-				error: error instanceof Error ? error.message : String(error),
-			});
-		}
+		if (claim) settleReportClaim(claim, delivered, agentId, ownerId);
+	}
+}
+
+/** Settle an owner report's `claim` on its job's result (kept for good when `delivered`, else handed back), logged. */
+function settleReportClaim(
+	claim: Extract<ResultClaim, { won: true }>,
+	delivered: boolean,
+	agentId: string,
+	ownerId: string,
+): void {
+	try {
+		claim.settle(delivered);
+	} catch (error) {
+		logger.warn("Owner report could not settle its claim on the job's result", {
+			from: agentId,
+			to: ownerId,
+			error: error instanceof Error ? error.message : String(error),
+		});
 	}
 }
 
