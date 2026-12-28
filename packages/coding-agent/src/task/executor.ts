@@ -2579,7 +2579,15 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			progress.contextWindow = contextWindow;
 			scheduleProgress(true);
 		};
-		return session.subscribe(event => {
+		// Every reply the agent ends, of a run this monitor does not serve, is refused as it ends, read from the agent
+		// itself: the session holds a reply's `message_end` back from its subscribers while a manual compaction or a
+		// transition holds its events, and its restore puts the reply back into the transcript the salvage reads.
+		const unsubscribeAgent = session.agent?.subscribe?.(event => {
+			if (event.type === "message_end" && event.message.role === "assistant" && !isOwnReplyEvent(event)) {
+				refuseReply(event.message);
+			}
+		});
+		const unsubscribeSession = session.subscribe(event => {
 			emitSubagentEvent(event);
 			publishAdvisorState(session);
 			publishServingModel();
@@ -2625,6 +2633,10 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 				}
 			}
 		});
+		return () => {
+			unsubscribeAgent?.();
+			unsubscribeSession();
+		};
 	};
 
 	const captureSalvage = (session: AgentSession): void => {

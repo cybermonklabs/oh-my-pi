@@ -11,6 +11,7 @@ import * as path from "node:path";
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import type { Context } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockResponse, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -21,7 +22,7 @@ import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { runSubagentFollowUpTurn, runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
-import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { createAssistantMessage, createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { localSession } from "../helpers/local-session";
 
 const AGENT_ID = "Reporter";
@@ -693,3 +694,112 @@ it("relays no reply of a drive that takes the session during the settle when the
 		child.close();
 	}
 }, 30_000);
+
+it.each(["ends normally", "is aborted by a manual compaction"] as const)(
+	"relays no reply of a drive that takes the session during the settle and %s, when the wake turn's own run sends no request",
+	async ending => {
+		const child = await startRun({});
+		const job = Promise.withResolvers<void>();
+		const settling = Promise.withResolvers<void>();
+		const foreignStarted = Promise.withResolvers<void>();
+		const compactCancel = new AbortController();
+		let unsubscribe = () => {};
+		try {
+			expect((await child.run).output).toBe(REPORT);
+			const session = localSession(AgentRegistry.global().get(AGENT_ID)?.session);
+			const marker = "FOREIGN_PARENT_TEXT_MUST_STAY_PRIVATE";
+			manager.register(
+				"bash",
+				"hold wake settle",
+				// A silent result: the job's end starts no turn of its own on the session.
+				async () => {
+					await job.promise;
+					return { text: "done", silent: true };
+				},
+				{ ownerId: AGENT_ID, agentId: AGENT_ID },
+			);
+			const waitForOwnerJobs = manager.waitForOwnerJobs.bind(manager);
+			vi.spyOn(manager, "waitForOwnerJobs").mockImplementation((owner, options) => {
+				if (owner === AGENT_ID) settling.resolve();
+				return waitForOwnerJobs(owner, options);
+			});
+			// The only route cools past the wait bound, so the wake turn's run ends before its first request.
+			child.modelRegistry.suppressSelector("mock/mock-model", Date.now() + 60 * 60_000, "usage: the test's hour");
+			const requests = child.requests();
+			expect((await IrcBus.global().send({ from: PEER_ID, to: AGENT_ID, body: PEER_BODY })).outcome).toBe("woken");
+			await settling.promise;
+			expect(child.requests()).toBe(requests);
+			child.modelRegistry.clearSuppressedSelectors();
+			unsubscribe = session.agent.subscribe(event => {
+				if (event.type === "message_start" && event.message.role === "assistant") foreignStarted.resolve();
+			});
+			const seenAtSession: string[] = [];
+			session.subscribe(event => {
+				if (event.type === "message_end" && event.message.role === "assistant") {
+					seenAtSession.push(event.message.stopReason);
+				}
+			});
+			// The parent's follow-up drive takes the session while the wake turn settles. Its reply streams private text;
+			// a manual compaction aborts it, and the compaction's own cancel follows, so the reply ends while the
+			// compaction holds the session's events.
+			session.agent.streamFn = (model, _context, options) => {
+				const stream = new AssistantMessageEventStream();
+				const partial = {
+					...createAssistantMessage(marker),
+					api: model.api,
+					provider: model.provider,
+					model: model.id,
+					timestamp: Date.now(),
+				};
+				if (ending === "is aborted by a manual compaction") {
+					options?.signal?.addEventListener(
+						"abort",
+						() => {
+							stream.push({ type: "error", reason: "aborted", error: { ...partial, stopReason: "aborted" } });
+							compactCancel.abort("cancel after interrupting the drive's run");
+						},
+						{ once: true },
+					);
+				}
+				queueMicrotask(() => {
+					stream.push({ type: "start", partial });
+					if (ending === "ends normally") stream.push({ type: "done", reason: "stop", message: partial });
+				});
+				return stream;
+			};
+			const followUp = runSubagentFollowUpTurn({
+				id: AGENT_ID,
+				agent: { ...AGENT, tools: [...AGENT.tools] },
+				message: PARENT_BODY,
+				structured: false,
+				artifactsDir: child.artifactsDir,
+				storeMaskCwd: child.cwd,
+			}).catch(() => undefined);
+			await foreignStarted.promise;
+			if (ending === "is aborted by a manual compaction") {
+				await expect(
+					session.compact(undefined, { signal: compactCancel.signal, suppressContinuation: true }),
+				).rejects.toThrow(/cancel/i);
+			}
+			await session.waitForIdle();
+			// The drive's reply is the session's newest run reply when the wake turn ends. With the compaction, the
+			// session's subscribers never saw it end.
+			expect(session.getLastAssistantMessage({ runsOnly: true })?.content).toContainEqual({
+				type: "text",
+				text: marker,
+			});
+			expect(seenAtSession).toEqual(ending === "ends normally" ? ["stop"] : []);
+			job.resolve();
+			const relayed = (await child.peerInbox)?.body ?? "";
+			// The relay is the wake turn's own outcome: its run produced no reply.
+			expect(relayed).toStartWith("Wake turn ");
+			expect(relayed).not.toContain(marker);
+			await followUp;
+		} finally {
+			unsubscribe();
+			job.resolve();
+			child.close();
+		}
+	},
+	30_000,
+);
