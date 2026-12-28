@@ -1,5 +1,6 @@
 // Every `SqlSessionStorage:` message is authored by StoreError or a class of this file that extends it.
 declare const logger: { warn(message: string): void };
+declare function warn(message: string): void;
 declare const detail: string;
 declare const PREFIX: string;
 
@@ -25,8 +26,10 @@ class BlobsGoneError extends LateFenceLockRefused {
 }
 
 export function author(count: number): Error[] {
-	// A warning is no error, and a message that names the store elsewhere is not the store's own.
+	// A warning is no error, whether a method or a plain function writes it, and a message that names the store
+	// elsewhere is not the store's own.
 	logger.warn("SqlSessionStorage: the session table has no index on path");
+	warn("SqlSessionStorage: a warning, not an error");
 	return [
 		new StoreError("SqlSessionStorage: a write was refused"),
 		new StoreError('SqlSessionStorage: a "single-quoted" message'),

@@ -17,6 +17,9 @@ class Leaf extends Middle {
 	}
 }
 
+// An alias of Error: the declaration is no finding, each error it authors is.
+const E = Error;
+
 export function author(): Error[] {
 	return [
 		new StoreError("SqlSessionStorage: the one site here that is right"),
@@ -27,5 +30,10 @@ export function author(): Error[] {
 		new AggregateError([new Error("x")], "SqlSessionStorage: an AggregateError's message"),
 		new Refused(),
 		new Leaf(),
+		new globalThis.Error("SqlSessionStorage: an Error read off globalThis"),
+		Error("SqlSessionStorage: an Error called without new"),
+		globalThis.Error("SqlSessionStorage: an Error read off globalThis, called without new"),
+		new E("SqlSessionStorage: an alias of Error"),
+		E("SqlSessionStorage: an alias of Error, called without new"),
 	];
 }
