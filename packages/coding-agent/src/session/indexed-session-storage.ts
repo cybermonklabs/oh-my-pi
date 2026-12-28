@@ -9,6 +9,8 @@ import {
 	byteOffset,
 	byteWindow,
 	SessionLeaseLostError,
+	sessionLeaseId,
+	sessionLeaseRoot,
 	SessionWriteConflictError,
 	type SessionStorage,
 	type SessionStorageScope,
@@ -855,6 +857,30 @@ function refreshingChunkReads(
 	return reads;
 }
 
+/**
+ * Whether a key belongs to one of the sessions `files`: the session's file itself, a key under its artifacts directory
+ * as its key spells it ({@link artifactsKeyPrefix}), or any key of its lease ({@link sessionLeaseRoot}), which stays
+ * the same when the session's file moves. A subagent's file in `files` brings in itself and its own subagents, not
+ * the session it runs for nor that session's other subagents: they go on writing after it closed.
+ */
+function keysOfSessions(files: readonly string[]): (key: string) => boolean {
+	const own = new Set(files);
+	const leases = new Set<string>();
+	const prefixes: string[] = [];
+	for (const file of own) {
+		if (!file.endsWith(".jsonl")) continue;
+		const stem = file.slice(0, -".jsonl".length);
+		prefixes.push(artifactsKeyPrefix(stem));
+		const root = sessionLeaseRoot(file);
+		if (root?.stem === path.resolve(stem)) leases.add(root.id);
+	}
+	return key => {
+		if (own.has(key) || prefixes.some(prefix => key.startsWith(prefix))) return true;
+		const lease = sessionLeaseId(key);
+		return lease !== undefined && leases.has(lease);
+	};
+}
+
 export class IndexedSessionStorage implements SessionStorage {
 	/**
 	 * Sync writes only update {@link #index} and queue the remote publish, so a
@@ -1413,6 +1439,22 @@ export class IndexedSessionStorage implements SessionStorage {
 			unconfirmed.reportedTo.add(path);
 			throw unconfirmed.error;
 		}
+	}
+
+	/** {@link SessionStorage.drainSessions}. */
+	async drainSessions(files: () => readonly string[]): Promise<void> {
+		for (;;) {
+			const open = this._openWork(files());
+			if (open.length === 0) return;
+			await Promise.allSettled(open);
+		}
+	}
+
+	/** What is open now on the session files `files` and their subagents' transcripts ({@link keysOfSessions}). */
+	protected _openWork(files: readonly string[]): Promise<void>[] {
+		return this._pathsWithQueuedWrites()
+			.filter(keysOfSessions(files))
+			.map(file => this._settleQueuedNow(file));
 	}
 
 	ensureDirSync(_dir: string): void {
