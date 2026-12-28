@@ -34,6 +34,7 @@ import { assertBunCanImport } from "../module-path";
 import {
 	bunLoader,
 	type Contents,
+	hasModuleRequire,
 	type ImportSite,
 	type LoadTable,
 	nativeOnlyResolveHook,
@@ -44,6 +45,7 @@ import {
 	type ResolveMode,
 	type TableAnswer,
 } from "./bun-loader";
+import { importerPathOf } from "./importer-path";
 import { compileCommonJsBody } from "./native-compile";
 import { parseFirstWinsJsonc, STARTUP_COMPILER_OPTIONS, type StartupCompilerOptions } from "./startup-tsconfig";
 
@@ -5355,15 +5357,22 @@ function evaluateGraphCommonJs(
 		if (context.rejected.has(modulePath)) throw context.rejected.get(modulePath);
 	}
 	const loader = bunLoader();
-	const compileBody = (bodyReach: "require" | "import", compilingLoader: JavaScriptLoader | null) => {
+	const compileBody = (
+		bodyReach: "require" | "import",
+		compilingLoader: JavaScriptLoader | null,
+		module: NodeJS.Module,
+	) => {
 		const filename = metadata.targetPath;
 		const source = readSourceSync(filename);
 		metadata.nativeEmpty = isNativeEmptySource(source);
-		const nativeRequire = createRequire(filename);
 		// Bun names the base of an owned require in a missing module's require
 		// stack, so the base is the record's key; its user hooks get the key's
-		// plain path, since Bun cuts an importer's query before they run.
-		const ownedRequire = graphRequireCall(createRequire(metadata.key), owner);
+		// plain path, since Bun cuts an importer's query before they run. With
+		// `nativeRequireOf`, the module's own `require` resolves from
+		// `module.filename` at each call, as Bun's does, and from the key until
+		// user code assigns it: Bun maps the path the module shows back to the key.
+		const nativeRequire = hasModuleRequire ? loader.nativeRequireOf(module) : createRequire(filename);
+		const ownedRequire = graphRequireCall(hasModuleRequire ? nativeRequire : createRequire(metadata.key), owner);
 		const graphRequire = requireOfNativeLayout(
 			nativeRequire,
 			ownedRequire,
@@ -5391,14 +5400,29 @@ function evaluateGraphCommonJs(
 		recordLoadText(owner, metadata.key, compiled.text, source, compilingLoader ?? getLoader(filename));
 		return { compiled, filename, dirname: path.dirname(filename), nativeRequire, ownedRequire, graphRequire };
 	};
+	// Bun binds a six-argument body's `import.meta.require` to a module of its own, made from the filename at the body's
+	// start with the graph of the body's module (JSCommonJSModule.cpp:304, :335-337), so an assignment to
+	// `module.filename` does not move its base.
+	const importMetaRequireOf = (
+		module: NodeJS.Module,
+		nativeRequire: NodeJS.Require,
+		ownedRequire: (specifier: string, ...rest: unknown[]) => unknown,
+	): NodeJS.Require => {
+		if (!hasModuleRequire) return requireOfNativeLayout(nativeRequire, ownedRequire);
+		const metaRequire = loader.nativeRequireOf(loader.makeModuleOfKey(metadata.key, module));
+		return requireOfNativeLayout(metaRequire, graphRequireCall(metaRequire, owner));
+	};
 	if (attribution) {
 		let entered: NodeJS.Module | undefined;
 		const compileGraph = (module: NodeJS.Module, compilingLoader: JavaScriptLoader): (() => void) => {
 			const { compiled, filename, dirname, nativeRequire, ownedRequire, graphRequire } = compileBody(
 				"require",
 				compilingLoader,
+				module,
 			);
-			module.filename = filename;
+			// A module that Bun made under the key already shows the key's path, and Bun's setter would overwrite the
+			// slot that holds the key, from which the module's own `require` resolves, with the plain path.
+			if (!hasModuleRequire) module.filename = filename;
 			module.id = filename;
 			module.path = dirname;
 			module.require = graphRequire;
@@ -5409,7 +5433,7 @@ function evaluateGraphCommonJs(
 			// A bound function adds no frame to a stack trace, where a wrapper that
 			// calls the body would add one to every require.
 			if (compiled.argumentCount === 6) {
-				const meta = mintNativeImportMeta(metadata.key, requireOfNativeLayout(nativeRequire, ownedRequire));
+				const meta = mintNativeImportMeta(metadata.key, importMetaRequireOf(module, nativeRequire, ownedRequire));
 				return Reflect.apply(functionBind, compiled.fn, [
 					exports,
 					exports,
@@ -5435,7 +5459,6 @@ function evaluateGraphCommonJs(
 			throw error;
 		}
 	}
-	const { compiled, filename, dirname, nativeRequire, ownedRequire, graphRequire } = compileBody(reach, null);
 	// A require of the key in progress holds its unloaded module there: the body
 	// runs with that module, so a cycle's require of the key, which Bun serves
 	// from that module, sees what the body has filled so far, as natively.
@@ -5444,11 +5467,20 @@ function evaluateGraphCommonJs(
 	// (JSCommonJSModule.cpp:1738), so that a cycle's owned require is served from
 	// it rather than making another (bun:loader's `requireWithOwner` keeps a
 	// module that `loadKey`'s own load put there when its evaluation started).
+	// `makeModuleOfKey` gets no parent: a module made with none has no module
+	// graph, also inside `graph.run()`, so each file that the body requires stays
+	// the load's one module there rather than a second copy in the graph's cache.
 	const cache = bunRequireCacheOf();
-	const module: NodeJS.Module = held === "fill" ? listed! : new NativeNodeModule(metadata.key);
+	const module: NodeJS.Module =
+		held === "fill"
+			? listed!
+			: hasModuleRequire
+				? loader.makeModuleOfKey(metadata.key)
+				: new NativeNodeModule(metadata.key);
+	const { compiled, filename, dirname, nativeRequire, ownedRequire, graphRequire } = compileBody(reach, null, module);
 	const placed = module !== listed;
 	if (placed) cache[metadata.key] = module;
-	module.filename = filename;
+	if (!hasModuleRequire) module.filename = filename;
 	module.id = filename;
 	module.path = dirname;
 	module.require = graphRequire;
@@ -5459,7 +5491,7 @@ function evaluateGraphCommonJs(
 		if (compiled) {
 			const exports = module.exports;
 			if (compiled.argumentCount === 6) {
-				const meta = mintNativeImportMeta(metadata.key, requireOfNativeLayout(nativeRequire, ownedRequire));
+				const meta = mintNativeImportMeta(metadata.key, importMetaRequireOf(module, nativeRequire, ownedRequire));
 				bodyRuns = true;
 				compiled.fn.call(exports, exports, graphRequire, module, filename, dirname, meta);
 			} else {
@@ -5671,10 +5703,13 @@ function bindGraphCreateRequire(nativeCreateRequire: typeof createRequire, tag: 
  * and the `require` of a graph CommonJS file whose body Bun's own read of the
  * file runs, which has the load's prototype ({@link getCommonJsRequirePrototype}),
  * as the loader's own evaluation gives it. No owner lookup depends on a later
- * walk or an unowned selector.
+ * walk or an unowned selector. For a keyed CommonJS body Bun passes the body's
+ * module, and the `require` is built on Bun's own `require` of that module
+ * ({@link hasModuleRequire}), so it resolves from `module.filename` at each
+ * call, whatever value user code assigns.
  */
-function loadBoundRequire(modulePath: string, load: LegacyPiLoad): NodeJS.Require {
-	const nativeRequire = createRequire(modulePath);
+function loadBoundRequire(modulePath: string, load: LegacyPiLoad, module?: NodeJS.Module): NodeJS.Require {
+	const nativeRequire = module && hasModuleRequire ? bunLoader().nativeRequireOf(module) : createRequire(modulePath);
 	const prototype: object = load.graph.commonJs.has(modulePath)
 		? getCommonJsRequirePrototype(nativeRequire, load)
 		: Object.getPrototypeOf(nativeRequire);
@@ -6070,7 +6105,10 @@ function isKeyOfLoad(load: LegacyPiLoad, specifier: string): boolean {
  * load's key for it ({@link typedImportKey}), `node:module` the load's own and
  * an owned `require` of a file outside the graph the record that a `require`
  * of its plain path from code that no load owns binds
- * ({@link unownedRequireAnswer}); null is Bun's own resolution.
+ * ({@link unownedRequireAnswer}); null is Bun's own resolution. An owned
+ * `require` resolves from its base as Bun's own resolution reads it
+ * ({@link importerPathOf}), an import from the importing module's real
+ * path ({@link realpathOrSelf}).
  */
 function resolveForLoad(
 	load: LegacyPiLoad,
@@ -6081,7 +6119,6 @@ function resolveForLoad(
 	mode: ResolveMode,
 	site: ImportSite | null,
 ): Resolved | null {
-	const importerPath = realpathOrSelf(splitLoadKey(referrer).sourcePath);
 	if (user !== null) {
 		const target = realpathOrSelf(user);
 		if (load.graph.modules.has(target)) return { key: loadRecordKey(load, target) };
@@ -6092,9 +6129,11 @@ function resolveForLoad(
 	if (isBuiltinSpecifier(specifier)) return null;
 	const hostCopy = hostCopyKey(specifier);
 	if (hostCopy !== null) return hostCopyAnswer(hostCopy, load);
-	return mode === "require"
-		? resolveRequireInLoad(load, specifier, importerPath)
-		: resolveImportInLoad(load, specifier, importerPath, type, site);
+	if (mode === "import") {
+		return resolveImportInLoad(load, specifier, realpathOrSelf(splitLoadKey(referrer).sourcePath), type, site);
+	}
+	const importerPath = importerPathOf(referrer, specifier);
+	return importerPath === null ? null : resolveRequireInLoad(load, specifier, importerPath);
 }
 
 /**
@@ -6542,7 +6581,7 @@ function registerLoadTable(load: LegacyPiLoad): void {
 		resolve: (specifier, referrer, type, user, mode, site) =>
 			resolveForLoad(load, specifier, referrer, type, user, mode, site),
 		load: (key, user, text) => loadForLoad(load, key, user, text),
-		require: key => loadBoundRequire(splitLoadKey(key).sourcePath, load),
+		require: (key, module) => loadBoundRequire(splitLoadKey(key).sourcePath, load, module),
 		compiled: (key, text, source, ...reach) =>
 			recordLoadText(load, key, text, source, reach[0] === "compile" ? undefined : reach[1]),
 		keyOf: filePath => {

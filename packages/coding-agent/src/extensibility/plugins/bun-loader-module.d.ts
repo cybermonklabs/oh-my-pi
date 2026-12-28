@@ -161,8 +161,12 @@ declare module "bun:loader" {
 		 * text this call settles, counted from 1 per key.
 		 */
 		load(key: string, user: Contents | null, text: number): TableAnswer | null;
-		/** The `require` of the module that runs under `key`. */
-		require(key: string): NodeJS.Require;
+		/**
+		 * The `require` of the module that runs under `key`. For a keyed CommonJS body Bun passes the body's module as
+		 * `module`; an answer built on {@link nativeRequireOf}`(module)` resolves from the module's `filename` at each
+		 * call, whatever value user code assigns.
+		 */
+		require(key: string, module?: NodeJS.Module): NodeJS.Require;
 		/** Bun is about to compile `source` under `key`, numbered `text` as `load` numbers texts. */
 		compiled(
 			key: string,
@@ -284,6 +288,23 @@ declare module "bun:loader" {
 
 	/** Bun's own module record for the key's plain path, bound to the live load that holds the key's query. */
 	export function makeModuleRecord(key: string, parent: NodeJS.Module | null): NodeJS.Module;
+
+	/**
+	 * Bun's own `require` of a CommonJS module object, as Bun gives it to a body that no table serves: it resolves from
+	 * the module's `filename` at each call, whatever value user code assigns, and so do its `resolve` and
+	 * `resolve.paths`. It is not put on the module. {@link requireWithOwner} takes it as the module's own `require`, with
+	 * the module as the parent. Throws a TypeError for a value that is not a CommonJS module object.
+	 */
+	export function nativeRequireOf(module: NodeJS.Module): NodeJS.Require;
+
+	/**
+	 * A CommonJS module object as Bun makes one for a key of a live load: `module.id` is the key, and `module.filename`
+	 * shows the key's path, without its query, until user code assigns it. It is not loaded, not in `require.cache` and
+	 * bound to no load. `module.parent` is `parent`, or undefined when it is omitted. A `parent` that is a CommonJS
+	 * module gives it that module's `Bun.ModuleGraph`; with no such `parent` it has none, also when it is made inside
+	 * `graph.run()`. Throws a TypeError for a key that no live load holds.
+	 */
+	export function makeModuleOfKey(key: string, parent?: NodeJS.Module): NodeJS.Module;
 
 	/** The strings user code assigned to `Module.wrapper`, or null while no assignment has overridden Bun's pair. */
 	export function moduleWrapper(): readonly [start: string, end: string] | null;

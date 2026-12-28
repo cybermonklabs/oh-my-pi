@@ -11,8 +11,11 @@
  * environment allowlist, run the same operations on the subject's actual wrapper `require` and
  * print exactly one receipt. One comparator decides every row: only
  * `Object.getPrototypeOf(require)` and the `cache` getter that it holds may differ from native,
- * and that getter's view lists the CommonJS keys of Bun's cache without its ES-module keys. The
- * loader's `require` is the loader's own function, not Bun's, and no row treats it as Bun's.
+ * and that getter's view lists the CommonJS keys of Bun's cache without its ES-module keys. On a
+ * Bun whose `bun:loader` gives the body's `require` the module that Bun made under the subject's
+ * record key, a failed `require.resolve` names that key in its `Require stack` line, as a failed
+ * `require` does. The loader's `require` is the loader's own function, not Bun's, and no row
+ * treats it as Bun's.
  * When `OMP_TEST_REQUIRE_SHAPE_EVIDENCE_OUT` names a directory, every receipt, every compared
  * value, passing or not, and every negative control is appended there as JSON lines.
  */
@@ -21,6 +24,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as url from "node:url";
+import { hasModuleRequire } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/bun-loader";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 import {
 	acquisitionApi,
@@ -58,7 +62,10 @@ const CONTROL_RANK = "1700000000000";
 /** Text added to a planted observable; no Bun output contains it. */
 const PLANT_TEXT = "\u0000planted";
 const ACTUAL = "the actual loader child";
-/** The loader's record keys and the hidden ES-module keys applied to a native receipt, nothing else changed. */
+/**
+ * The loader's record keys and the hidden ES-module keys applied to a native receipt, and the key in a failed
+ * `require.resolve` where {@link keyedStack} names it; nothing else changed.
+ */
 const TWIN = "a conforming loader twin of a real native receipt";
 const HIDDEN: Json = { listed: false, has: false, read: { type: "undefined" } };
 
@@ -79,12 +86,12 @@ const PLANT_NAMED: Readonly<Record<Exclude<Plant, "none">, readonly string[]>> =
 
 type RowName = "shape" | "calls" | "cache" | "override";
 /**
- * How a loader observation must relate to native. `equal`: the same value. `owned`: one record
- * key of the known graph target, of the subject's load. `listed`: exactly the loader host's
- * fixture keys without its ES-module keys, in the host's order. `hidden`: the host ES module's
- * key neither listed, present nor readable through the view.
+ * How a loader observation must relate to native. `equal`: the same value. `keyed-stack`: the
+ * value of {@link keyedStack}. `owned`: one record key of the known graph target, of the subject's
+ * load. `listed`: exactly the loader host's fixture keys without its ES-module keys, in the host's
+ * order. `hidden`: the host ES module's key neither listed, present nor readable through the view.
  */
-type Rule = "equal" | "owned" | "listed" | "hidden";
+type Rule = "equal" | "keyed-stack" | "owned" | "listed" | "hidden";
 type ItemSpec = { item: string; rule: Rule };
 const ROWS: Readonly<Record<RowName, readonly ItemSpec[]>> = {
 	shape: [
@@ -111,7 +118,7 @@ const ROWS: Readonly<Record<RowName, readonly ItemSpec[]>> = {
 		{ item: ITEM.resolveFunction, rule: "equal" },
 		{ item: ITEM.resolveKnown, rule: "equal" },
 		{ item: ITEM.resolveOutside, rule: "equal" },
-		{ item: ITEM.resolveMissing, rule: "equal" },
+		{ item: ITEM.resolveMissing, rule: "keyed-stack" },
 		{ item: ITEM.resolvePaths, rule: "equal" },
 	],
 	cache: [
@@ -529,15 +536,51 @@ function loadRank(record: JsonObject): string | null {
 	return null;
 }
 
+/** The query name of a load's record keys: `mtime` in a default load, `omp-context` in a `reload: false` load. */
+function keyFamily(mode: LoadMode): string {
+	return mode === "default" ? "mtime" : "omp-context";
+}
+
+/** The subject's record key of `family` in a loader receipt, or null. */
+function subjectKey(record: JsonObject, family: string): string | null {
+	const prefix = `${FILES.subject}?${family}=`;
+	const keys = strings(at(record, "keys", "subject")) ?? [];
+	return keys.find(key => key.startsWith(prefix) && keyRank(key, FILES.subject) !== null) ?? null;
+}
+
+const STACK_LINE = "\nRequire stack:\n- ";
+
+/**
+ * `native`, a failed `require.resolve` from the subject, as the loader must give it. Where the
+ * loader builds the body's `require` on the module that Bun made under the subject's record key
+ * ({@link hasModuleRequire}), Bun's own resolve names that key, of the family of the cell's load
+ * mode, in the message's one `Require stack` line, as a failed `require` names it; the rest of the
+ * value stays native. Elsewhere it is `native`.
+ */
+function keyedStack(native: Json, loaderRecord: JsonObject, mode: LoadMode): Json {
+	const message = at(native, "error", "message");
+	const key = subjectKey(loaderRecord, keyFamily(mode));
+	if (!hasModuleRequire || !isJsonObject(native) || typeof message !== "string" || key === null) return native;
+	const start = message.lastIndexOf(STACK_LINE);
+	const stack = start < 0 ? "" : message.slice(start + STACK_LINE.length);
+	if (stack.includes("\n") || path.basename(stack) !== FILES.subject) return native;
+	return withValue(native, ["error", "message"], `${message}${key.slice(FILES.subject.length)}`);
+}
+
 function judge(
 	spec: ItemSpec,
 	native: Json,
 	loader: Json,
 	loaderRecord: JsonObject,
+	mode: LoadMode,
 ): { expected: Json; pass: boolean } {
 	switch (spec.rule) {
 		case "equal":
 			return { expected: native, pass: same(native, loader) };
+		case "keyed-stack": {
+			const expected = keyedStack(native, loaderRecord, mode);
+			return { expected, pass: same(loader, expected) };
+		}
 		case "owned": {
 			const rank = loadRank(loaderRecord);
 			const wellFormed = isJsonObject(loader) && same(Object.keys(loader), ["ok", "value"]) && loader.ok === true;
@@ -674,7 +717,7 @@ function compareCell(cell: CellPlan, native: ChildOutcome, loader: ChildOutcome,
 		for (const spec of ROWS[row]) {
 			const nativeValue = at(nativeRecord, "observations", spec.item) ?? null;
 			const loaderValue = at(loaderRecord, "observations", spec.item) ?? null;
-			const { expected, pass } = judge(spec, nativeValue, loaderValue, loaderRecord);
+			const { expected, pass } = judge(spec, nativeValue, loaderValue, loaderRecord, cell.mode);
 			result.items.push({
 				row,
 				item: spec.item,
@@ -760,13 +803,14 @@ async function expectRow(row: RowName): Promise<void> {
 
 /**
  * A loader receipt that the comparator accepts, built from a real native receipt: the graph
- * files take the twin's record keys, and the view lists no ES-module key. Nothing else changes.
+ * files take the twin's record keys, the view lists no ES-module key, and a failed
+ * `require.resolve` names the subject's key where {@link keyedStack} does. Nothing else changes.
  */
 function conformingTwin(cell: CellPlan, native: JsonObject): JsonObject {
 	const twin = structuredClone(native);
 	twin.side = "loader";
 	twin.acquisition = acquisitionApi("loader", cell.mode);
-	const family = cell.mode === "default" ? "mtime" : "omp-context";
+	const family = keyFamily(cell.mode);
 	const graphFiles: readonly string[] = [cell.entryFile, FILES.subject, FILES.known];
 	const keyed = (list: Json | undefined): string[] =>
 		(strings(list) ?? []).map(key => (graphFiles.includes(key) ? `${key}?${family}=${CONTROL_RANK}` : key));
@@ -783,6 +827,7 @@ function conformingTwin(cell: CellPlan, native: JsonObject): JsonObject {
 			observations[ITEM.listing] = { ok: true, value: keyed(listed) };
 		}
 		observations[ITEM.esHidden] = { ok: true, value: HIDDEN };
+		observations[ITEM.resolveMissing] = keyedStack(observations[ITEM.resolveMissing] ?? null, twin, cell.mode);
 	}
 	return twin;
 }

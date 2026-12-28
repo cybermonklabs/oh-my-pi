@@ -48,6 +48,14 @@ function bind(): { readonly api: typeof BunLoader | null; readonly missing: read
 const bound = bind();
 
 /**
+ * Whether the bound `bun:loader` passes a keyed CommonJS body's module to `table.require` and has `nativeRequireOf` and
+ * `makeModuleOfKey`. They stay out of {@link REQUIRED_CAPABILITIES}: a build without them still loads every extension,
+ * and each body's `require` keeps the base it has there.
+ */
+export const hasModuleRequire: boolean =
+	typeof bound.api?.nativeRequireOf === "function" && typeof bound.api.makeModuleOfKey === "function";
+
+/**
  * The bound `bun:loader`. On a Bun build without it, or without a capability the loader needs, it throws an error
  * that names each missing capability: every extension load starts here, so every load is refused there.
  */
