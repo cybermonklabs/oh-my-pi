@@ -1,5 +1,6 @@
-// The census's session, with no `return` inside a `finally` block of a gate's callback: its return gate returns the
-// stop in a `try` block whose `finally` block holds only a function's own `return`; its cost cap is added inside a
+// The census's session, with nothing that leaves a `finally` block of a gate's callback: its return gate returns the
+// stop in a `try` block whose `finally` block holds only a function's own `return` and jumps (`break`, `continue`,
+// a labeled `break`) whose targets lie inside the block; its cost cap is added inside a
 // `finally` block of another function, and returns in its own body; and a method that is no gate returns in a
 // `finally` block.
 interface Agent {
@@ -28,6 +29,18 @@ export class AgentSession {
 				this.#log(() => {
 					return "the gate ran";
 				});
+				// Jumps whose targets lie inside the block are cleanup.
+				for (const step of [1, 2]) {
+					if (step === 1) continue;
+					break;
+				}
+				logged: {
+					break logged;
+				}
+				switch (signal) {
+					case undefined:
+						break;
+				}
 			}
 		});
 		this.agent.setRouteHook(undefined);

@@ -19,9 +19,12 @@
 // and assigns nothing else, returned after it (each optionally through `await`). A gate that calls it and drops the
 // stop lets the run go on on the route it was asked to leave. A gate added through `.bind` is added only where the
 // bound function is called on the spot (`this.agent.addBeforeModelCall.bind(this.agent)(callback)`); a bound
-// function held or handed on (to `addDisposer`, say) is counted in the census but adds no gate. A `return` inside a
-// `finally` block of a gate's callback is reported on its own: it replaces the value the callback returned before
-// it, the stop with it.
+// function held or handed on (to `addDisposer`, say) is counted in the census but adds no gate. A statement inside a
+// `finally` block of a gate's callback that moves control out of the block is reported on its own: a `return`,
+// which replaces the value the callback returned before it, the stop with it, and a `break` or `continue` whose
+// target (the statement its label names, else the loop or `switch` it is in) lies outside the block, which cancels
+// that value. Cleanup stays allowed, jumps inside the block included. A `throw` there is no silent drop: the gate
+// fails with it instead of letting the run go on.
 //
 // What it cannot see: a method held in a variable or a destructured binding (`const { setRouteHook } = agent`), a
 // method passed as a value (`Reflect.apply(agent.setRouteHook, ...)`), and a computed key that is not a string
@@ -161,11 +164,25 @@ const span = node => node.range ?? [node.start, node.end];
 /** The functions a `return` returns from. */
 const FUNCTIONS = new Set(["ArrowFunctionExpression", "FunctionExpression", "FunctionDeclaration"]);
 
-/** Whether a statement lies in a `finally` block of the function it is in. */
-function inFinally(node) {
+/** The statements an unlabeled `break` leaves: a loop or a `switch`; an unlabeled `continue` leaves a loop. */
+const LOOPS = new Set(["ForStatement", "ForInStatement", "ForOfStatement", "WhileStatement", "DoWhileStatement"]);
+
+/** Whether `jump`'s target is `statement`: the labeled statement it names, else the loop (or `switch`) it is in. */
+function isTarget(statement, jump) {
+	if (jump.label) return statement.type === "LabeledStatement" && statement.label.name === jump.label.name;
+	return LOOPS.has(statement.type) || (jump.type === "BreakStatement" && statement.type === "SwitchStatement");
+}
+
+/**
+ * Whether a statement moves control out of a `finally` block of the function it is in: a `return` in one, or a
+ * `break` or `continue` whose target lies outside it (met only after the walk up leaves the block). A jump whose
+ * target lies inside the block is cleanup.
+ */
+function leavesFinally(node) {
 	let child = node;
 	for (let parent = node.parent; parent && !FUNCTIONS.has(parent.type); parent = parent.parent) {
 		if (parent.type === "TryStatement" && parent.finalizer === child) return true;
+		if (node.type !== "ReturnStatement" && isTarget(parent, node)) return false;
 		child = parent;
 	}
 	return false;
@@ -187,6 +204,8 @@ export default {
 				"The session's agent has no return to the requested model: none of its `this.agent.addBeforeModelCall(` gates returns the stop `this.#returnToRequestedModel(` gives it. Return that stop from the gate's callback (its expression body, a `return` of the call, or a `return` of a `const` the callback declares with it and never assigns again); a gate that only calls it lets the run go on on the route it was asked to leave.",
 			finallyReturn:
 				"A `return` inside a `finally` block of a `this.agent.addBeforeModelCall(` gate's callback: it replaces the value the callback returned before it, so the gate can drop the stop `this.#returnToRequestedModel(` gave it. Return from the callback outside `finally`.",
+			finallyJump:
+				"A `{{jump}}` inside a `finally` block of a `this.agent.addBeforeModelCall(` gate's callback whose target lies outside the block: it cancels the value the callback returned before it, so the gate can drop the stop `this.#returnToRequestedModel(` gave it. Keep `finally` to cleanup whose jumps stay inside it.",
 		},
 		schema: [],
 	},
@@ -199,8 +218,8 @@ export default {
 		const gates = new Set();
 		/** each `return` with a value, and the function it returns from */
 		const returns = [];
-		/** each `return` inside a `finally` block, and the function it returns from */
-		const finallyReturns = [];
+		/** each `return`, `break` or `continue` that leaves a `finally` block, and the function it is in */
+		const finallyExits = [];
 		/** the functions being read, innermost last */
 		const functions = [];
 		let returnGate = false;
@@ -246,11 +265,22 @@ export default {
 			},
 			ReturnStatement(node) {
 				if (node.argument) returns.push({ node, from: functions.at(-1) });
-				if (inFinally(node)) finallyReturns.push({ node, from: functions.at(-1) });
+				if (leavesFinally(node)) finallyExits.push({ node, from: functions.at(-1) });
+			},
+			BreakStatement(node) {
+				if (leavesFinally(node)) finallyExits.push({ node, from: functions.at(-1) });
+			},
+			ContinueStatement(node) {
+				if (leavesFinally(node)) finallyExits.push({ node, from: functions.at(-1) });
 			},
 			"Program:exit"() {
-				for (const { node, from } of finallyReturns) {
-					if (gates.has(from)) context.report({ node, messageId: "finallyReturn" });
+				for (const { node, from } of finallyExits) {
+					if (!gates.has(from)) continue;
+					if (node.type === "ReturnStatement") context.report({ node, messageId: "finallyReturn" });
+					else {
+						const jump = node.type === "BreakStatement" ? "break" : "continue";
+						context.report({ node, messageId: "finallyJump", data: { jump } });
+					}
 				}
 				for (const { node, from } of returns) {
 					if (!gates.has(from)) continue;

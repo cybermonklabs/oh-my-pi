@@ -3,8 +3,8 @@
  * and reader of `AgentBeforeModelCall` in `packages/<name>/src` is in the census, and the session's agent keeps
  * its return to the requested model. Real oxlint over scripts/oxlint/fixtures/model-route-census: each site
  * planted in `bad` is found at its line; each tree whose return gate does not return the stop it gets, is added
- * to another agent or is bound and never called, is found; a `return` in a `finally` block of the gate's callback
- * is found at its line; and `good` and the trees that hold the census's sites with the gate in one of its accepted
+ * to another agent or is bound and never called, is found; a `return` in a `finally` block of the gate's callback,
+ * and a `break` or `continue` there whose target lies outside the block, is found at its line; and `good` and the trees that hold the census's sites with the gate in one of its accepted
  * forms (beside the methods' definitions and the agent's private gate composition) are clean.
  */
 import { describe, expect, it } from "bun:test";
@@ -77,10 +77,25 @@ describe("omp/model-route-census", () => {
 		]);
 	});
 
+	it("finds each `break` or `continue` that leaves a `finally` block of the return gate's callback, which cancels the stop (finally-jump)", async () => {
+		const findings = await lintFixture("model-route-census", "finally-jump");
+
+		expect(
+			findings.map(({ rule, file, line, message }) => `${rule} ${file}:${line} ${message.split(":")[0]}`),
+		).toEqual(
+			// A labeled `break`, a `continue` and a `break` of a loop around the `try`, a `break` of a `switch` around it.
+			[19, 25, 32, 40].map(
+				(line, i) =>
+					`omp/model-route-census packages/coding-agent/src/session/agent-session.ts:${line} A \`${i === 1 ? "continue" : "break"}\` inside a \`finally\` block of a \`this.agent.addBeforeModelCall(\` gate's callback whose target lies outside the block`,
+			),
+		);
+	});
+
 	// The gate's accepted forms: its expression body (`good`), a `return await` of the call, a `const` bound to it,
 	// the gate added through `.call`, `.apply` and `.bind` (called on the spot) with the session's agent as `this`, and
-	// `finally` blocks that hold no `return` of a gate's callback: a function's own inside the gate's, a gate added in
-	// another function's `finally` block, and a method that is no gate.
+	// `finally` blocks that nothing of a gate's callback leaves: a function's own `return` inside the gate's, jumps
+	// whose targets lie inside the block, a gate added in another function's `finally` block, and a method that is no
+	// gate.
 	for (const tree of [
 		"good",
 		"stop-returned",
