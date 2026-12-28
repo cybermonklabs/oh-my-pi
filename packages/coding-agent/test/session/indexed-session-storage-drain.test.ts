@@ -17,28 +17,17 @@ import {
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { nextTurn, until } from "../helpers/refusing-session-stores";
 
-/** An in-memory backend whose writes to `failing` fail while it is set, and whose appends to `held` wait for `release()`. */
+/** An in-memory backend whose writes to `failing` fail while it is set. */
 class PathFailingBackend implements SessionStorageBackend {
 	failing: string | undefined;
 	/** Writes it failed. */
 	refused = 0;
-	/** Appends to this path wait until {@link release}. */
-	held: string | undefined;
-	/** Appends to `held` waiting now. */
-	holding = 0;
-	readonly #gate = Promise.withResolvers<void>();
 	readonly files = new Map<string, string>();
 
 	#write(path: string): void {
 		if (path !== this.failing) return;
 		this.refused++;
 		throw new Error(`the store refused a write to ${path}`);
-	}
-
-	/** Let the held appends land. */
-	release(): void {
-		this.held = undefined;
-		this.#gate.resolve();
 	}
 
 	init(): Promise<void> {
@@ -64,11 +53,6 @@ class PathFailingBackend implements SessionStorageBackend {
 	}
 
 	async append(path: string, line: string): Promise<void> {
-		if (path === this.held) {
-			this.holding++;
-			await this.#gate.promise;
-			this.holding--;
-		}
 		this.#write(path);
 		this.files.set(path, (this.files.get(path) ?? "") + line);
 	}
@@ -220,137 +204,5 @@ describe("IndexedSessionStorage.drain", () => {
 
 		await expect(storage.drain(childFile)).rejects.toThrow(`the store refused a write to ${childFile}`);
 		backend.failing = undefined;
-	});
-});
-
-describe("IndexedSessionStorage.drain of one path", () => {
-	it("waits for that path's writes only, never for another path's write still on the wire", async () => {
-		// If this regresses, a drain of one session waits until no session of the store has a write in flight. With
-		// many sessions writing to one store, each write retried after the server ended it for idleness, that moment
-		// need not come, and a read or an open that drains its own session never returns.
-		const { backend, storage } = await indexedStore();
-		const a = "/sessions/a.jsonl";
-		const b = "/sessions/b.jsonl";
-		await storage.writeTextAtomic(a, "a\n");
-		await storage.writeTextAtomic(b, "b\n");
-		backend.held = b;
-		storage.openWriter(b).appendSync?.("b, held\n");
-		await until(() => backend.holding > 0, "the append to b reaching the backend");
-		await storage.openWriter(a).append("a, later\n");
-
-		const settled = new Set<string>();
-		const drainA = storage.drain(a).then(() => settled.add("a"));
-		const drainB = storage.drain(b).then(() => settled.add("b"));
-		const drainAll = storage.drain().then(() => settled.add("all"));
-		try {
-			await until(() => settled.has("a"), "the drain of a while b's append is on the wire");
-			// b's own drain, and a drain of every path, still wait for b's append.
-			await nextTurn();
-			expect([...settled]).toEqual(["a"]);
-		} finally {
-			backend.release();
-			await Promise.all([drainA, drainB, drainAll]);
-		}
-		expect([...settled].sort()).toEqual(["a", "all", "b"]);
-		expect(backend.files.get(a)).toBe("a\na, later\n");
-		expect(backend.files.get(b)).toBe("b\nb, held\n");
-	});
-
-	it("a session's flush returns while another session of the store has an append on the wire", async () => {
-		// If this regresses, a session's flush waits until no session of the store has a write in flight. A
-		// compaction awaits one (its entry patch flushes): on 2026-12-28 the LEGION daemon's compaction waited 48
-		// minutes for that moment among about 70 sessions writing to one SQL store.
-		const { backend, storage } = await indexedStore();
-		const child = await SessionManager.open("/sessions/parent/Child.jsonl", undefined, storage, {
-			initialCwd: "/cwd",
-		});
-		child.appendMessage(assistant("the child's first answer"));
-		await child.flush();
-		const childFile = child.getSessionFile() as string;
-		backend.held = childFile;
-		child.appendMessage(assistant("the child's answer still on the wire"));
-		await until(() => backend.holding > 0, "the child's append reaching the backend");
-
-		const parent = SessionManager.create("/cwd", "/sessions/main", storage);
-		parent.appendMessage({ role: "user", content: "the parent's question", timestamp: Date.now() });
-		parent.appendMessage(assistant("the parent's answer"));
-		let flushed = false;
-		const flush = parent.flush().then(() => {
-			flushed = true;
-		});
-		try {
-			await until(() => flushed, "the parent's flush while the child's append is on the wire");
-			expect(backend.holding).toBe(1);
-		} finally {
-			backend.release();
-			await flush;
-			await child.flush();
-		}
-		expect(backend.files.get(parent.getSessionFile() as string)).toContain("the parent's answer");
-		expect(backend.files.get(childFile)).toContain("the child's answer still on the wire");
-	});
-
-	it("a close after dropSession returns while another session of the store has an append on the wire", async () => {
-		// If this regresses, a manager whose current file dropSession deleted drains the whole store when it closes, and
-		// waits for every other session's writes as the drain of every path does.
-		const { backend, storage } = await indexedStore();
-		const other = "/sessions/other.jsonl";
-		await storage.writeTextAtomic(other, "other\n");
-		const dropped = SessionManager.create("/cwd", "/sessions/main", storage);
-		dropped.appendMessage({ role: "user", content: "a question", timestamp: Date.now() });
-		dropped.appendMessage(assistant("an answer"));
-		await dropped.flush();
-		const droppedFile = dropped.getSessionFile() as string;
-		await dropped.dropSession(droppedFile);
-		expect(dropped.getSessionFile()).toBeUndefined();
-
-		backend.held = other;
-		storage.openWriter(other).appendSync?.("other, held\n");
-		await until(() => backend.holding > 0, "the other session's append reaching the backend");
-		let closed = false;
-		const close = dropped.close().then(() => {
-			closed = true;
-		});
-		try {
-			await until(() => closed, "the dropped session's close while another session's append is on the wire");
-		} finally {
-			backend.release();
-			await close;
-		}
-		expect(backend.files.get(other)).toBe("other\nother, held\n");
-	});
-
-	it("a switch returns while another session of the store has an append on the wire", async () => {
-		// If this regresses, a session switch waits for every path of the store before it returns, so a switch on a busy
-		// store waits on writes that are not its own.
-		const { backend, storage } = await indexedStore();
-		const other = "/sessions/other.jsonl";
-		await storage.writeTextAtomic(other, "other\n");
-		const target = SessionManager.create("/cwd", "/sessions/target", storage);
-		target.appendMessage({ role: "user", content: "the target's question", timestamp: Date.now() });
-		target.appendMessage(assistant("the target's answer"));
-		await target.flush();
-		const targetFile = target.getSessionFile() as string;
-		await target.close();
-		const manager = SessionManager.create("/cwd", "/sessions/main", storage);
-		manager.appendMessage({ role: "user", content: "a question", timestamp: Date.now() });
-		manager.appendMessage(assistant("an answer"));
-		await manager.flush();
-
-		backend.held = other;
-		storage.openWriter(other).appendSync?.("other, held\n");
-		await until(() => backend.holding > 0, "the other session's append reaching the backend");
-		let switched = false;
-		const switching = manager.setSessionFile(targetFile).then(() => {
-			switched = true;
-		});
-		try {
-			await until(() => switched, "the switch while another session's append is on the wire");
-		} finally {
-			backend.release();
-			await switching;
-		}
-		expect(manager.getSessionFile()).toBe(targetFile);
-		await manager.close();
 	});
 });

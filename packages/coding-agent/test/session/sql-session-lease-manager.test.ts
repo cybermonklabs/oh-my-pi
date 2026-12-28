@@ -915,27 +915,14 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				{ dsn: db.dsn, table: db.table, leaseTable: db.leaseTable, lease: STILL },
 				db.dir.join("other"),
 			);
-			// The claim's last release waits, scan by scan, for the writes queued on every path its lease fences. Here
-			// the scans also report one more path under the session's name, which stays queued until `settled`, so the
-			// release is held in that wait.
-			const latch = path.join(file.slice(0, -".jsonl".length), "held-subagent.jsonl");
-			const internals = storage as unknown as {
-				_pathsWithQueuedWrites(): string[];
-				_settleQueuedNow(target: string): Promise<void>;
-			};
-			const pathsWithQueuedWrites = internals._pathsWithQueuedWrites.bind(storage);
-			const settleQueuedNow = internals._settleQueuedNow.bind(storage);
+			// The claim's last release waits for the store's queued writes under it; here that wait lasts until `settled`.
+			const confirmWrites = storage.confirmWrites.bind(storage);
 			const settled = Promise.withResolvers<void>();
 			let settling = false;
-			let latched = true;
-			const scan = vi
-				.spyOn(internals, "_pathsWithQueuedWrites")
-				.mockImplementation(() => (latched ? [...pathsWithQueuedWrites(), latch] : pathsWithQueuedWrites()));
-			const pause = vi.spyOn(internals, "_settleQueuedNow").mockImplementation(async target => {
-				if (target !== latch) return settleQueuedNow(target);
+			const pause = vi.spyOn(storage, "confirmWrites").mockImplementation(async target => {
 				settling = true;
 				await settled.promise;
-				latched = false;
+				return confirmWrites(target);
 			});
 			let otherHoldsWhileSettling: boolean | undefined;
 			let writes: { moved: FencedWrite; artifact: FencedWrite } | undefined;
@@ -959,9 +946,8 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				await storage.refresh();
 				[movedPathsHeld] = await settledPathCounts([{ marker: movedTo, atMost: 0 }]);
 			} finally {
-				settled.resolve();
 				pause.mockRestore();
-				scan.mockRestore();
+				settled.resolve();
 				await storage.drain();
 			}
 			const otherHoldsMoved = (await other.run({ op: "claim", sessionId: ID, path: moved() })).held;

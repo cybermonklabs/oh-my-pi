@@ -2240,11 +2240,6 @@ export class SessionManager {
 	/** The entries of `ids` from this manager's index, for a reducer state that names them ({@link readReducer}). */
 	readonly #readEntries: SessionEntryReader = ids => ids.map(id => this.#index.get(id));
 	#sessionFile: string | undefined;
-	/**
-	 * The file {@link dropSession} deleted while it was current ({@link #endDroppedSessionFile}): a close after the
-	 * drop drains that path, its delete and its claim's release, not every path of the store.
-	 */
-	#droppedSessionFile: string | undefined;
 	#header!: SessionHeader;
 	#titleUpdatedAt = "";
 	#hasTitleSlot = true;
@@ -2959,11 +2954,6 @@ export class SessionManager {
 		return (this.#sessionFile && sessionLeaseId(this.#sessionFile)) || this.#sessionId;
 	}
 
-	/** The path a close drains: the current file, else the one {@link dropSession} deleted while it was current. */
-	#closingPath(): string | undefined {
-		return this.#sessionFile ?? this.#droppedSessionFile;
-	}
-
 	/** Whether this manager owes a move off the file it has now ({@link #moveOffOwed}). */
 	#owesMoveOff(): boolean {
 		const owed = this.#moveOffOwed;
@@ -3443,7 +3433,7 @@ export class SessionManager {
 	async #rejectIfStopLeftEntriesUnsaved(): Promise<void> {
 		const stop = this.#exclusiveStop;
 		if (!stop) return;
-		await this.#storage.drain(this.#closingPath()).catch(() => undefined);
+		await this.#storage.drain(this.#sessionFile).catch(() => undefined);
 		await Promise.all(this.#pendingAppendConfirmations);
 		if (!this.#stopLeftEntriesUnsaved(stop)) return;
 		await stop.announced;
@@ -6656,19 +6646,10 @@ export class SessionManager {
 	): Promise<void> {
 		if (this.#exclusiveStop) await this.#refuseSwitchAfterStop(this.#exclusiveStop);
 		const previousSessionFile = this.#sessionFile;
-		const leftMark = this.#leftSessionsMark;
 		const switched: { left?: { id: string; file: string } } = {};
 		await this.#setSessionFileClaiming(sessionFile, options?.claim, switched);
 		const left = switched.left;
 		if (left && this.#sessionId !== left.id) this.#recordLeftSession(left.id, left.file);
-		// The paths this switch left settle before it returns: the session left and each sibling or fork a move off it
-		// made, their writes and the releases of the claims that fence them. A drain of one path waits for that path
-		// alone, so the drains of this manager's current file during the switch no longer cover them; no other
-		// session's writes are waited for.
-		const leftPaths = new Set(this.getLeftSessions(leftMark).map(entry => entry.file));
-		if (previousSessionFile !== undefined && previousSessionFile !== this.#sessionFile)
-			leftPaths.add(previousSessionFile);
-		for (const file of leftPaths) await this.#storage.drain(file).catch(() => undefined);
 		this.#notifySessionFileChanged(previousSessionFile);
 	}
 
@@ -7986,7 +7967,6 @@ export class SessionManager {
 	/** End the persistence of `sessionFile`, which {@link dropSession} deleted, when it is still the current file. */
 	#endDroppedSessionFile(sessionFile: string): void {
 		if (this.#sessionFile !== sessionFile) return;
-		this.#droppedSessionFile = sessionFile;
 		this.#sessionFile = undefined;
 		this.#durable = undefined;
 		this.#refusedSessionSwitch = undefined;
@@ -9021,7 +9001,7 @@ export class SessionManager {
 			// SQL storage deletes its lease row after the release, giving up after
 			// 2 s; waiting for it lets a clean exit free the session at once. The
 			// release reports its own failure, and every write settled above.
-			await this.#storage.drain(this.#closingPath()).catch(() => undefined);
+			await this.#storage.drain(this.#sessionFile).catch(() => undefined);
 			this.#forgetMoveOffs();
 		}
 		// A close that landed: the store keeps nothing of the files this manager held that nothing else holds.
@@ -9337,7 +9317,7 @@ export class SessionManager {
 		// tail) to become durable so a graceful shutdown does not exit while
 		// a fire-and-forget publish is still on the wire.
 		await this.#scheduleDiskWork(async () => {
-			await this.#storage.drain(this.#closingPath());
+			await this.#storage.drain(this.#sessionFile);
 		}).catch(() => undefined);
 		await Promise.all(this.#pendingAppendConfirmations);
 		// A parent follow publishes this transcript in the parent's sibling before the claim goes.
@@ -9350,7 +9330,7 @@ export class SessionManager {
 			await this.#queuedConflictRecovery;
 			await this.#pendingWholeRewrite;
 			await this.#scheduleDiskWork(async () => {
-				await this.#storage.drain(this.#closingPath());
+				await this.#storage.drain(this.#sessionFile);
 			}).catch(() => undefined);
 		}
 		// A deferring backend rejected an append while closing: append the
