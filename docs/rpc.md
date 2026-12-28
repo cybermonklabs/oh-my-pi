@@ -195,6 +195,50 @@ Important edge behavior from runtime:
 arrives as `manual_compaction_start` and `manual_compaction_end` events (see
 [Progress events](#progress-events)).
 
+#### Idle compaction
+
+With `compaction.idleEnabled` on (the default is off), the server compacts a quiet
+session as interactive mode does. Once the session has settled after a run and its
+context is at or above `compaction.idleThresholdTokens`, a pass starts after
+`compaction.idleTimeoutSeconds`, or just before a live 1-hour prompt cache entry is
+due for a refresh. The pass sends `auto_compaction_start` and
+`auto_compaction_end` with `reason: "idle"` on the start event. A model whose
+prompt cache never expires (a logged-in Codex session) gets no idle pass, since
+it would only discard a warm cache; threshold compaction still runs for it.
+
+- No pass starts while startup runs, after an extension requested shutdown, or
+  while a command read through the serial queue is in flight. A command is in
+  flight from the moment it is read until it is answered; for `prompt`, `steer`,
+  `follow_up`, `dictation_start` and `steer_subagent` that includes their
+  admission. When such a command ends, a stretch that still owes a pass is
+  armed again with a new delay.
+- Each frame that starts a turn, changes the session or rewrites history stops a
+  running idle pass before the frame runs: `prompt`, `steer`, `follow_up`,
+  `abort_and_prompt`, `new_session`, `switch_session`, `branch`, `fork`,
+  `open_session`, `compact`, `navigate_tree`, `handoff`, and `goal` with any op
+  but `get`. A pass stopped before it has written its summary adds no summary to
+  the transcript, and its `auto_compaction_end` reports `aborted: true`, or
+  `skipped: true` when the pass found nothing to summarize. With
+  `compaction.handoffSaveToDisk` on, a handoff document that the pass already
+  wrote to disk stays there. A pass that has already written its summary (for
+  example while a `session_compact` handler runs) ends normally. When a method of
+  the pass fails or would not reduce the context, its `auto_compaction_end` (with
+  `aborted: false`) says the pass goes on to the next preferred method. A stop
+  that arrives while that event's handlers still run starts no later method, so
+  that event is the last one of the pass. The frame waits for the stopped pass to
+  end and for nothing else. The stop does not abort a threshold, overflow or
+  manual compaction, including a manual one that an extension starts while the
+  idle pass ends, and an `abort` read after the frame still reaches it.
+- A session change ends the quiet stretch as it starts, before an extension can
+  veto it. A vetoed `new_session` (or other session change) therefore does not
+  arm the stretch again, and neither does the end of a later command that starts
+  no turn: the next pass waits for the next run to end.
+- When stdin closes during a pass, the normal teardown disposes the session, and
+  that aborts the pass.
+- RPC mode runs no idle recap. It sets `recap.enabled` to `false` as a runtime
+  override for its process, which it never writes to `config.yml`: no frame
+  carries a recap, and each recap is a model request over the whole context.
+
 ### Cache warming
 
 - `{ id?, type: "set_cache_warming", mode: "off" | "streaming" | "idle" }`

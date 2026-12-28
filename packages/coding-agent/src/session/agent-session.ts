@@ -11761,6 +11761,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		await this.#inLogContext(() => this.#maintenance.runIdleCompaction());
 	}
 
+	/** Stop a running idle compaction pass and no other maintenance; no later method of it starts. Resolves when it ends. */
+	stopIdleCompaction(): Promise<void> | undefined {
+		return this.#maintenance.stopIdleCompaction();
+	}
+
 	/** Override cache warming for this session only, never writing config.yml; returns the effective mode. */
 	setCacheWarmingMode(mode: CacheWarmingMode): CacheWarmingMode {
 		cfgProvidersCacheWarming.override(this.settings, mode);

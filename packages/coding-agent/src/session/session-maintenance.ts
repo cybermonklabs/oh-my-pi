@@ -736,6 +736,8 @@ export class SessionMaintenance {
 	#handoffCleanup: Promise<void> | undefined;
 	/** Resolves after an idle pass finishes rewriting history; holds new prompt setup outside that pass. */
 	#idleCompactionCleanup: Promise<void> | undefined;
+	/** Set by {@link stopIdleCompaction} until the next idle pass starts: the stopped pass starts no further method. */
+	#idleCompactionStopped = false;
 	/** Dispatches holding an unreleased claim from {@link waitForMaintenanceCleanup}/{@link claimPendingResume}; any one may supersede the interrupted-turn resume. */
 	#promptsAwaitingCleanup = 0;
 	/** Interrupted-turn resume withheld from a compaction `finally` because a claim was open; consumed by `release(false)`, {@link noteTurnStarted}, or the next manual pass. */
@@ -2611,11 +2613,27 @@ export class SessionMaintenance {
 		this.#autoCompactionAbortController?.abort();
 	}
 
+	/**
+	 * Stop the running idle compaction pass, and nothing else: abort its method, and start no later method of it (each
+	 * method after a failed or non-reducing one starts again at {@link runAutoCompaction}, which returns). A manual
+	 * compaction or handoff keeps running. While an idle pass runs, turns wait for it, so the automatic controller is
+	 * the idle pass's or none. Returns the promise that resolves once the stopped pass has ended, which never waits for
+	 * another compaction, or `undefined` when no idle pass was running.
+	 */
+	stopIdleCompaction(): Promise<void> | undefined {
+		const cleanup = this.#idleCompactionCleanup;
+		if (!cleanup) return undefined;
+		this.#idleCompactionStopped = true;
+		this.#autoCompactionAbortController?.abort();
+		return cleanup;
+	}
+
 	/** Trigger idle compaction through the auto-compaction flow (with UI events). */
 	async runIdleCompaction(): Promise<void> {
 		if (this.#host.isStreaming() || this.isCompacting || this.#idleCompactionCleanup) return;
 		const cleanup = Promise.withResolvers<void>();
 		this.#idleCompactionCleanup = cleanup.promise;
+		this.#idleCompactionStopped = false;
 		try {
 			await this.runAutoCompaction("idle", false);
 		} finally {
@@ -5924,6 +5942,8 @@ export class SessionMaintenance {
 			visibleOnly ||= this.#requiresVisibleCompaction();
 			compactionSettings = this.#resolveCompactionSettings(visibleOnly);
 		}
+		// A stopped idle pass starts no further method: every method after a failed or non-reducing one comes back here.
+		if (reason === "idle" && this.#idleCompactionStopped) return COMPACTION_CHECK_NONE;
 		// Every threshold caller and strategy goes through here, so the fixed-context gate lives here once.
 		if (reason === "threshold" && !explicitNewContextRequest) {
 			const deadEnd = this.#thresholdFixedContextDeadEnd();

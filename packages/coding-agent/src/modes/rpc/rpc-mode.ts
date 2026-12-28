@@ -80,7 +80,7 @@ import {
 	formatPersistenceNotice,
 } from "../persistence-failure";
 import { initializeExtensions } from "../runtime-init";
-import { cfgSpellingAutocomplete } from "../settings";
+import { cfgRecapEnabled, cfgSpellingAutocomplete } from "../settings";
 import { isRpcHostToolResult, isRpcHostToolUpdate, RpcHostToolBridge } from "./host-tools";
 import { isRpcHostUriResult, RpcHostUriBridge } from "./host-uris";
 import { rpcBusyCode } from "./rpc-busy-code";
@@ -648,15 +648,19 @@ export class RpcInputDispatcher {
 	#tail: Promise<void> = Promise.resolve();
 	#tasks = new Set<Promise<void>>();
 	readonly #deps: RpcInputFrameDeps;
+	readonly #beforeSerialCommand: ((command: RpcCommand) => Promise<void>) | undefined;
 	readonly #afterSerialCommand: (() => Promise<void>) | undefined;
 	readonly #acceptInput: ((command: RpcCommand) => void) | undefined;
 
 	constructor(options: {
 		deps: RpcInputFrameDeps;
+		/** Runs on the serial tail before each serial frame is dispatched; later frames wait for it. */
+		beforeSerialCommand?: (command: RpcCommand) => Promise<void>;
 		afterSerialCommand?: () => Promise<void>;
 		acceptInput?: (command: RpcCommand) => void;
 	}) {
 		this.#deps = options.deps;
+		this.#beforeSerialCommand = options.beforeSerialCommand;
 		this.#afterSerialCommand = options.afterSerialCommand;
 		this.#acceptInput = options.acceptInput;
 	}
@@ -699,6 +703,7 @@ export class RpcInputDispatcher {
 
 	async #dispatchSerialCommand(command: RpcCommand): Promise<void> {
 		try {
+			await this.#beforeSerialCommand?.(command);
 			const awaited = dispatchRpcInputFrame(command, this.#deps);
 			if (awaited) await awaited;
 		} catch (err: unknown) {
@@ -3174,8 +3179,25 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		},
 	});
 
+	// Idle compaction runs here as in interactive mode, under `compaction.idle*`. A frame read through the serial queue
+	// counts from the moment it is read until its handler has answered, which for `prompt`, `steer`, `follow_up`,
+	// `dictation_start` and `steer_subagent` includes the admission they await off the queue. No pass starts while one
+	// is in flight, and the end of each one arms the quiet stretch again: a frame that ran past the moment a pass was
+	// due, and started no turn, would otherwise leave the pass unarmed until the next turn ends.
+	const framesInFlight = new WeakSet<object>();
+	let framesInFlightCount = 0;
+
 	const dispatchFrameDeps: RpcInputFrameDeps = {
-		handleCommand,
+		handleCommand: async command => {
+			try {
+				return await handleCommand(command);
+			} finally {
+				if (framesInFlight.delete(command)) {
+					framesInFlightCount--;
+					session.refreshIdleMaintenance();
+				}
+			}
+		},
 		output,
 		errorResponse: error,
 		trackBackgroundTask: task => shutdownCoordinator.track(task),
@@ -3198,14 +3220,35 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	// remains background-dispatched so abort_bash can overtake it.
 	const inputDispatcher = new RpcInputDispatcher({
 		deps: dispatchFrameDeps,
+		// A frame that starts a turn, changes the session or rewrites history (the frames `waitsForStartup` holds) first
+		// stops an idle compaction pass, as `/new` and `/clear` stop compaction in interactive mode: the frame would
+		// otherwise wait for the whole pass. The stop covers the whole pass, the methods after a failed one included,
+		// and nothing else, and the frame waits for that pass to end and for nothing else: a threshold, overflow or
+		// manual compaction is left to run, and holding the serial queue for it would keep a later `abort` from it.
+		beforeSerialCommand: async command => {
+			const idlePassEnded = waitsForStartup(command) ? session.stopIdleCompaction() : undefined;
+			if (idlePassEnded) await idlePassEnded;
+		},
 		afterSerialCommand: () => shutdownCoordinator.checkShutdownRequested(),
 		acceptInput: command => {
 			inputGate.accept(command);
 			// `isRecord` because a frame is untrusted input: a primitive one cannot key a weak
 			// collection, and `handleCommandImpl` answers it as an unknown command anyway.
-			if (startupComplete || !isRecord(command)) return;
+			if (!isRecord(command)) return;
+			if (!BACKGROUND_COMMANDS.has(command.type)) {
+				framesInFlight.add(command);
+				framesInFlightCount++;
+			}
+			if (startupComplete) return;
 			framesReadDuringStartup.add(command);
 		},
+	});
+
+	// RPC shows no idle recap, and a recap is a model request over the whole context each quiet stretch: keep it off in
+	// this process. A runtime override, so nothing is written to config.yml.
+	cfgRecapEnabled.override(session.settings, false);
+	session.enableIdleMaintenance({
+		isBlocked: () => !startupComplete || framesInFlightCount > 0 || shutdownState.requested,
 	});
 
 	// Read stdin from now on: `session_start` may be waiting on a dialog only the client can answer. Every frame
@@ -3291,6 +3334,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	// rejecting the dialogs startup was awaiting. Frames `handleCommand` held on startup run from here.
 	startupComplete = true;
 	startupSettled.resolve();
+	// A turn startup ran (a `session_start` handler's) may have settled while startup held idle work back.
+	session.refreshIdleMaintenance();
 
 	await inputRead;
 
