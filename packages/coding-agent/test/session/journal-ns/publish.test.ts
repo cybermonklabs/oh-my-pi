@@ -33,6 +33,8 @@ import { domainUnderGate } from "../../../src/session/journal-ns/gates";
 import { __setJournalNsHooksForTests } from "../../../src/session/journal-ns/hooks";
 import { __setJournalNsNativeForTests, defaultJournalNsNative } from "../../../src/session/journal-ns/native";
 import { stagePathOf } from "../../../src/session/journal-ns/stage";
+import { SESSION_HEADER_PREFIX_BYTES } from "../../../src/session/session-storage";
+import { serializeTitleSlot } from "../../../src/session/session-title-slot";
 import {
 	allocationLines,
 	decisionRecordOf,
@@ -51,6 +53,14 @@ type JournalIntent = Extract<PublishIntent, { readonly kind: "journal" }>;
 
 function journal(sessionId: string, reservation: IdReservation): JournalIntent {
 	return { kind: "journal", sessionId, reservation, reason: "create" };
+}
+
+/** A session header line for `sessionId`, padded so that its newline is its `bytes`th byte. */
+function headerEndingAt(sessionId: string, bytes: number): string {
+	const bare = JSON.stringify({ type: "session", id: sessionId, pad: "" });
+	const line = JSON.stringify({ type: "session", id: sessionId, pad: "x".repeat(bytes - 1 - bare.length) });
+	expect(Buffer.byteLength(line) + 1).toBe(bytes);
+	return `${line}\n`;
 }
 
 function published(value: PublishReceipt | NsRefusal | Unknown): PublishReceipt {
@@ -465,6 +475,60 @@ ns.releaseStage(sealed);`);
 		reservation.release();
 		releaseStage(sealed);
 		expect(fs.existsSync(family.path)).toBe(false);
+	});
+
+	/** Publish `bytes` as journal `id` at a fresh name: the refusal's kind and reason or "published", and the name. */
+	function publishBody(name: string, id: string, bytes: string) {
+		const family = mutableFamily(path.join(scratch.dir, name));
+		const reservation = reserved(id);
+		const sealed = sealedStage(family, bytes);
+		const outcome = tryWithGates([family], gates => publishAbsent(gates, family, sealed, journal(id, reservation)));
+		reservation.release();
+		releaseStage(sealed);
+		const reason = isRefusal(outcome) && "reason" in outcome ? outcome.reason : "";
+		const result = isRefusal(outcome) ? { kind: outcome.kind, reason } : "published";
+		return { result, present: fs.existsSync(family.path) };
+	}
+
+	it("a stage that starts with a title slot publishes by the header on its second line", () => {
+		const id = randomUUID();
+		const updatedAt = new Date(0).toISOString();
+		const slot = serializeTitleSlot({ title: "a title", source: "user", updatedAt });
+		expect(Buffer.byteLength(slot)).toBe(256);
+		expect(publishBody("slotted.jsonl", id, slot + sessionHeader(id) + message(1))).toEqual({
+			result: "published",
+			present: true,
+		});
+		// The stores accept a title slot of any length on line 1 (parseTitleSlotLine), not only the 256-byte form.
+		const short = `${JSON.stringify({ type: "title", v: 1, title: "t", updatedAt, pad: "" })}\n`;
+		const other = randomUUID();
+		expect(publishBody("short-slot.jsonl", other, short + sessionHeader(other))).toEqual({
+			result: "published",
+			present: true,
+		});
+	});
+
+	it("a stage header is read only where the stores read it: line 1, or line 2 after a slot, within the prefix", () => {
+		const updatedAt = new Date(0).toISOString();
+		const slot = serializeTitleSlot({ title: "a title", updatedAt });
+		const notHeader = { kind: "changed", reason: "the stage does not start with a session header" };
+		const noLine = { kind: "changed", reason: "the stage has no header line within its first bytes" };
+		// A header line whose newline is byte SESSION_HEADER_PREFIX_BYTES + 1 is past the prefix; byte N is inside.
+		const last = SESSION_HEADER_PREFIX_BYTES;
+		const cases: [string, (id: string) => string, unknown][] = [
+			["first line neither slot nor header", id => message(0) + sessionHeader(id), notHeader],
+			["header on line 3", id => slot + slot + sessionHeader(id), notHeader],
+			["header newline past the prefix", id => headerEndingAt(id, last + 1), noLine],
+			["header newline on the last prefix byte", id => headerEndingAt(id, last), "published"],
+			["slot then header past the prefix", id => slot + headerEndingAt(id, last + 1 - 256), noLine],
+			["slot then header on the last prefix byte", id => slot + headerEndingAt(id, last - 256), "published"],
+		];
+		for (const [index, [label, body, expected]] of cases.entries()) {
+			const id = randomUUID();
+			const { result, present } = publishBody(`case-${index}.jsonl`, id, body(id));
+			const actual: unknown = { label, result, present };
+			expect(actual).toEqual({ label, result: expected, present: expected === "published" });
+		}
 	});
 
 	it("a journal publication refuses without a held reservation for its session ID", () => {

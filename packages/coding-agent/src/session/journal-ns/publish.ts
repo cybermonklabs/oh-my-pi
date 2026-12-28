@@ -7,6 +7,7 @@
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { parseTitleSlotLine } from "../session-title-slot";
 import {
 	allocateSlot,
 	bodyOf,
@@ -134,8 +135,12 @@ export interface PublishReceipt {
 	readonly writer?: WriterBinding;
 }
 
-/** The first bytes of a stage read for its header line. */
+/**
+ * The first bytes of a stage read for its header line: the stores' `SESSION_HEADER_PREFIX_BYTES` (64 KiB). Kept here
+ * so the module never imports `session-storage.ts`; the publish rows pin it to that constant by behaviour.
+ */
 const HEADER_LIMIT = 65_536;
+const NEWLINE = 0x0a;
 
 /** Children walked under a vacant stem before the check gives up and refuses (fail closed, never a long scan). */
 const STEM_WALK_LIMIT = 10_000;
@@ -187,7 +192,11 @@ function checkSealedStage(target: FamilyRef, sealed: SealedStage | null): StageS
 	return intact ? state : changed(state.file, "the stage file changed after sealing");
 }
 
-/** The session ID the sealed stage's header line names, read from its pinned descriptor. */
+/**
+ * The session ID the sealed stage's header line names, read from its pinned descriptor by the stores' own rule
+ * (`session-storage.ts`, the id row rule): the header is the first line, or the second when the first is a title slot
+ * (`parseTitleSlotLine`, any length), and its newline lies within the first `HEADER_LIMIT` bytes.
+ */
 function stageHeaderId(state: StageState, length: number): string | NsRefusal {
 	const fd = state.readFd;
 	if (fd === undefined) throw new JournalNsUsageError("a sealed stage keeps its pinned descriptor");
@@ -198,12 +207,17 @@ function stageHeaderId(state: StageState, length: number): string | NsRefusal {
 		if (got === 0) break;
 		read += got;
 	}
-	const text = new TextDecoder().decode(buffer.subarray(0, read));
-	const newline = text.indexOf("\n");
-	if (newline < 0 && length > HEADER_LIMIT) return changed(state.file, "the stage has no header line");
+	const head = buffer.subarray(0, read);
+	const decoder = new TextDecoder();
+	const first = head.indexOf(NEWLINE);
+	if (first < 0) return changed(state.file, "the stage has no header line within its first bytes");
+	const slot = parseTitleSlotLine(decoder.decode(head.subarray(0, first)));
+	const start = slot ? first + 1 : 0;
+	const end = slot ? head.indexOf(NEWLINE, start) : first;
+	if (end < 0) return changed(state.file, "the stage has no header line within its first bytes");
 	let header: unknown;
 	try {
-		header = JSON.parse(newline < 0 ? text : text.slice(0, newline));
+		header = JSON.parse(decoder.decode(head.subarray(start, end)));
 	} catch {
 		return changed(state.file, "the stage header is not JSON");
 	}
