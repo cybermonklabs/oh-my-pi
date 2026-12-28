@@ -5221,16 +5221,41 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.yieldQueue.register<AsyncResultEntry>("async-result", {
 				// A result queued before a leaf move left the turn that asked for it is not injected: its delivery
 				// fails, and the retry the manager makes finds the conversation refuses it and reports it marked.
+				// Nor is one whose claim another route (a `wait`, a kill, the marked report) took meanwhile.
 				isStale: entry => {
 					const askedAt = entry.job?.ownerConversation?.entryId;
 					return (
 						entry.epoch !== this.#asyncDeliveryEpoch ||
 						manager.isDeliverySuppressed(entry.jobId) ||
 						manager.isRegistrationRetired(entry.job?.registration) ||
-						(askedAt !== undefined && !this.holdsEntry(askedAt))
+						(askedAt !== undefined && !this.holdsEntry(askedAt)) ||
+						manager.resultClaimHolder(entry.jobId) !== undefined
 					);
 				},
-				build: buildAsyncResultBatchMessage,
+				// The injection takes each result's claim as it builds the message, the one step that puts the result
+				// in the conversation: an entry another route won the claim of after the stale check is left out. A
+				// row gone meanwhile (or one that holds no result) has no claim to take, and nothing else can hand it over.
+				build: entries =>
+					buildAsyncResultBatchMessage(
+						entries.flatMap(entry => {
+							const claim = manager.claimResult(
+								{ id: entry.jobId, registration: entry.job?.registration },
+								{
+									route: "delivery",
+									instanceId: this.#instanceId,
+									holdsEntry: entryId => this.holdsEntry(entryId),
+								},
+							);
+							if (claim.won) {
+								return [claim.payload.structured ? { ...entry, structured: claim.payload.structured } : entry];
+							}
+							// The snapshot the delivery carries is all there is of a row gone meanwhile.
+							if (claim.reason === "gone") {
+								return [entry.job?.structured ? { ...entry, structured: entry.job.structured } : entry];
+							}
+							return claim.reason === "empty" ? [entry] : [];
+						}),
+					),
 			});
 		}
 		this.agent.setAssistantMessageEventInterceptor((message, assistantMessageEvent) => {
@@ -6280,7 +6305,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	inspectAsyncJob(id: string): AsyncJobInspection | undefined {
 		const manager = this.#asyncJobManager;
-		return manager ? inspectAsyncJob(manager, this.#agentId, id) : undefined;
+		return manager
+			? inspectAsyncJob(manager, this.#agentId, id, {
+					instanceId: this.#instanceId,
+					holdsEntry: entryId => this.holdsEntry(entryId),
+				})
+			: undefined;
 	}
 
 	/** Cancel a running async job this session owns; false when there is none by that id. */

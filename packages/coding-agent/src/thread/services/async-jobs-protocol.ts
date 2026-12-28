@@ -27,14 +27,28 @@ import {
 	type AsyncJobFilter,
 	type AsyncJobReapResult,
 	type AsyncJobRegistrationRef,
+	type AsyncJobResultRef,
 	type AsyncJobRunResult,
 	type AsyncJobType,
+	type JobResultPayload,
 	type OwnerConversationBinding,
 	type PublishSettledOptions,
+	type ResultClaimant,
+	type ResultClaimHolder,
+	type ResultInspection,
+	type ResultRefusal,
 } from "../../async/job-manager";
 import type { JobWidgetBrief } from "../../job-widgets/types";
 import type { RpcMethod } from "../rpc";
 import type { WireCallback, WireUnsubscribe } from "./support";
+
+/** A {@link ResultClaimant} as it crosses to main: without `holdsEntry`, which the claimant's thread checks. */
+export type ResultClaimantWire = Omit<ResultClaimant, "holdsEntry">;
+
+/** A `ResultClaim` as main returns it: `settle` is a call back to main, made with the claimed registration. */
+export type ResultClaimWire =
+	| { won: true; payload: JobResultPayload; registration: string | undefined }
+	| { won: false; reason: ResultRefusal };
 
 /** Remote-object kind of the root `AsyncJobManager`. */
 export const ASYNC_JOB_MANAGER_KIND = "async-job-manager";
@@ -173,9 +187,14 @@ export type AsyncJobManagerProtocol = {
 	acknowledgeDeliveries: RpcMethod<[jobIds: string[]], number>;
 	consumeJobResults: RpcMethod<[jobIds: string[]], number>;
 	isJobResultConsumed: RpcMethod<[jobId: string], boolean>;
-	/** Synchronous on main: a worker's marked owner report records its delivery as it is delivered. */
-	consumeReportedResult: RpcMethod<[ref: AsyncJobRegistrationRef], boolean>;
-	isJobResultReported: RpcMethod<[jobId: string], boolean>;
+	/**
+	 * Synchronous on main, which holds every claim: one compare-and-set. The worker checks its own branch first
+	 * (`holdsEntry` stays on its thread), so the wire claimant names only the route, the instance and the holder.
+	 */
+	claimResult: RpcMethod<[ref: AsyncJobResultRef, claimant: ResultClaimantWire], ResultClaimWire>;
+	settleResultClaim: RpcMethod<[ref: AsyncJobResultRef, delivered: boolean], void>;
+	inspectResult: RpcMethod<[ref: AsyncJobResultRef, viewer: { instanceId: string | undefined }], ResultInspection>;
+	resultClaimHolder: RpcMethod<[jobId: string], ResultClaimHolder | undefined>;
 	cancelAll: RpcMethod<[filter: AsyncJobFilter | undefined, reason: unknown], void>;
 	evictCompletedJobs: RpcMethod<[filter: AsyncJobFilter | undefined], number>;
 	waitForAll: RpcMethod<[], void>;

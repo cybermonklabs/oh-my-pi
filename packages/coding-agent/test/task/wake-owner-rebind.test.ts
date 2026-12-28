@@ -414,11 +414,14 @@ function ownerToolSession(live: AgentSession, manager: AsyncJobManagerApi): Tool
 
 /**
  * No record holds the owner's name: the job is bound to none, the asking conversation's sink refuses it, and the
- * marked report to the name fails at once (`Unknown agent`). That is no drop: the job row keeps the result, which a
- * later conversation under the owner's name reads at `proc://<child>`, and the child's transcript keeps it at
- * `history://<child>`. Each read has a control that misses.
+ * marked report to the name fails at once (`Unknown agent`). That is no drop: the job row keeps the result, and a
+ * later conversation under the owner's name reads at `proc://<child>` the job's status and where its full result
+ * stays readable, `agent://<child>` and `history://<child>`, never the result itself: `proc://` gives a result body
+ * only to the asking instance with its asking turn on its branch. `body` runs with that later conversation's read.
  */
-it("keeps a report the owner's empty name refused readable by a later conversation of the owner", async () => {
+async function refusedReportReadLater(
+	body: (read: { later: AgentSession; session: ToolSession; content: string }) => Promise<void>,
+): Promise<void> {
 	const manager = new AsyncJobManager({});
 	const first = await parentSession(manager, "first owner");
 	const { live, ready, go } = heldChild(manager);
@@ -438,23 +441,47 @@ it("keeps a report the owner's empty name refused readable by a later conversati
 		const job = manager.getJob(child);
 		expect(job?.status).toBe("completed");
 		expect(job?.resultText).toContain(marker);
+		// The report that failed for good handed the result's claim back: nobody holds it.
+		expect(manager.resultClaimHolder(child)).toBeUndefined();
 
 		const later = await parentSession(manager, "later owner");
-		const router = InternalUrlRouter.instance();
 		const session = ownerToolSession(later, manager);
-		const read = await router.resolve(`proc://${child}`, { session });
-		expect(read.content).toContain(`${child} [task] — completed`);
-		expect(read.content).toContain(marker);
-		await expect(router.resolve("proc://NoSuchJob", { session })).rejects.toThrow(
-			"Background job or service not found",
-		);
-		const transcript = await router.resolve(`history://${child}`);
-		expect(transcript.content).toContain(marker);
-		await expect(router.resolve("history://NoSuchAgent")).rejects.toThrow("Unknown agent");
-		// Reading delivers nothing: the later conversation got no result and no report.
+		const read = await InternalUrlRouter.instance().resolve(`proc://${child}`, { session });
+		await body({ later, session, content: read.content });
+		// Reading delivers nothing: the later conversation got no result and no report, and nobody took the claim.
 		expect(seenBy(later)).toEqual({ marked: [], unmarked: 0 });
+		expect(manager.resultClaimHolder(child)).toBeUndefined();
 	} finally {
 		go.resolve();
 		await manager.dispose({ timeoutMs: 1_000 });
 	}
+}
+
+it("shows a later conversation of the owner the status of a result its empty name refused, and where it stays readable", async () => {
+	await refusedReportReadLater(async ({ session, content }) => {
+		expect(content).toContain(`${child} [task] — completed`);
+		expect(content).toContain("This conversation sees its status only.");
+		expect(content).toContain(`Its full result stays readable at agent://${child} and history://${child}.`);
+		expect(content).not.toContain(marker);
+		// No promise the result goes anywhere: its report failed for good.
+		expect(content).not.toContain("Its result goes to that conversation");
+		await expect(InternalUrlRouter.instance().resolve("proc://NoSuchJob", { session })).rejects.toThrow(
+			"Background job or service not found",
+		);
+	});
+});
+
+it("resolves each address proc:// names for a result whose report failed for good to that result", async () => {
+	await refusedReportReadLater(async ({ session, content }) => {
+		const addresses = content.match(/\b(?:agent|history):\/\/[\w-]+/g) ?? [];
+		expect(addresses).toEqual([`agent://${child}`, `history://${child}`]);
+		const router = InternalUrlRouter.instance();
+		for (const address of addresses) {
+			const resolved = await router.resolve(address, { session });
+			expect({ address, holdsResult: resolved.content.includes(marker) }).toEqual({ address, holdsResult: true });
+		}
+		// Controls: an address of no agent resolves to nothing.
+		await expect(router.resolve("history://NoSuchAgent")).rejects.toThrow("Unknown agent");
+		await expect(router.resolve("agent://NoSuchAgent", { session })).rejects.toThrow();
+	});
 });

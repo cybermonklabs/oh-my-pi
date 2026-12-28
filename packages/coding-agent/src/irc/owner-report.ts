@@ -13,6 +13,7 @@
 
 import { logger } from "@oh-my-pi/pi-utils";
 import type { IrcSessionName } from "@oh-my-pi/pi-tui/tools/irc";
+import type { ResultClaim } from "../async/job-manager";
 import { AgentRegistry, refInstanceId } from "../registry/agent-registry";
 import { addressedRecord } from "../registry/persisted-agents";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
@@ -160,14 +161,14 @@ export interface UnconfirmedOwnerReportOptions {
 	sequence?: number;
 	/** Session-instance id of the reporting agent's conversation: the sender. */
 	fromInstance?: string;
-	/**
-	 * Asked before each send of {@link sendUnconfirmedOwnerReport}: false once the report's result reached the owner
-	 * another way (a `wait` took it from the job that carries it), and nothing more is sent. Absent: always owed.
-	 */
-	owed?: () => boolean;
-	/** Called once the report is delivered: the job that carries its result records that the owner has it. */
-	onDelivered?: () => void;
 }
+
+/**
+ * The report an unconfirmed owner report sends: its text, for a wake turn's report that no job carries, or the claim
+ * on the settled result of the job that carries it (`AsyncJobManagerApi.claimResult`, route `report`), whose payload
+ * is the text: the completed job's result, else its error.
+ */
+export type OwnerReportSource = string | (() => ResultClaim);
 
 /**
  * The IRC send of an owner report. It asks nothing (`wakeRelay`), so the owner's turn does not answer it back.
@@ -211,20 +212,32 @@ const REFUSED_REPORT_RESENDS = 8;
 
 /**
  * Sends {@link unconfirmedOwnerReport} to the conversation that holds the owner's name, in words true for it. A
- * refusal by the session that holds the name delivered and kept nothing (it was changing conversation): the report
- * is sent again once that change ends, to the conversation that holds the name then, unless its result reached the
- * owner another way meanwhile (`owed`). A delivered report is recorded (`onDelivered`), so the job that carries its
- * result never hands it over a second time. Any other failed send is logged: the report has no other route.
+ * report of a job's result first takes the claim on that result, once, before it builds its message: a result another
+ * route claimed first (a `wait`, a kill, a delivery) is not sent, and while the report holds the claim no other route
+ * hands the result over. A refusal by the session that holds the name delivered and kept nothing (it was changing
+ * conversation): the report is sent again once that change ends, to the conversation that holds the name then,
+ * still under the claim. A delivered report keeps the claim for good; one that fails for good hands it back, and is
+ * logged: the report has no other route.
  */
 export async function sendUnconfirmedOwnerReport(
 	agentId: string,
 	ownerId: string,
-	report: string,
+	report: OwnerReportSource,
 	options: UnconfirmedOwnerReportOptions = {},
 ): Promise<void> {
+	let claim: Extract<ResultClaim, { won: true }> | undefined;
+	let delivered = false;
 	try {
+		let text: string;
+		if (typeof report === "string") {
+			text = report;
+		} else {
+			const taken = report();
+			if (!taken.won) return;
+			claim = taken;
+			text = taken.payload.text ?? taken.payload.error ?? "";
+		}
 		for (let resends = 0; ; resends++) {
-			if (!stillOwed(agentId, ownerId, options)) return;
 			// The instance a send to the name is addressed to now, read as the bus reads it (`IrcBus.send`).
 			const ref = options.conversation !== undefined ? addressedRecord(AgentRegistry.global(), ownerId) : undefined;
 			const holder = refInstanceId(ref);
@@ -234,10 +247,10 @@ export async function sendUnconfirmedOwnerReport(
 					? await holdsEntryOf(ref?.session, asked.entryId)
 					: undefined;
 			const receipt = await IrcBus.global().send(
-				unconfirmedOwnerReport(agentId, ownerId, report, options, holder, holdsAsk),
+				unconfirmedOwnerReport(agentId, ownerId, text, options, holder, holdsAsk),
 			);
 			if (receipt.outcome !== "failed") {
-				recordDelivery(agentId, ownerId, options);
+				delivered = true;
 				return;
 			}
 			if (resends >= REFUSED_REPORT_RESENDS || !isInstanceChangedRefusal(receipt)) {
@@ -257,6 +270,16 @@ export async function sendUnconfirmedOwnerReport(
 			to: ownerId,
 			error: error instanceof Error ? error.message : String(error),
 		});
+	} finally {
+		try {
+			claim?.settle(delivered);
+		} catch (error) {
+			logger.warn("Owner report could not settle its claim on the job's result", {
+				from: agentId,
+				to: ownerId,
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
 	}
 }
 
@@ -277,33 +300,6 @@ async function holdsEntryOf(
 			error: error instanceof Error ? error.message : String(error),
 		});
 		return undefined;
-	}
-}
-
-/** Whether the report is still owed (`options.owed`); a check that throws counts as owed: it has no other route. */
-function stillOwed(agentId: string, ownerId: string, options: UnconfirmedOwnerReportOptions): boolean {
-	try {
-		return options.owed?.() ?? true;
-	} catch (error) {
-		logger.warn("Unconfirmed owner report could not check its job", {
-			from: agentId,
-			to: ownerId,
-			error: error instanceof Error ? error.message : String(error),
-		});
-		return true;
-	}
-}
-
-/** Calls `options.onDelivered`; a failure is logged, as the report itself was delivered. */
-function recordDelivery(agentId: string, ownerId: string, options: UnconfirmedOwnerReportOptions): void {
-	try {
-		options.onDelivered?.();
-	} catch (error) {
-		logger.warn("Delivered owner report could not be recorded on its job", {
-			from: agentId,
-			to: ownerId,
-			error: error instanceof Error ? error.message : String(error),
-		});
 	}
 }
 

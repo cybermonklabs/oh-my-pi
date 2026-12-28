@@ -326,10 +326,24 @@ it("sends a result a worker's delivery sink refuses during the owner's /new agai
 	const manager = new AsyncJobManager({});
 	const main = parentSession(manager);
 	const spawner = conversationOf(main)!;
-	// Main's side of the worker's manager: it hands the worker's sink wrapper out, as main would call it.
+	// Main's side of the worker's manager: it hands the worker's sink wrapper out, as main would call it, and holds the
+	// result's claim, which the worker's report takes before it sends and settles once it is delivered.
 	let wrapper: WireDeliverySink | undefined;
+	const claims: Array<{ route: string; registration: string | undefined }> = [];
+	const settled: boolean[] = [];
 	const remote = {
 		callSync: (method: string, ...args: unknown[]) => {
+			if (method === "claimResult") {
+				const [ref, claimant] = args as [{ registration: string | undefined }, { route: string }];
+				claims.push({ route: claimant.route, registration: ref.registration });
+				return claims.length === 1
+					? { won: true, payload: { text: marker }, registration: "worker-row" }
+					: { won: false, reason: "reporting" };
+			}
+			if (method === "settleResultClaim") {
+				settled.push(args[1] as boolean);
+				return undefined;
+			}
 			if (method !== "registerDeliverySink") throw new Error(`unexpected call ${method}`);
 			wrapper = args[1] as WireDeliverySink;
 			return async () => {};
@@ -372,6 +386,10 @@ it("sends a result a worker's delivery sink refuses during the owner's /new agai
 		expect(toParent.sends).toHaveLength(2);
 		// The sink of the conversation the owner runs now never took the result.
 		expect(delivered).toEqual([]);
+		// The report took the result's claim on main once, before its first send, held it across the resend, and
+		// settled it as delivered once it arrived.
+		expect(claims).toEqual([{ route: "report", registration: "worker-row" }]);
+		expect(settled).toEqual([true]);
 	} finally {
 		transition.release();
 		await manager.dispose({ timeoutMs: 1_000 });

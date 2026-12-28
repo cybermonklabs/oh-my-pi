@@ -57,14 +57,23 @@ interface WaitWindow {
 	deadlineAt: number;
 }
 
-/** `jobs` without those bound to another session instance than `self`'s (`AsyncJob.ownerInstanceId`). */
-function forCallerInstance<T extends { ownerInstanceId?: string }>(
+/**
+ * `jobs` without those that are not the conversation of `self`'s: bound to another session instance
+ * (`AsyncJob.ownerInstanceId`), or asked for by a turn a leaf move took off its branch (`OwnerConversation.entryId`;
+ * a handle that cannot place the entry keeps the job, and the result's claim checks it again where it can).
+ */
+function forCallerInstance<T extends Pick<AsyncJob, "ownerInstanceId" | "ownerConversation">>(
 	jobs: T[],
 	self: AgentSessionHandle | undefined,
 ): T[] {
 	const instanceId = self?.instanceId;
-	if (instanceId === undefined) return jobs;
-	return jobs.filter(job => job.ownerInstanceId === undefined || job.ownerInstanceId === instanceId);
+	return jobs.filter(job => {
+		if (instanceId !== undefined && job.ownerInstanceId !== undefined && job.ownerInstanceId !== instanceId) {
+			return false;
+		}
+		const entryId = job.ownerConversation?.entryId;
+		return entryId === undefined || self?.holdsEntry?.(entryId) !== false;
+	});
 }
 
 /** Registrations of `ownerId`'s jobs that have already settled: results a call starting now does not hand over. */
@@ -98,7 +107,7 @@ function answerJobs(
 				asked.includes(job.agentId) &&
 				(instanceId === undefined || job.ownerInstanceId === undefined || job.ownerInstanceId === instanceId) &&
 				!(job.registration !== undefined && settled?.has(job.registration)) &&
-				!manager.isJobResultConsumed(job.id),
+				manager.resultClaimHolder(job.id) === undefined,
 		);
 }
 

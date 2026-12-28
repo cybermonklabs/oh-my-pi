@@ -36,6 +36,7 @@ import type {
 	AsyncJobReapResult,
 	AsyncJobRegistrationRef,
 	AsyncJobRegisterOptions,
+	AsyncJobResultRef,
 	AsyncJobRun,
 	AsyncJobRunContext,
 	AsyncJobRunResult,
@@ -43,6 +44,11 @@ import type {
 	DeliverySinkOptions,
 	OwnerConversationBinding,
 	PublishSettledOptions,
+	ResultClaim,
+	ResultClaimant,
+	ResultClaimHolder,
+	ResultInspection,
+	ResultViewer,
 } from "../../async/job-manager";
 import { DELIVERY_REFUSED, reportUndeliveredOwnerResult, sinkTakesJob } from "../../async/job-manager";
 import { logger } from "@oh-my-pi/pi-utils";
@@ -52,6 +58,7 @@ import {
 	type AsyncJobManagerProtocol,
 	type AsyncJobWire,
 	fromWireSignal,
+	type ResultClaimWire,
 	type JobFeedDelta,
 	type JobFeedSource,
 	toWireReason,
@@ -436,13 +443,41 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 		return this.#remote.callSync("isJobResultConsumed", jobId);
 	}
 
-	/** Asked on main, which holds the row: a report a worker's sink sent records its delivery there. */
-	consumeReportedResult(ref: AsyncJobRegistrationRef): boolean {
-		return this.#remote.callSync("consumeReportedResult", ref);
+	/**
+	 * Taken on main, which holds the row and every claim, by one synchronous call. Whether the claimant's branch
+	 * still holds the asking turn is read here first, on the claimant's own thread, where its branch is: the
+	 * thread does nothing else until main answers, so that read and main's compare-and-set act as one step.
+	 */
+	claimResult(ref: AsyncJobResultRef, claimant: ResultClaimant): ResultClaim {
+		if (claimant.route !== "report" && claimant.holdsEntry) {
+			const entryId = this.getJob(ref.id)?.ownerConversation?.entryId;
+			if (entryId !== undefined && !claimant.holdsEntry(entryId)) return { won: false, reason: "left" };
+		}
+		const wire: ResultClaimWire = this.#remote.callSync("claimResult", ref, {
+			route: claimant.route,
+			instanceId: claimant.instanceId,
+			...(claimant.holder !== undefined ? { holder: claimant.holder } : {}),
+		});
+		if (!wire.won) return wire;
+		const settled: AsyncJobResultRef = { id: ref.id, registration: wire.registration };
+		return { won: true, payload: wire.payload, settle: delivered => this.settleResultClaim(settled, delivered) };
 	}
 
-	isJobResultReported(jobId: string): boolean {
-		return this.#remote.callSync("isJobResultReported", jobId);
+	settleResultClaim(ref: AsyncJobResultRef, delivered: boolean): void {
+		this.#remote.callSync("settleResultClaim", ref, delivered);
+	}
+
+	/** Read on main, as {@link claimResult} is; the asking turn is checked here first, on the viewer's thread. */
+	inspectResult(ref: AsyncJobResultRef, viewer: ResultViewer): ResultInspection {
+		if (viewer.holdsEntry) {
+			const entryId = this.getJob(ref.id)?.ownerConversation?.entryId;
+			if (entryId !== undefined && !viewer.holdsEntry(entryId)) return { visible: false, reason: "left" };
+		}
+		return this.#remote.callSync("inspectResult", ref, { instanceId: viewer.instanceId });
+	}
+
+	resultClaimHolder(jobId: string): ResultClaimHolder | undefined {
+		return this.#remote.callSync("resultClaimHolder", jobId);
 	}
 
 	cancelAll(filter?: AsyncJobFilter, reason?: unknown): void {
@@ -476,15 +511,16 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 				const row = job ? this.#row(job) : undefined;
 				// The conversation check runs here, on the sink's own thread, where its conversation is known: a job
 				// bound to an owner instance goes to that instance only, while its branch holds the turn that asked
-				// (`sinkTakesJob` in the job manager). A result it refuses goes to the owner's name by IRC, marked, as
-				// the job manager does with one it refuses; main does not count it delivered, and the report
-				// consumes it on main's row once it is delivered.
+				// (`sinkTakesJob` in the job manager). A result it refuses goes to the owner's name by IRC, marked, from
+				// this thread, as the job manager sends one it refuses itself: the report takes the result's claim on
+				// main's row first (`claimResult`, one synchronous call), so no other route hands it over meanwhile.
+				// Main neither counts the result delivered nor sends it again.
 				if (row && !sinkTakesJob(row, options)) {
 					logger.warn("Async job delivery refused: the owner's name holds another conversation", {
 						jobId,
 						ownerId,
 					});
-					reportUndeliveredOwnerResult({ ...row, ownerId: row.ownerId ?? ownerId }, text, this);
+					reportUndeliveredOwnerResult({ ...row, ownerId: row.ownerId ?? ownerId }, this);
 					return DELIVERY_REFUSED;
 				}
 				return sink(jobId, text, row);

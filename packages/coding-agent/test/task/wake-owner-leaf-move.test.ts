@@ -13,11 +13,14 @@ import { type } from "@oh-my-pi/omptype";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { IrcBus, type IrcSend } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { conversationOf, type OwnerConversation, sessionNameOf } from "@oh-my-pi/pi-coding-agent/irc/owner-report";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { attachIrcWakeTurnMonitor } from "@oh-my-pi/pi-coding-agent/task/executor";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
 import { YieldTool } from "@oh-my-pi/pi-coding-agent/tools/yield";
 import type { IrcDeliveryReceipt } from "@oh-my-pi/pi-tui/tools/irc";
 import { withTimeout } from "@oh-my-pi/pi-utils";
@@ -271,3 +274,52 @@ it.each(["spawned", "asked"] as const)(
 		}
 	},
 );
+
+it("gives a bare wait in the branch a leaf move took past the asking prompt nothing of the report, which arrives marked", async () => {
+	const manager = new AsyncJobManager({});
+	const main = await parentSession(manager);
+	const reports = reportsToParent();
+	await promptAndSettle(main, firstPrompt);
+	const { live, go } = await ask(manager, main, "asked");
+	// The owner's IRC admission holds the report while the wait reads the job.
+	const entered = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const admit = main.deliverIrcMessage.bind(main);
+	vi.spyOn(main, "deliverIrcMessage").mockImplementation(async message => {
+		if (message.wakeRelay && message.body.includes(marker)) {
+			entered.resolve();
+			await release.promise;
+		}
+		return admit(message);
+	});
+	try {
+		const original = main.instanceId;
+		const moved = await main.navigateTree(promptEntry(main, firstPrompt), { origin: "outside" });
+		expect(moved.cancelled).toBe(false);
+		await promptAndSettle(main, laterPrompt);
+		expect(main.instanceId).toBe(original);
+		expect(JSON.stringify(main.agent.state.messages)).not.toContain(firstPrompt);
+		go.resolve();
+		await withTimeout(entered.promise, 5_000, "the real wake report never reached IRC admission");
+		const tools = {
+			getAgentSession: () => main,
+			getAgentId: () => parent,
+			asyncJobManager: manager,
+			agentRegistry: AgentRegistry.global(),
+			settings: Settings.isolated({ "launch.enabled": false }),
+		} as unknown as ToolSession;
+		const waited = await new WaitTool(tools).execute("wait", {});
+		release.resolve();
+		await settle(live, manager, main, reports);
+		const { marked, unmarked } = seenBy(main);
+		expect({
+			waitHasReport: JSON.stringify(waited.content).includes(marker),
+			marked: marked.length,
+			unmarked,
+		}).toEqual({ waitHasReport: false, marked: 1, unmarked: 0 });
+	} finally {
+		release.resolve();
+		go.resolve();
+		await manager.dispose({ timeoutMs: 1_000 });
+	}
+}, 20_000);

@@ -25,6 +25,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { logger, prompt, Snowflake } from "@oh-my-pi/pi-utils";
+import { callerConversation } from "../async/job-control";
 import type { AsyncJob, AsyncJobManagerApi, AsyncJobRunResult } from "../async/job-manager";
 import { validateAgentAccountPools } from "../config/account-pools";
 import { resolveAgentModelSelection } from "../config/model-resolver";
@@ -1050,16 +1051,32 @@ export class VibeSessionRegistry {
 			if (jobId) snapshots.push({ record, jobId });
 		}
 
+		const anySettled = (): boolean =>
+			snapshots.some(({ jobId }) => {
+				const job = manager.getJob(jobId);
+				return job !== undefined && job.status !== "running";
+			});
+		// Each settled turn's result is this wait's only through the claim it takes on it, one compare-and-set
+		// against every other route that hands a result over; a later wait on the same session reads its claim again.
+		const caller = callerConversation(session);
 		const collectSettled = (): VibeWaitOutcome["settled"] => {
 			const settled: VibeWaitOutcome["settled"] = [];
 			for (const { record, jobId } of snapshots) {
 				const job = manager.getJob(jobId);
 				if (!job || job.status === "running") continue;
+				const claim = manager.claimResult(
+					{ id: job.id, registration: job.registration },
+					{ route: "snapshot", ...caller, holder: `vibe:${record.id}` },
+				);
 				settled.push({
 					id: record.id,
 					jobId,
 					status: job.status,
-					resultText: job.resultText ?? job.errorText ?? "(no output)",
+					resultText: claim.won
+						? (claim.payload.text ?? claim.payload.error ?? "(no output)")
+						: claim.reason === "empty"
+							? "(no output)"
+							: `(result not handed over here: ${claim.reason})`,
 				});
 			}
 			return settled;
@@ -1072,7 +1089,7 @@ export class VibeSessionRegistry {
 		}
 
 		let waitEndedByTimeout = false;
-		if (runningJobs.length > 0 && collectSettled().length === 0) {
+		if (runningJobs.length > 0 && !anySettled()) {
 			const timeoutMs = Math.max(1, Math.trunc(args.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS));
 			const watchedJobIds = runningJobs.map(job => job.id);
 			manager.watchJobs(watchedJobIds);
@@ -1104,7 +1121,6 @@ export class VibeSessionRegistry {
 		}
 
 		const settled = collectSettled();
-		manager.consumeJobResults(settled.map(entry => entry.jobId));
 		// Current in-flight state, independent of the snapshot: a session whose
 		// watched turn settled may already be mid queued follow-up.
 		const stillRunning = watched.filter(record => record.turn !== undefined).map(record => record.id);

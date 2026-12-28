@@ -4,7 +4,9 @@ import { formatBytes, logger, sanitizeText, truncate } from "@oh-my-pi/pi-utils"
 import type { AsyncJob } from "../async";
 import {
 	agentStaleNote,
+	callerConversation,
 	cancelAgentRegistration,
+	describeHiddenResult,
 	executeCancel,
 	runningAgentsOutsideJobs,
 	runningTaskProgressSuffix,
@@ -225,12 +227,26 @@ export class ProcProtocolHandler implements ProtocolHandler {
 			);
 		}
 		if (job) {
-			const snapshot = snapshotJobs(session, [job])[0];
+			// An inspect, not a delivery: the caller's conversation sees the settled result and its delivery stays as
+			// it was. Another conversation of the caller's name, or one that moved its leaf back past the turn that
+			// asked, sees the status and where the full result stays readable, never the result.
+			const inspection =
+				job.status === "running"
+					? undefined
+					: session.asyncJobManager?.inspectResult(
+							{ id: job.id, registration: job.registration },
+							callerConversation(session),
+						);
+			const payload = inspection?.visible ? inspection.payload : undefined;
+			const snapshot = snapshotJobs(session, [job], payload ? new Map([[job.id, payload]]) : undefined)[0];
 			const lines = [
 				`${job.id} [${job.type}] — ${job.status} — ${job.intent ? `${job.intent} — ` : ""}${job.label}${runningTaskProgressSuffix(snapshot, { duration: true })}`,
 			];
-			if (job.resultText) lines.push(job.resultText);
-			if (job.errorText) lines.push(`Error: ${job.errorText}`);
+			if (payload?.text) lines.push(payload.text);
+			if (payload?.error) lines.push(`Error: ${payload.error}`);
+			if (inspection?.visible === false && (inspection.reason === "moved" || inspection.reason === "left")) {
+				lines.push(describeHiddenResult(job, inspection.reason));
+			}
 			if (job.status === "running") {
 				const details = job.latestDetails;
 				if (typeof details?.output === "string") lines.push(details.output);

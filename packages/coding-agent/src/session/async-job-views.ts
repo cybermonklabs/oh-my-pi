@@ -5,6 +5,7 @@
  * root manager to the child's agent id.
  */
 import type { AsyncJob, AsyncJobManagerApi } from "../async";
+import type { ResultViewer } from "../async/job-manager";
 import type { JobWidgetRegistry } from "../job-widgets/types";
 import { AgentRegistry } from "../registry/agent-registry";
 import type { JobWidgetEntry } from "@oh-my-pi/pi-tui/tools/job-widget";
@@ -139,12 +140,17 @@ export function requestJobTreeCaptions(manager: AsyncJobManagerApi, rootId: stri
 /**
  * One async job in `rootId`'s tree (see {@link asyncJobTree}): its command,
  * live pids, exit status and output. Undefined when the job is unknown, owned
- * outside the tree, or evicted.
+ * outside the tree, or evicted. A settled job's output is its result only as an
+ * inspect shows it (`AsyncJobManagerApi.inspectResult`), which leaves its
+ * delivery as it was: a job of `rootId`'s own shows it only to the conversation
+ * `conversation` names when that is the one it is bound to, with its asking
+ * turn still on the branch; a descendant's job, to every viewer of the tree.
  */
 export function inspectAsyncJob(
 	manager: AsyncJobManagerApi,
 	rootId: string | undefined,
 	id: string,
+	conversation: ResultViewer,
 ): AsyncJobInspection | undefined {
 	const job = manager.getJob(id);
 	if (!job || job.foreground || !inJobTree(job, rootId, jobTreeParents(manager))) return undefined;
@@ -152,7 +158,16 @@ export function inspectAsyncJob(
 	const reported = typeof details?.exitCode === "number" ? details.exitCode : undefined;
 	// Bash reports only non-zero exits; a completed command exited 0.
 	const exitCode = reported ?? (job.type === "bash" && job.status === "completed" ? 0 : undefined);
-	const output = job.status === "running" ? job.progressText : (job.resultText ?? job.errorText ?? job.progressText);
+	const inspection =
+		job.status === "running"
+			? undefined
+			: manager.inspectResult(
+					{ id: job.id, registration: job.registration },
+					job.ownerId === rootId ? conversation : { instanceId: undefined, holdsEntry: undefined },
+				);
+	const output = inspection?.visible
+		? (inspection.payload.text ?? inspection.payload.error ?? job.progressText)
+		: job.progressText;
 	return {
 		command: job.process?.command,
 		cwd: job.process?.cwd,

@@ -638,6 +638,7 @@ describe("AgentSession owner-routed async delivery", () => {
 			jobId: "SchemaProbe",
 			result: "done",
 			job,
+			structured: job.structured,
 			durationMs: 1000,
 			epoch: 0,
 		};
@@ -675,6 +676,7 @@ describe("AgentSession owner-routed async delivery", () => {
 			jobId: "Foo-t1-2",
 			result: "done",
 			job,
+			structured: job.structured,
 			durationMs: 1000,
 			epoch: 0,
 		};
@@ -895,6 +897,7 @@ describe("AgentSession owner-routed async delivery", () => {
 			jobId: "SchemaProbe",
 			result: "done",
 			job,
+			structured: job.structured,
 			durationMs: 1000,
 			epoch: 0,
 		};
@@ -932,6 +935,7 @@ describe("AgentSession owner-routed async delivery", () => {
 			jobId: "SchemaProbe",
 			result: "done",
 			job,
+			structured: job.structured,
 			durationMs: 1000,
 			epoch: 0,
 		};
@@ -960,6 +964,7 @@ describe("AgentSession owner-routed async delivery", () => {
 			jobId: "DeadStream",
 			result: "failed",
 			job,
+			structured: job.structured,
 			durationMs: 1000,
 			epoch: 0,
 		};

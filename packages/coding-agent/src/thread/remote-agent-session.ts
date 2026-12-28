@@ -866,7 +866,10 @@ export class RemoteAgentSession implements AgentViewSession {
 	}
 
 	inspectAsyncJob(id: string): AsyncJobInspection | undefined {
-		return this.#asyncJobs ? inspectAsyncJob(this.#asyncJobs, this.agentId, id) : undefined;
+		// The session's branch is on its own thread: the inspect checks the instance alone, not the asking turn.
+		return this.#asyncJobs
+			? inspectAsyncJob(this.#asyncJobs, this.agentId, id, { instanceId: this.instanceId, holdsEntry: undefined })
+			: undefined;
 	}
 
 	cancelAsyncJob(id: string): boolean {

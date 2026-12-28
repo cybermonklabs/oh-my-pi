@@ -38,6 +38,11 @@ export interface AsyncResultEntry {
 	jobId: string;
 	result: string;
 	job: AsyncJob | undefined;
+	/**
+	 * The job's structured output, from the claim the injection took on its result (`AsyncJobManagerApi.claimResult`,
+	 * route `delivery`): the message reads no result from the job row.
+	 */
+	structured?: AsyncJob["structured"];
 	durationMs: number | undefined;
 	/**
 	 * Owning session's async-delivery generation at enqueue time. A session
@@ -127,7 +132,7 @@ function commandIdentity(command: string): string {
 export function buildAsyncResultBatchMessage(entries: AsyncResultEntry[]): CustomMessage<AsyncResultDetails> | null {
 	if (entries.length === 0) return null;
 	const jobs = entries.map(entry => {
-		const structured = entry.job?.structured;
+		const structured = entry.structured;
 		const hasStructuredData = structured ? Object.hasOwn(structured, "data") : false;
 		const structuredJson = structured && structured.status !== "valid" ? renderStructuredJson(structured) : undefined;
 		// The job manager disambiguates a requested job id when it collides

@@ -12,12 +12,15 @@ import {
 	type AsyncJobManagerApi,
 	type AsyncJobType,
 	agentProgress,
+	type JobResultPayload,
+	type ResultClaimHolder,
+	type ResultRefusal,
+	type ResultViewer,
 } from "./job-manager";
 
 import { renderStructuredJson, structuredStatusLabel, taskAgentHandles } from "../session/async-job-delivery";
 import { plainTurnAbortReason } from "../session/exit-diagnostics";
 import { USER_INTERRUPT_LABEL } from "../session/messages";
-import type { StructuredSubagentOutput } from "@oh-my-pi/pi-tui/tools/task";
 import { parseConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 
 import type { ToolSession } from "../tools";
@@ -51,8 +54,9 @@ export function visibleJobs(manager: AsyncJobManagerApi, ids: string[], ownerId:
 /**
  * Settled jobs owned by `ownerId` whose completion was accepted but has not
  * reached the owner yet: delivery queued or awaiting yield-queue injection,
- * dead-lettered, or skipped while a `wait` watched it. Consumed, acknowledged,
- * and currently watched results are excluded.
+ * dead-lettered, or skipped while a `wait` watched it. A result some route
+ * holds the claim on (taken by a snapshot or a delivery, or on its way as a
+ * marked owner report), acknowledged, or currently watched is excluded.
  */
 export function undeliveredJobs(manager: AsyncJobManagerApi, ownerId: string | undefined): AsyncJob[] {
 	return manager
@@ -60,9 +64,20 @@ export function undeliveredJobs(manager: AsyncJobManagerApi, ownerId: string | u
 		.filter(
 			job =>
 				(job.status === "completed" || job.status === "failed") &&
-				!manager.isJobResultConsumed(job.id) &&
+				manager.resultClaimHolder(job.id) === undefined &&
 				!manager.isDeliverySuppressed(job.id),
 		);
+}
+
+/**
+ * The conversation a tool call of `session` hands results to or shows them in: its session instance, and whether its
+ * branch still holds an entry (`AgentSessionHandle.holdsEntry`; a handle of a session homed on another thread has
+ * none, and every entry counts as held there).
+ */
+export function callerConversation(session: ToolSession): ResultViewer {
+	const self = session.getAgentSession?.();
+	const holdsEntry = self?.holdsEntry?.bind(self);
+	return { instanceId: self?.instanceId, holdsEntry };
 }
 
 /**
@@ -163,19 +178,27 @@ interface TrackedJobLike {
 	startTime: number;
 	endTime?: number;
 	latestDetails?: AsyncJobDetails;
-	resultText?: string;
-	errorText?: string;
-	structured?: StructuredSubagentOutput;
+	/** See {@link AsyncJob.registration}. */
+	registration?: string;
 	/** See {@link AsyncJob.agentOutputPublished}. */
 	agentOutputPublished?: boolean;
 }
 
-export function snapshotJobs(session: ToolSession, jobs: TrackedJobLike[]): JobSnapshot[] {
+/**
+ * Snapshots of `jobs` as the caller reads them now. A settled job's result is in its snapshot only when `payloads`
+ * holds it: what the caller's claim on it returned (`wait`, a kill), or its inspection (`proc://<id>`). No snapshot
+ * reads a result from its row.
+ */
+export function snapshotJobs(
+	session: ToolSession,
+	jobs: TrackedJobLike[],
+	payloads?: ReadonlyMap<string, JobResultPayload>,
+): JobSnapshot[] {
 	const now = Date.now();
 	return jobs.map(j => {
 		const current = session.asyncJobManager?.getJob(j.id);
 		const latest = current ?? j;
-		const resultConsumed = session.asyncJobManager?.isJobResultConsumed(latest.id) === true;
+		const payload = payloads?.get(latest.id);
 		let resolvedModel: string | undefined;
 		const exitCode = typeof latest.latestDetails?.exitCode === "number" ? latest.latestDetails.exitCode : undefined;
 		let resolvedModelIdentity: string | undefined;
@@ -223,6 +246,8 @@ export function snapshotJobs(session: ToolSession, jobs: TrackedJobLike[]): JobS
 		}
 		const running = latest.status === "running";
 		const widget = current ? session.asyncJobManager?.widgets?.view(current) : undefined;
+		// A running job's output metadata is progress; a settled job's is part of its result.
+		const meta = running ? latest.latestDetails?.meta : payload?.meta;
 		return {
 			id: latest.id,
 			type: latest.type,
@@ -244,13 +269,15 @@ export function snapshotJobs(session: ToolSession, jobs: TrackedJobLike[]): JobS
 			...(contextTokens !== undefined && running ? { contextTokens } : {}),
 			...(contextWindow !== undefined && running ? { contextWindow } : {}),
 			...(widget ? { widget } : {}),
-			...(!resultConsumed && latest.resultText ? { resultText: latest.resultText } : {}),
-			...(!resultConsumed && latest.errorText ? { errorText: latest.errorText } : {}),
-			...(!resultConsumed && latest.latestDetails?.meta ? { meta: latest.latestDetails.meta } : {}),
-			...(!resultConsumed && latest.structured ? { structured: latest.structured } : {}),
+			...(payload?.text ? { resultText: payload.text } : {}),
+			...(payload?.error ? { errorText: payload.error } : {}),
+			...(meta ? { meta } : {}),
+			...(payload?.structured ? { structured: payload.structured } : {}),
 			// A settled job's result hands over its subagents' results too (a work pool's workers): a `wait` or a kill
-			// that lists the job carries them, or `omp --restore` reads the owner as still waiting on them.
-			...(!running && latest.latestDetails?.agentResults ? { agentResults: latest.latestDetails.agentResults } : {}),
+			// that takes the job's result carries them, or `omp --restore` reads the owner as still waiting on them.
+			...(!running && payload && latest.latestDetails?.agentResults
+				? { agentResults: latest.latestDetails.agentResults }
+				: {}),
 			...(latest.type === "task" ? { agentUrlId: current?.agentId ?? latest.id } : {}),
 			...(latest.agentOutputPublished !== undefined ? { agentOutputPublished: latest.agentOutputPublished } : {}),
 		};
@@ -317,25 +344,62 @@ export interface JobResultOptions {
 	 */
 	startedAtMs?: number;
 	/**
-	 * The calling conversation's session instance. A job whose row binds it to another conversation of the
-	 * caller's name ({@link AsyncJob.ownerInstanceId}; a rebind can move a wake job there while a `wait` watches
-	 * it) is not the caller's: the snapshot neither reports nor consumes its result, which stays for that
-	 * conversation's delivery, and says only that the job moved. Absent: every job is the caller's.
+	 * The calling conversation's session instance (a `wait` passes the one it started in). A job whose row binds it
+	 * to another conversation of the caller's name ({@link AsyncJob.ownerInstanceId}; a rebind can move a wake job
+	 * there while a `wait` watches it) is not the caller's: the snapshot neither reports nor claims its result, which
+	 * stays for that conversation, and says only that the job moved. Absent: the instance of the caller's session
+	 * now (`callerConversation`), so a kill from a replacement conversation after `/new` takes nothing of the prior
+	 * one's.
 	 */
 	instanceId?: string;
 }
 
 /**
- * The line for a job that moved to another conversation of the caller's name. It names that conversation's session
- * only when the job's binding names it.
+ * Whose `row`'s result is, when it is not the caller's conversation's: another conversation of the caller's name
+ * (`moved`, naming that conversation's session only when the job's binding names it), or a turn a leaf move took
+ * off this conversation's branch (`left`).
  */
-function describeMovedJob(row: AsyncJob): string {
+function awayFromCaller(row: Pick<AsyncJob, "id" | "type" | "ownerConversation">, reason: "moved" | "left"): string {
+	if (reason === "left") {
+		return `\`${row.id}\` [${row.type}] was asked for by a turn this conversation moved its leaf back past.`;
+	}
 	const { sessionId, title } = row.ownerConversation ?? {};
 	const session = sessionId ? ` (session ${sessionId}${title ? `, "${title}"` : ""})` : "";
-	return (
-		`\`${row.id}\` [${row.type}] moved to another conversation under your name${session}. ` +
-		"Its result goes to that conversation as its task result, not to this conversation."
-	);
+	return `\`${row.id}\` [${row.type}] moved to another conversation under your name${session}.`;
+}
+
+/**
+ * The line for a job whose result is not the caller's conversation's ({@link awayFromCaller}), with where its result
+ * went: as `holder`, the claim's holder before this call, says it went, else where it goes.
+ */
+export function describeMovedJob(
+	row: Pick<AsyncJob, "id" | "type" | "ownerConversation">,
+	reason: "moved" | "left",
+	holder: ResultClaimHolder | undefined,
+): string {
+	let went: string;
+	if (holder === "reported") went = "Its result was already reported to your name by IRC message; not repeated here.";
+	else if (holder === "reporting") went = "Its result is on its way to your name as an IRC report; not repeated here.";
+	else if (holder !== undefined) went = "Its result was already delivered or recovered; not repeated here.";
+	else if (reason === "left")
+		went = "Its result reaches you as a marked report, not as this conversation's task result.";
+	else went = "Its result goes to that conversation as its task result, not to this conversation.";
+	return `${awayFromCaller(row, reason)} ${went}`;
+}
+
+/**
+ * What `proc://<id>` shows a conversation in place of a settled result that is not its ({@link awayFromCaller}):
+ * the status only, and for a task where its full result stays readable (`agent://`, `history://`), whatever became
+ * of its delivery (a report that failed for good leaves it there alone).
+ */
+export function describeHiddenResult(
+	row: Pick<AsyncJob, "id" | "type" | "ownerConversation" | "agentId">,
+	reason: "moved" | "left",
+): string {
+	const away = `${awayFromCaller(row, reason)} This conversation sees its status only.`;
+	if (row.type !== "task") return away;
+	const agentId = row.agentId ?? row.id;
+	return `${away} Its full result stays readable at agent://${agentId} and history://${agentId}.`;
 }
 
 /**
@@ -367,13 +431,14 @@ function describeDelivery(
 	job: JobSnapshot,
 	op: "wait" | "cancel" | "jobs",
 	options: JobResultOptions,
-	consumedBefore: "delivered" | "reported" | undefined,
+	heldBefore: ResultClaimHolder | undefined,
 	deliverySuperseded: boolean,
 	watchedByWait: boolean,
 ): string {
 	// A result a marked owner report carried (`reportUndeliveredOwnerResult`) is in the transcript as that message.
-	if (consumedBefore === "reported") return "Delivery: already reported to you by IRC message; not repeated here.";
-	if (consumedBefore === "delivered") return "Delivery: already delivered or recovered.";
+	if (heldBefore === "reported") return "Delivery: already reported to you by IRC message; not repeated here.";
+	if (heldBefore === "reporting") return "Delivery: on its way to you as an IRC report; not repeated here.";
+	if (heldBefore !== undefined) return "Delivery: already delivered or recovered.";
 	if (options.settledAtEntry === undefined) {
 		if (watchedByWait) return "Delivery: delivered directly to wait.";
 	} else if (!options.settledAtEntry.has(job.id)) {
@@ -412,39 +477,58 @@ export function buildJobResult(
 		seen.add(j.id);
 		return true;
 	});
-	const snapshot = snapshotJobs(session, uniqueJobs);
-	// The jobs bound now to another conversation than the caller's: a wake job that another conversation of its
-	// owner's name asked for after it was bound (`AsyncJobManagerApi.rebindOwnerConversation`). Read after the
-	// snapshot: a job it saw settled was bound for good by then (a wake turn rebinds its job, if at all, before it
-	// settles it), so this read names the conversation its result is for. A running job can still move, but the
-	// snapshot takes nothing of a running job.
-	const { instanceId } = options;
-	const moved =
-		instanceId === undefined
-			? []
-			: snapshot.flatMap(job => {
-					const row = manager.getJob(job.id);
-					return row?.ownerInstanceId !== undefined && row.ownerInstanceId !== instanceId ? [row] : [];
-				});
-	const jobResults = snapshot.filter(job => !moved.some(row => row.id === job.id));
-	// How each result reached its owner before this snapshot: delivered (or recovered), or reported by message.
-	const consumedBefore = new Map<string, "delivered" | "reported">();
-	for (const job of jobResults) {
-		if (manager.isJobResultConsumed(job.id)) {
-			consumedBefore.set(job.id, manager.isJobResultReported(job.id) ? "reported" : "delivered");
-		}
+	const caller = callerConversation(session);
+	const viewer: ResultViewer = { instanceId: options.instanceId ?? caller.instanceId, holdsEntry: caller.holdsEntry };
+	// Who held each result's claim before this call, and whether a `wait` watched it as it settled: read before the
+	// claims below, which drop the queued pushes they supersede.
+	const heldBefore = new Map<string, ResultClaimHolder>();
+	for (const job of uniqueJobs) {
+		const holder = manager.resultClaimHolder(job.id);
+		if (holder !== undefined) heldBefore.set(job.id, holder);
 	}
 	const watchedByWait = new Set(
 		op === "wait"
-			? jobResults
-					.filter(job => !consumedBefore.has(job.id) && manager.isDeliverySuppressed(job.id))
-					.map(job => job.id)
+			? uniqueJobs.filter(job => !heldBefore.has(job.id) && manager.isDeliverySuppressed(job.id)).map(job => job.id)
 			: [],
 	);
+	// Take the claim on each settled result for the caller's conversation BEFORE anything is built from it: of every
+	// route that hands a result over (another `wait`, a kill, the marked IRC report, the completion push) exactly
+	// one gets it, and the payload this call shows is only what its claim returned. A result bound to another
+	// conversation of the caller's name, or asked for by a turn a leaf move took off the caller's branch, is
+	// neither claimed nor shown.
+	const payloads = new Map<string, JobResultPayload>();
+	const refused = new Map<string, ResultRefusal>();
+	for (const job of uniqueJobs) {
+		const row = manager.getJob(job.id);
+		if (!row || row.status === "running") continue;
+		const claim = manager.claimResult(
+			{ id: row.id, registration: row.registration },
+			{ route: "snapshot", ...viewer },
+		);
+		if (claim.won) payloads.set(row.id, claim.payload);
+		else refused.set(row.id, claim.reason);
+	}
+	const snapshot = snapshotJobs(session, uniqueJobs, payloads);
+	// The jobs not the caller's conversation's. A running one bound to another conversation is listed as moved too:
+	// it can still move again, but the snapshot takes nothing of a running job.
+	const away = new Map<string, { row: AsyncJob; reason: "moved" | "left" }>();
+	for (const job of snapshot) {
+		const row = manager.getJob(job.id);
+		if (!row) continue;
+		const reason = refused.get(job.id);
+		if (reason === "moved" || reason === "left") {
+			away.set(job.id, { row, reason });
+		} else if (
+			viewer.instanceId !== undefined &&
+			row.ownerInstanceId !== undefined &&
+			row.ownerInstanceId !== viewer.instanceId
+		) {
+			away.set(job.id, { row, reason: "moved" });
+		}
+	}
+	const jobResults = snapshot.filter(job => !away.has(job.id));
 
-	manager.consumeJobResults(jobResults.filter(j => j.status !== "running").map(j => j.id));
-
-	// Read AFTER `consumeJobResults`: that call is what supersedes a queued push,
+	// Read AFTER the claims: a snapshot's claim is what supersedes a queued push,
 	// so reading before it would always miss the jobs this snapshot handed over
 	// and the line would promise a follow-up that cannot arrive (#16135 review).
 	const deliverySuperseded = new Set(
@@ -462,9 +546,11 @@ export function buildJobResult(
 		lines.push("");
 	}
 
-	if (moved.length > 0) {
-		lines.push(`## Moved (${moved.length})\n`);
-		for (const row of moved) lines.push(`- ${describeMovedJob(row)}`);
+	if (away.size > 0) {
+		lines.push(`## Moved (${away.size})\n`);
+		for (const { row, reason } of away.values()) {
+			lines.push(`- ${describeMovedJob(row, reason, heldBefore.get(row.id))}`);
+		}
 		lines.push("");
 	}
 
@@ -490,7 +576,7 @@ export function buildJobResult(
 						j,
 						op,
 						options,
-						consumedBefore.get(j.id),
+						heldBefore.get(j.id),
 						deliverySuperseded.has(j.id),
 						watchedByWait.has(j.id),
 					),
@@ -557,7 +643,7 @@ export function buildJobResult(
 		// A wait where everything is still running carries no new information
 		// once a later wait exists — same predicate the TUI uses to displace
 		// stale waiting frames. A job that moved to another conversation is news.
-		...(moved.length === 0 && isWaitingPollDetails(details) ? { useless: true } : {}),
+		...(away.size === 0 && isWaitingPollDetails(details) ? { useless: true } : {}),
 	};
 }
 

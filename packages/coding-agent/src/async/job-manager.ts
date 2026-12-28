@@ -250,10 +250,11 @@ export interface AsyncJobProcess {
 }
 
 /**
- * What a delivery sink returns when it did not take the result and sent it on by a route that records its own
- * handover: a worker's sink that refuses a result bound to another conversation sends the marked owner report
- * ({@link reportUndeliveredOwnerResult}), whose delivery consumes the result. The job manager then neither consumes
- * the result for that delivery nor tries it again.
+ * What a delivery sink returns when it did not take the result because the conversation it delivers into is not the
+ * one the result is for (a worker's sink checks that on its own thread, where its conversation is known). That sink
+ * has sent the result to the owner's name by IRC, marked ({@link reportUndeliveredOwnerResult}), under the result's
+ * claim, as the job manager sends a result it refuses itself. The job manager neither counts it delivered nor tries
+ * the sink again.
  */
 export const DELIVERY_REFUSED = "refused";
 
@@ -320,6 +321,105 @@ export function sinkTakesJob(
 	return entryId === undefined || sink.holdsEntry?.(entryId) !== false;
 }
 
+/** The routes that hand a settled job's result to its owner; see {@link AsyncJobManagerApi.claimResult}. */
+export type ResultClaimRoute = "snapshot" | "delivery" | "report";
+
+/**
+ * Who holds a settled job's result claim: a foreground snapshot recovered it (`wait`, a kill, an eval cell's
+ * `wait()`), a sink's delivery put it in the conversation, or the marked owner report is on its way (`reporting`)
+ * or arrived (`reported`).
+ */
+export type ResultClaimHolder = "recovered" | "delivered" | "reporting" | "reported";
+
+/**
+ * Who asks for a settled job's result, and for which conversation. `instanceId` and `holdsEntry` name the
+ * conversation the route hands the result to: a job bound to another session instance ({@link AsyncJob.ownerInstanceId})
+ * is not its, and neither is one whose asking entry ({@link OwnerConversation.entryId}) that conversation no longer holds
+ * on its branch. Undefined: the route names no conversation (every binding is its), or cannot place the entry (held).
+ * The report route carries the job's own binding (the report says which conversation it is for), so it checks neither.
+ */
+export interface ResultClaimant {
+	route: ResultClaimRoute;
+	instanceId: string | undefined;
+	holdsEntry: ((entryId: string) => boolean) | undefined;
+	/**
+	 * A route that keeps what it claimed and may read it again (an eval cell's handle, a vibe session's turn): a claim
+	 * of the same holder returns the payload again. No other route gets it.
+	 */
+	holder?: string;
+}
+
+/** A settled job's result, as only {@link AsyncJobManagerApi.claimResult} and `inspectResult` return it. */
+export interface JobResultPayload {
+	/** The completed job's result. */
+	text?: string;
+	/** The failed or cancelled job's error. */
+	error?: string;
+	structured?: StructuredSubagentOutput;
+	meta?: OutputMeta;
+}
+
+/** Why a claim or an inspection returned no payload. */
+export type ResultRefusal =
+	/** No row of the registration is left: evicted, retired, or the id holds a later job. */
+	| "gone"
+	| "running"
+	/** The row holds no result (an owner's cancel). */
+	| "empty"
+	/** Bound to another conversation of the owner's name. */
+	| "moved"
+	/** The conversation moved its leaf back past the turn that asked. */
+	| "left"
+	| ResultClaimHolder;
+
+/**
+ * The outcome of {@link AsyncJobManagerApi.claimResult}: the payload for the one route that won the claim, else why
+ * none. A report's claim is held while its message is on its way: `settle(true)` once it arrived, `settle(false)` to
+ * hand it back, so the next route may take it.
+ */
+export type ResultClaim =
+	| { won: true; payload: JobResultPayload; settle(delivered: boolean): void }
+	| { won: false; reason: ResultRefusal };
+
+/** The outcome of `inspectResult`: the payload for its conversation, without taking the claim, else why none. */
+export type ResultInspection = { visible: true; payload: JobResultPayload } | { visible: false; reason: ResultRefusal };
+
+/** The conversation that inspects a job (`proc://<id>`, the jobs sheet); see {@link ResultClaimant}. */
+export type ResultViewer = Pick<ResultClaimant, "instanceId" | "holdsEntry">;
+
+/** The report route's claimant: it carries the job's own binding, so it names no conversation of its own. */
+const REPORT_CLAIMANT: ResultClaimant = { route: "report", instanceId: undefined, holdsEntry: undefined };
+
+/**
+ * Why a conversation `viewer` names may not take or see `job`'s result: bound to another instance (`moved`), or its
+ * asking entry is off that conversation's branch (`left`). Undefined when it may.
+ */
+function conversationRefusal(
+	job: Pick<AsyncJob, "ownerInstanceId" | "ownerConversation">,
+	viewer: ResultViewer,
+): "moved" | "left" | undefined {
+	if (
+		viewer.instanceId !== undefined &&
+		job.ownerInstanceId !== undefined &&
+		job.ownerInstanceId !== viewer.instanceId
+	) {
+		return "moved";
+	}
+	const entryId = job.ownerConversation?.entryId;
+	if (entryId !== undefined && viewer.holdsEntry?.(entryId) === false) return "left";
+	return undefined;
+}
+
+/** The result `job` holds, as a claim or an inspection returns it. */
+function payloadOf(job: AsyncJob): JobResultPayload {
+	return {
+		...(job.resultText !== undefined ? { text: job.resultText } : {}),
+		...(job.errorText !== undefined ? { error: job.errorText } : {}),
+		...(job.structured ? { structured: job.structured } : {}),
+		...(job.latestDetails?.meta ? { meta: job.latestDetails.meta } : {}),
+	};
+}
+
 /**
  * A bound job's result that its owner conversation cannot take (another conversation holds the name, or none takes
  * deliveries for it): it goes to the owner's name by IRC, marked as a report for that conversation, instead of
@@ -327,29 +427,25 @@ export function sinkTakesJob(
  * refuses while it changes conversation goes again once that change ends (`sendUnconfirmedOwnerReport`); one that
  * still fails (the name is gone) is logged, and the job row keeps the result.
  *
- * The owner gets the result once: a delivered report consumes it on the row of the job's registration in `manager`
- * ({@link AsyncJobManagerApi.consumeReportedResult}), so a later `wait` or kill snapshot does not hand it over
- * again, and a report whose result a snapshot already handed over is not sent (again). A row with no registration
- * cannot be told apart from a later job's under its id, so its report records nothing.
+ * The owner gets the result once: the report takes the result's claim in `manager` before it builds its message
+ * ({@link AsyncJobManagerApi.claimResult}) and holds it while the message is on its way, so a `wait` or kill
+ * meanwhile hands nothing over and says the report is on its way; a report whose result another route claimed first
+ * is not sent. A report that fails for good hands the claim back. The text it sends is the claim's payload.
  */
 export function reportUndeliveredOwnerResult(
 	job: Pick<AsyncJob, "id" | "ownerId" | "ownerInstanceId" | "ownerConversation" | "agentId"> & {
 		registration?: string | undefined;
 	},
-	text: string,
-	manager: Pick<AsyncJobManagerApi, "getJob" | "isJobResultConsumed" | "consumeReportedResult">,
+	manager: Pick<AsyncJobManagerApi, "claimResult">,
 ): void {
 	if (job.ownerInstanceId === undefined || job.ownerId === undefined || job.agentId === undefined) return;
-	const { id, registration } = job;
-	void sendUnconfirmedOwnerReport(job.agentId, job.ownerId, text, {
-		...(job.ownerConversation ? { conversation: job.ownerConversation } : {}),
-		...(registration !== undefined
-			? {
-					owed: () => manager.getJob(id)?.registration !== registration || !manager.isJobResultConsumed(id),
-					onDelivered: () => void manager.consumeReportedResult({ id, registration }),
-				}
-			: {}),
-	});
+	const ref = { id: job.id, registration: job.registration };
+	void sendUnconfirmedOwnerReport(
+		job.agentId,
+		job.ownerId,
+		() => manager.claimResult(ref, REPORT_CLAIMANT),
+		job.ownerConversation ? { conversation: job.ownerConversation } : {},
+	);
 }
 
 export interface AsyncJobManagerOptions {
@@ -498,6 +594,20 @@ export interface AsyncJobRegistrationRef {
 	registration: string;
 }
 
+/** A settled result's row: its id, and the registration that made it when the caller knows it. */
+export interface AsyncJobResultRef {
+	id: string;
+	registration: string | undefined;
+}
+
+/** A taken claim ({@link AsyncJobManagerApi.claimResult}): who holds it, for which registration. */
+interface HeldResultClaim {
+	registration: string | undefined;
+	holder: ResultClaimHolder;
+	/** {@link ResultClaimant.holder} of the route that took it, which may read it again. */
+	holderId?: string;
+}
+
 /** What a job body receives from {@link AsyncJobManagerApi.register}. */
 export interface AsyncJobRunContext {
 	jobId: string;
@@ -561,19 +671,34 @@ export interface AsyncJobManagerApi {
 	/** Stop watching jobs, re-enqueueing skipped deliveries. */
 	unwatchJobs(jobIds: string[]): number;
 	acknowledgeDeliveries(jobIds: string[]): number;
-	/** Mark settled job results as recovered by a foreground snapshot. */
-	consumeJobResults(jobIds: string[]): number;
-	/** True once a result was auto-delivered, recovered by a foreground snapshot, or reported by message. */
-	isJobResultConsumed(jobId: string): boolean;
 	/**
-	 * Record that a marked owner report (`sendUnconfirmedOwnerReport`) carried the result of `ref`'s registration to
-	 * its owner by message: the result is consumed, as a delivery consumes it, so no later snapshot (`wait`, a kill)
-	 * hands it over again, and such a snapshot says where it went. False, changing nothing, when the row under the id
-	 * is no longer that registration's, or its result was consumed already.
+	 * Take the claim on the settled result of `ref`'s registration for `claimant`'s route and return the result: one
+	 * compare-and-set, so of every route that hands a settled result to its owner exactly one wins, and every other
+	 * one gets no payload and the claim's holder as its reason. The routes: a foreground snapshot (`wait`, a kill, an
+	 * eval cell's or a vibe `wait()`), a sink's delivery as the yield queue injects it, and the marked owner report
+	 * before it builds its message. A snapshot or delivery bound for a conversation the job is not bound to (another
+	 * session instance, or an asking entry off its branch; {@link ResultClaimant}) gets nothing and takes nothing. A
+	 * snapshot that wins drops the result's queued push. A report holds the claim until it settles it
+	 * ({@link settleResultClaim}); a delivery that took it and then failed hands it back when its attempt fails.
 	 */
-	consumeReportedResult(ref: AsyncJobRegistrationRef): boolean;
-	/** True once a marked owner report carried this job's result to its owner ({@link consumeReportedResult}). */
-	isJobResultReported(jobId: string): boolean;
+	claimResult(ref: AsyncJobResultRef, claimant: ResultClaimant): ResultClaim;
+	/** Settle a report's claim on `ref`'s result: delivered, it holds for good; else it is handed back. */
+	settleResultClaim(ref: AsyncJobResultRef, delivered: boolean): void;
+	/**
+	 * The settled result of `ref`'s registration for the conversation `viewer` names, without taking its claim:
+	 * `proc://<id>` and the jobs sheet show it and leave its delivery as it was. Nothing for a conversation the job
+	 * is not bound to, as for {@link claimResult}. Only those two inspectors call it (the `omp/job-result-claim` rule).
+	 */
+	inspectResult(ref: AsyncJobResultRef, viewer: ResultViewer): ResultInspection;
+	/** Who holds the claim on the result of the row under `jobId`; undefined while nobody does. */
+	resultClaimHolder(jobId: string): ResultClaimHolder | undefined;
+	/**
+	 * Take the claim on settled results whose caller hands them over in its own output (a work pool's batches) as
+	 * recovered by a foreground snapshot, dropping their queued pushes; returns how many it took.
+	 */
+	consumeJobResults(jobIds: string[]): number;
+	/** True once a result's claim holds for good: delivered, recovered by a foreground snapshot, or reported by message. */
+	isJobResultConsumed(jobId: string): boolean;
 	/** Cancel running jobs (scoped by `filter`), aborting each with `reason`. */
 	cancelAll(filter?: AsyncJobFilter, reason?: unknown): void;
 	/**
@@ -658,9 +783,11 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 */
 	readonly #supersededDeliveries = new Set<string>();
 	readonly #watchedJobs = new Set<string>();
-	readonly #consumedJobResults = new Set<string>();
-	/** Consumed results a marked owner report carried to the owner by message ({@link consumeReportedResult}). */
-	readonly #reportedJobResults = new Set<string>();
+	/**
+	 * The claims taken on settled results, by job id ({@link AsyncJobManagerApi.claimResult}): one per row, dropped
+	 * with the row or when a route hands it back.
+	 */
+	readonly #claims = new Map<string, HeldResultClaim>();
 	readonly #evictionTimers = new Map<string, NodeJS.Timeout>();
 	readonly #releasedForegroundJobs = new Set<string>();
 	/** Who hears that a released foreground job's row was discarded; dropped with the row or its promotion. */
@@ -1070,7 +1197,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			const job = this.#jobs.get(jobId);
 			const owed = job?.status === "completed" || job?.status === "failed" || job?.cancelledByRun === true;
 			if (!job || !owed) continue;
-			if (this.isDeliverySuppressed(jobId) || this.#consumedJobResults.has(jobId)) continue;
+			if (this.isDeliverySuppressed(jobId) || this.#claims.has(jobId)) continue;
 			if (!this.#hasPendingDelivery(job)) {
 				this.#enqueueDelivery(job, job.status === "completed" ? (job.resultText ?? "") : (job.errorText ?? ""));
 			}
@@ -1097,16 +1224,15 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	}
 
 	/**
-	 * Mark settled job results as recovered by a foreground snapshot.
-	 *
-	 * Suppresses queued delivery and marks retained bodies as consumed so later
-	 * snapshots report execution state without replaying the same result.
+	 * Take the claim on settled results as recovered by a foreground snapshot whose caller hands them over in its own
+	 * output, and drop their queued pushes; see {@link AsyncJobManagerApi.consumeJobResults}. The ids are
+	 * acknowledged whatever their state, so a job still running never pushes either.
 	 */
 	consumeJobResults(jobIds: string[]): number {
 		const uniqueJobIds = Array.from(new Set(jobIds.map(id => id.trim()).filter(id => id.length > 0)));
 		// Record the superseded push BEFORE acknowledging: acknowledgement drops
 		// the queued entry, so `isDeliveryPending` is false by the time the
-		// per-job consume below runs, and the delivery line could no longer tell a
+		// per-job claim below runs, and the delivery line could no longer tell a
 		// push this snapshot superseded from one that was never queued (#16135
 		// review).
 		for (const jobId of uniqueJobIds) {
@@ -1115,25 +1241,96 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		this.acknowledgeDeliveries(uniqueJobIds);
 		let consumed = 0;
 		for (const jobId of uniqueJobIds) {
-			if (this.#consumeJobResult(jobId)) consumed += 1;
+			const job = this.#jobs.get(jobId);
+			if (job && this.#resultRefusal(job) === undefined && !this.#claims.has(jobId)) {
+				this.#takeClaim(job, "recovered", undefined);
+				consumed += 1;
+			}
 		}
 		return consumed;
 	}
 
-	/** True once a result was auto-delivered, recovered by a foreground snapshot, or reported by message. */
 	isJobResultConsumed(jobId: string): boolean {
-		return this.#consumedJobResults.has(jobId);
+		const held = this.#claims.get(jobId);
+		return held !== undefined && held.holder !== "reporting";
 	}
 
-	consumeReportedResult(ref: AsyncJobRegistrationRef): boolean {
-		if (this.#jobs.get(ref.id)?.registration !== ref.registration) return false;
-		if (!this.#consumeJobResult(ref.id)) return false;
-		this.#reportedJobResults.add(ref.id);
-		return true;
+	claimResult(ref: AsyncJobResultRef, claimant: ResultClaimant): ResultClaim {
+		const job = this.#resultRow(ref);
+		if (!job) return { won: false, reason: "gone" };
+		const refusal =
+			this.#resultRefusal(job) ?? (claimant.route === "report" ? undefined : conversationRefusal(job, claimant));
+		if (refusal) return { won: false, reason: refusal };
+		const resultRef: AsyncJobResultRef = { id: job.id, registration: job.registration };
+		const won = (): ResultClaim => ({
+			won: true,
+			payload: payloadOf(job),
+			settle: delivered => this.settleResultClaim(resultRef, delivered),
+		});
+		const held = this.#claims.get(job.id);
+		if (held) {
+			// The route that holds the claim reads what it claimed again; any other route gets nothing.
+			return claimant.holder !== undefined && held.holderId === claimant.holder
+				? won()
+				: { won: false, reason: held.holder };
+		}
+		if (claimant.route === "snapshot") {
+			// A snapshot supersedes the result's queued push: recorded before the acknowledgement drops it (#16135).
+			if (this.isDeliveryPending(job.id)) this.#supersededDeliveries.add(job.id);
+			this.acknowledgeDeliveries([job.id]);
+		}
+		const holder: ResultClaimHolder =
+			claimant.route === "report" ? "reporting" : claimant.route === "delivery" ? "delivered" : "recovered";
+		this.#takeClaim(job, holder, claimant.holder);
+		return won();
 	}
 
-	isJobResultReported(jobId: string): boolean {
-		return this.#reportedJobResults.has(jobId);
+	settleResultClaim(ref: AsyncJobResultRef, delivered: boolean): void {
+		const held = this.#claims.get(ref.id);
+		if (held?.holder !== "reporting") return;
+		if (ref.registration !== undefined && held.registration !== ref.registration) return;
+		if (!delivered) {
+			// Handed back: the row keeps its result for the next route.
+			this.#claims.delete(ref.id);
+			return;
+		}
+		held.holder = "reported";
+		const job = this.#resultRow(ref);
+		if (job) this.#armConsumedEviction(job);
+	}
+
+	inspectResult(ref: AsyncJobResultRef, viewer: ResultViewer): ResultInspection {
+		const job = this.#resultRow(ref);
+		if (!job) return { visible: false, reason: "gone" };
+		const refusal = this.#resultRefusal(job) ?? conversationRefusal(job, viewer);
+		return refusal ? { visible: false, reason: refusal } : { visible: true, payload: payloadOf(job) };
+	}
+
+	resultClaimHolder(jobId: string): ResultClaimHolder | undefined {
+		return this.#claims.get(jobId)?.holder;
+	}
+
+	/** The row under `ref.id` while it is still `ref.registration`'s (any row under the id when that is unknown). */
+	#resultRow(ref: AsyncJobResultRef): AsyncJob | undefined {
+		const job = this.#jobs.get(ref.id);
+		return job && (ref.registration === undefined || job.registration === ref.registration) ? job : undefined;
+	}
+
+	/** Why `job` has no result to hand over: still running, or none recorded (an owner's cancel). */
+	#resultRefusal(job: AsyncJob): "running" | "empty" | undefined {
+		if (job.status === "running") return "running";
+		if (job.resultText === undefined && job.errorText === undefined) return "empty";
+		return undefined;
+	}
+
+	/** Record `holder`'s claim on `job`'s result; a claim that holds for good arms the consumed row's short eviction. */
+	#takeClaim(job: AsyncJob, holder: ResultClaimHolder, holderId: string | undefined): void {
+		this.#claims.set(job.id, {
+			registration: job.registration,
+			holder,
+			...(holderId !== undefined ? { holderId } : {}),
+		});
+		if (holder !== "reporting") this.#armConsumedEviction(job);
 	}
 
 	/**
@@ -1471,8 +1668,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		this.#suppressedDeliveries.clear();
 		this.#supersededDeliveries.clear();
 		this.#watchedJobs.clear();
-		this.#consumedJobResults.clear();
-		this.#reportedJobResults.clear();
+		this.#claims.clear();
 		this.#releasedForegroundJobs.clear();
 		this.#deliverySinks.clear();
 		this.widgets?.dispose();
@@ -1480,28 +1676,23 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		return jobsSettled && drained;
 	}
 
-	#consumeJobResult(jobId: string): boolean {
-		const job = this.#jobs.get(jobId);
-		if (!job || job.status === "running" || this.#consumedJobResults.has(jobId)) return false;
-		if (job.resultText === undefined && job.errorText === undefined) return false;
-		this.#consumedJobResults.add(jobId);
-		// The result reached its consumer (sink delivery or foreground snapshot):
-		// the row no longer needs to outlive the full retention window. Re-arm the
-		// eviction timer with the short consumed grace — but only when no delivery
-		// of this job's registration is still queued or in flight (one of an earlier
-		// job that had the id is not this row's). An in-flight delivery is an
-		// async-result entry parked on the owner's yield queue, and the foreground
-		// snapshot that consumed this result suppressed exactly that entry via
-		// #suppressedDeliveries; evicting now would clear that marker (#evictJob)
-		// before the queue's isStale check drains it, letting the already-consumed
-		// result inject a duplicate async-result follow-up. A parked entry keeps
-		// the row until its delivery settles (see #scheduleEviction), which then
-		// arms the consumed grace. Clamping inside #scheduleEviction keeps a
-		// shorter configured retention the effective cap.
+	#armConsumedEviction(job: AsyncJob): void {
+		// The result reached its consumer (sink delivery, foreground snapshot or
+		// report): the row no longer needs to outlive the full retention window.
+		// Re-arm the eviction timer with the short consumed grace — but only when
+		// no delivery of this job's registration is still queued or in flight (one
+		// of an earlier job that had the id is not this row's). An in-flight
+		// delivery is an async-result entry parked on the owner's yield queue, and
+		// the foreground snapshot that claimed this result suppressed exactly that
+		// entry via #suppressedDeliveries; evicting now would clear that marker
+		// (#evictJob) and the claim before the queue's injection check drains it,
+		// letting the already-claimed result inject a duplicate async-result
+		// follow-up. A parked entry keeps the row until its delivery settles (see
+		// #scheduleEviction), which then arms the consumed grace. Clamping inside
+		// #scheduleEviction keeps a shorter configured retention the effective cap.
 		if (!this.#hasPendingDelivery(job)) {
-			this.#scheduleEviction(jobId, this.#consumedResultEvictionMs);
+			this.#scheduleEviction(job.id, this.#consumedResultEvictionMs);
 		}
-		return true;
 	}
 
 	/**
@@ -1529,8 +1720,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		const id = this.#resolveJobId(preferredId);
 		this.#suppressedDeliveries.delete(id);
 		this.#supersededDeliveries.delete(id);
-		this.#consumedJobResults.delete(id);
-		this.#reportedJobResults.delete(id);
+		this.#claims.delete(id);
 		this.#releasedForegroundJobs.delete(id);
 		return id;
 	}
@@ -1658,8 +1848,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		this.#suppressedDeliveries.delete(jobId);
 		this.#supersededDeliveries.delete(jobId);
 		this.#watchedJobs.delete(jobId);
-		this.#consumedJobResults.delete(jobId);
-		this.#reportedJobResults.delete(jobId);
+		this.#claims.delete(jobId);
 		const job = this.#jobs.get(jobId);
 		if (job) {
 			this.#runRetainedArtifactsCleanup(job);
@@ -1940,6 +2129,13 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				this.#messageOwners.set(job, delivery.messageOwners);
 			}
 		}
+		// A result another route already claimed (a `wait` recovered it, its report is on its way) is not handed over.
+		const held = this.#claims.get(delivery.jobId);
+		if (held && held.registration === delivery.registration) {
+			delivery.promise = Promise.resolve();
+			this.#notifyDeliverySettled(delivery);
+			return delivery.promise;
+		}
 		// The owner instance the delivery carries from its queueing: also after the job row was evicted, and
 		// also for the live message owner this call just re-picked.
 		if (sink && !sinkTakesJob(delivery, this.#sinkConversations.get(sink))) {
@@ -1951,11 +2147,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				jobId: delivery.jobId,
 				ownerId: delivery.ownerId,
 			});
-			reportUndeliveredOwnerResult(
-				{ ...delivery, id: delivery.jobId, agentId: delivery.jobSnapshot.agentId },
-				delivery.text,
-				this,
-			);
+			reportUndeliveredOwnerResult({ ...delivery, id: delivery.jobId, agentId: delivery.jobSnapshot.agentId }, this);
 			delivery.promise = Promise.resolve();
 			this.#notifyDeliverySettled(delivery);
 			return delivery.promise;
@@ -1971,36 +2163,30 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				jobId: delivery.jobId,
 				ownerId: delivery.ownerId,
 			});
-			reportUndeliveredOwnerResult(
-				{ ...delivery, id: delivery.jobId, agentId: delivery.jobSnapshot.agentId },
-				delivery.text,
-				this,
-			);
+			reportUndeliveredOwnerResult({ ...delivery, id: delivery.jobId, agentId: delivery.jobSnapshot.agentId }, this);
 			delivery.promise = Promise.resolve();
 			this.#notifyDeliverySettled(delivery);
 			return delivery.promise;
 		}
 		const promise = (async () => {
 			this.#inFlightDeliveries.push(delivery);
-			let delivered = false;
+			let outcome: AsyncJobDeliveryOutcome | "failed" = "failed";
 			// Every step below touches the row under this id only while it is still this delivery's
 			// registration's: once retention or a retirement evicted it, a later job may hold the id.
 			try {
-				// The row of this result, or its snapshot once that row is gone: never a later job's row.
-				const outcome = await sink(
+				// The row of this result, or its snapshot once that row is gone: never a later job's row. A session's
+				// sink takes the result's claim as its yield queue injects it (`claimResult`, route `delivery`).
+				outcome = await sink(
 					delivery.jobId,
 					delivery.text,
 					this.#deliveryRow(delivery) ?? this.#reconstructEvictedJob(delivery),
 				);
-				// A sink that refused the result sent it on by a route that consumes it once that route delivers it.
-				delivered = outcome !== DELIVERY_REFUSED;
-				// A foreground snapshot may have consumed this result while the
-				// sink receipt was parked. The receipt has now settled, so the
-				// suppression tombstone no longer needs the full retention window.
-				if (this.#consumedJobResults.has(delivery.jobId) && this.#deliveryRow(delivery)) {
-					this.#scheduleEviction(delivery.jobId, this.#consumedResultEvictionMs);
-				}
 			} catch (error) {
+				// An injection that took the claim and then failed hands it back with the attempt.
+				const claim = this.#claims.get(delivery.jobId);
+				if (claim?.holder === "delivered" && claim.registration === delivery.registration) {
+					this.#claims.delete(delivery.jobId);
+				}
 				delivery.attempt += 1;
 				delivery.lastError = error instanceof Error ? error.message : String(error);
 				delivery.nextAttemptAt = Date.now() + this.#getRetryDelay(delivery.attempt);
@@ -2020,11 +2206,21 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				// A retired result's parked receipt has settled: nothing carries its registration if no row does.
 				this.#pruneRetired(delivery.registration);
 			}
-			// A normally delivered result is consumed only after the attempt left
-			// #inFlightDeliveries, so it can arm the short eviction grace. A later
-			// job that took the id keeps its own result unconsumed.
-			if (delivered && this.#deliveryRow(delivery) && !this.#consumedJobResults.has(delivery.jobId)) {
-				this.#consumeJobResult(delivery.jobId);
+			const row = this.#deliveryRow(delivery);
+			if (outcome === DELIVERY_REFUSED) {
+				// A worker's sink found its conversation is not the one the result is for, and sent the marked report.
+				logger.warn("Async job delivery refused by the owner's sink: its conversation is not the result's", {
+					jobId: delivery.jobId,
+					ownerId: delivery.ownerId,
+				});
+			} else if (outcome !== "failed" && row) {
+				// A sink that took the result without the claim (one that is not a session's, or a session that dropped it
+				// as it closed) holds it now. Either way the claim holds for good once the attempt left
+				// #inFlightDeliveries, so it can arm the short eviction grace; a later job that took the id keeps its own.
+				if (!this.#claims.has(delivery.jobId)) this.#takeClaim(row, "delivered", undefined);
+				else if (this.isJobResultConsumed(delivery.jobId)) {
+					this.#scheduleEviction(delivery.jobId, this.#consumedResultEvictionMs);
+				}
 			}
 			this.#notifyDeliverySettled(delivery);
 		})();

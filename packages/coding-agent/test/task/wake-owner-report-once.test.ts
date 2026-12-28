@@ -225,7 +225,10 @@ function ownerTools(main: AgentSession, manager: AsyncJobManager): ToolSession {
 const textOf = (result: { content: Array<{ type: string; text?: string }> }): string =>
 	result.content.map(block => block.text ?? "").join("\n");
 
-/** What the owner's `wait`, then a kill of the child's job, return after the report: whether they hand it over. */
+/**
+ * What the owner's `wait`, then a kill of the child's job, return after the report: whether they hand it over, the
+ * kill's delivery line, and its line for the job when the job is not this conversation's (its `## Moved` entry).
+ */
 async function laterReads(main: AgentSession, manager: AsyncJobManager) {
 	const tools = ownerTools(main, manager);
 	const waited = textOf(await new WaitTool(tools).execute("wait", {}));
@@ -234,7 +237,20 @@ async function laterReads(main: AgentSession, manager: AsyncJobManager) {
 		waitReturnsIt: waited.includes(marker),
 		killReturnsIt: killed.includes(marker),
 		killDelivery: killed.split("\n").find(line => line.startsWith("Delivery:")) ?? null,
+		killMoved: killed.split("\n").find(line => line.startsWith(`- \`${child}\``)) ?? null,
 	};
+}
+
+/**
+ * The kill's `## Moved` line for the child's job when it is bound to `asked`, which the owner's `/new` left, and its
+ * marked report already reached the owner's name: it says where the result went.
+ */
+function movedReportedLine(asked: OwnerConversation): string {
+	const session = asked.sessionId ? ` (session ${asked.sessionId}${asked.title ? `, "${asked.title}"` : ""})` : "";
+	return (
+		`- \`${child}\` [task] moved to another conversation under your name${session}. ` +
+		"Its result was already reported to your name by IRC message; not repeated here."
+	);
 }
 
 /**
@@ -257,7 +273,19 @@ function workerOver(manager: AsyncJobManager) {
 			return job ? toJobWire(job) : undefined;
 		},
 		isJobResultConsumed: (id: string) => manager.isJobResultConsumed(id),
-		consumeReportedResult: (ref: { id: string; registration: string }) => manager.consumeReportedResult(ref),
+		resultClaimHolder: (id: string) => manager.resultClaimHolder(id),
+		// As main serves a worker's claim: the worker checked its own branch, so main's check names no entry.
+		claimResult: (
+			ref: Parameters<AsyncJobManager["claimResult"]>[0],
+			claimant: Omit<Parameters<AsyncJobManager["claimResult"]>[1], "holdsEntry">,
+		) => {
+			const claim = manager.claimResult(ref, { ...claimant, holdsEntry: undefined });
+			return claim.won
+				? { won: true, payload: claim.payload, registration: manager.getJob(ref.id)?.registration }
+				: claim;
+		},
+		settleResultClaim: (ref: Parameters<AsyncJobManager["settleResultClaim"]>[0], delivered: boolean) =>
+			manager.settleResultClaim(ref, delivered),
 	};
 	const remote = {
 		callSync: (method: string, ...args: never[]) => {
@@ -318,8 +346,11 @@ it.each([
 				waitReturnsIt: false,
 				killReturnsIt: false,
 				// The owner's own manager drops the row at the /new's commit, with every settled job of the conversation
-				// the /new leaves; any other row says where its result went.
-				killDelivery: ending === "commits" && publisher === manager ? null : reportedLine,
+				// the /new leaves. Another manager's row says where its result went: after a rollback, to the conversation
+				// the kill comes from; after a commit, the kill comes from the replacement conversation, so the row is
+				// not its (moved), and its line says the report already reached the owner's name.
+				killDelivery: ending === "commits" ? null : reportedLine,
+				killMoved: ending === "commits" && publisher !== manager ? movedReportedLine(asked) : null,
 			});
 		} finally {
 			transition.abandon();
@@ -382,6 +413,8 @@ it.each(["commits", "rolls back"] as const)(
 				waitReturnsIt: false,
 				killReturnsIt: false,
 				killDelivery: ending === "commits" ? null : reportedLine,
+				// The owner's own manager drops the row at the /new's commit; after a rollback the job is this conversation's.
+				killMoved: null,
 			});
 		} finally {
 			transition.abandon();
@@ -441,6 +474,107 @@ it("reports a wake turn that settled during the owner's /new to the conversation
 	} finally {
 		transition?.abandon();
 		go.resolve();
+		await manager.dispose({ timeoutMs: 1_000 });
+	}
+}, 20_000);
+
+/**
+ * The owner's IRC admission holds the marked report of `publisher`'s dead-lettered result while the owner's own
+ * `wait` or kill reads the job, the order in which a report that asked whether it was owed before its awaits and
+ * recorded its delivery after them handed the result over twice. The report takes the result's one claim before it
+ * builds its message, so the read meanwhile hands nothing over and says where the result is.
+ */
+function heldAdmission(main: AgentSession) {
+	const entered = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const admit = main.deliverIrcMessage.bind(main);
+	vi.spyOn(main, "deliverIrcMessage").mockImplementation(async message => {
+		if (message.wakeRelay && message.body.includes(marker)) {
+			entered.resolve();
+			await release.promise;
+		}
+		return admit(message);
+	});
+	return { entered, release };
+}
+
+it.each(["wait", "kill"] as const)(
+	"hands the result to one route only while its marked report waits at the owner's IRC admission (%s)",
+	async op => {
+		const manager = new AsyncJobManager({});
+		const main = parentSession(manager);
+		const publisher = new AsyncJobManager({});
+		const asked = conversationOf(main)!;
+		const toParent = sendsToParent();
+		const admission = heldAdmission(main);
+		try {
+			publisher.publishCompleted(
+				"task",
+				child,
+				{ text: marker },
+				{ id: child, agentId: child, ownerId: parent, ownerInstanceId: asked.instanceId, ownerConversation: asked },
+			);
+			await withTimeout(admission.entered.promise, 5_000, "the real bus did not reach the owner's IRC admission");
+			const tools = ownerTools(main, publisher);
+			const read = textOf(
+				op === "wait"
+					? await new WaitTool(tools).execute("wait", {})
+					: await executeCancel(tools, publisher, parent, [child]),
+			);
+			admission.release.resolve();
+			const receipt = await toParent.receipt(0, "the report send did not settle");
+			await withTimeout(main.waitForIdle(), 5_000, "the owner did not finish");
+			const seen = seenBy(main);
+			expect({
+				foreground: read.includes(marker),
+				receipt: ["injected", "woken"].includes(receipt.outcome),
+				asked: seen.asked.length,
+				marked: seen.marked,
+				other: seen.other,
+			}).toEqual({ foreground: false, receipt: true, asked: 1, marked: 0, other: 0 });
+			if (op === "kill") {
+				expect(read).toContain("Delivery: on its way to you as an IRC report; not repeated here.");
+			}
+		} finally {
+			admission.release.resolve();
+			await publisher.dispose({ timeoutMs: 1_000 });
+			await manager.dispose({ timeoutMs: 1_000 });
+		}
+	},
+	20_000,
+);
+
+it("gives a replacement conversation after /new nothing of the prior one's result through wait or kill", async () => {
+	const manager = new AsyncJobManager({});
+	const main = parentSession(manager);
+	const publisher = new AsyncJobManager({});
+	const asked = conversationOf(main)!;
+	const toParent = sendsToParent();
+	const admission = heldAdmission(main);
+	try {
+		expect(await main.newSession()).toBe(true);
+		expect(main.instanceId).not.toBe(asked.instanceId);
+		publisher.publishCompleted(
+			"task",
+			child,
+			{ text: marker },
+			{ id: child, agentId: child, ownerId: parent, ownerInstanceId: asked.instanceId, ownerConversation: asked },
+		);
+		await withTimeout(admission.entered.promise, 5_000, "the real bus did not reach the replacement's IRC admission");
+		const tools = ownerTools(main, publisher);
+		const waited = textOf(await new WaitTool(tools).execute("wait", {}));
+		const killed = textOf(await executeCancel(tools, publisher, parent, [child]));
+		admission.release.resolve();
+		await toParent.receipt(0, "the report send did not settle");
+		await withTimeout(main.waitForIdle(), 5_000, "the replacement did not finish");
+		expect({
+			sawWait: waited.includes(marker),
+			sawKill: killed.includes(marker),
+			marked: seenBy(main).marked,
+		}).toEqual({ sawWait: false, sawKill: false, marked: 1 });
+	} finally {
+		admission.release.resolve();
+		await publisher.dispose({ timeoutMs: 1_000 });
 		await manager.dispose({ timeoutMs: 1_000 });
 	}
 }, 20_000);
