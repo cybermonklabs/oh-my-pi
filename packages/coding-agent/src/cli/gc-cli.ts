@@ -56,7 +56,7 @@ import {
 	type SessionStorage,
 	tryAcquireSessionLease,
 } from "../session/session-storage";
-import { resolveSessionStorage } from "../session/session-storage-config";
+import { describeSessionStorage, resolveSessionStorage } from "../session/session-storage-config";
 import { confirmWriterClaimNow, revokeLease, type WriterLease } from "../session/writer-lease";
 import {
 	type CompressCandidate,
@@ -2495,18 +2495,20 @@ async function writeWarningBeforeDeleting(text: string): Promise<void> {
 	await promise;
 }
 /**
- * Phases that work only on session files on disk, and why each is unavailable
- * while sessions are rows in a key-indexed store (`session.storage: sql`).
+ * Phases that work only on session files on disk, and why each is unavailable while sessions are records of a
+ * key-indexed store (`session.storage: sql`, or a module's store such as Redis), worded for what `store` keeps a
+ * session as ({@link describeSessionStorage}).
  */
-const DISK_ONLY_PHASE_REASONS = {
-	archive:
-		"archiving gzips session files on disk and judges which sessions are cold from those files, but this store keeps sessions as database rows that phase cannot see",
-	compress:
-		"compression rewrites session files on disk in place, but this store keeps sessions as database rows that phase cannot see",
-	restore:
-		"a restore writes the archived session back as a file in the sessions tree, but this store reads sessions from database rows",
-	strip: "stripping rewrites session files on disk, but this store keeps sessions as database rows that phase cannot see",
-} as const;
+function diskOnlyPhaseReason(phase: GcRefusal["phase"], storage: SessionStorage): string {
+	const { name, records } = describeSessionStorage(storage);
+	const reasons: Record<GcRefusal["phase"], string> = {
+		archive: `archiving gzips session files on disk and judges which sessions are cold from those files, but this store keeps sessions as ${records} that phase cannot see`,
+		compress: `compression rewrites session files on disk in place, but this store keeps sessions as ${records} that phase cannot see`,
+		restore: `a restore writes the archived session back as a file in the sessions tree, but this store reads sessions from ${records}`,
+		strip: `stripping rewrites session files on disk, but this store keeps sessions as ${records} that phase cannot see`,
+	};
+	return `unavailable with ${name}: ${reasons[phase]}`;
+}
 
 export async function runGcCommand(args: GcCommandArgs): Promise<GcResult> {
 	const options = await resolveOptions(args);
@@ -2547,14 +2549,12 @@ export async function runGcCommand(args: GcCommandArgs): Promise<GcResult> {
 							env: process.env,
 						})
 					: undefined;
-			const sessionsOnDisk = storage === undefined || storage instanceof FileSessionStorage;
-			const refuse = (phase: GcRefusal["phase"], requested: boolean | undefined): void => {
+			// The store that keeps sessions somewhere other than files on disk, which the disk-only phases refuse.
+			const offDisk = storage instanceof FileSessionStorage ? undefined : storage;
+			const sessionsOnDisk = offDisk === undefined;
+			const refuse = (phase: GcRefusal["phase"], requested: boolean | undefined, store: SessionStorage): void => {
 				next.refused ??= [];
-				next.refused.push({
-					phase,
-					requested: requested === true,
-					reason: `unavailable with session.storage: sql: ${DISK_ONLY_PHASE_REASONS[phase]}`,
-				});
+				next.refused.push({ phase, requested: requested === true, reason: diskOnlyPhaseReason(phase, store) });
 			};
 			// Stale cleanup may prune a missing first-save target's registry marker.
 			const registeredSessionPaths =
@@ -2563,16 +2563,16 @@ export async function runGcCommand(args: GcCommandArgs): Promise<GcResult> {
 					: [];
 			// A restore runs alone: no sweep may race a session coming back.
 			if (options.restoreTarget !== undefined) {
-				if (sessionsOnDisk) next.restore = await runRestoreGc(options, options.restoreTarget);
-				else refuse("restore", true);
+				if (!offDisk) next.restore = await runRestoreGc(options, options.restoreTarget);
+				else refuse("restore", true, offDisk);
 				return next;
 			}
 			// Pruned collab replicas release their blobs to this run's sweep.
 			if (options.runStale && storage) next.stale = await runStaleGc(options, storage);
 			// Before archiving and compressing, which then store the stripped transcripts.
 			if (options.runStrip) {
-				if (sessionsOnDisk) next.strip = await runStripGc(options, archiveRoot);
-				else refuse("strip", args.flags.strip);
+				if (!offDisk) next.strip = await runStripGc(options, archiveRoot);
+				else refuse("strip", args.flags.strip, offDisk);
 			}
 			if (options.runBlobs && storage) {
 				// On the result, so the JSON route carries it too: the
@@ -2590,12 +2590,12 @@ export async function runGcCommand(args: GcCommandArgs): Promise<GcResult> {
 				next.blobs = await runBlobGc(options, archiveRoot, storage);
 			}
 			if (options.runArchive) {
-				if (sessionsOnDisk) next.archive = await runArchiveGc(options, archiveRoot, registeredSessionPaths);
-				else refuse("archive", args.flags.archive);
+				if (!offDisk) next.archive = await runArchiveGc(options, archiveRoot, registeredSessionPaths);
+				else refuse("archive", args.flags.archive, offDisk);
 			}
 			if (options.runCompress) {
-				if (sessionsOnDisk) next.compress = await runCompressGc(options, archiveRoot);
-				else refuse("compress", args.flags.compress);
+				if (!offDisk) next.compress = await runCompressGc(options, archiveRoot);
+				else refuse("compress", args.flags.compress, offDisk);
 			}
 			if (options.runWal) next.wal = await runWalGc(options);
 			return next;

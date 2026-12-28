@@ -30,6 +30,7 @@ import { logger, postmortem, toError } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
 import { Settings } from "../config/settings";
 import { IndexedSessionStorage } from "./indexed-session-storage";
+import { RedisSessionStorage } from "./redis-session-storage";
 import {
 	FileSessionStorage,
 	MemorySessionStorage,
@@ -400,7 +401,7 @@ export async function installConfiguredSessionStorage(cwd: string = process.cwd(
 	return storage;
 }
 
-/** A feature that works only on session files on disk, asked for while sessions are database rows. */
+/** A feature that works only on session files on disk, asked for while sessions are records of another store. */
 export class SessionStorageUnsupportedError extends Error {
 	constructor(message: string) {
 		super(message);
@@ -408,35 +409,77 @@ export class SessionStorageUnsupportedError extends Error {
 	}
 }
 
+/** The configured session store as a refusal names it ({@link describeSessionStorage}). */
+export interface SessionStorageDescription {
+	/** `sql` for `session.storage: sql`, `redis` for Redis storage, `memory` for process memory, `module` for any other. */
+	kind: "sql" | "redis" | "memory" | "module";
+	/** How the person configured it: `session.storage: sql`, or the module storage variable for Redis and the rest. */
+	name: string;
+	/** What the store keeps a session as: database rows, Redis keys. */
+	records: string;
+}
+
+/**
+ * The configured session store as a refusal names it, and what that store keeps a session as: `session.storage:
+ * sql` and database rows for SQL storage; for the store a module built (`OMP_SESSION_STORAGE=module`) its kind,
+ * Redis keys for Redis storage. A refusal that called every store that is not files `sql` would send the person to
+ * a setting their configuration does not have.
+ */
+export function describeSessionStorage(storage: SessionStorageReads): SessionStorageDescription {
+	if (storage instanceof SqlSessionStorage) {
+		return { kind: "sql", name: `${SESSION_STORAGE_SETTING}: sql`, records: "database rows" };
+	}
+	if (storage instanceof RedisSessionStorage) {
+		return { kind: "redis", name: `Redis session storage (${SESSION_STORAGE_ENV}=module)`, records: "Redis keys" };
+	}
+	if (storage instanceof MemorySessionStorage) {
+		return { kind: "memory", name: "in-memory session storage", records: "in-memory records" };
+	}
+	return {
+		kind: "module",
+		name: `a module's session storage (${SESSION_STORAGE_ENV}=module)`,
+		records: "records of that store",
+	};
+}
+
+/** Why a feature built on session files refuses: worded for the store that refuses it, or one text for every store. */
+export type DiskOnlyReason = string | ((store: SessionStorageDescription) => string);
+
 /**
  * Refuse `feature` unless `storage` keeps sessions as files on disk. Under
- * `session.storage: sql` a session is a row; a feature built on the files
- * would otherwise see none of them and report or act on a wrong picture.
+ * `session.storage: sql` a session is a row, and in a module's store (Redis) a
+ * key; a feature built on the files would otherwise see none of them and report
+ * or act on a wrong picture. The refusal names the configured store and words
+ * its reason for it ({@link describeSessionStorage}).
  */
-export function assertSessionsOnDisk(storage: SessionStorageReads, feature: string, reason: string): void {
+export function assertSessionsOnDisk(storage: SessionStorageReads, feature: string, reason: DiskOnlyReason): void {
 	if (storage instanceof FileSessionStorage) return;
+	const store = describeSessionStorage(storage);
 	throw new SessionStorageUnsupportedError(
-		`${feature} is unavailable with ${SESSION_STORAGE_SETTING}: sql: ${reason}`,
+		`${feature} is unavailable with ${store.name}: ${typeof reason === "string" ? reason : reason(store)}`,
 	);
 }
 
-/** Why lease probes (`omp session lease`, RPC `get_session_lease`) refuse under `session.storage: sql`. */
-export const NO_SESSION_LEASE_REASON =
-	"SQL-stored sessions are claimed in their database (a lease row, or for a SQLite file a lock keyed by that database), " +
-	"not by the session-file ownership lease this probe reads, so every session would read as free";
+/** Why lease probes (`omp session lease`, RPC `get_session_lease`) refuse on a store that is not files. */
+export const NO_SESSION_LEASE_REASON: DiskOnlyReason = store =>
+	store.kind === "sql"
+		? "SQL-stored sessions are claimed in their database (a lease row, or for a SQLite file a lock keyed by that database), " +
+			"not by the session-file ownership lease this probe reads, so every session would read as free"
+		: `this store keeps sessions as ${store.records} and takes no session-file ownership lease, ` +
+			"the lease this probe reads, so every session would read as free";
 
-/** Why `/join` refuses under `session.storage: sql`: guest replicas are local transcript files. */
-export const COLLAB_REPLICA_DISK_ONLY_REASON =
-	"collab replicas are local session files, and this store keeps sessions as database rows";
+/** Why `/join` refuses on a store that is not files: guest replicas are local transcript files. */
+export const COLLAB_REPLICA_DISK_ONLY_REASON: DiskOnlyReason = store =>
+	`collab replicas are local session files, and this store keeps sessions as ${store.records}`;
 
-/** Why `gc.autoCompress` refuses under `session.storage: sql`: it compresses session files on disk. */
-export const GC_AUTO_COMPRESS_DISK_ONLY_REASON =
-	"compression rewrites session files on disk in place, and this store keeps sessions as database rows";
+/** Why `gc.autoCompress` refuses on a store that is not files: it compresses session files on disk. */
+export const GC_AUTO_COMPRESS_DISK_ONLY_REASON: DiskOnlyReason = store =>
+	`compression rewrites session files on disk in place, and this store keeps sessions as ${store.records}`;
 
 /**
  * Why the usage statistics features (`omp stats`, `/stats`, `/trace`, the
- * `/usage` activity heatmap) refuse under `session.storage: sql`: the stats store
- * ingests session files from disk.
+ * `/usage` activity heatmap) refuse on a store that is not files: the stats
+ * store ingests session files from disk.
  */
-export const STATS_DISK_ONLY_REASON =
-	"usage statistics are ingested from session files on disk, and this store keeps sessions as database rows the stats ingester never reads";
+export const STATS_DISK_ONLY_REASON: DiskOnlyReason = store =>
+	`usage statistics are ingested from session files on disk, and this store keeps sessions as ${store.records} the stats ingester never reads`;
