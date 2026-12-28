@@ -134,6 +134,10 @@ export class PeerAgentSession implements AgentSessionHandle {
 		return this.#field("instanceId");
 	}
 
+	get instanceChanging(): boolean {
+		return this.#field("instanceChanging");
+	}
+
 	get model(): Model | undefined {
 		return this.#field("model");
 	}
@@ -246,8 +250,12 @@ export class PeerAgentSession implements AgentSessionHandle {
 		return mainBridge().remote.call("dispose", this, options);
 	}
 
+	readFields(fields: readonly PeerStateField[]): Partial<SessionMirrorState> {
+		return mainBridge().remote.callSync("read", this, fields);
+	}
+
 	#field<K extends PeerStateField>(field: K): SessionMirrorState[K] {
-		const value = mainBridge().remote.callSync("read", this, [field])[field];
+		const value = this.readFields([field])[field];
 		return value === undefined ? DEFAULTS[field] : value;
 	}
 

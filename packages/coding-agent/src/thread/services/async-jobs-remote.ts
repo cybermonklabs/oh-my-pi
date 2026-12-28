@@ -43,7 +43,7 @@ import type {
 	DeliverySinkOptions,
 	PublishSettledOptions,
 } from "../../async/job-manager";
-import { logger } from "@oh-my-pi/pi-utils";
+import { DELIVERY_REFUSED } from "../../async/job-manager";
 import type { JobTextSource, JobWidgetInputs, JobWidgetRegistry } from "../../job-widgets/types";
 import type { RemoteObject } from "../rpc";
 import {
@@ -458,20 +458,23 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 
 	registerDeliverySink(ownerId: string, sink: AsyncJobDeliverySink, options?: DeliverySinkOptions): () => void {
 		return localUnsubscribe(
-			this.#remote.callSync("registerDeliverySink", ownerId, (jobId, text, job) => {
-				const row = job ? this.#row(job) : undefined;
-				// The instance check runs here, on the sink's own thread, where its conversation is known: a job
-				// bound to an owner instance goes to that instance only (`sinkTakesJob` in the job manager).
-				const sinkInstance = options?.instanceId;
-				if (row?.ownerInstanceId !== undefined && sinkInstance && sinkInstance() !== row.ownerInstanceId) {
-					logger.warn("Async job delivery refused: the owner's name holds another session instance", {
-						jobId,
-						ownerId,
-					});
-					return;
-				}
-				return sink(jobId, text, row);
-			}),
+			this.#remote.callSync(
+				"registerDeliverySink",
+				ownerId,
+				(jobId, text, job) => {
+					const row = job ? this.#row(job) : undefined;
+					// The instance check runs here, on the sink's own thread, where its conversation is known: a job
+					// bound to an owner instance goes to that instance only, and a refusal tells main, which hands
+					// the result on to the next owner captured with it.
+					const sinkInstance = options?.instanceId;
+					if (row?.ownerInstanceId !== undefined && sinkInstance && sinkInstance() !== row.ownerInstanceId) {
+						return DELIVERY_REFUSED;
+					}
+					return sink(jobId, text, row);
+				},
+				// Main hands a job bound to an instance only to a sink that names one.
+				options?.instanceId !== undefined,
+			),
 		);
 	}
 

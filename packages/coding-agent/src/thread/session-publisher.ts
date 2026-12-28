@@ -96,6 +96,8 @@ export function captureSessionState(session: AgentSession): SessionMirrorState {
 		thinkingLevel: read.thinkingLevel(session),
 		sessionFile: read.sessionFile(session),
 		instanceId: read.instanceId(session),
+		instanceChanging: read.instanceChanging(session),
+		lineage: read.lineage(session),
 		sessionId: read.sessionId(session),
 		cwd: read.cwd(session),
 		artifactsDir: read.artifactsDir(session),

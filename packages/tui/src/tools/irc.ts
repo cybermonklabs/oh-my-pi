@@ -3,6 +3,12 @@
 /** Maximum live peer rows embedded in child prompts. */
 export const DEFAULT_PEER_ROSTER_LIMIT = 32;
 
+/** A conversation's session as a message names it: its session id, and its title when it has one. */
+export interface IrcSessionName {
+	sessionId: string;
+	title?: string;
+}
+
 /** Serializable peer message retained in coordination result snapshots. */
 export interface IrcMessage {
 	id: string;
@@ -39,6 +45,12 @@ export interface IrcMessage {
 	 * it, never to whoever holds the sender's name later.
 	 */
 	fromInstance?: string;
+	/**
+	 * The sender's conversation as its own session named it where the send started, with {@link fromInstance}:
+	 * its session id, and its title when it has one. Unlike the sender's name, it keeps naming the conversation
+	 * that sent the message after another conversation takes the name.
+	 */
+	fromSession?: IrcSessionName;
 	/**
 	 * Session-instance id the recipient's name resolved to where the send started. Only an endpoint whose
 	 * own id is this one admits the message; undefined only when the name had no holder yet, and then the

@@ -6,6 +6,7 @@ import {
 	TOOL_INTERRUPT_ABORT_REASON,
 } from "@oh-my-pi/pi-agent-core";
 import { formatDuration, prompt } from "@oh-my-pi/pi-utils";
+import { type PeerStateField, readSessionFields } from "../thread/session-mirror";
 import { IrcBus, type IrcWaitFilter, ircWaitAccepts } from "../irc/bus";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 import waitDescription from "../prompts/tools/wait.md" with { type: "text" };
@@ -100,6 +101,9 @@ interface PendingReplies {
 	stopped: string[];
 }
 
+/** The fields of the caller's session that {@link pendingReplies} reads together. */
+const WAIT_FIELDS = ["instanceId", "runStartedAt", "instanceChanging"] as const satisfies readonly PeerStateField[];
+
 /**
  * Agents the caller messaged during its current run that have not answered
  * yet, split by whether a reply can still come. A message back answers, and
@@ -114,10 +118,15 @@ interface PendingReplies {
 function pendingReplies(messaging: WaitMessaging): PendingReplies {
 	const { registry, senderId } = messaging;
 	const replies: PendingReplies = { from: [], blocked: [], onUser: [], stopped: [] };
-	const since = registry.get(senderId)?.session?.runStartedAt ?? 0;
+	// The run start and the conversation in one read of the caller's own session, so both name one conversation;
+	// a caller without its session handle asks by name for both.
+	const self = messaging.self;
+	const caller = self && (self.readFields?.(WAIT_FIELDS) ?? readSessionFields(self, WAIT_FIELDS));
+	const since = (caller ? caller.runStartedAt : registry.get(senderId)?.session?.runStartedAt) ?? 0;
 	// Only the questions this conversation asked (or that recorded no asking instance): one another conversation
-	// of the caller's name asked is owed to that conversation (`IrcBusApi.unansweredSends`).
-	const asking = messaging.self?.instanceId;
+	// of the caller's name asked is owed to that conversation (`IrcBusApi.unansweredSends`). In a transition the
+	// instance is one no conversation holds yet.
+	const asking = caller?.instanceChanging ? undefined : caller?.instanceId;
 	for (const { to, sentAt, promised, pendingReply } of IrcBus.global().unansweredSends(senderId, since, asking)) {
 		const session = registry.get(to)?.session;
 		if (pendingReply) replies.from.push(to);

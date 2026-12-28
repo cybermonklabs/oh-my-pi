@@ -1100,9 +1100,13 @@ describe("AsyncJobManager", () => {
 		const manager = new AsyncJobManager({});
 		const release = Promise.withResolvers<void>();
 		const notices: string[] = [];
-		manager.registerDeliverySink("Parent", id => {
-			notices.push(id);
-		});
+		manager.registerDeliverySink(
+			"Parent",
+			id => {
+				notices.push(id);
+			},
+			{ instanceId: () => "parent-conversation" },
+		);
 		const unregister = manager.registerDeliverySink("Sender", () => {
 			throw new Error("Caller sink closed");
 		});
@@ -1114,7 +1118,11 @@ describe("AsyncJobManager", () => {
 				signal.throwIfAborted();
 				throw new Error("peer refused delivery");
 			},
-			{ ownerId: "Sender", queued: true, messageFailureOwners: ["Parent"] },
+			{
+				ownerId: "Sender",
+				queued: true,
+				messageFailureOwners: [{ id: "Parent", instanceId: "parent-conversation" }],
+			},
 		);
 		try {
 			unregister();
@@ -1134,6 +1142,66 @@ describe("AsyncJobManager", () => {
 			await manager.dispose();
 		}
 	});
+
+	for (const via of ["caller cleanup", "a later holder of the sender's name"] as const) {
+		test(`hands the failure notice of a send bound to its sending conversation to a live ancestor by the ancestor's own name, after ${via}`, async () => {
+			// If this regresses, the binding to the sending conversation follows the notice to the ancestor, whose sink
+			// delivers into another conversation and refuses it: nobody is told that the send failed.
+			const manager = new AsyncJobManager({});
+			const release = Promise.withResolvers<void>();
+			const notices: string[] = [];
+			manager.registerDeliverySink(
+				"Parent",
+				id => {
+					notices.push(id);
+				},
+				{ instanceId: () => "parent-conversation" },
+			);
+			const unregister = manager.registerDeliverySink(
+				"Sender",
+				() => {
+					throw new Error("Caller sink closed");
+				},
+				{ instanceId: () => "sender-conversation" },
+			);
+			const id = manager.register(
+				"message",
+				"peer send",
+				async ({ signal }) => {
+					await release.promise;
+					signal.throwIfAborted();
+					throw new Error("peer refused delivery");
+				},
+				{
+					ownerId: "Sender",
+					ownerInstanceId: "sender-conversation",
+					queued: true,
+					messageFailureOwners: [{ id: "Parent", instanceId: "parent-conversation" }],
+				},
+			);
+			try {
+				unregister();
+				manager.registerDeliverySink(
+					"Sender",
+					() => {
+						notices.push("later holder of the sender's name");
+					},
+					{ instanceId: () => "later-conversation" },
+				);
+				if (via === "caller cleanup") {
+					manager.cancelAll({ ownerId: "Sender" }, plainTurnAbortReason("stop"));
+					expect(manager.getJob(id)?.ownerId).toBe("Parent");
+				}
+				release.resolve();
+				await manager.waitForAll();
+				await manager.drainDeliveries();
+				expect({ status: manager.getJob(id)?.status, notices }).toEqual({ status: "failed", notices: [id] });
+			} finally {
+				release.resolve();
+				await manager.dispose();
+			}
+		});
+	}
 
 	test("keeps a successful message silent after a result watcher leaves", async () => {
 		const manager = new AsyncJobManager({});
@@ -1222,4 +1290,76 @@ describe("AsyncJobManager", () => {
 		await expect(reap).resolves.toBe(true);
 		expect(manager.getJob("hung-1")?.status).toBe("cancelled");
 	});
+});
+
+describe("the failure notice of a send bound to its sending conversation", () => {
+	for (const when of ["before", "after"] as const) {
+		for (const holder of ["another session", "the same session in another conversation"] as const) {
+			test(`goes to the live ancestor, never to ${holder} that holds the sender's name ${when} the job registers`, async () => {
+				// If this regresses, the sender's name keeps the notice while it has any sink, also one that refuses
+				// this job for its conversation, and the notice is dropped instead of reaching the ancestor.
+				const manager = new AsyncJobManager({});
+				const release = Promise.withResolvers<void>();
+				const notices = { parent: [] as string[], later: [] as string[], sender: [] as string[] };
+				manager.registerDeliverySink(
+					"Parent",
+					id => {
+						notices.parent.push(id);
+					},
+					{ instanceId: () => "parent-conversation" },
+				);
+				let current = "sender-conversation";
+				const unregister = manager.registerDeliverySink(
+					"Sender",
+					id => {
+						(current === "sender-conversation" ? notices.sender : notices.later).push(id);
+					},
+					{ instanceId: () => current },
+				);
+				const handOver = () => {
+					if (holder === "another session") {
+						unregister();
+						manager.registerDeliverySink(
+							"Sender",
+							id => {
+								notices.later.push(id);
+							},
+							{ instanceId: () => "later-conversation" },
+						);
+					} else {
+						current = "later-conversation";
+					}
+				};
+				if (when === "before") handOver();
+				const id = manager.register(
+					"message",
+					"peer send",
+					async ({ signal }) => {
+						await release.promise;
+						signal.throwIfAborted();
+						throw new Error("peer refused delivery");
+					},
+					{
+						ownerId: "Sender",
+						ownerInstanceId: "sender-conversation",
+						queued: true,
+						messageFailureOwners: [{ id: "Parent", instanceId: "parent-conversation" }],
+					},
+				);
+				try {
+					if (when === "after") handOver();
+					release.resolve();
+					await manager.waitForAll();
+					await manager.drainDeliveries();
+					expect({ status: manager.getJob(id)?.status, notices }).toEqual({
+						status: "failed",
+						notices: { parent: [id], later: [], sender: [] },
+					});
+				} finally {
+					release.resolve();
+					await manager.dispose();
+				}
+			});
+		}
+	}
 });

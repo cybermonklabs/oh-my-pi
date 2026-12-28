@@ -36,9 +36,17 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import type { IrcSessionDelivery } from "@oh-my-pi/pi-coding-agent/session/session-instance";
 import * as sessionStorage from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { RemoteAgentLifecycle, RemoteIrcBus } from "@oh-my-pi/pi-coding-agent/thread/services/agents-remote";
+import type { ThreadService } from "@oh-my-pi/pi-coding-agent/thread/services";
+import { agentsThreadService } from "@oh-my-pi/pi-coding-agent/thread/services/agents";
+import { asyncJobsThreadService } from "@oh-my-pi/pi-coding-agent/thread/services/async-jobs";
+import { identityThreadService } from "@oh-my-pi/pi-coding-agent/thread/services/identity";
+import { SESSION_STATE_READERS } from "@oh-my-pi/pi-coding-agent/thread/session-mirror";
+import { SubagentWorker } from "@oh-my-pi/pi-coding-agent/thread/subagent-worker";
 import { attachIrcWakeTurnMonitor } from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
+import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
+import type { AgentsProbe, AgentsProbeGlobals } from "./fixtures/agents-bridge-worker";
 import { createSessionDefaults } from "./helpers/session-defaults";
 
 type IrcWakeObserver = (records: AgentMessage[]) => ((error?: unknown) => void | Promise<void>) | undefined;
@@ -79,7 +87,8 @@ afterEach(async () => {
 
 /**
  * A real session (mock model) for agent `id`; `instanceId` stands for a revive's carried-over id. Fileless
- * unless given a `sessionManager`. The model answers "Done", after any scripted `responses`.
+ * unless given a `sessionManager`. The model answers "Done", after any scripted `responses`. `parentAgentId` is
+ * the agent that spawned it.
  */
 function realSession(
 	id: string,
@@ -87,6 +96,7 @@ function realSession(
 	sessionManager = SessionManager.inMemory(),
 	asyncJobManager?: AsyncJobManager,
 	responses?: MockResponse[],
+	parentAgentId?: string,
 ): AgentSession {
 	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 	if (!model) throw new Error("bundled model missing");
@@ -104,6 +114,7 @@ function realSession(
 		...(asyncJobManager ? { asyncJobManager } : {}),
 		agentId: id,
 		...(instanceId !== undefined ? { instanceId } : {}),
+		...(parentAgentId !== undefined ? { parentAgentId } : {}),
 	});
 	sessions.push(session);
 	return session;
@@ -133,9 +144,15 @@ function queue(sender: string) {
 	const manager = new AsyncJobManager({ maxRunningJobs: 8 });
 	cleanups.push(() => manager.dispose());
 	const notices: string[] = [];
-	manager.registerDeliverySink(sender, (_jobId, text) => {
-		notices.push(text);
-	});
+	// As a session's own sink does (`AgentSession` registers it with its instance), the sink names the conversation
+	// it delivers into: the one registered under the sender's name.
+	manager.registerDeliverySink(
+		sender,
+		(_jobId, text) => {
+			notices.push(text);
+		},
+		{ instanceId: () => refInstanceId(registry.get(sender)) },
+	);
 	const gate = Promise.withResolvers<void>();
 	const registerJob = manager.register.bind(manager);
 	vi.spyOn(manager, "register").mockImplementation((type, label, run, options) =>
@@ -1177,10 +1194,33 @@ describe("answer bookkeeping counts an answer only toward the instance that aske
 		}).toEqual({ b: [["Scout", true]], a: [["Scout", false]], byName: [["Scout", false]], bWaits: true });
 	});
 
-	it("fills a reserved send's asker from the reservation, not from the name's holder at bus entry", async () => {
+	it("fills a reserved send's asker from the one its reservation carries, never from the name's holder", async () => {
 		// If this regresses, a reserved send that names no asker (an older worker's) takes it from whoever holds the
-		// sender's name when the send enters the bus: a conversation that took the name after the reservation is
-		// recorded as asking, inherits the question, and the conversation that asked loses it.
+		// sender's name, at the reservation or as the send enters the bus: a conversation that took the name before
+		// the reservation is recorded as asking, inherits the question, and the conversation that asked loses it.
+		const bus = IrcBus.global();
+		const toScout: IrcMessage[] = [];
+		register("Scout", deliverySession("scout", toScout), { status: "running" });
+		const a = plannerSession("planner-A");
+		// Another conversation took the name before the reservation: the asker is the one the caller read.
+		const b = plannerSession("planner-B");
+		register("Planner", b, { kind: "main", status: "running" });
+		const settled = Promise.withResolvers<void>();
+		cleanups.push(() => settled.resolve());
+		const sequence = bus.trackQueuedSend("Planner", ["Scout"], settled.promise, { fromInstance: a.instanceId });
+		const receipt = await bus.send({ from: "Planner", to: "Scout", body: "from A", sequence });
+		expect({
+			outcome: receipt.outcome,
+			asker: toScout.map(msg => msg.fromInstance),
+			a: owedRows(a.instanceId),
+			b: owedRows(b.instanceId),
+		}).toEqual({ outcome: "injected", asker: [a.instanceId], a: [["Scout", false]], b: [] });
+	});
+
+	it("sends a reserved send whose reservation carries no asker as unknown, whoever holds the name", async () => {
+		// If this regresses, a reservation that carries no asker (its caller could read none) takes the conversation
+		// holding the sender's name, at the reservation or as the send enters the bus: that conversation is recorded
+		// as asking, though nothing shows it asked, and the woken agent's automatic answer is delivered to it.
 		const bus = IrcBus.global();
 		const toScout: IrcMessage[] = [];
 		register("Scout", deliverySession("scout", toScout), { status: "running" });
@@ -1189,16 +1229,16 @@ describe("answer bookkeeping counts an answer only toward the instance that aske
 		const settled = Promise.withResolvers<void>();
 		cleanups.push(() => settled.resolve());
 		const sequence = bus.trackQueuedSend("Planner", ["Scout"], settled.promise);
-		// Another conversation takes the name before the reserved send enters the bus.
 		const b = plannerSession("planner-B");
 		register("Planner", b, { kind: "main", status: "running" });
-		const receipt = await bus.send({ from: "Planner", to: "Scout", body: "from A", sequence });
+		const receipt = await bus.send({ from: "Planner", to: "Scout", body: "from someone", sequence });
 		expect({
 			outcome: receipt.outcome,
 			asker: toScout.map(msg => msg.fromInstance),
+			// Unknown: the question counts for every conversation of the name.
 			a: owedRows(a.instanceId),
 			b: owedRows(b.instanceId),
-		}).toEqual({ outcome: "injected", asker: [a.instanceId], a: [["Scout", false]], b: [] });
+		}).toEqual({ outcome: "injected", asker: [undefined], a: [["Scout", false]], b: [["Scout", false]] });
 	});
 
 	it("makes the conversation holding Main owe nothing for cleanse's follow-up, which is no conversation", async () => {
@@ -1223,26 +1263,19 @@ describe("answer bookkeeping counts an answer only toward the instance that aske
 });
 
 describe("an asker is recorded only from evidence captured where the send starts", () => {
-	it("takes the name's holder when an agent:// write without its session handle starts", async () => {
-		// If this regresses, a write whose tool session gives no session handle (the handle is optional) is stamped
-		// with an asker only when it enters the bus, after an await: a conversation that took the name in between is
-		// recorded as asking, and the woken agent's automatic answer is delivered to that conversation.
+	it("sends an agent:// write without its session handle as an unknown sender, which nobody answers automatically", async () => {
+		// If this regresses, a write whose tool session gives no session handle (the handle is optional) takes its
+		// asker from whatever holds the sender's name: a conversation that took the name before that read is recorded
+		// as asking, and the woken agent's automatic answer is delivered to that conversation. Unknown, the question
+		// counts for every conversation of the name, and nobody gets an automatic answer.
+		const bus = IrcBus.global();
 		const planner = sender();
 		const toPlanner = admitted(planner);
 		const next = realSession("Planner");
 		const toNext = admitted(next);
 		const scout = idleSubagent("Scout");
 		const relays = relayReceipts();
-		const tools = {
-			cwd: process.cwd(),
-			hasUI: false,
-			settings: Settings.isolated({ "launch.enabled": false }),
-			agentRegistry: registry,
-			getAgentId: () => "Planner",
-			getSessionFile: () => null,
-			getSessionSpawns: () => null,
-		} as unknown as ToolSession;
-		const writing = InternalUrlRouter.instance().write("agent://Scout", "status?", { session: tools });
+		const writing = InternalUrlRouter.instance().write("agent://Scout", "status?", { session: plannerTools() });
 		// Another conversation takes the name before the write's continuation.
 		register("Planner", next, { kind: "main" });
 		expect((await writing)?.isError).not.toBe(true);
@@ -1250,8 +1283,11 @@ describe("an asker is recorded only from evidence captured where the send starts
 		expect({
 			toPlanner,
 			toNext,
-			relays: relays.map(({ message, receipt }) => [message.toInstance, receipt.outcome]),
-		}).toEqual({ toPlanner: [], toNext: [], relays: [[planner.instanceId, "failed"]] });
+			relays: relays.length,
+			owed: [planner, next].map(conversation =>
+				bus.unansweredSends("Planner", 0, conversation.instanceId).map(row => row.to),
+			),
+		}).toEqual({ toPlanner: [], toNext: [], relays: 0, owed: [["Scout"], ["Scout"]] });
 	});
 
 	it("records no asker for an unstamped send that enters the bus unreserved, and relays it to nobody", async () => {
@@ -1277,6 +1313,559 @@ describe("an asker is recorded only from evidence captured where the send starts
 			),
 		}).toEqual({ toNext: [], relays: 0, owed: [["Scout"], ["Scout"]] });
 	});
+});
+
+/** A tool session of the main agent `Planner`: with `self`, it gives that session's handle (the handle is optional). */
+function plannerTools(self?: AgentSession, asyncJobManager?: AsyncJobManager): ToolSession {
+	return {
+		cwd: process.cwd(),
+		hasUI: false,
+		settings: Settings.isolated({ "launch.enabled": false }),
+		agentRegistry: registry,
+		getAgentId: () => "Planner",
+		getSessionFile: () => null,
+		getSessionSpawns: () => null,
+		...(self ? { getAgentSession: () => self } : {}),
+		...(asyncJobManager ? { asyncJobManager } : {}),
+	} as unknown as ToolSession;
+}
+
+/**
+ * From now on: the sends from `from` as they reach the bus (`onSend` runs then, before the bus takes each), the
+ * first one's receipt, and every wake-turn relay with its receipt.
+ */
+function busTraffic(from: string, onSend?: () => void) {
+	const bus = IrcBus.global();
+	const send = bus.send.bind(bus);
+	const sent: IrcSend[] = [];
+	const relays: Array<{ message: IrcSend; receipt: IrcDeliveryReceipt }> = [];
+	const first = Promise.withResolvers<IrcDeliveryReceipt>();
+	vi.spyOn(bus, "send").mockImplementation(async (message, signal) => {
+		const own = message.from === from && !message.wakeRelay;
+		if (own) {
+			sent.push({ ...message });
+			onSend?.();
+		}
+		const receipt = await send(message, signal);
+		if (own) first.resolve(receipt);
+		if (message.wakeRelay) relays.push({ message, receipt });
+		return receipt;
+	});
+	return { sent, relays, delivered: first.promise };
+}
+
+/** A subagent worker running the agents-bridge fixture, terminated by the case's cleanups. */
+async function startBridgeWorker(): Promise<AgentsProbe> {
+	const probe = Promise.withResolvers<AgentsProbe>();
+	const probeService: ThreadService = {
+		name: "agents-probe",
+		globals: (): AgentsProbeGlobals => ({ ready: received => probe.resolve(received) }),
+	};
+	const worker = new SubagentWorker({
+		entry: new URL("./fixtures/agents-bridge-worker.ts", import.meta.url),
+		services: [identityThreadService, agentsThreadService, asyncJobsThreadService, probeService],
+		initTimeoutMs: 20_000,
+	});
+	cleanups.push(() => worker.terminate("test end"));
+	await worker.ready;
+	return await probe.promise;
+}
+
+describe("a message is from the conversation that made the call, read where the call starts", () => {
+	for (const queued of [false, true]) {
+		for (const handle of [true, false]) {
+			it(`${queued ? "a queued" : "an inline"} write ${handle ? "with" : "without"} its session handle: the progress callback hands the name to another conversation`, async () => {
+				// If this regresses, the sender is read after the `write` tool's progress callback (which runs before the
+				// tool hands the message to `agent://`), from whatever holds the sender's name then: the conversation that
+				// took the name in the callback is recorded as asking, and the woken agent's automatic answer is delivered
+				// to it. Without a handle the caller is unknown: nobody gets an automatic answer, and the question counts
+				// for every conversation of the name.
+				const bus = IrcBus.global();
+				const planner = sender();
+				const toPlanner = admitted(planner);
+				const next = realSession("Planner");
+				const toNext = admitted(next);
+				const scout = idleSubagent("Scout", { deferWake: true });
+				const { sent, relays } = busTraffic("Planner");
+				const jobs = queued ? queue("Planner") : undefined;
+				const tool = new WriteTool(plannerTools(handle ? planner : undefined, jobs?.manager));
+				let updates = 0;
+				const written = await tool.execute(
+					"write",
+					{ path: "agent://Scout", content: "status?" },
+					undefined,
+					() => {
+						updates++;
+						register("Planner", next, { kind: "main" });
+					},
+				);
+				expect(written.isError).not.toBe(true);
+				await jobs?.settle();
+				scout.wakeDeferred();
+				await scout.settled();
+				expect({
+					updates,
+					from: sent.map(message => message.fromInstance),
+					toPlanner,
+					toNext,
+					relays: relays.map(({ message, receipt }) => [message.toInstance, receipt.outcome]),
+					owed: [planner, next].map(conversation =>
+						bus.unansweredSends("Planner", 0, conversation.instanceId).map(row => row.to),
+					),
+				}).toEqual(
+					handle
+						? {
+								updates: 1,
+								from: [planner.instanceId],
+								toPlanner: [],
+								toNext: [],
+								relays: [[planner.instanceId, "failed"]],
+								owed: [["Scout"], []],
+							}
+						: {
+								updates: 1,
+								from: [undefined],
+								toPlanner: [],
+								toNext: [],
+								relays: [],
+								owed: [["Scout"], ["Scout"]],
+							},
+				);
+			});
+		}
+
+		it(`${queued ? "a queued" : "an inline"} write is from the conversation and run its call started in, whatever the progress callback changes`, async () => {
+			// If this regresses, the `write` tool's caller is read after its progress callback: a callback that starts
+			// another conversation on the calling session, or outlives the call's run, makes the message look sent by
+			// that conversation and by no run, so the automatic answer goes to the conversation that did not ask, and
+			// the wake relay cannot tell its own run's message.
+			const planner = sender();
+			idleSubagent("Scout", { deferWake: true });
+			const { sent } = busTraffic("Planner");
+			const jobs = queued ? queue("Planner") : undefined;
+			const started = { instanceId: planner.instanceId, sessionId: planner.sessionManager.getSessionId() };
+			let run: number | undefined = 7;
+			const executingRun = Agent.executingRunOrdinal;
+			vi.spyOn(Agent, "executingRunOrdinal").mockImplementation(agent =>
+				agent === planner.agent ? run : executingRun(agent),
+			);
+			cleanups.push(() => Reflect.deleteProperty(planner, "instanceId"));
+			const tool = new WriteTool(plannerTools(planner, jobs?.manager));
+			const written = await tool.execute("write", { path: "agent://Scout", content: "status?" }, undefined, () => {
+				// The calling session starts another conversation (a /new that commits here), and the call's run ends.
+				Object.defineProperty(planner, "instanceId", { configurable: true, get: () => "inst-later" });
+				vi.spyOn(planner.sessionManager, "getSessionId").mockReturnValue("session-later");
+				run = undefined;
+			});
+			expect(written.isError).not.toBe(true);
+			await jobs?.settle();
+			expect(
+				sent.map(message => ({
+					fromInstance: message.fromInstance,
+					sessionId: message.fromSession?.sessionId,
+					run: message.run,
+				})),
+			).toEqual([
+				{
+					fromInstance: started.instanceId,
+					sessionId: started.sessionId,
+					run: { sessionKey: planner.instanceKey, run: 7 },
+				},
+			]);
+		});
+
+		it(`${queued ? "a queued" : "an inline"} write carries the run that made it, also when the run ends before the message reaches the bus`, async () => {
+			// If this regresses, the sending run is read late: after the send's address is awaited (`executeSend`), or
+			// in the queued job's body (`enqueueSend`). A run that ended meanwhile stamps nothing, and the wake relay of
+			// a turn that sent this answer itself sends the waker a second one.
+			const planner = sender();
+			idleSubagent("Scout", { deferWake: true });
+			const { sent } = busTraffic("Planner");
+			const jobs = queued ? queue("Planner") : undefined;
+			let run: number | undefined = 7;
+			const executingRun = Agent.executingRunOrdinal;
+			vi.spyOn(Agent, "executingRunOrdinal").mockImplementation(agent =>
+				agent === planner.agent ? run : executingRun(agent),
+			);
+			const tool = new WriteTool(plannerTools(planner, jobs?.manager));
+			const writing = tool.execute("write", { path: "agent://Scout", content: "status?" });
+			// The run that made the call ends before its message reaches the bus.
+			run = undefined;
+			expect((await writing).isError).not.toBe(true);
+			await jobs?.settle();
+			expect(sent.map(message => message.run)).toEqual([{ sessionKey: planner.instanceKey, run: 7 }]);
+		});
+
+		it(`${queued ? "a queued" : "an inline"} agent:// write that its origin read no caller for reads the calling session before any registry lookup`, async () => {
+			// If this regresses, `agent://` reads the calling session after its first registry lookup (on a worker, a
+			// call to the main thread): a conversation the calling session started meanwhile, or the end of the call's
+			// run, makes the message look sent by that conversation and by no run.
+			const planner = sender();
+			idleSubagent("Scout", { deferWake: true });
+			const { sent } = busTraffic("Planner");
+			const jobs = queued ? queue("Planner") : undefined;
+			const started = { instanceId: planner.instanceId, sessionId: planner.sessionManager.getSessionId() };
+			let run: number | undefined = 7;
+			const executingRun = Agent.executingRunOrdinal;
+			vi.spyOn(Agent, "executingRunOrdinal").mockImplementation(agent =>
+				agent === planner.agent ? run : executingRun(agent),
+			);
+			cleanups.push(() => Reflect.deleteProperty(planner, "instanceId"));
+			const get = registry.get.bind(registry);
+			const lookups = vi.spyOn(registry, "get").mockImplementation(id => {
+				if (id === "Scout" && run !== undefined) {
+					// The recipient's lookup: the calling session starts another conversation, and the call's run ends.
+					Object.defineProperty(planner, "instanceId", { configurable: true, get: () => "inst-later" });
+					vi.spyOn(planner.sessionManager, "getSessionId").mockReturnValue("session-later");
+					run = undefined;
+				}
+				return get(id);
+			});
+			// A write handed to the router directly, with no caller read at its origin.
+			const written = await InternalUrlRouter.instance().write("agent://Scout", "status?", {
+				session: plannerTools(planner, jobs?.manager),
+			});
+			expect(written?.isError).not.toBe(true);
+			await jobs?.settle();
+			expect(lookups).toHaveBeenCalledWith("Scout");
+			expect(
+				sent.map(message => ({
+					fromInstance: message.fromInstance,
+					sessionId: message.fromSession?.sessionId,
+					run: message.run,
+				})),
+			).toEqual([
+				{
+					fromInstance: started.instanceId,
+					sessionId: started.sessionId,
+					run: { sessionKey: planner.instanceKey, run: 7 },
+				},
+			]);
+		});
+
+		for (const handle of [true, false]) {
+			for (const handoff of ["recipient", "send"] as const) {
+				it(`a worker's ${queued ? "queued" : "inline"} write ${handle ? "with" : "without"} its session handle: another conversation takes the name ${handoff === "recipient" ? "after the worker's first registry call" : "as the message reaches the bus"}`, async () => {
+					// If this regresses, a worker's write reads its sender from the main registry (each lookup a separate
+					// synchronous call to the main thread): a conversation that took the name between two lookups is
+					// recorded as asking, and the woken agent's automatic answer is delivered to it. With its session
+					// handle the write is from the worker's own conversation; without one, from an unknown sender.
+					const bus = IrcBus.global();
+					const worker = await startBridgeWorker();
+					await worker.open("Planner", {});
+					const original = refInstanceId(registry.get("Planner"));
+					expect(original).toBeString();
+					const next = realSession("Planner");
+					const toNext = admitted(next);
+					const scout = realSession("Scout");
+					register("Scout", scout);
+					attachIrcWakeTurnMonitor(scout, { id: "Scout", agent: wakeAgent, storeMaskCwd: "/tmp" });
+					const manager = queued ? new AsyncJobManager({}) : undefined;
+					if (manager) {
+						cleanups.push(() => manager.dispose());
+						manager.registerDeliverySink("Planner", () => {});
+					}
+					let handedOver = false;
+					const handOver = () => {
+						if (handedOver) return;
+						handedOver = true;
+						register("Planner", next, { kind: "main" });
+					};
+					const holders: Array<string | undefined> = [];
+					const get = registry.get.bind(registry);
+					vi.spyOn(registry, "get").mockImplementation(id => {
+						const ref = get(id);
+						if (handoff === "recipient" && id === "Scout" && !handedOver) {
+							holders.push(refInstanceId(get("Planner")));
+							// Main serves the worker's next call only after this microtask.
+							queueMicrotask(handOver);
+						}
+						return ref;
+					});
+					const { sent, relays, delivered } = busTraffic("Planner", handoff === "send" ? handOver : undefined);
+					const job = await worker.writePeer(manager, "Planner", "Scout", "status?", { handle });
+					if (manager) {
+						await manager.waitForAll();
+						expect(job && manager.getJob(job)?.status).toBe("completed");
+					}
+					expect((await delivered).outcome).toBe("woken");
+					await scout.waitForIrcReplies();
+					const who = (instance: string | null | undefined) =>
+						instance === original ? "A" : instance === next.instanceId ? "B" : instance;
+					expect({
+						handedOver,
+						holders,
+						from: sent.map(message => who(message.fromInstance)),
+						toNext,
+						relays: relays.map(({ message, receipt }) => [who(message.toInstance), receipt.outcome]),
+						owed: handle
+							? []
+							: [original, next.instanceId].map(instance =>
+									bus.unansweredSends("Planner", 0, instance).map(row => row.to),
+								),
+					}).toEqual({
+						handedOver: true,
+						holders: handoff === "recipient" ? [original] : [],
+						from: [handle ? "A" : undefined],
+						toNext: [],
+						relays: handle ? [["A", "failed"]] : [],
+						owed: handle ? [] : [["Scout"], ["Scout"]],
+					});
+				}, 60_000);
+			}
+		}
+
+		for (const via of ["write tool", "router"] as const) {
+			it(`${queued ? "a queued" : "an inline"} write via the ${via} is from the calling conversation, also when another one already holds its name as the call starts`, async () => {
+				// If this regresses, the sender is read where the call starts from whatever holds the sender's name (the
+				// registry), not from the calling session: the conversation that holds the name is recorded as asking,
+				// and the woken agent's automatic answer reaches it.
+				const bus = IrcBus.global();
+				const planner = sender();
+				const toPlanner = admitted(planner);
+				const next = realSession("Planner");
+				const toNext = admitted(next);
+				// Another conversation holds the name before the call starts; the calling conversation still runs.
+				register("Planner", next, { kind: "main" });
+				const scout = idleSubagent("Scout", { deferWake: true });
+				const { sent, relays } = busTraffic("Planner");
+				const jobs = queued ? queue("Planner") : undefined;
+				const executingRun = Agent.executingRunOrdinal;
+				vi.spyOn(Agent, "executingRunOrdinal").mockImplementation(agent =>
+					agent === planner.agent ? 7 : executingRun(agent),
+				);
+				const tools = plannerTools(planner, jobs?.manager);
+				if (via === "write tool") {
+					const written = await new WriteTool(tools).execute("write", {
+						path: "agent://Scout",
+						content: "status?",
+					});
+					expect(written.isError).not.toBe(true);
+				} else {
+					const written = await InternalUrlRouter.instance().write("agent://Scout", "status?", { session: tools });
+					expect(written?.isError).not.toBe(true);
+				}
+				await jobs?.settle();
+				scout.wakeDeferred();
+				await scout.settled();
+				expect({
+					from: sent.map(message => message.fromInstance),
+					run: sent.map(message => message.run),
+					toPlanner,
+					toNext,
+					relays: relays.map(({ message, receipt }) => [message.toInstance, receipt.outcome]),
+					owed: [planner, next].map(conversation =>
+						bus.unansweredSends("Planner", 0, conversation.instanceId).map(row => row.to),
+					),
+				}).toEqual({
+					from: [planner.instanceId],
+					run: [{ sessionKey: planner.instanceKey, run: 7 }],
+					toPlanner: [],
+					toNext: [],
+					relays: [[planner.instanceId, "failed"]],
+					owed: [["Scout"], []],
+				});
+			});
+		}
+
+		for (const via of ["write tool", "router"] as const) {
+			for (const when of ["instanceId", "sessionId", "send"] as const) {
+				it(`a worker's ${queued ? "queued" : "inline"} write via the ${via}, through the calling session's peer handle: that session starts another conversation ${when === "send" ? "as the message reaches the bus" : `once main has served the worker its ${when}`}`, async () => {
+					// If this regresses, a worker reads the calling session's fields through its peer handle one at a time,
+					// each a separate call to the main thread: a /new that main starts between two of them pairs one
+					// conversation's session id with another's instance id, and the woken agent's automatic answer
+					// reaches the conversation that did not ask.
+					const worker = await startBridgeWorker();
+					const planner = sender();
+					const started = { instanceId: planner.instanceId, sessionId: planner.sessionManager.getSessionId() };
+					const toPlanner = admitted(planner);
+					const scout = realSession("Scout");
+					register("Scout", scout);
+					attachIrcWakeTurnMonitor(scout, { id: "Scout", agent: wakeAgent, storeMaskCwd: "/tmp" });
+					const manager = queued ? new AsyncJobManager({}) : undefined;
+					if (manager) {
+						cleanups.push(() => manager.dispose());
+						manager.registerDeliverySink("Planner", () => {});
+					}
+					let renewed: Promise<boolean> | undefined;
+					const renew = () => {
+						renewed ??= planner.newSession();
+					};
+					// The fields of the calling session main serves the worker's peer handle.
+					const served: string[] = [];
+					const serve = (session: unknown, field: "instanceId" | "sessionId") => {
+						if (session !== planner) return;
+						served.push(field);
+						if (field === when) queueMicrotask(renew);
+					};
+					const { instanceId, sessionId } = SESSION_STATE_READERS;
+					vi.spyOn(SESSION_STATE_READERS, "instanceId").mockImplementation(session => {
+						serve(session, "instanceId");
+						return instanceId(session);
+					});
+					vi.spyOn(SESSION_STATE_READERS, "sessionId").mockImplementation(session => {
+						serve(session, "sessionId");
+						return sessionId(session);
+					});
+					const { sent, relays, delivered } = busTraffic("Planner", when === "send" ? renew : undefined);
+					const job = await worker.writePeer(manager, "Planner", "Scout", "status?", {
+						origin: planner,
+						direct: via === "router",
+					});
+					if (manager) {
+						await manager.waitForAll();
+						expect(job && manager.getJob(job)?.status).toBe("completed");
+					}
+					expect((await delivered).outcome).toBe("woken");
+					expect(await renewed).toBe(true);
+					await scout.waitForIrcReplies();
+					const who = (instance: string | null | undefined) =>
+						instance === started.instanceId ? "A" : instance === planner.instanceId ? "B" : instance;
+					expect({
+						served: served.includes(when === "send" ? "instanceId" : when),
+						from: sent.map(message => [
+							who(message.fromInstance),
+							message.fromSession?.sessionId === started.sessionId,
+						]),
+						toPlanner,
+						relays: relays.map(({ message, receipt }) => [who(message.toInstance), receipt.outcome]),
+					}).toEqual({ served: true, from: [["A", true]], toPlanner: [], relays: [["A", "failed"]] });
+				}, 60_000);
+			}
+		}
+
+		for (const origin of ["home", "worker"] as const) {
+			it(`${queued ? "a queued" : "an inline"} write ${origin === "home" ? "on the calling session's thread" : "on a worker, through the calling session's peer handle,"} while that session's transition to another conversation is open is from an unknown sender`, async () => {
+				// If this regresses, the caller is read in the middle of a transition (a /new still flushing the
+				// conversation it leaves): the instance id is then the one the transition would install, which no
+				// conversation holds yet, so the message is recorded as asked by the conversation the /new starts, and
+				// the woken agent's automatic answer reaches that conversation.
+				const worker = origin === "worker" ? await startBridgeWorker() : undefined;
+				const planner = sender();
+				const toPlanner = admitted(planner);
+				const scout = realSession("Scout");
+				register("Scout", scout);
+				attachIrcWakeTurnMonitor(scout, { id: "Scout", agent: wakeAgent, storeMaskCwd: "/tmp" });
+				const manager = queued ? new AsyncJobManager({}) : undefined;
+				if (manager) {
+					cleanups.push(() => manager.dispose());
+					manager.registerDeliverySink("Planner", () => {});
+				}
+				// The /new holds at its flush of the conversation it leaves, with its instance change open.
+				const flushing = Promise.withResolvers<void>();
+				const flushed = Promise.withResolvers<void>();
+				const flush = planner.sessionManager.flush.bind(planner.sessionManager);
+				vi.spyOn(planner.sessionManager, "flush").mockImplementation(async () => {
+					flushing.resolve();
+					await flushed.promise;
+					return await flush();
+				});
+				const started = planner.instanceId;
+				const renewed = planner.newSession();
+				await flushing.promise;
+				// The transition installed the id of the conversation it starts, and can still roll back.
+				expect(planner.instanceId).not.toBe(started);
+				const { sent, relays, delivered } = busTraffic("Planner");
+				let job: string | undefined;
+				if (worker) {
+					job = await worker.writePeer(manager, "Planner", "Scout", "status?", { origin: planner });
+				} else {
+					const written = await new WriteTool(plannerTools(planner, manager)).execute("write", {
+						path: "agent://Scout",
+						content: "status?",
+					});
+					job = written.details?.message?.jobId;
+				}
+				flushed.resolve();
+				expect(await renewed).toBe(true);
+				if (manager) {
+					await manager.waitForAll();
+					expect(job && manager.getJob(job)?.status).toBe("completed");
+				}
+				expect((await delivered).outcome).toBe("woken");
+				await scout.waitForIrcReplies();
+				expect({
+					from: sent.map(message => [message.fromInstance, message.fromSession]),
+					toPlanner,
+					relays: relays.length,
+				}).toEqual({ from: [[undefined, undefined]], toPlanner: [], relays: 0 });
+			}, 60_000);
+		}
+	}
+
+	for (const origin of ["home", "worker"] as const) {
+		for (const handoff of [false, true]) {
+			it(`a queued write's failure notice ${origin === "worker" ? "from a worker " : ""}goes to the conversation that sent it${handoff ? ", not to one that took its name before the message job registered" : ""}`, async () => {
+				// If this regresses, the message job is registered for the sender's name alone and takes the name's
+				// delivery sink as it is at the registration: a conversation that took the name between the call's start
+				// and the registration (in the progress callback; on a worker, at its calls to the main thread before
+				// the registration) is told that a message it never sent failed.
+				const bus = IrcBus.global();
+				const worker = origin === "worker" ? await startBridgeWorker() : undefined;
+				const planner = worker ? undefined : sender();
+				if (worker) await worker.open("Planner", {});
+				const sending = planner?.instanceId ?? refInstanceId(registry.get("Planner"));
+				expect(sending).toBeString();
+				const next = realSession("Planner");
+				register("Scout", realSession("Scout"));
+				const manager = new AsyncJobManager({});
+				cleanups.push(() => manager.dispose());
+				const notices = { sender: [] as string[], next: [] as string[] };
+				manager.registerDeliverySink(
+					"Planner",
+					jobId => {
+						notices.sender.push(jobId);
+					},
+					{ instanceId: () => sending },
+				);
+				let handedOver = false;
+				const handOver = () => {
+					if (!handoff || handedOver) return;
+					handedOver = true;
+					register("Planner", next, { kind: "main" });
+					manager.registerDeliverySink(
+						"Planner",
+						jobId => {
+							notices.next.push(jobId);
+						},
+						{ instanceId: () => next.instanceId },
+					);
+				};
+				// Scout refuses the message: the message job fails, and its notice goes out.
+				vi.spyOn(bus, "send").mockImplementation(async message => ({
+					to: message.to,
+					outcome: "failed" as const,
+					error: "Scout refused the message",
+				}));
+				let job: string | undefined;
+				if (worker) {
+					const get = registry.get.bind(registry);
+					vi.spyOn(registry, "get").mockImplementation(id => {
+						// Main serves the worker's next call only after this microtask.
+						if (id === "Scout") queueMicrotask(handOver);
+						return get(id);
+					});
+					job = await worker.writePeer(manager, "Planner", "Scout", "status?", { handle: true });
+				} else {
+					const written = await new WriteTool(plannerTools(planner, manager)).execute(
+						"write",
+						{ path: "agent://Scout", content: "status?" },
+						undefined,
+						handOver,
+					);
+					job = written.details?.message?.jobId;
+				}
+				expect(job).toBeString();
+				await manager.waitForAll();
+				await manager.drainDeliveries();
+				expect({ handedOver, status: job && manager.getJob(job)?.status, notices }).toEqual({
+					handedOver: handoff,
+					status: "failed",
+					notices: { sender: handoff || !job ? [] : [job], next: [] },
+				});
+			}, 60_000);
+		}
+	}
 });
 
 /** A session fake that admits every IRC message (into `into`) while a turn of it runs. */
@@ -1550,4 +2139,772 @@ describe("a canceled wait does not acknowledge the message it discarded", () => 
 		// It stays in the mailbox for a later wait/inbox rather than vanishing.
 		expect(bus.take("Worker", undefined, "inst-A")?.body).toBe("for A");
 	});
+});
+
+describe("a write's failure notice goes only to an ancestor captured with the sending conversation", () => {
+	/** A `Planner` conversation spawned by `parent`. */
+	const planner = (parent: string) => realSession("Planner", undefined, undefined, undefined, undefined, parent);
+	for (const via of ["the write tool", "a worker"] as const) {
+		for (const handoff of ["same parent", "after", "before", "during"] as const) {
+			const when =
+				handoff === "same parent"
+					? "under the sender's own parent, during the call"
+					: `under another parent ${handoff} the message job registers`;
+			it(`via ${via}: another conversation takes the sender's name ${when}`, async () => {
+				// If this regresses, the notice goes to the parent of whoever holds the sender's name when the job
+				// registers or delivers: an agent that never spawned the sender.
+				const worker = via === "a worker" ? await startBridgeWorker() : undefined;
+				// Built after their parents register, as a spawn is: each records its parent's conversation.
+				for (const id of ["ParentA", "ParentB", "Scout"]) register(id, realSession(id));
+				const a = planner("ParentA");
+				const bParent = handoff === "same parent" ? "ParentA" : "ParentB";
+				const b = planner(bParent);
+				register("Planner", a, { parentId: "ParentA" });
+				const manager = new AsyncJobManager({});
+				cleanups.push(() => manager.dispose());
+				const notices: Array<[string, string]> = [];
+				for (const owner of ["ParentA", "ParentB"]) {
+					manager.registerDeliverySink(
+						owner,
+						id => {
+							notices.push([owner, id]);
+						},
+						{ instanceId: () => registry.get(owner)?.session?.instanceId },
+					);
+				}
+				let unregister = manager.registerDeliverySink(
+					"Planner",
+					id => {
+						notices.push(["A", id]);
+					},
+					{ instanceId: () => a.instanceId },
+				);
+				let switched = false;
+				const switchName = () => {
+					if (switched) return;
+					switched = true;
+					unregister();
+					register("Planner", b, { parentId: bParent });
+					unregister = manager.registerDeliverySink(
+						"Planner",
+						id => {
+							notices.push(["B", id]);
+						},
+						{ instanceId: () => b.instanceId },
+					);
+				};
+				const atDelivery = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				let from: string | null | undefined;
+				const bus = IrcBus.global();
+				const send = bus.send.bind(bus);
+				vi.spyOn(bus, "send").mockImplementation(async (message, signal) => {
+					from = message.fromInstance;
+					atDelivery.resolve();
+					await release.promise;
+					return await send(message, signal);
+				});
+				if (handoff === "before") switchName();
+				const handSoon = () => {
+					if (handoff === "during" || handoff === "same parent") switchName();
+				};
+				let job: string | undefined;
+				if (worker) {
+					const read = registry.get.bind(registry);
+					vi.spyOn(registry, "get").mockImplementation(id => {
+						const ref = read(id);
+						if (id === "Scout") queueMicrotask(handSoon);
+						return ref;
+					});
+					job = await worker.writePeer(manager, "Planner", "Scout", "question", { origin: a, handle: true });
+				} else {
+					const result = await new WriteTool(plannerTools(a, manager)).execute(
+						"write",
+						{ path: "agent://Scout", content: "question" },
+						undefined,
+						handSoon,
+					);
+					job = result.details?.message?.jobId;
+				}
+				expect(job).toBeString();
+				await atDelivery.promise;
+				const bound = job ? manager.getJob(job)?.ownerInstanceId : undefined;
+				if (handoff === "after") switchName();
+				// The recipient is replaced, so the send fails, and the sender's name has no sink left.
+				register("Scout", realSession("Scout"));
+				unregister();
+				release.resolve();
+				await manager.waitForAll();
+				await manager.drainDeliveries();
+				expect({
+					switched,
+					fromA: from === a.instanceId,
+					boundA: bound === a.instanceId,
+					status: job ? manager.getJob(job)?.status : undefined,
+					notices: notices.map(([owner, id]) => [owner, id === job]),
+				}).toEqual({ switched: true, fromA: true, boundA: true, status: "failed", notices: [["ParentA", true]] });
+			}, 30_000);
+		}
+	}
+});
+
+describe("a wait reads its run start with its own conversation", () => {
+	for (const via of ["a worker", "the calling thread"] as const) {
+		for (const [askerRun, holderRun] of [
+			["before", "before"],
+			["before", "after"],
+			["after", "before"],
+			["after", "after"],
+		] as const) {
+			it(`via ${via}: the asker's run started ${askerRun} its question, the name's new holder's ${holderRun}`, async () => {
+				// If this regresses, the wait takes the run start of whoever holds its name now and pairs it with its
+				// own conversation: it waits on a question its own run did not ask, or misses one it did.
+				const worker = via === "a worker" ? await startBridgeWorker() : undefined;
+				const a = realSession("Planner");
+				const b = realSession("Planner");
+				const scout = realSession("Scout");
+				const before = Date.now();
+				const bus = IrcBus.global();
+				if (worker) await worker.open("Planner", {});
+				else register("Planner", a);
+				const asker = refInstanceId(registry.get("Planner"));
+				if (asker === undefined) throw new Error("the asker has no instance");
+				register("Scout", scout);
+				vi.spyOn(scout, "deliverIrcMessage").mockImplementation(async () => "injected");
+				const asked = await bus.send({ from: "Planner", to: "Scout", body: "which file?", fromInstance: asker });
+				expect(asked.outcome).toBe("injected");
+				await Bun.sleep(5);
+				const after = Date.now();
+				const runStartedAt = askerRun === "before" ? before : after;
+				Object.defineProperty(a, "runStartedAt", { configurable: true, get: () => runStartedAt });
+				Object.defineProperty(b, "runStartedAt", {
+					configurable: true,
+					get: () => (holderRun === "before" ? before : after),
+				});
+				register("Planner", b);
+				const text = worker
+					? await worker.waitAs("Planner", { asked: asker, runStartedAt })
+					: ((await new WaitTool(plannerTools(a)).execute("wait", {})).content.find(part => part.type === "text")
+							?.text ?? "");
+				expect(text.includes("Scout")).toBe(askerRun === "before");
+			}, 30_000);
+		}
+	}
+});
+
+describe("the ancestors past the parent, and a wait during a change of conversation", () => {
+	it("a write's failure notice goes to the sender's grandparent when its parent takes none", async () => {
+		// The chain the session records when it is built, as a spawn is: the parent, then the parent's recorded lineage.
+		register("Grand", realSession("Grand"));
+		register("ParentA", realSession("ParentA"), { parentId: "Grand" });
+		register("Scout", realSession("Scout"));
+		const a = realSession("Planner", undefined, undefined, undefined, undefined, "ParentA");
+		register("Planner", a, { parentId: "ParentA" });
+		const manager = new AsyncJobManager({});
+		cleanups.push(() => manager.dispose());
+		const notices: string[] = [];
+		// Only the grandparent has a sink: the parent takes no notice, nor does the sender's name.
+		manager.registerDeliverySink(
+			"Grand",
+			id => {
+				notices.push(id);
+			},
+			{ instanceId: () => registry.get("Grand")?.session?.instanceId },
+		);
+		const bus = IrcBus.global();
+		vi.spyOn(bus, "send").mockImplementation(async message => ({
+			to: message.to,
+			outcome: "failed" as const,
+			error: "Scout refused the message",
+		}));
+		const result = await new WriteTool(plannerTools(a, manager)).execute("write", {
+			path: "agent://Scout",
+			content: "question",
+		});
+		const job = result.details?.message?.jobId;
+		expect(job).toBeString();
+		await manager.waitForAll();
+		await manager.drainDeliveries();
+		expect({ status: job ? manager.getJob(job)?.status : undefined, notices }).toEqual({
+			status: "failed",
+			notices: [job as string],
+		});
+	});
+
+	it("a wait made while its session's /new is open still waits on the question the conversation it leaves asked", async () => {
+		const bus = IrcBus.global();
+		register("Scout", deliverySession("scout", []), { status: "running" });
+		const planner = sender();
+		const started = planner.instanceId;
+		const asked = await bus.send({ from: "Planner", to: "Scout", body: "which file?", fromInstance: started });
+		expect(asked.outcome).not.toBe("failed");
+		const flushing = Promise.withResolvers<void>();
+		const flushed = Promise.withResolvers<void>();
+		const flush = planner.sessionManager.flush.bind(planner.sessionManager);
+		vi.spyOn(planner.sessionManager, "flush").mockImplementation(async () => {
+			flushing.resolve();
+			await flushed.promise;
+			return await flush();
+		});
+		const renewed = planner.newSession();
+		cleanups.push(async () => {
+			flushed.resolve();
+			await renewed.catch(() => false);
+		});
+		await flushing.promise;
+		const changing = planner.instanceChanging;
+		const abort = new AbortController();
+		cleanups.push(() => abort.abort());
+		const waiting = plannerWait(planner).execute("wait", {}, abort.signal);
+		const pending = await stillPending(waiting);
+		const text = pending ? "" : ((await waiting).content.find(part => part.type === "text")?.text ?? "");
+		flushed.resolve();
+		expect(await renewed).toBe(true);
+		expect({ changing, pending, text }).toEqual({ changing: true, pending: true, text: "" });
+	});
+});
+
+describe("a write's failure notice goes to the ancestors the sender recorded, never to one resolved by name", () => {
+	for (const via of ["the write tool", "a worker"] as const) {
+		for (const middle of ["stable", "gone", "replaced", "after"] as const) {
+			it(`via ${via}: the sender's parent is ${middle}, and its root still takes the notice`, async () => {
+				// If this regresses, the chain is rebuilt from the parent's name: once the parent ended, nobody is told
+				// that the send failed, and once its name was reused under another root, that root is told.
+				const worker = via === "a worker" ? await startBridgeWorker() : undefined;
+				const manager = new AsyncJobManager({});
+				cleanups.push(() => manager.dispose());
+				const withParent = (name: string, parent: string) =>
+					realSession(name, undefined, undefined, undefined, undefined, parent);
+				for (const name of ["RootA", "RootB", "Scout"]) register(name, realSession(name));
+				const parent = register("Middle", withParent("Middle", "RootA"), { parentId: "RootA" });
+				const a = withParent("Planner", "Middle");
+				const sender = register("Planner", a, { parentId: "Middle" });
+				const notices: Array<[string, string]> = [];
+				for (const name of ["RootA", "RootB"]) {
+					manager.registerDeliverySink(
+						name,
+						id => {
+							notices.push([name, id]);
+						},
+						{ instanceId: () => registry.get(name)?.session?.instanceId },
+					);
+				}
+				const unregister = manager.registerDeliverySink(
+					"Planner",
+					id => {
+						notices.push(["Planner", id]);
+					},
+					{ instanceId: () => a.instanceId },
+				);
+				const replace = () => {
+					expect(registry.unregister("Middle", parent)).toBe(true);
+					if (middle !== "gone") register("Middle", withParent("Middle", "RootB"), { parentId: "RootB" });
+				};
+				if (middle === "gone" || middle === "replaced") replace();
+				const bus = IrcBus.global();
+				const send = bus.send.bind(bus);
+				const entered = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				let fromA = false;
+				vi.spyOn(bus, "send").mockImplementation(async (message, signal) => {
+					fromA = message.fromInstance === a.instanceId;
+					entered.resolve();
+					await release.promise;
+					return send(message, signal);
+				});
+				const job = worker
+					? await worker.writePeer(manager, "Planner", "Scout", "question", { origin: a, handle: true })
+					: (
+							await new WriteTool(plannerTools(a, manager)).execute("write", {
+								path: "agent://Scout",
+								content: "question",
+							})
+						).details?.message?.jobId;
+				if (!job) throw new Error("Expected the send to return a queued job");
+				await entered.promise;
+				const boundA = manager.getJob(job)?.ownerInstanceId === a.instanceId;
+				if (middle === "after") replace();
+				expect(registry.get("Planner")).toBe(sender);
+				expect(sender.ancestors).toEqual(["Middle", "RootA"]);
+				register("Scout", realSession("Scout"));
+				unregister();
+				release.resolve();
+				await manager.waitForAll();
+				await manager.drainDeliveries();
+				expect({ status: manager.getJob(job)?.status, fromA, boundA, notices }).toEqual({
+					status: "failed",
+					fromA: true,
+					boundA: true,
+					notices: [["RootA", job]],
+				});
+			}, 30_000);
+		}
+	}
+});
+
+describe("a refusing sink of the sender's name hands the notice on to the sender's recorded ancestor", () => {
+	for (const via of ["a sink here", "a worker's sink"] as const) {
+		for (const holder of ["the sender", "another conversation"] as const) {
+			it(`via ${via} held by ${holder}`, async () => {
+				// If this regresses, a sink that names no conversation, or one that finds another on its own thread and
+				// returns normally, swallows the notice: the sender's parent is never told that the send failed.
+				const worker = via === "a worker's sink" ? await startBridgeWorker() : undefined;
+				const manager = new AsyncJobManager({});
+				cleanups.push(() => manager.dispose());
+				const notices: Array<[string, string]> = [];
+				const sinkReads: Array<string | undefined> = [];
+				const sinkDeliveries: string[] = [];
+				for (const name of ["ParentA", "ParentB", "Scout"]) register(name, realSession(name));
+				for (const owner of ["ParentA", "ParentB"]) {
+					manager.registerDeliverySink(
+						owner,
+						id => {
+							notices.push([owner, id]);
+						},
+						{ instanceId: () => registry.get(owner)?.session?.instanceId },
+					);
+				}
+				const asPlanner = (parent: string) =>
+					realSession("Planner", undefined, undefined, undefined, undefined, parent);
+				const a = asPlanner("ParentA");
+				register("Planner", a, { parentId: "ParentA" });
+				const parentId = holder === "another conversation" ? "ParentB" : "ParentA";
+				if (worker) {
+					await worker.open("Planner", { parentId });
+					await worker.registerPeerNoticeSink(manager, "Planner");
+				} else {
+					const session = holder === "another conversation" ? asPlanner(parentId) : a;
+					register("Planner", session, { parentId });
+					manager.registerDeliverySink(
+						"Planner",
+						id => {
+							sinkDeliveries.push(id);
+						},
+						{
+							instanceId: () => {
+								sinkReads.push(session.instanceId);
+								return session.instanceId;
+							},
+						},
+					);
+				}
+				const current = refInstanceId(registry.get("Planner"));
+				expect(current).toBeString();
+				const origin = worker && holder === "the sender" ? current : a.instanceId;
+				expect(current === origin).toBe(holder === "the sender");
+				const bus = IrcBus.global();
+				const send = bus.send.bind(bus);
+				const entered = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				let stamp: string | null | undefined;
+				vi.spyOn(bus, "send").mockImplementation(async (message, signal) => {
+					stamp = message.fromInstance;
+					entered.resolve();
+					await release.promise;
+					return send(message, signal);
+				});
+				const job =
+					worker && holder === "the sender"
+						? await worker.writePeer(manager, "Planner", "Scout", "question", { handle: true })
+						: (
+								await new WriteTool(plannerTools(a, manager)).execute("write", {
+									path: "agent://Scout",
+									content: "question",
+								})
+							).details?.message?.jobId;
+				if (!job) throw new Error("Expected the send to return a queued job");
+				await entered.promise;
+				const bound = manager.getJob(job)?.ownerInstanceId;
+				register("Scout", realSession("Scout"));
+				release.resolve();
+				await manager.waitForAll();
+				expect(await manager.drainDeliveries()).toBe(true);
+				const log = worker ? await worker.peerNoticeSinkLog() : { reads: sinkReads, deliveries: sinkDeliveries };
+				expect(log.reads.length).toBeGreaterThan(0);
+				expect({
+					bound: bound === origin,
+					stamp: stamp === origin,
+					status: manager.getJob(job)?.status,
+					reads: log.reads.every(read => read === current),
+					deliveries: log.deliveries,
+					notices,
+				}).toEqual({
+					bound: true,
+					stamp: true,
+					status: "failed",
+					reads: true,
+					deliveries: holder === "the sender" ? [job] : [],
+					notices: holder === "the sender" ? [] : [["ParentA", job]],
+				});
+			}, 30_000);
+		}
+	}
+	for (const via of ["here", "on a worker"] as const) {
+		for (const withSink of [false, true]) {
+			it(`a real session ${via} takes the sender's name ${withSink ? "with" : "without"} its own sink`, async () => {
+				const worker = via === "on a worker" ? await startBridgeWorker() : undefined;
+				const manager = new AsyncJobManager({});
+				cleanups.push(() => manager.dispose());
+				const notices: Array<[string, string]> = [];
+				register("ParentA", realSession("ParentA"));
+				register("Scout", realSession("Scout"));
+				manager.registerDeliverySink(
+					"ParentA",
+					id => {
+						notices.push(["ParentA", id]);
+					},
+					{ instanceId: () => registry.get("ParentA")?.session?.instanceId },
+				);
+				const a = realSession("Planner", undefined, undefined, undefined, undefined, "ParentA");
+				register("Planner", a, { parentId: "ParentA" });
+				const asyncJobManager = withSink ? manager : undefined;
+				const sinks = vi.spyOn(manager, "registerDeliverySink");
+				if (worker) await worker.open("Planner", { parentId: "ParentA", asyncJobManager });
+				else {
+					register(
+						"Planner",
+						realSession("Planner", undefined, undefined, asyncJobManager, undefined, "ParentA"),
+						{
+							parentId: "ParentA",
+						},
+					);
+				}
+				const current = refInstanceId(registry.get("Planner"));
+				expect(current).toBeString();
+				expect(current).not.toBe(a.instanceId);
+				expect(sinks.mock.calls.filter(([owner]) => owner === "Planner").length).toBe(withSink ? 1 : 0);
+				const registered = vi.spyOn(manager, "register");
+				const bus = IrcBus.global();
+				const send = bus.send.bind(bus);
+				const entered = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				let stamp: string | null | undefined;
+				vi.spyOn(bus, "send").mockImplementation(async (message, signal) => {
+					stamp = message.fromInstance;
+					entered.resolve();
+					await release.promise;
+					return send(message, signal);
+				});
+				const job = (
+					await new WriteTool(plannerTools(a, manager)).execute("write", {
+						path: "agent://Scout",
+						content: "question",
+					})
+				).details?.message?.jobId;
+				if (!job) throw new Error("Expected the send to return a queued job");
+				await entered.promise;
+				const bound = manager.getJob(job)?.ownerInstanceId;
+				register("Scout", realSession("Scout"));
+				release.resolve();
+				await manager.waitForAll();
+				await manager.drainDeliveries();
+				const owners = registered.mock.calls.find(([type]) => type === "message")?.[3]?.messageFailureOwners;
+				const parentInstance = refInstanceId(registry.get("ParentA"));
+				if (parentInstance === undefined) throw new Error("ParentA has no instance");
+				expect({
+					bound: bound === a.instanceId,
+					stamp: stamp === a.instanceId,
+					status: manager.getJob(job)?.status,
+					owners,
+					notices,
+				}).toEqual({
+					bound: true,
+					stamp: true,
+					status: "failed",
+					owners: [{ id: "ParentA", instanceId: parentInstance }],
+					notices: [["ParentA", job]],
+				});
+			}, 30_000);
+		}
+	}
+});
+
+describe("a write reads its caller's identity only for a message", () => {
+	it("a worker's file write reads none, and its message write reads it once", async () => {
+		// If this regresses, every file write reads the caller's identity: through a handle homed on another
+		// thread, each read is a call to that thread.
+		const worker = await startBridgeWorker();
+		const manager = new AsyncJobManager({});
+		cleanups.push(() => manager.dispose());
+		register("Scout", deliverySession("scout", []), { status: "running" });
+		const a = realSession("Planner");
+		register("Planner", a);
+		expect({
+			file: await worker.identityReads(manager, "Planner", "note.txt", a),
+			message: await worker.identityReads(manager, "Planner", "agent://Scout", a),
+		}).toEqual({ file: 0, message: 1 });
+	}, 30_000);
+});
+
+describe("a lineage records each ancestor's conversation, and none for one that is changing it", () => {
+	for (const via of ["here", "on a worker"] as const) {
+		for (const when of ["before", "during", "after"] as const) {
+			it(`a child ${via} spawned ${when} its parent's /new: the notice goes to ${when === "after" ? "the parent" : "the root"}`, async () => {
+				const worker = via === "on a worker" ? await startBridgeWorker() : undefined;
+				const manager = new AsyncJobManager({});
+				cleanups.push(() => manager.dispose());
+				const root = realSession("Root");
+				register("Root", root);
+				register("Scout", realSession("Scout"));
+				const middle = realSession("Middle", undefined, undefined, undefined, undefined, "Root");
+				register("Middle", middle, { parentId: "Root" });
+				const notices: Array<[string, string, boolean]> = [];
+				for (const [id, session] of [
+					["Middle", middle],
+					["Root", root],
+				] as const) {
+					manager.registerDeliverySink(
+						id,
+						(jobId, _text, row) => {
+							notices.push([id, jobId, row?.ownerInstanceId === session.instanceId]);
+						},
+						{ instanceId: () => session.instanceId },
+					);
+				}
+				const first = { instanceId: middle.instanceId, sessionId: middle.sessionManager.getSessionId() };
+				// The /new holds at its flush, where Middle still holds its first session and names the next instance.
+				const entered = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				const flush = middle.sessionManager.flush.bind(middle.sessionManager);
+				vi.spyOn(middle.sessionManager, "flush").mockImplementation(async () => {
+					entered.resolve();
+					await release.promise;
+					return await flush();
+				});
+				let child: AgentSession | undefined;
+				const spawn = async () => {
+					if (worker) {
+						await worker.open("Planner", { parentId: "Middle" });
+						return;
+					}
+					child = realSession("Planner", undefined, undefined, undefined, undefined, "Middle");
+					register("Planner", child, { parentId: "Middle" });
+				};
+				if (when === "before") await spawn();
+				const renewal = middle.newSession();
+				cleanups.push(async () => {
+					release.resolve();
+					await renewal;
+				});
+				await entered.promise;
+				expect({
+					changing: middle.instanceChanging,
+					sameSession: middle.sessionManager.getSessionId() === first.sessionId,
+					sameInstance: middle.instanceId === first.instanceId,
+				}).toEqual({ changing: true, sameSession: true, sameInstance: false });
+				if (when === "during") await spawn();
+				release.resolve();
+				expect(await renewal).toBe(true);
+				if (when === "after") await spawn();
+				// Scout's name changes hands while the message is on its way: the send fails.
+				const bus = IrcBus.global();
+				const send = bus.send.bind(bus);
+				const started = Promise.withResolvers<void>();
+				const finish = Promise.withResolvers<void>();
+				vi.spyOn(bus, "send").mockImplementation(async (msg, signal) => {
+					started.resolve();
+					await finish.promise;
+					return send(msg, signal);
+				});
+				const job = worker
+					? await worker.writePeer(manager, "Planner", "Scout", "question", { handle: true })
+					: (
+							await new WriteTool(plannerTools(child, manager)).execute("write", {
+								path: "agent://Scout",
+								content: "question",
+							})
+						).details?.message?.jobId;
+				if (!job) throw new Error("Expected the send to return a queued job");
+				await started.promise;
+				register("Scout", realSession("Scout"));
+				finish.resolve();
+				await manager.waitForAll();
+				expect(await manager.drainDeliveries({ timeoutMs: 3_000 })).toBe(true);
+				expect({ status: manager.getJob(job)?.status, notices }).toEqual({
+					status: "failed",
+					notices: [[when === "after" ? "Middle" : "Root", job, true]],
+				});
+			}, 30_000);
+		}
+	}
+});
+
+describe("a refused result settles its delivery, and a message's notice goes on to the recorded parent", () => {
+	for (const via of ["here", "on a worker"] as const) {
+		for (const type of ["task", "message"] as const) {
+			for (const kept of [true, false]) {
+				it(`a ${type} the sender's name refuses ${via}, its row ${kept ? "kept" : "evicted at once"}`, async () => {
+					const manager = new AsyncJobManager(kept ? {} : { retentionMs: 0 });
+					cleanups.push(() => manager.dispose());
+					const worker = via === "on a worker" ? await startBridgeWorker() : undefined;
+					const parent = realSession("Parent");
+					register("Parent", parent);
+					const a = realSession("Planner", undefined, undefined, undefined, undefined, "Parent");
+					register("Planner", a, { parentId: "Parent" });
+					const notices: Array<[string, string, boolean]> = [];
+					manager.registerDeliverySink(
+						"Parent",
+						(jobId, text, row) => {
+							notices.push([jobId, text, row?.ownerInstanceId === parent.instanceId]);
+						},
+						{ instanceId: () => parent.instanceId },
+					);
+					// Another conversation holds the sender's name, with its own sink.
+					const accepted: string[] = [];
+					if (worker) {
+						await worker.open("Planner", { parentId: "Parent" });
+						await worker.registerPeerNoticeSink(manager, "Planner");
+					} else {
+						const b = realSession("Planner");
+						register("Planner", b);
+						manager.registerDeliverySink("Planner", jobId => void accepted.push(jobId), {
+							instanceId: () => b.instanceId,
+						});
+					}
+					expect(refInstanceId(registry.get("Planner"))).not.toBe(a.instanceId);
+					const pending: boolean[] = [];
+					cleanups.push(manager.onDeliverySettled(() => pending.push(manager.hasPendingDeliveries())));
+					const id = manager.register(
+						type,
+						"failure",
+						async () => {
+							throw new Error("Scout refused delivery");
+						},
+						{
+							ownerId: "Planner",
+							ownerInstanceId: a.instanceId,
+							...(type === "message" ? { messageFailureOwners: a.lineage, queued: true } : {}),
+						},
+					);
+					await manager.waitForAll();
+					expect(await manager.drainDeliveries({ timeoutMs: 3_000 })).toBe(true);
+					const log = worker ? await worker.peerNoticeSinkLog() : { deliveries: accepted, reads: [] };
+					// The worker's sink read its conversation: it refused on its own thread.
+					if (worker) expect(log.reads.length).toBeGreaterThan(0);
+					expect({
+						held: manager.getJob(id) !== undefined,
+						settledEmpty: pending.includes(false),
+						pending: manager.hasPendingDeliveries(),
+						taken: log.deliveries,
+						notices,
+					}).toEqual({
+						held: kept,
+						settledEmpty: true,
+						pending: false,
+						taken: [],
+						notices: type === "message" ? [[id, "Scout refused delivery", true]] : [],
+					});
+				}, 30_000);
+			}
+		}
+	}
+});
+
+describe("a sink that names no conversation", () => {
+	it("takes no job bound to a conversation, and an unbound one as before", async () => {
+		const manager = new AsyncJobManager({});
+		cleanups.push(() => manager.dispose());
+		const taken: string[] = [];
+		manager.registerDeliverySink("Planner", jobId => void taken.push(jobId));
+		const bound = manager.publishCompleted(
+			"task",
+			"Scout",
+			{ text: "bound" },
+			{ id: "bg_bound", agentId: "Scout", ownerId: "Planner", ownerInstanceId: "a-conversation" },
+		);
+		const unbound = manager.publishCompleted(
+			"task",
+			"Scout",
+			{ text: "unbound" },
+			{ id: "bg_unbound", agentId: "Scout", ownerId: "Planner" },
+		);
+		expect(await manager.drainDeliveries({ timeoutMs: 2_000 })).toBe(true);
+		expect({ taken, boundKept: manager.getJob(bound)?.resultText }).toEqual({
+			taken: [unbound],
+			boundKept: "bound",
+		});
+	});
+});
+
+describe("a write's failure notice goes by the instances its sender recorded", () => {
+	it("skips a parent whose sink now delivers into another conversation, and its root takes it", async () => {
+		register("Root", realSession("Root"));
+		const middle = realSession("Middle", "middle-1", undefined, undefined, undefined, "Root");
+		register("Middle", middle, { parentId: "Root" });
+		register("Scout", realSession("Scout"));
+		const a = realSession("Planner", undefined, undefined, undefined, undefined, "Middle");
+		register("Planner", a, { parentId: "Middle" });
+		const manager = new AsyncJobManager({});
+		cleanups.push(() => manager.dispose());
+		const notices: Array<[string, string]> = [];
+		manager.registerDeliverySink(
+			"Root",
+			id => {
+				notices.push(["Root", id]);
+			},
+			{ instanceId: () => registry.get("Root")?.session?.instanceId },
+		);
+		// Middle's sink names the conversation its session delivers into now: it moved on to another one (a /new).
+		manager.registerDeliverySink(
+			"Middle",
+			id => {
+				notices.push(["Middle", id]);
+			},
+			{ instanceId: () => "middle-2" },
+		);
+		vi.spyOn(IrcBus.global(), "send").mockImplementation(async message => ({
+			to: message.to,
+			outcome: "failed" as const,
+			error: "Scout refused the message",
+		}));
+		const job = (
+			await new WriteTool(plannerTools(a, manager)).execute("write", {
+				path: "agent://Scout",
+				content: "question",
+			})
+		).details?.message?.jobId;
+		if (!job) throw new Error("Expected the send to return a queued job");
+		await manager.waitForAll();
+		await manager.drainDeliveries();
+		expect({
+			lineage: a.lineage.map(({ id, instanceId }) => [id, instanceId]),
+			status: manager.getJob(job)?.status,
+			notices,
+		}).toEqual({
+			lineage: [
+				["Middle", "middle-1"],
+				["Root", registry.get("Root")?.session?.instanceId],
+			],
+			status: "failed",
+			notices: [["Root", job]],
+		});
+	});
+
+	it("of a sender on a worker goes to its grandparent when its parent takes none", async () => {
+		const worker = await startBridgeWorker();
+		register("Grand", realSession("Grand"));
+		register("ParentA", realSession("ParentA"), { parentId: "Grand" });
+		register("Scout", realSession("Scout"));
+		const manager = new AsyncJobManager({});
+		cleanups.push(() => manager.dispose());
+		await worker.open("Planner", { parentId: "ParentA" });
+		const notices: string[] = [];
+		manager.registerDeliverySink(
+			"Grand",
+			id => {
+				notices.push(id);
+			},
+			{ instanceId: () => registry.get("Grand")?.session?.instanceId },
+		);
+		vi.spyOn(IrcBus.global(), "send").mockImplementation(async message => ({
+			to: message.to,
+			outcome: "failed" as const,
+			error: "Scout refused the message",
+		}));
+		const job = await worker.writePeer(manager, "Planner", "Scout", "question", { handle: true });
+		if (!job) throw new Error("Expected the send to return a queued job");
+		await manager.waitForAll();
+		await manager.drainDeliveries();
+		expect({ status: manager.getJob(job)?.status, notices }).toEqual({ status: "failed", notices: [job] });
+	}, 30_000);
 });

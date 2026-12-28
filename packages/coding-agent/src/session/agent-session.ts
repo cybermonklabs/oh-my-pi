@@ -284,7 +284,13 @@ import {
 } from "../secrets/message-transform";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import { USER_AWAIT_ID } from "../registry/agent-awaits";
-import { type AgentRef, AgentRegistry, type AgentRegistryApi } from "../registry/agent-registry";
+import {
+	type AgentRef,
+	AgentRegistry,
+	type AgentRegistryApi,
+	lineageUnder,
+	type RecordedAncestor,
+} from "../registry/agent-registry";
 import { cfgSecretsEnabled } from "../secrets/settings";
 import { releaseSharpshooterSession } from "../sharpshooter/backend";
 import { flushSharpshooterExtraction } from "../sharpshooter/extract";
@@ -1821,6 +1827,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	get instanceId(): string {
 		return this.#instanceId;
 	}
+	/** See {@link AgentSessionHandle.instanceChanging}: a transition's {@link #beginInstanceChange} is still open. */
+	get instanceChanging(): boolean {
+		return this.#instanceChanges.size > 0;
+	}
+	/** See {@link AgentSessionHandle.lineage}. */
+	get lineage(): readonly RecordedAncestor[] {
+		return this.#lineage;
+	}
 	readonly agent: Agent;
 	readonly sessionManager: SessionManager;
 	/** The session manager's rollbacks when this session was built (see `dispose`'s `onFinalUsage`). */
@@ -2321,6 +2335,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#openTurnObservation: TurnObservation | undefined;
 	// Agent identity (registry id) used for IRC routing and job ownership.
 	#agentId: string | undefined;
+	/** See {@link AgentSessionConfig.lineage}. */
+	readonly #lineage: readonly RecordedAncestor[];
 	/** Registry recording this agent blocked on the user while a {@link waitForUser} dialog is open. */
 	readonly #agentRegistry: AgentRegistryApi | undefined;
 	#agentKind: "main" | "sub" = "main";
@@ -4936,6 +4952,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#streamingEditGuard = new StreamingEditGuard(streamGuardsHost);
 		this.#loopGuards = new LoopGuards(streamGuardsHost);
 		this.#agentId = config.agentId;
+		const parentAgentId = config.parentAgentId;
+		this.#lineage =
+			config.lineage ??
+			lineageUnder(
+				parentAgentId,
+				parentAgentId === undefined
+					? undefined
+					: (config.agentRegistry ?? AgentRegistry.global()).get(parentAgentId),
+			);
 		this.#agentRegistry = config.agentRegistry;
 		this.#agentKind = config.agentKind ?? "main";
 		// A subagent's streamed text reaches no output sink until the run settles

@@ -1,14 +1,14 @@
-import { Agent, type AgentToolResult } from "@oh-my-pi/pi-agent-core";
-import type { IrcDeliveryReceipt, IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
+import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import type { IrcDeliveryReceipt, IrcMessage, IrcSessionName } from "@oh-my-pi/pi-tui/tools/irc";
 import type { CoordinationDetails } from "@oh-my-pi/pi-tui/tools/wait";
 import type { AsyncJobManagerApi } from "../async/job-manager";
 import type { Settings } from "../config/settings";
 import {
 	type AgentRef,
-	agentAncestors,
 	type AgentRegistryApi,
 	refInstanceId,
 	sessionFileBelongsToRoot,
+	type RecordedAncestor,
 } from "../registry/agent-registry";
 import {
 	addressedRecord,
@@ -19,7 +19,7 @@ import {
 	restoredRosterRecord,
 	rosterRestorePending,
 } from "../registry/persisted-agents";
-import { type AgentSessionHandle, isLocalAgentSession } from "../session/agent-session-handle";
+import type { AgentSessionHandle } from "../session/agent-session-handle";
 import { FileSessionStorage, type SessionStorage } from "../session/session-storage";
 import { canSpawnAtDepth } from "../task/types";
 import { IrcBus, type IrcSend } from "./bus";
@@ -69,11 +69,23 @@ export function messageResult(senderId: string, waited: IrcMessage[]): AgentTool
 	};
 }
 
+/**
+ * Who sends, and from where. The sender's conversation (`senderInstanceId`, `senderSession`, `senderRun`) is read
+ * from the calling session where the call started (`CallingConversation`, `irc/calling-conversation.ts`), never
+ * from whatever holds the sender's name: undefined, the sender is unknown, its message draws no automatic answer,
+ * and it counts for every caller of the name.
+ */
 interface SendContext {
 	registry: AgentRegistryApi;
 	senderId: string;
-	/** Session-instance id of the sending session, read from that session itself (`AgentSession.instanceId`). */
+	/** Session-instance id of the sending conversation (`CallingConversation.instanceId`). */
 	senderInstanceId?: string;
+	/** The sending conversation's session id and title (`CallingConversation.session`). */
+	senderSession?: IrcSessionName;
+	/** The run of the sending session that made the call (`CallingConversation.run`). */
+	senderRun?: IrcSend["run"];
+	/** The sending session's ancestors, as the call's origin captured them (`CallingConversation.ancestors`). */
+	senderAncestors?: readonly RecordedAncestor[];
 	sessionFileHint?: string | null;
 	storage?: SessionStorage;
 }
@@ -95,21 +107,15 @@ interface SendOrder {
 	signal: AbortSignal;
 }
 
-function captureSendingRun({ registry, senderId }: SendContext): IrcSend["run"] {
-	const sender = registry.get(senderId)?.session;
-	const localSender = sender && isLocalAgentSession(sender) ? sender : undefined;
-	const run = Agent.executingRunOrdinal(localSender?.agent);
-	return localSender && run !== undefined ? { sessionKey: localSender.instanceKey, run } : undefined;
-}
-
 /**
  * Where a send is addressed, recorded once where it starts (on the sender's thread, before any await): its
- * legs, the sender's session-instance id, and the instance each leg's name resolved to. A leg missing from
- * `toInstances` was not addressed then: no holder, or a parked transcript of another session tree.
+ * legs, the sender's conversation as the call's origin read it, and the instance each leg's name resolved to. A
+ * leg missing from `toInstances` was not addressed then: no holder, or a parked transcript of another session tree.
  */
 interface SendAddress {
 	targets: string[];
 	fromInstance?: string;
+	fromSession?: IrcSessionName;
 	toInstances: ReadonlyMap<string, string>;
 }
 
@@ -169,12 +175,12 @@ function journalBinding(registry: AgentRegistryApi, name: string, root: string):
 	return { ref: bound, instanceId: refInstanceId(bound) };
 }
 
-/** Record a send's address: see {@link SendAddress}. Each name is looked up once, or taken as the caller resolved it. */
+/**
+ * Record a send's address: see {@link SendAddress}. Each name is looked up once, or taken as the caller resolved it.
+ * The sender's conversation is the one the call's origin read (`deps`), carried as it is: unknown stays unknown.
+ */
 async function captureAddress(deps: SendContext, params: SendParams): Promise<SendAddress> {
-	const { registry, senderId } = deps;
-	// The sender's conversation, read where the send starts and carried from there: the session's own id when the
-	// caller passed it, else the instance holding the sender's name now, before any await lets the name change hands.
-	const fromInstance = deps.senderInstanceId ?? refInstanceId(registry.get(senderId));
+	const { registry, senderId, senderInstanceId, senderSession } = deps;
 	const to = params.to.trim();
 	const toInstances = new Map<string, string>();
 	// Each leg is read right after its lookup, before any other registry call (the root below makes some).
@@ -190,7 +196,12 @@ async function captureAddress(deps: SendContext, params: SendParams): Promise<Se
 		const instance = addressOf(registry, target, resolved, root);
 		if (instance !== undefined) toInstances.set(target, instance);
 	}
-	return { targets: legs.map(([target]) => target), fromInstance, toInstances };
+	return {
+		targets: legs.map(([target]) => target),
+		fromInstance: senderInstanceId,
+		...(senderSession ? { fromSession: senderSession } : {}),
+		toInstances,
+	};
 }
 
 /**
@@ -221,7 +232,6 @@ export function enqueueSend(
 	let jobId: string;
 	const broadcast = to === "all";
 	try {
-		const sendingRun = captureSendingRun(deps);
 		// The address is recorded here, on the sender's thread: its legs and their instances are read before the
 		// first await inside, so nothing that takes a name after this call can become the recipient.
 		const address = captureAddress(deps, params);
@@ -234,13 +244,15 @@ export function enqueueSend(
 			broadcast,
 			sessionFileHint: broadcast ? undefined : sessionFileHint,
 			lookupRoot,
+			// The reservation's asker is the one the call's origin read, never whoever holds `from`'s name now.
+			...(deps.senderInstanceId !== undefined ? { fromInstance: deps.senderInstanceId } : {}),
 		});
 		jobId = manager.register(
 			"message",
 			broadcast ? "Broadcast message" : `Message to ${to}`,
 			async ({ signal }) => {
 				try {
-					const result = await deliverSend(deps, params, await address, sendingRun, { sequence, signal });
+					const result = await deliverSend(deps, params, await address, { sequence, signal });
 					const text = result.content.find(part => part.type === "text")?.text ?? "Message delivery failed.";
 					if (result.isError || result.details?.receipts?.some(receipt => receipt.outcome === "failed")) {
 						throw new Error(text);
@@ -250,7 +262,16 @@ export function enqueueSend(
 					settled.resolve();
 				}
 			},
-			{ ownerId: from, queued: true, messageFailureOwners: agentAncestors(registry, registry.get(from)) },
+			{
+				ownerId: from,
+				// The failure notice is for the conversation that sent the message, not one that took its name before
+				// the job registered (on a worker, the registration is a later call to the main thread).
+				...(deps.senderInstanceId !== undefined ? { ownerInstanceId: deps.senderInstanceId } : {}),
+				queued: true,
+				// The sender's ancestors as the origin captured them, never those of whoever holds its name now; an
+				// unknown sender's notice goes to no ancestor.
+				messageFailureOwners: deps.senderAncestors ?? [],
+			},
 		);
 	} catch (error) {
 		settled.resolve();
@@ -274,9 +295,9 @@ export async function executeSend(
 ): Promise<AgentToolResult<CoordinationDetails>> {
 	const invalid = validateSend(deps, params);
 	if (invalid) return invalid;
-	// Both are read where the send starts, before its first await: the sending run, then the address.
-	const sendingRun = captureSendingRun(deps);
-	return await deliverSend(deps, params, await captureAddress(deps, params), sendingRun);
+	// The sender's conversation and run came from the call's origin (`deps`); the address is read here, before the
+	// first await.
+	return await deliverSend(deps, params, await captureAddress(deps, params));
 }
 
 function validateSend(deps: SendContext, params: SendParams): AgentToolResult<CoordinationDetails> | undefined {
@@ -299,10 +320,9 @@ function validateSend(deps: SendContext, params: SendParams): AgentToolResult<Co
 }
 
 async function deliverSend(
-	{ registry, senderId, sessionFileHint, storage }: SendContext,
+	{ registry, senderId, senderRun, sessionFileHint, storage }: SendContext,
 	params: SendParams,
 	address: SendAddress,
-	sendingRun: IrcSend["run"],
 	order?: SendOrder,
 ): Promise<AgentToolResult<CoordinationDetails>> {
 	const to = params.to.trim();
@@ -333,7 +353,7 @@ async function deliverSend(
 	}
 
 	order?.signal.throwIfAborted();
-	const { targets, fromInstance } = address;
+	const { targets, fromInstance, fromSession } = address;
 	const toInstances = new Map(address.toInstances);
 	// A name the send could not address where it started (no holder, or a record of another tree without a live
 	// session) is addressed now only to what the discovery of the sender's own tree put under it: the record that
@@ -362,8 +382,9 @@ async function deliverSend(
 						to: target,
 						body: params.message,
 						sequence: order?.sequence,
-						run: sendingRun,
+						run: senderRun,
 						...(fromInstance !== undefined ? { fromInstance } : {}),
+						...(fromSession ? { fromSession } : {}),
 						...(toInstance !== undefined ? { toInstance } : {}),
 						...(isBroadcast ? { broadcast: true } : {}),
 						...(params.progress ? { progress: true } : {}),

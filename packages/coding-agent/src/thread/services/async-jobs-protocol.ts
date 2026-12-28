@@ -15,6 +15,7 @@
  * `ASYNC_JOB_MANAGER_SHUTDOWN_REASON` to a plain sentinel and
  * {@link fromWireReason} maps it back on the receiving thread.
  */
+import type { DeliveryRefused, MessageFailureOwner } from "../../async/job-manager";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { JobWidgetView } from "@oh-my-pi/pi-tui/tools/job-widget";
 import {
@@ -103,7 +104,7 @@ export interface WireJobFeed {
 export interface WireRegisterOptions {
 	readonly id?: string;
 	readonly ownerId?: string;
-	readonly messageFailureOwners?: readonly string[];
+	readonly messageFailureOwners?: readonly MessageFailureOwner[];
 	readonly agentId?: string;
 	readonly agentInstanceId?: string;
 	readonly ownerInstanceId?: string;
@@ -134,7 +135,11 @@ export interface WireRunContext {
 export type WireJobRun = (ctx: WireRunContext) => Promise<string | AsyncJobRunResult>;
 
 /** A worker delivery sink as main calls it. */
-export type WireDeliverySink = (jobId: string, text: string, job?: AsyncJobWire) => void | Promise<void>;
+export type WireDeliverySink = (
+	jobId: string,
+	text: string,
+	job?: AsyncJobWire,
+) => void | DeliveryRefused | Promise<void | DeliveryRefused>;
 
 /** Remote-object protocol of kind {@link ASYNC_JOB_MANAGER_KIND}; sync methods are served synchronously on main. */
 export type AsyncJobManagerProtocol = {
@@ -168,7 +173,11 @@ export type AsyncJobManagerProtocol = {
 	cancelAll: RpcMethod<[filter: AsyncJobFilter | undefined, reason: unknown], void>;
 	evictCompletedJobs: RpcMethod<[filter: AsyncJobFilter | undefined], number>;
 	waitForAll: RpcMethod<[], void>;
-	registerDeliverySink: RpcMethod<[ownerId: string, sink: WireDeliverySink], WireUnsubscribe>;
+	/** `instanceCheckedBySink`: see `DeliverySinkOptions.instanceCheckedBySink`. */
+	registerDeliverySink: RpcMethod<
+		[ownerId: string, sink: WireDeliverySink, instanceCheckedBySink: boolean],
+		WireUnsubscribe
+	>;
 	waitForOwnerJobs: RpcMethod<
 		[ownerId: string, options: { timeoutMs?: number; excludeSuppressed?: boolean } | undefined],
 		boolean

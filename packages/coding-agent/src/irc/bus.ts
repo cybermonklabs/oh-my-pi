@@ -184,10 +184,10 @@ export type IrcSend = Omit<IrcMessage, "id" | "ts" | "fromInstance"> & {
 	run?: IrcSendRun;
 	/**
 	 * The session instance of the sender's conversation ({@link IrcMessage.fromInstance}), stamped where the send
-	 * starts. Omitted: a reserved send takes the instance that held the sender's name at the reservation; any other
-	 * send's asker is unknown and counts for every caller by name. `null`: the sender is no conversation (a runtime
-	 * that sends under an agent's name without being one of its conversations): no asker is recorded, and the send
-	 * asks nothing a conversation of that name would be owed an answer to.
+	 * starts. Omitted: a reserved send takes the asker its reservation carries ({@link QueuedSendOptions.fromInstance});
+	 * any other send's asker is unknown and counts for every caller by name. `null`: the sender is no conversation (a
+	 * runtime that sends under an agent's name without being one of its conversations): no asker is recorded, and the
+	 * send asks nothing a conversation of that name would be owed an answer to.
 	 */
 	fromInstance?: string | null;
 };
@@ -204,6 +204,12 @@ export interface QueuedSendOptions {
 	sessionFileHint?: string | null;
 	lookupRoot?: () => Promise<string | undefined>;
 	wakeRelay?: boolean;
+	/**
+	 * The session instance of the sending conversation, as the caller read it where the send started: the asker a
+	 * send of this reservation that names none records. Omitted, that asker is unknown. The reservation never reads
+	 * it from whatever holds `from`'s name, which can be a conversation that took the name after the send started.
+	 */
+	fromInstance?: string;
 }
 
 interface AliasProbe {
@@ -223,8 +229,8 @@ interface QueuedRecipient {
 interface QueuedSend {
 	from: string;
 	/**
-	 * The session instance that held `from`'s name when the send was reserved: the asker a send that names none is
-	 * filled with, never the holder when it enters the bus later. Undefined when no record held the name.
+	 * The asker the reserving caller read where the send started ({@link QueuedSendOptions.fromInstance}): what a
+	 * send of this reservation that names none records. Undefined: unknown.
 	 */
 	fromInstance: string | undefined;
 	at: number;
@@ -431,9 +437,9 @@ export class IrcBus implements IrcBusApi {
 			if (resolved !== msg.to && resolved === msg.from) return ownTranscriptRefusal(msg.to, resolved);
 			const toInstance = msg.toInstance ?? refInstanceId(addressed);
 			// The asker is recorded only from evidence captured where the send starts: the sender's own stamp, or,
-			// for a reserved send, the instance that held the sender's name at the reservation. A send that enters the
-			// bus unstamped and unreserved carries no proof of who sent it (another conversation may hold the name by
-			// now), so its asker stays unknown and counts for every caller by name.
+			// for a reserved send, the asker its reservation carries. A send that enters the bus unstamped and
+			// unreserved carries no proof of who sent it (another conversation may hold the name by now), so its asker
+			// stays unknown and counts for every caller by name.
 			const fromInstance = sentFrom === null ? undefined : (sentFrom ?? queued?.fromInstance);
 			const message: IrcMessage = {
 				...msg,
@@ -641,7 +647,7 @@ export class IrcBus implements IrcBusApi {
 		from: string,
 		targets: string[],
 		settled: Promise<void>,
-		{ broadcast = false, sessionFileHint, lookupRoot, wakeRelay = false }: QueuedSendOptions = {},
+		{ broadcast = false, sessionFileHint, lookupRoot, wakeRelay = false, fromInstance }: QueuedSendOptions = {},
 	): number {
 		const legs = new Map<string, QueuedRecipient>();
 		for (const target of targets) {
@@ -655,8 +661,6 @@ export class IrcBus implements IrcBusApi {
 			});
 		}
 		const seq = ++this.#sendSeq;
-		// The asker a send of this reservation that names none is filled with ({@link QueuedSend.fromInstance}).
-		const fromInstance = refInstanceId(this.#registry.get(from));
 		this.#queuedSends.set(seq, { from, fromInstance, at: Date.now(), broadcast, wakeRelay, targets: legs });
 		const finish = () => {
 			this.#queuedSends.delete(seq);
