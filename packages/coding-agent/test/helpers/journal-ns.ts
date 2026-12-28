@@ -9,11 +9,23 @@ import * as path from "node:path";
 import {
 	acquireOfflineMigration,
 	createInitializedDirectory,
+	createStage,
 	type DirRole,
 	type DomainStatus,
+	type FamilyRef,
+	type IdReservation,
 	isRefusal,
+	type PublishReceipt,
+	publishAbsent,
+	releaseStage,
+	reserveSessionId,
+	resolveFamily,
+	type SealedStage,
+	sealStageSync,
+	tryWithGates,
 } from "../../src/session/journal-ns";
 import { TEST_RESERVATION_ANCHOR_ENV } from "../../src/session/journal-ns/anchor";
+import type { DecisionRecord } from "../../src/session/journal-ns/decision-record";
 import { NS_DIR } from "../../src/session/journal-ns/names";
 import {
 	__setJournalNsNativeForTests,
@@ -117,6 +129,74 @@ export function appendBulkAllocations(dir: string, count: number): void {
 	fs.appendFileSync(path.join(dir, NS_DIR, "allocations"), `${lines.join("\n")}\n`);
 }
 
+/** The header line of a journal for `sessionId`. */
+export function sessionHeader(sessionId: string): string {
+	return `${JSON.stringify({ type: "session", id: sessionId })}\n`;
+}
+
+/** `file` resolved for mutation; a refusal fails the row. */
+export function mutableFamily(file: string): FamilyRef {
+	const family = resolveFamily(file, "mutate");
+	if (isRefusal(family)) throw new Error(`${file} did not resolve: ${JSON.stringify(family)}`);
+	return family;
+}
+
+export function reserved(sessionId: string): IdReservation {
+	const reservation = reserveSessionId(sessionId);
+	if (isRefusal(reservation)) throw new Error(`${sessionId} not reserved: ${JSON.stringify(reservation)}`);
+	return reservation;
+}
+
+/** A stage next to `target` holding `bytes`, sealed synchronously (no decode). */
+export function sealedStage(target: FamilyRef | { readonly dir: string }, bytes: string | Uint8Array): SealedStage {
+	const stage = createStage(target);
+	if (isRefusal(stage)) throw new Error(`no stage: ${JSON.stringify(stage)}`);
+	const buffer = typeof bytes === "string" ? Buffer.from(bytes) : bytes;
+	fs.writeSync(stage.fd, buffer, 0, buffer.length, 0);
+	const sealed = sealStageSync(stage);
+	if (isRefusal(sealed)) throw new Error(`not sealed: ${JSON.stringify(sealed)}`);
+	return sealed;
+}
+
+/**
+ * Publish `bytes` (by default the bare header) as journal `sessionId` at `file` through `publishAbsent`, holding the
+ * ID's reservation for the publication only; a refusal fails the row.
+ */
+export function publishJournal(
+	file: string,
+	sessionId: string,
+	bytes: string = sessionHeader(sessionId),
+): PublishReceipt {
+	const family = mutableFamily(file);
+	const reservation = reserved(sessionId);
+	const sealed = sealedStage(family, bytes);
+	try {
+		const receipt = tryWithGates([family], gates =>
+			publishAbsent(gates, family, sealed, { kind: "journal", sessionId, reservation, reason: "create" }),
+		);
+		if (isRefusal(receipt)) throw new Error(`${file} not published: ${JSON.stringify(receipt)}`);
+		return receipt;
+	} finally {
+		releaseStage(sealed);
+		reservation.release();
+	}
+}
+
+/** The decision record of `slotKey` in the domain `dir`, read from disk, and its path. */
+export function decisionRecordOf(
+	dir: string,
+	slotKey: string,
+): { readonly file: string; readonly record: DecisionRecord } {
+	for (const text of allocationLines(dir)) {
+		const entry: unknown = JSON.parse(text);
+		if (typeof entry !== "object" || entry === null || !("slotKey" in entry) || !("slotId" in entry)) continue;
+		if (entry.slotKey !== slotKey || typeof entry.slotId !== "string") continue;
+		const file = path.join(dir, NS_DIR, "decisions", entry.slotId);
+		return { file, record: JSON.parse(fs.readFileSync(file, "utf8")) as DecisionRecord };
+	}
+	throw new Error(`${slotKey} is not allocated in ${dir}`);
+}
+
 const PRELUDE = `
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -129,8 +209,10 @@ import * as nsSlots from ${JSON.stringify(path.join(MODULE_DIR, "slots.ts"))};
 import * as nsAnchor from ${JSON.stringify(path.join(MODULE_DIR, "anchor.ts"))};
 import * as nsStage from ${JSON.stringify(path.join(MODULE_DIR, "stage.ts"))};
 import * as nsHooks from ${JSON.stringify(path.join(MODULE_DIR, "hooks.ts"))};
+import * as nsRecord from ${JSON.stringify(path.join(MODULE_DIR, "decision-record.ts"))};
+import * as nsDecision from ${JSON.stringify(path.join(MODULE_DIR, "decision.ts"))};
 void fs; void path; void ns; void nsDomain; void nsGates; void nsNative; void nsReservation; void nsSlots; void nsAnchor;
-void nsStage; void nsHooks;
+void nsStage; void nsHooks; void nsRecord; void nsDecision;
 /** One JSON line on stdout. */
 const say = (value: unknown) => process.stdout.write(JSON.stringify(value) + "\\n");
 const stdinLines = (async function* () {
@@ -173,8 +255,9 @@ function writeChildScript(body: string): string {
 /**
  * Run `body` in a second process to completion and return the JSON values it printed with `say`. Synchronous, so a
  * gate body of this process can hold its gate while the child runs. The body sees `ns` (the public module),
- * `nsDomain`, `nsGates`, `nsNative`, `nsReservation`, `nsSlots`, `nsAnchor`, `nsStage`, `nsHooks`, `fs`, `path`,
- * `say`, `waitLine` and `holdUntilFile`. An `env` value of `undefined` removes that variable from the child's environment.
+ * `nsDomain`, `nsGates`, `nsNative`, `nsReservation`, `nsSlots`, `nsAnchor`, `nsStage`, `nsHooks`, `nsRecord`
+ * (decision records), `nsDecision`, `fs`, `path`, `say`, `waitLine` and `holdUntilFile`. An `env` value of
+ * `undefined` removes that variable from the child's environment.
  */
 export function runNsChildSync(body: string, env: Record<string, string | undefined> = {}): unknown[] {
 	const file = writeChildScript(body);

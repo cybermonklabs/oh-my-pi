@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import {
@@ -8,6 +9,7 @@ import {
 	NS_DIR,
 	type NsRefusal,
 	proofOfBytes,
+	publishAbsent,
 	reapAbandonedStages,
 	releaseStage,
 	resolveDirectory,
@@ -16,10 +18,18 @@ import {
 	type StageHandle,
 	sealStage,
 	sealStageSync,
+	tryWithGates,
 } from "../../../src/session/journal-ns";
 import { __setJournalNsHooksForTests } from "../../../src/session/journal-ns/hooks";
 import { stagePathOf } from "../../../src/session/journal-ns/stage";
-import { spawnNsChild, type TmpDomain, tmpDomain } from "../../helpers/journal-ns";
+import {
+	mutableFamily,
+	reserved,
+	sessionHeader,
+	spawnNsChild,
+	type TmpDomain,
+	tmpDomain,
+} from "../../helpers/journal-ns";
 
 function stageIn(dir: string): StageHandle {
 	const stage = createStage({ dir });
@@ -241,5 +251,29 @@ describe("journal-ns private stages", () => {
 		expect(sealed(result).proof.length).toBe(300_000);
 		expect(modeOf(stagePathOf(stage))).toBe(0o400);
 		releaseStage(stage);
+	});
+
+	it("a stage sealed synchronously publishes through publishAbsent inside tryWithGates in the same synchronous call", () => {
+		let turned = false;
+		queueMicrotask(() => {
+			turned = true;
+		});
+		const id = randomUUID();
+		const bytes = sessionHeader(id);
+		const family = mutableFamily(path.join(scratch.dir, "sync.jsonl"));
+		const reservation = reserved(id);
+		const stage = createStage(family);
+		if (isRefusal(stage)) throw new Error(JSON.stringify(stage));
+		fs.writeSync(stage.fd, bytes);
+		const seal = sealed(sealStageSync(stage));
+		const receipt = tryWithGates([family], gates =>
+			publishAbsent(gates, family, seal, { kind: "journal", sessionId: id, reservation, reason: "create" }),
+		);
+		expect(turned).toBe(false);
+		expect(receipt).not.toBeInstanceOf(Promise);
+		expect(receipt).toMatchObject({ path: family.path, proof: proofOfBytes(Buffer.from(bytes)) });
+		releaseStage(seal);
+		reservation.release();
+		expect(fs.readFileSync(family.path, "utf8")).toBe(bytes);
 	});
 });

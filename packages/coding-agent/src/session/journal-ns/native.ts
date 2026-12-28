@@ -42,6 +42,8 @@ export interface JournalNsNative {
 	identity(path: string, follow: boolean): NsIdentity | null;
 	/** Never replaces; throws with `code` EEXIST, EXDEV, ENOTSUP. */
 	renameNoReplace(from: string, to: string): void;
+	/** A hard link from a sealed stage, the publication fallback; never replaces (`EEXIST`). */
+	link(from: string, to: string): void;
 	/** Open an existing record without creating it or following a final symlink. */
 	openLease(path: string, windowsKey: string): NsLeaseHandle;
 	probeLease(path: string, windowsKey: string): "held" | "free" | "absent";
@@ -56,6 +58,7 @@ export const defaultJournalNsNative: JournalNsNative = {
 	openDirectory: path => NsDirectory.open(path),
 	identity: (path, follow) => nsIdentity(path, follow),
 	renameNoReplace: (from, to) => nsRenameNoReplace(from, to),
+	link: (from, to) => fs.linkSync(from, to),
 	openLease: (path, windowsKey) => NsLease.openExisting(path, windowsKey),
 	probeLease: (path, windowsKey) => NsLease.probe(path, windowsKey),
 	reservationAnchor: () => nsReservationAnchor(),

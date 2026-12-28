@@ -9,6 +9,12 @@ export interface JournalNsHooks {
 	stageId?(): string;
 	/** The gunzip stream that sealing with `decode: "gzip"` streams through (a test counts its calls). */
 	gunzip?(): Transform;
+	/** After a publication's create intent is committed, before the kernel publication. */
+	afterIntent?(path: string): void;
+	/** After the kernel publication, before its verification and settlement. */
+	afterRename?(path: string): void;
+	/** After `updateBindingDecision` commits, before it returns to its caller. */
+	afterDecisionCommit?(path: string): void;
 }
 
 let current: JournalNsHooks = {};

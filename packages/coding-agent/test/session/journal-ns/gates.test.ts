@@ -15,7 +15,8 @@ import {
 	resolveFamily,
 	tryWithGates,
 } from "../../../src/session/journal-ns";
-import { allocateSlot, leaseRecordPath } from "../../../src/session/journal-ns/domain";
+import { allocateSlot } from "../../../src/session/journal-ns/decision-record";
+import { leaseRecordPath } from "../../../src/session/journal-ns/domain";
 import { ambientGateToken, domainUnderGate } from "../../../src/session/journal-ns/gates";
 import {
 	allocationLines,
@@ -303,7 +304,7 @@ lease.close();`);
 			// Another process allocates one slot; this process then reads only that line.
 			const allocated = runNsChildSync(`
 const fam = ns.resolveFamily(${JSON.stringify(path.join(scratch.dir, "b.jsonl"))}, "mutate");
-say(ns.tryWithGates([fam], gates => nsDomain.allocateSlot(nsGates.domainUnderGate(gates, fam), fam.slotKey)));`);
+say(ns.tryWithGates([fam], gates => nsRecord.allocateSlot(nsGates.domainUnderGate(gates, fam), fam.slotKey)));`);
 			expect(allocated).toMatchObject([{ seq: 10_001, slotKey: "b.jsonl" }]);
 			reads.reset();
 			const other = family(path.join(scratch.dir, "b.jsonl"));

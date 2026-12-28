@@ -9,6 +9,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { anchorBindingRefusal } from "./anchor";
+import { readSlotMarks } from "./decision-record";
 import {
 	type GatedDomain,
 	gatePrimitiveRefusal,
@@ -17,7 +18,6 @@ import {
 	loadDomain,
 	readDomainUnderGate,
 	rerunCommand,
-	type SlotRecord,
 	sameIdentity,
 	verifyEstablishedLease,
 } from "./domain";
@@ -245,21 +245,6 @@ function initRefusal(dir: string, reason: string): NsRefusal {
 
 function isGateOnly(target: GateTarget): boolean {
 	return target.__brand === "DirectoryRef" && target.gateOnly;
-}
-
-/** A pending multi-scope tree intent marked on a child slot's decision record (D.6 "Multi-scope commits"). */
-export interface SlotMark {
-	readonly operationId: string;
-	readonly intentPath: string;
-	readonly dirs: readonly string[];
-}
-
-/**
- * The `pendingTreeIntent` marks on an allocated slot's decision record. Decision records arrive with Task 6
- * (`decision.ts`); until then no slot has a record, so this returns no marks.
- */
-function readSlotMarks(_domain: GatedDomain, _slot: SlotRecord): readonly SlotMark[] | NsRefusal {
-	return [];
 }
 
 interface TokenState {

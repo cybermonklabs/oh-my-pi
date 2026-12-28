@@ -1,0 +1,402 @@
+/**
+ * W1 decision records: `D/.omp-ns/decisions/<slotId>`, one per allocated slot, created with the slot before its
+ * allocation line and replaced only under the directory's gate by a complete staged successor (stage in
+ * `.omp-ns/tmp/`, then rename). A missing, unreadable, mismatched or corrupt record is `needs-recovery`: it is never
+ * recreated, and the slot is never read as vacant.
+ */
+import { randomBytes } from "node:crypto";
+import * as fs from "node:fs";
+import {
+	appendAllocation,
+	createExclusive,
+	fsyncDirectory,
+	type GatedDomain,
+	isIdentity,
+	type SlotRecord,
+} from "./domain";
+import { errorCode, ioRefusal, isRefusal, type NsRefusal } from "./errors";
+import { nsPath } from "./names";
+import type { FileIdentity } from "./native";
+import type { ByteProof } from "./proof";
+
+export const DECISION_FORMAT = "omp-ns-decision/1";
+
+/**
+ * `vacant`: never bound. `create-pending`: a W1 create intent is recorded and not yet settled. `active`: a live
+ * journal installation. `read-only`: a published read-only installation (an archive or an archive member).
+ * `retire-pending` and `retired`: W2 retirement (settled by the retirement module). `recovery-pending`: a slot an
+ * operator's backup recovery allocated, with a new incarnation and no installation, vacant only to that recovery.
+ */
+export type Disposition =
+	| "vacant"
+	| "create-pending"
+	| "active"
+	| "read-only"
+	| "retire-pending"
+	| "retired"
+	| "recovery-pending";
+
+export type InstallationKind = "journal" | "archive" | "archive-member" | "export-member";
+
+/** The live binding a cold copy was made from (archive and archive-member installations). */
+export interface InstallationSource {
+	readonly slotKey: string;
+	readonly incarnation: string;
+	readonly installation: string;
+	readonly version: ByteProof;
+}
+
+/** One whole file the module installed in the slot, with the evidence W1.1 names. */
+export interface Installation {
+	readonly id: string;
+	readonly kind: InstallationKind;
+	readonly reason: string;
+	readonly identity: FileIdentity;
+	readonly proof: ByteProof;
+	/** Archives: the proof of the decoded live version the archive holds. */
+	readonly sourceProof?: ByteProof;
+	/** Cold copies: the source binding they were made from. */
+	readonly source?: InstallationSource;
+	/** Archive members: the archive copy whose artifact directory holds this one. */
+	readonly destination?: { readonly path: string; readonly installation: string };
+}
+
+/** A W1 create intent: the successor evidence, recorded before the no-replace publication. */
+export interface CreateIntent {
+	readonly operationId: string;
+	readonly sessionId?: string;
+	readonly incarnation: string;
+	readonly installation: Installation;
+	/** The protected stage the successor came from. */
+	readonly stage: { readonly path: string; readonly identity: FileIdentity };
+	/** The disposition a cancelled intent returns to. */
+	readonly previous: IntentPrevious;
+}
+
+/** What a create intent may start from: a vacant or retired slot, or (a backup recovery) its recovery state. */
+export type IntentPrevious = "vacant" | "retired" | "recovery-pending" | "active";
+
+const INTENT_PREVIOUS: Record<IntentPrevious, true> = {
+	vacant: true,
+	retired: true,
+	"recovery-pending": true,
+	active: true,
+};
+
+/** The settled retirement of an incarnation (W2); written by the retirement module. */
+export interface RetireRecord {
+	readonly incarnation: string;
+	readonly reason: "archive" | "move-cleanup" | "delete" | "replica-expiry";
+	readonly operationId: string;
+	/** Reason "archive": the archive copy that justified it. */
+	readonly archive?: { readonly path: string; readonly installation: string };
+}
+
+/** An operator's backup recovery record (design B), written under the offline migration lock. */
+export interface RecoveryRecord {
+	readonly operationId: string;
+	readonly backup: { readonly path: string; readonly identity: FileIdentity; readonly proof: ByteProof };
+	/** The incarnation the recovery publishes into: the slot's active one, else a new one. */
+	readonly incarnation: string;
+}
+
+/** A pending multi-scope tree intent marked on a child slot's record (D.6 "Multi-scope commits"). */
+export interface SlotMark {
+	readonly operationId: string;
+	readonly intentPath: string;
+	readonly dirs: readonly string[];
+}
+
+/** The fields a decision update replaces; the module keeps the record's identity, revision and operation. */
+export interface DecisionBody {
+	readonly disposition: Disposition;
+	readonly sessionId?: string;
+	readonly incarnation?: string;
+	readonly installation?: Installation;
+	/** The confirmed byte version of the installation. */
+	readonly version?: ByteProof;
+	readonly intent?: CreateIntent;
+	readonly retired?: RetireRecord;
+	readonly recovery?: RecoveryRecord;
+	readonly pendingTreeIntent?: SlotMark;
+}
+
+export interface DecisionRecord extends DecisionBody {
+	readonly format: typeof DECISION_FORMAT;
+	readonly decisionId: string;
+	readonly slotId: string;
+	readonly slotKey: string;
+	readonly revision: number;
+	/** The operation whose update committed this revision. */
+	readonly operationId: string;
+}
+
+const DISPOSITIONS: Record<Disposition, true> = {
+	vacant: true,
+	"create-pending": true,
+	active: true,
+	"read-only": true,
+	"retire-pending": true,
+	retired: true,
+	"recovery-pending": true,
+};
+
+const INSTALLATION_KINDS: Record<InstallationKind, true> = {
+	journal: true,
+	archive: true,
+	"archive-member": true,
+	"export-member": true,
+};
+
+const RETIRE_REASONS: Record<RetireRecord["reason"], true> = {
+	archive: true,
+	"move-cleanup": true,
+	delete: true,
+	"replica-expiry": true,
+};
+
+export function decisionPath(dir: string, slot: SlotRecord): string {
+	return nsPath(dir, "decisions", slot.slotId);
+}
+
+export function newId(): string {
+	return randomBytes(16).toString("hex");
+}
+
+function isObject(value: unknown): value is object {
+	return typeof value === "object" && value !== null;
+}
+
+function isProof(value: unknown): value is ByteProof {
+	if (!isObject(value) || !("length" in value) || !("blocks" in value) || !("tail" in value)) return false;
+	return typeof value.length === "number" && typeof value.blocks === "string" && typeof value.tail === "string";
+}
+
+function isSource(value: unknown): value is InstallationSource {
+	if (!isObject(value) || !("slotKey" in value) || !("incarnation" in value)) return false;
+	if (!("installation" in value) || !("version" in value)) return false;
+	const fields = [value.slotKey, value.incarnation, value.installation];
+	return fields.every(field => typeof field === "string") && isProof(value.version);
+}
+
+function isPathInstallation(value: unknown): value is { path: string; installation: string } {
+	if (!isObject(value) || !("path" in value) || !("installation" in value)) return false;
+	return typeof value.path === "string" && typeof value.installation === "string";
+}
+
+function absentOr(value: object, key: string, check: (field: unknown) => boolean): boolean {
+	if (!(key in value)) return true;
+	const field: unknown = Reflect.get(value, key);
+	return field === undefined || check(field);
+}
+
+function isInstallation(value: unknown): value is Installation {
+	if (!isObject(value) || !("id" in value) || !("kind" in value) || !("reason" in value)) return false;
+	if (!("identity" in value) || !("proof" in value)) return false;
+	if (typeof value.id !== "string" || typeof value.reason !== "string") return false;
+	if (typeof value.kind !== "string" || !Object.hasOwn(INSTALLATION_KINDS, value.kind)) return false;
+	if (!isIdentity(value.identity) || !isProof(value.proof)) return false;
+	return (
+		absentOr(value, "sourceProof", isProof) &&
+		absentOr(value, "source", isSource) &&
+		absentOr(value, "destination", isPathInstallation)
+	);
+}
+
+function isIntent(value: unknown): value is CreateIntent {
+	if (!isObject(value) || !("operationId" in value) || !("incarnation" in value)) return false;
+	if (!("installation" in value) || !("stage" in value) || !("previous" in value)) return false;
+	if (typeof value.operationId !== "string" || typeof value.incarnation !== "string") return false;
+	if (typeof value.previous !== "string" || !Object.hasOwn(INTENT_PREVIOUS, value.previous)) return false;
+	if (!isInstallation(value.installation)) return false;
+	const stage = value.stage;
+	return (
+		isObject(stage) &&
+		"path" in stage &&
+		typeof stage.path === "string" &&
+		"identity" in stage &&
+		isIdentity(stage.identity)
+	);
+}
+
+function isMark(value: unknown): value is SlotMark {
+	if (!isObject(value) || !("operationId" in value) || !("intentPath" in value) || !("dirs" in value)) return false;
+	if (typeof value.operationId !== "string" || typeof value.intentPath !== "string") return false;
+	return Array.isArray(value.dirs) && value.dirs.every(dir => typeof dir === "string");
+}
+
+function isRetired(value: unknown): value is RetireRecord {
+	if (!isObject(value) || !("operationId" in value) || !("reason" in value) || !("incarnation" in value)) return false;
+	if (typeof value.operationId !== "string" || typeof value.incarnation !== "string") return false;
+	if (typeof value.reason !== "string" || !Object.hasOwn(RETIRE_REASONS, value.reason)) return false;
+	return absentOr(value, "archive", isPathInstallation);
+}
+
+function isRecovery(value: unknown): value is RecoveryRecord {
+	if (!isObject(value) || !("operationId" in value) || !("backup" in value) || !("incarnation" in value)) return false;
+	if (typeof value.operationId !== "string" || typeof value.incarnation !== "string") return false;
+	const backup = value.backup;
+	if (!isObject(backup) || !("path" in backup) || !("identity" in backup) || !("proof" in backup)) return false;
+	return typeof backup.path === "string" && isIdentity(backup.identity) && isProof(backup.proof);
+}
+
+/** What is wrong with a decision body, if anything: each disposition carries exactly the evidence it needs. */
+export function bodyProblem(body: DecisionBody): string | undefined {
+	if (!Object.hasOwn(DISPOSITIONS, body.disposition)) return "the disposition is unknown";
+	if (body.installation !== undefined && !isInstallation(body.installation)) return "the installation is malformed";
+	if (body.version !== undefined && !isProof(body.version)) return "the confirmed version is malformed";
+	if (body.intent !== undefined && !isIntent(body.intent)) return "the create intent is malformed";
+	if (body.retired !== undefined && !isRetired(body.retired)) return "the retirement is malformed";
+	if (body.recovery !== undefined && !isRecovery(body.recovery)) return "the recovery record is malformed";
+	if (body.pendingTreeIntent !== undefined && !isMark(body.pendingTreeIntent)) return "the tree mark is malformed";
+	if (body.sessionId !== undefined && typeof body.sessionId !== "string") return "the session ID is malformed";
+	if (body.incarnation !== undefined && typeof body.incarnation !== "string") return "the incarnation is malformed";
+	const installed = body.disposition === "active" || body.disposition === "read-only";
+	if (installed && (!body.installation || !body.incarnation || !body.version)) {
+		return `an ${body.disposition} record names no installation, incarnation or version`;
+	}
+	if (body.disposition === "create-pending" && !body.intent) return "a create-pending record names no intent";
+	if (body.disposition !== "create-pending" && body.intent) return "only a create-pending record holds an intent";
+	if (body.disposition === "retired" && !body.retired) return "a retired record names no retirement";
+	if (body.disposition === "recovery-pending" && (!body.recovery || !body.incarnation || body.installation)) {
+		return "a recovery-pending record names a recovery and an incarnation and no installation";
+	}
+	const holdsRecovery = body.disposition === "recovery-pending" || body.disposition === "active";
+	if (body.recovery && !holdsRecovery && body.disposition !== "create-pending") {
+		return "only a recovery-pending, active or create-pending record holds a recovery";
+	}
+	return undefined;
+}
+
+/** The record `text` as a record, or what is wrong with it. */
+function parseDecision(text: string): DecisionRecord | string {
+	let value: unknown;
+	try {
+		value = JSON.parse(text);
+	} catch {
+		return "the decision record is not valid JSON";
+	}
+	if (!isObject(value)) return "the decision record is not an object";
+	const record: Partial<Record<keyof DecisionRecord, unknown>> = value;
+	if (record.format !== DECISION_FORMAT) return `the decision record format is not ${DECISION_FORMAT}`;
+	if (typeof record.decisionId !== "string" || typeof record.slotId !== "string") return "the record names no slot";
+	if (typeof record.slotKey !== "string" || typeof record.operationId !== "string") return "the record is incomplete";
+	if (typeof record.revision !== "number" || !Number.isInteger(record.revision) || record.revision < 1) {
+		return "the decision revision is malformed";
+	}
+	if (typeof record.disposition !== "string" || !Object.hasOwn(DISPOSITIONS, record.disposition)) {
+		return "the disposition is unknown";
+	}
+	// The fields were each checked or are checked by `bodyProblem`, which rejects anything malformed.
+	const parsed = value as DecisionRecord;
+	return bodyProblem(parsed) ?? parsed;
+}
+
+function recoveryRefusal(dir: string, slot: SlotRecord, reason: string): NsRefusal {
+	return { kind: "needs-recovery", path: decisionPath(dir, slot), reason, evidence: [decisionPath(dir, slot)] };
+}
+
+/**
+ * The decision record of an allocated slot, read under the directory's gate. Missing, unreadable, corrupt or another
+ * slot's record is `needs-recovery` (W1.3): neither this slot nor its alternate may proceed, and nothing recreates it.
+ */
+export function readDecision(domain: GatedDomain, slot: SlotRecord): DecisionRecord | NsRefusal {
+	let text: string;
+	try {
+		text = fs.readFileSync(decisionPath(domain.dir, slot), "utf8");
+	} catch (error) {
+		const why = errorCode(error) === "ENOENT" ? "is missing" : `is unreadable (${errorCode(error) ?? "error"})`;
+		return recoveryRefusal(domain.dir, slot, `the decision record of slot ${slot.slotKey} ${why}`);
+	}
+	const record = parseDecision(text);
+	if (typeof record === "string") return recoveryRefusal(domain.dir, slot, record);
+	if (record.slotId !== slot.slotId || record.slotKey !== slot.slotKey) {
+		return recoveryRefusal(domain.dir, slot, "the decision record belongs to another slot");
+	}
+	return record;
+}
+
+/** Stage `record` in `.omp-ns/tmp/` and flush it; returns the staged path. */
+function stageRecord(dir: string, record: DecisionRecord): string {
+	const staged = nsPath(dir, "tmp", `decision.${record.slotId}.${randomBytes(8).toString("hex")}`);
+	createExclusive(staged, `${JSON.stringify(record)}\n`);
+	return staged;
+}
+
+/** The first record of a slot, written before its allocation line (so an allocated slot always has one). */
+function createDecision(dir: string, slot: SlotRecord): void {
+	const record: DecisionRecord = {
+		format: DECISION_FORMAT,
+		decisionId: newId(),
+		slotId: slot.slotId,
+		slotKey: slot.slotKey,
+		revision: 1,
+		operationId: newId(),
+		disposition: "vacant",
+	};
+	const staged = stageRecord(dir, record);
+	fs.renameSync(staged, decisionPath(dir, slot));
+	fsyncDirectory(nsPath(dir, "decisions"));
+}
+
+/**
+ * Allocate the slot `slotKey` selects, under the domain's held gate: its lease record, then its decision record
+ * (vacant), then its allocation line. `occupied` when the registry already allocated it.
+ */
+export function allocateSlot(domain: GatedDomain, slotKey: string): SlotRecord | NsRefusal {
+	return appendAllocation(domain, slotKey, record => createDecision(domain.dir, record));
+}
+
+/** Commit hook between a record's rename and the return to the caller (a test stops a process there). */
+export type AfterCommit = (file: string) => void;
+
+/**
+ * Replace `current` by `body` at the next revision under the held gate: the complete successor is staged, flushed
+ * and renamed over the record. The caller checked `current` under the same gate.
+ */
+export function writeDecision(
+	domain: GatedDomain,
+	slot: SlotRecord,
+	current: DecisionRecord,
+	body: DecisionBody,
+	operationId: string,
+	afterCommit?: AfterCommit,
+): DecisionRecord | NsRefusal {
+	const problem = bodyProblem(body);
+	if (problem) return { kind: "changed", path: decisionPath(domain.dir, slot), reason: problem };
+	const next: DecisionRecord = {
+		...body,
+		format: DECISION_FORMAT,
+		decisionId: current.decisionId,
+		slotId: current.slotId,
+		slotKey: current.slotKey,
+		revision: current.revision + 1,
+		operationId,
+	};
+	const file = decisionPath(domain.dir, slot);
+	try {
+		const staged = stageRecord(domain.dir, next);
+		fs.renameSync(staged, file);
+		fsyncDirectory(nsPath(domain.dir, "decisions"));
+	} catch (error) {
+		return ioRefusal(file, error);
+	}
+	afterCommit?.(file);
+	return next;
+}
+
+/** The body of a record (what an update replaces). */
+export function bodyOf(record: DecisionRecord): DecisionBody {
+	const { format: _f, decisionId: _d, slotId: _s, slotKey: _k, revision: _r, operationId: _o, ...body } = record;
+	return body;
+}
+
+/**
+ * The `pendingTreeIntent` marks of an allocated slot, for the gate's check before a commit runs. A record that cannot
+ * be read refuses (`needs-recovery`), so no commit runs on an unknown record.
+ */
+export function readSlotMarks(domain: GatedDomain, slot: SlotRecord): readonly SlotMark[] | NsRefusal {
+	const record = readDecision(domain, slot);
+	if (isRefusal(record)) return record;
+	return record.pendingTreeIntent ? [record.pendingTreeIntent] : [];
+}

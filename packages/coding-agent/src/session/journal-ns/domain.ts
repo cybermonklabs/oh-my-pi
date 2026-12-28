@@ -543,15 +543,3 @@ export function appendAllocation(
 		return ioRefusal(leasePath, error);
 	}
 }
-
-/**
- * Allocate the slot `slotKey` selects, under the domain's held gate (see {@link appendAllocation}). Slot leases
- * (`slots.ts`) decide when to allocate; this only writes the records and the log.
- */
-export function allocateSlot(
-	domain: GatedDomain,
-	slotKey: string,
-	prepare?: (record: SlotRecord) => void,
-): SlotRecord | NsRefusal {
-	return appendAllocation(domain, slotKey, prepare);
-}

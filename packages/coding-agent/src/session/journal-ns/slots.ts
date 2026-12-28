@@ -7,8 +7,8 @@
  * frees it, and a second holder, in this process or another, is `busy`. In one process the lease carries one
  * mutation token, which a same-process handover moves without releasing the lease.
  */
+import { allocateSlot } from "./decision-record";
 import {
-	allocateSlot,
 	type GatedDomain,
 	gatePrimitiveRefusal,
 	leaseRecordPath,

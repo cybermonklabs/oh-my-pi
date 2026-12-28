@@ -8,14 +8,18 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import {
 	createInitializedDirectory,
+	createStage,
 	type FamilyRef,
 	isRefusal,
 	NS_DIR,
+	publishAbsent,
+	releaseStage,
+	reserveSessionId,
 	resolveFamily,
+	sealStageSync,
 	tryWithGates,
 } from "../../../src/session/journal-ns";
 import { domainUnderGate } from "../../../src/session/journal-ns/gates";
-import { defaultJournalNsNative } from "../../../src/session/journal-ns/native";
 import { allocationLines, spawnNsChild, testAnchor } from "../../helpers/journal-ns";
 
 const CASEFOLD_DIR = process.env.OMP_TEST_CASEFOLD_DIR;
@@ -46,23 +50,25 @@ describe("journal-ns on a case-folding directory", () => {
 				expect(other).toMatchObject({ state: "ready" });
 
 				const alphaBytes = '{"type":"session","id":"alpha"}\n';
-				const stageA = path.join(root, "stage-a");
-				fs.writeFileSync(stageA, alphaBytes);
 				const release = path.join(root, "release-a");
-				// Process A: through the absent alias SESS, allocate the slot and publish Alpha.jsonl, then hold the gate.
+				// Process A: through the absent alias SESS, publish Alpha.jsonl (allocating its slot), then hold the gate.
 				const processA = spawnNsChild(`
 const fam = ns.resolveFamily(${JSON.stringify(path.join(root, "SESS", "Alpha.jsonl"))}, "mutate");
 if (ns.isRefusal(fam)) { say(fam); process.exit(0); }
+const reservation = ns.reserveSessionId("alpha");
+const stage = ns.createStage(fam);
+fs.writeSync(stage.fd, ${JSON.stringify(alphaBytes)});
+const sealed = ns.sealStageSync(stage);
 say(ns.tryWithGates([fam], gates => {
-	const slot = nsDomain.allocateSlot(nsGates.domainUnderGate(gates, fam), fam.slotKey);
-	nsNative.journalNsNative().renameNoReplace(${JSON.stringify(stageA)}, fam.path);
-	say({ slot, slotKey: fam.slotKey });
+	const receipt = ns.publishAbsent(gates, fam, sealed, { kind: "journal", sessionId: "alpha", reservation, reason: "create" });
+	say({ receipt, slot: nsGates.domainUnderGate(gates, fam).slots.get(fam.slotKey), slotKey: fam.slotKey });
 	holdUntilFile(${JSON.stringify(release)});
 	return "released";
 }));`);
 				let released = false;
 				try {
 					expect(await processA.next()).toMatchObject({
+						receipt: { path: path.join(root, "SESS", "Alpha.jsonl") },
 						slotKey: "alpha.jsonl",
 						slot: { slotKey: "alpha.jsonl" },
 					});
@@ -88,19 +94,28 @@ say(ns.tryWithGates([fam], gates => {
 				// After A releases: B's publication at a third spelling is occupied, in A's one slot.
 				const late = family(path.join(root, "sess", "alpha.JSONL"));
 				expect(late).toMatchObject({ entry: "journal", slotKey: "alpha.jsonl" });
-				const stageB = path.join(root, "stage-b");
-				fs.writeFileSync(stageB, '{"type":"session","id":"beta"}\n');
-				const outcome = tryWithGates([late], gates => {
-					const slot = domainUnderGate(gates, late).slots.get(late.slotKey);
-					try {
-						defaultJournalNsNative.renameNoReplace(stageB, late.path);
-						return { published: true, slot };
-					} catch (error) {
-						if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error;
-						return { kind: "occupied", path: late.path, slot };
-					}
+				const reservation = reserveSessionId("beta");
+				if (isRefusal(reservation)) throw new Error(`beta not reserved: ${JSON.stringify(reservation)}`);
+				const stage = createStage(late);
+				if (isRefusal(stage)) throw new Error(`no stage: ${JSON.stringify(stage)}`);
+				fs.writeSync(stage.fd, '{"type":"session","id":"beta"}\n');
+				const sealed = sealStageSync(stage);
+				if (isRefusal(sealed)) throw new Error(`not sealed: ${JSON.stringify(sealed)}`);
+				const outcome = tryWithGates([late], gates => ({
+					published: publishAbsent(gates, late, sealed, {
+						kind: "journal",
+						sessionId: "beta",
+						reservation,
+						reason: "create",
+					}),
+					slot: domainUnderGate(gates, late).slots.get(late.slotKey),
+				}));
+				releaseStage(sealed);
+				reservation.release();
+				expect(outcome).toMatchObject({
+					published: { kind: "occupied", path: path.join(root, "sess", "alpha.JSONL") },
+					slot: { slotKey: "alpha.jsonl" },
 				});
-				expect(outcome).toMatchObject({ kind: "occupied", slot: { slotKey: "alpha.jsonl" } });
 				expect(fs.readFileSync(path.join(root, "Sess", "Alpha.jsonl"), "utf8")).toBe(alphaBytes);
 				expect(fs.readdirSync(path.join(root, "Sess")).filter(name => name !== NS_DIR)).toEqual(["Alpha.jsonl"]);
 				expect(allocationLines(path.join(root, "Sess"))).toHaveLength(1);
