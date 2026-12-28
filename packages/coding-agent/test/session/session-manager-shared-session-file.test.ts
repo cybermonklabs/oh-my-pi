@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { readSessionHeaderId } from "@oh-my-pi/pi-coding-agent/session/session-loader";
@@ -6,9 +6,14 @@ import { SessionManager, type SessionPersistenceNotice } from "@oh-my-pi/pi-codi
 import {
 	FileSessionStorage,
 	sessionJournalLiveness,
+	type SessionStorage,
 	tryAcquireSessionLease,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { logger, TempDir } from "@oh-my-pi/pi-utils";
+import type { SQL } from "bun";
+import { installFullDisk, RefusingSqlClient } from "../helpers/refusing-session-stores";
+import { generateSession } from "./resume-tail-fixture";
+import { LEASE_BACKENDS, openLeaseDb, reserveWrapped, STILL, until } from "./sql-session-lease-fixture";
 
 const SESSION_MANAGER_MODULE = path.join(import.meta.dir, "../../src/session/session-manager.ts");
 
@@ -435,3 +440,590 @@ describe("SessionManager resumes the journal it handed to a clone", () => {
 		}
 	}, 30_000);
 });
+
+/**
+ * The stores a handed journal is saved on. `content` is what one holds of `file`, as another reader finds it. `refuse`
+ * has it take no write, as a full disk or a database that is away does, until the function it returns is called.
+ */
+interface JournalStore extends AsyncDisposable {
+	storage: SessionStorage;
+	content(file: string): Promise<string>;
+	refuse(): () => void;
+}
+const JOURNAL_STORES: Array<{ name: string; missing: boolean; open(dir: TempDir): Promise<JournalStore> }> = [
+	{
+		name: "file",
+		missing: false,
+		open: async dir => ({
+			storage: new FileSessionStorage(),
+			content: file => Bun.file(file).text(),
+			refuse: () => {
+				const disk = installFullDisk(file => file.startsWith(dir.path()));
+				return () => {
+					disk.full = false;
+				};
+			},
+			[Symbol.asyncDispose]: async () => {
+				vi.restoreAllMocks();
+			},
+		}),
+	},
+	...LEASE_BACKENDS.map(({ adapter, url }) => ({
+		name: adapter,
+		missing: !url,
+		open: async () => {
+			const db = await openLeaseDb(adapter, url ?? "");
+			let link: RefusingSqlClient | undefined;
+			return {
+				storage: await db.open({
+					lease: STILL,
+					wrap: client => {
+						const refusing = new RefusingSqlClient(client as InstanceType<typeof SQL>);
+						link = refusing;
+						return Object.assign(
+							refusing,
+							reserveWrapped(client, connection => ({
+								unsafe: (query, values) => (refusing.refusal ? refusing : connection).unsafe(query, values),
+							})),
+						);
+					},
+				}),
+				content: async (file: string) => (await db.row(file))?.content ?? "",
+				refuse: () => {
+					if (link) link.refusal = "connection";
+					return () => {
+						if (link) link.refusal = undefined;
+					};
+				},
+				[Symbol.asyncDispose]: () => db[Symbol.asyncDispose](),
+			};
+		},
+	})),
+];
+
+/** What a detached command's end appends to its copy, the one thing BashRunner writes there. */
+const commandOutput = {
+	role: "bashExecution" as const,
+	command: "sleep 60; echo done",
+	output: "the command's output",
+	exitCode: 0,
+	cancelled: false,
+	truncated: false,
+	timestamp: 1,
+};
+const MADE_UP_SECRET = "made-up-value-9f31c7d2e5";
+const times = (content: string, text: string): number => content.split(text).length - 1;
+
+/** Counts the whole bodies handed to `storage` until the count is taken. */
+function countWholeWrites(storage: SessionStorage): () => number {
+	const spies = (["writeLinesAtomic", "writeLinesSync", "writeTextAtomic", "writeTextSync"] as const)
+		.filter(method => storage[method] !== undefined)
+		.map(method => vi.spyOn(storage, method));
+	const calls = () => spies.reduce((sum, spy) => sum + spy.mock.calls.length, 0);
+	const before = calls();
+	return () => {
+		const count = calls() - before;
+		vi.restoreAllMocks();
+		return count;
+	};
+}
+
+for (const { name, missing, open } of JOURNAL_STORES) {
+	/** How many reads of a copy a write of the host can cross. A file is read again synchronously after the first. */
+	const crossable = name === "file" ? 1 : 3;
+	describe.skipIf(missing)(`a copy that saves a command's output late (${name})`, () => {
+		/** A stored session of two turns, and what `/new` during a running command does: the copy, and the host elsewhere. */
+		async function handOver(options: { before?: (host: SessionManager) => Promise<void> } = {}) {
+			await using acquired = new AsyncDisposableStack();
+			const dir = acquired.adopt(TempDir.createSync("@omp-late-copy-"), created => created.removeSync());
+			const store = acquired.use(await open(dir));
+			// A session of one project that a user opened from another and kept there (`switchSession` with
+			// `preserveLocalCwd`): its journal records the first, and coming back to it later takes that one.
+			const [recorded, running] = [dir.join("recorded-project"), dir.join("running-project")];
+			fs.mkdirSync(running);
+			await Bun.write(path.join(recorded, ".omp", "secrets.yml"), `- type: plain\n  content: ${MADE_UP_SECRET}\n`);
+			const host = acquired.adopt(
+				SessionManager.create(recorded, dir.join("sessions"), store.storage, { suppressBreadcrumb: true }),
+				manager => manager.close().catch(() => undefined),
+			);
+			host.setStoreMasking({ enabled: () => true, agentDir: dir.path() });
+			host.setCwdWithoutRelocation(running);
+			const edited = host.appendMessage(userTurn(`first: OLD ${MADE_UP_SECRET}`));
+			const other = host.appendMessage(userTurn("second: untouched"));
+			await host.setSessionName("the old title", "user");
+			await host.ensureOnDisk();
+			await host.flush();
+			const file = host.getSessionFile() ?? "";
+			await options.before?.(host);
+			const copy = acquired.adopt(host.cloneCurrentSession(), manager => manager.close().catch(() => undefined));
+			const resources = acquired.move();
+			return {
+				dir,
+				host,
+				copy,
+				file,
+				edited,
+				other,
+				storage: store.storage,
+				content: () => store.content(file),
+				refuse: () => store.refuse(),
+				/** The host comes back to the journal its copy still writes. */
+				async comeBack() {
+					await host.newSession();
+					await host.setSessionFile(file);
+				},
+				/** Change a stored turn in place, as pruning and dropped images do. */
+				async edit(id: string, text: string) {
+					host.updateEntryBody(id, entry => {
+						if (entry.type === "message" && entry.message.role === "user") entry.message.content = text;
+					});
+					await host.rewriteEntries();
+				},
+				async lateSave() {
+					copy.appendMessage(commandOutput);
+					await copy.close();
+				},
+				/** The command ends while the store takes no write: the close of its copy keeps the output for a later send. */
+				async lateSaveRefused() {
+					const accept = store.refuse();
+					copy.appendMessage(commandOutput);
+					await expect(copy.close()).rejects.toThrow();
+					expect(copy.holdsTranscript()).toBe(true);
+					accept();
+				},
+				[Symbol.asyncDispose]: () => resources.disposeAsync(),
+			};
+		}
+
+		for (const [length, text] of [
+			["the same length", `first: NEW ${"x".repeat(MADE_UP_SECRET.length)}`],
+			["another length", "first: NEW and longer than it was, so that the file's size moves"],
+		] as const) {
+			it(`keeps the host's later edit of ${length}, writes nothing whole, and the host goes on from there`, async () => {
+				await using late = await handOver();
+				await late.comeBack();
+				await late.edit(late.edited, text);
+				late.host.appendMessage(userTurn("the host goes on"));
+				await late.host.flush();
+				const wholeWrites = countWholeWrites(late.storage);
+				await late.lateSave();
+				const whole = wholeWrites();
+				const saved = await late.content();
+				const right = { edit: times(saved, "first: NEW"), output: times(saved, "the command's output") };
+
+				late.host.appendMessage(userTurn("after the late save"));
+				await late.host.close();
+				const reopened = await SessionManager.open(late.file, late.dir.join("sessions"), late.storage, {
+					suppressBreadcrumb: true,
+				});
+				const turns = reopened
+					.getEntries()
+					.flatMap(entry => (entry.type === "message" ? [entry.message] : []))
+					.map(message =>
+						message.role === "bashExecution" ? message.output : (message as { content: string }).content,
+					);
+				await reopened.close();
+				expect({ right, wholeWrites: whole, first: turns[0]?.slice(0, 10), rest: turns.slice(1).sort() }).toEqual({
+					right: { edit: 1, output: 1 },
+					wholeWrites: 0,
+					first: "first: NEW",
+					rest: ["after the late save", "second: untouched", "the command's output", "the host goes on"],
+				});
+			}, 30_000);
+		}
+
+		it("keeps a secret masked that only the host's present project names", async () => {
+			await using late = await handOver({
+				before: async host => {
+					await host.setSessionName(`about ${MADE_UP_SECRET}`, "user");
+					await host.flush();
+				},
+			});
+			const plain = times(await late.content(), MADE_UP_SECRET) > 0;
+			await late.comeBack();
+			await late.host.rewriteEntries();
+			late.host.appendMessage(userTurn("the host goes on"));
+			await late.host.flush();
+			const masked = times(await late.content(), MADE_UP_SECRET);
+			await late.lateSave();
+			const content = await late.content();
+			expect({
+				plain,
+				masked,
+				after: times(content, MADE_UP_SECRET),
+				first: times(content, '"content":"first: OLD [REDACTED'),
+				goesOn: times(content, "the host goes on"),
+				output: times(content, "the command's output"),
+			}).toEqual({ plain: true, masked: 0, after: 0, first: 1, goesOn: 1, output: 1 });
+		}, 30_000);
+
+		it("keeps a secret masked that only the host's present project names when the store was away for the copy's save", async () => {
+			await using late = await handOver();
+			const plain = await late.content();
+			await late.comeBack();
+			await late.lateSaveRefused();
+			// The masked file has the length of the plain one, by which the refused close would take it for the file it left.
+			const marker = late.host.storeMask()?.maskText(MADE_UP_SECRET) ?? "";
+			const before = "first: OLD ".length + MADE_UP_SECRET.length - marker.length;
+			await late.edit(late.edited, `${"first: OLD ".slice(0, before)}${MADE_UP_SECRET}`);
+			const masked = await late.content();
+			await late.host.close();
+			const content = await late.content();
+			expect({
+				length: masked.length - plain.length,
+				plain: [plain, masked, content].map(text => times(text, MADE_UP_SECRET)),
+				output: times(content, "the command's output"),
+				held: late.copy.holdsTranscript(),
+			}).toEqual({ length: 0, plain: [1, 0, 0], output: 1, held: false });
+		}, 30_000);
+
+		for (const [what, text] of [
+			["an edit of the same length", `first: NEW ${"x".repeat(MADE_UP_SECRET.length)}`],
+			["an edit of another length", "first: NEW and longer than it was, so that the file's size moves"],
+			["new turns alone", undefined],
+			["nothing", undefined],
+		] as const) {
+			it(`stores the output once, and nothing whole, when the store was away for the copy's save and the host stored ${what} since`, async () => {
+				await using late = await handOver();
+				await late.comeBack();
+				await late.lateSaveRefused();
+				if (text) await late.edit(late.edited, text);
+				if (what !== "nothing") late.host.appendMessage(userTurn("the host goes on"));
+				await late.host.flush();
+				// The host's appends sent the held copy too; its close sends what still waits.
+				const wholeWrites = countWholeWrites(late.storage);
+				await late.host.close();
+				const whole = wholeWrites();
+				const content = await late.content();
+				expect({
+					whole,
+					edit: times(content, "first: NEW"),
+					old: times(content, "first: OLD"),
+					goesOn: times(content, "the host goes on"),
+					output: times(content, "the command's output"),
+					held: late.copy.holdsTranscript(),
+				}).toEqual({
+					whole: 0,
+					edit: text ? 1 : 0,
+					old: text ? 0 : 1,
+					goesOn: what === "nothing" ? 0 : 1,
+					output: 1,
+					held: false,
+				});
+			}, 30_000);
+		}
+
+		for (const [what, reads, closes] of [
+			["cross two reads of the held copy's send", 2, false],
+			["cross every read of the held copy's send, which the host's close joins", 3, true],
+		] as const) {
+			const crossings = Math.min(reads, crossable);
+			it(`stores the output once where the host's writes ${what}`, async () => {
+				await using late = await handOver();
+				await late.comeBack();
+				await late.lateSaveRefused();
+				const readChunks = late.storage.readChunks?.bind(late.storage) as (
+					...args: unknown[]
+				) => AsyncIterable<Uint8Array>;
+				const crossed: string[] = [];
+				let closing: Promise<void> | undefined;
+				const reads = vi.spyOn(late.storage, "readChunks").mockImplementation(async function* (...args: unknown[]) {
+					yield* readChunks(...args);
+					if (args[0] !== late.file || crossed.length === crossings) return;
+					crossed.push(`crossed ${crossed.length + 1}.`);
+					late.host.appendMessage(userTurn(crossed.at(-1) ?? ""));
+					await late.host.flush();
+					if (!closes || crossed.length < crossings) return;
+					closing = late.host.close();
+					// A close that joined this send waits for it, so the read goes on after a while.
+					await Promise.race([closing, Bun.sleep(500)]);
+				} as typeof late.storage.readChunks & {});
+				late.host.appendMessage(userTurn("the host goes on"));
+				await until(() => closing !== undefined || !late.copy.holdsTranscript(), 10_000, {
+					what: "the send of the held copy",
+				});
+				await closing;
+				reads.mockRestore();
+				await late.storage.drain();
+				const content = await late.content();
+				expect({
+					crossed: crossed.map(text => times(content, text)),
+					goesOn: times(content, "the host goes on"),
+					output: times(content, "the command's output"),
+					held: late.copy.holdsTranscript(),
+				}).toEqual({
+					crossed: Array.from({ length: crossings }, () => 1),
+					goesOn: 1,
+					output: 1,
+					held: false,
+				});
+			}, 30_000);
+		}
+
+		for (const held of [false, true]) {
+			it(`takes its transcript to no other file where the host writes whole during each read of its ${held ? "held copy's send" : "close"}`, async () => {
+				await using late = await handOver();
+				const plain = times(await late.content(), MADE_UP_SECRET) > 0;
+				await late.comeBack();
+				await late.host.rewriteEntries();
+				if (held) await late.lateSaveRefused();
+				const readChunks = late.storage.readChunks?.bind(late.storage) as (
+					...args: unknown[]
+				) => AsyncIterable<Uint8Array>;
+				let crossed = 0;
+				let writing = false;
+				const reads = vi.spyOn(late.storage, "readChunks").mockImplementation(async function* (...args: unknown[]) {
+					let cross = args[0] === late.file && !writing;
+					for await (const chunk of readChunks(...args)) {
+						if (cross) {
+							cross = false;
+							writing = true;
+							crossed++;
+							await late.edit(late.other, `second: ${"x".repeat(crossed)}`);
+							writing = false;
+						}
+						yield chunk;
+					}
+				} as typeof late.storage.readChunks & {});
+				if (held) late.host.appendMessage(userTurn("the host goes on"));
+				else {
+					late.copy.appendMessage(commandOutput);
+					await late.copy.close().catch(() => undefined);
+				}
+				await until(() => crossed >= crossable, 10_000, { what: "the crossed reads" });
+				reads.mockRestore();
+				// The next write that lands once the crossed send has ended sends the copy again.
+				await until(
+					async () => {
+						late.host.appendMessage(userTurn("the host goes on"));
+						await late.host.flush();
+						return !late.copy.holdsTranscript();
+					},
+					10_000,
+					{ what: "the send after the crossed one" },
+				);
+				await late.storage.drain();
+				const content = await late.content();
+				const file = late.copy.getSessionFile() ?? "";
+				expect({
+					plain,
+					sameFile: file === late.file,
+					secret: times(content, MADE_UP_SECRET),
+					output: times(content, "the command's output"),
+				}).toEqual({ plain: true, sameFile: true, secret: 0, output: 1 });
+			}, 30_000);
+		}
+
+		// On files no write of the host leaves a send held.
+		it.skipIf(name === "file")(
+			"sends the held copy once more, and not once for each, where several closes joined a send that left it held",
+			async () => {
+				await using late = await handOver();
+				await late.comeBack();
+				const others: SessionManager[] = [];
+				for (let other = 0; other < 3; other++) {
+					const manager = SessionManager.create(late.dir.path(), late.dir.join("sessions"), late.storage, {
+						suppressBreadcrumb: true,
+					});
+					await manager.ensureOnDisk();
+					others.push(manager);
+				}
+				await late.lateSaveRefused();
+				const readChunks = late.storage.readChunks?.bind(late.storage) as (
+					...args: unknown[]
+				) => AsyncIterable<Uint8Array>;
+				let reads = 0;
+				let closing: Promise<void[]> | undefined;
+				const spy = vi.spyOn(late.storage, "readChunks").mockImplementation(async function* (...args: unknown[]) {
+					yield* readChunks(...args);
+					if (args[0] !== late.file) return;
+					reads++;
+					// The host crosses each read of two sends, which read three times each.
+					if (reads <= 6) {
+						late.host.appendMessage(userTurn(`crossed ${reads}.`));
+						await late.host.flush();
+					}
+					if (reads !== 3) return;
+					closing = Promise.all(others.map(manager => manager.close()));
+					// The closes that joined this send wait for it, so the read goes on after a while.
+					await Promise.race([closing, Bun.sleep(500)]);
+				} as typeof late.storage.readChunks & {});
+				late.host.appendMessage(userTurn("the host goes on"));
+				await until(() => closing !== undefined, 10_000, { what: "the closes" });
+				await closing;
+				const joined = { reads, held: late.copy.holdsTranscript() };
+				late.host.appendMessage(userTurn("the next write that lands"));
+				await until(() => !late.copy.holdsTranscript(), 10_000, { what: "the send after the next write" });
+				spy.mockRestore();
+				await late.storage.drain();
+				const content = await late.content();
+				expect({ joined, reads, output: times(content, "the command's output") }).toEqual({
+					joined: { reads: 6, held: true },
+					reads: 7,
+					output: 1,
+				});
+			},
+			30_000,
+		);
+
+		for (const away of [false, true]) {
+			it(`replaces nothing stored where a header change${away ? " made while the store was away" : ""} would send the copy's whole transcript, says so, and still appends`, async () => {
+				await using late = await handOver();
+				const warned = vi.spyOn(logger, "warn");
+				if (away) {
+					const accept = late.refuse();
+					await late.copy.setTaskPromptCacheKey("another key").catch(() => undefined);
+					accept();
+				}
+				await late.comeBack();
+				await late.edit(late.edited, `first: NEW ${"x".repeat(MADE_UP_SECRET.length)}`);
+				if (!away) await late.copy.setTaskPromptCacheKey("another key");
+				await late.lateSave();
+				const said = warned.mock.calls.filter(([message]) =>
+					message.startsWith("Left a session copy's own change out"),
+				);
+				warned.mockRestore();
+				const content = await late.content();
+				expect({
+					said: said.length > 0,
+					edit: times(content, "first: NEW"),
+					old: times(content, "first: OLD"),
+					output: times(content, "the command's output"),
+					file: late.copy.getSessionFile() === late.file,
+					// A header change that a SQL store refused is not tried again where the next append fits.
+				}).toEqual({ said: !away || name === "file", edit: 1, old: 0, output: 1, file: true });
+			}, 30_000);
+		}
+
+		// The file store never takes a claim back.
+		it.skipIf(name === "file")(
+			"replaces nothing stored where the copy sends its whole transcript after all, as its claim is lost for a moment, and still appends",
+			async () => {
+				await using late = await handOver();
+				await late.comeBack();
+				await late.edit(late.edited, `first: NEW ${"x".repeat(MADE_UP_SECRET.length)}`);
+				await late.host.newSession();
+				// The write asks twice whether the session is another's: it is at first, and free the second time.
+				const lost = vi.spyOn(late.storage, "sessionClaimLost").mockReturnValueOnce(true);
+				const warned = vi.spyOn(logger, "warn");
+				await late.copy.setTaskPromptCacheKey("another key");
+				const kept = warned.mock.calls.filter(([message]) =>
+					message.startsWith("Kept a session copy's whole transcript"),
+				);
+				warned.mockRestore();
+				lost.mockRestore();
+				await late.lateSave();
+				const content = await late.content();
+				expect({
+					kept: kept.length,
+					edit: times(content, "first: NEW"),
+					old: times(content, "first: OLD"),
+					output: times(content, "the command's output"),
+					file: late.copy.getSessionFile() === late.file,
+				}).toEqual({ kept: 1, edit: 1, old: 0, output: 1, file: true });
+			},
+			30_000,
+		);
+
+		it("keeps the host's edit when the command ends while the host's rewrite is under way", async () => {
+			await using late = await handOver();
+			await late.comeBack();
+			const rewritten = late.edit(late.edited, "first: NEW and longer than it was");
+			await late.lateSave();
+			await rewritten;
+			await late.host.close();
+			const content = await late.content();
+			expect({
+				first: times(content, "first: NEW"),
+				old: times(content, "first: OLD"),
+				output: times(content, "the command's output"),
+			}).toEqual({ first: 1, old: 0, output: 1 });
+		}, 30_000);
+
+		it("keeps the title the host gave the session meanwhile", async () => {
+			await using late = await handOver();
+			await late.comeBack();
+			await late.host.setSessionName("the new title", "user");
+			late.host.appendMessage(userTurn("the host goes on"));
+			await late.host.flush();
+			await late.lateSave();
+			const reopened = await SessionManager.open(late.file, late.dir.join("sessions"), late.storage, {
+				suppressBreadcrumb: true,
+			});
+			expect(reopened.getSessionName()).toBe("the new title");
+			await reopened.close();
+		}, 30_000);
+
+		for (const place of ["before", "after"] as const) {
+			it(`loses and unmasks no entry of a session opened in part, where the host changed one ${place} the cut`, async () => {
+				using dir = TempDir.createSync("@omp-late-copy-");
+				await using store = await open(dir);
+				const generated = await generateSession(dir.join("generated"), 1.25 * 1024 * 1024, {
+					lastBefore: 300 * 1024,
+				});
+				const text = await Bun.file(generated.file).text();
+				const file = dir.join("sessions", path.basename(generated.file));
+				await store.storage.writeText(file, text);
+				const opened = () =>
+					SessionManager.open(file, dir.join("sessions"), store.storage, { suppressBreadcrumb: true });
+				const host = await opened();
+				host.setStoreMasking({ enabled: () => true, agentDir: dir.path() });
+				const inPart = !host.isHistoryLoaded();
+				const running = host.getCwd();
+				host.appendMessage(userTurn("the host before the command ends"));
+				await host.flush();
+				const copy = host.cloneCurrentSession();
+				await host.newSession();
+				await host.setSessionFile(file);
+				await host.loadHistory();
+				const turns = host.getEntries().filter(entry => entry.type === "message" && entry.message.role === "user");
+				host.updateEntryBody((place === "before" ? turns[0] : turns.at(-1))?.id ?? "", entry => {
+					if (entry.type === "message" && entry.message.role === "user")
+						entry.message.content = `changed by the host, ${MADE_UP_SECRET}`;
+				});
+				const project = dir.join("other-project");
+				await Bun.write(path.join(project, ".omp", "secrets.yml"), `- type: plain\n  content: ${MADE_UP_SECRET}\n`);
+				host.setCwdWithoutRelocation(project);
+				await host.rewriteEntries();
+				host.appendMessage(userTurn("the host goes on"));
+				await host.flush();
+				copy.appendMessage(commandOutput);
+				await copy.close();
+				const content = await store.content(file);
+				const ids = (body: string) =>
+					Array.from(body.matchAll(/^\{"type":"[^"]+","id":"([^"]+)"/gm), match => match[1]);
+				await host.close();
+				expect({
+					inPart,
+					elsewhere: running !== project,
+					lost: ids(text).filter(id => !ids(content).includes(id)).length,
+					twice: ids(content).length - new Set(ids(content)).size,
+					secret: times(content, MADE_UP_SECRET),
+					changed: times(content, "changed by the host, [REDACTED"),
+					goesOn: times(content, "the host goes on"),
+					output: times(content, "the command's output"),
+				}).toEqual({
+					inPart: true,
+					elsewhere: true,
+					lost: 0,
+					twice: 0,
+					secret: 0,
+					changed: 1,
+					goesOn: 1,
+					output: 1,
+				});
+			}, 60_000);
+		}
+
+		it("stores the output of a command whose session the user never comes back to", async () => {
+			await using late = await handOver();
+			await late.host.newSession();
+			await late.lateSave();
+			const content = await late.content();
+			expect({ first: times(content, "first: OLD"), output: times(content, "the command's output") }).toEqual({
+				first: 1,
+				output: 1,
+			});
+		}, 30_000);
+	});
+}
