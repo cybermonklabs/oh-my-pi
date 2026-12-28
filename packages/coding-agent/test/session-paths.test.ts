@@ -151,6 +151,180 @@ describe("legacy session directory migration", () => {
 	});
 });
 
+/** One omp process start in a home of its own (see the fixture): `create` writes a session there, `list` lists. */
+const SESSION_START_PROBE = path.join(import.meta.dir, "fixtures", "session-start-probe.ts");
+/** Bun keeps transpiled modules under the home: a child given a home of its own would compile omp anew. */
+const TRANSPILER_CACHE = path.join(os.homedir(), ".bun", "install", "cache", "@t@");
+
+/**
+ * A machine whose home is `<root>/u`: `<root>/u-x` lies beside home, outside it, and its session directory is the
+ * absolute name `--<root>-u-x--`, which is also the name an omp from before home-relative names gave `~/x`.
+ */
+interface Machine {
+	home: string;
+	tmp: string;
+	agent: string;
+	sessions: string;
+	/** `<root>/u-x`, beside home. */
+	beside: string;
+	/** `~/x`. */
+	inHome: string;
+}
+
+function newMachine(): Machine {
+	const root = fs.realpathSync(makeTempDir("omp-home-sweep-"));
+	const home = path.join(root, "u");
+	const machine = {
+		home,
+		tmp: path.join(root, "tmp"),
+		agent: path.join(root, "agent"),
+		sessions: path.join(root, "agent", "sessions"),
+		beside: path.join(root, "u-x"),
+		inHome: path.join(home, "x"),
+	};
+	for (const dir of [machine.tmp, machine.agent, machine.beside, machine.inHome])
+		fs.mkdirSync(dir, { recursive: true });
+	return machine;
+}
+
+/** Start omp once in `cwd` on `machine`: a new process, so the once-per-process legacy home sweep runs again. */
+function startOmp(machine: Machine, action: "create" | "list", cwd: string): unknown {
+	const out = path.join(machine.tmp, `probe-${Bun.randomUUIDv7()}.json`);
+	const child = Bun.spawnSync([process.execPath, SESSION_START_PROBE, action, cwd, out], {
+		cwd,
+		env: {
+			...process.env,
+			HOME: machine.home,
+			USERPROFILE: machine.home,
+			TMPDIR: machine.tmp,
+			PI_CODING_AGENT_DIR: machine.agent,
+			BUN_RUNTIME_TRANSPILER_CACHE_PATH: TRANSPILER_CACHE,
+		},
+		stdout: "pipe",
+		stderr: "pipe",
+		timeout: 60_000,
+	});
+	if (child.exitCode !== 0) {
+		throw new Error(`omp ${action} in ${cwd} exited ${child.exitCode}: ${child.stderr.toString()}`);
+	}
+	return JSON.parse(fs.readFileSync(out, "utf8"));
+}
+
+function createSession(machine: Machine, cwd: string): { id: string; file: string } {
+	const made = startOmp(machine, "create", cwd) as { id: string; file: string };
+	expect(path.dirname(path.dirname(made.file))).toBe(machine.sessions);
+	return made;
+}
+
+function listedIds(machine: Machine, cwd: string): string[] {
+	return startOmp(machine, "list", cwd) as string[];
+}
+
+/** Move every entry of the session directory `from` into `to`, as an omp from before home-relative names filed them. */
+function fileUnderLegacyName(from: string, to: string): void {
+	fs.mkdirSync(to, { recursive: true });
+	for (const name of fs.readdirSync(from)) fs.renameSync(path.join(from, name), path.join(to, name));
+	fs.rmdirSync(from);
+}
+
+describe("legacy home sweep at each process start", () => {
+	const TIMEOUT = 180_000;
+
+	test(
+		"keeps a session of a directory beside home in its own directory at the next starts",
+		() => {
+			const machine = newMachine();
+			const made = createSession(machine, machine.beside);
+			const bucket = path.basename(path.dirname(made.file));
+			const observed = {
+				// The absolute name, which the legacy home prefix `--<root>-u-` matches.
+				bucket,
+				matchesLegacyHomePrefix: bucket.startsWith(
+					path.basename(legacySessionDir(machine.sessions, machine.home)).slice(0, -1),
+				),
+				// The next start there still lists the session, where it was written.
+				listedBeside: listedIds(machine, machine.beside),
+				inPlace: fs.existsSync(made.file),
+				// A start in `~/x` neither lists it nor takes it into `~/x`'s directory.
+				listedInHome: listedIds(machine, machine.inHome),
+				underHome: fs.existsSync(path.join(machine.sessions, "-x", path.basename(made.file))),
+				listedBesideAfterHomeStart: listedIds(machine, machine.beside),
+			};
+			expect(observed).toEqual({
+				bucket: path.basename(legacySessionDir(machine.sessions, machine.beside)),
+				matchesLegacyHomePrefix: true,
+				listedBeside: [made.id],
+				inPlace: true,
+				listedInHome: [],
+				underHome: false,
+				listedBesideAfterHomeStart: [made.id],
+			});
+		},
+		TIMEOUT,
+	);
+
+	test(
+		"moves a session of ~/x filed under its legacy name into ~/x's directory",
+		() => {
+			const machine = newMachine();
+			const made = createSession(machine, machine.inHome);
+			const homeDir = path.join(machine.sessions, "-x");
+			expect(path.dirname(made.file)).toBe(homeDir);
+			const legacy = legacySessionDir(machine.sessions, machine.inHome);
+			fileUnderLegacyName(homeDir, legacy);
+			const observed = {
+				listedInHome: listedIds(machine, machine.inHome),
+				moved: fs.existsSync(made.file),
+				// Each entry the session left under the legacy name, or "removed" once it moved whole.
+				legacyLeft: fs.existsSync(legacy) ? fs.readdirSync(legacy).sort() : "removed",
+				listedBeside: listedIds(machine, machine.beside),
+			};
+			expect(observed).toEqual({ listedInHome: [made.id], moved: true, legacyLeft: "removed", listedBeside: [] });
+		},
+		TIMEOUT,
+	);
+
+	test(
+		"parts a legacy name shared by ~/x and a directory beside home by each file's header",
+		() => {
+			const machine = newMachine();
+			const beside = createSession(machine, machine.beside);
+			const inHome = createSession(machine, machine.inHome);
+			const shared = path.dirname(beside.file);
+			const homeDir = path.dirname(inHome.file);
+			const homeName = path.basename(inHome.file);
+			// `~/x`'s session as an omp from before home-relative names filed it, in the same directory, with
+			// an artifact directory of its own; and a file whose header says nothing of where it belongs.
+			fileUnderLegacyName(homeDir, shared);
+			const artifact = path.join(shared, homeName.slice(0, -".jsonl".length), "note.txt");
+			fs.mkdirSync(path.dirname(artifact), { recursive: true });
+			fs.writeFileSync(artifact, "artifact\n");
+			const headerless = path.join(shared, "headerless.jsonl");
+			fs.writeFileSync(headerless, "not a session header\n");
+			const observed = {
+				// The first start sweeps; each start after it reads where the sessions ended up.
+				sweptFromBeside: listedIds(machine, machine.beside),
+				listedInHome: listedIds(machine, machine.inHome),
+				listedBeside: listedIds(machine, machine.beside),
+				besideInPlace: fs.existsSync(beside.file),
+				homeMoved: fs.existsSync(path.join(homeDir, homeName)),
+				artifactMoved: fs.existsSync(path.join(homeDir, path.relative(shared, artifact))),
+				headerlessStays: fs.existsSync(headerless),
+			};
+			expect(observed).toEqual({
+				sweptFromBeside: [beside.id],
+				listedInHome: [inHome.id],
+				listedBeside: [beside.id],
+				besideInPlace: true,
+				homeMoved: true,
+				artifactMoved: true,
+				headerlessStays: true,
+			});
+		},
+		TIMEOUT,
+	);
+});
+
 describe("hasPositiveMovedProjectEvidence", () => {
 	test("is true only when the continue cwd is the same directory inode", () => {
 		const from = makeTempDir("omp-cwd-from-");

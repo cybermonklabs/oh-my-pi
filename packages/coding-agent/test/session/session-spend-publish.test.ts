@@ -505,9 +505,22 @@ describe("published spend (file storage)", () => {
  * hide one journal billed another's spend behind a second journal carried correctly.
  */
 describe("a copy of an artifacts tree carries each summary to its own bytes (file storage)", () => {
-	/** A journal of one assistant reply costing `cost`, published whole with its summary. */
-	async function publishJournal(storage: SessionStorage, file: string, id: string, cost: number): Promise<string> {
-		const text = `${JSON.stringify({
+	/**
+	 * A journal of one assistant reply costing `cost`, published whole with its summary. With `cwd`, a session header
+	 * that records it comes first.
+	 */
+	async function publishJournal(
+		storage: SessionStorage,
+		file: string,
+		id: string,
+		cost: number,
+		cwd?: string,
+	): Promise<string> {
+		const header =
+			cwd === undefined
+				? ""
+				: `${JSON.stringify({ type: "session", version: 3, id: `${id}-session`, timestamp: "2026-12-25T00:00:00.000Z", cwd })}\n`;
+		const text = `${header}${JSON.stringify({
 			type: "message",
 			id,
 			parentId: null,
@@ -1743,7 +1756,8 @@ describe("a copy of an artifacts tree carries each summary to its own bytes (fil
 			);
 			const canonical = computeDefaultSessionDir(cwd, storage, root);
 			expect(canonical).not.toBe(legacy);
-			await publishJournal(storage, path.join(legacy, "moved.jsonl"), "movedaaa", 0.25);
+			// Its header records the cwd: a legacy name alone does not say whose a file is.
+			await publishJournal(storage, path.join(legacy, "moved.jsonl"), "movedaaa", 0.25, cwd);
 			await publishJournal(storage, path.join(legacy, "moved", "Worker.jsonl"), "nestedaa", 3);
 			await publishJournal(storage, path.join(canonical, "staying.jsonl"), "stayaaaa", 0.5);
 

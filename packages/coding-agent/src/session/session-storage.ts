@@ -2479,6 +2479,33 @@ function readSessionHeaderIdSync(sessionPath: string): string | undefined {
 }
 
 /**
+ * The cwd in the header of the session file at `sessionPath`
+ * ({@link storedSessionHeaderRecord}), read synchronously from the bounded
+ * prefix {@link readSessionHeaderIdSync} reads, or `undefined` when there is no
+ * readable file, no header in that prefix, or no absolute cwd in the header.
+ */
+export function readSessionHeaderCwdSync(sessionPath: string): string | undefined {
+	try {
+		const fd = fs.openSync(sessionPath, "r");
+		try {
+			const read = fs.readSync(fd, sessionHeaderBuffer, 0, SESSION_HEADER_FIRST_READ_BYTES, 0);
+			let stored = storedSessionHeaderRecord(sessionHeaderBuffer.toString("utf8", 0, read));
+			// Only a file whose header line did not fit is read again.
+			if (stored === undefined && read === SESSION_HEADER_FIRST_READ_BYTES) {
+				const full = fs.readSync(fd, sessionHeaderBuffer, 0, SESSION_HEADER_PREFIX_BYTES, 0);
+				stored = storedSessionHeaderRecord(sessionHeaderBuffer.toString("utf8", 0, full));
+			}
+			const cwd = stored?.header?.cwd;
+			return typeof cwd === "string" && path.isAbsolute(cwd) ? cwd : undefined;
+		} finally {
+			fs.closeSync(fd);
+		}
+	} catch {
+		return undefined;
+	}
+}
+
+/**
  * Whether both paths name one file: the same journal reached through a
  * symlinked session directory, a `--session-dir` that points into the same
  * tree, or a hard link. Path equality answers the usual case, the inode pair

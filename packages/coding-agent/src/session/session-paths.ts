@@ -12,7 +12,7 @@ import {
 	pathIsWithin,
 	resolveEquivalentPath,
 } from "@oh-my-pi/pi-utils/dirs";
-import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
+import { isEexist, isEnoent, isEnotempty } from "@oh-my-pi/pi-utils/fs-error";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import {
 	defaultSessionStorage,
@@ -20,6 +20,7 @@ import {
 	isSessionStoreWriteRefusal,
 	isSpendSidecarName,
 	moveSpendSidecar,
+	readSessionHeaderCwdSync,
 	type SessionStorage,
 } from "./session-storage";
 
@@ -62,6 +63,67 @@ function migrateSessionDirPath(oldPath: string, newPath: string): void {
 	fs.renameSync(oldPath, newPath);
 }
 
+/**
+ * Move each session of the legacy directory `oldPath` whose header cwd `belongs` accepts into `newPath`, with its
+ * artifact directory and the entries named after its file (backups, an archived copy, its publish lock and gate,
+ * staged writes), then remove `oldPath` once it is empty. A legacy name has no path boundary: `--home-u-x--` is the
+ * name an older omp gave `/home/u/x` and the absolute name `/home/u-x` gets now. So the cwd in each file's header
+ * decides, never the name: a file whose header names no absolute cwd, or a cwd `belongs` refuses, stays, and so
+ * does the directory that holds it. A file the destination already holds stays too. Best effort per session;
+ * throws only when `oldPath` cannot be read.
+ */
+function migrateLegacySessionFiles(oldPath: string, newPath: string, belongs: (cwd: string) => boolean): void {
+	let names: string[];
+	try {
+		names = fs.readdirSync(oldPath);
+	} catch (error) {
+		if (isEnoent(error)) return;
+		throw error;
+	}
+	for (const name of names) {
+		if (!name.endsWith(".jsonl")) continue;
+		const src = path.join(oldPath, name);
+		if (!fs.statSync(src, { throwIfNoEntry: false })?.isFile()) continue;
+		const cwd = readSessionHeaderCwdSync(src);
+		if (cwd === undefined || !belongs(cwd)) continue;
+		const dst = path.join(newPath, name);
+		try {
+			fs.mkdirSync(newPath, { recursive: true });
+			if (fs.existsSync(dst)) {
+				logger.warn("Session directory migration collision; preserving legacy entry", { src, dst });
+				continue;
+			}
+			// A rename moves the file's change time, which the summary binds: read it before, bind it after.
+			const held = heldJournalSpend(src);
+			fs.renameSync(src, dst);
+			moveSpendSidecar(src, dst, held);
+			const stem = name.slice(0, -".jsonl".length);
+			for (const companion of names) {
+				const ownedBySession =
+					companion === stem ||
+					((companion.startsWith(`${name}.`) || companion.startsWith(`.${name}.`)) &&
+						!companion.endsWith(".jsonl") &&
+						!isSpendSidecarName(companion));
+				if (!ownedBySession) continue;
+				const from = path.join(oldPath, companion);
+				const to = path.join(newPath, companion);
+				if (fs.existsSync(to)) {
+					logger.warn("Session directory migration collision; preserving legacy entry", { src: from, dst: to });
+					continue;
+				}
+				fs.renameSync(from, to);
+			}
+		} catch (error) {
+			logger.warn("Failed to migrate legacy session file", { src, dst, error: String(error) });
+		}
+	}
+	try {
+		fs.rmdirSync(oldPath);
+	} catch (error) {
+		if (!isEnotempty(error) && !isEexist(error) && !isEnoent(error)) throw error;
+	}
+}
+
 function encodeLegacyAbsoluteSessionDirName(cwd: string): string {
 	const resolvedCwd = path.resolve(cwd);
 	return `--${resolvedCwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
@@ -92,6 +154,19 @@ function encodeHashedSessionDirName(canonicalCwd: string, scope: "home" | "tmp" 
 /** Whether `relative` (from `path.relative(root, target)`) stays at or inside `root`. */
 function isRelativeWithin(relative: string): boolean {
 	return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+}
+
+/**
+ * `cwd`'s home-relative session directory name (`-` for home itself), or `undefined` when `cwd` lies outside home:
+ * classified against the canonical home as {@link getDefaultSessionDirName} does, through a missing tail, so a
+ * project removed since still names the directory it would get.
+ */
+function homeRelativeSessionDirName(cwd: string): string | undefined {
+	const relative = path.relative(
+		resolveEquivalentPath(os.homedir()),
+		resolveEquivalentPath(cwd, { throughMissing: true }),
+	);
+	return isRelativeWithin(relative) ? encodeRelativeSessionDirName("-", relative) : undefined;
 }
 
 function getDefaultSessionDirName(cwd: string): {
@@ -142,8 +217,10 @@ function getDefaultSessionDirName(cwd: string): {
 }
 
 /**
- * Migrate old `--<home-encoded>-*--` session dirs to the new `-*` format.
- * Runs once per sessions root on first access, best-effort.
+ * Migrate the sessions of old `--<home-encoded>-*--` session dirs to the new `-*` format, file by file: the prefix
+ * also matches the absolute name of a directory beside home (`--home-u-x--` for `/home/u-x`), so only a session
+ * whose header cwd lies in home and gets the new name moves. Runs once per sessions root on first access,
+ * best-effort.
  */
 function migrateHomeSessionDirs(sessionsRoot: string): void {
 	if (migratedSessionRoots.has(sessionsRoot)) return;
@@ -176,7 +253,7 @@ function migrateHomeSessionDirs(sessionsRoot: string): void {
 		const newPath = path.join(sessionsRoot, newName);
 
 		try {
-			migrateSessionDirPath(oldPath, newPath);
+			migrateLegacySessionFiles(oldPath, newPath, cwd => homeRelativeSessionDirName(cwd) === newName);
 		} catch (error) {
 			logger.warn("Failed to migrate legacy home session directory", {
 				oldPath,
@@ -187,13 +264,22 @@ function migrateHomeSessionDirs(sessionsRoot: string): void {
 	}
 }
 
-/** Move the session dir `legacyDirName` under `sessionsRoot` into `sessionDir`. Best-effort. */
-function migrateNamedSessionDir(legacyDirName: string, sessionDir: string, sessionsRoot: string): void {
+/**
+ * Move the session dir `legacyDirName` under `sessionsRoot` into `sessionDir`. With `belongs`, only the sessions
+ * whose header cwd it accepts move ({@link migrateLegacySessionFiles}). Best-effort.
+ */
+function migrateNamedSessionDir(
+	legacyDirName: string,
+	sessionDir: string,
+	sessionsRoot: string,
+	belongs?: (cwd: string) => boolean,
+): void {
 	const legacyDir = path.join(sessionsRoot, legacyDirName);
 	if (legacyDir === sessionDir || !fs.existsSync(legacyDir)) return;
 
 	try {
-		migrateSessionDirPath(legacyDir, sessionDir);
+		if (belongs) migrateLegacySessionFiles(legacyDir, sessionDir, belongs);
+		else migrateSessionDirPath(legacyDir, sessionDir);
 	} catch (error) {
 		logger.warn("Failed to migrate legacy session directory", {
 			oldPath: legacyDir,
@@ -333,7 +419,14 @@ export function computeDefaultSessionDir(
 		getDefaultSessionDirName(cwd);
 	migrateHomeSessionDirs(sessionsRoot);
 	const sessionDir = path.join(sessionsRoot, encodedDirName);
-	migrateNamedSessionDir(encodeLegacyAbsoluteSessionDirName(resolvedCwd), sessionDir, sessionsRoot);
+	// The legacy absolute name of a home or temp cwd can be the live absolute name of another directory (`~/x` and
+	// `/home/u-x` share `--home-u-x--`): only the sessions whose header cwd gets this cwd's name move.
+	migrateNamedSessionDir(
+		encodeLegacyAbsoluteSessionDirName(resolvedCwd),
+		sessionDir,
+		sessionsRoot,
+		headerCwd => getDefaultSessionDirName(headerCwd).encodedDirName === encodedDirName,
+	);
 	if (shadowedHomeDirName) migrateNamedSessionDir(shadowedHomeDirName, sessionDir, sessionsRoot);
 	if (shadowedHomeHashedDirName) migrateNamedSessionDir(shadowedHomeHashedDirName, sessionDir, sessionsRoot);
 	migrateHashedSessionDir(hashedDirName, sessionDir, sessionsRoot);

@@ -227,7 +227,11 @@ describe("SessionManager temp cwd session dirs", () => {
 		const legacyDir = path.join(getSessionsDir(), toLegacyAbsoluteSessionDirName(tempCwd));
 		const markerFile = path.join(legacyDir, "carried.jsonl");
 		fs.mkdirSync(legacyDir, { recursive: true });
-		fs.writeFileSync(markerFile, "marker\n");
+		// A session of this cwd: the legacy name alone does not say whose a file is, its header does.
+		fs.writeFileSync(
+			markerFile,
+			`${JSON.stringify({ type: "session", version: 3, id: "carried", timestamp: "2025-01-01T00:00:00Z", cwd: tempCwd })}\n`,
+		);
 
 		const session = SessionManager.create(tempCwd);
 		const sessionFile = session.getSessionFile();
