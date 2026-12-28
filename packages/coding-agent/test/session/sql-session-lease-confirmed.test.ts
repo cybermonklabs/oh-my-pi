@@ -798,7 +798,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			const release = await storage.acquireSessionClaim?.(ID, file);
 			await storage.writeText(file, transcript(ID, "parent"));
 			// Transcripts of subagents, whose writes read the one lease row of their parent. A write waits longer for one of
-			// the four connections than the 500 ms that a heartbeat holds it back, so one is always open.
+			// the pool's connections than the 500 ms that a heartbeat holds it back, so one is always open.
 			const files = Array.from({ length: 24 }, (_, index) =>
 				path.join(file.replace(/\.jsonl$/, ""), `Worker${index}.jsonl`),
 			);
