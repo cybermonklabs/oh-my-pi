@@ -20,7 +20,11 @@ import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import type { SessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
+import type {
+	SessionContext,
+	TranscriptSessionContextOptions,
+} from "@oh-my-pi/pi-coding-agent/session/session-context";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { AgentProgress, TaskToolDetails } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { createInteractiveModeContext, renderTranscript } from "./helpers/interactive-mode-context";
 
@@ -699,6 +703,47 @@ describe("live Cursor focus recovery without another delta", () => {
 		release();
 		await Promise.all([returning, stuckEnd, ...arrivals]);
 		expect(count(ctx, "EXT_DURING_SWITCH")).toBe(1);
+	});
+
+	it("does not draw below the divider what a compaction during the switch put behind it", async () => {
+		const manager = SessionManager.inMemory();
+		const main = makeSession([], false);
+		Object.assign(main.session, {
+			sessionManager: manager,
+			buildTranscriptSessionContext: (options?: TranscriptSessionContextOptions) =>
+				manager.buildSessionContext({ transcript: true, ...options }),
+		});
+		const { ctx, focus, stuckEnd, release } = await focusBehindHeldLinkCheck(main);
+		const returning = focus.unfocus();
+		await flushMicrotasks();
+
+		const prompt = { role: "user" as const, content: [text("COMPACTED_PROMPT")], timestamp: 20 };
+		const call = reply("", 21, { content: [grep("compacted-grep", "COMPACTED_TOOL")], stopReason: "toolUse" });
+		const finished: ToolResultMessage = { ...result, toolCallId: "compacted-grep", timestamp: 22 };
+		const tail = { role: "user" as const, content: [text("KEPT_TAIL")], timestamp: 23 };
+		for (const message of [prompt, call, finished]) manager.appendMessage(message);
+		manager.appendCompaction("SUMMARY_OF_THE_SWITCH", undefined, "", 100);
+		manager.appendMessage(tail);
+		const arrivals = [
+			...startEnd(main, prompt),
+			...startEnd(main, call),
+			main.emit(toolStart("compacted-grep", "COMPACTED_TOOL")),
+			main.emit(toolEnd("compacted-grep", finished.content)),
+			...startEnd(main, finished),
+			...startEnd(main, tail),
+		];
+		release();
+		await Promise.all([returning, stuckEnd, ...arrivals]);
+
+		expect(count(ctx, "COMPACTED_PROMPT")).toBe(0);
+		expect(count(ctx, "COMPACTED_TOOL")).toBe(0);
+		expect(count(ctx, "KEPT_TAIL")).toBe(1);
+
+		// What arrives after the switch is drawn, stored or not.
+		const later = { role: "user" as const, content: [text("AFTER_THE_SWITCH")], timestamp: 24 };
+		manager.appendMessage(later);
+		for (const drawn of startEnd(main, later)) await drawn;
+		expect(count(ctx, "AFTER_THE_SWITCH")).toBe(1);
 	});
 
 	it("draws a tool that finishes during the switch once, and still shows a retry after switching back", async () => {
