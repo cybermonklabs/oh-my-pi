@@ -23,6 +23,8 @@ import { SQL } from "bun";
 import { readStoredParts, readStoredSession, readStoredSessions } from "../helpers/sql-session-storage";
 
 const MiB = 1024 * 1024;
+/** How far under SQLite's busy timeout a test's bound sits, so a busy wait that ends a little short still fails it. */
+const BUSY_WAIT_MARGIN_MS = 500;
 
 /** The SQLite schema docs/session.md gives `createTable: false` consumers. */
 const SQLITE_SCHEMA = [
@@ -925,12 +927,17 @@ describe("SqlSessionStorage (SQLite concurrency)", () => {
 		const replacer = await createLoaded({ client: replacerClient });
 		// A wrapper around the second client still shares the file's turn.
 		const appender = await createLoaded({ client: recordQueries(appenderClient).client });
-		// The store set its busy timeout, so a collision here would block the thread for 5 s.
+		// The store set its busy timeout. A collision here blocks the thread for all of it: the client that holds the lock
+		// runs on this thread too, so it cannot let go while the other waits.
 		const [busy] = (await replacerClient.unsafe("PRAGMA busy_timeout")) as Array<{ timeout: number }>;
 		expect(busy?.timeout).toBe(5000);
+		// So a trial that collided took at least the busy timeout. Trials that take turns have taken up to 3.2 s on a
+		// loaded CI machine, so the bound is the busy timeout less a fixed margin, not a guess at a fast machine's time.
+		// Each trial is checked as it ends, so the first one that waited fails the row before 20 such waits pass the
+		// test's own timeout.
+		const boundMs = Number(busy?.timeout) - BUSY_WAIT_MARGIN_MS;
 		await replacer.writeText("/sessions/p/replaced.jsonl", "r0\n");
 		const lines: string[] = [];
-		let slowest = 0;
 
 		for (let trial = 1; trial <= 20; trial++) {
 			const body = `r${trial} ${"😀".repeat(trial)}\n`;
@@ -944,12 +951,11 @@ describe("SqlSessionStorage (SQLite concurrency)", () => {
 				writer.append(line),
 			]);
 			await writer.close();
-			slowest = Math.max(slowest, performance.now() - started);
+			expect(performance.now() - started).toBeLessThan(boundMs);
 			lines.push(line);
 			expect(await readStoredSession(replacerClient, "omp_session_files", "/sessions/p/replaced.jsonl")).toBe(body);
 		}
 
-		expect(slowest).toBeLessThan(1000);
 		expect(await readStoredSession(replacerClient, "omp_session_files", "/sessions/p/appended.jsonl")).toBe(
 			lines.join(""),
 		);
