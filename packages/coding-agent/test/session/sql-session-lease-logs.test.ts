@@ -17,8 +17,10 @@ import {
 	type LeaseDb,
 	openLeaseDb,
 	POSTGRES_TRANSACTION_POOLER,
+	rejection,
 	reserveWrapped,
 	ROW_LEASE_BACKENDS,
+	STILL,
 	until,
 } from "./sql-session-lease-fixture";
 
@@ -272,6 +274,146 @@ postgresTest(
 			// The store wrote this message itself, so the log keeps it: only text the store did not write is cut.
 			expect(refused.message).toContain("default_transaction_read_only");
 			readOnly = false;
+			release?.();
+		} finally {
+			readOnly = false;
+			for (const spy of spies) spy.mockRestore();
+		}
+	},
+	60_000,
+);
+
+/** A client whose every statement, on the client, a transaction or a reserved connection, goes through `wrap`. */
+function wrappedBy(
+	wrap: (executor: SqlSessionStorageTransaction) => SqlSessionStorageTransaction,
+): (client: SqlSessionStorageClient) => SqlSessionStorageClient {
+	return client => ({
+		options: client.options,
+		unsafe: (query, values) => wrap(client).unsafe(query, values),
+		transaction: callback => client.transaction(transaction => callback(wrap(transaction))),
+		end: () => client.end?.() ?? Promise.resolve(),
+		...reserveWrapped(client, wrap),
+	});
+}
+
+/** What an error says of itself: its type's name, its closed-vocabulary reason, and whether it names the setting. */
+function refusalOf(error: unknown): { name: string; reason: unknown; namesSetting: boolean } {
+	if (!(error instanceof Error)) return { name: typeof error, reason: undefined, namesSetting: false };
+	return {
+		name: error.name,
+		reason: "reason" in error ? error.reason : undefined,
+		namesSetting: error.message.includes("default_transaction_read_only"),
+	};
+}
+
+/** The columns of the store's start-up look (PG_TABLES_PRESENT) that carry the session's read-only default. */
+const LOOK_READ_ONLY = "AS read_only_setting";
+/** A column of the store's read of its rights on the id table (PG_ID_TABLE_RIGHTS). */
+const ID_TABLE_RIGHTS = "AS can_create";
+const NO_ID_TABLE = "SqlSessionStorage keeps no id table";
+const CLAIM_FAILED = "SqlSessionStorage could not claim a session";
+
+postgresTest(
+	"a store whose start-up look finds a read-only default refuses with a StoreError named by its reason, and makes no table",
+	async () => {
+		await using db = await openLeaseDb("postgres", POSTGRES!);
+		// Only the look answers that the session keeps a read-only default. The read each write transaction makes of
+		// it answers as the server does, so a refusal can only be the look's: without it the store makes its tables.
+		const lookingReadOnly = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+			async unsafe(query, values) {
+				const answer = await executor.unsafe(query, values);
+				if (!query.includes(LOOK_READ_ONLY)) return answer;
+				return (answer as Array<Record<string, unknown>>).map(row => ({
+					...row,
+					read_only_setting: "on",
+					read_only_reset_val: "on",
+				}));
+			},
+		});
+		const spies = [
+			spyOn(logger, "debug").mockImplementation(() => {}),
+			spyOn(logger, "warn").mockImplementation(() => {}),
+		];
+		try {
+			const error = await rejection(db.open({ wrap: wrappedBy(lookingReadOnly) }));
+			expect(refusalOf(error)).toEqual({ name: "StoreError", reason: "read-only-default", namesSetting: true });
+			// What the refusal says, that nothing was written: the store made none of its tables.
+			expect(await db.sql("SELECT pg_catalog.to_regclass(@1)::text AS made", [db.table])).toEqual([{ made: null }]);
+		} finally {
+			for (const spy of spies) spy.mockRestore();
+		}
+	},
+	60_000,
+);
+
+postgresTest(
+	"a login that may not make the id table is logged with the cause under `why`, leaving `reason` to the closed vocabulary",
+	async () => {
+		await using db = await openLeaseDb("postgres", POSTGRES!);
+		// The rights read answers that this login may not create a table in the schema; every other statement runs
+		// as it is, so the store opens without the id table and says why.
+		const noCreate = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+			async unsafe(query, values) {
+				const answer = await executor.unsafe(query, values);
+				if (!query.includes(ID_TABLE_RIGHTS)) return answer;
+				return (answer as Array<Record<string, unknown>>).map(row => ({ ...row, can_create: false }));
+			},
+		});
+		const debug = spyOn(logger, "debug").mockImplementation(() => {});
+		try {
+			await db.open({ wrap: wrappedBy(noCreate) });
+			// `reason` is the store's closed vocabulary (StoreErrorReason), which a reader of the log may match on:
+			// this free text under it would read as a reason no code names.
+			expect(debug.mock.calls.filter(([text]) => text === NO_ID_TABLE).map(([, context]) => context)).toEqual([
+				{ table: `${db.table}_ids`, why: "this login may not create a table in the schema" },
+			]);
+		} finally {
+			debug.mockRestore();
+		}
+	},
+	60_000,
+);
+
+postgresTest(
+	"a claim whose transaction meets a read-only default is refused before its first statement, logged by its reason",
+	async () => {
+		await using db = await openLeaseDb("postgres", POSTGRES!);
+		const id = "01a1f000-0000-7000-8000-00000000c1a5";
+		// The store's own read of the default, which a write transaction with work makes right after its opening (a
+		// claim's is one), answers on, as a session that keeps a read-only default does; only once the store is open.
+		let readOnly = false;
+		const refusing = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+			unsafe(query, values) {
+				if (readOnly && query === READ_ONLY_SETTINGS) return Promise.resolve([{ setting: "on", reset_val: "on" }]);
+				return executor.unsafe(query, values);
+			},
+		});
+		const storage = await db.open({ lease: STILL, wrap: wrappedBy(refusing) });
+		const spies = [
+			spyOn(logger, "debug").mockImplementation(() => {}),
+			spyOn(logger, "warn").mockImplementation(() => {}),
+		];
+		const refusals = () =>
+			spies
+				.flatMap(spy => spy.mock.calls)
+				.filter(([text]) => text === CLAIM_FAILED)
+				.map(([, context]) => context);
+		try {
+			readOnly = true;
+			// A claim statement that fails counts as held, so the refusal is not in the answer; it is in the log.
+			const release = await storage.acquireSessionClaim?.(id, db.dir.join(`2026-12-25T00-00-00-000Z_${id}.jsonl`));
+			await until(() => refusals().length > 0, 10_000, { what: "the claim's logged refusal" });
+			readOnly = false;
+			// Every field is the store's own: no SQLSTATE and no driver code, and the message a StoreError carries.
+			expect(refusals()[0]).toEqual({
+				sessionId: id,
+				sqlstate: null,
+				code: null,
+				reason: "read-only-default",
+				message: expect.stringContaining("default_transaction_read_only"),
+			});
+			// Refused before the claim statement ran: no lease row was written.
+			expect(await db.leases(id)).toEqual([]);
 			release?.();
 		} finally {
 			readOnly = false;

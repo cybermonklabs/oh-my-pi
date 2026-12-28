@@ -1600,30 +1600,31 @@ function withinBound(work: Promise<void>, ms: number): Promise<"done" | "timeout
 }
 
 /**
- * The code {@link PgLeaseReleaseStopped} carries, so a log of the store's own designed stop is not read as a
+ * The code {@link LeaseReleaseStopped} carries, so a log of the store's own designed stop is not read as a
  * server failure: no SQLSTATE and no driver code would leave it indistinguishable from one.
  */
-const PG_LEASE_RELEASE_STOPPED_CODE = "ERR_OMP_LEASE_RELEASE_STOPPED";
+const LEASE_RELEASE_STOPPED_CODE = "ERR_OMP_LEASE_RELEASE_STOPPED";
 /**
- * A PostgreSQL lease release its own bound stopped (see {@link PgLeaseRelease}). Its message is written out
- * here rather than held in a constant, and it is a {@link StoreError}: both are what the row that keeps the
- * set of store-authored errors closed can see, and this class was an instance of the shape that row's own
- * docstring names as invisible to it.
+ * A lease release a bound stopped (see {@link LeaseRelease}). Its message is written out here rather than held
+ * in a constant, and it is a {@link StoreError}: both are what the row that keeps the set of store-authored
+ * errors closed can see, and this class was an instance of the shape that row's own docstring names as
+ * invisible to it.
  */
-class PgLeaseReleaseStopped extends StoreError {
-	readonly code = PG_LEASE_RELEASE_STOPPED_CODE;
+class LeaseReleaseStopped extends StoreError {
+	readonly code = LEASE_RELEASE_STOPPED_CODE;
 
 	constructor() {
-		super("SqlSessionStorage: a PostgreSQL lease release exceeded its deadline");
-		this.name = "PgLeaseReleaseStopped";
+		super("SqlSessionStorage: a lease release exceeded its deadline");
+		this.name = "LeaseReleaseStopped";
 	}
 }
 
 /**
- * Stops a PostgreSQL lease release at its own bound, even while it waits for a pool slot or a query reply: it
- * sends nothing more, and it starts the close of the connection it holds. The close is not awaited, so a close
- * that never settles cannot hold the caller (a session's close, an exclusive stop's `process.exit`) past the
- * bound.
+ * Stops a lease release at a bound, its own or `releaseHeld`'s, and says whether there is anything to stop.
+ *
+ * On PostgreSQL the release stops even while it waits for a pool slot or a query reply: it sends nothing more,
+ * and it starts the close of the connection it holds. The close is not awaited, so a close that never settles
+ * cannot hold the caller (a session's close, an exclusive stop's `process.exit`) past the bound.
  *
  * A close does NOT establish that the transaction ended. PostgreSQL reads a gone client only where the backend
  * touches its socket — it polls for one otherwise only when `client_connection_check_interval` is set, which
@@ -1634,15 +1635,38 @@ class PgLeaseReleaseStopped extends StoreError {
  * before `CommitTransactionCommand()` runs it. So a `DELETE` already sent may still commit after the caller
  * returned, and the only thing that keeps it from removing a newer claim's row is that it names the
  * acquisition that sent it (`LeaseClaim.holder`), which no later acquisition shares.
+ *
+ * On MySQL and MariaDB a stop closes nothing: the delete runs inside the client's own `transaction()`, which
+ * holds its connection, and the store reserves a connection of a MySQL client for no lease step (a client it
+ * accepts need not offer `reserve()` at all). Nor would a close add anything. The delete never waits on a row
+ * lock (a refused `NOWAIT` read throws its attempt away, see {@link retryLockRefusals}), so what a stop meets is
+ * a statement or a `COMMIT` already on the server, which a close cannot recall, and which removes only the row
+ * of the acquisition that sent it, as on PostgreSQL. What the store does control it stops: the release starts
+ * no further attempt, sends no further statement, and sends no `COMMIT`, since a transaction callback that
+ * throws has the client roll its transaction back.
  */
-class PgLeaseRelease {
+class LeaseRelease {
 	cancelled = false;
 	/** Whether this stop has been reported, so one event gives an operator one line. */
 	reported = false;
+	/** PostgreSQL: the connection the release's transaction holds, which a stop closes. */
 	reservation?: SqlSessionStorageReservedConnection;
+	/**
+	 * MySQL and MariaDB: whether the release's delete has had a connection, from its first attempt's first
+	 * statement until the delete settles, its `NOWAIT` retries included: the client's `transaction()` holds it.
+	 */
+	deleting = false;
 	#closing = false;
 
 	constructor(readonly sessionId: string) {}
+
+	/**
+	 * Whether the release has begun its delete on a connection: what `releaseHeld`'s bound stops. A release that
+	 * still waits for its claim's queued writes, or for a connection, has sent nothing.
+	 */
+	get connected(): boolean {
+		return this.reservation !== undefined || this.deleting;
+	}
 
 	cancel(): void {
 		this.cancelled = true;
@@ -4668,10 +4692,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	/** This client's writes of session paths on SQLite (see {@link SqliteWrites}); unset on other dialects. */
 	readonly #sqliteWrites: SqliteWrites | undefined;
 	/**
-	 * The PostgreSQL releases in flight. {@link releaseHeld} stops at its bound each of them that already holds a
-	 * connection; see its own comment for why it leaves the rest alone.
+	 * The lease row releases in flight, on PostgreSQL and on MySQL. {@link releaseHeld} stops at its bound each of
+	 * them that has begun its delete on a connection; see its own comment for why it leaves the rest alone.
 	 */
-	readonly #pgLeaseReleases = new Set<PgLeaseRelease>();
+	readonly #leaseReleases = new Set<LeaseRelease>();
 	/** Whether the SQLite database is private ({@link isPrivateSqliteDatabase}): its connection's alone, where no other connection commits. */
 	readonly #sqlitePrivate: boolean;
 	/**
@@ -5148,8 +5172,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		}
 		const { sessionId } = claim;
 		const previous = this.#releases.get(sessionId) ?? Promise.resolve();
-		const pgRelease = this.#adapter === "postgres" ? new PgLeaseRelease(sessionId) : undefined;
-		if (pgRelease) this.#pgLeaseReleases.add(pgRelease);
+		const leaseRelease = this.#gate === "row" ? new LeaseRelease(sessionId) : undefined;
+		if (leaseRelease) this.#leaseReleases.add(leaseRelease);
 		const released = previous
 			.then(async () => {
 				// The claim's paths stay fenced while their queued writes settle.
@@ -5170,28 +5194,29 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				const held = await (claim.attempt ?? Promise.resolve(false)).catch(() => false);
 				const lease = this.#q.lease;
 				if (!held || claim.state === "lost" || !lease) return;
-				// The statement timeout covers a blocked DELETE; this bound also covers waiting for a connection
-				// and for COMMIT to finish. At it the delete stops (see PgLeaseRelease) and the row is left to
-				// expire. `releaseHeld`'s own bound reaches this release only once it holds a connection: while
-				// it still waits for the claim's writes it has sent nothing, and stopping it there would leave
-				// the lease row of a write that SUCCEEDED, which holds the journal against every other session.
+				// PostgreSQL's statement timeout covers a blocked DELETE, and MySQL's NOWAIT retries a refused lock
+				// within the same bound; this bound also covers waiting for a connection and for COMMIT to finish.
+				// At it the delete stops (see LeaseRelease) and the row is left to expire. `releaseHeld`'s own bound
+				// reaches this release only once its delete has begun on a connection: while it still waits for the
+				// claim's writes it has sent nothing, and stopping it there would leave the lease row of a write
+				// that SUCCEEDED, which holds the journal against every other session.
 				const outcome = await withinBound(
-					this.#deleteLease(lease, sessionId, claim.holder, pgRelease),
+					this.#deleteLease(lease, sessionId, claim.holder, leaseRelease),
 					LEASE_RELEASE_BOUND_MS + LEASE_RELEASE_GRACE_MS,
 				);
 				if (outcome === "timeout") {
-					pgRelease?.cancel();
-					this.#releaseStopped(sessionId, pgRelease);
+					leaseRelease?.cancel();
+					this.#releaseStopped(sessionId, leaseRelease);
 				}
 			})
 			.catch(err => {
 				// `releaseHeld`'s bound can stop this release before its own does, and the stop then arrives
-				// here as a rejection: `PgLeaseReleaseStopped` where the store refused to send more, or the
+				// here as a rejection: `LeaseReleaseStopped` where the store refused to send more, or the
 				// driver's own error where the statement in flight met the connection this stop closed. Both
 				// are this store's designed deadline rather than a failure of the server, so an operator reads
 				// one line for one event, whichever bound got there first.
-				if (pgRelease?.cancelled) {
-					this.#releaseStopped(sessionId, pgRelease, err);
+				if (leaseRelease?.cancelled) {
+					this.#releaseStopped(sessionId, leaseRelease, err);
 					return;
 				}
 				// The row expires on its own once its heartbeat stops.
@@ -5202,7 +5227,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			});
 		this.#releases.set(sessionId, released);
 		void released.finally(() => {
-			if (pgRelease) this.#pgLeaseReleases.delete(pgRelease);
+			if (leaseRelease) this.#leaseReleases.delete(leaseRelease);
 			if (this.#releases.get(sessionId) === released) this.#releases.delete(sessionId);
 			if (this.#leases.size === 0 && this.#releases.size === 0) {
 				this.#cancelExitRelease?.();
@@ -5212,22 +5237,22 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
-	 * What a release stopped at a deadline leaves behind, said once: not "released". A `DELETE` already on the
-	 * server can still commit, and closing the connection does not end its transaction (see
-	 * {@link PgLeaseRelease}); whichever it does, it names the acquisition that sent it, so it can remove no
+	 * What a release stopped at a deadline leaves behind, said once: not "released". A `DELETE` or `COMMIT`
+	 * already on the server can still commit, and closing the connection does not end its transaction (see
+	 * {@link LeaseRelease}); whichever it does, it names the acquisition that sent it, so it can remove no
 	 * other claim's row.
 	 */
-	#releaseStopped(sessionId: string, pgRelease?: PgLeaseRelease, failure?: unknown): void {
+	#releaseStopped(sessionId: string, leaseRelease?: LeaseRelease, failure?: unknown): void {
 		// One event, one line: whichever of the two bounds stopped this release says it, and the other does not.
-		if (pgRelease) {
-			if (pgRelease.reported) return;
-			pgRelease.reported = true;
+		if (leaseRelease) {
+			if (leaseRelease.reported) return;
+			leaseRelease.reported = true;
 		}
 		logger.warn(
 			"SqlSessionStorage stopped waiting to release a session lease; whether it was deleted is unknown, and the row expires on its own",
 			{
 				sessionId,
-				code: PG_LEASE_RELEASE_STOPPED_CODE,
+				code: LEASE_RELEASE_STOPPED_CODE,
 				// A release the deadline stopped can still be answered by a genuine server failure. Reporting
 				// that as the designed stop alone would drop what the server said, which is the third time in
 				// this file today that information present at the throw was absent at the log. It goes under
@@ -5293,17 +5318,19 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * row within its own release bound, and logs a release that fails or is not answered (the row then expires on
 	 * its own). Entries a session manager holds but never handed to the store are not written.
 	 *
-	 * At this call's bound each release that ALREADY HOLDS A CONNECTION stops and is reported, and this returns
-	 * without waiting for the closes. Stopping it does NOT end the transaction it left open on the server: a
-	 * backend the close has not reached keeps the lease row's lock, and a new claim of that session blocks on
-	 * that lock until the transaction ends. An expired heartbeat does not hasten it — PostgreSQL must take the
-	 * row lock before it can evaluate the claim's expiry predicate at all — so a claim can time out against a
-	 * row that is already stale. A release still waiting for its
+	 * At this call's bound each release whose delete HAS BEGUN ON A CONNECTION stops and is reported, and this
+	 * returns without waiting for the closes: on PostgreSQL one that holds its reserved connection, on MySQL and
+	 * MariaDB one whose transaction has had a connection, until its delete settles (see {@link LeaseRelease}).
+	 * Stopping it does NOT end the transaction it left open on the server: a PostgreSQL backend the close has not
+	 * reached keeps the lease row's lock, and a new claim of that session blocks on that lock until the
+	 * transaction ends. An expired heartbeat does not hasten it — PostgreSQL must take the row lock before it can
+	 * evaluate the claim's expiry predicate at all — so a claim can time out against a row that is already stale.
+	 * A MySQL `COMMIT` already sent likewise runs on. A release still waiting for its
 	 * claim's queued writes holds no connection and has sent nothing, so it is left to run: stopping it would
 	 * leave the lease row of a write that SUCCEEDED, which holds the journal against every other session until
 	 * the row expires. Its delete then lands after this returned, which is safe because it names the acquisition
-	 * that sent it ({@link LeaseClaim.holder}) and so can remove no other claim's row. A release that reserves
-	 * its connection just after the bound read it is simply not stopped, and runs on under the same guarantee.
+	 * that sent it ({@link LeaseClaim.holder}) and so can remove no other claim's row. A release that gets its
+	 * connection just after the bound read it is simply not stopped, and runs on under the same guarantee.
 	 */
 	async releaseHeld(): Promise<void> {
 		const settle = this.#exitSettle ?? (async () => {});
@@ -5317,8 +5344,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			this.release(claim, file, undefined, settle);
 		}
 		if ((await withinBound(this.releasesSettled(), LEASE_RELEASE_BOUND_MS + LEASE_RELEASE_GRACE_MS)) === "timeout") {
-			for (const release of this.#pgLeaseReleases) {
-				if (!release.reservation) continue;
+			for (const release of this.#leaseReleases) {
+				if (!release.connected) continue;
 				release.cancel();
 				// Said before this returns. The release's own timer or its rejection would say it later, and at
 				// an exclusive stop's `process.exit` there is no later: an unconfirmed outcome nobody is told
@@ -5335,13 +5362,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * for this transaction alone; on MySQL and MariaDB a `NOWAIT` lock of the
 	 * row first, the whole transaction run again from its start while that
 	 * lock is refused within the bound (see {@link retryLockRefusals}), so the
-	 * delete itself never waits. A delete given up rolls back and rejects.
+	 * delete itself never waits. A delete given up rolls back and rejects. A
+	 * stopped release (see {@link LeaseRelease}) sends nothing more of its own.
 	 */
 	async #deleteLease(
 		lease: LeaseQueries,
 		sessionId: string,
 		holder: string,
-		pgRelease?: PgLeaseRelease,
+		leaseRelease?: LeaseRelease,
 	): Promise<void> {
 		const values = { sid: sessionId, holder, store: this.#store };
 		if (this.#adapter === "postgres") {
@@ -5350,21 +5378,34 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				"write",
 				async transaction => {
 					await transaction.unsafe(`SET LOCAL statement_timeout = ${LEASE_RELEASE_BOUND_MS}`);
-					if (pgRelease?.cancelled) throw new PgLeaseReleaseStopped();
+					if (leaseRelease?.cancelled) throw new LeaseReleaseStopped();
 					await run(transaction, lease.release, values);
 				},
 				undefined,
-				pgRelease,
+				leaseRelease,
 			);
 			return;
 		}
 		const releaseLock = this.#mysqlForms(lease).releaseLock;
-		await retryLockRefusals(LEASE_RELEASE_BOUND_MS, () =>
-			this.#client.transaction(async transaction => {
-				await run(transaction, releaseLock, values);
-				await run(transaction, lease.release, values);
-			}),
-		);
+		// Thrown inside the transaction, the client rolls it back: a stopped release sends no COMMIT.
+		const stopped = (): void => {
+			if (leaseRelease?.cancelled) throw new LeaseReleaseStopped();
+		};
+		try {
+			await retryLockRefusals(LEASE_RELEASE_BOUND_MS, () => {
+				stopped();
+				return this.#client.transaction(async transaction => {
+					if (leaseRelease) leaseRelease.deleting = true;
+					stopped();
+					await run(transaction, releaseLock, values);
+					stopped();
+					await run(transaction, lease.release, values);
+					stopped();
+				});
+			});
+		} finally {
+			if (leaseRelease) leaseRelease.deleting = false;
+		}
 	}
 
 	/** Resolve once every claim release in flight has finished. */
@@ -6783,7 +6824,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			| ((transaction: SqlSessionStorageTransaction, answers: readonly SqlSessionStorageResult[]) => Promise<T>)
 			| undefined,
 		after?: readonly string[] | (() => readonly string[]),
-		leaseRelease?: PgLeaseRelease,
+		leaseRelease?: LeaseRelease,
 	): Promise<T> {
 		const opening = mode === "read" ? this.#openings.read : this.#openings.write;
 		// Whether the attempt ran again once already because its connection ended in the first round trip.
@@ -6791,14 +6832,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		// Whether the attempt ran again once already because the server ended it for idleness (SQLSTATE 25P03).
 		let idleOnce = false;
 		for (let attempt = 1; ;) {
-			if (leaseRelease?.cancelled) throw new PgLeaseReleaseStopped();
+			if (leaseRelease?.cancelled) throw new LeaseReleaseStopped();
 			const reserving = this.#client.reserve?.();
 			if (!reserving) throw new StoreError(PG_NO_RESERVE);
 			const reserved = await reserving;
 			if (leaseRelease) {
 				if (leaseRelease.cancelled) {
 					await reserved.release();
-					throw new PgLeaseReleaseStopped();
+					throw new LeaseReleaseStopped();
 				}
 				leaseRelease.reservation = reserved;
 			}
@@ -6862,11 +6903,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					result = await work(reserved, answers);
 					// A stopped lease release sends no COMMIT, even through a client whose close has not ended the
 					// connection yet: its DELETE must not land after the release returned.
-					if (leaseRelease?.cancelled) throw new PgLeaseReleaseStopped();
+					if (leaseRelease?.cancelled) throw new LeaseReleaseStopped();
 					committed = await reserved.unsafe("COMMIT");
 				}
 			} catch (err) {
-				// A lease release its deadline stopped closed this connection itself (see PgLeaseRelease): no
+				// A lease release its deadline stopped closed this connection itself (see LeaseRelease): no
 				// connection was lost, and nothing is left to repair.
 				if (leaseRelease?.cancelled) throw err;
 				const sqlstate = pgSqlstate(err);
