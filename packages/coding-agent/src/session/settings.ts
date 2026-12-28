@@ -1,5 +1,5 @@
 import { isRecord } from "@oh-my-pi/pi-utils";
-import { combine, effect, register, type SettingValueOf } from "../config/registry";
+import { combine, effect, register, registerSelection, type SettingValueOf } from "../config/registry";
 import {
 	SERVICE_TIER_ANTHROPIC_OPTIONS,
 	SERVICE_TIER_ANTHROPIC_VALUES,
@@ -249,7 +249,8 @@ export const cfgImagesDescribeForTextModels = register({
 // ────────────────────────────────────────────────────────────────────────
 
 // Reasoning and prompts
-export const cfgDefaultThinkingLevel = register({
+/** A selection setting, written through a selection settings writer (see `config/selection-settings.ts`). */
+export const cfgDefaultThinkingLevel = registerSelection({
 	id: "defaultThinkingLevel",
 	type: "enum",
 	values: [...THINKING_EFFORTS, AUTO_THINKING],
