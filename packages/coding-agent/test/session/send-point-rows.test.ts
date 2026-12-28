@@ -25,12 +25,14 @@ import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { CacheWarmer } from "@oh-my-pi/pi-coding-agent/session/cache-warmer";
+import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { streamedAnswer } from "../helpers/anthropic-gateway";
 import { asGlobalFetch } from "../helpers/fetch-mock";
-import { A_LATER, A_ROOT, A_WHOLE, bounded, C_TEXT, marksIn, outcomeOf } from "../helpers/transition-journals";
+import { A_LATER, A_ROOT, A_WHOLE, bounded, C_TEXT, gate, marksIn, outcomeOf } from "../helpers/transition-journals";
 
 // Each row runs a real session on real journal I/O and waits for the moves it makes.
 setDefaultTimeout(30_000);
@@ -450,6 +452,125 @@ describe("the send point checks each request's ticket as the last step before it
 				move: moved ? MOVED : undefined,
 				settled: "settled",
 				replayed: moved ? [] : [[A_ROOT, A_LATER]],
+			});
+		} finally {
+			if (previousNoTitle === undefined) delete Bun.env.PI_NO_TITLE;
+			else Bun.env.PI_NO_TITLE = previousNoTitle;
+		}
+	});
+
+	// Rows (g), rule 9: each guard whose removal no round-8 row could tell has a row here that fails without it.
+
+	// Row (g1), the main loop's guard: a request built and admitted (its `model-call` ticket issued) waits in a hook of
+	// its admission when a `/tree` commits. The send point refuses its ticket: nothing of A's later turn leaves, and the
+	// turn ends with the refusal's cause. The control sends A's whole branch.
+	it.each(["none", "installed", "install-failed"] as const)(
+		"model-call: a /tree while an admitted request waits in its admission (%s)",
+		async transition => {
+			using tempDir = TempDir.createSync("@omp-send-point-foreground-");
+			const previousNoTitle = Bun.env.PI_NO_TITLE;
+			// No title request beside the turn's: every Anthropic request the stub sees is the main loop's.
+			Bun.env.PI_NO_TITLE = "1";
+			try {
+				const session = await openSession(tempDir);
+				const sent = stubAnthropic();
+				const hold = gate();
+				let builtFrom: string[] | undefined;
+				const detach = session.agent.addBeforeModelCallHook(async (_signal, context) => {
+					if (builtFrom !== undefined) return;
+					builtFrom = marksIn(context.messages);
+					await hold.pass();
+				});
+				const turn = outcomeOf(session.prompt("A foreground question"));
+				await Promise.race([hold.reached, turn]);
+				let moved: { committed: boolean; journal: string[] } | undefined;
+				try {
+					if (transition !== "none") moved = await moveToRootBranch(session, transition === "install-failed");
+				} finally {
+					hold.open();
+				}
+				const outcome = await bounded(turn, 15_000);
+				detach();
+				const last = session.messages.at(-1);
+				const cause = last?.role === "assistant" && last.stopReason === "error" ? last.errorMessage : outcome;
+
+				expect({ builtFrom, moved, cause, sent }).toEqual({
+					builtFrom: A_WHOLE,
+					moved: transition === "none" ? undefined : MOVED,
+					cause:
+						transition === "none"
+							? expect.stringMatching(/^ran:/)
+							: expect.stringContaining("a session transition committed after the request was built"),
+					sent: transition === "none" ? [A_WHOLE] : [],
+				});
+			} finally {
+				if (previousNoTitle === undefined) delete Bun.env.PI_NO_TITLE;
+				else Bun.env.PI_NO_TITLE = previousNoTitle;
+			}
+		},
+	);
+
+	// Row (g2), the branch summary's ticket: a `/tree` with a summary sends the summary request of the branch it leaves
+	// under the request builder's `branch-summary` ticket. A summary request without it is refused at the send point,
+	// and the move fails.
+	it("branch-summary: a /tree with a summary sends the summary request of the branch it leaves", async () => {
+		using tempDir = TempDir.createSync("@omp-send-point-branch-summary-");
+		const session = await openSession(tempDir);
+		const sent = stubAnthropic();
+
+		const move = session.navigateTree(entryOf(session, A_LATER), { summarize: true });
+		const moved = await bounded(outcomeOf(move), 15_000);
+
+		expect({ moved: moved.slice(0, 4), sent }).toEqual({ moved: "ran:", sent: [[A_LATER]] });
+	});
+
+	// Row (g3), the warmer's last guard: a replay armed on the session's warmer past the session, with no ticket from
+	// the request builder, is refused at the send point. Nothing is sent, and the warmer stops on the failed refresh.
+	it("cache-warm: a replay armed past the session, with no ticket, sends nothing", async () => {
+		using tempDir = TempDir.createSync("@omp-send-point-warm-direct-");
+		const previousNoTitle = Bun.env.PI_NO_TITLE;
+		// No title request beside the turn's: the stub sees the turn's request and the replay alone.
+		Bun.env.PI_NO_TITLE = "1";
+		try {
+			// A 12 s lifetime: a refresh is due 2 s after its arm.
+			// No reasoning: a replay of a request that asked for budget thinking is not sent.
+			const model = {
+				...bundled("anthropic", "claude-sonnet-4-5"),
+				reasoning: false,
+				promptCache: { short: 12 },
+			} as ai.Model;
+			const realStart = CacheWarmer.prototype.start;
+			let warmer: CacheWarmer | undefined;
+			// The session's warmer, as the turn's request arms it.
+			spyOn(CacheWarmer.prototype, "start").mockImplementation(function (this: CacheWarmer, ...args) {
+				warmer = this;
+				return realStart.apply(this, args);
+			});
+			const session = await openSession(tempDir, { model, settings: { "providers.cacheWarming": "idle" } });
+			const sent = stubAnthropic();
+			// A prefix worth keeping warm.
+			spyOn(session, "lastPromptTokens").mockReturnValue(100_000);
+			const turn = await bounded(outcomeOf(session.prompt("Then the release notes")), 15_000);
+			const sentByTurn = sent.length;
+
+			// The turn's arm is replaced by one with the same request and its key, and no ticket.
+			const context = { messages: convertToLlm([...session.messages]) };
+			const options = { apiKey: "sk-ant-test", cacheRetention: "short" } as const;
+			warmer?.start({ model, context, options }, () => undefined);
+			await until(() => session.cacheWarmingStatus?.state === "inactive", 8_000);
+
+			expect({
+				turn: turn.slice(0, 4),
+				sentByTurn,
+				armed: warmer !== undefined,
+				status: session.cacheWarmingStatus,
+				replayed: sent.slice(sentByTurn),
+			}).toEqual({
+				turn: "ran:",
+				sentByTurn: 1,
+				armed: true,
+				status: expect.objectContaining({ state: "inactive", reason: "refresh failed" }),
+				replayed: [],
 			});
 		} finally {
 			if (previousNoTitle === undefined) delete Bun.env.PI_NO_TITLE;
