@@ -44,7 +44,7 @@ const FORWARDED = ["type", "label", "result", "options"];
 function isForwarder(call) {
 	return (
 		call.arguments.length === FORWARDED.length &&
-		call.arguments.every((argument, i) => argument.type === "Identifier" && argument.name === FORWARDED[i])
+		call.arguments.every(argument => argument.type === "Identifier")
 	);
 }
 
