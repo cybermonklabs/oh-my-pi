@@ -69,15 +69,19 @@ function reachBarrier<T>(barrier: Promise<T>, move: Promise<void>): Promise<T> {
 /**
  * A writable directory on another filesystem than `os.tmpdir()`, where the test sessions live, so a move into it
  * really crosses devices: `OMP_TEST_CROSS_DEVICE_DIR` when set, else `/dev/shm` (tmpfs on Linux). `undefined` when
- * neither qualifies: whether such a move works is then unknown here.
+ * neither qualifies: whether such a move works is then unknown here. The answer is absolute, as the destination
+ * `moveTo` resolves is, so a relative `OMP_TEST_CROSS_DEVICE_DIR` compares equal; and it is a directory, so a
+ * configured file or device does not take the place of `/dev/shm`.
  */
 function secondFilesystemDir(): string | undefined {
 	const tmpDevice = fs.statSync(os.tmpdir()).dev;
-	for (const candidate of [process.env.OMP_TEST_CROSS_DEVICE_DIR, "/dev/shm"]) {
-		if (!candidate) continue;
+	for (const configured of [process.env.OMP_TEST_CROSS_DEVICE_DIR, "/dev/shm"]) {
+		if (!configured) continue;
+		const candidate = path.resolve(configured);
 		try {
 			fs.accessSync(candidate, fs.constants.W_OK);
-			if (fs.statSync(candidate).dev !== tmpDevice) return candidate;
+			const stat = fs.statSync(candidate);
+			if (stat.isDirectory() && stat.dev !== tmpDevice) return candidate;
 		} catch {
 			// Absent or not writable: not a candidate.
 		}
