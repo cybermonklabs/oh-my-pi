@@ -188,6 +188,115 @@ describe("AgentSession prewalk", () => {
 		return { session: created, primary, target, settings, requested, nudges };
 	}
 
+	// If this regresses, prewalk acts on a handoff or a source restore whose selection a newer one refused: it
+	// announces and nudges a route that never served, or writes the source effort over the newer selection's.
+	for (const intervenes of [false, true]) {
+		it(`prewalk publishes a handoff only when its choice wins (intervening choice=${intervenes})`, async () => {
+			const created = createLifecycleSession([
+				toolCall("todo", "todo"),
+				toolCall("write", "write"),
+				{ content: ["done"] },
+			]);
+			const other = modelOrThrow("claude-opus-4-5");
+			const refresh = modelRegistry.refreshSelectedModelMetadata.bind(modelRegistry);
+			const entered = Promise.withResolvers<void>();
+			const metadata = Promise.withResolvers<Model>();
+			const gate = vi.spyOn(modelRegistry, "refreshSelectedModelMetadata").mockImplementation(model => {
+				if (model.id !== created.target.id) return refresh(model);
+				entered.resolve();
+				return metadata.promise;
+			});
+			const notices: string[] = [];
+			const unsubscribe = created.session.subscribe(event => {
+				if (event.type === "notice") notices.push(event.message);
+			});
+			const pending = created.session.prompt("Implement the task");
+			try {
+				await Promise.race([
+					entered.promise,
+					pending.then(() => {
+						throw new Error("prewalk did not read target metadata");
+					}),
+				]);
+				if (intervenes) expect(await created.session.setModel(other)).toEqual({ switched: true });
+				metadata.resolve(created.target);
+				await pending;
+				await created.session.waitForIdle();
+				const chosen = {
+					requested: created.session.requestedModel?.id,
+					sent: created.requested.at(-1),
+					notice: notices.some(message => message.includes(created.target.id)),
+					checklist: created.nudges.some(batch => batch.includes("prewalk-checklist")),
+				};
+				expect(chosen).toEqual(
+					intervenes
+						? { requested: other.id, sent: other.id, notice: false, checklist: false }
+						: { requested: created.target.id, sent: created.target.id, notice: true, checklist: true },
+				);
+			} finally {
+				metadata.resolve(created.target);
+				await pending.catch(() => {});
+				unsubscribe();
+				gate.mockRestore();
+			}
+		}, 45_000);
+	}
+
+	for (const intervenes of [false, true]) {
+		it(`/new restores the prewalk source effort only if its model won (intervening choice=${intervenes})`, async () => {
+			const created = createLifecycleSession([
+				toolCall("todo", "todo"),
+				toolCall("write", "write"),
+				{ content: ["done"] },
+			]);
+			await created.session.prompt("Finish the first task");
+			await created.session.waitForIdle();
+			expect(created.session.model?.id).toBe(created.target.id);
+			expect(created.session.configuredThinkingLevel()).toBe(Effort.Low);
+			const other = modelOrThrow("claude-opus-4-5");
+			const refresh = modelRegistry.refreshSelectedModelMetadata.bind(modelRegistry);
+			const entered = Promise.withResolvers<void>();
+			const metadata = Promise.withResolvers<Model>();
+			const gate = vi.spyOn(modelRegistry, "refreshSelectedModelMetadata").mockImplementation(model => {
+				if (model.id !== created.primary.id) return refresh(model);
+				entered.resolve();
+				return metadata.promise;
+			});
+			const pending = created.session.newSession();
+			try {
+				await Promise.race([
+					entered.promise,
+					pending.then(() => {
+						throw new Error("prewalk did not read source metadata");
+					}),
+				]);
+				if (intervenes) {
+					expect(await created.session.setModel(other, "default", { effort: Effort.Low })).toEqual({
+						switched: true,
+					});
+					expect(created.session.configuredThinkingLevel()).toBe(Effort.Low);
+				}
+				metadata.resolve(created.primary);
+				expect(await pending).toBe(true);
+				const context = created.session.sessionManager.buildSessionContext();
+				const state = {
+					requested: created.session.requestedModel?.id,
+					effort: created.session.configuredThinkingLevel(),
+					recordedEffort: context.configuredThinkingLevel,
+				};
+				expect(state).toEqual(
+					intervenes
+						? { requested: other.id, effort: Effort.Low, recordedEffort: Effort.Low }
+						: { requested: created.primary.id, effort: Effort.High, recordedEffort: Effort.High },
+				);
+			} finally {
+				metadata.resolve(created.primary);
+				await pending.catch(() => {});
+				gate.mockRestore();
+			}
+		}, 45_000);
+	}
+
 	it("/new restores the previous prewalk source and effort, then requires a fresh todo before handoff", async () => {
 		const created = createLifecycleSession([
 			toolCall("old-todo", "todo"),

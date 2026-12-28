@@ -25,8 +25,10 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/session-history-error";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionMemory } from "@oh-my-pi/pi-coding-agent/session/session-memory";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SessionTools } from "@oh-my-pi/pi-coding-agent/session/session-tools";
+import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import {
 	deterministic,
@@ -1244,3 +1246,370 @@ it("a selection made while a switch runs records into the journal the session st
 		}
 	});
 }, 45_000);
+
+// If this regresses, a rolled-back switch installs the departing route's context for a route a selection made while
+// it ran keeps, or a committed one keeps the target's context for a route on another compaction.
+
+for (const outcome of ["rollback", "commit"] as const) {
+	it(`keeps the selected route and its history when a switch ${outcome}s`, async () => {
+		using dir = TempDir.createSync("@switch-r3-kept-route-history-");
+		await withSwitch(dir, { saved: gpt, departing: GPT }, async ({ file, live }) => {
+			expect(await live.switchSession(file)).toBe(true);
+			expect(live.model?.id).toBe(GPT.id);
+			expect(JSON.stringify(live.messages)).not.toContain(OLDER_SUMMARY);
+			const target = await plainTarget(dir, gpt);
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const reset = SessionMemory.prototype.resetContextForNewTranscript;
+			let once = true;
+			const memory = spyOn(SessionMemory.prototype, "resetContextForNewTranscript").mockImplementation(
+				async function (this: SessionMemory) {
+					if (once) {
+						once = false;
+						entered.resolve();
+						await release.promise;
+						if (outcome === "rollback") throw new Error("the target memory could not be installed");
+					}
+					return reset.call(this);
+				},
+			);
+			const switching = live.switchSession(target).catch(error => String(error));
+			try {
+				await Promise.race([
+					entered.promise,
+					switching.then(() => {
+						throw new Error("unreached: target memory install");
+					}),
+				]);
+				expect(live.sessionManager.getSessionFile()).toBe(target);
+				expect(await live.setModel(CLAUDE)).toEqual({ switched: true });
+				release.resolve();
+				const settled = await switching;
+				const active = outcome === "rollback" ? file : target;
+				const saved = await savedModel(active, dir, live);
+				const expectedContext = JSON.stringify(live.buildDisplaySessionContext(CLAUDE).messages);
+				const state = {
+					settled,
+					active: live.sessionFile === active,
+					model: live.model?.id,
+					saved,
+					oldSummary: JSON.stringify(live.messages).includes(OLDER_SUMMARY),
+					rebuiltOldSummary: expectedContext.includes(OLDER_SUMMARY),
+				};
+				expect(state).toEqual({
+					settled: outcome === "rollback" ? "Error: the target memory could not be installed" : true,
+					active: true,
+					model: CLAUDE.id,
+					saved: claude,
+					oldSummary: outcome === "rollback",
+					rebuiltOldSummary: outcome === "rollback",
+				});
+			} finally {
+				release.resolve();
+				await switching;
+				memory.mockRestore();
+			}
+		});
+	}, 45_000);
+}
+
+// If this regresses, a switch installs a context built for a route that a selection made while it built that
+// context replaced: with `keepModel` no adoption rebuilds it.
+
+for (const keepModel of [true, false]) {
+	it(`installs the newer selection's context while switching with keepModel=${keepModel}`, async () => {
+		using dir = TempDir.createSync("@switch-r3-kept-model-history-");
+		await withSwitch(dir, { saved: gpt, departing: GPT }, async ({ file, live }) => {
+			const manager = live.sessionManager;
+			const withHistory = manager.withHistory.bind(manager);
+			const reached = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			let armed = true;
+			const pause = spyOn(manager, "withHistory").mockImplementation(async read => {
+				const result = await withHistory(read);
+				if (
+					armed &&
+					typeof result === "object" &&
+					result !== null &&
+					"messages" in result &&
+					JSON.stringify(result.messages).includes("the last request")
+				) {
+					armed = false;
+					reached.resolve();
+					await release.promise;
+				}
+				return result;
+			});
+			const switching = live.switchSession(file, { keepModel });
+			try {
+				await Promise.race([
+					reached.promise,
+					switching.then(() => {
+						throw new Error("unreached: target context built");
+					}),
+				]);
+				expect(manager.getSessionFile()).toBe(file);
+				expect(await live.setModel(CLAUDE)).toEqual({ switched: true });
+				release.resolve();
+				expect(await switching).toBe(true);
+				const active = JSON.stringify(live.messages);
+				const rebuilt = JSON.stringify(live.buildDisplaySessionContext(CLAUDE).messages);
+				const state = {
+					live: live.model?.id,
+					saved: await savedModel(file, dir, live),
+					containsTarget: active.includes("the last request"),
+					activeSummary: active.includes(OLDER_SUMMARY),
+					rebuiltSummary: rebuilt.includes(OLDER_SUMMARY),
+				};
+				expect(state).toEqual({
+					live: CLAUDE.id,
+					saved: claude,
+					containsTarget: true,
+					activeSummary: true,
+					rebuiltSummary: true,
+				});
+			} finally {
+				release.resolve();
+				await switching.catch(() => {});
+				pause.mockRestore();
+			}
+		});
+	}, 45_000);
+}
+
+// If this regresses, a selection whose route the agent's model resolver refuses publishes in part: its requested
+// model and revision stay written, so the switch's adoption yields to a selection that failed, and the session
+// serves it over a journal that never recorded it. With the route resolving, the selection made while the switch
+// runs is the later choice.
+
+for (const failRouteResolution of [false, true]) {
+	it(`settles a switch when a concurrent model resolver fails=${failRouteResolution}`, async () => {
+		using dir = TempDir.createSync("@switch-route-admission-resolver-fault-");
+		await withSwitch(dir, { plain: true, saved: gpt, departing: GPT }, async ({ file, live, registry }) => {
+			const manager = live.sessionManager;
+			const read = manager.getSessionModels.bind(manager);
+			const refresh = registry.refreshSelectedModelMetadata.bind(registry);
+			const metadata = Promise.withResolvers<Model>();
+			const entered = Promise.withResolvers<void>();
+			const holdMetadata = spyOn(registry, "refreshSelectedModelMetadata").mockImplementation(model => {
+				if (model.id !== CLAUDE.id) return refresh(model);
+				entered.resolve();
+				return metadata.promise;
+			});
+			let captured = false;
+			let faults = 0;
+			live.agent.setModelResolver(model => {
+				if (failRouteResolution && captured && model.id === CLAUDE.id && faults === 0) {
+					faults++;
+					throw new Error("the host could not resolve the route");
+				}
+				return model;
+			});
+			const targetRead = spyOn(manager, "getSessionModels").mockImplementation(() => {
+				const models = read();
+				if (!captured && manager.getSessionFile() === file && models.default === gpt) {
+					captured = true;
+					expect(manager.isHistoryLoaded()).toBe(true);
+					metadata.resolve(CLAUDE);
+				}
+				return models;
+			});
+			const selecting = live.setModel(CLAUDE).catch(error => String(error));
+			try {
+				await reached(entered.promise, selecting, "the selection's metadata read");
+				const switched = await live.switchSession(file);
+				const selection = await selecting;
+				const result = {
+					switched,
+					selection,
+					captured,
+					faults,
+					requested: live.requestedModel?.id,
+					serving: live.model?.id,
+					saved: await savedModel(file, dir, live),
+				};
+				expect(result).toEqual(
+					failRouteResolution
+						? {
+								switched: true,
+								selection: "Error: the host could not resolve the route",
+								captured: true,
+								faults: 1,
+								requested: GPT.id,
+								serving: GPT.id,
+								saved: gpt,
+							}
+						: {
+								switched: true,
+								selection: { switched: true },
+								captured: true,
+								faults: 0,
+								requested: CLAUDE.id,
+								serving: CLAUDE.id,
+								saved: claude,
+							},
+				);
+			} finally {
+				metadata.resolve(CLAUDE);
+				await selecting;
+				targetRead.mockRestore();
+				holdMetadata.mockRestore();
+				live.agent.setModelResolver(undefined);
+			}
+		});
+	}, 45_000);
+}
+
+// If this regresses, a selection made while a switch runs loses its effort or its record to the switch's rollback,
+// or `/model <selector>:<level>` writes its effort after its commit, over a newer selection's.
+
+/** The last effort `file` records, read from disk. */
+async function savedEffort(file: string, live: AgentSession): Promise<string | null | undefined> {
+	await live.sessionManager.flush();
+	const lines = (await Bun.file(file).text())
+		.split("\n")
+		.filter(Boolean)
+		.map(line => JSON.parse(line));
+	return lines.filter(entry => entry.type === "thinking_level_change").at(-1)?.thinkingLevel;
+}
+
+for (const chosen of [false, true]) {
+	it(`rollback keeps an effort chosen while the switch runs (chosen ${chosen})`, async () => {
+		using dir = TempDir.createSync("@switch-route-admission-rollback-effort-");
+		await withSwitch(dir, { plain: true, saved: "openai/no-such-model" }, async ({ file, departingFile, live }) => {
+			live.setThinkingLevel(Effort.High);
+			const before = await Bun.file(file).text();
+			const manager = live.sessionManager;
+			const read = manager.getSessionModels.bind(manager);
+			let fired = false;
+			const targetRead = spyOn(manager, "getSessionModels").mockImplementation(() => {
+				if (chosen && !fired && manager.getSessionFile() === file) {
+					fired = true;
+					live.setThinkingLevel(Effort.Low);
+				}
+				return read();
+			});
+			try {
+				await expect(live.switchSession(file)).rejects.toThrow("Could not restore model");
+				const result = {
+					fired,
+					target: (await Bun.file(file).text()) === before,
+					live: live.requestedModel?.id,
+					effort: live.configuredThinkingLevel(),
+					stayedOnEffort: await savedEffort(departingFile, live),
+				};
+				expect(result).toEqual({
+					fired: chosen,
+					target: true,
+					live: CLAUDE.id,
+					effort: chosen ? Effort.Low : Effort.High,
+					stayedOnEffort: chosen ? Effort.Low : Effort.High,
+				});
+			} finally {
+				targetRead.mockRestore();
+			}
+		});
+	}, 45_000);
+}
+
+it("rollback keeps the last of two selections made while the switch runs, records both in order", async () => {
+	using dir = TempDir.createSync("@switch-route-admission-rollback-two-");
+	await withSwitch(dir, { plain: true, saved: "openai/no-such-model" }, async ({ file, departingFile, live }) => {
+		const before = await Bun.file(file).text();
+		const manager = live.sessionManager;
+		const read = manager.getSessionModels.bind(manager);
+		const withHistory = manager.withHistory.bind(manager);
+		let selectorsRead = false;
+		let selecting: Promise<unknown> | undefined;
+		let firstDone: boolean | undefined;
+		let hold: ReturnType<typeof holdArchiveView> | undefined;
+		const targetRead = spyOn(manager, "getSessionModels").mockImplementation(() => {
+			if (manager.getSessionFile() === file) selectorsRead = true;
+			return read();
+		});
+		const afterRead = spyOn(manager, "withHistory").mockImplementation((async (readHistory: () => unknown) => {
+			const value = await withHistory(readHistory);
+			if (selectorsRead && !selecting) {
+				const first = live.setModel(GPT);
+				selecting = first;
+				firstDone = await Promise.race([first.then(() => true), Bun.sleep(5_000).then(() => false)]);
+				hold = holdArchiveView();
+				const second = live.setModel(OPUS);
+				selecting = Promise.all([first, second]);
+				await reached(hold.entered, second, "the second selection's view rebuild");
+			}
+			return value;
+		}) as never);
+		try {
+			await expect(live.switchSession(file)).rejects.toThrow("Could not restore model");
+			hold?.release();
+			await selecting;
+			await live.sessionManager.flush();
+			const models = (await Bun.file(departingFile).text())
+				.split("\n")
+				.filter(Boolean)
+				.map(line => JSON.parse(line))
+				.filter(entry => entry.type === "model_change")
+				.map(entry => entry.model);
+			const result = {
+				target: (await Bun.file(file).text()) === before,
+				live: live.requestedModel?.id,
+				route: live.model?.id,
+				records: models.slice(-2),
+				firstDone,
+			};
+			expect(result).toEqual({ target: true, live: OPUS.id, route: OPUS.id, records: [gpt, opus], firstDone: true });
+		} finally {
+			hold?.release();
+			hold?.restore();
+			afterRead.mockRestore();
+			targetRead.mockRestore();
+		}
+	});
+}, 45_000);
+
+for (const newer of [false, true]) {
+	it(`/model with an effort writes no effort over a newer selection (newer ${newer})`, async () => {
+		using dir = TempDir.createSync("@switch-route-admission-slash-model-effort-");
+		await withSwitch(dir, { plain: true, saved: gpt }, async ({ departingFile, live }) => {
+			live.setThinkingLevel(Effort.Medium);
+			const output: string[] = [];
+			const runtime = {
+				session: live,
+				sessionManager: live.sessionManager,
+				settings: live.settings,
+				cwd: dir.path(),
+				output: (text: string) => {
+					output.push(text);
+				},
+				refreshCommands: () => {},
+				reloadPlugins: async () => {},
+			};
+			const hold = holdArchiveView();
+			try {
+				const run = executeAcpBuiltinSlashCommand(`/model ${opus}:high`, runtime as never);
+				await reached(hold.entered, run, "the /model selection's view rebuild");
+				if (newer) await live.setModel(GPT, "default", { effort: Effort.Low });
+				hold.release();
+				const answer = await run;
+				const result = {
+					answer,
+					live: live.requestedModel?.id,
+					effort: live.configuredThinkingLevel(),
+					saved: await savedModel(departingFile, dir, live),
+					savedEffort: await savedEffort(departingFile, live),
+				};
+				expect(result).toEqual({
+					answer: { consumed: true },
+					live: newer ? GPT.id : OPUS.id,
+					effort: newer ? Effort.Low : Effort.High,
+					saved: newer ? gpt : opus,
+					savedEffort: newer ? Effort.Low : Effort.High,
+				});
+			} finally {
+				hold.release();
+				hold.restore();
+			}
+		});
+	}, 45_000);
+}

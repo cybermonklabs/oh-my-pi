@@ -541,6 +541,7 @@ import {
 	ModelControls,
 	type ModelControlsHost,
 	type ModelSelectionCommit,
+	type SelectionRecorder,
 	type ThinkingSnapshot,
 	type ThinkingStateSnapshot,
 } from "./model-controls";
@@ -866,6 +867,11 @@ interface PreparationRollback {
  * starts to hold the target's transcript until it commits or rolls back.
  */
 interface SelectionWindow {
+	/**
+	 * The selection revision when the window opened, read in the step that opens it: the switch's adoption is decided
+	 * at it, so every selection that publishes while the switch runs is the later choice.
+	 */
+	readonly revision: number;
 	/** The selections' transcript records, written once the switch settles, into the journal the session holds then. */
 	readonly owed: Array<() => void>;
 	/** How many selection records the window took. The switch's own effort yields to any of them. */
@@ -874,6 +880,12 @@ interface SelectionWindow {
 	model?: { requested: Model | undefined; route: Model | undefined; routePending: boolean };
 	/** The effort state after the latest selection in the window. A rollback keeps it. */
 	thinking?: ThinkingSnapshot;
+}
+
+/** A route the agent was pointed at before its publication: the agent's model before it, and the route. */
+interface InstalledRoute {
+	readonly from: Model | undefined;
+	readonly candidate: RouteCandidate;
 }
 /**
  * Carries the {@link PreparationWrites} of the preparation whose handlers, commit or undo started the current async
@@ -3647,8 +3659,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					},
 				),
 			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
-			setModelTemporary: (model, thinkingLevel) =>
-				this.#models.setModelTemporary(model, thinkingLevel, { prewalk: true }, "automatic"),
+			setModelTemporary: (model, thinkingLevel, options) =>
+				this.#models.setModelTemporary(
+					model,
+					thinkingLevel,
+					{ prewalk: true, restore: options?.restoreEffort },
+					"automatic",
+				),
 			setActiveToolsByName: names => this.setActiveToolsByName(names),
 			restoreNonMCPToolPresentation: (nonMCPToolNames, nonMCPMountedToolNames, registeredToolNames) =>
 				this.restoreNonMCPToolPresentation(nonMCPToolNames, nonMCPMountedToolNames, registeredToolNames),
@@ -3713,7 +3730,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			trackModelSwitch: modelSwitch => this.#tools.trackModelSwitch(modelSwitch),
 			selectionRevision: () => this.#modelSelectionRevision,
 			commitModelSelection: async commit => (await this.#commitModelSelection(commit))?.revision,
-			recordSelection: (write, kind) => this.#recordSelection(write, kind),
 			applyThinkingLevel: level => this.#applyThinkingLevel(level),
 			clearInheritedProviderPromptCacheKey: () => this.#clearInheritedProviderPromptCacheKey(),
 			magicKeywordEnabled: keyword => this.#magicKeywordEnabled(keyword),
@@ -3725,7 +3741,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			emitSessionEvent: event => this.#emitSessionEvent(event),
 			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
 		};
-		this.#models = new ModelControls(modelControlsHost, {
+		// Selections made while a switch runs record into the journal the session holds once it settles.
+		const recorder: SelectionRecorder = { recordSelection: (write, kind) => this.#recordSelection(write, kind) };
+		this.#models = new ModelControls(modelControlsHost, recorder, {
 			scopedModels: config.scopedModels,
 			thinkingLevel: config.thinkingLevel,
 			thinkingLevelCeiling: config.thinkingLevelCeiling,
@@ -4695,6 +4713,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#recovery.runRecoveryCompactionWithRollback(reason, message, options),
 			parseRetryAfterMsFromError: (errorMessage, headerRetryAfterMs) =>
 				this.#recovery.parseRetryAfterMsFromError(errorMessage, headerRetryAfterMs),
+			selectionRevision: () => this.#modelSelectionRevision,
 			setModelTemporary: (model, thinkingLevel, options) =>
 				this.#models.setModelTemporary(model, thinkingLevel, options, "automatic"),
 			continueInNewRun: source => this.#continueInNewRun(source),
@@ -5833,7 +5852,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Writes a selection's transcript record ({@link ModelControlsHost.recordSelection}). While a switch holds another
+	 * Writes a selection's transcript record ({@link SelectionRecorder.recordSelection}). While a switch holds another
 	 * transcript ({@link #selectionWindow}), the record waits until the switch settles and goes to the journal the
 	 * session holds then: the target's once the switch commits, or the one the session stays on when it rolls back. The
 	 * window keeps the model and the effort the selection chose, for a rollback to keep.
@@ -5861,7 +5880,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * session holds the journal it stays on, writes the records the window took, in the order the selections published.
 	 */
 	#openSelectionWindow(): Disposable & SelectionWindow {
-		const window: SelectionWindow = { owed: [], records: 0 };
+		const window: SelectionWindow = { revision: this.#modelSelectionRevision, owed: [], records: 0 };
 		this.#selectionWindow = window;
 		return Object.assign(window, {
 			[Symbol.dispose]: () => {
@@ -5879,29 +5898,29 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * A switch's adoption of `targetModel`, the model it read from the target's transcript, over the context it
-	 * installed, which it built for that model: {@link #contextReadFor} names it until the adoption ends, either way.
-	 * The adoption is a selection like any other ({@link #commitModelSelection}), decided at `selectionAtModelsRead`,
-	 * the revision read with the target's selectors: a selection that published since is the later choice, and so is
-	 * one `isCurrent` reports. The adoption then writes nothing, and the session serves that selection over the
-	 * installed context. `publish` writes the target's effort in the adoption's step. `reset` serves the model with
-	 * fresh provider state; otherwise the route that serves this transcript stays and only the requested model is
-	 * written. Returns the revision of the adopted selection, or undefined when the adoption yielded.
+	 * installed, which it built for `installedFor`: {@link #contextReadFor} names that model until the adoption ends,
+	 * either way. The adoption is a selection like any other ({@link #commitModelSelection}), decided at `basis`, the
+	 * revision when the switch opened its selection window: a selection that published since is the later choice. The
+	 * adoption then writes nothing, and the session serves that selection over the installed context, rebuilt for its
+	 * route where that route reads another compaction. `publish` writes the target's effort and the switch's own model
+	 * record in the adoption's step. `reset` serves the model with fresh provider state; otherwise the route that serves
+	 * this transcript stays and only the requested model is written. Returns the revision of the adopted selection, or
+	 * undefined when the adoption yielded.
 	 */
 	async #adoptSwitchModel(
 		targetModel: Model,
+		installedFor: Model | undefined,
 		reset: boolean,
-		selectionAtModelsRead: number,
+		basis: number,
 		publish: () => void,
-		isCurrent: () => boolean,
 	): Promise<number | undefined> {
-		this.#contextReadFor = targetModel === this.model ? undefined : targetModel;
+		this.#contextReadFor = installedFor === this.model ? undefined : installedFor;
 		try {
 			const currentModel = this.model;
 			const adopted = await this.#commitModelSelection({
 				model: targetModel,
 				selection: "automatic",
-				basis: selectionAtModelsRead,
-				isCurrent,
+				basis,
 				publish,
 				// A reload of this transcript on the route that serves it writes the requested model only: the router's
 				// route stays (its provider state too) until the next run's hook chooses again.
@@ -5913,6 +5932,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		} finally {
 			this.#contextReadFor = undefined;
 		}
+	}
+
+	/**
+	 * The context to install for `route` in place of one built for `builtFor`: undefined when `route` reads the same
+	 * compaction (the context built for `builtFor` serves it), else `route`'s own, built from the history it needs.
+	 * The installed context is always built for the route installed with it.
+	 */
+	async #contextForRoute(route: Model | undefined, builtFor: Model | undefined): Promise<SessionContext | undefined> {
+		if (!route || route === builtFor) return undefined;
+		return this.sessionManager.withHistory(() =>
+			this.#providerBoundary.readsOtherCompaction(builtFor, route)
+				? this.buildDisplaySessionContext(route)
+				: undefined,
+		);
 	}
 
 	/**
@@ -5968,22 +6001,43 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * run will most likely take ({@link #serveRequestedRoute}). Returns the selection's revision, which a later
 	 * selection moves, and that route, whose model-dependent view the caller rebuilds before the next request
 	 * (undefined while a run is in flight: that run keeps its route).
+	 *
+	 * All or nothing: the route's installation can throw (the agent's model resolver refuses the route), after the
+	 * requested model, the revision, the routing state and `onModelSelected`'s effort are written, since the route is
+	 * chosen from them. Then every one of those writes is undone before the error goes on, so a selection that reports a
+	 * failure leaves the requested model, the revision, the route and the journal as they were. Nothing is published
+	 * (no `model_changed`, no record) before the route is installed.
 	 */
 	#selectModelWithProviderSessionReset(
 		model: Model,
 		onModelSelected?: () => void,
 	): { revision: number; route: Model | undefined } {
 		const previous = this.#requestedModel;
+		const previousRevision = this.#modelSelectionRevision;
+		const previousRoutePending = this.#requestedRoutePending;
+		const previousThinking = this.#models.captureThinkingSnapshot();
 		const revision = ++this.#modelSelectionRevision;
 		this.#requestedModel = model;
 		this.#requestedRoutePending = true;
-		this.#noteStateWrite("model");
 		// A chosen model is no fallback: the walk's state and any move it still owed a notice for end here. A run in
 		// flight keeps its route, and the turns it serves on a fallback stay that fallback's.
-		this.#recovery.onRequestedModelChanged(this.agent.state.isStreaming);
+		const undoRoutingState = this.#recovery.onRequestedModelChanged(this.agent.state.isStreaming);
+		let installed: InstalledRoute | undefined;
+		try {
+			onModelSelected?.();
+			installed = this.#installLikelyRoute();
+		} catch (error) {
+			this.#modelSelectionRevision = previousRevision;
+			this.#requestedModel = previous;
+			this.#requestedRoutePending = previousRoutePending;
+			undoRoutingState();
+			this.#models.restoreThinkingSnapshot(previousThinking);
+			throw error;
+		}
+		this.#noteStateWrite("model");
 		this.#noteStateWrite("retryFallback");
-		onModelSelected?.();
-		const served = this.#serveRequestedRoute(() => revision === this.#modelSelectionRevision);
+		const served =
+			installed && this.#publishInstalledRoute(installed, () => revision === this.#modelSelectionRevision);
 		if (
 			!served?.changed &&
 			(!previous || formatModelStringWithRouting(previous) !== formatModelStringWithRouting(model))
@@ -6048,14 +6102,32 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * route for the next run's hook; undefined also when the session requests no model.
 	 */
 	#serveRequestedRoute(isCurrent?: () => boolean): { model: Model; changed: boolean } | undefined {
+		const installed = this.#installLikelyRoute();
+		return installed && this.#publishInstalledRoute(installed, isCurrent);
+	}
+
+	/**
+	 * Points the agent at the route the next run will most likely take ({@link #likelyRoute}), through the agent's model
+	 * resolver, and publishes nothing. It throws, and changes nothing, when the resolver refuses the route. Undefined,
+	 * with nothing installed, while a run is in flight, a model-return handoff waits, or the session requests no model.
+	 */
+	#installLikelyRoute(): InstalledRoute | undefined {
 		if (this.agent.state.isStreaming || this.#hasPendingModelReturn()) return undefined;
 		const candidate = this.#likelyRoute();
 		if (!candidate) return undefined;
-		const currentModel = this.model;
-		this.#requestedRoutePending = false;
+		const from = this.model;
 		this.agent.setModel(candidate.model);
+		this.#requestedRoutePending = false;
+		return { from, candidate };
+	}
+
+	/** Publishes a route {@link #installLikelyRoute} installed: its effort, its provider state and `model_changed`. */
+	#publishInstalledRoute(
+		{ from, candidate }: InstalledRoute,
+		isCurrent?: () => boolean,
+	): { model: Model; changed: boolean } {
 		this.#applyRouteLevel(this.#candidateLevel(candidate));
-		return { model: candidate.model, changed: this.#publishModelSwitch(currentModel, candidate.model, isCurrent) };
+		return { model: candidate.model, changed: this.#publishModelSwitch(from, candidate.model, isCurrent) };
 	}
 
 	#hasPendingModelReturn(): boolean {
@@ -6128,11 +6200,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * The route cooldowns the transcript the manager holds records. The router and the send guard read them beside the
-	 * shared registry, so they hold this session's requests before {@link #restoreRecordedCooldowns} shares them: a
-	 * switch holds the target's from the moment the manager holds the target, and shares them only at its commit.
+	 * The route cooldowns the transcript the manager holds records, while the shared registry does not hold them yet.
+	 * The router and the send guard read them beside the registry, so they hold this session's requests before
+	 * {@link #restoreRecordedCooldowns} shares them: a switch holds the target's from the moment the manager holds the
+	 * target, and shares them only at its commit. Outside a switch ({@link #selectionWindow} spans each one) the
+	 * registry holds every record already (shared at construction and at each switch's commit), and reads none here:
+	 * `ModelRegistry.clearSuppressedSelectors` then ends a recorded cooldown for this session as for every other one.
 	 */
 	#recordedCooldowns(): ModelCooldownEntryData[] {
+		if (!this.#selectionWindow) return [];
 		return this.sessionManager.readReducer(sessionFactsReducer).cooldowns.map(({ data }) => data);
 	}
 
@@ -18851,12 +18927,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** Selects a model for this session without updating persisted model settings. */
-	setModelTemporary(
+	async setModelTemporary(
 		model: Model,
 		thinkingLevel?: ConfiguredThinkingLevel,
 		options?: { ephemeral?: boolean },
 	): Promise<void> {
-		return this.#models.setModelTemporary(model, thinkingLevel, options);
+		await this.#models.setModelTemporary(model, thinkingLevel, options);
 	}
 
 	/** Cycles the scoped model set, or all available models when no scope exists. */
@@ -20798,15 +20874,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// unrestorable one rolls back before any hook sees the target session.
 			// Its models are read without building its context, which is built once, below, for the model adopted; from
 			// the history before the cut only when the stored state cannot give them.
-			// The selection revision is read in the same step as the selectors and the role: a selection that publishes
-			// while the read awaits is later than the model the switch adopts below, which yields to it.
+			// The switch's adoption is decided at the selection revision read in the step that opened its selection
+			// window, before the selectors are read: a selection that publishes at any point after that (while this
+			// read awaits, or later) is later than the model the switch adopts below, which yields to it.
 			const targetSelection = await this.sessionManager.withHistory(() => ({
 				models: this.sessionManager.getSessionModels(),
 				role: this.sessionManager.getLastModelChangeRole(),
-				revision: this.#modelSelectionRevision,
 			}));
 			const targetModelStrings = getRestorableSessionModels(targetSelection.models, targetSelection.role);
-			const selectionAtModelsRead = targetSelection.revision;
+			const selectionAtModelsRead = selectionWindow.revision;
 			// The target's routing inputs, as startup reads them from its transcript: the candidates its list gave
 			// its requested model (that model is restored without a key, its candidates serve) and its cooldowns.
 			// The candidates are read from the branch the switch restores, not from a sibling branch of the file.
@@ -20904,7 +20980,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				});
 			}
 
-			// Persisted once the switch can no longer roll back, below.
+			// Persisted once the switch can no longer roll back, below. A switch that adopts no model (`keepModel`, or a
+			// target with no model to restore) installs the context for the route serving now: a selection that published
+			// while the build or the hooks above awaited serves another route, which may read another compaction. Its
+			// check and the install run in one step. A switch that adopts a model built the context for that model, and
+			// the adoption, or the selection it yields to, rebuilds it for the route it serves ({@link #contextReadFor}).
+			if (!targetModel) {
+				let builtFor = contextModel;
+				for (let route = this.model; route !== builtFor; route = this.model) {
+					sessionContext = (await this.#contextForRoute(route, builtFor)) ?? sessionContext;
+					builtFor = route;
+				}
+			}
 			this.agent.replaceMessages(sessionContext.messages);
 			this.#reseedTokenRate();
 			this.#advisors.resetSessionState({ preserveCost: true });
@@ -20927,27 +21014,29 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						(currentModel.provider !== targetModel.provider ||
 							currentModel.id !== targetModel.id ||
 							currentModel.api !== targetModel.api));
+				// The switch's own record of an explicit model its target's journal does not name yet (saved selectors may
+				// carry a thinking suffix; compare resolved models). Prepared here and written in the adoption's step, with
+				// the target's effort: an adoption that yields to a later selection records nothing over it.
+				const savedModel =
+					targetModelStrings.length > 0
+						? resolveSessionModelSelector(this.#modelRegistry, targetModelStrings[0])?.model
+						: undefined;
+				const explicitRecord =
+					explicitModel && !(savedModel && modelsAreEqual(savedModel, targetModel))
+						? `${targetModel.provider}/${targetModel.id}`
+						: undefined;
 				// The installed context was read for the adopted model (#contextReadFor): it is built again only for a route
-				// on another compaction boundary.
-				// A model selected while the switch runs is the later choice ({@link #selectionWindow}).
-				const adoptedAt = await this.#adoptSwitchModel(
+				// on another compaction boundary. A model selected while the switch runs is the later choice.
+				await this.#adoptSwitchModel(
 					targetModel,
+					contextModel,
 					shouldResetProviderState,
 					selectionAtModelsRead,
-					restoreTargetThinking,
-					() => selectionWindow.model === undefined,
+					() => {
+						restoreTargetThinking();
+						if (explicitRecord) this.sessionManager.appendModelChange(explicitRecord);
+					},
 				);
-				// Saved selectors may carry a thinking suffix; compare resolved models. A selection that published since the
-				// adoption, or instead of it, recorded its own model, the later choice: the switch records none over it.
-				const savedModel =
-					adoptedAt !== this.#modelSelectionRevision
-						? targetModel
-						: targetModelStrings.length > 0
-							? resolveSessionModelSelector(this.#modelRegistry, targetModelStrings[0])?.model
-							: undefined;
-				if (explicitModel && !(savedModel && modelsAreEqual(savedModel, targetModel))) {
-					this.sessionManager.appendModelChange(`${targetModel.provider}/${targetModel.id}`);
-				}
 			}
 			// The provider fallbacks the session records, now that its model's provider state is set.
 			this.#providerFallbacks.sync();
@@ -21133,6 +21222,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#models.restoreServiceTiers(previousServiceTierByFamily);
 			if (modelRolledBack) {
 				this.#emit({ type: "model_changed" });
+			}
+			// The context comes back built for the route the session stays on: the checkpoint restored above was built for
+			// the departing route, and the route of a selection made while the switch ran may read another compaction of
+			// the transcript the session stays on.
+			try {
+				const keptContext = await this.#contextForRoute(restoredRoute, previousModel);
+				if (keptContext) this.agent.replaceMessages(keptContext.messages);
+			} catch (contextError) {
+				logger.warn("Could not rebuild the context for the route a rolled-back switch keeps", {
+					targetSessionFile: sessionPath,
+					error: String(contextError),
+				});
 			}
 			this.#todo.syncFromBranch();
 			this.#modelMentions.syncFromBranch();

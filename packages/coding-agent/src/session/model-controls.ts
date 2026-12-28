@@ -218,11 +218,6 @@ export interface ModelControlsHost {
 	 */
 	commitModelSelection(commit: ModelSelectionCommit): Promise<number | undefined>;
 	/**
-	 * Writes a selection's transcript record. While a switch holds another transcript, the record waits until the
-	 * switch settles and goes to the journal the session holds then.
-	 */
-	recordSelection(write: () => void, kind: "model" | "effort"): void;
-	/**
 	 * Applies the session's effort to the agent at the effort the serving route runs at under it (the requested
 	 * model's route at `level`, a fallback route at its chain entry's effort, else `level` fitted to it).
 	 */
@@ -233,6 +228,23 @@ export interface ModelControlsHost {
 	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
 	emitNotice(level: "info" | "warning" | "error", message: string, source?: string): void;
 }
+
+/**
+ * Where a selection's transcript records go: the model record and the effort record of every selection
+ * {@link ModelControls} makes. A required constructor argument, so every host names its record path in a typed value
+ * (a host fake cast to {@link ModelControlsHost} still has to give one). {@link RECORD_AT_ONCE} writes each record when
+ * it is made: right for a host that only owns a transcript.
+ */
+export interface SelectionRecorder {
+	/**
+	 * Writes a selection's transcript record (`write`). A session that runs a switch holds the record while the switch
+	 * holds another transcript, and writes it to the journal it holds once the switch settles.
+	 */
+	recordSelection(write: () => void, kind: "model" | "effort"): void;
+}
+
+/** The {@link SelectionRecorder} of a host that only owns a transcript: each record is written when it is made. */
+export const RECORD_AT_ONCE: SelectionRecorder = { recordSelection: write => write() };
 
 /**
  * One model selection, as {@link ModelControlsHost.commitModelSelection} publishes it. Everything the selection writes
@@ -246,8 +258,9 @@ export interface ModelSelectionCommit {
 	selection?: "explicit" | "automatic";
 	/**
 	 * The selection revision ({@link ModelControlsHost.selectionRevision}) read in the same step as what the selection
-	 * was decided from: the model a cycle steps from, the roles a role cycle reads, the target selectors a switch reads,
-	 * the moment an automatic choice was made. The commit publishes only while no other selection has published since.
+	 * was decided from: the model a cycle steps from, the roles a role cycle reads, the moment a switch opens its
+	 * selection window (before it reads the target's selectors), the moment an automatic choice was made, before it
+	 * reads anything the choice rests on. The commit publishes only while no other selection has published since.
 	 * Undefined for a choice decided from nothing the session holds (a model that a person or an extension names): it
 	 * is current until it publishes, and the later publish is the later choice.
 	 */
@@ -258,7 +271,7 @@ export interface ModelSelectionCommit {
 	onModelSelected?: () => void;
 	/**
 	 * The rest of the selection, written in the publish step after the model: its transcript record (through
-	 * {@link ModelControlsHost.recordSelection}), the role setting and global default it persists, and its effort.
+	 * {@link SelectionRecorder.recordSelection}), the role setting and global default it persists, and its effort.
 	 */
 	publish?: () => void;
 }
@@ -274,6 +287,7 @@ export interface InputThinkingCandidate {
 /** Owns model selection, thinking effort, role cycling, and service tiers. */
 export class ModelControls {
 	readonly #host: ModelControlsHost;
+	readonly #recorder: SelectionRecorder;
 	#scopedModels: Array<{ model: Model; thinkingLevel?: ThinkingLevel }>;
 	#thinkingLevel: ThinkingLevel | undefined;
 	/** Hard per-session effort ceiling (e.g. a task spawn's `task.maxEffort` cap); recovery paths re-clamp to it. */
@@ -301,6 +315,7 @@ export class ModelControls {
 
 	constructor(
 		host: ModelControlsHost,
+		recorder: SelectionRecorder,
 		options: {
 			scopedModels?: Array<{ model: Model; thinkingLevel?: ThinkingLevel }>;
 			thinkingLevel?: ConfiguredThinkingLevel;
@@ -309,6 +324,7 @@ export class ModelControls {
 		},
 	) {
 		this.#host = host;
+		this.#recorder = recorder;
 		this.#scopedModels = options.scopedModels ?? [];
 		this.#serviceTierByFamily = options.serviceTierByFamily ?? {};
 		this.#thinkingLevelCeiling = options.thinkingLevelCeiling;
@@ -517,9 +533,9 @@ export class ModelControls {
 		return true;
 	}
 
-	/** The transcript record of a model selection, written with it ({@link ModelControlsHost.recordSelection}). */
+	/** The transcript record of a model selection, written with it ({@link SelectionRecorder.recordSelection}). */
 	#recordModel(model: Model, role?: string): void {
-		this.#host.recordSelection(
+		this.#recorder.recordSelection(
 			() => this.#host.sessionManager.appendModelChange(`${model.provider}/${model.id}`, role),
 			"model",
 		);
@@ -529,21 +545,32 @@ export class ModelControls {
 	 * Set model temporarily (for this session only).
 	 * Validates that a credential source is configured (synchronously, without
 	 * refreshing OAuth or running command-backed key programs), saves to session
-	 * log but NOT to settings.
+	 * log but NOT to settings. `restore` restores `thinkingLevel` as the selector it is (auto, or an inherited effort)
+	 * in the step that publishes the model. Returns whether the selection was made: false when a selection that
+	 * published since its basis is the later choice, and this one wrote nothing.
 	 * @throws Error if no API key available for the model
 	 */
 	async setModelTemporary(
 		model: Model,
 		thinkingLevel?: ConfiguredThinkingLevel,
-		options?: { ephemeral?: boolean; prewalk?: boolean },
+		options?: {
+			ephemeral?: boolean;
+			prewalk?: boolean;
+			restore?: boolean;
+			/**
+			 * The selection revision the caller decided at ({@link ModelSelectionCommit.basis}), read before anything the
+			 * choice rests on (a context promotion's credential read). An automatic choice without one is decided here.
+			 */
+			basis?: number;
+		},
 		selection: "explicit" | "automatic" = "explicit",
-	): Promise<void> {
-		// An automatic choice (prewalk, a recovery, a context promotion) is decided now: it yields to a selection that
-		// publishes before it does.
-		const basis = selection === "automatic" ? this.#host.selectionRevision() : undefined;
+	): Promise<boolean> {
+		// An automatic choice (prewalk, a recovery, a context promotion) yields to a selection that publishes before it
+		// does.
+		const basis = options?.basis ?? (selection === "automatic" ? this.#host.selectionRevision() : undefined);
 		const previousEditMode = this.#host.resolveActiveEditMode();
 		const targetModel = await this.prepareTemporaryModel(model);
-		await this.setPreparedTemporaryModel(
+		return this.setPreparedTemporaryModel(
 			targetModel,
 			thinkingLevel,
 			{ ...options, basis },
@@ -575,8 +602,8 @@ export class ModelControls {
 		},
 		selection: "explicit" | "automatic" = "explicit",
 		previousEditMode = this.#host.resolveActiveEditMode(),
-	): Promise<void> {
-		await this.#host.trackModelSwitch(() =>
+	): Promise<boolean> {
+		return this.#host.trackModelSwitch(() =>
 			this.#commitAndSync(previousEditMode, {
 				model: targetModel,
 				selection,
@@ -831,7 +858,7 @@ export class ModelControls {
 			}
 			const isChanging = !wasAuto || previousLevel !== provisional;
 			if (isChanging) {
-				this.#host.recordSelection(
+				this.#recorder.recordSelection(
 					() => this.#host.sessionManager.appendThinkingLevelChange(provisional, AUTO_THINKING),
 					"effort",
 				);
@@ -857,7 +884,7 @@ export class ModelControls {
 
 		if (isChanging) {
 			this.#host.clearInheritedProviderPromptCacheKey();
-			this.#host.recordSelection(
+			this.#recorder.recordSelection(
 				() => this.#host.sessionManager.appendThinkingLevelChange(effectiveLevel, effectiveLevel),
 				"effort",
 			);
@@ -1118,7 +1145,7 @@ export class ModelControls {
 		this.#host.applyThinkingLevel(thinkingLevel);
 		if (changed) {
 			const configured: ConfiguredThinkingLevel | undefined = snapshot.autoThinking ? AUTO_THINKING : thinkingLevel;
-			this.#host.recordSelection(
+			this.#recorder.recordSelection(
 				() => this.#host.sessionManager.appendThinkingLevelChange(thinkingLevel, configured),
 				"effort",
 			);

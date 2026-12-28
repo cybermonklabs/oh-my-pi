@@ -86,7 +86,17 @@ export interface PrewalkCoordinatorHost {
 	/** Judges a new task for `prewalk.auto`; undefined when there is nothing to judge. */
 	classifyAutoPrewalk(request: string, signal: AbortSignal): Promise<AutoPrewalkDecision | undefined>;
 	emitNotice(level: "info" | "warning" | "error", message: string, source?: string): void;
-	setModelTemporary(model: Model, thinkingLevel?: ConfiguredThinkingLevel): Promise<void>;
+	/**
+	 * Selects `model` for this session only, as an automatic choice decided when the call starts. Resolves whether the
+	 * selection was made: false when a selection that published while it prepared is the later choice, and this one
+	 * wrote nothing; the caller then acts on nothing it would have done for `model`. `restoreEffort` restores
+	 * `thinkingLevel` as the selector it is (auto, or an inherited effort) in the step that publishes the model.
+	 */
+	setModelTemporary(
+		model: Model,
+		thinkingLevel?: ConfiguredThinkingLevel,
+		options?: { restoreEffort?: boolean },
+	): Promise<boolean>;
 	setActiveToolsByName(names: string[]): Promise<void>;
 	restoreNonMCPToolPresentation(
 		nonMCPToolNames: string[],
@@ -150,7 +160,11 @@ interface AutoPrewalkDecisionPreparation {
 
 /** Coordinates one-way model prewalks and automatic plan-yolo handoffs. */
 
-export type PrewalkRestartResult = "armed" | "reset" | "rejected";
+/**
+ * `superseded`: a model selection that published while the restart restored its planning model is the later choice,
+ * so the restart wrote nothing and armed nothing.
+ */
+export type PrewalkRestartResult = "armed" | "reset" | "rejected" | "superseded";
 export class PrewalkCoordinator {
 	readonly #host: PrewalkCoordinatorHost;
 	#prewalk: Prewalk | undefined;
@@ -255,10 +269,10 @@ export class PrewalkCoordinator {
 
 	async #restoreSource(handoff: PrewalkHandoff): Promise<void> {
 		try {
-			await this.#host.setModelTemporary(handoff.source, handoff.sourceThinkingLevel);
-			// Temporary selection treats undefined as "keep/default"; restoration must preserve
-			// the original selector, including auto or an explicitly inherited effort.
-			this.#host.restoreThinkingLevel(handoff.sourceThinkingLevel);
+			// Temporary selection treats undefined as "keep/default"; restoration must preserve the original selector,
+			// including auto or an explicitly inherited effort. The effort is part of the selection: it is restored in
+			// the step that publishes the model, and not at all when a later selection stands.
+			await this.#host.setModelTemporary(handoff.source, handoff.sourceThinkingLevel, { restoreEffort: true });
 		} catch (error) {
 			this.#host.emitNotice(
 				"warning",
@@ -485,8 +499,12 @@ export class PrewalkCoordinator {
 		const source = this.#host.model();
 		const sourceThinkingLevel = this.#host.configuredThinkingLevel();
 		const auto = this.#autoArm === prewalk;
-		await this.#host.setModelTemporary(target, prewalk.thinkingLevel);
+		const switched = await this.#host.setModelTemporary(target, prewalk.thinkingLevel);
+		// The one-way switch is spent either way.
 		this.#clearPrewalkState();
+		// A selection that published while the handoff prepared is the later choice: the session stays on it, so there
+		// is no handoff to record, announce, check or continue on.
+		if (!switched) return;
 		if (source) {
 			this.#handoff = {
 				source,
@@ -584,7 +602,8 @@ export class PrewalkCoordinator {
 
 	/**
 	 * Restores the planning model and reuses or creates the requested one-shot handoff.
-	 * A different active arm rejects the restart before the current model changes.
+	 * A different active arm rejects the restart before the current model changes. A selection that publishes while
+	 * the planning model is restored is the later choice: the restart then arms nothing (`superseded`).
 	 */
 	async restart(
 		source: Model,
@@ -603,7 +622,7 @@ export class PrewalkCoordinator {
 			return "rejected";
 		}
 
-		await this.#host.setModelTemporary(source, sourceThinkingLevel);
+		if (!(await this.#host.setModelTemporary(source, sourceThinkingLevel))) return "superseded";
 		if (!active) return this.arm(target, targetThinkingLevel) ? "armed" : "reset";
 		if (this.#isNoop(active)) {
 			this.#scrubPlanNudge();
@@ -738,10 +757,16 @@ export class PrewalkCoordinator {
 		this.#host.setPlanProposalHandler(null);
 		this.#planYolo = undefined;
 		this.#planYoloPreviousNonMCPPresentation = undefined;
-		await this.#host.setModelTemporary(planYolo.target, planYolo.thinkingLevel);
+		// A selection that published while the executor model prepared is the later choice: the plan is approved
+		// either way, and the model the session then requests implements it.
+		const switched = await this.#host.setModelTemporary(planYolo.target, planYolo.thinkingLevel);
+		const implementer = switched ? planYolo.target : this.#host.model();
+		const implementerLabel = implementer ? `${implementer.provider}/${implementer.id}` : "the current model";
 		this.#host.emitNotice(
 			"info",
-			`Plan-yolo: plan approved, switched to ${planYolo.target.provider}/${planYolo.target.id} to implement "${resolvedTitle}".`,
+			switched
+				? `Plan-yolo: plan approved, switched to ${implementerLabel} to implement "${resolvedTitle}".`
+				: `Plan-yolo: plan approved; a newer model selection stands, so ${implementerLabel} implements "${resolvedTitle}".`,
 			"plan-yolo",
 		);
 		this.#host.agent.steer({
@@ -756,7 +781,9 @@ export class PrewalkCoordinator {
 		// takes the implementation in a new run (as prewalk's first-write hand-off does).
 		this.#host.continueInNewRun("plan-yolo-handoff");
 		return {
-			content: [{ type: "text", text: `Plan approved. Implementing now with ${planYolo.target.id}.` }],
+			content: [
+				{ type: "text", text: `Plan approved. Implementing now with ${implementer?.id ?? "the current model"}.` },
+			],
 			details: { planFilePath, title: resolvedTitle, planExists: true },
 		};
 	}

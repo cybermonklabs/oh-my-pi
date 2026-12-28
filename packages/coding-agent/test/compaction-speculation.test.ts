@@ -170,7 +170,8 @@ describe("async speculative compaction", () => {
 			dropPersistedAssistantTurn: async () => undefined,
 			runRecoveryCompactionWithRollback: async () => ({ continuationScheduled: false }),
 			parseRetryAfterMsFromError: () => undefined,
-			setModelTemporary: async () => {},
+			setModelTemporary: async () => true,
+			selectionRevision: () => 0,
 			abort: options.abort ?? (async () => {}),
 			abortHandoff: () => {},
 			// No route cools here: a summary request's route is the first model it names that was not tried.

@@ -3,7 +3,11 @@ import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type { Model } from "@oh-my-pi/pi-catalog/types";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { ModelControls, type ModelControlsHost } from "@oh-my-pi/pi-coding-agent/session/model-controls";
+import {
+	ModelControls,
+	type ModelControlsHost,
+	RECORD_AT_ONCE,
+} from "@oh-my-pi/pi-coding-agent/session/model-controls";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import {
 	BUILTIN_SLASH_COMMANDS,
@@ -51,6 +55,8 @@ function harness(options: { reasoning?: boolean; efforts?: readonly Effort[]; ce
 			emit: () => {},
 			emitNotice: () => {},
 		} as unknown as ModelControlsHost,
+		// The host owns only its transcript: each effort record is written when it is made.
+		RECORD_AT_ONCE,
 		{ thinkingLevelCeiling: options.ceiling },
 	);
 	const session = {

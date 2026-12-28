@@ -3241,9 +3241,16 @@ export class TurnRecovery {
 	 * The requested model changed (a person's, an extension's or prewalk's choice): the session no longer
 	 * serves on a fallback of the model before, and a move no turn was served on owes no notice. A run in flight
 	 * (`runInFlight`) keeps the route its hook chose: the fallback it serves on stays its own ({@link #runFallback}),
-	 * so the turns it still serves are that fallback's, until the next run's route.
+	 * so the turns it still serves are that fallback's, until the next run's route. Returns the undo of this change,
+	 * for a selection that fails before it publishes.
 	 */
-	onRequestedModelChanged(runInFlight: boolean): void {
+	onRequestedModelChanged(runInFlight: boolean): () => void {
+		const runFallback = this.#runFallback;
+		const fallbackRoutedFor = this.#fallbackRoutedFor;
+		const routedFallback = this.#routedFallback;
+		const servingChange = this.#servingChange;
+		const lastFailureReason = this.#lastFailureReason;
+		const requestedChangedAt = this.#requestedChangedAt;
 		if (!runInFlight) {
 			this.#runFallback = undefined;
 		} else if (this.#fallbackRouted && this.#routedFallback) {
@@ -3254,6 +3261,14 @@ export class TurnRecovery {
 		this.#servingChange = undefined;
 		this.#lastFailureReason = undefined;
 		this.#requestedChangedAt = Date.now();
+		return () => {
+			this.#runFallback = runFallback;
+			this.#fallbackRoutedFor = fallbackRoutedFor;
+			this.#routedFallback = routedFallback;
+			this.#servingChange = servingChange;
+			this.#lastFailureReason = lastFailureReason;
+			this.#requestedChangedAt = requestedChangedAt;
+		};
 	}
 
 	/** Ends a retry saga whose continued run the route hook stopped before any request (`model_cooldown`). */

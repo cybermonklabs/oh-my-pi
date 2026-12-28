@@ -677,11 +677,18 @@ export interface SessionMaintenanceHost {
 	): Promise<CompactionCheckResult>;
 	/** Provider retry timing from the error text and the delay its response headers asked for. */
 	parseRetryAfterMsFromError(errorMessage: string, headerRetryAfterMs?: number): number | undefined;
+	/** The revision of the latest published model selection: each publish moves it. */
+	selectionRevision(): number;
+	/**
+	 * An automatic temporary selection. `basis` is the selection revision read before anything the choice rests on: a
+	 * selection that publishes after it is the later choice. Resolves whether the selection was made: false when a
+	 * later choice stood, and this one wrote nothing.
+	 */
 	setModelTemporary(
 		model: Model,
 		thinkingLevel?: ConfiguredThinkingLevel,
-		options?: { ephemeral?: boolean },
-	): Promise<void>;
+		options?: { ephemeral?: boolean; basis?: number },
+	): Promise<boolean>;
 	/**
 	 * Ends the run in flight at the boundary of its current turn and goes on in a new run, whose route hook serves
 	 * the requested model. `source` names the continuation.
@@ -4063,10 +4070,13 @@ export class SessionMaintenance {
 	 * when the model was switched, so the caller can retry without compacting.
 	 * Message-independent core shared by the post-turn overflow path
 	 * ({@link #tryContextPromotion}) and the pre-prompt threshold path
-	 * ({@link runPrePromptCompactionIfNeeded}).
+	 * ({@link runPrePromptCompactionIfNeeded}). The promotion is an automatic choice decided from the model current
+	 * now and the target's credential: it reads the selection revision first, so a selection that publishes while it
+	 * reads them is the later choice, and the promotion then writes nothing.
 	 */
 	async #promoteContextModel(): Promise<boolean> {
 		if (!cfgContextPromotionEnabled.get(this.#host.settings) || this.#host.modelFallbackDisabled?.()) return false;
+		const basis = this.#host.selectionRevision();
 		const currentModel = this.#model;
 		if (!currentModel) return false;
 		const contextWindow = currentModel.contextWindow ?? 0;
@@ -4075,7 +4085,13 @@ export class SessionMaintenance {
 		if (!targetModel) return false;
 
 		try {
-			await this.#host.setModelTemporary(targetModel, undefined, { ephemeral: true });
+			if (!(await this.#host.setModelTemporary(targetModel, undefined, { ephemeral: true, basis }))) {
+				logger.debug("Context promotion yielded to a later model selection", {
+					from: `${currentModel.provider}/${currentModel.id}`,
+					to: `${targetModel.provider}/${targetModel.id}`,
+				});
+				return false;
+			}
 			logger.debug("Context promotion switched model on overflow", {
 				from: `${currentModel.provider}/${currentModel.id}`,
 				to: `${targetModel.provider}/${targetModel.id}`,

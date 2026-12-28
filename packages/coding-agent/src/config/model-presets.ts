@@ -364,6 +364,9 @@ async function applyModelPresetLocked(
 		return { kind: "unavailable", reason: "no model with configured credentials is available" };
 	}
 
+	// The preset is a settings change first (docs/models.md, "Model presets"): its roles and default effort are written
+	// before the live switch, and stay written when that switch fails or yields to a newer selection (`failed`, "roles
+	// saved, but the model was not switched"). The live default is read from the roles written here.
 	writePresetRoles(settings, preset);
 	const shadowed = shadowedRoles(settings, preset);
 	const thinkingShadow = shadowedThinking(settings, preset);
@@ -373,13 +376,15 @@ async function applyModelPresetLocked(
 	try {
 		// setModel re-applies the model's default or keeps the current level; the preset decides instead, in the step
 		// that publishes the model. `:inherit` means "no explicit level": leave what setModel applied.
-		await session.setModel(live.model, "default", {
+		const { switched } = await session.setModel(live.model, "default", {
 			persist: false,
 			effort:
 				live.thinkingLevel !== undefined && live.thinkingLevel !== ThinkingLevel.Inherit
 					? live.thinkingLevel
 					: undefined,
 		});
+		// A selection that published while this one prepared is the later choice: the session stays on it.
+		if (!switched) return { kind: "failed", reason: "a newer model selection was made during the switch", shadowed };
 	} catch (error) {
 		return { kind: "failed", reason: errorMessage(error), shadowed };
 	}
