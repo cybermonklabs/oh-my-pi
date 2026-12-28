@@ -83,11 +83,11 @@ function sha256Hex(data: Uint8Array): string {
 	return new Bun.SHA256().update(data).digest("hex");
 }
 
-/** An image longer than 16 bytes, so a store whose rows hold 16 stores it as parts. */
-const IMAGE = Buffer.from("the bytes of a session image, kept as three parts or more");
+/** An image longer than 256 bytes, so a store whose rows hold 128 stores it as three parts or more. */
+const IMAGE = Buffer.from("the bytes of a session image, kept as three parts or more; ".repeat(5));
 const IMAGE_HASH = sha256Hex(IMAGE);
 const IMAGE_LINE = `{"type":"message","image":"blob:sha256:${IMAGE_HASH}"}\n`;
-/** An image of at most 16 bytes, stored whole. */
+/** An image of at most 128 bytes, stored whole. */
 const ICON = Buffer.from("an icon");
 const ICON_HASH = sha256Hex(ICON);
 
@@ -2196,7 +2196,7 @@ const OPERATIONS = {
 	},
 	store: {
 		async drive(fake) {
-			const storage = await claiming(fake, { maxBlobBytes: 16 });
+			const storage = await claiming(fake, { maxBlobBytes: 128 });
 			storage.blobTier.store(IMAGE_HASH, IMAGE, "image/png");
 			await storage.drain();
 		},
@@ -2216,7 +2216,7 @@ const OPERATIONS = {
 	},
 	read: {
 		async drive(fake) {
-			const storage = await claiming(fake, { maxBlobBytes: 16 });
+			const storage = await claiming(fake, { maxBlobBytes: 128 });
 			storage.blobTier.store(IMAGE_HASH, IMAGE, "image/png");
 			storage.blobTier.store(ICON_HASH, ICON, "image/png");
 			await storage.drain();
