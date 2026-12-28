@@ -348,17 +348,15 @@ Final stored summary is merged as:
 
 1. Convert messages via `convertToLlm()`.
 2. Serialize with `serializeConversationForSummary()` using the target model's preferred dialect.
-3. Wrap in `<conversation>...</conversation>`.
-4. Optionally include `<previous-summary>...</previous-summary>`.
-5. Optionally inject extension hook context and active memory-backend compaction context as `<additional-context>` entries.
-6. Execute summarization prompt with `SUMMARIZATION_SYSTEM_PROMPT`.
+3. Put any previous summary first, as `<previous-summary>...</previous-summary>` labelled as earlier work, then wrap both in `<conversation>...</conversation>`.
+4. Optionally inject extension hook context and active memory-backend compaction context as `<additional-context>` entries.
+5. Execute summarization prompt with `SUMMARIZATION_SYSTEM_PROMPT`. Every compaction writes a fresh summary; the output limit is the model's own maximum output, bounded by the room its context window has left. A custom remote endpoint, and a retry after a context-overflow rejection, use the cap of `min(0.8 × reserveTokens, 16,384)`.
 
-Oversized local-summary input is folded through budgeted conversation windows, carrying each summary into the next update. Provider context-overflow rejections halve and re-plan the rejected window down to a minimum input budget; other failures surface normally.
+Oversized local-summary input is folded through budgeted conversation windows, carrying each window's summary into the next as the head of its conversation. Provider context-overflow rejections halve and re-plan the rejected window down to a minimum input budget; other failures surface normally.
 
 Prompt selection:
 
-- first compaction: `compaction-summary.md`
-- iterative compaction with prior summary: `compaction-update-summary.md`
+- every compaction, with or without a prior summary: `compaction-summary.md`
 - split-turn second pass: `compaction-turn-prefix.md`
 - short UI summary: `compaction-short-summary.md`
 - handoff document: `handoff-document.md` (used by `generateHandoff(...)`, not serialized compaction)
@@ -572,7 +570,7 @@ Defined in `packages/coding-agent/src/session/context-settings.ts`:
 - `compaction.methodOrder` = `["remote", "snapcompact", "handoff", "shake", "soft"]`. `remote` uses provider-native server compaction (OpenAI Responses compact, Anthropic compaction beta, including Bedrock Converse's Runtime side request) when available; unavailable or failed methods advance to the next preference.
 - `compaction.asyncEnabled` = `true`. Async (speculative) compaction: when context enters the pre-threshold band `[threshold − lead, threshold)` (lead = `clamp(threshold × 0.125, 8192, 32000)`), maintenance starts a background summarization for the first configured LLM-backed method (`remote`, `handoff`, or `soft`) off a branch snapshot, isolated from the live turn by a side session id. The armed result is committed instantly when the threshold is actually crossed, hiding summarization latency; post-snapshot turns are appended after the summary unchanged. Armed results are discarded when the branch prefix changes (new compaction, reset boundary, `/tree` navigation), when a provider-native replay payload is no longer readable by the active model, or when context grows past `keepRecentTokens` since compute (a fresh speculation replaces it). Speculation is skipped while an extension registers `session_before_compact`. The status line pulses the auto-compact icon while a speculation runs and holds it in accent when a result is armed.
 - `compaction.reserveTokens` is unset by default. The effective reserve is `max(floor(contextWindow × 0.15), configuredReserve ?? 16384)`. Budget checks use the proportional reserve when the unset default is impractical on a small window, or when the effective reserve reaches/exceeds the whole window. Explicit reserves otherwise retain the 15% floor.
-- `compaction.summaryMaxTokens` is unset by default, so a regular history summary may emit at most `min(floor(0.8 × reserve), 16384)` tokens. A positive value replaces that budget for regular summaries, clamped to the summarizer model's output limit (`maxTokens`); turn-prefix and provider-native (`remote`) summaries keep their defaults. Raise it when dense sessions stop compacting with an incomplete (length-capped) summary.
+- `compaction.summaryMaxTokens` is unset by default, so a regular history summary may emit up to the summarizer model's output limit (`maxTokens`), or `min(floor(0.8 × reserve), 16384)` tokens when the catalog has none. A positive value replaces that budget for regular summaries, clamped to the same limit, and the input leaves all of it free; turn-prefix and provider-native (`remote`) summaries keep their defaults. Lower it to bound how long a summary may take to write.
 - `compaction.keepRecentTokens` = `20000`. Preparation caps this budget so the compacted context lands in the recovery band (80% of the trigger): at most `0.8 × trigger − reserveFloor`, where `reserveFloor` is the smaller of the effective budget reserve and `compaction.reserveTokens` (or `16384` when unset), or half the band when the floor alone fills it. The cap applies before adjusting for measured usage, so a low trigger on a small or provider-capped window keeps less history instead of compacting again right away.
 - `compaction.autoContinue` = `true`
 - `compaction.midTurnEnabled` = `true`; a `false` value applies to the session that configured it, not to spawned subagents — each subagent keeps mid-run checks so its single-turn assignment still compacts at the configured threshold.
