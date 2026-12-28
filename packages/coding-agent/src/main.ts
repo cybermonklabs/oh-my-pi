@@ -143,6 +143,7 @@ import {
 	type SessionClaimHolder,
 	SessionLeaseUnavailableError,
 	setDefaultSessionStorage,
+	unleasedClaimError,
 } from "./session/session-storage";
 import { resolveSessionStorage, SessionStorageConfigError } from "./session/session-storage-config";
 import { forkIfMovedAway } from "./session/session-transfer";
@@ -1043,7 +1044,9 @@ async function openRelocatedSession(
 	sessionDir: string | undefined,
 ): Promise<SessionManager> {
 	try {
-		return await SessionManager.openRelocated(session.path, session.cwd, cwd, sessionDir);
+		return await SessionManager.openRelocated(session.path, session.cwd, cwd, sessionDir, {
+			breadcrumbAtClaim: true,
+		});
 	} catch (err) {
 		if (!(err instanceof SessionMoveRefusedError)) throw err;
 		// Its directory is gone, so it cannot be resumed in place either.
@@ -1344,7 +1347,7 @@ async function openResumeTarget(
 	}
 	return await claimOpenedSession(
 		await forkIfMovedAwayUnlessExclusive(
-			await SessionManager.open(session.path, sessionDir),
+			await SessionManager.open(session.path, sessionDir, undefined, { breadcrumbAtClaim: true }),
 			sessionDir,
 			deferTransferChecks,
 		),
@@ -1408,14 +1411,20 @@ async function openOrCreateSessionById(
 			throw new SessionResolutionError(`Session "${sessionId}" not found.`, SESSION_NOT_FOUND_HINT);
 		}
 	}
-	// Claimed before it is opened: opening records it as the terminal's last session, and a session
-	// another live omp process still owns is refused with nothing written. It first waits for a holder
-	// that is ending, as an explicit `--resume` does ({@link claimOpenedSession}).
+	// Claimed before it is opened: a session another live omp process still owns is refused with nothing written.
+	// It first waits for a holder that is ending, as an explicit `--resume` does ({@link claimOpenedSession}).
 	const claim = await SessionManager.claimStoredSession(target.session.path, target.session.id, {
 		waitMs: SESSION_OPEN_CLAIM_WAIT_MS,
 		onWait: sessionHeldWaitNotice(sessionId),
 	});
 	if (!claim) throw sessionOpenElsewhereError(sessionId);
+	// A claim whose ownership lease could not be taken guards nothing: the resume stops here, before anything else
+	// runs (the move of a session whose directory is gone asks the person first), with nothing written.
+	const unleased = unleasedClaimError(claim);
+	if (unleased) {
+		claim();
+		throw unleased;
+	}
 	try {
 		const manager = await openResumeTarget(
 			sessionId,
@@ -1557,6 +1566,7 @@ export async function createSessionManager(
 					undefined,
 					{
 						throwIfMissing: true,
+						breadcrumbAtClaim: true,
 					},
 				);
 			} catch (err) {
@@ -1596,6 +1606,7 @@ export async function createSessionManager(
 			await forkIfMovedAwayUnlessExclusive(
 				await SessionManager.continueRecent(cwd, parsed.sessionDir, undefined, {
 					onSessionContinuation: options.onSessionContinuation,
+					breadcrumbAtClaim: true,
 				}),
 				parsed.sessionDir,
 				options.deferTransferChecks,
@@ -1619,6 +1630,7 @@ export async function createSessionManager(
 			await forkIfMovedAwayUnlessExclusive(
 				await SessionManager.continueRecent(cwd, parsed.sessionDir, undefined, {
 					onSessionContinuation: options.onSessionContinuation,
+					breadcrumbAtClaim: true,
 				}),
 				parsed.sessionDir,
 				options.deferTransferChecks,
@@ -2671,7 +2683,7 @@ export async function runRootCommand(
 						await forkIfMovedAwayUnlessExclusive(
 							(await SessionManager.isFromRemovedWorktree(chosen, cwd, parsedArgs.sessionDir))
 								? await openRelocatedSession(chosen, cwd, parsedArgs.sessionDir)
-								: await SessionManager.open(chosen.path),
+								: await SessionManager.open(chosen.path, undefined, undefined, { breadcrumbAtClaim: true }),
 							parsedArgs.sessionDir,
 							true,
 						),

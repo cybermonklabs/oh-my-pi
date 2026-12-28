@@ -2458,6 +2458,15 @@ export class SessionManager {
 	#inMemoryArtifactCounter = 0;
 
 	#suppressBreadcrumb = false;
+	/**
+	 * Set by an open that records its session as this terminal's last session (and in the custom-session-files
+	 * registry, which the same write keeps) only once {@link claimOpenedSession} holds the session's claim
+	 * (`breadcrumbAtClaim`): until then each record waits in {@link #breadcrumbAwaitingClaim}, and a resume the
+	 * claim refuses records nothing.
+	 */
+	#breadcrumbAtClaim = false;
+	/** The newest terminal record an open made while {@link #breadcrumbAtClaim} held it back. */
+	#breadcrumbAwaitingClaim: { cwd: string; sessionFile: string; fresh: boolean } | undefined;
 	/** `secrets.maskSessionStore` and agent dir of the session this manager writes for ({@link setStoreMasking}). */
 	#storeMasking: StoreMaskingBinding | undefined;
 	/**
@@ -2665,7 +2674,26 @@ export class SessionManager {
 	#rememberBreadcrumb(cwd: string, sessionFile: string, fresh = false): void {
 		this.#breadcrumbFresh = fresh;
 		if (this.#suppressBreadcrumb) return;
+		if (this.#breadcrumbAtClaim) {
+			this.#breadcrumbAwaitingClaim = { cwd, sessionFile, fresh };
+			return;
+		}
 		writeTerminalBreadcrumb(cwd, sessionFile, fresh, {
+			remoteStorage: !(this.#storage instanceof FileSessionStorage),
+		});
+	}
+
+	/**
+	 * End the hold {@link #breadcrumbAtClaim} put on this manager's terminal record: write the newest record it
+	 * held when `write`, else drop it. Records made from here on are written as they are made.
+	 */
+	#settleBreadcrumbAwaitingClaim(write: boolean): void {
+		if (!this.#breadcrumbAtClaim) return;
+		this.#breadcrumbAtClaim = false;
+		const awaiting = this.#breadcrumbAwaitingClaim;
+		this.#breadcrumbAwaitingClaim = undefined;
+		if (!write || !awaiting) return;
+		writeTerminalBreadcrumb(awaiting.cwd, awaiting.sessionFile, awaiting.fresh, {
 			remoteStorage: !(this.#storage instanceof FileSessionStorage),
 		});
 	}
@@ -2687,6 +2715,12 @@ export class SessionManager {
 		if (!this.#breadcrumbFresh || !this.#sessionFile) return;
 		this.#breadcrumbFresh = false;
 		if (this.#suppressBreadcrumb) return;
+		// A record still held for the claim is this manager's own: it goes out non-fresh when it is written.
+		if (this.#breadcrumbAtClaim) {
+			const awaiting = this.#breadcrumbAwaitingClaim;
+			if (awaiting?.cwd === this.#cwd && awaiting.sessionFile === this.#sessionFile) awaiting.fresh = false;
+			return;
+		}
 		materializeTerminalBreadcrumb(this.#cwd, this.#sessionFile, {
 			remoteStorage: !(this.#storage instanceof FileSessionStorage),
 		});
@@ -3086,10 +3120,30 @@ export class SessionManager {
 	 * compaction's cut on reads the entries before the cut before it moves,
 	 * since its sibling is published whole: a read that fails rejects with the
 	 * id and the file unchanged, and nothing writes the held file meanwhile.
+	 *
+	 * A manager opened with `breadcrumbAtClaim` records the session as this
+	 * terminal's last session (and in the custom-session-files registry) here,
+	 * once this claim did not refuse it: a refused resume, and an open a close
+	 * or a seal ended while it claimed, record nothing.
 	 */
 	async claimOpenedSession(
 		options: { waitMs?: number; onWait?: (holder: SessionClaimHolder | undefined) => void } = {},
 	): Promise<void> {
+		const closes = this.#closes;
+		let claimed = false;
+		try {
+			await this.#claimOpened(options);
+			claimed = !this.#released && this.#closes === closes;
+		} finally {
+			this.#settleBreadcrumbAwaitingClaim(claimed);
+		}
+	}
+
+	/** {@link claimOpenedSession} without the terminal record it holds back or writes. */
+	async #claimOpened(options: {
+		waitMs?: number;
+		onWait?: (holder: SessionClaimHolder | undefined) => void;
+	}): Promise<void> {
 		if (this.#released) return;
 		if (!this.#storage.acquireSessionClaim) {
 			const stillOurs = await this.#waitForOpenFileClaim(options);
@@ -12457,6 +12511,9 @@ export class SessionManager {
 	 * @param options.throwIfMissing Propagate ENOENT instead of creating a new session at a missing path.
 	 * @param options.parentSession Parent session file recorded when the file is empty or missing.
 	 * @param options.coldStore `@internal` `false` holds every entry in memory instead of moving older ones to a cold store.
+	 * @param options.breadcrumbAtClaim Record the session as this terminal's last session (and in the
+	 *   custom-session-files registry) only once {@link claimOpenedSession} has claimed it: a resume the claim refuses
+	 *   records nothing. A caller that passes it calls {@link claimOpenedSession} before it uses the session.
 	 */
 	static async open(
 		filePath: string,
@@ -12466,6 +12523,7 @@ export class SessionManager {
 			initialCwd?: string;
 			parentSession?: string;
 			suppressBreadcrumb?: boolean;
+			breadcrumbAtClaim?: boolean;
 			throwIfMissing?: boolean;
 			coldStore?: boolean;
 		},
@@ -12486,6 +12544,7 @@ export class SessionManager {
 					initialCwd?: string;
 					parentSession?: string;
 					suppressBreadcrumb?: boolean;
+					breadcrumbAtClaim?: boolean;
 					throwIfMissing?: boolean;
 					coldStore?: boolean;
 			  }
@@ -12521,6 +12580,7 @@ export class SessionManager {
 		);
 		const manager = new SessionManager(workspace.cwd, workspace.sessionDir, true, storage, options?.coldStore);
 		manager.#suppressBreadcrumb = options?.suppressBreadcrumb === true;
+		manager.#breadcrumbAtClaim = options?.breadcrumbAtClaim === true;
 		// Fail-closed callers yield while probing the recorded cwd. Before
 		// adoption, fingerprint the current stored bytes and title, and parse
 		// again only if they differ from the snapshot parsed above. A deleted,
@@ -12600,6 +12660,7 @@ export class SessionManager {
 	 * Open a session whose recorded directory `recordedCwd` is gone and move it,
 	 * artifacts included, into `cwd` so it resumes from there.
 	 * @param sessionDir Target session directory; defaults to `cwd`'s.
+	 * @param options.breadcrumbAtClaim As {@link open}'s: the terminal record waits for {@link claimOpenedSession}.
 	 * @throws {SessionMoveRefusedError} when another live omp process writes the session.
 	 */
 	static async openRelocated(
@@ -12607,12 +12668,16 @@ export class SessionManager {
 		recordedCwd: string,
 		cwd: string,
 		sessionDir?: string,
+		options: { breadcrumbAtClaim?: boolean } = {},
 	): Promise<SessionManager> {
 		// Anchor at the missing recorded cwd: `open` otherwise falls back to the
 		// launch cwd, which would make the `moveTo` below a no-op whenever the move
 		// target equals it. moveTo never chdirs, so the stale cwd is only the
 		// relocation source, not a directory we enter.
-		const manager = await SessionManager.open(sessionPath, sessionDir, undefined, { initialCwd: recordedCwd });
+		const manager = await SessionManager.open(sessionPath, sessionDir, undefined, {
+			initialCwd: recordedCwd,
+			breadcrumbAtClaim: options.breadcrumbAtClaim,
+		});
 		try {
 			await manager.moveTo(cwd, sessionDir);
 		} catch (error) {
@@ -12677,7 +12742,8 @@ export class SessionManager {
 	 * ({@link findSessionContinuation}). Without that record the pick goes by
 	 * file time, and a process writes its exit record or an idle cache refresh
 	 * long after its last turn, so the pick can be any copy
-	 * ({@link findRecentSessionContinuation}).
+	 * ({@link findRecentSessionContinuation}). `breadcrumbAtClaim` is
+	 * {@link open}'s: the terminal record waits for {@link claimOpenedSession}.
 	 */
 	static async continueRecent(
 		cwd: string,
@@ -12685,6 +12751,7 @@ export class SessionManager {
 		storage: SessionStorage = defaultSessionStorage(),
 		options: {
 			onSessionContinuation?: (continuation: SessionContinuation) => void;
+			breadcrumbAtClaim?: boolean;
 		} = {},
 	): Promise<SessionManager> {
 		const dir = sessionDir ?? SessionManager.getDefaultSessionDir(cwd, undefined, storage);
@@ -12706,6 +12773,7 @@ export class SessionManager {
 				(!sessionDir || pathIsWithin(dir, path.dirname(breadcrumb.sessionFile)))
 			) {
 				const manager = new SessionManager(cwd, dir, true, storage);
+				manager.#breadcrumbAtClaim = options.breadcrumbAtClaim === true;
 				manager.#resetToNewSession();
 				return manager;
 			}
@@ -12766,7 +12834,7 @@ export class SessionManager {
 						continuation?.session.path ?? breadcrumb.sessionFile,
 						undefined,
 						storage,
-						{ initialCwd: breadcrumbCwd },
+						{ initialCwd: breadcrumbCwd, breadcrumbAtClaim: options.breadcrumbAtClaim },
 					);
 					try {
 						await manager.moveTo(cwd, sessionDir);
@@ -12812,6 +12880,7 @@ export class SessionManager {
 		}
 
 		const manager = new SessionManager(cwd, dir, true, storage);
+		manager.#breadcrumbAtClaim = options.breadcrumbAtClaim === true;
 		if (chosenSession) await manager.setSessionFile(chosenSession);
 		else manager.#resetToNewSession();
 		return manager;
