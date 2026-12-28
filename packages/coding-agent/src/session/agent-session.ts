@@ -320,7 +320,16 @@ import { obfuscateProviderError, obfuscateProviderStream, obfuscateRawSseEvent }
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import { stripPendingSecretPlaceholderSuffix } from "../secrets/placeholder";
 import { SessionSecrets, secretIdsReducer } from "../secrets/session-secrets";
-import { hasLiveOwnedService } from "../launch/services";
+import { hasLiveOwnedService, liveServiceCount, seedServiceBoard } from "../launch/services";
+import {
+	type ActorWorkReading,
+	type ActorWorkSource,
+	combineActorWork,
+	holdActorWork,
+	joinActorWork,
+	NO_ACTOR_WORK,
+	readActorWork,
+} from "./actor-work";
 import { USER_AWAIT_ID } from "../registry/agent-awaits";
 import type { ColdReviveOptions } from "../registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry, type AgentRegistryApi } from "../registry/agent-registry";
@@ -1575,7 +1584,7 @@ function agentLogContext(sessionManager: SessionManager): Readonly<Record<string
 	};
 }
 
-export class AgentSession implements SettingsScope, AgentViewSession {
+export class AgentSession implements SettingsScope, AgentViewSession, ActorWorkSource {
 	/**
 	 * Cross-thread identity token (`${homeThreadId}:${snowflake}`), unique per
 	 * session object across threads. Thread bridges encode a session by this key
@@ -2139,6 +2148,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * created; cleared on dispose alongside the runner's own timers (#5664).
 	 */
 	#fallbackExtensionTimers: ManagedTimers | undefined = undefined;
+	/** Leaves this thread's actor work (`./actor-work`); called once disposal and its deferred finalization end. */
+	#leaveActorWork: () => void = () => {};
+	/** The finalization a dispose that hit its drain deadline left running. */
+	#disposeTail: Promise<void> | undefined;
+	/** {@link runEphemeralTurn} calls that have not settled. */
+	#sideTurns = 0;
 	#turnIndex = 0;
 	#messageEndPersistenceTail: Promise<void> = Promise.resolve();
 	#pendingMessageEndPersistence = new Map<string, Promise<void>>();
@@ -5001,6 +5016,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#watchWorkspaceAndPowerSettings();
 		this.#watchSessionSettings();
 		this.#watchModelAvailabilitySettings();
+		// Left only once disposal has finished: a disposing session's teardown is work of its actor.
+		this.#leaveActorWork = joinActorWork(this);
+		// The actor counts every live service of the daemon on this machine, an earlier process's included, whether or
+		// not this session may launch services itself.
+		if (this.#ownedAsyncJobManager) seedServiceBoard();
 		// Last: makes the session addressable by its instance key (and, on a worker, published to main).
 		registerLocalSession(this);
 	}
@@ -5839,29 +5859,71 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * What an extension's `ctx.pendingWork()` reads: live work and the next managed timer deadline. The session that
-	 * owns the job manager counts every agent's jobs and pending deliveries in it; any other session counts its own,
-	 * or the whole manager's when it has no agent id.
+	 * What an extension's `ctx.pendingWork()` reads: work under way, live background work and the next moment work
+	 * starts on its own. The session that owns the job manager answers for its whole actor: every agent's jobs and
+	 * pending deliveries in the manager, and every source of work on this thread and every live subagent worker
+	 * thread (`./actor-work`). Any other session counts its own ({@link actorWork}) and its own jobs, or the whole
+	 * manager's jobs when it has no agent id.
 	 */
 	pendingWork(): PendingWork {
 		const manager = this.#asyncJobManager;
 		// Subagents share the owner's manager, and one can read idle while its job runs (its delivery or turns
 		// suppressed): only the owner's count keeps such a job from looking like no work.
 		const ownerFilter = this.#ownedAsyncJobManager || !this.#agentId ? undefined : { ownerId: this.#agentId };
+		// The service board (`../launch/services`) counts every live service of the actor once; a subagent counts its own.
+		const work = this.#ownedAsyncJobManager ? readActorWork() : this.actorWork();
+		const ownServices =
+			!this.#ownedAsyncJobManager && this.#evalToolSession ? liveServiceCount(this.#evalToolSession) : 0;
 		return {
-			turnRunning:
+			turnRunning: work.busy || (manager?.hasPendingDeliveries(ownerFilter) ?? false),
+			backgroundJobs: (manager?.getRunningJobs(ownerFilter).length ?? 0) + work.backgroundJobs + ownServices,
+			earliestWakeup: work.wakeAt === undefined ? null : new Date(work.wakeAt).toISOString(),
+		};
+	}
+
+	/**
+	 * This session's own work, read on its thread, without the jobs its manager counts. Busy from its turn's admission
+	 * through every tail of it, while it compacts, retries, runs a side turn or a user command, while an advisor
+	 * reviews, while a delivered result or message waits for the turn it starts, during a transcript reset window,
+	 * and from the start of disposal. Its live owned services are background work; it wakes at the earliest of its
+	 * scheduled prompts, idle recap and compaction, cache warm, advisor quota recheck and extension timers.
+	 */
+	actorWork(): ActorWorkReading {
+		const own: ActorWorkReading = {
+			busy:
+				this.#isDisposed ||
 				this.isStreaming ||
 				this.hasAdmittedSubmission ||
-				this.isCompacting ||
-				this.isRetrying ||
+				this.#pendingRunSetups.size > 0 ||
+				this.#preparingSteers.size > 0 ||
+				this.#abortUnwinds.size > 0 ||
+				this.#inFlightEventHandlers.size > 0 ||
 				this.hasPostPromptWork ||
-				(manager?.hasPendingDeliveries(ownerFilter) ?? false) ||
-				// Delivered but not injected yet: the result waits on the yield queue for its turn.
-				this.yieldQueue.hasDeliverable(ASYNC_RESULT_MESSAGE_TYPE),
-			backgroundJobs: manager?.getRunningJobs(ownerFilter).length ?? 0,
-			earliestWakeup:
-				this.#extensionRunner?.earliestManagedWakeup ?? this.#fallbackExtensionTimers?.earliestWakeup ?? null,
+				this.isRetrying ||
+				this.#ttsr.resumeGate !== undefined ||
+				this.#isRewritingHistory ||
+				this.#resetWindowDepth > 0 ||
+				this.#maintenance.speculationState === "running" ||
+				this.#sideTurns > 0 ||
+				this.isBashRunning ||
+				this.isEvalRunning ||
+				this.#hasDrainableQueuedMessages() ||
+				(this.#asyncJobManager?.hasPendingDeliveries(this.#agentId ? { ownerId: this.#agentId } : undefined) ??
+					false) ||
+				// Delivered but not injected yet, or a peer message, waiting for the turn it starts.
+				this.#wakeSources()?.queued === true,
+			backgroundJobs: 0,
+			wakeAt: undefined,
 		};
+		return combineActorWork([
+			own,
+			this.#scheduledPrompts.actorWork(),
+			this.#advisors.actorWork(),
+			this.#idleMaintenance?.actorWork() ?? NO_ACTOR_WORK,
+			this.#cacheWarmer?.actorWork() ?? NO_ACTOR_WORK,
+			this.#extensionRunner?.managedTimerWork ?? NO_ACTOR_WORK,
+			this.#fallbackExtensionTimers?.actorWork() ?? NO_ACTOR_WORK,
+		]);
 	}
 
 	/** Whether a different submission can queue behind a running or preparing turn. */
@@ -10911,7 +10973,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#disposeCall?: Promise<void>;
 	dispose(options: AgentSessionDisposeOptions = {}): Promise<void> {
-		if (!this.#disposeCall) this.#disposeCall = this.#doDispose(options);
+		if (!this.#disposeCall) {
+			const disposing = this.#doDispose(options);
+			this.#disposeCall = disposing;
+			const finalized = (): Promise<void> | undefined => this.#disposeTail;
+			void disposing.then(finalized, finalized).finally(() => this.#leaveActorWork());
+		}
 		return this.#disposeCall;
 	}
 
@@ -11342,7 +11409,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// extension runner bounds hook runtime, so this deferred pass is not
 		// unbounded.
 		if (!drained) {
-			void (async () => {
+			this.#disposeTail = (async () => {
 				await this.agent.waitForIdle();
 				await this.#drainInFlightEventHandlers();
 				if (!keepAll) {
@@ -21858,10 +21925,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * spends, because the preparation between them awaits; the gate is tested
 	 * before awaiting so a running session pays no microtask for it.
 	 */
-	runEphemeralTurn(args: EphemeralTurnOptions): Promise<EphemeralTurnResult> {
-		// Public and called directly (`/btw`, `/omfg`, an extension's context): its model calls are this
-		// session's, in its model-call scope, so the process's guards key them on this session.
-		return this.#inLogContext(() => this.#runEphemeralTurn(args));
+	async runEphemeralTurn(args: EphemeralTurnOptions): Promise<EphemeralTurnResult> {
+		this.#sideTurns++;
+		// Its own lease, not the session's: the turn can still deliver output after the session's disposal has ended.
+		const leaveActorWork = holdActorWork();
+		try {
+			// Public and called directly (`/btw`, `/omfg`, an extension's context): its model calls are this
+			// session's, in its model-call scope, so the process's guards key them on this session.
+			return await this.#inLogContext(() => this.#runEphemeralTurn(args));
+		} finally {
+			this.#sideTurns--;
+			leaveActorWork();
+		}
 	}
 
 	async #runEphemeralTurn(args: EphemeralTurnOptions): Promise<EphemeralTurnResult> {

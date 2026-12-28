@@ -953,13 +953,31 @@ export interface WithdrawQueuedResult {
 }
 
 /**
- * Work that keeps a session busy. The session that owns the async job manager (the top-level session) counts the
- * running jobs (`backgroundJobs`) and pending job-result deliveries (part of `turnRunning`) of every agent on that
- * manager, its subagents' included; any other session counts only its own.
+ * Work that keeps a session busy, and when it next starts work on its own. The session that owns the async job manager
+ * (the top-level session) reports its whole actor: the running jobs and pending job-result deliveries of every agent on
+ * that manager, and the work of every live session and timer on its thread, a session's teardown included. Each live
+ * subagent worker thread counts as one background job until the thread stops, whatever its sessions do. Any other
+ * session counts only its own.
  */
 export interface PendingWork {
+	/**
+	 * Work runs now: a turn or its tail, a job result waiting for its turn, a compaction, a side turn, an advisor review,
+	 * a user command, a timer callback, a model request in flight, a transcript reset, a session's teardown.
+	 * The top-level session also counts a startup retry reconnecting to an MCP server, and stays busy during daemon
+	 * discovery and while its service inventory is unknown.
+	 */
 	turnRunning: boolean;
+	/**
+	 * Running background jobs, live subagent worker threads, and live project services. The top-level session counts
+	 * every live project service on the local daemon, including surviving services and those opened after startup.
+	 * Each other session counts services it owns or holds on its lease.
+	 */
 	backgroundJobs: number;
+	/**
+	 * The earliest moment work starts on its own (ISO 8601), or null: a `ctx.setTimeout` or `ctx.setInterval` timer, a
+	 * scheduled prompt, an idle recap or idle compaction, a cache warm, a quota-paused advisor's recheck, and (for the
+	 * top-level session) an armed MCP startup retry.
+	 */
 	earliestWakeup: string | null;
 }
 
