@@ -539,7 +539,7 @@ mod linux_spawn {
 					size_of::<u64>(),
 				)
 			};
-			if read == 0 && action[0] == libc::SIG_IGN && sig != libc::SIGPIPE {
+			if read == 0 && action[0] == libc::SIG_IGN {
 				ignored |= 1 << (sig - 1);
 			}
 		}
