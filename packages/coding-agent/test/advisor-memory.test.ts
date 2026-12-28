@@ -10,9 +10,11 @@ import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { sharpshooterBackend } from "@oh-my-pi/pi-coding-agent/sharpshooter/backend";
 import { sharpshooterMemoryFilePath } from "@oh-my-pi/pi-coding-agent/sharpshooter/paths";
 import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { memoryBlock, namedBuiltinTools } from "./helpers/prompt-tool-names";
 import { LEAN_STARTUP } from "./helpers/sdk-lean-session";
 
 const authStorage = createInMemoryAuthStorage();
@@ -77,11 +79,68 @@ describe("advisor memory context", () => {
 		expect(tools.has("recall")).toBe(false);
 	});
 
+	it("hands the advisor the decisions the primary prompt carries, from one read of the files", async () => {
+		tempDir = TempDir.createSync("@pi-advisor-memory-snapshot-");
+		const memoryFile = sharpshooterMemoryFilePath(tempDir.path(), tempDir.path(), "architecture.md");
+		await Bun.write(memoryFile, "- Decision marker 0.\n");
+		// The decisions change after every read, as a consolidation may rewrite them while a prompt builds.
+		let reads = 0;
+		const build = sharpshooterBackend.buildDeveloperInstructions;
+		vi.spyOn(sharpshooterBackend, "buildDeveloperInstructions").mockImplementation(async (...args) => {
+			const instructions = await build.apply(sharpshooterBackend, args);
+			await Bun.write(memoryFile, `- Decision marker ${++reads}.\n`);
+			return instructions;
+		});
+		const { session, advisor } = await startAdvised("sharpshooter");
+		const decision = (text: string) => /Decision marker \d+\./.exec(text)?.[0];
+		const primary = decision(session.agent.state.systemPrompt.join("\n"));
+		expect(primary).toBeDefined();
+		const context = /<memory-context>\n[\s\S]*?\n<\/memory-context>/.exec(
+			advisor.state.systemPrompt.join("\n\n"),
+		)?.[0];
+		expect(decision(context ?? "")).toBe(primary);
+	});
+
 	it("grants the default advisor roster a recall tool when the backend builds one", async () => {
 		tempDir = TempDir.createSync("@pi-advisor-memory-");
 		// Hindsight without apiUrl is inert at runtime but still builds the recall tool.
 		const { tools } = await startAdvised("hindsight");
 		expect(["recall", "read", "retain", "edit"].map(name => tools.has(name))).toEqual([true, true, false, false]);
+	});
+
+	it("names no tool in the advisor's memory block: the advisor calls only its own", async () => {
+		tempDir = TempDir.createSync("@pi-advisor-memory-tools-");
+		const { session, advisor, tools } = await startAdvised("mnemopi");
+		// The primary can call `retain` and `reflect`, so its own block names them; the advisor's tools do not hold them.
+		expect(namedBuiltinTools(memoryBlock(session.agent.state.systemPrompt.join("\n\n")))).toEqual(
+			expect.arrayContaining(["recall", "retain", "reflect"]),
+		);
+		expect(["recall", "retain", "reflect"].map(name => tools.has(name))).toEqual([true, false, false]);
+		const context = /<memory-context>\n[\s\S]*?\n<\/memory-context>/.exec(
+			advisor.state.systemPrompt.join("\n\n"),
+		)?.[0];
+		// The advisor gets the backend's memory block, rendered to name no tool.
+		expect(context).toContain("# Memory");
+		expect(namedBuiltinTools(context ?? "")).toEqual([]);
+	});
+
+	it("names an advisor's own tools in its memory tool descriptions, not the primary's replacements", async () => {
+		tempDir = TempDir.createSync("@pi-advisor-memory-registry-");
+		await Bun.write(
+			`${tempDir.path()}/WATCHDOG.yml`,
+			"advisors:\n  - name: memory\n    tools: [read, recall, memory_edit]\n",
+		);
+		const { session, tools } = await startAdvised("mnemopi");
+		// The primary's `read` goes by another wire name, as a replacement tool may; the advisor's `read` is its own built-in.
+		const primaryRead = session.getToolByName("read");
+		if (!primaryRead) throw new Error("expected the primary's read tool");
+		Object.defineProperty(primaryRead, "customWireName", { value: "read_project", configurable: true });
+		expect(["read", "recall", "memory_edit"].map(name => tools.has(name))).toEqual([true, true, true]);
+		for (const name of ["recall", "memory_edit"]) {
+			const description = tools.get(name)?.description ?? "";
+			expect(description).toContain("`read memory://<id>`");
+			expect(description).not.toContain("read_project");
+		}
 	});
 
 	it.each(["hindsight", "mnemopi"])("keeps in-memory advisor URL tools bound to the %s session", async backend => {

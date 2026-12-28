@@ -13,6 +13,10 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { buildMemoryToolDeveloperInstructions, getMemoryRoot } from "@oh-my-pi/pi-coding-agent/memories";
+import {
+	renderMemoryInstructions,
+	viewMemoryInstructions,
+} from "@oh-my-pi/pi-coding-agent/memory-backend/instructions";
 import { localBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/local-backend";
 import { cfgMemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/settings";
 import type { MemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/types";
@@ -290,7 +294,7 @@ function holdRenderOf(backend: MemoryBackend, marker: string, release: Promise<v
 	let seen = false;
 	vi.spyOn(backend, "buildDeveloperInstructions").mockImplementation(async (...args) => {
 		const instructions = await build.apply(backend, args);
-		if (!seen && instructions?.includes(marker)) {
+		if (!seen && renderMemoryInstructions(instructions, { toolRefs: {} })?.includes(marker)) {
 			seen = true;
 			reached.resolve();
 			await release;
@@ -498,7 +502,8 @@ describe("startup memory adoption", () => {
 			f.startStartup();
 			expect(await reachedBeforeEnd(summaryRead, f)).toBe(true);
 			// The read `/memory view` makes, while the adoption's rebuild renders.
-			const duringRender = await localBackend.buildDeveloperInstructions(
+			const duringRender = await viewMemoryInstructions(
+				localBackend,
 				f.agentDir,
 				f.cwd,
 				f.session.settings,

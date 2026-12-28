@@ -12,44 +12,57 @@
  * session's lifetime — `newSession` resets the session in place without
  * re-running startup — so the controller needs no disposal.
  */
-import { logger } from "@oh-my-pi/pi-utils";
+import { logger, prompt } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
 import autolearnGuidance from "../prompts/system/autolearn-guidance.md" with { type: "text" };
-import autolearnGuidanceLearn from "../prompts/system/autolearn-guidance-learn.md" with { type: "text" };
 import autolearnNudgeAutoContinue from "../prompts/system/autolearn-nudge-autocontinue.md" with { type: "text" };
 import type { AgentSession, AgentSessionEvent } from "../session/agent-session";
 
 import { cfgAutolearnAutoContinue, cfgAutolearnEnabled, cfgAutolearnMinToolCalls } from "./settings";
 
-const AUTOLEARN_NUDGE_AUTOCONTINUE = autolearnNudgeAutoContinue.trim();
+/** The built-in tools auto-learn records with. */
+export const AUTO_LEARN_TOOL_NAMES = ["manage_skill", "learn"] as const;
 
 /**
  * Build the standing auto-learn guidance for the system prompt from the tools
- * actually present in the active set, or null when `manage_skill` is absent.
+ * actually present in the active set, or null when neither is.
  *
  * Driven by tool presence rather than settings: keying the guidance on
  * `autolearn.enabled` would let a subagent that filtered the tools out — or a
  * session whose registry has not yet reconciled — inject guidance pointing at
- * tools the session does not have. The `learn` addendum is included only when
- * the `learn` tool is present (it requires a memory backend).
+ * tools the session does not have. Each part is included only when its tool is
+ * present: the managed-skill guidance with `manage_skill`, the long-term memory
+ * guidance with `learn` (it requires a memory backend).
+ *
+ * `toolRefs` holds the auto-learn tools the request offers, each by the name it
+ * offers it by (`promptToolRefs`); the guidance names them so.
  */
-export function buildAutoLearnInstructions(available: { manageSkill: boolean; learn: boolean }): string | null {
-	if (!available.manageSkill) return null;
-	const parts = [autolearnGuidance.trim()];
-	if (available.learn) parts.push(autolearnGuidanceLearn.trim());
-	return parts.join("\n\n");
+export function buildAutoLearnInstructions(toolRefs: Readonly<Record<string, string>>): string | null {
+	if (!toolRefs.manage_skill && !toolRefs.learn) return null;
+	return prompt.render(autolearnGuidance, { toolRefs }).trim();
+}
+
+/**
+ * A capture turn's prompt: fixed text, or rendered from the capture tools its request offers, each by the name it
+ * offers it by (`promptToolRefs`).
+ */
+export type AutoLearnCaptureContent = string | ((captureToolRefs: Readonly<Record<string, string>>) => string);
+
+/** The auto-continue capture prompt, naming only the capture tools its request offers, by the names it offers them by. */
+export function autoLearnNudge(captureToolRefs: Readonly<Record<string, string>>): string {
+	return prompt.render(autolearnNudgeAutoContinue, { toolRefs: captureToolRefs }).trim();
 }
 
 export interface AutoLearnControllerOptions {
 	session: AgentSession;
 	settings: Settings;
-	capture: (content: string) => Promise<void>;
+	capture: (content: AutoLearnCaptureContent) => Promise<void>;
 }
 
 export class AutoLearnController {
 	readonly #session: AgentSession;
 	readonly #settings: Settings;
-	readonly #capture: (content: string) => Promise<void>;
+	readonly #capture: (content: AutoLearnCaptureContent) => Promise<void>;
 	#toolCalls = 0;
 	/**
 	 * Whether the in-flight turn BEGAN while goal mode was active. Captured at
@@ -139,7 +152,7 @@ export class AutoLearnController {
 
 	#startCapture(): void {
 		this.#captureInFlight = true;
-		void this.#capture(AUTOLEARN_NUDGE_AUTOCONTINUE)
+		void this.#capture(autoLearnNudge)
 			.catch(err => {
 				logger.warn("auto-learn capture failed", { err });
 			})

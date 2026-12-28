@@ -47,8 +47,10 @@ function hindsightLikeBackend(editRebuildsState: boolean): MemoryBackend {
 	return {
 		id: "hindsight",
 		async start() {},
-		async buildDeveloperInstructions(_agentDir, _cwd, _settings, _session, options) {
-			return adopted && !options?.recallDelivered ? `Memory instructions.\n\n${adopted}` : "Memory instructions.";
+		async buildDeveloperInstructions() {
+			const recall = adopted;
+			return ({ recallDelivered }) =>
+				recall && !recallDelivered ? `Memory instructions.\n\n${recall}` : "Memory instructions.";
 		},
 		async clear() {
 			adopted = undefined;

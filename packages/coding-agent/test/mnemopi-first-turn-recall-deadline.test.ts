@@ -74,6 +74,7 @@ function openState(dir: TempDir, overrides: Record<string, unknown>, automaticRe
 			settings,
 			sessionManager,
 			modelRegistry: { getApiKeyForProvider: async () => undefined, resolver: () => async () => undefined },
+			getToolByName: () => undefined,
 			emitNotice: () => {},
 			getHindsightSessionState: () => undefined,
 			subscribe: () => () => {},

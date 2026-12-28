@@ -14,6 +14,6 @@ Memory summary:
 {{memory_summary}}
 {% endif %}
 {% if learned %}
-Learned lessons (`learn`-captured; durable but may be stale—verify against repo before relying):
+Learned lessons ({% if toolRefs.learn %}`{{toolRefs.learn}}`-captured; {% endif %}durable but may be stale—verify against repo before relying):
 {{learned}}
 {% endif %}

@@ -119,12 +119,6 @@ export interface MemoryPromptPreparation {
 /** Options of {@link MemoryBackend.buildDeveloperInstructions}. */
 export interface MemoryInstructionsOptions {
 	/**
-	 * The conversation carries the recall itself (`AgentSession.memoryRecall`), as a hidden message or as the system
-	 * prompt's own last block: leave out the recall the backend adopted, which the prompt would otherwise send a
-	 * second time.
-	 */
-	recallDelivered?: boolean;
-	/**
 	 * The session's task recursion depth (0 or absent for a top-level session). The first prompt build runs before
 	 * `start`, so a backend whose instructions differ for a subagent reads it here, not from its own session state.
 	 */
@@ -132,6 +126,29 @@ export interface MemoryInstructionsOptions {
 	/** Startup builds run before AgentSession exists; restore per-session state from this manager. */
 	sessionManager?: SessionManager;
 }
+
+/** Who a render of the memory instructions is for. */
+export interface MemoryInstructionsAudience {
+	/**
+	 * The tools the audience can call, each by the name a prompt refers to it by (`promptToolRefs`): its top-level
+	 * tools and its tools mounted as commands. Instructions tell the model to use only these tools; an advisor's block
+	 * names none (`{}`).
+	 */
+	toolRefs: Readonly<Record<string, string>>;
+	/**
+	 * The conversation carries the recall itself (`AgentSession.memoryRecall`), as a hidden message or as the system
+	 * prompt's own last block: leave out the recall the backend adopted, which the prompt would otherwise send a
+	 * second time.
+	 */
+	recallDelivered?: boolean;
+}
+
+/**
+ * The memory instructions as one read of a backend's memory found them: text that reads the same for every audience,
+ * or a render of that one read for each audience. A prompt build reads once and renders its session's instructions
+ * and its advisors' block from that read, so both carry the same memory.
+ */
+export type MemoryInstructions = string | ((audience: MemoryInstructionsAudience) => string | undefined);
 
 export interface MemoryBackend {
 	readonly id: MemoryBackendId;
@@ -146,10 +163,11 @@ export interface MemoryBackend {
 	start(options: MemoryBackendStartOptions): void | Promise<void>;
 
 	/**
-	 * Markdown injected as the system-prompt append section.
+	 * Markdown injected as the system-prompt append section: one read of the backend's memory, which the caller
+	 * renders for each audience (`renderMemoryInstructions`). A render reads nothing more: it holds what this read found.
 	 * Returned on every prompt rebuild via `refreshBaseSystemPrompt()`.
 	 * `cwd` is the session's project directory and selects project-scoped memory.
-	 * Task depth, startup manager and delivered-recall suppression are supplied in `options`.
+	 * Task depth and the startup manager are supplied in `options`.
 	 */
 	buildDeveloperInstructions(
 		agentDir: string,
@@ -157,7 +175,7 @@ export interface MemoryBackend {
 		settings: Settings,
 		session?: AgentSession,
 		options?: MemoryInstructionsOptions,
-	): Promise<string | undefined>;
+	): Promise<MemoryInstructions | undefined>;
 
 	/** Wipe all persisted state for this backend (slash `/memory clear`). */
 	clear(agentDir: string, cwd: string, session?: AgentSession): Promise<void>;

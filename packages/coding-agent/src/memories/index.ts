@@ -282,6 +282,7 @@ async function readMemoryToolDeveloperInstructionsSnapshot(
 function renderMemoryToolDeveloperInstructionsSnapshot(
 	snapshot: MemoryToolDeveloperInstructionsSnapshot | undefined,
 	settings: Settings,
+	toolRefs: Readonly<Record<string, string>>,
 ): string | undefined {
 	if (!snapshot) return undefined;
 	if (cfgMemoryBackend.get(settings) !== "local") return undefined;
@@ -303,6 +304,7 @@ function renderMemoryToolDeveloperInstructionsSnapshot(
 	return prompt.render(readPathTemplate, {
 		memory_summary: summaryOut,
 		learned: learnedOut,
+		toolRefs,
 	});
 }
 
@@ -430,28 +432,53 @@ async function adoptStartupSummaryInPromptCommit(
  * keeps its bytes; each build renders it under the live
  * `memories.summaryInjectionTokenLimit`, whose change a bound prompt holds as it
  * holds any setting its build reads.
+ *
+ * `toolRefs` holds the tools the session can call, as `promptToolRefs` names
+ * them; the instructions name a tool only when it holds it.
  */
 export async function buildMemoryToolDeveloperInstructions(
 	agentDir: string,
 	cwd: string,
 	settings: Settings,
 	session?: MemoryInstructionSession,
+	toolRefs: Readonly<Record<string, string>> = {},
 ): Promise<string | undefined> {
-	const root = getMemoryRoot(agentDir, cwd);
+	return (await readMemoryToolDeveloperInstructions(agentDir, cwd, settings, session))(toolRefs);
+}
+
+/**
+ * {@link buildMemoryToolDeveloperInstructions} as one read of the memory: renders of it for different tools (a
+ * session's, its advisors') all show what that read found.
+ */
+export async function readMemoryToolDeveloperInstructions(
+	agentDir: string,
+	cwd: string,
+	settings: Settings,
+	session?: MemoryInstructionSession,
+): Promise<(toolRefs: Readonly<Record<string, string>>) => string | undefined> {
+	const snapshot = await memoryToolDeveloperInstructionsSnapshot(getMemoryRoot(agentDir, cwd), settings, session);
+	return toolRefs => renderMemoryToolDeveloperInstructionsSnapshot(snapshot, settings, toolRefs);
+}
+
+async function memoryToolDeveloperInstructionsSnapshot(
+	root: string,
+	settings: Settings,
+	session: MemoryInstructionSession | undefined,
+): Promise<MemoryToolDeveloperInstructionsSnapshot | undefined> {
 	if (!session) {
 		const snapshot = await readMemoryToolDeveloperInstructionsSnapshot(root, settings);
 		memoryToolDeveloperInstructionsByRoot.set(root, snapshot);
-		return renderMemoryToolDeveloperInstructionsSnapshot(snapshot, settings);
+		return snapshot;
 	}
 
 	const sessionFile = getMemoryInstructionSessionFile(session);
 	const candidate = startupCandidate.getStore();
 	if (candidate?.session === session && candidate.entry.sessionFile === sessionFile) {
-		return renderMemoryToolDeveloperInstructionsSnapshot(candidate.entry.snapshot, settings);
+		return candidate.entry.snapshot;
 	}
 	const cached = memoryToolDeveloperInstructionsBySession.get(session);
 	if (cached && cached.sessionFile === sessionFile) {
-		return renderMemoryToolDeveloperInstructionsSnapshot(cached.snapshot, settings);
+		return cached.snapshot;
 	}
 
 	const persisted = session.sessionManager.readReducer(memorySnapshotReducer, root);
@@ -463,7 +490,7 @@ export async function buildMemoryToolDeveloperInstructions(
 	// session's recorded snapshot.
 	if (!persisted) memoryToolDeveloperInstructionsByRoot.set(root, snapshot);
 	memoryToolDeveloperInstructionsBySession.set(session, { sessionFile, snapshot });
-	return renderMemoryToolDeveloperInstructionsSnapshot(snapshot, settings);
+	return snapshot;
 }
 
 /**

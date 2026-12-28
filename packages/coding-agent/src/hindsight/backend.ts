@@ -10,7 +10,12 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
-import type { MemoryBackend, MemoryBackendStartOptions, MemoryPromptPreparation } from "../memory-backend/types";
+import type {
+	MemoryBackend,
+	MemoryBackendStartOptions,
+	MemoryInstructions,
+	MemoryPromptPreparation,
+} from "../memory-backend/types";
 import hindsightInstructions from "../prompts/system/hindsight-instructions.md" with { type: "text" };
 import type { AgentSession } from "../session/agent-session";
 import { shortenPath } from "../utils/render-utils";
@@ -79,7 +84,7 @@ export const hindsightBackend: MemoryBackend = {
 		await installPrimaryState(session, settings, new Set());
 	},
 
-	async buildDeveloperInstructions(_agentDir, _cwd, settings, session, options): Promise<string | undefined> {
+	async buildDeveloperInstructions(_agentDir, _cwd, settings, session): Promise<MemoryInstructions | undefined> {
 		const config = loadHindsightConfig(settings);
 		if (!isHindsightConfigured(config)) return undefined;
 
@@ -90,11 +95,13 @@ export const hindsightBackend: MemoryBackend = {
 
 		// Order: static instructions → mental models (stable, curated) → recall
 		// (volatile per turn). Stable context first so the LLM's prior is
-		// anchored on curated knowledge.
-		const parts = [prompt.render(hindsightInstructions)];
-		if (mentalModelsSnippet) parts.push(mentalModelsSnippet);
-		if (recallSnippet && !options?.recallDelivered) parts.push(recallSnippet);
-		return parts.join("\n\n");
+		// anchored on curated knowledge. Each audience gets the snippets read above.
+		return ({ toolRefs, recallDelivered }) => {
+			const parts = [prompt.render(hindsightInstructions, { toolRefs })];
+			if (mentalModelsSnippet) parts.push(mentalModelsSnippet);
+			if (recallSnippet && !recallDelivered) parts.push(recallSnippet);
+			return parts.join("\n\n");
+		};
 	},
 
 	async beforeAgentStartPrompt(

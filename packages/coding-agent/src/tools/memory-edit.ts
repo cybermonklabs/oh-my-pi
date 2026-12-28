@@ -4,7 +4,7 @@ import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import memoryEditDescription from "../prompts/tools/memory-edit.md" with { type: "text" };
 import type { ToolSession } from ".";
 import { cfgMemoryBackend } from "../memory-backend/settings";
-import { requireMnemopi } from "./memory-tool-support";
+import { callableToolsDescription, requireMnemopi } from "./memory-tool-support";
 
 const memoryEditSchema = type({
 	op: type("'update' | 'forget' | 'invalidate'").describe("memory edit operation"),
@@ -20,7 +20,12 @@ export class MemoryEditTool implements AgentTool<typeof memoryEditSchema> {
 	readonly name = "memory_edit";
 	readonly approval = "read" as const;
 	readonly label = "Memory Edit";
-	readonly description = prompt.render(memoryEditDescription);
+	get description(): string {
+		return this.#describe(this.session);
+	}
+	readonly #describe = callableToolsDescription(["recall", "read"], toolRefs =>
+		prompt.render(memoryEditDescription, { toolRefs }),
+	);
 	readonly parameters = memoryEditSchema;
 	readonly strict = true;
 	readonly loadMode = "discoverable";
