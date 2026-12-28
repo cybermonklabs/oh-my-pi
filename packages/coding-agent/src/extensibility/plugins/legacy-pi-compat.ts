@@ -2947,9 +2947,54 @@ async function resolveLegacyPiEntry(resolvedPath: string): Promise<string> {
 	// actually hands the hook.
 	const entryRealPath = await realpathOrSelf(path.resolve(resolvedPath));
 	// The entry is imported by its real path, so that is the one Bun must read.
-	if (!isBundledVirtualSpecifier(entryRealPath)) await assertBunCanImport(entryRealPath);
+	if (!isBundledVirtualSpecifier(entryRealPath)) {
+		await assertBunCanImport(entryRealPath);
+		assertBunResolvesEntry(entryRealPath);
+	}
 	await ensureLegacyPiOverridesReady();
 	return entryRealPath;
+}
+
+/**
+ * Make Bun resolve entry `entryRealPath` to that file. Bun keeps a directory's listing from its first lookup there,
+ * and resolves a `.js`, `.jsx`, `.mjs` or `.cjs` path that listing lacks to its TypeScript sibling: a `same.js`
+ * written beside an imported `same.ts` would run `same.ts`. A lookup there that finds nothing makes Bun read the
+ * directory again, so one is made when the entry resolves elsewhere. An entry Bun cannot find is left for the import
+ * to report.
+ *
+ * @throws When Bun resolves the entry to another file even after reading its directory again.
+ */
+function assertBunResolvesEntry(entryRealPath: string): void {
+	const specifier = legacyPiEntrySpecifier(entryRealPath);
+	const directory = path.dirname(specifier);
+	if (bunResolvesToItself(specifier, directory)) return;
+	try {
+		Bun.resolveSync(`./.omp-entry-lookup-${crypto.randomUUID()}`, directory);
+	} catch {
+		// The miss is the point: Bun has read the directory again.
+	}
+	if (bunResolvesToItself(specifier, directory)) return;
+	throw new Error(`Bun resolves extension entry ${entryRealPath} to ${Bun.resolveSync(specifier, directory)}`);
+}
+
+/**
+ * Whether Bun resolves file path `specifier` from `directory` to that file (by path, or by inode for another spelling
+ * of it), or finds nothing there.
+ */
+function bunResolvesToItself(specifier: string, directory: string): boolean {
+	let resolved: string;
+	try {
+		resolved = Bun.resolveSync(specifier, directory);
+	} catch {
+		return true;
+	}
+	if (resolved === specifier) return true;
+	try {
+		const [found, wanted] = [fs.statSync(resolved), fs.statSync(specifier)];
+		return found.dev === wanted.dev && found.ino === wanted.ino;
+	} catch {
+		return false;
+	}
 }
 
 /**
