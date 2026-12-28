@@ -1,5 +1,12 @@
 import { performance } from "node:perf_hooks";
-import { logger, resetLoopPhaseWindow, takeLoopPhaseAttribution } from "@oh-my-pi/pi-utils";
+import { logger, resetLoopPhaseWindow, takeLoopPhaseAttribution, toError } from "@oh-my-pi/pi-utils";
+import {
+	jscLoopProfiler,
+	type LoopBlockProfile,
+	type LoopProfiler,
+	type LoopProfileSamples,
+	summarizeLoopProfile,
+} from "./loop-profiler";
 
 export interface LoopWatchdogOptions {
 	/** How far ahead each probe tick is scheduled, in ms. Default 250. */
@@ -14,6 +21,15 @@ export interface LoopWatchdogOptions {
 	cpuNow?: () => number;
 	/** Timer source; injectable for tests. Default `setTimeout`. */
 	schedule?: (cb: () => void, ms: number) => LoopWatchdogTimer;
+	/** A block at least this long, in ms, names the functions sampled during it. Default 2_000. */
+	profileThresholdMs?: number;
+	/** At most one profile per this many ms; a long block inside it says it was rate-limited. Default 30_000. */
+	profileCooldownMs?: number;
+	/**
+	 * Stack sampler; injectable for tests. Default JavaScriptCore's (`bun:jsc`).
+	 * `null`, or a runtime without the sampler, logs no `profile` field.
+	 */
+	profiler?: LoopProfiler | null;
 }
 
 /**
@@ -37,6 +53,9 @@ const CPU_BUSY_RATIO = 0.01;
 /** A late tick logged even inside a run of late ticks: a block long enough that a person notices it. */
 const LONG_BLOCK_MS = 1_000;
 
+/** The `profile` field of a line: a block profile, or why the line has none. */
+type ProfileField = { profile?: LoopBlockProfile | string };
+
 /**
  * Always-on event-loop lag probe. Each tick is scheduled `intervalMs` ahead,
  * with that target recorded as its deadline; a tick that fires `thresholdMs`
@@ -48,6 +67,16 @@ const LONG_BLOCK_MS = 1_000;
  * {@link takeLoopPhaseAttribution} totals each innermost phase only after the tick's
  * deadline. A phase is named, with `phaseMs`, only when its total outweighs all
  * unlabeled time in that late window; otherwise the block remains "unknown".
+ *
+ * A block of at least `profileThresholdMs` also carries `profile`, the
+ * functions JavaScriptCore's sampling profiler saw during it. The sampler is
+ * off until the first such block, whose line says `profile: "not armed…"`, and
+ * cannot be stopped once started; from then on every tick drains it, and only
+ * a late tick reads what it drained, so a profile holds the block's samples
+ * (plus any JavaScript run since the tick before it) and the sampler never
+ * holds more than one interval or one block of them. A long block the sampler
+ * gave nothing for says `UNKNOWN` and why, never an empty profile. At most one
+ * profile per `profileCooldownMs`.
  *
  * The handle is `unref`'d so the probe never keeps the process alive, and stop()
  * cancels the armed timer when the handle exposes `cancel` (the default
@@ -67,6 +96,11 @@ export class LoopWatchdog {
 	#now: () => number;
 	#cpuNow: () => number;
 	#schedule: (cb: () => void, ms: number) => LoopWatchdogTimer;
+	#profiler: LoopProfiler | undefined;
+	#profileThresholdMs: number;
+	#profileCooldownMs: number;
+	#profilerArmed = false;
+	#lastProfileAt = Number.NEGATIVE_INFINITY;
 	#expected = 0;
 	#expectedCpu = 0;
 	#wasBlocked = false;
@@ -96,6 +130,9 @@ export class LoopWatchdog {
 				const timer = setTimeout(cb, ms);
 				return { unref: () => timer.unref?.(), cancel: () => clearTimeout(timer) };
 			});
+		this.#profiler = options.profiler === undefined ? jscLoopProfiler : (options.profiler ?? undefined);
+		this.#profileThresholdMs = options.profileThresholdMs ?? 2_000;
+		this.#profileCooldownMs = options.profileCooldownMs ?? 30_000;
 	}
 
 	start(): void {
@@ -103,6 +140,8 @@ export class LoopWatchdog {
 		this.#running = true;
 		this.#wasBlocked = false;
 		this.#stallEndedAt = Number.NEGATIVE_INFINITY;
+		// Samples taken while stopped belong to no block this run sees.
+		this.#drainProfiler();
 		this.#armTick();
 	}
 
@@ -116,6 +155,7 @@ export class LoopWatchdog {
 		this.#handle?.cancel?.();
 		this.#handle = undefined;
 		resetLoopPhaseWindow();
+		this.#drainProfiler();
 	}
 
 	/**
@@ -156,6 +196,9 @@ export class LoopWatchdog {
 		// Consume every valid tick, even without a warning, so no phase carries
 		// forward into a later, phase-less block.
 		const phase = takeLoopPhaseAttribution(now);
+		// Drain every valid tick too, so the sampler holds at most one interval of
+		// samples and a late tick reads only its own block's.
+		const samples = this.#drainProfiler();
 		if (blockedMs > this.#thresholdMs) {
 			if (this.#isSuspension(blockedMs, cpuMs)) {
 				this.#wasBlocked = false;
@@ -168,6 +211,7 @@ export class LoopWatchdog {
 						cpuMs: Math.round(cpuMs),
 						phase: phase?.label ?? "unknown",
 						...(phase ? { phaseMs: Math.round(phase.ms) } : {}),
+						...(blockedMs >= this.#profileThresholdMs ? this.#profileField(samples, now) : {}),
 					});
 				}
 			}
@@ -175,5 +219,37 @@ export class LoopWatchdog {
 			this.#wasBlocked = false;
 		}
 		this.#armTick();
+	}
+
+	/** Every sample since the last drain, or why none could be read; `undefined` while the sampler is not armed. */
+	#drainProfiler(): LoopProfileSamples | string | undefined {
+		if (!this.#profiler || !this.#profilerArmed) return undefined;
+		try {
+			return this.#profiler.drain() ?? "the sampler is held by a CPU profile";
+		} catch (err) {
+			return `the sampler's drain failed: ${toError(err).message}`;
+		}
+	}
+
+	/** A long block's `profile` field; the first long block arms the sampler instead. */
+	#profileField(samples: LoopProfileSamples | string | undefined, now: number): ProfileField {
+		if (!this.#profiler) return {};
+		if (!this.#profilerArmed) {
+			try {
+				this.#profiler.start();
+			} catch (err) {
+				return { profile: `UNKNOWN: the sampler did not start: ${toError(err).message}` };
+			}
+			this.#profilerArmed = true;
+			return { profile: "not armed: sampling starts now, so the next long block carries a profile" };
+		}
+		if (typeof samples === "string") return { profile: `UNKNOWN: ${samples}` };
+		if (!samples || samples.traces.length === 0) return { profile: "UNKNOWN: no samples drained" };
+		const sinceMs = now - this.#lastProfileAt;
+		if (sinceMs < this.#profileCooldownMs) {
+			return { profile: `rate-limited: the last profile was ${Math.round(sinceMs / 1000)} s ago` };
+		}
+		this.#lastProfileAt = now;
+		return { profile: summarizeLoopProfile(samples) };
 	}
 }

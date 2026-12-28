@@ -20,6 +20,7 @@
 - Added a configurable minimum render interval for accessibility modes that need to cap terminal repaint frequency ([#8336](https://github.com/can1357/oh-my-pi/issues/8336)).
 - A subagent's task result `retryFailure` (now the exported `TaskRetryFailure`) records the error kind (e.g. `usage-limit`) and, when the provider stated it, when the failing account's limit resets (`resetAtMs`)
 - Added `renderMarkdownHead` and `MarkdownHead` to `components/markdown`, which render only the leading rows of a Markdown document and report whether it was cut, and an optional `orMore` flag to `formatMoreItems` that marks the count as a minimum (`… 45+ more lines`) ([#13840](https://github.com/can1357/oh-my-pi/pull/13840) by [@sjawhar](https://github.com/sjawhar)).
+- The event-loop watchdog's `ui.loop-blocked` line for a block of 2 s or more carries `profile`: the JavaScript functions JavaScriptCore's sampling profiler saw during the block, innermost (`leaf`) and anywhere on the stack (`inclusive`), with sample counts. The first such block starts the sampler and says `not armed`; a block with no readable samples says `UNKNOWN` and why; at most one profile per 30 s. `holdLoopProfiler()` keeps the watchdog off the sampler during a `node:inspector` CPU profile
 
 ### Changed
 

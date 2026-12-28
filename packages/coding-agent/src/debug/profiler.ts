@@ -3,6 +3,7 @@
  */
 
 import { type HeapStats, heapStats } from "bun:jsc";
+import { holdLoopProfiler } from "@oh-my-pi/pi-tui/loop-profiler";
 
 export interface CpuProfile {
 	data: string;
@@ -125,26 +126,39 @@ export async function startCpuProfile(): Promise<ProfilerSession> {
 	} catch {}
 
 	const { Session } = await import("node:inspector/promises");
+	// The inspector's profiler and the event-loop watchdog's block profiler read
+	// JavaScriptCore's one sampler: without the hold the watchdog's drains would
+	// take this profile's samples.
+	const releaseLoopProfiler = holdLoopProfiler();
 	const session = new Session();
-	session.connect();
+	try {
+		session.connect();
 
-	await session.post("Profiler.enable");
-	// Default CDP interval is 1ms, which mis-attributes await-resumption samples
-	// to the line after `await` (one sparse sample inherits the entire wait). 100µs
-	// scatters samples enough to keep CPU vs. async-wait attribution honest.
-	await session.post("Profiler.setSamplingInterval", { interval: 100 });
-	await session.post("Profiler.start");
+		await session.post("Profiler.enable");
+		// Default CDP interval is 1ms, which mis-attributes await-resumption samples
+		// to the line after `await` (one sparse sample inherits the entire wait). 100µs
+		// scatters samples enough to keep CPU vs. async-wait attribution honest.
+		await session.post("Profiler.setSamplingInterval", { interval: 100 });
+		await session.post("Profiler.start");
+	} catch (err) {
+		releaseLoopProfiler();
+		throw err;
+	}
 
 	return {
 		async stop(): Promise<CpuProfile> {
-			const result = await session.post("Profiler.stop");
-			await session.post("Profiler.disable");
-			session.disconnect();
+			try {
+				const result = await session.post("Profiler.stop");
+				await session.post("Profiler.disable");
+				session.disconnect();
 
-			const data = JSON.stringify(result.profile, null, 2);
-			const markdown = formatProfileAsMarkdown(data);
+				const data = JSON.stringify(result.profile, null, 2);
+				const markdown = formatProfileAsMarkdown(data);
 
-			return { data, markdown };
+				return { data, markdown };
+			} finally {
+				releaseLoopProfiler();
+			}
 		},
 	};
 }

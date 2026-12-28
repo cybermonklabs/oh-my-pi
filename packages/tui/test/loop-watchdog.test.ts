@@ -1,5 +1,11 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
-import { LoopWatchdog } from "@oh-my-pi/pi-tui/loop-watchdog";
+import type {
+	LoopBlockProfile,
+	LoopProfileFrame,
+	LoopProfiler,
+	LoopProfileTrace,
+} from "@oh-my-pi/pi-tui/loop-profiler";
+import { LoopWatchdog, type LoopWatchdogOptions } from "@oh-my-pi/pi-tui/loop-watchdog";
 import {
 	currentLoopPhase,
 	logger,
@@ -11,17 +17,20 @@ import {
 
 /**
  * Contract: LoopWatchdog turns event-loop lag into exactly one
- * `logger.warn("ui.loop-blocked", { blockedMs, cpuMs, phase, phaseMs? })` line
- * per block. A tick more than `thresholdMs` past its deadline logs only on the
+ * `logger.warn("ui.loop-blocked", { blockedMs, cpuMs, phase, phaseMs?, profile? })`
+ * line per block. A tick more than `thresholdMs` past its deadline logs only on the
  * rising edge. Its phase must outweigh unlabeled time after that deadline;
- * only named phases include `phaseMs`. A stopped watchdog emits nothing.
+ * only named phases include `phaseMs`. A block of at least `profileThresholdMs`
+ * carries `profile`: the functions sampled during it, or why there are none.
+ * A stopped watchdog emits nothing.
  *
  * Time and the timer are injected so the test drives elapsed time deterministically
  * instead of sleeping. `schedule` captures the armed callback so the test fires
  * ticks by hand; firing re-arms via schedule, so the captured callback always
- * advances to the next pending tick.
+ * advances to the next pending tick. Without a `profiler` option the harness runs
+ * with none, so those lines keep the shape they had before profiles existed.
  */
-function harness(options: Partial<{ intervalMs: number; thresholdMs: number; sleepMs: number }> = {}) {
+function harness(options: Omit<LoopWatchdogOptions, "now" | "schedule"> = {}) {
 	let nowValue = 0;
 	let scheduled: (() => void) | undefined;
 	const now = () => nowValue;
@@ -29,7 +38,7 @@ function harness(options: Partial<{ intervalMs: number; thresholdMs: number; sle
 		scheduled = cb;
 		return {};
 	};
-	const wd = new LoopWatchdog({ now, schedule, ...options });
+	const wd = new LoopWatchdog({ now, schedule, profiler: null, ...options });
 	return {
 		wd,
 		setNow(value: number): void {
@@ -434,6 +443,7 @@ describe("LoopWatchdog long-block classification", () => {
 				scheduled = cb;
 				return {};
 			},
+			profiler: null,
 			...options,
 		});
 		return {
@@ -499,5 +509,253 @@ describe("LoopWatchdog long-block classification", () => {
 		expect(h.wd.isStalled()).toBe(false);
 		h.fireTick();
 		expect(h.wd.isStalled()).toBe(false);
+	});
+});
+
+/**
+ * A long block's `profile`. In the deterministic rows a fake sampler stands in
+ * for JavaScriptCore's: `sample(count, ...frames)` records `count` samples of
+ * one stack (innermost frame first) for the next drain, and records nothing
+ * until the watchdog starts it, as the real sampler does.
+ */
+describe("LoopWatchdog block profiles", () => {
+	const APP = "/repo/src/app.ts";
+	const frame = (name: string, line: number): LoopProfileFrame => ({ name, line, sourceURL: APP });
+
+	function fakeProfiler() {
+		let pending: LoopProfileTrace[] = [];
+		let starts = 0;
+		let held = false;
+		const profiler: LoopProfiler = {
+			start: () => {
+				starts++;
+			},
+			drain: () => {
+				if (held) return undefined;
+				const traces = pending;
+				pending = [];
+				return { intervalMs: 10, traces };
+			},
+		};
+		return {
+			profiler,
+			starts: () => starts,
+			hold: () => {
+				held = true;
+			},
+			sample(count: number, ...frames: LoopProfileFrame[]): void {
+				if (starts === 0) return;
+				for (let i = 0; i < count; i++) pending.push({ frames });
+			},
+		};
+	}
+
+	test("the first long block arms the sampler and says so; the next names the functions sampled during it", () => {
+		const warnSpy = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const fake = fakeProfiler();
+		const { wd, setNow, fireTick } = harness({ profiler: fake.profiler });
+
+		wd.start(); // deadline 250
+		fake.sample(50, frame("beforeArming", 1)); // the sampler is off: nothing recorded
+		setNow(2_750); // a 2.5 s block arms the sampler; next deadline 3,000
+		fireTick();
+		expect(fake.starts()).toBe(1);
+
+		const onTick = frame("onTick", 7);
+		fake.sample(60, frame("parseRows", 12), frame("render", 40), onTick);
+		fake.sample(25, frame("parseRows", 13), frame("render", 40), onTick);
+		fake.sample(15, frame("", 88), frame("render", 41), onTick);
+		// A native leaf (no source, no line) under a recursive render: render counts once per sample.
+		fake.sample(5, { name: "now", line: 4294967295 }, frame("render", 50), frame("render", 40), onTick);
+		setNow(6_000); // a 3 s block
+		fireTick();
+
+		expect(warnSpy.mock.calls).toEqual([
+			[
+				"ui.loop-blocked",
+				{
+					blockedMs: 2_500,
+					cpuMs: expect.any(Number),
+					phase: "unknown",
+					profile: expect.stringMatching(/^not armed/),
+				},
+			],
+			[
+				"ui.loop-blocked",
+				{
+					blockedMs: 3_000,
+					cpuMs: expect.any(Number),
+					phase: "unknown",
+					profile: {
+						samples: 105,
+						intervalMs: 10,
+						leaf: [
+							{ fn: "parseRows", url: APP, line: 12, samples: 85 },
+							{ fn: "(anonymous)", url: APP, line: 88, samples: 15 },
+							{ fn: "now", samples: 5 },
+						],
+						// render and onTick are on every stack; render, nearer the leaf, comes first.
+						inclusive: [
+							{ fn: "render", url: APP, line: 40, samples: 105 },
+							{ fn: "onTick", url: APP, line: 7, samples: 105 },
+							{ fn: "parseRows", url: APP, line: 12, samples: 85 },
+							{ fn: "(anonymous)", url: APP, line: 88, samples: 15 },
+							{ fn: "now", samples: 5 },
+						],
+					},
+				},
+			],
+		]);
+	});
+
+	test("after arming, a short block keeps its old line, and a block's profile holds no sample from before its interval", () => {
+		const warnSpy = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const fake = fakeProfiler();
+		const { wd, setNow, fireTick } = harness({ profiler: fake.profiler });
+
+		wd.start();
+		setNow(2_750); // arms; next deadline 3,000
+		fireTick();
+		fake.sample(40, frame("beforeOnTimeTick", 1));
+		setNow(3_000); // on time: drained and dropped; next deadline 3,250
+		fireTick();
+		fake.sample(30, frame("shortBlockWork", 2));
+		setNow(3_650); // a 400 ms block: drained and dropped; next deadline 3,900
+		fireTick();
+		fake.sample(70, frame("longBlockWork", 3));
+		setNow(6_400); // a 2.5 s block
+		fireTick();
+
+		const longBlockWork = { fn: "longBlockWork", url: APP, line: 3, samples: 70 };
+		expect(warnSpy.mock.calls.slice(1)).toEqual([
+			["ui.loop-blocked", { blockedMs: 400, cpuMs: expect.any(Number), phase: "unknown" }],
+			[
+				"ui.loop-blocked",
+				{
+					blockedMs: 2_500,
+					cpuMs: expect.any(Number),
+					phase: "unknown",
+					profile: { samples: 70, intervalMs: 10, leaf: [longBlockWork], inclusive: [longBlockWork] },
+				},
+			],
+		]);
+	});
+
+	test("logs at most one profile per cooldown; a long block inside it says rate-limited", () => {
+		const warnSpy = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const fake = fakeProfiler();
+		const { wd, setNow, fireTick } = harness({ profiler: fake.profiler, profileCooldownMs: 30_000 });
+
+		wd.start();
+		setNow(2_750); // arms; next deadline 3,000
+		fireTick();
+		fake.sample(10, frame("first", 1));
+		setNow(6_000); // profiled at 6,000; next deadline 6,250
+		fireTick();
+		fake.sample(10, frame("second", 2));
+		setNow(9_250); // 3.25 s after that profile: rate-limited, its samples dropped; next deadline 9,500
+		fireTick();
+		fake.sample(10, frame("third", 3));
+		setNow(36_500); // 30.5 s after that profile
+		fireTick();
+
+		const profiles = warnSpy.mock.calls.map(([, ctx]) => ctx?.profile);
+		expect(profiles.slice(1)).toEqual([
+			expect.objectContaining({ leaf: [{ fn: "first", url: APP, line: 1, samples: 10 }] }),
+			expect.stringMatching(/^rate-limited/),
+			expect.objectContaining({ leaf: [{ fn: "third", url: APP, line: 3, samples: 10 }] }),
+		]);
+	});
+
+	test("a long block the sampler gave nothing for says UNKNOWN and why, never an empty profile", () => {
+		const warnSpy = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const fake = fakeProfiler();
+		const { wd, setNow, fireTick } = harness({ profiler: fake.profiler });
+
+		wd.start();
+		setNow(2_750); // arms; next deadline 3,000
+		fireTick();
+		setNow(6_000); // nothing sampled; next deadline 6,250
+		fireTick();
+		fake.hold(); // as during a node:inspector CPU profile
+		fake.sample(10, frame("duringHold", 1));
+		setNow(9_250);
+		fireTick();
+
+		const profiles = warnSpy.mock.calls.map(([, ctx]) => ctx?.profile);
+		expect(profiles.slice(1)).toEqual([
+			expect.stringMatching(/^UNKNOWN: no samples drained/),
+			expect.stringMatching(/^UNKNOWN: .*held/),
+		]);
+	});
+});
+
+/** A named busy loop for JavaScriptCore's sampler to find. */
+function loopBlockProfilerBusyTarget(ms: number): number {
+	const end = performance.now() + ms;
+	let acc = 0;
+	while (performance.now() < end) {
+		for (let i = 0; i < 10_000; i++) acc = (acc + i * 7) % 1_000_003;
+	}
+	return acc;
+}
+
+function loopBlockProfilerArmingBlock(ms: number): number {
+	const end = performance.now() + ms;
+	let acc = 0;
+	while (performance.now() < end) {
+		for (let i = 0; i < 10_000; i++) acc = (acc + i * 3) % 1_000_003;
+	}
+	return acc;
+}
+
+/**
+ * Real timers are the subject here, so this polls for the watchdog's own late
+ * tick instead of driving time, bounded so a missing line fails the test.
+ */
+async function until(condition: () => boolean, what: string): Promise<void> {
+	const deadline = performance.now() + 5_000;
+	while (!condition()) {
+		if (performance.now() > deadline) throw new Error(`timed out waiting for ${what}`);
+		await Bun.sleep(20);
+	}
+}
+
+describe("LoopWatchdog with JavaScriptCore's sampler", () => {
+	// Real timers, clock and sampler: the profile must come from bun:jsc, of a block the loop really had.
+	test("names the function that ran during a long block", async () => {
+		const warnSpy = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const lines = () => warnSpy.mock.calls.filter(([event]) => event === "ui.loop-blocked").map(([, ctx]) => ctx);
+		const wd = new LoopWatchdog({ profileThresholdMs: 1_000 });
+
+		wd.start();
+		try {
+			loopBlockProfilerArmingBlock(1_500); // the first tick runs about 1.25 s late and arms the sampler
+			await until(() => lines().length >= 1, "the arming line");
+			loopBlockProfilerBusyTarget(2_500);
+			await until(() => lines().length >= 2, "the profiled line");
+		} finally {
+			wd.stop();
+		}
+
+		const [armed, profiled] = lines();
+		expect(armed?.profile).toEqual(expect.stringMatching(/^not armed/));
+		// A copy: bun's toMatchObject replaces the values it matched in the object it checks with its matchers.
+		expect(structuredClone(profiled)).toMatchObject({
+			profile: {
+				leaf: expect.arrayContaining([expect.objectContaining({ fn: "loopBlockProfilerBusyTarget" })]),
+				inclusive: expect.arrayContaining([
+					expect.objectContaining({
+						fn: "loopBlockProfilerBusyTarget",
+						url: expect.stringContaining("loop-watchdog.test"),
+					}),
+				]),
+			},
+		});
+		// The toMatchObject above checked this shape.
+		const profile = profiled?.profile as LoopBlockProfile;
+		const target = profile.inclusive.find(entry => entry.fn === "loopBlockProfilerBusyTarget")!;
+		// The block is most of what its late tick drained.
+		expect(target.samples * 2).toBeGreaterThanOrEqual(profile.samples);
 	});
 });
