@@ -1,7 +1,11 @@
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { replaceTabs, shortenPath, TRUNCATE_LENGTHS, truncateToWidth } from "@oh-my-pi/pi-tui/render/render-utils";
 import type { SessionContinuation } from "../session/session-listing";
-import { LeftTranscriptWriteError, type SessionPersistenceNotice } from "../session/session-manager";
+import {
+	LeftTranscriptWriteError,
+	SessionExclusiveStopError,
+	type SessionPersistenceNotice,
+} from "../session/session-manager";
 
 /**
  * A `dispose()` rejection and every failure inside it. A rejection may BE the failure a caller is looking for and
@@ -52,6 +56,38 @@ export function formatLeftTranscriptWriteFailure(error: LeftTranscriptWriteError
 export function formatPersistenceDurabilityFailure(message: string): string {
 	const detail = truncateToWidth(replaceTabs(sanitizeText(message)).replace(/[\r\n]+/g, " "), TRUNCATE_LENGTHS.LINE);
 	return `Session persistence is still failing at shutdown: ${detail}. The session transcript is not durable; unsaved entries are lost.`;
+}
+
+/**
+ * What the print and RPC exits write to stderr, one line each, for a `dispose()` rejection, or `undefined` when the
+ * rejection is not theirs to report and must escape. It is theirs when it holds an `OMP_SESSION_EXCLUSIVE=1` stop or
+ * the store failure still latched at teardown (`latched`), at any depth (see {@link disposalFailures}); either ends
+ * the process 1. The latched failure gets the teardown durability claim. The stop gets no line: its own stop line is
+ * on stderr already, as the rejection waits for it.
+ *
+ * When the rejection holds more than that one failure, its own message follows. A disposal that could not finish
+ * the writes a transition left, and then failed again as it closed, rejects with one error that carries every
+ * failure, and only that error's message names each transcript that refused one of those writes: the failure an
+ * exit recognizes inside it names none of them, so reporting that failure alone says that something was not saved
+ * without saying where. That line is not truncated, because the session files it names are what the reader has to
+ * find.
+ */
+export function disposalFailureReport(rejection: unknown, latched: Error | undefined): string[] | undefined {
+	const failures = disposalFailures(rejection);
+	let recognized: unknown = failures.find(failure => failure instanceof SessionExclusiveStopError);
+	const lines: string[] = [];
+	if (recognized === undefined) {
+		if (!latched || !failures.includes(latched)) return undefined;
+		recognized = latched;
+		// The store is still failing at teardown, so this is the moment the transcript stops being retryable and
+		// becomes lost.
+		lines.push(formatPersistenceDurabilityFailure(latched.message));
+	}
+	if (rejection !== recognized) {
+		const message = rejection instanceof Error ? rejection.message : String(rejection);
+		lines.push(`Session disposal failed: ${replaceTabs(sanitizeText(message)).replace(/[\r\n]+/g, " ")}.`);
+	}
+	return lines;
 }
 
 /**
