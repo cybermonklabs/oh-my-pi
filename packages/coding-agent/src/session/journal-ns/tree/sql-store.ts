@@ -6,7 +6,7 @@
  * intent and no mark. A managed child's body mutation waits for the SQL revision base (C1e) and is refused
  * `sql-revision-pending` here, writing nothing.
  */
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { utf8PartEnd } from "../../session-staging";
 import type { SqlSessionStorageResult, SqlSessionStorageTransaction, SqlTreeBackend } from "../../sql-session-storage";
 import type { NsRefusal, Unknown } from "../errors";
@@ -14,10 +14,12 @@ import { type ByteProof, proofOfBytes, sameProof } from "../proof";
 import { parseTreeRecord } from "./file-store";
 import {
 	type KeyedJournalNs,
+	keyedChain,
+	keyedIncarnation,
+	keyedMembers,
 	type MemberListing,
 	type ReceiptState,
 	type StoredBody,
-	sessionIdOfText,
 	staleRevision,
 	storeOf,
 	type TreeAdapter,
@@ -58,13 +60,6 @@ class RetainedRefused extends Error {
 	}
 }
 
-/** The keyed incarnation of a body: its exact key and its first stored record (the header), digested. */
-function keyedIncarnation(key: string, text: string): string {
-	const end = text.indexOf("\n");
-	const header = end < 0 ? text : text.slice(0, end + 1);
-	return createHash("sha256").update(key).update("\0").update(header).digest("hex").slice(0, 32);
-}
-
 /** `bytes` split into parts of at most {@link PART_BYTES}, each ending on a UTF-8 character boundary. */
 function partsOf(bytes: Uint8Array): { start: number; content: string }[] {
 	const parts: { start: number; content: string }[] = [];
@@ -82,10 +77,10 @@ class SqlTreeAdapter implements TreeAdapter {
 	/** Root keys this client has seen a record for, with their tree IDs: chain candidates, never authority. */
 	readonly #roots = new Map<string, string>();
 
-	constructor(ns: KeyedJournalNs) {
+	constructor(ns: KeyedJournalNs, sql: SqlTreeBackend) {
 		this.#ns = ns;
-		this.#sql = ns.tree;
-		this.namespace = ns.tree.namespace;
+		this.#sql = sql;
+		this.namespace = sql.namespace;
 	}
 
 	/** `template` with `@name` rendered as the dialect's placeholders, and its values in binding order. */
@@ -134,27 +129,8 @@ class SqlTreeAdapter implements TreeAdapter {
 		return key;
 	}
 
-	/**
-	 * Innermost first: each root key `<stem>.jsonl` whose stem plus "/" starts `key` and that the local index holds
-	 * or this client saw a record for. A candidate the local index has not loaded makes the chain unknown: an
-	 * unloaded root is never read as absent, so a managed child is never classified standalone by omission.
-	 */
 	chainOf(key: string): readonly ScopeChainEntry[] | Unknown {
-		const failed = this.#failedRead(key);
-		if (failed) return failed;
-		const chain: ScopeChainEntry[] = [];
-		for (let index = key.length - 1; index > 0; index--) {
-			if (key[index] !== "/") continue;
-			const rootKey = `${key.slice(0, index)}.jsonl`;
-			const treeId = this.#roots.get(rootKey);
-			const presence = this.#ns.presence(rootKey);
-			if (presence === "unknown" && treeId === undefined) {
-				return unknown(`the local index has not loaded ${rootKey}`, key);
-			}
-			if (presence === "absent" && treeId === undefined) continue;
-			chain.push(treeId ? { rootKey, treeId } : { rootKey });
-		}
-		return chain;
+		return this.#failedRead(key) ?? keyedChain(this.#ns, this.#roots, key);
 	}
 
 	async readTree(rootKey: string) {
@@ -316,28 +292,8 @@ class SqlTreeAdapter implements TreeAdapter {
 	}): Promise<MemberListing | Unknown> {
 		const failed = this.#failedRead("listing");
 		if (failed) return failed;
-		// The store reads a key prefix by its range: a directory and its separator, or a file-name prefix in one.
-		const prefixes = [...request.prefixes, ...request.dirs.map(dir => (dir.endsWith("/") ? dir : `${dir}/`))];
 		try {
-			const keys = await this.#ns.listStored({ dirs: prefixes, paths: request.exactKeys });
-			const members: MemberListing["members"][number][] = [];
-			const unreadable: string[] = [];
-			for (const key of [...new Set(keys)].sort()) {
-				const listed = request.exactKeys.includes(key) || prefixes.some(prefix => key.startsWith(prefix));
-				if (!listed) continue;
-				if (key.endsWith(".jsonl.gz")) {
-					members.push({ key, form: "archive" });
-				} else if (key.endsWith(".jsonl")) {
-					const text = await this.#ns.readStored(key);
-					if (text === undefined) {
-						unreadable.push(key);
-						continue;
-					}
-					const sessionId = sessionIdOfText(text);
-					members.push({ key, form: "live", ...(sessionId ? { sessionId } : {}) });
-				}
-			}
-			return { members, unreadable };
+			return await keyedMembers(this.#ns, request);
 		} catch (error) {
 			return this.#problem("listing", error);
 		}
@@ -573,10 +529,10 @@ class SqlTreeAdapter implements TreeAdapter {
 const stores = new WeakMap<KeyedJournalNs, TreeStore>();
 
 /** The tree store of one SQL session store: every handle on the store shares it. */
-export function sqlTreeStore(ns: KeyedJournalNs): TreeStore {
+export function sqlTreeStore(ns: KeyedJournalNs, sql: SqlTreeBackend): TreeStore {
 	let store = stores.get(ns);
 	if (!store) {
-		store = storeOf(new SqlTreeAdapter(ns));
+		store = storeOf(new SqlTreeAdapter(ns, sql));
 		stores.set(ns, store);
 	}
 	return store;

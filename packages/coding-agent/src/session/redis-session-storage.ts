@@ -61,6 +61,92 @@ export interface RedisSessionStorageOptions {
 	scanCount?: number;
 }
 
+/** What a journal-ns tree script answers (see `TREE_CAS_SCRIPT` and `COMMIT_MUTATION_SCRIPT`). */
+export type RedisTreeReply =
+	| {
+			readonly kind: "ok";
+			readonly trees: readonly string[];
+			readonly receipts: readonly string[];
+			/** A mutation commit: the body's byte length after it. */
+			readonly length?: number;
+	  }
+	| { readonly kind: "undeclared"; readonly keys: readonly string[] }
+	| { readonly kind: "stale"; readonly key: string; readonly expected: string; readonly found: string }
+	| { readonly kind: "moved" };
+
+/** A journal-ns tree script's call: its writes, and the keys a pending intent named that it declares too. */
+export interface RedisTreeCas {
+	readonly operationId: string;
+	/** Each record's expected revision (-1: read only) and next record ("" deletes it, "=" keeps it). */
+	readonly trees: readonly { readonly rootKey: string; readonly expected: number; readonly next: string }[];
+	/** Each child slot's next capability state ("" keeps it). */
+	readonly receipts: readonly { readonly key: string; readonly next: string }[];
+	readonly extra: readonly string[];
+}
+
+/** A managed child's (or a standalone key's) body mutation as one script (see `COMMIT_MUTATION_SCRIPT`). */
+export interface RedisTreeMutation {
+	readonly path: string;
+	readonly line: string;
+	readonly chain: readonly { readonly rootKey: string; readonly expected: number }[];
+	readonly tree?: { readonly rootKey: string; readonly expected: number; readonly next: string };
+	/** The child's capability state as the L1 check read it ("" for none). */
+	readonly capability: string;
+	readonly predecessor: { readonly length: number; readonly generation: string };
+	readonly mutationId: string;
+	readonly receipt: string;
+	/** The capability state to record ("" for none). */
+	readonly admitted: string;
+	readonly extra: readonly string[];
+}
+
+/**
+ * What `RedisSessionStorageBackend.journalNs()` hands the tree ledger's Redis adapter (`journal-ns/tree/redis-store.ts`):
+ * the namespace and the tree scripts. Keys: `<prefix>tree:<root key>` (a record), `<prefix>receipt:<key>` (a hash of
+ * `pending`, `settled` and `capability`), `<prefix>retained:<id>` and `<prefix>retained-refs:<id>`, and the hash
+ * `<prefix>tree-intents` of the pending writes of each multi-key script.
+ */
+export interface RedisTreeBackend {
+	readonly kind: "redis";
+	readonly namespace: { readonly kind: "redis"; readonly database: string; readonly prefix: string };
+	treeKey(rootKey: string): string;
+	treeCas(input: RedisTreeCas): Promise<RedisTreeReply>;
+	retainedPut(objectId: string, meta: string, text: string): Promise<boolean>;
+	retainedRead(objectId: string): Promise<{ readonly meta: string; readonly text: string } | undefined>;
+	retainedRef(objectId: string, op: "add" | "remove" | "retire", meta: string, holder: string): Promise<string[]>;
+	/** The body at `path` and its write generation, the generation read first (a write between makes them disagree). */
+	bodyWithGeneration(path: string): Promise<{ readonly text: string; readonly generation: string } | undefined>;
+	commitMutation(input: RedisTreeMutation, mtimeMs: number): Promise<RedisTreeReply>;
+	receipt(path: string): Promise<{ readonly pending?: string; readonly settled?: string }>;
+}
+
+let treeFault = "";
+
+/** Tests only: make every tree script fail at `step` (after the writes before it) until it is cleared. */
+export function __setRedisTreeFaultForTests(step: string | undefined): void {
+	treeFault = step ?? "";
+}
+
+/** A tree script's reply as {@link RedisTreeReply}; `trees` and `receipts` are the counts an "ok" reply holds. */
+function treeReply(reply: unknown, trees: number, receipts: number): RedisTreeReply {
+	if (!Array.isArray(reply)) throw new Error(`a tree script answered ${JSON.stringify(reply)}`);
+	const [kind, ...rest] = reply.map(item => (item === null || item === false ? "" : String(item)));
+	switch (kind) {
+		case "ok":
+			return trees + receipts > 0 || rest.length === 0
+				? { kind, trees: rest.slice(0, trees), receipts: rest.slice(trees, trees + receipts) }
+				: { kind, trees: [], receipts: [], length: Number(rest[0]) };
+		case "undeclared":
+			return { kind, keys: rest };
+		case "stale":
+			return { kind, key: rest[0] ?? "", expected: rest[1] ?? "", found: rest[2] ?? "" };
+		case "moved":
+			return { kind };
+		default:
+			throw new Error(`a tree script answered ${JSON.stringify(reply)}`);
+	}
+}
+
 const DEFAULT_PREFIX = "omp:sessions:";
 const DEFAULT_SCAN_COUNT = 500;
 /** Bytes of each part a streamed full write appends to its staging key. */
@@ -776,6 +862,196 @@ if ARGV[6] ~= "" then
 	redis.call("HSET", KEYS[3], SPEND .. ARGV[2], ARGV[6] .. " " .. token .. " " .. ARGV[3])
 end
 return {grown, INDEXED and 1 or 0}`;
+
+// The tree scripts' shared part. ARGV[1] is the fault step a test names (`__setRedisTreeFaultForTests`; "" for none):
+// the script fails with OMP_TREE_FAULT at that step, after the writes before it, as a script error does (Redis does
+// not roll a script's earlier writes back). `resolve` rolls forward every pending intent of the tree-intents hash
+// `intents` that names a key this call declared, before the script reads anything; one that also names a key the
+// call did not declare is answered with the keys to declare, and nothing is written.
+const TREE_COMMON = `local FAULT = ARGV[1]
+local function step(name)
+	if FAULT == name then error({err = "OMP_TREE_FAULT " .. name}) end
+end
+local function apply(w)
+	if w.op == "set" then
+		redis.call("SET", w.key, w.value)
+	elseif w.op == "del" then
+		redis.call("DEL", w.key)
+	else
+		redis.call("HSET", w.key, w.field, w.value)
+	end
+end
+local function resolve(intents)
+	local declared = {}
+	for i = 1, #KEYS do declared[KEYS[i]] = true end
+	local all = redis.call("HGETALL", intents)
+	local missing, todo = {}, {}
+	for i = 1, #all, 2 do
+		local writes = cjson.decode(all[i + 1])
+		local touches, whole = false, true
+		for _, w in ipairs(writes) do
+			if declared[w.key] then touches = true else whole = false end
+		end
+		if touches and whole then
+			todo[#todo + 1] = {all[i], writes}
+		elseif touches then
+			for _, w in ipairs(writes) do
+				if not declared[w.key] then missing[#missing + 1] = w.key end
+			end
+		end
+	end
+	if #missing > 0 then return missing end
+	for _, t in ipairs(todo) do
+		for _, w in ipairs(t[2]) do apply(w) end
+		redis.call("HDEL", intents, t[1])
+	end
+	return nil
+end
+local function revision_of(value)
+	if not value then return 0 end
+	return tonumber(cjson.decode(value).revision)
+end
+local function commit_writes(intents, id, writes)
+	if #writes == 0 then return end
+	step("before-intent")
+	redis.call("HSET", intents, id, cjson.encode(writes))
+	step("after-intent")
+	for index, w in ipairs(writes) do
+		apply(w)
+		if index == 1 then step("after-first-update") end
+	end
+	step("after-updates")
+	redis.call("HDEL", intents, id)
+end`;
+
+// KEYS[1] is the tree-intents hash, then NT tree record keys, NR receipt hashes and NX keys only declared (named by a
+// pending intent). ARGV[1] the fault step, ARGV[2] the operation ID, ARGV[3..5] NT, NR and NX; per tree key its
+// expected revision (-1: read only) and its next record ("" deletes it, "=" keeps it); per receipt its next
+// capability state ("" keeps it). A capability state of another producer's live capability is kept. Returns
+// {"undeclared", keys...}, {"stale", key, expected, found}, or {"ok", each tree record ("" when missing), each
+// receipt's capability ("" when none)} after the writes. A call with no writes is the tree's read.
+const TREE_CAS_SCRIPT = `-- OMP_TREE_CAS
+${TREE_COMMON}
+local NT, NR = tonumber(ARGV[3]), tonumber(ARGV[4])
+local missing = resolve(KEYS[1])
+if missing then return {"undeclared", unpack(missing)} end
+for i = 1, NT do
+	local expected = tonumber(ARGV[4 + 2 * i])
+	local found = revision_of(redis.call("GET", KEYS[1 + i]))
+	if expected >= 0 and found ~= expected then
+		return {"stale", KEYS[1 + i], tostring(expected), tostring(found)}
+	end
+end
+local writes = {}
+for i = 1, NT do
+	local next = ARGV[5 + 2 * i]
+	if next == "" then
+		writes[#writes + 1] = {op = "del", key = KEYS[1 + i]}
+	elseif next ~= "=" then
+		writes[#writes + 1] = {op = "set", key = KEYS[1 + i], value = next}
+	end
+end
+for j = 1, NR do
+	local next = ARGV[5 + 2 * NT + j]
+	if next ~= "" then
+		local held = redis.call("HGET", KEYS[1 + NT + j], "capability")
+		local kept = false
+		if held then
+			local h, n = cjson.decode(held), cjson.decode(next)
+			kept = h.capabilityId ~= n.capabilityId and h.state == "admitted"
+		end
+		if not kept then writes[#writes + 1] = {op = "hset", key = KEYS[1 + NT + j], field = "capability", value = next} end
+	end
+end
+commit_writes(KEYS[1], ARGV[2], writes)
+local reply = {"ok"}
+for i = 1, NT do reply[#reply + 1] = redis.call("GET", KEYS[1 + i]) or "" end
+for j = 1, NR do reply[#reply + 1] = redis.call("HGET", KEYS[1 + NT + j], "capability") or "" end
+return reply`;
+
+// The append's script body with its keys and arguments renamed AK and AA, so a tree script can run it as a function
+// over the slices of its own KEYS and ARGV that are the append's.
+const APPEND_BODY = APPEND_SCRIPT.slice(APPEND_SCRIPT.indexOf("\n") + 1)
+	.replace(/\bKEYS\b/g, "AK")
+	.replace(/\bARGV\b/g, "AA");
+
+// KEYS: the append's keys (its base four, then, while it keeps the index, the derived keys and the mark), the
+// tree-intents hash, the child's receipt hash, the NC chain record keys, the tree write's record key (NW = 1), then
+// NX keys only declared (named by a pending intent). ARGV[1] the fault step, ARGV[2..4] NX, NC and NW, ARGV[5] the
+// mutation ID, ARGV[6] the capability state the L1 check read ("" for none), ARGV[7] and ARGV[8] the predecessor's
+// byte length and write generation ("" for none; see HELD_TOKEN), ARGV[9] the settled receipt, ARGV[10] the
+// capability state to record ("" for none); then each chain record's revision, the tree write's revision and next
+// record ("" deletes it), and the append's six arguments (see APPEND_SCRIPT). After every pending intent naming its
+// keys is rolled forward: each chain record and the capability state must be as the L1 check read them, and the
+// body the predecessor (its length and its generation). The receipt is pending before the append and settled after
+// the tree write, so a script that fails between leaves it pending. Returns {"undeclared", keys...}, {"stale", key,
+// expected, found}, {"moved"}, or {"ok", the body's byte length}, each with the mark last (see indexMode), as every
+// write script's reply ends.
+const COMMIT_MUTATION_SCRIPT = `-- OMP_COMMIT_MUTATION
+${TREE_COMMON}
+local NX, NC, NW = tonumber(ARGV[2]), tonumber(ARGV[3]), tonumber(ARGV[4])
+local NA = #KEYS - 2 - NC - NW - NX
+local INTENTS, RECEIPT = KEYS[NA + 1], KEYS[NA + 2]
+local AK, AA = {}, {}
+for i = 1, NA do AK[i] = KEYS[i] end
+for i = 1, 6 do AA[i] = ARGV[10 + NC + 2 * NW + i] end
+local MARK = 0
+if NA > 4 and redis.call("GET", AK[NA]) then MARK = 1 end
+local missing = resolve(INTENTS)
+if missing then
+	missing[#missing + 1] = MARK
+	return {"undeclared", unpack(missing)}
+end
+for i = 1, NC + NW do
+	local expected = tonumber(ARGV[10 + i])
+	local found = revision_of(redis.call("GET", KEYS[NA + 2 + i]))
+	if found ~= expected then return {"stale", KEYS[NA + 2 + i], tostring(expected), tostring(found), MARK} end
+end
+if (redis.call("HGET", RECEIPT, "capability") or "") ~= ARGV[6] then return {"stale", RECEIPT, "", "", MARK} end
+if redis.call("STRLEN", AK[1]) ~= tonumber(ARGV[7]) or (redis.call("HGET", AK[3], AA[2]) or "") ~= ARGV[8] then
+	return {"moved", MARK}
+end
+redis.call("HSET", RECEIPT, "pending", ARGV[5])
+step("after-pending")
+local function append_body()
+${APPEND_BODY}
+end
+local appended = append_body()
+step("after-body")
+if NW == 1 then
+	local next = ARGV[10 + NC + 2]
+	if next == "" then redis.call("DEL", KEYS[NA + 3 + NC]) else redis.call("SET", KEYS[NA + 3 + NC], next) end
+end
+if ARGV[10] ~= "" then redis.call("HSET", RECEIPT, "capability", ARGV[10]) end
+redis.call("HSET", RECEIPT, "settled", ARGV[9])
+redis.call("HDEL", RECEIPT, "pending")
+return {"ok", appended[1], appended[2]}`;
+
+// KEYS[1] is a retained object's hash. ARGV[1] its identity (origin key, incarnation, record boundary and proof),
+// ARGV[2] its text. Writes both fields at once, only when the object is new; returns 1, or 0 when it exists.
+const RETAINED_PUT_SCRIPT = `-- OMP_RETAINED_PUT
+if redis.call("EXISTS", KEYS[1]) == 1 then return 0 end
+redis.call("HSET", KEYS[1], "meta", ARGV[1], "text", ARGV[2])
+return 1`;
+
+// KEYS[1] is a retained object's hash, KEYS[2] its references (a hash of holders). ARGV[1] the operation ("add",
+// "remove", "retire"), ARGV[2] the identity the reference names, ARGV[3] the holder. An addition or a retirement
+// needs the object with exactly that identity ({"missing"} otherwise); a retirement needs no holder ({"referenced",
+// holders...} otherwise) and removes the object.
+const RETAINED_REF_SCRIPT = `-- OMP_RETAINED_REF
+if ARGV[1] == "remove" then
+	redis.call("HDEL", KEYS[2], ARGV[3])
+	return {"removed"}
+end
+if redis.call("HGET", KEYS[1], "meta") ~= ARGV[2] then return {"missing"} end
+if ARGV[1] == "add" then
+	redis.call("HSET", KEYS[2], ARGV[3], "1")
+	return {"added"}
+end
+local holders = redis.call("HKEYS", KEYS[2])
+if #holders > 0 then return {"referenced", unpack(holders)} end
+redis.call("DEL", KEYS[1])
+return {"retired"}`;
 
 // KEYS[1] is the meta hash, KEYS[2] the title hash, KEYS[3] the generation
 // hash and KEYS[4] the file key; a wide call also declares the derived keys
@@ -2587,5 +2863,104 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 	/** The derived keys and the mark, in the order every script that keeps them takes them. */
 	#indexKeys(): string[] {
 		return [this.#idsKey(), this.#idOrderKey(), this.#pathsKey(), this.#sizesKey(), this.#markKey()];
+	}
+
+	/** {@link SessionStorageBackend.journalNs}: the tree ledger's keys and scripts under this store's prefix. */
+	journalNs(): RedisTreeBackend {
+		const prefix = this.#prefix;
+		const client = this.#client;
+		const intents = `${prefix}tree-intents`;
+		const treeKey = (rootKey: string) => `${prefix}tree:${rootKey}`;
+		const receiptKey = (path: string) => `${prefix}receipt:${path}`;
+		const retainedKey = (objectId: string) => `${prefix}retained:${objectId}`;
+		const strings = (reply: unknown): string[] => (Array.isArray(reply) ? reply.map(String) : []);
+		return {
+			kind: "redis",
+			namespace: { kind: "redis", database: "", prefix },
+			treeKey,
+			async treeCas(input) {
+				const keys = [
+					intents,
+					...input.trees.map(tree => treeKey(tree.rootKey)),
+					...input.receipts.map(receipt => receiptKey(receipt.key)),
+					...input.extra,
+				];
+				const argv = [
+					treeFault,
+					input.operationId,
+					String(input.trees.length),
+					String(input.receipts.length),
+					String(input.extra.length),
+					...input.trees.flatMap(tree => [String(tree.expected), tree.next]),
+					...input.receipts.map(receipt => receipt.next),
+				];
+				const reply = await client.send("EVAL", [TREE_CAS_SCRIPT, String(keys.length), ...keys, ...argv]);
+				return treeReply(reply, input.trees.length, input.receipts.length);
+			},
+			async retainedPut(objectId, meta, text) {
+				const reply = await client.send("EVAL", [RETAINED_PUT_SCRIPT, "1", retainedKey(objectId), meta, text]);
+				return Number(reply) === 1;
+			},
+			async retainedRead(objectId) {
+				const stored = await client.hgetall(retainedKey(objectId));
+				return stored.meta === undefined || stored.text === undefined
+					? undefined
+					: { meta: stored.meta, text: stored.text };
+			},
+			async retainedRef(objectId, op, meta, holder) {
+				const keys = [retainedKey(objectId), `${prefix}retained-refs:${objectId}`];
+				return strings(await client.send("EVAL", [RETAINED_REF_SCRIPT, "2", ...keys, op, meta, holder]));
+			},
+			bodyWithGeneration: async path => {
+				const generation = await client.send("HGET", [this.#generationKey(), path]);
+				const text = await client.get(this.#fileKey(path));
+				return text === null ? undefined : { text, generation: typeof generation === "string" ? generation : "" };
+			},
+			commitMutation: async (input, mtimeMs) => {
+				const base = [this.#fileKey(input.path), this.#metaKey(), this.#generationKey(), this.#titleMetaKey()];
+				const tail = [
+					intents,
+					receiptKey(input.path),
+					...input.chain.map(entry => treeKey(entry.rootKey)),
+					...(input.tree ? [treeKey(input.tree.rootKey)] : []),
+					...input.extra,
+				];
+				const argv = [
+					treeFault,
+					String(input.extra.length),
+					String(input.chain.length),
+					input.tree ? "1" : "0",
+					input.mutationId,
+					input.capability,
+					String(input.predecessor.length),
+					input.predecessor.generation,
+					input.receipt,
+					input.admitted,
+					...input.chain.map(entry => String(entry.expected)),
+					...(input.tree ? [String(input.tree.expected), input.tree.next] : []),
+					input.line,
+					input.path,
+					String(mtimeMs),
+					crypto.randomUUID(),
+					storedSessionId(input.line) ?? "",
+					"",
+				];
+				const { reply } = await this.#write(
+					COMMIT_MUTATION_SCRIPT,
+					[...base, ...this.#indexKeys(), ...tail],
+					[...base, ...tail],
+					argv,
+				);
+				// The reply's last element is the mark (#write reads it).
+				return treeReply(Array.isArray(reply) ? reply.slice(0, -1) : reply, 0, 0);
+			},
+			async receipt(path) {
+				const stored = await client.hgetall(receiptKey(path));
+				return {
+					...(stored.pending === undefined ? {} : { pending: stored.pending }),
+					...(stored.settled === undefined ? {} : { settled: stored.settled }),
+				};
+			},
+		};
 	}
 }

@@ -4,9 +4,10 @@
  * guarded commit: file under the gates of every directory it names, memory in one synchronous update, SQL in one
  * transaction, Redis in one script.
  */
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { isRefusal, type NsRefusal, type Unknown } from "../errors";
 import type { ByteProof } from "../proof";
+import type { RedisTreeBackend } from "../../redis-session-storage";
 import type { SqlTreeBackend } from "../../sql-session-storage";
 import type {
 	CapabilityState,
@@ -21,7 +22,7 @@ import type {
 } from "./types";
 
 /** A keyed session store's tree ledger backend (`SessionStorageBackend.journalNs()`). */
-export type KeyedTreeBackend = SqlTreeBackend;
+export type KeyedTreeBackend = SqlTreeBackend | RedisTreeBackend;
 
 /**
  * What `IndexedSessionStorage.journalNsBackend()` hands a keyed adapter: the backend's tree ledger, the store's local
@@ -35,6 +36,79 @@ export interface KeyedJournalNs {
 	readStored(key: string): Promise<string | undefined>;
 	/** The keys the backend holds under each of `dirs` (any depth) and among `paths`. */
 	listStored(scope: { readonly dirs: readonly string[]; readonly paths: readonly string[] }): Promise<string[]>;
+	/**
+	 * Run `work`, a mutation commit on `key` as the backend's own script, in `key`'s write order after every write
+	 * queued on it, with a new mtime; when it reports the size it committed, the local index takes it.
+	 */
+	commit<T>(
+		key: string,
+		work: (mtimeMs: number) => Promise<{ readonly result: T; readonly size?: number }>,
+	): Promise<T>;
+}
+
+/** The keyed incarnation of a body: its exact key and its first stored record (the header), digested. */
+export function keyedIncarnation(key: string, text: string): string {
+	const end = text.indexOf("\n");
+	const header = end < 0 ? text : text.slice(0, end + 1);
+	return createHash("sha256").update(key).update("\0").update(header).digest("hex").slice(0, 32);
+}
+
+/**
+ * A keyed store's scope chain of `key`, innermost first: each root key `<stem>.jsonl` whose stem plus "/" starts
+ * `key` and that the local index holds or that `seen` (the roots this client read a record of, with their tree IDs)
+ * names. A candidate the local index has not loaded makes the chain unknown: an unloaded root is never read as
+ * absent, so a managed child is never classified standalone by omission.
+ */
+export function keyedChain(
+	ns: KeyedJournalNs,
+	seen: ReadonlyMap<string, string>,
+	key: string,
+): ScopeChainEntry[] | Unknown {
+	const chain: ScopeChainEntry[] = [];
+	for (let index = key.length - 1; index > 0; index--) {
+		if (key[index] !== "/") continue;
+		const rootKey = `${key.slice(0, index)}.jsonl`;
+		const treeId = seen.get(rootKey);
+		const presence = ns.presence(rootKey);
+		if (presence === "unknown" && treeId === undefined) {
+			return unknown(`the local index has not loaded ${rootKey}`, key);
+		}
+		if (presence === "absent" && treeId === undefined) continue;
+		chain.push(treeId ? { rootKey, treeId } : { rootKey });
+	}
+	return chain;
+}
+
+/** A keyed store's members under `request`, each live journal with the session ID its header names. */
+export async function keyedMembers(
+	ns: KeyedJournalNs,
+	request: {
+		readonly prefixes: readonly string[];
+		readonly exactKeys: readonly string[];
+		readonly dirs: readonly string[];
+	},
+): Promise<MemberListing> {
+	// The store reads a key prefix by its range: a directory and its separator, or a file-name prefix in one.
+	const prefixes = [...request.prefixes, ...request.dirs.map(dir => (dir.endsWith("/") ? dir : `${dir}/`))];
+	const keys = await ns.listStored({ dirs: prefixes, paths: request.exactKeys });
+	const members: MemberListing["members"][number][] = [];
+	const unreadable: string[] = [];
+	for (const key of [...new Set(keys)].sort()) {
+		const listed = request.exactKeys.includes(key) || prefixes.some(prefix => key.startsWith(prefix));
+		if (!listed) continue;
+		if (key.endsWith(".jsonl.gz")) {
+			members.push({ key, form: "archive" });
+		} else if (key.endsWith(".jsonl")) {
+			const text = await ns.readStored(key);
+			if (text === undefined) {
+				unreadable.push(key);
+				continue;
+			}
+			const sessionId = sessionIdOfText(text);
+			members.push({ key, form: "live", ...(sessionId ? { sessionId } : {}) });
+		}
+	}
+	return { members, unreadable };
 }
 
 /** The session ID a journal's first line names, if it is a session header. */
