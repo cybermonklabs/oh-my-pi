@@ -14,7 +14,7 @@
  * malformed answer, abort, timeout); the caller treats both as "do not arm".
  */
 import type { AgentMessage, AgentTelemetryConfig } from "@oh-my-pi/pi-agent-core";
-import { type ChoiceAnswer, judgeQuestions } from "@oh-my-pi/pi-ai";
+import { type ChoiceAnswer, type DispatchHold, judgeQuestions } from "@oh-my-pi/pi-ai";
 import { titleTextFromSkillPrompt } from "@oh-my-pi/pi-tui/chat/skill-title-input";
 import { textContent } from "@oh-my-pi/pi-tui/chat/transcript-entry";
 import { assistantText } from "@oh-my-pi/pi-tui/overlays/copy-targets";
@@ -63,6 +63,8 @@ export interface ClassifyAutoPrewalkDeps {
 	signal?: AbortSignal;
 	onUsage?: (usage: JudgmentUsage) => void;
 	telemetry?: AgentTelemetryConfig;
+	/** The caller's hold on each request the judgment sends, read where it goes on the wire (`JudgeOptions`). */
+	beforeDispatch?: DispatchHold;
 }
 
 /** Text of a user-authored request: a typed prompt or a user-invoked skill, never an injected or agent-attributed one. */
@@ -137,7 +139,10 @@ export async function classifyAutoPrewalk(
 		cache: sharedJudgmentCache(),
 	});
 	const timeout = AbortSignal.timeout(AUTO_PREWALK_TIMEOUT_MS);
-	const options = { signal: deps.signal ? AbortSignal.any([deps.signal, timeout]) : timeout };
+	const options = {
+		signal: deps.signal ? AbortSignal.any([deps.signal, timeout]) : timeout,
+		beforeDispatch: deps.beforeDispatch,
+	};
 	// The cached execution chain can lag the fresh gate after credentials or discovery change.
 	const { answers } = await judge.withCandidate((candidate, kind) => {
 		if (kind !== "native") throw new Error("auto-prewalk: the judge role has no native backend");

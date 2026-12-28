@@ -13,6 +13,7 @@ import {
 	type Api,
 	type AssistantMessage,
 	completeSimple,
+	type DispatchHold,
 	type Message,
 	type Model,
 	retryTransientCompletion,
@@ -231,6 +232,8 @@ export type TitleUsageReporter = (message: AssistantMessage) => void;
  *   OAuth credential should seed an isolated title-request session.
  * @param onUsage Optional reporter for every title attempt the provider billed,
  *   so the caller can record its usage on the session's cost ledger.
+ * @param beforeDispatch Optional caller hold on each provider request, read where it goes on the wire after the
+ *   pause gate (a session's request census). A local title model sends no provider request and never asks it.
  */
 export async function generateSessionTitle(
 	firstMessage: string,
@@ -243,6 +246,7 @@ export async function generateSessionTitle(
 	signal?: AbortSignal,
 	credentialSourceSessionId?: string,
 	onUsage?: TitleUsageReporter,
+	beforeDispatch?: DispatchHold,
 ): Promise<string | null> {
 	// Defer titling for greetings / acknowledgements / empty input. The default
 	// tiny title model can't reliably decline trivial input, so this happens
@@ -272,6 +276,7 @@ export async function generateSessionTitle(
 			titleSystemPrompt,
 			credentialSourceSessionId,
 			onUsage,
+			beforeDispatch,
 		);
 	}
 
@@ -355,6 +360,7 @@ async function generateTitleOnlineWithModels(
 	customSystemPrompt?: string,
 	credentialSourceSessionId?: string,
 	onUsage?: TitleUsageReporter,
+	beforeDispatch?: DispatchHold,
 ): Promise<string | null> {
 	const titleSystemPrompt = customSystemPrompt?.trim() || undefined;
 	// The model is always asked to wrap the title in `<title>...</title>` and
@@ -486,7 +492,7 @@ async function generateTitleOnlineWithModels(
 							// this one, a thinking-loop re-sample, an attempt with a
 							// rotated credential — holds here, immediately before the
 							// transport, where no credential or header await follows.
-							beforeDispatch: agentPauseGate.dispatchHold(signal),
+							beforeDispatch: agentPauseGate.dispatchHold(signal, beforeDispatch),
 							signal,
 							retryRateLimits: nextModelUsable ? false : undefined,
 						},

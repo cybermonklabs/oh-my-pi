@@ -130,6 +130,7 @@ import type { CompactionEntry, SessionEntry } from "./session-entries";
 import { formatSessionHistoryMarkdown } from "./session-history-format";
 import type { SessionManager } from "./session-manager";
 import { buildSessionMetadata } from "./session-metadata";
+import { censusDispatchHold, type SessionRequestTicket } from "./session-request-census";
 import type { YieldQueue } from "./yield-queue";
 
 import {
@@ -591,6 +592,13 @@ export interface SessionAdvisorsHost {
 	restrictOAuthAccounts(providerSessionId: string): void;
 	/** Whether the owning session is the top-level main session or a spawned subagent (`"main"` when omitted). */
 	agentKind?(): "main" | "sub";
+	/**
+	 * The session's request builder for the primary history the advisors read now (`advisor`): the ticket their
+	 * requests show the census. Throws while the history lacks a committed transition (`session-request-census.ts`).
+	 */
+	requestTicket(): SessionRequestTicket;
+	/** The session's census at one of the advisors' provider calls: throws before anything is sent. */
+	admitProviderCall(ticket: unknown, call: string): void;
 }
 
 /**
@@ -679,6 +687,12 @@ export class SessionAdvisors {
 	#advisorInterruptImmuneTurnStart: number | undefined;
 	#pendingAdvisorCardEvents = new Set<Promise<void>>();
 	#advisorYieldQueueUnsubscribe: (() => void) | undefined;
+	/**
+	 * The request builder's ticket for the primary history the advisors read last (at a build or a primary turn
+	 * boundary): every advisor provider call shows it to the census. Undefined while the builder refused the latest
+	 * read; a stale mark after it voids it, so a review of a history a committed transition replaced sends nothing.
+	 */
+	#requestTicket: SessionRequestTicket | undefined;
 
 	constructor(host: SessionAdvisorsHost, options: SessionAdvisorsOptions) {
 		this.#host = host;
@@ -736,8 +750,11 @@ export class SessionAdvisors {
 			const defaultReviewInterval =
 				Number.isFinite(configuredInterval) && configuredInterval >= 1 ? Math.trunc(configuredInterval) : 1;
 			let scheduledAdvisors: ActiveAdvisor[] | undefined;
+			// The boundary's history is read through the request builder: one it refuses (a transition at this boundary
+			// committed and failed its install) is not captured, and no review is scheduled on it.
+			const readable = this.#advisors.length > 0 && this.#takeRequestTicket();
 			for (const advisor of this.#advisors) {
-				if (advisor.runtime.disposed) continue;
+				if (advisor.runtime.disposed || !readable) continue;
 				// Every advisor captures this boundary's delta now, while it matches
 				// what the primary saw: the per-turn prune that runs right after this
 				// callback may elide its tool results before a later review renders
@@ -790,6 +807,24 @@ export class SessionAdvisors {
 			// keeps them from steering finished work — only a note at or above
 			// `advisor.continueSeverity` may still request a continuation.
 			if (!terminalBoundary) this.#terminalUnwindActive = false;
+		}
+	}
+
+	/**
+	 * Read the primary history the advisors review through the session's request builder: its ticket is what every
+	 * advisor request shows the census until the next read. False, and no ticket, when the builder refused: the history
+	 * lacks a committed transition, and the advisors' requests are refused until a read after a rebuild.
+	 */
+	#takeRequestTicket(): boolean {
+		try {
+			this.#requestTicket = this.#host.requestTicket();
+			return true;
+		} catch (error) {
+			this.#requestTicket = undefined;
+			logger.debug("advisor: the primary history cannot be read", {
+				error: error instanceof Error ? error.message : String(error),
+			});
+			return false;
 		}
 	}
 
@@ -1357,6 +1392,8 @@ export class SessionAdvisors {
 		if (this.#host.isDisposed()) return false;
 		if (this.#advisors.length > 0) return true;
 		if (!this.#advisorEnabled) return false;
+		// A build reads the primary history (a seed reads its length, a first review all of it).
+		this.#takeRequestTicket();
 
 		// Rebuild the status map from scratch so removed/renamed advisors don't
 		// leave stale entries. #resolveAdvisorRuntimeDescriptors populates every
@@ -1788,6 +1825,10 @@ export class SessionAdvisors {
 			advisorAgent.setRouteHook(
 				request => this.#chooseAdvisorRoute(advisorRef, request),
 				change => this.#installAdvisorRoute(advisorRef, change),
+			);
+			// The census at each advisor provider call: it shows the ticket of the history the advisors read last.
+			advisorAgent.setProviderCallGuard(() =>
+				this.#host.admitProviderCall(this.#requestTicket, "An advisor's request"),
 			);
 			this.#refreshAdvisorProviderIdentity(advisorRef);
 			this.#attachAdvisorRecorderFeed(advisorRef);
@@ -2925,7 +2966,12 @@ export class SessionAdvisors {
 						codexCompaction,
 						// The advisor's loop holds its own turns at `/pause`, but this
 						// one-shot bypasses it: hold every request the pass sends.
-						beforeDispatch: agentPauseGate.dispatchHold(signal),
+						beforeDispatch: agentPauseGate.dispatchHold(
+							signal,
+							censusDispatchHold(() =>
+								this.#host.admitProviderCall(this.#requestTicket, "An advisor's compaction request"),
+							),
+						),
 					},
 				);
 				break;

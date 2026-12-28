@@ -464,6 +464,17 @@ export interface CacheWarmerDeps {
 }
 
 /**
+ * The host's check of one replay, called synchronously right before {@link CacheWarmerDeps.stream} with the same
+ * arguments ({@link CacheWarmer.providerCallGuard}). It returns the options the replay sends; a throw fails the refresh
+ * with nothing sent.
+ */
+export type CacheWarmProviderCallGuard = (
+	model: Model<Api>,
+	context: Context,
+	options: SimpleStreamOptions,
+) => SimpleStreamOptions;
+
+/**
  * Keeps one prompt cache entry alive by replaying its request before the entry
  * expires. `start` replaces any previous run; warm requests never extend the
  * fixed safety windows.
@@ -486,6 +497,12 @@ export class CacheWarmer {
 	onRefreshStart?: (refresh: CacheWarmingRefreshStart) => void;
 	/** Called exactly once after each onRefreshStart, unless the host cleared it (dispose) while the refresh was in flight. */
 	onRefreshEnd?: (refresh: CacheWarmingRefreshEnd) => void;
+	/**
+	 * Passed by every replay right before it reaches {@link CacheWarmerDeps.stream}, whatever run it replays: a session
+	 * checks there that the replayed request still sends what its journal holds (its request census). A throw fails the
+	 * refresh with nothing sent.
+	 */
+	providerCallGuard?: CacheWarmProviderCallGuard;
 
 	constructor(deps: CacheWarmerDeps) {
 		this.#deps = deps;
@@ -890,7 +907,9 @@ export class CacheWarmer {
 			replayOptions.thinkingBudgets = thinkingBudgets;
 		}
 		try {
-			stream = await this.#deps.stream(run.model, run.context, replayOptions);
+			// The host's check, in the same step as the stream call: a replay it refuses sends nothing.
+			const sent = this.providerCallGuard?.(run.model, run.context, replayOptions) ?? replayOptions;
+			stream = await this.#deps.stream(run.model, run.context, sent);
 		} catch {
 			return undefined;
 		}

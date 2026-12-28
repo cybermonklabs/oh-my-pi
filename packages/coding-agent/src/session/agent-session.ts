@@ -78,6 +78,7 @@ import type {
 	AssistantMessage,
 	CodexCompactionContext,
 	Context,
+	DispatchHold,
 	ImageContent,
 	Judge,
 	Message,
@@ -662,6 +663,7 @@ import { buildSessionMetadata } from "./session-metadata";
 import { SessionProviderBoundary, type SessionProviderBoundaryHost } from "./session-provider-boundary";
 import {
 	carryRequestTicket,
+	censusDispatchHold,
 	SESSION_REQUEST_PATHS,
 	SessionRequestCensus,
 	type SessionRequestPath,
@@ -1470,6 +1472,17 @@ interface PromptCacheArm {
 	readonly tools: AgentTool[];
 	shape: PromptCacheShape;
 	readonly messages: readonly AgentMessage[];
+	/**
+	 * The request builder's ticket for what the request sent (`cache-warm`): a stale mark after it means the next
+	 * request sends the journal's history, not this one, so a replay of it is refused (`#promptCacheChange`).
+	 */
+	readonly ticket: SessionRequestTicket;
+}
+
+/** A title request's conversation text and the request builder's ticket its request shows the census (`replan-title`). */
+interface ConversationTitleRequest {
+	readonly text: string;
+	readonly ticket: SessionRequestTicket;
 }
 
 type QueuedUsagePreflight = {
@@ -4409,9 +4422,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			requestedApiChosen: () => this.#requestedApiChosen,
 			resolveDefaultPrewalk: () => this.#resolveDefaultPrewalk(),
 			resolveAutoPrewalkTarget: warn => this.#resolveAutoPrewalkTarget(warn),
-			classifyAutoPrewalk: (request, signal) =>
-				classifyAutoPrewalk(
-					{ request, history: this.agent.state.messages },
+			// The judgment carries the history's latest request and reply: it reads them from the request builder, and its
+			// transport checks the builder's ticket in the step that sends. Async, so a refusal rejects the judgment.
+			classifyAutoPrewalk: async (request, signal) => {
+				const { messages, ticket } = this.#requestConversation("prewalk-classifier");
+				return classifyAutoPrewalk(
+					{ request, history: messages },
 					{
 						settings: this.settings,
 						registry: this.#modelRegistry,
@@ -4419,8 +4435,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						signal,
 						onUsage: journalJudgmentUsage(this.sessionManager),
 						telemetry: this.agent.telemetry,
+						beforeDispatch: this.#censusHold(ticket, "The auto-prewalk classifier's judgment"),
 					},
-				),
+				);
+			},
 			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
 			setModelTemporary: (model, thinkingLevel, apiChosen) =>
 				this.#selectPrewalkModel(model, thinkingLevel, apiChosen),
@@ -4532,6 +4550,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#recordCacheWarmUsage(message, extensionOverride, refresh);
 			warmer.onRefreshStart = refresh => void this.#emitSessionEvent({ type: "cache_warming_start", ...refresh });
 			warmer.onRefreshEnd = refresh => void this.#emitSessionEvent({ type: "cache_warming_end", ...refresh });
+			// The census of warm replays: each shows the ticket the request builder issued when its request was armed
+			// ({@link startCacheWarming}); one without it, or with one a later stale mark voided, sends nothing.
+			warmer.providerCallGuard = (_model, _context, ticketedOptions) => {
+				const { ticket, options } = takeRequestTicket(ticketedOptions);
+				this.#admitProviderCall(ticket, "A prompt-cache warm replay");
+				return options ?? {};
+			};
 			this.subscribeRunState(state => {
 				if (state === "idle") warmer.onAgentSettled();
 			});
@@ -5309,6 +5334,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			sessionId: () => this.sessionId,
 			restrictOAuthAccounts: providerSessionId => this.#accountPoolScope?.restrict(providerSessionId),
 			agentKind: () => this.#agentKind,
+			requestTicket: () => this.#requestConversation("advisor").ticket,
+			admitProviderCall: (ticket, call) => this.#admitProviderCall(ticket, call),
 		};
 		const sharedTransformProviderContext = config.transformProviderContext;
 		this.#advisors = new SessionAdvisors(advisorsHost, {
@@ -5339,6 +5366,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			extensionRunner: this.#extensionRunner,
 			sideStreamFn: this.#sideStreamFn,
 			requestTicket: path => this.#requestConversation(path).ticket,
+			admitProviderCall: (ticket, call) => this.#admitProviderCall(ticket, call),
 			chooseSideRoute: (models, signal, tried, walk) => this.#chooseSideRoute(models, signal, tried, walk),
 			sideRouteServes: async (models, signal, tried, walk) =>
 				(await this.#router.choose({ ...this.#sideRouteRequest(models, tried, walk), signal })).kind === "model",
@@ -10993,16 +11021,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * A request with another tool choice than the default (a forced turn) is neither recorded nor armed: the arm and
 	 * the entry of the request before it stay, since that entry is the one the next request reads
 	 * ({@link CacheWarmer.start}).
+	 * The request builder issues the arm's `cache-warm` ticket: each replay shows it at its change check
+	 * ({@link #promptCacheChange}) and at the provider (the warmer's provider-call guard), so a stale mark after the
+	 * request was armed stops the warmer, and a replay of the request before a committed transition is never sent.
 	 */
 	startCacheWarming(model: Model, context: Context, options: SimpleStreamOptions): void {
 		const sessionId = this.sessionManager.getSessionId();
+		let messages: readonly AgentMessage[];
+		let ticket: SessionRequestTicket;
+		try {
+			({ messages, ticket } = this.#requestConversation("cache-warm"));
+		} catch {
+			// Stale: the request is no copy of what the journal holds, and the arm before it is void by the same mark.
+			return;
+		}
 		const arm: PromptCacheArm = {
 			sessionId,
 			model,
 			tools: this.agent.state.tools,
 			shape: this.#promptCacheShape(model),
 			// A copy: `/clear` truncates the live array in place, which an alias would follow.
-			messages: this.agent.state.messages.slice(),
+			messages: messages.slice(),
+			ticket,
 		};
 		if (!sendsNonDefaultToolChoice({ model, context, options })) this.#lastRequestArm = arm;
 		const warmer = this.#cacheWarmer;
@@ -11012,16 +11052,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#promptCacheArmSessionId !== sessionId) warmer.cancel();
 		this.#promptCacheArmSessionId = sessionId;
 		const retentionSetting = cfgProvidersCacheRetention.get(this.settings);
-		const warmingOptions = {
-			...options,
-			cacheRetention: options.cacheRetention ?? (retentionSetting === "auto" ? undefined : retentionSetting),
-			// The loop's dispatch hook records what its own request sent (its per-call messages); a refresh is no main
-			// request and leaves that record as the main requests left it.
-			beforeDispatch: undefined,
-		};
-		const dispatched = warmer.start({ model, context, options: warmingOptions }, () =>
-			this.#promptCacheChange(arm.shape, arm.messages),
+		const warmingOptions = carryRequestTicket(
+			{
+				...options,
+				cacheRetention: options.cacheRetention ?? (retentionSetting === "auto" ? undefined : retentionSetting),
+				// The loop's dispatch hook records what its own request sent (its per-call messages); a refresh is no main
+				// request and leaves that record as the main requests left it.
+				beforeDispatch: undefined,
+			},
+			arm.ticket,
 		);
+		const dispatched = warmer.start({ model, context, options: warmingOptions }, () => this.#promptCacheChange(arm));
 		if (!dispatched) return;
 		this.#promptCacheDispatch.set(context, dispatched);
 	}
@@ -11065,11 +11106,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * What the next request would send differently from the one armed with
-	 * `arm` and `armMessages`; undefined while it would read the same prefix.
-	 * Replaying the old shape would keep an entry nobody reads.
+	 * What the next request would send differently from the one `arm` recorded; undefined while it would read the
+	 * same prefix. Replaying the old shape would keep an entry nobody reads. The arm's ticket goes through the census
+	 * first: a stale mark after the arm means the next request sends the journal's history, not the armed one.
 	 */
-	#promptCacheChange(arm: PromptCacheShape, armMessages: readonly AgentMessage[]): PromptCacheChange | undefined {
+	#promptCacheChange(armed: PromptCacheArm): PromptCacheChange | undefined {
+		try {
+			this.#admitProviderCall(armed.ticket, "A prompt-cache warm replay");
+		} catch {
+			return { kind: "history" };
+		}
+		const { shape: arm, messages: armMessages } = armed;
 		const next = this.#promptCacheShape(this.model);
 		if (next.model !== arm.model) return modelCacheChange(arm, next);
 		if (next.thinkingKey !== arm.thinkingKey) {
@@ -11187,10 +11234,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const entry = this.#inferredPromptCacheEntry();
 		if (!entry || entry.change !== undefined || entry.refreshMissed) return undefined;
 		const arm = this.#lastRequestArm;
-		if (
-			arm?.sessionId === this.sessionManager.getSessionId() &&
-			this.#promptCacheChange(arm.shape, arm.messages) !== undefined
-		) {
+		if (arm?.sessionId === this.sessionManager.getSessionId() && this.#promptCacheChange(arm) !== undefined) {
 			return undefined;
 		}
 		const reportedTtlMs = this.#branchPromptCacheObservation()?.reportedTtlMs;
@@ -14419,6 +14463,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const admitted = this.#requestCensus.admit(ticket, call);
 		if (SESSION_REQUEST_PATHS[admitted.path].source === "journal" || admitted.staleMarks === this.#staleMarks) return;
 		throw this.#staleContextError(this.#contextStale?.cause ?? new Error("a transition's install failed meanwhile"));
+	}
+
+	/**
+	 * {@link #admitProviderCall} of `ticket` as a dispatch hold, for a request whose transport the session does not own
+	 * (a judgment, a title request): the transport checks it in the step that sends ({@link censusDispatchHold}).
+	 */
+	#censusHold(ticket: SessionRequestTicket, call: string): DispatchHold {
+		return censusDispatchHold(() => this.#admitProviderCall(ticket, call));
 	}
 
 	#installContextAfterCommit(install: () => void): void {
@@ -20698,8 +20750,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#workPoolYieldTransition;
 	}
 
-	#buildReplanTitleContext(): string {
-		return buildReplanTitleContext(this.agent.state.messages);
+	/**
+	 * The conversation a title request names, from the request builder (`replan-title`): the live history, rebuilt
+	 * from the journal while a failed install left it stale, refused while a run streams on a stale history. The
+	 * title request shows the ticket to the census at the wire ({@link #generateTitle}).
+	 */
+	#buildReplanTitleContext(): ConversationTitleRequest {
+		const { messages, ticket } = this.#requestConversation("replan-title");
+		return { text: buildReplanTitleContext(messages), ticket };
 	}
 
 	/**
@@ -20922,10 +20980,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Run one title-model request for `sessionId`, applying the result unless the
 	 * session was renamed or replaced meanwhile.
 	 */
-	#startAutoTitle(text: string, sessionId: string): void {
+	#startAutoTitle(text: string, sessionId: string, ticket?: SessionRequestTicket): void {
 		this.#titleGenerationInFlightFor = sessionId;
 		const signal = this.#titleGenerationAbortController.signal;
-		this.generateTitle(text)
+		// A title of the conversation shows its ticket at the wire; a title of a typed input reads no history.
+		const generation = ticket
+			? this.#inLogContext(() => this.#generateTitle(text, undefined, undefined, ticket))
+			: this.generateTitle(text);
+		generation
 			.then(async title => {
 				// Re-check after generation so a later completion cannot replace
 				// the first title, and a request from a replaced session cannot
@@ -20997,9 +21059,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#titleGenerationInFlightFor === sessionId) return;
 		this.#deferredTitle = undefined;
 		if ($env.PI_NO_TITLE) return;
-		const context = this.#buildReplanTitleContext();
-		if (!context || isLowSignalTitleInput(context)) return;
-		this.#startAutoTitle(context, sessionId);
+		let context: ConversationTitleRequest;
+		try {
+			context = this.#buildReplanTitleContext();
+		} catch (error) {
+			logger.debug("title-generator: deferred title skipped", { error: describeThrown(error) });
+			return;
+		}
+		if (!context.text || isLowSignalTitleInput(context.text)) return;
+		this.#startAutoTitle(context.text, sessionId, context.ticket);
 	}
 
 	#resolveTitleProviderSessionId(parentSessionId: string): string {
@@ -21026,10 +21094,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#inLogContext(() => this.#generateTitle(firstMessage, customSystemPrompt, signal));
 	}
 
+	/** `ticket`: the request builder's, for a title of the conversation; its request shows it to the census at the wire. */
 	async #generateTitle(
 		firstMessage: string,
 		customSystemPrompt?: string,
 		signal?: AbortSignal,
+		ticket?: SessionRequestTicket,
 	): Promise<string | null> {
 		const parentSessionId = this.sessionId;
 		const sessionGeneration = this.#sessionGeneration;
@@ -21062,6 +21132,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					costGate.record(message.usage.cost.total);
 					this.#reportTitleUsage(usageOwner, message);
 				},
+				ticket && this.#censusHold(ticket, "A title request from the conversation"),
 			),
 		);
 		if (await this.#sessionGenerationChanged(sessionGeneration)) return null;
@@ -21119,7 +21190,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async renameTitle(title?: string, signal?: AbortSignal): Promise<string | null | undefined> {
 		if (title && (this.#cardIcons() === "boring" || splitCardTitle(title))) return title;
 		const context = title ? undefined : this.#buildReplanTitleContext();
-		if (context !== undefined && (!context || isLowSignalTitleInput(context))) return null;
+		if (context !== undefined && (!context.text || isLowSignalTitleInput(context.text))) return null;
 		const { sessionManager } = this;
 		const revision = sessionManager.reserveTitleRevision();
 		const sessionId = sessionManager.getSessionId();
@@ -21150,8 +21221,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** A fresh title-model title for `context` that keeps the current title's card; null when generation fails. */
-	async #retitle(context: string, signal?: AbortSignal): Promise<string | null> {
-		const title = await this.generateTitle(context, undefined, signal);
+	async #retitle(context: ConversationTitleRequest, signal?: AbortSignal): Promise<string | null> {
+		const title = await this.#inLogContext(() =>
+			this.#generateTitle(context.text, undefined, signal, context.ticket),
+		);
 		return title && keepTitleCard(this.sessionName, title);
 	}
 
@@ -21163,7 +21236,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A fitting title, one no judge could rate, or a session renamed or switched meanwhile keeps its title.
 		if (trigger === "drift" && !((await this.#titleDrifted()) && this.#titleRefreshable(sessionId, trigger))) return;
 		const context = this.#buildReplanTitleContext();
-		if (!context) return;
+		if (!context.text) return;
 		const retitled = await this.#retitle(context);
 		if (!retitled) return;
 		// A session first named without a card (a subagent, a title-model title) gets one here.
@@ -21193,14 +21266,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			cache: sharedJudgmentCache(),
 			costGate: this.#costGate,
 		});
-		const recent = buildTitleDriftTurns(this.agent.state.messages);
+		let request: { readonly messages: readonly AgentMessage[]; readonly ticket: SessionRequestTicket };
+		try {
+			request = this.#requestConversation("title-drift");
+		} catch (error) {
+			logger.debug("title-drift: the history cannot be read", { error: describeThrown(error) });
+			return undefined;
+		}
+		const recent = buildTitleDriftTurns(request.messages);
 		const signal = AbortSignal.any([
 			this.#titleGenerationAbortController.signal,
 			AbortSignal.timeout(TITLE_DRIFT_JUDGE_TIMEOUT_MS),
 		]);
 		// The judgment carries user text, so it follows this session's credential redaction policy like its title requests.
 		return withCredentialRedaction(cfgSecretsEnabled.get(this.settings), () =>
-			classifyTitleDrift(judge, title, recent, signal),
+			classifyTitleDrift(judge, title, recent, signal, this.#censusHold(request.ticket, "The title-drift judgment")),
 		);
 	}
 
