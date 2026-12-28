@@ -2,7 +2,7 @@
  * What a close writes on SQL storage. A close owing no rewrite writes no whole body, also after a seal; one owing only
  * what its load owes (a malformed record) writes nothing either, as a session that was only read must not change. A
  * close owing a rewrite the store refused writes the session whole, and when that write fails too the close rejects
- * with its failure.
+ * with its failure, and so does a later flush of the sealed session, which nothing writes again.
  */
 import { afterEach, beforeEach, expect, it, spyOn, vi } from "bun:test";
 import * as path from "node:path";
@@ -249,4 +249,46 @@ it("rejects a close whose owed whole write fails, with that failure", async () =
 		"database or disk is full",
 	);
 	expect(await readStoredSession(client, SESSION_TABLE, sessionFile)).not.toContain('"text":"answer, pruned"');
+});
+
+it("rejects a flush of a sealed session once its close failed to write the edit it owed, and not before that close", async () => {
+	const { client, storage, failNextFullWrite } = await sqliteStorage();
+	const manager = SessionManager.create("/project", testDir.join("sessions"), storage);
+	manager.appendMessage({ role: "user", content: "question", timestamp: Date.now() });
+	const answerId = manager.appendMessage(assistantMessage("answer"));
+	await manager.flush();
+	manager.updateEntryBody(answerId, entry => {
+		if (entry.type === "message" && entry.message.role === "assistant") {
+			entry.message.content = [{ type: "text", text: "answer, pruned" }];
+		}
+	});
+	const outcome = (call: Promise<unknown>) =>
+		call.then(
+			() => "resolved",
+			() => "rejected",
+		);
+	const sync = () => {
+		try {
+			manager.flushSync();
+			return "returned";
+		} catch {
+			return "threw";
+		}
+	};
+	failNextFullWrite();
+	const refused = await outcome(manager.rewriteEntries());
+	manager.seal();
+	// The close still writes the edit, so the sealed session's flush reports nothing yet.
+	const sealed = { flush: await outcome(manager.flush()), sync: sync() };
+	failNextFullWrite();
+	const closed = await outcome(manager.close());
+	const ended = { flush: await outcome(manager.flush()), sync: sync() };
+	const stored = await readStoredSession(client, SESSION_TABLE, manager.getSessionFile() ?? "");
+	expect({ refused, sealed, closed, ended, edited: stored?.includes("answer, pruned") }).toEqual({
+		refused: "rejected",
+		sealed: { flush: "resolved", sync: "returned" },
+		closed: "rejected",
+		ended: { flush: "rejected", sync: "threw" },
+		edited: false,
+	});
 });

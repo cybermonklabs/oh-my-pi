@@ -2805,6 +2805,8 @@ export class SessionManager {
 	 * with entries unsaved and nothing latched would resolve as if they had landed.
 	 */
 	#closing = false;
+	/** Whether a {@link close} of this manager has ended (see {@link #endedOwingChange}). */
+	#closeEnded = false;
 	/**
 	 * The lock-wait failures a window took. An indexed store's drain hands back a path's first failure later, once,
 	 * also after a send of the entries landed; such a report of one of these is no failure any more.
@@ -3517,11 +3519,7 @@ export class SessionManager {
 	 */
 	#noteUnsaved(acknowledged: boolean): void {
 		if (this.#entriesReleased) return;
-		const unsaved =
-			this.#persist &&
-			this.#sessionFile !== undefined &&
-			(this.#owedChange() !== undefined || !this.#entriesStored()) &&
-			this.#shouldHaveSessionFile();
+		const unsaved = this.#persist && this.#sessionFile !== undefined && this.#lacksChange();
 		if (unsaved === this.#unsaved || (!unsaved && !acknowledged)) return;
 		this.#unsaved = unsaved;
 		for (const observer of this.#unsavedChangeCallbacks) this.#invokePersistenceObserver(observer, unsaved);
@@ -4183,11 +4181,29 @@ export class SessionManager {
 	/**
 	 * Whether the `OMP_SESSION_EXCLUSIVE=1` stop `stop` left something storage does not hold: an entry the durable
 	 * frontier does not cover as confirmed (its write was refused, or never confirmed) and the last load did not read
-	 * from storage either, a change owed now ({@link #owedChange}), or an entry appended after the stop, which the seal
-	 * dropped. Nothing writes any of them once the session stopped.
+	 * from storage either, a change no append carries, or an entry appended after the stop, which the seal dropped.
+	 * Nothing writes any of them once the session stopped, so a change that only a later full rewrite would carry
+	 * counts too.
 	 */
 	#stopLeftEntriesUnsaved(stop: { dropped: boolean }): boolean {
-		return stop.dropped || (!this.#sendsStored() && this.#shouldHaveSessionFile());
+		return stop.dropped || this.#lacksChange();
+	}
+
+	/**
+	 * Whether storage lacks an entry of the session, or a change no append carries, whichever write would carry it
+	 * ({@link #owedChange}).
+	 */
+	#lacksChange(): boolean {
+		return (this.#owedChange() !== undefined || !this.#entriesStored()) && this.#shouldHaveSessionFile();
+	}
+
+	/**
+	 * Whether the session ended owing a change no append carries: it is sealed and its close is over without it, so no
+	 * later write is certain. A transcript a refused close holds is sent only once the store takes writes again, and
+	 * goes with the process before that ({@link #hold}).
+	 */
+	#endedOwingChange(): boolean {
+		return this.#released && this.#closeEnded && !this.#closing && this.#unsaved && this.#owedChange() !== undefined;
 	}
 
 	/**
@@ -10799,7 +10815,8 @@ export class SessionManager {
 	 * Rejects with the latched failure only while storage is still not proven
 	 * to hold every entry and every such change; content a rewrite could not
 	 * publish for another reason (a maintenance edit, a header change) waits
-	 * for the next full rewrite instead. While a {@link dropSession} deletes
+	 * for the next full rewrite instead, and counts too once the sealed
+	 * session's close is over without it. While a {@link dropSession} deletes
 	 * the current file, this waits for the delete to settle first. After an
 	 * `OMP_SESSION_EXCLUSIVE=1` stop it rejects with the stop
 	 * ({@link SessionExclusiveStopError}) while storage does not hold all of that.
@@ -10892,8 +10909,8 @@ export class SessionManager {
 		)
 			throw expiredAfter.error;
 		await this.#rejectIfStopLeftEntriesUnsaved();
-		if (!holdsLock && this.#owedChange() === "now")
-			throw this.#diskFailure ?? new Error("A rewrite of the session that a lock wait refused is still owed.");
+		if (!holdsLock && (this.#owedChange() === "now" || this.#endedOwingChange()))
+			throw this.#diskFailure ?? new Error("A rewrite of the session is still owed.");
 		if (this.#diskFailure && !this.#allEntriesHandedToStorage()) throw this.#diskFailure;
 	}
 
@@ -10901,11 +10918,12 @@ export class SessionManager {
 	 * Synchronously makes the current append-only session durable. Avoid rewriting
 	 * an already-current file: large restored sessions can contain GiB of compacted
 	 * history, and Ctrl+C must not rebuild the whole JSONL string just to flush.
-	 * Throws the latched failure only while storage is not proven to hold every entry.
+	 * Throws the latched failure only while storage is not proven to hold every entry,
+	 * or once the sealed session's close is over without a change it owed.
 	 * While entries are sent again after a lock wait past its bound (see {@link #noteDiskFailure}),
 	 * no failure is latched yet: it throws that lock wait's last error instead while
 	 * storage has not been handed every entry, and the sends go on.
-	 * After an `OMP_SESSION_EXCLUSIVE=1` stop that left an entry unsaved it throws the stop.
+	 * After an `OMP_SESSION_EXCLUSIVE=1` stop that left an entry or an owed change unsaved it throws the stop.
 	 *
 	 * While a {@link dropSession} deletes the current file this returns without
 	 * touching it and without throwing: the entries it would write are either
@@ -10918,6 +10936,7 @@ export class SessionManager {
 		if (this.#atomicEntryBatch) throw new Error("Cannot synchronously flush during an atomic session batch.");
 		const stop = this.#exclusiveStop;
 		if (stop && this.#stopLeftEntriesUnsaved(stop)) throw stop.error;
+		if (this.#endedOwingChange()) throw this.#diskFailure ?? new Error("A rewrite of the session is still owed.");
 		// A lock-wait window's next send carries the entries.
 		if (this.#hasUnsavedEntries() && !this.#lockWait) this.#appendToCurrentSessionFile();
 		else {
@@ -11109,6 +11128,7 @@ export class SessionManager {
 			throw error;
 		} finally {
 			this.#closing = false;
+			this.#closeEnded = true;
 			// The close's writes read older entries from the store; nothing reads them after close, also when the
 			// close fails early (a marker unlink that throws). A failed close whose transcript stays (held for a
 			// later send, see #hold, or kept for an owner that stays open, see seal's `keepEntries`) still reads

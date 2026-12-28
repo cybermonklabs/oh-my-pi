@@ -3,8 +3,9 @@
  * stop on stderr, gives back the claims its store holds, and only then ends the process. Until the process ends, a
  * caller that flushes or closes the session must not be told an entry is saved when storage does not hold it: not the
  * turn whose write met the loss, not a turn the agent finished during the stop's wait, which the seal drops, and not an
- * in-place edit whose rewrite a lock refused before the loss. Each case holds its store's release of the claims, so the
- * stop waits there and the process lives on, and reads what `flush()`, `flushSync()` and `close()` reported meanwhile.
+ * in-place edit whose rewrite a lock or a full disk refused before the loss. Each case holds its store's release of the
+ * claims, so the stop waits there and the process lives on, and reads what `flush()`, `flushSync()` and `close()`
+ * reported meanwhile.
  * Two paths of the release reach the stop: the recovery of a queued append's write conflict, once an older build put
  * another session over the file (every SQL backend), and a lease another holder took over, which the database fence
  * finds (the backends whose claim is a lease row). The
@@ -29,6 +30,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import type { SessionAcquireOptions, SessionClaimOptions } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
@@ -169,6 +171,77 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				untouched: true,
 			});
 		}, 30_000);
+
+		// If the first fails, close resolves with the edit stored nowhere: the full rewrite that would carry it never
+		// comes. If the second fails, a session that was only read reports the rewrite its next load owes again.
+		for (const { owes, content, edited } of [
+			{ owes: "an in-place edit a full disk refused", content: transcript(ID, "before"), edited: true },
+			{ owes: "only the rewrite its load owes", content: olderTranscript(ID, "before"), edited: false },
+		]) {
+			it(`${edited ? "rejects flush, flushSync and close with the stop" : "lets flush, flushSync and close resolve"} when an idle session that owes ${owes} loses its claim`, async () => {
+				using _exclusive = exclusive();
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const storage = await db.open({ lease: STILL });
+				using hold = holdClaimRelease(storage);
+				let lose: (() => void) | undefined;
+				const { claimSession, acquireSessionClaim } = storage;
+				if (!claimSession || !acquireSessionClaim) throw new Error("expected a store that claims sessions");
+				Object.defineProperty(storage, "claimSession", {
+					value: (id: string, claimed: string, options?: SessionClaimOptions) => {
+						lose = options?.onLost;
+						return claimSession(id, claimed, options);
+					},
+				});
+				Object.defineProperty(storage, "acquireSessionClaim", {
+					value: (id: string, claimed: string, options?: SessionAcquireOptions) => {
+						lose = options?.onLost;
+						return acquireSessionClaim(id, claimed, options);
+					},
+				});
+				const file = sessionFile(db);
+				await storage.writeText(file, content);
+				const manager = await resume(storage, file);
+				const before = await db.row(file);
+				let refused = "no edit";
+				if (edited) {
+					manager.updateEntryBody("m1", entry => {
+						if (entry.type === "message" && entry.message.role === "user") entry.message.content = "edited";
+					});
+					const full = vi
+						.spyOn(storage, "writeLinesAtomic")
+						.mockRejectedValue(Object.assign(new Error("ENOSPC: the disk is full"), { code: "ENOSPC" }));
+					refused = await outcome(manager.rewriteEntries());
+					full.mockRestore();
+				}
+				const owedNothing = manager.captureState().owedNothing;
+				if (!lose) throw new Error("expected the claim's loss callback");
+				lose();
+				await until(() => hold.reached, 10_000, { what: "the stop to reach its release of the store's claims" });
+
+				const flushed = await outcome(manager.flush());
+				const sync = syncOutcome(manager);
+				const closed = await outcome(manager.close());
+
+				const stop = expect.stringContaining(TAKEN_OVER);
+				expect({
+					refused,
+					owedNothing,
+					flushed,
+					sync,
+					closed,
+					unsaved: manager.holdsUnsavedChange(),
+					untouched: Bun.deepEquals(await db.row(file), before),
+				}).toEqual({
+					refused: edited ? "ENOSPC: the disk is full" : "no edit",
+					owedNothing: false,
+					flushed: edited ? stop : "resolved",
+					sync: edited ? stop : "returned",
+					closed: edited ? stop : "resolved",
+					unsaved: edited,
+					untouched: true,
+				});
+			}, 30_000);
+		}
 	});
 }
 
