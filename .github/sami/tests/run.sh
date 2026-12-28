@@ -76,6 +76,7 @@ trap 'rm -rf -- "$scratch"' EXIT
 pass=0
 fail=0
 skip=0
+os="$(uname -s)"
 
 # findings_out imports sc.py, whose bytecode takes about 0.4 s to compile:
 # compiled once, outside the tree, so that each case's python3 -B (which
@@ -452,6 +453,13 @@ own_default() {
 run() {
 	local name="$1" want="$2" msg="$3" entries="$4" body="$5"
 	if [ -n "$only" ] && ! [[ "$name" =~ $only ]]; then return 0; fi
+	# The XV* cases run the display step, which only the Linux job reaches: it
+	# reads /proc/<pid>/stat and uses GNU stat (-c), getfacl and setfacl.
+	if [[ "$name" == XV* ]] && [ "$os" != Linux ]; then
+		skip=$((skip + 1))
+		printf 'SKIP %-44s the display step runs on Linux only; this is %s\n' "$name" "$os"
+		return 0
+	fi
 	local w
 	w="$(mktemp -d "$scratch/case.XXXXXX")"
 	mkdir -p "$w/bin" "$w/repo/.github/sami" "$w/tmp" "$w/logs" "$w/reflink"
