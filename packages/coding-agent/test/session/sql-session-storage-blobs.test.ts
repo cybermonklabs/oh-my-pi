@@ -1868,8 +1868,9 @@ describe("session blobs in the SQL session storage", () => {
 				expect((await db.row(sessionFile))?.content ?? "").toContain(IMAGE_HASH);
 				// The write waited for its blob before it began, so it ran once: without that wait its first
 				// transaction would find the row missing, roll back, and run again once the blob landed. A first
-				// write makes the row if it is missing, which MySQL spells `INSERT IGNORE INTO`.
-				const sessionRow = new RegExp(`^INSERT (?:IGNORE )?INTO \\S*\\b${db.table} \\(`);
+				// write makes the row if it is missing, which MySQL spells `INSERT IGNORE INTO`. Start-up's grants probe of
+				// the table (`INSERT … WHERE 1 = 0`) inserts no row and is not counted.
+				const sessionRow = new RegExp(`^INSERT (?:IGNORE )?INTO \\S*\\b${db.table} \\((?!.* WHERE 1 = 0$)`);
 				expect(queries.filter(query => sessionRow.test(query))).toHaveLength(1);
 				await manager.close();
 			});
@@ -2251,7 +2252,8 @@ describe("session blobs in the SQL session storage", () => {
 								sweeperQueries.push(statement.sql);
 							}),
 					});
-					const sessionRow = new RegExp(`^INSERT (?:IGNORE )?INTO \\S*\\b${db.table} \\(`);
+					// A session row's insert; start-up's grants probe of the table (`… WHERE 1 = 0`) inserts none.
+					const sessionRow = new RegExp(`^INSERT (?:IGNORE )?INTO \\S*\\b${db.table} \\((?!.* WHERE 1 = 0$)`);
 					let gate: GatedClient | undefined;
 					const queries: string[] = [];
 					const writer = await db.open({
@@ -2357,7 +2359,8 @@ describe("session blobs in the SQL session storage", () => {
 								),
 						}),
 					];
-					const sessionRow = new RegExp(`^INSERT (?:IGNORE )?INTO \\S*\\b${db.table} \\(`);
+					// A session row's insert; start-up's grants probe of the table (`… WHERE 1 = 0`) inserts none.
+					const sessionRow = new RegExp(`^INSERT (?:IGNORE )?INTO \\S*\\b${db.table} \\((?!.* WHERE 1 = 0$)`);
 					const p = await writeImageSession(db, storage, [IMAGE_BYTES]);
 					const content = (await db.row(p))?.content ?? "";
 					const [a, k1, k2, z] = ["a", "k1", "k2", "z"].map(name => db.dir.join("sessions", `${name}.jsonl`)) as [
@@ -3381,16 +3384,32 @@ describe("session blobs in the SQL session storage", () => {
 	});
 
 	it("refuses to start on MySQL when the blob table has no primary key or the login cannot insert into it", async () => {
-		const refused = String(
+		// The blob table without its key.
+		const keyless = String(
 			await rejection(
 				SqlSessionStorage.create({
-					client: mysqlStub((sql, values) => {
-						// The blob table without its key.
-						if (sql.includes("information_schema.KEY_COLUMN_USAGE") && String(values?.[0]).endsWith("_blobs")) {
-							return [];
-						}
+					client: mysqlStub(
+						(sql, values) =>
+							sql.includes("information_schema.KEY_COLUMN_USAGE") && String(values?.[0]).endsWith("_blobs")
+								? []
+								: undefined,
+						[],
+					),
+					claims: false,
+				}),
+			),
+		);
+		// A login the server refuses the blob table's insert probe for want of the privilege: the grants check, which
+		// runs before the table check, names the table and the grant.
+		const insertless = String(
+			await rejection(
+				SqlSessionStorage.create({
+					client: mysqlStub(sql => {
 						if (sql.startsWith("INSERT INTO omp_session_files_blobs") && sql.endsWith("WHERE 1 = 0")) {
-							throw new Error("INSERT command denied to user 'agent'@'%' for table 'omp_session_files_blobs'");
+							throw Object.assign(
+								new Error("INSERT command denied to user 'agent'@'%' for table 'omp_session_files_blobs'"),
+								{ code: "ERR_MYSQL_SERVER_ERROR", errno: 1142, sqlState: "42000" },
+							);
 						}
 						return undefined;
 					}, []),
@@ -3398,8 +3417,8 @@ describe("session blobs in the SQL session storage", () => {
 				}),
 			),
 		);
-		expect(refused).toContain("table omp_session_files_blobs has no primary key");
-		expect(refused).toContain("the store's login cannot INSERT on table omp_session_files_blobs");
+		expect(keyless).toContain("table omp_session_files_blobs has no primary key");
+		expect(insertless).toContain("Grant it INSERT on table omp_session_files_blobs.");
 	});
 });
 

@@ -1338,7 +1338,10 @@ describe("SqlSessionStorage (dialect-specific SQL)", () => {
 			5,
 		]);
 
-		const parts = queries.filter(q => q.sql.startsWith("INSERT INTO omp_session_files_parts"));
+		// The part inserts, not start-up's grants probe of the table, which inserts no row (`... WHERE 1 = 0`).
+		const parts = queries.filter(
+			q => q.sql.startsWith("INSERT INTO omp_session_files_parts") && !q.sql.endsWith(" WHERE 1 = 0"),
+		);
 		expect(parts.map(q => q.values)).toEqual([
 			["/s/replace.jsonl", 0, "body\n"],
 			[6, "chunk\n", "/s/m.jsonl", 6],

@@ -697,8 +697,6 @@ interface DialectQueries {
 	sessionRowsOf: ((count: number) => Statement) | undefined;
 	/** MySQL and SQLite: the columns of a table's primary key, in key order (PostgreSQL: {@link PG_PRIMARY_KEY}). */
 	primaryKey: Statement | undefined;
-	/** MySQL: statements that change no row and need, each, one privilege the store's writes need on the blob and reference tables. */
-	privilegeProbes: Array<{ table: string; privilege: string; probe: Statement }>;
 	/** The lease table's statements: PostgreSQL and MySQL only; a SQLite claim is an OS lock. */
 	lease: LeaseQueries | undefined;
 	/** The id table's statements. */
@@ -811,8 +809,6 @@ interface IdQueries {
 	byPrefixFrom: Statement;
 	/** MySQL and SQLite: the names of the indexes of `@table` led by `session_id` (PostgreSQL: {@link PG_SID_INDEXES}). */
 	sidIndexes: Statement | undefined;
-	/** MySQL: statements that change no row and need, each, one privilege the id row rule needs on the table. */
-	privilegeProbes: Array<{ table: string; privilege: string; probe: Statement }>;
 }
 
 /**
@@ -1762,6 +1758,10 @@ const CREATE_TABLE_OFF = "OMP_SESSION_SQL_CREATE_TABLE=0";
 function nameList(noun: string, names: readonly string[]): string {
 	if (names.length <= 1) return `${noun} ${names.join("")}`;
 	return `${noun}s ${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
+}
+/** `a`, `a and b`, or `a, b and c`: words a refusal lists, such as the privileges a login lacks. */
+function andList(words: readonly string[]): string {
+	return words.length <= 1 ? words.join("") : `${words.slice(0, -1).join(", ")} and ${words.at(-1)}`;
 }
 /** How long a SQLite connection waits for another process's write lock, when the client sets no wait itself. */
 const SQLITE_BUSY_TIMEOUT_MS = 5000;
@@ -2731,6 +2731,38 @@ const ID_TABLE_NEEDS = { key: ["path"], privileges: ["SELECT", "INSERT", "UPDATE
  * (the reads `SELECT`, the writes `INSERT`, `UPDATE` and `DELETE`). A store whose login lacks any keeps no summaries.
  */
 const SPEND_TABLE_NEEDS = { key: ["path"], privileges: ["SELECT", "INSERT", "UPDATE", "DELETE"] } as const;
+/**
+ * The privileges the store uses on each MySQL or MariaDB table it needs (the session, parts, blob, reference, lease
+ * and id tables), in the order a refusal names them: every one of those tables takes reads, inserts, updates (an
+ * `ON DUPLICATE KEY UPDATE`, a move, a repair, a heartbeat) and deletes.
+ */
+const ROW_PRIVILEGES = ["SELECT", "INSERT", "UPDATE", "DELETE"] as const;
+type RowPrivilege = (typeof ROW_PRIVILEGES)[number];
+/**
+ * MySQL and MariaDB: a statement on `relation` that needs `privilege` there and no other privilege, and that
+ * changes, locks and returns no row: a read of every column with `LIMIT 0`; an insert of `columns` from a derived
+ * table, under a `WHERE` that is never true; an update of the first of `columns` (a text key) to a constant, and a
+ * delete, under that `WHERE`. `columns` are the table's columns that every version of it has and that an insert
+ * must name: MariaDB refuses an insert that leaves out a column without a default (error 1364) even when it inserts
+ * no row. Only the read reads a column of the table: MySQL asks `SELECT` too for a column an update reads (`SET
+ * path = path`, error 1143) and for a table an insert selects from, which would refuse those probes to a login that
+ * lacks `SELECT` alone (measured on MySQL 8.4 and 5.7 and MariaDB 11.8).
+ */
+function mysqlPrivilegeProbe(relation: string, columns: readonly string[], privilege: RowPrivilege): string {
+	switch (privilege) {
+		case "SELECT":
+			return `SELECT * FROM ${relation} LIMIT 0`;
+		case "INSERT":
+			return (
+				`INSERT INTO ${relation} (${columns.join(", ")}) SELECT ${columns.map(() => "v").join(", ")} ` +
+				"FROM (SELECT '' AS v) AS probe WHERE 1 = 0"
+			);
+		case "UPDATE":
+			return `UPDATE ${relation} SET ${columns[0]} = '' WHERE 1 = 0`;
+		case "DELETE":
+			return `DELETE FROM ${relation} WHERE 1 = 0`;
+	}
+}
 
 /** What is wrong with a table's primary key `found`, compared as a set with `wanted`; undefined when nothing. */
 function primaryKeyProblem(found: readonly string[], wanted: readonly string[]): string | undefined {
@@ -3461,31 +3493,6 @@ function buildQueries(
 			),
 			sqlite: sql("SELECT name FROM pragma_table_info(@table) WHERE pk > 0 ORDER BY pk"),
 		}[adapter],
-		privilegeProbes: mysql
-			? [
-					{
-						table: `${name}_blobs`,
-						privilege: "INSERT",
-						probe: sql(
-							`INSERT INTO ${blobs} (sha256, content, byte_len, mime_type, created_ms) ` +
-								`SELECT sha256, content, byte_len, mime_type, created_ms FROM ${blobs} WHERE 1 = 0`,
-						),
-					},
-					{
-						table: `${name}_blobs`,
-						privilege: "UPDATE",
-						probe: sql(`UPDATE ${blobs} SET sha256 = sha256 WHERE 1 = 0`),
-					},
-					{ table: `${name}_blobs`, privilege: "DELETE", probe: sql(`DELETE FROM ${blobs} WHERE 1 = 0`) },
-					{
-						table: `${name}_refs`,
-						privilege: "INSERT",
-						probe: sql(`INSERT INTO ${refs} (path, sha256) SELECT path, sha256 FROM ${refs} WHERE 1 = 0`),
-					},
-					{ table: `${name}_refs`, privilege: "DELETE", probe: sql(`DELETE FROM ${refs} WHERE 1 = 0`) },
-					{ table: `${name}_refs`, privilege: "UPDATE", probe: sql(`UPDATE ${refs} SET path = path WHERE 1 = 0`) },
-				]
-			: [],
 		lease:
 			adapter === "sqlite"
 				? undefined
@@ -3590,23 +3597,6 @@ function buildQueries(
 						"WHERE c.seqno = 0 AND c.name = 'session_id' AND l.partial = 0",
 				),
 			}[adapter],
-			privilegeProbes: mysql
-				? [
-						{
-							table: `${name}_ids`,
-							privilege: "INSERT",
-							probe: sql(
-								`INSERT INTO ${ids} (path, session_id) SELECT path, session_id FROM ${ids} WHERE 1 = 0`,
-							),
-						},
-						{
-							table: `${name}_ids`,
-							privilege: "UPDATE",
-							probe: sql(`UPDATE ${ids} SET path = path WHERE 1 = 0`),
-						},
-						{ table: `${name}_ids`, privilege: "DELETE", probe: sql(`DELETE FROM ${ids} WHERE 1 = 0`) },
-					]
-				: [],
 		},
 		spend: {
 			createTable: mysql
@@ -3977,6 +3967,17 @@ function isDdlRefusal(error: unknown): boolean {
 	if (!(error instanceof Error)) return false;
 	const errno = "errno" in error ? error.errno : undefined;
 	return errno === "42501" || errno === 1142 || errno === 1044;
+}
+/**
+ * A start-up privilege probe of a MySQL or MariaDB table ({@link mysqlPrivilegeProbe}) refused for want of the
+ * privilege, read by its code and never by the server's text: `ER_TABLEACCESS_DENIED_ERROR` (errno 1142, the login
+ * lacks it on the table) or `ER_COLUMNACCESS_DENIED_ERROR` (1143, it holds the privilege on some columns only, and
+ * not on the one the probe names).
+ */
+function isGrantRefusal(error: unknown): boolean {
+	if (!(error instanceof Error)) return false;
+	const errno = "errno" in error ? error.errno : undefined;
+	return errno === 1142 || errno === 1143;
 }
 
 /**
@@ -5150,6 +5151,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			if (!this.#createTable) {
 				await this.#assertSchema();
 				this.#ids = await this.#hasTable(`${this.#table}_ids`);
+				await this.#checkGrants();
 				await this.#checkTables();
 				await this.#checkLockSyntax();
 				// Last, and on a connection of its own: the kept table is optional, so nothing a store needs may
@@ -5163,6 +5165,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			const lease = this.#q.lease;
 			const { indexMade, ids } = await this.#createTables(look);
 			this.#ids = ids;
+			// MySQL: every row privilege on every table the store needs, before the column look below, which a table
+			// the login holds no right on would answer as a table without columns (see #checkGrants).
+			await this.#checkGrants();
 			// Probe before altering: PostgreSQL's ALTER TABLE waits for every open
 			// transaction on the table even when the column exists. PostgreSQL also
 			// checks that the caller owns the table before it reads IF NOT EXISTS, so
@@ -6640,21 +6645,22 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * ({@link #mysqlTablesPresent}) sends no table that is there here, so at the refusal the table is one the
 	 * look could not see (a table the login may not read, which `information_schema` hides from it), one another
 	 * login made after that look, or none: a statement that reads no row ({@link #probeTable}) says which, and so
-	 * which remedy comes first. A table the login may not read is refused naming the grants the store needs on it
-	 * ({@link #unreadableRefusal}), there or not, since the store needs those grants on each of its tables and
-	 * neither `CREATE` nor the schema gives them. A probe that fails otherwise leaves the wording for a table that is
-	 * not there, whose remedies hold in both other cases.
+	 * which remedy comes first. A table the login may not read is no refusal here: the store needs the row grants on
+	 * each of its tables, which neither `CREATE` nor the schema gives, so start-up goes on, and the grants check that
+	 * follows the tables ({@link #checkGrants}) names it with every grant it lacks, beside any other table that lacks
+	 * one. A probe that fails otherwise leaves the wording for a table that is not there, whose remedies hold in
+	 * both other cases.
 	 */
 	async #makeTable(table: string, statement: string): Promise<void> {
 		try {
 			await this.#setup(statement);
 		} catch (err) {
 			if (this.#adapter !== "mysql" || !isDdlRefusal(err)) throw err;
-			const probe = await this.#probeTable(table).catch(() => ({ seen: "absent" }) as const);
-			if (probe.seen === "unreadable") throw this.#unreadableRefusal([table], probe.error);
+			const seen = await this.#probeTable(table).catch(() => "absent" as const);
+			if (seen === "unreadable") return;
 			const database = "on the database the connection string names";
 			throw new StoreError(
-				probe.seen === "there"
+				seen === "there"
 					? `SqlSessionStorage: table ${table} exists, but the store's login may not create it, and MySQL asks ` +
 							`for that privilege even when the table exists. Open the store with createTable: false ` +
 							`(${CREATE_TABLE_OFF}) to use the tables as they are, or grant the login CREATE ${database}.`
@@ -6685,35 +6691,112 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	/**
 	 * MySQL and MariaDB: what the server says of `table`, one the store needs, which `information_schema` showed this
 	 * login none of, by a statement that reads no row (`SELECT 1 FROM <table> WHERE false`): `there` when it runs,
-	 * `absent` when it is refused with error 1146 (no such table), and `unreadable`, with the client's error, when it
-	 * is refused with error 1142 (the login may not read the table). `information_schema` lists only the tables a
-	 * login has a right on, so a table another login made and granted this one nothing on reads as missing there.
-	 * The server checks the right before it looks for the table, so a login with no right on the database gets 1142
-	 * for a table that is not there too (measured on MySQL 8.4 and MariaDB 11.8): `unreadable` says the login may
-	 * not read the table, not that it is there. Any other error is thrown as the client gave it, held.
+	 * `absent` when it is refused with error 1146 (no such table), and `unreadable` when it is refused with error 1142
+	 * (the login may not read the table). `information_schema` lists only the tables a login has a right on, so a
+	 * table another login made and granted this one nothing on reads as missing there. The server checks the right
+	 * before it looks for the table, so a login with no right on the database gets 1142 for a table that is not there
+	 * too (measured on MySQL 8.4 and MariaDB 11.8): `unreadable` says the login may not read the table, not that it is
+	 * there. Any other error is thrown as the client gave it, held.
 	 */
-	async #probeTable(table: string): Promise<{ seen: "there" | "absent" } | { seen: "unreadable"; error: unknown }> {
+	async #probeTable(table: string): Promise<"there" | "absent" | "unreadable"> {
 		try {
 			await this.#client.unsafe(`SELECT 1 FROM ${this.#relation(table)} WHERE false`);
-			return { seen: "there" };
+			return "there";
 		} catch (err) {
 			const errno = err instanceof Error && "errno" in err ? err.errno : undefined;
-			if (errno === 1146) return { seen: "absent" };
-			if (errno === 1142) return { seen: "unreadable", error: err };
+			if (errno === 1146) return "absent";
+			if (errno === 1142) return "unreadable";
 			throw err;
 		}
 	}
 
 	/**
-	 * The refusal of a start-up whose login may not read `tables`, which the store needs ({@link #probeTable}): it
-	 * names them and the grants the store needs on each of its tables (`SELECT`, `INSERT`, `UPDATE`, `DELETE`), and
-	 * holds the client's error, `cause`, so its codes reach a start-up refusal.
+	 * MySQL and MariaDB: refuse to start unless the store's login holds each row privilege the store uses
+	 * ({@link ROW_PRIVILEGES}) on each table it needs: the session, parts, blob and reference tables, the lease table
+	 * for a store that claims, and the id table where the store keeps it ({@link #ids}). Runs once the tables are found
+	 * or made, and before anything reads their columns. `information_schema` lists a table, and its columns, to a
+	 * login with any one right on it, so the look cannot tell a login that may only insert into a table from one that
+	 * may use it, and it hides a table the login has no right on: each privilege is proved on each table by a statement
+	 * of its own that changes, locks and returns no row ({@link mysqlPrivilegeProbe}), one round trip each, in
+	 * autocommit. Every probe runs before the refusal, which names each table with every privilege it lacks
+	 * ({@link #grantsRefusal}), so granting what it names is the one remedy. A probe refused otherwise than for want of
+	 * the privilege ({@link isGrantRefusal}) is thrown as the client gave it, held. The spend and kept tables are
+	 * optional and prove their own grants ({@link #spendTableProblems}, {@link #openKeptTable}): a login that lacks
+	 * one there runs without them.
 	 */
-	#unreadableRefusal(tables: readonly string[], cause: unknown): StoreError {
+	async #checkGrants(): Promise<void> {
+		if (this.#adapter !== "mysql") return;
+		// Each table with the columns its insert probe names: all of them, but for the session table only those every
+		// version of it has, since start-up adds the others (each nullable) after this check.
+		const tables: Array<[string, readonly string[]]> = [
+			[this.#table, ["path", "content", "mtime_ms"]],
+			[`${this.#table}_parts`, Object.keys(PG_DECLARED_COLUMNS.parts)],
+			[`${this.#table}_blobs`, Object.keys(PG_DECLARED_COLUMNS.blobs)],
+			[`${this.#table}_refs`, Object.keys(PG_DECLARED_COLUMNS.refs)],
+		];
+		if (this.#gate === "row" && this.#q.lease) {
+			tables.push([this.#leaseTable, Object.keys(PG_DECLARED_COLUMNS.lease)]);
+		}
+		if (this.#ids) tables.push([`${this.#table}_ids`, Object.keys(PG_DECLARED_COLUMNS.ids)]);
+		const lacking = new Map<string, RowPrivilege[]>();
+		let refused: unknown;
+		for (const [table, columns] of tables) {
+			for (const privilege of ROW_PRIVILEGES) {
+				try {
+					await this.#client.unsafe(mysqlPrivilegeProbe(this.#relation(table), columns, privilege));
+				} catch (err) {
+					if (!isGrantRefusal(err)) throw err;
+					refused ??= err;
+					lacking.set(table, [...(lacking.get(table) ?? []), privilege]);
+				}
+			}
+		}
+		if (lacking.size === 0) return;
+		// The server shows a login nothing of a table it holds no privilege on, and refuses its probe of one that is
+		// missing with 1142 too (see #probeTable): of the tables that lack all four, those the look does not list may be
+		// missing. The look runs here only, on the refusal's path.
+		const unseen = [...lacking]
+			.filter(([, privileges]) => privileges.length === ROW_PRIVILEGES.length)
+			.map(([table]) => table);
+		let hidden: string[] = [];
+		if (unseen.length > 0) {
+			const present = await this.#mysqlTablesPresent().catch(() => undefined);
+			const names = this.#tableNames();
+			const listed = new Set(STORE_TABLES.filter(role => present?.[role]).map(role => String(names[role])));
+			hidden = unseen.filter(table => !listed.has(this.#relation(table)));
+		}
+		throw this.#grantsRefusal(lacking, refused, hidden);
+	}
+
+	/**
+	 * The refusal of a MySQL or MariaDB start-up whose login lacks row privileges the store uses on its tables:
+	 * `lacking` gives each such table the privileges it lacks there, in the order the store met them, and tables that
+	 * lack the same ones are named together, so the refusal is one remedy. `hidden` are tables the login sees nothing
+	 * of, which may also be missing: MySQL and MariaDB refuse a grant of row privileges alone on a missing table (error
+	 * 1146) and take one with `CREATE`, with which the store makes the table at start-up, so the refusal says that too.
+	 * It holds the client's error, `cause` (the first refusal of one), so its codes reach a start-up refusal.
+	 */
+	#grantsRefusal(
+		lacking: ReadonlyMap<string, readonly RowPrivilege[]>,
+		cause: unknown,
+		hidden: readonly string[] = [],
+	): StoreError {
+		const tablesLacking = new Map<string, string[]>();
+		for (const [table, privileges] of lacking) {
+			const named = andList(privileges);
+			tablesLacking.set(named, [...(tablesLacking.get(named) ?? []), table]);
+		}
+		const grants = [...tablesLacking].map(([privileges, tables]) => `${privileges} on ${nameList("table", tables)}`);
+		const one = hidden.length === 1 ? "it" : "one";
+		const missing =
+			hidden.length === 0
+				? ""
+				: ` This login sees nothing of ${nameList("table", hidden)}, which may also be missing: if the server ` +
+					`refuses a grant on ${one} for want of the table (error 1146), grant CREATE on it as well, and the ` +
+					`store makes it at start-up with createTable on, or apply the schema in ${SCHEMA_DOCS}.`;
 		return new StoreError(
-			`SqlSessionStorage: the store's login may not read ${nameList("table", tables)}. Grant it SELECT, INSERT, ` +
-				`UPDATE and DELETE on ${tables.length === 1 ? "that table" : "them"}, which the store needs on each of its ` +
-				"tables.",
+			`SqlSessionStorage: the store's login lacks privileges the store uses on its tables ` +
+				`(${andList(ROW_PRIVILEGES)} on each). Grant it ${grants.join("; ")}.${missing}`,
 			undefined,
 			{ cause },
 		);
@@ -7020,9 +7103,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * syntax, when the server rejects one as a syntax error (error 1064 on
 	 * MySQL and MariaDB): a server reporting another family's version (a
 	 * proxy, a fork) would otherwise fail every claim and fence. A lock
-	 * refusal is no syntax error: the statement parsed. Any other error (a
-	 * login that may not read the lease table, error 1142) is thrown as the
-	 * client gave it, held, so the start-up refusal shows its codes.
+	 * refusal is no syntax error: the statement parsed. A refusal for want of
+	 * a privilege (error 1142, or 1143 for a column) gives the grants refusal
+	 * ({@link #grantsRefusal}) for the lease table, naming every privilege the
+	 * store uses there: the grants check before it ({@link #checkGrants})
+	 * found each one held, so no probe tells which one the server now
+	 * refuses. Any other error is thrown as the client gave it, held, so the
+	 * start-up refusal shows its codes.
 	 */
 	async #checkLockSyntax(): Promise<void> {
 		const lease = this.#q.lease;
@@ -7047,6 +7134,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				await check();
 			} catch (err) {
 				if (isLockTimeoutError(err)) continue;
+				if (isGrantRefusal(err)) throw this.#grantsRefusal(new Map([[this.#leaseTable, ROW_PRIVILEGES]]), err);
 				if (!(err instanceof Error && "errno" in err && err.errno === 1064)) throw err;
 				// The server's own words go in the cause, never in this message: moving driver text out of a
 				// message must not delete it, or a person loses the one thing that says why.
@@ -7602,26 +7690,19 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	/**
 	 * Refuse to start against a schema an external migration has not brought up to date. On MySQL and MariaDB a
 	 * table this login sees no column of is probed ({@link #probeTable}), since `information_schema` hides a table
-	 * the login has no right on: one it may not read is refused naming the grants the store needs on it
-	 * ({@link #unreadableRefusal}), not as missing.
+	 * the login has no right on: one it may not read counts as there, not as missing, and the grants check that
+	 * follows ({@link #checkGrants}) names it with the grants it lacks.
 	 */
 	async #assertSchema(): Promise<void> {
 		const partsTable = `${this.#table}_parts`;
 		const blobsTable = `${this.#table}_blobs`;
 		const refsTable = `${this.#table}_refs`;
 		const missing: string[] = [];
-		const unreadable: string[] = [];
-		let refused: unknown;
-		// Whether `table` is there: it has columns, or on MySQL the probe finds it; one the login may not read counts
-		// as there, and as unreadable.
+		// Whether `table` is there: it has columns, or on MySQL the probe finds it, or may not read it.
 		const there = async (table: string, columns?: Set<string>): Promise<boolean> => {
 			if ((columns ?? (await this.#columns(table))).size > 0) return true;
 			if (this.#adapter !== "mysql") return false;
-			const probe = await this.#probeTable(table);
-			if (probe.seen !== "unreadable") return probe.seen === "there";
-			unreadable.push(table);
-			refused ??= probe.error;
-			return true;
+			return (await this.#probeTable(table)) !== "absent";
 		};
 		const sessionColumns = await this.#columns(this.#table);
 		if (!(await there(this.#table, sessionColumns))) missing.push(`table ${this.#table}`);
@@ -7635,7 +7716,6 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		if (this.#gate === "row" && !(await there(this.#leaseTable))) {
 			missing.push(`table ${this.#leaseTable}`);
 		}
-		if (unreadable.length > 0) throw this.#unreadableRefusal(unreadable, refused);
 		if (missing.length === 0) return;
 		throw new StoreError(
 			`SqlSessionStorage: createTable is false, but the database has no ${missing.join(" and no ")}. ` +
@@ -7894,14 +7974,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
-	 * MySQL and SQLite: the blob and reference tables' primary keys, and on
-	 * MySQL the privileges the store's blob writes and deletes need, each
-	 * proved by a statement that changes no row ({@link DialectQueries.privilegeProbes}).
-	 * A table without its key would take duplicate rows (MySQL) or refuse
-	 * every insert (`ON CONFLICT` names the key); a missing grant would fail
-	 * every write that names an image, or every session delete. The id table,
-	 * when the store keeps it ({@link #ids}), the same way, with its columns
-	 * and an index led by `session_id`. Then whether the store keeps spend
+	 * MySQL and SQLite: the blob and reference tables' primary keys. A table
+	 * without its key would take duplicate rows (MySQL) or refuse every insert
+	 * (`ON CONFLICT` names the key). The id table, when the store keeps it
+	 * ({@link #ids}), the same way, with its columns and an index led by
+	 * `session_id`. The row privileges the store's writes and deletes need on
+	 * those tables are proved before, on MySQL, by the grants check
+	 * ({@link #checkGrants}); SQLite has none. Then whether the store keeps spend
 	 * summaries ({@link #spendTableProblems}), once it found nothing to refuse.
 	 */
 	async #checkKeysAndGrants(): Promise<void> {
@@ -7926,10 +8005,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				if (keyProblem) problems.push(`table ${table} has ${keyProblem}`);
 			}
 		}
-		const probes = [...this.#q.privilegeProbes];
 		const indexes = this.#q.ids.sidIndexes;
 		if (this.#ids) {
-			probes.push(...this.#q.ids.privilegeProbes);
 			const columns = await this.#columns(idTable);
 			const found = Object.keys(PG_DECLARED_COLUMNS.ids)
 				.filter(column => !columns.has(column))
@@ -7939,25 +8016,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			}
 			if (found.length > 0) problems.push(`table ${idTable} has ${found.join(", ")}`);
 		}
-		// Why each probe failed, kept for the refusal's cause: an outage and a missing right read alike in
-		// the sentence below, and only the server's own words tell them apart.
-		const refusals: Error[] = [];
-		for (const { table, privilege, probe } of probes) {
-			try {
-				await this.#fencedTransaction("open", [], transaction => run(transaction, probe, {}).then(() => undefined));
-			} catch (err) {
-				refusals.push(toError(err));
-				problems.push(`the store's login cannot ${privilege} on table ${table}`);
-			}
-		}
 		if (problems.length > 0) {
 			throw new StoreError(
 				`SqlSessionStorage: ${problems.join("; ")}. The store starts only on blob, reference and id tables as ` +
-					`${SCHEMA_DOCS} gives them, which this login can write.`,
-				undefined,
-				// The first probe's own error: an outage and a missing right read alike above, and this is what
-				// tells them apart. `storeErrorFields` reads its codes through the chain.
-				refusals.length > 0 ? { cause: refusals[0] } : undefined,
+					`${SCHEMA_DOCS} gives them.`,
 			);
 		}
 		const spend = await this.#spendTableProblems();

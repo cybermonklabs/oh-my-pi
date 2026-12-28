@@ -1729,13 +1729,18 @@ const NON_OWNER_STARTUP: readonly RegExp[] = [
 	/^SELECT pg_catalog\.has_schema_privilege\(\$1, 'CREATE'\) AS can_create, /,
 	// MySQL: which of the store's tables are there, read before it would make any.
 	/^SELECT EXISTS \(SELECT 1 FROM information_schema\.TABLES WHERE TABLE_SCHEMA = DATABASE\(\) AND TABLE_NAME = \?\) AS `session`, /,
-	// MySQL: the blob and reference tables' keys, and statements that change no row and need one privilege each.
+	// MySQL: the blob and reference tables' keys, and the spend table's statements that change no row and need one
+	// privilege each.
 	/^SELECT COLUMN_NAME AS name FROM information_schema\.KEY_COLUMN_USAGE /,
 	// MySQL: the id table's indexes led by session_id.
 	/^SELECT INDEX_NAME AS name FROM information_schema\.STATISTICS /,
 	/^INSERT INTO \S+ \([a-z0-9_, ]+\) SELECT [a-z0-9_, ]+ FROM \S+ WHERE 1 = 0$/,
 	/^DELETE FROM \S+ WHERE 1 = 0$/,
 	/^UPDATE \S+ SET (path = path|sha256 = sha256) WHERE 1 = 0$/,
+	// MySQL: the grants check, a statement per table and row privilege that changes, locks and returns no row.
+	/^SELECT \* FROM \S+ LIMIT 0$/,
+	/^INSERT INTO \S+ \([a-z0-9_, ]+\) SELECT v(?:, v)* FROM \(SELECT '' AS v\) AS probe WHERE 1 = 0$/,
+	/^UPDATE \S+ SET [a-z0-9_]+ = '' WHERE 1 = 0$/,
 	// MySQL: whether the server has NOWAIT locking reads.
 	/^SELECT VERSION\(\) AS version$/,
 	// MySQL and MariaDB: the lock form the version picked, once, matching no row (a read a row grant allows).

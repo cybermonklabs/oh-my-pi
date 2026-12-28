@@ -578,7 +578,10 @@ describe.skipIf(!MYSQL)("a MySQL store's own refusals carry a client's codes and
 			const logged = loggedText();
 			const error = await rejection(SqlSessionStorage.create({ client, ...options, claims: true }));
 			expect(error.name).toBe("StoreError");
-			expect(error.message).toContain(`the store's login cannot DELETE on table ${options.table}_blobs`);
+			expect(error.message).toBe(
+				"SqlSessionStorage: the store's login lacks privileges the store uses on its tables (SELECT, INSERT, " +
+					`UPDATE and DELETE on each). Grant it DELETE on table ${options.table}_blobs.`,
+			);
 			expectHeldOnly(error, logged);
 			expect(Reflect.get(heldDriver(error), "errno")).toBe(1142);
 		} finally {
@@ -686,6 +689,42 @@ describe.skipIf(!MYSQL)("a MySQL store's own refusals carry a client's codes and
 				await storage.drain().catch(() => undefined);
 			} finally {
 				fencing = false;
+				await drop();
+			}
+		}, 60_000);
+	}
+});
+
+// A start-up's lock check that a MySQL or MariaDB server refuses for want of a privilege (error 1142, or 1143 for a
+// column) gives the refusal the grants check before it gives, for the lease table: a refused read of the lease table
+// leaves the store unable to claim, and the remedy is the grants, not the server's bare codes.
+describe.skipIf(!MYSQL)("a MySQL start-up's lock check refused for want of a privilege", () => {
+	for (const errno of [1142, 1143]) {
+		it(`gives the grants refusal for the lease table, its codes and the text held (error ${errno})`, async () => {
+			const { client, options, drop } = freshMysql(real =>
+				refusingStatements(
+					real,
+					query => /FOR SHARE NOWAIT|LOCK IN SHARE MODE NOWAIT/.test(query),
+					planted({ code: "ERR_MYSQL_SERVER_ERROR", errno, sqlState: "42000" }),
+				),
+			);
+			try {
+				const logged = loggedText();
+				const error = await rejection(SqlSessionStorage.create({ client, ...options, claims: true }));
+				expect({
+					name: error.name,
+					message: error.message,
+					errno: Reflect.get(heldDriver(error), "errno"),
+				}).toEqual({
+					name: "StoreError",
+					message:
+						"SqlSessionStorage: the store's login lacks privileges the store uses on its tables (SELECT, " +
+						"INSERT, UPDATE and DELETE on each). Grant it SELECT, INSERT, UPDATE and DELETE on table " +
+						`${options.leaseTable}.`,
+					errno,
+				});
+				expectHeldOnly(error, logged);
+			} finally {
 				await drop();
 			}
 		}, 60_000);

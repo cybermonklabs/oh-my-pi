@@ -602,6 +602,18 @@ const POSTGRES_URL = process.env.OMP_TEST_SQL_POSTGRES_URL;
 const APPLY_YOURSELF =
 	'or apply the schema in docs/session.md ("SQL session storage") yourself and open the store with ' +
 	"createTable: false (OMP_SESSION_SQL_CREATE_TABLE=0).";
+/**
+ * What a MySQL refusal for want of row grants says before the grants it names: "Grant it SELECT, UPDATE and DELETE
+ * on tables a and b; DELETE on table c."
+ */
+const LACKS_GRANTS =
+	"SqlSessionStorage: the store's login lacks privileges the store uses on its tables (SELECT, INSERT, UPDATE and " +
+	"DELETE on each). Grant it ";
+/** What that refusal adds for the lease table when the login sees nothing of it, which may then also be missing. */
+const UNSEEN_LEASE =
+	" This login sees nothing of table omp_session_leases, which may also be missing: if the server refuses a grant " +
+	"on it for want of the table (error 1146), grant CREATE on it as well, and the store makes it at start-up with " +
+	'createTable on, or apply the schema in docs/session.md ("SQL session storage").';
 /** The tables a start-up on an empty MySQL database makes, in the order it sends them, the kept table aside. */
 const RACED_TABLES = [
 	"omp_session_files",
@@ -685,12 +697,12 @@ interface MysqlLogin extends AsyncDisposable {
 	readonly url: string;
 }
 
-async function mysqlLogin(): Promise<MysqlLogin> {
+async function mysqlLogin(server = MYSQL_URL ?? ""): Promise<MysqlLogin> {
 	const n = refusalLogins++;
 	const database = `omp_refusal_${process.pid}_${n}`;
 	const user = `omp_refusal_${process.pid}_${n}`;
 	const password = Bun.randomUUIDv7();
-	const admin = new SQL(MYSQL_URL ?? "");
+	const admin = new SQL(server);
 	// For the host the server sees for this client: see sql-session-lease-fixture.ts.
 	const [seen] = (await admin.unsafe("SELECT SUBSTRING_INDEX(USER(), '@', -1) AS host")) as Array<{ host: string }>;
 	const account = `'${user}'@'${String(seen?.host).replaceAll("'", "''")}'`;
@@ -706,7 +718,7 @@ async function mysqlLogin(): Promise<MysqlLogin> {
 		await dispose();
 		throw err;
 	}
-	const url = urlWith(MYSQL_URL ?? "", { user, password, database });
+	const url = urlWith(server, { user, password, database });
 	return { admin, database, user, account, url, [Symbol.asyncDispose]: dispose };
 }
 
@@ -860,8 +872,8 @@ function meetingAtCreate(client: SqlSessionStorageClient, meet: Meeting, made: s
 // driver's code, the SQLSTATE and MySQL's error number (MySQL sends the MySQL refusals here under 42000), and a
 // refusal to make a table or add a column names the table, the column and what to do. None shows the server's own
 // sentence, which names the login; each row reads that sentence from where the refusal keeps it, as the control.
-// A start-up with nothing to make opens, on MySQL too, whose login may then lack CREATE. A MySQL table the login may
-// not read, which information_schema hides from it, is named with the grants the store needs on it.
+// A start-up with nothing to make opens, on MySQL too, whose login may then lack CREATE. A MySQL table the login lacks
+// a row grant on, which information_schema may hide from it, is named with every grant it lacks.
 describe("a start-up refusal on a real server names its cause, and for a table it may not make, what to do", () => {
 	it.skipIf(!MYSQL_URL)(
 		"MySQL, an unknown database: error 1049",
@@ -1053,7 +1065,7 @@ describe("a start-up refusal on a real server names its cause, and for a table i
 	);
 
 	it.skipIf(!MYSQL_URL)(
-		"MySQL, a login with row rights on every table another login made but the lease table, which information_schema then hides from it: error 1142, that table, and the grants it needs, with createTable on and off",
+		"MySQL, a login with row rights on every table another login made but the lease table, which information_schema then hides from it: error 1142, that table, and the grants it lacks, with createTable on and off",
 		async () => {
 			await using login = await mysqlLogin();
 			await ownerMadeTables(login);
@@ -1077,9 +1089,8 @@ describe("a start-up refusal on a real server names its cause, and for a table i
 			const file = "/sessions/p/granted.jsonl";
 			const line = "a line written once the lease table was granted\n";
 			const refusal = (dsnFile: string): string =>
-				`${opening(dsnFile)} (ERR_MYSQL_SERVER_ERROR 42000 1142): SqlSessionStorage: the store's login may not ` +
-				`read table ${lease}. Grant it SELECT, INSERT, UPDATE and DELETE on that table, which the store needs on ` +
-				"each of its tables.";
+				`${opening(dsnFile)} (ERR_MYSQL_SERVER_ERROR 42000 1142): ${LACKS_GRANTS}SELECT, INSERT, UPDATE and ` +
+				`DELETE on table ${lease}.${UNSEEN_LEASE}`;
 			expect({
 				listed,
 				read,
@@ -1103,34 +1114,47 @@ describe("a start-up refusal on a real server names its cause, and for a table i
 	);
 
 	it.skipIf(!MYSQL_URL)(
-		"MySQL, a login with CREATE on the database and row rights on every table but the lease table: the lock check's error 1142, with its codes and not the lock-syntax wording",
+		"MySQL, a login with CREATE on the database and row rights on every table but the lease table: error 1142, that table, and the grants it lacks, not the lock check's bare codes; following it opens, writes, claims and reads",
 		async () => {
 			await using login = await mysqlLogin();
 			await ownerMadeTables(login);
 			const lease = "omp_session_leases";
 			await grantRowsBut(login, lease);
 			await login.admin.unsafe(`GRANT CREATE ON ${login.database}.* TO ${login.account}`);
+			// The control on the case: with CREATE on the database the login's information_schema lists the lease table,
+			// so start-up makes none and meets no refusal before its grants check, and the server refuses it a read.
+			const listed = await rowsSeen(
+				login.url,
+				`SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '${lease}'`,
+			);
+			const read = await answer(login.url, `SELECT 1 FROM ${lease} WHERE false`);
 			const { dsnFile, error } = await refusedStartUp(login.url);
 			const text = clientText(error);
-			// The control: once the login may read and lock the lease table, the same start-up opens, so the server
-			// takes the lock syntax its version calls for.
+			// The remedy it names: with those grants on the lease table, the same start-up opens, so the server takes
+			// the lock syntax its version calls for, and a write, a claim and a read go through.
 			await login.admin.unsafe(
 				`GRANT SELECT, INSERT, UPDATE, DELETE ON ${login.database}.${lease} TO ${login.account}`,
 			);
 			expect({
+				listed,
+				read,
 				message: error.message,
 				// The server's own sentence, kept under the refusal: a read of the lease table refused for want of a right.
 				lease: text.includes(lease),
 				names: text.includes(login.user),
 				...shows(error, text),
-				remedied: await startUp(login.url),
+				remedied: await startUseAndClaim(login.url),
 			}).toEqual({
-				message: `${opening(dsnFile)} (ERR_MYSQL_SERVER_ERROR 42000 1142)`,
+				listed: 1,
+				read: 1142,
+				message:
+					`${opening(dsnFile)} (ERR_MYSQL_SERVER_ERROR 42000 1142): ${LACKS_GRANTS}SELECT, INSERT, UPDATE and ` +
+					`DELETE on table ${lease}.`,
 				lease: true,
 				names: true,
 				inMessage: false,
 				printed: false,
-				remedied: "opened",
+				remedied: USED_AND_CLAIMED,
 			});
 		},
 		60_000,
@@ -1553,4 +1577,261 @@ describe("resolveSessionStorage with openOnFirstUse", () => {
 			await otherClient.end();
 		}
 	});
+});
+
+const MYSQL57_URL = process.env.OMP_TEST_SQL_MYSQL57_URL;
+/** {@link startUseAndClaim}'s outcome on a store that opens and serves a session. */
+const USED_AND_CLAIMED = { start: "opened", write: "ok", claim: "held", read: "same" };
+/** The tables a MySQL store that claims needs, in the order its grants refusal names them. */
+const GRANTED_TABLES = [
+	"omp_session_files",
+	"omp_session_files_parts",
+	"omp_session_files_blobs",
+	"omp_session_files_refs",
+	"omp_session_leases",
+	"omp_session_files_ids",
+];
+
+/**
+ * The CLI's start-up on `url` (through a DSN file), then a write, a claim and a read of one session through it: each
+ * step's outcome, or the start-up's refusal alone.
+ */
+async function startUseAndClaim(url: string): Promise<Record<string, string>> {
+	const id = "01a1f000-0000-7000-8000-00000000ee07";
+	const file = `/sessions/p/2026-12-28T00-00-00-000Z_${id}.jsonl`;
+	const header = { type: "session", version: 3, id, timestamp: "2026-12-28T00:00:00.000Z", cwd: "/p" };
+	const transcript = `${JSON.stringify(header)}\n`;
+	const dsnFile = await writeDsnFile(`${url}\n`);
+	let storage: SessionStorage;
+	try {
+		storage = await resolveSessionStorage({
+			settings: Settings.isolated(),
+			env: { OMP_SESSION_STORAGE: "sql", OMP_SESSION_SQL_DSN_FILE: dsnFile },
+		});
+	} catch (err) {
+		return { start: toError(err).message };
+	}
+	const outcome: Record<string, string> = { start: "opened" };
+	try {
+		await storage.writeText(file, transcript);
+		if (storage instanceof SqlSessionStorage) await storage.drain();
+		outcome.write = "ok";
+		const release = await storage.acquireSessionClaim?.(id, file);
+		outcome.claim = typeof release === "function" ? "held" : String(release);
+		if (typeof release === "function") release();
+		outcome.read = (await storage.readText(file)) === transcript ? "same" : "different";
+	} catch (err) {
+		outcome.failed = toError(err).message;
+	} finally {
+		if (storage instanceof SqlSessionStorage) {
+			await storage.releaseHeldClaims?.();
+			await storage.drain().catch(() => undefined);
+		}
+	}
+	return outcome;
+}
+
+// On MySQL and MariaDB, information_schema lists a table and its columns to a login with any one right on it, and
+// hides one it has none on, so the look at which tables are there cannot tell a login that may only insert into a
+// table from one that may use it. Start-up proves each row grant the store uses (SELECT, INSERT, UPDATE, DELETE) on
+// each table it needs, by a statement that changes, locks and returns no row, before anything reads their columns,
+// and refuses once, naming each table with every grant it lacks: granting what the refusal names is the one remedy.
+describe("a MySQL start-up proves each row grant on each of the store's tables, and names every one it lacks", () => {
+	it.skipIf(!MYSQL_URL)(
+		"MySQL, an insert-only login on tables another login made: error 1142, each table with the grants it lacks, with createTable on and off; following it opens, writes, claims and reads",
+		async () => {
+			await using login = await mysqlLogin();
+			await ownerMadeTables(login);
+			await login.admin.unsafe(`GRANT INSERT ON ${login.database}.* TO ${login.account}`);
+			// The control on the case: the login's information_schema lists the session table and its columns, so the
+			// look finds every table, and the server refuses the login a read of it.
+			const columns = await rowsSeen(
+				login.url,
+				"SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND " +
+					"TABLE_NAME = 'omp_session_files'",
+			);
+			const read = await answer(login.url, "SELECT 1 FROM omp_session_files WHERE false");
+			const on = await refusedStartUp(login.url);
+			const off = await refusedStartUp(login.url, { OMP_SESSION_SQL_CREATE_TABLE: "0" });
+			const text = clientText(on.error);
+			// The remedy it names, and nothing more.
+			for (const table of GRANTED_TABLES) {
+				await login.admin.unsafe(`GRANT SELECT, UPDATE, DELETE ON ${login.database}.${table} TO ${login.account}`);
+			}
+			const refusal = (dsnFile: string): string =>
+				`${opening(dsnFile)} (ERR_MYSQL_SERVER_ERROR 42000 1142): ${LACKS_GRANTS}SELECT, UPDATE and DELETE on ` +
+				"tables omp_session_files, omp_session_files_parts, omp_session_files_blobs, omp_session_files_refs, " +
+				"omp_session_leases and omp_session_files_ids.";
+			expect({
+				columns,
+				read,
+				createTableOn: on.error.message,
+				createTableOff: off.error.message,
+				names: text.includes(login.user),
+				...shows(on.error, text),
+				remedied: await startUseAndClaim(login.url),
+			}).toEqual({
+				columns: 7,
+				read: 1142,
+				createTableOn: refusal(on.dsnFile),
+				createTableOff: refusal(off.dsnFile),
+				names: true,
+				inMessage: false,
+				printed: false,
+				remedied: USED_AND_CLAIMED,
+			});
+		},
+		90_000,
+	);
+
+	it.skipIf(!MYSQL_URL)(
+		"MySQL, a login with CREATE on an empty database and no row grant: start-up makes every table, then error 1142, each table with the grants it lacks, not the ALTER of a column it could not see; following it opens, writes, claims and reads",
+		async () => {
+			await using login = await mysqlLogin();
+			await login.admin.unsafe(`GRANT CREATE ON ${login.database}.* TO ${login.account}`);
+			const { dsnFile, error } = await refusedStartUp(login.url);
+			const text = clientText(error);
+			// The control on the case: the start-up made every table (the kept table, made last, aside), and the
+			// login's information_schema lists none of their columns, which a look at them would read as missing.
+			const tables = (await login.admin.unsafe(
+				"SELECT TABLE_NAME AS name FROM information_schema.TABLES WHERE TABLE_SCHEMA = ?",
+				[login.database],
+			)) as Array<{ name: string }>;
+			const made = tables.map(row => row.name).sort();
+			const columns = await rowsSeen(
+				login.url,
+				"SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE()",
+			);
+			for (const table of GRANTED_TABLES) {
+				await login.admin.unsafe(
+					`GRANT SELECT, INSERT, UPDATE, DELETE ON ${login.database}.${table} TO ${login.account}`,
+				);
+			}
+			expect({
+				made,
+				columns,
+				message: error.message,
+				names: text.includes(login.user),
+				...shows(error, text),
+				remedied: await startUseAndClaim(login.url),
+			}).toEqual({
+				made: [...RACED_TABLES].sort(),
+				columns: 0,
+				message:
+					`${opening(dsnFile)} (ERR_MYSQL_SERVER_ERROR 42000 1142): ${LACKS_GRANTS}SELECT, INSERT, UPDATE and ` +
+					"DELETE on tables omp_session_files, omp_session_files_parts, omp_session_files_blobs, " +
+					"omp_session_files_refs, omp_session_leases and omp_session_files_ids.",
+				names: true,
+				inMessage: false,
+				printed: false,
+				remedied: USED_AND_CLAIMED,
+			});
+		},
+		90_000,
+	);
+
+	// The server answers a login's read of a table it holds no right on with 1142 whether or not the table is there,
+	// and a grant of the row privileges alone on a missing table fails (1146), so the refusal says what to do then.
+	it.skipIf(!MYSQL_URL)(
+		"MySQL, a login with row rights on every table but the lease table, which is missing: error 1142, that table, the grants, and what to do if the table is missing; following it opens, writes, claims and reads",
+		async () => {
+			await using login = await mysqlLogin();
+			await ownerMadeTables(login);
+			const lease = "omp_session_leases";
+			await grantRowsBut(login, lease);
+			await login.admin.unsafe(`DROP TABLE ${login.database}.${lease}`);
+			// The control on the case: the login's read of the missing table is refused as one of a table it may not read.
+			const read = await answer(login.url, `SELECT 1 FROM ${lease} WHERE false`);
+			const on = await refusedStartUp(login.url);
+			const off = await refusedStartUp(login.url, { OMP_SESSION_SQL_CREATE_TABLE: "0" });
+			const grant = (privileges: string): Promise<unknown> =>
+				login.admin.unsafe(`GRANT ${privileges} ON ${login.database}.${lease} TO ${login.account}`).then(
+					() => "ran",
+					(err: unknown) => (err instanceof Error && "errno" in err ? err.errno : toError(err).message),
+				);
+			// The grant the refusal names first is refused for want of the table; with CREATE it is taken.
+			const rowGrants = await grant("SELECT, INSERT, UPDATE, DELETE");
+			const withCreate = await grant("CREATE, SELECT, INSERT, UPDATE, DELETE");
+			// Now the login may look: with createTable off the table is missing, and with it on the store makes it.
+			const offGranted = await refusedStartUp(login.url, { OMP_SESSION_SQL_CREATE_TABLE: "0" });
+			const missing = `createTable is false, but the database has no table ${lease}.`;
+			const refusal = (dsnFile: string): string =>
+				`${opening(dsnFile)} (ERR_MYSQL_SERVER_ERROR 42000 1142): ${LACKS_GRANTS}SELECT, INSERT, UPDATE and ` +
+				`DELETE on table ${lease}.${UNSEEN_LEASE}`;
+			expect({
+				read,
+				createTableOn: on.error.message,
+				createTableOff: off.error.message,
+				rowGrants,
+				withCreate,
+				// A refusal that does not match shows whole.
+				offGranted: offGranted.error.message.includes(missing) ? missing : offGranted.error.message,
+				remedied: await startUseAndClaim(login.url),
+			}).toEqual({
+				read: 1142,
+				createTableOn: refusal(on.dsnFile),
+				createTableOff: refusal(off.dsnFile),
+				rowGrants: 1146,
+				withCreate: "ran",
+				offGranted: missing,
+				remedied: USED_AND_CLAIMED,
+			});
+		},
+		90_000,
+	);
+
+	// MySQL 5.7 opens a store that does not claim (it bounds no lock wait, so a claiming store refuses to start
+	// there): the probes are statements 5.7 takes, and it answers them as MySQL 8.4 and MariaDB 11.8 do.
+	it.skipIf(!MYSQL57_URL)(
+		"MySQL 5.7, an insert-only login and a store that does not claim: each table but the lease table with the grants it lacks; following it opens, writes and reads",
+		async () => {
+			await using login = await mysqlLogin(MYSQL57_URL ?? "");
+			const owner = new SQL(urlWith(MYSQL57_URL ?? "", { database: login.database }));
+			try {
+				await (await SqlSessionStorage.create({ client: owner, claims: false })).drain();
+			} finally {
+				await owner.end();
+			}
+			await login.admin.unsafe(`GRANT INSERT ON ${login.database}.* TO ${login.account}`);
+			const clients: SQL[] = [];
+			// A store on a client of the login's own, or the start-up's refusal.
+			const open = (): Promise<SqlSessionStorage | string> => {
+				const client = new SQL(login.url);
+				clients.push(client);
+				return SqlSessionStorage.create({ client, claims: false }).catch((err: unknown) => toError(err).message);
+			};
+			try {
+				const refused = await open();
+				const named = GRANTED_TABLES.filter(table => table !== "omp_session_leases");
+				for (const table of named) {
+					await login.admin.unsafe(
+						`GRANT SELECT, UPDATE, DELETE ON ${login.database}.${table} TO ${login.account}`,
+					);
+				}
+				const file = "/sessions/p/granted-57.jsonl";
+				const line = "a line written once the 5.7 login was granted\n";
+				const remedied = await open();
+				let read: string | undefined;
+				if (typeof remedied !== "string") {
+					await remedied.writeText(file, line);
+					read = await remedied.readText(file);
+					await remedied.drain();
+				}
+				expect({
+					refused: typeof refused === "string" ? refused : "opened",
+					remedied: typeof remedied === "string" ? remedied : "opened",
+					read,
+				}).toEqual({
+					refused:
+						`${LACKS_GRANTS}SELECT, UPDATE and DELETE on tables omp_session_files, omp_session_files_parts, ` +
+						"omp_session_files_blobs, omp_session_files_refs and omp_session_files_ids.",
+					remedied: "opened",
+					read: line,
+				});
+			} finally {
+				for (const client of clients) await client.end();
+			}
+		},
+		90_000,
+	);
 });
