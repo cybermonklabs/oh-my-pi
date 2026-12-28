@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, expect, it, setSystemTime, spyOn } from "bun:test";
+import * as fs from "node:fs";
 import { SessionHistoryNotLoadedError, type SessionReducer } from "@oh-my-pi/pi-coding-agent";
 import {
 	bindPreparedExtensions,
@@ -156,6 +157,69 @@ export default api => api.registerSessionReducer({ ...branchTimeReducer, id: ${J
 	const result = await bindPreparedExtensions([prepared], root.path());
 	expect(result.errors).toEqual([]);
 	expect(result.extensions[0]!.moduleHash).toBe(expected);
+});
+
+// A reload must run the source its module hash names. If it ran a later read of the file instead, an edit landing
+// mid-reload would put new reducer code under the old hash: a stored state from the old code would be read as current.
+it("runs a reloaded extension's reducer from the source its module hash names when the file changes mid-reload", async () => {
+	using root = TempDir.createSync("@reducer-reload-");
+	const file = root.join("extension.ts");
+	const id = `fixture.reload-hash.${root.path()}`;
+	const source = (label: string) => `export default api => api.registerSessionReducer({
+	id: ${JSON.stringify(id)},
+	version: 1,
+	scope: "file",
+	retains: "the label its module was written with",
+	init: () => ${JSON.stringify(label)},
+	step: () => undefined,
+	read: state => state,
+	validate: state => typeof state === "string",
+});
+`;
+	const load = async () => {
+		const prepared = await importExtensionModule(file, root.path());
+		expect(prepared.error).toBeNull();
+		expect((await bindPreparedExtensions([prepared], root.path())).errors).toEqual([]);
+		return prepared.moduleHash;
+	};
+	const label = () => decodeReducerState(foldSessionReducers([], new Set(), 0), id);
+	await Bun.write(file, source("old"));
+	const oldHash = await load();
+	const snapshot = foldSessionReducers([], new Set(), 0);
+	expect(decodeReducerState(snapshot, id)).toBe("old");
+
+	// The reload's first read of the file returns the old source and then leaves the new one on disk.
+	const realPath = fs.realpathSync(file);
+	const realFile = Bun.file.bind(Bun);
+	let edited = false;
+	const spy = spyOn(Bun, "file").mockImplementation(((target: string | URL, options?: BlobPropertyBag) => {
+		const handle = realFile(target, options);
+		if (edited || target !== realPath) return handle;
+		return new Proxy(handle, {
+			get(blob, prop, receiver) {
+				if (prop !== "text") return Reflect.get(blob, prop, receiver);
+				return async () => {
+					const text = await blob.text();
+					edited = true;
+					await Bun.write(realPath, source("new"));
+					return text;
+				};
+			},
+		});
+	}) as typeof Bun.file);
+	try {
+		expect(await load()).toBe(oldHash);
+	} finally {
+		spy.mockRestore();
+	}
+	expect(edited).toBe(true);
+	expect(label()).toBe("old");
+	expect(reducerRegistry.validReducerSnapshot(snapshot)).toBe(true);
+
+	// Once a reload runs the edited source, the state stored under the old one is refused.
+	expect(await load()).not.toBe(oldHash);
+	expect(label()).toBe("new");
+	expect(reducerRegistry.validReducerSnapshot(snapshot)).toBe(false);
 });
 
 it("preserves first branch times, including numeric keys, prototype names and nonfinite ledger values", () => {
