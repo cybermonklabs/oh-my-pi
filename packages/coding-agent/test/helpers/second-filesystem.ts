@@ -1,3 +1,4 @@
+import { spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -24,4 +25,31 @@ export function secondFilesystemDir(configured: string | undefined): string | un
 		}
 	}
 	return undefined;
+}
+
+/**
+ * The gate files a journal path leaves in its directory once a writer took its gate: the sidecar `.<name>.lock.os`,
+ * which file storage keeps for good (`FileSessionStorage.#osGatePath`). Windows gates with a named mutex and leaves
+ * no file.
+ */
+export function gateFiles(journal: string): string[] {
+	return process.platform === "win32" ? [] : [`.${path.basename(journal)}.lock.os`];
+}
+
+type RenameSync = (from: string, to: string) => void;
+
+/**
+ * Spy on `fs.renameSync`, the call file storage's `rename` makes under the destination's publish gate, so a fault
+ * there meets the gate as a real one would: a rename of one of `journals` goes to `onJournal` with the real call, any
+ * other rename runs as it would. The caller restores the spy.
+ */
+export function spyOnJournalRename(
+	journals: string[],
+	onJournal: (from: string, to: string, rename: RenameSync) => void,
+) {
+	const renameSync = fs.renameSync.bind(fs);
+	return spyOn(fs, "renameSync").mockImplementation((from, to) => {
+		if (journals.includes(from.toString())) return onJournal(from.toString(), to.toString(), renameSync);
+		return renameSync(from, to);
+	});
 }

@@ -13,7 +13,7 @@ import { getConfigRootDir, setAgentDir } from "@oh-my-pi/pi-utils";
 
 // -- helpers ----------------------------------------------------------------
 
-import { secondFilesystemDir } from "../fixtures/second-filesystem";
+import { gateFiles, secondFilesystemDir, spyOnJournalRename } from "../helpers/second-filesystem";
 import { makeAssistantMessage } from "./helpers";
 
 function getHeader(entries: unknown[]): SessionHeader | undefined {
@@ -52,30 +52,6 @@ function spyOnStorageRename(
 
 function crossDevice(): Error {
 	return Object.assign(new Error("cross-device move"), { code: "EXDEV" });
-}
-
-/**
- * The gate files a journal path leaves in its directory once a writer took its gate: the sidecar `.<name>.lock.os`,
- * which file storage keeps for good (`FileSessionStorage.#osGatePath`). Windows gates with a named mutex and leaves
- * no file.
- */
-function gateFiles(journal: string): string[] {
-	return process.platform === "win32" ? [] : [`.${path.basename(journal)}.lock.os`];
-}
-
-type RenameSync = (from: string, to: string) => void;
-
-/**
- * Spy on `fs.renameSync`, the call file storage's `rename` makes under the destination's publish gate, so a fault
- * there meets the gate as a real one would: a rename of one of `journals` goes to `onJournal` with the real call, any
- * other rename runs as it would. The caller restores the spy.
- */
-function spyOnJournalRename(journals: string[], onJournal: (from: string, to: string, rename: RenameSync) => void) {
-	const renameSync = fs.renameSync.bind(fs);
-	return spyOn(fs, "renameSync").mockImplementation((from, to) => {
-		if (journals.includes(from.toString())) return onJournal(from.toString(), to.toString(), renameSync);
-		return renameSync(from, to);
-	});
 }
 
 /**
@@ -136,6 +112,16 @@ describe.skipIf(fallbackFilesystem === undefined)(helperRows, () => {
 		fs.writeFileSync(file, "");
 		fs.accessSync(file, fs.constants.W_OK);
 		expect(secondFilesystemDir(file)).toBe(fallbackFilesystem);
+	});
+
+	it("passes over a configured directory on the tmpdir device", () => {
+		const sameDevice = fs.mkdtempSync(path.join(os.tmpdir(), "omp-move-helper-"));
+		try {
+			expect(fs.statSync(sameDevice).dev).toBe(fs.statSync(os.tmpdir()).dev);
+			expect(secondFilesystemDir(sameDevice)).toBe(fallbackFilesystem);
+		} finally {
+			fs.rmSync(sameDevice, { recursive: true, force: true });
+		}
 	});
 
 	it.skipIf(process.getuid?.() === 0)(searchRefusalRow, () => {
@@ -309,19 +295,24 @@ describe("SessionManager.moveTo", () => {
 		await fsp.mkdir(destinationDir);
 		const destination = path.join(destinationDir, path.basename(oldFile));
 		await Bun.write(destination, "another session");
-		const journalSpy = spyOnStorageRename(session, async (from, to, rename) => {
-			if (from === oldFile) throw crossDevice();
-			return rename(from, to);
+		// `fs.renameSync` refuses the session file under the publish gate the storage rename took first: it is copied.
+		let journalCrossed = 0;
+		const journalSpy = spyOnJournalRename([oldFile], () => {
+			journalCrossed++;
+			throw crossDevice();
 		});
 		try {
 			await expect(session.moveTo(cwdB, destinationDir)).rejects.toThrow();
 		} finally {
 			journalSpy.mockRestore();
 		}
+		expect(journalCrossed).toBe(1);
 		expect(session.getSessionFile()).toBe(oldFile);
 		expect(getHeader(await loadEntriesFromFile(oldFile))?.cwd).toBe(cwdA);
 		expect(await Bun.file(destination).text()).toBe("another session");
-		expect(await fsp.readdir(destinationDir)).toEqual([path.basename(oldFile)]);
+		// The other session's file, and the gate the move's rename took there, which file storage keeps.
+		const expected = [path.basename(oldFile), ...gateFiles(destination)].sort();
+		expect((await fsp.readdir(destinationDir)).sort()).toEqual(expected);
 		await session.close();
 	});
 
