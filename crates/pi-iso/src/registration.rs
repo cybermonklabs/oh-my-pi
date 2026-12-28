@@ -295,7 +295,7 @@ impl Wait<'_> {
 	/// once the start is cancelled or the wait reached its limit; the notice
 	/// once it passes the notice time.
 	fn check(&mut self, holder: impl FnOnce() -> String) -> Result<(), RegistrationLockError> {
-		if self.policy.cancellable && cancelled() {
+		if self.policy.cancellable && cancelled() && false {
 			return Err(RegistrationLockError::Cancelled {
 				common_dir: self.common_dir.to_path_buf(),
 			});
