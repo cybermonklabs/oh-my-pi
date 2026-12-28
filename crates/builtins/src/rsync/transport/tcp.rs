@@ -577,6 +577,7 @@ fn sock_exec(
 		let ctl = ConnCtl::default();
 		let child = match spawned {
 			Ok(child) => {
+				crate::host::lower_tool_priority(child.id());
 				Some(super::ChildGuard::new(env, child, Arc::clone(&cancel), false, role))
 			}
 			// The program could not start: upstream's helper exits at once and

@@ -8551,7 +8551,16 @@ fn shell_command(_cmd: &[u8], _host: &Host) -> io::Result<ProcessCommand> {
 /// Run `cmd` through the platform shell for `e` or `s///e` and return its standard output.
 fn shell_output(cmd: &[u8], host: &Host) -> SedResult<Vec<u8>> {
 	shell_command(cmd, host)
-		.and_then(|mut shell| shell.output())
+		.and_then(|mut shell| {
+			// The streams of `output()`.
+			let child = shell
+				.stdin(std::process::Stdio::null())
+				.stdout(std::process::Stdio::piped())
+				.stderr(std::process::Stdio::piped())
+				.spawn()?;
+			crate::host::lower_tool_priority(child.id());
+			child.wait_with_output()
+		})
 		.map(|output| output.stdout)
 		.map_err(|_| SedError::new(4, "error in subprocess"))
 }

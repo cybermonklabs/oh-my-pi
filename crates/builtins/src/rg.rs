@@ -1427,6 +1427,9 @@ impl Decompressor {
 			.stderr(Stdio::piped())
 			.kill_on_drop(true);
 		let mut child = command.spawn()?;
+		if let Some(pid) = child.id() {
+			crate::host::lower_tool_priority(pid);
+		}
 		let stdout = child.stdout.take();
 		let mut stderr = child.stderr.take().ok_or_else(|| io::Error::other("decompressor stderr missing"))?;
 		let stderr = Aborting::spawn(async move {

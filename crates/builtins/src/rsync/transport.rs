@@ -1245,6 +1245,7 @@ fn spawn_piped(
 		let child = cmd.spawn();
 		drop(cmd);
 		let child = child?;
+		crate::host::lower_tool_priority(child.id());
 		let (reader, _, probe) = sock_halves(Sock::Unix(ours_from), cancel, ctl);
 		let (_, writer, _) = sock_halves(Sock::Unix(ours_to), cancel, ctl);
 		Ok(Connection {
