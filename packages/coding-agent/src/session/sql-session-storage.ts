@@ -4771,7 +4771,11 @@ function heldErrorsClient(client: SqlSessionStorageClient): SqlSessionStorageCli
 			return held(err);
 		}
 	};
-	const call = <T>(run: () => T | Promise<T>): Promise<T> => Promise.resolve(read(run)).catch(held);
+	// `map` makes what the client gave the store's own object in the `then` that holds a rejection. A promise
+	// resolved with an object reads that object's `then`: a promise of the store's resolved with the client's own
+	// object would read it after the hold, and a throw there would reach the store as it was thrown.
+	const call = <T, R = T>(run: () => T | Promise<T>, map?: (value: T) => R): Promise<R> =>
+		Promise.resolve(read(run)).then(map, held);
 	const executor = (inner: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
 		unsafe: (query, values) => call(() => inner.unsafe(query, values)),
 	});
@@ -4810,7 +4814,7 @@ function heldErrorsClient(client: SqlSessionStorageClient): SqlSessionStorageCli
 		},
 		get reserve() {
 			const reserve = read(() => client.reserve);
-			return reserve ? () => call(() => reserve.call(client)).then(reserved) : undefined;
+			return reserve ? () => call(() => reserve.call(client), reserved) : undefined;
 		},
 		get end() {
 			const end = read(() => client.end);

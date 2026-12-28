@@ -5,9 +5,14 @@
  * {@link ClientRecorder} gives the code under test a recording client: a proxy that logs every `get`, `has`,
  * `ownKeys`, property description and call made of the client, of its `options`, of a transaction handle it
  * passes and of a connection it reserves, each with the code site that made it (the first stack frame outside
- * this file, used only to tell two sites apart). {@link clientCensus} runs a scenario once to find the sites,
- * then once more per site with that site throwing a planted error (a call: once throwing, once rejecting), and
- * routes the site by where the planted error went:
+ * this file, used only to tell two sites apart). {@link clientCensus} runs a scenario once to find its accesses,
+ * then once more per access with that one access throwing a planted error (a call: once throwing, once
+ * rejecting), and routes the access by where the planted error went. Each access is planted on its own, not
+ * each site: one site can be met first under a `catch` that holds the error and later where nothing does,
+ * and only a throw at the later access routes that one. An access is named by its site, its step and its
+ * occurrence: it is the `n`th access of that member at that site in that step. The count starts again in
+ * each step, so a store's own timer (a heartbeat), which meets the same sites as the steps do and beats a
+ * different number of times in each run, moves only the count of the step it beat in. The routes:
  *
  * - `held`: `SqlDriverError.of`, the constructor of every held client error, received it, and its text was
  *   shown nowhere. A read inside the store's boundary (its `read()`, its `call()`, its transaction's holding
@@ -15,8 +20,8 @@
  * - `dropped`: nothing held it and nothing showed it: the code that met it let it go.
  * - `shown`: its text reached an error a step of the scenario met (its message or its printed form), a log
  *   line, a console warning or error, or a rejection nothing handled.
- * - `unreached`: the run with that site armed never made the read or call, so nothing is known of it.
- * - `hung`: the run with that site armed did not end within {@link RUN_BOUND_MS}; the census goes on without it.
+ * - `unreached`: the run with that access armed never made it, so nothing is known of it.
+ * - `hung`: the run with that access armed did not end within {@link RUN_BOUND_MS}; the census goes on without it.
  *
  * A planted throw, not the stack of the access, tells whether a site is inside the boundary: what happens to a
  * throw there is the contract itself, whatever the code around the site is called, while a stack test would
@@ -49,9 +54,18 @@ export interface ClientAccess {
 	readonly site: string;
 }
 
-/** What a run of a census plants: at the first access at `at`, a throw of `error`, or a call rejecting with it. */
+/**
+ * An access as a run met it: the step of the scenario it was made in, and its occurrence there, 1 for the first
+ * access of that member at that site in that step, 2 for the second.
+ */
+export interface ClientOccurrence extends ClientAccess {
+	readonly step: string;
+	readonly occurrence: number;
+}
+
+/** What a run of a census plants: at the access `at`, a throw of `error`, or a call rejecting with it. */
 export interface CensusFault {
-	readonly at: ClientAccess;
+	readonly at: ClientOccurrence;
 	readonly mode: "throw" | "reject";
 	readonly error: Error;
 	readonly fired: PromiseWithResolvers<void>;
@@ -74,14 +88,21 @@ function codeSite(): string {
 	return "";
 }
 
-function sameAccess(one: ClientAccess, other: ClientAccess): boolean {
-	return one.on === other.on && one.trap === other.trap && one.key === other.key && one.site === other.site;
+function sameOccurrence(one: ClientOccurrence, other: ClientOccurrence): boolean {
+	return (
+		one.on === other.on &&
+		one.trap === other.trap &&
+		one.key === other.key &&
+		one.site === other.site &&
+		one.step === other.step &&
+		one.occurrence === other.occurrence
+	);
 }
 
 /** Record the reads and calls the code under test makes of a client, and throw at the one a census planted. */
 export class ClientRecorder {
-	/** Every access recorded, with the step of the scenario it was made in. */
-	readonly accesses: Array<ClientAccess & { readonly step: string }> = [];
+	/** Every access recorded, with the step of the scenario it was made in and its occurrence there. */
+	readonly accesses: ClientOccurrence[] = [];
 	/** The step of the scenario running now. */
 	step = "";
 	readonly #fault: CensusFault | undefined;
@@ -90,6 +111,8 @@ export class ClientRecorder {
 	/** What a recorded `end()` returned, and the give-backs of connections that never reached the code under test. */
 	readonly #pending: Promise<unknown>[] = [];
 	#forwarding = 0;
+	/** How many accesses of each member at each site each step has made so far. */
+	readonly #occurrences = new Map<string, number>();
 
 	constructor(fault?: CensusFault) {
 		this.#fault = fault;
@@ -267,14 +290,19 @@ export class ClientRecorder {
 
 	#note(on: string, trap: CensusTrap, key: PropertyKey): CensusFault | undefined {
 		const access: ClientAccess = { on, trap, key: String(key), site: codeSite() };
-		this.accesses.push({ ...access, step: this.step });
+		const step = this.step;
+		const counted = [step, on, trap, access.key, access.site].join("\0");
+		const occurrence = (this.#occurrences.get(counted) ?? 0) + 1;
+		this.#occurrences.set(counted, occurrence);
+		const met: ClientOccurrence = { ...access, step, occurrence };
+		this.accesses.push(met);
 		for (const waiter of this.#waiters) {
 			if (!waiter.matches(access)) continue;
 			this.#waiters.delete(waiter);
 			waiter.resolve();
 		}
 		const fault = this.#fault;
-		if (!fault || fault.firedYet || !sameAccess(fault.at, access)) return undefined;
+		if (!fault || fault.firedYet || !sameOccurrence(fault.at, met)) return undefined;
 		fault.firedYet = true;
 		fault.fired.resolve();
 		return fault;
@@ -297,18 +325,16 @@ export interface CensusRun {
 }
 
 export interface CensusScenario {
-	/** A client's error whose text carries {@link sentinel}: each site is made to throw, or reject with, a new one. */
+	/** A client's error whose text carries {@link sentinel}: each access is made to throw, or reject with, a new one. */
 	readonly planted: () => Error;
 	readonly sentinel: string;
 	/** One run, start to end: it makes its clients with `run.recorder`, and does each step through `run.step`. */
 	readonly run: (run: CensusRun) => Promise<void>;
 }
 
-/** A site of a census, and the route a planted throw (or rejection) there took. */
-export interface CensusEntry extends ClientAccess {
+/** An access of a census, and the route a planted throw (or rejection) there took. */
+export interface CensusEntry extends ClientOccurrence {
 	readonly mode: "throw" | "reject";
-	/** The step the first run met the site in. */
-	readonly step: string;
 	readonly route: CensusRoute;
 	/** Each error a step met in the run that planted it, as `<step>: <message>`. */
 	readonly outcome: readonly string[];
@@ -320,7 +346,7 @@ export interface Census {
 	readonly entries: readonly CensusEntry[];
 }
 
-/** A site the code under test may leave unheld: the route a throw there must take, and why that is right. */
+/** A member the code under test may leave unheld: the route a throw there must take, and why that is right. */
 export interface CensusAllowance {
 	readonly on: string;
 	readonly trap: CensusTrap;
@@ -329,13 +355,13 @@ export interface CensusAllowance {
 	readonly reason: string;
 }
 
-/** How long one run may take: a run that hangs fails its site instead of the whole census, at the test's timeout. */
+/** How long one run may take: a run that hangs fails its access instead of the whole census, at the test's timeout. */
 const RUN_BOUND_MS = 60_000;
 
-/** How long a run waits, at the end of the step the first run met its site in, for a store's timer to meet it. */
+/** How long a run waits, at the end of the step the first run met its access in, for a store's timer to meet it. */
 const SITE_WAIT_MS = 5000;
 
-/** Run `scenario` once, then once per site it met, with a throw (and, at a call, a rejection) planted there. */
+/** Run `scenario` once, then once per access it made, with a throw (and, at a call, a rejection) planted there. */
 export async function clientCensus(scenario: CensusScenario): Promise<Census> {
 	const shownBy = [
 		vi.spyOn(logger, "error"),
@@ -366,7 +392,7 @@ export async function clientCensus(scenario: CensusScenario): Promise<Census> {
 				} catch (error) {
 					met.push({ step: name, error });
 				}
-				// The first run may have met the site by a timer of the store's own (a heartbeat): wait for it here.
+				// The first run may have met the access by a timer of the store's own (a heartbeat): wait for it here.
 				if (fault && name === faultStep && !recorder.faulted) await within(recorder.fault, SITE_WAIT_MS);
 			},
 			async cleanup(name, work) {
@@ -410,21 +436,15 @@ export async function clientCensus(scenario: CensusScenario): Promise<Census> {
 	};
 	try {
 		const first = await once();
-		const sites = new Map<string, ClientAccess & { readonly step: string }>();
-		for (const access of first.recorder.accesses) {
-			const key = [access.on, access.trap, access.key, access.site].join("\0");
-			if (!sites.has(key)) sites.set(key, access);
-		}
 		const entries: CensusEntry[] = [];
-		for (const at of sites.values()) {
+		for (const at of first.recorder.accesses) {
 			const modes: ReadonlyArray<CensusFault["mode"]> = at.trap === "apply" ? ["throw", "reject"] : ["throw"];
 			for (const mode of modes) {
 				const error = scenario.planted();
 				const fault: CensusFault = { at, mode, error, fired: Promise.withResolvers<void>(), firedYet: false };
 				const again = await once(fault, at.step);
 				const route = again.hung ? "hung" : routeOf(fault.firedYet, again.shown, again.received.includes(error));
-				const { on, trap, key, site, step } = at;
-				entries.push({ on, trap, key, site, step, mode, route, outcome: again.outcome });
+				entries.push({ ...at, mode, route, outcome: again.outcome });
 			}
 		}
 		return { baseline: { outcome: first.outcome, shown: first.shown }, entries };
@@ -461,10 +481,14 @@ export function censusMembers(entries: readonly CensusEntry[]): string[] {
 	return [...new Set(entries.map(censusMember))].sort();
 }
 
-/** An entry as a census table prints it: the member, how it was planted, its route, and where it was met. */
+/**
+ * An entry as a census table prints it: the member, how it was planted, its route, and where it was met (its step,
+ * its occurrence there, its site).
+ */
 export function censusLine(entry: CensusEntry): string {
 	const how = entry.mode === "reject" ? " (rejecting)" : "";
-	return `${censusMember(entry)}${how}: ${entry.route} (${entry.step}, at ${entry.site || "no frame"})`;
+	const where = `${entry.step} #${entry.occurrence}, at ${entry.site || "no frame"}`;
+	return `${censusMember(entry)}${how}: ${entry.route} (${where})`;
 }
 
 /** Each entry not held and named by no allowance with its route, as {@link censusLine} prints it. */

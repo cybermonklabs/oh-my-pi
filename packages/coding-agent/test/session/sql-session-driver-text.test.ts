@@ -643,6 +643,41 @@ describe("the census of every read and call a store makes of its client, at run 
 		]);
 	});
 
+	it("the census plants each access, not each site: a site met first where a catch holds and then where none does is shown the second time", async () => {
+		/** A read of `options` at one site in each step `steps` names: `held` holds a throw there, `unheld` passes it on. */
+		const reads = (steps: readonly string[]): CensusScenario => ({
+			planted: planted({ code: "ERR_POSTGRES_CONNECTION_CLOSED" }),
+			sentinel: SENTINEL,
+			async run({ recorder, step }) {
+				const client = recorder.client(noDatabase({ adapter: "sqlite" }));
+				for (const name of steps) {
+					await step(name, async () => {
+						try {
+							void client.options;
+						} catch (err) {
+							throw name === "held" ? SqlDriverError.of(err) : err;
+						}
+					});
+				}
+			},
+		});
+		// The control: the unheld read alone is shown.
+		const alone = await clientCensus(reads(["unheld"]));
+		expect(alone.entries.map(entry => `${entry.step}: ${censusMember(entry)}: ${entry.route}`)).toEqual([
+			"unheld: client get options: shown",
+		]);
+		const census = await clientCensus(reads(["held", "unheld"]));
+		expect(census.entries.map(entry => `${entry.step}: ${censusMember(entry)}: ${entry.route}`)).toEqual([
+			"held: client get options: held",
+			"unheld: client get options: shown",
+		]);
+		// Both reads are made at one site, this file's line, so a census that planted only a site's first access
+		// would plant the held read and never the unheld one.
+		const [first] = census.entries;
+		expect(first?.site).toContain("sql-session-driver-text.test.ts:");
+		expect(census.entries.map(entry => entry.site)).toEqual([first?.site, first?.site]);
+	});
+
 	for (const { adapter, url } of LEASE_BACKENDS) {
 		it.skipIf(!url)(
 			`${adapter}: every read and call, from open to close, is held`,
