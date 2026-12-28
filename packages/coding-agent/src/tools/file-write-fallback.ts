@@ -21,7 +21,7 @@
  * (`file ? file.write(content) : Bun.write(dst, content)`). It has four call
  * sites, and all of them route here:
  *
- * - `writethroughNoop` and `runLspWritethrough`'s `writeContent` (`lsp/writethrough.ts`),
+ * - `writethroughNoop` and `runLspWritethrough`'s `commitWrite` (`lsp/writethrough.ts`),
  *   the `WritethroughCallback` that `write` and `edit` both write through.
  *   `apply_patch` reaches it too: `LspFileSystem.write` (`edit/modes/patch.ts`),
  *   which it always injects, delegates to the same callback.
@@ -57,9 +57,12 @@
  *   target it can confirm is one, and reports `confirmedFile: false` when the
  *   target's metadata is behind the same boundary and the check cannot be resolved.
  * - The `lsp` tool's own writes: applying a workspace edit or a code action
- *   (`lsp/edits.ts`), and the Biome formatter, which writes the buffer and then
- *   shells out to `biome format --write` (`lsp/clients/biome-client.ts`) — a
- *   subprocess write no in-process seam can reach anyway.
+ *   (`lsp/edits.ts`), and the Biome formatter when it writes the buffer and
+ *   then shells out to `biome format --write` (`lsp/clients/biome-client.ts`)
+ *   — a subprocess write no in-process seam can reach anyway. When it formats
+ *   through standard input it writes no file: it returns the formatted bytes,
+ *   which write-through commits through this module's
+ *   {@link writeFileWithFallback}.
  *
  * ## Diverting
  *

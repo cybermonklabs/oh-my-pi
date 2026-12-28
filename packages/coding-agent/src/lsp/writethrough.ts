@@ -13,6 +13,7 @@ import {
 	workspaceDocumentPath,
 } from "./client";
 import { isBiomeServer } from "./clients";
+import { fileSnapshot, formatGap } from "./clients/biome-client";
 import { DEFAULT_LSP_SOURCE_POLICY, getConfig, getServersForFile, type LspSourcePolicy } from "./config";
 import {
 	captureDiagnosticVersions,
@@ -425,25 +426,72 @@ async function runLspWritethrough(
 
 	let finalContent = content;
 	// Bytes this operation has committed to disk; `undefined` until they land
-	// there (the caller already wrote `content` when `contentAlreadyWritten`).
+	// there (the caller already wrote `content` when `contentAlreadyWritten`),
+	// and again while a write is under way or after one failed, when what the
+	// file holds is not known.
 	let diskContent = contentAlreadyWritten ? content : undefined;
-	const writeContent = async (value: string) => {
-		await writeFileWithFallback(dst, value, file);
-		diskContent = value;
-	};
-	/** Commit {@link finalContent} unless those exact bytes are already on disk. */
-	const commitWrite = async () => {
-		if (diskContent !== finalContent) await writeContent(finalContent);
+	/**
+	 * Set once Biome produced, through standard input, the formatted content this operation commits. Biome returns its
+	 * output, which this operation writes over the file as Biome's format found it, so a commit writes only while the
+	 * file's snapshot is {@link biomeSnapshot}. Another formatter's result, and a result Biome's `format --write` wrote
+	 * to the file itself, commit as before.
+	 */
+	let biomeResult = false;
+	/** The snapshot of the file (`fileSnapshot`) that Biome's result is for, as its format began. */
+	let biomeSnapshot: string | undefined;
+	/** Set when a commit found the file saved, moved, removed or unreadable since this operation's last write. */
+	let savedSince = false;
+	/** The text such a save left in the file, which servers get in place of this operation's bytes. */
+	let savedText: string | undefined;
+	let commits: Promise<void> = Promise.resolve();
+	/**
+	 * Commit {@link finalContent} unless those exact bytes are already on disk. Commits run one at a time: a stop
+	 * that commits while an earlier commit is writing waits for that write to land, instead of writing again and
+	 * returning while the first write can still land over a later save. For Biome's result, a commit first checks that
+	 * the file is as {@link biomeSnapshot} found it, also when the result equals the content: a save since, also an
+	 * atomic save of the same text, a move, a removal or a file that cannot be read gives another snapshot, and then the
+	 * commit writes nothing and {@link finalContent} goes back to the bytes this operation wrote. A write that fails
+	 * leaves what the file holds unknown, so the next commit writes again and its failure surfaces.
+	 */
+	const commitWrite = () => {
+		const commit = commits.then(async () => {
+			if (biomeResult && !savedSince && diskContent !== undefined) {
+				await formatGap("commit", dst);
+				const found = await fileSnapshot(dst);
+				if (found.key !== biomeSnapshot) {
+					logger.warn(
+						"Write-through did not write Biome's formatted content: the file was saved, moved or removed since, or cannot be read",
+						{ path: dst },
+					);
+					savedSince = true;
+					savedText = found.text;
+					finalContent = diskContent;
+					return;
+				}
+				// Checked once: this commit writes the result over the file as Biome's format found it, and a later
+				// commit, as after a stop, finds the result on disk and writes nothing.
+				biomeResult = false;
+			}
+			if (diskContent === finalContent) return;
+			const value = finalContent;
+			diskContent = undefined;
+			await writeFileWithFallback(dst, value, file);
+			diskContent = value;
+		});
+		commits = commit.catch(() => {});
+		return commit;
 	};
 	let committed: Promise<void> | undefined;
 	/**
-	 * Commit the final bytes, then run the caller's `onCommitted` hook on them, once. A budget
-	 * timeout that interrupts the hook leaves the catch path awaiting this same run.
+	 * Commit the final bytes, then run the caller's `onCommitted` hook, once. A budget timeout
+	 * that interrupts the hook leaves the catch path awaiting this same run. After a commit found
+	 * the file saved since, the hook gets the saved text, as the base's read of the file after
+	 * `format --write` gave it; otherwise, and when no saved text could be read, the final bytes.
 	 */
 	const commitFinalWrite = async () => {
 		await commitWrite();
 		const onCommitted = runOptions?.onCommitted;
-		if (onCommitted) await (committed ??= onCommitted(finalContent));
+		if (onCommitted) await (committed ??= onCommitted(savedText ?? finalContent));
 	};
 	let writeNotified = false;
 	// Every call follows a commit, and the notice is bounded by its own timeout
@@ -519,7 +567,8 @@ async function runLspWritethrough(
 			if (useCustomFormatter) {
 				// Custom linters operate on on-disk input; the shared pre-write also
 				// supports implementations that inspect the file before formatting.
-				if (diskContent !== content) await writeContent(content);
+				// `finalContent` is still `content` here.
+				await commitWrite();
 				const [formattedContent, capturedVersions] = await Promise.all([
 					formatContent(
 						documentPath,
@@ -532,6 +581,16 @@ async function runLspWritethrough(
 					),
 					minVersionsPromise,
 				]);
+				// Biome's result through standard input that arrives after the operation stopped is not taken: the stop
+				// already committed `content`, and the file may have been written again since. A result Biome wrote to
+				// the file itself (`format --write`, the base's format) commits as the base committed it.
+				const fromBiome =
+					formattedContent.formatter !== undefined &&
+					isBiomeServer(formattedContent.formatter) &&
+					!formattedContent.written;
+				if (fromBiome) operationSignal?.throwIfAborted();
+				biomeResult = fromBiome;
+				biomeSnapshot = formattedContent.snapshot;
 				finalContent = formattedContent.content;
 				minVersions = capturedVersions;
 				if (formattedContent.failed) {
@@ -548,7 +607,15 @@ async function runLspWritethrough(
 						createMissing: enableDiagnostics,
 					});
 				}
-				await syncFileContent(documentPath, finalContent, cwd, lspServers, operationSignal, enableDiagnostics);
+				// After a save since this operation's write, servers get the saved text, which is what the file holds.
+				await syncFileContent(
+					documentPath,
+					savedText ?? finalContent,
+					cwd,
+					lspServers,
+					operationSignal,
+					enableDiagnostics,
+				);
 			} else {
 				// Created paths must exist before their first `didOpen`. tsserver also
 				// needs an acknowledged project reload: on delayed filesystem watchers
@@ -652,6 +719,8 @@ async function runLspWritethrough(
 	} finally {
 		endPendingDiskWrite(documentPath);
 	}
+	// Biome's formatted content was not written over a later save, move or removal, so the format did not reach the file.
+	if (savedSince) formatter = FileFormatResult.FAILED;
 
 	// A completed fetch with no result found no selected server that applies to the file: no report is pending.
 	let noServerApplies = false;

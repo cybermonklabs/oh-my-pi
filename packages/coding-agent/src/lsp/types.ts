@@ -279,6 +279,12 @@ export interface LinterClient {
 	format(filePath: string, content: string, signal?: AbortSignal): Promise<string>;
 
 	/**
+	 * {@link format}, and whether the client's formatter wrote the file itself, as Biome's `format --write` does. A
+	 * client without this method writes no file.
+	 */
+	formatOutcome?(filePath: string, content: string, signal?: AbortSignal): Promise<LinterFormatOutcome>;
+
+	/**
 	 * Get diagnostics for a file. Content should already be written to disk. `budgetMs` is how long the caller waits
 	 * for the result: a client that bounds its own runs must not end one sooner. A run the client ends at a bound of
 	 * its own rejects, so that the caller does not read the file as clean.
@@ -287,6 +293,19 @@ export interface LinterClient {
 
 	/** Dispose of any resources (e.g., LSP connection) */
 	dispose?(): void | Promise<void>;
+}
+
+/** What {@link LinterClient.formatOutcome} gives. */
+export interface LinterFormatOutcome {
+	/** The formatted content, as {@link LinterClient.format} returns it. */
+	readonly content: string;
+	/** Whether the formatter wrote the file itself, so that the file holds what it wrote and not the caller's bytes. */
+	readonly written: boolean;
+	/**
+	 * For a result Biome did not write itself, the snapshot of the file as its format began (`fileSnapshot` in
+	 * `clients/biome-client.ts`): the write-through writes the result only over the file in that state.
+	 */
+	readonly snapshot?: string;
 }
 
 /** Factory function to create a LinterClient */

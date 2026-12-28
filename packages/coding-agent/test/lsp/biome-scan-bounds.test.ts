@@ -11,6 +11,7 @@ import * as biomeScheduler from "../../src/lsp/clients/biome-scheduler";
 import { LspSession } from "../../src/lsp/session";
 import type { LinterClient, ServerConfig } from "../../src/lsp/types";
 import { type BiomeServiceGlobals, biomeThreadService } from "../../src/thread/services/biome";
+import { answersBiomeProbes } from "../helpers/fake-biome";
 import { writeFakeExecutable } from "../helpers/fake-executable";
 
 let temp: TempDir;
@@ -107,7 +108,8 @@ if (target.endsWith("blocker.ts")) {
 
 test("a format that a bound ended returns the supplied content even when its run exited 0", async () => {
 	const target = path.join(dir, "format.ts");
-	vi.spyOn(biomeProcess, "runBiome").mockImplementation(async () => {
+	vi.spyOn(biomeProcess, "runBiome").mockImplementation(async args => {
+		if (args[0] === "--version") return { stdout: "Version: 2.5.15\n", stderr: "", exitCode: 0, ok: true };
 		await Bun.write(target, "partially formatted\n");
 		return { stdout: "", stderr: "", exitCode: 0, ok: true, exceeded: "timeout" };
 	});
@@ -203,7 +205,7 @@ async function retireCachedAdapters(): Promise<void> {
 }
 
 test("a format whose native tree outlives its cleanup deadline keeps its exit kill, and dispose waits for the tree", async () => {
-	const command = writeFakeExecutable(dir, "biome-hang", "setInterval(() => {}, 60_000);\n");
+	const command = writeFakeExecutable(dir, "biome-hang", `${answersBiomeProbes()}setInterval(() => {}, 60_000);\n`);
 	const tree = holdBiomeExit();
 	const client = new BiomeClient({ command, fileTypes: [".ts"], rootMarkers: [] }, dir);
 	const controller = new AbortController();
@@ -232,7 +234,7 @@ test("a format whose native tree outlives its cleanup deadline keeps its exit ki
 }, 30_000);
 
 test("dispose begun while a format runs returns within its bound, and the run keeps its lease, exit kill and listing until its tree exits", async () => {
-	const command = writeFakeExecutable(dir, "biome-hang", "setInterval(() => {}, 60_000);\n");
+	const command = writeFakeExecutable(dir, "biome-hang", `${answersBiomeProbes()}setInterval(() => {}, 60_000);\n`);
 	const target = path.join(dir, "format.ts");
 	vi.spyOn(biomeProject, "resolveBiomeProject").mockImplementation(async config => ({ config, cwd: dir }));
 	const disposals = vi.spyOn(BiomeClient.prototype, "dispose");
@@ -278,7 +280,7 @@ test("dispose begun while a format runs returns within its bound, and the run ke
 }, 30_000);
 
 test("dispose begun while a lint runs returns within its bound, and the run keeps its exit kill and listing until its tree exits", async () => {
-	const command = writeFakeExecutable(dir, "biome-hang", "setInterval(() => {}, 60_000);\n");
+	const command = writeFakeExecutable(dir, "biome-hang", `${answersBiomeProbes()}setInterval(() => {}, 60_000);\n`);
 	const target = path.join(dir, "lint.ts");
 	await Bun.write(target, "export const value = 1;\n");
 	const tree = holdBiomeExit();
@@ -315,7 +317,7 @@ test("dispose begun while a lint runs returns within its bound, and the run keep
 }, 30_000);
 
 test("dispose begun after a lint's cleanup deadline waits for the tree that outlived it", async () => {
-	const command = writeFakeExecutable(dir, "biome-hang", "setInterval(() => {}, 60_000);\n");
+	const command = writeFakeExecutable(dir, "biome-hang", `${answersBiomeProbes()}setInterval(() => {}, 60_000);\n`);
 	const target = path.join(dir, "lint.ts");
 	await Bun.write(target, "export const value = 1;\n");
 	const tree = holdBiomeExit();
@@ -350,7 +352,7 @@ test("dispose begun after a lint's cleanup deadline waits for the tree that outl
 }, 30_000);
 
 test("a tree whose exit cannot be observed keeps its exit kill and lease, and dispose returns at its bound listing the run", async () => {
-	const command = writeFakeExecutable(dir, "biome-hang", "setInterval(() => {}, 60_000);\n");
+	const command = writeFakeExecutable(dir, "biome-hang", `${answersBiomeProbes()}setInterval(() => {}, 60_000);\n`);
 	const target = path.join(dir, "format.ts");
 	vi.spyOn(Process, "fromPid").mockImplementation(() => {
 		throw new Error("process table unreadable");
@@ -416,7 +418,7 @@ test("a tree whose exit cannot be observed keeps its exit kill and lease, and di
  * the processes that stop pins are held from exiting; then release them.
  */
 async function expectBoundStopKeepsOwnership(limits: biomeProcess.LinterCliLimits): Promise<void> {
-	const command = writeFakeExecutable(dir, "biome-hang", "setInterval(() => {}, 60_000);\n");
+	const command = writeFakeExecutable(dir, "biome-hang", `${answersBiomeProbes()}setInterval(() => {}, 60_000);\n`);
 	const target = path.join(dir, "lint.ts");
 	const next = path.join(dir, "next.ts");
 	await Bun.write(target, "export const value = 1;\n");
@@ -558,7 +560,7 @@ else setInterval(() => {}, 60_000);
 }, 30_000);
 
 test("session cancellation and disposal return within the bound while a project resolution stalls, and keep an unconfirmed run owned", async () => {
-	const command = writeFakeExecutable(dir, "biome-hang", "setInterval(() => {}, 60_000);\n");
+	const command = writeFakeExecutable(dir, "biome-hang", `${answersBiomeProbes()}setInterval(() => {}, 60_000);\n`);
 	const running = path.join(dir, "running.ts");
 	const stalled = path.join(dir, "stalled.ts");
 	await Bun.write(running, "export const running = 1;\n");
