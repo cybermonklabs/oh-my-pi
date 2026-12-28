@@ -125,6 +125,30 @@ export const SESSION_REQUEST_PATHS = {
 		refused:
 			"built once more from the committed conversation; a second refusal: `/rename` reports the cause, a deferred or refreshed title is dropped with a log line",
 	},
+	"autolearn-capture": {
+		source: "side",
+		sends: "the auto-learn capture's run: the live history, replayed on a capture agent of its own",
+		refused:
+			"built once more from the committed conversation; a refusal after that ends the capture, and a notice names the cause",
+	},
+	"unexpected-stop": {
+		source: "side",
+		sends: "the smart unexpected-stop judgment: the live history's latest operator request",
+		refused:
+			"built once more from the committed conversation; a refusal after that skips the judgment (no retry nudge), and a notice names the cause",
+	},
+	"omfg-validation": {
+		source: "side",
+		sends: "`/omfg` rule validation: the live history's assistant outputs, to the TTSR judge",
+		refused:
+			"built once more from the committed conversation; a refusal after that is the `/omfg` panel's error, cause included",
+	},
+	"sharpshooter-extraction": {
+		source: "side",
+		sends: "the sharpshooter extraction of a user prompt: that prompt, and the live history's previous human turn and latest reply",
+		refused:
+			"built once more from the committed conversation; a refusal after that skips the extraction, and a notice names the cause",
+	},
 	"compaction-summary": {
 		source: "journal",
 		sends: "a compaction's summary request: the branch's entries",

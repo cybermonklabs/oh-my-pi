@@ -4617,6 +4617,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			promptGeneration: () => this.#promptGeneration,
 			promptSequence: () => this.#promptSequence,
 			unexpectedStopAbortSignal: () => this.#postPromptTaskSignal(this.#activeAgentPromptGeneration),
+			sendFromCommitted: (path, send) => this.sendFromCommitted(path, send),
 			sessionId: () => this.sessionId,
 			emitSessionEvent: event => this.#emitSessionEvent(event),
 			queueHiddenNextTurnMessage: async message => {

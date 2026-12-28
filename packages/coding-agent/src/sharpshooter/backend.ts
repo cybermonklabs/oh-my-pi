@@ -100,8 +100,9 @@ export const sharpshooterBackend: MemoryBackend = {
 				// Backend startup can race the first turn's events (print mode
 				// submits while resolveMemoryBackend is still importing us).
 				// Catch up when the newest transcript message is already a user prompt.
-				if (session.messages.at(-1)?.role === "user") {
-					maybeStartSharpshooterExtraction({ session, settings, modelRegistry, agentDir });
+				const newest = session.messages.at(-1);
+				if (newest?.role === "user") {
+					maybeStartSharpshooterExtraction({ session, settings, modelRegistry, agentDir, message: newest });
 				}
 				(session as SharpshooterAgentSession)[kSharpshooterSessionResources] = {
 					unsubscribe,

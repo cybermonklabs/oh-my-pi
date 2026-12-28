@@ -495,6 +495,27 @@ describe("the session's requests outside its main loop and side stream show the 
 		},
 	);
 
+	it.each(["none", "smart"] as const)(
+		"unexpected-stop: a judgment of a text-only stop shows its ticket and sends the conversation (detection: %s)",
+		async mode => {
+			using tempDir = TempDir.createSync("@omp-census-side-stop-");
+			const admitted = await watchCensus();
+			const sent = stubProviders(admitted);
+			const { session } = await openSession(tempDir, A_WHOLE, {
+				settings: { "compaction.enabled": false, "features.unexpectedStopDetection": mode },
+				roles: { judge: "typesafe/jev-1.14.0" },
+			});
+
+			await session.prompt(`${C_TEXT} check the parser after this change, ${mode}`);
+			await session.waitForIdle();
+
+			const judged = sent
+				.filter(request => request.questions.includes("stopped"))
+				.map(request => ({ carriesPrompt: request.marks.includes(C_TEXT), admitted: request.admitted }));
+			expect(judged).toEqual(mode === "smart" ? [{ carriesPrompt: true, admitted: "unexpected-stop" }] : []);
+		},
+	);
+
 	it.each([false, true])(
 		"replan-title: /rename after a committed /tree (install fault: %p) sends a title request of the journal's branch with its ticket",
 		async fault => {

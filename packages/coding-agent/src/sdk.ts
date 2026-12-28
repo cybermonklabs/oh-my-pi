@@ -285,9 +285,10 @@ import {
 	type SystemPromptRebuilder,
 } from "./session/session-tools";
 import { pendingRequestCaptures, ProviderRequestCaptureTurn } from "./session/provider-request-capture";
+import { StaleRequestError } from "./session/session-request-census";
 import { anthropicSlowModeHasNoSiblingHeadroom } from "./session/anthropic-slow-mode";
 import { CacheWarmer } from "./session/cache-warmer";
-import { carrySendTicket } from "./session/provider-send";
+import { carrySendTicket, type SessionSend } from "./session/provider-send";
 import { createSettingsAwareStreamFn, promptCacheModelKey, resolveKimiApiFormat } from "./session/settings-stream-fn";
 import { SnapcompactInlineTransformer } from "./session/snapcompact-inline";
 import { createSnapcompactSavingsRecorder } from "./session/snapcompact-savings-journal";
@@ -1980,12 +1981,23 @@ export function captureToolList(primary: readonly AgentTool[], capture: readonly
 	return tools;
 }
 
+/** What one capture replays and sends through: a build of the committed conversation, and its ticketed stream. */
+export type AutoLearnCaptureRequest = Pick<SessionSend, "messages" | "streamFn">;
+
 /** Dependencies used to construct an isolated auto-learn capture agent. */
 export interface AutoLearnCaptureRunnerOptions {
 	sourceAgent: Agent;
 	/** Resolves the capture tools per run, so live `autolearn.enabled` / backend changes apply. */
 	captureTools: () => AgentTool[];
-	createAgent: (options: AgentOptions) => Agent;
+	/** Builds the capture agent; it sends through `options.streamFn`, the capture request's own. */
+	createAgent: (options: AgentOptions & { streamFn: StreamFn }) => Agent;
+	/**
+	 * Builds the capture's request from the committed conversation and sends it (`AgentSession.sendFromCommitted` of
+	 * `autolearn-capture`): the capture replays `request.messages`, never the source agent's live history, and every
+	 * model call of its run goes out through `request.streamFn` under the build's ticket. A stale refusal builds once
+	 * more; a second one rejects.
+	 */
+	send: (capture: (request: AutoLearnCaptureRequest) => Promise<void>) => Promise<void>;
 	/** The cache key the primary loop sends for `model`; falls back to the source agent's key, then its session id. */
 	primaryPromptCacheKey?: (model: Model) => string | undefined;
 	onPayload?: SimpleStreamOptions["onPayload"];
@@ -2008,9 +2020,12 @@ function hostRunsTool(model: Model, name: string): boolean {
 export function createAutoLearnCaptureRunner(
 	options: AutoLearnCaptureRunnerOptions,
 ): (content: string, signal?: AbortSignal) => Promise<void> {
-	return async (content, signal) => {
-		const captureTools = options.captureTools();
-		if (captureTools.length === 0 || signal?.aborted) return;
+	const capture = async (
+		request: AutoLearnCaptureRequest,
+		content: string,
+		captureTools: AgentTool[],
+		signal: AbortSignal | undefined,
+	): Promise<void> => {
 		// One snapshot of the source turn before any await: the primary keeps running while a capture is built.
 		const source = options.sourceAgent.state;
 		const sourceModel = source.model;
@@ -2019,7 +2034,7 @@ export function createAutoLearnCaptureRunner(
 		const sourceThinkingLevel = source.thinkingLevel;
 		const sourceDisableReasoning = source.disableReasoning;
 		const sourceTools = [...source.tools];
-		const sourceMessages = [...source.messages];
+		const sourceMessages = [...request.messages];
 		const sourceSentToolDefinitions = options.sourceAgent.copySentToolDefinitions();
 		const capturePromptCacheKey =
 			options.primaryPromptCacheKey?.(sourceModel) ??
@@ -2084,6 +2099,7 @@ export function createAutoLearnCaptureRunner(
 			getApiKey: requestModel => options.sourceAgent.getApiKey?.(requestModel),
 			onPayload: options.onPayload,
 			onResponse: options.onResponse,
+			streamFn: request.streamFn,
 		});
 		captureAgent.setMetadataResolver(provider => options.sourceAgent.metadataForProvider(provider));
 		if (options.routeHook) captureAgent.setRouteHook(options.routeHook);
@@ -2119,6 +2135,11 @@ export function createAutoLearnCaptureRunner(
 			}
 			captureProviderSessionState.clear();
 		}
+	};
+	return async (content, signal) => {
+		const captureTools = options.captureTools();
+		if (captureTools.length === 0 || signal?.aborted) return;
+		await options.send(request => capture(request, content, captureTools, signal));
 	};
 }
 /**
@@ -5347,7 +5368,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			withCredentialRedaction(cfgSecretsEnabled.get(settings), () =>
 				settingsBoundStreamFn(streamModel, context, streamOptions),
 			);
-		// Primary-agent (and its auto-learn capture twin) provider options read per
+		// Primary-agent provider options read per
 		// request, so `/settings` changes to budgets, Kimi format, or the Codex
 		// websocket policy reach the next call without a session recreate.
 		const primaryStreamFn: StreamFn = (streamModel, context, streamOptions) =>
@@ -6542,6 +6563,17 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			onPayload,
 			onResponse,
 			routeHook: request => session.chooseReplayRoute(request),
+			send: async capture => {
+				try {
+					await session.sendFromCommitted("autolearn-capture", capture);
+				} catch (error) {
+					// Refused as stale after the one rebuild: nothing was sent, and the user hears the cause.
+					if (error instanceof StaleRequestError) {
+						session.emitNotice("warning", `The auto-learn capture was not sent: ${error.message}`, "autolearn");
+					}
+					throw error;
+				}
+			},
 			createAgent: captureOptions => {
 				const captureModel = captureOptions.initialState?.model;
 				const captureSessionId = captureOptions.sessionId;
@@ -6571,7 +6603,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					hideThinkingSummary: agent.hideThinkingSummary,
 					maxRetryDelayMs: agent.maxRetryDelayMs,
 					getToolContext: toolCall => toolContextStore.getContext(toolCall),
-					streamFn: primaryStreamFn,
+					// The capture request's ticketed stream: the session's sender, under the build's ticket.
+					streamFn: captureOptions.streamFn,
 					transformToolCallArguments,
 					// No fallback resolver: only `learn`/`manage_skill` execute here (the rest are refused
 					// copies), and the primary's resolver could reach main-session MCP tools.
