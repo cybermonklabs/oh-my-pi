@@ -718,6 +718,9 @@ function createSummarizationError(prefix: string, response: AssistantMessage): E
 	// The provider's text, not `errorDisplayText`: callers classify this error (auth,
 	// overflow, retry) from its message, and the display text holds local paths.
 	const text = `${prefix}: ${response.errorMessage || "Unknown error"}`;
+	if (AIError.is(AIError.classifyMessage(response), AIError.Flag.EmptyResponse)) {
+		return new AIError.ProviderResponseError(text, { kind: "empty-output" });
+	}
 	return response.errorStatus === undefined
 		? new Error(text)
 		: new AIError.ProviderHttpError(text, response.errorStatus, { headers: AIError.errorRetryHeaders(response) });
@@ -1110,6 +1113,9 @@ async function requestRemoteSummary(
 			),
 		{ signal, missingKeyMessage: "Remote compaction credentials unavailable" },
 	);
+	if (!remote.summary.trim()) {
+		throw new AIError.ProviderResponseError("Remote compaction returned no summary text", { kind: "empty-output" });
+	}
 	return remote.summary;
 }
 
@@ -1149,6 +1155,7 @@ function completeSummaryPrompt(
 			oneshotKind,
 			completeImpl: options?.completeImpl,
 			retry: summaryOneshotRetry(options),
+			requireText: true,
 		},
 	);
 }

@@ -43,6 +43,8 @@ import {
 	type ToolChoice,
 	type Usage,
 } from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
+import { joinTextContent } from "@oh-my-pi/pi-ai/utils/text-content";
 import { isAnthropicOAuthToken } from "@oh-my-pi/pi-catalog/utils";
 import { $otelEnv, stringifyDeepJson } from "@oh-my-pi/pi-utils";
 import type * as OtelApi from "@opentelemetry/api";
@@ -1929,6 +1931,23 @@ export interface InstrumentedChatSpanOptions {
 	 * (3 attempts, 500ms base backoff, `retry-after` honored).
 	 */
 	readonly retry?: OneshotRetryOptions;
+	/**
+	 * Take an answer that ends without text for a transient failure (`stopReason: "error"`), which {@link retry} asks
+	 * again. For a request whose text is all the caller wants, such as a summary.
+	 */
+	readonly requireText?: boolean;
+}
+
+/** `message`, as a failed answer when it ended without text. */
+function failWithoutText(message: AssistantMessage): AssistantMessage {
+	if (message.stopReason !== "stop" && message.stopReason !== "toolUse") return message;
+	if (joinTextContent(message.content).trim()) return message;
+	return {
+		...message,
+		stopReason: "error",
+		errorMessage: "the model answered without text",
+		errorId: AIError.create(AIError.Flag.Transient, AIError.Flag.EmptyResponse),
+	};
 }
 
 /**
@@ -1995,7 +2014,7 @@ export async function instrumentedCompleteSimple<TApi extends Api>(
 				capturedHeaders = undefined;
 				const message = await complete(model, ctx, { ...options, apiKey, onResponse: captureOnResponse });
 				onAttempt?.(message);
-				return message;
+				return span.requireText ? failWithoutText(message) : message;
 			};
 			const message = span.retry
 				? await retryTransientCompletion(runOnce, {

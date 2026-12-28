@@ -325,7 +325,7 @@ export async function requestAnthropicNativeCompaction(
 	if (
 		response.stopDetails?.type !== "compaction" ||
 		payload?.type !== "anthropicCompaction" ||
-		!payload.content ||
+		!payload.content?.trim() ||
 		!payload.signature
 	) {
 		throw new Error(
