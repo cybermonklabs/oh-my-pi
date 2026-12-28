@@ -2570,23 +2570,26 @@ export class SessionManager {
 	#moveOffOwed: { file: string; sessionId: string } | undefined;
 	/** How many times {@link close} has begun: a file-lease wait that began before a close ends without the claim. */
 	#closes = 0;
-	/** The close this manager has COMPLETED or is running: a second {@link close} (a failed build that the SDK
+	/** The close this manager began last, running or COMPLETED: a second {@link close} (a failed build that the SDK
 	 * already disposed, then the builder's own cleanup) waits on this rather than running the close body again.
 	 * Cleared when that close rejects, so a retry is a fresh attempt and not the first failure for ever. */
 	#closePromise: Promise<void> | undefined;
 	/**
-	 * Whether {@link #closePromise} has already completed. A close that is still running is shared with every
-	 * caller; a completed one is reused only while nothing was written since it completed and the journal it
-	 * freed is still free (see {@link close}).
+	 * Whether {@link #closePromise} has already completed. A close that is still running is shared only while
+	 * nothing was written since it began; a completed one only while nothing was written since it completed and the
+	 * journal it freed is still free (see {@link close}).
 	 */
 	#closeCompleted = false;
 	/**
 	 * How many writes this manager has handed its store: each entry it appends, each whole rewrite, each title
-	 * slot. A completed close is reused only while this still reads {@link #writesAtCompletedClose}.
+	 * slot. {@link #closePromise} is shared only while this still reads {@link #writesAtClose}.
 	 */
 	#writes = 0;
-	/** {@link #writes} as it read when the close this manager last completed did. */
-	#writesAtCompletedClose = 0;
+	/**
+	 * {@link #writes} as it read when the close in {@link #closePromise} began, and once that close completed, as it
+	 * read when it completed.
+	 */
+	#writesAtClose = 0;
 	/** A subagent transcript's follow of its parent session to the sibling it moved to (see {@link #followParentMove}). */
 	#parentMoveFollow: Promise<void> | undefined;
 	/** The transcript {@link #parentMoveFollow} was started for (see {@link #parentMoveFollowOfThisFile}). */
@@ -9318,23 +9321,33 @@ export class SessionManager {
 		// process. A store that claims nothing (Redis, a store without `claimSession`) has no claim to show the
 		// write, so the write count does; a claim taken again without a write (a caller that claims for writing
 		// after the close) reruns the close too.
+		//
+		// A running close is shared only while nothing was written since it began. Its flush can already be behind
+		// it: a close whose write the store refused reads the stored transcript before it rejects (see #hold), and a
+		// write that lands during that read is not that close's to flush. A caller that closes after such a write
+		// and waits on the running close waits for a read that has nothing to do with its write, and then gets a
+		// close that flushed none of it. It runs the close body now, beside the running one, as every close did
+		// before closes were shared; the close that began last is the one kept.
 		const memo = this.#closePromise;
 		const reusable =
-			this.#closeCompleted &&
-			this.#writes === this.#writesAtCompletedClose &&
-			this.#sessionClaim?.release === undefined;
-		if (memo && (!this.#closeCompleted || reusable)) return memo;
+			this.#writes === this.#writesAtClose && (!this.#closeCompleted || this.#sessionClaim?.release === undefined);
+		if (memo && reusable) return memo;
 		this.#closeCompleted = false;
-		return (this.#closePromise = this.#closeOnce().then(
+		this.#writesAtClose = this.#writes;
+		const close: Promise<void> = this.#closeOnce().then(
 			() => {
+				// A close that began after this one, for a write this one may have missed, is the one kept.
+				if (this.#closePromise !== close) return;
 				this.#closeCompleted = true;
-				this.#writesAtCompletedClose = this.#writes;
+				this.#writesAtClose = this.#writes;
 			},
 			(error: unknown) => {
-				this.#closePromise = undefined;
+				if (this.#closePromise === close) this.#closePromise = undefined;
 				throw error;
 			},
-		));
+		);
+		this.#closePromise = close;
+		return close;
 	}
 
 	async #closeOnce(): Promise<void> {
