@@ -1,5 +1,6 @@
 import { performance } from "node:perf_hooks";
 import { logger, resetLoopPhaseWindow, takeLoopPhaseAttribution, toError } from "@oh-my-pi/pi-utils";
+import { HeapCensus, type HeapCensusOptions } from "./heap-census";
 import {
 	jscLoopProfiler,
 	type LoopBlockProfile,
@@ -30,6 +31,13 @@ export interface LoopWatchdogOptions {
 	 * `null`, or a runtime without the sampler, logs no `profile` field.
 	 */
 	profiler?: LoopProfiler | null;
+	/**
+	 * The `ui.heap-census` lines: at the first tick, every `intervalMs` (10
+	 * minutes) and on a block of at least `profileThresholdMs`, at most one per
+	 * `blockCooldownMs` (a minute) for blocks. `null`, or a runtime without
+	 * `bun:jsc`'s `heapStats`, takes none.
+	 */
+	heapCensus?: HeapCensusOptions | null;
 }
 
 /**
@@ -78,6 +86,11 @@ type ProfileField = { profile?: LoopBlockProfile | string };
  * gave nothing for says `UNKNOWN` and why, never an empty profile. At most one
  * profile per `profileCooldownMs`.
  *
+ * The watchdog also takes the {@link HeapCensus}: one `ui.heap-census` line
+ * at its first tick, then every census interval, and after the line of a
+ * block of at least `profileThresholdMs` when the census's block cooldown has
+ * passed.
+ *
  * The handle is `unref`'d so the probe never keeps the process alive, and stop()
  * cancels the armed timer when the handle exposes `cancel` (the default
  * `setTimeout` handle does, via `clearTimeout`). The `#generation` guard remains
@@ -101,6 +114,7 @@ export class LoopWatchdog {
 	#profileCooldownMs: number;
 	#profilerArmed = false;
 	#lastProfileAt = Number.NEGATIVE_INFINITY;
+	#census: HeapCensus | undefined;
 	#expected = 0;
 	#expectedCpu = 0;
 	#wasBlocked = false;
@@ -133,6 +147,7 @@ export class LoopWatchdog {
 		this.#profiler = options.profiler === undefined ? jscLoopProfiler : (options.profiler ?? undefined);
 		this.#profileThresholdMs = options.profileThresholdMs ?? 2_000;
 		this.#profileCooldownMs = options.profileCooldownMs ?? 30_000;
+		this.#census = options.heapCensus === null ? undefined : HeapCensus.create(options.heapCensus);
 	}
 
 	start(): void {
@@ -199,6 +214,7 @@ export class LoopWatchdog {
 		// Drain every valid tick too, so the sampler holds at most one interval of
 		// samples and a late tick reads only its own block's.
 		const samples = this.#drainProfiler();
+		let longBlock = false;
 		if (blockedMs > this.#thresholdMs) {
 			if (this.#isSuspension(blockedMs, cpuMs)) {
 				this.#wasBlocked = false;
@@ -206,18 +222,20 @@ export class LoopWatchdog {
 				this.#stallEndedAt = now;
 				if (!this.#wasBlocked || blockedMs >= LONG_BLOCK_MS) {
 					this.#wasBlocked = true;
+					longBlock = blockedMs >= this.#profileThresholdMs;
 					logger.warn("ui.loop-blocked", {
 						blockedMs: Math.round(blockedMs),
 						cpuMs: Math.round(cpuMs),
 						phase: phase?.label ?? "unknown",
 						...(phase ? { phaseMs: Math.round(phase.ms) } : {}),
-						...(blockedMs >= this.#profileThresholdMs ? this.#profileField(samples, now) : {}),
+						...(longBlock ? this.#profileField(samples, now) : {}),
 					});
 				}
 			}
 		} else {
 			this.#wasBlocked = false;
 		}
+		this.#census?.tick(now, longBlock);
 		this.#armTick();
 	}
 

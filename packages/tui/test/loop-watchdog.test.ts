@@ -1,10 +1,12 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
+import { fullGC, type HeapStats } from "bun:jsc";
 import type {
 	LoopBlockProfile,
 	LoopProfileFrame,
 	LoopProfiler,
 	LoopProfileTrace,
 } from "@oh-my-pi/pi-tui/loop-profiler";
+import type { HeapCensusType } from "@oh-my-pi/pi-tui/heap-census";
 import { LoopWatchdog, type LoopWatchdogOptions } from "@oh-my-pi/pi-tui/loop-watchdog";
 import {
 	currentLoopPhase,
@@ -22,13 +24,15 @@ import {
  * rising edge. Its phase must outweigh unlabeled time after that deadline;
  * only named phases include `phaseMs`. A block of at least `profileThresholdMs`
  * carries `profile`: the functions sampled during it, or why there are none.
- * A stopped watchdog emits nothing.
+ * A stopped watchdog emits nothing. The watchdog also logs `ui.heap-census`
+ * lines (`logger.info`).
  *
  * Time and the timer are injected so the test drives elapsed time deterministically
  * instead of sleeping. `schedule` captures the armed callback so the test fires
  * ticks by hand; firing re-arms via schedule, so the captured callback always
- * advances to the next pending tick. Without a `profiler` option the harness runs
- * with none, so those lines keep the shape they had before profiles existed.
+ * advances to the next pending tick. Without a `profiler` or `heapCensus` option
+ * the harness runs with neither, so those lines keep the shape they had before
+ * profiles existed and no census runs.
  */
 function harness(options: Omit<LoopWatchdogOptions, "now" | "schedule"> = {}) {
 	let nowValue = 0;
@@ -38,7 +42,7 @@ function harness(options: Omit<LoopWatchdogOptions, "now" | "schedule"> = {}) {
 		scheduled = cb;
 		return {};
 	};
-	const wd = new LoopWatchdog({ now, schedule, profiler: null, ...options });
+	const wd = new LoopWatchdog({ now, schedule, profiler: null, heapCensus: null, ...options });
 	return {
 		wd,
 		setNow(value: number): void {
@@ -444,6 +448,7 @@ describe("LoopWatchdog long-block classification", () => {
 				return {};
 			},
 			profiler: null,
+			heapCensus: null,
 			...options,
 		});
 		return {
@@ -726,7 +731,7 @@ describe("LoopWatchdog with JavaScriptCore's sampler", () => {
 	test("names the function that ran during a long block", async () => {
 		const warnSpy = vi.spyOn(logger, "warn").mockImplementation(() => {});
 		const lines = () => warnSpy.mock.calls.filter(([event]) => event === "ui.loop-blocked").map(([, ctx]) => ctx);
-		const wd = new LoopWatchdog({ profileThresholdMs: 1_000 });
+		const wd = new LoopWatchdog({ profileThresholdMs: 1_000, heapCensus: null });
 
 		wd.start();
 		try {
@@ -757,5 +762,157 @@ describe("LoopWatchdog with JavaScriptCore's sampler", () => {
 		const target = profile.inclusive.find(entry => entry.fn === "loopBlockProfilerBusyTarget")!;
 		// The block is most of what its late tick drained.
 		expect(target.samples * 2).toBeGreaterThanOrEqual(profile.samples);
+	});
+});
+
+/**
+ * The `ui.heap-census` line. A fake `heapStats` drives the deterministic rows;
+ * the last row reads the real heap.
+ */
+describe("LoopWatchdog heap census", () => {
+	function stats(objectTypeCounts: Record<string, number>, heapSize: number): HeapStats {
+		const objectCount = Object.values(objectTypeCounts).reduce((total, count) => total + count, 0);
+		return {
+			heapSize,
+			heapCapacity: heapSize * 2,
+			extraMemorySize: heapSize / 10,
+			objectCount,
+			protectedObjectCount: 0,
+			globalObjectCount: 1,
+			protectedGlobalObjectCount: 0,
+			objectTypeCounts,
+			protectedObjectTypeCounts: {},
+		};
+	}
+
+	function censusLines(infoSpy: { mock: { calls: Array<[string, Record<string, unknown>?]> } }) {
+		return infoSpy.mock.calls.filter(([event]) => event === "ui.heap-census").map(([, ctx]) => ctx);
+	}
+
+	test("the first census says its deltas are a baseline; the next gives each type's change, the 20 most common and the largest growers", () => {
+		const infoSpy = vi.spyOn(logger, "info").mockImplementation(() => {});
+		// 25 types, t01 the most common: only the 20 most common are listed.
+		const first: Record<string, number> = {};
+		for (let i = 1; i <= 25; i++) first[`t${String(i).padStart(2, "0")}`] = 2_600 - i * 100;
+		const second = { ...first, t01: first.t01! + 10, t25: first.t25! + 5_000, fresh: 30 };
+		const readings = [stats(first, 1_000_000), stats(second, 1_500_000)];
+		let rss = 50_000_000;
+		const { wd, setNow, fireTick } = harness({
+			heapCensus: { intervalMs: 1_000, heapStats: () => readings.shift()!, rss: () => rss },
+		});
+
+		wd.start();
+		setNow(250); // first tick: the baseline census
+		fireTick();
+		rss = 80_000_000;
+		for (let now = 500; now <= 1_250; now += 250) {
+			setNow(now); // on time; the census at 1,250 is 1,000 ms after the first
+			fireTick();
+		}
+
+		const [baseline, next] = censusLines(infoSpy);
+		expect(censusLines(infoSpy)).toHaveLength(2);
+		expect(baseline).toMatchObject({
+			reason: "start",
+			heapSize: 1_000_000,
+			heapSizeDelta: "baseline",
+			objectCountDelta: "baseline",
+			rss: 50_000_000,
+			rssDelta: "baseline",
+			grew: "baseline",
+		});
+		expect((baseline?.types as HeapCensusType[]).slice(0, 2)).toEqual([
+			{ type: "t01", count: 2_500, delta: "baseline" },
+			{ type: "t02", count: 2_400, delta: "baseline" },
+		]);
+		expect(baseline?.types).toHaveLength(20);
+		expect(next).toMatchObject({
+			reason: "interval",
+			heapSize: 1_500_000,
+			heapSizeDelta: 500_000,
+			objectCountDelta: 5_040,
+			rssDelta: 30_000_000,
+			grew: [
+				{ type: "t25", count: 5_100, delta: 5_000 },
+				{ type: "fresh", count: 30, delta: 30 },
+				{ type: "t01", count: 2_510, delta: 10 },
+			],
+		});
+		expect((next?.types as HeapCensusType[]).slice(0, 3)).toEqual([
+			{ type: "t25", count: 5_100, delta: 5_000 },
+			{ type: "t01", count: 2_510, delta: 10 },
+			{ type: "t02", count: 2_400, delta: 0 },
+		]);
+	});
+
+	test("a long block takes a census only once its cooldown has passed since the last census", () => {
+		vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const infoSpy = vi.spyOn(logger, "info").mockImplementation(() => {});
+		const { wd, setNow, fireTick } = harness({
+			sleepMs: 120_000,
+			heapCensus: { intervalMs: 600_000, blockCooldownMs: 60_000, heapStats: () => stats({ Object: 1 }, 1) },
+		});
+
+		wd.start();
+		setNow(250); // the baseline census
+		fireTick();
+		setNow(3_000); // a 2.5 s block, 2.75 s after that census: none
+		fireTick();
+		setNow(3_250); // on time
+		fireTick();
+		setNow(4_000); // a 500 ms block, under the profile threshold: none
+		fireTick();
+		setNow(4_250); // on time
+		fireTick();
+		setNow(66_000); // a 61.5 s block, 65.75 s after the last census: one
+		fireTick();
+		setNow(69_000); // a 2.75 s block, 3 s after that census: none
+		fireTick();
+
+		expect(censusLines(infoSpy).map(line => line?.reason)).toEqual(["start", "loop-block"]);
+	});
+
+	test("a heap that reports no type counts says UNKNOWN, never an empty list", () => {
+		const infoSpy = vi.spyOn(logger, "info").mockImplementation(() => {});
+		const { wd, setNow, fireTick } = harness({ heapCensus: { intervalMs: 250, heapStats: () => stats({}, 1) } });
+
+		wd.start();
+		setNow(250);
+		fireTick();
+		setNow(500);
+		fireTick();
+
+		expect(censusLines(infoSpy).map(line => [line?.types, line?.grew])).toEqual([
+			["UNKNOWN: no type counts", "UNKNOWN: no type counts"],
+			["UNKNOWN: no type counts", "UNKNOWN: no type counts"],
+		]);
+	});
+
+	class HeapCensusGrowthProbe {
+		constructor(readonly index: number) {}
+	}
+
+	test("50,000 new instances of a class show as +50,000 Object in the next census: heapStats() counts by cell type, not by class", () => {
+		const infoSpy = vi.spyOn(logger, "info").mockImplementation(() => {});
+		const { wd, setNow, fireTick } = harness({ heapCensus: { intervalMs: 250 } }); // the real heapStats()
+
+		fullGC(); // so the baseline holds no garbage that a collection between the censuses would subtract
+		wd.start();
+		setNow(250); // the baseline census
+		fireTick();
+		const kept = Array.from({ length: 50_000 }, (_, index) => new HeapCensusGrowthProbe(index));
+		fullGC(); // and none in the next: what grew is what is kept
+		setNow(500); // the next census
+		fireTick();
+		wd.stop();
+
+		const lines = censusLines(infoSpy);
+		expect(lines).toHaveLength(2);
+		const grew = lines[1]?.grew;
+		const objectGrowth = Array.isArray(grew)
+			? (grew as HeapCensusType[]).find(entry => entry.type === "Object")
+			: undefined;
+		expect(objectGrowth?.delta).toBeGreaterThanOrEqual(50_000);
+		expect(kept).toHaveLength(50_000);
 	});
 });
