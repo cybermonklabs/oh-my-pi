@@ -173,6 +173,7 @@
 - Fixed omp on Linux making every file lock on the machine wait (about 10 ms each with many omp processes running, which stalled startup for minutes): the SQLite lock shim no longer reads `/proc/locks` when a connection takes its first lock on a file.
 - Fixed timed-out or aborted `glob`, `grep`, `fuzzyFind`, `astGrep` and `astEdit` calls continuing to walk the tree in the background when their walks occupied every filesystem worker, pinning CPUs, holding the path of every entry walked, and stalling every later filesystem call in the process. A walk now gives up its worker once per coop budget of directories, ends at its next directory once its call is cancelled, and keeps in memory only the paths it returns or still has to walk
 - zsh: on a Unix terminal, reading `$PENDING` while the line editor waits for a key no longer keeps the editor from waking when the key arrives.
+- Fixed Linux focus lookups failing with `the application did not answer within 5 s`, or missing the focused window on Wayland, when an application was still answering for a long table or list: the limit now applies to each item's answer, not to the whole list. A lookup in a very slow application, or on Wayland an operation on a window, can now take its full 3 minutes and then fail
 
 ## [19.4.8] - 2026-12-07
 
