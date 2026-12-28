@@ -20087,7 +20087,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#bash.flushPending();
 			this.#flushExcludedRows();
 			// Asked before anything of the session ends, the reset below included: a refusal leaves it as it is.
-			const abandoning = options?.drop !== true && (await this.sessionManager.saveBeforeNewSession());
+			const abandoning = options?.drop !== true && (await this.sessionManager.saveBeforeNewSession(options));
 			this.#cancelOwnAsyncJobs(plainTurnAbortReason("stop"));
 			this.#closeAllProviderSessions("new session");
 			// Waiting cells have not captured a target; only cancelled outgoing execution belongs before this reset.
@@ -20302,7 +20302,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 
 		if (this.#tools.hasPendingPromptApply) await this.applyPendingPrompt("stored prompt fork");
-		await this.flushToDisk();
+		await this.#bash.flushPending();
+		this.#flushExcludedRows();
+		await this.sessionManager.flushBeforeLeaving();
 		// Work admitted during the hook or flush awaits would be copied mid-flight.
 		if (requireIdleFor) this.#assertIdleForSnapshot(requireIdleFor);
 		let advisorRecordersDetached = false;
@@ -22461,7 +22463,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.#bash.flushPending();
 			this.#flushExcludedRows();
 			// Flush pending writes before switching so restore snapshots reflect committed state.
-			await this.sessionManager.flush();
+			await this.sessionManager.flushBeforeLeaving();
 			if (!this.sessionManager.isHistoryLoaded()) await this.sessionManager.loadHistory();
 		} catch (error) {
 			// Nothing of the session was given up yet: it goes on, with the agent records that the abort left queued.
@@ -23150,7 +23152,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		await this.#bash.flushPending();
 		this.#flushExcludedRows();
 		// Flush pending writes before branching
-		await this.sessionManager.flush();
+		await this.sessionManager.flushBeforeLeaving();
 		// Refuse busy snapshots before cancelling the outgoing autolearn capture.
 		if (requireIdleFor) this.#assertIdleForSnapshot(requireIdleFor);
 
@@ -23415,7 +23417,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 		// A refusal must come before the queued messages go. Only an unsaved session waits here, since a prompt that
 		// starts meanwhile stops the branch.
-		if (this.sessionManager.holdsUnsavedEntries()) await this.sessionManager.flush();
+		if (this.sessionManager.holdsUnsavedChange()) await this.sessionManager.flushBeforeLeaving();
 		this.#assertIdleForSnapshot("branch /btw");
 
 		this.#clearPendingNextTurnMessages();
