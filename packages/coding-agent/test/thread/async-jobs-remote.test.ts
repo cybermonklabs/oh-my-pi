@@ -310,7 +310,9 @@ describe("this file's worker fixture", () => {
 		// A result still held when teardown starts.
 		const kept = await registerJob(holding, manager, { id: "kept", inputs: true });
 		const keptRow = manager.getJob(kept);
-		const keptSettles = rowSettles(manager, kept);
+		// Read as the row settles: teardown disposes the manager after the held result lands, and a disposed manager
+		// keeps no row to inspect.
+		const keptSettles = rowSettles(manager, kept).then(() => inspectedResult(manager, keptRow));
 		const held = frames.hold("kept result");
 		await holding("finish", kept, "kept result");
 		await held;
@@ -327,9 +329,8 @@ describe("this file's worker fixture", () => {
 		} finally {
 			exitHook.mockRestore();
 		}
-		await keptSettles;
+		const keptResult = await keptSettles;
 		await Promise.all(closes);
-		const keptResult = inspectedResult(manager, keptRow);
 		expect({
 			readiness,
 			heldResult,
