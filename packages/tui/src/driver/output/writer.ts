@@ -98,6 +98,8 @@ export interface FrameImages {
 	 * placement, so everything drawn again must be transmitted again.
 	 */
 	cleared?(): void;
+	/** {@link cleared} for an erase no frame follows: returns the deletes alone, never image data. */
+	takeCleared?(): string;
 }
 
 /** Configuration of a {@link FrameWriter}. */
@@ -446,6 +448,25 @@ export class FrameWriter {
 		this.#replayAppends = false;
 		this.#stale = false;
 		this.#options.onInvalidate?.("replay");
+	}
+
+	/**
+	 * Queued output was dropped, so what the normal screen shows, and where, is unknown: erase it
+	 * without scrolling any of it into history. The program that takes the terminal next starts on
+	 * an empty screen. A session that drew only fullscreen frames left nothing there.
+	 */
+	eraseScreen(): void {
+		if (!this.#started || !this.#inlineWritten) return;
+		const leaveAlt = this.#alt ? this.#leaveAlt() : "";
+		// Direct image placements are no cells: an erase leaves them on screen.
+		const images = this.#options.images?.takeCleared?.() ?? "";
+		this.#send(`${leaveAlt}${images}${position(0, 0)}${this.#eraseBelow(this.#rows)}`);
+		this.#shown = [];
+		this.#cursorRow = 0;
+		this.#cursorCol = 0;
+		this.#topLo = this.#topHi = 0;
+		this.#extent = this.#rows;
+		this.#stale = false;
 	}
 
 	/** The terminal's size changed (raw, unsettled; called once per change). */

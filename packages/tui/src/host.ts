@@ -179,6 +179,8 @@ export interface Host {
 	 * Hand the terminal to `run` (an external editor, a job-control stop): rendering and input pause
 	 * and the terminal is restored; once `run` settles the driver starts again and the display is
 	 * redrawn whole. Inline handoffs flush the settled prefix in full; fullscreen handoffs flush nothing.
+	 * Neither waits for a terminal that is still reading earlier output (a history replay) or that
+	 * flush: what it has not read after a second is dropped, and the redraw writes it again.
 	 */
 	suspend<R>(run: () => Promise<R>): Promise<R>;
 	/**
@@ -463,6 +465,8 @@ export async function startHost(options: HostOptions): Promise<Host> {
 
 	const termRenderer = (): Renderer => {
 		let mouse: MouseTracking = "off";
+		/** {@link Host.suspend} settles output before it stops the backend: input is for no one meanwhile. */
+		let handingOver = false;
 		options.beforeTerminalRenderer?.();
 		const presenting = tapFrames(driver, frame => {
 			for (const listener of frameListeners) listener(frame);
@@ -489,7 +493,7 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			...(options.scrollbar ? { scrollbar: options.scrollbar } : {}),
 			...(options.exitTranscript ? { exitTranscript: options.exitTranscript } : {}),
 			...(options.onKey ? { onKey: options.onKey } : {}),
-			...(options.intercept ? { intercept: options.intercept } : {}),
+			intercept: event => handingOver || (options.intercept?.(event) ?? false),
 		});
 		debug?.start({
 			surface: options.surface,
@@ -539,9 +543,19 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			copySelection: () => backend.copySelection(),
 			extendSelection: motion => backend.extendSelection(motion),
 			async suspend(run) {
-				if (backend.fullscreen) backend.renderNow();
-				else backend.flush();
-				backend.stop();
+				handingOver = true;
+				try {
+					let drained = await driver.settleOutput();
+					if (drained) {
+						if (backend.fullscreen) backend.renderNow();
+						else backend.flush();
+						drained = await driver.settleOutput();
+					}
+					if (!drained) driver.eraseScreen();
+					backend.stop();
+				} finally {
+					handingOver = false;
+				}
 				await driver.stop();
 				try {
 					return await run();

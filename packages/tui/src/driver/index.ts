@@ -91,6 +91,12 @@ export interface ProcessTerminalDriver extends TerminalDriver, Pick<TerminalInpu
 	renderAccepted(paint: () => void): Promise<void>;
 	/** Settle the pre-handoff backlog (up to 1 s); false suppresses shutdown history retirement. */
 	settleOutput(): Promise<boolean>;
+	/**
+	 * After {@link settleOutput} gave up before a handoff that returns: erase what the terminal had
+	 * read of the dropped output, so the next program neither shows it nor scrolls it into history.
+	 * The caller draws everything again after {@link TerminalDriver.start}.
+	 */
+	eraseScreen(): void;
 }
 
 const SCROLLBACK_MODES: Readonly<Record<string, ResizeScrollback>> = {
@@ -607,6 +613,9 @@ export function createTerminalDriver(
 		},
 		stop: () => stop(false),
 		settleOutput,
+		eraseScreen() {
+			if (running && !dead) writer.eraseScreen();
+		},
 		restoreNow(reason) {
 			if (!running && !handingBack) return;
 			// An exit preserves every accepted byte, even before an ordinary hand-back starts.

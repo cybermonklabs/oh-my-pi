@@ -6,9 +6,10 @@ import type { TerminalIdentity, TerminalInput, TerminalPort } from "@oh-my-pi/pi
 import { ALT_LEAVE, CURSOR_SHOW, STREAM_RESET } from "@oh-my-pi/pi-tui/driver/output/ansi";
 import { streamSink, type StreamSink } from "@oh-my-pi/pi-tui/driver/output/sink";
 import { activeTerminalDriver, emergencyTerminalRestore, writeTerminalSequence } from "@oh-my-pi/pi-tui/driver/session";
-import { startHost } from "@oh-my-pi/pi-tui/host";
+import { type Host, type HostOptions, startHost } from "@oh-my-pi/pi-tui/host";
 import { UiNode } from "@oh-my-pi/pi-tui/node";
-import { createSurface } from "@oh-my-pi/pi-tui/surface";
+import { signal } from "@oh-my-pi/pi-tui/reactive";
+import { createSurface, settle } from "@oh-my-pi/pi-tui/surface";
 import { PLAIN_THEME } from "@oh-my-pi/pi-tui/theme/plain";
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { KittyTerminal } from "kitty-vt-wasm";
@@ -165,6 +166,86 @@ class HeldSink implements StreamSink {
 	}
 	#notifyDrained(): void {
 		for (const resolve of this.#waiters.splice(0)) resolve();
+	}
+}
+
+/** A terminal that reads `rate` bytes every 10 ms (without one: all at once) and shows what it has read. */
+class ReadingSink implements StreamSink {
+	readonly vt = KittyTerminal.createSync({ columns: 40, rows: 12, scrollback: 4000 });
+	#queue = "";
+	#reset = false;
+	#timer: Timer | undefined;
+	#waiters: (() => void)[] = [];
+	slow(rate: number): void {
+		clearInterval(this.#timer);
+		this.#timer = setInterval(() => this.#read(rate), 10);
+	}
+	fast(): void {
+		clearInterval(this.#timer);
+		this.#timer = undefined;
+		this.#read(this.#queue.length);
+	}
+	write(data: string): void {
+		this.#queue += this.#reset ? `${STREAM_RESET}${data}` : data;
+		this.#reset = false;
+		if (this.#timer === undefined) this.#read(this.#queue.length);
+	}
+	pending(): number {
+		return this.#queue.length;
+	}
+	flush(): Promise<void> {
+		const { promise, resolve } = Promise.withResolvers<void>();
+		this.onDrain(resolve);
+		return promise;
+	}
+	onDrain(callback: () => void): void {
+		if (this.#queue === "") callback();
+		else this.#waiters.push(callback);
+	}
+	dropQueued(): "dropped" | "flushed" {
+		if (this.#queue === "") return "flushed";
+		this.#reset = true;
+		this.#queue = "";
+		for (const callback of this.#waiters.splice(0)) callback();
+		return "dropped";
+	}
+	/** The rows with text, from the oldest in scrollback to the last on screen. */
+	rows(history: boolean): string[] {
+		return this.vt
+			.dump({ history })
+			.split("\n")
+			.map(row => row.trimEnd())
+			.filter(Boolean);
+	}
+	#read(count: number): void {
+		if (count === 0) return;
+		this.vt.write(this.#queue.slice(0, count));
+		this.#queue = this.#queue.slice(count);
+		if (this.#queue === "") for (const callback of this.#waiters.splice(0)) callback();
+	}
+}
+
+/** The input half of the terminal `vt`: it reports the cursor where `vt` has it, and marks its stop with no text. */
+class ReadingInput extends HandoffInput {
+	constructor(
+		port: TerminalPort,
+		readonly vt: KittyTerminal,
+	) {
+		super(port);
+	}
+	override stop(): void {
+		this.stopped = true;
+	}
+	override async queryCursor(): Promise<{ row: number; col: number }> {
+		return { row: this.vt.cursor.y, col: this.vt.cursor.x };
+	}
+}
+
+/** Let `ms` of the fake clock pass, with the promise callbacks each step leaves. */
+async function pass(ms: number): Promise<void> {
+	for (let at = 0; at < ms; at += 10) {
+		vi.advanceTimersByTime(10);
+		for (let turn = 0; turn < 12; turn++) await Promise.resolve();
 	}
 }
 
@@ -500,5 +581,148 @@ describe("terminal hand-back output ordering", () => {
 		vt.term.write("\x1b[3;5H");
 		vt.writer.reemitRestore();
 		expect(vt.term.cursor).toMatchObject({ x: 0, y: 8, visible: true });
+	});
+});
+
+describe("handing the terminal to another program", () => {
+	const history = Array.from({ length: 2000 }, (_, i) => `row-${i}`);
+
+	/** 2,000 finished rows under `first`, a reply that still streams, and a one-row dock, below what `shell` left. */
+	async function longTranscript(
+		options: { first?: UiNode; shell?: string } & Pick<HostOptions, "screen" | "onKey"> = {},
+	) {
+		const { first, shell = "", ...hostOptions } = options;
+		vi.useFakeTimers();
+		vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const sink = new ReadingSink();
+		sink.vt.write(shell);
+		const reply = signal("reply so far");
+		const surface = createSurface(() => ({
+			main: [
+				...(first ? [first] : []),
+				...history.map(row => new UiNode("rows", { lines: [row] })),
+				new UiNode("text", { text: reply }),
+			],
+			dock: new UiNode("rows", { lines: ["editor"] }),
+		}));
+		const main = surface.main();
+		for (const node of main.slice(first ? 1 : 0, -1)) settle(node);
+		const starting = startHost({
+			surface,
+			theme: () => PLAIN_THEME,
+			native: false,
+			separator: () => 0,
+			...hostOptions,
+			driver: { env: {}, sink, input: port => new ReadingInput(port, sink.vt) },
+		});
+		await pass(50);
+		const host = await starting;
+		await pass(200);
+		const close = async (): Promise<void> => {
+			sink.fast();
+			const stopping = host.stop();
+			await pass(500);
+			await stopping;
+			surface.dispose();
+		};
+		return { sink, host, reply, close };
+	}
+
+	/** Suspend `host` until the program ran, `meanwhile` once it began; how long the program was held back and the screen it found. */
+	async function handOver(host: Host, sink: ReadingSink, meanwhile?: () => void) {
+		let found: { readonly screen: string[]; readonly cursor: number } | undefined;
+		const suspended = host.suspend(async () => {
+			found = { screen: sink.rows(false), cursor: sink.vt.cursor.y };
+			sink.fast();
+			sink.vt.write("$ program\r\n");
+		});
+		await pass(50);
+		meanwhile?.();
+		let held = 50;
+		for (; !found && held < 60_000; held += 50) await pass(50);
+		await pass(500);
+		await suspended;
+		return { held, ...found! };
+	}
+
+	it("does not wait for history that is still being replayed, and shows each row once afterwards", async () => {
+		const { sink, host, reply, close } = await longTranscript();
+		try {
+			expect(sink.rows(true)).toEqual([...history, "reply so far", "editor"]);
+			// A redraw writes all of it again: more than 10 s of output for a terminal this slow.
+			sink.slow(20);
+			host.replayHistory();
+			await pass(500);
+			expect(sink.pending()).toBeGreaterThan(20_000);
+			expect(sink.rows(true)).toContain("row-20");
+
+			const { held, screen, cursor } = await handOver(host, sink);
+			expect(held).toBeLessThanOrEqual(1500);
+			// What the terminal had read of the replay is off the screen the program starts on.
+			expect({ screen, cursor }).toEqual({ screen: [], cursor: 0 });
+
+			expect(sink.rows(true)).toEqual([...history, "reply so far", "editor"]);
+			reply.set("reply so far, and its end");
+			await pass(100);
+			expect(sink.rows(true)).toEqual([...history, "reply so far, and its end", "editor"]);
+		} finally {
+			await close();
+		}
+	});
+
+	it("does not wait for the history that the handoff itself writes", async () => {
+		// An unfinished first block keeps every row below it out of history until the handoff.
+		const first = new UiNode("rows", { lines: ["first"] });
+		const { sink, host, close } = await longTranscript({ first });
+		try {
+			expect(sink.rows(true)).not.toContain("row-0");
+			sink.slow(20);
+			settle(first);
+			const { held, screen, cursor } = await handOver(host, sink);
+			expect(held).toBeLessThanOrEqual(2500);
+			expect({ screen, cursor }).toEqual({ screen: [], cursor: 0 });
+			expect(sink.rows(true)).toEqual(["first", ...history, "reply so far", "editor"]);
+		} finally {
+			await close();
+		}
+	});
+
+	it("leaves the shell's rows alone when only fullscreen frames were dropped", async () => {
+		const { sink, host, close } = await longTranscript({ shell: "$ omp\r\n", screen: () => "fullscreen" });
+		try {
+			expect(sink.rows(false)).not.toContain("$ omp");
+			sink.slow(1);
+			host.driver.resetDisplay();
+			await pass(50);
+			expect(sink.pending()).toBeGreaterThan(200);
+			const { screen, cursor } = await handOver(host, sink);
+			expect({ screen, cursor }).toEqual({ screen: ["$ omp"], cursor: 1 });
+		} finally {
+			await close();
+		}
+	});
+
+	it("gives the app no key pressed while the output settles", async () => {
+		const keys: string[] = [];
+		const { sink, host, close } = await longTranscript({
+			onKey: key => {
+				keys.push(key.id);
+				return true;
+			},
+		});
+		const press = (id: string): void =>
+			host.driver.inject({ type: "key", key: { id, kind: "press", raw: id, text: id } });
+		try {
+			press("a");
+			sink.slow(20);
+			host.replayHistory();
+			await pass(500);
+			// A second Ctrl+G here would start a second editor.
+			await handOver(host, sink, () => press("b"));
+			press("c");
+			expect(keys).toEqual(["a", "c"]);
+		} finally {
+			await close();
+		}
 	});
 });
