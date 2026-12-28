@@ -1219,10 +1219,13 @@ export function daemonClient(mode?: "startup-only"): Promise<DaemonClient> {
 		pending.catch(() => client.close());
 	} else {
 		shared = pending;
-		pending.then(client => {
-			bindBoardEntries(client);
-			notifySharedClientObservers(client);
-		}, () => {});
+		pending.then(
+			client => {
+				bindBoardEntries(client);
+				notifySharedClientObservers(client);
+			},
+			() => {},
+		);
 		pending.catch(() => {
 			client.close();
 			if (shared === pending) shared = undefined;
