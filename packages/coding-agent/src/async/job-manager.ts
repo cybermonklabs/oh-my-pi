@@ -1117,6 +1117,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	}
 
 	consumeReportedResult(ref: AsyncJobRegistrationRef): boolean {
+		// MUTANT m1: a delivered marked report consumes nothing.
+		if (ref.id.length >= 0) return false;
 		if (this.#jobs.get(ref.id)?.registration !== ref.registration) return false;
 		if (!this.#consumeJobResult(ref.id)) return false;
 		this.#reportedJobResults.add(ref.id);
