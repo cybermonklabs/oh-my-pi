@@ -154,7 +154,11 @@ it.each(["mid-turn", "before-wake"] as const)(
 		const first = parentSession(manager);
 		await first.sessionManager.setSessionName("Owner planning", "user");
 		const asked = sessionNameOf(first);
-		expect(asked).toEqual({ sessionId: first.sessionManager.getSessionId(), title: "Owner planning" });
+		expect(asked).toEqual({
+			sessionId: first.sessionManager.getSessionId(),
+			title: "Owner planning",
+			entryId: first.sessionManager.getLeafId() ?? undefined,
+		});
 		const { live, ready, go } = heldChild(manager);
 		const toParent = sendsOf(child, parent);
 		let second: AgentSession | undefined;

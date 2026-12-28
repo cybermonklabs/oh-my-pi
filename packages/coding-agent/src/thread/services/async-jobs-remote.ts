@@ -44,7 +44,7 @@ import type {
 	OwnerConversationBinding,
 	PublishSettledOptions,
 } from "../../async/job-manager";
-import { DELIVERY_REFUSED, reportUndeliveredOwnerResult } from "../../async/job-manager";
+import { DELIVERY_REFUSED, reportUndeliveredOwnerResult, sinkTakesJob } from "../../async/job-manager";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { JobTextSource, JobWidgetInputs, JobWidgetRegistry } from "../../job-widgets/types";
 import type { RemoteObject } from "../rpc";
@@ -474,13 +474,13 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 		return localUnsubscribe(
 			this.#remote.callSync("registerDeliverySink", ownerId, (jobId, text, job) => {
 				const row = job ? this.#row(job) : undefined;
-				// The instance check runs here, on the sink's own thread, where its conversation is known: a job
-				// bound to an owner instance goes to that instance only (`sinkTakesJob` in the job manager). A result
-				// it refuses goes to the owner's name by IRC, marked, as the job manager does with one it refuses; main
-				// does not count it delivered, and the report consumes it on main's row once it is delivered.
-				const sinkInstance = options?.instanceId;
-				if (row?.ownerInstanceId !== undefined && sinkInstance && sinkInstance() !== row.ownerInstanceId) {
-					logger.warn("Async job delivery refused: the owner's name holds another session instance", {
+				// The conversation check runs here, on the sink's own thread, where its conversation is known: a job
+				// bound to an owner instance goes to that instance only, while its branch holds the turn that asked
+				// (`sinkTakesJob` in the job manager). A result it refuses goes to the owner's name by IRC, marked, as
+				// the job manager does with one it refuses; main does not count it delivered, and the report
+				// consumes it on main's row once it is delivered.
+				if (row && !sinkTakesJob(row, options)) {
+					logger.warn("Async job delivery refused: the owner's name holds another conversation", {
 						jobId,
 						ownerId,
 					});

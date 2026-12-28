@@ -122,6 +122,12 @@ export interface AgentSessionHandle {
 	 * `readSessionFields` reads them in one synchronous step.
 	 */
 	readFields?(fields: readonly PeerStateField[]): Partial<SessionMirrorState>;
+	/**
+	 * Whether the conversation the session runs still holds the turn that asked at entry `entryId`
+	 * (`AgentSession.holdsEntry`). Absent on a handle of a session homed on another thread: that session's
+	 * delivery sink checks it there, at each delivery.
+	 */
+	holdsEntry?(entryId: string): boolean;
 	/** Agent loop pause flag and live state. */
 	readonly agent: AgentSessionLoopHandle;
 	/** Session-manager reads. */

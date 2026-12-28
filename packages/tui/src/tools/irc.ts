@@ -3,10 +3,18 @@
 /** Maximum live peer rows embedded in child prompts. */
 export const DEFAULT_PEER_ROSTER_LIMIT = 32;
 
-/** A conversation's session as a message names it: its session id, and its title when it has one. */
+/**
+ * A conversation's session as a message names it: its session id, its title when it has one, and the entry the
+ * conversation was at when the message was sent, when the session had one.
+ */
 export interface IrcSessionName {
 	sessionId: string;
 	title?: string;
+	/**
+	 * Id of the sender session's leaf entry as the send started: where in the conversation the message asked. A
+	 * report for it is that conversation's only while the conversation's branch still holds the turn that asked.
+	 */
+	entryId?: string;
 }
 
 /** Serializable peer message retained in coordination result snapshots. */

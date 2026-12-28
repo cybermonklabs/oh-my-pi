@@ -271,6 +271,11 @@ export type AsyncJobDeliverySink = (
 export interface DeliverySinkOptions {
 	/** The session-instance id of the conversation the sink delivers into now (read at each delivery). */
 	instanceId?: () => string | undefined;
+	/**
+	 * Whether that conversation still holds the turn that asked at entry `entryId` ({@link OwnerConversation.entryId}):
+	 * false once a leaf move left that turn off its branch, and its asker with it. Read at each delivery.
+	 */
+	holdsEntry?: (entryId: string) => boolean;
 }
 
 /** Options of an already-settled job's delivery (`publishCompleted`). */
@@ -300,15 +305,19 @@ export interface OwnerConversationBinding {
 export const NO_OWNER_CONVERSATION = "no-owner-conversation";
 
 /**
- * Whether a sink that delivers into instance `sinkInstance` may take `job`: a job bound to an owner instance
- * goes to that instance only. A sink that names no instance takes it (its own side checks, if any).
+ * Whether a sink that delivers into the conversation `sink` names may take `job`: a job bound to an owner instance
+ * goes to that instance only, and, when its binding names the entry the conversation asked at, only while that
+ * conversation still holds the turn that asked there. A sink that names no instance takes it (its own side checks,
+ * if any).
  */
 export function sinkTakesJob(
-	job: Pick<AsyncJob, "ownerInstanceId"> | undefined,
-	sinkInstance: (() => string | undefined) | undefined,
+	job: Pick<AsyncJob, "ownerInstanceId" | "ownerConversation"> | undefined,
+	sink: DeliverySinkOptions | undefined,
 ): boolean {
-	if (job?.ownerInstanceId === undefined || sinkInstance === undefined) return true;
-	return sinkInstance() === job.ownerInstanceId;
+	if (job?.ownerInstanceId === undefined || sink?.instanceId === undefined) return true;
+	if (sink.instanceId() !== job.ownerInstanceId) return false;
+	const entryId = job.ownerConversation?.entryId;
+	return entryId === undefined || sink.holdsEntry?.(entryId) !== false;
 }
 
 /**
@@ -664,8 +673,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	readonly #retiredRegistrations = new Set<string>();
 	#nextAutoId = 1;
 	readonly #deliverySinks = new Map<string, AsyncJobDeliverySink>();
-	/** The instance each sink delivers into, for sinks registered with one ({@link DeliverySinkOptions.instanceId}). */
-	readonly #sinkInstances = new WeakMap<AsyncJobDeliverySink, () => string | undefined>();
+	/** The conversation each sink delivers into, for sinks registered naming one ({@link DeliverySinkOptions}). */
+	readonly #sinkConversations = new WeakMap<AsyncJobDeliverySink, DeliverySinkOptions>();
 	readonly #messageOwners = new WeakMap<AsyncJob, readonly MessageDeliveryOwner[]>();
 	readonly #onJobComplete: AsyncJobManagerOptions["onJobComplete"];
 	readonly #maxRunningJobsOption: AsyncJobManagerOptions["maxRunningJobs"];
@@ -1284,7 +1293,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 */
 	registerDeliverySink(ownerId: string, sink: AsyncJobDeliverySink, options?: DeliverySinkOptions): () => void {
 		this.#deliverySinks.set(ownerId, sink);
-		if (options?.instanceId) this.#sinkInstances.set(sink, options.instanceId);
+		if (options?.instanceId) this.#sinkConversations.set(sink, options);
 		return () => {
 			if (this.#deliverySinks.get(ownerId) === sink) this.#deliverySinks.delete(ownerId);
 		};
@@ -1933,11 +1942,12 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		}
 		// The owner instance the delivery carries from its queueing: also after the job row was evicted, and
 		// also for the live message owner this call just re-picked.
-		if (sink && !sinkTakesJob(delivery, this.#sinkInstances.get(sink))) {
-			// The owner's name now belongs to another conversation than the one this result is for: it is not
-			// handed to that one. The job row keeps the result until retention eviction, and the owner's name gets
-			// it by IRC, marked as a report for the conversation it was bound to.
-			logger.warn("Async job delivery refused: the owner's name holds another session instance", {
+		if (sink && !sinkTakesJob(delivery, this.#sinkConversations.get(sink))) {
+			// The owner's name now belongs to another conversation than the one this result is for, or that
+			// conversation's branch no longer holds the turn that asked: it is not handed to that one. The job row
+			// keeps the result until retention eviction, and the owner's name gets it by IRC, marked as a report for
+			// the conversation it was bound to.
+			logger.warn("Async job delivery refused: the owner's name holds another conversation", {
 				jobId: delivery.jobId,
 				ownerId: delivery.ownerId,
 			});

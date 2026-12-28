@@ -19,14 +19,18 @@ import type { AgentSessionHandle } from "../session/agent-session-handle";
 import { type PeerStateField, readSessionFields, type SessionMirrorState } from "../thread/session-mirror";
 import { IrcBus, type IrcSend, isInstanceChangedRefusal } from "./bus";
 
-/** An owner conversation as a report names it: its session-instance id, with its session id and title when read. */
+/**
+ * An owner conversation as a report names it: its session-instance id, with its session id and title when read,
+ * and the entry it asked at ({@link IrcSessionName.entryId}) when that was read too.
+ */
 export interface OwnerConversation extends Partial<IrcSessionName> {
 	instanceId: string;
 }
 
 /**
- * The session id and title of `session`, read from that session: what a send stamps as `fromSession`. Undefined
- * when the session names none (a peer handle that lost its home thread, a test double).
+ * The session id and title of `session`, with the id of its leaf entry, read from that session: what a send stamps
+ * as `fromSession`, so the entry names where in the conversation the send asked. Undefined when the session names
+ * none (a peer handle that lost its home thread, a test double).
  */
 export function sessionNameOf(session: AgentSessionHandle | null | undefined): IrcSessionName | undefined {
 	if (!session) return undefined;
@@ -35,9 +39,15 @@ export function sessionNameOf(session: AgentSessionHandle | null | undefined): I
 		if (!sessionId) return undefined;
 		const manager = session.sessionManager as typeof session.sessionManager & {
 			getSessionName?: () => string | undefined;
+			getLeafId?: () => string | null;
 		};
 		const title = manager.getSessionName?.()?.trim();
-		return title ? { sessionId, title } : { sessionId };
+		const entryId = manager.getLeafId?.() ?? undefined;
+		return {
+			sessionId,
+			...(title ? { title } : {}),
+			...(entryId !== undefined ? { entryId } : {}),
+		};
 	} catch {
 		return undefined;
 	}
@@ -51,12 +61,14 @@ const CONVERSATION_FIELDS = [
 ] as const satisfies readonly PeerStateField[];
 
 /**
- * The conversation instance `instanceId` of `session`, with the session's id and title when the session runs that
- * instance; without `instanceId`, the one the session runs now. The session's instance, its session id and whether it
- * is changing conversation are read in one read (one call to a session homed on another thread), so a change of
- * conversation cannot fall between them. While the session changes conversation (`/new`, a switch, a branch), its
- * instance id is the one the change would install, which no conversation holds yet: it names no conversation, and is
- * never an asker. Undefined for it then (without `instanceId`, or when `instanceId` is that id).
+ * The conversation instance `instanceId` of `session`, with the session's id, title and leaf entry when the session
+ * runs that instance; without `instanceId`, the one the session runs now: read where the session asks something, it
+ * names where in the conversation it asked. The session's instance, its session id and whether it is changing
+ * conversation are read in one read (one call to a session homed on another thread), so a change of conversation
+ * cannot fall between them. While the session changes conversation (`/new`, a switch, a branch), its instance id is
+ * the one the change would install, which no conversation holds yet: it names no conversation, and is never an
+ * asker. Undefined for it then (without `instanceId`, or when `instanceId` is that id). The title and the leaf entry
+ * are kept only when the same read, taken again after them, still finds that instance running.
  */
 export function conversationOf(
 	session: AgentSessionHandle | null | undefined,
@@ -64,9 +76,10 @@ export function conversationOf(
 ): OwnerConversation | undefined {
 	const named = instanceId === undefined ? undefined : { instanceId };
 	if (!session) return named;
+	const read = () => session.readFields?.(CONVERSATION_FIELDS) ?? readSessionFields(session, CONVERSATION_FIELDS);
 	let identity: Partial<SessionMirrorState>;
 	try {
-		identity = session.readFields?.(CONVERSATION_FIELDS) ?? readSessionFields(session, CONVERSATION_FIELDS);
+		identity = read();
 	} catch {
 		return named;
 	}
@@ -75,11 +88,23 @@ export function conversationOf(
 	if (identity.instanceChanging) return wanted === identity.instanceId ? undefined : { instanceId: wanted };
 	const { sessionId } = identity;
 	if (identity.instanceId !== wanted || !sessionId) return { instanceId: wanted };
-	// The title is no identity: it is kept only when it was read from the same session.
+	// The title and the leaf entry are no identity: they are kept only when read from the same session while it still
+	// ran the same conversation, read again after them.
 	const name = sessionNameOf(session);
-	return name?.sessionId === sessionId && name.title
-		? { instanceId: wanted, sessionId, title: name.title }
-		: { instanceId: wanted, sessionId };
+	if (name?.sessionId !== sessionId) return { instanceId: wanted, sessionId };
+	let after: Partial<SessionMirrorState>;
+	try {
+		after = read();
+	} catch {
+		return { instanceId: wanted, sessionId };
+	}
+	if (after.instanceChanging || after.instanceId !== wanted) return { instanceId: wanted, sessionId };
+	return {
+		instanceId: wanted,
+		sessionId,
+		...(name.title ? { title: name.title } : {}),
+		...(name.entryId !== undefined ? { entryId: name.entryId } : {}),
+	};
 }
 
 function describeConversation(conversation: OwnerConversation): string {
