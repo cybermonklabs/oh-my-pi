@@ -71,9 +71,6 @@ export default {
 					if (record.facts.ends && !record.facts.begins && !listed) {
 						context.report({ node: at, messageId: "endsWithoutChange", data: { member: record.key } });
 					}
-					if (record.facts.begins && !record.facts.ends) {
-						context.report({ node: at, messageId: "changeWithoutEnd", data: { member: record.key } });
-					}
 				}
 				for (const key of Object.keys(ENDS_JOBS_WITHOUT_ANOTHER_CONVERSATION)) {
 					const record = records.get(key);
