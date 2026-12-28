@@ -11,7 +11,7 @@
  *
  * One process; a second Redis store under the same prefix stands for the other omp process.
  */
-import { afterEach, describe, expect, it, setDefaultTimeout } from "bun:test";
+import { afterEach, describe, expect, it, setDefaultTimeout, spyOn } from "bun:test";
 import * as path from "node:path";
 import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -20,6 +20,7 @@ import {
 	type SessionStorage,
 	setDefaultSessionStorage,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { RedisClient } from "bun";
 import { transcript } from "./sql-session-lease-fixture";
@@ -42,9 +43,11 @@ function refusal(id: string): string {
 	);
 }
 
-async function sharedStore(prefix: string): Promise<RedisSessionStorage> {
+/** A store under `prefix` on a client of its own, which `capture` is handed. */
+async function sharedStore(prefix: string, capture?: (client: RedisClient) => void): Promise<RedisSessionStorage> {
 	const client = new RedisClient(REDIS_URL);
 	const storage = await RedisSessionStorage.create({ client, prefix });
+	capture?.(client);
 	cleanups.push(async () => {
 		await storage.drain().catch(() => undefined);
 		client.close();
@@ -65,14 +68,15 @@ async function freshRead(prefix: string, key: string): Promise<string | null> {
 }
 
 /**
- * Session A stored on Redis, resumed by a writer manager of this thread with the opt-in for A, and a second store
- * (`elsewhere`) under the same prefix for the other process.
+ * Session A stored on Redis (`head`, its transcript, then `tail`), resumed by a writer manager of this thread with the
+ * opt-in for A, the client of its store, and a second store (`elsewhere`) under the same prefix for the other process.
  */
-async function resumedWithOptIn() {
+async function resumedWithOptIn(tail = "", head = "") {
 	const dir = TempDir.createSync("@omp-consent-key-");
 	cleanups.push(() => dir.remove());
 	const prefix = `omp-consent-key:${crypto.randomUUID()}:`;
-	const storage = await sharedStore(prefix);
+	const clients: RedisClient[] = [];
+	const storage = await sharedStore(prefix, value => clients.push(value));
 	const elsewhere = await sharedStore(prefix);
 	const storageBefore = defaultSessionStorage();
 	cleanups.push(() => setDefaultSessionStorage(storageBefore));
@@ -80,7 +84,7 @@ async function resumedWithOptIn() {
 	const id = Bun.randomUUIDv7();
 	const file = path.join(dir.path(), "sessions", `2026-11-17T00-00-00-000Z_${id}.jsonl`);
 	storage.ensureDirSync(path.dirname(file));
-	await storage.writeText(file, transcript(id, "stored", dir.path()));
+	await storage.writeText(file, head + transcript(id, "stored", dir.path()) + tail);
 	await storage.drain();
 	const consent = { allowUnleasedResume: id, entryPoint: true };
 	const manager = await SessionManager.open(file, path.dirname(file), storage, {
@@ -90,15 +94,18 @@ async function resumedWithOptIn() {
 	cleanups.push(() => manager.close().catch(() => undefined));
 	manager.claimForWriting(consent);
 	expect(manager.resumedWithUnleasedConsent()).toBe(true);
-	/** Store session `other` at `key` from the other process; returns the bytes it stored. */
-	const storeElsewhere = async (key: string, other = Bun.randomUUIDv7()) => {
-		const body = transcript(other, "new writer", dir.path());
+	/**
+	 * Store session `other` (`head`, then its transcript with the message `text`) at `key` from the other process;
+	 * returns the bytes it stored.
+	 */
+	const storeElsewhere = async (key: string, other = Bun.randomUUIDv7(), text = "new writer", head = "") => {
+		const body = head + transcript(other, text, dir.path());
 		elsewhere.ensureDirSync(path.dirname(key));
 		await elsewhere.writeText(key, body);
 		await elsewhere.drain();
 		return { other, body };
 	};
-	return { dir, prefix, storage, id, file, manager, storeElsewhere };
+	return { dir, prefix, storage, client: clients[0], id, file, manager, storeElsewhere };
 }
 
 /** A turn with an answer, so the session is kept (a session with only a draft is dropped at a close). */
@@ -202,6 +209,317 @@ describe.skipIf(!REDIS_URL)("writes through an opt-in, once another process stor
 		expect(await freshRead(prefix, file)).toBe(body);
 		expect(await keysUnder(prefix, path.dirname(file))).toEqual(keysBefore);
 	});
+
+	it("refuses the whole rewrite a torn record asks for, writes nothing, and moves the session nowhere", async () => {
+		// A torn last record (a write cut short) makes the next write publish the whole journal again, not append to
+		// it. The other process's session is exactly as long as what the key held: the store's size check alone lets
+		// that rewrite through, so only the check of the key's session refuses it.
+		const { dir, prefix, id, file, manager, storeElsewhere } = await resumedWithOptIn('{"type":"message","id":"m2"');
+		expect(manager.loadedMalformedRecords).toBe(1);
+		const keysBefore = await keysUnder(prefix, path.dirname(file));
+		const stored = (await freshRead(prefix, file)) ?? "";
+		const other = Bun.randomUUIDv7();
+		const text = "t".repeat(Buffer.byteLength(stored) - Buffer.byteLength(transcript(other, "", dir.path())));
+		const { body } = await storeElsewhere(file, other, text);
+		expect(Buffer.byteLength(body)).toBe(Buffer.byteLength(stored));
+		manager.appendCustomEntry("for-A-only", {});
+		const failure = await manager.flush().then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+		expect((failure as Error | undefined)?.name).toBe("SessionKeyReplacedError");
+		expect(await freshRead(prefix, file)).toBe(body);
+		expect({ id: manager.getSessionId(), file: manager.getSessionFile() }).toEqual({ id, file });
+		expect(await keysUnder(prefix, path.dirname(file))).toEqual(keysBefore);
+		await manager.close().catch(() => undefined);
+		expect(await freshRead(prefix, file)).toBe(body);
+		expect(await keysUnder(prefix, path.dirname(file))).toEqual(keysBefore);
+	});
+});
+
+/**
+ * Run `before`, the other process's write, just before `client` sends the first EVAL of a script whose marker line
+ * names one of `tags` and, with `marker`, one of whose arguments holds it; that EVAL then goes on as it was sent. The
+ * record names the script `before` ran at, once it has.
+ */
+function beforeScript(client: RedisClient, tags: readonly string[], before: () => Promise<void>, marker?: string) {
+	const hit: { tag?: string } = {};
+	const send = client.send.bind(client);
+	const spy = spyOn(client, "send").mockImplementation(async (command: string, args: string[]) => {
+		const tag =
+			command === "EVAL" && hit.tag === undefined
+				? tags.find(name => args[0].startsWith(`-- ${name}\n`))
+				: undefined;
+		if (tag && (marker === undefined || args.some(arg => arg.includes(marker)))) {
+			hit.tag = tag;
+			await before();
+		}
+		return send(command, args);
+	});
+	cleanups.push(() => spy.mockRestore());
+	return hit;
+}
+
+/** A transcript of a new session exactly as long, in bytes, as `stored`, so no size check tells the two apart. */
+function sameSizeSession(stored: string, cwd: string): string {
+	const other = Bun.randomUUIDv7();
+	const shortest = transcript(other, "", cwd);
+	return transcript(other, "t".repeat(Buffer.byteLength(stored) - Buffer.byteLength(shortest)), cwd);
+}
+
+/** The staging keys of streamed whole writes under `prefix` that are still stored. */
+async function stagingKeys(prefix: string): Promise<string[]> {
+	const client = new RedisClient(REDIS_URL);
+	try {
+		return (await client.send("KEYS", [`${prefix}staging:*`])) as string[];
+	} finally {
+		client.close();
+	}
+}
+
+/** Session A on Redis at `file`, written by a store whose writes to `file` are checked for A. */
+interface GuardedStore {
+	prefix: string;
+	storage: RedisSessionStorage;
+	/** The client of `storage`. */
+	client: RedisClient;
+	file: string;
+	/** The bytes A was stored with. */
+	stored: string;
+	/** A's journal written again, one turn longer. */
+	rewritten: string;
+	/** A's header line alone, which may start A again on a key a truncation emptied. */
+	header: string;
+	/** Where a rename of `file` goes; nothing is stored there first. */
+	moved: string;
+	/** Store a session B as long as A at `file` from the other process; returns the bytes it stored. */
+	storeElsewhere(): Promise<string>;
+}
+
+/**
+ * Session A stored on Redis at `file` by a store whose writes to `file` are checked for A (`guardSessionWrites`, as
+ * the manager asks for a resume with the opt-in), and a second store under the same prefix for the other process.
+ */
+async function guardedStore(): Promise<GuardedStore> {
+	const dir = TempDir.createSync("@omp-consent-key-");
+	cleanups.push(() => dir.remove());
+	const prefix = `omp-consent-key:${crypto.randomUUID()}:`;
+	const clients: RedisClient[] = [];
+	const storage = await sharedStore(prefix, value => clients.push(value));
+	const elsewhere = await sharedStore(prefix);
+	const id = Bun.randomUUIDv7();
+	const sessions = path.join(dir.path(), "sessions");
+	const file = path.join(sessions, `2026-11-17T00-00-00-000Z_${id}.jsonl`);
+	const stored = transcript(id, "stored", dir.path());
+	storage.ensureDirSync(sessions);
+	elsewhere.ensureDirSync(sessions);
+	await storage.writeText(file, stored);
+	await storage.drain();
+	storage.guardSessionWrites(key => (key === file ? id : undefined));
+	const turn = { type: "message", id: "m2", parentId: "m1", timestamp: "2026-11-17T00:00:01.000Z" };
+	return {
+		prefix,
+		storage,
+		client: clients[0],
+		file,
+		stored,
+		rewritten: `${stored}${JSON.stringify({ ...turn, message: { role: "user", content: "rewritten", timestamp: 2 } })}\n`,
+		header: `${stored.split("\n")[0]}\n`,
+		moved: path.join(sessions, "moved.jsonl"),
+		storeElsewhere: async () => {
+			const body = sameSizeSession(stored, dir.path());
+			await elsewhere.writeText(file, body);
+			await elsewhere.drain();
+			return body;
+		},
+	};
+}
+
+/**
+ * A write of the live manager the race below covers: the script `tag` makes it, on a session stored as `head`, its
+ * transcript, then `tail`; the other process's session there starts with `head` too.
+ */
+interface ManagerSite {
+	site: string;
+	tag: string;
+	head?: string;
+	tail?: string;
+	write: (manager: SessionManager) => unknown;
+}
+
+/** A write of a guarded store the race below covers, the script `tag` that makes it, and what it leaves. */
+interface StorageSite {
+	site: string;
+	tag: string;
+	write: (guarded: GuardedStore) => Promise<unknown>;
+	landed: (guarded: GuardedStore) => Promise<void>;
+}
+
+describe.skipIf(!REDIS_URL)("a session another process stores at the key just before the write's script", () => {
+	// The check of the key runs inside the script that writes, so a session another process stores at the key after
+	// this process queued the write, and before its script runs (here, just before the script is sent), is found
+	// there: the write is refused, and writes nothing. The other session is as long as the key's own, so no size
+	// check refuses in the check's place. Each control makes the same write, at the same point, with the key as it was.
+	const MARKER = "for-A-only-marker";
+	const TORN = '{"type":"message","id":"m2"';
+	const SLOT = serializeTitleSlot({ updatedAt: "2026-11-17T00:00:00.000Z" });
+	const managerSites: ManagerSite[] = [
+		{
+			// The title's `title_change` entry goes first, appended as any entry is.
+			site: "the live manager's title change entry",
+			tag: "OMP_APPEND",
+			write: manager => manager.setSessionName(MARKER, "user"),
+		},
+		{
+			// On a session that has a title slot, the title then goes into it in place, as the key's title metadata.
+			site: "the live manager's title, in its title slot",
+			tag: "OMP_UPDATE_TITLE",
+			head: SLOT,
+			write: manager => manager.setSessionName(MARKER, "user"),
+		},
+		{
+			site: "the live manager's next entry",
+			tag: "OMP_APPEND",
+			write: manager => manager.appendCustomEntry(MARKER, {}),
+		},
+		{
+			// A torn last record makes the next entry publish the whole journal again, by a streamed write.
+			site: "the whole rewrite a torn record asks for",
+			tag: "OMP_WRITE_STAGED",
+			tail: TORN,
+			write: manager => manager.appendCustomEntry(MARKER, {}),
+		},
+	];
+	for (const { site, tag, head = "", tail, write } of managerSites) {
+		for (const replace of [false, true]) {
+			const name = replace
+				? `${site}: refused, writing nothing and moving nowhere, when another session lands just before the script`
+				: `${site}: control, the same write lands while the key holds the session`;
+			it(name, async () => {
+				const { dir, prefix, client, file, manager, storeElsewhere } = await resumedWithOptIn(tail, head);
+				const stored = (await freshRead(prefix, file)) ?? "";
+				const keysBefore = await keysUnder(prefix, path.dirname(file));
+				const other = Bun.randomUUIDv7();
+				const shortest = head + transcript(other, "", dir.path());
+				const text = "t".repeat(Buffer.byteLength(stored) - Buffer.byteLength(shortest));
+				let body: string | undefined;
+				const hit = beforeScript(
+					client,
+					[tag],
+					async () => {
+						if (replace) ({ body } = await storeElsewhere(file, other, text, head));
+					},
+					tag === "OMP_WRITE_STAGED" ? undefined : MARKER,
+				);
+				const failure = await Promise.resolve()
+					.then(() => write(manager))
+					.then(() => manager.flush())
+					.then(
+						() => undefined,
+						(error: unknown) => error,
+					);
+				expect(hit.tag).toBe(tag);
+				const after = (await freshRead(prefix, file)) ?? "";
+				if (!replace) {
+					expect(failure).toBeUndefined();
+					expect(after).toContain(MARKER);
+					return;
+				}
+				// What the key holds first: a write that landed in B shows here, whatever it answered.
+				expect(after).toBe(body ?? "B was not stored");
+				expect((failure as Error | undefined)?.name).toBe("SessionKeyReplacedError");
+				expect(await keysUnder(prefix, path.dirname(file))).toEqual(keysBefore);
+				expect(await stagingKeys(prefix)).toEqual([]);
+			});
+		}
+	}
+	const storageSites: StorageSite[] = [
+		{
+			site: "a whole write",
+			tag: "OMP_WRITE_FULL",
+			write: async ({ storage, file, rewritten }) => {
+				await storage.writeText(file, rewritten);
+				await storage.drain();
+			},
+			landed: async ({ prefix, file, rewritten }) => expect(await freshRead(prefix, file)).toBe(rewritten),
+		},
+		{
+			site: "a staged whole write",
+			tag: "OMP_WRITE_STAGED",
+			write: ({ storage, file, rewritten }) => storage.writeLinesAtomic(file, rewritten.split(/(?<=\n)/)),
+			landed: async ({ prefix, file, rewritten }) => expect(await freshRead(prefix, file)).toBe(rewritten),
+		},
+		{
+			site: "a truncation",
+			tag: "OMP_WRITE_FULL",
+			write: ({ storage, file }) => storage.openWriter(file, { flags: "w" }).close(),
+			landed: async ({ prefix, file }) => expect((await freshRead(prefix, file)) ?? "").toBe(""),
+		},
+		{
+			// The key a truncation emptied may take the append of the session's own header, and nothing else.
+			site: "the header append after a truncation",
+			tag: "OMP_APPEND",
+			write: async ({ storage, file, header }) => {
+				const writer = storage.openWriter(file, { flags: "w" });
+				try {
+					await writer.append(header);
+				} finally {
+					await writer.close();
+				}
+			},
+			landed: async ({ prefix, file, header }) => expect(await freshRead(prefix, file)).toBe(header),
+		},
+		{
+			site: "a rename, at its source key",
+			tag: "OMP_MOVE",
+			write: ({ storage, file, moved }) => storage.rename(file, moved),
+			landed: async ({ prefix, file, moved, stored }) =>
+				expect({ file: await freshRead(prefix, file), moved: await freshRead(prefix, moved) }).toEqual({
+					file: null,
+					moved: stored,
+				}),
+		},
+		{
+			site: "an unlink",
+			tag: "OMP_REMOVE",
+			write: ({ storage, file }) => storage.unlink(file),
+			landed: async ({ prefix, file }) => expect(await freshRead(prefix, file)).toBeNull(),
+		},
+		{
+			site: "a delete with its artifacts",
+			tag: "OMP_REMOVE",
+			write: ({ storage, file }) => storage.deleteSessionWithArtifacts(file),
+			landed: async ({ prefix, file }) => expect(await freshRead(prefix, file)).toBeNull(),
+		},
+	];
+	for (const { site, tag, write, landed } of storageSites) {
+		for (const replace of [false, true]) {
+			const name = replace
+				? `${site}: refused, writing nothing, when another session lands just before the script`
+				: `${site}: control, the same write lands while the key holds the session`;
+			it(name, async () => {
+				const guarded = await guardedStore();
+				let body: string | undefined;
+				const hit = beforeScript(guarded.client, [tag], async () => {
+					if (replace) body = await guarded.storeElsewhere();
+				});
+				const failure = await write(guarded).then(
+					() => undefined,
+					(error: unknown) => error,
+				);
+				expect(hit.tag).toBe(tag);
+				if (!replace) {
+					expect(failure).toBeUndefined();
+					await landed(guarded);
+					return;
+				}
+				expect(await freshRead(guarded.prefix, guarded.file)).toBe(body ?? "B was not stored");
+				expect((failure as Error | undefined)?.name).toBe("SessionKeyReplacedError");
+				expect(await freshRead(guarded.prefix, guarded.moved)).toBeNull();
+				expect(await stagingKeys(guarded.prefix)).toEqual([]);
+			});
+		}
+	}
 });
 
 describe.skipIf(!REDIS_URL)("a transcript under a tree resumed with an opt-in", () => {
