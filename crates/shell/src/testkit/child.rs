@@ -75,6 +75,70 @@ pub fn on_path(name: &str) -> String {
 		.to_string()
 }
 
+/// The variable in which a [`below_sudo`] or `below_login` command finds the
+/// pid of this user's process above root's.
+#[cfg(unix)]
+pub const ABOVE_ROOT: &str = "PI_SHELL_TEST_ABOVE_ROOT";
+
+/// A `sh` of this user that runs the arguments the caller adds as a command
+/// of this user too, with `sudo`, a process of root's, between the two.
+///
+/// # Errors
+///
+/// Why this user cannot have such a chain, for the test's `skipped: ` line.
+#[cfg(unix)]
+pub fn below_sudo() -> Result<std::process::Command, String> {
+	// SAFETY: geteuid has no preconditions.
+	let uid = unsafe { libc::geteuid() };
+	if uid == 0 {
+		return Err("this user is root, so root's process is not another user's".into());
+	}
+	let probe = std::process::Command::new("sudo")
+		.args(["-n", "true"])
+		.output();
+	if !probe.as_ref().is_ok_and(|out| out.status.success()) {
+		return Err(format!("this user may not run `sudo -n true`: {probe:?}"));
+	}
+	let mut sh = std::process::Command::new("sh");
+	// The `exit` keeps `sh` from replacing itself with `sudo`, its last command.
+	sh.args(["-c", &format!("sudo -n -u '#{uid}' env \"{ABOVE_ROOT}=$$\" \"$@\"; exit $?"), "sh"]);
+	Ok(sh)
+}
+
+/// `login` on a terminal of its own, as a macOS terminal window starts it.
+///
+/// It is a process of root's below this one and runs the arguments the caller
+/// adds as a command of this user, whom it asks for no password. The terminal
+/// lasts as long as the returned descriptor.
+#[cfg(target_os = "macos")]
+pub fn below_login() -> (std::process::Command, std::os::fd::OwnedFd) {
+	use std::os::unix::process::CommandExt as _;
+
+	let user = std::process::Command::new("id")
+		.arg("-un")
+		.output()
+		.expect("start id");
+	let user = String::from_utf8(user.stdout).expect("a UTF-8 user name");
+	let (terminal, stdin, _) = crate::sys::tty::open_pty(None).expect("a terminal");
+	let mut login = std::process::Command::new("/usr/bin/login");
+	login
+		.args(["-pfq", user.trim()])
+		.env(ABOVE_ROOT, std::process::id().to_string())
+		.stdin(stdin);
+	// SAFETY: `pre_exec` runs in the forked child before its exec. `setsid`
+	// and `ioctl` are plain syscalls without pointer arguments here.
+	unsafe {
+		login.pre_exec(|| {
+			if libc::setsid() == -1 || libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY.into(), 0) == -1
+			{
+				return Err(std::io::Error::last_os_error());
+			}
+			Ok(())
+		});
+	}
+	(login, terminal)
+}
+
 /// `sh` text that waits until the [`Gate`] on its fd 3 opens.
 ///
 /// It reads fd 3 to end of file. `sh` runs a trap during the read, and under
