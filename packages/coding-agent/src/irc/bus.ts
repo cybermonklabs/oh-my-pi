@@ -811,7 +811,7 @@ export class IrcBus implements IrcBusApi {
 			}
 			// An answer counts only toward the session instance that asked (`markTo`); a question sent by name, only
 			// toward the asker's.
-			const asker = sent.fromInstance ?? fromInstance;
+			const asker = sent.fromInstance;
 			const after = (table: Map<string, Map<string, SendMark>>) => {
 				const reply = table.get(to)?.get(from);
 				return markTo(reply, asker) && (reply?.seq ?? 0) > sent.seq;
