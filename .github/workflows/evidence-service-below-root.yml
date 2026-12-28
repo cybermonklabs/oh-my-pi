@@ -18,9 +18,14 @@ defaults:
 
 jobs:
   evidence:
-    name: leftover processes below root
-    runs-on: macos-15
-    timeout-minutes: 60
+    name: leftover processes below root (${{ matrix.runner }})
+    # GitHub had no Apple silicon Mac to give twice: whichever kind comes first answers.
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -37,4 +42,6 @@ jobs:
         run: bun run build:native
       - name: The EVIDENCE lines
         working-directory: packages/coding-agent
-        run: bun test ./test/agent-session-leftover-processes.test.ts -t "beside the same chain without root"
+        run: |
+          sw_vers; uname -m
+          bun test ./test/agent-session-leftover-processes.test.ts -t "beside the same chain without root"
