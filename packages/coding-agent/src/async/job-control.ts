@@ -316,6 +316,26 @@ export interface JobResultOptions {
 	 * call a genuinely late result had settled.
 	 */
 	startedAtMs?: number;
+	/**
+	 * The calling conversation's session instance. A job whose row binds it to another conversation of the
+	 * caller's name ({@link AsyncJob.ownerInstanceId}; a rebind can move a wake job there while a `wait` watches
+	 * it) is not the caller's: the snapshot neither reports nor consumes its result, which stays for that
+	 * conversation's delivery, and says only that the job moved. Absent: every job is the caller's.
+	 */
+	instanceId?: string;
+}
+
+/**
+ * The line for a job that moved to another conversation of the caller's name. It names that conversation's session
+ * only when the job's binding names it.
+ */
+function describeMovedJob(row: AsyncJob): string {
+	const { sessionId, title } = row.ownerConversation ?? {};
+	const session = sessionId ? ` (session ${sessionId}${title ? `, "${title}"` : ""})` : "";
+	return (
+		`\`${row.id}\` [${row.type}] moved to another conversation under your name${session}. ` +
+		"Its result goes to that conversation as its task result, not to this conversation."
+	);
 }
 
 /**
@@ -390,7 +410,21 @@ export function buildJobResult(
 		seen.add(j.id);
 		return true;
 	});
-	const jobResults = snapshotJobs(session, uniqueJobs);
+	const snapshot = snapshotJobs(session, uniqueJobs);
+	// The jobs bound now to another conversation than the caller's: a wake job that another conversation of its
+	// owner's name asked for after it was bound (`AsyncJobManagerApi.rebindOwnerConversation`). Read after the
+	// snapshot: a job it saw settled was bound for good by then (a wake turn rebinds its job, if at all, before it
+	// settles it), so this read names the conversation its result is for. A running job can still move, but the
+	// snapshot takes nothing of a running job.
+	const { instanceId } = options;
+	const moved =
+		instanceId === undefined
+			? []
+			: snapshot.flatMap(job => {
+					const row = manager.getJob(job.id);
+					return row?.ownerInstanceId !== undefined && row.ownerInstanceId !== instanceId ? [row] : [];
+				});
+	const jobResults = snapshot.filter(job => !moved.some(row => row.id === job.id));
 	const alreadyConsumed = new Set(jobResults.filter(job => manager.isJobResultConsumed(job.id)).map(job => job.id));
 	const watchedByWait = new Set(
 		op === "wait"
@@ -417,6 +451,12 @@ export function buildJobResult(
 	if (cancelOutcomes.length > 0) {
 		lines.push(`## Cancelled (${cancelOutcomes.length})\n`);
 		for (const o of cancelOutcomes) lines.push(`- ${o.message}`);
+		lines.push("");
+	}
+
+	if (moved.length > 0) {
+		lines.push(`## Moved (${moved.length})\n`);
+		for (const row of moved) lines.push(`- ${describeMovedJob(row)}`);
 		lines.push("");
 	}
 
@@ -508,8 +548,8 @@ export function buildJobResult(
 		details,
 		// A wait where everything is still running carries no new information
 		// once a later wait exists — same predicate the TUI uses to displace
-		// stale waiting frames.
-		...(isWaitingPollDetails(details) ? { useless: true } : {}),
+		// stale waiting frames. A job that moved to another conversation is news.
+		...(moved.length === 0 && isWaitingPollDetails(details) ? { useless: true } : {}),
 	};
 }
 

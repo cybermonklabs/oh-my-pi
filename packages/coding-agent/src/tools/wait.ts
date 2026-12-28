@@ -221,6 +221,9 @@ export function hasWaitTool(session: ToolSession): boolean {
  * An agent asked whose answer comes as a job result for the caller's
  * conversation (its wake turn registers the job once the question joins the
  * turn, after the wait began) turns the reply wait into a wait on that job.
+ * A watched job that another conversation of the caller's name asked for
+ * meanwhile (a wake job rebound to it) is that conversation's when it
+ * settles: the wait says it moved and leaves its result for that conversation.
  * With nothing new, a wait returns after a window from {@link WAIT_LADDER_MS}
  * that climbs across back-to-back idle waits. A direct message arriving
  * mid-wait ends any wait, returning every message queued by then. Broadcast
@@ -297,6 +300,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			return buildJobResult(this.session, manager, "wait", [...undelivered, ...jobs], [], [], {
 				startedAtMs: callStartedAt,
 				settledAtEntry,
+				instanceId: self?.instanceId,
 			});
 		}
 		const serviceRunning = hasLiveOwnedService(this.session);
@@ -525,9 +529,13 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 				noReply = pendingReplies(messaging);
 			}
 			if (manager && jobs.length > 0) {
+				// A watched job takes its result here only if it is still bound to this wait's conversation when it
+				// settles. One that another conversation of the caller's name asked for meanwhile moved there: the
+				// result reports only the move, and `unwatchJobs` below hands its delivery to that conversation.
 				const result = buildJobResult(this.session, manager, "wait", jobs, [], [], {
 					startedAtMs,
 					settledAtEntry,
+					instanceId: waitInstance,
 				});
 				if (wake === "timeout") {
 					// The report is one text block (`buildJobResult`); the timeout line joins it.
