@@ -20,10 +20,16 @@ import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { FailuresAfterCommit } from "@oh-my-pi/pi-coding-agent/session/failures-after-commit";
+import type { IndexedSessionStorage } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import { SessionAdvisors } from "@oh-my-pi/pi-coding-agent/session/session-advisors";
+import type { SessionHeader } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionMemory } from "@oh-my-pi/pi-coding-agent/session/session-memory";
-import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import {
+	FileSessionStorage,
+	sessionLeaseId,
+	SessionLeaseLostError,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
 import {
@@ -38,6 +44,15 @@ import {
 	outcomeOf,
 	writeJournal,
 } from "../helpers/transition-journals";
+import {
+	LEASE_BACKENDS,
+	type LeaseDb,
+	openLeaseDb,
+	ROW_LEASE_BACKENDS,
+	STILL,
+	transcript,
+	userTurn,
+} from "./sql-session-lease-fixture";
 
 /** The main agent's session on journal A, and journal B in another root. */
 interface World {
@@ -120,14 +135,31 @@ describe("a session transition leaves its manager naming what is true", () => {
 	 * The main agent's real session running journal A (both A turns), built as `omp --resume` builds one; journal B
 	 * (B's turn) in another root.
 	 */
-	async function runA(tempDir: TempDir): Promise<World> {
+	async function runA(
+		tempDir: TempDir,
+		olderHeader?: Pick<SessionHeader, "continuationOf" | "timestamp">,
+	): Promise<World> {
 		const a = await writeJournal(tempDir.join("a"), tempDir.path(), A_WHOLE);
+		if (olderHeader) {
+			const lines = (await Bun.file(a).text()).split("\n");
+			const index = lines.findIndex(line => line.includes('"type":"session"'));
+			if (index === -1) throw new Error("Expected A's session header");
+			const header = JSON.parse(lines[index]!) as SessionHeader;
+			lines[index] = JSON.stringify({ ...header, ...olderHeader });
+			await Bun.write(a, lines.join("\n"));
+		}
 		const b = await writeJournal(tempDir.join("b"), tempDir.path(), [B_TEXT]);
 		const sessionManager = await SessionManager.open(a, path.dirname(a), new FileSessionStorage(), {
 			suppressBreadcrumb: true,
 			throwIfMissing: true,
 		});
 		openManagers.push(sessionManager);
+		const session = await attachSession(tempDir, sessionManager);
+		openSessions.push(session);
+		return { a, b, session, manager: sessionManager };
+	}
+
+	async function attachSession(tempDir: TempDir, sessionManager: SessionManager): Promise<AgentSession> {
 		const { session } = await createAgentSession({
 			cwd: tempDir.path(),
 			agentDir: tempDir.path(),
@@ -144,8 +176,7 @@ describe("a session transition leaves its manager naming what is true", () => {
 			enableLsp: false,
 			skipPythonPreflight: true,
 		});
-		openSessions.push(session);
-		return { a, b, session, manager: sessionManager };
+		return session;
 	}
 
 	/** Fail every whole write of a journal other than `keep` with `destination unavailable`. */
@@ -304,15 +335,15 @@ describe("a session transition leaves its manager naming what is true", () => {
 			});
 		});
 
+		/** The session header in a stored journal. */
+		function journalHeader(body: string): SessionHeader | undefined {
+			const entries = Bun.JSONL.parse(body) as Array<{ type?: string }>;
+			return entries.find((record): record is SessionHeader => record.type === "session");
+		}
+
 		/** The id in the header of the journal at `file`, none when there is no file. */
 		function headerIdAt(file: string): string | undefined {
-			if (!fs.existsSync(file)) return undefined;
-			for (const line of fs.readFileSync(file, "utf8").split("\n")) {
-				if (!line.trim()) continue;
-				const record = JSON.parse(line) as { type?: string; id?: string };
-				if (record.type === "session") return record.id;
-			}
-			return undefined;
+			return fs.existsSync(file) ? journalHeader(fs.readFileSync(file, "utf8"))?.id : undefined;
 		}
 
 		/**
@@ -440,6 +471,298 @@ describe("a session transition leaves its manager naming what is true", () => {
 				});
 			},
 		);
+
+		it("keeps only the sibling journal the move back published from an assistant turn", async () => {
+			using tempDir = TempDir.createSync("@omp-manager-truth-copied-sibling-");
+			const { a, b, session, manager } = await runA(tempDir);
+			const reply = "A's completed answer";
+			manager.appendMessage(createAssistantMessage(reply));
+			await manager.flush();
+			const movedDir = tempDir.join("moved");
+			const movedCwd = tempDir.join("moved-cwd");
+			await fs.promises.mkdir(movedCwd);
+			const destination = path.join(movedDir, path.basename(a));
+			let siblingId: string | undefined;
+			manager.onPersistenceNotice(notice => {
+				if (notice.from === destination) siblingId = manager.getSessionId();
+			});
+			afterRename(manager, a, destination, () => fs.copyFileSync(b, destination));
+			const writes = failSiblingWritesIn(manager, movedDir, destination, () => {});
+
+			const outcome = await outcomeOf(session.moveSession(movedCwd, movedDir));
+			writes.mockRestore();
+			const file = manager.getSessionFile() ?? "";
+			const siblingJournals = (await fs.promises.readdir(tempDir.path(), { recursive: true }))
+				.filter(name => name.endsWith(".jsonl"))
+				.map(name => tempDir.join(name))
+				.filter(journal => headerIdAt(journal) === siblingId);
+
+			expect(outcome).toBe("failed: destination unavailable");
+			expect(siblingId).toBeDefined();
+			expect({ siblingJournals, replyAtNamedFile: holds(file, reply) }).toEqual({
+				siblingJournals: [file],
+				replyAtNamedFile: true,
+			});
+			manager.appendMessage(userTurn(C_TEXT));
+			await manager.flush();
+			expect(holds(file, C_TEXT)).toBe(true);
+		});
+
+		it.each([
+			{ name: "keeps the sibling's identity and drops the pre-move candidate after a move off", moveOff: true },
+			{ name: "restores the original identity and candidate when the same session moves back", moveOff: false },
+		])("a rolled-back move $name", async ({ moveOff }) => {
+			using tempDir = TempDir.createSync("@omp-manager-truth-rollback-identity-");
+			const older = {
+				continuationOf: "continuation recorded by an older build",
+				timestamp: "2001-01-01T00:00:00.000Z",
+			};
+			const { a, b, session, manager } = await runA(tempDir, older);
+			const original = manager.getHeader();
+			if (!original) throw new Error("Expected A's loaded header");
+			expect(original).toMatchObject(older);
+			const candidate = "parent-family-key:Worker";
+			manager.setTaskSiblingCandidate(candidate);
+			const movedDir = tempDir.join("moved");
+			const movedCwd = tempDir.join("moved-cwd");
+			await fs.promises.mkdir(movedCwd);
+			const destination = path.join(movedDir, path.basename(a));
+			if (moveOff) afterRename(manager, a, destination, () => fs.copyFileSync(b, destination));
+			const writes = moveOff
+				? failSiblingWritesIn(manager, movedDir, destination, () => {})
+				: failWholeWritesExcept(manager, a);
+
+			const outcome = await outcomeOf(session.moveSession(movedCwd, movedDir));
+			writes.mockRestore();
+			expect(outcome).toBe("failed: destination unavailable");
+			const file = manager.getSessionFile() ?? "";
+			const id = manager.getSessionId();
+			const identity = (header: SessionHeader | null | undefined) => ({
+				id: header?.id,
+				continuationOf: header?.continuationOf,
+				parentSession: header?.parentSession,
+				providerPromptCacheKey: header?.providerPromptCacheKey,
+				timestampMatches: moveOff
+					? path.basename(file).startsWith(`${header?.timestamp.replace(/[:.]/g, "-")}_`)
+					: header?.timestamp === older.timestamp,
+			});
+			const expected = {
+				id,
+				continuationOf: moveOff ? undefined : older.continuationOf,
+				parentSession: moveOff ? original.id : original.parentSession,
+				providerPromptCacheKey: moveOff ? original.id : original.providerPromptCacheKey,
+				timestampMatches: true,
+			};
+			expect(id !== original.id).toBe(moveOff);
+			expect(identity(manager.getHeader())).toEqual(expected);
+			expect(identity(journalHeader(await Bun.file(file).text()))).toEqual(expected);
+			expect(manager.getTaskSiblingCandidate()).toBe(moveOff ? undefined : candidate);
+		});
+
+		function failIndexedSiblingWrites(storage: IndexedSessionStorage, dir: string, destination: string) {
+			const refuseSibling = (file: string) => {
+				if (file.endsWith(".jsonl") && path.dirname(file) === dir && file !== destination) {
+					throw new Error("destination unavailable");
+				}
+			};
+			const write = storage.writeLinesAtomic.bind(storage);
+			const atomic = spyOn(storage, "writeLinesAtomic").mockImplementation(async (file, lines, options) => {
+				refuseSibling(file);
+				await write(file, lines, options);
+			});
+			const writeSync = storage.writeLinesSync.bind(storage);
+			const sync = spyOn(storage, "writeLinesSync").mockImplementation((file, lines, options) => {
+				refuseSibling(file);
+				writeSync(file, lines, options);
+			});
+			return () => {
+				sync.mockRestore();
+				atomic.mockRestore();
+			};
+		}
+
+		async function loseSqlClaimDuringMove(db: LeaseDb, scope: AsyncDisposableStack, withChild = false) {
+			const storage = await db.open({ lease: STILL });
+			const cwd = db.dir.path();
+			const dir = db.dir.join("source");
+			const movedDir = db.dir.join("moved");
+			const movedCwd = db.dir.join("moved-cwd");
+			await fs.promises.mkdir(movedCwd);
+			const manager = SessionManager.create(cwd, dir, storage, { suppressBreadcrumb: true });
+			scope.defer(() => manager.close());
+			for (const text of A_WHOLE) manager.appendMessage(userTurn(text));
+			await manager.ensureOnDisk();
+			const a = manager.getSessionFile();
+			if (!a) throw new Error("Expected A's stored journal");
+			const before = { id: manager.getSessionId(), cwd, dir, mark: manager.getLeftSessionsMark() };
+			const destination = path.join(movedDir, path.basename(a));
+			if (withChild) {
+				await storage.writeText(
+					path.join(a.slice(0, -".jsonl".length), "Worker.jsonl"),
+					transcript("worker", "Worker's earlier turn", cwd),
+				);
+				await storage.drain();
+			}
+			const session = await attachSession(db.dir, manager);
+			scope.defer(() => session.dispose());
+
+			const peer = db.adapter === "sqlite" ? undefined : await db.open({ lease: STILL });
+			let renamed = false;
+			const rename = storage.renameNoReplace.bind(storage);
+			const renames = spyOn(storage, "renameNoReplace").mockImplementation(async (from, to) => {
+				await rename(from, to);
+				if (from !== a || to !== destination) return;
+				renamed = true;
+				if (!peer) return;
+				await db.ageLease(before.id, STILL.expiryMs + 30_000);
+				const release = await peer.acquireSessionClaim?.(before.id, destination);
+				if (!release) throw new Error("Expected another store to take A's expired lease");
+				scope.defer(release);
+			});
+			scope.defer(() => {
+				renames.mockRestore();
+			});
+			if (!peer) {
+				// SQLite's lease is an OS lock. The rewrite reads the injected signal after relocation's fence clears.
+				const claimLost = storage.sessionClaimLost?.bind(storage);
+				const claims = spyOn(storage, "sessionClaimLost").mockImplementation(
+					id => (renamed && id === before.id) || claimLost?.(id) === true,
+				);
+				scope.defer(() => {
+					claims.mockRestore();
+				});
+			}
+			const restoreWrites = failIndexedSiblingWrites(storage, movedDir, destination);
+			const outcome = await outcomeOf(session.moveSession(movedCwd, movedDir)).finally(restoreWrites);
+			return { a, before, destination, manager, outcome, storage };
+		}
+
+		for (const { adapter, url } of LEASE_BACKENDS) {
+			it.skipIf(!url)(
+				`moves back to a sibling key on ${adapter} when the SQL claim is lost after the rename and the sibling write fails`,
+				async () => {
+					await using db = await openLeaseDb(adapter, url ?? "");
+					await using scope = new AsyncDisposableStack();
+					const { a, before, destination, manager, outcome } = await loseSqlClaimDuringMove(db, scope);
+					const file = manager.getSessionFile() ?? "";
+					const named = (await db.row(file))?.content ?? "";
+					const id = manager.getSessionId();
+					const after = {
+						sibling: id !== before.id,
+						ownLease: sessionLeaseId(file) === id,
+						named: { id: journalHeader(named)?.id === id, dir: path.dirname(file), marks: marksIn(named) },
+						cwd: manager.getCwd(),
+						dir: manager.getSessionDir(),
+						left: manager.getLeftSessions(before.mark),
+						inSource: (await db.paths()).filter(key => path.dirname(key) === before.dir),
+						source: (await db.row(a)) !== undefined,
+						destination: journalHeader((await db.row(destination))?.content ?? "")?.id,
+					};
+					manager.appendMessage(userTurn(C_TEXT));
+					await manager.flush();
+
+					expect(outcome).toBe("failed: destination unavailable");
+					expect({ after, next: (await db.row(file))?.content.includes(C_TEXT) }).toEqual({
+						after: {
+							sibling: true,
+							ownLease: true,
+							named: { id: true, dir: before.dir, marks: A_WHOLE },
+							cwd: before.cwd,
+							dir: before.dir,
+							left: [{ id: before.id, file: destination }],
+							inSource: [file],
+							source: false,
+							destination: before.id,
+						},
+						next: true,
+					});
+				},
+			);
+		}
+
+		for (const { adapter, url } of ROW_LEASE_BACKENDS) {
+			it.skipIf(!url)(`flush reports a ${adapter} fence refusal without a local lease-loss callback`, async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				await using scope = new AsyncDisposableStack();
+				const storage = await db.open({ lease: STILL });
+				const manager = SessionManager.create(db.dir.path(), db.dir.join("sessions"), storage, {
+					suppressBreadcrumb: true,
+				});
+				scope.defer(async () => {
+					await manager.close().catch(() => undefined);
+				});
+				manager.appendMessage(userTurn(A_ROOT));
+				await manager.ensureOnDisk();
+				const file = manager.getSessionFile();
+				if (!file) throw new Error("Expected a journal before transferring its lease");
+				const id = manager.getSessionId();
+				const before = (await db.row(file))?.content;
+				expect(before).toContain(A_ROOT);
+
+				// Model a path the store no longer claims, as can happen after relocating an unpublished sibling.
+				// The second store acquires a real database lease and the first store's append runs the real fence.
+				await storage.releaseHeldClaims?.();
+				const peer = await db.open({ lease: STILL });
+				const release = await peer.acquireSessionClaim?.(id, file);
+				if (!release) throw new Error("Expected the peer to hold the lease");
+				scope.defer(release);
+				const refusals: Error[] = [];
+				const openWriter = storage.openWriter.bind(storage);
+				const writers = spyOn(storage, "openWriter").mockImplementation((key, options) =>
+					openWriter(key, {
+						...options,
+						onError(error) {
+							refusals.push(error);
+							options?.onError?.(error);
+						},
+					}),
+				);
+				scope.defer(() => {
+					writers.mockRestore();
+				});
+
+				manager.appendMessage(userTurn(C_TEXT));
+				const outcome = await outcomeOf(manager.flush());
+				const rewrite = await outcomeOf(manager.ensureOnDisk());
+				expect(refusals).toContainEqual(expect.objectContaining({ path: file, sessionId: id }));
+				expect(refusals[0]).toBeInstanceOf(SessionLeaseLostError);
+				expect((await db.row(file))?.content).toBe(before);
+				expect(outcome).toStartWith("failed: ");
+				expect(rewrite).toStartWith("failed: ");
+			});
+		}
+
+		it("a late subagent write follows its parent's sibling back to the source directory", async () => {
+			await using db = await openLeaseDb("sqlite", "sqlite");
+			await using scope = new AsyncDisposableStack();
+			const { destination, manager, outcome, storage } = await loseSqlClaimDuringMove(db, scope, true);
+			expect(outcome).toBe("failed: destination unavailable");
+			const parent = manager.getSessionFile();
+			if (!parent) throw new Error("Expected the parent's journal after rollback");
+			const childAt = (file: string) => path.join(file.slice(0, -".jsonl".length), "Worker.jsonl");
+			const leftChild = childAt(destination);
+			const child = await SessionManager.open(leftChild, undefined, storage, {
+				suppressBreadcrumb: true,
+				throwIfMissing: true,
+			});
+			scope.defer(() => child.close());
+			await child.claimOpenedSession();
+			// Let the manager follow the injected lease loss before the late write. SQLite itself can still write
+			// at the old key once the manager releases its OS lock.
+			child.isOwnedElsewhere();
+			await child.flush();
+			child.appendMessage(userTurn("Worker's late turn"));
+			await child.flush();
+			const followed = (await db.row(childAt(parent)))?.content ?? "";
+
+			expect({ file: child.getSessionFile(), id: journalHeader(followed)?.id }).toEqual({
+				file: childAt(parent),
+				id: "worker",
+			});
+			expect(followed).toContain("Worker's earlier turn");
+			expect(followed).toContain("Worker's late turn");
+			expect((await db.row(leftChild))?.content).not.toContain("Worker's late turn");
+		});
 	});
 
 	describe("a transition that rolls back leaves no session in the history of sessions left", () => {

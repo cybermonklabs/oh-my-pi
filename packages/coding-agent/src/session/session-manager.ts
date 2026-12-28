@@ -3506,17 +3506,14 @@ export class SessionManager {
 	 * once per failure episode, so the agent is warned once.
 	 */
 	#noteDiskFailure(errorLike: unknown): Error {
-		// Lease loss moves or stops a live session (see #onSessionClaimLost). A sealed main session instead
-		// reports a refused final write from close(). A stopped session reports its stop and a subagent
-		// follows its parent's lease.
+		// A lease loss the manager acted on can still reject an earlier write. Ignore that refusal once the session
+		// moved, while it is recovering under a different lease, or when its exclusive stop reports it.
 		if (errorLike instanceof SessionLeaseLostError) {
 			const file = this.#sessionFile;
 			// A refused write can report after the manager has followed the parent. The old key's lease cannot move
 			// the copy already writing under the new parent's lease.
 			if (!file || !sameSessionKey(this.#storage, errorLike.path, file)) return errorLike;
-			const root = sessionLeaseRoot(file);
-			const subagent = !!root && path.resolve(file).startsWith(`${root.stem}${path.sep}`);
-			if (this.#followParentMove() || subagent || !this.#released || this.#exclusiveStop) {
+			if (this.#followParentMove() || this.#exclusiveStop || (!this.#released && this.#owesMoveOff())) {
 				return errorLike;
 			}
 		}
@@ -5229,13 +5226,12 @@ export class SessionManager {
 			});
 
 		const reported = scheduled.catch(err => {
-			// A write the lease fence refused is republished in the sibling the
-			// loss moved this session to, or the session stops (see
-			// #onSessionClaimLost): nothing failed, unless the session was sealed
-			// (see #noteDiskFailure).
 			if (err instanceof SessionLeaseLostError) {
-				this.#noteDiskFailure(err);
-				return undefined;
+				const failure = this.#noteDiskFailure(err);
+				// A handled loss leaves the refusal unlatched. An unclaimed path can be fenced without any callback
+				// to move the manager off it. Its caller must hear that the write did not land.
+				if (this.#diskFailure !== failure) return undefined;
+				throw failure;
 			}
 			// The same error the store's drain reports again, for a conflict a recovery took over.
 			if (err instanceof Error && this.#takenOverConflicts.has(err)) return undefined;
@@ -8066,10 +8062,13 @@ export class SessionManager {
 		let moveBackError: unknown;
 		try {
 			const targetSessionDir = snapshot.sessionFile ? path.dirname(snapshot.sessionFile) : snapshot.sessionDir;
-			// File storage moves through the public moveTo, as it always has; a store that keeps keys as given
-			// names the snapshot's own key, which the public call cannot.
+			// Only the original session goes back to its exact key. SQL also derives the lease from that key's
+			// basename, so a sibling must bring its own basename back.
 			if (this.#storage instanceof FileSessionStorage) await this.moveTo(snapshot.cwd, targetSessionDir);
-			else await this.#moveTo(snapshot.cwd, targetSessionDir, snapshot.sessionFile);
+			else {
+				const exactKey = this.#sessionId === snapshot.header.id ? snapshot.sessionFile : undefined;
+				await this.#moveTo(snapshot.cwd, targetSessionDir, exactKey);
+			}
 		} catch (error) {
 			moveBackError = error;
 		}
@@ -10180,6 +10179,15 @@ export class SessionManager {
 		if (this.#unreadJournal !== undefined && this.#unreadJournal.file === oldSessionFile)
 			this.#unreadJournal = { file: newSessionFile, sessionId: this.#unreadJournal.sessionId };
 		this.#sessionFile = newSessionFile;
+		// A subagent following a move-off needs the sibling's current artifacts directory after a relocation.
+		if (this.#movedOffFrom.size > 0 && oldSessionFile !== newSessionFile) {
+			const oldPath = path.resolve(oldSessionFile);
+			const newPath = path.resolve(newSessionFile);
+			for (const from of this.#movedOffFrom) {
+				const moveOff = sessionMoveOffs.get(from);
+				if (moveOff?.to === oldPath) moveOff.to = newPath;
+			}
+		}
 		if (!moved.keptBytes) {
 			this.#expectedDiskSize = null;
 			this.#oversizedLines = new Set();
