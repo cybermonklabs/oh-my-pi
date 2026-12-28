@@ -15,7 +15,7 @@
 # With no control or a Legion-commit control, the resume step first runs the generated five-day session
 # (rv3-size.test.ts) on the same plugins and control, whose receipt the resume test's verdict checks; under any other
 # control it does not run. The resume test refuses any variable this script does not set, and runs only while this
-# script holds the lock.
+# script holds the lock. The build step refuses, before it builds, plugins whose reducers are not the harness's list.
 set -f
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 2
 package=$(CDPATH= cd -- "$here/../../.." && pwd) || exit 2
@@ -97,7 +97,25 @@ run_case() {
  fi
  printf 'replay-complete log=%s sha256=%s\n' "$log" "$(sha256sum "$log" | cut -d ' ' -f 1)"
 }
+# Whether the plugins declare the reducers this harness lists, less the one a Legion-commit control removes
+# (plugin-size-fixture.ts `declarations`); its stderr names each id that differs.
+check_declarations() {
+ ifs=$IFS
+ IFS=:
+ set -- $OMP_TEST_RESUME_EXTENSIONS
+ IFS=$ifs
+ (
+  cd "$package" || exit 2
+  env -i PATH="$(dirname -- "$bun"):/usr/local/bin:/usr/bin:/bin" LANG=C.UTF-8 \
+   HOME="$root/driver/home" TMPDIR="$root/driver/tmp" PI_CODING_AGENT_DIR="$root/driver/agent" OMP_CONFIG_ROOT="$root/driver/omp" \
+   XDG_CONFIG_HOME="$root/driver/xdg/config" XDG_DATA_HOME="$root/driver/xdg/data" XDG_STATE_HOME="$root/driver/xdg/state" XDG_CACHE_HOME="$root/driver/xdg/cache" \
+   LEGION_STATE_DIR="$root/driver/legion-state" OMP_TEST_REPLAY_CONTROL="${OMP_TEST_REPLAY_CONTROL:-}" \
+   timeout 300 "$bun" --no-env-file --no-install "$here/plugin-size-fixture.ts" declarations "$root/driver" "$@"
+ ) >&2 || { printf 'replay-plugin-declarations-refused\n' >&2; return 1; }
+}
 if [ "$step" = build ] || [ "$step" = all ]; then
+ # First, since the replay otherwise finds the difference only at its verdict, after the build and the stops.
+ check_declarations || exit 1
  # A fork-commit control's commit restores product files whole to an older commit, where the writers' own test below
  # cannot pass, so its build skips that test; every other build runs it. The build refuses a skip the rule does not
  # allow and records the outcome in its receipt (controls.ts `replayWritersGateSkippable`, `replayWritersGate`).
@@ -125,7 +143,7 @@ if [ "$step" = resume ] || [ "$step" = all ]; then
  [ -s "$manifest" ] || { printf '%s\n' 'replay manifest missing' >&2; exit 2; }
  # A control can make the generated session's records fail; its receipt still goes on to the verdict, which judges it.
  rm -f -- "$generated"
- # The fixture takes no control but a Legion-commit one (plugin-size-fixture.ts `fixtureControl`), and the verdict needs
+ # The fixture takes no control but a Legion-commit one (plugin-size-fixture.ts, `control-unsupported`), and the verdict needs
  # the receipt only of a run with no control or with such a control: under any other, the fixture's refusal would fail it.
  case "${OMP_TEST_REPLAY_CONTROL:-}" in
  ''|legion-phase-stall-removed|legion-trial-journal-removed)

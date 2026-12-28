@@ -60,6 +60,7 @@ export const PLUGIN_REDUCERS: readonly string[] = [
 	"pi-legion.phase-stall",
 	"pi-legion.workspace-notices",
 	"pi-legion.trial-journal",
+	"pi-legion.vendor-base-record",
 ];
 
 /**
@@ -74,6 +75,34 @@ function staleAskLedger(hour: number): Record<string, string> {
 			new Date(START + (from + n) * HOUR + 25 * 60_000).toISOString(),
 		]),
 	);
+}
+
+/**
+ * An exposure of the vendor base trial as pi-legion's `journalVendorBase` writes it (packages/pi-legion/extensions/
+ * legion.ts): the trial journals one only when it differs from the branch's newest, so the two take turns.
+ */
+function vendorExposure(status: "applied" | "failed") {
+	return {
+		v: 1,
+		live: {
+			experiment: "vendor-base",
+			arm: "vendor",
+			issueKey: "PROOF-2",
+			status,
+			...(status === "failed" && { detail: "Error: the vendor base module threw" }),
+			surface: "system_prompt",
+			transform: "vendor-base",
+		},
+	};
+}
+
+/** The records of pi-legion's trial journal that a row asks about: only `newest` is the branch's newest exposure. */
+interface VendorExposures {
+	newest?: unknown;
+	/** The exposure before the newest, which no longer counts as journaled. */
+	older?: unknown;
+	/** A system prompt arm's record, journaled after the newest exposure and none itself. */
+	arm?: unknown;
 }
 
 export interface PluginSizeRow {
@@ -102,6 +131,7 @@ export interface PluginSizeFixtureResult {
 	legacyGatePayloadBytes: number;
 	followChanges: number;
 	phaseReminders: number;
+	vendorExposures: number;
 	reducers: string[];
 	/**
 	 * The digests of every registered reducer and of the carry rules, which stay the same while the session is written;
@@ -119,7 +149,11 @@ interface PluginTrees {
 }
 
 class FixtureFailure extends Error {
-	constructor(readonly code: string) {
+	constructor(
+		readonly code: string,
+		/** What the fixture says of the failure on stderr, where its code alone does not say what to change. */
+		readonly explanation?: string,
+	) {
 		super(code);
 	}
 }
@@ -136,17 +170,17 @@ function requirePlugins(inputs: readonly string[]): string[] {
 	return plugins;
 }
 
-/**
- * OMP_TEST_REPLAY_CONTROL as the fixture takes it, with the head's plugin reducers the run lacks: none, or the one a
- * Legion-commit control removes. The generated session takes part in no other control.
- */
-function fixtureControl(value: string): { name: ReplayControlName | ""; removed: string[] } {
-	if (value === "") return { name: "", removed: [] };
-	if (!isReplayControl(value)) throw new FixtureFailure("control-unknown");
-	const spec: ReplayControlSpec = REPLAY_CONTROLS[value];
-	if (spec.mechanism !== "legion-commit" || spec.reducer === undefined)
-		throw new FixtureFailure("control-unsupported");
-	return { name: value, removed: [spec.reducer] };
+/** OMP_TEST_REPLAY_CONTROL as the fixture takes it: empty for no control, else the name of one the harness defines. */
+function fixtureControl(value: string): ReplayControlName | "" {
+	if (value !== "" && !isReplayControl(value)) throw new FixtureFailure("control-unknown");
+	return value;
+}
+
+/** The head's plugin reducers a run under `control` lacks: the one a Legion-commit control removes, else none. */
+function removedReducers(control: ReplayControlName | ""): string[] {
+	if (control === "") return [];
+	const spec: ReplayControlSpec = REPLAY_CONTROLS[control];
+	return spec.mechanism === "legion-commit" && spec.reducer !== undefined ? [spec.reducer] : [];
 }
 
 /**
@@ -165,24 +199,59 @@ function checkTrees(plugins: readonly string[], trees: PluginTrees, control: Rep
 	if (legion.control.patch !== "verified") throw new FixtureFailure("control-patch-unverified");
 }
 
+/** A registered reducer as {@link sessionReducerIdentities} names it. */
+type RegisteredIdentity = { id: string; owner: string | undefined; moduleHash: string | undefined };
+
+/** Where the plugins' reducers depart from the head's less `removed`, by id. */
+function declarationFaults(
+	declared: ReadonlyMap<string, unknown>,
+	registered: readonly RegisteredIdentity[],
+	removed: readonly string[],
+) {
+	const expected = PLUGIN_REDUCERS.filter(id => !removed.includes(id));
+	const stillRegistered = registered.map(item => item.id).filter(id => removed.includes(id));
+	return {
+		unexpected: [...new Set([...declared.keys(), ...stillRegistered])].filter(id => !expected.includes(id)),
+		undeclared: expected.filter(id => !declared.has(id)),
+		unregistered: expected.filter(
+			id => declared.has(id) && !registered.some(item => item.id === id && item.owner && item.moduleHash),
+		),
+	};
+}
+
 /**
  * Whether `declared` are the head's plugin reducers less exactly `removed`, each registered with its owner and module
  * hash, and no reducer of `removed` registered.
  */
 export function declaredAsHead(
 	declared: ReadonlyMap<string, unknown>,
-	registered: readonly { id: string; owner: string | undefined; moduleHash: string | undefined }[],
+	registered: readonly RegisteredIdentity[],
 	removed: readonly string[],
 ): boolean {
-	const expected = PLUGIN_REDUCERS.filter(id => !removed.includes(id));
 	return (
 		removed.every(id => PLUGIN_REDUCERS.includes(id)) &&
-		declared.size === expected.length &&
-		expected.every(
-			id => declared.has(id) && registered.some(item => item.id === id && item.owner && item.moduleHash),
-		) &&
-		!registered.some(item => removed.includes(item.id))
+		Object.values(declarationFaults(declared, registered, removed)).every(ids => ids.length === 0)
 	);
+}
+
+/** What to change where {@link declaredAsHead} is false: the reducers each side has and the other lacks. */
+export function declarationMismatch(
+	declared: ReadonlyMap<string, unknown>,
+	registered: readonly RegisteredIdentity[],
+	removed: readonly string[],
+): string {
+	const { unexpected, undeclared, unregistered } = declarationFaults(declared, registered, removed);
+	const list = (ids: readonly string[]) => (ids.length === 0 ? "none" : ids.join(", "));
+	return [
+		"The Legion checkout does not declare the plugin reducers that this harness expects.",
+		`Declared by Legion, not expected by the harness: ${list(unexpected)}`,
+		`Expected by the harness, not declared by Legion: ${list(undeclared)}`,
+		...(unregistered.length === 0
+			? []
+			: [`Declared, but registered without an owner or a module hash: ${list(unregistered)}`]),
+		...(removed.length === 0 ? [] : [`Removed by the control of this run: ${list(removed)}`]),
+		"The harness expects PLUGIN_REDUCERS of test/session/resume-replay/plugin-size-fixture.ts, less what the control removes.",
+	].join("\n");
 }
 
 async function declarations(
@@ -197,7 +266,9 @@ async function declarations(
 		typeof iface === "object" && iface !== null ? Reflect.get(iface, "sessionReducers") : undefined;
 	if (!(shared instanceof Map)) throw new FixtureFailure("canonical-reducers");
 	const reducers = shared as Map<string, AnySessionReducer>;
-	if (!declaredAsHead(reducers, sessionReducerIdentities(), removed)) throw new FixtureFailure("plugin-declarations");
+	const registered = sessionReducerIdentities();
+	if (!declaredAsHead(reducers, registered, removed))
+		throw new FixtureFailure("plugin-declarations", declarationMismatch(reducers, registered, removed));
 	for (const customType of ["advisor-gate", "advisor-gate-record"]) {
 		const historical: SessionEntry = {
 			type: "custom",
@@ -236,7 +307,13 @@ function measure(
 	reducers: Map<string, AnySessionReducer>,
 	compaction: CompactionEntry,
 	hour: number,
-	expected: { topics: string[]; follows: Record<string, number>; notice: string; phaseAt: number },
+	expected: {
+		topics: string[];
+		follows: Record<string, number>;
+		notice: string;
+		phaseAt: number;
+		exposures: VendorExposures;
+	},
 ): PluginSizeRow {
 	const session = manager.getSessionId();
 	const record = readResumeRecord(compaction, session);
@@ -359,6 +436,9 @@ function measure(
 		reported: false,
 		lastMessage: WORDS.slice(0, 250),
 	});
+	check("pi-legion.vendor-base-record", expected.exposures.newest, true);
+	check("pi-legion.vendor-base-record", expected.exposures.older, false);
+	check("pi-legion.vendor-base-record", expected.exposures.arm, false);
 	const phase = branch.findLast(entry => entry.type === "custom" && entry.customType === "legion-phase-stall");
 	if (!phase || Date.parse(phase.timestamp) !== expected.phaseAt) row.differ.push("phase-cadence");
 	return row;
@@ -392,6 +472,7 @@ async function generate(
 		legacyGatePayloadBytes: 0,
 		followChanges: 0,
 		phaseReminders: 0,
+		vendorExposures: 0,
 		reducers: [...reducers.keys()].sort(),
 		declarations: {
 			reducers: sessionReducersDigest(),
@@ -417,6 +498,7 @@ async function generate(
 		let topics: string[] = [];
 		let follows: Record<string, number> = {};
 		let notice = "";
+		let exposures: VendorExposures = {};
 		for (let hour = 0; hour < hours; hour++) {
 			let keep = "";
 			for (let minute = 0; minute < 60; minute++) {
@@ -542,6 +624,24 @@ async function generate(
 					);
 					result.followChanges++;
 					result.phaseReminders++;
+					const failed = result.vendorExposures % 2 === 1;
+					exposures = {
+						newest: vendorExposure(failed ? "failed" : "applied"),
+						older: vendorExposure(failed ? "applied" : "failed"),
+						arm: {
+							v: 1,
+							live: {
+								experiment: `arms-${hour}`,
+								arm: "new",
+								issueKey: "PROOF-2",
+								intendedText: WORDS.slice(0, 200),
+								surface: "system_prompt",
+							},
+						},
+					};
+					manager.appendCustomEntry("experiments", exposures.newest);
+					manager.appendCustomEntry("experiments", exposures.arm);
+					result.vendorExposures++;
 				}
 			}
 			if (hour % 4 !== 3) continue;
@@ -559,6 +659,7 @@ async function generate(
 					follows,
 					notice,
 					phaseAt: START + hour * HOUR + 35 * 60_000,
+					exposures,
 				}),
 			);
 		}
@@ -599,6 +700,8 @@ async function generate(
 		assert.equal(custom("envoy-dispatch-message-taken").length, hours);
 		assert.equal(custom("envoy-replay-state").length, result.followChanges);
 		assert.equal(custom("legion-phase-reminder").length, result.phaseReminders);
+		// Not among `roleKinds`: pi-legion declares no carry rule for its journal, so each record copies these entries whole.
+		assert.equal(custom("experiments").length, result.vendorExposures * 2);
 		assert.equal(
 			entries.filter(
 				entry =>
@@ -693,31 +796,39 @@ if (import.meta.main) {
 	try {
 		const [mode, root, ...inputs] = process.argv.slice(2);
 		const plugins = requirePlugins(inputs);
-		if ((mode !== "source" && mode !== "five-day") || !root || !path.isAbsolute(root))
+		if ((mode !== "source" && mode !== "five-day" && mode !== "declarations") || !root || !path.isAbsolute(root))
 			throw new FixtureFailure("fixture-input");
 		const control = fixtureControl(process.env.OMP_TEST_REPLAY_CONTROL ?? "");
+		const removed = removedReducers(control);
 		// TMPDIR is under the run's root, and a control's patch check builds its index there.
 		await fs.mkdir(path.join(root, "tmp"), { recursive: true });
-		trees = {
-			fork: await replayTreeIdentity(import.meta.dir),
-			legion: await replayTreeIdentity(path.dirname(plugins[0]!)),
-		};
-		checkTrees(plugins, trees, control.name);
+		if (mode !== "declarations") {
+			// The generated session takes part in no control that leaves the plugins whole.
+			if (control !== "" && removed.length === 0) throw new FixtureFailure("control-unsupported");
+			trees = {
+				fork: await replayTreeIdentity(import.meta.dir),
+				legion: await replayTreeIdentity(path.dirname(plugins[0]!)),
+			};
+			checkTrees(plugins, trees, control);
+		}
 		await Settings.init({
 			agentDir: path.join(root, "agent"),
 			inMemory: true,
 			overrides: { "memory.backend": "off" },
 		});
-		const reducers = await declarations(plugins, root, control.removed);
-		// The synthetic smoke (rpc-smoke.test.ts) pads its session with entries under a carry rule of its own, which its
-		// manifest's carry rules digest includes; its generated session is built under the same rules. A real run
-		// (run.sh) never sets OMP_TEST_REPLAY_SMOKE.
-		if (process.env.OMP_TEST_REPLAY_SMOKE === "1") registerCarryRule("test.memory-window-padding", "none");
-		const result = await generate(mode === "source" ? 4 : 120, reducers, { trees, removed: control.removed });
-		process.stdout.write(`${JSON.stringify(result)}\n`);
+		const reducers = await declarations(plugins, root, removed);
+		if (trees) {
+			// The synthetic smoke (rpc-smoke.test.ts) pads its session with entries under a carry rule of its own, which
+			// its manifest's carry rules digest includes; its generated session is built under the same rules. A real run
+			// (run.sh) never sets OMP_TEST_REPLAY_SMOKE.
+			if (process.env.OMP_TEST_REPLAY_SMOKE === "1") registerCarryRule("test.memory-window-padding", "none");
+			const result = await generate(mode === "source" ? 4 : 120, reducers, { trees, removed });
+			process.stdout.write(`${JSON.stringify(result)}\n`);
+		}
 	} catch (error) {
 		const failure = error instanceof FixtureFailure ? error.code : "fixture-error";
 		process.stdout.write(`${JSON.stringify({ failure, ...(trees && { trees }) })}\n`);
+		if (error instanceof FixtureFailure && error.explanation) process.stderr.write(`${error.explanation}\n`);
 		process.exitCode = 1;
 	}
 }
