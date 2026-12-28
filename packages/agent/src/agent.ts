@@ -458,6 +458,14 @@ export interface AgentContinueOptions {
 	 * events from another run's.
 	 */
 	onRunClaimed?: (runOrdinal: number) => void;
+	/**
+	 * The run's view of the agent's messages: the history its requests are built from, read as the run starts and
+	 * again from the history a route the run's hook installs rebuilds ({@link Agent.#chooseRunRoute}). A message the
+	 * view leaves out stays in the agent's messages and goes out in none of the run's requests; the run's own messages
+	 * join both. What the run starts on (an assistant tail it refuses, unpaired tool calls it resumes) is read on the
+	 * view.
+	 */
+	requestHistory?: (messages: readonly AgentMessage[]) => AgentMessage[];
 }
 
 type FollowUpWake = {
@@ -3340,7 +3348,8 @@ export class Agent {
 			const dequeueSignal = this.#continuationDequeueSignal(signal) ?? continuationAbortController.signal;
 			const firstTurnToolChoice = options?.toolChoice;
 			const followUpWake = options?.followUpWake;
-			const messages = this.#state.messages;
+			const requestHistory = options?.requestHistory;
+			const messages = requestHistory ? requestHistory(this.#state.messages) : this.#state.messages;
 			if (!followUpWake && this.#handoffReprepare.size > 0 && !unpairedToolCallTail(messages)) {
 				for (const queue of ["steering", "followUp"] as const) {
 					const pending = this.#handoffReprepare.get(queue);
@@ -3350,7 +3359,12 @@ export class Agent {
 					if (!queued.some(message => pending.has(message))) continue;
 					const batch = await this.#dequeueQueuedMessagesAfterHooks(queue, dequeueSignal);
 					if (batch.length > 0 && this.#abortController === continuationAbortController) {
-						await this.#runLoop([], { dequeued: { queue, messages: batch }, firstTurnToolChoice }, signal, true);
+						await this.#runLoop(
+							[],
+							{ dequeued: { queue, messages: batch }, firstTurnToolChoice, requestHistory },
+							signal,
+							true,
+						);
 						return;
 					}
 				}
@@ -3361,7 +3375,12 @@ export class Agent {
 			} else if (!followUpWake && this.hasHandedOffQueuedMessages()) {
 				// A model-return continuation can start on an assistant tail because
 				// its opening inputs still belong to the queue, not the transcript.
-				await this.#runLoop(unpairedToolCallTail(messages) ? undefined : [], { firstTurnToolChoice }, signal, true);
+				await this.#runLoop(
+					unpairedToolCallTail(messages) ? undefined : [],
+					{ firstTurnToolChoice, requestHistory },
+					signal,
+					true,
+				);
 				return;
 			}
 			if (followUpWake) {
@@ -3387,6 +3406,7 @@ export class Agent {
 							{
 								dequeued: { queue: "followUp", messages: batch, onClaimed: followUpWake.onClaimed },
 								firstTurnToolChoice,
+								requestHistory,
 							},
 							signal,
 							true,
@@ -3404,6 +3424,7 @@ export class Agent {
 						{
 							dequeued: { queue: "followUp", messages: batch, onClaimed: followUpWake.onClaimed },
 							firstTurnToolChoice,
+							requestHistory,
 						},
 						signal,
 						true,
@@ -3423,7 +3444,7 @@ export class Agent {
 				if (queuedSteering.length > 0) {
 					await this.#runLoop(
 						[],
-						{ dequeued: { queue: "steering", messages: queuedSteering }, firstTurnToolChoice },
+						{ dequeued: { queue: "steering", messages: queuedSteering }, firstTurnToolChoice, requestHistory },
 						signal,
 						true,
 					);
@@ -3434,7 +3455,7 @@ export class Agent {
 				if (queuedFollowUp.length > 0) {
 					await this.#runLoop(
 						[],
-						{ dequeued: { queue: "followUp", messages: queuedFollowUp }, firstTurnToolChoice },
+						{ dequeued: { queue: "followUp", messages: queuedFollowUp }, firstTurnToolChoice, requestHistory },
 						signal,
 						true,
 					);
@@ -3452,7 +3473,7 @@ export class Agent {
 				// blocks and their results would break the provider's pairing
 				// invariant. Queued messages drain inside the resumed loop instead.
 				if (unpairedToolCallTail(messages)) {
-					await this.#runLoop(undefined, { firstTurnToolChoice }, signal, true);
+					await this.#runLoop(undefined, { firstTurnToolChoice, requestHistory }, signal, true);
 					return;
 				}
 				const queuedSteering = await this.#dequeueQueuedMessagesAfterHooks("steering", dequeueSignal);
@@ -3460,7 +3481,7 @@ export class Agent {
 				if (queuedSteering.length > 0) {
 					await this.#runLoop(
 						[],
-						{ dequeued: { queue: "steering", messages: queuedSteering }, firstTurnToolChoice },
+						{ dequeued: { queue: "steering", messages: queuedSteering }, firstTurnToolChoice, requestHistory },
 						signal,
 						true,
 					);
@@ -3472,7 +3493,7 @@ export class Agent {
 				if (queuedFollowUp.length > 0) {
 					await this.#runLoop(
 						[],
-						{ dequeued: { queue: "followUp", messages: queuedFollowUp }, firstTurnToolChoice },
+						{ dequeued: { queue: "followUp", messages: queuedFollowUp }, firstTurnToolChoice, requestHistory },
 						signal,
 						true,
 					);
@@ -3483,7 +3504,7 @@ export class Agent {
 				throw new Error("Cannot continue from message role: assistant");
 			}
 
-			await this.#runLoop(undefined, { firstTurnToolChoice }, signal, true);
+			await this.#runLoop(undefined, { firstTurnToolChoice, requestHistory }, signal, true);
 		} finally {
 			// The run is over, whether or not a loop ran (a claim that dequeued nothing, a throw before the loop).
 			this.#runEnded(runOrdinal);
@@ -3526,6 +3547,7 @@ export class Agent {
 		options?: AgentPromptOptions & {
 			dequeued?: { queue: QueuedMessageQueue; messages: AgentMessage[]; onClaimed?: () => void };
 			firstTurnToolChoice?: ToolChoice;
+			requestHistory?: AgentContinueOptions["requestHistory"];
 		},
 		continuationSignal?: AbortSignal,
 		runStateClaimed = false,
@@ -3587,11 +3609,13 @@ export class Agent {
 		const run: AgentRunState = { model, endsAfterTurn: false };
 		this.#run = run;
 
-		// The run's one copy of the messages. A route the run's hook installs replaces it with the history rebuilt for
-		// that route before the loop records anything (`#chooseRunRoute`).
+		// The run's one copy of the messages, as the run's view reads them ({@link AgentContinueOptions.requestHistory}).
+		// A route the run's hook installs replaces it with the history rebuilt for that route, read through the same
+		// view, before the loop records anything (`#chooseRunRoute`).
+		const requestHistory = options?.requestHistory;
 		const context: AgentContext = {
 			systemPrompt: this.#state.systemPrompt,
-			messages: this.#state.messages.slice(),
+			messages: requestHistory ? requestHistory(this.#state.messages) : this.#state.messages.slice(),
 			tools: this.#state.tools,
 		};
 
@@ -3798,6 +3822,7 @@ export class Agent {
 							// The run started with the old route's request options: every option that follows the
 							// model is read again, from the state the host's switch left ({@link #modelRunOptions}).
 							Object.assign(config, this.#modelRunOptions(run.model, this.#state.thinkingLevel));
+							if (requestHistory) return { ...route, history: requestHistory(route.history) };
 						} else if (!("wait" in route) && !("blocked" in route)) {
 							// The same route at the effort its choice named.
 							config.reasoning = this.#state.thinkingLevel;

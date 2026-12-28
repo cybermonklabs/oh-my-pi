@@ -1405,6 +1405,17 @@ export function isReplyOutsideRuns(message: AgentMessage): boolean {
 	return message.role === "assistant" && (message as ReplyOutsideRuns).outsideRuns === true;
 }
 
+/**
+ * `messages` without the replies from outside the agent's runs at their end ({@link isReplyOutsideRuns}): the history
+ * a run that sends its last input again starts on. The replies stay where they are in the agent's messages; the request
+ * that replays the input they followed carries none of them.
+ */
+export function withoutTrailingRepliesOutsideRuns(messages: readonly AgentMessage[]): AgentMessage[] {
+	let end = messages.length;
+	while (end > 0 && isReplyOutsideRuns(messages[end - 1]!)) end--;
+	return messages.slice(0, end);
+}
+
 /** True when a message is kept out of model context (e.g. `!!` bash or `$$` python runs). */
 export function isExcludedFromContext(message: AgentMessage): boolean {
 	return "excludeFromContext" in message && message.excludeFromContext === true;

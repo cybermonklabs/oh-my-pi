@@ -85,6 +85,7 @@ import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
 import {
 	getLeftOutTurns,
 	kReplyLeftOut,
+	type LeftOutTurn,
 	type LeftOutTurnsCarrier,
 	type ReplyLeftOutCarrier,
 	setLeftOutTurns,
@@ -99,6 +100,7 @@ import {
 	operatorTitleText,
 	RETRY_REPLACED_TURN_ENTRY_TYPE,
 	withoutLeftOutTurns,
+	withoutTrailingRepliesOutsideRuns,
 } from "./messages";
 import { CLASSIFIER_REFUSAL_SAME_MODEL_RETRIES } from "./refusal-retries";
 import {
@@ -266,6 +268,53 @@ function expandCarriedTurnsForResume(messages: readonly AgentMessage[]): AgentMe
 		if (carried?.length) expanded.push(...carried);
 	}
 	return expanded;
+}
+
+/**
+ * `messages` with each failed reply from outside the agent's runs ({@link isReplyOutsideRuns}, stopped by an error or
+ * an abort) right before `reply`, and the tool results paired with its calls, moved onto the message before them
+ * ({@link getLeftOutTurns}), as a rebuild of the session leaves such a reply out (`buildSessionContext`). `reply` came
+ * after them without them, so the next request carries none of them, live or after a reload: the conversion puts a
+ * carried turn back only where no assistant turn follows it. They stay in the context, on that message. Undefined
+ * when no such reply sits right before `reply`.
+ */
+export function withFailedRepliesOutsideRunsLeftOut(
+	messages: readonly AgentMessage[],
+	reply: AgentMessage,
+): AgentMessage[] | undefined {
+	const replyIndex = messages.lastIndexOf(reply);
+	const leftOut: LeftOutTurn[] = [];
+	let start = replyIndex;
+	while (start > 0) {
+		let index = start - 1;
+		while (index >= 0 && messages[index]!.role === "toolResult") index--;
+		const candidate = messages[index];
+		if (candidate?.role !== "assistant" || !isReplyOutsideRuns(candidate) || candidate.continued === true) break;
+		if (candidate.stopReason !== "error" && candidate.stopReason !== "aborted") break;
+		const callIds = new Set<string>();
+		for (const block of candidate.content) {
+			if (block.type === "toolCall") callIds.add(block.id);
+		}
+		const results: LeftOutTurn[] = [];
+		for (const result of messages.slice(index + 1, start)) {
+			if (result.role !== "toolResult" || !callIds.has(result.toolCallId)) break;
+			results.push(result);
+		}
+		if (results.length !== start - index - 1) break;
+		leftOut.unshift(candidate, ...results);
+		start = index;
+	}
+	if (leftOut.length === 0) return undefined;
+	const kept = [...messages.slice(0, start), ...messages.slice(replyIndex)];
+	// With no message before them, a rebuild drops them too.
+	const previous = messages[start - 1];
+	if (previous) {
+		const carrier: AgentMessage & LeftOutTurnsCarrier = { ...previous };
+		copyCompactionSummaryEntry(carrier, previous);
+		setLeftOutTurns(carrier, [...(getLeftOutTurns(previous) ?? []), ...leftOut]);
+		kept[start - 1] = carrier;
+	}
+	return kept;
 }
 
 /**
@@ -612,6 +661,8 @@ export interface TurnRecoveryHost {
 		delayMs?: number;
 		generation?: number;
 		shouldContinue?: () => boolean;
+		/** The continued run's view of the agent's messages (`AgentContinueOptions.requestHistory`). */
+		requestHistory?: (messages: readonly AgentMessage[]) => AgentMessage[];
 		/** The continuation was skipped (`reason`, the scheduler's): one of its terminal callbacks, called once. */
 		onSkip?: (reason?: string) => void;
 		onError?: (error: unknown) => void;
@@ -5968,6 +6019,9 @@ export class TurnRecovery {
 				source: "automatic-retry",
 				delayMs: 1,
 				generation,
+				// The retry sends again the input its failed turn answered: replies from outside the runs that arrived
+				// after that turn stay in the live context and go out in none of its requests.
+				requestHistory: withoutTrailingRepliesOutsideRuns,
 				// The run this continuation claims the agent with owns the attempt.
 				onRunClaimed: run => {
 					this.#step({ type: "claimed", attempt, run });
@@ -6068,21 +6122,25 @@ export class TurnRecovery {
 	/**
 	 * Positional backstop for {@link removeAssistantMessageFromActiveContext}:
 	 * when the identity check missed, the failed assistant turn is still the
-	 * active tail and the scheduled continue() would reject it. An
-	 * error/aborted-stopped assistant tail is never legal continuation input
-	 * and no recovery path wants it replayed on the wire, so drop it by
-	 * position; any healthy tail is left untouched.
+	 * newest message before any replies from outside the runs, and the
+	 * scheduled continue() would reject it. An error/aborted-stopped assistant
+	 * turn is never legal continuation input and no recovery path wants it
+	 * replayed on the wire, so drop it by position; any healthy turn is left
+	 * untouched. Replies from outside the runs after it are no part of it and
+	 * stay, as in {@link removeAssistantMessageFromActiveContext}.
 	 */
 	#stripFailedAssistantTail(): void {
 		const messages = this.#host.agent.state.messages;
-		const tail = messages[messages.length - 1];
-		if (tail?.role !== "assistant") return;
-		if (tail.stopReason !== "error" && tail.stopReason !== "aborted") return;
+		let turnIndex = messages.length - 1;
+		while (turnIndex >= 0 && isReplyOutsideRuns(messages[turnIndex]!)) turnIndex--;
+		const turn = messages[turnIndex];
+		if (turn?.role !== "assistant") return;
+		if (turn.stopReason !== "error" && turn.stopReason !== "aborted") return;
 		logger.debug("agent active context failed assistant tail stripped positionally", {
-			stopReason: tail.stopReason,
-			timestamp: tail.timestamp,
+			stopReason: turn.stopReason,
+			timestamp: turn.timestamp,
 		});
-		this.#host.agent.replaceMessages(messages.slice(0, -1));
+		this.#host.agent.replaceMessages([...messages.slice(0, turnIndex), ...messages.slice(turnIndex + 1)]);
 	}
 
 	/**

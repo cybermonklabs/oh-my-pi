@@ -694,6 +694,7 @@ import {
 	TurnRecovery,
 	type TurnRecoveryHost,
 	type UnresolvedRetryFailure,
+	withFailedRepliesOutsideRunsLeftOut,
 } from "./turn-recovery";
 import { isTurnOnRoute } from "./turn-route";
 import { YieldQueue } from "./yield-queue";
@@ -1416,6 +1417,11 @@ type ScheduledAgentContinueOptions = {
 	shouldContinue?: () => boolean;
 	/** The tool choice the continued run's first turn goes out with: a retried turn's own (see `Agent.continue`). */
 	toolChoice?: ToolChoice;
+	/**
+	 * The continued run's view of the agent's messages ({@link AgentContinueOptions.requestHistory}): an automatic
+	 * retry's leaves out the replies from outside the runs after the input it sends again.
+	 */
+	requestHistory?: AgentContinueOptions["requestHistory"];
 	/** Queue eligibility alone, without the scheduling checks this continuation changes. */
 	hasQueuedInput?: () => boolean;
 	onSkip?: (reason: AgentContinueSkipReason) => void;
@@ -8331,6 +8337,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// ({@link #pauseAgentEvents}).
 			if (replyOrder.external) markReplyOutsideRuns(event.message);
 			else this.#lastReply = { message: event.message, order: replyOrder };
+			// A failed reply from outside the runs that this reply came after without leaves the live request history
+			// here, onto the message before it, as a rebuild leaves it out: the next request is the same, live or after a
+			// reload.
+			const withFailedOutsideRepliesLeftOut = withFailedRepliesOutsideRunsLeftOut(
+				this.agent.state.messages,
+				event.message,
+			);
+			if (withFailedOutsideRepliesLeftOut) this.agent.replaceMessages(withFailedOutsideRepliesLeftOut);
 			// A reply with output to a request sent after the open retry's failure answers that retry: it is over now,
 			// before this reply's handling (which can end late) or a newer failure decides anything.
 			this.#recovery.noteReplyEnd(event.message, replyOrder);
@@ -9589,9 +9603,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * follow-up task's (the return from an auto handoff).
 	 * Later requests are checked by the usage admission of {@link #admitModelCall}.
 	 */
-	#continuationKeepsModel(): boolean {
+	#continuationKeepsModel(requestHistory?: AgentContinueOptions["requestHistory"]): boolean {
 		if (this.#pendingWithdrawnBatchRestore || this.#hasPendingModelReturn()) return false;
-		const messages = this.agent.state.messages;
+		// The run starts on its view of the messages ({@link AgentContinueOptions.requestHistory}).
+		const messages = requestHistory ? requestHistory(this.agent.state.messages) : this.agent.state.messages;
 		const tail = messages.at(-1);
 		const startsOnQueued = !tail || (tail.role === "assistant" && !unpairedToolCallTail(messages));
 		// Such an attempt with nothing queued starts no run, so no preparation can switch the model.
@@ -9773,7 +9788,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// but its answer neither refuses nor admits: the usage admission of `#admitModelCall` checks the first
 			// request's route after that preparation, afresh.
 			if (cfgRetryUsageAwareFallback.get(this.settings)) {
-				const keepsModel = this.#continuationKeepsModel();
+				const keepsModel = this.#continuationKeepsModel(request.options.requestHistory);
 				if (keepsModel || hasQueuedInput) {
 					const preflight = await this.#runQueuedUsageAwarePreflight(
 						signal,
@@ -9826,6 +9841,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						signal,
 						{
 							toolChoice: request.options.toolChoice,
+							requestHistory: request.options.requestHistory,
 							followUpWake: taggedFollowUpWake
 								? { accept: this.#canWakeForTaggedFollowUp, onClaimed: onStart }
 								: undefined,

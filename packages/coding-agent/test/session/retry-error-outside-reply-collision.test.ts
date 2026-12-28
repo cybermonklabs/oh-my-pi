@@ -3,7 +3,8 @@ import * as path from "node:path";
 import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, DispatchHold, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import * as envApiKey from "@oh-my-pi/pi-ai/env-api-key";
-import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import { createMockModel, type MockHandler } from "@oh-my-pi/pi-ai/providers/mock";
+import { getLeftOutTurns } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -11,15 +12,20 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import {
+	convertToLlm,
 	isReplyOutsideRuns,
 	kPersistedSessionEntryId,
 	type PersistedAssistantMessage,
 	RETRY_REPLACED_TURN_ENTRY_TYPE,
+	restoreLeftOutTurns,
 } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { retryOwnershipChecks } from "@oh-my-pi/pi-coding-agent/session/retry-ownership";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { sessionMessagePersistenceKey } from "@oh-my-pi/pi-coding-agent/session/turn-persistence";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { SQL } from "bun";
 import { mockSchedulerWaitWithClock } from "../helpers/mock-scheduler-clock";
 
 const RETRIABLE_SERVER_ERROR = "503 service unavailable: overloaded_error";
@@ -71,9 +77,10 @@ describe("a run's turn beside an outside reply with the same persistence key", (
 	 * content, or an empty stop), whose HTTP status is `errorStatus` when given. At that message_end a reply from
 	 * outside the agent's runs arrives: a separate copy of the first reply, with the same persistence key, content and
 	 * error text, after it in the live context. The session stamps it as no run's reply and queues its write after the
-	 * first reply's, so both entries are on the branch when the recovery looks for the run's turn.
+	 * first reply's, so both entries are on the branch when the recovery looks for the run's turn. The session writes
+	 * to `storage` (the default storage when not given).
 	 */
-	function startSession(responses: MockResponse[], errorStatus?: number) {
+	function startSession(responses: MockHandler[], errorStatus?: number, storage?: SessionStorage) {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("Expected bundled Anthropic test model to exist");
 		authStorage.keys.setRuntime("anthropic", "test-key");
@@ -96,7 +103,7 @@ describe("a run's turn beside an outside reply with the same persistence key", (
 				return stream;
 			},
 		});
-		const sessionManager = SessionManager.create(tempDir.path(), path.join(tempDir.path(), "sessions"));
+		const sessionManager = SessionManager.create(tempDir.path(), path.join(tempDir.path(), "sessions"), storage);
 		const session = new AgentSession({
 			agent,
 			sessionManager,
@@ -288,6 +295,94 @@ describe("a run's turn beside an outside reply with the same persistence key", (
 		});
 	});
 
+	it.each(["file", "SQL"] as const)(
+		"sends the same next request live and after a reload once the retry answered without the outside reply, on %s storage",
+		async storageKind => {
+			const client =
+				storageKind === "SQL" ? new SQL(`sqlite://${path.join(tempDir.path(), "sessions.db")}`) : undefined;
+			const storage = client ? await SqlSessionStorage.create({ client }) : new FileSessionStorage();
+			let atRetry: { live: Turn[]; request: Turn[] } | undefined;
+			const { session, sessionManager, mock, run } = startSession(
+				[
+					{ content: ["Partial answer."], stopReason: "error", errorMessage: RETRIABLE_SERVER_ERROR },
+					context => {
+						atRetry = {
+							live: conversation(session.agent.state.messages),
+							request: conversation(context.messages),
+						};
+						return { content: ["Recovered."] };
+					},
+				],
+				undefined,
+				storage,
+			);
+			try {
+				// Buffered text is not committed to the output, so the failed turn with text is dropped and its input
+				// replayed.
+				session.setTextOutputCommitted(false);
+
+				await session.prompt("First task.");
+				await session.waitForIdle();
+				await sessionManager.flush();
+				if (storage instanceof SqlSessionStorage) await storage.drain();
+
+				const sessionFile = sessionManager.getSessionFile();
+				if (!sessionFile) throw new Error("Expected a session file");
+				const reloaded = await SessionManager.open(sessionFile, sessionManager.getSessionDir(), storage, {
+					suppressBreadcrumb: true,
+				});
+				let rebuilt: AgentMessage[];
+				try {
+					rebuilt = reloaded.buildSessionContext().messages;
+				} finally {
+					await reloaded.close();
+				}
+
+				const outsideReply: Turn = { role: "assistant", text: "Partial answer.", outsideRuns: true };
+				const live = session.agent.state.messages;
+				expect({
+					calls: mock.calls.length,
+					retryEnds: run.retryEnds,
+					atRetry,
+					context: conversation(live),
+					carried: conversation(live[0] ? (getLeftOutTurns(live[0]) ?? []) : []),
+					nextRequest: await nextRequest(live),
+					reloadedNextRequest: await nextRequest(rebuilt),
+				}).toEqual({
+					calls: 2,
+					retryEnds: [{ success: true, attempt: 1 }],
+					// The retry took the run's failed turn out and left the outside reply where it was; its request replays
+					// the input the failed turn answered and carries no reply from outside the runs.
+					atRetry: {
+						live: [{ role: "user", text: "First task." }, outsideReply],
+						request: [{ role: "user", text: "First task." }],
+					},
+					// The retried answer came after the failed outside reply without it: the reply rides on the message
+					// before it, as a rebuild carries a failed turn no turn continued.
+					context: [
+						{ role: "user", text: "First task." },
+						{ role: "assistant", text: "Recovered." },
+					],
+					carried: [outsideReply],
+					nextRequest: [
+						{ role: "user", text: "First task." },
+						{ role: "assistant", text: "Recovered." },
+						{ role: "user", text: "Next task." },
+					],
+					reloadedNextRequest: [
+						{ role: "user", text: "First task." },
+						{ role: "assistant", text: "Recovered." },
+						{ role: "user", text: "Next task." },
+					],
+				});
+			} finally {
+				sessions.splice(sessions.indexOf(session), 1);
+				await session.dispose();
+				client?.close();
+			}
+		},
+	);
+
 	it("takes the run's empty reply out of the live context and keeps the outside reply after it", async () => {
 		const { session, sessionManager, mock, run, sameKeyStamps } = startSession([
 			{ content: [] },
@@ -317,4 +412,50 @@ describe("a run's turn beside an outside reply with the same persistence key", (
 			branch: [{ outsideRuns: true }],
 		});
 	});
+
+	/** A message's role and text, and whether it is a reply from outside the runs. */
+	interface Turn {
+		role: string;
+		text: string | undefined;
+		outsideRuns?: true;
+	}
+
+	/** Each of `messages` as a {@link Turn}. */
+	function conversation(messages: readonly AgentMessage[]): Turn[] {
+		return messages.map(message => {
+			const text = "content" in message ? textOf(message.content) : undefined;
+			return isReplyOutsideRuns(message)
+				? { role: message.role, text, outsideRuns: true }
+				: { role: message.role, text };
+		});
+	}
+
+	/**
+	 * The request a run sends for a next prompt after `messages`, as roles and texts: through the conversion the
+	 * session's requests go through, which puts back a turn a message carries only where no assistant turn follows it.
+	 */
+	async function nextRequest(messages: readonly AgentMessage[]): Promise<Array<{ role: string; text?: string }>> {
+		const mock = createMockModel({ responses: [{ content: ["Next answer."] }] });
+		const agent = new Agent({
+			initialState: { model: mock.model, systemPrompt: ["Test"], tools: [], messages: [...messages] },
+			streamFn: mock.stream,
+			convertToLlm,
+			transformContext: async history => restoreLeftOutTurns(history),
+		});
+		await agent.prompt("Next task.");
+		return conversation(mock.calls[0]?.context.messages ?? []).map(({ role, text }) => ({ role, text }));
+	}
+
+	/** The text blocks of a message's content, joined, or the content when it is a string. */
+	function textOf(content: unknown): string | undefined {
+		if (typeof content === "string") return content;
+		if (!Array.isArray(content)) return undefined;
+		return content
+			.flatMap(block =>
+				block && typeof block === "object" && "type" in block && block.type === "text" && "text" in block
+					? [String(block.text)]
+					: [],
+			)
+			.join("");
+	}
 });
