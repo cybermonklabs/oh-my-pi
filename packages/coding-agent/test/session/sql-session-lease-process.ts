@@ -54,6 +54,7 @@ import { openRpcSession } from "../../src/modes/rpc/rpc-mode";
 import { initializeExtensions } from "../../src/modes/runtime-init";
 import { createAgentSession } from "../../src/sdk";
 import { SessionManager, type SessionPersistenceNotice } from "../../src/session/session-manager";
+import { SESSION_SQL_POOL_MAX } from "../../src/session/session-storage-config";
 import {
 	FileSessionStorage,
 	isSessionLeaseHeld,
@@ -75,7 +76,7 @@ interface Config {
 }
 
 const config = JSON.parse(process.argv[2] ?? "{}") as Config;
-const client = config.storage === "file" ? undefined : new SQL(config.dsn);
+const client = config.storage === "file" ? undefined : new SQL(config.dsn, { max: SESSION_SQL_POOL_MAX });
 const storage: SessionStorage & { refresh?: () => Promise<void> } = client
 	? await SqlSessionStorage.create({
 			client,
@@ -208,7 +209,7 @@ async function contest(file: string): Promise<() => Promise<void>> {
 		config.storage === "file"
 			? new FileSessionStorage()
 			: await SqlSessionStorage.create({
-					client: new SQL(config.dsn),
+					client: new SQL(config.dsn, { max: SESSION_SQL_POOL_MAX }),
 					table: config.table,
 					leaseTable: config.leaseTable,
 				});

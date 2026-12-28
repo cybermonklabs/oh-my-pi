@@ -21,6 +21,7 @@ import {
 	type SqlSessionStorageOptions,
 	type SqlSessionStorageTransaction,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import { SESSION_SQL_POOL_MAX } from "@oh-my-pi/pi-coding-agent/session/session-storage-config";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { SQL, type Socket, type SocketHandler, type TCPSocketListener } from "bun";
 import { dropSessionStoreTables } from "../helpers/sql-session-storage";
@@ -98,8 +99,8 @@ export function liveLeaseClients(): number {
 	return liveClients.size;
 }
 
-function leaseClient(dsn: string): SqlClient {
-	const client = new SQL(dsn);
+function leaseClient(dsn: string, options: { max?: number } = {}): SqlClient {
+	const client = new SQL(dsn, options);
 	liveClients.add(client);
 	return client;
 }
@@ -195,7 +196,8 @@ export async function openLeaseDb(adapter: SqlSessionStorageAdapter, url: string
 		sql,
 		async open(options = {}) {
 			const { dsn: storeDsn, wrap, load, ...storeOptions } = options;
-			const client = leaseClient(storeDsn ?? dsn);
+			// The pool of the CLI's own store: with Bun's ten connections no write here would wait for one.
+			const client = leaseClient(storeDsn ?? dsn, { max: SESSION_SQL_POOL_MAX });
 			let storage: SqlSessionStorage;
 			try {
 				storage = await SqlSessionStorage.create({
