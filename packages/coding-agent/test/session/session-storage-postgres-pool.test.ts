@@ -11,9 +11,9 @@ const POOL_MAX = SESSION_SQL_POOL_MAX;
 const IDLE_WAIT_TIMEOUT_MS = 25_000;
 const POLL_INTERVAL_MS = 50;
 
-// The pooler's client budget for the fleet counts four connections an omp process; a change here must change it too.
-it("caps the configured session-store pool at four connections", () => {
-	expect(SESSION_SQL_POOL_MAX).toBe(4);
+// The pooler's client budget for the fleet counts two connections an omp process; a change here must change it too.
+it("caps the configured session-store pool at two connections", () => {
+	expect(SESSION_SQL_POOL_MAX).toBe(2);
 });
 
 interface ConnectionCountRow {

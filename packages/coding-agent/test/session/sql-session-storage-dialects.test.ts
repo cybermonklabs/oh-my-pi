@@ -1123,7 +1123,7 @@ describe.skipIf(!MYSQL_URL)("SqlSessionStorage title updates and chunked reads o
 	// behind them for ever.
 	it("finishes two reads from the title slot at once on a pool of 2, one stopped by its consumer, while an append and a title update wait for a connection", async () => {
 		await using db = connect();
-		// Two connections, fewer than the CLI's pool (`session-storage-config.ts`), so the two reads fill it.
+		// Two connections, whatever the CLI's pool holds (`session-storage-config.ts`), so the two reads fill it.
 		const storage = await db.open({ client: db.connect({ max: 2 }) });
 		const file = "/sessions/p/pooled.jsonl";
 		const before = versionBody(FIRST);

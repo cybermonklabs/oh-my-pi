@@ -1381,6 +1381,19 @@ interface EntryMaskProvenance {
 	readonly pendingWholeToken?: WholeWriteToken;
 }
 
+/** The mask a line was written under, its epoch, and the working directory whose secrets it holds. */
+interface LineMask {
+	readonly epoch: StoreMaskEpoch;
+	readonly cwd: string;
+	/**
+	 * Holds secret values: it stays in memory, in no log, error text, stored or serialized value, and is collected with
+	 * the last entry that names it.
+	 */
+	readonly mask: SessionStoreMask | null;
+}
+
+type LineMaskProvenance = EntryMaskProvenance & LineMask;
+
 /** Active whole-journal write or relocation token on a shared {@link JournalProvenance} cell. */
 interface WholeWriteToken {
 	readonly cell: JournalProvenance;
@@ -1468,7 +1481,7 @@ interface SessionManagerStateSnapshot {
 	provenanceWholeRevision: number;
 	provenancePatchRevision: number;
 	provenanceInvalid: boolean;
-	lineMaskEpochs: ReadonlyMap<SessionEntry, EntryMaskProvenance | undefined>;
+	lineMaskEpochs: ReadonlyMap<SessionEntry, LineMaskProvenance | undefined>;
 	recordMaskEpochs: ReadonlyMap<SessionEntry, EntryMaskProvenance | undefined>;
 	patchMasks: ReadonlyMap<SessionEntry, PatchedEntryMask | undefined>;
 	untrustedEntries: ReadonlySet<SessionEntry>;
@@ -1739,7 +1752,7 @@ interface SessionBodyStamp {
 
 interface SessionLineLayout {
 	readonly lines: Map<string, StoredSessionLine>;
-	readonly maskEpochs: Map<string, StoreMaskEpoch>;
+	readonly masks: Map<string, LineMask>;
 	readonly resumes: Map<string, ResumeRecord | undefined>;
 	/** The marks of the compactions whose records `resumes` leaves out because they pass their size cap. */
 	readonly leftOut: Map<string, ResumeLeftOut>;
@@ -1747,7 +1760,7 @@ interface SessionLineLayout {
 	/**
 	 * A whole-body walk only, reset at the start of each walk: how many entries its masking pass has masked, how many
 	 * leading ones came back as the same object (`same`, the entry-identity check for loaded records), and how many
-	 * leading ones either came back unchanged or were written by this manager at the current mask epoch (`storedSame`).
+	 * leading ones have the line this manager wrote for them or, where it wrote none, came back unchanged (`storedSame`).
 	 * A compaction's line comes after every entry before its cut, so a full rewrite reads these without masking again.
 	 */
 	readonly maskPass?: { walked: number; same: number; storedSame: number };
@@ -2547,7 +2560,7 @@ export class SessionManager {
 	};
 	/** Lines conservatively left at an older epoch when a publish no longer describes the live entry generation. */
 	static storeMaskEpochRetainedLines = 0;
-	/** Loaded records a full rewrite kept because its own masking pass proved them unchanged, counted per walk. */
+	/** Records a full rewrite kept because its own masking pass proved them unchanged, counted per walk. */
 	static storeMaskRewriteKeptRecords = 0;
 	/** First loaded-target identity checks before appended patches, including their synchronous masking cost. */
 	static readonly storeMaskPatchChecks = { tests: 0, milliseconds: 0 };
@@ -2783,11 +2796,13 @@ export class SessionManager {
 	 */
 	#closeOwesPublish = false;
 	/**
-	 * This manager is the copy its journal was handed to while the host left ({@link cloneCurrentSession}), for the output
-	 * of a command still running. A stored entry is the host's: it can come back and change one, or mask it by the
-	 * secrets of a project this copy is not in, and a change it owed when it left stays its own to write.
+	 * The session whose journal this manager, a copy, was handed while the host left it ({@link cloneCurrentSession}), for
+	 * the output of a command still running. A stored entry there is the host's: it can come back and change one, or mask
+	 * it by the secrets of a project this copy is not in, and a change it owed when it left stays its own to write.
 	 */
-	#handedCopy = false;
+	#handedId: string | undefined;
+	/** The {@link #wantedRevision} of the last {@link rewriteEntries}, a whole body that a caller asked for. */
+	#askedRevision = 0;
 	/** Lazy gate crossed (ensureOnDisk / loaded file): every entry must persist from now on. */
 	#forceFileCreation = false;
 	/**
@@ -2915,7 +2930,7 @@ export class SessionManager {
 	 * one a restored snapshot came from (epochs are process-wide); parsing, patching and cold conversion
 	 * preserve entry identity.
 	 */
-	#lineMaskEpochs = new WeakMap<object, EntryMaskProvenance>();
+	#lineMaskEpochs = new WeakMap<object, LineMaskProvenance>();
 	/** Recorded here but not necessarily handed to storage yet: checked at their eventual write. */
 	#recordedHere = new WeakSet<object>();
 	/** Entries whose stored provenance is untrusted on this manager (e.g. pending at capture or already stale). */
@@ -3774,9 +3789,19 @@ export class SessionManager {
 		return owed !== undefined && owed.file === this.#sessionFile && owed.sessionId === this.#sessionId;
 	}
 
-	/** Whether this is a copy that writes nothing but the entries its session's file lacks, after them (`#handedCopy`). */
+	/** Whether this is a copy that may replace nothing stored (`#handedId`): no caller asked it for a whole body. */
+	#keepsStored(): boolean {
+		return this.#handedId === this.#sessionId && this.#askedRevision <= this.#landedRevision;
+	}
+
+	/** Whether this is a copy that writes nothing but the entries its session's file lacks, after them. */
 	#appendsOnly(): boolean {
-		return this.#handedCopy && !this.#rewriteRequired && !this.#owesMoveOff() && !this.#sessionOwnedElsewhere();
+		return (
+			this.#keepsStored() &&
+			this.#expected.at(this.#sessionFile)?.size !== null &&
+			!this.#owesMoveOff() &&
+			!this.#sessionOwnedElsewhere()
+		);
 	}
 
 	/**
@@ -4529,14 +4554,18 @@ export class SessionManager {
 			this.#shouldHaveSessionFile()
 		);
 	}
+	/** Whether a way out of the session writes it whole first. */
+	#owesWholeWrite(): boolean {
+		// A transcript adopted under a refused claim was never this manager's: it owes only its move to a sibling.
+		return this.#owesFileChange() && this.#heldAdoptionFile !== this.#sessionFile;
+	}
 
 	/**
 	 * Write the session whole when it owes a change no append carries, before it is left for another session: nothing
 	 * writes it afterwards. Rejects while storage still lacks the change, naming the failure and the way out.
 	 */
 	async #writeOwedChange(): Promise<void> {
-		// A transcript adopted under a refused claim was never this manager's: it owes only its move to a sibling.
-		if (!this.#owesFileChange() || this.#heldAdoptionFile === this.#sessionFile) return;
+		if (!this.#owesWholeWrite()) return;
 		let failure: unknown;
 		try {
 			await this.#rewriteAtomically(this.#expiredLockWait);
@@ -4622,6 +4651,10 @@ export class SessionManager {
 	 * they are made counts any (the disk epoch); one that defers its publishes lands them in the order they were made,
 	 * so only a later deferred publish (the deferred publish generation, which `issueDeferred()` takes for this write)
 	 * supersedes this one there. A restore (the entry generation) supersedes it on both.
+	 *
+	 * Every whole write takes its options here, so a copy's body replaces nothing stored whichever way it came: it lands
+	 * where no file is, or where a caller asked for it with {@link rewriteEntries}. Otherwise the store refuses it as a
+	 * write conflict, whose recovery appends the entries the file lacks.
 	 */
 	#wholeWriteOptions(
 		target: string,
@@ -4644,6 +4677,10 @@ export class SessionManager {
 		options.onSent = mtimeMs => {
 			sentAt = mtimeMs;
 		};
+		if (options.expectedSize !== null && this.#keepsStored()) {
+			logger.warn("Kept a session copy's whole transcript from replacing the stored one", { sessionFile: target });
+			options.expectedSize = null;
+		}
 		const landed = (proven?: ExpectedFile): ExpectedFile | undefined => {
 			const superseded = this.#storage.defersSyncPublish
 				? this.#deferredPublishGen !== deferred
@@ -4693,7 +4730,8 @@ export class SessionManager {
 	 * `#sessionFile` when `error` reports that it changed since this manager
 	 * last wrote it, which the caller can recover from; `undefined` reports the
 	 * conflict as before. A fresh file that already exists is never recovered,
-	 * so a colliding sibling cannot move again. Backends that defer sync
+	 * so a colliding sibling cannot move again, except the handed one that a
+	 * copy found missing, which it appends to. Backends that defer sync
 	 * publishes also report as before: there a conflict can be this manager
 	 * racing its own unconfirmed publish, not another writer. The one
 	 * exception is a write this manager queued (`queued`) on a store that
@@ -4708,7 +4746,7 @@ export class SessionManager {
 		const sessionFile = this.#sessionFile;
 		if (
 			!(error instanceof SessionWriteConflictError) ||
-			error.expectedSize === null ||
+			(error.expectedSize === null && !this.#keepsStored()) ||
 			!sessionFile ||
 			path.resolve(error.path) !== path.resolve(sessionFile) ||
 			!this.#persist ||
@@ -4900,7 +4938,7 @@ export class SessionManager {
 					at,
 					shared: shared.size,
 					extendsFrontier,
-					held: this.#appendsOnly() ? shared : undefined,
+					held: this.#keepsStored() ? shared : undefined,
 				};
 			},
 		};
@@ -4949,6 +4987,11 @@ export class SessionManager {
 			this.#entries = [...this.#entries.slice(0, found.at), ...kept, ...this.#entries.slice(found.at)];
 		}
 		const extended = found.extendsFrontier && durable !== undefined && kept.length === found.foreign.length;
+		if (lacking && this.#owedChange() !== undefined) {
+			logger.warn("Left a session copy's own change out of the stored transcript, which only takes its entries", {
+				sessionFile: this.#sessionFile,
+			});
+		}
 		const adopted = this.#adoptMeasured(file, lacking ? this.#wantedRevision : holds(extended));
 		// A cold target is made whole without reading its images, and goes back to the store with the values
 		// the records set, as `updateEntryBody` does; one that stays whole gets its images, as whole entries hold them.
@@ -5124,7 +5167,7 @@ export class SessionManager {
 		// writer's: the conflict is reported, and an asynchronous recovery reads them first.
 		if (!contested || this.#history) return undefined;
 		for (;;) {
-			if (budget.spent >= MAX_WRITE_CONFLICT_RECOVERIES) return this.#moveOffSessionFile("contested");
+			if (budget.spent >= MAX_WRITE_CONFLICT_RECOVERIES) return this.#leaveContestedFile("contested");
 			const witness = readWitness(this.#storage, contested);
 			const chunks = transcriptByteChunksSync(contested, this.#storage);
 			if (!chunks) return undefined;
@@ -5313,13 +5356,19 @@ export class SessionManager {
 	/**
 	 * Leave `#sessionFile` to the writer a write-conflict recovery met: move to a sibling ({@link #moveOffSessionFile}),
 	 * or, for a move's refused copy of the source (`moving`), refuse the move, which leaves both paths as they were
-	 * and the session at the source, whose next write recovers as any write does.
+	 * and the session at the source, whose next write recovers as any write does. A copy that may replace nothing
+	 * stored ({@link #keepsStored}) stays at a file that is only written too often to read: the sibling would get its
+	 * whole transcript as it was handed over. It keeps its entries, as after a read that failed.
 	 */
-	#leaveContestedFile(reason: "replaced" | "contested", moving: boolean): string | undefined {
-		if (!moving) return this.#moveOffSessionFile(reason);
-		throw new SessionMoveRefusedError(
-			`Cannot move session "${this.#sessionFile}": another writer changed the file during the move. Nothing was moved.`,
-		);
+	#leaveContestedFile(reason: "replaced" | "contested", moving = false): string | undefined {
+		if (moving) {
+			throw new SessionMoveRefusedError(
+				`Cannot move session "${this.#sessionFile}": another writer changed the file during the move. Nothing was moved.`,
+			);
+		}
+		if (reason === "contested" && this.#sessionFile && this.#keepsStored())
+			throw new SessionWriteConflictError(this.#sessionFile, this.#durable?.confirmedSize ?? null, null);
+		return this.#moveOffSessionFile(reason);
 	}
 
 	/**
@@ -5792,8 +5841,10 @@ export class SessionManager {
 				await this.#closeWriterHandle();
 				await this.#storage.drain(sessionFile);
 				await Promise.all(this.#pendingAppendConfirmations);
-				if (this.#hasUnsavedEntries()) throw operationError;
-				return;
+				if (!this.#hasUnsavedEntries()) return;
+				if (budget.spent >= MAX_WRITE_CONFLICT_RECOVERIES) throw operationError;
+				// The host wrote during the read, so the read no longer says what the file lacks.
+				return this.#publishAuthoritativeBody(sessionFile, operationError, commitGuard, budget);
 			}
 			target = read;
 		}
@@ -6257,7 +6308,6 @@ export class SessionManager {
 		entry: SessionEntry,
 		storedCopy: boolean,
 		mask: SessionStoreMask | null,
-		epoch: StoreMaskEpoch,
 		compactionId: string,
 	): boolean {
 		if (!storedCopy) {
@@ -6276,7 +6326,7 @@ export class SessionManager {
 					const written = this.#lineMaskEpochs.get(patch);
 					if (
 						written !== undefined
-							? written.epoch !== epoch
+							? !this.#sameLineUnder(patch, written, mask)
 							: !this.#recordedHere.has(patch) || this.#index.get(patch.id) !== patch
 					) {
 						return this.#omitMaskedRecord("written-entry-epoch", compactionId);
@@ -6285,7 +6335,9 @@ export class SessionManager {
 			}
 			const written = this.#lineMaskEpochs.get(entry);
 			if (written !== undefined) {
-				return written.epoch !== epoch && this.#omitMaskedRecord("written-entry-epoch", compactionId);
+				return (
+					!this.#sameLineUnder(entry, written, mask) && this.#omitMaskedRecord("written-entry-epoch", compactionId)
+				);
 			}
 			// The write checks this entry and the compaction at the same monotonically increasing epoch.
 			if (this.#recordedHere.has(entry)) return false;
@@ -6296,16 +6348,24 @@ export class SessionManager {
 	}
 
 	/**
-	 * Whether a full rewrite proves a loaded record unchanged under `mask`: its
+	 * Whether a full rewrite proves a record unchanged under `mask`: its
 	 * rule identity is the snapshot's; the base-state check finds no held literal in its decoded states; and this walk's own masking
-	 * pass gave back every entry before its cut (at `cut` in the file) as the same object. That covers every carried
+	 * pass gave back every entry before its cut (at `cut` in the file) as the same object, or, for a record this manager
+	 * built from live entries, with the line it wrote for each entry it wrote. That covers every carried
 	 * copy whose entry the session holds, since a record copies only entries before its cut and the rewrite copies each
 	 * such copy again from its entry ({@link refreshedResumeRecord}); a copy of an entry the session does not hold is
 	 * written as stored, so it gets the entry-identity check's persistence projection of its own.
 	 */
-	#rewriteProvesRecord(record: ResumeRecord, cut: number, mask: SessionStoreMask, layout: SessionLineLayout): boolean {
+	#rewriteProvesRecord(
+		record: ResumeRecord,
+		cut: number,
+		mask: SessionStoreMask,
+		layout: SessionLineLayout,
+		builtHere: boolean,
+	): boolean {
 		const pass = layout.maskPass;
-		if (!pass || cut === -1 || pass.same < cut || record.storeMaskRules !== mask.ruleIdentity) return false;
+		if (!pass || cut === -1 || record.storeMaskRules !== mask.ruleIdentity) return false;
+		if ((builtHere ? pass.storedSame : pass.same) < cut) return false;
 		try {
 			for (const id of Object.keys(record.reducers.states)) {
 				if (resumeStateMaskChange(id, decodeReducerState(record.reducers, id), mask) !== undefined) return false;
@@ -6318,20 +6378,74 @@ export class SessionManager {
 		}
 	}
 
-	/** The entry-identity persistence projection, shared with the first check of a loaded patch target. */
-	#maskChangesEntry(entry: SessionEntry, mask: SessionStoreMask | null): boolean {
-		if (mask === null || mask.empty) return false;
+	/**
+	 * `entry` as its line holds it, without a compaction's resume record, and what a mask makes of it: the same object
+	 * where the mask changes nothing.
+	 */
+	#storeProjection(entry: SessionEntry): { source: FileEntry; under: (mask: SessionStoreMask | null) => FileEntry } {
 		const cold = coldEntryForPersistence(entry);
-		let source = cold ?? entry;
+		let source: FileEntry = cold ?? entry;
 		if (source.type === "compaction" && Object.hasOwn(source, "resume")) {
 			const { resume: _resume, ...withoutRecord } = source;
 			source = withoutRecord;
 		}
 		const form = cold === undefined ? "live" : "record";
-		const masked = isEntryPatchRecord(source)
-			? maskEntryPatchRecord(source, this.#index, mask, form)
-			: maskSessionEntry(source, mask, form);
-		return masked !== source;
+		return {
+			source,
+			under: mask =>
+				isEntryPatchRecord(source)
+					? maskEntryPatchRecord(source, this.#index, mask, form)
+					: maskSessionEntry(source, mask, form),
+		};
+	}
+
+	/** The entry-identity persistence projection, shared with the first check of a loaded patch target. */
+	#maskChangesEntry(entry: SessionEntry, mask: SessionStoreMask | null): boolean {
+		if (mask === null || mask.empty) return false;
+		const { source, under } = this.#storeProjection(entry);
+		return under(mask) !== source;
+	}
+
+	#lineMask(mask: SessionStoreMask | null): LineMask {
+		return { epoch: storeMaskEpoch(mask), cwd: this.#cwd, mask };
+	}
+
+	/**
+	 * Whether `mask` makes the line of `entry` that the mask it was written under makes, both from what the entry holds
+	 * now: a prune, an elision or a patch changes an entry in place, so its stored line can no longer be compared, and a
+	 * load applies the same change to that line. False in doubt: another rule set, another working directory, a mask
+	 * that throws. An entry that passes is moved to `mask`, so it is compared once for each change of the mask and names
+	 * no older one. Where `mask` changes nothing in the entry, which `unmasked` says is known, and holds all of the older
+	 * mask, that one changed nothing either: a rewrite of a long session asks this for almost every entry.
+	 */
+	#sameLineUnder(
+		entry: SessionEntry,
+		written: LineMaskProvenance,
+		mask: SessionStoreMask | null,
+		unmasked = false,
+	): boolean {
+		const present = this.#lineMask(mask);
+		if (written.epoch === present.epoch) return true;
+		if (mask === null || written.mask === null) return false;
+		if (written.cwd !== present.cwd || written.mask.ruleIdentity !== mask.ruleIdentity) return false;
+		try {
+			const holdsAll = mask.holdsAllOf(written.mask);
+			if (!unmasked || !holdsAll) {
+				const { source, under } = this.#storeProjection(entry);
+				const after = under(mask);
+				const before = after === source && holdsAll ? source : under(written.mask);
+				if (
+					before !== after &&
+					persistedEntryText(before, this.#blobs) !== persistedEntryText(after, this.#blobs)
+				) {
+					return false;
+				}
+			}
+		} catch {
+			return false;
+		}
+		this.#lineMaskEpochs.set(entry, { ...written, ...present });
+		return true;
 	}
 
 	/**
@@ -6366,7 +6480,7 @@ export class SessionManager {
 		let proven = false;
 		if (layout) {
 			const epoch = storeMaskEpoch(mask);
-			layout.maskEpochs.set(entry.id, epoch);
+			layout.masks.set(entry.id, this.#lineMask(mask));
 			if (source.type === "compaction" && source.resume && source.resume.sessionId !== this.#header.id) {
 				// No reader takes a record that names no session or another one (`validatedResumeRecord`), so a copy or a
 				// fork stores none, with masking on or off.
@@ -6406,9 +6520,8 @@ export class SessionManager {
 					const rewriting = withoutPatches && (built === undefined || this.#lineMaskEpochs.has(entry));
 					proven =
 						rewriting &&
-						built === undefined &&
 						mask !== null &&
-						this.#rewriteProvesRecord(source.resume, cut, mask, layout);
+						this.#rewriteProvesRecord(source.resume, cut, mask, layout, built !== undefined);
 					if (!proven) {
 						this.#omitMaskedRecord(rewriting ? "rewrite-epoch" : "write-epoch", source.id);
 						const { resume: _resume, ...withoutRecord } = source;
@@ -6499,14 +6612,14 @@ export class SessionManager {
 		if (pass) {
 			if (masked === source && pass.same === pass.walked) pass.same++;
 			if (pass.storedSame === pass.walked) {
-				if (masked === source) {
-					pass.storedSame++;
-				} else {
-					const writtenEpoch = this.#lineMaskEpochs.get(entry)?.epoch;
-					const writtenAtEpoch =
-						writtenEpoch !== undefined ? writtenEpoch === storeMaskEpoch(mask) : this.#recordedHere.has(entry);
-					if (writtenAtEpoch) pass.storedSame++;
-				}
+				// A line that this mask leaves as it is can still have been written masked, under another project's mask.
+				const written = this.#lineMaskEpochs.get(entry);
+				const sameLine =
+					written !== undefined && entry.type !== "session"
+						? // A patch record is rewritten without its patches, so its new line says nothing of the old one.
+							this.#sameLineUnder(entry, written, mask, masked === source && !isEntryPatchRecord(source))
+						: masked === source || this.#recordedHere.has(entry);
+				if (sameLine) pass.storedSame++;
 			}
 			pass.walked++;
 		}
@@ -6539,8 +6652,8 @@ export class SessionManager {
 			if (atSessionFile) {
 				for (const entry of this.#entries) {
 					const previous = this.#lineMaskEpochs.get(entry);
-					const published = stamp.layout.maskEpochs.get(entry.id);
-					if (previous !== undefined && published !== undefined && previous.epoch !== published) {
+					const published = stamp.layout.masks.get(entry.id);
+					if (previous !== undefined && published !== undefined && previous.epoch !== published.epoch) {
 						SessionManager.storeMaskEpochRetainedLines++;
 					}
 				}
@@ -6580,9 +6693,9 @@ export class SessionManager {
 			const entry = this.#entries[index]!;
 			const line = this.#storedLines.get(entry.id);
 			if (line) rememberStoredSessionLine(entry, line);
-			const maskEpoch = stamp.layout.maskEpochs.get(entry.id);
-			if (maskEpoch !== undefined && refreshProvenance) {
-				this.#lineMaskEpochs.set(entry, { epoch: maskEpoch, wholeRevision: refreshedRev });
+			const written = stamp.layout.masks.get(entry.id);
+			if (written !== undefined && refreshProvenance) {
+				this.#lineMaskEpochs.set(entry, { ...written, wholeRevision: refreshedRev });
 				this.#untrustedEntries.delete(entry);
 				const patchState = this.#journalProvenance.entryPatches.get(entry);
 				if (patchState && patchState.revision <= writeToken.patchRevisionAtStart) {
@@ -6799,7 +6912,7 @@ export class SessionManager {
 		const maskPass = { walked: 0, same: 0, storedSame: 0 };
 		const layout: SessionLineLayout = {
 			lines: new Map(),
-			maskEpochs: new Map(),
+			masks: new Map(),
 			resumes: new Map(),
 			leftOut: new Map(),
 			complete: true,
@@ -6812,7 +6925,7 @@ export class SessionManager {
 				bytes = 0;
 				oversizedLines = new Set();
 				layout.lines.clear();
-				layout.maskEpochs.clear();
+				layout.masks.clear();
 				layout.resumes.clear();
 				layout.leftOut.clear();
 				maskPass.walked = 0;
@@ -6999,6 +7112,10 @@ export class SessionManager {
 						if (retryPath) {
 							targetPath = retryPath;
 							this.#settleWholeWrite(writeToken, false);
+							if (this.#appendsOnly()) {
+								this.#rewriteWithHistory(baseline, issuer);
+								return this.#pendingWholeRewrite;
+							}
 							writeToken = this.#beginWholeWrite();
 							body = this.#serializeBody(writeToken);
 							write = this.#wholeWriteOptions(targetPath, body);
@@ -7656,7 +7773,7 @@ export class SessionManager {
 			const writer = this.#appendWriter();
 			const layout: SessionLineLayout = {
 				lines: new Map(),
-				maskEpochs: new Map(),
+				masks: new Map(),
 				resumes: new Map(),
 				leftOut: new Map(),
 				complete: false,
@@ -7694,7 +7811,7 @@ export class SessionManager {
 					this.#storedLines.set(entry.id, observed);
 					rememberStoredSessionLine(entry, observed);
 					this.#lineMaskEpochs.set(entry, {
-						epoch: layout.maskEpochs.get(entry.id)!,
+						...layout.masks.get(entry.id)!,
 						wholeRevision: this.#provenanceWholeRevision,
 					});
 					if (entry.type === "compaction" && layout.resumes.has(entry.id)) {
@@ -8625,7 +8742,7 @@ export class SessionManager {
 			cell.activePatches > 0 ||
 			cell.wholeRevision !== provenanceWholeRevision ||
 			cell.patchRevision !== provenancePatchRevision;
-		const lineMaskEpochs = new Map<SessionEntry, EntryMaskProvenance>();
+		const lineMaskEpochs = new Map<SessionEntry, LineMaskProvenance>();
 		const recordMaskEpochs = new Map<SessionEntry, EntryMaskProvenance>();
 		const patchMasks = new Map<SessionEntry, PatchedEntryMask>();
 		const untrustedEntries = new Set<SessionEntry>();
@@ -8718,7 +8835,7 @@ export class SessionManager {
 		const persist = options?.persist ?? this.#persist;
 		const clone = new SessionManager(this.#cwd, this.#sessionDir, persist, this.#storage, this.#coldStoreEnabled);
 		clone.#storeMasking = this.#storeMasking;
-		clone.#handedCopy = persist;
+		clone.#handedId = persist ? this.#sessionId : undefined;
 		clone.#suppressBreadcrumb = true;
 		// The clone is another writer of the journal: it starts from the file this manager expects there, which storage
 		// measured, as one it observed, never as a write of its own.
@@ -10211,9 +10328,10 @@ export class SessionManager {
 	 * load lands (see {@link #writeEntriesWaitingForLoad}). A change no append
 	 * carries is written whole, except for a `drop`. When any of that fails,
 	 * this rejects with the failure and switches nothing; calling again for the
-	 * same unsaved state switches anyway, abandoning it.
+	 * same unsaved state switches anyway, abandoning it. `leaving` runs in the
+	 * step that leaves the session, after everything that can refuse.
 	 */
-	async newSession(options?: NewSessionOptions): Promise<string | undefined> {
+	async newSession(options?: NewSessionOptions, leaving?: () => void): Promise<string | undefined> {
 		const refused = this.#refusedSessionSwitch;
 		const abandoning =
 			refused?.generation === this.#entriesGeneration &&
@@ -10270,7 +10388,9 @@ export class SessionManager {
 				edit: this.#owesFileChange(),
 				error: this.#diskFailure?.message,
 			});
-		} else if (!abandoning && options?.drop !== true) {
+		}
+		// Asked again after each answer: an edit can come up while the answer is on its way.
+		while (!abandoning && options?.drop !== true && this.#owesWholeWrite()) {
 			try {
 				await this.#writeOwedChange();
 			} catch (error) {
@@ -10281,6 +10401,7 @@ export class SessionManager {
 		this.#refusedSessionSwitch = undefined;
 		this.#recordLeftSession(this.#sessionId, this.#sessionFile);
 		const sessionFile = this.#resetToNewSession(options);
+		leaving?.();
 		if (options?.drop !== true) await this.ensureOnDisk();
 		return sessionFile;
 	}
@@ -11691,7 +11812,7 @@ export class SessionManager {
 			// (SessionPersistenceIndeterminateError); the queue is where the
 			// refusal itself was admitted (see #noteDiskFailure).
 			if (
-				this.#waitsForStore() &&
+				(this.#waitsForStore() || (error instanceof SessionWriteConflictError && this.#keepsStored())) &&
 				this.#sessionFile &&
 				!this.#entriesReleased &&
 				!this.#exclusiveStop &&
@@ -11814,9 +11935,16 @@ export class SessionManager {
 		}
 	}
 
-	/** One send of this session, started after the caller returns; a send already running is joined. */
+	/**
+	 * One send of this session, started after the caller returns; a send already running is joined. A copy that the
+	 * joined send left held is sent once more, for all who joined it: the last writes of the host that waits here can
+	 * have crossed that send, and none can cross the next, which starts after them.
+	 */
 	#sendOnce(): Promise<void> {
-		if (this.#storeSend) return this.#storeSend;
+		if (this.#storeSend)
+			return this.#storeSend.then(() =>
+				this.#heldBasis && this.#keepsStored() ? (this.#storeSend ?? this.#sendOnce()) : undefined,
+			);
 		const send = Promise.resolve()
 			.then(() => (this.#heldBasis ? this.#sendHeld() : this.#resendRefusedEntries()))
 			.finally(() => {
@@ -11981,8 +12109,9 @@ export class SessionManager {
 	 * before it found there. The store holding exactly this transcript already
 	 * counts as sent. Any other stored state is another writer's and is never
 	 * replaced: the hold ends with a warning. A stored file that cannot be read
-	 * keeps the hold without a write. Never rejects: a refusal is latched and
-	 * keeps the hold.
+	 * keeps the hold without a write. A copy appends what the file lacks
+	 * instead, whatever the host changed there ({@link #appendHeld}). Never
+	 * rejects: a refusal is latched and keeps the hold.
 	 */
 	async #sendHeld(): Promise<void> {
 		const sessionFile = this.#sessionFile;
@@ -11994,6 +12123,10 @@ export class SessionManager {
 		const epoch = this.#diskEpoch;
 		const generation = this.#entriesGeneration;
 		try {
+			if (this.#keepsStored() && (await this.#storage.exists(sessionFile))) {
+				await this.#appendHeld(sessionFile);
+				return;
+			}
 			const unread = this.#unreadFile === sessionFile && !(await this.#settleUnreadFile());
 			// The send is the whole file: a session read from its newest compaction's cut on needs the entries before it,
 			// which its close could not read either.
@@ -12035,6 +12168,8 @@ export class SessionManager {
 					await this.#storage.drain(sessionFile);
 				} catch (error) {
 					if (!(error instanceof SessionWriteConflictError)) throw error;
+					// A file is there after all, which a copy appends to.
+					if (this.#keepsStored()) return await this.#appendHeld(sessionFile);
 					const stored = await this.#readStoredTranscript();
 					if (stored.file && storedIsBody(stored.state)) {
 						this.#adoptMeasured(stored.file, this.#revisionOf(body, sessionFile));
@@ -12059,6 +12194,31 @@ export class SessionManager {
 			this.#noteDiskFailure(error);
 			if (!isSessionStoreOutage(error)) this.#dropHeld(sessionFile, toError(error).message);
 		}
+	}
+
+	/**
+	 * Append the entries of a held copy that the stored file lacks, as its close does ({@link #publishAuthoritativeBody}).
+	 * Rejects with what refused them. Host's writes that cross every read of the file refuse nothing: the copy stays
+	 * held, and the next write that lands on the store sends it again.
+	 */
+	async #appendHeld(sessionFile: string): Promise<void> {
+		const refusal = this.#diskFailure;
+		// Unlatched while it sends: an indeterminate refusal would hide what this send meets.
+		this.#diskFailure = undefined;
+		const lacking = new Error("The store lacks entries of a held session.");
+		try {
+			await this.#publishAuthoritativeBody(sessionFile, lacking);
+		} catch (error) {
+			await this.#queuedConflictRecovery;
+			if (!this.#entriesStored()) {
+				const met: unknown = this.#diskFailure ?? error;
+				this.#diskFailure = refusal;
+				if (met === lacking || met instanceof SessionWriteConflictError) return;
+				throw met;
+			}
+		}
+		this.#clearDiskError();
+		this.#unhold();
 	}
 
 	#heldSent(body: SessionFileBody, writeToken: WholeWriteToken, file: ExpectedFile | undefined): void {
@@ -14458,7 +14618,7 @@ export class SessionManager {
 			if (!pin(entries, path)) return undefined;
 			const watch: RecordBuildWatch = { entries, cutIndex: resumeRecordCutIndex(entries, path, draft) };
 			const steps = buildResumeRecordSteps({
-				...this.#resumeRecordSource(draft, entries, path, mask, epoch),
+				...this.#resumeRecordSource(draft, entries, path, mask),
 				now,
 			});
 			this.#recordBuildWatches.add(watch);
@@ -14568,7 +14728,7 @@ export class SessionManager {
 		if (this.#released || this.#entriesReleased) return undefined;
 		const mask = this.storeMask();
 		const epoch = storeMaskEpoch(mask);
-		const source = this.#resumeRecordSource(compaction, this.#entries, this.#index.branchView(false), mask, epoch);
+		const source = this.#resumeRecordSource(compaction, this.#entries, this.#index.branchView(false), mask);
 		const record = buildResumeRecord(source);
 		return record && this.#attachableRecord(compaction, record, epoch);
 	}
@@ -14578,7 +14738,6 @@ export class SessionManager {
 		entries: readonly SessionEntry[],
 		path: readonly SessionEntry[],
 		mask: SessionStoreMask | null,
-		epoch: number,
 	): ResumeRecordSource {
 		const ruleIdentity = mask?.ruleIdentity ?? "off";
 		return {
@@ -14593,8 +14752,7 @@ export class SessionManager {
 				compaction.resumeLeftOut = leftOut;
 			},
 			holdsEveryEntry: this.#history === undefined,
-			maskChanged: (entry, source) =>
-				this.#recordSourceMaskChanged(entry, source === "copy", mask, epoch, compaction.id),
+			maskChanged: (entry, source) => this.#recordSourceMaskChanged(entry, source === "copy", mask, compaction.id),
 			baseProvenanceInvalid: base => {
 				if (!this.#journalProvenanceInvalid() && !this.#entryProvenanceInvalid(base)) return false;
 				if (this.#history) return this.#omitRestoredProvenance(compaction.id);
@@ -14687,6 +14845,7 @@ export class SessionManager {
 		}
 		// Owed before the read below, which can fail: a refused rewrite still owes it, and close writes it.
 		this.#oweRewrite();
+		this.#askedRevision = this.#wantedRevision;
 		// The file is written whole: the entries before the newest compaction's cut are read first, and their size
 		// marks drop with the rest.
 		if (this.#history) {
@@ -14755,7 +14914,6 @@ export class SessionManager {
 		const rewrite = patches.some(patch => this.#oversizedLines.has(patch.entryId));
 		if (!rewrite) {
 			const mask = this.storeMask();
-			const epoch = storeMaskEpoch(mask);
 			const journalInvalid = this.#journalProvenanceInvalid();
 			for (const { target } of changes) {
 				const entryInvalid = journalInvalid || this.#entryProvenanceInvalid(target);
@@ -14778,7 +14936,10 @@ export class SessionManager {
 						SessionManager.storeMaskPatchChecks.milliseconds += performance.now() - start;
 					}
 					if (!changed) {
-						this.#lineMaskEpochs.set(target, { epoch, wholeRevision: this.#provenanceWholeRevision });
+						this.#lineMaskEpochs.set(target, {
+							...this.#lineMask(mask),
+							wholeRevision: this.#provenanceWholeRevision,
+						});
 					}
 				}
 				this.#patchMasks.set(target, {

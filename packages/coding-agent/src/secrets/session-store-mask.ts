@@ -85,6 +85,7 @@ export class SessionStoreMask {
 	readonly ruleIdentity: string;
 	readonly #matcher: SessionStoreMatcher;
 	readonly #literals: SessionStoreMatcher;
+	readonly #holdsAllOf = new WeakMap<SessionStoreMask, boolean>();
 
 	constructor(
 		matcher: SessionStoreMatcher,
@@ -103,6 +104,16 @@ export class SessionStoreMask {
 	/** Replace every held secret in `text` with a marker. Throws rather than return text that may hold one. */
 	maskText(text: string): string {
 		return this.empty ? text : this.#matcher.mask(text);
+	}
+
+	/** {@link SessionStoreMatcher.holdsAllOf}, compared once for each pair of masks. */
+	holdsAllOf(other: SessionStoreMask): boolean {
+		let holds = this.#holdsAllOf.get(other);
+		if (holds === undefined) {
+			holds = this.#matcher.holdsAllOf(other.#matcher);
+			this.#holdsAllOf.set(other, holds);
+		}
+		return holds;
 	}
 
 	/** Search held literal values and their JSON-escaped forms only. Regex rules never scan reducer state text. */

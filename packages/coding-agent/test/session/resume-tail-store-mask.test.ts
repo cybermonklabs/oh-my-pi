@@ -13,10 +13,15 @@ import {
 	persistRetainPending,
 	toCodes,
 } from "@oh-my-pi/pi-coding-agent/hindsight/retain-entry";
+import { SessionStoreMask } from "@oh-my-pi/pi-coding-agent/secrets/session-store-mask";
 import { cfgSecretsMaskSessionStore } from "@oh-my-pi/pi-coding-agent/secrets/settings";
 import { systemPromptDigest } from "@oh-my-pi/pi-coding-agent/session/append-only-system-prompt";
 import { registerCarryRule } from "@oh-my-pi/pi-coding-agent/session/cold-entry-policy";
 import type { SessionStorageChunk } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
+import {
+	TOOL_RESULT_PRUNE_CUSTOM_TYPE,
+	toToolResultPruneData,
+} from "@oh-my-pi/pi-coding-agent/session/tool-result-prunes";
 import { sessionFactsReducer } from "@oh-my-pi/pi-coding-agent/session/open-facts";
 import { RESUME_RECORD_MAX_BYTES, readResumeRecord } from "@oh-my-pi/pi-coding-agent/session/resume-record";
 import type {
@@ -25,10 +30,15 @@ import type {
 	ResumeLeftOut,
 	ResumeRecord,
 } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { BlobStore } from "@oh-my-pi/pi-coding-agent/session/blob-store";
+import { maskSessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entry-mask";
 import { SessionManager, WRITE_CONFLICT_READ } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { persistedEntryText } from "@oh-my-pi/pi-coding-agent/session/session-persistence";
 import {
 	decodeReducerState,
 	encodeReducerState,
+	registerSessionReducer,
+	type SessionReducer,
 	sessionReducerIdentities,
 } from "@oh-my-pi/pi-coding-agent/session/session-reducers";
 import {
@@ -42,6 +52,7 @@ import { cfgProvidersCacheRetention } from "@oh-my-pi/pi-coding-agent/session/se
 import { storedPromptOfEntry } from "@oh-my-pi/pi-coding-agent/session/stored-system-prompt";
 import { answer, withoutCacheControl } from "../helpers/anthropic-gateway";
 import { todoReducer } from "@oh-my-pi/pi-coding-agent/tools/todo";
+import { blankToolResult } from "@oh-my-pi/pi-agent-core/compaction/pruning";
 import { isRecord, logger, stringifyDeepJson, TempDir } from "@oh-my-pi/pi-utils";
 import { plainYml, YML_MARKER } from "../helpers/masker-sources";
 import {
@@ -91,6 +102,23 @@ const generated = {
 };
 const requireAllStores = process.env.OMP_TEST_MEMORY_REQUIRE_ALL_STORES === "1";
 registerCarryRule(PADDING, "none");
+
+/** Holds an entry's text in its state, as a prune can blank an entry that a state has folded. */
+const newestResultReducer: SessionReducer<{ text: string }, string> = {
+	id: "test.store-mask.newest-result",
+	version: 1,
+	scope: "path",
+	retains: "the text of the newest tool result",
+	init: () => ({ text: "" }),
+	step(state, entry) {
+		if (entry.type !== "message" || entry.message.role !== "toolResult") return;
+		const block = entry.message.content[0];
+		if (block?.type === "text") state.text = block.text;
+	},
+	read: state => state.text,
+	validate: (state): state is { text: string } => isRecord(state) && typeof state.text === "string",
+};
+registerSessionReducer(newestResultReducer);
 
 // Each reported count comes from an exercised generated session, not a predicted pass rate.
 afterAll(() => {
@@ -164,6 +192,62 @@ async function refreshMaskSources(dir: TempDir, content: string): Promise<void> 
 
 async function joinMask(dir: TempDir, value = JOINED): Promise<void> {
 	await refreshMaskSources(dir, `${plainYml(SECRET)}\n${plainYml(value)}\n`);
+}
+
+/** The path of a secret file as a pod mounts one: a `_FILE` variable names it, and its value changes in place. */
+function tokenFile(dir: TempDir): string {
+	const file = dir.join("pod-token");
+	process.env.STORE_MASK_TEST_TOKEN_FILE = file;
+	cleanup.push(() => {
+		delete process.env.STORE_MASK_TEST_TOKEN_FILE;
+	});
+	fs.writeFileSync(file, token(0));
+	return file;
+}
+
+function token(change: number): string {
+	return `synthetic-pod-token-${change}-7f3a90`;
+}
+
+/** Give the file at `file` its value number `change`, 48 minutes of session time after the one before. */
+async function changeToken(file: string, change: number): Promise<void> {
+	fs.writeFileSync(file, token(change));
+	await Promise.resolve();
+	setSystemTime(new Date(Date.now() + 48 * 60_000));
+}
+
+function appendResult(manager: SessionManager, name: string, text: string): string {
+	return manager.appendMessage({
+		role: "toolResult",
+		toolCallId: name,
+		toolName: "read",
+		content: [{ type: "text", text }],
+		details: { note: `${name} read with ${SECRET}` },
+		isError: false,
+		timestamp: Date.now(),
+	});
+}
+
+/** Blank the tool result `id` as a per-turn prune pass does: in place, with a record of it appended. */
+function prune(manager: SessionManager, id: string): void {
+	const entry = manager.getEntry(id);
+	if (entry?.type !== "message" || entry.message.role !== "toolResult") throw new Error("Expected a tool result");
+	const prunedAt = Date.now();
+	blankToolResult(entry.message, "pruned", prunedAt);
+	manager.appendCustomEntry(
+		TOOL_RESULT_PRUNE_CUSTOM_TYPE,
+		toToolResultPruneData([{ entryId: id, notice: "pruned", prunedAt }]),
+	);
+}
+
+/** Elide the tool result `id` as a shake pass does: in place first, then by a patch. */
+async function elide(manager: SessionManager, id: string): Promise<void> {
+	const content = [{ type: "text" as const, text: "elided" }];
+	manager.updateEntryBody(id, entry => {
+		if (entry.type !== "message" || entry.message.role !== "toolResult") throw new Error("Expected a tool result");
+		entry.message.content = content;
+	});
+	await manager.patchEntries([{ entryId: id, message: { content } }]);
 }
 
 function omissions(): number {
@@ -573,6 +657,261 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 				generated.persistentOmissions += 3;
 			}, 120_000);
 		}
+
+		it("keeps every record while a secret file changes its value every 48 minutes, over entries masked, patched, elided and pruned since, in a whole and in a partly opened session", async () => {
+			const dir = directory();
+			const configuration = await settings(dir);
+			const file = tokenFile(dir);
+			const data = await seed(dir, configuration, { record: false });
+			const store = await seededStore(kind.kind, kind.url, data.bytes);
+			let manager = await openManager(store.target, store.storage, dir, configuration);
+			const logged = logs();
+			const since = omissions();
+			const ids: string[] = [];
+			for (let change = 1; change <= 6; change++) {
+				if (change === 5) {
+					await manager.close();
+					manager = await openManager(store.target, store.storage, dir, configuration);
+					expect(manager.isHistoryLoaded()).toBe(false);
+				}
+				manager.appendMessage(user(`the token is ${token(change - 1)}`));
+				const elided = appendResult(manager, `elided-${change}`, `long output ${token(change - 1)}`);
+				const pruned = appendResult(manager, `pruned-${change}`, `stale output ${token(change - 1)}`);
+				await manager.flush();
+				await changeToken(file, change);
+				await elide(manager, elided);
+				prune(manager, pruned);
+				const kept = manager.appendMessage(user(`kept at change ${change}`));
+				const id = await manager.appendCompactionBuilt(`summary with ${token(change)}`, undefined, kept, 100);
+				if (!id) throw new Error("Expected a compaction");
+				ids.push(id);
+				await manager.patchEntries([{ entryId: id, entry: { tokensAfter: 50 + change } }]);
+			}
+			await manager.flush();
+			const stored = (await store.storage.readText(store.target))!;
+			expect(ids.map(id => record(stored, id).resume !== undefined)).toEqual(ids.map(() => true));
+			expect(omissions()).toBe(since);
+			const tokens = [0, 1, 2, 3, 4, 5, 6].map(token);
+			noRaw(stored, tokens);
+			noRawRecords(stored, tokens);
+			for (const log of logged) noRaw(log.mock.calls, tokens);
+			await manager.close();
+			await fullParity(store.target, store.storage, dir, configuration, false);
+		}, 120_000);
+
+		it("makes the stored line of an unchanged entry again from the mask it was written under, after the mask changed", async () => {
+			const dir = directory();
+			const configuration = await settings(dir);
+			const file = tokenFile(dir);
+			const data = await seed(dir, configuration, { record: false });
+			const store = await seededStore(kind.kind, kind.url, data.bytes);
+			const manager = await openManager(store.target, store.storage, dir, configuration);
+			const written: { id: string; mask: ReturnType<SessionManager["storeMask"]> }[] = [];
+			for (let change = 1; change <= 3; change++) {
+				const ids = [
+					manager.appendMessage(user(`the token is ${token(change - 1)}`)),
+					appendResult(manager, `read-${change}`, `output ${token(change - 1)}`),
+					manager.appendCustomEntry("user_todo_edit", { phases: [{ name: token(change - 1), tasks: [] }] }),
+				];
+				await manager.flush();
+				for (const id of ids) written.push({ id, mask: manager.storeMask() });
+				await changeToken(file, change);
+			}
+			const lines = new Map(
+				(await store.storage.readText(store.target))!
+					.split("\n")
+					.filter(Boolean)
+					.map(line => [(JSON.parse(line) as { id?: string }).id, line]),
+			);
+			const blobs = new BlobStore(dir.join("blobs"));
+			for (const { id, mask } of written) {
+				const line = persistedEntryText(maskSessionEntry(manager.getEntry(id)!, mask), blobs);
+				expect(Bun.hash(line)).toBe(Bun.hash(lines.get(id)!));
+			}
+			expect(new Set(written.map(({ mask }) => mask)).size).toBe(3);
+		}, 120_000);
+
+		for (const rewrite of [false, true]) {
+			it(`keeps the record over a pruned entry whose stored line holds a value that joins the mask later, with the value in no record and no state${rewrite ? ", after a whole rewrite too" : ""}`, async () => {
+				const dir = directory();
+				const configuration = await settings(dir);
+				const data = await seed(dir, configuration, { record: false });
+				const store = await seededStore(kind.kind, kind.url, data.bytes);
+				const manager = await openManager(store.target, store.storage, dir, configuration);
+				const blanked = appendResult(manager, "blanked", `raw output ${JOINED}`);
+				const before = manager.appendMessage(user("kept before the prune"));
+				const folded = manager.appendCompaction("summary before the prune", undefined, before, 100);
+				await manager.flush();
+				const base = record((await store.storage.readText(store.target))!, folded).resume!;
+				expect(JSON.stringify(decodeReducerState(base.reducers, newestResultReducer.id))).toContain(JOINED);
+				prune(manager, blanked);
+				await manager.flush();
+				await joinMask(dir);
+				const kept = manager.appendMessage(user("kept after the value joined"));
+				const id = manager.appendCompaction("summary after the value joined", undefined, kept, 100);
+				await manager.flush();
+				if (rewrite) await manager.rewriteEntries();
+				const stored = (await store.storage.readText(store.target))!;
+				const resume = record(stored, id).resume!;
+				expect(resume).toBeDefined();
+				noRaw(resume, [JOINED]);
+				for (const state of Object.keys(resume.reducers.states)) {
+					noRaw(decodeReducerState(resume.reducers, state), [JOINED]);
+				}
+				// Only a rewrite changes a stored line: the pruned entry's keeps the value until then.
+				if (rewrite) {
+					noRaw(stored, [JOINED]);
+					noRawRecords(stored, [JOINED]);
+				} else {
+					expect(stored).toContain(JOINED);
+				}
+				expect(manager.readReducer(newestResultReducer)).toBe("pruned");
+				await manager.close();
+				const partial = await fullParity(store.target, store.storage, dir, configuration, false);
+				expect(partial.readReducer(newestResultReducer)).toBe("pruned");
+			}, 120_000);
+		}
+
+		for (const joins of [false, true]) {
+			it(`${joins ? "drops" : "keeps"} the record this process built in a whole rewrite after the mask changed, where a value it folded ${joins ? "joined" : "did not join"}`, async () => {
+				const dir = directory();
+				const configuration = await settings(dir);
+				const file = tokenFile(dir);
+				const data = await seed(dir, configuration, { record: false });
+				const store = await seededStore(kind.kind, kind.url, data.bytes);
+				const manager = await openManager(store.target, store.storage, dir, configuration);
+				manager.appendMessage(user("holds no secret under either mask"));
+				appendResult(manager, "folded", `output ${token(0)} and ${JOINED}`);
+				const kept = manager.appendMessage(user("kept"));
+				const id = manager.appendCompaction("summary", undefined, kept, 100);
+				await manager.flush();
+				const built = record((await store.storage.readText(store.target))!, id).resume!;
+				expect(JSON.stringify(decodeReducerState(built.reducers, newestResultReducer.id))).toContain(JOINED);
+				if (joins) await joinMask(dir);
+				else await changeToken(file, 1);
+				const before = { ...SessionManager.storeMaskRecordOmissions };
+				await manager.rewriteEntries();
+				const stored = (await store.storage.readText(store.target))!;
+				expect(record(stored, id).resume !== undefined).toBe(!joins);
+				expect(SessionManager.storeMaskRecordOmissions["rewrite-epoch"] - before["rewrite-epoch"]).toBe(
+					joins ? 1 : 0,
+				);
+				const secrets = joins ? [JOINED] : [token(0), token(1)];
+				noRaw(stored, secrets);
+				noRawRecords(stored, secrets);
+				await manager.close();
+				await fullParity(store.target, store.storage, dir, configuration, joins);
+			}, 120_000);
+		}
+
+		it("masks no entry twice in a whole rewrite after a secret took a new value, except those that hold a secret", async () => {
+			const maskings = async (plain: number) => {
+				const dir = directory();
+				const configuration = await settings(dir);
+				const file = tokenFile(dir);
+				const data = await seed(dir, configuration, { record: false });
+				const store = await seededStore(kind.kind, kind.url, data.bytes);
+				const manager = await openManager(store.target, store.storage, dir, configuration);
+				for (let n = 0; n < plain; n++) manager.appendMessage(user(`holds no secret ${n}`));
+				manager.appendMessage(user(`the token is ${token(0)}`));
+				const kept = manager.appendMessage(user("kept"));
+				const id = manager.appendCompaction("summary", undefined, kept, 100);
+				await manager.rewriteEntries();
+				const calls = vi.spyOn(SessionStoreMask.prototype, "maskText");
+				await manager.rewriteEntries();
+				const unchanged = calls.mock.calls.length;
+				await changeToken(file, 1);
+				calls.mockClear();
+				await manager.rewriteEntries();
+				const changed = calls.mock.calls.length;
+				calls.mockRestore();
+				expect(record((await store.storage.readText(store.target))!, id).resume).toBeDefined();
+				await manager.close();
+				return { unchanged, more: changed - unchanged };
+			};
+			const few = await maskings(20);
+			const many = await maskings(220);
+			expect(many.unchanged - few.unchanged).toBeGreaterThanOrEqual(200);
+			expect(few.more).toBeGreaterThan(0);
+			expect(many.more).toBe(few.more);
+		}, 120_000);
+
+		it("leaves the record out under another agent directory's mask, which holds fewer values than the one an entry was written under", async () => {
+			const dir = directory();
+			const configuration = await settings(dir);
+			const data = await seed(dir, configuration, { record: false });
+			const store = await seededStore(kind.kind, kind.url, data.bytes);
+			const manager = await openManager(store.target, store.storage, dir, configuration);
+			manager.appendMessage(user(`written with ${SECRET}`));
+			await manager.flush();
+			const rules = manager.storeMask()!.ruleIdentity;
+			bind(manager, directory(), configuration);
+			expect(manager.storeMask()!.ruleIdentity).toBe(rules);
+			const before = SessionManager.storeMaskRecordOmissions["written-entry-epoch"];
+			const kept = manager.appendMessage(user("kept"));
+			const id = manager.appendCompaction("summary", undefined, kept, 100);
+			await manager.flush();
+			expect(record((await store.storage.readText(store.target))!, id).resume).toBeUndefined();
+			expect(SessionManager.storeMaskRecordOmissions["written-entry-epoch"]).toBe(before + 1);
+			await manager.close();
+			await fullParity(store.target, store.storage, dir, configuration, true);
+		}, 120_000);
+
+		it("leaves the record out where the mask an entry was written under throws, and still writes the session whole", async () => {
+			const dir = directory();
+			const configuration = await settings(dir);
+			const file = tokenFile(dir);
+			const data = await seed(dir, configuration, { record: false });
+			const store = await seededStore(kind.kind, kind.url, data.bytes);
+			const manager = await openManager(store.target, store.storage, dir, configuration);
+			manager.appendMessage(user(`the token is ${token(0)}`));
+			await manager.flush();
+			const old = manager.storeMask()!;
+			await changeToken(file, 1);
+			vi.spyOn(old, "maskText").mockImplementation(() => {
+				throw new Error(`cannot mask ${token(0)}`);
+			});
+			const logged = logs();
+			const before = SessionManager.storeMaskRecordOmissions["written-entry-epoch"];
+			const kept = manager.appendMessage(user("kept"));
+			const id = manager.appendCompaction("summary", undefined, kept, 100);
+			await manager.flush();
+			expect(record((await store.storage.readText(store.target))!, id).resume).toBeUndefined();
+			expect(SessionManager.storeMaskRecordOmissions["written-entry-epoch"]).toBe(before + 1);
+			await manager.rewriteEntries();
+			noRaw((await store.storage.readText(store.target))!, [token(0), token(1)]);
+			for (const log of logged) noRaw(log.mock.calls, [token(0), token(1)]);
+			await manager.close();
+			await fullParity(store.target, store.storage, dir, configuration, true);
+		}, 120_000);
+
+		it("holds the masks of the entries since the last compaction, and none once their entries passed a build", async () => {
+			const dir = directory();
+			const configuration = await settings(dir);
+			const file = tokenFile(dir);
+			const data = await seed(dir, configuration, { record: false });
+			const store = await seededStore(kind.kind, kind.url, data.bytes);
+			const manager = await openManager(store.target, store.storage, dir, configuration);
+			const masks: WeakRef<object>[] = [];
+			for (let change = 1; change <= 6; change++) {
+				manager.appendMessage(user(`the token is ${token(change - 1)}`));
+				await manager.flush();
+				masks.push(new WeakRef(manager.storeMask()!));
+				await changeToken(file, change);
+			}
+			const held = async () => {
+				// A `deref` keeps its target until the turn of the event loop ends.
+				await new Promise<void>(resolve => setImmediate(resolve));
+				Bun.gc(true);
+				return masks.filter(mask => mask.deref() !== undefined).length;
+			};
+			expect(await held()).toBe(6);
+			const kept = manager.appendMessage(user("kept"));
+			manager.appendCompaction("summary", undefined, kept, 100);
+			await manager.flush();
+			// The collector scans the stack conservatively, so one mask can outlive its last reference.
+			expect(await held()).toBeLessThanOrEqual(1);
+		}, 120_000);
 
 		it("writes a fresh partial-resume record after an explicit full rewrite masks the old raw lines", async () => {
 			const dir = directory();
@@ -1424,6 +1763,47 @@ for (const kind of MEMORY_STORES.filter(store => store.kind !== "redis")) {
 			await manager.close();
 			await fullParity(file, store.storage, dir, configuration, false);
 		}, 120_000);
+
+		for (const holder of ["left", "entered"] as const) {
+			it(`drops the record this process built where a move to another project changes a line it folded, with the value held only by the project ${holder}`, async () => {
+				const dir = directory();
+				const configuration = await settings(dir);
+				const data = await seed(dir, configuration, { record: false });
+				const store = await seededStore(kind.kind, kind.url, data.bytes);
+				const manager = await openManager(store.target, store.storage, dir, configuration);
+				const destination = dir.join("moved-cwd");
+				const holding = holder === "left" ? manager.getCwd() : destination;
+				await Bun.write(path.join(holding, ".omp", "secrets.yml"), plainYml(JOINED));
+				await Promise.resolve();
+				setSystemTime(new Date(Date.now() + 60_001));
+				manager.appendMessage({
+					role: "toolResult",
+					toolCallId: "moved",
+					toolName: "read",
+					content: [{ type: "text", text: `output ${JOINED}` }],
+					isError: false,
+					timestamp: Date.now(),
+				});
+				const kept = manager.appendMessage(user("kept before the move"));
+				const id = manager.appendCompaction("summary before the move", undefined, kept, 100);
+				await manager.flush();
+				const written = (await store.storage.readText(store.target))!;
+				expect(written.includes(JOINED)).toBe(holder === "entered");
+				expect(record(written, id).resume).toBeDefined();
+				const before = SessionManager.storeMaskRecordOmissions["rewrite-epoch"];
+				// Keep SQL's disposable session key tree inside its own namespace.
+				await manager.moveTo(destination, path.join(path.dirname(store.target), "moved"));
+				const file = manager.getSessionFile()!;
+				const rewritten = (await store.storage.readText(file))!;
+				expect(record(rewritten, id).resume).toBeUndefined();
+				expect(SessionManager.storeMaskRecordOmissions["rewrite-epoch"]).toBe(before + 1);
+				await manager.close();
+				const reopened = await fullParity(file, store.storage, dir, configuration, true);
+				expect(reopened.readReducer(newestResultReducer)).toBe(
+					`output ${holder === "left" ? JOINED : "[REDACTED:secrets.yml:project#1]"}`,
+				);
+			}, 120_000);
+		}
 
 		it("lazy moveTo drops a pre-move compaction record on materialization, writes a fresh post-move record, stores no raw values, and keeps full-open parity", async () => {
 			const dir = directory();

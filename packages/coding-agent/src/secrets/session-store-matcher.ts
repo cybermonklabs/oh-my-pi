@@ -39,6 +39,12 @@ export interface MarkedRegex {
 export interface SessionStoreMatcher {
 	/** `text` with every held value replaced by a marker. Throws rather than return text that may hold one. */
 	mask(text: string): string;
+	/**
+	 * Whether `other` leaves each text as it is that this matcher leaves as it is: this one holds every literal and regex
+	 * of `other`, and both know the same markers. A marker that one alone knows hides a value inside it from that one,
+	 * and ends the text that its regexes read.
+	 */
+	holdsAllOf(other: SessionStoreMatcher): boolean;
 }
 
 interface Span {
@@ -206,6 +212,14 @@ class UnionMatcher implements SessionStoreMatcher {
 			current = next;
 		}
 		throw new Error("Session store masking did not settle");
+	}
+
+	holdsAllOf(other: SessionStoreMatcher): boolean {
+		if (!(other instanceof UnionMatcher) || this.#markers.size !== other.#markers.size) return false;
+		for (const marker of other.#markers) if (!this.#markers.has(marker)) return false;
+		for (const literal of other.#markerOf.keys()) if (!this.#markerOf.has(literal)) return false;
+		const regexes = new Set(this.#regexes.map(({ regex }) => String(regex)));
+		return other.#regexes.every(({ regex }) => regexes.has(String(regex)));
 	}
 
 	#pass(text: string): string {

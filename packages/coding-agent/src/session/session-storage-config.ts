@@ -59,16 +59,14 @@ const SESSION_STORAGE_SETTING = cfgSessionStorage.id;
 const SESSION_SQL_DSN_FILE_SETTING = cfgSessionSqlDsnFile.id;
 
 // Bun opens every connection in a pool on its first query. More than one lets
-// a separate-path append proceed while a rename holds its transaction. A round
-// trip to the session store costs about 32 ms from a session pod, and a
-// process's busy sessions write on these connections. In a test with 24 busy
-// subagents writing, ten revives of parked ones took 1.6 to 14.5 s from the
-// message to the agent's turn with two connections (two runs), the later ones
-// taking longer, and 1.1 to 1.6 s with four (one run). The store's poolers
-// share a budget of 10,000 client connections, so four a process, not Bun's
-// default ten, keeps the fleet well inside it. Keep the heartbeat's connection
-// alive through its next interval, with one interval of slack for delayed
-// work. An unused spare can still close.
+// a separate-path append proceed while a rename holds its transaction. Every
+// omp process takes this many client connections of the store's poolers, whose
+// limit a whole fleet shares, so it is the smallest number that does so. It has
+// a price: a process's busy sessions write on these connections, and beside 24
+// busy subagents a parked one starts its turn later than with four. Raise it
+// only with the poolers' limits. Keep the heartbeat's connection alive through
+// its next interval, with one interval of slack for delayed work. An unused
+// spare can still close.
 //
 // No connection-level setting is sent: PgBouncer before 1.26 in transaction
 // mode refuses a `search_path` startup parameter, and a transaction-mode pool
@@ -77,7 +75,7 @@ const SESSION_SQL_DSN_FILE_SETTING = cfgSessionSqlDsnFile.id;
 // `SET LOCAL` every session setting the store depends on, `search_path`
 // included (see sql-session-postgres-settings.ts), which the pool keeps within
 // that transaction.
-export const SESSION_SQL_POOL_MAX = 4;
+export const SESSION_SQL_POOL_MAX = 2;
 const SESSION_SQL_POOL_IDLE_TIMEOUT_SECONDS = (2 * SESSION_LEASE_HEARTBEAT_MS) / 1000;
 
 /** A session-storage configuration the process refuses to start with. */

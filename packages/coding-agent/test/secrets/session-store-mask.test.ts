@@ -7,6 +7,8 @@ import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import { loadSecretsFile } from "@oh-my-pi/pi-coding-agent/secrets/secrets-file";
 import * as storeMask from "@oh-my-pi/pi-coding-agent/secrets/session-store-mask";
 import * as storeMatcher from "@oh-my-pi/pi-coding-agent/secrets/session-store-matcher";
+import { maskSessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entry-mask";
+import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { StreamRedactor } from "@oh-my-pi/pi-coding-agent/stream/redactor";
@@ -940,5 +942,138 @@ describe("K31: a masker build that throws", () => {
 		// The next call builds again and masks the old value and the new one.
 		expect(masker.snapshot(cwd).maskText(`${first} ${second}`)).toBe("[REDACTED:env:A_TOKEN] [REDACTED:env:B_TOKEN]");
 		expect(failures()).toEqual([firstFailure, refreshFailure]);
+	});
+});
+
+/** Deterministic PRNG (mulberry32), so a failing pair of masks is the same on every run. */
+function mulberry32(seed: number): () => number {
+	let state = seed;
+	return () => {
+		state = (state + 0x6d2b79f5) | 0;
+		let mixed = Math.imul(state ^ (state >>> 15), 1 | state);
+		mixed = (mixed + Math.imul(mixed ^ (mixed >>> 7), 61 | mixed)) ^ mixed;
+		return ((mixed ^ (mixed >>> 14)) >>> 0) / 4_294_967_296;
+	};
+}
+
+describe("a mask that holds all of another", () => {
+	it("leaves an entry as it is only where the other does, over random masks and lines", () => {
+		const random = mulberry32(0x7923);
+		const pick = <T>(from: readonly T[]): T => from[Math.floor(random() * from.length)]!;
+		const some = <T>(from: readonly T[], chance: number): T[] => from.filter(() => random() < chance);
+		const markers = ["env:A", "env:B", "file:C", "secrets.yml:global#1"].map(
+			label => `${storeMatcher.MARKER_PREFIX}${label}]`,
+		);
+		// Values inside values, values that JSON text holds escaped, and values that a marker's text holds.
+		const values = [
+			"alpha",
+			"alphabet",
+			"phab",
+			'say "alpha"',
+			"back\\slash",
+			"two\nlines",
+			"REDACTED",
+			"file:C",
+			"[RED",
+			"C] tail",
+		];
+		const regexes = [/^beta/g, /beta$/g, /gam+a/g, /GAMMA/gi, /(?<=:)A/g];
+		const fragments = [
+			...values,
+			...values.map(jsonEscaped),
+			...markers,
+			"beta",
+			"gamma",
+			"gamma ".toUpperCase(),
+			"plain",
+			" ",
+			"\n",
+		];
+		interface Parts {
+			literals: Map<string, string>;
+			regexes: storeMatcher.MarkedRegex[];
+		}
+		const maskOf = ({ literals, regexes: held }: Parts) => {
+			const matcher = storeMatcher.buildSessionStoreMatcher(literals, held);
+			return new storeMask.SessionStoreMask(matcher, matcher, [], literals.size + held.length === 0, "on:rules");
+		};
+		const withValue = (literals: Map<string, string>, value: string, marker: string) => {
+			literals.set(value, marker);
+			if (!literals.has(jsonEscaped(value))) literals.set(jsonEscaped(value), marker);
+		};
+		const drawn = (chance: number): Parts => {
+			const literals = new Map<string, string>();
+			for (const value of some(values, chance)) withValue(literals, value, pick(markers));
+			return { literals, regexes: some(regexes, chance / 2).map(regex => ({ regex, marker: pick(markers) })) };
+		};
+		const seen = { holds: 0, leftAlone: 0, leftAloneWithMarker: 0 };
+		/** Pairs that lack one thing and where that made the answers differ, by what the larger mask lacks or adds. */
+		const differs = { value: 0, regex: 0, marker: 0 };
+		for (let pair = 0; pair < 6000; pair++) {
+			const small = drawn(0.35);
+			const large: Parts = { literals: new Map(small.literals), regexes: [...small.regexes] };
+			const known = [...new Set([...small.literals.values(), ...small.regexes.map(({ marker }) => marker)])];
+			const kind = pick(["more values", "a value less", "a regex less", "a marker more"] as const);
+			if (kind === "a marker more") {
+				withValue(large.literals, `only-large-${pair}`, pick(markers));
+			} else if (known.length > 0) {
+				for (const value of some(values, 0.2)) {
+					if (!large.literals.has(value)) withValue(large.literals, value, pick(known));
+				}
+			}
+			if (kind === "a value less" && small.literals.size > 0)
+				large.literals.delete(pick([...small.literals.keys()]));
+			if (kind === "a regex less") large.regexes.splice(Math.floor(random() * large.regexes.length), 1);
+			const older = maskOf(small);
+			const present = maskOf(large);
+			const holds = present.holdsAllOf(older);
+			if (holds) seen.holds++;
+			for (let line = 0; line < 6; line++) {
+				const text = Array.from({ length: 1 + Math.floor(random() * 4) }, () => pick(fragments)).join("");
+				const entry: SessionEntry = {
+					type: "custom",
+					id: "entry",
+					parentId: null,
+					timestamp: "2026-11-01T00:00:00.000Z",
+					customType: "test.line",
+					data: { text, nested: [{ json: JSON.stringify({ text }) }] },
+				};
+				if (maskSessionEntry(entry, present) !== entry) continue;
+				const same = maskSessionEntry(entry, older) === entry;
+				if (holds) {
+					expect({ text, small, large, same }).toEqual({ text, small, large, same: true });
+					seen.leftAlone++;
+					if (markers.some(marker => text.includes(marker))) seen.leftAloneWithMarker++;
+				} else if (!same) {
+					if (kind === "a value less") differs.value++;
+					if (kind === "a regex less") differs.regex++;
+					if (kind === "a marker more") differs.marker++;
+				}
+			}
+		}
+		// Each part of the comparison is needed: without it, a quick answer would have been wrong this often.
+		expect(Math.min(...Object.values(differs))).toBeGreaterThan(10);
+		expect(seen.holds).toBeGreaterThan(1000);
+		expect(seen.leftAlone).toBeGreaterThan(1000);
+		expect(seen.leftAloneWithMarker).toBeGreaterThan(100);
+	});
+
+	it("is what a mask is to the one before a secret file took a new value, and not to one of another agent directory", async () => {
+		const secretFile = await writeFile("rotating-token", FILE_VALUE);
+		const masker = maskerFor({ EXAMPLE_TOKEN_FILE: secretFile, SERVICE_API_KEY: ENV_VALUE });
+		const before = masker.snapshot(cwd);
+		await writeFile("rotating-token", "file-held-value-9012");
+		await nextRun();
+		clock += MINUTE;
+		const after = masker.snapshot(cwd);
+		expect(after).not.toBe(before);
+		expect(after.holdsAllOf(before)).toBe(true);
+		expect(before.holdsAllOf(after)).toBe(false);
+		const other = new storeMask.SessionStoreMasker({
+			env: () => ({ EXAMPLE_TOKEN_FILE: secretFile }),
+			agentDir: path.join(root, "other-agent"),
+			now: () => clock,
+		});
+		expect(other.snapshot(cwd).holdsAllOf(after)).toBe(false);
 	});
 });
