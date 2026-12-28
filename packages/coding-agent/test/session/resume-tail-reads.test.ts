@@ -10,6 +10,7 @@
  * Runs on SQLite always, and on PostgreSQL when `OMP_TEST_SQL_POSTGRES_URL` names a throwaway database.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it, setSystemTime, vi } from "bun:test";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -383,6 +384,25 @@ interface Case {
 	session: GeneratedSession;
 	/** The open reads from the newest compaction on. */
 	partial: boolean;
+	/** The resume masks its store. */
+	masked?: true;
+}
+
+/** Masks what `manager` stores, and gives the secret file `file` a new value 48 minutes of session time after its last. */
+function withChangingSecret(file: string, agentDir: string): (manager: SessionManager) => () => Promise<void> {
+	return manager => {
+		let change = 0;
+		const value = () => `synthetic-pod-token-${change}-7f3a90`;
+		fs.writeFileSync(file, value());
+		manager.setStoreMasking({ enabled: () => true, agentDir });
+		return async () => {
+			manager.appendMessage(user(`the token is ${value()}`));
+			await manager.flush();
+			change++;
+			fs.writeFileSync(file, value());
+			setSystemTime(new Date(Date.now() + 48 * 60_000));
+		};
+	};
 }
 
 /** The first window back from the end that holds the line at `offset` of a session of `size` bytes. */
@@ -413,6 +433,25 @@ describe("c-resume-reads: what a resume reads of the store", () => {
 				session: await generatePromptedSession(at(name), bytes, { every: 8 * MiB, lastBefore: 300 * KiB }),
 				partial: true,
 			});
+		}
+		const changing = at("changing-secret");
+		fs.mkdirSync(changing, { recursive: true });
+		process.env.READS_TEST_TOKEN_FILE = path.join(changing, "pod-token");
+		// A record from a clock ahead of the resume's is refused.
+		setSystemTime(new Date(Date.now() - 24 * 60 * 60_000));
+		try {
+			cases.push({
+				name: "4 MB with a secret file that changes before each compaction",
+				session: await generatePromptedSession(changing, 4 * MiB, {
+					every: 512 * KiB,
+					lastBefore: 300 * KiB,
+					attach: withChangingSecret(process.env.READS_TEST_TOKEN_FILE, changing),
+				}),
+				partial: true,
+				masked: true,
+			});
+		} finally {
+			setSystemTime();
 		}
 		const fallback = (name: string, session: GeneratedSession) => cases.push({ name, session, partial: false });
 		fallback("no compaction", await generateSession(at("none"), 1.5 * MiB));
@@ -457,6 +496,7 @@ describe("c-resume-reads: what a resume reads of the store", () => {
 	}, TIMEOUT);
 
 	afterAll(() => {
+		delete process.env.READS_TEST_TOKEN_FILE;
 		root?.removeSync();
 	});
 
@@ -659,6 +699,11 @@ describe("c-resume-reads: what a resume reads of the store", () => {
 						if (item.partial) {
 							opened = await openAgentSession(target, path.dirname(item.session.file), reader, {
 								...PROMPTED_OPTIONS,
+								settings: Settings.isolated({
+									"compaction.enabled": false,
+									"retry.enabled": false,
+									"secrets.maskSessionStore": item.masked === true,
+								}),
 								sessionManager: manager,
 							});
 							capture("SDK");
@@ -701,9 +746,13 @@ describe("c-resume-reads: what a resume reads of the store", () => {
 								`${adapter} | ${item.name} bound | tail ${tail} + window ${window} = ${tail + window} bytes | ${bytes} bytes read, ${bytes - openBytes} of them after the open | stored prompt's line ${promptBytes} bytes at ${prompt.offset}, cut at ${cut.offset}`,
 							);
 							const fromCut = entries.slice(entries.findIndex(entry => entry.id === item.session.cut));
+							const withRecord = entries.filter(
+								entry => entry.type === "compaction" && entry.resume !== undefined,
+							);
 							observed.push({
 								name: item.name,
 								took,
+								compactionsWithRecord: withRecord.map(entry => entry.id),
 								bytesWithinTailAndWindow: bytes <= tail + window,
 								// Also the parts the window's start and the cut fall in, the header's slice and the prompt's.
 								rowsWithinTailAndWindow: rows <= Math.ceil((tail + window) / PART_BYTES) + 4,
@@ -715,6 +764,7 @@ describe("c-resume-reads: what a resume reads of the store", () => {
 							expected.push({
 								name: item.name,
 								took: "partial",
+								compactionsWithRecord: item.session.compactions,
 								bytesWithinTailAndWindow: true,
 								rowsWithinTailAndWindow: true,
 								// The plugins' skill folders have start-up read the stored prompt's line, inside the bound above.

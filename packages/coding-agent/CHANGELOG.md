@@ -250,6 +250,7 @@
 - Importing memory-recall helpers no longer fails during session-module initialization.
 - Resuming sessions follows continuations whose headers exceed the 4 KiB listing prefix.
 - Sessions using `secrets.maskSessionStore` resume partially under a stable mask without copying newly masked values into new resume records.
+- With `secrets.maskSessionStore` on, a secret file that takes a new value no longer costs each later compaction its resume record: the record is left out only where the new mask would store an entry differently, so a session with rotating tokens resumes from its newest compaction again.
 - Resume records without a store-mask rule identity are refused with masking on or off; the session reads its full transcript until a new compaction writes a checked record.
 - Copied and forked sessions omit unusable resume records from the source session.
 - Fixed the browser extension opening multiple connections at startup and reconnecting after saving its browser id, which could make newly opened tabs disappear

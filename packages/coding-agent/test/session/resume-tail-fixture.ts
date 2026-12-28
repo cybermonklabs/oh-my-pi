@@ -300,18 +300,26 @@ export interface GeneratedSession {
  * request and reply messages of about 3.9 KB each, a compaction every `every` bytes (8 MiB) and the last one
  * `lastBefore` bytes (300 KB) before the end, each keeping the entries of the last 100 KB. With `lastBefore`
  * undefined, no compaction comes after the first `every` bytes; with `every` undefined, there is none. With `manager`,
- * the session goes on from what that manager holds.
+ * the session goes on from what that manager holds. `attach` gets the manager before it writes; what it returns runs
+ * before each compaction.
  */
 export async function generateSession(
 	dir: string,
 	bytes: number,
-	options: { every?: number; lastBefore?: number; firstAt?: number; manager?: SessionManager } = {},
+	options: {
+		every?: number;
+		lastBefore?: number;
+		firstAt?: number;
+		manager?: SessionManager;
+		attach?: (manager: SessionManager) => () => Promise<void>;
+	} = {},
 ): Promise<GeneratedSession> {
 	await declareResumeExtensions(dir);
 	const every = options.every;
 	const lastBefore = options.lastBefore;
 	const manager =
 		options.manager ?? SessionManager.create(dir, dir, new FileSessionStorage(), { suppressBreadcrumb: true });
+	const beforeCompaction = options.attach?.(manager);
 	manager.appendModelChange("anthropic/claude-opus-5-5");
 	await manager.ensureOnDisk();
 	const file = manager.getSessionFile()!;
@@ -334,11 +342,13 @@ export async function generateSession(
 		const message = n % 2 === 0 ? user(filler(n, 3800)) : assistant(filler(n, 3700), "anthropic");
 		offsets.push({ id: manager.appendMessage(message), at });
 		if (nextCompaction !== undefined && size() >= nextCompaction) {
+			if (beforeCompaction) await beforeCompaction();
 			compact();
 			nextCompaction = every === undefined ? undefined : nextCompaction + every;
 		}
 		if (!last && lastBefore !== undefined && size() >= bytes - lastBefore) {
 			last = true;
+			if (beforeCompaction) await beforeCompaction();
 			compact();
 			nextCompaction = undefined;
 		}
@@ -357,7 +367,7 @@ export const PROMPTED_OPTIONS: Partial<CreateAgentSessionOptions> = {
 export async function generatePromptedSession(
 	dir: string,
 	bytes: number,
-	options: { every?: number; lastBefore?: number },
+	options: Pick<NonNullable<Parameters<typeof generateSession>[2]>, "every" | "lastBefore" | "attach">,
 ): Promise<GeneratedSession> {
 	const storage = new FileSessionStorage();
 	const created = SessionManager.create(dir, dir, storage, { suppressBreadcrumb: true });

@@ -1381,6 +1381,19 @@ interface EntryMaskProvenance {
 	readonly pendingWholeToken?: WholeWriteToken;
 }
 
+/** The mask a line was written under, its epoch, and the working directory whose secrets it holds. */
+interface LineMask {
+	readonly epoch: StoreMaskEpoch;
+	readonly cwd: string;
+	/**
+	 * Holds secret values: it stays in memory, in no log, error text, stored or serialized value, and is collected with
+	 * the last entry that names it.
+	 */
+	readonly mask: SessionStoreMask | null;
+}
+
+type LineMaskProvenance = EntryMaskProvenance & LineMask;
+
 /** Active whole-journal write or relocation token on a shared {@link JournalProvenance} cell. */
 interface WholeWriteToken {
 	readonly cell: JournalProvenance;
@@ -1468,7 +1481,7 @@ interface SessionManagerStateSnapshot {
 	provenanceWholeRevision: number;
 	provenancePatchRevision: number;
 	provenanceInvalid: boolean;
-	lineMaskEpochs: ReadonlyMap<SessionEntry, EntryMaskProvenance | undefined>;
+	lineMaskEpochs: ReadonlyMap<SessionEntry, LineMaskProvenance | undefined>;
 	recordMaskEpochs: ReadonlyMap<SessionEntry, EntryMaskProvenance | undefined>;
 	patchMasks: ReadonlyMap<SessionEntry, PatchedEntryMask | undefined>;
 	untrustedEntries: ReadonlySet<SessionEntry>;
@@ -1739,7 +1752,7 @@ interface SessionBodyStamp {
 
 interface SessionLineLayout {
 	readonly lines: Map<string, StoredSessionLine>;
-	readonly maskEpochs: Map<string, StoreMaskEpoch>;
+	readonly masks: Map<string, LineMask>;
 	readonly resumes: Map<string, ResumeRecord | undefined>;
 	/** The marks of the compactions whose records `resumes` leaves out because they pass their size cap. */
 	readonly leftOut: Map<string, ResumeLeftOut>;
@@ -1747,7 +1760,7 @@ interface SessionLineLayout {
 	/**
 	 * A whole-body walk only, reset at the start of each walk: how many entries its masking pass has masked, how many
 	 * leading ones came back as the same object (`same`, the entry-identity check for loaded records), and how many
-	 * leading ones either came back unchanged or were written by this manager at the current mask epoch (`storedSame`).
+	 * leading ones have the line this manager wrote for them or, where it wrote none, came back unchanged (`storedSame`).
 	 * A compaction's line comes after every entry before its cut, so a full rewrite reads these without masking again.
 	 */
 	readonly maskPass?: { walked: number; same: number; storedSame: number };
@@ -2547,7 +2560,7 @@ export class SessionManager {
 	};
 	/** Lines conservatively left at an older epoch when a publish no longer describes the live entry generation. */
 	static storeMaskEpochRetainedLines = 0;
-	/** Loaded records a full rewrite kept because its own masking pass proved them unchanged, counted per walk. */
+	/** Records a full rewrite kept because its own masking pass proved them unchanged, counted per walk. */
 	static storeMaskRewriteKeptRecords = 0;
 	/** First loaded-target identity checks before appended patches, including their synchronous masking cost. */
 	static readonly storeMaskPatchChecks = { tests: 0, milliseconds: 0 };
@@ -2917,7 +2930,7 @@ export class SessionManager {
 	 * one a restored snapshot came from (epochs are process-wide); parsing, patching and cold conversion
 	 * preserve entry identity.
 	 */
-	#lineMaskEpochs = new WeakMap<object, EntryMaskProvenance>();
+	#lineMaskEpochs = new WeakMap<object, LineMaskProvenance>();
 	/** Recorded here but not necessarily handed to storage yet: checked at their eventual write. */
 	#recordedHere = new WeakSet<object>();
 	/** Entries whose stored provenance is untrusted on this manager (e.g. pending at capture or already stale). */
@@ -6295,7 +6308,6 @@ export class SessionManager {
 		entry: SessionEntry,
 		storedCopy: boolean,
 		mask: SessionStoreMask | null,
-		epoch: StoreMaskEpoch,
 		compactionId: string,
 	): boolean {
 		if (!storedCopy) {
@@ -6314,7 +6326,7 @@ export class SessionManager {
 					const written = this.#lineMaskEpochs.get(patch);
 					if (
 						written !== undefined
-							? written.epoch !== epoch
+							? !this.#sameLineUnder(patch, written, mask)
 							: !this.#recordedHere.has(patch) || this.#index.get(patch.id) !== patch
 					) {
 						return this.#omitMaskedRecord("written-entry-epoch", compactionId);
@@ -6323,7 +6335,9 @@ export class SessionManager {
 			}
 			const written = this.#lineMaskEpochs.get(entry);
 			if (written !== undefined) {
-				return written.epoch !== epoch && this.#omitMaskedRecord("written-entry-epoch", compactionId);
+				return (
+					!this.#sameLineUnder(entry, written, mask) && this.#omitMaskedRecord("written-entry-epoch", compactionId)
+				);
 			}
 			// The write checks this entry and the compaction at the same monotonically increasing epoch.
 			if (this.#recordedHere.has(entry)) return false;
@@ -6334,16 +6348,24 @@ export class SessionManager {
 	}
 
 	/**
-	 * Whether a full rewrite proves a loaded record unchanged under `mask`: its
+	 * Whether a full rewrite proves a record unchanged under `mask`: its
 	 * rule identity is the snapshot's; the base-state check finds no held literal in its decoded states; and this walk's own masking
-	 * pass gave back every entry before its cut (at `cut` in the file) as the same object. That covers every carried
+	 * pass gave back every entry before its cut (at `cut` in the file) as the same object, or, for a record this manager
+	 * built from live entries, with the line it wrote for each entry it wrote. That covers every carried
 	 * copy whose entry the session holds, since a record copies only entries before its cut and the rewrite copies each
 	 * such copy again from its entry ({@link refreshedResumeRecord}); a copy of an entry the session does not hold is
 	 * written as stored, so it gets the entry-identity check's persistence projection of its own.
 	 */
-	#rewriteProvesRecord(record: ResumeRecord, cut: number, mask: SessionStoreMask, layout: SessionLineLayout): boolean {
+	#rewriteProvesRecord(
+		record: ResumeRecord,
+		cut: number,
+		mask: SessionStoreMask,
+		layout: SessionLineLayout,
+		builtHere: boolean,
+	): boolean {
 		const pass = layout.maskPass;
-		if (!pass || cut === -1 || pass.same < cut || record.storeMaskRules !== mask.ruleIdentity) return false;
+		if (!pass || cut === -1 || record.storeMaskRules !== mask.ruleIdentity) return false;
+		if ((builtHere ? pass.storedSame : pass.same) < cut) return false;
 		try {
 			for (const id of Object.keys(record.reducers.states)) {
 				if (resumeStateMaskChange(id, decodeReducerState(record.reducers, id), mask) !== undefined) return false;
@@ -6356,20 +6378,74 @@ export class SessionManager {
 		}
 	}
 
-	/** The entry-identity persistence projection, shared with the first check of a loaded patch target. */
-	#maskChangesEntry(entry: SessionEntry, mask: SessionStoreMask | null): boolean {
-		if (mask === null || mask.empty) return false;
+	/**
+	 * `entry` as its line holds it, without a compaction's resume record, and what a mask makes of it: the same object
+	 * where the mask changes nothing.
+	 */
+	#storeProjection(entry: SessionEntry): { source: FileEntry; under: (mask: SessionStoreMask | null) => FileEntry } {
 		const cold = coldEntryForPersistence(entry);
-		let source = cold ?? entry;
+		let source: FileEntry = cold ?? entry;
 		if (source.type === "compaction" && Object.hasOwn(source, "resume")) {
 			const { resume: _resume, ...withoutRecord } = source;
 			source = withoutRecord;
 		}
 		const form = cold === undefined ? "live" : "record";
-		const masked = isEntryPatchRecord(source)
-			? maskEntryPatchRecord(source, this.#index, mask, form)
-			: maskSessionEntry(source, mask, form);
-		return masked !== source;
+		return {
+			source,
+			under: mask =>
+				isEntryPatchRecord(source)
+					? maskEntryPatchRecord(source, this.#index, mask, form)
+					: maskSessionEntry(source, mask, form),
+		};
+	}
+
+	/** The entry-identity persistence projection, shared with the first check of a loaded patch target. */
+	#maskChangesEntry(entry: SessionEntry, mask: SessionStoreMask | null): boolean {
+		if (mask === null || mask.empty) return false;
+		const { source, under } = this.#storeProjection(entry);
+		return under(mask) !== source;
+	}
+
+	#lineMask(mask: SessionStoreMask | null): LineMask {
+		return { epoch: storeMaskEpoch(mask), cwd: this.#cwd, mask };
+	}
+
+	/**
+	 * Whether `mask` makes the line of `entry` that the mask it was written under makes, both from what the entry holds
+	 * now: a prune, an elision or a patch changes an entry in place, so its stored line can no longer be compared, and a
+	 * load applies the same change to that line. False in doubt: another rule set, another working directory, a mask
+	 * that throws. An entry that passes is moved to `mask`, so it is compared once for each change of the mask and names
+	 * no older one. Where `mask` changes nothing in the entry, which `unmasked` says is known, and holds all of the older
+	 * mask, that one changed nothing either: a rewrite of a long session asks this for almost every entry.
+	 */
+	#sameLineUnder(
+		entry: SessionEntry,
+		written: LineMaskProvenance,
+		mask: SessionStoreMask | null,
+		unmasked = false,
+	): boolean {
+		const present = this.#lineMask(mask);
+		if (written.epoch === present.epoch) return true;
+		if (mask === null || written.mask === null) return false;
+		if (written.cwd !== present.cwd || written.mask.ruleIdentity !== mask.ruleIdentity) return false;
+		try {
+			const holdsAll = mask.holdsAllOf(written.mask);
+			if (!unmasked || !holdsAll) {
+				const { source, under } = this.#storeProjection(entry);
+				const after = under(mask);
+				const before = after === source && holdsAll ? source : under(written.mask);
+				if (
+					before !== after &&
+					persistedEntryText(before, this.#blobs) !== persistedEntryText(after, this.#blobs)
+				) {
+					return false;
+				}
+			}
+		} catch {
+			return false;
+		}
+		this.#lineMaskEpochs.set(entry, { ...written, ...present });
+		return true;
 	}
 
 	/**
@@ -6404,7 +6480,7 @@ export class SessionManager {
 		let proven = false;
 		if (layout) {
 			const epoch = storeMaskEpoch(mask);
-			layout.maskEpochs.set(entry.id, epoch);
+			layout.masks.set(entry.id, this.#lineMask(mask));
 			if (source.type === "compaction" && source.resume && source.resume.sessionId !== this.#header.id) {
 				// No reader takes a record that names no session or another one (`validatedResumeRecord`), so a copy or a
 				// fork stores none, with masking on or off.
@@ -6444,9 +6520,8 @@ export class SessionManager {
 					const rewriting = withoutPatches && (built === undefined || this.#lineMaskEpochs.has(entry));
 					proven =
 						rewriting &&
-						built === undefined &&
 						mask !== null &&
-						this.#rewriteProvesRecord(source.resume, cut, mask, layout);
+						this.#rewriteProvesRecord(source.resume, cut, mask, layout, built !== undefined);
 					if (!proven) {
 						this.#omitMaskedRecord(rewriting ? "rewrite-epoch" : "write-epoch", source.id);
 						const { resume: _resume, ...withoutRecord } = source;
@@ -6537,14 +6612,14 @@ export class SessionManager {
 		if (pass) {
 			if (masked === source && pass.same === pass.walked) pass.same++;
 			if (pass.storedSame === pass.walked) {
-				if (masked === source) {
-					pass.storedSame++;
-				} else {
-					const writtenEpoch = this.#lineMaskEpochs.get(entry)?.epoch;
-					const writtenAtEpoch =
-						writtenEpoch !== undefined ? writtenEpoch === storeMaskEpoch(mask) : this.#recordedHere.has(entry);
-					if (writtenAtEpoch) pass.storedSame++;
-				}
+				// A line that this mask leaves as it is can still have been written masked, under another project's mask.
+				const written = this.#lineMaskEpochs.get(entry);
+				const sameLine =
+					written !== undefined && entry.type !== "session"
+						? // A patch record is rewritten without its patches, so its new line says nothing of the old one.
+							this.#sameLineUnder(entry, written, mask, masked === source && !isEntryPatchRecord(source))
+						: masked === source || this.#recordedHere.has(entry);
+				if (sameLine) pass.storedSame++;
 			}
 			pass.walked++;
 		}
@@ -6577,8 +6652,8 @@ export class SessionManager {
 			if (atSessionFile) {
 				for (const entry of this.#entries) {
 					const previous = this.#lineMaskEpochs.get(entry);
-					const published = stamp.layout.maskEpochs.get(entry.id);
-					if (previous !== undefined && published !== undefined && previous.epoch !== published) {
+					const published = stamp.layout.masks.get(entry.id);
+					if (previous !== undefined && published !== undefined && previous.epoch !== published.epoch) {
 						SessionManager.storeMaskEpochRetainedLines++;
 					}
 				}
@@ -6618,9 +6693,9 @@ export class SessionManager {
 			const entry = this.#entries[index]!;
 			const line = this.#storedLines.get(entry.id);
 			if (line) rememberStoredSessionLine(entry, line);
-			const maskEpoch = stamp.layout.maskEpochs.get(entry.id);
-			if (maskEpoch !== undefined && refreshProvenance) {
-				this.#lineMaskEpochs.set(entry, { epoch: maskEpoch, wholeRevision: refreshedRev });
+			const written = stamp.layout.masks.get(entry.id);
+			if (written !== undefined && refreshProvenance) {
+				this.#lineMaskEpochs.set(entry, { ...written, wholeRevision: refreshedRev });
 				this.#untrustedEntries.delete(entry);
 				const patchState = this.#journalProvenance.entryPatches.get(entry);
 				if (patchState && patchState.revision <= writeToken.patchRevisionAtStart) {
@@ -6837,7 +6912,7 @@ export class SessionManager {
 		const maskPass = { walked: 0, same: 0, storedSame: 0 };
 		const layout: SessionLineLayout = {
 			lines: new Map(),
-			maskEpochs: new Map(),
+			masks: new Map(),
 			resumes: new Map(),
 			leftOut: new Map(),
 			complete: true,
@@ -6850,7 +6925,7 @@ export class SessionManager {
 				bytes = 0;
 				oversizedLines = new Set();
 				layout.lines.clear();
-				layout.maskEpochs.clear();
+				layout.masks.clear();
 				layout.resumes.clear();
 				layout.leftOut.clear();
 				maskPass.walked = 0;
@@ -7698,7 +7773,7 @@ export class SessionManager {
 			const writer = this.#appendWriter();
 			const layout: SessionLineLayout = {
 				lines: new Map(),
-				maskEpochs: new Map(),
+				masks: new Map(),
 				resumes: new Map(),
 				leftOut: new Map(),
 				complete: false,
@@ -7736,7 +7811,7 @@ export class SessionManager {
 					this.#storedLines.set(entry.id, observed);
 					rememberStoredSessionLine(entry, observed);
 					this.#lineMaskEpochs.set(entry, {
-						epoch: layout.maskEpochs.get(entry.id)!,
+						...layout.masks.get(entry.id)!,
 						wholeRevision: this.#provenanceWholeRevision,
 					});
 					if (entry.type === "compaction" && layout.resumes.has(entry.id)) {
@@ -8667,7 +8742,7 @@ export class SessionManager {
 			cell.activePatches > 0 ||
 			cell.wholeRevision !== provenanceWholeRevision ||
 			cell.patchRevision !== provenancePatchRevision;
-		const lineMaskEpochs = new Map<SessionEntry, EntryMaskProvenance>();
+		const lineMaskEpochs = new Map<SessionEntry, LineMaskProvenance>();
 		const recordMaskEpochs = new Map<SessionEntry, EntryMaskProvenance>();
 		const patchMasks = new Map<SessionEntry, PatchedEntryMask>();
 		const untrustedEntries = new Set<SessionEntry>();
@@ -14543,7 +14618,7 @@ export class SessionManager {
 			if (!pin(entries, path)) return undefined;
 			const watch: RecordBuildWatch = { entries, cutIndex: resumeRecordCutIndex(entries, path, draft) };
 			const steps = buildResumeRecordSteps({
-				...this.#resumeRecordSource(draft, entries, path, mask, epoch),
+				...this.#resumeRecordSource(draft, entries, path, mask),
 				now,
 			});
 			this.#recordBuildWatches.add(watch);
@@ -14653,7 +14728,7 @@ export class SessionManager {
 		if (this.#released || this.#entriesReleased) return undefined;
 		const mask = this.storeMask();
 		const epoch = storeMaskEpoch(mask);
-		const source = this.#resumeRecordSource(compaction, this.#entries, this.#index.branchView(false), mask, epoch);
+		const source = this.#resumeRecordSource(compaction, this.#entries, this.#index.branchView(false), mask);
 		const record = buildResumeRecord(source);
 		return record && this.#attachableRecord(compaction, record, epoch);
 	}
@@ -14663,7 +14738,6 @@ export class SessionManager {
 		entries: readonly SessionEntry[],
 		path: readonly SessionEntry[],
 		mask: SessionStoreMask | null,
-		epoch: number,
 	): ResumeRecordSource {
 		const ruleIdentity = mask?.ruleIdentity ?? "off";
 		return {
@@ -14678,8 +14752,7 @@ export class SessionManager {
 				compaction.resumeLeftOut = leftOut;
 			},
 			holdsEveryEntry: this.#history === undefined,
-			maskChanged: (entry, source) =>
-				this.#recordSourceMaskChanged(entry, source === "copy", mask, epoch, compaction.id),
+			maskChanged: (entry, source) => this.#recordSourceMaskChanged(entry, source === "copy", mask, compaction.id),
 			baseProvenanceInvalid: base => {
 				if (!this.#journalProvenanceInvalid() && !this.#entryProvenanceInvalid(base)) return false;
 				if (this.#history) return this.#omitRestoredProvenance(compaction.id);
@@ -14841,7 +14914,6 @@ export class SessionManager {
 		const rewrite = patches.some(patch => this.#oversizedLines.has(patch.entryId));
 		if (!rewrite) {
 			const mask = this.storeMask();
-			const epoch = storeMaskEpoch(mask);
 			const journalInvalid = this.#journalProvenanceInvalid();
 			for (const { target } of changes) {
 				const entryInvalid = journalInvalid || this.#entryProvenanceInvalid(target);
@@ -14864,7 +14936,10 @@ export class SessionManager {
 						SessionManager.storeMaskPatchChecks.milliseconds += performance.now() - start;
 					}
 					if (!changed) {
-						this.#lineMaskEpochs.set(target, { epoch, wholeRevision: this.#provenanceWholeRevision });
+						this.#lineMaskEpochs.set(target, {
+							...this.#lineMask(mask),
+							wholeRevision: this.#provenanceWholeRevision,
+						});
 					}
 				}
 				this.#patchMasks.set(target, {
