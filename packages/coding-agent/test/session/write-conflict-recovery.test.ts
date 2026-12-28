@@ -22,6 +22,7 @@ import {
 	SessionMoveRefusedError,
 	SessionPersistenceIndeterminateError,
 	type SessionPersistenceNotice,
+	SessionExclusiveStopError,
 	WRITE_CONFLICT_READ,
 } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
@@ -2064,7 +2065,7 @@ describe("a session file deleted after the append's frontier check, before its w
 });
 
 describe("a close after an OMP_SESSION_EXCLUSIVE=1 stop that left a rewrite owed", () => {
-	it("writes nothing over the file another session holds now, and resolves", async () => {
+	it("writes nothing over the file another session holds now, and rejects with the stop, the edit unsaved", async () => {
 		using dir = TempDir.createSync("@omp-exclusive-owed-rewrite-");
 		const file = await paddedSession(dir);
 		const storage = new FileSessionStorage();
@@ -2099,7 +2100,7 @@ describe("a close after an OMP_SESSION_EXCLUSIVE=1 stop that left a rewrite owed
 			const publishes = vi.spyOn(storage, "writeLinesAtomic");
 			const closed = await manager.close().then(
 				() => "resolved",
-				(error: unknown) => error,
+				(error: unknown) => error instanceof SessionExclusiveStopError,
 			);
 
 			expect({
@@ -2109,7 +2110,7 @@ describe("a close after an OMP_SESSION_EXCLUSIVE=1 stop that left a rewrite owed
 				closed,
 				closePublishes: publishes.mock.calls.length,
 				stored: fs.readFileSync(file, "utf8"),
-			}).toEqual({ stopped: true, owed: true, exitCode: 1, closed: "resolved", closePublishes: 0, stored: theirs });
+			}).toEqual({ stopped: true, owed: true, exitCode: 1, closed: true, closePublishes: 0, stored: theirs });
 		} finally {
 			// A stop made anywhere above ends the process once its line is out: let that exit reach the spy first.
 			if (manager.isExclusiveStopped()) await exited.promise;

@@ -2678,11 +2678,11 @@ export class SessionManager {
 	/** Outstanding confirmations of appends a deferring backend accepted. */
 	readonly #pendingAppendConfirmations = new Set<Promise<void>>();
 	/**
-	 * The unsaved entries a {@link newSession} refused to abandon, as the
-	 * entries generation and length then; a second call for the same entries
-	 * switches anyway.
+	 * What a {@link newSession} refused to abandon: the entries generation and length then, and the owed changes
+	 * ({@link #wantedRevision}); a second call for the same state switches anyway. Without `wanted`, which a failed
+	 * {@link dropSession} leaves out, whatever is owed goes too.
 	 */
-	#refusedSessionSwitch: { generation: number; count: number } | undefined;
+	#refusedSessionSwitch: { generation: number; count: number; wanted?: number } | undefined;
 	/**
 	 * Set while {@link dropSession} deletes the current session file. Until it
 	 * settles nothing writes that path: appends stay in memory past the
@@ -4406,13 +4406,39 @@ export class SessionManager {
 	 * nothing, and never moves one another process holds to a sibling.
 	 */
 	#closeOwesRewrite(): boolean {
+		return !this.#exclusiveStop && this.#owesFileChange();
+	}
+
+	/** Whether the session file lacks a change no append carries ({@link #owedChange}). */
+	#owesFileChange(): boolean {
 		// The history scan last: a manager with nothing owed answers on every append without it.
 		return (
+			this.#persist &&
 			this.#sessionFile !== undefined &&
 			!this.#entriesReleased &&
-			!this.#exclusiveStop &&
 			this.#owedChange() !== undefined &&
 			this.#shouldHaveSessionFile()
+		);
+	}
+
+	/**
+	 * Write the session whole when it owes a change no append carries, before it is left for another session: nothing
+	 * writes it afterwards. Rejects while storage still lacks the change, naming the failure and the way out.
+	 */
+	async #writeOwedChange(): Promise<void> {
+		if (!this.#owesFileChange()) return;
+		let failure: unknown;
+		try {
+			await this.#rewriteAtomically(this.#expiredLockWait);
+		} catch (error) {
+			failure = error;
+		}
+		if (!this.#owesFileChange()) return;
+		failure ??= this.#diskFailure ?? "its write was skipped";
+		const reason = failure instanceof Error ? failure.message : String(failure);
+		throw new Error(
+			`The session holds an edit that is not saved (${reason}), so it was not left. /new leaves it without that edit when it is asked a second time.`,
+			{ cause: failure },
 		);
 	}
 
@@ -9434,7 +9460,7 @@ export class SessionManager {
 		}
 		const refused = this.#refusedSessionSwitch;
 		if (refused?.generation === generation) {
-			this.#refusedSessionSwitch = { generation: this.#entriesGeneration, count: refused.count + shift };
+			this.#refusedSessionSwitch = { ...refused, generation: this.#entriesGeneration, count: refused.count + shift };
 		}
 		for (const id of older.oversizedLines) this.#oversizedLines.add(id);
 		this.#history = undefined;
@@ -9743,13 +9769,24 @@ export class SessionManager {
 	 *
 	 * Entries the previous session's file is missing are appended first, and
 	 * entries that wait for the store to load that file are written once the
-	 * load lands (see {@link #writeEntriesWaitingForLoad}). When that fails,
+	 * load lands (see {@link #writeEntriesWaitingForLoad}). A change no append
+	 * carries is written whole, except for a `drop`. When any of that fails,
 	 * this rejects with the failure and switches nothing; calling again for the
-	 * same unsaved entries switches anyway, abandoning them.
+	 * same unsaved state switches anyway, abandoning it.
 	 */
 	async newSession(options?: NewSessionOptions): Promise<string | undefined> {
 		const refused = this.#refusedSessionSwitch;
-		const abandoning = refused?.generation === this.#entriesGeneration && refused.count === this.#entries.length;
+		const abandoning =
+			refused?.generation === this.#entriesGeneration &&
+			refused.count === this.#entries.length &&
+			(refused.wanted === undefined || refused.wanted === this.#wantedRevision);
+		const refuse = (): void => {
+			this.#refusedSessionSwitch = {
+				generation: this.#entriesGeneration,
+				count: this.#entries.length,
+				wanted: this.#wantedRevision,
+			};
+		};
 		// A load still running writes what waited for it when it lands: let it land in the session it belongs to. An
 		// abandoning call loads nothing again.
 		let loadFailure: Error | undefined;
@@ -9777,7 +9814,7 @@ export class SessionManager {
 			this.#durable?.generation === this.#entriesGeneration &&
 			this.#hasUnsavedEntries();
 		if ((loadFailure || unsaved || unsavedAfterDrain) && this.#hasUnsavedEntries()) {
-			this.#refusedSessionSwitch = { generation: this.#entriesGeneration, count: this.#entries.length };
+			refuse();
 			throw (
 				loadFailure ??
 				failure ??
@@ -9786,6 +9823,22 @@ export class SessionManager {
 			);
 		}
 		if (failure !== undefined && !abandoning) throw failure;
+		if (abandoning && this.#lacksChange()) {
+			logger.warn("Left a session without the changes its storage refused", {
+				sessionId: this.#sessionId,
+				sessionFile: this.#sessionFile,
+				entries: this.#entriesStored() ? 0 : this.#entries.length - (this.#durable?.confirmed ?? 0),
+				edit: this.#owesFileChange(),
+				error: this.#diskFailure?.message,
+			});
+		} else if (!abandoning && options?.drop !== true) {
+			try {
+				await this.#writeOwedChange();
+			} catch (error) {
+				refuse();
+				throw error;
+			}
+		}
 		this.#refusedSessionSwitch = undefined;
 		this.#recordLeftSession(this.#sessionId, this.#sessionFile);
 		const sessionFile = this.#resetToNewSession(options);
@@ -10805,6 +10858,15 @@ export class SessionManager {
 			await this.#storage.drain(this.#sessionFile);
 		}).catch(() => undefined);
 		await Promise.all(this.#pendingAppendConfirmations);
+	}
+
+	/**
+	 * {@link flush}, then the whole write of a change the session owes, for a caller that leaves it for another session
+	 * ({@link #writeOwedChange}).
+	 */
+	async flushBeforeLeaving(): Promise<void> {
+		await this.flush();
+		await this.#writeOwedChange();
 	}
 
 	/**
