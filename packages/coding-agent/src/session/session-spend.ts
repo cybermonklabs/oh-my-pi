@@ -139,6 +139,18 @@ export function spendFromSidecar(text: string, file: SpendFileIdentity): number 
 	return hexCost(match[1]!);
 }
 
+/**
+ * The journal state a whole sidecar's bytes `text` name ({@link encodeSpendSidecar}, crc holding), whatever the
+ * journal's state is now; undefined for anything else. The journal-name module reads it to decide whether an
+ * occupied sidecar summarizes this journal (its device and inode) before it replaces or removes the name.
+ */
+export function sidecarJournalState(text: string): SpendFileIdentity | undefined {
+	const match = SIDECAR_FORMAT.exec(text);
+	if (!match || crcHex(text.slice(0, -10)) !== match[7] || hexCost(match[1]!) === undefined) return undefined;
+	const [dev, ino, size, mtimeNs, ctimeNs] = match.slice(2, 7).map(hex => BigInt(`0x${hex}`));
+	return { dev: dev!, ino: ino!, size: size!, mtimeNs: mtimeNs!, ctimeNs: ctimeNs! };
+}
+
 /** Whether two states of a journal are one file at one length: the same device, inode and size. */
 export function sameJournalLength(a: SpendFileIdentity, b: SpendFileIdentity): boolean {
 	return a.dev === b.dev && a.ino === b.ino && a.size === b.size;

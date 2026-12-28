@@ -528,6 +528,67 @@ export function tryWithGatesSync<T>(
 }
 
 /**
+ * Part D D.3: run `commit` under the native gate of the physical directory `dir` alone, in any domain state (ready,
+ * initializing, uninitialized, or under no domain): generic output (O) may target any directory. Only ordinary output
+ * uses it (`commitOrdinaryOutput`, D.10); it is not exported from the module's index. The route must still reach
+ * `identity` under the gate (else `changed`); contention is retried as in {@link tryWithGatesSync}, then `busy`. The
+ * body gets no token: it is the caller's ordinary write, never a module primitive, and a gate taken inside it is a
+ * usage error.
+ */
+export function tryWithDirectoryGate<T>(
+	dir: string,
+	identity: FileIdentity,
+	commit: () => T,
+	attempts = 250,
+	delayMs = 2,
+): T | NsRefusal {
+	if (commitDepth > 0) throw new JournalNsUsageError("a gate was taken inside another gate's commit");
+	const native = journalNsNative();
+	for (let attempt = 0; ; attempt++) {
+		if (attempt > 0) pauseSync(delayMs);
+		let handle: NsDirectoryHandle;
+		try {
+			handle = native.openDirectory(dir);
+		} catch (error) {
+			const code = errorCode(error);
+			if (code === "ENOENT" || code === "ENOTDIR")
+				return { kind: "changed", path: dir, reason: "the directory is gone" };
+			return ioRefusal(dir, error);
+		}
+		try {
+			let acquired: boolean;
+			try {
+				acquired = handle.tryLockGate();
+			} catch (error) {
+				return gatePrimitiveRefusal(dir, error);
+			}
+			if (!acquired) {
+				if (attempt + 1 < attempts) continue;
+				return { kind: "busy", path: dir };
+			}
+			const routed = native.identity(dir, true);
+			if (!sameIdentity(handle, identity) || !routed || !sameIdentity(routed, identity)) {
+				return { kind: "changed", path: dir, reason: "the directory route changed after resolution" };
+			}
+			commitDepth++;
+			let value: T;
+			try {
+				value = commit();
+			} finally {
+				commitDepth--;
+			}
+			if (isThenable(value)) {
+				value.then(undefined, () => {});
+				throw new JournalNsUsageError("a gated commit returned a promise; a gate body must be synchronous");
+			}
+			return value;
+		} finally {
+			handle.close();
+		}
+	}
+}
+
+/**
  * `tryWithGates`, retried outside the gate while the gate is busy, at most `attempts` times (default 250) with
  * `delayMs` between them (default 2), then the last `busy`. A refusal from `commit` itself is returned as is, never
  * retried. A `pending-tree-intent` refusal is returned until tree intent resolution (`resolveTreeIntents`) joins this

@@ -37,6 +37,7 @@ export {
 	NS_DIR,
 } from "./names";
 export type { FileIdentity } from "./native";
+export { admitOrdinaryOutput, commitOrdinaryOutput, type OutputAdmission } from "./output";
 export { type ByteProof, extendProof, PROOF_BLOCK_BYTES, proofOfBytes, proofOfFile, sameProof } from "./proof";
 export {
 	type BackupCandidate,
@@ -53,6 +54,7 @@ export {
 	reserveSessionId,
 } from "./reservation";
 export { type DeleteSelection, type RetireReason, removeLifecycleMark, retireOwned, selectForDelete } from "./retire";
+export { publishSpend, retireSpend, type SpendOutcome } from "./spend";
 export {
 	createStage,
 	reapAbandonedStages,
