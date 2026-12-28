@@ -255,7 +255,7 @@ mod tests {
 			lpSecurityDescriptor: (&raw mut descriptor).cast(),
 			bInheritHandle:       0,
 		};
-		let name = wide_name(path);
+		let name = wide_name(&super::super::memory_lock_name(path));
 		// SAFETY: descriptor, ACL, SID, and NUL-terminated name all remain
 		// valid for the call. Zero access is enough to hold the object's
 		// lifetime.
