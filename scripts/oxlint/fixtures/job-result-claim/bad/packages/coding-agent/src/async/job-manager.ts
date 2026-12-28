@@ -99,4 +99,39 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		const snapshot = delivery.jobSnapshot;
 		return { id: delivery.jobId, status: "completed", resultText: delivery.text, structured: snapshot.structured };
 	}
+
+	#deliverDelivery(delivery: AsyncJobDelivery, sink: AsyncJobDeliverySink | undefined): Promise<void> {
+		if (delivery.ownerId !== undefined && delivery.ownerInstanceId === undefined) {
+			reportUndeliveredOwnerResult({ ...delivery, id: delivery.jobId, agentId: delivery.jobSnapshot.agentId }, this);
+			return Promise.resolve();
+		}
+		if (!sink) {
+			reportUndeliveredOwnerResult({ ...delivery, id: delivery.jobId, agentId: delivery.jobSnapshot.agentId }, this);
+			return Promise.resolve();
+		}
+		return sink(delivery);
+	}
+
+	/** A delivery copied whole: its job snapshot carries the row's `structured`. */
+	#copyDelivery(delivery: AsyncJobDelivery): AsyncJobDelivery {
+		return { ...delivery };
+	}
+}
+
+interface AsyncJobDelivery {
+	jobId: string;
+	registration: string | undefined;
+	text: string;
+	ownerId?: string;
+	ownerInstanceId?: string;
+	jobSnapshot: Pick<AsyncJob, "type" | "status" | "structured" | "agentId">;
+}
+
+export function reportUndeliveredOwnerResult(
+	job: Pick<AsyncJob, "id" | "ownerId" | "ownerInstanceId" | "agentId"> & { registration?: string | undefined },
+	manager: Pick<AsyncJobManagerApi, "claimResult">,
+): void {
+	if (job.ownerInstanceId === undefined || job.ownerId === undefined) return;
+	const ref = { id: job.id, registration: job.registration };
+	void sendUnconfirmedOwnerReport(job.ownerId, () => manager.claimResult(ref, REPORT_CLAIMANT));
 }

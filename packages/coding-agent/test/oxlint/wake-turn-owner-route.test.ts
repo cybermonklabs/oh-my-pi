@@ -3,7 +3,8 @@
  * registers one task job bound by the owner rule and settles it only with the owner's report, the file's one send to
  * the IRC bus (however the bus is reached) is the relay that skips the owner, and the monitor's call of the relay
  * names the owner exactly where the owner's report takes its own route. Real oxlint over
- * scripts/oxlint/fixtures/wake-turn-owner-route: each site planted in `bad` is found at its line, and `good`, a
+ * scripts/oxlint/fixtures/wake-turn-owner-route: each site planted in `bad` is found at its line, `typed` (the good
+ * tree with a send through a `Pick` of the bus and one through a type of another file) has both found, and `good`, a
  * monitor and relay of the same shape as the real ones, is clean.
  */
 import { describe, expect, it } from "bun:test";
@@ -46,6 +47,31 @@ describe("omp/wake-turn-owner-route", () => {
 			`omp/wake-turn-owner-route ${EXECUTOR}:35`,
 			`omp/wake-turn-owner-route ${EXECUTOR}:43`,
 			`omp/wake-turn-owner-route ${EXECUTOR}:46`,
+		]);
+	});
+
+	it("counts a send through a receiver typed with a part of the bus, and finds one whose type it cannot read", async () => {
+		const findings = await lintFixture("wake-turn-owner-route", "typed");
+
+		expect(findings.map(({ rule, file, line, message }) => ({ rule, at: `${file}:${line}`, message }))).toEqual([
+			// The relay's send and the helper's, through `Pick<IrcBus, "send">`: two sends to the bus.
+			{
+				rule: "omp/wake-turn-owner-route",
+				at: `${EXECUTOR}:1`,
+				message: expect.stringContaining("sends to the IRC bus 2 time(s)"),
+			},
+			// The helper's send skips no owner.
+			{
+				rule: "omp/wake-turn-owner-route",
+				at: `${EXECUTOR}:40`,
+				message: expect.stringContaining("This send to the IRC bus is not in a loop"),
+			},
+			// A courier whose type is of another file: it may be the bus.
+			{
+				rule: "omp/wake-turn-owner-route",
+				at: `${EXECUTOR}:44`,
+				message: expect.stringContaining("whose type this rule cannot read (`WakeCourier`"),
+			},
 		]);
 	});
 

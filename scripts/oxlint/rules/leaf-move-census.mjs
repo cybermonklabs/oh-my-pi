@@ -16,7 +16,10 @@
 // journal.appendMessageToBranch(…)` included). AgentSession, Shell and the tern client declare `branch` and `fork`
 // too, so a call of one of SHARED is a leaf move only on a receiver that holds a session manager
 // (scripts/oxlint/lib/receivers.mjs: a name ending in `sessionManager` or `manager`/`Manager`, a name or property
-// declared `SessionManager`, or one given such an expression, as `const sm = this.sessionManager`). A leaf-moving
+// declared with a type that names `SessionManager` anywhere, as `Pick<SessionManager, "branch">` or an alias of the
+// file, or one given such an expression, as `const sm = this.sessionManager`). A call of one of SHARED on a receiver
+// whose type the file cannot read (a type of another file, `typeof`, `import(…)`, `any`) is reported, unless
+// lib/not-session-managers.mjs lists the type with why it is no session manager. A leaf-moving
 // member taken off the session manager rather than called (`journal.resetLeaf.bind(journal)`,
 // `const { resetLeaf } = journal`) counts as a leaf move where it is taken. In `AgentSession`
 // (session/agent-session.ts) and `TurnRecovery` (session/turn-recovery.ts) each member that makes one is in
@@ -27,10 +30,12 @@
 // moves the leaf, or a delegate that no longer makes a call it names, is reported too.
 //
 // What it cannot see: `branch` or `fork` called on a session manager the file reaches only through an untyped call
-// result, an untyped callback parameter or a collection (lib/receivers.mjs names those); a member called by a computed
+// result, an untyped callback parameter, a collection, or a type that matches its shape and names no type
+// (lib/receivers.mjs names those); a member called by a computed
 // name (`journal[name](…)`); and a class of packages/*/src outside session-manager.ts that declares a name of
 // MANAGER_ONLY (a call of it would be read as a leaf move: move the name to SHARED).
 import { calledName, calleePath, classMemberTracker, keyName, mergeVisitors, unwrap } from "../lib/class-members.mjs";
+import { NOT_SESSION_MANAGERS } from "../lib/not-session-managers.mjs";
 import { receiverTracker } from "../lib/receivers.mjs";
 import { repoPath } from "../repo-path.mjs";
 
@@ -187,6 +192,11 @@ export default {
 			staleMover:
 				"The leaf-move census lists {{className}}.{{member}}, which {{why}}. Update LEAF_MOVERS in " +
 				`${RULE_FILE}.`,
+			unresolved:
+				"{{site}} on a receiver whose type this rule cannot read (`{{type}}`: a type of another file, `typeof`, " +
+				"`import(…)` or `any`): it may be a session manager, so the call may move the active leaf. Declare the " +
+				"receiver with a type this file shows (`SessionManager`, or one of the file that names it), or as the " +
+				"class it is.",
 			outside:
 				"{{site}} moves the active leaf through the session manager outside the AgentSession and " +
 				"TurnRecovery members the leaf-move census reads. Move the leaf through an AgentSession member, and " +
@@ -199,7 +209,12 @@ export default {
 		if (!file.startsWith(SCOPE) || file === MANAGER_FILE) return {};
 		const classNames = Object.keys(LEAF_MOVERS).filter(className => LEAF_MOVERS[className].file === file);
 		const tracker = classMemberTracker(classNames);
-		const managers = receiverTracker({ types: ["SessionManager"], names: MANAGER_RECEIVER });
+		const managers = receiverTracker({
+			types: ["SessionManager"],
+			names: MANAGER_RECEIVER,
+			others: NOT_SESSION_MANAGERS,
+		});
+		const text = node => context.sourceCode?.getText?.(node) ?? node.type;
 		/** Each possible move, in source order: a SHARED one is a move once its receiver is known to hold a manager. */
 		const candidates = [];
 		/** The member expressions that are a call's callee, so a member read anywhere else is a member taken. */
@@ -241,7 +256,11 @@ export default {
 			},
 			"Program:exit"() {
 				for (const { node, member, site, receiver } of candidates) {
-					if (receiver !== undefined && !managers.holds(receiver)) continue;
+					if (receiver !== undefined && !managers.holds(receiver)) {
+						const part = managers.unresolved(receiver);
+						if (part) context.report({ node, messageId: "unresolved", data: { site, type: text(part) } });
+						continue;
+					}
 					if (member) member.facts.move ??= { node, site };
 					else context.report({ node, messageId: "outside", data: { site } });
 				}

@@ -28,6 +28,8 @@ describe("omp/job-result-claim", () => {
 			"omp/job-result-claim async/job-manager.ts:77",
 			"omp/job-result-claim async/job-manager.ts:82",
 			"omp/job-result-claim async/job-manager.ts:83",
+			// A delivery copied whole: its type names a job row in a type argument (`Pick<AsyncJob, …>`).
+			"omp/job-result-claim async/job-manager.ts:117",
 			// proc:// may inspect, but it may not read the row's result itself.
 			"omp/job-result-claim internal-urls/proc-protocol.ts:3",
 			// Reads at an unlisted site: a member, an optional one, a compound assignment, `structured`, a string key.

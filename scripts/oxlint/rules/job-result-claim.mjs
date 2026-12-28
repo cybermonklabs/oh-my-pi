@@ -175,12 +175,29 @@ const RESULT_READS = {
  * by file: how many such uses each site holds, and why none hands the row's result past the claim.
  */
 const ROW_USES = {
+	"async/job-manager.ts": {
+		"AsyncJobManager.#deliverDelivery": {
+			uses: 2,
+			why:
+				"a refused or dead-lettered delivery (its text, and its job snapshot's `structured`) goes to " +
+				"`reportUndeliveredOwnerResult`, which reads only its id, registration and owner, and takes the " +
+				"result's claim before it sends",
+		},
+	},
 	"thread/services/async-jobs-remote.ts": {
 		"RemoteAsyncJobManager.registerDeliverySink": {
 			uses: 1,
 			why:
 				"a refused delivery's row goes to `reportUndeliveredOwnerResult`, which reads only its id, registration " +
 				"and owner, and takes the result's claim on main before it sends",
+		},
+	},
+	"tools/wait.ts": {
+		"WaitTool.#blockUntilWake": {
+			uses: 1,
+			why:
+				"the wait's own options go back to `#blockUntilWake` with the answer jobs in place of `jobs`: the copy " +
+				"is of the options, whose `jobs` list holds rows, and reads no result",
 		},
 	},
 };

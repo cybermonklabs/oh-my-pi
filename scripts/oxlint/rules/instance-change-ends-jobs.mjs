@@ -7,9 +7,14 @@
 //   conversation goes on as this one. A session that kept its instance would lose the report its conversation still
 //   waits for. A member ends the owner's jobs when it calls (or takes, as `this.#cancelOwnAsyncJobs.bind(this)`) one
 //   of OWNER_JOB_ENDERS, or calls (or takes) a job-ending member (JOB_ENDING) on a receiver that holds a job manager
-//   (scripts/oxlint/lib/receivers.mjs: a name ending in `JobManager`/`jobManager`, a name or property declared
-//   `AsyncJobManager` or `AsyncJobManagerApi`, or one given such an expression, as
-//   `const manager = this.#asyncJobManager`), so `this.#asyncJobManager?.cancelAll({ ownerId })` counts.
+//   (scripts/oxlint/lib/receivers.mjs: a name ending in `JobManager`/`jobManager`, a name or property declared with a
+//   type that names `AsyncJobManager` or `AsyncJobManagerApi` anywhere, as `Pick<AsyncJobManagerApi, "cancelAll">` or
+//   an alias of the file, or one given such an expression, as `const manager = this.#asyncJobManager`), so
+//   `this.#asyncJobManager?.cancelAll({ ownerId })` counts. A job-ending member on a receiver whose type the file
+//   cannot read (a type of another file, `typeof`, `import(…)`, `any`) is reported, unless NOT_JOB_MANAGERS lists the
+//   type with why it is no job manager.
+// - Outside AgentSession's members (a function of the file the members call), a job-ending member on a job manager is
+//   reported: the rule reads transitions only in the members.
 // - A member that calls `this.#beginInstanceChange()` also ends the owner's jobs: a task job a session registers with
 //   no conversation bound is owned by the session's agent id, and stays with its conversation only because each
 //   instance change ends that owner's jobs with their pending deliveries.
@@ -17,8 +22,9 @@
 // that no longer ends the jobs, or now begins an instance change, is reported too.
 //
 // What it cannot see: a job manager the file reaches only through an untyped call result, an untyped callback
-// parameter or a collection (lib/receivers.mjs names those); a job-ending member called by a computed name; and
-// jobs ended outside AgentSession on the session's behalf (a helper of another file that the member calls).
+// parameter, a collection, or a type that matches its shape and names no type (lib/receivers.mjs names those); a
+// job-ending member called by a computed name; and jobs ended on the session's behalf by a helper of another file that
+// a member hands the job manager to.
 import { callsOwnPrivate, classMemberTracker, keyName, mergeVisitors, unwrap } from "../lib/class-members.mjs";
 import { receiverTracker } from "../lib/receivers.mjs";
 import { repoPath } from "../repo-path.mjs";
@@ -41,6 +47,28 @@ const OWNER_JOB_ENDERS = {
 const JOB_ENDING = new Set(["cancel", "cancelAll", "cancelAndReapOwnerJobs", "retireRegistrations", "dispose"]);
 
 const JOB_MANAGER_RECEIVER = /[jJ]obManager$/;
+
+/**
+ * The types of other files whose job-ending names (`cancel`, `dispose`, …) this file calls or reads and that are no
+ * job manager, each with why: a receiver of a type the file cannot show is otherwise read as a job manager may be.
+ */
+const NOT_JOB_MANAGERS = {
+	CacheWarmer: "the prompt cache warmer (session/cache-warmer.ts): `cancel` stops its warm-up request",
+	HindsightSessionState: "the session's Hindsight state (hindsight/state.ts): `dispose` ends its memory queue",
+	SessionStopEventResult: "an extension's `session_stop` result (extensibility/shared-events.ts): `cancel` is a flag",
+	BashResult:
+		"a shell command's result (exec/bash-executor.ts); agent-session.ts reads `cancel` off another `result` of " +
+		"the same name",
+	PythonResult:
+		"a Python cell's result (eval/py/executor.ts); agent-session.ts reads `cancel` off another `result` of the " +
+		"same name",
+	SessionBeforeSwitchResult:
+		"an extension's `session_before_switch` result (extensibility/shared-events.ts): `cancel` is a flag",
+	SessionBeforeBranchResult:
+		"an extension's `session_before_branch` result (extensibility/shared-events.ts): `cancel` is a flag",
+	SessionBeforeTreeResult:
+		"an extension's `session_before_tree` result (extensibility/shared-events.ts): `cancel` is a flag",
+};
 
 /** `this.#<name>`, any of `names`. */
 function ownPrivate(node, names) {
@@ -73,6 +101,15 @@ export default {
 				"AgentSession.{{member}} gives the session a new instance but leaves the owner's jobs running: their " +
 				"results would reach the new conversation. Cancel or retire them in it " +
 				"(this.#cancelOwnAsyncJobs or this.#retireOwnAsyncWork).",
+			outside:
+				"`.{{name}}` on the job manager outside AgentSession's members, where this rule reads no transition: " +
+				"a member that calls this code would end the owner's jobs unread. End the jobs in an AgentSession member " +
+				"(this.#cancelOwnAsyncJobs or this.#retireOwnAsyncWork).",
+			unresolved:
+				"A job-ending member called on a receiver whose type this rule cannot read (`{{type}}`: a type of " +
+				"another file, `typeof`, `import(…)` or `any`): it may be the job manager, so the member may end the " +
+				"owner's jobs. Declare the receiver with a type this file shows (`AsyncJobManager`, " +
+				"`AsyncJobManagerApi`, or one of the file that names it), or as the class it is.",
 			staleKeep:
 				"ENDS_JOBS_WITHOUT_ANOTHER_CONVERSATION lists AgentSession.{{member}}, which {{why}}. " +
 				`Remove it from ${RULE_FILE}.`,
@@ -88,37 +125,44 @@ export default {
 		const jobManagers = receiverTracker({
 			types: ["AsyncJobManager", "AsyncJobManagerApi"],
 			names: JOB_MANAGER_RECEIVER,
+			others: NOT_JOB_MANAGERS,
 		});
+		const text = node => context.sourceCode?.getText?.(node) ?? node.type;
 		/** Each job-ending member called or taken in an AgentSession member, with its receiver. */
 		const direct = [];
 		/** The member expressions that are a call's callee, so a member read anywhere else is a member taken. */
 		const callees = new Set();
 		const consider = (node, member) => {
-			if (ownPrivate(node, OWNER_JOB_ENDERS)) member.facts.ends = true;
+			if (member && ownPrivate(node, OWNER_JOB_ENDERS)) member.facts.ends = true;
 			const name = node.type === "MemberExpression" ? keyName(node.property, node.computed) : undefined;
-			if (name !== undefined && JOB_ENDING.has(name)) direct.push({ member, receiver: node.object });
+			if (name !== undefined && JOB_ENDING.has(name)) direct.push({ node, name, member, receiver: node.object });
 		};
 		return mergeVisitors(tracker.visitors, jobManagers.visitors, {
 			CallExpression(node) {
 				const member = tracker.current("AgentSession");
-				if (!member) return;
-				if (callsOwnPrivate(node, "beginInstanceChange")) member.facts.begins = true;
+				if (member && callsOwnPrivate(node, "beginInstanceChange")) member.facts.begins = true;
 				const callee = unwrap(node.callee);
 				if (callee?.type !== "MemberExpression") return;
 				callees.add(callee);
 				consider(callee, member);
 			},
 			MemberExpression(node) {
-				const member = tracker.current("AgentSession");
-				if (member && !callees.has(node)) consider(node, member);
+				if (!callees.has(node)) consider(node, tracker.current("AgentSession"));
 			},
 			"Program:exit"() {
 				if (!tracker.found("AgentSession")) {
 					context.report({ loc: { line: 1, column: 0 }, messageId: "noSessionClass" });
 					return;
 				}
-				for (const { member, receiver } of direct) {
-					if (jobManagers.holds(receiver)) member.facts.direct = true;
+				for (const { node, name, member, receiver } of direct) {
+					if (jobManagers.holds(receiver)) {
+						// Outside AgentSession's members no transition is read: a helper the members call is not.
+						if (member) member.facts.direct = true;
+						else context.report({ node, messageId: "outside", data: { name } });
+					} else {
+						const part = jobManagers.unresolved(receiver);
+						if (part) context.report({ node, messageId: "unresolved", data: { type: text(part) } });
+					}
 				}
 				const records = tracker.members("AgentSession");
 				for (const record of records.values()) {

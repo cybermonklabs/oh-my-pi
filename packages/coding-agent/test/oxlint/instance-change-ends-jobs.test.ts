@@ -2,8 +2,10 @@
  * omp/instance-change-ends-jobs (scripts/oxlint/rules/instance-change-ends-jobs.mjs): in AgentSession, a transition
  * that ends the owner's jobs gives the session a new instance, and one that gives it a new instance ends the owner's
  * jobs; a transition ends them through a listed job ender or a job-ending call on a job manager, however the manager
- * is reached. Real oxlint over scripts/oxlint/fixtures/instance-change-ends-jobs: each planted disagreement in `bad`
- * is found at its member, and `good`, whose disposal is the listed exception, is clean.
+ * is reached, and no code of the file outside AgentSession's members ends them. Real oxlint over
+ * scripts/oxlint/fixtures/instance-change-ends-jobs: each planted disagreement in `bad` is found at its member (a
+ * job-ending call on a receiver whose type the rule cannot read, and one in a helper outside the members, at their
+ * lines), and `good`, whose disposal is the listed exception, is clean.
  */
 import { describe, expect, it } from "bun:test";
 import { lintFixture } from "./oxlint";
@@ -50,6 +52,20 @@ describe("omp/instance-change-ends-jobs", () => {
 				rule: "omp/instance-change-ends-jobs",
 				at: `${SESSION}:41`,
 				message: expect.stringContaining("AgentSession.#stopThroughAlias cancels or retires"),
+			},
+			// A job-ending call on a receiver whose type is of another file, which may be the job manager. (The cache
+			// warmer's `cancel`, a type the rule lists as no job manager, stays quiet.)
+			{
+				rule: "omp/instance-change-ends-jobs",
+				at: `${SESSION}:54`,
+				message: expect.stringContaining("whose type this rule cannot read (`OwnerJobs`"),
+			},
+			// The job manager handed to a helper typed with a `Pick` of it (the reader's helper): the helper ends the
+			// owner's jobs outside the members the rule reads.
+			{
+				rule: "omp/instance-change-ends-jobs",
+				at: `${SESSION}:64`,
+				message: expect.stringContaining("`.cancelAll` on the job manager outside AgentSession's members"),
 			},
 		]);
 	});

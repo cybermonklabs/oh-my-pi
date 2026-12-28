@@ -42,4 +42,27 @@ export class AgentSession {
 		const jobs = this.#asyncJobManager;
 		jobs?.cancelAll({ ownerId: this.#agentId });
 	}
+
+	#importedJobs!: OwnerJobs;
+	#warmer!: CacheWarmer;
+
+	#stopThroughHelper(): void {
+		if (this.#asyncJobManager) reviewEndJobs(this.#asyncJobManager, this.#agentId);
+	}
+
+	#stopImportedJobs(): void {
+		this.#importedJobs.cancelAll({ ownerId: this.#agentId });
+	}
+
+	#stopWarmer(): void {
+		this.#warmer.cancel();
+	}
 }
+
+// The job manager handed to a helper typed with a part of it: the helper ends the owner's jobs where no member is.
+function reviewEndJobs(jobs: Pick<AsyncJobManagerApi, "cancelAll">, ownerId: string): void {
+	jobs.cancelAll({ ownerId });
+}
+
+import type { OwnerJobs } from "../async/owner-jobs";
+import type { CacheWarmer } from "./cache-warmer";

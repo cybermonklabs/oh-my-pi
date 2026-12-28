@@ -2,7 +2,8 @@
  * omp/instance-change-file-moves (scripts/oxlint/rules/instance-change-file-moves.mjs): each change of the session
  * file to another conversation's file gives the session a new instance, unless the change is one of the calls a keep
  * counts. Real oxlint over scripts/oxlint/fixtures/instance-change-file-moves: `bad` plants each way the census
- * breaks (a file change outside a transition, under any name of the session manager, a keep with a call more or
+ * breaks (a file change outside a transition, under any name or type of the session manager or a type the rule
+ * cannot read, a keep with a call more or
  * fewer than it counts or none, and the session manager's lists gone stale both ways) and each is found at its line;
  * `good`, which holds the census's session manager and its listed keeps, is clean.
  */
@@ -20,6 +21,13 @@ describe("omp/instance-change-file-moves", () => {
 		const expected: Array<[string, string]> = [
 			// The listed startup claim holds one call where the keep counts two.
 			["packages/coding-agent/src/main.ts:1", 'counts 2 call(s) at the site "claimOpenedSession"'],
+			// Through a receiver typed with a part of the session manager: a `Pick` (the reader's helper), an `Omit`
+			// and an alias of a `Pick`; then a receiver whose type is of another file, which may be a session manager.
+			// (`newSessionOfTheSession`, typed AgentSession, stays quiet.)
+			["packages/coding-agent/src/modes/controllers/planted-typed.ts:8", "planted-typed.ts newSession"],
+			["packages/coding-agent/src/modes/controllers/planted-typed.ts:12", "planted-typed.ts newSession"],
+			["packages/coding-agent/src/modes/controllers/planted-typed.ts:16", "planted-typed.ts fork"],
+			["packages/coding-agent/src/modes/controllers/planted-typed.ts:20", "cannot read (`SessionJournal`"],
 			// A branch copy through a nested session-manager receiver, and a computed call on another manager.
 			["packages/coding-agent/src/modes/controllers/planted.ts:9", "`.createBranchedSession(`"],
 			["packages/coding-agent/src/modes/controllers/planted.ts:10", "`.persistCopy(`"],

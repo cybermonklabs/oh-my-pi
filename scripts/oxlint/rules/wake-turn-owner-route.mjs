@@ -12,9 +12,11 @@
 //   `wakeJob.outcome.resolve(` or `.reject(`, nor by handing `wakeJob.outcome` to another call;
 // - the file sends to the IRC bus exactly once: one `.send(` (or `.send` taken off the bus) on a receiver that holds
 //   the bus, however it is reached (scripts/oxlint/lib/receivers.mjs: a name ending in `bus`/`Bus`, a name or
-//   property declared `IrcBus` or `IrcBusApi`, `IrcBus.global()`, or one given such an expression). That send is in
-//   the relay loop, after the loop's `if (<source>.from === <args>.ownerReportedId) continue;`, where `<args>` is the
-//   first parameter of the function declaration around the send: that function is the relay;
+//   property declared with a type that names `IrcBus` or `IrcBusApi` anywhere, as `Pick<IrcBus, "send">` or an alias
+//   of the file, `IrcBus.global()`, or one given such an expression); a `.send` on a receiver whose type the file
+//   cannot read (a type of another file, `typeof`, `import(…)`, `any`) is reported, as it may be the bus. That send
+//   is in the relay loop, after the loop's `if (<source>.from === <args>.ownerReportedId) continue;`, where `<args>`
+//   is the first parameter of the function declaration around the send: that function is the relay;
 // - the relay owner: the relay is called only directly, only in the monitor, is not exported, and each call passes
 //   `ownerReportedId: <condition> ? <owner> : undefined` in an object literal: `<owner>` is the `ownerId` the wake
 //   job is registered with, and the condition holds exactly where the owner's report may take its own route. Each
@@ -25,7 +27,8 @@
 //   `ownerId`, another owner, or a condition no route shares are each reported.
 //
 // What it cannot see: the outcome held under another name; a send through a bus the file reaches only through an
-// untyped call result, an untyped callback parameter or a collection (lib/receivers.mjs names those), or by a computed
+// untyped call result, an untyped callback parameter, a collection, or a type that matches its shape and names no type
+// (lib/receivers.mjs names those), or by a computed
 // name; an owner route of another name than those three; a route guarded other than by an `if` around it (an early
 // return before it); a name the relay's condition reads that is assigned again between the routes and the relay; and
 // whether a route whose term the condition shares does report (its other terms, as `ownerReport`, may be false): the
@@ -218,6 +221,11 @@ export default {
 			relayArgs:
 				"This call of the wake-turn relay passes its first argument in a form this rule cannot read: an object " +
 				"literal with no spread and exactly one `ownerReportedId`.",
+			unresolved:
+				"A `.send` on a receiver whose type this rule cannot read (`{{type}}`: a type of another file, `typeof`, " +
+				"`import(…)` or `any`): it may be the IRC bus, so the file may send to it more than once. Declare the " +
+				"receiver with a type this file shows (`IrcBus`, `IrcBusApi`, or one of the file that names it), or as " +
+				"the class it is.",
 			relayOwner:
 				"`ownerReportedId` must read `<condition> ? <owner> : undefined`, with <owner> the owner the wake job " +
 				"is registered with ({{owner}}) and the condition true where the owner's report takes its own route. " +
@@ -387,6 +395,10 @@ export default {
 			},
 			"Program:exit"() {
 				const sends = sendSites.filter(({ receiver }) => buses.holds(receiver));
+				for (const { node, receiver } of sendSites) {
+					const part = buses.unresolved(receiver);
+					if (part) context.report({ node, messageId: "unresolved", data: { type: text(part) } });
+				}
 				if (sends.length !== 1) {
 					context.report({ loc: FIRST_LINE, messageId: "sends", data: { found: sends.length } });
 				}

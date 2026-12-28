@@ -121,7 +121,9 @@ export default {
 		const file = sourcePath(context);
 		if (file === undefined) return {};
 		const strings = stringConstants();
-		const finalizers = receiverTracker({ types: ["FinalizationRegistry"] });
+		// A registry's `register(` is exempt here, so only a receiver of the registry's own type is one (`exact`): a
+		// type that only mentions a registry (`Map<string, FinalizationRegistry<…>>`) would hide a job registration.
+		const finalizers = receiverTracker({ types: ["FinalizationRegistry"], exact: true });
 		const registrations = [];
 		return mergeVisitors(strings.visitors, finalizers.visitors, {
 			CallExpression(node) {

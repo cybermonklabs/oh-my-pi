@@ -1,5 +1,6 @@
 // The manager's own rows: the payload its claim and its inspection return, its emptiness check, a skipped
-// delivery's text queued again, and the outcomes and snapshots it records.
+// delivery's text queued again, the outcomes and snapshots it records, and a refused delivery copied to the
+// owner's report, which takes the claim.
 export interface AsyncJobManagerApi {
 	getJob(id: string): AsyncJob | undefined;
 	getRunningJobs(filter?: AsyncJobFilter): AsyncJob[];
@@ -8,6 +9,24 @@ export interface AsyncJobManagerApi {
 	getDeliveryState(filter?: AsyncJobFilter): AsyncJobDeliveryState;
 	claimResult(ref: AsyncJobResultRef, claimant: ResultClaimant): ResultClaim;
 	inspectResult(ref: AsyncJobResultRef, viewer: ResultViewer): ResultInspection;
+}
+
+interface AsyncJobDelivery {
+	jobId: string;
+	registration: string | undefined;
+	text: string;
+	ownerId?: string;
+	ownerInstanceId?: string;
+	jobSnapshot: Pick<AsyncJob, "type" | "status" | "structured" | "agentId">;
+}
+
+export function reportUndeliveredOwnerResult(
+	job: Pick<AsyncJob, "id" | "ownerId" | "ownerInstanceId" | "agentId"> & { registration?: string | undefined },
+	manager: Pick<AsyncJobManagerApi, "claimResult">,
+): void {
+	if (job.ownerInstanceId === undefined || job.ownerId === undefined) return;
+	const ref = { id: job.id, registration: job.registration };
+	void sendUnconfirmedOwnerReport(job.ownerId, () => manager.claimResult(ref, REPORT_CLAIMANT));
 }
 
 function payloadOf(job: AsyncJob): JobResultPayload {
@@ -76,6 +95,18 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 
 	#enqueueDelivery(job: AsyncJob, text: string): void {
 		this.#deliveries.push({ jobId: job.id, text, jobSnapshot: { type: job.type, structured: job.structured } });
+	}
+
+	#deliverDelivery(delivery: AsyncJobDelivery, sink: AsyncJobDeliverySink | undefined): Promise<void> {
+		if (delivery.ownerId !== undefined && delivery.ownerInstanceId === undefined) {
+			reportUndeliveredOwnerResult({ ...delivery, id: delivery.jobId, agentId: delivery.jobSnapshot.agentId }, this);
+			return Promise.resolve();
+		}
+		if (!sink) {
+			reportUndeliveredOwnerResult({ ...delivery, id: delivery.jobId, agentId: delivery.jobSnapshot.agentId }, this);
+			return Promise.resolve();
+		}
+		return sink(delivery);
 	}
 
 	#reconstructEvictedJob(delivery: AsyncJobDelivery): AsyncJob {
