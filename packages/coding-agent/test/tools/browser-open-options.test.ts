@@ -11,6 +11,7 @@ import { findFreeCdpPort } from "@oh-my-pi/pi-coding-agent/tools/browser/attach"
 import {
 	DownloadManager,
 	type DownloadPlacement,
+	fetchFileFromPage,
 	responseFilename,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/downloads";
 import {
@@ -407,9 +408,11 @@ describe("browser open options CDP helpers", () => {
 
 	it("leaves Chrome's folder alone in a connected browser with a window, and moves only the tab's file", async () => {
 		const behaviors: unknown[] = [];
-		const { elsewhere, complete, report } = await fakeDownloads(async (method, params) => {
+		const { directory, elsewhere, downloads, complete, report } = await fakeDownloads(async (method, params) => {
 			if (method === "Browser.setDownloadBehavior") behaviors.push(params);
 		}, false);
+		// Chrome writes the file once omp listens, however long that took.
+		await downloads.enable(directory);
 		const saved = path.join(elsewhere, "report.txt");
 		await Bun.write(saved, "bytes");
 
@@ -463,6 +466,13 @@ describe("browser open options CDP helpers", () => {
 		expect(await Bun.file(report).text()).toBe("the user's own");
 		expect(await fs.readlink(link)).toBe(path.join(directory, "nowhere"));
 		expect(notices).toEqual([`report.txt was already in ${directory}, so this download is report (2).txt.`]);
+	});
+
+	it("says nothing of a taken name when the page's own name ends in a number", async () => {
+		const { directory, complete, guidFile, notices } = await fakeDownloads();
+		const { guid, saved } = await guidFile();
+		expect(await complete(guid, saved, "report (1).txt")).toBe(path.join(directory, "report (1).txt"));
+		expect(notices).toEqual([]);
 	});
 
 	it("says that a name was taken when the download ends and again to the wait that takes it later", async () => {
@@ -523,11 +533,63 @@ describe("browser open options CDP helpers", () => {
 		);
 	});
 
+	it.each(["a trailing slash", "a link"])(
+		"leaves a download as it is when a wait names its own folder with %s",
+		async spelling => {
+			const { directory, elsewhere, complete, guidFile, report, notices } = await fakeDownloads();
+			const link = path.join(elsewhere, "link");
+			await fs.symlink(directory, link);
+			const { guid, saved } = await guidFile();
+			const dir = spelling === "a link" ? link : directory + path.sep;
+			expect(await complete(guid, saved, "report.txt", { dir })).toBe(report);
+			expect(await fs.readdir(directory)).toEqual(["report.txt"]);
+			expect(notices).toEqual([]);
+		},
+	);
+
+	// A network disk can stamp files with a clock behind this machine's.
+	it("moves a file of a browser omp started where a wait asks, whatever its time", async () => {
+		const { complete, guidFile } = await fakeDownloads();
+		const wanted = await tempDir();
+		const { guid, saved } = await guidFile();
+		await fs.utimes(saved, new Date(Date.now() - 60_000), new Date(Date.now() - 60_000));
+		expect(await complete(guid, saved, "report.txt", { dir: wanted })).toBe(path.join(wanted, "report.txt"));
+	});
+
+	// Without omp's patch, as in an install from npm, puppeteer runs `page.evaluate` in the page's own world.
+	it("keeps a file whose name a page can make of the id it answers a fetch with", async () => {
+		const directory = await tempDir();
+		const own = path.join(directory, "report.pdf.omp-chosen.part");
+		await Bun.write(own, "the user's own");
+		const answers = [
+			{
+				id: "chosen",
+				ok: true,
+				status: 200,
+				statusText: "OK",
+				url: "https://example.com/report.pdf",
+				contentType: "application/pdf",
+				disposition: null,
+			},
+			{ data: btoa("bytes"), done: true },
+		];
+		const page = { evaluate: async () => answers.shift() } as unknown as Page;
+		const fetched = await fetchFileFromPage(page, "/report.pdf", { directory });
+		expect(fetched.path).toBe(path.join(directory, "report.pdf"));
+		expect(await Bun.file(fetched.path).text()).toBe("bytes");
+		expect(await Bun.file(own).text()).toBe("the user's own");
+		expect((await fs.readdir(directory)).toSorted()).toEqual(["report.pdf", "report.pdf.omp-chosen.part"]);
+	});
+
 	// A Chrome on another machine can name a path where this machine has a file of the user's.
 	it.each(["older", "of another size", "a link"])(
 		"does not move the file at Chrome's path when it is %s",
 		async kind => {
-			const { directory, elsewhere, complete, notices } = await fakeDownloads(async () => undefined, false);
+			const { directory, elsewhere, downloads, complete, report, notices } = await fakeDownloads(
+				async () => undefined,
+				false,
+			);
+			await downloads.enable(directory);
 			const file = path.join(elsewhere, "report.txt");
 			const own = kind === "a link" ? path.join(elsewhere, "own.t") : file;
 			const content = kind === "of another size" ? "the user's own" : "bytes";
@@ -535,10 +597,14 @@ describe("browser open options CDP helpers", () => {
 			if (kind === "older") await fs.utimes(own, new Date(Date.now() - 10_000), new Date(Date.now() - 10_000));
 			// The link itself is five bytes long too, so its size does not give it away.
 			if (kind === "a link") await fs.symlink("own.t", file);
-			expect(await complete(crypto.randomUUID(), file)).toBe(file);
+			expect(await complete(crypto.randomUUID(), file, "report.txt", { filename: "asked.txt" })).toBe(file);
 			expect(await Bun.file(own).text()).toBe(content);
 			expect(await fs.readdir(directory)).toEqual([]);
-			expect(notices).toEqual([expect.stringContaining(`omp did not move ${file} to `)]);
+			// The tab's folder, then the name the wait asked for.
+			expect(notices).toEqual([
+				expect.stringContaining(`omp did not move ${file} to ${report}: `),
+				expect.stringContaining(`omp did not move ${file} to ${path.join(elsewhere, "asked.txt")}: `),
+			]);
 		},
 	);
 
@@ -720,8 +786,22 @@ describe("browser open options CDP helpers", () => {
 		expect(downloads.list()[0]?.path).toBe(download.path);
 	});
 
+	it("leaves the file at a relay download's path when it is not the one Chrome saved", async () => {
+		const wanted = await tempDir("omp-relay-wanted-");
+		const own = path.join(await tempDir("omp-relay-chrome-"), "march.csv");
+		await Bun.write(own, "the user's own");
+		const { downloads, notices, item, emit } = fakeRelayDownloads();
+		await downloads.start();
+		const waiting = downloads.wait({ dir: wanted });
+		await downloads.arming;
+		emit(item({ filename: own, state: "complete", fileSize: 4 }));
+		expect((await waiting).path).toBe(own);
+		expect(await Bun.file(own).text()).toBe("the user's own");
+		expect(notices).toEqual([expect.stringContaining(`omp did not move ${own} to `)]);
+	});
+
 	it("resolves a relay wait with an interrupted download and Chrome's reason, and lists it", async () => {
-		const { downloads, item, emit } = fakeRelayDownloads();
+		const { downloads, notices, item, emit } = fakeRelayDownloads();
 		await downloads.start();
 		const waiting = downloads.wait();
 		await downloads.arming;
@@ -729,6 +809,7 @@ describe("browser open options CDP helpers", () => {
 		const download = await waiting;
 		expect(download).toMatchObject({ path: "", state: "interrupted", error: "NETWORK_FAILED", bytes: 3 });
 		expect(downloads.list()).toEqual([download]);
+		expect(notices).toEqual([]);
 	});
 
 	it("reports a download Chrome refused as blocked", async () => {

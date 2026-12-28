@@ -9,6 +9,7 @@
 - Fixed a chat session's relay missing the tab changes made while its hello was being built
 - Fixed a late answer about a tab's activation bringing back an older URL, title or selection after a reconnect
 - Fixed the extension taking any "Another debugger is already attached" refusal as its own attachment; it now adopts the tab only when a probe shows the attachment is its own
+- Fixed `tab.waitForDownload({ dir, filename })` replacing, then removing, your own file called `filename` in Chrome's download folder; Chrome now saves the download under the next free name there, and omp moves it to `dir`
 - Fixed a tab the extension kept as attached after Chrome ended its attachment while omp was attaching it or reconnecting, so omp's next commands on it failed with "Debugger is not attached"
 
 ## [19.4.8] - 2026-12-07

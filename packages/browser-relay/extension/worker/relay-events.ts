@@ -64,7 +64,8 @@ function forwarded(item: chrome.downloads.DownloadItem): boolean {
 }
 
 function suggestion(filename: string | undefined): chrome.downloads.FilenameSuggestion | undefined {
-	return filename === undefined ? undefined : { filename, conflictAction: "overwrite" };
+	// Chrome's folder is the user's: omp alone knows whether the wait meant a file there.
+	return filename === undefined ? undefined : { filename, conflictAction: "uniquify" };
 }
 
 /** Turn the relay's download naming on or off; off hands every held download Chrome's own name. */

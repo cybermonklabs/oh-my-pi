@@ -114,7 +114,10 @@ export class DownloadManager {
 	#directory?: string;
 	#arming?: Promise<void>;
 	#session?: CDPSession;
-	/** When this manager began to hear Chromium's downloads; 0 for the relay, which also hands over earlier ones. */
+	/**
+	 * When this manager began to hear Chromium's downloads; 0 for the relay, which also hands over earlier ones, and
+	 * per tab, where omp itself put the file in place.
+	 */
 	#listeningSince = 0;
 	#connection?: Connection;
 	readonly #pending = new Map<string, PendingDownload>();
@@ -178,7 +181,7 @@ export class DownloadManager {
 		if (!this.#session) {
 			this.#perTab ||= await isHeadless(this.#browser);
 			this.#session = await createBrowserSession(this.#browser);
-			this.#listeningSince = Date.now();
+			this.#listeningSince = this.#perTab ? 0 : Date.now();
 			this.#session.on("Browser.downloadWillBegin", this.#willBegin);
 			this.#session.on("Browser.downloadProgress", this.#progress);
 		}
@@ -513,7 +516,7 @@ export class DownloadManager {
 		if (!(await savedFileAppears(source))) {
 			this.#settle(
 				new ToolError(
-					`Download failed: ${pending.url}: the browser finished it, but ${source ? `no file is at ${source} on this machine` : "did not say where it saved the file"}`,
+					`Download failed: ${pending.url}: the browser finished it, but ${source ? `no file is at ${source} on this machine` : "did not say where it saved the file (Chrome does from version 138). It is probably in the browser's own download folder; tab.fetchFile(url) saves it where omp can find it"}`,
 				),
 			);
 			return;
@@ -592,7 +595,11 @@ export class DownloadManager {
 		}
 		const current = chromeDirname(download.path);
 		const directory = placement.dir ?? current;
-		if (directory === current && (placement.filename ?? download.filename) === download.filename) return download;
+		if (
+			(placement.filename ?? download.filename) === download.filename &&
+			(directory === current || (await isSameFolder(directory, current)))
+		)
+			return download;
 		let target = path.join(directory, placement.filename ?? takenName(download) ?? download.filename);
 		if (!(await savedFileAppears(download.path))) {
 			this.#tell(
@@ -862,8 +869,9 @@ export async function fetchFileFromPage(
 	const filename = options.filename === undefined ? suggestedFilename : plainFilename(options.filename);
 	await fs.mkdir(options.directory, { recursive: true });
 	let target = path.join(options.directory, filename);
-	const partial = `${target}.omp-${head.id}.part`;
-	const file = await fs.open(partial, "w");
+	// The page chose `head.id`: a name made of it could be any file's.
+	const partial = `${target}.omp-${crypto.randomUUID()}.part`;
+	const file = await fs.open(partial, "wx");
 	let bytes = 0;
 	let saved = false;
 	try {
@@ -961,6 +969,15 @@ async function savedFileAppears(file: string): Promise<boolean> {
  */
 async function isGuidFile(source: string, guid: string): Promise<boolean> {
 	return DOWNLOAD_GUID.test(guid) && path.basename(source) === guid && (await fs.lstat(source)).isFile();
+}
+
+/** Whether two paths name one folder on this machine, as with a trailing slash or a link. */
+async function isSameFolder(one: string, other: string): Promise<boolean> {
+	try {
+		return (await fs.realpath(one)) === (await fs.realpath(other));
+	} catch {
+		return false;
+	}
 }
 
 /**
