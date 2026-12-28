@@ -44,6 +44,7 @@ import {
 	cfgProvidersStreamIdleTimeoutSeconds,
 	cfgRelocateForeignReasoning,
 	cfgRetryMaxDelayMs,
+	cfgRetryRateLimitMaxTotalDelayMs,
 	cfgTextVerbosity,
 	validateProviderMaxInFlightRequests,
 } from "./settings";
@@ -218,6 +219,19 @@ export function createSettingsAwareStreamFn(
 						onLane: slowModeContext?.onLane,
 					})
 				: undefined;
+		// A turn that limits the sum of its rate-limit waits makes them itself: the slow lane's wait for capacity
+		// after a 429 is handed to it too, once the lane has read the refusal. Its waits after an overload stay.
+		if (
+			slowModeHooks &&
+			streamOptions?.retryRateLimits === false &&
+			cfgRetryRateLimitMaxTotalDelayMs.get(settings) > 0
+		) {
+			const onFailure = slowModeHooks.onFailure;
+			slowModeHooks.onFailure = async failure => {
+				const retry = await onFailure(failure);
+				return failure.httpStatus === 429 && retry?.capacityWait ? undefined : retry;
+			};
+		}
 		// Opt-in: storage keeps prompts and outputs on Meta's side. The setting
 		// also reads PI_MUSE_STORE_RESPONSES, which overrides it while set.
 		const storeResponses =

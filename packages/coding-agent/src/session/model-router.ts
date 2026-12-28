@@ -33,8 +33,9 @@
  * read under the run's abort signal; a cooldown recorded while the key was read passes it over too:
  * - `model`: the candidate the run goes to, with its key;
  * - `wait`: every candidate the run may take is cooling, and the soonest cooldown ends within
- *   `retry.maxDelayMs` (0 turns that ceiling off, as for every retry wait);
- * - `blocked`: the soonest cooldown ends past `retry.maxDelayMs`: the run ends with
+ *   `retry.maxDelayMs` (0 turns that ceiling off, as for every retry wait) and, after a rate limit, within
+ *   what the turn may still wait ({@link RouteRequest.rateLimitWait});
+ * - `blocked`: the soonest cooldown ends past one of these bounds: the run ends with
  *   {@link ModelRouter.stopFor}'s retryable `model_cooldown` stop, which names that route and its end,
  *   and sends nothing;
  * - `none`: no candidate can serve and none is cooling: each was passed over for its key (`keyless` lists
@@ -65,7 +66,7 @@ import { cfgRetry } from "./settings";
 export const DEFAULT_FAILURE_COOLDOWN_MS = 5 * 60 * 1000;
 
 /** Why a route cools. */
-export type RouteFailureCause = "error" | "usage" | "credential" | "extension" | "refusal";
+export type RouteFailureCause = "error" | "rate-limit" | "usage" | "credential" | "extension" | "refusal";
 
 /** A failure {@link ModelRouter.recordFailure} records. */
 export interface RouteFailure {
@@ -102,6 +103,13 @@ export interface CoolingRoute {
 	route: string;
 	untilMs: number;
 	cause: string | undefined;
+	/** The limit a `blocked` answer's wait is past, when it is the request's own ({@link RouteRequest.rateLimitWait}). */
+	pastLimit?: string;
+}
+
+/** Whether `cooling` follows a rate limit of a turn that limits the sum of its rate-limit waits. */
+export function coolsForRateLimit(cooling: CoolingRoute): boolean {
+	return cooling.cause?.startsWith("rate-limit") === true;
 }
 
 /** A candidate the effort cap passed over before the one that serves: its route and the reason naming the cap. */
@@ -158,6 +166,11 @@ export interface RouteRequest<T extends RouteCandidate> {
 	throwOnKeyError?: boolean;
 	/** The provider session keys resolve for, when not the session's own (an advisor's). */
 	keySessionId?: string;
+	/**
+	 * What the turn may still wait after rate limits (`retry.rateLimitMaxTotalDelayMs`), and the words that name it: a
+	 * second bound, beside `retry.maxDelayMs`, on the wait for a route that {@link coolsForRateLimit}.
+	 */
+	rateLimitWait?: { leftMs: number; name: string };
 }
 
 /** A recorded cooldown, as {@link ModelRouter} hands it to its `onRecord` listener. */
@@ -188,7 +201,8 @@ export function keylessServing<T extends RouteCandidate>(
 /** The text a run that cannot wait for `cooling` ends with: it names that cooldown and its end. */
 export function describeCooldown(cooling: CoolingRoute, boundMs: number): string {
 	const cause = cooling.cause ? ` (${cooling.cause})` : "";
-	return `Every model this turn can use is cooling; the soonest, ${cooling.route}${cause}, cools until ${new Date(cooling.untilMs).toISOString()}, past retry.maxDelayMs (${boundMs}ms), so the turn ends without a request.`;
+	const limit = cooling.pastLimit ?? `retry.maxDelayMs (${boundMs}ms)`;
+	return `Every model this turn can use is cooling; the soonest, ${cooling.route}${cause}, cools until ${new Date(cooling.untilMs).toISOString()}, past ${limit}, so the turn ends without a request.`;
 }
 
 /**
@@ -344,12 +358,19 @@ export class ModelRouter {
 		return `effort cap ${ceiling}: ${formatModelStringWithRouting(candidate.model)} has no effort at or under it`;
 	}
 
-	/** The wait or block for `soonest`, by the wait bound; `none` without one, naming the `keyless` candidates. */
-	#waitOrBlock<T extends RouteCandidate>(soonest: CoolingRoute | undefined, keyless?: readonly T[]): RouteAnswer<T> {
+	/** The wait or block for `soonest`, by the wait bounds; `none` without one, naming the `keyless` candidates. */
+	#waitOrBlock<T extends RouteCandidate>(
+		soonest: CoolingRoute | undefined,
+		rateLimitWait: RouteRequest<T>["rateLimitWait"],
+		keyless?: readonly T[],
+	): RouteAnswer<T> {
 		if (!soonest) return keyless?.length ? { kind: "none", keyless } : NONE;
-		return soonest.untilMs - Date.now() <= this.waitBoundMs()
-			? { kind: "wait", cooling: soonest }
-			: { kind: "blocked", cooling: soonest };
+		const waitMs = soonest.untilMs - Date.now();
+		if (waitMs > this.waitBoundMs()) return { kind: "blocked", cooling: soonest };
+		if (rateLimitWait && waitMs > rateLimitWait.leftMs && coolsForRateLimit(soonest)) {
+			return { kind: "blocked", cooling: { ...soonest, pastLimit: rateLimitWait.name } };
+		}
+		return { kind: "wait", cooling: soonest };
 	}
 
 	/** The one answer for `request`: see the module's doc comment. */
@@ -441,7 +462,7 @@ export class ModelRouter {
 			const answer = await serve(candidate);
 			if (answer) return answer;
 		}
-		const answer = this.#waitOrBlock(soonest, keyless);
+		const answer = this.#waitOrBlock(soonest, request.rateLimitWait, keyless);
 		return answer.kind === "none" && answer.keyless ? { ...answer, passedOver, capped: cappedSoFar() } : answer;
 	}
 
@@ -459,7 +480,7 @@ export class ModelRouter {
 			if (!found) return { kind: "model", candidate, apiKey: undefined };
 			if (!soonest || found.untilMs < soonest.untilMs) soonest = found;
 		}
-		return this.#waitOrBlock(soonest);
+		return this.#waitOrBlock(soonest, request.rateLimitWait);
 	}
 
 	/**

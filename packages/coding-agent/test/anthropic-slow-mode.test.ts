@@ -1,5 +1,6 @@
-import { beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { AnthropicSlowModeFailure, AnthropicSlowModeHooks, AnthropicSlowModeSignal, Model } from "@oh-my-pi/pi-ai";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "../src/config/settings";
 import {
 	type AnthropicSlowModeLane,
@@ -7,6 +8,8 @@ import {
 	formatUsageLimitLabel,
 } from "../src/session/anthropic-slow-mode";
 import { createSettingsAwareStreamFn } from "../src/session/settings-stream-fn";
+import { withOfficialAnthropicEndpoint } from "./helpers/anthropic-endpoint";
+import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 
 const LANE = "cred:1";
 const OTHER_LANE = "cred:2";
@@ -219,6 +222,9 @@ describe("AnthropicSlowModeController", () => {
 });
 
 describe("createSettingsAwareStreamFn slow-mode wiring", () => {
+	withOfficialAnthropicEndpoint();
+	afterEach(() => vi.restoreAllMocks());
+
 	const anthropicModel = { api: "anthropic-messages", provider: "anthropic", id: "claude-sonnet-4-5" } as Model;
 	const openaiModel = { api: "openai-responses", provider: "openai", id: "gpt-5" } as Model;
 
@@ -253,4 +259,61 @@ describe("createSettingsAwareStreamFn slow-mode wiring", () => {
 			if (active) expect(seenLanes).toEqual([LANE]);
 		},
 	);
+
+	// A session that limits the sum of its rate-limit waits makes and counts them itself, so the slow lane's wait for
+	// capacity after a 429 is its too. An overload is no rate limit: the lane waits it out as before.
+	it.each([
+		{ name: "hands the turn of a session with a limit", totalMs: 310_000, retryRateLimits: false, handsOver: true },
+		{ name: "waits for a side request of that session", totalMs: 310_000, handsOver: false },
+		{ name: "waits for the turn of a session with no limit", totalMs: 0, retryRateLimits: false, handsOver: false },
+	])("after a 429 for want of capacity, $name", async ({ totalMs, retryRateLimits, handsOver }) => {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected bundled anthropic/claude-sonnet-4-5");
+		const sleeps = mockSchedulerWaitWithClock();
+		const lanes = new AnthropicSlowModeLanes();
+		await lanes.hooks({}).onFailure(wall(nowSec() + 3_600));
+		const send = createSettingsAwareStreamFn(
+			Settings.isolated({ "providers.anthropic.slowMode": "auto", "retry.rateLimitMaxTotalDelayMs": totalMs }),
+			undefined,
+			{ lanes },
+		);
+		/** Sends one request whose first answer is `refusal` and whose next ends it; its statuses and long sleeps. */
+		const request = async (refusal: { status: number; type: string; slow: string }) => {
+			const statuses: number[] = [];
+			sleeps.mockClear();
+			const stream = await send(
+				model,
+				{ messages: [{ role: "user", content: "hello", timestamp: 0 }] },
+				{
+					apiKey: "sk-ant-oat-test",
+					credentialId: 1,
+					retryRateLimits,
+					fetch: async () => {
+						const { status, type } = statuses.length === 0 ? refusal : { status: 400, type: "end" };
+						statuses.push(status);
+						const headers = { "anthropic-ratelimit-unified-slow-status": refusal.slow };
+						return Response.json({ type: "error", error: { type, message: "test" } }, { status, headers });
+					},
+				},
+			);
+			const { errorStatus } = await stream.result();
+			return {
+				statuses,
+				errorStatus,
+				waits: sleeps.mock.calls.filter(([delayMs]) => Number(delayMs) >= 1_000).length,
+			};
+		};
+
+		expect(await request({ status: 429, type: "rate_limit_error", slow: "slot_busy" })).toEqual(
+			handsOver
+				? { statuses: [429], errorStatus: 429, waits: 0 }
+				: { statuses: [429, 400], errorStatus: 400, waits: 1 },
+		);
+		expect(lanes.lane(LANE).isActive()).toBe(true);
+		expect(await request({ status: 529, type: "overloaded_error", slow: "active" })).toEqual({
+			statuses: [529, 400],
+			errorStatus: 400,
+			waits: 1,
+		});
+	});
 });

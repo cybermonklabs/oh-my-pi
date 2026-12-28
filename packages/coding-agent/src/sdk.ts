@@ -511,6 +511,7 @@ import {
 	cfgProvidersCacheWarmingStrategy,
 	cfgRetryFallbackChains,
 	cfgRetryModelFallback,
+	cfgRetryRateLimitMaxTotalDelayMs,
 	cfgSampling,
 	cfgSkillful,
 	cfgThinkingBudgets,
@@ -6461,9 +6462,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					omitDemotedReasoning: session?.omitsDemotedReasoning(streamModel) || streamOptions?.omitDemotedReasoning,
 					// The warmer's tool-choice rule reads the model the request goes out as in this format.
 					kimiApiFormat: resolveKimiApiFormat(settings, streamOptions?.kimiApiFormat),
-					// With another route for this model, a rate limit reaches turn recovery
-					// after one request instead of the provider resending it.
-					...(session?.hasRateLimitFallback(streamModel) ? { retryRateLimits: false } : {}),
+					// With another route for this model, or a limit on the sum of the turn's
+					// rate-limit waits, a rate limit reaches turn recovery after one request
+					// instead of the provider resending it.
+					...(cfgRetryRateLimitMaxTotalDelayMs.get(settings) > 0 || session?.hasRateLimitFallback(streamModel)
+						? { retryRateLimits: false }
+						: {}),
 				};
 				const request = {
 					provider: streamModel.provider,

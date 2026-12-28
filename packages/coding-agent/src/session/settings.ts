@@ -999,6 +999,19 @@ export const cfgRetryRateLimitFallbackMaxContextTokens = register({
 	},
 });
 
+export const cfgRetryRateLimitMaxTotalDelayMs = register({
+	id: "retry.rateLimitMaxTotalDelayMs",
+	type: "number",
+	default: 0,
+	ui: {
+		tab: "model",
+		group: "Retry & Fallback",
+		label: "Rate Limit Total Wait",
+		description:
+			"The most a turn waits after rate limits in all, in ms, across the models retry.fallbackChains moves it to. retry.maxDelayMs limits each wait, this setting their sum: a wait must fit both. A wait that does not fit is not shortened: the turn goes to a fallback model that can serve now, or ends. Not counted, so a turn can take longer: waits that the Codex, Google, Bedrock, Ollama, Cursor and Factory Droid transports make inside one request, and those of side requests, compaction and advisors. 0 (the default) sets no limit on the sum.",
+	},
+});
+
 export const cfgRetryUsageAwareFallback = register({
 	id: "retry.usageAwareFallback",
 	type: "boolean",
@@ -1122,6 +1135,7 @@ export const cfgRetry = combine({
 	fallbackOn: cfgRetryFallbackOn,
 	rateLimitWalksChain: cfgRetryRateLimitWalksChain,
 	rateLimitFallbackMaxContextTokens: cfgRetryRateLimitFallbackMaxContextTokens,
+	rateLimitMaxTotalDelayMs: cfgRetryRateLimitMaxTotalDelayMs,
 	usageAwareFallback: cfgRetryUsageAwareFallback,
 	usageReservePct: cfgRetryUsageReservePct,
 	usageReservePolicy: cfgRetryUsageReservePolicy,
