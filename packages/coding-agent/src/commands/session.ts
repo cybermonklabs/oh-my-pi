@@ -17,6 +17,7 @@ import { SessionMoveRefusedError } from "../session/session-manager";
 import { defaultSessionStorage, probeSessionLeases } from "../session/session-storage";
 import {
 	assertSessionsOnDisk,
+	type DiskOnlyReason,
 	NO_SESSION_LEASE_REASON,
 	SessionStorageUnsupportedError,
 } from "../session/session-storage-config";
@@ -46,15 +47,17 @@ const UNPACK_NOTE: Record<UnpackMode, string> = {
 
 /**
  * Why each action needs session files on disk. Under `session.storage: sql`
- * a session is a database row: there is no file to pack, place, or mark, and
- * its claim lives in the database rather than in the session-file ownership
- * lease a probe reads, so each refuses rather than act on files that are not
- * the session.
+ * a session is a database row, and in a module's store (Redis) a key: there is
+ * no file to pack, place, or mark, and its claim, if any, is the store's own
+ * rather than the session-file ownership lease a probe reads, so each refuses
+ * rather than act on files that are not the session.
  */
-const DISK_ONLY_REASONS: Record<SessionAction, string> = {
-	pack: "it archives a session file and its artifact directory from disk, and this store keeps the transcripts as database rows",
+const DISK_ONLY_REASONS: Record<SessionAction, DiskOnlyReason> = {
+	pack: store =>
+		`it archives a session file and its artifact directory from disk, and this store keeps the transcripts as ${store.records}`,
 	unpack: "it places a session file and its artifact directory on disk, where this store would never read them",
-	moved: "it marks the session file on disk as moved away, and this store keeps the session as a database row",
+	moved: store =>
+		`it marks the session file on disk as moved away, and this store keeps the session among its ${store.records}`,
 	lease: NO_SESSION_LEASE_REASON,
 };
 
