@@ -23824,9 +23824,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			) {
 				sessionContext = await this.sessionManager.withHistory(() => this.buildDisplaySessionContext(targetModel));
 			}
-			const didReloadConversationChange =
-				previousSessionContext !== undefined &&
-				didSessionMessagesChange(previousSessionContext.messages, sessionContext.messages);
 			this.#throwIfDisposedDuringTransition();
 			this.#rehydrateCheckpointRewindState();
 
@@ -23844,8 +23841,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					reason: "resume",
 					previousSessionFile,
 				});
+				this.#throwIfDisposedDuringTransition();
+				// The hook may have written to the target's journal (a compaction it committed there, for one): the
+				// switch installs the context that journal holds once the hook returned, never the one built before it.
+				sessionContext = await this.sessionManager.withHistory(() => this.buildDisplaySessionContext(targetModel));
 			}
 			this.#throwIfDisposedDuringTransition();
+			const didReloadConversationChange =
+				previousSessionContext !== undefined &&
+				didSessionMessagesChange(previousSessionContext.messages, sessionContext.messages);
 
 			// The agent holds B's messages from here, for the steps below; readers get them, with B's journal, only
 			// at the commit. Persisted once the switch can no longer roll back, below. A reload stays on its journal: a

@@ -17,7 +17,8 @@
  * switch outer / compaction inner (started by a before-switch reconciler or a `session_switch` hook, released first),
  * each also disposed while the outer pause holds, and a switch that releases while the compaction its
  * `session_switch` hook started still holds on B. Then, once every pause released: the session hears the agent
- * again (E9 is seen live and written once, to the journal it holds).
+ * again (E9 is seen live and written once, to the journal it holds), and a compaction committed on the target of a
+ * switch or a reload, also from inside its `session_switch` hook, is in the live context as in the journal.
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
@@ -60,9 +61,13 @@ function textOf(message: AssistantMessage | undefined): string {
 interface Hooks {
 	/** Inside `session_before_compact`, while the manual compaction holds the events. The hook then cancels. */
 	beforeCompact?: (signal: AbortSignal) => Promise<void> | void;
+	/** The compaction commits instead: `session_before_compact` returns a summary that keeps from the run's reply on. */
+	commitCompact?: boolean;
 	/** Inside the next `session_switch`, while a switch holds the events and the manager is on the target. */
 	onSwitch?: () => Promise<void> | void;
 }
+
+const COMMITTED_SUMMARY = "the summary of a compaction the probe's hook commits";
 
 interface Note {
 	transitioning: boolean;
@@ -92,7 +97,20 @@ describe("nested agent-event pauses", () => {
 	const probeHooks: ExtensionFactory = pi => {
 		pi.on("session_before_compact", async event => {
 			await hooks.beforeCompact?.(event.signal);
-			return { cancel: true };
+			if (!hooks.commitCompact) return { cancel: true };
+			const kept = event.branchEntries.find(
+				entry =>
+					entry.type === "message" && entry.message.role === "assistant" && textOf(entry.message) === RUN_REPLY,
+			);
+			if (!kept) throw new Error("Expected the run's reply on the branch, to keep from");
+			return {
+				compaction: {
+					summary: COMMITTED_SUMMARY,
+					firstKeptEntryId: kept.id,
+					tokensBefore: event.preparation.tokensBefore,
+					details: {},
+				},
+			};
 		});
 		pi.on("session_switch", async () => {
 			const run = hooks.onSwitch;
@@ -773,4 +791,46 @@ describe("nested agent-event pauses", () => {
 			e10InB: 1,
 		});
 	}, 40_000);
+
+	// ---- A compaction committed on the session a switch or a reload goes to. The live context holds what the
+	// journal holds: the compacted context, also where the `session_switch` hook committed it, which the switch
+	// installs once the hook returned instead of the context it built before the hook. ----
+
+	it.each([
+		{ when: "after a switch to B", target: "b", inHook: false },
+		{ when: "by the session_switch hook of a switch to B", target: "b", inHook: true },
+		{ when: "by the session_switch hook of a reload of A", target: "a", inHook: true },
+	] as const)(
+		"the live context holds the compaction committed $when, as a rebuild of the journal does",
+		async ({ target, inHook }) => {
+			using tempDir = TempDir.createSync("@omp-nested-pause-committed-");
+			const p = await start(tempDir);
+			if (target === "b") await growB(p);
+			const file = p[target];
+			hooks.commitCompact = true;
+			let compact = "not run";
+			const compactTarget = async (): Promise<void> => {
+				compact = await bounded(outcomeOf(p.session.compact().then(result => result.summary)));
+			};
+			if (inHook) hooks.onSwitch = compactTarget;
+			const switched = await bounded(outcomeOf(p.session.switchSession(file)));
+			if (!inHook) await compactTarget();
+			await settle(p.session);
+			const journal = p.session.sessionManager.buildSessionContext().messages.map(message => message.role);
+			expect({
+				switched,
+				compact,
+				on: p.session.sessionManager.getSessionFile(),
+				journalCompacted: journal[0] === "compactionSummary",
+				live: p.session.agent.state.messages.map(message => message.role),
+			}).toEqual({
+				switched: "ran: true",
+				compact: `ran: ${COMMITTED_SUMMARY}`,
+				on: file,
+				journalCompacted: true,
+				live: journal,
+			});
+		},
+		30_000,
+	);
 });
