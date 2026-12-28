@@ -35,7 +35,7 @@ import {
 	type SessionTitleUpdate,
 	serializeTitleSlot,
 } from "./session-title-slot";
-import type { SessionStoreInput, SessionStorageReads } from "./writer-lease";
+import type { SessionStoreInput, SessionStorageReads, WriterLease } from "./writer-lease";
 
 /** Shared base flags for the held transcript descriptor; callers add `O_APPEND` or `O_TRUNC`. */
 const SESSION_WRITE_FLAGS = fs.constants.O_WRONLY | fs.constants.O_CREAT;
@@ -732,20 +732,19 @@ export interface SessionStorage {
 	 */
 	readonly leaseExemption?: "private-store" | "claims-off";
 	/**
-	 * Make each write this store publishes check, just before it lands, that its key still holds the session it is
-	 * written for. `guard` names that session for a key (its id), or `undefined` for a key no such check covers; it is
-	 * asked when the write is queued, so a write is checked against the session it was made for even when its
-	 * writer has moved on by the time it publishes. A write whose key holds another session, or none, is refused
-	 * with {@link SessionKeyReplacedError} and writes nothing (a full write is refused only for another session:
-	 * it carries the whole journal, its header included). `SessionManager` installs one on a store that takes no
-	 * ownership lease, for the sessions a call resumed with its explicit opt-in: nothing else there keeps another
-	 * omp process from storing a different session at the key, and the consent was for the session, not the key.
-	 * Redis storage makes the check inside the script that writes, so no other process's write can land between the
-	 * check and the write; an indexed store whose backend cannot ({@link SessionStorageBackend.checksKeyGuards})
-	 * reads the key just before the write instead. Optional: a store without it publishes as before, and only the
-	 * manager's own checks ({@link SessionManager.setSessionName}) apply.
+	 * Every journal write below takes the writer lease it goes under (`lease`, a {@link WriterLease}: only
+	 * `writer-lease.ts`'s one write function calls these, and it always passes the lease it checked). A store that
+	 * takes no ownership lease checks each such write against the lease's consent ({@link WriterLease.consent}, the
+	 * session a leaseless-resume opt-in named): the write's key must still hold that session when it lands, else it
+	 * is refused with {@link SessionKeyReplacedError} and writes nothing (a full write is refused only for another
+	 * session: it carries the whole journal, its header included). Nothing else there keeps another omp process from
+	 * storing a different session at the key, and the consent was for the session, not the key. Redis storage makes
+	 * the check inside the script that writes, so no other process's write can land between the check and the write;
+	 * an indexed store whose backend cannot (`SessionStorageBackend.checksKeyGuards`) reads the key just before the
+	 * write instead. The check is the write's own lease's, never another writer's, also when two managers of one
+	 * process write one key. A store that ignores `lease` publishes as before: only the manager's own checks
+	 * ({@link SessionManager.setSessionName}) apply.
 	 */
-	guardSessionWrites?(guard: (path: string) => string | undefined): void;
 	/**
 	 * Where the blobs a session references and cannot draw again are kept
 	 * beside the local blob store, so a session resumed on another machine
@@ -780,14 +779,19 @@ export interface SessionStorage {
 	 * it is treated as never confirmed.
 	 */
 	existsConfirmedSync?(path: string): boolean;
-	writeTextSync: (path: string, content: string, options?: SessionStorageWriteOptions) => void;
+	writeTextSync: (path: string, content: string, options?: SessionStorageWriteOptions, lease?: WriterLease) => void;
 	/**
 	 * Streaming {@link writeTextSync}: publishes the concatenation of `lines`
 	 * with the same staging, size check, and conflict semantics without
 	 * materializing it as one string. Optional; callers on backends without
 	 * it join the lines and call {@link writeTextSync}.
 	 */
-	writeLinesSync?: (path: string, lines: Iterable<string>, options?: SessionStorageWriteOptions) => void;
+	writeLinesSync?: (
+		path: string,
+		lines: Iterable<string>,
+		options?: SessionStorageWriteOptions,
+		lease?: WriterLease,
+	) => void;
 	/**
 	 * Update the current session title through the storage backend.
 	 *
@@ -795,7 +799,7 @@ export interface SessionStorage {
 	 * backends can store the semantic title fields and synthesize the slot when
 	 * reading.
 	 */
-	updateSessionTitle: (path: string, update: SessionTitleUpdate) => Promise<void>;
+	updateSessionTitle: (path: string, update: SessionTitleUpdate, lease?: WriterLease) => Promise<void>;
 	statSync(path: string): SessionStorageStat;
 	/**
 	 * The stored byte length from a fresh backend read, before any display title overlay.
@@ -1077,20 +1081,30 @@ export interface SessionStorage {
 	 * omit it and callers keep the window evidence.
 	 */
 	scanLines?(path: string, visit: (line: string) => boolean): Promise<void>;
-	writeText: (path: string, content: string) => Promise<void>;
-	writeTextAtomic: (path: string, content: string, options?: WriteTextAtomicOptions) => Promise<void>;
+	writeText: (path: string, content: string, lease?: WriterLease) => Promise<void>;
+	writeTextAtomic: (
+		path: string,
+		content: string,
+		options?: WriteTextAtomicOptions,
+		lease?: WriterLease,
+	) => Promise<void>;
 	/** Streaming {@link writeTextAtomic}, optional on the same terms as {@link writeLinesSync}. */
-	writeLinesAtomic?: (path: string, lines: Iterable<string>, options?: WriteTextAtomicOptions) => Promise<void>;
-	rename: (path: string, nextPath: string) => Promise<void>;
+	writeLinesAtomic?: (
+		path: string,
+		lines: Iterable<string>,
+		options?: WriteTextAtomicOptions,
+		lease?: WriterLease,
+	) => Promise<void>;
+	rename: (path: string, nextPath: string, lease?: WriterLease) => Promise<void>;
 	/**
 	 * {@link rename} that never replaces: when `nextPath` is taken, including
 	 * by another client of a shared store while the rename runs, it rejects
 	 * with `EEXIST` naming `nextPath` and changes neither path. Optional: only
 	 * key-indexed backends (`session.storage: sql`) implement it.
 	 */
-	renameNoReplace?: (path: string, nextPath: string) => Promise<void>;
-	unlink: (path: string) => Promise<void>;
-	deleteSessionWithArtifacts: (sessionPath: string) => Promise<void>;
+	renameNoReplace?: (path: string, nextPath: string, lease?: WriterLease) => Promise<void>;
+	unlink: (path: string, lease?: WriterLease) => Promise<void>;
+	deleteSessionWithArtifacts: (sessionPath: string, lease?: WriterLease) => Promise<void>;
 	/**
 	 * Run a synchronous session mutation under the backend's cross-process
 	 * lock. Optional because only backends with a process-shared lock can
@@ -1194,8 +1208,16 @@ export interface SessionStorage {
 	 * accepts the current session content. Optional because backends without a
 	 * cross-process conditional-delete primitive must skip opportunistic GC.
 	 */
-	deleteSessionWithArtifactsIf?: (sessionPath: string, shouldDelete: (content: string) => boolean) => Promise<boolean>;
-	openWriter: (path: string, options?: { flags?: "a" | "w"; onError?: (err: Error) => void }) => SessionStorageWriter;
+	deleteSessionWithArtifactsIf?: (
+		sessionPath: string,
+		shouldDelete: (content: string) => boolean,
+		lease?: WriterLease,
+	) => Promise<boolean>;
+	openWriter: (
+		path: string,
+		options?: { flags?: "a" | "w"; onError?: (err: Error) => void },
+		lease?: WriterLease,
+	) => SessionStorageWriter;
 	/**
 	 * Wait for every backing write scheduled by this storage to become durably
 	 * visible. Sync backends (file, memory) return immediately because their

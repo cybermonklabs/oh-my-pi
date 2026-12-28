@@ -4,7 +4,8 @@
  * The type rows are `// @ts-expect-error` lines that `bun run check:types` (the harness's `--check types`) compiles:
  * each line must fail to compile, so a journal write or a lifecycle transition without a lease, or a lease made
  * outside its module, turns the type check red. The run-time rows show what a revoked lease, a lease of another
- * journal and a claim the store did not confirm do.
+ * journal and a claim the store did not confirm do, and that a lease's consent comes from the opt-in at its mint and
+ * reaches the store only with the writes made under that lease.
  */
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
@@ -17,6 +18,7 @@ import {
 	SessionLeaseLostError,
 	SessionLeaseUnavailableError,
 	type SessionStorage,
+	type SessionStorageWriter,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import {
 	beginLeaseMove,
@@ -90,6 +92,16 @@ export function typeRows(storage: SessionStorage, store: SessionStore, manager: 
 	new WriterLease();
 	// @ts-expect-error the constructor is private, with arguments too
 	new WriterLease(Symbol("mint"), { storage, sessionId: "id", file: "a.jsonl", consent: undefined });
+	// A lease's consent is the opt-in its mint was given, bound to its session; nothing sets it afterwards.
+	// @ts-expect-error the consent is read-only
+	lease.consent = "id";
+	// @ts-expect-error the mint takes the opt-in, not a consent to copy
+	void confirmWriterClaim(storage, { sessionId: "id", file: "a.jsonl", release: undefined }, { consent: "id" });
+	// A write's key guard is the lease it goes under: there is no guard to hand a write, nor a store-wide one.
+	// @ts-expect-error no guard field on a journal write
+	void journalWrite(lease, "id", "a.jsonl", { kind: "text", content: "", guard: "id" });
+	// @ts-expect-error no store-wide write guard
+	storage.guardSessionWrites(() => undefined);
 	// A store with its journal writes withheld is no SessionStorage, whose journal writes a helper could call.
 	// @ts-expect-error a SessionStore is not a SessionStorage
 	const _full: SessionStorage = store;
@@ -102,6 +114,25 @@ export function typeRows(storage: SessionStorage, store: SessionStore, manager: 
 	reads(storage);
 	reads(manager.getStorage());
 	new WriterLeaseSource(manager.getStorage());
+}
+
+/** A store that claims nothing and records the consent of the lease each journal write hands it. */
+class RecordingStorage extends MemorySessionStorage {
+	readonly consents: Array<{ write: string; consent: string | undefined }> = [];
+
+	override writeText(file: string, content: string, lease?: WriterLease): Promise<void> {
+		this.consents.push({ write: "text", consent: lease?.consent });
+		return super.writeText(file, content);
+	}
+
+	override openWriter(
+		file: string,
+		options?: { flags?: "a" | "w"; onError?: (err: Error) => void },
+		lease?: WriterLease,
+	): SessionStorageWriter {
+		this.consents.push({ write: "open-writer", consent: lease?.consent });
+		return super.openWriter(file, options);
+	}
 }
 
 /** A file-storage session journal at a scratch path, its claim, and the lease the claim gives. */
@@ -213,6 +244,58 @@ describe("WriterLease", () => {
 			await manager.close();
 			await other.close();
 		}
+	});
+
+	it("carries the opt-in its mint was given as its consent, for its own session alone", async () => {
+		const storage = new MemorySessionStorage();
+		const sessionId = Bun.randomUUIDv7();
+		const claim = { sessionId, file: "/memory/a.jsonl", release: undefined };
+		const consentOf = async (allowUnleasedResume?: boolean | string) =>
+			(await confirmWriterClaim(storage, claim, { allowUnleasedResume })).consent;
+		expect({
+			bare: await consentOf(true),
+			own: await consentOf(sessionId),
+			other: await consentOf(Bun.randomUUIDv7()),
+			refused: await consentOf(false),
+			none: await consentOf(),
+			now: confirmWriterClaimNow(storage, claim, { allowUnleasedResume: true })?.consent,
+		}).toEqual({
+			bare: sessionId,
+			own: sessionId,
+			other: undefined,
+			refused: undefined,
+			none: undefined,
+			now: sessionId,
+		});
+	});
+
+	it("hands the store each write's own lease: two leases on one store and key never lend each other a consent", async () => {
+		const storage = new RecordingStorage();
+		const file = "/memory/a.jsonl";
+		const a = Bun.randomUUIDv7();
+		const b = Bun.randomUUIDv7();
+		const leaseA = await confirmWriterClaim(
+			storage,
+			{ sessionId: a, file, release: undefined },
+			{ allowUnleasedResume: a },
+		);
+		const leaseB = await confirmWriterClaim(
+			storage,
+			{ sessionId: b, file, release: undefined },
+			{ allowUnleasedResume: b },
+		);
+		const none = await confirmWriterClaim(storage, { sessionId: b, file, release: undefined });
+		const writerA = journalWrite(leaseA, a, file, { kind: "open-writer", options: { flags: "a" } });
+		await journalWrite(leaseB, b, file, { kind: "text", content: "b\n" });
+		await journalWrite(leaseA, a, file, { kind: "text", content: "a\n" });
+		await journalWrite(none, b, file, { kind: "text", content: "b\n" });
+		await writerA.close();
+		expect(storage.consents).toEqual([
+			{ write: "open-writer", consent: a },
+			{ write: "text", consent: b },
+			{ write: "text", consent: a },
+			{ write: "text", consent: undefined },
+		]);
 	});
 });
 
