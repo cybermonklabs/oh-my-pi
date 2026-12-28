@@ -217,26 +217,16 @@ impl RegistrationGuard {
 	}
 
 	/// [`Self::intend`] for the registration `git worktree add <checkout>`
-	/// is about to write: the base name of `checkout`, or that name with the
-	/// first number that is free appended, as Git names it. Records nothing
-	/// for a base name Git would change (anything but letters, digits, `-`,
-	/// `_` and an inner `.`): what it leaves half written is then left alone.
+	/// is about to write: [`git_worktree_name`] of `checkout`, or that name
+	/// with the first number that is free appended, as Git names it. Records
+	/// nothing where that function names nothing: what such an add leaves
+	/// half written is then left alone.
 	pub fn intend_add(&mut self, checkout: &Path) -> io::Result<()> {
-		let Some(base) = checkout.file_name().and_then(|name| name.to_str()) else {
+		let Some(base) = git_worktree_name(checkout) else {
 			return Ok(());
 		};
-		let plain = !base.is_empty()
-			&& !base.starts_with('.')
-			&& !base.contains("..")
-			&& !base.ends_with(".lock")
-			&& base
-				.bytes()
-				.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
-		if !plain {
-			return Ok(());
-		}
 		let root = self.key.join("worktrees");
-		let mut name = base.to_owned();
+		let mut name = base.clone();
 		let mut n = 0u32;
 		while fs::symlink_metadata(root.join(&name)).is_ok() {
 			n += 1;
@@ -244,6 +234,52 @@ impl RegistrationGuard {
 		}
 		self.intend(&name, checkout)
 	}
+}
+
+/// The name `git worktree add <checkout>` (Git 2.23 and later) gives the
+/// registration it writes, before it appends a number to make it free: the
+/// last component of `checkout` as given, without trailing separators, made a
+/// valid ref name component (`sanitize_refname_component` of Git's `refs.c`).
+/// A forbidden character (a control character, space, `~`, `^`, `:`, `?`,
+/// `*`, `[`, `\`, DEL) and the `{` of `@{` become `-`, `..` becomes `.`, a
+/// leading `.` becomes `-`, and every trailing `.lock` goes. `None` for a
+/// name that is not UTF-8 (on Windows, a path Git cannot be handed as such),
+/// and for the base name `@`, which Git registers as the nested `-/@` that
+/// its own commands cannot read.
+fn git_worktree_name(checkout: &Path) -> Option<String> {
+	#[cfg(unix)]
+	let path = std::os::unix::ffi::OsStrExt::as_bytes(checkout.as_os_str());
+	#[cfg(not(unix))]
+	let path = checkout.to_str()?.as_bytes();
+	let separator = |b: &u8| *b == b'/' || (cfg!(windows) && *b == b'\\');
+	let end = path.len() - path.iter().rev().take_while(|b| separator(b)).count();
+	let path = &path[..end];
+	let base = &path[path.iter().rposition(separator).map_or(0, |at| at + 1)..];
+	if base.is_empty() || base == b"@" {
+		return None;
+	}
+	let mut name = Vec::with_capacity(base.len());
+	let mut last = 0u8;
+	for &ch in base {
+		match ch {
+			b'.' if last == b'.' => {},
+			b'{' if last == b'@' => name.push(b'-'),
+			0x00..=0x1f | 0x7f | b' ' | b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\' => {
+				name.push(b'-');
+			},
+			_ => name.push(ch),
+		}
+		last = ch;
+	}
+	if base[0] == b'.' {
+		name[0] = b'-';
+	}
+	if base.ends_with(b".lock") {
+		while name.ends_with(b".lock") {
+			name.truncate(name.len() - b".lock".len());
+		}
+	}
+	String::from_utf8(name).ok().filter(|name| !name.is_empty())
 }
 
 /// Wait until no other step of this process or of another omp process holds
@@ -1117,6 +1153,82 @@ mod tests {
 		assert!(intent.writer_alive());
 		drop(guard);
 		assert!(!dir.join(INTENT_FILE).exists(), "the intent outlived its holder");
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	/// Runs stock `git` with `args` in `dir`, without the repository-local Git
+	/// variables this test process may have, and asserts that it succeeded.
+	fn stock_git<I: IntoIterator<Item = S>, S: AsRef<std::ffi::OsStr>>(dir: &Path, args: I) {
+		let mut cmd = Command::new("git");
+		cmd.current_dir(dir).args(args);
+		crate::git_process::clear_local_git_env(&mut cmd);
+		let out = cmd.output().unwrap();
+		assert!(out.status.success(), "{cmd:?}: {}", String::from_utf8_lossy(&out.stderr));
+	}
+
+	/// For a checkout whose base name Git rewrites, or keeps, the intent names
+	/// the registration stock `git worktree add` writes for it: also when that
+	/// name is taken and Git appends a number, and when the checkout is given
+	/// with a trailing separator.
+	#[test]
+	fn an_add_intends_the_name_git_gives_a_base_name_it_rewrites() {
+		let dir = scratch("intent-rewrite");
+		let repo = dir.join("repo");
+		fs::create_dir_all(&repo).unwrap();
+		stock_git(&repo, ["init", "-q"]);
+		stock_git(&repo, [
+			"-c",
+			"user.name=t",
+			"-c",
+			"user.email=t@t",
+			"commit",
+			"-q",
+			"--allow-empty",
+			"-m",
+			"init",
+		]);
+		let common = repo.join(".git");
+		let registrations = || -> HashSet<String> {
+			fs::read_dir(common.join("worktrees")).map_or_else(
+				|_| HashSet::new(),
+				|entries| {
+					entries
+						.filter_map(Result::ok)
+						.map(|entry| entry.file_name().to_string_lossy().into_owned())
+						.collect()
+				},
+			)
+		};
+		let check = |checkout: &Path| {
+			fs::create_dir_all(checkout.parent().unwrap()).unwrap();
+			let before = registrations();
+			let mut guard = lock_worktree_registrations(&common).unwrap();
+			guard.intend_add(checkout).unwrap();
+			let intended = Intent::read(&guard.key.join(INTENT_FILE)).map(|intent| intent.name);
+			drop(guard);
+			let add = ["worktree", "add", "--detach", "--no-checkout"];
+			stock_git(
+				&repo,
+				add.iter()
+					.map(std::ffi::OsStr::new)
+					.chain([checkout.as_os_str(), std::ffi::OsStr::new("HEAD")]),
+			);
+			let made: Vec<String> = registrations().difference(&before).cloned().collect();
+			assert_eq!(made.len(), 1, "checkout {checkout:?}: {made:?}");
+			assert_eq!(intended.as_deref(), Some(made[0].as_str()), "checkout {checkout:?}");
+		};
+		let mut bases =
+			vec!["m", "two words", "a~b^c[d", "x..y", "at@{now}", ".dot", "end.lock.lock", "ünï"];
+		// Names Windows does not allow in a path.
+		#[cfg(unix)]
+		bases.extend(["tab\there", "colon:q?", "star*", "back\\slash", "trail.", "del\u{7f}"]);
+		// Each name twice: the second add finds the first one's name taken.
+		for (i, base) in bases.iter().chain(&bases).enumerate() {
+			check(&dir.join(format!("trees{i}")).join(base));
+		}
+		let mut slash = dir.join("trees-slash").join("slash end").into_os_string();
+		slash.push(std::path::MAIN_SEPARATOR_STR);
+		check(Path::new(&slash));
 		let _ = fs::remove_dir_all(dir);
 	}
 }
