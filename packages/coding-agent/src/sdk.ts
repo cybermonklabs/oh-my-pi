@@ -156,6 +156,7 @@ import {
 } from "./extensibility/skill-descriptions";
 import { resolvePath } from "./extensibility/utils";
 import {
+	getActiveSkills,
 	type LoadSkillsOptions,
 	loadSkills as loadSkillsInternal,
 	type Skill,
@@ -3183,7 +3184,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// parent's ArtifactManager) so one lookup hits everything.
 		const getArtifactsDir = () => sessionManager.getArtifactsDir();
 		if (!options.parentTaskPrefix) {
+			// Caller extension factories load before this point, so a startup that outlived its caller can get
+			// here after the next top-level session published its skills. One that then fails (it cannot take
+			// its agent id from that session) hands skill:// back to the snapshot it replaced.
+			const replacedSkills = getActiveSkills();
 			setActiveSkills(skills);
+			startupCleanup.defer(() => {
+				if (getActiveSkills() === skills) setActiveSkills(replacedSkills);
+			});
 			// Include TTSR rules so `rule://<name>` can resolve them too. They are
 			// registered with the manager and bucketed out before rulebook/always,
 			// so without this a TTSR-only rule (e.g. a triggered builtin) is not
