@@ -7,6 +7,7 @@ import {
 	generateSummary,
 	MAX_SUMMARY_TOKENS,
 } from "@oh-my-pi/pi-agent-core/compaction";
+import { Tokenizer } from "@oh-my-pi/pi-agent-core/tokenizer";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import * as ai from "@oh-my-pi/pi-ai";
@@ -38,6 +39,8 @@ function getModel(): Model {
 	return model;
 }
 
+const modelMaxTokens = getModel().maxTokens ?? 0;
+
 const messages: AgentMessage[] = [
 	{ role: "user", content: "start work", timestamp: 1 },
 	createAssistantMessage("started"),
@@ -48,14 +51,30 @@ afterEach(() => {
 });
 
 describe("compaction summary output budget", () => {
-	test("caps the summary budget for large reserves", async () => {
+	test("gives a regular summary the model's own output limit", async () => {
 		const spy = vi.spyOn(ai, "completeSimple").mockResolvedValue(createAssistantMessage("summary"));
-		// A 1M-token window yields a 150k reserve, which used to authorize a ~120k-token summary.
-		await generateSummary(messages, getModel(), 150_000, "test-key");
-		expect(spy.mock.calls[0]?.[2]?.maxTokens).toBe(MAX_SUMMARY_TOKENS);
+		await generateSummary(messages, getModel(), 16_384, "test-key");
+		expect(modelMaxTokens).toBeGreaterThan(MAX_SUMMARY_TOKENS);
+		expect(spy.mock.calls[0]?.[2]?.maxTokens).toBe(modelMaxTokens);
 	});
 
-	test("forwards the cap to remote compaction", async () => {
+	test("keeps the input whole and inside the window when it fills the input room", async () => {
+		const spy = vi.spyOn(ai, "completeSimple").mockResolvedValue(createAssistantMessage("summary"));
+		const model = { ...getModel(), contextWindow: 100_000, maxTokens: 64_000 };
+		const long: AgentMessage[] = [{ role: "user", content: `start ${"work ".repeat(60_000)}`, timestamp: 1 }];
+		await generateSummary(long, model, 16_384, "test-key");
+
+		expect(spy.mock.calls.length).toBe(1);
+		const [, context, options] = spy.mock.calls[0];
+		expect(JSON.stringify(context)).not.toContain("characters truncated");
+		const maxTokens = options?.maxTokens ?? 0;
+		expect(maxTokens).toBeGreaterThanOrEqual(MAX_SUMMARY_TOKENS);
+		expect(maxTokens).toBeLessThan(model.maxTokens);
+		const promptTokens = new Tokenizer(model).countTokens(JSON.stringify(context), "strict");
+		expect(promptTokens + maxTokens).toBeLessThanOrEqual(model.contextWindow);
+	});
+
+	test("keeps the fallback cap for a custom remote endpoint, which runs its own model", async () => {
 		let requestBody: Record<string, unknown> | undefined;
 		await generateSummary(messages, getModel(), 150_000, "test-key", undefined, undefined, undefined, {
 			remoteEndpoint: "https://compaction.example.test/summarize",
@@ -68,7 +87,7 @@ describe("compaction summary output budget", () => {
 		expect(requestBody?.maxTokens).toBe(MAX_SUMMARY_TOKENS);
 	});
 
-	test("caps both summaries when compaction splits a turn", async () => {
+	test("caps the split-turn prefix and gives the history summary the model's limit", async () => {
 		const spy = vi.spyOn(ai, "completeSimple").mockResolvedValue(createAssistantMessage("summary"));
 		const preparation: CompactionPreparation = {
 			firstKeptEntryId: "kept",
@@ -88,7 +107,7 @@ describe("compaction summary output budget", () => {
 		await compact(preparation, getModel(), "test-key");
 
 		const budgets = spy.mock.calls.map(call => call[2]?.maxTokens).sort((a, b) => (a ?? 0) - (b ?? 0));
-		expect(budgets).toEqual([512, MAX_SUMMARY_TOKENS, MAX_SUMMARY_TOKENS]);
+		expect(budgets).toEqual([512, MAX_SUMMARY_TOKENS, modelMaxTokens]);
 	});
 
 	test("delivers extension context to every split-turn summary request", async () => {
@@ -117,9 +136,9 @@ describe("compaction summary output budget", () => {
 		}
 	});
 
-	test("leaves a reserve smaller than the cap proportional", async () => {
+	test("falls back to a cap proportional to the reserve when the catalog has no output limit", async () => {
 		const spy = vi.spyOn(ai, "completeSimple").mockResolvedValue(createAssistantMessage("summary"));
-		await generateSummary(messages, getModel(), 10_000, "test-key");
+		await generateSummary(messages, { ...getModel(), maxTokens: 0 }, 10_000, "test-key");
 		expect(spy.mock.calls[0]?.[2]?.maxTokens).toBe(8_000);
 	});
 });

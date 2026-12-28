@@ -69,8 +69,7 @@ describe("summarization input budget", () => {
 			.spyOn(ai, "completeSimple")
 			.mockImplementation(async () => createAssistantMessage(`summary ${++call}`));
 		try {
-			// 40k-token window leaves ~4k of conversation budget after the summary
-			// reserve, so ~48k tokens of conversation cannot be one prompt.
+			// ~24k tokens of conversation exceed a 40k window's ~16k of input room.
 			const messages = Array.from({ length: 12 }, (_, i) => turn(i, 4_000)).flat();
 			const summary = await generateSummary(messages, getModel(40_000), 16_384, "test-key");
 
@@ -84,7 +83,9 @@ describe("summarization input budget", () => {
 				expect(prompt.length).toBeLessThan(40_000 * 4);
 			}
 			expect(prompts[0]).not.toContain("<previous-summary>");
-			expect(prompts[1]).toContain("<previous-summary>\nsummary 1\n</previous-summary>");
+			expect(prompts[1]).toStartWith(
+				"<conversation>\n<previous-summary>\nSummary of the earlier work in this conversation:\n\nsummary 1\n</previous-summary>",
+			);
 
 			// The fold covers the whole span: first and last turns both reach a call.
 			expect(prompts[0]).toContain("turn 0");
@@ -127,25 +128,26 @@ describe("summarization input budget", () => {
 	});
 
 	test("keeps the window floor inside a small model's context", async () => {
-		// The absolute 16,384-token floor plus the carried summary and output
-		// reserves exceeds a 40k window outright, and overflow recovery would then
-		// bail at the very floor that caused the rejection. The floor scales with
-		// the window instead, so a small-context model still folds successfully.
-		const providerCapChars = 26_000; // what a 40k window can host next to the reserves
+		// An absolute 16,384-token floor plus the output reserve exceeds a 40k
+		// window outright; the floor scales with the window, so a small-context
+		// model still folds once overflow recovery shrinks the window.
+		const providerCapChars = 26_000;
+		const accepted: string[] = [];
 		const spy = vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, context) => {
 			const prompt = promptTextOf([_model, context]);
 			if (prompt.length > providerCapChars) {
 				throw new Error(`400 prompt is too long: ${prompt.length} tokens > ${providerCapChars} maximum`);
 			}
+			accepted.push(prompt);
 			return createAssistantMessage("summary");
 		});
 		try {
 			const messages = Array.from({ length: 12 }, (_, i) => turn(i, 4_000)).flat();
 			const summary = await generateSummary(messages, getModel(40_000), 16_384, "test-key");
 			expect(summary).toBe("summary");
-			for (const prompt of spy.mock.calls.map(promptTextOf)) {
-				expect(prompt.length).toBeLessThanOrEqual(providerCapChars);
-			}
+			expect(accepted.length).toBeGreaterThan(1);
+			expect(accepted[0]).toContain("turn 0");
+			expect(accepted[accepted.length - 1]).toContain("turn 11");
 		} finally {
 			spy.mockRestore();
 		}
@@ -172,7 +174,9 @@ describe("summarization input budget", () => {
 		const spy = vi.spyOn(ai, "completeSimple").mockResolvedValue(createAssistantMessage("merged"));
 		try {
 			await generateSummary(turn(1, 200), getModel(200_000), 16_384, "test-key", undefined, undefined, "earlier");
-			expect(promptTextOf(spy.mock.calls[0])).toContain("<previous-summary>\nearlier\n</previous-summary>");
+			expect(promptTextOf(spy.mock.calls[0])).toStartWith(
+				"<conversation>\n<previous-summary>\nSummary of the earlier work in this conversation:\n\nearlier\n</previous-summary>",
+			);
 		} finally {
 			spy.mockRestore();
 		}

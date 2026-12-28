@@ -343,17 +343,15 @@ Final stored summary is merged as:
 
 1. Convert messages via `convertToLlm()`.
 2. Serialize with `serializeConversationForSummary()` using the target model's preferred dialect.
-3. Wrap in `<conversation>...</conversation>`.
-4. Optionally include `<previous-summary>...</previous-summary>`.
-5. Optionally inject extension hook context and active memory-backend compaction context as `<additional-context>` entries.
-6. Execute summarization prompt with `SUMMARIZATION_SYSTEM_PROMPT`.
+3. Put any previous summary first, as `<previous-summary>...</previous-summary>` labelled as earlier work, then wrap both in `<conversation>...</conversation>`.
+4. Optionally inject extension hook context and active memory-backend compaction context as `<additional-context>` entries.
+5. Execute summarization prompt with `SUMMARIZATION_SYSTEM_PROMPT`. Every compaction writes a fresh summary; the output limit is the model's own maximum output, bounded by the room its context window has left. A custom remote endpoint, and a retry after a context-overflow rejection, use the old cap of `min(0.8 × reserveTokens, 16,384)`.
 
-Oversized local-summary input is folded through budgeted conversation windows, carrying each summary into the next update. Provider context-overflow rejections halve and re-plan the rejected window down to a minimum input budget; other failures surface normally.
+Oversized local-summary input is folded through budgeted conversation windows, carrying each window's summary into the next as the head of its conversation. Provider context-overflow rejections halve and re-plan the rejected window down to a minimum input budget; other failures surface normally.
 
 Prompt selection:
 
-- first compaction: `compaction-summary.md`
-- iterative compaction with prior summary: `compaction-update-summary.md`
+- every compaction, with or without a prior summary: `compaction-summary.md`
 - split-turn second pass: `compaction-turn-prefix.md`
 - short UI summary: `compaction-short-summary.md`
 - handoff document: `handoff-document.md` (used by `generateHandoff(...)`, not serialized compaction)
