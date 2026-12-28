@@ -29,27 +29,35 @@ export function asRecord(value: unknown): Record<string, unknown> | null {
 }
 
 /**
- * `DOMException`'s own `name` getter. As a Web IDL attribute getter it throws for any receiver that is not a real
- * DOMException.
+ * Brand checks for the runtime's own error classes that `Error.isError` answers `false` for in Bun 1.4.5, though each
+ * instance is `instanceof Error`: `DOMException` (the `AbortError` an aborted signal throws), `ResolveMessage` (what
+ * `import()` or `require()` of a missing module throws) and `BuildMessage` (a build or transpile error). Each is the
+ * class's own accessor, which throws for any receiver that is not a real instance, so a Proxy, a plain object or an
+ * object made from the prototype fails it. A class or accessor the runtime does not have is left out.
  */
-const domExceptionNameGetter =
-	typeof DOMException === "function"
-		? Object.getOwnPropertyDescriptor(DOMException.prototype, "name")?.get
-		: undefined;
+const runtimeErrorBrandChecks = (
+	[
+		["DOMException", "name"],
+		["ResolveMessage", "message"],
+		["BuildMessage", "message"],
+	] as const
+).flatMap(([className, key]) => {
+	const ctor: unknown = Reflect.get(globalThis, className);
+	const get = typeof ctor === "function" ? Object.getOwnPropertyDescriptor(ctor.prototype, key)?.get : undefined;
+	return get ? [get] : [];
+});
 
-/**
- * Whether `value` is a real `DOMException`, such as the `AbortError` an aborted signal throws. Web IDL makes it a
- * native error, but `Error.isError` answers `false` for it in Bun, and its `Object.prototype.toString` tag is
- * `[object DOMException]`. A Proxy or an object made from its prototype fails the getter's brand check.
- */
-function isDOMException(value: unknown): boolean {
-	if (!domExceptionNameGetter || typeof value !== "object" || value === null) return false;
-	try {
-		domExceptionNameGetter.call(value);
-		return true;
-	} catch {
-		return false;
-	}
+/** Whether `value` is an `Error` and a real instance of one of the classes {@link runtimeErrorBrandChecks} names. */
+function isRuntimeError(value: unknown): boolean {
+	if (!(value instanceof Error)) return false;
+	return runtimeErrorBrandChecks.some(get => {
+		try {
+			get.call(value);
+			return true;
+		} catch {
+			return false;
+		}
+	});
 }
 
 export function toError(value: unknown): Error {
@@ -57,7 +65,7 @@ export function toError(value: unknown): Error {
 		const isError =
 			(Error.isError?.(value) ??
 				(value instanceof Error && Object.prototype.toString.call(value) === "[object Error]")) ||
-			isDOMException(value);
+			isRuntimeError(value);
 		return isError ? (value as Error) : new Error(String(value));
 	} catch {
 		return new Error("Thrown value cannot be converted to text", { cause: value });

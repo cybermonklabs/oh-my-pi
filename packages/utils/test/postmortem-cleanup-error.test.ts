@@ -111,6 +111,19 @@ describe("postmortem expected cleanup errors", () => {
 		expect(result.stderr).toContain("[Unhandled Rejection] AbortError: unexpected abort rejection");
 	});
 
+	it("reports an unhandled ResolveMessage under its own name", async () => {
+		// Bun's module-resolution error is instanceof Error, but Error.isError answers false for it.
+		const result = await runPostmortemProbe(`
+			import "${postmortemModuleUrl}";
+
+			import(\`omp-postmortem-missing-\${crypto.randomUUID()}\`);
+			await Promise.resolve();
+		`);
+
+		expect(result.exitCode).toBe(1);
+		expect(result.stderr).toContain("[Unhandled Rejection] ResolveMessage: Cannot find package");
+	});
+
 	it("keeps an unmarked ERR_SOCKET_CLOSED rejection fatal", async () => {
 		const result = await runPostmortemProbe(`
 			import "${postmortemModuleUrl}";
