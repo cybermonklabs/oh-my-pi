@@ -15,7 +15,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { resolveSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage-config";
 import { pgOpening } from "@oh-my-pi/pi-coding-agent/session/sql-session-postgres-settings";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { TempDir, toError } from "@oh-my-pi/pi-utils";
 import {
 	postgresWriteIdleCapMs,
 	SESSION_LEASE_EXPIRY_MS,
@@ -36,6 +36,13 @@ import {
 	type WireRecord,
 } from "./sql-session-lease-fixture";
 import { recordingClient, type SentStatement } from "./sql-statement-recorder";
+
+/** The driver's own text a refusal keeps under its cause's `driverError`, where no printer reads it; "" if none. */
+function heldDriverText(error: unknown): string {
+	const cause = error instanceof Error ? error.cause : undefined;
+	const driver = cause instanceof Error ? Reflect.get(cause, "driverError") : undefined;
+	return driver instanceof Error ? driver.message : "";
+}
 
 // The heartbeat runs on the store's own interval timer, in real time; the
 // timings below keep that wait to a fraction of a second.
@@ -614,13 +621,21 @@ describe.skipIf(!pgUrl)("OMP_SESSION_SQL_CREATE_TABLE on PostgreSQL", () => {
 		await using login = await noCreateLogin([PARTS_TABLE]);
 
 		const permissionDenied = "permission denied for schema public";
-		const refused = await outcome(login.open(undefined));
+		const error = await login.open(undefined).then(
+			() => undefined,
+			(err: unknown) => err,
+		);
+		const refused = `${toError(error).name}: ${toError(error).message}`;
 
-		// A refusal that does not match shows whole.
+		// The refusal names the server's codes (42501, insufficient_privilege); the server's sentence is the
+		// driver's, so it is only in the error the refusal holds as its cause's `driverError`, which no printer
+		// reads. A refusal that does not match shows whole.
 		expect({
-			refusal: refused.includes(permissionDenied) ? permissionDenied : refused,
+			refusal: refused.endsWith("could not be opened (ERR_POSTGRES_SERVER_ERROR 42501)") ? "codes" : refused,
+			held: heldDriverText(error).includes(permissionDenied) ? permissionDenied : heldDriverText(error),
+			printed: Bun.inspect(error).includes(permissionDenied),
 			made: await login.exists(PARTS_TABLE),
-		}).toEqual({ refusal: permissionDenied, made: false });
+		}).toEqual({ refusal: "codes", held: permissionDenied, printed: false, made: false });
 	}, 60_000);
 
 	it("refuses the login, with OMP_SESSION_SQL_CREATE_TABLE=0, at the table check naming omp_session_files_parts, and sends no CREATE", async () => {

@@ -17,8 +17,9 @@
  * connection URL (the driver's own error embeds the string, so it is not
  * attached as a cause either), and a database that cannot be opened each
  * refuse in those terms; the last also names the driver's code and, when a
- * server answered, the SQLSTATE it answered with, and keeps the driver's own
- * error only where no printer reads it ({@link SqlDriverError}). There is no
+ * server answered, the SQLSTATE it answered with, or the store's own reason
+ * when the store refused, and keeps the driver's own error only where no
+ * printer reads it ({@link SqlDriverError}). There is no
  * fallback to file storage: a misconfigured `sql` refuses to start rather than
  * quietly writing sessions somewhere else. With `openOnFirstUse`
  * (`omp --no-session`) every refusal but the last still comes at once; the
@@ -44,7 +45,7 @@ import {
 	storeUnavailable,
 } from "./session-storage";
 import { eexist, enoent, enotdir } from "./session-storage-errors";
-import { localBlob, SESSION_LEASE_HEARTBEAT_MS, SqlSessionStorage } from "./sql-session-storage";
+import { localBlob, SESSION_LEASE_HEARTBEAT_MS, SqlSessionStorage, StoreError } from "./sql-session-storage";
 import { cfgSessionSqlDsnFile, cfgSessionStorage } from "./storage-settings";
 import { warnStorageUser } from "./storage-user-warnings";
 
@@ -359,7 +360,10 @@ export async function resolveSessionStorage({
  * The refusal for a database that could not be opened: the variable or
  * setting and the path it named, the driver's code and, when a server
  * answered, its SQLSTATE; never the connection string, and never the driver's
- * own sentence.
+ * own sentence. When the store itself refused (a {@link StoreError}: a table
+ * it may not make, a lock syntax the server refuses), the store's own message
+ * follows, since this repository wrote it and it names the reason no code
+ * does; the type says so, never the text.
  *
  * That sentence is the driver's, the pooler's or a wrapped client's words, and
  * such a text can quote the connection string it tried, password and all; on a
@@ -382,7 +386,8 @@ function openFailure(source: string, dsnFile: string, err: unknown): SessionOpen
 	// and a SQLSTATE field that is not five upper-case letters or digits, are not repeated.
 	const sqlstate = typeof driver.errno === "string" ? driver.errno : driver.sqlState;
 	const named = [driver.code, sqlstate].filter((label): label is string => label !== undefined).join(" ");
-	const words = named.length > 0 ? `${opening} (${named})` : opening;
+	const coded = named.length > 0 ? `${opening} (${named})` : opening;
+	const words = err instanceof StoreError ? `${coded}: ${err.message}` : coded;
 	return new SessionOpenRefusal(new SessionStorageConfigError(words, { cause: driver }), words);
 }
 

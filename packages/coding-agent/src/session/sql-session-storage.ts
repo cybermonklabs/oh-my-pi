@@ -1521,7 +1521,7 @@ const STORE_RE = /^[0-9a-f]{16}$/;
  * logged. Where the store calls one of its own helpers in another module, the call site wraps what it catches
  * in this, because the call site is what knows whose error it is.
  */
-class StoreError extends Error {
+export class StoreError extends Error {
 	constructor(
 		message: string,
 		readonly reason?: StoreErrorReason,
