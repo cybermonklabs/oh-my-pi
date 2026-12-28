@@ -4,7 +4,8 @@
  * Gated by `PI_TEST_PYTHON_INTEGRATION=1` so CI without a real Python interpreter
  * (or sandboxes where subprocess spawning is restricted) does not fail.
  */
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import {
@@ -122,14 +123,40 @@ async function readPids(file: string): Promise<number[]> {
 	return (await Bun.file(file).text()).split(",").map(Number);
 }
 
-/** Which of `pids` still run after a moment: a guard kills its group once it notices the kernel gone. */
+/**
+ * Which of `pids` still run after up to 2 s: a guard kills its group once it notices the kernel gone,
+ * and a process a cancel killed may still be exiting when the cancel returns (5 to 152 ms measured).
+ */
 async function survivors(pids: number[]): Promise<number[]> {
 	for (let i = 0; i < 40 && pids.some(isRunning); i++) await Bun.sleep(50);
 	return pids.filter(isRunning);
 }
 
-/** Running and not a zombie: a killed process may wait a moment for its reaper. */
+/**
+ * Running and not a zombie: a killed process may wait a moment for its reaper. On Linux the state
+ * comes from `/proc/<pid>/stat`, where `ps` reads it, so a host without procps can run the file;
+ * elsewhere `ps` answers. A pid that is gone reads as not running: the file is absent (ENOENT), or
+ * the process was reaped between the open and the read (ESRCH, which `survivors` meets when it
+ * reads a zombie again while its parent reaps it). Any other error is an error.
+ */
 function isRunning(pid: number): boolean {
+	if (process.platform === "linux") {
+		let stat: string;
+		try {
+			stat = fsSync.readFileSync(`/proc/${pid}/stat`, "utf8");
+		} catch (err) {
+			const code = (err as NodeJS.ErrnoException).code;
+			if (code === "ENOENT" || code === "ESRCH") return false;
+			throw err;
+		}
+		// `<pid> (<comm>) <state> ...`: the command name may hold spaces and parentheses, so the
+		// state is the field after the last `)`.
+		const state = stat
+			.slice(stat.lastIndexOf(")") + 1)
+			.trim()
+			.charAt(0);
+		return state !== "" && state !== "Z" && state !== "X";
+	}
 	const ps = Bun.spawnSync(["ps", "-o", "stat=", "-p", String(pid)], { stdout: "pipe", stderr: "ignore" });
 	const state = ps.stdout.toString().trim();
 	return state !== "" && !state.startsWith("Z");
@@ -568,7 +595,7 @@ describe.skipIf(!SHOULD_RUN)("python runner subprocess", () => {
 			const { kernel } = await startPiplessKernel(tempDir.path(), { ensurepipMain: CHILD_SPAWNING_ENSUREPIP });
 			try {
 				const pids = await cancelInstall(kernel, "%pip install six");
-				expect(pids.filter(isRunning)).toEqual([]);
+				expect(await survivors(pids)).toEqual([]);
 			} finally {
 				await kernel.shutdown();
 			}
@@ -623,7 +650,7 @@ describe.skipIf(!SHOULD_RUN)("python runner subprocess", () => {
 				});
 				try {
 					const pids = await cancelInstall(kernel, "%pip install six");
-					expect(pids.filter(isRunning)).toEqual([]);
+					expect(await survivors(pids)).toEqual([]);
 				} finally {
 					await kernel.shutdown();
 				}
@@ -790,7 +817,7 @@ describe.skipIf(!SHOULD_RUN)("python runner subprocess", () => {
 			});
 			try {
 				const pids = await cancelInstall(kernel, "%pip install six");
-				expect(pids.filter(isRunning)).toEqual([]);
+				expect(await survivors(pids)).toEqual([]);
 			} finally {
 				await kernel.shutdown();
 			}
@@ -1376,4 +1403,97 @@ describe.skipIf(!SHOULD_RUN)("python runner subprocess", () => {
 			await kernel.shutdown();
 		}
 	});
+});
+
+// `isRunning` itself, without the Python gate: it reads `/proc`, which every Linux host has.
+describe.skipIf(process.platform !== "linux")("isRunning while the process exits", () => {
+	it("reads a pid reaped between opening and reading its proc stat as not running", async () => {
+		const child = Bun.spawn(["/bin/sh", "-c", "exec sleep 30"], { stdout: "ignore", stderr: "ignore" });
+		const statPath = `/proc/${child.pid}/stat`;
+		const realRead = fsSync.readFileSync;
+		let fd: number | undefined;
+		try {
+			expect(isRunning(child.pid)).toBe(true);
+			fd = fsSync.openSync(statPath, "r");
+			child.kill();
+			await child.exited;
+			// Control: a fresh read of the reaped pid finds no file.
+			expect(isRunning(child.pid)).toBe(false);
+			const openStat = fd;
+			let errno: string | undefined;
+			// The read goes through the descriptor opened while the process ran, as a read that the
+			// reap overtakes does: Linux answers it with ESRCH.
+			const read = spyOn(fsSync, "readFileSync").mockImplementation(((file: unknown, options: unknown) => {
+				if (file !== statPath) return Reflect.apply(realRead, fsSync, [file, options]);
+				try {
+					return realRead(openStat, "utf8");
+				} catch (err) {
+					errno = (err as NodeJS.ErrnoException).code;
+					throw err;
+				}
+			}) as typeof fsSync.readFileSync);
+			try {
+				let running: boolean | undefined;
+				let error: string | undefined;
+				try {
+					running = isRunning(child.pid);
+				} catch (err) {
+					error = (err as NodeJS.ErrnoException).code;
+				}
+				expect(errno).toBe("ESRCH");
+				expect({ running, error }).toEqual({ running: false, error: undefined });
+			} finally {
+				read.mockRestore();
+			}
+		} finally {
+			if (fd !== undefined) fsSync.closeSync(fd);
+			child.kill();
+			await child.exited;
+		}
+	});
+
+	it("never throws while it polls a pid that exits and is reaped by its parent (300 rounds)", async () => {
+		const errors: string[] = [];
+		let seenRunning = 0;
+		let seenGone = 0;
+		const rounds = 300;
+		for (let round = 0; round < rounds; round++) {
+			// `sh` starts the sleep, prints its pid and reaps it: another process reaps it while this
+			// one reads its proc stat, as with the installer pids `survivors` polls.
+			const sh = Bun.spawn(["sh", "-c", "sleep 0.01 >/dev/null & echo $!; wait"], {
+				stdout: "pipe",
+				stderr: "ignore",
+			});
+			const reader = sh.stdout.getReader();
+			let line = "";
+			while (!line.includes("\n")) {
+				const chunk = await reader.read();
+				if (chunk.done) break;
+				line += new TextDecoder().decode(chunk.value);
+			}
+			reader.releaseLock();
+			const pid = Number(line.trim());
+			if (!Number.isInteger(pid) || pid <= 0) throw new Error(`no pid from sh: ${JSON.stringify(line)}`);
+			let running = false;
+			let gone = false;
+			let thrown = false;
+			const end = Date.now() + 60;
+			while (Date.now() < end) {
+				try {
+					if (isRunning(pid)) running = true;
+					else if (running) gone = true;
+				} catch (err) {
+					if (!thrown) errors.push(String((err as NodeJS.ErrnoException).code ?? err));
+					thrown = true;
+				}
+			}
+			if (running) seenRunning++;
+			if (gone) seenGone++;
+			await sh.exited;
+		}
+		// Control: most rounds watched a live process and then saw it gone.
+		expect(seenRunning).toBeGreaterThan(rounds / 2);
+		expect(seenGone).toBeGreaterThan(rounds / 2);
+		expect(errors).toEqual([]);
+	}, 120_000);
 });
