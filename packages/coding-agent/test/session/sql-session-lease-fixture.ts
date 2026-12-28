@@ -131,7 +131,8 @@ export interface LeaseDb extends AsyncDisposable {
 	/**
 	 * A new store on its own client. `dsn` overrides the URL (a proxy's);
 	 * `wrap` wraps the client the store sends its statements through;
-	 * `leaseTable` names the fixture's lease table another way (its spelling).
+	 * `leaseTable` names the fixture's lease table another way (its spelling);
+	 * `max` is the client's pool size, by default the CLI's.
 	 * A store loads no row when it opens; the store this gives has loaded
 	 * every row (`refresh()`), as the cases read and write paths
 	 * synchronously, unless `load` is false.
@@ -143,6 +144,7 @@ export interface LeaseDb extends AsyncDisposable {
 			dsn?: string;
 			wrap?: (client: SqlSessionStorageClient) => SqlSessionStorageClient;
 			load?: boolean;
+			max?: number;
 		},
 	): Promise<SqlSessionStorage>;
 	/** Run `query` on the fixture's own client; `@1`, `@2` … are the dialect's placeholders. */
@@ -195,9 +197,9 @@ export async function openLeaseDb(adapter: SqlSessionStorageAdapter, url: string
 		dir,
 		sql,
 		async open(options = {}) {
-			const { dsn: storeDsn, wrap, load, ...storeOptions } = options;
+			const { dsn: storeDsn, wrap, load, max = SESSION_SQL_POOL_MAX, ...storeOptions } = options;
 			// The pool of the CLI's own store: with Bun's ten connections no write here would wait for one.
-			const client = leaseClient(storeDsn ?? dsn, { max: SESSION_SQL_POOL_MAX });
+			const client = leaseClient(storeDsn ?? dsn, { max });
 			let storage: SqlSessionStorage;
 			try {
 				storage = await SqlSessionStorage.create({
