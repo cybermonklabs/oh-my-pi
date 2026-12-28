@@ -64,6 +64,29 @@ const spawns = spawnArg !== "0";
 const scenario = Bun.env.OMP_TEST_FINISHED_SUBAGENT_SCENARIO ?? "cooldown-peer";
 /** In `revived`: how many times each subagent is revived by a message and parks again before the reading. */
 const REVIVE_CYCLES = Number(Bun.env.OMP_TEST_FINISHED_SUBAGENT_REVIVE_CYCLES ?? 3);
+/**
+ * `OMP_TEST_FINISHED_SUBAGENT_ISOLATED=1`: every subagent runs isolated (the stub asks `isolated: true`, as production's
+ * `task.isolation.enabled: true` allows), in an `rcopy` checkout of the git repository the probe makes its cwd.
+ */
+const isolated = Bun.env.OMP_TEST_FINISHED_SUBAGENT_ISOLATED === "1";
+/**
+ * `OMP_TEST_FINISHED_SUBAGENT_DISCOVERY=1`: extension discovery on, as in production, so the root loads the user
+ * extensions the test put in the agent dir (`extensions/`); off by default.
+ */
+const discovery = Bun.env.OMP_TEST_FINISHED_SUBAGENT_DISCOVERY === "1";
+/** Where the test's marker extension keeps its counts and a WeakRef to the marker each evaluation of it made. */
+const MARKER_STATE = Symbol.for("omp.test.finished-subagent-heap-marker");
+/** The class of the 1 MiB marker each evaluation of the marker extension's module holds in its scope. */
+const MARKER_CLASS = "FinishedSubagentHeapMarker";
+interface MarkerState {
+	/** Evaluations of the marker extension's module. */
+	evaluations: number;
+	/** Calls of its factory: one per session it was bound to. */
+	bindings: number;
+	/** The distinct cwds its `session_start` handler saw. */
+	cwds: Set<string>;
+	markers: WeakRef<object>[];
+}
 const SCENARIOS = [
 	"parked",
 	"live",
@@ -141,6 +164,11 @@ interface HeapReading {
 	rssAnon: number | null;
 	/** In `park-rss`: the batch finished and live after forced collections, then parked before any collection. */
 	parkRss?: { live: MemoryPoint; parkedBeforeCollection: MemoryPoint };
+	/**
+	 * The test's marker extension (null when the test put none in the agent dir): its 1 MiB markers still reachable
+	 * (each module evaluation makes one), the evaluations, factory calls and distinct `session_start` cwds so far.
+	 */
+	marker: { live: number; evaluations: number; bindings: number; cwds: number } | null;
 }
 
 interface MemoryPoint {
@@ -156,6 +184,17 @@ function rssAnon(): number | null {
 
 const cwd = path.join(root, "home", "work");
 await fs.mkdir(cwd, { recursive: true });
+if (isolated) {
+	// Isolation needs the cwd in a git repository; one commit gives the checkouts a base.
+	const git = (...args: string[]) => {
+		const result = Bun.spawnSync(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
+		if (result.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${result.stderr.toString()}`);
+	};
+	git("init", "-q");
+	await Bun.write(path.join(cwd, "README.md"), "The finished-subagent heap probe's repository.\n");
+	git("add", "README.md");
+	git("-c", "user.email=probe@example.invalid", "-c", "user.name=probe", "commit", "-q", "-m", "seed");
+}
 
 const authStorage = createInMemoryAuthStorage();
 const modelRegistry = new ModelRegistry(authStorage, modelsPath);
@@ -179,6 +218,9 @@ const settings = Settings.isolated({
 	"todo.reminders": false,
 	"advisor.enabled": false,
 	"marketplace.autoUpdate": "off",
+	...(isolated
+		? { "task.isolation.enabled": true, "isolation.backend": "rcopy", "task.isolation.merge": "patch" }
+		: {}),
 	modelRoles: { default: "stub/stub-model" },
 });
 const { session } = await createAgentSession({
@@ -189,7 +231,7 @@ const { session } = await createAgentSession({
 	sessionManager: SessionManager.create(cwd, path.join(root, "sessions")),
 	settings,
 	toolNames: ["task", "read", "bash", "write"],
-	disableExtensionDiscovery: true,
+	disableExtensionDiscovery: !discovery,
 	skills: [],
 	contextFiles: [],
 	promptTemplates: [],
@@ -370,7 +412,41 @@ async function settledHeap(subagents: number): Promise<HeapReading> {
 		statuses,
 		ircWakesPending: unparked.filter(ref => ref.session?.ircWakesPending === true).length,
 		unparkedSample: unparked.slice(0, 5).map(ref => `${ref.id}:${ref.status}:${ref.session?.ircWakesPending}`),
+		marker: markerReading(),
 	};
+}
+
+/** The marker extension's counts; read after forced collections, so `live` counts the markers still reachable. */
+function markerReading(): HeapReading["marker"] {
+	const state = Reflect.get(globalThis, MARKER_STATE) as MarkerState | undefined;
+	if (!state) return null;
+	return {
+		live: state.markers.filter(ref => ref.deref() !== undefined).length,
+		evaluations: state.evaluations,
+		bindings: state.bindings,
+		cwds: state.cwds.size,
+	};
+}
+
+/**
+ * The {@link MARKER_CLASS} objects in a JSC heap snapshot, read with the snapshot's own field layout (four fields a
+ * node in an `Inspector` snapshot, seven otherwise); null when the layout does not divide its node list (UNKNOWN).
+ */
+function snapshotMarkers(): number | null {
+	const snapshot = Bun.generateHeapSnapshot() as unknown as {
+		type: string;
+		nodes: number[];
+		nodeClassNames: string[];
+	};
+	const stride = snapshot.type === "Inspector" ? 4 : 7;
+	if (snapshot.nodes.length % stride !== 0) return null;
+	const markerClass = snapshot.nodeClassNames.indexOf(MARKER_CLASS);
+	if (markerClass < 0) return 0;
+	let count = 0;
+	for (let index = 2; index < snapshot.nodes.length; index += stride) {
+		if (snapshot.nodes[index] === markerClass) count++;
+	}
+	return count;
 }
 
 /** Sends `message` to each of `ids` from `from` (an agent id); returns the failed sends. */
@@ -515,11 +591,15 @@ for (const [batch, size] of batches.entries()) {
 		...(parkRss === undefined ? {} : { parkRss }),
 	});
 }
+// After the last reading, so the snapshot's own allocations move none of them: the markers a heap snapshot holds
+// with every subagent parked, counted beside the WeakRef count of the same moment.
+const lastMarker = markerReading();
+const finalMarkers = lastMarker ? { snapshot: snapshotMarkers(), live: lastMarker.live } : null;
 
 await AgentLifecycleManager.global().dispose();
 await session.dispose();
 authStorage.close();
 
 process.stdout.write(
-	`${JSON.stringify({ batches, idleTtlMs, spawns, scenario, warmIntervalMs, reviveCycles: REVIVE_CYCLES, readings })}\n`,
+	`${JSON.stringify({ batches, idleTtlMs, spawns, scenario, isolated, discovery, warmIntervalMs, reviveCycles: REVIVE_CYCLES, readings, finalMarkers })}\n`,
 );
