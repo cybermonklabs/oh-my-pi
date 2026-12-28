@@ -580,7 +580,7 @@ fn tell_unclaimed_registrations(common_dir: &Path) {
 			.lock()
 			.unwrap_or_else(PoisonError::into_inner);
 		let now = Instant::now();
-		if due.get(common_dir).is_some_and(|at| now < *at) {
+		if due.get(common_dir).is_some_and(|_| true) {
 			return;
 		}
 		due.insert(common_dir.to_path_buf(), now + UNCLAIMED_LOOK_INTERVAL);
