@@ -769,6 +769,28 @@ async function answer(url: string, statement: string): Promise<unknown> {
 	}
 }
 
+/** How many rows `statement`, sent straight from the login of `url`, returns. */
+async function rowsSeen(url: string, statement: string): Promise<number> {
+	const client = new SQL(url);
+	try {
+		return ((await client.unsafe(statement)) as unknown[]).length;
+	} finally {
+		await client.end();
+	}
+}
+
+/** Grant `login` the store's row rights (SELECT, INSERT, UPDATE, DELETE) on each table of its database but `except`. */
+async function grantRowsBut(login: MysqlLogin, except: string): Promise<void> {
+	const tables = (await login.admin.unsafe(
+		"SELECT TABLE_NAME AS name FROM information_schema.TABLES WHERE TABLE_SCHEMA = ?",
+		[login.database],
+	)) as Array<{ name: string }>;
+	for (const { name } of tables) {
+		if (name === except) continue;
+		await login.admin.unsafe(`GRANT SELECT, INSERT, UPDATE, DELETE ON ${login.database}.${name} TO ${login.account}`);
+	}
+}
+
 /** The CLI's start-up on `url`, a write of `text` to `file` through it, and what a read of `file` then gives; or the refusal. */
 async function writeAndRead(url: string, file: string, text: string): Promise<string> {
 	const dsnFile = await writeDsnFile(`${url}\n`);
@@ -838,7 +860,8 @@ function meetingAtCreate(client: SqlSessionStorageClient, meet: Meeting, made: s
 // driver's code, the SQLSTATE and MySQL's error number (MySQL sends the MySQL refusals here under 42000), and a
 // refusal to make a table or add a column names the table, the column and what to do. None shows the server's own
 // sentence, which names the login; each row reads that sentence from where the refusal keeps it, as the control.
-// A start-up with nothing to make opens, on MySQL too, whose login may then lack CREATE.
+// A start-up with nothing to make opens, on MySQL too, whose login may then lack CREATE. A MySQL table the login may
+// not read, which information_schema hides from it, is named with the grants the store needs on it.
 describe("a start-up refusal on a real server names its cause, and for a table it may not make, what to do", () => {
 	it.skipIf(!MYSQL_URL)(
 		"MySQL, an unknown database: error 1049",
@@ -1020,6 +1043,90 @@ describe("a start-up refusal on a real server names its cause, and for a table i
 					"has no column title, which the store adds at start-up, and the store's login may not alter the " +
 					"table. Grant it ALTER on table omp_session_files, or add it yourself as the schema in " +
 					'docs/session.md ("SQL session storage") gives it.',
+				names: true,
+				inMessage: false,
+				printed: false,
+				remedied: "opened",
+			});
+		},
+		60_000,
+	);
+
+	it.skipIf(!MYSQL_URL)(
+		"MySQL, a login with row rights on every table another login made but the lease table, which information_schema then hides from it: error 1142, that table, and the grants it needs, with createTable on and off",
+		async () => {
+			await using login = await mysqlLogin();
+			await ownerMadeTables(login);
+			const lease = "omp_session_leases";
+			await grantRowsBut(login, lease);
+			// The control on the case: the table is there (another login made it), the login's information_schema lists
+			// no table of that name, and the server refuses the login a read of it.
+			const listed = await rowsSeen(
+				login.url,
+				`SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '${lease}'`,
+			);
+			const read = await answer(login.url, `SELECT 1 FROM ${lease} WHERE false`);
+			const on = await refusedStartUp(login.url);
+			const off = await refusedStartUp(login.url, { OMP_SESSION_SQL_CREATE_TABLE: "0" });
+			const text = clientText(on.error);
+			// The remedy it names: with those grants on the lease table, the same start-up opens, and a write and a read
+			// go through.
+			await login.admin.unsafe(
+				`GRANT SELECT, INSERT, UPDATE, DELETE ON ${login.database}.${lease} TO ${login.account}`,
+			);
+			const file = "/sessions/p/granted.jsonl";
+			const line = "a line written once the lease table was granted\n";
+			const refusal = (dsnFile: string): string =>
+				`${opening(dsnFile)} (ERR_MYSQL_SERVER_ERROR 42000 1142): SqlSessionStorage: the store's login may not ` +
+				`read table ${lease}. Grant it SELECT, INSERT, UPDATE and DELETE on that table, which the store needs on ` +
+				"each of its tables.";
+			expect({
+				listed,
+				read,
+				createTableOn: on.error.message,
+				createTableOff: off.error.message,
+				names: text.includes(login.user),
+				...shows(on.error, text),
+				remedied: await writeAndRead(login.url, file, line),
+			}).toEqual({
+				listed: 0,
+				read: 1142,
+				createTableOn: refusal(on.dsnFile),
+				createTableOff: refusal(off.dsnFile),
+				names: true,
+				inMessage: false,
+				printed: false,
+				remedied: line,
+			});
+		},
+		90_000,
+	);
+
+	it.skipIf(!MYSQL_URL)(
+		"MySQL, a login with CREATE on the database and row rights on every table but the lease table: the lock check's error 1142, with its codes and not the lock-syntax wording",
+		async () => {
+			await using login = await mysqlLogin();
+			await ownerMadeTables(login);
+			const lease = "omp_session_leases";
+			await grantRowsBut(login, lease);
+			await login.admin.unsafe(`GRANT CREATE ON ${login.database}.* TO ${login.account}`);
+			const { dsnFile, error } = await refusedStartUp(login.url);
+			const text = clientText(error);
+			// The control: once the login may read and lock the lease table, the same start-up opens, so the server
+			// takes the lock syntax its version calls for.
+			await login.admin.unsafe(
+				`GRANT SELECT, INSERT, UPDATE, DELETE ON ${login.database}.${lease} TO ${login.account}`,
+			);
+			expect({
+				message: error.message,
+				// The server's own sentence, kept under the refusal: a read of the lease table refused for want of a right.
+				lease: text.includes(lease),
+				names: text.includes(login.user),
+				...shows(error, text),
+				remedied: await startUp(login.url),
+			}).toEqual({
+				message: `${opening(dsnFile)} (ERR_MYSQL_SERVER_ERROR 42000 1142)`,
+				lease: true,
 				names: true,
 				inMessage: false,
 				printed: false,

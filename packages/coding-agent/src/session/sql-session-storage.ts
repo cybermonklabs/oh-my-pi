@@ -6614,20 +6614,24 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * {@link #setup}). A MySQL or MariaDB login refused it for want of the privilege ({@link isDdlRefusal}) is
 	 * refused naming the table and what to do, and the client's error, held, is the cause, so its codes reach a
 	 * start-up refusal. MySQL asks for `CREATE` even when the table exists. The look before it
-	 * ({@link #mysqlTablesPresent}) sends no table that is there here, so the table exists at the refusal only
-	 * when another login made it after that look (or the look's name did not find it): one more look says which
-	 * case this is, and so which remedy comes first. A look that fails too leaves the wording for a table that is
-	 * not there, whose remedies hold in both cases.
+	 * ({@link #mysqlTablesPresent}) sends no table that is there here, so at the refusal the table is one the
+	 * look could not see (a table the login may not read, which `information_schema` hides from it), one another
+	 * login made after that look, or none: a statement that reads no row ({@link #probeTable}) says which, and so
+	 * which remedy comes first. A table the login may not read is refused naming the grants the store needs on it
+	 * ({@link #unreadableRefusal}), there or not, since the store needs those grants on each of its tables and
+	 * neither `CREATE` nor the schema gives them. A probe that fails otherwise leaves the wording for a table that is
+	 * not there, whose remedies hold in both other cases.
 	 */
 	async #makeTable(table: string, statement: string): Promise<void> {
 		try {
 			await this.#setup(statement);
 		} catch (err) {
 			if (this.#adapter !== "mysql" || !isDdlRefusal(err)) throw err;
-			const exists = await this.#hasTable(table).catch(() => false);
+			const probe = await this.#probeTable(table).catch(() => ({ seen: "absent" }) as const);
+			if (probe.seen === "unreadable") throw this.#unreadableRefusal([table], probe.error);
 			const database = "on the database the connection string names";
 			throw new StoreError(
-				exists
+				probe.seen === "there"
 					? `SqlSessionStorage: table ${table} exists, but the store's login may not create it, and MySQL asks ` +
 							`for that privilege even when the table exists. Open the store with createTable: false ` +
 							`(${CREATE_TABLE_OFF}) to use the tables as they are, or grant the login CREATE ${database}.`
@@ -6642,7 +6646,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 
 	/**
 	 * MySQL, `createTable` on: which of the store's tables are there ({@link MYSQL_TABLES_PRESENT}), read once
-	 * before any is made (see {@link #createTables}).
+	 * before any is made (see {@link #createTables}). `information_schema` lists only the tables the login has a
+	 * right on, so a table it may not read reads as missing here; {@link #makeTable} tells that case apart when the
+	 * table's `CREATE` is refused.
 	 */
 	async #mysqlTablesPresent(): Promise<Record<(typeof STORE_TABLES)[number], boolean>> {
 		const [row] = (await this.#readOne("open", MYSQL_TABLES_PRESENT, this.#tableNames())) as Array<
@@ -6651,6 +6657,43 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		return Object.fromEntries(
 			STORE_TABLES.map(name => [name, row?.[name] !== undefined && rowNumber(row[name]) === 1]),
 		) as Record<(typeof STORE_TABLES)[number], boolean>;
+	}
+
+	/**
+	 * MySQL and MariaDB: what the server says of `table`, one the store needs, which `information_schema` showed this
+	 * login none of, by a statement that reads no row (`SELECT 1 FROM <table> WHERE false`): `there` when it runs,
+	 * `absent` when it is refused with error 1146 (no such table), and `unreadable`, with the client's error, when it
+	 * is refused with error 1142 (the login may not read the table). `information_schema` lists only the tables a
+	 * login has a right on, so a table another login made and granted this one nothing on reads as missing there.
+	 * The server checks the right before it looks for the table, so a login with no right on the database gets 1142
+	 * for a table that is not there too (measured on MySQL 8.4 and MariaDB 11.8): `unreadable` says the login may
+	 * not read the table, not that it is there. Any other error is thrown as the client gave it, held.
+	 */
+	async #probeTable(table: string): Promise<{ seen: "there" | "absent" } | { seen: "unreadable"; error: unknown }> {
+		try {
+			await this.#client.unsafe(`SELECT 1 FROM ${this.#relation(table)} WHERE false`);
+			return { seen: "there" };
+		} catch (err) {
+			const errno = err instanceof Error && "errno" in err ? err.errno : undefined;
+			if (errno === 1146) return { seen: "absent" };
+			if (errno === 1142) return { seen: "unreadable", error: err };
+			throw err;
+		}
+	}
+
+	/**
+	 * The refusal of a start-up whose login may not read `tables`, which the store needs ({@link #probeTable}): it
+	 * names them and the grants the store needs on each of its tables (`SELECT`, `INSERT`, `UPDATE`, `DELETE`), and
+	 * holds the client's error, `cause`, so its codes reach a start-up refusal.
+	 */
+	#unreadableRefusal(tables: readonly string[], cause: unknown): StoreError {
+		return new StoreError(
+			`SqlSessionStorage: the store's login may not read ${nameList("table", tables)}. Grant it SELECT, INSERT, ` +
+				`UPDATE and DELETE on ${tables.length === 1 ? "that table" : "them"}, which the store needs on each of its ` +
+				"tables.",
+			undefined,
+			{ cause },
+		);
 	}
 
 	/**
@@ -6951,9 +6994,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * names accepts, on the lease table and matching no row (MySQL 8's
 	 * `FOR SHARE NOWAIT`; MariaDB's `LOCK IN SHARE MODE NOWAIT` and
 	 * `SET STATEMENT`), and refuse to start, naming the version and the
-	 * syntax, when the server rejects one: a server reporting another family's
-	 * version (a proxy, a fork) would otherwise fail every claim and fence. A
-	 * lock refusal is no syntax error: the statement parsed.
+	 * syntax, when the server rejects one as a syntax error (error 1064 on
+	 * MySQL and MariaDB): a server reporting another family's version (a
+	 * proxy, a fork) would otherwise fail every claim and fence. A lock
+	 * refusal is no syntax error: the statement parsed. Any other error (a
+	 * login that may not read the lease table, error 1142) is thrown as the
+	 * client gave it, held, so the start-up refusal shows its codes.
 	 */
 	async #checkLockSyntax(): Promise<void> {
 		const lease = this.#q.lease;
@@ -6978,6 +7024,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				await check();
 			} catch (err) {
 				if (isLockTimeoutError(err)) continue;
+				if (!(err instanceof Error && "errno" in err && err.errno === 1064)) throw err;
 				// The server's own words go in the cause, never in this message: moving driver text out of a
 				// message must not delete it, or a person loses the one thing that says why.
 				throw new StoreError(
@@ -7529,22 +7576,43 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		await run(transaction, this.#q.deleteParts, { path });
 	}
 
-	/** Refuse to start against a schema an external migration has not brought up to date. */
+	/**
+	 * Refuse to start against a schema an external migration has not brought up to date. On MySQL and MariaDB a
+	 * table this login sees no column of is probed ({@link #probeTable}), since `information_schema` hides a table
+	 * the login has no right on: one it may not read is refused naming the grants the store needs on it
+	 * ({@link #unreadableRefusal}), not as missing.
+	 */
 	async #assertSchema(): Promise<void> {
 		const partsTable = `${this.#table}_parts`;
 		const blobsTable = `${this.#table}_blobs`;
 		const refsTable = `${this.#table}_refs`;
 		const missing: string[] = [];
+		const unreadable: string[] = [];
+		let refused: unknown;
+		// Whether `table` is there: it has columns, or on MySQL the probe finds it; one the login may not read counts
+		// as there, and as unreadable.
+		const there = async (table: string, columns?: Set<string>): Promise<boolean> => {
+			if ((columns ?? (await this.#columns(table))).size > 0) return true;
+			if (this.#adapter !== "mysql") return false;
+			const probe = await this.#probeTable(table);
+			if (probe.seen !== "unreadable") return probe.seen === "there";
+			unreadable.push(table);
+			refused ??= probe.error;
+			return true;
+		};
 		const sessionColumns = await this.#columns(this.#table);
-		if (sessionColumns.size === 0) missing.push(`table ${this.#table}`);
-		else if (!sessionColumns.has("byte_len")) missing.push(`column ${this.#table}.byte_len`);
-		if ((await this.#columns(partsTable)).size === 0) missing.push(`table ${partsTable}`);
-		if ((await this.#columns(blobsTable)).size === 0) missing.push(`table ${blobsTable}`);
-		if ((await this.#columns(refsTable)).size === 0) missing.push(`table ${refsTable}`);
+		if (!(await there(this.#table, sessionColumns))) missing.push(`table ${this.#table}`);
+		else if (sessionColumns.size > 0 && !sessionColumns.has("byte_len")) {
+			missing.push(`column ${this.#table}.byte_len`);
+		}
+		if (!(await there(partsTable))) missing.push(`table ${partsTable}`);
+		if (!(await there(blobsTable))) missing.push(`table ${blobsTable}`);
+		if (!(await there(refsTable))) missing.push(`table ${refsTable}`);
 		// Only a store that claims reads the lease table; one that does not, as before, needs none.
-		if (this.#gate === "row" && (await this.#columns(this.#leaseTable)).size === 0) {
+		if (this.#gate === "row" && !(await there(this.#leaseTable))) {
 			missing.push(`table ${this.#leaseTable}`);
 		}
+		if (unreadable.length > 0) throw this.#unreadableRefusal(unreadable, refused);
 		if (missing.length === 0) return;
 		throw new StoreError(
 			`SqlSessionStorage: createTable is false, but the database has no ${missing.join(" and no ")}. ` +
