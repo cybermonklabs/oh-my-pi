@@ -3507,13 +3507,16 @@ export class SessionManager {
 	 */
 	#noteDiskFailure(errorLike: unknown): Error {
 		// A lease loss the manager acted on can still reject an earlier write. Ignore that refusal once the session
-		// moved, while it is recovering under a different lease, or when its exclusive stop reports it.
+		// moved, while it is recovering under a different lease, when its exclusive stop reports it, or for a
+		// subagent transcript, which its parent's lease governs: the parent's move or stop decides it.
 		if (errorLike instanceof SessionLeaseLostError) {
 			const file = this.#sessionFile;
 			// A refused write can report after the manager has followed the parent. The old key's lease cannot move
 			// the copy already writing under the new parent's lease.
 			if (!file || !sameSessionKey(this.#storage, errorLike.path, file)) return errorLike;
-			if (this.#followParentMove() || this.#exclusiveStop || (!this.#released && this.#owesMoveOff())) {
+			const root = sessionLeaseRoot(file);
+			const subagent = !!root && path.resolve(file).startsWith(`${root.stem}${path.sep}`);
+			if (this.#followParentMove() || subagent || this.#exclusiveStop || (!this.#released && this.#owesMoveOff())) {
 				return errorLike;
 			}
 		}
