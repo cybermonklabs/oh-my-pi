@@ -235,6 +235,15 @@ export interface ToolExecutionUi {
 	terminal?: { readonly rows: number };
 }
 
+/**
+ * How long a bash card waits for the whole trace history its replay loads (`details.traceArtifact`) before it stops
+ * holding the replay, says the history did not load, and plays the preview its result keeps. The read is one session
+ * artifact: a local file, or, for a session homed on a worker thread, that worker's answer to one command. Ten seconds
+ * leaves a slow disk or a busy worker room to answer; a read still pending past it has most likely stalled (a hung file
+ * system, a worker that is gone or blocked), and would otherwise hold the replay for good.
+ */
+export const SHELL_HISTORY_LOAD_BOUND_MS = 10_000;
+
 export interface ToolExecutionOptions {
 	showImages?: boolean; // default: true (only used if terminal supports images)
 	/** Allow the name-keyed renderer registry only when the active tool is the built-in implementation. */
@@ -247,6 +256,8 @@ export interface ToolExecutionOptions {
 	 * keeps the preview and says the rest is not there.
 	 */
 	readArtifact?: (url: string) => Promise<string | null>;
+	/** How long a bash card's replay waits for {@link readArtifact}; default {@link SHELL_HISTORY_LOAD_BOUND_MS}. */
+	shellHistoryLoadBoundMs?: number;
 }
 
 /** A tool result or progress frame as a card shows it. */
@@ -456,10 +467,16 @@ export class ToolExecutionComponent extends Container {
 	#shellTraceDetails: unknown;
 	/** `details.traceArtifact`: the artifact holding the whole snapshot the stored trace keeps the newest history of. */
 	#shellTraceArtifact: string | undefined;
-	/** Loading {@link #shellTraceArtifact} for a replay: in flight, loaded into {@link #shellTrace}, or not readable. */
-	#shellHistoryLoad: "loading" | "loaded" | "missing" | undefined;
+	/**
+	 * Loading {@link #shellTraceArtifact} for a replay: in flight, loaded into {@link #shellTrace}, not readable, or
+	 * still unanswered at {@link #shellHistoryLoadBoundMs}.
+	 */
+	#shellHistoryLoad: "loading" | "loaded" | "missing" | "timed-out" | undefined;
 	readonly #readArtifact: ((url: string) => Promise<string | null>) | undefined;
-	/** Bumped when a load's answer no longer applies: a new stored trace, or the replay went live. */
+	readonly #shellHistoryLoadBoundMs: number;
+	/** Ends a load still in flight at {@link #shellHistoryLoadBoundMs}. */
+	#shellHistoryLoadTimer: NodeJS.Timeout | undefined;
+	/** Bumped when a load's answer no longer applies: a new stored trace, the replay went live, or the load timed out. */
 	#shellHistoryEpoch = 0;
 	#shellReplayTimer: NodeJS.Timeout | undefined;
 	#shellReplayAt = 0;
@@ -644,6 +661,7 @@ export class ToolExecutionComponent extends Container {
 		this.#presented = options.transcriptPresenters ?? true;
 		this.#tool = tool;
 		this.#readArtifact = options.readArtifact;
+		this.#shellHistoryLoadBoundMs = options.shellHistoryLoadBoundMs ?? SHELL_HISTORY_LOAD_BOUND_MS;
 		this.#ui = ui;
 		this.#args = args;
 		this.#editMode = resolveEditModeForTool(toolName, tool);
@@ -683,6 +701,7 @@ export class ToolExecutionComponent extends Container {
 			isRecord(details) && typeof details.traceArtifact === "string" ? details.traceArtifact : undefined;
 		this.#shellHistoryLoad = undefined;
 		this.#shellHistoryEpoch++;
+		this.#clearShellHistoryBound();
 		this.#setShellTrace(isShellTrace(candidate) ? candidate : undefined);
 	}
 
@@ -712,7 +731,8 @@ export class ToolExecutionComponent extends Container {
 	 * Load, once per stored trace, the whole snapshot it keeps the newest history of (`details.traceArtifact`), so a
 	 * replay runs over all of it. Read only when a replay starts or the inspector opens: the result keeps the preview
 	 * for the conversation's life, the whole snapshot only this card holds, until the replay goes live again or the
-	 * inspector closes with no replay position.
+	 * inspector closes with no replay position. A read still unanswered at {@link #shellHistoryLoadBoundMs} ends the
+	 * load ({@link #shellHistoryLoadTimedOut}).
 	 */
 	#loadShellHistory(): void {
 		const url = this.#shellTraceArtifact;
@@ -729,11 +749,38 @@ export class ToolExecutionComponent extends Container {
 			text => this.#shellHistoryLoaded(epoch, text),
 			() => this.#shellHistoryLoaded(epoch, null),
 		);
+		this.#shellHistoryLoadTimer = setTimeout(
+			() => this.#shellHistoryLoadTimedOut(epoch),
+			this.#shellHistoryLoadBoundMs,
+		);
+		this.#shellHistoryLoadTimer.unref();
+	}
+
+	/**
+	 * The read is still unanswered at {@link #shellHistoryLoadBoundMs}: stop holding the replay and play the preview,
+	 * with a notice naming the artifact. An answer after this is dropped (the epoch moves on), so a replay running over
+	 * the preview does not have its history swapped under it; going live, or closing the inspector with no replay
+	 * position, lets the next replay read the artifact again.
+	 */
+	#shellHistoryLoadTimedOut(epoch: number): void {
+		if (epoch !== this.#shellHistoryEpoch || this.#shellHistoryLoad !== "loading") return;
+		this.#shellHistoryLoadTimer = undefined;
+		this.#shellHistoryEpoch++;
+		this.#shellHistoryLoad = "timed-out";
+		// A replay held while the history loaded plays on over the preview from its position, its clock restarting now.
+		this.#shellReplayAt = performance.now();
+		this.#shellChanged();
+	}
+
+	#clearShellHistoryBound(): void {
+		clearTimeout(this.#shellHistoryLoadTimer);
+		this.#shellHistoryLoadTimer = undefined;
 	}
 
 	#shellHistoryLoaded(epoch: number, text: string | null): void {
-		// A later result replaced the trace the read was for, or the replay went live.
+		// A later result replaced the trace the read was for, the replay went live, or the load timed out.
 		if (epoch !== this.#shellHistoryEpoch) return;
+		this.#clearShellHistoryBound();
 		let whole: unknown;
 		try {
 			whole = text === null ? undefined : JSON.parse(text);
@@ -757,22 +804,34 @@ export class ToolExecutionComponent extends Container {
 		this.#shellChanged();
 	}
 
-	/** Drop a loaded or loading whole snapshot: the card goes back to the preview its result keeps. */
+	/**
+	 * Drop a loaded or loading whole snapshot, or a load that timed out: the card goes back to the preview its result
+	 * keeps, and the next replay or inspector reads the artifact again.
+	 */
 	#releaseShellHistory(): void {
-		if (this.#shellHistoryLoad !== "loaded" && this.#shellHistoryLoad !== "loading") return;
+		const load = this.#shellHistoryLoad;
+		if (load !== "loaded" && load !== "loading" && load !== "timed-out") return;
 		this.#shellHistoryLoad = undefined;
 		this.#shellHistoryEpoch++;
+		this.#clearShellHistoryBound();
 		const stored = this.#shellStoredTrace;
 		this.#setShellTrace(isShellTrace(stored) ? stored : undefined);
 	}
 
-	/** What the replay cannot show of the history: the whole snapshot is loading, or its artifact is not readable. */
+	/**
+	 * What the replay cannot show of the history: the whole snapshot is loading, its artifact is not readable, or the
+	 * read did not answer within {@link #shellHistoryLoadBoundMs}.
+	 */
 	#shellHistoryNotice(): string | undefined {
 		const url = this.#shellTraceArtifact;
 		if (!url) return undefined;
 		if (this.#shellHistoryLoad === "loading") return `Loading the rest of the replay history from ${url}`;
-		if (this.#shellHistoryLoad !== "missing") return undefined;
 		const kept = this.#shellTrace?.history?.length ?? 0;
+		if (this.#shellHistoryLoad === "timed-out") {
+			const bound = `${this.#shellHistoryLoadBoundMs / 1000}s`;
+			return `Replay shows the newest ${kept} events; the rest of the history (${url}) did not load within ${bound}`;
+		}
+		if (this.#shellHistoryLoad !== "missing") return undefined;
 		return `Replay shows the newest ${kept} events; the rest of the history (${url}) is missing`;
 	}
 
@@ -860,7 +919,7 @@ export class ToolExecutionComponent extends Container {
 				this.#shellReplayTimer = setInterval(() => {
 					// While the whole history loads, a started replay holds where it is instead of running through
 					// the preview: it plays on over the whole history once that arrives, or over the preview when
-					// the artifact cannot be read.
+					// the artifact cannot be read or the read does not answer within the load's bound.
 					if (this.#shellHistoryLoad === "loading") return;
 					const history = this.#shellTrace?.history ?? [];
 					const now = performance.now();
@@ -1336,6 +1395,7 @@ export class ToolExecutionComponent extends Container {
 	 */
 	override dispose(): void {
 		this.#stopShellReplay();
+		this.#clearShellHistoryBound();
 		this.#shellInspector?.hide();
 		this.#shellInspector = undefined;
 		this.stopAnimation();
