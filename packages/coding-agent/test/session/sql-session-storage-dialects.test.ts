@@ -1179,13 +1179,13 @@ describe.skipIf(!MYSQL_URL)("SqlSessionStorage title updates and chunked reads o
 		}).toEqual({ mixed: [], level: "READ-COMMITTED" });
 	}, 120_000);
 
-	// If this regresses, a process on MySQL with the CLI's pool of two connections hangs: two reads of sessions from
-	// their head hold both connections, or one its consumer stopped keeps its own, and every append, title update and
-	// claim waits behind them for ever.
+	// If this regresses, a process on MySQL whose reads fill its pool hangs: reads of sessions from their head hold
+	// every connection, or one its consumer stopped keeps its own, and every append, title update and claim waits
+	// behind them for ever.
 	for (const stopAfter of [1, 3]) {
-		it(`finishes two reads from the title slot at once at the CLI's pool size of 2, one stopped after ${stopAfter} chunks, while an append and a title update wait for a connection`, async () => {
+		it(`finishes two reads from the title slot at once on a pool of 2, one stopped after ${stopAfter} chunks, while an append and a title update wait for a connection`, async () => {
 			await using db = connect();
-			// The pool the CLI opens its store with (`session-storage-config.ts`).
+			// Two connections, fewer than the CLI's pool (`session-storage-config.ts`), so the two reads fill it.
 			const storage = await db.open({ client: db.connect({ max: 2 }) });
 			const file = "/sessions/p/pooled.jsonl";
 			const before = versionBody(FIRST);

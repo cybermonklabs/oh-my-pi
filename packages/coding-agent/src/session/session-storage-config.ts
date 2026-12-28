@@ -58,11 +58,15 @@ const SESSION_SQL_CREATE_TABLE_ENV = "OMP_SESSION_SQL_CREATE_TABLE";
 const SESSION_STORAGE_SETTING = cfgSessionStorage.id;
 const SESSION_SQL_DSN_FILE_SETTING = cfgSessionSqlDsnFile.id;
 
-// Bun opens every connection in a pool on its first query. Two connections let
-// a separate-path append proceed while a rename holds its transaction, without
-// spending Bun's default ten connections for every omp process. Keep the
-// heartbeat's connection alive through its next interval, with one interval
-// of slack for delayed work. An unused spare can still close.
+// Bun opens every connection in a pool on its first query. More than one lets
+// a separate-path append proceed while a rename holds its transaction; four let
+// a parked agent's revive read its transcript while the process's busy sessions
+// write (with two, 24 busy subagents kept that read waiting 3 to 14 s). A busy
+// process holds its whole pool, and every omp process on the session database
+// server shares that server's connection limit, so the pool stays at four, not
+// Bun's default ten. Keep the heartbeat's connection alive through its next
+// interval, with one interval of slack for delayed work. An unused spare can
+// still close.
 //
 // No connection-level setting is sent: PgBouncer before 1.26 in transaction
 // mode refuses a `search_path` startup parameter, and a transaction-mode pool
@@ -71,7 +75,7 @@ const SESSION_SQL_DSN_FILE_SETTING = cfgSessionSqlDsnFile.id;
 // `SET LOCAL` every session setting the store depends on, `search_path`
 // included (see sql-session-postgres-settings.ts), which the pool keeps within
 // that transaction.
-const SESSION_SQL_POOL_MAX = 2;
+const SESSION_SQL_POOL_MAX = 4;
 const SESSION_SQL_POOL_IDLE_TIMEOUT_SECONDS = (2 * SESSION_LEASE_HEARTBEAT_MS) / 1000;
 
 /** A session-storage configuration the process refuses to start with. */

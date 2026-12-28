@@ -6596,8 +6596,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * title comes with the size from the snapshot's first statement while the
 	 * end check compares bytes alone. Run on a second connection while this
 	 * one is still held, the check would make a read hold two connections at
-	 * once; with the CLI's pool of two, two reads could each hold one and wait
-	 * for ever for the other's.
+	 * once; with the CLI's pool of four, four reads could each hold one and wait
+	 * for ever for the others'.
 	 */
 	async *#inReadSnapshot(
 		read: (snapshot: SqlSessionStorageTransaction) => AsyncGenerator<SessionStorageChunk>,
