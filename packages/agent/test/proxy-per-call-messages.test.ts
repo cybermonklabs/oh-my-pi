@@ -145,19 +145,27 @@ describe("streamProxy as an Agent's stream function", () => {
 		const refusing = (() => {
 			throw new Error("refused locally before submitting");
 		}) as unknown as FetchImpl;
-		const refused = await streamProxy(createMockModel().model, { messages: [] }, {
-			authToken: "not-a-secret",
-			proxyUrl: PROXY_URL,
-			fetch: refusing,
-			beforeDispatch,
-		}).result();
+		const refused = await streamProxy(
+			createMockModel().model,
+			{ messages: [] },
+			{
+				authToken: "not-a-secret",
+				proxyUrl: PROXY_URL,
+				fetch: refusing,
+				beforeDispatch,
+			},
+		).result();
 		expect({ stopReason: refused.stopReason, reports }).toEqual({ stopReason: "error", reports: 0 });
-		await streamProxy(createMockModel().model, { messages: [] }, {
-			authToken: "not-a-secret",
-			proxyUrl: PROXY_URL,
-			fetch: server.fetch,
-			beforeDispatch,
-		}).result();
+		await streamProxy(
+			createMockModel().model,
+			{ messages: [] },
+			{
+				authToken: "not-a-secret",
+				proxyUrl: PROXY_URL,
+				fetch: server.fetch,
+				beforeDispatch,
+			},
+		).result();
 		expect({ requests: server.requests, reports }).toEqual({ requests: 1, reports: 1 });
 	});
 });
