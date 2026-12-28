@@ -544,7 +544,6 @@ fn remove_dead_writers_registration(common_dir: &Path) {
 		// (`Intent::names` compares the last one with the whole name).
 		let admin = common_dir.join("worktrees").join(&intent.name);
 		if fs::symlink_metadata(&admin).is_ok_and(|meta| meta.is_dir())
-			&& intent.names(&admin)
 			&& let Some(gap) = incomplete(&admin)
 		{
 			match fs::remove_dir_all(&admin) {
