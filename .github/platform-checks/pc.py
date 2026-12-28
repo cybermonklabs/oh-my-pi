@@ -468,12 +468,14 @@ def report(results_dir, builds_dir, out_dir):
             meta = read_kv(d / "meta.env")
             if meta.get("image"):
                 images[platform].add(meta["image"])
-            if d.is_dir() and [meta.get(k) for k in ("platform", "tree", "who", "leg")] != [platform, tree, who, str(leg["leg"])]:
+            # A folder without meta.env (a leg cancelled before its tests wrote one) has no results;
+            # only a meta.env that is there can name another leg.
+            if meta and [meta.get(k) for k in ("platform", "tree", "who", "leg")] != [platform, tree, who, str(leg["leg"])]:
                 listed = False
                 notes.append(f"leg {leg['leg']}: its meta.env names another leg")
                 continue
             r, ig, reps, leg_cut, note = leg_results(d, leg["offset"], leg["count"])
-            if run_attempt > 1 and not d.is_dir():
+            if run_attempt > 1 and not meta:
                 note = (f"no results from attempt {n}, the one it last ran in (it failed early, was cancelled, "
                         "or the scan refused its logs)")
             reports.update(reps)
@@ -938,6 +940,19 @@ def attempts_selftest():
                      "no attempts section; UNKNOWN (no test list: no archive, the list failed, or the leg did not run) "
                      "run=? ignored=? (leg 1: no archive of plant",
                      ("attempts section; " if "## Attempts" in md else "no attempts section; ") + v["plant"]))
+        # A leg cancelled in its Host step uploads host.env alone (run 52300848858, attempt 4).
+        stub = root / "results" / "pc-results-macos-base-user-1-a3"
+        stub.mkdir(parents=True)
+        (stub / "host.env").write_text("uname=Darwin\n", encoding="utf-8")
+        v, md = run_report(3, att)
+        rows.append(("re-run: a leg cancelled before its tests (host.env alone) has no results, not another leg's",
+                     "UNKNOWN (no test list: no archive, the list failed, or the leg did not run) run=? ignored=? "
+                     "(leg 1: no results from attempt 3", v["base"]))
+        (stub / "meta.env").write_text("platform=macos\ntree=base\nwho=user\nleg=2\nlist_exit=0\n", encoding="utf-8")
+        v, md = run_report(3, att)
+        rows.append(("re-run: a meta.env that names another leg is still refused",
+                     "UNKNOWN (no test list: no archive, the list failed, or the leg did not run) run=? ignored=? "
+                     "(leg 1: its meta.env names another leg", v["base"]))
     bad = 0
     for name, want, got in rows:
         if got.startswith(want):
