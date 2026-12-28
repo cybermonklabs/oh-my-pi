@@ -3,11 +3,12 @@
  * a request that keeps a stored prompt. On a store that serves many busy sessions over a few connections there is
  * seldom a moment with no write pending anywhere: a start or a request that waited for one stood until it came, and
  * all that waited were let go together. Here one session's append never settles while another session starts, is
- * revived, or sends a request.
+ * revived, or sends a request, and while a message or a kill meets an agent's park.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import {
@@ -29,8 +30,9 @@ import {
 	reloadOverlay,
 } from "../helpers/agent-session-setup";
 import { answer, gatewayModelsYml, gatewaySessionOptions, mockGatewayFetch } from "../helpers/anthropic-gateway";
+import { localSession } from "../helpers/local-session";
 import { MemoryBackend } from "../helpers/memory-session-backend";
-import { openReviveEnv, taskSpawn } from "../task/revive-harness";
+import { openReviveEnv, type ReviveEnv, taskSpawn } from "../task/revive-harness";
 
 /** The longest random wait of a body that follows an outage (`READ_BACK_SPREAD_MS` of session-manager.ts). */
 const READ_BACK_SPREAD_MS = 3000;
@@ -134,6 +136,31 @@ async function leaveAppendOpen(backend: HeldAppendsBackend, manager: SessionMana
 	await waits;
 }
 
+/** An agent on `storage` that answered its task and is idle, as its idle TTL finds it. */
+async function idleAgent(
+	storage: IndexedSessionStorage,
+): Promise<{ env: ReviveEnv; id: string; session: AgentSession }> {
+	const previous = defaultSessionStorage();
+	setDefaultSessionStorage(storage);
+	cleanups.push(() => setDefaultSessionStorage(previous));
+	const env = await openReviveEnv();
+	cleanups.push(() => env.close());
+	const { id } = await env.spawn(taskSpawn(env, env.createLiveParent().toolSession, "Idle"));
+	return { env, id, session: localSession(AgentRegistry.global().get(id)?.session) };
+}
+
+/** Runs `meanwhile` once a park has `session` write what it owes, the last wait before the park commits. */
+function atOwedWrite<T>(session: AgentSession, meanwhile: () => Promise<T>): Promise<T> {
+	const { promise, resolve } = Promise.withResolvers<T>();
+	const writeOwed = session.writeOwedTranscript.bind(session);
+	vi.spyOn(session, "writeOwedTranscript").mockImplementationOnce(() => {
+		const written = writeOwed();
+		resolve(meanwhile());
+		return written;
+	});
+	return promise;
+}
+
 interface Gateway {
 	requests: unknown[];
 	/** An AgentSession on `sessionManager`, as a process builds one. */
@@ -193,25 +220,49 @@ describe("while another session's write never settles", () => {
 
 	it("a parked subagent is revived by a message and answers it", async () => {
 		const { backend, storage, dir } = await openStore();
-		const previous = defaultSessionStorage();
-		setDefaultSessionStorage(storage);
-		cleanups.push(() => setDefaultSessionStorage(previous));
-		const env = await openReviveEnv();
-		cleanups.push(() => env.close());
-		const parent = env.createLiveParent();
-		const spawned = await env.spawn(taskSpawn(env, parent.toolSession, "Parked"));
-		await env.park(spawned.id);
+		const { env, id } = await idleAgent(storage);
+		await env.park(id);
 		await leaveAppendOpen(backend, await storedSession(storage, dir.path()));
 
-		const sent = await withTimeout(
-			env.ircSend(spawned.id),
-			STUCK_MS,
-			"The revive waited for the other session's write",
-		);
+		const sent = await withTimeout(env.ircSend(id), STUCK_MS, "The revive waited for the other session's write");
 
 		expect(sent.receipt.outcome).toBe("revived");
 		expect(sent.request).toBeDefined();
 		expect(backend.waiting).toBe(1);
+	}, 30_000);
+
+	it("a message that meets a park before it commits gets the live session", async () => {
+		const { backend, storage, dir } = await openStore();
+		const { env, id, session } = await idleAgent(storage);
+		await leaveAppendOpen(backend, await storedSession(storage, dir.path()));
+
+		const reached = atOwedWrite(session, () => env.lifecycle.ensureLive(id));
+		void env.park(id);
+
+		expect(await withTimeout(reached, STUCK_MS, "The message waited for the other session's write")).toBe(session);
+		expect(AgentRegistry.global().get(id)?.status).toBe("idle");
+		expect(backend.waiting).toBe(1);
+	}, 30_000);
+
+	it("a kill that meets a park before it commits begins to close the session", async () => {
+		const { backend, storage, dir } = await openStore();
+		const { env, id, session } = await idleAgent(storage);
+		await leaveAppendOpen(backend, await storedSession(storage, dir.path()));
+		const closing = Promise.withResolvers<void>();
+		const dispose = session.dispose.bind(session);
+		vi.spyOn(session, "dispose").mockImplementation((...args) => {
+			closing.resolve();
+			return dispose(...args);
+		});
+
+		const killed = atOwedWrite(session, () => env.kill(id));
+		void env.park(id);
+
+		await withTimeout(closing.promise, STUCK_MS, "The kill waited for the other session's write");
+		expect(backend.waiting).toBe(1);
+		backend.release();
+		await killed;
+		expect(AgentRegistry.global().get(id)?.status).toBe("aborted");
 	}, 30_000);
 
 	it("a session that withholds a prompt change sends its next request", async () => {
@@ -279,6 +330,27 @@ describe("while the session's own write is open", () => {
 
 		expect(await storedBeforeStep(backend, manager, () => session.prompt("second"))).toBe(true);
 		expect(gateway.requests).toHaveLength(2);
+	}, 30_000);
+
+	it("a park lets the session go only once it is stored", async () => {
+		const { backend, storage } = await openStore();
+		const { env, id, session } = await idleAgent(storage);
+		const file = session.sessionManager.getSessionFile() ?? "";
+		await leaveAppendOpen(backend, session.sessionManager);
+		let storedAtDispose: boolean | undefined;
+		const dispose = session.dispose.bind(session);
+		vi.spyOn(session, "dispose").mockImplementation((...args) => {
+			storedAtDispose ??= backend.sessions.get(file)?.includes("open-write");
+			return dispose(...args);
+		});
+
+		void atOwedWrite(session, async () => {
+			setImmediate(() => backend.release());
+		});
+		await env.park(id);
+
+		expect(storedAtDispose).toBe(true);
+		expect(AgentRegistry.global().get(id)?.status).toBe("parked");
 	}, 30_000);
 });
 

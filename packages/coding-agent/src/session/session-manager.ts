@@ -11290,7 +11290,12 @@ export class SessionManager {
 	}
 
 	/** {@link #healMissingEntries} on the disk queue, then wait until a deferring backend confirms what it wrote. */
-	async #healMissingEntriesAndSettle(afterSeal = false, checkExpired = false, baseline?: LockWait): Promise<void> {
+	async #healMissingEntriesAndSettle(
+		afterSeal = false,
+		checkExpired = false,
+		baseline?: LockWait,
+		ownWrites = false,
+	): Promise<void> {
 		await this.#scheduleDiskWork(
 			async () => {
 				if (checkExpired && (this.#lockWait || this.#expiredSince(baseline))) return;
@@ -11301,10 +11306,20 @@ export class SessionManager {
 			{ ignoreEpoch: true },
 		).catch(() => undefined);
 		await this.#pendingWholeRewrite;
-		await this.#scheduleDiskWork(async () => {
-			await this.#storage.drain(this.#sessionFile);
-		}).catch(() => undefined);
+		await this.#settleStorage(ownWrites);
 		await Promise.all(this.#pendingAppendConfirmations);
+	}
+
+	/**
+	 * Wait until the storage has settled every write it has queued, any session's, or with `ownWrites` those of this
+	 * session's file. A failure stays with the write path, which latched it.
+	 */
+	async #settleStorage(ownWrites: boolean): Promise<void> {
+		await this.#scheduleDiskWork(async () => {
+			const file = this.#sessionFile;
+			if (ownWrites && file && this.#storage.confirmWrites) await this.#storage.confirmWrites(file);
+			else await this.#storage.drain(file);
+		}).catch(() => undefined);
 	}
 
 	/**
@@ -11338,10 +11353,14 @@ export class SessionManager {
 	 * send lands, or the store's {@link SessionStorage.lockWaitWindowMs}
 	 * passes, a send then on its way settles for at most one fence wait, and
 	 * the failure is latched.
+	 *
+	 * On a storage that queues its writes this waits until no session has one
+	 * pending, which busy sessions on a few connections seldom leave. With
+	 * `ownWrites` it waits for those of this session alone, and all else holds.
 	 */
-	async flush(options?: { leavesChange?: boolean }): Promise<void> {
+	async flush(options?: { leavesChange?: boolean; ownWrites?: boolean }): Promise<void> {
 		const baseline = this.#expiredLockWait;
-		await this.#waitedFor(() => this.#flush(false, baseline, options?.leavesChange));
+		await this.#waitedFor(() => this.#flush(false, baseline, options?.leavesChange, options?.ownWrites));
 	}
 
 	/**
@@ -11379,7 +11398,12 @@ export class SessionManager {
 	 * unsaved, since the window already sent it again for its whole length. The lock's holder leaves an owed change
 	 * (`leavesChange`) to its atomic batch, whose own whole write carries it.
 	 */
-	async #flush(holdsLock: boolean, baseline: LockWait | undefined, leavesChange = holdsLock): Promise<void> {
+	async #flush(
+		holdsLock: boolean,
+		baseline: LockWait | undefined,
+		leavesChange = holdsLock,
+		ownWrites = false,
+	): Promise<void> {
 		await this.#pendingDrop?.settled.promise;
 		// Entries waiting for the store to load the session's directory are written once it has.
 		if (this.#scopeLoad) await this.#scopeSettled();
@@ -11410,9 +11434,7 @@ export class SessionManager {
 				// Drain any fire-and-forget backing writes (e.g. `writeTextSync` queued
 				// on IndexedSessionStorage during `flushSync`) so callers relying on
 				// flush() see the write durably visible to readers.
-				await this.#scheduleDiskWork(async () => {
-					await this.#storage.drain(this.#sessionFile);
-				}).catch(() => undefined);
+				await this.#settleStorage(ownWrites);
 				await Promise.all(this.#pendingAppendConfirmations);
 				await this.#pendingArtifactCopy?.done;
 				const expired = this.#expiredSince(baseline);
@@ -11428,7 +11450,7 @@ export class SessionManager {
 					throw expired.error;
 				const windowSends = this.#lockWait !== undefined || windowPassed || expired !== undefined;
 				if (!windowSends && (this.#hasUnsavedEntries() || (!leavesChange && this.#owedChange() === "now")))
-					await this.#healMissingEntriesAndSettle(false, true, baseline);
+					await this.#healMissingEntriesAndSettle(false, true, baseline, ownWrites);
 				// The body may have gone already, after an entry that this call saw land.
 				if (
 					!windowSends &&

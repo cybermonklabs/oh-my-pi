@@ -10254,10 +10254,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Write what the transcript owes while the session stays open: the entries storage is missing, and the whole
 	 * rewrite a close would write. A park runs it before its dispose, which closes the session only after it has torn
-	 * the rest down. A rewrite only a load owes writes nothing, as a close writes nothing for it.
+	 * the rest down. A message or a kill that cancels the park waits for this, so it waits for no other session. A
+	 * rewrite only a load owes writes nothing, as a close writes nothing for it.
 	 */
 	async writeOwedTranscript(): Promise<void> {
-		await this.sessionManager.flush();
+		await this.sessionManager.flush({ ownWrites: true });
 		if (!this.sessionManager.closeOwesRewrite()) return;
 		await this.sessionManager.loadHistory(PARK_OWED_REWRITE_READ);
 		await this.sessionManager.rewriteEntries();
