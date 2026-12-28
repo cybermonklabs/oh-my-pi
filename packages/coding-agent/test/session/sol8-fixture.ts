@@ -5,6 +5,7 @@ import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-ses
 import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { registerRedisTestPrefix } from "../../../../scripts/test-redis-leftovers";
 import { useAgentDir } from "../helpers/settings-test-state";
 import { openLeaseDb, STILL } from "./sql-session-lease-fixture";
 export const X = "06a6fb00-6666-7000-8000-000000000006",
@@ -62,8 +63,9 @@ export async function fixture(scope: AsyncDisposableStack, kind: string, url: st
 			}
 		};
 	} else if (kind === "redis") {
-		const client = new RedisClient(url),
-			prefix = "sol8:" + crypto.randomUUID() + ":";
+		// Registered with the Redis leftover check: a key left under it fails the run and is deleted.
+		const prefix = await registerRedisTestPrefix("sol8:", url),
+			client = new RedisClient(url);
 		scope.defer(async () => {
 			try {
 				const keys = (await client.send("KEYS", [prefix + "*"])) as string[];

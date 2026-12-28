@@ -1,4 +1,5 @@
 import { RedisClient } from "bun";
+import { registerRedisTestPrefix } from "../../../../scripts/test-redis-leftovers";
 
 /** Redis's dispatch-time key refusal: no command in the script ran. */
 export const REDIS_KEY_REFUSAL =
@@ -7,6 +8,15 @@ export const REDIS_KEY_REFUSAL =
 /** The key patterns a session writer without the derived index can access. */
 export function redisBaseKeyRules(prefix: string): string[] {
 	return [`~${prefix}file:*`, `~${prefix}staging:*`, `~${prefix}meta`, `~${prefix}title`, `~${prefix}generation`];
+}
+
+/**
+ * A key prefix of this test run's own, `omp-test:<label>:<uuid>:`, registered with the Redis leftover
+ * check (`scripts/test-redis-leftovers.ts`) on the server OMP_TEST_REDIS_URL names: keys that remain
+ * under it when the run ends fail the run and are deleted.
+ */
+export function redisTestPrefix(label: string): Promise<string> {
+	return registerRedisTestPrefix(`omp-test:${label}:`);
 }
 
 /** Remove only this fixture's disposable prefix, and close the client even if removal fails. */

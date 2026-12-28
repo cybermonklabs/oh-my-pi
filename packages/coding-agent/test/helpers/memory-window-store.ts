@@ -14,6 +14,7 @@ import { RedisClient, SQL } from "bun";
 import { byteSize, Longest, recordClient } from "./longest-value";
 import { cleanupRedisPrefix } from "./redis-session-fixture";
 import { dropSessionStoreTables } from "./sql-session-storage";
+import { registerRedisTestPrefix } from "../../../../scripts/test-redis-leftovers";
 
 export interface ReadCounts {
 	calls: number;
@@ -205,7 +206,7 @@ export async function memoryWindowStore(
 				};
 			},
 		}) as RedisSessionStorageClient;
-		const prefix = `${name}:`;
+		const prefix = await registerRedisTestPrefix(`${name}:`, url);
 		const storage = await RedisSessionStorage.create({ client: observed, prefix });
 		return {
 			storage,

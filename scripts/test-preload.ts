@@ -41,9 +41,17 @@
  * production, still decides for itself, and must keep the developer's broker variables,
  * `OTEL_*` collector and home directory from that child: `createProductionChildEnv` in
  * `scripts/test-env.ts` builds that environment.
+ *
+ * When `OMP_TEST_REDIS_URL` names a Redis server, it also checks what each run leaves there, in
+ * every logical database (`scripts/test-redis-leftovers.ts`): keys that appeared under a prefix
+ * the run registered fail it and are deleted; any other new key or ACL user is reported, fails
+ * the run only when `OMP_TEST_REDIS_EXCLUSIVE=1` says the server serves this run alone, and is
+ * never deleted. A server it cannot reach or read is UNKNOWN, which fails the run only under
+ * `OMP_TEST_REDIS_EXCLUSIVE=1`.
  */
 import { dlopen, FFIType, ptr } from "bun:ffi";
 import { createTestChildEnv } from "./test-env";
+import { checkRedisLeftovers } from "./test-redis-leftovers";
 
 /**
  * Sets a variable in the environment of the process, which `process.env` does not reach, or
@@ -148,3 +156,5 @@ Object.assign(Bun, {
 			options?.PATH === undefined ? { ...options, PATH: defaultChildEnv.PATH } : options,
 		)) as typeof Bun.which,
 });
+
+await checkRedisLeftovers(process.env.OMP_TEST_REDIS_URL);
