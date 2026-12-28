@@ -779,8 +779,11 @@ export interface HandoffResult {
 	savedPath?: string;
 }
 
-/** Options controlling handoff generation. */
-export interface SessionHandoffOptions {
+/**
+ * Options controlling handoff generation. A handoff commits when its compaction is published, with the conversation it
+ * leaves built first; the failures of the steps after that go where {@link SessionTransitionReporting} says.
+ */
+export interface SessionHandoffOptions extends SessionTransitionReporting {
 	autoTriggered?: boolean;
 	signal?: AbortSignal;
 	/** `"outside"` when a person or an RPC client asked for this handoff; see {@link InputOrigin}. */
@@ -951,10 +954,11 @@ export interface ResetSessionContextResult {
 
 /**
  * The caller's side of a session transition's commit: a switch, reload, new session, branch, fork, `/btw` promotion,
- * context reset, tree navigation or move commits at one step, and the session stays where it took it. A transition
- * that rejects did not commit: the session, its journal and its conversation are where they were. A step after the
- * commit that fails does not undo it and does not reject: the transition resolves as committed and reports the failure
- * once every step ran (see {@link FailuresAfterCommit} for who shows it).
+ * context reset, tree navigation, move or handoff commits at one step (a handoff at the append of its compaction), and
+ * the session stays where it took it. A transition that rejects did not commit: the session, its journal and its
+ * conversation are where they were. A step after the commit that fails does not undo it and does not reject: the
+ * transition resolves as committed and reports the failure once every step ran (see {@link FailuresAfterCommit} for
+ * who shows it).
  */
 export interface SessionTransitionReporting {
 	/**

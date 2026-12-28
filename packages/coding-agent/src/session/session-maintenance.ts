@@ -113,7 +113,9 @@ import {
 	type ManualPassOutcome,
 	type ManualPassReleaseContext,
 	type SessionHandoffOptions,
+	type SessionTransitionReporting,
 } from "./agent-session-types";
+import { describeThrown, FailuresAfterCommit, failureAfterCommitMessage } from "./failures-after-commit";
 import { handoffCancellation, throwIfHandoffAborted } from "./session-handoff";
 import { findCompactMode } from "./compact-modes";
 import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
@@ -3341,6 +3343,12 @@ export class SessionMaintenance {
 	 * live agent is not aborted; generation reads a snapshot of the live
 	 * messages through the cache-friendly side-request pipeline. Prompts wait
 	 * until the commit or failure completes.
+	 *
+	 * The publish of the compaction is the handoff's commit point. The entry, the eval snapshot after it and the
+	 * conversation the agent then takes are made in one atomic batch of the journal before it: a failure up to the
+	 * publish rejects, and the session, its journal and its conversation are as they were. After it, each step runs
+	 * even when one before it failed, the handoff resolves with its document, and each failure is reported once
+	 * ({@link SessionHandoffOptions.failuresAfterCommit}, else an `error` notice).
 	 */
 	async handoff(
 		customInstructions?: string,
@@ -3354,6 +3362,10 @@ export class SessionMaintenance {
 		// `finally` ends it.
 		const pass = this.#claimManualPassForBody("handoff", options?.pass, options?.signal);
 		let outcome: ManualPassOutcome = "failed";
+		// The document, which the handoff resolves with once its compaction is appended, and the failures of the steps
+		// after that append.
+		let generated: HandoffResult | undefined;
+		const failedAfterCommit: unknown[] = [];
 		try {
 			// Every cancel source (Esc, abort, the caller's signal, disposal) aborts the record's signal; disposal is
 			// read too, since it marks the session before it cancels maintenance.
@@ -3405,15 +3417,20 @@ export class SessionMaintenance {
 			if (!preparation) throw new ManualPassNoOpError("Nothing to hand off (already compacted)");
 			// No await from the last cancellation check to here: the generation's own abort controller exists from
 			// this call on, and it follows the record's signal, so a cancel that lands later reaches the generation.
-			const { pass: _pass, signal: _signal, ...generationOptions } = options ?? {};
-			const result = await this.#host.generateHandoffDocument(customInstructions, {
+			const {
+				pass: _pass,
+				signal: _signal,
+				failuresAfterCommit: _failuresAfterCommit,
+				...generationOptions
+			} = options ?? {};
+			generated = await this.#host.generateHandoffDocument(customInstructions, {
 				...generationOptions,
 				signal: pass.signal,
 			});
 			// The generation clears its own abort controller before this frame resumes: a cancel that lands in
 			// between is read by the append guard, so a late document commits nothing.
-			if (!result) return undefined;
-			const { summary, details } = handoffSummaryFromDocument(result.document, preparation);
+			if (!generated) return undefined;
+			const { summary, details } = handoffSummaryFromDocument(generated.document, preparation);
 			await this.#commitCompactionEntry({
 				summary,
 				shortSummary: undefined,
@@ -3426,20 +3443,58 @@ export class SessionMaintenance {
 				codexCompaction: undefined,
 				advisorResetReason: "handoff",
 				pass,
+				failuresAfterAppend: failedAfterCommit,
 			});
 			outcome = "committed";
-			return result;
+			return generated;
 		} catch (error) {
-			outcome = pass.committed
-				? "committed"
-				: error instanceof ManualPassNoOpError
+			if (pass.committed) {
+				// Past the append the handoff committed: the error is reported with the other failures after it, and
+				// the handoff resolves, since a rejection would tell the caller the session is as it was.
+				outcome = "committed";
+				failedAfterCommit.push(error);
+				return generated;
+			}
+			outcome =
+				error instanceof ManualPassNoOpError
 					? "no-op"
 					: pass.signal.aborted || this.#host.isDisposed()
 						? "cancelled"
 						: "failed";
 			throw error;
 		} finally {
-			this.#endManualPassBody(pass, outcome, undefined);
+			if (outcome === "committed") {
+				// Ending the record is a step after the commit too; the report comes once every step ran.
+				try {
+					this.#endManualPassBody(pass, outcome, undefined);
+				} catch (error) {
+					failedAfterCommit.push(error);
+				}
+				this.#reportHandoffFailuresAfterCommit(failedAfterCommit, options ?? {});
+			} else {
+				this.#endManualPassBody(pass, outcome, undefined);
+			}
+		}
+	}
+
+	/**
+	 * Tell the user about each step that failed after a handoff's compaction was appended: the session keeps the
+	 * compaction, and the handoff resolves. Each failure goes once to the caller's {@link FailuresAfterCommit} when it
+	 * passed one, which then shows it, else it is an `error` notice. Nothing here throws: a report that failed would
+	 * turn the committed handoff into a rejected one.
+	 */
+	#reportHandoffFailuresAfterCommit(failures: readonly unknown[], reporting: SessionTransitionReporting): void {
+		for (const error of failures) {
+			try {
+				const message = failureAfterCommitMessage("Handed off the session", "handoff", error);
+				logger.warn("A step after a handoff committed failed", { error: describeThrown(error) });
+				if (reporting.failuresAfterCommit) FailuresAfterCommit.record(reporting.failuresAfterCommit, message);
+				else this.#host.emitNotice("error", message);
+			} catch (reportError) {
+				logger.error("Reporting a step that failed after a handoff committed failed", {
+					error: describeThrown(reportError),
+				});
+			}
 		}
 	}
 
@@ -3842,64 +3897,159 @@ export class SessionMaintenance {
 		pass?: ManualPassRecord;
 		/** Called right after the append, before the post-commit bookkeeping and hook. */
 		onAppended?: () => void;
+		/**
+		 * For a pass whose append is its commit (a handoff). The entry, the eval snapshot after it and the context the
+		 * agent then takes are made in one atomic batch of the journal, before it is published: one that fails removes
+		 * what the batch staged, and the call rejects with the session as it was. After the publish, this takes the
+		 * failures of the steps instead of the first one throwing: each step then runs even when one before it failed,
+		 * and a failed install of the built context is made once more after the others.
+		 */
+		failuresAfterAppend?: unknown[];
 	}): Promise<CompactionEntry | undefined> {
-		if (args.pass) this.#throwIfManualPassMayNotCommit(args.pass);
-		const entryId = this.#host.sessionManager.appendCompaction(
-			args.summary,
-			args.shortSummary,
-			args.firstKeptEntryId,
-			args.tokensBefore,
-			{
-				details: args.details,
-				fromExtension: args.fromExtension,
-				preserveData: args.preserveData,
-				method: args.method,
-				providerReplayThroughEntryId: args.providerReplayThroughEntryId,
-				tokensAfter:
-					isRecord(args.details) && args.details.kind === "experimental-context-rollover"
-						? this.#projectExperimentalContextRolloverTokens(args)
-						: this.#projectCompactedContextTokens(args),
-			},
-		);
+		const failures = args.failuresAfterAppend;
+		const sessionManager = this.#host.sessionManager;
+		const appendEntry = (): string => {
+			// The append guard: a summary that lands after a cancel or a disposal commits nothing.
+			if (args.pass) this.#throwIfManualPassMayNotCommit(args.pass);
+			return sessionManager.appendCompaction(
+				args.summary,
+				args.shortSummary,
+				args.firstKeptEntryId,
+				args.tokensBefore,
+				{
+					details: args.details,
+					fromExtension: args.fromExtension,
+					preserveData: args.preserveData,
+					method: args.method,
+					providerReplayThroughEntryId: args.providerReplayThroughEntryId,
+					tokensAfter:
+						isRecord(args.details) && args.details.kind === "experimental-context-rollover"
+							? this.#projectExperimentalContextRolloverTokens(args)
+							: this.#projectCompactedContextTokens(args),
+				},
+			);
+		};
+		let entryId: string;
+		// The context the agent takes, when it was built before the commit.
+		let built: SessionContext | undefined;
+		// The build failed after a commit it could not be undone from, and that failure is kept: the install that
+		// builds again reports nothing more.
+		let installFailureKept = false;
+		if (failures) {
+			// What the batch got to, read once it settled: the closure writes it.
+			const staged: { entryId?: string; building: boolean } = { building: false };
+			try {
+				entryId = await sessionManager.appendEntriesAtomically(() => {
+					const id = appendEntry();
+					staged.entryId = id;
+					this.#host.persistEvalStateContext();
+					staged.building = true;
+					built = this.#host.buildDisplaySessionContext();
+					return id;
+				});
+			} catch (error) {
+				// A journal that is not persisted runs the batch as plain appends and keeps what it appended before the
+				// throw: that append was the commit, and the failure is one after it.
+				const committedId = staged.entryId;
+				if (committedId === undefined || !sessionManager.getEntry(committedId)) throw error;
+				entryId = committedId;
+				failures.push(error);
+				installFailureKept = staged.building;
+			}
+		} else {
+			entryId = appendEntry();
+		}
 		// Marked before the post-commit hook runs: a rejection there still leaves the pass committed.
 		if (args.pass) args.pass.committed = true;
-		args.onAppended?.();
-		this.#host.persistEvalStateContext();
+		const run = (step: () => void): void => {
+			if (!failures) return step();
+			try {
+				step();
+			} catch (error) {
+				failures.push(error);
+			}
+		};
+		run(() => args.onAppended?.());
+		// The batch above wrote the snapshot, or kept its failure.
+		if (!failures) this.#host.persistEvalStateContext();
 		// A committed compaction starts a new cycle; native compaction gets a fresh try.
 		this.#failedNativeSpeculation = undefined;
-		const newEntries = this.#host.sessionManager.getEntries();
-		const sessionContext = this.#host.buildDisplaySessionContext();
-		this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
-		this.#host.rebaseAfterCompaction();
-		this.#host.releaseBeforeCut();
+		let newEntries: readonly SessionEntry[] = [];
+		run(() => {
+			newEntries = sessionManager.getEntries();
+		});
+		let installed = false;
+		const install = (): void => {
+			const sessionContext = built ?? this.#host.buildDisplaySessionContext();
+			this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
+			installed = true;
+		};
+		if (installFailureKept) {
+			try {
+				install();
+			} catch (error) {
+				logger.warn("Building the compacted context failed again", { error: describeThrown(error) });
+			}
+		} else {
+			run(install);
+		}
+		run(() => this.#host.rebaseAfterCompaction());
+		run(() => this.#host.releaseBeforeCut());
 		// Compaction discarded the conversation history that carried the approved
 		// plan reference. Clear the sent-flag so #buildPlanReferenceMessage re-reads
 		// the plan from disk and re-injects it on the next turn (issue #1246).
-		this.#host.resetPlanReference();
-		this.#host.resetAdvisorRuntimes(args.advisorResetReason, { compacted: true });
-		this.#host.syncTodoPhasesFromBranch();
-		if (args.codexCompaction) {
-			this.#host.resetCodexProviderAfterCompaction(args.codexCompaction);
-		} else {
-			this.#host.closeCodexProviderSessionsForHistoryRewrite();
-		}
+		run(() => this.#host.resetPlanReference());
+		run(() => this.#host.resetAdvisorRuntimes(args.advisorResetReason, { compacted: true }));
+		run(() => this.#host.syncTodoPhasesFromBranch());
+		run(() => {
+			if (args.codexCompaction) {
+				this.#host.resetCodexProviderAfterCompaction(args.codexCompaction);
+			} else {
+				this.#host.closeCodexProviderSessionsForHistoryRewrite();
+			}
+		});
 		const savedCompactionEntry = newEntries.find(e => e.type === "compaction" && e.id === entryId) as
 			| CompactionEntry
 			| undefined;
-		if (this.#host.extensionRunner && savedCompactionEntry) {
-			const compactEmit = this.#host.extensionRunner.emit({
-				type: "session_compact",
-				compactionEntry: savedCompactionEntry,
-				fromExtension: args.fromExtension,
-			});
+		const extensionRunner = this.#host.extensionRunner;
+		if (extensionRunner && savedCompactionEntry) {
+			const emitCompact = () =>
+				extensionRunner.emit({
+					type: "session_compact",
+					compactionEntry: savedCompactionEntry,
+					fromExtension: args.fromExtension,
+				});
 			if (args.detachExtensionEmit) {
-				void compactEmit.catch(error => {
+				void emitCompact().catch(error => {
 					logger.warn("Detached session_compact emit failed", {
 						error: error instanceof Error ? error.message : String(error),
 					});
 				});
+			} else if (failures) {
+				try {
+					await emitCompact();
+				} catch (error) {
+					failures.push(error);
+				}
 			} else {
-				await compactEmit;
+				await emitCompact();
+			}
+		}
+		// The agent takes the context of the branch the manager is on: an install that failed is made once more. Its
+		// failure is already kept, so a second one is logged, not reported again. When the install fails again, the
+		// agent takes the context without it: what fails then is the install's own write (the eval snapshot it
+		// persists, which the next rebuild makes again), and the agent still agrees with the journal.
+		if (failures && !installed) {
+			try {
+				install();
+			} catch (error) {
+				logger.warn("Installing the compacted context failed again", { error: describeThrown(error) });
+				try {
+					this.#host.agent.replaceMessages((built ?? this.#host.buildDisplaySessionContext()).messages);
+				} catch (swapError) {
+					// The agent refuses the conversation itself: it keeps the one it held before the compaction.
+					logger.warn("The agent did not take the compacted context", { error: describeThrown(swapError) });
+				}
 			}
 		}
 		return savedCompactionEntry;

@@ -141,7 +141,7 @@ import {
 	type TerminalLaunchResult,
 } from "../../subprocess/terminal-launch";
 import { resolveCliEntryCmd } from "../../subprocess/worker-client";
-import { FailuresAfterCommit } from "../../session/failures-after-commit";
+import { FailuresAfterCommit, failureAfterCommitMessage } from "../../session/failures-after-commit";
 
 /** How long `/fork` waits for Tern to open the fork's pane. */
 const TERN_FORK_TIMEOUT_MS = 10_000;
@@ -2545,11 +2545,18 @@ export class CommandController {
 			this.ctx.statusContainer.addChild(handoffLoader);
 			this.ctx.ui.requestRender();
 
+			// The transcript is rebuilt below, which clears a notice the session emitted during the handoff: a step that
+			// failed after its compaction was appended is taken here and shown after the rebuild.
+			const failedAfterCommit = new FailuresAfterCommit();
 			let committed = false;
 			try {
 				// Handoff generation runs as a oneshot request; the document is then
 				// committed as a compaction entry on this session.
-				const result = await this.ctx.session.handoff(customInstructions, { origin: "outside", pass });
+				const result = await this.ctx.session.handoff(customInstructions, {
+					origin: "outside",
+					pass,
+					failuresAfterCommit: failedAfterCommit,
+				});
 
 				if (!result) {
 					this.ctx.showError("Handoff cancelled");
@@ -2577,24 +2584,32 @@ export class CommandController {
 					this.ctx.showStatus(`Handoff document saved to: ${result.savedPath}`);
 				}
 			} catch (error) {
-				if (committed) releaseFailed = true;
-				const message = error instanceof Error ? error.message : String(error);
-				// `session.handoff()` normalizes genuine cancellations to this exact message; a
-				// provider error (even one named AbortError) is re-thrown verbatim so it surfaces
-				// as a real failure instead of a false "cancelled".
-				if (message === "Handoff cancelled") {
-					this.ctx.showError("Handoff cancelled");
-				} else if (error instanceof ManualPassNoOpError) {
-					// Nothing to hand off: not a failure, and the pass's release still sends the queued input.
-					this.ctx.showWarning(message);
+				if (committed) {
+					// The handoff committed and this replay of it failed: a failure after the commit like the session's
+					// own, not a failed handoff. The input queued during the handoff goes back to the editor.
+					releaseFailed = true;
+					failedAfterCommit.add(failureAfterCommitMessage("Handed off the session", "handoff", error));
 				} else {
-					// Persist the real failure so it is debuggable after the transient
-					// TUI error clears (#7993).
-					logger.error("Handoff failed", { error: message });
-					this.ctx.showError(`Handoff failed: ${message}`);
+					const message = error instanceof Error ? error.message : String(error);
+					// `session.handoff()` normalizes genuine cancellations to this exact message; a
+					// provider error (even one named AbortError) is re-thrown verbatim so it surfaces
+					// as a real failure instead of a false "cancelled".
+					if (message === "Handoff cancelled") {
+						this.ctx.showError("Handoff cancelled");
+					} else if (error instanceof ManualPassNoOpError) {
+						// Nothing to hand off: not a failure, and the pass's release still sends the queued input.
+						this.ctx.showWarning(message);
+					} else {
+						// Persist the real failure so it is debuggable after the transient
+						// TUI error clears (#7993).
+						logger.error("Handoff failed", { error: message });
+						this.ctx.showError(`Handoff failed: ${message}`);
+					}
 				}
 			} finally {
 				this.#finishHandoffUi(handoffLoader);
+				// On every exit of the replay above: a step of it that throws must not drop a failure of the handoff.
+				for (const message of failedAfterCommit.messages) this.ctx.showError(message);
 			}
 		} finally {
 			await this.#releasePass(pass, { returnToEditor: releaseFailed });

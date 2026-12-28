@@ -1,10 +1,13 @@
 /**
- * RPC `switch_session` when a step after the switch's commit fails. RPC passes no FailuresAfterCommit, so the session
- * is the one party that reports the failure: an `error` notice, which `RpcClient.onSessionEvent` delivers once while
- * the response reports the switch as done. `onEvent` carries the agent events only, no session event of any kind, so
- * it gets no notice: a client that shows notices listens with `onSessionEvent`.
+ * RPC transition commands when a step after the transition's commit fails. RPC passes each transition its own
+ * FailuresAfterCommit, so the session emits no notice for the failure: the command answers success, with the failure
+ * once in `data.failuresAfterCommit`, and neither `onEvent` nor `onSessionEvent` delivers it. A client sees it whichever
+ * listener it uses.
+ *
+ * The round-5 row here expected one `error` notice on `onSessionEvent`; the transition now reports to the command's
+ * response instead, since a client that listens with `onEvent` only got nothing from that notice.
  */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -12,60 +15,325 @@ import { parseSessionEntries, type SessionHeader } from "@oh-my-pi/pi-coding-age
 import { RpcClient } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
 import { failureAfterCommitMessage } from "@oh-my-pi/pi-coding-agent/session/failures-after-commit";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
-import { B_TEXT, writeJournal } from "./helpers/transition-journals";
+import { A_LATER, A_WHOLE, B_TEXT, writeJournal } from "./helpers/transition-journals";
 
 const COMMITTED_STEP_FAILURE = "COMMITTED-STEP-FAILURE";
+const HANDOFF_DOCUMENT = "## Goal\nRPC-HANDOFF-DOCUMENT";
 
-describe("RPC switch_session with a step that fails after the commit", () => {
-	let directory: string;
-	let client: RpcClient;
+type Fault = "bash" | "model-record" | "handoff-install" | "host-step" | "none";
 
-	beforeEach(async () => {
-		directory = await fs.mkdtemp(path.join(os.tmpdir(), "omp-rpc-commit-failure-"));
-		client = new RpcClient({
+describe("RPC transition commands with a step that fails after the commit", () => {
+	let running: { client: RpcClient; directory: string } | undefined;
+	/** Every notice either listener delivered that names the failure. */
+	let failureNotices: string[];
+
+	/** A real RPC process whose `fault` step fails after a transition's commit, with both listeners attached. */
+	async function start(fault: Fault): Promise<{ client: RpcClient; directory: string }> {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-rpc-commit-failure-"));
+		const rpc = new RpcClient({
 			command: [
 				process.execPath,
 				path.join(import.meta.dir, "fixtures", "committed-failure-rpc-agent.ts"),
-				directory,
+				root,
 				COMMITTED_STEP_FAILURE,
+				fault,
+				HANDOFF_DOCUMENT,
 			],
-			cwd: directory,
-			env: { PI_CODING_AGENT_DIR: directory, PI_NO_TITLE: "1" },
+			cwd: root,
+			env: { PI_CODING_AGENT_DIR: root, PI_NO_TITLE: "1" },
 		});
-	});
+		const started = { client: rpc, directory: root };
+		running = started;
+		failureNotices = [];
+		rpc.onEvent(event => {
+			const notice = event as { type: string; message?: unknown };
+			if (notice.type === "notice" && String(notice.message).includes(COMMITTED_STEP_FAILURE)) {
+				failureNotices.push(`onEvent: ${notice.message}`);
+			}
+		});
+		rpc.onSessionEvent(event => {
+			if (event.type === "notice" && event.message.includes(COMMITTED_STEP_FAILURE)) {
+				failureNotices.push(`onSessionEvent: ${event.message}`);
+			}
+		});
+		await rpc.start();
+		return started;
+	}
+
+	/** The failure message of the step this fixture fails, after a transition that moved the session as `moved` says. */
+	function failure(moved: string, transition: string): string {
+		return failureAfterCommitMessage(moved, transition, new Error(COMMITTED_STEP_FAILURE));
+	}
+
+	async function headerId(file: string): Promise<string> {
+		return (parseSessionEntries(await Bun.file(file).text())[0] as SessionHeader).id;
+	}
 
 	afterEach(async () => {
-		const ownClient = client;
-		const ownDirectory = directory;
-		await ownClient.stop();
-		await removeWithRetries(ownDirectory);
+		const own = running;
+		running = undefined;
+		await own?.client.stop();
+		if (own) await removeWithRetries(own.directory);
 	});
 
-	it("answers success, and onSessionEvent gets one error notice while onEvent gets none", async () => {
+	it("switch_session answers success with the failure once, and no listener gets a notice", async () => {
+		const { client, directory } = await start("bash");
 		const target = await writeJournal(path.join(directory, "target"), directory, [B_TEXT]);
-		const header = parseSessionEntries(await Bun.file(target).text())[0] as SessionHeader;
-		const sessionNotices: string[] = [];
-		const agentEventTypes: string[] = [];
-		client.onSessionEvent(event => {
-			if (event.type === "notice") sessionNotices.push(`${event.level}: ${event.message}`);
-		});
-		client.onEvent(event => {
-			agentEventTypes.push(event.type);
-		});
-		await client.start();
 
-		expect(await client.switchSession(target)).toEqual({ cancelled: false });
+		const response = await client.switchSession(target);
 		// Every frame the agent wrote before this answer has reached the listeners.
 		const state = await client.getState();
 
 		expect(state.sessionFile).toBe(target);
-		expect(state.sessionId).toBe(header.id);
-		const failure = failureAfterCommitMessage(
-			`Switched to session ${header.id}`,
-			"switch",
-			new Error(COMMITTED_STEP_FAILURE),
-		);
-		expect(sessionNotices).toEqual([`error: ${failure}`]);
-		expect(agentEventTypes).not.toContain("notice");
+		expect(response).toEqual({
+			cancelled: false,
+			failuresAfterCommit: [failure(`Switched to session ${await headerId(target)}`, "switch")],
+		});
+		expect(failureNotices).toEqual([]);
 	}, 30_000);
+
+	it("new_session answers success with the failure once, and no listener gets a notice", async () => {
+		const { client } = await start("bash");
+		const before = (await client.getState()).sessionId;
+
+		const response = await client.newSession();
+		const state = await client.getState();
+
+		expect(state.sessionId).not.toBe(before);
+		expect(response).toEqual({
+			cancelled: false,
+			failuresAfterCommit: [failure(`Started new session ${state.sessionId}`, "new session")],
+		});
+		expect(failureNotices).toEqual([]);
+	}, 30_000);
+
+	it("fork answers success with the failure once, and no listener gets a notice", async () => {
+		const { client, directory } = await start("bash");
+		const source = await writeJournal(path.join(directory, "source"), directory, [B_TEXT]);
+		await client.switchSession(source);
+
+		const response = await client.fork();
+		const state = await client.getState();
+
+		expect(state.sessionFile).not.toBe(source);
+		expect(response).toEqual({
+			cancelled: false,
+			failuresAfterCommit: [failure(`Forked into session ${state.sessionId}`, "fork")],
+		});
+		// The switch's own failure went to its own response.
+		expect(failureNotices).toEqual([]);
+	}, 30_000);
+
+	it("branch answers success with the failure once, and no listener gets a notice", async () => {
+		const { client, directory } = await start("bash");
+		const source = await writeJournal(path.join(directory, "source"), directory, A_WHOLE);
+		await client.switchSession(source);
+		const later = (await client.getBranchMessages()).find(message => message.text === A_LATER);
+		if (!later) throw new Error("Expected the later turn among the branch points");
+
+		const response = await client.branch(later.entryId);
+		const state = await client.getState();
+
+		expect(state.sessionFile).not.toBe(source);
+		expect(response).toEqual({
+			text: A_LATER,
+			cancelled: false,
+			failuresAfterCommit: [failure(`Branched into session ${state.sessionId}`, "branch")],
+		});
+		expect(failureNotices).toEqual([]);
+	}, 30_000);
+
+	it("navigate_tree answers success with the failure once, and no listener gets a notice", async () => {
+		const { client, directory } = await start("bash");
+		const source = await writeJournal(path.join(directory, "source"), directory, A_WHOLE);
+		await client.switchSession(source);
+		const later = (await client.getBranchMessages()).find(message => message.text === A_LATER);
+		if (!later) throw new Error("Expected the later turn among the branch points");
+
+		const response = await client.navigateTree(later.entryId);
+		const state = await client.getState();
+
+		expect(state.sessionFile).toBe(source);
+		expect(response).toEqual({
+			cancelled: false,
+			editorText: A_LATER,
+			failuresAfterCommit: [failure("Moved to another point of the session tree", "navigation")],
+		});
+		expect(failureNotices).toEqual([]);
+	}, 30_000);
+
+	it("open_session of a fresh directory answers success with the failure once, and no listener gets a notice", async () => {
+		const { client, directory } = await start("bash");
+		const fresh = path.join(directory, "fresh");
+		await fs.mkdir(fresh);
+
+		const response = await client.openSession(fresh);
+		const state = await client.getState();
+
+		expect(path.dirname(state.sessionFile ?? "")).toBe(fresh);
+		expect(response).toEqual({
+			cancelled: false,
+			resumed: false,
+			sessionId: state.sessionId,
+			sessionFile: state.sessionFile,
+			failuresAfterCommit: [failure(`Started new session ${state.sessionId}`, "new session")],
+		});
+		expect(failureNotices).toEqual([]);
+	}, 30_000);
+
+	it("open_session of a directory with a session answers success with the failure once, and no listener gets a notice", async () => {
+		const { client, directory } = await start("bash");
+		const target = await writeJournal(path.join(directory, "thread"), directory, [B_TEXT]);
+
+		const response = await client.openSession(path.dirname(target));
+		const state = await client.getState();
+
+		expect(state.sessionFile).toBe(target);
+		expect(response).toEqual({
+			cancelled: false,
+			resumed: true,
+			sessionId: await headerId(target),
+			sessionFile: target,
+			failuresAfterCommit: [failure(`Switched to session ${await headerId(target)}`, "switch")],
+		});
+		expect(failureNotices).toEqual([]);
+	}, 30_000);
+
+	it("handoff answers success with the failure once, installs the handed-off conversation, and no listener gets a notice", async () => {
+		const { client } = await start("handoff-install");
+
+		const response = await client.handoff();
+		const messages = JSON.stringify(await client.getMessages());
+
+		expect(response).toEqual({ failuresAfterCommit: [failure("Handed off the session", "handoff")] });
+		// The install that failed was made once more: the agent holds the conversation the journal now holds.
+		expect(messages).toContain("RPC-HANDOFF-DOCUMENT");
+		expect(failureNotices).toEqual([]);
+	}, 30_000);
+
+	it("new_session whose RPC host step fails after the commit answers success with that failure once", async () => {
+		const { client } = await start("host-step");
+		const before = (await client.getState()).sessionId;
+
+		const response = await client.newSession();
+		const state = await client.getState();
+
+		expect(state.sessionId).not.toBe(before);
+		expect(response).toEqual({
+			cancelled: false,
+			failuresAfterCommit: [failure(`Started new session ${state.sessionId}`, "new session")],
+		});
+		expect(failureNotices).toEqual([]);
+	}, 30_000);
+
+	it("open_session whose RPC host step fails after the commit answers success with that failure once", async () => {
+		const { client, directory } = await start("host-step");
+		const target = await writeJournal(path.join(directory, "thread"), directory, [B_TEXT]);
+
+		const response = await client.openSession(path.dirname(target));
+		const state = await client.getState();
+
+		expect(state.sessionFile).toBe(target);
+		expect(response).toEqual({
+			cancelled: false,
+			resumed: true,
+			sessionId: await headerId(target),
+			sessionFile: target,
+			failuresAfterCommit: [failure(`Switched to session ${await headerId(target)}`, "switch")],
+		});
+		expect(failureNotices).toEqual([]);
+	}, 30_000);
+});
+
+describe("RPC open_session with a model: the selection is a step after the open's commit", () => {
+	let running: { client: RpcClient; directory: string } | undefined;
+	let failureNotices: string[];
+
+	async function start(fault: Fault): Promise<{ client: RpcClient; directory: string }> {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-rpc-open-model-"));
+		const rpc = new RpcClient({
+			command: [
+				process.execPath,
+				path.join(import.meta.dir, "fixtures", "committed-failure-rpc-agent.ts"),
+				root,
+				COMMITTED_STEP_FAILURE,
+				fault,
+			],
+			cwd: root,
+			env: { PI_CODING_AGENT_DIR: root, PI_NO_TITLE: "1" },
+		});
+		const started = { client: rpc, directory: root };
+		running = started;
+		failureNotices = [];
+		rpc.onSessionEvent(event => {
+			if (event.type === "notice" && event.message.includes(COMMITTED_STEP_FAILURE)) {
+				failureNotices.push(event.message);
+			}
+		});
+		await rpc.start();
+		return started;
+	}
+
+	/** An available model other than the one the session starts on. */
+	async function otherModel(rpc: RpcClient): Promise<{ provider: string; modelId: string }> {
+		const models = await rpc.getAvailableModels();
+		const current = (await rpc.getState()).model?.id;
+		const model =
+			models.find(m => m.provider === "anthropic" && m.id === "claude-opus-4-5") ??
+			models.find(m => m.provider === "anthropic" && m.id !== current);
+		if (!model) throw new Error("Expected a second anthropic model");
+		return { provider: model.provider, modelId: model.id };
+	}
+
+	afterEach(async () => {
+		const own = running;
+		running = undefined;
+		await own?.client.stop();
+		if (own) await removeWithRetries(own.directory);
+	});
+
+	it.each([
+		["a fresh directory", "fails", "model-record"],
+		["a fresh directory", "succeeds", "none"],
+		["a directory with a session", "fails", "model-record"],
+		["a directory with a session", "succeeds", "none"],
+	] as const)(
+		"open_session of %s whose model selection %s",
+		async (where, outcome, fault) => {
+			const { client, directory } = await start(fault);
+			const model = await otherModel(client);
+			const before = await client.getState();
+			const target =
+				where === "a fresh directory"
+					? undefined
+					: await writeJournal(path.join(directory, "thread"), directory, [B_TEXT]);
+			const sessionDir = target ? path.dirname(target) : path.join(directory, "fresh");
+			await fs.mkdir(sessionDir, { recursive: true });
+
+			const response = await client.openSession(sessionDir, model);
+			const state = await client.getState();
+
+			// The open committed either way: the session is the directory's.
+			expect(state.sessionId).not.toBe(before.sessionId);
+			expect(path.dirname(state.sessionFile ?? "")).toBe(sessionDir);
+			const moved = target ? `Switched to session ${state.sessionId}` : `Started new session ${state.sessionId}`;
+			const transition = target ? "switch" : "new session";
+			expect(response).toEqual({
+				cancelled: false,
+				resumed: target !== undefined,
+				sessionId: state.sessionId,
+				sessionFile: state.sessionFile,
+				...(outcome === "fails"
+					? {
+							failuresAfterCommit: [
+								failureAfterCommitMessage(moved, transition, new Error(COMMITTED_STEP_FAILURE)),
+							],
+						}
+					: {}),
+			});
+			if (outcome === "succeeds") expect(state.model?.id).toBe(model.modelId);
+			expect(failureNotices).toEqual([]);
+		},
+		30_000,
+	);
 });

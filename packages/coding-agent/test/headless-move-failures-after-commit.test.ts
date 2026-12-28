@@ -37,6 +37,8 @@ function headlessRuntime(sourceCwd: string, move: "committed with a failure" | E
 			return this.cwd;
 		},
 		isHistoryLoaded: () => true,
+		// The rescope after a move admits the history it reads (the switch follow-up); this stub holds none.
+		admitHistory: async () => {},
 		captureState() {
 			return { cwd: this.cwd };
 		},

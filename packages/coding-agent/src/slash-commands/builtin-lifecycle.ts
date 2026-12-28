@@ -489,12 +489,17 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 				return commandConsumed({ failed: handoffFailed });
 			}
 			const runHandoff = async (): Promise<void> => {
+				// A step that failed after the handoff's compaction was appended is taken here, not left to a session
+				// notice a headless client may never show (ACP forwards none), and output once after the command's own
+				// line, on every exit.
+				const failuresAfterCommit = new FailuresAfterCommit();
 				try {
 					let result: HandoffResult | undefined;
 					try {
 						result = await runtime.session.handoff(command.args || undefined, {
 							origin: runtime.origin,
 							pass,
+							failuresAfterCommit,
 						});
 					} catch (err) {
 						await reportFailure(err);
@@ -511,6 +516,7 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 				} finally {
 					// A pass the session never took up (the command failed before the call) frees the session.
 					pass.abandonIfUnclaimed();
+					for (const message of failuresAfterCommit.messages) await runtime.output(message);
 				}
 			};
 			if (runtime.runCommandInBackground) {
