@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { $ } from "bun";
 import * as cleanseAgent from "@oh-my-pi/pi-coding-agent/cleanse/agent";
 import * as cleanseCheckers from "@oh-my-pi/pi-coding-agent/cleanse/checkers";
 import { runCleanseCommand } from "@oh-my-pi/pi-coding-agent/cleanse/index";
@@ -115,6 +116,64 @@ describe("cleanse diagnostics", () => {
 		const suite = await cleanseCheckers.discoverCleanseDiagnosticSuite(root, { includeTests: true });
 
 		expect(suite.checkers).toHaveLength(0);
+	});
+});
+
+describe("cleanse started in a subdirectory of a repository", () => {
+	const TSCONFIG = JSON.stringify({ compilerOptions: { strict: true, lib: ["es5"], types: [] } });
+	const TYPE_ERROR = 'export const count: number = "three";\n';
+	const pathBefore = process.env.PATH;
+
+	afterEach(() => {
+		process.env.PATH = pathBefore ?? "";
+	});
+
+	/** A repository with these files, committed, and the TypeScript compiler of this checkout first on PATH. */
+	async function repository(files: Record<string, string>): Promise<TempDir> {
+		const temp = await TempDir.create("@omp-cleanse-subdirectory-");
+		const bin = temp.join("bin");
+		// The package exports its manifest, not its command.
+		const compiler = path.join(Bun.resolveSync("typescript/package.json", import.meta.dir), "../bin/tsc");
+		await Bun.write(path.join(bin, "tsc"), `#!/bin/sh\nexec "${process.execPath}" "${compiler}" "$@"\n`);
+		await Bun.write(path.join(bin, "shellcheck"), "#!/bin/sh\n");
+		for (const name of ["tsc", "shellcheck"]) await fs.chmod(path.join(bin, name), 0o755);
+		process.env.PATH = `${bin}${path.delimiter}${pathBefore ?? ""}`;
+		for (const [file, text] of Object.entries(files)) await Bun.write(temp.join("repo", file), text);
+		const git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-C", temp.join("repo")];
+		await $`${git} init -q && ${git} add -A && ${git} commit -qm files`.quiet();
+		return temp;
+	}
+
+	test.each([
+		["at the repository's root", { "tsconfig.json": TSCONFIG, "sub/bad.ts": TYPE_ERROR }, ".", "bad.ts"],
+		["in the subdirectory", { "sub/tsconfig.json": TSCONFIG, "sub/bad.ts": TYPE_ERROR }, ".", "bad.ts"],
+		["below it", { "sub/pkg/tsconfig.json": TSCONFIG, "sub/pkg/bad.ts": TYPE_ERROR }, "pkg", "pkg/bad.ts"],
+	])("reports the error a checker finds with its configuration %s", async (_where, files, checkerCwd, file) => {
+		await using temp = await repository(files);
+
+		const suite = await cleanseCheckers.discoverCleanseDiagnosticSuite(temp.join("repo", "sub"));
+		expect(suite.checkers).toMatchObject([{ language: "TypeScript", cwd: checkerCwd }]);
+		const report = await suite.run();
+
+		expect(report.checks[0]?.exitCode).toBeGreaterThan(0);
+		expect(report.diagnostics).toMatchObject([{ file, line: 1, severity: "error", code: "TS2322" }]);
+	});
+
+	test("checks the files of the subdirectory alone", async () => {
+		await using temp = await repository({
+			"package.json": JSON.stringify({ scripts: { test: "exit 1" } }),
+			"build.sh": "echo root\n",
+			"other/tsconfig.json": TSCONFIG,
+			"other/bad.ts": TYPE_ERROR,
+			"sub/run.sh": "echo sub\n",
+			"sub/index.ts": "export const value = 1;\n",
+		});
+
+		const suite = await cleanseCheckers.discoverCleanseDiagnosticSuite(temp.join("repo", "sub"), {
+			includeTests: true,
+		});
+
+		expect(suite.checkers.map(checker => checker.command)).toEqual(["shellcheck --format=json1 run.sh"]);
 	});
 });
 

@@ -50,6 +50,7 @@ interface PlanRequest {
 
 interface DiscoveryState {
 	projectCwd: string;
+	/** See {@link listProjectFiles}. */
 	files: string[];
 	plans: CheckerPlan[];
 	skipped: SkippedCleanseCheck[];
@@ -274,14 +275,23 @@ function normalizeCustomRoot(projectCwd: string, cwd: string | undefined): strin
 	return relative.split(path.sep).join("/") || ".";
 }
 
+/**
+ * The files under `cwd`, as paths from it. When `cwd` is a subdirectory of a repository, also the files right in a
+ * directory above it, as `../name`: they can configure a checker that runs in `cwd`, and are not checked themselves.
+ */
 async function listProjectFiles(cwd: string): Promise<string[]> {
 	try {
 		const repository = vcs.require(cwd);
+		const prefix = repository.prefixOf(cwd) ?? "";
 		const [tracked, untracked] = await Promise.all([
 			repository.lsFiles(false, false),
 			repository.lsFiles(true, true),
 		]);
-		return normalizeFiles([...tracked, ...untracked]);
+		return normalizeFiles(
+			[...tracked, ...untracked]
+				.filter(file => file.startsWith(prefix) || prefix.startsWith(file.slice(0, file.lastIndexOf("/") + 1)))
+				.map(file => (file.startsWith(prefix) ? file.slice(prefix.length) : path.posix.relative(prefix, file))),
+		);
 	} catch {
 		const files: string[] = [];
 		for await (const entry of new Bun.Glob("**/*").scan({ cwd, absolute: false, dot: true, onlyFiles: true })) {
@@ -315,7 +325,7 @@ function markerRoots(files: readonly string[], matches: (file: string, basename:
 	const roots: string[] = [];
 	for (const file of files) {
 		if (!matches(file, path.posix.basename(file))) continue;
-		roots.push(path.posix.dirname(file));
+		roots.push(file.startsWith("../") ? "." : path.posix.dirname(file));
 	}
 	return topmostRoots(roots);
 }
@@ -335,7 +345,9 @@ function topmostRoots(roots: readonly string[]): string[] {
 }
 
 function containsExtension(files: readonly string[], extensions: readonly string[]): boolean {
-	return files.some(file => extensions.some(extension => file.toLowerCase().endsWith(extension)));
+	return files.some(
+		file => !file.startsWith("../") && extensions.some(extension => file.toLowerCase().endsWith(extension)),
+	);
 }
 
 function rootsForBasenames(files: readonly string[], basenames: Record<string, true>): string[] {
@@ -750,7 +762,7 @@ async function discoverJavaScript(state: DiscoveryState): Promise<void> {
 async function discoverPackageTests(state: DiscoveryState): Promise<void> {
 	const candidates: Array<{ root: string; manager: string }> = [];
 	for (const file of state.files) {
-		if (path.posix.basename(file) !== "package.json") continue;
+		if (path.posix.basename(file) !== "package.json" || file.startsWith("../")) continue;
 		let manifest: unknown;
 		try {
 			manifest = await Bun.file(path.resolve(state.projectCwd, file)).json();
@@ -943,7 +955,7 @@ function discoverElixir(state: DiscoveryState): void {
 }
 
 function discoverShell(state: DiscoveryState): void {
-	const shellFiles = state.files.filter(file => /\.(?:sh|bash|ksh|zsh)$/.test(file));
+	const shellFiles = state.files.filter(file => !file.startsWith("../") && /\.(?:sh|bash|ksh|zsh)$/.test(file));
 	if (shellFiles.length === 0) return;
 	for (let index = 0; index < shellFiles.length; index += SHELLCHECK_BATCH_SIZE) {
 		const batch = shellFiles.slice(index, index + SHELLCHECK_BATCH_SIZE);
