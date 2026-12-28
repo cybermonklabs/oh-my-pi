@@ -2,7 +2,8 @@ name: member checks
 
 # Scratch branch infra-8609/member-checks only. INFRA-8609: 23 commits that go into the release have no full record of
 # their own tests or type check. Each job checks one of them at its own commit: .github/member-checks/plan.json says what
-# is missing, check.py runs it. Two jobs are controls: the repair is taken out and the commit's own test must fail.
+# is missing, check.py runs it. Second run: only what the first (52382768601) could not check: three test files whose
+# servers were set up wrongly, one of them switched off without a variable, and a macOS job that got no machine.
 on:
   push:
     branches: [infra-8609/member-checks]
@@ -33,30 +34,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {"id": "a652578c4009", "bun": true, "natives": false, "sql": false, "chrome": false, "rust": false}
-          - {"id": "9a5f81570d3b", "bun": true, "natives": false, "sql": false, "chrome": false, "rust": false}
-          - {"id": "02b27d1c301a", "bun": true, "natives": false, "sql": false, "chrome": false, "rust": false}
-          - {"id": "391109e60e14", "bun": true, "natives": true, "sql": false, "chrome": false, "rust": true}
-          - {"id": "eed0ab9a70da", "bun": true, "natives": false, "sql": false, "chrome": false, "rust": false}
-          - {"id": "643224737b35", "bun": false, "natives": false, "sql": false, "chrome": false, "rust": true}
-          - {"id": "9e9cac31324a", "bun": true, "natives": false, "sql": false, "chrome": false, "rust": false}
-          - {"id": "8de0856eb0a5", "bun": true, "natives": false, "sql": false, "chrome": false, "rust": false}
           - {"id": "1762cbd4caed", "bun": true, "natives": true, "sql": true, "chrome": false, "rust": false}
-          - {"id": "d1cacc0e8103", "bun": false, "natives": false, "sql": false, "chrome": false, "rust": true}
-          - {"id": "fbd925e1a471", "bun": true, "natives": false, "sql": false, "chrome": false, "rust": true}
-          - {"id": "89e34d3a5dcf", "bun": true, "natives": true, "sql": true, "chrome": false, "rust": false}
-          - {"id": "0ddff5f56cc7", "bun": true, "natives": true, "sql": false, "chrome": false, "rust": true}
           - {"id": "c69e08a1cc89", "bun": true, "natives": true, "sql": true, "chrome": false, "rust": false}
-          - {"id": "0abbc6b5e9dc", "bun": true, "natives": true, "sql": false, "chrome": false, "rust": false}
-          - {"id": "83de272ccebf", "bun": true, "natives": false, "sql": false, "chrome": false, "rust": false}
-          - {"id": "3e698099603f", "bun": true, "natives": true, "sql": false, "chrome": true, "rust": false}
-          - {"id": "5867b3053656", "bun": false, "natives": false, "sql": false, "chrome": false, "rust": true}
-          - {"id": "3a3b9454fd9c", "bun": false, "natives": false, "sql": false, "chrome": false, "rust": true}
-          - {"id": "b491da81120a", "bun": true, "natives": true, "sql": false, "chrome": false, "rust": false}
-          - {"id": "4334428d61a9", "bun": true, "natives": true, "sql": false, "chrome": false, "rust": true}
-          - {"id": "363e1c640091", "bun": true, "natives": false, "sql": false, "chrome": false, "rust": false}
-          - {"id": "control-rust", "bun": false, "natives": false, "sql": false, "chrome": false, "rust": true}
-          - {"id": "control-ts", "bun": true, "natives": true, "sql": false, "chrome": false, "rust": false}
     runs-on: ubuntu-24.04
     timeout-minutes: 240
     env:
@@ -124,7 +103,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        id: [267fdb5ee00e, 0ddff5f56cc7]
+        id: [0ddff5f56cc7]
     runs-on: macos-15
     timeout-minutes: 120
     env:
