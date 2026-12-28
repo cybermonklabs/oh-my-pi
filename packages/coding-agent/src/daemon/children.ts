@@ -3,6 +3,8 @@
  * plain file descriptors, so a child keeps running and stays reachable across
  * an in-place `execReplace` of the daemon.
  */
+import * as fs from "node:fs";
+import * as os from "node:os";
 import { FdStream, Process, reapChild, spawnRaw } from "@oh-my-pi/pi-natives";
 import { logger } from "@oh-my-pi/pi-utils";
 import { managedChildEnv } from "../subprocess/worker-client";
@@ -29,7 +31,11 @@ export function isSameProcess(pid: number, startedAt: number | undefined): boole
 }
 
 /** Liveness check for a managed child, preferring the kernel start mark when recorded. */
-function isSameManagedProcess(pid: number, startedAt: number, processStart: string | undefined): boolean {
+export function isSameManagedProcess(
+	pid: number,
+	startedAt: number | undefined,
+	processStart: string | undefined,
+): boolean {
 	if (processStart === undefined) return isSameProcess(pid, startedAt);
 	const target = Process.fromPid(pid);
 	if (target) return target.status() === "running" && (target.startMark === null || target.startMark === processStart);
@@ -40,6 +46,81 @@ function isSameManagedProcess(pid: number, startedAt: number, processStart: stri
 		const code = (error as NodeJS.ErrnoException).code;
 		return code !== "ESRCH" && code !== "EPERM";
 	}
+}
+
+/**
+ * SIGKILL what is left of a launched unit's process group after its leader has exited: a member keeps
+ * the group, whose id is the leader's PID, out of reach of a walk from the leader. Resolves once no
+ * live member remains; rejects at `timeoutMs` with members still running.
+ *
+ * The group is never signalled by its number. The kernel frees the number with the group's last
+ * process and can give it to an unrelated process, whose group the number then names. Each member is
+ * signalled through its own pinned identity instead, once the pin shows it still in the group. No
+ * process is given the number while a member holds it, so a holder of the leader's PID that runs, or
+ * that started at another mark than `leaderMark`, means the launch's group is gone, and nothing is
+ * signalled. A reissued number whose holder has exited too, leaving its own group behind, is not told
+ * apart: no process interface names the group a number belonged to.
+ */
+export async function killLeftoverGroup(
+	pgid: number,
+	leaderMark: string | undefined,
+	timeoutMs: number,
+	name: string,
+): Promise<void> {
+	const deadline = performance.now() + timeoutMs;
+	for (;;) {
+		const holder = Process.fromPid(pgid);
+		if (
+			holder &&
+			(holder.status() === "running" ||
+				(leaderMark !== undefined && holder.startMark !== null && holder.startMark !== leaderMark))
+		)
+			return;
+		const members = liveGroupMembers(pgid);
+		if (members.length === 0) return;
+		for (const member of members) member.signal(os.constants.signals.SIGKILL);
+		if (performance.now() >= deadline) throw new Error(`Unit ${name} did not stop`);
+		await Bun.sleep(10);
+	}
+}
+
+/** Pinned live processes of group `pgid`. */
+function liveGroupMembers(pgid: number): Process[] {
+	const members: Process[] = [];
+	for (const pid of groupCandidates(pgid)) {
+		const member = Process.fromPid(pid);
+		// The status read after the group read shows the PID named the pinned process throughout.
+		if (member && member.groupId() === pgid && member.status() === "running") members.push(member);
+	}
+	return members;
+}
+
+/** PIDs listed in group `pgid` (Linux `/proc`, elsewhere `ps`), each to confirm through a pin. */
+function groupCandidates(pgid: number): number[] {
+	if (process.platform === "win32") return [];
+	const candidates: number[] = [];
+	if (process.platform === "linux") {
+		for (const entry of fs.readdirSync("/proc")) {
+			if (!/^\d+$/.test(entry)) continue;
+			let stat: string;
+			try {
+				stat = fs.readFileSync(`/proc/${entry}/stat`, "utf8");
+			} catch {
+				continue;
+			}
+			// Fields after the command: state, parent, process group.
+			const group = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[2];
+			if (Number(group) === pgid) candidates.push(Number(entry));
+		}
+		return candidates;
+	}
+	const listing = Bun.spawnSync(["ps", "-A", "-o", "pid=,pgid="], { stdout: "pipe", stderr: "pipe" });
+	if (!listing.success) throw new Error(`ps failed: ${listing.stderr.toString().trim()}`);
+	for (const line of listing.stdout.toString().split("\n")) {
+		const [pid, group] = line.trim().split(/\s+/).map(Number);
+		if (group === pgid && pid !== undefined && pid > 0) candidates.push(pid);
+	}
+	return candidates;
 }
 
 /** Output delivered to a sink, buffered until the sink is attached. */

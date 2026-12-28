@@ -213,12 +213,17 @@ export class TestDaemon {
 		this.#env = env;
 	}
 
+	/** Reserve a private runtime path without starting a daemon. */
+	static async create(options: { env?: Record<string, string> } = {}): Promise<TestDaemon> {
+		const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "omp-dt-")));
+		return new TestDaemon(root, options.env ?? {});
+	}
+
 	/** Spawn a daemon in a fresh temp dir and return it with a first connection. */
 	static async start(
 		options: { env?: Record<string, string> } = {},
 	): Promise<{ daemon: TestDaemon; conn: DaemonConn }> {
-		const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "omp-dt-")));
-		const daemon = new TestDaemon(root, options.env ?? {});
+		const daemon = await TestDaemon.create(options);
 		try {
 			const conn = await daemon.spawn();
 			return { daemon, conn };

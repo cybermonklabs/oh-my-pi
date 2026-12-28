@@ -20,7 +20,7 @@ import { TextTap } from "../job-widgets/text-tap";
 import { resolveDaemonSpawnOptions } from "../launch/spawn-options";
 import { TerminalLines } from "../launch/terminal-lines";
 import { TerminalReplay, type TerminalReplayRead } from "../launch/terminal-output";
-import { adoptChild, isSameProcess, processStartTime, spawnManagedChild } from "./children";
+import { adoptChild, isSameProcess, killLeftoverGroup, processStartTime, spawnManagedChild } from "./children";
 import type { DaemonModule, ManagedChild, ModuleClient, ModuleContext, ModuleTunnel, ModuleUnit } from "./module";
 import { moduleStateDir, unitLogDir } from "./paths";
 import {
@@ -121,6 +121,7 @@ interface ProcRuntime {
 	stopRequested: boolean;
 	/** Why the pending stop was requested; becomes `exitReason` when the process exits without its own error. */
 	stopReason?: string;
+	pidPublicationFailure?: { reason: string; terminated: Promise<boolean> };
 	logReady: boolean;
 	portReady: boolean;
 	/** This launch's output so far, line by line as a terminal leaves each one. */
@@ -1953,6 +1954,7 @@ export class UnitTable {
 		const launch = runtime.launch;
 		runtime.stopRequested = false;
 		runtime.stopReason = undefined;
+		runtime.pidPublicationFailure = undefined;
 		runtime.terminalSettled = undefined;
 		const snapshot = entry.snapshot;
 		snapshot.generation = crypto.randomUUID();
@@ -1978,14 +1980,22 @@ export class UnitTable {
 		syncReadyPending(entry);
 		runtime.notify?.notifier.stop();
 		runtime.notify = this.#armNotify(entry);
-		this.#transition(entry);
+		// A daemon crash after spawn but before recording the PID can leave an unidentified child.
+		try {
+			this.#transition(entry, "required");
+		} catch (error) {
+			const message = `Cannot record launch of unit ${snapshot.key}: ${errorMessage(error)}`;
+			await this.#settleProc(entry, launch, undefined, message, "no-restart");
+			throw new Error(message, { cause: error });
+		}
 		try {
 			if (snapshot.policy.survive === "detached") await this.#launchDetached(entry, launch);
 			else if (proc.pty) await this.#launchPty(entry, launch);
-			else this.#launchPipe(entry, launch);
+			else await this.#launchPipe(entry, launch);
 			if (proc.ready?.port !== undefined) void this.#pollPort(entry, launch, proc.ready);
 			this.#markReady(entry);
 		} catch (error) {
+			if (runtime.pidPublicationFailure) throw error;
 			const message = errorMessage(error);
 			runtime.log?.append(`Service launch failed: ${message}\n`);
 			await this.#settleProc(entry, launch, undefined, message);
@@ -1994,11 +2004,49 @@ export class UnitTable {
 		this.#onLivenessChange();
 	}
 
-	#setPid(entry: UnitEntry, pid: number): void {
+	async #setPid(
+		entry: UnitEntry,
+		launch: number,
+		pid: number,
+		exited: Promise<unknown>,
+		kill: () => void,
+	): Promise<void> {
+		const target = Process.fromPid(pid);
+		const leaderMark = target?.startMark ?? undefined;
 		entry.snapshot.pids = [pid];
-		entry.snapshot.processStart = Process.fromPid(pid)?.startMark ?? undefined;
-		entry.pidStartedAt = processStartTime(pid);
-		this.#transition(entry);
+		entry.snapshot.processStart = leaderMark;
+		entry.pidStartedAt = target?.startTime() ?? undefined;
+		try {
+			this.#transition(entry, "required");
+		} catch (error) {
+			entry.snapshot.pids = [];
+			entry.snapshot.processStart = undefined;
+			entry.pidStartedAt = undefined;
+			const runtime = entry.procRuntime!;
+			const reason = `Cannot record PID of unit ${entry.snapshot.key}: ${errorMessage(error)}`;
+			const terminated = (async () => {
+				if (target) await terminateDaemonTree(target, -1, 2_000, entry.snapshot.key);
+				else {
+					kill();
+					await withTimeout(exited, 2_000, `Unit ${entry.snapshot.key} did not stop`);
+				}
+				// A leader that exited before the tree walk leaves its group's members running.
+				await killLeftoverGroup(pid, leaderMark, 2_000, entry.snapshot.key);
+			})().then(
+				() => true,
+				cause => {
+					logger.warn("Failed to kill daemon unit after its PID write failed", {
+						pid,
+						error: errorMessage(cause),
+					});
+					return false;
+				},
+			);
+			runtime.pidPublicationFailure = { reason, terminated };
+			await this.#settleProc(entry, launch);
+			await runtime.terminalSettled;
+			throw new Error(reason, { cause: error });
+		}
 	}
 
 	#trackPidStart(entry: UnitEntry): void {
@@ -2068,7 +2116,8 @@ export class UnitTable {
 			() => started.resolve(undefined),
 		);
 		const pid = await started.promise;
-		if (pid !== undefined && launch === runtime.launch) this.#setPid(entry, pid);
+		if (pid !== undefined && launch === runtime.launch)
+			await this.#setPid(entry, launch, pid, run, () => session.kill());
 	}
 
 	#wirePipeChild(entry: UnitEntry, launch: number, child: ManagedChild): void {
@@ -2094,11 +2143,11 @@ export class UnitTable {
 		);
 	}
 
-	#launchPipe(entry: UnitEntry, launch: number): void {
+	async #launchPipe(entry: UnitEntry, launch: number): Promise<void> {
 		const proc = entry.proc!;
 		const child = spawnManagedChild({ application: proc.application, args: proc.args, env: proc.env, cwd: proc.cwd });
 		this.#wirePipeChild(entry, launch, child);
-		this.#setPid(entry, child.pid);
+		await this.#setPid(entry, launch, child.pid, child.exited, () => child.kill("SIGKILL"));
 	}
 
 	async #launchDetached(entry: UnitEntry, launch: number): Promise<void> {
@@ -2120,7 +2169,6 @@ export class UnitTable {
 			child.unref();
 			const state = { exited: false, child };
 			runtime.detached = state;
-			this.#setPid(entry, child.pid);
 			void child.exited.then(
 				exitCode => {
 					state.exited = true;
@@ -2128,6 +2176,7 @@ export class UnitTable {
 				},
 				error => this.#settleProc(entry, launch, undefined, errorMessage(error)),
 			);
+			await this.#setPid(entry, launch, child.pid, child.exited, () => child.kill("SIGKILL"));
 		} finally {
 			await output.close();
 		}
@@ -2435,7 +2484,7 @@ export class UnitTable {
 
 	#markReady(entry: UnitEntry): void {
 		const runtime = entry.procRuntime!;
-		if (!entry.proc?.ready || entry.snapshot.state !== "starting") return;
+		if (runtime.pidPublicationFailure || !entry.proc?.ready || entry.snapshot.state !== "starting") return;
 		if (!runtime.logReady || !runtime.portReady) return;
 		entry.snapshot.state = "ready";
 		entry.snapshot.readyAt = Date.now();
@@ -2443,10 +2492,18 @@ export class UnitTable {
 		this.#evaluateIdle(entry);
 	}
 
-	async #settleProc(entry: UnitEntry, launch: number, exitCode?: number, error?: string): Promise<void> {
+	async #settleProc(
+		entry: UnitEntry,
+		launch: number,
+		exitCode?: number,
+		error?: string,
+		recovery: "restart-if-configured" | "no-restart" = "restart-if-configured",
+	): Promise<void> {
 		const runtime = entry.procRuntime!;
 		// `restarting` is settled: re-settling would double-count restarts and orphan the timer.
 		if (launch !== runtime.launch || isSettled(entry.snapshot.state)) return;
+		const pidFailure = runtime.pidPublicationFailure;
+		if (pidFailure && !(await pidFailure.terminated)) return;
 		await this.#readDetachedOutput(entry, launch);
 		if (launch !== runtime.launch || isSettled(entry.snapshot.state)) return;
 		// The last matches, the unterminated line included, go out ahead of the exit notice.
@@ -2462,17 +2519,19 @@ export class UnitTable {
 		snapshot.processStart = undefined;
 		snapshot.exitedAt = Date.now();
 		snapshot.exitCode = exitCode;
-		snapshot.exitReason = error ?? (runtime.stopRequested ? runtime.stopReason : undefined);
+		const failureReason = pidFailure?.reason ?? error;
+		snapshot.exitReason = failureReason ?? (runtime.stopRequested ? runtime.stopReason : undefined);
 		snapshot.readyPending = undefined;
 		snapshot.idleAt = undefined;
 		entry.pidStartedAt = undefined;
 		entry.childFds = undefined;
 		clearTimeout(entry.idleTimer);
 		entry.idleTimer = undefined;
-		const failed = error !== undefined || (exitCode !== undefined && exitCode !== 0);
+		const failed = failureReason !== undefined || (exitCode !== undefined && exitCode !== 0);
 		const restart = snapshot.policy.restart;
-		const shouldRestart = !runtime.stopRequested && (restart === "always" || (restart === "on-failure" && failed));
-		if (shouldRestart && !this.#shuttingDown) {
+		const shouldRestart =
+			!pidFailure && !runtime.stopRequested && (restart === "always" || (restart === "on-failure" && failed));
+		if (shouldRestart && recovery === "restart-if-configured" && !this.#shuttingDown) {
 			const uptime =
 				runtime.launchedAt === undefined ? Date.now() - snapshot.startedAt : performance.now() - runtime.launchedAt;
 			runtime.consecutiveFailures = uptime >= RESTART_STABLE_MS ? 0 : runtime.consecutiveFailures + 1;
@@ -2496,7 +2555,7 @@ export class UnitTable {
 			}, delay);
 			return;
 		}
-		snapshot.state = failed && !runtime.stopRequested ? "failed" : "exited";
+		snapshot.state = failed && (pidFailure || !runtime.stopRequested) ? "failed" : "exited";
 		for (const tunnel of entry.tunnels) tunnel.close();
 		runtime.terminalSettled = this.#publishTerminal(entry);
 		await runtime.terminalSettled;
@@ -2994,8 +3053,8 @@ export class UnitTable {
 	}
 
 	/** A state transition: persist, publish to the board, wake waiters. */
-	#transition(entry: UnitEntry): void {
-		this.#persist(entry);
+	#transition(entry: UnitEntry, write: "best-effort" | "required" = "best-effort"): void {
+		this.#persist(entry, write);
 		this.#emit(entry);
 		this.#wake(entry);
 	}
@@ -3011,8 +3070,11 @@ export class UnitTable {
 		}
 	}
 
-	#persist(entry: UnitEntry): void {
-		if (entry.externalConnection !== undefined || this.#units.get(entry.snapshot.id) !== entry) return;
+	#persist(entry: UnitEntry, write: "best-effort" | "required" = "best-effort"): void {
+		if (entry.externalConnection !== undefined || this.#units.get(entry.snapshot.id) !== entry) {
+			if (write === "required") throw new Error(`Unit ${entry.snapshot.key} is no longer registered`);
+			return;
+		}
 		const snapshot = entry.snapshot;
 		clearTimeout(entry.persistFailure?.timer);
 		try {
@@ -3049,6 +3111,7 @@ export class UnitTable {
 			entry.persistFailure = { failures, timer };
 			if (failures === 1)
 				logger.warn("Failed to persist daemon unit", { id: snapshot.id, error: errorMessage(error) });
+			if (write === "required") throw error;
 		}
 	}
 }
