@@ -106,10 +106,11 @@ export function liveLeaseClients(): number {
  * cadence case was green on the default pool while a heartbeat's wait queueing
  * behind the deployed two connections let an unlocked lease expire
  * (INFRA-9191). `max` widens it for a case that needs more connections of its
- * own, never for one whose subject is the store's own pool.
+ * own, never for one whose subject is the store's own pool. `startup` is the
+ * PostgreSQL startup parameters of a stoppable fixture (see {@link openLeaseDb}).
  */
-function leaseClient(dsn: string, max: number = SESSION_SQL_POOL_MAX): SqlClient {
-	const client = new SQL(dsn, { max });
+function leaseClient(dsn: string, max: number = SESSION_SQL_POOL_MAX, startup?: Record<string, string>): SqlClient {
+	const client = new SQL(dsn, startup ? { max, connection: startup } : { max });
 	liveClients.add(client);
 	return client;
 }
@@ -117,6 +118,185 @@ function leaseClient(dsn: string, max: number = SESSION_SQL_POOL_MAX): SqlClient
 async function endLeaseClient(client: SqlClient): Promise<void> {
 	await client.end();
 	liveClients.delete(client);
+}
+
+/** How long a read of {@link LeaseDb.waits}, or the cancel step of {@link LeaseDb.stop}, waits for the server. */
+const SERVER_ANSWER_MS = 5_000;
+/** How long {@link LeaseDb.stop} waits for the server to end the statements it cancelled. */
+const STATEMENTS_END_MS = 10_000;
+/**
+ * The `client_connection_check_interval` of a stoppable fixture's PostgreSQL connections: a backend whose client
+ * closed the connection ends the statement it runs within this time, however long that statement would wait.
+ */
+const PG_CLIENT_CHECK_MS = 1_000;
+
+/**
+ * `read` on a connection of its own to `dsn`, outside every pool of a fixture, closed after it. It fails, as UNKNOWN,
+ * when the server has not answered within `ms`.
+ */
+async function onOwnConnection<T>(dsn: string, ms: number, read: (client: SqlClient) => Promise<T>): Promise<T> {
+	const client = new SQL(dsn, { max: 1 });
+	const unanswered = Promise.withResolvers<never>();
+	const timer = setTimeout(
+		() => unanswered.reject(new Error(`UNKNOWN: the server did not answer within ${ms} ms`)),
+		ms,
+	);
+	try {
+		return await Promise.race([read(client), unanswered.promise]);
+	} finally {
+		clearTimeout(timer);
+		await client.close({ timeout: 0 });
+	}
+}
+
+function messageOf(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * PostgreSQL: each backend of the database that is not idle and that belongs to the fixture `$1` (its connections'
+ * `application_name`, or a statement on its tables), and each that waits for a lock, with the backends holding it.
+ */
+const PG_WAITS = `SELECT w.pid, w.application_name AS app, w.state, w.wait_event_type AS wait_type, w.wait_event AS wait,
+	floor(extract(epoch FROM clock_timestamp() - w.state_change) * 1000)::bigint AS ms, left(w.query, 300) AS query,
+	(SELECT string_agg(format('backend %s (%s, %s for %s ms; its last statement: %s)', b.pid,
+			coalesce(nullif(b.application_name, ''), 'no application_name'), b.state,
+			floor(extract(epoch FROM clock_timestamp() - b.state_change) * 1000)::bigint, left(b.query, 300)), '; ')
+		FROM pg_catalog.pg_stat_activity b WHERE b.pid = ANY (pg_catalog.pg_blocking_pids(w.pid))) AS held_by
+FROM pg_catalog.pg_stat_activity w
+WHERE w.datname = current_database() AND w.pid <> pg_catalog.pg_backend_pid() AND w.backend_type = 'client backend'
+	AND w.state <> 'idle'
+	AND (w.application_name = $1 OR strpos(w.query, $1) > 0 OR cardinality(pg_catalog.pg_blocking_pids(w.pid)) > 0)
+ORDER BY w.pid`;
+
+/** PostgreSQL: the backends of the fixture `$1` that still run a statement or are still connected. */
+const PG_LEFT = `SELECT pid AS id, state, left(query, 300) AS info FROM pg_catalog.pg_stat_activity
+WHERE pid <> pg_catalog.pg_backend_pid() AND (application_name = $1 OR (state = 'active' AND strpos(query, $1) > 0))`;
+
+/** MySQL and MariaDB: each statement the server runs that names the fixture's tables (`?`). */
+const MYSQL_STATEMENTS = `SELECT ID AS id, TIME AS seconds, STATE AS state, LEFT(INFO, 300) AS info
+FROM information_schema.PROCESSLIST WHERE ID <> CONNECTION_ID() AND INSTR(INFO, ?) > 0 ORDER BY ID`;
+
+/**
+ * MySQL and MariaDB: every other session of the server, with its InnoDB transaction, besides the statements on the
+ * fixture's tables (`?`) and the fixtures' own reads of the process list. Without performance_schema (off on the test
+ * servers) neither server names the holder of a metadata lock, so these are the sessions that may hold it.
+ */
+const MYSQL_OTHER_SESSIONS = `SELECT p.ID AS id, p.COMMAND AS command, p.TIME AS seconds, p.STATE AS state,
+	LEFT(p.INFO, 300) AS info, t.trx_state AS trx, t.trx_started AS trx_started
+FROM information_schema.PROCESSLIST p LEFT JOIN information_schema.INNODB_TRX t ON t.trx_mysql_thread_id = p.ID
+WHERE p.ID <> CONNECTION_ID() AND p.COMMAND <> 'Daemon'
+	AND (p.INFO IS NULL OR (INSTR(p.INFO, ?) = 0 AND INSTR(p.INFO, 'information_schema.PROCESSLIST') = 0))
+ORDER BY p.TIME DESC LIMIT 20`;
+
+type ServerRow = Record<string, unknown>;
+
+/** {@link LeaseDb.waits} of the fixture whose tables start with `table`. */
+async function fixtureWaits(adapter: SqlSessionStorageAdapter, dsn: string, table: string): Promise<string> {
+	if (adapter === "sqlite") return "SQLite has no server to read.";
+	try {
+		return await onOwnConnection(dsn, SERVER_ANSWER_MS, async probe => {
+			if (adapter === "postgres") {
+				const rows = (await probe.unsafe(PG_WAITS, [table])) as ServerRow[];
+				if (rows.length === 0)
+					return "PostgreSQL runs nothing for it, and no backend of its database waits for a lock.";
+				return rows
+					.map(row => {
+						const who =
+							row.app === table
+								? "a connection of this fixture"
+								: `application_name ${String(row.app) || "empty"}`;
+						const waiting =
+							row.state === "active" && row.wait_type ? `, waiting for ${row.wait_type} ${row.wait}` : "";
+						const held = row.held_by ? `; the lock is held by ${row.held_by}` : "";
+						return `PostgreSQL backend ${row.pid} (${who}) ${row.state}${waiting} for ${row.ms} ms: ${row.query}${held}`;
+					})
+					.join("; ");
+			}
+			const own = (await probe.unsafe(MYSQL_STATEMENTS, [table])) as ServerRow[];
+			const others = (await probe.unsafe(MYSQL_OTHER_SESSIONS, [table])) as ServerRow[];
+			const statements =
+				own.length === 0
+					? "The server runs no statement on its tables"
+					: own
+							.map(row => `connection ${row.id} runs for ${row.seconds} s, "${row.state}": ${row.info}`)
+							.join("; ");
+			const sessions = others.map(row => {
+				const trx = row.trx ? `, InnoDB transaction ${row.trx} since ${String(row.trx_started)}` : "";
+				return `${row.id} (${row.command} for ${row.seconds} s${row.state ? `, "${row.state}"` : ""}${trx}${row.info ? `: ${row.info}` : ""})`;
+			});
+			return `${statements}. The server names no lock holder without performance_schema; its other sessions: ${sessions.join(", ") || "none"}.`;
+		});
+	} catch (error) {
+		return `UNKNOWN: its server's waits could not be read: ${messageOf(error)}`;
+	}
+}
+
+/**
+ * The server side of {@link LeaseDb.stop} for the fixture whose tables start with `table`: cancel each of its
+ * statements the server runs, `close` its connections, wait `settleMs` for the statements of connections it could
+ * not name, and see the server end the others. Returns what failed.
+ */
+async function stopOnServer(
+	adapter: SqlSessionStorageAdapter,
+	dsn: string,
+	table: string,
+	settleMs: number,
+	close: () => Promise<void>,
+): Promise<string[]> {
+	if (adapter === "sqlite") {
+		await close();
+		return [];
+	}
+	const failures: string[] = [];
+	const postgres = adapter === "postgres";
+	// Cancelled first: a statement whose connection closed can wait on. A PostgreSQL backend waiting for a lock reads
+	// a gone client only with `client_connection_check_interval` set (a stoppable fixture's checks every second);
+	// MySQL waits on for a metadata lock, and MySQL and MariaDB both wait on for an InnoDB row lock.
+	try {
+		await onOwnConnection(dsn, SERVER_ANSWER_MS, async probe => {
+			if (postgres) {
+				await probe.unsafe(
+					"SELECT pg_catalog.pg_cancel_backend(pid) FROM pg_catalog.pg_stat_activity " +
+						"WHERE pid <> pg_catalog.pg_backend_pid() AND state = 'active' AND (application_name = $1 OR strpos(query, $1) > 0)",
+					[table],
+				);
+				return;
+			}
+			for (const row of (await probe.unsafe(MYSQL_STATEMENTS, [table])) as ServerRow[]) {
+				// The statement may have ended since it was read: the server then knows no such thread.
+				await probe.unsafe(`KILL QUERY ${Number(row.id)}`).catch(() => undefined);
+			}
+		});
+	} catch (error) {
+		failures.push(`its statements were not cancelled: ${messageOf(error)}`);
+	}
+	await close();
+	// A backend the fixture cannot name, inside a store transaction (where the store sets its own application_name)
+	// and in a statement on no table of the fixture, such as start-up's advisory lock, ends once it sees its client
+	// gone: a real wait for the server's own check.
+	await Bun.sleep(settleMs);
+	let left: ServerRow[] = [];
+	try {
+		left = await onOwnConnection(dsn, STATEMENTS_END_MS + SERVER_ANSWER_MS, async probe => {
+			const deadline = Date.now() + STATEMENTS_END_MS;
+			for (;;) {
+				const rows = (await probe.unsafe(postgres ? PG_LEFT : MYSQL_STATEMENTS, [table])) as ServerRow[];
+				if (rows.length === 0 || Date.now() > deadline) return rows;
+				// Polls the server: its statements end in their own time once cancelled.
+				await Bun.sleep(100);
+			}
+		});
+	} catch (error) {
+		failures.push(`UNKNOWN: whether the server still runs its statements: ${messageOf(error)}`);
+	}
+	if (left.length > 0) {
+		failures.push(
+			`the server still ran ${left.length} of its statements ${STATEMENTS_END_MS} ms after they were cancelled and ` +
+				`their connections closed: ${left.map(row => `${row.id} (${row.state}): ${row.info}`).join("; ")}`,
+		);
+	}
+	return failures;
 }
 
 export interface LeaseRow {
@@ -177,18 +357,54 @@ export interface LeaseDb extends AsyncDisposable {
 	 * client would.
 	 */
 	lockLeaseRow(sessionId: string): Promise<() => Promise<void>>;
+	/**
+	 * What the server runs for the fixture now, read on a connection of its own: each statement of the fixture, how
+	 * long it has run and what it waits for, and the session that holds the lock it waits for (on MySQL and MariaDB,
+	 * which name no lock holder here, every other session). It says UNKNOWN for what it could not read, and never
+	 * rejects.
+	 */
+	waits(): Promise<string>;
+	/**
+	 * End the fixture at once, as a hook that ran out its bound must: cancel each statement the server runs for it
+	 * (`pg_cancel_backend`, MySQL's `KILL QUERY`), close its connections without waiting for them, give a PostgreSQL
+	 * backend it could not name time to see its client gone, see on a connection of its own that the server runs none
+	 * of the statements it can name, and remove its directory. Its tables are left, and disposing it does nothing
+	 * more. Rejects, naming what is left, when the server still runs one of those statements.
+	 */
+	stop(): Promise<void>;
 	/** Drop the fixture's tables and close its clients; narrows AsyncDisposable's PromiseLike to Promise. */
 	[Symbol.asyncDispose](): Promise<void>;
 }
 
-export async function openLeaseDb(adapter: SqlSessionStorageAdapter, url: string): Promise<LeaseDb> {
+/**
+ * A database fixture with its own session and lease tables. With `stoppable`, every PostgreSQL connection it opens
+ * names it by `application_name` (its table name; the store sets its own inside a transaction) and ends a statement
+ * whose client has gone within a second (`client_connection_check_interval`), so {@link LeaseDb.stop} can cancel its
+ * statements and ends even one it could not name. Other fixtures leave both settings alone, as some cases read them.
+ */
+export async function openLeaseDb(
+	adapter: SqlSessionStorageAdapter,
+	url: string,
+	{ stoppable = false }: { stoppable?: boolean } = {},
+): Promise<LeaseDb> {
 	await using acquired = new AsyncDisposableStack();
 	const dir = acquired.adopt(TempDir.createSync(`@omp-sql-lease-${adapter}-`), created => created.remove());
 	const dsn = adapter === "sqlite" ? `sqlite://${dir.join("sessions.db")}` : url;
 	const table = `sl_${process.pid}_${Date.now().toString(36)}_${sequence++}`;
 	const leaseTable = `${table}_leases`;
+	const startup =
+		stoppable && adapter === "postgres"
+			? { application_name: table, client_connection_check_interval: `${PG_CLIENT_CHECK_MS}ms` }
+			: undefined;
+	/** Every client the fixture opened, which {@link LeaseDb.stop} closes. */
+	const clients = new Set<SqlClient>();
+	const fixtureClient = (clientDsn: string, max?: number): SqlClient => {
+		const client = leaseClient(clientDsn, max, startup);
+		clients.add(client);
+		return client;
+	};
 	// The fixture's own connection, outside the store's pool: it reads and locks rows while the store runs.
-	const admin = leaseClient(dsn, 1);
+	const admin = fixtureClient(dsn, 1);
 	acquired.defer(() => endLeaseClient(admin));
 	// Another process may hold the SQLite write lock for a moment.
 	if (adapter === "sqlite") await admin.unsafe("PRAGMA busy_timeout = 5000");
@@ -203,6 +419,7 @@ export async function openLeaseDb(adapter: SqlSessionStorageAdapter, url: string
 			values,
 		)) as Array<Record<string, unknown>>;
 	const resources = acquired.move();
+	let stopped = false;
 	return {
 		adapter,
 		server,
@@ -213,7 +430,7 @@ export async function openLeaseDb(adapter: SqlSessionStorageAdapter, url: string
 		sql,
 		async open(options = {}) {
 			const { dsn: storeDsn, wrap, load, poolMax, ...storeOptions } = options;
-			const client = leaseClient(storeDsn ?? dsn, poolMax);
+			const client = fixtureClient(storeDsn ?? dsn, poolMax);
 			let storage: SqlSessionStorage;
 			try {
 				storage = await SqlSessionStorage.create({
@@ -260,7 +477,7 @@ export async function openLeaseDb(adapter: SqlSessionStorageAdapter, url: string
 			await sql(`UPDATE ${leaseTable} SET heartbeat_at = heartbeat_at - @1 WHERE session_id = @2`, [ms, sessionId]);
 		},
 		async lockLeaseRow(sessionId) {
-			const locker = leaseClient(dsn, 1);
+			const locker = fixtureClient(dsn, 1);
 			const locked = Promise.withResolvers<void>();
 			const unlock = Promise.withResolvers<void>();
 			const held = locker.transaction(async transaction => {
@@ -287,7 +504,18 @@ export async function openLeaseDb(adapter: SqlSessionStorageAdapter, url: string
 				}
 			};
 		},
+		waits: () => fixtureWaits(adapter, dsn, table),
+		async stop() {
+			stopped = true;
+			const failures = await stopOnServer(adapter, dsn, table, startup ? 2 * PG_CLIENT_CHECK_MS : 0, async () => {
+				await Promise.all([...clients].map(client => client.close({ timeout: 0 })));
+				for (const client of clients) liveClients.delete(client);
+			});
+			await resources.disposeAsync().catch((error: unknown) => failures.push(messageOf(error)));
+			if (failures.length > 0) throw new Error(`fixture ${table} did not stop: ${failures.join("; ")}`);
+		},
 		async [Symbol.asyncDispose]() {
+			if (stopped) return;
 			await using cleanup = new AsyncDisposableStack();
 			// Disposed last: the admin connection and the fixture's directory.
 			cleanup.defer(() => resources.disposeAsync());
@@ -304,6 +532,127 @@ export async function openLeaseDb(adapter: SqlSessionStorageAdapter, url: string
 			}
 		},
 	};
+}
+
+/**
+ * How long a hook that ran out its bound has, past it, to read what its fixtures wait on, stop them and see its own
+ * work end: {@link LeaseDb.waits} and each step of {@link LeaseDb.stop} answer within bounds of their own.
+ */
+const HOOK_STOP_MS = 30_000;
+/** How long a hook that stopped its fixtures waits for its own work to end. */
+const HOOK_WORK_END_MS = 5_000;
+
+/**
+ * Run `work`, a hook's making or dropping of `fixtures`' tables, under `boundMs`. When the bound runs out, log which
+ * statements the server runs for `fixtures` and whose lock they wait for, stop `fixtures`, and fail with that cause:
+ * Bun's own hook timeout names neither, and leaves the statement running while the next row runs.
+ */
+async function withinBound(
+	hook: string,
+	fixtures: readonly LeaseDb[],
+	boundMs: number,
+	work: () => Promise<void>,
+): Promise<void> {
+	const running = work();
+	const ranOut = Promise.withResolvers<false>();
+	const timer = setTimeout(() => ranOut.resolve(false), boundMs);
+	try {
+		if (await Promise.race([running.then(() => true), ranOut.promise])) return;
+	} finally {
+		clearTimeout(timer);
+	}
+	const waits = await Promise.all(fixtures.map(async db => `Fixture ${db.table}: ${await db.waits()}`));
+	const cause = `${hook} ran out its ${boundMs} ms bound. ${waits.join(" ") || "It had opened no fixture yet."}`;
+	console.error(cause);
+	const stopped = await Promise.allSettled(fixtures.map(db => db.stop()));
+	const failures = stopped.flatMap(outcome => (outcome.status === "rejected" ? [messageOf(outcome.reason)] : []));
+	// A real-time bound on the hook's own work, which ends once its statements are cancelled and connections closed.
+	const ended = await Promise.race([
+		running.then(
+			() => true,
+			() => true,
+		),
+		Bun.sleep(HOOK_WORK_END_MS).then(() => false),
+	]);
+	if (!ended) failures.push(`UNKNOWN: its work had not ended ${HOOK_WORK_END_MS} ms after its fixtures stopped.`);
+	const outcome =
+		failures.length > 0
+			? failures.join(" ")
+			: "Its fixtures' statements were cancelled and their connections closed; their tables are left.";
+	throw new Error(`${cause} ${outcome}`);
+}
+
+/** `failures` as one error: the only one, or one that holds them all and whose message names each. */
+function together(hook: string, failures: ReadonlyArray<readonly [what: string, error: unknown]>): unknown {
+	if (failures.length === 1) return failures[0][1];
+	return new AggregateError(
+		failures.map(([, error]) => error),
+		`${hook} failed ${failures.length} times: ${failures.map(([what, error]) => `${what}: ${messageOf(error)}`).join(" | ")}`,
+	);
+}
+
+/**
+ * The fixtures whose tables a row's hooks make before the row and drop after it, so that the row's own timeout and
+ * windows cover only the lock waits it asserts: a CREATE or DROP TABLE waits for the server to flush its data
+ * dictionary, which on a node busy with I/O took seconds a table. Each hook runs under `boundMs`. One that runs it out
+ * logs and throws the statements it waits on and whose locks those are, and stops its fixtures, so that none of its
+ * statements runs on into the next row. Give either hook {@link RowTables.hookMs} as Bun's timeout.
+ */
+export class RowTables {
+	readonly #name: string;
+	readonly #boundMs: number;
+	readonly #opened: LeaseDb[] = [];
+	/** Bun's timeout for either hook: the bound, and the time a hook that ran it out takes to stop its fixtures. */
+	readonly hookMs: number;
+
+	/** `name` names the rows in what a hook logs and throws. */
+	constructor(name: string, boundMs: number) {
+		this.#name = name;
+		this.#boundMs = boundMs;
+		this.hookMs = boundMs + HOOK_STOP_MS;
+	}
+
+	/**
+	 * For `beforeEach`: `make` opens the row's fixtures with `open` and makes their tables (a store's first open). A
+	 * failure drops what it had made, as `afterEach` would, and every error is reported together.
+	 */
+	async make(
+		make: (open: (adapter: SqlSessionStorageAdapter, url: string) => Promise<LeaseDb>) => Promise<void>,
+	): Promise<void> {
+		const hook = `beforeEach of ${this.#name}`;
+		try {
+			await withinBound(hook, this.#opened, this.#boundMs, () =>
+				make(async (adapter, url) => {
+					const db = await openLeaseDb(adapter, url, { stoppable: true });
+					this.#opened.push(db);
+					return db;
+				}),
+			);
+		} catch (error) {
+			throw together(hook, [["its tables", error], ...(await this.#dropEach(hook))]);
+		}
+	}
+
+	/**
+	 * For `afterEach`: drop each fixture's tables and close its connections, all at once and each under the bound. A
+	 * fixture that fails or runs out the bound keeps none of the others from being dropped, and every error is
+	 * reported together.
+	 */
+	async drop(): Promise<void> {
+		const hook = `afterEach of ${this.#name}`;
+		const failures = await this.#dropEach(hook);
+		if (failures.length > 0) throw together(hook, failures);
+	}
+
+	async #dropEach(hook: string): Promise<Array<readonly [string, unknown]>> {
+		const fixtures = this.#opened.splice(0);
+		const dropped = await Promise.allSettled(
+			fixtures.map(db => withinBound(hook, [db], this.#boundMs, () => db[Symbol.asyncDispose]())),
+		);
+		return dropped.flatMap((outcome, index) =>
+			outcome.status === "rejected" ? [[`fixture ${fixtures[index]?.table}`, outcome.reason] as const] : [],
+		);
+	}
 }
 
 /** A current-version transcript of session `id`: its header and one user turn. */

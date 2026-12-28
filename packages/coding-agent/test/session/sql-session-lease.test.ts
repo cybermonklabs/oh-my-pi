@@ -38,6 +38,7 @@ import {
 	ROW_LEASE_BACKENDS,
 	rejection,
 	reserveWrapped,
+	RowTables,
 	STILL,
 	TcpProxy,
 	transcript,
@@ -55,9 +56,9 @@ const SHORT = { expiryMs: 3000, heartbeatMs: 500 };
 /** How far past its wait a claim behind a stalled lock may answer: the lock bound and a little room. */
 const LOCK_SLACK_MS = 3500;
 /**
- * How long a row's tables may take to make, before the row, and to drop, after it: CREATE and DROP TABLE wait for
- * the server to flush its data dictionary to disk, which on a node busy with I/O took seconds a table, so a row
- * whose own bound is for its lock waits makes and drops its tables outside that bound.
+ * How long a row's tables may take to make, before the row, and to drop, after it (see {@link RowTables}): CREATE and
+ * DROP TABLE wait for the server to flush its data dictionary to disk, which on a node busy with I/O took seconds a
+ * table, so a row whose own bound is for its lock waits makes and drops its tables outside that bound.
  */
 const TABLES_BOUND_MS = 120_000;
 
@@ -1206,21 +1207,21 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 		// inside the row's 4 s window, and a store's first open makes its tables, which on a node busy with I/O
 		// waited on the disk for seconds (a 5.25 s sample failed here, 20261228T034149Z-74316f78-f3e6).
 		describe("with its tables made before it", () => {
+			const tables = new RowTables(`lease rows (${adapter}) > keeps two lease tables apart`, TABLES_BOUND_MS);
 			let db: LeaseDb;
 			let elsewhere: LeaseDb;
-			const opened: LeaseDb[] = [];
-			beforeEach(async () => {
-				db = await openLeaseDb(adapter, url ?? "");
-				opened.push(db);
-				// Another session and lease table on the same database, as a second deployment would have.
-				elsewhere = await openLeaseDb(adapter, url ?? "");
-				opened.push(elsewhere);
-				await db.open({ lease: STILL });
-				await elsewhere.open({ lease: STILL });
-			}, TABLES_BOUND_MS);
-			afterEach(async () => {
-				for (const done of opened.splice(0).reverse()) await done[Symbol.asyncDispose]();
-			}, TABLES_BOUND_MS);
+			beforeEach(
+				() =>
+					tables.make(async open => {
+						db = await open(adapter, url ?? "");
+						// Another session and lease table on the same database, as a second deployment would have.
+						elsewhere = await open(adapter, url ?? "");
+						await db.open({ lease: STILL });
+						await elsewhere.open({ lease: STILL });
+					}),
+				tables.hookMs,
+			);
+			afterEach(() => tables.drop(), tables.hookMs);
 
 			it("keeps two lease tables apart: a write in flight under one table's lease makes no claim of the same session id under another wait", async () => {
 				let gate: GatedClient | undefined;
@@ -1326,57 +1327,76 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			);
 		}
 
-		it("bounds a claim behind a stalled write from a store that holds no claim by its wait, except on MySQL, which bounds no INSERT", async () => {
-			await using db = await openLeaseDb(adapter, url ?? "");
-			const holdMs = 10_000;
-			const waitMs = 3000;
-			let gate: GatedClient | undefined;
-			const writer = await db.open({
-				lease: STILL,
-				wrap: client => {
-					gate = gatedClient(client, foreignFence(db));
-					return gate.client;
-				},
-			});
-			if (!gate) throw new Error("the writer's client was not gated");
-			const file = sessionFile(db);
-			gate.close();
-			const written = writer.writeText(file, transcript(ID, "a write without a claim"));
-			// The write found no fresh lease of the session and stays open for 10 s.
-			await gate.paused();
-			const stalledAt = performance.now();
-			let letGoAt = Number.POSITIVE_INFINITY;
-			setTimeout(() => {
-				letGoAt = performance.now();
-				gate?.open();
-			}, holdMs);
-			const claimer = await db.open({ lease: STILL });
-			const release = await claimer.acquireSessionClaim?.(ID, file, { waitMs });
-			const answeredAt = performance.now();
-			await written;
-			const outcome = {
-				held: release === null ? "refused" : typeof release,
-				answeredWithinWait: answeredAt - stalledAt < waitMs + LOCK_SLACK_MS,
-				answeredAfterTheWriteWasLetGo: answeredAt >= letGoAt,
-			};
-			if (db.server === "mysql") {
-				// MySQL has no statement-scoped bound for an INSERT's lock wait: the
-				// claim's insert waits for the write's gap lock, then claims.
-				expect(outcome).toEqual({
-					held: "function",
-					answeredWithinWait: false,
-					answeredAfterTheWriteWasLetGo: true,
+		// The row's tables are made before it and dropped after it (see {@link RowTables}). On MySQL the claim waits out
+		// the write's 10 s hold, and a store's first open and the disposal waited on the disk for seconds a table inside
+		// the row's 60 s (one sample took 45.9 s, 20261228T131107Z-0bad5ff6-07b9).
+		describe("with its tables made before the stalled write", () => {
+			const tables = new RowTables(
+				`lease rows (${adapter}) > bounds a claim behind a stalled write`,
+				TABLES_BOUND_MS,
+			);
+			let db: LeaseDb;
+			beforeEach(
+				() =>
+					tables.make(async open => {
+						db = await open(adapter, url ?? "");
+						await db.open({ lease: STILL });
+					}),
+				tables.hookMs,
+			);
+			afterEach(() => tables.drop(), tables.hookMs);
+
+			it("bounds a claim behind a stalled write from a store that holds no claim by its wait, except on MySQL, which bounds no INSERT", async () => {
+				const holdMs = 10_000;
+				const waitMs = 3000;
+				let gate: GatedClient | undefined;
+				const writer = await db.open({
+					lease: STILL,
+					wrap: client => {
+						gate = gatedClient(client, foreignFence(db));
+						return gate.client;
+					},
 				});
-			} else {
-				// Refused once the wait ends, the session held by the other process.
-				expect(outcome).toEqual({
-					held: "refused",
-					answeredWithinWait: true,
-					answeredAfterTheWriteWasLetGo: false,
-				});
-			}
-			release?.();
-		}, 60_000);
+				if (!gate) throw new Error("the writer's client was not gated");
+				const file = sessionFile(db);
+				gate.close();
+				const written = writer.writeText(file, transcript(ID, "a write without a claim"));
+				// The write found no fresh lease of the session and stays open for 10 s.
+				await gate.paused();
+				const stalledAt = performance.now();
+				let letGoAt = Number.POSITIVE_INFINITY;
+				setTimeout(() => {
+					letGoAt = performance.now();
+					gate?.open();
+				}, holdMs);
+				const claimer = await db.open({ lease: STILL });
+				const release = await claimer.acquireSessionClaim?.(ID, file, { waitMs });
+				const answeredAt = performance.now();
+				await written;
+				const outcome = {
+					held: release === null ? "refused" : typeof release,
+					answeredWithinWait: answeredAt - stalledAt < waitMs + LOCK_SLACK_MS,
+					answeredAfterTheWriteWasLetGo: answeredAt >= letGoAt,
+				};
+				if (db.server === "mysql") {
+					// MySQL has no statement-scoped bound for an INSERT's lock wait: the
+					// claim's insert waits for the write's gap lock, then claims.
+					expect(outcome).toEqual({
+						held: "function",
+						answeredWithinWait: false,
+						answeredAfterTheWriteWasLetGo: true,
+					});
+				} else {
+					// Refused once the wait ends, the session held by the other process.
+					expect(outcome).toEqual({
+						held: "refused",
+						answeredWithinWait: true,
+						answeredAfterTheWriteWasLetGo: false,
+					});
+				}
+				release?.();
+			}, 60_000);
+		});
 
 		it(`refuses a write past the fence's lock bound and ${adapter === "postgres" ? "keeps" : "loses"} the claim`, async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
@@ -1725,18 +1745,18 @@ for (const { setting, url } of ROLLBACK_ON_TIMEOUT_SERVERS) {
 			// DROP TABLE waits for the server to flush its data dictionary to disk, and on a node busy with I/O each
 			// took up to 3 s (a store's first open, 10.7 s), so inside a row they used up the 30 s that is there for
 			// the row's lock waits. The row's own stores then open on tables that are already there.
+			const tables = new RowTables(`lock reads (innodb_rollback_on_timeout ${setting})`, TABLES_BOUND_MS);
 			let db: LeaseDb;
-			let opened: LeaseDb | undefined;
-			beforeEach(async () => {
-				opened = db = await openLeaseDb("mysql", url ?? "");
-				await expectSetting(db);
-				await db.open({ lease: STILL });
-			}, TABLES_BOUND_MS);
-			afterEach(async () => {
-				const done = opened;
-				opened = undefined;
-				await done?.[Symbol.asyncDispose]();
-			}, TABLES_BOUND_MS);
+			beforeEach(
+				() =>
+					tables.make(async open => {
+						db = await open("mysql", url ?? "");
+						await expectSetting(db);
+						await db.open({ lease: STILL });
+					}),
+				tables.hookMs,
+			);
+			afterEach(() => tables.drop(), tables.hookMs);
 
 			it("keeps a fence's share lock after its lock read met another transaction's lock, so a takeover waits for the write", async () => {
 				let gate: GatedClient | undefined;
