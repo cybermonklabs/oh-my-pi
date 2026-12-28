@@ -2948,7 +2948,9 @@ export class SessionManager {
 	 * A resume (a session this manager opened from the store) whose claim the
 	 * store could take only without its ownership lease is refused here: the
 	 * claim goes back and {@link SessionLeaseUnavailableError} is thrown, with
-	 * nothing written.
+	 * nothing written. A PostgreSQL or MySQL claim's statement runs in the
+	 * background of this call, so a statement that fails shows only to a caller
+	 * that waits for it: {@link claimForWritingConfirmed}.
 	 *
 	 * Returns the undo for a loop that never started: a session construction
 	 * that fails before its agent exists gives the claim back, so the next
@@ -2961,8 +2963,34 @@ export class SessionManager {
 	 * state this reverses.
 	 */
 	claimForWriting(): () => void {
-		const alreadyOwned = this.#writerOwned;
+		return this.#claimForWriting(this.#sessionClaim);
+	}
+
+	/**
+	 * {@link claimForWriting} for a caller that can wait, as the SDK's session start does. A resume nobody has claimed
+	 * yet is first claimed as an open is ({@link claimOpenedSession}), which waits for the store's answer: on PostgreSQL
+	 * or MySQL only that answer shows a claim statement that failed (a read-only database, a lease row the database
+	 * refuses, a server it cannot reach), and such a claim holds no lease, so the resume is refused with
+	 * {@link SessionLeaseUnavailableError}, with nothing written and no lease row. A session another live process
+	 * holds moves to a sibling there, as an open's does.
+	 *
+	 * A session this manager created claims as {@link claimForWriting} does, without waiting. So does a resume whose
+	 * claim a caller already took or asked for (the CLI's open, a revive), or one a running caller already owns: the
+	 * store answered that claim, and a claim it refused is never asked for a second time. The undo is
+	 * {@link claimForWriting}'s, and the claim this call waited for is its own: a startup that fails later gives it
+	 * back.
+	 */
+	async claimForWritingConfirmed(): Promise<() => void> {
 		const claimBefore = this.#sessionClaim;
+		if (!this.#writerOwned && this.#isResume() && claimBefore?.sessionId !== this.#sessionId) {
+			await this.claimOpenedSession();
+		}
+		return this.#claimForWriting(claimBefore);
+	}
+
+	/** {@link claimForWriting}, whose undo gives back any claim other than `claimBefore`, the one held before it. */
+	#claimForWriting(claimBefore: { sessionId: string; release: (() => void) | undefined } | undefined): () => void {
+		const alreadyOwned = this.#writerOwned;
 		this.#writerOwned = true;
 		this.#claimSession();
 		const refusal = this.#unleasedResumeRefusal();

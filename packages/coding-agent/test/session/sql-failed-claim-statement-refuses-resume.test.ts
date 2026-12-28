@@ -10,8 +10,10 @@
  * entry point has a control on the same server without the fault, which resumes the session under one lease row.
  *
  * Entry points: the CLI's resume (`createSessionManager` with `--resume <file>`, as `omp --resume` runs it), RPC
- * `switch_session` (`setSessionFile` with a claim, as `AgentSession.switchSession` calls it), and the `/resume`
- * picker (`InteractiveMode.handleResumeSession`). A cold subagent revive has its rows beside the revive cases
+ * `switch_session` (`setSessionFile` with a claim, as `AgentSession.switchSession` calls it), the `/resume`
+ * picker (`InteractiveMode.handleResumeSession`), and the SDK's `createAgentSession` on a session its caller opened
+ * (`SessionManager.open`, which claims nothing), whose start waits for the store's answer to its claim: the claim
+ * statement of a plain claim runs in the background. A cold subagent revive has its rows beside the revive cases
  * (`test/task/subagent-revive-failed-claim-statement.test.ts`).
  */
 import { afterEach, beforeAll, describe, expect, it, setDefaultTimeout, vi } from "bun:test";
@@ -23,6 +25,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createSessionManager } from "@oh-my-pi/pi-coding-agent/main";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
+import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -36,7 +39,7 @@ import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
 import { type FaultKind, faultyDatabase } from "./sql-failed-claim-statement-fixture";
-import { transcript } from "./sql-session-lease-fixture";
+import { transcript, until } from "./sql-session-lease-fixture";
 
 setDefaultTimeout(120_000);
 
@@ -229,6 +232,105 @@ for (const { kind, url } of SERVERS) {
 				adopted: session.sessionManager.getSessionId() === fx.id,
 				leaseRows: await fx.db.leaseRows(fx.id),
 			}).toEqual({ error: undefined, shown: [], adopted: true, leaseRows: 1 });
+		});
+
+		/** The stored session as an SDK caller opens it before it starts an agent loop: `SessionManager.open`. */
+		async function opened(fx: Awaited<ReturnType<typeof setUp>>): Promise<SessionManager> {
+			const manager = await SessionManager.open(fx.file, fx.sessionsDir, fx.storage, {
+				suppressBreadcrumb: true,
+				throwIfMissing: true,
+			});
+			cleanups.push(() => manager.close());
+			return manager;
+		}
+
+		/** An agent loop on `manager`, started as an SDK caller starts one: `createAgentSession`. */
+		async function startAgent(fx: Awaited<ReturnType<typeof setUp>>, manager: SessionManager) {
+			await Settings.init({ inMemory: true, cwd: fx.dir.path() });
+			const authStorage = await AuthStorage.create(fx.dir.join("testauth.db"));
+			cleanups.push(() => authStorage.close());
+			const modelRegistry = new ModelRegistry(authStorage);
+			const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
+			if (!model) throw new Error("Expected claude-sonnet-4-5 to exist in registry");
+			const { session } = await createAgentSession({
+				cwd: fx.dir.path(),
+				sessionManager: manager,
+				model,
+				authStorage,
+				modelRegistry,
+				toolNames: [],
+				enableMCP: false,
+				enableLsp: false,
+				disableExtensionDiscovery: true,
+				settings: Settings.isolated({ "compaction.enabled": false }),
+			});
+			cleanups.push(() => session.dispose().catch(() => undefined));
+			return session;
+		}
+
+		it("SDK createAgentSession on an opened session: refused with the database's error, no session, no lease row, nothing written", async () => {
+			// If this regresses, the SDK claims the session without waiting for the claim statement, which fails in
+			// the background: the agent loop starts on the resumed session with no lease row guarding it.
+			const fx = await setUp(true);
+			const manager = await opened(fx);
+			let started = false;
+			let error: unknown;
+			try {
+				await startAgent(fx, manager);
+				started = true;
+			} catch (caught) {
+				error = caught;
+			}
+			expect({ ...(await aftermath(fx, error)), started }).toEqual({
+				refused: true,
+				reason: true,
+				leaseRows: 0,
+				unchanged: true,
+				started: false,
+			});
+		});
+
+		it("control: SDK createAgentSession on the same server without the fault starts the session under one lease row, and its write lands", async () => {
+			const fx = await setUp(false);
+			const manager = await opened(fx);
+			const session = await startAgent(fx, manager);
+			await session.setSessionName("an SDK resume's write", "user");
+			await manager.flush();
+			expect({
+				id: session.sessionId,
+				leaseRows: await fx.db.leaseRows(fx.id),
+				saved: (await fx.db.read(fx.file))?.includes("an SDK resume's write"),
+			}).toEqual({ id: fx.id, leaseRows: 1, saved: true });
+		});
+
+		it("SDK createAgentSession that fails after it took the claim gives that claim back: no lease row stays", async () => {
+			// If this regresses, the claim the start waited for is not the one its startup undo gives back: the
+			// failed start leaves the session leased to this process, and the next resume of it moves to a sibling.
+			const fx = await setUp(false);
+			const manager = await opened(fx);
+			let leaseRowsAtFailure: number | undefined;
+			vi.spyOn(manager, "admitHistory").mockImplementation(async () => {
+				leaseRowsAtFailure = await fx.db.leaseRows(fx.id);
+				throw new Error("a startup failure after the claim");
+			});
+			let error: unknown;
+			try {
+				await startAgent(fx, manager);
+			} catch (caught) {
+				error = caught;
+			}
+			await until(async () => (await fx.db.leaseRows(fx.id)) === 0, 10_000).catch(() => undefined);
+			expect({
+				error: error instanceof Error ? error.message : String(error),
+				leaseRowsAtFailure,
+				leaseRows: await fx.db.leaseRows(fx.id),
+				unchanged: (await fx.db.read(fx.file)) === fx.body,
+			}).toEqual({
+				error: "a startup failure after the claim",
+				leaseRowsAtFailure: 1,
+				leaseRows: 0,
+				unchanged: true,
+			});
 		});
 	});
 }
