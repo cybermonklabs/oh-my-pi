@@ -35,7 +35,8 @@
  * `task.isolation.enabled: true` allows), where the subagent's session discovers and loads its extensions itself. They
  * fail when the markers the process holds grow with the finished subagents, and when the root failed to load an
  * extension the row put there. `OMP_TEST_FINISHED_SUBAGENT_EXTENSIONS` names more extension files to put beside the
- * marker (comma-separated; e.g. pi-envoy's `dist/envoy.js`), each with the `skills/` directory beside it if any.
+ * marker (comma-separated; e.g. pi-envoy's `dist/envoy.js`), each with the `skills/` directory beside it if any. The
+ * rows refuse two named files that would take one place there (see {@link extensionCopies}).
  *
  * The isolated row (`keeps no part of a finished isolated subagent's session in the heap`) runs the `parked` scenario
  * with each subagent isolated and no extension: it fails when a parked isolated subagent's session stays reachable,
@@ -47,6 +48,7 @@
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { getExtensionNameFromPath } from "@oh-my-pi/pi-coding-agent/discovery/helpers";
 import { quotePosixArgument } from "@oh-my-pi/pi-coding-agent/utils/shell-quote";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
@@ -134,6 +136,68 @@ const MARKER_EXTENSION = [
 	"}",
 	"",
 ].join("\n");
+
+/** The marker extension's file name in the agent dir's `extensions/`. */
+const MARKER_FILE = "finished-subagent-heap-marker.js";
+
+/** One copy the extension rows make into the agent dir's `extensions/`. */
+interface ExtensionCopy {
+	/** The file or directory copied, resolved from the cwd. */
+	source: string;
+	/** The name it takes in `extensions/`. */
+	destination: string;
+	directory: boolean;
+}
+
+/**
+ * The copies that put each of `files` in the agent dir's `extensions/` under its own file name, as a user drops one
+ * there, each with the `skills/` directory beside it if any: pi-envoy's `dist/envoy.js` fails to load without it, and
+ * discovery loads no directory without an index or a manifest.
+ *
+ * Throws before anything is copied when two sources would take one place: one file name, or a `skills/` directory
+ * from two directories (a second copy replaces the first, so a file that fails to load is never put there and the row
+ * passes on the other), or one extension name (discovery keys an extension module by the name it derives from the file
+ * name and keeps the first, so the other never loads, in a directory of its own too). The marker's file comes first.
+ */
+async function extensionCopies(files: readonly string[]): Promise<ExtensionCopy[]> {
+	const marker = "the marker extension";
+	// The name of a file staged in `extensions/`: an `index.js` takes its directory's name.
+	const extensionName = (fileName: string) => getExtensionNameFromPath(path.join("extensions", fileName));
+	/** Each file or directory name in `extensions/`, and each extension name discovery derives, by its source. */
+	const taken = {
+		"file name": new Map([[MARKER_FILE, marker]]),
+		"extension name": new Map([[extensionName(MARKER_FILE), marker]]),
+	};
+	/** Whether `source` is the first to take `name`; throws when another source holds it. */
+	const take = (kind: keyof typeof taken, name: string, source: string): boolean => {
+		const holder = taken[kind].get(name);
+		if (holder === undefined) {
+			taken[kind].set(name, source);
+			return true;
+		}
+		if (holder === source) return false;
+		throw new Error(
+			`OMP_TEST_FINISHED_SUBAGENT_EXTENSIONS: ${holder} and ${source} both take the ${kind} ${JSON.stringify(name)} in the agent dir's extensions/, where the row would measure only one of them. Name one extension of each name; measure the other in another run.`,
+		);
+	};
+	const copies: ExtensionCopy[] = [];
+	for (const file of files) {
+		const source = path.resolve(file);
+		const destination = path.basename(source);
+		const first = take("file name", destination, source);
+		take("extension name", extensionName(destination), source);
+		if (first) copies.push({ source, destination, directory: false });
+		const skills = path.join(path.dirname(source), "skills");
+		const hasSkills = await fs.stat(skills).then(
+			stat => stat.isDirectory(),
+			() => false,
+		);
+		if (hasSkills && take("file name", "skills", skills)) {
+			copies.push({ source: skills, destination: "skills", directory: true });
+		}
+	}
+	return copies;
+}
 
 type Block = { type: "text"; text: string } | { type: "tool_use"; name: string; input: Record<string, unknown> };
 type Message = { role?: string; content?: unknown };
@@ -560,23 +624,13 @@ async function probe(root: string, port: number, row: ProbeRow): Promise<Omit<Pr
 	await fs.mkdir(agentDir, { recursive: true });
 	if (row.extensions) {
 		// User extensions, found by discovery as production finds its plugins.
+		const copies = await extensionCopies(EXTRA_EXTENSIONS);
 		const extensionsDir = path.join(agentDir, "extensions");
 		await fs.mkdir(extensionsDir, { recursive: true });
-		await Bun.write(path.join(extensionsDir, "finished-subagent-heap-marker.js"), MARKER_EXTENSION);
-		for (const file of EXTRA_EXTENSIONS) {
-			const source = path.resolve(file);
-			await fs.copyFile(source, path.join(extensionsDir, path.basename(file)));
-			// A bundle that reads its own directory as it loads gets that too: pi-envoy's `dist/envoy.js` fails to
-			// load without the `skills/` beside it. Discovery loads no directory without an index or a manifest.
-			const skills = path.join(path.dirname(source), "skills");
-			if (
-				await fs.stat(skills).then(
-					stat => stat.isDirectory(),
-					() => false,
-				)
-			) {
-				await fs.cp(skills, path.join(extensionsDir, "skills"), { recursive: true });
-			}
+		await Bun.write(path.join(extensionsDir, MARKER_FILE), MARKER_EXTENSION);
+		for (const { source, destination, directory } of copies) {
+			const target = path.join(extensionsDir, destination);
+			await (directory ? fs.cp(source, target, { recursive: true }) : fs.copyFile(source, target));
 		}
 	}
 	const modelsPath = path.join(agentDir, "models.yml");
@@ -762,10 +816,7 @@ describe.skipIf(!runsRows("extensions"))("extension modules of finished subagent
 			// The root loaded each extension the row put in the agent dir: one that failed to load measures nothing.
 			const { rootExtensions } = JSON.parse(output) as { rootExtensions: { loaded: string[]; failed: string[] } };
 			expect(rootExtensions, report).toEqual({
-				loaded: expect.arrayContaining([
-					"finished-subagent-heap-marker.js",
-					...EXTRA_EXTENSIONS.map(file => path.basename(file)),
-				]),
+				loaded: expect.arrayContaining([MARKER_FILE, ...EXTRA_EXTENSIONS.map(file => path.basename(file))]),
 				failed: [],
 			});
 			// The instruments see the extension: the root loaded it, every subagent's session bound it, each isolated
