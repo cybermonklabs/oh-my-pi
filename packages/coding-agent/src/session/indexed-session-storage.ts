@@ -8,8 +8,12 @@ import {
 	byteLimit,
 	byteOffset,
 	byteWindow,
+	SESSION_HEADER_PREFIX_BYTES,
+	SESSION_HEADER_READ_LIMIT,
+	SessionKeyReplacedError,
 	SessionLeaseLostError,
 	SessionWriteConflictError,
+	sessionHeaderIdInPrefix,
 	type SessionStorage,
 	type SessionStorageScope,
 	type SessionStorageStat,
@@ -973,6 +977,8 @@ export class IndexedSessionStorage implements SessionStorage {
 	 * {@link refresh} whose read is in flight keeps the path's local entry ({@link #refreshWindows}).
 	 */
 	readonly #releasedPaths = new Set<string>();
+	/** The session each write to a key must find there ({@link guardSessionWrites}); unset until one is installed. */
+	#writeGuard: ((path: string) => string | undefined) | undefined;
 	#assertExpectedSize(path: string, expectedSize: number | null | undefined): void {
 		if (expectedSize === undefined) return;
 		const actualSize = this.#index.get(path)?.size ?? null;
@@ -1022,6 +1028,54 @@ export class IndexedSessionStorage implements SessionStorage {
 				}
 			}
 		}
+	}
+
+	/** {@link SessionStorage.guardSessionWrites}: one guard per store, which a later call replaces. */
+	guardSessionWrites(guard: (path: string) => string | undefined): void {
+		this.#writeGuard = guard;
+	}
+
+	/**
+	 * `task`, a write to `path`, behind the check {@link guardSessionWrites} asks for. When the guard names a session
+	 * for the key now (as the write is queued), the write first reads the header the backend holds there, inside
+	 * the path's queue after every write queued before it, and is refused with {@link SessionKeyReplacedError},
+	 * writing nothing, when the key holds another session or bytes that name none. A key that holds nothing at all
+	 * passes only when `fromEmpty` says the write may start one there: a full write, which carries its own header,
+	 * a truncation, or the append of the header itself after a truncation.
+	 *
+	 * The check is a read before the write, not one atomic step with it: on a store that takes no lease nothing
+	 * stops another process from storing a session at the key between the two, so this narrows the window for a
+	 * write into the wrong session to one round trip; it does not close it.
+	 */
+	#guardedWrite<T>(
+		path: string,
+		task: () => Promise<T>,
+		fromEmpty: boolean | ((sessionId: string) => boolean) = false,
+	): () => Promise<T> {
+		const sessionId = this.#writeGuard?.(path);
+		if (sessionId === undefined) return task;
+		return async () => {
+			const stored = await this.#storedHeaderId(path);
+			const mayStart = stored.empty && (typeof fromEmpty === "function" ? fromEmpty(sessionId) : fromEmpty);
+			if (stored.id !== sessionId && !mayStart) throw new SessionKeyReplacedError(sessionId, path, stored.id);
+			return await task();
+		};
+	}
+
+	/**
+	 * The session id in the header the backend holds at `path`, read past the title slot as a load reads it
+	 * (`undefined` when its bytes name none), and whether it holds no bytes at all. A read of
+	 * {@link SESSION_HEADER_PREFIX_BYTES} first: only a header that runs past it is read again, up to
+	 * {@link SESSION_HEADER_READ_LIMIT}.
+	 */
+	async #storedHeaderId(path: string): Promise<{ id: string | undefined; empty: boolean }> {
+		let head = "";
+		for (const bytes of [SESSION_HEADER_PREFIX_BYTES, SESSION_HEADER_READ_LIMIT]) {
+			[head] = await this.#backend.readSlices(path, bytes, 0, true);
+			const id = sessionHeaderIdInPrefix(head);
+			if (id !== undefined || byteLength(head) < bytes) return { id, empty: head.length === 0 };
+		}
+		return { id: undefined, empty: head.length === 0 };
 	}
 
 	/**
@@ -1485,7 +1539,8 @@ export class IndexedSessionStorage implements SessionStorage {
 		const mtimeMs = this.#allocMtimeMs();
 		this.#setIndex(path, body.byteLength, mtimeMs);
 		this.#pushFrame(path, { mtimeMs, previous });
-		const write = this.#enqueuePath(path, () => body.publish(mtimeMs, expectedSize), { trackDrain: true });
+		const publish = this.#guardedWrite(path, () => body.publish(mtimeMs, expectedSize), true);
+		const write = this.#enqueuePath(path, publish, { trackDrain: true });
 		this.#trackFrame(path, mtimeMs, write);
 		if (body.release) void write.then(body.release, body.release);
 	}
@@ -1503,7 +1558,8 @@ export class IndexedSessionStorage implements SessionStorage {
 			const mtimeMs = this.#allocMtimeMs();
 			this.#index.set(path, { ...previous, mtimeMs });
 			this.#pushFrame(path, { mtimeMs, previous });
-			const pending = this.#enqueuePath(path, () => this.#backend.updateSessionTitle(path, title, mtimeMs), {
+			const update = this.#guardedWrite(path, () => this.#backend.updateSessionTitle(path, title, mtimeMs));
+			const pending = this.#enqueuePath(path, update, {
 				trackDrain: false,
 			});
 			this.#trackFrame(path, mtimeMs, pending);
@@ -2098,7 +2154,8 @@ export class IndexedSessionStorage implements SessionStorage {
 			const title = titleUpdateFromSlot(parseTitleSlotFromContent(content));
 			this.#setIndex(path, byteLength(content), mtimeMs);
 			this.#pushFrame(path, { mtimeMs, previous });
-			const pending = this.#enqueuePath(path, () => this.#backend.writeFull(path, content, mtimeMs, title), {
+			const write = this.#guardedWrite(path, () => this.#backend.writeFull(path, content, mtimeMs, title), true);
+			const pending = this.#enqueuePath(path, write, {
 				trackDrain: false,
 			});
 			this.#trackFrame(path, mtimeMs, pending);
@@ -2178,14 +2235,15 @@ export class IndexedSessionStorage implements SessionStorage {
 					return false;
 				});
 			try {
-				await this.#enqueuePath(
+				const publish = this.#guardedWrite(
 					path,
 					async () => {
 						await ready.publish(mtimeMs, options?.expectedSize, mayPublish);
 						if (refused) return false;
 					},
-					{ trackDrain: false },
+					true,
 				);
+				await this.#enqueuePath(path, publish, { trackDrain: false });
 				this.#dropFrame(path, mtimeMs);
 			} catch (err) {
 				const error = toError(err);
@@ -2237,7 +2295,8 @@ export class IndexedSessionStorage implements SessionStorage {
 			this.#pushFrame(src, { mtimeMs: entry.mtimeMs, previous: entry, removal: true });
 			this.#pushFrame(dst, { mtimeMs: entry.mtimeMs, previous: dstPrevious });
 			try {
-				await this.#enqueuePaths([src, dst], () => this.#backend.move(src, dst, entry.mtimeMs, noReplace), {
+				const move = this.#guardedWrite(src, () => this.#backend.move(src, dst, entry.mtimeMs, noReplace));
+				await this.#enqueuePaths([src, dst], move, {
 					trackDrain: false,
 				});
 				this.#dropFrame(src, entry.mtimeMs);
@@ -2259,7 +2318,8 @@ export class IndexedSessionStorage implements SessionStorage {
 			this.#index.delete(path);
 			this.#pushFrame(path, { mtimeMs: previous.mtimeMs, previous, removal: true });
 			try {
-				await this.#enqueuePath(path, () => this.#backend.remove([path]), { trackDrain: false });
+				const remove = this.#guardedWrite(path, () => this.#backend.remove([path]), true);
+				await this.#enqueuePath(path, remove, { trackDrain: false });
 				this.#dropFrame(path, previous.mtimeMs);
 			} catch (err) {
 				this.#failFrame(path, previous.mtimeMs);
@@ -2300,7 +2360,8 @@ export class IndexedSessionStorage implements SessionStorage {
 			}
 
 			try {
-				await this.#enqueuePaths(paths, () => this.#backend.remove(paths, prefix), { trackDrain: false });
+				const remove = this.#guardedWrite(sessionPath, () => this.#backend.remove(paths, prefix), true);
+				await this.#enqueuePaths(paths, remove, { trackDrain: false });
 				for (const [path] of previous) this.#dropFrame(path, sessionEntry.mtimeMs);
 			} catch (err) {
 				// A failed removal restores every index entry, even when the backend
@@ -2348,12 +2409,13 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	_queueTruncate(path: string, mtimeMs: number, getError?: () => Error | undefined): Promise<void> {
+		const truncate = this.#guardedWrite(path, () => this.#backend.truncate(path, mtimeMs), true);
 		const tracked = this.#enqueuePath(
 			path,
 			async () => {
 				const error = getError?.();
 				if (error) throw error;
-				await this.#backend.truncate(path, mtimeMs);
+				await truncate();
 			},
 			{ trackDrain: true },
 		);
@@ -2412,12 +2474,24 @@ export class IndexedSessionStorage implements SessionStorage {
 			const error = toError(err);
 			for (const queued of lines) queued.settled.reject(error);
 		};
+		// A key emptied by a truncation takes the append that writes the guarded session's own header there.
+		const append = this.#guardedWrite(
+			path,
+			() => this.#appendLines(path, lines),
+			sessionId =>
+				sessionHeaderIdInPrefix(
+					lines
+						.slice(0, 2)
+						.map(queued => queued.line)
+						.join(""),
+				) === sessionId,
+		);
 		this.#enqueuePath(
 			path,
 			async () => {
 				if (this.#gathering.get(path) === lines) this.#gathering.delete(path);
 				try {
-					await this.#appendLines(path, lines);
+					await append();
 				} catch (err) {
 					fail(err);
 					throw err;

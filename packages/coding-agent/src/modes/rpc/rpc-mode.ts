@@ -56,7 +56,7 @@ import { reconnectMcpManagerServer } from "../../mcp/oauth-reauth";
 import type { IdleSteerOptions, RestoredQueuedMessage } from "../../session/agent-session-types";
 import { CACHE_WARMING_MODES } from "../../session/cache-warmer";
 import { findMostRecentSessionWithContinuation } from "../../session/session-listing";
-import { probeSessionLeases } from "../../session/session-storage";
+import { probeSessionLeases, SessionKeyReplacedError } from "../../session/session-storage";
 import { SessionExclusiveStopError } from "../../session/session-manager";
 import {
 	assertSessionsOnDisk,
@@ -2930,6 +2930,14 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				const applied = await session.setSessionName(name, "user");
 				if (!applied) {
 					return error(id, "set_session_name", "Session name cannot be empty");
+				}
+				// A session resumed with an opt-in on a store that takes no lease refuses the name when its key holds
+				// another session now: say so here rather than answer success for a name nothing stored. Any other
+				// failure reaches the client as the session-persistence notice, as before.
+				try {
+					await session.sessionManager.flush();
+				} catch (err) {
+					if (err instanceof SessionKeyReplacedError) return error(id, "set_session_name", err.message);
 				}
 				return success(id, "set_session_name");
 			}

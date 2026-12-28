@@ -316,6 +316,31 @@ export class SessionStoreUnleasedError extends Error {
 }
 
 /**
+ * A write for session `sessionId` refused because its key `path` no longer holds that session: another omp process
+ * stored a different session there (`found`), or removed it (`found` undefined), after this one resumed it on a
+ * store that takes no ownership lease. The resume's consent (`--allow-unleased-resume`, `allowUnleasedResume`) was
+ * for the session, not the key, so the write is refused rather than written into the other session or moved to a
+ * sibling. Nothing was written.
+ */
+export class SessionKeyReplacedError extends Error {
+	readonly sessionId: string;
+	readonly path: string;
+	readonly found: string | undefined;
+
+	constructor(sessionId: string, path: string, found: string | undefined) {
+		super(
+			`Session ${sessionId} cannot be written: its key ${path} now holds ${found === undefined ? "no session" : `session ${found}`}, ` +
+				`which another omp process stored there after this one resumed it. The opt-in to resume on a store that ` +
+				`takes no ownership lease covers session ${sessionId} alone. Nothing was written.`,
+		);
+		this.name = "SessionKeyReplacedError";
+		this.sessionId = sessionId;
+		this.path = path;
+		this.found = found;
+	}
+}
+
+/**
  * Whether `storage` is shared and takes no ownership lease: neither `claimSession` nor
  * `acquireSessionClaim`, and no {@link SessionStorage.leaseExemption} of a value it knows (anything else, as
  * from a module's store, counts as none). A resume on such a store needs the call's explicit opt-in.
@@ -706,6 +731,19 @@ export interface SessionStorage {
 	 * module's store): a resume on it is refused unless the call opts in ({@link SessionStoreUnleasedError}).
 	 */
 	readonly leaseExemption?: "private-store" | "claims-off";
+	/**
+	 * Make each write this store publishes check, just before it lands, that its key still holds the session it is
+	 * written for. `guard` names that session for a key (its id), or `undefined` for a key no such check covers; it is
+	 * asked when the write is queued, so a write is checked against the session it was made for even when its
+	 * writer has moved on by the time it publishes. A write whose key holds another session, or none, is refused
+	 * with {@link SessionKeyReplacedError} and writes nothing (a full write is refused only for another session:
+	 * it carries the whole journal, its header included). `SessionManager` installs one on a store that takes no
+	 * ownership lease, for the sessions a call resumed with its explicit opt-in: nothing else there keeps another
+	 * omp process from storing a different session at the key, and the consent was for the session, not the key.
+	 * Optional: a store without it publishes as before, and only the manager's own checks
+	 * ({@link SessionManager.setSessionName}) apply.
+	 */
+	guardSessionWrites?(guard: (path: string) => string | undefined): void;
 	/**
 	 * Where the blobs a session references and cannot draw again are kept
 	 * beside the local blob store, so a session resumed on another machine

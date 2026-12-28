@@ -197,6 +197,7 @@ const OPTIONAL_STORAGE_METHODS = {
 	releaseHeldClaims: true,
 	deleteSessionWithArtifactsIf: true,
 	waitForAppendAdmission: true,
+	guardSessionWrites: true,
 } satisfies Record<OptionalStorageMethod, true>;
 
 function isSessionStorage(value: unknown): value is SessionStorage {
