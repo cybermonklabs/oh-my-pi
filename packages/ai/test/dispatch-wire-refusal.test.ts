@@ -9,6 +9,7 @@ import { EventEmitter } from "node:events";
 import http2 from "node:http2";
 import { registerOAuthProvider, unregisterOAuthProviders } from "@oh-my-pi/pi-ai";
 import * as registry from "@oh-my-pi/pi-ai/api-registry";
+import { withAuth } from "@oh-my-pi/pi-ai/auth-retry";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { retryTransientCompletion } from "@oh-my-pi/pi-ai/oneshot-retry";
 import { streamAppleFoundationModels } from "@oh-my-pi/pi-ai/providers/apple-foundation-models";
@@ -19,11 +20,13 @@ import {
 	streamGitLabDuo,
 } from "@oh-my-pi/pi-ai/providers/gitlab-duo";
 import { streamOpenAIAnthropicShim } from "@oh-my-pi/pi-ai/providers/openai-anthropic-shim";
+import { resolveOpenAIReasoningEffortFallback } from "@oh-my-pi/pi-ai/providers/openai-reasoning-fallback";
 import * as registerBuiltins from "@oh-my-pi/pi-ai/providers/register-builtins";
 import { completeSimple, stream, streamSimple } from "@oh-my-pi/pi-ai/stream";
 import type { Api, AssistantMessage, Context, DispatchHold, Model } from "@oh-my-pi/pi-ai/types";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import * as natives from "@oh-my-pi/pi-natives";
 import * as droidGemini from "../src/providers/factory-droid/gemini";
 import {
@@ -48,9 +51,9 @@ afterEach(() => {
 	registry.unregisterCustomApis(SOURCE_ID);
 });
 
-/** A hold that answers at once and whose probe throws `refusal` once `stale()` says so. */
-function staleHold(stale: () => boolean) {
-	const refusal = new Error("stale ticket: request timed out, connection error (overloaded)");
+/** A hold that answers at once and whose probe throws `refusal`, an Error with `message`, once `stale()` says so. */
+function staleHold(stale: () => boolean, message = "stale ticket: request timed out, connection error (overloaded)") {
+	const refusal = new Error(message);
 	let refusals = 0;
 	const hold: DispatchHold = () => {};
 	hold.isClosed = () => {
@@ -536,7 +539,11 @@ describe("Cursor HTTP/2 run request", () => {
 		});
 	}
 
-	test("a hold that refuses after the stream opened writes no run request on it, and closes it", async () => {
+	/**
+	 * One Cursor request whose hold refuses once a run stream opened, with `message` as the refusal's text. The run
+	 * stream never answers: a run request written on it ends the turn by cancellation.
+	 */
+	async function refusedRunRequest(cursorModel: Model<Api>, options: Record<string, unknown>, message?: string) {
 		const abort = new AbortController();
 		let opened: FakeStream | undefined;
 		let writes = 0;
@@ -547,29 +554,78 @@ describe("Cursor HTTP/2 run request", () => {
 				},
 				() => {
 					writes += 1;
-					// The stream never answers: a run request that went out ends the turn here.
 					setImmediate(() => abort.abort());
 				},
 			)) as unknown as typeof http2.connect);
 		try {
-			const { hold, refusal, refusals } = staleHold(() => opened !== undefined);
+			const { hold, refusal, refusals } = staleHold(() => opened !== undefined, message);
 			const got = await reached(
-				stream(target, context, {
+				stream(cursorModel, context, {
 					apiKey: "fake",
-					transport: "http2",
 					beforeDispatch: hold,
 					signal: abort.signal,
+					...options,
 				} as Parameters<typeof stream>[2]).result(),
 			);
-
-			expect(opened).toBeDefined();
-			expect(writes).toBe(0);
-			expect(refusals()).toBe(1);
-			expect(got).toBe(refusal);
-			expect(opened?.closed).toBe(true);
+			return { opened, writes, refusal, refusals: refusals(), got };
 		} finally {
 			connect.mockRestore();
 		}
+	}
+
+	test("a hold that refuses after the stream opened writes no run request on it, and closes it", async () => {
+		const { opened, writes, refusal, refusals, got } = await refusedRunRequest(target, { transport: "http2" });
+
+		expect(opened).toBeDefined();
+		expect(writes).toBe(0);
+		expect(refusals).toBe(1);
+		expect(got).toBe(refusal);
+		expect(opened?.closed).toBe(true);
+	});
+
+	// Its text is the one HTTP/2 negotiation fails with, which sends a request of the automatic transport again over
+	// HTTP/1 (RunSSE).
+	test("a refusal that reads as HTTP/2 being unavailable is not sent again over HTTP/1", async () => {
+		const wire = fakeWire();
+		const { opened, writes, refusal, refusals, got } = await refusedRunRequest(
+			model("cursor-agent", "cursor", "https://cursor-runsse.invalid"),
+			{ fetch: wire.fetch },
+			"Cursor run transport could not negotiate HTTP/2: stale ticket, the run request was refused",
+		);
+
+		expect(opened).toBeDefined();
+		expect(writes).toBe(0);
+		expect(wire.requests).toEqual([]);
+		expect(refusals).toBe(1);
+		expect(got).toBe(refusal);
+	});
+
+	// Its text is the one an unknown wire model fails with, which sends a request whose effort went out as a
+	// parameter again under the discovered sibling model id.
+	test("a refusal that reads as an unknown wire model is not sent again under the discovered model id", async () => {
+		const effortModel = buildModel({
+			id: "gpt-5.6-sol",
+			requestModelId: "gpt-5.6-sol-none",
+			name: "GPT-5.6 Sol",
+			api: "cursor-agent",
+			provider: "cursor",
+			baseUrl: "https://cursor-wire-model.invalid",
+			reasoning: true,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 1_000_000,
+			maxTokens: 64_000,
+		} as Parameters<typeof buildModel>[0]) as Model<Api>;
+		const { opened, writes, refusal, refusals, got } = await refusedRunRequest(
+			effortModel,
+			{ transport: "http2", sessionId: "wire-probe-cursor-wire-model", wireModelId: "gpt-5.6-sol-medium" },
+			"Connect error not_found: stale ticket, the run request was refused",
+		);
+
+		expect(opened).toBeDefined();
+		expect(writes).toBe(0);
+		expect(refusals).toBe(1);
+		expect(got).toBe(refusal);
 	});
 });
 
@@ -678,4 +734,181 @@ describe("a provider that routes to another provider hands it the hold", () => {
 			expect((spy.mock.calls[0]?.[2] as { beforeDispatch?: unknown } | undefined)?.beforeDispatch).toBe(hold);
 		});
 	}
+});
+
+describe("a refusal at the wire on a route that sends through fetchWithRetry", () => {
+	const routes = [
+		{
+			route: "amazon-bedrock",
+			target: model("bedrock-converse-stream", "amazon-bedrock", "https://bedrock-runtime.us-east-1.amazonaws.com"),
+			auth: { bearerToken: "test-token" },
+		},
+		{
+			route: "ollama-chat",
+			target: model("ollama-chat", "wire-probe-ollama", "http://ollama.invalid:11434"),
+			auth: { apiKey: "test-key" },
+		},
+	];
+
+	for (const { route, target, auth } of routes) {
+		test(`${route}: sends nothing, tries once, and fails with the probe's error`, async () => {
+			let hookRan = false;
+			const { hold, refusal, refusals } = staleHold(() => hookRan);
+			const wire = fakeWire();
+			const started = performance.now();
+			const got = await reached(
+				stream(target, context, {
+					...auth,
+					fetch: wire.fetch,
+					beforeDispatch: hold,
+					onPayload: () => {
+						hookRan = true;
+						return undefined;
+					},
+				} as Parameters<typeof stream>[2]).result(),
+			);
+
+			expect(hookRan ? "the payload hook ran" : failure(got)).toBe("the payload hook ran");
+			expect(wire.requests).toEqual([]);
+			expect(refusals()).toBe(1);
+			expect(performance.now() - started).toBeLessThan(NO_BACKOFF_MS);
+			expect(got).toBe(refusal);
+		});
+	}
+});
+
+/**
+ * A retry layer that sends a failed request again when its failure reads as that layer's cause: a rejected reasoning
+ * effort, a rejected credential. Each refusal here reads as that cause, and each row checks it does, so the layer's
+ * own refusal check is all that keeps the request at one attempt.
+ */
+describe("a refusal that reads as a retry layer's cause is attempted once", () => {
+	const REJECTED_EFFORT =
+		"stale ticket, status 400: Unsupported value: 'high' for reasoning_effort. Supported values are: 'low' and 'medium'.";
+	const REJECTED_CREDENTIAL = "stale ticket: invalidated oauth token";
+
+	function effortModel<TApi extends Api>(api: TApi, provider: string, baseUrl: string): Model<TApi> {
+		return buildModel({
+			id: `${provider}-model`,
+			name: `${provider} model`,
+			api,
+			provider,
+			baseUrl,
+			reasoning: true,
+			compat: {
+				...(api === "openai-completions" ? { thinkingFormat: "openai" } : {}),
+				supportsReasoningParams: true,
+				supportsReasoningEffort: true,
+			},
+			thinking: { mode: "effort", efforts: [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh] },
+			input: ["text"],
+			contextWindow: 128_000,
+			maxTokens: 16_384,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		} as Parameters<typeof buildModel>[0]) as Model<TApi>;
+	}
+
+	const effortFallbacks = [
+		{
+			route: "openai-completions",
+			target: effortModel("openai-completions", "wire-probe-effort-completions", "https://effort.invalid/v1"),
+			extra: {},
+		},
+		{
+			route: "openai-responses",
+			target: effortModel("openai-responses", "wire-probe-effort-responses", "https://effort.invalid/v1"),
+			extra: {},
+		},
+		{
+			route: "azure-openai-responses",
+			target: effortModel("azure-openai-responses", "wire-probe-effort-azure", "https://azure.invalid/openai/v1"),
+			extra: { azureBaseUrl: "https://azure.invalid/openai/v1", azureApiVersion: "v1" },
+		},
+	];
+
+	for (const { route, target, extra } of effortFallbacks) {
+		test(`${route} reasoning-effort fallback: sends nothing and does not try another effort`, async () => {
+			let payload: unknown;
+			const { hold, refusal, refusals } = staleHold(() => payload !== undefined, REJECTED_EFFORT);
+			const wire = fakeWire();
+			const got = await reached(
+				stream(target, context, {
+					apiKey: "test-key",
+					reasoning: "high",
+					fetch: wire.fetch,
+					beforeDispatch: hold,
+					onPayload: (params: unknown) => {
+						payload ??= structuredClone(params);
+						return undefined;
+					},
+					...extra,
+				} as Parameters<typeof stream>[2]).result(),
+			);
+
+			// The fallback reads this refusal as a rejected "high": without its refusal check it sends "medium".
+			expect(resolveOpenAIReasoningEffortFallback(refusal, undefined, payload)).toBe("medium");
+			expect(wire.requests).toEqual([]);
+			expect(refusals()).toBe(1);
+			expect(got).toBe(refusal);
+		});
+	}
+
+	test("withAuth: sends nothing and does not try another key", async () => {
+		let hookRan = false;
+		const { hold, refusal, refusals } = staleHold(() => hookRan, REJECTED_CREDENTIAL);
+		const wire = fakeWire();
+		const target = model("openai-completions", "wire-probe-with-auth", "https://with-auth.invalid/v1");
+		let keys = 0;
+		let attempts = 0;
+		const got = await reached(
+			withAuth(
+				() => `key-${++keys}`,
+				key => {
+					attempts += 1;
+					return completeSimple(target, context, {
+						apiKey: key,
+						fetch: wire.fetch,
+						beforeDispatch: hold,
+						onPayload: () => {
+							hookRan = true;
+							return undefined;
+						},
+					});
+				},
+			),
+		);
+
+		// withAuth reads this refusal as a rejected credential: without its refusal check it tries the next key.
+		expect(AIError.isAuthRetryableError(refusal)).toBe(true);
+		expect(attempts).toBe(1);
+		expect(wire.requests).toEqual([]);
+		expect(refusals()).toBe(1);
+		expect(got).toBe(refusal);
+	});
+
+	test("streamSimple with a key resolver: sends nothing and does not try another key", async () => {
+		let hookRan = false;
+		const { hold, refusal, refusals } = staleHold(() => hookRan, REJECTED_CREDENTIAL);
+		const wire = fakeWire();
+		let keys = 0;
+		const got = await reached(
+			streamSimple(model("openai-completions", "wire-probe-key-retry", "https://key-retry.invalid/v1"), context, {
+				apiKey: () => `key-${++keys}`,
+				fetch: wire.fetch,
+				beforeDispatch: hold,
+				onPayload: () => {
+					hookRan = true;
+					return undefined;
+				},
+			}).result(),
+		);
+
+		// The stream's key retry reads this refusal as a rejected credential: without its refusal check it resolves the
+		// next key and sends again.
+		expect(AIError.isAuthRetryableError(refusal)).toBe(true);
+		expect(keys).toBe(1);
+		expect(wire.requests).toEqual([]);
+		expect(refusals()).toBe(1);
+		expect(got).toBe(refusal);
+	});
 });
