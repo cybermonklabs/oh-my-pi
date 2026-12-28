@@ -821,7 +821,7 @@ export class IrcBus implements IrcBusApi {
 			const row: UnansweredSend = { to, sentAt: sent.ts, promised };
 			// A leg not addressed yet may still be for the asker (`markTo`).
 			const inDelivery = this.#pendingReplies(to, from, Number.NEGATIVE_INFINITY, sent.seq);
-			if (inDelivery.some(reply => markTo({ toInstance: reply.leg.address }, asker))) row.pendingReply = true;
+			if (inDelivery.length > 0) row.pendingReply = true;
 			unanswered.push(row);
 		}
 		return unanswered;
