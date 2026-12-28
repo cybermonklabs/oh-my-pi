@@ -23,6 +23,7 @@ import {
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { __resetDirsFromEnvForTests, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
+import { heldDriverText } from "./helpers/driver-text";
 import {
 	assistant,
 	fsError,
@@ -94,9 +95,14 @@ describe("a new session file whose first write the store refuses", () => {
 				client.refusal = refusal;
 			}
 			const manager = await SessionManager.open(sessionFile, sessionDir, storage, { initialCwd: "/cwd" });
-			const errors: string[] = [];
-			manager.onPersistenceError(error => errors.push(error.message));
-			expect(errors[0]).toContain(
+			const errors: Error[] = [];
+			manager.onPersistenceError(error => errors.push(error));
+			// The report names the refusal by the client's codes; the client's own words are the held error's
+			// `driverError`, in no message.
+			expect(errors[0]?.message).toContain(
+				{ connection: "ERR_POSTGRES_CONNECTION_REFUSED", "read-only": "25006", permission: "42501" }[refusal],
+			);
+			expect(heldDriverText(errors[0])).toContain(
 				{ connection: "Failed to connect", "read-only": "read-only", permission: "permission denied" }[refusal],
 			);
 			expect(await storedSqlContent(client, sessionFile)).toBe("");

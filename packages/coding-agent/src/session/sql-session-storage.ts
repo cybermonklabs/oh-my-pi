@@ -34,6 +34,7 @@ import { decodeSpendSummary, encodeSpendSummary, type SessionSpend } from "./ses
 import { STALE_STAGING_MS, utf8PartEnd, utf8Parts } from "./session-staging";
 import {
 	canonicalSessionIdPrefixEnd,
+	driverText,
 	isCanonicalSessionIdPrefix,
 	MAX_SESSION_HEADER_NESTING,
 	MAX_STORED_SESSION_ID_CHARS,
@@ -42,6 +43,7 @@ import {
 	type SessionClaimOptions,
 	SessionLeaseLostError,
 	SessionReadConflictError,
+	SqlDriverError,
 	type SessionStorage,
 	SessionWriteConflictError,
 	sessionHeaderIdInPrefix,
@@ -1999,8 +2001,9 @@ type PgOperation =
 /**
  * The lease steps among {@link PgOperation}. Their logs name a failure by its codes and never by a message the
  * store did not write; {@link PG_REPAIR_WARNING} fires inside `#postgres`, which every lease step routes
- * through, so it keeps its message for every other operation and drops it for these. A release does reach it:
- * a `42501` there answered with four of those warnings, each carrying the driver's text.
+ * through, so it keeps its `sqlstate` and `message` pair for every other operation and drops it for these. A
+ * release does reach it: a `42501` there answered with four of those warnings. The message an operation keeps is
+ * a held client error's (see {@link heldErrorsClient}): the driver's codes, never its text.
  */
 const PG_LEASE_OPERATIONS: Partial<Record<PgOperation, true>> = {
 	claim: true,
@@ -2067,7 +2070,7 @@ function readOnlyRefusal(): StoreError {
 function pgCancelReason(error: Error, sqlstate: string | undefined): StoreErrorReason | undefined {
 	if (sqlstate === "25P04") return "transaction-timeout";
 	if (sqlstate !== "57014" && sqlstate !== "40001") return undefined;
-	const message = error.message.trim();
+	const message = driverText(error).trim();
 	for (const [pattern, reason] of PG_CANCEL_MESSAGES) if (pattern.test(message)) return reason;
 	return sqlstate === "57014" ? "cancelled" : undefined;
 }
@@ -2123,7 +2126,7 @@ function leaseFenceCause(error: unknown): Error {
 }
 /** Whether `error` is {@link PG_READ_ONLY_CHECK}'s refusal. */
 function isPgReadOnlyRefusal(error: unknown): boolean {
-	return pgSqlstate(error) === "22P02" && error instanceof Error && error.message.includes(PG_READ_ONLY_MARK);
+	return pgSqlstate(error) === "22P02" && error instanceof Error && driverText(error).includes(PG_READ_ONLY_MARK);
 }
 /**
  * What a failure leaves of a PostgreSQL transaction of the store (see
@@ -3879,7 +3882,7 @@ function rowTitle(row: TitleColumns): SessionTitleUpdate | undefined {
 	return { title: row.title ?? undefined, source, updatedAt: row.title_updated_at };
 }
 function isDuplicateColumnError(error: unknown): boolean {
-	const message = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
+	const message = error instanceof Error ? driverText(error).toLowerCase() : String(error).toLowerCase();
 	return message.includes("duplicate column") || message.includes("already exists");
 }
 /**
@@ -4688,6 +4691,75 @@ interface LeaseFence {
 	readonly file: string;
 }
 
+/**
+ * `client` as the store calls it: every promise that it, a transaction handle it gives, or a connection it
+ * reserves rejects, rejects with a {@link SqlDriverError} instead, and every call or property read that throws
+ * throws one, at the same moment it would have. A driver's, a pooler's or a wrapped client's text can quote
+ * the connection string it tried, and the store hands what it caught to messages, to its callers' printers
+ * and to its logs; a {@link SqlDriverError} carries the codes every classifier reads and keeps the client's
+ * error where none of those reads it. This is the one place a client's error enters the store, so no throw
+ * site has to remember it.
+ *
+ * An error the store's own `transaction()` callback throws is not the client's: it leaves the transaction
+ * as it was thrown (a {@link StoreError}, a lease refusal, an error of a statement that is held already), and
+ * where the client rejects with an error of its own whose cause is that one (Bun's transaction does, when
+ * its rollback fails), the client's error is held and the store's stays its cause as it was thrown.
+ * `options`, `reserve` and `end` are the client's own, read at each use. The raw client stays the key of
+ * everything that is keyed by it (the SQLite queue), so stores that share one client still share that.
+ */
+function heldErrorsClient(client: SqlSessionStorageClient): SqlSessionStorageClient {
+	const held = (err: unknown): never => {
+		throw SqlDriverError.of(err);
+	};
+	const read = <T>(get: () => T): T => {
+		try {
+			return get();
+		} catch (err) {
+			return held(err);
+		}
+	};
+	const call = <T>(run: () => T | Promise<T>): Promise<T> => Promise.resolve(read(run)).catch(held);
+	const executor = (inner: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+		unsafe: (query, values) => call(() => inner.unsafe(query, values)),
+	});
+	const reserved = (inner: SqlSessionStorageReservedConnection): SqlSessionStorageReservedConnection => ({
+		unsafe: (query, values) => call(() => inner.unsafe(query, values)),
+		release: () => call(() => inner.release()),
+		close: () => call(() => inner.close()),
+	});
+	return {
+		get options() {
+			return read(() => client.options);
+		},
+		unsafe: (query, values) => call(() => client.unsafe(query, values)),
+		transaction: async callback => {
+			// What the store's own callback threw, which leaves the transaction as it was thrown.
+			let thrown: { value: unknown } | undefined;
+			try {
+				await client.transaction(async transaction => {
+					try {
+						await callback(executor(transaction));
+					} catch (err) {
+						thrown = { value: err };
+						throw err;
+					}
+				});
+			} catch (err) {
+				if (thrown !== undefined && err === thrown.value) throw err;
+				throw SqlDriverError.of(err, thrown?.value);
+			}
+		},
+		get reserve() {
+			const reserve = read(() => client.reserve);
+			return reserve ? () => call(() => reserve.call(client)).then(reserved) : undefined;
+		},
+		get end() {
+			const end = read(() => client.end);
+			return end ? () => call(() => end.call(client)) : undefined;
+		},
+	};
+}
+
 class SqlSessionStorageBackend implements SessionStorageBackend {
 	readonly #client: SqlSessionStorageClient;
 	readonly #adapter: SqlSessionStorageAdapter;
@@ -4830,8 +4902,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	readonly blobs: SqlBlobTier = new SqlBlobTier(this);
 
 	constructor(options: SqlSessionStorageOptions) {
-		this.#client = options.client;
-		this.#adapter = options.adapter ?? detectAdapter(options.client);
+		this.#client = heldErrorsClient(options.client);
+		this.#adapter = options.adapter ?? detectAdapter(this.#client);
 		const table = options.table ?? DEFAULT_TABLE;
 		if (!IDENT_RE.test(table)) {
 			throw new StoreError(
@@ -4863,7 +4935,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		this.#pgStatementBytes = options.pgAppendStatementBytes ?? PG_APPEND_STATEMENT_BYTES;
 		this.#sqliteQueue = this.#adapter === "sqlite" ? sqliteQueue(options.client) : undefined;
 		this.#sqliteWrites = this.#adapter === "sqlite" ? sqliteWrites(options.client) : undefined;
-		const filename = options.client.options.filename;
+		const filename = this.#client.options.filename;
 		this.#sqliteFile =
 			this.#adapter === "sqlite" && typeof filename === "string" && !isPrivateSqliteDatabase(filename)
 				? path.resolve(filename)
@@ -6816,7 +6888,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * - Any other error, `work`'s own included: `ROLLBACK`, `release()`, and
 	 *   the error thrown. When the `ROLLBACK` fails, the store closes the
 	 *   connection and throws the first error.
-	 * - A refused `reserve()` is thrown as it is.
+	 * - A refused `reserve()` is thrown as the client's other errors are, held
+	 *   ({@link heldErrorsClient}); nothing is closed or released.
 	 * `work` must never wait for another transaction of this store: in a pool
 	 * of one server connection it would wait for its own.
 	 */
@@ -6951,7 +7024,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 						PG_REPAIR_WARNING,
 						// A fenced write's opening carries the lease fence, so this warning is a lease step's
 						// whatever the write is named by — but only where this store uses lease rows at all.
-						// A store opened without claims has no fence in its `after`, and keeps its message.
+						// A store opened without claims has no fence in its `after`, and keeps its message: the codes
+						// of the held client error (see {@link heldErrorsClient}), never the driver's text.
 						PG_LEASE_OPERATIONS[operation] === true || (after !== undefined && this.#gate === "row")
 							? { operation, ...storeErrorFields(err), attempt }
 							: {

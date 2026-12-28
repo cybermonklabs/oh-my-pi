@@ -23,6 +23,7 @@ import {
 	type SqlSessionStorageTransaction,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { logger, TempDir, toError } from "@oh-my-pi/pi-utils";
+import { heldClientError, heldDriver, heldDriverText, loggedText } from "../helpers/driver-text";
 import { refusingMysql, refusingPostgres, stopRefusingServers } from "../helpers/refusing-sql-servers";
 
 const ID = "0196f0d2-6b1e-7c4a-9f3e-2d5a8b7c6e41";
@@ -46,18 +47,6 @@ function blobLanding(tier: object): BlobLanding {
 /** The `message` field of a log call's context, as text; "" when it has none. */
 function contextMessage(context: unknown): string {
 	return context && typeof context === "object" && "message" in context ? String(context.message) : "";
-}
-
-/**
- * The message of the database client's own error that `error` keeps under it, as the `driverError` of an error
- * in its cause chain; the instrument's control, so it throws when there is none rather than answering "".
- */
-function heldDriverText(error: unknown): string {
-	for (let at = error, depth = 0; at instanceof Error && depth < 6; at = at.cause, depth++) {
-		const held: unknown = Reflect.get(at, "driverError");
-		if (held !== undefined) return toError(held).message;
-	}
-	throw new Error("no error in the chain holds the client's error");
 }
 
 afterEach(() => {
@@ -87,19 +76,6 @@ async function rejectedWith(promise: Promise<unknown> | undefined): Promise<unkn
 /** A describer's description of one opening: the only kind of value a store repeats words from. */
 function described(error: Error, words: string): SessionOpenRefusal {
 	return new SessionOpenRefusal(error, words);
-}
-
-/** Every logger call and console warning or error from here on, as one text a planted string can be looked for in. */
-function loggedText(): () => string {
-	const spies = [
-		vi.spyOn(logger, "error"),
-		vi.spyOn(logger, "warn"),
-		vi.spyOn(logger, "info"),
-		vi.spyOn(logger, "debug"),
-		vi.spyOn(console, "warn"),
-		vi.spyOn(console, "error"),
-	];
-	return () => spies.map(spy => Bun.inspect(spy.mock.calls, { depth: 8 })).join("\n");
 }
 
 const SERVERS: Array<{ adapter: "postgres" | "mysql"; url: string | undefined }> = [
@@ -279,8 +255,12 @@ describe("a blob that is a store's first use repeats no words but the ones a des
 		try {
 			const storage = SqlSessionStorage.createOnFirstUse({ client, claims: true }, toError);
 			const { error, hash } = await failedBlob(storage);
-			expect(error.cause).toBeInstanceOf(SQL.MySQLError);
-			expect(toError(error.cause).message).toContain(SENTINEL);
+			// The driver's error reaches the store held, as every client error does: the default describer
+			// returns that holder, and the driver's own error is its `driverError`.
+			expect(toError(error.cause).name).toBe("SqlDriverError");
+			expect(heldDriver(error).driverError).toBeInstanceOf(SQL.MySQLError);
+			expect(heldDriverText(error)).toContain(SENTINEL);
+			expect(Bun.inspect(error, { depth: 8 })).not.toContain(SENTINEL);
 			expect(error.message).toBe(blobFailure(storage, hash));
 			// The blob's warning says what its message says, and the codes; not the text of what it wraps.
 			const failed = warn.mock.calls.filter(([message]) => message === BLOB_FAILED);
@@ -327,7 +307,7 @@ describe("a blob that is a store's first use repeats no words but the ones a des
 				},
 			);
 			const { error, hash } = await failedBlob(storage);
-			expect(toError(error.cause).message).toContain(SENTINEL);
+			expect(heldDriverText(error.cause)).toContain(SENTINEL);
 			expect(error.message).toBe(blobFailure(storage, hash));
 		} finally {
 			await client.end();
@@ -342,7 +322,7 @@ describe("a blob that is a store's first use repeats no words but the ones a des
 				toError,
 			);
 			const { error, hash } = await failedBlob(storage);
-			expect(toError(error.cause).message).toContain(SENTINEL);
+			expect(heldDriverText(error.cause)).toContain(SENTINEL);
 			expect(error.message).toBe(blobFailure(storage, hash));
 		} finally {
 			await client.end();
@@ -356,9 +336,13 @@ describe("a blob that is a store's first use repeats no words but the ones a des
 		let answer: Error | undefined = first;
 		try {
 			const storage = SqlSessionStorage.createOnFirstUse({ client: failingClient(client, () => answer) }, toError);
-			expect((await rejection(storage.pendingOpen() ?? Promise.resolve())).message).toContain("the first open");
+			expect(heldDriverText(await rejection(storage.pendingOpen() ?? Promise.resolve()))).toContain(
+				"the first open",
+			);
 			answer = second;
-			expect((await rejection(storage.pendingOpen() ?? Promise.resolve())).message).toContain("the second open");
+			expect(heldDriverText(await rejection(storage.pendingOpen() ?? Promise.resolve()))).toContain(
+				"the second open",
+			);
 			// The open this one answers runs the store's DDL and leaves nothing pending.
 			answer = undefined;
 			await storage.pendingOpen();
@@ -366,7 +350,7 @@ describe("a blob that is a store's first use repeats no words but the ones a des
 			// A client hands the same object back for a failure of its own, long after the opens it rejected.
 			answer = first;
 			const { error, hash } = await failedBlob(storage);
-			expect(error.cause).toBe(first);
+			expect(heldClientError(error.cause)).toBe(first);
 			expect(error.message).toBe(blobFailure(storage, hash));
 		} finally {
 			answer = undefined;
@@ -411,7 +395,7 @@ describe("a blob repeats the description of the opening it waited on, and of no 
 				return toError(err);
 			});
 			const { error, hash } = await failedBlob(storage);
-			expect(error.cause).toBe(shared);
+			expect(heldClientError(error.cause)).toBe(shared);
 			// A control: a later opening really did run, so the first opening's words had something to
 			// follow the error onto; and where that opening describes itself, the message says so, which is
 			// the same machinery the exclusions below rest on.
@@ -433,7 +417,7 @@ describe("a blob repeats the description of the opening it waited on, and of no 
 		let answer: Error | undefined = first;
 		try {
 			const storage = SqlSessionStorage.createOnFirstUse({ client: failingClient(client, () => answer) }, err =>
-				described(toError(err), err === first ? "THE FIRST OPENING" : "THE SECOND OPENING"),
+				described(toError(err), heldClientError(err) === first ? "THE FIRST OPENING" : "THE SECOND OPENING"),
 			);
 			// A control: while the store is not open, a blob's failure does carry the description of the
 			// opening it waited on, so the exclusions below can fail.
@@ -441,7 +425,7 @@ describe("a blob repeats the description of the opening it waited on, and of no 
 			expect(pending.error.message).toBe(`${blobFailure(storage, pending.hash)}: THE FIRST OPENING`);
 
 			answer = second;
-			expect((await rejection(storage.pendingOpen() ?? Promise.resolve())).message).toBe("the second opening");
+			expect(heldDriverText(await rejection(storage.pendingOpen() ?? Promise.resolve()))).toBe("the second opening");
 			// This opening runs the store's DDL: the store is open and has no pending open left.
 			answer = undefined;
 			await storage.pendingOpen();
@@ -450,7 +434,7 @@ describe("a blob repeats the description of the opening it waited on, and of no 
 			// The client hands the first opening's error back for a failure of its own, long afterwards.
 			answer = first;
 			const { error, hash } = await failedBlob(storage);
-			expect(error.cause).toBe(first);
+			expect(heldClientError(error.cause)).toBe(first);
 			expect(error.message).toBe(blobFailure(storage, hash));
 			expect(error.message).not.toContain("OPENING");
 			expect(error.message).not.toContain(SENTINEL);
@@ -501,7 +485,7 @@ describe("a blob repeats the description of the opening it waited on, and of no 
 			const error = await landing;
 			// Controls: the fourth opening did refuse with that object, and its words were there to be quoted.
 			expect(openings).toBe(4);
-			expect(error.cause).toBe(refusal);
+			expect(heldClientError(error.cause)).toBe(refusal);
 			expect(error.message).toBe(blobFailure(storage, hash));
 			expect(error.message).not.toContain("THE REFUSED OPENING");
 		} finally {
@@ -531,7 +515,7 @@ describe("a blob repeats the description of the opening it waited on, and of no 
 				// error: its describer returns it unchanged, so it describes nothing.
 				const storage = alwaysRefusing(refusal, toError);
 				const { error, hash } = await failedBlob(storage);
-				expect(error.cause).toBe(refusal);
+				expect(heldClientError(error.cause)).toBe(refusal);
 				expect(error.message).toBe(blobFailure(storage, hash));
 				expect(error.message).not.toContain(dsnFile);
 				expect(error.message).not.toContain(SENTINEL);
@@ -545,7 +529,7 @@ describe("a blob repeats the description of the opening it waited on, and of no 
 				expect(storage.pendingOpen()).toBeUndefined();
 				answer = refusal;
 				const { error, hash } = await failedBlob(storage);
-				expect(error.cause).toBe(refusal);
+				expect(heldClientError(error.cause)).toBe(refusal);
 				expect(error.message).toBe(blobFailure(storage, hash));
 				expect(error.message).not.toContain(dsnFile);
 				expect(error.message).not.toContain(SENTINEL);
@@ -628,16 +612,16 @@ describe("a blob repeats the description of the opening it waited on, and of no 
 					throw new Error("the sixth opening did not refuse");
 				},
 				async err => {
-					expect(err).toBe(sixthRefusal);
+					expect(heldClientError(err)).toBe(sixthRefusal);
 					return rejection(attempts()?.done ?? Promise.resolve());
 				},
 			);
 			await joined.promise;
 			sixth.reject(sixthRefusal);
 			const error = await landing;
-			expect(await other).toBe(seventhRefusal);
+			expect(heldClientError(await other)).toBe(seventhRefusal);
 			expect(calls).toBe(7);
-			expect(error.cause).toBe(sixthRefusal);
+			expect(heldClientError(error.cause)).toBe(sixthRefusal);
 			expect(error.message).toBe(`${blobFailure(storage, hash)}: OPENING 6`);
 		}, 30_000);
 	}
@@ -655,9 +639,9 @@ describe("a blob repeats the description of the opening it waited on, and of no 
 					refusal,
 					describer === "returns the error itself" ? toError : err => described(toError(err), "DESCRIBED"),
 				);
-				expect(await rejection(storage.pendingOpen() ?? Promise.resolve())).toBe(refusal);
+				expect(heldClientError(await rejection(storage.pendingOpen() ?? Promise.resolve()))).toBe(refusal);
 				const { error, hash } = await failedBlob(storage);
-				expect(error.cause).toBe(refusal);
+				expect(heldClientError(error.cause)).toBe(refusal);
 				expect(error.message).toBe(
 					describer === "returns a description of it"
 						? `${blobFailure(storage, hash)}: DESCRIBED`
@@ -695,9 +679,10 @@ describe("a blob repeats the description of the opening it waited on, and of no 
 				const logged = loggedText();
 				let asked = 0;
 				const storage = alwaysRefusing(driver, err => {
-					expect(err).toBe(driver);
+					// The store hands its describer the client's value held; this describer hands back the value itself.
+					expect(heldClientError(err)).toBe(driver);
 					asked++;
-					return err;
+					return heldClientError(err);
 				});
 				const attempt = storage.pendingOpenAttempt();
 				expect(await rejectedWith(attempt?.done)).toBe(driver);
@@ -712,7 +697,7 @@ describe("a blob repeats the description of the opening it waited on, and of no 
 
 		it("takes a primitive a client rejected with, returned unchanged, as the refusal", async () => {
 			const driver = "the client refused";
-			const storage = alwaysRefusing(driver, err => err);
+			const storage = alwaysRefusing(driver, heldClientError);
 			const attempt = storage.pendingOpenAttempt();
 			expect(await rejectedWith(attempt?.done)).toBe(driver);
 			expect(attempt?.refusal).toBeUndefined();
@@ -728,9 +713,9 @@ describe("a blob repeats the description of the opening it waited on, and of no 
 			const logged = loggedText();
 			// Only a cast gets past the type here; a describer in JavaScript, or one that sets `words` later, needs none.
 			const storage = alwaysRefusing(refusal, err => described(toError(err), notText as unknown as string));
-			expect(await rejection(storage.pendingOpen() ?? Promise.resolve())).toBe(refusal);
+			expect(heldClientError(await rejection(storage.pendingOpen() ?? Promise.resolve()))).toBe(refusal);
 			const { error, hash } = await failedBlob(storage);
-			expect(error.cause).toBe(refusal);
+			expect(heldClientError(error.cause)).toBe(refusal);
 			expect(error.message).toBe(blobFailure(storage, hash));
 			expect(logged()).not.toContain(DRIVER_ONLY);
 		}, 30_000);

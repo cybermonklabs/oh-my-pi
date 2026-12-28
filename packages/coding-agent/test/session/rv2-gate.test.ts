@@ -53,7 +53,22 @@ async function settle(run: () => Promise<unknown>): Promise<string | null> {
 		await run();
 		return null;
 	} catch (error) {
-		return `${(error as Error)?.name}: ${String((error as Error)?.message ?? error).slice(0, 140)}`;
+		// A client's error reaches the caller held (`SqlDriverError`): its own text, which a row may name, is the
+		// held error's `driverError`, in no message; it is added here after the message, marked as held.
+		const heldIn = (at: unknown, depth: number): string | undefined => {
+			if (!(at instanceof Error) || depth > 6) return undefined;
+			const driver = Reflect.get(at, "driverError");
+			if (driver instanceof Error) return driver.message;
+			const inner = at instanceof AggregateError ? at.errors : [];
+			for (const each of [at.cause, ...inner]) {
+				const found = heldIn(each, depth + 1);
+				if (found !== undefined) return found;
+			}
+			return undefined;
+		};
+		const text = heldIn(error, 0);
+		const held = text === undefined ? "" : ` [held: ${text}]`;
+		return `${(error as Error)?.name}: ${String((error as Error)?.message ?? error).slice(0, 140)}${held}`;
 	}
 }
 

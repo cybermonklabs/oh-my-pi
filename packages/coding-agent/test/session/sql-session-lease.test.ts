@@ -23,6 +23,7 @@ import {
 	type SqlSessionStorageTransaction,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { SQL } from "bun";
+import { heldDriverText } from "../helpers/driver-text";
 import { dropSessionStoreTables } from "../helpers/sql-session-storage";
 import {
 	type GatedClient,
@@ -982,14 +983,21 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				const started = performance.now();
 				const outcome = await storage.writeText(file, transcript(ID, "while the row is locked")).then(
 					() => "written",
-					(err: unknown) => String(err),
+					(err: unknown) => err,
 				);
 				const elapsedMs = performance.now() - started;
 				clearTimeout(timer);
 				letGo();
 				await holding;
-				expect({ outcome, withinTheConnectionsTimeout: elapsedMs < 4000 }).toEqual({
-					outcome: expect.stringContaining("lock timeout"),
+				// The server's refusal reaches the caller held: the error prints the client's codes alone (55P03, a
+				// lock not available), and the server's own words are kept as the held error's `driverError`.
+				expect({
+					outcome: String(outcome),
+					words: outcome instanceof Error ? heldDriverText(outcome) : undefined,
+					withinTheConnectionsTimeout: elapsedMs < 4000,
+				}).toEqual({
+					outcome: "SqlDriverError: SQL client error ERR_POSTGRES_SERVER_ERROR 55P03",
+					words: expect.stringContaining("lock timeout"),
 					withinTheConnectionsTimeout: true,
 				});
 				release?.();

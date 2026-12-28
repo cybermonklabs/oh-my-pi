@@ -32,6 +32,7 @@ import {
 	readStoredParts,
 	readStoredSession,
 } from "../helpers/sql-session-storage";
+import { heldDriverText } from "../helpers/driver-text";
 import { POSTGRES_TRANSACTION_POOLER, reserveWrapped } from "./sql-session-lease-fixture";
 
 type SqlClient = InstanceType<typeof SQL>;
@@ -548,9 +549,14 @@ for (const { adapter, url } of BACKENDS) {
 			const before = storage.statSync(path).mtimeMs;
 
 			refuse.next = true;
-			await expect(
-				storage.updateSessionTitle(path, { title: "Lost", source: "user", updatedAt: "t2" }),
-			).rejects.toThrow("title write refused before its commit");
+			// The client's refusal reaches the caller held: its own text is kept as the held error's `driverError`.
+			const refused = await storage
+				.updateSessionTitle(path, { title: "Lost", source: "user", updatedAt: "t2" })
+				.then(
+					() => undefined,
+					(err: unknown) => err,
+				);
+			expect(heldDriverText(refused)).toBe("title write refused before its commit");
 			const afterFailure = {
 				local: await titlesOf(storage, path),
 				peer: await titlesOf(peer, path),

@@ -31,6 +31,7 @@ import {
 import { getAgentDir, getBlobsDir, logger, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { SQL } from "bun";
+import { heldClientError, heldDriverText } from "../helpers/driver-text";
 import {
 	type GatedClient,
 	gatedClient,
@@ -2586,15 +2587,17 @@ describe("session blobs in the SQL session storage", () => {
 			// A replacing rename whose every attempt meets a destination created after its read: the collision is
 			// injected into each attempt's UPDATE (T4 above is the real one). After as many attempts as a
 			// deadlock's retry (5), the rename rejects with SessionRenameRaceError, the last collision its cause,
-			// and nothing changed.
+			// and nothing changed. The collision reaches the store as the client's errors do, held: the cause's
+			// message is the client's codes alone, and it keeps the client's own error as `driverError`.
 			it("rejects with SessionRenameRaceError, changing nothing, a rename whose every attempt meets a new destination", async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
 				const renameRow = new RegExp(`^UPDATE \\S*\\b${db.table} SET path\\b`);
 				let collisions = 0;
+				let lastCollision: Error | undefined;
 				const collide = (query: string): void => {
 					if (!renameRow.test(query)) return;
 					collisions++;
-					throw Object.assign(
+					lastCollision = Object.assign(
 						new Error("Duplicate entry (injected)"),
 						{
 							mysql: { errno: 1062 },
@@ -2602,6 +2605,7 @@ describe("session blobs in the SQL session storage", () => {
 							sqlite: { code: "SQLITE_CONSTRAINT_PRIMARYKEY" },
 						}[adapter],
 					);
+					throw lastCollision;
 				};
 				const collided = (transaction: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
 					unsafe(query, values) {
@@ -2628,17 +2632,27 @@ describe("session blobs in the SQL session storage", () => {
 				await renamer.drain();
 
 				const error = await rejection(renamer.rename(src, dst));
+				const cause = error instanceof Error ? error.cause : undefined;
 				expect({
 					name: error instanceof Error ? error.name : undefined,
 					raced: error instanceof SessionRenameRaceError ? [error.src, error.dst, error.attempts] : undefined,
-					cause: error instanceof Error && error.cause instanceof Error ? error.cause.message : undefined,
+					cause: cause instanceof Error ? cause.message : undefined,
+					causeHoldsLastCollision: cause instanceof Error && heldClientError(cause) === lastCollision,
+					causeWords: cause instanceof Error ? heldDriverText(cause) : undefined,
 					collisions,
 					paths: await db.paths(),
 					src: (await db.row(src))?.content,
 				}).toEqual({
 					name: "SessionRenameRaceError",
 					raced: [src, dst, 5],
-					cause: "Duplicate entry (injected)",
+					// MySQL's injected collision carries its error number alone, which is no code the message names.
+					cause: {
+						mysql: "SQL client error with no code",
+						postgres: "SQL client error 23505",
+						sqlite: "SQL client error SQLITE_CONSTRAINT_PRIMARYKEY",
+					}[adapter],
+					causeHoldsLastCollision: true,
+					causeWords: "Duplicate entry (injected)",
 					collisions: 5,
 					paths: [src],
 					src: content,

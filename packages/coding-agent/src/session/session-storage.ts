@@ -425,41 +425,90 @@ export const DRIVER_CODE_RE = /^[A-Z][0-9A-Z_]{0,63}$/;
  * them prints a field that is not enumerable. So an error with this one in its chain prints the codes and
  * none of the client's words, while code that asks for the client's error by name still gets it whole.
  *
- * `code`, `errno` (PostgreSQL's SQLSTATE, or MySQL's and SQLite's error number) and `sqlState` (MySQL's
- * SQLSTATE) keep the names the clients give them, so every classifier that reads those fields reads them
- * here unchanged. A classifier that must read the client's text uses {@link driverText}.
+ * `code`, `errno` (PostgreSQL's SQLSTATE, or MySQL's and SQLite's error number), `sqlState` (MySQL's
+ * SQLSTATE) and `severity` (PostgreSQL's `FATAL`, `ERROR`, ...) keep the names the clients give them, and
+ * the client's error's `cause` is kept, held the same way, so every classifier that reads those fields or
+ * walks the chain reads them here unchanged. A classifier that must read the client's text uses
+ * {@link driverText}.
  */
 export class SqlDriverError extends Error {
 	declare readonly code?: string;
 	declare readonly errno?: string | number;
 	declare readonly sqlState?: string;
+	declare readonly severity?: string;
 	/** The client's error as it was thrown; not enumerable, so no printer of this error prints it. */
 	declare readonly driverError: unknown;
 
-	constructor(driverError: unknown) {
-		const fields = driverCodes(driverError);
+	/**
+	 * `ours` is an error this repository threw that the client hands back as the cause of its own (Bun's
+	 * transaction rejects with its rollback's error, whose cause is the callback's): it stays as it is.
+	 */
+	constructor(driverError: unknown, ours?: unknown, depth = 0) {
+		const { cause, ...fields } = driverCodes(driverError);
 		const sqlstate = typeof fields.errno === "string" ? fields.errno : fields.sqlState;
 		const labels = [fields.code, sqlstate].filter(label => label !== undefined).join(" ");
-		super(labels ? `SQL client error ${labels}` : "SQL client error with no code");
+		// Held as deep as a classifier reads a chain (four), and no deeper: a cause past that is dropped, not kept raw.
+		const held =
+			cause === undefined || depth >= 4
+				? undefined
+				: cause === ours
+					? cause
+					: SqlDriverError.of(cause, ours, depth + 1);
+		super(
+			labels ? `SQL client error ${labels}` : "SQL client error with no code",
+			held === undefined ? undefined : { cause: held },
+		);
 		this.name = "SqlDriverError";
 		Object.assign(this, fields);
 		Object.defineProperty(this, "driverError", { value: driverError, enumerable: false });
 	}
 
-	/** `error` as a {@link SqlDriverError}: itself when it is one already, else one that holds it. */
-	static of(error: unknown): SqlDriverError {
-		return error instanceof SqlDriverError ? error : new SqlDriverError(error);
+	/**
+	 * `error` held: itself when it is held already; for an `AggregateError`, an `AggregateError` of its errors
+	 * held one by one, with it as its `driverError`, since a classifier reads every error of one; else a
+	 * {@link SqlDriverError} that holds it.
+	 */
+	static of(error: unknown, ours?: unknown, depth = 0): Error & SqlDriverCodes {
+		if (error instanceof SqlDriverError || heldAggregates.has(error as object)) return error as Error;
+		if (error instanceof AggregateError && depth < 4) {
+			let inner: unknown[];
+			try {
+				inner = Array.isArray(error.errors) ? error.errors : [];
+			} catch {
+				inner = [];
+			}
+			const held = new AggregateError(
+				inner.map(each => (each === ours ? each : SqlDriverError.of(each, ours, depth + 1))),
+				`SQL client errors (${inner.length})`,
+			);
+			Object.defineProperty(held, "driverError", { value: error, enumerable: false });
+			heldAggregates.add(held);
+			return held;
+		}
+		return new SqlDriverError(error, ours, depth);
 	}
 }
 
+/** The code fields a held client error keeps (see {@link SqlDriverError}). */
+export interface SqlDriverCodes {
+	readonly code?: string;
+	readonly errno?: string | number;
+	readonly sqlState?: string;
+	readonly severity?: string;
+}
+
+/** The `AggregateError`s {@link SqlDriverError.of} made, each of a client's `AggregateError`. */
+const heldAggregates = new WeakSet<object>();
+
 /**
- * The code fields of a client's error that have the shape of one: a `code` that reads as an identifier, an
- * `errno` that is a number or a SQLSTATE, a `sqlState` that is a SQLSTATE. Any object is read (an error of
- * another realm, a wrapped client's own error type), each field once, and a field that throws on reading is
- * one it does not have.
+ * The code fields of a client's error that have the shape of one: a `code` that reads as an identifier or a
+ * SQLSTATE, an `errno` that is a number or a SQLSTATE, a `sqlState` that is a SQLSTATE, a `severity` of
+ * upper-case letters alone; and its `cause`, if it has one. Only an `Error` is read, as every classifier here
+ * reads only an `Error`, so a value a client rejects with classifies held as it did bare; each field is read
+ * once, and a field that throws on reading is one it does not have.
  */
-function driverCodes(error: unknown): { code?: string; errno?: string | number; sqlState?: string } {
-	if ((typeof error !== "object" && typeof error !== "function") || error === null) return {};
+function driverCodes(error: unknown): SqlDriverCodes & { cause?: unknown } {
+	if (!(error instanceof Error)) return {};
 	const field = (name: string): unknown => {
 		try {
 			return Reflect.get(error, name);
@@ -470,22 +519,31 @@ function driverCodes(error: unknown): { code?: string; errno?: string | number; 
 	const code = field("code");
 	const errno = field("errno");
 	const sqlState = field("sqlState");
+	const severity = field("severity");
+	const cause = field("cause");
 	return {
-		...(typeof code === "string" && DRIVER_CODE_RE.test(code) ? { code } : {}),
+		...(typeof code === "string" && (DRIVER_CODE_RE.test(code) || SQLSTATE_RE.test(code)) ? { code } : {}),
 		...(typeof errno === "number" || (typeof errno === "string" && SQLSTATE_RE.test(errno)) ? { errno } : {}),
 		...(typeof sqlState === "string" && SQLSTATE_RE.test(sqlState) ? { sqlState } : {}),
+		...(typeof severity === "string" && /^[A-Z]{1,16}$/.test(severity) ? { severity } : {}),
+		...(cause !== undefined && cause !== null ? { cause } : {}),
 	};
 }
 
 /**
  * The text of a database client's error, for the few classifiers that must read it (PgBouncer's refusals
- * share one SQLSTATE and differ only in it): the held error's own message for a {@link SqlDriverError}, else
- * `error`'s. For a classifier only, never for a message or a log.
+ * share one SQLSTATE and differ only in it): the held error's own message for a held error, else `error`'s;
+ * "" for a message that cannot be read. For a classifier only, never for a message or a log.
  */
 export function driverText(error: Error): string {
-	if (!(error instanceof SqlDriverError)) return error.message;
-	const held = error.driverError;
-	return held instanceof Error ? held.message : String(held);
+	const held =
+		error instanceof SqlDriverError || heldAggregates.has(error) ? Reflect.get(error, "driverError") : error;
+	try {
+		const message: unknown = typeof held === "object" && held !== null ? Reflect.get(held, "message") : held;
+		return typeof message === "string" ? message : "";
+	} catch {
+		return "";
+	}
 }
 
 /**
