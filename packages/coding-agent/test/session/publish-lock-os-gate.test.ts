@@ -21,6 +21,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { FileLock as NativeFileLock } from "@oh-my-pi/pi-natives";
 import { FileSessionStorage, SessionLockError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import { startNativeLockHolder } from "../helpers/native-lock-holder";
 
 /** Mirrors the OS-gate sidecar derived in `#withPublishLock`. */
@@ -118,5 +119,123 @@ describe("publish lock OS gate", () => {
 			expect(fs.readFileSync(sessionPath, "utf8")).toBe("original\n");
 		},
 		10_000,
+	);
+});
+
+// A directory that refuses new entries cannot take an absent gate file; the journal there carries the OS gate
+// instead. A permission check means nothing to root, and Windows gates with a named mutex.
+const noDirectoryRefusal = process.platform === "win32" || process.getuid?.() === 0;
+
+describe.skipIf(noDirectoryRefusal)("publish lock OS gate beside a journal", () => {
+	let tempDir: string;
+
+	beforeEach(async () => {
+		tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), "omp-journal-gate-"));
+	});
+
+	afterEach(async () => {
+		vi.restoreAllMocks();
+		fs.chmodSync(tempDir, 0o755);
+		await fsp.rm(tempDir, { recursive: true, force: true });
+	});
+
+	function gateFileOf(sessionPath: string): string {
+		return osGatePath(path.join(path.dirname(sessionPath), `.${path.basename(sessionPath)}.lock`));
+	}
+
+	/** A journal holding `content`, with or without its gate file, in a directory then made read-only. */
+	function readOnlyJournal(content: string, withGateFile: boolean): string {
+		const sessionPath = path.join(tempDir, "session.jsonl");
+		fs.writeFileSync(sessionPath, content, { mode: 0o600 });
+		if (withGateFile) fs.writeFileSync(gateFileOf(sessionPath), "", { mode: 0o600 });
+		fs.chmodSync(tempDir, 0o555);
+		expect(fs.existsSync(gateFileOf(sessionPath))).toBe(withGateFile);
+		expect(() => fs.accessSync(tempDir, fs.constants.W_OK)).toThrow();
+		return sessionPath;
+	}
+
+	const before = { title: "Before", updatedAt: "2026-01-01T00:00:00.000Z" };
+	const after = { title: "After", updatedAt: "2026-01-02T00:00:00.000Z" };
+	const body = '{"type":"session","id":"title-probe"}\n';
+
+	for (const withGateFile of [true, false]) {
+		it(`writes a title in place in a read-only directory (gate file present: ${withGateFile})`, async () => {
+			const sessionPath = readOnlyJournal(serializeTitleSlot(before) + body, withGateFile);
+			await new FileSessionStorage().updateSessionTitle(sessionPath, after);
+			expect(fs.readFileSync(sessionPath, "utf8")).toBe(serializeTitleSlot(after) + body);
+		});
+
+		it(`appends to the journal in a read-only directory (gate file present: ${withGateFile})`, async () => {
+			const sessionPath = readOnlyJournal("before\n", withGateFile);
+			const writer = new FileSessionStorage().openWriter(sessionPath);
+			try {
+				await writer.append("after\n");
+			} finally {
+				await writer.close();
+			}
+			expect(fs.readFileSync(sessionPath, "utf8")).toBe("before\nafter\n");
+		});
+	}
+
+	it("holds the journal's lock while it writes a title there", async () => {
+		const sessionPath = readOnlyJournal(serializeTitleSlot(before) + body, false);
+		const realOpenSync = fs.openSync;
+		const competitorWon: boolean[] = [];
+		vi.spyOn(fs, "openSync").mockImplementation(((target: fs.PathLike, ...rest: unknown[]) => {
+			if (target === sessionPath && rest[0] === "r+") {
+				// A second writer in this directory claims the same lock here.
+				const competitor = NativeFileLock.tryAcquire(sessionPath);
+				competitorWon.push(competitor.acquired);
+				competitor.release();
+			}
+			return (realOpenSync as (...args: unknown[]) => number)(target, ...rest);
+		}) as typeof fs.openSync);
+		await new FileSessionStorage().updateSessionTitle(sessionPath, after);
+		expect(competitorWon).toEqual([false]);
+		expect(fs.readFileSync(sessionPath, "utf8")).toBe(serializeTitleSlot(after) + body);
+	});
+
+	it("refuses a second writer while another holds the journal's lock", async () => {
+		const sessionPath = readOnlyJournal(serializeTitleSlot(before) + body, false);
+		const storage = new FileSessionStorage();
+		const writer = storage.openWriter(sessionPath);
+		const appendSync = writer.appendSync?.bind(writer);
+		if (!appendSync) throw new Error("File writer must expose appendSync");
+		const first = NativeFileLock.tryAcquire(sessionPath);
+		expect(first.acquired).toBe(true);
+		try {
+			await expect(storage.updateSessionTitle(sessionPath, after)).rejects.toBeInstanceOf(SessionLockError);
+			expect(() => appendSync("lost\n")).toThrow(SessionLockError);
+		} finally {
+			first.release();
+		}
+		await expect(writer.close()).rejects.toBeInstanceOf(SessionLockError);
+		expect(fs.readFileSync(sessionPath, "utf8")).toBe(serializeTitleSlot(before) + body);
+		// Once the first writer lets go, the second one's write lands.
+		await storage.updateSessionTitle(sessionPath, after);
+		expect(fs.readFileSync(sessionPath, "utf8")).toBe(serializeTitleSlot(after) + body);
+	});
+
+	// A writer that took the journal's lock while the directory refused the gate file can still be writing when the
+	// directory takes new entries again; a writer that then creates the gate file must wait for it.
+	it.skipIf(process.platform === "android")(
+		"refuses a writer on a new gate file while another still holds the journal's lock",
+		() => {
+			const storage = new FileSessionStorage();
+			const sessionPath = path.join(tempDir, "session.jsonl");
+			fs.writeFileSync(sessionPath, "original\n", { mode: 0o600 });
+			expect(fs.existsSync(gateFileOf(sessionPath))).toBe(false);
+			const first = NativeFileLock.tryAcquire(sessionPath);
+			expect(first.acquired).toBe(true);
+			try {
+				expect(() => storage.writeTextSync(sessionPath, "B-content\n")).toThrow(SessionLockError);
+				expect(fs.existsSync(gateFileOf(sessionPath))).toBe(true);
+			} finally {
+				first.release();
+			}
+			expect(fs.readFileSync(sessionPath, "utf8")).toBe("original\n");
+			storage.writeTextSync(sessionPath, "B-content\n");
+			expect(fs.readFileSync(sessionPath, "utf8")).toBe("B-content\n");
+		},
 	);
 });
