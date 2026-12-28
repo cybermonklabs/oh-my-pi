@@ -22,6 +22,7 @@ switch (process.argv[2]) {
 	case "pendingWork": {
 		const dir = TempDir.createSync("@pi-ledger-exit-");
 		const authStorage = await AuthStorage.create(dir.join("auth.db"));
+		let backgroundJobs: number;
 		try {
 			const { session } = await createAgentSession({
 				cwd: dir.path(),
@@ -41,7 +42,7 @@ switch (process.argv[2]) {
 				skipPythonPreflight: true,
 			});
 			try {
-				process.stdout.write(`ready:${session.pendingWork().backgroundJobs}\n`);
+				backgroundJobs = session.pendingWork().backgroundJobs;
 			} finally {
 				await session.dispose();
 			}
@@ -49,6 +50,8 @@ switch (process.argv[2]) {
 			authStorage.close();
 			dir.removeSync();
 		}
+		// The parent measures natural exit after the fixture's application work has finished.
+		process.stdout.write(`ready:${backgroundJobs}\n`);
 		break;
 	}
 	default:
