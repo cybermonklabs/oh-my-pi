@@ -952,12 +952,13 @@ export interface PendingWork {
 	/**
 	 * Work runs now: a turn or its tail, a job result waiting for its turn, a compaction, a side turn, an advisor review,
 	 * a user command, a timer callback, a model request in flight, a session's teardown.
+	 * The top-level session also stays busy during daemon discovery and while its service inventory is unknown.
 	 */
 	turnRunning: boolean;
 	/**
-	 * Running background jobs, live subagent worker threads, and live services: for the top-level session every
-	 * service of the daemon on this machine, whoever owns or holds it; for any other session the services it owns or
-	 * holds on its lease.
+	 * Running background jobs, live subagent worker threads, and live project services. The top-level session counts
+	 * every live project service on the local daemon, including surviving services and those opened after startup.
+	 * Each other session counts services it owns or holds on its lease.
 	 */
 	backgroundJobs: number;
 	/**
