@@ -1490,6 +1490,17 @@ export function powerAssertionOptions(mode: "off" | "idle" | "display" | "system
 	};
 }
 
+/** Whether `refreshed` describes the same selector differently: limits, input, reasoning or thinking controls. */
+function describesDifferently(current: Model, refreshed: Model): boolean {
+	return (
+		refreshed.contextWindow !== current.contextWindow ||
+		refreshed.maxTokens !== current.maxTokens ||
+		refreshed.reasoning !== current.reasoning ||
+		refreshed.input.join() !== current.input.join() ||
+		!Bun.deepEquals(refreshed.thinking, current.thinking)
+	);
+}
+
 /**
  * Snapshot a live subagent for `/dump all`: registry status/heartbeat, the
  * partial assistant message still streaming (never persisted until
@@ -25227,7 +25238,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * discovery; the bundled base entry still carries the full long-context
 	 * window, so a fresh session runs with the 1.05M window that contradicts the
 	 * 400K catalog value until the user re-selects the same model. Re-look-up the
-	 * active selector post-discovery and, when its context window changed, fold
+	 * active selector post-discovery and, when its description changed (context
+	 * window, output limit, input types, reasoning, effort levels), fold
 	 * the refreshed spec into the live model. Same selector, so this is a metadata
 	 * refresh with no provider-session reset; reconcile model-dependent tools and
 	 * append-only state before `model_changed` notifies the status line and RPC
@@ -25248,9 +25260,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			formatModelStringWithRouting(this.#requestedModel) === formatModelStringWithRouting(requestedAtStartup)
 		) {
 			const refreshedRequested = this.#refitModelMetadata(this.#requestedModel);
-			if (refreshedRequested.contextWindow !== this.#requestedModel.contextWindow) {
-				this.#requestedModel = refreshedRequested;
-			}
+			if (describesDifferently(this.#requestedModel, refreshedRequested)) this.#requestedModel = refreshedRequested;
 		}
 		const current = this.model;
 		if (
@@ -25261,7 +25271,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return;
 		}
 		const refreshed = this.#refitModelMetadata(current);
-		if (refreshed.contextWindow === current.contextWindow || !this.agent.refitModel(refreshed)) return;
+		if (!describesDifferently(current, refreshed) || !this.agent.refitModel(refreshed)) return;
 		await this.#reconcileModelDependentState(refreshed);
 		if (this.#isDisposed) return;
 		this.#emit({ type: "model_changed" });

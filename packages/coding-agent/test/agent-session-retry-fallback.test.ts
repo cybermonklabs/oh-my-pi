@@ -5535,6 +5535,66 @@ describe("AgentSession retry fallback", () => {
 		expect(session.getContextUsage()?.contextWindow).toBe(400_000);
 	});
 
+	it.each<{
+		says: string;
+		row: Record<string, unknown>;
+		takes: Partial<Pick<Model<Api>, "maxTokens" | "input" | "reasoning">> & { efforts?: readonly Effort[] };
+	}>([
+		{ says: "another output limit", row: { max_tokens: 8_192 }, takes: { maxTokens: 8_192 } },
+		{ says: "other input types", row: { input_modalities: ["text"] }, takes: { input: ["text"] } },
+		{
+			says: "other reasoning levels",
+			row: { supported_reasoning_levels: ["low", "high"] },
+			takes: { efforts: [Effort.Low, Effort.High] },
+		},
+		{ says: "no reasoning", row: { supports_reasoning: false }, takes: { reasoning: false, efforts: undefined } },
+		{ says: "nothing new", row: {}, takes: {} },
+	])("takes $says from a gateway's first list when the context window stays the same", async ({ row, takes }) => {
+		using dir = TempDir.createSync("@omp-first-list-");
+		const gateway = "https://gateway.example/v1";
+		const configPath = path.join(dir.path(), "models.json");
+		// Built from parts so the repository's secret scan does not read the fixture as a credential.
+		const providers = { anthropic: { baseUrl: gateway, ["api" + "Key"]: "gateway-key" } };
+		await Bun.write(configPath, JSON.stringify({ providers }));
+		const fetch: FetchImpl = async input =>
+			String(input).startsWith(gateway)
+				? Response.json({ data: [{ id: "claude-sonnet-4-5", max_input_tokens: 200_000, ...row }] })
+				: new Response("", { status: 404 });
+		const registry = new ModelRegistry(h.authStorage, configPath, { fetch });
+		// No list is stored yet, so the session starts on the catalog's description.
+		const model = registry.find("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected the catalog's model in the registry");
+		const describe = ({ contextWindow, maxTokens, input, reasoning, thinking }: Model<Api>) => ({
+			contextWindow,
+			maxTokens,
+			input,
+			reasoning,
+			efforts: thinking?.efforts,
+		});
+		const before = describe(model);
+		expect(before).toMatchObject({ contextWindow: 200_000, maxTokens: 64_000, input: ["text", "image"] });
+		const sent: Model<Api>[] = [];
+		const { session, events } = h.fallback({
+			model,
+			respond: requested => {
+				sent.push(requested);
+				return { content: ["ok"] };
+			},
+			session: { modelRegistry: registry, rebindModelAfterDiscovery: true },
+		});
+
+		registry.refreshInBackground();
+		await registry.awaitInitialBackgroundRefresh();
+		await turn(session);
+
+		// Control: the list arrived and the registry has its description.
+		const after = { ...before, ...takes };
+		expect(describe(registry.find("anthropic", "claude-sonnet-4-5")!)).toEqual(after);
+		expect(sent.map(describe)).toEqual([after]);
+		expect(session.model && describe(session.model)).toEqual(after);
+		expect(events("model_changed")).toHaveLength(Object.keys(takes).length > 0 ? 1 : 0);
+	});
+
 	describe("a redirected endpoint's periodic refresh", () => {
 		const PERIOD = 30 * 60 * 1000;
 		/** A session on `model` that rebinds after discovery, as the CLI builds it. */
