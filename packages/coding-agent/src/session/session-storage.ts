@@ -405,6 +405,89 @@ function sqlStoreErrorIn(error: unknown, depth: number): boolean {
 	return sqlStoreErrorIn(error.cause, depth + 1);
 }
 
+/** Five digits or upper-case letters: the SQL standard's SQLSTATE, which PostgreSQL and MySQL both send. */
+export const SQLSTATE_RE = /^[0-9A-Z]{5}$/;
+
+/**
+ * The shape of a driver's error code (`ERR_POSTGRES_CONNECTION_REFUSED`, `ERR_MYSQL_SERVER_ERROR`,
+ * `SQLITE_BUSY`): an upper-case identifier, nothing a sentence or a URL can pass as.
+ */
+export const DRIVER_CODE_RE = /^[A-Z][0-9A-Z_]{0,63}$/;
+
+/**
+ * A database client's error as this repository hands it on: its code and its SQLSTATE fields, each only when it
+ * has the shape of one, and a message made of those alone; the client's own error is kept as `driverError`,
+ * which is NOT enumerable.
+ *
+ * A driver's, a pooler's or a wrapped client's text can quote the connection string it tried, password and
+ * all, and every printer of an error prints its cause chain: `Bun.inspect` (and so `console.error` and
+ * `fatal`) and the logger's serialiser print each error's message, stack, enumerable fields and cause. None of
+ * them prints a field that is not enumerable. So an error with this one in its chain prints the codes and
+ * none of the client's words, while code that asks for the client's error by name still gets it whole.
+ *
+ * `code`, `errno` (PostgreSQL's SQLSTATE, or MySQL's and SQLite's error number) and `sqlState` (MySQL's
+ * SQLSTATE) keep the names the clients give them, so every classifier that reads those fields reads them
+ * here unchanged. A classifier that must read the client's text uses {@link driverText}.
+ */
+export class SqlDriverError extends Error {
+	declare readonly code?: string;
+	declare readonly errno?: string | number;
+	declare readonly sqlState?: string;
+	/** The client's error as it was thrown; not enumerable, so no printer of this error prints it. */
+	declare readonly driverError: unknown;
+
+	constructor(driverError: unknown) {
+		const fields = driverCodes(driverError);
+		const sqlstate = typeof fields.errno === "string" ? fields.errno : fields.sqlState;
+		const labels = [fields.code, sqlstate].filter(label => label !== undefined).join(" ");
+		super(labels ? `SQL client error ${labels}` : "SQL client error with no code");
+		this.name = "SqlDriverError";
+		Object.assign(this, fields);
+		Object.defineProperty(this, "driverError", { value: driverError, enumerable: false });
+	}
+
+	/** `error` as a {@link SqlDriverError}: itself when it is one already, else one that holds it. */
+	static of(error: unknown): SqlDriverError {
+		return error instanceof SqlDriverError ? error : new SqlDriverError(error);
+	}
+}
+
+/**
+ * The code fields of a client's error that have the shape of one: a `code` that reads as an identifier, an
+ * `errno` that is a number or a SQLSTATE, a `sqlState` that is a SQLSTATE. Any object is read (an error of
+ * another realm, a wrapped client's own error type), each field once, and a field that throws on reading is
+ * one it does not have.
+ */
+function driverCodes(error: unknown): { code?: string; errno?: string | number; sqlState?: string } {
+	if ((typeof error !== "object" && typeof error !== "function") || error === null) return {};
+	const field = (name: string): unknown => {
+		try {
+			return Reflect.get(error, name);
+		} catch {
+			return undefined;
+		}
+	};
+	const code = field("code");
+	const errno = field("errno");
+	const sqlState = field("sqlState");
+	return {
+		...(typeof code === "string" && DRIVER_CODE_RE.test(code) ? { code } : {}),
+		...(typeof errno === "number" || (typeof errno === "string" && SQLSTATE_RE.test(errno)) ? { errno } : {}),
+		...(typeof sqlState === "string" && SQLSTATE_RE.test(sqlState) ? { sqlState } : {}),
+	};
+}
+
+/**
+ * The text of a database client's error, for the few classifiers that must read it (PgBouncer's refusals
+ * share one SQLSTATE and differ only in it): the held error's own message for a {@link SqlDriverError}, else
+ * `error`'s. For a classifier only, never for a message or a log.
+ */
+export function driverText(error: Error): string {
+	if (!(error instanceof SqlDriverError)) return error.message;
+	const held = error.driverError;
+	return held instanceof Error ? held.message : String(held);
+}
+
 /**
  * Whether `error` is a refusal that ends when the store comes back (a full disk, a store that is down,
  * busy or read-only for now), so a later write that lands on the same store is the time to try again.
@@ -433,7 +516,7 @@ function refusalOf(error: unknown, depth: number): StoreRefusal | undefined {
 function pgSqlStateRefusal(error: Error): boolean {
 	const { errno } = error as { errno?: unknown };
 	if (typeof errno !== "string") return false;
-	if (errno === "08P01") return isPgBouncerRefusal(error.message);
+	if (errno === "08P01") return isPgBouncerRefusal(driverText(error));
 	return Object.hasOwn(STORE_REFUSED_SQLSTATES, errno);
 }
 

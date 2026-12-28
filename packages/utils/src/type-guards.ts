@@ -28,20 +28,12 @@ export function asRecord(value: unknown): Record<string, unknown> | null {
 	return isRecord(value) ? value : null;
 }
 
-/**
- * Whether `value` is a native error, from this realm or another (a `node:vm` context, a worker): the
- * engine's `Error.isError` where it has one, else an `Error` instance that also brands as one. A plain
- * `instanceof Error` misses an error made in another realm, whose `Error` is another constructor.
- */
-export function isError(value: unknown): value is Error {
-	return (
-		Error.isError?.(value) ?? (value instanceof Error && Object.prototype.toString.call(value) === "[object Error]")
-	);
-}
-
 export function toError(value: unknown): Error {
 	try {
-		return isError(value) ? value : new Error(String(value));
+		const isError =
+			Error.isError?.(value) ??
+			(value instanceof Error && Object.prototype.toString.call(value) === "[object Error]");
+		return isError ? (value as Error) : new Error(String(value));
 	} catch {
 		return new Error("Thrown value cannot be converted to text", { cause: value });
 	}

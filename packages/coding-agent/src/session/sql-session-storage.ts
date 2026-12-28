@@ -4366,18 +4366,30 @@ class SqlBlobTier implements SessionBlobTier {
 				);
 				continue;
 			}
-			// The opening this blob's last try waited on, if it waited on one at all.
-			const held: { attempt?: SessionOpenAttempt } = {};
+			// The opening this blob's last try waited on, if it waited on one at all, and how many tries it took.
+			const held: { attempt?: SessionOpenAttempt; tries?: number } = {};
 			try {
 				await this.#landOne(hash, blob.data, blob.mimeType, held);
 				this.#failed.delete(hash);
 			} catch (err) {
-				const error = toError(err);
 				// Its words, and only if this is the refusal they were returned for: the try may have got
-				// past the open and failed at the insert, and that failure is not what they describe.
+				// past the open and failed at the insert, and that failure is not what they describe. The
+				// rejection is compared as it was thrown, never as `toError` remade it: a describer may give
+				// any error object, a Proxy among them, and a remade one is another object. The cause is then
+				// the error the describer gave, not a copy that lost its fields.
 				const refusal = held.attempt?.refusal;
-				const words = refusal !== undefined && refusal.error === error ? refusal.words : undefined;
-				this.#failed.set(hash, failure(hash, error, words));
+				const described = refusal !== undefined && refusal.error === err ? refusal : undefined;
+				const error = described?.error ?? toError(err);
+				const failed = failure(hash, error, described?.words);
+				this.#failed.set(hash, failed);
+				// The log says what the rejection says, and the codes under it; never the message of what it
+				// wraps, which is the driver's, a pooler's or a wrapped client's (see storeErrorFields).
+				logger.warn("Storing a session blob in the session database failed; the next write naming it tries again", {
+					hash,
+					bytes: blob.data.byteLength,
+					attempts: held.tries,
+					...storeErrorFields(failed),
+				});
 				if (this.#backend.repairsSpent(err)) spent = { hash, error };
 			}
 		}
@@ -4388,13 +4400,14 @@ class SqlBlobTier implements SessionBlobTier {
 	 * last try's error as the runner threw it, so {@link #landQueued} can ask
 	 * {@link SqlSessionStorageBackend.repairsSpent} about it. `held` is left
 	 * holding the opening the LAST try waited on, which is the try whose error
-	 * this throws (see {@link SqlSessionStorageBackend.awaitOpening}).
+	 * this throws (see {@link SqlSessionStorageBackend.awaitOpening}), and the
+	 * number of tries.
 	 */
 	async #landOne(
 		hash: string,
 		data: Buffer,
 		mimeType: string | undefined,
-		held: { attempt?: SessionOpenAttempt },
+		held: { attempt?: SessionOpenAttempt; tries?: number },
 	): Promise<void> {
 		// A row is never replaced by a later write, so bytes that do not hash to their key are kept out.
 		if (blobSha256(data) !== hash) {
@@ -4409,6 +4422,7 @@ class SqlBlobTier implements SessionBlobTier {
 			return;
 		}
 		for (let attempt = 1; ; attempt++) {
+			held.tries = attempt;
 			try {
 				const limit = await this.#backend.maxBlobBytes(held);
 				const added = await this.#backend.insertBlob(hash, data, mimeType, limit, held);
@@ -4430,12 +4444,6 @@ class SqlBlobTier implements SessionBlobTier {
 					await Bun.sleep(BLOB_RETRY_MS * 2 ** (attempt - 1));
 					continue;
 				}
-				logger.warn("Storing a session blob in the session database failed; the next write naming it tries again", {
-					hash,
-					bytes: data.byteLength,
-					attempts: attempt,
-					error: toError(err).message,
-				});
 				throw err;
 			}
 		}

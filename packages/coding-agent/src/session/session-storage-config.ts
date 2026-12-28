@@ -17,11 +17,12 @@
  * connection URL (the driver's own error embeds the string, so it is not
  * attached as a cause either), and a database that cannot be opened each
  * refuse in those terms; the last also names the driver's code and, when a
- * server answered, the SQLSTATE it answered with. There is no fallback to file
- * storage: a misconfigured `sql` refuses to start rather than quietly writing
- * sessions somewhere else. With `openOnFirstUse` (`omp --no-session`) every
- * refusal but the last still comes at once; the database is opened, and can
- * refuse, only when something first uses the store.
+ * server answered, the SQLSTATE it answered with, and keeps the driver's own
+ * error only where no printer reads it ({@link SqlDriverError}). There is no
+ * fallback to file storage: a misconfigured `sql` refuses to start rather than
+ * quietly writing sessions somewhere else. With `openOnFirstUse`
+ * (`omp --no-session`) every refusal but the last still comes at once; the
+ * database is opened, and can refuse, only when something first uses the store.
  */
 
 import * as path from "node:path";
@@ -29,13 +30,14 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { logger, postmortem, toError } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
 import { Settings } from "../config/settings";
-import { IndexedSessionStorage, type SessionOpenRefusal } from "./indexed-session-storage";
+import { IndexedSessionStorage, SessionOpenRefusal } from "./indexed-session-storage";
 import {
 	FileSessionStorage,
 	MemorySessionStorage,
 	type SessionStorage,
 	SessionLeaseLostError,
 	SessionWriteConflictError,
+	SqlDriverError,
 	sessionHeaderIdInPrefix,
 	sessionLeaseId,
 	setDefaultSessionStorage,
@@ -356,58 +358,32 @@ export async function resolveSessionStorage({
 /**
  * The refusal for a database that could not be opened: the variable or
  * setting and the path it named, the driver's code and, when a server
- * answered, its SQLSTATE; never the connection string.
+ * answered, its SQLSTATE; never the connection string, and never the driver's
+ * own sentence.
  *
- * It also writes the shorter description a store may repeat in a message of
- * its own, and RETURNS it beside the refusal ({@link SessionOpenRefusal}):
- * the same opening, with the code and the SQLSTATE as the identifiers they
- * are, and WITHOUT the driver's own sentence. That sentence is in the refusal
- * for whoever reads it — it is often the only account of why a server said no
- * — but it is the driver's, the pooler's or a wrapped client's words, and
- * such a text can quote the connection string it tried. The description is
- * built from what this module knows, never by cutting that sentence down.
+ * That sentence is the driver's, the pooler's or a wrapped client's words, and
+ * such a text can quote the connection string it tried, password and all; on a
+ * real server it names the login at least. So it is in no message: the code
+ * and the SQLSTATE already tell a refused connection, a login the server does
+ * not know and a password it rejects apart (Bun gives every server refusal one
+ * code, `ERR_POSTGRES_SERVER_ERROR` or `ERR_MYSQL_SERVER_ERROR`, and the
+ * SQLSTATE says which: 57P03 starting up, 53300 no connection slot left, 28P01
+ * a password it rejects). The driver's error is the refusal's cause, as a
+ * {@link SqlDriverError}, which holds it where no printer of a cause chain reads.
+ *
+ * The same sentence is the description a store may repeat in a message of its
+ * own, RETURNED beside the refusal ({@link SessionOpenRefusal}), so a first use
+ * is refused in the words a start-up is.
  */
 function openFailure(source: string, dsnFile: string, err: unknown): SessionOpenRefusal {
-	const error = toError(err);
-	const code = "code" in error ? error.code : undefined;
-	const labels = [code, serverSqlState(error)].filter(
-		(label): label is string => typeof label === "string" && label.length > 0,
-	);
-	const detail = labels.length > 0 ? `${error.message} (${labels.join(" ")})` : error.message;
+	const driver = SqlDriverError.of(err);
 	const opening = `${source} names ${dsnFile}, but the session database could not be opened`;
-	// A `code` is the driver's to set and nothing checks its shape, so only one that reads as an identifier
-	// goes in the description; a SQLSTATE is already checked against {@link SQLSTATE}.
-	const named = [typeof code === "string" && DRIVER_CODE.test(code) ? code : undefined, serverSqlState(error)]
-		.filter((label): label is string => label !== undefined)
-		.join(" ");
-	return {
-		error: new SessionStorageConfigError(`${opening}: ${detail}`, { cause: error }),
-		words: named.length > 0 ? `${opening} (${named})` : opening,
-	};
-}
-
-/** Five digits or upper-case letters: the SQL standard's SQLSTATE, which PostgreSQL and MySQL both send. */
-const SQLSTATE = /^[0-9A-Z]{5}$/;
-
-/**
- * The shape of a driver's error code (`ERR_POSTGRES_CONNECTION_REFUSED`,
- * `ERR_MYSQL_SERVER_ERROR`): an upper-case identifier, nothing a sentence or
- * a URL can pass as.
- */
-const DRIVER_CODE = /^[A-Z][0-9A-Z_]{0,63}$/;
-
-/**
- * The SQLSTATE a database server refused with, when the driver read one: Bun
- * keeps PostgreSQL's as `errno` and MySQL's as `sqlState`. Each driver gives
- * every server refusal one `code` (`ERR_POSTGRES_SERVER_ERROR`,
- * `ERR_MYSQL_SERVER_ERROR`), so the SQLSTATE is what tells a server that
- * refuses for now (PostgreSQL 57P03, starting up; 53300, no connection slot
- * left) from one that will keep refusing (28P01, a password it rejects).
- */
-function serverSqlState(error: Error): string | undefined {
-	const state =
-		error instanceof SQL.PostgresError ? error.errno : error instanceof SQL.MySQLError ? error.sqlState : undefined;
-	return state !== undefined && SQLSTATE.test(state) ? state : undefined;
+	// Only fields of an identifier's shape reach a SqlDriverError: a `code` the driver set to anything else,
+	// and a SQLSTATE field that is not five upper-case letters or digits, are not repeated.
+	const sqlstate = typeof driver.errno === "string" ? driver.errno : driver.sqlState;
+	const named = [driver.code, sqlstate].filter((label): label is string => label !== undefined).join(" ");
+	const words = named.length > 0 ? `${opening} (${named})` : opening;
+	return new SessionOpenRefusal(new SessionStorageConfigError(words, { cause: driver }), words);
 }
 
 /**

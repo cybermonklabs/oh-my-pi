@@ -15,7 +15,7 @@ import { SQL } from "bun";
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { runInNewContext } from "node:vm";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { SessionOpenAttempt, SessionOpenRefusal } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
+import { type SessionOpenAttempt, SessionOpenRefusal } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
 import { resolveSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage-config";
 import {
 	SqlSessionStorage,
@@ -27,6 +27,7 @@ import { refusingMysql, refusingPostgres, stopRefusingServers } from "../helpers
 
 const ID = "0196f0d2-6b1e-7c4a-9f3e-2d5a8b7c6e41";
 const FILE = `/sessions/p/2026-11-21T08-00-00-000Z_${ID}.jsonl`;
+const HEADER = `${JSON.stringify({ type: "session", id: ID })}\n`;
 const BLOB_FAILED = "Storing a session blob in the session database failed; the next write naming it tries again";
 let sequence = 0;
 
@@ -42,9 +43,21 @@ function blobLanding(tier: object): BlobLanding {
 	return { land: hashes => land.call(tier, hashes) };
 }
 
-/** The `error` field of a log call's context, as text; "" when it has none. */
-function contextError(context: unknown): string {
-	return context && typeof context === "object" && "error" in context ? String(context.error) : "";
+/** The `message` field of a log call's context, as text; "" when it has none. */
+function contextMessage(context: unknown): string {
+	return context && typeof context === "object" && "message" in context ? String(context.message) : "";
+}
+
+/**
+ * The message of the database client's own error that `error` keeps under it, as the `driverError` of an error
+ * in its cause chain; the instrument's control, so it throws when there is none rather than answering "".
+ */
+function heldDriverText(error: unknown): string {
+	for (let at = error, depth = 0; at instanceof Error && depth < 6; at = at.cause, depth++) {
+		const held: unknown = Reflect.get(at, "driverError");
+		if (held !== undefined) return toError(held).message;
+	}
+	throw new Error("no error in the chain holds the client's error");
 }
 
 afterEach(() => {
@@ -59,6 +72,34 @@ async function rejection(promise: Promise<unknown>): Promise<Error> {
 		return toError(err);
 	}
 	throw new Error("expected a rejection");
+}
+
+/** What `promise` rejected with, exactly as thrown (`rejection` makes it an Error); "opened" if it settled otherwise. */
+async function rejectedWith(promise: Promise<unknown> | undefined): Promise<unknown> {
+	try {
+		await promise;
+	} catch (err) {
+		return err;
+	}
+	return "opened";
+}
+
+/** A describer's description of one opening: the only kind of value a store repeats words from. */
+function described(error: Error, words: string): SessionOpenRefusal {
+	return new SessionOpenRefusal(error, words);
+}
+
+/** Every logger call and console warning or error from here on, as one text a planted string can be looked for in. */
+function loggedText(): () => string {
+	const spies = [
+		vi.spyOn(logger, "error"),
+		vi.spyOn(logger, "warn"),
+		vi.spyOn(logger, "info"),
+		vi.spyOn(logger, "debug"),
+		vi.spyOn(console, "warn"),
+		vi.spyOn(console, "error"),
+	];
+	return () => spies.map(spy => Bun.inspect(spy.mock.calls, { depth: 8 })).join("\n");
 }
 
 const SERVERS: Array<{ adapter: "postgres" | "mysql"; url: string | undefined }> = [
@@ -185,24 +226,39 @@ describe("SqlSessionStorage resolved for first use on a MySQL server that refuse
 		const sql = storage;
 		const warn = vi.spyOn(logger, "warn");
 		const opening = `OMP_SESSION_SQL_DSN_FILE names ${dsnFile}, but the session database could not be opened`;
-		// Controls on the instrument: the start-up refusal is that sentence, and it does carry the driver's
-		// own words, so neither the comparison nor the exclusion below passes against an empty string.
-		const driverWords = toError(atStartUp.cause).message;
-		expect(atStartUp.message).toStartWith(`${opening}: `);
+		// Start-up refuses with the store's sentence and the driver's code, and none of the driver's words.
+		expect(atStartUp.message).toBe(`${opening} (ERR_MYSQL_CONNECTION_REFUSED)`);
+		// A control on the instrument: the driver's own words exist, kept under the refusal for whoever asks
+		// for them by name, so the exclusions below do not pass against an empty string.
+		const driverWords = heldDriverText(atStartUp);
 		expect(driverWords.length).toBeGreaterThan(0);
-		expect(atStartUp.message).toContain(driverWords);
+		expect(Bun.inspect(atStartUp)).not.toContain(driverWords);
 
 		const { error, hash } = await failedBlob(sql);
 
-		// The refusal as the describer wrote it for a message: the variable, the file it named, and the
-		// driver's code. Not the driver's own sentence, which start-up carries and this may not.
-		expect(error.message).toBe(`${blobFailure(sql, hash)}: ${opening} (ERR_MYSQL_CONNECTION_REFUSED)`);
-		expect(error.message).not.toContain(driverWords);
+		// Worded as at start-up: the store's own sentence for the blob (a StoreError, since 4047b2baf7), then
+		// exactly what start-up refused with, which holds the driver's code and none of its words.
+		expect(error.name).toBe("StoreError");
+		expect(error.message).toStartWith(`${blobFailure(sql, hash)}: `);
+		expect(error.message).toBe(`${blobFailure(sql, hash)}: ${atStartUp.message}`);
+		// The cause chain: the open's refusal, as at start-up; under it the driver's error, held by its codes,
+		// whose own text is only in `driverError`.
+		const refusal = error.cause;
+		if (!(refusal instanceof Error)) throw new Error("the blob's rejection has no refusal as its cause");
+		expect(refusal.name).toBe("SessionStorageConfigError");
+		expect(refusal.message).toBe(atStartUp.message);
+		const driver = refusal.cause;
+		if (!(driver instanceof Error)) throw new Error("the open's refusal holds no driver error");
+		expect(driver.name).toBe("SqlDriverError");
+		expect(driver.message).toBe("SQL client error ERR_MYSQL_CONNECTION_REFUSED");
+		expect(toError(Reflect.get(driver, "driverError")).message).toBe(driverWords);
+		expect(Bun.inspect(error)).not.toContain(driverWords);
 		const failed = warn.mock.calls.filter(([message]) => message === BLOB_FAILED);
 		expect(failed.length).toBeGreaterThan(0);
 		for (const [, context] of failed) {
-			expect(contextError(context)).toContain(opening);
+			expect(contextMessage(context)).toBe(error.message);
 		}
+		expect(Bun.inspect(warn.mock.calls, { depth: 8 })).not.toContain(driverWords);
 	}, 30_000);
 });
 
@@ -217,14 +273,20 @@ describe("a blob that is a store's first use repeats no words but the ones a des
 	const SENTINEL = "POOLER_ECHO_48AD";
 	const PLANTED = `pooler could not connect to postgres://app:${SENTINEL}@127.0.0.1/db`;
 
-	it("keeps a raw driver error, which the default describer returns unchanged, out of the message", async () => {
+	it("keeps a raw driver error, which the default describer returns unchanged, out of the message and the log", async () => {
 		const client = new SQL(refusingMysql(1045, "28000", PLANTED), { max: 1 });
+		const warn = vi.spyOn(logger, "warn");
 		try {
 			const storage = SqlSessionStorage.createOnFirstUse({ client, claims: true }, toError);
 			const { error, hash } = await failedBlob(storage);
 			expect(error.cause).toBeInstanceOf(SQL.MySQLError);
 			expect(toError(error.cause).message).toContain(SENTINEL);
 			expect(error.message).toBe(blobFailure(storage, hash));
+			// The blob's warning says what its message says, and the codes; not the text of what it wraps.
+			const failed = warn.mock.calls.filter(([message]) => message === BLOB_FAILED);
+			expect(failed.length).toBeGreaterThan(0);
+			for (const [, context] of failed) expect(contextMessage(context)).toBe(error.message);
+			expect(Bun.inspect(failed, { depth: 8 })).not.toContain(SENTINEL);
 		} finally {
 			await client.end().catch(() => undefined);
 		}
@@ -242,15 +304,17 @@ describe("a blob that is a store's first use repeats no words but the ones a des
 		if (!(storage instanceof SqlSessionStorage)) throw new Error("a sql store resolved to another kind");
 		const { error, hash } = await failedBlob(storage);
 		const refusal = toError(error.cause);
-		// A control: the refusal the store was handed does quote the server, password and all, so a message
-		// that copied it would hold the sentinel.
+		// A control: the driver's error the store was handed does quote the server, password and all, so a
+		// message or a printed error that copied it would hold the sentinel.
 		expect(refusal.name).toBe("SessionStorageConfigError");
-		expect(refusal.message).toContain(SENTINEL);
+		expect(heldDriverText(refusal)).toContain(SENTINEL);
+		expect(refusal.message).not.toContain(SENTINEL);
 		expect(error.message).toBe(
 			`${blobFailure(storage, hash)}: OMP_SESSION_SQL_DSN_FILE names ${dsnFile}, ` +
 				"but the session database could not be opened (ERR_POSTGRES_SERVER_ERROR 28P01)",
 		);
 		expect(error.message).not.toContain(SENTINEL);
+		expect(Bun.inspect(error)).not.toContain(SENTINEL);
 	}, 30_000);
 
 	it("keeps a client's error out of the message when the describer throws it rather than wording one", async () => {
@@ -323,12 +387,16 @@ describe("a blob repeats the description of the opening it waited on, and of no 
 	const SENTINEL = "POOLER_ECHO_48AD";
 	const PLANTED = `pooler could not connect to postgres://app:${SENTINEL}@127.0.0.1/db`;
 
-	/** A store on a client that refuses every statement with `refusal`, each opening described by `describe`. */
-	function alwaysRefusing(refusal: Error, describe: (err: unknown) => Error | SessionOpenRefusal): SqlSessionStorage {
+	/**
+	 * A store on a client that refuses every statement with `refusal`, each opening described by `describe`.
+	 * A client may reject with any value, not only an error, and a describer may return any value.
+	 */
+	function alwaysRefusing(refusal: unknown, describe: (err: unknown) => unknown): SqlSessionStorage {
 		const refuse = () => Promise.reject(refusal);
 		return SqlSessionStorage.createOnFirstUse(
 			{ client: { options: { adapter: "mysql" }, unsafe: refuse, transaction: refuse }, claims: true },
-			describe,
+			// The type says what a describer should return; these rows hand the store what one may return.
+			describe as (err: unknown) => Error | SessionOpenRefusal,
 		);
 	}
 
@@ -337,9 +405,9 @@ describe("a blob repeats the description of the opening it waited on, and of no 
 			const shared = new Error(PLANTED);
 			let openings = 0;
 			const storage = alwaysRefusing(shared, err => {
-				if (++openings === 1) return { error: toError(err), words: "THE FIRST OPENING" };
+				if (++openings === 1) return described(toError(err), "THE FIRST OPENING");
 				if (how === "throws it") throw err;
-				if (how === "describes it again") return { error: toError(err), words: "THE LATEST OPENING" };
+				if (how === "describes it again") return described(toError(err), "THE LATEST OPENING");
 				return toError(err);
 			});
 			const { error, hash } = await failedBlob(storage);
@@ -364,10 +432,9 @@ describe("a blob repeats the description of the opening it waited on, and of no 
 		const second = new Error("the second opening");
 		let answer: Error | undefined = first;
 		try {
-			const storage = SqlSessionStorage.createOnFirstUse({ client: failingClient(client, () => answer) }, err => ({
-				error: toError(err),
-				words: err === first ? "THE FIRST OPENING" : "THE SECOND OPENING",
-			}));
+			const storage = SqlSessionStorage.createOnFirstUse({ client: failingClient(client, () => answer) }, err =>
+				described(toError(err), err === first ? "THE FIRST OPENING" : "THE SECOND OPENING"),
+			);
 			// A control: while the store is not open, a blob's failure does carry the description of the
 			// opening it waited on, so the exclusions below can fail.
 			const pending = await failedBlob(storage);
@@ -390,6 +457,56 @@ describe("a blob repeats the description of the opening it waited on, and of no 
 		} finally {
 			answer = undefined;
 			await client.end();
+		}
+	}, 30_000);
+
+	it("repeats nothing of a refused opening when, in the same landing, a later try waited on no opening", async () => {
+		const sqlite = new SQL("sqlite://:memory:");
+		const refusal = new Error(`one refusal object the client hands back for every failure: ${PLANTED}`);
+		let phase: "refuse" | "open" | "insert-fails" = "refuse";
+		// Every statement is refused until the store opens; once it is open, only the blob's insert is, with the
+		// same object.
+		const guard = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+			unsafe: (query, values) =>
+				phase === "refuse" || (phase === "insert-fails" && /insert/i.test(query) && /_blobs/i.test(query))
+					? Promise.reject(refusal)
+					: executor.unsafe(query, values),
+		});
+		const guarded: SqlSessionStorageClient = {
+			options: sqlite.options,
+			unsafe: (query, values) => guard(sqlite).unsafe(query, values),
+			transaction: callback => sqlite.transaction(transaction => callback(guard(transaction))),
+			end: () => sqlite.end(),
+		};
+		let openings = 0;
+		const fourth = Promise.withResolvers<void>();
+		try {
+			const storage = SqlSessionStorage.createOnFirstUse({ client: guarded }, err => {
+				// The landing `store` starts spends three openings; the first try of the one `land` starts is the fourth.
+				if (++openings === 4) fourth.resolve();
+				return described(toError(err), `THE REFUSED OPENING ${openings}`);
+			});
+			const data = Buffer.from(`a session image whose later tries wait on no opening ${sequence++}`);
+			const hash = new Bun.SHA256().update(data).digest("hex");
+			storage.blobTier.store(hash, data, "image/png");
+			const landing = rejection(blobLanding(storage.blobTier).land([hash]));
+			await fourth.promise;
+			// Let the fourth opening reject, and the try that waited on it start its back-off. A real wait: the
+			// store's back-off between tries is real time, and the store must open inside it.
+			await Bun.sleep(20);
+			phase = "open";
+			await storage.writeText(FILE, HEADER);
+			expect(storage.pendingOpen()).toBeUndefined();
+			phase = "insert-fails";
+			const error = await landing;
+			// Controls: the fourth opening did refuse with that object, and its words were there to be quoted.
+			expect(openings).toBe(4);
+			expect(error.cause).toBe(refusal);
+			expect(error.message).toBe(blobFailure(storage, hash));
+			expect(error.message).not.toContain("THE REFUSED OPENING");
+		} finally {
+			phase = "open";
+			await sqlite.end();
 		}
 	}, 30_000);
 
@@ -478,12 +595,13 @@ describe("a blob repeats the description of the opening it waited on, and of no 
 			};
 			// One object the describer updates in place for every call, or a fresh one each call: the run
 			// must keep the words returned for it either way.
-			const reused: SessionOpenRefusal = { error: new Error("not described yet"), words: "" };
+			const reused = described(new Error("not described yet"), "");
 			const storage = SqlSessionStorage.createOnFirstUse({ client, claims: true }, err => {
-				const described = describer === "a fresh description for each opening" ? { ...reused } : reused;
-				described.error = toError(err);
-				described.words = `OPENING ${++openings}`;
-				return described;
+				const words = `OPENING ${++openings}`;
+				if (describer === "a fresh description for each opening") return described(toError(err), words);
+				reused.error = toError(err);
+				reused.words = words;
+				return reused;
 			});
 			// Watch for the blob joining one run of the open, without changing it or scheduling work in it.
 			const attempts = storage.pendingOpenAttempt.bind(storage);
@@ -535,9 +653,7 @@ describe("a blob repeats the description of the opening it waited on, and of no 
 				expect(toError(refusal)).toBe(refusal);
 				const storage = alwaysRefusing(
 					refusal,
-					describer === "returns the error itself"
-						? toError
-						: err => ({ error: toError(err), words: "DESCRIBED" }),
+					describer === "returns the error itself" ? toError : err => described(toError(err), "DESCRIBED"),
 				);
 				expect(await rejection(storage.pendingOpen() ?? Promise.resolve())).toBe(refusal);
 				const { error, hash } = await failedBlob(storage);
@@ -548,6 +664,145 @@ describe("a blob repeats the description of the opening it waited on, and of no 
 						: blobFailure(storage, hash),
 				);
 				expect(error.message).not.toContain(SENTINEL);
+			}, 30_000);
+		}
+	}
+
+	/**
+	 * WHICH values supply words. Only a description made with `new SessionOpenRefusal` does; any other value a
+	 * describer returns is the refusal as it is and supplies none, whatever it carries. Each value here
+	 * carries `error` and `words` fields of its own that plant a connection string, as a value a client
+	 * rejected with can, and the describer hands it back unchanged: the open must reject with exactly that
+	 * value, keep no words for the opening, and put the planted string in no message, no log call and no
+	 * console warning or error.
+	 */
+	describe("a value supplies words only when it is a description", () => {
+		const DRIVER_ONLY = "DRIVER_ONLY_7123";
+		const DSN = `postgres://fake:${DRIVER_ONLY}@example.invalid/test`;
+		const kinds: Record<string, () => object> = {
+			"an Error": () => new Error("the client refused"),
+			"a Proxy around an Error": () => new Proxy(new Error("the client refused"), {}),
+			"a Proxy around an Error from another realm": () =>
+				new Proxy(runInNewContext("new Error('the client refused')"), {}),
+			"an object made from Error.prototype": () => Object.create(Error.prototype),
+			"a plain object": () => ({ message: "the client refused" }),
+		};
+		for (const [kind, make] of Object.entries(kinds)) {
+			it(`takes ${kind} with error and words fields of its own, returned unchanged, as the refusal and repeats none of it`, async () => {
+				const driver = Object.assign(make(), { error: new Error(DSN), words: DSN });
+				// A control: the planted string is there to read, through whatever the value is.
+				expect(Reflect.get(driver, "words")).toBe(DSN);
+				const logged = loggedText();
+				let asked = 0;
+				const storage = alwaysRefusing(driver, err => {
+					expect(err).toBe(driver);
+					asked++;
+					return err;
+				});
+				const attempt = storage.pendingOpenAttempt();
+				expect(await rejectedWith(attempt?.done)).toBe(driver);
+				expect(attempt?.refusal).toBeUndefined();
+				const { error, hash } = await failedBlob(storage);
+				// A control: the blob waited on an opening of its own, which the describer was asked about too.
+				expect(asked).toBeGreaterThan(1);
+				expect(error.message).toBe(blobFailure(storage, hash));
+				expect(logged()).not.toContain(DRIVER_ONLY);
+			}, 30_000);
+		}
+
+		it("takes a primitive a client rejected with, returned unchanged, as the refusal", async () => {
+			const driver = "the client refused";
+			const storage = alwaysRefusing(driver, err => err);
+			const attempt = storage.pendingOpenAttempt();
+			expect(await rejectedWith(attempt?.done)).toBe(driver);
+			expect(attempt?.refusal).toBeUndefined();
+			const { error, hash } = await failedBlob(storage);
+			expect(error.message).toBe(blobFailure(storage, hash));
+		}, 30_000);
+
+		it("repeats no words of a description whose words are not text", async () => {
+			const refusal = new Error("the client refused");
+			const notText = new Error(DSN);
+			// A control: a message that rendered these words would hold the planted string.
+			expect(`${notText}`).toContain(DRIVER_ONLY);
+			const logged = loggedText();
+			// Only a cast gets past the type here; a describer in JavaScript, or one that sets `words` later, needs none.
+			const storage = alwaysRefusing(refusal, err => described(toError(err), notText as unknown as string));
+			expect(await rejection(storage.pendingOpen() ?? Promise.resolve())).toBe(refusal);
+			const { error, hash } = await failedBlob(storage);
+			expect(error.cause).toBe(refusal);
+			expect(error.message).toBe(blobFailure(storage, hash));
+			expect(logged()).not.toContain(DRIVER_ONLY);
+		}, 30_000);
+
+		it("repeats a description whose error is a Proxy, and keeps that Proxy as the blob's cause", async () => {
+			const refusal = new Proxy(new Error("the client refused"), {});
+			// A control: `toError` remakes a Proxy, so nothing compared with what it returns can be this one.
+			expect(toError(refusal)).not.toBe(refusal);
+			const storage = alwaysRefusing(refusal, () => described(refusal, "THE DESCRIBER'S WORDS"));
+			const attempt = storage.pendingOpenAttempt();
+			expect(await rejectedWith(attempt?.done)).toBe(refusal);
+			const { error, hash } = await failedBlob(storage);
+			expect(error.cause).toBe(refusal);
+			expect(error.message).toBe(`${blobFailure(storage, hash)}: THE DESCRIBER'S WORDS`);
+		}, 30_000);
+	});
+});
+
+/**
+ * Where a refused open's driver text may go: into no message, no printed error and no log line, whatever the
+ * store was asked to do first, while the refusal still names why with the driver's code and the SQLSTATE. A
+ * pooler that quotes the connection string it tried is planted behind the configuration, and each row reads
+ * that text back from the refusal's cause, so it fails if the text stopped arriving and the exclusions
+ * stopped meaning anything.
+ */
+describe("a refused open's driver text reaches no message, printed error or log line", () => {
+	const SENTINEL = "POOLER_DSN_9C1E";
+	const ECHO = `pooler could not connect to postgres://omp:${SENTINEL}@db.example.invalid:5432/sessions`;
+	const poolers = {
+		PostgreSQL: { url: () => refusingPostgres("28P01", ECHO), codes: "ERR_POSTGRES_SERVER_ERROR 28P01" },
+		MySQL: { url: () => refusingMysql(1045, "28000", ECHO), codes: "ERR_MYSQL_SERVER_ERROR 28000" },
+	};
+
+	/** The configured store for `env`, opened on its first use. */
+	async function firstUse(env: Record<string, string>): Promise<SqlSessionStorage> {
+		const storage = await resolveSessionStorage({ settings: Settings.isolated(), env, openOnFirstUse: true });
+		if (!(storage instanceof SqlSessionStorage)) throw new Error("a sql store resolved to another kind");
+		return storage;
+	}
+
+	const operations: Record<string, (env: Record<string, string>) => Promise<unknown>> = {
+		"start-up": env => resolveSessionStorage({ settings: Settings.isolated(), env }),
+		"a blob": async env => {
+			const storage = await firstUse(env);
+			const data = Buffer.from(`a session image on a refused store ${sequence++}`);
+			const hash = new Bun.SHA256().update(data).digest("hex");
+			storage.blobTier.store(hash, data, "image/png");
+			await blobLanding(storage.blobTier).land([hash]);
+		},
+		writeText: async env => (await firstUse(env)).writeText(FILE, HEADER),
+		"refresh (a listing)": async env => (await firstUse(env)).refresh(),
+		readText: async env => (await firstUse(env)).readText(FILE),
+		findPathsById: async env => (await firstUse(env)).findPathsById(ID),
+	};
+
+	for (const [server, pooler] of Object.entries(poolers)) {
+		for (const [operation, run] of Object.entries(operations)) {
+			it(`${server}: ${operation} names the codes, and the driver's text is only in the cause's driverError`, async () => {
+				using dir = TempDir.createSync("@omp-refused-open-text-");
+				const dsnFile = dir.join("dsn");
+				await Bun.write(dsnFile, `${pooler.url()}\n`);
+				const env = { OMP_SESSION_STORAGE: "sql", OMP_SESSION_SQL_DSN_FILE: dsnFile };
+				const logged = loggedText();
+				const error = await rejection(run(env));
+				// The control: the driver's error under the refusal does quote the pooler, password and all.
+				expect(heldDriverText(error)).toContain(SENTINEL);
+				expect(error.message).toContain(
+					`OMP_SESSION_SQL_DSN_FILE names ${dsnFile}, but the session database could not be opened (${pooler.codes})`,
+				);
+				expect(error.message).not.toContain(SENTINEL);
+				expect(Bun.inspect(error, { depth: 8 })).not.toContain(SENTINEL);
+				expect(logged()).not.toContain(SENTINEL);
 			}, 30_000);
 		}
 	}

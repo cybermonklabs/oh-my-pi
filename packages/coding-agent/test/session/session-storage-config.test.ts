@@ -31,7 +31,7 @@ import {
 	SessionStorageConfigError,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage-config";
 import { localBlob, SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
-import { getBlobsDir, getConfigRootDir, postmortem, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { getBlobsDir, getConfigRootDir, postmortem, setAgentDir, TempDir, toError } from "@oh-my-pi/pi-utils";
 import { refusingMysql, refusingPostgres, stopRefusingServers } from "../helpers/refusing-sql-servers";
 
 /** The tables of the SQLite file at `databasePath`: none until a store's open has run its DDL. */
@@ -79,6 +79,16 @@ async function rejection(promise: Promise<unknown>): Promise<SessionStorageConfi
 		throw err;
 	}
 	throw new Error("expected resolveSessionStorage to reject");
+}
+
+/**
+ * The driver's own error a refusal keeps under it, where no printer reads it (its cause's `driverError`);
+ * the control of every row that says a message or a printed error does not hold the driver's text.
+ */
+function heldDriverError(error: Error): Error {
+	const held: unknown = error.cause instanceof Error ? Reflect.get(error.cause, "driverError") : undefined;
+	if (held === undefined) throw new Error("the refusal does not hold the driver's error");
+	return toError(held);
 }
 
 afterEach(async () => {
@@ -498,7 +508,7 @@ describe("resolveSessionStorage", () => {
 		expect(Bun.inspect(error)).not.toContain("hunter2");
 	});
 
-	it("refuses an unreachable database with the driver's error, naming the path but never the connection string", async () => {
+	it("refuses an unreachable database with the driver's code, naming the path but never the connection string", async () => {
 		const dsnFile = await writeDsnFile("postgres://user:hunter2@127.0.0.1:1/sessions");
 		const error = await rejection(
 			resolveSessionStorage({
@@ -506,15 +516,20 @@ describe("resolveSessionStorage", () => {
 				env: { OMP_SESSION_STORAGE: "sql", OMP_SESSION_SQL_DSN_FILE: dsnFile },
 			}),
 		);
-		expect(error.message).toStartWith(
-			`OMP_SESSION_SQL_DSN_FILE names ${dsnFile}, but the session database could not be opened: `,
-		);
 		// The driver names the failure (`ERR_POSTGRES_CONNECTION_REFUSED` on Bun 1.4,
-		// `…_CLOSED` on 1.3); the contract is that its error reaches the user, not
+		// `…_CLOSED` on 1.3); the contract is that its code reaches the user, not
 		// which code the connect attempt happened to fail with. No server answered,
 		// so the code stands alone in the parenthesis, with no SQLSTATE beside it.
-		expect(error.message).toMatch(/ \(ERR_POSTGRES_CONNECTION_[A-Z_]+\)$/);
+		const opening = `OMP_SESSION_SQL_DSN_FILE names ${dsnFile}, but the session database could not be opened`;
+		expect(error.message).toStartWith(`${opening} (`);
+		expect(error.message.slice(opening.length)).toMatch(/^ \(ERR_POSTGRES_CONNECTION_[A-Z_]+\)$/);
 		expect(error.message).not.toContain("hunter2");
+		// The driver's own sentence is kept for whoever asks for it by name, and printed nowhere.
+		const driver = heldDriverError(error);
+		expect(driver.message.length).toBeGreaterThan(0);
+		expect(error.message).not.toContain(driver.message);
+		expect(Bun.inspect(error)).not.toContain(driver.message);
+		expect(isSessionStoreOutage(error)).toBe(true);
 	});
 
 	it.each([
@@ -530,10 +545,13 @@ describe("resolveSessionStorage", () => {
 			}),
 		);
 		// A connection error has no SQLSTATE (the test above); a server's refusal does, and every one
-		// has the same code, so the SQLSTATE is what tells "starting up" from "wrong password".
+		// has the same code, so the SQLSTATE is what tells "starting up" from "wrong password". The
+		// server's sentence names the login at least, so it is in no message and no printed error.
 		expect(error.message).toBe(
-			`OMP_SESSION_SQL_DSN_FILE names ${dsnFile}, but the session database could not be opened: ${message} (ERR_POSTGRES_SERVER_ERROR ${sqlState})`,
+			`OMP_SESSION_SQL_DSN_FILE names ${dsnFile}, but the session database could not be opened (ERR_POSTGRES_SERVER_ERROR ${sqlState})`,
 		);
+		expect(heldDriverError(error).message).toContain(message);
+		expect(Bun.inspect(error)).not.toContain(message);
 		expect(error.message).not.toContain("hunter2");
 	});
 
@@ -551,8 +569,10 @@ describe("resolveSessionStorage", () => {
 				}),
 			);
 			expect(error.message).toBe(
-				`OMP_SESSION_SQL_DSN_FILE names ${dsnFile}, but the session database could not be opened: ${message} (ERR_MYSQL_SERVER_ERROR ${sqlState})`,
+				`OMP_SESSION_SQL_DSN_FILE names ${dsnFile}, but the session database could not be opened (ERR_MYSQL_SERVER_ERROR ${sqlState})`,
 			);
+			expect(heldDriverError(error).message).toContain(message);
+			expect(Bun.inspect(error)).not.toContain(message);
 			expect(error.message).not.toContain("hunter2");
 		},
 	);
@@ -571,11 +591,11 @@ describe("resolveSessionStorage with openOnFirstUse", () => {
 		expect(storage).toBeInstanceOf(SqlSessionStorage);
 
 		const error = await rejection(storage.refresh?.() ?? Promise.resolve());
-		expect(error.message).toStartWith(
-			`OMP_SESSION_SQL_DSN_FILE names ${dsnFile}, but the session database could not be opened: `,
-		);
-		expect(error.message).toMatch(/ \(ERR_POSTGRES_CONNECTION_[A-Z_]+\)$/);
+		const opening = `OMP_SESSION_SQL_DSN_FILE names ${dsnFile}, but the session database could not be opened`;
+		expect(error.message).toStartWith(`${opening} (`);
+		expect(error.message.slice(opening.length)).toMatch(/^ \(ERR_POSTGRES_CONNECTION_[A-Z_]+\)$/);
 		expect(error.message).not.toContain("hunter2");
+		expect(Bun.inspect(error)).not.toContain(heldDriverError(error).message);
 	});
 
 	it("tries the database again at the next use after a failed open: the first use fails behind another connection's write lock, the next opens it", async () => {
@@ -594,7 +614,7 @@ describe("resolveSessionStorage with openOnFirstUse", () => {
 		try {
 			const first = await rejection(storage.writeText("/sessions/p/a.jsonl", "first\n"));
 			expect(first.message).toStartWith(
-				`OMP_SESSION_SQL_DSN_FILE names ${dsnFile}, but the session database could not be opened: `,
+				`OMP_SESSION_SQL_DSN_FILE names ${dsnFile}, but the session database could not be opened (SQLITE_`,
 			);
 			holder.run("ROLLBACK");
 			released = true;
