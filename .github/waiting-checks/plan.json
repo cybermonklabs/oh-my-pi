@@ -1,91 +1,118 @@
 {
  "jobs": [
   {
-   "id": "stress",
+   "id": "commit",
    "os": "ubuntu-24.04",
-   "addon": false,
-   "commit": "281feb6b037b40e980b6a35a60d5ccbc1e79298c",
+   "addon": true,
+   "commit": "7cdc7cddd44a7993fcc57b0c0d1f60fb8a8a6ce0",
    "steps": [
     {
-     "name": "stress, new",
-     "files": {
-      "scripts/test-env.ts": "new-test-env.ts"
-     },
+     "name": "types of scripts, the commit",
+     "cmd": [
+      "bun",
+      "check",
+      "--no-script",
+      "-p",
+      "tsconfig.tools.json"
+     ],
+     "expect": "report"
+    },
+    {
+     "name": "types of scripts, the line's test-env.ts",
+     "cmd": [
+      "bun",
+      "check",
+      "--no-script",
+      "-p",
+      "tsconfig.tools.json"
+     ],
+     "expect": "report",
+     "from": [
+      "f3cc39e49d92a9c5f9e8010fc326cd6c701117a4",
+      "scripts/test-env.ts",
+      "scripts/test-preload-cleanup.test.ts",
+      "scripts/test-preload-isolation.test.ts",
+      "scripts/test-preload-isolation.fixture.ts"
+     ]
+    },
+    {
+     "name": "lint and format",
+     "cmd": [
+      "bash",
+      "-c",
+      "node_modules/.bin/oxlint scripts/test-env.ts scripts/test-preload-*.ts && node_modules/.bin/oxfmt --check 'scripts/**/*.ts'"
+     ],
+     "expect": "exit0"
+    },
+    {
+     "name": "the unit as CI runs it",
+     "cmd": [
+      "bun",
+      "test",
+      "scripts/test-preload.test.ts",
+      "scripts/test-preload-cleanup.test.ts",
+      "scripts/test-preload-isolation.test.ts"
+     ],
+     "expect": "pass",
+     "tmp": 1
+    },
+    {
+     "name": "test-env.test.ts",
+     "cmd": [
+      "bun",
+      "test",
+      "--timeout=120000",
+      "scripts/test-env.test.ts"
+     ],
+     "expect": "report",
+     "tmp": 1
+    },
+    {
+     "name": "red: the line's test-env.ts",
+     "cmd": [
+      "bun",
+      "test",
+      "scripts/test-preload.test.ts",
+      "scripts/test-preload-cleanup.test.ts",
+      "scripts/test-preload-isolation.test.ts"
+     ],
+     "expect": "report",
+     "tmp": 1,
+     "from": [
+      "f3cc39e49d92a9c5f9e8010fc326cd6c701117a4",
+      "scripts/test-env.ts"
+     ]
+    },
+    {
+     "name": "change 1's tests",
+     "cmd": [
+      "bun",
+      "test",
+      "--isolate",
+      "./test/tools/computer.test.ts"
+     ],
+     "expect": "report",
+     "cwd": "packages/coding-agent",
+     "tmp": 1
+    },
+    {
+     "name": "stress",
      "cmd": [
       "bun",
       "{here}/stress.ts"
      ],
      "expect": "exit0"
-    },
-    {
-     "name": "stress, the member's version",
-     "files": {
-      "scripts/test-env.ts": "member-test-env.ts"
-     },
-     "cmd": [
-      "bun",
-      "{here}/stress.ts"
-     ],
-     "expect": "report"
-    },
-    {
-     "name": "stress, broken: no owner check",
-     "files": {
-      "scripts/test-env.ts": "broken-no-owner-check.ts"
-     },
-     "cmd": [
-      "bun",
-      "{here}/stress.ts"
-     ],
-     "expect": "report"
-    },
-    {
-     "name": "namespace, new",
-     "files": {
-      "scripts/test-env.ts": "new-test-env.ts"
-     },
-     "cmd": [
-      "bash",
-      "{here}/namespace.sh"
-     ],
-     "expect": "exit0"
-    },
-    {
-     "name": "namespace, broken: no namespace in the name",
-     "files": {
-      "scripts/test-env.ts": "broken-no-namespace.ts"
-     },
-     "cmd": [
-      "bash",
-      "{here}/namespace.sh"
-     ],
-     "expect": "report"
     }
    ]
   },
   {
-   "id": "measure-new",
-   "os": "ubuntu-24.04",
+   "id": "commit-macos",
+   "os": "macos-15",
    "addon": false,
-   "commit": "281feb6b037b40e980b6a35a60d5ccbc1e79298c",
+   "commit": "7cdc7cddd44a7993fcc57b0c0d1f60fb8a8a6ce0",
    "steps": [
     {
-     "name": "measure, new",
-     "files": {
-      "scripts/test-env.ts": "new-test-env.ts"
-     },
-     "cmd": [
-      "bun",
-      "{here}/measure.ts"
-     ],
-     "expect": "report"
-    },
-    {
-     "name": "cleanup tests, new",
-     "files": {
-      "scripts/test-env.ts": "new-test-env.ts",
-      "scripts/test-preload-cleanup.test.ts": "test-preload-cleanup.test.ts"
-     },
+     "name": "cleanup tests, macOS",
      "cmd": [
       "bun",
       "test",
@@ -93,43 +120,6 @@
      ],
      "expect": "pass",
      "tmp": 1
-    },
-    {
-     "name": "cleanup tests, the line",
-     "files": {
-      "scripts/test-preload-cleanup.test.ts": "test-preload-cleanup.test.ts"
-     },
-     "cmd": [
-      "bun",
-      "test",
-      "scripts/test-preload-cleanup.test.ts"
-     ],
-     "expect": "report",
-     "tmp": 1
-    },
-    {
-     "name": "cleanup tests, the member's version",
-     "files": {
-      "scripts/test-env.ts": "member-test-env.ts",
-      "scripts/test-preload-cleanup.test.ts": "test-preload-cleanup.test.ts"
-     },
-     "cmd": [
-      "bun",
-      "test",
-      "scripts/test-preload-cleanup.test.ts"
-     ],
-     "expect": "report",
-     "tmp": 1
-    },
-    {
-     "name": "names the line's product reads",
-     "files": {},
-     "cmd": [
-      "bash",
-      "-c",
-      "bun scripts/test-env-census.ts --write; git diff -- scripts/test-env-names.json"
-     ],
-     "expect": "report"
     }
    ]
   }
