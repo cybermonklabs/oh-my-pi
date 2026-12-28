@@ -216,6 +216,7 @@ import {
 	refreshedResumeRecord,
 } from "./resume-record";
 import { type ResumeStateMaskChange, resumeStateMaskChange } from "./resume-state-mask";
+import type { JournalRevision } from "./selection/types";
 import {
 	captureSessionReducer,
 	changesBeforeCut,
@@ -2848,6 +2849,25 @@ export type SessionIdCreation =
 	| { status: "owned-elsewhere" };
 
 /**
+ * The selection records of a session a commit point serves ({@link SessionManager.claimSelectionRecords}): the only
+ * way to append a model change or a thinking level change once they are claimed.
+ */
+export interface SelectionRecords {
+	appendModelChange(model: string, role?: string, resolvedModelIsFallback?: boolean): string;
+	appendThinkingLevelChange(thinkingLevel?: string, configured?: string): string;
+}
+
+/**
+ * A manager a session serves: its selection records are its commit point's
+ * ({@link SessionManager.claimSelectionRecords}), so a call of the public record methods through this type does not
+ * compile (and throws at run time). Still a {@link SessionManager} wherever one is asked for.
+ */
+export type ServedSessionManager = SessionManager & {
+	readonly appendModelChange: never;
+	readonly appendThinkingLevelChange: never;
+};
+
+/**
  * Stores and navigates an append-only conversation journal.
  *
  * A session is a JSONL file: one header line followed by entries. Entries form a
@@ -2961,6 +2981,17 @@ export class SessionManager {
 	#bodyRevision = 0;
 	/** Bumped each time the entries are read in whole ({@link loadRevision}). */
 	#loadRevision = 0;
+	/**
+	 * Bumped each time the cold cut moves to another model or starts over ({@link adoptColdCutModel}); counted into
+	 * {@link journalRevision}'s load revision, beside {@link loadRevision}.
+	 */
+	#cutRevision = 0;
+	/** Open {@link holdEntryNotifications} holds; while any is open, appended entries wait in {@link #heldEntries}. */
+	#entryNotificationHolds = 0;
+	/** The entries appended while a {@link holdEntryNotifications} hold was open, in the order they were appended. */
+	#heldEntries: SessionEntry[] = [];
+	/** Set once by {@link claimSelectionRecords}: the public record methods refuse from then on. */
+	#selectionRecordsClaimed = false;
 	/** Bumped each time the entries are replaced by entries read in whole ({@link readRevision}). */
 	#readRevision = 0;
 	/** The session reducers' states over this session's entries ({@link readReducer}). */
@@ -7408,6 +7439,14 @@ export class SessionManager {
 	}
 
 	#notifyEntryAppended(entry: SessionEntry): void {
+		if (this.#entryNotificationHolds > 0) {
+			this.#heldEntries.push(entry);
+			return;
+		}
+		this.#deliverEntryAppended(entry);
+	}
+
+	#deliverEntryAppended(entry: SessionEntry): void {
 		const callback = this.onEntryAppended;
 		if (callback) {
 			try {
@@ -7578,6 +7617,7 @@ export class SessionManager {
 	 */
 	#resetColdCut(store: ColdEntryStore | undefined, stale: boolean): void {
 		this.#adoptColdStore(store);
+		if (this.#coldCutModel !== undefined) this.#cutRevision++;
 		this.#coldCutModel = undefined;
 		this.#coldCutStale = stale;
 	}
@@ -7637,13 +7677,21 @@ export class SessionManager {
 	#staleColdBoundary(options: SessionContextBuildOptions | undefined): ColdBoundary | undefined {
 		if (!this.#coldStoreEnabled || options?.measureOnly) return undefined;
 		const model = options?.transcript ? undefined : options?.model;
-		const current = this.#coldCutModel;
-		if (model && (current === undefined || model.provider !== current.provider || model.api !== current.api)) {
-			this.#coldCutModel = model;
-			this.#coldCutStale = true;
-		}
+		if (model) this.#adoptCutModel(model);
 		if (!this.#coldCutStale) return undefined;
 		return coldBoundary(this.#entries, this.#index.branchView(false), this.#coldCutModel);
+	}
+
+	/**
+	 * Computes the cut for `model` from here on when its provider or API differs from the model the cut was computed
+	 * for: the cut goes stale and the next build that applies one applies it ({@link #staleColdBoundary}).
+	 */
+	#adoptCutModel(model: Model): void {
+		const current = this.#coldCutModel;
+		if (current !== undefined && model.provider === current.provider && model.api === current.api) return;
+		this.#coldCutModel = model;
+		this.#coldCutStale = true;
+		this.#cutRevision++;
 	}
 
 	#freshEntryFields(): { id: string; parentId: string | null; timestamp: string; runtime: RuntimeIdentity } {
@@ -8081,6 +8129,7 @@ export class SessionManager {
 		// switch restores it, a move keeps it), so the cut `#applyEntries` marked
 		// stale, recomputed at the next build or recool, keeps whole what that
 		// context holds.
+		if (this.#coldCutModel !== snapshot.coldCutModel) this.#cutRevision++;
 		this.#coldCutModel = snapshot.coldCutModel;
 		this.#additionalDirectories = snapshot.header.additionalDirectories ?? [];
 		this.#sessionName = snapshot.sessionName;
@@ -12653,6 +12702,77 @@ export class SessionManager {
 		return this.#readRevision;
 	}
 
+	/**
+	 * What a context built from this journal now was built from (INFRA-3570 design section 1): the leaf, the number of
+	 * entries, the body revision ({@link bodyRevision}: an in-place rewrite moves it where leaf and count stay) and the
+	 * load revision, which moves when entries are read in whole or older history loads ({@link loadRevision}) and when
+	 * the cold cut moves ({@link adoptColdCutModel}). A selection commit compares it with the revision its prepared
+	 * context captured: any change sends a named choice back to its preparation.
+	 */
+	journalRevision(): JournalRevision {
+		return {
+			leafId: this.#index.leafId(),
+			entryCount: this.#entries.length,
+			bodyRevision: this.#bodyRevision,
+			loadRevision: this.#loadRevision + this.#cutRevision,
+		};
+	}
+
+	/**
+	 * Suspends {@link onEntryAppended} until the returned hold is disposed: an entry appended meanwhile is recorded at
+	 * once and its observer hears of it when the last open hold closes, each entry once, in the order they were
+	 * appended, with every write made under the hold already readable. A selection commit holds it while it writes,
+	 * so an observer of its model record sees its effort and roles too. Disposing a hold twice closes it once.
+	 */
+	holdEntryNotifications(): Disposable {
+		this.#entryNotificationHolds++;
+		let open = true;
+		return {
+			[Symbol.dispose]: () => {
+				if (!open) return;
+				open = false;
+				if (--this.#entryNotificationHolds > 0) return;
+				// The drain runs under a hold of its own: an entry an observer appends meanwhile is heard after the
+				// entries held before it, in order.
+				this.#entryNotificationHolds++;
+				try {
+					for (let index = 0; index < this.#heldEntries.length; index++) {
+						this.#deliverEntryAppended(this.#heldEntries[index]!);
+					}
+				} finally {
+					this.#heldEntries = [];
+					this.#entryNotificationHolds--;
+				}
+			},
+		};
+	}
+
+	/**
+	 * Computes the cold cut for `model` from here on, as a context build for it would: the read-only builds a selection
+	 * prepares with (`measureOnly`) leave the cut alone, and the commit that installs a route's context adopts the cut
+	 * for that route here. A model of the provider and API the cut was computed for changes nothing. The next build
+	 * that applies a cut applies this one ({@link buildSessionContext}).
+	 */
+	adoptColdCutModel(model: Model): void {
+		if (this.#coldStoreEnabled) this.#adoptCutModel(model);
+	}
+
+	/**
+	 * Hands the selection records of a session that serves this manager to its commit point, once: from then on the
+	 * public {@link appendModelChange} and {@link appendThinkingLevelChange} throw, and only the returned methods
+	 * append those records. Throws when they were claimed before.
+	 */
+	claimSelectionRecords(): SelectionRecords {
+		if (this.#selectionRecordsClaimed) throw new Error("The selection records of this session were claimed before");
+		this.#selectionRecordsClaimed = true;
+		return {
+			appendModelChange: (model, role, resolvedModelIsFallback) =>
+				this.#appendModelChange(model, role, resolvedModelIsFallback),
+			appendThinkingLevelChange: (thinkingLevel, configured) =>
+				this.#appendThinkingLevelChange(thinkingLevel, configured),
+		};
+	}
+
 	/** Tracks user rename requests; background title updates do not invalidate them. */
 	get titleRevision(): number {
 		return this.#titleRevision;
@@ -13061,8 +13181,16 @@ export class SessionManager {
 		return entry.id;
 	}
 
-	/** Append a thinking level change as child of current leaf, then advance leaf. Returns entry id. */
+	/**
+	 * Append a thinking level change as child of current leaf, then advance leaf. Returns entry id. Throws once a
+	 * session's commit point claimed the selection records ({@link claimSelectionRecords}).
+	 */
 	appendThinkingLevelChange(thinkingLevel?: string, configured?: string): string {
+		this.#refuseClaimedSelectionRecord();
+		return this.#appendThinkingLevelChange(thinkingLevel, configured);
+	}
+
+	#appendThinkingLevelChange(thinkingLevel?: string, configured?: string): string {
 		const entry: ThinkingLevelChangeEntry = {
 			type: "thinking_level_change",
 			...this.#freshEntryFields(),
@@ -13071,6 +13199,12 @@ export class SessionManager {
 		};
 		this.#recordEntry(entry);
 		return entry.id;
+	}
+
+	#refuseClaimedSelectionRecord(): void {
+		if (this.#selectionRecordsClaimed) {
+			throw new Error("selection records of a served session are written by its commit point");
+		}
 	}
 
 	appendServiceTierChange(serviceTier: ServiceTierByFamily | null): string {
@@ -13086,12 +13220,18 @@ export class SessionManager {
 	}
 
 	/**
-	 * Append a model change as a child of the current leaf, then advance the leaf.
+	 * Append a model change as a child of the current leaf, then advance the leaf. Throws once a session's commit
+	 * point claimed the selection records ({@link claimSelectionRecords}).
 	 * @param model Model in "provider/modelId" format
 	 * @param role Optional role (default: "default")
 	 * @param resolvedModelIsFallback Whether this transition selected a retry-fallback model
 	 */
 	appendModelChange(model: string, role?: string, resolvedModelIsFallback = false): string {
+		this.#refuseClaimedSelectionRecord();
+		return this.#appendModelChange(model, role, resolvedModelIsFallback);
+	}
+
+	#appendModelChange(model: string, role?: string, resolvedModelIsFallback = false): string {
 		const entry: ModelChangeEntry = {
 			type: "model_change",
 			...this.#freshEntryFields(),

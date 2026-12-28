@@ -512,7 +512,20 @@ export async function probeModelApiKey(
  * Model registry - loads and manages models, resolves API keys via AuthStorage.
  */
 export class ModelRegistry {
-	#models: Model<Api>[] = [];
+	/** The catalog's rows ({@link #models}). */
+	#modelsValue: Model<Api>[] = [];
+	/**
+	 * Moved by every write of what a route choice reads: the catalog's rows and each cooldown recorded or cleared
+	 * ({@link routeInputsRevision}).
+	 */
+	#routeInputsRevision = 0;
+	get #models(): Model<Api>[] {
+		return this.#modelsValue;
+	}
+	set #models(models: Model<Api>[]) {
+		this.#modelsValue = models;
+		this.#routeInputsRevision++;
+	}
 	#unprojectedModels: Model<Api>[] = [];
 	/**
 	 * Full-snapshot input to `#projectBaseModels`: resolved built-in, cached, and
@@ -983,6 +996,7 @@ export class ModelRegistry {
 				return;
 			case "clearCooldowns":
 				this.#suppressedSelectors.clear();
+				this.#routeInputsRevision++;
 				return;
 		}
 	}
@@ -5444,6 +5458,7 @@ export class ModelRegistry {
 		const kept = existing && cooldownStands(existing, standing.untilMs, standing.walkOnly) ? existing : standing;
 		if (kept === standing) {
 			this.#suppressedSelectors.set(key, standing);
+			this.#routeInputsRevision++;
 			this.#recordMirrorChange({ kind: "cooldowns", entries: [[key, standing]] });
 		}
 		// A record of the name holds every route of it, so a route write never narrows one that outranks it: the
@@ -5471,6 +5486,7 @@ export class ModelRegistry {
 		const existing = this.#liveCooldown(key);
 		if (existing && cooldownStands(existing, cooldown.untilMs, cooldown.walkOnly, false)) return;
 		this.#suppressedSelectors.set(key, cooldown);
+		this.#routeInputsRevision++;
 	}
 
 	/**
@@ -5533,6 +5549,37 @@ export class ModelRegistry {
 	}
 
 	/**
+	 * Moved by every write a route choice reads: a catalog change (models loaded, refreshed, registered, patched or
+	 * dropped) and a cooldown recorded, adopted from the owner or cleared. A cooldown that ends by its time alone does
+	 * not move it: {@link earliestCooldownEnd} bounds a choice by that time instead. No cooldown's start is stored, so a
+	 * new cooldown is seen here, as the write that records it.
+	 */
+	get routeInputsRevision(): number {
+		return this.#routeInputsRevision;
+	}
+
+	/**
+	 * The earliest end (epoch milliseconds) of the cooldowns running now for `selectors`, each read as
+	 * {@link selectorSuppression} reads it without a route: the record of the name and of every route of it. A choice
+	 * made from these selectors' cooldowns holds until then, when one of them ends by its time alone. `Infinity` when
+	 * none runs.
+	 */
+	earliestCooldownEnd(selectors: Iterable<string>): number {
+		let earliest = Number.POSITIVE_INFINITY;
+		const hasLiveModel = (provider: string, id: string): boolean => this.find(provider, id) !== undefined;
+		for (const selector of selectors) {
+			const name = normalizeSuppressedSelector(selector, hasLiveModel);
+			const routePrefix = suppressionKey(name, "");
+			for (const key of [...this.#suppressedSelectors.keys()]) {
+				if (key !== name && !key.startsWith(routePrefix)) continue;
+				const cooldown = this.#liveCooldown(key);
+				if (cooldown && cooldown.untilMs < earliest) earliest = cooldown.untilMs;
+			}
+		}
+		return earliest;
+	}
+
+	/**
 	 * Drops the cooldowns that have ended, of `providerId` only when given. A catalog refresh calls
 	 * this: a cooldown ends by its time alone, so one still running outlives the refresh.
 	 */
@@ -5551,6 +5598,7 @@ export class ModelRegistry {
 	 */
 	clearSuppressedSelectors(): void {
 		this.#suppressedSelectors.clear();
+		this.#routeInputsRevision++;
 		this.#owner?.clearSuppressedSelectors();
 		this.#recordMirrorChange({ kind: "clearCooldowns" });
 	}
