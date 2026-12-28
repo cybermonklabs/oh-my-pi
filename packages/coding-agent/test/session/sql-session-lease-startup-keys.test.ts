@@ -126,14 +126,14 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 						[
 							process.execPath,
 							"--eval",
-							`import { SQL } from "bun";
+							`import { openTestStoreClient } from ${JSON.stringify(path.join(import.meta.dir, "../helpers/sql-session-storage.ts"))};
 							import { SessionManager } from ${JSON.stringify(path.join(sourceDir, "session/session-manager.ts"))};
 							import { installConfiguredSessionStorage } from ${JSON.stringify(path.join(sourceDir, "session/session-storage-config.ts"))};
 							import { SqlSessionStorage } from ${JSON.stringify(path.join(sourceDir, "session/sql-session-storage.ts"))};
 							const cwd = process.cwd();
 							await installConfiguredSessionStorage(cwd);
 							const file = SessionManager.getDefaultSessionDir(cwd) + "/2026-11-19T00-00-00-000Z_${ID}.jsonl";
-							const writer = await SqlSessionStorage.create({ client: new SQL(${JSON.stringify(db.dsn)}), claims: false });
+							const writer = await SqlSessionStorage.create({ client: openTestStoreClient(${JSON.stringify(db.dsn)}), claims: false });
 							await writer.writeText(file, [
 								{ type: "session", version: 3, id: "${ID}", timestamp: "2026-11-19T00:00:00.000Z", cwd },
 								{ type: "message", id: "m1", parentId: null, timestamp: "2026-11-19T00:00:00.000Z", message: { role: "user", content: "hi", timestamp: 1 } },

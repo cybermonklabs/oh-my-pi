@@ -9,8 +9,10 @@ import {
 	type PgLane,
 	PgLaneGate,
 	type PgLaneConnection,
+	PgLaneWaitTimeout,
 	pgLaneGate,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-postgres-lanes";
+import { PostgresStoreClient } from "@oh-my-pi/pi-coding-agent/session/sql-postgres-client";
 import { type PgOperation, pgTransactionLane } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 
 interface Fake extends PgLaneConnection<string> {
@@ -206,6 +208,97 @@ describe("PgLaneGate", () => {
 		expect(gate.held).toBe(0);
 	});
 
+	it("ends a reservation's wait for a slot at its deadline: it leaves the queue holding none, and the slot goes to the next one", async () => {
+		const { gate, granted, reserve } = recordingGate(1);
+		const holder = await reserve("held", "bulk");
+		const timed = gate.reserve(
+			"interactive",
+			async () => {
+				granted.push("timed");
+				return fake("timed");
+			},
+			performance.now() + 50,
+		);
+		const outcome = timed.then(
+			() => "reserved",
+			(err: unknown) => (err instanceof PgLaneWaitTimeout ? `timed out (${err.lane})` : String(err)),
+		);
+		const next = reserve("next", "interactive");
+		// Looked for far longer than the deadline: a wait the deadline does not end is still waiting then.
+		const answer = await Promise.race([outcome, Bun.sleep(1000).then(() => "still waiting")]);
+		expect({ answer, held: gate.held, waiting: gate.waiting("interactive") }).toEqual({
+			answer: "timed out (interactive)",
+			held: 1,
+			waiting: 1,
+		});
+		await holder.release();
+		await (await next).release();
+		expect({ granted, held: gate.held }).toEqual({ granted: ["held", "next"], held: 0 });
+
+		// A free slot is given at once, even past the deadline; one given before its deadline is not taken back.
+		const free = await gate.reserve("bulk", async () => fake("free"), performance.now() - 1);
+		const inTime = gate.reserve("interactive", async () => fake("in-time"), performance.now() + 50);
+		await free.release();
+		const kept = await inTime;
+		await Bun.sleep(100);
+		expect(gate.held).toBe(1);
+		await kept.release();
+		expect(gate.held).toBe(0);
+	});
+
+	it("keeps a reservation whose deadline is not finite, or too far for a timer, waiting as one with none until a slot is given back", async () => {
+		const gate = new PgLaneGate(1);
+		const holder = await gate.reserve("bulk", async () => fake("held"));
+		const answers: Record<string, string> = {};
+		// A timer set to an infinite time, or more than 2^31 - 1 ms away, fires at once: the wait must not end that way.
+		const waitFor = (name: string, deadline: number) =>
+			gate
+				.reserve("interactive", async () => fake(name), deadline)
+				.then(
+					connection => {
+						answers[name] = "reserved";
+						return connection;
+					},
+					(err: unknown) => {
+						answers[name] = String(err);
+						return undefined;
+					},
+				);
+		const endless = waitFor("endless", Number.POSITIVE_INFINITY);
+		const far = waitFor("far", performance.now() + 2 ** 32);
+		await Bun.sleep(100);
+		expect({ answers, waiting: gate.waiting("interactive") }).toEqual({ answers: {}, waiting: 2 });
+		await holder.release();
+		await (await endless)?.release();
+		await (await far)?.release();
+		expect({ answers, held: gate.held }).toEqual({ answers: { endless: "reserved", far: "reserved" }, held: 0 });
+	});
+
+	it("gives no slot to a waiter whose deadline passed before the slot came back, though its timer has not run yet", async () => {
+		const { gate, granted, reserve } = recordingGate(1);
+		const holder = await reserve("held", "bulk");
+		const late = gate
+			.reserve(
+				"interactive",
+				async () => {
+					granted.push("late");
+					return fake("late");
+				},
+				performance.now() + 20,
+			)
+			.then(
+				() => "reserved",
+				(err: unknown) => (err instanceof PgLaneWaitTimeout ? "timed out" : String(err)),
+			);
+		const next = reserve("next", "interactive");
+		// The event loop is busy past the deadline, and the slot comes back in the same turn, before any timer runs.
+		Bun.sleepSync(60);
+		await holder.release();
+		expect(await late).toBe("timed out");
+		await (await next).release();
+		expect({ granted, held: gate.held }).toEqual({ granted: ["held", "next"], held: 0 });
+	});
+
 	it("is one gate per client, sized by the client's pool, and none for a client that names no pool size", () => {
 		const client = { options: { adapter: "postgres", max: 2 } };
 		const gate = pgLaneGate(client);
@@ -216,6 +309,20 @@ describe("PgLaneGate", () => {
 			expect(pgLaneGate({ options: { adapter: "postgres", max } })).toBeUndefined();
 		}
 		expect(() => new PgLaneGate(0)).toThrow(RangeError);
+	});
+
+	it("gives the store's PostgreSQL client, PostgresStoreClient, a gate the size of its pool", async () => {
+		// No connection is opened: postgres.js connects on the first query.
+		const client = new PostgresStoreClient("postgres://omp:pw@127.0.0.1:1/omp?sslmode=disable", {
+			max: 2,
+			idleTimeoutSeconds: 20,
+		});
+		try {
+			expect(client.options).toEqual({ adapter: "postgres", max: 2 });
+			expect(pgLaneGate(client)?.slots).toBe(2);
+		} finally {
+			await client.end();
+		}
 	});
 });
 

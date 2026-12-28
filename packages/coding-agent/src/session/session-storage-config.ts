@@ -9,15 +9,21 @@
  * `file` — the default — is the JSONL tree under the sessions directory and
  * resolves without touching anything. `sql` reads the connection string from
  * the named file (trimmed; the file, not the environment, carries the
- * credential), opens it with `Bun.SQL` — the dialect follows the URL scheme —
- * and awaits {@link SqlSessionStorage.create}, whose first round trip is
+ * credential), opens it — a PostgreSQL URL (`postgres://`, `postgresql://`)
+ * with postgres.js ({@link PostgresStoreClient}), any other with `Bun.SQL`,
+ * whose dialect follows the URL scheme — and awaits
+ * {@link SqlSessionStorage.create}, whose first round trip is
  * where an unreachable database fails. Every refusal names the variable or
  * setting that supplied the value and the path it named, never the connection
  * string: an unreadable or empty file, contents the driver cannot parse as a
  * connection URL (the driver's own error embeds the string, so it is not
- * attached as a cause either), and a database that cannot be opened each
- * refuse in those terms; the last also names the driver's code and, when a
- * server answered, the SQLSTATE it answered with. There is no fallback to file
+ * attached as a cause either), a URL that asks for `sslnegotiation=direct`
+ * with an `sslmode` that allows a connection without TLS (refused before any
+ * connection, as libpq 17 refuses it), a certificate file the URL names
+ * (`sslrootcert`, `sslcert`, `sslkey`) that cannot be read, and a database
+ * that cannot be opened each refuse in those terms; the last also names the
+ * driver's code and, when a server answered, the SQLSTATE it answered with.
+ * There is no fallback to file
  * storage: a misconfigured `sql` refuses to start rather than quietly writing
  * sessions somewhere else. With `openOnFirstUse` (`omp --no-session`) every
  * refusal but the last still comes at once; the database is opened, and can
@@ -28,7 +34,20 @@ import { toError } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
 import { Settings } from "../config/settings";
 import { FileSessionStorage, type SessionStorage, setDefaultSessionStorage } from "./session-storage";
-import { SESSION_LEASE_HEARTBEAT_MS, SqlSessionStorage } from "./sql-session-storage";
+import {
+	isPostgresUrl,
+	POSTGRES_STORE_DRIVER,
+	POSTGRES_STORE_DRIVER_VERSION,
+	PostgresStoreClient,
+	PostgresUrlRefusal,
+	type StoreTls,
+} from "./sql-postgres-client";
+import {
+	isLeaseHolder,
+	SESSION_LEASE_HEARTBEAT_MS,
+	type SqlSessionLease,
+	SqlSessionStorage,
+} from "./sql-session-storage";
 import { cfgSessionSqlDsnFile, cfgSessionStorage } from "./storage-settings";
 
 const SESSION_STORAGE_ENV = "OMP_SESSION_STORAGE";
@@ -39,22 +58,34 @@ const SESSION_SQL_DSN_FILE_ENV = "OMP_SESSION_SQL_DSN_FILE";
  * create objects in `public` sets it, the tables' owner having made them.
  */
 const SESSION_SQL_CREATE_TABLE_ENV = "OMP_SESSION_SQL_CREATE_TABLE";
+/**
+ * The store's lease holder token, 32 lower-case hex digits: set, the store
+ * claims sessions as that holder, so whoever started the process knows the
+ * holder its lease rows name; unset, the store makes a random one. Any other
+ * value, an empty one or one with surrounding whitespace included, refuses
+ * start before any connection.
+ */
+const SESSION_SQL_LEASE_HOLDER_ENV = "OMP_SESSION_SQL_LEASE_HOLDER";
 const SESSION_STORAGE_SETTING = cfgSessionStorage.id;
 const SESSION_SQL_DSN_FILE_SETTING = cfgSessionSqlDsnFile.id;
 
-// Bun opens every connection in a pool on its first query. Two connections let
-// a separate-path append proceed while a rename holds its transaction, without
-// spending Bun's default ten connections for every omp process. Keep the
+// At most two connections: Bun's SQL (MySQL) opens them all on its first
+// query, postgres.js (PostgreSQL) as statements need them. Two let a
+// separate-path append proceed while a rename holds its transaction, without
+// spending a driver's default ten connections for every omp process. Keep the
 // heartbeat's connection alive through its next interval, with one interval
 // of slack for delayed work. An unused spare can still close.
 //
-// No connection-level setting is sent: PgBouncer before 1.26 in transaction
-// mode refuses a `search_path` startup parameter, and a transaction-mode pool
-// would not keep a session-level `SET` for this client anyway. The store runs
-// each transaction on one connection it reserves, and its opening sets with
-// `SET LOCAL` every session setting the store depends on, `search_path`
-// included (see sql-session-postgres-settings.ts), which the pool keeps within
-// that transaction.
+// No session setting is sent at connection: PgBouncer before 1.26 in
+// transaction mode refuses a `search_path` startup parameter, and a
+// transaction-mode pool would not keep a session-level `SET` for this client
+// anyway. postgres.js's startup names only the login, the database,
+// `client_encoding` and `application_name`, plus any query parameter of the
+// connection string it does not read itself. The store runs each transaction
+// on one connection it reserves, and its opening sets with `SET LOCAL` every
+// session setting the store depends on, `search_path` included (see
+// sql-session-postgres-settings.ts), which the pool keeps within that
+// transaction.
 const SESSION_SQL_POOL_MAX = 2;
 const SESSION_SQL_POOL_IDLE_TIMEOUT_SECONDS = (2 * SESSION_LEASE_HEARTBEAT_MS) / 1000;
 
@@ -97,6 +128,49 @@ export async function resolveSessionStorage({
 		throw new SessionStorageConfigError(`${source} is ${JSON.stringify(kind)}; expected "file" or "sql"`);
 	}
 
+	const { dsn, source, dsnFile } = await readSqlDsn(settings, env);
+
+	const holderValue = leaseHolderFromEnv(env);
+
+	let client: SQL | PostgresStoreClient;
+	try {
+		if (isPostgresUrl(dsn)) {
+			client = new PostgresStoreClient(dsn, {
+				max: SESSION_SQL_POOL_MAX,
+				idleTimeoutSeconds: SESSION_SQL_POOL_IDLE_TIMEOUT_SECONDS,
+			});
+		} else {
+			client = new SQL(dsn, { max: SESSION_SQL_POOL_MAX, idleTimeout: SESSION_SQL_POOL_IDLE_TIMEOUT_SECONDS });
+		}
+	} catch (err) {
+		throw driverRefusal(source, dsnFile, dsn, err);
+	}
+	// Bun's SQL reads a string with no scheme (`host:5432/db`, `sessions.db`) as PostgreSQL; PostgreSQL opens only through postgres.js.
+	if (client.options.adapter === "postgres" && !(client instanceof PostgresStoreClient)) {
+		void client.end().catch(() => undefined);
+		throw new SessionStorageConfigError(
+			`${source} names ${dsnFile}, whose contents Bun's SQL would open as PostgreSQL; a PostgreSQL connection URL starts with postgres:// or postgresql://`,
+		);
+	}
+	const createTableValue = env[SESSION_SQL_CREATE_TABLE_ENV]?.trim().toLowerCase();
+	const createTable = !(createTableValue === "0" || createTableValue === "false");
+	// The CLI claims every session it writes, so a second live process moves off it.
+	const options = { client, claims: true, createTable, holder: holderValue };
+	// The client stays open: the next use tries the database again.
+	if (openOnFirstUse) return SqlSessionStorage.createOnFirstUse(options, err => openFailure(source, dsnFile, err));
+	try {
+		return await SqlSessionStorage.create(options);
+	} catch (err) {
+		void client.end().catch(() => undefined);
+		throw openFailure(source, dsnFile, err);
+	}
+}
+
+/** The `sql` store's connection string, trimmed, and the variable or setting and the path that named it. */
+async function readSqlDsn(
+	settings: Settings,
+	env: NodeJS.ProcessEnv,
+): Promise<{ dsn: string; source: string; dsnFile: string }> {
 	const envPath = env[SESSION_SQL_DSN_FILE_ENV]?.trim();
 	const dsnFile = envPath || cfgSessionSqlDsnFile.layered(settings)?.trim();
 	if (!dsnFile) {
@@ -105,7 +179,6 @@ export async function resolveSessionStorage({
 		);
 	}
 	const source = envPath ? SESSION_SQL_DSN_FILE_ENV : SESSION_SQL_DSN_FILE_SETTING;
-
 	let dsn: string;
 	try {
 		dsn = (await Bun.file(dsnFile).text()).trim();
@@ -118,26 +191,172 @@ export async function resolveSessionStorage({
 		);
 	}
 	if (!dsn) throw new SessionStorageConfigError(`${source} names ${dsnFile}, which is empty`);
+	return { dsn, source, dsnFile };
+}
 
-	let client: SQL;
-	try {
-		client = new SQL(dsn, { max: SESSION_SQL_POOL_MAX, idleTimeout: SESSION_SQL_POOL_IDLE_TIMEOUT_SECONDS });
-	} catch {
-		throw new SessionStorageConfigError(
-			`${source} names ${dsnFile}, but its contents are not a connection URL the database driver accepts`,
+/** The connection URL's parameters that name a file postgres.js reads when the client is made. */
+const CERTIFICATE_PARAMETERS = ["sslrootcert", "sslcert", "sslkey"] as const;
+
+/**
+ * Why the database driver refused to make a client for `dsn`. A URL that
+ * asks for TLS-direct with an `sslmode` that allows no TLS is refused before
+ * the driver sees it ({@link PostgresUrlRefusal}): that refusal names the two
+ * parameters and their values. postgres.js reads the certificate files the
+ * URL names (`sslrootcert`, `sslcert`, `sslkey`) as the client is made and
+ * throws the file system's error, which carries the file's path and the
+ * system's code: that refusal names the parameter (when the path is one's
+ * value), the file and the code. Any other error is contents that are no
+ * connection URL the driver accepts. The driver's own message is never
+ * shown: its URL parse error embeds the connection string.
+ */
+function driverRefusal(source: string, dsnFile: string, dsn: string, err: unknown): SessionStorageConfigError {
+	if (err instanceof PostgresUrlRefusal) {
+		return new SessionStorageConfigError(
+			`${source} names ${dsnFile}, whose connection URL is refused: ${err.message}`,
 		);
 	}
-	const createTableValue = env[SESSION_SQL_CREATE_TABLE_ENV]?.trim().toLowerCase();
-	const createTable = !(createTableValue === "0" || createTableValue === "false");
-	// The CLI claims every session it writes, so a second live process moves off it.
-	const options = { client, claims: true, createTable };
-	// The client stays open: the next use tries the database again.
-	if (openOnFirstUse) return SqlSessionStorage.createOnFirstUse(options, err => openFailure(source, dsnFile, err));
+	const fields = typeof err === "object" && err !== null ? (err as { code?: unknown; path?: unknown }) : {};
+	if (typeof fields.code === "string" && typeof fields.path === "string") {
+		const file = fields.path;
+		let parameter: string | undefined;
+		try {
+			const params = new URL(dsn).searchParams;
+			parameter = CERTIFICATE_PARAMETERS.find(name => params.get(name) === file);
+		} catch {
+			parameter = undefined;
+		}
+		const named = parameter
+			? `its connection URL's ${parameter} file ${file}`
+			: `the file ${file} its connection URL names`;
+		return new SessionStorageConfigError(
+			`${source} names ${dsnFile}, but ${named} could not be read (${fields.code})`,
+			{
+				cause: err,
+			},
+		);
+	}
+	return new SessionStorageConfigError(
+		`${source} names ${dsnFile}, but its contents are not a connection URL the database driver accepts`,
+	);
+}
+
+/**
+ * The lease holder {@link SESSION_SQL_LEASE_HOLDER_ENV} sets, `undefined` when
+ * it is unset. Read as set, untrimmed: an empty value or a holder with
+ * whitespace around it is not the holder form, and any value not in that form
+ * throws before any connection.
+ */
+function leaseHolderFromEnv(env: NodeJS.ProcessEnv): string | undefined {
+	const holder = env[SESSION_SQL_LEASE_HOLDER_ENV];
+	if (holder !== undefined && !isLeaseHolder(holder)) {
+		throw new SessionStorageConfigError(
+			`${SESSION_SQL_LEASE_HOLDER_ENV} must be 32 lower-case hexadecimal digits, the store's lease holder form`,
+		);
+	}
+	return holder;
+}
+
+/**
+ * What `omp session store-check --json` prints: one object with exactly these
+ * keys, `lease` and `readAt` only when `read` is `row`. INFRA-9380's actor PID
+ * 1 decodes it strictly, so a key added, renamed or dropped breaks that reader.
+ */
+export interface SessionStoreCheck {
+	driver: typeof POSTGRES_STORE_DRIVER;
+	driverVersion: string;
+	runtime: "bun";
+	runtimeVersion: string;
+	/**
+	 * How the store's connection opened, measured on its socket
+	 * ({@link PostgresStoreClient.tls}), never read from the connection
+	 * string; `none` also when no connection reached the server.
+	 */
+	tls: StoreTls;
+	/** `row`: the session's lease row was read; `none`: the store has none for it; `refused`: no answer about it. */
+	read: "row" | "none" | "refused";
+	/**
+	 * Present when `read` is `row`, absent otherwise: the holder the row names and its expiry by the database
+	 * clock, both as the database returned them (see {@link SqlSessionStorage.readLease}).
+	 */
+	lease?: Pick<SqlSessionLease, "holder" | "expiry">;
+	/**
+	 * Present when `read` is `row`, absent otherwise: the database clock in the statement that read the lease row,
+	 * in `expiry`'s form. The check does not judge the lease: a reader counts it live only when `expiry` is greater.
+	 */
+	readAt?: string;
+	/** One line for a person; the driver's code and SQLSTATE on a refusal; never the connection string. */
+	detail: string;
+}
+
+export interface CheckSessionStoreInput {
+	settings: Settings;
+	env: NodeJS.ProcessEnv;
+	sessionId: string;
+}
+
+/**
+ * Read `sessionId`'s lease row through the configured PostgreSQL store and
+ * report what was reached, writing nothing: the store's own client and
+ * opening, with claims and table creation off, and the lease read in a `READ
+ * ONLY` transaction. The store takes {@link SESSION_SQL_LEASE_HOLDER_ENV}'s
+ * holder, as the CLI's does. A database that refuses the connection, the
+ * login or the read is reported (`read: "refused"`), not thrown. Throws
+ * {@link SessionStorageConfigError} for a configuration with no PostgreSQL
+ * store to read, on the refusals {@link resolveSessionStorage} makes for it.
+ */
+export async function checkSessionStore({
+	settings,
+	env,
+	sessionId,
+}: CheckSessionStoreInput): Promise<SessionStoreCheck> {
+	const envKind = env[SESSION_STORAGE_ENV]?.trim();
+	const kind: unknown = envKind || (settings.rawValue(cfgSessionStorage) ?? cfgSessionStorage.default);
+	if (kind !== "sql") {
+		throw new SessionStorageConfigError(
+			`${envKind ? SESSION_STORAGE_ENV : SESSION_STORAGE_SETTING} is ${JSON.stringify(kind)}; store-check reads the "sql" session store`,
+		);
+	}
+	const { dsn, source, dsnFile } = await readSqlDsn(settings, env);
+	if (!isPostgresUrl(dsn)) {
+		throw new SessionStorageConfigError(
+			`${source} names ${dsnFile}, whose contents are not a PostgreSQL connection URL (postgres:// or postgresql://); store-check reads PostgreSQL stores`,
+		);
+	}
+	const holder = leaseHolderFromEnv(env);
+	let client: PostgresStoreClient;
 	try {
-		return await SqlSessionStorage.create(options);
+		client = new PostgresStoreClient(dsn, {
+			max: SESSION_SQL_POOL_MAX,
+			idleTimeoutSeconds: SESSION_SQL_POOL_IDLE_TIMEOUT_SECONDS,
+		});
 	} catch (err) {
-		void client.end().catch(() => undefined);
-		throw openFailure(source, dsnFile, err);
+		throw driverRefusal(source, dsnFile, dsn, err);
+	}
+	const report = (
+		read: SessionStoreCheck["read"],
+		lease: SqlSessionLease | undefined,
+		detail: string,
+	): SessionStoreCheck => ({
+		driver: POSTGRES_STORE_DRIVER,
+		driverVersion: POSTGRES_STORE_DRIVER_VERSION,
+		runtime: "bun",
+		runtimeVersion: Bun.version,
+		tls: client.tls() ?? "none",
+		read,
+		// Left out, not null, when nothing was read: PID 1's decoder refuses a null member.
+		...(lease ? { lease: { holder: lease.holder, expiry: lease.expiry }, readAt: lease.readAt } : {}),
+		detail,
+	});
+	try {
+		const storage = await SqlSessionStorage.create({ client, claims: false, createTable: false, holder });
+		const lease = await storage.readLease(sessionId);
+		return lease
+			? report("row", lease, "read the session's lease row")
+			: report("none", undefined, "the store has no lease row for the session");
+	} catch (err) {
+		return report("refused", undefined, failureDetail(err));
+	} finally {
+		await client.end().catch(() => undefined);
 	}
 }
 
@@ -148,32 +367,43 @@ export async function resolveSessionStorage({
  */
 function openFailure(source: string, dsnFile: string, err: unknown): SessionStorageConfigError {
 	const error = toError(err);
+	return new SessionStorageConfigError(
+		`${source} names ${dsnFile}, but the session database could not be opened: ${failureDetail(error)}`,
+		{ cause: error },
+	);
+}
+
+/** A driver error's message, with its code and, when a server answered, its SQLSTATE. */
+function failureDetail(err: unknown): string {
+	const error = toError(err);
 	const code = "code" in error ? error.code : undefined;
 	const labels = [code, serverSqlState(error)].filter(
 		(label): label is string => typeof label === "string" && label.length > 0,
 	);
-	const detail = labels.length > 0 ? `${error.message} (${labels.join(" ")})` : error.message;
-	return new SessionStorageConfigError(
-		`${source} names ${dsnFile}, but the session database could not be opened: ${detail}`,
-		{ cause: error },
-	);
+	return labels.length > 0 ? `${error.message} (${labels.join(" ")})` : error.message;
 }
 
 /** Five digits or upper-case letters: the SQL standard's SQLSTATE, which PostgreSQL and MySQL both send. */
 const SQLSTATE = /^[0-9A-Z]{5}$/;
 
 /**
- * The SQLSTATE a database server refused with, when the driver read one: Bun
- * keeps PostgreSQL's as `errno` and MySQL's as `sqlState`. Each driver gives
- * every server refusal one `code` (`ERR_POSTGRES_SERVER_ERROR`,
+ * The SQLSTATE a database server refused with, when the driver read one:
+ * PostgreSQL's as `errno` (Bun's PostgreSQL errors, and postgres.js's as
+ * {@link PostgresStoreClient} gives them), MySQL's as `sqlState`. Each driver
+ * gives every server refusal one `code` (`ERR_POSTGRES_SERVER_ERROR`,
  * `ERR_MYSQL_SERVER_ERROR`), so the SQLSTATE is what tells a server that
  * refuses for now (PostgreSQL 57P03, starting up; 53300, no connection slot
  * left) from one that will keep refusing (28P01, a password it rejects).
  */
 function serverSqlState(error: Error): string | undefined {
+	const { code, errno } = error as { code?: unknown; errno?: unknown };
 	const state =
-		error instanceof SQL.PostgresError ? error.errno : error instanceof SQL.MySQLError ? error.sqlState : undefined;
-	return state !== undefined && SQLSTATE.test(state) ? state : undefined;
+		typeof code === "string" && code.startsWith("ERR_POSTGRES_")
+			? errno
+			: error instanceof SQL.MySQLError
+				? error.sqlState
+				: undefined;
+	return typeof state === "string" && SQLSTATE.test(state) ? state : undefined;
 }
 
 /**

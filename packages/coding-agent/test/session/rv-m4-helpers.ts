@@ -5,7 +5,7 @@
  */
 import * as net from "node:net";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
-import { SQL } from "bun";
+import { openTestStoreClient, type TestStoreClient } from "../helpers/sql-session-storage";
 import { type LeaseDb, openLeaseDb, STILL } from "./sql-session-lease-fixture";
 
 export interface RvStatement {
@@ -173,7 +173,7 @@ export interface RvRig extends AsyncDisposable {
 	readonly db: LeaseDb;
 	readonly proxy: RvProxy;
 	readonly storage: SqlSessionStorage;
-	readonly client: InstanceType<typeof SQL>;
+	readonly client: TestStoreClient;
 	measure(run: () => Promise<unknown>): Promise<RvCounts>;
 }
 
@@ -198,9 +198,9 @@ export async function openRvRig(
 	const proxy = new RvProxy(target.hostname, Number(target.port || 5432));
 	await proxy.start();
 	const proxied = new URL(url);
-	proxied.hostname = "127.0.0.1";
+	proxied.hostname = target.hostname === "localhost" ? target.hostname : "127.0.0.1";
 	proxied.port = String(proxy.port);
-	const client = new SQL(proxied.href, {
+	const client = openTestStoreClient(proxied.href, {
 		max: options.max ?? 1,
 		idleTimeout: options.idleTimeout ?? 0,
 		connection: options.connection,

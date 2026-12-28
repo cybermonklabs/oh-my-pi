@@ -37,7 +37,7 @@ import {
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { RedisClient, SQL } from "bun";
 import { OWN_PROCESS_PROBE, runInOwnProcess } from "../helpers/own-process";
-import { openTestSqlClient } from "../helpers/sql-session-storage";
+import { openTestStoreClient, type TestStoreClient } from "../helpers/sql-session-storage";
 import { reserveWrapped } from "./sql-session-lease-fixture";
 
 const TIMESTAMP = "2026-11-27T00:00:00.000Z";
@@ -215,11 +215,10 @@ async function sqlStore(
 	const dir = adapter === "sqlite" ? await TempDir.create("@omp-index-entry-") : undefined;
 	if (dir) cleanup.defer(() => dir.remove());
 	const table = `omp_index_entry_${crypto.randomUUID().replaceAll("-", "").slice(0, 20)}`;
-	const client = (): InstanceType<typeof SQL> =>
-		dir ? openTestSqlClient({ adapter: "sqlite", filename: dir.join("sessions.db") }) : new SQL(url);
+	const client = () => openTestStoreClient(dir ? { adapter: "sqlite", filename: dir.join("sessions.db") } : url);
 	// Registered before any client a store opens, so they run after those end; the stack runs them last first, so
 	// the drops run in the order `_parts`, `_blobs`, `_refs`, the session table, and the dropping client ends after.
-	let dropper: InstanceType<typeof SQL> | undefined;
+	let dropper: TestStoreClient | undefined;
 	cleanup.defer(async () => {
 		await dropper?.end();
 	});
