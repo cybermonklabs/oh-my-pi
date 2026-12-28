@@ -1,0 +1,41 @@
+// Every `SqlSessionStorage:` message is authored by StoreError or a class of this file that extends it.
+declare const logger: { warn(message: string): void };
+declare const detail: string;
+declare const PREFIX: string;
+
+class StoreError extends Error {
+	constructor(message: string, options?: ErrorOptions) {
+		super(message, options);
+		this.name = "StoreError";
+	}
+}
+
+class FenceLockRefused extends StoreError {
+	constructor() {
+		super("SqlSessionStorage: a fence's lock read was refused");
+	}
+}
+
+class LateFenceLockRefused extends FenceLockRefused {}
+
+class BlobsGoneError extends LateFenceLockRefused {
+	constructor(count: number) {
+		super(`SqlSessionStorage: ${count} session image(s) are gone`);
+	}
+}
+
+export function author(count: number): Error[] {
+	// A warning is no error, and a message that names the store elsewhere is not the store's own.
+	logger.warn("SqlSessionStorage: the session table has no index on path");
+	return [
+		new StoreError("SqlSessionStorage: a write was refused"),
+		new StoreError('SqlSessionStorage: a "single-quoted" message'),
+		new StoreError("SqlSessionStorage: " + detail),
+		new FenceLockRefused(),
+		new BlobsGoneError(count),
+		new LateFenceLockRefused(),
+		new Error("the driver closed the connection"),
+		new Error(`${PREFIX} a message that starts with an interpolation, which the rule cannot read`),
+		new AggregateError([new Error("x")], "two failures, neither the store's"),
+	];
+}
