@@ -182,9 +182,10 @@ export interface SqlSessionStorageOptions {
 	createTable?: boolean;
 	/**
 	 * Largest blob one row of `<table>_blobs` holds; a larger one is stored
-	 * as parts of at most this size. Must be a positive integer. Default:
-	 * 512 MiB, or the server's `max_allowed_packet` less 1 MiB on MySQL and
-	 * MariaDB when that is smaller; a packet limit of at most 1 MiB is refused.
+	 * as parts of at most this size. Must be an integer of at least 128.
+	 * Default: 512 MiB, or the server's `max_allowed_packet` less 1 MiB on
+	 * MySQL and MariaDB when that is smaller; a packet limit that leaves less
+	 * than 128 bytes is refused.
 	 */
 	maxBlobBytes?: number;
 	/**
@@ -1479,6 +1480,12 @@ const BLOB_WRITE_ATTEMPTS = 3;
 const BLOB_RETRY_MS = 250;
 /** Largest blob the table takes on PostgreSQL and SQLite (both bound one value near 1 GB). */
 const MAX_BLOB_BYTES = 512 * 1024 * 1024;
+/**
+ * Smallest row limit for a blob: two part keys. A parted blob's row lists 64 hex digits a part, so under this a
+ * blob's list of parts can be exactly as long as the blob (64 bytes a part at a limit of 64), and the reader would
+ * give the list back as the blob.
+ */
+const MIN_BLOB_BYTES = 128;
 /** Room in a MySQL packet for the insert's statement and its other values, beside the blob. */
 const MYSQL_PACKET_HEADROOM = 1024 * 1024;
 /**
@@ -1488,6 +1495,13 @@ const MYSQL_PACKET_HEADROOM = 1024 * 1024;
  * reference, references each part, so no sweep takes a part of a kept blob.
  */
 const BLOB_PARTS_PATH = BLOB_PREFIX;
+/**
+ * How many parted rows deep the reader follows a parted blob's parts. The writer lists a part's row where the table
+ * holds it, and that row is itself parted only when an earlier write with a smaller limit stored it, so each level
+ * below the first needs a smaller limit than the one above it. A parted row deeper than this reads as missing (its
+ * blob's bytes then do not hash to its key), as a part that lists a blob it is part of does.
+ */
+export const BLOB_PART_DEPTH = 64;
 const SCHEMA_DOCS = 'docs/session.md ("SQL session storage")';
 /** How long a SQLite connection waits for another process's write lock, when the client sets no wait itself. */
 const SQLITE_BUSY_TIMEOUT_MS = 5000;
@@ -4220,8 +4234,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			);
 		}
 		const maxBlobBytes = options.maxBlobBytes ?? MAX_BLOB_BYTES;
-		if (!Number.isInteger(maxBlobBytes) || maxBlobBytes <= 0) {
-			throw new Error(`SqlSessionStorage: maxBlobBytes must be a positive integer (got ${String(maxBlobBytes)})`);
+		if (!Number.isInteger(maxBlobBytes) || maxBlobBytes < MIN_BLOB_BYTES) {
+			throw new Error(
+				`SqlSessionStorage: maxBlobBytes must be an integer of at least ${MIN_BLOB_BYTES} (got ${String(maxBlobBytes)})`,
+			);
 		}
 		this.#table = table;
 		this.#leaseTable = leaseTable;
@@ -7652,10 +7668,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					throw new Error("SqlSessionStorage: the server answered no max_allowed_packet");
 				}
 				const available = Math.floor(packet - MYSQL_PACKET_HEADROOM);
-				if (available < 1) {
+				if (available < MIN_BLOB_BYTES) {
 					throw new Error(
 						`SqlSessionStorage: max_allowed_packet must exceed ${MYSQL_PACKET_HEADROOM} bytes ` +
-							`to leave room for a blob chunk (got ${packet})`,
+							`by at least ${MIN_BLOB_BYTES} to leave room for a blob chunk (got ${packet})`,
 					);
 				}
 				return Math.min(bound, available);
@@ -7710,22 +7726,55 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		if (batch.length > 0) await readBatch();
 	}
 
-	/** A blob row's bytes; for a parted blob, its parts' bytes in order (a missing part leaves bytes that do not hash to the key). */
+	/**
+	 * A blob row's bytes; for a parted blob, its parts' bytes in order, a part that is itself parted read from its own
+	 * parts in turn. The parts are read breadth first: each level's distinct keys not yet read, in batches, so a read
+	 * fetches each row once however many parts list it. A missing part gives no bytes, so the blob's bytes then do not
+	 * hash to its key; so does a part that lists a blob it is part of, and a part of a parted row deeper than
+	 * {@link BLOB_PART_DEPTH} levels, whose parts are not read. A parted blob whose parts come to more bytes than its
+	 * `byte_len` gives none, so a damaged list that repeats a large part builds no buffer larger than its row states.
+	 */
 	async #wholeBlob(row: BlobRow): Promise<Buffer> {
-		const content = Buffer.from(row.content.buffer, row.content.byteOffset, row.content.byteLength);
-		if (rowNumber(row.byte_len) === content.byteLength) return content;
-		const keys = content.toString("latin1").match(/[0-9a-f]{64}/g) ?? [];
-		const parts = new Map<string, Buffer>();
-		for (const batch of batches(keys, BLOB_READ_BATCH)) {
-			const query = this.#q.selectBlobs(batch.length);
-			const rows = (await this.#exclusive(() =>
-				this.#readOne("blob.read", query, listValues("h", batch)),
-			)) as BlobRow[];
-			for (const part of rows) {
-				parts.set(part.sha256, Buffer.from(part.content.buffer, part.content.byteOffset, part.content.byteLength));
+		if (listedParts(row) === undefined)
+			return Buffer.from(row.content.buffer, row.content.byteOffset, row.content.byteLength);
+		const rows = new Map<string, BlobRow>([[row.sha256, row]]);
+		let parted = [row];
+		for (let depth = 1; parted.length > 0 && depth <= BLOB_PART_DEPTH; depth++) {
+			const wanted = new Set<string>();
+			for (const holder of parted) for (const key of listedParts(holder) ?? []) if (!rows.has(key)) wanted.add(key);
+			parted = [];
+			for (const batch of batches([...wanted], BLOB_READ_BATCH)) {
+				const query = this.#q.selectBlobs(batch.length);
+				const found = (await this.#exclusive(() =>
+					this.#readOne("blob.read", query, listValues("h", batch)),
+				)) as BlobRow[];
+				for (const part of found) {
+					rows.set(part.sha256, part);
+					if (listedParts(part) !== undefined) parted.push(part);
+				}
 			}
 		}
-		return Buffer.concat(keys.map(key => parts.get(key) ?? Buffer.alloc(0)));
+		// Assembled once a key; `within` holds the parted rows the walk is inside, so a loop back reads as missing.
+		const whole = new Map<string, Buffer>();
+		const within = new Set<string>();
+		const assemble = (part: BlobRow): Buffer => {
+			const keys = listedParts(part);
+			if (keys === undefined)
+				return Buffer.from(part.content.buffer, part.content.byteOffset, part.content.byteLength);
+			const done = whole.get(part.sha256);
+			if (done) return done;
+			within.add(part.sha256);
+			const pieces = keys.map(key => {
+				const found = within.has(key) ? undefined : rows.get(key);
+				return found === undefined ? Buffer.alloc(0) : assemble(found);
+			});
+			within.delete(part.sha256);
+			const length = pieces.reduce((sum, piece) => sum + piece.byteLength, 0);
+			const bytes = length > rowNumber(part.byte_len) ? Buffer.alloc(0) : Buffer.concat(pieces, length);
+			whole.set(part.sha256, bytes);
+			return bytes;
+		};
+		return assemble(row);
 	}
 
 	/** Of `hashes`, the rows whose bytes do not hash to their key (a parted blob's row is not checked). */

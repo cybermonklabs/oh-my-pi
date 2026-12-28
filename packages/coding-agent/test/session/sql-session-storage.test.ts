@@ -999,19 +999,21 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 });
 
 describe("SqlSessionStorage (blob size bounds)", () => {
-	it.each([0, -1, 0.5, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY])(
+	// Under 128 bytes, two part keys, a parted blob's list of parts can be exactly as long as the blob (64 bytes a part
+	// at 64, for one), and the reader would give the list back as the blob.
+	it.each([0, -1, 0.5, 1.5, 64, 127, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY])(
 		"rejects invalid maxBlobBytes (%s) before querying the database",
 		async maxBlobBytes => {
 			const { client, queries } = capturingClient("sqlite");
 			await expect(SqlSessionStorage.create({ client, maxBlobBytes })).rejects.toThrow(
-				/maxBlobBytes must be a positive integer/,
+				/maxBlobBytes must be an integer of at least 128/,
 			);
 			expect(queries).toEqual([]);
 		},
 	);
 
-	it.each([512 * 1024, 1024 * 1024])(
-		"refuses blob writes when MySQL max_allowed_packet (%s) leaves no chunk space",
+	it.each([512 * 1024, 1024 * 1024, 1024 * 1024 + 127])(
+		"refuses blob writes when MySQL max_allowed_packet (%s) leaves under 128 bytes for a chunk",
 		async maxPacket => {
 			const { client, queries } = capturingClient("mysql", undefined, { maxPacket });
 			const storage = await createLoaded({ client });
