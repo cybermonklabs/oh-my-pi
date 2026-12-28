@@ -4,7 +4,8 @@
  * and each clearing rebuild draw only the newest stored turns and read back from the store only those; the debug
  * transcript, export, `/tree` and a resumed session's state keep the whole history; and a running background job whose
  * call lies behind the cap (or the compaction cut) keeps a live card after the transcript, which leaves as the job
- * ends, while a card the transcript holds is sealed once its job ends without a last frame.
+ * ends, while a card the transcript holds is sealed once its job ends without a last frame. `omp render` prints the
+ * whole history.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
@@ -12,6 +13,7 @@ import * as path from "node:path";
 import type { AgentEvent } from "@oh-my-pi/pi-agent-core";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import { runRenderCommand } from "@oh-my-pi/pi-coding-agent/cli/render-cli";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
@@ -960,6 +962,30 @@ describe("a running background job's card after the transcript", () => {
 		expect({ first, second: state() }).toEqual({
 			first: { card: true, row: false, parked: true },
 			second: { card: true, row: false, parked: true },
+		});
+	}, 60_000);
+});
+
+describe("omp render under display.historyReplayMessages", () => {
+	it("prints every stored turn, also those the live chat's limit leaves out", async () => {
+		const shown = await showSession({ turns: 12, limit: 8 });
+		const live = shown.text();
+		const stdout = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+		let code: number;
+		let printed: string;
+		try {
+			code = await runRenderCommand({ session: shown.sessionFile, plain: true, width: 120, height: 40 });
+			printed = stdout.mock.calls.map(([chunk]) => String(chunk)).join("");
+		} finally {
+			stdout.mockRestore();
+		}
+		const turns = Array.from({ length: 12 }, (_, index) => index);
+		const missing = (text: string) => turns.filter(index => !new RegExp(`\\bHISTORY-${index}\\b`).test(text));
+		expect({ code, live: missing(live), printed: missing(printed), tail: printed.includes(LIVE_TAIL) }).toEqual({
+			code: 0,
+			live: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+			printed: [],
+			tail: true,
 		});
 	}, 60_000);
 });

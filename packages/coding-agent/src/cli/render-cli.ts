@@ -26,7 +26,7 @@ import { ModelRegistry } from "../config/model-registry";
 import { Settings } from "../config/settings";
 import { cfgBashReapBackground } from "../exec/settings";
 import { AppFrame } from "../modes/interactive/frame";
-import { cfgTuiScrollbackRows } from "../modes/settings";
+import { cfgDisplayHistoryReplayMessages, cfgTuiScrollbackRows } from "../modes/settings";
 import { InteractiveMode } from "../modes/interactive-mode";
 import { AgentSession } from "../session/agent-session";
 import { AuthStorage, SqliteAuthCredentialStore } from "../session/auth-storage";
@@ -83,6 +83,8 @@ export async function runRenderCommand(args: RenderCommandArgs): Promise<number>
 	cfgBashReapBackground.override(settings, false);
 	// The whole thread is printed from the transcript's blocks: none may leave for scrollback's sake.
 	cfgTuiScrollbackRows.override(settings, 0);
+	// Nor does the live chat's limit on stored history hold here: nobody waits at a prompt for this print.
+	cfgDisplayHistoryReplayMessages.override(settings, 0);
 	initTheme();
 
 	const storage = defaultSessionStorage();
