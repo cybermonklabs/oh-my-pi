@@ -684,7 +684,14 @@ interface DialectQueries {
 	 * `@dir_end`, with the prefix compared as bytes too. A compare as bytes is
 	 * no key range, and an `OR` with no key range on one side scans the whole
 	 * session table, on MySQL and MariaDB locking every row and gap until
-	 * COMMIT. The rows it returns are the only ones the delete takes.
+	 * COMMIT. With both sides key ranges the optimizer can still choose that
+	 * scan by cost: InnoDB's estimate of the range counts the deleted rows its
+	 * purge has not removed yet, which the table's statistics leave out, so
+	 * after a large delete under the directory a scan of the whole primary key
+	 * looks cheaper. So on MySQL and MariaDB the statement with `under` names
+	 * `FORCE INDEX (PRIMARY)`, under which a scan is taken only when no range
+	 * of the key can serve the read. The rows it returns are the only ones the
+	 * delete takes.
 	 */
 	lockSessionRowsForWrite: ((count: number, under: boolean) => Statement) | undefined;
 	/** MySQL: the paths of `count` paths that have a session row, read without a lock. */
@@ -3398,7 +3405,12 @@ function buildQueries(
 				? undefined
 				: (count, under) =>
 						sql(
-							`SELECT path FROM ${table} WHERE path IN (${inList("p", count)})` +
+							`SELECT path FROM ${table}` +
+								// MySQL and MariaDB: the directory's range by the primary key whatever the row estimates, as a
+								// scan of the whole key would lock every row of the table (see
+								// DialectQueries.lockSessionRowsForWrite).
+								(under && mysql ? " FORCE INDEX (PRIMARY)" : "") +
+								` WHERE path IN (${inList("p", count)})` +
 								// The rows under `@dir`, the only ones the directory delete takes: those whose prefix is
 								// exactly `@dir`, by the directory's range (on PostgreSQL of `path COLLATE "C"`), so the lock
 								// reads and locks only those rows (on MySQL and MariaDB, and the gaps around them).
@@ -9814,7 +9826,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * it locked, and the caller changes only those. Otherwise (PostgreSQL, and
 	 * MySQL with `under`) it answers, as `locked`, every row it locked, and no
 	 * `present`: the caller changes every path. On MySQL and MariaDB the rows under the directory are read
-	 * by the directory's key range (see
+	 * by the directory's key range, with the primary key forced (see
 	 * {@link DialectQueries.lockSessionRowsForWrite}): the lock takes those
 	 * rows, the gaps between them and the gaps at either end of the range, up
 	 * to the nearest row outside it (MariaDB locks the first row past the
