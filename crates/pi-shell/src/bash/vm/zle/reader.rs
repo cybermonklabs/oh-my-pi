@@ -1088,6 +1088,7 @@ impl Reader {
 			nchars:     None,
 			part:       0,
 			timeout_ns: None,
+			bash_read:  false,
 		};
 		let answer = probe::perform(k, cx, vp, &mut self.sc, &input)?;
 		self.sc.recycle();

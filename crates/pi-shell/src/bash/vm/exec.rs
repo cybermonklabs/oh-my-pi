@@ -2256,6 +2256,7 @@ fn read_script_line(
 		nchars:     None,
 		part:       0,
 		timeout_ns: None,
+		bash_read:  false,
 	};
 	let answer = match probe::cached(&sc, &input).cloned() {
 		Some(answer) => answer,

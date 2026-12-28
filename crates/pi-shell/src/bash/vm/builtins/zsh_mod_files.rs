@@ -128,6 +128,7 @@ impl<'a> Fsq<'a> {
 			nchars:     None,
 			part:       self.part,
 			timeout_ns: None,
+			bash_read:  false,
 		};
 		self.part += 1;
 		match ctx.probe(probe) {

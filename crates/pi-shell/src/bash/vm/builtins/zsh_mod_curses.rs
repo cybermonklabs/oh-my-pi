@@ -945,6 +945,7 @@ impl Reader {
 			nchars: Some(1),
 			part: self.part,
 			timeout_ns,
+			bash_read: false,
 		};
 		self.part += 1;
 		Ok(match ctx.probe(p)? {

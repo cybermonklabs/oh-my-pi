@@ -539,6 +539,8 @@ enum Ended {
 	Eof,
 	/// The timeout passed first (status 142).
 	TimedOut,
+	/// The line grew past [`probe::INPUT_MAX`]: a read error (status 1).
+	TooLong,
 }
 
 /// What [`read_line`] reads: the fd, where to stop, and how long to wait.
@@ -563,12 +565,15 @@ fn read_line(
 	let LineSpec { fd, delim, nchars, raw, cs, timeout_ns } = spec;
 	let mut st = LineState::default();
 	let mut part = 0;
+	// Bytes of the parts so far (continuation lines).
+	let mut taken = 0usize;
 	loop {
 		if nchars.is_some_and(|n| st.full(n)) {
 			return Ok((st.finish(), Ended::Complete));
 		}
 		let want = nchars.map(|n| st.want(n));
-		let probe = Probe::Input { fd, delim, lines: 1, nchars: want, part, timeout_ns };
+		let probe =
+			Probe::Input { fd, delim, lines: 1, nchars: want, part, timeout_ns, bash_read: true };
 		let answer = match ctx.probe(probe) {
 			Ok(a) => a,
 			Err(need) => {
@@ -582,9 +587,15 @@ fn read_line(
 				return Err(need);
 			},
 		};
-		let ProbeResult::Input { data, eof, timed_out } = answer else {
-			return Ok((st.finish(), Ended::Eof));
+		let (data, eof, timed_out) = match answer {
+			ProbeResult::Input { data, eof, timed_out } => (data, eof, timed_out),
+			ProbeResult::Bytes(Err(_)) => return Ok((st.finish(), Ended::TooLong)),
+			_ => return Ok((st.finish(), Ended::Eof)),
 		};
+		taken = taken.saturating_add(data.len());
+		if taken > probe::INPUT_MAX {
+			return Ok((st.finish(), Ended::TooLong));
+		}
 		let ended = st.feed(&data, raw, delim, cs);
 		if timed_out {
 			return Ok((st.finish(), Ended::TimedOut));
@@ -722,6 +733,11 @@ pub fn read(ctx: &mut Ctx<'_, '_>, args: &[BString]) -> R {
 			Ended::Eof => 1,
 			// 128 + SIGALRM, as bash reports a `read` timeout.
 			Ended::TimedOut => 142,
+			// bash's read error: the message, and no variable is set.
+			Ended::TooLong => {
+				ctx.usage(format!("read error: {fd}: {}", probe::too_long()));
+				return done(1);
+			},
 		};
 		(marked, status)
 	};
@@ -884,8 +900,15 @@ pub fn select_next(
 		.unwrap_or_default();
 	let mut part = 0;
 	let result = loop {
-		let p =
-			Probe::Input { fd: 0, delim: Some(b'\n'), lines: 1, nchars: None, part, timeout_ns: None };
+		let p = Probe::Input {
+			fd: 0,
+			delim: Some(b'\n'),
+			lines: 1,
+			nchars: None,
+			part,
+			timeout_ns: None,
+			bash_read: true,
+		};
 		// zsh pages the menu: each page moves `more` on, so a replayed
 		// part computes it again.
 		let zsh_menu = if zsh && print_menu {
