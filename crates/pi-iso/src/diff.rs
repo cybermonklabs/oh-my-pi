@@ -181,10 +181,11 @@ async fn git_run_allow_exit1(cwd: &Path, args: &[&str]) -> IsoResult<Vec<u8>> {
 /// `--work-tree`) and without this process's repository-local Git variables
 /// (`crate::git_process`), so neither can point it at another repository.
 async fn git_spawn(cwd: &Path, args: &[&str]) -> IsoResult<std::process::Output> {
+	let repo = crate::git_process::git_spelling(cwd);
 	let mut git_dir = std::ffi::OsString::from("--git-dir=");
-	git_dir.push(cwd.join(".git"));
+	git_dir.push(repo.join(".git"));
 	let mut work_tree = std::ffi::OsString::from("--work-tree=");
-	work_tree.push(cwd);
+	work_tree.push(&repo);
 	let mut cmd = Command::new("git");
 	for name in crate::git_process::LOCAL_GIT_ENV {
 		cmd.env_remove(name);

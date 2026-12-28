@@ -85,7 +85,7 @@ pub(crate) fn run_post_checkout_hook(
 	};
 	#[cfg(windows)]
 	let result = match interpreter(&hook) {
-		Some(interpreter) => run(&interpreter, Some(&script_argument(&hook))),
+		Some(interpreter) => run(&interpreter, Some(&hook)),
 		None => run(&hook, None),
 	};
 	#[cfg(not(windows))]
@@ -191,20 +191,4 @@ fn interpreter(hook: &Path) -> Option<PathBuf> {
 		.into_iter()
 		.map(|dir| dir.join(&file))
 		.find(|candidate| candidate.is_file())
-}
-
-/// `hook` as Git for Windows hands it to the interpreter: with forward
-/// slashes, as git spells its paths, and without the `\\?\` prefix of a
-/// canonical path. The MSYS runtime of Git's `sh` reads a backslash in an
-/// argument as an escape, and cannot open a `\\?\` path.
-#[cfg(windows)]
-fn script_argument(hook: &Path) -> PathBuf {
-	let Some(text) = hook.to_str() else {
-		return hook.to_path_buf();
-	};
-	let text = match text.strip_prefix(r"\\?\UNC\") {
-		Some(share) => format!(r"\\{share}"),
-		None => text.strip_prefix(r"\\?\").unwrap_or(text).to_owned(),
-	};
-	PathBuf::from(text.replace('\\', "/"))
 }
