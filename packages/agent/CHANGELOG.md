@@ -36,6 +36,7 @@
 
 ### Changed
 
+- A `Tokenizer` reads its model and options once, when it is built. `Tokenizer.countingKey` names everything that its counts depend on, and `countsAlike` compares that key.
 - Prune and shake reuse a session-owned `PrefixToolCallCache`, invalidated on history edits and released when the conversation ends.
 
 ### Fixed
