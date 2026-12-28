@@ -10432,7 +10432,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.agent.setAppendOnlyContext(undefined);
 		this.rawSseDebugBuffer.clear();
 		if (!options.keepTranscript) this.sessionManager.releaseRetainedEntries();
-		this.#maintenance.clearPrefixToolCalls();
+		this.#maintenance.clearConversationCaches();
 		// The newest request's arm holds a copy of the messages; the warmer let go of its own at dispose's cancel.
 		this.#lastRequestArm = undefined;
 	}
@@ -10571,7 +10571,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// newSession()).
 		this.#clearCheckpointRuntimeState();
 		this.#clearSessionScopedToolState();
-		this.#maintenance.clearPrefixToolCalls();
+		this.#maintenance.clearConversationCaches();
 
 		// Rotate provider-side session state so a provider that keeps conversation
 		// history server-side starts a brand-new exchange rather than resuming the
@@ -18248,7 +18248,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			} finally {
 				// The manager drops the old entries before it writes the new journal, so release
 				// what the cache indexed from them even when that write fails.
-				this.#maintenance.clearPrefixToolCalls();
+				this.#maintenance.clearConversationCaches();
 				this.#bash.finishSessionTransition(bashTransition, sessionTransitioned);
 			}
 
@@ -20667,7 +20667,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// The switch has committed: a rolled-back one must not write the target's journal.
 			this.#persistRebuiltEvalStateContext(this.agent.state.messages);
 			// Even a reload of the same file loaded new entries in place of the ones the cache indexed.
-			this.#maintenance.clearPrefixToolCalls();
+			this.#maintenance.clearConversationCaches();
 			if (switchingToDifferentSession || didReloadConversationChange) {
 				this.#clearSessionScopedToolState();
 			}
@@ -21040,7 +21040,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			} finally {
 				// Both manager calls replace the old entries before they write the new journal, so
 				// release what the cache indexed from them even when that write fails.
-				this.#maintenance.clearPrefixToolCalls();
+				this.#maintenance.clearConversationCaches();
 				this.#bash.finishSessionTransition(bashTransition, sessionTransitioned);
 			}
 			// As on a switch: the outgoing session's background jobs share this agent id, so their
@@ -21192,7 +21192,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			} finally {
 				// The manager replaces the old entries before it writes the new journal, so release
 				// what the cache indexed from them even when that write fails.
-				this.#maintenance.clearPrefixToolCalls();
+				this.#maintenance.clearConversationCaches();
 				this.#bash.finishSessionTransition(bashTransition, sessionTransitioned);
 			}
 			// As in {@link #branchIntoNewSession}: cancelled once the new session exists. Before the
