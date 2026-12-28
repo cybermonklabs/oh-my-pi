@@ -863,7 +863,26 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 					trackLateCleanup(cleanup, { agentId: opts.agentId, resource: "isolation" });
 					handedOn = cleanup;
 				} else {
-					await cleanup;
+					await cleanup.catch(error => {
+						const message = error instanceof Error ? error.message : String(error);
+						const kept = workspace?.dir;
+						// Nothing was captured (a failed run's changes, or a run that threw before its capture): what
+						// the cleanup left of the workspace may be the only copy of the run's changes, so the run
+						// ends on an error that says where it is.
+						if (handedOff === undefined) {
+							throw new Error(
+								`Isolated task cleanup failed before the run's changes were captured; what it left of the workspace is kept at ${kept}: ${message}`,
+								{ cause: error },
+							);
+						}
+						// The caller already holds the run's changes (their patch files, or the task branch), so what
+						// the cleanup left loses nothing: the run keeps its result, as when a release's cleanup fails.
+						logger.warn("Isolated task cleanup failed; its workspace was left", {
+							agentId: opts.agentId,
+							path: kept,
+							error: message,
+						});
+					});
 				}
 			}
 		} finally {
