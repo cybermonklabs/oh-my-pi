@@ -26,7 +26,11 @@
  * salvage read's `runsOnly` argument by the row whose newest reply came from outside the agent's
  * runs; the boundary by the silent-drive rows, also once a rebuilt context hands the reply the drive
  * began with back as a copy, which the boundary refuses by the identity stored with the reply
- * (`isSameReply`), never by the object.
+ * (`isSameReply`), never by the object. The boundary refuses every reply the session held when the
+ * drive began, not only that one: the rows whose prompt navigates the tree bound it for an earlier
+ * task's reply on the drive's branch and on another branch, and the rows whose session could not list
+ * its replies at the start (read from the newest compaction on, or switched to another session file)
+ * bound what the salvage takes then: the reply the drive's own run ended with, and no other.
  *
  * Three of these bounds hold at this commit and had no row of their own, which is why the rows for
  * them exist: a mutation diagonal over the drive's result reads — dropping each bound in turn —
@@ -79,6 +83,9 @@ const PRUNED_REFUSAL = "REFUSAL the session pruned and retained for post-settle 
 const RECOVERY_GAVE_UP = "OUTCOME the session synthesised when recovery gave up on this drive's turn";
 /** Text a run of this drive left half-written before it was cancelled: its own, and its to salvage. */
 const OWN_PARTIAL_TEXT = "TEXT this drive's own run left unfinished when it was cancelled";
+/** The replies two earlier tasks' runs ended with, the second the newest when the drive begins. */
+const FIRST_TASK_TEXT = "TEXT of the reply the first of two earlier tasks ended with";
+const SECOND_TASK_TEXT = "TEXT of the reply the second of two earlier tasks ended with";
 
 const baseAgent: AgentDefinition = {
 	name: "task",
@@ -168,6 +175,19 @@ interface HarnessOptions {
 	 * clears: the session's reader answers with it all along, as the real reader does while it holds one.
 	 */
 	retainedThroughout?: AssistantMessage;
+	/**
+	 * The session manager read its session from the newest compaction on, as a resume does: it refuses
+	 * to list its entries, so the replies before the cut are not known when the drive begins.
+	 */
+	historyFromCut?: boolean;
+	/** This drive's first run moves the session to another session file, as a switch does. */
+	switchesSession?: boolean;
+	/**
+	 * A reply from before this drive that its first run makes the transcript's newest with no
+	 * `message_end`: what a load of the entries before the cut and a tree navigation to one of them
+	 * bring back, or a switch to another session file.
+	 */
+	broughtBack?: AssistantMessage;
 }
 
 /**
@@ -192,7 +212,20 @@ function createHarness(options: HarnessOptions): AgentSession {
 		agent: { state: { systemPrompt: ["test"] } },
 		model: undefined,
 		extensionRunner: undefined,
-		sessionManager: { appendSessionInit: () => {} },
+		sessionManager: {
+			appendSessionInit: () => {},
+			...(options.switchesSession
+				? { getSessionId: () => (prompts === 0 ? "the session the drive began on" : "the session it switched to") }
+				: {}),
+			...(options.historyFromCut
+				? {
+						isHistoryLoaded: () => false,
+						getEntries: () => {
+							throw new Error("The entries before the newest compaction's cut are not loaded");
+						},
+					}
+				: {}),
+		},
 		settings: Settings.isolated(),
 		getActiveToolNames: () => ["read", "yield"],
 		getEnabledToolNames: () => ["read", "yield"],
@@ -215,6 +248,7 @@ function createHarness(options: HarnessOptions): AgentSession {
 			}
 			// A reply the monitor never receives: appended to the transcript with no `message_end`.
 			if (prompts === 1 && options.partialReply) runReplies.push(options.partialReply);
+			if (prompts === 1 && options.broughtBack) runReplies.push(options.broughtBack);
 			if (prompts === 1) options.cancelOnFirstRun?.abort();
 			if (options.silentRuns || options.partialReply) return true;
 			const message = options.ownReply ?? assistantMessage({ stopReason: "stop" });
@@ -307,7 +341,7 @@ describe("subagent drive result ownership", () => {
 		tempDir.removeSync();
 	});
 
-	const drive = (session: AgentSession, signal?: AbortSignal) => {
+	const drive = (session: AgentSession, signal?: AbortSignal, structured?: boolean) => {
 		useRegisteredSession(session, tempDir.path());
 		return runSubprocess({
 			cwd: tempDir.path(),
@@ -317,6 +351,7 @@ describe("subagent drive result ownership", () => {
 			index: 0,
 			id: AGENT_ID,
 			...(signal ? { signal } : {}),
+			...(structured === undefined ? {} : { structured }),
 		});
 	};
 
@@ -767,6 +802,129 @@ describe("subagent drive result ownership", () => {
 			}
 		}, 30_000);
 	}
+
+	for (const target of [
+		{ name: "the reply it began with", branch: "the drive's", to: "second" },
+		{ name: "an earlier task's reply on its branch", branch: "the drive's", to: "first" },
+		{ name: "an earlier task's reply on another branch", branch: "another", to: "first" },
+	] as const) {
+		it(`salvages nothing when a tree navigation in its prompt brings back ${target.name}`, async () => {
+			// The drive begins on the second of two earlier tasks, so the reply its session's reader answers
+			// with then is the second task's. Its run navigates the tree and is cancelled before it sends
+			// anything, so it has no activity of its own to report. The navigation makes another reply the
+			// newest: the second task's again as a copy, or the first task's, an ancestor of the second's or
+			// on a branch of its own. Refused only by the reply it began with, the salvage reported the first
+			// task's reply as this drive's last activity.
+			const live = liveSession();
+			try {
+				live.sessionManager.appendMessage({ role: "user", content: "the first task", timestamp: Date.now() });
+				const first = live.sessionManager.appendMessage(
+					assistantMessage({ stopReason: "stop", content: [{ type: "text", text: FIRST_TASK_TEXT }] }),
+				);
+				if (target.branch === "another") live.sessionManager.resetLeaf();
+				live.sessionManager.appendMessage({ role: "user", content: "the second task", timestamp: Date.now() });
+				const second = live.sessionManager.appendMessage(
+					assistantMessage({ stopReason: "length", content: [{ type: "text", text: SECOND_TASK_TEXT }] }),
+				);
+				// An entry after both replies, so a navigation to either moves the leaf and rebuilds.
+				live.sessionManager.appendCustomEntry("after-both-tasks", {});
+				live.replaceMessagesFromSessionContext(live.buildDisplaySessionContext().messages);
+				const began = textOf(live.getLastAssistantMessage({ runsOnly: true }));
+				const cancel = new AbortController();
+				let seen = "";
+				vi.spyOn(live, "prompt").mockImplementation(async () => {
+					const navigation = await live.navigateTree(target.to === "first" ? first : second);
+					if (navigation.cancelled) throw new Error("Expected the navigation to complete");
+					seen = textOf(live.getLastAssistantMessage({ runsOnly: true }));
+					cancel.abort();
+					return true;
+				});
+
+				const result = await drive(live, cancel.signal);
+
+				const everything = `${result.error ?? ""}\n${result.stderr}\n${result.output ?? ""}`;
+				expect({
+					began,
+					seen,
+					exitCode: result.exitCode,
+					lastActivity: String(result.output ?? "").includes("last activity:"),
+					first: everything.includes(FIRST_TASK_TEXT),
+					second: everything.includes(SECOND_TASK_TEXT),
+				}).toEqual({
+					began: SECOND_TASK_TEXT,
+					seen: target.to === "first" ? FIRST_TASK_TEXT : SECOND_TASK_TEXT,
+					exitCode: 1,
+					lastActivity: false,
+					first: false,
+					second: false,
+				});
+			} finally {
+				await live.dispose();
+			}
+		}, 30_000);
+	}
+
+	for (const { name, ...unlisted } of [
+		{ name: "its session manager read the session from the newest compaction on", historyFromCut: true },
+		{ name: "its run switched the session to another session file", switchesSession: true },
+	]) {
+		it(`salvages nothing it cannot tell from an earlier reply when ${name}`, async () => {
+			// The boundary lists every reply the session held when the drive began, and refuses each. Here it
+			// cannot list them all: a session manager that read its session from the newest compaction on
+			// refuses to list its entries, and a switch brings in another session file's replies, which it
+			// never listed. The drive's run brings an earlier reply back and sends no request, so the reply
+			// the salvage reads is not known to be new, and it reports no last activity.
+			const cancel = new AbortController();
+			const result = await drive(
+				createHarness({
+					...unlisted,
+					broughtBack: assistantMessage({
+						stopReason: "stop",
+						content: [{ type: "text", text: PREVIOUS_DRIVE_TEXT }],
+					}),
+					silentRuns: true,
+					cancelOnFirstRun: cancel,
+				}),
+				cancel.signal,
+			);
+
+			const everything = `${result.error ?? ""}\n${result.stderr}\n${result.output ?? ""}`;
+			expect({
+				exitCode: result.exitCode,
+				lastActivity: String(result.output ?? "").includes("last activity:"),
+				earlier: everything.includes(PREVIOUS_DRIVE_TEXT),
+			}).toEqual({ exitCode: 1, lastActivity: false, earlier: false });
+		}, 30_000);
+	}
+
+	it("salvages the reply its own run ended with when its session manager could not list the replies", async () => {
+		// The positive half of the rows above: where the boundary could not list every reply, the one the
+		// monitor saw this drive's own run end with is still this drive's. A message-result drive whose
+		// last reply started more work has no report turn, so that reply's text reaches the result
+		// through the salvage alone.
+		const cancel = new AbortController();
+		const result = await drive(
+			createHarness({
+				historyFromCut: true,
+				ownReply: assistantMessage({
+					stopReason: "aborted",
+					content: [
+						{ type: "text", text: OWN_REPLY_TEXT },
+						{ type: "toolCall", id: "call-own-run", name: "read", arguments: { path: "notes.txt" } },
+					],
+				}),
+				cancelOnFirstRun: cancel,
+			}),
+			cancel.signal,
+			false,
+		);
+
+		expect({
+			exitCode: result.exitCode,
+			lastActivity: String(result.output ?? "").includes("last activity:"),
+			own: String(result.output ?? "").includes(OWN_REPLY_TEXT),
+		}).toEqual({ exitCode: 1, lastActivity: true, own: true });
+	}, 30_000);
 
 	it("salvages nothing from a newer reply from outside the runs when its runs send no request", async () => {
 		// The salvage reads the session for runs only. A reply from outside the agent's runs, newer than

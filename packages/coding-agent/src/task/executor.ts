@@ -129,7 +129,7 @@ import { SKILL_PROMPT_MESSAGE_TYPE } from "../session/messages";
 import { SessionManager, type SessionPersistenceView } from "../session/session-manager";
 import { maskStoredData } from "../session/session-entry-mask";
 import { artifactKey, defaultSessionStorage, type SessionStorage } from "../session/session-storage";
-import { isSameReply } from "../session/turn-persistence";
+import { sessionMessagePersistenceKey } from "../session/turn-persistence";
 import { truncateTail } from "@oh-my-pi/pi-tui/tools/streaming-output";
 import {
 	AUTO_THINKING,
@@ -2471,24 +2471,71 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	};
 
 	/**
-	 * What the session's reader answered with when this monitor took the session over, and whether a
-	 * terminal failure was retained in front of it then: the work of a drive or a wake turn that had
-	 * already ended, never of this one. {@link captureSalvage} refuses that reply by the identity stored
-	 * with it ({@link isSameReply}), not by the object, so a cancelled run that produced nothing of its
-	 * own salvages nothing, also after a context rebuild handed the reply back as a copy.
+	 * What the session held when this monitor took it over: the work of drives and wake turns that had
+	 * already ended, never of this one. {@link captureSalvage} hands none of it over as this run's last
+	 * activity.
+	 *
+	 * That is every reply the session held then, not only the one its reader answered with: a tree
+	 * navigation, a context rebuild or a reload during this run makes any of them the session's newest
+	 * run reply again, an older one or one on another branch as readily as the last, and hands it back
+	 * as a copy. So each is kept by its object and by the identity stored with it
+	 * ({@link sessionMessagePersistenceKey}, what `isSameReply` compares), from the transcript and from
+	 * every branch of the session's tree, and whether a terminal failure was retained in front of them.
 	 */
-	let replyAtStart: AssistantMessage | undefined;
 	let retainedAtStart: AssistantMessage | undefined;
+	const repliesHeldAtStart = new WeakSet<AgentMessage>();
+	const replyKeysHeldAtStart = new Set<string>();
+	/**
+	 * Whether the boundary listed every reply the session can hand back. A session manager that read its
+	 * session from the newest compaction on refuses to list its entries, so the replies before the cut and
+	 * on other branches stay unknown here.
+	 */
+	let repliesListedAtStart = true;
+	/** The session the boundary listed the replies of: a switch to another one brings back replies it never listed. */
+	let sessionIdAtStart: string | undefined;
 	let replyAtStartTaken = false;
+	/** The session manager's readers the boundary uses. A session built for a test or a host may carry none of them. */
+	type BoundaryManager = Partial<Pick<SessionManager, "getEntries" | "getSessionId" | "isHistoryLoaded">> | undefined;
+	const holdAtStart = (message: AgentMessage | undefined): void => {
+		if (message?.role !== "assistant") return;
+		repliesHeldAtStart.add(message);
+		// As `isSameReply` reads it: a reply with no timestamp has no stored identity, only its object.
+		if (typeof message.timestamp !== "number") return;
+		const key = sessionMessagePersistenceKey(message);
+		if (key !== undefined) replyKeysHeldAtStart.add(key);
+	};
+	/** Whether `reply` is, or is a copy of, a reply the session held at the boundary. */
+	const heldAtStart = (reply: AssistantMessage): boolean => {
+		if (repliesHeldAtStart.has(reply)) return true;
+		if (typeof reply.timestamp !== "number") return false;
+		const key = sessionMessagePersistenceKey(reply);
+		return key !== undefined && replyKeysHeldAtStart.has(key);
+	};
 	/** Record the boundary once, the first time this monitor is given its session. */
 	const takeReplyBoundary = (session: AgentSession): void => {
 		if (replyAtStartTaken) return;
 		replyAtStartTaken = true;
 		try {
-			replyAtStart = session.getLastAssistantMessage({ runsOnly: true });
+			holdAtStart(session.getLastAssistantMessage({ runsOnly: true }));
 			retainedAtStart = session.retainedTerminalFailure;
 		} catch {
 			// A partial session may not implement the readers; the salvage read below fails the same way.
+		}
+		try {
+			// A session built for a test or a host may carry no transcript or tree of its own.
+			for (const message of session.messages ?? []) holdAtStart(message);
+			for (const message of session.state?.messages ?? []) holdAtStart(message);
+			const manager: BoundaryManager = session.sessionManager;
+			sessionIdAtStart = manager?.getSessionId?.();
+			if (manager?.isHistoryLoaded?.() === false) {
+				repliesListedAtStart = false;
+			} else if (manager?.getEntries) {
+				for (const entry of manager.getEntries()) {
+					if (entry.type === "message") holdAtStart(entry.message);
+				}
+			}
+		} catch {
+			repliesListedAtStart = false;
 		}
 	};
 
@@ -2583,21 +2630,31 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		// What the session's reader must not hand over is work from before this monitor took the
 		// session: a cancelled drive whose runs send no request adds no reply, so the transcript
 		// still ends with the one the drive before it produced, and that is the earlier drive's last
-		// activity, not this drive's. The two bounds below are what tells them apart.
+		// activity, not this drive's; and a tree navigation, a rebuild or a reload in the drive's prompt
+		// makes any older reply the newest again. The bounds below are what tells them apart.
 		try {
 			// Runs only: a reply from outside the agent's runs is no run's last activity, and as the
 			// transcript's newest it would stand in front of the reply the boundary refuses.
 			const last = session.getLastAssistantMessage({ runsOnly: true });
-			// The reply the monitor began with, by the identity stored with it: an earlier drive's reply
-			// reads exactly like one of this drive's, and a context rebuilt meanwhile (a tree navigation,
-			// a reload) hands it back as a copy, which a comparison of objects took for a new reply.
-			if (!last || (replyAtStart !== undefined && isSameReply(last, replyAtStart))) return;
+			// A reply the session held when the boundary was taken, by the identity stored with it: an
+			// earlier drive's reply reads exactly like one of this drive's, and a context rebuilt meanwhile
+			// hands it back as a copy, which a comparison of objects took for a new reply. A reply of this
+			// drive whose identity an earlier one shares is refused with it: nothing tells whose it is, and
+			// a collision must never pick a run.
+			if (!last || heldAtStart(last)) return;
 			// A terminal failure the session had retained when the boundary was taken stands in
 			// front of the transcript's own last reply, so the boundary never saw the reply it is
 			// meant to refuse here. A run's start clears that retention, and the reader then falls
 			// back to a reply from before this monitor, which nothing here tells from this run's own
 			// work: salvage nothing rather than the drive before this one.
 			if (retainedAtStart !== undefined) return;
+			// Where the boundary could not list every reply the session can hand back, a reply it did not
+			// list is not known to be new: the session manager read its session from the newest compaction
+			// on, or this run moved the session to another session file. The object this monitor saw its own
+			// run end with is this run's all the same.
+			const manager: BoundaryManager = session.sessionManager;
+			const listed = repliesListedAtStart && manager?.getSessionId?.() === sessionIdAtStart;
+			if (!listed && last !== lastOwnReply) return;
 			const lastContent = last.content;
 			if (Array.isArray(lastContent)) {
 				const text = lastContent
