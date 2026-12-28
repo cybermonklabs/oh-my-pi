@@ -175,6 +175,7 @@
 - zsh: on a Unix terminal, reading `$PENDING` while the line editor waits for a key no longer keeps the editor from waking when the key arrives.
 - On macOS, a process that another user owns, such as `sudo`, no longer hides the processes above and below it: `processInfo()` answers for it, and `killProcessFamily()` and the end of a bash command now reach what was started through `sudo`, as on Linux.
 - On macOS, the bash tool's `kill <pid>` failed with `cannot read process N` for every process but the shell's own jobs, when omp ran below `sudo` or in a terminal window that starts its shell through `login`; it now works there and still refuses the shell's ancestors
+- Fixed Linux focus lookups failing with `the application did not answer within 5 s`, or missing the focused window on Wayland, when an application was still answering for a long table or list: the limit now applies to each item's answer, not to the whole list. A lookup in a very slow application, or on Wayland an operation on a window, can now take its full 3 minutes and then fail
 
 ## [19.4.8] - 2026-12-07
 
