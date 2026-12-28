@@ -42,7 +42,11 @@ export function sessionNameOf(session: AgentSessionHandle | null | undefined): I
 }
 
 /** The fields of a session that {@link conversationOf} reads together. */
-const CONVERSATION_FIELDS = ["instanceId", "sessionId", "instanceChanging"] as const satisfies readonly PeerStateField[];
+const CONVERSATION_FIELDS = [
+	"instanceId",
+	"sessionId",
+	"instanceChanging",
+] as const satisfies readonly PeerStateField[];
 
 /**
  * The conversation instance `instanceId` of `session`, with the session's id and title when the session runs that
