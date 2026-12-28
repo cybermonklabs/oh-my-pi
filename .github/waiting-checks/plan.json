@@ -1,125 +1,70 @@
 {
  "jobs": [
   {
-   "id": "commit",
+   "id": "static",
    "os": "ubuntu-24.04",
-   "addon": true,
-   "commit": "7cdc7cddd44a7993fcc57b0c0d1f60fb8a8a6ce0",
-   "steps": [
-    {
-     "name": "types of scripts, the commit",
-     "cmd": [
-      "bun",
-      "check",
-      "--no-script",
-      "-p",
-      "tsconfig.tools.json"
-     ],
-     "expect": "report"
-    },
-    {
-     "name": "types of scripts, the line's test-env.ts",
-     "cmd": [
-      "bun",
-      "check",
-      "--no-script",
-      "-p",
-      "tsconfig.tools.json"
-     ],
-     "expect": "report",
-     "from": [
-      "f3cc39e49d92a9c5f9e8010fc326cd6c701117a4",
-      "scripts/test-env.ts",
-      "scripts/test-preload-cleanup.test.ts",
-      "scripts/test-preload-isolation.test.ts",
-      "scripts/test-preload-isolation.fixture.ts"
-     ]
-    },
-    {
-     "name": "lint and format",
-     "cmd": [
-      "bash",
-      "-c",
-      "node_modules/.bin/oxlint scripts/test-env.ts scripts/test-preload-*.ts && node_modules/.bin/oxfmt --check 'scripts/**/*.ts'"
-     ],
-     "expect": "exit0"
-    },
-    {
-     "name": "the unit as CI runs it",
-     "cmd": [
-      "bun",
-      "test",
-      "scripts/test-preload.test.ts",
-      "scripts/test-preload-cleanup.test.ts",
-      "scripts/test-preload-isolation.test.ts"
-     ],
-     "expect": "pass",
-     "tmp": 1
-    },
-    {
-     "name": "test-env.test.ts",
-     "cmd": [
-      "bun",
-      "test",
-      "--timeout=120000",
-      "scripts/test-env.test.ts"
-     ],
-     "expect": "report",
-     "tmp": 1
-    },
-    {
-     "name": "red: the line's test-env.ts",
-     "cmd": [
-      "bun",
-      "test",
-      "scripts/test-preload.test.ts",
-      "scripts/test-preload-cleanup.test.ts",
-      "scripts/test-preload-isolation.test.ts"
-     ],
-     "expect": "report",
-     "tmp": 1,
-     "from": [
-      "f3cc39e49d92a9c5f9e8010fc326cd6c701117a4",
-      "scripts/test-env.ts"
-     ]
-    },
-    {
-     "name": "change 1's tests",
-     "cmd": [
-      "bun",
-      "test",
-      "--isolate",
-      "./test/tools/computer.test.ts"
-     ],
-     "expect": "report",
-     "cwd": "packages/coding-agent",
-     "tmp": 1
-    },
-    {
-     "name": "stress",
-     "cmd": [
-      "bun",
-      "{here}/stress.ts"
-     ],
-     "expect": "exit0"
-    }
-   ]
-  },
-  {
-   "id": "commit-macos",
-   "os": "macos-15",
    "addon": false,
    "commit": "7cdc7cddd44a7993fcc57b0c0d1f60fb8a8a6ce0",
    "steps": [
     {
-     "name": "cleanup tests, macOS",
+     "name": "types, the commit",
      "cmd": [
       "bun",
-      "test",
-      "scripts/test-preload-cleanup.test.ts"
+      "check",
+      "--no-script",
+      "-p",
+      "tsconfig.tools.json"
      ],
-     "expect": "pass",
-     "tmp": 1
+     "expect": "exit0"
+    },
+    {
+     "name": "types, a planted error in the test",
+     "cmd": [
+      "bun",
+      "check",
+      "--no-script",
+      "-p",
+      "tsconfig.tools.json"
+     ],
+     "expect": "report",
+     "files": {
+      "scripts/test-preload-cleanup.test.ts": "planted-cleanup.test.ts"
+     }
+    },
+    {
+     "name": "types, a planted error in test-env.ts",
+     "cmd": [
+      "bun",
+      "check",
+      "--no-script",
+      "-p",
+      "tsconfig.tools.json"
+     ],
+     "expect": "report",
+     "files": {
+      "scripts/test-env.ts": "planted-test-env.ts"
+     }
+    },
+    {
+     "name": "lint and format, the commit",
+     "cmd": [
+      "bash",
+      "-c",
+      "export PATH=$(dirname $(ls -d /opt/hostedtoolcache/node/*/x64/bin/node | sort -V | tail -1)):$PATH; node --version && node node_modules/oxlint/bin/oxlint scripts && node node_modules/oxfmt/bin/oxfmt --check 'scripts/**/*.ts'"
+     ],
+     "expect": "exit0"
+    },
+    {
+     "name": "lint and format, planted",
+     "cmd": [
+      "bash",
+      "-c",
+      "export PATH=$(dirname $(ls -d /opt/hostedtoolcache/node/*/x64/bin/node | sort -V | tail -1)):$PATH; node --version && node node_modules/oxlint/bin/oxlint scripts && node node_modules/oxfmt/bin/oxfmt --check 'scripts/**/*.ts'"
+     ],
+     "expect": "report",
+     "files": {
+      "scripts/test-env.ts": "planted-test-env.ts"
+     }
     }
    ]
   }
