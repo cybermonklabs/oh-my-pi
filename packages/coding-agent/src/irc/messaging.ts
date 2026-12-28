@@ -11,6 +11,7 @@ import {
 	rosterRestorePending,
 } from "../registry/persisted-agents";
 import { FileSessionStorage, type SessionStorage } from "../session/session-storage";
+import type { SessionStorageReads } from "../session/writer-lease";
 import { canSpawnAtDepth } from "../task/types";
 import { IrcBus } from "./bus";
 
@@ -57,7 +58,7 @@ interface SendContext {
 	registry: AgentRegistryApi;
 	senderId: string;
 	sessionFileHint?: string | null;
-	storage?: SessionStorage;
+	storage?: SessionStorageReads;
 }
 
 interface SendParams {

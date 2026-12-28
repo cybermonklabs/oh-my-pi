@@ -38,6 +38,8 @@ import isolationRecoveryHintTemplate from "../prompts/tools/isolation-recovery-h
 import salvagedChildHintTemplate from "../prompts/tools/salvaged-child-hint.md" with { type: "text" };
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { type SessionStorage, sessionTreeStorage } from "../session/session-storage";
+import type { SessionStoreInput } from "../session/writer-lease";
+import { SessionManager } from "../session/session-manager";
 import { listTranscriptTree } from "../session/session-transcript-tree";
 import { AUTO_THINKING, type TaskEffort } from "@oh-my-pi/pi-tui/thinking";
 import type { AcceptedModelAlias, ToolSession } from "../tools";
@@ -783,7 +785,7 @@ interface ArtifactLease {
 	sessionFile: string | null;
 	artifactsDir: string;
 	/** Where the leased subagents' transcripts are written: see {@link sessionTreeStorage}. */
-	storage: SessionStorage;
+	storage: SessionStoreInput;
 	temporary: boolean;
 	unregister: (() => void) | undefined;
 }
@@ -823,9 +825,14 @@ async function removeTemporaryLease(lease: ArtifactLease): Promise<void> {
 	const { storage } = lease;
 	// A key-indexed store lists only directories it loaded: the lease's, which its subagents wrote through this store.
 	await storage.load?.({ dirs: [lease.artifactsDir] });
-	for (const transcript of listTranscriptTree(storage, lease.artifactsDir)) {
+	// Each transcript is a session journal: it goes under its session's lease (SessionManager.deleteSessionFile). The
+	// deepest first, since deleting a transcript deletes its own transcript tree with it.
+	const transcripts = listTranscriptTree(storage, lease.artifactsDir).sort(
+		(a, b) => b.split(path.sep).length - a.split(path.sep).length,
+	);
+	for (const transcript of transcripts) {
 		try {
-			await storage.unlink(transcript);
+			await SessionManager.deleteSessionFile(transcript, storage);
 		} catch (err) {
 			if (!isEnoent(err)) throw err;
 		}

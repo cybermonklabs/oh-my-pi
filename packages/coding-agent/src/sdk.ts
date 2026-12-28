@@ -2345,17 +2345,18 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	// first write below (workspace roots, interrupted-turn records) and before the registration, so the journal is
 	// known to be open in this process from the moment anything can see this agent: a roster scan must not offer a
 	// session running here as a revivable transcript, and a revive must not reopen it. A resumed pane nobody has
-	// typed into yet is as protected as a busy one. A resume whose ownership lease cannot be taken is refused here,
-	// with nothing written (SessionLeaseUnavailableError). A resume nobody has claimed yet waits for the store's
-	// answer to its claim first, as a revive does: a PostgreSQL or MySQL claim statement runs in the background of
-	// a plain claim, and only its answer shows one that failed, which holds no lease row.
+	// typed into yet is as protected as a busy one. The loop starts only under the session's writer lease, from a
+	// claim the store confirmed: the start waits for the store's answer to the claim (also to one taken before this
+	// call, which is optimistic on PostgreSQL or MySQL until answered), and a resume whose ownership lease cannot be
+	// taken, a claim statement that failed included, is refused here with nothing written and no lease row
+	// (SessionLeaseUnavailableError).
 	//
 	// A startup that fails from here on (the id collision below, an extension or model failure, a cancelled
 	// launch) has no loop to write anything, so the claim goes back, with that of a sibling a startup write moved
 	// the session to: left standing, it would outlive this call for the life of the process and divert the next
 	// resume of this very journal to a sibling file. A manager a running caller already owns keeps its claim, and so
 	// does one whose claim a caller took before this call.
-	startupCleanup.defer(await sessionManager.claimForWritingConfirmed());
+	startupCleanup.defer(sessionManager.startAgentLoop(await sessionManager.confirmWriterLease()));
 	const restrictToolNames = options.restrictToolNames === true;
 	// Load extensions. Four paths:
 	//   1. `preloadedExtensions` (CLI): caller already loaded — reuse the

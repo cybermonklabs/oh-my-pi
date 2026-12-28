@@ -10,6 +10,7 @@ import {
 	type SessionStorage,
 	type TranscriptDirectorySnapshot,
 } from "../session/session-storage";
+import type { SessionStorageReads } from "../session/writer-lease";
 
 const extraArtifactsDirs = new Set<string>();
 /** Deepest nesting `sessionFilesFromDisk` descends below an artifacts dir. */
@@ -17,7 +18,7 @@ const MAX_SCAN_DEPTH = 8;
 
 interface SessionFilesScanOptions {
 	onlyPreferred?: boolean;
-	storage?: SessionStorage;
+	storage?: SessionStorageReads;
 	directorySnapshot?: TranscriptDirectorySnapshot;
 }
 
@@ -159,7 +160,7 @@ export async function sessionFilesFromDisk(
  */
 export async function hasResolvableTranscript(
 	agentId: string,
-	storage: SessionStorage = defaultSessionStorage(),
+	storage: SessionStorageReads = defaultSessionStorage(),
 ): Promise<boolean> {
 	try {
 		const registry = AgentRegistry.global();

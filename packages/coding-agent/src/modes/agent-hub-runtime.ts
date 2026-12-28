@@ -14,6 +14,7 @@ import { registerPersistedSubagents, sessionFileBelongsToRoot } from "../registr
 import { WINDOW_ENTRY_PATCH_HOOKS } from "../session/entry-patches";
 import { normalizeAssistantUsage, parseSessionEntries } from "../session/session-loader";
 import { defaultSessionStorage, readSessionLinesFrom, type SessionStorage } from "../session/session-storage";
+import type { SessionStorageReads } from "../session/writer-lease";
 
 /**
  * Transcript reads and parser used by local and host-backed transcript viewers.
@@ -23,7 +24,7 @@ import { defaultSessionStorage, readSessionLinesFrom, type SessionStorage } from
  * parser applies a window's `entry_patch` records to its entries and returns
  * the records too, for the viewer to apply to entries of earlier windows.
  */
-function transcriptSource(storage: () => SessionStorage): AgentTranscriptSource {
+function transcriptSource(storage: () => SessionStorageReads): AgentTranscriptSource {
 	return {
 		stat: file => {
 			const current = storage();
@@ -64,7 +65,7 @@ export function createAgentHubRuntime(
 		settings?: Settings;
 		sessionFile?: string | null;
 		/** Storage the session's subagent tree lives in (its session manager's); default: the default session storage. */
-		storage?: SessionStorage;
+		storage?: SessionStorageReads;
 	} = {},
 ): Pick<
 	AgentHubDeps<AgentRef>,

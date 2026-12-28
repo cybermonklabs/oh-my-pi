@@ -36,6 +36,7 @@ import {
 } from "../session/retry-fallback-chains";
 import { extractSessionInit, type PersistedSessionInit, SessionManager } from "../session/session-manager";
 import { defaultSessionStorage, type SessionStorage } from "../session/session-storage";
+import type { SessionStoreInput } from "../session/writer-lease";
 import { revivePersistedPlaced } from "../thread/executor-routing";
 import { RemoteAgentSession } from "../thread/remote-agent-session";
 import { isRpcProxy } from "../thread/rpc";
@@ -132,7 +133,7 @@ export interface PersistedSubagentReviveContext {
 	 */
 	mcpManager?: () => MCPManager | undefined;
 	/** Storage holding the top-level session's subagent transcripts; defaults to the configured session storage. */
-	storage?: SessionStorage;
+	storage?: SessionStoreInput;
 }
 
 /** The live inputs a cold revive takes from the live parent session; the reviving thread adds its own. */
@@ -247,7 +248,7 @@ export interface PersistedReviveSpec {
 	readonly displayName: string;
 	readonly parentId: string | undefined;
 	readonly sessionFile: string;
-	readonly storage?: SessionStorage;
+	readonly storage?: SessionStoreInput;
 	/** The cwd its file's header holds, as the factory read it. */
 	readonly storedCwd: string;
 	/** The live tool directory for a child that shares the explicitly resumed root's recorded cwd. */

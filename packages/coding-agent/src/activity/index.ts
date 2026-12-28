@@ -13,6 +13,7 @@ import {
 	type SessionStorage,
 	type SessionStorageStat,
 } from "../session/session-storage";
+import type { SessionStorageReads } from "../session/writer-lease";
 export type {
 	AgentActivityRow,
 	AgentActivityQuery,
@@ -369,7 +370,7 @@ export class AgentActivityIndex {
 	#listeners = new Set<() => void>();
 	#remote: AgentActivityRemote | undefined;
 	/** Storage local transcripts are read from; `undefined` reads the default session storage. */
-	#storage: SessionStorage | undefined;
+	#storage: SessionStorageReads | undefined;
 	/** Bumped on every change; keys the merged-row and query caches. */
 	#revision = 0;
 	#mergedRevision = -1;
@@ -380,7 +381,7 @@ export class AgentActivityIndex {
 	 * @param options.storage Storage holding the session tree's transcripts (the
 	 *   session's own); omitted, the default session storage at read time.
 	 */
-	constructor(options?: { remote?: AgentActivityRemote; storage?: SessionStorage }) {
+	constructor(options?: { remote?: AgentActivityRemote; storage?: SessionStorageReads }) {
 		this.#remote = options?.remote;
 		this.#storage = options?.storage;
 	}

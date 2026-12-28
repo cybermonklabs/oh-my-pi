@@ -14,7 +14,10 @@
  * spellings of the directory ({@link artifactsTreeStems}): its own, its
  * lexical normalization, its absolute spelling and its path from the cwd; a
  * key under any other spelling of the directory stays where it is. A listing
- * ({@link listTranscriptTree}) walks the directory, as it always has.
+ * ({@link listTranscriptTree}) walks the directory, as it always has. A session's tree is copied and moved
+ * under its writer lease (`journalWrite`'s `tree-copy`, `tree-move` and `tree-restore`); the raw parts live in
+ * `journal-raw-writes.ts`. {@link copyTranscript} copies one transcript to a fresh key: the raw part of a tree copy
+ * and of a copy for inspection (`omp render`'s working copy, `copyJournalForInspection` in `writer-lease.ts`).
  */
 import * as path from "node:path";
 import { isEnoent } from "@oh-my-pi/pi-utils";
@@ -23,13 +26,13 @@ import { transcriptByteChunks } from "./session-loader";
 import {
 	artifactsKeyPrefix,
 	artifactsTreeKeys,
-	artifactsTreeScope,
 	artifactsTreeStems,
 	LINE_STREAM_CHUNK,
 	retryRacedRead,
 	type SessionStorage,
 	type SessionStorageWriter,
 } from "./session-storage";
+import type { SessionStorageReads } from "./writer-lease";
 import { parseTitleSlotFromContent, titleUpdateFromSlot } from "./session-title-slot";
 
 /**
@@ -40,7 +43,7 @@ import { parseTitleSlotFromContent, titleUpdateFromSlot } from "./session-title-
  * tree. A copy and a move select their keys otherwise (see
  * {@link treePlacements}).
  */
-export function listTranscriptTree(storage: SessionStorage, dir: string, pattern = "*.jsonl"): string[] {
+export function listTranscriptTree(storage: SessionStorageReads, dir: string, pattern = "*.jsonl"): string[] {
 	const found: string[] = [];
 	const seen = new Set<string>();
 	const walk = (current: string): void => {
@@ -68,7 +71,7 @@ export interface TranscriptPlacement {
  * marker the session holds at its own key wins over another spelling's, which
  * stays where it is. File storage walks the directory, as it always has.
  */
-function treePlacements(
+export function treePlacements(
 	storage: SessionStorage,
 	fromDir: string,
 	toDir: string,
@@ -88,35 +91,6 @@ function treePlacements(
 			// A key already where it would go (a move from a relative key onto the absolute key it resolves to) stays.
 			.filter(({ from, to }) => from !== to)
 	);
-}
-
-/**
- * Copy every file the storage holds under `fromDir` whose name matches
- * `pattern` (default: transcripts) to the same relative path under `toDir`:
- * what {@link treePlacements} selects. A key-indexed storage passes `*` so
- * the session's draft row goes too. Never replaces: a file already at the
- * destination (one the filesystem copy of the artifacts directory already
- * placed, one written there since, or one an earlier placement of this copy
- * took) wins. Returns the files it copied.
- */
-export async function copyTranscriptTree(
-	storage: SessionStorage,
-	fromDir: string,
-	toDir: string,
-	pattern = "*.jsonl",
-): Promise<TranscriptPlacement[]> {
-	const copied: TranscriptPlacement[] = [];
-	// A shared store may hold rows another client committed since this one
-	// loaded its view; a tree copy that missed them would drop children. It
-	// reads every tree the copy selects from and the destination's.
-	await storage.refresh?.(artifactsTreeScope(...artifactsTreeStems(fromDir), toDir));
-	for (const { from, to } of treePlacements(storage, fromDir, toDir, pattern)) {
-		if (await storage.exists(to)) continue;
-		// Removed since the listing: nothing left to copy.
-		if (!(await copyTranscript(storage, from, to))) continue;
-		copied.push({ from, to });
-	}
-	return copied;
 }
 
 /**
@@ -184,72 +158,5 @@ async function copyTranscriptPass(storage: SessionStorage, from: string, to: str
 			await storage.unlink(to).catch(() => {});
 		}
 		throw err;
-	}
-}
-
-/**
- * Move every file the storage holds under `fromDir` whose name matches
- * `pattern` to the same relative path under `toDir`: what
- * {@link treePlacements} selects. A key-indexed storage passes `*`: it keeps
- * the session's unsent prompt draft (`draft.txt`) beside the subagent
- * transcripts, and no directory move carries its rows. Returns the files it
- * moved, so a later failed step can move them back with
- * {@link restoreTranscripts}. All or nothing: when one move fails, the ones
- * before it are moved back before the error is thrown. A storage with a
- * refusing rename never replaces nor skips a taken destination, whether it
- * was taken before the move, by another client while the move runs, or by an
- * earlier placement of this move (two spellings' children of one name): that
- * move fails with `EEXIST` naming it, so the session's tree never ends up
- * split or holding another session's child. Under file storage the directory
- * move already placed what it could, and a transcript whose destination is
- * taken stays where it is.
- */
-export async function moveTranscriptTree(
-	storage: SessionStorage,
-	fromDir: string,
-	toDir: string,
-	pattern = "*.jsonl",
-): Promise<TranscriptPlacement[]> {
-	const moved: TranscriptPlacement[] = [];
-	await storage.refresh?.(artifactsTreeScope(...artifactsTreeStems(fromDir), toDir));
-	try {
-		for (const { from, to } of treePlacements(storage, fromDir, toDir, pattern)) {
-			if (!storage.renameNoReplace && (await storage.exists(to))) continue;
-			storage.ensureDirSync(path.dirname(to));
-			try {
-				await (storage.renameNoReplace ? storage.renameNoReplace(from, to) : storage.rename(from, to));
-			} catch (err) {
-				if (isEnoent(err)) continue;
-				throw err;
-			}
-			moved.push({ from, to });
-		}
-	} catch (err) {
-		try {
-			await restoreTranscripts(storage, moved);
-		} catch (rollbackErr) {
-			// Not the move's own error: some transcripts stay at their new paths.
-			throw new Error(
-				`Failed to move subagent transcripts and rollback: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
-				{ cause: rollbackErr },
-			);
-		}
-		throw err;
-	}
-	return moved;
-}
-
-/**
- * Move transcripts {@link moveTranscriptTree} moved back to where they were,
- * newest move first. With a refusing rename, a key another client wrote at an
- * old path since is kept: the restore fails with `EEXIST` there, leaving that
- * transcript at its new path.
- */
-export async function restoreTranscripts(
-	storage: SessionStorage,
-	moved: readonly TranscriptPlacement[],
-): Promise<void> {
-	for (const { from, to } of [...moved].reverse()) {
-		await (storage.renameNoReplace ? storage.renameNoReplace(to, from) : storage.rename(to, from));
 	}
 }

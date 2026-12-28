@@ -118,6 +118,7 @@ import { SKILL_PROMPT_MESSAGE_TYPE } from "../session/messages";
 import { SessionManager } from "../session/session-manager";
 import { maskStoredData } from "../session/session-entry-mask";
 import { artifactKey, defaultSessionStorage, type SessionStorage } from "../session/session-storage";
+import type { SessionStoreInput } from "../session/writer-lease";
 import { truncateTail } from "@oh-my-pi/pi-tui/tools/streaming-output";
 import {
 	AUTO_THINKING,
@@ -558,7 +559,7 @@ export interface ExecutorOptions {
 	 * the parent session's (`sessionTreeStorage` in session/session-storage.ts). Omitted: the
 	 * default session storage.
 	 */
-	sessionStorage?: SessionStorage;
+	sessionStorage?: SessionStoreInput;
 	persistArtifacts?: boolean;
 	artifactsDir?: string;
 	eventBus?: EventBus;

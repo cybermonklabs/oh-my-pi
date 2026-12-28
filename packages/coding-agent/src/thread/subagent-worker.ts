@@ -32,6 +32,7 @@ import { SUBAGENT_WORKER_ARG } from "../cli/worker-selectors";
 import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
 import { defaultSessionStorage, type SessionStorage } from "../session/session-storage";
+import type { SessionStoreInput } from "../session/writer-lease";
 import { cfgTaskWorkerThreads } from "../task/settings";
 import { isMainThread, type ThreadId } from "./identity";
 import type { MainThreadLink, SubagentWorkerInit } from "./protocol";
@@ -593,7 +594,7 @@ let testPool: SubagentWorkerPool | undefined;
  */
 export function subagentWorkerPool(
 	settings: Settings,
-	storage: SessionStorage = defaultSessionStorage(),
+	storage: SessionStoreInput = defaultSessionStorage(),
 ): SubagentWorkerPool | undefined {
 	if (!storage.crossesWorkerBoundary) {
 		logger.debug("Session storage cannot cross the worker boundary; subagent runs inline");

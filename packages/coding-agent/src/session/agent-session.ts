@@ -626,7 +626,6 @@ import {
 import { classifyTitleDrift } from "./title-drift-classifier";
 import {
 	cleanupEmptyMoveSession,
-	copySessionArtifacts,
 	extractSessionInit,
 	newestCopiedEntryId,
 	type PersistedSessionInit,
@@ -18478,11 +18477,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// The conversation goes on in the copy, which holds every record of the session.
 			this.#followSessionCopy(previousSessionId);
 
-			await copySessionArtifacts(
-				forkResult.oldSessionFile,
-				forkResult.newSessionFile,
-				this.sessionManager.getStorage(),
-			);
+			await this.sessionManager.copyArtifactsFrom(forkResult.oldSessionFile);
 
 			// Update agent session ID
 			this.#freshProviderSessionId = undefined;

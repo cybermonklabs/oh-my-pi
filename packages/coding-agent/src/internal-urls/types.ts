@@ -22,6 +22,7 @@ import type { AgentRegistryApi } from "../registry/agent-registry";
 import type { LocalProtocolOptions } from "./local-protocol";
 import type { SessionEntry } from "../session/session-entries";
 import type { SessionStorage } from "../session/session-storage";
+import type { SessionStorageReads } from "../session/writer-lease";
 import type { ToolSession } from "../tools";
 import type { CoordinationDetails } from "@oh-my-pi/pi-tui/tools/wait";
 import type { ProcReadDetails, ProcWriteDetails } from "@oh-my-pi/pi-tui/tools/proc-render";
@@ -271,7 +272,7 @@ export interface ResolveContext {
 	 * (`history://`, `agent://` progress, their persisted-roster refresh and
 	 * on-disk scans) read it; absent, they read the default session storage.
 	 */
-	storage?: SessionStorage;
+	storage?: SessionStorageReads;
 	/**
 	 * Calling session's stable session-manager id. Sessions that have no
 	 * session file yet (SDK, embedded, `-p`) are only addressable by this id,

@@ -35,6 +35,7 @@ import {
 	type SessionTitleUpdate,
 	serializeTitleSlot,
 } from "./session-title-slot";
+import type { SessionStoreInput, SessionStorageReads } from "./writer-lease";
 
 /** Shared base flags for the held transcript descriptor; callers add `O_APPEND` or `O_TRUNC`. */
 const SESSION_WRITE_FLAGS = fs.constants.O_WRONLY | fs.constants.O_CREAT;
@@ -674,14 +675,14 @@ export interface SessionStorage {
 	 * it is treated as never confirmed.
 	 */
 	existsConfirmedSync?(path: string): boolean;
-	writeTextSync(path: string, content: string, options?: SessionStorageWriteOptions): void;
+	writeTextSync: (path: string, content: string, options?: SessionStorageWriteOptions) => void;
 	/**
 	 * Streaming {@link writeTextSync}: publishes the concatenation of `lines`
 	 * with the same staging, size check, and conflict semantics without
 	 * materializing it as one string. Optional; callers on backends without
 	 * it join the lines and call {@link writeTextSync}.
 	 */
-	writeLinesSync?(path: string, lines: Iterable<string>, options?: SessionStorageWriteOptions): void;
+	writeLinesSync?: (path: string, lines: Iterable<string>, options?: SessionStorageWriteOptions) => void;
 	/**
 	 * Update the current session title through the storage backend.
 	 *
@@ -689,7 +690,7 @@ export interface SessionStorage {
 	 * backends can store the semantic title fields and synthesize the slot when
 	 * reading.
 	 */
-	updateSessionTitle(path: string, update: SessionTitleUpdate): Promise<void>;
+	updateSessionTitle: (path: string, update: SessionTitleUpdate) => Promise<void>;
 	statSync(path: string): SessionStorageStat;
 	/**
 	 * The stored byte length from a fresh backend read, before any display title overlay.
@@ -971,20 +972,20 @@ export interface SessionStorage {
 	 * omit it and callers keep the window evidence.
 	 */
 	scanLines?(path: string, visit: (line: string) => boolean): Promise<void>;
-	writeText(path: string, content: string): Promise<void>;
-	writeTextAtomic(path: string, content: string, options?: WriteTextAtomicOptions): Promise<void>;
+	writeText: (path: string, content: string) => Promise<void>;
+	writeTextAtomic: (path: string, content: string, options?: WriteTextAtomicOptions) => Promise<void>;
 	/** Streaming {@link writeTextAtomic}, optional on the same terms as {@link writeLinesSync}. */
-	writeLinesAtomic?(path: string, lines: Iterable<string>, options?: WriteTextAtomicOptions): Promise<void>;
-	rename(path: string, nextPath: string): Promise<void>;
+	writeLinesAtomic?: (path: string, lines: Iterable<string>, options?: WriteTextAtomicOptions) => Promise<void>;
+	rename: (path: string, nextPath: string) => Promise<void>;
 	/**
 	 * {@link rename} that never replaces: when `nextPath` is taken, including
 	 * by another client of a shared store while the rename runs, it rejects
 	 * with `EEXIST` naming `nextPath` and changes neither path. Optional: only
 	 * key-indexed backends (`session.storage: sql`) implement it.
 	 */
-	renameNoReplace?(path: string, nextPath: string): Promise<void>;
-	unlink(path: string): Promise<void>;
-	deleteSessionWithArtifacts(sessionPath: string): Promise<void>;
+	renameNoReplace?: (path: string, nextPath: string) => Promise<void>;
+	unlink: (path: string) => Promise<void>;
+	deleteSessionWithArtifacts: (sessionPath: string) => Promise<void>;
 	/**
 	 * Run a synchronous session mutation under the backend's cross-process
 	 * lock. Optional because only backends with a process-shared lock can
@@ -1044,6 +1045,25 @@ export interface SessionStorage {
 	 */
 	sessionClaimLost?(sessionId: string): boolean;
 	/**
+	 * Whether the store has answered this process's claim of `sessionId` at
+	 * `sessionPath`: `false` while its claim statement still runs (an
+	 * optimistic {@link claimSession} on SQL storage), `true` once it answered.
+	 * Absent on a store whose {@link claimSession} answers at once.
+	 */
+	sessionClaimAnswered?(sessionId: string, sessionPath: string): boolean;
+	/**
+	 * Wait for the store's answer to this process's claim of `sessionId` at
+	 * `sessionPath`, whose release is `release`, running its claim statement
+	 * again when an earlier one failed. Resolves once the claim holds; rejects
+	 * with {@link SessionLeaseLostError} when another holder has the session
+	 * (or the path holds another session), and with the statement's failure
+	 * when it failed rather than answered, `release` then being recorded as a
+	 * claim that holds no lease ({@link unleasedClaimError}). Present where
+	 * {@link sessionClaimAnswered} is: a `WriterLease` is confirmed through it
+	 * (`writer-lease.ts`).
+	 */
+	confirmSessionClaim?(sessionId: string, sessionPath: string, release: () => void): Promise<void>;
+	/**
 	 * The process that holds `sessionId`'s claim now, as its lease row names
 	 * it, or `undefined` when none does or it cannot be read. Only SQL storage
 	 * implements it: a launcher-named session that must stop says who holds it.
@@ -1069,8 +1089,8 @@ export interface SessionStorage {
 	 * accepts the current session content. Optional because backends without a
 	 * cross-process conditional-delete primitive must skip opportunistic GC.
 	 */
-	deleteSessionWithArtifactsIf?(sessionPath: string, shouldDelete: (content: string) => boolean): Promise<boolean>;
-	openWriter(path: string, options?: { flags?: "a" | "w"; onError?: (err: Error) => void }): SessionStorageWriter;
+	deleteSessionWithArtifactsIf?: (sessionPath: string, shouldDelete: (content: string) => boolean) => Promise<boolean>;
+	openWriter: (path: string, options?: { flags?: "a" | "w"; onError?: (err: Error) => void }) => SessionStorageWriter;
 	/**
 	 * Wait for every backing write scheduled by this storage to become durably
 	 * visible. Sync backends (file, memory) return immediately because their
@@ -1097,7 +1117,7 @@ export interface SessionStorage {
 }
 
 /** The stored text and its display title from one read; a storage without title metadata reads its text as stored. */
-export async function readStoredText(storage: SessionStorage, file: string): Promise<SessionStorageFullRead> {
+export async function readStoredText(storage: SessionStorageReads, file: string): Promise<SessionStorageFullRead> {
 	const read = await storage.readText(file, "stored");
 	return typeof read === "string" ? { text: read, title: undefined } : read;
 }
@@ -1110,7 +1130,7 @@ export async function readStoredText(storage: SessionStorage, file: string): Pro
  * leading U+FEFF kept.
  */
 export async function readStoredSlices(
-	storage: SessionStorage,
+	storage: SessionStorageReads,
 	file: string,
 	prefixBytes: number,
 	suffixBytes: number,
@@ -2117,7 +2137,7 @@ async function* readFileWindow(path: string, fromByte: number, limit: number): A
  * Compare this key with a resolved tree path. Plain file stores read the same
  * filesystem; an indexed store or a custom subclass keeps its own identity.
  */
-export function transcriptStorageKey(storage: SessionStorage): object {
+export function transcriptStorageKey(storage: SessionStorageReads): object {
 	return Object.getPrototypeOf(storage) === FileSessionStorage.prototype ? FileSessionStorage : storage;
 }
 
@@ -3060,8 +3080,8 @@ export function setDefaultSessionStorage(storage: SessionStorage): void {
  */
 export function sessionTreeStorage(session: {
 	getSessionFile(): string | null;
-	sessionManager?: { getStorage?(): SessionStorage };
-}): SessionStorage {
+	sessionManager?: { getStorage?(): SessionStoreInput };
+}): SessionStoreInput {
 	return (session.getSessionFile() ? session.sessionManager?.getStorage?.() : undefined) ?? defaultSessionStorage();
 }
 
@@ -3135,7 +3155,7 @@ export function byteWindow(
  * newline.
  */
 export async function readSessionTextFrom(
-	storage: SessionStorage,
+	storage: SessionStorageReads,
 	filePath: string,
 	offset: number,
 	maxBytes?: number,
@@ -3165,7 +3185,7 @@ const TRANSCRIPT_WINDOW_BYTES = 8 * 1024 * 1024;
  * window larger.
  */
 export async function readSessionLinesFrom(
-	storage: SessionStorage,
+	storage: SessionStorageReads,
 	filePath: string,
 	offset: number,
 ): Promise<{ text: string; size: number }> {
@@ -3220,7 +3240,7 @@ export function artifactsTreeScope(...stems: string[]): { dirs: string[]; prefix
  * drops a `./` and folds `nested/..`, which files the child in another key's tree. On file storage, where every
  * spelling names one file, it is `path.join`, as before.
  */
-export function artifactKey(storage: SessionStorage, stem: string, name: string): string {
+export function artifactKey(storage: SessionStorageReads, stem: string, name: string): string {
 	return storage instanceof FileSessionStorage ? path.join(stem, name) : `${artifactsKeyPrefix(stem)}${name}`;
 }
 
@@ -3263,7 +3283,7 @@ export interface ArtifactsTreeKey {
  * prefix from what the storage loaded.
  */
 export function artifactsTreeKeys(
-	storage: SessionStorage,
+	storage: SessionStorageReads,
 	stem: string,
 	list: (prefix: string) => readonly string[],
 ): ArtifactsTreeKey[] {

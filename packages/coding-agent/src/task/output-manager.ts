@@ -16,6 +16,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { ADVISOR_TRANSCRIPT_STEM } from "../advisor/transcript-recorder";
 import { defaultSessionStorage, type SessionStorage } from "../session/session-storage";
+import type { SessionStorageReads } from "../session/writer-lease";
 import { generateTaskName, sanitizeAgentId } from "./name-generator";
 
 const JSONL_SUFFIX = ".jsonl";
@@ -44,7 +45,7 @@ export class AgentOutputManager {
 	readonly #getArtifactsDir: () => string | null;
 	readonly #getSessionFile: (() => string | undefined) | undefined;
 	readonly #parentPrefix: string | undefined;
-	readonly #storage: SessionStorage | undefined;
+	readonly #storage: SessionStorageReads | undefined;
 
 	/**
 	 * @param getArtifactsDir The session folder, scanned on the first allocation.
@@ -56,7 +57,7 @@ export class AgentOutputManager {
 	 */
 	constructor(
 		getArtifactsDir: () => string | null,
-		options?: { parentPrefix?: string; getSessionFile?: () => string | undefined; storage?: SessionStorage },
+		options?: { parentPrefix?: string; getSessionFile?: () => string | undefined; storage?: SessionStorageReads },
 	) {
 		this.#getArtifactsDir = getArtifactsDir;
 		this.#getSessionFile = options?.getSessionFile;

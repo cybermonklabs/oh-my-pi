@@ -8,6 +8,7 @@ import { getResolvedThemeColors, getThemeExportColors } from "@oh-my-pi/pi-tui/t
 import type { SessionEntry, SessionHeader } from "../../session/session-entries";
 import { SessionManager } from "../../session/session-manager";
 import type { SessionStorage } from "../../session/session-storage";
+import type { SessionStorageReads } from "../../session/writer-lease";
 import { collectSubSessions, type SubSession } from "../../session/sub-sessions";
 import type { ExportThemeNames } from "./args";
 import { writeBase64Json } from "./payload";
@@ -205,7 +206,7 @@ export function buildSessionData(sm: SessionManager, state?: AgentState): Sessio
 /** All trace transcripts next to `sessionFile`, with export-only header fields stripped. */
 async function collectExportSubSessions(
 	sessionFile: string,
-	storage: SessionStorage,
+	storage: SessionStorageReads,
 ): Promise<Record<string, SubSession>> {
 	const subSessions = await collectSubSessions(sessionFile, {
 		includeAdvisors: true,
@@ -248,7 +249,7 @@ async function writeExportHtml(sessionData: SessionData, outputPath: string, opt
 async function exportSessionData(
 	sessionData: SessionData,
 	sessionFile: string,
-	storage: SessionStorage,
+	storage: SessionStorageReads,
 	opts: ExportOptions,
 ): Promise<string> {
 	if (opts.includeSubSessions !== false) {

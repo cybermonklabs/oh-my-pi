@@ -16,6 +16,7 @@ import { loadEntriesFromFileStream, loadSessionFile, type SessionLoadResult } fr
 import { applyEntryPatches } from "./entry-patches";
 import { applyToolResultPrunes } from "./tool-result-prunes";
 import { defaultSessionStorage, FileSessionStorage, type SessionStorage } from "./session-storage";
+import type { SessionStorageReads } from "./writer-lease";
 
 /** Persisted child transcript (subagent or opted-in advisor), keyed by slash-joined path. */
 export interface SubSession {
@@ -43,7 +44,7 @@ export interface CollectSubSessionsOptions {
 	/** Include gc-compressed transcripts for read-only exports. */
 	includeCompressed?: boolean;
 	/** Storage holding the transcripts; defaults to {@link defaultSessionStorage}. */
-	storage?: SessionStorage;
+	storage?: SessionStorageReads;
 }
 
 /**
@@ -78,7 +79,7 @@ export async function collectSubSessions(
 async function loadCollectedSession(
 	file: string,
 	compressed: boolean,
-	storage: SessionStorage,
+	storage: SessionStorageReads,
 ): Promise<SessionLoadResult | null> {
 	if (!compressed) return loadSessionFile(file, storage);
 	try {
@@ -166,7 +167,10 @@ export interface SubSessionFile {
 }
 
 /** Discover live subagent paths without opening their transcripts. */
-export async function listSubSessionFiles(sessionFile: string, storage: SessionStorage): Promise<SubSessionFile[]> {
+export async function listSubSessionFiles(
+	sessionFile: string,
+	storage: SessionStorageReads,
+): Promise<SubSessionFile[]> {
 	if (!sessionFile.endsWith(".jsonl")) return [];
 	const dir = sessionFile.slice(0, -6);
 	await storage.load?.({ dirs: [dir] });
@@ -181,7 +185,7 @@ export async function listSubSessionFiles(sessionFile: string, storage: SessionS
 /** Load one discovered transcript. `null` means a compressed file vanished; `undefined` means no usable entries. */
 export async function loadSubSession(
 	file: SubSessionFile,
-	storage: SessionStorage,
+	storage: SessionStorageReads,
 	onUnreadable?: UnreadableSubSessionHandler,
 ): Promise<SubSession | null | undefined> {
 	const loaded = await loadCollectedSession(file.file, file.compressed, storage);
@@ -208,7 +212,7 @@ async function visitSubSessionFiles(
 	dir: string,
 	parentKey: string | null,
 	options: CollectSubSessionsOptions,
-	storage: SessionStorage,
+	storage: SessionStorageReads,
 	visit: (file: SubSessionFile) => boolean | Promise<boolean>,
 ): Promise<void> {
 	const files =
@@ -254,7 +258,7 @@ async function listDirectoryFiles(dir: string): Promise<StoredSubSessionFile[]> 
  * its parent. Kill tombstones are written beside the transcript path on local
  * disk whatever the storage.
  */
-async function listStoredFiles(dir: string, storage: SessionStorage): Promise<StoredSubSessionFile[]> {
+async function listStoredFiles(dir: string, storage: SessionStorageReads): Promise<StoredSubSessionFile[]> {
 	return subSessionFiles({
 		files: storage.listFilesSync(dir, "*.jsonl").map(file => ({ name: path.basename(file), file })),
 		hasTombstone: tombstone => Bun.file(tombstone).exists(),
