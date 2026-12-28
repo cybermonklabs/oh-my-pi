@@ -2706,7 +2706,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * only the bus's delivery (ircRecordsForModel). A stop with no end marks them dropped instead, as their senders are
 	 * told. The bus holds them for the conversation that took them, read here before any write: a `/new` while the
 	 * transcript writes leaves them to no other conversation. A failed append of any of those records leaves the bus
-	 * nothing to hold: it tells each sender instead.
+	 * nothing to hold: it tells each sender instead, and the transcript marks them dropped too, so that no later
+	 * process gives them to the model either (the hold record hides them only while this process runs, and can be on
+	 * disk when a record before it is not). A bus that throws while it takes them is logged, never left to reject.
 	 */
 	#handBackToBus(
 		agentId: string,
@@ -2718,10 +2720,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const bus = IrcBus.global();
 		const conversation = this.sessionManager.getSessionId();
 		const heldIds = messages.map(message => message.id);
+		const epoch = bus.heldEpoch();
 		const records =
-			heldIds.length > 0
-				? [...unrecorded, heldRecord(heldIds, bus.heldEpoch(), stop.retryAtMs === undefined)]
-				: unrecorded;
+			heldIds.length > 0 ? [...unrecorded, heldRecord(heldIds, epoch, stop.retryAtMs === undefined)] : unrecorded;
 		const written = Promise.all([
 			...kept.map(record => this.#customPersistence.get(record)),
 			this.#recordWithoutTurn(records),
@@ -2739,8 +2740,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				() => bus.holdUndelivered(agentId, messages, { ...stop, conversation }),
 				(error: unknown) => {
 					failed(error);
+					if (stop.retryAtMs !== undefined && this.sessionManager.getSessionId() === conversation) {
+						this.#recordWithoutTurn([heldRecord(heldIds, epoch, true)]).catch(failed);
+					}
 					bus.holdUndelivered(agentId, messages, { ...stop, unsaved: String(error) });
 				},
+			)
+			.catch((error: unknown) =>
+				logger.warn("IRC hand-back: the bus did not take the messages", { agentId, error: String(error) }),
 			);
 	}
 

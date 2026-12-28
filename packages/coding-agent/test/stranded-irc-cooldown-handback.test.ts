@@ -2042,6 +2042,73 @@ describe("a finished subagent whose wake turn its route stops", () => {
 		expect(bus.hasPendingDeliveries(AGENT_ID)).toBe(false);
 	});
 
+	it("marks a hand-back whose transcript append failed dropped, so no later process answers what its senders lost", async () => {
+		// If this regresses, the hold record of a failed hand-back hides its messages only while this process runs: the
+		// next process answers a message whose sender was told it was not kept.
+		const sends = vi.spyOn(bus, "send");
+		const { sessionManager } = await strand({
+			journal: true,
+			cooldownMs: LONG_COOLDOWN_MS,
+			during: async live => {
+				const manager = live.sessionManager;
+				const append = manager.appendCustomMessageEntry.bind(manager);
+				vi.spyOn(manager, "appendCustomMessageEntry").mockImplementation((...args) => {
+					if (args[0] === "irc:incoming" && JSON.stringify(args[3]).includes(SECOND)) {
+						throw new Error("injected transcript write failure on the queued interrupt");
+					}
+					return append(...args);
+				});
+				expect(await live.deliverIrcMessage(ircMessage("m2", SECOND))).toBe("injected");
+			},
+		});
+		const told = (id: string) =>
+			sends.mock.calls.some(
+				([message]) =>
+					message.from === AGENT_ID &&
+					message.to === PEER_ID &&
+					message.replyTo === id &&
+					message.body.includes("could not keep the message"),
+			);
+		expect(await waitFor(() => told("m1") && told("m2"), 3_000)).toBe(true);
+		// The transcript as another process reads it. Nothing signals that the session's last append for the hand-back
+		// is on disk: read it again until the model would not read the waking message there, for a bounded time.
+		const deadline = Date.now() + 2_000;
+		let reread = (await reopen(sessionManager)).buildSessionContext().messages;
+		while (mentions(modelView(reread, "another process") ?? [], FIRST) > 0 && Date.now() < deadline) {
+			await Bun.sleep(25);
+			reread = (await reopen(sessionManager)).buildSessionContext().messages;
+		}
+		const report = JSON.stringify(
+			reread.filter(isHoldRecord).map(record => record.role === "custom" && record.details),
+		);
+		// The waking message's record is on disk: the run recorded it before the stop.
+		expect(mentions(reread, FIRST), report).toBeGreaterThan(0);
+		expect(mentions(modelView(reread, thisEpoch(bus) ?? "") ?? [], FIRST), report).toBe(0);
+		expect(mentions(modelView(reread, "another process") ?? [], FIRST), report).toBe(0);
+		expect(bus.hasPendingDeliveries(AGENT_ID)).toBe(false);
+	});
+
+	it("logs, and does not reject, when the bus throws as it takes a hand-back", async () => {
+		// If this regresses, the throw is an unhandled rejection, which ends the process and every subagent in it.
+		const rejections: unknown[] = [];
+		const onRejection = (reason: unknown): void => {
+			rejections.push(reason);
+		};
+		process.on("unhandledRejection", onRejection);
+		try {
+			const handback = vi.spyOn(bus, "holdUndelivered").mockImplementation(() => {
+				throw new Error("injected bus failure taking a hand-back");
+			});
+			await strand({ cooldownMs: LONG_COOLDOWN_MS });
+			expect(await waitFor(() => handback.mock.calls.length > 0, 3_000)).toBe(true);
+			// A rejection is reported once the microtasks after it ran: give them a few macrotask turns.
+			await Bun.sleep(50);
+			expect(rejections.map(String)).toEqual([]);
+		} finally {
+			process.off("unhandledRejection", onRejection);
+		}
+	});
+
 	for (const transition of ["keep", "new"] as const) {
 		it(`refuses a fresh send whose held write reaches the session after /new (${transition})`, async () => {
 			// If this regresses, a send the bus checked against the old conversation lands in the new one's transcript, and

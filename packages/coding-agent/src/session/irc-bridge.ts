@@ -80,15 +80,16 @@ const IRC_HELD_TYPE = "irc:held";
 /**
  * The record a hand-back to the bus leaves in the transcript after the messages it handed back: their ids and the
  * process's `IrcBusApi.heldEpoch`. With `dropped`, the bus holds none of them and tells each sender it is dropped (a
- * stop that names no end), so no process ever gives them to the model again. The model never reads this record
- * ({@link ircRecordsForModel}); its text is for any reader that is not the model's request (a summary, a side request).
+ * stop that names no end, a turn that ended without an answer, a transcript that could not keep them), so no process
+ * ever gives them to the model again. The model never reads this record ({@link ircRecordsForModel}); its text is for
+ * any reader that is not the model's request (a summary, a side request).
  */
 export function heldRecord(ids: readonly string[], heldEpoch: string, dropped = false): CustomMessage {
 	return {
 		role: "custom",
 		customType: IRC_HELD_TYPE,
 		content: dropped
-			? `IRC messages ${ids.join(", ")} are dropped: this agent's model route stopped and names no end, and their senders were told.`
+			? `IRC messages ${ids.join(", ")} are dropped: this agent does not answer them, and their senders were told.`
 			: `IRC messages ${ids.join(", ")} went back to the IRC bus, which delivers them again or tells their senders.`,
 		display: false,
 		details: dropped ? { ids: [...ids], heldEpoch, dropped: true } : { ids: [...ids], heldEpoch },
