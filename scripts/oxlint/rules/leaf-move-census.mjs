@@ -131,6 +131,7 @@ const MANAGER_RECEIVER = /(?:sessionManager|[mM]anager)$/;
 
 /** Whether an `appendMessageToBranch` call's options (its third argument) select the new entry as the leaf. */
 function selectsNewLeaf(call) {
+	if (call) return false;
 	const options = call.arguments[2];
 	if (options === undefined) return false;
 	const object = unwrap(options);
