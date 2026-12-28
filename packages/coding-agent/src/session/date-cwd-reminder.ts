@@ -310,6 +310,7 @@ export function createSessionDateCwdReminderJournal(sessionManager: {
 	getSessionId(): string;
 	getLeafId(): string | null;
 	getEntry(id: string): SessionEntry | undefined;
+	getLoadedBranch(): readonly SessionEntry[];
 }): DateCwdReminderJournal {
 	let session: string | undefined;
 	let leaf: string | null = null;
@@ -320,14 +321,22 @@ export function createSessionDateCwdReminderJournal(sessionManager: {
 	 * Whether the branch ending at `id` continues the one ending at `ancestor` with entries only this
 	 * journal's injector placed reminders in: a walk of the entries appended since. A placement another
 	 * writer appended (a reloaded session another process continued) means turns this injector never sent.
+	 *
+	 * An entry's parent lies before it in the file, so an `ancestor` the manager holds is not before the
+	 * oldest entry it holds of the branch: the walk ends there, and a session read from its newest
+	 * compaction on reads no older entry. One a reload left before the cut is looked for there, unless it
+	 * is the parent that oldest entry names.
 	 */
 	const continues = (id: string | null, ancestor: string | null): boolean => {
 		if (ancestor === null) return true;
+		const oldestHeld = sessionManager.getLoadedBranch()[0]?.id;
 		for (let cursor = id; cursor !== null;) {
 			if (cursor === ancestor) return true;
 			const entry = sessionManager.getEntry(cursor);
 			if (entry && placementOfEntry(entry) && !written.has(cursor)) return false;
-			cursor = entry?.parentId ?? null;
+			const parent = entry?.parentId ?? null;
+			if (cursor === oldestHeld && parent !== ancestor && sessionManager.getEntry(ancestor)) return false;
+			cursor = parent;
 		}
 		return false;
 	};
