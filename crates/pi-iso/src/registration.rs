@@ -77,7 +77,6 @@ fn lock_file(common_dir: &Path) -> Option<File> {
 		.truncate(false)
 		.open(common_dir.join(LOCK_FILE))
 		.ok()?;
-	file.lock().ok()?;
 	Some(file)
 }
 
