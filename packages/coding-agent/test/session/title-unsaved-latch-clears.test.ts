@@ -3,9 +3,10 @@
  * failed entry lives only in memory: the session warns the model with it on each request and a terminal exit flushes
  * its history in full. Once `flush()` has stored every entry the latch clears. A title set while the entry was
  * missing must not keep it latched: the flush stores the missed turn, the title's record and the title itself, so
- * nothing lives only in memory, and the latch must say so. The same flush without a title is the control. Each case
- * runs on file storage, and on SQL storage that claims sessions (SQLite always, PostgreSQL and MySQL when
- * `OMP_TEST_SQL_POSTGRES_URL` / `OMP_TEST_SQL_MYSQL_URL` name a database).
+ * nothing lives only in memory, and the latch must say so. So must a title whose record landed and whose store found
+ * the next entry missing. The same flush without a title is the control. Each case runs on file storage, and on SQL
+ * storage that claims sessions (SQLite always, PostgreSQL and MySQL when `OMP_TEST_SQL_POSTGRES_URL` /
+ * `OMP_TEST_SQL_MYSQL_URL` name a database).
  */
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
@@ -20,6 +21,15 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { LEASE_BACKENDS, openLeaseDb, STILL, userTurn } from "./sql-session-lease-fixture";
 
 const TITLE = "SYNTHETIC_TITLE_SET_WHILE_UNSAVED_M2K9";
+/**
+ * The control without a title; a title set while the entry is missing (its record waits for the flush); a title
+ * whose record lands but whose store runs after the next entry went missing.
+ */
+const TITLE_CASES = [
+	"with no title set",
+	"with a title set while the entry was missing",
+	"with a title stored after the entry went missing",
+] as const;
 /** What an append fails with while the case makes appends fail. */
 const APPEND_ERROR = "ENOSPC: no space left on device, write";
 
@@ -81,8 +91,8 @@ function failAppendsWhile(storage: SessionStorage, failing: () => boolean): void
 
 for (const { adapter, url } of [{ adapter: "file" as const, url: "file" }, ...LEASE_BACKENDS]) {
 	describe.skipIf(!url)(`a failure whose entries flush() then stored, on ${adapter} storage`, () => {
-		for (const titled of [false, true]) {
-			it(`clears ${titled ? "with a title set while the entry was missing" : "with no title set"}`, async () => {
+		for (const title of TITLE_CASES) {
+			it(`clears ${title}`, async () => {
 				using dir = TempDir.createSync("@omp-title-unsaved-latch-");
 				await using db = adapter === "file" ? undefined : await openLeaseDb(adapter, url ?? "");
 				const storage = db ? await db.open({ lease: STILL }) : new FileSessionStorage();
@@ -98,10 +108,23 @@ for (const { adapter, url } of [{ adapter: "file" as const, url: "file" }, ...LE
 					await manager.flush();
 					const file = manager.getSessionFile() ?? "";
 
-					failing = true;
-					manager.appendMessage(userTurn("missed"));
-					const appendFailed = manager.getPersistenceFailure()?.message;
-					if (titled) await manager.setSessionName(TITLE, "user");
+					let appendFailed: string | undefined;
+					if (title === "with a title stored after the entry went missing") {
+						// The title's record lands; the turn after it fails before the title's store runs, so the store
+						// finds an entry missing and leaves the title owed.
+						const naming = manager.setSessionName(TITLE, "user");
+						failing = true;
+						manager.appendMessage(userTurn("missed"));
+						appendFailed = manager.getPersistenceFailure()?.message;
+						await naming;
+					} else {
+						failing = true;
+						manager.appendMessage(userTurn("missed"));
+						appendFailed = manager.getPersistenceFailure()?.message;
+						if (title === "with a title set while the entry was missing") {
+							await manager.setSessionName(TITLE, "user");
+						}
+					}
 					failing = false;
 					await manager.flush();
 					const latched = manager.getPersistenceFailure()?.message ?? null;
@@ -119,7 +142,7 @@ for (const { adapter, url } of [{ adapter: "file" as const, url: "file" }, ...LE
 
 					expect({ appendFailed, stored, latched }).toEqual({
 						appendFailed: APPEND_ERROR,
-						stored: { title: titled ? TITLE : null, turns: ["before", "missed"] },
+						stored: { title: title === "with no title set" ? null : TITLE, turns: ["before", "missed"] },
 						latched: null,
 					});
 				} finally {
