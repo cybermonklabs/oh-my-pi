@@ -13,6 +13,7 @@ import {
 	BlockAccumulator,
 	SpeechEnhancer,
 	type SpeechRequestHost,
+	type SpeechSendRequest,
 } from "@oh-my-pi/pi-coding-agent/tts/speech-enhancer";
 import { Vocalizer } from "@oh-my-pi/pi-coding-agent/tts/vocalizer";
 
@@ -166,6 +167,32 @@ describe("SpeechEnhancer rewriting", () => {
 
 		expect(await enhancer.rewrite("A block of the reply.", speaker.host)).toBeNull();
 		expect(speaker.sent).toHaveLength(1);
+	});
+
+	it("releases the request once, after its last attempt", async () => {
+		const enhancer = await tinyEnhancer("session-release");
+		const events: string[] = [];
+		const requestSend = vi.fn((_path: "speech-enhance"): SpeechSendRequest => ({
+			// A transient failure first: the request stays open for the retry, and is released after it.
+			completeImpl: async () => {
+				events.push("send");
+				if (events.length > 1) return textReply("Spoken text");
+				return {
+					stopReason: "error",
+					errorMessage: "503 Service Unavailable",
+					errorStatus: 503,
+					content: [],
+				} as unknown as AssistantMessage;
+			},
+			refusal: () => undefined,
+			release: () => {
+				events.push("release");
+			},
+		}));
+
+		expect(await enhancer.rewrite("**Spoken text**", { requestSend })).toBe("Spoken text");
+		expect(requestSend).toHaveBeenCalledTimes(1);
+		expect(events).toEqual(["send", "send", "release"]);
 	});
 
 	it("falls back with nothing sent when the session cannot build the request", async () => {

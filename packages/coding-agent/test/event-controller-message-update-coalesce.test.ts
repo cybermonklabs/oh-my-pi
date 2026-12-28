@@ -4,7 +4,14 @@ import { resetSettingsForTest, Settings, settings } from "@oh-my-pi/pi-coding-ag
 import { AssistantMessageComponent } from "@oh-my-pi/pi-tui/chat/assistant-message";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
-import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { SessionSend } from "@oh-my-pi/pi-coding-agent/session/provider-send";
+import type { SessionRequestPath } from "@oh-my-pi/pi-coding-agent/session/session-request-census";
+import {
+	emptyMirrorState,
+	RemoteAgentSession,
+	SessionHostClient,
+} from "@oh-my-pi/pi-coding-agent/thread/remote-agent-session";
 import { vocalizer } from "@oh-my-pi/pi-coding-agent/tts/vocalizer";
 import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
 
@@ -39,7 +46,8 @@ function messageUpdate(text: string): Extract<AgentSessionEvent, { type: "messag
 	} as unknown as Extract<AgentSessionEvent, { type: "message_update" }>;
 }
 
-function createStreamingFixture() {
+/** A streaming main session driving the controller; `viewSession`, when given, is the session in view. */
+function createStreamingFixture(viewSession?: RemoteAgentSession) {
 	const listeners: Array<(event: AgentSessionEvent) => void> = [];
 	const ctx = createInteractiveModeContext({
 		session: {
@@ -48,7 +56,12 @@ function createStreamingFixture() {
 				listeners.push(listener);
 				return () => {};
 			},
+			// A speaking session: its request builder would send each block's rewrite.
+			requestSend: vi.fn((_path: SessionRequestPath): SessionSend => {
+				throw new Error("no block completes in these tests, so no rewrite is requested");
+			}),
 		},
+		viewSession: viewSession as unknown as AgentSession | undefined,
 		streamingComponent: new AssistantMessageComponent(),
 	});
 	const controller = new EventController(ctx);
@@ -142,6 +155,37 @@ describe("EventController message_update coalescing", () => {
 		expect(pushDelta).toHaveBeenNthCalledWith(1, "one ", ctx.viewSession);
 		expect(pushDelta).toHaveBeenNthCalledWith(2, "one two ", ctx.viewSession);
 		expect(pushDelta).toHaveBeenNthCalledWith(3, "one two three ", ctx.viewSession);
+	});
+
+	it("names a worker-homed view session as the session that spoke each delta", async () => {
+		// Main's mirror of a session homed on a subagent worker: the worker builds and sends each rewrite.
+		const remote = new RemoteAgentSession({
+			key: "w1:focused",
+			home: "w1",
+			agentId: "Focused",
+			host: new SessionHostClient({
+				id: 1,
+				call: () => Promise.reject(new Error("no worker behind this mirror")),
+				callSync: () => {
+					throw new Error("no worker behind this mirror");
+				},
+				notify: () => {},
+			}),
+			state: emptyMirrorState(),
+			messages: [],
+		});
+		const { controller, ctx, emit } = createStreamingFixture(remote);
+		const pushDelta = vi.spyOn(vocalizer, "pushDelta").mockImplementation(() => {});
+		cfgSpeechEnabled.set(settings, true);
+		cfgSpeechMode.set(settings, "assistant");
+
+		emit(messageUpdate("one "));
+
+		// Speech takes each delta as it arrives, before the coalesced rebuild runs.
+		expect(ctx.viewSession).toBe(remote);
+		expect(pushDelta).toHaveBeenCalledTimes(1);
+		expect(pushDelta.mock.calls[0]?.[1]).toBe(remote);
+		controller.dispose();
 	});
 
 	it("serializes a tail event behind an in-flight window flush", async () => {

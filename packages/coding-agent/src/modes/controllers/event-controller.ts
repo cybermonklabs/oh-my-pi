@@ -46,7 +46,7 @@ import { getSymbolTheme, theme } from "@oh-my-pi/pi-tui/theme";
 import type { InteractiveModeContext } from "../../modes/types";
 import type { TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
 import type { AgentSessionEvent, ToolCallRunMark } from "../../session/agent-session";
-import { type AgentViewSession, isLocalAgentSession } from "../../session/agent-session-handle";
+import type { AgentViewSession } from "../../session/agent-session-handle";
 import {
 	isSilentAbort,
 	isUserInvokedSkillPrompt,
@@ -68,7 +68,7 @@ import { parseHtmlForm } from "@oh-my-pi/pi-tui/html-form/parse";
 import { previewLine, PREVIEW_LIMITS, TRUNCATE_LENGTHS } from "@oh-my-pi/pi-tui/render/render-utils";
 import { PROPOSE_DEVICE_NAME } from "@oh-my-pi/pi-tui/tools/resolve";
 import { writeDeviceDispatch } from "../../tools/resolve";
-import { SpeechEnhancer, type SpeechRequestHost } from "../../tts/speech-enhancer";
+import { isSpeechRequestHost, SpeechEnhancer, type SpeechRequestHost } from "../../tts/speech-enhancer";
 import { vocalizer } from "../../tts/vocalizer";
 import { canonicalizeMessage } from "@oh-my-pi/pi-tui/chat/thinking-display";
 import { type RunStatus, setRunStatus } from "../../utils/run-status";
@@ -1811,12 +1811,12 @@ export class EventController {
 	 * The session whose events the handlers run for now: a focused subagent's
 	 * (the focus controller forwards its events here), else the main session —
 	 * `ctx.viewSession`. Its request builder sends the rewrite of each block it
-	 * speaks. A session homed on another thread has no request builder here, so
-	 * its blocks get the mechanical cleanup.
+	 * speaks. A session homed on a subagent worker builds and sends it there:
+	 * its mirror here carries the request across (`RemoteAgentSession.requestSend`).
 	 */
 	#speakingSession(): SpeechRequestHost | undefined {
 		const view: AgentViewSession | undefined = this.ctx.viewSession;
-		return view && isLocalAgentSession(view) ? view : undefined;
+		return view && isSpeechRequestHost(view) ? view : undefined;
 	}
 
 	/**
