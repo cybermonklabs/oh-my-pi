@@ -542,6 +542,26 @@ class ManualCompactionNoOpError extends ManualPassNoOpError {
 }
 
 /**
+ * A compaction refused at its commit because the branch it read is no longer the session's: a `/tree` move, a rewind
+ * or a context reset landed while the pass waited for its summary or document. What it built describes the branch the
+ * session left (its summary, the entry it keeps from), so it appends nothing; the user runs the pass again on the
+ * branch the session is on. Never a cancellation: the move was another request, and the pass tells the user why it
+ * stopped.
+ */
+class CompactionBranchMovedError extends Error {
+	override readonly name = "CompactionBranchMovedError";
+	constructor(pass: ManualPassKind | "auto") {
+		super(
+			pass === "handoff"
+				? "The session moved to another branch while the handoff document was generated, so nothing was handed off. Run /handoff again to hand off this branch."
+				: pass === "compact"
+					? "The session moved to another branch while the compaction ran, so nothing was compacted. Run /compact again to compact this branch."
+					: "the session moved to another branch while the compaction ran, so nothing was compacted",
+		);
+	}
+}
+
+/**
  * The kind's cancellation for an abort `reason`: compact's carries it as its cause, handoff's is the reason as an
  * Error.
  */
@@ -1366,6 +1386,24 @@ export class SessionMaintenance {
 	#throwIfManualPassMayNotCommit(pass: ManualPassRecord): void {
 		if (this.#manualPass === pass && pass.writing && !pass.signal.aborted && !this.#host.isDisposed()) return;
 		throw this.#manualPassCancelledError(pass);
+	}
+
+	/**
+	 * Whether the branch a compaction was built from is still the session's, read in the step that appends it: the
+	 * branch holds the pass's source leaf `sourceLeafId` with no compaction or context reset after it, and holds the
+	 * entry the compaction keeps from (`firstKeptEntryId`; "" keeps none). Entries appended after the source leaf on
+	 * that branch (a live turn during a handoff) keep it. A `/tree` move, a rewind or a reset after the pass read the
+	 * branch does not: the compaction would name a kept entry off the branch, or summarize turns the session left.
+	 */
+	#compactionBranchHolds(sourceLeafId: string | undefined, firstKeptEntryId: string): boolean {
+		const branch = this.#host.sessionManager.getBranch();
+		const sourceIndex = sourceLeafId === undefined ? -1 : branch.findIndex(entry => entry.id === sourceLeafId);
+		if (sourceIndex < 0) return false;
+		for (let i = sourceIndex + 1; i < branch.length; i++) {
+			const type = branch[i].type;
+			if (type === "compaction" || type === "reset_boundary") return false;
+		}
+		return firstKeptEntryId === "" || branch.some(entry => entry.id === firstKeptEntryId);
 	}
 
 	/**
@@ -2687,6 +2725,7 @@ export class SessionMaintenance {
 				codexCompaction,
 				providerReplayThroughEntryId,
 				advisorResetReason: "compact",
+				sourceLeafId: pathEntries.at(-1)?.id,
 				pass,
 				onAppended: markCommitted,
 			});
@@ -2711,6 +2750,8 @@ export class SessionMaintenance {
 				!compactionCommitted &&
 				!compactionAbortController.signal.aborted &&
 				!(error instanceof CompactionCancelledError) &&
+				// A move of the branch is no failure of the method: the next one would compact a branch nobody asked for.
+				!(error instanceof CompactionBranchMovedError) &&
 				selectedMethodIndex >= 0 &&
 				selectedMethodIndex + 1 < methods.length
 			) {
@@ -2902,6 +2943,7 @@ export class SessionMaintenance {
 			method: undefined,
 			codexCompaction: undefined,
 			advisorResetReason: "experimental-context-rollover",
+			sourceLeafId,
 			pass,
 			onAppended: onCommitted,
 		});
@@ -3059,6 +3101,7 @@ export class SessionMaintenance {
 				codexCompaction: undefined,
 				advisorResetReason: "experimental-context-rollover",
 				detachExtensionEmit: detachPostCommit,
+				sourceLeafId,
 			});
 			this.#experimentalNotesReminderBoundaryId = undefined;
 
@@ -3472,6 +3515,7 @@ export class SessionMaintenance {
 				method: "handoff",
 				codexCompaction: undefined,
 				advisorResetReason: "handoff",
+				sourceLeafId: entries.at(-1)?.id,
 				pass,
 				failuresAfterAppend: failedAfterCommit,
 			});
@@ -3916,6 +3960,13 @@ export class SessionMaintenance {
 		providerReplayThroughEntryId?: string;
 		advisorResetReason: string;
 		detachExtensionEmit?: boolean;
+		/**
+		 * The leaf of the branch the pass built this entry from (its preparation's last entry, or the snapshot an armed
+		 * speculation read). The entry is appended only while that branch is still the session's
+		 * ({@link #compactionBranchHolds}); otherwise the call throws {@link CompactionBranchMovedError} and appends
+		 * nothing.
+		 */
+		sourceLeafId: string | undefined;
 		/** The manual record this entry belongs to: the entry is appended only while it is current and not cancelled. */
 		pass?: ManualPassRecord;
 		/** Called right after the append, before the post-commit bookkeeping and hook. */
@@ -3934,6 +3985,11 @@ export class SessionMaintenance {
 		const appendEntry = (): string => {
 			// The append guard: a summary that lands after a cancel or a disposal commits nothing.
 			if (args.pass) this.#throwIfManualPassMayNotCommit(args.pass);
+			// The branch guard, after every await of the pass: a summary built from a branch the session left (a
+			// `/tree` move, a rewind or a reset that landed meanwhile) commits nothing.
+			if (!this.#compactionBranchHolds(args.sourceLeafId, args.firstKeptEntryId)) {
+				throw new CompactionBranchMovedError(args.pass?.kind ?? "auto");
+			}
 			return sessionManager.appendCompaction(
 				args.summary,
 				args.shortSummary,
@@ -6281,6 +6337,12 @@ export class SessionMaintenance {
 		if (signal.aborted) return undefined;
 		const rebuilt = snapcompact.getPreservedArchive(result.preserveData);
 		if (!rebuilt || rebuilt.frames.length >= archive.frames.length) return undefined;
+		// The branch guard of a compaction's commit: a `/tree` move, a rewind or a reset while the archive rendered
+		// leaves the rescue undone, since the rebuilt entry would keep entries of the branch the session left.
+		if (!this.#compactionBranchHolds(branchEntries.at(-1)?.id, result.firstKeptEntryId)) {
+			logger.debug("Dead-end snapcompact frame rescue dropped: the session moved to another branch");
+			return undefined;
+		}
 
 		const rebuiltEntryId = this.#host.sessionManager.appendCompaction(
 			result.summary,
@@ -7391,6 +7453,7 @@ export class SessionMaintenance {
 							this.#host.sessionManager.getBranch().at(-1)?.id !== armedSpec.snapshotLeafId)
 							? armedSpec.snapshotLeafId
 							: undefined),
+					sourceLeafId: armedSpec.snapshotLeafId,
 					action,
 					reason,
 					willRetry,
@@ -8275,6 +8338,7 @@ export class SessionMaintenance {
 				codexCompaction,
 				method: fromExtension ? undefined : method,
 				providerReplayThroughEntryId,
+				sourceLeafId: pathEntriesForCompaction.at(-1)?.id,
 				action,
 				reason,
 				willRetry,
@@ -8370,6 +8434,8 @@ export class SessionMaintenance {
 		codexCompaction: CodexCompactionContext | undefined;
 		method: CompactionMethod | undefined;
 		providerReplayThroughEntryId?: string;
+		/** The leaf of the branch the result was built from: the commit's branch guard reads it. */
+		sourceLeafId: string | undefined;
 		action: "context-full" | "handoff" | "snapcompact" | "remote";
 		reason: "overflow" | "threshold" | "idle" | "incomplete";
 		willRetry: boolean;
@@ -8411,6 +8477,7 @@ export class SessionMaintenance {
 			providerReplayThroughEntryId: args.providerReplayThroughEntryId,
 			advisorResetReason: "auto-compaction",
 			detachExtensionEmit: detachPostCommit,
+			sourceLeafId: args.sourceLeafId,
 		});
 
 		const result: CompactionResult = {
