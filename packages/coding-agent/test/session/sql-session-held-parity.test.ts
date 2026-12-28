@@ -40,8 +40,8 @@ import { type LeaseDb, openLeaseDb, rejection, transcript } from "./sql-session-
 const POSTGRES = process.env.OMP_TEST_SQL_POSTGRES_URL;
 const MYSQL = process.env.OMP_TEST_SQL_MYSQL_URL;
 const ID = "01a2a555-3570-7000-8000-0000000000d1";
-/** The store's write opening on PostgreSQL, alone or at the head of an append's first round trip. */
-const PG_WRITE_OPENING = /^BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE\b/;
+/** A `writeText`'s own statement on PostgreSQL: the session row's upsert, which writes its content. */
+const PG_ROW_UPSERT = /ON CONFLICT \(path\) DO UPDATE SET content = excluded\.content\b/;
 /** An append's first round trip on PostgreSQL: the only statement that carries the read-only check's mark. */
 const PG_FIRST_ROUND_TRIP = /omp_read_only_default/;
 /** The message of every PostgreSQL connection the store closes because no transaction can repair it. */
@@ -404,7 +404,13 @@ describe.skipIf(!POSTGRES)("PostgreSQL: a held client error decides as the bare 
 	const open = (): Promise<LeaseDb> => openLeaseDb("postgres", POSTGRES ?? "");
 	const server = (errno: string, severity = "ERROR") => ({ code: "ERR_POSTGRES_SERVER_ERROR", errno, severity });
 	const commit = /^COMMIT$/;
-	const writeAttempts = (seen: Seen): number => seen.statements.filter(query => PG_WRITE_OPENING.test(query)).length;
+	/**
+	 * The write attempts `seen` holds, counted by each write's own statement (the row's upsert, an append's first round
+	 * trip), not by `BEGIN`: a transaction the store opens for anything else, such as one that waits for a lost write
+	 * and rolls back, is no attempt.
+	 */
+	const writeAttempts = (seen: Seen): number =>
+		seen.statements.filter(query => PG_ROW_UPSERT.test(query) || PG_FIRST_ROUND_TRIP.test(query)).length;
 
 	/** A write whose COMMIT the client answers once with `error`, and what came of it. */
 	async function failedCommit(error: () => unknown) {
