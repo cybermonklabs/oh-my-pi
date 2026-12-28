@@ -59,6 +59,15 @@ export const TOUCHED_AGAIN_REDUCERS = [
 /** Of {@link TOUCHED_AGAIN_REDUCERS}, those whose keys only a memory backend's records name. */
 export const MEMORY_REDUCERS: readonly string[] = ["core.memory-transcript", "core.memory-recall"];
 
+/**
+ * The most bytes of JSON the record's state of a reducer without a `bound` may hold, for one whose code keeps a state
+ * of fixed size: no bound trims such a state, so a fold that keeps more than its newest key shows only here.
+ * `pi-legion.vendor-base-record` keeps one SHA-256 in hex, or null.
+ */
+export const FIXED_STATE_MAX_BYTES: Readonly<Record<string, number>> = {
+	"pi-legion.vendor-base-record": Buffer.byteLength(JSON.stringify({ key: "0".repeat(64) })),
+};
+
 const stringsOf = (value: unknown): string[] =>
 	Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
 

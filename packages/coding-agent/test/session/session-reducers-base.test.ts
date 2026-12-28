@@ -179,6 +179,7 @@ interface PluginReaders {
 	restorePhaseStallEntry: (branch: readonly unknown[]) => unknown;
 	branchHoldsWorkspaceRecreatedNotice: (branch: readonly unknown[], id: string) => boolean;
 	hasPreparedTrialPolicy: (entries: readonly unknown[]) => boolean;
+	isVendorBaseRecord: (data: unknown) => boolean;
 	staleAskLedgerOf: (value: unknown) => { prompted: Readonly<Record<string, string>> } | undefined;
 }
 let plugins: PluginReaders | undefined;
@@ -245,6 +246,7 @@ beforeAll(async () => {
 		restorePhaseStallEntry: stall.restorePhaseStallEntry,
 		branchHoldsWorkspaceRecreatedNotice: workspace.branchHoldsWorkspaceRecreatedNotice,
 		hasPreparedTrialPolicy: trial.hasPreparedTrialPolicy,
+		isVendorBaseRecord: trial.isVendorBaseRecord,
 		staleAskLedgerOf: staleAsks.staleAskLedgerOf,
 	};
 }, 120_000);
@@ -650,8 +652,8 @@ function withoutRecords(value: unknown): unknown {
 
 /**
  * Each pi-envoy and pi-legion reducer beside the plugins' reader over every entry it replaces, as the plugins' own tests
- * compare them, and `pi-envoy.stale-asks` and the record query of `pi-legion.trial-journal` each beside a copy of the
- * reader it replaced, which the plugins no longer hold.
+ * compare them, and `pi-envoy.stale-asks`, the record query of `pi-legion.trial-journal` and
+ * `pi-legion.vendor-base-record` each beside a copy of the reader it replaced, which the plugins no longer hold.
  */
 function pluginCases(readers: PluginReaders): BaseCase[] {
 	const reducer = (id: string): AnySessionReducer => {
@@ -813,6 +815,18 @@ function pluginCases(readers: PluginReaders): BaseCase[] {
 						Bun.deepEquals(entry.data, query.record),
 				);
 			},
+		},
+		{
+			reducer: reducer("pi-legion.vendor-base-record"),
+			queries: (_view, session) =>
+				Object.fromEntries(
+					[...session.vendorExposures, UNJOURNALED_TRIAL_RECORD].map((record, index) => [
+						`record ${index}`,
+						record,
+					]),
+				),
+			base: ({ path }, query) =>
+				Bun.deepEquals(customData(path, "experiments").findLast(readers.isVendorBaseRecord), query),
 		},
 	];
 	expect([...readers.registered.keys()].toSorted()).toEqual(PLUGIN_REDUCERS.toSorted());
