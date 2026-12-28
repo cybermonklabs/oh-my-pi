@@ -32,7 +32,16 @@ import { generateCommitMessage } from "../utils/commit-message-generator";
 import { trackLateCleanup } from "../utils/late-cleanup";
 import type { ExecutorOptions } from "./executor";
 import { runSubprocess } from "./executor";
-import { isolationBaselinePrefix, needsNativeTeardown, writeRetainedBackend } from "./isolation-ownership";
+import {
+	hasLiveBaselineOwner,
+	holdsOnlyBaselineFiles,
+	ISOLATION_BASELINE_FILE,
+	isolationBaselineSlot,
+	makeBaselineDir,
+	needsNativeTeardown,
+	withdrawBaselineOwner,
+	writeRetainedBackend,
+} from "./isolation-ownership";
 import { releaseAfterRunEnd, type RunEndRelease } from "./run-end-release";
 import type { NestedRepoPatch, SingleResult } from "@oh-my-pi/pi-tui/tools/task";
 import {
@@ -514,8 +523,8 @@ interface IsolationRunState {
 	/** The caller's own release hook (`ExecutorOptions.onRelease`), run before the workspace is removed. */
 	readonly baseRelease: (() => Promise<void>) | undefined;
 	/**
-	 * The dir {@link changes} keeps the baseline in, a new private dir beside the workspace's task-isolation dir (see
-	 * `isolationBaselinePrefix`), until a removal of it succeeds.
+	 * The dir {@link changes} keeps the baseline in, a new private dir beside the workspace's task-isolation dir
+	 * (`makeBaselineDir`) that holds the run's record too (`writeBaselineOwner`), until a removal of it succeeds.
 	 */
 	baselineDir?: string;
 	workspace?: IsolationWorkspace;
@@ -554,13 +563,16 @@ function cleanUpIsolatedRun(state: IsolationRunState): Promise<void> {
 }
 
 /**
- * Remove the dir {@link RunChanges} kept the run's baseline in: nothing reads the baseline again. The removal is tried
- * up to {@link BASELINE_REMOVAL_ATTEMPTS} times. If every attempt fails, `baselineDir` keeps the dir and a warning names
- * it: the run's next cleanup tries again, and `omp worktree clear` removes it once no live run owns its slot.
+ * Remove the dir {@link RunChanges} kept the run's baseline in: nothing reads the baseline again. The run's record in
+ * the dir goes first (`withdrawBaselineOwner`), so `omp worktree clear` removes the dir even when this removal fails.
+ * The removal is tried up to {@link BASELINE_REMOVAL_ATTEMPTS} times. If every attempt fails, `baselineDir` keeps the
+ * dir and a warning names it: the run's next cleanup tries again, and `omp worktree clear` removes it (once this
+ * process is gone or launched the slot again, when the record could not be withdrawn either).
  */
 async function removeBaseline(state: IsolationRunState): Promise<void> {
 	const dir = state.baselineDir;
 	if (dir === undefined) return;
+	await withdrawBaselineOwner(dir);
 	let lastError: unknown;
 	for (let attempt = 1; attempt <= BASELINE_REMOVAL_ATTEMPTS; attempt++) {
 		try {
@@ -578,6 +590,32 @@ async function removeBaseline(state: IsolationRunState): Promise<void> {
 		attempts: BASELINE_REMOVAL_ATTEMPTS,
 		error: lastError instanceof Error ? lastError.message : String(lastError),
 	});
+}
+
+/**
+ * Remove the baselines beside the task-isolation dir `slot` whose runs are gone or done with them
+ * (`hasLiveBaselineOwner`): a killed run's, or one an earlier launch of the slot could not remove. The slot's marker
+ * names the launch that opened it now, so a baseline of an earlier launch in this process counts as done with. A live
+ * run's baseline stays, and so does a dir named as a baseline that is not one (`holdsOnlyBaselineFiles`). Best effort:
+ * a dir that cannot be removed is left to `omp worktree clear`.
+ */
+async function removeDeadBaselines(slot: string): Promise<void> {
+	const parent = path.dirname(slot);
+	const names = await fs.readdir(parent).catch(() => [] as string[]);
+	for (const name of names) {
+		const dir = path.join(parent, name);
+		if (isolationBaselineSlot(dir) !== slot) continue;
+		try {
+			if ((await holdsOnlyBaselineFiles(dir)) && !(await hasLiveBaselineOwner(dir, slot))) {
+				await fs.rm(dir, { recursive: true, force: true });
+			}
+		} catch (error) {
+			logger.warn("Isolated task could not remove a dead run's baseline; `omp worktree clear` removes it", {
+				path: dir,
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
+	}
 }
 
 /**
@@ -759,11 +797,13 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 		const workspace = await opts.openWorkspace(opts.context.repoRoot, opts.agentId, opts.baseOptions.signal);
 		state.workspace = workspace;
 		const isolationDir = workspace.dir;
-		state.baselineDir = await fs.mkdtemp(isolationBaselinePrefix(workspace.baseDir));
+		// A killed run with this id, or an earlier launch of it in this process, may have left its baseline here.
+		await removeDeadBaselines(workspace.baseDir);
+		state.baselineDir = await makeBaselineDir(workspace.baseDir, opts.agentId);
 		const runChanges = await trackChanges(
 			workspace,
 			opts.context.repoRoot,
-			path.join(state.baselineDir, "baseline.json"),
+			path.join(state.baselineDir, ISOLATION_BASELINE_FILE),
 		);
 		state.changes = runChanges;
 		const result = await runSubprocess({

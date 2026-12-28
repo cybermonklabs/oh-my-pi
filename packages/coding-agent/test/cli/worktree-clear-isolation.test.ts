@@ -5,8 +5,10 @@ import * as path from "node:path";
 import * as natives from "@oh-my-pi/pi-natives";
 import { clearWorktrees } from "@oh-my-pi/pi-coding-agent/cli/worktree-cli";
 import {
+	ISOLATION_BASELINE_OWNER_FILE,
 	ISOLATION_OWNER_FILE,
 	RETAINED_BACKEND_FILE,
+	writeBaselineOwner,
 	writeIsolationOwner,
 	writeRetainedBackend,
 } from "@oh-my-pi/pi-coding-agent/task/isolation-ownership";
@@ -151,11 +153,13 @@ describe("worktree clear task-isolation ownership", () => {
 	});
 
 	// If this regresses, `clear` removes a running isolated run's baseline (the parent checkout's uncommitted change)
-	// under it, or never removes the baseline a crashed, retained or failed run left beside its sandbox.
+	// under it, never removes the baseline a crashed, retained or failed run left beside its sandbox, or keeps a killed
+	// run's baseline for as long as a new run with its id holds its sandbox.
 	it("keeps a live sandbox's baseline and reclaims the baselines no live run owns", async () => {
-		const baseline = async (sandbox: string): Promise<string> => {
+		const baseline = async (sandbox: string, record?: string): Promise<string> => {
 			const dir = await fs.mkdtemp(`${sandbox}.baseline-`);
 			await Bun.write(path.join(dir, "baseline.json"), "{}");
+			if (record !== undefined) await Bun.write(path.join(dir, ISOLATION_BASELINE_OWNER_FILE), record);
 			return dir;
 		};
 		const live = await makeSandbox("tlive0011");
@@ -166,9 +170,15 @@ describe("worktree clear task-isolation ownership", () => {
 		const moved = path.join(base, "tgone0013");
 		const baselines = {
 			live: await baseline(live),
-			dead: await baseline(dead),
+			// A killed run's, beside the sandbox a new run with its id holds now.
+			killed: await baseline(live, JSON.stringify({ pid: await deadPid(), id: "live0011" })),
+			dead: await baseline(dead, JSON.stringify({ pid: await deadPid(), id: "dead0012" })),
+			// Its run withdrew its record, being done with it.
 			moved: await baseline(moved),
 		};
+		// The live sandbox's run records itself in the baseline it made, readable by this account alone.
+		await writeBaselineOwner(baselines.live, live, "live0011");
+		const liveRecordMode = (await fs.stat(path.join(baselines.live, ISOLATION_BASELINE_OWNER_FILE))).mode & 0o777;
 		const exists = (p: string): Promise<boolean> =>
 			fs.stat(p).then(
 				() => true,
@@ -180,12 +190,16 @@ describe("worktree clear task-isolation ownership", () => {
 		expect({
 			cleared,
 			live: await exists(baselines.live),
+			liveRecordMode,
+			killed: await exists(baselines.killed),
 			dead: await exists(baselines.dead),
 			moved: await exists(baselines.moved),
 			liveSandbox: await exists(live),
 		}).toEqual({
-			cleared: { removed: 3, failed: 0 },
+			cleared: { removed: 4, failed: 0 },
 			live: true,
+			liveRecordMode: 0o600,
+			killed: false,
 			dead: false,
 			moved: false,
 			liveSandbox: true,

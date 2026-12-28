@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -25,9 +25,9 @@ import { createSessionDefaults } from "../helpers/session-defaults";
 const TEST_TASK: TaskParams = { agent: "task", name: "CheckLsp", task: "Inspect LSP tools." };
 /**
  * The isolated subagent's cwd: the merged dir inside a task-isolation dir, as `ensureIsolation` makes them. The run
- * keeps its baseline beside the task-isolation dir, so that dir's parent must be writable.
+ * makes its baseline dir inside the task-isolation dir, so that dir is made on disk before the rows run.
  */
-const ISOLATED_CWD = path.join(os.tmpdir(), "omp-subagent-lsp-slot", "m");
+let isolatedCwd = "";
 
 function createAssistantStopMessage(text: string): AssistantMessage {
 	return {
@@ -160,7 +160,7 @@ function mockIsolation(): void {
 		nested: [],
 	};
 	const isolationHandle: IsolationHandle = {
-		mergedDir: ISOLATED_CWD,
+		mergedDir: isolatedCwd,
 		backend: worktreeModule.parseIsolationBackend("rcopy")!,
 		fellBack: false,
 		fallbackReason: null,
@@ -174,6 +174,14 @@ function mockIsolation(): void {
 }
 
 describe("subagent LSP availability", () => {
+	beforeAll(async () => {
+		isolatedCwd = path.join(await fs.mkdtemp(path.join(os.tmpdir(), "omp-subagent-lsp-slot-")), "m");
+	});
+
+	afterAll(async () => {
+		await removeWithRetries(path.dirname(isolatedCwd));
+	});
+
 	afterEach(() => {
 		vi.restoreAllMocks();
 	});
@@ -241,7 +249,7 @@ describe("subagent LSP availability", () => {
 		const tool = await TaskTool.create(createSession({ isolationEnabled: true }));
 		await tool.execute("tool-call", { ...TEST_TASK, isolated: true });
 
-		expect(getOptions()?.cwd).toBe(ISOLATED_CWD);
+		expect(getOptions()?.cwd).toBe(isolatedCwd);
 		expect(getOptions()?.enableLsp).toBe(false);
 	});
 
@@ -262,8 +270,8 @@ describe("subagent LSP availability", () => {
 			await tool.execute("tool-call", { ...TEST_TASK, isolated: true });
 
 			const sessionManager = getOptions()?.sessionManager as { getCwd?: () => string } | undefined;
-			expect(getOptions()?.cwd).toBe(ISOLATED_CWD);
-			expect(sessionManager?.getCwd?.()).toBe(ISOLATED_CWD);
+			expect(getOptions()?.cwd).toBe(isolatedCwd);
+			expect(sessionManager?.getCwd?.()).toBe(isolatedCwd);
 		} finally {
 			await removeWithRetries(tempDir);
 		}

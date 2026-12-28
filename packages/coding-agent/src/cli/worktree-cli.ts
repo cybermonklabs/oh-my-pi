@@ -16,8 +16,10 @@
  *     which `clear` removes first (`task/ovnfs.ts`).
  *   - **Task-isolation baselines** (`task/isolation-runner.ts`): the private
  *     dir `<sandbox>.baseline-XXXXXX` beside a sandbox, where its run keeps the
- *     parent checkout's uncommitted change. `clear` keeps it while a live
- *     process owns that sandbox and removes it once none does.
+ *     parent checkout's uncommitted change, with a record naming that run.
+ *     `clear` keeps it while that run holds it, whoever owns the sandbox now,
+ *     and removes it once the run is gone or done with it. A dir with that
+ *     name that holds anything else is no baseline, and is scanned as any dir.
  *
  * Legacy entries from before the encoding change keep working because git still
  * tracks them by branch name. This command exists to GC them on demand.
@@ -30,7 +32,9 @@ import { getWorktreesDir, isEnoent } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { Settings } from "../config/settings";
 import {
+	hasLiveBaselineOwner,
 	hasLiveIsolationOwner,
+	holdsOnlyBaselineFiles,
 	ISOLATION_OWNER_FILE,
 	isolationBaselineSlot,
 	readRetainedMountBackend,
@@ -396,19 +400,20 @@ async function classifyDir(dir: string): Promise<WorktreeEntry | null> {
 }
 
 /**
- * The dir an isolated run keeps its baseline in, beside its sandbox (see `isolationBaselineSlot`): in use while a live
- * process owns that sandbox, else left over from a run whose process died, whose workspace was retained and moved
- * away, or whose removal of it failed.
+ * The dir an isolated run keeps its baseline in, beside its sandbox (see `isolationBaselineSlot`), when `dir` is named
+ * as one and holds nothing but a baseline's own files (`holdsOnlyBaselineFiles`); anything else is no baseline. In use
+ * while the run that made it holds it (`hasLiveBaselineOwner`), whoever owns the sandbox now; else left over from a run
+ * whose process died, that launched the sandbox again, or that was done with it and could not remove it.
  */
 async function classifyBaseline(dir: string): Promise<WorktreeEntry | null> {
 	const slot = isolationBaselineSlot(dir);
-	if (slot === undefined) return null;
+	if (slot === undefined || !(await holdsOnlyBaselineFiles(dir))) return null;
 	return {
 		path: dir,
 		kind: "task-baseline",
-		orphanReason: (await hasLiveIsolationOwner(slot))
+		orphanReason: (await hasLiveBaselineOwner(dir, slot))
 			? undefined
-			: "task-isolation baseline leftover (no live task owns its sandbox)",
+			: "task-isolation baseline leftover (the run that made it is gone or done with it)",
 	};
 }
 
