@@ -4388,8 +4388,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * `waitMs`: while another process writes, PostgreSQL retries the busy
 	 * advisory lock without queuing; a claim behind a lock is refused once
 	 * its bound has passed, unless the lease row, read with no lock then,
-	 * is this store's with a fresh heartbeat. A claim statement that fails for another reason (the
-	 * database is unreachable) counts as held, as a file claim that cannot be
+	 * is this store's. A claim statement that fails for another reason (the
+	 * database is unreachable, also for that read) counts as held, as a file claim that cannot be
 	 * probed does: it never refuses a session, and the first write under it
 	 * runs the statement again.
 	 */
@@ -4737,9 +4737,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * lock wait is bounded (the claim's `lockBoundMs`, see
 	 * {@link LEASE_CLAIM_LOCK_BOUND_MS}): a claim that waited that long behind
 	 * another transaction reads the lease row with no lock, and holds only
-	 * when the row is this store's with a fresh heartbeat, lapsed until the
-	 * next heartbeat confirms it; else it is refused, the session held by the
-	 * other process. Each of its transactions may take a row
+	 * when the row is this store's, lapsed until the next heartbeat confirms
+	 * it; else it is refused, the session held by the other process. A row it
+	 * cannot read answers nothing: the claim fails and stays unanswered. Each of its transactions may take a row
 	 * this store already holds, so it waits for a heartbeat under way and a
 	 * heartbeat waits for it while it is open (see {@link #beat}); a wait
 	 * between attempts holds no transaction, and no heartbeat waits for it.
@@ -4836,23 +4836,16 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 
 	/**
 	 * Whether a claim whose statement waited past its bound holds: only when the lease row, read with no lock, is this
-	 * store's with a fresh heartbeat. Held then from the read's start only, lapsed, so its writes wait for the next
-	 * heartbeat to confirm the row. Never throws: {@link acquire} counts a claim statement that throws as held.
+	 * store's, since nobody took the session over then, however old its heartbeat. Held from the read's start only,
+	 * lapsed, so its writes wait for the next heartbeat to confirm the row. A read that fails rejects with its own error:
+	 * nobody answered the claim, so it is neither held nor lost, as one whose statement never reached the database, and
+	 * the next write under it runs the statement again.
 	 */
 	async #claimedAfterLockWait(claim: LeaseClaim): Promise<boolean> {
 		logger.debug("SqlSessionStorage claim waited past its lock bound", { sessionId: claim.sessionId });
 		const probedAt = performance.now();
-		let row: LeaseProbeRow | undefined;
-		try {
-			[row] = await this.#probeLease(claim.sessionId);
-		} catch (err) {
-			logger.debug("SqlSessionStorage could not read a session lease", {
-				sessionId: claim.sessionId,
-				error: toError(err).message,
-			});
-			return false;
-		}
-		if (row?.holder !== this.#holder || rowNumber(row.stale) === 1) return false;
+		const [row] = await this.#probeLease(claim.sessionId);
+		if (row?.holder !== this.#holder) return false;
 		claim.validUntil = probedAt;
 		return true;
 	}
