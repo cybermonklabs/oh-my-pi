@@ -600,8 +600,20 @@ export declare class PtySession {
  * run is in flight and take [`RunTrace::snapshot`] when it changed.
  */
 export declare class RunTrace {
-  /** A trace of `script`, the exact command text about to run. */
-  constructor(script: string)
+  /**
+   * A trace of `script`, the exact command text about to run. With
+   * `history`, the journal appends each event it evicts to that trace
+   * artifact before it drops it (`sealHistory` completes it).
+   */
+  constructor(script: string, history?: RunTraceHistory | undefined | null)
+  /**
+   * Append the journal's retained events and the snapshot's other fields
+   * after the evicted ones and close the artifact and index. Returns the
+   * artifact's event count (decimal string), or null when nothing was
+   * configured or a write failed (logged; events it could not write are
+   * counted in historyDropped). Idempotent.
+   */
+  sealHistory(): string | null
   /**
    * Revision of semantic events, assignments and visible output; unchanged
    * means `snapshot()` is unchanged, even when adjacent output coalesces.
@@ -611,8 +623,10 @@ export declare class RunTrace {
    * The `ShellTrace` JSON with byte-offset layout, current node states and
    * ordered replay `history`. The newest 20,000 records retain at most
    * 2 MiB visible output and 8 MiB payload; `historyTruncated` explicitly
-   * reports eviction, and `historyDropped` counts the evicted records per
-   * limit. History timestamps are measured ns since `RunStart`;
+   * reports eviction, `historyDropped` counts the records lost for good per
+   * limit and `historySpilled` the records the trace artifact holds before
+   * `history` (decimal strings). History timestamps are measured ns since
+   * `RunStart`;
    * output identifies its real producer (`u`, `n`, `command`) when known.
    * Semantic entries carry their actual `vpid`; `rootVpid` distinguishes
    * root lifecycle from owned tool children even after journal trimming.
@@ -677,6 +691,52 @@ export declare class Shell {
    * running command.
    */
   pids(): Array<number>
+}
+
+/**
+ * A sealed trace artifact (`RunTrace.sealHistory`) replayed through its
+ * seek index.
+ *
+ * Events and output are read one bounded page at a time, and the replay
+ * state at the last cursor is kept, so the whole history is never in
+ * memory.
+ */
+export declare class ShellHistoryReplay {
+  /**
+   * Open a sealed trace artifact through its index. Reads the index size
+   * and the artifact's trailer (the JSON after the last event:
+   * `],"v":1,...}`), never the events. Throws when either file is
+   * unreadable or malformed.
+   */
+  constructor(historyPath: string, indexPath: string)
+  /** Events in the artifact. */
+  get length(): number
+  /**
+   * The trailer as a `ShellTrace` JSON without `history` (script, seq,
+   * units, historyDropped, ...).
+   */
+  header(): string
+  /** Measured ns since `RunStart` of event `index`. */
+  tNs(index: number): number
+  /** The trace revision of event `index`. */
+  seq(index: number): number
+  /** How many events have seq <= `seq` (binary search over the index). */
+  countThroughSeq(seq: number): number
+  /**
+   * From `cursor`, the cursor past every following event whose `t_ns` <=
+   * `ns` (reads the index in pages).
+   */
+  advance(cursor: number, ns: number): number
+  /**
+   * As `ShellVisualization.present`; `cursor` counts events of the whole
+   * artifact. Reduces incrementally (forward moves apply only the new
+   * events; a backward move reduces again from event 0), reading events
+   * one page at a time; the presentation's `output` is the newest 2 MiB
+   * (`HISTORY_OUTPUT_BYTES`).
+   */
+  present(options: ShellVizOptions): string
+  /** Drop file handles and buffers; later calls throw. */
+  close(): void
 }
 
 /**
@@ -3603,6 +3663,21 @@ export declare function renderSnapcompactPng(text: string, options: SnapcompactR
  * the run and restored after it.
  */
 export declare function runShellMain(argv: Array<string>): number
+
+/** Where a run's trace journal appends the events it evicts. */
+export interface RunTraceHistory {
+  /** The trace artifact the journal appends evicted events to. */
+  historyPath: string
+  /** Its seek index. */
+  indexPath: string
+  /**
+   * Most bytes of event JSON the artifact takes (`tools.artifactMaxBytes`);
+   * 0 = unbounded. Evicted events past it are dropped and counted under
+   * limit "artifactBytes"; `sealHistory` still appends the retained events
+   * after them, so the artifact holds the run's head, then its tail.
+   */
+  maxBytes?: number
+}
 
 /**
  * Search content for a pattern (one-shot, compiles pattern each time).

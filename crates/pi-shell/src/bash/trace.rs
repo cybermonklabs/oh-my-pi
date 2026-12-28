@@ -12,6 +12,7 @@
 //! Node offsets are relative to their compiled unit; a located unit's
 //! offset and byte length select its source from the original script.
 
+pub mod artifact;
 pub mod history;
 mod nodes;
 pub mod syntax;
@@ -276,9 +277,17 @@ pub struct Snapshot {
 	/// At least one journal entry/output byte was evicted by the caps.
 	#[serde(rename = "historyTruncated", skip_serializing_if = "std::ops::Not::not")]
 	pub history_truncated: bool,
-	/// The entries the journal evicted, per limit that evicted them.
+	/// The entries lost for good, per limit that dropped them.
 	#[serde(rename = "historyDropped", skip_serializing_if = "Vec::is_empty")]
 	pub history_dropped:   Vec<history::HistoryDrop>,
+	/// Entries the trace artifact holds that `history` no longer does: it
+	/// starts after them. A decimal string, absent when 0.
+	#[serde(
+		rename = "historySpilled",
+		skip_serializing_if = "is_zero_u64",
+		serialize_with = "history::decimal::serialize"
+	)]
+	pub history_spilled:   u64,
 }
 
 /// A unit as the fold keeps it.
@@ -392,6 +401,13 @@ pub struct RunTrace {
 impl RunTrace {
 	/// An empty trace of `script` (the command text about to run).
 	pub fn new(script: impl Into<BString>) -> Self {
+		Self::with_history(script, None)
+	}
+
+	/// An empty trace of `script` whose journal appends each entry it evicts
+	/// to `sink`'s trace artifact before it lets it go
+	/// ([`Self::seal_history`] completes the artifact).
+	pub fn with_history(script: impl Into<BString>, sink: Option<artifact::HistorySink>) -> Self {
 		Self {
 			inner:   Mutex::new(Inner {
 				script:       script.into(),
@@ -408,7 +424,7 @@ impl RunTrace {
 				units:        Vec::new(),
 				by_id:        HashMap::new(),
 				diags:        Vec::new(),
-				journal:      history::Journal::default(),
+				journal:      history::Journal::new(sink),
 				segment:      None,
 				next_segment: 0,
 				viz_cache:    viz::printer::Cache::default(),
@@ -468,7 +484,28 @@ impl RunTrace {
 		for unit in &mut inner.units {
 			derive_states(&mut unit.nodes, &unit.kids, ended);
 		}
-		serde_json::to_string(&SnapshotJson(&inner)).expect("the snapshot serializes")
+		serde_json::to_string(&SnapshotJson { inner: &inner, trailer: false })
+			.expect("the snapshot serializes")
+	}
+
+	/// Complete the trace artifact: append the journal's retained entries
+	/// after the evicted ones, then the snapshot's other fields (without
+	/// `history` and `historySpilled`), and close it and its index. `None`
+	/// when no artifact was configured; otherwise the artifact's event count,
+	/// the same on each call.
+	///
+	/// # Errors
+	/// A write failed, now or during the run: the artifact cannot be read,
+	/// and the entries it held count as dropped.
+	pub fn seal_history(&self) -> Result<Option<u64>, String> {
+		let mut inner = self.inner.lock();
+		let ended = inner.status.is_some();
+		for unit in &mut inner.units {
+			derive_states(&mut unit.nodes, &unit.kids, ended);
+		}
+		let trailer = serde_json::to_vec(&SnapshotJson { inner: &inner, trailer: true })
+			.map_err(|error| error.to_string())?;
+		inner.journal.seal(&trailer)
 	}
 }
 
@@ -1086,19 +1123,25 @@ impl Inner {
 				.collect(),
 			diags:             self.diags.clone(),
 			history:           self.journal.entries.iter().cloned().collect(),
-			history_truncated: self.journal.truncated,
+			history_truncated: self.journal.starts_late(),
 			history_dropped:   self.journal.drops(),
+			history_spilled:   self.journal.spilled(),
 		}
 	}
 }
 
 /// Borrowed JSON view: polling never clones the retained journal/output.
-struct SnapshotJson<'a>(&'a Inner);
+/// The trailer form, which seals the trace artifact, leaves out `history`
+/// and `historySpilled`: the artifact holds the whole history before it.
+struct SnapshotJson<'a> {
+	inner:   &'a Inner,
+	trailer: bool,
+}
 
 impl Serialize for SnapshotJson<'_> {
 	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-		let inner = self.0;
-		let mut out = serializer.serialize_struct("Snapshot", 10)?;
+		let inner = self.inner;
+		let mut out = serializer.serialize_struct("Snapshot", 11)?;
 		out.serialize_field("v", &VERSION)?;
 		out.serialize_field("seq", &inner.seq)?;
 		if let Some(status) = inner.status {
@@ -1113,13 +1156,22 @@ impl Serialize for SnapshotJson<'_> {
 		if !inner.diags.is_empty() {
 			out.serialize_field("diags", &inner.diags)?;
 		}
-		out.serialize_field("history", &inner.journal.entries)?;
-		if inner.journal.truncated {
+		let truncated = if self.trailer {
+			inner.journal.truncated
+		} else {
+			out.serialize_field("history", &inner.journal.entries)?;
+			inner.journal.starts_late()
+		};
+		if truncated {
 			out.serialize_field("historyTruncated", &true)?;
 		}
 		let dropped = inner.journal.drops();
 		if !dropped.is_empty() {
 			out.serialize_field("historyDropped", &dropped)?;
+		}
+		let spilled = inner.journal.spilled();
+		if !self.trailer && spilled != 0 {
+			out.serialize_field("historySpilled", &spilled.to_string())?;
 		}
 		out.end()
 	}

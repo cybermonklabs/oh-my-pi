@@ -54,8 +54,8 @@ fn syntax_becoming_available_at_same_count_is_not_cached_as_raw() {
 	let fixture = Fixture::new("echo announced");
 	let options = Options::default();
 	let unavailable = Availability { fixture: &fixture, available: false };
-	let runtime = Runtime::reduce(&unavailable, [].iter(), &options, None, None, 0, false);
-	assert_eq!(text(&render(&unavailable, &runtime, &options).rows), "echo announced");
+	let presentation = present_history(&unavailable, [].iter(), &options, None, None, 0, false);
+	assert_eq!(text(&presentation.rows), "echo announced");
 	let available = fixture.present(&[], &options);
 	assert_eq!(text(&available.rows), "print(\"announced\")");
 }

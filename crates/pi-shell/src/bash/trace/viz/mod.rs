@@ -4,18 +4,20 @@ pub(crate) mod embedded;
 pub mod model;
 pub(crate) mod printer;
 pub(crate) mod raw;
+pub mod replay;
 pub(crate) mod runtime;
 pub(crate) mod source;
 pub(crate) mod words;
 
 use bstr::{BStr, BString};
 pub use model::Options;
-use runtime::{Runtime, SourceUnit, VizSource};
+pub use replay::HistoryReplay;
+use runtime::{Reducer, Runtime, SourceUnit, VizSource, Window};
 use serde::Deserialize;
 
 use super::{
 	Inner, Node,
-	history::{HistoryDrop, HistoryEvent},
+	history::{HistoryData, HistoryDrop, HistoryEvent},
 	syntax::{RootKind, SyntaxTree, UnitSyntax},
 };
 use crate::bash::{
@@ -70,17 +72,65 @@ impl VizSource for Inner {
 }
 
 pub(super) fn live(inner: &Inner, options: &Options) -> Result<String, VizError> {
-	let mut runtime = Runtime::reduce(
+	Ok(serde_json::to_string(&present_history(
 		inner,
 		inner.journal.entries.iter(),
 		options,
 		inner.status,
 		inner.root_vpid,
 		inner.t_ns,
-		inner.journal.truncated,
-	);
-	runtime.note_drops(&inner.journal.drops(), options);
-	Ok(serde_json::to_string(&printer::render(inner, &runtime, options))?)
+		inner.journal.starts_late(),
+	))?)
+}
+
+/// Present `history`, a journal held whole in memory, through the one
+/// reduction a paged replay ([`HistoryReplay`]) also applies. `truncated`:
+/// the journal starts after the run's first event.
+pub(crate) fn present_history<'h, I>(
+	source: &impl VizSource,
+	history: I,
+	options: &Options,
+	status: Option<i32>,
+	root_vpid: Option<Vpid>,
+	t_ns: u64,
+	truncated: bool,
+) -> model::Presentation
+where
+	I: Iterator<Item = &'h HistoryEvent> + Clone + ExactSizeIterator,
+{
+	let length = history.len();
+	let root_vpid = root_vpid.or_else(|| {
+		(!truncated)
+			.then(|| {
+				history
+					.clone()
+					.find(|event| matches!(event.data, HistoryData::RunStart))
+					.and_then(|event| event.vpid)
+			})
+			.flatten()
+	});
+	let cursor = if let Some(seq) = options.cursor_seq {
+		history.clone().take_while(|ev| ev.seq <= seq).count()
+	} else {
+		options.cursor.unwrap_or(length).min(length)
+	};
+	let duration_ns = history.clone().last().map_or(t_ns, |ev| ev.t_ns.max(t_ns));
+	let analysis = printer::analyzed(source);
+	let mut reducer = Reducer::new(root_vpid);
+	for event in history.take(cursor) {
+		reducer.apply(source, &analysis, event);
+	}
+	let window = Window {
+		length,
+		cursor,
+		replay: options.cursor.is_some() || options.cursor_seq.is_some(),
+		duration_ns,
+		status,
+		t_ns,
+		truncated,
+	};
+	let runtime = Runtime::finish(source, &analysis, &reducer, &window);
+	printer::render(source, &runtime, options)
 }
 
 #[derive(Deserialize)]
@@ -141,8 +191,11 @@ struct StoredTrace {
 	t_ns:              u64,
 	#[serde(default, rename = "historyTruncated")]
 	history_truncated: bool,
+	/// Read only to reject a malformed count: exact decimal strings, or a
+	/// legacy number. The presentation names no drop; the host's replay
+	/// notice does.
 	#[serde(default, rename = "historyDropped")]
-	history_dropped:   Vec<HistoryDrop>,
+	_history_dropped:  Vec<HistoryDrop>,
 }
 
 /// A persisted native trace, decoded once and sharing the same native renderer
@@ -258,7 +311,7 @@ impl StoredVisualization {
 	/// Reports JSON serialization failures.
 	pub fn presentation_json(&self, options: &Options) -> Result<String, VizError> {
 		let trace = &self.trace;
-		let mut runtime = Runtime::reduce(
+		Ok(serde_json::to_string(&present_history(
 			self,
 			trace.history.iter(),
 			options,
@@ -266,9 +319,7 @@ impl StoredVisualization {
 			trace.root_vpid,
 			trace.t_ns,
 			trace.history_truncated,
-		);
-		runtime.note_drops(&trace.history_dropped, options);
-		Ok(serde_json::to_string(&printer::render(self, &runtime, options))?)
+		))?)
 	}
 }
 impl VizSource for StoredVisualization {

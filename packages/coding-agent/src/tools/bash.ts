@@ -16,7 +16,7 @@ import type {
 	ToolTier,
 } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import { PipeStreams } from "@oh-my-pi/pi-natives";
+import { PipeStreams, type RunTraceHistory } from "@oh-my-pi/pi-natives";
 import { isEnoent, logger, prompt } from "@oh-my-pi/pi-utils";
 import { isPosixShell } from "@oh-my-pi/pi-utils/procmgr";
 import {
@@ -54,7 +54,7 @@ import { serviceLogs, startService, type ServiceReady } from "../launch/services
 import { isFindEnabled } from "./jfind";
 import { formatArtifactErrorNotice } from "@oh-my-pi/pi-tui/tools/output-meta";
 import { formatOutputNotice } from "@oh-my-pi/pi-tui/tools/output-meta";
-import { outputMeta, resolveInlineByteCapBudget } from "./output-meta";
+import { outputMeta, resolveInlineByteCapBudget, resolveOutputSinkArtifactMaxBytes } from "./output-meta";
 import { resolveShellDirectory, resolveToCwd } from "./path-utils";
 import {
 	extractLeadingCdTarget,
@@ -414,15 +414,61 @@ async function saveBashOriginalArtifact(session: ToolSession, originalText: stri
 	}
 }
 
+/** The session artifacts a run's trace journal writes: the trace artifact (`bash-trace`) and its seek index. */
+interface BashTraceArtifacts {
+	traceId: string;
+	indexId: string;
+	/** Their paths and the artifact's byte cap, as the executor hands them to the journal. */
+	history: RunTraceHistory;
+}
+
 /**
- * Saves a settled run's whole shell trace (its JSON) as a session artifact: its result keeps only the newest history
- * (`settleRunTrace`), and a replay loads the rest from here (`details.traceArtifact`).
+ * Allocate a run's trace artifact and its seek index before the run, both or neither: the journal appends each event
+ * it evicts to them, so a replay of a result whose trace starts mid-run reads the whole run. Undefined when the
+ * session has no artifact store (an in-memory session, a subagent without a session file); the journal then drops
+ * what it evicts and counts it.
  */
-async function saveBashTraceArtifact(session: ToolSession, json: string): Promise<string | undefined> {
-	const alloc = await session.allocateOutputArtifact?.("bash-trace");
-	if (!alloc?.path || !alloc.id) return undefined;
-	await Bun.write(alloc.path, json);
-	return alloc.id;
+async function allocateBashTraceArtifacts(session: ToolSession): Promise<BashTraceArtifacts | undefined> {
+	try {
+		const trace = await session.allocateOutputArtifact?.("bash-trace");
+		if (!trace?.path || !trace.id) return undefined;
+		const index = await session.allocateOutputArtifact?.("bash-trace-index");
+		if (!index?.path || !index.id) return undefined;
+		return {
+			traceId: trace.id,
+			indexId: index.id,
+			history: {
+				historyPath: trace.path,
+				indexPath: index.path,
+				maxBytes: resolveOutputSinkArtifactMaxBytes(session.settings),
+			},
+		};
+	} catch (error) {
+		logger.warn("A bash run's trace artifacts could not be allocated; its trace journal drops what it evicts", {
+			error: error instanceof Error ? error.message : String(error),
+		});
+		return undefined;
+	}
+}
+
+/**
+ * The trace artifacts a settled run's result names: `artifacts`, once the run `sealed` them (`onTraceSealed`).
+ * Otherwise (a trace kept whole, a failed seal, a run that threw) nothing names their files, so they are removed.
+ */
+async function settleBashTraceArtifacts(
+	artifacts: BashTraceArtifacts | undefined,
+	sealed: boolean,
+): Promise<BashTraceArtifacts | undefined> {
+	if (!artifacts) return undefined;
+	if (sealed) return artifacts;
+	await Promise.all(
+		[artifacts.history.historyPath, artifacts.history.indexPath].map(file =>
+			fs.promises.rm(file, { force: true }).catch((error: unknown) => {
+				logger.debug("An unsealed bash trace artifact could not be removed", { file, error });
+			}),
+		),
+	);
+	return undefined;
 }
 
 const BASH_TIMEOUT_DESCRIPTION = `timeout in seconds; 0 disables the command deadline; nonzero values are clamped to ${TOOL_TIMEOUTS.bash.min}-${TOOL_TIMEOUTS.bash.max}`;
@@ -558,10 +604,10 @@ function normalizeResultOutput(result: BashResult | BashInteractiveResult): stri
 
 /**
  * The artifact references of an error a bash call throws when it ends without a completed result (a cancel, a
- * missing exit status): the whole trace snapshot `settleRunTrace` saved (`traceArtifactId`) and the sink's raw
- * capture (`artifactId`, set once the output spilled). Each holds the output up to where the run stopped, of which
- * the error's own text keeps only a bounded part, and the error is all its caller gets. The raw footer comes last,
- * where the bash renderer reads it.
+ * missing exit status): the run's sealed trace artifact (`traceArtifactId`, the whole trace from the run's first
+ * event) and the sink's raw capture (`artifactId`, set once the output spilled). Each holds the output up to where
+ * the run stopped, of which the error's own text keeps only a bounded part, and the error is all its caller gets.
+ * The raw footer comes last, where the bash renderer reads it.
  */
 function formatUnfinishedArtifactNotices(
 	result: BashResult | BashInteractiveResult,
@@ -858,8 +904,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			replies?: readonly string[];
 			/** The call the result answers; shapes the output under the session's Spotlight experiment. */
 			toolCallId?: string;
-			/** Where the run's whole trace snapshot was saved (`saveBashTraceArtifact`), when its trace was cut. */
-			traceArtifactId?: string;
+			/** The run's trace artifact and its seek index, when the run sealed them (`settleBashTraceArtifacts`). */
+			traceArtifacts?: BashTraceArtifacts;
 		},
 	): Promise<AgentToolResult<BashToolDetails>> {
 		const exitCode = result.exitCode;
@@ -911,10 +957,13 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		if (options.replies?.length) details.replies = [...options.replies];
 		if (shaped?.spotlight) details.spotlight = shaped.spotlight;
 		// The executor bounds the settled trace (`settleRunTrace`): the result keeps it for the conversation's life,
-		// and the whole snapshot, when bounding cut it, in the artifact a replay loads.
+		// and a replay reads the whole run from the trace artifact the run sealed when that preview starts mid-run.
 		const trace = "trace" in result ? result.trace : undefined;
 		if (trace) details.trace = trace;
-		if (trace && options.traceArtifactId) details.traceArtifact = `artifact://${options.traceArtifactId}`;
+		if (trace && options.traceArtifacts) {
+			details.traceArtifact = `artifact://${options.traceArtifacts.traceId}`;
+			details.traceIndex = `artifact://${options.traceArtifacts.indexId}`;
+		}
 
 		// Final-defense inline cap config, shared by the timeout and normal
 		// completion paths. The sink already bounds inline bodies to the spill
@@ -950,7 +999,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		}
 
 		// Non-timeout cancellations and missing exit status still propagate as thrown errors.
-		this.#throwIfUnfinished(result, timeoutSec, outputText, options.traceArtifactId);
+		this.#throwIfUnfinished(result, timeoutSec, outputText, options.traceArtifacts?.traceId);
 		await invalidateGithubCacheForBashResult(options.command, options.cwd, result);
 
 		// No-op for already-bounded output; see `inlineCap` above.
@@ -1139,11 +1188,16 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					});
 					await reported;
 				};
-				let traceArtifactId: string | undefined;
+				// The run's trace artifacts, allocated before it; settled (named or removed) once it returns.
+				let allocatedTrace: BashTraceArtifacts | undefined;
+				let traceSealed = false;
+				let traceSettled = false;
 				// Inside the try: every way out of the run settles `completion`, which a cancelled foreground wait awaits.
 				try {
 					const { path: artifactPath, id: artifactId } =
 						(await this.session.allocateOutputArtifact?.("bash")) ?? {};
+					const showTrace = cfgDisplayShellVisualization.get(this.session.settings);
+					allocatedTrace = showTrace ? await allocateBashTraceArtifacts(this.session) : undefined;
 					const wallTimeStart = performance.now();
 					const result = await executeBash(options.command, {
 						cwd: options.commandCwd,
@@ -1168,7 +1222,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						onPreview: text => {
 							void report(text, { output: text, async: { state: "running", jobId, type: "bash" } });
 						},
-						onTrace: cfgDisplayShellVisualization.get(this.session.settings)
+						onTrace: showTrace
 							? trace => {
 									liveTrace = trace;
 									void report(latestText, {
@@ -1177,10 +1231,11 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 									});
 								}
 							: undefined,
-						onMinimizedSave: originalText => saveBashOriginalArtifact(this.session, originalText),
-						saveTrace: async json => {
-							traceArtifactId = await saveBashTraceArtifact(this.session, json);
+						traceHistory: allocatedTrace?.history,
+						onTraceSealed: () => {
+							traceSealed = true;
 						},
+						onMinimizedSave: originalText => saveBashOriginalArtifact(this.session, originalText),
 						streams,
 						onStart: probe => {
 							pids = probe;
@@ -1191,6 +1246,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						liveTrace = undefined;
 						outputTap.close();
 					});
+					const traceArtifacts = await settleBashTraceArtifacts(allocatedTrace, traceSealed);
+					traceSettled = true;
 					if (result.artifactError) latestProgressDetails = { meta: { artifactError: result.artifactError } };
 					const wallTimeMs = performance.now() - wallTimeStart;
 					const finalResult = await this.#buildCompletedResult(result, options.timeoutSec, {
@@ -1201,7 +1258,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						wallTimeMs,
 						replies: backgrounded ? undefined : replies,
 						toolCallId: options.toolCallId,
-						traceArtifactId,
+						traceArtifacts,
 					});
 					const finalText = this.#extractTextResult(finalResult);
 					latestText = finalText;
@@ -1226,6 +1283,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					});
 					return finalText;
 				} catch (error) {
+					if (!traceSettled) await settleBashTraceArtifacts(allocatedTrace, false);
 					const message = error instanceof Error ? error.message : String(error);
 					completion.resolve({ kind: "failed", error });
 					// Only a cancel aborts the job's own signal (deadlines end in a timed-out result).
@@ -1934,12 +1992,10 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		if (pty && !interactiveUi) {
 			pendingNotices.push("pty requested but unavailable in this environment; ran without a terminal");
 		}
-		const wallTimeStart = performance.now();
 		// Each frame of the card repeats the latest preview with the replies so far; the transcript draws the new ones.
 		const replies: string[] = [];
 		let preview = "";
 		let trace: ShellTrace | undefined;
-		let traceArtifactId: string | undefined;
 		const emitFrame = onUpdate
 			? () =>
 					onUpdate({
@@ -1950,58 +2006,71 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						},
 					})
 			: undefined;
-		const result: BashResult | BashInteractiveResult = interactiveUi
-			? await runInteractiveBashPty(interactiveUi, {
-					// PTY bypasses executeBash, so feed it the direnv-transformed
-					// command + direnv env (backendPreflight is defined whenever this
-					// branch runs, since both gate on canUseInteractiveBashPty).
-					command: backendPreflight?.command ?? command,
-					cwd: commandCwd,
-					timeoutMs,
-					signal,
-					env: backendPreflight?.env,
-					artifactPath,
-					artifactId,
-				})
-			: // executeBash runs its OWN direnv preflight internally — pass the RAW
-				// command here so the unset prefix is not applied twice.
-				await executeBash(command, {
-					cwd: commandCwd,
-					env: sessionEnv,
-					sessionKey: sessionId,
-					minimize: !nativeShapingOff(this.session),
-					isSessionCurrent: () => (this.session.getSessionId?.() ?? undefined) === sessionId,
-					timeout: timeoutMs ?? 0,
-					signal,
-					gitGuard: cfgBashGitGuard.get(this.session.settings),
-					ovnfs: ovnfsCommand(this.session.settings),
-					filesystem: this.#urlFilesystem(signal, approvalTier, text => {
-						replies.push(text);
-						emitFrame?.();
-					}).shellFilesystem(),
-					artifactPath,
-					artifactId,
-					// Stream the sink's own inline view rather than re-buffering chunks.
-					onPreview: emitFrame
-						? text => {
-								preview = text;
-								emitFrame();
-							}
-						: undefined,
-					onTrace:
-						emitFrame && cfgDisplayShellVisualization.get(this.session.settings)
-							? next => {
-									trace = next;
+		// The embedded shell traces the run for the card, its journal spilling into the run's trace artifacts.
+		const showTrace =
+			!interactiveUi && emitFrame !== undefined && cfgDisplayShellVisualization.get(this.session.settings);
+		const allocatedTrace = showTrace ? await allocateBashTraceArtifacts(this.session) : undefined;
+		let traceSealed = false;
+		const wallTimeStart = performance.now();
+		let result: BashResult | BashInteractiveResult;
+		try {
+			result = interactiveUi
+				? await runInteractiveBashPty(interactiveUi, {
+						// PTY bypasses executeBash, so feed it the direnv-transformed
+						// command + direnv env (backendPreflight is defined whenever this
+						// branch runs, since both gate on canUseInteractiveBashPty).
+						command: backendPreflight?.command ?? command,
+						cwd: commandCwd,
+						timeoutMs,
+						signal,
+						env: backendPreflight?.env,
+						artifactPath,
+						artifactId,
+					})
+				: // executeBash runs its OWN direnv preflight internally — pass the RAW
+					// command here so the unset prefix is not applied twice.
+					await executeBash(command, {
+						cwd: commandCwd,
+						env: sessionEnv,
+						sessionKey: sessionId,
+						minimize: !nativeShapingOff(this.session),
+						isSessionCurrent: () => (this.session.getSessionId?.() ?? undefined) === sessionId,
+						timeout: timeoutMs ?? 0,
+						signal,
+						gitGuard: cfgBashGitGuard.get(this.session.settings),
+						ovnfs: ovnfsCommand(this.session.settings),
+						filesystem: this.#urlFilesystem(signal, approvalTier, text => {
+							replies.push(text);
+							emitFrame?.();
+						}).shellFilesystem(),
+						artifactPath,
+						artifactId,
+						// Stream the sink's own inline view rather than re-buffering chunks.
+						onPreview: emitFrame
+							? text => {
+									preview = text;
 									emitFrame();
 								}
 							: undefined,
-					onMinimizedSave: originalText => saveBashOriginalArtifact(this.session, originalText),
-					saveTrace: async json => {
-						traceArtifactId = await saveBashTraceArtifact(this.session, json);
-					},
-					onSessionShellBusy: () => pendingNotices.push(SESSION_SHELL_BUSY_NOTICE),
-				});
+						onTrace: showTrace
+							? next => {
+									trace = next;
+									emitFrame?.();
+								}
+							: undefined,
+						traceHistory: allocatedTrace?.history,
+						onTraceSealed: () => {
+							traceSealed = true;
+						},
+						onMinimizedSave: originalText => saveBashOriginalArtifact(this.session, originalText),
+						onSessionShellBusy: () => pendingNotices.push(SESSION_SHELL_BUSY_NOTICE),
+					});
+		} catch (error) {
+			await settleBashTraceArtifacts(allocatedTrace, false);
+			throw error;
+		}
 		const wallTimeMs = performance.now() - wallTimeStart;
+		const traceArtifacts = await settleBashTraceArtifacts(allocatedTrace, traceSealed);
 		if (result.cancelled) {
 			// A cancelled result is either a timeout (the command's deadline fired)
 			// or a user/system abort. Timeouts are handled by #buildCompletedResult
@@ -2020,7 +2089,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						? `${out}\n\n[Command aborted]`
 						: "Command aborted";
 				if (result.artifactError) message += `\n\n[${formatArtifactErrorNotice(result.artifactError)}]`;
-				message += formatUnfinishedArtifactNotices(result, traceArtifactId);
+				message += formatUnfinishedArtifactNotices(result, traceArtifacts?.traceId);
 				if (signal?.aborted) {
 					throw new ToolAbortError(message);
 				}
@@ -2035,7 +2104,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			wallTimeMs,
 			replies,
 			toolCallId,
-			traceArtifactId,
+			traceArtifacts,
 		});
 	}
 }

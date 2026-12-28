@@ -2,8 +2,9 @@
  * A bash call that ends without a completed result throws instead of returning one: a cancel in the foreground, a
  * cancel of the job the call runs as, a cancel while an auto-backgrounding call still waits on its job, and a missing
  * exit status. The output up to that point is in the sink's raw capture (a `bash` artifact, written once the output
- * spilled) and in the run's whole trace snapshot (a `bash-trace` artifact, saved once the result's history was cut).
- * The error is all its caller gets, so it names both, and no `bash-trace` file is left that nothing points to.
+ * spilled) and in the run's trace artifact (a `bash-trace` artifact the trace journal fills as the run goes, sealed
+ * from the run's first event once the result's history was cut). The error is all its caller gets, so it names both,
+ * and no `bash-trace` file is left that nothing points to.
  */
 import { afterEach, describe, expect, it, mock, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
@@ -25,7 +26,7 @@ const FILLER = "x".repeat(240);
 const LINES = 460;
 /**
  * 460 lines of 251 bytes (115,460 bytes): past the sink's spill threshold, so the raw capture is written, and past the
- * history a settled trace keeps, so the whole snapshot is saved.
+ * history a settled trace keeps, so the trace artifact is sealed.
  */
 const OUTPUT = `i=0; while [ $i -lt ${LINES} ]; do printf 'line-%04d-%s\\n' "$i" '${FILLER}'; i=$((i+1)); done`;
 const SEEN = "BEFORE-CANCEL-GATE";
@@ -172,7 +173,7 @@ async function traceFiles(manager: SessionManager): Promise<string[]> {
 }
 
 /**
- * The error names the raw capture, which holds `raw`, and the trace snapshot, whose output holds each of `traceHas`
+ * The error names the raw capture, which holds `raw`, and the trace artifact, whose output holds each of `traceHas`
  * and not `traceLacks`; every `bash-trace` file of the session is one it names.
  */
 async function expectArtifactsNamed(
@@ -271,7 +272,7 @@ describe("a bash call that ends without a completed result names the artifacts h
 				controller.abort();
 				const { message } = await failed;
 				expect(registered).toHaveBeenCalledTimes(1);
-				// The cancelled job may still be settling, and settling saves the trace: wait for it, so every artifact
+				// The cancelled job may still be settling, and settling seals the trace: wait for it, so every artifact
 				// the run writes exists before the checks below.
 				await fixture.jobs.waitForAll();
 				await expectArtifactsNamed(message, fixture, {

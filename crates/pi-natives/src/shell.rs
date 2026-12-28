@@ -4,6 +4,7 @@ pub mod vfs;
 
 use std::{
 	collections::HashMap,
+	path::PathBuf,
 	sync::{
 		Arc,
 		atomic::{AtomicBool, Ordering},
@@ -21,7 +22,10 @@ use pi_shell::{
 	MinimizerResult as CoreMinimizerResult, PipeTaps, Shell as CoreShell,
 	ShellExecuteOptions as CoreShellExecuteOptions, ShellOptions as CoreShellOptions,
 	ShellRunOptions as CoreShellRunOptions, ShellRunResult as CoreShellRunResult,
-	bash::trace::viz::{self, model},
+	bash::trace::{
+		artifact::HistorySink,
+		viz::{self, model},
+	},
 	execute_shell as core_execute_shell, minimizer,
 };
 
@@ -121,6 +125,134 @@ impl ShellVisualization {
 			.inner
 			.presentation_json(&options.try_into()?)
 			.map_err(|error| Error::from_reason(error.to_string()))
+	}
+}
+
+/// A whole number argument as `u64`: finite, nonnegative, integral and at
+/// most 2^53 - 1.
+fn whole(value: f64, name: &str) -> Result<u64> {
+	if value.is_finite() && value >= 0.0 && value.fract() == 0.0 && value <= 9_007_199_254_740_991.0
+	{
+		Ok(value as u64)
+	} else {
+		Err(Error::from_reason(format!("{name} must be a nonnegative safe integer")))
+	}
+}
+
+/// A sealed trace artifact (`RunTrace.sealHistory`) replayed through its
+/// seek index.
+///
+/// Events and output are read one bounded page at a time, and the replay
+/// state at the last cursor is kept, so the whole history is never in
+/// memory.
+#[napi]
+pub struct ShellHistoryReplay {
+	inner: Option<viz::HistoryReplay>,
+}
+
+impl ShellHistoryReplay {
+	fn open(&self) -> Result<&viz::HistoryReplay> {
+		self
+			.inner
+			.as_ref()
+			.ok_or_else(|| Error::from_reason("ShellHistoryReplay is closed"))
+	}
+
+	fn index(&self, index: f64) -> Result<u64> {
+		let replay = self.open()?;
+		let index = whole(index, "index")?;
+		if index >= replay.len() {
+			return Err(Error::from_reason(format!(
+				"index {index} is past the trace's {} events",
+				replay.len()
+			)));
+		}
+		Ok(index)
+	}
+}
+
+fn viz_error(error: viz::VizError) -> Error {
+	Error::from_reason(error.to_string())
+}
+
+#[napi]
+impl ShellHistoryReplay {
+	/// Open a sealed trace artifact through its index. Reads the index size
+	/// and the artifact's trailer (the JSON after the last event:
+	/// `],"v":1,...}`), never the events. Throws when either file is
+	/// unreadable or malformed.
+	#[napi(constructor)]
+	pub fn new(history_path: String, index_path: String) -> Result<Self> {
+		Ok(Self {
+			inner: Some(
+				viz::HistoryReplay::open(history_path.as_ref(), index_path.as_ref())
+					.map_err(viz_error)?,
+			),
+		})
+	}
+
+	/// Events in the artifact.
+	#[napi(getter)]
+	pub fn length(&self) -> Result<f64> {
+		Ok(self.open()?.len() as f64)
+	}
+
+	/// The trailer as a `ShellTrace` JSON without `history` (script, seq,
+	/// units, historyDropped, ...).
+	#[napi]
+	pub fn header(&self) -> Result<String> {
+		Ok(self.open()?.header().to_owned())
+	}
+
+	/// Measured ns since `RunStart` of event `index`.
+	#[napi]
+	pub fn t_ns(&self, index: f64) -> Result<f64> {
+		let index = self.index(index)?;
+		Ok(self.open()?.t_ns(index).map_err(viz_error)? as f64)
+	}
+
+	/// The trace revision of event `index`.
+	#[napi]
+	pub fn seq(&self, index: f64) -> Result<f64> {
+		let index = self.index(index)?;
+		Ok(self.open()?.seq(index).map_err(viz_error)? as f64)
+	}
+
+	/// How many events have seq <= `seq` (binary search over the index).
+	#[napi]
+	pub fn count_through_seq(&self, seq: f64) -> Result<f64> {
+		let seq = whole(seq, "seq")?;
+		Ok(self.open()?.count_through_seq(seq).map_err(viz_error)? as f64)
+	}
+
+	/// From `cursor`, the cursor past every following event whose `t_ns` <=
+	/// `ns` (reads the index in pages).
+	#[napi]
+	pub fn advance(&self, cursor: f64, ns: f64) -> Result<f64> {
+		let (cursor, ns) = (whole(cursor, "cursor")?, whole(ns, "ns")?);
+		Ok(self.open()?.advance(cursor, ns).map_err(viz_error)? as f64)
+	}
+
+	/// As `ShellVisualization.present`; `cursor` counts events of the whole
+	/// artifact. Reduces incrementally (forward moves apply only the new
+	/// events; a backward move reduces again from event 0), reading events
+	/// one page at a time; the presentation's `output` is the newest 2 MiB
+	/// (`HISTORY_OUTPUT_BYTES`).
+	#[napi]
+	pub fn present(&mut self, options: ShellVizOptions) -> Result<String> {
+		let options = options.try_into()?;
+		self
+			.inner
+			.as_mut()
+			.ok_or_else(|| Error::from_reason("ShellHistoryReplay is closed"))?
+			.presentation_json(&options)
+			.map_err(viz_error)
+	}
+
+	/// Drop file handles and buffers; later calls throw.
+	#[napi]
+	pub fn close(&mut self) {
+		self.inner = None;
 	}
 }
 
@@ -260,12 +392,53 @@ pub struct RunTrace {
 	inner: Arc<pi_shell::bash::trace::RunTrace>,
 }
 
+/// Where a run's trace journal appends the events it evicts.
+#[napi(object)]
+pub struct RunTraceHistory {
+	/// The trace artifact the journal appends evicted events to.
+	pub history_path: String,
+	/// Its seek index.
+	pub index_path:   String,
+	/// Most bytes of event JSON the artifact takes (`tools.artifactMaxBytes`);
+	/// 0 = unbounded. Evicted events past it are dropped and counted under
+	/// limit "artifactBytes"; `sealHistory` still appends the retained events
+	/// after them, so the artifact holds the run's head, then its tail.
+	pub max_bytes:    Option<f64>,
+}
+
 #[napi]
 impl RunTrace {
-	/// A trace of `script`, the exact command text about to run.
+	/// A trace of `script`, the exact command text about to run. With
+	/// `history`, the journal appends each event it evicts to that trace
+	/// artifact before it drops it (`sealHistory` completes it).
 	#[napi(constructor)]
-	pub fn new(script: String) -> Self {
-		Self { inner: Arc::new(pi_shell::bash::trace::RunTrace::new(script)) }
+	pub fn new(script: String, history: Option<RunTraceHistory>) -> Result<Self> {
+		let sink = history
+			.map(|history| -> Result<HistorySink> {
+				Ok(HistorySink {
+					history_path: PathBuf::from(history.history_path),
+					index_path:   PathBuf::from(history.index_path),
+					max_bytes:    whole(history.max_bytes.unwrap_or(0.0), "maxBytes")?,
+				})
+			})
+			.transpose()?;
+		Ok(Self { inner: Arc::new(pi_shell::bash::trace::RunTrace::with_history(script, sink)) })
+	}
+
+	/// Append the journal's retained events and the snapshot's other fields
+	/// after the evicted ones and close the artifact and index. Returns the
+	/// artifact's event count (decimal string), or null when nothing was
+	/// configured or a write failed (logged; events it could not write are
+	/// counted in historyDropped). Idempotent.
+	#[napi]
+	pub fn seal_history(&self) -> Option<String> {
+		match self.inner.seal_history() {
+			Ok(events) => events.map(|events| events.to_string()),
+			Err(error) => {
+				log::warn!("Shell trace artifact was not sealed: {error}");
+				None
+			},
+		}
 	}
 
 	/// Revision of semantic events, assignments and visible output; unchanged
@@ -278,8 +451,10 @@ impl RunTrace {
 	/// The `ShellTrace` JSON with byte-offset layout, current node states and
 	/// ordered replay `history`. The newest 20,000 records retain at most
 	/// 2 MiB visible output and 8 MiB payload; `historyTruncated` explicitly
-	/// reports eviction, and `historyDropped` counts the evicted records per
-	/// limit. History timestamps are measured ns since `RunStart`;
+	/// reports eviction, `historyDropped` counts the records lost for good per
+	/// limit and `historySpilled` the records the trace artifact holds before
+	/// `history` (decimal strings). History timestamps are measured ns since
+	/// `RunStart`;
 	/// output identifies its real producer (`u`, `n`, `command`) when known.
 	/// Semantic entries carry their actual `vpid`; `rootVpid` distinguishes
 	/// root lifecycle from owned tool children even after journal trimming.

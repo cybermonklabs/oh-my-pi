@@ -3,6 +3,7 @@ use super::*;
 mod incremental_tests;
 use bstr::{BStr, BString};
 
+use super::super::present_history;
 use crate::bash::{
 	engine::{Engine, EngineConfig},
 	event::AssignScope,
@@ -110,7 +111,7 @@ impl Fixture {
 	}
 
 	fn present(&self, events: &[HistoryEvent], options: &Options) -> Presentation {
-		let runtime = Runtime::reduce(
+		present_history(
 			self,
 			events.iter(),
 			options,
@@ -118,8 +119,7 @@ impl Fixture {
 			Some(Vpid(1)),
 			events.last().map_or(0, |e| e.t_ns),
 			false,
-		);
-		render(self, &runtime, options)
+		)
 	}
 }
 impl VizSource for Fixture {

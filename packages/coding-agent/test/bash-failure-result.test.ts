@@ -45,6 +45,10 @@ describe("BashTool execution results", () => {
 		const kept = (trace?.history ?? []).reduce((bytes, entry) => bytes + JSON.stringify(entry).length, 0);
 		expect(kept).toBeLessThanOrEqual(SETTLED_TRACE_HISTORY_BYTES);
 		expect(trace?.history?.some(event => event.kind === "Output")).toBe(true);
+		// A session with no artifact store seals no trace artifact: the preview counts the events it left out.
+		expect(trace?.historyCut).toMatch(/^[1-9][0-9]*$/);
+		expect(result.details?.traceArtifact).toBeUndefined();
+		expect(result.details?.traceIndex).toBeUndefined();
 	});
 
 	it.each([

@@ -1,20 +1,24 @@
-//! Reduction of the real bounded trace journal. Node keys never come from
-//! source matching.
-use std::collections::{HashMap, HashSet};
+//! Reduction of the real trace journal, one event at a time. Node keys
+//! never come from source matching.
+use std::{
+	collections::{HashMap, HashSet, VecDeque},
+	hash::Hash,
+};
 
 use bstr::{BStr, BString, ByteSlice};
 
 use super::{
-	model::{NodeKey, Options, Timeline, Watch},
+	analysis::Analysis,
+	model::{NodeKey, Timeline, Watch},
 	printer::Cache,
 };
 use crate::bash::{
-	event::{AssignScope, Construct, NodeKind, RedirInfo, ResolvedKind},
+	event::{AssignScope, Construct, NodeKind, ResolvedKind},
 	ids::{CmdTag, Vpid},
 	syntax::NodeId,
 	trace::{
 		self,
-		history::{HistoryData, HistoryDrop, HistoryEvent, HistoryLimit},
+		history::{HISTORY_EVENTS, HISTORY_OUTPUT_BYTES, HistoryData, HistoryEvent},
 		syntax::UnitSyntax,
 	},
 };
@@ -41,14 +45,12 @@ pub(crate) struct Observation<'a> {
 	pub state:          trace::State,
 	pub status:         Option<i32>,
 	pub duration_ns:    u64,
-	pub runs:           u32,
 	pub iteration:      Option<u32>,
 	pub iterations:     Option<u32>,
 	pub taken:          Option<bool>,
 	pub argv:           &'a [BString],
 	pub env:            &'a [(BString, BString)],
 	pub resolved:       Option<ResolvedKind>,
-	pub redirs:         &'a [RedirInfo],
 	pub pid:            Option<u32>,
 	pub pipeline:       &'a [i32],
 	pub executed_at_ns: Option<u64>,
@@ -61,14 +63,12 @@ impl Default for Observation<'_> {
 			state:          trace::State::Pending,
 			status:         None,
 			duration_ns:    0,
-			runs:           0,
 			iteration:      None,
 			iterations:     None,
 			taken:          None,
 			argv:           &[],
 			env:            &[],
 			resolved:       None,
-			redirs:         &[],
 			pid:            None,
 			pipeline:       &[],
 			executed_at_ns: None,
@@ -102,9 +102,11 @@ impl Binding {
 		}
 	}
 }
-struct Setter<'a> {
-	name:        &'a BString,
-	value:       &'a BString,
+/// The newest value a binding set, owned so a reduction outlives the events
+/// it applied.
+struct Setter {
+	name:        BString,
+	value:       BString,
 	full_length: Option<u32>,
 	scope:       Option<AssignScope>,
 	binding:     Binding,
@@ -118,6 +120,408 @@ const fn scope_name(scope: AssignScope) -> &'static str {
 		AssignScope::Env => "env",
 		AssignScope::Subshell => "subshell",
 	}
+}
+
+/// One node's state as the applied events set it, owned so the reduction
+/// keeps no event.
+#[derive(Debug)]
+struct Observed {
+	state:          trace::State,
+	status:         Option<i32>,
+	duration_ns:    u64,
+	iteration:      Option<u32>,
+	iterations:     Option<u32>,
+	taken:          Option<bool>,
+	argv:           Vec<BString>,
+	env:            Vec<(BString, BString)>,
+	resolved:       Option<ResolvedKind>,
+	pid:            Option<u32>,
+	pipeline:       Vec<i32>,
+	executed_at_ns: Option<u64>,
+	execution_seq:  Option<u64>,
+	live:           u32,
+}
+impl Default for Observed {
+	fn default() -> Self {
+		Self {
+			state:          trace::State::Pending,
+			status:         None,
+			duration_ns:    0,
+			iteration:      None,
+			iterations:     None,
+			taken:          None,
+			argv:           Vec::new(),
+			env:            Vec::new(),
+			resolved:       None,
+			pid:            None,
+			pipeline:       Vec::new(),
+			executed_at_ns: None,
+			execution_seq:  None,
+			live:           0,
+		}
+	}
+}
+impl Observed {
+	fn view(&self) -> Observation<'_> {
+		Observation {
+			state:          self.state,
+			status:         self.status,
+			duration_ns:    self.duration_ns,
+			iteration:      self.iteration,
+			iterations:     self.iterations,
+			taken:          self.taken,
+			argv:           &self.argv,
+			env:            &self.env,
+			resolved:       self.resolved,
+			pid:            self.pid,
+			pipeline:       &self.pipeline,
+			executed_at_ns: self.executed_at_ns,
+			execution_seq:  self.execution_seq,
+			live:           self.live,
+		}
+	}
+}
+
+/// A map that forgets its oldest key past [`HISTORY_EVENTS`] keys, so a
+/// table keyed by execution stays bounded however long the run. A journal
+/// held whole never has more keys than that.
+struct Fifo<K, V> {
+	map:   HashMap<K, V>,
+	order: VecDeque<K>,
+}
+impl<K: Clone + Eq + Hash, V> Default for Fifo<K, V> {
+	fn default() -> Self {
+		Self { map: HashMap::new(), order: VecDeque::new() }
+	}
+}
+impl<K: Clone + Eq + Hash, V> Fifo<K, V> {
+	fn get(&self, key: &K) -> Option<&V> {
+		self.map.get(key)
+	}
+
+	fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+		self.map.get_mut(key)
+	}
+
+	fn insert(&mut self, key: K, value: V) {
+		if self.map.insert(key.clone(), value).is_none() {
+			self.order.push_back(key);
+			if self.order.len() > HISTORY_EVENTS
+				&& let Some(old) = self.order.pop_front()
+			{
+				self.map.remove(&old);
+			}
+		}
+	}
+
+	fn entry_or_default(&mut self, key: K) -> &mut V
+	where
+		V: Default,
+	{
+		if !self.map.contains_key(&key) {
+			self.insert(key.clone(), V::default());
+		}
+		self.map.entry(key).or_default()
+	}
+
+	/// Values in the order their keys first arrived.
+	fn values(&self) -> impl Iterator<Item = &V> {
+		self.order.iter().filter_map(|key| self.map.get(key))
+	}
+}
+
+/// The newest output a reduction keeps: at most [`HISTORY_OUTPUT_BYTES`],
+/// cut on a character boundary. The buffer holds up to twice that between
+/// cuts, so appending stays linear.
+#[derive(Default)]
+struct OutputTail {
+	text: String,
+}
+impl OutputTail {
+	fn push(&mut self, text: &str) {
+		self.text.push_str(text);
+		if self.text.len() > 2 * HISTORY_OUTPUT_BYTES {
+			let start = tail_start(&self.text);
+			self.text.drain(..start);
+		}
+	}
+
+	fn tail(&self) -> &str {
+		&self.text[tail_start(&self.text)..]
+	}
+}
+/// Where the newest [`HISTORY_OUTPUT_BYTES`] of `text` start, on a
+/// character boundary.
+const fn tail_start(text: &str) -> usize {
+	let mut start = text.len().saturating_sub(HISTORY_OUTPUT_BYTES);
+	while !text.is_char_boundary(start) {
+		start += 1;
+	}
+	start
+}
+
+/// What the event before the next one was, as the next one reads it.
+struct Previous {
+	vpid:   Option<Vpid>,
+	assign: Option<(BString, BString)>,
+}
+
+/// The one reduction of a journal, applied one event at a time: a whole
+/// journal in memory and a paged trace artifact go through it alike. It
+/// owns every value it keeps, and every table keyed by execution is
+/// bounded, so its memory does not grow with the run's length.
+pub(crate) struct Reducer {
+	root_vpid:    Option<Vpid>,
+	applied:      usize,
+	elapsed_ns:   u64,
+	observations: HashMap<NodeKey, Observed>,
+	branches:     HashMap<NodeKey, (bool, i32)>,
+	setters:      Fifo<(Binding, BString), Setter>,
+	producers:    Fifo<CmdTag, NodeKey>,
+	frames:       Fifo<Vpid, Vec<u64>>,
+	next_arm:     Fifo<(Option<Vpid>, Option<u64>, NodeKey), usize>,
+	ended:        bool,
+	/// Set by the root's own start and end; until then the trace's status
+	/// decides.
+	executing:    Option<bool>,
+	previous:     Option<Previous>,
+	output:       OutputTail,
+}
+
+impl Reducer {
+	/// A reduction before any event; `root_vpid` tells the root's lifecycle
+	/// from its children's.
+	pub fn new(root_vpid: Option<Vpid>) -> Self {
+		Self {
+			root_vpid,
+			applied: 0,
+			elapsed_ns: 0,
+			observations: HashMap::new(),
+			branches: HashMap::new(),
+			setters: Fifo::default(),
+			producers: Fifo::default(),
+			frames: Fifo::default(),
+			next_arm: Fifo::default(),
+			ended: false,
+			executing: None,
+			previous: None,
+			output: OutputTail::default(),
+		}
+	}
+
+	/// Events applied so far: the cursor this state stands at.
+	pub const fn applied(&self) -> usize {
+		self.applied
+	}
+
+	/// Apply the next event.
+	pub fn apply(&mut self, source: &impl VizSource, analysis: &Analysis, event: &HistoryEvent) {
+		self.applied += 1;
+		self.elapsed_ns = event.t_ns;
+		let key = event
+			.u
+			.zip(event.n)
+			.map(|(u, n)| NodeKey::engine(u, NodeId(n)));
+		if let Some(key) = key {
+			let observation = self.observations.entry(key).or_default();
+			match &event.data {
+				HistoryData::CmdStart => {
+					observation.live += 1;
+					observation.state = trace::State::Running;
+				},
+				HistoryData::CmdExpanded { argv, assigns, resolved, .. } => {
+					observation.argv.clone_from(argv);
+					observation.env.clone_from(assigns);
+					observation.resolved = Some(*resolved);
+				},
+				HistoryData::CmdEnd { status, dur_ns, pipestatus } => {
+					observation.live = observation.live.saturating_sub(1);
+					observation.status = Some(*status);
+					observation.duration_ns = observation.duration_ns.saturating_add(*dur_ns);
+					observation.pipeline.clone_from(pipestatus);
+					observation.executed_at_ns = Some(event.t_ns);
+					observation.execution_seq = Some(event.seq);
+					observation.state = if observation.live > 0 {
+						trace::State::Running
+					} else if *status == 0 {
+						trace::State::Ok
+					} else {
+						trace::State::Fail
+					};
+				},
+				HistoryData::Branch { taken, .. } => observation.taken = Some(*taken),
+				HistoryData::IterStart { iteration, .. } => observation.iteration = Some(*iteration),
+				HistoryData::LoopEnd { iterations } => observation.iterations = Some(*iterations),
+				HistoryData::Spawn { pid, .. } | HistoryData::Background { pid } => {
+					observation.pid = Some(*pid);
+				},
+				_ => {},
+			}
+			if (matches!(event.data, HistoryData::CmdExpanded { .. })
+				|| (matches!(event.data, HistoryData::CmdStart)
+					&& source
+						.unit(key.unit as usize)
+						.and_then(|unit| unit.nodes.get(key.node.0 as usize))
+						.is_some_and(|n| n.k == NodeKind::Simple)))
+				&& let Some(command) = event.command
+			{
+				self.producers.insert(command, key);
+			}
+		}
+		match &event.data {
+			HistoryData::Branch { construct, taken, status } => {
+				if let Some(owner) = key
+					&& let Some(conditions) = analysis.branch_conditions.get(&owner)
+				{
+					let frame = event
+						.vpid
+						.and_then(|pid| self.frames.get(&pid))
+						.and_then(|frames| frames.last())
+						.copied();
+					let activation = (event.vpid, frame, owner);
+					let arm = match construct {
+						Construct::If => {
+							self.next_arm.insert(activation, 1);
+							Some(0)
+						},
+						Construct::Elif => self.next_arm.get_mut(&activation).map(|next| {
+							let arm = *next;
+							*next += 1;
+							arm
+						}),
+						Construct::While | Construct::Until => Some(0),
+						_ => None,
+					};
+					if let Some(condition) = arm.and_then(|arm| conditions.get(arm)) {
+						self.branches.insert(*condition, (*taken, *status));
+					}
+				}
+			},
+			HistoryData::Output { text, .. } => self.output.push(&text.to_str_lossy()),
+			HistoryData::RunStart if root_event(event, self.root_vpid) => {
+				self.ended = false;
+				self.executing = Some(true);
+			},
+			HistoryData::RunEnd { .. }
+				if root_event(event, self.root_vpid)
+					&& (event.segment.is_none() || event.logical_end) =>
+			{
+				self.ended = true;
+				self.executing = Some(false);
+			},
+			HistoryData::FuncEnter { .. } => {
+				if let Some(vpid) = event.vpid {
+					let stack = self.frames.entry_or_default(vpid);
+					stack.push(event.seq);
+					if stack.len() > HISTORY_EVENTS {
+						stack.remove(0);
+					}
+				}
+			},
+			HistoryData::FuncExit { .. } => {
+				if let Some(vpid) = event.vpid
+					&& let Some(stack) = self.frames.get_mut(&vpid)
+				{
+					stack.pop();
+				}
+			},
+			HistoryData::IterStart { name, value, .. } if !name.is_empty() => {
+				let committed = self.previous.as_ref().is_some_and(|previous| {
+					previous.vpid == event.vpid
+						&& previous
+							.assign
+							.as_ref()
+							.is_some_and(|(assigned, observed)| assigned == name && observed == value)
+				});
+				if !committed {
+					let location = setter_key(
+						source,
+						analysis,
+						key,
+						event
+							.command
+							.and_then(|command| self.producers.get(&command).copied()),
+					);
+					let binding =
+						Binding::Iteration(event.vpid, if event.vpid.is_some() { 0 } else { event.seq });
+					self.setters.insert((binding, name.clone()), Setter {
+						name: name.clone(),
+						value: value.clone(),
+						full_length: None,
+						scope: None,
+						binding,
+						node: location,
+						seq: event.seq,
+					});
+				}
+			},
+			HistoryData::Assign { name, value, full_len, scope } => {
+				let vpid = event
+					.vpid
+					.or_else(|| event.command.map(|command| command.vpid));
+				// Unknown provenance stays explicitly unknown, never root/global
+				// by guess.
+				let binding = match scope {
+					AssignScope::Global if vpid.is_some() && vpid == self.root_vpid => {
+						Some(Binding::GlobalRoot)
+					},
+					AssignScope::Global | AssignScope::Subshell => {
+						vpid.map(|pid| Binding::Process(*scope, pid))
+					},
+					// Assign reports a category, not the dynamic-scope binding
+					// owner.
+					AssignScope::Local => {
+						Some(vpid.map_or(Binding::UnlocatedLocal, |pid| Binding::Process(*scope, pid)))
+					},
+					AssignScope::Env => event.command.map(Binding::Env),
+				}
+				.unwrap_or(Binding::Unknown(*scope, event.seq));
+				let node = setter_key(
+					source,
+					analysis,
+					key,
+					event
+						.command
+						.and_then(|command| self.producers.get(&command).copied()),
+				);
+				self.setters.insert((binding, name.clone()), Setter {
+					name: name.clone(),
+					value: value.clone(),
+					full_length: u32::try_from(*full_len).ok(),
+					scope: Some(*scope),
+					binding,
+					node,
+					seq: event.seq,
+				});
+			},
+			_ => {},
+		}
+		self.previous = Some(Previous {
+			vpid:   event.vpid,
+			assign: match &event.data {
+				HistoryData::Assign { name, value, .. } => Some((name.clone(), value.clone())),
+				_ => None,
+			},
+		});
+	}
+}
+
+/// What a presentation shows of a journal besides its applied events.
+pub(crate) struct Window {
+	/// Events in the journal.
+	pub length:      usize,
+	/// Events applied: the replay position.
+	pub cursor:      usize,
+	/// A cursor was asked for: present the replay position, not the end.
+	pub replay:      bool,
+	/// The run's measured length.
+	pub duration_ns: u64,
+	/// The run's status, once it ended.
+	pub status:      Option<i32>,
+	/// The trace's clock at its last folded event.
+	pub t_ns:        u64,
+	/// The journal starts after the run's first event.
+	pub truncated:   bool,
 }
 
 pub(crate) struct Runtime<'a> {
@@ -152,241 +556,39 @@ impl<'a> Runtime<'a> {
 		self.branches.get(&key).map(|&(_, status)| status)
 	}
 
-	pub(super) fn reduce<I>(
+	/// The presentation state of `reducer`, which applied `window.cursor`
+	/// events, over `source`'s nodes.
+	pub(super) fn finish(
 		source: &'a impl VizSource,
-		history: I,
-		options: &Options,
-		status: Option<i32>,
-		root_vpid: Option<Vpid>,
-		t_ns: u64,
-		truncated: bool,
-	) -> Self
-	where
-		I: Iterator<Item = &'a HistoryEvent> + Clone + ExactSizeIterator,
-	{
-		let length = history.len();
-		let root_vpid = root_vpid.or_else(|| {
-			(!truncated)
-				.then(|| {
-					history
-						.clone()
-						.find(|event| matches!(event.data, HistoryData::RunStart))
-						.and_then(|event| event.vpid)
-				})
-				.flatten()
-		});
-		let cursor = if let Some(seq) = options.cursor_seq {
-			history.clone().take_while(|ev| ev.seq <= seq).count()
-		} else {
-			options.cursor.unwrap_or(length).min(length)
-		};
-		let replay = options.cursor.is_some() || options.cursor_seq.is_some();
-		let duration = history.clone().last().map_or(t_ns, |ev| ev.t_ns.max(t_ns));
+		analysis: &Analysis,
+		reducer: &'a Reducer,
+		window: &Window,
+	) -> Self {
 		let mut result = Self {
-			observations: HashMap::new(),
+			observations: reducer
+				.observations
+				.iter()
+				.map(|(&key, observed)| (key, observed.view()))
+				.collect(),
 			active:       HashSet::new(),
-			branches:     HashMap::new(),
+			branches:     reducer.branches.clone(),
 			watches:      Vec::new(),
-			output:       String::new(),
+			output:       reducer.output.tail().to_owned(),
 			timeline:     Timeline {
-				length,
-				cursor,
-				elapsed_ns: 0,
-				duration_ns: duration,
-				trimmed: truncated.then_some(true),
+				length:      window.length,
+				cursor:      window.cursor,
+				elapsed_ns:  reducer.elapsed_ns,
+				duration_ns: window.duration_ns,
+				trimmed:     window.truncated.then_some(true),
 			},
 			running:      false,
-			executing:    status.is_none(),
+			executing:    reducer.executing.unwrap_or_else(|| window.status.is_none()),
 			message:      None,
 		};
-		let mut setters: HashMap<(Binding, &'a [u8]), Setter<'a>> = HashMap::new();
-		let mut producers: HashMap<CmdTag, NodeKey> = HashMap::new();
-		let mut frames: HashMap<Vpid, Vec<u64>> = HashMap::new();
-		let analysis = super::printer::analyzed(source);
-		let mut next_arm: HashMap<(Option<Vpid>, Option<u64>, NodeKey), usize> = HashMap::new();
-		let mut ended = false;
-		let mut previous: Option<&HistoryEvent> = None;
-		for event in history.take(cursor) {
-			result.timeline.elapsed_ns = event.t_ns;
-			let key = event
-				.u
-				.zip(event.n)
-				.map(|(u, n)| NodeKey::engine(u, NodeId(n)));
-			if let Some(key) = key {
-				let observation = result.observations.entry(key).or_default();
-				match &event.data {
-					HistoryData::CmdStart => {
-						observation.runs += 1;
-						observation.live += 1;
-						observation.state = trace::State::Running;
-					},
-					HistoryData::CmdExpanded { argv, assigns, resolved, redirs } => {
-						observation.argv = argv;
-						observation.env = assigns;
-						observation.resolved = Some(*resolved);
-						observation.redirs = redirs;
-					},
-					HistoryData::CmdEnd { status, dur_ns, pipestatus } => {
-						observation.live = observation.live.saturating_sub(1);
-						observation.status = Some(*status);
-						observation.duration_ns += dur_ns;
-						observation.pipeline = pipestatus;
-						observation.executed_at_ns = Some(event.t_ns);
-						observation.execution_seq = Some(event.seq);
-						observation.state = if observation.live > 0 {
-							trace::State::Running
-						} else if *status == 0 {
-							trace::State::Ok
-						} else {
-							trace::State::Fail
-						};
-					},
-					HistoryData::Branch { taken, .. } => observation.taken = Some(*taken),
-					HistoryData::IterStart { iteration, .. } => observation.iteration = Some(*iteration),
-					HistoryData::LoopEnd { iterations } => observation.iterations = Some(*iterations),
-					HistoryData::Spawn { pid, .. } | HistoryData::Background { pid } => {
-						observation.pid = Some(*pid);
-					},
-					_ => {},
-				}
-				if (matches!(event.data, HistoryData::CmdExpanded { .. })
-					|| (matches!(event.data, HistoryData::CmdStart)
-						&& source
-							.unit(key.unit as usize)
-							.and_then(|unit| unit.nodes.get(key.node.0 as usize))
-							.is_some_and(|n| n.k == NodeKind::Simple)))
-					&& let Some(command) = event.command
-				{
-					producers.insert(command, key);
-				}
-			}
-			match &event.data {
-				HistoryData::Branch { construct, taken, status } => {
-					if let Some(owner) = key
-						&& let Some(conditions) = analysis.branch_conditions.get(&owner)
-					{
-						let frame = event
-							.vpid
-							.and_then(|pid| frames.get(&pid))
-							.and_then(|frames| frames.last())
-							.copied();
-						let activation = (event.vpid, frame, owner);
-						let arm = match construct {
-							Construct::If => {
-								next_arm.insert(activation, 1);
-								Some(0)
-							},
-							Construct::Elif => next_arm.get_mut(&activation).map(|next| {
-								let arm = *next;
-								*next += 1;
-								arm
-							}),
-							Construct::While | Construct::Until => Some(0),
-							_ => None,
-						};
-						if let Some(condition) = arm.and_then(|arm| conditions.get(arm)) {
-							result.branches.insert(*condition, (*taken, *status));
-						}
-					}
-				},
-				HistoryData::Output { text, .. } => result.output.push_str(&text.to_str_lossy()),
-				HistoryData::RunStart if root_event(event, root_vpid) => {
-					ended = false;
-					result.executing = true;
-				},
-				HistoryData::RunEnd { .. }
-					if root_event(event, root_vpid)
-						&& (event.segment.is_none() || event.logical_end) =>
-				{
-					ended = true;
-					result.executing = false;
-				},
-				HistoryData::FuncEnter { .. } => {
-					if let Some(vpid) = event.vpid {
-						frames.entry(vpid).or_default().push(event.seq);
-					}
-				},
-				HistoryData::FuncExit { .. } => {
-					if let Some(vpid) = event.vpid
-						&& let Some(stack) = frames.get_mut(&vpid)
-					{
-						stack.pop();
-					}
-				},
-				HistoryData::IterStart { name, value, .. } if !name.is_empty() => {
-					let committed = previous.is_some_and(|previous| {
-						previous.vpid == event.vpid && matches!(&previous.data, HistoryData::Assign { name: assigned, value: observed, .. } if assigned == name && observed == value)
-					});
-					if !committed {
-						let location = setter_key(
-							source,
-							&analysis,
-							key,
-							event
-								.command
-								.and_then(|command| producers.get(&command).copied()),
-						);
-						let binding = Binding::Iteration(
-							event.vpid,
-							if event.vpid.is_some() { 0 } else { event.seq },
-						);
-						setters.insert((binding, name.as_slice()), Setter {
-							name,
-							value,
-							full_length: None,
-							scope: None,
-							binding,
-							node: location,
-							seq: event.seq,
-						});
-					}
-				},
-				HistoryData::Assign { name, value, full_len, scope } => {
-					let vpid = event
-						.vpid
-						.or_else(|| event.command.map(|command| command.vpid));
-					// Unknown provenance stays explicitly unknown, never root/global
-					// by guess.
-					let binding = match scope {
-						AssignScope::Global if vpid.is_some() && vpid == root_vpid => {
-							Some(Binding::GlobalRoot)
-						},
-						AssignScope::Global | AssignScope::Subshell => {
-							vpid.map(|pid| Binding::Process(*scope, pid))
-						},
-						// Assign reports a category, not the dynamic-scope binding
-						// owner.
-						AssignScope::Local => {
-							Some(vpid.map_or(Binding::UnlocatedLocal, |pid| Binding::Process(*scope, pid)))
-						},
-						AssignScope::Env => event.command.map(Binding::Env),
-					}
-					.unwrap_or(Binding::Unknown(*scope, event.seq));
-					let node = setter_key(
-						source,
-						&analysis,
-						key,
-						event
-							.command
-							.and_then(|command| producers.get(&command).copied()),
-					);
-					setters.insert((binding, name.as_slice()), Setter {
-						name,
-						value,
-						full_length: u32::try_from(*full_len).ok(),
-						scope: Some(*scope),
-						binding,
-						node,
-						seq: event.seq,
-					});
-				},
-				_ => {},
-			}
-			previous = Some(event);
-		}
-		if !replay {
-			result.timeline.elapsed_ns = result.timeline.elapsed_ns.max(t_ns);
-			ended = status.is_some() || ended;
+		let mut ended = reducer.ended;
+		if !window.replay {
+			result.timeline.elapsed_ns = result.timeline.elapsed_ns.max(window.t_ns);
+			ended = window.status.is_some() || ended;
 			result.executing = !ended;
 			for u in 0..source.unit_count() {
 				let Some(unit) = source.unit(u) else { continue };
@@ -409,14 +611,12 @@ impl<'a> Runtime<'a> {
 						},
 						status:         node.st,
 						duration_ns:    node.ns,
-						runs:           node.runs,
 						iteration:      node.iter,
 						iterations:     node.iters,
 						taken:          node.taken,
 						argv:           &node.argv,
 						env:            &node.env,
 						resolved:       node.res,
-						redirs:         &node.redirs,
 						pid:            node.pid,
 						pipeline:       &node.pipe,
 						executed_at_ns: node.end_ns.or(previous.executed_at_ns),
@@ -478,8 +678,9 @@ impl<'a> Runtime<'a> {
 			}
 		}
 		result.running = !result.active.is_empty();
-		result.watches = setters
-			.into_values()
+		result.watches = reducer
+			.setters
+			.values()
 			.map(|setter| Watch {
 				name:        setter.name.to_str_lossy().into_owned(),
 				value:       setter.value.to_str_lossy().into_owned(),
@@ -489,81 +690,18 @@ impl<'a> Runtime<'a> {
 				node:        setter.node,
 				range:       setter
 					.node
-					.and_then(|key| setter_range(source, &analysis, key)),
+					.and_then(|key| setter_range(source, analysis, key)),
 				setter_seq:  Some(setter.seq),
 			})
 			.collect();
 		result.watches.sort_by_key(|watch| watch.setter_seq);
-		if replay && length == 0 {
+		if window.replay && window.length == 0 {
 			result.message = Some("Replay unavailable: this trace has no retained history".into());
 		}
 		result
 	}
-
-	/// Name, at the head of a replay, the entries the journal evicted before
-	/// its first one: how many, and the limits that evicted them. A replay
-	/// then never starts after them unannounced.
-	pub(super) fn note_drops(&mut self, drops: &[HistoryDrop], options: &Options) {
-		let drops: Vec<&HistoryDrop> = drops.iter().filter(|drop| drop.events != 0).collect();
-		let total: u64 = drops.iter().map(|drop| drop.events).sum();
-		if total == 0 || (options.cursor.is_none() && options.cursor_seq.is_none()) {
-			return;
-		}
-		let limits = match drops.as_slice() {
-			[drop] => format!("its limit of {}", limit_text(drop)),
-			_ => format!(
-				"its limits of {}",
-				drops
-					.iter()
-					.map(|drop| format!("{} ({})", limit_text(drop), grouped(drop.events)))
-					.collect::<Vec<_>>()
-					.join(" and ")
-			),
-		};
-		let events = if total == 1 { "event" } else { "events" };
-		let notice = format!(
-			"Replay starts after {} {events} the trace journal dropped at {limits}",
-			grouped(total)
-		);
-		self.message = Some(match self.message.take() {
-			Some(message) => format!("{notice} · {message}"),
-			None => notice,
-		});
-	}
 }
 
-/// `12345` as `12,345`.
-fn grouped(value: u64) -> String {
-	let digits = value.to_string();
-	let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-	for (index, digit) in digits.chars().enumerate() {
-		if index != 0 && (digits.len() - index).is_multiple_of(3) {
-			out.push(',');
-		}
-		out.push(digit);
-	}
-	out
-}
-
-/// A journal limit as the replay notice names it: `20,000 events`,
-/// `2 MiB of output`, `8 MiB of payload`.
-fn limit_text(drop: &HistoryDrop) -> String {
-	const MIB: u64 = 1024 * 1024;
-	let bytes = |max: u64| {
-		if max != 0 && max.is_multiple_of(MIB) {
-			format!("{} MiB", max / MIB)
-		} else if max != 0 && max.is_multiple_of(1024) {
-			format!("{} KiB", max / 1024)
-		} else {
-			format!("{} bytes", grouped(max))
-		}
-	};
-	match drop.limit {
-		HistoryLimit::Events => format!("{} events", grouped(drop.max)),
-		HistoryLimit::OutputBytes => format!("{} of output", bytes(drop.max)),
-		HistoryLimit::Bytes => format!("{} of payload", bytes(drop.max)),
-	}
-}
 fn root_event(event: &HistoryEvent, root: Option<Vpid>) -> bool {
 	event.vpid == root
 }
