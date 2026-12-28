@@ -10,6 +10,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { describeHostWork } from "@oh-my-pi/pi-utils/host-work";
 
 it("reports a running background job and the earliest live scheduled wake to an extension", async () => {
 	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
@@ -87,12 +88,15 @@ it("reports every agent's work from the session that owns the job manager, and a
 	const modelRegistry = new ModelRegistry(auth);
 	const sessionManager = SessionManager.inMemory(dir.path());
 	const runner = new ExtensionRunner([], new ExtensionRuntime(), dir.path(), sessionManager, modelRegistry);
-	const jobs = new AsyncJobManager({});
+	const retentionMs = 60_000;
+	const consumedResultEvictionMs = 30_000;
+	const jobs = new AsyncJobManager({ retentionMs, consumedResultEvictionMs });
 	const main = new AgentSession({
 		agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
 		sessionManager,
 		modelRegistry,
-		settings: Settings.isolated(),
+		// Services off: this session launches none of its own.
+		settings: Settings.isolated({ "launch.enabled": false }),
 		extensionRunner: runner,
 		ownedAsyncJobManager: jobs,
 		agentId: "Main",
@@ -144,18 +148,46 @@ it("reports every agent's work from the session that owns the job manager, and a
 		expect(ctx.pendingWork().backgroundJobs).toBe(2);
 		expect(child.pendingWork()).toEqual({ turnRunning: false, backgroundJobs: 1, earliestWakeup: null });
 		jobs.unwatchJobs([childJob]);
+		const beforeChildFinished = Date.now();
 		childFinish.resolve("done");
 		await jobs.getJob(childJob)?.promise;
 		await deliveryStarted.promise;
-		expect(ctx.pendingWork()).toEqual({ turnRunning: true, backgroundJobs: 1, earliestWakeup: null });
+		const whileDelivering = ctx.pendingWork();
+		const duringDelivery = Date.now();
+		expect(whileDelivering, Bun.inspect(describeHostWork())).toEqual({
+			turnRunning: true,
+			backgroundJobs: 1,
+			earliestWakeup: expect.any(String),
+		});
+		const retentionDeadline = Date.parse(whileDelivering.earliestWakeup!);
+		expect(retentionDeadline, "the completed child job's retention deadline").toBeGreaterThanOrEqual(
+			beforeChildFinished + retentionMs,
+		);
+		expect(retentionDeadline, "the completed child job's retention deadline").toBeLessThanOrEqual(
+			duringDelivery + retentionMs,
+		);
 		expect(child.pendingWork()).toEqual({ turnRunning: true, backgroundJobs: 0, earliestWakeup: null });
+		const beforeAcknowledgement = Date.now();
 		acknowledge.resolve();
 		expect(await jobs.drainDeliveries()).toBe(true);
+		const afterAcknowledgement = Date.now();
 		// Cancelled, the job settles without a delivery to the main session.
 		expect(jobs.cancel(mainJob)).toBe(true);
 		mainFinish.resolve("done");
 		await jobs.getJob(mainJob)?.promise;
-		expect(ctx.pendingWork()).toEqual({ turnRunning: false, backgroundJobs: 0, earliestWakeup: null });
+		const settled = ctx.pendingWork();
+		expect(settled, Bun.inspect(describeHostWork())).toEqual({
+			turnRunning: false,
+			backgroundJobs: 0,
+			earliestWakeup: expect.any(String),
+		});
+		const consumedResultDeadline = Date.parse(settled.earliestWakeup!);
+		expect(consumedResultDeadline, "the consumed child result's eviction deadline").toBeGreaterThanOrEqual(
+			beforeAcknowledgement + consumedResultEvictionMs,
+		);
+		expect(consumedResultDeadline, "the consumed child result's eviction deadline").toBeLessThanOrEqual(
+			afterAcknowledgement + consumedResultEvictionMs,
+		);
 	} finally {
 		childFinish.resolve("done");
 		mainFinish.resolve("done");

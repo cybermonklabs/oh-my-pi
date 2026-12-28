@@ -8,7 +8,7 @@
  * shell (overlays, driver), composer, status HUD and transcript, shaped after
  * the interactive mode context so the context passes as the host.
  */
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as url from "node:url";
 import { getWorkProfile } from "@oh-my-pi/pi-natives";
 import { type JSXNode, nativeRendering, signal } from "@oh-my-pi/pi-tui";

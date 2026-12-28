@@ -28,6 +28,54 @@
 		"eslint/no-unmodified-loop-condition": "off",
 		"eslint/no-unused-expressions": "off"
 	},
+	"overrides": [
+		{
+			"files": ["packages/*/src/**/*.{ts,tsx}"],
+			"rules": {
+				"eslint/no-restricted-imports": [
+					"error",
+					{
+						"paths": [
+							{
+								"name": "bun",
+								"importNames": ["fetch"],
+								"allowTypeImports": true,
+								"message": "Use the counted global fetch."
+							}
+						],
+						"patterns": [
+							{
+								"regex": "^(?:node:)?fs/promises$",
+								"allowTypeImports": true,
+								"message": "Use the counted filesystem promises boundary."
+							},
+							{
+								"regex": "^(?:node:)?net$",
+								"allowTypeImports": true,
+								"message": "Use the counted socket boundary."
+							},
+							{
+								"regex": "^(?:node:)?child_process$",
+								"allowTypeImports": true,
+								"message": "Use Bun.spawn or the child-process boundary."
+							},
+							{ "regex": "^(?:node:)?timers$", "allowTypeImports": true, "message": "Use the global timers." },
+							{
+								"regex": "^(?:node:)?timers/promises$",
+								"allowImportNames": ["scheduler"],
+								"allowTypeImports": true,
+								"message": "Use scheduler.wait or the global timers."
+							}
+						]
+					}
+				],
+				"eslint/no-restricted-properties": [
+					"error",
+					{ "object": "Bun", "property": "fetch", "message": "Use the counted global fetch." }
+				]
+			}
+		}
+	],
 	"ignorePatterns": [
 		"**/vendor/**",
 		"**/node_modules/**",

@@ -2,7 +2,7 @@
  * What a bash command does, read from its text: which segments print files,
  * which name source, which run tests, which run the agent's own programs.
  */
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { spillUrlIds } from "@oh-my-pi/pi-utils";

@@ -11,7 +11,7 @@
  * replays diagnostics/registrations/progress, closes a session's documents
  * when it detaches, and forwards watched-file changes it observes itself.
  */
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";

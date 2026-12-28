@@ -8,7 +8,7 @@
  * shares one mirror and one snapshot tag, while one URL that resolves to
  * different hosts (a per-project `ssh.json` alias) never does.
  */
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { RemoteEditLocation, SchemeSpec } from "../internal-urls/types";

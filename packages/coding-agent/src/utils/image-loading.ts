@@ -1,4 +1,4 @@
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import {
 	MAX_IMAGE_INPUT_BYTES,
 	SUPPORTED_INPUT_IMAGE_MIME_TYPES,

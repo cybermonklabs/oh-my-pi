@@ -7,7 +7,7 @@
  * CLI (the exit-code wrappers at the bottom) and the TUI `/skills` command
  * share one implementation.
  */
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 import * as readline from "node:readline/promises";
 import { errorMessage, formatAge, formatNumber } from "@oh-my-pi/pi-utils";

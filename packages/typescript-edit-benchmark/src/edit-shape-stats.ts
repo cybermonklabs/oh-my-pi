@@ -29,7 +29,7 @@
  *                  hunks: 1 → 37%  2 → 21%  3+ → 43%   (median 7; upper bound)
  *   op mix (both levels): replace 55%  insert 32%  delete 12%
  */
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 import { parseArgs } from "node:util";
 import { computeDefaultSessionDir } from "@oh-my-pi/pi-coding-agent/session/session-paths";

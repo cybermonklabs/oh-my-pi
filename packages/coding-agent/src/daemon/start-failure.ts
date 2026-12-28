@@ -5,7 +5,7 @@
  * (a runtime dir on a filesystem that cannot bind sockets, say) backs off
  * across every caller instead of spawning, and logging, one daemon per dial.
  */
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import { errorMessage, isEnoent, isRecord } from "@oh-my-pi/pi-utils";
 import { daemonDir, daemonEndpoint, daemonStartFailurePath, daemonTcpAddress } from "./paths";
 import { DAEMON_DIR_ENV, DAEMON_TCP_ENV } from "./protocol";

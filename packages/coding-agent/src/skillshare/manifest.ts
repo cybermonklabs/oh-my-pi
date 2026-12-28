@@ -5,7 +5,7 @@
  * the plugin registry uses); user-global files live in the agent dir. Unpacked
  * packages live in a shared store: `<config root>/skillshare/@scope/name/<version>/`.
  */
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 import { OmpErrors, type } from "@oh-my-pi/omptype";
 import { getAgentDir, hasFsCode, isEnoent } from "@oh-my-pi/pi-utils";

@@ -5,6 +5,7 @@
  * speaks it.
  */
 import { isRecord, logger, postmortem, readSseEvents } from "@oh-my-pi/pi-utils";
+import { PendingRequestMap } from "@oh-my-pi/pi-utils/host-work";
 import {
 	isMCPPreDispatchFetchError,
 	MCPTransportError,
@@ -52,7 +53,7 @@ function notConnected(): MCPTransportError {
  */
 export class SseUpstream implements MCPTransport {
 	readonly #spec: McpRemoteSpec;
-	readonly #pending = new Map<string | number, PendingRequest>();
+	readonly #pending = new PendingRequestMap<string | number, PendingRequest>("MCP HTTP+SSE replies");
 	readonly #requestIds = new RequestIdAllocator();
 	#connected = false;
 	#endpointUrl: string | null = null;

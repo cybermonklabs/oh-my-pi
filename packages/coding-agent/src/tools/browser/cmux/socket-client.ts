@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import * as net from "node:net";
+import * as net from "@oh-my-pi/pi-utils/net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { errorMessage, isRecord, tryParseJson } from "@oh-my-pi/pi-utils";

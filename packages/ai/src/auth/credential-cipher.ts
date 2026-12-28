@@ -20,7 +20,7 @@
  */
 import { dlopen, FFIType, ptr } from "bun:ffi";
 import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from "node:crypto";
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { acquireFileLock, type FileLockHandle, getBaseConfigRoot, isBunTestRuntime, logger } from "@oh-my-pi/pi-utils";

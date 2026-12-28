@@ -1,4 +1,4 @@
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import { type } from "@oh-my-pi/omptype";
 import { ToolError } from "../tools/tool-errors";
 import { logger, untilAborted } from "@oh-my-pi/pi-utils";

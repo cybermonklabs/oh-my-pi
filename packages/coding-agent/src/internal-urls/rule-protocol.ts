@@ -4,7 +4,7 @@
  * URL forms:
  * - rule://<name> - Reads rule content
  */
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import { isEnoent } from "@oh-my-pi/pi-utils";
 import { getActiveRules, type Rule } from "../capability/rule";
 import ruleDoc from "../prompts/internal-urls/rule.md" with { type: "text" };

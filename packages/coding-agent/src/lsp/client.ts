@@ -1,4 +1,4 @@
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { glob } from "@oh-my-pi/pi-natives";
@@ -12,6 +12,7 @@ import {
 	stableStringifyJson,
 	untilAborted,
 } from "@oh-my-pi/pi-utils";
+import { housekeeping, PendingRequestMap, runHostOperation } from "@oh-my-pi/pi-utils/host-work";
 import { encodeMessageFrame, readFramedMessages } from "../jsonrpc/message-framing";
 import { ToolAbortError, ToolError, throwIfAborted } from "../tools/tool-errors";
 import { formatPathRelativeToCwd, resolveSyscallTarget } from "../tools/path-utils";
@@ -406,9 +407,12 @@ export async function checkIdleClients(): Promise<void> {
 function startIdleChecker(): void {
 	if (idleCheckInterval) return;
 	idleCheckInterval = logger.withoutContext(() =>
-		setInterval(() => {
-			void checkIdleClients();
-		}, IDLE_CHECK_INTERVAL_MS),
+		housekeeping(
+			setInterval(() => {
+				void runHostOperation("LSP idle cleanup", checkIdleClients);
+			}, IDLE_CHECK_INTERVAL_MS),
+			"Only checks for idle language servers to close.",
+		),
 	);
 }
 
@@ -1917,7 +1921,7 @@ export async function getOrCreateClient(
 			diagnosticsVersion: 0,
 			dynamicCapabilityRegistrations: new Map(),
 			openFiles: new Map(),
-			pendingRequests: new Map(),
+			pendingRequests: new PendingRequestMap("language server replies"),
 			isReading: false,
 			status: "connecting",
 			lastActivity: Date.now(),

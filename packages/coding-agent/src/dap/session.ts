@@ -1,5 +1,5 @@
 import * as path from "node:path";
-import * as timers from "node:timers/promises";
+import { housekeeping } from "@oh-my-pi/pi-utils/host-work";
 import { logger, ptree, untilAborted } from "@oh-my-pi/pi-utils";
 import { NON_INTERACTIVE_ENV } from "../exec/non-interactive-env";
 import { DapClient } from "./client";
@@ -162,7 +162,7 @@ async function throwPreferredDapStartError(
 	startFailure: DapStartRequestFailure,
 	configurationError: unknown,
 ): Promise<never> {
-	await Promise.race([startFailure.settled ?? Promise.resolve(), timers.setTimeout(50)]);
+	await Promise.race([startFailure.settled ?? Promise.resolve(), Bun.sleep(50)]);
 	if (startFailure.rejected) {
 		throw combineDapStartErrors(command, startFailure.error, configurationError);
 	}
@@ -283,7 +283,7 @@ function buildSummary(session: DapSession): DapSessionSummary {
 export class DapSessionManager {
 	#sessions = new Map<string, DapSession>();
 	#activeSessionId: string | null = null;
-	#cleanupLoopPromise?: Promise<void>;
+	#cleanupTimer?: Timer;
 	#nextId = 0;
 	#treeOutcomeWaiters = new Set<DapTreeOutcomeWaiter>();
 
@@ -1113,19 +1113,20 @@ export class DapSessionManager {
 	}
 
 	#startCleanupTimer(): void {
-		if (this.#cleanupLoopPromise) return;
-		// The manager serves every session in the process; its sweep names none.
-		this.#cleanupLoopPromise = logger.withoutContext(() => this.#runCleanupLoop());
-	}
-
-	async #runCleanupLoop(): Promise<void> {
-		for await (const _ of timers.setInterval(CLEANUP_INTERVAL_MS, null, { ref: false })) {
-			try {
-				this.#cleanupIdleSessions();
-			} catch (error) {
-				logger.error("DAP idle session cleanup failed", { error: toErrorMessage(error) });
-			}
-		}
+		if (this.#cleanupTimer) return;
+		this.#cleanupTimer = logger.withoutContext(() =>
+			housekeeping(
+				setInterval(() => {
+					try {
+						this.#cleanupIdleSessions();
+					} catch (error) {
+						logger.error("DAP idle session cleanup failed", { error: toErrorMessage(error) });
+					}
+				}, CLEANUP_INTERVAL_MS),
+				"Only closes idle or terminated debug adapter sessions.",
+			),
+		);
+		this.#cleanupTimer.unref();
 	}
 
 	#cleanupIdleSessions(): void {
@@ -1399,11 +1400,12 @@ export class DapSessionManager {
 		if (!this.#hasLiveStoppedActiveSession()) {
 			this.#activeSessionId = session.id;
 		}
-		const heartbeat = setInterval(() => {
-			if (!client.isAlive()) {
-				session.status = "terminated";
-			}
-		}, HEARTBEAT_INTERVAL_MS);
+		const heartbeat = housekeeping(
+			setInterval(() => {
+				if (!client.isAlive()) session.status = "terminated";
+			}, HEARTBEAT_INTERVAL_MS),
+			"Only reflects adapter exit in the debugger's session status.",
+		);
 		heartbeat.unref?.();
 		void client.proc.exited.finally(() => {
 			clearInterval(heartbeat);

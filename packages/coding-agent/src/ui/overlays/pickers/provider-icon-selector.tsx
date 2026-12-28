@@ -8,7 +8,7 @@
  * desktop file dialog can open (over SSH, no display): a path typed or dropped
  * in its search lists that directory's folders and pictures.
  */
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 import { batch, computed, effect, type JSXNode, type KeyEvent, onCleanup, signal } from "@oh-my-pi/pi-tui";
 import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";

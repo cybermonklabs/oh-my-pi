@@ -11,7 +11,7 @@
  * is broken under a sidecar `.break` lock so two cleaners cannot break it at
  * once.
  */
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 import { isPidAlive } from "@oh-my-pi/pi-utils";
 

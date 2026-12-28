@@ -14,7 +14,7 @@
  * serializes that child with any other gc run; one that finds the lock held
  * exits with an error in the log and is retried after the next interval.
  */
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { Subprocess } from "bun";

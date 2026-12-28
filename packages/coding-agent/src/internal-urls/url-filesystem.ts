@@ -21,7 +21,7 @@
  * entry itself, and a line selector (`:10-20`, `:raw:5`, `:-30`) is a read-only
  * file holding exactly those lines. An existing entry spelled that way wins.
  */
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 import type { ToolTier } from "@oh-my-pi/pi-agent-core";
 import {

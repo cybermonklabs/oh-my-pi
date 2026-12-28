@@ -6,7 +6,7 @@
  * - A fixtures.tar.gz tarball (for distribution)
  */
 /// <reference types="./bun-imports.d.ts" />
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 
 export interface EditTask {

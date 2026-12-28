@@ -6,7 +6,7 @@
  * Only OMP-owned shared-browser targets are touched. A target is reaped only when its owner PID is definitively dead;
  * the worst case (recycled PID) leaves an orphan uncollected rather than closing a live page.
  */
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 import { errorMessage, getDaemonRuntimeDir, isEnoent, isPidAlive, logger, untilAborted } from "@oh-my-pi/pi-utils";
 import type { Browser, CDPSession, Connection } from "puppeteer-core";

@@ -5,7 +5,7 @@
  * idle exit, and in-place re-exec into a newer client's build on `upgrade`.
  */
 import type { Stats } from "node:fs";
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 import { execReplace, FileLock, type IpcConnection, IpcServer, TouchBroker } from "@oh-my-pi/pi-natives";
 import { NATIVES_DIR_HANDOFF_ENV_KEY, nativesDirHandoff } from "@oh-my-pi/pi-natives/natives-dir";

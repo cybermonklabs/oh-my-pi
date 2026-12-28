@@ -61,6 +61,8 @@ import { readonlySkillCopy, type Skill } from "../skills";
 import { aggregateExtensionFlags } from "./flags";
 import { ManagedTimers } from "./managed-timers";
 import { createExtensionModelQuery, type ExtensionModelCooldowns } from "./model-api";
+import { type ActorWorkReading, runActorOperation } from "../../session/actor-work";
+import { housekeeping } from "@oh-my-pi/pi-utils/host-work";
 import { ModelRouter } from "../../session/model-router";
 import { ExtensionSendQueue } from "./send-queue";
 import { trackUserWaits, type UserWaitTracker } from "./user-wait";
@@ -320,7 +322,7 @@ function createHandlerUIContext(
 			try {
 				return await ui.custom(
 					async (...args) => {
-						const component = await factory(...args);
+						const component = await runActorOperation(() => Promise.try(() => factory(...args)));
 						if (!customSettled) {
 							timeoutBudget?.pause();
 							componentReady = true;
@@ -1412,7 +1414,7 @@ export class ExtensionRunner {
 					ctx.ui = this.#uiForOwner(this.#uiContext, ext.resolvedPath);
 					for (const handler of ext.fileWriteFallbackHandlers) {
 						try {
-							if (await handler(req, ctx)) return true;
+							if (await runActorOperation(() => Promise.try(() => handler(req, ctx)))) return true;
 						} catch (error) {
 							logger.warn("Extension file write fallback handler threw; trying next handler", {
 								extension: ext.path,
@@ -1432,7 +1434,7 @@ export class ExtensionRunner {
 					ctx.ui = this.#uiForOwner(this.#uiContext, ext.resolvedPath);
 					for (const handler of ext.fileDeleteFallbackHandlers) {
 						try {
-							if (await handler(req, ctx)) return true;
+							if (await runActorOperation(() => Promise.try(() => handler(req, ctx)))) return true;
 						} catch (error) {
 							logger.warn("Extension file delete fallback handler threw; trying next handler", {
 								extension: ext.path,
@@ -2233,7 +2235,7 @@ export class ExtensionRunner {
 	 * invoked directly by their controllers and route through here instead.
 	 */
 	runScoped<T>(fn: () => T): T {
-		return withActiveSettings(this.settings, fn);
+		return runActorOperation(() => withActiveSettings(this.settings, fn));
 	}
 
 	/**
@@ -2366,6 +2368,7 @@ export class ExtensionRunner {
 			setInterval: (callback, ms, ...args) => this.#managedTimers.setInterval(callback, ms, ...args),
 			setTimeout: (callback, ms, ...args) => this.#managedTimers.setTimeout(callback, ms, ...args),
 			clearTimer: timer => this.#managedTimers.clear(timer),
+			housekeeping,
 			addAdditionalContext: delegation?.context?.addAdditionalContext,
 			toolContext: delegation?.context && {
 				ui: delegation.context.ui,
@@ -2412,6 +2415,11 @@ export class ExtensionRunner {
 	/** The earliest deadline of a `ctx.setTimeout` / `ctx.setInterval` timer, or null. */
 	get earliestManagedWakeup(): string | null {
 		return this.#managedTimers.earliestWakeup;
+	}
+
+	/** The managed timers' callbacks running and their earliest deadline. */
+	get managedTimerWork(): ActorWorkReading {
+		return this.#managedTimers.actorWork();
 	}
 
 	/**
@@ -2543,8 +2551,10 @@ export class ExtensionRunner {
 									? budget
 									: undefined,
 							);
-							result = await this.#toolRegistrationScope.run(registrationScope, () =>
-								handler(event, handlerContext),
+							result = await runActorOperation(() =>
+								Promise.try(() =>
+									this.#toolRegistrationScope.run(registrationScope, () => handler(event, handlerContext)),
+								),
 							);
 						} catch (error) {
 							handlerFailure = { error };

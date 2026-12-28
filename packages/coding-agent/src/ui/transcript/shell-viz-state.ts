@@ -8,6 +8,7 @@
  * `select:<node>`, `expand:<node>`).
  */
 import { batch, type Signal, signal } from "@oh-my-pi/pi-tui";
+import { housekeeping } from "@oh-my-pi/pi-utils/host-work";
 import type { ShellTrace, ShellVizPreferences } from "@oh-my-pi/pi-wire";
 import { defaultShellVizPreferences } from "../../tools/shell-viz";
 import { applyShellVizAction } from "../apps/shell-visualizer/model";
@@ -63,7 +64,10 @@ export class ShellVizState {
 		}
 		this.#at = now;
 		if (this.#timer) return;
-		this.#timer = setInterval(() => this.#tick(), REPLAY_TICK_MS);
+		this.#timer = housekeeping(
+			setInterval(() => this.#tick(), REPLAY_TICK_MS),
+			"Only advances the shell trace replay display.",
+		);
 		this.#timer.unref();
 	}
 

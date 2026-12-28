@@ -4,6 +4,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { localDay } from "../dirs";
+import { housekeeping } from "../host-work";
 
 // A batch timer must not retain the logging caller's async stores or the session objects they reach.
 const inLoadContext = AsyncLocalStorage.snapshot();
@@ -133,7 +134,12 @@ export class RotatingFileSink {
 		if (flushNow || !batch || this.#pendingBytes >= batch.maxBytes) {
 			this.flush();
 		} else if (this.#flushTimer === undefined) {
-			this.#flushTimer = inLoadContext(() => setTimeout(this.#flushFromTimer, batch.intervalMs));
+			this.#flushTimer = inLoadContext(() =>
+				housekeeping(
+					setTimeout(this.#flushFromTimer, batch.intervalMs),
+					"Only flushes buffered diagnostic log records.",
+				),
+			);
 			this.#flushTimer.unref();
 		}
 	}

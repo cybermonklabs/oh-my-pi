@@ -2,7 +2,7 @@
  * CLI handler for `omp debug <action> <pid>`: run a debug action on a live omp
  * process through the SIGUSR2 file protocol (`../debug/debug-request`).
  */
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 import { isEnoent, isPidAlive } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";

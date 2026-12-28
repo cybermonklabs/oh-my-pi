@@ -1,5 +1,5 @@
 import * as fs from "node:fs";
-import * as fsPromises from "node:fs/promises";
+import * as fsPromises from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 
 import * as vcs from "@oh-my-pi/pi-natives/vcs";

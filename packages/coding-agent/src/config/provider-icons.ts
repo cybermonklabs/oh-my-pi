@@ -3,7 +3,7 @@
  * an icon name the terminal draws (`cpu`, `provider:openai`), or a picture,
  * normalized to a square PNG and sent as a blob.
  */
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 import { providerLogo } from "@oh-my-pi/pi-catalog/compat/auth";
 import { signal } from "@oh-my-pi/pi-tui/reactive";

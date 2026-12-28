@@ -1,6 +1,6 @@
 export { truncate } from "@oh-my-pi/pi-utils";
 
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import { isEnoent, pathExists } from "@oh-my-pi/pi-utils";
 import { formatPathRelativeToCwd, resolveToCwd, specialFileKind } from "../tools/path-utils";
 import {

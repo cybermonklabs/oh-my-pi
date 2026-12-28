@@ -1,4 +1,4 @@
-import { rm } from "node:fs/promises";
+import { rm } from "@oh-my-pi/pi-utils/fs-promises";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { MemoryBackend, MemoryBackendSearchItem, MemoryBackendStatus } from "../memory-backend/types";
 import { truncateApproxTokens } from "../mnemopi/config";

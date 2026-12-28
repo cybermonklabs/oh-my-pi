@@ -14,6 +14,7 @@
  */
 import { computed, type JSXNode, signal } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { housekeeping } from "@oh-my-pi/pi-utils/host-work";
 import "../styles/dock";
 import { segmentPalette } from "../styles/segment-palette";
 
@@ -35,7 +36,10 @@ export class ModelCycleModel {
 	show(segments: readonly string[], active: number): void {
 		this.track.set({ segments, active });
 		clearTimeout(this.#timer);
-		this.#timer = setTimeout(() => this.clear(), CYCLE_TRACK_CLEAR_MS);
+		this.#timer = housekeeping(
+			setTimeout(() => this.clear(), CYCLE_TRACK_CLEAR_MS),
+			"Only clears the model-cycle display.",
+		);
 		this.#timer.unref?.();
 	}
 

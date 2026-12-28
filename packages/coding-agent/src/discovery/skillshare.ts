@@ -7,7 +7,7 @@
  * lives in the agent dir. Priority 95 sits just below native (100) so authored
  * skills win name collisions.
  */
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 import { getAgentDir, isEnoent, logger, parseFrontmatter } from "@oh-my-pi/pi-utils";
 import { registerProvider } from "../capability";

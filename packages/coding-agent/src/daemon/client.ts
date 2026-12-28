@@ -7,7 +7,7 @@
  * connection-bound: after a reconnect they are gone and `onReconnect` sinks
  * retake them.
  */
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { IpcConnection, spawnBreakaway } from "@oh-my-pi/pi-natives";
@@ -23,6 +23,7 @@ import {
 	toError,
 	withTimeout,
 } from "@oh-my-pi/pi-utils";
+import { holdHostWork, housekeeping, PendingRequestMap, runHostOperation } from "@oh-my-pi/pi-utils/host-work";
 import { daemonEnvFromParent, resolveCliEntryCmd, resolveWorkerSpawnCmd } from "../subprocess/worker-client";
 import { daemonBuildId } from "./build";
 import { claimDaemonLaunch, liveHandover } from "./launch";
@@ -237,6 +238,7 @@ function spawnDaemon(): void {
 		stderr: "ignore",
 		detached: true,
 	});
+	housekeeping(child, "The daemon is a passive server whose project units are counted in its ledger.");
 	child.unref();
 }
 
@@ -450,7 +452,7 @@ class DaemonConnection implements DaemonClient {
 	#upgradeRetryTimer: NodeJS.Timeout | undefined;
 	#upgradeRetryLink: Link | undefined;
 	#upgradeRetryDelayMs = UPGRADE_RETRY_MIN_MS;
-	readonly #pending = new Map<string, PendingRequest>();
+	readonly #pending = new PendingRequestMap<string, PendingRequest>("daemon replies");
 	/** `open` requests given up on (timeout, abort): a late answer's lease must be released. */
 	readonly #abandonedOpens = new Set<string>();
 	readonly #completionSinks = new Map<string, (event: DaemonCompletionEvent) => Promise<void> | void>();
@@ -491,6 +493,7 @@ class DaemonConnection implements DaemonClient {
 	}
 
 	async request<O extends DaemonOp>(operation: O, signal?: AbortSignal): Promise<DaemonResult<O["op"]>> {
+		using _work = { [Symbol.dispose]: holdHostWork(`daemon ${operation.op}`) };
 		try {
 			return await this.#request(operation, signal);
 		} catch (error) {
@@ -692,9 +695,10 @@ class DaemonConnection implements DaemonClient {
 	}
 
 	onUnit(sink: (event: DaemonUnitEvent) => void): () => void {
+		const watching = this.#unitSinks.size > 0;
 		this.#unitSinks.add(sink);
 		this.#updateRef();
-		if (this.#unitSinks.size === 1) this.#watch();
+		if (!watching) this.#watch();
 		return () => {
 			if (!this.#unitSinks.delete(sink)) return;
 			this.#updateRef();
@@ -1183,14 +1187,17 @@ class DaemonConnection implements DaemonClient {
 		}
 		const delay = this.#reconnectDelayMs;
 		this.#reconnectDelayMs = Math.min(delay * 2, RECONNECT_MAX_MS);
-		this.#reconnectTimer = setTimeout(() => {
-			this.#reconnectTimer = undefined;
-			if (!this.#hasEventSinks() && this.#reconnectSinks.size === 0) return;
-			this.#ensureConnected().catch(error => {
-				logger.debug("Daemon reconnect failed", { error: toError(error).message });
-				this.#scheduleReconnect();
-			});
-		}, delay);
+		this.#reconnectTimer = housekeeping(
+			setTimeout(() => {
+				this.#reconnectTimer = undefined;
+				if (!this.#hasEventSinks() && this.#reconnectSinks.size === 0) return;
+				runHostOperation("daemon reconnect", () => this.#ensureConnected()).catch(error => {
+					logger.debug("Daemon reconnect failed", { error: toError(error).message });
+					this.#scheduleReconnect();
+				});
+			}, delay),
+			"Waits to restore passive daemon subscriptions. The reconnect counts once it starts.",
+		);
 		// Event sinks keep the process waiting for the daemon to come back; leases alone do not.
 		if (!this.#hasEventSinks()) this.#reconnectTimer.unref();
 	}
@@ -1278,7 +1285,7 @@ class DaemonConnection implements DaemonClient {
 				}
 				return;
 			case "unit":
-				for (const sink of this.#unitSinks) {
+				for (const sink of Array.from(this.#unitSinks)) {
 					try {
 						sink(event);
 					} catch (error) {
@@ -1362,7 +1369,12 @@ export function daemonClient(mode?: "startup-only"): Promise<DaemonClient> {
 	} else {
 		shared = pending;
 		sharedClient = client;
-		pending.then(bindBoardEntries, () => {});
+		pending.then(
+			connected => {
+				bindBoardEntries(connected);
+			},
+			() => {},
+		);
 		pending.catch(() => {
 			client.close();
 			if (shared === pending) {

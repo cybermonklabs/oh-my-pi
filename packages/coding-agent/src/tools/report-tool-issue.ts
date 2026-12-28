@@ -33,7 +33,7 @@
 import { type } from "@oh-my-pi/omptype";
 import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
-import * as net from "node:net";
+import * as net from "@oh-my-pi/pi-utils/net";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";

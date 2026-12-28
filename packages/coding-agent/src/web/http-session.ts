@@ -1,4 +1,4 @@
-import * as net from "node:net";
+import * as net from "@oh-my-pi/pi-utils/net";
 import type { FetchImpl } from "@oh-my-pi/pi-ai";
 import type { ReaderHeader, ReaderResponse } from "@oh-my-pi/pi-natives";
 import { errorMessage, sleepLong, untilAborted } from "@oh-my-pi/pi-utils";

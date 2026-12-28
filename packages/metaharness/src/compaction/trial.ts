@@ -22,7 +22,7 @@
  * to a log the runner follows over SSH. The container has no network; omp reaches
  * the host's auth gateway through an SSH-forwarded unix socket and a relay.
  */
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 import { errorMessage, prompt } from "@oh-my-pi/pi-utils";
 import { benchSettingsYaml } from "../bench-settings";

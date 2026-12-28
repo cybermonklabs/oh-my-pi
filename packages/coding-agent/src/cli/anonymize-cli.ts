@@ -2,7 +2,7 @@
  * `omp anonymize` — write a shareable copy of a session (and its subagent
  * transcripts) with turn contents redacted and metadata preserved.
  */
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 import { getProjectDir, isEnoent, pathIsWithin } from "@oh-my-pi/pi-utils";
 import { applyEntryPatches } from "../session/entry-patches";

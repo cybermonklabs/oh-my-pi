@@ -1,7 +1,7 @@
 import { repairCollapsedScheme, tryExtractEmbeddedUrlSelector } from "./details/fetch";
 import type { ReadUrlToolDetails } from "./details/fetch";
 import type { Database } from "bun:sqlite";
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";

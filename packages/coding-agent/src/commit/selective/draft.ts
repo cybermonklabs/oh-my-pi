@@ -13,7 +13,7 @@
  * Scope: by default the calling agent plus its subagents; `"self"` for the caller alone, `"*"`
  * for every agent of the session, or agent ids (each with its own subagents).
  */
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 import type { VcsGitRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";

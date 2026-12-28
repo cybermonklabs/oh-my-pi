@@ -16,7 +16,7 @@
  * @see ./builtin.ts `loadExtensionModules`
  */
 import { AsyncLocalStorage } from "node:async_hooks";
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 import { getAgentDir, isEnoent, logger, MAIN_CONFIG_FILENAMES, tryParseJson } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";

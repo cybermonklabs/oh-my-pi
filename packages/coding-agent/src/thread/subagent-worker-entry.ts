@@ -24,6 +24,7 @@
  * process-level side effects (title, signal or exit hooks): the process
  * belongs to the main thread.
  */
+import "../host-work";
 import "./worker-log-install";
 import "./text-format-forwarding";
 import { MessagePort, parentPort } from "node:worker_threads";

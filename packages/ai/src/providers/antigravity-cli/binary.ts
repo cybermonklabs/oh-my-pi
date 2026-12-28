@@ -1,5 +1,5 @@
 /** Managed agy releases, installed from Google's manifest without running its shell-profile installer. */
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 import { $env, formatBytes, getAntigravityCliDir, isEnoent, logger, withFileLock } from "@oh-my-pi/pi-utils";
 import type { FetchImpl } from "../../types";

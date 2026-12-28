@@ -1,6 +1,10 @@
-import * as timers from "node:timers/promises";
+import { scheduler } from "node:timers/promises";
 
-const { scheduler } = timers;
+export function yieldToEventLoop(): Promise<void> {
+	const { promise, resolve } = Promise.withResolvers<void>();
+	setImmediate(resolve);
+	return promise;
+}
 
 /**
  * Largest delay `setTimeout` (and `timers/promises` `setTimeout`)
@@ -38,10 +42,9 @@ export async function sleepLong(delayMs: number, signal?: AbortSignal, options?:
 		const remaining = deadline - performance.now();
 		if (!(remaining > 0)) return;
 		const chunkMs = Math.min(remaining, MAX_TIMER_DELAY_MS);
-		// An unreferenced wait needs `setTimeout`'s `ref` option; every other
-		// wait stays on `scheduler.wait`, the clock tests drive.
-		if (options?.ref === false) await timers.setTimeout(chunkMs, undefined, { signal, ref: false });
-		else await scheduler.wait(chunkMs, { signal });
+		// Bun's scheduler supports the same ref option as the timers/promises timeout.
+		const waitOptions = { signal, ref: options?.ref };
+		await scheduler.wait(chunkMs, waitOptions);
 		signal?.throwIfAborted();
 	}
 }

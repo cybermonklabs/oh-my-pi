@@ -7,7 +7,7 @@
  * - NTFS (Windows): `compact /c` sets LZNT1 compression on each file in place.
  */
 import * as fsSync from "node:fs";
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 import { $ } from "bun";
 import { dlopen, FFIType, ptr } from "bun:ffi";

@@ -1,4 +1,4 @@
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 import { getTinyModelsCacheDir, logger } from "@oh-my-pi/pi-utils";
 import { withDownload } from "../downloads/activity";

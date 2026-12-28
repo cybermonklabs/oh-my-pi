@@ -9,6 +9,7 @@
  */
 import { type } from "@oh-my-pi/omptype";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
+import { PendingRequestMap } from "@oh-my-pi/pi-utils/host-work";
 import {
 	createMCPJsonRpcError,
 	MCPLocalTimeoutError,
@@ -160,7 +161,7 @@ export class HostLink implements MCPTransport {
 	readonly #timeout: number | undefined;
 	readonly #timeoutOrigin = Symbol();
 	readonly #injectedAccess: McpHostAccess | undefined;
-	readonly #pending = new Map<string | number, PendingRequest>();
+	readonly #pending = new PendingRequestMap<string | number, PendingRequest>("MCP host replies");
 	#spec: McpServerSpec;
 	#access: McpHostAccess | undefined;
 	#offReconnect: (() => void) | undefined;
@@ -1093,6 +1094,7 @@ export class HostLink implements MCPTransport {
 					? () => {
 							clearTimeout(timer);
 							timer = undefined;
+							this.#pending.markListening(id);
 						}
 					: undefined,
 			resolve: value => {

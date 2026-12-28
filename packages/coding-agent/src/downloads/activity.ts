@@ -16,6 +16,8 @@
  * );
  */
 
+import { holdHostWork } from "@oh-my-pi/pi-utils/host-work";
+
 /** What a {@link DownloadActivity}'s `loaded` and `total` count. */
 export type DownloadUnit = "bytes" | "steps";
 
@@ -112,6 +114,7 @@ export async function withDownload<T>(
 	work: (tracker: DownloadTracker) => Promise<T>,
 	initial?: DownloadProgressUpdate,
 ): Promise<T> {
+	using _work = { [Symbol.dispose]: holdHostWork(`download ${label}`) };
 	const tracker = trackDownload(label, initial);
 	try {
 		const result = await work(tracker);

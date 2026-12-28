@@ -19,7 +19,20 @@ import { adaptDesktopSession } from "./desktop-adapter.js";
  * whichever tool used it first.
  */
 
+const actorWorkKey = Symbol.for("@oh-my-pi/pi-natives/actor-work");
 const nativeBindings = loadNative();
+for (const [name, binding] of Object.entries(nativeBindings)) {
+	if (typeof binding !== "function") continue;
+	// Keep each native class's static methods on its original constructor.
+	if (binding.prototype && Object.getOwnPropertyNames(binding.prototype).length > 1) continue;
+	nativeBindings[name] = new Proxy(binding, {
+		apply(target, receiver, args) {
+			const invoke = () => Reflect.apply(target, receiver, args);
+			const count = globalThis[actorWorkKey];
+			return count ? count(`pi-natives.${name}`, invoke) : invoke();
+		},
+	});
+}
 // --- generated native exports (do not edit) ---
 // classes
 export const AudioCapture = nativeBindings.AudioCapture ?? missingNativeClass("AudioCapture");

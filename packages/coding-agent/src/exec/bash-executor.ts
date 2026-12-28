@@ -446,17 +446,6 @@ async function retainShellWithLiveBackgroundJobs(shell: Shell, sessionKey: strin
 	return true;
 }
 
-/**
- * A timer promise that resolves after {@link CANCELLED_RUN_SETTLE_TIMEOUT_MS};
- * the timer is unref'd so it never keeps the process alive on its own.
- */
-function cancelledRunSettleDeadline(): Promise<void> {
-	const { promise, resolve } = Promise.withResolvers<void>();
-	const timer = setTimeout(resolve, CANCELLED_RUN_SETTLE_TIMEOUT_MS);
-	timer.unref?.();
-	return promise;
-}
-
 /** A persistent Shell whose command ended, and the command's options. */
 interface ShellRelease {
 	sessionKey: string;
@@ -515,8 +504,13 @@ function releaseOnceSettled(
 	abortCleanupPromise: Promise<void>,
 ): void {
 	const settled = Promise.allSettled([runPromise, abortCleanupPromise]).then(() => true);
-	const deadline = cancelledRunSettleDeadline().then(() => false);
-	void Promise.race([settled, deadline]).then(usable => releasePersistentShell(release, { reset: !usable }));
+	const deadline = Promise.withResolvers<boolean>();
+	const timer = setTimeout(() => deadline.resolve(false), CANCELLED_RUN_SETTLE_TIMEOUT_MS);
+	timer.unref?.();
+	void Promise.race([settled, deadline.promise]).then(usable => {
+		clearTimeout(timer);
+		return releasePersistentShell(release, { reset: !usable });
+	});
 }
 
 /** A surface label as it appears in a namespaced shell key (`loop-condition`). */

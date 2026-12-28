@@ -1,3 +1,5 @@
+import "./host-work";
+
 import { AsyncLocalStorage } from "node:async_hooks";
 import * as path from "node:path";
 import { ChangeJournal } from "./commit/selective/journal";

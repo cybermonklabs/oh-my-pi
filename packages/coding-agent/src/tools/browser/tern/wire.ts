@@ -11,7 +11,7 @@
  *   `{"token":T,"expires":E}` (Unix seconds), or a `signed_out` error.
  * Unknown members and message kinds are skipped, so omp is not tied to a Tern build.
  */
-import * as net from "node:net";
+import * as net from "@oh-my-pi/pi-utils/net";
 import { errorMessage } from "@oh-my-pi/pi-utils";
 import { ToolError } from "../../tool-errors";
 

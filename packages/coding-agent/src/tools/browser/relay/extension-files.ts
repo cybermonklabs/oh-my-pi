@@ -1,5 +1,5 @@
 /** The relay extension's files as omp installs them, and the checks that let a relay rewrite an installed copy in place. */
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 import { getBrowserRelayDir, isEnoent } from "@oh-my-pi/pi-utils";
 import { replaceFileAtomically } from "../../../utils/atomic-file";

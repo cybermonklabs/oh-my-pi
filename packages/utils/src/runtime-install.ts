@@ -1,5 +1,5 @@
 import * as fs from "node:fs";
-import * as fsp from "node:fs/promises";
+import * as fsp from "./fs-promises";
 import * as Module from "node:module";
 import * as path from "node:path";
 import { withFileLock } from "./file-lock";

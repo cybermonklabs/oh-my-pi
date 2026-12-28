@@ -1,4 +1,4 @@
-import type * as fs from "node:fs/promises";
+import type * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import { Readable, type Transform } from "node:stream";
 import { formatBytes } from "../format";
 import { LRUCache } from "../lru";

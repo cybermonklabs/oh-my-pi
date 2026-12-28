@@ -517,7 +517,21 @@ Handlers and tool `execute` receive `ctx` with:
 - `getContextBreakdown()` resolves to the session's context-usage breakdown, the same one the status line and the ACP `/context` report read: `categories` (a fixed-order array of `{ id, label, tokens }`, with ids `systemPrompt`, `systemTools`, `systemContext`, `instructionFiles`, `skills` and `messages`, whose `tokens` sum to `usedTokens`), `usedTokens`, `freeTokens`, `autoCompactBufferTokens`, `contextWindow`, `thresholdTokens` and `snapcompact` (estimated wire savings, set only while a `snapcompact.*` setting is enabled and the estimate succeeds), or `undefined` when the host has no session. The interactive `/context` viewer derives a finer split from the same data, so treat these six categories as the coarse split, not what that viewer displays. Each call re-estimates those savings over the system prompt and message list on a worker thread, so await it on a timer rather than per frame when snapcompact is on
 - `getAsyncJobSnapshot()` returns the current session's read-only async-job snapshot, or `null` when no session owns the context; a running task job carries `completionPercent` (0–100), the subagent's latest self-estimate from `task.completionProbe`, once it reports one
 - `cancelAsyncJob(id)` cancels a running async job (e.g. a background `task` worker) this session owns, like `/jobs kill <id>`; returns `false` when the session owns no running job by that id. To stop them all, loop over `getAsyncJobSnapshot()?.running`
-- `pendingWork()` reports whether the session has an active turn or continuation or a job result still waiting to be delivered (`turnRunning`), how many background jobs are running (`backgroundJobs`), and the earliest `ctx.setTimeout` or `ctx.setInterval` deadline as an ISO 8601 timestamp (or `null`). The top-level session, which owns the async job manager, counts every agent's running jobs and pending job results, its subagents' included; a subagent's session counts only its own. It does not inspect raw JavaScript timers.
+- `pendingWork()` reports work in progress (`turnRunning`), the number of live background jobs (`backgroundJobs`), and the earliest scheduled wake as an ISO 8601 timestamp or `null` (`earliestWakeup`). The optional `unknown` list gives reasons a source could not be read. A reading with a reason is busy.
+
+   The session that owns the async job manager reports work across its actor. It counts live subagent workers, in-flight host operations and protocol requests, extension callbacks through settlement, and every live project service in the daemon's current local store. For a remote daemon without a local store it reports `unknown: ["daemon state unreadable: remote daemon"]`. Other sessions report their own work and the services they own or hold on a lease.
+
+   Raw JavaScript timers count toward the owner's scheduled wake even after `unref()`. An unmarked long interval keeps the actor busy. If a raw timer only refreshes a display or maintains a passive connection, pass its handle and the reason to `ctx.housekeeping()`. It returns the same handle so the extension can cancel it as usual.
+
+   ```ts
+   const timer = ctx.housekeeping(
+     setInterval(refreshStatusDisplay, 10_000),
+     "Only repaints the status display.",
+   );
+   ```
+
+   In-process `Bun.cron` jobs count while they are registered. `ctx.housekeeping(job, reason)` returns the same job so you can cancel it with `job.stop()` or `job[Symbol.dispose]()`. Use the global `fetch` for outgoing requests. Bun's read-only `Bun.fetch` alias, built-in functions captured before the SDK loads, and third-party native add-ons that start work outside tracked JavaScript APIs can bypass the count.
+
 - `compact(instructionsOrOptions?)`: accepts summary focus text or `CompactOptions`, including one-off `mode: "soft" | "remote" | "snapcompact"`, `onComplete`, `onError`, `suppressContinuation`, and `origin`. Pass `origin: "outside"` only when the compaction relays a person's request. An extension's own compaction leaves it unset
 - `isIdle()`, `hasPendingMessages()`, `abort()`
 - `withdrawQueued(tags, options?)` (optional): synchronously removes matching tagged input and its hidden companions from queues. It returns `{ withdrawn, taken }`. Each removed input includes its tag, queue, state, message, and companions (`admitting` entries have no message).

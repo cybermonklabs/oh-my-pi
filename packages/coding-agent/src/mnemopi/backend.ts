@@ -1,4 +1,4 @@
-import { rm } from "node:fs/promises";
+import { rm } from "@oh-my-pi/pi-utils/fs-promises";
 import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
 import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import { errorDisplayText } from "@oh-my-pi/pi-ai/error";

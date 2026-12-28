@@ -5,7 +5,7 @@
  * OSCrypt-encrypted hash that validation prefers. Both are regenerated here together with the store's super
  * authenticators over `protection.macs`, so Chrome keeps the record instead of resetting it as tampered.
  */
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 import { chromiumDeviceId } from "@oh-my-pi/pi-natives";
 import { isEnoent, isRecord } from "@oh-my-pi/pi-utils";

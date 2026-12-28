@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { constants as fsConstants } from "node:fs";
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";

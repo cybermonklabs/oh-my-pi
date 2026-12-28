@@ -10,7 +10,7 @@
  * - Any skill:// URI an MCP server advertises, when no loaded skill owns it - Reads that MCP resource
  */
 import type * as fsTypes from "node:fs";
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 import { isEnoent, logger, withTimeout } from "@oh-my-pi/pi-utils";
 import { resolveContainedPath } from "../discovery/contained-path";

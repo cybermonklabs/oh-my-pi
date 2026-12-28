@@ -1,5 +1,5 @@
 /** `/login` runs agy's own sign-in, then exports its isolated consumer grant. */
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 import type { Subprocess } from "bun";
 import * as AIError from "../../error";

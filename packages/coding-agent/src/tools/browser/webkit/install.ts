@@ -13,7 +13,7 @@
  * // ~/.o2/lib/abkit -> ~/.o2/lib/abkit-versions/0.1.2
  * await installWebKitEngine(path.join(os.homedir(), ".o2/lib/abkit"));
  */
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 import { executeShell } from "@oh-my-pi/pi-natives";
 import {

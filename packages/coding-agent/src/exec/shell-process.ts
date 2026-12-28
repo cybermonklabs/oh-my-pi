@@ -8,7 +8,7 @@
  * sources first ({@link shellMounts}): `local://` (spills included),
  * `skill://` and `attachment://`. Every other scheme is missing there.
  */
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import type { ToolTier } from "@oh-my-pi/pi-agent-core";
 import { SHELL_PROCESS_SELECTOR } from "@oh-my-pi/pi-utils";
 import { getActiveSkills } from "../extensibility/skills";

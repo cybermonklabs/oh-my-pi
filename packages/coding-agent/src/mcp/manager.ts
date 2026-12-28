@@ -9,6 +9,7 @@ import { getAgentDbPath, getProjectDir, logger, untilAborted } from "@oh-my-pi/p
 import type { EffectiveExtensionRoots, SourceMeta } from "../capability/types";
 import { invalidateCommandConfig, isCommandConfigValue, resolveConfigValue } from "../config/resolve-config-value";
 import type { CustomTool } from "../extensibility/custom-tools/types";
+import { holdActorWork, joinActorWork, runActorOperation } from "../session/actor-work";
 import type { AuthStorage } from "../session/auth-storage";
 import {
 	buildServerSpec,
@@ -300,6 +301,12 @@ export interface MCPStartupRetryPolicy {
 const DEFAULT_STARTUP_RETRY_POLICY: MCPStartupRetryPolicy = { retryBaseMs: 15_000, retryMaxMs: 5 * 60_000 };
 
 /** A pending retry must not keep the process alive. */
+/** Counts `work` as this thread's actor work under way until it settles: an MCP connect, reconnect or tool load. */
+function holdActorWorkUntil(work: Promise<unknown>): void {
+	const release = holdActorWork();
+	work.then(release, release);
+}
+
 function setUnrefTimer(fire: () => void, delayMs: number): () => void {
 	const timer = setTimeout(fire, delayMs);
 	timer.unref();
@@ -806,7 +813,7 @@ export class MCPManager implements MCPManagerApi {
 			return this.#ownerToolsRun;
 		}
 		let settled = false;
-		const run = (async () => {
+		const run = runActorOperation(async () => {
 			try {
 				// A failed call must not swallow a call queued while it ran.
 				let failure: unknown;
@@ -826,7 +833,7 @@ export class MCPManager implements MCPManagerApi {
 				settled = true;
 				this.#ownerToolsRun = undefined;
 			}
-		})();
+		});
 		// The first handler call starts synchronously above; a synchronous throw
 		// settles the run before this line, so only publish it while pending.
 		if (!settled) this.#ownerToolsRun = run;
@@ -854,30 +861,31 @@ export class MCPManager implements MCPManagerApi {
 	}
 
 	#subscribeAndTrack(name: string, connection: MCPServerConnection, uris: string[], notificationEpoch: number): void {
-		void subscribeToResources(connection, uris)
-			.then(() => {
-				const action = resolveSubscriptionPostAction(
-					this.#notificationsEnabled,
-					this.#notificationsEpoch,
-					notificationEpoch,
-				);
-				if (action === "rollback") {
-					void unsubscribeFromResources(connection, uris).catch(error => {
-						logger.debug("Failed to rollback stale MCP resource subscription", {
-							path: `mcp:${name}`,
-							error,
+		void runActorOperation(() =>
+			subscribeToResources(connection, uris)
+				.then(() => {
+					const action = resolveSubscriptionPostAction(
+						this.#notificationsEnabled,
+						this.#notificationsEpoch,
+						notificationEpoch,
+					);
+					if (action === "rollback") {
+						return unsubscribeFromResources(connection, uris).catch(error => {
+							logger.debug("Failed to rollback stale MCP resource subscription", {
+								path: `mcp:${name}`,
+								error,
+							});
 						});
-					});
-					return;
-				}
-				if (action === "ignore") {
-					return;
-				}
-				this.#subscribedResources.set(name, new Set(uris));
-			})
-			.catch(error => {
-				logger.debug("Failed to subscribe to MCP resources", { path: `mcp:${name}`, error });
-			});
+					}
+					if (action === "ignore") {
+						return;
+					}
+					this.#subscribedResources.set(name, new Set(uris));
+				})
+				.catch(error => {
+					logger.debug("Failed to subscribe to MCP resources", { path: `mcp:${name}`, error });
+				}),
+		);
 	}
 
 	setNotificationsEnabled(enabled: boolean): void {
@@ -903,7 +911,7 @@ export class MCPManager implements MCPManagerApi {
 		for (const [name, connection] of this.#connections) {
 			const uris = this.#subscribedResources.get(name);
 			if (uris && uris.size > 0) {
-				void unsubscribeFromResources(connection, Array.from(uris)).catch(error => {
+				void runActorOperation(() => unsubscribeFromResources(connection, Array.from(uris))).catch(error => {
 					logger.debug("Failed to unsubscribe MCP resources", { path: `mcp:${name}`, error });
 				});
 			}
@@ -1332,6 +1340,7 @@ export class MCPManager implements MCPManagerApi {
 					if (!retrying) release();
 				});
 			this.#startupUpdates.set(name, startupUpdate);
+			holdActorWorkUntil(startupUpdate);
 			if (config.lazy) dormantLoads.push(startupUpdate);
 		}
 
@@ -2017,6 +2026,7 @@ export class MCPManager implements MCPManagerApi {
 		// Registered as the server's reconnect: status reads `connecting`, and waiters join it.
 		const pending = attempt.catch(() => null);
 		this.#pendingReconnections.set(name, pending);
+		holdActorWorkUntil(pending);
 		try {
 			await attempt;
 		} catch (error) {
@@ -2204,6 +2214,7 @@ export class MCPManager implements MCPManagerApi {
 		// This attempt settles the startup retry armed now, whoever started it; a retry that a newer
 		// startup arms meanwhile is not this attempt's to settle.
 		const retry = this.#startupRetries.get(name);
+		const releaseWork = holdActorWork();
 		const attempt = this.#doReconnect(name, options);
 		this.#pendingReconnections.set(name, attempt);
 		let connection: MCPServerConnection | null = null;
@@ -2211,6 +2222,7 @@ export class MCPManager implements MCPManagerApi {
 			connection = await attempt;
 			return connection;
 		} finally {
+			releaseWork();
 			if (this.#pendingReconnections.get(name) === attempt) this.#pendingReconnections.delete(name);
 			if (connection) {
 				this.#forgetStartupRetry(name);
@@ -2294,8 +2306,19 @@ export class MCPManager implements MCPManagerApi {
 	#scheduleStartupRetry(name: string, delayMs: number): void {
 		this.#startupRetries.get(name)?.cancel();
 		const setTimer = this.startupRetry.setTimer ?? setUnrefTimer;
-		const cancel = setTimer(() => void this.#reconnect(name, { scheduled: true }), delayMs);
-		this.#startupRetries.set(name, { cancel, delayMs });
+		const wakeAt = Date.now() + delayMs;
+		const releaseWake = joinActorWork({ actorWork: () => ({ busy: false, backgroundJobs: 0, wakeAt }) });
+		const cancelTimer = setTimer(() => {
+			releaseWake();
+			void this.#reconnect(name, { scheduled: true });
+		}, delayMs);
+		this.#startupRetries.set(name, {
+			cancel: () => {
+				cancelTimer();
+				releaseWake();
+			},
+			delayMs,
+		});
 		logger.debug("MCP startup retry scheduled", { path: `mcp:${name}`, delayMs });
 	}
 
@@ -2433,7 +2456,7 @@ export class MCPManager implements MCPManagerApi {
 		logger.debug("MCP host link re-attached", { path: `mcp:${name}` });
 		const signal = this.#serverScopes.get(name)?.signal ?? this.#connectAbort.signal;
 		let catalog: Promise<void> = Promise.resolve();
-		const reload: Promise<void> = this.#reloadServer(name, connection, signal)
+		const reload: Promise<void> = runActorOperation(() => this.#reloadServer(name, connection, signal))
 			.then(
 				loaded => {
 					catalog = loaded.catalog;
@@ -2466,31 +2489,32 @@ export class MCPManager implements MCPManagerApi {
 			void this.reconnectServer(name);
 		};
 		// Resolve live credentials only when a request actually needs the dormant server.
-		connection.transport.onActivate = async () => {
-			if (this.#connections.get(name) !== connection) {
-				throw new Error(`Server "${name}" was disconnected during activation`);
-			}
-			const signal = this.#serverScopes.get(name)?.signal;
-			invalidateCommandValues(connection.config);
-			const resolvedConfig = await this.#resolveAuthConfig(connection.config, { signal });
-			if (this.#connections.get(name) !== connection) {
-				throw new Error(`Server "${name}" was disconnected during activation`);
-			}
-			const spec = {
-				...buildServerSpec(resolvedConfig, this.cwd),
-				catalogKey: await this.#catalogKey(connection.config, signal),
-			};
-			if (
-				connection.transport.catalogSeed !== undefined ||
-				mcpIdentity(spec) !== mcpIdentity(connection.transport.spec)
-			) {
-				await connection.transport.retarget(spec, signal);
-				// Re-attachment publishes the new catalog before reporting connected.
-				return;
-			}
-			this.#emitConnectionStatus({ type: "connected", serverName: name });
-			void this.#loadServerResourcesAndPrompts(name, connection);
-		};
+		connection.transport.onActivate = () =>
+			runActorOperation(async () => {
+				if (this.#connections.get(name) !== connection) {
+					throw new Error(`Server "${name}" was disconnected during activation`);
+				}
+				const signal = this.#serverScopes.get(name)?.signal;
+				invalidateCommandValues(connection.config);
+				const resolvedConfig = await this.#resolveAuthConfig(connection.config, { signal });
+				if (this.#connections.get(name) !== connection) {
+					throw new Error(`Server "${name}" was disconnected during activation`);
+				}
+				const spec = {
+					...buildServerSpec(resolvedConfig, this.cwd),
+					catalogKey: await this.#catalogKey(connection.config, signal),
+				};
+				if (
+					connection.transport.catalogSeed !== undefined ||
+					mcpIdentity(spec) !== mcpIdentity(connection.transport.spec)
+				) {
+					await connection.transport.retarget(spec, signal);
+					// Re-attachment publishes the new catalog before reporting connected.
+					return;
+				}
+				this.#emitConnectionStatus({ type: "connected", serverName: name });
+				void this.#loadServerResourcesAndPrompts(name, connection);
+			});
 	}
 
 	/** Establish a new connection to a server, wire handlers, load tools. */
@@ -2540,6 +2564,7 @@ export class MCPManager implements MCPManagerApi {
 	 * of blanking the catalog for a second listing.
 	 */
 	async #loadServerResourcesAndPrompts(name: string, connection: MCPServerConnection): Promise<void> {
+		using _hold = { [Symbol.dispose]: holdActorWork() };
 		if (connection.transport.cacheOnly) return;
 		if (serverSupportsResources(connection.capabilities)) {
 			try {
@@ -2987,6 +3012,24 @@ export class MCPManager implements MCPManagerApi {
 		return resolved;
 	}
 }
+
+function trackManagerMethod(target: object, name: string, descriptor: PropertyDescriptor): void {
+	if (name === "constructor" || typeof descriptor.value !== "function") return;
+	Object.defineProperty(target, name, {
+		...descriptor,
+		value: new Proxy(descriptor.value, {
+			apply(method, receiver, args) {
+				return runActorOperation(() => Reflect.apply(method, receiver, args) as unknown);
+			},
+		}),
+	});
+}
+
+// Include new public methods and those that return an existing promise without being declared async.
+for (const [name, descriptor] of Object.entries(Object.getOwnPropertyDescriptors(MCPManager.prototype))) {
+	trackManagerMethod(MCPManager.prototype, name, descriptor);
+}
+trackManagerMethod(MCPManager, "load", Object.getOwnPropertyDescriptor(MCPManager, "load")!);
 
 /**
  * Create an MCP manager and discover servers.

@@ -1,6 +1,6 @@
 import type { GrepToolDetails } from "./details/grep";
 import { earlierCalls, OBSERVED_BY } from "./earlier-calls";
-import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, stat, writeFile } from "@oh-my-pi/pi-utils/fs-promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";

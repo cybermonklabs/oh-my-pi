@@ -12,6 +12,7 @@ import {
 	Snowflake,
 	toError,
 } from "@oh-my-pi/pi-utils";
+import { housekeeping, runHostOperation } from "@oh-my-pi/pi-utils/host-work";
 import { digestStream } from "../utils/file-hash";
 import { BLOB_PREFIX, type SessionBlobSweep, type SessionBlobTier } from "./blob-store";
 import {
@@ -137,6 +138,36 @@ export interface SqlSessionStorageClient extends SqlSessionStorageTransaction {
 	 */
 	options: { adapter?: string; [key: string]: unknown };
 	end?(): Promise<void>;
+}
+
+function trackSqlQuery(executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction["unsafe"] {
+	// Bun SQL queries are lazy Promise subclasses. Awaiting starts the request on the selected connection.
+	return (query, values) => runHostOperation("SQL query", async () => await executor.unsafe(query, values));
+}
+
+function trackSqlClient(client: SqlSessionStorageClient): SqlSessionStorageClient {
+	const reserve = client.reserve?.bind(client);
+	const end = client.end?.bind(client);
+	return {
+		options: client.options,
+		unsafe: trackSqlQuery(client),
+		reserve:
+			reserve &&
+			(() =>
+				runHostOperation("SQL reserve", async () => {
+					const connection = await reserve();
+					return {
+						unsafe: trackSqlQuery(connection),
+						release: () => runHostOperation("SQL release", () => connection.release()),
+						close: () => runHostOperation("SQL close", () => connection.close()),
+					};
+				})),
+		transaction: callback =>
+			runHostOperation("SQL transaction", () =>
+				client.transaction(transaction => callback({ unsafe: trackSqlQuery(transaction) })),
+			),
+		end: end && (() => runHostOperation("SQL end", end)),
+	};
 }
 
 /** Array result returned by `Bun.SQL`, including MySQL mutation metadata. */
@@ -4211,7 +4242,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	readonly blobs: SqlBlobTier = new SqlBlobTier(this);
 
 	constructor(options: SqlSessionStorageOptions) {
-		this.#client = options.client;
+		this.#client = trackSqlClient(options.client);
 		this.#adapter = options.adapter ?? detectAdapter(options.client);
 		const table = options.table ?? DEFAULT_TABLE;
 		if (!IDENT_RE.test(table)) {
@@ -4917,7 +4948,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 
 	#startHeartbeat(): void {
 		if (this.#heartbeat) return;
-		this.#heartbeat = setInterval(() => void this.#beat(), this.#heartbeatMs);
+		this.#heartbeat = housekeeping(
+			setInterval(() => void this.#beat(), this.#heartbeatMs),
+			"The scheduled heartbeat maintains storage leases; SQL requests count once they run.",
+		);
 		this.#heartbeat.unref();
 	}
 

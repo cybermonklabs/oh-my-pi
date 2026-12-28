@@ -8,9 +8,10 @@
  * host's own environment or working directory: the command is resolved
  * against the spec's.
  */
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 import { isRecord, logger, Snowflake } from "@oh-my-pi/pi-utils";
+import { PendingRequestMap } from "@oh-my-pi/pi-utils/host-work";
 import type { ChildExit, ChildSpawn, ManagedChild, ManagedChildState } from "../../daemon/module";
 import { createMCPJsonRpcError, type MCPTransportKind, MCPTransportError, normalizeMCPTransportError } from "../errors";
 import { routeProgressNotification, withProgressToken } from "../progress";
@@ -306,7 +307,7 @@ function notConnected(): MCPTransportError {
  */
 export class StdioUpstream implements MCPTransport {
 	readonly #spec: McpStdioSpec;
-	readonly #pending = new Map<string | number, PendingRequest>();
+	readonly #pending = new PendingRequestMap<string | number, PendingRequest>("MCP stdio replies");
 	readonly #exit = Promise.withResolvers<McpUpstreamExit>();
 	#child: ManagedChild | undefined;
 	#decoder = new JsonLineDecoder();

@@ -4,9 +4,9 @@
  * board, completion/notify delivery, and persistence of all of it.
  */
 import * as fs from "node:fs";
-import * as fsp from "node:fs/promises";
+import * as fsp from "@oh-my-pi/pi-utils/fs-promises";
 // node:net only serves the TCP readiness probe of supervised services.
-import * as net from "node:net";
+import * as net from "@oh-my-pi/pi-utils/net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { killProcessFamily, Process, type PtyRunResult, PtySession, processOutputFiles } from "@oh-my-pi/pi-natives";

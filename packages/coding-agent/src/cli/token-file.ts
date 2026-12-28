@@ -2,7 +2,7 @@
  * Bearer-token file helpers shared by the auth broker and auth gateway CLIs.
  */
 import * as crypto from "node:crypto";
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 import { isEnoent } from "@oh-my-pi/pi-utils";
 
