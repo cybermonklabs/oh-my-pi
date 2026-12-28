@@ -21,6 +21,7 @@ import {
 	isSessionStoreOutage,
 	MemorySessionStorage,
 	SessionLeaseLostError,
+	type SessionStorage,
 	sessionHeaderIdInPrefix,
 	sessionLeaseId,
 	setDefaultSessionStorage,
@@ -30,10 +31,17 @@ import {
 	resolveSessionStorage,
 	SessionStorageConfigError,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage-config";
-import { localBlob, SqlSessionStorage, StoreError } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import {
+	localBlob,
+	SqlSessionStorage,
+	type SqlSessionStorageClient,
+	type SqlSessionStorageTransaction,
+	StoreError,
+} from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { getBlobsDir, getConfigRootDir, postmortem, setAgentDir, TempDir, toError } from "@oh-my-pi/pi-utils";
 import { heldDriver, heldDriverText } from "../helpers/driver-text";
 import { refusingMysql, refusingPostgres, stopRefusingServers } from "../helpers/refusing-sql-servers";
+import { reserveWrapped } from "./sql-session-lease-fixture";
 
 /** The tables of the SQLite file at `databasePath`: none until a store's open has run its DDL. */
 function sqliteTables(databasePath: string): string[] {
@@ -587,6 +595,16 @@ const POSTGRES_URL = process.env.OMP_TEST_SQL_POSTGRES_URL;
 const APPLY_YOURSELF =
 	'or apply the schema in docs/session.md ("SQL session storage") yourself and open the store with ' +
 	"createTable: false (OMP_SESSION_SQL_CREATE_TABLE=0).";
+/** The tables a start-up on an empty MySQL database makes, in the order it sends them, the kept table aside. */
+const RACED_TABLES = [
+	"omp_session_files",
+	"omp_session_files_parts",
+	"omp_session_files_blobs",
+	"omp_session_files_refs",
+	"omp_session_leases",
+	"omp_session_files_spend",
+	"omp_session_files_ids",
+];
 let refusalLogins = 0;
 
 /** What every refusal of a start-up opens with, for the DSN file at `dsnFile`. */
@@ -721,10 +739,99 @@ async function postgresLogin(): Promise<PostgresLogin> {
 	return { owner, role, url: urlWith(POSTGRES_URL ?? "", { user: role, database }), [Symbol.asyncDispose]: dispose };
 }
 
+/** The store's tables in `login`'s database, made by the server's own login (root), as another login would make them. */
+async function ownerMadeTables(login: MysqlLogin): Promise<void> {
+	const owner = new SQL(urlWith(MYSQL_URL ?? "", { database: login.database }));
+	try {
+		await (await SqlSessionStorage.create({ client: owner, claims: true })).drain();
+	} finally {
+		await owner.end();
+	}
+}
+
+/** How the server answers `statement` sent straight from the login of `url`: `ran`, or the error number it refused with. */
+async function answer(url: string, statement: string): Promise<unknown> {
+	const client = new SQL(url);
+	try {
+		await client.unsafe(statement);
+		return "ran";
+	} catch (err) {
+		return err instanceof Error && "errno" in err ? err.errno : toError(err).message;
+	} finally {
+		await client.end();
+	}
+}
+
+/** The CLI's start-up on `url`, a write of `text` to `file` through it, and what a read of `file` then gives; or the refusal. */
+async function writeAndRead(url: string, file: string, text: string): Promise<string> {
+	const dsnFile = await writeDsnFile(`${url}\n`);
+	let storage: SessionStorage;
+	try {
+		storage = await resolveSessionStorage({
+			settings: Settings.isolated(),
+			env: { OMP_SESSION_STORAGE: "sql", OMP_SESSION_SQL_DSN_FILE: dsnFile },
+		});
+	} catch (err) {
+		return toError(err).message;
+	}
+	await storage.writeText(file, text);
+	const read = await storage.readText(file);
+	if (storage instanceof SqlSessionStorage) await storage.drain();
+	return read;
+}
+
+/** A meeting of `count` callers, each held until the last of them arrives, or until `release()`. */
+interface Meeting {
+	arrive(): Promise<void>;
+	/** Let every caller go, those to come too: when one caller ends without arriving, the others are not held. */
+	release(): void;
+}
+
+function meeting(count: number): Meeting {
+	let arrived = 0;
+	const all = Promise.withResolvers<void>();
+	return {
+		arrive() {
+			if (++arrived === count) all.resolve();
+			return all.promise;
+		},
+		release: () => all.resolve(),
+	};
+}
+
+/**
+ * `client`, which records in `made` the table of each `CREATE TABLE` it sends, in a transaction or not, and holds
+ * the first one at `meet`: two start-ups so held have each made their look for the tables before either makes one.
+ */
+function meetingAtCreate(client: SqlSessionStorageClient, meet: Meeting, made: string[]): SqlSessionStorageClient {
+	let met = false;
+	const exec = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+		async unsafe(query, values) {
+			const table = /^CREATE TABLE IF NOT EXISTS (?:\w+\.)?[`"]?(\w+)/.exec(query)?.[1];
+			if (table !== undefined) {
+				made.push(table);
+				if (!met) {
+					met = true;
+					await meet.arrive();
+				}
+			}
+			return executor.unsafe(query, values);
+		},
+	});
+	return {
+		options: client.options,
+		unsafe: (query, values) => exec(client).unsafe(query, values),
+		transaction: callback => client.transaction(transaction => callback(exec(transaction))),
+		end: () => client.end?.() ?? Promise.resolve(),
+		...reserveWrapped(client, exec),
+	};
+}
+
 // What an operator reads when start-up refuses on a real server: each refusal names its own cause, by the
-// driver's code, the SQLSTATE and MySQL's error number (MySQL sends all four MySQL refusals here under 42000),
-// and a refusal to make a table names the table and what to do. None shows the server's own sentence, which
-// names the login; each row reads that sentence from where the refusal keeps it, as the control.
+// driver's code, the SQLSTATE and MySQL's error number (MySQL sends the MySQL refusals here under 42000), and a
+// refusal to make a table or add a column names the table, the column and what to do. None shows the server's own
+// sentence, which names the login; each row reads that sentence from where the refusal keeps it, as the control.
+// A start-up with nothing to make opens, on MySQL too, whose login may then lack CREATE.
 describe("a start-up refusal on a real server names its cause, and for a table it may not make, what to do", () => {
 	it.skipIf(!MYSQL_URL)(
 		"MySQL, an unknown database: error 1049",
@@ -787,35 +894,138 @@ describe("a start-up refusal on a real server names its cause, and for a table i
 	);
 
 	it.skipIf(!MYSQL_URL)(
-		"MySQL, a login that may not CREATE, on tables another login made: error 1142, the table, and what to do",
+		"MySQL, a login without CREATE, on tables another login made: it opens, and a write and a read go through",
 		async () => {
 			await using login = await mysqlLogin();
-			const owner = new SQL(urlWith(MYSQL_URL ?? "", { database: login.database }));
-			try {
-				await (await SqlSessionStorage.create({ client: owner, claims: true })).drain();
-			} finally {
-				await owner.end();
-			}
+			await ownerMadeTables(login);
+			await login.admin.unsafe(`GRANT SELECT, INSERT, UPDATE, DELETE ON ${login.database}.* TO ${login.account}`);
+			const file = "/sessions/p/no-create.jsonl";
+			const text = "a line a login without CREATE wrote\n";
+			const read = await writeAndRead(login.url, file, text);
+			const [row] = (await login.admin.unsafe(
+				`SELECT byte_len FROM ${login.database}.omp_session_files WHERE path = ?`,
+				[file],
+			)) as Array<{ byte_len: number | bigint | string }>;
+			expect({
+				// The control on the case: the server refuses this login a CREATE TABLE even of a table that is
+				// there, so a start-up that sent one for any of the store's tables would be refused.
+				create: await answer(
+					login.url,
+					"CREATE TABLE IF NOT EXISTS omp_session_files (path VARCHAR(512) NOT NULL PRIMARY KEY)",
+				),
+				read,
+				stored: row === undefined ? undefined : Number(row.byte_len),
+			}).toEqual({ create: 1142, read: text, stored: Buffer.byteLength(text) });
+		},
+		60_000,
+	);
+
+	it.skipIf(!MYSQL_URL)(
+		"MySQL, a login without CREATE, on tables another login made but one: error 1142, that table, and what to do",
+		async () => {
+			await using login = await mysqlLogin();
+			await ownerMadeTables(login);
+			await login.admin.unsafe(`DROP TABLE ${login.database}.omp_session_files_parts`);
 			await login.admin.unsafe(`GRANT SELECT, INSERT, UPDATE, DELETE ON ${login.database}.* TO ${login.account}`);
 			const { dsnFile, error } = await refusedStartUp(login.url);
 			const text = clientText(error);
+			// The first remedy it names: with CREATE on the database, the same start-up makes that table and opens.
+			await login.admin.unsafe(`GRANT CREATE ON ${login.database}.* TO ${login.account}`);
 			expect({
 				message: error.message,
 				names: text.includes(login.user),
 				...shows(error, text),
-				// The first remedy it names: with OMP_SESSION_SQL_CREATE_TABLE=0, the same start-up opens.
-				remedied: await startUp(login.url, { OMP_SESSION_SQL_CREATE_TABLE: "0" }),
+				remedied: await startUp(login.url),
 			}).toEqual({
 				message:
-					`${opening(dsnFile)} (ERR_MYSQL_SERVER_ERROR 42000 1142): SqlSessionStorage: table omp_session_files ` +
-					"exists, but the store's login may not create it, and MySQL asks for that privilege even when the " +
-					"table exists. Open the store with createTable: false (OMP_SESSION_SQL_CREATE_TABLE=0) to use the " +
-					"tables as they are, or grant the login CREATE on the database the connection string names.",
+					`${opening(dsnFile)} (ERR_MYSQL_SERVER_ERROR 42000 1142): SqlSessionStorage: the store's login ` +
+					"may not create table omp_session_files_parts. Grant it CREATE on the database the connection " +
+					`string names, ${APPLY_YOURSELF}`,
 				names: true,
 				inMessage: false,
 				printed: false,
 				remedied: "opened",
 			});
+		},
+		60_000,
+	);
+
+	it.skipIf(!MYSQL_URL)(
+		"MySQL, a login without ALTER, on tables another login made, the session table without a column: error 1142, the table, the column, and what to do",
+		async () => {
+			await using login = await mysqlLogin();
+			await ownerMadeTables(login);
+			await login.admin.unsafe(`ALTER TABLE ${login.database}.omp_session_files DROP COLUMN title`);
+			await login.admin.unsafe(`GRANT SELECT, INSERT, UPDATE, DELETE ON ${login.database}.* TO ${login.account}`);
+			const { dsnFile, error } = await refusedStartUp(login.url);
+			const text = clientText(error);
+			// The first remedy it names: with ALTER on that table, the same start-up adds the column and opens.
+			await login.admin.unsafe(`GRANT ALTER ON ${login.database}.omp_session_files TO ${login.account}`);
+			expect({
+				message: error.message,
+				names: text.includes(login.user),
+				...shows(error, text),
+				remedied: await startUp(login.url),
+			}).toEqual({
+				message:
+					`${opening(dsnFile)} (ERR_MYSQL_SERVER_ERROR 42000 1142): SqlSessionStorage: table omp_session_files ` +
+					"has no column title, which the store adds at start-up, and the store's login may not alter the " +
+					"table. Grant it ALTER on table omp_session_files, or add it yourself as the schema in " +
+					'docs/session.md ("SQL session storage") gives it.',
+				names: true,
+				inMessage: false,
+				printed: false,
+				remedied: "opened",
+			});
+		},
+		60_000,
+	);
+
+	it.skipIf(!MYSQL_URL)(
+		"MySQL, two start-ups that may CREATE, held at their first CREATE TABLE on an empty database until both looked: both make every table, and both open",
+		async () => {
+			await using login = await mysqlLogin();
+			const url = urlWith(MYSQL_URL ?? "", { database: login.database });
+			const meet = meeting(2);
+			const made: [string[], string[]] = [[], []];
+			const clients = [new SQL(url), new SQL(url)];
+			const stores: SqlSessionStorage[] = [];
+			try {
+				const opened = await Promise.allSettled(
+					clients.map((client, n) =>
+						// One that ends without reaching its CREATE TABLE lets the other go, so neither is held.
+						SqlSessionStorage.create({
+							client: meetingAtCreate(client, meet, made[n] ?? []),
+							claims: true,
+						}).finally(() => meet.release()),
+					),
+				);
+				for (const result of opened) if (result.status === "fulfilled") stores.push(result.value);
+				const file = "/sessions/p/raced.jsonl";
+				const text = "a line written after the race\n";
+				const [first, second] = stores;
+				await first?.writeText(file, text);
+				await second?.refresh();
+				expect({
+					opened: opened.map(result =>
+						result.status === "fulfilled" ? "opened" : toError(result.reason).message,
+					),
+					// The kept table is made after the store's other checks, so whether the second start-up still
+					// finds it missing then is not this row's question.
+					made: made.map(tables => tables.filter(table => !table.endsWith("_kept"))),
+					read: await second?.readText(file),
+				}).toEqual({
+					opened: ["opened", "opened"],
+					made: [RACED_TABLES, RACED_TABLES],
+					read: text,
+				});
+			} finally {
+				for (const store of stores) {
+					await store.releaseHeldClaims?.();
+					await store.drain().catch(() => undefined);
+				}
+				for (const client of clients) await client.end();
+			}
 		},
 		60_000,
 	);
@@ -846,6 +1056,41 @@ describe("a start-up refusal on a real server names its cause, and for a table i
 					'omp_session_files_refs and omp_session_leases in schema "public". Grant it CREATE on that schema, ' +
 					APPLY_YOURSELF,
 				client: "permission denied for schema public",
+				inMessage: false,
+				printed: false,
+				remedied: "opened",
+			});
+		},
+		60_000,
+	);
+
+	it.skipIf(!POSTGRES_URL)(
+		"PostgreSQL, a login that does not own the tables, the session table without a column: SQLSTATE 42501, the table, the column, and what to do",
+		async () => {
+			await using login = await postgresLogin();
+			// The tables, made by their owner (the test's own login), who drops a column and grants the rows.
+			await (await SqlSessionStorage.create({ client: login.owner, claims: true })).drain();
+			await login.owner.unsafe("ALTER TABLE omp_session_files DROP COLUMN title");
+			await login.owner.unsafe(
+				"GRANT SELECT, INSERT, UPDATE, DELETE ON omp_session_files, omp_session_files_parts, " +
+					`omp_session_files_blobs, omp_session_files_refs, omp_session_files_ids, omp_session_leases TO ${login.role}`,
+			);
+			const { dsnFile, error } = await refusedStartUp(login.url);
+			const text = clientText(error);
+			// The first remedy it names: once the owner adds the column, the same start-up opens.
+			await login.owner.unsafe("ALTER TABLE omp_session_files ADD COLUMN title TEXT");
+			expect({
+				message: error.message,
+				client: text,
+				...shows(error, text),
+				remedied: await startUp(login.url),
+			}).toEqual({
+				message:
+					`${opening(dsnFile)} (ERR_POSTGRES_SERVER_ERROR 42501): SqlSessionStorage: table omp_session_files ` +
+					"has no column title, which the store adds at start-up, and only the table's owner may add it. Add " +
+					'it as its owner, as the schema in docs/session.md ("SQL session storage") gives it, or open the ' +
+					"store as the table's owner.",
+				client: "must be owner of table omp_session_files",
 				inMessage: false,
 				printed: false,
 				remedied: "opened",

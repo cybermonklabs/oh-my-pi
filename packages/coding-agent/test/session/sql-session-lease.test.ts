@@ -1473,9 +1473,9 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				const ids = `${db.table}_ids`;
 				const options = " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin";
 				// Another user makes the six tables and their indexes from docs/session.md, the id table with its
-				// session_id index among them; this user gets row access and CREATE on each, which
-				// `CREATE TABLE IF NOT EXISTS` needs even on a table that exists, and neither ALTER nor INDEX, so the
-				// server refuses any statement that needs one.
+				// session_id index among them; this user gets row access and CREATE on each, and neither ALTER nor
+				// INDEX, so the server refuses any statement that needs one. (Start-up looks first and sends a
+				// table that is there no CREATE TABLE, but for the id table, whose statement it sends anyway.)
 				for (const statement of [
 					`CREATE TABLE ${db.table} (path VARCHAR(512) NOT NULL PRIMARY KEY, content LONGTEXT NOT NULL, ` +
 						"mtime_ms BIGINT NOT NULL, title TEXT NULL, title_source VARCHAR(16) NULL, " +
@@ -1548,9 +1548,11 @@ function ownerMadeSchemaClient(adapter: "postgres" | "mysql", sent: string[]): S
 	const idColumns = ["path", "session_id"].map(column_name => ({ column_name }));
 	const answer = (sql: string, values?: unknown[]): SqlSessionStorageResult => {
 		if (sql.includes(" AS column_name FROM ")) return String(values?.[0]).endsWith("_ids") ? idColumns : columns;
-		// Every table is there, so PostgreSQL's start-up makes none.
+		// Every table is there, so start-up makes none: PostgreSQL's look, then MySQL's.
 		if (sql.startsWith("SELECT pg_catalog.to_regclass("))
 			return [{ session: true, parts: true, lease: true, blobs: true, refs: true, ids: true }];
+		if (sql.startsWith("SELECT EXISTS (SELECT 1 FROM information_schema.TABLES "))
+			return [{ session: 1, parts: 1, lease: 1, blobs: 1, refs: 1, ids: 1, spend: 1 }];
 		if (sql === "SELECT VERSION() AS version") return [{ version: "8.4.13" }];
 		// MySQL: the blob, reference and id tables' keys, and the id table's index, as docs/session.md gives them.
 		if (sql.includes("information_schema.KEY_COLUMN_USAGE")) {
@@ -1625,6 +1627,8 @@ const NON_OWNER_STARTUP: readonly RegExp[] = [
 	/^SELECT EXISTS \(SELECT FROM pg_catalog\.pg_index i JOIN pg_catalog\.pg_attribute a ON a\.attrelid = i\.indrelid AND a\.attnum = i\.indkey\[0\] JOIN pg_catalog\.pg_class c ON c\.oid = i\.indexrelid JOIN pg_catalog\.pg_am m ON m\.oid = c\.relam JOIN pg_catalog\.pg_opclass o ON o\.oid = i\.indclass\[0\] WHERE i\.indrelid = pg_catalog\.to_regclass\((\$1| \$omp\$[^$]*\$omp\$ )\) AND i\.indexprs IS NULL AND i\.indpred IS NULL AND i\.indisvalid AND a\.attname = 'path' AND m\.amname = 'btree' AND o\.opcdefault AND i\.indcollation\[0\] = 'pg_catalog\."C"'::pg_catalog\.regcollation\) AS indexed$/,
 	// PostgreSQL: what this login may make of the id table, read before it would make any.
 	/^SELECT pg_catalog\.has_schema_privilege\(\$1, 'CREATE'\) AS can_create, /,
+	// MySQL: which of the store's tables are there, read before it would make any.
+	/^SELECT EXISTS \(SELECT 1 FROM information_schema\.TABLES WHERE TABLE_SCHEMA = DATABASE\(\) AND TABLE_NAME = \?\) AS `session`, /,
 	// MySQL: the blob and reference tables' keys, and statements that change no row and need one privilege each.
 	/^SELECT COLUMN_NAME AS name FROM information_schema\.KEY_COLUMN_USAGE /,
 	// MySQL: the id table's indexes led by session_id.
@@ -1651,10 +1655,12 @@ describe("SqlSessionStorage start-up on tables another login made", () => {
 			expect(
 				sent.filter(sql => !NON_OWNER_OPENINGS.has(sql) && !NON_OWNER_STARTUP.some(allowed => allowed.test(sql))),
 			).toEqual([]);
-			// PostgreSQL looks first and makes nothing that is there; MySQL runs its no-op creates: the five tables, as
-			// before, the spend table and the id table.
-			expect(sent.filter(sql => sql.startsWith("CREATE TABLE IF NOT EXISTS "))).toHaveLength(
-				adapter === "postgres" ? 0 : 7,
+			// Both look first and make nothing that is there; MySQL still sends the id table's no-op create, whose
+			// refusal for want of CREATE leaves it the id table that is there.
+			expect(sent.filter(sql => sql.startsWith("CREATE TABLE IF NOT EXISTS "))).toEqual(
+				adapter === "postgres"
+					? []
+					: [expect.stringMatching(/^CREATE TABLE IF NOT EXISTS omp_session_files_ids \(/)],
 			);
 		});
 	}
