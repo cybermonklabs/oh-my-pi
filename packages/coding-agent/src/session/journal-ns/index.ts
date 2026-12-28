@@ -22,7 +22,16 @@ export {
 	tryWithGates,
 	withGatesRetrying,
 } from "./gates";
-export { type ClassifiedEntry, classifyEntry, classifyName, type EntryKind, isProtected, NS_DIR } from "./names";
+export { checkLocalRootUnit, copyLocalRootUnit } from "./local-root";
+export {
+	type ClassifiedEntry,
+	classifyEntry,
+	classifyName,
+	type EntryKind,
+	isProtected,
+	LOCAL_ROOT_FOLDER,
+	NS_DIR,
+} from "./names";
 export type { FileIdentity } from "./native";
 export { type ByteProof, extendProof, PROOF_BLOCK_BYTES, proofOfBytes, proofOfFile, sameProof } from "./proof";
 export {

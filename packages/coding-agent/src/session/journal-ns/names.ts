@@ -4,7 +4,7 @@
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { errorCode, ioRefusal, type NsRefusal } from "./errors";
+import { errorCode, ioRefusal, isRefusal, type NsRefusal } from "./errors";
 
 export type EntryKind =
 	| "journal"
@@ -20,6 +20,8 @@ export type EntryKind =
 	| "compat-lock"
 	| "ns-metadata"
 	| "artifact-dir"
+	/** A real directory named `local` in an artifact directory: the `local://` folder, one opaque unit (D.2). */
+	| "local-root"
 	| "ordinary";
 
 export interface ClassifiedEntry {
@@ -32,6 +34,12 @@ export type NamePolicy = "exact" | "ascii-fold";
 
 /** The reserved metadata directory inside every physical directory the module protects. */
 export const NS_DIR = ".omp-ns";
+
+/**
+ * The `local://` root folder of an artifact directory: `session/artifacts-dir-entries.ts` `LOCAL_ROOT_DIR`, kept
+ * here so the module imports no session code. A names row pins the two equal.
+ */
+export const LOCAL_ROOT_FOLDER = "local";
 
 /** A path inside `dir`'s reserved metadata directory. */
 export function nsPath(dir: string, ...parts: string[]): string {
@@ -98,8 +106,22 @@ export function asciiFold(name: string): string {
 	return name.replace(/[A-Z]/g, letter => String.fromCharCode(letter.charCodeAt(0) + 32));
 }
 
-function sameName(a: string, b: string, policy: NamePolicy): boolean {
+export function sameName(a: string, b: string, policy: NamePolicy): boolean {
 	return policy === "exact" ? a === b : asciiFold(a) === asciiFold(b);
+}
+
+/** True for the kinds of the journal family: a name with a stem (every kind a name alone can give, but ordinary). */
+export function isFamilyKind(kind: EntryKind): boolean {
+	return kind !== "ordinary" && kind !== "ns-metadata" && kind !== "artifact-dir" && kind !== "local-root";
+}
+
+/** True when `name`, as spelled or ASCII-folded, is a journal-family name whose stem folds to `local` (D.2). */
+export function isLocalStemName(name: string): boolean {
+	for (const spelling of [name, asciiFold(name)]) {
+		const { kind, stem } = classifyName(spelling);
+		if (isFamilyKind(kind) && stem !== undefined && asciiFold(stem) === LOCAL_ROOT_FOLDER) return true;
+	}
+	return false;
 }
 
 /** The stem of a registered custom journal: its name without `.jsonl`, else without its last extension. */
@@ -165,8 +187,9 @@ export function readNameRegistry(dir: string): NameRegistry | undefined | NsRefu
 
 /**
  * Classify the entry `name` of `dir` by its name, the directory's registry (custom journals, name policy) and
- * `lstat`: a directory beside a journal or archive of the same stem is that journal's artifact directory. An absent
- * entry is classified by its name. An unreadable registry or entry is a refusal.
+ * `lstat`: a directory beside a journal or archive of the same stem is that journal's artifact directory, and a real
+ * directory named `local` in an artifact directory is its local root. An absent entry is classified by its name. An
+ * unreadable registry or entry is a refusal, and so is every entry at or under a local root (D.2: one opaque unit).
  */
 export function classifyEntry(dir: string, name: string): ClassifiedEntry | NsRefusal {
 	const registry = readNameRegistry(dir);
@@ -181,6 +204,18 @@ export function classifyEntryWith(
 	policy: NamePolicy,
 	customJournals: readonly string[],
 ): ClassifiedEntry | NsRefusal {
+	const unit = localRootRefusal(dir, path.join(dir, name));
+	if (unit) return unit;
+	return classifyInDirectory(dir, name, policy, customJournals);
+}
+
+/** {@link classifyEntryWith} without the at-or-under check: the local-root rule itself, applied to one entry. */
+function classifyInDirectory(
+	dir: string,
+	name: string,
+	policy: NamePolicy,
+	customJournals: readonly string[],
+): ClassifiedEntry | NsRefusal {
 	const byName = classifyNameUnder(name, policy, customJournals);
 	if (byName.kind !== "ordinary") return byName;
 	const entryPath = path.join(dir, name);
@@ -189,6 +224,11 @@ export function classifyEntryWith(
 		stat = fs.lstatSync(entryPath, { throwIfNoEntry: false });
 	} catch (error) {
 		return ioRefusal(entryPath, error);
+	}
+	if (stat?.isDirectory() && sameName(name, LOCAL_ROOT_FOLDER, policy)) {
+		const owned = isArtifactDirectory(dir);
+		if (isRefusal(owned)) return owned;
+		if (owned) return { kind: "local-root" };
 	}
 	if (!stat?.isDirectory()) return byName;
 	const owners = [`${name}.jsonl`, `${name}.jsonl.gz`];
@@ -202,6 +242,58 @@ export function classifyEntryWith(
 		}
 	}
 	return byName;
+}
+
+/** True when `dir` classifies `artifact-dir` in its parent, under the parent's registry. */
+function isArtifactDirectory(dir: string): boolean | NsRefusal {
+	const parent = path.dirname(dir);
+	if (parent === dir) return false;
+	const registry = readNameRegistry(parent);
+	if (registry !== undefined && "kind" in registry) return registry;
+	const policy = registry?.namePolicy ?? "exact";
+	const entry = classifyInDirectory(parent, path.basename(dir), policy, registry?.customJournals ?? []);
+	return isRefusal(entry) ? entry : entry.kind === "artifact-dir";
+}
+
+/** The physical path of `dir`, or of its nearest existing ancestor when `dir` does not exist. */
+function physicalPath(dir: string): string | NsRefusal {
+	for (let current = path.resolve(dir); ; current = path.dirname(current)) {
+		try {
+			return fs.realpathSync(current);
+		} catch (error) {
+			const code = errorCode(error);
+			if ((code !== "ENOENT" && code !== "ENOTDIR") || path.dirname(current) === current) {
+				return ioRefusal(current, error);
+			}
+		}
+	}
+}
+
+/**
+ * The local root `dir` is, or lies under (D.2): `dir`'s physical path, walked upward, each component tested by the
+ * local-root rule under the policy of the directory that holds it. `undefined` when there is none.
+ */
+export function localRootAtOrAbove(dir: string): string | undefined | NsRefusal {
+	const physical = physicalPath(dir);
+	if (isRefusal(physical)) return physical;
+	for (let current = physical; path.dirname(current) !== current; current = path.dirname(current)) {
+		const name = path.basename(current);
+		if (asciiFold(name) !== LOCAL_ROOT_FOLDER) continue;
+		const holder = path.dirname(current);
+		const registry = readNameRegistry(holder);
+		if (registry !== undefined && "kind" in registry) return registry;
+		const entry = classifyInDirectory(holder, name, registry?.namePolicy ?? "exact", registry?.customJournals ?? []);
+		if (isRefusal(entry)) return entry;
+		if (entry.kind === "local-root") return current;
+	}
+	return undefined;
+}
+
+/** `protected` `local-root` for `refusalPath` when `dir` is, or lies under, a local root (D.2). */
+export function localRootRefusal(dir: string, refusalPath: string): NsRefusal | undefined {
+	const root = localRootAtOrAbove(dir);
+	if (root === undefined) return undefined;
+	return typeof root === "string" ? { kind: "protected", path: refusalPath, entry: "local-root" } : root;
 }
 
 /** Characters no name under `ascii-fold` may hold: path separators, a stream separator and Windows-reserved ones. */

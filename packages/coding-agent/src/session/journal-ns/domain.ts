@@ -11,7 +11,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { activeAnchor, type ReservationBinding } from "./anchor";
 import { errorCode, ioRefusal, isRefusal, type NsRefusal } from "./errors";
-import { type NamePolicy, NS_DIR, nsPath } from "./names";
+import { localRootRefusal, type NamePolicy, NS_DIR, nsPath } from "./names";
 import { type FileIdentity, journalNsNative, type NsDirectoryHandle } from "./native";
 
 export type DirRole = "sessions" | "archive" | "replicas" | "export" | "download-staging" | "reservations";
@@ -247,11 +247,13 @@ function probeNamePolicy(dir: string): NamePolicy {
 /**
  * Create `dir` (its parent must exist) and make it a ready domain under its own gate: `.omp-ns/` (mode 0o700) with its
  * subdirectories, an empty allocation log and a registry naming the directory's identity, its probed name policy and
- * the activated reservation anchor. An existing directory is `occupied` and is not initialized. Without a usable,
- * activated anchor nothing is created.
+ * the activated reservation anchor. An existing directory is `occupied` and is not initialized. A directory inside a
+ * local root is `protected` `local-root` (D.2). Without a usable, activated anchor nothing is created.
  */
 export function createInitializedDirectory(dir: string, role: DirRole, mode = 0o777): DomainStatus | NsRefusal {
 	const abs = path.resolve(dir);
+	const unit = localRootRefusal(path.dirname(abs), abs);
+	if (unit) return unit;
 	const anchor = activeAnchor();
 	if ("kind" in anchor) return anchor;
 	try {
@@ -443,6 +445,40 @@ export function readAllocationLog(log: AllocationLog): AllocationView | NsRefusa
 		const refusal = readAllocationTail(log.dir, cache, fd, Number(stat.size));
 		if (refusal) return refusal;
 		return { log, slots: cache.slots };
+	} finally {
+		fs.closeSync(fd);
+	}
+}
+
+/**
+ * The slot keys of `log`'s complete lines, from one read without its gate (a scan outside every commit that covers the
+ * directory): bytes after the last newline are a write in progress and are not read. More than `limit` lines, an
+ * unreadable line or a substituted log is `lock-domain-unavailable`.
+ */
+export function readCompleteSlotKeys(log: AllocationLog, limit: number): readonly string[] | NsRefusal {
+	let fd: number;
+	try {
+		fd = fs.openSync(log.path, fs.constants.O_RDONLY | O_NOFOLLOW);
+	} catch (error) {
+		return unavailable(log.dir, `the allocation log cannot be opened: ${errorCode(error) ?? "error"}`);
+	}
+	try {
+		if (!sameIdentity(identityOfStat(fs.fstatSync(fd, { bigint: true })), log.identity)) {
+			return unavailable(log.dir, "the allocation log is not the registered one");
+		}
+		const text = fs.readFileSync(fd, "utf8");
+		const complete = text.slice(0, text.lastIndexOf("\n") + 1);
+		const lines = complete === "" ? [] : complete.slice(0, -1).split("\n");
+		if (lines.length > limit) return unavailable(log.dir, "the allocation log is too long to read in this walk");
+		const keys: string[] = [];
+		for (const line of lines) {
+			const record = parseSlotLine(line);
+			if (!record) return unavailable(log.dir, "the allocation log holds an unreadable line");
+			keys.push(record.slotKey);
+		}
+		return keys;
+	} catch (error) {
+		return ioRefusal(log.path, error);
 	} finally {
 		fs.closeSync(fd);
 	}

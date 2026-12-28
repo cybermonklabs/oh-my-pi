@@ -28,7 +28,11 @@ import {
 	classifyEntryWith,
 	classifyName,
 	type EntryKind,
+	isFamilyKind,
+	isLocalStemName,
 	isProtected,
+	LOCAL_ROOT_FOLDER,
+	localRootRefusal,
 	NS_DIR,
 	slotKeyFor,
 } from "./names";
@@ -104,7 +108,9 @@ function mutationRefusal(dir: string, { status, registry }: LoadedDomain): NsRef
  * Resolve `path` to its family in its physical parent directory. `"read"` resolves in any domain state.
  * `"mutate"` requires a ready domain whose reservation anchor matches, a name the directory's policy maps to one
  * slot, and a provable leaf alias (a dangling or unprovable one refuses); a path inside `.omp-ns/` is `protected`.
- * Every other entry kind resolves: the primitives that publish, replace or retire enforce protection. Takes no lock.
+ * A path at or under a local root is `protected` `local-root` for both purposes, and a local-stem name refuses for
+ * `"mutate"` ({@link localStemRefusal}). Every other entry kind resolves: the primitives that publish, replace or
+ * retire enforce protection. Takes no lock.
  */
 export function resolveFamily(target: string, purpose: "read" | "mutate"): FamilyRef | NsRefusal {
 	const abs = path.resolve(target);
@@ -117,18 +123,21 @@ export function resolveFamily(target: string, purpose: "read" | "mutate"): Famil
 	if (isRefusal(opened)) return opened;
 	const { identity: dirIdentity, loaded } = opened;
 	const { registry } = loaded;
-	if (purpose === "mutate") {
-		const refusal = mutationRefusal(dir, loaded);
-		if (refusal) return refusal;
-	}
 	const policy = registry?.namePolicy ?? "exact";
-	const slotKey = slotKeyFor(name, policy, abs);
-	if (typeof slotKey !== "string") return slotKey;
 	const entry: ClassifiedEntry | NsRefusal = metadata
 		? { kind: "ns-metadata" }
 		: classifyEntryWith(dir, name, policy, registry?.customJournals ?? []);
 	if (isRefusal(entry)) return entry;
 	if (purpose === "mutate") {
+		const refusal = mutationRefusal(dir, loaded);
+		if (refusal) return refusal;
+	}
+	const slotKey = slotKeyFor(name, policy, abs);
+	if (typeof slotKey !== "string") return slotKey;
+	const stem = entry.stem ?? name;
+	if (purpose === "mutate") {
+		const local = localStemRefusal(abs, dir, entry.kind, stem);
+		if (local) return local;
 		let leaf: fs.Stats | undefined;
 		try {
 			leaf = fs.lstatSync(abs, { throwIfNoEntry: false });
@@ -143,7 +152,52 @@ export function resolveFamily(target: string, purpose: "read" | "mutate"): Famil
 			}
 		}
 	}
-	return { __brand: "FamilyRef", path: abs, dir, dirIdentity, stem: entry.stem ?? name, entry: entry.kind, slotKey };
+	return { __brand: "FamilyRef", path: abs, dir, dirIdentity, stem, entry: entry.kind, slotKey };
+}
+
+/** True when the nearest initialized ancestor of `dir`'s physical path is a ready domain; false when there is none. */
+function readyAbove(dir: string): boolean | NsRefusal {
+	let physical: string;
+	try {
+		physical = fs.realpathSync(dir);
+	} catch (error) {
+		return ioRefusal(dir, error);
+	}
+	for (let parent = path.dirname(physical); ; parent = path.dirname(parent)) {
+		const opened = openDomain(parent);
+		if (isRefusal(opened)) return opened;
+		const { status } = opened.loaded;
+		if (status.state !== "uninitialized") return status.state === "ready" && !status.problem;
+		if (path.dirname(parent) === parent) return false;
+	}
+}
+
+/**
+ * D.2 "Local-stem names in an artifact directory": a journal-family name whose stem folds to `local`, in a directory
+ * whose nearest initialized ancestor is a ready domain, cannot be published. `protected` while no local-stem entry is
+ * present there; `needs-recovery` naming the present ones otherwise (a legacy child named `local`). By name and the
+ * ancestor's state only: no owner check and no gate of the parent. `resolveFamily` for `"mutate"` and `publishAbsent`
+ * under its gates both apply it.
+ */
+export function localStemRefusal(file: string, dir: string, kind: EntryKind, stem: string): NsRefusal | undefined {
+	if (!isFamilyKind(kind) || asciiFold(stem) !== LOCAL_ROOT_FOLDER) return undefined;
+	const ready = readyAbove(dir);
+	if (isRefusal(ready)) return ready;
+	if (!ready) return undefined;
+	let names: string[];
+	try {
+		names = fs.readdirSync(dir);
+	} catch (error) {
+		return ioRefusal(dir, error);
+	}
+	const present = names.filter(isLocalStemName).map(entry => path.join(dir, entry));
+	if (present.length === 0) return { kind: "protected", path: file, entry: kind };
+	return {
+		kind: "needs-recovery",
+		path: file,
+		reason: "a legacy local-stem entry of this directory claims its local:// folder",
+		evidence: present.sort(),
+	};
 }
 
 /** The nearest initialized ancestor a gate-only ref was resolved under: rechecked under the gate. */
@@ -190,11 +244,13 @@ function protectedEntry(dir: string): string | undefined | NsRefusal {
  * ready domain whose reservation anchor matches), or resolves an uninitialized directory as a gate-only ref when its
  * nearest initialized ancestor is such a domain and a listing of it holds no protected entry (an uninitialized
  * directory holds no module state, and no journal can be published into it). A directory inside `.omp-ns` is
- * `protected`. Takes no lock.
+ * `protected`; so is a local root or a directory under one (`local-root`, both purposes). Takes no lock.
  */
 export function resolveDirectory(dir: string, purpose: "read" | "mutate"): DirectoryRef | NsRefusal {
 	const abs = path.resolve(dir);
 	if (purpose === "mutate" && inMetadata(abs)) return { kind: "protected", path: abs, entry: "ns-metadata" };
+	const unit = localRootRefusal(abs, abs);
+	if (unit) return unit;
 	const opened = openDomain(abs);
 	if (isRefusal(opened)) return opened;
 	const ref = (gateOnly: boolean): DirectoryRef => ({
@@ -490,4 +546,16 @@ export function domainUnderGate(token: GateToken, target: GateTarget): GatedDoma
 	const domain = state?.valid ? state.domains.get(identityKey(target.dirIdentity)) : undefined;
 	if (!domain) throw new JournalNsUsageError(`the gate token holds no ready domain for ${gateDirOf(target)}`);
 	return domain;
+}
+
+/**
+ * Whether the live `token` covers the directory with `identity`: `undefined` when it does not, else the ready domain
+ * it read there under the gate (none for a gate-only directory).
+ */
+export function tokenDomainOf(token: GateToken, identity: FileIdentity): { readonly domain?: GatedDomain } | undefined {
+	const state = tokenStates.get(token);
+	const key = identityKey(identity);
+	if (!state?.valid || !state.covered.has(key)) return undefined;
+	const domain = state.domains.get(key);
+	return domain ? { domain } : {};
 }

@@ -39,9 +39,30 @@ import {
 } from "./decision";
 import { fsyncDirectory, type GatedDomain, identityOfStat, O_NOFOLLOW, type SlotRecord, sameIdentity } from "./domain";
 import { errorCode, ioRefusal, isRefusal, JournalNsUsageError, type NsRefusal } from "./errors";
-import { domainUnderGate, type FamilyRef, type GateToken, gateCovers, resolveFamily, withGatesRetrying } from "./gates";
+import {
+	domainUnderGate,
+	type FamilyRef,
+	type GateToken,
+	gateCovers,
+	localStemRefusal,
+	resolveFamily,
+	withGatesRetrying,
+} from "./gates";
 import { journalNsHooks } from "./hooks";
-import { classifyName, type EntryKind, isProtected, NS_DIR, slotKeyFor } from "./names";
+import { checkLocalRootUnit } from "./local-root";
+import {
+	asciiFold,
+	classifyName,
+	type EntryKind,
+	isProtected,
+	LOCAL_ROOT_FOLDER,
+	localRootRefusal,
+	type NamePolicy,
+	NS_DIR,
+	readNameRegistry,
+	sameName,
+	slotKeyFor,
+} from "./names";
 import { type FileIdentity, journalNsNative } from "./native";
 import { type ByteProof, proofOfBytes, sameProof } from "./proof";
 import { holdsReservation, type IdReservation } from "./reservation";
@@ -278,8 +299,11 @@ function checkAlternate(domain: GatedDomain, target: FamilyRef, intent: SlotInte
 
 /**
  * The vacant-stem check (design: "Do not attach descendants to an unproved root"): before a first publication at a
- * vacant journal stem, the stem's artifact directory may hold no protected descendant. An unreadable or unbounded
- * listing is inconclusive and refuses. The module's own metadata there is not a descendant.
+ * vacant journal stem, the stem's artifact directory may hold no protected descendant, as spelled or ASCII-folded. An
+ * unreadable or unbounded listing is inconclusive and refuses. The module's own metadata there is not a descendant.
+ * The artifact directory's child named `local` (by the artifact directory's own policy: its registry's, else exact)
+ * that is a real directory is the publication's prospective local root (D.2): the walk does not classify inside it
+ * and runs {@link checkLocalRootUnit} on it instead.
  */
 function checkVacantStem(target: FamilyRef): NsRefusal | undefined {
 	const artifact = path.join(target.dir, target.stem);
@@ -296,14 +320,26 @@ function checkVacantStem(target: FamilyRef): NsRefusal | undefined {
 			if (dir === artifact && errorCode(error) === "ENOTDIR") return undefined;
 			return needsRecovery(artifact, "the artifact directory of a vacant stem cannot be listed", [dir]);
 		}
+		let policy: NamePolicy | undefined;
+		if (dir === artifact) {
+			const registry = readNameRegistry(artifact);
+			if (registry !== undefined && "kind" in registry) return registry;
+			policy = registry?.namePolicy ?? "exact";
+		}
 		for (const entry of entries) {
 			if (++walked > STEM_WALK_LIMIT) {
 				return needsRecovery(artifact, "the artifact directory of a vacant stem is too large to check", [dir]);
 			}
 			if (entry.name === NS_DIR) continue;
 			const child = path.join(dir, entry.name);
-			if (isProtected(classifyName(entry.name).kind)) found.push(child);
-			else if (entry.isDirectory()) pending.push(child);
+			if (policy && entry.isDirectory() && sameName(entry.name, LOCAL_ROOT_FOLDER, policy)) {
+				const unit = checkLocalRootUnit(child);
+				if (unit) return unit;
+				continue;
+			}
+			if (isProtected(classifyName(entry.name).kind) || isProtected(classifyName(asciiFold(entry.name)).kind)) {
+				found.push(child);
+			} else if (entry.isDirectory()) pending.push(child);
 		}
 	}
 	if (found.length === 0) return undefined;
@@ -773,7 +809,9 @@ function publishExportMember(
 /**
  * Kernel no-replace publication of a sealed stage (or an exclusive marker) at an absent name, under a token covering
  * `target` (and, for cold copies, the source and destination directories). Occupied is `occupied`; nothing is ever
- * adopted. The stage stays the caller's on refusal.
+ * adopted. The stage stays the caller's on refusal. Under the gates, a target at or under a local root on its
+ * physical route is `protected` `local-root`, and a local-stem name under a ready ancestor refuses (D.2), so a stale
+ * or `"read"` ref refuses too.
  */
 export function publishAbsent(
 	gates: GateToken,
@@ -782,6 +820,10 @@ export function publishAbsent(
 	intent: PublishIntent,
 ): PublishReceipt | NsRefusal {
 	if (!gateCovers(gates, target)) throw new JournalNsUsageError(`the gate token does not cover ${target.path}`);
+	const unit = localRootRefusal(target.dir, target.path);
+	if (unit) return unit;
+	const localStem = localStemRefusal(target.path, target.dir, target.entry, target.stem);
+	if (localStem) return localStem;
 	switch (intent.kind) {
 		case "marker":
 			if (source) throw new JournalNsUsageError("a marker publication takes no stage");
