@@ -777,6 +777,8 @@ export interface SendUserMessageOptions {
 export interface HandoffResult {
 	document: string;
 	savedPath?: string;
+	/** Whether the live history includes the handoff, when the handoff was committed. */
+	liveContextMatches?: boolean;
 }
 
 /**

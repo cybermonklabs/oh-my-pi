@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { defaultConvertToLlm } from "@oh-my-pi/pi-agent-core/compaction";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -21,6 +22,7 @@ import { SessionHandoff } from "@oh-my-pi/pi-coding-agent/session/session-handof
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { outcomeOf } from "../helpers/transition-journals";
 
 const DOCUMENT_MARK = "HANDOFF-DOCUMENT-MARK";
 const BEFORE_APPEND_FAILURE = "BEFORE-APPEND-FAILURE";
@@ -234,23 +236,36 @@ describe("AgentSession handoff: the publish of its compaction is the commit", ()
 		expect(errors).toEqual([]);
 	});
 
-	it("reports an agent that refuses the conversation every time once, and the agent keeps the one it held", async () => {
+	it("refuses a send when a committed handoff fails to install, then sends the saved handoff", async () => {
 		stubGeneration();
 		const leafBefore = sessionManager.getLeafId();
 		const replace = session.agent.replaceMessages.bind(session.agent);
-		vi.spyOn(session.agent, "replaceMessages").mockImplementation(messages => {
+		const fault = vi.spyOn(session.agent, "replaceMessages").mockImplementation(messages => {
 			if (sessionManager.getLeafId() !== leafBefore) throw new Error(INSTALL_FAILURE);
 			replace(messages);
 		});
 		const failuresAfterCommit = new FailuresAfterCommit();
-		const before = sessionState();
 
 		const result = await session.handoff(undefined, { failuresAfterCommit });
+		const matchedAfterHandoff = session.contextMatchesJournal;
+		const mock = createMockModel({ handler: { content: ["done"] } });
+		session.agent.streamFn = mock.stream;
+		const refusal = await outcomeOf(session.prompt("Send while the handoff cannot be installed"));
+		const callsWhileFaulted = mock.calls.length;
+		fault.mockRestore();
+		const sent = await session.prompt("Send after fixing the fault");
+		const requests = mock.calls.slice(callsWhileFaulted);
 
 		expect(result?.document).toContain(DOCUMENT_MARK);
 		expect(await journalText()).toContain(DOCUMENT_MARK);
-		// Nothing can give the agent a conversation it refuses: it holds the one from before the handoff.
-		expect(JSON.stringify(session.messages)).toBe(before.messages);
+		expect(refusal).toMatch(/^failed: .*INSTALL-FAILURE/);
+		expect(callsWhileFaulted).toBe(0);
+		expect(sent).toBeTrue();
+		expect(requests).toHaveLength(1);
+		expect(JSON.stringify(requests[0]?.context.messages)).toContain(DOCUMENT_MARK);
+		expect(result?.liveContextMatches).toBeFalse();
+		expect(matchedAfterHandoff).toBeFalse();
+		expect(session.contextMatchesJournal).toBeTrue();
 		expect(failuresAfterCommit.messages).toEqual([
 			failureAfterCommitMessage("Handed off the session", "handoff", new Error(INSTALL_FAILURE)),
 		]);

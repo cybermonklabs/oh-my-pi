@@ -5,11 +5,16 @@
  * failed handoff.
  */
 import { afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
+import { stripVTControlCharacters } from "node:util";
 import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import type { ManualPass, SessionHandoffOptions } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { failureAfterCommitMessage } from "@oh-my-pi/pi-coding-agent/session/failures-after-commit";
+import { SessionHandoff } from "@oh-my-pi/pi-coding-agent/session/session-handoff";
+import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import { getThemeByName, setThemeInstance } from "@oh-my-pi/pi-tui/theme";
+import { createMode } from "../../helpers/interactive-transition-mode";
+import { outcomeOf } from "../../helpers/transition-journals";
 
 const STEP_FAILURE = "STEP-AFTER-COMMIT-FAILURE";
 const REPLAY_FAILURE = "REPLAY-FAILURE";
@@ -145,5 +150,56 @@ describe("/handoff with a step that fails after the commit", () => {
 		await controller.handleHandoffCommand();
 
 		expect(events).toEqual(["clear", "rebuild"]);
+	});
+
+	// The rows above mock the session, so they cannot see a session that both hands the command its failure and emits
+	// it as a notice. Here the session and the transcript render are real: the failure is counted each time it is
+	// shown, and in the chat the render leaves.
+	it("a real session's handoff shows its failure after the commit once", async () => {
+		const { mode, session, cleanup } = await createMode({
+			extensions: true,
+			// The newest turn is kept and the one before it is handed off.
+			settings: {
+				"compaction.enabled": true,
+				"compaction.autoContinue": false,
+				"compaction.asyncEnabled": false,
+				"compaction.keepRecentTokens": 1,
+			},
+		});
+		try {
+			mode.ui.requestComponentRender = vi.fn();
+			vi.spyOn(mode, "reloadTodos").mockResolvedValue(undefined);
+			vi.spyOn(SessionHandoff.prototype, "generateDocument").mockImplementation(async () => ({
+				document: "## Goal\nREAL-HANDOFF-DOCUMENT",
+			}));
+			// The first install of the handed-off conversation fails, after the compaction was appended.
+			const leafBefore = session.sessionManager.getLeafId();
+			const replace = session.replaceMessagesFromSessionContext.bind(session);
+			let failed = false;
+			vi.spyOn(session, "replaceMessagesFromSessionContext").mockImplementation(messages => {
+				if (!failed && session.sessionManager.getLeafId() !== leafBefore) {
+					failed = true;
+					throw new Error(STEP_FAILURE);
+				}
+				replace(messages);
+			});
+			const shownErrors = vi.spyOn(mode, "showError");
+
+			const outcome = await outcomeOf(executeBuiltinSlashCommand("/handoff", { ctx: mode }));
+			// A notice the session emitted mounts through the event controller's queue: let it run first.
+			await mode.eventController.runSerialized(async () => {});
+
+			const failure = failureAfterCommitMessage("Handed off the session", "handoff", new Error(STEP_FAILURE));
+			const chat = stripVTControlCharacters(mode.chatContainer.render(240).join("\n"));
+			expect({
+				outcome,
+				failed,
+				handedOff: JSON.stringify(session.messages).includes("REAL-HANDOFF-DOCUMENT"),
+				copies: chat.split(failure).length - 1,
+				shown: shownErrors.mock.calls.filter(([message]) => message === failure).length,
+			}).toEqual({ outcome: "ran: true", failed: true, handedOff: true, copies: 1, shown: 1 });
+		} finally {
+			await cleanup();
+		}
 	});
 });

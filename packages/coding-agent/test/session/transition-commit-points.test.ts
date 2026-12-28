@@ -109,6 +109,22 @@ function errorNotices(session: AgentSession): string[] {
 	return notices;
 }
 
+/** Probe the provider boundary on both sides of a post-commit fault. */
+async function probePromptRecovery(session: AgentSession, restore: () => void) {
+	const mock = createMockModel({ handler: { content: ["done"] } });
+	session.agent.streamFn = mock.stream;
+	const refusal = await outcomeOf(session.prompt("Send while the history cannot be installed"));
+	const callsWhileFaulted = mock.calls.length;
+	restore();
+	const sent = await session.prompt("Send after fixing the fault");
+	return {
+		refusal,
+		callsWhileFaulted,
+		sent,
+		requests: mock.calls.slice(callsWhileFaulted).map(call => call.context.messages),
+	};
+}
+
 /** Fail Bash's first hand-back of a transition that rolls back, once the hand-back ran. Reads whether it failed. */
 function failFirstShellHandBack(): () => boolean {
 	const finish = BashRunner.prototype.finishSessionTransition;
@@ -331,7 +347,8 @@ describe("a session transition commits at one step", () => {
 			boundary.onTurnEnd = callback;
 			installTurnEnd.call(this, callback);
 		});
-		const model = createMockModel();
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected the bundled claude-sonnet-4-5 model");
 		const manager = SessionManager.create(tempDir.path(), tempDir.join("sessions"));
 		openManagers.push(manager);
 		const session = new AgentSession({
@@ -339,7 +356,6 @@ describe("a session transition commits at one step", () => {
 				getApiKey: () => "test-key",
 				initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
 				convertToLlm,
-				streamFn: model.stream,
 			}),
 			sessionManager: manager,
 			settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false, "todo.enabled": false }),
@@ -975,6 +991,74 @@ describe("a session transition commits at one step", () => {
 			});
 		});
 
+		it("refuses a send after a committed ask re-answer fails to build, then sends the saved answer", async () => {
+			using tempDir = TempDir.createSync("@omp-commit-points-tree-answer-recovery-");
+			const { a, session, manager } = await runA(tempDir);
+			const ask = await answeredAsk(manager);
+			const build = manager.buildSessionContext.bind(manager);
+			const error = "cannot build the saved ask re-answer";
+			const fault = spyOn(manager, "buildSessionContext").mockImplementation(options => {
+				if (JSON.stringify(manager.getEntry(manager.getLeafId() ?? ""))?.includes(NEW_ANSWER)) {
+					throw new Error(error);
+				}
+				return build(options);
+			});
+			const notices = errorNotices(session);
+
+			const result = await session.navigateTree(ask, {
+				allowAskReopen: true,
+				reanswerAskResult: { content: [{ type: "text", text: NEW_ANSWER }] },
+			});
+			await manager.flush();
+			const { refusal, callsWhileFaulted, sent, requests } = await probePromptRecovery(session, () =>
+				fault.mockRestore(),
+			);
+
+			expect(result.askReanswerCommitted).toBeTrue();
+			expect(holds(a, NEW_ANSWER)).toBeTrue();
+			expect(refusal).toMatch(/^failed: .*cannot build the saved ask re-answer/);
+			expect(callsWhileFaulted).toBe(0);
+			expect(sent).toBeTrue();
+			expect(requests).toHaveLength(1);
+			expect(count(requests[0], NEW_ANSWER)).toBe(1);
+			expect(result.liveContextMatches).toBeFalse();
+			expect(session.contextMatchesJournal).toBeTrue();
+			expect(notices).toEqual([
+				`Moved to another point of the session tree, but finishing the navigation failed: ${error}`,
+			]);
+		});
+
+		it("refuses a send after a committed navigation fails to install, then sends from the landed branch", async () => {
+			using tempDir = TempDir.createSync("@omp-commit-points-tree-install-recovery-");
+			const { session, manager } = await runA(tempDir);
+			const notices = errorNotices(session);
+			const target = entryOf(session, A_LATER);
+			const error = "cannot install the landed branch";
+			const fault = spyOn(session, "replaceMessagesFromSessionContext").mockImplementation(fail(error));
+
+			const result = await session.navigateTree(target);
+			const installsDuringTransition = fault.mock.calls.length;
+			const landed = marksIn(manager.buildSessionContext().messages);
+			const { refusal, callsWhileFaulted, sent, requests } = await probePromptRecovery(session, () =>
+				fault.mockRestore(),
+			);
+
+			expect(result.cancelled).toBeFalse();
+			expect(result.editorText).toBe(A_LATER);
+			expect(installsDuringTransition).toBe(2);
+			expect(landed).toEqual([A_ROOT]);
+			expect(refusal).toMatch(/^failed: .*cannot install the landed branch/);
+			expect(callsWhileFaulted).toBe(0);
+			expect(sent).toBeTrue();
+			expect(requests).toHaveLength(1);
+			expect(marksIn(requests[0])).toEqual([A_ROOT]);
+			expect(result.liveContextMatches).toBeFalse();
+			expect(session.contextMatchesJournal).toBeTrue();
+			expect(notices).toEqual([
+				`Moved to another point of the session tree, but finishing the navigation failed: ${error}`,
+			]);
+		});
+
 		it("a navigation whose summary read-back fails after the summary is on the branch resolves there and reports it once", async () => {
 			using tempDir = TempDir.createSync("@omp-commit-points-tree-summary-");
 			const SUMMARY = "MARK_TREE_SUMMARY";
@@ -1111,46 +1195,39 @@ describe("a session transition commits at one step", () => {
 			});
 		});
 
-		it("a navigation whose context build after the commit always fails resolves with the agent on the landed branch as built before the commit, and reports it once", async () => {
-			using tempDir = TempDir.createSync("@omp-commit-points-tree-fallback-");
+		it("refuses a send after a committed branch summary fails to build, then sends the saved summary", async () => {
+			using tempDir = TempDir.createSync("@omp-commit-points-tree-summary-recovery-");
 			const { session, manager } = await runA(tempDir, { extensions: [summarizing] });
 			const build = manager.buildSessionContext.bind(manager);
-			let thrown = 0;
-			spyOn(manager, "buildSessionContext").mockImplementation(options => {
-				if (onSummary(manager)) {
-					thrown++;
-					throw new Error("cannot build the branch's context");
-				}
+			const error = "cannot build the branch's context";
+			const fault = spyOn(manager, "buildSessionContext").mockImplementation(options => {
+				if (onSummary(manager)) throw new Error(error);
 				return build(options);
 			});
 			const failures = new FailuresAfterCommit();
 
-			const outcome = await outcomeOf(
-				session.navigateTree(entryOf(session, A_LATER), { summarize: true, failuresAfterCommit: failures }),
-			);
-			// The manager's branch, read past the fault: A's root turn and the summary.
-			const branch = build().messages;
-
-			expect({
-				outcome: outcome.startsWith("ran: ") ? "ran" : outcome,
-				thrown: thrown > 1,
-				live: marksIn(session.agent.state.messages),
-				liveSummaries: count(session.agent.state.messages, REBUILD_SUMMARY),
-				manager: marksIn(branch),
-				managerSummaries: count(branch, REBUILD_SUMMARY),
-				failures: failures.messages,
-			}).toEqual({
-				outcome: "ran",
-				thrown: true,
-				// The landed branch as built before the commit: the summary the commit wrote is the one difference.
-				live: [A_ROOT],
-				liveSummaries: 0,
-				manager: [A_ROOT],
-				managerSummaries: 1,
-				failures: [
-					"Moved to another point of the session tree, but finishing the navigation failed: cannot build the branch's context",
-				],
+			const result = await session.navigateTree(entryOf(session, A_LATER), {
+				summarize: true,
+				failuresAfterCommit: failures,
 			});
+			const branch = build().messages;
+			const { refusal, callsWhileFaulted, sent, requests } = await probePromptRecovery(session, () =>
+				fault.mockRestore(),
+			);
+
+			expect(result.cancelled).toBeFalse();
+			expect(marksIn(branch)).toEqual([A_ROOT]);
+			expect(count(branch, REBUILD_SUMMARY)).toBe(1);
+			expect(refusal).toMatch(/^failed: .*cannot build the branch's context/);
+			expect(callsWhileFaulted).toBe(0);
+			expect(sent).toBeTrue();
+			expect(requests).toHaveLength(1);
+			expect(count(requests[0], REBUILD_SUMMARY)).toBe(1);
+			expect(result.liveContextMatches).toBeFalse();
+			expect(session.contextMatchesJournal).toBeTrue();
+			expect(failures.messages).toEqual([
+				`Moved to another point of the session tree, but finishing the navigation failed: ${error}`,
+			]);
 		});
 	});
 
@@ -1333,6 +1410,37 @@ describe("a session transition commits at one step", () => {
 				checkpoint: undefined,
 				notices: ["Rewound to the checkpoint, but finishing the rewind failed: cannot record the rewind report"],
 			});
+		});
+
+		it("refuses a send after a committed rewind fails to build, then sends the saved report", async () => {
+			using tempDir = TempDir.createSync("@omp-commit-points-rewind-recovery-");
+			const { session, manager, rewind } = await rewoundExploration(tempDir);
+			const build = manager.buildSessionContext.bind(manager);
+			const error = "cannot build the saved rewind";
+			const fault = spyOn(manager, "buildSessionContext").mockImplementation(options => {
+				if (onBranch(manager, "custom_message", REWIND_REPORT_MESSAGE_TYPE)) throw new Error(error);
+				return build(options);
+			});
+			const notices = errorNotices(session);
+
+			await rewind();
+			await manager.flush();
+			const matchedAfterRewind = session.contextMatchesJournal;
+			const reports = onBranch(manager, "custom_message", REWIND_REPORT_MESSAGE_TYPE);
+			const { refusal, callsWhileFaulted, sent, requests } = await probePromptRecovery(session, () =>
+				fault.mockRestore(),
+			);
+
+			expect(reports).toBe(1);
+			expect(refusal).toMatch(/^failed: .*cannot build the saved rewind/);
+			expect(callsWhileFaulted).toBe(0);
+			expect(sent).toBeTrue();
+			expect(requests).toHaveLength(1);
+			expect(JSON.stringify(requests[0])).toContain(REWIND_REPORT);
+			expect(marksIn(requests[0])).toEqual([A_ROOT]);
+			expect(matchedAfterRewind).toBeFalse();
+			expect(session.contextMatchesJournal).toBeTrue();
+			expect(notices).toEqual([`Rewound to the checkpoint, but finishing the rewind failed: ${error}`]);
 		});
 
 		it("a rewind whose checkpoint's context cannot be built rejects with nothing written and the exploration live, and a retry rewinds", async () => {

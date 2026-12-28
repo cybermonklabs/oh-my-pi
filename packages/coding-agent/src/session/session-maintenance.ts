@@ -742,6 +742,10 @@ export interface SessionMaintenanceHost {
 	buildVisibleCompactionContext(includeUnpersisted?: boolean): Promise<SessionContext>;
 	/** Adopt a {@link buildDisplaySessionContext} result as the live history, persisting any snapshot it appended. */
 	replaceMessagesFromSessionContext(messages: AgentMessage[]): void;
+	/** Remember a failed post-commit install so the next send rebuilds first. */
+	markContextStale(cause: unknown): void;
+	/** Install the journal's existing messages without adding a rebuilt eval snapshot. */
+	installStoredContext(): void;
 	/** Append an eval runtime snapshot when needed, without rebuilding the live prefix. */
 	appendEvalStateContext(): void;
 	/** Preserve the eval runtime snapshot at the history rewrite boundary for replay. */
@@ -3362,9 +3366,8 @@ export class SessionMaintenance {
 		// `finally` ends it.
 		const pass = this.#claimManualPassForBody("handoff", options?.pass, options?.signal);
 		let outcome: ManualPassOutcome = "failed";
-		// The document, which the handoff resolves with once its compaction is appended, and the failures of the steps
-		// after that append.
-		let generated: HandoffResult | undefined;
+		// The failures of the steps after the compaction's append. `#commitCompactionEntry` takes each of them here and
+		// throws none once it appended, so every error the `catch` below sees came before the commit.
 		const failedAfterCommit: unknown[] = [];
 		try {
 			// Every cancel source (Esc, abort, the caller's signal, disposal) aborts the record's signal; disposal is
@@ -3423,7 +3426,7 @@ export class SessionMaintenance {
 				failuresAfterCommit: _failuresAfterCommit,
 				...generationOptions
 			} = options ?? {};
-			generated = await this.#host.generateHandoffDocument(customInstructions, {
+			const generated = await this.#host.generateHandoffDocument(customInstructions, {
 				...generationOptions,
 				signal: pass.signal,
 			});
@@ -3448,13 +3451,6 @@ export class SessionMaintenance {
 			outcome = "committed";
 			return generated;
 		} catch (error) {
-			if (pass.committed) {
-				// Past the append the handoff committed: the error is reported with the other failures after it, and
-				// the handoff resolves, since a rejection would tell the caller the session is as it was.
-				outcome = "committed";
-				failedAfterCommit.push(error);
-				return generated;
-			}
 			outcome =
 				error instanceof ManualPassNoOpError
 					? "no-op"
@@ -3980,9 +3976,15 @@ export class SessionMaintenance {
 		});
 		let installed = false;
 		const install = (): void => {
-			const sessionContext = built ?? this.#host.buildDisplaySessionContext();
-			this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
-			installed = true;
+			try {
+				const sessionContext = built ?? this.#host.buildDisplaySessionContext();
+				built = undefined;
+				this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
+				installed = true;
+			} catch (error) {
+				if (failures) this.#host.markContextStale(error);
+				throw error;
+			}
 		};
 		if (installFailureKept) {
 			try {
@@ -4035,19 +4037,17 @@ export class SessionMaintenance {
 				await emitCompact();
 			}
 		}
-		// The agent takes the context of the branch the manager is on: an install that failed is made once more. Its
-		// failure is already kept, so a second one is logged, not reported again. When the install fails again, the
-		// agent takes the context without it: what fails then is the install's own write (the eval snapshot it
-		// persists, which the next rebuild makes again), and the agent still agrees with the journal.
+		// An install that failed is made once more. A second failure is logged because the first is already kept.
+		// If the snapshot install still fails, try installing just the messages already in the journal.
 		if (failures && !installed) {
 			try {
 				install();
 			} catch (error) {
 				logger.warn("Installing the compacted context failed again", { error: describeThrown(error) });
 				try {
-					this.#host.agent.replaceMessages((built ?? this.#host.buildDisplaySessionContext()).messages);
+					this.#host.installStoredContext();
 				} catch (swapError) {
-					// The agent refuses the conversation itself: it keeps the one it held before the compaction.
+					this.#host.markContextStale(swapError);
 					logger.warn("The agent did not take the compacted context", { error: describeThrown(swapError) });
 				}
 			}

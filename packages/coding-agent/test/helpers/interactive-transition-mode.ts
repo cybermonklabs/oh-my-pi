@@ -31,9 +31,15 @@ export const TURN_AT = { [FIRST_TURN]: 1_000, [LATER_TURN]: 3_000 } as const;
  * `modelFallback`: a switch into a session whose saved model is missing keeps the current model and warns, as an
  * interactive session with `retry.modelFallback` does. `extensions`: the session has an extension runner, and its
  * journal is on disk with two turns, so an extension command, a slash command or a selector can move it.
+ * `settings`: the session's settings beyond these, for a transition that needs one (a handoff keeps a short tail).
  */
 export async function createMode(
-	opts: { flushFails?: boolean; modelFallback?: boolean; extensions?: boolean } = {},
+	opts: {
+		flushFails?: boolean;
+		modelFallback?: boolean;
+		extensions?: boolean;
+		settings?: Readonly<Record<string, unknown>>;
+	} = {},
 ): Promise<{
 	mode: InteractiveMode;
 	session: AgentSession;
@@ -46,6 +52,7 @@ export async function createMode(
 	const settings = Settings.isolated({
 		"compaction.enabled": false,
 		...(opts.modelFallback ? { "retry.modelFallback": true } : {}),
+		...opts.settings,
 	});
 
 	const authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));

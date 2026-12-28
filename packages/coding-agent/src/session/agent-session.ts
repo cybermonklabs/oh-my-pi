@@ -1195,6 +1195,8 @@ export interface NavigateTreeResult {
 	summaryEntry?: BranchSummaryEntry;
 	/** Raw session context built during navigation — pass to renderInitialMessages to skip a second O(N) walk. */
 	sessionContext?: SessionContext;
+	/** Whether the live history includes the committed navigation. */
+	liveContextMatches?: boolean;
 	/**
 	 * Set when `targetId` is an `ask` toolResult, `options.allowAskReopen`
 	 * was set, and `options.reanswerAskResult` was not supplied: nothing was
@@ -2736,6 +2738,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#promptGeneration = 0;
 	// abort() can finish in a message_end listener before queued settle work runs.
 	#activeAgentPromptGeneration = this.#promptGeneration;
+	#contextStale: { cause: unknown } | undefined;
 	/** Bumped by newSession()/switchSession() at the same point they clear the pending IRC/aside
 	 *  queue (restored on a rolled-back switchSession()). A message-queueing call that spans an
 	 *  await (image normalization, vision description) captures this before the await and checks
@@ -3670,6 +3673,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#discardIrcRecords(records, new Error(RECORDS_LEFT_WITH_DISPOSED_SESSION));
 				return;
 			}
+			this.#ensureContextMatchesJournal();
 			// The turn owns the records from here, and its own `agent_end` is what a subscriber
 			// waits for. Hand the custody over before the prompt rather than holding it across the
 			// turn, where it would make that turn's end look as if it had a continuation of its own.
@@ -4832,6 +4836,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						this.#discardIrcRecords(messages, new Error(RECORDS_LEFT_WITH_DISPOSED_SESSION));
 						return;
 					}
+					this.#ensureContextMatchesJournal();
 					await this.agent.prompt(messages.length === 1 ? first : messages);
 				} catch (error) {
 					turnError = error;
@@ -5393,6 +5398,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#buildVisibleCompactionContext(includeUnpersisted ? this.agent.state.messages : []),
 			buildDisplaySessionContext: (model, options) => this.buildDisplaySessionContext(model, options),
 			replaceMessagesFromSessionContext: messages => this.replaceMessagesFromSessionContext(messages),
+			markContextStale: cause => this.#markContextStale(cause),
+			installStoredContext: () =>
+				this.#replaceJournalMessages(this.#providerBoundary.buildDisplaySessionContext().messages),
 			appendEvalStateContext: () => this.#appendLiveEvalStateContext(),
 			persistEvalStateContext: () => {
 				// The rewritten history carries no snapshot yet, so always build one.
@@ -9611,6 +9619,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// turn never starts on a disposed session.
 		if (this.#isDisposed) return "unavailable";
 		if (mayClaim && !mayClaim()) return "declined";
+		this.#ensureContextMatchesJournal();
 		const epochBefore = this.#runEpoch;
 		const preparedBefore = this.#preparedRun;
 		this.#continueNeedsWakePreparation = true;
@@ -9704,6 +9713,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			signal?.throwIfAborted();
 			throw new DOMException("Session disposed before model call", "AbortError");
 		}
+		// An existing run has already captured its history. A failed rewind can leave that history stale.
+		if (this.#contextStale) throw this.#staleContextError(this.#contextStale.cause);
 		const needsWake = this.#continueNeedsWakePreparation;
 		this.#continueNeedsWakePreparation = false;
 		// Steps 1 & 2: run wake preparation if this continued run has no confirmed governing preparation
@@ -13013,7 +13024,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// boundary, so a rebuild across a `/clear` (theme change, focus attach,
 		// on-disk record and the plain `transcript:true` export path keep the full
 		// pre-reset history.
-		steps.run(() => this.sessionManager.appendResetBoundary());
+		steps.run(() => {
+			this.sessionManager.appendResetBoundary();
+			this.#contextStale = undefined;
+		});
 		// The manager reports a latched persistence failure once. A clear removes
 		// its previous hidden warning with the old context. Check only after the
 		// boundary append, whose full rewrite may already have recovered.
@@ -14307,6 +14321,42 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return hold?.state === "held" ? hold.checkpoint.messages : this.agent.state.messages;
 	}
 
+	/** Whether the live history includes the most recent committed transition. */
+	get contextMatchesJournal(): boolean {
+		return this.#contextStale === undefined;
+	}
+
+	#markContextStale(cause: unknown): void {
+		this.#contextStale = { cause };
+	}
+
+	#staleContextError(cause: unknown): Error {
+		return new Error(`Cannot send until the committed session context can be rebuilt: ${describeThrown(cause)}`, {
+			cause,
+		});
+	}
+
+	/** Refresh before the agent snapshots its history for a new run. */
+	#ensureContextMatchesJournal(): void {
+		if (!this.#contextStale) return;
+		if (this.agent.state.isStreaming) throw new AgentBusyError();
+		try {
+			this.replaceMessagesFromSessionContext(this.buildDisplaySessionContext().messages);
+		} catch (error) {
+			this.#markContextStale(error);
+			throw this.#staleContextError(error);
+		}
+	}
+
+	#installContextAfterCommit(install: () => void): void {
+		try {
+			install();
+		} catch (error) {
+			this.#markContextStale(error);
+			throw error;
+		}
+	}
+
 	/** Latest image attachments addressable by tools as `Image #N` or `attachment://N`. */
 	getImageAttachments(): ImageAttachmentEntry[] {
 		return this.#providerBoundary.getImageAttachments();
@@ -14339,7 +14389,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	replaceMessagesFromSessionContext(messages: AgentMessage[]): void {
 		this.#persistRebuiltEvalStateContext(messages);
+		this.#replaceJournalMessages(messages);
+	}
+
+	#replaceJournalMessages(messages: AgentMessage[]): void {
 		this.agent.replaceMessages(messages);
+		this.#contextStale = undefined;
 	}
 
 	/** Persist the snapshot a rebuild appended to `messages`, if any; see {@link replaceMessagesFromSessionContext}. */
@@ -14632,6 +14687,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// The live list can grow while a hook runs. Readers and rollback take the same snapshot.
 			messages: [...this.agent.state.messages],
 		};
+		const contextStale = this.#contextStale;
 		const hold: {
 			readonly checkpoint: ConversationCheckpoint;
 			readonly sessionGeneration: number;
@@ -14661,6 +14717,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#memory.rekeyForCurrentSessionId();
 			}
 			if (this.#isDisposed) return;
+			this.#contextStale = contextStale;
 			if (this.agent.state.messages !== hold.checkpoint.messages)
 				this.agent.replaceMessages(hold.checkpoint.messages);
 		};
@@ -14674,6 +14731,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 				if (kind === "found") this.agent.replaceMessages(hold.checkpoint.messages);
 				install?.();
+				if (kind === "conversation") this.#contextStale = undefined;
 				hold.state = "published";
 				hold.publishedConversation = kind === "conversation";
 				const published = this.#publishedBinding();
@@ -15455,6 +15513,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// The resume marks each cut-off turn it drops by its entry, found on the whole stored branch: the entries before
 		// the newest compaction's cut are read first.
 		if (this.sessionManager.isHistoryLoaded?.() === false) await this.sessionManager.loadHistory();
+		this.#ensureContextMatchesJournal();
 		// The resume's runs start after this point.
 		const firstRun = this.#runCount + 1;
 		const prompt = this.#recovery.prepareResume();
@@ -17003,6 +17062,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		try {
 			options?.onPromptAdmitted?.();
 			if (this.#prewalkRollbacks.size > 0) await Promise.all(this.#prewalkRollbacks);
+			if (!this.agent.state.isStreaming) this.#ensureContextMatchesJournal();
 			// Auto-prewalk: return from the previous task's handoff before setup and preparation run,
 			// then judge this task alongside the rest of setup; the decision is applied right before dispatch.
 			const autoPrewalkTask = this.#isAutoPrewalkTask(message);
@@ -17386,7 +17446,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// generation it closed, so a prompt the stop revoked claims nothing while that stop
 					// unwinds, and one it did not end claims as soon as the unwind is over. A caller
 					// that passes its own boundary is asked as well.
-					() => !this.#stopEnded(generation) && (options?.mayClaim?.() ?? true),
+					() => {
+						if (this.#stopEnded(generation) || options?.mayClaim?.() === false) return false;
+						if (!this.agent.state.isStreaming) this.#ensureContextMatchesJournal();
+						return true;
+					},
 				);
 			} finally {
 				this.#stats.setPendingSnapshot(undefined);
@@ -18865,6 +18929,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 				return false;
 			}
+			this.#ensureContextMatchesJournal();
 			const preparedMessages = preparation.commit();
 			if (!preparedMessages) {
 				// Kept in the transcript without a turn, dropped only when the session it belonged to is gone.
@@ -22219,7 +22284,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	): Promise<HandoffResult | undefined> {
 		// The stored prompt settles inside the handoff, behind the barrier of its record (`options.pass`, taken at
 		// dispatch, or one this call takes first, as `compact` does).
-		return this.#inLogContext(() => this.#maintenance.handoff(customInstructions, options));
+		const result = await this.#inLogContext(() => this.#maintenance.handoff(customInstructions, options));
+		return result && { ...result, liveContextMatches: this.contextMatchesJournal };
 	}
 
 	#isTerminalYieldToolResult(event: { toolName: string; isError?: boolean; result?: { details?: unknown } }): boolean {
@@ -22336,12 +22402,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const explorationWrites = this.#messageWriteOrigin(this.#promptGeneration).branch;
 		const explorationLeaf = this.sessionManager.getLeafId();
 		const versionBefore = this.sessionManager.getBranchSelectionVersion();
-		const checkpointContext = this.#bash.withBranchTransition((): SessionContext => {
+		this.#bash.withBranchTransition(() => {
 			this.#moveLeaf(rewindLeaf);
 			try {
-				const context = this.buildDisplaySessionContext();
+				this.buildDisplaySessionContext();
 				this.sessionManager.branchWithSummary(rewindLeaf, report, { startedAt: checkpointState.startedAt });
-				return context;
 			} catch (error) {
 				this.#restoreLeaf(explorationLeaf, versionBefore, explorationWrites);
 				throw error;
@@ -22417,14 +22482,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// The rewound branch's context, built again now that it holds the summary and the report. A build that fails is
 		// reported, and made once more below, unreported if it fails again: the failure is already the rewind's.
 		let contextInstalled = false;
-		const installContext = (sessionContext: SessionContext): void => {
-			if (activeMessages) {
-				activeMessages.splice(0, activeMessages.length, ...sessionContext.messages);
-			}
-			this.replaceMessagesFromSessionContext(activeMessages ?? sessionContext.messages);
-			contextInstalled = true;
-		};
-		const installRewoundContext = (): void => installContext(this.buildDisplaySessionContext());
+		const installRewoundContext = (): void =>
+			this.#installContextAfterCommit(() => {
+				const { messages } = this.buildDisplaySessionContext();
+				this.replaceMessagesFromSessionContext(messages);
+				if (activeMessages) activeMessages.splice(0, activeMessages.length, ...messages);
+				contextInstalled = true;
+			});
 		steps.run(installRewoundContext);
 		steps.run(() => this.#advisors.resetSessionState({ preserveCost: true }));
 		steps.run(() => this.#todo.syncFromBranch());
@@ -22437,19 +22501,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			try {
 				installRewoundContext();
 			} catch (error) {
-				logger.warn("The context of the branch a rewind moved to failed to build again", {
-					error: describeThrown(error),
-				});
-				// The agent goes on from the checkpoint as it was built before the commit: what the rewind wrote there
-				// (the summary, the report, the sibling results) is the one part it lacks, and cannot be built before
-				// the rewind writes it. The exploration it cut is no place to go on from.
-				try {
-					installContext(checkpointContext);
-				} catch (fallbackError) {
-					logger.warn("The context built before a rewind committed failed to install", {
-						error: describeThrown(fallbackError),
-					});
-				}
+				logger.warn("Installing the rewound context failed again", { error: describeThrown(error) });
 			}
 		}
 		this.#reportFailuresAfterCommit(steps, { moved: "Rewound to the checkpoint", transition: "rewind" }, undefined);
@@ -25259,7 +25311,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// `reopenAsk` / branch the new answer instead of silently reporting a
 		// no-op (chatgpt-codex review on #5895).
 		if (targetId === oldLeafId && !targetIsUserMessage && !(options.allowAskReopen && targetIsAskResult)) {
-			return { cancelled: false };
+			return { cancelled: false, liveContextMatches: this.contextMatchesJournal };
 		}
 
 		// Model required for summarization
@@ -25284,7 +25336,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const toolCallId = targetEntry.message.toolCallId;
 			const html = this.#recoverAskReanswerHtml(targetEntry.parentId, toolCallId);
 			if (html !== undefined) {
-				return { cancelled: false, reopenAsk: { toolCallId, html } };
+				return {
+					cancelled: false,
+					reopenAsk: { toolCallId, html },
+					liveContextMatches: this.contextMatchesJournal,
+				};
 			}
 			// Original arguments couldn't be recovered (corrupted/legacy session
 			// data) — fall through to a plain leaf move so navigation still works.
@@ -25415,8 +25471,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// new sibling answer — the trigger for resuming the agent afterwards so the
 		// model consumes it, mirroring a live `ask` completion (issue #6483).
 		let isAskReanswerCompletion = false;
-		// The context of the branch the navigation lands on, built before the commit.
-		let landedContext: SessionContext | undefined;
 		try {
 			let newLeafId: string | null;
 			// A re-answered `ask`: the answer recorded at the commit, on the branch of the call it answers.
@@ -25474,7 +25528,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// The branch it lands on builds into a context first: the leaf moves there for the build, synchronously, and
 			// back if anything before the commit fails.
 			this.#moveLeaf(newLeafId);
-			landedContext = buildBranchContext();
+			buildBranchContext();
 			// Invalidate prompt setup admitted on the abandoned branch before committing any tree changes.
 			this.#promptGeneration++;
 			if (reanswer) {
@@ -25517,19 +25571,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.sessionManager.getBranchSelectionVersion() !== branchLeft.version) branchLeft.leftLeaf = branchTail;
 		steps.run(() => this.#bash.finishSessionTransition(bashTransition, true));
 
-		// Update agent state with the context of the branch the manager is on: the one built before the commit, or,
-		// when the commit added to that branch (a summary, a re-answer), built again. A build that fails is reported,
-		// and made once more below, unreported if it fails again: the failure is already the navigation's.
+		// Build from the saved branch. Retry after the other steps, with only the first failure reported.
 		let stateContext: SessionContext | undefined;
 		let contextInstalled = false;
-		const prebuilt = summaryText || isAskReanswerCompletion ? undefined : landedContext;
-		const installContext = (built: SessionContext): void => {
-			stateContext = built;
-			const displayContext = this.#withEvalStateContext(deobfuscateSessionContext(built, this.#obfuscator));
-			this.replaceMessagesFromSessionContext(displayContext.messages);
-			contextInstalled = true;
-		};
-		const installBranchContext = (): void => installContext(prebuilt ?? buildBranchContext());
+		const installBranchContext = (): void =>
+			this.#installContextAfterCommit(() => {
+				const built = buildBranchContext();
+				stateContext = built;
+				const displayContext = this.#withEvalStateContext(deobfuscateSessionContext(built, this.#obfuscator));
+				this.replaceMessagesFromSessionContext(displayContext.messages);
+				contextInstalled = true;
+			});
 		steps.run(installBranchContext);
 		steps.run(() => this.#rehydrateCheckpointRewindState());
 		steps.run(() => this.#advisors.resetSessionState({ preserveCost: true }));
@@ -25576,21 +25628,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			try {
 				installBranchContext();
 			} catch (error) {
-				logger.warn("The context of the branch a navigation moved to failed to build again", {
-					error: describeThrown(error),
-				});
-				// The agent goes on from the branch the navigation landed on, as it was built before the commit: what
-				// the commit added there (the summary, the re-answer) is the one part it lacks. That part cannot be
-				// built before the commit, which writes it; the branch the leaf left is no place to go on from.
-				if (landedContext && landedContext !== prebuilt) {
-					try {
-						installContext(landedContext);
-					} catch (fallbackError) {
-						logger.warn("The context built before a navigation committed failed to install", {
-							error: describeThrown(fallbackError),
-						});
-					}
-				}
+				logger.warn("Installing the landed branch context failed again", { error: describeThrown(error) });
 			}
 		}
 		this.#reportFailuresAfterCommit(
@@ -25604,6 +25642,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			cancelled: false,
 			summaryEntry,
 			sessionContext: stateContext,
+			liveContextMatches: this.contextMatchesJournal,
 			askReanswerCommitted: isAskReanswerCompletion,
 		};
 	}
