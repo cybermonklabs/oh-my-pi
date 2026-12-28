@@ -7,6 +7,21 @@ import { LeanSessionKit } from "../helpers/sdk-lean-session";
 
 const idle = { turnRunning: false, backgroundJobs: 0, earliestWakeup: null };
 
+/** The value `read` returns unchanged for 10 reads 20 ms apart, within 5 s. */
+async function steady<T>(read: () => T, what: string): Promise<T> {
+	const deadline = Date.now() + 5000;
+	let last = read();
+	let same = 0;
+	while (same < 10) {
+		if (Date.now() >= deadline) throw new Error(`Timed out after 5000ms waiting for a steady ${what}`);
+		await Bun.sleep(20);
+		const next = read();
+		same = Bun.deepEquals(next, last) ? same + 1 : 0;
+		last = next;
+	}
+	return last;
+}
+
 it("reports work while an HTTP MCP handshake outlives the SDK's deferred startup wait", async () => {
 	await using kit = new LeanSessionKit("@pi-pending-mcp-", { keys: ["openai"] });
 	const entered = Promise.withResolvers<void>();
@@ -47,7 +62,8 @@ it("reports work while an HTTP MCP handshake outlives the SDK's deferred startup
 		await entered.promise;
 		await discovery;
 		expect(server.initializes).toBe(0);
-		const during = ctx.pendingWork();
+		// Other startup work settles on its own; the held handshake does not until the test releases it.
+		const during = await steady(() => ctx.pendingWork(), "the reading while the handshake is held");
 		release.resolve();
 		await until(
 			() => session.getToolCommandEntries().some(entry => entry.name === "mcp__slow_ping") || undefined,
@@ -56,7 +72,7 @@ it("reports work while an HTTP MCP handshake outlives the SDK's deferred startup
 		expect(server.initializes).toBeGreaterThan(0);
 		// The mount is published before the startup's own refresh settles: the actor reads idle once that ends.
 		await until(() => (Bun.deepEquals(ctx.pendingWork(), idle) ? true : undefined), "the MCP startup work to settle");
-		expect(during).not.toEqual(idle);
+		expect(during).toEqual({ ...idle, turnRunning: true });
 	} finally {
 		release.resolve();
 		await kit.disposeSessions();

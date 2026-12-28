@@ -50,7 +50,11 @@ it.skipIf(process.platform === "win32")(
 			const status = await conn.describe(unit.id);
 			expect(status.state).toBe("running");
 			expect(pidAlive(status.pids[0])).toBe(true);
-			const withoutSharedConnection = ctx.pendingWork();
+			const counted = { ...idle, backgroundJobs: 1 };
+			const withoutSharedConnection = await until(() => {
+				const work = ctx.pendingWork();
+				return Bun.deepEquals(work, counted) ? work : undefined;
+			}, "the owner to count the service another client started");
 
 			await daemonClient();
 			await until(() => (ctx.pendingWork().turnRunning ? undefined : true), "the shared inventory to settle");

@@ -1,4 +1,5 @@
 /** Session-owned named services: `proc` units of the omp daemon in the session's project scope. */
+import { type FSWatcher, watch as watchFs } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { TERMINAL_STATES } from "../cli/ps-model";
@@ -13,7 +14,7 @@ import {
 	observeSharedDaemonClient,
 	probeDaemon,
 } from "../daemon/client";
-import { daemonDir, unitLogDir } from "../daemon/paths";
+import { daemonDir, daemonTcpAddress, unitLogDir } from "../daemon/paths";
 import {
 	DAEMON_OUTPUT_PATTERN_FLAGS,
 	type DaemonClient,
@@ -290,6 +291,7 @@ async function retryInventory(): Promise<void> {
 		if (!probe) {
 			liveServiceUnits.clear();
 			inventoryKnown();
+			watchForDaemon();
 			return;
 		}
 		try {
@@ -300,6 +302,71 @@ async function retryInventory(): Promise<void> {
 	} catch (error) {
 		logger.warn("Failed to probe the daemon for its services; trying again", { error: String(error) });
 		scheduleInventoryRetry();
+	} finally {
+		boardListings--;
+	}
+}
+
+/** The watch of the daemon's runtime directory while no daemon answers, and its pending probe. */
+let daemonDirWatch: FSWatcher | undefined;
+let daemonAppearProbe: NodeJS.Timeout | undefined;
+/** Wait after a change in the runtime directory before probing: a starting daemon binds, then listens. */
+const DAEMON_APPEAR_PROBE_MS = 25;
+
+/**
+ * No daemon answered: watch its runtime directory, where a starting daemon binds its endpoint, and once a daemon
+ * answers there, follow and list it. The board then counts what that daemon runs, whichever client or process started
+ * it. A TCP daemon or a Windows pipe has no file to watch; a client of this process that connects later is still
+ * followed through the shared-client observer.
+ */
+function watchForDaemon(): void {
+	if (daemonDirWatch || watchedClient || process.platform === "win32") return;
+	try {
+		if (daemonTcpAddress()) return;
+		daemonDirWatch = watchFs(daemonDir(), { persistent: false }, () => scheduleDaemonAppearProbe());
+	} catch {
+		// No runtime directory yet, or a malformed TCP address: nothing to watch.
+		return;
+	}
+	daemonDirWatch.on("error", stopWatchingForDaemon);
+	// A daemon can bind between the probe that missed it and this watch.
+	scheduleDaemonAppearProbe();
+}
+
+function stopWatchingForDaemon(): void {
+	daemonDirWatch?.close();
+	daemonDirWatch = undefined;
+	clearTimeout(daemonAppearProbe);
+	daemonAppearProbe = undefined;
+}
+
+function scheduleDaemonAppearProbe(): void {
+	if (daemonAppearProbe || !daemonDirWatch) return;
+	daemonAppearProbe = setTimeout(() => {
+		daemonAppearProbe = undefined;
+		void probeAppearedDaemon();
+	}, DAEMON_APPEAR_PROBE_MS);
+	daemonAppearProbe.unref();
+}
+
+/** Probe after a change in the runtime directory; a probe that finds none waits for the next change. */
+async function probeAppearedDaemon(): Promise<void> {
+	if (!daemonDirWatch) return;
+	if (watchedClient) {
+		stopWatchingForDaemon();
+		return;
+	}
+	const probe = await probeDaemon().catch(() => undefined);
+	if (!probe) return;
+	probe.close();
+	stopWatchingForDaemon();
+	// From here a live unit may be unlisted: the actor reads busy until the listing answers.
+	boardListings++;
+	try {
+		const client = await daemonClient();
+		if (watchServiceBoard(client)) await listServiceBoard(client);
+	} catch (error) {
+		logger.warn("Failed to follow a daemon that started after the startup probe", { error: String(error) });
 	} finally {
 		boardListings--;
 	}
@@ -317,7 +384,10 @@ export function seedServiceBoard(): void {
 	boardListings++;
 	void (async () => {
 		const probe = await probeDaemon();
-		if (!probe) return;
+		if (!probe) {
+			watchForDaemon();
+			return;
+		}
 		probe.close();
 		const client = await daemonClient();
 		if (watchServiceBoard(client)) await listServiceBoard(client);
