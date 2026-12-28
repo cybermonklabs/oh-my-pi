@@ -70,6 +70,11 @@ const REVIVE_CYCLES = Number(Bun.env.OMP_TEST_FINISHED_SUBAGENT_REVIVE_CYCLES ??
  */
 const isolated = Bun.env.OMP_TEST_FINISHED_SUBAGENT_ISOLATED === "1";
 /**
+ * `OMP_TEST_FINISHED_SUBAGENT_DIRTY_BYTES`: with `isolated`, the parent checkout carries about that many bytes of
+ * uncommitted change (to its README.md), as a working tree in use does, so every isolated run's baseline holds them.
+ */
+const dirtyBytes = Number(Bun.env.OMP_TEST_FINISHED_SUBAGENT_DIRTY_BYTES ?? 0);
+/**
  * `OMP_TEST_FINISHED_SUBAGENT_DISCOVERY=1`: extension discovery on, as in production, so the root loads the user
  * extensions the test put in the agent dir (`extensions/`); off by default.
  */
@@ -194,6 +199,13 @@ if (isolated) {
 	await Bun.write(path.join(cwd, "README.md"), "The finished-subagent heap probe's repository.\n");
 	git("add", "README.md");
 	git("-c", "user.email=probe@example.invalid", "-c", "user.name=probe", "commit", "-q", "-m", "seed");
+	if (dirtyBytes > 0) {
+		const line = "an uncommitted line of the parent checkout\n";
+		await Bun.write(
+			path.join(cwd, "README.md"),
+			`The finished-subagent heap probe's repository.\n${line.repeat(Math.ceil(dirtyBytes / line.length))}`,
+		);
+	}
 }
 
 const authStorage = createInMemoryAuthStorage();
@@ -606,5 +618,5 @@ await session.dispose();
 authStorage.close();
 
 process.stdout.write(
-	`${JSON.stringify({ batches, idleTtlMs, spawns, scenario, isolated, discovery, warmIntervalMs, reviveCycles: REVIVE_CYCLES, rootExtensions, readings, finalMarkers })}\n`,
+	`${JSON.stringify({ batches, idleTtlMs, spawns, scenario, isolated, dirtyBytes, discovery, warmIntervalMs, reviveCycles: REVIVE_CYCLES, rootExtensions, readings, finalMarkers })}\n`,
 );

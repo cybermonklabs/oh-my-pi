@@ -38,9 +38,10 @@
  * marker (comma-separated; e.g. pi-envoy's `dist/envoy.js`), each with the `skills/` directory beside it if any. The
  * rows refuse two named files that would take one place there (see {@link extensionCopies}).
  *
- * The isolated row (`keeps no part of a finished isolated subagent's session in the heap`) runs the `parked` scenario
- * with each subagent isolated and no extension: it fails when a parked isolated subagent's session stays reachable,
- * or the heap grows past the bound per finished subagent.
+ * The isolated rows (`keeps no part of a finished isolated subagent's session in the heap, from …`) run the `parked`
+ * scenario with each subagent isolated and no extension, from a clean parent checkout and from one with
+ * {@link DIRTY_PARENT_BYTES} of uncommitted change: they fail when a parked isolated subagent's session stays
+ * reachable, or the heap grows past the bound per finished subagent.
  *
  * `OMP_TEST_FINISHED_SUBAGENT_ROWS` picks the rows: `conversation` (the first row), `extensions`, `isolated`, or every
  * row (default).
@@ -104,6 +105,11 @@ const TEST_TIMEOUT_MS = Number(
  * below it. The reported field defect is about 8 MB per finished subagent.
  */
 const MAX_HEAP_BYTES_PER_FINISHED_SUBAGENT = 256 * 1024;
+/**
+ * The uncommitted change the parent checkout carries in the dirty isolated row. Every isolated run's baseline holds it
+ * as diff text, so a process that keeps one baseline per parked subagent grows by about twice the bound per subagent.
+ */
+const DIRTY_PARENT_BYTES = 512 * 1024;
 /** In every prompt of the parent (the probe writes it) and in nothing a subagent sees. */
 const PARENT_MARK = "FINISHED-SUBAGENT-HEAP-PARENT";
 const SUBAGENT_PATTERN = /finished-subagent-(\d+)/;
@@ -572,6 +578,8 @@ interface ProbeRow {
 	isolated: boolean;
 	/** The agent dir holds the marker extension and {@link EXTRA_EXTENSIONS}, and the probe turns discovery on. */
 	extensions: boolean;
+	/** With {@link isolated}, the bytes of uncommitted change the parent checkout carries (none by default). */
+	dirtyBytes?: number;
 }
 
 interface ProbeRun {
@@ -675,6 +683,7 @@ async function probe(root: string, port: number, row: ProbeRow): Promise<Omit<Pr
 				PI_CODING_AGENT_DIR: agentDir,
 				OMP_TEST_FINISHED_SUBAGENT_SCENARIO: row.scenario,
 				OMP_TEST_FINISHED_SUBAGENT_ISOLATED: row.isolated ? "1" : "0",
+				OMP_TEST_FINISHED_SUBAGENT_DIRTY_BYTES: String(row.dirtyBytes ?? 0),
 				OMP_TEST_FINISHED_SUBAGENT_DISCOVERY: row.extensions ? "1" : "0",
 				BUN_JSC_useJIT: "0",
 				BUN_JSC_useEagerCodeBlockJettisonTiming: "1",
@@ -841,45 +850,52 @@ describe.skipIf(!runsRows("extensions"))("extension modules of finished subagent
 });
 
 // If this regresses, every isolated subagent a session runs (production sets `task.isolation.enabled: true`) stays in
-// memory with its whole session after it parks, about 1 MB a subagent here, and is never given back.
-it.skipIf(!runsRows("isolated"))(
-	"keeps no part of a finished isolated subagent's session in the heap",
-	async () => {
-		const { stub, output, readings } = await runProbe({
-			scenario: "parked",
-			idleTtlMs: 1_000,
-			warming: false,
-			compacting: false,
-			isolated: true,
-			extensions: false,
-		});
-		const [first, last] = [readings[0]!, readings[readings.length - 1]!];
-		const added = BATCHES[BATCHES.length - 1]!;
-		const perSubagent = (last.heapSize - first.heapSize) / added;
-		const total = SPAWN ? BATCHES.reduce((sum, size) => sum + size, 0) : 0;
-		const report = [
-			`finished-subagent-heap, isolated subagents, no extension: ${Math.round(perSubagent)} B of heap per finished subagent between ${first.subagents} and ${last.subagents} (bound ${MAX_HEAP_BYTES_PER_FINISHED_SUBAGENT}); RssAnon ${rssAnonPerSubagent(first, last, added)}; subagent sessions still reachable ${readings.map(reading => reading.liveSubagentSessions).join(",")}; unparked ${readings.map(reading => reading.unparked).join(",")}`,
-			`stub: task calls ${JSON.stringify(stub.taskCalls)}, started ${stub.started.size}, finished ${stub.finished.size}, other calls ${stub.otherCalls}`,
-			`probe: ${output}`,
-		].join("\n");
-		console.log(report);
-		expect(
-			[...stub.bashFailed].map(([sub, problem]) => `${sub}: ${problem}`),
-			report,
-		).toEqual([]);
-		expect(stub.finished.size, report).toBe(total);
-		expect(last.subagents, report).toBe(total);
-		expect(
-			readings.map(reading => reading.unparked),
-			report,
-		).toEqual(readings.map(() => 0));
-		// The row: once every subagent parked, no parked subagent's session is reachable, and the heap does not grow
-		// with the subagents.
-		expect(
-			readings.map(reading => reading.liveSubagentSessions),
-			report,
-		).toEqual(readings.map(() => 0));
-		expect(perSubagent, report).toBeLessThan(MAX_HEAP_BYTES_PER_FINISHED_SUBAGENT);
-	},
-	TEST_TIMEOUT_MS,
-);
+// memory after it parks, with its whole session (about 1 MB a subagent here) or with its copy of the parent checkout's
+// uncommitted change (as much as the checkout carries), and is never given back.
+describe.skipIf(!runsRows("isolated"))("isolated subagents", () => {
+	it.each([
+		{ parent: "a clean parent checkout", dirtyBytes: 0 },
+		{ parent: "a parent checkout with uncommitted change", dirtyBytes: DIRTY_PARENT_BYTES },
+	])(
+		"keeps no part of a finished isolated subagent's session in the heap, from $parent",
+		async ({ dirtyBytes }) => {
+			const { stub, output, readings } = await runProbe({
+				scenario: "parked",
+				idleTtlMs: 1_000,
+				warming: false,
+				compacting: false,
+				isolated: true,
+				extensions: false,
+				dirtyBytes,
+			});
+			const [first, last] = [readings[0]!, readings[readings.length - 1]!];
+			const added = BATCHES[BATCHES.length - 1]!;
+			const perSubagent = (last.heapSize - first.heapSize) / added;
+			const total = SPAWN ? BATCHES.reduce((sum, size) => sum + size, 0) : 0;
+			const report = [
+				`finished-subagent-heap, isolated subagents, no extension, ${dirtyBytes} B of uncommitted change in the parent checkout: ${Math.round(perSubagent)} B of heap per finished subagent between ${first.subagents} and ${last.subagents} (bound ${MAX_HEAP_BYTES_PER_FINISHED_SUBAGENT}); RssAnon ${rssAnonPerSubagent(first, last, added)}; subagent sessions still reachable ${readings.map(reading => reading.liveSubagentSessions).join(",")}; unparked ${readings.map(reading => reading.unparked).join(",")}`,
+				`stub: task calls ${JSON.stringify(stub.taskCalls)}, started ${stub.started.size}, finished ${stub.finished.size}, other calls ${stub.otherCalls}`,
+				`probe: ${output}`,
+			].join("\n");
+			console.log(report);
+			expect(
+				[...stub.bashFailed].map(([sub, problem]) => `${sub}: ${problem}`),
+				report,
+			).toEqual([]);
+			expect(stub.finished.size, report).toBe(total);
+			expect(last.subagents, report).toBe(total);
+			expect(
+				readings.map(reading => reading.unparked),
+				report,
+			).toEqual(readings.map(() => 0));
+			// The row: once every subagent parked, no parked subagent's session is reachable, and the heap does not
+			// grow with the subagents.
+			expect(
+				readings.map(reading => reading.liveSubagentSessions),
+				report,
+			).toEqual(readings.map(() => 0));
+			expect(perSubagent, report).toBeLessThan(MAX_HEAP_BYTES_PER_FINISHED_SUBAGENT);
+		},
+		TEST_TIMEOUT_MS,
+	);
+});
