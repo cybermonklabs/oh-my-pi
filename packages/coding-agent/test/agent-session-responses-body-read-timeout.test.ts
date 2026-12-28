@@ -15,6 +15,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import {
 	FileSessionStorage,
 	type SessionStorage,
@@ -878,4 +879,66 @@ describe("AgentSession Responses request-body timeout recovery", () => {
 			await harness.cleanup();
 		}
 	}, 30_000);
+});
+
+// A payload refusal a blocked compaction ends is written after the compaction check: a newer turn's input stored while
+// the check waits ends the branch, and the old refusal written after it would read as that turn's outcome. The terminal
+// step writes it outside goal mode, and the active-goal pre-empt writes it in goal mode.
+describe("late payload refusal on a newer journal tail", () => {
+	for (const activeGoal of [false, true]) {
+		for (const newerInput of [false, true]) {
+			const label = `active goal: ${activeGoal}, newer input: ${newerInput}`;
+			it(`records the blocked payload refusal only for its own input (${label})`, async () => {
+				const entered = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				const harness = await createSessionHarness({
+					retryEnabled: false,
+					respond: () => new Response(null, { status: 413 }),
+				});
+				if (activeGoal) {
+					const now = Date.now();
+					harness.session.setGoalModeState({
+						enabled: true,
+						mode: "active",
+						goal: {
+							id: "goal-late-payload",
+							objective: "finish the ongoing work",
+							status: "active",
+							tokensUsed: 0,
+							timeUsedSeconds: 0,
+							createdAt: now,
+							updatedAt: now,
+						},
+					});
+				}
+				const check = vi.spyOn(SessionMaintenance.prototype, "checkCompaction").mockImplementation(async () => {
+					entered.resolve();
+					await release.promise;
+					return { continuationScheduled: false, automaticContinuationBlocked: true };
+				});
+				const prompt = harness.session.prompt("continue");
+				try {
+					await withTimeout(entered.promise, 5000, "the compaction check did not run");
+					expect(harness.requests).toHaveLength(1);
+					expect(persistedAssistantErrors(harness)).toHaveLength(0);
+					if (newerInput) {
+						harness.sessionManager.appendMessage({
+							role: "user",
+							content: "newer turn's input",
+							timestamp: Date.now(),
+						});
+					}
+					release.resolve();
+					await prompt;
+					await harness.session.waitForIdle();
+					expect(persistedAssistantErrors(harness)).toHaveLength(newerInput ? 0 : 1);
+				} finally {
+					release.resolve();
+					await prompt.catch(() => undefined);
+					check.mockRestore();
+					await harness.cleanup();
+				}
+			});
+		}
+	}
 });

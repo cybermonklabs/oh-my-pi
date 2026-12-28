@@ -1105,10 +1105,11 @@ type FailureRoute = {
 	readonly stopState: AgentRunStopState;
 	readonly deferredEnd: DeferredAgentEnd;
 	/**
-	 * Where the stored branch ended as the end began, before its first await, also for its resumes: the failed turn is
-	 * written only while the branch still ends there ({@link AgentSession} `#writeFailureRecord`).
+	 * Where the stored branch ends once the messages its run emitted are stored, before any write queued after the end
+	 * began, also for its resumes: the failed turn is written only while the branch still ends there
+	 * ({@link AgentSession} `#appendEndFailure`).
 	 */
-	readonly branchEnd: string | undefined;
+	readonly branchEnd: Promise<string | undefined> | undefined;
 	readonly ttsrAbortPendingAtAgentEnd: boolean;
 	readonly emptyOutputRecovery: "continue" | "terminal" | undefined;
 	readonly activeGoal: boolean;
@@ -7505,8 +7506,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				: undefined;
 		// The end routine this agent_end runs in ({@link #dispatchAgentEvent}): its retry decisions carry this token.
 		const endToken = event.type === "agent_end" ? this.#recovery.currentEnd : undefined;
-		// Where the stored branch ended as this end began, read before any await ({@link FailureRoute} `branchEnd`).
-		const branchEnd = event.type === "agent_end" ? this.#recovery.storedBranchEnd() : undefined;
+		// Where the stored branch ends once this run's own messages are stored ({@link FailureRoute} `branchEnd`): read
+		// in a reaction on the persistence tail registered now, before any await, so it runs after every write queued
+		// so far (the run's input and its replies, still being written as its end begins) and before any write queued
+		// later.
+		const branchEnd =
+			event.type === "agent_end"
+				? this.#messageEndPersistenceTail.then(() => this.#recovery.storedBranchEnd())
+				: undefined;
 		if (event.type === "agent_end") {
 			if (endReply) this.#lastAssistantReply = undefined;
 			stopState.deferredEnd = undefined;
@@ -8273,24 +8280,34 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * The one writer of the failed turn a run's end leaves: a content-less error turn is not written at its
-	 * message_end, and without this the session file stops at the turn's input and the provider's error is lost
-	 * (#6249). The terminal step writes it, and so does an end a stop or a retry cancellation cut short, at any step: a
-	 * cancelled end decides nothing (no retry, prune, compaction, continuation or stop hook), but the failure it ends is
-	 * still the turn's outcome. Idempotent, and a no-op for a turn with content. Nothing is written for a classifier
-	 * refusal or a content-less context overflow (persisted, one would replay an empty assistant turn on reload), for a
-	 * failed turn whose stop record a retry close took (that close writes it with its abort record), or once the stored
-	 * branch no longer ends where it ended as the end began (`branchEnd`): appended after a newer turn's input, the old
-	 * failure would read as that turn's outcome, as a saga close's would. Both are read just before the append, after
-	 * every wait.
+	 * The writer of the failed turn a run's end leaves: a content-less error turn is not written at its message_end,
+	 * and without this the session file stops at the turn's input and the provider's error is lost (#6249). The
+	 * terminal step writes it, and so does an end a stop or a retry cancellation cut short, at any step: a cancelled
+	 * end decides nothing (no retry, prune, compaction, continuation or stop hook), but the failure it ends is still the
+	 * turn's outcome. Nothing is written for a classifier refusal or a content-less context overflow (persisted, one
+	 * would replay an empty assistant turn on reload); a payload refusal a blocked compaction ends is written by its
+	 * step ({@link #appendEndFailure}).
 	 */
-	async #writeFailureRecord(msg: AssistantMessage, branchEnd: string | undefined): Promise<void> {
+	async #writeFailureRecord(msg: AssistantMessage, branchEnd: Promise<string | undefined> | undefined): Promise<void> {
 		if (this.#recovery.isClassifierRefusal(msg) || AIError.isContextOverflow(msg, this.model?.contextWindow ?? 0)) {
 			return;
 		}
+		await this.#appendEndFailure(msg, branchEnd);
+	}
+
+	/**
+	 * Appends the failed turn a run's end leaves, the one way every write of that end goes. Idempotent, and a no-op for
+	 * a turn with content. Nothing is written for a failed turn whose stop record a retry close took (that close writes
+	 * it with its abort record), or once the stored branch no longer ends where it ended once the run's own messages
+	 * were stored (`branchEnd`): appended after a newer turn's input, the old failure would read as that turn's outcome,
+	 * as a saga close's would. Both are read just before the append, after every wait (a compaction check, the request
+	 * capture).
+	 */
+	async #appendEndFailure(msg: AssistantMessage, branchEnd: Promise<string | undefined> | undefined): Promise<void> {
+		const end = await branchEnd;
 		await this.#recovery.persistTerminalEmptyErrorTurn(
 			msg,
-			() => !this.#recovery.stopRecordTaken(msg) && this.#recovery.storedBranchEnd() === branchEnd,
+			() => !this.#recovery.stopRecordTaken(msg) && this.#recovery.storedBranchEnd() === end,
 		);
 	}
 
@@ -8504,11 +8521,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		route.checkedCompaction = true;
 		if (!compactionResult.continuationScheduled && !compactionResult.automaticContinuationBlocked) return "next";
 		// Early return skips the error tail; persist the terminal 413 so the JSONL records why the goal stopped (#9235).
+		// The compaction check awaited: a newer turn's input may end the branch now ({@link #appendEndFailure}).
 		if (
 			compactionResult.automaticContinuationBlocked &&
 			(AIError.isPayloadRejection(msg) || !AIError.isContextOverflow(msg, this.model?.contextWindow ?? 0))
 		) {
-			await this.#recovery.persistTerminalEmptyErrorTurn(msg);
+			await this.#appendEndFailure(msg, route.branchEnd);
 		}
 		// Like the error tail it skips: a dead end that took the stored turn out of the live context
 		// records the drop, so a rebuild drops the turn too.
@@ -8612,8 +8630,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return;
 		}
 		const compactionResult = route.compactionResult;
+		// The compaction check awaited: a newer turn's input may end the branch now ({@link #appendEndFailure}).
 		if (compactionResult.automaticContinuationBlocked && AIError.isPayloadRejection(msg)) {
-			await this.#recovery.persistTerminalEmptyErrorTurn(msg);
+			await this.#appendEndFailure(msg, route.branchEnd);
 		}
 		// A dead end or a terminal timeout that took the stored turn out of the live context leaves no retry to
 		// record it: record the drop, so a rebuild drops the turn too.

@@ -1405,8 +1405,9 @@ export class TurnRecovery {
 
 	/**
 	 * Where the stored branch ends now: the entry id of its last message ({@link storedLastMessage}). A run's end reads
-	 * it as it begins, before its first await, as a saga close does ({@link #endTakenSaga}): the end then writes its
-	 * failure only while the branch still ends there, not after a newer turn's input.
+	 * it once the run's own messages are stored, before any write queued after the end began, as a saga close reads it
+	 * when it is taken ({@link #endTakenSaga}): the end then writes its failure only while the branch still ends there,
+	 * not after a newer turn's input.
 	 */
 	storedBranchEnd(): string | undefined {
 		return storedLastMessage(this.#host.sessionManager)?.entryId;
