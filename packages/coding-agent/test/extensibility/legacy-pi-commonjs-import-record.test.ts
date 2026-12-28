@@ -278,7 +278,7 @@ const P5_FILES = {
 };
 
 describe("CommonJS reach under overridden Module.wrapper", () => {
-	it("P5 import reach under Module.wrapper", async () => {
+	it("an import of a graph CommonJS file under a user Module.wrapper gets the default export that native Bun's import gives", async () => {
 		const dir = await writePackage(P5_FILES);
 		const rPath = path.join(dir, "r.cjs");
 		const entry = path.join(dir, "index.mjs");
@@ -306,7 +306,7 @@ describe("CommonJS reach under overridden Module.wrapper", () => {
 		expect(loaded).toEqual(twin);
 	});
 
-	it("P5 bridge under Module.wrapper", async () => {
+	it("the bridge's require of a graph CommonJS file under a user Module.wrapper wraps the body as native Bun's require does", async () => {
 		const dir = await writePackage(P5_FILES);
 		const rPath = path.join(dir, "r.cjs");
 		const entry = path.join(dir, "index.mjs");
@@ -335,7 +335,7 @@ describe("CommonJS reach under overridden Module.wrapper", () => {
 		expect(loaded).toEqual(twin);
 	});
 
-	it("P5 require in progress under Module.wrapper", async () => {
+	it("host code's require of a graph CommonJS file's plain path under a user Module.wrapper wraps the body as native Bun's require does", async () => {
 		const dir = await writePackage(P5_FILES);
 		const rPath = path.join(dir, "r.cjs");
 		const entry = path.join(dir, "index.mjs");
@@ -365,7 +365,7 @@ describe("CommonJS reach under overridden Module.wrapper", () => {
 });
 
 describe("CommonJS text registration on non-attributed routes", () => {
-	it("P6 builtin createRequire", async () => {
+	it("a createRequire from process.getBuiltinModule in a graph CommonJS file gets its own load's records, one evaluation per load, as native Bun gets one record", async () => {
 		const evalKey = "omp-p6-builtin-create-require-evals";
 		const files = {
 			"package.json": JSON.stringify({ name: "p6-builtin-create-require", type: "module" }),
@@ -423,7 +423,7 @@ describe("CommonJS text registration on non-attributed routes", () => {
 		expect(Array.isArray(log) ? log.filter(entry => entry === dir).length : 0, "dep.mjs runs once per load").toBe(2);
 	});
 
-	it("P6 literal package import", async () => {
+	it("a literal import of a package root from a graph CommonJS file gets the package's module target, where native Bun gets its main", async () => {
 		const dir = await writePackage({
 			"package.json": JSON.stringify({ name: "p6-literal-package-import", type: "module" }),
 			"node_modules/base/package.json": JSON.stringify({
@@ -461,7 +461,7 @@ describe("CommonJS text registration on non-attributed routes", () => {
 });
 
 describe("plain unloaded cache entries under import", () => {
-	it("g-plain-unloaded-import", async () => {
+	it("an import of a key under which user code put a plain object with loaded: false runs the file's body and replaces the entry, as native Bun's import does", async () => {
 		const evalKey = "omp-g-plain-unloaded-import-evals";
 		const files = {
 			"package.json": JSON.stringify({ name: "plain-unloaded-import", type: "module" }),

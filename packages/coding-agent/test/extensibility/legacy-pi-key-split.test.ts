@@ -2580,7 +2580,7 @@ function normalizeImporter(value: unknown, importer: string): unknown {
 }
 
 describe("non-attributed CommonJS routes compile through Bun's native CommonJS compiler", () => {
-	it("P3 bridge diagnostics and stack frame equal native Bun", async () => {
+	it("a failed import() in a graph CommonJS file that the bridge ran, and a body that throws under the bridge, give the diagnostics and the stack frame that native Bun gives under its require, naming the file by its key in the load where native names its plain path", async () => {
 		const root = await writeTree({
 			"package.json": PACKAGE_JSON,
 			"c.cjs": MISSING_IMPORT_CJS,
@@ -2634,7 +2634,7 @@ describe("non-attributed CommonJS routes compile through Bun's native CommonJS c
 		expect({ missing, frame }, "bridge diagnostics and stack frame").toEqual(twin);
 	});
 
-	it("P4 foreign-key serve diagnostics and stack frame equal native Bun", async () => {
+	it("a graph CommonJS file that an import or a require reaches under the key of a load that does not hold it gives, for a failed import() and a thrown body, the diagnostics and the stack frame that native Bun gives, naming the file by the key of the load that holds it where native names its plain path", async () => {
 		for (const reach of ["import", "require"] as const) {
 			const root = await writeTree({
 				"package.json": PACKAGE_JSON,
