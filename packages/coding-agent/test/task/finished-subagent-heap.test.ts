@@ -34,9 +34,14 @@
  * extensions (`shared`), and with each isolated in its own checkout (`isolated`, as production's
  * `task.isolation.enabled: true` allows), where the subagent's session discovers and loads its extensions itself. They
  * fail when the markers the process holds grow with the finished subagents. `OMP_TEST_FINISHED_SUBAGENT_EXTENSIONS`
- * names more extension files to put beside the marker (comma-separated; e.g. pi-envoy's `dist/envoy.js`), and
- * `OMP_TEST_FINISHED_SUBAGENT_ROWS` picks the rows: `conversation` (the first row), `extensions`, or every row
- * (default).
+ * names more extension files to put beside the marker (comma-separated; e.g. pi-envoy's `dist/envoy.js`).
+ *
+ * The isolated row (`keeps no part of a finished isolated subagent's session in the heap`) runs the `parked` scenario
+ * with each subagent isolated and no extension: it fails when a parked isolated subagent's session stays reachable,
+ * or the heap grows past the bound per finished subagent.
+ *
+ * `OMP_TEST_FINISHED_SUBAGENT_ROWS` picks the rows: `conversation` (the first row), `extensions`, `isolated`, or every
+ * row (default).
  */
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
@@ -59,8 +64,10 @@ const COMPACTING = SCENARIO === "compaction" || SCENARIO === "compaction-message
 const COOLING = SCENARIO.startsWith("cooldown");
 /** In `revived`: how many times each subagent is revived by a message (the probe reads the same variable). */
 const REVIVE_CYCLES = Number(Bun.env.OMP_TEST_FINISHED_SUBAGENT_REVIVE_CYCLES ?? 3);
-/** Which rows run: `conversation` (the first), `extensions` (the extension rows), or every row (default). */
+/** Which rows run: `conversation` (the first), `extensions` (the extension rows), `isolated`, or every row (default). */
 const ROWS = Bun.env.OMP_TEST_FINISHED_SUBAGENT_ROWS ?? "all";
+/** Whether {@link ROWS} picks the rows named `rows`. */
+const runsRows = (rows: "conversation" | "extensions" | "isolated"): boolean => ROWS === "all" || ROWS === rows;
 /** Extension files the extension rows put in the agent dir beside the marker extension; paths from the cwd. */
 const EXTRA_EXTENSIONS = (Bun.env.OMP_TEST_FINISHED_SUBAGENT_EXTENSIONS ?? "").split(",").filter(Boolean);
 /**
@@ -636,7 +643,7 @@ function rssAnonPerSubagent(first: Reading, last: Reading, added: number): strin
 
 // If this regresses, a long session's memory grows with every subagent it has run, by about the size of each one's
 // conversation, and is never given back: a busy session fills its pod's memory.
-it.skipIf(ROWS === "extensions")(
+it.skipIf(!runsRows("conversation"))(
 	"keeps no part of a finished subagent's conversation in the heap",
 	async () => {
 		const { stub, output, readings } = await runProbe({
@@ -702,7 +709,7 @@ it.skipIf(ROWS === "extensions")(
 
 // If this regresses, every isolated subagent a session runs evaluates each of its extension modules again (pi-envoy's
 // bundle is 3.6 MB), and the process keeps every copy for the rest of its life.
-describe.skipIf(ROWS === "conversation")("extension modules of finished subagents", () => {
+describe.skipIf(!runsRows("extensions"))("extension modules of finished subagents", () => {
 	it.each([
 		{ name: "shared", isolated: false },
 		{ name: "isolated", isolated: true },
@@ -759,3 +766,47 @@ describe.skipIf(ROWS === "conversation")("extension modules of finished subagent
 		TEST_TIMEOUT_MS,
 	);
 });
+
+// If this regresses, every isolated subagent a session runs (production sets `task.isolation.enabled: true`) stays in
+// memory with its whole session after it parks, about 1 MB a subagent here, and is never given back.
+it.skipIf(!runsRows("isolated"))(
+	"keeps no part of a finished isolated subagent's session in the heap",
+	async () => {
+		const { stub, output, readings } = await runProbe({
+			scenario: "parked",
+			idleTtlMs: 1_000,
+			warming: false,
+			compacting: false,
+			isolated: true,
+			extensions: false,
+		});
+		const [first, last] = [readings[0]!, readings[readings.length - 1]!];
+		const added = BATCHES[BATCHES.length - 1]!;
+		const perSubagent = (last.heapSize - first.heapSize) / added;
+		const total = SPAWN ? BATCHES.reduce((sum, size) => sum + size, 0) : 0;
+		const report = [
+			`finished-subagent-heap, isolated subagents, no extension: ${Math.round(perSubagent)} B of heap per finished subagent between ${first.subagents} and ${last.subagents} (bound ${MAX_HEAP_BYTES_PER_FINISHED_SUBAGENT}); RssAnon ${rssAnonPerSubagent(first, last, added)}; subagent sessions still reachable ${readings.map(reading => reading.liveSubagentSessions).join(",")}; unparked ${readings.map(reading => reading.unparked).join(",")}`,
+			`stub: task calls ${JSON.stringify(stub.taskCalls)}, started ${stub.started.size}, finished ${stub.finished.size}, other calls ${stub.otherCalls}`,
+			`probe: ${output}`,
+		].join("\n");
+		console.log(report);
+		expect(
+			[...stub.bashFailed].map(([sub, problem]) => `${sub}: ${problem}`),
+			report,
+		).toEqual([]);
+		expect(stub.finished.size, report).toBe(total);
+		expect(last.subagents, report).toBe(total);
+		expect(
+			readings.map(reading => reading.unparked),
+			report,
+		).toEqual(readings.map(() => 0));
+		// The row: once every subagent parked, no parked subagent's session is reachable, and the heap does not grow
+		// with the subagents.
+		expect(
+			readings.map(reading => reading.liveSubagentSessions),
+			report,
+		).toEqual(readings.map(() => 0));
+		expect(perSubagent, report).toBeLessThan(MAX_HEAP_BYTES_PER_FINISHED_SUBAGENT);
+	},
+	TEST_TIMEOUT_MS,
+);
