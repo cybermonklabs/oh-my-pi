@@ -1,7 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { hasFsCode, isEnoent, isRecord, toError, untilAborted } from "@oh-my-pi/pi-utils";
+import { hasFsCode, isEexist, isEnoent, isRecord, toError, untilAborted } from "@oh-my-pi/pi-utils";
 import type { Browser, CDPSession, Connection, HTTPResponse, Page } from "puppeteer-core";
 import { ToolError } from "../tool-errors";
 import { replaceFileAcrossDevices, replaceFileAtomically } from "../../utils/atomic-file";
@@ -46,8 +46,9 @@ export interface DownloadWaitOptions extends DownloadPlacement {
 export interface DownloadManagerOptions {
 	/**
 	 * Give each tab its own folder by saving under download GUIDs and moving each tab's own files. Leave it off for a
-	 * browser the user drives (connected, relay): there the folder also receives the user's own downloads, which would
-	 * otherwise be saved under bare GUIDs nobody renames.
+	 * browser the user drives (connected, relay), whose own downloads would be saved under bare GUIDs nobody renames. A
+	 * connected browser without a window gets it all the same: nobody there can answer Chrome, and the headless shell
+	 * saves only what a client gives a folder.
 	 */
 	perTab: boolean;
 	/**
@@ -82,6 +83,9 @@ interface DownloadWaiter {
 	release(): void;
 }
 
+/** How much older than the moment omp began to listen a new file can look, on a file system with coarse times. */
+const FILE_TIME_SLACK_MS = 2_000;
+
 /** Chromium names an `allowAndName` download after its GUID, a lowercase UUID. */
 const DOWNLOAD_GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -104,12 +108,14 @@ export class DownloadManager {
 	readonly #page: Page;
 	readonly #targetId: string;
 	readonly #defaultDirectory: string;
-	readonly #perTab: boolean;
+	#perTab: boolean;
 	readonly #relay: boolean;
 	readonly #notice: (text: string) => boolean;
 	#directory?: string;
 	#arming?: Promise<void>;
 	#session?: CDPSession;
+	/** When this manager began to hear Chromium's downloads; 0 for the relay, which also hands over earlier ones. */
+	#listeningSince = 0;
 	#connection?: Connection;
 	readonly #pending = new Map<string, PendingDownload>();
 	/** Chrome's items the relay attributed to this tab, by id; `ended` once settled. */
@@ -162,22 +168,26 @@ export class DownloadManager {
 
 	/**
 	 * Point the browser's one download folder at this tab's folder. Per tab, files are saved under their download GUID
-	 * so tabs never overwrite each other's, and each tab moves its own into its folder under the suggested name. The
-	 * relay cannot point Chrome anywhere (the tab supervisor refuses a folder for it).
+	 * so tabs never overwrite each other's, and each tab moves its own into its folder under the suggested name. A
+	 * connected browser with a window keeps its own folder, since the user's downloads and Chrome's own files go there
+	 * too, and Chrome replaces same-named files in a folder a client names. The relay cannot point Chrome anywhere (the
+	 * tab supervisor refuses a folder for it).
 	 */
 	async enable(directory?: string): Promise<void> {
 		if (this.#relay) return;
-		const resolved = path.resolve(directory ?? this.#defaultDirectory);
-		await fs.mkdir(resolved, { recursive: true });
 		if (!this.#session) {
+			this.#perTab ||= await isHeadless(this.#browser);
 			this.#session = await createBrowserSession(this.#browser);
+			this.#listeningSince = Date.now();
 			this.#session.on("Browser.downloadWillBegin", this.#willBegin);
 			this.#session.on("Browser.downloadProgress", this.#progress);
 		}
+		const folder = directory ?? (this.#perTab ? this.#defaultDirectory : undefined);
+		const resolved = folder && path.resolve(folder);
+		if (resolved) await fs.mkdir(resolved, { recursive: true });
 		const context = this.#page.browserContext() as { id?: string };
 		await this.#session.send("Browser.setDownloadBehavior", {
-			behavior: this.#perTab ? "allowAndName" : "allow",
-			downloadPath: resolved,
+			...(this.#perTab ? { behavior: "allowAndName", downloadPath: resolved } : { behavior: "default" }),
 			eventsEnabled: true,
 			...(context.id ? { browserContextId: context.id } : {}),
 		});
@@ -240,7 +250,7 @@ export class DownloadManager {
 		}
 		const ready = this.#unclaimed.shift();
 		if (ready instanceof ToolError) throw ready;
-		if (ready) return { ...(await this.#place(ready, placement)) };
+		if (ready) return await this.#deliver(ready, placement);
 		if (signal?.aborted) throw signal.reason;
 		const { promise, resolve, reject } = Promise.withResolvers<BrowserDownload>();
 		const onAbort = () => {
@@ -285,6 +295,8 @@ export class DownloadManager {
 		for (const pending of this.#pending.values()) {
 			seen.push(`a download of ${pending.url} is still running (${pending.receivedBytes} bytes)`);
 		}
+		if (this.#pending.size > 0 && !this.#perTab)
+			seen.push("Chrome may be waiting for its user: a Save As window, or a warning about the file");
 		if (seen.length > 0) return seen.join("; ");
 		return this.#relay
 			? "no download started in this tab; if Chrome shows a download prompt or bubble, it waits for an answer there"
@@ -458,7 +470,8 @@ export class DownloadManager {
 			this.#note(`a download of ${event.url} started in another tab`);
 			return;
 		}
-		this.#pending.set(event.guid, { ...event, receivedBytes: 0 });
+		const suggestedFilename = typeof event.suggestedFilename === "string" ? event.suggestedFilename : "";
+		this.#pending.set(event.guid, { ...event, suggestedFilename, receivedBytes: 0 });
 	};
 
 	readonly #progress = (event: DownloadProgress): void => {
@@ -495,28 +508,21 @@ export class DownloadManager {
 
 	async #complete(pending: PendingDownload, filePath: string | undefined): Promise<void> {
 		const directory = this.#directory ?? this.#defaultDirectory;
-		const source = filePath ?? path.join(directory, this.#perTab ? pending.guid : pending.suggestedFilename);
+		const source = filePath ?? (this.#perTab ? path.join(directory, pending.guid) : "");
 		// Chromium saves on its own machine: a browser reached through an `app` CDP URL may run on another one.
 		if (!(await savedFileAppears(source))) {
 			this.#settle(
 				new ToolError(
-					`Download failed: ${pending.url}: the browser finished it, but no file is at ${source} on this machine`,
+					`Download failed: ${pending.url}: the browser finished it, but ${source ? `no file is at ${source} on this machine` : "did not say where it saved the file"}`,
 				),
 			);
 			return;
 		}
-		const name = typeof pending.suggestedFilename === "string" ? path.basename(pending.suggestedFilename) : "";
-		const target = path.join(directory, name);
+		const name = path.basename(pending.suggestedFilename);
 		// Only the last segment of the suggested name is used; anything else, or a download that cannot be moved, is
 		// reported where Chromium saved it.
-		const movable =
-			this.#perTab && !["", ".", ".."].includes(name) && (await canMoveDownload(source, pending.guid, target));
-		const downloadPath = movable
-			? await moveDownload(source, target).then(
-					() => target,
-					() => source,
-				)
-			: source;
+		const movable = this.#perTab && !["", ".", ".."].includes(name) && (await isGuidFile(source, pending.guid));
+		const downloadPath = movable ? await moveToFreeName(source, directory, name).catch(() => source) : source;
 		const download: BrowserDownload = {
 			path: downloadPath,
 			suggestedFilename: pending.suggestedFilename,
@@ -527,6 +533,7 @@ export class DownloadManager {
 			bytes: pending.receivedBytes,
 			state: "complete",
 		};
+		if (!this.#perTab && this.#directory) await this.#place(download, { dir: this.#directory });
 		this.#completed.push(download);
 		this.#settle(download);
 	}
@@ -536,8 +543,10 @@ export class DownloadManager {
 		const waiter = this.#waiters.shift();
 		if (!waiter) {
 			this.#unclaimed.push(result);
-			if (!(result instanceof ToolError))
+			if (!(result instanceof ToolError)) {
 				this.#tell(describeEnded(result, this.#navigationDownloads.has(result.finalUrl)));
+				this.explain(result);
+			}
 			return;
 		}
 		waiter.release();
@@ -546,7 +555,31 @@ export class DownloadManager {
 			waiter.reject(result);
 			return;
 		}
-		this.#place(result, waiter.placement).then(download => waiter.resolve({ ...download }), waiter.reject);
+		this.#deliver(result, waiter.placement).then(waiter.resolve, waiter.reject);
+	}
+
+	async #deliver(download: BrowserDownload, placement: DownloadPlacement): Promise<BrowserDownload> {
+		const placed = await this.#place(download, placement);
+		this.explain(placed, placement);
+		return { ...placed };
+	}
+
+	/**
+	 * Tell what an agent could overlook in an ended download: the page's name still belongs to an older file, or the
+	 * user's Chrome may have saved nothing because of its user's settings.
+	 */
+	explain(download: BrowserDownload, placement: DownloadPlacement = {}): void {
+		if (download.state === "complete") {
+			const taken = placement.filename === undefined ? takenName(download) : undefined;
+			if (taken)
+				this.#tell(
+					`${taken} was already in ${chromeDirname(download.path)}, so this download is ${download.filename}.`,
+				);
+		} else if (!this.#perTab && !this.#relay) {
+			this.#tell(
+				`Chrome cancelled the download of ${download.url} and saved nothing. If "Ask where to save each file" is on, its Save As window was closed or could not open. tab.fetchFile(url) saves without that window.`,
+			);
+		}
 	}
 
 	/**
@@ -557,9 +590,10 @@ export class DownloadManager {
 		if (download.state !== "complete" || (placement.dir === undefined && placement.filename === undefined)) {
 			return download;
 		}
-		const name = placement.filename ?? download.filename;
-		const target = path.join(placement.dir ?? chromeDirname(download.path), name);
-		if (target === download.path) return download;
+		const current = chromeDirname(download.path);
+		const directory = placement.dir ?? current;
+		if (directory === current && (placement.filename ?? download.filename) === download.filename) return download;
+		let target = path.join(directory, placement.filename ?? takenName(download) ?? download.filename);
 		if (!(await savedFileAppears(download.path))) {
 			this.#tell(
 				`Chrome saved ${download.filename} at ${download.path}, which is not on this machine, so omp could not move it to ${target}.`,
@@ -567,14 +601,22 @@ export class DownloadManager {
 			return download;
 		}
 		try {
-			await moveDownload(download.path, target);
+			if (!(await isSavedFile(download, this.#listeningSince))) {
+				this.#tell(
+					`omp did not move ${download.path} to ${target}: it is not a file Chrome just saved (it is a link, older, or of another size).`,
+				);
+				return download;
+			}
+			if (placement.filename === undefined)
+				target = await moveToFreeName(download.path, directory, path.basename(target));
+			else await moveDownload(download.path, target);
 		} catch (error) {
 			this.#tell(`omp could not move ${download.path} to ${target}: ${toError(error).message}`);
 			return download;
 		}
 		// The listed entry is the same object: `downloads()` shows where the file is now.
 		download.path = target;
-		download.filename = name;
+		download.filename = path.basename(target);
 		return download;
 	}
 
@@ -624,6 +666,20 @@ export class DownloadManager {
 			this.#tell(`The page opened a PDF at ${url}, but omp could not save it: ${toError(error).message}`);
 		}
 	}
+}
+
+/** Whether a browser has no window: Chrome then says so in its user agent, the headless shell in its product too. */
+async function isHeadless(browser: Browser): Promise<boolean> {
+	const { product, userAgent } = await browserConnection(browser).send("Browser.getVersion");
+	return `${product} ${userAgent}`.includes("HeadlessChrome");
+}
+
+/** The suggested name, when omp or Chrome saved the file as `name (1).ext` because that one was taken. */
+function takenName(download: BrowserDownload): string | undefined {
+	const unnumbered = download.filename.replace(/ \(\d+\)((?:\.[^.]*)*)$/, "$1");
+	return unnumbered !== download.filename && unnumbered === path.basename(download.suggestedFilename)
+		? unnumbered
+		: undefined;
 }
 
 /** What the user is told of a download nobody waited for. */
@@ -805,7 +861,7 @@ export async function fetchFileFromPage(
 	const suggestedFilename = responseFilename(head.disposition, head.url || url);
 	const filename = options.filename === undefined ? suggestedFilename : plainFilename(options.filename);
 	await fs.mkdir(options.directory, { recursive: true });
-	const target = path.join(options.directory, filename);
+	let target = path.join(options.directory, filename);
 	const partial = `${target}.omp-${head.id}.part`;
 	const file = await fs.open(partial, "w");
 	let bytes = 0;
@@ -859,7 +915,8 @@ export async function fetchFileFromPage(
 			if (chunk.done) break;
 		}
 		await file.close();
-		await moveDownload(partial, target);
+		if (options.filename === undefined) target = await moveToFreeName(partial, options.directory, filename);
+		else await moveDownload(partial, target);
 		saved = true;
 	} finally {
 		if (!saved) {
@@ -872,7 +929,7 @@ export async function fetchFileFromPage(
 	return {
 		path: target,
 		suggestedFilename,
-		filename,
+		filename: path.basename(target),
 		url,
 		finalUrl: head.url || url,
 		mimeType: mimeTypeOf(head.contentType),
@@ -899,24 +956,49 @@ async function savedFileAppears(file: string): Promise<boolean> {
 }
 
 /**
- * Whether `source` is a regular file saved under a UUID-shaped download GUID, and `target` is free or a file it may
- * replace. The peer names the GUID, the saved path and the suggested name, so a symlink or directory stays where it is.
+ * Whether `source` is a regular file saved under a UUID-shaped download GUID. The peer names both, so a symlink or
+ * directory stays where it is.
  */
-async function canMoveDownload(source: string, guid: string, target: string): Promise<boolean> {
-	if (!DOWNLOAD_GUID.test(guid) || path.basename(source) !== guid) return false;
-	return (await entryKind(source)) === "file" && (await entryKind(target)) !== "other";
+async function isGuidFile(source: string, guid: string): Promise<boolean> {
+	return DOWNLOAD_GUID.test(guid) && path.basename(source) === guid && (await fs.lstat(source)).isFile();
 }
 
-/** What a path names, without following a symlink there. */
-async function entryKind(file: string): Promise<"file" | "missing" | "other"> {
-	try {
-		return (await fs.lstat(file)).isFile() ? "file" : "other";
-	} catch (error) {
-		return isEnoent(error) ? "missing" : "other";
+/**
+ * Whether the file at a download's path is the one the browser saved. A Chrome on another machine can name a path where
+ * this one has a file of the user's: a link, one of another size, or one written before omp began to listen.
+ */
+async function isSavedFile(download: BrowserDownload, listeningSince: number): Promise<boolean> {
+	const stat = await fs.lstat(download.path);
+	return stat.isFile() && stat.size === download.bytes && stat.mtimeMs >= listeningSince - FILE_TIME_SLACK_MS;
+}
+
+/**
+ * Move a saved file into `directory` as `name`, or as the next free `name (1).ext`; resolves with its path. The name is
+ * taken by creating it, so another tab's download cannot take it too, and no file already there is replaced.
+ */
+async function moveToFreeName(source: string, directory: string, name: string): Promise<string> {
+	await fs.mkdir(directory, { recursive: true });
+	const { name: stem, ext } = path.parse(name);
+	let target = path.join(directory, name);
+	for (let copy = 1; ; copy++) {
+		try {
+			await fs.writeFile(target, "", { flag: "wx" });
+			break;
+		} catch (error) {
+			if (!isEexist(error)) throw error;
+			target = path.join(directory, `${stem} (${copy})${ext}`);
+		}
 	}
+	try {
+		await moveDownload(source, target);
+	} catch (error) {
+		await fs.rm(target, { force: true });
+		throw error;
+	}
+	return target;
 }
 
-/** Move a saved file into place, replacing a same-named file as Chromium's own saves do. */
+/** Move a saved file to `target`, replacing a file there. */
 async function moveDownload(source: string, target: string): Promise<void> {
 	await fs.mkdir(path.dirname(target), { recursive: true });
 	try {

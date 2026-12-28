@@ -8,7 +8,11 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
 import { createBrowserPrelude } from "@oh-my-pi/pi-coding-agent/tools/browser";
 import { findFreeCdpPort } from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
-import { DownloadManager, responseFilename } from "@oh-my-pi/pi-coding-agent/tools/browser/downloads";
+import {
+	DownloadManager,
+	type DownloadPlacement,
+	responseFilename,
+} from "@oh-my-pi/pi-coding-agent/tools/browser/downloads";
 import {
 	buildHeadlessLaunchArgs,
 	closeLaunchedBrowser,
@@ -54,8 +58,15 @@ function browserHost(settings: Record<string, unknown> = {}) {
 		}),
 	};
 	const prelude = createBrowserPrelude(session);
+	/** What the calls printed beside their results. */
+	const printed: string[] = [];
 	const invoke = (parameters: unknown, signal?: AbortSignal) =>
-		prelude.invoke(parameters, { session, toolCallId: `browser-open-options-${crypto.randomUUID()}`, signal });
+		prelude.invoke(parameters, {
+			session,
+			toolCallId: `browser-open-options-${crypto.randomUUID()}`,
+			signal,
+			print: text => printed.push(text),
+		});
 	const run = async (name: string, code: string) => returnedValue(await invoke({ action: "run", name, code }));
 	const call = async (name: string, method: string, ...args: unknown[]) =>
 		returnedValue(await invoke({ action: "call", name, chain: [{ method, args }] }));
@@ -63,7 +74,7 @@ function browserHost(settings: Record<string, unknown> = {}) {
 		const result = await invoke({ action: "open", ...parameters });
 		return result.content.map(part => (part.type === "text" ? part.text : "")).join("\n");
 	};
-	return { invoke, run, call, open };
+	return { invoke, run, call, open, printed };
 }
 
 function returnedValue(result: { details?: unknown }): unknown {
@@ -228,6 +239,7 @@ describe("browser open options CDP helpers", () => {
 	async function fakeDownloads(
 		send: (method: string, params: unknown) => Promise<unknown> = async () => undefined,
 		perTab = true,
+		version = { product: "Chrome/158.0.0.0", userAgent: "Mozilla/5.0 Chrome/158.0.0.0 Safari/537.36" },
 	) {
 		const directory = await tempDir();
 		const elsewhere = await tempDir();
@@ -241,23 +253,45 @@ describe("browser open options CDP helpers", () => {
 		// The root connection names its own browser target; downloads are heard on a session attached to it.
 		const browser = {
 			_connection: {
-				send: async () => ({ targetInfo: { targetId: "own-browser-target", type: "browser" } }),
+				send: async (method: string) =>
+					method === "Browser.getVersion"
+						? version
+						: { targetInfo: { targetId: "own-browser-target", type: "browser" } },
 				createSession: async () => session,
 			},
 		} as unknown as Browser;
 		const page = { frames: () => [{ _id: "frame" }], browserContext: () => ({}) } as unknown as Page;
-		const downloads = new DownloadManager(browser, page, "tab", { perTab, relay: false, notice: () => true });
+		const notices: string[] = [];
+		const downloads = new DownloadManager(browser, page, "tab", {
+			perTab,
+			relay: false,
+			notice: text => notices.push(text) > 0,
+		});
+		const begin = (guid: unknown, suggestedFilename: unknown) =>
+			listeners.get("Browser.downloadWillBegin")!({
+				guid,
+				url: "https://example.com/",
+				suggestedFilename,
+				frameId: "frame",
+			});
+		const end = (guid: unknown, state: "completed" | "canceled", filePath?: string) =>
+			listeners.get("Browser.downloadProgress")!({
+				guid,
+				state,
+				receivedBytes: state === "completed" ? 5 : 0,
+				filePath,
+			});
 		const complete = async (
 			guid: unknown,
 			filePath: string | undefined,
 			suggestedFilename: unknown = "../../report.txt",
+			placement: DownloadPlacement = {},
 		) => {
 			await downloads.enable(directory);
-			const waiting = downloads.wait();
+			const waiting = downloads.wait(placement);
 			await downloads.arming;
-			const started = { guid, url: "https://example.com/", suggestedFilename, frameId: "frame" };
-			listeners.get("Browser.downloadWillBegin")!(started);
-			listeners.get("Browser.downloadProgress")!({ guid, state: "completed", receivedBytes: 5, filePath });
+			begin(guid, suggestedFilename);
+			end(guid, "completed", filePath);
 			return (await waiting).path;
 		};
 		/** A file Chromium saved under a UUID download GUID. */
@@ -267,7 +301,8 @@ describe("browser open options CDP helpers", () => {
 			await Bun.write(saved, content);
 			return { guid, saved };
 		};
-		return { directory, elsewhere, downloads, complete, guidFile, report: path.join(directory, "report.txt") };
+		const report = path.join(directory, "report.txt");
+		return { directory, elsewhere, downloads, notices, begin, end, complete, guidFile, report };
 	}
 
 	it("names a fetched file after its Content-Disposition, else its URL, as a plain file name", () => {
@@ -337,9 +372,10 @@ describe("browser open options CDP helpers", () => {
 		const { guid, saved } = await guidFile();
 		await Bun.write(path.join(report, "notes.txt"), "notes");
 		failOnce("rename", "EPERM");
-		expect(await complete(guid, saved)).toBe(saved);
+		const free = path.join(path.dirname(report), "report (1).txt");
+		expect(await complete(guid, saved)).toBe(free);
 		expect(await Bun.file(path.join(report, "notes.txt")).text()).toBe("notes");
-		expect(await Bun.file(saved).text()).toBe("bytes");
+		expect(await Bun.file(free).text()).toBe("bytes");
 	});
 
 	it("publishes under the suggested name after a transient Windows share lock", async () => {
@@ -353,31 +389,192 @@ describe("browser open options CDP helpers", () => {
 	});
 
 	it.each([
-		{ failing: "copyFile", code: "EIO", published: false, content: "earlier report" },
-		{ failing: "unlink", code: "EACCES", published: true, content: "bytes" },
-	] as const)("cross-device move whose $failing fails", async ({ failing, code, published, content }) => {
+		{ failing: "copyFile", code: "EIO", published: false },
+		{ failing: "unlink", code: "EACCES", published: true },
+	] as const)("cross-device move whose $failing fails", async ({ failing, code, published }) => {
 		const { directory, complete, guidFile, report } = await fakeDownloads();
 		const { guid, saved } = await guidFile();
 		await Bun.write(report, "earlier report");
+		const free = path.join(directory, "report (1).txt");
 		failOnce("rename", "EXDEV");
 		failOnce(failing, code);
-		expect(await complete(guid, saved)).toBe(published ? report : saved);
-		expect(await Bun.file(report).text()).toBe(content);
-		expect(await fs.readdir(directory)).toEqual(["report.txt"]);
+		expect(await complete(guid, saved)).toBe(published ? free : saved);
+		expect(await Bun.file(report).text()).toBe("earlier report");
+		expect((await fs.readdir(directory)).sort()).toEqual(
+			published ? ["report (1).txt", "report.txt"] : ["report.txt"],
+		);
 	});
 
-	it("keeps real file names and leaves files in place in a browser the user drives", async () => {
+	it("leaves Chrome's folder alone in a connected browser with a window, and moves only the tab's file", async () => {
 		const behaviors: unknown[] = [];
-		const { elsewhere, complete } = await fakeDownloads(async (method, params) => {
+		const { elsewhere, complete, report } = await fakeDownloads(async (method, params) => {
 			if (method === "Browser.setDownloadBehavior") behaviors.push(params);
 		}, false);
 		const saved = path.join(elsewhere, "report.txt");
 		await Bun.write(saved, "bytes");
 
-		expect(await complete(crypto.randomUUID(), saved)).toBe(saved);
-		expect(await Bun.file(saved).text()).toBe("bytes");
+		expect(await complete(crypto.randomUUID(), saved)).toBe(report);
+		expect(await Bun.file(report).text()).toBe("bytes");
 		expect(behaviors.length).toBeGreaterThan(0);
-		for (const params of behaviors) expect(params).toMatchObject({ behavior: "allow" });
+		for (const params of behaviors) expect(params).toEqual({ behavior: "default", eventsEnabled: true });
+	});
+
+	it.each([
+		{ browser: "headless Chrome", product: "Chrome/158.0.0.0", userAgent: "Mozilla/5.0 HeadlessChrome/158.0.0.0" },
+		{ browser: "headless shell with an agent of its own", product: "HeadlessChrome/158.0.0.0", userAgent: "mine" },
+	])("saves under GUIDs in the tab's folder in a connected $browser", async version => {
+		const behaviors: unknown[] = [];
+		const { complete, guidFile, report } = await fakeDownloads(
+			async (method, params) => {
+				if (method === "Browser.setDownloadBehavior") behaviors.push(params);
+			},
+			false,
+			version,
+		);
+		const { guid, saved } = await guidFile();
+		expect(await complete(guid, saved)).toBe(report);
+		expect(behaviors.length).toBeGreaterThan(0);
+		for (const params of behaviors) expect(params).toMatchObject({ behavior: "allowAndName" });
+	});
+
+	it("leaves a download where Chrome saved it in a connected tab without a folder, and says why its name differs", async () => {
+		const { elsewhere, downloads, begin, end, notices } = await fakeDownloads(async () => undefined, false);
+		const saved = path.join(elsewhere, "report (1).txt");
+		await Bun.write(saved, "bytes");
+		const guid = crypto.randomUUID();
+		const waiting = downloads.wait();
+		await downloads.arming;
+		begin(guid, "report.txt");
+		end(guid, "completed", saved);
+		expect(await waiting).toMatchObject({ path: saved, filename: "report (1).txt" });
+		expect(await Bun.file(saved).text()).toBe("bytes");
+		expect(notices).toEqual([`report.txt was already in ${elsewhere}, so this download is report (1).txt.`]);
+	});
+
+	it("gives a download the next free name when its own is taken, and says so", async () => {
+		const { directory, complete, guidFile, report, notices } = await fakeDownloads();
+		const { guid, saved } = await guidFile();
+		const link = path.join(directory, "report (1).txt");
+		await Bun.write(report, "the user's own");
+		await fs.symlink(path.join(directory, "nowhere"), link);
+		const free = path.join(directory, "report (2).txt");
+		expect(await complete(guid, saved)).toBe(free);
+		expect(await Bun.file(free).text()).toBe("bytes");
+		expect(await Bun.file(report).text()).toBe("the user's own");
+		expect(await fs.readlink(link)).toBe(path.join(directory, "nowhere"));
+		expect(notices).toEqual([`report.txt was already in ${directory}, so this download is report (2).txt.`]);
+	});
+
+	it("says that a name was taken when the download ends and again to the wait that takes it later", async () => {
+		const { directory, downloads, begin, end, guidFile, report, notices } = await fakeDownloads();
+		await Bun.write(report, "the user's own");
+		const { guid, saved } = await guidFile();
+		await downloads.enable(directory);
+		begin(guid, "report.txt");
+		end(guid, "completed", saved);
+		while (downloads.list().length === 0) await Bun.sleep(1);
+		const free = path.join(directory, "report (1).txt");
+		const taken = `report.txt was already in ${directory}, so this download is report (1).txt.`;
+		const ended = `A download of https://example.com/ was saved to ${free} (tab.downloads() lists it).`;
+		expect(notices.splice(0)).toEqual([ended, taken]);
+		expect((await downloads.wait()).path).toBe(free);
+		expect(notices).toEqual([taken]);
+	});
+
+	it("gives downloads that end at once in several tabs a name each", async () => {
+		const wanted = await tempDir();
+		await Bun.write(path.join(wanted, "report.txt"), "the user's own");
+		const tabs = Array.from({ length: 8 }, (_, tab) => `tab ${tab}`);
+		const paths = await Promise.all(
+			tabs.map(async content => {
+				const { complete, guidFile } = await fakeDownloads();
+				const { guid, saved } = await guidFile(content);
+				return await complete(guid, saved, "report.txt", { dir: wanted });
+			}),
+		);
+		expect(paths.toSorted()).toEqual(tabs.map((_, tab) => path.join(wanted, `report (${tab + 1}).txt`)));
+		expect(await Promise.all(paths.map(file => Bun.file(file).text()))).toEqual(tabs);
+		expect(await Bun.file(path.join(wanted, "report.txt")).text()).toBe("the user's own");
+	});
+
+	it.each([
+		{ taken: "the asked folder", asks: {}, lands: "report (1).txt", own: "the user's own" },
+		{ taken: "the asked folder", asks: { filename: "report.txt" }, lands: "report.txt", own: "bytes" },
+		{
+			taken: "the asked folder",
+			asks: { filename: "report (1).txt" },
+			lands: "report (1).txt",
+			own: "the user's own",
+		},
+		{ taken: "the tab's folder", asks: {}, lands: "report.txt", own: "the user's own" },
+	])("saves $lands where a wait asks with $asks, its name taken in $taken", async ({ taken, asks, lands, own }) => {
+		const { directory, complete, guidFile, notices } = await fakeDownloads();
+		const wanted = await tempDir();
+		const { guid, saved } = await guidFile();
+		const older = path.join(taken === "the asked folder" ? wanted : directory, "report.txt");
+		await Bun.write(older, "the user's own");
+		expect(await complete(guid, saved, "report.txt", { dir: wanted, ...asks })).toBe(path.join(wanted, lands));
+		expect(await Bun.file(path.join(wanted, lands)).text()).toBe("bytes");
+		expect(await Bun.file(older).text()).toBe(own);
+		// A name the caller gave tells of no other file.
+		const renamed = lands === "report (1).txt" && !("filename" in asks);
+		expect(notices).toEqual(
+			renamed ? [`report.txt was already in ${wanted}, so this download is report (1).txt.`] : [],
+		);
+	});
+
+	// A Chrome on another machine can name a path where this machine has a file of the user's.
+	it.each(["older", "of another size", "a link"])(
+		"does not move the file at Chrome's path when it is %s",
+		async kind => {
+			const { directory, elsewhere, complete, notices } = await fakeDownloads(async () => undefined, false);
+			const file = path.join(elsewhere, "report.txt");
+			const own = kind === "a link" ? path.join(elsewhere, "own.t") : file;
+			const content = kind === "of another size" ? "the user's own" : "bytes";
+			await Bun.write(own, content);
+			if (kind === "older") await fs.utimes(own, new Date(Date.now() - 10_000), new Date(Date.now() - 10_000));
+			// The link itself is five bytes long too, so its size does not give it away.
+			if (kind === "a link") await fs.symlink("own.t", file);
+			expect(await complete(crypto.randomUUID(), file)).toBe(file);
+			expect(await Bun.file(own).text()).toBe(content);
+			expect(await fs.readdir(directory)).toEqual([]);
+			expect(notices).toEqual([expect.stringContaining(`omp did not move ${file} to `)]);
+		},
+	);
+
+	it("fails the wait when a connected Chrome does not say where it saved, whatever the tab's folder holds", async () => {
+		const { complete, report } = await fakeDownloads(async () => undefined, false);
+		await Bun.write(report, "bytes");
+		expect(await rejectionOf(complete(crypto.randomUUID(), undefined))).toMatchObject({
+			message: expect.stringContaining("did not say where"),
+		});
+		expect(await Bun.file(report).text()).toBe("bytes");
+	});
+
+	it.each([
+		{ browser: "omp started", perTab: true },
+		{ browser: "connected with a window", perTab: false },
+	])("names the user's part in a stalled or cancelled download of a browser $browser", async ({ perTab }) => {
+		const { downloads, begin, end, notices } = await fakeDownloads(async () => undefined, perTab);
+		const guid = crypto.randomUUID();
+		const waiting = downloads.wait();
+		await downloads.arming;
+		begin(guid, "report.txt");
+		const running = "a download of https://example.com/ is still running (0 bytes)";
+		expect(downloads.timeoutNote(0)).toBe(
+			perTab
+				? running
+				: `${running}; Chrome may be waiting for its user: a Save As window, or a warning about the file`,
+		);
+		end(guid, "canceled");
+		expect(await waiting).toMatchObject({ path: "", state: "interrupted", error: "canceled" });
+		expect(notices).toEqual(
+			perTab
+				? []
+				: [
+						'Chrome cancelled the download of https://example.com/ and saved nothing. If "Ask where to save each file" is on, its Save As window was closed or could not open. tab.fetchFile(url) saves without that window.',
+					],
+		);
 	});
 
 	it("reports a download whose suggested name is not a string where Chromium saved it", async () => {
@@ -862,7 +1059,9 @@ await Promise.withResolvers().promise;`;
 
 			await expectSaved(secondTab, second, "tab second, download 2\n");
 			await invoke({ action: "close", name: secondTab });
-			await expectSaved(firstTab, first, "tab first, download 3\n");
+			expect((await download(firstTab)).path).toBe(path.join(first, "fixture (1).bin"));
+			expect(await Bun.file(path.join(first, "fixture (1).bin")).text()).toBe("tab first, download 3\n");
+			expect(await Bun.file(path.join(first, "fixture.bin")).text()).toBe("tab first, download 1\n");
 		} finally {
 			gateOpened.resolve();
 		}
@@ -946,6 +1145,83 @@ await Promise.withResolvers().promise;`;
 		expect(saved).toMatchObject({ state: "complete" });
 		expect(await Bun.file(saved.path).text()).toBe(pdf);
 	});
+
+	it("keeps a file already in the folder when the page downloads or fetches one of its name", async () => {
+		const server = serve(url => (url.pathname === "/file" ? attachment() : html(LINK)));
+		const directory = await tempDir();
+		const own = path.join(directory, "fixture.bin");
+		await Bun.write(own, "the user's own");
+		const { run, open, printed } = browserHost();
+		const name = `download-${crypto.randomUUID()}`;
+		await open({ name, url: server.url.href, downloads: directory });
+
+		const taken = `fixture.bin was already in ${directory}, so this download is`;
+		expect(await run(name, clickDownload(5000))).toMatchObject({ path: path.join(directory, "fixture (1).bin") });
+		expect(printed.splice(0)).toEqual([`${taken} fixture (1).bin.\n`]);
+		expect(await run(name, 'return await tab.fetchFile("/file");')).toMatchObject({
+			path: path.join(directory, "fixture (2).bin"),
+			filename: "fixture (2).bin",
+			suggestedFilename: "fixture.bin",
+		});
+		expect(printed.splice(0)).toEqual([`${taken} fixture (2).bin.\n`]);
+		expect(await Bun.file(own).text()).toBe("the user's own");
+		for (const file of ["fixture (1).bin", "fixture (2).bin"])
+			expect(new Uint8Array(await Bun.file(path.join(directory, file)).arrayBuffer())).toEqual(payload);
+
+		expect(await run(name, 'return await tab.fetchFile("/file", { filename: "fixture.bin" });')).toMatchObject({
+			path: own,
+		});
+		expect(new Uint8Array(await Bun.file(own).arrayBuffer())).toEqual(payload);
+		expect(printed).toEqual([]);
+	});
+
+	it("keeps the user's files in the folder a tab of a connected headless Chrome downloads to", async () => {
+		const fetched = Promise.withResolvers<void>();
+		const server = serve(url => {
+			switch (url.pathname) {
+				case "/report.pdf":
+					return new Response("the page's", {
+						headers: { "content-type": "application/pdf", "content-disposition": "attachment" },
+					});
+				case "/downloads.html":
+					return new Response("x".repeat(300_000), { headers: { "content-type": "application/octet-stream" } });
+				case "/sw.js":
+					return new Response("self.addEventListener('install', () => self.skipWaiting());", {
+						headers: { "content-type": "text/javascript" },
+					});
+				case "/fetched":
+					fetched.resolve();
+					return new Response("");
+				default:
+					// Chrome saves a Background Fetch in the download folder without telling its clients of a download, as
+					// it does the models it fetches for itself.
+					return html(`<a id="download" href="/report.pdf">report</a><script>(async () => {
+						await navigator.serviceWorker.register("/sw.js");
+						const { backgroundFetch } = await navigator.serviceWorker.ready;
+						const fetching = await backgroundFetch.fetch("one", ["/downloads.html"], { downloadTotal: 300000 });
+						fetching.onprogress = () => { if (fetching.result === "success") fetch("/fetched"); };
+					})()</script>`);
+			}
+		});
+		const directory = await tempDir();
+		const own = ["report.pdf", "downloads.html"].map(file => path.join(directory, file));
+		for (const file of own) await Bun.write(file, "the user's own");
+		const { browser, wsEndpoint, userDataDir } = await launchHeadlessBrowser({ headless: true });
+		try {
+			const { run, open } = browserHost();
+			const name = `download-${crypto.randomUUID()}`;
+			const app = `http://${new URL(wsEndpoint).host}`;
+			await open({ name, url: server.url.href, app, downloads: directory });
+			const download = (await run(name, clickDownload(5000))) as { path: string };
+			await fetched.promise;
+			for (const file of own) expect([file, await Bun.file(file).text()]).toEqual([file, "the user's own"]);
+			expect(download.path).toBe(path.join(directory, "report (1).pdf"));
+			expect(await Bun.file(download.path).text()).toBe("the page's");
+		} finally {
+			await closeLaunchedBrowser({ browser, userDataDir });
+			if (userDataDir) await removeUserDataDir(userDataDir);
+		}
+	}, 60_000);
 
 	it("answers a click beside a direct waitForDownload with a run that downloads the file", async () => {
 		const { invoke, run, call, open } = browserHost();
