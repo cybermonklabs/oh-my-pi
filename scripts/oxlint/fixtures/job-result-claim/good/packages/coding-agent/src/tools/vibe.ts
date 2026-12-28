@@ -1,4 +1,10 @@
 // `vibe_wait` renders each settled entry, whose text the vibe runtime took from its claim's payload.
-export function renderSettled(entry: { id: string; status: string; resultText: string }): string[] {
-	return [`## \`${entry.id}\` — ${entry.status}`, entry.resultText, ""];
+export class VibeWaitTool {
+	async execute(outcome: VibeWaitOutcome): Promise<string[]> {
+		const lines: string[] = [];
+		for (const entry of outcome.settled) {
+			lines.push(`## \`${entry.id}\` — ${entry.status}`, entry.resultText, "");
+		}
+		return lines;
+	}
 }

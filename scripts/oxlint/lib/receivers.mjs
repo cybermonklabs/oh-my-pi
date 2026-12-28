@@ -10,11 +10,14 @@
 // - a name or a property given such an expression (`const journal = destination.manager`, `this.#bus = bus`,
 //   `const { manager: journal } = destination`), through any number of steps;
 // - `new <Type>(…)`, or a call of a listed type's static member (`IrcBus.global()`, `SessionManager.open(…)`);
-// - `a ?? b`, `a || b` or `c ? a : b` when one side holds it, and `await a`.
+// - a call of a member that `calls` (optional) names, on any receiver (`manager.getJob(id)` for a job row);
+// - `a ?? b`, `a || b` or `c ? a : b` when one side holds it, and `await a`;
+// - with `elements` (optional), an element of one that holds it: `for (const job of jobs)`, `jobs[i]`, and a
+//   parameter declared without a type of a callback handed to a call on it (`jobs.map(job => …)`).
 // What it cannot see: an object that reaches a name through a call whose result type the file does not declare
-// (`store.load(info)`), a callback's parameter declared without a type (`managers.forEach(m => …)`), an element of a
-// collection (`managers[0]`), and a type the file names through a generic (`Promise<SessionManager>`). Names are
-// read file-wide, not by scope.
+// (`store.load(info)`); without `elements`, a callback's parameter declared without a type
+// (`managers.forEach(m => …)`) and an element of a collection (`managers[0]`); and a type the file names through a
+// generic (`Promise<SessionManager>`). Names are read file-wide, not by scope.
 import { keyName, unwrap } from "./class-members.mjs";
 
 /** Whether the type annotation (or type) `node` names one of `types`, alone or in a union or intersection. */
@@ -39,10 +42,12 @@ function propertyName(node) {
 
 /**
  * A tracker for one kind of object. `types` are the type names that declare it, `names` (optional) the names an
- * expression that holds it ends with. Merge `visitors` into the rule's visitors; call `holds(expression)` once the
- * walk is done (in `Program:exit`).
+ * expression that holds it ends with, `calls` (optional) the members whose calls return it, and `elements` whether
+ * an element of an expression that holds it holds it too (a collection of the kind). Merge `visitors` into the
+ * rule's visitors; call `holds(expression)` once the walk is done (in `Program:exit`).
  */
-export function receiverTracker({ types, names = /(?!)/ }) {
+export function receiverTracker({ types, names = /(?!)/, calls = [], elements = false }) {
+	const callNames = new Set(calls);
 	const typeNames = new Set(types);
 	/** [kind, name, annotation]: a name, property, function or method declared with a type */
 	const declared = [];
@@ -126,6 +131,28 @@ export function receiverTracker({ types, names = /(?!)/ }) {
 			}
 		},
 	};
+	if (elements) {
+		/** An untyped parameter of a callback handed to a call on `receiver` is given an element of it. */
+		const giveCallbackParams = node => {
+			const call = node.parent;
+			if (call?.type !== "CallExpression" || !call.arguments.includes(node)) return;
+			const callee = unwrap(call.callee);
+			if (callee?.type !== "MemberExpression") return;
+			for (const param of node.params) {
+				const target = param.type === "AssignmentPattern" ? param.left : param;
+				if (target?.type === "Identifier" && !target.typeAnnotation) {
+					given.push(["name", target.name, { type: "ElementOf", argument: callee.object }]);
+				}
+			}
+		};
+		visitors.ArrowFunctionExpression = giveCallbackParams;
+		visitors.FunctionExpression = giveCallbackParams;
+		visitors.ForOfStatement = node => {
+			const declaration = node.left;
+			const id = declaration?.type === "VariableDeclaration" ? declaration.declarations[0]?.id : unwrap(declaration);
+			if (id?.type === "Identifier") given.push(["name", id.name, { type: "ElementOf", argument: node.right }]);
+		};
+	}
 
 	function holdsNow(expression) {
 		let node = unwrap(expression);
@@ -137,8 +164,12 @@ export function receiverTracker({ types, names = /(?!)/ }) {
 				return names.test(node.name) || held.name.has(node.name);
 			case "MemberExpression": {
 				const key = propertyName(node);
-				return key !== undefined && (names.test(key) || held.prop.has(key));
+				if (key !== undefined) return names.test(key) || held.prop.has(key);
+				// `jobs[i]`: an element of a collection that holds the kind.
+				return elements && node.computed && holdsNow(node.object);
 			}
+			case "ElementOf":
+				return holdsNow(node.argument);
 			case "ConditionalExpression":
 				return holdsNow(node.consequent) || holdsNow(node.alternate);
 			case "LogicalExpression":
@@ -154,7 +185,7 @@ export function receiverTracker({ types, names = /(?!)/ }) {
 				const object = unwrap(callee.object);
 				if (object?.type === "Identifier" && typeNames.has(object.name)) return true;
 				const key = propertyName(callee);
-				return key !== undefined && held.method.has(key);
+				return key !== undefined && (held.method.has(key) || callNames.has(key));
 			}
 			default:
 				return false;

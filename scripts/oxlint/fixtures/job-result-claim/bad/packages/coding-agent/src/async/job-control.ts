@@ -1,14 +1,12 @@
-// The snapshot's lines: a settled job's result only from the payload its claim returned.
-export function renderResult(j: JobSnapshot, lines: string[]): void {
-	if (j.resultText) {
-		lines.push("```", j.resultText, "```");
-	}
-	if (j.errorText) {
-		lines.push(`Error: ${j.errorText}`);
-	}
-}
-
-export function snapshotOf(manager: Manager, row: AsyncJob, viewer: ResultViewer): JobSnapshot {
-	const inspection = manager.inspectResult({ id: row.id, registration: row.registration }, viewer);
-	return { id: row.id, status: row.status, resultText: inspection.visible ? row.resultText : undefined };
+// The snapshot inspects a result it would hand over, then reads the row past its listed reads; its lines are gone.
+export function snapshotJobs(manager: Manager, rows: AsyncJob[], viewer: ResultViewer): JobSnapshot[] {
+	return rows.map(row => {
+		const inspection = manager.inspectResult({ id: row.id, registration: row.registration }, viewer);
+		const payload = inspection.visible ? inspection.payload : undefined;
+		return {
+			id: row.id,
+			...(payload?.structured ? { structured: payload.structured } : {}),
+			resultText: row.resultText,
+		};
+	});
 }

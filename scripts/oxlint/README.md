@@ -10,7 +10,7 @@ here instead. `oxlint .` runs these rules with the others, so `bun run lint:tool
 | `omp-plugin.mjs` | The plugin `.oxlintrc.json` loads (`jsPlugins`). Every `rules/<name>.mjs` is the rule `omp/<name>`; no list names it. |
 | `rules/<name>.mjs` | One rule per file. |
 | `repo-path.mjs` | `repoPath(context)`: the linted file's path from the repository root, for rules that key on it. |
-| `lib/<name>.mjs` | Helpers the rules share; the plugin loads no rule from here. `receivers.mjs` reads which expressions of a file hold an object of a type (a session manager, the IRC bus, a job manager). |
+| `lib/<name>.mjs` | Helpers the rules share; the plugin loads no rule from here. `receivers.mjs` reads which expressions of a file hold an object of a type (a session manager, the IRC bus, a job manager, a job row); `key-values.mjs` reads which strings an expression may hold (a computed member's key). |
 | `fixtures/<name>/<tree>/` | Each rule's fixture trees. `oxlint .` ignores them (`ignorePatterns`). |
 | `packages/coding-agent/test/oxlint/<name>.test.ts` | Each rule's test; the helper is `packages/coding-agent/test/oxlint/oxlint.ts`. |
 

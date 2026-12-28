@@ -1,5 +1,15 @@
-// The manager's own rows: the payload its claim and its inspection return, its emptiness check, and a skipped
-// delivery's text queued again.
+// The manager's own rows: the payload its claim and its inspection return, its emptiness check, a skipped
+// delivery's text queued again, and the outcomes and snapshots it records.
+export interface AsyncJobManagerApi {
+	getJob(id: string): AsyncJob | undefined;
+	getRunningJobs(filter?: AsyncJobFilter): AsyncJob[];
+	getRecentJobs(limit?: number, filter?: AsyncJobFilter): AsyncJob[];
+	getAllJobs(filter?: AsyncJobFilter): AsyncJob[];
+	getDeliveryState(filter?: AsyncJobFilter): AsyncJobDeliveryState;
+	claimResult(ref: AsyncJobResultRef, claimant: ResultClaimant): ResultClaim;
+	inspectResult(ref: AsyncJobResultRef, viewer: ResultViewer): ResultInspection;
+}
+
 function payloadOf(job: AsyncJob): JobResultPayload {
 	return {
 		...(job.resultText !== undefined ? { text: job.resultText } : {}),
@@ -8,15 +18,31 @@ function payloadOf(job: AsyncJob): JobResultPayload {
 	};
 }
 
-export class AsyncJobManager {
+export class AsyncJobManager implements AsyncJobManagerApi {
 	readonly #jobs = new Map<string, AsyncJob>();
 	readonly #claims = new Map<string, ResultClaimRoute>();
-	readonly #deliveries: Array<{ jobId: string; text: string }> = [];
+	readonly #deliveries: AsyncJobDelivery[] = [];
 
-	settle(job: AsyncJob, outcome: string | Error): void {
-		if (typeof outcome === "string") job.resultText = outcome;
-		else job.errorText = outcome.message;
-		this.#enqueueDelivery(job, typeof outcome === "string" ? outcome : outcome.message);
+	register(job: AsyncJob, run: () => Promise<string | AsyncJobRunResult>): void {
+		void run().then(
+			outcome => {
+				const text = typeof outcome === "string" ? outcome : outcome.text;
+				const structured = typeof outcome === "string" ? undefined : outcome.structured;
+				if (structured) job.structured = structured;
+				job.resultText = text;
+				this.#enqueueDelivery(job, text);
+			},
+			error => {
+				if (error instanceof AsyncJobError && error.structured) job.structured = error.structured;
+				const errorText = error instanceof Error ? error.message : String(error);
+				job.errorText = errorText;
+				this.#enqueueDelivery(job, errorText);
+			},
+		);
+	}
+
+	publishCompleted(id: string, result: AsyncJobRunResult): void {
+		this.#jobs.set(id, { id, status: "completed", resultText: result.text, structured: result.structured });
 	}
 
 	backgroundJob(job: AsyncJob): void {
@@ -27,11 +53,16 @@ export class AsyncJobManager {
 		this.#enqueueDelivery(job, job.status === "completed" ? (job.resultText ?? "") : (job.errorText ?? ""));
 	}
 
+	getJob(id: string): AsyncJob | undefined {
+		return this.#jobs.get(id);
+	}
+
 	claimResult(ref: AsyncJobResultRef, claimant: ResultClaimant): ResultClaim {
 		const job = this.#jobs.get(ref.id);
 		if (!job || this.#resultRefusal(job)) return { won: false, reason: "empty" };
 		this.#claims.set(job.id, claimant.route);
-		return { won: true, payload: payloadOf(job) };
+		const won = (): ResultClaim => ({ won: true, payload: payloadOf(job) });
+		return won();
 	}
 
 	inspectResult(ref: AsyncJobResultRef, _viewer: ResultViewer): ResultInspection {
@@ -39,11 +70,16 @@ export class AsyncJobManager {
 		return job && !this.#resultRefusal(job) ? { visible: true, payload: payloadOf(job) } : { visible: false };
 	}
 
-	#enqueueDelivery(job: AsyncJob, text: string): void {
-		this.#deliveries.push({ jobId: job.id, text });
-	}
-
 	#resultRefusal(job: AsyncJob): "empty" | undefined {
 		return job.resultText === undefined && job.errorText === undefined ? "empty" : undefined;
+	}
+
+	#enqueueDelivery(job: AsyncJob, text: string): void {
+		this.#deliveries.push({ jobId: job.id, text, jobSnapshot: { type: job.type, structured: job.structured } });
+	}
+
+	#reconstructEvictedJob(delivery: AsyncJobDelivery): AsyncJob {
+		const snapshot = delivery.jobSnapshot;
+		return { id: delivery.jobId, status: "completed", resultText: delivery.text, structured: snapshot.structured };
 	}
 }
