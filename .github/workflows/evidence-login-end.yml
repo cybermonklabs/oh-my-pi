@@ -1,0 +1,24 @@
+# How a login chain on a terminal of its own ends on macOS. Builds nothing. A push starts it,
+# because GitHub dispatches only a workflow file that has run before.
+name: evidence, the end of a login chain (macOS)
+on:
+  push:
+    branches: [legion/INFRA-8093-evidence-login-end]
+permissions:
+  contents: read
+jobs:
+  probe:
+    name: login chain end (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/evidence-login-end
+      - name: The EVIDENCE lines
+        run: python3 .github/evidence-login-end/probe.py
