@@ -357,6 +357,34 @@ export class IrcBridge {
 	}
 
 	/**
+	 * Drops from what {@link keepStoppedRunInput} kept each message `answered` says its agent answered after taking it
+	 * (`takenAt`, when the record was built): a run that answered its sender with the irc tool before its route
+	 * stopped owes that message nothing more, so it goes back to no one.
+	 */
+	forgetAnsweredRunInput(agentId: string, answered: (message: IrcMessage, takenAt: number) => boolean): void {
+		this.#stoppedRunInput = this.#stoppedRunInput.filter(record => {
+			const message = this.#deliveredMessages.get(record) ?? incomingMessage(record, agentId);
+			return !message || !answered(message, record.timestamp);
+		});
+	}
+
+	/**
+	 * Takes what {@link keepStoppedRunInput} kept, as the messages {@link deliver} received (or rebuilt, addressed to
+	 * `agentId`), oldest first, and empties the list: the turn ended with no route stop and no retry, so no later run
+	 * answers them. The queued records stay for their own turn.
+	 */
+	takeStoppedRunInput(agentId: string): { messages: IrcMessage[]; kept: AgentMessage[] } {
+		const kept = this.#stoppedRunInput;
+		const messages: IrcMessage[] = [];
+		for (const record of kept) {
+			const message = this.#deliveredMessages.get(record) ?? incomingMessage(record, agentId);
+			if (message) messages.push(message);
+		}
+		this.#stoppedRunInput = [];
+		return { messages, kept };
+	}
+
+	/**
 	 * Takes everything held here for a subagent whose last run its route stop ended, for the hand-back to the bus
 	 * (`IrcBusApi.holdUndelivered`). `messages`, oldest first: the stopped run's IRC input ({@link keepStoppedRunInput}),
 	 * then the queued IRC records, wake-parked ones first, then interrupts, then asides (the order the stranded-aside
@@ -364,7 +392,8 @@ export class IrcBridge {
 	 * from its details and addressed to `agentId`. `unrecorded`: every queued record in that order, IRC or not (an
 	 * extension aside), none of which the transcript holds yet, for the session to record without a turn first.
 	 */
-	takeHandBack(agentId: string): { messages: IrcMessage[]; unrecorded: AgentMessage[] } {
+	takeHandBack(agentId: string): { messages: IrcMessage[]; unrecorded: AgentMessage[]; kept: AgentMessage[] } {
+		const kept = this.#stoppedRunInput;
 		const unrecorded = [...this.#deferredWakes, ...this.#interrupts, ...this.#asides];
 		const messages: IrcMessage[] = [];
 		for (const record of [...this.#stoppedRunInput, ...unrecorded]) {
@@ -375,7 +404,7 @@ export class IrcBridge {
 		this.#deferredWakes = [];
 		this.#interrupts = [];
 		this.#asides = [];
-		return { messages, unrecorded };
+		return { messages, unrecorded, kept };
 	}
 
 	/** Surfaces and consumes every queued incoming record before automatic injection; with

@@ -225,7 +225,7 @@ import { GoalRuntime } from "../goals/runtime";
 import type { GoalModeState, GoalTokenUsage } from "../goals/state";
 import type { HindsightSessionState } from "../hindsight/state";
 import { InternalUrlRouter, type LocalProtocolOptions } from "../internal-urls";
-import { IrcBus } from "../irc/bus";
+import { type HeldStop, IrcBus } from "../irc/bus";
 import { type ChainJudge, hasNativeJudge, journalJudgmentUsage, resolveJudge, sharedJudgmentCache } from "../judgment";
 import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
 import type { JobWidgetEntry } from "@oh-my-pi/pi-tui/tools/job-widget";
@@ -2061,6 +2061,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * `startedTurn`.
 	 */
 	readonly #withoutTurnRecords = new WeakSet<AgentMessage>();
+	/**
+	 * The transcript append of each custom record (an IRC message's, a hold record), as `#queueMessageEndPersistence`
+	 * queued it: it rejects when the append fails, so a hand-back that needs the record on disk sees the failure.
+	 */
+	readonly #customPersistence = new WeakMap<AgentMessage, Promise<void>>();
 	#postPromptTasksAbortController = new AbortController();
 	/**
 	 * Cancels each turn's pre-dispatch setup (memory-backend auto-recall and other awaited
@@ -2638,26 +2643,92 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (agentId === undefined || stop === undefined || this.#agentKind !== "sub" || this.#ircWakeHolds > 0) return;
 		// The bus delivers through the process's registry: an agent it does not know keeps its records here.
 		if (AgentRegistry.global().get(agentId) === undefined) return;
-		const bus = IrcBus.global();
-		const { messages, unrecorded } = this.#irc.takeHandBack(agentId);
+		this.#forgetAnsweredRunInput(agentId);
+		const { messages, unrecorded, kept } = this.#irc.takeHandBack(agentId);
 		const retryAtMs = stop.code === "model_cooldown" ? stop.retryAtMs : undefined;
-		// What is still queued goes into the transcript first, without a turn, as a dispose records it, and the bus
-		// takes the messages only once the transcript has them on disk: the bus holds messages in memory only, so the
-		// transcript keeps them across a process exit or kill, and an extension aside has no sender to deliver it
-		// again. The hold record after them names what the bus holds, with this process's epoch: while the process
-		// runs, the model reads none of their records before it, only the bus's delivery (ircRecordsForModel). A stop
-		// with no end marks them dropped instead, as their senders are told.
+		this.#handBackToBus(agentId, messages, unrecorded, kept, { retryAtMs, reason: stop.reason });
+	}
+
+	/** Drops each kept run input its agent answered with the irc tool after taking it (`IrcBusApi.answeredSince`). */
+	#forgetAnsweredRunInput(agentId: string): void {
+		const bus = IrcBus.global();
+		this.#irc.forgetAnsweredRunInput(agentId, (message, takenAt) =>
+			bus.answeredSince(agentId, message.from, takenAt),
+		);
+	}
+
+	/**
+	 * Hands `messages` back to the bus with `stop` once the transcript has their records on disk: the bus holds messages
+	 * in memory only, so the transcript keeps them across a process exit or kill. `kept`: the stopped runs' records of
+	 * them, which those runs appended; then `unrecorded` (what was still queued here, recorded without a turn, as a
+	 * dispose records it; an extension aside has no sender to deliver it again), and the hold record naming the
+	 * messages, with this process's epoch: while the process runs, the model reads none of their records before it,
+	 * only the bus's delivery (ircRecordsForModel). A stop with no end marks them dropped instead, as their senders are
+	 * told. The bus holds them for the conversation that took them, read here before any write: a `/new` while the
+	 * transcript writes leaves them to no other conversation. A failed append of any of those records leaves the bus
+	 * nothing to hold: it tells each sender instead.
+	 */
+	#handBackToBus(
+		agentId: string,
+		messages: IrcMessage[],
+		unrecorded: AgentMessage[],
+		kept: readonly AgentMessage[],
+		stop: HeldStop,
+	): void {
+		const bus = IrcBus.global();
+		const conversation = this.sessionManager.getSessionId();
 		const heldIds = messages.map(message => message.id);
 		const records =
 			heldIds.length > 0
-				? [...unrecorded, heldRecord(heldIds, bus.heldEpoch(), retryAtMs === undefined)]
+				? [...unrecorded, heldRecord(heldIds, bus.heldEpoch(), stop.retryAtMs === undefined)]
 				: unrecorded;
-		this.#recordWithoutTurn(records);
+		const written = Promise.all([
+			...kept.map(record => this.#customPersistence.get(record)),
+			this.#recordWithoutTurn(records),
+		]);
 		this.#notifyIrcWakeHolds();
+		const failed = (error: unknown): void =>
+			logger.warn("IRC hand-back: the transcript write failed", { agentId, error: String(error) });
+		if (messages.length === 0) {
+			written.catch(failed);
+			return;
+		}
+		void written
+			.then(() => this.#durableTranscript())
+			.then(
+				() => bus.holdUndelivered(agentId, messages, { ...stop, conversation }),
+				(error: unknown) => {
+					failed(error);
+					bus.holdUndelivered(agentId, messages, { ...stop, unsaved: String(error) });
+				},
+			);
+	}
+
+	/**
+	 * A subagent's turn ended with no route stop and no retry following: the IRC input its runs kept, answered by none
+	 * (`IrcBridge.keepStoppedRunInput`), is settled once, now. What a run answered with the irc tool goes back to no
+	 * one; the rest goes back to the bus as a stop with no end, with the last run's outcome as its reason: the
+	 * transcript marks it dropped and each sender is told. The kept list is then empty, so the subagent owes no turn
+	 * and parks.
+	 */
+	#settleEndedTurnInput(event: AgentEndEvent): void {
+		const agentId = this.#agentId;
+		if (agentId === undefined || this.#agentKind !== "sub" || event.stop !== undefined) return;
+		if (AgentRegistry.global().get(agentId) === undefined) {
+			this.#irc.takeStoppedRunInput(agentId);
+			return;
+		}
+		this.#forgetAnsweredRunInput(agentId);
+		const { messages, kept } = this.#irc.takeStoppedRunInput(agentId);
 		if (messages.length === 0) return;
-		void this.#durableTranscript()
-			.catch(error => logger.warn("IRC hand-back: the transcript write failed", { agentId, error: String(error) }))
-			.then(() => bus.holdUndelivered(agentId, messages, { retryAtMs, reason: stop.reason }));
+		const last = event.messages.findLast(message => message.role === "assistant");
+		const reason =
+			last?.role === "assistant" && last.errorMessage
+				? last.errorMessage
+				: last?.role === "assistant" && last.stopReason === "aborted"
+					? "The run was aborted."
+					: "The run ended without an answer.";
+		this.#handBackToBus(agentId, messages, [], kept, { reason, errored: true });
 	}
 
 	/**
@@ -2679,7 +2750,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (messages.length === 0) return;
 		if (!this.#unsubscribeAgent) throw new Error(RECORDS_LEFT_WITH_SESSION);
 		const ids = messages.map(message => message.id);
-		this.#recordWithoutTurn([...messages.map(heldIncomingRecord), heldRecord(ids, IrcBus.global().heldEpoch())]);
+		await this.#recordWithoutTurn([
+			...messages.map(heldIncomingRecord),
+			heldRecord(ids, IrcBus.global().heldEpoch()),
+		]);
 		await this.#durableTranscript();
 	}
 
@@ -2759,19 +2833,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  went stranded mid-stream gets the message_end its sender's rebuild-skip decision expects
 	 *  (extension-ui-controller's #applyCustomMessageDisplay). A background delivery's receipt settles
 	 *  here, where its record reaches the transcript. */
-	#recordWithoutTurn(records: readonly AgentMessage[]): void {
-		if (records.length === 0) return;
+	#recordWithoutTurn(records: readonly AgentMessage[]): Promise<void> {
+		if (records.length === 0) return Promise.resolve();
 		if (!this.#unsubscribeAgent) {
 			this.#discardIrcRecords(records, new Error(RECORDS_LEFT_WITH_SESSION));
-			return;
+			return Promise.resolve();
 		}
 		const replacements = this.#prepareInputMessages(records);
 		const settled = this.#settleInputMessages(records);
 		this.#onInputMessagesEmitted(records, replacements);
+		// Each record's own append, which its message end queues as it is emitted: a failed one rejects the result.
+		const appends: Promise<void>[] = [];
 		const emit = (record: AgentMessage): void => {
 			this.#withoutTurnRecords.add(record);
 			this.agent.emitExternalEvent({ type: "message_start", message: record });
 			this.agent.emitExternalEvent({ type: "message_end", message: record });
+			const append = this.#customPersistence.get(record);
+			if (append) appends.push(append);
 			commitRecordReceipts([record]);
 		};
 		for (const record of records) {
@@ -2782,6 +2860,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				emit(record);
 			}
 		}
+		// Most callers do not await this: a failed append must not reach the process as an unhandled rejection, which
+		// ends the session and every subagent in its process (issue #4499). A caller that awaits still sees it.
+		const appended = Promise.all(appends).then(() => {});
+		void appended.catch(() => undefined);
+		return appended;
 	}
 
 	/** Re-validates a #sessionGeneration snapshot captured before an aside/SDK call's await.
@@ -6682,6 +6765,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 			});
 		if (key !== undefined) this.#pendingMessageEndPersistence.set(key, pending);
+		if (message.role === "custom") this.#customPersistence.set(message, pending);
 		this.#messageEndPersistenceTail = pending.catch(() => {});
 		return pending;
 	}
@@ -9035,6 +9119,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		options?: AgentEndSettleOptions,
 	): Promise<void> {
 		this.#settledAgentEnds.add(event);
+		// A final end with no route stop: no run of this turn answers what its runs kept any more.
+		if (!options?.willContinue) this.#settleEndedTurnInput(event);
 		// This run's own end supersedes any end an earlier run left open for a continuation.
 		this.#continuationAgentEnd = undefined;
 		this.#emitRunState("idle");

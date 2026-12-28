@@ -5,6 +5,7 @@
  * wait says when the answer can come.
  */
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
+import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { IrcBus, type IrcSend } from "@oh-my-pi/pi-coding-agent/irc/bus";
@@ -14,6 +15,7 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
 import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
+import type { CoordinationDetails } from "@oh-my-pi/pi-tui/tools/wait";
 
 /** The asked agent's route stop. */
 const STOP = "Every model route is cooling down after a rate limit.";
@@ -190,5 +192,40 @@ describe("a reply wait on a question the agent asked handed back to the IRC bus"
 		expect(bus.unansweredSends("Main", 0)).toEqual([{ to: "Child", sentAt: accepted.ts, promised: false }]);
 		await bus.send({ from: "Child", to: "Main", body: "heliotrope" });
 		expect(bus.unansweredSends("Main", 0)).toEqual([]);
+	});
+
+	test("keeps waiting while the agent asked is revived to take the held question again", async () => {
+		// If this regresses, a wait during the revival reads the parked agent as done and gives up on the answer.
+		const { registry, bus, child } = await handedBackQuestion(Date.now() + 3_600_000);
+		const allowRevive = Promise.withResolvers<void>();
+		const revived = liveSession();
+		let reviving = false;
+		registry.detachSession("Child");
+		registry.setStatus("Child", "parked");
+		AgentLifecycleManager.global().adopt("Child", {
+			idleTtlMs: 0,
+			revive: async () => {
+				reviving = true;
+				await allowRevive.promise;
+				return revived.session;
+			},
+		});
+		bus.deliverHeld("Child");
+		let waiting: Promise<AgentToolResult<CoordinationDetails>> | undefined;
+		try {
+			await waitFor("the held question's revival", () => reviving);
+			expect(registry.get("Child")?.session).toBeNull();
+			expect(bus.unansweredSends("Main", 0)).toMatchObject([{ to: "Child" }]);
+			waiting = new WaitTool(session("Main")).execute("held-during-revival", {});
+			const pending = await stillPending(waiting);
+			const early = pending ? undefined : (await waiting).content;
+			expect(pending, JSON.stringify(early)).toBe(true);
+		} finally {
+			allowRevive.resolve();
+		}
+		await waitFor("the held question's delivery to the revived agent", () => revived.received.length === 1);
+		expect(revived.received[0]?.id).toBe(child.received[0]?.id);
+		await bus.send({ from: "Child", to: "Main", body: "heliotrope" });
+		expect((await waiting)?.details?.waited).toMatchObject([{ from: "Child", body: "heliotrope" }]);
 	});
 });

@@ -101,10 +101,12 @@ function pendingReplies(messaging: WaitMessaging): PendingReplies {
 	const { registry, senderId } = messaging;
 	const replies: PendingReplies = { from: [], held: [], blocked: [], onUser: [], stopped: [] };
 	const since = registry.get(senderId)?.session?.runStartedAt ?? 0;
-	for (const { to, sentAt, promised, pendingReply, heldUntil } of IrcBus.global().unansweredSends(senderId, since)) {
+	const sends = IrcBus.global().unansweredSends(senderId, since);
+	for (const { to, sentAt, promised, pendingReply, redelivering, heldUntil } of sends) {
 		const session = registry.get(to)?.session;
 		if (heldUntil !== undefined) replies.held.push({ to, until: heldUntil });
-		if (pendingReply || heldUntil !== undefined) replies.from.push(to);
+		// A held question, or one the bus is giving it again (it revives for that), can still get its answer.
+		if (pendingReply || redelivering || heldUntil !== undefined) replies.from.push(to);
 		else if (session && registry.awaits.blocksOn(to, senderId, sentAt)) replies.blocked.push(to);
 		else if (session && registry.awaits.blocksOn(to, USER_AWAIT_ID, sentAt)) replies.onUser.push(to);
 		else if (session && (promised || session.isStreaming || session.hasQueuedIrcFrom(senderId)))

@@ -19,15 +19,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type { MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import * as ircBridge from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
+import type { IrcDeliveryReceipt, IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
 import {
 	clockAt,
+	lastAssistant,
 	lastRouteStopOf,
 	OK,
 	OPUS_ROUTE,
@@ -49,6 +51,13 @@ const FIRST = "FIRST-PEER-QUESTION";
 const SECOND = "SECOND-QUESTION";
 const THIRD = "THIRD-PEER-QUESTION";
 const NOTE = "EXTENSION-ASIDE-NOTE";
+/** The subagent's peer message that answers {@link FIRST}. */
+const REPLY = "PEER-ANSWER-SENT";
+/** A request error no retry and no fallback fixes, and no route stop: the provider refuses the request for good. */
+const PERMANENT_ERROR: MockResponse = {
+	stopReason: "error",
+	errorMessage: "400 invalid_request_error: permanent fixture response",
+};
 /** Past `retry.maxDelayMs` (50 ms here), so a run that meets it stops; short, so a row waits for its end. */
 const COOLDOWN_MS = 2_000;
 /** A cooldown no row waits out: the bus's timer for it does not fire while the row runs. */
@@ -116,6 +125,26 @@ async function waitFor(done: () => boolean, ms: number): Promise<boolean> {
 		await Bun.sleep(5);
 	}
 	return true;
+}
+
+/** Whether `message` is a hand-back's hold record: the transcript entry that names what the bus holds. */
+const isHoldRecord = (message: AgentMessage): boolean => message.role === "custom" && message.customType === "irc:held";
+
+/** A live peer that takes each IRC delivery and keeps it. */
+function livePeer(): { session: AgentSession; received: IrcMessage[] } {
+	const received: IrcMessage[] = [];
+	const session = {
+		isStreaming: true,
+		runStartedAt: 0,
+		deliverIrcMessage: async (message: IrcMessage) => {
+			received.push(message);
+			return "injected";
+		},
+		waitForIrcReplies: async () => {},
+		hasQueuedIrcFrom: () => false,
+		subscribeRunState: () => () => {},
+	};
+	return { session: session as unknown as AgentSession, received };
 }
 
 interface Stranded {
@@ -674,6 +703,488 @@ describe("a finished subagent whose wake turn its route stops", () => {
 			expect(await waitFor(() => afterStop().length > 0, opusEnd - Date.now() + ANSWER_WAIT_MS)).toBe(true);
 			await live.waitForIdle();
 			expect(afterStop().map(request => request.at >= opusEnd)).toEqual([true]);
+		});
+	}
+
+	for (const transition of ["keep", "new"] as const) {
+		it(`binds a hand-back still writing its transcript to the conversation that took it (${transition})`, async () => {
+			// If this regresses, the conversation `/new` makes during the hand-back's transcript write gets the message.
+			const handback = vi.spyOn(bus, "holdUndelivered");
+			const resume = Promise.withResolvers<void>();
+			let paused = false;
+			const { live, sessionManager, requests, cooldownEnd } = await strand({
+				journal: true,
+				cooldownMs: LONG_COOLDOWN_MS,
+				during: live => {
+					const manager = live.sessionManager;
+					const flush = manager.flush.bind(manager);
+					// The hand-back's transcript write waits here once its hold record is in the conversation.
+					vi.spyOn(manager, "flush").mockImplementation(async () => {
+						if (!paused && manager.buildSessionContext().messages.some(isHoldRecord)) {
+							paused = true;
+							await resume.promise;
+						}
+						await flush();
+					});
+				},
+			});
+			try {
+				expect(await waitFor(() => paused, 4_000)).toBe(true);
+				expect(handback.mock.calls).toHaveLength(0);
+				const originalId = sessionManager.getSessionId();
+				if (transition === "new") {
+					expect(await live.newSession()).toBe(true);
+					expect(sessionManager.getSessionId()).not.toBe(originalId);
+				}
+			} finally {
+				resume.resolve();
+			}
+			// No one signal settles it: the bus takes the hand-back, or the session tells the sender itself.
+			await waitFor(() => handback.mock.calls.length > 0, 1_000);
+			clockAt(cooldownEnd + 1);
+			bus.deliverHeld(AGENT_ID);
+			expect(await waitFor(() => !bus.hasPendingDeliveries(AGENT_ID), 5_000)).toBe(true);
+			await live.waitForIdle();
+			await live.prompt(THIRD);
+			await live.waitForIdle();
+			expect(answers(requests, THIRD)).toBe(1);
+			expect(
+				answers(requests, FIRST),
+				JSON.stringify(
+					requests.map(request => ({
+						first: mentions(newInput(request), FIRST),
+						third: mentions(newInput(request), THIRD),
+					})),
+				),
+			).toBe(transition === "keep" ? 1 : 0);
+		});
+	}
+
+	for (const inGap of [false, true]) {
+		const when = inGap ? "before the bus holds the message" : "after the bus held the message";
+		it(`tells the sender once, and the new conversation answers nothing, when /new comes ${when}`, async () => {
+			// If this regresses, the new conversation answers the old one's message, and no one tells its sender.
+			const sends = vi.spyOn(bus, "send");
+			const notices = () =>
+				sends.mock.calls
+					.map(([message]) => message)
+					.filter(message => message.from === AGENT_ID && message.to === PEER_ID && message.replyTo === "m1");
+			// A slow store: the first transcript flush after the route stop waits for `gate`.
+			const gate = Promise.withResolvers<void>();
+			let gated = 0;
+			const { live, requests, sessionManager, cooldownEnd } = await strand({
+				during: live => {
+					const flush = live.sessionManager.flush.bind(live.sessionManager);
+					vi.spyOn(live.sessionManager, "flush").mockImplementation(async () => {
+						if (gated === 0 && lastRouteStopOf(live) !== undefined) {
+							gated++;
+							await gate.promise;
+						}
+						return flush();
+					});
+				},
+			});
+			const asked = () => requests.filter(request => mentions(request.context.messages, FIRST) > 0).length;
+			const originalId = sessionManager.getSessionId();
+			let replaced: boolean | undefined;
+			try {
+				// The hand-back recorded its hold and waits on the flush; the bus holds nothing yet.
+				expect(await waitFor(() => live.agent.state.messages.some(isHoldRecord), 2_000)).toBe(true);
+				expect(gated).toBe(1);
+				expect(bus.hasPendingDeliveries(AGENT_ID)).toBe(false);
+				if (!inGap) {
+					gate.resolve();
+					expect(await handedBack()).toBe(true);
+				}
+				void live.newSession().then(done => {
+					replaced = done;
+				});
+				expect(await waitFor(() => replaced !== undefined, 5_000)).toBe(true);
+			} finally {
+				gate.resolve();
+			}
+			expect(replaced).toBe(true);
+			expect(sessionManager.getSessionId()).not.toBe(originalId);
+			// Past the cooldown's end, when the bus's timer sends what it holds, a notice or a request shows.
+			expect(
+				await waitFor(
+					() => Date.now() > cooldownEnd && (notices().length > 0 || asked() > 0),
+					cooldownEnd - Date.now() + ANSWER_WAIT_MS,
+				),
+			).toBe(true);
+			await live.waitForIdle();
+			// Nothing signals that no second notice or delivery is coming: give one the time a turn takes.
+			await Bun.sleep(500);
+			const report = JSON.stringify({ asked: asked(), notices: notices().map(notice => notice.body.slice(0, 200)) });
+			expect(asked(), report).toBe(0);
+			expect(notices(), report).toHaveLength(1);
+		});
+	}
+
+	for (const failWrite of [false, true]) {
+		const write = failWrite ? "the write fails" : "the write succeeds";
+		it(`hands a peer's interrupt back to the bus only once its transcript took it (${write})`, async () => {
+			// If this regresses, the bus holds a message the transcript lacks, which a process exit then loses.
+			let writeTried = false;
+			const handback = vi.spyOn(bus, "holdUndelivered");
+			const sends = vi.spyOn(bus, "send");
+			const { sessionManager } = await strand({
+				journal: true,
+				cooldownMs: LONG_COOLDOWN_MS,
+				during: async live => {
+					const manager = live.sessionManager;
+					const append = manager.appendCustomMessageEntry.bind(manager);
+					vi.spyOn(manager, "appendCustomMessageEntry").mockImplementation((...args) => {
+						if (args[0] === "irc:incoming" && JSON.stringify(args[3]).includes(SECOND)) {
+							writeTried = true;
+							if (failWrite) throw new Error("injected transcript write failure on the queued interrupt");
+						}
+						return append(...args);
+					});
+					expect(await live.deliverIrcMessage(ircMessage("m2", SECOND))).toBe("injected");
+				},
+			});
+			expect(await waitFor(() => writeTried, 3_000)).toBe(true);
+			// The bus took the interrupt to hold: a hand-back of it that does not mark it unsaved (read by name: the commit
+			// before the hand-back could mark one has no such field).
+			const took = () =>
+				handback.mock.calls.some(
+					([, messages, stop]) =>
+						Reflect.get(stop, "unsaved") === undefined && messages.some(message => message.id === "m2"),
+				);
+			// The sender hears the bus could not keep it.
+			const told = () =>
+				sends.mock.calls.some(
+					([message]) =>
+						message.from === AGENT_ID &&
+						message.to === PEER_ID &&
+						message.replyTo === "m2" &&
+						message.body.includes("could not keep the message"),
+				);
+			expect(await waitFor(() => took() || told(), 3_000)).toBe(true);
+			const file = sessionManager.getSessionFile();
+			if (!file) throw new Error("Expected a session file");
+			expect(fs.readFileSync(file, "utf8").includes(SECOND)).toBe(!failWrite);
+			expect(took()).toBe(!failWrite);
+			expect(told()).toBe(failWrite);
+			expect(bus.hasPendingDeliveries(AGENT_ID)).toBe(!failWrite);
+		});
+	}
+
+	for (const failWrite of [false, true]) {
+		const write = failWrite ? "the write fails" : "the write succeeds";
+		it(`answers a fresh send \`held\` only once the transcript took it (${write})`, async () => {
+			// If this regresses, the sender reads `held` for a message the transcript lacks: a process exit loses it.
+			const { sessionManager } = await strand({ journal: true, cooldownMs: LONG_COOLDOWN_MS });
+			expect(await handedBack()).toBe(true);
+			let attempted = false;
+			const append = sessionManager.appendCustomMessageEntry.bind(sessionManager);
+			vi.spyOn(sessionManager, "appendCustomMessageEntry").mockImplementation((...args) => {
+				if (args[0] === "irc:incoming" && JSON.stringify(args[3]).includes(THIRD)) {
+					attempted = true;
+					if (failWrite) throw new Error("injected transcript write failure on a fresh held send");
+				}
+				return append(...args);
+			});
+			const receipt = await bus.send({ from: PEER_ID, to: AGENT_ID, body: THIRD });
+			expect(attempted).toBe(true);
+			const file = sessionManager.getSessionFile();
+			if (!file) throw new Error("Expected a session file");
+			expect(fs.readFileSync(file, "utf8").includes(THIRD)).toBe(!failWrite);
+			expect(receipt.outcome, JSON.stringify(receipt)).toBe(failWrite ? "failed" : "held");
+		});
+	}
+
+	for (const failRequest of [false, true]) {
+		const end = failRequest ? "a permanent request error" : "an answer";
+		it(`parks after a wake turn that ends with no route stop, retries off (${end}), and tells the peer once`, async () => {
+			// If this regresses, a wake turn that failed for good still owes its message a turn: it never parks.
+			const registry = AgentRegistry.global();
+			registry.register({ id: PARENT_ID, displayName: "main", kind: "main", session: null, status: "parked" });
+			registry.register({
+				id: PEER_ID,
+				displayName: "peer",
+				kind: "sub",
+				parentId: PARENT_ID,
+				session: null,
+				status: "parked",
+			});
+			const sends = vi.spyOn(bus, "send");
+			const { live, requests, stops } = await rows.start(
+				{
+					model: rows.sol,
+					agentId: AGENT_ID,
+					parentAgentId: PARENT_ID,
+					taskDepth: 1,
+					sessionManager: finishedTaskJournal(),
+				},
+				{ "retry.enabled": false, "retry.maxRetries": 0, "retry.modelFallback": false },
+				() => (failRequest ? PERMANENT_ERROR : OK),
+			);
+			registry.setStatus(AGENT_ID, "idle");
+			expect(await live.deliverIrcMessage(ircMessage("m1", FIRST))).toBe("woken");
+			expect(await waitFor(() => stops.length > 0, 5_000)).toBe(true);
+			await live.waitForIdle();
+			expect(requests).toHaveLength(1);
+			expect(stops).toEqual([undefined]);
+			expect(lastAssistant(live)?.stopReason).toBe(failRequest ? "error" : "stop");
+			const pending = live.ircWakesPending;
+			const parked = await parkedStatus();
+			expect({ pending, parked }).toEqual({ pending: false, parked: "parked" });
+			// The unanswered message is settled once, as a stop that names no end: its sender is told at once, and why.
+			const notices = () =>
+				sends.mock.calls
+					.map(([message]) => message)
+					.filter(message => message.from === AGENT_ID && message.to === PEER_ID && message.replyTo === "m1");
+			expect(await waitFor(() => notices().length === (failRequest ? 1 : 0), 2_000)).toBe(true);
+			expect(notices().map(notice => notice.body.includes("permanent fixture response"))).toEqual(
+				failRequest ? [true] : [],
+			);
+		});
+	}
+
+	for (const fails of [false, true]) {
+		const end = fails ? "a request error" : "an answer";
+		it(`parks after a wake turn that ends with no route stop and no retry left (${end})`, async () => {
+			// If this regresses, the failed wake turn's message stays owed: the subagent never parks.
+			const registry = AgentRegistry.global();
+			registry.register({ id: PARENT_ID, displayName: "main", kind: "main", session: null, status: "parked" });
+			registry.register({
+				id: PEER_ID,
+				displayName: "peer",
+				kind: "sub",
+				parentId: PARENT_ID,
+				session: null,
+				status: "parked",
+			});
+			const { live, requests } = await rows.start(
+				{ model: rows.sol, agentId: AGENT_ID, parentAgentId: PARENT_ID, taskDepth: 1 },
+				{ "retry.maxDelayMs": 50, "retry.maxRetries": 0, "retry.modelFallback": false },
+				() => (fails ? PERMANENT_ERROR : OK),
+			);
+			registry.setStatus(AGENT_ID, "idle");
+			expect(await live.deliverIrcMessage(ircMessage("m1", FIRST))).toBe("woken");
+			expect(await waitFor(() => requests.length >= 1 && !live.isStreaming, 10_000)).toBe(true);
+			await live.waitForIdle();
+			// The turn settles what it owes once it ended.
+			await waitFor(() => !live.ircWakesPending, 2_000);
+			const afterRun = {
+				requests: requests.length,
+				stop: lastRouteStopOf(live)?.code ?? null,
+				lastStopReason: lastAssistant(live)?.stopReason ?? null,
+				ircWakesPending: live.ircWakesPending,
+				held: bus.hasPendingDeliveries(AGENT_ID),
+			};
+			const status = await parkedStatus();
+			const report = JSON.stringify({ afterRun, status, liveSession: Boolean(registry.get(AGENT_ID)?.session) });
+			// The run ended as the row says: one request, and no route stop.
+			expect(afterRun.requests, report).toBe(1);
+			expect(afterRun.lastStopReason === "error", report).toBe(fails);
+			expect(afterRun.stop, report).toBe(null);
+			// The session owes no turn, so the idle timer parks it.
+			expect(afterRun.ircWakesPending, report).toBe(false);
+			expect(status, report).toBe("parked");
+		});
+	}
+
+	it("delivers held sends again in send order when their transcript writes finish out of order", async () => {
+		// If this regresses, a later send whose transcript write finished first is delivered ahead of an earlier one.
+		const { live, requests, cooldownEnd } = await strand({ journal: true, cooldownMs: LONG_COOLDOWN_MS });
+		expect(await handedBack()).toBe(true);
+		const older = "OLDER-HELD-SEND";
+		const newer = "NEWER-HELD-SEND";
+		const finishOlderWrite = Promise.withResolvers<void>();
+		let olderWriting = false;
+		let newerWritten = false;
+		const hold = live.holdIrcMessages.bind(live);
+		vi.spyOn(live, "holdIrcMessages").mockImplementation(async messages => {
+			if (messages.some(message => message.body === older)) {
+				olderWriting = true;
+				await finishOlderWrite.promise;
+			}
+			await hold(messages);
+			if (messages.some(message => message.body === newer)) newerWritten = true;
+		});
+		const delivered = vi.spyOn(live, "deliverIrcMessage");
+		const first = bus.send({ from: PEER_ID, to: AGENT_ID, body: older });
+		let second: Promise<IrcDeliveryReceipt> | undefined;
+		try {
+			expect(await waitFor(() => olderWriting, 4_000)).toBe(true);
+			second = bus.send({ from: PEER_ID, to: AGENT_ID, body: newer });
+			// The newer send's write finishes first where the bus lets it run ahead; a bus that orders the writes never
+			// starts it, so no signal comes then: the wait is bounded.
+			await waitFor(() => newerWritten, 1_000);
+		} finally {
+			finishOlderWrite.resolve();
+		}
+		expect((await Promise.all([first, second])).map(receipt => receipt?.outcome)).toEqual(["held", "held"]);
+		clockAt(cooldownEnd + 1);
+		bus.deliverHeld(AGENT_ID);
+		expect(await waitFor(() => !bus.hasPendingDeliveries(AGENT_ID), 5_000)).toBe(true);
+		await live.waitForIdle();
+		expect(requests.length).toBeGreaterThan(0);
+		expect(delivered.mock.calls.map(([message]) => message.body)).toEqual([FIRST, older, newer]);
+	});
+
+	/**
+	 * The subagent, idle, whose wake turn is a run of more than one request: the peer's message `m1` wakes it, the
+	 * run's first request calls a tool (`replied`: a peer message that answers the peer; else a read), and the route
+	 * cools for {@link COOLDOWN_MS} once that tool has run, so the run's next request meets the route stop. A later
+	 * request answers the peer when its input holds {@link FIRST}, else answers `ok`. The peer is live and keeps what
+	 * reaches it.
+	 */
+	async function strandMidRun(replied: boolean) {
+		const registry = AgentRegistry.global();
+		registry.register({ id: PARENT_ID, displayName: "main", kind: "main", session: null, status: "parked" });
+		const peer = livePeer();
+		registry.register({
+			id: PEER_ID,
+			displayName: "peer",
+			kind: "sub",
+			parentId: PARENT_ID,
+			session: peer.session,
+			status: "running",
+		});
+		fs.writeFileSync(path.join(rows.dir, "notes.txt"), "No findings.\n");
+		const replyToPeer: MockResponse = {
+			content: [{ type: "toolCall", name: "write", arguments: { path: `agent://${PEER_ID}`, content: REPLY } }],
+		};
+		const readNotes: MockResponse = {
+			content: [{ type: "toolCall", name: "read", arguments: { path: "notes.txt" } }],
+		};
+		const { live, requests } = await rows.start(
+			{
+				model: rows.sol,
+				agentId: AGENT_ID,
+				parentAgentId: PARENT_ID,
+				taskDepth: 1,
+				toolNames: ["read", "write"],
+			},
+			{ "retry.maxDelayMs": 50 },
+			(_model, attempt, context) => {
+				if (attempt === 1) return replied ? replyToPeer : readNotes;
+				const input = context.messages.slice(
+					context.messages.findLastIndex(message => message.role === "assistant") + 1,
+				);
+				return mentions(input, FIRST) > 0 ? replyToPeer : OK;
+			},
+		);
+		registry.setStatus(AGENT_ID, "idle");
+		const cooldownEnd = Date.now() + COOLDOWN_MS;
+		const unsubscribe = live.agent.subscribe(event => {
+			if (event.type === "tool_execution_end")
+				rows.registry.suppressSelector(SOL_ROUTE, cooldownEnd, "error: 429 rate limited");
+		});
+		try {
+			expect(await live.deliverIrcMessage(ircMessage("m1", FIRST))).toBe("woken");
+			expect(await waitFor(() => lastRouteStopOf(live) !== undefined, 10_000)).toBe(true);
+		} finally {
+			unsubscribe();
+		}
+		await live.waitForIdle();
+		expect(lastRouteStopOf(live)?.code).toBe("model_cooldown");
+		// The run's first request went out and took the message; its next one met the stop.
+		expect(requests).toHaveLength(1);
+		expect(answers(requests, FIRST)).toBe(1);
+		const replies = () => peer.received.filter(message => message.from === AGENT_ID);
+		return { live, requests, replies, cooldownEnd };
+	}
+
+	it("hands back the message a run took but had not answered when a later request met its route stop", async () => {
+		// If this regresses, the stopped run's waking message is lost: no later turn answers the peer.
+		const { live, requests, replies, cooldownEnd } = await strandMidRun(false);
+		expect(replies()).toEqual([]);
+		expect(await handedBack()).toBe(true);
+		expect(
+			await waitFor(
+				() => Date.now() > cooldownEnd && replies().length > 0,
+				cooldownEnd - Date.now() + ANSWER_WAIT_MS,
+			),
+		).toBe(true);
+		await live.waitForIdle();
+		// One answer after the cooldown: the bus delivered the message again, and that turn replied once.
+		expect(answers(requests, FIRST)).toBe(2);
+		expect(replies().map(reply => reply.body)).toEqual([REPLY]);
+		expect(bus.hasPendingDeliveries(AGENT_ID)).toBe(false);
+	});
+
+	it("hands back no message the run answered with a peer message before a later request met its route stop", async () => {
+		// If this regresses, the peer gets two answers: the bus delivers the answered message again after the cooldown.
+		const { live, requests, replies, cooldownEnd } = await strandMidRun(true);
+		expect(await waitFor(() => replies().length > 0, 2_000)).toBe(true);
+		expect(await waitFor(() => !live.ircWakesPending, 2_000)).toBe(true);
+		// The bus's timer sends what it holds at the cooldown's end, ahead of a later message, and nothing signals that it
+		// had nothing to send: wait past the end (the route serves again then), then send the peer's next message, whose
+		// answer comes after anything the bus held.
+		expect(await waitFor(() => Date.now() > cooldownEnd, COOLDOWN_MS + 1_000)).toBe(true);
+		await bus.send({ from: PEER_ID, to: AGENT_ID, body: THIRD });
+		expect(await waitFor(() => answers(requests, THIRD) > 0, ANSWER_WAIT_MS)).toBe(true);
+		await live.waitForIdle();
+		expect(answers(requests, FIRST)).toBe(1);
+		expect(replies().map(reply => reply.body)).toEqual([REPLY]);
+		expect(bus.hasPendingDeliveries(AGENT_ID)).toBe(false);
+	});
+
+	for (const replied of [false, true]) {
+		const run = replied ? "answered it with a peer message" : "did not answer it";
+		it(`tells the peer a wake turn ended for good without an answer only when its run ${run}`, async () => {
+			// If this regresses, a peer the run already answered also hears that the turn ended without an answer.
+			const registry = AgentRegistry.global();
+			registry.register({ id: PARENT_ID, displayName: "main", kind: "main", session: null, status: "parked" });
+			const peer = livePeer();
+			registry.register({
+				id: PEER_ID,
+				displayName: "peer",
+				kind: "sub",
+				parentId: PARENT_ID,
+				session: peer.session,
+				status: "running",
+			});
+			fs.writeFileSync(path.join(rows.dir, "notes.txt"), "No findings.\n");
+			const replyToPeer: MockResponse = {
+				content: [{ type: "toolCall", name: "write", arguments: { path: `agent://${PEER_ID}`, content: REPLY } }],
+			};
+			const readNotes: MockResponse = {
+				content: [{ type: "toolCall", name: "read", arguments: { path: "notes.txt" } }],
+			};
+			const sends = vi.spyOn(bus, "send");
+			// The run's first request takes the message and calls a tool; its next request fails for good, and no retry runs.
+			const { live, requests } = await rows.start(
+				{
+					model: rows.sol,
+					agentId: AGENT_ID,
+					parentAgentId: PARENT_ID,
+					taskDepth: 1,
+					toolNames: ["read", "write"],
+				},
+				{ "retry.enabled": false, "retry.maxRetries": 0, "retry.modelFallback": false },
+				(_model, attempt) => (attempt === 1 ? (replied ? replyToPeer : readNotes) : PERMANENT_ERROR),
+			);
+			registry.setStatus(AGENT_ID, "idle");
+			expect(await live.deliverIrcMessage(ircMessage("m1", FIRST))).toBe("woken");
+			expect(await waitFor(() => requests.length >= 2 && !live.isStreaming, 10_000)).toBe(true);
+			await live.waitForIdle();
+			expect(requests).toHaveLength(2);
+			expect(lastAssistant(live)?.stopReason).toBe("error");
+			expect(lastRouteStopOf(live)?.code ?? null).toBe(null);
+			const notices = () =>
+				sends.mock.calls
+					.map(([message]) => message)
+					.filter(
+						message =>
+							message.from === AGENT_ID &&
+							message.to === PEER_ID &&
+							message.body.includes("permanent fixture response"),
+					);
+			// The notice goes out as the ended turn settles; when none is due, nothing signals that: the wait is bounded.
+			await waitFor(() => notices().length > 0, 2_000);
+			const report = JSON.stringify(peer.received.map(message => message.body.slice(0, 120)));
+			expect(
+				peer.received.some(message => message.from === AGENT_ID && message.body === REPLY),
+				report,
+			).toBe(replied);
+			expect(notices().length, report).toBe(replied ? 0 : 1);
+			expect(live.ircWakesPending).toBe(false);
 		});
 	}
 });
