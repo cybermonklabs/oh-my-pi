@@ -2654,10 +2654,16 @@ export class SessionMaintenance {
 		this.#handoffCleanup = cleanup.promise;
 		const claim = this.#host.claimHandoff();
 		try {
-			await this.#host.applyPendingPrompt("stored prompt handoff");
-			// The handoff reads the whole branch: a session read from its newest compaction on reads the entries
-			// before the cut first, or the read meets its fence.
-			if (!this.#host.sessionManager.isHistoryLoaded()) await this.#host.sessionManager.loadHistory();
+			try {
+				await this.#host.applyPendingPrompt("stored prompt handoff");
+				// The handoff reads the whole branch: a session read from its newest compaction on reads the entries
+				// before the cut first, or the read meets its fence.
+				if (!this.#host.sessionManager.isHistoryLoaded()) await this.#host.sessionManager.loadHistory();
+			} catch (error) {
+				// Cancelled first: the handoff reports the cancellation, not the read that failed after it.
+				claim.throwIfAborted();
+				throw error;
+			}
 			claim.throwIfAborted();
 			// An automatic pass a live turn started during the reads owns the history.
 			if (this.#autoCompactionAbortController || this.#compactionAbortController) {
@@ -2852,7 +2858,11 @@ export class SessionMaintenance {
 	/** Produce and arm one speculative compaction result off a branch snapshot. */
 	async #runSpeculation(run: SpeculationRun, contextTokens: number): Promise<void> {
 		const visibleOnly = this.#requiresVisibleCompaction();
-		if (!this.#host.sessionManager.isHistoryLoaded()) await this.#host.sessionManager.loadHistory();
+		if (!this.#host.sessionManager.isHistoryLoaded()) {
+			await this.#host.sessionManager.loadHistory();
+			// Cancelled while it read (a manual handoff or compaction took over): the run starts nothing.
+			if (run.controller.signal.aborted || this.#speculation !== run) return;
+		}
 		const { method } = run;
 		const clear = () => {
 			if (this.#speculation === run) this.#speculation = undefined;

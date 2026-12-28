@@ -173,6 +173,9 @@ describe("async speculative compaction", () => {
 			setModelTemporary: async () => {},
 			abort: options.abort ?? (async () => {}),
 			abortHandoff: () => {},
+			// No stored prompt waits here, and a handoff's claim only gives its generation a source signal.
+			applyPendingPrompt: () => undefined,
+			claimHandoff: () => ({ signal: new AbortController().signal, throwIfAborted: () => {}, release: () => {} }),
 			// No route cools here: a summary request's route is the first model it names that was not tried.
 			chooseSideRoute: async (models: readonly Model[], _signal: AbortSignal, tried: ReadonlySet<string>) =>
 				models.find(model => !tried.has(formatModelStringWithRouting(model))),

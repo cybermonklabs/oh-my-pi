@@ -59,50 +59,57 @@ export interface SessionHandoffHost {
 
 /** A manual handoff's hold on the session's handoff state from its call on ({@link SessionHandoff.claim}). */
 export interface HandoffClaim {
-	/** Aborted when the handoff is cancelled before its generation starts; the generation takes it as a source signal. */
+	/** Aborted when the handoff is cancelled; the generation takes it as a source signal. */
 	readonly signal: AbortSignal;
 	/** Throws the error the generation would throw for that cancellation. */
 	throwIfAborted(): void;
-	/** Ends the claim; a generation already started keeps its own. */
+	/** Ends the claim. */
 	release(): void;
 }
 
 /** Generates handoff documents with a cache-friendly oneshot LLM call. */
 export class SessionHandoff {
+	/** The running generation's controller. */
 	#handoffAbortController: AbortController | undefined;
+	/**
+	 * The manual handoff's claim, kept apart from the generation's controller: a generation that starts, refuses or
+	 * ends while the claim is held (a speculation's among them) neither replaces nor clears it.
+	 */
+	#claimAbortController: AbortController | undefined;
 	readonly #host: SessionHandoffHost;
 
 	constructor(host: SessionHandoffHost) {
 		this.#host = host;
 	}
 	/**
-	 * Cancel in-progress handoff generation, preserving a harness-provided reason.
+	 * Cancel in-progress handoff generation and the manual handoff's claim, preserving a harness-provided reason.
 	 */
 	abortHandoff(reason?: Error): void {
+		this.#claimAbortController?.abort(reason);
 		this.#handoffAbortController?.abort(reason);
 	}
 
 	/**
-	 * Claim the handoff state for a manual handoff before it reads the stored prompt and the history: from then on
-	 * {@link isGeneratingHandoff} reports it and {@link abortHandoff} cancels it, as during its generation.
+	 * Claim the handoff state for a manual handoff before it reads the stored prompt and the history: until
+	 * {@link HandoffClaim.release}, {@link isGeneratingHandoff} reports it and {@link abortHandoff} cancels it.
 	 */
 	claim(): HandoffClaim {
 		const controller = new AbortController();
-		this.#handoffAbortController = controller;
+		this.#claimAbortController = controller;
 		return {
 			signal: controller.signal,
 			throwIfAborted: () => throwIfHandoffAborted(controller.signal),
 			release: () => {
-				if (this.#handoffAbortController === controller) this.#handoffAbortController = undefined;
+				if (this.#claimAbortController === controller) this.#claimAbortController = undefined;
 			},
 		};
 	}
 
 	/**
-	 * Check if handoff generation is in progress.
+	 * Check if handoff generation is in progress, or a manual handoff holds its claim.
 	 */
 	get isGeneratingHandoff(): boolean {
-		return this.#handoffAbortController !== undefined;
+		return this.#claimAbortController !== undefined || this.#handoffAbortController !== undefined;
 	}
 
 	/**
@@ -122,6 +129,8 @@ export class SessionHandoff {
 		customInstructions?: string,
 		options?: SessionHandoffOptions,
 	): Promise<HandoffResult | undefined> {
+		// A source signal already aborted (a cancelled speculation's) ends the call before it touches any state.
+		if (options?.signal) throwIfHandoffAborted(options.signal);
 		this.#host.setSkipPostTurnMaintenance(undefined);
 
 		this.#handoffAbortController = new AbortController();

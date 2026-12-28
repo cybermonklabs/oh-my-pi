@@ -13,10 +13,12 @@ import {
 	loadExtensionFromFactory,
 	loadExtensions,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import type { CompactionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { SessionHandoff, type SessionHandoffHost } from "@oh-my-pi/pi-coding-agent/session/session-handoff";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionMaintenance } from "@oh-my-pi/pi-coding-agent/session/session-maintenance";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -1461,10 +1463,13 @@ describe("AgentSession handoff after a resume read the session from its newest c
 	 * A session resumed from its newest compaction on, with every provider request kept. `decided` resolves once a
 	 * prompt either waits behind a handoff or reaches the provider: a test holds the handoff's reads until then.
 	 */
-	async function openCold(dir: TempDir): Promise<{ opened: OpenedSession; decided: Promise<void> }> {
+	async function openCold(
+		dir: TempDir,
+		options: Partial<CreateAgentSessionOptions> = {},
+	): Promise<{ opened: OpenedSession; decided: Promise<void> }> {
 		const { file } = await generateSession(dir.path(), MiB + 200 * KiB, { lastBefore: 300 * KiB });
 		const sent = Promise.withResolvers<void>();
-		const opened = await openAgentSession(file, dir.path(), new FileSessionStorage(), {}, turn => {
+		const opened = await openAgentSession(file, dir.path(), new FileSessionStorage(), options, turn => {
 			sent.resolve();
 			return answer(turn);
 		});
@@ -1536,45 +1541,116 @@ describe("AgentSession handoff after a resume read the session from its newest c
 		["the session aborts", "Harness stopped the session"],
 		["Esc aborts the handoff", "Handoff cancelled"],
 	] as const) {
-		it(`cancels a handoff when ${stop} while it reads the history`, async () => {
-			using dir = TempDir.createSync("@pi-handoff-cold-abort-");
-			const { opened } = await openCold(dir);
-			try {
-				const { session, manager } = opened;
-				const reading = Promise.withResolvers<void>();
-				const release = Promise.withResolvers<void>();
-				const loadHistory = manager.loadHistory.bind(manager);
-				vi.spyOn(manager, "loadHistory").mockImplementation(async (...args) => {
-					reading.resolve();
-					await release.promise;
-					return loadHistory(...args);
-				});
+		for (const read of ["succeeds", "fails"] as const) {
+			it(`cancels a handoff when ${stop} while it reads the history, and the read then ${read}`, async () => {
+				using dir = TempDir.createSync("@pi-handoff-cold-abort-");
+				const { opened } = await openCold(dir);
+				try {
+					const { session, manager } = opened;
+					const reading = Promise.withResolvers<void>();
+					const release = Promise.withResolvers<void>();
+					const loadHistory = manager.loadHistory.bind(manager);
+					vi.spyOn(manager, "loadHistory").mockImplementation(async (...args) => {
+						reading.resolve();
+						await release.promise;
+						// The cancellation came first: the handoff reports it, not this failure.
+						if (read === "fails") throw new Error("history read failed");
+						return loadHistory(...args);
+					});
 
-				const handoff = session.handoff();
-				const failure = handoff.then(
-					() => "the handoff committed",
-					(cause: unknown) => (cause instanceof Error ? cause.message : String(cause)),
-				);
-				await reading.promise;
-				// Esc stops what these report (InputController): both name the handoff from its call on.
-				expect(session.isCompacting).toBe(true);
-				expect(session.isGeneratingHandoff).toBe(true);
-				const aborted = stop === "the session aborts" ? session.abort({ reason: error }) : session.abortHandoff();
-				release.resolve();
-				await aborted;
+					const handoff = session.handoff();
+					const failure = handoff.then(
+						() => "the handoff committed",
+						(cause: unknown) => (cause instanceof Error ? cause.message : String(cause)),
+					);
+					await reading.promise;
+					// Esc stops what these report (InputController): both name the handoff from its call on.
+					expect(session.isCompacting).toBe(true);
+					expect(session.isGeneratingHandoff).toBe(true);
+					const aborted =
+						stop === "the session aborts" ? session.abort({ reason: error }) : session.abortHandoff();
+					release.resolve();
+					await aborted;
 
-				expect(await failure).toBe(error);
-				expect(compactionModule.generateHandoffFromContext).not.toHaveBeenCalled();
-				expect(manager.getBranch().some(entry => entry.type === "compaction" && entry.method === "handoff")).toBe(
-					false,
-				);
-				expect(session.isCompacting).toBe(false);
-				expect(session.isGeneratingHandoff).toBe(false);
-			} finally {
-				await opened.close();
-			}
-		}, 60_000);
+					expect(await failure).toBe(error);
+					expect(compactionModule.generateHandoffFromContext).not.toHaveBeenCalled();
+					// A failed read leaves the entries before the cut unread: the branch cannot be walked, and nothing
+					// commits without it.
+					const handedOff =
+						read === "succeeds" &&
+						manager.getBranch().some(entry => entry.type === "compaction" && entry.method === "handoff");
+					expect(handedOff).toBe(false);
+					expect(session.isCompacting).toBe(false);
+					expect(session.isGeneratingHandoff).toBe(false);
+				} finally {
+					await opened.close();
+				}
+			}, 60_000);
+		}
 	}
+
+	it("keeps the handoff's claim when a speculation it cancelled ends its history read first", async () => {
+		using dir = TempDir.createSync("@pi-handoff-cold-speculation-");
+		const { opened } = await openCold(dir, {
+			settings: Settings.isolated({
+				"compaction.enabled": true,
+				"compaction.methodOrder": ["handoff"],
+				"retry.enabled": false,
+			}),
+		});
+		try {
+			const { session, manager } = opened;
+			// Each history read waits for its own release: the speculation's starts first, then the handoff's.
+			const reads: PromiseWithResolvers<void>[] = [];
+			const handoffReading = Promise.withResolvers<void>();
+			const loadHistory = manager.loadHistory.bind(manager);
+			vi.spyOn(manager, "loadHistory").mockImplementation(async (...args) => {
+				const release = Promise.withResolvers<void>();
+				reads.push(release);
+				if (reads.length === 2) handoffReading.resolve();
+				await release.promise;
+				return loadHistory(...args);
+			});
+			// A threshold pass deferred to a handoff speculation, which still reads the history when the manual
+			// handoff starts and cancels it.
+			let speculation: Promise<void> | undefined;
+			const handoff = SessionMaintenance.prototype.handoff;
+			vi.spyOn(SessionMaintenance.prototype, "handoff").mockImplementation(function (
+				this: SessionMaintenance,
+				...args
+			) {
+				if (!this.deferThresholdCompactionToSpeculation(1, 1_000_000)) {
+					throw new Error("Expected a handoff speculation to start");
+				}
+				speculation = this.speculationCompletion;
+				return handoff.apply(this, args);
+			});
+
+			const failure = session.handoff().then(
+				() => "the handoff committed",
+				(cause: unknown) => (cause instanceof Error ? cause.message : String(cause)),
+			);
+			await handoffReading.promise;
+			reads[0]?.resolve();
+			await speculation;
+			// Esc and a session abort find the handoff through this.
+			const claimed = session.isGeneratingHandoff;
+			const aborted = session.abort({ reason: "Harness stopped the session" });
+			reads[1]?.resolve();
+			await aborted;
+
+			expect(reads).toHaveLength(2);
+			expect(await failure).toBe("Harness stopped the session");
+			expect(compactionModule.generateHandoffFromContext).not.toHaveBeenCalled();
+			expect(manager.getBranch().some(entry => entry.type === "compaction" && entry.method === "handoff")).toBe(
+				false,
+			);
+			expect(claimed).toBe(true);
+			expect(session.isGeneratingHandoff).toBe(false);
+		} finally {
+			await opened.close();
+		}
+	}, 60_000);
 
 	it("releases a waiting prompt when the handoff's history read fails", async () => {
 		using dir = TempDir.createSync("@pi-handoff-cold-failed-read-");
@@ -1610,4 +1686,45 @@ describe("AgentSession handoff after a resume read the session from its newest c
 			await opened.close();
 		}
 	}, 60_000);
+});
+
+// A manual handoff claims the handoff state before it reads (SessionHandoff.claim): Esc and a session abort find it
+// through isGeneratingHandoff and cancel it through abortHandoff until it releases the claim, whatever a generation
+// does in the meantime.
+describe("SessionHandoff claim", () => {
+	/** A handoff whose host has no model: a generation fails at its first check. */
+	function modelLessHandoff(): SessionHandoff {
+		const host = { setSkipPostTurnMaintenance: vi.fn(), model: () => undefined };
+		return new SessionHandoff(host as unknown as SessionHandoffHost);
+	}
+
+	it("refuses a generation whose source signal is already aborted, and keeps the claim", async () => {
+		const handoff = modelLessHandoff();
+		const claim = handoff.claim();
+		const cancelled = new AbortController();
+		cancelled.abort();
+
+		await expect(handoff.generateDocument(undefined, { signal: cancelled.signal })).rejects.toThrow(
+			"Handoff cancelled",
+		);
+
+		expect(handoff.isGeneratingHandoff).toBe(true);
+		handoff.abortHandoff(new Error("Harness stopped the session"));
+		expect(() => claim.throwIfAborted()).toThrow("Harness stopped the session");
+		claim.release();
+		expect(handoff.isGeneratingHandoff).toBe(false);
+	});
+
+	it("keeps the claim when a generation ends while it is held", async () => {
+		const handoff = modelLessHandoff();
+		const claim = handoff.claim();
+
+		await expect(handoff.generateDocument()).rejects.toThrow("No model selected for handoff");
+
+		expect(handoff.isGeneratingHandoff).toBe(true);
+		handoff.abortHandoff(new Error("Harness stopped the session"));
+		expect(() => claim.throwIfAborted()).toThrow("Harness stopped the session");
+		claim.release();
+		expect(handoff.isGeneratingHandoff).toBe(false);
+	});
 });
