@@ -221,6 +221,25 @@ export function hasSameUpstreamRouting(a: Model<Api>, b: Model<Api>): boolean {
 	return Bun.deepEquals(getUpstreamRouting(a), getUpstreamRouting(b));
 }
 
+/**
+ * Whether `a` and `b` are one route as the session serves routes: the same route string
+ * ({@link formatModelStringWithRouting}) and the same API. The history a request reads (the compaction boundary it can
+ * replay), the provider state, the prompt cache and per-message effort follow the API, so a model on another API is
+ * another route. Compare models by name alone only where the API cannot change the answer (a catalog lookup, a
+ * selector in config, a cooldown or a credential keyed by provider or selector, display).
+ */
+export function isSameServingRoute(a: Model<Api>, b: Model<Api>): boolean {
+	return a.api === b.api && formatModelStringWithRouting(a) === formatModelStringWithRouting(b);
+}
+
+/**
+ * The key of `model`'s route as {@link isSameServingRoute} compares routes: two models share it exactly when they are
+ * one route. For sets and maps of routes (the routes a walk listed or tried).
+ */
+export function servingRouteKey(model: Model<Api>): string {
+	return JSON.stringify([model.api, formatModelStringWithRouting(model)]);
+}
+
 /** Registry surface {@link resolveSpawnModelIdentity} reads: every model, with credentials or without. */
 export type SpawnModelRegistry = Pick<ModelRegistry, "getAll">;
 
@@ -1445,6 +1464,24 @@ export function resolveAgentModelSelection(options: AgentModelPatternResolutionO
 /** Effective agent model patterns alone, for callers with no interest in role identity. */
 export function resolveAgentModelPatterns(options: AgentModelPatternResolutionOptions): string[] {
 	return resolveEffectiveAgentModelSelection(options).patterns;
+}
+
+/** A routed candidate's selector and identity, without the parent's live model object. */
+export interface RequestedModelRoute {
+	identity: string;
+	selector: string;
+	provider: string;
+	modelId: string;
+}
+
+/** The parent router's requested route, ordered alternatives and restriction on expanding them. */
+export interface RequestedModelRouting {
+	routes: readonly RequestedModelRoute[];
+	exclusive: boolean;
+	/** The session retries only its requested model, even within a named list. */
+	disableModelFallback: boolean;
+	/** The provider cannot substitute its own fallback model. */
+	disableServerSideFallback: boolean;
 }
 
 /** Default prewalk hand-off target when no explicit target is configured. */

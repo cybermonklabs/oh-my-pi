@@ -1548,7 +1548,8 @@ export interface AssistantMessage {
 	 * A later turn continued from this failed turn instead of sending it again
 	 * (a rate limit or a cut stream after visible text or after complete tool
 	 * calls, a malformed call), so a model context rebuilt from the session
-	 * keeps it, as the live context does. Set once the continuation succeeded.
+	 * keeps it, as the live context does. Set once the continuation succeeded,
+	 * or once the retry saga that kept it ended without an answer.
 	 */
 	continued?: true;
 	responseId?: string; // Provider-specific response/message identifier when the upstream API exposes one
@@ -1673,6 +1674,13 @@ export interface AssistantMessage {
 	 * builds the upstream request the same way).
 	 */
 	promptCacheModelKey?: string;
+	/**
+	 * The route the request went out on, as the session names routes (the model's API and its routed selector);
+	 * stamped at message_end beside {@link promptCacheModelKey} and persisted with the message. That key names only
+	 * the wire the request reached, so two catalog rows of one model that send the same wire to one endpoint share it
+	 * and this key tells them apart. A turn written before this field carries none.
+	 */
+	servingRouteKey?: string;
 }
 
 export interface ToolResultMessage<TDetails = unknown> {
@@ -2027,9 +2035,10 @@ export interface Context {
  * The provider boundary's allowlist: for each role, the only message fields a provider gets, the fields some builtin
  * provider or its shared converters (`transformMessages`, the OpenAI, Anthropic, Google, Cursor and Devin converters,
  * the Copilot initiator header) read to build a request. `toProviderContext` builds each message new from this list,
- * so every other field (omp's own records such as `turnId`, `heldByModelCallGuard`, `completedAt`, `tag`,
- * `errorDisplayMessage`, `promptCacheModelKey`, `requestCapture`, a field added later) never reaches a provider. Of
- * the symbol-keyed carriers, only the two marks `PROVIDER_MESSAGE_MARKS` lists (in `provider-context`) go with the
+ * so every other field (omp's own records such as `turnId`, a run's id `runId`, the stamp of a message from outside
+ * the agent's runs `outsideRuns`, `heldByModelCallGuard`, `completedAt`, `tag`, `errorDisplayMessage`,
+ * `promptCacheModelKey`, `servingRouteKey`, `requestCapture`, a field added later) never reaches a provider. Of the
+ * symbol-keyed carriers, only the two marks `PROVIDER_MESSAGE_MARKS` lists (in `provider-context`) go with the
  * message. A field a provider starts to read goes here.
  *
  * Two more fields depend on the request, so `toProviderContext` decides them from the model:

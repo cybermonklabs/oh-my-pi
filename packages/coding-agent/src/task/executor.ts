@@ -52,6 +52,9 @@ import {
 	enabledProviderModels,
 	formatModelStringWithRouting,
 	formatUnauthenticatedNamedModelsError,
+	isSameServingRoute,
+	type RequestedModelRoute,
+	type RequestedModelRouting,
 	resolveAgentAdvisorRolePattern,
 	resolveAgentAdvisorSelection,
 	resolveAgentPrewalkPattern,
@@ -60,6 +63,7 @@ import {
 	resolveModelOverride,
 	type ModelOverrideAuthResolution,
 	resolveModelOverrideWithAuthFallback,
+	resolveSpawnModelIdentity,
 } from "../config/model-resolver";
 import type { PromptTemplate } from "../config/prompt-templates";
 import { resolveAgentServiceTierOverride, type ServiceTierInheritSettingValue } from "../config/service-tier";
@@ -96,6 +100,7 @@ import {
 	AgentRegistry,
 	type AgentRegistryApi,
 	OUTPUT_FILE_EXTENSION,
+	refInstanceId,
 	SESSION_FILE_EXTENSION,
 } from "../registry/agent-registry";
 import { type CreateAgentSessionOptions, discoverAuthStorage } from "../sdk";
@@ -121,9 +126,10 @@ import {
 	turnAbortKind,
 } from "../session/exit-diagnostics";
 import { SKILL_PROMPT_MESSAGE_TYPE } from "../session/messages";
-import { SessionManager } from "../session/session-manager";
+import { SessionManager, type SessionPersistenceView } from "../session/session-manager";
 import { maskStoredData } from "../session/session-entry-mask";
 import { artifactKey, defaultSessionStorage, type SessionStorage } from "../session/session-storage";
+import { sessionMessagePersistenceKey } from "../session/turn-persistence";
 import { truncateTail } from "@oh-my-pi/pi-tui/tools/streaming-output";
 import {
 	AUTO_THINKING,
@@ -158,6 +164,7 @@ import { generateTaskLabel } from "./label";
 import { resolveAgentPrewalkDefault } from "./prewalk";
 import { isReadOnlyAgent } from "./read-only-policy";
 import { formatTaskResultSummary } from "./result-summary";
+import { errorClassOf, errorTextOf, logSubagentRunDeath, newSubagentLaunchToken } from "./run-death";
 import { subprocessToolRegistry } from "./subprocess-tool-registry";
 import {
 	evalToolDescriptor,
@@ -363,59 +370,84 @@ function resolveSubagentRetryFallbackCandidates(
 	return candidates;
 }
 
+interface SubagentRetryFallback {
+	chain: string[];
+	fromParent?: true;
+}
+
 /**
- * Chain a single-model subagent inherits when its own model patterns supply no
- * fallbacks of their own. The child is pinned to a `subagent:<id>` role whose
- * chain shadows every configured role chain (see
- * {@link installSubagentRetryFallbackChain}), so a role-alias request (`@smol`,
- * the bundled `task` agent's `@task`) MUST inherit that role's chain —
- * otherwise the pin silently re-routes the child onto the `default` role's
- * chain. Explicit model selectors keep inheriting `default`: they carry no role
- * identity, and a role that happens to be assigned the same model must not
- * capture the child's fallback routing. With `task.namedModelFallback` off they
- * inherit nothing instead (see `namedModelsOnly` in the spawn).
- *
- * Spawn paths preserve the pre-expansion alias as `modelRole` because their
- * model patterns are already expanded. Direct callers may still supply an
- * unexpanded alias through `modelOverride` or `agent.model`; retain that
- * existing path by deriving the role only when no preserved role was supplied.
+ * Use the parent's routed list after the child model, including an empty
+ * suffix. When no route matches, a single selector takes the configured
+ * alias or default fallback entries.
  */
-function resolveSubagentInheritedRetryFallbackChain(
-	settings: Settings,
-	modelRegistry: ModelRegistry,
-	role: string | undefined,
-): string[] | undefined {
+function resolveSubagentInheritedRetryFallbackChain(args: {
+	settings: Settings;
+	modelRegistry: ModelRegistry;
+	role: string | undefined;
+	configuredPatterns: string[];
+	model: Model<Api> | undefined;
+	parentRoutes?: readonly RequestedModelRoute[];
+}): SubagentRetryFallback | undefined {
+	const { settings, modelRegistry, role, configuredPatterns, model, parentRoutes } = args;
+	const disabledProviders = new Set(cfgDisabledProviders.get(settings));
+	const requestedSelector = configuredPatterns[0];
+	if (parentRoutes && requestedSelector) {
+		// A deferred startup still asks for its first selector. Match it in the
+		// child's catalog before moving any inherited routes into the startup list.
+		const current =
+			model ??
+			resolveModelOverride([requestedSelector], modelRegistry, settings).model ??
+			resolveSpawnModelIdentity(requestedSelector, modelRegistry);
+		if (current) {
+			const identity = formatModelStringWithRouting(current);
+			const currentIndex = parentRoutes.findIndex(route => route.identity === identity);
+			const start =
+				currentIndex >= 0
+					? currentIndex
+					: parentRoutes.findIndex(
+							route =>
+								route.identity === requestedSelector &&
+								route.provider === current.provider &&
+								route.modelId === current.id,
+						);
+			if (start >= 0) {
+				const chain = parentRoutes
+					.slice(start + 1)
+					.filter(route => !disabledProviders.has(route.provider))
+					.map(route => route.selector);
+				return { chain, fromParent: true };
+			}
+		}
+	}
+	if (configuredPatterns.length !== 1) return undefined;
 	const configuredChains = cfgRetryFallbackChains.get(settings);
-	// An explicitly emptied role chain means "no fallbacks", not "inherit
-	// default" — mirrors expandDefaultRetryFallbackChains.
 	const fallbackChain = (role !== undefined ? configuredChains?.[role] : undefined) ?? configuredChains?.default;
 	if (!Array.isArray(fallbackChain) || !fallbackChain.every(entry => typeof entry === "string")) {
 		return undefined;
 	}
-	const disabledProviders = new Set(cfgDisabledProviders.get(settings));
-	return fallbackChain.filter(entry => {
-		const resolved = resolveModelOverride([entry], modelRegistry, settings);
-		return !resolved.model || !disabledProviders.has(resolved.model.provider);
-	});
+	return {
+		chain: fallbackChain.filter(entry => {
+			const resolved = resolveModelOverride([entry], modelRegistry, settings);
+			return !resolved.model || !disabledProviders.has(resolved.model.provider);
+		}),
+	};
 }
 
 function installSubagentRetryFallbackChain(args: {
 	settings: Settings;
 	id: string;
 	candidates: SubagentRetryFallbackCandidate[];
-	inheritedFallbackChain: string[] | undefined;
+	fallback?: SubagentRetryFallback;
 	model: Model<Api> | undefined;
 }): string | undefined {
-	const { settings, id, candidates, inheritedFallbackChain, model } = args;
+	const { settings, id, candidates, fallback, model } = args;
 	if (!model || candidates.length === 0) return undefined;
 
-	const selectedIndex = candidates.findIndex(
-		candidate => candidate.model.provider === model.provider && candidate.model.id === model.id,
-	);
+	const identity = formatModelStringWithRouting(model);
+	const selectedIndex = candidates.findIndex(candidate => formatModelStringWithRouting(candidate.model) === identity);
 	if (selectedIndex < 0) return undefined;
 	const fallbackSelectors = candidates.slice(selectedIndex + 1).map(candidate => candidate.selector);
-	// A single configured model may reuse its role's (or the default) configured chain, but never an implicit parent fallback.
-	const fallbackChain = fallbackSelectors.length > 0 ? fallbackSelectors : inheritedFallbackChain;
+	const fallbackChain = fallback?.fromParent || fallbackSelectors.length === 0 ? fallback?.chain : fallbackSelectors;
 	if (!Array.isArray(fallbackChain) || !fallbackChain.every(entry => typeof entry === "string")) {
 		return undefined;
 	}
@@ -456,11 +488,21 @@ export interface ExecutorOptions {
 	index: number;
 	id: string;
 	/**
+	 * Session-instance id the spawn's session starts with, fixed by its launch before it started
+	 * (`session/session-instance.ts`); omitted, the session's creation fixes it.
+	 */
+	agentInstanceId?: string;
+	/**
 	 * Token of the launch reservation of {@link id} the caller holds (the isolation runner's; see
 	 * {@link AgentRegistryApi.reserveLaunch}). The run confirms it instead of reserving the id, and leaves its release
 	 * to the caller.
 	 */
 	launchReservation?: string;
+	/**
+	 * Token of the death watch the thread that placed this run holds ({@link watchSubagentRunDeath}):
+	 * the run's death line carries it, so the placing thread knows this launch was already named.
+	 */
+	launchToken?: string;
 	parentToolCallId?: string;
 	/**
 	 * The parent's top-level tool call this spawn was requested under: the `task` call, or the
@@ -481,6 +523,8 @@ export interface ExecutorOptions {
 	modelRole?: string;
 	/** {@link modelOverride} is the parent session's model: no request, override or agent definition named one. */
 	modelInherited?: true;
+	/** The parent's ordered model routes and the policy that bounds their use. */
+	inheritedModelRouting?: RequestedModelRouting;
 	/** Extension routing note for the chosen model; surfaced as `resolvedModelRoute`. */
 	modelRoute?: string;
 	/**
@@ -2304,6 +2348,9 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			case "message_end": {
 				// Extract text from assistant and toolResult messages (not user prompts)
 				const role = event.message?.role;
+				// A reply of a run this monitor does not serve is the session's newest run reply now, and the
+				// salvage reads the session: it is refused there ({@link refuseReply}).
+				if (role === "assistant" && !isOwnReplyEvent(event)) refuseReply(event.message);
 				// A reply from outside the task's runs, or from a run this monitor does not serve, is no
 				// answer, report, request or output of the task.
 				if (role === "assistant" && isOwnReplyEvent(event)) {
@@ -2427,23 +2474,76 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	};
 
 	/**
-	 * What the session's reader answered with when this monitor took the session over, and whether a
-	 * terminal failure was retained in front of it then: the work of a drive or a wake turn that had
-	 * already ended, never of this one. {@link captureSalvage} refuses it, so a cancelled run that
-	 * produced nothing of its own salvages nothing.
+	 * The replies that are not this run's work: {@link captureSalvage} hands none of them over as this run's
+	 * last activity.
+	 *
+	 * First, what the session held when this monitor took it over: the work of drives and wake turns that
+	 * had already ended. That is every reply the session held then, not only the one its reader answered
+	 * with: a tree navigation, a context rebuild or a reload during this run makes any of them the session's
+	 * newest run reply again, an older one or one on another branch as readily as the last, and hands it
+	 * back as a copy. So each is kept by its object and by the identity stored with it
+	 * ({@link sessionMessagePersistenceKey}, which every copy of it keeps), from the transcript and from
+	 * every branch of the session's tree, and whether a terminal failure was retained in front of them.
+	 *
+	 * Then every reply of a run this monitor does not serve ({@link RunMonitorArgs.ownsRun}), as it ends: a
+	 * wake turn's monitor stays subscribed through the post-turn settle, where a follow-up drive can take
+	 * the session, and that drive's replies are the session's newest run replies when the turn's salvage
+	 * reads them. They are that drive's work, kept the same way.
 	 */
-	let replyAtStart: AssistantMessage | undefined;
 	let retainedAtStart: AssistantMessage | undefined;
+	const refusedReplies = new WeakSet<AgentMessage>();
+	const refusedReplyKeys = new Set<string>();
+	/**
+	 * Whether the boundary listed every reply the session can hand back. A session manager that read its
+	 * session from the newest compaction on refuses to list its entries, so the replies before the cut and
+	 * on other branches stay unknown here.
+	 */
+	let repliesListedAtStart = true;
+	/** The session the boundary listed the replies of: a switch to another one brings back replies it never listed. */
+	let sessionIdAtStart: string | undefined;
 	let replyAtStartTaken = false;
+	/** The session manager's readers the boundary uses. A session built for a test or a host may carry none of them. */
+	type BoundaryManager = Partial<Pick<SessionManager, "getEntries" | "getSessionId" | "isHistoryLoaded">> | undefined;
+	const refuseReply = (message: AgentMessage | undefined): void => {
+		if (message?.role !== "assistant") return;
+		refusedReplies.add(message);
+		// A reply with no timestamp has no stored identity, only its object.
+		if (typeof message.timestamp !== "number") return;
+		const key = sessionMessagePersistenceKey(message);
+		if (key !== undefined) refusedReplyKeys.add(key);
+	};
+	/** Whether `reply` is, or is a copy of, a reply that is not this run's work. */
+	const isRefusedReply = (reply: AssistantMessage): boolean => {
+		if (refusedReplies.has(reply)) return true;
+		if (typeof reply.timestamp !== "number") return false;
+		const key = sessionMessagePersistenceKey(reply);
+		return key !== undefined && refusedReplyKeys.has(key);
+	};
 	/** Record the boundary once, the first time this monitor is given its session. */
 	const takeReplyBoundary = (session: AgentSession): void => {
 		if (replyAtStartTaken) return;
 		replyAtStartTaken = true;
 		try {
-			replyAtStart = session.getLastAssistantMessage({ runsOnly: true });
+			refuseReply(session.getLastAssistantMessage({ runsOnly: true }));
 			retainedAtStart = session.retainedTerminalFailure;
 		} catch {
 			// A partial session may not implement the readers; the salvage read below fails the same way.
+		}
+		try {
+			// A session built for a test or a host may carry no transcript or tree of its own.
+			for (const message of session.messages ?? []) refuseReply(message);
+			for (const message of session.state?.messages ?? []) refuseReply(message);
+			const manager: BoundaryManager = session.sessionManager;
+			sessionIdAtStart = manager?.getSessionId?.();
+			if (manager?.isHistoryLoaded?.() === false) {
+				repliesListedAtStart = false;
+			} else if (manager?.getEntries) {
+				for (const entry of manager.getEntries()) {
+					if (entry.type === "message") refuseReply(entry.message);
+				}
+			}
+		} catch {
+			repliesListedAtStart = false;
 		}
 	};
 
@@ -2479,7 +2579,15 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			progress.contextWindow = contextWindow;
 			scheduleProgress(true);
 		};
-		return session.subscribe(event => {
+		// Every reply the agent ends, of a run this monitor does not serve, is refused as it ends, read from the agent
+		// itself: the session holds a reply's `message_end` back from its subscribers while a manual compaction or a
+		// transition holds its events, and its restore puts the reply back into the transcript the salvage reads.
+		const unsubscribeAgent = session.agent?.subscribe?.(event => {
+			if (event.type === "message_end" && event.message.role === "assistant" && !isOwnReplyEvent(event)) {
+				refuseReply(event.message);
+			}
+		});
+		const unsubscribeSession = session.subscribe(event => {
 			emitSubagentEvent(event);
 			publishAdvisorState(session);
 			publishServingModel();
@@ -2525,6 +2633,10 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 				}
 			}
 		});
+		return () => {
+			unsubscribeAgent?.();
+			unsubscribeSession();
+		};
 	};
 
 	const captureSalvage = (session: AgentSession): void => {
@@ -2538,18 +2650,31 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		// What the session's reader must not hand over is work from before this monitor took the
 		// session: a cancelled drive whose runs send no request adds no reply, so the transcript
 		// still ends with the one the drive before it produced, and that is the earlier drive's last
-		// activity, not this drive's. The two bounds below are what tells them apart.
+		// activity, not this drive's; and a tree navigation, a rebuild or a reload in the drive's prompt
+		// makes any older reply the newest again. The bounds below are what tells them apart.
 		try {
+			// Runs only: a reply from outside the agent's runs is no run's last activity, and as the
+			// transcript's newest it would stand in front of the reply the boundary refuses.
 			const last = session.getLastAssistantMessage({ runsOnly: true });
-			// The reply the monitor began with, by identity: an earlier drive's reply reads exactly
-			// like one of this drive's, so only the object tells them apart.
-			if (!last || last === replyAtStart) return;
+			// A reply the session held when the boundary was taken, or a reply of another drive's run, by
+			// the identity stored with it: an earlier drive's reply reads exactly like one of this drive's,
+			// and a context rebuilt meanwhile hands it back as a copy, which a comparison of objects took for
+			// a new reply. A reply of this drive whose identity one of them shares is refused with it:
+			// nothing tells whose it is, and a collision must never pick a run.
+			if (!last || isRefusedReply(last)) return;
 			// A terminal failure the session had retained when the boundary was taken stands in
 			// front of the transcript's own last reply, so the boundary never saw the reply it is
 			// meant to refuse here. A run's start clears that retention, and the reader then falls
 			// back to a reply from before this monitor, which nothing here tells from this run's own
 			// work: salvage nothing rather than the drive before this one.
 			if (retainedAtStart !== undefined) return;
+			// Where the boundary could not list every reply the session can hand back, a reply it did not
+			// list is not known to be new: the session manager read its session from the newest compaction
+			// on, or this run moved the session to another session file. The object this monitor saw its own
+			// run end with is this run's all the same.
+			const manager: BoundaryManager = session.sessionManager;
+			const listed = repliesListedAtStart && manager?.getSessionId?.() === sessionIdAtStart;
+			if (!listed && last !== lastOwnReply) return;
 			const lastContent = last.content;
 			if (Array.isArray(lastContent)) {
 				const text = lastContent
@@ -2679,6 +2804,8 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 interface DriveOutcome {
 	exitCode: number;
 	error?: string;
+	/** The error object the drive caught, when it caught one: a provider reports its failure as text. */
+	failure?: unknown;
 	aborted: boolean;
 	abortReasonText?: string;
 }
@@ -2741,6 +2868,8 @@ async function driveSessionToResult(
 	const abortSignal = monitor.abortSignal;
 	let exitCode = 0;
 	let error: string | undefined;
+	/** The error object this drive caught, when it caught one; see {@link DriveOutcome.failure}. */
+	let failure: unknown;
 	let aborted = false;
 	let abortReasonText: string | undefined;
 	// Cost-cap refusals are terminal: no retry or reminder can be sent until the cap is raised.
@@ -2829,6 +2958,12 @@ async function driveSessionToResult(
 	const taskRetryFailure = () => {
 		const failure = session.unresolvedRetryFailure;
 		return failure !== retryFailureAtStart ? failure : undefined;
+	};
+	/** Why the kept failure stopped the run, when `reply` is that failure: the terminal reason a parent reads. */
+	const keptFailureReason = (reply: { role: string } | undefined): string | undefined => {
+		const failure = session.unresolvedRetryFailure;
+		if (!failure?.reason || !reply) return undefined;
+		return failure.error === reply || session.isNewestReplyOf(failure) ? failure.reason : undefined;
 	};
 	const outrankingRetryFailure = () => {
 		if (driveDelivered()) return undefined;
@@ -3080,7 +3215,12 @@ async function driveSessionToResult(
 				}
 			} else if (outcomeReply.stopReason === "error") {
 				exitCode = 1;
-				error ??= attributeSubagentError(errorDisplayText(outcomeReply), outcomeReply);
+				// Why the run stopped rides with the kept failure (a wait budget reached, a route that refused it).
+				// A reply that IS that failure must carry it too, or the parent reads the provider error alone and
+				// cannot tell a child the gateway held from one that broke on its work (review of this commit, P2).
+				const keptReason = keptFailureReason(outcomeReply);
+				const attributedReply = attributeSubagentError(errorDisplayText(outcomeReply), outcomeReply);
+				error ??= keptReason ? `${attributedReply}\n${keptReason}` : attributedReply;
 			}
 		}
 
@@ -3136,6 +3276,8 @@ async function driveSessionToResult(
 		} else {
 			exitCode = 1;
 			if (!abortSignal.aborted) {
+				// Kept as the object too: the parent's death line names the error's class.
+				failure = err;
 				// A cost-cap refusal is a reason for the parent, not a crash to diagnose.
 				error =
 					err instanceof CostCapError
@@ -3156,7 +3298,7 @@ async function driveSessionToResult(
 		}
 	}
 
-	return { exitCode, error, aborted, abortReasonText };
+	return { exitCode, error, failure, aborted, abortReasonText };
 }
 
 function truncateResultOutput(
@@ -3514,6 +3656,11 @@ export interface IrcWakeTurnMonitorOptions {
 interface WakeSource {
 	from: string;
 	messageId?: string;
+	/**
+	 * Session-instance id the sender's message came from (the record's `fromInstance`): the relay answers that
+	 * instance only. Undefined on a record without it, or for a waker no record names.
+	 */
+	fromInstance?: string;
 }
 
 function wakeSources(records: AgentMessage[], selfId: string): WakeSource[] {
@@ -3522,7 +3669,11 @@ function wakeSources(records: AgentMessage[], selfId: string): WakeSource[] {
 		if (record.role !== "custom") continue;
 		const details = record.details && typeof record.details === "object" ? record.details : undefined;
 		const from = details ? Reflect.get(details, "from") : undefined;
-		if (typeof from !== "string" || from === selfId || sources.some(source => source.from === from)) continue;
+		if (typeof from !== "string" || from === selfId) continue;
+		const instance = details ? Reflect.get(details, "fromInstance") : undefined;
+		const fromInstance = typeof instance === "string" ? instance : undefined;
+		// Two agents that held one name in turn are two wakers, each owed its own answer.
+		if (sources.some(source => source.from === from && source.fromInstance === fromInstance)) continue;
 		// Automated wake-turn relays are answers, not wake sources: relaying one
 		// back would ping-pong two idle peers forever. A broadcast leg is not one
 		// either: it asks no one in particular, so relaying every woken peer's
@@ -3536,7 +3687,11 @@ function wakeSources(records: AgentMessage[], selfId: string): WakeSource[] {
 		)
 			continue;
 		const messageId = details ? Reflect.get(details, "id") : undefined;
-		sources.push({ from, messageId: typeof messageId === "string" ? messageId : undefined });
+		sources.push({
+			from,
+			messageId: typeof messageId === "string" ? messageId : undefined,
+			...(fromInstance !== undefined ? { fromInstance } : {}),
+		});
 	}
 	return sources;
 }
@@ -3554,7 +3709,8 @@ async function relayWakeTurnOutput(args: {
 	id: string;
 	records: AgentMessage[];
 	turnStartTime: number;
-	sentTo: (peer: string) => boolean;
+	/** Whether a run of this turn sent `peer` a message (to its session instance `toInstance`, when given). */
+	sentTo: (peer: string, toInstance?: string) => boolean;
 	yielded: boolean;
 	result: SingleResult | undefined;
 	turnText: string;
@@ -3568,6 +3724,8 @@ async function relayWakeTurnOutput(args: {
 	finalizeError: unknown;
 	/** Waker already receiving this turn's outcome as an async job delivery. */
 	jobOwnerId: string | undefined;
+	/** Session-instance id of the woken session, read when its turn started: the relay's sender. */
+	fromInstance: string | undefined;
 	deferReply: (reply: Promise<void>) => void;
 }): Promise<void> {
 	const bus = IrcBus.global();
@@ -3576,7 +3734,18 @@ async function relayWakeTurnOutput(args: {
 	const failed = wakeTurnFailed(args);
 	for (const source of sources) {
 		if (source.from === args.jobOwnerId) continue;
-		const alreadyMessaged = args.sentTo(source.from);
+		// The relay answers the session instance the waker's message came from. A record that does not say which
+		// one names nobody for sure: nothing is sent.
+		if (source.fromInstance === undefined) {
+			logger.warn("IRC wake-turn relay not sent: the waking message names no sender instance", {
+				from: args.id,
+				to: source.from,
+			});
+			continue;
+		}
+		// Only a message of this turn's runs to the waker's own instance answered it: one to a later holder of its
+		// name did not.
+		const alreadyMessaged = args.sentTo(source.from, source.fromInstance);
 		if (alreadyMessaged && !failed) continue;
 		const pending = bus.pendingReplyDeliveries(args.id, source.from, args.turnStartTime);
 		const body = buildWakeRelayBody({ ...args, alreadyMessaged, messagePending: failed && pending.length > 0 });
@@ -3589,6 +3758,8 @@ async function relayWakeTurnOutput(args: {
 				replyTo: source.messageId,
 				wakeRelay: true,
 				sequence,
+				...(args.fromInstance !== undefined ? { fromInstance: args.fromInstance } : {}),
+				...(source.fromInstance !== undefined ? { toInstance: source.fromInstance } : {}),
 			});
 			if (receipt.outcome === "failed") {
 				logger.warn("IRC wake-turn relay failed", { from: args.id, to: source.from, error: receipt.error });
@@ -3600,7 +3771,7 @@ async function relayWakeTurnOutput(args: {
 		}
 		const fallback = Promise.all(pending)
 			.then(async () => {
-				if (!args.sentTo(source.from)) await send(sequence);
+				if (!args.sentTo(source.from, source.fromInstance)) await send(sequence);
 			})
 			.catch(error => {
 				logger.warn("IRC wake-turn relay threw", { id: args.id, to: source.from, error: String(error) });
@@ -3739,6 +3910,8 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 				.filter(Boolean)
 				.join("\n\n") || "IRC follow-up";
 		const turnStartTime = Date.now();
+		// The session instance this turn answers from, read now: the relay's sender.
+		const wokenInstance = session.instanceId;
 		const relay = Promise.withResolvers<void>();
 		session.trackIrcReply(relay.promise);
 		const sessionFile = AgentRegistry.global().get(id)?.sessionFile ?? options.sessionFile ?? undefined;
@@ -3748,17 +3921,33 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 		// after its steer is consumed. Otherwise only an accepted yield registers
 		// a job, before the ref goes idle.
 		const ownerId = AgentRegistry.global().get(id)?.parentId;
-		const ownerWoken = wakeSources(records, id).some(source => source.from === ownerId);
+		// The owner conversation this turn answers: the one the owner's name holds as the wake starts. In a batch
+		// that also holds records from a conversation the owner has left, the record of this one decides.
+		const ownerInstance = ownerId ? refInstanceId(AgentRegistry.global().get(ownerId)) : undefined;
+		const ownerSources = wakeSources(records, id).filter(source => source.from === ownerId);
+		const ownerSource = ownerSources.find(source => source.fromInstance === ownerInstance) ?? ownerSources[0];
+		const ownerWoken = ownerSource !== undefined;
 		// Cancelling the job cancels the turn it stands for.
 		const jobCancel = new AbortController();
 		// The turn's finished tool calls, which the job's widget reads like a first run's.
 		const tools = new TextTap(TOOLS_SOURCE_ID, TOOLS_SOURCE_LABEL);
 		let reportJobProgress: ((progress: AgentProgress) => void) | undefined;
 		let wakeJob: { ownerId: string; outcome: PromiseWithResolvers<AsyncJobRunResult> } | undefined;
+		// The owner conversation a parent steer consumed mid-turn came from (captured at its send): set before the
+		// steer registers the job.
+		let steerInstance: string | undefined;
 		const registerWakeJob = (): void => {
 			if (wakeJob) return;
 			const manager = session.asyncJobManager;
 			if (!ownerId || !manager) return;
+			// The job's result goes to the owner conversation it is for, bound by instance: the one whose message
+			// woke the turn or whose steer joined it, or the owner as the job registers (an accepted yield nobody
+			// asked for). When the owner's name no longer holds the one that asked, no job is registered and the
+			// answer goes by IRC to the instance that asked, which refuses it.
+			const asked = ownerSource?.fromInstance ?? steerInstance;
+			const current = refInstanceId(AgentRegistry.global().get(ownerId));
+			if (asked !== undefined && asked !== current) return;
+			const ownerInstanceId = asked ?? current;
 			const outcome = Promise.withResolvers<AsyncJobRunResult>();
 			try {
 				manager.register(
@@ -3776,6 +3965,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 						id,
 						agentId: id,
 						ownerId,
+						...(ownerInstanceId !== undefined ? { ownerInstanceId } : {}),
 						widgetInputs: createTaskWidgetInputs({
 							manager,
 							agentId: id,
@@ -3845,6 +4035,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			// parent the owner of that drive's answer, never of this turn's reply.
 			if (!isOwnRunEvent(eventOrderOf(event), turn?.ownsRun)) return;
 			ownerPrompted = true;
+			steerInstance = session.parentIrcSteerInstance(event.message);
 			registerWakeJob();
 		});
 		// A focused-session user prompt is the operator driving this agent (#14428):
@@ -3859,9 +4050,10 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 		// when it is parked.
 		const bus = IrcBus.global();
 		const releaseSentMarks = bus.holdSentMarks(id);
-		const sentTo = (peer: string): boolean =>
+		// A send of one of this turn's runs, and, with `toInstance`, to that session instance of `peer` only.
+		const sentTo = (peer: string, toInstance?: string): boolean =>
 			bus
-				.sentRunsSince(id, peer, turnStartTime, session.instanceKey)
+				.sentRunsSince(id, peer, turnStartTime, session.instanceKey, toInstance)
 				.some(run => isOwnRunEvent({ run }, turn?.ownsRun));
 		return async turnError => {
 			unsubscribeTurn();
@@ -3884,10 +4076,22 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			// error's stack) for `done.error`, logs, and lifecycle. `errorForPeer`
 			// carries only the short, attributed message: a stack trace injected
 			// into another agent's model context is noise, not signal.
-			const providerError =
+			// The wake relay reports the same two things a first run's result does: the provider's own error and,
+			// when the session kept one, why the run stopped (review of this commit, P2 — the relay sent the 429
+			// and `No answer was produced.` while the session held the wait-budget reason).
+			const wakeFailure = session.unresolvedRetryFailure;
+			const wakeReason =
+				wakeFailure?.reason &&
+				lastAssistant &&
+				(wakeFailure.error === lastAssistant || session.isNewestReplyOf(wakeFailure))
+					? wakeFailure.reason
+					: undefined;
+			const attributedWake =
 				lastAssistant?.stopReason === "error"
 					? attributeSubagentError(errorDisplayText(lastAssistant), lastAssistant)
 					: undefined;
+			const providerError =
+				attributedWake === undefined ? undefined : wakeReason ? `${attributedWake}\n${wakeReason}` : attributedWake;
 			const thrown = providerError === undefined && turnError !== undefined && !yielded ? turnError : undefined;
 			const error =
 				providerError ??
@@ -4037,6 +4241,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 						abortReason,
 						finalizeError,
 						jobOwnerId: wakeJob?.ownerId,
+						fromInstance: wokenInstance,
 						deferReply: reply => {
 							deferredReplies.push(reply);
 						},
@@ -4114,10 +4319,9 @@ export async function finalizeSubagentLifecycle(args: {
 				args.onCleanupDeferred?.(disposal);
 				return;
 			}
-			logger.warn("Subagent session cleanup failed", {
-				id: args.id,
-				error: error instanceof Error ? error.message : String(error),
-			});
+			// Described through the total reader: a disposal rejection whose own `message` throws must
+			// not end a run its cleanup had already finished, nor be reported in place of it.
+			logger.warn("Subagent session cleanup failed", { id: args.id, error: errorTextOf(error) });
 		}
 	};
 	const releaseOwnedResources = async (): Promise<void> => {
@@ -4615,6 +4819,26 @@ function withLocalSignal<T extends { signal?: AbortSignal }>(options: T): T {
 }
 
 /**
+ * What one call of a run's death reporter knows. Discriminated on the stage so a `teardown` failure
+ * cannot be reported without saying what its caller held: the field is the only thing that tells a
+ * lost run from a run whose caller had its result before its cleanup failed, and a path that forgot
+ * it would be counted as a loss. A run that never reached its drive or died in it carries neither.
+ */
+type RunDeathCause = {
+	/** The error object, when the failure arrived as one; its class and message are read by the reporter. */
+	failure: unknown;
+	/** The failure's text when it arrived without an object, as a provider's does. */
+	text?: string;
+} & (
+	| { stage: "setup" | "drive"; missingYield?: SingleResult["missingYield"] }
+	| {
+			stage: "teardown";
+			/** Whether the caller already held this run's result; see {@link SubagentRunDeath.callerHeldResult}. */
+			callerHeldResult: boolean;
+	  }
+);
+
+/**
  * Run a single agent on the calling thread: create the child session here, drive and
  * monitor it, and finalize its lifecycle. {@link runSubprocess} routes here.
  */
@@ -4758,16 +4982,23 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 		isIrcEnabled(subagentSettings, childDepth) &&
 		(toolNames === undefined || toolNames.includes("write"));
 
-	const modelPatterns = normalizeModelPatterns(modelOverride ?? agent.model);
-	// `task.namedModelFallback` off: a model a selector named walks only the later entries of its own
-	// list. A role alias keeps its role's chain, an inherited parent model keeps the parent's routing,
-	// and a per-call `model` never falls back at all.
+	const inheritedModelRouting = options.modelInherited ? options.inheritedModelRouting : undefined;
+	const inheritedRouteLimit = inheritedModelRouting?.exclusive || inheritedModelRouting?.disableModelFallback;
+	// A bounded parent has already selected the allowed routes. Raw request
+	// patterns may contain models the parent can no longer use.
+	const modelPatterns =
+		inheritedModelRouting && inheritedRouteLimit
+			? inheritedModelRouting.routes.map((route, index) => (index === 0 ? route.identity : route.selector))
+			: normalizeModelPatterns(modelOverride ?? agent.model);
+	// Use the same startup and revive restriction for an inherited limit and
+	// for a model the caller named with task.namedModelFallback off.
 	const namedModelsOnly =
-		!cfgTaskNamedModelFallback.get(settings) &&
-		modelPatterns.length > 0 &&
-		!options.perCallModelGrants &&
-		!options.modelInherited &&
-		(modelRole ?? resolveExplicitModelRole(modelPatterns, subagentSettings)) === undefined;
+		inheritedRouteLimit === true ||
+		(!cfgTaskNamedModelFallback.get(settings) &&
+			modelPatterns.length > 0 &&
+			!options.perCallModelGrants &&
+			!options.modelInherited &&
+			(modelRole ?? resolveExplicitModelRole(modelPatterns, subagentSettings)) === undefined);
 	const sessionFile = subtaskSessionFile ?? null;
 	const spawnsEnv = atMaxDepth
 		? ""
@@ -4848,6 +5079,113 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 	let heldReservation: { registry: AgentRegistryApi; token: string } | undefined;
 	/** Settles once every cleanup the run deferred past its deadline has settled; unset when it deferred none. */
 	let lateCleanupsSettled: Promise<void> | undefined;
+	/**
+	 * The transcript this run opened, for the death line below: its session's id and file, and a weak
+	 * handle to the manager, asked at the run's end for what the store holds then. Weak so that this
+	 * closure, which the lifecycle's reviver keeps alive for a parked agent, pins no transcript (see
+	 * test/agent-session-dispose-releases-memory.test.ts).
+	 */
+	let runTranscript:
+		| { sessionId: string; sessionFile: string | undefined; manager: WeakRef<SessionManager> }
+		| undefined;
+	/**
+	 * The transcript this run set out to open, from the moment it asks for it: the store it opens in
+	 * and the key it opens. An open that rejects leaves this set and {@link runTranscript} unset, and
+	 * the store is asked whether anything of the run is there.
+	 */
+	let plannedTranscript: { sessionFile: string | undefined; storage: SessionStorage } | undefined;
+	/** What the run threw, when it died on a thrown error rather than on one its drive reported. */
+	let failure: unknown;
+	/** Whether the run reached its drive: a failure before it is its setup's, one after it the run's own. */
+	let driveStarted = false;
+	/**
+	 * The launch this run's death lines belong to: the token of the watch the thread that placed it
+	 * holds, else one of its own, so a counter can tell one launch's lines from another's on every
+	 * route — a run placed in a worker, one the pool kept here, and one that reached
+	 * {@link runSubprocess} with no pool at all.
+	 */
+	const launchToken = options.launchToken ?? newSubagentLaunchToken();
+	/** Whether the caller holds this run's result now: an end that throws takes it back. */
+	let callerGotResult = false;
+	/**
+	 * What the run's own end settled on, recorded before any of its cleanup could fail: whether it
+	 * was aborted (its caller, its budget, its wall clock) and whether its launch was refused.
+	 */
+	let settledOutcome: { aborted: boolean; refused: boolean } | undefined;
+	/**
+	 * What the store holds of this run's transcript. Nothing here may throw: an instrument that
+	 * replaces the failure it reports is worse than one that says nothing, so a store that cannot
+	 * answer, or answers by throwing, reads `unknown`.
+	 *
+	 * A session that opened answers for itself. An open that rejected answers only `absent` or
+	 * `unknown`: the write may have landed and lost its acknowledgement, so a rejected open never
+	 * reads as a stored transcript. `absent` needs the store's own answer about its content, and
+	 * there are two ways not to have one. A store that keeps an index answers from the index,
+	 * which a write the backend took can be ahead of, so it reads `unknown`. A store that answers
+	 * about its own content can still fail to look — no permission on the transcript's directory,
+	 * an I/O fault — and `presenceSync` says so rather than reporting the key empty, because a
+	 * lead told `absent` stops looking for a transcript that is there. A run that never asked for
+	 * a transcript stored nothing.
+	 */
+	const transcriptView = (): SessionPersistenceView => {
+		try {
+			const opened = runTranscript?.manager.deref();
+			if (opened) return opened.persistenceView();
+			if (runTranscript) return "unknown";
+			if (!plannedTranscript) {
+				// The run never reached its transcript: it stored nothing, but a key it planned to open
+				// may already hold one, and nothing here read the store.
+				return subtaskSessionFile === undefined ? "absent" : "unknown";
+			}
+			const { sessionFile: planned, storage } = plannedTranscript;
+			if (!planned) return "absent";
+			// An indexed store (`isLoaded`) answers from its index and a deferring one may still be
+			// publishing: neither can say the backend holds nothing.
+			if (storage.isLoaded !== undefined || storage.defersSyncPublish) return "unknown";
+			return storage.presenceSync(planned) === "absent" ? "absent" : "unknown";
+		} catch {
+			return "unknown";
+		}
+	};
+	/**
+	 * Name one end of this run in the parent's log; see {@link logSubagentRunDeath}. Each reporting
+	 * site calls it once for its own fact, and nothing suppresses a later one: a flag saying "a line
+	 * was already written" would have to know the write landed, and the logger swallows both a
+	 * record its serializer refuses and a file it cannot open, so the flag would be a blind
+	 * instrument choosing silence. A run whose drive failed and whose teardown then failed is named
+	 * twice, which `stage` separates; two lines are a counting nuisance, none is the fault this line
+	 * exists to prevent.
+	 *
+	 * Fail-safe in the other direction too: it never throws in place of the failure it reports.
+	 */
+	const reportRunDeath = (cause: RunDeathCause, durationMs: number): void => {
+		try {
+			// Described inside this guard and only through the total readers, never by asking the
+			// thrown value anything here: a value that refuses `instanceof`, `message` or `name` would
+			// otherwise cost this line, and the line is the record of last resort.
+			const failed = cause.failure;
+			const common = {
+				id,
+				agent: agent.name,
+				sessionId: runTranscript?.sessionId,
+				// The transcript the run opened, else the one it planned: where a lead looks for it.
+				sessionFile: runTranscript?.sessionFile ?? subtaskSessionFile,
+				transcript: transcriptView(),
+				errorClass: errorClassOf(failed),
+				error: errorTextOf(failed, cause.text),
+				launch: launchToken,
+				durationMs,
+			};
+			// The stage decides the fields it owns, as SubagentRunDeath's type requires.
+			logSubagentRunDeath(
+				cause.stage === "teardown"
+					? { ...common, stage: "teardown", callerHeldResult: cause.callerHeldResult }
+					: { ...common, stage: cause.stage, missingYield: cause.missingYield },
+			);
+		} catch {
+			// The run's own failure is what the caller must see, not this line's.
+		}
+	};
 
 	const runSubagent = async (): Promise<FinalizeRunArgs["done"]> => {
 		const sessionAbortController = new AbortController();
@@ -4927,16 +5265,6 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 			if (options.perCallModelGrants) {
 				await awaitAbortable(modelRegistry.awaitBackgroundRefresh());
 			}
-			const configuredModelPatterns = resolveConfiguredModelPatterns(modelPatterns, settings);
-			const inheritedRetryFallbackChain = namedModelsOnly
-				? []
-				: configuredModelPatterns.length === 1
-					? resolveSubagentInheritedRetryFallbackChain(
-							subagentSettings,
-							modelRegistry,
-							modelRole ?? resolveExplicitModelRole(modelPatterns, subagentSettings),
-						)
-					: undefined;
 			// The preflight decides whether the child's requested model can serve, so
 			// it must ask under the accounts the child may use. An exact
 			// `task.agentAccountPools` entry reaches the child's own session only in
@@ -5044,17 +5372,31 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 								resolvedModel,
 								inheritedSubagentServiceTiers(settings, options.parentServiceTier),
 							);
+			const configuredModelPatterns = resolveConfiguredModelPatterns(modelPatterns, settings);
+			const retryFallback: SubagentRetryFallback | undefined = namedModelsOnly
+				? { chain: [] }
+				: resolveSubagentInheritedRetryFallbackChain({
+						settings: subagentSettings,
+						modelRegistry,
+						role: modelRole ?? resolveExplicitModelRole(modelPatterns, subagentSettings),
+						configuredPatterns: configuredModelPatterns,
+						model,
+						parentRoutes: inheritedModelRouting?.routes,
+					});
+			// A Task's own effort can change how it reasons on the inherited routes, but cannot add routes.
+			const holdRetryFallback = namedModelsOnly || retryFallback?.fromParent === true;
 			const retryFallbackRole = installSubagentRetryFallbackChain({
 				settings: subagentSettings,
 				id,
 				candidates: resolveSubagentRetryFallbackCandidates(modelPatterns, modelRegistry, subagentSettings),
-				inheritedFallbackChain: inheritedRetryFallbackChain,
+				fallback: retryFallback,
 				model,
 			});
 			if (retryFallbackRole) {
 				logger.debug("Configured subagent runtime model fallback chain", {
 					role: retryFallbackRole,
 					requested: modelPatterns,
+					installed: getRetryFallbackRole(subagentSettings, retryFallbackRole),
 				});
 			}
 			if (model?.contextWindow && model.contextWindow > 0) {
@@ -5103,6 +5445,12 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 				throw new Error("The prepared session fork requires a persisted child session file.");
 			}
 			const sessionStorage = options.sessionStorage ?? defaultSessionStorage();
+			// From here the run has asked its store for a transcript: an open that rejects still has to
+			// say what the store holds of it (see transcriptView).
+			plannedTranscript = {
+				sessionFile: fork || sessionFile ? subtaskSessionFile : undefined,
+				storage: sessionStorage,
+			};
 			const sessionManagerPromise = fork
 				? SessionManager.forkFrom(fork.sourceFile, effectiveCwd, undefined, sessionStorage, {
 						seance: true,
@@ -5151,9 +5499,13 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 						pattern: prewalkPattern,
 						warning: resolvedPrewalk.warning,
 					});
-				} else if (prewalkWouldBeNoop(model, effectiveThinkingLevel, target, resolvedPrewalk.thinkingLevel)) {
-					// Same model AND same effective thinking level: switching would only
-					// inject the plan/checklist nudges for no gain — skip. An effort-only
+				} else if (
+					model !== undefined &&
+					isSameServingRoute(model, target) &&
+					prewalkWouldBeNoop(model, effectiveThinkingLevel, target, resolvedPrewalk.thinkingLevel)
+				) {
+					// Same serving route (another API or upstream is a real hand-off) AND same effective thinking
+					// level: switching would only inject the plan/checklist nudges for no gain — skip. An effort-only
 					// delta on the same model still arms (it is a real cheapening hand-off).
 					logger.debug("Subagent prewalk target matches starting model and thinking level; skipping prewalk", {
 						agent: agent.name,
@@ -5257,7 +5609,11 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 					thinkingLevel: prewalk.thinkingLevel,
 				},
 				perCallModel: perCallModelGrants !== undefined,
-				exclusiveRetryFallbackRole: namedModelsOnly ? subagentRetryFallbackRole(id) : undefined,
+				disableModelFallback: inheritedModelRouting?.disableModelFallback || undefined,
+				disableServerSideFallback:
+					inheritedModelRouting?.disableServerSideFallback ||
+					(holdRetryFallback && inheritedModelRouting ? false : undefined),
+				exclusiveRetryFallbackRole: holdRetryFallback ? subagentRetryFallbackRole(id) : undefined,
 				keepTodo: prewalk !== undefined,
 				settings: withoutCredentialSettings(captureSubagentSettings(subagentSettings)),
 				mountedToolNames: [],
@@ -5269,11 +5625,14 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 			const buildModel: SubagentBuildModel = deferModelPatterns
 				? {
 						kind: "deferred",
-						modelPattern: modelPatterns,
+						// Keep the inherited order when the primary is known but has no usable key.
+						modelPattern: retryFallback?.fromParent
+							? [configuredModelPatterns[0], ...retryFallback.chain]
+							: modelPatterns,
 						// A model held to its own list is never replaced by the parent's.
-						modelPatternAuthFallback: namedModelsOnly ? undefined : options.parentActiveModelPattern,
+						modelPatternAuthFallback: holdRetryFallback ? undefined : options.parentActiveModelPattern,
 						modelPatternFallbackRole: subagentRetryFallbackRole(id),
-						modelPatternDefaultFallbackChain: inheritedRetryFallbackChain,
+						modelPatternDefaultFallbackChain: retryFallback?.chain,
 					}
 				: { kind: "model", model, thinkingLevel: effectiveThinkingLevel };
 			// Where the spawn starts on no model, session creation maps its effort onto the model it settles on.
@@ -5294,6 +5653,11 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 			const sessionManager = await awaitAbortable(sessionManagerPromise);
 			if (preparedSession) openedSessionManager = sessionManager;
 			sessionOpenedAt = performance.now();
+			runTranscript = {
+				sessionId: sessionManager.getSessionId(),
+				sessionFile: sessionManager.getSessionFile(),
+				manager: new WeakRef(sessionManager),
+			};
 			// A seance fork inherits the source's model roles; they describe the
 			// source run, not this consult, so the consult still pins its own chain.
 			const hasExistingModelRole = !preparedSession && sessionManager.getLastModelChangeRole() !== undefined;
@@ -5304,6 +5668,7 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 			const launch: SubagentLaunchInputs = {
 				settings: subagentSettings,
 				workPoolYieldItems: options.workPoolYieldItems ?? [],
+				...(options.agentInstanceId ? { instanceId: options.agentInstanceId } : {}),
 				// A revived session restores the tier history it persisted (including
 				// tiers a provider rejected or an extension changed since spawn); only
 				// the fresh spawn resolves the per-agent override.
@@ -5454,9 +5819,9 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 										perCallThinkingLevel,
 									}
 								: {}),
-							// A named model held to its own list stays held at a cold revive of a record without a spec.
+							// Keep the route restriction even on a cold revive of a record without a spec.
 							retryFallback:
-								retryFallback && namedModelsOnly ? { ...retryFallback, exclusive: true } : retryFallback,
+								retryFallback && holdRetryFallback ? { ...retryFallback, exclusive: true } : retryFallback,
 							readOnly: isReadOnlyAgent(agent),
 							spawns: spawnsEnv,
 							readSummarize: agent.readSummarize,
@@ -5577,6 +5942,8 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 			// agent has wake turns left to answer held messages in.
 			if (options.keepAlive !== false) releaseIrcWakes = session.holdIrcWakes();
 			let outcome: DriveOutcome;
+			// From here a failure is the run's own, not its setup's.
+			driveStarted = true;
 			try {
 				outcome = await driveSessionToResult(session, monitor, task, {
 					solutionSpace: options.solutionSpace,
@@ -5596,6 +5963,9 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 			}
 			exitCode = outcome.exitCode;
 			error = outcome.error;
+			// A failure the drive caught, when it caught an object: a provider's error reaches it as
+			// text alone, and the death line then names no class (see SubagentRunDeath).
+			if (outcome.failure !== undefined) failure = outcome.failure;
 			aborted = outcome.aborted;
 			abortReasonText = outcome.abortReasonText;
 		} catch (err) {
@@ -5604,6 +5974,8 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 			if (err instanceof AgentIdOwnedError) refused = true;
 			exitCode = 1;
 			if (!abortSignal.aborted) {
+				// Kept as the object, not only as its text: the death line names the error's class.
+				failure = err;
 				error = err instanceof Error ? err.stack || err.message : String(err);
 			}
 		} finally {
@@ -5636,6 +6008,9 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 				}
 				if (exitCode === 0) exitCode = 1;
 			}
+			// The run's own classification, settled before any of the cleanup below can fail: what the
+			// end reports when that cleanup, or the building of the result, throws instead.
+			settledOutcome = { aborted, refused };
 			sessionAbortController.abort();
 			const activeSessionAbort = monitor.waitForActiveSessionAbort();
 			try {
@@ -5831,49 +6206,98 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 		};
 	};
 
-	try {
-		const done = await runSubagent();
-		monitor.finish();
+	/**
+	 * The run ended with no result at all: building its result, its cleanups, or the release of its
+	 * id threw, and the caller gets that error instead of a result, so nothing else names the
+	 * subagent. Judged on the run's own classification, settled before any of that could fail
+	 * ({@link settledOutcome}), together with the state of its signal now: a run its caller
+	 * cancelled, one its request budget stopped, one cancelled while it was being cleaned up, and a
+	 * launch refused for another agent's id stay what they are. A run that was never aborted and
+	 * whose teardown threw is this run ending on an error, whether or not a result was built.
+	 */
+	const reportEndFailure = (endError: unknown, callerHeldResult: boolean): void => {
+		if (settledOutcome?.refused === true) return;
+		// The run's own outcome, and a cancellation by its caller that arrived while the end ran. Not
+		// the monitor's signal: a drive that stopped itself (six invalid yields, a terminal error)
+		// aborts that signal and is no cancellation — it is a run that produced no result, so a
+		// teardown that then throws is its end failing. Both are plain reads that cannot throw in
+		// place of the end's own error.
+		if (settledOutcome?.aborted === true || signal?.aborted === true) return;
+		reportRunDeath({ stage: "teardown", failure: endError, callerHeldResult }, Date.now() - startTime);
+	};
 
-		const result = await finalizeRunResult({
-			monitor,
-			done,
-			index,
-			id,
-			agent,
-			task,
-			assignment,
-			modelOverride,
-			modelRole,
-			structured,
-			outputSchema,
-			outputSchemaMode: options.outputSchemaMode,
-			outputSchemaSource: options.outputSchemaSource,
-			signal,
-			artifactsDir: options.artifactsDir,
-			eventBus: options.eventBus,
-			subagentEventBus: options.subagentEventBus,
-			parentToolCallId: options.parentToolCallId,
-			detached: options.detached,
-			sessionFile: subtaskSessionFile,
-			startTime,
-			storeMaskSettings: settings,
-			storeMaskCwd,
-		});
-		// A launch that never held its id records nothing on the agent that holds it.
-		if (!done.refused) AgentRegistry.global().setHistory(id, { outputPath: result.outputPath });
-		return result;
-	} finally {
-		// The result is published: messages held during the run get their own
-		// turns, unless the caller still has work to finish first.
-		if (releaseIrcWakes && options.deferIrcWakeRelease) options.deferIrcWakeRelease(releaseIrcWakes);
-		else releaseIrcWakes?.();
-		// The run's last step under the id, once its late cleanups settle: a second launch of it may start from there.
-		const held = heldReservation;
-		if (held) {
-			const release = () => held.registry.releaseLaunch(id, held.token);
-			if (lateCleanupsSettled) void lateCleanupsSettled.then(release);
-			else release();
+	try {
+		try {
+			const done = await runSubagent();
+			monitor.finish();
+			const result = await finalizeRunResult({
+				monitor,
+				done,
+				index,
+				id,
+				agent,
+				task,
+				assignment,
+				modelOverride,
+				modelRole,
+				structured,
+				outputSchema,
+				outputSchemaMode: options.outputSchemaMode,
+				outputSchemaSource: options.outputSchemaSource,
+				signal,
+				artifactsDir: options.artifactsDir,
+				eventBus: options.eventBus,
+				subagentEventBus: options.subagentEventBus,
+				parentToolCallId: options.parentToolCallId,
+				detached: options.detached,
+				sessionFile: subtaskSessionFile,
+				startTime,
+				storeMaskSettings: settings,
+				storeMaskCwd,
+			});
+			// Judged on the result the caller gets, not on the drive's own reading: the finalize above
+			// settles a yield that async results invalidated, a schema the output broke, and a timer
+			// that fired during teardown. A thrown error names its class; a provider's has its text.
+			if (!done.refused && result.aborted !== true && result.error !== undefined) {
+				reportRunDeath(
+					{
+						stage: driveStarted ? "drive" : "setup",
+						failure,
+						text: result.error,
+						missingYield: result.missingYield,
+					},
+					result.durationMs,
+				);
+			}
+			// A launch that never held its id records nothing on the agent that holds it.
+			if (!done.refused) AgentRegistry.global().setHistory(id, { outputPath: result.outputPath });
+			// Read by a deferred cleanup's own failure below, which lands after this: from here the
+			// caller has the result, unless the end still throws and takes it back.
+			callerGotResult = true;
+			return result;
+		} finally {
+			// The result is published: messages held during the run get their own
+			// turns, unless the caller still has work to finish first.
+			if (releaseIrcWakes && options.deferIrcWakeRelease) options.deferIrcWakeRelease(releaseIrcWakes);
+			else releaseIrcWakes?.();
+			// The run's last step under the id, once its late cleanups settle: a second launch of it may start from there.
+			const held = heldReservation;
+			if (held) {
+				const release = () => held.registry.releaseLaunch(id, held.token);
+				// A release deferred behind late cleanups fails after the result: its rejection is
+				// this run's end failing too, and belongs in the log rather than nowhere. What the
+				// caller holds by then is read, not assumed: an end that threw took the result back.
+				if (lateCleanupsSettled)
+					void lateCleanupsSettled.then(release).catch(error => reportEndFailure(error, callerGotResult));
+				else release();
+			}
 		}
+	} catch (endError) {
+		// Every way out of this end: the drive's own cleanups, the building of the result, the record
+		// of the run's history, and the release of its id, which runs in the finally above.
+		// Nothing reaches the caller but this error, whatever was built before it.
+		callerGotResult = false;
+		reportEndFailure(endError, false);
+		throw endError;
 	}
 }

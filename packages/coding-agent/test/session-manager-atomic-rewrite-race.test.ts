@@ -588,10 +588,11 @@ describe("SessionManager cross-process rewrite freshness", () => {
 		try {
 			await ours.rewriteEntries();
 			for (const turn of ourTurnsAfter) ours.appendMessage(userTurn(turn));
-			// The first attempt and every read-back retry meet a fresh racing turn;
-			// one more publishes the sibling, and later appends go incremental.
+			// The first attempt and every read-back retry meet a fresh racing turn; one more publishes the sibling,
+			// and the reconcile of the journal it left — read once that body landed — publishes it once more, with
+			// what the racing writer committed in between. Later appends go incremental.
 			expect(racingTurns).toHaveLength(4);
-			expect(fullRewrites.reduce((calls, spy) => calls + spy.mock.calls.length, 0)).toBe(5);
+			expect(fullRewrites.reduce((calls, spy) => calls + spy.mock.calls.length, 0)).toBe(6);
 			await ours.flush();
 		} finally {
 			for (const spy of fullRewrites) spy.mockRestore();

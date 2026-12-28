@@ -43,6 +43,7 @@ export type IdleMaintenanceSession = SessionSettleHost &
 		| "settings"
 		| "sessionManager"
 		| "isCompacting"
+		| "onManualPassSettled"
 		| "isSessionTransitioning"
 		| "model"
 		| "messages"
@@ -100,6 +101,9 @@ export class IdleMaintenance {
 			session.subscribe(event => this.#observe(event)),
 			cfgRecap.listen(session.settings, () => this.refresh()),
 			cfgIdleCompaction.listen(session.settings, () => this.refresh()),
+			// A manual record blocks this work while it is held (`isCompacting`); work it blocked is re-armed once it
+			// settles, and runs if still due.
+			session.onManualPassSettled(() => this.refresh()),
 		];
 	}
 
@@ -159,7 +163,10 @@ export class IdleMaintenance {
 		this.#recapRun = undefined;
 	}
 
-	/** Compaction or a session transition is under way, or the owner does not want autonomous work. */
+	/**
+	 * Compaction (a manual record held in any phase included) or a session transition is under way, or the owner does
+	 * not want autonomous work.
+	 */
 	#isBlocked(): boolean {
 		const session = this.#session;
 		return this.#options.isBlocked?.() === true || session.isCompacting || session.isSessionTransitioning;

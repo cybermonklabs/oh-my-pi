@@ -239,9 +239,9 @@ describe("ModelRegistry LM Studio Fixes", () => {
 		// Model registered while unloaded, then JIT-loaded on the first request.
 		loaded = true;
 
-		// A MockModel carrying the LM Studio provider/id/baseUrl drives the agent
-		// loop and fires onResponse (via responseHeaders) with a 200, exactly like
-		// a real provider returning after the JIT load completes.
+		// A MockModel scripts the reply and fires onResponse (via responseHeaders) with a 200, exactly like a real
+		// provider returning after the JIT load completes. The session serves the catalog's LM Studio row, as a real
+		// session does: the mock's own API is another route, which a refit of the row's window does not reach.
 		const mockModel = createMockModel({
 			provider: "lm-studio",
 			id: "big-model",
@@ -249,9 +249,11 @@ describe("ModelRegistry LM Studio Fixes", () => {
 			contextWindow: 262144,
 			responses: [{ content: ["ok"], responseHeaders: {} }],
 		});
+		const served = modelRegistry.find("lm-studio", "big-model");
+		if (!served) throw new Error("Expected the discovered LM Studio row");
 		const agent = new Agent({
 			getApiKey: () => "test-key",
-			initialState: { model: mockModel, systemPrompt: ["Test"], tools: [] },
+			initialState: { model: served, systemPrompt: ["Test"], tools: [] },
 			streamFn: mockModel.stream,
 		});
 		const session = new AgentSession({

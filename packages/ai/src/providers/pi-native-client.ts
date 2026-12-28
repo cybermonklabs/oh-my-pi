@@ -156,7 +156,7 @@ function buildHeaders(model: Model<Api>, apiKey: string | undefined): Record<str
  *
  * `context` is serialized whole into the request body, so it takes a {@link ProviderContext} and is projected again
  * here, on entry: a value cast to that type or changed after the projection still sends only the fields
- * `PROVIDER_MESSAGE_FIELDS` allows, never a local one (`turnId`, a held call's mark, `completedAt`).
+ * `PROVIDER_MESSAGE_FIELDS` allows, never a local one (`turnId`, `runId`, a held call's mark, `completedAt`).
  */
 export function streamPiNative<TApi extends Api>(
 	model: Model<TApi>,

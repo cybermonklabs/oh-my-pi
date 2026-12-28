@@ -141,6 +141,12 @@ export interface LocateOptions {
 }
 
 /**
+ * What {@link ProtocolHandler.route} chose for a read: the backing file to read,
+ * or the resource to read in its place.
+ */
+export type RoutedRead = { path: string } | { resource: InternalResource };
+
+/**
  * Session facts that decide which schemes the system prompt advertises.
  * Built once per prompt build; handlers read only these fields plus cheap
  * process facts (binary presence) in {@link ProtocolHandler.promptDoc}.
@@ -430,6 +436,15 @@ export interface ProtocolHandler {
 	 * synchronously; never throws.
 	 */
 	locateSync?(url: InternalUrl, context?: ResolveContext): string | undefined;
+	/**
+	 * {@link locate} and {@link resolve} in one lookup, for a read of a scheme
+	 * whose answer can change between two lookups (agent://: another agent can
+	 * take the name meanwhile). The handler chooses once, then answers with the
+	 * backing file when a read can use it, else with the resource rendered from
+	 * that same choice. The router reads through it instead of resolving the URL
+	 * again after locate declines it.
+	 */
+	route?(url: InternalUrl, context?: ResolveContext): Promise<RoutedRead>;
 	/**
 	 * Expand a virtual container URL (e.g. `omp://`) into its searchable
 	 * leaf documents for `grep`/`find`. Leaf `url`s must round-trip through `resolve`.

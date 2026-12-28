@@ -213,6 +213,93 @@ describe.each([false, true])("AgentSession compaction cancellation source (exper
 		expect(agentPrompt).toHaveBeenCalledTimes(1);
 	});
 
+	/** Holds `target`'s manual compaction while it settles the stored prompt; `entered` resolves when it gets there. */
+	function holdCompactionApply(target: AgentSession): { entered: Promise<void>; release: () => void } {
+		const held = Promise.withResolvers<void>();
+		const entered = Promise.withResolvers<void>();
+		const apply = target.applyPendingPrompt.bind(target);
+		vi.spyOn(target, "applyPendingPrompt").mockImplementation(label => {
+			if (label !== "stored prompt compact") return apply(label);
+			entered.resolve();
+			return held.promise.then(() => apply(label));
+		});
+		return { entered: entered.promise, release: () => held.resolve() };
+	}
+
+	/** Waits until the compaction reaches the held step; a compaction that settles first never reached it. */
+	async function reachedBeforeSettling(entered: Promise<void>, compaction: Promise<unknown>): Promise<void> {
+		await Promise.race([
+			entered,
+			compaction.then(() => {
+				throw new Error("The compaction settled without reaching the held step");
+			}),
+		]);
+	}
+
+	it("holds an ordinary prompt submitted while manual compaction applies the stored prompt", async () => {
+		session = await createSession("park", undefined, Promise.resolve());
+		const { entered, release } = holdCompactionApply(session);
+		const compactionsAtPrompt: number[] = [];
+		const agentPrompt = vi.spyOn(session.agent, "prompt").mockImplementation(async () => {
+			compactionsAtPrompt.push(
+				session.sessionManager.getBranch().filter(entry => entry.type === "compaction").length,
+			);
+		});
+		const enteredAdmission = Promise.withResolvers<void>();
+		let admissionSettled = false;
+		const waitForCleanup = SessionMaintenance.prototype.waitForMaintenanceCleanup;
+		vi.spyOn(SessionMaintenance.prototype, "waitForMaintenanceCleanup").mockImplementation(
+			function (this: SessionMaintenance) {
+				const waiting = waitForCleanup.call(this);
+				enteredAdmission.resolve();
+				void waiting.then(() => {
+					admissionSettled = true;
+				});
+				return waiting;
+			},
+		);
+
+		const compaction = session.compact();
+		const compacting = session.isCompacting;
+		let parked = false;
+		let prompt = Promise.resolve(false);
+		try {
+			await reachedBeforeSettling(entered, compaction);
+			prompt = session.prompt("normal prompt");
+			await enteredAdmission.promise;
+			await Promise.resolve();
+			await Promise.resolve();
+			parked = !admissionSettled;
+		} finally {
+			release();
+		}
+		await compaction;
+		await prompt;
+
+		expect({ compacting, parked }).toEqual({ compacting: true, parked: true });
+		expect(agentPrompt).toHaveBeenCalledTimes(1);
+		expect(compactionsAtPrompt).toEqual([1]);
+	});
+
+	it("cancels manual compaction aborted while it applies the stored prompt, with the abort's reason", async () => {
+		session = await createSession("extension-veto");
+		const { entered, release } = holdCompactionApply(session);
+
+		const compaction = session.compact();
+		const cancellation = cancellationFrom(compaction);
+		try {
+			await reachedBeforeSettling(entered, compaction);
+			session.abortCompaction(USER_INTERRUPT_LABEL);
+		} finally {
+			release();
+		}
+		const error = await cancellation;
+
+		expect(error.cause).toBe(USER_INTERRUPT_LABEL);
+		expect(session.isCompacting).toBe(false);
+		expect(session.sessionManager.getBranch().some(entry => entry.type === "compaction")).toBe(false);
+	});
+
 	if (!experimental) {
 		it("delivers an idle async result after manual compaction on the persisted compacted context", async () => {
 			const entered = Promise.withResolvers<void>();

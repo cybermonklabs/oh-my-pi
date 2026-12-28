@@ -19,15 +19,20 @@ function createHandoffFileName(date = new Date()): string {
 	return `handoff-${fileTimestamp}.md`;
 }
 
-function throwIfHandoffAborted(signal: AbortSignal): void {
-	if (!signal.aborted) return;
-	const reason = signal.reason;
-	if (reason instanceof DOMException && reason.name === "AbortError") {
-		throw new Error("Handoff cancelled");
-	}
-	if (reason instanceof Error) throw reason;
-	if (typeof reason === "string" && reason.length > 0) throw new Error(reason);
-	throw new Error("Handoff aborted by session");
+/**
+ * A handoff's cancellation for an abort `reason`: "Handoff cancelled" for an abort without a reason, else the reason
+ * as an Error.
+ */
+export function handoffCancellation(reason: unknown): Error {
+	if (reason instanceof DOMException && reason.name === "AbortError") return new Error("Handoff cancelled");
+	if (reason instanceof Error) return reason;
+	if (typeof reason === "string" && reason.length > 0) return new Error(reason);
+	return new Error("Handoff aborted by session");
+}
+
+/** Throw a handoff's cancellation ({@link handoffCancellation}) when `signal` aborted. */
+export function throwIfHandoffAborted(signal: AbortSignal): void {
+	if (signal.aborted) throw handoffCancellation(signal.reason);
 }
 
 /** Capabilities borrowed from the owning AgentSession. */

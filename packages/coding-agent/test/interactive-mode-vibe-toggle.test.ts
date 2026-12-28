@@ -496,7 +496,8 @@ describe("InteractiveMode vibe mode toggle", () => {
 		await readGate.started;
 		const suspendCallsBeforeRead = suspend.mock.calls.length;
 		readGate.release();
-		expect(suspendCallsBeforeRead).toBe(1);
+		// The reload suspends the scope it leaves only at its commit, after it read the journal: a rollback keeps it.
+		expect(suspendCallsBeforeRead).toBe(0);
 		expect(await switching).toBe(true);
 
 		expect(mode.vibeModeEnabled).toBe(true);

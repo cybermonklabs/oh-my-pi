@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentEvent, type AgentTool, withEventOrder } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockResponse, type MockResponseSource } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -23,7 +23,11 @@ import { RpcSubagentRegistry } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-sub
 import type { RpcSubagentFrame } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
 import { type AgentLifecycleApi, AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import type { AgentRef } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import { AgentRegistry, qualifyPersistedAgentId } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import {
+	AgentRegistry,
+	qualifyPersistedAgentId,
+	refInstanceId,
+} from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import type { CreateAgentSessionOptions, CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
@@ -56,7 +60,7 @@ import type { SingleResult } from "@oh-my-pi/pi-tui/tools/task";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
+import { IrcBus, type IrcSend } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { type IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
 import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
 import { localSession } from "../helpers/local-session";
@@ -111,14 +115,28 @@ function createRef(sessionFile: string): AgentRef {
 
 type IrcWakeObserver = (records: CustomMessage[]) => ((error?: unknown) => void | Promise<void>) | undefined;
 
+/**
+ * The session instance and run a revived agent's wake turn works under. A real turn's reply reaches
+ * the wake monitor as a `message_end` of its own run, and a real send it makes carries the same run
+ * (`captureSendingRun` in `irc/messaging.ts` stamps it); the relay reads both, so the stub stamps
+ * both with these.
+ */
+const WAKE_INSTANCE_KEY = "persisted-revive-instance";
+const WAKE_RUN = 1;
+/** What `irc/messaging.ts` stamps on a send the agent makes during its wake turn. */
+const WAKE_SEND_RUN: IrcSend["run"] = { sessionKey: WAKE_INSTANCE_KEY, run: WAKE_RUN };
+
 interface RevivedSessionHandle {
 	session: AgentSession;
 	observer: () => IrcWakeObserver | undefined;
 	/** Reply obligations the wake monitor registered via `trackIrcReply`. */
 	trackedReplies: Promise<void>[];
-	/** Text the stubbed session reports as its last assistant message (a `stop`ped turn). */
+	/**
+	 * End the turn's assistant message with `text` (a `stop`ped turn), as the agent loop does: the
+	 * session's reader answers with it and the wake monitor sees its `message_end`.
+	 */
 	setLastAssistantText: (text: string) => void;
-	/** Report a terminal wake turn: provider error, abort, or empty completion. */
+	/** End a terminal wake turn the same way: provider error, abort, or empty completion. */
 	setLastAssistantStop: (stop: LastAssistantStop) => void;
 }
 
@@ -131,18 +149,20 @@ interface LastAssistantStop {
 	content?: Array<{ type: string; text?: string }>;
 }
 
+/** The assistant message a stubbed wake turn ends with, in the shape the session's reader answers. */
+interface StubAssistantMessage {
+	role: "assistant";
+	content: Array<{ type: string; text?: string }>;
+	stopReason: string;
+	errorMessage?: string;
+	provider?: string;
+	model?: string;
+}
+
 function createRevivedSession(activeToolNames: string[][], extensionRunner?: unknown): RevivedSessionHandle {
 	let observer: IrcWakeObserver | undefined;
-	let lastAssistant:
-		| {
-				role: "assistant";
-				content: Array<{ type: string; text?: string }>;
-				stopReason: string;
-				errorMessage?: string;
-				provider?: string;
-				model?: string;
-		  }
-		| undefined;
+	let lastAssistant: StubAssistantMessage | undefined;
+	const listeners = new Set<(event: AgentSessionEvent) => void>();
 	const trackedReplies: Promise<void>[] = [];
 	const session = {
 		...createSessionDefaults(),
@@ -151,7 +171,11 @@ function createRevivedSession(activeToolNames: string[][], extensionRunner?: unk
 		setActiveToolsByName: async (names: string[]) => {
 			activeToolNames.push(names);
 		},
-		subscribe: (_listener: (event: AgentSessionEvent) => void) => () => {},
+		instanceKey: WAKE_INSTANCE_KEY,
+		subscribe: (listener: (event: AgentSessionEvent) => void) => {
+			listeners.add(listener);
+			return () => listeners.delete(listener);
+		},
 		setIrcWakeTurnObserver: (next: IrcWakeObserver | undefined) => {
 			observer = next;
 		},
@@ -163,22 +187,37 @@ function createRevivedSession(activeToolNames: string[][], extensionRunner?: unk
 		discoverStartupSkillPaths: async () => {},
 		extensionRunner,
 	} as unknown as AgentSession;
+	/**
+	 * End the turn's reply as the agent loop ends every one of them, a provider error and an abort
+	 * included (`emitAbortedAssistantMessage`, `emitDiscardedHarmonyPartial`): append it to the
+	 * transcript the session's reader answers from, and send its `message_end`, stamped with the run
+	 * that produced it, to whoever subscribed. The wake monitor reads the turn's reply from that
+	 * event, so a stub that only set the reader modelled a turn no agent can run.
+	 */
+	const endTurnReply = (message: StubAssistantMessage): void => {
+		lastAssistant = message;
+		const event = withEventOrder({ type: "message_end", message } as unknown as AgentEvent, {
+			run: WAKE_RUN,
+			ordinal: WAKE_RUN,
+		});
+		for (const listener of [...listeners]) listener(event as unknown as AgentSessionEvent);
+	};
 	return {
 		session,
 		observer: () => observer,
 		trackedReplies,
 		setLastAssistantText: text => {
-			lastAssistant = { role: "assistant", content: [{ type: "text", text }], stopReason: "stop" };
+			endTurnReply({ role: "assistant", content: [{ type: "text", text }], stopReason: "stop" });
 		},
 		setLastAssistantStop: stop => {
-			lastAssistant = {
+			endTurnReply({
 				role: "assistant",
 				content: stop.content ?? [],
 				stopReason: stop.stopReason,
 				errorMessage: stop.errorMessage,
 				provider: stop.provider,
 				model: stop.model,
-			};
+			});
 		},
 	};
 }
@@ -1838,7 +1877,13 @@ describe("persisted subagent revival", () => {
 			customType: "irc:incoming",
 			content: "send me the full table",
 			display: true,
-			details: { id: "irc-42", from, message: "send me the full table" },
+			// A real send records the sender's session instance on the record it delivers; the relay answers it.
+			details: {
+				id: "irc-42",
+				from,
+				message: "send me the full table",
+				fromInstance: refInstanceId(AgentRegistry.global().get(from)),
+			},
 			attribution: "agent",
 			timestamp: Date.now(),
 		});
@@ -1954,7 +1999,8 @@ describe("persisted subagent revival", () => {
 			const finish = observer?.([wakeRecord("Main")]);
 			const bus = IrcBus.global();
 			const answered = bus.wait("Main", { from: ref.id }, 5000);
-			await bus.send({ from: ref.id, to: "Main", body: "here you go" });
+			// The agent answers through its `send` tool, which stamps the run it is executing.
+			await bus.send({ from: ref.id, to: "Main", body: "here you go", run: WAKE_SEND_RUN });
 			expect((await answered)?.body).toBe("here you go");
 			handle.setLastAssistantText("Sent the table via hub.");
 			const duplicate = bus.wait("Main", { from: ref.id }, 200);
@@ -2029,7 +2075,7 @@ describe("persisted subagent revival", () => {
 			});
 			const bus = IrcBus.global();
 			const finish = observer?.([wakeRecord("Main")]);
-			await bus.send({ from: ref.id, to: "Main", body: "on it" });
+			await bus.send({ from: ref.id, to: "Main", body: "on it", run: WAKE_SEND_RUN });
 			handle.setLastAssistantStop({
 				stopReason: "error",
 				errorMessage: "402 usage balance exhausted",

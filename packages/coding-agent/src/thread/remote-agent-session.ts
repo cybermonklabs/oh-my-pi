@@ -46,6 +46,7 @@ import type { Effort, ImageContent, Model, ServiceTier, ToolResultMessage, Usage
 import { callsSettledUnseen, isSettledJobFrame } from "@oh-my-pi/pi-tui/chat/tool-execution";
 import { AUTO_THINKING, type ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
+import type { IrcSessionDelivery } from "../session/session-instance";
 import type { JobWidgetEntry } from "@oh-my-pi/pi-tui/tools/job-widget";
 import type { TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
 import { getBlobsDir, logger } from "@oh-my-pi/pi-utils";
@@ -86,6 +87,7 @@ import type {
 	RestoredQueuedMessage,
 	RoleModelCycle,
 	RoleModelCycleResult,
+	SessionFinalUsage,
 	SessionStats,
 	SteerOptions,
 } from "../session/agent-session-types";
@@ -153,6 +155,7 @@ export function emptyMirrorState(): SessionMirrorState {
 		servingModel: undefined,
 		thinkingLevel: undefined,
 		sessionFile: undefined,
+		instanceId: undefined,
 		sessionId: "",
 		cwd: "",
 		artifactsDir: null,
@@ -547,6 +550,10 @@ export class RemoteAgentSession implements AgentViewSession {
 
 	get sessionFile(): string | undefined {
 		return this.#state.sessionFile;
+	}
+
+	get instanceId(): string | undefined {
+		return this.#state.instanceId;
 	}
 
 	get model(): Model | undefined {
@@ -1032,7 +1039,7 @@ export class RemoteAgentSession implements AgentViewSession {
 		};
 	}
 
-	deliverIrcMessage(msg: IrcMessage): Promise<"injected" | "woken"> {
+	deliverIrcMessage(msg: IrcMessage): Promise<IrcSessionDelivery> {
 		return this.#command("deliverIrcMessage", msg);
 	}
 
@@ -1065,18 +1072,26 @@ export class RemoteAgentSession implements AgentViewSession {
 	}
 
 	/**
-	 * Dispose on the home worker. When the lifecycle stops waiting, release the holds for this
-	 * dispose and any other pending commands, even if the mirror has already closed.
+	 * Dispose on the home worker; a session that is already gone counts as disposed. When the lifecycle stops
+	 * waiting, release the holds for this dispose and any other pending commands, even if the mirror has already
+	 * closed. `onFinalUsage` is kept on this side and called with the reply's usage: the worker answers with the
+	 * usage its session handed off, one value rather than a callback it invokes across the RPC. (The peer path, a
+	 * worker's handle to a main-hosted session, forwards the whole options object instead, and the RPC does pass a
+	 * function; nothing passes one there, since the only caller that does is the lifecycle's park, and a worker's
+	 * lifecycle is a proxy of main's — `installGlobal` in `thread/services/agents.ts` — so its parks run on main.)
 	 */
 	async dispose(options?: AgentSessionDisposeOptions, wait?: AbortSignal): Promise<void> {
-		const disposing = this.#closed === undefined ? this.#command("dispose", options) : undefined;
+		const { onFinalUsage, ...wire } = options ?? {};
+		const pending = this.#closed === undefined ? this.#command("dispose", options ? wire : undefined) : undefined;
 		if (wait) this.#abandonHoldsOn(wait);
-		if (!disposing) return;
+		if (!pending) return;
+		let final: SessionFinalUsage | undefined;
 		try {
-			await disposing;
+			final = (await pending) as SessionFinalUsage | undefined;
 		} catch (error) {
 			if (!(error instanceof RpcClosedError)) throw error;
 		}
+		if (final) onFinalUsage?.(final);
 	}
 
 	#abandonHoldsOn(wait: AbortSignal): void {
@@ -1103,9 +1118,19 @@ export class RemoteAgentSession implements AgentViewSession {
 		if (patch.pendingToolCalls) this.#pendingToolCalls = new Set(patch.pendingToolCalls);
 	}
 
-	/** Bridge only: apply a message-list change in place (the array identity is stable). */
+	/** Order of the last message delta applied ({@link SessionMessagesDelta}). */
+	#messagesSeq = 0;
+
+	/**
+	 * Bridge only: apply a message-list change in place (the array identity is stable). A delta older than one
+	 * already applied is dropped: the newer one replaced the whole list.
+	 */
 	applyMessages(delta: SessionMessagesDelta): void {
 		if (this.#closed !== undefined) return;
+		if (delta.seq !== undefined) {
+			if (delta.seq <= this.#messagesSeq) return;
+			this.#messagesSeq = delta.seq;
+		}
 		if (delta.kind === "replace") {
 			// The replaced messages go, so every message entry's object is unpaired again.
 			this.#messages.length = 0;

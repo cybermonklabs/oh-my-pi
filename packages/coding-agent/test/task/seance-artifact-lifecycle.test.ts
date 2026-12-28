@@ -12,6 +12,7 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
@@ -440,11 +441,14 @@ describe("seance artifact lifecycle", () => {
 		await Bun.write(path.join(artifactsDir, "0.read.log"), "host artifact bytes");
 
 		const seanceIds = ["SeanceRepeatOne", "SeanceRepeatTwo"];
+		// Each consult's reply costs its own binary fraction, so its spend summary is told from the other's and from 0.
+		const seanceCosts = [0.25, 0.5];
 		const mock = createMockModel({
 			provider: "mock",
 			id: "seance-repeat",
-			responses: seanceIds.map(id => ({
+			responses: seanceIds.map((id, index) => ({
 				content: [{ type: "toolCall", name: "yield", arguments: { data: { answer: id } } }],
+				usage: { input: 10, output: 10, cost: { total: seanceCosts[index] } },
 			})),
 		});
 		registerMockApi(MOCK_API_SOURCE);
@@ -488,13 +492,22 @@ describe("seance artifact lifecycle", () => {
 			const files = await Array.fromAsync(new Bun.Glob("**/*").scan({ cwd: artifactsDir }), file =>
 				file.replaceAll("\\", "/"),
 			);
+			// Beside each transcript the host keeps, the spend sidecar its writer published
+			// (`session-spend.ts`): that summary is how the host's status line bills the consult without reading
+			// a transcript byte, so it belongs with the transcript. Each is read back below as its own consult's
+			// spend, so neither is a leftover naming some other state of the journal.
 			expect(files.toSorted()).toEqual([
 				"0.read.log",
 				"SeanceRepeatOne.jsonl",
+				"SeanceRepeatOne.jsonl.spend",
 				"SeanceRepeatOne.md",
 				"SeanceRepeatTwo.jsonl",
+				"SeanceRepeatTwo.jsonl.spend",
 				"SeanceRepeatTwo.md",
 			]);
+			const transcripts = seanceIds.map(id => path.join(artifactsDir, `${id}.jsonl`));
+			const published = await new FileSessionStorage().readSpend(transcripts);
+			expect(transcripts.map(file => published.get(file))).toEqual(seanceCosts);
 		} finally {
 			for (const id of seanceIds) {
 				await AgentLifecycleManager.global()

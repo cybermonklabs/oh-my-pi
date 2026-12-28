@@ -24,17 +24,12 @@ import {
 import { COST_GATE_NOTICE_SOURCE } from "../session/cost-gate";
 import { CREDENTIAL_DISABLED_NOTICE_SOURCE } from "../session/credential-disabled-notice";
 import { isSilentAbort } from "../session/messages";
-import { SessionExclusiveStopError } from "../session/session-manager";
 import { attachStorageUserWarnings, writeStorageWarningToStderr } from "../session/storage-user-warnings";
 import { flushTelemetryExport } from "../telemetry-export";
 import { parseSlashCommand, parseSubcommand } from "../slash-commands/helpers/parse";
 import type { SlashCommandRuntime } from "../slash-commands/types";
 import { reconnectMcpManagerServer } from "../mcp/oauth-reauth";
-import {
-	formatPersistenceDurabilityFailure,
-	formatPersistenceFailure,
-	formatPersistenceNotice,
-} from "./persistence-failure";
+import { disposalFailureReport, formatPersistenceFailure, formatPersistenceNotice } from "./persistence-failure";
 import { initializeExtensions } from "./runtime-init";
 
 import { cfgPlanDefaultOnStartup, cfgPlanEnabled } from "../plan-mode/settings";
@@ -272,6 +267,9 @@ async function runPrintModeCore(
 		output: writeStderrLine,
 		// The CLI's command: input from outside the session.
 		origin: "outside",
+		// A `/compact` or `/handoff` is recorded as the CLI's; another pass holding the session refuses it as a
+		// notice, not a failure, so the run still exits 0.
+		maintenanceInitiator: "print",
 		refreshCommands: () => {},
 		reloadPlugins: () => Promise.resolve(),
 		mcpManager,
@@ -434,7 +432,7 @@ async function runPrintModeCore(
 	let persistenceFailure: Error | undefined;
 	session.sessionManager.onPersistenceError(error => {
 		persistenceFailure = error;
-		writeStderrLine(formatPersistenceFailure(error.message));
+		writeStderrLine(formatPersistenceFailure(error));
 	});
 	session.sessionManager.onPersistenceNotice(notice => {
 		writeStderrLine(`Warning: ${formatPersistenceNotice(notice)}`);
@@ -700,24 +698,21 @@ async function runPrintModeCore(
 	// an OMP-owned Chromium cannot survive the exit (issue #5643).
 	//
 	// A latched store failure rethrows from `dispose()`; report it as lost
-	// durability rather than letting it escape as a raw fatal dump. The latch
-	// holds the latest failure, which may not be the one the observer first heard.
-	// So does an `OMP_SESSION_EXCLUSIVE=1` stop that left entries unsaved, whose
-	// stop line on stderr already names the reason.
+	// durability rather than letting it escape as a raw fatal dump. So does an
+	// `OMP_SESSION_EXCLUSIVE=1` stop that left entries unsaved, whose stop line on
+	// stderr already names the reason. Either can come wrapped with the writes the
+	// disposal could not finish, and the report names every transcript that refused one.
 	let durabilityFailure = false;
 	try {
 		await session.dispose({ mnemopiConsolidateTimeoutMs: SHUTDOWN_CONSOLIDATE_BUDGET_MS });
 	} catch (error) {
-		if (error instanceof SessionExclusiveStopError) durabilityFailure = true;
-		else {
-			const latched = persistenceFailure && session.sessionManager.getPersistenceFailure();
-			if (!latched || error !== latched) throw error;
-			durabilityFailure = true;
-			// The store is still failing at teardown, so this is the moment the
-			// transcript stops being retryable and becomes lost.
-			writeStderrLine(formatPersistenceDurabilityFailure(latched.message));
-			await stderrTail;
-		}
+		// The latch holds the latest failure, which may not be the one the observer first heard.
+		const latched = persistenceFailure && session.sessionManager.getPersistenceFailure();
+		const report = disposalFailureReport(error, latched);
+		if (!report) throw error;
+		durabilityFailure = true;
+		for (const line of report) writeStderrLine(line);
+		await stderrTail;
 	}
 
 	// Text mode reports the terminal failure on stderr exactly as before: same

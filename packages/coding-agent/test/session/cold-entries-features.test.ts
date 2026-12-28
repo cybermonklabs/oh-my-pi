@@ -14,6 +14,7 @@ import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import { DEFAULT_COMPACTION_SETTINGS, prepareCompaction } from "@oh-my-pi/pi-agent-core/compaction";
 import * as pruning from "@oh-my-pi/pi-agent-core/compaction/pruning";
+import { toProviderContext } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -557,7 +558,10 @@ describe("features that read older entries, on a session whose older bodies are 
 				});
 				expect(await session.restoreInterruptedTurn()).toBe(true);
 				await session.waitForIdle();
-				return { executed, sent: wireUndated(mock.calls.map(call => call.context.messages)) };
+				// What the model is sent (`toProviderContext`, which `stream` applies): each restore is a run of its own,
+				// whose random id its messages record, and no request carries that id.
+				const sent = mock.calls.map(call => toProviderContext(call.context, mock).messages);
+				return { executed, sent: wireUndated(sent) };
 			};
 			const fromCold = await restored(cold);
 			expect(fromCold.executed).toEqual(["again"]);

@@ -316,6 +316,8 @@ export interface SubagentLaunchInputs {
 	onFirstChatDispatch?: () => void;
 	/** The spawn's effort hint where it starts on no model: session creation maps it onto the model it settles on. */
 	taskEffort: TaskEffort | undefined;
+	/** Session-instance id the spawn's session starts with, fixed by its launch before it started. */
+	instanceId?: string;
 	/** The spawning session's view of the MCP manager, which the subagent's own view starts from. */
 	mcpToolScope: MCPToolScope | undefined;
 	/** The cache a warm revive of this subagent will hold; undefined where none can (a one-shot run, a seance consult). */
@@ -458,6 +460,7 @@ export async function buildSubagentSession(input: SubagentBuildInput): Promise<A
 			resolveServiceTierByFamily: launch?.resolveServiceTierByFamily,
 			onFirstChatDispatch: launch?.onFirstChatDispatch,
 			taskEffort: launch?.taskEffort,
+			...(launch?.instanceId ? { instanceId: launch.instanceId } : {}),
 			// A launch prompts its assignment only after setup; a revive's turns are its IRC wakes.
 			awaitingAssignment: launch !== undefined,
 			systemPrompt: subagentSystemPrompt(inputs, sessionManager, held, launch?.workPoolYieldItems, live.seance),
@@ -725,6 +728,8 @@ function subagentBaseOptions(input: SubagentBuildInput): SubagentBaseOptions {
 	// the SDK turns IRC off for it. A stored LSP, IRC or MCP value never turns on what the live process has off.
 	const restricted = tools.restrictToolNames === true;
 	const enableMCP = restricted ? false : narrowedToLive(policy.enableMCP, live.policy.enableMCP);
+	const disableServerSideFallback =
+		spec.perCallModel || (spec.disableServerSideFallback ?? spec.exclusiveRetryFallbackRole !== undefined);
 	return {
 		cwd: policy.cwd,
 		// Set by a cold revive only: the cwd of the session its live inputs came from, where it is not the stored one.
@@ -744,13 +749,13 @@ function subagentBaseOptions(input: SubagentBuildInput): SubagentBaseOptions {
 			? {
 					// Every request stays on an approved model that can run at or below the spawn's effort ceiling.
 					assertDispatchModel: live.assertDispatchModel,
-					disableModelFallback: true,
-					disableServerSideFallback: true,
 				}
 			: {}),
-		// A named model held to its own list: no configured chain, promotion target or server-side chain.
+		...(spec.perCallModel || spec.disableModelFallback ? { disableModelFallback: true } : {}),
+		...(disableServerSideFallback ? { disableServerSideFallback: true } : {}),
+		// An exclusive list rules out all other client-side routes and context promotion.
 		...(spec.exclusiveRetryFallbackRole !== undefined
-			? { exclusiveRetryFallbackRole: spec.exclusiveRetryFallbackRole, disableServerSideFallback: true }
+			? { exclusiveRetryFallbackRole: spec.exclusiveRetryFallbackRole }
 			: {}),
 		thinkingLevelCeiling: liveEffortCeiling(spec.thinkingLevelCeiling, live.settingsParent),
 		cacheWarming: policy.cacheWarming,

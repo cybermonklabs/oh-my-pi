@@ -82,6 +82,7 @@ describe("one-shot side request state", () => {
 			sessionManager: SessionManager.inMemory(),
 			settings: Settings.isolated({ "compaction.enabled": false }),
 			modelRegistry: {
+				find: () => undefined,
 				resolver: () => async () => "test-key",
 				authStorage: { usage: { ingestHeaders() {} }, oauth: { identity() {} } },
 				hasLazyRuntimeMetadata: () => false,

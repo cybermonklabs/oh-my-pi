@@ -8,7 +8,7 @@ import { IrcBus, type IrcBusApi } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { executeSend } from "@oh-my-pi/pi-coding-agent/irc/messaging";
 import { type IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
 import { type AgentLifecycleApi, AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
-import { AgentRegistry, type AgentRegistryApi } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { AgentRegistry, type AgentRegistryApi, refInstanceId } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import * as persistedAgents from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import {
 	AgentSession,
@@ -82,17 +82,24 @@ function createRealSession(overrides: Record<string, unknown> = {}): {
 	sessionManager: SessionManager;
 } {
 	const sessionManager = SessionManager.inMemory("/tmp");
+	const agent = new Agent({
+		initialState: {
+			systemPrompt: ["system prompt"],
+			messages: [],
+			tools: [],
+		},
+	});
+	// The session reads its starting model's catalog row when it is built (`AgentSession.#setRequestedModel`): this
+	// catalog lists the Agent's default model and nothing else.
+	const model = agent.state.model;
 	const session = new AgentSession({
-		agent: new Agent({
-			initialState: {
-				systemPrompt: ["system prompt"],
-				messages: [],
-				tools: [],
-			},
-		}),
+		agent,
 		sessionManager,
 		settings: Settings.isolated({ "compaction.enabled": false, ...overrides }),
-		modelRegistry: {} as never,
+		modelRegistry: {
+			find: (provider: string, id: string) =>
+				model && provider === model.provider && id === model.id ? model : undefined,
+		} as never,
 	});
 	return { session, sessionManager };
 }
@@ -1010,7 +1017,8 @@ describe("IRC", () => {
 			customType: "irc:incoming",
 			content: "status?",
 			display: true,
-			details: { id, from, message: "status?", ...extra },
+			// A real send records the sender's session instance on the record it delivers; the relay answers it.
+			details: { id, from, message: "status?", fromInstance: refInstanceId(registry.get(from)), ...extra },
 			attribution: "agent",
 			timestamp: Date.now(),
 		});

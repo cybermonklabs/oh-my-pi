@@ -238,6 +238,17 @@ describe("StatusLineComponent effective settings cache", () => {
 		expect(component.setSubagentTreeCost(Number.NaN)).toBe(false);
 	});
 
+	it("repaints when only the tree cost's partial label changes", () => {
+		const component = makeComponent({ preset: "custom", leftSegments: ["cost"], rightSegments: [] });
+		expect(component.setSubagentTreeCost(0.5, true)).toBe(true);
+		const partial = component.getTopBorder(120);
+		expect(stripVTControlCharacters(partial.content)).toContain("(+0.50 partial)");
+		expect(component.setSubagentTreeCost(0.5, true)).toBe(false);
+		// The Agent Hub read the tree, which cost what the registry already held: the same amount, now known.
+		expect(component.setSubagentTreeCost(0.5, false)).toBe(true);
+		expect(stripVTControlCharacters(component.getTopBorder(120).content)).toContain("(+0.50)");
+	});
+
 	it("keeps plan and hook state dynamic without settings invalidation", () => {
 		const component = makeComponent({ preset: "custom", leftSegments: ["mode"], rightSegments: [] });
 		const effective = component.getEffectiveSettingsForTest();

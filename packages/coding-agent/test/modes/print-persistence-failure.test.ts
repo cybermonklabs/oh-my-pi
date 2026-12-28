@@ -15,7 +15,11 @@ import { runPrintMode } from "../../src/modes/print-mode";
 import { formatPersistenceFailure } from "../../src/modes/persistence-failure";
 import { registerRpcPersistenceSurface } from "../../src/modes/rpc/rpc-mode";
 import type { AgentSession } from "../../src/session/agent-session";
-import { SessionManager } from "../../src/session/session-manager";
+import {
+	LeftTranscriptWriteError,
+	SessionManager,
+	SessionPersistenceIndeterminateError,
+} from "../../src/session/session-manager";
 import { FileSessionStorage } from "../../src/session/session-storage";
 
 const tempDirs: TempDir[] = [];
@@ -132,6 +136,66 @@ describe("headless persistence-failure surface", () => {
 		// failed write missed instead of staying latched.
 		expect(() => manager.flushSync()).not.toThrow();
 		expect(fs.readFileSync(manager.getSessionFile() as string, "utf8")).toContain("boom-user");
+	});
+
+	it("exits through the durability path when the latched failure is itself an AggregateError", async () => {
+		const manager = makeSessionManager();
+		await manager.ensureOnDisk();
+		manager.appendMessage(assistant("seed"));
+
+		const restoreWrites = failWrites();
+		const stderr = captureStderr();
+		// The commonest shutdown shape: the store is still refusing at teardown, so the write the disposal had
+		// to finish and the writer's own close fail with the SAME latched object — and that object is a
+		// SessionPersistenceIndeterminateError, which extends AggregateError. The rejection therefore both IS
+		// the failure the exit path is looking for and is an aggregate. This row asks nothing of the helper
+		// those paths use: it drives the shutdown and reads the exit code and what reached stderr, so a helper
+		// that is wrong in the same way for every caller cannot make it pass.
+		const latched = new SessionPersistenceIndeterminateError(
+			Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" }),
+			[new Error("authoritative repair also failed")],
+		);
+		spyOn(manager, "getPersistenceFailure").mockReturnValue(latched);
+
+		const session = {
+			extensionRunner: undefined,
+			subscribe: () => {},
+			settings: Settings.isolated(),
+			sessionManager: manager,
+			getLastAssistantMessage: () => assistant(""),
+			disableStopTimeTodoReminders: () => {},
+			prepareForHeadlessAdvisorDrain: () => {},
+			waitForIdle: async () => {},
+			setTextOutputCommitted: () => {},
+			waitForAdvisorCatchup: async () => true,
+			// A real write failure while print mode is subscribed, so the failure is live at teardown rather
+			// than only stubbed: this is what makes the durability branch the one a clean exit must take.
+			prompt: async () => {
+				manager.appendMessage({ role: "user", content: "boom-user", timestamp: Date.now() } as never);
+			},
+			dispose: async () => {
+				throw latched;
+			},
+		} as unknown as AgentSession;
+
+		let exitCode = -1;
+		let escaped: unknown;
+		try {
+			exitCode = await runPrintMode(session, { mode: "text", initialMessage: "hello" }).catch((error: unknown) => {
+				escaped = error;
+				return -1;
+			});
+		} finally {
+			restoreWrites();
+			stderr.restore();
+		}
+
+		const written = stderr.written();
+		expect({
+			escaped: escaped === undefined,
+			exitCode,
+			durability: written.includes("Session persistence is still failing at shutdown: "),
+		}).toEqual({ escaped: true, exitCode: 1, durability: true });
 	});
 
 	it("reports a recovered write failure as retryable instead of claiming lost durability", async () => {
@@ -368,6 +432,37 @@ describe("headless persistence-failure surface", () => {
 		expect(formatted).not.toContain("\t");
 		expect(formatted).not.toContain("\n");
 		expect(formatted).not.toContain("\u001b");
+	});
+
+	it("says what a left transcript lacks and promises no retry, in the RPC frame and the print line", () => {
+		const manager = makeSessionManager();
+		const frames: unknown[] = [];
+		const stderr = captureStderr();
+		registerRpcPersistenceSurface({ sessionManager: manager }, frame => {
+			frames.push(frame);
+		});
+		const failure = new LeftTranscriptWriteError(
+			"/sessions/a/left.jsonl",
+			2,
+			new Error("EACCES:\tpermission denied"),
+		);
+		try {
+			manager.reportPersistenceError(failure);
+		} finally {
+			stderr.restore();
+		}
+		const printed = formatPersistenceFailure(failure);
+		expect(frames).toHaveLength(1);
+		const frame = frames[0];
+		if (!isRecord(frame)) throw new Error(`expected a notice frame object, received ${String(frame)}`);
+		expect(String(frame.message)).toBe(printed);
+		expect(printed).toBe(
+			"Session transcript /sessions/a/left.jsonl lacks 2 event(s) a session transition could not write there (EACCES:   permission denied). Nothing retries them; the current session keeps saving.",
+		);
+		expect(printed).not.toContain("retried");
+		expect(printed).not.toContain("in memory");
+		// Reported, not latched: an RPC exit decision counts only the current transcript's failures.
+		expect(manager.getPersistenceFailure()).toBeUndefined();
 	});
 
 	it("reports a store failure latched before print mode subscribed, exactly once", async () => {

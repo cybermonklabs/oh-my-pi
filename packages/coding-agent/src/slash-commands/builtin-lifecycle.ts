@@ -11,6 +11,8 @@ import { memoryBeforeCwdMove, rebindMemoryBackendForCwd } from "../hindsight/bac
 import { memoryStatsUnavailableMessage, resolveMemoryBackend } from "../memory-backend";
 import { continuesConversation } from "../modes/utils/conversation-position";
 import type { FreshSessionResult, HandoffResult } from "../session/agent-session";
+import { MaintenanceBusyError, type ManualPass } from "../session/agent-session-types";
+import { handoffCancellation } from "../session/session-handoff";
 import { COMPACT_MODES, parseCompactArgs } from "../session/compact-modes";
 import { USER_INTERRUPT_LABEL } from "../session/messages";
 import { resolveResumableSession, resolveResumeTarget } from "../session/session-listing";
@@ -251,45 +253,91 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 			// flag is closure state because the background-dispatch branch
 			// (RPC) returns before `runCompact` settles.
 			let compactFailed = false;
-			const runCompact = async (): Promise<void> => {
-				const before = runtime.session.getContextUsage?.();
-				const beforeTokens = before?.tokens;
-				try {
-					// The runtime's origin: `"outside"` when a client or a person typed it over RPC, ACP or print, or
-					// an extension relays a person's command; unset for the session's or an extension's own command.
-					// The TUI's `/compact` runs `handleTui` below, which passes the origin itself.
-					await runtime.session.compact(parsed.instructions, {
-						...(parsed.mode ? { mode: parsed.mode } : {}),
-						origin: runtime.origin,
-					});
-				} catch (err) {
-					// RPC `abort` and ACP `session/cancel` propagate their explicit
-					// USER_INTERRUPT_LABEL through the compaction abort signal. The client
-					// already saw the interrupt it sent; emitting anything here would
-					// append an out-of-turn chunk. Other cancellations (including an
-					// extension veto) remain visible.
-					if (err instanceof CompactionCancelledError && err.cause === USER_INTERRUPT_LABEL) return;
-					// Compaction precondition failures (no model, already compacted, too
-					// small) and provider errors propagate as plain Errors; surface them
-					// via runtime.output so they don't fail the ACP prompt turn.
-					compactFailed = true;
-					await runtime.output(`Compaction failed: ${errorMessage(err)}`);
+			// What cancels the compaction once it holds the session: the host request's cancellation and, over RPC,
+			// the client's disconnect.
+			const signal = runtime.maintenanceSignal ?? runtime.signal;
+			const reportFailure = async (err: unknown): Promise<void> => {
+				// RPC `abort` and ACP `session/cancel` propagate their explicit
+				// USER_INTERRUPT_LABEL through the compaction abort signal. The client
+				// already saw the interrupt it sent; emitting anything here would
+				// append an out-of-turn chunk. Other cancellations (including an
+				// extension veto) remain visible.
+				// The same when the runtime's signal ended it: the client aborted (it saw its answer) or is gone. Only
+				// that cancellation: a failure that lands as the signal aborts is still reported.
+				if (
+					err instanceof CompactionCancelledError &&
+					(err.cause === USER_INTERRUPT_LABEL || (signal?.aborted && err.cause === signal.reason))
+				) {
 					return;
 				}
-				const after = runtime.session.getContextUsage?.();
-				const afterTokens = after?.tokens;
-				if (beforeTokens != null && afterTokens != null) {
-					const saved = beforeTokens - afterTokens;
-					await runtime.output(`Compaction complete. Tokens: ${beforeTokens} -> ${afterTokens} (saved ${saved}).`);
-				} else {
-					await runtime.output("Compaction complete.");
+				// Another pass holds the session (its message names it): a notice, nothing failed.
+				if (err instanceof MaintenanceBusyError) {
+					await runtime.output(`${errorMessage(err)}; try /compact again when it ends.`);
+					return;
+				}
+				// Compaction precondition failures (no model, already compacted, too
+				// small, a disposed session) and provider errors propagate as plain
+				// Errors; surface them via runtime.output so they don't fail the ACP
+				// prompt turn.
+				compactFailed = true;
+				await runtime.output(`Compaction failed: ${errorMessage(err)}`);
+			};
+			// The compaction holds the session from here, before it goes to the background (RPC), so a command read
+			// after this one finds it held. A busy or disposed session, or a signal that already aborted, refuses it
+			// here, before anything changed.
+			let pass: ManualPass;
+			try {
+				pass = runtime.session.beginManualPass(
+					"compact",
+					runtime.maintenanceInitiator ?? "extension",
+					signal ? { signal } : undefined,
+				);
+			} catch (err) {
+				await reportFailure(err);
+				return commandConsumed({ failed: compactFailed });
+			}
+			const runCompact = async (): Promise<void> => {
+				try {
+					const before = runtime.session.getContextUsage?.();
+					const beforeTokens = before?.tokens;
+					try {
+						// The runtime's origin: `"outside"` when a client or a person typed it over RPC, ACP or print,
+						// or an extension relays a person's command; unset for the session's or an extension's own
+						// command. The TUI's `/compact` runs `handleTui` below, which passes the origin itself.
+						await runtime.session.compact(parsed.instructions, {
+							...(parsed.mode ? { mode: parsed.mode } : {}),
+							origin: runtime.origin,
+							pass,
+						});
+					} catch (err) {
+						await reportFailure(err);
+						return;
+					}
+					const after = runtime.session.getContextUsage?.();
+					const afterTokens = after?.tokens;
+					if (beforeTokens != null && afterTokens != null) {
+						const saved = beforeTokens - afterTokens;
+						await runtime.output(
+							`Compaction complete. Tokens: ${beforeTokens} -> ${afterTokens} (saved ${saved}).`,
+						);
+					} else {
+						await runtime.output("Compaction complete.");
+					}
+				} finally {
+					// A pass the session never took up (the command failed before the call) frees the session.
+					pass.abandonIfUnclaimed();
 				}
 			};
 			// Provider-backed: background-dispatch under RPC so the serialized command
 			// queue stays free for `abort` (SlashCommandRuntime.runCommandInBackground).
 			// ACP/TUI have no such hook and keep the inline await.
 			if (runtime.runCommandInBackground) {
-				runtime.runCommandInBackground(runCompact);
+				try {
+					runtime.runCommandInBackground(runCompact);
+				} catch (err) {
+					pass.abandonIfUnclaimed();
+					throw err;
+				}
 				return commandConsumed();
 			}
 			await runCompact();
@@ -366,59 +414,102 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		inlineHint: "[focus instructions]",
 		allowArgs: true,
 		handle: async (command, runtime) => {
+			// What cancels the handoff once it holds the session: the host request's cancellation and, over RPC, the
+			// client's disconnect.
+			const signal = runtime.maintenanceSignal ?? runtime.signal;
+			// Already cancelled (the request was aborted, or the client is gone): nothing to report to anyone.
+			if (signal?.aborted) return commandConsumed();
+			// Refused before the handoff takes the session, so the refusal touches nothing.
 			if (runtime.session.isStreaming) {
 				return usage("Wait for the current response to finish or abort it before handing off.", runtime);
-			}
-			if (runtime.session.isGeneratingHandoff) {
-				return usage("Handoff generation is already in progress.", runtime);
 			}
 			// Print mode turns a failed handoff into a nonzero exit; closure
 			// state because the background-dispatch branch (RPC) returns
 			// before `runHandoff` settles.
 			let handoffFailed = false;
-			const runHandoff = async (): Promise<void> => {
-				let result: HandoffResult | undefined;
-				try {
-					result = await runtime.session.handoff(command.args || undefined, { origin: runtime.origin });
-				} catch (err) {
-					const message = errorMessage(err);
-					// A user interrupt (ACP `session/cancel`, TUI Esc) already settled the
-					// owning turn: `AgentSession.abort()` forwards its reason into the
-					// handoff abort controller, and `throwIfHandoffAborted` rethrows a
-					// reasoned abort verbatim — so the throw arrives as
-					// `USER_INTERRUPT_LABEL`, not "Handoff cancelled". Emitting anything
-					// here would append an out-of-turn chunk after the client already saw
-					// `stopReason: "cancelled"`, so consume silently.
-					if (message === USER_INTERRUPT_LABEL) {
-						return;
-					}
-					// `session.handoff()` normalizes an unreasoned cancellation to this
-					// exact message; every other throw is a real failure (no model
-					// selected, nothing to hand off, already compacted, provider error)
-					// and is surfaced verbatim behind the same "<verb> failed:" prefix
-					// `/compact` uses.
-					if (message === "Handoff cancelled") {
-						await runtime.output("Handoff cancelled.");
-						return;
-					}
-					// Persist the real failure so it stays debuggable after the client
-					// message scrolls away (same rationale as the TUI path, #7993).
-					logger.error("Handoff failed", { error: message });
-					handoffFailed = true;
-					await runtime.output(`Handoff failed: ${message}`);
+			const reportFailure = async (err: unknown): Promise<void> => {
+				const message = errorMessage(err);
+				// A user interrupt (ACP `session/cancel`, TUI Esc) already settled the
+				// owning turn: `AgentSession.abort()` forwards its reason into the
+				// handoff abort controller, and `throwIfHandoffAborted` rethrows a
+				// reasoned abort verbatim — so the throw arrives as
+				// `USER_INTERRUPT_LABEL`, not "Handoff cancelled". Emitting anything
+				// here would append an out-of-turn chunk after the client already saw
+				// `stopReason: "cancelled"`, so consume silently.
+				// The same when the runtime's signal ended it: the client aborted (it saw its answer) or is gone. Only
+				// that cancellation: a failure that lands as the signal aborts is still reported.
+				if (
+					message === USER_INTERRUPT_LABEL ||
+					(signal?.aborted && message === handoffCancellation(signal.reason).message)
+				) {
 					return;
 				}
-				if (!result) {
+				// `session.handoff()` normalizes an unreasoned cancellation to this
+				// exact message; every other throw is a real failure (no model
+				// selected, nothing to hand off, already compacted, provider error)
+				// and is surfaced verbatim behind the same "<verb> failed:" prefix
+				// `/compact` uses.
+				if (message === "Handoff cancelled") {
 					await runtime.output("Handoff cancelled.");
 					return;
 				}
-				// `savedPath` is deliberately not reported: `SessionHandoff` only writes
-				// the document to disk when `options.autoTriggered` is set, which the
-				// user-invoked path never passes.
-				await runtime.output("Context handed off and compacted in place.");
+				// Another pass holds the session (its message names it): a notice, nothing failed.
+				if (err instanceof MaintenanceBusyError) {
+					await runtime.output(`${message}; try /handoff again when it ends.`);
+					return;
+				}
+				// Persist the real failure so it stays debuggable after the client
+				// message scrolls away (same rationale as the TUI path, #7993).
+				logger.error("Handoff failed", { error: message });
+				handoffFailed = true;
+				await runtime.output(`Handoff failed: ${message}`);
+			};
+			// The handoff holds the session from here, before it goes to the background (RPC), so a command read
+			// after this one finds it held. A busy or disposed session, or a signal that already aborted, refuses it
+			// here, before anything changed.
+			let pass: ManualPass;
+			try {
+				pass = runtime.session.beginManualPass(
+					"handoff",
+					runtime.maintenanceInitiator ?? "extension",
+					signal ? { signal } : undefined,
+				);
+			} catch (err) {
+				await reportFailure(err);
+				return commandConsumed({ failed: handoffFailed });
+			}
+			const runHandoff = async (): Promise<void> => {
+				try {
+					let result: HandoffResult | undefined;
+					try {
+						result = await runtime.session.handoff(command.args || undefined, {
+							origin: runtime.origin,
+							pass,
+						});
+					} catch (err) {
+						await reportFailure(err);
+						return;
+					}
+					if (!result) {
+						await runtime.output("Handoff cancelled.");
+						return;
+					}
+					// `savedPath` is deliberately not reported: `SessionHandoff` only writes
+					// the document to disk when `options.autoTriggered` is set, which the
+					// user-invoked path never passes.
+					await runtime.output("Context handed off and compacted in place.");
+				} finally {
+					// A pass the session never took up (the command failed before the call) frees the session.
+					pass.abandonIfUnclaimed();
+				}
 			};
 			if (runtime.runCommandInBackground) {
-				runtime.runCommandInBackground(runHandoff);
+				try {
+					runtime.runCommandInBackground(runHandoff);
+				} catch (err) {
+					pass.abandonIfUnclaimed();
+					throw err;
+				}
 				return commandConsumed();
 			}
 			await runHandoff();

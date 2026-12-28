@@ -191,7 +191,11 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 			agent,
 			sessionManager: SessionManager.inMemory(),
 			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry: { getApiKey: async () => "test-key", selectorSuppression: () => undefined } as never,
+			modelRegistry: {
+				find: () => undefined,
+				getApiKey: async () => "test-key",
+				selectorSuppression: () => undefined,
+			} as never,
 			toolRegistry,
 			createVibeTools: options.createVibeTools,
 			builtInToolNames: options.xdev && !options.lazyWrite ? ["read", "write"] : ["read"],
@@ -679,7 +683,7 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 			agent,
 			sessionManager: SessionManager.inMemory(),
 			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry: {} as never,
+			modelRegistry: { find: () => undefined } as never,
 			toolRegistry,
 			setActiveToolNames: names => {
 				activeToolNames.clear();

@@ -90,6 +90,7 @@ import {
 	resolveModelRoleValue,
 	resolveSessionModelSelector,
 	sessionModelDiscoveryProviders,
+	servingRouteKey,
 } from "./config/model-resolver";
 import { formatModelSelectorValue, parseModelString } from "@oh-my-pi/pi-tui/overlays/model-selector";
 import { loadPromptTemplates as loadPromptTemplatesInternal, type PromptTemplate } from "./config/prompt-templates";
@@ -269,6 +270,7 @@ import { kUsageLimitRequestProvider } from "./session/turn-recovery";
 import { kRequestImagePlaceholder } from "./session/session-stats";
 import { getRestorableSessionModels } from "./session/session-context";
 import { SessionManager } from "./session/session-manager";
+import { mintSessionInstanceId } from "./session/session-instance";
 import { memoryRecallScope } from "./session/session-memory";
 import { SHAPE_RULE } from "./spotlight/shape";
 import { buildCallContext } from "./spotlight/context";
@@ -1023,6 +1025,11 @@ export interface CreateAgentSessionOptions {
 	 * @internal
 	 */
 	expectedAgentRef?: AgentRef | null;
+	/**
+	 * Session-instance id a fresh spawn's session starts with, fixed by its launch before the run started
+	 * (`session/session-instance.ts`). A revive takes {@link expectedAgentRef}'s instead.
+	 */
+	instanceId?: string;
 	/** Parent task ID prefix for nested artifact naming (e.g., "Extensions") */
 	parentTaskPrefix?: string;
 	/** Parent's async jobs and delivery sinks; child sessions never resolve a process-global manager. */
@@ -3016,6 +3023,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			},
 			taskDepth: options.taskDepth ?? 0,
 			getSessionFile: () => sessionManager.getSessionFile() ?? null,
+			// Undefined until the session exists: nothing transitions before then.
+			getSessionTransitions: () => (hasSession ? session : undefined),
 			sessionManager,
 			getEvalKernelOwnerId: () => evalKernelOwnerId,
 			getEvalSessionId: () => session?.getEvalSessionId() ?? defaultEvalSessionId(toolSession),
@@ -3028,6 +3037,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getHindsightSessionState: () => session?.getHindsightSessionState(),
 			getMnemopiSessionState: () => session?.getMnemopiSessionState(),
 			getAgentId: () => resolvedAgentId,
+			// The session the tools run in, not whichever session holds its name later.
+			getAgentSession: () => session,
 			getPromptCacheKey: () => {
 				if (!session) return undefined;
 				const model = session.agent.state.model;
@@ -3053,6 +3064,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getModelString: () => (hasExplicitModel && model ? formatModelString(model) : undefined),
 			getActiveModelString,
 			getRequestedModelPatterns,
+			getRequestedModelRouting: () => session?.requestedModelRouting,
 			getActiveModel: () => agent?.state.model ?? model,
 			getServiceTierByFamily: () => session?.serviceTierByFamily,
 			getImageAttachments: () => session?.getImageAttachments() ?? [],
@@ -5056,6 +5068,21 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// The session reference is attached after construction below; until then
 		// the ref names the storage that holds its transcript, so a kill in between
 		// writes its tombstone there and not in the process default storage.
+		//
+		// The session's instance id is fixed here, before anything can address the agent: a revive of the exact
+		// parked record carries that record's id over; a fresh spawn takes the id its launch fixed before the run
+		// started (passed in, or on its launch job while it waited); anything else gets a new one.
+		const launchJob =
+			options.expectedAgentRef === null && options.instanceId === undefined
+				? options.asyncJobManager?.getJob(resolvedAgentId)
+				: undefined;
+		const sessionInstanceId =
+			options.expectedAgentRef?.instanceId ??
+			(options.expectedAgentRef ? undefined : options.instanceId) ??
+			(launchJob?.agentId === resolvedAgentId && launchJob.status === "running"
+				? launchJob.agentInstanceId
+				: undefined) ??
+			mintSessionInstanceId();
 		const registrationInput = {
 			id: resolvedAgentId,
 			displayName: resolvedAgentDisplayName,
@@ -5065,6 +5092,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			sessionFile: sessionManager.getSessionFile() ?? null,
 			status: "running" as const,
 			storage: sessionManager.getStorage(),
+			instanceId: sessionInstanceId,
 		};
 		registeredAgentRef =
 			options.expectedAgentRef === undefined
@@ -5362,7 +5390,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// toggles; per-turn coordinator close never touches it.
 		const speculativeToolExecution = createSpeculativeToolExecutionConfig(settings, toolSession, extensionRunner);
 		/** The main request in flight: the provider it went to, the model it went out as, and whether its transport sent it. */
-		let mainRequest: { provider: string; cacheModelKey: string; dispatched: boolean } | undefined;
+		let mainRequest: { provider: string; cacheModelKey: string; routeKey: string; dispatched: boolean } | undefined;
 		let requestCaptureTurn: ProviderRequestCaptureTurn | undefined;
 		// The image policy of the main loop's latest conversion, and of the request in flight: the
 		// setting can change before that request's reply is saved, so the reply carries its own.
@@ -5446,6 +5474,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const request = {
 					provider: streamModel.provider,
 					cacheModelKey: promptCacheModelKey(streamModel, merged.kimiApiFormat),
+					routeKey: servingRouteKey(streamModel),
 					dispatched: false,
 				};
 				mainRequest = request;
@@ -5578,6 +5607,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					event.message.content.some(block => block.type !== "text" || block.text.length > 0)
 				) {
 					event.message.promptCacheModelKey = mainRequest.cacheModelKey;
+					event.message.servingRouteKey = mainRequest.routeKey;
 				}
 			} else if (event.type === "turn_end" || event.type === "agent_end") {
 				mainRequest = undefined;
@@ -5748,6 +5778,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			thinkingLevel: autoThinking ? AUTO_THINKING : effectiveThinkingLevel,
 			thinkingLevelCeiling: options.thinkingLevelCeiling,
 			disableModelFallback: options.disableModelFallback,
+			disableServerSideFallback: options.disableServerSideFallback,
 			exclusiveRetryFallbackRole: options.exclusiveRetryFallbackRole,
 			modelCandidates: listCandidates,
 			deferRetryFallbackValidation: options.deferRetryFallbackValidation,
@@ -5860,6 +5891,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			ttsrManager,
 			obfuscator,
 			agentId: resolvedAgentId,
+			instanceId: sessionInstanceId,
 			agentKind,
 			agentRegistry,
 			providerSessionId: options.providerSessionId,
@@ -6245,10 +6277,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// only while the target still runs that file. Left at the file of
 		// construction it would both hide the agent under the name of the
 		// transcript it just adopted and keep the name of the one it left pointing
-		// at it. Follow the manager, which reports every one of those paths.
-		sessionManager.onSessionFileChanged(() => {
+		// at it. Follow the session's binding: it reports every one of those paths, and a switch publishes the
+		// target's path only in the step that installs the target's messages, so a reader never finds one
+		// conversation's path over another's messages.
+		session.onSessionBindingChanged(sessionFile => {
 			if (session.isDisposed) return;
-			agentRegistry.attachSession(resolvedAgentId, session, sessionManager.getSessionFile() ?? null, session);
+			agentRegistry.attachSession(resolvedAgentId, session, sessionFile ?? null, session);
 		});
 		// MCP notification bridge cleanup — assigned when the bridge is wired below,
 		// invoked from the dispose wrapper AND registered as a postmortem so both
@@ -6289,6 +6323,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							asyncJobManager: scopedAsyncJobManager,
 							settings,
 							getRequestedModelPatterns,
+							getRequestedModelRouting: () => session.requestedModelRouting,
 						};
 						// The teardown stops the workers' turns and their own jobs: a vibe turn the
 						// parent's teardown interrupts is not resumed (`docs/vibe-mode.md`).

@@ -367,10 +367,14 @@ export type ModelRegistryProtocol = {
 	mirror: RpcMethod<[listener: (batch: WireMirrorBatch) => void], ModelRegistryMirrorWire>;
 	invalidateCommandConfigs: RpcMethod<[provider?: string], void>;
 	/**
-	 * Sync: a worker's cooldown write, with its kind (`walkOnly`). Main keeps the one record, the cooldown of a
-	 * route that stands, sends it to every mirror, and answers with it, which the worker's mirror keeps at once.
+	 * Sync: a worker's cooldown write, with its kind (`walkOnly`) and the serving route it holds when it holds one
+	 * row of the name alone (`routeKey`). Main keeps the one record, the cooldown of a route that stands, sends it
+	 * to every mirror, and answers with it, which the worker's mirror keeps at once.
 	 */
-	suppressSelector: RpcMethod<[selector: string, untilMs: number, cause?: string, walkOnly?: true], SelectorCooldown>;
+	suppressSelector: RpcMethod<
+		[selector: string, untilMs: number, cause?: string, walkOnly?: true, routeKey?: string],
+		SelectorCooldown
+	>;
 	clearSuppressedSelectors: RpcMethod<[], void>;
 	commandKeyRetryAfterMs: RpcMethod<[provider: string], number | undefined>;
 	refresh: RpcMethod<[strategy: ModelRefreshStrategy, options?: ModelRegistryRefreshOptions], void>;

@@ -100,7 +100,7 @@ function workerProxyOf(main: AgentRegistry, calls: string[] = []): RemoteAgentRe
 	return new RemoteAgentRegistry(remote);
 }
 
-/** Counts the listings of `dir`: one per roster scan that reaches it. */
+/** Counts the listings of `dir`: one per roster scan that reaches it, and one per uncached check of its transcripts. */
 function countListings(dir: string): { count(): number; restore(): void } {
 	let listings = 0;
 	const real = FileSessionStorage.prototype.listFilesSync;
@@ -248,7 +248,9 @@ describe("a subagent worker's roster", () => {
 			expect((await router.resolve(url, context)).content).toBe("foreign output");
 			const initial = { revision: settledRosterRevision(main, root), listings: listings.count() };
 			expect(initial.revision).toBeDefined();
-			expect(initial.listings).toBe(1);
+			// One roster scan, and one check that the caller's tree has no Worker
+			// of its own before another root's output answers. Nothing re-lists below.
+			expect(initial.listings).toBe(2);
 
 			using worker = workerProxyOf(main);
 			const workerStorage = new FileSessionStorage();

@@ -15,6 +15,8 @@ interface CostCtxOptions {
 	/** Task-result portion of `cost`. */
 	subagentCost?: number;
 	subagentTreeCost?: number;
+	/** The tree total misses workers not read yet. */
+	subagentTreePartial?: boolean;
 	advisorCost?: number;
 	model?: Model;
 	now?: Date;
@@ -37,6 +39,7 @@ function costCtx(options: CostCtxOptions): SegmentContext {
 			tokensPerSecond: null,
 		},
 		subagentTreeCost: options.subagentTreeCost,
+		subagentTreePartial: options.subagentTreePartial,
 		session: {
 			state: { model: options.model },
 			getAdvisorCost: () => options.advisorCost ?? 0,
@@ -134,7 +137,7 @@ describe("cost status-line segment", () => {
 		expect(render({ cost: 0.5, subagentCost: 0.12 })).toBe("$0.38 (+0.12)");
 		// The tree total (grandchildren, running/async agents) wins when larger.
 		expect(render({ cost: 0.5, subagentCost: 0.12, subagentTreeCost: 0.4 })).toBe("$0.38 (+0.40)");
-		// A lagging tree total (roster not hydrated yet) never drops below task results.
+		// A tree total lagging behind the task results never drops below them.
 		expect(render({ cost: 0.5, subagentCost: 0.12, subagentTreeCost: 0.05 })).toBe("$0.38 (+0.12)");
 		// Subscription spend keeps the icon only on the session's own amount.
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
@@ -143,6 +146,31 @@ describe("cost status-line segment", () => {
 		);
 		// No subagent spend: no suffix.
 		expect(render({ cost: 0.38 })).toBe("$0.38");
+	});
+
+	it("labels the subagent spend partial while workers from before this process are not read", () => {
+		const noop = () => {};
+		const render = (options: Partial<CostCtxOptions>) =>
+			stripVTControlCharacters(
+				renderSegment("cost", costCtx({ onAdvisorSubscriptionProbe: noop, ...options })).content,
+			);
+
+		// A resume: the root's own spend, then its task results' worker spend, labelled.
+		expect(render({ cost: 3, subagentCost: 2.25, subagentTreePartial: true })).toBe("$0.75 (+2.25 partial)");
+		// A larger tree total known so far still wins over the task results, and is still partial.
+		expect(render({ cost: 3, subagentCost: 2.25, subagentTreeCost: 4, subagentTreePartial: true })).toBe(
+			"$0.75 (+4.00 partial)",
+		);
+		// No worker spend known: the zero is what is known, labelled.
+		expect(render({ cost: 0.75, subagentTreePartial: true })).toBe("$0.75 (+0.00 partial)");
+		// With no spend at all, the label still shows.
+		expect(render({ cost: 0, subagentTreePartial: true })).toBe("$0.00 (+0.00 partial)");
+		// Not partial and nothing spent: nothing to show.
+		expect(render({ cost: 0 })).toBe("");
+		// A known tree: no label.
+		expect(render({ cost: 3, subagentCost: 2.25, subagentTreeCost: 15, subagentTreePartial: false })).toBe(
+			"$0.75 (+15.00)",
+		);
 	});
 
 	it("never repeats a billing unit symbol across session and advisor spend", () => {

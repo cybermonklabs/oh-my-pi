@@ -12,6 +12,8 @@ export interface BillingSummaryOptions {
 	readonly pricingPeriod?: "peak" | "off-peak";
 	/** Subagent-tree spend, rendered `(+…)` after the session's own spend; `cost` excludes it. */
 	readonly subagentCost?: number;
+	/** `subagentCost` misses agents not read yet: rendered `(+… partial)`, also when it is 0 (`(+0.00 partial)`). */
+	readonly subagentCostPartial?: boolean;
 	readonly advisor?: {
 		readonly cost: number;
 		readonly usingSubscription: boolean;
@@ -60,9 +62,11 @@ export function formatBillingSummary(options: BillingSummaryOptions, uiTheme: Th
 	const premiumRequests = normalizePremiumRequests(options.premiumRequests);
 	const advisorCost = options.advisor?.cost ?? 0;
 	const subagentCost = options.subagentCost ?? 0;
+	// A partial worker spend shows even at zero: the zero is what is known, not the total.
+	const showSubagent = subagentCost > 0 || options.subagentCostPartial === true;
 	if (
 		!options.cost &&
-		!subagentCost &&
+		!showSubagent &&
 		!advisorCost &&
 		!options.usingSubscription &&
 		!premiumRequests &&
@@ -74,7 +78,7 @@ export function formatBillingSummary(options: BillingSummaryOptions, uiTheme: Th
 	const parts: string[] = [];
 	let shownUnit: BillingUnit | undefined;
 	const primaryUnit: BillingUnit = options.usingSubscription ? "subscription" : "metered";
-	if (options.cost || options.pricingPeriod || subagentCost) {
+	if (options.cost || options.pricingPeriod || showSubagent) {
 		parts.push(formatSpend(options.cost, options.usingSubscription, options.fractionDigits, uiTheme, true));
 		shownUnit = primaryUnit;
 	} else if (options.usingSubscription) {
@@ -84,7 +88,9 @@ export function formatBillingSummary(options: BillingSummaryOptions, uiTheme: Th
 		shownUnit = primaryUnit;
 	}
 	// Always follows the primary spend, which already carries the unit.
-	if (subagentCost) parts.push(`(+${subagentCost.toFixed(options.fractionDigits)})`);
+	if (showSubagent) {
+		parts.push(`(+${subagentCost.toFixed(options.fractionDigits)}${options.subagentCostPartial ? " partial" : ""})`);
+	}
 	if (options.pricingPeriod) parts.push(options.pricingPeriod === "peak" ? "↑" : "↓");
 	if (premiumRequests) parts.push(`★ ${formatNumber(premiumRequests)}`);
 	if (advisorCost && options.advisor) {

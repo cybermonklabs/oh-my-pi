@@ -189,9 +189,11 @@ function recordingPostgres(sent: Sent[], server: FakeServer = {}): SqlSessionSto
 		if (sql.includes("RETURNING holder")) return values?.includes(OTHER_ID) ? [] : [{ holder: "fake" }];
 		if (sql.startsWith("SELECT host, pid,")) return [{ host: "elsewhere", pid: 1, stale: 0 }];
 		// No other holder's fresh lease of a session the store did not claim; its own row of one it did.
-		if (sql.startsWith("SELECT holder FROM") && sql.includes(" AND holder <> ")) return [];
+		if (sql.startsWith("SELECT holder FROM") && sql.includes(" AND NOT substr(holder, 1, 16) = ")) return [];
 		if (sql.startsWith("SELECT holder FROM")) return [{ holder: "fake" }];
 		if (sql.includes("SET heartbeat_at = ")) return [{ session_id: ID }];
+		// The heartbeat's read beside its update, in the same one query: the rows its claims still hold.
+		if (sql.startsWith(`SELECT session_id FROM "public".${LEASE_TABLE} `)) return [{ session_id: ID }];
 		if (sql.endsWith("RETURNING path")) return [{ path: "renamed" }];
 		// The index load: each session's path, time and size.
 		if (sql.startsWith("SELECT path, mtime_ms, byte_len")) {
@@ -307,6 +309,9 @@ describe("SqlSessionStorage on PostgreSQL, without a server", () => {
 		await storage.refresh();
 		// A store on tables that lack their columns and the lease index adds them.
 		await SqlSessionStorage.create({ client: recordingPostgres(sent, { empty: true }), claims: true });
+		const unclaimedWriter = storage.openWriter(file);
+		await unclaimedWriter.append('{"type":"append without a claim"}\n');
+		await unclaimedWriter.close();
 		const release = await storage.acquireSessionClaim?.(ID, file);
 		expect(release).toBeFunction();
 		await storage.writeText(file, transcript(ID, "full write"));
@@ -347,7 +352,7 @@ describe("SqlSessionStorage on PostgreSQL, without a server", () => {
 			/^SELECT 'trigger' AS kind/,
 			/RETURNING holder$/,
 			/^SELECT holder FROM \S+ WHERE session_id = \$1 AND holder = \$2 FOR SHARE$/,
-			/^SELECT holder FROM \S+ WHERE session_id = \$1 AND holder <> \$2 AND NOT \(heartbeat_at < .* OR heartbeat_at > /,
+			/^SELECT holder FROM \S+ WHERE session_id = \$1 AND NOT substr\(holder, 1, 16\) = \$2 AND NOT \(heartbeat_at < .* OR heartbeat_at > /,
 			/SET heartbeat_at = /,
 			/^SELECT host, pid,/,
 			/^DELETE FROM \S+ WHERE session_id = /,
@@ -363,26 +368,27 @@ describe("SqlSessionStorage on PostgreSQL, without a server", () => {
 		];
 		expect(kinds.filter(kind => !sent.some(statement => kind.test(statement.sql))).map(String)).toEqual([]);
 		expect(unlockedStatements(sent, CLAIM_OPENINGS)).toEqual([]);
-		// The holder token is a bound parameter: every comparison with it names a placeholder, but in an append's
-		// first round trip, a simple query that binds no value, where it comes after the opening as a literal of its
-		// own form, 32 lower-case hex digits.
-		const holderLiteral = /\bholder\s*(?:=|<>)\s*'/;
-		expect(
-			sent
-				.filter(statement => /\bholder\s*(?:=|<>)\s*(?![\s$']|excluded\.holder\b)/.test(statement.sql))
-				.map(s => s.sql),
-		).toEqual([]);
-		expect(
-			sent
-				.filter(statement => holderLiteral.test(statement.sql))
-				.filter(
-					statement =>
-						!opensAppend(statement.sql) || /\bholder\s*(?:=|<>)\s*'(?![0-9a-f]{32}')/.test(statement.sql),
-				)
-				.map(s => s.sql),
-		).toEqual([]);
-		expect(sent.some(statement => statement.sql.includes(" AND holder = $"))).toBe(true);
-		expect(sent.some(statement => opensAppend(statement.sql) && holderLiteral.test(statement.sql))).toBe(true);
+		// Only the simple-query append opening can embed a token literal. Its fence uses either the acquisition's
+		// 32-digit holder or the store's 16-digit prefix.
+		for (const [comparison, literal, parameter] of [
+			[/\bholder\s*(?:=|<>)\s*([^\s,;]+)/g, /^'[0-9a-f]{32}'$/, /^(?:\$\d+|excluded\.holder)$/],
+			[/\bsubstr\((?:\S+\.)?holder,\s*1,\s*16\)\s*=\s*([^\s,;]+)/g, /^'[0-9a-f]{16}'$/, /^\$\d+$/],
+		] as const) {
+			const comparisons = sent.flatMap(statement =>
+				Array.from(statement.sql.matchAll(comparison), ([, value]) => ({ statement, value })),
+			);
+			expect(
+				comparisons
+					.filter(
+						({ statement, value }) =>
+							!parameter.test(value) &&
+							!(literal.test(value) && opensAppend(statement.sql) && statement.values === undefined),
+					)
+					.map(({ statement }) => statement.sql),
+			).toEqual([]);
+			expect(comparisons.some(({ value }) => /^\$\d+$/.test(value))).toBe(true);
+			expect(comparisons.some(({ value }) => literal.test(value))).toBe(true);
+		}
 	});
 
 	it("sends each data read in a read transaction of its own: the read opening, the read, then COMMIT", async () => {
@@ -651,8 +657,9 @@ describe.skipIf(!pgUrl)("OMP_SESSION_SQL_CREATE_TABLE on PostgreSQL", () => {
  * `COMMIT` or `ROLLBACK` that ended one and before the next; and an opening
  * sent inside a transaction. Each opening locks `search_path` to
  * `pg_catalog, pg_temp`; an append's first round trip begins with one, then
- * the read-only read, in the same simple query. Tracked per connection, in
- * the order sent.
+ * the read-only read, in the same simple query, and a one-shot (the lease
+ * heartbeat) also ends there, with its own `COMMIT` as that query's last
+ * statement. Tracked per connection, in the order sent.
  */
 function unlockedOnTheWire(record: WireRecord, openings: ReadonlySet<string>): string[] {
 	const problems: string[] = [];
@@ -667,7 +674,7 @@ function unlockedOnTheWire(record: WireRecord, openings: ReadonlySet<string>): s
 		const text = sql.trim();
 		if (begins(text)) {
 			if (open.get(connection)) problems.push(`connection ${connection} (${protocol}), an opening in a transaction`);
-			open.set(connection, true);
+			open.set(connection, !/; COMMIT$/i.test(text));
 		} else if (!open.get(connection)) {
 			problems.push(`connection ${connection} (${protocol}), outside a transaction: ${text}`);
 		} else if (/^(COMMIT|ROLLBACK)$/i.test(text)) {
@@ -758,7 +765,7 @@ function startUpLocks(sent: readonly SentStatement[]): { locks: number; creates:
 
 describe.skipIf(!pgUrl)("SqlSessionStorage start-up on PostgreSQL", () => {
 	// Every store start-up on a database queues on one advisory lock; a busy database makes each turn there slow.
-	it("takes the database-wide start-up lock once to make missing tables, and not at all on tables that exist", async () => {
+	it("takes the database-wide start-up lock twice to make missing tables, and not at all on tables that exist", async () => {
 		await using db = await openLeaseDb("postgres", pgUrl ?? "");
 		const first: SentStatement[] = [];
 		await db.open({ wrap: client => recordingClient(client, first) });
@@ -766,9 +773,12 @@ describe.skipIf(!pgUrl)("SqlSessionStorage start-up on PostgreSQL", () => {
 		await db.open({ wrap: client => recordingClient(client, again) });
 
 		expect({ first: startUpLocks(first), again: startUpLocks(again) }).toEqual({
-			// Six tables, the session and parts path indexes, the reference and lease indexes,
-			// and the id table's two indexes (on session_id and on path COLLATE "C").
-			first: { locks: 1, creates: 12 },
+			// Seven tables (the spend table among them), the session and parts path indexes, the reference and lease
+			// indexes, and the id table's two indexes (on session_id and on path COLLATE "C"), in one locked
+			// transaction; then the kept table's own CREATE in a second, carrying its own `SET LOCAL` bounds and not
+			// taking the other tables' DDL down with it (see #makeKeptTable). PostgreSQL does not reserve a connection
+			// for the kept open; MySQL does. A database that has them all takes neither lock.
+			first: { locks: 2, creates: 14 },
 			again: { locks: 0, creates: 0 },
 		});
 	});
@@ -898,6 +908,48 @@ describe.skipIf(!pgUrl)("SqlSessionStorage on PostgreSQL against planted objects
 			}
 		});
 	}
+
+	// The audit reads every index entry's operator class and collation, over the six required tables as over the
+	// kept one, and refuses an entry whose class is in another schema — a planter cannot make one in
+	// `pg_catalog`. The namespace alone is the test, so a built-in non-default class a DBA might add, like
+	// `text_pattern_ops` for `LIKE 'prefix%'` on `path`, runs PostgreSQL's own code and is accepted: the store
+	// still opens. An earlier shape refused `text_pattern_ops` too and hard-failed a legitimate deployment.
+	it("opens with a built-in text_pattern_ops index on a store table, and refuses one of another schema's class", async () => {
+		await using db = await openLeaseDb("postgres", pgUrl ?? "");
+		await db.open({ claims: false });
+		const opens = async (): Promise<string> => {
+			const client = new SQL(db.dsn);
+			try {
+				return await SqlSessionStorage.create({
+					client,
+					table: db.table,
+					leaseTable: db.leaseTable,
+					claims: false,
+				}).then(
+					() => "opened",
+					(err: unknown) => String(err),
+				);
+			} finally {
+				await client.end();
+			}
+		};
+		try {
+			await db.sql(`CREATE INDEX ${db.table}_tpo ON ${db.table} (path text_pattern_ops)`);
+			expect(await opens()).toBe("opened");
+
+			await db.sql(
+				`CREATE OPERATOR CLASS ${db.table}_ops FOR TYPE text USING btree AS ` +
+					"OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, " +
+					"FUNCTION 1 bttextcmp(text, text)",
+			);
+			await db.sql(`CREATE INDEX ${db.table}_plant ON ${db.table} (path ${db.table}_ops)`);
+			expect(await opens()).toContain(`${db.table}_plant on an operator class`);
+		} finally {
+			await db.sql(`DROP INDEX IF EXISTS ${db.table}_plant`);
+			await db.sql(`DROP OPERATOR CLASS IF EXISTS ${db.table}_ops USING btree`);
+			await db.sql(`DROP INDEX IF EXISTS ${db.table}_tpo`);
+		}
+	});
 
 	it("reads a session whose path holds quotes, backslashes, dollar quotes and placeholders", async () => {
 		await using db = await openLeaseDb("postgres", pgUrl ?? "");

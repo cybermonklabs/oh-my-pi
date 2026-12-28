@@ -794,8 +794,9 @@ function costSummary(ctx: SegmentContext): string | undefined {
 	const { cost, premiumRequests } = ctx.usageStats;
 	// `cost` folds in completed task results; show the session's own spend and
 	// the subagent tree separately. The hub-projected tree total also covers
-	// grandchildren and running/async agents, but it lags persisted-roster
-	// hydration after resume, so the task-result sum is its floor.
+	// grandchildren and running/async agents, but a resumed session's agents from
+	// before this process count only once the Agent Hub has read them, so the
+	// task-result sum is its floor and the host labels the total partial until then.
 	const taskResultCost = ctx.usageStats.subagentCost ?? 0;
 	const ownCost = Math.max(0, cost - taskResultCost);
 	const subagentCost = Math.max(ctx.subagentTreeCost ?? 0, taskResultCost);
@@ -815,6 +816,7 @@ function costSummary(ctx: SegmentContext): string | undefined {
 		{
 			cost: ownCost,
 			subagentCost,
+			subagentCostPartial: ctx.subagentTreePartial,
 			usingSubscription,
 			premiumRequests,
 			fractionDigits: 2,

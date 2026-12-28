@@ -768,6 +768,19 @@ export const cfgRetryMaxDelayMs = register({
 	},
 });
 
+export const cfgRetryRetryAfterTotalWaitMs = register({
+	id: "retry.retryAfterTotalWaitMs",
+	type: "number",
+	default: 20 * 60 * 1000,
+	ui: {
+		tab: "model",
+		group: "Retry & Fallback",
+		label: "Retry-Later Total Wait",
+		description:
+			"How long one turn may go on waiting out provider errors that ask to be retried later — a rate limit (an HTTP 429 that is not a usage limit), or any failure whose response stated a wait. Such a failure keeps retrying after retry.maxRetries is spent, and the turn ends with the provider's error once it has slept this long in total over them, summed over the waits it took, so a slow provider request or a wall-clock change spends none of it. The time already slept is what counts, so the last wait can carry the total past this; what bounds one wait is retry.maxDelayMs. 0 disables the bound, and the turn waits the rate limit out however long it lasts.",
+	},
+});
+
 export const cfgRetryWaitForUsageReset = register({
 	id: "retry.waitForUsageReset",
 	type: "boolean",
@@ -966,6 +979,7 @@ export const cfgRetry = combine({
 	baseDelayMs: cfgRetryBaseDelayMs,
 	maxDelayMs: cfgRetryMaxDelayMs,
 	waitForUsageReset: cfgRetryWaitForUsageReset,
+	retryAfterTotalWaitMs: cfgRetryRetryAfterTotalWaitMs,
 	modelFallback: cfgRetryModelFallback,
 	fallbackOn: cfgRetryFallbackOn,
 	rateLimitWalksChain: cfgRetryRateLimitWalksChain,

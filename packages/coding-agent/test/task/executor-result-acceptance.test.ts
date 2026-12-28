@@ -194,6 +194,9 @@ function createHarness(options?: { hangPrompt?: boolean; asyncJobManager?: Async
 		holdIrcWakes: () => () => {},
 		subscribeRunState: () => () => {},
 		isParentIrcSteer: (message: AgentMessage) => parentSteers.has(message),
+		// As IrcBridge: a steer carries the sender's session instance only when its IRC message named
+		// one (`IrcMessage.fromInstance`). The steers below are emitted without one.
+		parentIrcSteerInstance: () => undefined,
 		asyncJobManager: options?.asyncJobManager,
 	};
 	return {
@@ -910,11 +913,18 @@ describe("runSubprocess result acceptance", () => {
 	async function peerWakeRelay(turn: (harness: SessionHarness) => void): Promise<string | undefined> {
 		const harness = createHarness();
 		const registry = AgentRegistry.global();
+		// The session instance the peer's message came from. `IrcBridge` copies it into the
+		// `irc:incoming` record when the send carried one (`IrcMessage.fromInstance`), which the bus
+		// takes from the send itself or, failing that, from the sender's registry record; a send with
+		// neither an explicit sender instance nor a registered sender has none. The wake relay answers
+		// that instance alone, so a record naming none is answered by nobody.
+		const peerInstance = "OtherAgent-instance";
 		registry.register({
 			id: "OtherAgent",
 			displayName: "OtherAgent",
 			kind: "sub",
 			session: createHarness().session,
+			instanceId: peerInstance,
 			status: "running",
 		});
 		registry.register({
@@ -935,7 +945,7 @@ describe("runSubprocess result acceptance", () => {
 				customType: "irc:incoming",
 				content: "is line 42 fine?",
 				display: false,
-				details: { id: "msg-peer", from: "OtherAgent", message: "is line 42 fine?" },
+				details: { id: "msg-peer", from: "OtherAgent", message: "is line 42 fine?", fromInstance: peerInstance },
 				attribution: "agent",
 				timestamp: Date.now(),
 			} as unknown as AgentMessage,

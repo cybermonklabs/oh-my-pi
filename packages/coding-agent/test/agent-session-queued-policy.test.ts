@@ -117,6 +117,7 @@ describe("queued user delivery policy", () => {
 		// Only credential lookup is needed, and a model list for a manual compaction to read; requests use the local
 		// scripted provider.
 		const registry = {
+			find: () => undefined,
 			getApiKey: async () => "test-key",
 			getAvailable: () => [],
 			selectorSuppression: () => undefined,

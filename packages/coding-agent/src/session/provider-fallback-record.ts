@@ -46,6 +46,12 @@ interface NewestRecord {
  * stays with the provider state that learned it, through such a read too, and no record holds it
  * ({@link outlivesProviderState}).
  */
+/** What {@link ProviderFallbackRecord.captureRead} takes: opaque to callers. */
+export interface ProviderFallbackRead {
+	readonly takenRevision: number | undefined;
+	readonly newest: unknown;
+}
+
 export class ProviderFallbackRecord {
 	readonly #host: ProviderFallbackRecordHost;
 	/** {@link SessionManager.loadRevision} of the read whose newest record the provider state took in. */
@@ -76,6 +82,17 @@ export class ProviderFallbackRecord {
 	/** The provider state was closed with the session it held: the next {@link sync} takes the newest record in. */
 	forget(): void {
 		this.#takenRevision = undefined;
+	}
+
+	/** The read the provider state took in, for a transition that sets the provider state aside and may roll back. */
+	captureRead(): ProviderFallbackRead {
+		return { takenRevision: this.#takenRevision, newest: this.#newest };
+	}
+
+	/** Put back a read {@link captureRead} took, with the provider state it described. */
+	restoreRead(read: ProviderFallbackRead): void {
+		this.#takenRevision = read.takenRevision;
+		this.#newest = read.newest as NewestRecord | undefined;
 	}
 
 	/** The newest record on any branch of the session's entries, read again for another session id or read. */

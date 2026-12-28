@@ -26,8 +26,8 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isEnoent, logger, postmortem, untilAborted } from "@oh-my-pi/pi-utils";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
-import type { AgentSessionDisposeOptions, OwnedJobsEnd } from "../session/agent-session-types";
-import { isSameJournalFile, sessionJournalLiveness } from "../session/session-storage";
+import type { AgentSessionDisposeOptions, OwnedJobsEnd, SessionFinalUsage } from "../session/agent-session-types";
+import { sessionJournalLiveness } from "../session/session-storage";
 import { trackLateCleanup } from "../utils/late-cleanup";
 import {
 	type AgentRef,
@@ -37,11 +37,17 @@ import {
 	type AgentRegistryApi,
 	MAIN_AGENT_ID,
 	type RegistryEvent,
+	refInstanceId,
 	refSessionStorage,
 } from "./agent-registry";
 import { defaultSessionStorage, FileSessionStorage, type SessionStorage } from "../session/session-storage";
 import { getAgentTombstonePath } from "./agent-tombstone";
-import { type LiveJournalHolder, liveJournalRefusal, suppressedTranscriptNote } from "./persisted-agents";
+import {
+	bindRunningJournalName,
+	type LiveJournalHolder,
+	liveJournalRefusal,
+	suppressedTranscriptNote,
+} from "./persisted-agents";
 
 /** Recreates a parked session. When `wait` aborts, the lifecycle no longer needs the worker held for its reply. */
 export type AgentReviver = (expected: AgentRef, wait?: AbortSignal) => Promise<AgentSessionHandle>;
@@ -58,6 +64,15 @@ export interface LiveAgentTarget {
 	agentId: string;
 	/** Whether getting there rebuilt a parked transcript into a new session. */
 	revived: boolean;
+}
+
+/** Options of {@link AgentLifecycleApi.ensureLiveTarget}. */
+export interface LiveTargetOptions {
+	/**
+	 * Session-instance id the request is addressed to (an IRC send's `toInstance`). A parked or killed record
+	 * whose id differs is not reopened or revived: the request fails, having touched nothing.
+	 */
+	instanceId?: string;
 }
 
 /**
@@ -317,8 +332,11 @@ export interface AgentLifecycleApi {
 	park(id: string): Promise<void>;
 	/** Return the live session, reviving it if parked or killed (with `coldRevive` over the global factory when given). */
 	ensureLive(id: string, coldRevive?: ColdReviveOptions): Promise<AgentSessionHandle>;
-	/** {@link ensureLive}, with the id the request reached and whether a transcript was rebuilt. */
-	ensureLiveTarget(id: string, coldRevive?: ColdReviveOptions): Promise<LiveAgentTarget>;
+	/**
+	 * {@link ensureLive}, with the id the request reached and whether a transcript was rebuilt; with
+	 * `options.instanceId`, only for the record of that session instance.
+	 */
+	ensureLiveTarget(id: string, coldRevive?: ColdReviveOptions, options?: LiveTargetOptions): Promise<LiveAgentTarget>;
 	/** Dispose if live and drop timers; `tombstone` keeps a terminal `aborted` row. */
 	release(id: string, expected?: AgentRefExpectation, options?: AgentReleaseOptions): Promise<boolean>;
 	/** Tear down every adopted agent at the process exit, as `options` says. */
@@ -661,13 +679,24 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 				this.#registry.detachSession(id, ref);
 				this.#registry.setStatus(id, "parked", ref);
 
+				// The run's final spend, as the dispose hands it off once the run drained (never on a drain deadline). A
+				// session bridged from another thread carries it back in its dispose's reply.
+				let finalCost: number | undefined;
+				const onFinalUsage = (usage: SessionFinalUsage) => {
+					finalCost = usage.cost - usage.subagentCost;
+				};
 				try {
 					// A park happens while the process runs: it stops the agent's own jobs, so
 					// their subagents end stopped and stay revivable, and `omp --restore` leaves
 					// them. Only the process teardown cuts them off.
-					await session.dispose({ ownedJobsEnd: "stop" }, this.#teardown.signal);
+					await session.dispose({ ownedJobsEnd: "stop", onFinalUsage }, this.#teardown.signal);
 				} catch (error) {
 					logger.warn("AgentLifecycleManager.park: session dispose failed", { id, error: String(error) });
+					finalCost = undefined;
+				}
+				// The registry settles the run (settleRunCost) only with that spend.
+				if (finalCost !== undefined && Number.isFinite(finalCost) && finalCost >= 0) {
+					this.#registry.settleRunCost(id, finalCost, ref);
 				}
 			} finally {
 				// Only clear if we are still the in-flight entry: a later park replaces
@@ -738,7 +767,11 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	 * delivery needs the id that actually received it and whether a transcript
 	 * was rebuilt to get there.
 	 */
-	async ensureLiveTarget(id: string, coldRevive?: ColdReviveOptions): Promise<LiveAgentTarget> {
+	async ensureLiveTarget(
+		id: string,
+		coldRevive?: ColdReviveOptions,
+		options?: LiveTargetOptions,
+	): Promise<LiveAgentTarget> {
 		const expectedFile = coldRevive?.expectedSessionFile;
 		if (expectedFile !== undefined) this.#assertRestoreTarget(id, this.#registry.get(id), expectedFile);
 		const park = this.#parks.get(id);
@@ -771,6 +804,15 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 					`Unknown agent "${id}" — it was never registered or has been released. If a transcript exists, read history://${id}.`,
 			);
 		}
+		if (
+			options?.instanceId !== undefined &&
+			(ref.status === "aborted" || !ref.session) &&
+			refInstanceId(ref) !== options.instanceId
+		) {
+			throw new Error(
+				`"${id}" is no longer the agent session this request was addressed to; nothing was reopened or revived.`,
+			);
+		}
 		// A release is disposing the agent's session: hand out nothing meanwhile. A kill keeps its row,
 		// `aborted`, and the agent can be reopened once the kill ends; any other release unregisters it.
 		if (this.#releasing.has(ref)) {
@@ -795,7 +837,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		// agent loop on a running session.
 		if (ref.sessionFile) {
 			const holder = sessionJournalLiveness(ref.sessionFile);
-			if (holder !== "free") return this.#liveJournalTarget(ref.id, ref.sessionFile, holder);
+			if (holder !== "free") return this.#liveJournalTarget(ref.id, ref.sessionFile, holder, options?.instanceId);
 		}
 		const revival = this.#resolveAndRevive(id, ref, coldRevive);
 		const pending: RevivingAgent = { ref, promise: revival };
@@ -822,17 +864,28 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	 * different file), has no local session to hand back; say what holds it
 	 * instead of forking the agent.
 	 */
-	#liveJournalTarget(id: string, sessionFile: string, holder: LiveJournalHolder): LiveAgentTarget {
-		if (holder === "here") {
-			for (const live of this.#registry.list()) {
-				if (live.id === id || !live.session || !live.sessionFile) continue;
-				if (!isSameJournalFile(live.sessionFile, sessionFile)) continue;
-				const stale = this.#registry.get(id);
-				if (stale && !stale.session && stale.sessionFile === sessionFile) this.#registry.unregister(id, stale);
-				this.#registry.bindLiveName(id, live.id, live.sessionFile);
-				logger.debug("Resolved a live session's transcript to the agent running it", { id, agentId: live.id });
-				return { session: live.session, agentId: live.id, revived: false };
+	#liveJournalTarget(
+		id: string,
+		sessionFile: string,
+		holder: LiveJournalHolder,
+		expectedInstance?: string,
+	): LiveAgentTarget {
+		const live = bindRunningJournalName(this.#registry, id, sessionFile, holder);
+		if (live?.session) {
+			// The send was addressed to one session instance (its `toInstance`, captured where the send started).
+			// The pane now running this journal is a different instance, so it is not the endpoint the send was
+			// addressed to: refuse rather than redirect the body to whoever took the journal after the send. The
+			// name is still repaired to the live agent above; only this one delivery is refused.
+			if (expectedInstance !== undefined) {
+				const liveInstance = live.session.instanceId ?? refInstanceId(live);
+				if (liveInstance !== expectedInstance) {
+					throw new Error(
+						`"${id}" is no longer the agent session this request was addressed to; nothing was reopened or revived.`,
+					);
+				}
 			}
+			logger.debug("Resolved a live session's transcript to the agent running it", { id, agentId: live.id });
+			return { session: live.session, agentId: live.id, revived: false };
 		}
 		throw new Error(liveJournalRefusal(id, sessionFile, holder));
 	}

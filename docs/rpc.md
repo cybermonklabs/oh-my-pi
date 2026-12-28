@@ -31,7 +31,7 @@ Behavior notes:
 - The process claims stdin before extension discovery, then parses it one non-empty JSONL line at a time. Malformed JSON emits a recoverable `command: "parse"` failure and does not terminate the loop.
 - At startup it writes a `ready` frame before processing commands. The frame advertises supported protocol versions and transport limits.
 - Extension startup (`session_start`) runs after `ready`. Every frame is dispatched as it arrives, so a command sent during startup is answered while startup still runs (a malformed line still gets its `parse` failure at once). A frame that starts a turn, changes the session, changes goal state, or drives the live voice session — `prompt`, `steer`, `follow_up`, `abort_and_prompt`, `new_session`, `switch_session`, `branch`, `fork`, `open_session`, `compact`, `navigate_tree`, `handoff`, `live_start`, `live_connect`, `live_stop`, `live_mute`, and `goal` with any op but `get` — waits for startup to finish. Startup finishes once the `session_start` and `resources_discover` handlers have returned, goal state is reconciled and the first `available_commands_update` is written. It does not wait for a turn that one of those handlers started, so a waiting frame runs while that turn still streams: a `prompt` without `streamingBehavior` then fails as on any streaming turn (see [While streaming](#while-streaming)), and a `steer` goes into that turn. All four live frames wait, and the ones read while startup ran resume in the order they were read: a `live_stop` sent during startup stops the `live_start` sent before it, and a `live_start` sent after a `live_stop` is the request that survives. What orders them is that all four are dispatched off the serial queue, so each begins its wait for startup as it is read, and the four resume in that order when startup ends. Every waiting frame except those four is ordered with the other commands and keeps the place it arrived in; the four live frames take no place in the serial queue at all — after startup as well as during it, so a `live_stop` or `live_mute` sent at any time is answered without waiting behind the commands queued ahead of it. Of the waiting frames, only the four user-input ones and `new_session`, `switch_session`, `branch`, `fork`, `open_session` and `navigate_tree` are numbered as they are read, and only a numbered frame can be withdrawn by an `abort`, `abort_and_prompt` or `abort_and_restore_queue` read after it. An `abort` sent after one of the four user-input frames withdraws it; after an `abort_and_prompt` it withdraws the prompt half only, while the abort half still runs and the frame still answers success. An `abort`, `abort_and_prompt` or `abort_and_restore_queue` read while a waiting `new_session`, `switch_session`, `fork` or `navigate_tree` is still held withdraws that frame too: when startup finishes it is answered `cancelled` instead of running. The withdrawal covers exactly the frames read while startup ran, including one that comes to its turn only after startup because another held frame was ahead of it; a `new_session`, `switch_session`, `fork` or `navigate_tree` read after startup always runs, whatever abort follows it. `branch` and `open_session` are not withdrawn, because their answers carry the branch text and the opened session's id besides `cancelled`; they run when startup finishes, as do the held frames with no cancelled answer at all — `compact`, `handoff`, `goal`, and the four live frames — whether or not an `abort` followed them. A command the dispatcher serializes behind one of the waiting frames it runs inline — `abort_and_prompt`, `new_session`, `switch_session`, `branch`, `fork`, `open_session`, `compact`, `navigate_tree`, `handoff`, and a `goal` that changes goal state — waits with it, while a command sent behind a waiting `prompt`, `steer`, `follow_up`, `live_start`, `live_connect`, `live_stop` or `live_mute` is answered at once, because those seven are dispatched in the background. `set_ask_dialog` is ordered with every other command rather than answered out of band, so a host that wants the ask dialog for a prompt sends it before that prompt. An `extension_ui_response` still reaches the dialog a startup handler awaits; if stdin closes during startup, dialogs the extension awaits are rejected so startup can finish.
-- When stdin closes, pending extension UI, host-tool, and host-URI requests are rejected; accepted commands are drained, the session is disposed, pending stdout is delivered, and normal shutdown exits with code `0`. A session-persistence failure still latched at disposal exits with code `1` after delivering its `notice` frame.
+- When stdin closes, pending extension UI, host-tool, and host-URI requests are rejected; accepted commands are drained, the session is disposed, pending stdout is delivered, and normal shutdown exits with code `0`. A session-persistence failure still latched at disposal exits with code `1` after delivering its `notice` frame. Closing stdin cancels every `compact` and `handoff` the client sent, direct or slash, before it commits (see [Prompt/Queue Concurrency and Ordering](#promptqueue-concurrency-and-ordering)); ordinary commands sent before the close still run, in order.
 - Responses/events are written as one JSON object per line.
 
 ## Transport and Framing
@@ -193,7 +193,13 @@ Important edge behavior from runtime:
 
 `compact` answers with the `CompactionResult` once the compaction ends. Progress
 arrives as `manual_compaction_start` and `manual_compaction_end` events (see
-[Progress events](#progress-events)).
+[Progress events](#progress-events)). While another manual compaction or
+handoff holds the session (for `handoff`, also while an automatic compaction
+runs; `compact` stops an automatic one instead), `compact` and `handoff` fail at
+once with an error that names it (`Compaction already in progress`,
+`A handoff is already in progress`); a `/compact` or `/handoff` prompt reports
+the same in a `command_output` frame instead, ending with
+`; try /compact again when it ends.` (or `/handoff`), and is not a failure.
 
 ### Cache warming
 
@@ -1358,7 +1364,28 @@ running.
 `prompt`, `steer`, `follow_up` and `steer_subagent` start in queue order but
 await admission in the background, and `dictation_start` likewise answers only
 once recording has started, so their responses may also arrive after later
-commands'.
+commands'. `compact` and `handoff` run in queue order like other commands, so
+every frame behind them waits for their answer. An `abort`,
+`abort_and_prompt` or `abort_and_restore_queue` read after one of them stops
+its pass as soon as it is read (or, if it was read while the pass still
+waited, before the pass starts), and the pass answers as cancelled in its own
+place; the abort frame itself still runs in its own place. An abort read while
+startup still runs stops nothing, as startup's own rule says.
+`abort_and_restore_queue` still takes the queued input back only in its own
+place, after any earlier frame that edits that queue (a
+`remove_queued_message` sent before it still finds its message). Until then
+nothing delivers that input: neither the stopped pass's cleanup nor a turn
+that starts meanwhile takes it.
+
+Closing stdin cancels `compact` and `handoff`, direct or slash, before they
+commit: a pass that runs or waits behind other frames when stdin closes answers
+`Compaction cancelled` or `Handoff cancelled` (a `/compact` or `/handoff` prompt
+ends without output) and appends nothing, and one still waiting for startup or
+in an extension's `input` hook is refused before it touches the session. Ordinary
+frames sent before the close still run and answer in order. A one-shot client
+that writes one frame and closes stdin, such as
+`printf '{"type":"compact"}\n' | omp --mode rpc`, therefore gets
+`Compaction cancelled`: keep stdin open until the answer arrives, then close it.
 
 ### Immediate ack vs completion
 
@@ -1390,6 +1417,15 @@ If omitted during streaming, an ordinary prompt fails with `code: "session_busy"
 Providers supporting live steering may consume queued steering during the
 streaming response; otherwise it is delivered at a turn/tool-batch boundary.
 `follow_up` waits until the agent would otherwise stop.
+
+Input typed in the interactive terminal while its `/compact` or `/handoff` ran
+is delivered first once the pass commits, ahead of input other surfaces queued
+meanwhile, such as a `steer` or `follow_up` from this protocol, each once and
+in order. If that delivery is interrupted (Esc) while a follow-up typed during
+the pass is still queued, the follow-up keeps its place at the front, and a
+`steer` that arrives then does not start a run by itself (after any other
+interrupt, a queued steer does): it waits for the next run a person or a client
+starts, and is delivered after that follow-up.
 
 ### Queue defaults
 

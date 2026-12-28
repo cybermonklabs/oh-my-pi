@@ -32,6 +32,14 @@ function transcript(id: string, text: string): string {
 	].join("\n");
 }
 
+/**
+ * Session id `name` for this run. Every bun test process shares one lease
+ * directory, so a fixed id claimed here fails while an overlapping run holds it.
+ */
+function runSessionId(name: string): string {
+	return `${name}-${path.basename(temp.path())}`;
+}
+
 function rootListings(): number {
 	return listFiles.mock.calls.filter(([dir, pattern]) => dir === artifactsDir && pattern === "*.jsonl").length;
 }
@@ -78,7 +86,10 @@ beforeAll(async () => {
 	foreignFile = temp.join("foreign", "Older2047.jsonl");
 	await Bun.write(foreignFile, transcript("foreign-older", "other root's Older2047 transcript"));
 	await Bun.write(temp.join("foreign", "ForeignOnly.jsonl"), transcript("foreign-only", "foreign-only progress"));
-	await Bun.write(temp.join("foreign", "OtherWriter.jsonl"), transcript("other-writer", "unrelated journal"));
+	await Bun.write(
+		temp.join("foreign", "OtherWriter.jsonl"),
+		transcript(runSessionId("other-writer"), "unrelated journal"),
+	);
 }, 60_000);
 
 beforeEach(() => {
@@ -184,7 +195,9 @@ it.each([
 
 		const storage = new FileSessionStorage();
 		const generation = sessionWriterClaimGeneration();
-		const release = storage.claimSession("other-writer", temp.join("foreign", "OtherWriter.jsonl"), { writer: true });
+		const release = storage.claimSession(runSessionId("other-writer"), temp.join("foreign", "OtherWriter.jsonl"), {
+			writer: true,
+		});
 		if (!release) throw new Error("Expected to claim the unrelated writer");
 		try {
 			expect(sessionWriterClaimGeneration()).toBeGreaterThan(generation);
@@ -204,9 +217,10 @@ it.each([
 
 		if (scheme === "history") {
 			const local = path.join(artifactsDir, "ForeignOnly.jsonl");
-			await Bun.write(local, transcript("new-local", "new caller transcript"));
+			const localId = runSessionId("new-local");
+			await Bun.write(local, transcript(localId, "new caller transcript"));
 			try {
-				const releaseLocal = storage.claimSession("new-local", local, { writer: true });
+				const releaseLocal = storage.claimSession(localId, local, { writer: true });
 				if (!releaseLocal) throw new Error("Expected to claim the caller tree writer");
 				releaseLocal();
 				expect(await readText(url)).toContain("new caller transcript");

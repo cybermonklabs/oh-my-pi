@@ -260,13 +260,16 @@ export function nextTurn(): Promise<void> {
 }
 
 /**
- * Yield to the event loop until `done()` holds, at most `turns` times; a counted wait, never a timed
- * one. Throws naming `what` when it never holds.
+ * Yield to the event loop, one turn at a time, until `done()` holds; throws naming `what` when it still does not
+ * hold once `ms` of wall-clock time have passed. The bound is time, not a count of turns: work that finishes off
+ * the event loop (a SQLite or server query) takes as many turns as the loop spins while it runs, which grows with
+ * the machine's load. One send of a refused session took 8263 turns, and its whole case under 400 ms. Fake timers
+ * stop this clock too: a test that fakes them waits with the `until` of `helpers/fake-clock.ts` instead.
  */
-export async function until(done: () => boolean, what: string, turns = 2000): Promise<void> {
-	for (let turn = 0; turn < turns; turn++) {
-		if (done()) return;
+export async function until(done: () => boolean, what: string, ms = 10_000): Promise<void> {
+	const deadline = Date.now() + ms;
+	while (!done()) {
+		if (Date.now() > deadline) throw new Error(`never happened within ${ms} ms: ${what}`);
 		await nextTurn();
 	}
-	if (!done()) throw new Error(`never happened within ${turns} event-loop turns: ${what}`);
 }

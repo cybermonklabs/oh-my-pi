@@ -10,10 +10,12 @@
  */
 
 import * as path from "node:path";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { MCPToolGrant } from "../mcp/manager";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 import type { SessionStorage } from "../session/session-storage";
+import { mintSessionInstanceId } from "../session/session-instance";
 import { AgentAwaits, type AgentAwaitsApi } from "./agent-awaits";
 import { oneLineLabel } from "@oh-my-pi/pi-tui/tools/task";
 
@@ -114,6 +116,34 @@ export interface AgentRef {
 	history?: AgentHistorySummary;
 	/** Run lifecycle milestones (launch is {@link createdAt}). */
 	lifecycle?: AgentRunLifecycle;
+	/**
+	 * Session-instance id of the endpoint this record names (see `session/session-instance.ts`): the live
+	 * session's while one is attached, and the parked endpoint's after it detaches, which a revive of this
+	 * exact record hands to the session it builds. Read it through {@link refInstanceId}. Absent only on a
+	 * ref no registry minted.
+	 */
+	instanceId?: string;
+}
+
+/**
+ * On a ref copied across threads (a worker's snapshot of main's record): the instance `refInstanceId` computed on
+ * main when that copy was taken, in the same call as the lookup that returned it. See {@link refInstanceId}.
+ */
+export const kCapturedInstance = Symbol("agent-registry.captured-instance");
+
+/**
+ * The session-instance id `ref` names now: its live session's, else the one the record keeps. A killed
+ * record names its own id, not its session's, whose endpoint the kill retired. A snapshot copied from another
+ * thread names the instance captured with it ({@link kCapturedInstance}): reading its live session handle would be
+ * a second call to the session's home thread, after the lookup, and could see a later conversation.
+ */
+export function refInstanceId(ref: AgentRef | undefined): string | undefined {
+	if (ref && kCapturedInstance in ref) {
+		const captured = ref[kCapturedInstance];
+		return typeof captured === "string" ? captured : undefined;
+	}
+	if (ref?.status === "aborted") return ref.instanceId;
+	return ref?.session?.instanceId ?? ref?.instanceId;
 }
 
 export type AgentRefExpectation = AgentRef | AgentSessionHandle;
@@ -309,10 +339,97 @@ export function agentHasAncestor(registry: AgentRegistryApi, ref: AgentRef | und
 	return false;
 }
 
+/** Whether `sessionFile` is the root transcript or lives in its artifacts tree. */
+export function sessionFileBelongsToRoot(sessionFile: string, rootSessionFile: string): boolean {
+	const file = path.resolve(sessionFile);
+	const root = path.resolve(rootSessionFile);
+	const artifactRoot = root.slice(0, -".jsonl".length);
+	return file === root || file.startsWith(`${artifactRoot}${path.sep}`);
+}
+
+/**
+ * One step of a read's precedence ({@link AgentReadQuery.choose}); the first step that names an agent
+ * chooses it.
+ * - `caller-exact`: the agent the registry answers the id with, when it is in the caller's tree.
+ * - `exact`: the agent the registry answers the id with.
+ * - `caller-loose`: the first other agent whose id matches case-insensitively and is in the caller's tree.
+ * - `loose`: the first other agent whose id matches case-insensitively.
+ * - `elsewhere`: the read answers from off the registry here (a transcript or an output it found): no agent.
+ */
+export type AgentReadStep = "caller-exact" | "exact" | "caller-loose" | "loose" | "elsewhere";
+
+/** What {@link AgentRegistryApi.readSnapshot} reads: the agents a read of `id` can answer with. */
+export interface AgentReadQuery {
+	id: string;
+	/** The caller's root transcript, which {@link AgentReadSnapshot.callerTree} is judged against. */
+	rootSessionFile?: string;
+	/** Also snapshot every other agent whose id matches `id` case-insensitively. */
+	caseInsensitive?: boolean;
+	/**
+	 * The read's precedence, when this snapshot decides what it answers: the agent it chooses comes back as
+	 * {@link AgentReadSnapshots.chosen}.
+	 */
+	choose?: readonly AgentReadStep[];
+	/**
+	 * The read renders the chosen agent's conversation: copy its live messages onto
+	 * {@link AgentReadSnapshots.chosen} in the same step. Nothing else is ever copied, and a read that answers
+	 * with a path only (`locate`) copies nothing.
+	 */
+	render?: boolean;
+	/** List every non-advisor id, for a read that may report a miss. */
+	ids?: boolean;
+}
+
+/**
+ * A non-advisor agent as one read saw it, every field taken in one
+ * synchronous step on the registry's own thread. It holds no live object: a
+ * session handle that later moves to another conversation (a reattach on a
+ * file change, `/new`) or a ref that moves to another transcript changes
+ * nothing in it.
+ */
+export interface AgentReadSnapshot {
+	readonly id: string;
+	readonly kind: AgentKind;
+	readonly status: AgentStatus;
+	readonly createdAt: number;
+	/** Its transcript then. */
+	readonly sessionFile: string | null;
+	/** Whether it had a live session then. */
+	readonly live: boolean;
+	/** That live session's messages then, copied: only on {@link AgentReadSnapshots.chosen}, the agent a read renders. */
+	readonly messages?: readonly AgentMessage[];
+	/** Whether it was running a turn then ({@link AgentRegistryApi.isRunning}). */
+	readonly running: boolean;
+	/**
+	 * Whether it belonged to the caller's session tree: its transcript is in
+	 * that tree, or, with no transcript yet, its nearest registered ancestor's
+	 * that has one is. With no such ancestor it is in no tree we know: a
+	 * missing path is not evidence of the caller's. Without a caller root,
+	 * every agent belongs.
+	 */
+	readonly callerTree: boolean;
+}
+
+/** What {@link AgentRegistryApi.readSnapshot} saw. */
+export interface AgentReadSnapshots {
+	/** The agent the registry answers `id` with: its own ref, or a bound live name's agent. */
+	exact?: AgentReadSnapshot;
+	/** Other agents whose id matches `id` case-insensitively, when asked. */
+	loose: AgentReadSnapshot[];
+	/** The agent {@link AgentReadQuery.choose} chose, with its live messages when it had a live session. */
+	chosen?: AgentReadSnapshot;
+	/** Every non-advisor id, when asked. */
+	ids: string[];
+}
+
 export type RegistryEvent =
 	| { type: "registered"; ref: AgentRef }
 	| { type: "status_changed"; ref: AgentRef }
-	| { type: "metadata_changed"; ref: AgentRef }
+	/**
+	 * `settledCost`: the final spend of the run that ended last, once its session drained ({@link
+	 * AgentRegistryApi.settleRunCost}); absent on every other metadata change.
+	 */
+	| { type: "metadata_changed"; ref: AgentRef; settledCost?: number }
 	| { type: "removed"; ref: AgentRef };
 
 /** Listener for {@link AgentRegistryApi.onChange}. */
@@ -343,6 +460,11 @@ export interface RegisterInput {
 	 * from a `registered` listener) writes its tombstone where the transcript is.
 	 */
 	storage?: SessionStorage;
+	/**
+	 * Session-instance id of the endpoint the new record names: the one minted for the session being
+	 * built for it. Omitted, the live session's, else a new one.
+	 */
+	instanceId?: string;
 }
 
 /** Public surface of the process-global agent registry, implemented locally on main and by a proxy in workers. */
@@ -379,15 +501,22 @@ export interface AgentRegistryApi {
 	staleAcceptedRuns(): AgentRef[];
 	/** Record a short activity gist for the work-aware roster. */
 	setActivity(id: string, activity: string): void;
-	/** Attach a live session to `id` when it still matches `expected`. */
+	/** Attach a live session to `id` when it still matches `expected`; emits `metadata_changed`. */
 	attachSession(
 		id: string,
 		session: AgentSessionHandle,
 		sessionFile?: string | null,
 		expected?: AgentRefExpectation,
 	): boolean;
-	/** Detach the live session of `id` when it still matches `expected`. */
+	/** Detach the live session of `id` when it still matches `expected`; emits `metadata_changed`. */
 	detachSession(id: string, expected?: AgentRefExpectation): boolean;
+	/**
+	 * Record `cost` as the final spend of the run `id` ended (detached, and its session disposed, so it bills no
+	 * more): the record's cost snapshot takes it, and `metadata_changed` carries it as `settledCost`. Refused when
+	 * `id` no longer matches `expected`, a session is attached again, or `cost` is below the record's snapshot: a
+	 * cumulative reading of the transcript that fell (a rollback) is no final spend, and the run stays unsettled.
+	 */
+	settleRunCost(id: string, cost: number, expected?: AgentRefExpectation): boolean;
 	/** Remove `id` when it still matches `expected`. */
 	unregister(id: string, expected?: AgentRefExpectation): boolean;
 	/** Bind `name` to the live agent `targetId` running the journal at `sessionFile`, so {@link get} reaches it. */
@@ -400,6 +529,12 @@ export interface AgentRegistryApi {
 	listVisibleTo(id: string): AgentRef[];
 	/** Whether a ref's claimed running state is corroborated by its attached live session. */
 	isRunning(ref: AgentRef): boolean;
+	/**
+	 * Snapshot what a read of `query.id` can answer with, in one synchronous step on
+	 * the thread that owns the registry (a worker's proxy makes one call to main), so
+	 * a transcript, a running state and a tree are never taken from two moments.
+	 */
+	readSnapshot(query: AgentReadQuery): AgentReadSnapshots;
 	/** Mirror a session's run-state notifications into ref `id`; returns the unsubscribe function. */
 	syncSessionStatus(id: string, session: AgentSessionHandle): () => void;
 	/** Subscribe to registry events; returns the unsubscribe function. */
@@ -486,6 +621,7 @@ export class AgentRegistry implements AgentRegistryApi {
 		ref.activity = input.activity;
 		ref.history = historyAsKept(input.history, ref);
 		ref.lifecycle = input.lifecycle;
+		ref.instanceId = input.instanceId ?? input.session?.instanceId ?? mintSessionInstanceId();
 		// Before the ref is published. Test doubles and remote proxies may carry no session manager.
 		recordRefSessionStorage(ref, input.session?.sessionManager?.getStorage?.() ?? input.storage);
 		this.#refs.set(ref.id, ref);
@@ -549,6 +685,8 @@ export class AgentRegistry implements AgentRegistryApi {
 				createdAt: current.createdAt,
 				history: current.history,
 				storage: refSessionStorage(current),
+				// Reopening this exact record is a deliberate revival of its endpoint, as a revive of a parked one is.
+				instanceId: current.instanceId,
 			},
 			agentAncestors(this, current),
 		);
@@ -599,6 +737,9 @@ export class AgentRegistry implements AgentRegistryApi {
 		if (ref.status === status) return true;
 		const leftRunning = ref.status === "running";
 		ref.status = status;
+		// A kill retires the endpoint: a send addressed to it before the kill reaches nothing, while the killed
+		// record gets an id of its own, which `reopen` hands on when a send revives this exact record.
+		if (status === "aborted") ref.instanceId = mintSessionInstanceId();
 		// Activity describes current work; it is meaningless once the agent
 		// leaves `running`, so drop it to avoid showing stale work in rosters.
 		if (status !== "running") ref.activity = undefined;
@@ -700,8 +841,9 @@ export class AgentRegistry implements AgentRegistryApi {
 	/**
 	 * Record a short activity gist for the work-aware roster. Display-only and
 	 * read on demand (`irc list`, peer roster), so it emits no event — keeping
-	 * the per-tool-call update rate off the registry listener path (same as
-	 * `attachSession`, which also bumps `lastActivity` without emitting). Only a
+	 * the per-tool-call update rate off the registry listener path. (`attachSession`
+	 * bumps `lastActivity` too, and does emit: whoever accounts for an agent's spend
+	 * must hear that it can bill.) Only a
 	 * `running` agent has current work: a heartbeat for any other status is
 	 * dropped, so a late progress flush can't resurrect activity on a ref that
 	 * `setStatus` just cleared. Every running heartbeat refreshes `lastActivity`
@@ -733,6 +875,8 @@ export class AgentRegistry implements AgentRegistryApi {
 		// createAgentSession after an explicit kill.
 		if (!ref || ref.status === "aborted" || !this.#matchesExpected(ref, expected)) return false;
 		ref.session = session;
+		// A test double or a mirror that has not heard from its home yet keeps the record's id.
+		ref.instanceId = session.instanceId ?? ref.instanceId;
 		recordRefSessionStorage(ref, session.sessionManager?.getStorage?.());
 		if (sessionFile !== undefined) {
 			// A replacement transcript starts a new cumulative-cost identity.
@@ -742,13 +886,32 @@ export class AgentRegistry implements AgentRegistryApi {
 			ref.sessionFile = sessionFile;
 		}
 		ref.lastActivity = Date.now();
+		// The agent can bill from here on: whoever accounts for its spend hears it now, not at a later sample.
+		this.#emit({ type: "metadata_changed", ref });
 		return true;
 	}
 
 	detachSession(id: string, expected?: AgentRefExpectation): boolean {
 		const ref = this.#refs.get(id);
 		if (!ref || !this.#matchesExpected(ref, expected)) return false;
+		// The record goes on naming the endpoint that parked, for a revive of it; a killed one keeps its own.
+		if (ref.status !== "aborted") ref.instanceId = ref.session?.instanceId ?? ref.instanceId;
 		ref.session = null;
+		// Whoever accounts for its spend reads it now; the run is settled only by settleRunCost.
+		this.#emit({ type: "metadata_changed", ref });
+		return true;
+	}
+
+	settleRunCost(id: string, cost: number, expected?: AgentRefExpectation): boolean {
+		const ref = this.#refs.get(id);
+		if (!ref || !this.#matchesExpected(ref, expected) || ref.session !== null) return false;
+		if (!Number.isFinite(cost) || cost < 0) return false;
+		const previous = ref.history?.directCost;
+		// A cumulative reading of the same transcript below an earlier one lost entries: its spend is not known.
+		if (typeof previous === "number" && Number.isFinite(previous) && cost + 1e-9 < previous) return false;
+		const settledCost = cost;
+		ref.history = historyAsKept({ ...ref.history, directCost: settledCost }, ref);
+		this.#emit({ type: "metadata_changed", ref, settledCost });
 		return true;
 	}
 
@@ -810,6 +973,65 @@ export class AgentRegistry implements AgentRegistryApi {
 	isRunning(ref: AgentRef): boolean {
 		if (ref.status !== "running") return false;
 		return ref.session?.isStreaming === true;
+	}
+
+	readSnapshot(query: AgentReadQuery): AgentReadSnapshots {
+		const named = this.get(query.id);
+		const exactRef = named && named.kind !== "advisor" ? named : undefined;
+		const lower = query.id.toLowerCase();
+		const wantsLoose =
+			query.caseInsensitive === true || query.choose?.some(step => step === "loose" || step === "caller-loose");
+		const refs = wantsLoose || query.ids ? this.list().filter(ref => ref.kind !== "advisor") : [];
+		const looseRefs = wantsLoose
+			? refs.filter(ref => ref !== exactRef && ref.id !== query.id && ref.id.toLowerCase() === lower)
+			: [];
+		const exact = exactRef && this.#readSnapshotOf(exactRef, query.rootSessionFile);
+		const loose = looseRefs.map(ref => this.#readSnapshotOf(ref, query.rootSessionFile));
+		// The answer is decided here, and only the agent it renders has its messages copied, in this same step.
+		let chosenRef: AgentRef | undefined;
+		let chosen: AgentReadSnapshot | undefined;
+		for (const step of query.choose ?? []) {
+			if (step === "elsewhere") break;
+			if (step === "exact" || step === "caller-exact") {
+				if (exact && (step === "exact" || exact.callerTree)) [chosenRef, chosen] = [exactRef, exact];
+			} else {
+				const index = loose.findIndex(candidate => step === "loose" || candidate.callerTree);
+				if (index >= 0) [chosenRef, chosen] = [looseRefs[index], loose[index]];
+			}
+			if (chosen) break;
+		}
+		const session = query.render ? chosenRef?.session : undefined;
+		return {
+			exact,
+			loose,
+			chosen: chosen && session ? Object.freeze({ ...chosen, messages: [...session.messages] }) : chosen,
+			ids: query.ids ? refs.map(ref => ref.id) : [],
+		};
+	}
+
+	#readSnapshotOf(ref: AgentRef, rootSessionFile: string | undefined): AgentReadSnapshot {
+		const sessionFile = ref.sessionFile;
+		return Object.freeze({
+			id: ref.id,
+			kind: ref.kind,
+			status: ref.status,
+			createdAt: ref.createdAt,
+			sessionFile,
+			live: ref.session !== null,
+			running: this.isRunning(ref),
+			callerTree: this.#inCallerTree(ref, sessionFile, rootSessionFile),
+		});
+	}
+
+	/** {@link AgentReadSnapshot.callerTree} of `ref`, whose transcript is `sessionFile`. */
+	#inCallerTree(ref: AgentRef, sessionFile: string | null, rootSessionFile: string | undefined): boolean {
+		if (!rootSessionFile) return true;
+		if (sessionFile) return sessionFileBelongsToRoot(sessionFile, rootSessionFile);
+		for (const ancestorId of agentAncestors(this, ref)) {
+			const ancestorFile = this.get(ancestorId)?.sessionFile;
+			if (ancestorFile) return sessionFileBelongsToRoot(ancestorFile, rootSessionFile);
+		}
+		return false;
 	}
 
 	/** Mirror a session's authoritative run-state notifications into its owned registry ref. */

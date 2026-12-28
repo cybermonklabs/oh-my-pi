@@ -37,6 +37,8 @@ import {
 	MAIN_AGENT_ID,
 	qualifyPersistedAgentId,
 	type RegisterInput,
+	refInstanceId,
+	sessionFileBelongsToRoot,
 } from "./agent-registry";
 import { getAgentTombstonePath } from "./agent-tombstone";
 import { metadataPrefixChunks, metadataWindowChunks } from "./persisted-agent-prefix";
@@ -100,6 +102,49 @@ export function liveJournalRefusal(id: string, sessionFile: string, holder: Live
 }
 
 /**
+ * When a session in this process runs the journal `sessionFile` of the record `id` (a pane resumed on a
+ * subagent's transcript), the name means that session's agent: drop the dead record, bind the name to the
+ * live agent, and return its ref. A journal held in another process, or a copy of a live one, has no agent
+ * to name here (undefined).
+ */
+export function bindRunningJournalName(
+	registry: AgentRegistryApi,
+	id: string,
+	sessionFile: string,
+	holder: LiveJournalHolder,
+): AgentRef | undefined {
+	if (holder !== "here") return undefined;
+	for (const live of registry.list()) {
+		if (live.id === id || !live.session || !live.sessionFile) continue;
+		if (!isSameJournalFile(live.sessionFile, sessionFile)) continue;
+		const stale = registry.get(id);
+		if (stale && !stale.session && stale.sessionFile && isSameJournalFile(stale.sessionFile, sessionFile)) {
+			registry.unregister(id, stale);
+		}
+		if (!registry.bindLiveName(id, live.id, live.sessionFile)) return undefined;
+		return live;
+	}
+	return undefined;
+}
+
+/**
+ * The record a send to `name` is addressed to: `ref`, the caller's one lookup of the name (made here when
+ * omitted). A parked record whose journal a session in this process runs is first repaired to name that
+ * session (the repair the lifecycle would make on delivery), so the send is addressed to the session instance
+ * that is really there.
+ */
+export function addressedRecord(
+	registry: AgentRegistryApi,
+	name: string,
+	ref: AgentRef | undefined = registry.get(name),
+): AgentRef | undefined {
+	if (!ref || ref.session || !ref.sessionFile || ref.kind === "advisor" || ref.status === "aborted") return ref;
+	const holder = sessionJournalLiveness(ref.sessionFile);
+	if (holder === "free") return ref;
+	return bindRunningJournalName(registry, ref.id, ref.sessionFile, holder) ?? ref;
+}
+
+/**
  * Transcripts the scan refused to offer as revivable, by the id a sender would
  * address them with. Without them a name the roster deliberately left out
  * reads as a name that never existed, and the sender is told to consult a
@@ -111,6 +156,19 @@ const suppressedTranscripts = new Map<string, { sessionFile: string; holder: Liv
 /** How many refusals are remembered; a tree with more live transcripts forgets the least recently met. */
 const MAX_SUPPRESSED_TRANSCRIPTS = 256;
 
+/** Listeners of {@link onTranscriptSuppressed}. */
+const suppressedTranscriptListeners = new Set<(sessionFile: string) => void>();
+
+/**
+ * Hear each transcript a roster scan refuses to offer because a journal holder other than this thread's own agent
+ * loop holds it (another process, another thread of this one, or a copy of a journal running here): the path of the
+ * transcript. Returns the unsubscribe.
+ */
+export function onTranscriptSuppressed(listener: (sessionFile: string) => void): () => void {
+	suppressedTranscriptListeners.add(listener);
+	return () => suppressedTranscriptListeners.delete(listener);
+}
+
 function noteSuppressedTranscript(id: string, sessionFile: string, holder: LiveJournalHolder): void {
 	// Re-inserted so the bound below drops the least recently met entry.
 	suppressedTranscripts.delete(id);
@@ -118,6 +176,13 @@ function noteSuppressedTranscript(id: string, sessionFile: string, holder: LiveJ
 	for (const oldest of suppressedTranscripts.keys()) {
 		if (suppressedTranscripts.size <= MAX_SUPPRESSED_TRANSCRIPTS) break;
 		suppressedTranscripts.delete(oldest);
+	}
+	for (const listener of suppressedTranscriptListeners) {
+		try {
+			listener(sessionFile);
+		} catch (error) {
+			logger.warn("Suppressed transcript listener failed", { sessionFile, error: String(error) });
+		}
 	}
 }
 
@@ -891,6 +956,12 @@ interface PersistedRosterLatch {
 	/** Whether the scan requested a fresh storage index rather than loading a cached view. */
 	refreshedDirectories: boolean;
 	/**
+	 * The last refresh of the caller tree's index that still matched this
+	 * roster: when it started, and the revision it matched. A lookup that
+	 * started before it counts it as its own check ({@link refreshCallerIndex}).
+	 */
+	indexVerified?: { startedAt: number; revision: number };
+	/**
 	 * Narrowest root-ownership token: every (id → sessionFile) pair this root's
 	 * scan restored as a parked ref — registered fresh, replaced from another
 	 * root, or confirmed already pointing at this root's own transcript. A
@@ -925,6 +996,12 @@ interface PersistedRosterLatch {
 	 * ref holds the name, the change is stale as for any other entry.
 	 */
 	live: Map<string, LiveOwnedEntry>;
+	/**
+	 * The record this root's scan put under each name (as the registration returned it, or the live agent a
+	 * running journal's name was bound to), with the session instance it named then: what a send that waited
+	 * for discovery may address, instead of whatever holds the name when it looks again.
+	 */
+	restored: Map<string, RestoredRecord>;
 	/**
 	 * {@link sessionWriterClaimGeneration} when the scan behind this latch
 	 * started. A holder in this process that starts or stops writing a journal,
@@ -963,6 +1040,26 @@ interface LiveOwnedEntry {
 	runner: string;
 	/** The transcript in this root's tree. */
 	sessionFile: string;
+}
+
+/** A record a roster scan put under a name, and the session instance it named then. */
+export interface RestoredRecord {
+	ref: AgentRef;
+	instanceId: string | undefined;
+}
+
+/**
+ * The record the latest roster scan of `root` put under `name`: the discovery's own result, which a send that
+ * waited for discovery addresses. Undefined when that scan put nothing under the name.
+ */
+export function restoredRosterRecord(
+	registry: AgentRegistryApi,
+	root: string,
+	name: string,
+): RestoredRecord | undefined {
+	// The latches live on the registry object itself, as `ensurePersistedRoster` keeps them.
+	const taggedRegistry = registry as RegistryWithPersistedRosterLatches;
+	return taggedRegistry[kPersistedRosterLatches]?.get(root)?.restored.get(name);
 }
 
 /** Whether `ref` is this root's own parked ref for `entry`: no session, on the same transcript. */
@@ -1125,14 +1222,6 @@ export async function resolveRosterRoot(
 function rosterScanError(error: unknown): string {
 	const text = error instanceof Error ? error.message : String(error);
 	return text.length <= 200 ? text : `${text.slice(0, 197)}...`;
-}
-
-/** Whether `sessionFile` is the root transcript or lives in its artifacts tree. */
-export function sessionFileBelongsToRoot(sessionFile: string, rootSessionFile: string): boolean {
-	const file = path.resolve(sessionFile);
-	const root = path.resolve(rootSessionFile);
-	const artifactRoot = root.slice(0, -".jsonl".length);
-	return file === root || file.startsWith(`${artifactRoot}${path.sep}`);
 }
 
 /** Keep old parked trees out of a new/current session's model-facing roster. */
@@ -1308,6 +1397,11 @@ export function setRosterLookupWaitForTests(ms: number | undefined): void {
 	lookupWaitMs = ms ?? LOOKUP_WAIT_DEFAULT_MS;
 }
 
+/** The `performance.now()` time a roster lookup that starts now stops waiting at. */
+export function rosterLookupDeadline(): number {
+	return performance.now() + lookupWaitMs;
+}
+
 /** The roster a lookup answers from: the caller's session file and the storage its tree is in. */
 export interface RosterLookupScope {
 	sessionFile?: string | null;
@@ -1349,7 +1443,7 @@ export async function lookOnceMore<T>(
 ): Promise<T | undefined> {
 	const owner = (registry as RegistryWithPersistedRosterLatches)[kPersistedRosterOwner];
 	const mark = owner ? owner.lookupMark() : rosterLookupMark(registry);
-	const deadline = performance.now() + lookupWaitMs;
+	const deadline = rosterLookupDeadline();
 	const found = await look();
 	if (found !== undefined || !scope.sessionFile) return found;
 	const lookup = { sessionFile: scope.sessionFile, verifyDirectories: scope.verifyDirectories };
@@ -1401,10 +1495,11 @@ async function skipIndexedRosterWait(
 	if (!storage.trackTranscriptIndex || !storage.refresh) return false;
 	const root = await resolveRosterRoot(registry, sessionFile, storage);
 	if (!root) return false;
-	const latch = (registry as RegistryWithPersistedRosterLatches)[kPersistedRosterLatches]?.get(root);
-	if (!latch?.indexedTranscriptsCurrent || latch.storageKey !== transcriptStorageKey(storage)) return false;
+	const latch = indexedLatch(registry, root, storage);
+	if (!latch) return false;
 	const revision = settledRosterRevision(registry, root);
 	if (revision === undefined) return false;
+	const startedAt = performance.now();
 	let refreshed: Promise<boolean>;
 	try {
 		// Treat refresh errors as a miss so normal discovery handles and reports them.
@@ -1418,9 +1513,86 @@ async function skipIndexedRosterWait(
 	if (!(await settlesBefore(refreshed, deadline))) {
 		// The caller may have a match we have not seen. Do not serve the foreign
 		// result or start another refresh outside the lookup's wait bound.
-		throw new Error("The caller's session index refresh is pending; try again in a moment.");
+		throw new Error(INDEX_REFRESH_PENDING);
 	}
-	return (await refreshed) && settledRosterRevision(registry, root) === revision && latch.indexedTranscriptsCurrent();
+	if (!(await refreshed) || indexedRosterRevision(registry, root, storage) !== revision) return false;
+	latch.indexVerified = { startedAt, revision };
+	return true;
+}
+
+const INDEX_REFRESH_PENDING = "The caller's session index refresh is pending; try again in a moment.";
+
+/** `root`'s latch in this thread that captured `storage`'s index rows of the caller tree. */
+function indexedLatch(
+	registry: AgentRegistryApi,
+	root: string,
+	storage: SessionStorage,
+): PersistedRosterLatch | undefined {
+	const latch = (registry as RegistryWithPersistedRosterLatches)[kPersistedRosterLatches]?.get(root);
+	return latch?.indexedTranscriptsCurrent && latch.storageKey === transcriptStorageKey(storage) ? latch : undefined;
+}
+
+/**
+ * The settled roster revision of `root` whose caller-tree rows the index
+ * `storage` has loaded still match. It does not refresh that index.
+ */
+export function indexedRosterRevision(
+	registry: AgentRegistryApi,
+	root: string,
+	storage: SessionStorage,
+): number | undefined {
+	const latch = indexedLatch(registry, root, storage);
+	if (!latch) return undefined;
+	const revision = settledRosterRevision(registry, root);
+	return revision !== undefined && latch.indexedTranscriptsCurrent?.() ? revision : undefined;
+}
+
+/** A lookup in progress: when it started, and the `performance.now()` time it stops waiting at. */
+export interface CallerIndexLookup {
+	since: number;
+	deadline: number;
+}
+
+/**
+ * Bring `storage`'s view of `root`'s tree up to date for `lookup`, refreshing
+ * within its deadline, and return the settled roster revision the caller
+ * tree's index rows still match: undefined when they moved past it, or when
+ * this thread keeps no indexed roster of `root`. A matching refresh that
+ * started after the lookup did (its roster wait's) counts, so the lookup
+ * refreshes once.
+ * @throws when the refresh is still pending at the lookup's deadline.
+ */
+export async function refreshCallerIndex(
+	registry: AgentRegistryApi,
+	root: string,
+	storage: SessionStorage,
+	lookup: CallerIndexLookup,
+): Promise<number | undefined> {
+	const latch = indexedLatch(registry, root, storage);
+	const verified = latch?.indexVerified;
+	if (
+		verified &&
+		verified.startedAt >= lookup.since &&
+		indexedRosterRevision(registry, root, storage) === verified.revision
+	) {
+		return verified.revision;
+	}
+	if (!storage.refresh) return indexedRosterRevision(registry, root, storage);
+	const revision = latch ? settledRosterRevision(registry, root) : undefined;
+	const startedAt = performance.now();
+	const refreshed = storage.refresh({ dirs: [root.slice(0, -".jsonl".length)] });
+	// A pending refresh says nothing about the caller's tree: neither list it
+	// nor serve another root's agent in its place.
+	const settled = await settlesBefore(
+		refreshed.catch(() => {}),
+		lookup.deadline,
+	);
+	if (!settled) throw new Error(INDEX_REFRESH_PENDING);
+	await refreshed;
+	if (!latch || revision === undefined) return undefined;
+	if (indexedRosterRevision(registry, root, storage) !== revision) return undefined;
+	latch.indexVerified = { startedAt, revision };
+	return revision;
 }
 
 /**
@@ -1518,6 +1690,7 @@ function scanRoot(
 		owned: new Map(),
 		suppressed: new Map(),
 		live: new Map(),
+		restored: new Map(),
 		// Read when the scan body starts, after any other root's scan ahead of it.
 		claimGeneration: 0,
 		localScopeGeneration: 0,
@@ -1530,6 +1703,7 @@ function scanRoot(
 		owned: latch.owned,
 		suppressed: latch.suppressed,
 		live: latch.live,
+		onRestored: (id: string, ref: AgentRef) => latch.restored.set(id, { ref, instanceId: refInstanceId(ref) }),
 		storage,
 		directorySnapshot: undefined as TranscriptDirectorySnapshot | undefined,
 	};
@@ -1826,8 +2000,17 @@ export async function registerPersistedSubagents(
 		/** Storage holding the transcripts; defaults to the configured one. */
 		storage?: SessionStorage;
 		directorySnapshot?: TranscriptDirectorySnapshot;
-		/** Observe refs already registered from a different root whose transcript is also present in this root. */
-		onCopiedRef?: (ref: AgentRef) => void;
+		/**
+		 * The journal of a ref registered from a different root whose transcript a fork copied into this one,
+		 * proven by their header ids. It is the one the comparison read, not the one its ref holds when this
+		 * runs: `AgentRegistry.attachSession` can move a ref in between, so the ref is not passed at all.
+		 */
+		onCopiedRef?: (comparedSessionFile: string) => void;
+		/**
+		 * Observe each record the scan put under a name: the parked or killed record it registered (as returned
+		 * by the registration, not a later lookup), or the live agent it bound a running journal's name to.
+		 */
+		onRestored?: (id: string, ref: AgentRef) => void;
 	} = {},
 ): Promise<void> {
 	if (!sessionFile?.endsWith(".jsonl")) return;
@@ -1863,6 +2046,7 @@ export async function registerPersistedSubagents(
 		{ lastYield: performance.now() },
 		options.suppressed,
 		options.onCopiedRef,
+		options.onRestored,
 		options.live,
 		options.directorySnapshot,
 	);
@@ -1928,7 +2112,8 @@ async function registerPersistedSubagentsFromDir(
 	// shared through recursion (see {@link ScanYieldClock}).
 	clock: ScanYieldClock,
 	suppressed?: Map<string, string>,
-	onCopiedRef?: (ref: AgentRef) => void,
+	onCopiedRef?: (comparedSessionFile: string) => void,
+	onRestored?: (id: string, ref: AgentRef) => void,
 	liveOwned?: Map<string, LiveOwnedEntry>,
 	directorySnapshot?: TranscriptDirectorySnapshot,
 ): Promise<void> {
@@ -1982,6 +2167,7 @@ async function registerPersistedSubagentsFromDir(
 			clock,
 			suppressed,
 			onCopiedRef,
+			onRestored,
 			liveOwned,
 			directorySnapshot,
 		);
@@ -2026,13 +2212,16 @@ async function registerPersistedSubagentsFromDir(
 			// peer's `agent://<name>`, Hub focus and a `task` resume reach the
 			// running agent, and drop the phantom an earlier scan left on the
 			// journal before the session went live.
+			// The name now means the live agent only if the binding took (no real holder occupies it).
+			let bound = live.id === liveId;
 			if (live.id !== liveId) {
 				const phantom = registry.get(liveId);
 				if (phantom && !phantom.session && phantom.sessionFile === sessionFile) {
 					registry.unregister(liveId, phantom);
 				}
-				registry.bindLiveName(liveId, live.id, liveFile);
+				bound = registry.bindLiveName(liveId, live.id, liveFile);
 			}
+			if (bound) onRestored?.(liveId, live);
 			// This root's to keep: the entry changes exactly when that agent
 			// stops running this journal. If its ref is then gone and nothing
 			// else holds the name, the agent ended and the latch is old (a
@@ -2198,18 +2387,27 @@ async function registerPersistedSubagentsFromDir(
 				existing.sessionFile !== sessionFile &&
 				(existing.status === "idle" || existing.status === "aborted")
 			) {
+				// The journal compared, read before the two header reads and reported instead of the ref's
+				// current one: a ref is a handle, and `AgentRegistry.attachSession` can point it at another
+				// transcript while those reads are in flight (`sdk.ts`'s `onSessionFileChanged`, on a session
+				// switch, `/new`, a fork, a `/move` and a sibling's write), so a caller that read the ref
+				// afterwards would record the proof against a journal nobody compared. The guard below does
+				// not cover that: `registry.get(id) === existing` tests ref identity, which a repoint keeps.
+				const comparedSource = existing.sessionFile;
 				const [sourceHeaderId, copiedHeaderId] = await Promise.all([
-					readSessionHeaderId(existing.sessionFile, storage),
+					readSessionHeaderId(comparedSource, storage),
 					readSessionHeaderId(sessionFile, storage),
 				]);
 				clock.lastYield = performance.now();
 				if (!shouldContinue()) return;
 				if (sourceHeaderId !== undefined && sourceHeaderId === copiedHeaderId && registry.get(id) === existing) {
-					onCopiedRef?.(existing);
+					onCopiedRef?.(comparedSource);
 				}
 			}
 			if (existing.sessionFile === sessionFile) {
 				owned?.set(id, sessionFile);
+				// Confirmed as this root's own transcript: the scan's result for the name, as a registration is.
+				onRestored?.(id, existing);
 				transcripts.push({
 					id,
 					sessionFile,
@@ -2293,6 +2491,8 @@ async function registerPersistedSubagentsFromDir(
 				const ref = registerPersistedGeneration(registry, input, expected);
 				if (ref) {
 					owned?.set(id, sessionFile);
+					// The record this scan put under the name, as registered: not whatever holds the name later.
+					onRestored?.(id, ref);
 					transcripts.push({
 						id,
 						sessionFile,

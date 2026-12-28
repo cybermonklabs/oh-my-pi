@@ -208,7 +208,11 @@ export class MainSessionBridge {
 		if (opened.agentId !== undefined) ownWorkerToolScope(this.#peer.link, opened.state.sessionId, opened.agentId);
 	}
 
-	/** A publisher closed its session (dispose began). */
+	/**
+	 * A publisher closed its session (dispose began). A dispose main has in flight holds the worker on its own,
+	 * through the command's hold, until its reply arrives with the run's final usage or the lifecycle's teardown
+	 * deadline drops it.
+	 */
 	closed(key: string, reason = "disposed"): void {
 		const open = this.#open.get(key);
 		if (!open) return;
@@ -406,15 +410,20 @@ export function serveRegistry(bridge: MainSessionBridge): RpcServe<AgentRegistry
 		startRun: (registry, id, expected) => registry.startRun(id, expected),
 		staleAcceptedRuns: registry => registry.staleAcceptedRuns(),
 		setActivity: (registry, id, activity) => registry.setActivity(id, activity),
-		attachSession: (registry, id, session, sessionFile, expected) =>
-			registry.attachSession(id, session, sessionFile, expected),
+		attachSession: (registry, id, session, sessionFile, expected, messages) => {
+			// The worker session's messages and its path land in one step: no main reader runs between them.
+			if (messages && session instanceof RemoteAgentSession) session.applyMessages(messages);
+			return registry.attachSession(id, session, sessionFile, expected);
+		},
 		detachSession: (registry, id, expected) => registry.detachSession(id, expected),
+		settleRunCost: (registry, id, cost, expected) => registry.settleRunCost(id, cost, expected),
 		unregister: (registry, id, expected) => registry.unregister(id, expected),
 		bindLiveName: (registry, name, targetId, sessionFile) => registry.bindLiveName(name, targetId, sessionFile),
 		get: (registry, id) => registry.get(id),
 		list: registry => registry.list(),
 		listVisibleTo: (registry, id) => registry.listVisibleTo(id),
 		isRunning: (registry, ref) => registry.isRunning(ref),
+		readSnapshot: (registry, query) => registry.readSnapshot(query),
 		subscribe: (registry, listener: RegistryListener) =>
 			bridge.forward(listener, forward => registry.onChange(forward)),
 		awaitsHold: (registry, waiter, awaited, options) => bridge.track(registry.awaits.hold(waiter, awaited, options)),
@@ -445,7 +454,7 @@ function serveLifecycle(bridge: MainSessionBridge): RpcServe<AgentLifecycleManag
 		whenReleased: (lifecycle, id) => lifecycle.whenReleased(id),
 		park: (lifecycle, id) => lifecycle.park(id),
 		ensureLive: (lifecycle, id, coldRevive) => lifecycle.ensureLive(id, coldRevive),
-		ensureLiveTarget: (lifecycle, id, coldRevive) => lifecycle.ensureLiveTarget(id, coldRevive),
+		ensureLiveTarget: (lifecycle, id, coldRevive, options) => lifecycle.ensureLiveTarget(id, coldRevive, options),
 		release: (lifecycle, id, expected, options) => lifecycle.release(id, expected, options),
 		releaseUnder: (lifecycle, ancestorId, options) => lifecycle.releaseUnder(ancestorId, options),
 	};
@@ -454,8 +463,9 @@ function serveLifecycle(bridge: MainSessionBridge): RpcServe<AgentLifecycleManag
 function serveBus(bridge: MainSessionBridge): RpcServe<IrcBus, IrcBusProtocol> {
 	return {
 		send: (bus, msg, signal) => bus.send(msg, signal ? AbortSignal.any([signal, bridge.exited.signal]) : undefined),
-		sentSince: (bus, from, to, sinceTs) => bus.sentSince(from, to, sinceTs),
-		sentRunsSince: (bus, from, to, sinceTs, sessionKey) => bus.sentRunsSince(from, to, sinceTs, sessionKey),
+		sentSince: (bus, from, to, sinceTs, toInstance) => bus.sentSince(from, to, sinceTs, toInstance),
+		sentRunsSince: (bus, from, to, sinceTs, sessionKey, toInstance) =>
+			bus.sentRunsSince(from, to, sinceTs, sessionKey, toInstance),
 		unansweredSends: (bus, from, sinceTs) => bus.unansweredSends(from, sinceTs),
 		trackQueuedSend: (bus, from, targets, settled, options) => bus.trackQueuedSend(from, targets, settled, options),
 		pendingReplyDeliveries: (bus, from, to, sinceTs) => bus.pendingReplyDeliveries(from, to, sinceTs),
@@ -470,9 +480,9 @@ function serveBus(bridge: MainSessionBridge): RpcServe<IrcBus, IrcBusProtocol> {
 				signal ? AbortSignal.any([signal, bridge.exited.signal]) : bridge.exited.signal,
 				options,
 			),
-		take: (bus, agentId, from) => bus.take(agentId, from),
+		take: (bus, agentId, from, instanceId) => bus.take(agentId, from, instanceId),
 		unreadCount: (bus, agentId) => bus.unreadCount(agentId),
-		recordReply: (bus, from, to) => bus.recordReply(from, to),
+		recordReply: (bus, from, to, toInstance) => bus.recordReply(from, to, toInstance),
 		forgetAgent: (bus, agentId) => bus.forgetAgent(agentId),
 		// A hold a dead worker took must not keep its agent's marks for the rest of the session.
 		holdSentMarks: (bus, agentId) => bridge.track(bus.holdSentMarks(agentId)),

@@ -13,9 +13,36 @@
  * resulting side effect.
  */
 import type { Model } from "@oh-my-pi/pi-ai";
-import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
-import type { ResolvedModelRoleValue } from "../config/model-resolver";
+import { isSameServingRoute, type ResolvedModelRoleValue } from "../config/model-resolver";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
+import type { ResolvedRoleModel } from "@oh-my-pi/pi-tui/overlays/model-picker";
+
+/**
+ * Whether the session already serves `target`'s route, so moving to it would change nothing: the same route string
+ * and the same API ({@link isSameServingRoute}). A row of one model on another API is another route — it reads
+ * another history, another provider session and another prompt cache — so plan mode switches to it like any other
+ * model. False when the session holds no model, as a comparison with nothing was before.
+ */
+export function servesSameRoute(current: Model | undefined, target: Model): boolean {
+	return current !== undefined && isSameServingRoute(current, target);
+}
+
+/**
+ * The index in `models` of the entry whose application lands where restoring `restored` lands: the same serving
+ * route ({@link servesSameRoute}) and, for an entry that names a thinking level of its own, that level. `-1` when
+ * no entry does, which makes the operator's tier pick a real choice rather than the restore the session performs
+ * anyway.
+ */
+export function restoredPlanCycleIndex(
+	models: readonly ResolvedRoleModel[],
+	restored: { model: Model; thinkingLevel?: ConfiguredThinkingLevel },
+): number {
+	return models.findIndex(entry => {
+		if (!servesSameRoute(entry.model, restored.model)) return false;
+		if (!entry.explicitThinkingLevel) return true;
+		return entry.thinkingLevel === restored.thinkingLevel;
+	});
+}
 
 /** The action implied by resolving the `plan` role against the active model. */
 export type PlanModelTransition =
@@ -44,7 +71,7 @@ export function resolvePlanModelTransition(
 ): PlanModelTransition {
 	if (!resolved.model) return { kind: "none" };
 	const planThinkingLevel = resolved.explicitThinkingLevel ? resolved.thinkingLevel : undefined;
-	if (modelsAreEqual(currentModel, resolved.model)) {
+	if (servesSameRoute(currentModel, resolved.model)) {
 		return planThinkingLevel ? { kind: "thinking", thinkingLevel: planThinkingLevel } : { kind: "none" };
 	}
 	return { kind: "apply", model: resolved.model, thinkingLevel: planThinkingLevel, deferred: isStreaming };

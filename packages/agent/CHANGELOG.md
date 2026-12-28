@@ -10,6 +10,7 @@
 
 ### Added
 
+- Added `Agent.holdQueuedDelivery()` (counted, with `isQueuedDeliveryHeld`): while any hold is up, a take returns only messages a hold staged, oldest first across holds and queues; unstaged input, parked batches and follow-up wakes wait, and a continuation that found only held input ends without a run.
 - Added `Agent.onEmptyQueuedMessageDequeue`: called when a dequeue that ran the before-dequeue hooks ends without a batch to prepare (queue cleared while hooks awaited, gate vetoed every message, or run aborted), so state left by those hooks ends with the batch
 - `Agent.withdrawUndeliveredQueuedMessages` can remove matching messages before an abort while leaving other inputs with the run. A filtered withdrawal leaves live steering with the run once the socket sends it. Removing one message from the opening queue batch leaves the rest eligible for the same continuation.
 - Added `BeforeToolCallResult.deadlineMs`, a per-call execution deadline: the loop starts its clock when the tool starts executing, stops it while the tool holds it (the new `ToolCallContext.holdDeadline`, for a wait such as an approval prompt), and when it passes aborts the call's signal, stops waiting for the tool even if the tool ignores the signal, reports one error result for the call, drops the tool's later result, updates and passive context, and makes the next model request. `ToolCallDeadline` is exported for hosts that dispatch calls outside the loop
@@ -33,10 +34,12 @@
 - Added `Agent.sentToolDefinition()` and `Agent.restoreSentToolDefinitions()`, with `SentToolDefinitions.get()`: a host reads the definition the agent last sent for a tool, and a resumed host gives back the definitions its transcript stores, so a withdrawn tool the conversation still declares goes out in the bytes the transcript's requests sent it in
 - Added `Agent.lastTurnToolChoice`, the hard tool choice the latest turn's request went out with, and `AgentContinueOptions.toolChoice` (`Agent.continue(signal, { toolChoice })`), which the run's first turn takes ahead of any queued directive, so a host's retry of a turn that ended with nothing to keep goes out with that turn's choice
 - Added `AgentLoopConfig.onToolFreeTurn` and `Agent.toolFreeTurn`, which tell a host whether the running turn takes no tool call, so it can skip work it would start from a tool call the reply streams
+- Added `Agent.resolveModel()`: the model the agent adopts for a model, through its model resolver when one is set
 
 ### Changed
 
 - Prune passes look up tool calls before the compaction boundary in an index built once per boundary and branch, instead of re-reading that history on every pass that misses a call
+- `Agent.refitModel` returns false and changes nothing for a model on another API: the API is part of a route, so a run in flight never goes on on another API with the history built for its own
 
 ### Fixed
 

@@ -1488,6 +1488,8 @@ export interface CompactionPreparation {
 	previousSummaryTimestamp?: string;
 	/** Preserved opaque compaction payload from the previous compaction, if any. */
 	previousPreserveData?: Record<string, unknown>;
+	/** Id of the previous compaction entry, whose stored no-reasoning variant alone a reader takes for it. */
+	previousCompactionId?: string;
 	/** File operations extracted from messagesToSummarize */
 	fileOps: snapcompact.FileOperations;
 	/** Compaction settions from settings.jsonl	*/
@@ -1748,6 +1750,7 @@ export function prepareCompaction(
 		previousSummary: previousCompaction?.summary,
 		previousSummaryTimestamp: previousCompaction?.timestamp,
 		previousPreserveData: previousCompaction?.preserveData,
+		previousCompactionId: previousCompaction?.id,
 		fileOps,
 		settings,
 	};
@@ -1890,6 +1893,7 @@ export async function compact(
 		tokensBefore,
 		previousSummary,
 		previousPreserveData,
+		previousCompactionId,
 		fileOps,
 		settings,
 	} = preparation;
@@ -1953,7 +1957,12 @@ export async function compact(
 	const storedSnapcompactArchive = snapcompact.getPreservedArchive(previousPreserveData);
 	const snapcompactView =
 		storedSnapcompactArchive && withoutThinking
-			? snapcompact.viewWithoutThinking(previousSummary ?? "", storedSnapcompactArchive)
+			? snapcompact.viewWithoutThinking(
+					previousSummary ?? "",
+					storedSnapcompactArchive,
+					undefined,
+					previousCompactionId,
+				)
 			: undefined;
 	const previousSnapcompactArchive = snapcompactView?.archive ?? storedSnapcompactArchive;
 	const previousSummaryForReader =

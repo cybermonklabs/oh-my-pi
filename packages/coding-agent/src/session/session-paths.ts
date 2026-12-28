@@ -14,7 +14,14 @@ import {
 } from "@oh-my-pi/pi-utils/dirs";
 import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import * as logger from "@oh-my-pi/pi-utils/logger";
-import { defaultSessionStorage, isSessionStoreWriteRefusal, type SessionStorage } from "./session-storage";
+import {
+	defaultSessionStorage,
+	heldJournalSpend,
+	isSessionStoreWriteRefusal,
+	isSpendSidecarName,
+	moveSpendSidecar,
+	type SessionStorage,
+} from "./session-storage";
 
 const migratedSessionRoots = new Set<string>();
 
@@ -28,11 +35,23 @@ function migrateSessionDirPath(oldPath: string, newPath: string): void {
 		for (const file of fs.readdirSync(oldPath)) {
 			const src = path.join(oldPath, file);
 			const dst = path.join(newPath, file);
+			// A sidecar is not moved on its own: its journal's move binds it again at the destination, and one whose
+			// journal stays behind names a file no longer beside it. The sweep below removes what is left over, so
+			// this is not a collision to preserve and is not logged as one.
+			if (isSpendSidecarName(src)) continue;
 			if (fs.existsSync(dst)) {
 				logger.warn("Session directory migration collision; preserving legacy entry", { src, dst });
 				continue;
 			}
+			// A rename moves the file's change time, which the summary binds: read it before, bind it after.
+			const held = heldJournalSpend(src);
 			fs.renameSync(src, dst);
+			moveSpendSidecar(src, dst, held);
+		}
+		for (const file of fs.readdirSync(oldPath)) {
+			const src = path.join(oldPath, file);
+			// A sidecar left beside a journal the collision kept stays with it; any other is this move's leftover.
+			if (isSpendSidecarName(src) && !fs.existsSync(src.slice(0, -".spend".length))) fs.rmSync(src, { force: true });
 		}
 		fs.rmdirSync(oldPath);
 		return;

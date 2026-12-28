@@ -23,8 +23,9 @@ export interface BranchPromptCacheObservation {
 	/** Digest of the tool definitions the reply's request declared; undefined when none is recorded. */
 	toolsDigest: string | undefined;
 	/**
-	 * Lifetime the provider named for the entry, from the newest reply of the same model that reported its
-	 * cache-write split (a reply that only read the entry reports none); undefined when no reply named one.
+	 * Lifetime the provider named for the entry, from the newest reply whose request read or wrote that same entry and
+	 * reported its cache-write split (a reply that only read the entry reports none; another endpoint or another wire
+	 * holds an entry of its own); undefined when no reply named one.
 	 */
 	reportedTtlMs: number | undefined;
 }
@@ -36,12 +37,29 @@ export interface PromptCacheFold {
 	/** Newest tool definitions digest recorded in the scanned entries. */
 	toolsDigest: string | undefined;
 	observation: BranchPromptCacheObservation | undefined;
-	/** The newest reply's model and the lifetime it named for the entry it wrote; see `reportedTtlMs`. */
-	reported: { provider: string; model: string; ttlMs: number } | undefined;
+	/** The route of the newest reply that named a lifetime for the entry it wrote; see `reportedTtlMs`. */
+	reported: { provider: string; model: string; api: string; cacheKey: string | undefined; ttlMs: number } | undefined;
 }
 
 function emptyPromptCacheFold(): PromptCacheFold {
 	return { digest: undefined, toolsDigest: undefined, observation: undefined, reported: undefined };
+}
+
+/**
+ * Whether the entry a lifetime was named for is the entry `reply`'s request read or wrote: the same cache, so the
+ * same wire at the same endpoint. The key a reply records of the model its request went out as
+ * (`promptCacheModelKey`: provider, id, wire API and endpoint) decides, read from the replies themselves and never
+ * recomputed, so no live setting moves it. A reply written before that record compares by provider, model and API,
+ * as it did, which a Kimi Code format switch since can move to another endpoint.
+ */
+function sameCacheEntry(
+	reported: NonNullable<PromptCacheFold["reported"]>,
+	reply: Pick<AssistantMessage, "provider" | "model" | "api" | "promptCacheModelKey">,
+): boolean {
+	if (reported.cacheKey !== undefined && reply.promptCacheModelKey !== undefined) {
+		return reported.cacheKey === reply.promptCacheModelKey;
+	}
+	return reported.provider === reply.provider && reported.model === reply.model && reported.api === reply.api;
 }
 
 /** Folds `entry` into what the newest reply that read or wrote the prompt cache left. */
@@ -89,7 +107,15 @@ function stepPromptCache(fold: PromptCacheFold, entry: SessionEntry): void {
 		fold.digest !== undefined;
 	if (reply.stopReason === "error" || (cachedTokens <= 0 && !abortedAfterDispatch)) return;
 	const ttlMs = observedPromptCacheTtlMs(reply.usage);
-	if (ttlMs !== undefined) fold.reported = { provider: reply.provider, model: reply.model, ttlMs };
+	if (ttlMs !== undefined) {
+		fold.reported = {
+			provider: reply.provider,
+			model: reply.model,
+			api: reply.api,
+			cacheKey: reply.promptCacheModelKey,
+			ttlMs,
+		};
+	}
 	const reported = fold.reported;
 	fold.observation = {
 		reply,
@@ -98,8 +124,7 @@ function stepPromptCache(fold: PromptCacheFold, entry: SessionEntry): void {
 		compacted: false,
 		promptDigest: fold.digest,
 		toolsDigest: fold.toolsDigest,
-		reportedTtlMs:
-			reported?.provider === reply.provider && reported.model === reply.model ? reported.ttlMs : undefined,
+		reportedTtlMs: reported && sameCacheEntry(reported, reply) ? reported.ttlMs : undefined,
 	};
 }
 
@@ -113,7 +138,7 @@ export function observePromptCache(branch: readonly SessionEntry[]): BranchPromp
 /** {@link observePromptCache} as a fold over the branch. */
 export const promptCacheReducer: SessionReducer<PromptCacheFold, BranchPromptCacheObservation | undefined> = {
 	id: "core.prompt-cache",
-	version: 2,
+	version: 4,
 	scope: "path",
 	retains: "the newest reply that read or wrote the prompt cache, with what followed it, and the newest digests",
 	init: emptyPromptCacheFold,

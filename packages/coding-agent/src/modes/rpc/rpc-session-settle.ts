@@ -18,19 +18,14 @@ export type RpcScheduledTurnProbe = () => boolean;
  * A session wait that ends when one settle input clears, or (`settleAsyncWork`) when the background
  * work it saw has finished and delivered, which can happen with no `agent_end`.
  */
-type SettleInputWait =
-	| "waitForAdmittedSubmissions"
-	| "waitForStreamEnd"
-	| "waitForQueueDrain"
-	| "settleAsyncWork"
-	| "waitForSessionTransition";
+type SettleInputWait = "waitForAdmittedSubmissions" | "waitForStreamEnd" | "waitForQueueDrain" | "settleAsyncWork";
 
 /**
  * Session surface watched for RPC quiescence: the settle predicate's inputs, the background
  * drain, the disposal and transition flags, and the waits that re-check them.
  */
 export type RpcSessionSettleState = SessionSettleHost &
-	Pick<AgentSession, "isDisposed" | "isSessionTransitioning" | SettleInputWait>;
+	Pick<AgentSession, "isDisposed" | "isSessionTransitioning" | "onSessionTransitionsSettled" | SettleInputWait>;
 
 /**
  * A scheduled-turn probe whose every "not settled" answer marks `watcher` active,
@@ -79,6 +74,8 @@ export class RpcSessionSettleWatcher {
 	#holds = 0;
 	/** Settle waits with a re-check armed: at most one per input. */
 	readonly #armedWaits = new Set<SettleInputWait>();
+	/** A re-check armed for the end of the session transitions ({@link #recheckAfterTransitions}). */
+	#transitionRecheckArmed = false;
 	readonly #session: RpcSessionSettleState;
 	readonly #output: (frame: RpcSessionSettledFrame) => void;
 	readonly #scheduledTurn: RpcScheduledTurnProbe | undefined;
@@ -154,7 +151,20 @@ export class RpcSessionSettleWatcher {
 		if (session.isStreaming) this.#recheckAfter("waitForStreamEnd");
 		if (session.queuedMessageCount > 0) this.#recheckAfter("waitForQueueDrain");
 		if (session.hasPendingAsyncWork()) this.#recheckAfter("settleAsyncWork");
-		if (session.isSessionTransitioning) this.#recheckAfter("waitForSessionTransition");
+		if (session.isSessionTransitioning) this.#recheckAfterTransitions();
+	}
+
+	/**
+	 * Re-check settlement once the session transitions settle. Through the settle callback, not a wait: the
+	 * watcher may run in a transition's own context, and nothing waits for the re-check.
+	 */
+	#recheckAfterTransitions(): void {
+		if (this.#transitionRecheckArmed) return;
+		this.#transitionRecheckArmed = true;
+		this.#session.onSessionTransitionsSettled(() => {
+			this.#transitionRecheckArmed = false;
+			void this.check();
+		});
 	}
 
 	/**

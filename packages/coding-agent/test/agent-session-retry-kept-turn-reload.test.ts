@@ -6,22 +6,29 @@
  * file, as a resume, a reload or a compaction rebuilds it: the continuation
  * picks up from that turn, so without it the model would never see the first
  * half of the answer, or would see a tool result whose call is gone. The file
- * marks such a turn `continued`; a failed turn the retry replaced, or one whose
- * continuations all failed, stays out of that context. The hidden reminder a
- * continuation appends after the turn (pick up where it stopped) stays exactly
+ * marks such a turn `continued`, and so a turn whose continuations all failed
+ * while the live context keeps it; a failed turn the retry replaced stays out
+ * of that context. The hidden reminder a continuation appends after the turn
+ * (pick up where it stopped) stays exactly
  * where and while the turn does. The primary model's requests run the real
  * provider; only its HTTP client is replaced, so no request leaves the process.
  */
 import { describe, expect, it, vi } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, Model, ToolResultMessage } from "@oh-my-pi/pi-ai";
-import { toProviderContext } from "@oh-my-pi/pi-ai";
+import {
+	type AssistantMessage,
+	type Model,
+	streamSimple,
+	type ToolResultMessage,
+	toProviderContext,
+} from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { streamGoogle } from "@oh-my-pi/pi-ai/providers/google";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { convertToLlm, restoreLeftOutTurns } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { CONTINUE_REMINDER_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
@@ -69,6 +76,40 @@ function continuedTurns(sessionManager: SessionManager): string[] {
 				? conversation([entry.message])
 				: [],
 		);
+}
+
+/**
+ * The request a session on `model` sends for a next prompt after `messages`, as the provider builds it: the
+ * conversion the session's requests go through (the turns a rebuild left out put back where a later turn follows
+ * them), then the provider's wire messages, read at its payload hook and aborted before anything goes out. The
+ * provider decides what goes out: it drops a failed turn that wrote nothing and sends a stand-in for it, which a
+ * rebuilt context marks on the message before the turn it left out.
+ */
+async function nextRequest(model: Model | undefined, messages: readonly AgentMessage[]): Promise<unknown> {
+	if (!model) throw new Error("Expected the session's model");
+	const prompt: AgentMessage = { role: "user", content: "And then?", timestamp: 9_999_999_999_999 };
+	const controller = new AbortController();
+	const payload = Promise.withResolvers<unknown>();
+	const stream = streamSimple(
+		model,
+		{ systemPrompt: ["Test"], messages: convertToLlm(restoreLeftOutTurns([...messages, prompt])), tools: [] },
+		{
+			apiKey: `${model.provider}-test-key`,
+			signal: controller.signal,
+			onPayload: body => {
+				payload.resolve(body);
+				controller.abort();
+			},
+		},
+	);
+	void stream.result().then(
+		message => payload.reject(new Error(`No request body was built (${message.errorMessage})`)),
+		error => payload.reject(error),
+	);
+	const body = await payload.promise;
+	if (body && typeof body === "object" && "messages" in body) return body.messages;
+	if (body && typeof body === "object" && "contents" in body) return body.contents;
+	throw new Error("Expected a request body with messages or contents");
 }
 
 /** A primary turn cut off after {@link FIRST_TEXT}, by the failure the case's continuation follows. */
@@ -131,6 +172,25 @@ describe("a kept and continued turn in the context rebuilt from the session file
 	const malformedCallPrimary = (turns: PrimaryTurn[]): PrimarySetup => {
 		sessions.authStorage.keys.setRuntime("google", "google-test-key");
 		return geminiPrimary(turns);
+	};
+	/**
+	 * Has `session` aborted (Esc) once the continuation a rate limit's wait scheduled waits its last tick to start,
+	 * with its continue reminder the live tail. Returns the abort, once it started.
+	 */
+	const abortAtScheduledContinuation = (session: AgentSession): (() => Promise<void> | undefined) => {
+		const wait = sessions.schedulerWait;
+		const advance = wait.getMockImplementation();
+		if (!advance) throw new Error("Expected the harness to mock scheduler.wait");
+		let aborted: Promise<void> | undefined;
+		wait.mockImplementation((delayMs, options) => {
+			// The scheduled continuation waits here once the reminder is the live tail.
+			const tail = session.agent.state.messages.at(-1);
+			if (!aborted && tail?.role === "custom" && tail.customType === CONTINUE_REMINDER_MESSAGE_TYPE) {
+				aborted = session.abort();
+			}
+			return advance(delayMs, options);
+		});
+		return () => aborted;
 	};
 
 	// Regression: a rate limit cuts off an answer after its text is on screen,
@@ -252,16 +312,22 @@ describe("a kept and continued turn in the context rebuilt from the session file
 	});
 
 	// Regression: a rate limit cuts off an answer and every continuation is
-	// refused until the attempts are spent; the user resumes the session and
-	// retries, and after the next resume the model sees the abandoned first
-	// half of the answer in front of the fresh one.
-	it("leaves out a kept turn whose continuations all failed, after a resume and a retry", async () => {
+	// refused until the attempts are spent. The live session keeps the kept
+	// turn and its reminder, sends them with the next prompt, and a Retry asks
+	// again for the continuation that failed; after a resume the reopened file
+	// held neither, and a Retry asked again from the prompt.
+	it("keeps a kept turn whose continuations all failed after a reopen, as live, and a retry after a resume continues from it", async () => {
 		const first = await runAndReopen([
 			{ stream: MESSAGE_START_FRAME + TEXT_FRAMES + RATE_LIMIT_FRAME },
 			HTTP_RATE_LIMIT,
 		]);
 		expect(first.failedEntry).toMatchObject({ message: { retryRecovery: { status: "superseded" } } });
-		expect(first.failedEntry).not.toMatchObject({ message: { continued: true } });
+		// The live session still holds the kept turn and its reminder once its saga failed, and sends them with the
+		// next prompt; the reopened file sends the same request.
+		const model = first.session.model;
+		expect(await nextRequest(model, first.reopened.buildSessionContext().messages)).toEqual(
+			await nextRequest(model, first.session.agent.state.messages),
+		);
 
 		sessions.answers = [{ stream: answer(FRESH_TEXT) }];
 		const resumed = await sessions.startSession(first.reopened, {
@@ -269,25 +335,65 @@ describe("a kept and continued turn in the context rebuilt from the session file
 		});
 		expect(await resumed.retry()).toBe(true);
 		await resumed.waitForIdle();
+		// The Retry asks again for the failed continuation, after the kept turn and its reminder.
+		const keptTurn = `assistant[text:${FIRST_TEXT}]`;
+		expect(modelConversation(sessions.requestMessages.at(-1) ?? [])).toEqual([
+			"user",
+			keptTurn,
+			expect.stringMatching(/^developer:/),
+		]);
 		const reopened = await sessions.reopen(first.reopened);
 
 		const rebuilt = conversation(reopened.buildSessionContext().messages);
-		expect(rebuilt).toEqual(["user", `assistant[text:${FRESH_TEXT}]`]);
+		expect(rebuilt).toEqual(["user", keptTurn, `assistant[text:${FRESH_TEXT}]`]);
 		expect(rebuilt).toEqual(conversation(resumed.agent.state.messages));
 	});
 
-	// A cut stream whose continuations are cut too, until the continuation cap
-	// ends the run on the error: no continuation succeeded, so no kept turn is
-	// marked and the rebuild leaves them all out.
-	it("leaves out the turns cut streams ended when every continuation failed", async () => {
+	// Regression: every continuation of a rate-limited turn is refused until
+	// the attempts are spent, and an abort (Esc) lands as that saga's end is
+	// published, so the run stops before its failure settles. The live context
+	// keeps the kept turn and its reminder, and the next prompt sends them; the
+	// saga's end must mark the turn, as the settle that the abort skipped
+	// would have marked it, or the context rebuilt from the file leaves both out.
+	it("rebuilds a kept turn whose continuations all failed as live after an abort at the saga's end", async () => {
+		sessions.answers = [{ stream: MESSAGE_START_FRAME + TEXT_FRAMES + RATE_LIMIT_FRAME }, HTTP_RATE_LIMIT];
+		const sessionManager = sessions.createSessionManager();
+		const session = await sessions.startSession(sessionManager);
+		let aborted: Promise<void> | undefined;
+		session.subscribe(event => {
+			if (event.type === "auto_retry_end" && !event.success && !aborted) aborted = session.abort();
+		});
+		await session.prompt("Answer in two parts");
+		await session.waitForIdle();
+		expect(aborted).toBeDefined();
+		await aborted;
+		await session.waitForIdle();
+		const keptTurn = `assistant[text:${FIRST_TEXT}]`;
+		expect(modelConversation(session.agent.state.messages).slice(0, 3)).toEqual([
+			"user",
+			keptTurn,
+			expect.stringMatching(/^developer:/),
+		]);
+
+		const reopened = await sessions.reopen(sessionManager);
+		expect(continuedTurns(reopened)).toEqual([keptTurn]);
+		expect(await nextRequest(session.model, reopened.buildSessionContext().messages)).toEqual(
+			await nextRequest(session.model, session.agent.state.messages),
+		);
+	});
+
+	// Regression: a cut stream whose continuations are cut too, until the
+	// continuation cap ends the run on the error. The live context keeps every
+	// turn a continuation went out from, with its reminder, and the next prompt
+	// sends them: each is marked `continued`. The turn the cap ended on, which
+	// no continuation went out from, is not.
+	it("marks the turns cut streams ended when every continuation failed, as the live context keeps them", async () => {
 		const result = await runAndReopen([{ stream: MESSAGE_START_FRAME + TEXT_FRAMES + OVERLOADED_FRAME }]);
 
-		expect(result.requests).toBeGreaterThan(1);
-		expect(result.rebuilt).toEqual(["user"]);
-		const continued = result.reopened
-			.getEntries()
-			.filter(entry => entry.type === "message" && entry.message.role === "assistant" && entry.message.continued);
-		expect(continued).toEqual([]);
+		const keptTurn = `assistant[text:${FIRST_TEXT}]`;
+		expect(result.requests).toBe(4);
+		expect(result.live).toEqual(["user", keptTurn, keptTurn, keptTurn, keptTurn]);
+		expect(continuedTurns(result.reopened)).toEqual([keptTurn, keptTurn, keptTurn]);
 	});
 
 	// Regression: a cut stream's continuation is aborted and `/compact`
@@ -362,21 +468,10 @@ describe("a kept and continued turn in the context rebuilt from the session file
 		];
 		const sessionManager = sessions.createSessionManager();
 		const session = await sessions.startSession(sessionManager);
-		const wait = sessions.schedulerWait;
-		const advance = wait.getMockImplementation();
-		if (!advance) throw new Error("Expected the harness to mock scheduler.wait");
-		let aborted: Promise<void> | undefined;
-		wait.mockImplementation((delayMs, options) => {
-			// The scheduled continuation waits here once the reminder is the live tail.
-			const tail = session.agent.state.messages.at(-1);
-			if (!aborted && tail?.role === "custom" && tail.customType === CONTINUE_REMINDER_MESSAGE_TYPE) {
-				aborted = session.abort();
-			}
-			return advance(delayMs, options);
-		});
+		const aborted = abortAtScheduledContinuation(session);
 		await session.prompt("Answer in two parts");
 		await session.waitForIdle();
-		await aborted;
+		await aborted();
 		const keptTurn = `assistant[text:${FIRST_TEXT}]`;
 		const reminder = expect.stringMatching(/^developer:/);
 		expect(sessions.requests).toBe(1);
@@ -392,6 +487,35 @@ describe("a kept and continued turn in the context rebuilt from the session file
 		const reopened = await sessions.reopen(sessionManager);
 		expect(modelConversation(reopened.buildSessionContext().messages)).toEqual(live);
 		expect(continuedTurns(reopened)).toEqual([keptTurn]);
+	});
+
+	// Regression: that abort ends the retry saga with the kept turn and its
+	// reminder in the live context, and the next prompt sends them; the saga's
+	// end marked nothing, so the context rebuilt from the file left both out.
+	it("rebuilds the kept turn and its reminder as live after the continuation was cancelled", async () => {
+		sessions.answers = [
+			{ stream: MESSAGE_START_FRAME + TEXT_FRAMES + RATE_LIMIT_FRAME },
+			{ stream: CONTINUED_ANSWER },
+		];
+		const sessionManager = sessions.createSessionManager();
+		const session = await sessions.startSession(sessionManager);
+		const aborted = abortAtScheduledContinuation(session);
+		await session.prompt("Answer in two parts");
+		await session.waitForIdle();
+		await aborted();
+		const keptTurn = `assistant[text:${FIRST_TEXT}]`;
+		expect(sessions.requests).toBe(1);
+		expect(modelConversation(session.agent.state.messages)).toEqual([
+			"user",
+			keptTurn,
+			expect.stringMatching(/^developer:/),
+		]);
+
+		const reopened = await sessions.reopen(sessionManager);
+		expect(continuedTurns(reopened)).toEqual([keptTurn]);
+		expect(await nextRequest(session.model, reopened.buildSessionContext().messages)).toEqual(
+			await nextRequest(session.model, session.agent.state.messages),
+		);
 	});
 
 	// A stream cut after text is continued outside any retry; that
@@ -428,18 +552,24 @@ describe("a kept and continued turn in the context rebuilt from the session file
 		expect(retried).toMatchObject({ message: { content: [{ type: "text", text: "Two." }] } });
 	});
 
-	// Every other end of a run that kept a turn (here a stated wait past
-	// retry.maxDelayMs on its continuation) marks no `continued`, so the
-	// rebuild leaves the turn out, as it did before the marker existed.
-	it("leaves out a kept turn whose continuation stated a wait past retry.maxDelayMs", async () => {
+	// Regression: a kept turn's continuation states a wait past
+	// retry.maxDelayMs, which ends the retry saga without recording its
+	// attempts. The live context keeps the kept turn and its reminder, and the
+	// next prompt sends them; the saga's end marked nothing, so the context
+	// rebuilt from the file left both out.
+	it("keeps a kept turn whose continuation stated a wait past retry.maxDelayMs, as live", async () => {
 		const result = await runAndReopen([
 			{ stream: MESSAGE_START_FRAME + TEXT_FRAMES + RATE_LIMIT_FRAME },
 			{ ...HTTP_RATE_LIMIT, retryAfterSeconds: 600 },
 		]);
 
-		expect(result.rebuilt).toEqual(["user"]);
-		expect(result.failedEntry).toMatchObject({ message: { content: [{ type: "text", text: FIRST_TEXT }] } });
-		expect(result.failedEntry).not.toMatchObject({ message: { continued: true } });
+		expect(result.failedEntry).toMatchObject({
+			message: { content: [{ type: "text", text: FIRST_TEXT }], continued: true },
+		});
+		const model = result.session.model;
+		expect(await nextRequest(model, result.reopened.buildSessionContext().messages)).toEqual(
+			await nextRequest(model, result.session.agent.state.messages),
+		);
 	});
 
 	// Regression guard: a failed tool-call turn the retry replaced (it carries
@@ -684,16 +814,19 @@ describe("a kept and continued turn in the context rebuilt from the session file
 			expect(modelConversation(reopened.buildSessionContext().messages)).toEqual(live);
 		});
 
-		// Regression guard: a kept turn no continuation finished stays out of a
-		// rebuilt context, and so must the reminders recorded after it, or the
-		// model would read "continue where you stopped" after nothing.
-		it("leaves out the kept turns and their reminders when every continuation failed", async () => {
+		// Regression: every continuation of the kept turn fails and the run ends on the error. The live context keeps
+		// the kept turns and their reminders, and the next prompt sends them; the context rebuilt from the file left
+		// them out, so a resumed session sent another request.
+		it("rebuilds the kept turns and their reminders as live when every continuation failed", async () => {
 			const { answers, options } = primary([CUT]);
 			const result = await runAndReopen(answers, options);
 
 			expect(sessions.requestMessages.length).toBeGreaterThan(1);
 			expect(branchConversation(result.reopened)).toContain(`custom:${CONTINUE_REMINDER_MESSAGE_TYPE}`);
-			expect(modelConversation(result.reopened.buildSessionContext().messages)).toEqual(["user"]);
+			const model = result.session.model;
+			expect(await nextRequest(model, result.reopened.buildSessionContext().messages)).toEqual(
+				await nextRequest(model, result.session.agent.state.messages),
+			);
 		});
 	});
 

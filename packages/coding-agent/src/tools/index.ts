@@ -31,10 +31,12 @@ import type { PlanModeState } from "../plan-mode/state";
 import type { CallContext, SpotlightSession } from "../spotlight/types";
 import type { AgentLifecycleApi } from "../registry/agent-lifecycle";
 import type { AgentRegistryApi } from "../registry/agent-registry";
+import type { AgentSessionHandle } from "../session/agent-session-handle";
 import type { ArtifactManagerApi } from "../session/artifacts";
 import type { ClientBridge } from "../session/client-bridge";
 import type { CostGateApi } from "../session/cost-gate";
 import type { CustomMessage } from "../session/messages";
+import type { RequestedModelRouting } from "../config/model-resolver";
 import type { UsageStatistics } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
 import type { ToolChoiceQueue } from "../session/tool-choice-queue";
@@ -216,6 +218,20 @@ export interface AcceptedModelAlias {
 	isValid(): boolean;
 }
 
+/**
+ * What a background writer to a session's journal reads of that session's transitions (a switch, a reload, `/new`, a
+ * branch). While one is pending the session manager may hold a provisional journal; a rollback puts the old one back.
+ * An `AgentSession` satisfies it.
+ */
+export interface SessionTransitionView {
+	/** A transition of the session is pending. */
+	readonly isSessionTransitioning: boolean;
+	/** Runs `callback` once every pending transition settled (published or rolled back); returns at once. */
+	onSessionTransitionsSettled(callback: () => void): void;
+	/** The journal readers are given: the committed binding, never a provisional one. */
+	readonly publishedSessionFile: string | undefined;
+}
+
 /** Session context for tool factories */
 export interface ToolSession {
 	/** Current working directory */
@@ -355,6 +371,8 @@ export interface ToolSession {
 	getEvalSessionId?: () => string | null;
 	/** Get session file */
 	getSessionFile: () => string | null;
+	/** The owning session's transitions; a writer to {@link sessionManager} that is not part of one waits them out. */
+	getSessionTransitions?: () => SessionTransitionView | undefined;
 	/**
 	 * Owning journal; full SDK managers also supply registered identity, the
 	 * cost ledger (`appendModelUsage`) without changing advisor-local IDs, and
@@ -398,6 +416,11 @@ export interface ToolSession {
 	getMnemopiSessionState?: () => MnemopiSessionState | undefined;
 	/** Agent identity used for IRC routing. Returns the registry id (e.g. "Main", "AuthLoader"). */
 	getAgentId?: () => string | null;
+	/**
+	 * The calling session itself, for what must come from that conversation and not from whichever session
+	 * holds the caller's name now: its session-instance id, and the hand-off of a message a `wait` takes.
+	 */
+	getAgentSession?: () => AgentSessionHandle | undefined;
 	/** Parent cache identity for sibling sharing; the child stores it independently of its initial model, and each request consumes it only when its own model opts in. */
 	getPromptCacheKey?: () => string | undefined;
 	/** Look up a registered tool by name (used by the eval js backend's tool bridge). */
@@ -483,6 +506,8 @@ export interface ToolSession {
 	 * the candidates its list gave it. The child's own first run chooses its route among them.
 	 */
 	getRequestedModelPatterns?: () => string[] | undefined;
+	/** The parent's requested model routes in order, with their routing policy. */
+	getRequestedModelRouting?: () => RequestedModelRouting | undefined;
 	/** Get the current session model object (provider/api capabilities), regardless of how it was chosen. */
 	getActiveModel?: () => Model | undefined;
 	/** Get the session's live per-family service tiers (undefined = none). Source of truth for subagent `tier.subagent: inherit`. */

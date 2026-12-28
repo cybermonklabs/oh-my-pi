@@ -296,7 +296,8 @@ function idsMissingFromRecords(entries: readonly SessionEntry[]): Record<string,
  * `value` as JSON, with each entry id minted after the reopen ({@link REOPEN_IDS} on) named by its order of first
  * appearance: the two runs of a feature mint other ids at other times (the partial one names a cold store's file when
  * it reads the entries before the cut), which changes no entry. A whole minted id a message records is named the same
- * way: each turn's id (`turnId`) is minted when the turn starts, after a different count of ids on each path.
+ * way: each turn's id (`turnId`) is minted when the turn starts, and each agent run's id (`runId`) when the run
+ * starts, each after a different count of ids on each path.
  */
 function withMintedIdsNamed(value: unknown): string {
 	const names = new Map<string, string>();
@@ -318,16 +319,26 @@ function sessionOutcome(manager: SessionManager, requests: readonly unknown[]): 
 /**
  * `entry` {@link withRecordStatesDecoded}, with each body digest its memory transcript state holds checked against the
  * entry its stored line in `file` holds ({@link memoryTranscriptBodyDigest}; a later patch of the entry is not in that
- * line) and taken again over that entry with each whole minted id named by its order in the line: a turn's id, which
- * its message records, is minted after a different count of ids on each path ({@link withMintedIdsNamed}), which
- * changes the digest of its body and nothing else. A digest that does not match its line's entry stays as stored.
+ * line) and taken again over that entry with each whole minted id named by its order in the line: a turn's id and its
+ * run's id, which its message records, are minted after a different count of ids on each path
+ * ({@link withMintedIdsNamed}), which changes the digest of its body and nothing else. A digest that does not match
+ * its line's entry stays as stored. With `plant`, each digest whose line holds a minted id is first replaced by
+ * `plant.digest` (counted): the control that a wrong digest is not taken again.
  */
-function withBodyDigestsNamed(entry: SessionEntry, file: Uint8Array): unknown {
+function withBodyDigestsNamed(
+	entry: SessionEntry,
+	file: Uint8Array,
+	plant?: { digest: string; count: number },
+): unknown {
 	const plain = withRecordStatesDecoded(entry) as { resume?: { reducers: { states: Record<string, unknown> } } };
 	const state = plain.resume?.reducers.states[memoryTranscriptReducer.id] as MemoryTranscriptState | undefined;
 	for (const item of Object.values(state?.items ?? {})) {
 		if (!item.line) continue;
 		const line = new TextDecoder().decode(file.subarray(item.line.start, item.line.start + item.line.bytes));
+		if (plant && /\b00000000-0000-4000-8000-0000001[0-9a-f]{5}\b/.test(line)) {
+			item.digest = plant.digest;
+			plant.count++;
+		}
 		if (item.digest !== memoryTranscriptBodyDigest(JSON.parse(line))) continue;
 		const names = new Map<string, string>();
 		const named = line.replace(/\b00000000-0000-4000-8000-0000001[0-9a-f]{5}\b/g, uuid => {
@@ -341,11 +352,11 @@ function withBodyDigestsNamed(entry: SessionEntry, file: Uint8Array): unknown {
 
 /**
  * What a later full open of the fixture's stored session gives, {@link withMintedIdsNamed}: a {@link storedOutcome}
- * whose newest entries are {@link withBodyDigestsNamed}, and the newest messages of the context it rebuilds for the
- * model, without their {@link TIMINGS}. Every compaction record's id filter holds each entry before its cut
- * ({@link idsMissingFromRecords}).
+ * whose newest entries are {@link withBodyDigestsNamed} (with `plant`, when given), and the newest messages of the
+ * context it rebuilds for the model, without their {@link TIMINGS}. Every compaction record's id filter holds each
+ * entry before its cut ({@link idsMissingFromRecords}).
  */
-async function reopenedOutcome(f: Fixture): Promise<string> {
+async function reopenedOutcome(f: Fixture, plant?: { digest: string; count: number }): Promise<string> {
 	const reopened = await SessionManager.open(f.file, f.dir, new FullReadStorage(), { suppressBreadcrumb: true });
 	const semantic = watchFullHistoryReads(reopened);
 	try {
@@ -356,7 +367,7 @@ async function reopenedOutcome(f: Fixture): Promise<string> {
 		const file = await Bun.file(f.file).bytes();
 		const stored = {
 			shape: shapeOf(entries),
-			newest: withoutTimings(entries.slice(-6).map(entry => withBodyDigestsNamed(entry, file))),
+			newest: withoutTimings(entries.slice(-6).map(entry => withBodyDigestsNamed(entry, file, plant))),
 			leaf: reopened.getLeafId(),
 		};
 		const context = withoutTimings(reopened.buildSessionContext().messages.slice(-6));
@@ -1431,6 +1442,14 @@ describe("release readers after a partial resume", () => {
 		// reopen patched and in the `entry_patch` record that names it).
 		expect((full.stored!.match(/"continued":true/g) ?? []).length).toBe(4);
 		expect((full.stored!.match(/"status":"recovered"/g) ?? []).length).toBeGreaterThanOrEqual(2);
+		// The control: a digest that does not match its line's entry stays as stored, so the comparison above sees a
+		// wrong digest on either path. The same open with a wrong digest planted on each line that holds a run's id
+		// differs from the one without.
+		const plant = { digest: "planted-digest", count: 0 };
+		const clean = await reopenedOutcome(f);
+		expect(clean).toBe(full.stored!);
+		expect(await reopenedOutcome(f, plant)).not.toBe(clean);
+		expect(plant.count).toBeGreaterThan(0);
 	}, 120_000);
 
 	// A resume record as the build before `core.last-message` wrote it, without that reducer's state and under the

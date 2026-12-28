@@ -28,6 +28,7 @@ import {
 } from "./indexed-session-storage";
 import { SESSION_TITLE_SLOT_BYTES, SESSION_TITLE_SLOT_ENTRY_TYPE } from "./session-entries";
 import { CANONICAL_SESSION_ID_RE } from "./session-id-format";
+import { decodeSpendSummary, encodeSpendSummary, type SessionSpend } from "./session-spend";
 import { STALE_STAGING_MS, utf8PartEnd, utf8Parts } from "./session-staging";
 import {
 	canonicalSessionIdPrefixEnd,
@@ -160,7 +161,9 @@ export interface SqlSessionStorageOptions {
 	/**
 	 * Session table name. Default: `omp_session_files`; appended parts live in
 	 * `<table>_parts`, blobs a session cannot draw again in `<table>_blobs`,
-	 * and the session id each stored file's header names in `<table>_ids`.
+	 * the session id each stored file's header names in `<table>_ids`, and
+	 * the spend summary each session's writer published with its last write
+	 * in `<table>_spend`.
 	 * Must match `[A-Za-z_][A-Za-z0-9_]{0,56}`: at most 57 characters, so
 	 * `<table>_parts`, `<table>_blobs` and the other derived names, whose
 	 * suffixes are at most 6 characters, fit the 63-character identifier limit.
@@ -174,10 +177,13 @@ export interface SqlSessionStorageOptions {
 	 * table during `create()`; the id table, `<table>_ids`, and its index go
 	 * in statements of their own, and a login that may not make them leaves
 	 * the store without them (no-ids mode, see `SqlSessionStorageBackend`).
+	 * The spend table, `<table>_spend`, is made with the others where this
+	 * login may make tables; a store without it, or whose login may not read
+	 * and write it, keeps no spend summaries and reads every one as unknown.
 	 * Default: true. With false, `create()` runs no DDL and refuses to start
 	 * unless the schema docs/session.md ("SQL session storage") describes is
-	 * in place, the id table aside: a store that finds none runs in no-ids
-	 * mode. Use it when the tables are owned by an external migration.
+	 * in place, the id and spend tables aside: a store that finds none runs
+	 * without it. Use it when the tables are owned by an external migration.
 	 */
 	createTable?: boolean;
 	/**
@@ -364,6 +370,10 @@ interface DialectQueries {
 	 *   database whose encoding is not UTF8, it answers `undecided`. Either
 	 *   way it sets no row for those bytes, and the store applies the rule in
 	 *   statements of its own, after it, under the row's lock;
+	 * - with `spendRow`, `spend_set`: the spend row of `@path` set to
+	 *   `@summary`, bound to `@mtime` ({@link SpendQueries}), where the
+	 *   session row grew (it reads `grown`), so its lock follows the session
+	 *   row's, as every writer of a spend row takes them;
 	 * - `locked`: the rows of the blobs `@hashes` names that the table holds,
 	 *   share-locked in `sha256` order (as {@link lockBlobs} locks them), and
 	 *   `referenced`: the references of `@path` to those blobs.
@@ -383,7 +393,7 @@ interface DialectQueries {
 	 * hashes it locked, null for none) and, with `idRows`, `stale` and
 	 * `undecided` (null for bytes outside the header window).
 	 */
-	pgAppend: ((rung: number, idRows: boolean) => Statement) | undefined;
+	pgAppend: ((rung: number, idRows: boolean, spendRow: boolean) => Statement) | undefined;
 	/** The session's `byte_len`, row-locked for the rest of the transaction where the dialect can. */
 	lockSize: Statement;
 	/** Insert or replace the session row of a full write. */
@@ -626,6 +636,45 @@ interface DialectQueries {
 	/** PostgreSQL and SQLite: drop the reference of `@path` to `@sha256` while `@path` has no session row. */
 	deleteDanglingRef: Statement;
 	/**
+	 * The kept table, `<table>_kept`: one row per blob hash a session delete
+	 * kept because no reference row named it any more, for a later collection
+	 * that reads transcript content (`#keepOrphans`). Keyed by hash and tied
+	 * to no session row, so the dangling-reference sweep
+	 * ({@link danglingRefs}) cannot take the record with a session that goes.
+	 * The table is optional: a store that cannot make it, finds another
+	 * relation under the name, or lacks a privilege or the key its insert
+	 * needs, keeps the blobs and records nothing.
+	 */
+	createKeptTable: string;
+	/**
+	 * Record `@sha256` as kept at `@kept` (epoch ms), unless the table has it:
+	 * `kept_ms` is when the hash was FIRST recorded and is never moved
+	 * forward, so a collection must not read it as the last time a delete
+	 * kept that blob. It is a note for a reader, not a clock to collect by;
+	 * what decides a collection is transcript content.
+	 */
+	insertKept: Statement;
+	/** Drop the kept records of `count` hashes, bound as `@h0` to `@h<count - 1>`. */
+	deleteKept(count: number): Statement;
+	/** PostgreSQL and MySQL: statements that change no row and need, each, one privilege the kept table's insert needs. */
+	keptProbes: Array<{ table: string; privilege: string; probe: Statement }>;
+	/**
+	 * How the kept table's own statements bound a lock they meet, in the two
+	 * places a dialect can carry one.
+	 * - `inTransaction`: `SET LOCAL`s a probe's own transaction runs first
+	 *   (PostgreSQL), which end with it and reach no other caller.
+	 * - `onOwn`: session `SET`s for the connection a MySQL open reserves for
+	 *   itself and closes afterwards. There the kept table's statements take a
+	 *   METADATA lock, whose wait is `lock_wait_timeout` (a day on MariaDB and
+	 *   a year on MySQL by default, whatever a deployment configures) and not
+	 *   `innodb_lock_wait_timeout`, so both are set; on a pooled
+	 *   connection these would reach the next caller, which is why that open
+	 *   reserves one. See {@link SqlSessionStorageBackend.#openKeptTable}.
+	 *
+	 * SQLite has neither.
+	 */
+	keptProbeWaits: { inTransaction: readonly string[]; onOwn: readonly string[] };
+	/**
 	 * PostgreSQL and MySQL: lock exclusive, in path order, the session rows of
 	 * `count` paths, with `under` every row under `@dir` too, by the
 	 * directory's range with the prefix compared exactly, as
@@ -648,6 +697,8 @@ interface DialectQueries {
 	lease: LeaseQueries | undefined;
 	/** The id table's statements. */
 	ids: IdQueries;
+	/** The spend table's statements. */
+	spend: SpendQueries;
 }
 
 /**
@@ -759,6 +810,70 @@ interface IdQueries {
 }
 
 /**
+ * Statements on the spend table, `<table>_spend`: one row per session path
+ * whose writer published a spend summary with its last write, the `summary`
+ * text {@link encodeSpendSummary} makes (the writer's cost and the byte length
+ * it expected after the write) and `mtime`, the `mtime_ms` that write gave the
+ * session row. A summary is valid only while its size is the session row's
+ * `byte_len` and its `mtime` the row's `mtime_ms`: a write since by a writer
+ * that publishes none (another build, a write without one) changes one of
+ * them. Every statement that changes a spend row runs in the transaction that
+ * changes the session row, after that row's lock: an append, a batch or a
+ * whole write sets it, a whole write without a summary deletes it, this
+ * build's title update and move carry a valid one to the new `mtime_ms`, and a
+ * delete takes the rows of the session rows it locked. No foreign key ties it
+ * to the session table, as for the id table.
+ */
+interface SpendQueries {
+	/** The table; on MySQL `path` is `VARCHAR(512)`, as in the other tables. */
+	createTable: string;
+	/** Set the row of `@path` to `@summary` and `@mtime`. */
+	upsert: Statement;
+	/** Set the `mtime` of the row of `@path` to `@mtime`. */
+	setMtime: Statement;
+	/** Move the row of `@src` to `@dst`, with `mtime` `@mtime`. */
+	move: Statement;
+	/**
+	 * The rows of `count` paths (`path`, `summary`, `mtime`), bound as `@p0`
+	 * to `@p<count - 1>`, read without a lock, each beside its session row's
+	 * `byte_len` and `mtime_ms` (null where the path has no session row).
+	 * Read after the caller locked those session rows, which every writer of a
+	 * spend row takes first, so the read sees the last committed row.
+	 */
+	rowsOf(count: number): Statement;
+	/** Delete the rows of `count` paths, bound as `@p0` to `@p<count - 1>`. */
+	deleteOf(count: number): Statement;
+	/**
+	 * `readSpend` of `count` paths, bound as `@p0` to `@p<count - 1>`: each
+	 * session row's `path`, `byte_len` and `mtime_ms`, beside its spend row's
+	 * `summary` and `mtime` (`spend_mtime`), null where it has none. Reads no
+	 * part and no content.
+	 */
+	read(count: number): Statement;
+	/**
+	 * {@link DialectQueries.updateTitle} only while the row's `mtime_ms` is
+	 * `@old_mtime` and its `byte_len` `@old_len`, as a read before the title
+	 * update's transaction found them: the row it updated (MySQL:
+	 * `affectedRows`) proves no write changed the row in between, so a spend
+	 * summary bound to those values was bound to the row the update changed.
+	 * Its WHERE reads the row's latest version under the update's own lock, so
+	 * the update takes no lock of the row before it.
+	 */
+	updateTitleIf: Statement;
+	/**
+	 * PostgreSQL: {@link DialectQueries.updateTitle} of `@path` that answers
+	 * the row's `byte_len` and `mtime_ms` from before it, read under the
+	 * row's lock (a subquery's `FOR UPDATE`, which reads the latest committed
+	 * version after any wait); no row when the table holds none. One
+	 * `UPDATE ... RETURNING`, so it adds no statement to the title update, and
+	 * the server logs it as it runs even when it is refused.
+	 */
+	updateTitleReturning: Statement | undefined;
+	/** MySQL: statements that change no row and need, each, a privilege the spend statements need on the table. */
+	privilegeProbes: Array<{ privilege: string; probe: Statement }>;
+}
+
+/**
  * How a MySQL-family server bounds a lease row's lock wait without session
  * state, as the store finds at start-up: MySQL 8.0 or later (`NOWAIT`
  * locking reads, `FOR SHARE`), or MariaDB 10.3 or later (`NOWAIT` locking
@@ -811,12 +926,26 @@ interface LeaseQueries {
 	insert: Statement;
 	take: Statement;
 	/**
-	 * Refresh `@holder`'s leases of the `count` sessions `@sid0` … this store
-	 * still holds a live claim on, and no other row of its: a row whose
+	 * Refresh the leases of the `count` sessions `@sid0` … this store still
+	 * holds a live claim on, each while its holder is still one of those
+	 * claims' own tokens `@hld0` …, and no other row of its: a row whose
 	 * release gave up is left to expire. Returns their `session_id` (MySQL
-	 * reads them back with `heldBy`).
+	 * reads them back with `heldBy`). On PostgreSQL the rows are taken `FOR
+	 * UPDATE SKIP LOCKED`, as the sweep takes its own: a row another
+	 * transaction holds (a write's fence, a claim, a release, a sweep) is
+	 * left for the next beat instead of waited for, so a heartbeat never
+	 * waits on a row lock. A skipped row is not a lost lease, so the beat
+	 * reads {@link heldBy} as well, as MySQL's always has.
 	 */
 	heartbeat(count: number): Statement;
+	/**
+	 * The second update of a beat: every row of `@hld0` … among `@sid0` … that
+	 * the first update did not refresh and whose heartbeat is at least
+	 * {@link leaseSkipGraceMs} old. It waits for the row lock instead of
+	 * skipping it, so a row another writer keeps taking cannot age past its
+	 * expiry while every beat reports it held.
+	 */
+	heartbeatWaiting(count: number): Statement;
 	heldBy(count: number): Statement;
 	release: Statement;
 	/**
@@ -854,7 +983,37 @@ interface LeaseQueries {
 	 * own. The rows of the last statement decide the fence, as those of
 	 * `held` and `foreign` do.
 	 */
-	fenceText: ((claimed: boolean, sid: string, holder: string) => string[] | undefined) | undefined;
+	fenceText: ((claimed: boolean, sid: string, holder: string, store: string) => string[] | undefined) | undefined;
+	/**
+	 * PostgreSQL: the whole heartbeat as one simple query's statements, which
+	 * carry no bound value: the lock bound, {@link heartbeat} and
+	 * {@link heldBy}, with every claim's holder token and every session id written in as
+	 * string literals. The store sends them, its opening and its `COMMIT` in
+	 * one round trip (see `SqlSessionStorageBackend.#beat`), so the
+	 * transaction has no moment between two statements in which the client
+	 * could stall and the server could end it for idleness.
+	 * Each value is checked first against its form: every holder a holder token
+	 * ({@link HOLDER_RE}) and every session id {@link LEASE_LITERAL_ID_RE},
+	 * neither of which can hold a quote, a backslash or a control character,
+	 * so the literal reads the same under every `standard_conforming_strings`
+	 * and `backslash_quote`. `undefined` when one fails: the beat binds its
+	 * values instead, in statements of their own.
+	 */
+	heartbeatText: ((holders: readonly string[], sessionIds: readonly string[]) => string[] | undefined) | undefined;
+	/**
+	 * PostgreSQL: the beat's second transaction, sent only when the first one
+	 * left a row of this store behind, as one simple query like
+	 * {@link heartbeatText}'s. It waits for those rows' locks inside the
+	 * beat's bound. The beat applies the first transaction's results before it
+	 * sends any of these, and sends one row to a transaction, so a wait that
+	 * times out costs neither the renewals already committed nor the losses
+	 * already found. It is not isolated from the rows behind it: at the
+	 * deployed pool width one wait runs at a time, so a wait that spends its
+	 * bound delays them within this beat, and the beat's budget bounds that.
+	 */
+	heartbeatWaitingText:
+		| ((holders: readonly string[], sessionIds: readonly string[], boundMs: number) => string[] | undefined)
+		| undefined;
 	/**
 	 * MySQL's and MariaDB's lease locks, by the form the store found at
 	 * start-up: the claim's `lock` of the row, the fences' `held` and
@@ -936,6 +1095,37 @@ interface IndexRow {
 	mtime_ms: number | bigint | string;
 }
 
+/** `SpendQueries.read` row: a session row's size and time, beside its spend row's summary and time (null for none). */
+interface SpendReadRow extends IndexRow {
+	summary: string | null;
+	spend_mtime: number | bigint | string | null;
+}
+
+/** `SpendQueries.rowsOf` row: a spend row, beside its session row's size and time (null where the path has none). */
+interface SpendRow {
+	path: string;
+	summary: string;
+	mtime: number | bigint | string;
+	byte_len: number | bigint | string | null;
+	mtime_ms: number | bigint | string | null;
+}
+
+/**
+ * The cost a spend row's `summary`, kept with time `mtime`, publishes for a session row of `byteLen` bytes and time
+ * `mtimeMs`: defined only when the summary decodes ({@link decodeSpendSummary}), its size is that byte length and
+ * its time the row's. Anything else is a write since by a writer that publishes no summary: unknown.
+ */
+function boundSpend(
+	summary: unknown,
+	mtime: number | bigint | string | null,
+	byteLen: number | bigint | string | null,
+	mtimeMs: number | bigint | string | null,
+): number | undefined {
+	const spend = decodeSpendSummary(summary);
+	if (spend === undefined || mtime === null || byteLen === null || mtimeMs === null) return undefined;
+	return spend.size === rowNumber(byteLen) && rowNumber(mtime) === rowNumber(mtimeMs) ? spend.cost : undefined;
+}
+
 /**
  * The title metadata columns of the session row a read takes them from, in
  * the statement that reads its bytes; null on a part's row.
@@ -963,6 +1153,8 @@ interface PgAppend {
 	readonly len: number;
 	readonly mtimeMs: number;
 	readonly expectedSize: number | undefined;
+	/** The spend summary that goes with the bytes ({@link SpendQueries}), set where the session row grows; none to leave the row. */
+	readonly summary: string | undefined;
 	/** The blobs the bytes name. */
 	readonly named: ReadonlySet<string>;
 	readonly allowGone: boolean;
@@ -1213,6 +1405,13 @@ const LEASE_RELEASE_BOUND_MS = 2000;
 /** How much longer than {@link LEASE_RELEASE_BOUND_MS} a release waits for a database that does not answer at all. */
 const LEASE_RELEASE_GRACE_MS = 250;
 /**
+ * How much longer than its own bound the exit release is given before postmortem stops waiting for it.
+ * Without it the two deadlines are equal, and the exit path's warning survives only because `releaseHeld`
+ * arms its timer synchronously, before postmortem arms its own: one `await` added ahead of that `withinBound`
+ * would flip the order and lose the report this member exists to make.
+ */
+const LEASE_EXIT_RELEASE_MARGIN_MS = 500;
+/**
  * A lease row whose heartbeat is this old or more, on the database clock, is deleted by the sweep of
  * expired leases (see `SqlSessionStorageBackend.sweepExpiredLeases`): a holder that lapsed for less, and
  * that nobody took over, keeps its claim.
@@ -1245,18 +1444,91 @@ const LEASE_CLAIM_LOCK_BOUND_MS = 5000;
 /** Bound fence waits on lease locks, which either a heartbeat or a takeover can hold. */
 const LEASE_FENCE_LOCK_BOUND_MS = 2000;
 /**
- * The PostgreSQL heartbeat's local lock wait and idle-in-transaction bounds.
- * A heartbeat gives up promptly behind a conflicting claim, release or
- * sweep, and cannot keep a row locked if it stalls before COMMIT.
+ * The PostgreSQL heartbeat's local lock wait bound. The rows themselves are
+ * taken `FOR UPDATE SKIP LOCKED`, so no row lock is ever waited for; this
+ * bounds the relation locks a statement still takes, which a concurrent
+ * `ALTER TABLE` of the lease table can hold.
+ *
+ * It is no longer an idle-in-transaction bound. Until INFRA-9191 the
+ * heartbeat also set `idle_in_transaction_session_timeout` to this value and
+ * then needed two more client round trips, its UPDATE and its `COMMIT`, so
+ * any half second in which the process did not reach the socket let the
+ * server end the transaction (SQLSTATE 25P03). Measured on the deployed
+ * store on 2026-12-25, a store transaction's idle span between two
+ * statements had a median of 0.246 s, a 90th percentile of 1.336 s and a
+ * maximum of 9.707 s, every one of them waiting on the client. The
+ * heartbeat now sends its whole transaction in one round trip, so it has no
+ * such moment and needs no such bound.
  */
 const LEASE_HEARTBEAT_TRANSACTION_BOUND_MS = 500;
+/**
+ * How old a lease row may be for a beat to leave it to the next one when
+ * another transaction holds it, rather than wait for its lock now. The next
+ * beat is one heartbeat interval away, so a row this beat defers must still be
+ * inside its expiry then: the grace can be no larger than
+ * `expiryMs - heartbeatMs`, the age past which one more interval would carry
+ * the row past takeover. Within that ceiling it is half an interval, so a row
+ * refreshed in the last half interval is left and an older one is waited for.
+ *
+ * Without the ceiling a holder could defer a row that would expire before its
+ * next beat: a reviewer measured a 900 ms interval against a 1,000 ms expiry,
+ * where half the interval (450 ms) exceeded the 100 ms margin and a contender
+ * took a 348 ms-old claim at 1.017 s, one beat too late. Without the grace at
+ * all a holder could skip its way past its expiry entirely: four locks of
+ * 197-250 ms across four beats left `heartbeat_at` unchanged and a contender
+ * took the lease at 40.085 s. The floor of 1 keeps the threshold positive when
+ * the two timings are close.
+ */
+function leaseSkipGraceMs(expiryMs: number, heartbeatMs: number): number {
+	return Math.max(1, Math.min(Math.floor(heartbeatMs / 2), expiryMs - heartbeatMs));
+}
+/** How long all of one beat's waits may take together, so a beat cannot delay the next one. */
+function leaseWaitBudgetMs(heartbeatMs: number): number {
+	return Math.max(1, Math.floor(heartbeatMs / 2));
+}
+/**
+ * A session id the heartbeat may write into its statements as a string
+ * literal: no quote, no backslash, no control character, so the literal
+ * reads the same whatever `standard_conforming_strings` and
+ * `backslash_quote` are. Canonical session ids (`CANONICAL_SESSION_ID_RE`)
+ * all match; an id that does not is bound instead, in statements of its own.
+ */
+const LEASE_LITERAL_ID_RE = /^[\w.:@+=-]{1,512}$/;
 /** How often a refused lease lock can be tried again in a fresh transaction. */
 const NOWAIT_RETRY_MS = 50;
 /** The first key of PostgreSQL's two-key advisory locks the claim and the fence of a session take (`'omp'`). */
 const PG_SESSION_LOCK_CLASS = 0x6f6d70;
-/** A store's lease holder token, as `SqlSessionStorageBackend` makes it: 128 random bits in lower-case hex. */
+/**
+ * A lease holder token, as `SqlSessionStorageBackend` makes it: 128 random bits in lower-case hex, of which the
+ * first {@link STORE_TOKEN_CHARS} name the store and the rest the one acquisition that wrote the row.
+ */
 const HOLDER_RE = /^[0-9a-f]{32}$/;
+/** How many leading hex digits of a holder token name the store (`SqlSessionStorageBackend`'s `#store`). */
+const STORE_TOKEN_CHARS = 16;
+/** A store's half of its holder tokens. */
+const STORE_RE = /^[0-9a-f]{16}$/;
 
+/**
+ * An error the store itself constructs, whose message this repository wrote: a log may hold it, where a text
+ * the driver, a pooler or a wrapped client wrote may not (see {@link storeErrorFields}). It usually carries no
+ * SQLSTATE and no driver code, so without its message and its {@link StoreErrorReason} a log of it names no
+ * cause at all.
+ *
+ * The marker is the TYPE, never the text: a convention a string can satisfy is not provenance, and a wrapped
+ * client that worded its failure with this store's own opening would otherwise have its connection string
+ * logged. Where the store calls one of its own helpers in another module, the call site wraps what it catches
+ * in this, because the call site is what knows whose error it is.
+ */
+class StoreError extends Error {
+	constructor(
+		message: string,
+		readonly reason?: StoreErrorReason,
+		options?: ErrorOptions,
+	) {
+		super(message, options);
+		this.name = "StoreError";
+	}
+}
 /**
  * Another transaction held the lock a statement waited for past its bound:
  * PostgreSQL `lock_not_available` (SQLSTATE 55P03), MySQL and MariaDB
@@ -1300,9 +1572,9 @@ async function retryLockRefusals<T>(boundMs: number, attempt: (deadline: number)
  * fence's bound: the write's transaction is thrown away and runs again from
  * its start (see {@link retryLockRefusals}). Never leaves the store.
  */
-class FenceLockRefused extends Error {
+class FenceLockRefused extends StoreError {
 	constructor(readonly refusal: unknown) {
-		super("SqlSessionStorage: a fence's lock read was refused within its bound", { cause: refusal });
+		super("SqlSessionStorage: a fence's lock read was refused within its bound", undefined, { cause: refusal });
 	}
 }
 
@@ -1325,6 +1597,88 @@ function withinBound(work: Promise<void>, ms: number): Promise<"done" | "timeout
 		},
 	);
 	return promise;
+}
+
+/**
+ * The code {@link LeaseReleaseStopped} carries, so a log of the store's own designed stop is not read as a
+ * server failure: no SQLSTATE and no driver code would leave it indistinguishable from one.
+ */
+const LEASE_RELEASE_STOPPED_CODE = "ERR_OMP_LEASE_RELEASE_STOPPED";
+/**
+ * A lease release a bound stopped (see {@link LeaseRelease}). Its message is written out here rather than held
+ * in a constant, and it is a {@link StoreError}: both are what the row that keeps the set of store-authored
+ * errors closed can see, and this class was an instance of the shape that row's own docstring names as
+ * invisible to it.
+ */
+class LeaseReleaseStopped extends StoreError {
+	readonly code = LEASE_RELEASE_STOPPED_CODE;
+
+	constructor() {
+		super("SqlSessionStorage: a lease release exceeded its deadline");
+		this.name = "LeaseReleaseStopped";
+	}
+}
+
+/**
+ * Stops a lease release at a bound, its own or `releaseHeld`'s, and says whether there is anything to stop.
+ *
+ * On PostgreSQL the release stops even while it waits for a pool slot or a query reply: it sends nothing more,
+ * and it starts the close of the connection it holds. The close is not awaited, so a close that never settles
+ * cannot hold the caller (a session's close, an exclusive stop's `process.exit`) past the bound.
+ *
+ * A close does NOT establish that the transaction ended. PostgreSQL reads a gone client only where the backend
+ * touches its socket — it polls for one otherwise only when `client_connection_check_interval` is set, which
+ * defaults to 0 and which this store leaves alone — and a backend waiting for an advisory lock does no
+ * frontend I/O of its own. A deferred trigger inside `COMMIT` may touch the socket, by raising a notice that
+ * is sent and flushed, but one that only waits for a lock, as the store's own test holds it, does not.
+ * `statement_timeout` does not bound that trigger either, since `finish_xact_command()` disables the timer
+ * before `CommitTransactionCommand()` runs it. So a `DELETE` already sent may still commit after the caller
+ * returned, and the only thing that keeps it from removing a newer claim's row is that it names the
+ * acquisition that sent it (`LeaseClaim.holder`), which no later acquisition shares.
+ *
+ * On MySQL and MariaDB a stop closes nothing: the delete runs inside the client's own `transaction()`, which
+ * holds its connection, and the store reserves a connection of a MySQL client for no lease step (a client it
+ * accepts need not offer `reserve()` at all). Nor would a close add anything. The delete never waits on a row
+ * lock (a refused `NOWAIT` read throws its attempt away, see {@link retryLockRefusals}), so what a stop meets is
+ * a statement or a `COMMIT` already on the server, which a close cannot recall, and which removes only the row
+ * of the acquisition that sent it, as on PostgreSQL. What the store does control it stops: the release starts
+ * no further attempt, sends no further statement, and sends no `COMMIT`, since a transaction callback that
+ * throws has the client roll its transaction back.
+ */
+class LeaseRelease {
+	cancelled = false;
+	/** Whether this stop has been reported, so one event gives an operator one line. */
+	reported = false;
+	/** PostgreSQL: the connection the release's transaction holds, which a stop closes. */
+	reservation?: SqlSessionStorageReservedConnection;
+	/**
+	 * MySQL and MariaDB: whether the release's delete has had a connection, from its first attempt's first
+	 * statement until the delete settles, its `NOWAIT` retries included: the client's `transaction()` holds it.
+	 */
+	deleting = false;
+	#closing = false;
+
+	constructor(readonly sessionId: string) {}
+
+	/**
+	 * Whether the release has begun its delete on a connection: what `releaseHeld`'s bound stops. A release that
+	 * still waits for its claim's queued writes, or for a connection, has sent nothing.
+	 */
+	get connected(): boolean {
+		return this.reservation !== undefined || this.deleting;
+	}
+
+	cancel(): void {
+		this.cancelled = true;
+		const reservation = this.reservation;
+		if (!reservation || this.#closing) return;
+		this.#closing = true;
+		try {
+			void reservation.close().catch(() => undefined);
+		} catch {
+			// Bun's own driver never throws here; a wrapped client that does leaves the connection to the pool.
+		}
+	}
 }
 /** Bytes of a session's head a claim reads to check that the path still holds that session. */
 const SESSION_HEADER_PREFIX_BYTES = 64 * 1024;
@@ -1389,6 +1743,8 @@ const HASHED_STAGING = "#omp-staging/";
 const BLOB_READ_BATCH = 100;
 /** Paths one {@link SqlSessionStorageBackend.readHeads} statement reads the heads of. */
 const HEAD_READ_BATCH = 100;
+/** Paths one {@link SqlSessionStorageBackend.readSpend} statement reads: callers pass at most this many a call. */
+const SPEND_READ_BATCH = 100;
 /** Bytes one blob read asks for (a larger blob is read alone), so a read holds at most about this much at a time. */
 const BLOB_READ_BYTES = 16 * 1024 * 1024;
 /**
@@ -1422,6 +1778,22 @@ const SCHEMA_DOCS = 'docs/session.md ("SQL session storage")';
 const SQLITE_BUSY_TIMEOUT_MS = 5000;
 /** Attempts per write the database rolls back so that it can run again (see {@link isRetryableConflict}). */
 const WRITE_ATTEMPTS = 5;
+/**
+ * Keeping deletes a store skips the record of the blobs it kept after one
+ * failed, before it tries again (see `#recordKept`): a fault that passes
+ * costs a bounded number of records, and one that lasts is retried rarely.
+ */
+const KEPT_PAUSE_DELETES = 64;
+/**
+ * How long a start-up waits for the kept table's own statements before it
+ * runs without the record (see `#openKeptTable`). The statements they bound
+ * on the server end themselves; this bounds the client's wait for an answer,
+ * which a stalled transport, or a reply lost after the server finished, can
+ * leave outstanding. It does not cancel a statement: it stops a store that is
+ * otherwise ready from waiting on an optional table.
+ */
+const KEPT_OPEN_BOUND_MS = 10_000;
+
 /**
  * Key of the PostgreSQL advisory lock every start-up statement takes (see
  * `#setup`): the ASCII bytes of "omp_sess" read as one big-endian 64-bit
@@ -1611,6 +1983,8 @@ const PG_NO_RESERVE =
 	"the store runs each transaction on one reserved connection";
 /** The warning of each PostgreSQL connection the store closes because no transaction can repair it (see `#postgres`). */
 const PG_REPAIR_WARNING = "SqlSessionStorage closed a PostgreSQL connection it cannot repair";
+/** What a SQLite transaction whose ROLLBACK failed too reports, before the fate of its connection (see `#sqliteRollbackFailure`). */
+const SQLITE_ROLLBACK_FAILED = "SqlSessionStorage: a SQLite transaction failed and its ROLLBACK failed too";
 /** The operation a PostgreSQL transaction of the store runs for, as {@link PG_REPAIR_WARNING} names it. */
 type PgOperation =
 	| "open"
@@ -1618,6 +1992,7 @@ type PgOperation =
 	| "readFull"
 	| "readSlices"
 	| "readHeads"
+	| "readSpend"
 	| "readFrom"
 	| "readRange"
 	| "readChunks"
@@ -1643,6 +2018,19 @@ type PgOperation =
 	| "blob.reference"
 	| "blob.sweep"
 	| "blob.mark";
+/**
+ * The lease steps among {@link PgOperation}. Their logs name a failure by its codes and never by a message the
+ * store did not write; {@link PG_REPAIR_WARNING} fires inside `#postgres`, which every lease step routes
+ * through, so it keeps its message for every other operation and drops it for these. A release does reach it:
+ * a `42501` there answered with four of those warnings, each carrying the driver's text.
+ */
+const PG_LEASE_OPERATIONS: Partial<Record<PgOperation, true>> = {
+	claim: true,
+	heartbeat: true,
+	release: true,
+	claimHolder: true,
+	leaseSweep: true,
+};
 /** The SQLSTATE of a PostgreSQL server error (Bun's `errno`), or `undefined` for any other error. */
 function pgSqlstate(error: unknown): string | undefined {
 	if (!(error instanceof Error)) return undefined;
@@ -1654,6 +2042,106 @@ function pgErrorCode(error: unknown): string | undefined {
 	if (!(error instanceof Error)) return undefined;
 	const code = "code" in error ? error.code : undefined;
 	return typeof code === "string" ? code : undefined;
+}
+/**
+ * Why a failed store step failed, where its SQLSTATE and the driver's code do not say: a closed vocabulary the
+ * store writes, never text from a driver, a pooler or a server. PostgreSQL answers a statement the server gave
+ * up on and a statement somebody cancelled with one SQLSTATE (57014) and one Bun code
+ * (`ERR_POSTGRES_SERVER_ERROR`), and they call for different work: `statement-timeout` for the query's own
+ * latency or a lock it waited on, `cancel-request` for who sent the cancel. `transaction-timeout` and
+ * `recovery-conflict` come under SQLSTATEs of their own (see {@link pgCancelReason}). `cancelled` is a cancel
+ * the store could not place, which a server whose `lc_messages` is not English gives: the field then says the
+ * statement was cancelled and no more, which is what the store knows.
+ */
+type StoreErrorReason =
+	| "statement-timeout"
+	| "transaction-timeout"
+	| "cancel-request"
+	| "recovery-conflict"
+	| "cancelled"
+	| "read-only-default";
+/**
+ * PostgreSQL's own `canceling statement due to …` messages, matched WHOLE. PostgreSQL 17's transaction
+ * deadline is not among them: it reports 25P04 and words it `terminating connection due to transaction
+ * timeout`, so {@link pgCancelReason} answers it by its SQLSTATE and reads no message at all. A message a
+ * pooler or a wrapped client
+ * reworded falls through to `cancelled` instead of being read as one of these: naming the wrong cause sends an
+ * operator to the wrong place, which is worse than naming none. A translated message falls through the same
+ * way.
+ */
+const PG_CANCEL_MESSAGES: ReadonlyArray<readonly [RegExp, StoreErrorReason]> = [
+	[/^canceling statement due to statement timeout$/i, "statement-timeout"],
+	[/^canceling statement due to user request$/i, "cancel-request"],
+	[/^canceling statement due to conflict with recovery$/i, "recovery-conflict"],
+];
+/** {@link READ_ONLY_REFUSAL} as the error the store throws, named by its reason. */
+function readOnlyRefusal(): StoreError {
+	return new StoreError(READ_ONLY_REFUSAL, "read-only-default");
+}
+/**
+ * {@link StoreErrorReason} of a cancel PostgreSQL reports, or `undefined` for any other failure. It answers
+ * three SQLSTATEs, because PostgreSQL reports its cancels under three: `57014` for a statement timeout and for
+ * `pg_cancel_backend`, `25P04` for PostgreSQL 17's `transaction_timeout`, and `40001` for a standby that
+ * cancelled a statement conflicting with its replay — which it shares with an ordinary serialization failure,
+ * so only the server's own message tells the two apart, and a `40001` whose message is anything else keeps no
+ * reason, since its SQLSTATE already says what it is.
+ */
+function pgCancelReason(error: Error, sqlstate: string | undefined): StoreErrorReason | undefined {
+	if (sqlstate === "25P04") return "transaction-timeout";
+	if (sqlstate !== "57014" && sqlstate !== "40001") return undefined;
+	const message = error.message.trim();
+	for (const [pattern, reason] of PG_CANCEL_MESSAGES) if (pattern.test(message)) return reason;
+	return sqlstate === "57014" ? "cancelled" : undefined;
+}
+/**
+ * What a log of a failed store step tells of `error`: its SQLSTATE (PostgreSQL's `errno`, MySQL's `sqlState`),
+ * Bun's error code and its {@link StoreErrorReason}, from `error` or the first error of its `cause` chain that
+ * has any of them, and the message of a {@link StoreError}. Never another message: a pooler's or a wrapped
+ * client's text can quote the connection string it tried, and the logger writes what it is given.
+ */
+function storeErrorFields(error: unknown): {
+	sqlstate: string | null;
+	code: string | null;
+	reason: StoreErrorReason | null;
+	message?: string;
+} {
+	let at: unknown = error;
+	// The outermost error this repository wrote, if any: it gives the message and, where it has one, the
+	// reason. The walk does NOT stop at it — a store wrapper such as FenceLockRefused carries the driver's
+	// error as its cause, and hiding that cause's SQLSTATE would lose the 55P03 recovery reads.
+	let ours: StoreError | undefined;
+	/** The first codes in the chain, which may be above or below the store's own error. */
+	let codes: { sqlstate: string | null; code: string | null; reason: StoreErrorReason | null } | undefined;
+	for (let depth = 0; depth <= 4 && at instanceof Error; depth++) {
+		const sqlState = "sqlState" in at && typeof at.sqlState === "string" ? at.sqlState : undefined;
+		const sqlstate = pgSqlstate(at) ?? sqlState;
+		const code = pgErrorCode(at);
+		if (ours === undefined && at instanceof StoreError) ours = at;
+		if (codes === undefined && (sqlstate !== undefined || code !== undefined)) {
+			codes = { sqlstate: sqlstate ?? null, code: code ?? null, reason: pgCancelReason(at, sqlstate) ?? null };
+		}
+		// Both halves are wanted, and they sit at different depths: a coded wrapper can carry a store refusal
+		// as its cause, and a store refusal can carry a coded driver error as its. Stopping at the first of
+		// either loses the other, so the walk runs on until it has both or the chain ends.
+		if (codes !== undefined && ours !== undefined) break;
+		at = at.cause;
+	}
+	const fields = codes ?? { sqlstate: null, code: null, reason: null };
+	if (!ours) return fields;
+	return { ...fields, reason: ours.reason ?? fields.reason, message: ours.message };
+}
+/**
+ * What a lease fence's refusal hands its caller as the cause: the SQLSTATE and the driver code, which recovery
+ * reads (`isPostgresLeaseFenceTimeout` matches `cause.errno === "55P03"`), and none of the driver's text. The
+ * outer message is the store's own, but a consumer that prints a cause chain renders the inner one, and
+ * `Bun.inspect()` does.
+ */
+function leaseFenceCause(error: unknown): Error {
+	const { sqlstate, code } = storeErrorFields(error);
+	return Object.assign(new Error(""), {
+		...(sqlstate !== null ? { errno: sqlstate } : {}),
+		...(code !== null ? { code } : {}),
+	});
 }
 /** Whether `error` is {@link PG_READ_ONLY_CHECK}'s refusal. */
 function isPgReadOnlyRefusal(error: unknown): boolean {
@@ -1871,7 +2359,7 @@ function detectAdapter(client: SqlSessionStorageClient): SqlSessionStorageAdapte
 	if (reported === "postgres" || reported === "postgresql" || reported === "pg") return "postgres";
 	if (reported === "mysql" || reported === "mariadb") return "mysql";
 	if (reported === "sqlite" || reported === "sqlite3") return "sqlite";
-	throw new Error(
+	throw new StoreError(
 		`SqlSessionStorage: unable to infer adapter from client.options.adapter=${JSON.stringify(reported)}. ` +
 			`Pass an explicit \`adapter\` option ("postgres" | "mysql" | "sqlite").`,
 	);
@@ -1904,7 +2392,7 @@ function run(
 		query.sql,
 		query.params.map(name => {
 			const value = values[name];
-			if (value === undefined) throw new Error(`SqlSessionStorage: no value bound for @${name}`);
+			if (value === undefined) throw new StoreError(`SqlSessionStorage: no value bound for @${name}`);
 			return value;
 		}),
 	);
@@ -2069,7 +2557,7 @@ const PG_TABLES_PRESENT = statement(
 	"SELECT pg_catalog.to_regclass(@session) IS NOT NULL AS session, " +
 		"pg_catalog.to_regclass(@parts) IS NOT NULL AS parts, pg_catalog.to_regclass(@lease) IS NOT NULL AS lease, " +
 		"pg_catalog.to_regclass(@blobs) IS NOT NULL AS blobs, pg_catalog.to_regclass(@refs) IS NOT NULL AS refs, " +
-		"pg_catalog.to_regclass(@ids) IS NOT NULL AS ids, " +
+		"pg_catalog.to_regclass(@ids) IS NOT NULL AS ids, pg_catalog.to_regclass(@spend) IS NOT NULL AS spend, " +
 		"s.setting AS read_only_setting, s.reset_val AS read_only_reset_val, " +
 		"pg_catalog.pg_is_in_recovery() AS in_recovery " +
 		"FROM pg_catalog.pg_settings s WHERE s.name = 'default_transaction_read_only'",
@@ -2083,6 +2571,7 @@ interface TablesPresentRow {
 	blobs: boolean;
 	refs: boolean;
 	ids: boolean;
+	spend: boolean;
 	read_only_setting: string;
 	read_only_reset_val: string;
 	in_recovery: boolean;
@@ -2159,6 +2648,21 @@ const PG_TABLE_OBJECTS = statement(
 		"WHERE k.conrelid = pg_catalog.to_regclass(@table) AND k.contype NOT IN ('p', 'u', 'n') " +
 		"UNION ALL SELECT 'index', i.indexrelid::pg_catalog.regclass::text FROM pg_catalog.pg_index i " +
 		"WHERE i.indrelid = pg_catalog.to_regclass(@table) AND (i.indexprs IS NOT NULL OR i.indpred IS NOT NULL) " +
+		// An ordinary btree index whose operator class is the planter's runs that class's functions on every row
+		// the store inserts, and has neither an expression nor a predicate. A planter cannot make an operator class
+		// or a collation in `pg_catalog`, so the namespace alone is the test: PostgreSQL's own non-default classes
+		// (`text_pattern_ops`, the standard remedy for `LIKE 'prefix%'` on a non-C database, and `pg_trgm`'s once
+		// installed there) run PostgreSQL's code and stay accepted, as its own collations do.
+		"UNION ALL SELECT 'index class', i.indexrelid::pg_catalog.regclass::text FROM pg_catalog.pg_index i " +
+		"WHERE i.indrelid = pg_catalog.to_regclass(@table) AND (" +
+		"EXISTS (SELECT FROM pg_catalog.unnest(i.indclass::pg_catalog.oid[]) AS u(oid) " +
+		"JOIN pg_catalog.pg_opclass o ON o.oid = u.oid " +
+		"JOIN pg_catalog.pg_namespace n ON n.oid = o.opcnamespace " +
+		"WHERE n.nspname <> 'pg_catalog') " +
+		"OR EXISTS (SELECT FROM pg_catalog.unnest(i.indcollation::pg_catalog.oid[]) AS v(oid) " +
+		"JOIN pg_catalog.pg_collation l ON l.oid = v.oid " +
+		"JOIN pg_catalog.pg_namespace m ON m.oid = l.collnamespace " +
+		"WHERE m.nspname <> 'pg_catalog')) " +
 		"UNION ALL SELECT 'inheritance', h.inhrelid::pg_catalog.regclass::text FROM pg_catalog.pg_inherits h " +
 		"WHERE h.inhparent = pg_catalog.to_regclass(@table) " +
 		"UNION ALL SELECT CASE WHEN c.relispartition THEN 'partition of' ELSE 'inherits from' END, " +
@@ -2201,6 +2705,11 @@ const BLOB_TABLE_NEEDS = {
  * row rule `INSERT`, `UPDATE` and `DELETE`, a move `UPDATE`).
  */
 const ID_TABLE_NEEDS = { key: ["path"], privileges: ["SELECT", "INSERT", "UPDATE", "DELETE"] } as const;
+/**
+ * What the spend statements need of the spend table: the key their `ON CONFLICT` names, and the privileges they use
+ * (the reads `SELECT`, the writes `INSERT`, `UPDATE` and `DELETE`). A store whose login lacks any keeps no summaries.
+ */
+const SPEND_TABLE_NEEDS = { key: ["path"], privileges: ["SELECT", "INSERT", "UPDATE", "DELETE"] } as const;
 
 /** What is wrong with a table's primary key `found`, compared as a set with `wanted`; undefined when nothing. */
 function primaryKeyProblem(found: readonly string[], wanted: readonly string[]): string | undefined {
@@ -2227,6 +2736,8 @@ const PG_DECLARED_COLUMNS = {
 	blobs: { sha256: "text", content: "bytea", byte_len: "bigint", mime_type: "text", created_ms: "bigint" },
 	refs: { path: "text", sha256: "text" },
 	ids: { path: "text", session_id: "text" },
+	spend: { path: "text", summary: "text", mtime: "bigint" },
+	kept: { sha256: "text", kept_ms: "bigint" },
 	lease: {
 		session_id: "text",
 		holder: "text",
@@ -2267,6 +2778,7 @@ function buildQueries(
 	name: string,
 	leaseName: string,
 	leaseExpiryMs: number,
+	leaseHeartbeatMs: number,
 	schema?: string,
 ): DialectQueries {
 	// PostgreSQL statements name every table with its schema: the opening sets search_path to pg_catalog, pg_temp.
@@ -2277,6 +2789,8 @@ function buildQueries(
 	const blobs = relation(`${name}_blobs`);
 	const refs = relation(`${name}_refs`);
 	const ids = relation(`${name}_ids`);
+	const spends = relation(`${name}_spend`);
+	const kept = relation(`${name}_kept`);
 	const sql = (template: string): Statement => statement(adapter, template);
 	const blobByteLength = adapter === "postgres" ? "octet_length(content)" : "length(content)";
 	const mysql = adapter === "mysql";
@@ -2406,11 +2920,11 @@ function buildQueries(
 		`coalesce((SELECT ${newlineCount("r.content")} FROM ${table} AS r WHERE r.path = @path), 0) + ` +
 		`coalesce((SELECT sum(${newlineCount("p.content")}) FROM ${parts} AS p ` +
 		`WHERE p.path = @path AND p.start_offset < ${start}), 0)`;
-	// PostgreSQL's append statement for a rung of PG_APPEND_RUNGS, with or without the id row rule (see
-	// DialectQueries.pgAppend). Each text is built once: the client prepares a text once per connection.
+	// PostgreSQL's append statement for a rung of PG_APPEND_RUNGS, with or without the id row rule and the spend row
+	// (see DialectQueries.pgAppend). Each text is built once: the client prepares a text once per connection.
 	const pgAppends = new Map<string, Statement>();
-	const pgAppend = (rung: number, idRows: boolean): Statement => {
-		const key = `${rung}:${idRows}`;
+	const pgAppend = (rung: number, idRows: boolean, spendRow: boolean): Statement => {
+		const key = `${rung}:${idRows}:${spendRow}`;
 		const built = pgAppends.get(key);
 		if (built) return built;
 		const len = bigint("@len");
@@ -2466,6 +2980,13 @@ function buildQueries(
 				`v (o, c) AS (VALUES ${slots.join(", ")}), ` +
 				`appended AS (INSERT INTO ${parts} (path, start_offset, content) ` +
 				`SELECT CAST(@path AS text), ${start} + v.o, v.c FROM grown, v WHERE v.c IS NOT NULL), ` +
+				// The spend row, where the session row grew: no other step reads it, so it runs after the row the
+				// statement returns, as the id row's and the parts' steps do.
+				(spendRow
+					? `spend_set AS (INSERT INTO ${spends} (path, summary, mtime) ` +
+						`SELECT CAST(@path AS text), CAST(@summary AS text), ${bigint("@mtime")} FROM grown ` +
+						"ON CONFLICT (path) DO UPDATE SET summary = excluded.summary, mtime = excluded.mtime), "
+					: "") +
 				(idRows ? idRule : "") +
 				`locked AS (SELECT sha256 FROM ${blobs} WHERE sha256 = ANY (CAST(@hashes AS text[])) ` +
 				"AND EXISTS (SELECT 1 FROM grown) ORDER BY sha256 FOR SHARE), " +
@@ -2834,6 +3355,68 @@ function buildQueries(
 			`DELETE FROM ${refs} WHERE path = @path AND sha256 = @sha256 ` +
 				`AND NOT EXISTS (SELECT 1 FROM ${table} AS f WHERE f.path = @path)`,
 		),
+		createKeptTable: mysql
+			? `CREATE TABLE IF NOT EXISTS ${kept} (` +
+				`sha256 CHAR(64) NOT NULL PRIMARY KEY, ` +
+				`kept_ms BIGINT NOT NULL` +
+				mysqlTable
+			: `CREATE TABLE IF NOT EXISTS ${kept} (sha256 TEXT PRIMARY KEY, kept_ms ${integer} NOT NULL)`,
+		insertKept: sql(
+			`INSERT INTO ${kept} (sha256, kept_ms) VALUES (@sha256, @kept) ` +
+				(mysql ? "ON DUPLICATE KEY UPDATE sha256 = sha256" : "ON CONFLICT (sha256) DO NOTHING"),
+		),
+		deleteKept: count => sql(`DELETE FROM ${kept} WHERE sha256 IN (${inList("h", count)})`),
+		// On PostgreSQL as well as MySQL, not MySQL alone: the record's insert runs inside a session delete's own
+		// transaction, so a privilege it lacks is found at start-up, where it only turns the record off. Each
+		// probe is the shape of the real statement so it needs what the statement needs: PostgreSQL's insert ends
+		// `ON CONFLICT (sha256) DO NOTHING`, whose conflict check reads the table, so it needs SELECT as well as
+		// INSERT; MySQL's ends `ON DUPLICATE KEY UPDATE`, which needs UPDATE. SQLite has no privileges and takes
+		// no probe: a probe's transaction would wait in the store's own per-file call queue, which start-up holds,
+		// before it sent any statement, so it would never run.
+		keptProbes:
+			adapter === "sqlite"
+				? []
+				: [
+						{
+							table: `${name}_kept`,
+							// Values from a derived table, not a read of real rows; the `ON CONFLICT`/`ON DUPLICATE
+							// KEY` is what the real insert carries, so the probe needs exactly its privileges.
+							privilege: mysql ? "INSERT" : "INSERT or SELECT",
+							probe: sql(
+								`INSERT INTO ${kept} (sha256, kept_ms) ` +
+									"SELECT s, m FROM (SELECT '' AS s, 0 AS m) AS probe WHERE 1 = 0 " +
+									(mysql ? "ON DUPLICATE KEY UPDATE sha256 = sha256" : "ON CONFLICT (sha256) DO NOTHING"),
+							),
+						},
+						...(mysql
+							? [
+									{
+										table: `${name}_kept`,
+										privilege: "UPDATE",
+										probe: sql(`UPDATE ${kept} SET kept_ms = 0 WHERE 1 = 0`),
+									},
+								]
+							: []),
+						{ table: `${name}_kept`, privilege: "DELETE", probe: sql(`DELETE FROM ${kept} WHERE 1 = 0`) },
+					],
+		// How the kept table's own statements bound a lock they meet. PostgreSQL's go inside the probe's own
+		// transaction as `SET LOCAL`, which ends with it and touches no other caller. MySQL's and MariaDB's are the
+		// connection's, so they go on the connection the kept open reserves for itself and closes afterwards (see
+		// #openKeptTable): there the kept table's statements take a METADATA lock, bounded by `lock_wait_timeout`
+		// (a day on MariaDB and a year on MySQL by default), not by `innodb_lock_wait_timeout`, so both are set.
+		// Measured with the table locked: the probe shows as `Waiting for table metadata lock` and this 2 s ends
+		// it. SQLite has no such knob.
+		keptProbeWaits: {
+			postgres: {
+				inTransaction: ["SET LOCAL lock_timeout = '2s'", "SET LOCAL statement_timeout = '5s'"],
+				onOwn: [],
+			},
+			mysql: {
+				inTransaction: [],
+				onOwn: ["SET SESSION innodb_lock_wait_timeout = 2", "SET SESSION lock_wait_timeout = 2"],
+			},
+			sqlite: { inTransaction: [], onOwn: [] },
+		}[adapter],
 		lockSessionRowsForWrite:
 			adapter === "sqlite"
 				? undefined
@@ -2891,6 +3474,7 @@ function buildQueries(
 						relation(foldIdentifier(leaseName)),
 						leaseName,
 						leaseExpiryMs,
+						leaseHeartbeatMs,
 					),
 		ids: {
 			createTable: mysql
@@ -3003,6 +3587,65 @@ function buildQueries(
 					]
 				: [],
 		},
+		spend: {
+			createTable: mysql
+				? `CREATE TABLE IF NOT EXISTS ${spends} (` +
+					"path VARCHAR(512) NOT NULL PRIMARY KEY, summary TEXT NOT NULL, mtime BIGINT NOT NULL" +
+					mysqlTable
+				: `CREATE TABLE IF NOT EXISTS ${spends} (path TEXT PRIMARY KEY, summary TEXT NOT NULL, mtime ${integer} NOT NULL)`,
+			upsert: sql(
+				`INSERT INTO ${spends} (path, summary, mtime) VALUES (@path, @summary, @mtime) ` +
+					(mysql
+						? "ON DUPLICATE KEY UPDATE summary = @summary, mtime = @mtime"
+						: "ON CONFLICT (path) DO UPDATE SET summary = excluded.summary, mtime = excluded.mtime"),
+			),
+			setMtime: sql(`UPDATE ${spends} SET mtime = @mtime WHERE path = @path`),
+			move: sql(`UPDATE ${spends} SET path = @dst, mtime = @mtime WHERE path = @src`),
+			rowsOf: count =>
+				sql(
+					`SELECT s.path AS path, s.summary AS summary, s.mtime AS mtime, f.byte_len AS byte_len, ` +
+						`f.mtime_ms AS mtime_ms FROM ${spends} AS s LEFT JOIN ${table} AS f ON f.path = s.path ` +
+						`WHERE s.path IN (${inList("p", count)})`,
+				),
+			deleteOf: count => sql(`DELETE FROM ${spends} WHERE path IN (${inList("p", count)})`),
+			read: count =>
+				sql(
+					"SELECT f.path AS path, f.byte_len AS byte_len, f.mtime_ms AS mtime_ms, s.summary AS summary, " +
+						`s.mtime AS spend_mtime FROM ${table} AS f LEFT JOIN ${spends} AS s ON s.path = f.path ` +
+						`WHERE f.path IN (${inList("p", count)})`,
+				),
+			updateTitleIf: sql(
+				`UPDATE ${table} SET title = @title, title_source = @title_source, title_updated_at = @title_updated_at, ` +
+					`mtime_ms = @mtime WHERE path = @path AND mtime_ms = @old_mtime AND byte_len = @old_len` +
+					(mysql ? "" : " RETURNING path"),
+			),
+			// The target keeps the plain `UPDATE <table> SET title = ` shape of every title update, unaliased and
+			// unqualified in its WHERE (the subquery's columns have names of their own).
+			updateTitleReturning:
+				adapter === "postgres"
+					? sql(
+							`UPDATE ${table} SET title = @title, title_source = @title_source, ` +
+								"title_updated_at = @title_updated_at, mtime_ms = @mtime FROM (SELECT path AS old_path, " +
+								`byte_len AS old_len, mtime_ms AS old_mtime FROM ${table} WHERE path = @path FOR UPDATE) AS o ` +
+								"WHERE path = o.old_path RETURNING o.old_path AS path, o.old_len AS byte_len, " +
+								"o.old_mtime AS mtime_ms",
+						)
+					: undefined,
+			// The insert reads the table too, so it needs SELECT as well; a WHERE that is never true changes no row
+			// and locks none.
+			privilegeProbes: mysql
+				? [
+						{
+							privilege: "INSERT and SELECT",
+							probe: sql(
+								`INSERT INTO ${spends} (path, summary, mtime) SELECT path, summary, mtime FROM ${spends} WHERE 1 = 0`,
+							),
+						},
+						{ privilege: "UPDATE", probe: sql(`UPDATE ${spends} SET path = path WHERE 1 = 0`) },
+						{ privilege: "DELETE", probe: sql(`DELETE FROM ${spends} WHERE 1 = 0`) },
+					]
+				: [],
+		},
 	};
 }
 
@@ -3024,6 +3667,7 @@ function buildLeaseQueries(
 	resolvedLeases: string,
 	leaseName: string,
 	expiryMs: number,
+	heartbeatMs: number,
 ): LeaseQueries {
 	const sql = (template: string): Statement => statement(adapter, template);
 	const mysql = adapter === "mysql";
@@ -3041,6 +3685,13 @@ function buildLeaseQueries(
 	const columns = "session_id, holder, host, pid, acquired_at, heartbeat_at";
 	const values = `@sid, @holder, @host, @pid, ${now}, ${now}`;
 	const sessions = (count: number): string => Array.from({ length: count }, (_, index) => `@sid${index}`).join(", ");
+	const holders = (count: number): string => Array.from({ length: count }, (_, index) => `@hld${index}`).join(", ");
+	/**
+	 * Whether `column` holds a token THIS STORE wrote, whichever of its acquisitions wrote it: every token it
+	 * writes begins with the store's own {@link STORE_TOKEN_CHARS} hex digits (`SqlSessionStorageBackend`'s
+	 * `#store`). `holder = @holder` is the narrower question, "the acquisition that bound `@holder`".
+	 */
+	const mine = (column: string): string => `substr(${column}, 1, ${STORE_TOKEN_CHARS}) = @store`;
 	// The lock is per lease table: its qualified name as PostgreSQL resolves it, as a literal, goes before the session
 	// id, so two spellings of one table take one lock.
 	const leaseKey = `'${resolvedLeases.replace(/'/g, "''")}:'`;
@@ -3048,9 +3699,43 @@ function buildLeaseQueries(
 		`SELECT pg_catalog.${fn}(${PG_SESSION_LOCK_CLASS}, pg_catalog.hashtext(pg_catalog.textcat(${leaseKey}, @sid)))`;
 	const lockRow = `SELECT holder, CASE WHEN ${stale("heartbeat_at")} THEN 1 ELSE 0 END AS stale FROM ${leases} WHERE session_id = @sid`;
 	const heldRow = `SELECT holder FROM ${leases} WHERE session_id = @sid AND holder = @holder`;
-	const foreignRow = `SELECT holder FROM ${leases} WHERE session_id = @sid AND holder <> @holder AND NOT ${stale("heartbeat_at")}`;
+	const foreignRow = `SELECT holder FROM ${leases} WHERE session_id = @sid AND NOT ${mine("holder")} AND NOT ${stale("heartbeat_at")}`;
 	const sharedLock = sessionLock("pg_advisory_xact_lock_shared");
 	const heldFence = `${heldRow} FOR SHARE`;
+	// The heartbeat's statements, with the session ids and each claim's own holder token either bound (`@sid0 …`,
+	// `@hld0 …`) or written in as literals (see `heartbeatText`): a row is refreshed only while its holder is the
+	// token of the acquisition that claimed it, never merely one of this store's. On PostgreSQL the first update
+	// takes its rows `FOR UPDATE SKIP LOCKED`, as the sweep takes its own, so one row another transaction holds
+	// cannot keep the beat from refreshing every other lease of this store. The holder is checked again on the
+	// locked row, as the sweep checks its age again there.
+	const heartbeatUpdate = (ids: string, tokens: string): string =>
+		mysql
+			? `UPDATE ${leases} SET heartbeat_at = ${now} WHERE holder IN (${tokens}) AND session_id IN (${ids})`
+			: `UPDATE ${leases} SET heartbeat_at = ${now} WHERE session_id IN (SELECT session_id FROM ${leases} ` +
+				`WHERE holder IN (${tokens}) AND session_id IN (${ids}) FOR UPDATE SKIP LOCKED) ` +
+				`AND holder IN (${tokens}) RETURNING session_id`;
+	// The rows the skip left behind that can no longer afford to wait for another beat: every row of these holders
+	// the first update did not just refresh (it set theirs to now) and whose heartbeat is at least
+	// {@link leaseSkipGraceMs} old. This one waits for the row lock, inside the beat's `lock_timeout`, and a wait
+	// is a statement in flight, so it leaves the transaction nothing to be idle in. A row the first pass cannot
+	// take is therefore attempted here rather than deferred for ever; under saturation it can still be skipped
+	// past its expiry (traced at 33.840 s over 29 contended rows and taken at 32.119 s over 31), which is the
+	// capacity limit the beat's order cannot remove. The beat applies the first pass's results before it sends any of these,
+	// and sends one row to a transaction under a shared budget, so a wait that times out commits nothing of
+	// another row and loses nothing already found; the rows behind it in that beat's queue wait for a later
+	// beat, since at the deployed pool width one wait runs at a time.
+	// As `stale()` does, this carries an explicit future arm: without it a row dated past the clock would read
+	// as fresher than the grace and be deferred for ever, where every other age test in the protocol treats it
+	// as stale. Pass 1 repairs such a row whenever it is not blocked on it; this closes the contended case.
+	const staleEnoughToWaitFor =
+		`(heartbeat_at <= ${now} - ${leaseSkipGraceMs(expiryMs, heartbeatMs)} ` +
+		`OR heartbeat_at > ${now} + ${Math.trunc(expiryMs)})`;
+	const heartbeatWaitingUpdate = (ids: string, tokens: string): string =>
+		`UPDATE ${leases} SET heartbeat_at = ${now} WHERE holder IN (${tokens}) AND session_id IN (${ids}) ` +
+		`AND ${staleEnoughToWaitFor} ` +
+		(mysql ? "" : " RETURNING session_id");
+	const heldByRows = (ids: string, tokens: string): string =>
+		`SELECT session_id FROM ${leases} WHERE holder IN (${tokens}) AND session_id IN (${ids})`;
 	// The sweep's marker is due once its heartbeat is over one sweep interval old, or that far ahead of the clock.
 	const sweepDue = (column: string) =>
 		`(${column} < ${now} - ${LEASE_SWEEP_INTERVAL_MS} OR ${column} > ${now} + ${LEASE_SWEEP_INTERVAL_MS})`;
@@ -3083,20 +3768,16 @@ function buildLeaseQueries(
 				"ON CONFLICT (session_id) DO UPDATE SET holder = excluded.holder, host = excluded.host, pid = excluded.pid, " +
 				`acquired_at = CASE WHEN ${leases}.holder = excluded.holder THEN ${leases}.acquired_at ` +
 				"ELSE excluded.acquired_at END, heartbeat_at = excluded.heartbeat_at " +
-				`WHERE ${stale(`${leases}.heartbeat_at`)} OR ${leases}.holder = excluded.holder RETURNING holder`,
+				`WHERE ${stale(`${leases}.heartbeat_at`)} OR ${mine(`${leases}.holder`)} RETURNING holder`,
 		),
 		insert: sql(`INSERT INTO ${leases} (${columns}) VALUES (${values})`),
 		take: sql(
 			`UPDATE ${leases} SET acquired_at = CASE WHEN holder = @holder THEN acquired_at ELSE ${now} END, ` +
 				`holder = @holder, host = @host, pid = @pid, heartbeat_at = ${now} WHERE session_id = @sid`,
 		),
-		heartbeat: count =>
-			sql(
-				`UPDATE ${leases} SET heartbeat_at = ${now} WHERE holder = @holder AND session_id IN (${sessions(count)})` +
-					(mysql ? "" : " RETURNING session_id"),
-			),
-		heldBy: count =>
-			sql(`SELECT session_id FROM ${leases} WHERE holder = @holder AND session_id IN (${sessions(count)})`),
+		heartbeat: count => sql(heartbeatUpdate(sessions(count), holders(count))),
+		heartbeatWaiting: count => sql(heartbeatWaitingUpdate(sessions(count), holders(count))),
+		heldBy: count => sql(heldByRows(sessions(count), holders(count))),
 		release: sql(`DELETE FROM ${leases} WHERE session_id = @sid AND holder = @holder`),
 		claimLock: mysql ? undefined : sql(`${sessionLock("pg_try_advisory_xact_lock")} AS locked`),
 		fenceLock: mysql ? undefined : sql(sharedLock),
@@ -3104,11 +3785,41 @@ function buildLeaseQueries(
 		foreign: sql(foreignRow),
 		fenceText: mysql
 			? undefined
-			: (claimed, sid, holder) => {
-					if (!CANONICAL_SESSION_ID_RE.test(sid) || !HOLDER_RE.test(holder)) return undefined;
+			: (claimed, sid, holder, store) => {
+					if (!CANONICAL_SESSION_ID_RE.test(sid) || !HOLDER_RE.test(holder) || !STORE_RE.test(store)) {
+						return undefined;
+					}
 					const literal = (template: string): string =>
-						template.replaceAll("@sid", `'${sid}'`).replaceAll("@holder", `'${holder}'`);
+						template
+							.replaceAll("@sid", `'${sid}'`)
+							.replaceAll("@holder", `'${holder}'`)
+							.replaceAll("@store", `'${store}'`);
 					return claimed ? [literal(heldFence)] : [literal(sharedLock), literal(foreignRow)];
+				},
+		heartbeatText: mysql
+			? undefined
+			: (holders, sessionIds) => {
+					if (holders.length === 0 || sessionIds.length === 0) return undefined;
+					if (!holders.every(holder => HOLDER_RE.test(holder))) return undefined;
+					if (!sessionIds.every(sid => LEASE_LITERAL_ID_RE.test(sid))) return undefined;
+					const ids = sessionIds.map(sid => `'${sid}'`).join(", ");
+					const tokens = holders.map(holder => `'${holder}'`).join(", ");
+					return [
+						`SET LOCAL lock_timeout = ${LEASE_HEARTBEAT_TRANSACTION_BOUND_MS}`,
+						heartbeatUpdate(ids, tokens),
+						heldByRows(ids, tokens),
+					];
+				},
+		heartbeatWaitingText: mysql
+			? undefined
+			: (holders, sessionIds, boundMs) => {
+					if (holders.length === 0 || sessionIds.length === 0) return undefined;
+					if (!holders.every(holder => HOLDER_RE.test(holder))) return undefined;
+					if (!sessionIds.every(sid => LEASE_LITERAL_ID_RE.test(sid))) return undefined;
+					if (!Number.isSafeInteger(boundMs) || boundMs < 1) return undefined;
+					const ids = sessionIds.map(sid => `'${sid}'`).join(", ");
+					const tokens = holders.map(holder => `'${holder}'`).join(", ");
+					return [`SET LOCAL lock_timeout = ${boundMs}`, heartbeatWaitingUpdate(ids, tokens)];
 				},
 		// MySQL 8 and MariaDB refuse a NOWAIT locking read at once instead of waiting; the store retries it within its
 		// bound. MySQL 8 spells the share lock FOR SHARE NOWAIT, MariaDB LOCK IN SHARE MODE NOWAIT.
@@ -3192,11 +3903,6 @@ function rowTitle(row: TitleColumns): SessionTitleUpdate | undefined {
 function isDuplicateColumnError(error: unknown): boolean {
 	const message = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
 	return message.includes("duplicate column") || message.includes("already exists");
-}
-/** SQLite's refusal of a ROLLBACK after an error that already rolled the transaction back. */
-function isNoActiveTransactionError(error: unknown): boolean {
-	const message = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
-	return message.includes("no transaction is active");
 }
 /**
  * A transaction the database rolled back so that it can run again: MySQL
@@ -3459,9 +4165,7 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 			const slot = writers.get(sessionId);
 			if (slot && slot.count > 0) slot.path = file;
 		};
-		this.releaseHeldClaims = async () => {
-			await withinBound(backend.releaseHeld(), LEASE_RELEASE_BOUND_MS + LEASE_RELEASE_GRACE_MS);
-		};
+		this.releaseHeldClaims = () => backend.releaseHeld();
 	}
 
 	/**
@@ -3624,7 +4328,7 @@ class SqlBlobTier implements SessionBlobTier {
 		await landing;
 		for (const hash of wanted) {
 			if (!this.#queued.has(hash)) continue;
-			throw this.#failed.get(hash) ?? new Error(`SqlSessionStorage: session image ${hash} is still queued`);
+			throw this.#failed.get(hash) ?? new StoreError(`SqlSessionStorage: session image ${hash} is still queued`);
 		}
 	}
 
@@ -3648,10 +4352,13 @@ class SqlBlobTier implements SessionBlobTier {
 
 	/** One land's pass over the queued blobs, in the order they were queued (see {@link SqlBlobTier}). */
 	async #landQueued(): Promise<void> {
-		const failure = (hash: string, reason: string, cause: Error) =>
-			new Error(
+		// The driver's own words go in the cause, never in this message: a consumer that prints only the
+		// message then holds nothing a driver or a pooler wrote.
+		const failure = (hash: string, cause: Error, why = "") =>
+			new StoreError(
 				`SqlSessionStorage: session image ${hash} did not reach ${this.#backend.table}_blobs, ` +
-					`so no transcript naming it is written yet: ${reason}`,
+					`so no transcript naming it is written yet${why}`,
+				undefined,
 				{ cause },
 			);
 		const queued = [...this.#queued];
@@ -3660,10 +4367,14 @@ class SqlBlobTier implements SessionBlobTier {
 		for (const [hash, blob] of queued) {
 			if (this.#queued.get(hash) !== blob) continue;
 			if (spent !== undefined) {
-				const reason =
-					`it was not tried after session image ${spent.hash} ` +
-					`met only PostgreSQL connections no transaction can repair: ${spent.error.message}`;
-				this.#failed.set(hash, failure(hash, reason, spent.error));
+				this.#failed.set(
+					hash,
+					failure(
+						hash,
+						spent.error,
+						`: it was not tried after session image ${spent.hash} met only PostgreSQL connections no transaction can repair`,
+					),
+				);
 				continue;
 			}
 			try {
@@ -3671,7 +4382,7 @@ class SqlBlobTier implements SessionBlobTier {
 				this.#failed.delete(hash);
 			} catch (err) {
 				const error = toError(err);
-				this.#failed.set(hash, failure(hash, error.message, error));
+				this.#failed.set(hash, failure(hash, error));
 				if (this.#backend.repairsSpent(err)) spent = { hash, error };
 			}
 		}
@@ -3842,7 +4553,7 @@ class StreamedBlobHashes {
 }
 
 /** A write names blobs of this store's that a delete took after they landed; they are landed again, and the write runs once more. */
-class BlobsGoneError extends Error {
+class BlobsGoneError extends StoreError {
 	constructor(readonly hashes: readonly string[]) {
 		super(`SqlSessionStorage: ${hashes.length} session image(s) this write names were deleted meanwhile`);
 		this.name = "BlobsGoneError";
@@ -3857,6 +4568,12 @@ class BlobsGoneError extends Error {
  * {@link sessionLeaseId}), never under an id of its own.
  */
 interface LeaseClaim {
+	/**
+	 * The lease row's `holder` for THIS acquisition: this store's 64-bit prefix and 64 bits of its own, so no two
+	 * acquisitions share one. The release deletes by it, which is what keeps a delete that lands after the
+	 * caller returned from removing the row of a later claim of the same session by the same store.
+	 */
+	readonly holder: string;
 	/** The lease's id: the session the claimed paths belong to. */
 	readonly sessionId: string;
 	/** The paths written under the claim, each with the number of claims made at it. */
@@ -3883,6 +4600,15 @@ interface LeaseClaim {
 	 * its writes wait for the next answered heartbeat.
 	 */
 	validUntil: number;
+	/**
+	 * How many beats in a row left this row in the waiting queue without
+	 * reaching it, because the beat's budget ran out first. A beat waits for
+	 * the rows the first pass left behind most-starved first, so a row the
+	 * budget never reaches cannot be held out for ever by rows that do get
+	 * their turn: this is an order, not an extra wait, so it costs no time.
+	 * Reset to 0 when the row gets a wait of its own or a pass refreshes it.
+	 */
+	waitStarved: number;
 	/** How long the claim may wait or retry behind another transaction (see {@link LEASE_CLAIM_LOCK_BOUND_MS}). */
 	readonly lockBoundMs: number;
 	/** A SQLite claim's OS lock, shared with every store of this process on that database file. */
@@ -3965,6 +4691,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	readonly #sqliteQueue: SqliteQueue | undefined;
 	/** This client's writes of session paths on SQLite (see {@link SqliteWrites}); unset on other dialects. */
 	readonly #sqliteWrites: SqliteWrites | undefined;
+	/**
+	 * The lease row releases in flight, on PostgreSQL and on MySQL. {@link releaseHeld} stops at its bound each of
+	 * them that has begun its delete on a connection; see its own comment for why it leaves the rest alone.
+	 */
+	readonly #leaseReleases = new Set<LeaseRelease>();
 	/** Whether the SQLite database is private ({@link isPrivateSqliteDatabase}): its connection's alone, where no other connection commits. */
 	readonly #sqlitePrivate: boolean;
 	/**
@@ -3979,8 +4710,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	readonly #sqliteFile: string | undefined;
 	readonly #expiryMs: number;
 	readonly #heartbeatMs: number;
-	/** This store's lease holder token: 128 random bits, made once per store, never the host or the pid. */
-	readonly #holder = randomBytes(16).toString("hex");
+	/**
+	 * This store's half of every holder token it writes: 64 random bits in lower-case hex, never the host or the
+	 * pid. A row whose `holder` starts with it is this store's, whichever of its acquisitions wrote it.
+	 */
+	readonly #store = randomBytes(8).toString("hex");
+	/** The holder of the sweep's marker row, which belongs to the store and to no acquisition. */
+	readonly #markerHolder = `${this.#store}${randomBytes(8).toString("hex")}`;
 	/** The sessions this store claimed, by session id. */
 	readonly #leases = new Map<string, LeaseClaim>();
 	/**
@@ -4026,6 +4762,38 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 */
 	#ids = false;
 	/**
+	 * Whether this store keeps spend summaries in the spend table,
+	 * `<table>_spend` ({@link SpendQueries}): set at start-up, once the table
+	 * is found or made and found usable by the table check ({@link #checkTables}:
+	 * its columns and key as the store makes them, on PostgreSQL nothing on it
+	 * that runs code on its writes, and this login may read and write it). Unset, no write
+	 * touches the table and {@link readSpend} answers every path the store
+	 * holds as unknown; every other answer is as with it.
+	 */
+	#spend = false;
+	/**
+	 * Whether this store records, in `<table>_kept`, the blobs a delete keeps
+	 * ({@link #keepOrphans}): set at start-up, once the table is found or made
+	 * with its columns. Unset, a delete keeps those blobs all the same and
+	 * says so in its log line — keeping is the safety property and the record
+	 * is bookkeeping for the collection that comes later. Nothing about this
+	 * table refuses a start-up: a login that may not make it, another
+	 * relation under its name, a refused grant or a failed statement leaves
+	 * this unset, and the store runs as it did before the table existed.
+	 */
+	#kept = false;
+	/**
+	 * Keeping deletes this store still skips the record for, after one failed
+	 * ({@link #recordKept}): a transient fault (a lock wait on a hash two
+	 * deletes share, a server blip) must not cost the record for the life of
+	 * the process, and a lasting one (the table dropped) must not be tried on
+	 * every delete. It counts down one per keeping delete, and a new store on
+	 * the same database probes afresh. The sweep's drop of the records it
+	 * collected does not wait for it: that is a DELETE, and what failed was
+	 * an INSERT.
+	 */
+	#keptPause = 0;
+	/**
 	 * How a scoped `loadIndex` reads a directory ({@link scopeReads}): by a key
 	 * range, or, on PostgreSQL where the session table has no index on
 	 * `path COLLATE "C"` ({@link PG_CPATH_INDEXES}, read at start-up by
@@ -4056,21 +4824,21 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		this.#adapter = options.adapter ?? detectAdapter(options.client);
 		const table = options.table ?? DEFAULT_TABLE;
 		if (!IDENT_RE.test(table)) {
-			throw new Error(
+			throw new StoreError(
 				`SqlSessionStorage: table name must match ${IDENT_RE.source}, at most 57 characters so ` +
 					`${JSON.stringify(`${table}_parts`)} and ${JSON.stringify(`${table}_blobs`)} stay valid identifiers (got ${JSON.stringify(table)})`,
 			);
 		}
 		const leaseTable = options.leaseTable ?? DEFAULT_LEASE_TABLE;
 		if (!LEASE_IDENT_RE.test(leaseTable)) {
-			throw new Error(
+			throw new StoreError(
 				`SqlSessionStorage: leaseTable must match ${LEASE_IDENT_RE.source}, at most 56 characters so ` +
 					`${JSON.stringify(`${leaseTable}_holder`)} stays a valid identifier (got ${JSON.stringify(leaseTable)})`,
 			);
 		}
 		const lease = options.lease ?? { expiryMs: SESSION_LEASE_EXPIRY_MS, heartbeatMs: SESSION_LEASE_HEARTBEAT_MS };
 		if (!(lease.heartbeatMs > 0 && lease.expiryMs > lease.heartbeatMs)) {
-			throw new Error(
+			throw new StoreError(
 				`SqlSessionStorage: lease.expiryMs must exceed lease.heartbeatMs, which must be positive (got ${JSON.stringify(lease)})`,
 			);
 		}
@@ -4079,7 +4847,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		this.#expiryMs = lease.expiryMs;
 		this.#heartbeatMs = lease.heartbeatMs;
 		this.#schema = this.#adapter === "postgres" ? PG_SCHEMA : undefined;
-		this.#q = buildQueries(this.#adapter, table, leaseTable, lease.expiryMs, this.#schema);
+		this.#q = buildQueries(this.#adapter, table, leaseTable, lease.expiryMs, lease.heartbeatMs, this.#schema);
 		this.#createTable = options.createTable !== false;
 		this.#maxRowBlobBytes = options.maxBlobBytes ?? MAX_BLOB_BYTES;
 		this.#pgStatementBytes = options.pgAppendStatementBytes ?? PG_APPEND_STATEMENT_BYTES;
@@ -4133,7 +4901,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				this.#mysqlVersion = version;
 				this.#mysqlLocks = mysqlLockForm(version);
 				if (!this.#mysqlLocks) {
-					throw new Error(
+					throw new StoreError(
 						`SqlSessionStorage: claiming sessions needs MySQL 8.0 or later, or MariaDB 10.3 or later; this server is ${version || "of an unknown version"}, which bounds no lock wait without session state. Upgrade the server, or open the store without claims.`,
 					);
 				}
@@ -4162,7 +4930,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 						undefined)
 					: undefined;
 			if (look?.in_recovery) {
-				throw new Error(
+				throw new StoreError(
 					`SqlSessionStorage: the PostgreSQL server is in recovery (a hot standby or a read replica), which accepts no write, so a store that ${this.#gate === "row" ? "claims sessions" : "makes its tables"} cannot start on it. Point the DSN at the primary.`,
 				);
 			}
@@ -4171,6 +4939,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				this.#ids = await this.#hasTable(`${this.#table}_ids`);
 				await this.#checkTables();
 				await this.#checkLockSyntax();
+				// Last, and on a connection of its own: the kept table is optional, so nothing a store needs may
+				// queue behind it (see #openKeptTable).
+				await this.#openKeptTable();
 				return;
 			}
 			// Every table first, in one step (see #createTables). The lease table
@@ -4214,6 +4985,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			if (createIndex && holder && !holder.indexed && !holder.nameTakenBy) await this.#setup(createIndex);
 			await this.#checkTables();
 			await this.#checkLockSyntax();
+			// Last, and on a connection of its own, so nothing a store needs queues behind the optional kept table
+			// (see #openKeptTable).
+			await this.#openKeptTable();
 		});
 	}
 
@@ -4239,6 +5013,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				lock = taken;
 			}
 			claim = {
+				holder: `${this.#store}${randomBytes(8).toString("hex")}`,
 				sessionId: leaseId,
 				paths: new Map(),
 				headers: new Map(),
@@ -4248,6 +5023,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				attempt: undefined,
 				heldRound: 0,
 				validUntil: Number.POSITIVE_INFINITY,
+				waitStarved: 0,
 				lockBoundMs: Math.max(1, Math.ceil(lockBoundMs)),
 				lock,
 				after: this.#releases.get(leaseId),
@@ -4263,7 +5039,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				// The first write under the claim runs the statement again and reports its failure.
 				logger.debug("SqlSessionStorage could not claim a session", {
 					sessionId: started.sessionId,
-					error: toError(err).message,
+					...storeErrorFields(err),
 				});
 			});
 		}
@@ -4322,7 +5098,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			try {
 				if (await this.#ensureClaimed(claim)) return claim;
 			} catch (err) {
-				logger.debug("SqlSessionStorage could not claim a session", { sessionId, error: toError(err).message });
+				logger.debug("SqlSessionStorage could not claim a session", { sessionId, ...storeErrorFields(err) });
 				return claim;
 			}
 			// Refused: drop this registration; a later claim starts a statement of its own.
@@ -4337,7 +5113,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			} catch (err) {
 				logger.debug("SqlSessionStorage could not read a session lease", {
 					sessionId,
-					error: toError(err).message,
+					...storeErrorFields(err),
 				});
 				return null;
 			}
@@ -4396,6 +5172,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		}
 		const { sessionId } = claim;
 		const previous = this.#releases.get(sessionId) ?? Promise.resolve();
+		const leaseRelease = this.#gate === "row" ? new LeaseRelease(sessionId) : undefined;
+		if (leaseRelease) this.#leaseReleases.add(leaseRelease);
 		const released = previous
 			.then(async () => {
 				// The claim's paths stay fenced while their queued writes settle.
@@ -4416,34 +5194,72 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				const held = await (claim.attempt ?? Promise.resolve(false)).catch(() => false);
 				const lease = this.#q.lease;
 				if (!held || claim.state === "lost" || !lease) return;
-				// The database gives the delete up after 2 s (see #deleteLease); this
-				// stops waiting shortly after, should the database not answer at all.
-				// Either way the unrefreshed row expires on its own.
+				// PostgreSQL's statement timeout covers a blocked DELETE, and MySQL's NOWAIT retries a refused lock
+				// within the same bound; this bound also covers waiting for a connection and for COMMIT to finish.
+				// At it the delete stops (see LeaseRelease) and the row is left to expire. `releaseHeld`'s own bound
+				// reaches this release only once its delete has begun on a connection: while it still waits for the
+				// claim's writes it has sent nothing, and stopping it there would leave the lease row of a write
+				// that SUCCEEDED, which holds the journal against every other session.
 				const outcome = await withinBound(
-					this.#deleteLease(lease, sessionId),
+					this.#deleteLease(lease, sessionId, claim.holder, leaseRelease),
 					LEASE_RELEASE_BOUND_MS + LEASE_RELEASE_GRACE_MS,
 				);
 				if (outcome === "timeout") {
-					logger.warn("SqlSessionStorage stopped waiting to release a session lease; it expires on its own", {
-						sessionId,
-					});
+					leaseRelease?.cancel();
+					this.#releaseStopped(sessionId, leaseRelease);
 				}
 			})
 			.catch(err => {
+				// `releaseHeld`'s bound can stop this release before its own does, and the stop then arrives
+				// here as a rejection: `LeaseReleaseStopped` where the store refused to send more, or the
+				// driver's own error where the statement in flight met the connection this stop closed. Both
+				// are this store's designed deadline rather than a failure of the server, so an operator reads
+				// one line for one event, whichever bound got there first.
+				if (leaseRelease?.cancelled) {
+					this.#releaseStopped(sessionId, leaseRelease, err);
+					return;
+				}
 				// The row expires on its own once its heartbeat stops.
 				logger.warn("SqlSessionStorage could not release a session lease", {
 					sessionId,
-					error: toError(err).message,
+					...storeErrorFields(err),
 				});
 			});
 		this.#releases.set(sessionId, released);
 		void released.finally(() => {
+			if (leaseRelease) this.#leaseReleases.delete(leaseRelease);
 			if (this.#releases.get(sessionId) === released) this.#releases.delete(sessionId);
 			if (this.#leases.size === 0 && this.#releases.size === 0) {
 				this.#cancelExitRelease?.();
 				this.#cancelExitRelease = undefined;
 			}
 		});
+	}
+
+	/**
+	 * What a release stopped at a deadline leaves behind, said once: not "released". A `DELETE` or `COMMIT`
+	 * already on the server can still commit, and closing the connection does not end its transaction (see
+	 * {@link LeaseRelease}); whichever it does, it names the acquisition that sent it, so it can remove no
+	 * other claim's row.
+	 */
+	#releaseStopped(sessionId: string, leaseRelease?: LeaseRelease, failure?: unknown): void {
+		// One event, one line: whichever of the two bounds stopped this release says it, and the other does not.
+		if (leaseRelease) {
+			if (leaseRelease.reported) return;
+			leaseRelease.reported = true;
+		}
+		logger.warn(
+			"SqlSessionStorage stopped waiting to release a session lease; whether it was deleted is unknown, and the row expires on its own",
+			{
+				sessionId,
+				code: LEASE_RELEASE_STOPPED_CODE,
+				// A release the deadline stopped can still be answered by a genuine server failure. Reporting
+				// that as the designed stop alone would drop what the server said, which is the third time in
+				// this file today that information present at the throw was absent at the log. It goes under
+				// its own key, so `code` keeps naming the store's stop.
+				...(failure === undefined ? {} : { failure: storeErrorFields(failure) }),
+			},
+		);
 	}
 
 	/** {@link SessionStorageBackend.claimsPath}: whether a claim of this store still holds `file`, by its key as the claim names it. */
@@ -4491,7 +5307,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		this.#cancelExitRelease = postmortem.register("sql-session-leases", () => this.releaseHeld(), {
 			exitOnly: true,
 			afterOthers: true,
-			deadlineMs: LEASE_RELEASE_BOUND_MS + LEASE_RELEASE_GRACE_MS,
+			deadlineMs: LEASE_RELEASE_BOUND_MS + LEASE_RELEASE_GRACE_MS + LEASE_EXIT_RELEASE_MARGIN_MS,
 		});
 	}
 
@@ -4499,8 +5315,22 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * Release every claim this store still holds, however many references its holders keep: at exit (the postmortem
 	 * callback {@link #armExitRelease} registers), and before an exclusive stop's `process.exit` (the facade's
 	 * `releaseHeldClaims`). Each release waits for the store's queued writes under the claim, then deletes the lease
-	 * row within the release bound, and logs a release that fails or is not answered (the row then expires on its
-	 * own). Entries a session manager holds but never handed to the store are not written.
+	 * row within its own release bound, and logs a release that fails or is not answered (the row then expires on
+	 * its own). Entries a session manager holds but never handed to the store are not written.
+	 *
+	 * At this call's bound each release whose delete HAS BEGUN ON A CONNECTION stops and is reported, and this
+	 * returns without waiting for the closes: on PostgreSQL one that holds its reserved connection, on MySQL and
+	 * MariaDB one whose transaction has had a connection, until its delete settles (see {@link LeaseRelease}).
+	 * Stopping it does NOT end the transaction it left open on the server: a PostgreSQL backend the close has not
+	 * reached keeps the lease row's lock, and a new claim of that session blocks on that lock until the
+	 * transaction ends. An expired heartbeat does not hasten it — PostgreSQL must take the row lock before it can
+	 * evaluate the claim's expiry predicate at all — so a claim can time out against a row that is already stale.
+	 * A MySQL `COMMIT` already sent likewise runs on. A release still waiting for its
+	 * claim's queued writes holds no connection and has sent nothing, so it is left to run: stopping it would
+	 * leave the lease row of a write that SUCCEEDED, which holds the journal against every other session until
+	 * the row expires. Its delete then lands after this returned, which is safe because it names the acquisition
+	 * that sent it ({@link LeaseClaim.holder}) and so can remove no other claim's row. A release that gets its
+	 * connection just after the bound read it is simply not stopped, and runs on under the same guarantee.
 	 */
 	async releaseHeld(): Promise<void> {
 		const settle = this.#exitSettle ?? (async () => {});
@@ -4513,7 +5343,16 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			claim.refs = 1;
 			this.release(claim, file, undefined, settle);
 		}
-		await this.releasesSettled();
+		if ((await withinBound(this.releasesSettled(), LEASE_RELEASE_BOUND_MS + LEASE_RELEASE_GRACE_MS)) === "timeout") {
+			for (const release of this.#leaseReleases) {
+				if (!release.connected) continue;
+				release.cancel();
+				// Said before this returns. The release's own timer or its rejection would say it later, and at
+				// an exclusive stop's `process.exit` there is no later: an unconfirmed outcome nobody is told
+				// of is a silent one.
+				this.#releaseStopped(release.sessionId, release);
+			}
+		}
 	}
 
 	/**
@@ -4523,24 +5362,50 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * for this transaction alone; on MySQL and MariaDB a `NOWAIT` lock of the
 	 * row first, the whole transaction run again from its start while that
 	 * lock is refused within the bound (see {@link retryLockRefusals}), so the
-	 * delete itself never waits. A delete given up rolls back and rejects.
+	 * delete itself never waits. A delete given up rolls back and rejects. A
+	 * stopped release (see {@link LeaseRelease}) sends nothing more of its own.
 	 */
-	async #deleteLease(lease: LeaseQueries, sessionId: string): Promise<void> {
-		const values = { sid: sessionId, holder: this.#holder };
+	async #deleteLease(
+		lease: LeaseQueries,
+		sessionId: string,
+		holder: string,
+		leaseRelease?: LeaseRelease,
+	): Promise<void> {
+		const values = { sid: sessionId, holder, store: this.#store };
 		if (this.#adapter === "postgres") {
-			await this.#postgres("release", "write", async transaction => {
-				await transaction.unsafe(`SET LOCAL statement_timeout = ${LEASE_RELEASE_BOUND_MS}`);
-				await run(transaction, lease.release, values);
-			});
+			await this.#postgres(
+				"release",
+				"write",
+				async transaction => {
+					await transaction.unsafe(`SET LOCAL statement_timeout = ${LEASE_RELEASE_BOUND_MS}`);
+					if (leaseRelease?.cancelled) throw new LeaseReleaseStopped();
+					await run(transaction, lease.release, values);
+				},
+				undefined,
+				leaseRelease,
+			);
 			return;
 		}
 		const releaseLock = this.#mysqlForms(lease).releaseLock;
-		await retryLockRefusals(LEASE_RELEASE_BOUND_MS, () =>
-			this.#client.transaction(async transaction => {
-				await run(transaction, releaseLock, values);
-				await run(transaction, lease.release, values);
-			}),
-		);
+		// Thrown inside the transaction, the client rolls it back: a stopped release sends no COMMIT.
+		const stopped = (): void => {
+			if (leaseRelease?.cancelled) throw new LeaseReleaseStopped();
+		};
+		try {
+			await retryLockRefusals(LEASE_RELEASE_BOUND_MS, () => {
+				stopped();
+				return this.#client.transaction(async transaction => {
+					if (leaseRelease) leaseRelease.deleting = true;
+					stopped();
+					await run(transaction, releaseLock, values);
+					stopped();
+					await run(transaction, lease.release, values);
+					stopped();
+				});
+			});
+		} finally {
+			if (leaseRelease) leaseRelease.deleting = false;
+		}
 	}
 
 	/** Resolve once every claim release in flight has finished. */
@@ -4561,7 +5426,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			const [row] = await this.#probeLease(sessionId);
 			return row ? { host: row.host, pid: rowNumber(row.pid) } : undefined;
 		} catch (err) {
-			logger.debug("SqlSessionStorage could not read a session lease", { sessionId, error: toError(err).message });
+			logger.debug("SqlSessionStorage could not read a session lease", { sessionId, ...storeErrorFields(err) });
 			return undefined;
 		}
 	}
@@ -4575,8 +5440,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			try {
 				lease = tryAcquireSessionLease(key);
 			} catch (err) {
-				// As a file claim that cannot be probed: counts as held, guards nothing.
-				logger.debug("SqlSessionStorage could not take a session lock", { sessionId, error: toError(err).message });
+				// As a file claim that cannot be probed: counts as held, guards nothing — and this log is the
+				// only sign of that, so the refusal's own words must survive it. `tryAcquireSessionLease` and
+				// `sessionLeasePath` are this repository's, and they refuse an ownership directory in text they
+				// wrote and no driver did, so this call site is what knows the error is the store's own.
+				logger.debug("SqlSessionStorage could not take a session lock", {
+					sessionId,
+					...storeErrorFields(new StoreError(toError(err).message)),
+				});
 				lease = { release: () => {} };
 			}
 			if (!lease) return null;
@@ -4632,11 +5503,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		if (opening) await opening;
 		await claim.after;
 		for (const file of claim.paths.keys()) {
-			const [head] = await this.readSlices(file, SESSION_HEADER_PREFIX_BYTES, 0).catch((err: unknown) => {
-				// On PostgreSQL only a path with no session row yet has no header; any other failed read fails the claim.
-				if (this.#adapter === "postgres" && !isEnoent(err)) throw err;
-				return [""];
-			});
+			const [head] = await this.readSlices(file, SESSION_HEADER_PREFIX_BYTES, 0, false, "claim").catch(
+				(err: unknown) => {
+					// On PostgreSQL only a path with no session row yet has no header; any other failed read
+					// fails the claim.
+					if (this.#adapter === "postgres" && !isEnoent(err)) throw err;
+					return [""];
+				},
+			);
 			const id = sessionHeaderIdInPrefix(head ?? "");
 			if (id !== undefined && id !== (claim.headers.get(file) ?? claim.sessionId)) {
 				claim.foreign = true;
@@ -4645,7 +5519,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		}
 		const lease = this.#q.lease;
 		if (!lease) return true;
-		const values = { sid: claim.sessionId, holder: this.#holder, host: os.hostname(), pid: process.pid };
+		const values = {
+			sid: claim.sessionId,
+			holder: claim.holder,
+			store: this.#store,
+			host: os.hostname(),
+			pid: process.pid,
+		};
 		let sentAt = performance.now();
 		let held = false;
 		const { claimLock } = lease;
@@ -4677,7 +5557,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 							this.#client.transaction(async transaction => {
 								held = false;
 								const [row] = (await this.#lockingRead(transaction, "lock", values)) as LeaseLockRow[];
-								if (row && row.holder !== this.#holder && rowNumber(row.stale) !== 1) return;
+								if (row && !row.holder.startsWith(this.#store) && rowNumber(row.stale) !== 1) return;
 								// MariaDB's insert waits at most what is left of the bound.
 								const insert =
 									this.#mysqlLocks === "mariadb" && lease.insertWithin
@@ -4732,24 +5612,56 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
-	 * Refresh the lease rows of every claim this store still holds, in one
-	 * statement, and no other row of its: a row whose release gave up (see
-	 * {@link release}) is left to expire instead of staying held while the
-	 * store lives. On PostgreSQL a heartbeat is a write of {@link #postgres}
-	 * from its first try, so the read-only check refuses it as it refuses every
-	 * write; then one message sets its lock and idle-in-transaction bounds with
-	 * `SET LOCAL` (see {@link LEASE_HEARTBEAT_TRANSACTION_BOUND_MS}), so no
-	 * session setting crosses a transaction-mode pool, and the update binds
-	 * the holder token and the session ids. Its row locks can last through the
-	 * runner's COMMIT round trip and conflict with a held fence's
-	 * `FOR SHARE`. A heartbeat the server ended for idleness (SQLSTATE 25P03,
-	 * the client stalled between its statements) runs once more within the
-	 * same beat, on a new connection, from its opening (see {@link #postgres});
-	 * its claims' validity still counts from the first attempt's send. A
-	 * heartbeat whose transaction or COMMIT answer is lost otherwise (the
-	 * runner closed its connection) is a failed beat: it leaves every claim
-	 * as it is until another database answer proves it held or lost, and the
-	 * next beat runs on a new connection.
+	 * Refresh the lease rows of every claim this store still holds, and no
+	 * other row of its: a row whose release gave up (see {@link release}) is
+	 * left to expire instead of staying held while the store lives.
+	 *
+	 * On PostgreSQL the whole transaction is one round trip: the write
+	 * opening, the read-only check, the lock bound, the update and the read
+	 * of the rows this store still holds, then `COMMIT`, in one simple query
+	 * (see {@link #postgres} with no `work`). A heartbeat is a write from its
+	 * first try, so the read-only check refuses it as it refuses every write,
+	 * and the opening's `SET LOCAL` keeps a transaction-mode pool's session
+	 * settings off it. Because the transaction has no moment between two
+	 * statements, a process that stalls cannot leave it idle, and the server
+	 * cannot end it for idleness (SQLSTATE 25P03): that is what this beat
+	 * used to die of, with its own
+	 * {@link LEASE_HEARTBEAT_TRANSACTION_BOUND_MS} bound against a client
+	 * that was measured idle inside a transaction for as long as 9.707 s
+	 * (INFRA-9191). It also holds the lease rows' locks for no longer than
+	 * the server needs, so a write's fence waits no longer either.
+	 *
+	 * The first update takes its rows `FOR UPDATE SKIP LOCKED`: a row another
+	 * transaction holds (a write's fence under `FOR SHARE`, a claim, a
+	 * release, a sweep) does not keep the beat from refreshing every other
+	 * lease this store holds, which one blocking update did. The second
+	 * beat then sends a second transaction of its own, and only when the
+	 * first left a row behind, which waits inside the beat's `lock_timeout`
+	 * for each such row that is at least {@link leaseSkipGraceMs} old: a
+	 * skipped row is this store's, but being this store's is not being
+	 * fresh, and a holder must not be able to skip its way past its own
+	 * expiry. A wait is a statement in flight, so it leaves that transaction
+	 * nothing to be idle in; a wait that times out costs only the rows it was
+	 * for, since the first transaction's renewals are already committed, and
+	 * the next beat waits again.
+	 *
+	 * The read beside the updates, not their rows, says which claims are
+	 * still held: only a claim the database no longer holds for this store is
+	 * lost, and only a row an update refreshed carries its claim's validity
+	 * forward. MySQL has read liveness that way all along, so the two dialects
+	 * agree on which claims are lost. They do not agree on contention, and
+	 * cannot: MySQL has no `SKIP LOCKED` here and no second pass, so one
+	 * contended row makes its whole beat wait for InnoDB's own lock timeout
+	 * and then advances every held row together. That divergence is the
+	 * engines', not this store's.
+	 *
+	 * A beat whose transaction fails is a failed beat: it leaves every claim
+	 * as it is until another database answer proves it held or lost, and says
+	 * what it left. A transaction the server ended for idleness before it
+	 * reached the server at all (a connection poisoned by another client)
+	 * runs once more on a new connection, as every store transaction does;
+	 * one whose answer is lost does not, since its `COMMIT` went with it and
+	 * whether the rows were refreshed is unknown.
 	 */
 	async #beat(): Promise<void> {
 		const lease = this.#q.lease;
@@ -4760,30 +5672,149 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const round = ++this.#heartbeatRound;
 		const sentAt = performance.now();
 		try {
-			const values: Record<string, string> = { holder: this.#holder };
-			for (const [index, claim] of live.entries()) values[`sid${index}`] = claim.sessionId;
-			let refreshed: Array<{ session_id: string }> = [];
-			if (this.#adapter === "postgres") {
-				refreshed = await this.#postgres("heartbeat", "write", async transaction => {
-					await transaction.unsafe(
-						`SET LOCAL lock_timeout = ${LEASE_HEARTBEAT_TRANSACTION_BOUND_MS}; ` +
-							`SET LOCAL idle_in_transaction_session_timeout = ${LEASE_HEARTBEAT_TRANSACTION_BOUND_MS}`,
-					);
-					return (await run(transaction, lease.heartbeat(live.length), values)) as Array<{ session_id: string }>;
+			const values: Record<string, string> = { store: this.#store };
+			for (const [index, claim] of live.entries()) {
+				values[`sid${index}`] = claim.sessionId;
+				values[`hld${index}`] = claim.holder;
+			}
+			let refreshed: Array<{ session_id: string }>;
+			let held: Array<{ session_id: string }>;
+			const text =
+				this.#adapter === "postgres"
+					? lease.heartbeatText?.(
+							live.map(claim => claim.holder),
+							live.map(claim => claim.sessionId),
+						)
+					: undefined;
+			if (text) {
+				const answers = await this.#postgres<readonly SqlSessionStorageResult[]>(
+					"heartbeat",
+					"write",
+					undefined,
+					text,
+				);
+				// One answer per statement of `text`: the bound, the update, the read.
+				refreshed = (answers[1] ?? []) as unknown as Array<{ session_id: string }>;
+				held = (answers[2] ?? []) as unknown as Array<{ session_id: string }>;
+			} else if (this.#adapter === "postgres") {
+				// A session id no literal may hold (see `heartbeatText`): the values are bound, in statements of
+				// their own, so this beat has a moment between them. It sets no idle bound of its own; the write
+				// opening's cap, which every other write of the store runs under, is the only one.
+				[refreshed, held] = await this.#postgres("heartbeat", "write", async transaction => {
+					await transaction.unsafe(`SET LOCAL lock_timeout = ${LEASE_HEARTBEAT_TRANSACTION_BOUND_MS}`);
+					const updated = (await run(transaction, lease.heartbeat(live.length), values)) as Array<{
+						session_id: string;
+					}>;
+					const there = (await run(transaction, lease.heldBy(live.length), values)) as Array<{
+						session_id: string;
+					}>;
+					return [updated, there];
 				});
 			} else {
 				// Two statements on their own, in no transaction: a lock wait timeout of the update (with
 				// `innodb_rollback_on_timeout` ON or OFF) fails this heartbeat alone, and leaves no transaction
 				// for the read after it to run outside. The read takes no lock.
 				await run(this.#client, lease.heartbeat(live.length), values);
-				refreshed = (await run(this.#client, lease.heldBy(live.length), values)) as Array<{ session_id: string }>;
+				refreshed = [];
+				held = (await run(this.#client, lease.heldBy(live.length), values)) as Array<{ session_id: string }>;
 			}
-			const alive = new Set(refreshed.map(row => row.session_id));
+			// The first pass's results are applied here, before anything is tried for the rows it left behind: a
+			// claim the database no longer holds for this store is lost now, and a row it refreshed carries its
+			// validity forward now, whatever happens to the rest. Nothing later in this beat may discard them.
+			// MySQL's update answers no rows, so its read carries the validity forward as well as the liveness.
+			const fresh = new Set((this.#adapter === "mysql" ? held : refreshed).map(row => row.session_id));
+			const alive = new Set(held.map(row => row.session_id));
 			const validUntil = sentAt + this.#expiryMs - this.#heartbeatMs;
+			const left: LeaseClaim[] = [];
 			for (const claim of this.#leases.values()) {
 				if (claim.state !== "held" || claim.heldRound >= round) continue;
-				if (alive.has(claim.sessionId)) claim.validUntil = Math.max(claim.validUntil, validUntil);
-				else this.#markLost(claim);
+				if (!alive.has(claim.sessionId)) this.#markLost(claim);
+				else if (fresh.has(claim.sessionId)) {
+					claim.validUntil = Math.max(claim.validUntil, validUntil);
+					claim.waitStarved = 0;
+				} else left.push(claim);
+			}
+			// Every row the first pass left behind is waited for in a transaction of its own, most urgent first
+			// (soonest to lapse), under one shared budget of half a heartbeat interval. A free row never reaches
+			// here: the first pass's FOR UPDATE SKIP LOCKED already refreshed it, which a reachability test
+			// confirms. A row here is one another writer holds, transiently (its own content write's fence) or
+			// for good (a takeover in flight); waiting for it must not delay the next beat. It does delay the rows
+			// behind it: at the deployed pool width one wait runs at a time, so a wait that spends its bound is
+			// head-of-line blocking for the rest of this beat's queue, which the next beat tries again. The
+			// budget below, not per-row isolation, is what bounds that.
+			//
+			// The order is most-starved first, then soonest to lapse. A beat fits about `budget / bound`
+			// FULL-LENGTH waits (ten at the default 10 s beat) and many more when locks clear sooner, since a
+			// wait that finds its lock already gone returns fast: a short-lock probe made 31 attempts in one
+			// beat. When more rows are contended for a full wait's length than that, a deadline-only
+			// order would give the same oldest rows every slot every beat, since a row that keeps timing out
+			// never advances its `validUntil`, and a row past the tenth would never get a turn though its lock
+			// may have cleared for most of the cycle. Counting the beats a row was left for want of budget and
+			// taking the most-starved first rotates the ATTEMPTS through the contended set: every contended row
+			// gets a wait attempt in turn, none passed over while the beat has budget to attempt it. It is an
+			// order, not an extra wait, so it moves no cost. Whether a row RENEWS is not the order's to give:
+			// that needs its lock to clear during its attempt and a beat to reach it before its expiry. A store
+			// whose rows are all contended for a full wait's length at every beat saturates at about
+			// `waits-per-beat` times the beats within an expiry (roughly thirty at the default timings), past
+			// which some attempt will not land in time whatever the order; a store whose locks clear sooner
+			// serves more, since a wait that finds its lock gone returns fast and costs far less than its bound.
+			//
+			// Two things keep the beat inside its budget whether its waits time out or succeed:
+			// - At most `concurrency` waits run at once, derived from the pool: pool - 1, so a connection is
+			//   always left for a content write, and with the deployed pool of two that is one wait at a time.
+			// - Each wait's bound is the time left to the beat's budget, computed inside #postgres AFTER it
+			//   reserves a connection, so a wait queued behind the pool's other work counts that queue against
+			//   its bound instead of starting a fresh one. A reviewer measured the old shape, whose bound was
+			//   fixed before reserve, giving all four waits a 349 ms bound though the fourth reached the server
+			//   1,279 ms later; at the two-connection cap an unlocked sibling was taken at 1,211 ms under a
+			//   1,200 ms expiry. A row the budget does not reach is left to the next beat, still owned.
+			left.sort((one, other) => other.waitStarved - one.waitStarved || one.validUntil - other.validUntil);
+			let waited = 0;
+			let unreached = 0;
+			const budgetEndsAt = sentAt + leaseWaitBudgetMs(this.#heartbeatMs);
+			const poolMax =
+				typeof this.#client.options.max === "number" && this.#client.options.max >= 1
+					? Math.floor(this.#client.options.max)
+					: 2;
+			const concurrency = Math.max(1, poolMax - 1);
+			const queue = [...left];
+			const waitFor = async (claim: LeaseClaim): Promise<void> => {
+				// It got its turn this beat, whatever the wait answers: it is no longer starved.
+				claim.waitStarved = 0;
+				try {
+					if (await this.#waitForLeaseRow(lease, claim, budgetEndsAt)) {
+						claim.validUntil = Math.max(claim.validUntil, validUntil);
+						waited++;
+					}
+				} catch (err) {
+					// A lease step's log: its codes, never the driver's text (see storeErrorFields).
+					logger.debug("SqlSessionStorage lease heartbeat could not wait for a row another writer held", {
+						sessionId: claim.sessionId,
+						...storeErrorFields(err),
+					});
+				}
+			};
+			const worker = async (): Promise<void> => {
+				for (let claim = queue.shift(); claim !== undefined; claim = queue.shift()) {
+					// A new attempt starts only while the beat's budget is left; one in flight finishes under its
+					// own bound. A row not reached is left to the next beat.
+					if (performance.now() >= budgetEndsAt) {
+						// Left for want of budget: it rises toward the front of the next beat's order.
+						claim.waitStarved++;
+						unreached++;
+						continue;
+					}
+					if (claim.state === "held") await waitFor(claim);
+				}
+			};
+			await Promise.all(Array.from({ length: Math.min(concurrency, queue.length) }, () => worker()));
+			if (left.length > 0) {
+				logger.debug("SqlSessionStorage lease heartbeat met rows another transaction held", {
+					left: left.length,
+					renewed: waited,
+					unreached,
+					held: alive.size,
+				});
 			}
 			if (performance.now() >= this.#leaseSweepAt && !this.#leaseSweeping) {
 				this.#leaseSweepAt = performance.now() + LEASE_SWEEP_INTERVAL_MS;
@@ -4794,18 +5825,59 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 							if (deleted?.length)
 								logger.debug("SqlSessionStorage deleted expired leases", { count: deleted.length });
 						},
-						err =>
-							logger.debug("SqlSessionStorage could not sweep expired leases", { error: toError(err).message }),
+						err => logger.debug("SqlSessionStorage could not sweep expired leases", storeErrorFields(err)),
 					)
 					.finally(() => {
 						this.#leaseSweeping = false;
 					});
 			}
 		} catch (err) {
-			logger.debug("SqlSessionStorage lease heartbeat failed", { error: toError(err).message });
+			// Nothing is marked lost here: a beat that did not answer proves nothing about who holds the rows.
+			logger.debug("SqlSessionStorage lease heartbeat failed", {
+				...storeErrorFields(err),
+				claimsLeftHeld: live.length,
+			});
 		} finally {
 			this.#beating = false;
 		}
+	}
+
+	/**
+	 * Refresh the lease row of one claim of this store that a beat's first pass left behind,
+	 * waiting for the row's lock only while the row is at least
+	 * {@link leaseSkipGraceMs} old (the statement's own `WHERE`, so a row
+	 * another beat already refreshed is left alone). The lock bound is the time
+	 * left to `deadlineAt` ({@link performance.now}), computed inside
+	 * {@link #postgres} after it reserves its connection, never more than
+	 * {@link LEASE_HEARTBEAT_TRANSACTION_BOUND_MS} and never less than 1: a
+	 * wait queued behind the pool's other work counts that queue against its
+	 * bound. Answers whether the row was refreshed. One row to a transaction:
+	 * a wait that times out throws, and commits nothing of another row; the
+	 * rows behind it in the beat's queue are delayed by it at the deployed
+	 * pool width, where one wait runs at a time.
+	 */
+	async #waitForLeaseRow(lease: LeaseQueries, claim: LeaseClaim, deadlineAt: number): Promise<boolean> {
+		const { sessionId, holder } = claim;
+		const bound = (): number =>
+			Math.max(1, Math.min(LEASE_HEARTBEAT_TRANSACTION_BOUND_MS, Math.floor(deadlineAt - performance.now())));
+		// Whether this id goes in as a literal (any valid bound answers the same): then the whole wait is one
+		// round trip, and its bound is clamped after reserve by the thunk below.
+		if (lease.heartbeatWaitingText?.([holder], [sessionId], LEASE_HEARTBEAT_TRANSACTION_BOUND_MS)) {
+			const answers = await this.#postgres<readonly SqlSessionStorageResult[]>(
+				"heartbeat",
+				"write",
+				undefined,
+				() => lease.heartbeatWaitingText?.([holder], [sessionId], bound()) ?? [],
+			);
+			return ((answers[1] ?? []) as unknown as unknown[]).length > 0;
+		}
+		// A session id no literal may hold: the values are bound, in two statements, and the bound is set inside
+		// `work`, after reserve, as the opening's own cap already bounds the small gap between them.
+		const rows = await this.#postgres("heartbeat", "write", async transaction => {
+			await transaction.unsafe(`SET LOCAL lock_timeout = ${bound()}`);
+			return (await run(transaction, lease.heartbeatWaiting(1), { hld0: holder, sid0: sessionId })) as unknown[];
+		});
+		return rows.length > 0;
 	}
 
 	/**
@@ -4838,7 +5910,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const values = {
 			sid: LEASE_SWEEP_MARKER,
 			marker: LEASE_SWEEP_MARKER,
-			holder: this.#holder,
+			holder: this.#markerHolder,
+			store: this.#store,
 			host: os.hostname(),
 			pid: process.pid,
 		};
@@ -4918,17 +5991,17 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		values: StatementValues,
 	): Promise<SqlSessionStorageResult> {
 		const lease = this.#q.lease;
-		if (!lease) throw new Error("SqlSessionStorage: a locking read of a lease without a lease table");
+		if (!lease) throw new StoreError("SqlSessionStorage: a locking read of a lease without a lease table");
 		if (this.#adapter === "mysql") return run(executor, this.#mysqlForms(lease)[which], values);
 		if (which === "lock")
-			throw new Error("SqlSessionStorage: PostgreSQL claims in one statement, with no lease lock");
+			throw new StoreError("SqlSessionStorage: PostgreSQL claims in one statement, with no lease lock");
 		return run(executor, lease[which], values);
 	}
 
 	/** This MySQL-family server's lease locks; start-up refused a claiming store on a server that has none. */
 	#mysqlForms(lease: LeaseQueries): NonNullable<LeaseQueries["nowait"]>[MysqlLockForm] {
 		if (!this.#mysqlLocks || !lease.nowait) {
-			throw new Error("SqlSessionStorage: a MySQL lease lock before start-up found how the server bounds one");
+			throw new StoreError("SqlSessionStorage: a MySQL lease lock before start-up found how the server bounds one");
 		}
 		return lease.nowait[this.#mysqlLocks];
 	}
@@ -5037,7 +6110,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		if (postgres) await transaction.unsafe(`SET LOCAL lock_timeout = ${LEASE_FENCE_LOCK_BOUND_MS}`);
 		for (const fence of fences) {
 			const { claim, sessionId } = fence;
-			const values = { sid: sessionId, holder: this.#holder };
+			const values = { sid: sessionId, holder: claim?.holder ?? this.#markerHolder, store: this.#store };
 			try {
 				if (claim) {
 					if ((await this.#lockingRead(transaction, "held", values)).length > 0) continue;
@@ -5050,7 +6123,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				// Nothing more runs in this transaction: MariaDB may have rolled it back already.
 				if (!postgres && performance.now() < deadline) throw new FenceLockRefused(err);
 				logger.debug("SqlSessionStorage fence waited past its lock bound", { sessionId });
-				if (postgres) throw storeUnavailable("PostgreSQL session lease check timed out", err);
+				if (postgres) throw storeUnavailable("PostgreSQL session lease check timed out", leaseFenceCause(err));
 			}
 			throw this.#fenceRefusal(fence);
 		}
@@ -5089,7 +6162,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const fence = lease && this.#gate === "row" ? fences[0] : undefined;
 		let after: string[] = [];
 		if (lease && fence) {
-			const text = lease.fenceText?.(fence.claim !== undefined, fence.sessionId, this.#holder);
+			const text = lease.fenceText?.(
+				fence.claim !== undefined,
+				fence.sessionId,
+				fence.claim?.holder ?? this.#markerHolder,
+				this.#store,
+			);
 			if (!text) return this.#fencedTransaction(operation, fences, work);
 			after = [
 				`SET LOCAL lock_timeout = ${LEASE_FENCE_LOCK_BOUND_MS}`,
@@ -5118,7 +6196,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				const inFirstRoundTrip = typeof err === "object" && err !== null && this.#firstRoundTripErrors.has(err);
 				if (!fence || !inFirstRoundTrip || !isLockTimeoutError(err)) throw err;
 				logger.debug("SqlSessionStorage fence waited past its lock bound", { sessionId: fence.sessionId });
-				throw storeUnavailable("PostgreSQL session lease check timed out", err);
+				throw storeUnavailable("PostgreSQL session lease check timed out", leaseFenceCause(err));
 			}
 		});
 	}
@@ -5172,13 +6250,17 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * look (init's,
 	 * `look`) also reads the connection's read-only default, and refuses to
 	 * start on one the session keeps, as a write would (see
-	 * {@link #postgres}), though it makes nothing. On MySQL and SQLite each
-	 * table is made on its own, as before, the id table and its index last: a
-	 * refusal of those for want of a privilege (MySQL errors 1044, 1142, 1227;
-	 * SQLite `SQLITE_READONLY`, `SQLITE_AUTH`) leaves the store without the id
-	 * table, unless the table is there with its index (MySQL refuses
+	 * {@link #postgres}), though it makes nothing. The spend table goes in
+	 * that one round trip too, where this login may make a table in the
+	 * schema; a login that may not leaves the store without summaries (see
+	 * {@link #spend}). On MySQL and SQLite each
+	 * table is made on its own, as before, the spend table next, and the id
+	 * table and its index last: a refusal of the spend table or the id table
+	 * for want of a privilege (MySQL errors 1044, 1142, 1227;
+	 * SQLite `SQLITE_READONLY`, `SQLITE_AUTH`) leaves the store without it,
+	 * unless the table is there (with its index, for the id table; MySQL refuses
 	 * `CREATE TABLE IF NOT EXISTS` without its privilege even for a table that
-	 * exists).
+	 * exists): the table check decides whether the store uses the spend table.
 	 */
 	async #createTables(look: TablesPresentRow | undefined): Promise<{ indexMade: boolean; ids: boolean }> {
 		const lease = this.#q.lease;
@@ -5192,6 +6274,15 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			if (this.#q.createRefsIndex) await this.#setup(this.#q.createRefsIndex);
 			if (lease) await this.#setup(lease.createTable);
 			try {
+				await this.#setup(this.#q.spend.createTable);
+			} catch (err) {
+				if (!isPrivilegeRefusal(err)) throw err;
+				logger.debug("SqlSessionStorage could not make the spend table", {
+					table: `${this.#table}_spend`,
+					reason: toError(err).message,
+				});
+			}
+			try {
 				await this.#setup(ids.createTable);
 				if (ids.createIndex) await this.#setup(ids.createIndex);
 				return { indexMade: false, ids: true };
@@ -5203,14 +6294,24 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					(await this.#hasTable(idTable)) &&
 					(await this.#readOne("open", indexes, { table: idTable })).length > 0;
 				if (!kept)
-					logger.debug("SqlSessionStorage keeps no id table", { table: idTable, reason: toError(err).message });
+					logger.debug("SqlSessionStorage keeps no id table", { table: idTable, why: toError(err).message });
 				return { indexMade: false, ids: kept };
 			}
 		}
-		if (look?.read_only_setting === "on" && look.read_only_reset_val === "on") throw new Error(READ_ONLY_REFUSAL);
-		const idStatements = await this.#pgIdStatements(look);
-		// Every table there and nothing of the id table to make, or nothing this login may make: no start-up lock.
-		if (look?.session && look.parts && look.lease && look.blobs && look.refs && !idStatements?.length) {
+		if (look?.read_only_setting === "on" && look.read_only_reset_val === "on") throw readOnlyRefusal();
+		const { statements: idStatements, canCreate } = await this.#pgIdStatements(look);
+		// A missing spend table is made where this login may make one; elsewhere the store keeps no summaries.
+		const spendToMake = look?.spend !== true && canCreate;
+		// Every table there and nothing of the id or spend table to make, or nothing this login may make: no start-up lock.
+		if (
+			look?.session &&
+			look.parts &&
+			look.lease &&
+			look.blobs &&
+			look.refs &&
+			!idStatements?.length &&
+			!spendToMake
+		) {
 			return { indexMade: false, ids: idStatements !== undefined };
 		}
 		let indexMade = false;
@@ -5243,6 +6344,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					indexMade = true;
 				}
 			}
+			if (canCreate && !now?.spend) missing.push(this.#q.spend.createTable);
 			if (missing.length > 0) await transaction.unsafe(missing.join("; "));
 			if (!idStatements?.length) return;
 			// A refusal caught here, inside the transaction, leaves its connection to it (see #postgres).
@@ -5253,7 +6355,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			} catch (err) {
 				if (!isPrivilegeRefusal(err)) throw err;
 				await transaction.unsafe("ROLLBACK TO SAVEPOINT omp_session_ids");
-				logger.debug("SqlSessionStorage keeps no id table", { table: idTable, reason: toError(err).message });
+				logger.debug("SqlSessionStorage keeps no id table", { table: idTable, why: toError(err).message });
 				idsMade = false;
 			}
 		});
@@ -5271,9 +6373,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * The index on `path COLLATE "C"` ({@link IdQueries.createPathIndex}) goes
 	 * only with a new id table: on one that was there, an index build would
 	 * hold every writer of the table for its length, so a store without one
-	 * takes the id rows of a directory delete by their keys.
+	 * takes the id rows of a directory delete by their keys. Also whether this
+	 * login may make a table in the store's schema (`canCreate`), which a
+	 * missing spend table needs.
 	 */
-	async #pgIdStatements(look: TablesPresentRow | undefined): Promise<string[] | undefined> {
+	async #pgIdStatements(
+		look: TablesPresentRow | undefined,
+	): Promise<{ statements: string[] | undefined; canCreate: boolean }> {
 		const ids = this.#q.ids;
 		const name = `${this.#table}_ids`;
 		const index = ids.createIndex === undefined ? [] : [ids.createIndex];
@@ -5281,21 +6387,232 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			schema: this.#schema ?? PG_SCHEMA,
 			table: this.#relation(name),
 		})) as IdTableRightsRow[];
+		const canCreate = rights?.can_create === true;
 		let reason: string;
 		if (!(look?.ids ?? (await this.#hasTable(name)))) {
-			if (rights?.can_create === true) {
-				return [ids.createTable, ...index, ...(ids.createPathIndex === undefined ? [] : [ids.createPathIndex])];
+			if (canCreate) {
+				return {
+					statements: [
+						ids.createTable,
+						...index,
+						...(ids.createPathIndex === undefined ? [] : [ids.createPathIndex]),
+					],
+					canCreate,
+				};
 			}
 			reason = "this login may not create a table in the schema";
 		} else if (rights?.indexed === true) {
-			return [];
+			return { statements: [], canCreate };
 		} else if (rights?.owns === true) {
-			return index;
+			return { statements: index, canCreate };
 		} else {
 			reason = "the table has no index led by session_id, which only its owner may make";
 		}
-		logger.debug("SqlSessionStorage keeps no id table", { table: name, reason });
-		return undefined;
+		logger.debug("SqlSessionStorage keeps no id table", { table: name, why: reason });
+		return { statements: undefined, canCreate };
+	}
+
+	/**
+	 * Find or make `<table>_kept` and set {@link #kept}: the table a delete
+	 * records a kept blob in ({@link #keepOrphans}). The table is optional in
+	 * every direction, so no part of this refuses a start-up, and a store that
+	 * starts today still starts.
+	 *
+	 * The order matters, and is: read the columns; make the table where this
+	 * store may ({@link #makeKeptTable}); read the columns again; check the
+	 * shape of what is there, by catalog alone — the key, and on PostgreSQL
+	 * the planted-object audit; and only then send a statement to it. Nothing
+	 * this store writes reaches the table before the audit has accepted it,
+	 * since the audit exists to stop another login's code running as this
+	 * one: a statement-level trigger fires for a statement that changes no
+	 * row, so a probe sent first would run it.
+	 *
+	 * A refusal at any step leaves the record off with a warning: a store
+	 * that makes no tables (`createTable: false`) takes the table only where
+	 * the database already has it, as it takes the id table; on PostgreSQL
+	 * the statement runs only where the login may create in the schema
+	 * ({@link PG_ID_TABLE_RIGHTS}, `can_create`), since a refusal there
+	 * (42501) closes the connection it meets (see {@link #postgres}); another
+	 * relation under the name leaves this unset instead of failing a delete's
+	 * transaction later; and the privileges are proved by statements that
+	 * change no row ({@link DialectQueries.keptProbes}), where the blob and
+	 * reference tables' probes refuse the start-up. The whole of it is
+	 * bounded by {@link KEPT_OPEN_BOUND_MS} as well as by each statement's own
+	 * wait, so neither a lock on the table nor a reply that never comes keeps
+	 * a store that is otherwise ready from running.
+	 */
+	async #openKeptTable(): Promise<void> {
+		const name = `${this.#table}_kept`;
+		this.#kept = false;
+		const without = (reason: string, level: "debug" | "warn" = "warn"): void => {
+			// A table that is simply not there is the documented optional case, and says so quietly; a table that is
+			// there and cannot take the record is a deployment that meant to have one, so it is said out loud.
+			logger[level]("SqlSessionStorage records no blobs a delete keeps", { table: name, reason });
+		};
+		// MySQL and MariaDB alone reserve a connection for this. There the kept table's statements take a METADATA
+		// lock, whose wait is `lock_wait_timeout` and not `innodb_lock_wait_timeout`, and the settings that bound
+		// it are the connection's. That wait is long: the servers' own defaults are 31,536,000 s on MySQL (a year)
+		// and 86,400 s on MariaDB (a day), and a deployment may configure anything. On a pooled connection a
+		// blocked statement of this optional step held the pool for that whole wait, and every required check
+		// queued behind it, so at a one-connection pool a start-up took the configured wait where the step's own
+		// bound says 10 s. Reserved, the step's bound means what it says at any pool size: the store closes that
+		// connection, which ends the statement on the server and frees the slot, and the settings go with it
+		// rather than onto the next caller. Measured at a one-connection pool with the table locked: a signed
+		// start-up takes 2.013 s on MySQL 8.4.13 and 2.009 s on MariaDB 11.8.10, against 15.011 s and 15.008 s
+		// for the pooled shape under a 15 s configured wait.
+		//
+		// PostgreSQL does not reserve: its statements go through the store's own read and transaction helpers, so
+		// each keeps the `pg_catalog` search_path lock every statement of this store runs under, and its bounds
+		// are `SET LOCAL` inside the probe's own transaction, which frees its connection in 2 s on its own.
+		// SQLite has no pool: its start-up holds the database's one call queue whatever this does.
+		const reserved =
+			this.#adapter === "mysql"
+				? await (this.#client.reserve?.() ?? Promise.resolve(undefined)).catch(() => undefined)
+				: undefined;
+		let dropped = false;
+		const drop = async (): Promise<void> => {
+			if (!reserved || dropped) return;
+			dropped = true;
+			// Closed, never released: its wait settings are tightened, and the next caller of a pooled connection
+			// must not inherit them.
+			await Promise.resolve(reserved.close()).catch(() => undefined);
+		};
+		const bound = Promise.withResolvers<"unanswered">();
+		const timer = setTimeout(() => bound.resolve("unanswered"), KEPT_OPEN_BOUND_MS);
+		try {
+			if (reserved) for (const set of this.#q.keptProbeWaits.onOwn) await reserved.unsafe(set);
+			const opening = this.#keptTableUsable(name, reserved, without).catch(err => {
+				without(toError(err).message);
+				return false;
+			});
+			const answer = await Promise.race([opening, bound.promise]);
+			if (answer === "unanswered") {
+				// Closed first, so the slot the orphaned statement holds is freed at this bound and not at the
+				// server's lock wait; then that statement settles on a dead connection.
+				await drop();
+				void opening.catch(() => undefined);
+				without(`it did not answer within ${KEPT_OPEN_BOUND_MS} ms`);
+				return;
+			}
+			this.#kept = answer;
+		} finally {
+			clearTimeout(timer);
+			await drop();
+		}
+	}
+
+	/**
+	 * Whether `<table>_kept` is there, shaped as the store declares it, and
+	 * writable by this login; see {@link #openKeptTable}. `reserved` is the
+	 * connection of its own a MySQL open takes, and nothing elsewhere: a
+	 * PostgreSQL open reads through the store's own helpers, which keep its
+	 * search_path lock.
+	 */
+	async #keptTableUsable(
+		name: string,
+		reserved: SqlSessionStorageTransaction | undefined,
+		without: (reason: string, level?: "debug" | "warn") => void,
+	): Promise<boolean> {
+		const columnsOf = async (): Promise<Set<string>> => {
+			if (!reserved) return this.#columns(name);
+			const rows = (await run(reserved, this.#q.columns, { table: this.#relation(name) })) as ColumnRow[];
+			return new Set(rows.map(row => row.column_name.toLowerCase()));
+		};
+		let columns = await columnsOf();
+		if (columns.size === 0 && this.#createTable && (await this.#mayCreateKept(name))) {
+			if (reserved) await reserved.unsafe(this.#q.createKeptTable);
+			else await this.#makeKeptTable();
+			columns = await columnsOf();
+		}
+		if (columns.size === 0) {
+			without("the database has no such table", "debug");
+			return false;
+		}
+		if (!columns.has("sha256") || !columns.has("kept_ms")) {
+			without("another relation holds the name");
+			return false;
+		}
+		// The shape first, by catalog, before this store sends the table a write: the key the insert's
+		// `ON CONFLICT`/`ON DUPLICATE KEY` names, so a table without it refuses the statement (PostgreSQL and
+		// SQLite) or takes duplicate rows (MySQL and MariaDB).
+		const keyQuery = this.#adapter === "postgres" ? PG_PRIMARY_KEY : this.#q.primaryKey;
+		if (keyQuery) {
+			const table = this.#adapter === "postgres" ? this.#relation(name) : name;
+			const rows = (
+				reserved ? await run(reserved, keyQuery, { table }) : await this.#readOne("open", keyQuery, { table })
+			) as Array<{ name: unknown }>;
+			const keyProblem = primaryKeyProblem(
+				rows.map(row => String(row.name).toLowerCase()),
+				["sha256"],
+			);
+			if (keyProblem) {
+				without(`it has ${keyProblem}`);
+				return false;
+			}
+		}
+		// PostgreSQL only: the same audit the other tables get at start-up ({@link #checkTables}), answered by
+		// recording nothing rather than by refusing the start-up, since this table is optional. A login that owns
+		// none of the tables is exactly the deployment this audit exists for, and another login can make
+		// `<table>_kept` and grant the store its rights; a trigger of theirs would then run as this login, a
+		// statement-level one on the very first write sent, so no probe goes until this has passed. MySQL and
+		// MariaDB are not exposed, since a trigger there runs as its definer.
+		if (this.#adapter === "postgres") {
+			const relation = this.#relation(name);
+			const { found, parents } = await this.#read("open", executor =>
+				this.#pgTableShape(executor, relation, PG_DECLARED_COLUMNS.kept),
+			);
+			const problems = [...parents, ...found];
+			if (problems.length > 0) {
+				without(`it has ${problems.join(", ")}`);
+				return false;
+			}
+		}
+		// Then, and only then, the privileges: each by a statement of the real insert's shape, so it needs what
+		// the insert needs, bounded where its engine can bound it.
+		for (const { privilege, probe } of this.#q.keptProbes) {
+			try {
+				if (reserved) await run(reserved, probe, {});
+				else {
+					await this.#fencedTransaction("open", [], transaction =>
+						this.#inKeptWaits(transaction, async () => {
+							await run(transaction, probe, {});
+						}),
+					);
+				}
+			} catch (err) {
+				without(`the store's login cannot ${privilege} on it (${toError(err).message})`);
+				return false;
+			}
+		}
+		return true;
+	}
+
+	/**
+	 * Make the kept table where this open holds no connection of its own
+	 * (PostgreSQL and SQLite). PostgreSQL carries the bounds as `SET LOCAL` in
+	 * the start-up transaction that runs the DDL, so a client creating the
+	 * same name cannot hold this start-up for as long as it likes; SQLite has
+	 * no such knob.
+	 */
+	async #makeKeptTable(): Promise<void> {
+		const waits = this.#q.keptProbeWaits.inTransaction;
+		await this.#setup(waits.length > 0 ? [...waits, this.#q.createKeptTable].join("; ") : this.#q.createKeptTable);
+	}
+
+	/** Run `work` with the kept table's waits bound for the transaction it runs in ({@link DialectQueries.keptProbeWaits}). */
+	async #inKeptWaits(transaction: SqlSessionStorageTransaction, work: () => Promise<void>): Promise<void> {
+		for (const set of this.#q.keptProbeWaits.inTransaction) await transaction.unsafe(set);
+		await work();
+	}
+
+	/** Whether this login may make `name`: on PostgreSQL `CREATE` on the store's schema; elsewhere the statement itself says. */
+	async #mayCreateKept(name: string): Promise<boolean> {
+		if (this.#adapter !== "postgres") return true;
+		const [rights] = (await this.#readOne("open", PG_ID_TABLE_RIGHTS, {
+			schema: this.#schema ?? PG_SCHEMA,
+			table: this.#relation(name),
+		})) as IdTableRightsRow[];
+		return rights?.can_create === true;
 	}
 
 	/** Whether `name`, one of the store's tables, exists: it has columns. */
@@ -5303,7 +6620,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		return (await this.#columns(name)).size > 0;
 	}
 
-	/** The names {@link PG_TABLES_PRESENT} looks up: the session, parts, lease, blob, reference and id tables (the session table without a lease table). */
+	/** The names {@link PG_TABLES_PRESENT} looks up: the session, parts, lease, blob, reference, id and spend tables (the session table without a lease table). */
 	#pgTableNames(): StatementValues {
 		return {
 			session: this.#relation(this.#table),
@@ -5312,6 +6629,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			blobs: this.#relation(`${this.#table}_blobs`),
 			refs: this.#relation(`${this.#table}_refs`),
 			ids: this.#relation(`${this.#table}_ids`),
+			spend: this.#relation(`${this.#table}_spend`),
 		};
 	}
 
@@ -5329,7 +6647,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const lease = this.#q.lease;
 		if (this.#adapter !== "mysql" || this.#gate !== "row" || !lease) return;
 		const forms = this.#mysqlForms(lease);
-		const none = { sid: "", holder: "" };
+		const none = { sid: "", holder: "", store: "" };
 		const checks: Array<{ syntax: string; check: () => Promise<unknown> }> =
 			this.#mysqlLocks === "mariadb"
 				? [
@@ -5348,8 +6666,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				await check();
 			} catch (err) {
 				if (isLockTimeoutError(err)) continue;
-				throw new Error(
-					`SqlSessionStorage: the server reports version ${this.#mysqlVersion}, so claims would lock lease rows with ${syntax}, which it refuses (${toError(err).message}). Is it the server family its version names? Open the store without claims, or point the DSN at MySQL 8.0 or later or MariaDB 10.3 or later.`,
+				// The server's own words go in the cause, never in this message: moving driver text out of a
+				// message must not delete it, or a person loses the one thing that says why.
+				throw new StoreError(
+					`SqlSessionStorage: the server reports version ${this.#mysqlVersion}, so claims would lock lease rows with ${syntax}, which it refuses. Is it the server family its version names? Open the store without claims, or point the DSN at MySQL 8.0 or later or MariaDB 10.3 or later.`,
+					undefined,
+					{ cause: toError(err) },
 				);
 			}
 		}
@@ -5445,6 +6767,17 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * once more on a new connection, whose fence is read again. Which one it
 	 * was, {@link pgFirstRoundTripEnd} tells.
 	 *
+	 * With `after` and no `work` (a one-shot: the lease heartbeat, see
+	 * {@link #beat}), that same query also carries the `COMMIT`, so the whole
+	 * transaction is one round trip and the answers of `after` are the
+	 * result. Nothing of such a transaction waits for the client between two
+	 * statements, so the server can never end it for idleness, and it holds
+	 * no row lock while the process is busy elsewhere. The price is that a
+	 * connection that ends in that query may already have committed: a
+	 * one-shot is therefore never run again there, and its caller decides
+	 * what an unknown outcome means. A one-shot's statements carry no bound
+	 * value, as a simple query binds none.
+	 *
 	 * A failure:
 	 * - Repairless: an error in answer to the opening (a pooler's own refusal
 	 *   included; with `after`, one in answer to `BEGIN`), a connection that
@@ -5487,8 +6820,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	async #postgres<T>(
 		operation: PgOperation,
 		mode: "read" | "write" | "start-up",
-		work: (transaction: SqlSessionStorageTransaction, answers: readonly SqlSessionStorageResult[]) => Promise<T>,
-		after?: readonly string[],
+		work:
+			| ((transaction: SqlSessionStorageTransaction, answers: readonly SqlSessionStorageResult[]) => Promise<T>)
+			| undefined,
+		after?: readonly string[] | (() => readonly string[]),
+		leaseRelease?: LeaseRelease,
 	): Promise<T> {
 		const opening = mode === "read" ? this.#openings.read : this.#openings.write;
 		// Whether the attempt ran again once already because its connection ended in the first round trip.
@@ -5496,42 +6832,84 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		// Whether the attempt ran again once already because the server ended it for idleness (SQLSTATE 25P03).
 		let idleOnce = false;
 		for (let attempt = 1; ;) {
+			if (leaseRelease?.cancelled) throw new LeaseReleaseStopped();
 			const reserving = this.#client.reserve?.();
-			if (!reserving) throw new Error(PG_NO_RESERVE);
+			if (!reserving) throw new StoreError(PG_NO_RESERVE);
 			const reserved = await reserving;
+			if (leaseRelease) {
+				if (leaseRelease.cancelled) {
+					await reserved.release();
+					throw new LeaseReleaseStopped();
+				}
+				leaseRelease.reservation = reserved;
+			}
+			// Hand the connection back to the pool; a lease release's stop no longer closes it from then on. A stop
+			// that came first already started its close, which owns the connection: it goes back to no pool.
+			const handBack = async (): Promise<void> => {
+				if (leaseRelease) {
+					leaseRelease.reservation = undefined;
+					if (leaseRelease.cancelled) return;
+				}
+				await reserved.release();
+			};
 			// What a failure leaves of this attempt's transaction.
 			let state: PgTransactionState = "unopened";
 			let result: T;
 			let committed: SqlSessionStorageResult;
+			// The one-shot's own COMMIT, answered in its first and only round trip.
+			let answeredCommit: SqlSessionStorageResult | undefined;
 			try {
 				let readOnly: ReadOnlySettingsRow | undefined;
 				let answers: SqlSessionStorageResult[] = [];
-				if (after === undefined) {
+				// A thunk for `after` runs now, after reserve: a statement whose bound is the time left to a
+				// deadline (a heartbeat's wait) counts the connection-queue wait against that bound, not before it.
+				const resolvedAfter = typeof after === "function" ? after() : after;
+				if (resolvedAfter === undefined) {
 					await reserved.unsafe(opening);
 					state = "open";
 					if (mode !== "read") [readOnly] = (await reserved.unsafe(READ_ONLY_SETTINGS)) as ReadOnlySettingsRow[];
 				} else {
+					// With no `work` the transaction is that one round trip, `COMMIT` included: nothing of it waits
+					// for the client, so the server can never end it for idleness.
+					const oneShot = work === undefined;
+					const statements = oneShot ? [...resolvedAfter, "COMMIT"] : resolvedAfter;
 					let first: SqlSessionStorageResult;
 					try {
-						first = await reserved.unsafe([opening, PG_READ_ONLY_CHECK, ...after].join("; "));
+						first = await reserved.unsafe([opening, PG_READ_ONLY_CHECK, ...statements].join("; "));
 					} catch (err) {
 						state = await pgFirstRoundTripEnd(reserved, err);
 						if (state === "refused" || (state === "over" && isPgReadOnlyRefusal(err))) {
-							throw new Error(READ_ONLY_REFUSAL);
+							throw readOnlyRefusal();
 						}
 						if (typeof err === "object" && err !== null) this.#firstRoundTripErrors.add(err);
 						throw err;
 					}
-					state = "open";
 					// A simple query of several statements answers one result each.
 					const results = first as unknown as SqlSessionStorageResult[];
-					answers = results.slice(results.length - after.length);
+					answers = results.slice(results.length - statements.length, results.length - (oneShot ? 1 : 0));
+					// A one-shot's transaction is over here, whatever its COMMIT answered.
+					state = oneShot ? "over" : "open";
+					if (oneShot) answeredCommit = results.at(-1);
 				}
-				if (readOnly?.setting === "on" && readOnly.reset_val === "on") throw new Error(READ_ONLY_REFUSAL);
-				if (mode === "start-up") await reserved.unsafe(`SELECT pg_advisory_xact_lock(${SETUP_LOCK_KEY})`);
-				result = await work(reserved, answers);
-				committed = await reserved.unsafe("COMMIT");
+				if (work === undefined) {
+					result = answers as unknown as T;
+					if (!answeredCommit) {
+						throw new StoreError(`SqlSessionStorage: the ${operation} transaction's COMMIT answered nothing`);
+					}
+					committed = answeredCommit;
+				} else {
+					if (readOnly?.setting === "on" && readOnly.reset_val === "on") throw readOnlyRefusal();
+					if (mode === "start-up") await reserved.unsafe(`SELECT pg_advisory_xact_lock(${SETUP_LOCK_KEY})`);
+					result = await work(reserved, answers);
+					// A stopped lease release sends no COMMIT, even through a client whose close has not ended the
+					// connection yet: its DELETE must not land after the release returned.
+					if (leaseRelease?.cancelled) throw new LeaseReleaseStopped();
+					committed = await reserved.unsafe("COMMIT");
+				}
 			} catch (err) {
+				// A lease release its deadline stopped closed this connection itself (see LeaseRelease): no
+				// connection was lost, and nothing is left to repair.
+				if (leaseRelease?.cancelled) throw err;
 				const sqlstate = pgSqlstate(err);
 				// Any state: the first round trip's catch sets it from its COMMIT, which flow analysis does not follow.
 				const left = state as PgTransactionState;
@@ -5550,7 +6928,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				}
 				if (left === "ended") {
 					await reserved.close();
-					if (endedOnce) throw err;
+					// A one-shot carried its own COMMIT in that query, so a connection that ended there may have
+					// committed: the outcome is unknown and nothing runs again. An ordinary first round trip
+					// commits nothing, so it does, once.
+					if (endedOnce || work === undefined) throw err;
 					endedOnce = true;
 					logger.debug("SqlSessionStorage runs an append again: its connection ended in the first round trip", {
 						operation,
@@ -5560,12 +6941,23 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				}
 				if (left === "unopened" || sqlstate === "25006" || sqlstate === "42501") {
 					await reserved.close();
-					logger.warn(PG_REPAIR_WARNING, {
-						operation,
-						sqlstate: sqlstate ?? pgErrorCode(err),
-						message: toError(err).message,
-						attempt,
-					});
+					// One message, one shape per operation kind. A lease step is logged by its codes alone, and
+					// every lease step routes through here; every other operation keeps the `sqlstate` and
+					// `message` pair that two files assert it by.
+					logger.warn(
+						PG_REPAIR_WARNING,
+						// A fenced write's opening carries the lease fence, so this warning is a lease step's
+						// whatever the write is named by — but only where this store uses lease rows at all.
+						// A store opened without claims has no fence in its `after`, and keeps its message.
+						PG_LEASE_OPERATIONS[operation] === true || (after !== undefined && this.#gate === "row")
+							? { operation, ...storeErrorFields(err), attempt }
+							: {
+									operation,
+									sqlstate: sqlstate ?? pgErrorCode(err),
+									message: toError(err).message,
+									attempt,
+								},
+					);
 					if (attempt <= PG_REPAIR_RETRIES) {
 						attempt++;
 						continue;
@@ -5574,7 +6966,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					throw err;
 				}
 				if (left === "over") {
-					await reserved.release();
+					await handBack();
 					throw err;
 				}
 				if (left === "refused" || pgErrorCode(err) === "ERR_POSTGRES_CONNECTION_CLOSED") {
@@ -5584,15 +6976,16 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				try {
 					await reserved.unsafe("ROLLBACK");
 				} catch {
+					if (leaseRelease?.cancelled) throw err;
 					await reserved.close();
 					throw err;
 				}
-				await reserved.release();
+				await handBack();
 				throw err;
 			}
-			await reserved.release();
+			await handBack();
 			if (committed.command === "ROLLBACK") {
-				throw new Error(
+				throw new StoreError(
 					`SqlSessionStorage: PostgreSQL rolled back the ${operation} transaction; its COMMIT answered ROLLBACK`,
 				);
 			}
@@ -5663,23 +7056,136 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			} catch (err) {
 				// A failed COMMIT (a reader in another process held the file past
 				// the busy timeout) leaves the transaction open, so roll back here.
-				// SQLite refuses the ROLLBACK when the error already rolled the
-				// transaction back (SQLITE_FULL, SQLITE_IOERR, ...); `err` is then
-				// the whole story. Any other ROLLBACK failure leaves the connection
-				// inside a transaction, so it is reported beside `err`.
+				// A failed ROLLBACK may mean either that the error already rolled
+				// the transaction back (SQLITE_FULL, SQLITE_IOERR, ...), where
+				// `err` is the whole story and the connection is clean, or that
+				// the transaction is still open on it. Which one, the connection
+				// says ({@link #sqliteTransactionOver}), never the failure's text:
+				// a driver or a wrapper may put any words in a message, and
+				// reading "no transaction is active" out of one that lies would
+				// return a connection inside its transaction and report a write
+				// that no database holds.
 				try {
 					await this.#client.unsafe("ROLLBACK");
 				} catch (rollbackErr) {
-					if (!isNoActiveTransactionError(rollbackErr)) {
-						throw new AggregateError(
-							[err, rollbackErr],
-							"SqlSessionStorage: a SQLite transaction failed and its ROLLBACK failed too",
-						);
+					if (!(await this.#sqliteTransactionOver())) {
+						throw await this.#sqliteRollbackFailure(err, rollbackErr);
 					}
 				}
 				throw err;
 			}
 		});
+	}
+
+	/**
+	 * Whether this SQLite connection has no transaction open, asked of the
+	 * connection itself: SQLite refuses a `BEGIN` inside a transaction
+	 * ("cannot start a transaction within a transaction") and takes no lock for
+	 * one outside it, since a deferred `BEGIN` locks nothing until its first
+	 * statement. So a `BEGIN` this connection accepts proves the transaction is
+	 * over, whatever any error said; the probe's own transaction is rolled back
+	 * at once. Anything else (the `BEGIN` refused, its `ROLLBACK` refused, a
+	 * connection that cannot answer) counts as a transaction still open, the
+	 * safe direction: the store then ends the connection rather than write on
+	 * one it cannot read the state of.
+	 */
+	async #sqliteTransactionOver(): Promise<boolean> {
+		try {
+			await this.#client.unsafe("BEGIN");
+		} catch {
+			return false;
+		}
+		try {
+			await this.#client.unsafe("ROLLBACK");
+			return true;
+		} catch {
+			return false;
+		}
+	}
+
+	/**
+	 * The error for a SQLite transaction whose ROLLBACK failed with its
+	 * transaction still open (see {@link #transaction}), after the store has
+	 * put the connection beyond further use. It carries `err` and `rollbackErr`
+	 * in every case, and says which of three things happened to the connection.
+	 *
+	 * Bun's SQLite adapter gives a client one connection, which every store on
+	 * that client shares and every later call runs on, so a connection left
+	 * inside a transaction would run the next statements of this process in a
+	 * transaction nothing commits, answer reads from bytes no database holds,
+	 * and keep its `BEGIN IMMEDIATE` write lock against every other process
+	 * until this one ends. Closing it rolls the transaction back and drops the
+	 * lock, and every later call then fails with a closed connection, which
+	 * says what happened; PostgreSQL closes the connection of a failed ROLLBACK
+	 * the same way (see {@link #postgres}), as a MySQL read's snapshot does on
+	 * a failed COMMIT (see {@link endReadSnapshot}).
+	 *
+	 * A private database ({@link isPrivateSqliteDatabase}: `:memory:` or a
+	 * private temporary file) is this connection's alone, so no other process
+	 * is waiting for its lock and the close has nothing to protect — while it
+	 * would destroy the database itself, every session in it, which no file
+	 * backs. There the store sends one more `ROLLBACK` first and keeps the
+	 * connection when that ends the transaction.
+	 *
+	 * A close that fails or that the client has no `end()` for leaves the
+	 * transaction open: the error then says so and carries the close's own
+	 * failure as a third error, rather than replacing the two failures the
+	 * caller needs.
+	 */
+	async #sqliteRollbackFailure(err: unknown, rollbackErr: unknown): Promise<AggregateError> {
+		if (this.#sqlitePrivate && (await this.#sqliteRollbackAgain())) {
+			return new AggregateError(
+				[err, rollbackErr],
+				`${SQLITE_ROLLBACK_FAILED}; a second ROLLBACK ended the transaction on its private database, so its connection is kept`,
+			);
+		}
+		const closeErr = await this.#closeSqlite();
+		if (closeErr === undefined) {
+			return new AggregateError([err, rollbackErr], `${SQLITE_ROLLBACK_FAILED}, so its connection is closed`);
+		}
+		logger.warn("SqlSessionStorage could not close its SQLite connection after a failed ROLLBACK", {
+			rollback: toError(rollbackErr).message,
+			message: toError(closeErr).message,
+		});
+		return new AggregateError(
+			[err, rollbackErr, closeErr],
+			`${SQLITE_ROLLBACK_FAILED}; its connection could not be closed and still holds the transaction`,
+		);
+	}
+
+	/**
+	 * Send one more `ROLLBACK` on a private SQLite database and report whether
+	 * the transaction is over after it, which the connection says
+	 * ({@link #sqliteTransactionOver}) rather than the statement's answer.
+	 */
+	async #sqliteRollbackAgain(): Promise<boolean> {
+		try {
+			await this.#client.unsafe("ROLLBACK");
+		} catch (err) {
+			logger.warn("SqlSessionStorage: the second ROLLBACK of a private SQLite database failed too", {
+				message: toError(err).message,
+			});
+			return false;
+		}
+		return this.#sqliteTransactionOver();
+	}
+
+	/**
+	 * Close this store's SQLite connection: `undefined` when it is closed, and
+	 * the failure that left it open otherwise — the client's `end()` rejecting,
+	 * throwing where it is called, or missing altogether.
+	 */
+	async #closeSqlite(): Promise<unknown> {
+		try {
+			const end = this.#client.end;
+			if (!end) {
+				return new StoreError("SqlSessionStorage: the SQLite client has no end(), so its connection stays open");
+			}
+			await end.call(this.#client);
+			return undefined;
+		} catch (closeErr) {
+			return closeErr;
+		}
 	}
 
 	async #retryConflicts(write: () => Promise<unknown>): Promise<void> {
@@ -5726,7 +7232,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			missing.push(`table ${this.#leaseTable}`);
 		}
 		if (missing.length === 0) return;
-		throw new Error(
+		throw new StoreError(
 			`SqlSessionStorage: createTable is false, but the database has no ${missing.join(" and no ")}. ` +
 				`Apply the schema in ${SCHEMA_DOCS}, or let create() apply it.`,
 		);
@@ -5788,6 +7294,65 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
+	 * PostgreSQL: what one table's columns and objects say against the
+	 * columns the store declares for it, as {@link #checkTables} reports them
+	 * and {@link #openKeptTable} reads them for the kept table. `found` holds
+	 * every problem of the table itself (an undeclared or mistyped column, a
+	 * default, a generated or identity column, a trigger, a rule, row-level
+	 * security, a relation that is no ordinary table, a constraint, an
+	 * expression index, a child table, a foreign key referencing it);
+	 * `parents` the ones about the table's place (a partition of, or
+	 * inheriting from, another table), which read as the table's own problem.
+	 * `columns` is empty for a relation that does not exist.
+	 */
+	async #pgTableShape(
+		executor: SqlSessionStorageTransaction,
+		relation: string,
+		declared: Record<string, PgDeclaredType>,
+	): Promise<{ columns: TableColumnRow[]; found: string[]; parents: string[] }> {
+		const columns = (await run(executor, PG_TABLE_COLUMNS, { table: relation })) as TableColumnRow[];
+		const found: string[] = [];
+		const parents: string[] = [];
+		if (columns.length === 0) return { columns, found, parents };
+		for (const [column, type] of Object.entries(declared)) {
+			const row = columns.find(candidate => candidate.name === column);
+			if (!row) found.push(`no column ${column}`);
+			else if (row.type_oid !== row[`${type}_oid` as const] || Number(row.type_mod) !== -1) {
+				found.push(`column ${column} of type ${row.type}, not ${type}`);
+			}
+		}
+		for (const row of columns) {
+			if (!(row.name in declared)) found.push(`column ${row.name}, which the store does not declare`);
+			if (row.has_default) found.push(`a default on column ${row.name}`);
+			if (row.generated !== "") found.push(`column ${row.name} generated from an expression`);
+			if (row.identity !== "") found.push(`identity column ${row.name}`);
+		}
+		for (const object of (await run(executor, PG_TABLE_OBJECTS, { table: relation })) as TableObjectRow[]) {
+			// A parent is not on the table: say what the table is, as its own problem.
+			if (object.kind === "partition of" || object.kind === "inherits from") {
+				const is = object.kind === "partition of" ? "is a partition of" : "inherits from";
+				parents.push(`table ${relation} ${is} ${object.name}`);
+				continue;
+			}
+			found.push(
+				{
+					trigger: `trigger ${object.name}`,
+					rule: `rule ${object.name}`,
+					policy: `row-level security policy ${object.name}`,
+					"row-level security": "row-level security enabled",
+					"relation kind": `relation kind ${object.name}, not an ordinary table`,
+					constraint: `constraint ${object.name}, not a primary key, unique or not-null constraint`,
+					index: `index ${object.name} on an expression or with a predicate`,
+					"index class": `index ${object.name} on an operator class or collation the store does not declare`,
+					inheritance: `table ${object.name} inheriting from it`,
+					"referenced by": `a foreign key of table ${object.name} referencing it`,
+				}[object.kind] ?? `${object.kind} ${object.name}`,
+			);
+		}
+		return { columns, found, parents };
+	}
+
+	/**
 	 * PostgreSQL: refuse to start on tables that would run code the store did
 	 * not declare on its writes. A login that owned a table (before an
 	 * external migration moved it to its owner) can give a column a type of its
@@ -5810,7 +7375,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * `#assertSchema`'s to report, or one this store never reads. It also reads
 	 * whether the session table has an index on `path COLLATE "C"`
 	 * ({@link PG_CPATH_INDEXES}), which sets {@link scopeReads}; without one the
-	 * store says so here, once.
+	 * store says so here, once. The spend table, when there, is checked the
+	 * same way, with the `path` key and the privileges its statements use; a
+	 * problem with it refuses no start, it leaves the store without summaries
+	 * ({@link #spend}), whose writes then never touch the table.
 	 */
 	async #checkTables(): Promise<void> {
 		if (this.#adapter !== "postgres") {
@@ -5825,55 +7393,29 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		];
 		if (this.#q.lease) tables.push([this.#leaseTable, PG_DECLARED_COLUMNS.lease]);
 		if (this.#ids) tables.push([`${this.#table}_ids`, PG_DECLARED_COLUMNS.ids]);
-		const problems: string[] = [];
-		let pathIndexed = true;
-		await this.#read("open", async executor => {
-			// Each attempt reads afresh: a transaction the server ended for idleness runs again (see #postgres).
-			problems.length = 0;
-			pathIndexed = true;
+		tables.push([`${this.#table}_spend`, PG_DECLARED_COLUMNS.spend]);
+		const audit = await this.#read("open", async executor => {
+			// Each attempt reads afresh and starts from nothing: a transaction the server ended for idleness runs
+			// again (see #postgres), and what the ended attempt found must neither be counted twice nor outlive it.
+			// So everything an attempt gathers is declared here, inside it, and answered by it: state held outside
+			// would need a reset at the top, which the next thing gathered could forget.
+			const problems: string[] = [];
+			const spendProblems: string[] = [];
+			let spendFound = false;
+			let idsPathIndexed = false;
 			const [cpath] = (await run(executor, PG_C_PATH_INDEXED, { table: this.#relation(this.#table) })) as Array<{
 				indexed: boolean;
 			}>;
-			pathIndexed = cpath?.indexed === true;
+			const pathIndexed = cpath?.indexed === true;
 			for (const [name, declared] of tables) {
 				const relation = this.#relation(name);
-				const columns = (await run(executor, PG_TABLE_COLUMNS, { table: relation })) as TableColumnRow[];
+				const { columns, found, parents } = await this.#pgTableShape(executor, relation, declared);
 				if (columns.length === 0) continue;
-				const found: string[] = [];
-				for (const [column, type] of Object.entries(declared)) {
-					const row = columns.find(candidate => candidate.name === column);
-					if (!row) found.push(`no column ${column}`);
-					else if (row.type_oid !== row[`${type}_oid` as const] || Number(row.type_mod) !== -1) {
-						found.push(`column ${column} of type ${row.type}, not ${type}`);
-					}
-				}
-				for (const row of columns) {
-					if (!(row.name in declared)) found.push(`column ${row.name}, which the store does not declare`);
-					if (row.has_default) found.push(`a default on column ${row.name}`);
-					if (row.generated !== "") found.push(`column ${row.name} generated from an expression`);
-					if (row.identity !== "") found.push(`identity column ${row.name}`);
-				}
-				for (const object of (await run(executor, PG_TABLE_OBJECTS, { table: relation })) as TableObjectRow[]) {
-					// A parent is not on the table: say what the table is, as its own problem.
-					if (object.kind === "partition of" || object.kind === "inherits from") {
-						const is = object.kind === "partition of" ? "is a partition of" : "inherits from";
-						problems.push(`table ${relation} ${is} ${object.name}`);
-						continue;
-					}
-					found.push(
-						{
-							trigger: `trigger ${object.name}`,
-							rule: `rule ${object.name}`,
-							policy: `row-level security policy ${object.name}`,
-							"row-level security": "row-level security enabled",
-							"relation kind": `relation kind ${object.name}, not an ordinary table`,
-							constraint: `constraint ${object.name}, not a primary key, unique or not-null constraint`,
-							index: `index ${object.name} on an expression or with a predicate`,
-							inheritance: `table ${object.name} inheriting from it`,
-							"referenced by": `a foreign key of table ${object.name} referencing it`,
-						}[object.kind] ?? `${object.kind} ${object.name}`,
-					);
-				}
+				const spendTable = declared === PG_DECLARED_COLUMNS.spend;
+				if (spendTable) spendFound = true;
+				// What is wrong with the spend table only turns summaries off.
+				const sink = spendTable ? spendProblems : problems;
+				sink.push(...parents);
 				const needs =
 					declared === PG_DECLARED_COLUMNS.blobs
 						? BLOB_TABLE_NEEDS.blobs
@@ -5881,7 +7423,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 							? BLOB_TABLE_NEEDS.refs
 							: declared === PG_DECLARED_COLUMNS.ids
 								? ID_TABLE_NEEDS
-								: undefined;
+								: spendTable
+									? SPEND_TABLE_NEEDS
+									: undefined;
 				if (needs) {
 					const key = ((await run(executor, PG_PRIMARY_KEY, { table: relation })) as TableObjectRow[]).map(
 						row => row.name,
@@ -5907,7 +7451,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					const [cpath] = (await run(executor, PG_C_PATH_INDEXED, { table: relation })) as Array<{
 						indexed: boolean;
 					}>;
-					this.#idsPathIndexed = cpath?.indexed === true;
+					idsPathIndexed = cpath?.indexed === true;
 				}
 				// The lease entry by its role, not its name: a lease table that names another of the store's is one table.
 				if (declared === PG_DECLARED_COLUMNS.lease) {
@@ -5919,9 +7463,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 						);
 					} else if (!indexed) found.push("no index on column holder");
 				}
-				if (found.length > 0) problems.push(`table ${relation} has ${found.join(", ")}`);
+				if (found.length > 0) sink.push(`table ${relation} has ${found.join(", ")}`);
 			}
+			return { problems, spendProblems, spendFound, pathIndexed, idsPathIndexed };
 		});
+		const { problems, pathIndexed } = audit;
+		this.#idsPathIndexed = audit.idsPathIndexed;
+		this.#spend = this.#keepsSpend(audit.spendFound, audit.spendProblems);
 		this.#scopeReads = pathIndexed ? "range" : "scan";
 		if (!pathIndexed) {
 			logger.warn(
@@ -5933,7 +7481,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			);
 		}
 		if (problems.length === 0) return;
-		throw new Error(
+		throw new StoreError(
 			`SqlSessionStorage: ${problems.join("; ")}. The store starts only on tables as ${SCHEMA_DOCS} gives them, ` +
 				"with nothing else on them that could run code on its writes, and blob, reference and id tables " +
 				"this login can write.",
@@ -5948,7 +7496,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * every insert (`ON CONFLICT` names the key); a missing grant would fail
 	 * every write that names an image, or every session delete. The id table,
 	 * when the store keeps it ({@link #ids}), the same way, with its columns
-	 * and an index led by `session_id`.
+	 * and an index led by `session_id`. Then whether the store keeps spend
+	 * summaries ({@link #spendTableProblems}), once it found nothing to refuse.
 	 */
 	async #checkKeysAndGrants(): Promise<void> {
 		const problems: string[] = [];
@@ -5985,18 +7534,81 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			}
 			if (found.length > 0) problems.push(`table ${idTable} has ${found.join(", ")}`);
 		}
+		// Why each probe failed, kept for the refusal's cause: an outage and a missing right read alike in
+		// the sentence below, and only the server's own words tell them apart.
+		const refusals: Error[] = [];
 		for (const { table, privilege, probe } of probes) {
 			try {
 				await this.#fencedTransaction("open", [], transaction => run(transaction, probe, {}).then(() => undefined));
 			} catch (err) {
-				problems.push(`the store's login cannot ${privilege} on table ${table} (${toError(err).message})`);
+				refusals.push(toError(err));
+				problems.push(`the store's login cannot ${privilege} on table ${table}`);
 			}
 		}
-		if (problems.length === 0) return;
-		throw new Error(
-			`SqlSessionStorage: ${problems.join("; ")}. The store starts only on blob, reference and id tables as ` +
-				`${SCHEMA_DOCS} gives them, which this login can write.`,
-		);
+		if (problems.length > 0) {
+			throw new StoreError(
+				`SqlSessionStorage: ${problems.join("; ")}. The store starts only on blob, reference and id tables as ` +
+					`${SCHEMA_DOCS} gives them, which this login can write.`,
+				undefined,
+				// The first probe's own error: an outage and a missing right read alike above, and this is what
+				// tells them apart. `storeErrorFields` reads its codes through the chain.
+				refusals.length > 0 ? { cause: refusals[0] } : undefined,
+			);
+		}
+		const spend = await this.#spendTableProblems();
+		this.#spend = this.#keepsSpend(spend.found, spend.problems);
+	}
+
+	/**
+	 * MySQL and SQLite: whether the spend table is there (`found`: it has columns
+	 * this login can see), and what keeps the store from using it: a column it
+	 * does not declare or one missing, a primary key other than `path`, and on
+	 * MySQL a privilege its statements need, each proved by a statement that
+	 * changes no row ({@link SpendQueries.privilegeProbes}).
+	 */
+	async #spendTableProblems(): Promise<{ found: boolean; problems: string[] }> {
+		const table = `${this.#table}_spend`;
+		const columns = await this.#columns(table);
+		if (columns.size === 0) return { found: false, problems: [] };
+		const declared = PG_DECLARED_COLUMNS.spend;
+		const problems = [
+			...Object.keys(declared)
+				.filter(column => !columns.has(column))
+				.map(column => `no column ${column}`),
+			...[...columns]
+				.filter(column => !(column in declared))
+				.map(column => `column ${column}, which the store does not declare`),
+		];
+		const keyQuery = this.#q.primaryKey;
+		if (keyQuery) {
+			const rows = (await this.#read("open", executor => run(executor, keyQuery, { table }))) as Array<{
+				name: unknown;
+			}>;
+			const keyProblem = primaryKeyProblem(
+				rows.map(row => String(row.name).toLowerCase()),
+				SPEND_TABLE_NEEDS.key,
+			);
+			if (keyProblem) problems.push(keyProblem);
+		}
+		// A table already refused needs no probe: each is a transaction of its own.
+		for (const { privilege, probe } of problems.length > 0 ? [] : this.#q.spend.privilegeProbes) {
+			try {
+				await this.#fencedTransaction("open", [], transaction => run(transaction, probe, {}).then(() => undefined));
+			} catch (err) {
+				problems.push(`no ${privilege} privilege for the store's login (${toError(err).message})`);
+			}
+		}
+		return { found: true, problems };
+	}
+
+	/** Whether the store keeps spend summaries, from what its table check found of the spend table; says why not. */
+	#keepsSpend(found: boolean, problems: readonly string[]): boolean {
+		if (found && problems.length === 0) return true;
+		logger.debug("SqlSessionStorage keeps no spend summaries", {
+			table: this.#relation(`${this.#table}_spend`),
+			reason: found ? problems.join("; ") : "the database has no spend table this login can see",
+		});
+		return false;
 	}
 
 	/**
@@ -6055,6 +7667,38 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			: this.#indexRows("findPathsByIdPrefix", ids.byPrefix, { low: prefix, high, len: prefix.length });
 	}
 
+	/**
+	 * {@link SessionStorageBackend.readSpend}: the spend summary of each of
+	 * `paths` the store holds (a path with no session row is left out), from
+	 * one statement per {@link SPEND_READ_BATCH} paths (callers pass at most
+	 * that many) that reads each session row's `byte_len` and `mtime_ms` beside
+	 * its spend row ({@link SpendQueries.read}), and no part or content. A
+	 * path's cost is defined only where its summary is bound to the row as it is
+	 * now ({@link boundSpend}). Without the spend table ({@link #spend}) every
+	 * path the store holds is unknown, as the index's read of those paths finds
+	 * them.
+	 */
+	async readSpend(paths: readonly string[]): Promise<Map<string, number | undefined>> {
+		const opening = this.#pendingOpen();
+		if (opening) await opening;
+		const spends = new Map<string, number | undefined>();
+		for (const batch of batches([...new Set(paths)], SPEND_READ_BATCH)) {
+			const values = listValues("p", batch);
+			if (!this.#spend) {
+				const query = this.#q.loadPaths(batch.length);
+				const rows = (await this.#exclusive(() => this.#readOne("readSpend", query, values))) as IndexRow[];
+				for (const row of rows) spends.set(row.path, undefined);
+				continue;
+			}
+			const query = this.#q.spend.read(batch.length);
+			const rows = (await this.#exclusive(() => this.#readOne("readSpend", query, values))) as SpendReadRow[];
+			for (const row of rows) {
+				spends.set(row.path, boundSpend(row.summary, row.spend_mtime, row.byte_len, row.mtime_ms));
+			}
+		}
+		return spends;
+	}
+
 	/** The rows `query` reads (path, `mtime_ms`, `byte_len`) as index entries; a row with no `byte_len` is refused. */
 	async #indexRows(
 		operation: PgOperation,
@@ -6088,9 +7732,15 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		prefixBytes: number,
 		suffixBytes: number,
 		keepBom = false,
+		/**
+		 * Which step this read belongs to. A claim reads a transcript header before it runs its claim
+		 * statement, and that read is part of the claim: naming it so puts it inside the lease logging
+		 * boundary, where a failure is reported by its codes rather than by the driver's message.
+		 */
+		operation: PgOperation = "readSlices",
 	): Promise<[prefix: string, suffix: string, title: SessionStorageReadTitle]> {
 		const rows = (await this.#exclusive(() =>
-			this.#readOne("readSlices", this.#q.readSlices, { path, prefix: prefixBytes, suffix: suffixBytes }),
+			this.#readOne(operation, this.#q.readSlices, { path, prefix: prefixBytes, suffix: suffixBytes }),
 		)) as SliceRow[];
 		let session: SliceRow | undefined;
 		const headParts: Array<{ offset: number; bytes: Uint8Array | null }> = [];
@@ -6615,7 +8265,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const counts = `${writes?.every ?? 0}:${writes?.slots[sqliteWriteSlot(path)] ?? 0}`;
 		if (this.#sqlitePrivate) return counts;
 		const [row] = (await this.#readOne("readChunks", "PRAGMA data_version")) as DataVersionRow[];
-		if (!row) throw new Error("SqlSessionStorage: SQLite answered PRAGMA data_version with no row");
+		if (!row) throw new StoreError("SqlSessionStorage: SQLite answered PRAGMA data_version with no row");
 		return `${counts}:${row.data_version}`;
 	}
 
@@ -6675,7 +8325,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	#unmeasured(path: string): Error {
-		return new Error(
+		return new StoreError(
 			`SqlSessionStorage: ${this.#table} row ${JSON.stringify(path)} has no byte_len; ` +
 				`run the byte_len backfill in ${SCHEMA_DOCS}.`,
 		);
@@ -6693,6 +8343,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		mtimeMs: number,
 		title?: SessionTitleUpdate,
 		expectedSize?: number | null,
+		spend?: SessionSpend,
 	): Promise<void> {
 		const bytes = Buffer.from(content, "utf8");
 		// The blobs this content names land first (see SqlBlobTier). A blob queued before them whose write's
@@ -6709,6 +8360,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				// A created session also drops parts orphaned under its path.
 				await this.#replaceParts(transaction, path, bytes);
 				await this.#setIdRow(transaction, path, sid);
+				await this.#setSpendRow(transaction, path, mtimeMs, spend);
 				// The content is replaced whole, and so are its references: dropped only after the blob rows' locks.
 				await this.#addRefs(transaction, path, named, allowGone, true);
 			}),
@@ -6735,6 +8387,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		mtimeMs: number,
 		title?: SessionTitleUpdate,
 		expectedSize?: number | null,
+		spend?: SessionSpend,
 	): Promise<void> {
 		const now = Date.now();
 		const prefix = this.#stagingPrefix(path);
@@ -6772,7 +8425,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			}
 			if (batch.length > 0) await insertBatch();
 			if (staged !== byteLength) {
-				throw new Error(`SqlSessionStorage: a full write of ${path} streamed ${staged} bytes, not ${byteLength}`);
+				throw new StoreError(
+					`SqlSessionStorage: a full write of ${path} streamed ${staged} bytes, not ${byteLength}`,
+				);
 			}
 			// As in writeFull, the blobs this content names land first (see SqlBlobTier), and a blob queued before
 			// them whose write's repairs are spent ends that land's pass.
@@ -6795,6 +8450,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					// that finds no row still locks a gap.
 					if (stagedParts.length > 0) await run(transaction, this.#q.renameParts, { src: staging, dst: path });
 					await this.#setIdRow(transaction, path, sid);
+					await this.#setSpendRow(transaction, path, mtimeMs, spend);
 					// As in writeFull, the content is replaced whole, and so are its references: dropped only after
 					// the blob rows' locks.
 					await this.#addRefs(transaction, path, named.hashes, allowGone, true);
@@ -6884,7 +8540,17 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	/**
 	 * Rejects with `ENOENT`, writing nothing, when the table holds no row at
 	 * `path` as the update runs; on MySQL also when the update changes no row
-	 * and the row read after it does not hold every value the update set.
+	 * and the row read after it does not hold every value the update set. A
+	 * spend summary valid for the row before the update is valid after it,
+	 * judged by the row's size and time from before the update as the update
+	 * proved them. On PostgreSQL the update answers them itself
+	 * ({@link SpendQueries.updateTitleReturning}). On SQLite they are read as
+	 * the transaction's first statement, and on MySQL before the transaction
+	 * (so that no consistent read fixes its REPEATABLE READ snapshot before the
+	 * update, see the read after it); the update then runs only while the row
+	 * still holds them ({@link SpendQueries.updateTitleIf}), and unconditionally
+	 * when it does not, carrying no summary. A summary bound to them takes the
+	 * new time ({@link #carrySpend}).
 	 */
 	async updateSessionTitle(path: string, title: SessionTitleUpdate, mtimeMs: number): Promise<void> {
 		const fences = this.#fencesOf([path]);
@@ -6896,33 +8562,63 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			title_updated_at: title.updatedAt,
 			mtime: mtimeMs,
 		};
+		const stateIn = async (executor: SqlSessionStorageTransaction): Promise<IndexRow | undefined> =>
+			((await run(executor, this.#q.loadPaths(1), listValues("p", [path]))) as IndexRow[])[0];
+		const before =
+			this.#spend && this.#adapter === "mysql" ? await this.#read("updateSessionTitle", stateIn) : undefined;
 		await this.#fencedTransaction("updateSessionTitle", fences, async transaction => {
-			const result = await run(transaction, this.#q.updateTitle, values);
-			if (this.#adapter === "mysql" ? result.affectedRows === 1 : result.length === 1) return;
-			// MySQL reports `affectedRows: 0` both for no row and for a matched row the update left as it was (the
-			// same title, source, time and `mtime_ms`), so only a read tells them apart. A row the read finds may be
-			// one another client created after the update matched none (no gap lock holds that insert back at READ
-			// COMMITTED): only a row that holds every value the update set counts as stored. The fences read with
-			// locks, so at REPEATABLE READ this read is the transaction's first consistent read, taken after the
-			// update: it sees the row the update matched as committed, and the check holds at either level.
-			if (this.#adapter === "mysql") {
-				const [row] = (await run(transaction, this.#q.titleRow, { path })) as TitleRow[];
-				if (
-					row &&
+			const updated = (result: SqlSessionStorageResult): boolean =>
+				this.#adapter === "mysql" ? result.affectedRows === 1 : result.length === 1;
+			const returning = this.#spend ? this.#q.spend.updateTitleReturning : undefined;
+			let state: IndexRow | undefined;
+			let unchanged = false;
+			if (returning) {
+				// PostgreSQL: the update itself answers the row's size and time from before it, under its lock.
+				[state] = (await run(transaction, returning, values)) as IndexRow[];
+				if (!state) throw enoent(path);
+				unchanged = true;
+			} else {
+				if (this.#spend) state = this.#adapter === "mysql" ? before : await stateIn(transaction);
+				unchanged =
+					state !== undefined &&
+					updated(
+						await run(transaction, this.#q.spend.updateTitleIf, {
+							...values,
+							old_mtime: rowNumber(state.mtime_ms),
+							old_len: state.byte_len,
+						}),
+					);
+			}
+			if (!unchanged && !updated(await run(transaction, this.#q.updateTitle, values))) {
+				// MySQL reports `affectedRows: 0` both for no row and for a matched row the update left as it was (the
+				// same title, source, time and `mtime_ms`), so only a read tells them apart. A row the read finds may be
+				// one another client created after the update matched none (no gap lock holds that insert back at READ
+				// COMMITTED): only a row that holds every value the update set counts as stored. The fences read with
+				// locks, so at REPEATABLE READ this read is the transaction's first consistent read, taken after the
+				// update: it sees the row the update matched as committed, and the check holds at either level.
+				const [row] =
+					this.#adapter === "mysql" ? ((await run(transaction, this.#q.titleRow, { path })) as TitleRow[]) : [];
+				const stored =
+					row !== undefined &&
 					row.title === values.title &&
 					row.title_source === values.title_source &&
 					row.title_updated_at === values.title_updated_at &&
-					rowNumber(row.mtime_ms) === mtimeMs
-				) {
-					return;
-				}
+					rowNumber(row.mtime_ms) === mtimeMs;
+				// The throw rolls the transaction back.
+				if (!stored) throw enoent(path);
 			}
-			// The throw rolls the transaction back.
-			throw enoent(path);
+			if (state) await this.#carrySpend(transaction, path, unchanged ? state : undefined, mtimeMs);
 		});
 	}
 
-	async append(path: string, line: string, mtimeMs: number, expectedSize?: number): Promise<void> {
+	async append(
+		path: string,
+		line: string,
+		mtimeMs: number,
+		expectedSize?: number,
+		spend?: SessionSpend,
+	): Promise<void> {
+		const summary = this.#spendSummary(spend);
 		const values = { path, content: line, mtime: mtimeMs, len: Buffer.byteLength(line, "utf8") };
 		// The blobs this line names land first (see SqlBlobTier). A blob queued before them whose write's
 		// repairs are spent ends that land's pass, so this write is rejected for a named blob the pass did not try.
@@ -6941,6 +8637,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 						len: values.len,
 						mtimeMs,
 						expectedSize,
+						summary,
 						named,
 						allowGone,
 						head: () => line,
@@ -6958,6 +8655,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					const landed = await this.#appendedAt(transaction, path, values.len, expectedSize, answers[0]);
 					if (landed !== undefined) await this.#idRowOfAppend(transaction, path, landed, line);
 				}
+				// The spend summary, after the row grew: an append without one leaves the row, its time now another.
+				if (summary !== undefined) await this.#upsertSpend(transaction, path, mtimeMs, summary);
 				await this.#addRefs(transaction, path, named, allowGone);
 			}),
 		);
@@ -6988,7 +8687,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	async #pgAppendRows(transaction: SqlSessionStorageTransaction, append: PgAppend): Promise<void> {
 		const { path, parts, len, expectedSize, named } = append;
 		const build = this.#q.pgAppend;
-		if (!build) throw new Error("SqlSessionStorage: a PostgreSQL append statement on another engine");
+		if (!build) throw new StoreError("SqlSessionStorage: a PostgreSQL append statement on another engine");
 		const values: Record<string, string | number | boolean | readonly string[] | null> = {
 			path,
 			mtime: append.mtimeMs,
@@ -6996,6 +8695,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			expected: this.#gate !== undefined && expectedSize !== undefined ? expectedSize : null,
 			hashes: [...named],
 		};
+		if (append.summary !== undefined) values.summary = append.summary;
 		if (this.#ids) {
 			values.sid_read = len > 0 && expectedSize === 0;
 			values.sid = values.sid_read ? (storedSessionId(append.head()) ?? null) : null;
@@ -7016,8 +8716,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			values[`o${n}`] = part?.offset ?? null;
 			values[`c${n}`] = part?.content ?? null;
 		}
-		const [row] = (await run(transaction, build(rung, this.#ids), values)) as PgAppendRow[];
-		if (!row) throw new Error(`SqlSessionStorage: the append statement of ${path} returned no row`);
+		const [row] = (await run(
+			transaction,
+			build(rung, this.#ids, append.summary !== undefined),
+			values,
+		)) as PgAppendRow[];
+		if (!row) throw new StoreError(`SqlSessionStorage: the append statement of ${path} returned no row`);
 		if (row.byte_len === null) {
 			throw new SessionWriteConflictError(
 				path,
@@ -7142,6 +8846,120 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			}
 		}
 		return there;
+	}
+
+	/** The text a write keeps in `spend`'s row ({@link encodeSpendSummary}); none without the spend table or a summary it can hold. */
+	#spendSummary(spend: SessionSpend | undefined): string | undefined {
+		return this.#spend && spend !== undefined ? encodeSpendSummary(spend) : undefined;
+	}
+
+	/**
+	 * Set `path`'s spend row to `summary`, bound to `mtimeMs`, the time the
+	 * write gave the session row, in the write's transaction after the session
+	 * row's lock or growth: every writer of a spend row holds its session row
+	 * first (docs/session.md, "Races"), so no two contend for it.
+	 */
+	async #upsertSpend(
+		transaction: SqlSessionStorageTransaction,
+		path: string,
+		mtimeMs: number,
+		summary: string,
+	): Promise<void> {
+		await run(transaction, this.#q.spend.upsert, { path, summary, mtime: mtimeMs });
+	}
+
+	/**
+	 * The spend row of a whole write of `path` at `mtimeMs`: `spend`'s summary,
+	 * or, with none, no row, so no summary from before reads as valid. In the
+	 * write's transaction, after the session row's lock and its parts.
+	 */
+	async #setSpendRow(
+		transaction: SqlSessionStorageTransaction,
+		path: string,
+		mtimeMs: number,
+		spend: SessionSpend | undefined,
+	): Promise<void> {
+		if (!this.#spend) return;
+		const summary = this.#spendSummary(spend);
+		if (summary !== undefined) await this.#upsertSpend(transaction, path, mtimeMs, summary);
+		else await this.#deleteSpendRows(transaction, [path]);
+	}
+
+	/**
+	 * The spend rows of `paths` ({@link SpendQueries.rowsOf}), each beside its
+	 * session row's size and time, read without a lock after the caller locked
+	 * those session rows.
+	 */
+	async #spendRows(transaction: SqlSessionStorageTransaction, paths: readonly string[]): Promise<SpendRow[]> {
+		const rows: SpendRow[] = [];
+		for (const batch of batches(paths, BLOB_READ_BATCH)) {
+			rows.push(
+				...((await run(transaction, this.#q.spend.rowsOf(batch.length), listValues("p", batch))) as SpendRow[]),
+			);
+		}
+		return rows;
+	}
+
+	/**
+	 * Delete the spend rows of `paths`, whose session rows the caller locked
+	 * (or, on SQLite, which runs one writer at a time, holds), each by its
+	 * key. On MySQL and MariaDB only the rows there are, read first
+	 * ({@link #spendRows}): a delete that finds no row still locks a gap.
+	 */
+	async #deleteSpendRows(transaction: SqlSessionStorageTransaction, paths: readonly string[]): Promise<void> {
+		let gone = [...new Set(paths)].sort();
+		if (this.#adapter === "mysql") gone = (await this.#spendRows(transaction, gone)).map(row => row.path).sort();
+		for (const batch of batches(gone, BLOB_READ_BATCH)) {
+			await run(transaction, this.#q.spend.deleteOf(batch.length), listValues("p", batch));
+		}
+	}
+
+	/**
+	 * A title update's carry of `path`'s spend row: valid for the session row
+	 * as it was before the update (`before`, the row's size and time, which the
+	 * update proved the row held when it changed it, see
+	 * {@link SpendQueries.updateTitleIf}), it takes the row's new time
+	 * `mtimeMs`. A row that was not valid goes, and so does any row where the
+	 * update could not prove what it changed (no `before`). Read after the
+	 * update, without a lock: every writer of the row holds the session row
+	 * first, as this update does.
+	 */
+	async #carrySpend(
+		transaction: SqlSessionStorageTransaction,
+		path: string,
+		before: IndexRow | undefined,
+		mtimeMs: number,
+	): Promise<void> {
+		const [row] = await this.#spendRows(transaction, [path]);
+		if (!row) return;
+		if (!before || boundSpend(row.summary, row.mtime, before.byte_len, before.mtime_ms) === undefined) {
+			await run(transaction, this.#q.spend.deleteOf(1), listValues("p", [path]));
+			return;
+		}
+		await run(transaction, this.#q.spend.setMtime, { path, mtime: mtimeMs });
+	}
+
+	/**
+	 * A move's carry of the spend rows: `dst`'s goes (a replaced file's, or one
+	 * left where no file is), then `src`'s, when it was valid for `src`'s
+	 * session row before the move (`rows`, read under both rows' locks before
+	 * the rename), moves to `dst` with its new time `mtimeMs`; one that was not
+	 * valid goes. Only rows there are change.
+	 */
+	async #moveSpend(
+		transaction: SqlSessionStorageTransaction,
+		src: string,
+		dst: string,
+		rows: readonly SpendRow[],
+		mtimeMs: number,
+	): Promise<void> {
+		const moving = rows.find(row => row.path === src);
+		const gone = rows.filter(row => row.path === dst).map(row => row.path);
+		if (moving && boundSpend(moving.summary, moving.mtime, moving.byte_len, moving.mtime_ms) === undefined) {
+			gone.push(src);
+		}
+		for (const path of gone.sort()) await run(transaction, this.#q.spend.deleteOf(1), listValues("p", [path]));
+		if (moving && !gone.includes(src)) await run(transaction, this.#q.spend.move, { src, dst, mtime: mtimeMs });
 	}
 
 	/**
@@ -7323,7 +9141,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			rows => {
 				const packet = Number((rows as Array<{ max_packet?: unknown }>)[0]?.max_packet);
 				if (!Number.isFinite(packet) || packet <= 0) {
-					throw new Error("SqlSessionStorage: the server answered no max_allowed_packet");
+					throw new StoreError("SqlSessionStorage: the server answered no max_allowed_packet");
 				}
 				return Math.min(bound, packet - MYSQL_PACKET_HEADROOM);
 			},
@@ -7553,7 +9371,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * failure (the COMMIT's own, which may have landed; the fence's or the
 	 * claim's, which have their own errors) is thrown as it is.
 	 */
-	async appendBatch(path: string, lines: readonly string[], mtimeMs: number, expectedSize?: number): Promise<void> {
+	async appendBatch(
+		path: string,
+		lines: readonly string[],
+		mtimeMs: number,
+		expectedSize?: number,
+		spend?: SessionSpend,
+	): Promise<void> {
+		const summary = this.#spendSummary(spend);
 		// The blobs these lines name land first (see SqlBlobTier), as each line's own append lands its own.
 		const named = new Set<string>();
 		for (const line of lines) for (const hash of namedBlobHashes(line)) named.add(hash);
@@ -7586,6 +9411,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 								len,
 								mtimeMs,
 								expectedSize,
+								summary,
 								named,
 								allowGone,
 								head: () => appendedHead(lines),
@@ -7601,7 +9427,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 								: grown
 									? this.#measured(path, grown.byte_len)
 									: null;
-						if (size === null) throw new Error(`SqlSessionStorage: an append batch found no row of ${path}`);
+						if (size === null) throw new StoreError(`SqlSessionStorage: an append batch found no row of ${path}`);
 						let offset = size - len;
 						const inWindow = this.#ids && len > 0 && offset >= 0 && offset <= SESSION_HEADER_PREFIX_BYTES;
 						let head = "";
@@ -7622,6 +9448,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 						if (inWindow) {
 							await this.#idRowOfAppend(transaction, path, size - len, head);
 						}
+						// The spend summary of the last line, after the row grew.
+						if (summary !== undefined) await this.#upsertSpend(transaction, path, mtimeMs, summary);
 						await this.#addRefs(transaction, path, named, allowGone);
 					} catch (err) {
 						statementFailure = { error: err };
@@ -7717,9 +9545,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			}
 			// The id rows of the deleted paths, after their session rows and parts (see #deleteGoneIdRows).
 			if (this.#ids) await this.#deleteGoneIdRows(transaction, ordered, under, locked, present);
-			// Then the blobs only the deleted sessions named: their rows are locked before their references go. The
-			// references read are those of the paths whose rows this delete took, and no other path's.
-			await this.#deleteOrphans(transaction, await this.#takeRefs(transaction, [...owned, ...lockedUnder]));
+			// The spend rows of the paths whose session rows this delete took, by their keys.
+			if (this.#spend) await this.#deleteSpendRows(transaction, [...owned, ...lockedUnder]);
+			// Then the blobs the deleted sessions left with no reference: their rows are locked before their
+			// references go. The references read are those of the paths whose rows this delete took, and no other
+			// path's. They are kept and recorded, never deleted here: this transaction can read the index, not the
+			// transcripts a hash may still be named in (see #keepOrphans).
+			await this.#keepOrphans(transaction, await this.#takeRefs(transaction, [...owned, ...lockedUnder]));
 		});
 	}
 
@@ -7898,6 +9730,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			// with no row is taken by the UPDATE below, after `src`'s (see docs/session.md, "Races").
 			const { present } = await this.#lockSessionRowsForWrite(transaction, [src, dst], there);
 			if (present && !present.has(src)) throw enoent(src);
+			// Both spend rows as they are before anything changes, beside their session rows' size and time.
+			const spendRows = this.#spend ? await this.#spendRows(transaction, [src, dst]) : [];
 			if (!noReplace && (!present || present.has(dst))) await run(transaction, this.#q.deleteRow, { path: dst });
 			// One statement renames the row, so the primary key refuses a `dst`
 			// row that exists, or that another client inserts concurrently (the
@@ -7926,6 +9760,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				if (idRows.has(dst)) await run(transaction, this.#q.ids.delete, { path: dst });
 				if (idRows.has(src)) await run(transaction, this.#q.ids.move, { src, dst });
 			}
+			// The spend rows, after both session rows and their parts (see #moveSpend).
+			if (this.#spend) await this.#moveSpend(transaction, src, dst, spendRows, mtimeMs);
 			// The references change last, the rows of every blob they name locked first: the replaced session's
 			// (exclusive, since its blobs may go with it) and `src`'s, which move to `dst` (shared). Each moves by
 			// its key: an UPDATE of `src`'s range would lock, on MySQL, next-key ranges over it and the gap after,
@@ -7938,7 +9774,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				await run(transaction, this.#q.deleteRef, { path: src, sha256 });
 				await run(transaction, this.#q.insertRef, { path: dst, sha256 });
 			}
-			await this.#deleteOrphans(transaction, replaced);
+			// A rename over a destination takes that session's references, and the blobs they named are kept and
+			// recorded, as a delete's are: the same door onto the same hazard (see #keepOrphans).
+			await this.#keepOrphans(transaction, replaced);
 		});
 	}
 
@@ -8203,6 +10041,44 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 */
 	async #deleteOrphans(transaction: SqlSessionStorageTransaction, locked: readonly string[]): Promise<string[]> {
 		if (locked.length === 0) return [];
+		const orphans = await this.#unreferenced(transaction, locked);
+		if (orphans.length === 0) return [];
+		const partPaths = orphans.map(hash => `${BLOB_PARTS_PATH}${hash}`);
+		const parts = await this.#takeRefs(transaction, partPaths);
+		for (const batch of batches(orphans, BLOB_READ_BATCH)) {
+			await run(transaction, this.#q.deleteBlobs(batch.length), listValues("h", batch));
+		}
+		if (this.#kept) {
+			// The records of the rows this collected: a kept hash whose row goes keeps no record of it.
+			for (const batch of batches(orphans, BLOB_READ_BATCH)) {
+				await run(transaction, this.#q.deleteKept(batch.length), listValues("h", batch));
+			}
+		}
+		this.blobs.forget(orphans);
+		logger.info("Deleted session blobs no session names any more", { blobs: orphans.length });
+		return [...orphans, ...(await this.#deleteOrphans(transaction, parts))];
+	}
+
+	/**
+	 * Of `locked` (blob rows {@link #lockBlobRows} locked in this
+	 * transaction), the hashes no reference row names. Every write that adds
+	 * a reference to one of them has committed before the lock was granted,
+	 * or locks it after this commits, so this read sees each one that
+	 * committed (PostgreSQL reads at each statement's start; MySQL reads the
+	 * references with a shared lock, so it sees the latest). MySQL reads one
+	 * hash per statement, its first entry in the `sha256` index: a read of
+	 * several hashes, or of all of one hash's entries, locks next-key ranges
+	 * (or, on a small table, scans the primary key) into other blobs' entries,
+	 * which other transactions change under their own blob locks. This one's
+	 * row lock alone keeps every reference to it from changing.
+	 *
+	 * The answer is about the reference index alone, and the index is not
+	 * known to be complete: a transcript that names a hash in its bytes with
+	 * no reference row of its own is invisible here. Only a reader of
+	 * transcript content can say a blob is unused, and that read cannot
+	 * happen under these locks (see {@link #keepOrphans}).
+	 */
+	async #unreferenced(transaction: SqlSessionStorageTransaction, locked: readonly string[]): Promise<string[]> {
 		const referenced = new Set<string>();
 		const one = this.#q.referencedOne;
 		if (one) {
@@ -8219,16 +10095,173 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				for (const row of rows) referenced.add(row.sha256);
 			}
 		}
-		const orphans = locked.filter(hash => !referenced.has(hash));
+		return locked.filter(hash => !referenced.has(hash));
+	}
+
+	/**
+	 * What a session delete does with the blobs it leaves with no reference
+	 * ({@link remove}, and the destination a rename overwrites, see
+	 * {@link #moveOnce}): keep every one of them, and record it in
+	 * `<table>_kept` in this same transaction, for a collection that runs
+	 * later and outside it.
+	 *
+	 * The decision a delete can make here is about the reference index alone
+	 * (see {@link #unreferenced}), and that index is not known to be
+	 * complete. Deleting on it took a blob whose only reference rows belonged
+	 * to the deleted session while a surviving transcript still named the
+	 * hash in its bytes: removing one session's files harmed another
+	 * session's attachment. Ruling that out means reading every surviving
+	 * transcript, with this delete's exclusive locks held for the whole scan
+	 * (611.62 GB, about 231 hours, on the store this was measured on), so the
+	 * content check is not available at this point. A collection that runs
+	 * outside the transaction can afford exactly that read — and must make
+	 * it: whoever builds it answers the same question by reading content, not
+	 * by trusting the index, or the defect comes back on a longer timer.
+	 *
+	 * What is kept is the closure through `blob:sha256:<hash>`: a parted
+	 * blob's parts go with their parent, so a parent kept without its parts
+	 * would be a row whose content cannot be read. The parts' reference rows
+	 * are left in place, which is what keeps them from any later pass by the
+	 * index, and they are recorded too.
+	 *
+	 * The record is bookkeeping, not the guard: a store with no kept table
+	 * ({@link #kept}) keeps the blobs all the same. The record is keyed by
+	 * hash and tied to no session row, so the dangling-reference sweep
+	 * ({@link DialectQueries.danglingRefs}) cannot take it with a session that
+	 * goes. A kept blob stays in this store's memory of the blobs it holds:
+	 * {@link SqlBlobTier.forget} is for a row that went, and a write that
+	 * names a kept blob finds its row where it left it.
+	 */
+	async #keepOrphans(transaction: SqlSessionStorageTransaction, locked: readonly string[]): Promise<string[]> {
+		if (locked.length === 0) return [];
+		const orphans = await this.#unreferenced(transaction, locked);
 		if (orphans.length === 0) return [];
-		const partPaths = orphans.map(hash => `${BLOB_PARTS_PATH}${hash}`);
-		const parts = await this.#takeRefs(transaction, partPaths);
-		for (const batch of batches(orphans, BLOB_READ_BATCH)) {
-			await run(transaction, this.#q.deleteBlobs(batch.length), listValues("h", batch));
+		const closure = new Set(orphans);
+		let frontier: readonly string[] = orphans;
+		while (frontier.length > 0) {
+			const next: string[] = [];
+			// The parts of each kept blob, read from their references, which this keeps: the parent's row is locked,
+			// so its list cannot change (see #partsOf). A part is stored whole, so one pass answers; the loop makes
+			// the closure transitive whatever a later layout does, and a hash it has reaches it only once.
+			for (const hash of await this.#partsOf(transaction, frontier)) {
+				if (closure.has(hash)) continue;
+				closure.add(hash);
+				next.push(hash);
+			}
+			frontier = next;
 		}
-		this.blobs.forget(orphans);
-		logger.info("Deleted session blobs no session names any more", { blobs: orphans.length });
-		return [...orphans, ...(await this.#deleteOrphans(transaction, parts))];
+		const kept = [...closure].sort();
+		// After a failed record the store skips a bounded run of keep attempts before it tries again (see
+		// #keptPause), so a transient fault does not cost the record for the whole process and a lasting one is
+		// retried rarely. The line says which of the three silences this is, since `recorded: false` reads the
+		// same for a store with no usable table, one that is paused, and an attempt that failed just now: a reader
+		// of one line would otherwise have to find a warning up to a pause's length behind it.
+		const paused = this.#keptPause > 0;
+		if (paused) this.#keptPause--;
+		const recorded = this.#kept && !paused && (await this.#recordKept(transaction, kept));
+		logger.info("Kept session blobs no reference names any more, for a collection that reads transcripts", {
+			blobs: kept.length,
+			recorded,
+			...(recorded
+				? {}
+				: {
+						why: !this.#kept ? "no usable kept table" : paused ? "the record is paused" : "the record failed",
+						keptPause: this.#keptPause,
+					}),
+		});
+		return kept;
+	}
+
+	/**
+	 * Record `kept` in `<table>_kept` inside the delete's transaction, behind
+	 * a savepoint, and answer whether the records went in. The record is a
+	 * candidate list for a later collection, never the guard: the blobs are
+	 * kept whatever happens here, and a row of bookkeeping that could fail an
+	 * unlink would be worse than no bookkeeping at all.
+	 *
+	 * What a failure does, in the shapes it comes in. Any of them pauses the
+	 * record for the next {@link KEPT_PAUSE_DELETES} keep attempts, so a fault
+	 * that passes costs a few records and one that lasts is tried again
+	 * rarely; a new store on the same database probes afresh. The count is of
+	 * attempts, not of deletes: a delete the store runs again decrements it
+	 * once per attempt, so 64 attempts bound 64 deletes from above and can be
+	 * as few as 13 (five attempts each) — the error is towards recording less,
+	 * never towards recording a row that is not there.
+	 * - A lock timeout or a conflict the store runs a write again for
+	 *   ({@link isLockTimeoutError}, {@link isRetryableConflict}) is thrown as
+	 *   it is. MySQL and MariaDB with `innodb_rollback_on_timeout` roll the
+	 *   whole transaction back on a timeout, so the delete's own statements
+	 *   may be gone with it: committing then would report a delete that did
+	 *   not happen. A retryable conflict the store runs again itself
+	 *   ({@link #retryConflicts}); a lock timeout it does not, so that delete
+	 *   fails and its CALLER must call again, which then runs without a
+	 *   record.
+	 * - Any other failure rolls back to the savepoint, which leaves the
+	 *   delete's own statements as they were (PostgreSQL would otherwise
+	 *   refuse every later statement of the transaction), and the delete
+	 *   commits as it would have.
+	 * - A rollback to the savepoint that itself fails leaves a transaction
+	 *   whose state cannot be reasoned about, so the original error is thrown
+	 *   with both failures logged: the delete fails loudly rather than
+	 *   committing something unknown, and the attempt after it, with the
+	 *   record off, is an ordinary delete.
+	 *
+	 * So the guarantee is bounded, and {@link #openKeptTable} exists to keep
+	 * the common cases out of here: a table that is hostile or misconfigured
+	 * in ways no start-up check can see (a trigger that rolls back, a
+	 * deferred constraint that fails at COMMIT after the savepoint was
+	 * released) can still fail a delete.
+	 */
+	async #recordKept(transaction: SqlSessionStorageTransaction, kept: readonly string[]): Promise<boolean> {
+		const table = `${this.#table}_kept`;
+		try {
+			// The one statement of the record that is not behind the savepoint, since it makes it. It changes
+			// nothing, so a transaction that refuses it is already lost and its own COMMIT will say so; this adds
+			// no failure of its own to the delete.
+			await transaction.unsafe("SAVEPOINT omp_session_kept");
+		} catch (err) {
+			this.#keptPause = KEPT_PAUSE_DELETES;
+			logger.warn("SqlSessionStorage could not open a savepoint to record the blobs a delete kept", {
+				table,
+				blobs: kept.length,
+				reason: toError(err).message,
+			});
+			return false;
+		}
+		try {
+			const keptMs = Date.now();
+			for (const sha256 of kept) await run(transaction, this.#q.insertKept, { sha256, kept: keptMs });
+			await transaction.unsafe("RELEASE SAVEPOINT omp_session_kept");
+			return true;
+		} catch (err) {
+			this.#keptPause = KEPT_PAUSE_DELETES;
+			const reason = toError(err).message;
+			if (isLockTimeoutError(err) || isRetryableConflict(err)) {
+				logger.warn("SqlSessionStorage stops recording the blobs a delete keeps; this delete did not happen", {
+					table,
+					blobs: kept.length,
+					reason,
+				});
+				throw err;
+			}
+			try {
+				await transaction.unsafe("ROLLBACK TO SAVEPOINT omp_session_kept");
+			} catch (rollbackErr) {
+				logger.warn("SqlSessionStorage could not undo its record of the blobs a delete kept; the delete fails", {
+					table,
+					blobs: kept.length,
+					reason,
+					rollback: toError(rollbackErr).message,
+				});
+				throw err;
+			}
+			logger.warn("SqlSessionStorage could not record the blobs a delete kept; the blobs are kept all the same", {
+				table,
+				blobs: kept.length,
+				reason,
+			});
+			return false;
+		}
 	}
 
 	/**

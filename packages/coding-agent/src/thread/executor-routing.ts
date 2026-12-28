@@ -25,6 +25,7 @@ import {
 	subagentRunRequest,
 } from "../task/executor";
 import type { PersistedReviveSpec } from "../task/persisted-revive";
+import { logSubagentRunDeath, type SubagentRunDeathWatch, watchSubagentRunDeath } from "../task/run-death";
 import { type AgentDefinition, TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "../task/types";
 import { type EventBus, emitSubagentFrame } from "../utils/event-bus";
 import { isMainThread, type ThreadId } from "./identity";
@@ -65,14 +66,18 @@ function workerGone(worker: SubagentWorker | undefined, home: ThreadId): string 
  * The failed result of a run whose worker died, marked `workerLost`. The worker's own
  * `settled` frame never came, so emit it here; a ref the worker never attached a session
  * to is settled too (refs with an attached session were already detached by the agents
- * service).
+ * service). The run ended on an error and its own end path died with its thread, so this
+ * is where its death is named in the log ({@link logSubagentRunDeath}), unless the worker
+ * already named it: `watch` is open across the worker call, so a worker's own death line,
+ * forwarded to main and written here, silences this one.
  */
-function lostRunResult(run: LostRun, error: string, startTime: number): SingleResult {
+function lostRunResult(run: LostRun, error: string, startTime: number, watch: SubagentRunDeathWatch): SingleResult {
 	const registry = AgentRegistry.global();
 	const ref = registry.get(run.id);
 	if (ref && !ref.session && ref.status === "running") {
 		registry.setStatus(run.id, ref.sessionFile ? "parked" : "aborted", ref);
 	}
+	const sessionFile = ref?.sessionFile ?? undefined;
 	emitSubagentFrame(run.eventBus, run.subagentEventBus, TASK_SUBAGENT_LIFECYCLE_CHANNEL, {
 		id: run.id,
 		agent: run.agent.name,
@@ -81,9 +86,30 @@ function lostRunResult(run: LostRun, error: string, startTime: number): SingleRe
 		agentSource: run.agent.source,
 		description: run.description,
 		status: "failed",
-		sessionFile: ref?.sessionFile ?? undefined,
+		sessionFile,
 		index: run.index,
 	});
+	// Once per run ON DISK: a worker that named this run's death in the log file (its record is
+	// forwarded to main and written here) has said it already, and the loss would count the same
+	// run twice. A line that reached only the sinks leaves the launch unnamed, so this writes one
+	// — by now the file may be writable again, and a lead with nothing in the log is the fault
+	// this line exists to prevent.
+	if (!watch.named) {
+		logSubagentRunDeath({
+			id: run.id,
+			agent: run.agent.name,
+			stage: "worker-lost",
+			launch: watch.token,
+			sessionFile,
+			// The transcript is the dead thread's: what the store holds of one this thread never wrote
+			// cannot be read here, and a ref carrying no file may be one whose session never reached
+			// main before its thread died.
+			transcript: "unknown",
+			// The worker's loss is this thread's own reading, not an error object it caught.
+			error,
+			durationMs: Date.now() - startTime,
+		});
+	}
 	return {
 		index: run.index,
 		id: run.id,
@@ -131,26 +157,36 @@ export async function runSubprocessPlaced(
 	options: SubagentRunOptions,
 	runHere: (options: SubagentRunOptions) => Promise<SingleResult>,
 ): Promise<SingleResult> {
-	const placed = pool.place();
-	let request: SubagentRunRequest | undefined;
+	// Open across everything this launch does, so a worker that exits before it is ready leaves no
+	// entry behind: the run carries the watch's token, and a death the worker names there is
+	// forwarded to main and written here, which the loss path below reads instead of naming the
+	// same run again.
+	const watch = watchSubagentRunDeath(options.id);
 	try {
-		request = placed.worker ? subagentRunRequest(bridgeIntegrationOptions(options)) : undefined;
-	} catch (error) {
-		placed.release();
-		throw error;
-	}
-	const startTime = Date.now();
-	const placement = await pool.settle(placed);
-	try {
-		const worker = placement.worker;
-		if (!worker || !request) return await runHere(options);
-		return await callOnWorker(
-			worker,
-			() => worker.link.call("runSubprocess", request),
-			error => lostRunResult(options, error, startTime),
-		);
+		const placed = pool.place();
+		let request: SubagentRunRequest | undefined;
+		const run = { ...options, launchToken: watch.token };
+		try {
+			request = placed.worker ? subagentRunRequest(bridgeIntegrationOptions(run)) : undefined;
+		} catch (error) {
+			placed.release();
+			throw error;
+		}
+		const startTime = Date.now();
+		const placement = await pool.settle(placed);
+		try {
+			const worker = placement.worker;
+			if (!worker || !request) return await runHere(run);
+			return await callOnWorker(
+				worker,
+				() => worker.link.call("runSubprocess", request),
+				error => lostRunResult(run, error, startTime, watch),
+			);
+		} finally {
+			placement.release();
+		}
 	} finally {
-		placement.release();
+		watch.close();
 	}
 }
 
@@ -184,19 +220,28 @@ export async function runFollowUpTurnOnHome(
 	if (!(session instanceof RemoteAgentSession)) {
 		throw new Error(`Subagent ${options.id} has a live session of unknown origin; cannot route its follow-up turn.`);
 	}
+	// A follow-up turn's own death is not named (only an initial run's is), so this watch only keeps
+	// the loss path's record keyed to a launch of its own.
+	const watch = watchSubagentRunDeath(options.id);
 	const startTime = Date.now();
-	const worker = existingSubagentWorkerPool()?.forThread(session.home);
-	if (!worker?.alive) return lostRunResult(followUpRun(options), workerGone(worker, session.home), startTime);
-	// A running turn occupies its worker for placement like a fresh run.
-	const endRun = worker.beginRun();
 	try {
-		return await callOnWorker(
-			worker,
-			() => worker.link.call("runFollowUpTurn", options),
-			error => lostRunResult(followUpRun(options), error, startTime),
-		);
+		const worker = existingSubagentWorkerPool()?.forThread(session.home);
+		if (!worker?.alive) {
+			return lostRunResult(followUpRun(options), workerGone(worker, session.home), startTime, watch);
+		}
+		// A running turn occupies its worker for placement like a fresh run.
+		const endRun = worker.beginRun();
+		try {
+			return await callOnWorker(
+				worker,
+				() => worker.link.call("runFollowUpTurn", options),
+				error => lostRunResult(followUpRun(options), error, startTime, watch),
+			);
+		} finally {
+			endRun();
+		}
 	} finally {
-		endRun();
+		watch.close();
 	}
 }
 

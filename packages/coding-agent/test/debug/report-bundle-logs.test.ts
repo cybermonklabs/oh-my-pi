@@ -1,8 +1,8 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { createReportBundle } from "@oh-my-pi/pi-coding-agent/debug/report-bundle";
+import { createDebugLogSource, createReportBundle, getLogText } from "@oh-my-pi/pi-coding-agent/debug/report-bundle";
 import { getConfigRootDir, getLogsDir, localDay, logger, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 
 const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
@@ -116,6 +116,178 @@ describe("report bundle logs", () => {
 		expect(logsText).toContain(`omp.${localDay(new Date())}.${process.pid}.log`);
 		expect(logsText).toContain(marker);
 	});
+
+	it("shows the part the process is writing now, not the one a rotation froze", async () => {
+		// `getLogPath()` names `omp.<day>.<pid>.log` for the whole run. After a
+		// size rotation the process writes `.log.1`, and a viewer pinned to the
+		// first part shows a file that stopped mid-run.
+		cleanupRoot = await fs.mkdtemp(path.join(os.tmpdir(), "omp-report-rotated-"));
+		await isolateLogsRoot(cleanupRoot);
+		const logsDir = getLogsDir();
+		logger.setTransports({ console: false, file: logsDir });
+		try {
+			const padding = "p".repeat(4_000);
+			// Past the sink's 10 MiB bound, so the live part is no longer the first.
+			for (let index = 0; index < 3_200; index++) logger.debug("rotated probe", { index, padding });
+			const marker = `report-rotated-${crypto.randomUUID()}`;
+			logger.debug("after the rotation", { marker });
+			logger.flush();
+
+			const firstPart = `omp.${localDay(new Date())}.${process.pid}.log`;
+			const names = await fs.readdir(logsDir);
+			expect(names).toContain(`${firstPart}.1`);
+			expect(await getLogText()).toContain(marker);
+			const source = await createDebugLogSource();
+			expect(await source.getInitialText()).toContain(marker);
+		} finally {
+			logger.setTransports({ file: true });
+		}
+	});
+
+	it("keeps its initial view and its history on one snapshot when the log rolls between them", async () => {
+		// The view the source opens with and the parts it offers as history must
+		// come from one moment. Resolving the live part again at read time skips
+		// the part the listing excluded, or returns its successor twice.
+		cleanupRoot = await fs.mkdtemp(path.join(os.tmpdir(), "omp-report-snapshot-"));
+		await isolateLogsRoot(cleanupRoot);
+		const logsDir = getLogsDir();
+		logger.setTransports({ console: false, file: logsDir });
+		try {
+			const padding = "p".repeat(4_000);
+			const firstPart = `omp.${localDay(new Date())}.${process.pid}.log`;
+			logger.debug("before the source was made", { marker: `report-first-${crypto.randomUUID()}` });
+			logger.flush();
+
+			const source = await createDebugLogSource();
+			// The roll lands after the listing and before the first read.
+			for (let index = 0; index < 3_200; index++) logger.debug("snapshot probe", { index, padding });
+			logger.flush();
+
+			const names = await fs.readdir(logsDir);
+			expect(names).toContain(`${firstPart}.1`);
+			let text = await source.getInitialText();
+			while (source.hasOlderLogs()) text += await source.loadOlderLogs(5);
+			// The record closing the part that was live when the source was made
+			// is reachable exactly once: not dropped with the part the listing
+			// excluded, and not shown twice with its successor.
+			expect(text.split(`"logRotation":"closing","previousFile":"${firstPart}"`)).toHaveLength(2);
+		} finally {
+			logger.setTransports({ file: true });
+		}
+	});
+
+	it("lists again when the log rolls while the directory is being read", async () => {
+		// A listing read before the roll and used after it leaves the viewer
+		// opening a part the process has already left.
+		cleanupRoot = await fs.mkdtemp(path.join(os.tmpdir(), "omp-report-retry-"));
+		await isolateLogsRoot(cleanupRoot);
+		const logsDir = getLogsDir();
+		logger.setTransports({ console: false, file: logsDir });
+		const realReaddir = fs.readdir;
+		let rolled = false;
+		const readdirSpy = spyOn(fs, "readdir").mockImplementation((async (
+			target: string,
+			options: Parameters<typeof realReaddir>[1],
+		) => {
+			if (!rolled && String(target) === logsDir) {
+				rolled = true;
+				const padding = "p".repeat(4_000);
+				for (let index = 0; index < 3_200; index++) logger.debug("retry probe", { index, padding });
+				logger.flush();
+			}
+			return realReaddir(target, options);
+		}) as typeof fs.readdir);
+		try {
+			logger.debug("before the listing");
+			logger.flush();
+			const source = await createDebugLogSource();
+			expect(rolled).toBe(true);
+			const marker = `report-retry-${crypto.randomUUID()}`;
+			logger.debug("written to the part the roll opened", { marker });
+			logger.flush();
+			// The initial view is the part live when the listing finished.
+			expect(await source.getInitialText()).toContain(marker);
+		} finally {
+			readdirSpy.mockRestore();
+			logger.setTransports({ file: true });
+		}
+	});
+
+	// Rolls that keep outrunning a viewer's listings, from the reader's
+	// schedule: two during the first listing, one during each later one, so a
+	// viewer that lists once and a viewer that lists three times both have the
+	// sink move under them. Whether the directory names are captured before or
+	// after those rolls decides which way a repaired pair loses parts, so both
+	// orders are driven.
+	for (const captureAfterRolls of [false, true]) {
+		const order = captureAfterRolls ? "after" : "before";
+		it(`shows every part exactly once when rolls outrun the listing, names captured ${order} them`, async () => {
+			cleanupRoot = await fs.mkdtemp(path.join(os.tmpdir(), `omp-report-outrun-${order}-`));
+			await isolateLogsRoot(cleanupRoot);
+			const logsDir = getLogsDir();
+			logger.setTransports({ console: false, file: logsDir });
+			const padding = "p".repeat(4_000);
+			const roll = (): void => {
+				for (let index = 0; index < 3_000; index++) logger.debug("outrun probe", { index, padding });
+				logger.flush();
+			};
+			const schedule = [2, 1, 1];
+			let listing = 0;
+			const realReaddir = fs.readdir;
+			const readdirSpy = spyOn(fs, "readdir").mockImplementation((async (
+				target: string,
+				options: Parameters<typeof realReaddir>[1],
+			) => {
+				if (String(target) !== logsDir) return realReaddir(target, options);
+				const rolls = schedule[listing++] ?? 0;
+				if (!captureAfterRolls) {
+					const names = await realReaddir(target, options);
+					for (let turn = 0; turn < rolls; turn++) roll();
+					return names;
+				}
+				for (let turn = 0; turn < rolls; turn++) roll();
+				return realReaddir(target, options);
+			}) as typeof fs.readdir);
+
+			try {
+				logger.debug("before the first listing");
+				logger.flush();
+				const source = await createDebugLogSource();
+				const firstPart = `omp.${localDay(new Date())}.${process.pid}.log`;
+				// Every part that existed by the time the view was built, none of
+				// them pruned (the sink keeps five).
+				const parts = (await realReaddir(logsDir))
+					.filter(name => name.startsWith(firstPart))
+					.sort((a, b) => a.length - b.length || a.localeCompare(b));
+				expect(parts.length).toBeGreaterThanOrEqual(3);
+				expect(parts.length).toBeLessThanOrEqual(5);
+
+				// The view opens on the part being written, not one the rolls left
+				// behind: a record written now must be in it.
+				const marker = `report-outrun-${crypto.randomUUID()}`;
+				logger.debug("written after the view was built", { marker });
+				logger.flush();
+				let text = await source.getInitialText();
+				expect(text).toContain(marker);
+				while (source.hasOlderLogs()) text += await source.loadOlderLogs(5);
+				// Every part the sink closed ends by naming its successor. Each of
+				// those records must be reachable exactly once: a part shown in
+				// neither half loses its lines, a part in both repeats them.
+				for (const name of parts.slice(0, -1)) {
+					expect(
+						text.split(`"logRotation":"closing","previousFile":"${name}"`),
+						`part ${name} is not reachable exactly once`,
+					).toHaveLength(2);
+				}
+				// The live part has no closing record of its own; its last record
+				// stands for it, and must not come back a second time in history.
+				expect(text.split(marker), "the live part is shown twice").toHaveLength(2);
+			} finally {
+				readdirSpy.mockRestore();
+				logger.setTransports({ file: true });
+			}
+		}, 60_000);
+	}
 
 	it("bundles every same-day record of the session and its subagents, past the per-file tail", async () => {
 		cleanupRoot = await fs.mkdtemp(path.join(os.tmpdir(), "omp-report-session-logs-"));

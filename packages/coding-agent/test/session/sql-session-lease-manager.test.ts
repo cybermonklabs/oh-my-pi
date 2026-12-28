@@ -1286,6 +1286,42 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			await manager.close();
 		});
 
+		it("reports a refused append on the current key after the session seals", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			await using cleanup = new AsyncDisposableStack();
+			const storage = await db.open({ lease: STILL });
+			const manager = SessionManager.create(db.dir.join("project"), db.dir.join("sessions"), storage, {
+				suppressBreadcrumb: true,
+			});
+			cleanup.defer(() => manager.close().catch(() => undefined));
+			manager.appendMessage(createAssistantMessage("first reply"));
+			await manager.flush();
+			const file = manager.getSessionFile();
+			if (!file) throw new Error("the session has no file");
+			const id = manager.getSessionId();
+			const [held] = await db.leases(id);
+			const stored = await db.row(file);
+			if (!held || !stored) throw new Error("the first reply did not establish a stored session and lease");
+
+			await db.ageLease(id, STILL.expiryMs + 30_000);
+			const taker = await db.open({ lease: STILL });
+			const release = await taker.acquireSessionClaim?.(id, file);
+			if (!release) throw new Error("the second store did not acquire the session lease");
+			cleanup.defer(release);
+			const [taken] = await db.leases(id);
+			expect(taken?.holder).toBeDefined();
+			expect(taken?.holder).not.toBe(held.holder);
+
+			// The original store has not discovered the loss. Queue through its writer, then seal before
+			// the backend can report the refusal. The manager must report the pending write as unsaved.
+			manager.appendMessage(createAssistantMessage("refused late reply"));
+			manager.seal();
+			await expect(manager.flush()).rejects.toBeInstanceOf(SessionLeaseLostError);
+			expect(manager.getPersistenceFailure()).toMatchObject({ path: file, sessionId: id });
+			expect(manager.getSessionFile()).toBe(file);
+			expect((await db.row(file))?.content).toBe(stored.content);
+		}, 60_000);
+
 		it("keeps its claim through close's last publish, so nothing lands after another holder acquires the session", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			let gate: GatedClient | undefined;

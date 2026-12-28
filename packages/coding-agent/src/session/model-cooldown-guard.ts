@@ -1,6 +1,6 @@
 import { addModelCallGuard, type Model } from "@oh-my-pi/pi-ai";
 import type { ModelRegistry } from "../config/model-registry";
-import { formatModelStringWithRouting } from "../config/model-resolver";
+import { formatModelStringWithRouting, servingRouteKey } from "../config/model-resolver";
 
 const HOLD_PREFIX = "The route is cooling; no request goes to ";
 
@@ -32,7 +32,10 @@ const installed = new WeakMap<ModelRegistry, Map<object, InstalledGuard>>();
  * checkpoint runs before each send, a provider's own resends included, so a call can be held after it sent.
  * A walk-only cooldown (`SelectorCooldown.walkOnly`) refuses none: only the router's choices read it, and the
  * session that asks for the route's model still sends to it. The route is the model's `provider/id` with its
- * `@upstream`. `scope` is the session's model-call scope token. One guard per registry and scope;
+ * `@upstream`, and the request is held by its serving route (`servingRouteKey`: the API too), so a record a
+ * transient failure left on one API of a model holds no request this guard sees on another API of it, which is
+ * another route; a model-wide record (a usage limit, an account-policy denial, a content refusal) holds every
+ * row of the name. `scope` is the session's model-call scope token. One guard per registry and scope;
  * returns the release.
  */
 export function installModelCooldownGuard(registry: ModelRegistry, scope: object): () => void {
@@ -47,7 +50,9 @@ export function installModelCooldownGuard(registry: ModelRegistry, scope: object
 			{
 				refuse: (model: Model) => {
 					const route = formatModelStringWithRouting(model);
-					const cooling = registry.selectorSuppression(route);
+					// The route of the model this request goes out as — the one the agent adopted, which is what the
+					// checkpoint is handed — so a record of the model's other API holds nothing here.
+					const cooling = registry.selectorSuppression(route, servingRouteKey(model));
 					return cooling && !cooling.walkOnly
 						? modelCooldownHoldMessage(route, cooling.untilMs, cooling.cause)
 						: undefined;

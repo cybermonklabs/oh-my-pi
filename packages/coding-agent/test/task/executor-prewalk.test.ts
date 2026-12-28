@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import * as modelResolverModule from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { LoadExtensionsResult } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
@@ -318,6 +319,37 @@ describe("runSubprocess per-agent prewalk", () => {
 
 		expect(result.exitCode).toBe(0);
 		expect(spy.mock.calls[0]?.[0]?.prewalk).toBeUndefined();
+	});
+
+	it("arms prewalk when the target is the starting model pinned to an upstream (another route)", async () => {
+		const aggregated = { ...primary, baseUrl: "https://openrouter.ai/api/v1" } as Model;
+		const pinned = {
+			...aggregated,
+			compat: { ...aggregated.compat, openRouterRouting: { only: ["amazon-bedrock"] } },
+		} as Model;
+		// The prewalk pattern resolves to the starting model pinned to one upstream, as an `@upstream` selector does.
+		const resolve = modelResolverModule.resolveModelOverride;
+		vi.spyOn(modelResolverModule, "resolveModelOverride").mockImplementation((patterns, ...rest) =>
+			patterns[0] === "pinned-prewalk-target"
+				? { model: pinned, thinkingLevel: undefined, explicitThinkingLevel: false }
+				: resolve(patterns, ...rest),
+		);
+		const spy = vi
+			.spyOn(sdkModule, "createAgentSession")
+			.mockResolvedValue(createSessionResult(yieldEmittingSession()));
+
+		const result = await runSubprocess({
+			...baseOptions("subagent-prewalk-pinned-upstream", Settings.isolated()),
+			modelRegistry: createModelRegistry([aggregated]),
+			agent: {
+				...baseAgent,
+				model: [`${aggregated.provider}/${aggregated.id}`],
+				prewalk: "pinned-prewalk-target",
+			},
+		});
+
+		expect(result.exitCode).toBe(0);
+		expect(spy.mock.calls[0]?.[0]?.prewalk?.target).toBe(pinned);
 	});
 	it("keeps the todo tool active for a prewalk-armed subagent (the todo gate needs it)", async () => {
 		const session = yieldEmittingSession(["read", "todo", "yield"]);

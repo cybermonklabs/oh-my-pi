@@ -93,6 +93,9 @@ function makeHostContext(): { ctx: InteractiveModeContext; state: HostContextSta
 			waitForSessionTransition: async () => {
 				await state.transition;
 			},
+			onSessionTransitionsSettled: (callback: () => void) => {
+				void Promise.resolve(state.transition).then(callback);
+			},
 			get isStreaming() {
 				return state.isStreaming;
 			},

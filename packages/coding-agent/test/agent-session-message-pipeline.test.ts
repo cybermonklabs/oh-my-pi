@@ -63,8 +63,10 @@ function createAgent(): Agent {
 	});
 }
 
+/** A registry stub with an empty catalog: `find` answers nothing, as a registry with no row for the model does. */
 function createModelRegistryStub(key = "key") {
 	return {
+		find: vi.fn(() => undefined),
 		getApiKey: vi.fn(async () => key),
 		resolver: vi.fn(() => async () => key),
 		authStorage: { usage: { ingestHeaders: vi.fn() }, oauth: { identity: vi.fn() } },
@@ -756,7 +758,7 @@ describe("AgentSession message pipeline", () => {
 			agent: createAgent(),
 			sessionManager: SessionManager.inMemory(),
 			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry: {} as never,
+			modelRegistry: { find: () => undefined } as never,
 			transformContext,
 			convertToLlm,
 		});
@@ -775,7 +777,7 @@ describe("AgentSession message pipeline", () => {
 			agent: createAgent(),
 			sessionManager: SessionManager.inMemory(),
 			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry: {} as never,
+			modelRegistry: { find: () => undefined } as never,
 		});
 		sessions.push(session);
 		// #queueUserMessage schedules an idle-queue drain that would agent.continue()
@@ -801,7 +803,7 @@ describe("AgentSession message pipeline", () => {
 			agent: createAgent(),
 			sessionManager: SessionManager.inMemory(),
 			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry: {} as never,
+			modelRegistry: { find: () => undefined } as never,
 		});
 		sessions.push(session);
 
@@ -997,7 +999,7 @@ describe("AgentSession message pipeline", () => {
 			agent: createAgent(),
 			sessionManager: SessionManager.inMemory(),
 			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry: {} as never,
+			modelRegistry: { find: () => undefined } as never,
 			transformContext: wrapSteeringForModel,
 			convertToLlm,
 		});
@@ -1032,7 +1034,7 @@ describe("AgentSession message pipeline", () => {
 			agent: createAgent(),
 			sessionManager: SessionManager.inMemory(),
 			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry: {} as never,
+			modelRegistry: { find: () => undefined } as never,
 			onPayload: sessionOnPayload,
 		});
 		sessions.push(session);
@@ -1056,7 +1058,7 @@ describe("AgentSession message pipeline", () => {
 			agent: createAgent(),
 			sessionManager: SessionManager.inMemory(),
 			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry: {} as never,
+			modelRegistry: { find: () => undefined } as never,
 			onPayload: async () => controller.abort(new Error("cancelled by payload hook")),
 		});
 		sessions.push(session);
@@ -1892,6 +1894,7 @@ describe("AgentSession message pipeline", () => {
 			sessionManager: SessionManager.inMemory(),
 			settings: Settings.isolated({ "compaction.enabled": false }),
 			modelRegistry: {
+				find: () => undefined,
 				getApiKey: vi.fn(async () => "old-key"),
 				resolver,
 				selectorSuppression: () => undefined,
@@ -2124,7 +2127,7 @@ describe("AgentSession message pipeline", () => {
 			agent: createAgent(),
 			sessionManager: SessionManager.inMemory(),
 			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry: {} as never,
+			modelRegistry: { find: () => undefined } as never,
 			onSseEvent: requestOnSseEvent,
 		});
 		sessions.push(session);
@@ -2150,7 +2153,7 @@ describe("AgentSession message pipeline", () => {
 			agent: createAgent(),
 			sessionManager: SessionManager.inMemory(),
 			settings: Settings.isolated({ "compaction.enabled": false }),
-			modelRegistry: {} as never,
+			modelRegistry: { find: () => undefined } as never,
 			extensionRunner: {
 				hasHandlers: () => true,
 				emit: extensionEmit,
