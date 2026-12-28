@@ -1263,7 +1263,8 @@ export interface SessionStorage {
 	 * Wait for every backing write scheduled by this storage, or with `path`
 	 * for those to that path alone, to become durably visible. With `artifacts`
 	 * also for the writes queued now under the session's artifacts directory
-	 * (its subagents' transcripts), which an owner that closes waits for.
+	 * (its subagents' transcripts), which an owner that closes waits for, on
+	 * its session and on each one it left.
 	 * Sync backends (file, memory) return immediately because their
 	 * writes complete in-body; async backends (Redis/SQL via
 	 * {@link IndexedSessionStorage}) await their per-path queues so a caller

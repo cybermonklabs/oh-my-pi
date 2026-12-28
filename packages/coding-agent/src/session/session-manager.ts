@@ -10801,7 +10801,10 @@ export class SessionManager {
 	 * that lands takes this session out of that store's queue of refused
 	 * sessions, so a content change it still owes is dropped, then sends the
 	 * sessions the same store refused and waits for those sends (see
-	 * {@link #sendRefusedSessions}).
+	 * {@link #sendRefusedSessions}). Waits for the writes the store has queued
+	 * for this session and for each session this manager left
+	 * ({@link getLeftSessions}), their subagents' transcripts included, since
+	 * the process may exit next; {@link flush} waits for this session alone.
 	 */
 	close(): Promise<void> {
 		return this.#close();
@@ -10882,8 +10885,13 @@ export class SessionManager {
 				// SQL storage deletes its lease row after the release, giving up after
 				// 2 s; waiting for it lets a clean exit free the session at once. The
 				// release reports its own failure, and every write settled above.
-				// The transcripts of this session's subagents land too: the process may exit once its owner closed.
+				// The transcripts of this session's subagents land too: the process may exit once its owner closed. So
+				// do those of each session this manager left, whose subagents may still write. On SQL such a write has
+				// no claim of its own, so once the left session's claim has gone nothing else at exit waits for it.
+				// Each queue is read when its turn comes, this session's first: a write queued after the switch, or
+				// while this close waits for the sessions before it, counts.
 				const artifacts = !borrowedClaim;
+				if (!borrowedClaim) for (const { file } of this.getLeftSessions()) releasing.add(file);
 				for (const file of releasing) await this.#storage.drain(file, { artifacts }).catch(() => undefined);
 				this.#forgetMoveOffs();
 			}

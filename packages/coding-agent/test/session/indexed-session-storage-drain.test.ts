@@ -376,3 +376,76 @@ describe("IndexedSessionStorage.drain of one path", () => {
 		await manager.close();
 	});
 });
+
+describe("SessionManager.close after the manager left a session", () => {
+	const ANSWER = "the subagent's last line";
+
+	/** A manager on session A with one turn, the transcript of a subagent of A, and a stored session to switch to. */
+	async function onSessionA() {
+		const { backend, storage } = await indexedStore();
+		const target = SessionManager.create("/cwd", "/sessions/target", storage);
+		target.appendMessage({ role: "user", content: "the target's question", timestamp: Date.now() });
+		target.appendMessage(assistant("the target's answer"));
+		await target.flush();
+		const targetFile = target.getSessionFile() as string;
+		await target.close();
+		const manager = SessionManager.create("/cwd", "/sessions/main", storage);
+		const question = manager.appendMessage({ role: "user", content: "a question", timestamp: Date.now() });
+		manager.appendMessage(assistant("an answer"));
+		await manager.flush();
+		const worker = `${(manager.getSessionFile() as string).slice(0, -".jsonl".length)}/Worker.jsonl`;
+		await storage.writeTextAtomic(worker, "worker\n");
+		/** Queue the subagent's next line, which stays on the wire until `backend.release()`. */
+		const queueWorker = async () => {
+			backend.held = worker;
+			storage.openWriter(worker).appendSync?.(`${ANSWER}\n`);
+			await until(() => backend.holding > 0, "the subagent's append reaching the backend");
+		};
+		return { backend, manager, question, targetFile, worker, queueWorker };
+	}
+
+	const leaves: Array<{
+		how: string;
+		leave: (on: { manager: SessionManager; question: string; targetFile: string }) => unknown;
+	}> = [
+		{ how: "/new", leave: ({ manager }) => manager.newSession() },
+		{ how: "a fork", leave: ({ manager }) => manager.fork() },
+		{ how: "a branch", leave: ({ manager, question }) => manager.createBranchedSession(question) },
+		{ how: "a switch", leave: ({ manager, targetFile }) => manager.setSessionFile(targetFile) },
+	];
+	for (const { how, leave } of leaves) {
+		for (const when of ["open when", "queued after"] as const) {
+			it(`waits for a subagent's write ${when} ${how} left its session, and a flush does not`, async () => {
+				// If this regresses, a process that exits once its session closed loses the subagent's last lines: this
+				// store has no claims whose release would wait for them.
+				const on = await onSessionA();
+				const { backend, manager, worker, queueWorker } = on;
+				const left = manager.getSessionFile();
+				let closed = false;
+				let close: Promise<void> | undefined;
+				try {
+					if (when === "open when") await queueWorker();
+					await leave(on);
+					expect(manager.getSessionFile()).not.toBe(left);
+					if (when === "queued after") await queueWorker();
+					manager.appendMessage({ role: "user", content: "in the new session", timestamp: Date.now() });
+					let flushed = false;
+					const flush = manager.flush().then(() => {
+						flushed = true;
+					});
+					await until(() => flushed, "the new session's flush while the left one's write is on the wire");
+					await flush;
+					close = manager.close().then(() => {
+						closed = true;
+					});
+					for (let turn = 0; turn < 400; turn++) await nextTurn();
+					expect(closed).toBe(false);
+				} finally {
+					backend.release();
+					await close;
+				}
+				expect(backend.files.get(worker)).toBe(`worker\n${ANSWER}\n`);
+			});
+		}
+	}
+});
