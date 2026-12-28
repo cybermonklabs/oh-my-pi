@@ -67,6 +67,25 @@ describe("toError", () => {
 		expect(toError(forged)).not.toBe(forged);
 	});
 
+	it("does not take a runtime error whose prototype no longer leads to Error for an error", async () => {
+		// The class's own getter is a brand check on the object, not on its prototype, so it still accepts these
+		// objects. Only the `instanceof Error` requirement refuses them.
+		const resolveMessage = await missingModuleError();
+		const cases = [
+			[
+				new DOMException("operation aborted", "AbortError"),
+				Object.getOwnPropertyDescriptor(DOMException.prototype, "name")?.get,
+			],
+			[resolveMessage, Object.getOwnPropertyDescriptor(Object.getPrototypeOf(resolveMessage), "message")?.get],
+		] as const;
+		for (const [value, brandCheck] of cases) {
+			Object.setPrototypeOf(value, Object.prototype);
+			expect(value instanceof Error).toBe(false);
+			expect(brandCheck?.call(value)).toEqual(expect.any(String));
+			expect(toError(value)).not.toBe(value);
+		}
+	});
+
 	it("preserves the BuildMessage that a failed build reports", async () => {
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-type-guards-build-"));
 		try {
