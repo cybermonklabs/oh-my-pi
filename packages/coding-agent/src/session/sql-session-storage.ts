@@ -4756,9 +4756,17 @@ interface LeaseFence {
  * where the client rejects with an error of its own whose cause is that one (Bun's transaction does, when
  * its rollback fails), the client's error is held and the store's stays its cause as it was thrown.
  * `options`, `reserve` and `end` are the client's own, read at each use, and so is each field below `options`
- * (`adapter`, `filename`, `max`): a wrapper's getter there can throw as well. The raw client stays the key of
- * everything that is keyed by it (the SQLite queue and write counts), so stores that share one client still
- * share those; a key is found by its identity, and nothing of the client is read or called for it.
+ * (`adapter`, `filename`, `max`): a wrapper's getter there can throw as well. Only a primitive `options` is handed
+ * on as it is; an object or a function is read field by field through the guard. What a call answers is never
+ * handed to `Promise.resolve` or to `await`: they read a promise's `constructor` themselves, and the engine reads
+ * more of it in jobs of its own. The boundary reads the answer's `then` and calls it inside its guard, and does the
+ * same with each value it fulfills with, so whatever any of those runs rejects, held. Nor is a promise of the
+ * store's resolved with an object of the client's, as the engine reads the `then` of each object a promise is
+ * resolved with, outside any guard: a statement's answer becomes the store's own array of its rows (each row the
+ * client's object, which the store reads as data) with the `affectedRows` and `command` the store reads, a reserved
+ * connection becomes the store's own wrapper, and every other answer is dropped. The raw client stays the key of
+ * everything that is keyed by it (the SQLite queue and write counts), so stores that share one client still share
+ * those; a key is found by its identity, and nothing of the client is read or called for it.
  */
 function heldErrorsClient(client: SqlSessionStorageClient): SqlSessionStorageClient {
 	const held = (err: unknown): never => {
@@ -4771,42 +4779,86 @@ function heldErrorsClient(client: SqlSessionStorageClient): SqlSessionStorageCli
 			return held(err);
 		}
 	};
-	// `map` makes what the client gave the store's own object in the `then` that holds a rejection. A promise
-	// resolved with an object reads that object's `then`: a promise of the store's resolved with the client's own
-	// object would read it after the hold, and a throw there would reach the store as it was thrown.
-	const call = <T, R = T>(run: () => T | Promise<T>, map?: (value: T) => R): Promise<R> =>
-		Promise.resolve(read(run)).then(map, held);
+	// Whether `value` can run the client's code when it is read: an object or a function, never a primitive.
+	const foreign = (value: unknown): value is object =>
+		(typeof value === "object" && value !== null) || typeof value === "function";
+	// Settle `resolve` or `reject` with the client's `answer`, as the engine would, but with every read of the answer
+	// (its `then`, and each value it fulfills with) and every call of its `then` inside this guard: whatever they
+	// throw rejects. It never throws, as a foreign `then` can call it back.
+	const adopt = (answer: unknown, resolve: (value: unknown) => void, reject: (reason: unknown) => void): void => {
+		try {
+			const then: unknown = foreign(answer) ? Reflect.get(answer, "then") : undefined;
+			if (typeof then === "function") {
+				Reflect.apply(then, answer, [(value: unknown) => adopt(value, resolve, reject), reject]);
+			} else {
+				resolve(answer);
+			}
+		} catch (err) {
+			reject(err);
+		}
+	};
+	// The client's `answer` as a promise of the store's own. It fulfills with `map` of the value the answer fulfills
+	// with, made inside `adopt`'s guard, and rejects with `hold` of what the answer rejected with or a read of it threw.
+	const settle = <T, R>(answer: unknown, map: (value: T) => R, hold: (reason: unknown) => unknown): Promise<R> => {
+		const { promise, resolve, reject } = Promise.withResolvers<R>();
+		adopt(
+			answer,
+			value => resolve(map(value as T)),
+			reason => reject(hold(reason)),
+		);
+		return promise;
+	};
+	// What the client's call `run` answers, held: a throw of `run` at once, as it would have thrown; a rejection, or a
+	// read of the answer that throws, as the promise's rejection.
+	const call = <T, R>(run: () => T | PromiseLike<T>, map: (value: T) => R): Promise<R> =>
+		settle(read(run), map, err => SqlDriverError.of(err));
+	// A statement's answer as the store's own array: its rows, and the fields the store reads of it.
+	const rows = (result: SqlSessionStorageResult): SqlSessionStorageResult => {
+		if (!foreign(result)) return result;
+		const { affectedRows, command } = result;
+		return Object.assign(Array.from(result), {
+			...(affectedRows === undefined ? {} : { affectedRows }),
+			...(command === undefined ? {} : { command }),
+		});
+	};
+	// An answer the store does not read.
+	const none = (): undefined => undefined;
 	const executor = (inner: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
-		unsafe: (query, values) => call(() => inner.unsafe(query, values)),
+		unsafe: (query, values) => call(() => inner.unsafe(query, values), rows),
 	});
 	const reserved = (inner: SqlSessionStorageReservedConnection): SqlSessionStorageReservedConnection => ({
-		unsafe: (query, values) => call(() => inner.unsafe(query, values)),
-		release: () => call(() => inner.release()),
-		close: () => call(() => inner.close()),
+		unsafe: (query, values) => call(() => inner.unsafe(query, values), rows),
+		release: () => call(() => inner.release(), none),
+		close: () => call(() => inner.close(), none),
 	});
 	return {
 		get options() {
 			const options = read(() => client.options);
-			if (typeof options !== "object" || options === null) return options;
+			if (!foreign(options)) return options;
 			// The proxy's target is the store's own empty object, never the client's: the engine checks each answer
 			// against the target's own property, and that check of the client's object (a wrapper's proxy there can
 			// throw in it too) would run after `read` returned, where nothing holds it.
 			const field = (_target: object, key: string | symbol) => read(() => Reflect.get(options, key));
 			return new Proxy<typeof options>({}, { get: field });
 		},
-		unsafe: (query, values) => call(() => client.unsafe(query, values)),
+		unsafe: (query, values) => call(() => client.unsafe(query, values), rows),
 		transaction: async callback => {
 			// What the store's own callback threw, which leaves the transaction as it was thrown.
 			let thrown: { value: unknown } | undefined;
 			try {
-				await client.transaction(async transaction => {
-					try {
-						await callback(executor(transaction));
-					} catch (err) {
-						thrown = { value: err };
-						throw err;
-					}
-				});
+				// Held below, where what the store's own callback threw is told apart from the client's error.
+				await settle(
+					client.transaction(async transaction => {
+						try {
+							await callback(executor(transaction));
+						} catch (err) {
+							thrown = { value: err };
+							throw err;
+						}
+					}),
+					none,
+					err => err,
+				);
 			} catch (err) {
 				if (thrown !== undefined && err === thrown.value) throw err;
 				throw SqlDriverError.of(err, thrown?.value);
@@ -4818,7 +4870,7 @@ function heldErrorsClient(client: SqlSessionStorageClient): SqlSessionStorageCli
 		},
 		get end() {
 			const end = read(() => client.end);
-			return end ? () => call(() => end.call(client)) : undefined;
+			return end ? () => call(() => end.call(client), none) : undefined;
 		},
 	};
 }

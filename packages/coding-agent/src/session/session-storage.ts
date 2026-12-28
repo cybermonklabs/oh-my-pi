@@ -442,15 +442,25 @@ export class SqlDriverError extends Error {
 	/**
 	 * `ours` is an error this repository threw that the client hands back as the cause of its own (Bun's
 	 * transaction rejects with its rollback's error, whose cause is the callback's): it stays as it is.
+	 *
+	 * A client's error that cannot be read safely (see {@link readClientError}) is held under a fixed message,
+	 * with no code field and no cause.
 	 */
 	constructor(driverError: unknown, ours?: unknown, depth = 0) {
-		const { cause, ...fields } = driverCodes(driverError);
-		const labels = driverLabels(fields);
-		const held = heldCause(cause, ours, depth);
-		super(
-			labels ? `SQL client error ${labels}` : "SQL client error with no code",
-			held === undefined ? undefined : { cause: held },
+		const { message, cause, fields } = readClientError<HeldParts>(
+			driverError,
+			() => {
+				const { cause, ...fields } = driverCodes(driverError);
+				const labels = driverLabels(fields);
+				return {
+					message: labels ? `SQL client error ${labels}` : "SQL client error with no code",
+					cause: heldCause(cause, ours, depth),
+					fields,
+				};
+			},
+			() => ({ message: UNREADABLE_CLIENT_ERROR, cause: undefined, fields: {} }),
 		);
+		super(message, cause === undefined ? undefined : { cause });
 		this.name = "SqlDriverError";
 		Object.assign(this, fields);
 		Object.defineProperty(this, "driverError", { value: driverError, enumerable: false });
@@ -468,27 +478,67 @@ export class SqlDriverError extends Error {
 	 * them; past that only the cause chain is cut.
 	 */
 	static of(error: unknown, ours?: unknown, depth = 0): Error & SqlDriverCodes {
-		if (error instanceof SqlDriverError || heldAggregates.has(error as object)) return error as Error;
-		if (!(error instanceof AggregateError) || depth > 4) return new SqlDriverError(error, ours, depth);
-		let inner: unknown[];
-		try {
-			inner = Array.isArray(error.errors) ? error.errors : [];
-		} catch {
-			inner = [];
-		}
-		const { cause, ...fields } = driverCodes(error);
-		const labels = driverLabels(fields);
-		const count = `${inner.length} error${inner.length === 1 ? "" : "s"}`;
-		const held = heldCause(cause, ours, depth);
-		const aggregate = new AggregateError(
-			inner.map(each => (each === ours ? each : SqlDriverError.of(each, ours, depth + 1))),
-			labels ? `SQL client error ${labels} (${count})` : `SQL client errors (${inner.length})`,
-			held === undefined ? undefined : { cause: held },
+		return readClientError<Error & SqlDriverCodes>(
+			error,
+			() => {
+				if (error instanceof SqlDriverError || heldAggregates.has(error as object)) return error as Error;
+				if (!(error instanceof AggregateError) || depth > 4) return new SqlDriverError(error, ours, depth);
+				let inner: unknown[];
+				try {
+					inner = Array.isArray(error.errors) ? error.errors : [];
+				} catch {
+					inner = [];
+				}
+				const { cause, ...fields } = driverCodes(error);
+				const labels = driverLabels(fields);
+				const count = `${inner.length} error${inner.length === 1 ? "" : "s"}`;
+				const held = heldCause(cause, ours, depth);
+				const aggregate = new AggregateError(
+					inner.map(each => (each === ours ? each : SqlDriverError.of(each, ours, depth + 1))),
+					labels ? `SQL client error ${labels} (${count})` : `SQL client errors (${inner.length})`,
+					held === undefined ? undefined : { cause: held },
+				);
+				Object.assign(aggregate, fields);
+				Object.defineProperty(aggregate, "driverError", { value: error, enumerable: false });
+				heldAggregates.add(aggregate);
+				return aggregate;
+			},
+			() => new SqlDriverError(error),
 		);
-		Object.assign(aggregate, fields);
-		Object.defineProperty(aggregate, "driverError", { value: error, enumerable: false });
-		heldAggregates.add(aggregate);
-		return aggregate;
+	}
+}
+
+/**
+ * The message of a held client error that could not be read safely (see {@link readClientError}): fixed, so it
+ * holds none of the client's text and names none of its fields.
+ */
+const UNREADABLE_CLIENT_ERROR = "SQL client error that could not be read";
+
+/** The client errors a read of which threw (see {@link readClientError}): nothing more is read of them. */
+const unreadableClientErrors = new WeakSet<object>();
+
+/** What a {@link SqlDriverError} keeps of a client's error: its message, its cause held, its code fields. */
+interface HeldParts {
+	message: string;
+	cause: unknown;
+	fields: SqlDriverCodes;
+}
+
+/**
+ * `read()`, the one guard that every read a held error makes of a client's error goes through: its class
+ * (`instanceof` runs a proxy's `getPrototypeOf`), its code fields and cause, an aggregate's errors. A client's
+ * error is whatever it throws or rejects with, so each of those reads can run the client's code, and what that
+ * code throws can carry the client's text. When a read throws, or one threw before for `error`, this returns
+ * `unread()` instead: what was thrown is dropped, shown and kept nowhere, and nothing more of `error` is read.
+ */
+function readClientError<T>(error: unknown, read: () => T, unread: () => T): T {
+	const object = (typeof error === "object" && error !== null) || typeof error === "function" ? error : undefined;
+	if (object !== undefined && unreadableClientErrors.has(object)) return unread();
+	try {
+		return read();
+	} catch {
+		if (object !== undefined) unreadableClientErrors.add(object);
+		return unread();
 	}
 }
 

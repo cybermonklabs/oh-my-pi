@@ -17,6 +17,7 @@ import {
 	type SqlSessionStorageClient,
 	type SqlSessionStorageOptions,
 	type SqlSessionStorageReservedConnection,
+	type SqlSessionStorageResult,
 	type SqlSessionStorageTransaction,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { logger, toError } from "@oh-my-pi/pi-utils";
@@ -175,6 +176,223 @@ describe("a client whose members throw a pooler's text when they are read", () =
 		expectHeldOnly(toError(thrown), logged);
 		expect(Reflect.get(heldDriver(thrown), "code")).toBe("ERR_POSTGRES_CONNECTION_CLOSED");
 	});
+});
+
+/**
+ * A client's error, or what its call answers, can be a value whose reads run the client's own code: an aggregate
+ * whose member is a getter, a proxy whose prototype lookup throws (`instanceof` asks for it), a promise whose
+ * `constructor` getter throws (`Promise.resolve` asks for it), `options` that are a function. Every read the store
+ * makes of such a value goes through its boundary's guard, so what the read throws is held or dropped, and never
+ * reaches the caller as it was thrown. A client's error the guard cannot read is held under one fixed message, with
+ * no code field and no cause, and the message names no field.
+ */
+describe("a client whose errors, answers or options run its code when they are read", () => {
+	const UNREADABLE = "SQL client error that could not be read";
+	/** The fields a read of a client's value can fail on: the fixed message names none of them. */
+	const FIELDS = ["errors", "cause", "constructor", "prototype", "then", "options", "filename", "message", "code"];
+
+	/**
+	 * What opening a store on a SQLite database of its own ends with, when each statement it sends answers
+	 * `answer()` (or throws what that throws): what `create` rejected with, and every log line and console warning
+	 * or error meanwhile.
+	 */
+	async function opening(answer: () => unknown): Promise<{ outcome: unknown; logged: string }> {
+		const sqlite = new SQL("sqlite://:memory:");
+		const logged = loggedText();
+		try {
+			const client: SqlSessionStorageClient = {
+				options: sqlite.options,
+				unsafe: () => answer() as Promise<SqlSessionStorageResult>,
+				transaction: callback => sqlite.transaction(callback),
+			};
+			const outcome = await SqlSessionStorage.create({ client, claims: false }).then(
+				() => "opened",
+				(err: unknown) => err,
+			);
+			return { outcome, logged: logged() };
+		} finally {
+			await sqlite.end();
+		}
+	}
+
+	/** The held client errors in `outcome`'s cause chain, outermost first. */
+	function holders(outcome: unknown): SqlDriverError[] {
+		const found: SqlDriverError[] = [];
+		for (let at = outcome, depth = 0; at instanceof Error && depth < 8; at = at.cause, depth++) {
+			if (at instanceof SqlDriverError) found.push(at);
+		}
+		return found;
+	}
+
+	/** The planted text is in no message, printed error or log line. */
+	function expectShownNowhere(outcome: unknown, logged: string): void {
+		expect(toError(outcome).message).not.toContain(SENTINEL);
+		expect(Bun.inspect(outcome, { depth: 8 })).not.toContain(SENTINEL);
+		expect(logged).not.toContain(SENTINEL);
+	}
+
+	/** `holder` holds a client's error under the fixed message alone: no code field, no cause, no field named. */
+	function expectUnreadable(holder: SqlDriverError | undefined): void {
+		expect(holder).toBeInstanceOf(SqlDriverError);
+		const fields: Record<string, unknown> = {
+			message: holder?.message,
+			code: holder?.code,
+			errno: holder?.errno,
+			sqlState: holder?.sqlState,
+			severity: holder?.severity,
+			cause: holder?.cause,
+		};
+		expect(fields).toEqual({ message: UNREADABLE });
+		for (const field of FIELDS) expect(fields.message).not.toContain(field);
+	}
+
+	it("an aggregate whose member throws when it is read: held under the fixed message, the member's throw dropped", async () => {
+		let reads = 0;
+		const aggregate = new AggregateError([new Error("a member")], ECHO);
+		Object.defineProperty(aggregate.errors, "0", {
+			get() {
+				reads++;
+				throw new Error(ECHO);
+			},
+		});
+		const { outcome, logged } = await opening(() => {
+			throw aggregate;
+		});
+		expect(reads).toBe(1);
+		expectShownNowhere(outcome, logged);
+		const [holder] = holders(outcome);
+		expectUnreadable(holder);
+		// The control: the client's error is kept by name, the planted text in its own message.
+		expect(holder?.driverError === aggregate).toBe(true);
+		expect(heldDriverText(outcome)).toContain(SENTINEL);
+	});
+
+	it("a thrown value whose prototype lookup throws: held under the fixed message", async () => {
+		let reads = 0;
+		const planted = new Proxy(
+			{},
+			{
+				getPrototypeOf() {
+					reads++;
+					throw new Error(ECHO);
+				},
+			},
+		);
+		const { outcome, logged } = await opening(() => {
+			throw planted;
+		});
+		// The control: the lookup that throws the planted text ran.
+		expect(reads).toBeGreaterThan(0);
+		expectShownNowhere(outcome, logged);
+		const [holder] = holders(outcome);
+		expectUnreadable(holder);
+		expect(holder?.driverError === planted).toBe(true);
+	});
+
+	it("an error whose cause's prototype lookup throws: the cause held under the fixed message, the error as any other", async () => {
+		let reads = 0;
+		const cause = new Proxy(
+			{},
+			{
+				getPrototypeOf() {
+					reads++;
+					throw new Error(ECHO);
+				},
+			},
+		);
+		const planted = new Error(ECHO, { cause });
+		const { outcome, logged } = await opening(() => {
+			throw planted;
+		});
+		expect(reads).toBeGreaterThan(0);
+		expectShownNowhere(outcome, logged);
+		const [outer, inner] = holders(outcome);
+		expect(outer?.message).toBe("SQL client error with no code");
+		expect(outer?.driverError === planted && outer.cause === inner).toBe(true);
+		expectUnreadable(inner);
+		expect(heldDriverText(outcome)).toContain(SENTINEL);
+	});
+
+	it("a statement's answer, a promise whose constructor lookup throws: the statement is refused, held", async () => {
+		let reads = 0;
+		const { outcome, logged } = await opening(() =>
+			Object.defineProperty(Promise.resolve([]), "constructor", {
+				get() {
+					reads++;
+					throw planted({ code: "ERR_POSTGRES_SERVER_ERROR", errno: "XX000" })();
+				},
+			}),
+		);
+		expect(reads).toBe(1);
+		expectHeldOnly(toError(outcome), () => logged);
+		expect(holders(outcome)[0]?.message).toBe("SQL client error ERR_POSTGRES_SERVER_ERROR XX000");
+	});
+
+	it("options that are a function, with a field whose getter throws: the field is read through the boundary, held", () => {
+		const logged = loggedText();
+		let reads = 0;
+		const throwing = (options: object) =>
+			Object.defineProperty(options, "filename", {
+				get() {
+					reads++;
+					throw planted({ code: "ERR_POSTGRES_CONNECTION_CLOSED" })();
+				},
+			}) as SqlSessionStorageClient["options"];
+		// The type says an object; a wrapper may report a function.
+		const thrown = constructionThrow({
+			client: noDatabase(throwing(Object.assign(() => undefined, { adapter: "sqlite" }))),
+		});
+		expect(reads).toBe(1);
+		expectHeldOnly(toError(thrown), logged);
+		expect(Reflect.get(heldDriver(thrown), "code")).toBe("ERR_POSTGRES_CONNECTION_CLOSED");
+		// The control: options that are an object, with the same getter, are refused the same way.
+		expect(shown(thrown)).toEqual(shown(constructionThrow({ client: noDatabase(throwing({ adapter: "sqlite" })) })));
+	});
+
+	it("statement results whose `then` answers its first read and throws at every later one: each read once, inside the guard", async () => {
+		const sqlite = new SQL("sqlite://:memory:");
+		const logged = loggedText();
+		// How often each result's `then` was read. The client hands each result straight to the store's callback, so
+		// the store's guard makes the first read; a later one is the engine's, of a promise resolved with the result.
+		const counts: Array<{ reads: number }> = [];
+		const hostile = (result: object): object => {
+			const count = { reads: 0 };
+			counts.push(count);
+			// oxlint-disable-next-line unicorn/no-thenable
+			return Object.defineProperty(result, "then", {
+				get() {
+					if (count.reads++ > 0) throw new Error(ECHO);
+					return undefined;
+				},
+			});
+		};
+		try {
+			const client: SqlSessionStorageClient = {
+				options: sqlite.options,
+				unsafe(query, values) {
+					const answer = sqlite.unsafe(query, values);
+					const handed = {
+						// oxlint-disable-next-line unicorn/no-thenable
+						then(fulfil: (value: object) => void, refuse: (reason: unknown) => void): void {
+							answer.then(result => fulfil(hostile(result)), refuse);
+						},
+					};
+					return handed as unknown as Promise<SqlSessionStorageResult>;
+				},
+				transaction: callback => sqlite.transaction(callback),
+			};
+			const storage = await SqlSessionStorage.create({ client, claims: false });
+			await storage.writeText(FILE, HEADER);
+			expect(await storage.readText(FILE)).toBe(HEADER);
+			await storage.drain();
+			// The control: results were handed, and the guard read each one's `then`.
+			expect(counts.length).toBeGreaterThan(0);
+			expect(counts.filter(count => count.reads !== 1)).toEqual([]);
+			expect(logged()).not.toContain(SENTINEL);
+		} finally {
+			await sqlite.end();
+		}
+	}, 30_000);
 });
 
 /** A client of no database whose `options` is `options`: a statement or a transaction is refused. */
