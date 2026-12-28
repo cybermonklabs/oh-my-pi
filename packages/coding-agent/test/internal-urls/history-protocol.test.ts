@@ -1620,4 +1620,24 @@ try {
 		const output = readText(result);
 		expect(output).toMatch(/\| Scanner \| parked \|/);
 	});
+
+	// The router always passes a host; a direct caller may not. Neither call may throw or name a tool.
+	it("advertises history:// naming no tool when called without a host or without a tool list", () => {
+		const handler = new HistoryProtocolHandler();
+		expect(() => handler.promptDoc()).not.toThrow();
+		const noHost = handler.promptDoc();
+		expect(noHost).toStartWith("history://<id>:");
+		expect(noHost).toContain("Any tool that opens `history://<id>` with no `?` parameters sees only this text");
+		expect(noHost).not.toContain("`read`");
+		expect(noHost).not.toContain("`grep`");
+		const noTools = {
+			skillUriAccess: false,
+			ruleCount: 0,
+			securityEnabled: false,
+			settingsApproval: false,
+			outReplies: false,
+			subagent: false,
+		};
+		expect(handler.promptDoc(noTools)).toBe(noHost);
+	});
 });
