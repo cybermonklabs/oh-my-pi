@@ -67,6 +67,7 @@ import { artifactIdFromName } from "./artifact-filenames";
 import { ArtifactManager, type ArtifactManagerApi } from "./artifacts";
 import { RESERVED_AGENT_IDS } from "./artifacts-dir-entries";
 import { type BlobPutOptions, type BlobPutResult, BlobStore, lazyImageDataSync } from "./blob-store";
+import { describeThrown } from "./failures-after-commit";
 import {
 	coldEntryForPersistence,
 	convertColdEntries,
@@ -3399,6 +3400,11 @@ export class SessionManager {
 	 * {@link #moveOffSessionFile}, {@link createBranchedSession}). Never rejects.
 	 */
 	#pendingArtifactCopy: { sessionFile: string; done: Promise<void> } | undefined;
+	/**
+	 * The closes of the writers {@link #closeWriterEventually} let go of, until each settles: a delete of the file one
+	 * wrote ({@link deleteRolledBackSessionFile}) waits for them, or a queued line could create the file again.
+	 */
+	readonly #writersClosing = new Set<Promise<void>>();
 
 	private constructor(
 		cwd: string,
@@ -5280,7 +5286,13 @@ export class SessionManager {
 	#closeWriterEventually(): void {
 		const writer = this.#writer;
 		this.#writer = undefined;
-		if (writer) void writer.close().catch(() => undefined);
+		if (!writer) return;
+		const closing = writer.close().then(
+			() => undefined,
+			() => undefined,
+		);
+		this.#writersClosing.add(closing);
+		void closing.then(() => this.#writersClosing.delete(closing));
 	}
 
 	async #closeWriterHandle(): Promise<void> {
@@ -7324,6 +7336,9 @@ export class SessionManager {
 	}
 
 	#resetToNewSession(options?: NewSessionOptions, forcedSessionFile?: string): string | undefined {
+		// The directory first: one that cannot be made (`ENOTDIR`) leaves the session as it was.
+		const sessionDir = options?.sessionDir && this.#persist ? path.resolve(options.sessionDir) : undefined;
+		if (sessionDir) this.#storage.ensureDirSync(sessionDir);
 		const previousSessionFile = this.#sessionFile;
 		this.#diskTail = Promise.resolve();
 		this.#forgetMoveOffs();
@@ -7331,10 +7346,7 @@ export class SessionManager {
 		this.#expectedDiskSize = null;
 		this.#oversizedLines = new Set();
 		this.#reconcileSessionDirForFallback();
-		if (options?.sessionDir && this.#persist) {
-			this.#sessionDir = path.resolve(options.sessionDir);
-			this.#storage.ensureDirSync(this.#sessionDir);
-		}
+		if (sessionDir) this.#sessionDir = sessionDir;
 		this.#sessionId = options?.sessionId ?? mintSessionId();
 		this.#taskSiblingCandidate = undefined;
 		this.#sessionName = undefined;
@@ -9238,11 +9250,20 @@ export class SessionManager {
 	 * entries that wait for the store to load that file are written once the
 	 * load lands (see {@link #writeEntriesWaitingForLoad}). When that fails,
 	 * this rejects with the failure and switches nothing; calling again for the
-	 * same unsaved entries switches anyway, abandoning them.
+	 * same unsaved entries switches anyway, abandoning them. A `drop` switches
+	 * without writing them: its caller deletes the previous file once the new
+	 * session is the one it runs, so nothing more is written into that file and
+	 * an entry it could not save does not hold the delete back.
+	 *
+	 * A `sessionDir` that cannot hold the new file (a path under an ordinary
+	 * file: `ENOTDIR`) rejects before anything changes: the manager keeps the
+	 * session, the directory and the id it had.
 	 */
 	async newSession(options?: NewSessionOptions): Promise<string | undefined> {
 		const refused = this.#refusedSessionSwitch;
-		const abandoning = refused?.generation === this.#entriesGeneration && refused.count === this.#entries.length;
+		const abandoning =
+			options?.drop === true ||
+			(refused?.generation === this.#entriesGeneration && refused.count === this.#entries.length);
 		// A load still running writes what waited for it when it lands: let it land in the session it belongs to. An
 		// abandoning call loads nothing again.
 		let loadFailure: Error | undefined;
@@ -9279,8 +9300,11 @@ export class SessionManager {
 			);
 		}
 		if (failure !== undefined && !abandoning) throw failure;
+		// Checked before the manager leaves its session: a directory it cannot make changes nothing.
+		if (options?.sessionDir && this.#persist) this.#storage.ensureDirSync(path.resolve(options.sessionDir));
 		this.#refusedSessionSwitch = undefined;
-		this.#recordLeftSession(this.#sessionId, this.#sessionFile);
+		// A dropped session is deleted next, by the caller: nothing is written into it as a session left.
+		if (options?.drop !== true) this.#recordLeftSession(this.#sessionId, this.#sessionFile);
 		const sessionFile = this.#resetToNewSession(options);
 		if (options?.drop !== true) await this.ensureOnDisk();
 		return sessionFile;
@@ -9329,6 +9353,8 @@ export class SessionManager {
 		// Another key, though it resolves to this session's path on a store that keeps keys as given, is another session.
 		if (sessionFile === undefined || !sameSessionKey(this.#storage, sessionFile, sessionPath)) {
 			await this.#drainAndCloseWriter();
+			// A session this manager just left (the `/delete` of the session it ran) can still be closing its writer.
+			await Promise.all(this.#writersClosing);
 			try {
 				await SessionManager.deleteSessionFile(sessionPath, this.#storage);
 			} catch (err) {
@@ -9567,10 +9593,34 @@ export class SessionManager {
 	}
 
 	/**
+	 * Delete `sessionFile`, a journal this manager wrote for a session transition that rolled back before it committed
+	 * (a branch's copy, a new session's first write): the manager went back to the session it had, so the copy is a
+	 * second resumable journal of nothing the user went on with. Waits first for the writer the rollback let go of and
+	 * for an artifacts copy into it, so neither recreates the file or its tree after the delete. A file that is already
+	 * gone (`ENOENT`) counts as deleted, and nothing is thrown for it. Refuses the file the manager holds.
+	 */
+	async deleteRolledBackSessionFile(sessionFile: string): Promise<void> {
+		if (this.#sessionFile !== undefined && sameSessionKey(this.#storage, this.#sessionFile, sessionFile)) {
+			throw new Error(`Cannot delete "${sessionFile}": it is the session file this manager holds.`);
+		}
+		await Promise.all(this.#writersClosing);
+		if (this.#pendingArtifactCopy?.sessionFile === sessionFile) await this.#pendingArtifactCopy.done;
+		artifactsCopyOwed.delete(path.resolve(sessionFile));
+		try {
+			await SessionManager.deleteSessionFile(sessionFile, this.#storage);
+		} catch (error) {
+			if (!isEnoent(error)) throw error;
+		}
+	}
+
+	/**
 	 * Fork the current session into a new file with the same entries.
 	 * Entries that wait for a key-indexed store to load the current file are
 	 * written to it first; when that load fails, the fork rejects with the
-	 * failure and changes nothing.
+	 * failure and changes nothing. When the new file's write fails, the fork
+	 * rejects and the manager is back on the session it forked, with its id and
+	 * file: the entries recorded while the write ran stay, and its next write
+	 * appends them there.
 	 * @returns the old and new session file paths, or undefined when not persisting.
 	 */
 	async fork(): Promise<{ oldSessionFile: string; newSessionFile: string } | undefined> {
@@ -9591,7 +9641,8 @@ export class SessionManager {
 		const oldSessionFile = this.#sessionFile;
 		if (!oldSessionFile) return undefined;
 		const parentSessionId = this.#sessionId;
-		this.#recordLeftSession(parentSessionId, oldSessionFile);
+		// The session as it is before the fork: a write of the fork that fails puts it back.
+		const source = this.#captureState();
 
 		const timestamp = nowIso();
 		this.#sessionId = mintSessionId();
@@ -9625,17 +9676,45 @@ export class SessionManager {
 		this.#draftOnlySessionCleanupArmed = false;
 		this.#artifactManager = null;
 		this.#artifactManagerSessionFile = null;
-		this.#rememberBreadcrumb(this.#cwd, this.#sessionFile);
+		const forkFile = this.#sessionFile;
 		this.#resetJournalProvenance();
 		// The fork is another journal that holds the same entries under the same ids.
 		this.#journal = { copiedFrom: this.#journal };
 
 		// The caller copies the session's artifacts tree (its subagent journals) into the fork next: until that copy
 		// ends, the fork's tree is not all there ({@link artifactsCopyPending}).
-		artifactsCopyOwed.add(path.resolve(this.#sessionFile));
-		await this.#rewriteAtomically();
+		artifactsCopyOwed.add(path.resolve(forkFile));
+		try {
+			await this.#rewriteAtomically();
+		} catch (error) {
+			// The fork's file did not land: the manager goes back to the source's id, file, header and journal state.
+			// The entries stay as they are now, with any recorded while the write ran: past the source's durable
+			// frontier, so its next write appends them to the source. Its own file is set first, so the restore
+			// tells the file's observers of no change, as none was told of the fork.
+			artifactsCopyOwed.delete(path.resolve(forkFile));
+			const failedFile = this.#sessionFile;
+			this.#sessionFile = oldSessionFile;
+			this.restoreState({ ...source, entries: [...this.#entries], leafId: this.#index.leafId() });
+			// What the failed write left (a file its verification refused, a sibling it moved to) is no session to
+			// resume: the fork never was one.
+			for (const file of new Set([forkFile, failedFile])) {
+				if (file === undefined || file === oldSessionFile) continue;
+				await this.deleteRolledBackSessionFile(file).catch((cleanupError: unknown) => {
+					logger.warn("Failed to delete the file of a fork whose write failed", {
+						sessionFile: file,
+						error: describeThrown(cleanupError),
+					});
+				});
+			}
+			throw error;
+		}
+		// The fork is the session now: the source is a session this manager left, and the terminal resumes the fork (or
+		// the sibling the write moved it to, which named itself already).
+		this.#recordLeftSession(parentSessionId, oldSessionFile);
+		const newSessionFile = this.#sessionFile ?? forkFile;
+		if (newSessionFile === forkFile) this.#rememberBreadcrumb(this.#cwd, forkFile);
 		this.#notifySessionFileChanged(oldSessionFile);
-		return { oldSessionFile, newSessionFile: this.#sessionFile };
+		return { oldSessionFile, newSessionFile };
 	}
 
 	/**

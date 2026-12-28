@@ -433,15 +433,18 @@ describe("a transition publishes the agent's journal only with that journal's me
 			const { a, b, session, peer } = await runA(tempDir);
 			const held = gate();
 			let managerDuring: string | undefined;
+			let bDuring: string | undefined;
 			let during: BindingView | undefined;
 			let armed = true;
-			// The reconciler runs after the switch wrote its model record to B's conversation, before its commit.
+			// The reconciler runs before the commit, when the switch has written nothing to B's journal: the model record
+			// it decided is written at the commit.
 			session.setSessionSwitchReconciler(async () => {
 				if (!armed) return;
 				armed = false;
-				// The write reaches storage, which finds B held by the other writer and moves to a sibling.
+				// Nothing of the switch reaches storage here, so the manager stays on B.
 				await session.sessionManager.flush();
 				managerDuring = session.sessionManager.getSessionFile();
+				bDuring = fs.readFileSync(b, "utf8");
 				during = await binding(peer);
 				await held.pass();
 			});
@@ -453,9 +456,11 @@ describe("a transition publishes the agent's journal only with that journal's me
 			openManagers.push(writer);
 			writer.appendMessage({ role: "user", content: "another writer", timestamp: Date.now() });
 			await writer.flush();
+			const bBefore = fs.readFileSync(b, "utf8");
 			const other = modelRegistry.find("anthropic", "claude-sonnet-4-5");
 			if (!other || other.id === session.model?.id) throw new Error("Expected another anthropic model");
-			// The explicit model is recorded in B's conversation: a write the switch makes before its commit.
+			// The explicit model is recorded in B's conversation at the commit: that write finds B held by the other
+			// writer, and moves the conversation to a sibling.
 			const switched = session.switchSession(b, { model: other });
 			await held.reached;
 			held.open();
@@ -465,13 +470,15 @@ describe("a transition publishes the agent's journal only with that journal's me
 			expect({
 				during,
 				siblingIsNew: sibling !== a && sibling !== b,
-				// The move happened while the switch held its conversation: before the hook, in this case.
-				movedInHold: managerDuring === sibling,
+				// Before the commit the manager held B, and B's journal had no write of the switch.
+				onBInHold: managerDuring === b,
+				bUnwrittenInHold: bDuring === bBefore,
 				after: await binding(peer),
 			}).toEqual({
 				during: whole(a, A_WHOLE),
 				siblingIsNew: true,
-				movedInHold: true,
+				onBInHold: true,
+				bUnwrittenInHold: true,
 				after: whole(sibling, [B_TEXT]),
 			});
 		});
