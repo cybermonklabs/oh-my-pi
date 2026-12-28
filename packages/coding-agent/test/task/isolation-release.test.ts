@@ -24,6 +24,7 @@ import {
 	type OpenWorkspace,
 	runIsolatedSubprocess,
 } from "@oh-my-pi/pi-coding-agent/task/isolation-runner";
+import { formatTaskResultSummary } from "@oh-my-pi/pi-coding-agent/task/result-summary";
 import * as worktreeModule from "@oh-my-pi/pi-coding-agent/task/worktree";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import * as natives from "@oh-my-pi/pi-natives";
@@ -1488,6 +1489,54 @@ describe("a refused same-id launch in an isolated run leaves the owner's workspa
 		}).toEqual({ second: { exitCode: 1, refused: true, openedWorkspace: false }, ...before });
 	}, 120_000);
 
+	it("reports a launch cancelled before it started as cancelled, though another launch holds its id", async () => {
+		const repoRoot = temp.join("main");
+		await fs.mkdir(repoRoot, { recursive: true });
+		await initRepository(repoRoot);
+		const authStorage = createInMemoryAuthStorage();
+		cleanups.add(() => authStorage.close());
+		const modelRegistry = mockModels(authStorage);
+		const id = "IsolatedReservedPreCancelled";
+		const registry = AgentRegistry.global();
+		const reservation = registry.reserveLaunch(id);
+		if (reservation === undefined) throw new Error("UNKNOWN: another launch already reserved the row's id");
+		cleanups.add(() => {
+			registry.releaseLaunch(id, reservation);
+		});
+		let opened = 0;
+		const openWorkspace: OpenWorkspace = async () => {
+			opened++;
+			throw new Error("the row opens no workspace");
+		};
+		const launch = (signal?: AbortSignal) =>
+			launchIsolated({
+				agentId: id,
+				repoRoot,
+				artifactsDir: temp.join("artifacts"),
+				mergeMode: "patch",
+				authStorage,
+				modelRegistry,
+				signal,
+				keepAlive: false,
+				openWorkspace,
+			});
+		// The control: a launch nobody cancelled is refused for the id.
+		const refused = await launch();
+		expect({ error: refused.error, aborted: Boolean(refused.aborted) }).toEqual({
+			error: expect.stringContaining("already owned by another session generation"),
+			aborted: false,
+		});
+		const cancelled = await launch(AbortSignal.abort("caller cancelled"));
+		expect({
+			opened,
+			stillReserved: registry.reserveLaunch(id) === undefined,
+			aborted: Boolean(cancelled.aborted),
+			abortReason: formatTaskResultSummary(cancelled, { totalDurationMs: 0 }).match(
+				/<abort-reason>(.*)<\/abort-reason>/,
+			)?.[1],
+		}).toEqual({ opened: 0, stillReserved: true, aborted: true, abortReason: "Cancelled before start" });
+	});
+
 	/** Each way an isolated launch of a free id ends, and what its result and registrations show. */
 	const releasePaths: ReadonlyArray<{
 		name: string;
@@ -1495,7 +1544,7 @@ describe("a refused same-id launch in an isolated run leaves the owner's workspa
 		makeHandler?: () => MockHandler;
 		throwBeforeRegister?: boolean;
 		firstSignal?: () => AbortSignal;
-		expectFirst: (first: SingleResult, registered: string[]) => void;
+		expectFirst: (first: SingleResult, registered: string[]) => void | Promise<void>;
 	}> = [
 		{
 			name: "success",
@@ -1530,11 +1579,31 @@ describe("a refused same-id launch in an isolated run leaves the owner's workspa
 			name: "abort",
 			agentId: "IsolatedReleaseAbort",
 			firstSignal: () => AbortSignal.abort("caller cancelled"),
-			expectFirst: (first, registered) => {
-				expect({ exitCode: first.exitCode, aborted: Boolean(first.aborted), registered }).toEqual({
+			expectFirst: async (first, registered) => {
+				// The parent reads the reason a direct launch cancelled before start gives. That launch is also the
+				// control that the summary renders an abort reason.
+				const direct = await executorModule.runSubprocess({
+					cwd: "/unused",
+					agent: { name: "task", description: "Task agent", systemPrompt: "test", source: "bundled" },
+					task: "Do work",
+					index: 0,
+					id: "IsolatedReleaseAbortDirect",
+					signal: AbortSignal.abort("caller cancelled"),
+				});
+				const abortReason = (result: SingleResult) =>
+					formatTaskResultSummary(result, { totalDurationMs: 0 }).match(/<abort-reason>(.*)<\/abort-reason>/)?.[1];
+				expect({
+					exitCode: first.exitCode,
+					aborted: Boolean(first.aborted),
+					registered,
+					abortReason: abortReason(first),
+					direct: abortReason(direct),
+				}).toEqual({
 					exitCode: 1,
 					aborted: true,
 					registered: [],
+					abortReason: "Cancelled before start",
+					direct: "Cancelled before start",
 				});
 			},
 		},
@@ -1593,7 +1662,7 @@ describe("a refused same-id launch in an isolated run leaves the owner's workspa
 				});
 
 			const first = await launch(row.firstSignal?.());
-			row.expectFirst(first, registered);
+			await row.expectFirst(first, registered);
 			expect(registry.get(row.agentId)).toBeUndefined();
 
 			registered = [];

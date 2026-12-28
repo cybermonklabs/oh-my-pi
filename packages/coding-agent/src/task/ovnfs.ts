@@ -31,8 +31,9 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { logger } from "@oh-my-pi/pi-utils";
-import { callSocket, OvnfsError, socketFeatures } from "../ovnfs/client";
+import { callSocket, OvnfsError, type RequestTrack, socketFeatures } from "../ovnfs/client";
 import { forgetDaemon, startDaemon } from "../ovnfs/daemon";
+import { trackLateCleanup } from "../utils/late-cleanup";
 import type { IsolationWorkspace, OpenWorkspace, RetainedWorkspace, WorkspaceStart } from "./isolation-runner";
 import { vacateIsolationSlot } from "./isolation-runner";
 import { writeIsolationOwner } from "./isolation-ownership";
@@ -67,16 +68,26 @@ interface DiffReply {
 /** Daemon features a checkout needs to keep its own starting state (`api.Features`). */
 const START_FEATURES = ["new.base", "diff.binary"];
 
-/** One operation on the daemon `command` manages, starting it again once if it went away. */
-async function call<T>(command: string, op: string, args: object): Promise<T> {
+/**
+ * One operation on the daemon `command` manages, starting it again once if it went away. Once `signal` aborts, the
+ * daemon is told to cancel the operation, and the call rejects with `signal.reason`; `track` hears when the daemon
+ * ended the operation ({@link callSocket}).
+ */
+async function call<T>(
+	command: string,
+	op: string,
+	args: object,
+	signal?: AbortSignal,
+	track?: RequestTrack,
+): Promise<T> {
 	const { socket } = await startDaemon(command);
 	try {
-		return await callSocket<T>(socket, op, args);
+		return await callSocket<T>(socket, op, args, signal, track);
 	} catch (err) {
 		const code = (err as NodeJS.ErrnoException).code;
 		if (code !== "ECONNREFUSED" && code !== "ENOENT") throw err;
 		forgetDaemon(command);
-		return callSocket<T>((await startDaemon(command)).socket, op, args);
+		return callSocket<T>((await startDaemon(command)).socket, op, args, signal, track);
 	}
 }
 
@@ -261,10 +272,13 @@ async function claimFreeSlot(baseDir: string): Promise<boolean> {
 /**
  * Workspaces that are ovnfs checkouts of the repository, opened through the ovnfs
  * executable `command`. Failures say what is wrong with ovnfs; there is no
- * silent fallback to native isolation.
+ * silent fallback to native isolation. The launch's signal cancels the checkout
+ * request: the daemon is told to stop it, and the open rejects at once. The
+ * daemon may still finish that checkout before it reads the cancel, so its
+ * removal waits for the daemon's answer to the request, after the open.
  */
 export function ovnfsWorkspace(command: string): OpenWorkspace {
-	return async (repoRoot, agentId) => {
+	return async (repoRoot, agentId, signal) => {
 		const baseDir = taskIsolationBaseDir(repoRoot, agentId);
 		if (!(await claimFreeSlot(baseDir))) {
 			// A dead run with this id may still record a checkout. Reusing the slot
@@ -299,12 +313,20 @@ export function ovnfsWorkspace(command: string): OpenWorkspace {
 		// returns, so a crash or a lost reply still names the checkout. It is
 		// deleted only after removal is confirmed.
 		let recorded = false;
+		/** The `new` request's life at the daemon ({@link RequestTrack}). */
+		const request = { sent: false, ended: Promise.withResolvers<void>() };
+		const track: RequestTrack = {
+			sent: () => {
+				request.sent = true;
+			},
+			ended: () => request.ended.resolve(),
+		};
 		try {
 			await startDaemon(command);
 			const record: CheckoutRecord = { command, checkout };
 			await Bun.write(path.join(baseDir, OVNFS_CHECKOUT_FILE), JSON.stringify(record));
 			recorded = true;
-			const reply = await call<NewReply>(command, "new", { dir: repoRoot, name: checkout });
+			const reply = await call<NewReply>(command, "new", { dir: repoRoot, name: checkout }, signal, track);
 			const capture = await startingCapture(command, repoRoot, reply);
 			return new OvnfsWorkspace(reply.checkout.path, baseDir, command, checkout, capture);
 		} catch (err) {
@@ -312,8 +334,19 @@ export function ovnfsWorkspace(command: string): OpenWorkspace {
 			// only the new local record goes — removing the checkout would
 			// delete the older run's work.
 			const refusedExisting = err instanceof OvnfsError && err.code === "exists";
-			if (recorded && !refusedExisting) await releaseCheckoutRecord(baseDir, command, checkout);
-			else await fs.rm(baseDir, { recursive: true, force: true });
+			if (!recorded || refusedExisting) {
+				await fs.rm(baseDir, { recursive: true, force: true });
+			} else if (request.sent && signal?.aborted) {
+				// A removal sent now could find nothing and the daemon then finish the
+				// checkout: the record stays until the daemon answered `new`, and the
+				// removal follows that answer.
+				trackLateCleanup(
+					request.ended.promise.then(() => releaseCheckoutRecord(baseDir, command, checkout)),
+					{ dir: baseDir, checkout },
+				);
+			} else {
+				await releaseCheckoutRecord(baseDir, command, checkout);
+			}
 			throw new Error(
 				`ovnfs isolation failed: ${err instanceof Error ? err.message : String(err)} (set isolation.backend to a native backend to bypass ovnfs)`,
 			);

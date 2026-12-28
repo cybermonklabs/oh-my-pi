@@ -4687,6 +4687,9 @@ function withExtensionEntries(options: ExecutorOptions): SubagentRunOptions {
 	};
 }
 
+/** The error and abort reason of a run its caller cancelled before its session started. */
+export const CANCELLED_BEFORE_START = "Cancelled before start";
+
 /**
  * Run a single agent. On the main thread with worker mode on, the pool places the whole run
  * on this thread or in a pooled subagent worker (the child session is homed where it runs),
@@ -4797,16 +4800,16 @@ async function runSubprocessOnThisThread(options: SubagentRunOptions): Promise<S
 			description: options.description,
 			exitCode: 1,
 			output: "",
-			stderr: "Cancelled before start",
+			stderr: CANCELLED_BEFORE_START,
 			truncated: false,
 			durationMs: 0,
 			tokens: 0,
 			requests: 0,
 			modelOverride,
 			modelRole,
-			error: "Cancelled before start",
+			error: CANCELLED_BEFORE_START,
 			aborted: true,
-			abortReason: "Cancelled before start",
+			abortReason: CANCELLED_BEFORE_START,
 		};
 	}
 

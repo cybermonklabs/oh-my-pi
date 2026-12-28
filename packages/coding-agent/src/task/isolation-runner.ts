@@ -31,7 +31,7 @@ import type { ToolSession } from "../tools";
 import { generateCommitMessage } from "../utils/commit-message-generator";
 import { trackLateCleanup } from "../utils/late-cleanup";
 import type { ExecutorOptions } from "./executor";
-import { runSubprocess } from "./executor";
+import { CANCELLED_BEFORE_START, runSubprocess } from "./executor";
 import {
 	hasLiveBaselineOwner,
 	holdsOnlyBaselineFiles,
@@ -762,10 +762,23 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 	let releaseIrcWakes: (() => void) | undefined;
 	/** The launch reservation of the id this launch holds, from the registry on main. */
 	let reservation: string | undefined;
-	const refusal = (): SingleResult => ({
-		...opts.buildFailureResult(new AgentIdOwnedError(opts.agentId)),
+	/** Set as the launch hands over to the subagent's own run, which starts its session. */
+	let subprocessStarted = false;
+	/** The result of a launch its caller cancelled before it started: the reason a direct launch gives then. */
+	const cancelledBeforeStart = (): SingleResult => ({
+		...opts.buildFailureResult(new Error(CANCELLED_BEFORE_START)),
 		isolated: true,
+		aborted: true,
+		abortReason: CANCELLED_BEFORE_START,
 	});
+	/** The id is another launch's or agent's; a launch its caller cancelled meanwhile reports the cancel. */
+	const refusal = (): SingleResult =>
+		opts.baseOptions.signal?.aborted
+			? cancelledBeforeStart()
+			: {
+					...opts.buildFailureResult(new AgentIdOwnedError(opts.agentId)),
+					isolated: true,
+				};
 	/** The run's end takes the cleanup over ({@link IsolationRunState.runEndCleanup}), after the cleanup the run deferred. */
 	const takeCleanupOver = (): Promise<void> => {
 		state.runEndCleanup = state.deferredCleanup
@@ -785,6 +798,8 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 	};
 	const isolationRelease = keptAliveIsolationRelease(state);
 	try {
+		// A launch cancelled before it started reports that, as a direct launch does, whoever holds the id.
+		if (opts.baseOptions.signal?.aborted) return cancelledBeforeStart();
 		// The workspace slot is keyed by the id, and an agent holding the id owns the
 		// checkout there: the id must be free before the workspace opens. The launch
 		// reserves the id in main's registry, in one step with checking that no other
@@ -806,6 +821,7 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 			path.join(state.baselineDir, ISOLATION_BASELINE_FILE),
 		);
 		state.changes = runChanges;
+		subprocessStarted = true;
 		const result = await runSubprocess({
 			...opts.baseOptions,
 			worktree: isolationDir,
@@ -962,7 +978,15 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 			workspaceOpened: state.workspace !== undefined,
 			error: err instanceof Error ? err.message : String(err),
 		});
-		return rememberAgentArtifacts(opts.buildFailureResult(err));
+		const failure = opts.buildFailureResult(err);
+		if (!opts.baseOptions.signal?.aborted) return rememberAgentArtifacts(failure);
+		// A launch its caller cancelled is cancelled. One cancelled before its session started (the workspace open
+		// waits on the signal) gives the reason a direct launch cancelled before start gives.
+		return rememberAgentArtifacts({
+			...failure,
+			aborted: true,
+			abortReason: subprocessStarted ? failure.error : CANCELLED_BEFORE_START,
+		});
 	} finally {
 		/** The workspace cleanup this `finally` hands on to go on after the result. */
 		let handedOn: Promise<unknown> | undefined;
