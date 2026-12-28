@@ -63,7 +63,7 @@ async function restoreInterruptedChild(
 		backgroundKind?: "eval" | "bash";
 		settings?: Readonly<Record<string, unknown>>;
 		wakeLimit?: number;
-		directory?: "launch" | "no-opt-in" | "independent";
+		directory?: "launch" | "kept" | "no-opt-in" | "independent";
 		rescanHeld?: boolean;
 		rosterScanHeld?: boolean;
 	} = {},
@@ -172,7 +172,9 @@ async function restoreInterruptedChild(
 	await main.ensureOnDisk();
 	await main.close();
 	const active = await SessionManager.open(mainFile);
-	if (options.directory) active.setCwdWithoutRelocation(launchCwd);
+	if (options.directory) {
+		active.setCwdWithoutRelocation(launchCwd, options.directory === "kept" ? workspace.join("sessions") : undefined);
+	}
 
 	const authStorage = createInMemoryAuthStorage();
 	authStorage.keys.setRuntime("mock", "test-key");
@@ -522,6 +524,7 @@ it("relaunches a cut-off subagent that ran here and ended, while the re-scan tha
 
 it.each([
 	{ directory: "launch", expected: "the launch directory" },
+	{ directory: "kept", expected: "the launch directory" },
 	{ directory: "no-opt-in", expected: "the answer is 42" },
 	{ directory: "independent", expected: "the independent child directory" },
 ] as const)(
