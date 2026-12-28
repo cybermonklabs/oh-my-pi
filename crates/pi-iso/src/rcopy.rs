@@ -324,7 +324,7 @@ fn run_git(
 /// signal needs a hook between fork and exec, which makes std fork this
 /// (large) process instead of using `posix_spawn`.
 fn run_registration_git(repo: &Path, args: &[impl AsRef<OsStr>]) -> IsoResult<Output> {
-	run_git_spawned(repo, args, None, crate::git_process::spawn_dying_with_this_process)
+	run_git_spawned(repo, args, None, Command::spawn)
 }
 
 /// [`run_git`], started by `spawn`.
