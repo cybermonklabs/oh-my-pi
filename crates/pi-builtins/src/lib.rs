@@ -17,7 +17,7 @@ mod file_backup;
 mod fsmeta;
 mod host;
 #[cfg(target_os = "linux")]
-pub use host::prefer_oom_kill;
+pub use host::{TOOL_NICE, lower_tool_priority, prefer_oom_kill};
 #[cfg(unix)]
 pub use host::read_process_umask;
 mod openfile;
