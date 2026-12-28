@@ -936,6 +936,21 @@ interface AgentEventPause extends AsyncDisposable {
 		outgoing?: { sessionFile: string | undefined; dropped?: boolean },
 	): Promise<void>;
 }
+/**
+ * The one keep of the agent's events that every live pause shares ({@link AgentSession} `#pauseAgentEvents`): a
+ * transition inside a manual compaction, or a compaction a transition's hook starts, joins it.
+ */
+interface AgentEventHold extends Omit<AgentEventPause, typeof Symbol.asyncDispose> {
+	/** The live pauses that share this keep: the last one to release it ends it, by {@link AgentEventPause.release}. */
+	members: number;
+	/**
+	 * An "outgoing" release while another pause still holds: write the events kept so far to the journal the session
+	 * left, as that release does, and keep holding, away from the agent, for the pauses that remain.
+	 */
+	handOff(outgoing: { sessionFile: string | undefined; dropped?: boolean } | undefined): Promise<void>;
+	/** The write of the kept events, once the keep ended. */
+	written(): Promise<void>;
+}
 interface DrainedAgentEvent {
 	readonly message: AgentMessage;
 	state: "queued" | "writing" | "parked" | "disposed";
@@ -1973,9 +1988,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#disconnectedMessageCount?: number;
 	/**
 	 * The pause of the transition or manual compaction that runs, until its kept events are written; a disposal
-	 * ends it.
+	 * ends it. Pauses that nest share it ({@link #eventHold}).
 	 */
 	#eventPause?: EventPauseForDispose;
+	/** The keep of the agent's events every live pause shares, until it ends ({@link #pauseAgentEvents}). */
+	#eventHold?: AgentEventHold;
 	#cancelExitRecorder?: () => void;
 	#cancelFatalRecoveryHint?: () => void;
 	#exitRecorded = false;
@@ -11404,11 +11421,47 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * A disposal meanwhile writes them to the journal the transition started on ({@link #eventPause}). A manual
 	 * compaction takes the same pause from before its abort until its pass ends, and releases it as "current": its
 	 * journal does not move, and the kept messages are journaled after any entry it appended.
+	 *
+	 * Pauses nest: a pause taken while another holds (a transition whose abort cancels a manual compaction, a
+	 * compaction a transition's hook starts) joins the keep the first one took ({@link #eventHold}), so each event is
+	 * kept once, and the session stays away from the agent until the last of them releases, in whichever order they
+	 * release. A release while another pause holds ends only its own share: a "current" one leaves what was kept for
+	 * the pauses that remain, whose release decides where it belongs; an "outgoing" one writes what was kept so far to
+	 * the journal the session left, as it would alone. The last release ends the keep as a single pause's does, and a
+	 * disposal meanwhile writes all that is kept to the journal the first pause started on.
 	 */
 	#pauseAgentEvents(): AgentEventPause {
+		const hold = this.#eventHold ?? this.#holdAgentEvents();
+		hold.members++;
+		let released = false;
+		const release = async (
+			destination: "current" | "outgoing",
+			outgoing?: { sessionFile: string | undefined; dropped?: boolean },
+		): Promise<void> => {
+			if (released) return await hold.written();
+			released = true;
+			hold.members--;
+			if (hold.members > 0) {
+				if (destination === "outgoing") await hold.handOff(outgoing);
+				return;
+			}
+			await hold.release(destination, outgoing);
+		};
+		return {
+			drain: () => hold.drain(),
+			release,
+			[Symbol.asyncDispose]: async () => {
+				await release("current");
+			},
+		};
+	}
+
+	/** The keep of the agent's events the first of the pauses that nest takes ({@link #pauseAgentEvents}). */
+	#holdAgentEvents(): AgentEventHold {
 		this.#disconnectFromAgent();
-		// The checkpoint's journal: the one the session holds as the transition starts, before anything moves it.
-		const checkpointJournal = this.#messageWriteOrigin(this.#promptGeneration).journal;
+		// The checkpoint's journal: the one the session holds as the transition starts, before anything moves it. A
+		// hand-off moves it to the journal the session holds then: the one it left has what was kept until then.
+		let checkpointJournal = this.#messageWriteOrigin(this.#promptGeneration).journal;
 		const kept: AgentEvent[] = [];
 		const drainedWrites = new Set<DrainedAgentEvent>();
 		const unsubscribeKeep = this.agent.subscribe(event => {
@@ -11425,6 +11478,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let released = false;
 		/** The write of the kept events, once the pause ended. */
 		let written: Promise<void> = Promise.resolve();
+		/** The writes of {@link AgentEventHold.handOff}, which the keep's end waits for; their refusals go to their release. */
+		let handedOff: Promise<void> = Promise.resolve();
 		// The results of the last reply's calls are recorded (or left out) by the abort's own path, with its checks of
 		// the journal and branch they belong to ({@link #persistToolResultsEndedWhileDisconnected}): not again here.
 		const keptMessages = (): AgentMessage[] =>
@@ -11438,6 +11493,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const end = (disposing = false): AgentMessage[] => {
 			released = true;
 			unsubscribeKeep();
+			if (this.#eventHold === hold) this.#eventHold = undefined;
 			const messages: AgentMessage[] = [];
 			for (const drained of drainedWrites) {
 				if (drained.state === "parked" || (disposing && drained.state === "queued")) {
@@ -11448,6 +11504,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			drainedWrites.clear();
 			return [...messages, ...keptMessages()];
 		};
+		/** What a hand-off writes: the parked drained writes and the kept events, while the keep goes on. */
+		const handedMessages = (): AgentMessage[] => {
+			const messages: AgentMessage[] = [];
+			for (const drained of drainedWrites) {
+				if (drained.state !== "parked") continue;
+				drainedWrites.delete(drained);
+				messages.push(drained.message);
+			}
+			return [...messages, ...keptMessages()];
+		};
 		const forDispose: EventPauseForDispose = {
 			endForDispose: async () => {
 				if (released) {
@@ -11456,7 +11522,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					return;
 				}
 				const messages = end(true);
-				const write = this.#disposePausedWrites(checkpointJournal, messages);
+				const write = Promise.all([handedOff, this.#disposePausedWrites(checkpointJournal, messages)]).then(
+					() => {},
+				);
 				// A release after this waits for the write and does not fail for it: the disposal reports a refused write.
 				written = write.catch(() => {});
 				await write;
@@ -11481,12 +11549,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// that step yet, so they stay kept); the session takes nothing back, and stays unsubscribed.
 			if (this.#isDisposed) return;
 			const messages = end();
-			written = this.#releaseKept(destination, outgoing, checkpointJournal, messages).finally(() => {
-				if (this.#eventPause === forDispose) this.#eventPause = undefined;
-			});
+			written = Promise.all([handedOff, this.#releaseKept(destination, outgoing, checkpointJournal, messages)])
+				.then(() => {})
+				.finally(() => {
+					if (this.#eventPause === forDispose) this.#eventPause = undefined;
+				});
 			await written;
 		};
-		return {
+		const hold: AgentEventHold = {
+			members: 0,
 			drain: () => {
 				// A queued write may still be waiting at disposal or park after later events have arrived.
 				for (const message of keptMessages()) {
@@ -11496,10 +11567,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 			},
 			release,
-			[Symbol.asyncDispose]: async () => {
-				await release("current");
+			handOff: async outgoing => {
+				if (released || this.#isDisposed) return;
+				// The keep goes on (this.#eventHold), so the release's reconnect does nothing ({@link #reconnectToAgent}).
+				const write = this.#releaseKept("outgoing", outgoing, checkpointJournal, handedMessages());
+				checkpointJournal = this.#messageWriteOrigin(this.#promptGeneration).journal;
+				handedOff = Promise.all([handedOff, write.catch(() => {})]).then(() => {});
+				await write;
 			},
+			written: () => written,
 		};
+		this.#eventHold = hold;
+		return hold;
 	}
 
 	/** Where {@link #pauseAgentEvents}'s release puts the messages it kept; see {@link AgentEventPause.release}. */
@@ -12111,6 +12190,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#unsubscribeAgent) return; // Already connected
 		// A disposed session stays unsubscribed: a transition that ends after the disposal reconnects nothing.
 		if (this.#isDisposed) return;
+		// A pause still keeps the agent's events: the session reconnects when its last release ends the keep.
+		if (this.#eventHold) return;
 		this.#disconnectedMessageCount = undefined;
 		this.#settleUnseenToolCalls();
 		this.#unsubscribeAgent = this.agent.subscribe(this.#handleAgentEvent);
