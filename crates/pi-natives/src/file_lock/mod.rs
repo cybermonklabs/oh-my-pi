@@ -37,6 +37,11 @@ fn memory_lock_name(path: &str) -> String {
 	format!("omp-file-lock-{high:016x}{low:016x}")
 }
 
+/// The error a failed claim of `path` reports to JavaScript.
+fn acquire_error(path: &str, error: &io::Error) -> napi::Error {
+	napi::Error::from_reason(format!("Failed to acquire native file lock for {path}: {error}"))
+}
+
 /// Process-owned cross-platform advisory lock.
 ///
 /// `tryAcquire()` is non-blocking; its returned handle reports whether it won
@@ -54,10 +59,18 @@ impl FileLock {
 	/// This is crate-only so native subsystems share the same kernel-backed
 	/// ownership primitive without exposing another JavaScript API.
 	pub(crate) fn try_acquire_path(path: &Path) -> io::Result<Self> {
+		Self::claim_path(path, platform::try_acquire)
+	}
+
+	/// Claim `path` through the platform's `claim` (creating the path or not).
+	fn claim_path(
+		path: &Path,
+		claim: fn(&str) -> io::Result<Option<platform::PlatformFileLock>>,
+	) -> io::Result<Self> {
 		let path = path.to_str().ok_or_else(|| {
 			io::Error::new(io::ErrorKind::InvalidInput, "lock path is not valid UTF-8")
 		})?;
-		let inner = platform::try_acquire(path)?;
+		let inner = claim(path)?;
 		#[cfg(target_os = "linux")]
 		let inner = if inner.is_some() && legacy_abstract::is_bound(path)? {
 			None
@@ -78,12 +91,19 @@ impl FileLock {
 	#[napi(factory)]
 	pub fn try_acquire(path: JsString) -> napi::Result<Self> {
 		let path = js::utf8(path)?;
-		Self::try_acquire_path(Path::new(&*path)).map_err(|error| {
-			napi::Error::from_reason(format!(
-				"Failed to acquire native file lock for {}: {error}",
-				&*path
-			))
-		})
+		Self::try_acquire_path(Path::new(&*path)).map_err(|error| acquire_error(&path, &error))
+	}
+
+	/// Try to acquire `path` without blocking, only when `path` exists. Unlike
+	/// `tryAcquire()`, it never creates `path`: a missing path fails ("No such
+	/// file or directory") and leaves nothing behind. On Unix the lock is
+	/// taken on that file itself, so it can lock a file that exists in a
+	/// directory where no new file can be created.
+	#[napi(factory)]
+	pub fn try_acquire_existing(path: JsString) -> napi::Result<Self> {
+		let path = js::utf8(path)?;
+		Self::claim_path(Path::new(&*path), platform::try_acquire_existing)
+			.map_err(|error| acquire_error(&path, &error))
 	}
 
 	/// Whether any handle, in any process including this one, holds `path`.
@@ -149,7 +169,7 @@ impl Drop for FileLock {
 mod tests {
 	use std::time::{SystemTime, UNIX_EPOCH};
 
-	use super::platform::{is_held, try_acquire};
+	use super::platform::{is_held, try_acquire, try_acquire_existing};
 
 	fn unique_lock_path(label: &str) -> String {
 		let nonce = SystemTime::now()
@@ -175,6 +195,26 @@ mod tests {
 			.expect("reacquire")
 			.expect("probe left the lease free");
 		successor.release().expect("release successor");
+		let _ = std::fs::remove_file(path);
+	}
+
+	#[test]
+	fn an_existing_only_claim_creates_nothing() {
+		let path = unique_lock_path("existing-only");
+		let path = path.as_str();
+		let Err(missing) = try_acquire_existing(path) else {
+			panic!("a missing path is refused");
+		};
+		assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
+		assert!(!std::path::Path::new(path).exists());
+
+		std::fs::write(path, b"journal").expect("write the file");
+		let mut lease = try_acquire_existing(path)
+			.expect("acquire")
+			.expect("free lease");
+		assert!(try_acquire(path).expect("contend").is_none());
+		lease.release().expect("release");
+		assert_eq!(std::fs::read(path).expect("read the file"), b"journal");
 		let _ = std::fs::remove_file(path);
 	}
 

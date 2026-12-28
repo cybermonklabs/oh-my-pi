@@ -68,6 +68,14 @@ function isAbsentPath(p: string): boolean {
 }
 
 /**
+ * Whether a session writer may take the publish lock's OS gate on the journal itself, when the directory refuses
+ * the gate file: where the native lock is a lock on the file and another writer can probe it. Windows gates with a
+ * named mutex, which no directory refuses. Android has no probe, so a writer on the gate file could not see one on
+ * the journal; there the claim fails closed with the directory's own error.
+ */
+const JOURNAL_GATE_PLATFORM = process.platform !== "win32" && process.platform !== "android";
+
+/**
  * Basename of a rewrite staged by {@link sessionStagingPath}; group 1 is the
  * target's basename. A live publish renames it away within milliseconds;
  * `omp gc` reclaims one a killed writer left behind.
@@ -2880,8 +2888,7 @@ export class FileSessionStorage implements SessionStorage {
 			}
 			if (!held) {
 				const gate = this.#tryAcquireOsGate(fpath, gatePath);
-				if (gate.acquired) return gate;
-				gate.release();
+				if (gate) return gate;
 			}
 			if (lastAttempt || (!held && Date.now() >= deadline)) {
 				throw new SessionLockError(fpath, "another writer holds the publish lock");
@@ -2892,7 +2899,7 @@ export class FileSessionStorage implements SessionStorage {
 
 	/**
 	 * One non-blocking claim of the OS gate for `fpath`: its gate file `gatePath` when the directory has or takes
-	 * that file, else the journal itself. The result reports through `acquired` whether the claim won.
+	 * that file, else the journal itself. Returns the won claim, or undefined when the claim did not win.
 	 *
 	 * A directory that refuses this process a new entry (a read-only session directory, as after a delete that the
 	 * directory refused) cannot take a gate file that is absent. A journal that exists there and that this process
@@ -2905,7 +2912,7 @@ export class FileSessionStorage implements SessionStorage {
 	 * code ("Permission denied (os error 13)"), so a caller that tells EACCES or ENOENT apart, or a person reading why
 	 * a delete was refused, would get an unknown failure instead of the directory's.
 	 */
-	#tryAcquireOsGate(fpath: string, gatePath: string): NativeFileLock {
+	#tryAcquireOsGate(fpath: string, gatePath: string): NativeFileLock | undefined {
 		let gate: NativeFileLock;
 		try {
 			gate = NativeFileLock.tryAcquire(gatePath);
@@ -2923,8 +2930,9 @@ export class FileSessionStorage implements SessionStorage {
 			fs.closeSync(fd);
 			throw err;
 		}
-		if (gate.acquired && this.#journalGateHeld(fpath)) gate.release();
-		return gate;
+		if (gate.acquired && !this.#journalGateHeld(fpath)) return gate;
+		gate.release();
+		return undefined;
 	}
 
 	/**
@@ -2932,6 +2940,7 @@ export class FileSessionStorage implements SessionStorage {
 	 * this process may write: the case {@link #tryAcquireOsGate} gates on the journal itself.
 	 */
 	#gateFileRefusedBesideWritableJournal(fpath: string, gatePath: string, openErr: unknown): boolean {
+		if (!JOURNAL_GATE_PLATFORM) return false;
 		if (!hasFsCode(openErr, "EACCES") && !hasFsCode(openErr, "EPERM") && !hasFsCode(openErr, "EROFS")) {
 			return false;
 		}
@@ -2946,27 +2955,46 @@ export class FileSessionStorage implements SessionStorage {
 	}
 
 	/**
-	 * Claim the OS lock on the journal `fpath` itself. The claim gives way, unwon, when the gate file has appeared
-	 * since: the directory takes new entries again, and the next attempt claims the gate file, which every writer
-	 * then shares.
+	 * Claim the OS lock on the journal `fpath` itself. The claim opens the journal without creating it, so a journal
+	 * deleted since {@link #gateFileRefusedBesideWritableJournal} looked refuses the claim and no empty journal takes
+	 * its place. The claim also gives way when the gate file has appeared since: the directory takes new entries
+	 * again, and the next attempt claims the gate file, which every writer then shares. Returns the won claim, or
+	 * undefined.
 	 */
-	#tryAcquireJournalGate(fpath: string, gatePath: string): NativeFileLock {
-		const gate = NativeFileLock.tryAcquire(fpath);
-		if (gate.acquired && !isAbsentPath(gatePath)) gate.release();
-		return gate;
+	#tryAcquireJournalGate(fpath: string, gatePath: string): NativeFileLock | undefined {
+		let gate: NativeFileLock;
+		try {
+			gate = NativeFileLock.tryAcquireExisting(fpath);
+		} catch (err) {
+			// Open the journal as the claim does, never creating it: a refused open fails with its code.
+			let fd: number;
+			try {
+				fd = fs.openSync(fpath, fs.constants.O_RDWR);
+			} catch (openErr) {
+				// Gone since the check: the next attempt meets the directory as it is now.
+				if (isEnoent(openErr)) return undefined;
+				throw toError(openErr);
+			}
+			fs.closeSync(fd);
+			throw err;
+		}
+		if (gate.acquired && isAbsentPath(gatePath)) return gate;
+		gate.release();
+		return undefined;
 	}
 
 	/**
-	 * Whether a writer holds the OS lock on the journal `fpath` itself ({@link #tryAcquireJournalGate}). Windows
-	 * gates with a named mutex, which no directory refuses, so no writer there gates on a journal; Android has no
-	 * probe. A probe that fails reads as free, as the gate-file probe does.
+	 * Whether a writer holds, or may hold, the OS lock on the journal `fpath` itself ({@link #tryAcquireJournalGate}).
+	 * A probe that cannot tell (a journal this process may not read, say) counts as held: the gate-file claim then
+	 * waits for it, and fails closed after the bounded wait, rather than run beside a writer it could not see. A
+	 * missing journal is free: the probe reads no lock on it.
 	 */
 	#journalGateHeld(fpath: string): boolean {
-		if (process.platform === "win32" || process.platform === "android") return false;
+		if (!JOURNAL_GATE_PLATFORM) return false;
 		try {
 			return NativeFileLock.isHeld(fpath);
 		} catch {
-			return false;
+			return true;
 		}
 	}
 

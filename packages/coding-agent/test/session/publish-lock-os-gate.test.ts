@@ -123,10 +123,11 @@ describe("publish lock OS gate", () => {
 });
 
 // A directory that refuses new entries cannot take an absent gate file; the journal there carries the OS gate
-// instead. A permission check means nothing to root, and Windows gates with a named mutex.
-const noDirectoryRefusal = process.platform === "win32" || process.getuid?.() === 0;
+// instead. A permission check means nothing to root. Windows gates with a named mutex, and Android, which has no
+// lock probe, refuses the journal gate.
+const noJournalGate = process.platform === "win32" || process.platform === "android" || process.getuid?.() === 0;
 
-describe.skipIf(noDirectoryRefusal)("publish lock OS gate beside a journal", () => {
+describe.skipIf(noJournalGate)("publish lock OS gate beside a journal", () => {
 	let tempDir: string;
 
 	beforeEach(async () => {
@@ -218,24 +219,144 @@ describe.skipIf(noDirectoryRefusal)("publish lock OS gate beside a journal", () 
 
 	// A writer that took the journal's lock while the directory refused the gate file can still be writing when the
 	// directory takes new entries again; a writer that then creates the gate file must wait for it.
-	it.skipIf(process.platform === "android")(
-		"refuses a writer on a new gate file while another still holds the journal's lock",
-		() => {
+	it("refuses a writer on a new gate file while another still holds the journal's lock", () => {
+		const storage = new FileSessionStorage();
+		const sessionPath = path.join(tempDir, "session.jsonl");
+		fs.writeFileSync(sessionPath, "original\n", { mode: 0o600 });
+		expect(fs.existsSync(gateFileOf(sessionPath))).toBe(false);
+		const first = NativeFileLock.tryAcquire(sessionPath);
+		expect(first.acquired).toBe(true);
+		try {
+			expect(() => storage.writeTextSync(sessionPath, "B-content\n")).toThrow(SessionLockError);
+			expect(fs.existsSync(gateFileOf(sessionPath))).toBe(true);
+		} finally {
+			first.release();
+		}
+		expect(fs.readFileSync(sessionPath, "utf8")).toBe("original\n");
+		storage.writeTextSync(sessionPath, "B-content\n");
+		expect(fs.readFileSync(sessionPath, "utf8")).toBe("B-content\n");
+	});
+
+	// The same, while the title write holds the journal's lock, with a journal other writers can no longer read: the
+	// probe of its lock then fails, and a failed probe must count as held. The readable journal is the control.
+	for (const readable of [true, false]) {
+		it(`refuses a gate-file writer while a title write holds the journal (readable: ${readable})`, async () => {
+			const sessionPath = readOnlyJournal(serializeTitleSlot(before) + body, false);
 			const storage = new FileSessionStorage();
-			const sessionPath = path.join(tempDir, "session.jsonl");
-			fs.writeFileSync(sessionPath, "original\n", { mode: 0o600 });
-			expect(fs.existsSync(gateFileOf(sessionPath))).toBe(false);
-			const first = NativeFileLock.tryAcquire(sessionPath);
-			expect(first.acquired).toBe(true);
-			try {
-				expect(() => storage.writeTextSync(sessionPath, "B-content\n")).toThrow(SessionLockError);
-				expect(fs.existsSync(gateFileOf(sessionPath))).toBe(true);
-			} finally {
-				first.release();
+			const realOpenSync = fs.openSync;
+			const contender: string[] = [];
+			vi.spyOn(fs, "openSync").mockImplementation(((target: fs.PathLike, ...rest: unknown[]) => {
+				const fd: number = Reflect.apply(realOpenSync, fs, [target, ...rest]);
+				if (target !== sessionPath || rest[0] !== "r+") return fd;
+				// The title write holds the journal's lock from here until it closes `fd`.
+				expect(NativeFileLock.isHeld(sessionPath)).toBe(true);
+				fs.chmodSync(tempDir, 0o755);
+				fs.fchmodSync(fd, readable ? 0o600 : 0o200);
+				if (!readable) expect(() => NativeFileLock.isHeld(sessionPath)).toThrow();
+				try {
+					storage.writeTextSync(sessionPath, "contending replacement\n");
+					contender.push("replaced");
+				} catch (err) {
+					contender.push(err instanceof SessionLockError ? "refused" : String(err));
+				} finally {
+					fs.fchmodSync(fd, 0o600);
+				}
+				return fd;
+			}) as typeof fs.openSync);
+			await storage.updateSessionTitle(sessionPath, after);
+			expect(contender).toEqual(["refused"]);
+			expect(fs.readFileSync(sessionPath, "utf8")).toBe(serializeTitleSlot(after) + body);
+		});
+	}
+
+	// Between the check that the journal is writable and the claim of its lock, the directory takes new entries
+	// again and the journal is deleted: the claim must not create an empty journal and write a title into it.
+	it("refuses the journal's lock once the journal is gone, and creates no journal", async () => {
+		const sessionPath = readOnlyJournal(serializeTitleSlot(before) + body, false);
+		const realAccessSync = fs.accessSync;
+		let checked = 0;
+		vi.spyOn(fs, "accessSync").mockImplementation(((target: fs.PathLike, mode?: number) => {
+			Reflect.apply(realAccessSync, fs, [target, mode]);
+			if (target !== sessionPath || mode !== fs.constants.W_OK) return;
+			checked++;
+			fs.chmodSync(tempDir, 0o755);
+			fs.unlinkSync(sessionPath);
+		}) as typeof fs.accessSync);
+		await expect(new FileSessionStorage().updateSessionTitle(sessionPath, after)).rejects.toThrow("ENOENT");
+		expect(checked).toBe(1);
+		expect(fs.existsSync(sessionPath)).toBe(false);
+	});
+
+	/** Counts this writer's claims of the journal's own lock; each claim still runs, after `onClaim`. */
+	function countJournalClaims(sessionPath: string, onClaim?: (count: number) => void): { count: number } {
+		const claims = { count: 0 };
+		const realTryAcquireExisting = NativeFileLock.tryAcquireExisting.bind(NativeFileLock);
+		vi.spyOn(NativeFileLock, "tryAcquireExisting").mockImplementation((target: string) => {
+			if (target === sessionPath) {
+				// Counted apart from the call: `onClaim?.(++count)` skips its argument when `onClaim` is absent.
+				claims.count++;
+				onClaim?.(claims.count);
 			}
-			expect(fs.readFileSync(sessionPath, "utf8")).toBe("original\n");
-			storage.writeTextSync(sessionPath, "B-content\n");
-			expect(fs.readFileSync(sessionPath, "utf8")).toBe("B-content\n");
-		},
-	);
+			return realTryAcquireExisting(target);
+		});
+		return claims;
+	}
+
+	/** The error code a title update fails with, or "resolved". */
+	function titleUpdateOutcome(sessionPath: string): Promise<string> {
+		return new FileSessionStorage().updateSessionTitle(sessionPath, after).then(
+			() => "resolved",
+			(err: unknown) => (err as NodeJS.ErrnoException).code ?? String(err),
+		);
+	}
+
+	// A gate file that exists but that this process cannot open is another writer's gate: a lock on the journal would
+	// not exclude that writer. The claim fails with the gate file's own error and never claims the journal.
+	it("refuses a gate file it cannot open, without claiming the journal", async () => {
+		const sessionPath = readOnlyJournal(serializeTitleSlot(before) + body, true);
+		fs.chmodSync(gateFileOf(sessionPath), 0o000);
+		const claims = countJournalClaims(sessionPath);
+		const code = await titleUpdateOutcome(sessionPath);
+		expect({ code, journalClaims: claims.count }).toEqual({ code: "EACCES", journalClaims: 0 });
+		expect(fs.readFileSync(sessionPath, "utf8")).toBe(serializeTitleSlot(before) + body);
+	});
+
+	// A journal this process may not write gets no journal claim either: the gate file's own error comes back.
+	it("refuses beside a journal it may not write, without claiming the journal", async () => {
+		const sessionPath = readOnlyJournal(serializeTitleSlot(before) + body, false);
+		fs.chmodSync(sessionPath, 0o400);
+		const claims = countJournalClaims(sessionPath);
+		const code = await titleUpdateOutcome(sessionPath);
+		expect({ code, journalClaims: claims.count }).toEqual({ code: "EACCES", journalClaims: 0 });
+		expect(fs.readFileSync(sessionPath, "utf8")).toBe(serializeTitleSlot(before) + body);
+	});
+
+	// The gate file appears while this writer claims the journal (the directory takes new entries again, and another
+	// writer made it): the journal claim gives way, and the write then runs under the gate file alone.
+	it("gives way on the journal when the gate file appears during the journal claim", async () => {
+		const sessionPath = readOnlyJournal(serializeTitleSlot(before) + body, false);
+		const gatePath = gateFileOf(sessionPath);
+		const claims = countJournalClaims(sessionPath, count => {
+			if (count !== 1) return;
+			fs.chmodSync(tempDir, 0o755);
+			fs.writeFileSync(gatePath, "", { mode: 0o600 });
+		});
+		const realOpenSync = fs.openSync;
+		const seen: Array<{ gateFree: boolean; journalFree: boolean }> = [];
+		vi.spyOn(fs, "openSync").mockImplementation(((target: fs.PathLike, ...rest: unknown[]) => {
+			if (target === sessionPath && rest[0] === "r+") {
+				// Which lock the title write holds: a competitor tries each one.
+				const gate = NativeFileLock.tryAcquire(gatePath);
+				const journal = NativeFileLock.tryAcquire(sessionPath);
+				seen.push({ gateFree: gate.acquired, journalFree: journal.acquired });
+				gate.release();
+				journal.release();
+			}
+			return Reflect.apply(realOpenSync, fs, [target, ...rest]);
+		}) as typeof fs.openSync);
+		await new FileSessionStorage().updateSessionTitle(sessionPath, after);
+		expect(claims.count).toBe(1);
+		expect(seen).toEqual([{ gateFree: false, journalFree: true }]);
+		expect(fs.readFileSync(sessionPath, "utf8")).toBe(serializeTitleSlot(after) + body);
+	});
 });
