@@ -2035,7 +2035,11 @@ async function restoreSnapcompactFrames(entries: readonly FileEntry[], blobStore
  * landed) is queued for the tier, so it lands before the session's next
  * transcript write, and each row whose bytes do not hash to its key is
  * rewritten from this machine's bytes; the tier stores no bytes that do not
- * hash to their key, whichever of the two hands them over. With
+ * hash to their key, whichever of the two hands them over. Each blob
+ * queued lands in the turn of the session at `writeBackPath` (see
+ * `SessionBlobTier.store`), one at a time with that session's other image
+ * writes: `sessionPath` unless the caller names the transcript whose write
+ * will name the blobs, and with neither, in the turn of no session's. With
  * `sessionPath` too, the session at that path then gets its reference rows
  * for every blob it names that the tier holds, so another session's delete
  * keeps them (a session written before the tier has none). Snapcompact frames
@@ -2049,6 +2053,7 @@ async function restoreTierBlobs(
 	writeBack: boolean,
 	sessionPath?: string,
 	collected?: ReadonlyMap<string, string | undefined>,
+	writeBackPath = sessionPath,
 ): Promise<boolean> {
 	const tier = blobStore.tier;
 	if (!tier) return false;
@@ -2072,7 +2077,7 @@ async function restoreTierBlobs(
 			if (!writeBack) continue;
 			const data = await blobStore.get(hash);
 			if (!data) continue;
-			tier.store(hash, data, mimeType);
+			tier.store(hash, data, mimeType, writeBackPath);
 			named.push(hash);
 			writtenBack++;
 		}
@@ -2126,6 +2131,11 @@ async function restoreTierBlobs(
  * `transcript`, every entry of the session with `entries` among them (a
  * streamed load's cold entries too), is where the active snapcompact archive
  * is found; only `entries` are walked for references.
+ *
+ * `writeBackPath` is the transcript whose next write names the blobs written
+ * back, when that is not `sessionPath`: a fork's file, or the session that
+ * takes in another writer's entries. They land in that session's turn, and
+ * that write, not this call, gives them their reference rows.
  */
 export async function resolveBlobRefsInEntries(
 	entries: FileEntry[],
@@ -2134,10 +2144,11 @@ export async function resolveBlobRefsInEntries(
 	options?: {
 		collected?: ReadonlyMap<string, string | undefined>;
 		transcript?: readonly FileEntry[];
+		writeBackPath?: string;
 	},
 ): Promise<void> {
 	const sessionEntries = entriesForBlobResolution(entries);
-	await restoreTierBlobs(sessionEntries, blobStore, true, sessionPath, options?.collected);
+	await restoreTierBlobs(sessionEntries, blobStore, true, sessionPath, options?.collected, options?.writeBackPath);
 	await resolveBlobRefs(sessionEntries, blobStore);
 	await restoreSnapcompactFrames(options?.transcript ?? sessionEntries, blobStore);
 }

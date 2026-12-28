@@ -510,25 +510,27 @@ export interface GatedClient {
  * `client`, whose transactions (on PostgreSQL, its reserved connections)
  * pause right after (or, with `when: "before"`, right before) the statement
  * `pause` matches, until the test opens the gate: so a write transaction
- * stays open with the test choosing how long.
+ * stays open with the test choosing how long. A function `pause` sees the
+ * statement's values too, so one row's insert can be held and another's not.
  */
 export function gatedClient(
 	client: SqlSessionStorageClient,
-	pause: RegExp,
+	pause: RegExp | ((query: string, values: unknown[] | undefined) => boolean),
 	when: "before" | "after" = "after",
 ): GatedClient {
 	let gate: PromiseWithResolvers<void> | undefined;
 	let reached = Promise.withResolvers<void>();
-	const hold = async (query: string): Promise<void> => {
-		if (!gate || !pause.test(query)) return;
+	const matches = typeof pause === "function" ? pause : (query: string) => pause.test(query);
+	const hold = async (query: string, values: unknown[] | undefined): Promise<void> => {
+		if (!gate || !matches(query, values)) return;
 		reached.resolve();
 		await gate.promise;
 	};
 	const gated = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
 		async unsafe(query, values) {
-			if (when === "before") await hold(query);
+			if (when === "before") await hold(query, values);
 			const result = await executor.unsafe(query, values);
-			if (when === "after") await hold(query);
+			if (when === "after") await hold(query, values);
 			return result;
 		},
 	});

@@ -9,13 +9,18 @@ import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { SessionManager, type SessionPersistenceNotice } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { SessionAcquireOptions, SessionStorageWriter } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import type { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import type {
+	SqlSessionStorage,
+	SqlSessionStorageClient,
+	SqlSessionStorageTransaction,
+} from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import {
 	LEASE_BACKENDS,
 	type LeaseDb,
 	LeaseProcess,
 	openLeaseDb,
 	ROW_LEASE_BACKENDS,
+	reserveWrapped,
 	transcript,
 	until,
 } from "./sql-session-lease-fixture";
@@ -95,6 +100,44 @@ function orderedClaims(
 			};
 		},
 	});
+}
+
+/**
+ * The first statement of a claim's lease release that touches the lease row (not a sweep's, not a write's fence),
+ * whatever the dialect quotes its table and placeholders: on MySQL and MariaDB its `FOR UPDATE NOWAIT` lock, on
+ * PostgreSQL its delete.
+ */
+const LEASE_RELEASE =
+	/^(?:DELETE FROM \S+ WHERE session_id = \S+ AND holder = \S+|SELECT holder FROM \S+ WHERE session_id = \S+ AND holder = \S+ FOR UPDATE NOWAIT)$/;
+/** How long each lease release waits before that statement: once, inside the release's own bound (2 s and a grace). */
+const RELEASE_HOLD_MS = 1500;
+
+/**
+ * `client`, whose lease releases wait {@link RELEASE_HOLD_MS} before they touch the lease row, holding no lock of it
+ * meanwhile: a release a switch does not wait for is still in flight when the switch returns, as on a busy store.
+ */
+function slowLeaseReleases(client: SqlSessionStorageClient): SqlSessionStorageClient {
+	const slow = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => {
+		// Once per transaction: a reserved connection runs one transaction after another.
+		let held = false;
+		return {
+			async unsafe(query, values) {
+				if (/^(?:BEGIN|START TRANSACTION|COMMIT|ROLLBACK)\b/i.test(query)) held = false;
+				else if (!held && LEASE_RELEASE.test(query)) {
+					held = true;
+					await Bun.sleep(RELEASE_HOLD_MS);
+				}
+				return executor.unsafe(query, values);
+			},
+		};
+	};
+	return {
+		options: client.options,
+		unsafe: (query, values) => client.unsafe(query, values),
+		transaction: callback => client.transaction(transaction => callback(slow(transaction))),
+		end: () => client.end?.() ?? Promise.resolve(),
+		...reserveWrapped(client, slow),
+	};
 }
 
 /**
@@ -481,7 +524,9 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			// nowhere) or records only what it read before the load: the fork, where the work now is, is never recorded
 			// as left, and its claim stays held by this manager.
 			await using db = await openLeaseDb(adapter, url ?? "");
-			const base = await db.open({ lease: STILL });
+			// Each lease release is held before its delete, so the fork's release is still in flight when a switch that
+			// does not wait for it returns: else the release, one statement, wins the race by itself.
+			const base = await db.open({ lease: STILL, wrap: slowLeaseReleases });
 			const parentId = Bun.randomUUIDv7();
 			const parent = fileOf(db, parentId);
 			const targetId = Bun.randomUUIDv7();

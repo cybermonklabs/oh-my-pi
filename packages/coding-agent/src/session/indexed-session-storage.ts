@@ -1431,12 +1431,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		// asynchronous write that took its place in the path's write order. An operation on a path runs after
 		// the ones queued on it before, so the last one queued settles last. With many sessions writing to one
 		// store, a moment with no write in flight on any path need not come, so other paths are not waited for.
-		for (;;) {
-			const queued = this.#pathPending.get(path);
-			const ordered = this.#asyncWriteTail.get(path);
-			if (queued === undefined && ordered === undefined) break;
-			await Promise.allSettled([queued, ordered]);
-		}
+		await this._settlePath(path);
 		const own = this.#drainErrors.get(path);
 		this.#drainErrors.delete(path);
 		const unconfirmed = this.#unconfirmedFailure;
@@ -1452,6 +1447,29 @@ export class IndexedSessionStorage implements SessionStorage {
 
 	ensureDirSync(_dir: string): void {
 		// Indexed backends are flat: directories are derived from key prefixes.
+	}
+
+	/**
+	 * Wait until `path` has no backend operation queued and no asynchronous write holding a place in its write
+	 * order; an operation queued meanwhile is waited for too. Reports no failure: that stays for the path's drain.
+	 */
+	protected async _settlePath(path: string): Promise<void> {
+		for (;;) {
+			const queued = this.#pathPending.get(path);
+			const ordered = this.#asyncWriteTail.get(path);
+			if (queued === undefined && ordered === undefined) return;
+			await Promise.allSettled([queued, ordered]);
+		}
+	}
+
+	/** Wait for what is queued on `path` now, not for an operation queued after this call. Reports no failure. */
+	protected async _settleQueuedNow(path: string): Promise<void> {
+		await Promise.allSettled([this.#pathPending.get(path), this.#asyncWriteTail.get(path)]);
+	}
+
+	/** The paths with a backend operation queued or an asynchronous write holding a place in their write order. */
+	protected _pathsWithQueuedWrites(): string[] {
+		return [...new Set([...this.#pathPending.keys(), ...this.#asyncWriteTail.keys()])];
 	}
 
 	existsSync(path: string): boolean {

@@ -22,10 +22,14 @@ class PathFailingBackend implements SessionStorageBackend {
 	failing: string | undefined;
 	/** Writes it failed. */
 	refused = 0;
-	/** Appends to this path wait until {@link release}. */
+	/** Appends to this path wait until {@link release}; with {@link holdsFull}, its whole-body writes too. */
 	held: string | undefined;
-	/** Appends to `held` waiting now. */
+	/** Whether a whole-body write to {@link held} waits as an append to it does. */
+	holdsFull = false;
+	/** Writes to `held` waiting now. */
 	holding = 0;
+	/** Whole-body writes to `held` that waited. */
+	heldFulls = 0;
 	readonly #gate = Promise.withResolvers<void>();
 	readonly files = new Map<string, string>();
 
@@ -59,6 +63,12 @@ class PathFailingBackend implements SessionStorageBackend {
 	}
 
 	async writeFull(path: string, content: string): Promise<void> {
+		if (this.holdsFull && path === this.held) {
+			this.holding++;
+			this.heldFulls++;
+			await this.#gate.promise;
+			this.holding--;
+		}
 		this.#write(path);
 		this.files.set(path, content);
 	}
@@ -254,5 +264,177 @@ describe("IndexedSessionStorage.drain of one path", () => {
 		expect([...settled].sort()).toEqual(["a", "all", "b"]);
 		expect(backend.files.get(a)).toBe("a\na, later\n");
 		expect(backend.files.get(b)).toBe("b\nb, held\n");
+	});
+
+	it("a session's flush returns while another session of the store has an append on the wire", async () => {
+		// If this regresses, a session's flush waits until no session of the store has a write in flight. A
+		// compaction awaits one (its entry patch flushes): on 2026-12-28 the LEGION daemon's compaction waited 48
+		// minutes for that moment among about 70 sessions writing to one SQL store.
+		const { backend, storage } = await indexedStore();
+		const child = await SessionManager.open("/sessions/parent/Child.jsonl", undefined, storage, {
+			initialCwd: "/cwd",
+		});
+		child.appendMessage(assistant("the child's first answer"));
+		await child.flush();
+		const childFile = child.getSessionFile() as string;
+		backend.held = childFile;
+		child.appendMessage(assistant("the child's answer still on the wire"));
+		await until(() => backend.holding > 0, "the child's append reaching the backend");
+
+		const parent = SessionManager.create("/cwd", "/sessions/main", storage);
+		parent.appendMessage({ role: "user", content: "the parent's question", timestamp: Date.now() });
+		parent.appendMessage(assistant("the parent's answer"));
+		let flushed = false;
+		const flush = parent.flush().then(() => {
+			flushed = true;
+		});
+		try {
+			await until(() => flushed, "the parent's flush while the child's append is on the wire");
+			expect(backend.holding).toBe(1);
+		} finally {
+			backend.release();
+			await flush;
+			await child.flush();
+		}
+		expect(backend.files.get(parent.getSessionFile() as string)).toContain("the parent's answer");
+		expect(backend.files.get(childFile)).toContain("the child's answer still on the wire");
+	});
+
+	it("a close after dropSession returns while another session of the store has an append on the wire", async () => {
+		// If this regresses, a manager whose current file dropSession deleted drains the whole store when it closes, and
+		// waits for every other session's writes as the drain of every path does.
+		const { backend, storage } = await indexedStore();
+		const other = "/sessions/other.jsonl";
+		await storage.writeTextAtomic(other, "other\n");
+		const dropped = SessionManager.create("/cwd", "/sessions/main", storage);
+		dropped.appendMessage({ role: "user", content: "a question", timestamp: Date.now() });
+		dropped.appendMessage(assistant("an answer"));
+		await dropped.flush();
+		const droppedFile = dropped.getSessionFile() as string;
+		await dropped.dropSession(droppedFile);
+		expect(dropped.getSessionFile()).toBeUndefined();
+
+		backend.held = other;
+		storage.openWriter(other).appendSync?.("other, held\n");
+		await until(() => backend.holding > 0, "the other session's append reaching the backend");
+		let closed = false;
+		const close = dropped.close().then(() => {
+			closed = true;
+		});
+		try {
+			await until(() => closed, "the dropped session's close while another session's append is on the wire");
+		} finally {
+			backend.release();
+			await close;
+		}
+		expect(backend.files.get(other)).toBe("other\nother, held\n");
+	});
+
+	it("a switch returns while another session of the store has an append on the wire", async () => {
+		// If this regresses, a session switch waits for every path of the store before it returns, so a switch on a busy
+		// store waits on writes that are not its own.
+		const { backend, storage } = await indexedStore();
+		const other = "/sessions/other.jsonl";
+		await storage.writeTextAtomic(other, "other\n");
+		const target = SessionManager.create("/cwd", "/sessions/target", storage);
+		target.appendMessage({ role: "user", content: "the target's question", timestamp: Date.now() });
+		target.appendMessage(assistant("the target's answer"));
+		await target.flush();
+		const targetFile = target.getSessionFile() as string;
+		await target.close();
+		const manager = SessionManager.create("/cwd", "/sessions/main", storage);
+		manager.appendMessage({ role: "user", content: "a question", timestamp: Date.now() });
+		manager.appendMessage(assistant("an answer"));
+		await manager.flush();
+
+		backend.held = other;
+		storage.openWriter(other).appendSync?.("other, held\n");
+		await until(() => backend.holding > 0, "the other session's append reaching the backend");
+		let switched = false;
+		const switching = manager.setSessionFile(targetFile).then(() => {
+			switched = true;
+		});
+		try {
+			await until(() => switched, "the switch while another session's append is on the wire");
+		} finally {
+			backend.release();
+			await switching;
+		}
+		expect(manager.getSessionFile()).toBe(targetFile);
+		await manager.close();
+	});
+
+	it("a close after createBranchedSession waits for the append to the file the branch left", async () => {
+		// If this regresses, a close after a branch drains the branch's file alone: an append to the file the manager
+		// branched from is still on the wire when the close returns, and an exit right after the close ends it there.
+		const { backend, storage } = await indexedStore();
+		const manager = SessionManager.create("/cwd", "/sessions/main", storage);
+		manager.appendMessage({ role: "user", content: "a question", timestamp: Date.now() });
+		manager.appendMessage(assistant("an answer"));
+		await manager.flush();
+		const source = manager.getSessionFile() as string;
+		backend.held = source;
+		manager.appendMessage(assistant("the answer still on the wire"));
+		await until(() => backend.holding > 0, "the append to the source reaching the backend");
+		const branch = manager.createBranchedSession(manager.getLeafId() as string);
+		let closed = false;
+		const close = manager.close().then(() => {
+			closed = true;
+		});
+		let closedWhileHeld = true;
+		try {
+			closedWhileHeld = await until(() => closed, "the close while the append to the source is on the wire").then(
+				() => true,
+				() => false,
+			);
+		} finally {
+			backend.release();
+			await close;
+		}
+		expect({
+			branched: branch !== undefined && branch !== source,
+			closedWhileHeld,
+			stored: backend.files.get(source)?.includes("the answer still on the wire"),
+		}).toEqual({ branched: true, closedWhileHeld: false, stored: true });
+	});
+
+	it("a close after createBranchedSession waits for the whole-body write of the file the branch left", async () => {
+		// The append above reaches the close through the manager's record of appends in flight. A republished whole
+		// body is another write of that file: if this regresses, a close after a branch returns while the body of the
+		// file the branch left is on the wire, and an exit right after the close ends it there.
+		const { backend, storage } = await indexedStore();
+		const manager = SessionManager.create("/cwd", "/sessions/main", storage);
+		manager.appendMessage({ role: "user", content: "a question", timestamp: Date.now() });
+		manager.appendMessage(assistant("an answer the republished body carries"));
+		await manager.flush();
+		const source = manager.getSessionFile() as string;
+		backend.held = source;
+		backend.holdsFull = true;
+		const rewriting = manager.rewriteEntries().catch(() => undefined);
+		await until(() => backend.holding > 0, "the whole-body write of the source reaching the backend");
+		const branch = manager.createBranchedSession(manager.getLeafId() as string);
+		let closed = false;
+		const close = manager.close().then(() => {
+			closed = true;
+		});
+		let closedWhileHeld = true;
+		try {
+			closedWhileHeld = await until(
+				() => closed,
+				"the close while the whole-body write of the source is on the wire",
+			).then(
+				() => true,
+				() => false,
+			);
+		} finally {
+			backend.release();
+			await Promise.all([close, rewriting]);
+		}
+		expect({
+			branched: branch !== undefined && branch !== source,
+			heldWholeWrites: backend.heldFulls > 0,
+			closedWhileHeld,
+			stored: backend.files.get(source)?.includes("an answer the republished body carries"),
+		}).toEqual({ branched: true, heldWholeWrites: true, closedWhileHeld: false, stored: true });
 	});
 });

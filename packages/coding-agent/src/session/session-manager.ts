@@ -1885,6 +1885,12 @@ interface TranscriptLoadOptions {
 	throwIfMissing?: boolean;
 	fork?: ForkEntryOptions;
 	/**
+	 * The fork's file, when the caller of {@link SessionManager.forkFrom} named it: the images the load writes back
+	 * to the store's tier land in that session's turn, since the fork's first write names them. A fork named only
+	 * after its load writes them back in the turn of no session's.
+	 */
+	forkFile?: string;
+	/**
 	 * The transcript already read whole (a small file `probeSessionFile` loaded, right after it read the path by its
 	 * key): visited instead of reading it again.
 	 */
@@ -2917,6 +2923,11 @@ export class SessionManager {
 	/** The entries of `ids` from this manager's index, for a reducer state that names them ({@link readReducer}). */
 	readonly #readEntries: SessionEntryReader = ids => ids.map(id => this.#index.get(id));
 	#sessionFile: string | undefined;
+	/**
+	 * The file {@link dropSession} deleted while it was current ({@link #endDroppedSessionFile}): a close after the
+	 * drop drains that path, its delete and its claim's release, not every path of the store.
+	 */
+	#droppedSessionFile: string | undefined;
 	#header!: SessionHeader;
 	#titleUpdatedAt = "";
 	#hasTitleSlot = true;
@@ -3414,8 +3425,9 @@ export class SessionManager {
 		this.#persist = persist;
 		this.#storage = storage;
 		// A storage that keeps blobs beside the local store (SQL) gets each one a session
-		// persists and cannot draw again, landed before the transcript write that names it.
-		this.#blobs = new BlobStore(getBlobsDir(), storage.blobTier);
+		// persists and cannot draw again, landed before the transcript write that names it,
+		// in this session's turn: the file it writes now.
+		this.#blobs = new BlobStore(getBlobsDir(), storage.blobTier, () => this.#sessionFile);
 		this.#coldStoreEnabled = coldStore;
 
 		if (persist && sessionDir) {
@@ -3780,6 +3792,25 @@ export class SessionManager {
 	/** The lease this session is written under: its parent session's for a subagent transcript (see `sessionLeaseId`). */
 	#leaseId(): string {
 		return (this.#sessionFile && sessionLeaseId(this.#sessionFile)) || this.#sessionId;
+	}
+
+	/** The path a close drains: the current file, else the one {@link dropSession} deleted while it was current. */
+	#closingPath(): string | undefined {
+		return this.#sessionFile ?? this.#droppedSessionFile;
+	}
+
+	/**
+	 * Every path a close drains: {@link #closingPath}, and each session this manager left whose writes no switch
+	 * drained (a branch: see {@link createBranchedSession}). A write queued on a file this manager left is this
+	 * manager's own, and nothing else waits for it, so a close that drained the current file alone could return
+	 * while it was still on the wire.
+	 */
+	#closingPaths(): string[] {
+		const paths = new Set<string>();
+		const closing = this.#closingPath();
+		if (closing) paths.add(closing);
+		for (const left of this.#leftSessions.values()) paths.add(left.file);
+		return [...paths];
 	}
 
 	/** Whether this manager owes a move off the file it has now ({@link #moveOffOwed}). */
@@ -4287,7 +4318,7 @@ export class SessionManager {
 	async #rejectIfStopLeftEntriesUnsaved(): Promise<void> {
 		const stop = this.#exclusiveStop;
 		if (!stop) return;
-		await this.#storage.drain(this.#sessionFile).catch(() => undefined);
+		await this.#storage.drain(this.#closingPath()).catch(() => undefined);
 		await Promise.all(this.#pendingAppendConfirmations);
 		if (!this.#stopLeftEntriesUnsaved(stop)) return;
 		await stop.announced;
@@ -4836,7 +4867,9 @@ export class SessionManager {
 			const found = scan.found();
 			this.#unreadJournal = undefined;
 			if (!found) return this.#moveOffSessionFile("replaced");
-			await resolveBlobRefsInEntries([...found.foreign, ...(found.edited ?? [])], this.#blobs);
+			// The images it writes back land in the turn of this session, whose next write names them.
+			const foreign = [...found.foreign, ...(found.edited ?? [])];
+			await resolveBlobRefsInEntries(foreign, this.#blobs, undefined, { writeBackPath: sessionFile });
 			if (this.#diskEpoch !== epoch || this.#sessionFile !== sessionFile) return this.#sessionFile;
 			// An append during the await may have moved the frontier past what was read; the retry republishes.
 			this.#adoptForeignEntries({ ...found, extendsFrontier: false }, scan.bytes());
@@ -5024,7 +5057,11 @@ export class SessionManager {
 			return this.#oweForkReconcile(readError);
 		}
 		const found = scan.found();
-		if (found) await resolveBlobRefsInEntries([...found.foreign, ...(found.edited ?? [])], this.#blobs);
+		if (found) {
+			// The images it writes back land in the turn of the sibling, whose next write names them.
+			const foreign = [...found.foreign, ...(found.edited ?? [])];
+			await resolveBlobRefsInEntries(foreign, this.#blobs, undefined, { writeBackPath: sessionFile });
+		}
 		// The read and the blob resolution both yield, and a new session (`newSession()` and the resets behind it)
 		// can land in either: the records this read found belong to the transcript that owed the debt, and that
 		// transcript is no longer the one this manager holds. Ask again, at the moment of applying.
@@ -8087,10 +8124,19 @@ export class SessionManager {
 	): Promise<void> {
 		if (this.#exclusiveStop) await this.#refuseSwitchAfterStop(this.#exclusiveStop);
 		const previousSessionFile = this.#sessionFile;
+		const leftMark = this.#leftSessionsMark;
 		const switched: { left?: { id: string; file: string } } = {};
 		await this.#setSessionFileClaiming(sessionFile, options?.claim, switched);
 		const left = switched.left;
 		if (left && this.#sessionId !== left.id) this.#recordLeftSession(left.id, left.file);
+		// The paths this switch left settle before it returns: the session left and each sibling or fork a move off it
+		// made, their writes and the releases of the claims that fence them. A drain of one path waits for that path
+		// alone, so the drains of this manager's current file during the switch no longer cover them; no other
+		// session's writes are waited for.
+		const leftPaths = new Set(this.getLeftSessions(leftMark).map(entry => entry.file));
+		if (previousSessionFile !== undefined && previousSessionFile !== this.#sessionFile)
+			leftPaths.add(previousSessionFile);
+		for (const file of leftPaths) await this.#storage.drain(file).catch(() => undefined);
 		this.#notifySessionFileChanged(previousSessionFile);
 	}
 
@@ -9190,14 +9236,15 @@ export class SessionManager {
 			// whole, which goes back with the values it now holds.
 			if (boundary) convertColdEntries(entries, boundary, openStore, { paced: true });
 			// The blobs this session names get its reference rows, so another session's delete keeps them: those
-			// of every entry the stream read (`named`), the ones now cold included. A fork's come with its own write.
+			// of every entry the stream read (`named`), the ones now cold included. A fork's come with its own write,
+			// and the images it writes back land in the fork's turn when its caller named its file.
 			// The active snapcompact compaction is looked up among every entry, since a cold entry (a patch record)
 			// can lie on its branch, by tree fields a cold entry keeps; only the whole entries are walked for blobs.
 			await resolveBlobRefsInEntries(
 				entries.filter(entry => !isColdEntry(entry)),
 				this.#blobs,
 				fork ? undefined : filePath,
-				{ collected: named, transcript: entries },
+				{ collected: named, transcript: entries, writeBackPath: options.forkFile },
 			);
 			if (intake.store && !entries.some(isColdEntry)) {
 				intake.store.close();
@@ -9425,6 +9472,7 @@ export class SessionManager {
 	#endDroppedSessionFile(sessionFile: string): void {
 		if (this.#sessionFile !== sessionFile) return;
 		this.#dropStartedSessionFile();
+		this.#droppedSessionFile = sessionFile;
 		this.#sessionFile = undefined;
 		this.#durable = undefined;
 		this.#refusedSessionSwitch = undefined;
@@ -10505,7 +10553,7 @@ export class SessionManager {
 			// SQL storage deletes its lease row after the release, giving up after
 			// 2 s; waiting for it lets a clean exit free the session at once. The
 			// release reports its own failure, and every write settled above.
-			await this.#storage.drain(this.#sessionFile).catch(() => undefined);
+			for (const path of this.#closingPaths()) await this.#storage.drain(path).catch(() => undefined);
 			this.#forgetMoveOffs();
 			// The journal's last write (and its spend summary) has landed or failed: a reader may read its summary
 			// now. A held transcript settles when it is sent or dropped (see #heldSent, #dropHeld).
@@ -11159,7 +11207,7 @@ export class SessionManager {
 		// tail) to become durable so a graceful shutdown does not exit while
 		// a fire-and-forget publish is still on the wire.
 		await this.#scheduleDiskWork(async () => {
-			await this.#storage.drain(this.#sessionFile);
+			for (const path of this.#closingPaths()) await this.#storage.drain(path);
 		}).catch(() => undefined);
 		await Promise.all(this.#pendingAppendConfirmations);
 		// A parent follow publishes this transcript in the parent's sibling before the claim goes.
@@ -11172,7 +11220,7 @@ export class SessionManager {
 			await this.#queuedConflictRecovery;
 			await this.#pendingWholeRewrite;
 			await this.#scheduleDiskWork(async () => {
-				await this.#storage.drain(this.#sessionFile);
+				await this.#storage.drain(this.#closingPath());
 			}).catch(() => undefined);
 		}
 		// A deferring backend rejected an append while closing: append the
@@ -14067,6 +14115,7 @@ export class SessionManager {
 			loaded = await manager.#loadTranscript(sourcePath, {
 				throwIfMissing: true,
 				fork: { resetInheritedCost: options?.resetInheritedCost, seance: options?.seance },
+				forkFile: options?.sessionFile,
 			});
 		} catch (err) {
 			if (isEnoent(err) || isEnotdir(err)) throw new ForkSourceNotFoundError(sourcePath);

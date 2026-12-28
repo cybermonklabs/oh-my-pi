@@ -4045,6 +4045,13 @@ function appendedHead(lines: readonly string[]): string {
 }
 
 /**
+ * How a store waits for its queued writes under a claim: the writes queued on `paths`, and every write queued on a
+ * key `fenced` says the claim's lease fences, until a scan finds none queued. `quiet` runs in the turn of that scan,
+ * so the caller can give the claim up before any later write is queued against it.
+ */
+type ClaimSettle = (paths: readonly string[], fenced?: (file: string) => boolean, quiet?: () => void) => Promise<void>;
+
+/**
  * SQL-backed implementation of {@link SessionStorage} using `bun:sql`. Each
  * session JSONL file is a row of the session table keyed by `path`, holding
  * its metadata (`byte_len`, `mtime_ms`, title fields), plus rows of
@@ -4102,9 +4109,23 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 		backend.awaitOpen(() => this.pendingOpen());
 		if (!backend.claims) return;
 		backend.onPathUnclaimed(file => this._evictReleasedPath(file));
-		// The last release of a claim waits for this store's queued writes under it.
-		const settle = (paths: readonly string[]) =>
-			Promise.all(paths.map(file => this.confirmWrites(file).catch(() => undefined))).then(() => undefined);
+		// The last release of a claim waits for this store's queued writes under it: on the claim's own paths, and on
+		// every key its lease fences without naming it, as a subagent transcript under the session's artifacts directory
+		// (see #fencesOf). The lease row goes after them, so none of them meets a lease another store took meanwhile.
+		const settle: ClaimSettle = async (paths, fenced, quiet) => {
+			const waitsFor = fenced ?? ((file: string) => paths.includes(file));
+			for (;;) {
+				const queued = this._pathsWithQueuedWrites().filter(waitsFor);
+				if (queued.length === 0) {
+					// In the turn of the scan that found nothing queued: a write queued after this no longer meets the claim.
+					quiet?.();
+					return;
+				}
+				// What is queued now, then a new scan: a write queued meanwhile is waited for only while `fenced` still
+				// counts it, so a claim revived during the wait ends it.
+				await Promise.all(queued.map(file => this._settleQueuedNow(file)));
+			}
+		};
 		backend.bindExitSettle(settle);
 		const releaser = (claim: LeaseClaim, file: string, onLost: (() => void) | undefined): (() => void) => {
 			let released = false;
@@ -4246,18 +4267,28 @@ export class SqlSessionStorage extends IndexedSessionStorage {
  * waits for none. A blob write is tried {@link BLOB_WRITE_ATTEMPTS} times. A
  * blob write that still fails stays queued and fails the transcript writes
  * naming it, which the session reports as a persistence error, and the next
- * such write tries it again. Each land is one pass over the queued blobs,
- * one write after another, so a burst of images holds one connection at a
- * time; a blob that fails does not stop the others, but an error whose
- * repairs are spent ({@link SqlSessionStorageBackend.repairsSpent}) fails
- * its blob at once and ends the pass: each queued blob the pass did not try
- * fails with that error as its cause and stays queued.
+ * such write tries it again. Each land is one pass over the queued blobs
+ * it names, one write after another. The lands of one session run one
+ * after another (see {@link SqlSessionStorageBackend.blobOrder}): the land
+ * {@link store} starts for each image it is handed with that session's
+ * path, and the lands of the transcript writes of its file and artifacts.
+ * So do the lands of no session's ({@link store}'s start of an image handed
+ * with no path, and a drain of the whole store). A burst of one session's
+ * images holds one connection at a time.
+ * A land does not wait for another session's lands: only for a write that
+ * another land has in flight of a blob this land names, which it then tries
+ * itself when that write did not land it. A blob that fails does not stop
+ * the others, but an error whose repairs are spent ({@link
+ * SqlSessionStorageBackend.repairsSpent}) fails its blob at once and ends
+ * the pass: each queued blob the pass did not try fails with that error as
+ * its cause and stays queued.
  *
  * So on PostgreSQL connections no transaction can repair, each land makes at
  * most r = {@link PG_REPAIR_RETRIES} + 1 attempts and closes as many
  * connections. A transcript write that names n newly stored images meets at
- * most n + 1 lands (each image's own, which {@link store} starts, and the
- * write's), so it closes at most r(n + 1); one whose transaction then finds
+ * most n + 1 lands that try them (each image's own, which {@link store}
+ * starts, and the write's; another write that names one of them meanwhile
+ * adds its own), so it closes at most r(n + 1); one whose transaction then finds
  * k of the blobs it names gone meets at most k + 1 more, which land them
  * again ({@link reland}). A session open that writes m images back to the
  * table (`restoreTierBlobs` in session-loader.ts) meets at most m + 1 lands
@@ -4283,17 +4314,23 @@ class SqlBlobTier implements SessionBlobTier {
 	readonly #queued = new Map<string, { data: Buffer; mimeType: string | undefined }>();
 	/** The last error of each queued blob whose write failed. */
 	readonly #failed = new Map<string, Error>();
-	#tail: Promise<void> = Promise.resolve();
+	/** The last land of each order ({@link land}): a session's key, or `""` for the lands of no session's. */
+	readonly #tails = new Map<string, Promise<void>>();
+	/** The write of each blob that a land has in flight: a land naming that blob waits for it rather than write it again. */
+	readonly #inFlight = new Map<string, Promise<void>>();
 
 	constructor(backend: SqlSessionStorageBackend) {
 		this.#backend = backend;
 	}
 
-	store(hash: string, data: Buffer, mimeType: string | undefined): void {
+	store(hash: string, data: Buffer, mimeType: string | undefined, sessionPath?: string): void {
 		if (this.#landed.has(hash) || this.#queued.has(hash)) return;
 		this.#queued.set(hash, { data, mimeType });
-		// Start now, ahead of the transcript write that names it; that write tries a failure again.
-		this.land([hash]).catch(() => undefined);
+		// Start now, ahead of the transcript write that names it, in the turn of the session that writes it: that
+		// session's image writes go one at a time, its transcript write's land after this one. That write tries a
+		// failure again.
+		const order = sessionPath === undefined ? "" : this.#backend.blobOrder(sessionPath);
+		this.land([hash], order).catch(() => undefined);
 	}
 
 	/** Whether `hash` is a blob of this store's: landed by it, found in the table, or queued. A write naming one needs its row. */
@@ -4308,20 +4345,26 @@ class SqlBlobTier implements SessionBlobTier {
 
 	/**
 	 * Land the queued blobs among `hashes` (every queued blob, without
-	 * `hashes`), behind the ones queued before them. Rejects when one of
-	 * `hashes` did not land in its tries, and also for one the pass did not
-	 * try: a blob queued before it whose write's repairs are spent ends the
-	 * pass, and the rejection has that write's error as its cause (see
+	 * `hashes`), behind the earlier lands of `order`: the key of the session
+	 * whose write names them ({@link SqlSessionStorageBackend.blobOrder}),
+	 * else `""`, the lands of no session's. Rejects when one of `hashes` did
+	 * not land in its tries, and also for one the pass did not try: a blob
+	 * before it in the pass whose write's repairs are spent ends the pass, and
+	 * the rejection has that write's error as its cause (see
 	 * {@link SqlBlobTier}, which states the rule). Either way it stays
 	 * queued. Another blob's failure rejects it in no other way.
 	 */
-	async land(hashes?: Iterable<string>): Promise<void> {
+	async land(hashes?: Iterable<string>, order = ""): Promise<void> {
 		const wanted =
 			hashes === undefined ? [...this.#queued.keys()] : [...hashes].filter(hash => this.#queued.has(hash));
 		if (wanted.length === 0) return;
-		const landing = this.#tail.then(() => this.#landQueued());
-		this.#tail = landing;
-		await landing;
+		const landing = (this.#tails.get(order) ?? Promise.resolve()).then(() => this.#landQueued(wanted));
+		this.#tails.set(order, landing);
+		try {
+			await landing;
+		} finally {
+			if (this.#tails.get(order) === landing) this.#tails.delete(order);
+		}
 		for (const hash of wanted) {
 			if (!this.#queued.has(hash)) continue;
 			throw this.#failed.get(hash) ?? new StoreError(`SqlSessionStorage: session image ${hash} is still queued`);
@@ -4330,24 +4373,25 @@ class SqlBlobTier implements SessionBlobTier {
 
 	/**
 	 * Queue again, from this machine's blob store, each of `hashes` whose row a
-	 * delete took after it landed. Answers the hashes it queued; one this
-	 * machine no longer holds is not among them.
+	 * delete took after it landed, in the turn of the session at `sessionPath`
+	 * ({@link store}). Answers the hashes it queued; one this machine no longer
+	 * holds is not among them.
 	 */
-	async reland(hashes: readonly string[]): Promise<string[]> {
+	async reland(hashes: readonly string[], sessionPath?: string): Promise<string[]> {
 		const queued: string[] = [];
 		for (const hash of hashes) {
 			const mimeType = this.#landed.get(hash);
 			this.#landed.delete(hash);
 			const data = await localBlob(hash);
 			if (!data) continue;
-			this.store(hash, data, mimeType);
+			this.store(hash, data, mimeType, sessionPath);
 			queued.push(hash);
 		}
 		return queued;
 	}
 
-	/** One land's pass over the queued blobs, in the order they were queued (see {@link SqlBlobTier}). */
-	async #landQueued(): Promise<void> {
+	/** One land's pass over `wanted`, in order (see {@link SqlBlobTier}). */
+	async #landQueued(wanted: readonly string[]): Promise<void> {
 		// The driver's own words go in the cause, never in this message: a consumer that prints only the
 		// message then holds nothing a driver or a pooler wrote.
 		const failure = (hash: string, cause: Error, why = "") =>
@@ -4357,12 +4401,11 @@ class SqlBlobTier implements SessionBlobTier {
 				undefined,
 				{ cause },
 			);
-		const queued = [...this.#queued];
 		// The blob whose write's repairs are spent, with that write's error: the pass tries no blob after it.
 		let spent: { hash: string; error: Error } | undefined;
-		for (const [hash, blob] of queued) {
-			if (this.#queued.get(hash) !== blob) continue;
+		for (const hash of wanted) {
 			if (spent !== undefined) {
+				if (!this.#queued.has(hash)) continue;
 				this.#failed.set(
 					hash,
 					failure(
@@ -4373,13 +4416,25 @@ class SqlBlobTier implements SessionBlobTier {
 				);
 				continue;
 			}
+			// Another land's write of this blob: wait for it, and write the blob here only if it did not land it.
+			for (let other = this.#inFlight.get(hash); other; other = this.#inFlight.get(hash)) await other;
+			const blob = this.#queued.get(hash);
+			if (!blob) continue;
+			const write = this.#landOne(hash, blob.data, blob.mimeType);
+			const settled = write.then(
+				() => undefined,
+				() => undefined,
+			);
+			this.#inFlight.set(hash, settled);
 			try {
-				await this.#landOne(hash, blob.data, blob.mimeType);
+				await write;
 				this.#failed.delete(hash);
 			} catch (err) {
 				const error = toError(err);
 				this.#failed.set(hash, failure(hash, error));
 				if (this.#backend.repairsSpent(err)) spent = { hash, error };
+			} finally {
+				if (this.#inFlight.get(hash) === settled) this.#inFlight.delete(hash);
 			}
 		}
 	}
@@ -4461,7 +4516,7 @@ class SqlBlobTier implements SessionBlobTier {
 	}
 
 	async reference(sessionPath: string, hashes: readonly string[]): Promise<void> {
-		await this.land(hashes);
+		await this.land(hashes, this.#backend.blobOrder(sessionPath));
 		await this.#backend.addReferences(sessionPath, hashes);
 	}
 
@@ -4585,6 +4640,11 @@ interface LeaseClaim {
 	 */
 	state: "pending" | "held" | "lost";
 	foreign: boolean;
+	/**
+	 * Its own claim statement refused it (`foreign` too): this store never held the lease, so no write commits
+	 * under it, and its release waits for no write of a key the lease fences by name alone.
+	 */
+	refused: boolean;
 	/** The claim statement in flight, or the one that answered. */
 	attempt: Promise<boolean> | undefined;
 	/** Heartbeat round current when the claim statement answered: only a later round can find the lease gone. */
@@ -4732,7 +4792,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 */
 	#cancelExitRelease: (() => void) | undefined;
 	/** How the store waits for its queued writes under a claim; the exit release waits for them as a release does. */
-	#exitSettle: ((paths: readonly string[]) => Promise<void>) | undefined;
+	#exitSettle: ClaimSettle | undefined;
 	#heartbeat: Timer | undefined;
 	#heartbeatRound = 0;
 	#beating = false;
@@ -5021,6 +5081,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				refs: 0,
 				state: "pending",
 				foreign: false,
+				refused: false,
 				attempt: undefined,
 				heldRound: 0,
 				validUntil: Number.POSITIVE_INFINITY,
@@ -5079,7 +5140,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		sessionId: string,
 		file: string,
 		options: SessionAcquireOptions,
-		settle: (paths: readonly string[]) => Promise<void>,
+		settle: ClaimSettle,
 	): Promise<LeaseClaim | null> {
 		const started = performance.now();
 		const deadline = started + (options.waitMs ?? 0);
@@ -5102,11 +5163,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				logger.debug("SqlSessionStorage could not claim a session", { sessionId, ...storeErrorFields(err) });
 				return claim;
 			}
-			// Refused: drop this registration; a later claim starts a statement of its own.
+			// Refused: drop this registration; a later claim starts a statement of its own. The refusal waits for no
+			// queued write: this store never held the lease, so the release of a claim it alone made waits only for the
+			// writes on its own paths, which meet the refused claim, and then leaves (see release). That runs on its
+			// own, reporting its own failure; a retry below reads the lease first, by when it has left.
 			// A claim another caller of this store still shares stays lost until they release it.
 			const shared = claim.refs > 1;
 			this.release(claim, file, options.onLost, settle);
-			await this.#releases.get(claim.sessionId);
 			if (shared || claim.foreign || options.waitMs === undefined || this.#gate !== "row") return null;
 			let holder: LeaseProbeRow | undefined;
 			try {
@@ -5141,22 +5204,20 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * session its name belongs to (see {@link sessionLeaseId}), which for a
 	 * subagent transcript under the session's artifacts directory is this
 	 * same claim. The last reference waits until `settle` reports this
-	 * store's queued writes under the claim settled, then deletes the lease
-	 * row this store holds (or releases the SQLite lock), unless a new claim
-	 * revived it meanwhile; `drain()` waits for that delete, so a clean exit
-	 * frees the session at once.
+	 * store's queued writes under the claim settled, those on every key the
+	 * lease fences by its name alone too (see {@link #fencesOf}) unless its
+	 * own claim statement refused it (`refused`: no write commits under a
+	 * lease this store never held), then deletes the lease row this store
+	 * holds (or releases the SQLite lock), unless a new claim revived it
+	 * meanwhile; `drain()` waits for that delete, so a clean exit frees the
+	 * session at once.
 	 *
 	 * The release callback itself never waits. `SessionManager.close()` gives
 	 * its claim up before it drains. A delete would wait on writes in flight
 	 * that lock the lease row, and a delete before the queued writes ran
 	 * would have the fence refuse them.
 	 */
-	release(
-		claim: LeaseClaim,
-		file: string,
-		onLost: (() => void) | undefined,
-		settle: (paths: readonly string[]) => Promise<void>,
-	): void {
+	release(claim: LeaseClaim, file: string, onLost: (() => void) | undefined, settle: ClaimSettle): void {
 		if (onLost) claim.listeners.delete(onLost);
 		const count = (claim.paths.get(file) ?? 1) - 1;
 		if (count > 0) claim.paths.set(file, count);
@@ -5177,16 +5238,34 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		if (pgRelease) this.#pgLeaseReleases.add(pgRelease);
 		const released = previous
 			.then(async () => {
-				// The claim's paths stay fenced while their queued writes settle.
-				await settle([...new Set([file, ...claim.paths.keys()])]);
-				if (claim.refs > 0 || this.#leases.get(sessionId) !== claim) return;
-				this.#leases.delete(sessionId);
-				for (const [leased, owner] of this.#leasedPaths) {
-					if (owner === claim) {
-						this.#leasedPaths.delete(leased);
-						this.#pathUnclaimed?.(leased);
-					}
-				}
+				// The claim's paths stay fenced while their queued writes settle, and so does every key the lease
+				// fences by its name alone (#fencesOf): a write queued there commits under this lease. Under a claim
+				// its statement refused, none commits, so only the claim's own paths wait: their writes meet it and
+				// are refused, where a write that finds no claim is fenced as any write of a session it does not hold.
+				const names = new Set([file, ...claim.paths.keys()]);
+				// A claim this store took again meanwhile keeps its writes, and the release stops waiting for them.
+				const revived = () => claim.refs > 0 || this.#leases.get(sessionId) !== claim;
+				let removed = false;
+				await settle(
+					[...names],
+					queued =>
+						!revived() &&
+						(names.has(queued) ||
+							(!claim.refused &&
+								(this.#leasedPaths.get(queued)?.sessionId ?? sessionLeaseId(queued)) === sessionId)),
+					() => {
+						if (revived()) return;
+						this.#leases.delete(sessionId);
+						for (const [leased, owner] of this.#leasedPaths) {
+							if (owner === claim) {
+								this.#leasedPaths.delete(leased);
+								this.#pathUnclaimed?.(leased);
+							}
+						}
+						removed = true;
+					},
+				);
+				if (!removed) return;
 				this.#stopHeartbeatIfIdle();
 				if (claim.lock) {
 					this.#releaseSqliteLock(claim.lock);
@@ -5280,7 +5359,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/** How the store waits for its queued writes under a claim, for {@link #releaseAtExit}. */
-	bindExitSettle(settle: (paths: readonly string[]) => Promise<void>): void {
+	bindExitSettle(settle: ClaimSettle): void {
 		this.#exitSettle = settle;
 	}
 
@@ -5402,9 +5481,17 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		while (this.#releases.size > 0) await Promise.allSettled(this.#releases.values());
 	}
 
-	/** Resolve once every claim release in flight that fenced `path` has finished; another path's release is not waited for. */
+	/**
+	 * Resolve once every claim release in flight that fences `path` has finished: one that named it, and the release
+	 * of the lease that fences it by its key alone, as #fencesOf finds it (a subagent transcript under the session's
+	 * artifacts directory). Another lease's release is not waited for.
+	 */
 	async releasesSettledFor(path: string): Promise<void> {
-		for (let release = this.#releasesByPath.get(path); release; release = this.#releasesByPath.get(path)) {
+		for (;;) {
+			const leaseId = this.#leasedPaths.get(path)?.sessionId ?? sessionLeaseId(path);
+			const release =
+				this.#releasesByPath.get(path) ?? (leaseId === undefined ? undefined : this.#releases.get(leaseId));
+			if (!release) return;
 			await release;
 		}
 	}
@@ -5468,7 +5555,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				if (claim.state === "pending") {
 					claim.heldRound = this.#heartbeatRound;
 					if (held) claim.state = "held";
-					else this.#markLost(claim);
+					else {
+						claim.refused = true;
+						this.#markLost(claim);
+					}
 				}
 				return claim.state === "held";
 			},
@@ -6025,6 +6115,15 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			fences.push({ claim: claim ?? this.#leases.get(sessionId), sessionId, file });
 		}
 		return fences;
+	}
+
+	/**
+	 * The order a write of `path` lands its blobs in ({@link SqlBlobTier.land}): the session whose lease fences the
+	 * path, as {@link #fencesOf} finds it, else the path itself. A session's image writes wait for that session's
+	 * earlier images only, never for another session's.
+	 */
+	blobOrder(path: string): string {
+		return this.#leasedPaths.get(path)?.sessionId ?? sessionLeaseId(path) ?? path;
 	}
 
 	/**
@@ -8344,14 +8443,15 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		spend?: SessionSpend,
 	): Promise<void> {
 		const bytes = Buffer.from(content, "utf8");
-		// The blobs this content names land first (see SqlBlobTier). A blob queued before them whose write's
-		// repairs are spent ends that land's pass, so this write is rejected for a named blob the pass did not try.
+		// The blobs this content names land first, behind this session's earlier images only (see SqlBlobTier). One
+		// whose write's repairs are spent ends that land's pass, so this write is rejected for a named blob the pass
+		// did not try.
 		const named = namedBlobHashes(content);
-		await this.blobs.land(named);
+		await this.blobs.land(named, this.blobOrder(path));
 		const fences = this.#fencesOf([path]);
 		await this.#awaitClaims(fences);
 		const sid = this.#ids ? storedSessionId(content) : undefined;
-		await this.#withBlobRefs(named, allowGone =>
+		await this.#withBlobRefs(path, named, allowGone =>
 			this.#fencedTransaction("writeFull", fences, async transaction => {
 				this.#wrote(path);
 				await this.#replaceRow(transaction, path, mtimeMs, title, bytes.byteLength, expectedSize);
@@ -8427,11 +8527,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					`SqlSessionStorage: a full write of ${path} streamed ${staged} bytes, not ${byteLength}`,
 				);
 			}
-			// As in writeFull, the blobs this content names land first (see SqlBlobTier), and a blob queued before
-			// them whose write's repairs are spent ends that land's pass.
-			await this.blobs.land(named.hashes);
+			// As in writeFull, the blobs this content names land first (see SqlBlobTier), and one whose write's
+			// repairs are spent ends that land's pass.
+			await this.blobs.land(named.hashes, this.blobOrder(path));
 			const sid = this.#ids ? storedSessionId(head) : undefined;
-			await this.#withBlobRefs(named.hashes, allowGone =>
+			await this.#withBlobRefs(path, named.hashes, allowGone =>
 				fenced(async transaction => {
 					this.#wrote(path);
 					// The session's size as this write finds it under the row lock: the
@@ -8618,13 +8718,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	): Promise<void> {
 		const summary = this.#spendSummary(spend);
 		const values = { path, content: line, mtime: mtimeMs, len: Buffer.byteLength(line, "utf8") };
-		// The blobs this line names land first (see SqlBlobTier). A blob queued before them whose write's
-		// repairs are spent ends that land's pass, so this write is rejected for a named blob the pass did not try.
+		// The blobs this line names land first, behind this session's earlier images only (see SqlBlobTier). One
+		// whose write's repairs are spent ends that land's pass, so this write is rejected for a named blob the pass
+		// did not try.
 		const named = namedBlobHashes(line);
-		await this.blobs.land(named);
+		await this.blobs.land(named, this.blobOrder(path));
 		const fences = this.#fencesOf([path]);
 		await this.#awaitClaims(fences);
-		await this.#withBlobRefs(named, allowGone =>
+		await this.#withBlobRefs(path, named, allowGone =>
 			this.#appendTransaction("append", fences, async transaction => {
 				if (this.#adapter === "postgres") {
 					// A line appended alone is one part of its own length.
@@ -8972,7 +9073,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const named = new Set(hashes);
 		const fences = this.#fencesOf([path]);
 		await this.#awaitClaims(fences);
-		await this.#withBlobRefs(named, allowGone =>
+		await this.#withBlobRefs(path, named, allowGone =>
 			this.#fencedTransaction("blob.reference", fences, transaction =>
 				this.#addRefs(transaction, path, named, allowGone),
 			),
@@ -8990,7 +9091,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const opening = this.#pendingOpen();
 		if (opening) await opening;
 		const named = new Set(hashes);
-		await this.#withBlobRefs(named, allowGone =>
+		await this.#withBlobRefs(path, named, allowGone =>
 			this.#transaction("blob.reference", transaction => this.#addRefs(transaction, path, named, allowGone)),
 		);
 	}
@@ -9001,12 +9102,16 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * ({@link BlobsGoneError}), land the blob again from this machine's blob
 	 * store and run `write` once more, then with no such check.
 	 */
-	async #withBlobRefs(named: ReadonlySet<string>, write: (allowGone: boolean) => Promise<void>): Promise<void> {
+	async #withBlobRefs(
+		path: string,
+		named: ReadonlySet<string>,
+		write: (allowGone: boolean) => Promise<void>,
+	): Promise<void> {
 		try {
 			await write(named.size === 0);
 		} catch (err) {
 			if (!(err instanceof BlobsGoneError)) throw err;
-			await this.blobs.land(await this.blobs.reland(err.hashes));
+			await this.blobs.land(await this.blobs.reland(err.hashes, path), this.blobOrder(path));
 			await write(true);
 		}
 	}
@@ -9380,7 +9485,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		// The blobs these lines name land first (see SqlBlobTier), as each line's own append lands its own.
 		const named = new Set<string>();
 		for (const line of lines) for (const hash of namedBlobHashes(line)) named.add(hash);
-		await this.blobs.land(named);
+		await this.blobs.land(named, this.blobOrder(path));
 		const fences = this.#fencesOf([path]);
 		await this.#awaitClaims(fences);
 		let len = 0;
@@ -9398,7 +9503,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		// What a statement of the transaction's last attempt threw, which rolled it back before COMMIT.
 		let statementFailure: { error: unknown } | undefined;
 		try {
-			await this.#withBlobRefs(named, allowGone =>
+			await this.#withBlobRefs(path, named, allowGone =>
 				this.#appendTransaction("appendBatch", fences, async transaction => {
 					statementFailure = undefined;
 					try {
