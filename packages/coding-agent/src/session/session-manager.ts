@@ -9882,8 +9882,9 @@ export class SessionManager {
 		let destination: { id: string; release: () => void } | undefined;
 		// Hold the lease of the session in the destination file until the move
 		// settles, so its owner cannot start writing mid-move. Our own id is
-		// refcounted, never contended.
-		const claimDestination = async (file: string): Promise<void> => {
+		// refcounted, never contended. `false` when `superseded` reads true after one of the checks' awaits: the
+		// session moved off during it, so `file` is no longer where it goes, and the caller checks where it goes now.
+		const claimDestination = async (file: string, superseded = (): boolean => false): Promise<boolean> => {
 			// A shared store (`session.storage: sql`) may hold a session another
 			// client committed at the destination, or under its artifacts
 			// directory, since this one loaded its view.
@@ -9893,7 +9894,8 @@ export class SessionManager {
 				...(destinationArtifacts ? artifactsTreeScope(destinationArtifacts) : {}),
 			});
 			const id = await readSessionHeaderId(file, this.#storage);
-			if (id === undefined || id === destination?.id) return;
+			if (superseded()) return false;
+			if (id === undefined || id === destination?.id) return true;
 			// A storage without claims (file storage always has them; SQL storage
 			// only when built with `claims`) cannot tell whether another process
 			// writes the session there, not even a copy of this session, so it
@@ -9909,6 +9911,10 @@ export class SessionManager {
 			const release = this.#storage.acquireSessionClaim
 				? await this.#storage.acquireSessionClaim(id, file)
 				: this.#storage.claimSession(id, file);
+			if (superseded()) {
+				release?.();
+				return false;
+			}
 			if (release === null) {
 				throw new SessionMoveRefusedError(
 					`Cannot move session to "${file}": another live omp process writes the session there. Nothing was moved.`,
@@ -9916,6 +9922,7 @@ export class SessionManager {
 			}
 			destination?.release();
 			destination = { id, release };
+			return true;
 		};
 		// The file at the source path must still be the session `sessionId`: if another session replaced it, moving it
 		// would carry that session away from its writer, whose lease our id never covered. The id is the one the
@@ -9945,10 +9952,15 @@ export class SessionManager {
 					`Cannot move session "${this.#sessionFile}": another live omp process writes it. Nothing was moved.`,
 				);
 			}
-			// A write during the awaits above can move the session off to a sibling with a new id and file: the key
-			// checked is the one the session has after them, not the one named before the load.
-			const destinationKey = destinationOf(this.#sessionFile);
-			if (!sameSessionKey(this.#storage, this.#sessionFile, destinationKey)) await claimDestination(destinationKey);
+			// A write during the awaits above, or during the destination's own checks, can move the session off to a
+			// sibling with a new id and file: the key checked is the one the session has after the last of them, never
+			// one named before an await. A sibling goes under its own name, which no other session holds.
+			for (let sessionFile = this.#sessionFile; ; sessionFile = this.#sessionFile) {
+				const destinationKey = destinationOf(sessionFile);
+				if (sameSessionKey(this.#storage, sessionFile, destinationKey)) break;
+				const superseded = () => destinationOf(this.#sessionFile ?? sessionFile) !== destinationKey;
+				if (await claimDestination(destinationKey, superseded)) break;
+			}
 		}
 
 		// The move starts here: a no-op or a refusal above left the session as it was. From here on it leaves the

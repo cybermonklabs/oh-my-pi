@@ -10,9 +10,10 @@
  * back: the load of the source directory, the header read that checks the journal to move is the session's, and the
  * refresh and header read that check the destination key. The control runs the same move back with no loss, and it
  * goes back to the original key. On PostgreSQL and MySQL another store also takes the original session's lease over
- * and writes at the original key: the move back after a loss still lands the sibling under its own key, and the
- * control does not land. SQLite always; PostgreSQL and MySQL when `OMP_TEST_SQL_POSTGRES_URL` /
- * `OMP_TEST_SQL_MYSQL_URL` name a database.
+ * and writes at the original key: the move back after a loss during any of those awaits still lands the sibling under
+ * its own key, also when the loss comes while the move back reads the original key's header and finds the other
+ * store's session there, and the control does not land. SQLite always; PostgreSQL and MySQL when
+ * `OMP_TEST_SQL_POSTGRES_URL` / `OMP_TEST_SQL_MYSQL_URL` name a database.
  */
 import { describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
@@ -259,18 +260,20 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		});
 
 		// Another store's lease needs a lease row: SQLite's lease is an OS lock, which one process cannot contend.
-		it.skipIf(adapter === "sqlite")(
-			"moves the sibling back under its own key when another process holds the original key and the lease is lost during the load",
-			async () => {
-				const back = await moveBack({ during: LOAD, occupied: true });
-				// If this fails with a refusal, the move back checked the key it named before the load, which another
-				// process holds, rather than the sibling's own key.
-				expect({ ...siblingMovedBack(back), other: back.atOriginal?.includes(OTHER) }).toEqual({
-					...MOVED_BACK,
-					other: true,
-				});
-			},
-		);
+		for (const during of AWAITS) {
+			it.skipIf(adapter === "sqlite")(
+				`moves the sibling back under its own key when another process holds the original key and the lease is lost during ${during.name}`,
+				async () => {
+					const back = await moveBack({ during, occupied: true });
+					// If this fails with a refusal, the move back checked the key it named before the await, which another
+					// process holds, rather than the sibling's own key.
+					expect({ ...siblingMovedBack(back), other: back.atOriginal?.includes(OTHER) }).toEqual({
+						...MOVED_BACK,
+						other: true,
+					});
+				},
+			);
+		}
 
 		it.skipIf(adapter === "sqlite")(
 			"does not move the session back onto the original key another process holds (control)",
