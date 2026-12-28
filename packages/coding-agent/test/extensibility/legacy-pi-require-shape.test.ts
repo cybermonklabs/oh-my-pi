@@ -1122,3 +1122,98 @@ describe("c-require-shape: the require of a graph CommonJS file against native B
 		ROW_TIMEOUT_MS,
 	);
 });
+
+/** What `script`, run by this Bun in `dir`, prints after `OK `, parsed. */
+async function printedOutcome(dir: string, script: string): Promise<unknown> {
+	const child = Bun.spawn([process.execPath, "-e", script], { cwd: dir, stdout: "pipe", stderr: "pipe" });
+	const [stdout, stderr, exitCode] = await Promise.all([
+		new Response(child.stdout).text(),
+		new Response(child.stderr).text(),
+		child.exited,
+	]);
+	const line = stdout.split("\n").find(entry => entry.startsWith("OK "));
+	if (!line) throw new Error(`child exited ${exitCode} with no outcome:\n${stdout}\n${stderr.slice(0, 2000)}`);
+	return JSON.parse(line.slice("OK ".length));
+}
+
+/**
+ * A graph CommonJS file that tests, describes, reads, deletes and puts back the record of the known
+ * target by the path that `require.resolve` gives, then requires the target again and lists the
+ * suffix of each key of it after that path.
+ */
+const PLAIN_PATH_FILES: Readonly<Record<string, string>> = {
+	"package.json": `${JSON.stringify({ name: "omp-require-shape-plain-path", version: "1.0.0", type: "commonjs" })}\n`,
+	"known.cjs": 'module.exports = { name: "known graph target" };\n',
+	"subject.cjs": [
+		'const known = require("./known.cjs");',
+		'const resolved = require.resolve("./known.cjs");',
+		"const descriptor = Object.getOwnPropertyDescriptor(require.cache, resolved);",
+		"const saved = require.cache[resolved];",
+		"const facts = {",
+		"\thas: resolved in require.cache,",
+		"\tdescriptorKeys: descriptor === undefined ? null : Object.keys(descriptor).sort(),",
+		"\tdescriptorValueIsRead: descriptor?.value === saved,",
+		"\treadExportsAreKnown: saved?.exports === known,",
+		"\tdeleted: delete require.cache[resolved],",
+		"\thasAfterDelete: resolved in require.cache,",
+		"};",
+		"require.cache[resolved] = saved;",
+		"facts.restored = require.cache[resolved] === saved;",
+		'facts.againIsKnown = require("./known.cjs") === known;',
+		"facts.listedSuffixes = Object.keys(require.cache)",
+		'\t.filter(key => key === resolved || key.startsWith(resolved + "?"))',
+		"\t.map(key => key.slice(resolved.length));",
+		"module.exports = facts;",
+		"",
+	].join("\n"),
+	"index.mjs": 'import subject from "./subject.cjs";\nexport { subject };\n',
+};
+
+describe("c-require-shape: the require.cache view of a graph CommonJS file, by plain path", () => {
+	it(
+		"answers an in test, a descriptor, a read, a delete and a put-back of the path that require.resolve gives with the load's own record, as native Bun answers them with its record, and lists the load's key",
+		async () => {
+			const outcomes: Record<string, unknown> = {};
+			for (const [side, options] of [
+				["native", null],
+				["default", "{}"],
+				["reload-false", "{ reload: false }"],
+			] as const) {
+				const dir = await fs.promises.realpath(
+					await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-require-shape-plain-path-")),
+				);
+				roots.push(dir);
+				await Promise.all(
+					Object.entries(PLAIN_PATH_FILES).map(([name, content]) => Bun.write(path.join(dir, name), content)),
+				);
+				const entry = JSON.stringify(path.join(dir, "index.mjs"));
+				const acquire =
+					options === null
+						? `await import(${entry})`
+						: `await (await import(${JSON.stringify(LOADER_PATH)})).loadLegacyPiModule(${entry}, ${options})`;
+				outcomes[side] = await printedOutcome(
+					dir,
+					`const mod = ${acquire};\nconsole.log("OK " + JSON.stringify(mod.subject));`,
+				);
+			}
+			expect(outcomes.native).toMatchObject({
+				has: true,
+				readExportsAreKnown: true,
+				deleted: true,
+				hasAfterDelete: false,
+				restored: true,
+				againIsKnown: true,
+				listedSuffixes: [""],
+			});
+			const loaderOutcome = {
+				...(outcomes.native as object),
+				listedSuffixes: [expect.stringMatching(/^\?(?:mtime|omp-context)=\d+$/)],
+			};
+			expect({ default: outcomes.default, "reload-false": outcomes["reload-false"] }).toEqual({
+				default: loaderOutcome,
+				"reload-false": loaderOutcome,
+			});
+		},
+		CHILD_TIMEOUT_MS,
+	);
+});

@@ -4907,7 +4907,6 @@ interface CommonJsModuleMetadata {
 interface CommonJsContext {
 	readonly modules: Map<string, CommonJsModuleMetadata>;
 	readonly cache: Map<string, NodeJS.Module>;
-	readonly evaluating: Set<string>;
 	/**
 	 * What the body of a file threw when an import ran it. Bun keeps the failed
 	 * evaluation of a module that an import reached: every later import or
@@ -4917,7 +4916,7 @@ interface CommonJsContext {
 }
 
 function createCommonJsContext(): CommonJsContext {
-	return { modules: new Map(), cache: new Map(), evaluating: new Set(), rejected: new Map() };
+	return { modules: new Map(), cache: new Map(), rejected: new Map() };
 }
 
 /** Final, per-walk facts. No other context can replace a file's kind or class. */
@@ -4983,6 +4982,41 @@ const bunModuleLoaded = Reflect.getOwnPropertyDescriptor(Object.getPrototypeOf(n
  */
 function isUnloadedRequireRecord(record: NodeJS.Module | undefined): record is NodeJS.Module & { loaded: false } {
 	return record !== undefined && !isEsModuleRecord(record) && Reflect.apply(bunModuleLoaded, record, []) === false;
+}
+
+/**
+ * Whether `value` is a CommonJS module record of Bun's ({@link bunModuleLoaded}), loaded or not: the one type that
+ * Bun's import takes as the key's module (JSCommonJSModule.cpp:1710-1715).
+ */
+function isBunModuleRecord(value: unknown): boolean {
+	return typeof Reflect.apply(bunModuleLoaded, value, []) === "boolean";
+}
+
+/**
+ * What an evaluation of a graph CommonJS file does with `entry`, the value under the file's key in Bun's
+ * require cache, beside `own`, the module the load's context holds for the file:
+ * "own": `own` itself, untouched or put back: reuse it.
+ * "fill": with `allowFill`, the unloaded record of the `require` in progress that the evaluation answers
+ *   ({@link isUnloadedRequireRecord}): evaluate into it.
+ * "other": another module, an ES module's record, or for a `require` any other value: the reach gets its
+ *   `exports`, as Bun's `require` (CommonJS.ts:60-84) and import (JSCommonJSModule.cpp:1846-1880) give them;
+ *   the context neither adopts nor replaces it.
+ * "fresh": nothing, or for an import a value that is no module, which Bun's import replaces with a new
+ *   module (JSCommonJSModule.cpp:1715, :1738): evaluate a new module under the key.
+ */
+function keyEntryOf(
+	entry: NodeJS.Module | undefined,
+	own: NodeJS.Module | undefined,
+	reach: "require" | "import",
+	allowFill: boolean,
+): "own" | "other" | "fill" | "fresh" {
+	if (!entry) return "fresh";
+	if (entry === own) return "own";
+	if (allowFill && isUnloadedRequireRecord(entry)) return "fill";
+	if (reach === "require" || isEsModuleRecord(entry) || isBunModuleRecord(entry)) {
+		return "other";
+	}
+	return "fresh";
 }
 
 /**
@@ -5061,8 +5095,22 @@ function reconcilePlainRecords(paths: Iterable<string>): void {
 }
 
 /**
- * Node-compatible `require.cache` for graph-owned CommonJS: Bun's process-wide
- * cache without its ES module entries.
+ * The key of Bun's require cache that `key` names in a cache view of `load`:
+ * for the plain path of a graph CommonJS file of the load, which
+ * `require.resolve` gives, the load's key of that file; for every other key,
+ * one with a load query included, `key` itself.
+ */
+function resolveLoadCacheKey(load: LegacyPiLoad, key: string | symbol): string | symbol {
+	if (typeof key !== "string") return key;
+	return load.commonJs.modules.get(key)?.key ?? key;
+}
+
+/**
+ * Node-compatible `require.cache` for the graph-owned CommonJS of `load`, one
+ * view per load: Bun's process-wide cache without its ES module entries, in
+ * which the plain path of a graph CommonJS file of the load names the load's
+ * key of it ({@link resolveLoadCacheKey}). Its listing keeps every CommonJS
+ * key, another load's included, so that a sweep of the listed keys reaches it.
  *
  * Bun also lists ES modules there, and deleting one of those keys drops the
  * module from the ES module registry: assigning the entry back does not restore
@@ -5072,10 +5120,11 @@ function reconcilePlainRecords(paths: Iterable<string>): void {
  * Node's cache holds only CommonJS modules, so hiding the ES module entries
  * keeps such packages working without unloading the host.
  */
-let commonJsRequireCache: NodeJS.Dict<NodeJS.Module> | undefined;
+const commonJsRequireCaches = new WeakMap<LegacyPiLoad, NodeJS.Dict<NodeJS.Module>>();
 
-function getCommonJsRequireCache(cache: NodeJS.Dict<NodeJS.Module>): NodeJS.Dict<NodeJS.Module> {
-	if (commonJsRequireCache) return commonJsRequireCache;
+function getCommonJsRequireCache(cache: NodeJS.Dict<NodeJS.Module>, load: LegacyPiLoad): NodeJS.Dict<NodeJS.Module> {
+	const known = commonJsRequireCaches.get(load);
+	if (known) return known;
 	const hides = (key: string | symbol): boolean => {
 		if (typeof key !== "string") return false;
 		const alias = plainPathAliases.get(key);
@@ -5085,32 +5134,46 @@ function getCommonJsRequireCache(cache: NodeJS.Dict<NodeJS.Module>): NodeJS.Dict
 		if (owner?.graph.modules.has(sourcePath)) return !owner.graph.commonJs.has(sourcePath);
 		return isEsModuleRecord(cache[key]);
 	};
-	commonJsRequireCache = new Proxy(cache, {
-		get: (target, key, receiver) => (hides(key) ? undefined : Reflect.get(target, key, receiver)),
-		has: (target, key) => !hides(key) && Reflect.has(target, key),
+	const view = new Proxy(cache, {
+		get: (target, key) => {
+			const mapped = resolveLoadCacheKey(load, key);
+			return hides(mapped) ? undefined : Reflect.get(target, mapped, target);
+		},
+		has: (target, key) => {
+			const mapped = resolveLoadCacheKey(load, key);
+			return !hides(mapped) && Reflect.has(target, mapped);
+		},
 		ownKeys: target => Reflect.ownKeys(target).filter(key => !hides(key)),
-		getOwnPropertyDescriptor: (target, key) =>
-			hides(key) ? undefined : Reflect.getOwnPropertyDescriptor(target, key),
-		deleteProperty: (target, key) => hides(key) || Reflect.deleteProperty(target, key),
+		getOwnPropertyDescriptor: (target, key) => {
+			const mapped = resolveLoadCacheKey(load, key);
+			return hides(mapped) ? undefined : Reflect.getOwnPropertyDescriptor(target, mapped);
+		},
+		set: (target, key, value) => Reflect.set(target, resolveLoadCacheKey(load, key), value, target),
+		deleteProperty: (target, key) => {
+			const mapped = resolveLoadCacheKey(load, key);
+			return hides(mapped) || Reflect.deleteProperty(target, mapped);
+		},
 	});
-	return commonJsRequireCache;
+	commonJsRequireCaches.set(load, view);
+	return view;
 }
 
 /**
- * The prototype of every graph CommonJS file's `require`, made once: an object
- * over Bun's own `require` prototype that holds only a `cache` accessor. Its
- * getter gives the view of {@link getCommonJsRequireCache}. Its setter is Bun's
- * own, which gives the assigned function an own `cache`, as Bun does for its
- * own `require`; deleting that property shows the view again. Bun's getters of
- * `extensions` and `main`, on the prototype below, give the same values for
- * any receiver.
+ * The prototype of the `require` of every graph CommonJS file of `load`, made
+ * once per load: an object over Bun's own `require` prototype that holds only a
+ * `cache` accessor. Its getter gives the load's view of
+ * {@link getCommonJsRequireCache}. Its setter is Bun's own, which gives the
+ * assigned function an own `cache`, as Bun does for its own `require`;
+ * deleting that property shows the view again. Bun's getters of `extensions`
+ * and `main`, on the prototype below, give the same values for any receiver.
  */
-let commonJsRequirePrototype: object | undefined;
+const commonJsRequirePrototypes = new WeakMap<LegacyPiLoad, object>();
 
-function getCommonJsRequirePrototype(nativeRequire: NodeJS.Require): object {
-	if (commonJsRequirePrototype) return commonJsRequirePrototype;
+function getCommonJsRequirePrototype(nativeRequire: NodeJS.Require, load: LegacyPiLoad): object {
+	const known = commonJsRequirePrototypes.get(load);
+	if (known) return known;
 	const nativePrototype: object = Object.getPrototypeOf(nativeRequire);
-	const cache = getCommonJsRequireCache(nativeRequire.cache);
+	const cache = getCommonJsRequireCache(nativeRequire.cache, load);
 	const prototype: object = Object.create(nativePrototype, {
 		cache: {
 			get: () => cache,
@@ -5119,8 +5182,34 @@ function getCommonJsRequirePrototype(nativeRequire: NodeJS.Require): object {
 			configurable: true,
 		},
 	});
-	commonJsRequirePrototype = prototype;
+	commonJsRequirePrototypes.set(load, prototype);
 	return prototype;
+}
+
+/**
+ * The `cache` of a `createRequire` result that {@link bindGraphCreateRequire}
+ * binds to `load`, one view per load: Bun's own cache, in which the plain path
+ * of a graph CommonJS file of the load names the load's key of it
+ * ({@link resolveLoadCacheKey}). It hides nothing: it lists what Bun lists, ES
+ * module keys included, and a delete of an ES module's key evicts that module
+ * as Bun's own delete does, since only the `require` of a graph CommonJS file
+ * differs from native.
+ */
+const createRequireCaches = new WeakMap<LegacyPiLoad, NodeJS.Dict<NodeJS.Module>>();
+
+function getCreateRequireCache(cache: NodeJS.Dict<NodeJS.Module>, load: LegacyPiLoad): NodeJS.Dict<NodeJS.Module> {
+	const known = createRequireCaches.get(load);
+	if (known) return known;
+	const view = new Proxy(cache, {
+		get: (target, key) => Reflect.get(target, resolveLoadCacheKey(load, key), target),
+		has: (target, key) => Reflect.has(target, resolveLoadCacheKey(load, key)),
+		getOwnPropertyDescriptor: (target, key) =>
+			Reflect.getOwnPropertyDescriptor(target, resolveLoadCacheKey(load, key)),
+		set: (target, key, value) => Reflect.set(target, resolveLoadCacheKey(load, key), value, target),
+		deleteProperty: (target, key) => Reflect.deleteProperty(target, resolveLoadCacheKey(load, key)),
+	});
+	createRequireCaches.set(load, view);
+	return view;
 }
 
 // Captured once, when this module initializes, so that no later change of
@@ -5216,15 +5305,24 @@ function mintNativeImportMeta(contextKey: string, metaGraphRequire: NodeJS.Requi
 }
 
 /**
- * One CommonJS evaluation per context. Cache before executing for partial
- * cycles; a throw removes only that context's failed attempt. Bun reports
+ * One CommonJS evaluation per context. The value under the file's key in Bun's
+ * require cache decides every reach first, whether or not the context holds a
+ * module ({@link keyEntryOf}): the context's own module is reused, another
+ * entry answers as Bun's `require` and import answer it, and an emptied key
+ * runs the body again under the key. Cache before executing for partial
+ * cycles; a throw removes only that evaluation's attempt. Bun reports
  * loaded=true inside both bodies of a cycle, including require entry.
  *
  * A body that throws runs again on the next reach, as Bun's `require` runs
  * it again. When an import ran it (`imported`), the context keeps what it
- * threw ({@link CommonJsContext.rejected}) and every later reach throws that
- * value. A failure before the body runs, in a rebuild's read or in compiling
- * the body, is not kept: Bun reads and parses the file again on the next reach.
+ * threw ({@link CommonJsContext.rejected}) and every later reach that finds
+ * no other entry under the key throws that value. A failure before the body
+ * runs, in a rebuild's read or in compiling the body, is not kept: Bun reads
+ * and parses the file again on the next reach.
+ *
+ * `requestedKey` is the key whose request the evaluation answers: an owned
+ * `require`'s key ({@link requireOwned}), or the key that the load's table
+ * serves for the load's own file ({@link loadForLoad}).
  */
 function evaluateGraphCommonJs(
 	modulePath: string,
@@ -5232,18 +5330,30 @@ function evaluateGraphCommonJs(
 	imported = false,
 	attribution?: OwnedLoad,
 	reach: "require" | "import" = imported ? "import" : "require",
+	requestedKey?: string,
 ): unknown {
 	const context = owner.commonJs;
-	const cached = context.cache.get(modulePath);
-	if (cached) {
-		if (!attribution) return cached.exports;
-		const result = attribution.cachedCommonJS(cached);
-		publishGraphCommonJsRecord(owner, modulePath);
-		return result;
-	}
-	if (context.rejected.has(modulePath)) throw context.rejected.get(modulePath);
 	const metadata = context.modules.get(modulePath);
 	if (!metadata) throw new Error(`Missing graph-owned CommonJS definition: ${loadRecordKey(owner, modulePath)}`);
+	const cached = context.cache.get(modulePath);
+	// requireWithOwner calls loadKey only for a key that Bun's require map lacks (BunLoaderResolveOrigin.cpp:466-470),
+	// and no user code runs between that check and this line, so an owned require of the load's own key finds it empty.
+	const ownKeyRequire = attribution !== undefined && requestedKey === metadata.key;
+	const listed = ownKeyRequire ? undefined : bunRequireCacheOf()[metadata.key];
+	// Only Bun's own require of the key, which the table's load of that key answers, lists its unloaded record
+	// there. For any other reach an unloaded record under the key is an outer require's, whose partial exports it
+	// gets as in a cycle, or one that user code put there, whose exports Bun's require gives with no run.
+	const allowFill = attribution === undefined && reach === "require" && requestedKey === metadata.key;
+	const held = ownKeyRequire ? "fresh" : keyEntryOf(listed, cached, reach, allowFill);
+	if (held === "own") return attribution ? attribution.cachedCommonJS(cached!) : cached!.exports;
+	if (held === "other") {
+		// requireUnderKey answers a present entry before it calls the supplier, whatever value the entry holds, as
+		// Bun's own require does (BunLoaderUserLoadHooks.cpp:459-471).
+		if (!attribution) return listed!.exports;
+	} else {
+		if (cached) context.cache.delete(modulePath);
+		if (context.rejected.has(modulePath)) throw context.rejected.get(modulePath);
+	}
 	const loader = bunLoader();
 	const compileBody = (bodyReach: "require" | "import", compilingLoader: JavaScriptLoader | null) => {
 		const filename = metadata.targetPath;
@@ -5257,7 +5367,7 @@ function evaluateGraphCommonJs(
 		const graphRequire = requireOfNativeLayout(
 			nativeRequire,
 			ownedRequire,
-			getCommonJsRequirePrototype(nativeRequire),
+			getCommonJsRequirePrototype(nativeRequire, owner),
 		);
 		// Bun's pre-parser compiles empty source as ES under both reaches (throwing in compileCommonJS) and runs no wrapper.
 		if (metadata.nativeEmpty) {
@@ -5282,7 +5392,7 @@ function evaluateGraphCommonJs(
 		return { compiled, filename, dirname: path.dirname(filename), nativeRequire, ownedRequire, graphRequire };
 	};
 	if (attribution) {
-		let bodyEntered = false;
+		let entered: NodeJS.Module | undefined;
 		const compileGraph = (module: NodeJS.Module, compilingLoader: JavaScriptLoader): (() => void) => {
 			const { compiled, filename, dirname, nativeRequire, ownedRequire, graphRequire } = compileBody(
 				"require",
@@ -5293,8 +5403,7 @@ function evaluateGraphCommonJs(
 			module.path = dirname;
 			module.require = graphRequire;
 			context.cache.set(modulePath, module);
-			context.evaluating.add(modulePath);
-			bodyEntered = true;
+			entered = module;
 			if (!compiled) return () => {};
 			const exports = module.exports;
 			// A bound function adds no frame to a stack trace, where a wrapper that
@@ -5313,11 +5422,7 @@ function evaluateGraphCommonJs(
 			}
 			return Reflect.apply(functionBind, compiled.fn, [exports, exports, graphRequire, module, filename, dirname]);
 		};
-		const listed = bunRequireCacheOf()[metadata.key];
 		try {
-			if (isUnloadedRequireRecord(listed)) {
-				return attribution.firstCommonJS(listed, compileGraph(listed, getLoader(metadata.targetPath)));
-			}
 			return attribution.requireUnderKey(metadata.key, (type, referrer): OwnedStep => {
 				const step = loader.requireStep(modulePath, type, referrer);
 				if (type !== undefined || "decision" in step || "handler" in step) return step;
@@ -5326,24 +5431,22 @@ function evaluateGraphCommonJs(
 		} catch (error) {
 			// The body runs inside Bun's call of the bound function, so its throw
 			// first reaches code of this module here.
-			if (bodyEntered) context.cache.delete(modulePath);
+			if (entered && context.cache.get(modulePath) === entered) context.cache.delete(modulePath);
 			throw error;
-		} finally {
-			if (bodyEntered) context.evaluating.delete(modulePath);
 		}
 	}
 	const { compiled, filename, dirname, nativeRequire, ownedRequire, graphRequire } = compileBody(reach, null);
 	// A require of the key in progress holds its unloaded module there: the body
 	// runs with that module, so a cycle's require of the key, which Bun serves
-	// from that module, sees what the body has filled so far, as natively. With
-	// nothing there, the body's own module goes there before the body runs, so
-	// that a cycle's owned require is served from it rather than making another
-	// (bun:loader's `requireWithOwner` keeps a module that `loadKey`'s own load
-	// put there when its evaluation started).
+	// from that module, sees what the body has filled so far, as natively.
+	// Otherwise the body's own module goes there before the body runs, in place
+	// of any value that is no module, as Bun's import replaces it
+	// (JSCommonJSModule.cpp:1738), so that a cycle's owned require is served from
+	// it rather than making another (bun:loader's `requireWithOwner` keeps a
+	// module that `loadKey`'s own load put there when its evaluation started).
 	const cache = bunRequireCacheOf();
-	const listed = cache[metadata.key];
-	const module: NodeJS.Module = isUnloadedRequireRecord(listed) ? listed : new NativeNodeModule(metadata.key);
-	const placed = !listed;
+	const module: NodeJS.Module = held === "fill" ? listed! : new NativeNodeModule(metadata.key);
+	const placed = module !== listed;
 	if (placed) cache[metadata.key] = module;
 	module.filename = filename;
 	module.id = filename;
@@ -5351,7 +5454,6 @@ function evaluateGraphCommonJs(
 	module.require = graphRequire;
 	module.loaded = true;
 	context.cache.set(modulePath, module);
-	context.evaluating.add(modulePath);
 	let bodyRuns = false;
 	try {
 		if (compiled) {
@@ -5367,14 +5469,13 @@ function evaluateGraphCommonJs(
 		}
 		return module.exports;
 	} catch (error) {
-		context.cache.delete(modulePath);
+		// A self-require after the body emptied its key can have put a newer module in the context; that one stays.
+		if (context.cache.get(modulePath) === module) context.cache.delete(modulePath);
 		// Bun drops the module of a CommonJS file whose evaluation threw from its
 		// require map, so the next reach runs the file again.
 		if (placed && cache[metadata.key] === module) delete cache[metadata.key];
 		if (bodyRuns && imported) context.rejected.set(modulePath, error);
 		throw error;
-	} finally {
-		context.evaluating.delete(modulePath);
 	}
 }
 
@@ -5416,27 +5517,6 @@ function resolveFromBase(specifier: string, basePath: string): string | null {
 		return null;
 	}
 	return resolved !== null && path.isAbsolute(resolved) ? realpathOrSelf(resolved) : resolved;
-}
-
-/**
- * Give the owner's key of a graph CommonJS file the context's own record once
- * the context no longer evaluates the file, as Bun's key of a CommonJS file
- * holds its CommonJS record as soon as the file has run. The evaluator puts
- * the body's module there when it finds the key empty
- * ({@link evaluateGraphCommonJs}), so this puts it back only where user code
- * emptied the key since. A value under the key stays: a Bun module, which a
- * load table's answer then fills ({@link commonJsAnswer}), or any other value,
- * which that answer replaces with a new module. Bun's `require.cache` answers
- * the read of an empty key whose import has run with a stored module of that
- * import's namespace, as it answers any native read of it, so a later
- * `require` gets the namespace, as native Bun's does after the same steps.
- */
-function publishGraphCommonJsRecord(load: LegacyPiLoad, graphPath: string): void {
-	const module = load.commonJs.cache.get(graphPath);
-	if (!module || load.commonJs.evaluating.has(graphPath)) return;
-	const key = load.commonJs.modules.get(graphPath)?.key ?? loadRecordKey(load, graphPath);
-	const cache = bunRequireCacheOf();
-	if (!cache[key]) cache[key] = module;
 }
 
 /**
@@ -5482,7 +5562,7 @@ function requireOwned(
 		const { sourcePath, rank } = splitLoadKey(key);
 		const owner = rank === null ? undefined : legacyPiLoads.get(rank);
 		if (!owner?.graph.commonJs.has(sourcePath)) return requireUnderKeyOf(key, sourcePath, owner, attribution);
-		return evaluateGraphCommonJs(sourcePath, owner, false, attribution);
+		return evaluateGraphCommonJs(sourcePath, owner, false, attribution, "require", key);
 	};
 	return Reflect.apply(bunLoader().requireWithOwner, undefined, [
 		load.ownerKey,
@@ -5575,7 +5655,7 @@ function bindGraphCreateRequire(nativeCreateRequire: typeof createRequire, tag: 
 		);
 		return Object.assign(graphRequireCall(nativeRequire, load), {
 			resolve,
-			cache: nativeRequire.cache,
+			cache: load ? getCreateRequireCache(nativeRequire.cache, load) : nativeRequire.cache,
 			extensions: nativeRequire.extensions,
 			main: nativeRequire.main,
 		});
@@ -5587,12 +5667,18 @@ function bindGraphCreateRequire(nativeCreateRequire: typeof createRequire, tag: 
 /**
  * The `require` of the module of `load` at `modulePath`, which `table.require`
  * gives for its key: an ES module's lexical `require` and `import.meta.require`,
- * laid out as Bun lays out `import.meta.require` ({@link requireOfNativeLayout}).
- * No owner lookup depends on a later walk or an unowned selector.
+ * laid out as Bun lays out `import.meta.require` ({@link requireOfNativeLayout}),
+ * and the `require` of a graph CommonJS file whose body Bun's own read of the
+ * file runs, which has the load's prototype ({@link getCommonJsRequirePrototype}),
+ * as the loader's own evaluation gives it. No owner lookup depends on a later
+ * walk or an unowned selector.
  */
 function loadBoundRequire(modulePath: string, load: LegacyPiLoad): NodeJS.Require {
 	const nativeRequire = createRequire(modulePath);
-	return requireOfNativeLayout(nativeRequire, graphRequireCall(nativeRequire, load));
+	const prototype: object = load.graph.commonJs.has(modulePath)
+		? getCommonJsRequirePrototype(nativeRequire, load)
+		: Object.getPrototypeOf(nativeRequire);
+	return requireOfNativeLayout(nativeRequire, graphRequireCall(nativeRequire, load), prototype);
 }
 
 /**
@@ -6144,7 +6230,7 @@ function loadForLoad(load: LegacyPiLoad, key: string, user: Contents | null, tex
 	if (load.graph.commonJs.has(served.sourcePath)) {
 		// A require of the key in progress holds its unloaded record there, and a
 		// body that throws under a require runs again on the next one.
-		return serveGraphCommonJsModule(served, load, reach === "import", reach);
+		return serveGraphCommonJsModule(served, load, reach === "import", reach, key);
 	}
 	const walk = pendingGraphSources.get(key);
 	pendingGraphSources.delete(key);
@@ -7353,21 +7439,27 @@ function commonJsNamespace(moduleExports: unknown, modulePath: string, nativeEmp
  * `module.exports`, and an import gets an ES namespace of exactly the names and
  * values that `names` gives for it. Bun reads a names object once, when it
  * makes an import's record, never at the answer or at a `require`
- * ({@link TableAnswer}), and only through the module that its require map then
- * holds for `key`, where that module holds this answer's names
- * (`JSCommonJSModule::toSyntheticSource`). So `names` runs then, on that
- * module's `module.exports` as it stands, also where user code assigned it
- * after a `require`, and its getters run then, as for a native import. The
- * names object goes to Bun alone.
+ * ({@link TableAnswer}). The module that holds this answer is the one under
+ * `key` when it answers, if that module is the unloaded record of a `require`
+ * in progress, which takes the answer, or holds `moduleExports` already, which
+ * an import's record making takes (`JSCommonJSModule::toSyntheticSource`). So
+ * `names` runs then, on that module's `module.exports` as it stands, also where
+ * user code assigned it after a `require`, and its getters run then, as for a
+ * native import. A different module under `key`, such as the one that a
+ * self-`require` put there after the body emptied the key, stays untouched
+ * and the answer gets a separate record, so `names` runs on `moduleExports`.
+ * The names object goes to Bun alone.
  */
 function commonJsAnswer(
 	key: string,
 	moduleExports: unknown,
 	names: (moduleExports: unknown) => Record<string, unknown>,
 ): TableAnswer {
+	const listed = bunRequireCacheOf()[key];
+	const holder = listed && (listed.exports === moduleExports || isUnloadedRequireRecord(listed)) ? listed : undefined;
 	let derived: Record<string, unknown> | undefined;
 	const read = (): Record<string, unknown> => {
-		derived ??= names(bunRequireCacheOf()[key]?.exports);
+		derived ??= names(holder ? holder.exports : moduleExports);
 		return derived;
 	};
 	// The target stays empty and extensible, and `names()` gives configurable
@@ -7386,18 +7478,18 @@ function commonJsAnswer(
  * A body that throws stays failed when an import reached it (`imported`,
  * {@link evaluateGraphCommonJs}): a serve of the owner's own key with no
  * `require` in progress ({@link isUnloadedRequireRecord}).
- * A foreign key that borrows the owner's record keeps no failure. Once the
- * file has run, the owner's key holds its CommonJS record before the import
- * resolves ({@link publishGraphCommonJsRecord}).
+ * A foreign key that borrows the owner's record keeps no failure, and gives
+ * no `requestedKey`: only the owner's table load of its own key answers a
+ * `require` in progress of that key.
  */
 function serveGraphCommonJsModule(
 	served: ServedGraphModule,
 	owner: LegacyPiLoad,
 	imported: boolean,
 	reach: "require" | "import",
+	requestedKey?: string,
 ): TableAnswer {
-	const moduleExports = evaluateGraphCommonJs(served.sourcePath, owner, imported, undefined, reach);
-	publishGraphCommonJsRecord(owner, served.sourcePath);
+	const moduleExports = evaluateGraphCommonJs(served.sourcePath, owner, imported, undefined, reach, requestedKey);
 	// Bun returns an empty parse result before kind parsing for these exact
 	// bytes (bundler/transpiler.rs:1420-1430). Keep the CJS record and require
 	// value, but no default in the namespace that an import gets.

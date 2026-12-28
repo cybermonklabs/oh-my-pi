@@ -59,7 +59,6 @@ declare module "bun:loader" {
 		 * options.paths, resolves the key with the onResolve hooks, then loads it; no step is read.
 		 */
 		requireUnderKey(key: string, step: OwnedStep | ((type: string | undefined, referrer: string) => OwnedStep)): unknown;
-		firstCommonJS(module: NodeJS.Module, evaluate: () => void): unknown;
 		cachedCommonJS(module: NodeJS.Module, evaluate?: () => void): unknown;
 		noChild(): void;
 	}
