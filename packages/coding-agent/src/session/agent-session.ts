@@ -8494,7 +8494,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!branch) {
 			if (resumeResolvedStreamStall || this.#recovery.isRetryableError(msg)) {
 				branch = "retryable";
-			} else if (this.#recovery.handleMalformedFunctionCallStop(msg)) {
+			} else if (this.#recovery.handleMalformedFunctionCallStop(msg, route.end)) {
 				// A malformed call with committed text cannot be replayed, but it
 				// never executed anything either: keep the turn and continue with a
 				// corrective reminder rather than stopping on a pinned error.
@@ -8505,7 +8505,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// A rate limit after text rendered: the turn cannot be sent again, so wait
 				// it out on this model and continue the answer from where it stopped.
 				branch = "committed-text-rate-limit";
-			} else if (this.#recovery.handleCommittedTextStreamStall(msg)) {
+			} else if (this.#recovery.handleCommittedTextStreamStall(msg, route.end)) {
 				// The stream died after text rendered: replay would duplicate it and
 				// a trailing assistant prefill is rejected, so keep the partial turn
 				// and continue from where it stopped.

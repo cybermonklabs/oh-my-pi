@@ -177,6 +177,49 @@ const STREAM_KINDS = [
 	["a stream that reports no dispatch", false],
 ] as const;
 
+type RetryEndSummary = { success: boolean; attempt: number; finalError: unknown };
+
+/** The end of the open attempt the empty stop cap closes: the attempt the 503 began. */
+const CAP_ENDS_ATTEMPT: RetryEndSummary[] = [
+	{ success: false, attempt: 1, finalError: expect.stringContaining("empty stop") },
+];
+
+/**
+ * A reply a retry's run can end on that its end answers with a continuation carrying on the turn, and the retry ends
+ * published once that continuation's run hits the empty stop cap. A malformed call and a stream that stalled after its
+ * text rendered are failures: the end hands the open attempt on, and the cap ends that attempt once. A stop that holds
+ * only signed thinking (unexpected-stop recovery) has output, so it answers the attempt at its message_end: the attempt
+ * ends as recovered, and the cap, with no attempt open, publishes an end of its own (its attempt is the cap's count).
+ */
+const CARRY_ON_REPLIES: ReadonlyArray<readonly [string, MockResponse, RetryEndSummary[]]> = [
+	[
+		"malformed-call",
+		{
+			content: ["```call:default_api:record{value:alpha}```"],
+			stopReason: "error",
+			errorMessage: "Generation failed with finish reason: MALFORMED_FUNCTION_CALL",
+		},
+		CAP_ENDS_ATTEMPT,
+	],
+	[
+		"stream-stall",
+		{
+			content: ["Here is the first half of the answ"],
+			stopReason: "error",
+			errorMessage: "Anthropic stream stalled while waiting for the next event",
+		},
+		CAP_ENDS_ATTEMPT,
+	],
+	[
+		"unexpected-stop",
+		signedThinkingOnlyStop(),
+		[
+			{ success: true, attempt: 1, finalError: undefined },
+			{ success: false, attempt: 3, finalError: expect.stringContaining("empty stop") },
+		],
+	],
+];
+
 function assistantText(messages: AgentMessage[]): string {
 	return messages
 		.filter((message): message is Extract<AgentMessage, { role: "assistant" }> => message.role === "assistant")
@@ -707,6 +750,54 @@ describe("AgentSession empty stop guard", () => {
 			});
 			expect(session.isRetrying).toBe(false);
 			expect(reminderMessages(session.agent.state.messages)).toHaveLength(1);
+		},
+	);
+
+	// The retry's run ends on a reply its end answers with a continuation that carries on the turn; the continuation's
+	// run then gets empty stops up to the cap. When the end handed the open attempt on, that run takes it whether or not
+	// its request reports that it left, so the cap ends the attempt once.
+	it.each(
+		CARRY_ON_REPLIES.flatMap(([continuation, reply, ends]) =>
+			STREAM_KINDS.map(([label, reportsDispatch]) => [continuation, label, reply, ends, reportsDispatch] as const),
+		),
+	)(
+		"publishes each retry end once when a %s continuation's run hits the empty stop cap (%s)",
+		async (_continuation, _label, reply, ends, reportsDispatch) => {
+			mockSchedulerWaitWithClock();
+			const { session, mock } = await createHarness(
+				[
+					{ throw: "503 service unavailable: overloaded_error" },
+					reply,
+					emptyStop(),
+					emptyStop(),
+					emptyStop(),
+					emptyStop(),
+				],
+				{
+					"retry.enabled": true,
+					"retry.baseDelayMs": 5,
+					"retry.maxDelayMs": 5_000,
+					"retry.maxRetries": 2,
+				},
+				{ reportsDispatch },
+			);
+			const retryEndEvents: Array<Extract<AgentSessionEvent, { type: "auto_retry_end" }>> = [];
+			session.subscribe(event => {
+				if (event.type === "auto_retry_end") retryEndEvents.push(event);
+			});
+
+			await expectPromptCompletes(session.prompt("recover from transient error"));
+			await session.waitForIdle();
+
+			expect(mock.calls).toHaveLength(6);
+			const ended: RetryEndSummary[] = retryEndEvents.map(event => ({
+				success: event.success,
+				attempt: event.attempt,
+				finalError: event.finalError,
+			}));
+			expect(ended).toEqual(ends);
+			expect(session.isRetrying).toBe(false);
+			expect(session.retryAttempt).toBe(0);
 		},
 	);
 
