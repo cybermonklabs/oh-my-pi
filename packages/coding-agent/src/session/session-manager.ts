@@ -11736,6 +11736,9 @@ export class SessionManager {
 		const generation = this.#entriesGeneration;
 		try {
 			const unread = this.#unreadFile === sessionFile && !(await this.#settleUnreadFile());
+			// The send is the whole file: a session read from its newest compaction's cut on needs the entries before it,
+			// which its close could not read either.
+			if (this.#history) await this.loadHistory();
 			// When the close could not read the store, the stored header says whose transcript it holds now.
 			const now = await this.#readStoredTranscript(left.kind === "unread");
 			if (now.state.kind === "unread" || !now.file) return;

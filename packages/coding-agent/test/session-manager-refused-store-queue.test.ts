@@ -31,6 +31,7 @@ import {
 	storedIds,
 	storedSqlContent,
 } from "./helpers/refusing-session-stores";
+import { generateSession, KiB, MiB } from "./session/resume-tail-fixture";
 
 const tempDirs: TempDir[] = [];
 
@@ -283,6 +284,76 @@ describe("a session the store refused is sent again once another session's write
 			await client.end();
 		});
 	}
+
+	describe("a held transcript of a session resumed from its newest compaction", () => {
+		/** A stored session with that compaction, resumed in part or whole, closed with one entry while the store is away. */
+		async function heldResumed(whole: boolean) {
+			const generated = await generateSession(tempDir().path(), 1.25 * MiB, { lastBefore: 300 * KiB });
+			const client = new RefusingSqlClient(new SQL("sqlite::memory:"));
+			const storage = await SqlSessionStorage.create({ client });
+			const file = path.resolve(`/sessions/parent/${path.basename(generated.file)}`);
+			await storage.writeText(file, await Bun.file(generated.file).text());
+			const child = await SessionManager.open(file, undefined, storage, { suppressBreadcrumb: true });
+			if (whole) await child.loadHistory();
+			const stored = async () => storedIds(await storedSqlContent(client, file));
+			const before = await stored();
+			const inPart = !child.isHistoryLoaded();
+			client.refusal = "connection";
+			const refused = child.appendMessage(assistant("the refused answer"));
+			child.seal();
+			await expect(child.close()).rejects.toThrow("Failed to connect");
+			const loads = SessionManager.transcriptLoads.history;
+			return {
+				client,
+				child,
+				inPart,
+				before,
+				refused,
+				stored,
+				loads: () => SessionManager.transcriptLoads.history - loads,
+				/** Another session's write and close land, which sends every session the store refused. */
+				async send() {
+					const parent = SessionManager.create("/cwd", path.resolve("/sessions/main"), storage);
+					parent.appendMessage(assistant("the parent's write lands"));
+					await parent.close();
+				},
+			};
+		}
+
+		for (const whole of [false, true]) {
+			it(`is sent with every entry once the store is back, ${whole ? "reading no older entry when it holds them all" : "reading the entries before the cut once"}`, async () => {
+				const held = await heldResumed(whole);
+				held.client.refusal = undefined;
+				await held.send();
+				expect({ inPart: held.inPart, loads: held.loads(), stored: await held.stored() }).toEqual({
+					inPart: !whole,
+					loads: whole ? 0 : 1,
+					stored: [...held.before, held.refused],
+				});
+				await held.client.end();
+			});
+		}
+
+		it("stays held when the store goes away again before the older entries are read, and is sent after it", async () => {
+			const held = await heldResumed(false);
+			const file = held.child.getSessionFile() as string;
+			// The store takes the other session's writes and refuses every statement on this one's path.
+			held.client.refusesPath = sessionPath => sessionPath === file;
+			await held.send();
+			const between = {
+				holds: held.child.holdsTranscript(),
+				stored: (await held.stored()).includes(held.refused),
+			};
+			held.client.refusal = undefined;
+			await held.send();
+			expect({ between, holds: held.child.holdsTranscript(), stored: await held.stored() }).toEqual({
+				between: { holds: true, stored: false },
+				holds: false,
+				stored: [...held.before, held.refused],
+			});
+			await held.client.end();
+		});
+	});
 
 	it("a close that lands sends every refused session once and waits, held and live alike", async () => {
 		const dir = tempDir();
