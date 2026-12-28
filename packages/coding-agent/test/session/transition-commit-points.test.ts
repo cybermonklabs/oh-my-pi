@@ -11,22 +11,32 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 // The SDK first, as the session runtime loads it.
 import "@oh-my-pi/pi-coding-agent/sdk";
+import { Agent, type AgentMessage, type AgentTurnEndContext } from "@oh-my-pi/pi-agent-core";
+import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
-import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { BashRunner } from "@oh-my-pi/pi-coding-agent/session/bash-runner";
 import { INTERRUPTED_TURN_ERROR, SESSION_EXIT_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { FailuresAfterCommit } from "@oh-my-pi/pi-coding-agent/session/failures-after-commit";
+import {
+	convertToLlm,
+	type CustomMessage,
+	REWIND_REPORT_MESSAGE_TYPE,
+} from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionAdvisors } from "@oh-my-pi/pi-coding-agent/session/session-advisors";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SessionMemory } from "@oh-my-pi/pi-coding-agent/session/session-memory";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SessionTools } from "@oh-my-pi/pi-coding-agent/session/session-tools";
+import { TtsrCoordinator } from "@oh-my-pi/pi-coding-agent/session/ttsr-coordinator";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
 import {
@@ -42,6 +52,7 @@ import {
 	outcomeOf,
 	writeJournal,
 } from "../helpers/transition-journals";
+import { deterministic, generateEveryKindSession, REOPEN_IDS, registerFoldedCards, user } from "./resume-tail-fixture";
 
 /** The entry of the user turn that says `text`. */
 function entryOf(session: AgentSession, text: string): string {
@@ -87,6 +98,125 @@ function fail(message: string): () => never {
 	return () => {
 		throw new Error(message);
 	};
+}
+
+/** The `error` notices `session` emits from now on. */
+function errorNotices(session: AgentSession): string[] {
+	const notices: string[] = [];
+	session.subscribe(event => {
+		if (event.type === "notice" && event.level === "error") notices.push(event.message);
+	});
+	return notices;
+}
+
+/** Fail Bash's first hand-back of a transition that rolls back, once the hand-back ran. Reads whether it failed. */
+function failFirstShellHandBack(): () => boolean {
+	const finish = BashRunner.prototype.finishSessionTransition;
+	let failed = false;
+	spyOn(BashRunner.prototype, "finishSessionTransition").mockImplementation(function (
+		this: BashRunner,
+		...args: Parameters<BashRunner["finishSessionTransition"]>
+	) {
+		finish.apply(this, args);
+		if (!args[1] && !failed) {
+			failed = true;
+			throw new Error("cannot hand the shell back");
+		}
+	});
+	return () => failed;
+}
+
+/** Queue a delivery that holds a TTSR reservation. Reads how often that reservation was released since. */
+function queueHeldDelivery(session: AgentSession): () => number {
+	const delivery: CustomMessage = {
+		role: "custom",
+		customType: "ttsr-injection",
+		content: "a held rule",
+		display: false,
+		details: { rules: [], deliveryId: "held-delivery" },
+		timestamp: Date.now(),
+	};
+	session.agent.followUp(delivery);
+	const release = spyOn(TtsrCoordinator.prototype, "releaseDeferredReservationFromDetails");
+	return () => release.mock.calls.filter(([details]) => JSON.stringify(details).includes("held-delivery")).length;
+}
+
+/** In the switch target's older compaction summary: in claude-sonnet-4-5's context of it, not in gpt-5.4's. */
+const OLDER_SUMMARY = "summary one";
+
+/**
+ * Switch into a session whose last process stopped during a turn, while its saved model gpt-5.4 cools and the fallback
+ * claude-sonnet-4-5 serves it. claude-sonnet-4-5 cannot replay the target's newest (OpenAI-native) compaction, so the
+ * context that serves it holds the older compaction's summary, and the interrupted turn's abort goes after that context.
+ */
+async function switchIntoInterruptedTurnWhileTargetCools() {
+	using dir = TempDir.createSync("@omp-commit-points-abort-route-");
+	const gpt = "openai/gpt-5.4";
+	const claude = "anthropic/claude-sonnet-4-5";
+	const claudeModel = getBundledModel("anthropic", "claude-sonnet-4-5");
+	if (!claudeModel) throw new Error("Expected the bundled model anthropic/claude-sonnet-4-5");
+	registerFoldedCards();
+	const undo = deterministic();
+	const auth = await AuthStorage.create(":memory:");
+	let live: AgentSession | undefined;
+	try {
+		auth.keys.setRuntime("openai", "openai-test-key");
+		auth.keys.setRuntime("anthropic", "anthropic-test-key");
+		const registry = new ModelRegistry(auth, dir.join("models.yml"));
+		const { file } = await generateEveryKindSession(dir.path(), { newest: "unreplayable" });
+		const writer = await SessionManager.open(file, dir.path(), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+		});
+		writer.appendModelChange(gpt);
+		writer.appendMessage(user("a turn the stopped process left open"));
+		writer.appendCustomEntry(SESSION_EXIT_CUSTOM_TYPE, {
+			reason: "sigterm",
+			kind: "signal",
+			recordedAt: new Date(Date.UTC(2026, 10, 2)).toISOString(),
+		});
+		await writer.close();
+		undo();
+		const reset = deterministic(REOPEN_IDS);
+		try {
+			const manager = SessionManager.create(dir.path(), dir.join("start"), new FileSessionStorage(), {
+				suppressBreadcrumb: true,
+			});
+			manager.appendModelChange(claude);
+			manager.appendMessage(user("the session the switch leaves"));
+			await manager.ensureOnDisk();
+			live = new AgentSession({
+				agent: new Agent({ initialState: { model: claudeModel, systemPrompt: ["Test"], tools: [], messages: [] } }),
+				sessionManager: manager,
+				settings: Settings.isolated({
+					"compaction.enabled": false,
+					"retry.enabled": false,
+					"retry.modelFallback": true,
+					"retry.fallbackChains": { [gpt]: [claude] },
+				}),
+				modelRegistry: registry,
+			});
+			// gpt-5.4 cools before the switch: claude-sonnet-4-5 serves the target.
+			registry.suppressSelector(gpt, Date.now() + 60_000, "a sibling's cooldown");
+			const switched = await outcomeOf(live.switchSession(file));
+			await manager.flush();
+			const managerContext = live.buildDisplaySessionContext(live.model).messages;
+			return {
+				switched,
+				model: live.model?.id,
+				olderSummaryLive: count(live.agent.state.messages, OLDER_SUMMARY) > 0,
+				olderSummaryManager: count(managerContext, OLDER_SUMMARY) > 0,
+				abortsLive: count(live.agent.state.messages, INTERRUPTED_TURN_ERROR),
+				abortsOnDisk: count(await Bun.file(file).text(), INTERRUPTED_TURN_ERROR),
+			};
+		} finally {
+			await live?.dispose();
+			reset();
+		}
+	} finally {
+		undo();
+		auth.close();
+		registerFoldedCards();
+	}
 }
 
 describe("a session transition commits at one step", () => {
@@ -160,6 +290,15 @@ describe("a session transition commits at one step", () => {
 		return other;
 	}
 
+	/** An anthropic model other than the session's and `other`. */
+	function thirdModel(session: AgentSession, other: { id: string }) {
+		const third = modelRegistry
+			.getAll()
+			.find(model => model.provider === "anthropic" && model.id !== session.model?.id && model.id !== other.id);
+		if (!third) throw new Error("Expected a third anthropic model");
+		return third;
+	}
+
 	/** Fail every whole write of a journal other than `keep` with `destination unavailable`. */
 	function failWholeWritesExcept(manager: SessionManager, keep: string) {
 		const storage = manager.getStorage();
@@ -170,6 +309,88 @@ describe("a session transition commits at one step", () => {
 			}
 			return write(file, body, options);
 		});
+	}
+
+	/** The report of {@link rewoundExploration}'s rewind call. */
+	const REWIND_REPORT = "the exploration found what it looked for";
+
+	/**
+	 * A session whose agent explored past a checkpoint (A's root turn) into a reply (A's later turn) that called
+	 * `rewind`, answered. `rewind` runs the turn boundary, which applies the rewind.
+	 */
+	async function rewoundExploration(tempDir: TempDir) {
+		const boundary: {
+			onTurnEnd?: (
+				messages: AgentMessage[],
+				signal?: AbortSignal,
+				context?: AgentTurnEndContext,
+			) => Promise<void> | void;
+		} = {};
+		const installTurnEnd = Agent.prototype.setOnTurnEnd;
+		const capture = spyOn(Agent.prototype, "setOnTurnEnd").mockImplementationOnce(function (this: Agent, callback) {
+			boundary.onTurnEnd = callback;
+			installTurnEnd.call(this, callback);
+		});
+		const model = createMockModel();
+		const manager = SessionManager.create(tempDir.path(), tempDir.join("sessions"));
+		openManagers.push(manager);
+		const session = new AgentSession({
+			agent: new Agent({
+				getApiKey: () => "test-key",
+				initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
+				convertToLlm,
+				streamFn: model.stream,
+			}),
+			sessionManager: manager,
+			settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false, "todo.enabled": false }),
+			modelRegistry,
+		});
+		openSessions.push(session);
+		capture.mockRestore();
+		const onTurnEnd = boundary.onTurnEnd;
+		if (!onTurnEnd) throw new Error("Expected the session's turn-boundary handler");
+		const now = Date.now();
+		const request: AgentMessage = { role: "user", content: A_ROOT, timestamp: now };
+		const checkpointEntryId = manager.appendMessage(request);
+		const reply: AssistantMessage = {
+			...createAssistantMessage(A_LATER),
+			content: [
+				{ type: "text", text: A_LATER },
+				{ type: "toolCall", id: "rewind-call", name: "rewind", arguments: { report: REWIND_REPORT } },
+			],
+			stopReason: "toolUse",
+			timestamp: now + 1,
+		};
+		manager.appendMessage(reply);
+		const rewound: ToolResultMessage = {
+			role: "toolResult",
+			toolCallId: "rewind-call",
+			toolName: "rewind",
+			content: [{ type: "text", text: "rewind requested" }],
+			details: { report: REWIND_REPORT, rewound: true },
+			isError: false,
+			timestamp: now + 2,
+		};
+		manager.appendMessage(rewound);
+		const messages: AgentMessage[] = [request, reply, rewound];
+		session.agent.replaceMessages(messages);
+		session.setCheckpointState({
+			checkpointEntryId,
+			checkpointMessageCount: 1,
+			startedAt: new Date(now).toISOString(),
+		});
+		const rewind = () =>
+			onTurnEnd(messages, undefined, { message: reply, toolResults: [rewound], willContinue: false });
+		return { session, manager, rewind };
+	}
+
+	/** How many entries of `type` the manager's branch holds. */
+	function onBranch(manager: SessionManager, type: string, customType?: string): number {
+		return manager
+			.getBranch()
+			.filter(
+				entry => entry.type === type && (customType === undefined || JSON.stringify(entry).includes(customType)),
+			).length;
 	}
 
 	describe("/delete and /new", () => {
@@ -260,6 +481,64 @@ describe("a session transition commits at one step", () => {
 				live: A_WHOLE,
 			});
 		});
+
+		// The reset inside the /new publish fails: "before" it changes anything, or "after-clear", once it emptied the
+		// messages and the queues (a queue listener that throws). Either rejects, and the input queued for the session
+		// stays queued with its reservations. "none" commits and releases them: a control that the release is seen.
+		it.each(["before", "after-clear", "none"] as const)(
+			"/new whose reset fails %s keeps the queued input and its reservations unless it commits",
+			async fault => {
+				using tempDir = TempDir.createSync("@omp-commit-points-new-queue-");
+				const { a, session, manager } = await runA(tempDir);
+				session.agent.followUp({ role: "user", content: C_TEXT, timestamp: Date.now() });
+				const released = queueHeldDelivery(session);
+				const reset = session.agent.reset.bind(session.agent);
+				const clear = session.agent.clearAllQueues.bind(session.agent);
+				let inReset = false;
+				let thrown = false;
+				spyOn(session.agent, "reset").mockImplementation(() => {
+					if (fault === "before" && !thrown) {
+						thrown = true;
+						throw new Error("reset failed");
+					}
+					inReset = true;
+					try {
+						reset();
+					} finally {
+						inReset = false;
+					}
+				});
+				spyOn(session.agent, "clearAllQueues").mockImplementation(() => {
+					clear();
+					if (fault === "after-clear" && inReset && !thrown) {
+						thrown = true;
+						throw new Error("a queue listener failed");
+					}
+				});
+
+				const outcome = await outcomeOf(session.newSession());
+
+				expect({
+					outcome,
+					onA: manager.getSessionFile() === a,
+					live: marksIn(session.agent.state.messages),
+					queued: marksIn(session.agent.peekFollowUpQueue()),
+					held: count(session.agent.peekFollowUpQueue(), "held-delivery"),
+					released: released(),
+				}).toEqual(
+					fault === "none"
+						? { outcome: "ran: true", onA: false, live: [], queued: [], held: 0, released: 1 }
+						: {
+								outcome: fault === "before" ? "failed: reset failed" : "failed: a queue listener failed",
+								onA: true,
+								live: A_WHOLE,
+								queued: [C_TEXT],
+								held: 1,
+								released: 0,
+							},
+				);
+			},
+		);
 	});
 
 	describe("copies of the session: whole fork, branch, entry fork, /btw", () => {
@@ -283,6 +562,32 @@ describe("a session transition commits at one step", () => {
 			expect({ after, nextInA: holds(a, C_TEXT) }).toEqual({
 				after: { ...before, file: a },
 				nextInA: true,
+			});
+		});
+
+		it("a whole-session fork whose first binding observer throws at the move to the copy resolves there, runs the next observer, and reports it once", async () => {
+			using tempDir = TempDir.createSync("@omp-commit-points-fork-binding-");
+			const { a, session, manager } = await runA(tempDir);
+			const calls: string[] = [];
+			session.onSessionBindingChanged(file => {
+				if (file === a) return;
+				calls.push("first");
+				throw new Error("the first binding observer failed");
+			});
+			session.onSessionBindingChanged(file => {
+				if (file !== a) calls.push("next");
+			});
+			const failures = new FailuresAfterCommit();
+
+			const outcome = await outcomeOf(session.fork(undefined, { failuresAfterCommit: failures }));
+
+			expect({ outcome, onCopy: manager.getSessionFile() !== a, calls, failures: failures.messages }).toEqual({
+				outcome: "ran: true",
+				onCopy: true,
+				calls: ["first", "next"],
+				failures: [
+					`Forked into session ${manager.getSessionId()}, but finishing the fork failed: the first binding observer failed`,
+				],
 			});
 		});
 
@@ -311,6 +616,36 @@ describe("a session transition commits at one step", () => {
 					listed: await listed(),
 					journals: journalsIn(path.dirname(a)),
 				}).toEqual({ outcome: "failed: cannot reset memory", file: a, ...before });
+			},
+		);
+
+		// Each cleanup step of the rollback runs on its own: the shell hand-back that fails does not keep the copy.
+		it.each([
+			{ name: "branch", run: (session: AgentSession) => session.branch(entryOf(session, A_LATER)) },
+			{ name: "entry fork", run: (session: AgentSession) => session.fork(entryOf(session, A_ROOT)) },
+			{ name: "/btw promotion", run: promoteBtw },
+		])(
+			"a $name whose memory reset fails and whose rollback's first shell hand-back fails still leaves no copy",
+			async ({ run }) => {
+				using tempDir = TempDir.createSync("@omp-commit-points-copy-cleanup-");
+				const { a, session, manager } = await runA(tempDir);
+				const listed = async () =>
+					(await SessionManager.list(tempDir.path(), path.dirname(a), manager.getStorage())).map(info => info.id);
+				const before = { listed: await listed(), journals: journalsIn(path.dirname(a)) };
+				spyOn(SessionMemory.prototype, "resetContextForNewTranscript").mockRejectedValueOnce(
+					new Error("cannot reset memory"),
+				);
+				const handBackFailed = failFirstShellHandBack();
+
+				const outcome = await outcomeOf(run(session));
+
+				expect({
+					outcome,
+					handBackFailed: handBackFailed(),
+					file: manager.getSessionFile(),
+					listed: await listed(),
+					journals: journalsIn(path.dirname(a)),
+				}).toEqual({ outcome: "failed: cannot reset memory", handBackFailed: true, file: a, ...before });
 			},
 		);
 	});
@@ -458,6 +793,59 @@ describe("a session transition commits at one step", () => {
 				],
 			});
 		});
+
+		it("a switch whose session-change observer throws an error whose message has no string form resolves on B and reports it and the next observer's failure", async () => {
+			using tempDir = TempDir.createSync("@omp-commit-points-switch-unprintable-");
+			const { b, session } = await runA(tempDir);
+			session.registerSessionChangeCallback(() => {
+				const error = new Error();
+				Object.defineProperty(error, "message", { value: Object.create(null) });
+				throw error;
+			});
+			session.registerSessionChangeCallback(fail("the next observer failed"));
+			const failures = new FailuresAfterCommit();
+
+			const outcome = await outcomeOf(session.switchSession(b, { failuresAfterCommit: failures }));
+			const moved = `Switched to session ${session.sessionManager.getSessionId()}, but finishing the switch failed`;
+
+			expect({ outcome, file: session.sessionFile, failures: [...failures.messages].sort() }).toEqual({
+				outcome: "ran: true",
+				file: b,
+				failures: [`${moved}: [object Error]`, `${moved}: the next observer failed`],
+			});
+		});
+
+		it("a switch that names its model, whose reconciler selects another after the adoption, keeps the reconciler's model live and last in B's journal", async () => {
+			using tempDir = TempDir.createSync("@omp-commit-points-switch-selection-");
+			const { b, session } = await runA(tempDir);
+			const named = otherModel(session);
+			const selected = thirdModel(session, named);
+			session.setSessionSwitchReconciler(async () => {
+				if (session.sessionManager.getSessionFile() !== b) return;
+				await session.setModel(selected);
+			});
+
+			const outcome = await outcomeOf(session.switchSession(b, { model: named }));
+			await session.sessionManager.flush();
+			const models = (await journalRecords(b)).modelChanges;
+
+			expect({ outcome, live: session.requestedModel?.id, last: models.at(-1) }).toEqual({
+				outcome: "ran: true",
+				live: selected.id,
+				last: `${selected.provider}/${selected.id}`,
+			});
+		});
+
+		it("a switch into an interrupted turn whose target's model cools serves the fallback with the fallback's context and the abort", async () => {
+			expect(await switchIntoInterruptedTurnWhileTargetCools()).toEqual({
+				switched: "ran: true",
+				model: "claude-sonnet-4-5",
+				olderSummaryLive: true,
+				olderSummaryManager: true,
+				abortsLive: 1,
+				abortsOnDisk: 1,
+			});
+		}, 180_000);
 	});
 
 	describe("/clear", () => {
@@ -481,6 +869,24 @@ describe("a session transition commits at one step", () => {
 				manager: [],
 				failures: ["Cleared the context, but finishing the reset failed: cannot release the queues"],
 			});
+		});
+
+		it("a reset that fails before it empties the messages rejects with the queued input and its reservations kept", async () => {
+			using tempDir = TempDir.createSync("@omp-commit-points-clear-before-");
+			const { session } = await runA(tempDir);
+			session.agent.followUp({ role: "user", content: C_TEXT, timestamp: Date.now() });
+			const released = queueHeldDelivery(session);
+			spyOn(session.agent, "reset").mockImplementationOnce(fail("reset failed"));
+
+			const outcome = await outcomeOf(session.resetSessionContext());
+
+			expect({
+				outcome,
+				live: marksIn(session.agent.state.messages),
+				queued: marksIn(session.agent.peekFollowUpQueue()),
+				held: count(session.agent.peekFollowUpQueue(), "held-delivery"),
+				released: released(),
+			}).toEqual({ outcome: "failed: reset failed", live: A_WHOLE, queued: [C_TEXT], held: 1, released: 0 });
 		});
 	});
 
@@ -615,14 +1021,62 @@ describe("a session transition commits at one step", () => {
 			});
 		});
 
+		/** Whether the manager's leaf is a branch summary: the summary a navigation's commit wrote. */
+		function onSummary(manager: SessionManager): boolean {
+			return manager.getEntry(manager.getLeafId() ?? "")?.type === "branch_summary";
+		}
+		const REBUILD_SUMMARY = "MARK_TREE_REBUILD_SUMMARY";
+		const summarizing: ExtensionFactory = api =>
+			api.on("session_before_tree", async () => ({ summary: { summary: REBUILD_SUMMARY } }));
+
+		it("a navigation whose landed branch's context cannot be built rejects with the leaf, the journal and the agent where they were", async () => {
+			using tempDir = TempDir.createSync("@omp-commit-points-tree-prebuild-");
+			const { a, session, manager } = await runA(tempDir);
+			await manager.flush();
+			const leafBefore = manager.getLeafId();
+			const before = { leaf: leafBefore, entries: manager.getEntries().length, onDisk: fs.readFileSync(a, "utf8") };
+			const build = manager.buildSessionContext.bind(manager);
+			let thrown = 0;
+			spyOn(manager, "buildSessionContext").mockImplementation(options => {
+				if (manager.getLeafId() !== leafBefore) {
+					thrown++;
+					throw new Error("cannot build the landed branch's context");
+				}
+				return build(options);
+			});
+			const failures = new FailuresAfterCommit();
+
+			const outcome = await outcomeOf(
+				session.navigateTree(entryOf(session, A_LATER), { failuresAfterCommit: failures }),
+			);
+			await manager.flush();
+
+			expect({
+				outcome,
+				thrown: thrown > 0,
+				leaf: manager.getLeafId(),
+				entries: manager.getEntries().length,
+				onDisk: fs.readFileSync(a, "utf8"),
+				live: marksIn(session.agent.state.messages),
+				failures: failures.messages,
+			}).toEqual({
+				outcome: "failed: cannot build the landed branch's context",
+				thrown: true,
+				...before,
+				live: A_WHOLE,
+				failures: [],
+			});
+		});
+
+		// The build that fails runs after the commit, on the branch with the summary the commit wrote. The first build on
+		// the landed branch runs before the commit, and a failure there rejects the navigation (above).
 		it("a navigation whose first context build after the commit fails resolves with the agent on the manager's branch, and reports it once", async () => {
 			using tempDir = TempDir.createSync("@omp-commit-points-tree-rebuild-");
-			const { session, manager } = await runA(tempDir);
-			const leafBefore = manager.getLeafId();
+			const { session, manager } = await runA(tempDir, { extensions: [summarizing] });
 			const build = manager.buildSessionContext.bind(manager);
 			let armed = true;
 			spyOn(manager, "buildSessionContext").mockImplementation(options => {
-				if (armed && manager.getLeafId() !== leafBefore) {
+				if (armed && onSummary(manager)) {
 					armed = false;
 					throw new Error("cannot build the branch's context");
 				}
@@ -630,13 +1084,17 @@ describe("a session transition commits at one step", () => {
 			});
 			const failures = new FailuresAfterCommit();
 
-			// The later A turn goes back to the editor: the branch is A's root turn alone.
-			const result = await session.navigateTree(entryOf(session, A_LATER), { failuresAfterCommit: failures });
+			// The later A turn goes back to the editor: the branch is A's root turn and the summary.
+			const result = await session.navigateTree(entryOf(session, A_LATER), {
+				summarize: true,
+				failuresAfterCommit: failures,
+			});
 
 			expect({
 				thrown: !armed,
 				editor: result.editorText,
 				live: marksIn(session.agent.state.messages),
+				liveSummaries: count(session.agent.state.messages, REBUILD_SUMMARY),
 				manager: marksIn(manager.buildSessionContext().messages),
 				returned: marksIn(result.sessionContext?.messages),
 				failures: failures.messages,
@@ -644,8 +1102,51 @@ describe("a session transition commits at one step", () => {
 				thrown: true,
 				editor: A_LATER,
 				live: [A_ROOT],
+				liveSummaries: 1,
 				manager: [A_ROOT],
 				returned: [A_ROOT],
+				failures: [
+					"Moved to another point of the session tree, but finishing the navigation failed: cannot build the branch's context",
+				],
+			});
+		});
+
+		it("a navigation whose context build after the commit always fails resolves with the agent on the landed branch as built before the commit, and reports it once", async () => {
+			using tempDir = TempDir.createSync("@omp-commit-points-tree-fallback-");
+			const { session, manager } = await runA(tempDir, { extensions: [summarizing] });
+			const build = manager.buildSessionContext.bind(manager);
+			let thrown = 0;
+			spyOn(manager, "buildSessionContext").mockImplementation(options => {
+				if (onSummary(manager)) {
+					thrown++;
+					throw new Error("cannot build the branch's context");
+				}
+				return build(options);
+			});
+			const failures = new FailuresAfterCommit();
+
+			const outcome = await outcomeOf(
+				session.navigateTree(entryOf(session, A_LATER), { summarize: true, failuresAfterCommit: failures }),
+			);
+			// The manager's branch, read past the fault: A's root turn and the summary.
+			const branch = build().messages;
+
+			expect({
+				outcome: outcome.startsWith("ran: ") ? "ran" : outcome,
+				thrown: thrown > 1,
+				live: marksIn(session.agent.state.messages),
+				liveSummaries: count(session.agent.state.messages, REBUILD_SUMMARY),
+				manager: marksIn(branch),
+				managerSummaries: count(branch, REBUILD_SUMMARY),
+				failures: failures.messages,
+			}).toEqual({
+				outcome: "ran",
+				thrown: true,
+				// The landed branch as built before the commit: the summary the commit wrote is the one difference.
+				live: [A_ROOT],
+				liveSummaries: 0,
+				manager: [A_ROOT],
+				managerSummaries: 1,
 				failures: [
 					"Moved to another point of the session tree, but finishing the navigation failed: cannot build the branch's context",
 				],
@@ -719,6 +1220,151 @@ describe("a session transition commits at one step", () => {
 			expect(failure).toStartWith(`Moved the session to ${path.resolve(movedCwd)}, but finishing the move failed: `);
 			expect(failure).toContain("destination unavailable; moving it back failed too: ");
 			expect(failure).toContain("the source is unavailable");
+		});
+
+		it("a move whose first binding observer throws at the destination resolves there, runs the next observer, and reports it once", async () => {
+			using tempDir = TempDir.createSync("@omp-commit-points-move-binding-");
+			const { a, session, manager } = await runA(tempDir);
+			const movedCwd = tempDir.join("moved-cwd");
+			fs.mkdirSync(movedCwd, { recursive: true });
+			const movedDir = tempDir.join("moved");
+			const calls: string[] = [];
+			session.onSessionBindingChanged(file => {
+				if (file === a) return;
+				calls.push("first");
+				throw new Error("the first binding observer failed");
+			});
+			session.onSessionBindingChanged(file => {
+				if (file !== a) calls.push("next");
+			});
+			const failures = new FailuresAfterCommit();
+
+			const outcome = await outcomeOf(session.moveSession(movedCwd, movedDir, { failuresAfterCommit: failures }));
+
+			expect({ outcome, file: manager.getSessionFile(), calls, failures: failures.messages }).toEqual({
+				outcome: "ran: undefined",
+				file: path.join(movedDir, path.basename(a)),
+				calls: ["first", "next"],
+				failures: [
+					`Moved the session to ${path.resolve(movedCwd)}, but finishing the move failed: the first binding observer failed`,
+				],
+			});
+		});
+	});
+
+	describe("a custom command's new session", () => {
+		it("whose setup throws, on a session with no extension runner, resolves on the new session and reports the setup once", async () => {
+			using tempDir = TempDir.createSync("@omp-commit-points-command-setup-");
+			const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+			if (!model) throw new Error("Expected the bundled model anthropic/claude-sonnet-4-5");
+			const manager = SessionManager.create(tempDir.path(), tempDir.join("sessions"));
+			openManagers.push(manager);
+			manager.appendMessage({ role: "user", content: A_ROOT, timestamp: Date.now() });
+			let setupResult: unknown;
+			const session = new AgentSession({
+				agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
+				sessionManager: manager,
+				settings: Settings.isolated(),
+				modelRegistry,
+				customCommands: [
+					{
+						path: "start-over.ts",
+						resolvedPath: tempDir.join("start-over.ts"),
+						source: "project",
+						command: {
+							name: "start-over",
+							description: "Start a new session",
+							execute: async (_args, ctx) => {
+								setupResult = await outcomeOf(ctx.newSession({ setup: fail("setup refused") }));
+								return "";
+							},
+						},
+					},
+				],
+			});
+			openSessions.push(session);
+			const notices = errorNotices(session);
+			const idBefore = manager.getSessionId();
+
+			await session.prompt("/start-over");
+
+			expect({ setupResult, moved: manager.getSessionId() !== idBefore, notices }).toEqual({
+				setupResult: `ran: ${JSON.stringify({ cancelled: false })}`,
+				moved: true,
+				notices: [
+					`Started new session ${manager.getSessionId()}, but finishing the new session failed: setup refused`,
+				],
+			});
+		});
+	});
+
+	describe("checkpoint rewind", () => {
+		it("a rewind whose report record fails after the commit resolves on the checkpoint's branch and reports it once", async () => {
+			using tempDir = TempDir.createSync("@omp-commit-points-rewind-report-");
+			const { session, manager, rewind } = await rewoundExploration(tempDir);
+			const append = manager.appendCustomMessageEntry.bind(manager);
+			spyOn(manager, "appendCustomMessageEntry").mockImplementation((...args) => {
+				if (args[0] === REWIND_REPORT_MESSAGE_TYPE) throw new Error("cannot record the rewind report");
+				return append(...args);
+			});
+			const notices = errorNotices(session);
+
+			const outcome = await outcomeOf(Promise.resolve(rewind()));
+
+			expect({
+				outcome,
+				summaries: onBranch(manager, "branch_summary"),
+				reports: onBranch(manager, "custom_message", REWIND_REPORT_MESSAGE_TYPE),
+				live: marksIn(session.agent.state.messages),
+				agrees:
+					session.agent.state.messages.map(message => message.role).join() ===
+					manager
+						.buildSessionContext()
+						.messages.map(message => message.role)
+						.join(),
+				checkpoint: session.getCheckpointState(),
+				notices,
+			}).toEqual({
+				outcome: "ran: undefined",
+				summaries: 1,
+				reports: 0,
+				live: [A_ROOT],
+				agrees: true,
+				checkpoint: undefined,
+				notices: ["Rewound to the checkpoint, but finishing the rewind failed: cannot record the rewind report"],
+			});
+		});
+
+		it("a rewind whose checkpoint's context cannot be built rejects with nothing written and the exploration live, and a retry rewinds", async () => {
+			using tempDir = TempDir.createSync("@omp-commit-points-rewind-build-");
+			const { session, manager, rewind } = await rewoundExploration(tempDir);
+			const leafBefore = manager.getLeafId();
+			spyOn(session, "buildDisplaySessionContext").mockImplementationOnce(
+				fail("cannot build the checkpoint's context"),
+			);
+
+			const outcome = await outcomeOf(Promise.resolve(rewind()));
+			const afterFailure = {
+				leaf: manager.getLeafId(),
+				summaries: onBranch(manager, "branch_summary"),
+				live: marksIn(session.agent.state.messages),
+				checkpoint: session.getCheckpointState() !== undefined,
+			};
+			const retry = await outcomeOf(Promise.resolve(rewind()));
+
+			expect({
+				outcome,
+				afterFailure,
+				retry,
+				summaries: onBranch(manager, "branch_summary"),
+				live: marksIn(session.agent.state.messages),
+			}).toEqual({
+				outcome: "failed: cannot build the checkpoint's context",
+				afterFailure: { leaf: leafBefore, summaries: 0, live: A_WHOLE, checkpoint: true },
+				retry: "ran: undefined",
+				summaries: 1,
+				live: [A_ROOT],
+			});
 		});
 	});
 });

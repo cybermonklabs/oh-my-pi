@@ -942,7 +942,11 @@ interface DrainedAgentEvent {
 }
 
 interface WriteBranch {
-	readonly version: number;
+	/**
+	 * The manager's branch selection version the writes were made under. A navigation that rejects after it moved the
+	 * leaf there and back sets it to the version that move left, since the branch is still theirs.
+	 */
+	version: number;
 	/** The branch tail when /tree left it, advanced by deferred appends. */
 	leftLeaf?: string | null;
 }
@@ -2745,6 +2749,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly #bindingObservers = new Set<(sessionFile: string | undefined) => void>();
 	/** Unsubscribes the manager's journal-move notice that feeds {@link #bindingObservers}. */
 	#bindingFollow: (() => void) | undefined;
+	/**
+	 * Where an observer's throw goes when the manager's journal moves outside a held conversation: the failures of the
+	 * whole fork or `/move` that moves it, which reports them once it commits ({@link #collectingBindingFailures}).
+	 * Unset, it is logged.
+	 */
+	#bindingFailures: unknown[] | undefined;
 	/**
 	 * What this session publishes: the journal its readers are given with {@link messages}, and how many
 	 * conversations it has published ({@link sessionBindingSeq}). Read through {@link #publishedBinding}.
@@ -12813,11 +12823,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		for (const release of this.#retainedMemoryReleases) release();
 	}
 
-	/** Release reservations for queued records the session is about to discard. */
-	#releaseQueuedInputReservations(): void {
-		const records = [...this.agent.peekSteeringQueue(), ...this.agent.peekFollowUpQueue()];
+	/**
+	 * Release reservations for queued records the session discards: by default those queued now, or `records`, those a
+	 * transition took out of the queues and dropped once it committed.
+	 */
+	#releaseQueuedInputReservations(
+		records: AgentMessage[] = [...this.agent.peekSteeringQueue(), ...this.agent.peekFollowUpQueue()],
+	): void {
 		this.#releaseTtsrReservations(records);
 		this.#discardInputReservations(records);
+	}
+
+	/**
+	 * Release the reservations of `records`, the input queued before a reset that committed, which the reset took out
+	 * of the queues: one still queued keeps its reservations for the turn that takes it.
+	 */
+	#releaseDroppedInputReservations(records: readonly AgentMessage[]): void {
+		const stillQueued = new Set([...this.agent.peekSteeringQueue(), ...this.agent.peekFollowUpQueue()]);
+		this.#releaseQueuedInputReservations(records.filter(record => !stillQueued.has(record)));
 	}
 
 	#releaseTtsrReservations(messages: AgentMessage[]): void {
@@ -12916,7 +12939,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// The cleared context is the one the session runs from the agent's reset on: no step below puts the dropped
 		// conversation back, so none of them rejects the reset ({@link TransitionSteps}).
 		const steps = new TransitionSteps();
-		this.#releaseQueuedInputReservations();
+		// Released only once the reset committed, and only for the input it took out of the queues: a reset that rejects
+		// leaves the queued input with its reservations.
+		const queued = [...this.agent.peekSteeringQueue(), ...this.agent.peekFollowUpQueue()];
 		try {
 			this.agent.reset();
 		} catch (error) {
@@ -12928,6 +12953,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			steps.failed(error);
 		}
 		steps.commit();
+		steps.run(() => this.#releaseDroppedInputReservations(queued));
 		// A completed maintenance release's hold has nothing left to put first.
 		steps.run(() => this.#maintenance.releaseQueuedDeliveryHolds());
 		// The cached conversation went with it: the next user turn on `auto` classifies its level again.
@@ -14528,8 +14554,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#publishedBinding();
 		this.#bindingObservers.add(observer);
 		this.#bindingFollow ??= this.sessionManager.onSessionFileChanged(() => {
-			// While a transition holds the conversation, the transition publishes the move.
-			if (!this.#conversationHold) this.#publishBinding(this.#publishedBinding().seq);
+			// While a transition holds the conversation, the transition publishes the move. A whole fork or `/move`
+			// that moves the journal now takes what an observer throws ({@link #collectingBindingFailures}).
+			if (!this.#conversationHold) this.#publishBinding(this.#publishedBinding().seq, this.#bindingFailures);
 		});
 		return () => {
 			this.#bindingObservers.delete(observer);
@@ -14559,6 +14586,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				else logger.warn("Session binding observer failed", { error: describeThrown(error) });
 			}
 		}
+	}
+
+	/**
+	 * Run `move`, the manager's journal move of a whole fork or a `/move`, which publishes outside a held conversation,
+	 * with what the binding observers throw meanwhile collected into `failures`: the transition reports them once it
+	 * commits, and logs them if it rolls back ({@link #logBindingFailures}).
+	 */
+	async #collectingBindingFailures<T>(failures: unknown[], move: () => Promise<T>): Promise<T> {
+		const outer = this.#bindingFailures;
+		this.#bindingFailures = failures;
+		try {
+			return await move();
+		} finally {
+			this.#bindingFailures = outer;
+		}
+	}
+
+	/** Log what the binding observers threw during a move that rolled back: no committed transition reports them. */
+	#logBindingFailures(failures: readonly unknown[]): void {
+		for (const error of failures) logger.warn("Session binding observer failed", { error: describeThrown(error) });
 	}
 
 	/**
@@ -17451,14 +17498,43 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			backgroundToolCall: () => undefined,
 			waitForIdle: () => this.waitForIdle(),
 			newSession: async options => {
-				const success = await this.newSession({ parentSession: options?.parentSession });
-				if (!success) {
-					return { cancelled: true };
+				// The extension's setup runs once the new session committed: a setup that throws is one of the steps that
+				// failed after the commit. This context shows them, the session's own with it, once, after the setup ran.
+				const failures = new FailuresAfterCommit();
+				try {
+					const success = await this.newSession({
+						parentSession: options?.parentSession,
+						failuresAfterCommit: failures,
+					});
+					if (!success) {
+						return { cancelled: true };
+					}
+					if (options?.setup) {
+						try {
+							await options.setup(this.sessionManager);
+						} catch (error) {
+							failures.add(
+								failureAfterCommitMessage(
+									`Started new session ${this.sessionManager.getSessionId()}`,
+									"new session",
+									error,
+								),
+							);
+						}
+					}
+					return { cancelled: false };
+				} finally {
+					for (const message of failures.messages) {
+						try {
+							this.emitNotice("error", message);
+						} catch (error) {
+							logger.warn("Failed to show a step that failed after a new session committed", {
+								message,
+								error: describeThrown(error),
+							});
+						}
+					}
 				}
-				if (options?.setup) {
-					await options.setup(this.sessionManager);
-				}
-				return { cancelled: false };
 			},
 			branch: async entryId => {
 				const result = await this.branch(entryId);
@@ -21287,16 +21363,33 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 				this.#throwIfDisposedDuringTransition();
 				// The rollback boundary of /new: nothing after this rolls it back. The new journal and its empty
-				// conversation are published in one step.
+				// conversation are published in one step. The input queued for the session left stays queued, with its
+				// reservations, if the install throws: the hold puts the conversation back, and the queues come back
+				// here. It is dropped, and its reservations released, only once the new session committed.
+				const queued = {
+					steering: [...this.agent.peekSteeringQueue()],
+					followUp: [...this.agent.peekFollowUpQueue()],
+				};
 				const observerFailures = conversation.publish("conversation", () => {
-					this.#releaseQueuedInputReservations();
-					this.agent.reset();
-					this.tokenRate.reset();
+					try {
+						this.agent.reset();
+						this.tokenRate.reset();
+					} catch (error) {
+						try {
+							this.agent.replaceQueues(queued.steering, queued.followUp);
+						} catch (restoreError) {
+							logger.warn("Failed to put back the input queued before a new session that rolled back", {
+								error: describeThrown(restoreError),
+							});
+						}
+						throw error;
+					}
 				});
 				// Committed: a step below that throws keeps the new journal.
 				steps.commit();
 				for (const failure of observerFailures) steps.failed(failure);
 				startedSessionFile = undefined;
+				steps.run(() => this.#releaseDroppedInputReservations([...queued.steering, ...queued.followUp]));
 				// What the agent emitted after the flush was the session left's: its journal takes it, unless it is
 				// deleted.
 				steps.run(() => {
@@ -21320,8 +21413,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			} finally {
 				// The manager drops the old entries before it writes the new journal, so release
 				// what the cache indexed from them even when that write fails.
-				steps.run(() => this.#maintenance.clearPrefixToolCalls());
-				if (!bashSettled) steps.run(() => this.#bash.finishSessionTransition(bashTransition, steps.committed));
+				if (steps.committed) {
+					steps.run(() => this.#maintenance.clearPrefixToolCalls());
+					if (!bashSettled) steps.run(() => this.#bash.finishSessionTransition(bashTransition, true));
+				} else {
+					await this.#runRollbackSteps("new session", [
+						() => this.#maintenance.clearPrefixToolCalls(),
+						() => {
+							if (!bashSettled) this.#bash.finishSessionTransition(bashTransition, false);
+						},
+					]);
+				}
 				bashSettled = true;
 			}
 
@@ -21405,25 +21507,36 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await steps.wait(() => outgoingEventsWritten);
 			return true;
 		} finally {
-			if (steps.committed) steps.run(() => instanceChange.commit());
-			else instanceChange.rollBack();
-			// A step before the inner block (the recorder drain) threw: Bash's writer goes back to this session.
-			if (!bashSettled) this.#bash.finishSessionTransition(bashTransition, false);
-			// Not deleted: the journal /delete would have deleted is the session's again, and takes its writes.
-			if (!steps.committed && droppedSessionFile) this.#droppedWriteJournals.delete(droppedSessionFile);
-			// Rolled back: the events kept meanwhile are in this session's journal before the transition ends.
-			if (!steps.committed) await eventPause.release("current");
-			if (startedSessionFile !== undefined) await this.#deleteRolledBackJournal(startedSessionFile, "new session");
-			if (advisorRecordersDetached) {
-				if (steps.committed) steps.run(() => this.#advisors.resetSessionState());
-				else this.#advisors.reattachRecorderFeeds();
-			}
 			if (steps.committed) {
+				steps.run(() => instanceChange.commit());
+				if (advisorRecordersDetached) steps.run(() => this.#advisors.resetSessionState());
 				this.#reportFailuresAfterCommit(
 					steps,
 					{ moved: `Started new session ${this.sessionManager.getSessionId()}`, transition: "new session" },
 					{ failuresAfterCommit },
 				);
+			} else {
+				await this.#runRollbackSteps("new session", [
+					// First, so no later step of the rollback that throws leaves the session refusing every message.
+					() => instanceChange.rollBack(),
+					// A step before the inner block (the recorder drain) threw: Bash's writer goes back to this session.
+					() => {
+						if (!bashSettled) this.#bash.finishSessionTransition(bashTransition, false);
+					},
+					// Not deleted: the journal /delete would have deleted is the session's again, and takes its writes.
+					() => {
+						if (droppedSessionFile) this.#droppedWriteJournals.delete(droppedSessionFile);
+					},
+					// Rolled back: the events kept meanwhile are in this session's journal before the transition ends.
+					() => eventPause.release("current"),
+					() =>
+						startedSessionFile !== undefined
+							? this.#deleteRolledBackJournal(startedSessionFile, "new session")
+							: undefined,
+					() => {
+						if (advisorRecordersDetached) this.#advisors.reattachRecorderFeeds();
+					},
+				]);
 			}
 		}
 	}
@@ -21521,16 +21634,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 			// Fork the session (creates new session file with same entries)
 			let forkResult: { oldSessionFile: string; newSessionFile: string } | undefined;
+			// The manager publishes the copy's journal to the binding observers as it moves to it: what one throws is the
+			// fork's to report once it commits.
+			const bindingFailures: unknown[] = [];
 			try {
 				// No file means fork() is a no-op. Otherwise invalidate admitted
 				// prompt setup before the asynchronous identity rewrite begins.
 				if (previousSessionFile) this.#promptGeneration++;
-				forkResult = await this.sessionManager.fork();
+				forkResult = await this.#collectingBindingFailures(bindingFailures, () => this.sessionManager.fork());
 			} catch (error) {
-				this.#bash.finishSessionTransition(bashTransition, false);
-				// A fork whose file failed to publish leaves the manager on the session it forked, under its id: the live
-				// summaries follow the journal the manager is on again.
-				this.#maintenance.followJournalCopy();
+				this.#logBindingFailures(bindingFailures);
+				await this.#runRollbackSteps("fork", [
+					() => this.#bash.finishSessionTransition(bashTransition, false),
+					// A fork whose file failed to publish leaves the manager on the session it forked, under its id: the
+					// live summaries follow the journal the manager is on again.
+					() => this.#maintenance.followJournalCopy(),
+				]);
 				throw error;
 			}
 			if (!forkResult) {
@@ -21539,6 +21658,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			// Committed: the manager runs the copy, and the conversation goes on in it.
 			steps.commit();
+			for (const failure of bindingFailures) steps.failed(failure);
 			const { oldSessionFile, newSessionFile } = forkResult;
 			steps.run(() => this.#rememberWholeFork());
 			steps.run(() => this.#bash.markSessionTransition(bashTransition));
@@ -21575,7 +21695,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 			return true;
 		} finally {
-			if (advisorRecordersDetached) steps.run(() => this.#advisors.reattachRecorderFeeds());
+			if (advisorRecordersDetached) {
+				if (steps.committed) steps.run(() => this.#advisors.reattachRecorderFeeds());
+				else await this.#runRollbackSteps("fork", [() => this.#advisors.reattachRecorderFeeds()]);
+			}
 			if (steps.committed) {
 				this.#reportFailuresAfterCommit(
 					steps,
@@ -21655,12 +21778,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// The rollback puts back the header and every entry: those before the newest compaction's cut are read first.
 		if (manager.isHistoryLoaded?.() === false) await manager.loadHistory();
 		const state = manager.captureState();
+		// The manager publishes the destination's journal to the binding observers as it moves there, and the source's
+		// if it moves back: what one throws is the move's to report once it commits, and is logged if it rolls back.
+		const bindingFailures: unknown[] = [];
+		const steps = new TransitionSteps();
 		try {
-			await manager.moveTo(newCwd, targetSessionDir);
+			await this.#collectingBindingFailures(bindingFailures, () => manager.moveTo(newCwd, targetSessionDir));
 		} catch (moveError) {
-			if (manager.getSessionFile() === state.sessionFile && manager.getCwd() === state.cwd) throw moveError;
+			if (manager.getSessionFile() === state.sessionFile && manager.getCwd() === state.cwd) {
+				this.#logBindingFailures(bindingFailures);
+				throw moveError;
+			}
 			try {
-				await manager.rollbackMove(state);
+				await this.#collectingBindingFailures(bindingFailures, () => manager.rollbackMove(state));
 			} catch (rollbackError) {
 				// Back at the source, with only its header's rewrite failed: the session did not move.
 				if (manager.getSessionFile() === state.sessionFile && manager.getCwd() === state.cwd) {
@@ -21668,22 +21798,27 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						sessionFile: state.sessionFile,
 						error: describeThrown(rollbackError),
 					});
+					this.#logBindingFailures(bindingFailures);
 					throw moveError;
 				}
-				const steps = new TransitionSteps();
 				steps.commit();
 				steps.failed(
 					new Error(`${describeThrown(moveError)}; moving it back failed too: ${describeThrown(rollbackError)}`),
 				);
-				this.#reportFailuresAfterCommit(
-					steps,
-					{ moved: `Moved the session to ${manager.getCwd()}`, transition: "move" },
-					options,
-				);
-				return;
 			}
-			throw moveError;
+			if (!steps.committed) {
+				this.#logBindingFailures(bindingFailures);
+				throw moveError;
+			}
 		}
+		// The session is at the destination: the move resolves, and reports what failed on the way.
+		steps.commit();
+		for (const failure of bindingFailures) steps.failed(failure);
+		this.#reportFailuresAfterCommit(
+			steps,
+			{ moved: `Moved the session to ${manager.getCwd()}`, transition: "move" },
+			options,
+		);
 	}
 
 	// =========================================================================
@@ -22189,75 +22324,88 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const explorationPromptDigest = this.#tools.recordedPromptDigest();
 		const explorationToolsDigest = this.#tools.recordedToolsDigest();
 		const explorationBranch = this.sessionManager.getBranchView();
-		this.#bash.withBranchTransition(() => {
+		// The rewind commits at its move onto the checkpoint, with the exploration's summary recorded there. Before it
+		// the checkpoint's branch builds into a context, so a build that fails rejects with the session on the
+		// exploration and nothing written. Each step after it runs, and one that fails is reported: the rewind stays.
+		const { checkpointEntryId } = checkpointState;
+		let rewindLeaf = checkpointEntryId;
+		if (rewindLeaf !== null && !this.sessionManager.getEntry(rewindLeaf)) {
+			logger.warn("Rewind branch checkpoint missing, falling back to root", { checkpointEntryId });
+			rewindLeaf = null;
+		}
+		const explorationWrites = this.#messageWriteOrigin(this.#promptGeneration).branch;
+		const explorationLeaf = this.sessionManager.getLeafId();
+		const versionBefore = this.sessionManager.getBranchSelectionVersion();
+		const checkpointContext = this.#bash.withBranchTransition((): SessionContext => {
+			this.#moveLeaf(rewindLeaf);
 			try {
-				this.sessionManager.branchWithSummary(checkpointState.checkpointEntryId, report, {
-					startedAt: checkpointState.startedAt,
-				});
+				const context = this.buildDisplaySessionContext();
+				this.sessionManager.branchWithSummary(rewindLeaf, report, { startedAt: checkpointState.startedAt });
+				return context;
 			} catch (error) {
-				logger.warn("Rewind branch checkpoint missing, falling back to root", {
-					error: error instanceof Error ? error.message : String(error),
-				});
-				this.sessionManager.branchWithSummary(null, report, { startedAt: checkpointState.startedAt });
+				this.#restoreLeaf(explorationLeaf, versionBefore, explorationWrites);
+				throw error;
 			}
 		});
+		const steps = new TransitionSteps();
+		steps.commit();
 
 		const rewoundAt = new Date().toISOString();
 		const details = { report, startedAt: checkpointState.startedAt, rewoundAt };
-		this.sessionManager.appendCustomMessageEntry(
-			REWIND_REPORT_MESSAGE_TYPE,
-			prompt.render(rewindReportTemplate, { report }),
-			false,
-			details,
-			"agent",
+		steps.run(() =>
+			this.sessionManager.appendCustomMessageEntry(
+				REWIND_REPORT_MESSAGE_TYPE,
+				prompt.render(rewindReportTemplate, { report }),
+				false,
+				details,
+				"agent",
+			),
 		);
 		// Rewind cuts the exploration branch, but sibling calls in this tool batch
 		// have already run. Reparent their calls and results together so the next
 		// provider turn (and a resumed session) can see their completed work.
-		if (turn?.message.role === "assistant") {
+		steps.run(() => {
+			if (turn?.message.role !== "assistant") return;
 			const siblingResults = turn.toolResults.filter(
 				result => semanticToolResult(result.toolName, result)?.toolName !== "rewind",
 			);
-			if (siblingResults.length > 0) {
-				const siblingIds = new Set(siblingResults.map(result => result.toolCallId));
-				const calls = turn.message.content.filter(
-					(block): block is ToolCall => block.type === "toolCall" && siblingIds.has(block.id),
+			if (siblingResults.length === 0) return;
+			const siblingIds = new Set(siblingResults.map(result => result.toolCallId));
+			const calls = turn.message.content.filter(
+				(block): block is ToolCall => block.type === "toolCall" && siblingIds.has(block.id),
+			);
+			if (calls.length === 0) return;
+			const callIds = new Set(calls.map(call => call.id));
+			const appendRetainedMessage = (message: AssistantMessage | ToolResultMessage, original = message): void => {
+				const key = sessionMessagePersistenceKey(original);
+				const entry = explorationBranch.findLast(
+					entry =>
+						entry.type === "message" &&
+						entry.message.timestamp === original.timestamp &&
+						entry.message.role === original.role &&
+						sessionMessagePersistenceKey(entry.message) === key &&
+						sameMessageContent(entry.message, original),
 				);
-				if (calls.length > 0) {
-					const callIds = new Set(calls.map(call => call.id));
-					const appendRetainedMessage = (
-						message: AssistantMessage | ToolResultMessage,
-						original = message,
-					): void => {
-						const key = sessionMessagePersistenceKey(original);
-						const entry = explorationBranch.findLast(
-							entry =>
-								entry.type === "message" &&
-								entry.message.timestamp === original.timestamp &&
-								entry.message.role === original.role &&
-								sessionMessagePersistenceKey(entry.message) === key &&
-								sameMessageContent(entry.message, original),
-						);
-						if (entry?.type === "message") {
-							this.sessionManager.appendEntryCopies([{ ...entry, message }]);
-						} else {
-							this.sessionManager.appendMessage(message);
-						}
-					};
-					// The rewind branch ends at the checkpoint, whose records may predate this reply's.
-					this.#tools.recordPromptDigest(explorationPromptDigest);
-					this.#tools.recordToolsDigest(explorationToolsDigest);
-					appendRetainedMessage(
-						sanitizeAssistantForReparentedHistory({ ...turn.message, content: calls }),
-						turn.message,
-					);
-					for (const result of siblingResults) {
-						if (callIds.has(result.toolCallId)) appendRetainedMessage(result);
-					}
+				if (entry?.type === "message") {
+					this.sessionManager.appendEntryCopies([{ ...entry, message }]);
+				} else {
+					this.sessionManager.appendMessage(message);
 				}
+			};
+			// The rewind branch ends at the checkpoint, whose records may predate this reply's.
+			this.#tools.recordPromptDigest(explorationPromptDigest);
+			this.#tools.recordToolsDigest(explorationToolsDigest);
+			appendRetainedMessage(
+				sanitizeAssistantForReparentedHistory({ ...turn.message, content: calls }),
+				turn.message,
+			);
+			for (const result of siblingResults) {
+				if (callIds.has(result.toolCallId)) appendRetainedMessage(result);
 			}
-		}
+		});
 		this.#lastCompletedRewind = { report, startedAt: checkpointState.startedAt, rewoundAt };
+		this.#checkpointState = undefined;
+		this.#pendingRewindReport = undefined;
 
 		if (activeMessages) {
 			for (const message of activeMessages) {
@@ -22266,20 +22414,65 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 			}
 		}
-		const sessionContext = this.buildDisplaySessionContext();
-		if (activeMessages) {
-			activeMessages.splice(0, activeMessages.length, ...sessionContext.messages);
-		}
-		this.replaceMessagesFromSessionContext(activeMessages ?? sessionContext.messages);
-		this.#advisors.resetSessionState({ preserveCost: true });
-		this.#todo.syncFromBranch();
-		this.#modelMentions.syncFromBranch();
-		this.#syncPlanReferenceToBranch();
+		// The rewound branch's context, built again now that it holds the summary and the report. A build that fails is
+		// reported, and made once more below, unreported if it fails again: the failure is already the rewind's.
+		let contextInstalled = false;
+		const installContext = (sessionContext: SessionContext): void => {
+			if (activeMessages) {
+				activeMessages.splice(0, activeMessages.length, ...sessionContext.messages);
+			}
+			this.replaceMessagesFromSessionContext(activeMessages ?? sessionContext.messages);
+			contextInstalled = true;
+		};
+		const installRewoundContext = (): void => installContext(this.buildDisplaySessionContext());
+		steps.run(installRewoundContext);
+		steps.run(() => this.#advisors.resetSessionState({ preserveCost: true }));
+		steps.run(() => this.#todo.syncFromBranch());
+		steps.run(() => this.#modelMentions.syncFromBranch());
+		steps.run(() => this.#syncPlanReferenceToBranch());
 		// A held settings change keeps declaring what the request the rewind branch continues from declared.
-		this.#tools.followBranchDeclarations();
-		this.#closeCodexProviderSessionsForHistoryRewrite();
-		this.#checkpointState = undefined;
-		this.#pendingRewindReport = undefined;
+		steps.run(() => this.#tools.followBranchDeclarations());
+		steps.run(() => this.#closeCodexProviderSessionsForHistoryRewrite());
+		if (!contextInstalled) {
+			try {
+				installRewoundContext();
+			} catch (error) {
+				logger.warn("The context of the branch a rewind moved to failed to build again", {
+					error: describeThrown(error),
+				});
+				// The agent goes on from the checkpoint as it was built before the commit: what the rewind wrote there
+				// (the summary, the report, the sibling results) is the one part it lacks, and cannot be built before
+				// the rewind writes it. The exploration it cut is no place to go on from.
+				try {
+					installContext(checkpointContext);
+				} catch (fallbackError) {
+					logger.warn("The context built before a rewind committed failed to install", {
+						error: describeThrown(fallbackError),
+					});
+				}
+			}
+		}
+		this.#reportFailuresAfterCommit(steps, { moved: "Rewound to the checkpoint", transition: "rewind" }, undefined);
+	}
+
+	/** Move the manager's leaf to `leaf`: the root when null. */
+	#moveLeaf(leaf: string | null): void {
+		if (leaf === null) this.sessionManager.resetLeaf();
+		else this.sessionManager.branch(leaf);
+	}
+
+	/**
+	 * Put the leaf back on `leaf` after a transition moved it to build a branch's context and then refused to go on (a
+	 * navigation, a rewind). The writes in flight, made under `versionBefore` for `writes`, keep that branch: the moves
+	 * there and back counted as two branch selections, which would otherwise disown them ({@link WriteBranch.version}).
+	 */
+	#restoreLeaf(leaf: string | null, versionBefore: number, writes: WriteBranch): void {
+		if (this.sessionManager.getLeafId() !== leaf) this.#moveLeaf(leaf);
+		const version = this.sessionManager.getBranchSelectionVersion();
+		if (version === versionBefore) return;
+		if (writes.version === versionBefore) writes.version = version;
+		const captured = this.#interruptedCaptureResults;
+		if (captured?.branchSelectionVersion === versionBefore) captured.branchSelectionVersion = version;
 	}
 	/** Plan-mode decision affordances: `ask`, or plan approval via `write xd://propose`. */
 	#isPlanDecisionTool(toolCall: { name: string; arguments?: Record<string, unknown> }): boolean {
@@ -23967,6 +24160,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (interruptedTurnAbort) {
 					// The agent carries the abort from here, where a resume puts it; the journal takes it at the commit.
 					owedRecords.interruptedTurnAbort = interruptedTurnAbort;
+					// On the context of the route that serves: the adoption above may have installed that route's
+					// context in place of the one built for the target model, and the abort must not put the other back.
+					sessionContext = await this.sessionManager.withHistory(() => this.buildDisplaySessionContext(model));
+					this.#throwIfDisposedDuringTransition();
 					this.agent.replaceMessages(
 						withAwaitingJournal(this.#withInterruptedTurnAbort(sessionContext.messages, interruptedTurnAbort)),
 					);
@@ -24291,6 +24488,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * Run the cleanup steps of a transition that rolls back, each on its own: one that throws is logged and the next
+	 * still runs, so a failed event release or shell hand-back does not leave the copy's journal for the resume picker.
+	 * The transition rejects with its own failure, never with one of these. Only a step that returns a promise is
+	 * awaited: the synchronous ones run as one step, with no other work between them.
+	 */
+	async #runRollbackSteps(transition: string, cleanups: ReadonlyArray<() => unknown>): Promise<void> {
+		for (const cleanup of cleanups) {
+			try {
+				const pending = cleanup();
+				if (pending instanceof Promise) await pending;
+			} catch (error) {
+				logger.warn("A cleanup step of a session transition that rolled back failed", {
+					transition,
+					error: describeThrown(error),
+				});
+			}
+		}
+	}
+
+	/**
 	 * `messages` with the abort of the turn a stopped process left open where the journal puts it once the switch
 	 * commits: after the conversation, before an eval-state snapshot the rebuild appended, which no entry records yet
 	 * and which a rebuild puts after the abort. The abort is no eval activity, so the snapshot reads the same.
@@ -24306,10 +24523,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Write what a switch or reload owes the journal it committed to ({@link OwedSwitchRecords}), in the order the
 	 * records sit in the context the agent holds: the model change, the interrupted turn's abort, then the eval state
 	 * after them. Each is a step after the commit, so one that fails is reported and the switch stays committed.
+	 * The model change is written only while the session still requests the switch's model: a selection made after the
+	 * switch adopted it (a reconciler's, a hook's) recorded its own change when it was made, and is the newer one.
 	 */
 	#writeOwedSwitchRecords(owed: OwedSwitchRecords, steps: TransitionSteps): void {
 		const { modelChange, interruptedTurnAbort, evalStateTail } = owed;
-		if (modelChange !== undefined) steps.run(() => this.sessionManager.appendModelChange(modelChange));
+		if (modelChange !== undefined) {
+			steps.run(() => {
+				// The requested model, not the route serving it: a fallback that serves the switch's model keeps it the
+				// session's selection.
+				const requested = this.#requestedModel ?? this.model;
+				if (requested && `${requested.provider}/${requested.id}` === modelChange) {
+					this.sessionManager.appendModelChange(modelChange);
+				}
+			});
+		}
 		if (interruptedTurnAbort) steps.run(() => this.sessionManager.appendMessage(interruptedTurnAbort));
 		if (evalStateTail) steps.run(() => this.#persistRebuiltEvalStateContext([evalStateTail]));
 	}
@@ -24327,8 +24555,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		reporting: SessionTransitionReporting | undefined,
 	): void {
 		for (const error of steps.failures) {
-			const message = failureAfterCommitMessage(what.moved, what.transition, error);
+			// Formatted inside the guard as well: a failure that cannot be described or delivered leaves the next one
+			// reported.
+			let message: string | undefined;
 			try {
+				message = failureAfterCommitMessage(what.moved, what.transition, error);
 				logger.warn("A step after a session transition committed failed", {
 					transition: what.transition,
 					sessionFile: this.sessionManager.getSessionFile(),
@@ -24338,10 +24569,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				else this.emitNotice("error", message);
 			} catch (reportError) {
 				// The notice's own delivery failed (an override of emitNotice that throws): the log keeps the failure.
-				logger.error("Reporting a step that failed after a session transition committed failed", {
-					message,
-					error: describeThrown(reportError),
-				});
+				try {
+					logger.error("Reporting a step that failed after a session transition committed failed", {
+						message,
+						error: describeThrown(reportError),
+					});
+				} catch {
+					// Nothing is left to tell: the report path never throws into the committed transition.
+				}
 			}
 		}
 	}
@@ -24483,11 +24718,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * prompt-cache key, the tool state a copy moves ({@link #followSessionCopy}), memory's conversation tracking and the
 	 * checkpoint/rewind state. The returned rollback puts back the checkpoint ({@link ConversationHold.restore}) and
 	 * these with it, then rebuilds what the transcript decides (todos, model mentions, the plan reference) from the
-	 * restored manager, as a failed switch does. What only the copy needs (Bash's shells, the background jobs of the
-	 * session left, its tool-choice queue and permission decisions, the advisor spend, the session id's observers) waits
-	 * for the commit.
+	 * restored manager, as a failed switch does, each step on its own ({@link #runRollbackSteps}). What only the copy
+	 * needs (Bash's shells, the background jobs of the session left, its tool-choice queue and permission decisions, the
+	 * advisor spend, the session id's observers) waits for the commit.
 	 */
-	#captureCopyRollback(conversation: ConversationHold): () => void {
+	#captureCopyRollback(conversation: ConversationHold, transition: string): () => Promise<void> {
 		const freshProviderSessionId = this.#freshProviderSessionId;
 		const inheritedProviderPromptCacheKey = this.#inheritedProviderPromptCacheKey;
 		const promptCacheKey = this.agent.promptCacheKey;
@@ -24497,7 +24732,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const pendingRewindReport = this.#pendingRewindReport;
 		const lastCompletedRewind = this.#lastCompletedRewind;
 		const rewoundToolResultIds = new Set(this.#rewoundToolResultIds);
-		return () => {
+		return async () => {
 			// A session disposed meanwhile is put back into nothing.
 			if (this.#isDisposed) {
 				conversation.restore();
@@ -24506,17 +24741,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// The provider identity first: restoring the checkpoint gives the agent the session id it names.
 			this.#freshProviderSessionId = freshProviderSessionId;
 			this.#inheritedProviderPromptCacheKey = inheritedProviderPromptCacheKey;
-			this.agent.promptCacheKey = promptCacheKey;
-			conversation.restore();
-			this.#tools.restoreBasePromptState(basePrompt);
-			this.#memory.restoreConversationTracking(memoryTracking);
 			this.#checkpointState = checkpointState;
 			this.#pendingRewindReport = pendingRewindReport;
 			this.#lastCompletedRewind = lastCompletedRewind;
 			this.#rewoundToolResultIds = rewoundToolResultIds;
-			this.#todo.syncFromBranch();
-			this.#modelMentions.syncFromBranch();
-			this.#syncPlanReferenceToBranch();
+			await this.#runRollbackSteps(transition, [
+				() => {
+					this.agent.promptCacheKey = promptCacheKey;
+				},
+				() => conversation.restore(),
+				() => this.#tools.restoreBasePromptState(basePrompt),
+				() => this.#memory.restoreConversationTracking(memoryTracking),
+				() => this.#todo.syncFromBranch(),
+				() => this.#modelMentions.syncFromBranch(),
+				() => this.#syncPlanReferenceToBranch(),
+			]);
 		};
 	}
 
@@ -24592,7 +24831,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// The checkpoint, right before the manager moves to the copy: until the publish below readers keep this
 			// journal with this conversation, and a failure before it rolls back to them ({@link #captureCopyRollback}).
 			using conversation = this.#holdConversation();
-			const rollBack = this.#captureCopyRollback(conversation);
+			const rollBack = this.#captureCopyRollback(conversation, reason);
 			try {
 				// A prompt admitted during the drain awaits above belongs to the history
 				// being replaced; the generation bump drops its pending setup.
@@ -24652,14 +24891,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			} catch (error) {
 				// The copy the manager moved to, if it got that far: no session to resume once the branch rolled back.
 				const copyFile = this.sessionManager.getSessionFile();
-				rollBack();
-				// Back on A: the events kept since the checkpoint are journaled into it before the transition ends.
-				await eventPause.release("current");
-				this.#bash.finishSessionTransition(bashTransition, false);
 				bashSettled = true;
-				if (copyFile !== undefined && copyFile !== previousSessionFile) {
-					await this.#deleteRolledBackJournal(copyFile, reason);
-				}
+				await this.#runRollbackSteps(reason, [
+					rollBack,
+					// Back on A: the events kept since the checkpoint are journaled into it before the transition ends.
+					() => eventPause.release("current"),
+					() => this.#bash.finishSessionTransition(bashTransition, false),
+					() =>
+						copyFile !== undefined && copyFile !== previousSessionFile
+							? this.#deleteRolledBackJournal(copyFile, reason)
+							: undefined,
+				]);
 				throw error;
 			}
 			// Committed: the effects that belong to the copy alone.
@@ -24693,13 +24935,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await steps.wait(() => outgoingEventsWritten);
 			return true;
 		} finally {
-			// A step before the copy (the autolearn or recorder drain) threw: Bash's writer goes back to this session.
-			if (!bashSettled) this.#bash.finishSessionTransition(bashTransition, false);
-			if (advisorRecordersDetached) {
-				if (steps.committed) steps.run(() => this.#advisors.resetSessionState());
-				else this.#advisors.reattachRecorderFeeds();
-			}
 			if (steps.committed) {
+				if (advisorRecordersDetached) steps.run(() => this.#advisors.resetSessionState());
 				const sessionId = this.sessionManager.getSessionId();
 				this.#reportFailuresAfterCommit(
 					steps,
@@ -24708,6 +24945,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						: { moved: `Forked into session ${sessionId}`, transition: "fork" },
 					options,
 				);
+			} else {
+				await this.#runRollbackSteps(reason, [
+					// A step before the copy (the autolearn or recorder drain) threw: Bash's writer goes back to this
+					// session.
+					() => {
+						if (!bashSettled) this.#bash.finishSessionTransition(bashTransition, false);
+					},
+					() => {
+						if (advisorRecordersDetached) this.#advisors.reattachRecorderFeeds();
+					},
+				]);
 			}
 		}
 	}
@@ -24804,7 +25052,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await using eventPause = this.#pauseAgentEvents();
 			// The checkpoint, right before the manager moves to the copy, as in {@link #branchIntoNewSession}.
 			using conversation = this.#holdConversation();
-			const rollBack = this.#captureCopyRollback(conversation);
+			const rollBack = this.#captureCopyRollback(conversation, "branch /btw");
 			try {
 				try {
 					if (this.sessionManager.getSessionId() !== sessionId || this.sessionManager.getLeafId() !== leafId) {
@@ -24862,13 +25110,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			} catch (error) {
 				// The copy the manager moved to, if it got that far, as in {@link #branchIntoNewSession}.
 				const copyFile = this.sessionManager.getSessionFile();
-				rollBack();
-				await eventPause.release("current");
-				this.#bash.finishSessionTransition(bashTransition, false);
 				bashSettled = true;
-				if (copyFile !== undefined && copyFile !== previousSessionFile) {
-					await this.#deleteRolledBackJournal(copyFile, "branch /btw");
-				}
+				await this.#runRollbackSteps("branch /btw", [
+					rollBack,
+					() => eventPause.release("current"),
+					() => this.#bash.finishSessionTransition(bashTransition, false),
+					() =>
+						copyFile !== undefined && copyFile !== previousSessionFile
+							? this.#deleteRolledBackJournal(copyFile, "branch /btw")
+							: undefined,
+				]);
 				throw error;
 			}
 			// Committed: the effects that belong to the copy alone.
@@ -24898,13 +25149,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 			return { cancelled: false, sessionFile: this.sessionFile };
 		} finally {
-			// A step before the copy (the autolearn or recorder drain) threw: Bash's writer goes back to this session.
-			if (!bashSettled) this.#bash.finishSessionTransition(bashTransition, false);
-			if (advisorRecordersDetached) {
-				if (steps.committed) steps.run(() => this.#advisors.resetSessionState());
-				else this.#advisors.reattachRecorderFeeds();
-			}
 			if (steps.committed) {
+				if (advisorRecordersDetached) steps.run(() => this.#advisors.resetSessionState());
 				this.#reportFailuresAfterCommit(
 					steps,
 					{
@@ -24913,6 +25159,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					},
 					options,
 				);
+			} else {
+				await this.#runRollbackSteps("branch /btw", [
+					// A step before the copy (the autolearn or recorder drain) threw: Bash's writer goes back to this
+					// session.
+					() => {
+						if (!bashSettled) this.#bash.finishSessionTransition(bashTransition, false);
+					},
+					() => {
+						if (advisorRecordersDetached) this.#advisors.reattachRecorderFeeds();
+					},
+				]);
 			}
 		}
 	}
@@ -25132,19 +25389,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A run admitted during the hook or summary awaits would keep writing into the branch the leaf leaves.
 		if (options.requireIdle) this.#assertIdleForSnapshot("navigate the session tree");
 
-		// All cancellation/no-op exits are behind us. Invalidate prompt setup
-		// admitted on the abandoned branch before committing any tree changes.
+		// All cancellation/no-op exits are behind us. The writes in flight were made for the branch the leaf is on.
 		const branchLeft = this.#messageWriteOrigin(this.#promptGeneration).branch;
 		const branchTail = this.sessionManager.getLeafId();
-		this.#promptGeneration++;
+		const versionBefore = this.sessionManager.getBranchSelectionVersion();
+		const buildBranchContext = (): SessionContext =>
+			this.sessionManager.buildSessionContext({
+				maxFrameDataBytes: frameDataBytesBudget(this.model),
+				model: this.model,
+			});
 
 		// Shell output stops going to the branch the leaf leaves. First, before the tree changes: a refusal here changes
 		// nothing.
 		const bashTransition = this.#bash.beginSessionTransition();
 		let summaryEntry: BranchSummaryEntry | undefined;
 		// The navigation commits at its first change to the tree: the re-answer it records, which the leaf moves onto, or
-		// else the move of the leaf. Nothing before that is written, and no step after it moves the leaf back, so none of
-		// them rejects the navigation ({@link TransitionSteps}).
+		// else the move of the leaf. Before it, the context of the branch it lands on is built, so a build that fails
+		// rejects with nothing written and the leaf where it was. No step after the commit moves the leaf back, so none
+		// of them rejects the navigation ({@link TransitionSteps}).
 		const steps = new TransitionSteps();
 		// Determine the new leaf position based on target type
 		let editorText: string | undefined;
@@ -25153,8 +25415,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// new sibling answer — the trigger for resuming the agent afterwards so the
 		// model consumes it, mirroring a live `ask` completion (issue #6483).
 		let isAskReanswerCompletion = false;
+		// The context of the branch the navigation lands on, built before the commit.
+		let landedContext: SessionContext | undefined;
 		try {
 			let newLeafId: string | null;
+			// A re-answered `ask`: the answer recorded at the commit, on the branch of the call it answers.
+			let reanswer: ToolResultMessage | undefined;
 			if (isTranscriptEntry(targetEntry) && isUserRequestEntry(targetEntry)) {
 				// User request (plain prompt, or a user-invoked skill/collab prompt): leaf = parent
 				// (null if root), the draft the user typed goes back to the editor with its images.
@@ -25186,30 +25452,38 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// is handing back a fresh answer. Branch a *new* sibling toolResult
 				// off the same `ask` toolCall instead of reusing `targetId` — the
 				// original answer's branch stays reachable (issue #5642).
-				const reanswer = options.reanswerAskResult;
-				const toolResultMessage: ToolResultMessage = {
+				const answer = options.reanswerAskResult;
+				reanswer = {
 					role: "toolResult",
 					toolCallId: targetEntry.message.toolCallId,
 					toolName: "ask",
-					content: reanswer.content,
-					details: reanswer.details,
-					isError: reanswer.isError === true,
+					content: answer.content,
+					details: answer.details,
+					isError: answer.isError === true,
 					timestamp: Date.now(),
 				};
-				// The new sibling answer itself becomes the leaf below (`branch(newLeafId)`),
-				// so it must not record the pre-navigation leaf as its own.
-				newLeafId = this.sessionManager.appendMessageToBranch(toolResultMessage, targetEntry.parentId, {
-					preserveActiveLeaf: false,
-				});
-				// The answer is recorded and the leaf is on it: the commit.
-				steps.commit();
-				isAskReanswerCompletion = true;
+				newLeafId = targetEntry.parentId;
 			} else {
 				// Non-user message (or an agent/autoload skill-prompt injection): land the
 				// leaf on the selected node so it stays on the active branch. Injected skill
 				// prompts must not be re-editable — their content is a large expanded body,
 				// not a user turn (issue #5374).
 				newLeafId = targetId;
+			}
+
+			// The branch it lands on builds into a context first: the leaf moves there for the build, synchronously, and
+			// back if anything before the commit fails.
+			this.#moveLeaf(newLeafId);
+			landedContext = buildBranchContext();
+			// Invalidate prompt setup admitted on the abandoned branch before committing any tree changes.
+			this.#promptGeneration++;
+			if (reanswer) {
+				// The new sibling answer itself becomes the leaf below (`branch(newLeafId)`),
+				// so it must not record the pre-navigation leaf as its own.
+				newLeafId = this.sessionManager.appendMessageToBranch(reanswer, newLeafId, { preserveActiveLeaf: false });
+				// The answer is recorded and the leaf is on it: the commit.
+				steps.commit();
+				isAskReanswerCompletion = true;
 			}
 
 			// Switch leaf (with or without summary)
@@ -25219,10 +25493,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (summaryText) {
 					// Create summary at target position (can be null for root)
 					summaryId = this.sessionManager.branchWithSummary(newLeafId, summaryText, summaryDetails, fromExtension);
-				} else if (newLeafId === null) {
-					this.sessionManager.resetLeaf();
 				} else {
-					this.sessionManager.branch(newLeafId);
+					this.#moveLeaf(newLeafId);
 				}
 			});
 			steps.commit();
@@ -25231,27 +25503,33 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (summaryId !== undefined) summaryEntry = this.sessionManager.getEntry(summaryId) as BranchSummaryEntry;
 			});
 			steps.run(() => this.#bash.markSessionTransition(bashTransition));
-		} finally {
-			if (steps.committed && this.sessionManager.getBranchSelectionVersion() !== branchLeft.version) {
-				branchLeft.leftLeaf = branchTail;
+		} catch (error) {
+			// Before the commit (after it, every step reports its own failure): the leaf and the shell go back, each on
+			// its own.
+			if (!steps.committed) {
+				await this.#runRollbackSteps("navigation", [
+					() => this.#restoreLeaf(branchTail, versionBefore, branchLeft),
+					() => this.#bash.finishSessionTransition(bashTransition, false),
+				]);
 			}
-			steps.run(() => this.#bash.finishSessionTransition(bashTransition, steps.committed));
+			throw error;
 		}
+		if (this.sessionManager.getBranchSelectionVersion() !== branchLeft.version) branchLeft.leftLeaf = branchTail;
+		steps.run(() => this.#bash.finishSessionTransition(bashTransition, true));
 
-		// Update agent state — build display context to populate agent messages. A build that fails is reported, and
-		// made once more below: the agent takes the context of the branch the manager is on, not the one the leaf left.
+		// Update agent state with the context of the branch the manager is on: the one built before the commit, or,
+		// when the commit added to that branch (a summary, a re-answer), built again. A build that fails is reported,
+		// and made once more below, unreported if it fails again: the failure is already the navigation's.
 		let stateContext: SessionContext | undefined;
 		let contextInstalled = false;
-		const installBranchContext = (): void => {
-			const built = this.sessionManager.buildSessionContext({
-				maxFrameDataBytes: frameDataBytesBudget(this.model),
-				model: this.model,
-			});
+		const prebuilt = summaryText || isAskReanswerCompletion ? undefined : landedContext;
+		const installContext = (built: SessionContext): void => {
 			stateContext = built;
 			const displayContext = this.#withEvalStateContext(deobfuscateSessionContext(built, this.#obfuscator));
 			this.replaceMessagesFromSessionContext(displayContext.messages);
 			contextInstalled = true;
 		};
+		const installBranchContext = (): void => installContext(prebuilt ?? buildBranchContext());
 		steps.run(installBranchContext);
 		steps.run(() => this.#rehydrateCheckpointRewindState());
 		steps.run(() => this.#advisors.resetSessionState({ preserveCost: true }));
@@ -25286,14 +25564,35 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					fromExtension: summaryText ? fromExtension : undefined,
 				}),
 			);
-			steps.run(() => {
-				stateContext = this.sessionManager.buildSessionContext({
-					maxFrameDataBytes: frameDataBytesBudget(this.model),
-					model: this.model,
+			// The context the caller gets, with what the handlers changed. After an install that failed, the retry below
+			// builds it: that failure is reported once, above.
+			if (contextInstalled) {
+				steps.run(() => {
+					stateContext = buildBranchContext();
 				});
-			});
+			}
 		}
-		if (!contextInstalled) steps.run(installBranchContext);
+		if (!contextInstalled) {
+			try {
+				installBranchContext();
+			} catch (error) {
+				logger.warn("The context of the branch a navigation moved to failed to build again", {
+					error: describeThrown(error),
+				});
+				// The agent goes on from the branch the navigation landed on, as it was built before the commit: what
+				// the commit added there (the summary, the re-answer) is the one part it lacks. That part cannot be
+				// built before the commit, which writes it; the branch the leaf left is no place to go on from.
+				if (landedContext && landedContext !== prebuilt) {
+					try {
+						installContext(landedContext);
+					} catch (fallbackError) {
+						logger.warn("The context built before a navigation committed failed to install", {
+							error: describeThrown(fallbackError),
+						});
+					}
+				}
+			}
+		}
 		this.#reportFailuresAfterCommit(
 			steps,
 			{ moved: "Moved to another point of the session tree", transition: "navigation" },

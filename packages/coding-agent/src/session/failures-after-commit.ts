@@ -33,11 +33,12 @@ export class FailuresAfterCommit {
 
 /**
  * What `error` says, whatever was thrown: the message of an `Error`, else its string form. Never throws, also for a
- * value with no string conversion (`Object.create(null)`) or a getter that throws.
+ * value with no string conversion (`Object.create(null)`, also as an `Error`'s message) or a getter that throws: the
+ * conversion runs inside the guard, so no caller's template string converts a value that throws.
  */
 export function describeThrown(error: unknown): string {
 	try {
-		return error instanceof Error ? error.message : String(error);
+		return error instanceof Error ? String(error.message) : String(error);
 	} catch {
 		try {
 			return Object.prototype.toString.call(error);
