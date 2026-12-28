@@ -290,7 +290,7 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 
 	/**
 	 * Runs `check` with the process table and pid lookups stubbed, then restores them and `alsoRestore`, ends the job
-	 * and disposes the session.
+	 * and disposes the session. A signal to a {@link sentinel}'s pid finds no process, where Bun refuses such a pid.
 	 */
 	async function withStubbedTable(
 		jobs: AsyncJobManager,
@@ -301,9 +301,14 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 		check: () => Promise<void>,
 		alsoRestore: Array<{ mockRestore(): void }> = [],
 	): Promise<void> {
+		const kill = process.kill.bind(process);
 		const spies = [
 			vi.spyOn(natives, "listProcessesWithEnvPrefix").mockImplementation(scan),
 			vi.spyOn(natives, "processInfo").mockImplementation(lookup),
+			vi.spyOn(process, "kill").mockImplementation((pid, signal) => {
+				if (pid >= 2 ** 31) throw Object.assign(new Error("No such process"), { code: "ESRCH" });
+				return kill(pid, signal);
+			}),
 			...alsoRestore,
 		];
 		try {
@@ -723,6 +728,24 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 		const session = createSession({ agentKind: "sub" });
 		await spawnLeftovers();
 		expect(await stopTurn(session)).toEqual([]);
+	});
+
+	// If this regresses, an omp out of file descriptors takes a service's processes for leftovers and kills them.
+	it("names and kills nothing when the parents of a leftover cannot be looked up", async () => {
+		// A resumed session: its first yield lists.
+		const session = createSession({ withServices: true, resumed: true });
+		vi.spyOn(services, "listServices").mockResolvedValue([{ pids: [2 ** 31 + 30] } as UnitSnapshot]);
+		vi.spyOn(natives, "listProcessesWithEnvPrefix").mockReturnValue([sentinel(1, 2 ** 31 + 31, "sleep 310")]);
+		const lookup = vi.spyOn(natives, "processInfo").mockImplementation(() => {
+			throw new Error("Too many open files (os error 24)");
+		});
+		const kill = vi.spyOn(natives, "killProcessFamily").mockReturnValue(0);
+
+		expect(await stopTurn(session)).toEqual([]);
+		expect(lookup).toHaveBeenCalledTimes(1);
+		await session.dispose();
+		expect(lookup).toHaveBeenCalledTimes(2);
+		expect(kill).not.toHaveBeenCalled();
 	});
 
 	it("still runs session_stop hooks when listing the leftovers throws, and lists again at the next yield", async () => {

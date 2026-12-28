@@ -31,6 +31,16 @@ pub fn fail_reads(fails: Vec<(Option<i32>, i32)>) -> impl Drop {
 	Restore
 }
 
+/// What `work` returns, and the pids whose `/proc/<pid>/stat` this thread
+/// read for it, in order; a scan of the table reads every process's.
+#[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
+#[doc(hidden)]
+pub fn pids_read<T>(work: impl FnOnce() -> T) -> (T, Vec<i32>) {
+	sys::READS.set(Some(Vec::new()));
+	let value = work();
+	(value, sys::READS.take().unwrap_or_default())
+}
+
 /// Makes this thread's identity-pinned signals to the given pids fail until
 /// the guard is dropped, without changing the process table.
 #[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
@@ -429,6 +439,9 @@ mod sys {
 		/// process's read refused, without the kernel's help.
 		pub(crate) static FAIL_READS: std::cell::RefCell<Vec<(Option<i32>, i32)>> =
 			const { std::cell::RefCell::new(Vec::new()) };
+		/// The pids read on this thread while a test records them.
+		pub(crate) static READS: std::cell::RefCell<Option<Vec<i32>>> =
+			const { std::cell::RefCell::new(None) };
 		/// Refused signals on this thread, independent of table reads.
 		pub(crate) static FAIL_SIGNALS: std::cell::RefCell<Vec<(i32, i32)>> =
 			const { std::cell::RefCell::new(Vec::new()) };
@@ -437,6 +450,12 @@ mod sys {
 	/// `/proc/<pid>/stat`, parsed; `InvalidData` for a line that does not
 	/// parse.
 	pub(super) fn read(pid: i32) -> io::Result<ProcInfo> {
+		#[cfg(any(test, feature = "test-support"))]
+		READS.with_borrow_mut(|reads| {
+			if let Some(reads) = reads {
+				reads.push(pid);
+			}
+		});
 		#[cfg(any(test, feature = "test-support"))]
 		if let Some(errno) = FAIL_READS.with_borrow(|fails| {
 			fails
