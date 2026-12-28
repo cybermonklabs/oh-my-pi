@@ -1759,6 +1759,12 @@ export interface SessionManagerStateSnapshot {
 	coldCutModel: Model | undefined;
 	/** What the entries before the cut give a session read from its newest compaction on (see `#history`). */
 	history: SessionHistory | undefined;
+	/**
+	 * The sessions the manager had left ({@link SessionManager.getLeftSessions}). {@link SessionManager.restoreState}
+	 * puts them back, so a transition that rolls back leaves no session in that history. Absent, the manager keeps its
+	 * own: a clone left none of the sessions its source left.
+	 */
+	leftSessions?: ReadonlyMap<string, { file: string; mark: number }>;
 }
 
 /** {@link SessionManager.coldStoreStats}: how much of the session lives in its cold entry store. */
@@ -7853,6 +7859,7 @@ export class SessionManager {
 			coldStore: this.#coldStore,
 			coldCutModel: this.#coldCutModel,
 			history: this.#history,
+			leftSessions: new Map(this.#leftSessions),
 		};
 	}
 
@@ -7867,7 +7874,8 @@ export class SessionManager {
 		const clone = new SessionManager(this.#cwd, this.#sessionDir, persist, this.#storage, this.#coldStoreEnabled);
 		clone.#storeMasking = this.#storeMasking;
 		clone.#suppressBreadcrumb = true;
-		clone.restoreState(this.#captureState());
+		// The clone left no session: the sessions this manager left stay its own.
+		clone.restoreState({ ...this.#captureState(), leftSessions: undefined });
 		if (!persist) {
 			clone.#sessionFile = undefined;
 			clone.#expectedDiskSize = null;
@@ -8005,6 +8013,12 @@ export class SessionManager {
 			claim.release?.();
 			this.#sessionClaim = undefined;
 		}
+		// The sessions left go back to what they were at the snapshot: a transition that rolls back left none. The mark
+		// goes on counting, so a reader that took one meanwhile still sees each later leave.
+		if (snapshot.leftSessions) {
+			this.#leftSessions.clear();
+			for (const [id, left] of snapshot.leftSessions) this.#leftSessions.set(id, left);
+		}
 
 		this.#titleSource = snapshot.titleSource;
 		this.#titleUpdatedAt = snapshot.titleUpdatedAt;
@@ -8034,12 +8048,16 @@ export class SessionManager {
 	 * persisted after relocation so a fresh open of the source session sees the
 	 * pre-move metadata, including workspace roots the move filtered out.
 	 * Rollbacks must not re-enter forward-move hooks, so this bypasses
-	 * AgentSession entirely. If the rename-back itself fails, the
-	 * manager stays pointed at the actual moved file (restoring the snapshot
-	 * would split the transcript across a recreated source and the stranded
-	 * target) and the error names where the session file actually lives.
+	 * AgentSession entirely. When the move back fails, the manager names the
+	 * file where the journal is ({@link moveTo} names it, also when its own undo
+	 * could not move the journal back), and the error says where: restoring the
+	 * snapshot with the journal elsewhere would split the transcript across a
+	 * recreated source and the stranded target. A move back that failed with
+	 * the journal at the snapshot's file (a tree it could not put back) restores
+	 * the captured metadata as a landed one does, and then rejects.
 	 */
 	async rollbackMove(snapshot: SessionManagerStateSnapshot): Promise<void> {
+		let moveBackError: unknown;
 		try {
 			const targetSessionDir = snapshot.sessionFile ? path.dirname(snapshot.sessionFile) : snapshot.sessionDir;
 			// File storage moves through the public moveTo, as it always has; a store that keeps keys as given
@@ -8047,35 +8065,42 @@ export class SessionManager {
 			if (this.#storage instanceof FileSessionStorage) await this.moveTo(snapshot.cwd, targetSessionDir);
 			else await this.#moveTo(snapshot.cwd, targetSessionDir, snapshot.sessionFile);
 		} catch (error) {
-			const movedFile = this.getSessionFile();
-			throw new Error(
-				`could not relocate the session back to ${snapshot.sessionDir} (${error instanceof Error ? error.message : String(error)}); the session file remains at ${movedFile}`,
-			);
+			moveBackError = error;
 		}
-		// What the move changed goes back: the cwd, the directory, the file, the header with its title, and the
-		// runtime-only fallback and stashed sibling candidate it dropped. The entries, the leaf and the journal state
-		// stay as the move back left them: it published those entries, and #expectedDiskSize describes that body.
-		// The entries can hold more than the snapshot's: a record another writer appended that either move took in,
-		// which a rewrite of the snapshot's entries against that size would erase.
-		this.restoreState({
-			...this.#captureState(),
-			cwd: snapshot.cwd,
-			sessionDir: snapshot.sessionDir,
-			sessionFile: snapshot.sessionFile,
-			header: snapshot.header,
-			sessionName: snapshot.sessionName,
-			titleSource: snapshot.titleSource,
-			titleUpdatedAt: snapshot.titleUpdatedAt,
-			hasTitleSlot: snapshot.hasTitleSlot,
-			fallbackRuntimeOnly: snapshot.fallbackRuntimeOnly,
-			taskSiblingCandidate: snapshot.taskSiblingCandidate,
-		});
-		// Persist the captured header so disk and memory agree after a fresh open.
-		if (this.#persist && this.#sessionFile) {
-			this.#durable = undefined;
-			this.#forceFileCreation = true;
-			this.#rewriteRequired = true;
-			await this.#rewriteAtomically();
+		// With the journal elsewhere than the snapshot's file, restoring the snapshot would name a file the journal is
+		// not in: the manager keeps naming where it is. At the snapshot's file (the move back landed, or it failed after
+		// its rename and its own undo could not move the journal off again), what the move changed goes back: the cwd,
+		// the directory, the file, the header with its title, and the runtime-only fallback and stashed sibling
+		// candidate it dropped. The entries, the leaf and the journal state stay as the move back left them: it
+		// published those entries, and #expectedDiskSize describes that body. The entries can hold more than the
+		// snapshot's: a record another writer appended that either move took in, which a rewrite of the snapshot's
+		// entries against that size would erase.
+		if (moveBackError === undefined || this.#sessionFile === snapshot.sessionFile) {
+			this.restoreState({
+				...this.#captureState(),
+				cwd: snapshot.cwd,
+				sessionDir: snapshot.sessionDir,
+				sessionFile: snapshot.sessionFile,
+				header: snapshot.header,
+				sessionName: snapshot.sessionName,
+				titleSource: snapshot.titleSource,
+				titleUpdatedAt: snapshot.titleUpdatedAt,
+				hasTitleSlot: snapshot.hasTitleSlot,
+				fallbackRuntimeOnly: snapshot.fallbackRuntimeOnly,
+				taskSiblingCandidate: snapshot.taskSiblingCandidate,
+			});
+			// Persist the captured header so disk and memory agree after a fresh open.
+			if (this.#persist && this.#sessionFile) {
+				this.#durable = undefined;
+				this.#forceFileCreation = true;
+				this.#rewriteRequired = true;
+				await this.#rewriteAtomically();
+			}
+		}
+		if (moveBackError !== undefined) {
+			throw new Error(
+				`could not relocate the session back to ${snapshot.sessionDir} (${describeThrown(moveBackError)}); the session file remains at ${this.getSessionFile()}`,
+			);
 		}
 	}
 	/**
@@ -9257,7 +9282,7 @@ export class SessionManager {
 	 *
 	 * A `sessionDir` that cannot hold the new file (a path under an ordinary
 	 * file: `ENOTDIR`) rejects before anything changes: the manager keeps the
-	 * session, the directory and the id it had.
+	 * session, the directory, the id and the sessions left it had.
 	 */
 	async newSession(options?: NewSessionOptions): Promise<string | undefined> {
 		const refused = this.#refusedSessionSwitch;
@@ -9300,12 +9325,13 @@ export class SessionManager {
 			);
 		}
 		if (failure !== undefined && !abandoning) throw failure;
-		// Checked before the manager leaves its session: a directory it cannot make changes nothing.
-		if (options?.sessionDir && this.#persist) this.#storage.ensureDirSync(path.resolve(options.sessionDir));
+		const left = { id: this.#sessionId, file: this.#sessionFile };
+		// The new session's directory is made before anything changes (#resetToNewSession): one it cannot make leaves
+		// the manager as it was, and the session it is on unrecorded as left.
+		const sessionFile = this.#resetToNewSession(options);
 		this.#refusedSessionSwitch = undefined;
 		// A dropped session is deleted next, by the caller: nothing is written into it as a session left.
-		if (options?.drop !== true) this.#recordLeftSession(this.#sessionId, this.#sessionFile);
-		const sessionFile = this.#resetToNewSession(options);
+		if (options?.drop !== true) this.#recordLeftSession(left.id, left.file);
 		if (options?.drop !== true) await this.ensureOnDisk();
 		return sessionFile;
 	}
@@ -9993,12 +10019,15 @@ export class SessionManager {
 						);
 					}
 				} catch (err) {
+					// Each undo step runs whatever the one before it did: a tree that cannot go back does not keep the
+					// journal from going back.
+					const undoFailures: string[] = [];
 					if (movedTranscripts.length > 0) {
 						try {
 							await restoreTranscripts(this.#storage, movedTranscripts);
 						} catch (rollbackErr) {
-							throw new Error(
-								`Failed to move subagent transcripts and rollback: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
+							undoFailures.push(
+								`Failed to move subagent transcripts and rollback: ${describeThrown(rollbackErr)}`,
 							);
 						}
 					}
@@ -10006,9 +10035,7 @@ export class SessionManager {
 						try {
 							await fs.promises.rename(newArtifactsDir, oldArtifactsDir);
 						} catch (rollbackErr) {
-							throw new Error(
-								`Failed to move artifacts and rollback: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
-							);
+							undoFailures.push(`Failed to move artifacts and rollback: ${describeThrown(rollbackErr)}`);
 						}
 					}
 
@@ -10016,72 +10043,34 @@ export class SessionManager {
 						if (relocating) relocating.phase = "renaming";
 						try {
 							await this.#moveSessionFile(newSessionFile, oldSessionFile, "rollback");
+							if (relocating) relocating.phase = "source";
 						} catch (rollbackErr) {
 							if (relocating) relocating.phase = "dest";
-							throw new Error(
-								`Failed to move session file and rollback: ${rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)}`,
-							);
+							// The journal stays at the destination. The manager names it there, with the directory and
+							// the working directory that go with it, and writes there: its caller reads these to learn
+							// where the session is, and a manager that named the source would write a journal nobody
+							// reads while the conversation sits in the one at the destination.
+							this.#nameMovedJournal(oldSessionFile, newSessionFile, { recordPrevious: true, keptBytes: true });
+							this.#nameMovedWorkspace(resolvedCwd, nextSessionDir);
+							this.#rememberBreadcrumb(resolvedCwd, newSessionFile);
+							undoFailures.push(`Failed to move session file and rollback: ${describeThrown(rollbackErr)}`);
 						}
-						if (relocating) relocating.phase = "source";
 					}
 
+					// The move's own failure first, then each undo step that failed.
+					if (undoFailures.length > 0) throw new Error(`${describeThrown(err)}; ${undoFailures.join("; ")}`);
 					throw this.#storage.renameNoReplace ? refusedByTakenKey(err) : err;
 				}
 
-				if (sessionFileExisted && sessionPathChanged) {
-					this.#header.previousSessionFiles = [
-						...new Set([...(this.#header.previousSessionFiles ?? []), path.resolve(oldSessionFile)]),
-					];
-				}
-
-				// What this manager knows, and does not know, about the journal follows it to the new path: a journal
-				// it could not read is still unread there, so the destination is read before it is written.
-				if (this.#unreadJournal !== undefined && this.#unreadJournal.file === oldSessionFile)
-					this.#unreadJournal = { file: newSessionFile, sessionId: this.#unreadJournal.sessionId };
-				this.#sessionFile = newSessionFile;
-				// The freshness expectation must describe the NEW path. A successful
-				// rename carried this manager's tracked bytes to `newSessionFile`, so
-				// #expectedDiskSize still applies; without a rename the destination
-				// holds no bytes this manager wrote, so a recreate-from-memory must
-				// publish against an absent file rather than a stale size.
-				if (sessionPathChanged && !sessionMoved) {
-					this.#expectedDiskSize = null;
-					this.#oversizedLines = new Set();
-					this.#durable = undefined;
-				}
-				this.#artifactManager = null;
-				this.#artifactManagerSessionFile = null;
-				// Idempotent with the retarget above, which runs as the journal is
-				// renamed; this one also covers a path change with no rename to do
-				// (a session with nothing on disk yet).
-				if (this.#sessionClaim?.release) {
-					this.#storage.retargetWriterClaim?.(this.#sessionClaim.sessionId, newSessionFile);
-				}
+				this.#nameMovedJournal(oldSessionFile, newSessionFile, {
+					recordPrevious: sessionFileExisted && sessionPathChanged,
+					keptBytes: !sessionPathChanged || sessionMoved,
+				});
 				// Path is repointed; hot-path appends may use `#sessionFile` again.
 				this.#sessionFileRelocating = null;
 			}
 
-			this.#cwd = resolvedCwd;
-			this.#sessionDir = nextSessionDir;
-			this.#header.cwd = resolvedCwd;
-			// The stash is scoped to the conversation's pre-move state: a completed
-			// move must not let a later opted-in request promote it. Refusals and
-			// the internal rollback rethrow above, and the no-op early return never
-			// relocates, so all three keep it; a caller undoing this completed move
-			// through rollbackMove() re-derives it from the captureState() snapshot.
-			this.clearTaskSiblingCandidate();
-			// Clear only after the rename has landed. If the move threw,
-			// keep the flag so the next relocation retries.
-			this.#fallbackRuntimeOnly = false;
-			if (this.#additionalDirectories.length === 0) {
-				this.#header.additionalDirectories = undefined;
-			} else {
-				// Re-filter additional roots: the new cwd may have been an
-				// additional root, or it may now contain one.
-				this.#additionalDirectories = this.#additionalDirectories.filter(d => d !== resolvedCwd);
-				this.#header.additionalDirectories =
-					this.#additionalDirectories.length > 0 ? this.#additionalDirectories : undefined;
-			}
+			this.#nameMovedWorkspace(resolvedCwd, nextSessionDir);
 
 			// Rewrite at the new location when the file already existed (update cwd) or
 			// there is in-memory output worth materializing; otherwise stay lazy.
@@ -10115,10 +10104,13 @@ export class SessionManager {
 				this.#settleWholeWrite(relocationToken, false);
 			}
 			const relocating = this.#sessionFileRelocating;
-			if (relocating?.phase === "source" && this.#sessionFile === relocating.source && this.#hasUnsavedEntries()) {
-				// A refused rename or a completed rollback left our journal at
-				// the source. Release the routing fence so its normal append /
-				// rewrite path sends entries held while the rename ran.
+			// The journal is where the manager names it: at the source after a refused rename or a completed undo, at
+			// the destination after an undo that could not move it back. Release the routing fence there so its normal
+			// append / rewrite path sends entries held while the rename ran.
+			const journalNamed =
+				(relocating?.phase === "source" && this.#sessionFile === relocating.source) ||
+				(relocating?.phase === "dest" && this.#sessionFile === relocating.dest);
+			if (journalNamed && this.#hasUnsavedEntries()) {
 				this.#sessionFileRelocating = null;
 				this.#appendToCurrentSessionFile();
 				// Persistence failures are already latched and reported by the
@@ -10141,6 +10133,70 @@ export class SessionManager {
 			// The same transcript, written at another path: a reader holding the path it left can follow it there.
 			// A rollback is a relocation of its own, back to where it started.
 			this.#notifySessionRelocated(previousSessionFile, this.#sessionFile);
+		}
+	}
+
+	/**
+	 * Name `newSessionFile` this session's journal after a move from `oldSessionFile`, as a completed move does and as
+	 * one does whose undo could not move the journal back. `recordPrevious`: the journal was at the old path, which
+	 * its header records. `keptBytes`: the file holds this manager's tracked bytes (a rename carried them, or the path
+	 * is the same), so what the manager expects of it still applies. Otherwise the destination holds none of them, and
+	 * a recreate-from-memory must publish against an absent file rather than a stale size.
+	 */
+	#nameMovedJournal(
+		oldSessionFile: string,
+		newSessionFile: string,
+		moved: { recordPrevious: boolean; keptBytes: boolean },
+	): void {
+		if (moved.recordPrevious) {
+			this.#header.previousSessionFiles = [
+				...new Set([...(this.#header.previousSessionFiles ?? []), path.resolve(oldSessionFile)]),
+			];
+		}
+		// What this manager knows, and does not know, about the journal follows it to the new path: a journal
+		// it could not read is still unread there, so the destination is read before it is written.
+		if (this.#unreadJournal !== undefined && this.#unreadJournal.file === oldSessionFile)
+			this.#unreadJournal = { file: newSessionFile, sessionId: this.#unreadJournal.sessionId };
+		this.#sessionFile = newSessionFile;
+		if (!moved.keptBytes) {
+			this.#expectedDiskSize = null;
+			this.#oversizedLines = new Set();
+			this.#durable = undefined;
+		}
+		this.#artifactManager = null;
+		this.#artifactManagerSessionFile = null;
+		// Idempotent with the retarget made as the journal is renamed; this one also covers a path change with no
+		// rename to do (a session with nothing on disk yet).
+		if (this.#sessionClaim?.release) {
+			this.#storage.retargetWriterClaim?.(this.#sessionClaim.sessionId, newSessionFile);
+		}
+	}
+
+	/**
+	 * The working directory and session directory of a session whose journal is at a move's destination: the move
+	 * completed, or its undo could not move the journal back.
+	 */
+	#nameMovedWorkspace(resolvedCwd: string, nextSessionDir: string): void {
+		this.#cwd = resolvedCwd;
+		this.#sessionDir = nextSessionDir;
+		this.#header.cwd = resolvedCwd;
+		// The stash is scoped to the conversation's pre-move state: a moved
+		// session must not let a later opted-in request promote it. Refusals,
+		// a completed internal undo and the no-op early return never get here,
+		// so all three keep it; a caller undoing this move through
+		// rollbackMove() re-derives it from the captureState() snapshot.
+		this.clearTaskSiblingCandidate();
+		// Clear only once the journal is at the destination. If the move
+		// threw before, keep the flag so the next relocation retries.
+		this.#fallbackRuntimeOnly = false;
+		if (this.#additionalDirectories.length === 0) {
+			this.#header.additionalDirectories = undefined;
+		} else {
+			// Re-filter additional roots: the new cwd may have been an
+			// additional root, or it may now contain one.
+			this.#additionalDirectories = this.#additionalDirectories.filter(d => d !== resolvedCwd);
+			this.#header.additionalDirectories =
+				this.#additionalDirectories.length > 0 ? this.#additionalDirectories : undefined;
 		}
 	}
 
@@ -12070,7 +12126,7 @@ export class SessionManager {
 	 * manager goes on in another one: a resume, `/new`, a whole-session fork, a fork or branch from
 	 * an entry, or the move to a new file when another process holds the old one. A work pool
 	 * stopped after such a change writes its discards into the sessions among these that hold its
-	 * spawn records.
+	 * spawn records. A transition that rolls back ({@link restoreState}) leaves no session here.
 	 */
 	getLeftSessions(since = 0): Array<{ id: string; file: string }> {
 		const left: Array<{ id: string; file: string; mark: number }> = [];

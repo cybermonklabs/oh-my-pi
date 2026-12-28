@@ -1,0 +1,426 @@
+/**
+ * What a session transition leaves in its manager. A move names the file its journal is in, with the directory and
+ * working directory that go with it, also when its undo could not put the journal back; the session's caller reads
+ * these fields to learn whether the session moved. A transition that rolls back leaves no session in the manager's
+ * history of sessions left, which a stopped work pool writes its discards into.
+ *
+ * Every row runs a real session on real journals, and injects one fault at one point of one transition.
+ */
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
+import * as fs from "node:fs";
+import * as path from "node:path";
+// The SDK first, as the session runtime loads it.
+import "@oh-my-pi/pi-coding-agent/sdk";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { FailuresAfterCommit } from "@oh-my-pi/pi-coding-agent/session/failures-after-commit";
+import { SessionAdvisors } from "@oh-my-pi/pi-coding-agent/session/session-advisors";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionMemory } from "@oh-my-pi/pi-coding-agent/session/session-memory";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { createAssistantMessage } from "../helpers/agent-session-setup";
+import {
+	A_LATER,
+	A_ROOT,
+	A_WHOLE,
+	B_TEXT,
+	BTW_ANSWER,
+	BTW_QUESTION,
+	C_TEXT,
+	marksIn,
+	outcomeOf,
+	writeJournal,
+} from "../helpers/transition-journals";
+
+/** The main agent's session on journal A, and journal B in another root. */
+interface World {
+	a: string;
+	b: string;
+	session: AgentSession;
+	manager: SessionManager;
+}
+
+/** The entry of the user turn that says `text`. */
+function entryOf(session: AgentSession, text: string): string {
+	const entry = session.sessionManager
+		.getEntries()
+		.find(candidate => candidate.type === "message" && JSON.stringify(candidate.message).includes(text));
+	if (!entry) throw new Error(`Expected the turn ${text}`);
+	return entry.id;
+}
+
+/** Promote a /btw answer at the session's leaf into a new journal. */
+function promoteBtw(session: AgentSession) {
+	const leafId = session.sessionManager.getLeafId();
+	if (!leafId) throw new Error("Expected a leaf");
+	return session.branchFromBtw(
+		BTW_QUESTION,
+		{ ...createAssistantMessage(BTW_ANSWER), model: "claude-opus-5-5" },
+		leafId,
+		session.sessionManager.getSessionId(),
+	);
+}
+
+/** Whether `file` exists and holds `text`. */
+function holds(file: string, text: string): boolean {
+	return fs.existsSync(file) && fs.readFileSync(file, "utf8").includes(text);
+}
+
+/** The marks the file at `file` holds, none when there is no file. */
+function marksAt(file: string): string[] {
+	return fs.existsSync(file) ? marksIn(fs.readFileSync(file, "utf8")) : [];
+}
+
+/** A failure the test injects. */
+function fail(message: string): () => never {
+	return () => {
+		throw new Error(message);
+	};
+}
+
+describe("a session transition leaves its manager naming what is true", () => {
+	let sharedDir: TempDir;
+	let authStorage: AuthStorage;
+	let modelRegistry: ModelRegistry;
+	const openSessions: AgentSession[] = [];
+	const openManagers: SessionManager[] = [];
+
+	beforeAll(async () => {
+		sharedDir = TempDir.createSync("@omp-manager-truth-shared-");
+		authStorage = await AuthStorage.create(path.join(sharedDir.path(), "auth.db"));
+		authStorage.keys.setRuntime("anthropic", "test-key");
+		modelRegistry = new ModelRegistry(authStorage, path.join(sharedDir.path(), "models.yml"));
+	});
+
+	afterAll(() => {
+		authStorage.close();
+		sharedDir.removeSync();
+	});
+
+	beforeEach(() => {
+		AgentRegistry.resetGlobalForTests();
+		AgentLifecycleManager.resetGlobalForTests();
+	});
+
+	afterEach(async () => {
+		vi.restoreAllMocks();
+		for (const session of openSessions.splice(0)) await session.dispose();
+		for (const manager of openManagers.splice(0)) await manager.close();
+		await AgentLifecycleManager.global().dispose();
+	});
+
+	/**
+	 * The main agent's real session running journal A (both A turns), built as `omp --resume` builds one; journal B
+	 * (B's turn) in another root.
+	 */
+	async function runA(tempDir: TempDir): Promise<World> {
+		const a = await writeJournal(tempDir.join("a"), tempDir.path(), A_WHOLE);
+		const b = await writeJournal(tempDir.join("b"), tempDir.path(), [B_TEXT]);
+		const sessionManager = await SessionManager.open(a, path.dirname(a), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+			throwIfMissing: true,
+		});
+		openManagers.push(sessionManager);
+		const { session } = await createAgentSession({
+			cwd: tempDir.path(),
+			agentDir: tempDir.path(),
+			authStorage,
+			modelRegistry,
+			sessionManager,
+			settings: Settings.isolated(),
+			disableExtensionDiscovery: true,
+			skills: [],
+			contextFiles: [],
+			promptTemplates: [],
+			slashCommands: [],
+			enableMCP: false,
+			enableLsp: false,
+			skipPythonPreflight: true,
+		});
+		openSessions.push(session);
+		return { a, b, session, manager: sessionManager };
+	}
+
+	/** Fail every whole write of a journal other than `keep` with `destination unavailable`. */
+	function failWholeWritesExcept(manager: SessionManager, keep: string) {
+		const storage = manager.getStorage();
+		const write = storage.writeTextAtomic.bind(storage);
+		return spyOn(storage, "writeTextAtomic").mockImplementation(async (file, body, options) => {
+			if (file.endsWith(".jsonl") && path.resolve(file) !== path.resolve(keep)) {
+				throw new Error("destination unavailable");
+			}
+			return write(file, body, options);
+		});
+	}
+
+	/** Run `then` right after each rename of the manager's storage from `from` to `to` lands. */
+	function afterRename(manager: SessionManager, from: string, to: string, then: () => void) {
+		const storage = manager.getStorage();
+		const rename = storage.rename.bind(storage);
+		return spyOn(storage, "rename").mockImplementation(async (source, destination) => {
+			await rename(source, destination);
+			if (path.resolve(source) === path.resolve(from) && path.resolve(destination) === path.resolve(to)) then();
+		});
+	}
+
+	describe("/move: the manager names the file its journal is in", () => {
+		/**
+		 * A move of A to `moved/` in `moved-cwd/` whose artifacts cannot follow the journal: A has an artifacts
+		 * directory, and an ordinary file holds the path of the destination's.
+		 */
+		function blockedArtifacts(tempDir: TempDir, a: string) {
+			const movedCwd = tempDir.join("moved-cwd");
+			fs.mkdirSync(movedCwd);
+			const movedDir = tempDir.join("moved");
+			fs.mkdirSync(movedDir);
+			const destination = path.join(movedDir, path.basename(a));
+			const sourceArtifacts = a.slice(0, -".jsonl".length);
+			const destinationArtifacts = destination.slice(0, -".jsonl".length);
+			fs.mkdirSync(sourceArtifacts);
+			fs.writeFileSync(path.join(sourceArtifacts, "artifact.txt"), "artifact");
+			fs.writeFileSync(destinationArtifacts, "not a directory");
+			return { movedCwd, movedDir, destination, sourceArtifacts, destinationArtifacts };
+		}
+
+		// The source's directory becomes read-only right after the journal's rename: the move's own undo cannot rename
+		// the journal back into it, and neither can the move back.
+		it("a move whose undo cannot put the journal back resolves at the destination, where the next append lands, and reports both causes once", async () => {
+			using tempDir = TempDir.createSync("@omp-manager-truth-stranded-");
+			const { a, session, manager } = await runA(tempDir);
+			const { movedCwd, movedDir, destination, sourceArtifacts, destinationArtifacts } = blockedArtifacts(
+				tempDir,
+				a,
+			);
+			const sourceDir = path.dirname(a);
+			const sourceMode = fs.statSync(sourceDir).mode;
+			afterRename(manager, a, destination, () => fs.chmodSync(sourceDir, 0o555));
+			const failures = new FailuresAfterCommit();
+
+			const outcome = await outcomeOf(
+				session.moveSession(movedCwd, movedDir, { failuresAfterCommit: failures }),
+			).finally(() => fs.chmodSync(sourceDir, sourceMode));
+			const after = {
+				outcome,
+				file: manager.getSessionFile(),
+				cwd: manager.getCwd(),
+				dir: manager.getSessionDir(),
+				atDestination: marksAt(destination),
+				source: fs.existsSync(a),
+				failures: failures.messages.length,
+			};
+			manager.appendMessage({ role: "user", content: C_TEXT, timestamp: Date.now() });
+			await manager.flush();
+
+			expect({ after, nextAtDestination: holds(destination, C_TEXT) }).toEqual({
+				after: {
+					outcome: "ran: undefined",
+					file: destination,
+					cwd: path.resolve(movedCwd),
+					dir: path.resolve(movedDir),
+					atDestination: A_WHOLE,
+					source: false,
+					failures: 1,
+				},
+				nextAtDestination: true,
+			});
+			const [failure] = failures.messages;
+			expect(failure).toStartWith(`Moved the session to ${path.resolve(movedCwd)}, but finishing the move failed: `);
+			// The move's own cause, the artifacts that could not follow the journal, and the move back's.
+			expect(failure).toContain(`rename '${sourceArtifacts}' -> '${destinationArtifacts}'`);
+			expect(failure).toContain("moving it back failed too: could not relocate the session back to ");
+			expect(failure).toContain(`the session file remains at ${destination}`);
+		});
+
+		// A control for the row above: the same blocked artifacts with a writable source, so the undo lands.
+		it("a move whose undo puts the journal back rejects on the source, with no journal at the destination, and the next append lands in the source", async () => {
+			using tempDir = TempDir.createSync("@omp-manager-truth-undone-");
+			const { a, session, manager } = await runA(tempDir);
+			const { movedCwd, movedDir, destination } = blockedArtifacts(tempDir, a);
+			const before = { cwd: manager.getCwd(), dir: manager.getSessionDir() };
+
+			const outcome = await outcomeOf(session.moveSession(movedCwd, movedDir));
+			const after = {
+				file: manager.getSessionFile(),
+				cwd: manager.getCwd(),
+				dir: manager.getSessionDir(),
+				source: marksAt(a),
+				destination: fs.existsSync(destination),
+			};
+			manager.appendMessage({ role: "user", content: C_TEXT, timestamp: Date.now() });
+			await manager.flush();
+
+			expect(outcome).toStartWith("failed: ENOTDIR");
+			expect({ after, nextInSource: holds(a, C_TEXT) }).toEqual({
+				after: { ...before, file: a, source: A_WHOLE, destination: false },
+				nextInSource: true,
+			});
+		});
+
+		// The move's rewrite at the destination fails, so the session moves back; the destination's directory becomes
+		// read-only right after the move back's journal rename: the artifacts cannot leave it, and the move back's own
+		// undo cannot rename the journal into it again.
+		it("a move back whose own undo cannot move the journal off the source again rejects on the source, where the next append lands", async () => {
+			using tempDir = TempDir.createSync("@omp-manager-truth-back-");
+			const { a, session, manager } = await runA(tempDir);
+			const movedCwd = tempDir.join("moved-cwd");
+			fs.mkdirSync(movedCwd);
+			const movedDir = tempDir.join("moved");
+			fs.mkdirSync(movedDir);
+			const movedMode = fs.statSync(movedDir).mode;
+			const destination = path.join(movedDir, path.basename(a));
+			const sourceArtifacts = a.slice(0, -".jsonl".length);
+			fs.mkdirSync(sourceArtifacts);
+			fs.writeFileSync(path.join(sourceArtifacts, "artifact.txt"), "artifact");
+			const before = { cwd: manager.getCwd(), dir: manager.getSessionDir() };
+			const writes = failWholeWritesExcept(manager, a);
+			afterRename(manager, destination, a, () => fs.chmodSync(movedDir, 0o555));
+
+			const outcome = await outcomeOf(session.moveSession(movedCwd, movedDir)).finally(() =>
+				fs.chmodSync(movedDir, movedMode),
+			);
+			writes.mockRestore();
+			const after = {
+				file: manager.getSessionFile(),
+				cwd: manager.getCwd(),
+				dir: manager.getSessionDir(),
+				source: marksAt(a),
+				destination: fs.existsSync(destination),
+			};
+			manager.appendMessage({ role: "user", content: C_TEXT, timestamp: Date.now() });
+			await manager.flush();
+
+			expect(outcome).toStartWith("failed: ");
+			expect(outcome).toContain("destination unavailable");
+			expect({ after, nextInSource: holds(a, C_TEXT) }).toEqual({
+				after: { ...before, file: a, source: A_WHOLE, destination: false },
+				nextInSource: true,
+			});
+		});
+	});
+
+	describe("a transition that rolls back leaves no session in the history of sessions left", () => {
+		/** One transition, the fault that stops it before its commit, and how it runs. */
+		interface Row {
+			name: string;
+			fault: (world: World) => unknown;
+			run: (world: World) => Promise<unknown>;
+		}
+		const resetMemoryFails = () =>
+			spyOn(SessionMemory.prototype, "resetContextForNewTranscript").mockRejectedValueOnce(
+				new Error("cannot reset memory"),
+			);
+		const installFails = ({ session }: World) =>
+			spyOn(session.agent, "reset").mockImplementationOnce(fail("cannot install the conversation"));
+		const rows: Row[] = [
+			{ name: "/new", fault: installFails, run: ({ session }) => session.newSession() },
+			{ name: "/delete", fault: installFails, run: ({ session }) => session.newSession({ drop: true }) },
+			{ name: "branch", fault: resetMemoryFails, run: ({ session }) => session.branch(entryOf(session, A_LATER)) },
+			{ name: "entry fork", fault: resetMemoryFails, run: ({ session }) => session.fork(entryOf(session, A_ROOT)) },
+			{ name: "/btw promotion", fault: resetMemoryFails, run: ({ session }) => promoteBtw(session) },
+			{
+				name: "switch",
+				fault: () =>
+					spyOn(SessionAdvisors.prototype, "restoreCost").mockImplementationOnce(fail("advisor hand-over")),
+				run: ({ session, b }) => session.switchSession(b),
+			},
+			{
+				name: "whole fork",
+				fault: ({ manager, a }) => failWholeWritesExcept(manager, a),
+				run: ({ session }) => session.fork(),
+			},
+		];
+
+		it.each(rows)(
+			"a $name that fails before its commit rejects on A and records no session left",
+			async ({ fault, run }) => {
+				using tempDir = TempDir.createSync("@omp-manager-truth-left-");
+				const world = await runA(tempDir);
+				const { a, manager } = world;
+				const mark = manager.getLeftSessionsMark();
+				fault(world);
+
+				const outcome = await outcomeOf(run(world));
+
+				expect({
+					failed: outcome.startsWith("failed: "),
+					file: manager.getSessionFile(),
+					left: manager.getLeftSessions(mark),
+				}).toEqual({ failed: true, file: a, left: [] });
+			},
+		);
+
+		// The new journal's directory is a directory under an ordinary file: the system refuses it (ENOTDIR), no mock.
+		it("a /new into a directory that cannot exist rejects on A and records no session left", async () => {
+			using tempDir = TempDir.createSync("@omp-manager-truth-enotdir-");
+			const { a, session, manager } = await runA(tempDir);
+			const blocker = tempDir.join("ordinary-file");
+			fs.writeFileSync(blocker, "not a directory");
+			const before = { id: manager.getSessionId(), mark: manager.getLeftSessionsMark() };
+
+			const outcome = await outcomeOf(session.newSession({ sessionDir: path.join(blocker, "journals") }));
+
+			expect(outcome).toContain("ENOTDIR");
+			expect({
+				id: manager.getSessionId(),
+				file: manager.getSessionFile(),
+				left: manager.getLeftSessions(before.mark),
+			}).toEqual({ id: before.id, file: a, left: [] });
+		});
+
+		// A left once before, then came back to: the rolled-back /new leaves A recorded as it was, not as a newer leave.
+		it("a /new that fails before its commit keeps the earlier record of A where it was", async () => {
+			using tempDir = TempDir.createSync("@omp-manager-truth-earlier-");
+			const { a, b, session, manager } = await runA(tempDir);
+			const idA = manager.getSessionId();
+			const toB = await outcomeOf(session.switchSession(b));
+			const idB = manager.getSessionId();
+			const backToA = await outcomeOf(session.switchSession(a));
+			const history = manager.getLeftSessions();
+			installFails({ a, b, session, manager });
+
+			const outcome = await outcomeOf(session.newSession());
+
+			const left = [
+				{ id: idA, file: a },
+				{ id: idB, file: b },
+			];
+			const after = {
+				toB,
+				backToA,
+				history,
+				outcome,
+				file: manager.getSessionFile(),
+				left: manager.getLeftSessions(),
+			};
+			expect(after).toEqual({
+				toB: "ran: true",
+				backToA: "ran: true",
+				history: left,
+				outcome: "failed: cannot install the conversation",
+				file: a,
+				left,
+			});
+		});
+
+		// A control: a transition that commits keeps its record.
+		it("a /new that commits records A once", async () => {
+			using tempDir = TempDir.createSync("@omp-manager-truth-committed-");
+			const { a, session, manager } = await runA(tempDir);
+			const before = { id: manager.getSessionId(), mark: manager.getLeftSessionsMark() };
+
+			const outcome = await outcomeOf(session.newSession());
+
+			expect({
+				outcome,
+				moved: manager.getSessionFile() !== a,
+				left: manager.getLeftSessions(before.mark),
+			}).toEqual({ outcome: "ran: true", moved: true, left: [{ id: before.id, file: a }] });
+		});
+	});
+});
