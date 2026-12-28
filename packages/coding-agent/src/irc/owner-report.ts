@@ -103,7 +103,6 @@ export function conversationOf(
 		instanceId: wanted,
 		sessionId,
 		...(name.title ? { title: name.title } : {}),
-		...(name.entryId !== undefined ? { entryId: name.entryId } : {}),
 	};
 }
 
