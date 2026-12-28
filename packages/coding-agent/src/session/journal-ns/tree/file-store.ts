@@ -52,20 +52,24 @@ import { holdsReservation, type IdReservation, reserveSessionId } from "../reser
 import { createStage, releaseStage, type SealedStage, sealStageSync } from "../stage";
 import {
 	capabilityRefusal,
+	casRefusal,
 	isProblem,
 	isUnknown,
 	type MemberListing,
 	type MutationInput,
 	notAdmitted,
+	publishedRefusal,
 	recordBoundaryOf,
 	revisionOf,
 	type StoredBody,
-	staleRevision,
 	storeOf,
 	type TreeAdapter,
 	type TreeChange,
+	type TreeCheck,
 	type TreeWrite,
 	treeStoreFault,
+	UNBOUND,
+	type UnpublishedCheck,
 	unknown,
 } from "./store";
 import type {
@@ -523,7 +527,7 @@ export function withGatesResolving<T>(
 
 interface LocatedTree {
 	readonly write?: TreeWrite;
-	readonly check?: { readonly rootKey: string; readonly expected: number };
+	readonly check?: TreeCheck;
 	readonly dir: string;
 	readonly name: string;
 	readonly ref: DirectoryRef;
@@ -535,6 +539,12 @@ interface LocatedChild {
 	readonly name: string;
 	readonly ref: DirectoryRef;
 	readonly next: CapabilityState;
+}
+
+/** A cancelled child slot whose publication a commit disproves under its directory's gate (none: no ready domain). */
+interface LocatedUnpublished extends UnpublishedCheck {
+	readonly name: string;
+	readonly ref: DirectoryRef | undefined;
 }
 
 function locateTree(rootKey: string): { dir: string; name: string; ref: DirectoryRef } | NsRefusal {
@@ -553,12 +563,37 @@ function locateChild(childKey: string, next: CapabilityState): LocatedChild | un
 	return { childKey, dir, name: path.basename(childKey), ref, next };
 }
 
+/**
+ * L1.4 under the child directory's gate, where every publication of the slot commits: a cancellation is disproved by a
+ * journal at the name, a pending first publication, or a slot record that names an installation, an incarnation or a
+ * retirement under the cancelled capability (a publication deleted since still counts).
+ */
+function publicationOf(gates: GateToken, check: LocatedUnpublished): NsRefusal | undefined {
+	const name = nameState(check.childKey);
+	if (isRefusal(name)) return name;
+	if (name.present) return publishedRefusal(check.childKey, "the slot holds a journal");
+	if (!check.ref) return undefined;
+	const domain = domainUnderGate(gates, check.ref);
+	const slot = slotOf(domain, check.name);
+	if (isRefusal(slot) || !slot) return slot;
+	const record = readDecision(domain, slot);
+	if (isRefusal(record)) return record;
+	if (record.intent) return publishedRefusal(check.childKey, "a first publication of the slot is pending");
+	const published =
+		record.installation !== undefined || record.incarnation !== undefined || record.retired !== undefined;
+	if (published && record.capability?.capabilityId === check.capabilityId) {
+		return publishedRefusal(check.childKey, "the slot's record names a publication under this capability");
+	}
+	return undefined;
+}
+
 /** Under the gates of every directory: the CAS, then a direct write or the multi-scope intent protocol. */
 function commitUnderGates(
 	gates: GateToken,
 	operationId: string,
 	trees: readonly LocatedTree[],
 	children: readonly LocatedChild[],
+	unpublished: readonly LocatedUnpublished[],
 ): "committed" | NsRefusal | Unknown {
 	const dirs = new Map<string, IntentDir>();
 	for (const entry of [...trees, ...children]) {
@@ -576,9 +611,8 @@ function commitUnderGates(
 		if (isRefusal(slot)) return slot;
 		const current = slot ? readRecordAt(domain, slot, target.rootKey) : undefined;
 		if (isUnknown(current)) return current;
-		if (revisionOf(current) !== target.expected) {
-			return staleRevision(target.rootKey, target.expected, revisionOf(current));
-		}
+		const refusal = casRefusal(target, current);
+		if (refusal) return refusal;
 		if (!tree.write) continue;
 		if (!slot && tree.write.next) {
 			const key = slotKeyFor(tree.name, domain.registry.namePolicy, target.rootKey);
@@ -587,6 +621,10 @@ function commitUnderGates(
 			if (isRefusal(allocated)) return allocated;
 		}
 		planned.push({ dir: tree.dir, name: tree.name, ...tree.write });
+	}
+	for (const check of unpublished) {
+		const refusal = publicationOf(gates, check);
+		if (refusal) return refusal;
 	}
 	const marked: IntentChild[] = [];
 	for (const child of children) {
@@ -1008,17 +1046,30 @@ async function commit(change: TreeChange): Promise<"committed" | NsRefusal | Unk
 		const located = locateChild(capability.childKey, capability.next);
 		if (located) children.push(located);
 	}
-	const refs = [...trees.map(tree => tree.ref), ...children.map(child => child.ref)];
+	const unpublished: LocatedUnpublished[] = [];
+	for (const check of change.unpublished ?? []) {
+		const dir = path.dirname(check.childKey);
+		const status = inspectDirectory(dir);
+		if (isRefusal(status)) return status;
+		const ref = status.state === "ready" ? scopeRef(dir) : undefined;
+		if (isRefusal(ref)) return ref;
+		unpublished.push({ ...check, name: path.basename(check.childKey), ref });
+	}
+	const refs = [
+		...trees.map(tree => tree.ref),
+		...children.map(child => child.ref),
+		...unpublished.flatMap(check => (check.ref ? [check.ref] : [])),
+	];
 	if (refs.length === 0) return "committed";
 	if (treeStoreFault().write?.(fileNamespace(), change.operationId)) {
 		return unknown(`the tree commit ${change.operationId} was not confirmed`);
 	}
 	return withGatesRetrying(refs, (gates): "committed" | NsRefusal | Unknown => {
 		try {
-			return commitUnderGates(gates, change.operationId, trees, children);
+			return commitUnderGates(gates, change.operationId, trees, children, unpublished);
 		} catch (error) {
 			// A write that failed part way leaves at most a pending intent, which the next reader resolves.
-			return ioRefusal(trees[0]?.dir ?? children[0]!.dir, error);
+			return ioRefusal(trees[0]?.dir ?? path.dirname(children[0]?.childKey ?? unpublished[0]!.childKey), error);
 		}
 	});
 }
@@ -1070,11 +1121,91 @@ async function incarnationOf(key: string): Promise<string | NsRefusal | Unknown>
 	if (isRefusal(family)) return family;
 	const status = inspectDirectory(family.dir);
 	if (isRefusal(status)) return status;
-	if (status.state !== "ready") return "unbound";
+	if (status.state !== "ready") return UNBOUND;
 	return withGatesRetrying([family], gates => {
 		const found = decisionUnderGate(gates, family);
 		if (isRefusal(found)) return found;
-		return found?.record.incarnation ?? "unbound";
+		return found?.record.incarnation ?? UNBOUND;
+	});
+}
+
+const CAPTURE_FORMAT = "omp-capture/1";
+/** A domain keeps each capture reservation as one file in `.omp-ns/receipts/` (the receipt of an accepted capture). */
+const CAPTURE_DIR = "receipts";
+
+function capturePrefix(slotId: string): string {
+	return `capture.${slotId}.`;
+}
+
+/**
+ * C1.1: a durable capture reservation of the journal at `key` in `version`, made under its family's gate once the slot
+ * is shown to hold that installation, incarnation and byte prefix. The token (the reservation's file) releases it.
+ */
+async function reserveCapture(input: {
+	readonly key: string;
+	readonly incarnation: string;
+	readonly version: ByteProof;
+}): Promise<string | NsRefusal | Unknown> {
+	const family = resolveFamily(input.key, "mutate");
+	if (isRefusal(family)) return family;
+	const lost = changed(input.key, "the source no longer holds the version to capture");
+	return withGatesRetrying([family], (gates): string | NsRefusal | Unknown => {
+		const found = decisionUnderGate(gates, family);
+		if (isRefusal(found)) return found;
+		const name = nameState(input.key);
+		if (isRefusal(name)) return name;
+		if (!found || !name.present) return lost;
+		const { slot, record } = found;
+		if (!record.installation || !sameIdentity(record.installation.identity, name.identity)) return lost;
+		if (record.incarnation !== input.incarnation) return lost;
+		try {
+			const bytes = fs.readFileSync(input.key);
+			if (bytes.length < input.version.length) return lost;
+			if (!sameProof(proofOfBytes(bytes.subarray(0, input.version.length)), input.version)) return lost;
+			const id = randomBytes(8).toString("hex");
+			const file = nsPath(family.dir, CAPTURE_DIR, `${capturePrefix(slot.slotId)}${id}`);
+			const reservation = { format: CAPTURE_FORMAT, incarnation: input.incarnation, version: input.version };
+			createExclusive(file, `${JSON.stringify(reservation)}\n`);
+			fsyncDirectory(path.dirname(file));
+			return file;
+		} catch (error) {
+			return ioRefusal(input.key, error);
+		}
+	});
+}
+
+/** Remove a capture reservation; one a failure leaves keeps the source's retirement refused, never the reverse. */
+async function releaseCapture(token: string): Promise<void> {
+	try {
+		fs.unlinkSync(token);
+		fsyncDirectory(path.dirname(token));
+	} catch {
+		// The reservation stays: retirement of its source refuses until it is removed.
+	}
+}
+
+/**
+ * The incarnations the capture reservations of a slot hold, read under its family's gate (undefined: a reservation
+ * that cannot be read, which holds every incarnation).
+ */
+export function captureReservationsOf(dir: string, slotId: string): readonly (string | undefined)[] | NsRefusal {
+	const listing = nsPath(dir, CAPTURE_DIR);
+	let names: string[];
+	try {
+		names = fs.readdirSync(listing).filter(name => name.startsWith(capturePrefix(slotId)));
+	} catch (error) {
+		if (errorCode(error) === "ENOENT") return [];
+		return ioRefusal(listing, error);
+	}
+	return names.flatMap(name => {
+		try {
+			const value: unknown = JSON.parse(fs.readFileSync(path.join(listing, name), "utf8"));
+			const held = isObject(value) && "incarnation" in value ? value.incarnation : undefined;
+			return [typeof held === "string" ? held : undefined];
+		} catch (error) {
+			// A reservation released since the listing holds nothing.
+			return errorCode(error) === "ENOENT" ? [] : [undefined];
+		}
 	});
 }
 
@@ -1102,7 +1233,20 @@ function sessionIdOf(file: string): string | undefined {
 	}
 }
 
-/** Every journal and archive under `dir` (artifact directories included), by name class; unreadable is reported. */
+/** Whether `file` is a link to a directory: a directory's members are listed by its physical route (design L1). */
+function linksToDirectory(file: string): boolean {
+	try {
+		return fs.lstatSync(file).isSymbolicLink() && fs.statSync(file).isDirectory();
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Every journal and archive under `dir` (artifact directories included), by name class; unreadable is reported. A
+ * linked directory is not walked: its journals are not in this directory's scope (classification follows the physical
+ * route), so it is reported unreadable rather than listed or silently skipped.
+ */
 function walkMembers(
 	dir: string,
 	out: MemberListing["members"][number][],
@@ -1122,6 +1266,8 @@ function walkMembers(
 			const sessionId = kind === "journal" ? sessionIdOf(file) : undefined;
 			if (kind === "journal" && sessionId === undefined) unreadable.push(file);
 			out.push({ key: file, form: kind === "journal" ? "live" : "archive", ...(sessionId ? { sessionId } : {}) });
+		} else if (entry.isSymbolicLink() && linksToDirectory(file)) {
+			unreadable.push(file);
 		} else if (entry.isDirectory() && entry.name !== ".omp-ns") {
 			const refusal = walkMembers(file, out, unreadable);
 			if (refusal) return refusal;
@@ -1138,6 +1284,10 @@ async function listMembers(request: {
 	const members: MemberListing["members"][number][] = [];
 	const unreadable: string[] = [];
 	for (const dir of [...request.dirs, ...request.prefixes]) {
+		if (linksToDirectory(dir)) {
+			unreadable.push(dir);
+			continue;
+		}
 		const refusal = walkMembers(dir, members, unreadable);
 		if (refusal) return unknown(`the scope ${dir} could not be listed (${refusal.kind})`, dir);
 	}
@@ -1373,9 +1523,8 @@ function publishPlacement(
 		if (isRefusal(slot)) return slot;
 		const current = slot ? readRecordAt(domain, slot, input.tree.rootKey) : undefined;
 		if (isUnknown(current)) return current;
-		if (revisionOf(current) !== input.tree.expected) {
-			return staleRevision(input.tree.rootKey, input.tree.expected, revisionOf(current));
-		}
+		const refusal = casRefusal(input.tree, current);
+		if (refusal) return refusal;
 		if (slot) treeSlot = { domain, slot };
 	}
 	const published = publishAbsent(gates, family, sealed, {
@@ -1391,7 +1540,7 @@ function publishPlacement(
 	return {
 		__brand: "MutationReceipt",
 		key: input.key,
-		incarnation: published.incarnation ?? "unbound",
+		incarnation: published.incarnation ?? UNBOUND,
 		mutationId: randomBytes(16).toString("hex"),
 		predecessor: empty,
 		committed: published.proof,
@@ -1412,6 +1561,8 @@ const fileAdapter: TreeAdapter = {
 		return fileScopeChain(family.dir, family.dirIdentity);
 	},
 	incarnationOf,
+	reserveCapture,
+	releaseCapture,
 	readCapability,
 	readBody,
 	listMembers,

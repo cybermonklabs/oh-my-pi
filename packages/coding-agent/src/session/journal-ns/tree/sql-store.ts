@@ -13,18 +13,22 @@ import type { NsRefusal, Unknown } from "../errors";
 import { type ByteProof, proofOfBytes, sameProof } from "../proof";
 import { parseTreeRecord } from "./file-store";
 import {
+	casRefusal,
 	type KeyedJournalNs,
 	keyedChain,
 	keyedIncarnation,
 	keyedMembers,
 	type MemberListing,
+	publishedRefusal,
 	type ReceiptState,
 	type StoredBody,
 	staleRevision,
 	storeOf,
 	type TreeAdapter,
 	type TreeChange,
+	type TreeCheck,
 	treeStoreFault,
+	UNBOUND,
 	unknown,
 } from "./store";
 import type {
@@ -42,14 +46,10 @@ type SqlRows = Record<string, unknown>[] & Pick<SqlSessionStorageResult, "affect
 /** The longest retained part, in bytes: a part ends on a character boundary at or before it. */
 const PART_BYTES = 256 * 1024;
 
-/** A commit's revision check lost: thrown inside the transaction so it rolls back, answered as `changed`. */
-class StaleTree extends Error {
-	constructor(
-		readonly rootKey: string,
-		readonly expected: number,
-		readonly found: number,
-	) {
-		super(`stale tree record ${rootKey}`);
+/** A commit's check lost inside the transaction (a record's revision or tree, or a cancelled slot's publication). */
+class TreeConflict extends Error {
+	constructor(readonly refusal: NsRefusal) {
+		super(refusal.kind);
 	}
 }
 
@@ -160,28 +160,41 @@ class SqlTreeAdapter implements TreeAdapter {
 
 	/**
 	 * One transaction: every record locked (`FOR UPDATE`; SQLite's `BEGIN IMMEDIATE` holds the whole database) and its
-	 * revision checked in key order, so two commits over the same roots never deadlock; then the writes, capability
-	 * states last.
+	 * revision and tree checked in key order, so two commits over the same roots never deadlock; then each cancelled
+	 * slot's receipt row, the writes, capability states last.
 	 */
 	async commit(change: TreeChange): Promise<"committed" | NsRefusal | Unknown> {
 		const failed = this.#failedWrite(change.operationId);
 		if (failed) return failed;
 		const { tables } = this.#sql;
-		const expected = new Map<string, number>();
-		for (const { rootKey, expected: revision } of [...change.trees, ...(change.checks ?? [])]) {
-			expected.set(rootKey, revision);
-		}
+		const expected = new Map<string, TreeCheck>();
+		for (const check of [...change.trees, ...(change.checks ?? [])]) expected.set(check.rootKey, check);
 		const now = Date.now();
 		try {
 			await this.#sql.write(async executor => {
 				for (const rootKey of [...expected.keys()].sort()) {
 					const rows = await this.#run(
 						executor,
-						`SELECT revision FROM ${tables.trees} WHERE root_key = @k${this.#lock}`,
+						`SELECT revision, record FROM ${tables.trees} WHERE root_key = @k${this.#lock}`,
 						{ k: rootKey },
 					);
-					const found = rows[0] ? Number(rows[0].revision) : 0;
-					if (found !== expected.get(rootKey)) throw new StaleTree(rootKey, expected.get(rootKey)!, found);
+					const stored = rows[0] ? parseTreeRecord(String(rows[0].record)) : undefined;
+					if (rows[0] && (!stored || stored.revision !== Number(rows[0].revision))) {
+						throw new Error(`the tree record of ${rootKey} is malformed`);
+					}
+					const refusal = casRefusal(expected.get(rootKey)!, stored);
+					if (refusal) throw new TreeConflict(refusal);
+				}
+				const cancelled = [...(change.unpublished ?? [])].sort((a, b) => (a.childKey < b.childKey ? -1 : 1));
+				for (const { childKey } of cancelled) {
+					const rows = await this.#run(
+						executor,
+						`SELECT pending, settled FROM ${tables.receipts} WHERE path = @p${this.#lock}`,
+						{ p: childKey },
+					);
+					if (rows[0]?.pending || rows[0]?.settled) {
+						throw new TreeConflict(publishedRefusal(childKey, "the store holds a receipt of its publication"));
+					}
 				}
 				const mysql = this.#sql.adapter === "mysql";
 				for (const { rootKey, expected: revision, next } of [...change.trees].sort((a, b) =>
@@ -211,7 +224,9 @@ class SqlTreeAdapter implements TreeAdapter {
 							values,
 						);
 						// PostgreSQL locks no absent row: one another transaction inserted after this one's empty read conflicts here.
-						if (mysql ? result.affectedRows !== 1 : result.length !== 1) throw new StaleTree(rootKey, 0, 1);
+						if (mysql ? result.affectedRows !== 1 : result.length !== 1) {
+							throw new TreeConflict(staleRevision(rootKey, 0, 1));
+						}
 					}
 				}
 				const capabilities = [...(change.capabilities ?? [])].sort((a, b) => (a.childKey < b.childKey ? -1 : 1));
@@ -237,7 +252,7 @@ class SqlTreeAdapter implements TreeAdapter {
 				}
 			});
 		} catch (error) {
-			if (error instanceof StaleTree) return staleRevision(error.rootKey, error.expected, error.found);
+			if (error instanceof TreeConflict) return error.refusal;
 			return this.#problem(`commit ${change.operationId}`, error);
 		}
 		for (const write of change.trees) {
@@ -260,7 +275,7 @@ class SqlTreeAdapter implements TreeAdapter {
 	async incarnationOf(key: string): Promise<string | Unknown> {
 		const text = await this.#body(key);
 		if (typeof text === "object") return text;
-		return text === undefined ? "unbound" : keyedIncarnation(key, text);
+		return text === undefined ? UNBOUND : keyedIncarnation(key, text);
 	}
 
 	async readCapability(childKey: string): Promise<CapabilityState | undefined | Unknown> {

@@ -344,10 +344,19 @@ export function createFakeRedis(): FakeRedis {
 		return undefined;
 	};
 
-	/** A tree record's revision (`TREE_COMMON`'s `revision_of`): 0 when the key holds none. */
-	const revisionAt = (key: string): number => {
+	/**
+	 * A tree record against the stamp a commit expects (`TREE_COMMON`'s `stale_against`): `<revision>`, or
+	 * `<revision>\n<tree ID>\n<root incarnation>`. The record's own stamp when it is not the expected one.
+	 */
+	const staleAgainst = (key: string, want: string): string | undefined => {
+		const cut = want.indexOf("\n");
+		const expected = Number(cut < 0 ? want : want.slice(0, cut));
 		const text = strings.get(key);
-		return text === undefined ? 0 : Number((JSON.parse(text) as { revision: number }).revision);
+		if (text === undefined) return expected === 0 ? undefined : "0";
+		const record = JSON.parse(text) as { revision: number; treeId: string; root: { incarnation: string } };
+		const tree = `${record.treeId}\n${record.root.incarnation}`;
+		const found = Number(record.revision);
+		return found !== expected || (cut >= 0 && want.slice(cut + 1) !== tree) ? `${found}\n${tree}` : undefined;
 	};
 
 	/** What each script does, by its marker, as the storage's script with that marker does it. */
@@ -359,9 +368,14 @@ export function createFakeRedis(): FakeRedis {
 			const missing = resolveTreeIntents(intentsKey, new Set(keys));
 			if (missing) return ["undeclared", ...missing];
 			for (let i = 0; i < nt; i++) {
-				const expected = Number(rest[2 * i]);
-				const found = revisionAt(keys[1 + i]);
-				if (expected >= 0 && found !== expected) return ["stale", keys[1 + i], String(expected), String(found)];
+				const want = rest[2 * i] ?? "0";
+				const found = want === "-1" ? undefined : staleAgainst(keys[1 + i], want);
+				if (found !== undefined) return ["stale", keys[1 + i], want, found];
+			}
+			for (let j = 0; j < nr; j++) {
+				const receipt = keys[1 + nt + j];
+				const published = fieldOf(receipt, "pending") !== null || fieldOf(receipt, "settled") !== null;
+				if (rest[2 * nt + 2 * j + 1] === "1" && published) return ["published", receipt];
 			}
 			const writes: TreeIntentWrite[] = [];
 			for (let i = 0; i < nt; i++) {
@@ -370,7 +384,7 @@ export function createFakeRedis(): FakeRedis {
 				else if (next !== "=") writes.push({ op: "set", key: keys[1 + i], value: next });
 			}
 			for (let j = 0; j < nr; j++) {
-				const next = rest[2 * nt + j];
+				const next = rest[2 * nt + 2 * j];
 				if (next === "") continue;
 				const held = fieldOf(keys[1 + nt + j], "capability");
 				const heldState = held === null ? undefined : (JSON.parse(held) as { capabilityId: string; state: string });
@@ -419,9 +433,9 @@ export function createFakeRedis(): FakeRedis {
 			const missing = resolveTreeIntents(intentsKey, new Set(keys));
 			if (missing) return ["undeclared", ...missing, mark];
 			for (let i = 0; i < nc + nw; i++) {
-				const expected = Number(argv[10 + i]);
-				const found = revisionAt(keys[na + 2 + i]);
-				if (found !== expected) return ["stale", keys[na + 2 + i], String(expected), String(found), mark];
+				const want = argv[10 + i] ?? "0";
+				const found = staleAgainst(keys[na + 2 + i], want);
+				if (found !== undefined) return ["stale", keys[na + 2 + i], want, found, mark];
 			}
 			if ((fieldOf(receiptKey, "capability") ?? "") !== capability) return ["stale", receiptKey, "", "", mark];
 			const held = fieldOf(appendKeys[2], appendArgv[1] ?? "") ?? "";

@@ -4326,7 +4326,10 @@ export class MemorySessionStorage implements SessionStorage {
 	#spend = new WeakMap<MemoryFileEntry, SessionSpend>();
 	/** The journal-ns tree ledger's maps, kept beside the backing map and gone with it. */
 	#journalNsLedger = new Map<string, unknown>();
-	/** Each path's journal incarnation: kept across appends and rewrites, dropped by an unlink or a rename. */
+	/**
+	 * Each path's journal incarnation: kept across appends and rewrites of one session's journal, dropped by an unlink,
+	 * a rename, or a write whose session header names another session than the one it replaces.
+	 */
 	#incarnations = new Map<string, string>();
 
 	/**
@@ -4379,7 +4382,14 @@ export class MemorySessionStorage implements SessionStorage {
 		if (options?.expectedSize !== undefined && actualSize !== options.expectedSize) {
 			throw new SessionWriteConflictError(path, options.expectedSize, actualSize);
 		}
+		const previous = this.#files.get(path);
 		const entry = createMemoryFileEntry(content, Date.now());
+		if (previous) {
+			const before = storedSessionHeaderRecord(materializeMemoryEntry(previous))?.header?.id;
+			const after = storedSessionHeaderRecord(content)?.header?.id;
+			// Another session's journal at the path is a new journal (design I: a reused name gets a new binding).
+			if (before !== undefined && after !== undefined && before !== after) this.#incarnations.delete(path);
+		}
 		this.#files.set(path, entry);
 		if (options?.spendCost !== undefined) this.#spend.set(entry, { cost: options.spendCost, size: entry.size });
 	}

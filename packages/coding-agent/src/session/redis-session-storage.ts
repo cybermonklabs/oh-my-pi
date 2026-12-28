@@ -71,16 +71,22 @@ export type RedisTreeReply =
 			readonly length?: number;
 	  }
 	| { readonly kind: "undeclared"; readonly keys: readonly string[] }
+	/** `expected` and `found` are stamps: `<revision>`, or `<revision>\n<tree ID>\n<root incarnation>`. */
 	| { readonly kind: "stale"; readonly key: string; readonly expected: string; readonly found: string }
+	/** A cancelled slot's receipt hash records a publication (`TREE_CAS_SCRIPT`). */
+	| { readonly kind: "published"; readonly key: string }
 	| { readonly kind: "moved" };
 
 /** A journal-ns tree script's call: its writes, and the keys a pending intent named that it declares too. */
 export interface RedisTreeCas {
 	readonly operationId: string;
-	/** Each record's expected revision (-1: read only) and next record ("" deletes it, "=" keeps it). */
-	readonly trees: readonly { readonly rootKey: string; readonly expected: number; readonly next: string }[];
-	/** Each child slot's next capability state ("" keeps it). */
-	readonly receipts: readonly { readonly key: string; readonly next: string }[];
+	/**
+	 * Each record's expected stamp (`<revision>`, or `<revision>\n<tree ID>\n<root incarnation>` to compare the tree
+	 * too; "-1": read only) and next record ("" deletes it, "=" keeps it).
+	 */
+	readonly trees: readonly { readonly rootKey: string; readonly expected: string; readonly next: string }[];
+	/** Each child slot's next capability state ("" keeps it), and whether its receipt must record no publication. */
+	readonly receipts: readonly { readonly key: string; readonly next: string; readonly unpublished: boolean }[];
 	readonly extra: readonly string[];
 }
 
@@ -88,8 +94,9 @@ export interface RedisTreeCas {
 export interface RedisTreeMutation {
 	readonly path: string;
 	readonly line: string;
-	readonly chain: readonly { readonly rootKey: string; readonly expected: number }[];
-	readonly tree?: { readonly rootKey: string; readonly expected: number; readonly next: string };
+	/** Each enclosing record's expected stamp as the L1 check read it (see {@link RedisTreeCas}). */
+	readonly chain: readonly { readonly rootKey: string; readonly expected: string }[];
+	readonly tree?: { readonly rootKey: string; readonly expected: string; readonly next: string };
 	/** The child's capability state as the L1 check read it ("" for none). */
 	readonly capability: string;
 	readonly predecessor: { readonly length: number; readonly generation: string };
@@ -140,6 +147,8 @@ function treeReply(reply: unknown, trees: number, receipts: number): RedisTreeRe
 			return { kind, keys: rest };
 		case "stale":
 			return { kind, key: rest[0] ?? "", expected: rest[1] ?? "", found: rest[2] ?? "" };
+		case "published":
+			return { kind, key: rest[0] ?? "" };
 		case "moved":
 			return { kind };
 		default:
@@ -907,9 +916,21 @@ local function resolve(intents)
 	end
 	return nil
 end
-local function revision_of(value)
-	if not value then return 0 end
-	return tonumber(cjson.decode(value).revision)
+-- A record against the stamp a commit expects: "<revision>", or "<revision>\\n<tree ID>\\n<root incarnation>" to
+-- compare the tree too (a reused root key holds another tree at the same revision). Returns the record's own stamp
+-- when it is not the expected one, nil when it is.
+local function stale_against(value, want)
+	local cut = string.find(want, "\\n", 1, true)
+	local expected = tonumber(cut and string.sub(want, 1, cut - 1) or want)
+	if not value then
+		if expected == 0 then return nil end
+		return "0"
+	end
+	local record = cjson.decode(value)
+	local found = tonumber(record.revision)
+	local tree = tostring(record.treeId) .. "\\n" .. tostring((record.root or {}).incarnation)
+	if found ~= expected or (cut and string.sub(want, cut + 1) ~= tree) then return tostring(found) .. "\\n" .. tree end
+	return nil
 end
 local function commit_writes(intents, id, writes)
 	if #writes == 0 then return end
@@ -926,20 +947,29 @@ end`;
 
 // KEYS[1] is the tree-intents hash, then NT tree record keys, NR receipt hashes and NX keys only declared (named by a
 // pending intent). ARGV[1] the fault step, ARGV[2] the operation ID, ARGV[3..5] NT, NR and NX; per tree key its
-// expected revision (-1: read only) and its next record ("" deletes it, "=" keeps it); per receipt its next
-// capability state ("" keeps it). A capability state of another producer's live capability is kept. Returns
-// {"undeclared", keys...}, {"stale", key, expected, found}, or {"ok", each tree record ("" when missing), each
-// receipt's capability ("" when none)} after the writes. A call with no writes is the tree's read.
+// expected stamp ("-1": read only; see stale_against) and its next record ("" deletes it, "=" keeps it); per receipt
+// its next capability state ("" keeps it) and "1" when the slot must record no publication (a cancellation: no
+// pending and no settled receipt), else "". A capability state of another producer's live capability is kept.
+// Returns {"undeclared", keys...}, {"stale", key, expected, found}, {"published", receipt key}, or {"ok", each tree
+// record ("" when missing), each receipt's capability ("" when none)} after the writes. A call with no writes is the
+// tree's read.
 const TREE_CAS_SCRIPT = `-- OMP_TREE_CAS
 ${TREE_COMMON}
 local NT, NR = tonumber(ARGV[3]), tonumber(ARGV[4])
 local missing = resolve(KEYS[1])
 if missing then return {"undeclared", unpack(missing)} end
 for i = 1, NT do
-	local expected = tonumber(ARGV[4 + 2 * i])
-	local found = revision_of(redis.call("GET", KEYS[1 + i]))
-	if expected >= 0 and found ~= expected then
-		return {"stale", KEYS[1 + i], tostring(expected), tostring(found)}
+	local want = ARGV[4 + 2 * i]
+	if want ~= "-1" then
+		local found = stale_against(redis.call("GET", KEYS[1 + i]), want)
+		if found then return {"stale", KEYS[1 + i], want, found} end
+	end
+end
+for j = 1, NR do
+	local receipt = KEYS[1 + NT + j]
+	if ARGV[5 + 2 * NT + 2 * j] == "1" and
+		(redis.call("HEXISTS", receipt, "pending") == 1 or redis.call("HEXISTS", receipt, "settled") == 1) then
+		return {"published", receipt}
 	end
 end
 local writes = {}
@@ -952,7 +982,7 @@ for i = 1, NT do
 	end
 end
 for j = 1, NR do
-	local next = ARGV[5 + 2 * NT + j]
+	local next = ARGV[4 + 2 * NT + 2 * j]
 	if next ~= "" then
 		local held = redis.call("HGET", KEYS[1 + NT + j], "capability")
 		local kept = false
@@ -980,10 +1010,11 @@ const APPEND_BODY = APPEND_SCRIPT.slice(APPEND_SCRIPT.indexOf("\n") + 1)
 // NX keys only declared (named by a pending intent). ARGV[1] the fault step, ARGV[2..4] NX, NC and NW, ARGV[5] the
 // mutation ID, ARGV[6] the capability state the L1 check read ("" for none), ARGV[7] and ARGV[8] the predecessor's
 // byte length and write generation ("" for none; see HELD_TOKEN), ARGV[9] the settled receipt, ARGV[10] the
-// capability state to record ("" for none); then each chain record's revision, the tree write's revision and next
-// record ("" deletes it), and the append's six arguments (see APPEND_SCRIPT). After every pending intent naming its
-// keys is rolled forward: each chain record and the capability state must be as the L1 check read them, and the
-// body the predecessor (its length and its generation). The receipt is pending before the append and settled after
+// capability state to record ("" for none); then each chain record's expected stamp (see stale_against), the tree
+// write's expected stamp and next record ("" deletes it), and the append's six arguments (see APPEND_SCRIPT). After
+// every pending intent naming its keys is rolled forward: each chain record and the capability state must be as the
+// L1 check read them (revision and tree), the tree write's record as its caller read it, and the body the predecessor
+// (its length and its generation). The receipt is pending before the append and settled after
 // the tree write, so a script that fails between leaves it pending. Returns {"undeclared", keys...}, {"stale", key,
 // expected, found}, {"moved"}, or {"ok", the body's byte length}, each with the mark last (see indexMode), as every
 // write script's reply ends.
@@ -1003,9 +1034,9 @@ if missing then
 	return {"undeclared", unpack(missing)}
 end
 for i = 1, NC + NW do
-	local expected = tonumber(ARGV[10 + i])
-	local found = revision_of(redis.call("GET", KEYS[NA + 2 + i]))
-	if found ~= expected then return {"stale", KEYS[NA + 2 + i], tostring(expected), tostring(found), MARK} end
+	local want = ARGV[10 + i]
+	local found = stale_against(redis.call("GET", KEYS[NA + 2 + i]), want)
+	if found then return {"stale", KEYS[NA + 2 + i], want, found, MARK} end
 end
 if (redis.call("HGET", RECEIPT, "capability") or "") ~= ARGV[6] then return {"stale", RECEIPT, "", "", MARK} end
 if redis.call("STRLEN", AK[1]) ~= tonumber(ARGV[7]) or (redis.call("HGET", AK[3], AA[2]) or "") ~= ARGV[8] then
@@ -2891,8 +2922,8 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 					String(input.trees.length),
 					String(input.receipts.length),
 					String(input.extra.length),
-					...input.trees.flatMap(tree => [String(tree.expected), tree.next]),
-					...input.receipts.map(receipt => receipt.next),
+					...input.trees.flatMap(tree => [tree.expected, tree.next]),
+					...input.receipts.flatMap(receipt => [receipt.next, receipt.unpublished ? "1" : ""]),
 				];
 				const reply = await client.send("EVAL", [TREE_CAS_SCRIPT, String(keys.length), ...keys, ...argv]);
 				return treeReply(reply, input.trees.length, input.receipts.length);
@@ -2936,8 +2967,8 @@ class RedisSessionStorageBackend implements SessionStorageBackend {
 					input.predecessor.generation,
 					input.receipt,
 					input.admitted,
-					...input.chain.map(entry => String(entry.expected)),
-					...(input.tree ? [String(input.tree.expected), input.tree.next] : []),
+					...input.chain.map(entry => entry.expected),
+					...(input.tree ? [input.tree.expected, input.tree.next] : []),
 					input.line,
 					input.path,
 					String(mtimeMs),

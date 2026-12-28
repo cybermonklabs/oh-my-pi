@@ -129,11 +129,77 @@ export function sessionIdOfText(text: string): string | undefined {
 /** How often a discovery or a lost revision race is retried before the answer is `busy` (D.6, Redis). */
 export const TREE_REPEATS = 3;
 
-/** One compare-and-replace of a tree record: `expected` 0 means absent; `next` null deletes the record. */
-export interface TreeWrite {
+/** The incarnation an adapter names for a key that holds no journal (a root not yet published has its own). */
+export const UNBOUND = "unbound";
+
+/** Which tree a record is: its ID and the incarnation of the root journal it is bound to (design I). */
+export interface TreeIdentity {
+	readonly treeId: string;
+	readonly incarnation: string;
+}
+
+export function identityOf(record: TreeRecord): TreeIdentity {
+	return { treeId: record.treeId, incarnation: record.root.incarnation };
+}
+
+/**
+ * A record a commit expects at `rootKey`: `expected` 0 means absent. A record at the right revision is still another
+ * tree when the root key was reused (design I), so a commit also compares `expectedTree`: the tree the write was read
+ * from. A write that names none and keeps its record's tree compares the tree its next record names.
+ */
+export interface TreeCheck {
 	readonly rootKey: string;
 	readonly expected: number;
+	readonly expectedTree?: TreeIdentity;
+}
+
+/** One compare-and-replace of a tree record; `next` null deletes the record. */
+export interface TreeWrite extends TreeCheck {
 	readonly next: TreeRecord | null;
+}
+
+/** The tree a write or check must find at its key, when it finds a record there. */
+export function expectedTreeOf(check: TreeCheck & { readonly next?: TreeRecord | null }): TreeIdentity | undefined {
+	if (check.expected === 0) return undefined;
+	if (check.expectedTree) return check.expectedTree;
+	return check.next ? identityOf(check.next) : undefined;
+}
+
+/** The refusal of one write or check against the record its commit read under its own guard, if it lost. */
+export function casRefusal(
+	check: TreeCheck & { readonly next?: TreeRecord | null },
+	stored: TreeRecord | undefined,
+): NsRefusal | undefined {
+	const found = revisionOf(stored);
+	if (found !== check.expected) return staleRevision(check.rootKey, check.expected, found);
+	const tree = expectedTreeOf(check);
+	if (tree && stored && (stored.treeId !== tree.treeId || stored.root.incarnation !== tree.incarnation)) {
+		return staleTree(check.rootKey, tree, identityOf(stored));
+	}
+	return undefined;
+}
+
+/**
+ * The expectation as a script compares it (Redis): `<revision>`, or `<revision>\n<tree ID>\n<root incarnation>` when
+ * the commit expects a tree.
+ */
+export function treeStamp(check: TreeCheck & { readonly next?: TreeRecord | null }): string {
+	const tree = expectedTreeOf(check);
+	return tree ? `${check.expected}\n${tree.treeId}\n${tree.incarnation}` : String(check.expected);
+}
+
+/** The refusal a script's stale answer stands for: its expected and found stamps (see {@link treeStamp}). */
+export function staleStamps(rootKey: string, expected: string, found: string): NsRefusal {
+	const [want = "0", wantTree, wantIncarnation] = expected.split("\n");
+	const [got = "0", gotTree, gotIncarnation] = found.split("\n");
+	if (wantTree === undefined || gotTree === undefined || Number(want) !== Number(got)) {
+		return staleRevision(rootKey, Number(want), Number(got));
+	}
+	return staleTree(
+		rootKey,
+		{ treeId: wantTree, incarnation: wantIncarnation ?? "" },
+		{ treeId: gotTree, incarnation: gotIncarnation ?? "" },
+	);
 }
 
 /** A capability state written into a child slot in the same commit as the tree records. */
@@ -142,13 +208,41 @@ export interface CapabilityWrite {
 	readonly next: CapabilityState;
 }
 
+/**
+ * A child slot a cancellation proves unpublished inside its commit (L1.4): no journal at the key and no publication
+ * the store recorded for the slot, a deleted one included (memory, SQL and Redis: a mutation receipt for the key;
+ * file: the slot's record names an installation, a retirement or a pending first publication).
+ */
+export interface UnpublishedCheck {
+	readonly childKey: string;
+	readonly capabilityId: string;
+}
+
+/** The refusal of a commit whose cancellation proof failed: the slot holds or held a publication. */
+export function publishedRefusal(childKey: string, why: string): NsRefusal {
+	return { kind: "changed", path: childKey, reason: `published: ${why}; the cancellation is not proven` };
+}
+
 /** One guarded commit across tree records and child capability states. */
 export interface TreeChange {
 	readonly operationId: string;
 	readonly trees: readonly TreeWrite[];
-	/** Records that must still be at `expected` (0: absent) and are not written. */
-	readonly checks?: readonly { readonly rootKey: string; readonly expected: number }[];
+	/** Records that must still be at `expected` (0: absent), as the tree they were read as, and are not written. */
+	readonly checks?: readonly TreeCheck[];
 	readonly capabilities?: readonly CapabilityWrite[];
+	/** Child slots that must hold no publication when the commit applies. */
+	readonly unpublished?: readonly UnpublishedCheck[];
+}
+
+/** The conflict a commit returns when the record at its key is another tree than the one it read (a reused root). */
+export function staleTree(rootKey: string, expected: TreeIdentity, found: TreeIdentity): NsRefusal {
+	return {
+		kind: "changed",
+		path: rootKey,
+		reason:
+			`stale-revision: the key holds tree ${found.treeId} (root incarnation ${found.incarnation}), ` +
+			`not tree ${expected.treeId} (root incarnation ${expected.incarnation})`,
+	};
 }
 
 /** The records a commit reads under its own guard, for a check that must be repeated inside it (L1). */
@@ -226,6 +320,17 @@ export interface TreeAdapter {
 	retireRetained(ref: RetainedRef): Promise<"retired" | NsRefusal | Unknown>;
 	commitMutation(input: MutationInput): Promise<MutationReceipt | NsRefusal | Unknown>;
 	readReceipt(key: string): Promise<ReceiptState | undefined | NsRefusal | Unknown>;
+	/**
+	 * C1.1 on a store whose module deletes a source (file): a durable capture reservation of `key` in `version`, made
+	 * once the store shows it holds that incarnation and byte prefix; its token releases it. A store without it checks
+	 * the prefix alone.
+	 */
+	reserveCapture?(source: {
+		readonly key: string;
+		readonly incarnation: string;
+		readonly version: ByteProof;
+	}): Promise<string | NsRefusal | Unknown>;
+	releaseCapture?(token: string): Promise<void>;
 }
 
 const adapters = new WeakMap<TreeStore, TreeAdapter>();

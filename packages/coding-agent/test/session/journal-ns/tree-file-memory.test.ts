@@ -4,12 +4,16 @@
  * mark retirement and exact spend), key identity, and the file adapter's multi-scope intent recovery.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
 	appendOwned,
+	beginTreeOperation,
 	bindWriter,
+	checkCoverage,
+	classifySlotScope,
 	commitJournalMutation,
 	type GateToken,
 	isRefusal,
@@ -18,27 +22,45 @@ import {
 	placeOrPay,
 	type ProducerCapability,
 	proofOfBytes,
+	readTreeScope,
+	recordObservation,
 	releaseStage,
 	releaseWriter,
 	replaceOwned,
+	reserveCapture,
+	resolveFamily,
 	resolveTreeBinding,
 	resolveTreeIntents,
+	retainFrontier,
+	type RetainedRef,
+	retireOwned,
+	sealSourceScope,
+	selectForDelete,
 	settleProducer,
+	type TreeBinding,
+	type TreeStore,
+	treeStoreFor,
 	tryWithGates,
 	type Unknown,
+	updateTitleOwned,
 	withGatesResolving,
 	type WriterBinding,
 } from "../../../src/session/journal-ns";
 import { __setJournalNsHooksForTests } from "../../../src/session/journal-ns/hooks";
-import { MemorySessionStorage } from "../../../src/session/session-storage";
+import { __setTreeStoreFaultForTests } from "../../../src/session/journal-ns/tree/store";
+import { FileSessionStorage, MemorySessionStorage } from "../../../src/session/session-storage";
+import { serializeTitleSlot } from "../../../src/session/session-title-slot";
 import {
 	decisionRecordOf,
 	mutableFamily,
 	type NsChild,
+	publishJournal,
 	reserved,
 	runNsChildSync,
 	sealedStage,
+	sessionHeader,
 	spawnNsChild,
+	tmpDomain,
 } from "../../helpers/journal-ns";
 import {
 	capture,
@@ -52,7 +74,7 @@ import {
 	stem,
 	type TreeFixture,
 } from "../../helpers/journal-ns-tree";
-import { admitted, begin, bound, owed, treeLedgerRows } from "../../helpers/journal-ns-tree-rows";
+import { admitted, begin, bound, obligation, owed, treeIdOf, treeLedgerRows } from "../../helpers/journal-ns-tree-rows";
 
 treeLedgerRows("file", async () => fileFixture(), { publishes: true });
 treeLedgerRows("memory", async () => memoryFixture(), { publishes: true });
@@ -670,5 +692,381 @@ say(ns.tryWithGates(${JSON.stringify(tree.dirs)}.map((dir: string) => ns.resolve
 		const tree = await grandchildTree(fx);
 		const family = mutableFamily(tree.grandchildKey);
 		expect(() => tryWithGates([family], () => resolveTreeIntents([family]))).toThrow(JournalNsUsageError);
+	});
+});
+
+function ok<T extends object>(value: T | NsRefusal | Unknown): T {
+	if (isRefusal(value) || ("kind" in value && value.kind === "unknown")) {
+		throw new Error(`refused: ${JSON.stringify(value)}`);
+	}
+	return value as T;
+}
+
+for (const [kind, factory] of [
+	["file", fileFixture],
+	["memory", memoryFixture],
+] as const) {
+	describe(`journal-ns tree ledger on ${kind}: a cancellation is proven inside its commit (design L1.4)`, () => {
+		let fx: TreeFixture;
+		beforeEach(() => {
+			fx = factory();
+		});
+		afterEach(async () => {
+			__setTreeStoreFaultForTests(undefined);
+			await fx.remove();
+		});
+
+		it("a first publication landing between the cancellation's check and its commit is not settled cancelled", async () => {
+			const rootKey = fx.key("r1.jsonl");
+			await fx.put(rootKey, header("r1"));
+			await fx.nest(rootKey);
+			const childKey = path.join(stem(rootKey), "c1.jsonl");
+			const scope = fx.scopeOf(childKey) as ManagedChild;
+			const capability = await admitted(scope, "p1");
+			const text = header("c1") + record("x");
+			let raced: unknown;
+			let racing: Promise<unknown> | undefined;
+			let armed = true;
+			if (fx.kind === "memory") {
+				// The producer's own first write runs while the cancellation awaits its tree read.
+				__setTreeStoreFaultForTests({
+					read: (_namespace, what) => {
+						if (armed && what === scope.chain[0]!.rootKey) {
+							armed = false;
+							racing = fx.publishChild(childKey, text, capability);
+						}
+						return false;
+					},
+				});
+			} else {
+				// The producer (another process, same producer ID) publishes before the cancellation takes its gates.
+				__setTreeStoreFaultForTests({
+					write: () => {
+						if (!armed) return false;
+						armed = false;
+						raced = runNsChildSync(`
+const family = ns.resolveFamily(${JSON.stringify(childKey)}, "mutate");
+const scope = ns.classifySlotScope(family);
+const again = await ns.admitProducer(scope, { producerId: "p1" });
+if (again.kind !== "admitted") { say({ again }); process.exit(0); }
+const reservation = reserveOrStop("c1");
+const stage = ns.createStage(family);
+const bytes = Buffer.from(${JSON.stringify(text)});
+fs.writeSync(stage.fd, bytes, 0, bytes.length, 0);
+const sealed = ns.sealStageSync(stage);
+const dirs = scope.chain.map((entry: { rootKey: string }) => ns.resolveDirectory(path.dirname(entry.rootKey), "mutate"));
+const published = ns.tryWithGates([family, ...dirs], (gates: unknown) =>
+	ns.publishAbsent(gates, family, sealed, { kind: "journal", sessionId: "c1", reservation, reason: "carry", admission: again.capability }),
+);
+say(ns.isRefusal(published) ? { refused: published } : "published");`);
+						return false;
+					},
+				});
+			}
+			const settled = await settleProducer(capability, { kind: "cancelled" });
+			__setTreeStoreFaultForTests(undefined);
+			if (racing) raced = await racing;
+			expect(armed).toBe(false);
+			expect(await fx.read(childKey)).toBe(text);
+			expect({ settled: settled.kind, raced }).not.toMatchObject({ settled: "settled" });
+		});
+	});
+}
+
+describe("journal-ns tree ledger on memory: another session's journal at a key is a new journal (design I)", () => {
+	it("another session's journal written over the key gets a new incarnation", async () => {
+		const fx = memoryFixture();
+		const rootKey = fx.key("root.jsonl");
+		const inc = await fx.put(rootKey, header("first") + record("a"));
+		expect(await fx.put(rootKey, header("second"))).not.toBe(inc);
+		// The same session's rewrite keeps it.
+		const same = await fx.put(rootKey, header("second") + record("b"));
+		expect(await fx.put(rootKey, header("second") + record("c"))).toBe(same);
+	});
+
+	it("beginTreeOperation for another session's journal at the key does not return the old tree", async () => {
+		const fx = memoryFixture();
+		const rootKey = fx.key("root.jsonl");
+		const inc = await fx.put(rootKey, header("first") + record("a"));
+		const old = await begin(fx, rootKey, inc);
+		const next = await fx.put(rootKey, header("second"));
+		const started = await beginTreeOperation(fx.store, {
+			rootKey,
+			rootIncarnation: next,
+			operationId: "op-second",
+			kind: "copy",
+			scopes: [],
+		});
+		expect(treeIdOf(started)).not.toBe(old.record.treeId);
+	});
+});
+
+/** The kind of a module delete's refusal, or "retired"; `admission` binds a managed child. */
+async function deleteKind(file: string, sessionId: string, admission?: ProducerCapability): Promise<string> {
+	const selection = await selectForDelete(file, sessionId);
+	if (isRefusal(selection)) return selection.kind;
+	const held = reserved(sessionId);
+	try {
+		const writer = await bindWriter({
+			path: file,
+			sessionId,
+			reservation: held,
+			mode: "maintenance",
+			...(admission ? { admission } : {}),
+		});
+		if (isRefusal(writer)) return writer.kind;
+		const retired = tryWithGates([mutableFamily(file)], gates =>
+			retireOwned(gates, writer, { kind: "delete", selection }),
+		);
+		return isRefusal(retired) ? retired.kind : "retired";
+	} finally {
+		held.release();
+	}
+}
+
+describe("journal-ns tree ledger on file: retirement of a child the tree still owes (design L1.2, C1.3)", () => {
+	let fx: TreeFixture;
+	beforeEach(() => {
+		fx = fileFixture();
+	});
+	afterEach(async () => {
+		await fx.remove();
+	});
+
+	it("a child in a sealed cut with no captured frontier does not delete", async () => {
+		const rootKey = fx.key("root.jsonl");
+		await begin(fx, rootKey, await fx.put(rootKey, header("root")));
+		await fx.nest(rootKey);
+		const key = path.join(stem(rootKey), "c1.jsonl");
+		const capability = await admitted(fx.scopeOf(key) as ManagedChild, "p1");
+		publishedChild(await fx.publishChild(key, header("c1"), capability));
+		// The maintenance binding is taken before the seal, with the capability current then.
+		const selection = ok(await selectForDelete(key, "c1"));
+		const held = reserved("c1");
+		try {
+			const writer = ok(
+				await bindWriter({
+					path: key,
+					sessionId: "c1",
+					reservation: held,
+					mode: "maintenance",
+					admission: capability,
+				}),
+			);
+			const sealed = await sealSourceScope(bound(await resolveTreeBinding(fx.store, rootKey)), 1);
+			expect(sealed.kind === "sealed" && sealed.inCut).toEqual(["p1"]);
+			const retired = tryWithGates([mutableFamily(key)], gates =>
+				retireOwned(gates, writer, { kind: "delete", selection }),
+			);
+			const deleted = isRefusal(retired) ? retired.kind : "retired";
+			// A refused retirement leaves the binding live: release it.
+			if (isRefusal(retired)) releaseWriter(writer);
+			expect({ deleted, kept: await fx.read(key) }).not.toEqual({ deleted: "retired", kept: undefined });
+		} finally {
+			held.release();
+		}
+	});
+
+	it("an admitted child that the tree does not yet owe deletes", async () => {
+		const rootKey = fx.key("root.jsonl");
+		await begin(fx, rootKey, await fx.put(rootKey, header("root")));
+		await fx.nest(rootKey);
+		const key = path.join(stem(rootKey), "c2.jsonl");
+		const capability = await admitted(fx.scopeOf(key) as ManagedChild, "p2");
+		publishedChild(await fx.publishChild(key, header("c2"), capability));
+		expect(await deleteKind(key, "c2", capability)).toBe("retired");
+		expect(await fx.read(key)).toBeUndefined();
+	});
+});
+
+/** A title slot line (256 bytes) holding `title`. */
+function titleSlot(title: string): string {
+	return serializeTitleSlot({ title, source: "user", updatedAt: new Date(0).toISOString() });
+}
+
+describe("journal-ns tree ledger on file: a capture reservation protects the source version (design C1.1)", () => {
+	let fx: TreeFixture;
+	beforeEach(() => {
+		fx = fileFixture();
+	});
+	afterEach(async () => {
+		await fx.remove();
+	});
+
+	/** A journal at `s1.jsonl` and a capture of it reserved, not yet retained. */
+	async function reservedSource(text: (sessionId: string) => string) {
+		const sessionId = randomUUID();
+		const key = fx.key("s1.jsonl");
+		const bytes = text(sessionId);
+		const incarnation = publishJournal(key, sessionId, bytes).incarnation!;
+		ok((await reserveCapture(fx.store, { key, incarnation, version: proofOfBytes(Buffer.from(bytes)) })) as object);
+		return { sessionId, key, text: bytes };
+	}
+
+	/** Run `body` with an owner binding of `key`. */
+	async function owning<T>(key: string, sessionId: string, body: (writer: WriterBinding) => T): Promise<T> {
+		const held = reserved(sessionId);
+		try {
+			const writer = ok(await bindWriter({ path: key, sessionId, reservation: held, mode: "owner" }));
+			try {
+				return body(writer);
+			} finally {
+				releaseWriter(writer);
+			}
+		} finally {
+			held.release();
+		}
+	}
+
+	it("with no capture reservation the source deletes", async () => {
+		const sessionId = randomUUID();
+		const key = fx.key("s1.jsonl");
+		await fx.put(key, header(sessionId) + record("a"));
+		expect(await deleteKind(key, sessionId)).toBe("retired");
+		expect(fs.existsSync(key)).toBe(false);
+	});
+
+	it("a reserved, not yet retained capture makes the source's delete refuse", async () => {
+		const { sessionId, key } = await reservedSource(id => header(id) + record("a"));
+		const deleted = await deleteKind(key, sessionId);
+		expect({ deleted, present: fs.existsSync(key) }).not.toEqual({ deleted: "retired", present: false });
+	});
+
+	it("a reserved, not yet retained capture makes the source's replacement refuse", async () => {
+		const { sessionId, key, text } = await reservedSource(id => header(id) + record("a"));
+		const replaced = await owning(key, sessionId, writer => {
+			const stage = sealedStage(mutableFamily(key), text + record("b"));
+			try {
+				return tryWithGates([mutableFamily(key)], gates =>
+					replaceOwned(gates, writer, stage, writer.receipt.version),
+				);
+			} finally {
+				releaseStage(stage);
+			}
+		});
+		const outcome = isRefusal(replaced) ? replaced.kind : "replaced";
+		expect({ outcome, text: fs.readFileSync(key, "utf8") }).toEqual({ outcome: "changed", text });
+	});
+
+	it("a reserved, not yet retained capture makes the source's title edit refuse", async () => {
+		const { sessionId, key, text } = await reservedSource(id => titleSlot("old") + sessionHeader(id) + record("a"));
+		const edited = await owning(key, sessionId, writer =>
+			updateTitleOwned(writer, { offset: 0, bytes: Buffer.from(titleSlot("new")) }),
+		);
+		const outcome = isRefusal(edited) ? edited.kind : "edited";
+		expect({ outcome, text: fs.readFileSync(key, "utf8") }).toEqual({ outcome: "changed", text });
+	});
+
+	it("a retained capture releases its reservation: the source's replacement proceeds", async () => {
+		const sessionId = randomUUID();
+		const key = fx.key("s1.jsonl");
+		const text = header(sessionId) + record("a");
+		await capture(fx, key, await fx.put(key, text), text);
+		const replaced = await owning(key, sessionId, writer => {
+			const stage = sealedStage(mutableFamily(key), text + record("b"));
+			try {
+				return tryWithGates([mutableFamily(key)], gates =>
+					replaceOwned(gates, writer, stage, writer.receipt.version),
+				);
+			} finally {
+				releaseStage(stage);
+			}
+		});
+		expect(isRefusal(replaced) ? replaced : "replaced").toBe("replaced");
+		expect(fs.readFileSync(key, "utf8")).toBe(text + record("b"));
+	});
+});
+
+describe("journal-ns tree ledger on file: coverage compares stored record bytes (design C)", () => {
+	let fx: TreeFixture;
+	beforeEach(() => {
+		fx = fileFixture();
+	});
+	afterEach(async () => {
+		await fx.remove();
+	});
+
+	async function captureBytes(store: TreeStore, key: string, incarnation: string, bytes: Uint8Array) {
+		const reservation = await reserveCapture(store, { key, incarnation, version: proofOfBytes(bytes) });
+		if (!("__brand" in reservation)) throw new Error(`no capture: ${JSON.stringify(reservation)}`);
+		const ref = await retainFrontier(
+			reservation,
+			(async function* () {
+				yield bytes;
+			})(),
+		);
+		if (isRefusal(ref)) throw new Error(`not retained: ${JSON.stringify(ref)}`);
+		return ref as RetainedRef;
+	}
+
+	async function setup() {
+		const rootKey = fx.key("root.jsonl");
+		const rootInc = await fx.put(rootKey, header("root"));
+		const sourceKey = fx.key("s1.jsonl");
+		const prefix = Buffer.from(`${header("s1")}{"type":"message","text":"`);
+		const suffix = Buffer.from(`"}\n`);
+		const source = Buffer.concat([prefix, Buffer.from([0xff]), suffix]);
+		const sourceInc = publishJournal(sourceKey, "s1", source as unknown as string).incarnation!;
+		const frontier = await captureBytes(fx.store, sourceKey, sourceInc, source);
+		const binding = bound(
+			await recordObservation(await begin(fx, rootKey, rootInc), [obligation("ob1", sourceKey, frontier)]),
+		);
+		const target = async (name: string, middle: Uint8Array) => {
+			const key = fx.key(`${name}.jsonl`);
+			publishJournal(key, "s1", Buffer.concat([prefix, middle, suffix]) as unknown as string);
+			return key;
+		};
+		return { binding, target };
+	}
+
+	it("the same bytes cover; a different ASCII byte diverges", async () => {
+		const { binding, target } = await setup();
+		expect((await checkCoverage(binding, "ob1", await target("same", Buffer.from([0xff])))).kind).toBe("covered");
+		expect((await checkCoverage(binding, "ob1", await target("other", Buffer.from("x")))).kind).toBe("divergent");
+	});
+
+	it("a record whose stored bytes differ (U+FFFD for an invalid 0xFF) does not cover", async () => {
+		const { binding, target } = await setup();
+		const replaced = await target("replaced", Buffer.from([0xef, 0xbf, 0xbd]));
+		expect((await checkCoverage(binding, "ob1", replaced)).kind).not.toBe("covered");
+	});
+});
+
+describe("journal-ns tree ledger on file: a root's artifact directory replaced by a link (design I, L1 route)", () => {
+	it("the scope listing and the slot classification agree on a child behind the link", async () => {
+		const scratch = tmpDomain();
+		try {
+			const store = treeStoreFor(new FileSessionStorage());
+			if (isRefusal(store)) throw new Error(JSON.stringify(store));
+			const rootKey = path.join(scratch.dir, "root.jsonl");
+			const rootSession = randomUUID();
+			const receipt = publishJournal(rootKey, rootSession, sessionHeader(rootSession) + record("a"));
+			const binding = ok(
+				await beginTreeOperation(store, {
+					rootKey,
+					rootIncarnation: receipt.incarnation!,
+					operationId: randomUUID(),
+					kind: "carry",
+					scopes: [],
+				}),
+			) as TreeBinding;
+			const elsewhere = scratch.domain("elsewhere").dir;
+			const sessionId = randomUUID();
+			publishJournal(path.join(elsewhere, "c.jsonl"), sessionId, sessionHeader(sessionId));
+			const artifacts = path.join(scratch.dir, "root");
+			fs.symlinkSync(elsewhere, artifacts);
+			const certificate = await readTreeScope(binding, { dirs: [artifacts] });
+			if (certificate.kind !== "certified") throw new Error(JSON.stringify(certificate));
+			const listed = certificate.members.map(member => path.basename(member.key)).includes("c.jsonl");
+			const family = resolveFamily(path.join(artifacts, "c.jsonl"), "mutate");
+			const scope = isRefusal(family) ? family : classifySlotScope(family);
+			// A child the scope lists is a managed child; a standalone journal is not listed as one, and the scope
+			// reports the linked directory it did not walk.
+			const standalone = scope.kind === "standalone";
+			expect({ listed, standalone }).toEqual({ listed: !standalone, standalone });
+			expect(certificate.unreadable).toContain(artifacts);
+		} finally {
+			scratch.remove();
+		}
 	});
 });
