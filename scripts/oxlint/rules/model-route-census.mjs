@@ -23,8 +23,12 @@
 // `finally` block of a gate's callback that moves control out of the block is reported on its own: a `return`,
 // which replaces the value the callback returned before it, the stop with it, and a `break` or `continue` whose
 // target (the statement its label names, else the loop or `switch` it is in) lies outside the block, which cancels
-// that value. Cleanup stays allowed, jumps inside the block included. A `throw` there is no silent drop: the gate
-// fails with it instead of letting the run go on.
+// that value. Cleanup stays allowed, jumps inside the block included. And the stop is never returned from inside a
+// `try` that has a `finally` (from its block, its `catch` or the `finally` itself): a `finally` that throws (a
+// `throw`, a call that fails, an `await` of a rejected promise) replaces that return with its throw, which a `catch`
+// of the callback can swallow and turn into a return of no stop. Such a return is reported where it sits. Cleanup
+// runs before the return instead; no helper is listed for it, as no gate on the tree needs
+// one.
 //
 // What it cannot see: a method held in a variable or a destructured binding (`const { setRouteHook } = agent`), a
 // method passed as a value (`Reflect.apply(agent.setRouteHook, ...)`), and a computed key that is not a string
@@ -173,6 +177,14 @@ function isTarget(statement, jump) {
 	return LOOPS.has(statement.type) || (jump.type === "BreakStatement" && statement.type === "SwitchStatement");
 }
 
+/** Whether a statement sits inside a `try` that has a `finally`, below the callback it returns from. */
+function inTryWithFinally(node, callback) {
+	for (let parent = node.parent; parent && parent !== callback; parent = parent.parent) {
+		if (parent.type === "TryStatement" && parent.finalizer) return true;
+	}
+	return false;
+}
+
 /**
  * Whether a statement moves control out of a `finally` block of the function it is in: a `return` in one, or a
  * `break` or `continue` whose target lies outside it (met only after the walk up leaves the block). A jump whose
@@ -204,6 +216,8 @@ export default {
 				"The session's agent has no return to the requested model: none of its `this.agent.addBeforeModelCall(` gates returns the stop `this.#returnToRequestedModel(` gives it. Return that stop from the gate's callback (its expression body, a `return` of the call, or a `return` of a `const` the callback declares with it and never assigns again); a gate that only calls it lets the run go on on the route it was asked to leave.",
 			finallyReturn:
 				"A `return` inside a `finally` block of a `this.agent.addBeforeModelCall(` gate's callback: it replaces the value the callback returned before it, so the gate can drop the stop `this.#returnToRequestedModel(` gave it. Return from the callback outside `finally`.",
+			stopInTry:
+				"The stop `this.#returnToRequestedModel(` gave this `this.agent.addBeforeModelCall(` gate's callback is returned inside a `try` that has a `finally`: a `finally` that throws (a `throw`, a failing call, a rejected `await`) replaces the return, and a `catch` of the callback can then return no stop. Run the cleanup before the return, outside the `try`.",
 			finallyJump:
 				"A `{{jump}}` inside a `finally` block of a `this.agent.addBeforeModelCall(` gate's callback whose target lies outside the block: it cancels the value the callback returned before it, so the gate can drop the stop `this.#returnToRequestedModel(` gave it. Keep `finally` to cleanup whose jumps stay inside it.",
 		},
@@ -286,6 +300,9 @@ export default {
 					if (!gates.has(from)) continue;
 					const value = handedOn(node.argument);
 					if (isReturnCall(value) || (value?.type === "Identifier" && isBoundStop(value, node, from))) {
+						// Reported where it sits, it is still the gate's return: the finding names the place, not a
+						// missing gate.
+						if (inTryWithFinally(node, from)) context.report({ node, messageId: "stopInTry" });
 						returnGate = true;
 					}
 				}
