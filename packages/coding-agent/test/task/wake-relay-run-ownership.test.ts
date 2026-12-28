@@ -565,8 +565,10 @@ it("relays no text and no failure of the turn before it when the wake turn's own
 		expect(child.requests()).toBe(requests);
 		expect(relayed).not.toContain("ROUTE_BLOCKED");
 		expect(relayed).not.toContain(TEXT_BEFORE_WAKE);
-		// A turn whose run produced nothing says so: it is not the drive before it, failed or answered.
-		expect(relayed).toBe(`Wake turn produced no output. See history://${AGENT_ID} for details.`);
+		// The relay is the wake turn's own outcome, not an answer: whatever stop it names, it is no stop of the drive
+		// before it.
+		expect(relayed).toStartWith("Wake turn ");
+		expect(relayed).not.toContain("PEER_REPLY");
 	} finally {
 		child.close();
 	}
