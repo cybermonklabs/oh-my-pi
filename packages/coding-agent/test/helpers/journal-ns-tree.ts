@@ -7,6 +7,7 @@ import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import {
+	bindWriter,
 	classifySlotScope,
 	commitJournalMutation,
 	createInitializedDirectory,
@@ -22,7 +23,9 @@ import {
 	resolveDirectory,
 	retainFrontier,
 	type RetainedRef,
+	retireOwned,
 	type SlotScope,
+	selectForDelete,
 	type TreeStore,
 	treeStoreFor,
 	tryWithGates,
@@ -67,6 +70,11 @@ export interface TreeFixture {
 	setSpend(key: string, cost: number): Promise<void>;
 	/** Append raw bytes behind the store's back (a summary no longer matches). */
 	appendRaw(key: string, text: string): Promise<void>;
+	/**
+	 * Delete a journal through the store's own delete (file: a module delete under a maintenance binding, taken with
+	 * `admission` for a managed child).
+	 */
+	removeJournal(key: string, sessionId: string, admission?: ProducerCapability): Promise<void>;
 	/** Make the next read of `rootKey`'s tree record fail (file: a truncated record; memory: the read seam). */
 	breakRecord(rootKey: string): Promise<void>;
 	remove(): Promise<void>;
@@ -210,6 +218,27 @@ export function fileFixture(): TreeFixture {
 			fs.appendFileSync(key, text);
 			fs.chmodSync(key, mode);
 		},
+		async removeJournal(key, sessionId, admission) {
+			const selection = await selectForDelete(key, sessionId);
+			if (isRefusal(selection)) throw new Error(`no delete selection: ${JSON.stringify(selection)}`);
+			const held = reserved(sessionId);
+			try {
+				const writer = await bindWriter({
+					path: key,
+					sessionId,
+					reservation: held,
+					mode: "maintenance",
+					...(admission ? { admission } : {}),
+				});
+				if (isRefusal(writer)) throw new Error(`not bound: ${JSON.stringify(writer)}`);
+				const retired = tryWithGates([mutableFamily(key)], gates =>
+					retireOwned(gates, writer, { kind: "delete", selection }),
+				);
+				if (isRefusal(retired)) throw new Error(`not deleted: ${JSON.stringify(retired)}`);
+			} finally {
+				held.release();
+			}
+		},
 		async breakRecord(rootKey) {
 			const file = treeRecordFile(path.dirname(rootKey), path.basename(rootKey));
 			const text = fs.readFileSync(file, "utf8");
@@ -258,6 +287,7 @@ export function memoryFixture(storage = new MemorySessionStorage()): TreeFixture
 			storage.writeTextSync(key, storage.readTextSync(key), { spendCost: cost });
 		},
 		appendRaw: async (key, text) => storage.appendSync(key, text),
+		removeJournal: key => storage.unlink(key),
 		async breakRecord(rootKey) {
 			__setTreeStoreFaultForTests({ read: (_namespace, what) => what === rootKey || what === "listing" });
 		},
@@ -300,6 +330,10 @@ export function keyedFixture(storage: IndexedSessionStorage, dispose: () => Prom
 			await storage.drain(key);
 		},
 		appendRaw: append,
+		async removeJournal(key) {
+			await storage.unlink(key);
+			await storage.drain(key);
+		},
 		async breakRecord(rootKey) {
 			__setTreeStoreFaultForTests({ read: (_namespace, what) => what === rootKey || what === "listing" });
 		},

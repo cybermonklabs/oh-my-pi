@@ -55,6 +55,7 @@ import { holdsReservation, type IdReservation } from "./reservation";
 import { acquireSlotLease, type SlotLease } from "./slots";
 import { checkSealedStage, type SealedStage } from "./stage";
 import { admissionTargets, coveredAdmissionCheck, resolvePendingIntent } from "./tree/file-store";
+import { captureRefusal } from "./tree/ops";
 import { capabilityStateRefusal, isUnknown } from "./tree/store";
 import type { MutationReceipt, ProducerCapability } from "./tree/types";
 
@@ -961,6 +962,9 @@ function titleUnderGate(
 ): MutationReceipt | NsRefusal {
 	const checked = revalidateWrite(gates, state);
 	if (isRefusal(checked)) return checked;
+	const slot = { path: state.route.family.path, dir: state.route.family.dir, slotId: checked.slot.slotId };
+	const captured = captureRefusal(slot, checked.record.incarnation);
+	if (captured) return captured;
 	const { family } = state.route;
 	const fd = state.fd!;
 	const predecessor = state.receipt.version;
@@ -1067,6 +1071,9 @@ export function replaceOwned(
 	if (state.snapshots > 0) return { kind: "busy", path: family.path };
 	const checked = revalidateWrite(gates, state);
 	if (isRefusal(checked)) return checked;
+	const slot = { path: family.path, dir: family.dir, slotId: checked.slot.slotId };
+	const captured = captureRefusal(slot, checked.record.incarnation);
+	if (captured) return captured;
 	if (!sameProof(expected, state.receipt.version)) {
 		return changed(family.path, "the owner version changed since the successor was computed");
 	}

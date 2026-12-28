@@ -6,12 +6,13 @@
  */
 import { IndexedSessionStorage } from "../../indexed-session-storage";
 import { FileSessionStorage, MemorySessionStorage, type SessionStorage } from "../../session-storage";
+import type { RetireRecord } from "../decision-record";
 import { isRefusal, JournalNsUsageError, type NsRefusal, type Unknown } from "../errors";
 import type { FamilyRef } from "../gates";
 import { journalNsHooks } from "../hooks";
 import { type ByteProof, proofOfBytes, sameProof } from "../proof";
 import { appendOwned, type WriterBinding } from "../writer";
-import { classifyFamily, fileTreeStore } from "./file-store";
+import { captureReservationsOf, classifyFamily, fileTreeStore } from "./file-store";
 import { memoryTreeStore } from "./memory-store";
 import { redisTreeStore } from "./redis-store";
 import { sqlTreeStore } from "./sql-store";
@@ -22,6 +23,7 @@ import {
 	capabilityRefusal,
 	currentEpoch,
 	freshRecord,
+	identityOf,
 	isLiveProducer,
 	isProblem,
 	isUnknown,
@@ -32,9 +34,11 @@ import {
 	TREE_REPEATS,
 	type TreeAdapter,
 	type TreeWrite,
+	UNBOUND,
 	unknown,
 } from "./store";
 import type {
+	CapabilityState,
 	CaptureReservation,
 	CoverageResult,
 	LegacyCause,
@@ -128,6 +132,60 @@ export function classifySlotScope(
 	return chain.length === 0 ? { kind: "standalone" } : { kind: "managed-child", childKey, store, chain };
 }
 
+/**
+ * What a tree still owes (E): the debt that keeps a spend from `exact` and an earlier tree's record from being
+ * replaced at a reused root key. Payments are not re-verified here.
+ */
+function debtOf(rootKey: string, record: TreeRecord): string[] {
+	const debt: string[] = [];
+	if (record.legacy.state !== "none") debt.push(`${rootKey}: legacy-unknown`);
+	for (const scope of record.scopes) {
+		if (scope.state !== "sealed") debt.push(`scope ${scope.scopeId}: ${scope.state}`);
+	}
+	for (const producer of record.producers) {
+		if (isLiveProducer(producer))
+			debt.push(`${producer.childKey}: producer ${producer.producerId} ${producer.state}`);
+	}
+	for (const ob of record.obligations) {
+		if (ob.status !== "paid" || !ob.frontier) debt.push(`${ob.sourceKey}: obligation ${ob.status}`);
+	}
+	return debt;
+}
+
+/**
+ * The record at a root key and the incarnation of the journal there now. A record bound to another incarnation than a
+ * journal the key holds is an earlier tree's: the key was reused (design I), and the new journal is not that tree.
+ */
+async function rootState(
+	adapter: TreeAdapter,
+	rootKey: string,
+): Promise<{ record: TreeRecord | undefined; incarnation: string; earlier: boolean } | NsRefusal | Unknown> {
+	const record = await adapter.readTree(rootKey);
+	if (isProblem(record)) return record;
+	const incarnation = await adapter.incarnationOf(rootKey);
+	if (isProblem(incarnation)) return incarnation;
+	const earlier = record !== undefined && incarnation !== UNBOUND && incarnation !== record.root.incarnation;
+	return { record, incarnation, earlier };
+}
+
+function earlierOwes(rootKey: string, record: TreeRecord, debt: readonly string[]): string {
+	return `the key holds a new journal, and the earlier tree ${record.treeId} at ${rootKey} still owes ${debt.join("; ")}`;
+}
+
+/** The same record a binding read: its revision, and the same tree (ID and root incarnation). */
+function sameTree(found: TreeRecord | undefined, read: TreeRecord): boolean {
+	return (
+		found !== undefined &&
+		found.revision === read.revision &&
+		found.treeId === read.treeId &&
+		found.root.incarnation === read.root.incarnation
+	);
+}
+
+/**
+ * The current tree of a root key. An earlier tree's record at a reused key is no binding of the new journal: with no
+ * debt the key has no record, and with debt the answer is unknown, so the new owner neither inherits nor discharges it.
+ */
 export async function resolveTreeBinding(
 	store: TreeStore,
 	rootKey: string,
@@ -135,10 +193,15 @@ export async function resolveTreeBinding(
 	const adapter = adapterFor(store);
 	const key = adapter.canonicalKey(rootKey);
 	if (isRefusal(key)) return asUnknown(key, rootKey);
-	const record = await adapter.readTree(key);
-	if (isRefusal(record)) return asUnknown(record, key);
-	if (isUnknown(record)) return record;
+	const state = await rootState(adapter, key);
+	if (isRefusal(state)) return asUnknown(state, key);
+	if (isUnknown(state)) return state;
+	const { record } = state;
 	if (!record) return { kind: "no-record" };
+	if (state.earlier) {
+		const debt = debtOf(key, record);
+		return debt.length === 0 ? { kind: "no-record" } : unknown(earlierOwes(key, record, debt), key);
+	}
 	return { store, rootKey: key, record };
 }
 
@@ -162,7 +225,7 @@ export async function readTreeScope(
 	const adapter = adapterFor(binding.store);
 	const before = await adapter.readTree(binding.rootKey);
 	if (isProblem(before)) return isRefusal(before) ? asUnknown(before, binding.rootKey) : before;
-	if (revisionOf(before) !== binding.record.revision) {
+	if (!sameTree(before, binding.record)) {
 		return unknown("the tree record moved since the binding was read", binding.rootKey);
 	}
 	const listing = await adapter.listMembers({
@@ -173,7 +236,7 @@ export async function readTreeScope(
 	if (isProblem(listing)) return isRefusal(listing) ? asUnknown(listing, binding.rootKey) : listing;
 	const after = await adapter.readTree(binding.rootKey);
 	if (isProblem(after)) return isRefusal(after) ? asUnknown(after, binding.rootKey) : after;
-	if (revisionOf(after) !== binding.record.revision) {
+	if (!sameTree(after, binding.record)) {
 		return unknown("the tree record moved during the listing", binding.rootKey);
 	}
 	return {
@@ -186,7 +249,8 @@ export async function readTreeScope(
 
 /**
  * L: persist the operation's intent, its source scopes and any legacy evidence before anything publishes. A record
- * is created for a root that has none. A failed write refuses, and nothing may publish on its strength (L5).
+ * is created for a root that has none, and replaces an earlier tree's record with no debt at a reused root key (an
+ * earlier tree that still owes refuses). A failed write refuses, and nothing may publish on its strength (L5).
  */
 export async function beginTreeOperation(
 	store: TreeStore,
@@ -203,8 +267,17 @@ export async function beginTreeOperation(
 	const rootKey = adapter.canonicalKey(input.rootKey);
 	if (isRefusal(rootKey)) return rootKey;
 	for (let attempt = 0; attempt < TREE_REPEATS; attempt++) {
-		const current = await adapter.readTree(rootKey);
-		if (isProblem(current)) return current;
+		const state = await rootState(adapter, rootKey);
+		if (isProblem(state)) return state;
+		const earlier = state.earlier ? state.record : undefined;
+		const current = earlier ? undefined : state.record;
+		if (earlier) {
+			const debt = debtOf(rootKey, earlier);
+			if (debt.length > 0) return changed(rootKey, earlierOwes(rootKey, earlier, debt));
+			if (input.rootIncarnation !== state.incarnation) {
+				return changed(rootKey, "the root's incarnation is not the journal the key holds");
+			}
+		}
 		if (current && current.root.incarnation !== input.rootIncarnation) {
 			return changed(rootKey, "the root's incarnation is not the one the tree names");
 		}
@@ -223,15 +296,16 @@ export async function beginTreeOperation(
 		const causes = [...base.legacy.causes, ...(input.legacy ?? [])];
 		const next: TreeRecord = {
 			...base,
-			revision: revisionOf(current) + 1,
+			revision: revisionOf(current ?? earlier) + 1,
 			legacy: causes.length > 0 ? { state: "legacy-unknown", causes } : base.legacy,
 			scopes: [...base.scopes, ...scopes],
 			operations: [...base.operations, { operationId: input.operationId, kind: input.kind, state: "pending" }],
 		};
-		const result = await adapter.commit({
-			operationId: input.operationId,
-			trees: [{ rootKey, expected: revisionOf(current), next }],
-		});
+		// Over an earlier tree's record the write expects that tree, not the new one it writes.
+		const write: TreeWrite = earlier
+			? { rootKey, expected: earlier.revision, expectedTree: identityOf(earlier), next }
+			: { rootKey, expected: revisionOf(current), next };
+		const result = await adapter.commit({ operationId: input.operationId, trees: [write] });
 		if (result === "committed") return { store, rootKey, record: next };
 		if (!isStale(result)) return result;
 	}
@@ -263,8 +337,9 @@ function producerOf(record: TreeRecord | undefined, capability: ProducerCapabili
 
 /**
  * L1.1: admit `req.producerId` into every scope of the child's chain in one guarded commit, creating a record for a
- * chain root that has none. The same producer ID recovers a lost acknowledgement; another ID for a slot with a live
- * capability is `busy`; any sealed scope answers `sealed` naming that root, with no capability.
+ * chain root that has none (or holds an earlier tree's record with no debt; one with debt refuses). The same producer
+ * ID recovers a lost acknowledgement; another ID for a slot with a live capability is `busy`; any sealed scope answers
+ * `sealed` naming that root, with no capability.
  */
 export async function admitProducer(
 	scope: ManagedChild,
@@ -276,13 +351,30 @@ export async function admitProducer(
 	const { childKey } = scope;
 	const rootKeys = scope.chain.map(entry => entry.rootKey);
 	for (let attempt = 0; attempt < TREE_REPEATS; attempt++) {
-		const records = await readChain(adapter, rootKeys);
-		if (isProblem(records)) return records;
-		for (const [index, { record }] of records.entries()) {
+		const read = await readChain(adapter, rootKeys);
+		if (isProblem(read)) return read;
+		for (const [index, { record }] of read.entries()) {
 			const declared = scope.chain[index]!.treeId;
 			if (declared !== undefined && record?.treeId !== declared) {
 				return changed(childKey, "the scope chain changed since the slot was classified");
 			}
+		}
+		// A record bound to another journal than the one at its root key is an earlier tree's (design I).
+		const earlier = new Map<string, TreeRecord>();
+		const records: ChainRecord[] = [];
+		for (const { rootKey, record } of read) {
+			if (record) {
+				const incarnation = await adapter.incarnationOf(rootKey);
+				if (isProblem(incarnation)) return incarnation;
+				if (incarnation !== UNBOUND && incarnation !== record.root.incarnation) {
+					const debt = debtOf(rootKey, record);
+					if (debt.length > 0) return changed(childKey, earlierOwes(rootKey, record, debt));
+					earlier.set(rootKey, record);
+					records.push({ rootKey, record: undefined });
+					continue;
+				}
+			}
+			records.push({ rootKey, record });
 		}
 		for (const { rootKey, record } of records) {
 			if (record && currentEpoch(record).state === "sealed") return { kind: "sealed", rootKey };
@@ -317,8 +409,13 @@ export async function admitProducer(
 				producer =>
 					!(producer.childKey === childKey && producer.producerId === req.producerId && isLiveProducer(producer)),
 			);
-			const next: TreeRecord = { ...base, revision: revisionOf(record) + 1, producers: [...kept, entry] };
-			writes.push({ rootKey, expected: revisionOf(record), next });
+			const prior = earlier.get(rootKey);
+			const next: TreeRecord = { ...base, revision: revisionOf(record ?? prior) + 1, producers: [...kept, entry] };
+			writes.push(
+				prior
+					? { rootKey, expected: prior.revision, expectedTree: identityOf(prior), next }
+					: { rootKey, expected: revisionOf(record), next },
+			);
 			nextRecords.push({ rootKey, record: next });
 		}
 		const result = await adapter.commit({
@@ -695,7 +792,8 @@ async function holdsPrefix(
 /**
  * Settle the producer in every scope it was admitted into, in one commit. A publication is verified: the receipt is
  * for this child, the body still starts with its committed bytes, and the frontier's retained bytes are that
- * version. A cancellation is proven: the child has no body.
+ * version. A cancellation is proven inside the commit (L1.4): the child holds no journal and the store records no
+ * publication of it, a deleted one included.
  */
 export async function settleProducer(
 	capability: ProducerCapability,
@@ -771,6 +869,9 @@ export async function settleProducer(
 			operationId: newTreeId(),
 			trees: writes,
 			capabilities: [{ childKey, next: { ...capabilityIds(capability), state: target } }],
+			...(outcome.kind === "cancelled"
+				? { unpublished: [{ childKey, capabilityId: capability.capabilityId }] }
+				: {}),
 		});
 		if (result === "committed") return { kind: "settled" };
 		if (!isStale(result)) return result;
@@ -815,7 +916,14 @@ export async function sealSourceScope(
 	return { kind: "sealed", binding: { store: binding.store, rootKey: binding.rootKey, record: next }, inCut };
 }
 
-/** C1: hold a source version for capture; the store's body at `key` must still start with that version. */
+/** The durable reservation each capture holds on a store that keeps one (file), until it is retained or refused. */
+const captureTokens = new WeakMap<CaptureReservation, string>();
+
+/**
+ * C1.1: hold a source version for capture; the store's body at `key` must still start with that version. File storage
+ * records a durable reservation under the source's gate, which makes the source's retirement refuse until
+ * `retainFrontier` confirms or refuses the capture.
+ */
 export async function reserveCapture(
 	store: TreeStore,
 	source: { key: string; incarnation: string; version: ByteProof },
@@ -823,15 +931,23 @@ export async function reserveCapture(
 	const adapter = adapterFor(store);
 	const key = adapter.canonicalKey(source.key);
 	if (isRefusal(key)) return key;
-	const held = await holdsPrefix(adapter, key, source.incarnation, source.version);
-	if (isProblem(held)) return held;
-	if (!held) return changed(key, "the source no longer holds the version to capture");
+	let token: string | undefined;
+	if (adapter.reserveCapture) {
+		const reserved = await adapter.reserveCapture({ key, incarnation: source.incarnation, version: source.version });
+		if (isProblem(reserved)) return reserved;
+		token = reserved;
+	} else {
+		const held = await holdsPrefix(adapter, key, source.incarnation, source.version);
+		if (isProblem(held)) return held;
+		if (!held) return changed(key, "the source no longer holds the version to capture");
+	}
 	const capture: CaptureReservation = {
 		__brand: "CaptureReservation",
 		sourceKey: key,
 		incarnation: source.incarnation,
 		version: source.version,
 	};
+	if (token !== undefined) captureTokens.set(capture, token);
 	return issued(capture, store);
 }
 
@@ -844,6 +960,21 @@ export async function retainFrontier(
 	bytes: AsyncIterable<Uint8Array>,
 ): Promise<RetainedRef | NsRefusal> {
 	const adapter = adapterFor(storeOfIssued(capture, "the capture reservation"));
+	try {
+		return await retainCaptured(adapter, capture, bytes);
+	} finally {
+		// Confirmed or refused, the capture no longer depends on the live source (C1.1).
+		const token = captureTokens.get(capture);
+		captureTokens.delete(capture);
+		if (token !== undefined) await adapter.releaseCapture?.(token);
+	}
+}
+
+async function retainCaptured(
+	adapter: TreeAdapter,
+	capture: CaptureReservation,
+	bytes: AsyncIterable<Uint8Array>,
+): Promise<RetainedRef | NsRefusal> {
 	const chunks: Uint8Array[] = [];
 	for await (const chunk of bytes) chunks.push(chunk);
 	const all = Buffer.concat(chunks);
@@ -962,35 +1093,47 @@ export async function readSettledFrontier(
 
 interface ParsedJournal {
 	readonly sessionId: string | undefined;
-	readonly records: readonly string[];
+	/** Each record's stored bytes, without its terminator. */
+	readonly records: readonly Buffer[];
 	readonly torn: boolean;
 }
 
-function headerSessionId(line: string | undefined): string | undefined {
-	if (line === undefined) return undefined;
+const STRICT_UTF8 = new TextDecoder("utf-8", { fatal: true });
+
+/** A record as JSON, or undefined when its bytes are not UTF-8 text or not JSON (never a lossy decoding). */
+function parseRecord(bytes: Uint8Array): { value: unknown } | undefined {
 	try {
-		const value: unknown = JSON.parse(line);
-		if (typeof value === "object" && value !== null && "type" in value && value.type === "session" && "id" in value) {
-			return typeof value.id === "string" ? value.id : undefined;
-		}
+		return { value: JSON.parse(STRICT_UTF8.decode(bytes)) };
 	} catch {
-		// not a header
+		return undefined;
+	}
+}
+
+function headerSessionId(line: Uint8Array | undefined): string | undefined {
+	const value = line === undefined ? undefined : parseRecord(line)?.value;
+	if (typeof value === "object" && value !== null && "type" in value && value.type === "session" && "id" in value) {
+		return typeof value.id === "string" ? value.id : undefined;
 	}
 	return undefined;
 }
 
-/** Records in stored form; only a final valid record's missing terminator is normalized. */
+/**
+ * Records as stored bytes (design C compares stored records, never decoded text); only a final valid record's missing
+ * terminator is normalized.
+ */
 function parseJournal(bytes: Uint8Array): ParsedJournal {
-	const lines = new TextDecoder().decode(bytes).split("\n");
-	const last = lines.pop()!;
+	const buffer = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+	const lines: Buffer[] = [];
+	let start = 0;
+	for (let end = buffer.indexOf(0x0a, start); end >= 0; end = buffer.indexOf(0x0a, start)) {
+		lines.push(buffer.subarray(start, end));
+		start = end + 1;
+	}
+	const last = buffer.subarray(start);
 	let torn = false;
-	if (last !== "") {
-		try {
-			JSON.parse(last);
-			lines.push(last);
-		} catch {
-			torn = true;
-		}
+	if (last.length > 0) {
+		if (parseRecord(last)) lines.push(last);
+		else torn = true;
 	}
 	return { sessionId: headerSessionId(lines[0]), records: lines.slice(1), torn };
 }
@@ -1026,7 +1169,7 @@ export async function checkCoverage(
 		return { kind: "divergent", reason: "the target is another session's journal" };
 	for (const [index, record] of source.records.entries()) {
 		if (index >= target.records.length) return { kind: "short", missingFromRecord: index };
-		if (target.records[index] !== record) return { kind: "divergent", reason: `record ${index + 1} differs` };
+		if (!target.records[index]!.equals(record)) return { kind: "divergent", reason: `record ${index + 1} differs` };
 	}
 	return {
 		kind: "covered",
@@ -1083,6 +1226,14 @@ async function payVerified(
 }
 
 /**
+ * A paid receipt is current only while its target still holds the covered bytes at its incarnation (design E.2; L,
+ * pay or reopen): a deleted or replaced target pays nothing, and its obligation is paid again.
+ */
+function stillPaid(adapter: TreeAdapter, paidBy: PaymentReceipt): Promise<boolean | NsRefusal | Unknown> {
+	return holdsPrefix(adapter, paidBy.targetKey, paidBy.targetIncarnation, paidBy.coverage);
+}
+
+/**
  * `extend-owned` (design C step 2, an authorized owner edit): the writer's journal is an exact earlier copy of the
  * owed records, at the writer's confirmed version; the missing suffix is appended through the writer (the commit fence
  * is the writer's version check) and the target then pays by coverage. A journal that is longer or divergent appends
@@ -1093,7 +1244,10 @@ async function extendOwned(binding: TreeBinding, obligationId: string, writer: W
 	const ob = binding.record.obligations.find(candidate => candidate.obligationId === obligationId)!;
 	const targetKey = adapter.canonicalKey(writer.receipt.family.path);
 	if (isRefusal(targetKey)) return targetKey;
-	if (ob.status === "paid" && ob.paidBy?.targetKey === targetKey) return { kind: "paid", binding, receipt: ob.paidBy };
+	if (ob.status === "paid" && ob.paidBy?.targetKey === targetKey) {
+		const held = await stillPaid(adapter, ob.paidBy);
+		if (held !== false) return held === true ? { kind: "paid", binding, receipt: ob.paidBy } : held;
+	}
 	if (!ob.frontier) return { kind: "blocked", reason: "the obligation has no retained frontier to place" };
 	const retained = await adapter.readRetained(ob.frontier);
 	if (isProblem(retained)) return retained;
@@ -1131,7 +1285,8 @@ export async function placeOrPay(
 	if (!ob) return changed(binding.rootKey, `the tree has no obligation ${obligationId}`);
 	if (plan.kind === "extend-owned") return extendOwned(binding, obligationId, plan.writer);
 	if (ob.status === "paid" && ob.paidBy?.targetKey === plan.targetKey) {
-		return { kind: "paid", binding, receipt: ob.paidBy };
+		const held = await stillPaid(adapter, ob.paidBy);
+		if (held !== false) return held === true ? { kind: "paid", binding, receipt: ob.paidBy } : held;
 	}
 	if (plan.kind === "verify-existing") return payVerified(binding, obligationId, plan.targetKey);
 	if (!ob.frontier) return { kind: "blocked", reason: "the obligation has no retained frontier to place" };
@@ -1194,7 +1349,7 @@ export async function retargetTree(
 	const result = await adapter.commit({
 		operationId: to.moveId,
 		trees: [
-			{ rootKey: binding.rootKey, expected: record.revision, next: null },
+			{ rootKey: binding.rootKey, expected: record.revision, expectedTree: identityOf(record), next: null },
 			{ rootKey: toKey, expected: 0, next },
 		],
 	});
@@ -1202,8 +1357,10 @@ export async function retargetTree(
 }
 
 /**
- * A fork is a new tree that owes what its source owed: its obligations are copied (payment state stays with the
- * source) and the fork's references to their retained bytes are added before the fork's root record is written.
+ * A fork is a new tree that owes what its source owed at the source's current revision (the commit checks it): its
+ * obligations are copied (payment state stays with the source), each source scope not sealed stays outstanding, and
+ * each live producer of the source becomes an inherited obligation with no frontier (design L Fork, L1.2). The fork's
+ * references to retained bytes are added before the fork's root record is written, and dropped if it is refused.
  */
 export async function forkTree(
 	source: TreeBinding,
@@ -1221,26 +1378,58 @@ export async function forkTree(
 		return { kind: "occupied", path: forkKey };
 	}
 	const treeId = newTreeId();
-	const obligations: Obligation[] = source.record.obligations.map(({ paidBy: _paidBy, ...ob }) => ({
+	const base = freshRecord(forkKey, fork.rootIncarnation, treeId);
+	const copied: Obligation[] = source.record.obligations.map(({ paidBy: _paidBy, ...ob }) => ({
 		...ob,
 		status: ob.status === "paid" ? ("pending" as const) : ob.status,
 	}));
+	const sourceStem = stemOf(source.rootKey);
+	const inherited: Obligation[] = source.record.producers.filter(isLiveProducer).map(producer => ({
+		obligationId: `inherited:${producer.capabilityId}`,
+		originSlot: producer.childKey,
+		sourceKey: producer.childKey,
+		destinationRoute: producer.childKey.startsWith(`${sourceStem}/`)
+			? stemOf(forkKey) + producer.childKey.slice(sourceStem.length)
+			: producer.childKey,
+		ancestors: producer.chain,
+		status: "pending" as const,
+		cause: `in-flight producer ${producer.producerId} of tree ${source.record.treeId}`,
+		retainedPaths: [],
+	}));
+	const obligations = [...copied, ...inherited.filter(ob => !copied.some(c => c.obligationId === ob.obligationId))];
+	const epoch = currentEpoch(base).epoch;
+	const scopes = source.record.scopes.filter(scope => scope.state !== "sealed").map(scope => ({ ...scope, epoch }));
+	const refs: { frontier: RetainedRef; holder: string }[] = [];
+	const release = async () => {
+		for (const { frontier, holder } of refs) await adapter.removeRef(frontier, holder);
+	};
 	for (const ob of obligations) {
 		if (!ob.frontier) continue;
-		const added = await adapter.addRef(ob.frontier, holderOf(treeId, "obligation", ob.obligationId));
-		if (added !== "added") return added;
+		const holder = holderOf(treeId, "obligation", ob.obligationId);
+		const added = await adapter.addRef(ob.frontier, holder);
+		if (added !== "added") {
+			if (isRefusal(added)) await release();
+			return added;
+		}
+		refs.push({ frontier: ob.frontier, holder });
 	}
 	const next: TreeRecord = {
-		...freshRecord(forkKey, fork.rootIncarnation, treeId),
+		...base,
 		legacy: source.record.legacy,
+		scopes,
 		obligations,
 		operations: [{ operationId: fork.operationId, kind: "fork", state: "pending" }],
 	};
 	const result = await adapter.commit({
 		operationId: fork.operationId,
 		trees: [{ rootKey: forkKey, expected: 0, next }],
+		// The cut is the source record the binding read: a record that moved since refuses the fork.
+		checks: [{ rootKey: source.rootKey, expected: source.record.revision, expectedTree: identityOf(source.record) }],
 	});
-	return result === "committed" ? { store: source.store, rootKey: forkKey, record: next } : result;
+	if (result === "committed") return { store: source.store, rootKey: forkKey, record: next };
+	// A refused commit wrote nothing; an unconfirmed one may have, so its references stay.
+	if (isRefusal(result)) await release();
+	return result;
 }
 
 function samePayment(a: PaymentReceipt | undefined, b: PaymentReceipt): boolean {
@@ -1286,7 +1475,7 @@ export async function retireMark(
 		ob => ob.status === "paid" && ob.cause === key && samePayment(ob.paidBy, paidBy),
 	);
 	if (!paid) return changed(binding.rootKey, "no paid obligation of this mark holds that receipt");
-	const held = await holdsPrefix(adapter, paidBy.targetKey, paidBy.targetIncarnation, paidBy.coverage);
+	const held = await stillPaid(adapter, paidBy);
 	if (isProblem(held)) return held;
 	if (!held) return changed(paidBy.targetKey, "the paying target no longer holds the covered bytes");
 	const causes = record.legacy.causes.filter((_, index) => index !== listed);
@@ -1304,9 +1493,9 @@ function stemOf(rootKey: string): string {
 
 /**
  * E: exact only for a certified inventory at one revision with no debt (no open, unreadable or legacy scope, no
- * live producer, every obligation paid with a frontier, no legacy-unknown state, no pending mutation receipt) and a
- * valid summary for every member. Otherwise partial with what is missing, or unknown when the inventory itself
- * cannot be read.
+ * live producer, every obligation paid with a frontier by a target that still holds the covered records, no
+ * legacy-unknown state, no pending mutation receipt) and a valid summary for every member. Otherwise partial with
+ * what is missing, or unknown when the inventory itself cannot be read.
  */
 export async function certifyTreeSpend(store: TreeStore, rootKey: string, storage: SessionStorage): Promise<TreeSpend> {
 	const binding = await resolveTreeBinding(store, rootKey);
@@ -1319,18 +1508,18 @@ export async function certifyTreeSpend(store: TreeStore, rootKey: string, storag
 	if (certificate.kind === "unknown")
 		return { kind: "unknown", missing: [`${binding.rootKey}: ${certificate.reason}`] };
 	const missing: string[] = certificate.unreadable.map(key => `${key}: unreadable`);
-	if (record.legacy.state !== "none") missing.push(`${binding.rootKey}: legacy-unknown`);
-	for (const scope of record.scopes) {
-		if (scope.state !== "sealed") missing.push(`scope ${scope.scopeId}: ${scope.state}`);
-	}
-	for (const producer of record.producers) {
-		if (isLiveProducer(producer))
-			missing.push(`${producer.childKey}: producer ${producer.producerId} ${producer.state}`);
-	}
-	for (const ob of record.obligations) {
-		if (ob.status !== "paid" || !ob.frontier) missing.push(`${ob.sourceKey}: obligation ${ob.status}`);
-	}
+	missing.push(...debtOf(binding.rootKey, record));
 	const adapter = adapterFor(store);
+	for (const ob of record.obligations) {
+		if (ob.status !== "paid" || !ob.frontier) continue;
+		if (!ob.paidBy) {
+			missing.push(`${ob.sourceKey}: paid with no receipt`);
+			continue;
+		}
+		const held = await stillPaid(adapter, ob.paidBy);
+		if (isProblem(held)) missing.push(`${ob.sourceKey}: the paid receipt at ${ob.paidBy.targetKey} is unreadable`);
+		else if (!held) missing.push(`${ob.sourceKey}: ${ob.paidBy.targetKey} no longer holds the paid records`);
+	}
 	const keys = certificate.members.map(member => member.key);
 	for (const key of keys) {
 		const receipt = await adapter.readReceipt(key);
@@ -1347,7 +1536,7 @@ export async function certifyTreeSpend(store: TreeStore, rootKey: string, storag
 	const subtotal = journals.reduce((sum, journal) => sum + journal.cost, 0);
 	const after = await resolveTreeBinding(store, binding.rootKey);
 	if (isUnknown(after)) return { kind: "unknown", missing: [`${binding.rootKey}: ${after.reason}`] };
-	if ("kind" in after || after.record.revision !== record.revision) {
+	if ("kind" in after || !sameTree(after.record, record)) {
 		missing.push(`${binding.rootKey}: the tree moved during the inventory`);
 	}
 	if (missing.length > 0) return { kind: "partial", subtotal, missing };
@@ -1367,4 +1556,41 @@ export async function retireRetained(store: TreeStore, ref: RetainedRef) {
 /** The holder name a tree's obligation reference carries (for `releaseRetained`). */
 export function obligationHolder(treeId: string, obligationId: string): string {
 	return holderOf(treeId, "obligation", obligationId);
+}
+
+/** A file slot as `treeRetireRefusal` and `captureRefusal` find it under its family's gate. */
+export interface GatedSlot {
+	readonly path: string;
+	readonly dir: string;
+	readonly slotId: string;
+}
+
+/**
+ * C1.1 at a file slot, under its family's gate: a capture reserved for the slot's incarnation, not yet retained or
+ * refused, makes a rewrite, replacement or retirement of the journal refuse. An unreadable reservation refuses too.
+ */
+export function captureRefusal(slot: GatedSlot, incarnation: string | undefined): NsRefusal | undefined {
+	const captures = captureReservationsOf(slot.dir, slot.slotId);
+	if (isRefusal(captures)) return captures;
+	if (captures.some(held => held === undefined || held === incarnation)) {
+		return changed(slot.path, "a capture of this journal is reserved and not yet retained");
+	}
+	return undefined;
+}
+
+/**
+ * C1.3 and L1.2 at a file slot's retirement, under its family's gate: a retirement refuses while the tree still needs
+ * the slot's live bytes. A child in a sealed cut (its capability `sealed-epoch`) is owed its frontier, so its delete or
+ * replica expiry refuses; a capture reservation of the slot's incarnation refuses every retirement (`captureRefusal`).
+ */
+export function treeRetireRefusal(
+	slot: GatedSlot,
+	record: { readonly incarnation?: string; readonly capability?: CapabilityState },
+	reason: RetireRecord["reason"],
+): NsRefusal | undefined {
+	const { capability } = record;
+	if ((reason === "delete" || reason === "replica-expiry") && capability?.state === "sealed-epoch") {
+		return changed(slot.path, `a sealed cut still owes the frontier of producer ${capability.producerId}`);
+	}
+	return captureRefusal(slot, record.incarnation);
 }

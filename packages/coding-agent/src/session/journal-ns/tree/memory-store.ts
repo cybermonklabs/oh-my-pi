@@ -10,19 +10,22 @@ import { type ByteProof, proofOfBytes, sameProof } from "../proof";
 import {
 	capabilityRefusal,
 	capabilityStateRefusal,
+	casRefusal,
 	type MemberListing,
 	type MutationInput,
+	publishedRefusal,
 	type ReceiptState,
 	recordBoundaryOf,
-	revisionOf,
 	sessionIdOfText,
 	type StoredBody,
-	staleRevision,
 	storeOf,
 	type TreeAdapter,
 	type TreeChange,
+	type TreeCheck,
 	type TreeWrite,
 	treeStoreFault,
+	UNBOUND,
+	type UnpublishedCheck,
 	unknown,
 } from "./store";
 import type {
@@ -118,7 +121,7 @@ class MemoryTreeAdapter implements TreeAdapter {
 	}
 
 	#incarnation(key: string): string {
-		return this.#ns.incarnation(key) ?? "unbound";
+		return this.#ns.incarnation(key) ?? UNBOUND;
 	}
 
 	/** Innermost first: each held root key `<stem>.jsonl` whose stem plus "/" is a prefix of `key`. */
@@ -134,11 +137,22 @@ class MemoryTreeAdapter implements TreeAdapter {
 		return chain;
 	}
 
-	/** The CAS of every write and check, before anything is written. */
-	#casRefusal(writes: readonly TreeWrite[], checks: readonly { rootKey: string; expected: number }[]) {
-		for (const { rootKey, expected } of [...writes, ...checks]) {
-			const found = revisionOf(this.#ledger.trees.get(rootKey));
-			if (found !== expected) return staleRevision(rootKey, expected, found);
+	/** The CAS of every write and check (revision and tree), before anything is written. */
+	#casRefusal(writes: readonly TreeWrite[], checks: readonly TreeCheck[]) {
+		for (const check of [...writes, ...checks]) {
+			const refusal = casRefusal(check, this.#ledger.trees.get(check.rootKey));
+			if (refusal) return refusal;
+		}
+		return undefined;
+	}
+
+	/** A cancelled slot holds no journal and the ledger records no publication of it, a deleted one included. */
+	#publishedRefusal(checks: readonly UnpublishedCheck[]) {
+		for (const { childKey } of checks) {
+			if (this.#ns.read(childKey) !== undefined) return publishedRefusal(childKey, "the slot holds a journal");
+			if (this.#ledger.receipts.has(childKey)) {
+				return publishedRefusal(childKey, "the store committed a publication at the slot");
+			}
 		}
 		return undefined;
 	}
@@ -165,7 +179,8 @@ class MemoryTreeAdapter implements TreeAdapter {
 	async commit(change: TreeChange): Promise<"committed" | NsRefusal | Unknown> {
 		const failed = this.#failedWrite(change.operationId);
 		if (failed) return failed;
-		const refusal = this.#casRefusal(change.trees, change.checks ?? []);
+		const refusal =
+			this.#casRefusal(change.trees, change.checks ?? []) ?? this.#publishedRefusal(change.unpublished ?? []);
 		if (refusal) return refusal;
 		for (const write of change.trees) this.#applyTree(write);
 		for (const { childKey, next } of change.capabilities ?? []) this.#applyCapability(childKey, next);
@@ -285,7 +300,6 @@ class MemoryTreeAdapter implements TreeAdapter {
 		if (failed) return failed;
 		const { key } = input;
 		const current = this.#ns.read(key);
-		if (input.mode === "create" && current !== undefined) return { kind: "occupied", path: key };
 		const chain = this.#chain(key);
 		const records = chain.map(entry => ({ rootKey: entry.rootKey, record: this.#ledger.trees.get(entry.rootKey) }));
 		const refusal = capabilityRefusal(key, key, records, input.capability);
@@ -299,6 +313,8 @@ class MemoryTreeAdapter implements TreeAdapter {
 			const cas = this.#casRefusal([input.tree], []);
 			if (cas) return cas;
 		}
+		// Occupancy is answered after the capability and the tree, in the order the file adapter answers them.
+		if (input.mode === "create" && current !== undefined) return { kind: "occupied", path: key };
 		let text: string;
 		try {
 			text = new TextDecoder("utf-8", { fatal: true }).decode(input.bytes);

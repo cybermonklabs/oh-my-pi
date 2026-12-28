@@ -15,6 +15,7 @@ import { parseTreeRecord } from "./file-store";
 import {
 	capabilityRefusal,
 	capabilityStateRefusal,
+	identityOf,
 	isCapabilityState,
 	type KeyedJournalNs,
 	keyedChain,
@@ -22,15 +23,18 @@ import {
 	keyedMembers,
 	type MemberListing,
 	type MutationInput,
+	publishedRefusal,
 	type ReceiptState,
 	recordBoundaryOf,
 	type StoredBody,
-	staleRevision,
+	staleStamps,
 	storeOf,
 	TREE_REPEATS,
 	type TreeAdapter,
 	type TreeChange,
+	treeStamp,
 	treeStoreFault,
+	UNBOUND,
 	unknown,
 } from "./store";
 import type {
@@ -132,12 +136,14 @@ class RedisTreeAdapter implements TreeAdapter {
 		const reply = await this.#declaring(childKey ?? rootKeys[0] ?? "", extra =>
 			this.#redis.treeCas({
 				operationId: "",
-				trees: rootKeys.map(rootKey => ({ rootKey, expected: -1, next: "=" })),
-				receipts: childKey === undefined ? [] : [{ key: childKey, next: "" }],
+				trees: rootKeys.map(rootKey => ({ rootKey, expected: "-1", next: "=" })),
+				receipts: childKey === undefined ? [] : [{ key: childKey, next: "", unpublished: false }],
 				extra,
 			}),
 		);
-		if (reply.kind === "stale" || reply.kind === "moved") return unknown(`a read answered ${reply.kind}`);
+		if (reply.kind === "stale" || reply.kind === "moved" || reply.kind === "published") {
+			return unknown(`a read answered ${reply.kind}`);
+		}
 		if (reply.kind !== "ok") return reply;
 		const { trees, receipts } = reply;
 		const records: (TreeRecord | undefined)[] = [];
@@ -174,21 +180,30 @@ class RedisTreeAdapter implements TreeAdapter {
 		const trees = [
 			...change.trees.map(write => ({
 				rootKey: write.rootKey,
-				expected: write.expected,
+				expected: treeStamp(write),
 				next: write.next ? JSON.stringify(write.next) : "",
 			})),
-			...(change.checks ?? []).map(check => ({ rootKey: check.rootKey, expected: check.expected, next: "=" })),
+			...(change.checks ?? []).map(check => ({ rootKey: check.rootKey, expected: treeStamp(check), next: "=" })),
 		];
 		const receipts = (change.capabilities ?? []).map(({ childKey, next }) => ({
 			key: childKey,
 			next: JSON.stringify(next),
+			unpublished: change.unpublished?.some(check => check.childKey === childKey) ?? false,
 		}));
+		for (const { childKey } of change.unpublished ?? []) {
+			if (receipts.some(receipt => receipt.key === childKey)) continue;
+			receipts.push({ key: childKey, next: "", unpublished: true });
+		}
 		const reply = await this.#declaring(change.operationId, extra =>
 			this.#redis.treeCas({ operationId: change.operationId, trees, receipts, extra }),
 		);
 		if (reply.kind === "stale") {
 			const rootKey = trees.find(tree => this.#redis.treeKey(tree.rootKey) === reply.key)?.rootKey ?? reply.key;
-			return staleRevision(rootKey, Number(reply.expected), Number(reply.found));
+			return staleStamps(rootKey, reply.expected, reply.found);
+		}
+		if (reply.kind === "published") {
+			const key = receipts.find(receipt => reply.key.endsWith(`receipt:${receipt.key}`))?.key ?? reply.key;
+			return publishedRefusal(key, "the store holds a receipt of its publication");
 		}
 		if (reply.kind !== "ok") return reply.kind === "moved" ? unknown("a tree commit answered moved") : reply;
 		for (const write of change.trees) {
@@ -211,7 +226,7 @@ class RedisTreeAdapter implements TreeAdapter {
 	async incarnationOf(key: string): Promise<string | Unknown> {
 		const text = await this.#body(key);
 		if (typeof text === "object") return text;
-		return text === undefined ? "unbound" : keyedIncarnation(key, text);
+		return text === undefined ? UNBOUND : keyedIncarnation(key, text);
 	}
 
 	async readCapability(childKey: string): Promise<CapabilityState | undefined | NsRefusal | Unknown> {
@@ -398,13 +413,17 @@ class RedisTreeAdapter implements TreeAdapter {
 							{
 								path: key,
 								line: text,
-								chain: rootKeys.map((rootKey, index) => ({
-									rootKey,
-									expected: read.records[index]?.revision ?? 0,
-								})),
+								// Each enclosing record as the L1 check read it: its revision and its tree.
+								chain: rootKeys.map((rootKey, index) => {
+									const record = read.records[index];
+									const check = record
+										? { rootKey, expected: record.revision, expectedTree: identityOf(record) }
+										: { rootKey, expected: 0 };
+									return { rootKey, expected: treeStamp(check) };
+								}),
 								tree: input.tree && {
 									rootKey: input.tree.rootKey,
-									expected: input.tree.expected,
+									expected: treeStamp(input.tree),
 									next: input.tree.next ? JSON.stringify(input.tree.next) : "",
 								},
 								capability: read.held,
@@ -431,7 +450,7 @@ class RedisTreeAdapter implements TreeAdapter {
 			// The tree write's own revision lost: the caller decides again. A chain record or the capability state
 			// changed since the L1 check read them: the check runs again on what holds now.
 			if (input.tree && outcome.key === this.#redis.treeKey(input.tree.rootKey)) {
-				return staleRevision(input.tree.rootKey, input.tree.expected, Number(outcome.found));
+				return staleStamps(input.tree.rootKey, outcome.expected, outcome.found);
 			}
 		}
 		return { kind: "busy", path: key };

@@ -35,6 +35,7 @@ import { classifyNameUnder, slotKeyFor } from "./names";
 import { type FileIdentity, journalNsNative } from "./native";
 import { sameProof } from "./proof";
 import type { PublishReceipt } from "./publish";
+import { treeRetireRefusal } from "./tree/ops";
 import {
 	liveWriterState,
 	prepareWriterBinding,
@@ -336,6 +337,8 @@ function retireState(
 	const { domain, slot, record, evidence } = checked;
 	const refused = reasonProblem(gates, family, record, state.identity, reason);
 	if (refused) return refuse(refused);
+	const owed = treeRetireRefusal({ path: family.path, dir: family.dir, slotId: slot.slotId }, record, reason.kind);
+	if (owed) return refuse(owed);
 	const operationId = newId();
 	const retired: RetireRecord = {
 		incarnation: record.incarnation!,
