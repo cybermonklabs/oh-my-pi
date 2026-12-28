@@ -7,16 +7,19 @@
  * ticket travels with the stored transcript: the retention stores it inside {@link inRetainedTurn}; the store's
  * `remember` starts the extraction task synchronously inside that call (`scheduleFactExtraction` in
  * `@oh-my-pi/pi-mnemopi/core/beam/store`), and an AsyncLocalStorage scope reaches every continuation of a task started
- * inside it, the backend's completion included ({@link carriedRetainedTurn}).
+ * inside it, the backend's completion included ({@link carriedRetainedTurn}). A request Mnemopi sends over the turn's
+ * text on its own transport (`llmMode: remote`, a remote embedding) meets the ticket in the memory's dispatch hold
+ * ({@link retainedTurnHold}).
  */
 import { AsyncLocalStorage } from "node:async_hooks";
+import type { DispatchHold } from "@oh-my-pi/pi-ai";
 import { clipToWindow, DEFAULT_INPUT_CHARS } from "@oh-my-pi/pi-mnemopi/core/text-window";
-import { toError } from "@oh-my-pi/pi-utils";
+import { logger, toError } from "@oh-my-pi/pi-utils";
 import { type HindsightMessage, prepareUserRetentionTranscript } from "../hindsight/content";
 import { messageEntryAt } from "../hindsight/transcript";
 import { redactMemorySecrets } from "../memory-backend/redact";
-import type { SessionSend } from "../session/provider-send";
-import type { SessionRequestPath } from "../session/session-request-census";
+import { type SessionSend, sendHold } from "../session/provider-send";
+import { SessionRequestCensusError, type SessionRequestPath } from "../session/session-request-census";
 import type { SessionManager } from "../session/session-manager";
 
 /** What a retained turn's extraction reads of its session: the committed branch, and the request builder. */
@@ -67,6 +70,88 @@ export function inRetainedTurn<T>(turn: RetainedTurn, store: () => T): T {
 /** The retained turn whose transcript the running extraction reads; undefined outside a retention's store. */
 export function carriedRetainedTurn(): RetainedTurn | undefined {
 	return carried.getStore();
+}
+
+/** The hold under each memory's turn hold ({@link retainedTurnHold}), for {@link withoutTurnTicket}. */
+const turnHoldBases = new WeakMap<DispatchHold, DispatchHold>();
+/** Retained turns whose refused request is logged already: one line per turn. */
+const loggedRefusals = new WeakSet<RetainedTurn>();
+
+function noteRefusal(turn: RetainedTurn, error: unknown): void {
+	if (loggedRefusals.has(turn)) return;
+	loggedRefusals.add(turn);
+	logger.warn("Mnemopi: refused a retained turn's request on Mnemopi's own transport; nothing was sent", {
+		cause: toError(error).message,
+	});
+}
+
+/**
+ * The dispatch hold of a session's Mnemopi memory: `base`, its `/pause` hold, and for a request started inside a
+ * retained turn's store ({@link inRetainedTurn}), the turn's `mnemopi-extract` ticket, checked as the last step before
+ * the request leaves (`sendHold`). Mnemopi's own transports send behind the memory's hold and read it in the step that
+ * sends: the completion of `llmMode: remote` (and a pi-ai model Mnemopi calls itself), and a remote embedding of the
+ * turn's text. So a request over the turn's text that a transition made stale is refused with nothing sent, and so is
+ * one of a turn the session gave no ticket. Mnemopi then goes on as after any failed remote call; it built the
+ * request, so it is not built again. The backend's completion sends with the ticket itself, and a new one after a
+ * stale refusal, so it waits on `base` alone ({@link withoutTurnTicket}).
+ */
+export function retainedTurnHold(base: DispatchHold): DispatchHold {
+	const byRequest = new WeakMap<SessionSend, DispatchHold>();
+	/** The hold of the request running now, and the retained turn it belongs to, if any. */
+	const current = (): { hold: DispatchHold; turn?: RetainedTurn } => {
+		const turn = carried.getStore();
+		if (!turn) return { hold: base };
+		const { request } = turn;
+		if (!request) {
+			const error = new SessionRequestCensusError(
+				`A retained turn's request reached Mnemopi's transport without a session ticket: ${turn.missing ?? "the session gave none"}.`,
+			);
+			noteRefusal(turn, error);
+			throw error;
+		}
+		let hold = byRequest.get(request);
+		if (!hold) {
+			hold = sendHold(request.ticket, undefined, base);
+			byRequest.set(request, hold);
+		}
+		return { hold, turn };
+	};
+	const hold: DispatchHold = () => {
+		const { hold: inner, turn } = current();
+		if (!turn) return inner();
+		try {
+			const pending = inner();
+			if (!pending) return pending;
+			return Promise.resolve(pending).catch(error => {
+				noteRefusal(turn, error);
+				throw error;
+			});
+		} catch (error) {
+			noteRefusal(turn, error);
+			throw error;
+		}
+	};
+	hold.isClosed = () => {
+		const { hold: inner, turn } = current();
+		try {
+			return inner.isClosed?.() === true;
+		} catch (error) {
+			if (turn) noteRefusal(turn, error);
+			throw error;
+		}
+	};
+	if (base.onDispatch) {
+		const onDispatch = base.onDispatch;
+		hold.onDispatch = () => onDispatch.call(base);
+	}
+	hold.requiresWireRead = true;
+	turnHoldBases.set(hold, base);
+	return hold;
+}
+
+/** `hold` without a retained turn's ticket check: the base of a memory's {@link retainedTurnHold}, else `hold` itself. */
+export function withoutTurnTicket(hold: DispatchHold | undefined): DispatchHold | undefined {
+	return hold === undefined ? undefined : (turnHoldBases.get(hold) ?? hold);
 }
 
 /** The text a retention hands Mnemopi to extract facts from: the transcript of the user messages; null for none. */

@@ -158,7 +158,7 @@ export const SESSION_REQUEST_PATHS = {
 		source: "side",
 		sends: "Mnemopi's fact extraction over the user turns a turn end retains",
 		refused:
-			"the turn's entries still on the committed branch are sent once under a new ticket; with no user message left, or on a second refusal, the extraction is dropped with a log line",
+			"the turn's entries still on the committed branch are sent once under a new ticket; with no user message left, or on a second refusal, the extraction is dropped with a log line. A request Mnemopi sends over the turn's text itself (`llmMode: remote`, a remote embedding) is refused at its send with a log line, and Mnemopi goes on as after any failed remote call",
 	},
 	"annotate-summary": {
 		source: "side",

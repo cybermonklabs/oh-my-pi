@@ -49,6 +49,7 @@ import {
 	inRetainedTurn,
 	type RetainedTurn,
 	retainedExtractText,
+	retainedTurnHold,
 	takeTurnRequest,
 	type TurnRequest,
 } from "./turn-extraction";
@@ -380,7 +381,8 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 			const lifetime = options.lifetime
 				? AbortSignal.any([this.#closing.signal, options.lifetime])
 				: this.#closing.signal;
-			this.#scoped = createScopedResources(options.config, agentPauseGate.dispatchHold(lifetime));
+			// `/pause`, and a retained turn's ticket for a request Mnemopi sends over the turn's text itself.
+			this.#scoped = createScopedResources(options.config, retainedTurnHold(agentPauseGate.dispatchHold(lifetime)));
 		}
 	}
 
@@ -1414,7 +1416,10 @@ function normalizeRecallQuery(query: string): string {
 		.trim();
 }
 
-/** `beforeDispatch` holds every remote completion and embedding the memory makes for `/pause`. */
+/**
+ * `beforeDispatch` holds every remote completion and embedding the memory makes for `/pause`, and checks a retained
+ * turn's ticket for one started in the turn's store (`retainedTurnHold`).
+ */
 function createMemory(config: MnemopiBackendConfig, bank: string, beforeDispatch: DispatchHold): Mnemopi {
 	const providerOptions = config.providerOptions as Record<string, unknown>;
 	const { Mnemopi } = requireMnemopi();

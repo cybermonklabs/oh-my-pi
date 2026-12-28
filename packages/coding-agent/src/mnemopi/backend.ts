@@ -61,7 +61,7 @@ import {
 	resolveBankDbPath,
 	setMnemopiSessionState,
 } from "./state";
-import { carriedRetainedTurn, rebuildRetainedTurn } from "./turn-extraction";
+import { carriedRetainedTurn, rebuildRetainedTurn, withoutTurnTicket } from "./turn-extraction";
 
 import { cfgMemoryBackend } from "../memory-backend/settings";
 import { cfgMnemopiInjectionTokenLimit } from "./settings";
@@ -550,14 +550,14 @@ const noConversationSend: MemorySend = {
 	refusal: () => undefined,
 };
 
-/** A request of the session's `mnemopi-extract` path: its ticket, through the session's side stream. */
+/**
+ * A request of the session's `mnemopi-extract` path: its ticket, through the send point's completion. That completion
+ * re-samples a thinking-loop stall as `completeSimple` does (`sendComplete`), and reports each attempt to `onAttempt`.
+ */
 function sessionMemorySend(request: SessionSend): MemorySend {
 	return {
-		async send(model, context, options, onAttempt) {
-			const reply = await request.completeImpl(model, context, options);
-			onAttempt(reply);
-			return reply;
-		},
+		send: (model, context, options, onAttempt) =>
+			sendComplete(model, context, { ...options, onAttempt }, request.ticket),
 		refusal: () => request.refusal(),
 	};
 }
@@ -596,8 +596,12 @@ export function createMemoryCompletion(
 		// behind it still waits a pause out. The caller's timeout bounds the
 		// model, not a human's `/pause`: wait a pause out before arming it.
 		// A pause engaged once it runs can still expire it, and the call
-		// then returns no completion, as a slow one does.
-		const hold = opts?.beforeDispatch ?? agentPauseGate.dispatchHold();
+		// then returns no completion, as a slow one does. The memory's hold
+		// also checks a retained turn's ticket for Mnemopi's own transports
+		// (`retainedTurnHold`); this completion sends with the ticket itself,
+		// once rebuilt with a new one, so it waits on the memory's hold
+		// without that check.
+		const hold = withoutTurnTicket(opts?.beforeDispatch) ?? agentPauseGate.dispatchHold();
 		try {
 			await hold();
 		} catch {
