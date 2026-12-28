@@ -15,7 +15,7 @@ class Recovery {
 	constructor(readonly host: RecoveryHost) {}
 
 	discardAssistantTurn(_message: AssistantMessage): void {
-		this.host.sessionManager.branch("parent");
+		this.host.sessionManager.resetLeaf();
 	}
 
 	async dropPersistedAssistantTurn(_message: AssistantMessage): Promise<void> {}

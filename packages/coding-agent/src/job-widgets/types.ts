@@ -5,7 +5,7 @@
  * ({@link JobWidgetRegistry}).
  */
 import type { JobWidgetView } from "@oh-my-pi/pi-tui/tools/job-widget";
-import type { AsyncJob } from "../async/job-manager";
+import type { AsyncJobView } from "../async/job-manager";
 
 /** Id of a task job's source carrying its subagent's finished tool calls. */
 export const TOOLS_SOURCE_ID = "tools";
@@ -75,19 +75,19 @@ export interface JobWidgetRegistry {
 	 * off. A call also marks the widget as shown, which is what lets a cheap
 	 * model start writing its spec.
 	 */
-	view(job: AsyncJob): JobWidgetView | undefined;
+	view(job: AsyncJobView): JobWidgetView | undefined;
 	/**
 	 * One line on what a command's job does and when it ends, written by the
 	 * cheap model once the job has run a while; `undefined` until then, for a
 	 * command that reads at a glance, or with widgets turned off.
 	 */
-	caption(job: AsyncJob): string | undefined;
+	caption(job: AsyncJobView): string | undefined;
 	/**
 	 * Asks for a running command's caption without showing its widget (so no
 	 * spec is written), for a listing that prints the command; the caption
 	 * shows on a later listing. Same once-per-job rules as a shown widget.
 	 */
-	requestCaption(job: AsyncJob): void;
+	requestCaption(job: AsyncJobView): void;
 	/** Called after a background refresh changed a shown widget or a caption landed, so a surface that is not polling repaints. */
 	subscribe(listener: () => void): () => void;
 	/** Drops a job's widget and caption, once its row is evicted. */

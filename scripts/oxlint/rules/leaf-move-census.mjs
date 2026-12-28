@@ -10,45 +10,43 @@
 // - delegates: the member moves no leaf itself and hands listed movers on (its `calls` still name them).
 //
 // A leaf move is a call of one of the session manager's leaf-moving members (LEAF_MOVES), or of
-// `appendMessageToBranch` with `preserveActiveLeaf: false` (or options the rule cannot read). The rule keys it on the
-// member's name and options, not on the receiver's name: no class of packages/*/src but SessionManager declares the
-// names of MANAGER_ONLY, so a call of one is a leaf move on any receiver (`const journal = destination.manager;
-// journal.appendMessageToBranch(…)` included). AgentSession, Shell and the tern client declare `branch` and `fork`
-// too, so a call of one of SHARED is a leaf move only on a receiver that holds a session manager
-// (scripts/oxlint/lib/receivers.mjs: a name ending in `sessionManager` or `manager`/`Manager`, a name or property
-// declared with a type that names `SessionManager` anywhere, as `Pick<SessionManager, "branch">` or an alias of the
-// file, or one given such an expression, as `const sm = this.sessionManager`). A call of one of SHARED on a receiver
-// whose type the file cannot read (a type of another file, `typeof`, `import(…)`, `any`) is reported, unless
-// lib/not-session-managers.mjs lists the type with why it is no session manager. A leaf-moving
-// member taken off the session manager rather than called (`journal.resetLeaf.bind(journal)`,
-// `const { resetLeaf } = journal`) counts as a leaf move where it is taken. In `AgentSession`
-// (session/agent-session.ts) and `TurnRecovery` (session/turn-recovery.ts) each member that makes one is in
-// LEAF_MOVERS. Anywhere else in packages/coding-agent/src (outside session-manager.ts, which implements the moves) a
-// leaf move is reported: the commands, modes and controllers move the leaf through AgentSession (`session.branch`,
-// `navigateTree`, `fork`), a rolled-back move restores through the session manager's own `rollbackMove`, and the bash
-// runner appends to the branch a command started on without moving the active leaf. A listed member that no longer
-// moves the leaf, or a delegate that no longer makes a call it names, is reported too.
+// `appendMessageToBranch` with `preserveActiveLeaf: false` (or options the rule cannot read). Code outside
+// session-manager.ts holds the session manager as `SessionJournalView`, a type of the same object without these
+// members, so `check:types` stops a move through it. The full type is held only where omp/session-manager-census
+// counts it, and in the writer fields `AgentSession.#journal` and `TurnRecovery.#leafWriter`, which
+// omp/writer-field-reads lets a listed member read only as the object of a call. So the rule reads syntax, not types:
+// - no class of packages/*/src but SessionManager declares the names of MANAGER_ONLY, so a call of one is a leaf
+//   move on any receiver, in any file (`const journal = destination.manager; journal.resetLeaf(…)` included), and so
+//   is the member taken off its receiver rather than called (`journal.resetLeaf.bind(journal)`,
+//   `const { resetLeaf } = journal`);
+// - AgentSession, Shell and the tern client declare `branch` and `fork` too, so a call of one of SHARED is a leaf move
+//   when it is made on a writer field (`this.#journal.branch(id)`), or on a receiver named as a session manager
+//   (MANAGER_RECEIVER of lib/writer-views.mjs: `sessionManager.branch(id)`, `config.sessionManager.fork()`,
+//   `manager?.branch(id)`), whatever its type, as the rule did before the views: so a full manager that a carrier
+//   type hands on, or that a scope holds (sdk.ts's `createAgentSessionScoped`), is read by its name.
+// In `AgentSession` (session/agent-session.ts) and `TurnRecovery` (session/turn-recovery.ts) each member that makes
+// a leaf move is in LEAF_MOVERS. Anywhere else in packages/coding-agent/src (outside session-manager.ts, which
+// implements the moves) a leaf move is reported: the commands, modes and controllers move the leaf through
+// AgentSession (`session.branch`, `navigateTree`, `fork`, `rollBackMove`), and the bash runner appends to the branch a
+// command started on without moving the active leaf (`appendMessageKeepingLeaf`). A listed member that no longer moves
+// the leaf, or a delegate that no longer makes a call it names, is reported too.
 //
-// What it cannot see: `branch` or `fork` called on a session manager the file reaches only through an untyped call
-// result, an untyped callback parameter, a collection, or a type that matches its shape and names no type
-// (lib/receivers.mjs names those); a member called by a computed
-// name (`journal[name](…)`); and a class of packages/*/src outside session-manager.ts that declares a name of
-// MANAGER_ONLY (a call of it would be read as a leaf move: move the name to SHARED).
+// What it cannot see: `branch` or `fork` called on a full session manager held under a name MANAGER_RECEIVER does
+// not match (`const journal = SessionManager.create(…); journal.fork()`); a member called by a computed name (`journal[name](…)`) or by reflection; and a class of packages/*/src outside session-manager.ts that
+// declares a name of MANAGER_ONLY (a call of it would be read as a leaf move: move the name to SHARED).
 import { calledName, calleePath, classMemberTracker, keyName, mergeVisitors, unwrap } from "../lib/class-members.mjs";
-import { NOT_SESSION_MANAGERS } from "../lib/not-session-managers.mjs";
-import { receiverTracker } from "../lib/receivers.mjs";
+import { MANAGER_FILE, namedManager, ownField, SCOPE, writerFieldsOf } from "../lib/writer-views.mjs";
 import { repoPath } from "../repo-path.mjs";
 
-const SCOPE = "packages/coding-agent/src/";
-const MANAGER_FILE = "packages/coding-agent/src/session/session-manager.ts";
 const RULE_FILE = "scripts/oxlint/rules/leaf-move-census.mjs";
 
 /**
  * The session manager's calls that move the active leaf, or rewrite which entries the branch holds:
  * `branch`, `resetLeaf` and `branchWithSummary` set the leaf; `discardEntryDurably` branches past an entry;
- * `restoreState` puts back a snapshot's leaf; `appendEntryCopies` re-adds entries a move left off the branch;
- * `createBranchedSession` and `fork` go on in a copy in another file. (`appendMessageToBranch` is read apart: it
- * moves the leaf only with `preserveActiveLeaf: false`.)
+ * `restoreState` puts back a snapshot's leaf, and `rollbackMove` puts back the state a failed move started from
+ * through it; `appendEntryCopies` re-adds entries a move left off the branch; `createBranchedSession` and `fork` go on
+ * in a copy in another file. (`appendMessageToBranch` is read apart: it moves the leaf only with
+ * `preserveActiveLeaf: false`.)
  */
 const LEAF_MOVES = new Set([
 	"branch",
@@ -56,12 +54,13 @@ const LEAF_MOVES = new Set([
 	"branchWithSummary",
 	"discardEntryDurably",
 	"restoreState",
+	"rollbackMove",
 	"appendEntryCopies",
 	"createBranchedSession",
 	"fork",
 ]);
 
-/** The leaf-moving members whose names other classes declare too: a move only on a receiver that holds a manager. */
+/** The leaf-moving members whose names other classes declare too: a move only on a writer field. */
 const SHARED = new Set(["branch", "fork"]);
 
 /** The leaf-moving members whose names no class of packages/ but SessionManager declares: a move on any receiver. */
@@ -86,6 +85,12 @@ const LEAF_MOVERS = {
 					"a rewind to the checkpoint or the root keeps an ask made in the checkpoint's own turn and cuts one " +
 					"from a later turn; copied sibling calls keep their asks through `copyOf`",
 			},
+			"#appendRetainedMessage": {
+				class: "apply",
+				why:
+					"re-adds, after a rewind's branch, the sibling calls and results of the rewound batch: the copies " +
+					"keep their asks through `copyOf`",
+			},
 			"#branchIntoNewSession": {
 				class: "keep",
 				why:
@@ -106,9 +111,17 @@ const LEAF_MOVERS = {
 					"moves only forward, to an eval-state snapshot that is a child of the current leaf " +
 					"(replaceMessagesFromSessionContext, restoreInterruptedTurn)",
 			},
-			"#holdConversation": {
+			"#putBackConversation": {
 				class: "keep",
-				why: "rolls a failed or refused transition back to the leaf and conversation it started from",
+				why:
+					"rolls a failed or refused transition back to the leaf and conversation it started from (the hold " +
+					"`#holdConversation` returns calls it)",
+			},
+			rollBackMove: {
+				class: "keep",
+				why:
+					"rolls a failed /move back to the state it started from (the commands' rollback): a move relocates " +
+					"the same conversation and keeps its leaf, so the rollback puts back that same leaf",
 			},
 			"#createCommandContext": {
 				class: "delegates",
@@ -142,9 +155,6 @@ const LEAF_MOVERS = {
 		},
 	},
 };
-
-/** The names a receiver that holds a session manager may end with (scripts/oxlint/lib/receivers.mjs reads the rest). */
-const MANAGER_RECEIVER = /(?:sessionManager|[mM]anager)$/;
 
 /** Whether an `appendMessageToBranch` call's options (its third argument) select the new entry as the leaf. */
 function selectsNewLeaf(call) {
@@ -192,11 +202,6 @@ export default {
 			staleMover:
 				"The leaf-move census lists {{className}}.{{member}}, which {{why}}. Update LEAF_MOVERS in " +
 				`${RULE_FILE}.`,
-			unresolved:
-				"{{site}} on a receiver whose type this rule cannot read (`{{type}}`: a type of another file, `typeof`, " +
-				"`import(…)` or `any`): it may be a session manager, so the call may move the active leaf. Declare the " +
-				"receiver with a type this file shows (`SessionManager`, or one of the file that names it), or as the " +
-				"class it is.",
 			outside:
 				"{{site}} moves the active leaf through the session manager outside the AgentSession and " +
 				"TurnRecovery members the leaf-move census reads. Move the leaf through an AgentSession member, and " +
@@ -209,13 +214,9 @@ export default {
 		if (!file.startsWith(SCOPE) || file === MANAGER_FILE) return {};
 		const classNames = Object.keys(LEAF_MOVERS).filter(className => LEAF_MOVERS[className].file === file);
 		const tracker = classMemberTracker(classNames);
-		const managers = receiverTracker({
-			types: ["SessionManager"],
-			names: MANAGER_RECEIVER,
-			others: NOT_SESSION_MANAGERS,
-		});
-		const text = node => context.sourceCode?.getText?.(node) ?? node.type;
-		/** Each possible move, in source order: a SHARED one is a move once its receiver is known to hold a manager. */
+		/** The writer fields of the file's classes: a SHARED name called on one is a leaf move. */
+		const fields = writerFieldsOf(file);
+		/** Each leaf move, in source order, with the member it is in. */
 		const candidates = [];
 		/** The member expressions that are a call's callee, so a member read anywhere else is a member taken. */
 		const callees = new Set();
@@ -225,10 +226,13 @@ export default {
 			return member;
 		};
 		const consider = (node, name, receiver, site) => {
-			if (MANAGER_ONLY.has(name)) candidates.push({ node, member: currentMember(), site });
-			else if (SHARED.has(name)) candidates.push({ node, member: currentMember(), site, receiver });
+			const shared =
+				SHARED.has(name) && (ownField(receiver, fields) !== undefined || namedManager(unwrap(receiver)));
+			if (MANAGER_ONLY.has(name) || shared) {
+				candidates.push({ node, member: currentMember(), site });
+			}
 		};
-		return mergeVisitors(classNames.length > 0 ? tracker.visitors : {}, managers.visitors, {
+		return mergeVisitors(classNames.length > 0 ? tracker.visitors : {}, {
 			CallExpression(node) {
 				const member = currentMember();
 				if (member) {
@@ -255,12 +259,7 @@ export default {
 				}
 			},
 			"Program:exit"() {
-				for (const { node, member, site, receiver } of candidates) {
-					if (receiver !== undefined && !managers.holds(receiver)) {
-						const part = managers.unresolved(receiver);
-						if (part) context.report({ node, messageId: "unresolved", data: { site, type: text(part) } });
-						continue;
-					}
+				for (const { node, member, site } of candidates) {
 					if (member) member.facts.move ??= { node, site };
 					else context.report({ node, messageId: "outside", data: { site } });
 				}

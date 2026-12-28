@@ -19,7 +19,7 @@ import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { SessionStats } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import type { SessionEntry, UsageStatistics } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { type SessionJournalView, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import {
@@ -767,7 +767,7 @@ const REFRESH_USAGE = {
  * cached prompt (`AgentSession`'s `#recordCacheWarmUsage`), sent at `sentAt`; returns its id.
  */
 function saveCacheRefresh(
-	sessionManager: SessionManager,
+	sessionManager: SessionJournalView,
 	model: { api: string; provider: string; id: string },
 	sentAt: number,
 ): string {

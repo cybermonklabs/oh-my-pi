@@ -54,7 +54,7 @@ import type { AgentSessionEvent } from "./agent-session-events";
 import type { ModelCycleResult, ResolvedRoleModel, RoleModelCycle, RoleModelCycleResult } from "./agent-session-types";
 import { formatRoleModelValue, resolveRoleModelFull } from "./role-models";
 import { EPHEMERAL_MODEL_CHANGE_ROLE, PREWALK_MODEL_CHANGE_ROLE } from "./session-entries";
-import type { SessionManager } from "./session-manager";
+import type { SessionJournalView } from "./session-manager";
 import { resolveKimiApiFormat } from "./settings-stream-fn";
 
 import {
@@ -183,7 +183,7 @@ export interface ModelControlsHost {
 	agent: Agent;
 	settings: Settings;
 	modelRegistry: ModelRegistry;
-	sessionManager: SessionManager;
+	sessionManager: SessionJournalView;
 	providerSessionState: Map<string, ProviderSessionState>;
 	model(): Model | undefined;
 	sessionId(): string;

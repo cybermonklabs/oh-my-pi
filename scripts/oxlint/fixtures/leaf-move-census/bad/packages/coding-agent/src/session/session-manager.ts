@@ -41,6 +41,10 @@ export class SessionManager {
 
 	async fork(): Promise<void> {}
 
+	async rollbackMove(snapshot: unknown): Promise<void> {
+		this.restoreState(snapshot);
+	}
+
 	static rollback(manager: SessionManager, leaf: string): void {
 		manager.branch(leaf);
 	}
@@ -49,3 +53,18 @@ export class SessionManager {
 		return this.#leaf;
 	}
 }
+
+/** The session manager without the members that move the leaf: what code outside this file holds. */
+export type SessionJournalView = Omit<
+	SessionManager,
+	| "branch"
+	| "resetLeaf"
+	| "branchWithSummary"
+	| "discardEntryDurably"
+	| "restoreState"
+	| "rollbackMove"
+	| "appendEntryCopies"
+	| "appendMessageToBranch"
+	| "createBranchedSession"
+	| "fork"
+>;

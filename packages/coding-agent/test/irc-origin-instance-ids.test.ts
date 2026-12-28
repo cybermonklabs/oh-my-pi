@@ -575,7 +575,11 @@ describe("a session that starts another conversation", () => {
 					during.push(session.deliverIrcMessage(messageTo("to the old id", original)));
 				}),
 			);
-			if (rollBack) vi.spyOn(session.sessionManager, "newSession").mockRejectedValueOnce(new Error("disk full"));
+			// realSession made the manager here and does not return it. The cast reaches its writers.
+			if (rollBack)
+				vi.spyOn(session.sessionManager as SessionManager, "newSession").mockRejectedValueOnce(
+					new Error("disk full"),
+				);
 			await session.newSession().catch(() => undefined);
 			expect(await Promise.all(during)).toEqual(["refused", "refused"]);
 			expect(session.instanceId === original).toBe(rollBack);
@@ -649,11 +653,12 @@ describe("a transition admits no message from its start", () => {
 		// If this regresses, a switch that fails keeps the id of the conversation it never reached, and the session
 		// refuses messages addressed to the conversation it still runs.
 		const tmp = TempDir.createSync("@omp-instance-switch-back-");
-		const session = realSession("Worker", undefined, SessionManager.create(tmp.path(), tmp.path()));
+		const sessionManager = SessionManager.create(tmp.path(), tmp.path());
+		const session = realSession("Worker", undefined, sessionManager);
 		try {
 			register("Worker", session);
 			const original = session.instanceId;
-			vi.spyOn(session.sessionManager, "setSessionFile").mockRejectedValueOnce(new Error("disk full"));
+			vi.spyOn(sessionManager, "setSessionFile").mockRejectedValueOnce(new Error("disk full"));
 			await session.switchSession(SessionManager.createEmptySessionFile(tmp.path())).catch(() => undefined);
 			expect(session.instanceId).toBe(original);
 			expect(["injected", "woken"]).toContain(await session.deliverIrcMessage(messageTo("still here", original)));

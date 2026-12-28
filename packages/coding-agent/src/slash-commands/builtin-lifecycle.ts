@@ -117,7 +117,7 @@ async function relocateHeadlessSession(
 		setProjectDir(resolvedPath);
 	} catch (err) {
 		try {
-			await runtime.sessionManager.rollbackMove(previousState);
+			await runtime.session.rollBackMove(previousState);
 		} catch (rollbackError) {
 			return reportFailedRollback(runtime, rollbackError);
 		}
@@ -127,7 +127,7 @@ async function relocateHeadlessSession(
 		await rescopeHeadlessToCwd(runtime, resolvedPath);
 	} catch (err) {
 		try {
-			await runtime.sessionManager.rollbackMove(previousState);
+			await runtime.session.rollBackMove(previousState);
 			await rescopeHeadlessToCwd(runtime, previousState.cwd);
 		} catch (rollbackError) {
 			return reportFailedRollback(runtime, rollbackError);

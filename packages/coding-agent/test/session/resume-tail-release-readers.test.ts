@@ -381,7 +381,7 @@ function recoveryOver(manager: SessionManager, messages: AgentMessage[]): TurnRe
 		withBashBranchTransition: (operation: () => void) => operation(),
 		runAutoCompaction: () => Promise.resolve({ continuationScheduled: false }),
 	} as unknown as TurnRecoveryHost;
-	return new TurnRecovery(host, { deferFallbackChainValidation: true });
+	return new TurnRecovery(host, { deferFallbackChainValidation: true }, manager);
 }
 
 /** The stored message of the entry `id`. */

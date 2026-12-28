@@ -153,7 +153,7 @@ import {
 	type SessionReducer,
 	type SessionReducerWindowPlan,
 } from "./session-reducers";
-import type { SessionManager, SessionReducerBranchSnapshot } from "./session-manager";
+import type { SessionJournalView, SessionReducerBranchSnapshot } from "./session-manager";
 import { SessionHistoryNotLoadedError } from "./session-history-error";
 import {
 	type HeldSettingRecord,
@@ -187,7 +187,7 @@ export interface TurnSystemPromptSnapshot {
 /** Capabilities borrowed from the owning AgentSession. */
 export interface SessionToolsHost {
 	agent: Agent;
-	sessionManager: SessionManager;
+	sessionManager: SessionJournalView;
 	settings: Settings;
 	/** Session-local extension roots (explicit + mode + configured) for post-startup reloads. */
 	effectiveExtensionRoots(): EffectiveExtensionRoots;
@@ -1242,7 +1242,7 @@ export function storedPromptWindow(state: PromptRecordsState, query: PromptRecor
 
 /** Read just the stored prompt selected by this operation, never loading it into the manager's history. */
 export async function readStoredPrompt(
-	manager: SessionManager,
+	manager: SessionJournalView,
 	digest: string,
 	label = "stored prompt",
 ): Promise<StoredSystemPrompt | undefined> {

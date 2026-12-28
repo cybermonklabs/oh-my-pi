@@ -515,7 +515,8 @@ describe("InteractiveMode todo HUD persistence", () => {
 		const oldSessionId = session.sessionManager.getSessionId();
 		vi.advanceTimersByTime(1000);
 
-		await session.sessionManager.newSession();
+		// The setup does not keep its manager. The session's manager is the same object, so the cast reaches its writers.
+		await (session.sessionManager as SessionManager).newSession();
 		const newSessionId = session.sessionManager.getSessionId();
 		const newSourceEntryId = session.sessionManager.appendCustomEntry("user_todo_edit", { phases });
 		session.setTodoPhases(phases);

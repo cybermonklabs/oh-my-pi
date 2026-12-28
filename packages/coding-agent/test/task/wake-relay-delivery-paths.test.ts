@@ -13,6 +13,7 @@ import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { IrcBridge, type IrcBridgeHost } from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
 import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
+import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { attachIrcWakeTurnMonitor } from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { IrcDeliveryReceipt, IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
 import { isRecord, withTimeout } from "@oh-my-pi/pi-utils";
@@ -212,7 +213,8 @@ describe("a relay the waker refused while it was changing conversation", () => {
 			return flush();
 		});
 		if (end === "roll back") {
-			vi.spyOn(peer.sessionManager, "newSession").mockRejectedValueOnce(new Error("disk failed"));
+			// askingPeer does not return its manager. The session's manager is the same object, so the cast reaches its writers.
+			vi.spyOn(peer.sessionManager as SessionManager, "newSession").mockRejectedValueOnce(new Error("disk failed"));
 		}
 		const newing = peer.newSession().then(
 			committed => (committed ? "committed" : "declined"),

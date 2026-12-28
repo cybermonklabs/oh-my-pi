@@ -9,7 +9,7 @@
  * every completion — regardless of owner — into the first top-level session.
  */
 import { prompt } from "@oh-my-pi/pi-utils";
-import type { AsyncJob, AsyncJobType } from "../async";
+import type { AsyncJob, AsyncJobType, AsyncJobView } from "../async";
 import asyncResultTemplate from "../prompts/tools/async-result.md" with { type: "text" };
 import type { StructuredSubagentOutput } from "@oh-my-pi/pi-tui/tools/task";
 import type { EvalHeldAgentResult } from "@oh-my-pi/pi-tui/tools/eval";
@@ -37,7 +37,7 @@ export const ASYNC_PREVIEW_TAIL_CHARS = 1_000;
 export interface AsyncResultEntry {
 	jobId: string;
 	result: string;
-	job: AsyncJob | undefined;
+	job: AsyncJobView | undefined;
 	/**
 	 * The job's structured output, from the claim the injection took on its result (`AsyncJobManagerApi.claimResult`,
 	 * route `delivery`): the message reads no result from the job row.

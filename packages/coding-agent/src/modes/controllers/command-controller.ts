@@ -321,7 +321,7 @@ export class CommandController {
 	}
 
 	async #restoreAfterMoveFailure(
-		previousState: Parameters<InteractiveModeContext["sessionManager"]["rollbackMove"]>[0],
+		previousState: Parameters<InteractiveModeContext["session"]["rollBackMove"]>[0],
 		initialError?: unknown,
 	): Promise<void> {
 		if (initialError !== undefined) {
@@ -331,7 +331,7 @@ export class CommandController {
 		}
 
 		try {
-			await this.ctx.sessionManager.rollbackMove(previousState);
+			await this.ctx.session.rollBackMove(previousState);
 		} catch (rollbackError) {
 			const actual = this.ctx.sessionManager.getCwd();
 			let realigned = false;

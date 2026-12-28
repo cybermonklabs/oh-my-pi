@@ -14,12 +14,12 @@ import type { AgentSessionEvent } from "./agent-session-events";
 import { escapeHarnessTags } from "./harness-tags";
 import type { CustomMessage } from "./messages";
 import { takeQueuedGroups } from "./queued-messages";
-import type { SessionManager } from "./session-manager";
+import type { SessionJournalView } from "./session-manager";
 
 /** Capabilities the IRC bridge borrows from its owning session. */
 export interface IrcBridgeHost {
 	agent: Agent;
-	sessionManager: SessionManager;
+	sessionManager: SessionJournalView;
 	isDisposed(): boolean;
 	isStreaming(): boolean;
 	planModeEnabled(): boolean;

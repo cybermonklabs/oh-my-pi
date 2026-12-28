@@ -14,7 +14,7 @@ import {
 	promptSections,
 } from "./prompt-sections";
 import type { SessionEntry } from "./session-entries";
-import type { SessionManager } from "./session-manager";
+import type { SessionJournalView } from "./session-manager";
 import { promptCacheModelKey } from "./settings-stream-fn";
 
 export const SYSTEM_PROMPT_CUSTOM_TYPE = "system-prompt";
@@ -141,7 +141,7 @@ export class AppendOnlySystemPrompt {
 	#scan: BranchScan | undefined;
 	#epochScan: EpochScan | undefined;
 
-	constructor(private readonly session: SessionManager) {}
+	constructor(private readonly session: SessionJournalView) {}
 
 	/** Drops both scans, their weak views and record positions, on terminal session disposal. */
 	clear(): void {

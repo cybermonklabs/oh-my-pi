@@ -2178,14 +2178,19 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		};
 		// Live chain lookup on the primary: the persisted role must win over `default`, which shares the model.
 		const chainFor = (session: AgentSession) => {
-			const recovery = new TurnRecovery({
-				model: () => session.model,
-				thinkingLevel: () => undefined,
-				sessionManager: session.sessionManager,
-				settings: session.settings,
-				modelRegistry: session.modelRegistry,
-				configWarnings: [],
-			} as unknown as TurnRecoveryHost);
+			// The recovery's movers write through the session's own manager.
+			const recovery = new TurnRecovery(
+				{
+					model: () => session.model,
+					thinkingLevel: () => undefined,
+					sessionManager: session.sessionManager,
+					settings: session.settings,
+					modelRegistry: session.modelRegistry,
+					configWarnings: [],
+				} as unknown as TurnRecoveryHost,
+				{},
+				session.sessionManager as SessionManager,
+			);
 			const keys = recovery.retryFallbackChainKeys(primary);
 			const candidates = keys.flatMap(key =>
 				recovery.findRetryFallbackCandidates(key, primary).map(candidate => candidate.raw),

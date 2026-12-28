@@ -4,8 +4,8 @@
  * the main thread's mirror of a worker-homed session, which scopes the same
  * root manager to the child's agent id.
  */
-import type { AsyncJob, AsyncJobManagerApi } from "../async";
-import type { ResultViewer } from "../async/job-manager";
+import type { AsyncJobManagerApi, AsyncJobManagerView } from "../async";
+import type { AsyncJobView, ResultViewer } from "../async/job-manager";
 import type { JobWidgetRegistry } from "../job-widgets/types";
 import { AgentRegistry } from "../registry/agent-registry";
 import type { JobWidgetEntry } from "@oh-my-pi/pi-tui/tools/job-widget";
@@ -13,7 +13,7 @@ import type { AsyncJobInspection, AsyncJobSnapshot, AsyncJobSnapshotItem, AsyncJ
 import { plainTurnAbortReason } from "./exit-diagnostics";
 
 /** The public summary of `job` (see {@link AsyncJobSnapshotItem}); its caption shows only while widgets are on. */
-function jobSnapshotItem(job: AsyncJob, widgets: JobWidgetRegistry | undefined): AsyncJobSnapshotItem {
+function jobSnapshotItem(job: AsyncJobView, widgets: JobWidgetRegistry | undefined): AsyncJobSnapshotItem {
 	return {
 		id: job.id,
 		type: job.type,
@@ -31,7 +31,7 @@ function jobSnapshotItem(job: AsyncJob, widgets: JobWidgetRegistry | undefined):
 
 /** Running and recent jobs `agentId` owns (every job when it is undefined), with their delivery state. */
 export function asyncJobSnapshot(
-	manager: AsyncJobManagerApi,
+	manager: AsyncJobManagerView,
 	agentId: string | undefined,
 	options?: { recentLimit?: number },
 ): AsyncJobSnapshot {
@@ -49,7 +49,7 @@ export function asyncJobSnapshot(
  * {@link asyncJobSnapshot}), in job order. Reading a widget marks it shown,
  * which is what lets its spec be written.
  */
-export function runningJobWidgets(manager: AsyncJobManagerApi, agentId: string | undefined): JobWidgetEntry[] {
+export function runningJobWidgets(manager: AsyncJobManagerView, agentId: string | undefined): JobWidgetEntry[] {
 	const widgets = manager.widgets;
 	if (!widgets) return [];
 	const entries: JobWidgetEntry[] = [];
@@ -64,7 +64,7 @@ export function runningJobWidgets(manager: AsyncJobManagerApi, agentId: string |
  * Each agent's parent: the registry's link, which an agent's recorded ancestry keeps for a parent
  * unregistered since, else the owner of the task job that runs it.
  */
-function jobTreeParents(manager: AsyncJobManagerApi): Map<string, string> {
+function jobTreeParents(manager: AsyncJobManagerView): Map<string, string> {
 	const parents = new Map<string, string>();
 	for (const job of [...manager.getRunningJobs(), ...manager.getRecentJobs(Number.POSITIVE_INFINITY)]) {
 		if (job.agentId !== undefined && job.ownerId !== undefined) parents.set(job.agentId, job.ownerId);
@@ -84,7 +84,7 @@ function jobTreeParents(manager: AsyncJobManagerApi): Map<string, string> {
 }
 
 /** Whether `job`'s owner is `rootId` or descends from it; every job when `rootId` is undefined. */
-function inJobTree(job: AsyncJob, rootId: string | undefined, parents: ReadonlyMap<string, string>): boolean {
+function inJobTree(job: AsyncJobView, rootId: string | undefined, parents: ReadonlyMap<string, string>): boolean {
 	if (!rootId) return true;
 	const seen = new Set<string>();
 	for (let id = job.ownerId; id !== undefined && !seen.has(id); id = parents.get(id)) {
@@ -103,7 +103,7 @@ function inJobTree(job: AsyncJob, rootId: string | undefined, parents: ReadonlyM
  * subagent once its registry entry is gone.
  */
 export function asyncJobTree(
-	manager: AsyncJobManagerApi,
+	manager: AsyncJobManagerView,
 	rootId: string | undefined,
 	options?: { recentLimit?: number },
 ): AsyncJobTree {
@@ -128,7 +128,7 @@ export function asyncJobTree(
 }
 
 /** Ask for the captions of the running commands in `rootId`'s job tree (see {@link asyncJobTree}). */
-export function requestJobTreeCaptions(manager: AsyncJobManagerApi, rootId: string | undefined): void {
+export function requestJobTreeCaptions(manager: AsyncJobManagerView, rootId: string | undefined): void {
 	const widgets = manager.widgets;
 	if (!widgets) return;
 	const parents = jobTreeParents(manager);
@@ -147,7 +147,7 @@ export function requestJobTreeCaptions(manager: AsyncJobManagerApi, rootId: stri
  * turn still on the branch; a descendant's job, to every viewer of the tree.
  */
 export function inspectAsyncJob(
-	manager: AsyncJobManagerApi,
+	manager: AsyncJobManagerView,
 	rootId: string | undefined,
 	id: string,
 	conversation: ResultViewer,
@@ -181,10 +181,10 @@ export function inspectAsyncJob(
 
 /** A listed job by id, under the owner scope of {@link asyncJobSnapshot}. */
 export function ownedAsyncJob(
-	manager: AsyncJobManagerApi,
+	manager: AsyncJobManagerView,
 	agentId: string | undefined,
 	id: string,
-): AsyncJob | undefined {
+): AsyncJobView | undefined {
 	const job = manager.getJob(id);
 	if (!job || job.foreground) return undefined;
 	return !agentId || job.ownerId === agentId ? job : undefined;
@@ -192,7 +192,8 @@ export function ownedAsyncJob(
 
 /**
  * Cancel a running job `agentId` owns (the user's `/jobs kill`, the jobs sheet); false when there
- * is none by that id. The user's cancel stops the job: a subagent of the job reads its kind.
+ * is none by that id. The user's cancel stops the job: a subagent of the job reads its kind. It is the one helper
+ * here that takes the full manager, because it ends a job; the read helpers take {@link AsyncJobManagerView}.
  */
 export function cancelOwnedAsyncJob(manager: AsyncJobManagerApi, agentId: string | undefined, id: string): boolean {
 	const job = ownedAsyncJob(manager, agentId, id);

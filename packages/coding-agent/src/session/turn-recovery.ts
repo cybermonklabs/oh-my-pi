@@ -121,7 +121,7 @@ import { settleRequestCapture } from "./provider-request-capture";
 import { describeUsageFallback } from "./retry-fallback-reason";
 import { CONTINUE_REMINDER_MESSAGE_TYPE, getLatestCompactionEntry } from "./session-context";
 import type { SessionEntry } from "./session-entries";
-import type { SessionManager } from "./session-manager";
+import type { SessionJournalView, SessionManager } from "./session-manager";
 import { isUserQueuedMessage } from "./queued-messages";
 import { resolveKimiApiFormat } from "./settings-stream-fn";
 import {
@@ -537,7 +537,8 @@ export type RequestBodyReadTimeoutRecovery =
 /** Capabilities borrowed from the owning AgentSession. */
 export interface TurnRecoveryHost {
 	agent: Agent;
-	sessionManager: SessionManager;
+	/** The session's journal, typed without the members that move its leaf or change its file. */
+	sessionManager: SessionJournalView;
 	settings: Settings;
 	modelRegistry: ModelRegistry;
 	configWarnings: string[];
@@ -766,7 +767,7 @@ function branchAssistantEntry(
  * put its cut past every message (the cut may be any entry, and `SessionManager.appendCompaction` is public), and a
  * read of the history here would race the turn going on, since the continue reminder is recorded unawaited.
  */
-function storedLastMessage(sessionManager: SessionManager): LastMessage | undefined {
+function storedLastMessage(sessionManager: SessionJournalView): LastMessage | undefined {
 	if (sessionManager.isHistoryLoaded?.() === false) return sessionManager.readReducer(lastMessageReducer);
 	const branch = sessionManager.getBranchView();
 	for (let index = branch.length - 1; index >= 0; index--) {
@@ -795,7 +796,7 @@ function endsOnTurn(last: LastMessage | undefined, entryId: string | undefined, 
  * to the one the recovery looks for) must not be in what it searches.
  */
 async function storedBranchFor(
-	sessionManager: SessionManager,
+	sessionManager: SessionJournalView,
 	holds: (newest: readonly SessionEntry[]) => boolean,
 ): Promise<readonly SessionEntry[]> {
 	if (sessionManager.isHistoryLoaded?.() !== false) return sessionManager.getBranchView().slice();
@@ -928,6 +929,8 @@ type RouteAfterFailure = "switch" | "await" | "same" | "end" | "cancelled" | "lo
 /** Owns terminal-stop recovery, automatic retries, and fallback routing. */
 export class TurnRecovery {
 	readonly #host: TurnRecoveryHost;
+	/** The host's journal with every member: the movers move the leaf through it. */
+	readonly #leafWriter: SessionManager;
 	readonly #unexpectedStopJudgeTimeoutMs: number;
 	readonly #exclusiveRetryFallbackRole: string | undefined;
 	/** The session's own list candidates ({@link modelCandidates}); a session switch replaces them. */
@@ -1204,8 +1207,9 @@ export class TurnRecovery {
 	/** Whether startup fallback-chain validation has run; later checks go through the post-discovery reconcile. */
 	#fallbackChainsValidated = false;
 
-	constructor(host: TurnRecoveryHost, options: TurnRecoveryOptions = {}) {
+	constructor(host: TurnRecoveryHost, options: TurnRecoveryOptions, leafWriter: SessionManager) {
 		this.#host = host;
+		this.#leafWriter = leafWriter;
 		this.#unexpectedStopJudgeTimeoutMs = options.unexpectedStopJudgeTimeoutMs ?? UNEXPECTED_STOP_TIMEOUT_MS;
 		this.#exclusiveRetryFallbackRole = options.exclusiveRetryFallbackRole;
 		this.#modelCandidates = options.modelCandidates;
@@ -2208,7 +2212,7 @@ export class TurnRecovery {
 		// read first.
 		if (this.#host.sessionManager.isHistoryLoaded?.() === false) await this.#host.sessionManager.loadHistory();
 		const dropped = this.#takeOutAssistantTurn(message);
-		if (dropped) await this.#host.sessionManager.discardEntryDurably(dropped.entryId, dropped.kept);
+		if (dropped) await this.#leafWriter.discardEntryDurably(dropped.entryId, dropped.kept);
 	}
 
 	/**
@@ -3073,7 +3077,7 @@ export class TurnRecovery {
 	#restoreFailedAssistantTurn(assistantMessage: AssistantMessage, assistantEntry: SessionEntry | undefined): void {
 		if (!isEmptyErrorTurn(assistantMessage)) {
 			if (assistantEntry?.type === "message") {
-				this.#host.sessionManager.appendEntryCopies([{ ...assistantEntry, message: assistantMessage }]);
+				this.#leafWriter.appendEntryCopies([{ ...assistantEntry, message: assistantMessage }]);
 			} else {
 				this.#host.sessionManager.appendMessage(assistantMessage);
 			}
@@ -3115,9 +3119,9 @@ export class TurnRecovery {
 		const targetParentId = prunePrompt ? parentEntry.parentId : branchEntry.parentId;
 		this.#host.withBashBranchTransition(() => {
 			if (targetParentId === null) {
-				this.#host.sessionManager.resetLeaf();
+				this.#leafWriter.resetLeaf();
 			} else {
-				this.#host.sessionManager.branch(targetParentId);
+				this.#leafWriter.branch(targetParentId);
 			}
 		});
 		this.#host.sessionManager.appendCustomEntry("accepted-terminal-empty-stop");
@@ -3138,7 +3142,7 @@ export class TurnRecovery {
 
 	#discardAssistantTurn(assistantMessage: AssistantMessage): string | undefined {
 		const dropped = this.#takeOutAssistantTurn(assistantMessage);
-		if (dropped && dropped.kept.length > 0) this.#host.sessionManager.appendEntryCopies(dropped.kept);
+		if (dropped && dropped.kept.length > 0) this.#leafWriter.appendEntryCopies(dropped.kept);
 		return dropped?.entryId;
 	}
 
@@ -3180,9 +3184,9 @@ export class TurnRecovery {
 		}
 		this.#host.withBashBranchTransition(() => {
 			if (branchEntry.parentId === null) {
-				this.#host.sessionManager.resetLeaf();
+				this.#leafWriter.resetLeaf();
 			} else {
-				this.#host.sessionManager.branch(branchEntry.parentId);
+				this.#leafWriter.branch(branchEntry.parentId);
 			}
 		});
 		return branchEntry.id;
@@ -4271,7 +4275,7 @@ export class TurnRecovery {
 		// The marker moves the branch past the reply on disk, so a reload neither ends on the reply nor loses the rows
 		// after it, which follow the marker as copies. It leaves out the reply's error text, which the stored entry
 		// keeps: no part of the reply stays on the branch.
-		await this.#host.sessionManager.discardEntryDurably(droppedEntryId, kept, { recordErrorMessage: false });
+		await this.#leafWriter.discardEntryDurably(droppedEntryId, kept, { recordErrorMessage: false });
 	}
 
 	/**
@@ -6561,7 +6565,7 @@ export class TurnRecovery {
 		const anchorEntry = this.#assistantBranchEntry(this.#host.sessionManager.getBranchView(), anchor);
 		if (anchorEntry) {
 			this.#host.withBashBranchTransition(() => {
-				this.#host.sessionManager.branch(anchorEntry.id);
+				this.#leafWriter.branch(anchorEntry.id);
 			});
 		}
 		this.#host.agent.replaceMessages(messages.slice(0, replayStart));

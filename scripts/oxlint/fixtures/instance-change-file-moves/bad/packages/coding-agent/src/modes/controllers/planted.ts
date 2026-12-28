@@ -1,7 +1,7 @@
 import type { SessionManager } from "../../session/session-manager";
 
-// File changes outside a transition: through receivers named for a session manager or any manager, through a name
-// declared a session manager, and through a member taken off one.
+// File changes outside a transition: an entry only the session manager declares, on any receiver, called by name or
+// by a literal key, or taken off it.
 export class PlantedController {
 	constructor(readonly ctx: { sessionManager: SessionManager }) {}
 
@@ -13,6 +13,7 @@ export class PlantedController {
 	restart(journal: SessionManager): Promise<void> {
 		const drop = journal.dropSession.bind(journal);
 		void drop("old");
+		// A shared entry off a name that is no writer field and no manager's name: check:types holds this one.
 		return journal.newSession();
 	}
 }

@@ -168,7 +168,7 @@ import {
 } from "./session-context";
 import { type CompactionEntry, entriesAfterLatestReset, type SessionEntry } from "./session-entries";
 import { SessionHistoryNotLoadedError } from "./session-history-error";
-import type { SessionContextBuildOptions, SessionManager } from "./session-manager";
+import type { SessionContextBuildOptions, SessionJournalView } from "./session-manager";
 import type { ContextAnswer, ContextAnswerReader } from "./session-stats";
 import { resolveKimiApiFormat } from "./settings-stream-fn";
 import type { ShakeMode, ShakeResult } from "./shake-types";
@@ -625,7 +625,7 @@ class ManualPassRecord implements ManualPass {
 /** Capabilities borrowed from the owning AgentSession. */
 export interface SessionMaintenanceHost {
 	agent: Agent;
-	sessionManager: SessionManager;
+	sessionManager: SessionJournalView;
 	settings: Settings;
 	modelRegistry: ModelRegistry;
 	extensionRunner: ExtensionRunner | undefined;

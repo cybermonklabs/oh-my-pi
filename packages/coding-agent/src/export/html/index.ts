@@ -6,7 +6,7 @@ import type { AgentState } from "@oh-my-pi/pi-agent-core";
 import { APP_NAME, isCompiledBinary, isEnoent, VERSION } from "@oh-my-pi/pi-utils";
 import { getResolvedThemeColors, getThemeExportColors } from "@oh-my-pi/pi-tui/theme";
 import type { SessionEntry, SessionHeader } from "../../session/session-entries";
-import { SessionManager } from "../../session/session-manager";
+import { type SessionJournalView, SessionManager } from "../../session/session-manager";
 import type { SessionStorage } from "../../session/session-storage";
 import { collectSubSessions, type SubSession } from "../../session/sub-sessions";
 import type { ExportThemeNames } from "./args";
@@ -192,7 +192,7 @@ function sessionHeaderForExport(header: SessionHeader | null): SessionHeader | n
 }
 
 /** Snapshot the session (plus optional agent state) into the JSON shape the viewer renders. */
-export function buildSessionData(sm: SessionManager, state?: AgentState): SessionData {
+export function buildSessionData(sm: SessionJournalView, state?: AgentState): SessionData {
 	return {
 		header: sessionHeaderForExport(sm.getHeader()),
 		entries: sm.getEntries(),
@@ -267,7 +267,7 @@ async function exportSessionData(
 
 /** Export session to HTML using SessionManager and AgentState. */
 export async function exportSessionToHtml(
-	sm: SessionManager,
+	sm: SessionJournalView,
 	state?: AgentState,
 	options?: ExportOptions | string,
 ): Promise<string> {
@@ -283,7 +283,7 @@ export async function exportSessionToHtml(
 export async function exportFromFile(inputPath: string, options?: ExportOptions | string): Promise<string> {
 	const opts: ExportOptions = typeof options === "string" ? { outputPath: options } : options || {};
 
-	let sm: SessionManager;
+	let sm: SessionJournalView;
 	try {
 		sm = await SessionManager.open(inputPath, undefined, undefined, {
 			suppressBreadcrumb: true,

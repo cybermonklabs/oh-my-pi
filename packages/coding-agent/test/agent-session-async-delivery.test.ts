@@ -598,7 +598,6 @@ describe("AgentSession owner-routed async delivery", () => {
 					label: jobId,
 					status: "completed",
 					startTime: Date.now(),
-					abortController: new AbortController(),
 					promise: Promise.resolve(),
 					latestDetails: { meta },
 				},
@@ -838,7 +837,6 @@ describe("AgentSession owner-routed async delivery", () => {
 						status,
 						startTime: Date.now(),
 						label: "render task",
-						abortController: new AbortController(),
 						promise: Promise.resolve(),
 					},
 					durationMs: 1000,
@@ -1190,6 +1188,7 @@ describe("AgentSession owner-routed async delivery", () => {
 	): Promise<{
 		manager: AsyncJobManager;
 		mock: MockModel;
+		sessionManager: SessionManager;
 		targetSessionFile: string;
 	}> {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
@@ -1238,7 +1237,7 @@ describe("AgentSession owner-routed async delivery", () => {
 			ownedAsyncJobManager: manager,
 			extensionRunner,
 		});
-		return { manager, mock, targetSessionFile };
+		return { manager, mock, sessionManager, targetSessionFile };
 	}
 
 	it("cancels the outgoing session's background jobs when resuming another session", async () => {
@@ -1294,7 +1293,7 @@ describe("AgentSession owner-routed async delivery", () => {
 
 	it("does not start a turn for an outgoing job that finishes while the resumed session loads", async () => {
 		using tempDir = TempDir.createSync("@pi-resume-mid-switch-");
-		const { manager, mock, targetSessionFile } = await startResumableSession(tempDir);
+		const { manager, mock, sessionManager, targetSessionFile } = await startResumableSession(tempDir);
 		const gate = Promise.withResolvers<void>();
 		manager.register(
 			"bash",
@@ -1305,8 +1304,8 @@ describe("AgentSession owner-routed async delivery", () => {
 			},
 			{ id: "mid-switch-job", ownerId: "Main" },
 		);
-		const setSessionFile = session.sessionManager.setSessionFile.bind(session.sessionManager);
-		const spy = vi.spyOn(session.sessionManager, "setSessionFile").mockImplementation(async file => {
+		const setSessionFile = sessionManager.setSessionFile.bind(sessionManager);
+		const spy = vi.spyOn(sessionManager, "setSessionFile").mockImplementation(async file => {
 			await setSessionFile(file);
 			gate.resolve();
 			await manager.waitForAll();

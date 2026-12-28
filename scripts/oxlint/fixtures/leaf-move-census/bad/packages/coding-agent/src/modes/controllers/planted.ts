@@ -1,11 +1,11 @@
 import type { SessionManager } from "../../session/session-manager";
 
-// Leaf moves made around AgentSession: through a nested session-manager receiver, then through the session manager
-// under other local names and a name declared one.
+// Leaf moves made around AgentSession, on any receiver: the names of MANAGER_ONLY are the session manager's alone.
 export class PlantedController {
 	constructor(readonly ctx: { sessionManager: SessionManager }) {}
 
 	jump(entryId: string, parentId: string | null): void {
+		// `branch` is a move on a writer field or a receiver named as a session manager: AgentSession declares it too.
 		this.ctx.sessionManager.branch(entryId);
 		this.ctx.sessionManager.appendMessageToBranch({ role: "user" }, parentId, { preserveActiveLeaf: false });
 	}
@@ -17,9 +17,9 @@ export class PlantedController {
 		});
 	}
 
-	jumpThrough(entryId: string, history: SessionManager): void {
-		const sm = this.ctx.sessionManager;
-		sm.branch(entryId);
-		void history.fork();
+	jumpThrough(history: SessionManager): void {
+		history.resetLeaf();
+		const rewind = history.branchWithSummary.bind(history);
+		rewind(null, "");
 	}
 }

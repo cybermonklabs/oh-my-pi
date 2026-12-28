@@ -15,7 +15,7 @@ import {
 } from "@oh-my-pi/pi-tui/prompt/model-mention-syntax";
 import { AUTO_THINKING, parseEffort } from "@oh-my-pi/pi-tui/thinking";
 import type { SessionEntry } from "./session-entries";
-import type { SessionManager } from "./session-manager";
+import type { SessionJournalView } from "./session-manager";
 import type { SessionReducer } from "./session-reducers";
 
 /** Journal entry identifying a model the user authorized for delegation. */
@@ -73,7 +73,7 @@ export type ResolvedModelMention = Omit<ModelMention, "agent">;
 
 /** Session capabilities needed to authorize and persist model mentions. */
 export interface ModelMentionHost {
-	sessionManager: SessionManager;
+	sessionManager: SessionJournalView;
 	modelRegistry: ModelRegistry;
 	scopedModels(): ReadonlyArray<Model>;
 	/** User-authorized model agents inherited from the parent session. */

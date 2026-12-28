@@ -745,7 +745,7 @@ describe("a kept and continued turn in the context rebuilt from the session file
 			if (entry.type === "custom_message") reminderRecorded.resolve();
 		};
 
-		const recovery = new TurnRecovery(host, { deferFallbackChainValidation: true });
+		const recovery = new TurnRecovery(host, { deferFallbackChainValidation: true }, sessionManager);
 		expect(recovery.handleCommittedTextStreamStall(turn)).toBe(true);
 		expect(modelConversation(messages)).toEqual([
 			"user",

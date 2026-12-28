@@ -314,6 +314,12 @@ export interface IrcBusApi {
 	holdSentMarks(agentId: string): () => void;
 }
 
+/**
+ * The bus without `send`. It is a type of the same bus object, not a separate object: a holder of this type can
+ * read marks, take and wait for messages, and hold sent marks, but cannot send a message.
+ */
+export type IrcBusReads = Omit<IrcBusApi, "send">;
+
 export class IrcBus implements IrcBusApi {
 	static #global: IrcBusApi | undefined;
 
@@ -1247,4 +1253,17 @@ export class IrcBus implements IrcBusApi {
 			logger.debug("IrcBus: main UI relay failed", { to: message.to, error: String(error) });
 		}
 	}
+}
+
+/** The process-global bus ({@link IrcBus.global}) as {@link IrcBusReads}: for code that reads the bus and does not send. */
+export function ircBusReads(): IrcBusReads {
+	return IrcBus.global();
+}
+
+/**
+ * A sender for a woken subagent's relay to its waker: each call sends `msg` on the process-global bus that is
+ * installed at the time of the call ({@link IrcBus.global}). The relay binds it once and sends only through it.
+ */
+export function wakeRelaySender(): IrcBusApi["send"] {
+	return (msg, orderedSignal, onKept) => IrcBus.global().send(msg, orderedSignal, onKept);
 }

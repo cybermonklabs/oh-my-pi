@@ -24,6 +24,7 @@ import { IrcBus, type IrcSend } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { conversationOf, type OwnerConversation } from "@oh-my-pi/pi-coding-agent/irc/owner-report";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { attachIrcWakeTurnMonitor } from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { RemoteObject } from "@oh-my-pi/pi-coding-agent/thread/rpc";
 import { toJobWire } from "@oh-my-pi/pi-coding-agent/thread/services/async-jobs";
@@ -199,7 +200,9 @@ async function heldNew(owner: AgentSession, rollBack: boolean): Promise<HeldNew>
 		}
 		return flush();
 	});
-	if (rollBack) vi.spyOn(owner.sessionManager, "newSession").mockRejectedValueOnce(new Error("disk failed"));
+	// The fixture does not return the owner's manager. The session's manager is the same object, so the cast reaches its writers.
+	if (rollBack)
+		vi.spyOn(owner.sessionManager as SessionManager, "newSession").mockRejectedValueOnce(new Error("disk failed"));
 	const ended = owner.newSession().catch((error: unknown) => String(error));
 	await withTimeout(reached.promise, 3_000, "the /new did not reach its flush");
 	return {

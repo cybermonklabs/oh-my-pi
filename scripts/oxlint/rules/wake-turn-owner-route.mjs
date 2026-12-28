@@ -10,13 +10,15 @@
 //   `const <binding> = ownerBinding()` is in the registration's function or one around it;
 // - the monitor settles the wake job's outcome only by `.settle(wakeJob.outcome)`, exactly once: never by
 //   `wakeJob.outcome.resolve(` or `.reject(`, nor by handing `wakeJob.outcome` to another call;
-// - the file sends to the IRC bus exactly once: one `.send(` (or `.send` taken off the bus) on a receiver that holds
-//   the bus, however it is reached (scripts/oxlint/lib/receivers.mjs: a name ending in `bus`/`Bus`, a name or
-//   property declared with a type that names `IrcBus` or `IrcBusApi` anywhere, as `Pick<IrcBus, "send">` or an alias
-//   of the file, `IrcBus.global()`, or one given such an expression); a `.send` on a receiver whose type the file
-//   cannot read (a type of another file, `typeof`, `import(…)`, `any`) is reported, as it may be the bus. That send
-//   is in the relay loop, after the loop's `if (<source>.from === <args>.ownerReportedId) continue;`, where `<args>`
-//   is the first parameter of the function declaration around the send: that function is the relay;
+// - the file sends to the IRC bus exactly once, through the one sender the bus gives it. executor.ts holds the bus as
+//   `IrcBusReads` (`ircBusReads()`, irc/bus.ts: the bus without `send`), so `check:types` stops a send through it, and
+//   the rule reads syntax, not types: the file has no `.send` access at all (a call, a member taken, a destructured
+//   `send`), and no reference to `IrcBus`, `IrcBusApi`, `RemoteIrcBus` or `createAgentHubRuntime`, the names that
+//   reach the full bus. `wakeRelaySender` (irc/bus.ts) occurs once in the file's import, not renamed, and once more as
+//   the initializer of `const sendToWaker = wakeRelaySender()` in the relay. Each send is a direct call
+//   `sendToWaker(…)`, and any other reference to `sendToWaker` is reported. That one send is in the relay loop, after
+//   the loop's `if (<source>.from === <args>.ownerReportedId) continue;`, where `<args>` is the first parameter of the
+//   function declaration around the send: that function is the relay;
 // - the relay owner: the relay is called only directly, only in the monitor, is not exported, and each call passes
 //   `ownerReportedId: <condition> ? <owner> : undefined` in an object literal: `<owner>` is the `ownerId` the wake
 //   job is registered with, and the condition holds exactly where the owner's report may take its own route. Each
@@ -25,14 +27,16 @@
 //   skips the owner wherever a route reports to it); each `||` term of the condition is an `&&` term of some route's
 //   tests (so the relay skips the owner only where a route may report to it). `ownerReportedId: undefined`, a bare
 //   `ownerId`, another owner, or a condition no route shares are each reported.
+// In every other file of packages/coding-agent/src but irc/bus.ts, the name `wakeRelaySender` (an identifier, an
+// import or export specifier, a property) is reported, and so is an `export *` from irc/bus: the sender is
+// executor.ts's alone.
 //
-// What it cannot see: the outcome held under another name; a send through a bus the file reaches only through an
-// untyped call result, an untyped callback parameter, a collection, or a type that matches its shape and names no type
-// (lib/receivers.mjs names those), or by a computed
-// name; an owner route of another name than those three; a route guarded other than by an `if` around it (an early
-// return before it); a name the relay's condition reads that is assigned again between the routes and the relay; and
-// whether a route whose term the condition shares does report (its other terms, as `ownerReport`, may be false): the
-// check reads terms, not values.
+// What it cannot see: the outcome held under another name; a send through a full bus that another file's function
+// returns (typed as a view, or not at all) or through reflection or a key built at run time (`bus[key](…)`); an owner
+// route of another name than those three; a route guarded other than by an `if` around it (an early return before
+// it); a name the relay's condition reads that is assigned again between the routes and the relay; and whether a
+// route whose term the condition shares does report (its other terms, as `ownerReport`, may be false): the check
+// reads terms, not values.
 import {
 	calledMember,
 	endOf,
@@ -47,15 +51,19 @@ import {
 	startOf,
 	unwrap,
 } from "../lib/call-sites.mjs";
-import { mergeVisitors } from "../lib/class-members.mjs";
-import { receiverTracker } from "../lib/receivers.mjs";
+import { BUS_FILE, identifierUse, namesModule } from "../lib/writer-views.mjs";
+import { repoPath } from "../repo-path.mjs";
 
 const FILE = "task/executor.ts";
 const MONITOR = "attachIrcWakeTurnMonitor";
 const OWNER_RULE = "ownerBinding";
 /** The calls of the monitor, besides `.settle(wakeJob.outcome)`, that report a turn to the owner on its own route. */
 const OWNER_ROUTES = new Set(["sendUnconfirmedOwnerReport", "publishCompleted"]);
-const BUS_RECEIVER = /(?:^b|B)us$/;
+/** The names that reach the full bus, whose `send` the file must not hold. */
+const FULL_BUS_NAMES = new Set(["IrcBus", "IrcBusApi", "RemoteIrcBus", "createAgentHubRuntime"]);
+/** The bus's one sender (irc/bus.ts), and the name the relay binds it to. */
+const SENDER_FACTORY = "wakeRelaySender";
+const SENDER = "sendToWaker";
 
 const FUNCTIONS = ["FunctionDeclaration", "FunctionExpression", "ArrowFunctionExpression"];
 const LOOPS = ["ForOfStatement", "ForInStatement", "ForStatement", "WhileStatement", "DoWhileStatement"];
@@ -200,8 +208,32 @@ export default {
 				"`wakeJob.outcome` is handed to a call other than `.settle(`. Settle it only by " +
 				"`ownerReport.settle(wakeJob.outcome)`, which takes the owner's one report.",
 			sends:
-				"task/executor.ts sends to the IRC bus {{found}} time(s) (`.send(` on the bus, however it is reached); " +
-				"it must send exactly once, in the wake-turn relay, which skips the owner.",
+				"task/executor.ts sends to the IRC bus {{found}} time(s) (`sendToWaker(`, the sender `wakeRelaySender()` " +
+				"gives); it must send exactly once, in the wake-turn relay, which skips the owner.",
+			sendAccess:
+				"`.send` in task/executor.ts: the file sends to the IRC bus only through `sendToWaker`, the one sender " +
+				"`wakeRelaySender()` gives the relay. Hold the bus as `ircBusReads()`, which has no `send`.",
+			fullBus:
+				"`{{name}}` in task/executor.ts reaches the full IRC bus, whose `send` the relay's one sender stands " +
+				"for. Read the bus through `ircBusReads()`, and send only through `sendToWaker`.",
+			senderFactory:
+				"`wakeRelaySender` occurs here beyond its import and the relay's `const sendToWaker = wakeRelaySender()`: " +
+				"a second sender, or one held another way, sends to the IRC bus where no owner skip is read.",
+			senderRenamed:
+				"`wakeRelaySender` is imported or exported under another name: the rule reads the sender by its name. " +
+				"Import it as `wakeRelaySender`.",
+			senderReference:
+				"`sendToWaker` is used here other than as the callee of a call: a sender handed on sends to the IRC bus " +
+				"where no owner skip is read. Call it directly in the relay loop.",
+			senderBinding:
+				"The relay's sender must be bound once, as `const sendToWaker = wakeRelaySender()` in the relay that " +
+				"calls it: {{what}}.",
+			senderElsewhere:
+				"`wakeRelaySender` outside task/executor.ts and irc/bus.ts: the bus's one sender is the wake relay's " +
+				"alone, so a send through it elsewhere is a second send the owner rule does not read.",
+			busExportAll:
+				"`export *` from irc/bus re-exports the bus's one sender under this module's name. Export the names " +
+				"this module needs one by one, without `wakeRelaySender`.",
 			relaySkips:
 				"This send to the IRC bus is not in a loop that first skips the owner its caller names " +
 				"(`if (source.from === args.ownerReportedId) continue;`, `args` the relay's first parameter): the " +
@@ -221,11 +253,6 @@ export default {
 			relayArgs:
 				"This call of the wake-turn relay passes its first argument in a form this rule cannot read: an object " +
 				"literal with no spread and exactly one `ownerReportedId`.",
-			unresolved:
-				"A `.send` on a receiver whose type this rule cannot read (`{{type}}`: a type of another file, `typeof`, " +
-				"`import(…)` or `any`): it may be the IRC bus, so the file may send to it more than once. Declare the " +
-				"receiver with a type this file shows (`IrcBus`, `IrcBusApi`, or one of the file that names it), or as " +
-				"the class it is.",
 			relayOwner:
 				"`ownerReportedId` must read `<condition> ? <owner> : undefined`, with <owner> the owner the wake job " +
 				"is registered with ({{owner}}) and the condition true where the owner's report takes its own route. " +
@@ -242,9 +269,38 @@ export default {
 		schema: [],
 	},
 	create(context) {
-		if (sourcePath(context) !== FILE) return {};
+		const file = repoPath(context);
+		const source = sourcePath(context);
+		if (source === undefined || file === BUS_FILE) return {};
+		/** `export * from` irc/bus. */
+		const exportAll = node => {
+			if (namesModule(file, node.source?.value, BUS_FILE)) context.report({ node, messageId: "busExportAll" });
+		};
+		if (source !== FILE) {
+			/** the starts of the sites reported, so an import's imported and local name report once */
+			const reported = new Set();
+			return {
+				Identifier(node) {
+					if (node.name !== SENDER_FACTORY) return;
+					const parent = node.parent;
+					const at = parent?.type === "ImportSpecifier" || parent?.type === "ExportSpecifier" ? parent : node;
+					if (reported.has(startOf(at))) return;
+					reported.add(startOf(at));
+					context.report({ node: at, messageId: "senderElsewhere" });
+				},
+				Literal(node) {
+					if (node.value === SENDER_FACTORY && node.parent?.type === "MemberExpression") {
+						context.report({ node, messageId: "senderElsewhere" });
+					}
+				},
+				ExportAllDeclaration: exportAll,
+			};
+		}
 		const text = node => context.sourceCode?.getText?.(node) ?? "…";
-		const buses = receiverTracker({ types: ["IrcBus", "IrcBusApi"], names: BUS_RECEIVER });
+		/** the starts of the full-bus names reported, so an import's imported and local name report once */
+		const reportedNames = new Set();
+		/** each `const sendToWaker = wakeRelaySender()`, with the relay function it is in */
+		const bindings = [];
 		/** each function: its node, its names bound to `ownerBinding()` and the names destructured from them */
 		const frames = [{ node: undefined, bindings: new Set(), owners: new Set() }];
 		const loops = [];
@@ -258,8 +314,6 @@ export default {
 		const routes = [];
 		/** each `.send(` call or `.send` taken, with its receiver, loop and relay function */
 		const sendSites = [];
-		/** the member expressions that are a call's callee */
-		const callees = new Set();
 		/** each identifier read as a value, by name, with whether it is in the monitor */
 		const references = new Map();
 
@@ -281,8 +335,19 @@ export default {
 			}
 			return undefined;
 		};
-		const addSend = (node, receiver) => {
-			sendSites.push({ node, receiver, loop: loops.at(-1), relay: relayFunction() });
+		const addSend = node => {
+			sendSites.push({ node, loop: loops.at(-1), relay: relayFunction() });
+		};
+		/** Whether `node` (the factory's name) is the initializer call of a `const sendToWaker`. */
+		const senderDeclarator = node => {
+			const call = node.parent;
+			if (call?.type !== "CallExpression" || call.callee !== node || call.arguments.length !== 0) return undefined;
+			const declarator = call.parent;
+			if (declarator?.type !== "VariableDeclarator" || declarator.init !== call) return undefined;
+			if (declarator.id.type !== "Identifier" || declarator.id.name !== SENDER) return undefined;
+			return declarator.parent?.type === "VariableDeclaration" && declarator.parent.kind === "const"
+				? declarator
+				: undefined;
 		};
 
 		const enterFunction = node => {
@@ -345,8 +410,9 @@ export default {
 				if (node.id.type !== "ObjectPattern") return;
 				for (const property of node.id.properties) {
 					// `const { send } = bus` takes the send off the bus.
-					if (property.type === "Property" && keyName(property) === "send" && node.init)
-						addSend(property, node.init);
+					if (property.type === "Property" && keyName(property) === "send") {
+						context.report({ node: property, messageId: "sendAccess" });
+					}
 				}
 				if (source?.type !== "Identifier") return;
 				if (!frames.some(({ bindings }) => bindings.has(source.name))) return;
@@ -362,19 +428,56 @@ export default {
 			"IfStatement:exit"() {
 				ifs.pop();
 			},
+			ExportAllDeclaration: exportAll,
 			Identifier(node) {
+				if (FULL_BUS_NAMES.has(node.name) && !reportedNames.has(startOf(node))) {
+					reportedNames.add(startOf(node));
+					context.report({ node, messageId: "fullBus", data: { name: node.name } });
+				}
+				if (node.name === SENDER_FACTORY) {
+					const parent = node.parent;
+					if (parent?.type === "ImportSpecifier") {
+						// `import { wakeRelaySender as other }`: its imported name is read here, its local name nowhere.
+						if (parent.local.name !== SENDER_FACTORY && !reportedNames.has(startOf(parent))) {
+							reportedNames.add(startOf(parent));
+							context.report({ node: parent, messageId: "senderRenamed" });
+						}
+					} else if (parent?.type === "ExportSpecifier") {
+						context.report({ node, messageId: "senderFactory" });
+					} else {
+						const declarator = senderDeclarator(node);
+						if (declarator && bindings.length === 0) bindings.push({ declarator, relay: relayFunction() });
+						else context.report({ node, messageId: "senderFactory" });
+					}
+				}
+				if (node.name === SENDER) {
+					const parent = node.parent;
+					if (parent?.type === "VariableDeclarator" && parent.id === node) {
+						if (
+							!(parent.init?.type === "CallExpression" && unwrap(parent.init.callee)?.name === SENDER_FACTORY)
+						) {
+							context.report({
+								node,
+								messageId: "senderBinding",
+								data: { what: "this one is bound otherwise" },
+							});
+						}
+					} else if (parent?.type === "CallExpression" && parent.callee === node) {
+						addSend(parent);
+					} else if (identifierUse(node) === "value") {
+						context.report({ node, messageId: "senderReference" });
+					}
+				}
 				if (!isReference(node)) return;
 				if (!references.has(node.name)) references.set(node.name, []);
 				references.get(node.name).push({ node, inMonitor });
 			},
 			MemberExpression(node) {
-				if (!callees.has(node) && memberName(node) === "send") addSend(node, node.object);
+				if (memberName(node) === "send") context.report({ node, messageId: "sendAccess" });
 			},
 			CallExpression(node) {
 				const callee = unwrap(node.callee);
-				if (callee?.type === "MemberExpression") callees.add(callee);
 				const called = calledMember(node);
-				if (called?.name === "send") addSend(node, called.receiver);
 				if (!inMonitor) return;
 				const routeName = callee?.type === "Identifier" ? callee.name : called?.name;
 				if (OWNER_ROUTES.has(routeName)) routes.push({ node, guard: guardOf(node) });
@@ -394,10 +497,18 @@ export default {
 				}
 			},
 			"Program:exit"() {
-				const sends = sendSites.filter(({ receiver }) => buses.holds(receiver));
-				for (const { node, receiver } of sendSites) {
-					const part = buses.unresolved(receiver);
-					if (part) context.report({ node, messageId: "unresolved", data: { type: text(part) } });
+				const sends = sendSites;
+				if (bindings.length === 0) {
+					context.report({ loc: FIRST_LINE, messageId: "senderBinding", data: { what: "the file binds none" } });
+				}
+				for (const { declarator, relay } of bindings) {
+					if (sends.some(send => send.relay !== relay)) {
+						context.report({
+							node: declarator,
+							messageId: "senderBinding",
+							data: { what: "this binding is not in the relay that sends" },
+						});
+					}
 				}
 				if (sends.length !== 1) {
 					context.report({ loc: FIRST_LINE, messageId: "sends", data: { found: sends.length } });
@@ -476,6 +587,6 @@ export default {
 				loops.pop();
 			};
 		}
-		return mergeVisitors(buses.visitors, visitors);
+		return visitors;
 	},
 };

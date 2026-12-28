@@ -143,3 +143,15 @@ export class SessionManager {
 		return manager;
 	}
 }
+
+/** The session manager without its file changes and leaf moves: what code outside this file holds. */
+export type SessionJournalView = Omit<
+	SessionManager,
+	| "claimOpenedSession"
+	| "createBranchedSession"
+	| "dropSession"
+	| "fork"
+	| "newSession"
+	| "persistCopy"
+	| "setSessionFile"
+>;

@@ -15,7 +15,7 @@ import { cfgMemoryBackend } from "../memory-backend/settings";
 import { cfgMnemopiRecallContextTurns, cfgMnemopiRetainEveryNTurns } from "../mnemopi/settings";
 import type { ResumeRecord, SessionEntry } from "../session/session-entries";
 import { SessionHistoryNotLoadedError } from "../session/session-history-error";
-import type { SessionManager } from "../session/session-manager";
+import type { SessionJournalView } from "../session/session-manager";
 import { sanitizeRehydratedOpenAIResponsesAssistantMessage } from "../session/messages";
 import {
 	coalesceStoredSessionLines,
@@ -1316,7 +1316,7 @@ export function hasStoredMemoryTranscriptRanges(record: ResumeRecord): boolean {
 
 /** A memory operation's synchronous reducer answer, with only its captured older bodies read asynchronously. */
 export function readMemoryTranscript(
-	session: SessionManager,
+	session: SessionJournalView,
 	query: MemoryTranscriptQuery,
 	cache?: SessionReducerWindowCache,
 ): Promise<MemoryTranscriptAnswer> {

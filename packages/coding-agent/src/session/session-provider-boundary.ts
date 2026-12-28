@@ -30,7 +30,7 @@ import {
 	type TranscriptSessionContextOptions,
 } from "./session-context";
 import type { CostGateApi } from "./cost-gate";
-import type { SessionContextBuildOptions, SessionManager } from "./session-manager";
+import type { SessionContextBuildOptions, SessionJournalView } from "./session-manager";
 
 import {
 	cfgModelLoopGuardCheckAssistantContent,
@@ -46,7 +46,7 @@ type NormalizableContentBlock = AssistantMessage["content"][number] | TextConten
 /** Capabilities borrowed from the owning AgentSession. */
 export interface SessionProviderBoundaryHost {
 	agent: Agent;
-	sessionManager: SessionManager;
+	sessionManager: SessionJournalView;
 	settings: Settings;
 	modelRegistry: ModelRegistry;
 	model(): Model | undefined;

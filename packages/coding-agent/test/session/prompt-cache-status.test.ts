@@ -351,7 +351,8 @@ describe("AgentSession prompt-cache status", () => {
 			expect(session.getPromptCacheStatus(sentAt + 1)).toBeUndefined();
 
 			send();
-			await session.sessionManager.newSession();
+			// The setup does not keep its manager. The session's manager is the same object, so the cast reaches its writers.
+			await (session.sessionManager as SessionManager).newSession();
 			expect(session.getPromptCacheStatus(Date.now())).toBeUndefined();
 
 			model = { ...model, promptCache: undefined } as Model;

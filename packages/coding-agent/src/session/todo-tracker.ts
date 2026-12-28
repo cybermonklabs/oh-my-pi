@@ -9,7 +9,7 @@ import { isTodoPhase, todoReducer } from "../tools/todo";
 import { type TodoItem, type TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
 import { buildNamedToolChoice } from "../utils/tool-choice";
 import type { AgentSessionEvent } from "./agent-session-events";
-import type { SessionManager } from "./session-manager";
+import type { SessionJournalView } from "./session-manager";
 
 import { cfgTaskBatch, cfgTaskEager } from "../task/settings";
 import { cfgTodoEager, cfgTodoEnabled, cfgTodoReminders, cfgTodoRemindersMax } from "../tools/settings";
@@ -70,7 +70,7 @@ interface PromptLine {
 /** Capabilities the todo tracker borrows from its owning session. */
 export interface TodoTrackerHost {
 	agent: Agent;
-	sessionManager: SessionManager;
+	sessionManager: SessionJournalView;
 	settings: Settings;
 	/**
 	 * The settings the declarations the requests send were written for: under a held settings change, the values the

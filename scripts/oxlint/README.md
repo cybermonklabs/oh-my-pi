@@ -5,14 +5,16 @@ text; a structural invariant of the source (which files call an API, what a call
 here instead. `oxlint .` runs these rules with the others, so `bun run lint:tools` and `bun run check:tools`
 (and CI's `check:ts`) fail on a violation, and editors with the oxc extension show it.
 
-| Path | What |
-|---|---|
-| `omp-plugin.mjs` | The plugin `.oxlintrc.json` loads (`jsPlugins`). Every `rules/<name>.mjs` is the rule `omp/<name>`; no list names it. |
-| `rules/<name>.mjs` | One rule per file. |
-| `repo-path.mjs` | `repoPath(context)`: the linted file's path from the repository root, for rules that key on it. |
-| `lib/<name>.mjs` | Helpers the rules share; the plugin loads no rule from here. `receivers.mjs` reads which expressions of a file hold an object of a type (a session manager, the IRC bus, a job manager, a job row), and which have a type it cannot read; `not-session-managers.mjs` lists the types of other files the session-manager rules read as no session manager; `key-values.mjs` reads which strings an expression may hold (a computed member's key). |
-| `fixtures/<name>/<tree>/` | Each rule's fixture trees. `oxlint .` ignores them (`ignorePatterns`). |
-| `packages/coding-agent/test/oxlint/<name>.test.ts` | Each rule's test; the helper is `packages/coding-agent/test/oxlint/oxlint.ts`. |
+| Path                                               | What                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| -------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `omp-plugin.mjs`                                   | The plugin `.oxlintrc.json` loads (`jsPlugins`). Every `rules/<name>.mjs` is the rule `omp/<name>`; no list names it.                                                                                                                                                                                                                                                                                                                                                                                    |
+| `rules/<name>.mjs`                                 | One rule per file.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `repo-path.mjs`                                    | `repoPath(context)`: the linted file's path from the repository root, for rules that key on it.                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `lib/<name>.mjs`                                   | Helpers the rules share; the plugin loads no rule from here. `receivers.mjs` reads which expressions of a file hold an object of a type (a job row for `task-job-registration`), and which have a type it cannot read; `writer-views.mjs` names the full types, the writer members the views leave out, and the private fields that hold a full type beside its view, for the session-manager, job and bus rules; `key-values.mjs` reads which strings an expression may hold (a computed member's key). |
+| `gen-writer-carriers.ts`                           | Generates `lib/writer-carriers.mjs`, the carrier table of `omp/writer-type-casts`, from the types of packages/coding-agent/src (`bun run gen:writer-carriers`). `--check` exits 1 while the table is stale; `packages/coding-agent/test/oxlint/writer-carriers.test.ts` runs it.                                                                                                                                                                                                                         |
+| `survey/<name>.mjs`                                | Plugins of their own that a generator runs over the source; they check nothing. `survey/writer-carriers.mjs` reports each interface, type alias and class of a file with the type names it names, for `gen-writer-carriers.ts`.                                                                                                                                                                                                                                                                          |
+| `fixtures/<name>/<tree>/`                          | Each rule's fixture trees. `oxlint .` ignores them (`ignorePatterns`).                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `packages/coding-agent/test/oxlint/<name>.test.ts` | Each rule's test; the helper is `packages/coding-agent/test/oxlint/oxlint.ts`.                                                                                                                                                                                                                                                                                                                                                                                                                           |
 
 ## Write a rule
 
@@ -47,7 +49,10 @@ export default {
 - oxlint gives a plugin no type information. A rule that keys a call on its receiver's type, not its name,
   reads the type from the file with `lib/receivers.mjs` (`receiverTracker`): `holds` for a receiver whose type
   names the kind anywhere, `unresolved` for one whose type the file cannot show (a rule reports a guarded call on
-  it, or lists the type in `others` with why). Its header names what it cannot see.
+  it, or lists the type in `others` with why). Its header names what it cannot see. Where `check:types` can hold
+  the invariant instead, give the code a type without the member (a view) and let the rule read only syntax: the
+  session-manager, job and bus rules read where the full type is held, cast to or made, not which receiver a call
+  has.
 - A message says which invariant broke and what to do: the person reading it has only the message.
 
 ## Test it
@@ -62,25 +67,26 @@ violations, where it expects each finding by file and line, and a clean tree, wh
   its own.
 - `packages/coding-agent/test/oxlint/<name>.test.ts`:
 
-  ```ts
-  import { describe, expect, it } from "bun:test";
-  import { lintFixture } from "./oxlint";
+   ```ts
+   import { describe, expect, it } from "bun:test";
+   import { lintFixture } from "./oxlint";
 
-  describe("omp/no-planted-call", () => {
-  	it("reports each planted violation", async () => {
-  		const findings = await lintFixture("no-planted-call", "bad");
-  		expect(findings.map(({ file, line }) => ({ file, line }))).toEqual([{ file: "packages/a/src/a.ts", line: 3 }]);
-  	});
+   describe("omp/no-planted-call", () => {
+     it("reports each planted violation", async () => {
+       const findings = await lintFixture("no-planted-call", "bad");
+       expect(findings.map(({ file, line }) => ({ file, line }))).toEqual([{ file: "packages/a/src/a.ts", line: 3 }]);
+     });
 
-  	it("reports nothing on the clean tree", async () => {
-  		expect(await lintFixture("no-planted-call", "good")).toEqual([]);
-  	});
-  });
-  ```
+     it("reports nothing on the clean tree", async () => {
+       expect(await lintFixture("no-planted-call", "good")).toEqual([]);
+     });
+   });
+   ```
 
-  `lintFixture(rule, tree, options?)` enables `omp/<rule>` alone. It throws when oxlint fails to load the
-  plugin, refuses the config, or lints fewer files than the tree holds, so an empty result means every file
-  was linted and nothing reported. `runOxlint` takes any rules, plugin and root.
+   `lintFixture(rule, tree, options?)` enables `omp/<rule>` alone. It throws when oxlint fails to load the
+   plugin, refuses the config, or lints fewer files than the tree holds, so an empty result means every file
+   was linted and nothing reported. `runOxlint` takes any rules, plugin and root.
+
 - Run it from `packages/coding-agent`: `bun test test/oxlint/<name>.test.ts`. CI runs it with the package's
   other tests.
 - Show the test can fail: weaken the rule so it misses a planted violation and watch the test go red.

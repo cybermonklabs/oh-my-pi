@@ -190,7 +190,7 @@ import type { ResolveContext } from "../internal-urls/index";
 import { modelMentionChipLabel, shiftImageMarkers } from "@oh-my-pi/pi-tui/prompt/composer-attachments";
 import { formatQueueShorthand } from "@oh-my-pi/pi-tui/prompt/queue-input";
 import { isTranscriptEntry, type SessionContext } from "../session/session-context";
-import { LeftTranscriptWriteError, type SessionManager } from "../session/session-manager";
+import { LeftTranscriptWriteError, type SessionJournalView, type SessionManager } from "../session/session-manager";
 import { journalIdentity } from "../session/session-storage";
 import { loadPinnedSessionIds } from "../session/session-pins";
 import type { RefreshSkillsOptions } from "../session/session-tools";
@@ -1521,7 +1521,7 @@ interface PendingSwitchCommit {
 export class InteractiveMode implements InteractiveModeContext {
 	#ownsStartedUi: boolean;
 	session: AgentSession;
-	sessionManager: SessionManager;
+	sessionManager: SessionJournalView;
 	settings: Settings;
 	keybindings: KeybindingsManager;
 	agent: Agent;

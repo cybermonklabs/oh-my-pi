@@ -80,7 +80,7 @@ import {
 import { buildSkillPromptMessage, type Skill } from "../extensibility/skills";
 import type { HindsightSessionStateApi } from "../hindsight/state";
 import type { LocalProtocolOptions } from "../internal-urls";
-import { IrcBus, isInstanceChangedRefusal } from "../irc/bus";
+import { ircBusReads, isInstanceChangedRefusal, wakeRelaySender } from "../irc/bus";
 import {
 	admissionOf,
 	conversationOf,
@@ -3702,7 +3702,7 @@ async function relayWakeTurnOutput(args: {
 	turnStartTime: number;
 	/**
 	 * What this turn's own runs sent `peer`, and queued for it still in delivery, to its session instance
-	 * `toInstance` when given, read in one step ({@link IrcBusApi.repliesSince}).
+	 * `toInstance` when given, read in one step ({@link IrcBusReads.repliesSince}).
 	 */
 	repliesTo: (peer: string, toInstance?: string) => TurnReplies;
 	yielded: boolean;
@@ -3730,7 +3730,8 @@ async function relayWakeTurnOutput(args: {
 	fromInstance: string | undefined;
 	deferReply: (reply: Promise<void>) => void;
 }): Promise<void> {
-	const bus = IrcBus.global();
+	const bus = ircBusReads();
+	const sendToWaker = wakeRelaySender();
 	const sources = wakeSources(args.records, args.id);
 	if (sources.length === 0) return;
 	const failed = wakeTurnFailed(args);
@@ -3761,7 +3762,7 @@ async function relayWakeTurnOutput(args: {
 		if (!body) continue;
 		/** One delivery of the relay; `sequence` is its reservation when it waited for this agent's queued replies. */
 		const deliver = (sequence?: number): Promise<IrcDeliveryReceipt> =>
-			bus.send({
+			sendToWaker({
 				from: args.id,
 				to: source.from,
 				body,
@@ -3835,7 +3836,7 @@ async function relayWakeTurnOutput(args: {
 }
 
 /**
- * What a wake turn's own runs sent a peer, and queued for it still in delivery ({@link IrcBusApi.repliesSince}).
+ * What a wake turn's own runs sent a peer, and queued for it still in delivery ({@link IrcBusReads.repliesSince}).
  * `"unchecked"`: the queue could not be read (a main thread older than this worker); a queued reply then counts as
  * no answer, and what the waker is told says it could not be checked.
  */
@@ -4321,7 +4322,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 		// before then, and the bus forgets a parked agent's marks: without the
 		// hold the relay sends a waker the answer it already has, and revives it
 		// when it is parked.
-		const bus = IrcBus.global();
+		const bus = ircBusReads();
 		const releaseSentMarks = bus.holdSentMarks(id);
 		// What this turn's own runs sent `peer`, and queued for it still in delivery, with `toInstance` to that
 		// session instance of `peer` only: one read of the bus (`repliesSince`), so a reply delivered while the

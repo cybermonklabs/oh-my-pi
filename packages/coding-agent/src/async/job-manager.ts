@@ -895,6 +895,40 @@ export interface AsyncJobManagerApi {
 	isDeliverySuperseded(jobId: string): boolean;
 }
 
+/** The members of {@link AsyncJobManagerApi} that end jobs: cancel them, or retire their registrations. */
+export type JobEnding = "cancel" | "cancelAll" | "cancelAndReapOwnerJobs" | "retireRegistrations";
+
+/**
+ * A job row as {@link AsyncJobManagerView} hands it out: the row without its `abortController`, the one field through
+ * which a reader could end the job's run. It is a type of the same row object.
+ */
+export type AsyncJobView = Omit<AsyncJob, "abortController">;
+
+/** The members of {@link AsyncJobManagerApi} that hand out job rows: the view returns them as {@link AsyncJobView}. */
+type JobRows = "getJob" | "getRunningJobs" | "getRecentJobs" | "getAllJobs" | "registerDeliverySink";
+
+/**
+ * The job manager without the members that end jobs ({@link JobEnding}), and with each row it hands out typed as
+ * {@link AsyncJobView}. It is a type of the same object, not a separate object: a holder of this type can read jobs,
+ * register them and deliver their results, but cannot end one, either through the manager or through a row's
+ * controller. The code that ends jobs holds the full {@link AsyncJobManagerApi}.
+ */
+export type AsyncJobManagerView = Omit<AsyncJobManagerApi, JobEnding | JobRows> & {
+	getJob(id: string): AsyncJobView | undefined;
+	getRunningJobs(filter?: AsyncJobFilter): AsyncJobView[];
+	getRecentJobs(limit?: number, filter?: AsyncJobFilter): AsyncJobView[];
+	getAllJobs(filter?: AsyncJobFilter): AsyncJobView[];
+	registerDeliverySink(
+		ownerId: string,
+		sink: (
+			jobId: string,
+			text: string,
+			job?: AsyncJobView,
+		) => AsyncJobDeliveryOutcome | Promise<AsyncJobDeliveryOutcome>,
+		options?: DeliverySinkOptions,
+	): () => void;
+};
+
 export class AsyncJobManager implements AsyncJobManagerApi {
 	static #instance: AsyncJobManager | undefined;
 

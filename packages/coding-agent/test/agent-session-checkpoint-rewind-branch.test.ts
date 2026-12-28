@@ -135,7 +135,7 @@ async function createHarness(
 		resolveFallbackTool?: (name: string) => AgentTool | undefined;
 		persisted?: boolean;
 	},
-): Promise<Harness & { mock: MockModel }> {
+): Promise<Harness & { mock: MockModel; sessionManager: SessionManager }> {
 	const tempDir = TempDir.createSync("@pi-checkpoint-rewind-branch-");
 	const authStorage = await AuthStorage.create(":memory:");
 	authStorage.keys.setRuntime("mock", "test-key");
@@ -192,7 +192,7 @@ async function createHarness(
 	});
 	const harness = { session, authStorage, tempDir, extraSessions: [] };
 	activeHarnesses.push(harness);
-	return { ...harness, mock };
+	return { ...harness, mock, sessionManager };
 }
 
 function messageText(message: Message): string {
@@ -355,7 +355,7 @@ describe("AgentSession checkpoint rewind branch context", () => {
 				return { content: [{ type: "text", text: "Completed work." }], details: { usage: taskUsage } };
 			},
 		};
-		const { session } = await createHarness(
+		const { session, sessionManager: manager } = await createHarness(
 			[
 				{
 					content: [{ type: "toolCall", id: "checkpoint", name: "checkpoint", arguments: { goal: "inspect" } }],
@@ -373,7 +373,6 @@ describe("AgentSession checkpoint rewind branch context", () => {
 			[checkpointTool as AgentTool, rewindTool as AgentTool, taskTool as AgentTool],
 			{ persisted: true },
 		);
-		const manager = session.sessionManager;
 		let before: UsageStatistics | undefined;
 		const branchWithSummary = manager.branchWithSummary.bind(manager);
 		const observe = vi.spyOn(manager, "branchWithSummary").mockImplementation((...args) => {
@@ -446,7 +445,7 @@ describe("AgentSession checkpoint rewind branch context", () => {
 		const harness = await createHarness([], undefined, { persisted: true }).finally(() => capture.mockRestore());
 		const { session, mock } = harness;
 		if (!boundary.onTurnEnd) throw new Error("Expected the session's turn-boundary handler");
-		const manager = session.sessionManager;
+		const manager = harness.sessionManager;
 		const now = Date.now();
 		const user: AgentMessage = { role: "user", content: "Investigate.", timestamp: now };
 		const checkpointId = manager.appendMessage(user);
@@ -975,7 +974,7 @@ describe("AgentSession checkpoint rewind branch context", () => {
 		});
 		const reloadedSession = new AgentSession({
 			agent: reloadedAgent,
-			sessionManager: harness.session.sessionManager,
+			sessionManager: harness.sessionManager,
 			settings: reloadedSettings,
 			modelRegistry: new ModelRegistry(
 				harness.authStorage,
@@ -1098,7 +1097,7 @@ describe("AgentSession checkpoint rewind branch context", () => {
 				entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolName === "checkpoint",
 		);
 		if (!checkpointEntry) throw new Error("Expected checkpoint tool result entry");
-		harness.session.sessionManager.branch(checkpointEntry.id);
+		harness.sessionManager.branch(checkpointEntry.id);
 
 		const reloadedMock = createMockModel({ responses: [] });
 		const reloadedSettings = Settings.isolated({
@@ -1123,7 +1122,7 @@ describe("AgentSession checkpoint rewind branch context", () => {
 		});
 		const reloadedSession = new AgentSession({
 			agent: reloadedAgent,
-			sessionManager: harness.session.sessionManager,
+			sessionManager: harness.sessionManager,
 			settings: reloadedSettings,
 			modelRegistry: new ModelRegistry(
 				harness.authStorage,
@@ -1232,7 +1231,7 @@ describe("AgentSession checkpoint rewind branch context", () => {
 			return details?.xdev?.tool === "checkpoint";
 		});
 		if (!checkpointEntry) throw new Error("Expected xdev checkpoint tool result entry");
-		harness.session.sessionManager.branch(checkpointEntry.id);
+		harness.sessionManager.branch(checkpointEntry.id);
 
 		const reloadedMock = createMockModel({ responses: [] });
 		const reloadedSettings = Settings.isolated({
@@ -1257,7 +1256,7 @@ describe("AgentSession checkpoint rewind branch context", () => {
 		});
 		const reloadedSession = new AgentSession({
 			agent: reloadedAgent,
-			sessionManager: harness.session.sessionManager,
+			sessionManager: harness.sessionManager,
 			settings: reloadedSettings,
 			modelRegistry: new ModelRegistry(
 				harness.authStorage,

@@ -1,29 +1,48 @@
-import type { SessionManager } from "./session-manager";
+import type { SessionJournalView, SessionManager } from "./session-manager";
 import { TurnRecovery } from "./turn-recovery";
 
 interface AssistantMessage {
 	role: "assistant";
 }
 
-// Each member that moves the active leaf is in the census, and each delegate still hands its movers on.
+interface BashRunner {
+	withBranchTransition(operation: () => void): void;
+}
+
+// Each member that moves the active leaf is in the census, and each delegate still hands its movers on. The moves go
+// through the writer field `#journal`; the view `sessionManager` moves nothing.
 export class AgentSession {
 	readonly #recovery: TurnRecovery;
+	readonly #journal: SessionManager;
+	readonly #bash: BashRunner;
+	readonly #writeJournals = new Map<string, WeakRef<WriteJournal>>();
 
-	constructor(readonly sessionManager: SessionManager) {
-		this.#recovery = new TurnRecovery({
-			sessionManager,
-			discardAssistantTurn: (message: AssistantMessage) => this.#recovery.discardAssistantTurn(message),
-			dropPersistedAssistantTurn: (message: AssistantMessage) => this.#recovery.dropPersistedAssistantTurn(message),
-			dropPersistedAssistantTurnDurably: (message: AssistantMessage) =>
-				this.#recovery.dropPersistedAssistantTurnDurably(message),
-		});
+	constructor(
+		readonly sessionManager: SessionJournalView,
+		journal: SessionManager,
+		bash: BashRunner,
+	) {
+		this.#journal = journal;
+		this.#bash = bash;
+		this.#recovery = new TurnRecovery(
+			{
+				sessionManager,
+				discardAssistantTurn: (message: AssistantMessage) => this.#recovery.discardAssistantTurn(message),
+				dropPersistedAssistantTurn: (message: AssistantMessage) =>
+					this.#recovery.dropPersistedAssistantTurn(message),
+				dropPersistedAssistantTurnDurably: (message: AssistantMessage) =>
+					this.#recovery.dropPersistedAssistantTurnDurably(message),
+				withBashBranchTransition: operation => this.#bash.withBranchTransition(operation),
+			},
+			this.#journal,
+		);
 	}
 
 	async #navigateTreeInScope(targetId: string | null, summary: string | undefined): Promise<void> {
-		if (summary !== undefined) this.sessionManager.branchWithSummary(targetId, summary);
-		else if (targetId === null) this.sessionManager.resetLeaf();
-		else this.sessionManager.branch(targetId);
-		this.sessionManager.appendMessageToBranch({ role: "toolResult" }, targetId, { preserveActiveLeaf: false });
+		if (summary !== undefined) this.#journal.branchWithSummary(targetId, summary);
+		else if (targetId === null) this.#journal.resetLeaf();
+		else this.#journal.branch(targetId);
+		this.#journal.appendMessageToBranch({ role: "toolResult" }, targetId, { preserveActiveLeaf: false });
 	}
 
 	navigateTree(targetId: string): Promise<void> {
@@ -31,12 +50,18 @@ export class AgentSession {
 	}
 
 	async #applyRewind(checkpointId: string | null, report: string): Promise<void> {
-		this.sessionManager.branchWithSummary(checkpointId, report);
-		this.sessionManager.appendEntryCopies([]);
+		this.#bash.withBranchTransition(() => {
+			this.#journal.branchWithSummary(checkpointId, report);
+		});
+		this.#appendRetainedMessage({ role: "assistant" });
+	}
+
+	#appendRetainedMessage(message: AssistantMessage): void {
+		this.#journal.appendEntryCopies([message]);
 	}
 
 	async #branchIntoNewSession(leafId: string): Promise<void> {
-		this.sessionManager.createBranchedSession(leafId);
+		this.#journal.createBranchedSession(leafId);
 	}
 
 	branch(entryId: string): Promise<void> {
@@ -44,19 +69,23 @@ export class AgentSession {
 	}
 
 	async #branchFromBtw(leafId: string): Promise<void> {
-		this.sessionManager.createBranchedSession(leafId);
+		this.#journal.createBranchedSession(leafId);
 	}
 
 	async #fork(): Promise<void> {
-		await this.sessionManager.fork();
+		await this.#journal.fork();
 	}
 
 	#persistRebuiltEvalStateContext(persistedId: string | undefined): void {
-		if (persistedId) this.sessionManager.branch(persistedId);
+		if (persistedId) this.#journal.branch(persistedId);
 	}
 
-	#holdConversation(snapshot: unknown): () => void {
-		return () => this.sessionManager.restoreState(snapshot);
+	#putBackConversation(snapshot: unknown): void {
+		this.#journal.restoreState(snapshot);
+	}
+
+	async rollBackMove(snapshot: unknown): Promise<void> {
+		await this.#journal.rollbackMove(snapshot);
 	}
 
 	#createCommandContext(): { branch(id: string): Promise<void>; navigateTree(id: string): Promise<void> } {
@@ -71,4 +100,34 @@ export class AgentSession {
 		manager.appendMessageToBranch({ role: "assistant" }, leaf);
 		manager.appendMessageToBranch({ role: "assistant" }, leaf, { preserveActiveLeaf: true });
 	}
+
+	// No leaf move: `branch` is a move only on a writer field, so this write journal's `branch` is no move.
+	#messageWriteOrigin(): WriteJournal["branch"] {
+		let journal = this.#writeJournals.get("key")?.deref();
+		if (!journal) {
+			journal = {};
+			this.#writeJournals.set("key", new WeakRef(journal));
+		}
+		if (journal.branch?.version !== 1) journal.branch = { version: 1 };
+		return journal.branch;
+	}
+
+	// No leaf move: the shell's own `branch`.
+	#shellBranch(shell: { branch(): void }): void {
+		shell.branch();
+	}
+}
+
+interface WriteJournal {
+	branch?: { version: number };
+}
+
+// A helper whose parameter `journal` is a part of the session manager: it reads the leaf only.
+export function leafOf(journal: Pick<SessionManager, "branch" | "getLeafId">): string | null {
+	return journal.getLeafId();
+}
+
+// The version of the branch an origin was written on: a property, not a call.
+export function branchVersion(origin: { branch: { version: number } }): number {
+	return origin.branch.version;
 }
