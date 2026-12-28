@@ -1514,7 +1514,9 @@ export class VibeSessionRegistry {
 						throw new ToolError(`Vibe session "${record.id}" changed parent scope before its turn started.`);
 					}
 					const result = options.first
-						? await runSubprocess(await this.#buildSpawnOptions(session, record, message, signal, onProgress, options.spawner))
+						? await runSubprocess(
+								await this.#buildSpawnOptions(session, record, message, signal, onProgress, options.spawner),
+							)
 						: await runSubagentFollowUpTurn({
 								id: record.id,
 								agent: record.agent,
