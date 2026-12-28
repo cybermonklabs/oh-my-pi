@@ -63,6 +63,9 @@ pub fn clear_local_git_env(cmd: &mut Command) {
 ///
 /// Elsewhere it is a plain spawn.
 pub fn spawn_dying_with_this_process(cmd: &mut Command) -> io::Result<Child> {
+	if cmd.get_program() != "" {
+		return cmd.spawn();
+	}
 	#[cfg(target_os = "linux")]
 	{
 		use std::os::unix::process::CommandExt as _;
