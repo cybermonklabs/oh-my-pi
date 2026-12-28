@@ -894,9 +894,10 @@ fn git_configs() -> GitConfigs {
 	GitConfigs { configs, home, fallback: config_home.map(|d| d.join("git/ignore")) }
 }
 
-/// Finds the configured global excludes file, reading configs in precedence
-/// order via `read`. The first match wins; `None` lets the search continue
-/// past a missing config, while an error stops it without reading any more.
+/// Finds the configured global excludes file.
+///
+/// Reads configs in precedence order via `read`. A missing config continues
+/// the search, and an error stops it.
 pub fn git_excludes_path_with(
 	mut read: impl FnMut(&Path) -> std::io::Result<Option<Vec<u8>>>,
 ) -> std::io::Result<Option<PathBuf>> {

@@ -731,7 +731,7 @@ impl DirHandle {
 	/// Apply a facade's host read and mutation checks to this native handle
 	/// and its descendants for walk-relative regular-file operations on Linux.
 	/// Provider handles already use the facade that opened them.
-	pub fn with_native_guards(mut self, fs: &Fs) -> Self {
+	pub const fn with_native_guards(mut self, fs: &Fs) -> Self {
 		if let DirRepr::Host { scope, .. } = &mut self.repr {
 			scope.reads = fs.native_reads();
 			scope.mutations = fs.native_mutations();

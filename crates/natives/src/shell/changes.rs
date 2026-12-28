@@ -270,10 +270,12 @@ impl Policy {
 	/// clone, checkout, switch, reset, merge, pull) did to `path`; see
 	/// [`GitRepo::checked_out`]. A failed probe counts as an edit.
 	fn checked_out(&self, path: &Path, before: Option<&[u8]>, after: Option<&[u8]>) -> bool {
-		// gitoxide opens repository data internally. While legacy SQLite locks
-		// are possible, treat that optional comparison like an unreadable
-		// repository instead of letting an unguarded read release a lock.
-		if sqlite_read_guard_needed() {
+		// A shell or touch broker may never enter the CLI's shim setup.
+		// gitoxide opens repository files internally, so skip the comparison
+		// if a locally open SQLite inode can still use process-owned locks.
+		if sqlite_read_guard_needed()
+			&& (!crate::held_files::ensure_sqlite_ofd_locks() || sqlite_read_guard_needed())
+		{
 			return false;
 		}
 		// A deletion may have taken the directory with it; discovery walks up.

@@ -7,7 +7,8 @@ export class SqliteLockProtectionError extends Error {}
 
 /** Protect a Bun SQL SQLite connection before its constructor can open the file. */
 export function requireSqliteLocksForDsn(dsn: string): void {
-	if (dsn === ":memory:" || /^(?:sqlite|file):/i.test(dsn)) requireSqliteLocks("session storage");
+	const url = dsn.trim();
+	if (url === ":memory:" || /^(?:sqlite|file):/i.test(url)) requireSqliteLocks("session storage");
 }
 
 function requireSqliteLocks(filename: string): void {

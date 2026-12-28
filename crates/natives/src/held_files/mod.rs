@@ -53,6 +53,7 @@ pub struct HeldFileMutation {
 }
 
 /// Classifies a SQLite file open in this process or held with locks by a peer.
+///
 /// Also reports other record-locked files held in this process.
 /// For mutation checks, also reports WAL and rollback-journal paths whose
 /// SQLite sibling files are held.
@@ -664,6 +665,8 @@ mod linux {
 			if raw_read && super::ofd_locks::has_managed_locks(inode) {
 				return Ok(None);
 			}
+			// Older gVisor reports no identifying release suffix and takes the
+			// native path.
 			if !raw_read && target.nlink() > 1 && !header_checked && omp_vfs::on_gvisor() {
 				return Err(io::ErrorKind::PermissionDenied.into());
 			}

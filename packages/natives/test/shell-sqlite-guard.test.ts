@@ -1,7 +1,8 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
+import { constants } from "node:fs";
 import { watch } from "node:fs";
-import { chmod, link, lstat, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, link, lstat, mkdir, mkdtemp, open, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { release, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { observeLinuxRecordLocks } from "../../coding-agent/test/fixtures/linux-record-locks";
@@ -182,6 +183,68 @@ test.skipIf(process.platform !== "linux")(
 		}
 	},
 	75_000,
+);
+
+async function truncateAfterFifo(cwd: string) {
+	let output = "";
+	const { exitCode } = await shell().run(
+		{
+			command: '/bin/mkfifo start && { /bin/true < start > store-wal & job=$!; : > start; wait "$job"; }',
+			cwd,
+			timeoutMs: 30_000,
+		},
+		(_error, chunk) => {
+			output += chunk;
+		},
+	);
+	return { exitCode, output };
+}
+
+test.skipIf(process.platform !== "linux" || process.getuid?.() === 0)(
+	"deferred redirection opens a FIFO despite an unreadable sibling",
+	async () => {
+		const cwd = await mkdtemp(join(tmpdir(), "pi-shell-wal-fifo-"));
+		try {
+			const sibling = join(cwd, "store");
+			await writeFile(sibling, "plain sibling", { mode: 0o000 });
+			await expect(readFile(sibling)).rejects.toHaveProperty("code", "EACCES");
+			const pipe = join(cwd, "store-wal");
+			const mkfifo = Bun.spawnSync(["/bin/mkfifo", pipe]);
+			expect(mkfifo.exitCode, mkfifo.stderr.toString()).toBe(0);
+			await using reader = await open(pipe, constants.O_RDWR | constants.O_NONBLOCK);
+			expect((await reader.stat()).isFIFO()).toBe(true);
+			const { exitCode, output } = await truncateAfterFifo(cwd);
+			expect(exitCode, output).toBe(0);
+		} finally {
+			await rm(cwd, { recursive: true, force: true });
+		}
+	},
+);
+
+test.skipIf(process.platform !== "linux" || process.getuid?.() === 0)(
+	"deferred WAL truncation refuses a database sibling that cannot be reserved",
+	async () => {
+		const cwd = await mkdtemp(join(tmpdir(), "pi-shell-read-only-sibling-"));
+		try {
+			const sibling = join(cwd, "store");
+			{
+				using db = new Database(sibling);
+				db.run("CREATE TABLE entries (value TEXT)");
+			}
+			await chmod(sibling, 0o400);
+			await expect(open(sibling, "r+")).rejects.toHaveProperty("code", "EACCES");
+			const wal = join(cwd, "store-wal");
+			await writeFile(wal, "existing write-ahead log");
+			const before = await readFile(wal);
+			expect(await observeLinuxRecordLocks(sibling)).toEqual([]);
+			const { exitCode, output } = await truncateAfterFifo(cwd);
+			expect(exitCode, output).toBe(1);
+			expect(output).toContain("Device or resource busy");
+			expect(await readFile(wal)).toEqual(before);
+		} finally {
+			await rm(cwd, { recursive: true, force: true });
+		}
+	},
 );
 
 // gVisor can miss a peer's record lock through a different hard link.

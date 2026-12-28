@@ -2361,16 +2361,15 @@ fn fork_redirs(
 			for step in &steps {
 				match step {
 					ChildStep::Open { fds, path, flags, mode, diag } => {
-						let result = match child_open {
-							Some(open) => open(path, *flags, (*mode).into()),
-							None => {
-								let fd = libc::open(path.as_ptr(), *flags, libc::c_uint::from(*mode));
-								if fd < 0 {
-									Err(io::Error::last_os_error())
-								} else {
-									Ok(fd)
-								}
-							},
+						let result = if let Some(open) = child_open {
+							open(path, *flags, libc::c_uint::from(*mode))
+						} else {
+							let fd = libc::open(path.as_ptr(), *flags, libc::c_uint::from(*mode));
+							if fd < 0 {
+								Err(io::Error::last_os_error())
+							} else {
+								Ok(fd)
+							}
 						};
 						let fd = match result {
 							Ok(fd) => fd,

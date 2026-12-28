@@ -141,7 +141,21 @@ fn existing_descriptors() -> std::io::Result<HashMap<c_int, Inode>> {
 		let fd = fd?;
 		match fd_stat(fd) {
 			Ok(stat) if stat.st_mode & libc::S_IFMT == libc::S_IFREG => {
-				descriptors.insert(fd, Inode { dev: stat.st_dev, ino: stat.st_ino });
+				// SQLite needs a readable descriptor even for a connection that
+				// writes. Write-only logs and O_PATH handles cannot be legacy
+				// connections. SAFETY: F_GETFL reads flags without accessing or
+				// closing the descriptor.
+				let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+				if flags < 0 {
+					let error = std::io::Error::last_os_error();
+					if error.raw_os_error() == Some(libc::EBADF) {
+						continue;
+					}
+					return Err(error);
+				}
+				if flags & libc::O_PATH == 0 && flags & libc::O_ACCMODE != libc::O_WRONLY {
+					descriptors.insert(fd, Inode { dev: stat.st_dev, ino: stat.st_ino });
+				}
 			},
 			Ok(_) => {},
 			Err(error) if error.raw_os_error() == Some(libc::EBADF) => {},
@@ -739,6 +753,19 @@ mod tests {
 		let found = find_table_in(&executable_segments())
 			.expect("table in a writable segment of the executable");
 		assert_eq!(found.as_ptr(), TABLE.0.as_ptr());
+	}
+
+	#[test]
+	fn legacy_descriptor_inventory_keeps_the_reader_and_ignores_the_write_only_log() {
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("log");
+		let log = File::create(&path).unwrap();
+		let reader = File::open(&path).unwrap();
+
+		let descriptors = existing_descriptors().unwrap();
+
+		assert!(descriptors.contains_key(&reader.as_raw_fd()));
+		assert!(!descriptors.contains_key(&log.as_raw_fd()));
 	}
 
 	/// SQLite's syscalls, as they are before [`install`] replaces them.
