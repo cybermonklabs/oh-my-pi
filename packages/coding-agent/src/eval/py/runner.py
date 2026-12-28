@@ -40,7 +40,8 @@ from __future__ import annotations
 # before Python's own startup (`site`, `sitecustomize`). Set them here too, best
 # effort, where that launcher could not run. Children inherit them; the host keeps
 # its own. Linux keeps a nice value per thread, and a thread starts with its
-# creator's: set each listed thread until the list names none not yet set.
+# creator's: set each listed thread, and read the list once more for those started
+# meanwhile, 500 in all.
 try:
     with open("/proc/self/oom_score_adj", "w") as _oom_score_adj:
         _oom_score_adj.write("1000")
@@ -50,13 +51,10 @@ try:
     import os as _os
 
     _tasks_set: set[str] = set()
-    while True:
-        _tasks_fresh = [
-            _task for _task in _os.listdir("/proc/self/task") if _task not in _tasks_set
-        ]
-        if not _tasks_fresh:
-            break
-        for _task in _tasks_fresh:
+    for _pass in range(2):
+        for _task in _os.listdir("/proc/self/task"):
+            if _task in _tasks_set or len(_tasks_set) == 500:
+                continue
             _tasks_set.add(_task)
             try:
                 _os.setpriority(_os.PRIO_PROCESS, int(_task), 19)
