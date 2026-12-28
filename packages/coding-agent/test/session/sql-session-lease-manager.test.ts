@@ -29,6 +29,7 @@ import {
 import {
 	defaultSessionStorage,
 	isSessionStoreOutage,
+	SessionLeaseLostError,
 	SessionWriteConflictError,
 	setDefaultSessionStorage,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -915,7 +916,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					const before = await db.row(file);
 
 					proxy.freeze();
-					await db.ageLease(ID, SHORT.expiryMs + 60_000);
+					await db.ageLease(ID, SHORT.expiryMs + 1);
 					const next = await db.open({ lease: SHORT });
 					// A heartbeat sent before the proxy froze may land after aging; the claimant must wait for that lease too.
 					const releaseNext = await next.acquireSessionClaim?.(ID, file, { waitMs: ROW_GUARD_MS });
@@ -942,7 +943,10 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			"moves off without a write as soon as a heartbeat finds another holder",
 			async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
-				const storage = await db.open({ lease: SHORT });
+				// PostgreSQL ends a write that stands idle for the expiry less two heartbeats, and the store tries it once
+				// more: under SHORT that is 2 s, so a machine that stalls twice in one write fails a correct store.
+				const lease = { expiryMs: HELD_LEASE.expiryMs, heartbeatMs: SHORT.heartbeatMs };
+				const storage = await db.open({ lease });
 				const file = sessionFile(db);
 				await storage.writeText(file, transcript(ID, "before"));
 				const { manager, notices } = await resume(storage, file);
@@ -973,7 +977,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 
 					// Aging drives database expiry; B can then resume X while A remains stalled.
 					proxy.freeze();
-					await db.ageLease(ID, SHORT.expiryMs + 60_000);
+					await db.ageLease(ID, SHORT.expiryMs + 1);
 					manager.appendMessage(userTurn("A's entry from the pause"));
 					// A heartbeat sent before the proxy froze may land after aging; B must wait for that lease too.
 					const b = await resume(await db.open({ lease: SHORT }), file, { waitMs: ROW_GUARD_MS });
@@ -1072,19 +1076,25 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			"writes an entry the fence refused in a sibling, and nothing more in the session taken over",
 			async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
-				const storage = await db.open({ lease: STILL });
+				const storage = await db.open({ lease: HELD_LEASE });
 				const file = sessionFile(db);
 				await storage.writeText(file, transcript(ID, "before"));
 				const { manager, notices } = await resume(storage, file);
+				// The store forgets a claim once nobody holds it, and the manager gives its own up as it moves.
+				const share = await storage.acquireSessionClaim?.(ID, file);
+				expect(share).toBeFunction();
 				manager.appendMessage(userTurn("kept in the session"));
 				await manager.flush();
 				const before = await db.row(file);
-				await db.ageLease(ID, STILL.expiryMs + 60_000);
-				const next = await db.open({ lease: STILL });
+				await db.ageLease(ID, HELD_LEASE.expiryMs + 60_000);
+				const next = await db.open({ lease: HELD_LEASE });
 				const releaseNext = await next.acquireSessionClaim?.(ID, file);
 				expect(releaseNext).toBeFunction();
 
 				manager.appendMessage(userTurn("refused by the fence"));
+				expect(await rejection(storage.confirmWrites(file))).toBeInstanceOf(SessionLeaseLostError);
+				// Under HELD_LEASE no heartbeat comes within the case, so the refusal alone can have marked the claim lost.
+				expect(storage.sessionClaimLost?.(ID)).toBe(true);
 				await until(() => manager.getSessionId() !== ID, ROW_GUARD_MS);
 				await manager.flush();
 
@@ -1105,6 +1115,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				});
 				expect(await db.row(file)).toEqual(before);
 				await manager.close();
+				share?.();
 				releaseNext?.();
 			},
 			ROW_GUARD_MS,
@@ -1227,6 +1238,57 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					after: true,
 				});
 				await manager.close();
+			},
+			ROW_GUARD_MS,
+		);
+
+		// The other end of that wait: if this regresses, a switch that was refused takes the held session's id, and two
+		// processes write one session.
+		it(
+			"lands a switch in a sibling when the holder keeps the session past its wait, and leaves that session alone",
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const storage = await db.open({ lease: HELD_LEASE });
+				const file = sessionFile(db);
+				await storage.writeText(file, transcript(ID, "held elsewhere"));
+				await storage.drain();
+				// Its lease outlives the case, so only the switch's own wait can end.
+				const holder = await db.open({ lease: HELD_LEASE });
+				const releaseHolder = await holder.acquireSessionClaim?.(ID, file);
+				expect(releaseHolder).toBeFunction();
+				const before = { row: await db.row(file), holder: (await db.leases(ID))[0]?.holder };
+				const manager = SessionManager.create(db.dir.path(), path.dirname(file), storage);
+
+				// On a clock that only the waits move, the switch asks for its whole wait however slow the machine is.
+				let clock = Math.trunc(performance.now());
+				let waitedMs = 0;
+				const now = spyOn(performance, "now").mockImplementation(() => clock);
+				const sleep = spyOn(Bun, "sleep").mockImplementation(async ms => {
+					waitedMs += Number(ms);
+					clock += Number(ms);
+				});
+				try {
+					await manager.setSessionFile(file, { claim: { waitMs: 1500 } });
+				} finally {
+					sleep.mockRestore();
+					now.mockRestore();
+				}
+				// The id is read before any write: a write would meet the holder's lease and move the manager off by itself.
+				expect({ waitedMs, landedOnHeld: manager.getSessionId() === ID }).toEqual({
+					waitedMs: 1500,
+					landedOnHeld: false,
+				});
+				manager.appendMessage(userTurn("after the refused switch"));
+				await manager.flush();
+
+				const sibling = (await db.row(manager.getSessionFile() ?? ""))?.content ?? "";
+				expect([sibling.includes("held elsewhere"), sibling.includes("after the refused switch")]).toEqual([
+					true,
+					true,
+				]);
+				expect({ row: await db.row(file), holder: (await db.leases(ID))[0]?.holder }).toEqual(before);
+				await manager.close();
+				releaseHolder?.();
 			},
 			ROW_GUARD_MS,
 		);

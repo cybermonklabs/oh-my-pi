@@ -913,12 +913,6 @@ export interface LeaseProcessConfig {
 	durable?: boolean;
 	/** Child-local killed-holder transition: keep the caller's wait, then age by `ms` after its real wait callback. */
 	ageLeaseOnWait?: { adapter: "postgres" | "mysql"; ms: number };
-	/**
-	 * The wait of each claim whose caller asked for one, in place of the caller's. A case sets it to its own limit when
-	 * no claim may wait and a waiting one would say nothing: the limit starts before the claim's wait and is no longer
-	 * than it, so a claim that waited ends the case at the limit, never by its success.
-	 */
-	claimWaitMs?: number;
 }
 
 /** What a {@link LeaseProcess} answers each command with. */
@@ -944,6 +938,11 @@ export interface LeaseProcessReport {
 	sessionDir?: string;
 	/** Milliseconds the command took. */
 	elapsedMs?: number;
+	/**
+	 * The delays a `resume` asked `Bun.sleep` for until its session was open, added up: how long it meant to wait, on any
+	 * machine. A wait of another kind is not in it.
+	 */
+	waitedMs?: number;
 	/** What the command wrote to stderr. */
 	stderr?: string;
 	error?: string;
@@ -1034,6 +1033,14 @@ export class LeaseProcess implements AsyncDisposable {
 	async stderr(): Promise<string> {
 		await this.#stderrEnded;
 		return this.#stderrText;
+	}
+
+	/** The delays the process asked `Bun.sleep` for from its last command until it exited, added up. */
+	async waitedMs(): Promise<number> {
+		const stderr = await this.stderr();
+		const waited = /^waited ([\d.]+) ms$/m.exec(stderr);
+		if (!waited) throw new Error(`The lease process ended without the line that tells its waits: ${stderr}`);
+		return Number(waited[1]);
 	}
 
 	/**

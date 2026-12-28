@@ -91,9 +91,21 @@ function liveHolder(config: LeaseProcessConfig): LeaseProcessConfig {
 	return { ...config, lease: HELD_LEASE };
 }
 
+/** Above the 2 s for which a stop looks up who holds its session, and far below a lease's expiry. */
+const STOP_WAIT_MS = 5000;
+
 /** The exit code of `process` when it exits within `ms`, else `undefined`: for a check that it still runs. */
 async function exitOf(process: LeaseProcess, ms: number): Promise<number | undefined> {
 	return Promise.race([process.exited, Bun.sleep(ms).then(() => undefined)]);
+}
+
+/**
+ * The exit code of `process`, once `answer`, what its last command gave, names `stop`. The answer comes first: a process
+ * that answered without stopping may never exit.
+ */
+async function exitAfterStop(process: LeaseProcess, answer: string, stop: string): Promise<number> {
+	expect(answer).toContain(stop);
+	return process.exited;
 }
 
 /** Kill `child` if it still runs, and wait for it to exit. */
@@ -271,10 +283,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				expect((await holder.run({ op: "hold", file: session.file, sessionDir: session.dir })).sessionId).toBe(ID);
 				const held = await db.row(session.file);
 
-				const second = await LeaseProcess.start(
-					{ ...liveHolder(session.config), ...(adapter === "sqlite" ? { claimWaitMs: ROW_GUARD_MS } : {}) },
-					db.dir.join("second"),
-				);
+				const second = await LeaseProcess.start(liveHolder(session.config), db.dir.join("second"));
 				const resumed = await second.run(resumeById(session, { turns: 2 }));
 				await second[Symbol.asyncDispose]();
 
@@ -295,9 +304,9 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				expect({ parentSession, continuationOf }).toEqual({ parentSession: ID, continuationOf: undefined });
 				expect((await db.paths()).filter(file => file.endsWith(".continuation"))).toEqual([]);
 				if (adapter === "sqlite") {
-					// A held OS lock always means a live holder. A claim that waited for it as long as its caller allows would run
-					// into the case limit (`claimWaitMs`).
+					// A held OS lock always means a live holder, so neither the claim nor the resume waits for it to go.
 					expect(resumed.stderr).not.toContain("held by another omp process");
+					expect(resumed.waitedMs).toBeLessThan(5000);
 				} else {
 					expect(resumed.elapsedMs).toBeGreaterThanOrEqual(RESUME_WAIT_MS - 1000);
 					expect(resumed.stderr).toContain(`Session ${ID} is held by another omp process (host `);
@@ -321,7 +330,7 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				await using second = await LeaseProcess.start(
 					{
 						...config,
-						...(adapter === "sqlite" ? {} : { ageLeaseOnWait: { adapter, ms: HELD_LEASE.expiryMs + 60_000 } }),
+						...(adapter === "sqlite" ? {} : { ageLeaseOnWait: { adapter, ms: HELD_LEASE.expiryMs + 1 } }),
 					},
 					db.dir.join("second"),
 				);
@@ -554,18 +563,13 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					EXCLUSIVE,
 				);
 				const failure = await resumed.run(resumeById(session)).then(
-					opened => `opened ${opened.sessionId}`,
+					opened => `opened ${opened.sessionId} ${opened.error ?? ""}`,
 					(err: unknown) => String(err),
 				);
-				const exitCode = await resumed.exited;
 
-				expect({
-					exitCode,
-					reason: failure.includes(
-						`Session ${ID} stops (open-elsewhere): another omp process holds its lease (host `,
-					),
-					pid: failure.includes(`pid ${holder.pid})`),
-				}).toEqual({ exitCode: 1, reason: true, pid: true });
+				expect(failure).toContain(`pid ${holder.pid})`);
+				const stop = `Session ${ID} stops (open-elsewhere): another omp process holds its lease (host `;
+				expect(await exitAfterStop(resumed, failure, stop)).toBe(1);
 				expect(await db.paths()).toEqual(before);
 			},
 			ROW_GUARD_MS,
@@ -777,13 +781,18 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				);
 
 				await using resumed = await LeaseProcess.start(session.config, db.dir.join("resumed"), EXCLUSIVE);
-				const opened = await resumed
-					.run(resumeById(session))
-					.catch((err: unknown) => ({ error: String(err), sessionId: undefined, stderr: undefined }));
+				const opened = await resumed.run(resumeById(session)).catch((err: unknown) => ({
+					error: String(err),
+					sessionId: undefined,
+					stderr: undefined,
+					waitedMs: undefined,
+				}));
 
 				expect({ error: opened.error, sessionId: opened.sessionId }).toEqual({ error: undefined, sessionId: ID });
 				// A claim that starts to wait for the holder says so.
 				expect(opened.stderr).not.toContain("held by another omp process");
+				// One that waits in silence shows here. The first claim takes the row, and nobody else holds a lock on it.
+				expect(opened.waitedMs).toBe(0);
 				expect((await db.leases(ID)).map(lease => lease.pid)).toEqual([resumed.pid]);
 				expect(await exitOf(resumed, 1000)).toBeUndefined();
 			},
@@ -845,12 +854,9 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 						done => `appended ${done.sessionId} ${done.error ?? ""}`,
 						(err: unknown) => String(err),
 					);
-					const exitCode = await resumed.exited;
 
-					expect({ exitCode, reason: failure.includes(`Session ${ID} stops (contested)`) }).toEqual({
-						exitCode: 1,
-						reason: true,
-					});
+					expect(await exitAfterStop(resumed, failure, `Session ${ID} stops (contested)`)).toBe(1);
+					expect(await resumed.waitedMs()).toBeLessThan(STOP_WAIT_MS);
 					expect(await db.paths()).toEqual([session.file]);
 				},
 				ROW_GUARD_MS,
@@ -872,12 +878,9 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 						done => `appended ${done.sessionId} ${done.error ?? ""}`,
 						(err: unknown) => String(err),
 					);
-					const exitCode = await resumed.exited;
 
-					expect({ exitCode, reason: failure.includes(`Session ${ID} stops (replaced)`) }).toEqual({
-						exitCode: 1,
-						reason: true,
-					});
+					expect(await exitAfterStop(resumed, failure, `Session ${ID} stops (replaced)`)).toBe(1);
+					expect(await resumed.waitedMs()).toBeLessThan(STOP_WAIT_MS);
 					expect(await db.paths()).toEqual([session.file]);
 					expect((await db.row(session.file))?.content).toBe(replacement);
 				},
@@ -910,12 +913,9 @@ describe("omp --resume <id> under OMP_SESSION_EXCLUSIVE=1 on file storage", () =
 				done => `rewrote ${done.sessionId} ${done.error ?? ""}`,
 				(err: unknown) => String(err),
 			);
-			const exitCode = await resumed.exited;
 
-			expect({ exitCode, reason: failure.includes(`Session ${ID} stops (contested)`) }).toEqual({
-				exitCode: 1,
-				reason: true,
-			});
+			expect(await exitAfterStop(resumed, failure, `Session ${ID} stops (contested)`)).toBe(1);
+			expect(await resumed.waitedMs()).toBeLessThan(STOP_WAIT_MS);
 			expect(fs.readdirSync(session.dir).filter(name => name.endsWith(".jsonl"))).toEqual([
 				path.basename(session.file),
 			]);
@@ -938,12 +938,9 @@ describe("omp --resume <id> under OMP_SESSION_EXCLUSIVE=1 on file storage", () =
 				done => `rewrote ${done.sessionId} ${done.error ?? ""}`,
 				(err: unknown) => String(err),
 			);
-			const exitCode = await resumed.exited;
 
-			expect({ exitCode, reason: failure.includes(`Session ${ID} stops (replaced)`) }).toEqual({
-				exitCode: 1,
-				reason: true,
-			});
+			expect(await exitAfterStop(resumed, failure, `Session ${ID} stops (replaced)`)).toBe(1);
+			expect(await resumed.waitedMs()).toBeLessThan(STOP_WAIT_MS);
 			expect(fs.readdirSync(session.dir).filter(name => name.endsWith(".jsonl"))).toEqual([
 				path.basename(session.file),
 			]);
@@ -1025,15 +1022,11 @@ describe("omp --resume <id> under OMP_SESSION_EXCLUSIVE=1 on file storage", () =
 				done => `resumed ${done.sessionId} ${done.error ?? ""}`,
 				(err: unknown) => String(err),
 			);
-			const exitCode = await resumed.exited;
-			const elapsedMs = performance.now() - started;
 
-			expect({
-				exitCode,
-				waited: failure.includes(WAIT_LINE),
-				stopped: failure.includes(`Session ${ID} stops (open-elsewhere): another omp process holds it.`),
-				waitedOut: elapsedMs >= RESUME_WAIT_MS,
-			}).toEqual({ exitCode: 1, waited: true, stopped: true, waitedOut: true });
+			expect(failure).toContain(WAIT_LINE);
+			const stop = `Session ${ID} stops (open-elsewhere): another omp process holds it.`;
+			expect(await exitAfterStop(resumed, failure, stop)).toBe(1);
+			expect(performance.now() - started).toBeGreaterThanOrEqual(RESUME_WAIT_MS);
 			expect(fs.readdirSync(session.dir).filter(name => name.endsWith(".jsonl"))).toEqual([
 				path.basename(session.file),
 			]);

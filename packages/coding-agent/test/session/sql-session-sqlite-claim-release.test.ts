@@ -67,7 +67,8 @@ describe("SqlSessionStorage SQLite session claims", () => {
 	});
 
 	// If this regresses, an open that meets a holder letting the session go gives up before that
-	// holder could finish, and the session moves to a sibling with a new id.
+	// holder could finish, and the session moves to a sibling with a new id. Or an open of a session that
+	// another process keeps stands still for seconds before it moves off.
 	it("refuses a session whose lock stays held, and not before the window has passed", async () => {
 		await using db = await openLeaseDb("sqlite", "sqlite");
 		const storage = await db.open();
@@ -75,5 +76,7 @@ describe("SqlSessionStorage SQLite session claims", () => {
 
 		expect(release).toBeNull();
 		expect(answeredAt).toBeGreaterThanOrEqual(SQLITE_CLAIM_RELEASE_WINDOW_MS);
+		// A number of its own: a limit taken from the window would grow with it.
+		expect(answeredAt).toBeLessThan(5000);
 	});
 });

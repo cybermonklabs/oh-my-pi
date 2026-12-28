@@ -87,8 +87,6 @@ interface Config {
 	durable?: boolean;
 	/** See `LeaseProcessConfig.ageLeaseOnWait`. */
 	ageLeaseOnWait?: { adapter: "postgres" | "mysql"; ms: number };
-	/** See `LeaseProcessConfig.claimWaitMs`. */
-	claimWaitMs?: number;
 }
 
 interface AcquisitionClock {
@@ -161,12 +159,16 @@ if (config.holderLookupMs !== undefined) {
 		return lookup?.(sessionId);
 	};
 }
-if (config.claimWaitMs !== undefined && storage.acquireSessionClaim) {
-	const acquire = storage.acquireSessionClaim.bind(storage);
-	const waitMs = config.claimWaitMs;
-	storage.acquireSessionClaim = (sessionId, sessionPath, options) =>
-		acquire(sessionId, sessionPath, options?.waitMs === undefined ? options : { ...options, waitMs });
-}
+
+/** The delays the running command asked `Bun.sleep` for, added up. */
+let waitedMs = 0;
+const sleep = Bun.sleep;
+Bun.sleep = (...args: Parameters<typeof Bun.sleep>) => {
+	if (typeof args[0] === "number") waitedMs += args[0];
+	return sleep(...args);
+};
+// A stop ends the process inside a command, which then has no report to carry its waits.
+process.on("exit", () => fs.writeSync(2, `waited ${waitedMs} ms\n`));
 
 const releases = new Map<string, () => void>();
 const managers: SessionManager[] = [];
@@ -357,6 +359,7 @@ async function resume(command: Record<string, unknown>): Promise<Record<string, 
 	if (!manager) throw new Error("createSessionManager returned no session");
 	adopt(manager);
 	const elapsedMs = Date.now() - started;
+	const openWaitedMs = waitedMs;
 	let sessionStartId: string | undefined;
 	if (command.sessionStart === true) {
 		const { events } = await startAgentSession(manager, cwd);
@@ -364,7 +367,7 @@ async function resume(command: Record<string, unknown>): Promise<Record<string, 
 	}
 	const turns = typeof command.turns === "number" ? command.turns : 1;
 	for (let n = 0; n < turns; n++) await writeTurn(manager, `resumed by ${process.pid}${n > 0 ? ` (${n + 1})` : ""}`);
-	return { ...describe(manager), sessionStartId, elapsedMs, stderr };
+	return { ...describe(manager), sessionStartId, elapsedMs, waitedMs: openWaitedMs, stderr };
 }
 
 /**
@@ -580,6 +583,7 @@ async function handle(command: Record<string, unknown>): Promise<Record<string, 
 report({});
 for await (const line of console) {
 	if (!line.trim()) continue;
+	waitedMs = 0;
 	try {
 		report(await handle(JSON.parse(line) as Record<string, unknown>));
 	} catch (err) {

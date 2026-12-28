@@ -7,7 +7,7 @@
  * dies. Each runs against SQLite always and against PostgreSQL and MySQL when
  * `OMP_TEST_SQL_POSTGRES_URL` / `OMP_TEST_SQL_MYSQL_URL` name a database.
  */
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { isSessionStoreOutage, SessionLeaseLostError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -54,10 +54,15 @@ const ID = "01a1f000-0000-7000-8000-000000000001";
 const OTHER_ID = "01a1f000-0000-7000-8000-000000000002";
 /** Short timings so a test sees a heartbeat and an expiry in seconds. */
 const SHORT = { expiryMs: 3000, heartbeatMs: 500 };
-/** Aging leaves a full row guard before expiry, so only a heartbeat or explicit aging changes freshness. */
+/**
+ * Aging leaves a full row guard before expiry, so only a heartbeat or explicit aging changes freshness. PostgreSQL ends
+ * a write that stands idle for the expiry less two heartbeats, and the store tries it once more: under {@link SHORT}
+ * that is 2 s, so a machine that stalls twice in one write fails a correct store.
+ */
 const BEATING = { expiryMs: HELD_LEASE.expiryMs, heartbeatMs: SHORT.heartbeatMs };
 const JUST_UNDER = BEATING.expiryMs - ROW_GUARD_MS;
-const PAST_EXPIRY = BEATING.expiryMs + 60_000;
+/** One millisecond past: a row only gets older, so no margin is needed, and a store that judges the expiry late shows. */
+const PAST_EXPIRY = BEATING.expiryMs + 1;
 /** How far past its wait a claim behind a stalled lock may answer: the lock bound and a little room. */
 const LOCK_SLACK_MS = 3500;
 
@@ -105,6 +110,50 @@ async function stallHolderInsideAWrite(
 
 function sessionFile(db: LeaseDb, id = ID): string {
 	return path.join(db.dir.path(), "sessions", "-project-", `2026-11-17T00-00-00-000Z_${id}.jsonl`);
+}
+
+/**
+ * Claim session {@link ID} for `storage`, whose heartbeat then runs only when the test calls `beat`. `everyMs` is the
+ * interval at which the store asked for it.
+ */
+async function claimWithHeldHeartbeat(
+	db: LeaseDb,
+	storage: SqlSessionStorage,
+): Promise<{ everyMs: number; beat: () => void; release: () => void }> {
+	const timers: Array<{ run: () => void; everyMs: number }> = [];
+	const given = globalThis.setInterval;
+	const asked = vi.spyOn(globalThis, "setInterval").mockImplementation(((run: () => void, everyMs: number) => {
+		timers.push({ run, everyMs });
+		return given(() => undefined, ROW_GUARD_MS);
+	}) as typeof setInterval);
+	let release: (() => void) | null | undefined;
+	try {
+		release = await storage.acquireSessionClaim?.(ID, sessionFile(db));
+	} finally {
+		asked.mockRestore();
+	}
+	const [timer] = timers;
+	if (!release || !timer || timers.length > 1) {
+		throw new Error(
+			`expected a claim and one timer, its heartbeat's: held ${Boolean(release)}, timers ${timers.length}`,
+		);
+	}
+	return { everyMs: timer.everyMs, beat: timer.run, release };
+}
+
+/**
+ * Run `beat` until a beat that began in this call has refreshed the row of session {@link ID} and is over. The store runs
+ * one beat at a time, so of three refreshes the first may come from an earlier call's beat, the second began here, and
+ * the third shows that the second is over. PostgreSQL ends a beat that stands idle for 500 ms, so one may refresh nothing.
+ */
+async function landBeat(db: LeaseDb, beat: () => void): Promise<void> {
+	for (let refreshes = 0; refreshes < 3; refreshes++) {
+		await db.ageLease(ID, SHORT.expiryMs);
+		await until(async () => {
+			beat();
+			return ((await db.leases(ID))[0]?.ageMs ?? Number.POSITIVE_INFINITY) < SHORT.expiryMs;
+		}, ROW_GUARD_MS);
+	}
 }
 
 function processConfig(db: LeaseDb, lease = STILL): LeaseProcessConfig {
@@ -1109,7 +1158,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			"counts a lease row that is gone as lost, and writes nothing more under it",
 			async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
-				const storage = await db.open({ lease: SHORT });
+				const storage = await db.open({ lease: BEATING });
 				const file = sessionFile(db);
 				const release = await storage.acquireSessionClaim?.(ID, file);
 				expect(release).toBeFunction();
@@ -1125,6 +1174,61 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				);
 				expect(await db.row(file)).toEqual(before);
 				release?.();
+			},
+			ROW_GUARD_MS,
+		);
+
+		// If this regresses, a caller that sets its own timings gets another heartbeat: a lease shorter than that lapses
+		// between two beats, and another process may take the live session over.
+		it(
+			"asks for its heartbeat at the interval its lease names",
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const { everyMs, beat, release } = await claimWithHeldHeartbeat(db, await db.open({ lease: BEATING }));
+				expect(everyMs).toBe(BEATING.heartbeatMs);
+				// That timer is the heartbeat: nothing else refreshes the row here.
+				await landBeat(db, beat);
+				release();
+			},
+			ROW_GUARD_MS,
+		);
+
+		// If this regresses, the CLI's claims run out of proof before each next heartbeat, and every write made then stands
+		// still until it. A claim, and each beat after it, proves the session held for the expiry less one interval. So a
+		// write before the first beat would pass on the claim's own proof, with no heartbeat at all. This one comes just
+		// before the third beat, when only a beat can prove it.
+		it(
+			"does not make a write wait for the next heartbeat, at the lease timings it ships with",
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const storage = await db.open();
+				// Whole milliseconds, so that sums of them compare exactly.
+				let clock = Math.trunc(performance.now());
+				let waitedMs = 0;
+				let everyMs = 0;
+				vi.spyOn(performance, "now").mockImplementation(() => clock);
+				try {
+					const claim = await claimWithHeldHeartbeat(db, storage);
+					everyMs = claim.everyMs;
+					for (let beats = 0; beats < 2; beats++) {
+						clock += everyMs;
+						await landBeat(db, claim.beat);
+					}
+					clock += everyMs - 1;
+					const sleep = Bun.sleep;
+					vi.spyOn(Bun, "sleep").mockImplementation(async ms => {
+						waitedMs += Number(ms);
+						clock += Number(ms);
+						await sleep(ms);
+					});
+					await storage.writeText(sessionFile(db), transcript(ID, "just before the third heartbeat"));
+					claim.release();
+				} finally {
+					vi.restoreAllMocks();
+				}
+				// Not zero: on MySQL a beat still under way may lock the row, and the write then tries again after 50 ms.
+				expect(waitedMs).toBeLessThan(everyMs);
+				expect((await db.row(sessionFile(db)))?.content).toContain("just before the third heartbeat");
 			},
 			ROW_GUARD_MS,
 		);
@@ -1550,7 +1654,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 						table: db.table,
 						leaseTable: db.leaseTable,
 						claims: true,
-						lease: SHORT,
+						lease: BEATING,
 					});
 					const file = sessionFile(db);
 					const release = await storage.acquireSessionClaim?.(ID, file);
@@ -1558,7 +1662,8 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					await storage.writeText(file, transcript(ID, "written by the agent login"));
 					await storage.drain();
 					expect((await db.row(file))?.content).toContain("written by the agent login");
-					await db.ageLease(ID, SHORT.expiryMs);
+					await db.ageLease(ID, BEATING.expiryMs);
+					// Under BEATING's expiry a row that a heartbeat left minutes old would count as fresh too.
 					await until(
 						async () => ((await db.leases(ID))[0]?.ageMs ?? Number.POSITIVE_INFINITY) < SHORT.expiryMs,
 						ROW_GUARD_MS,
