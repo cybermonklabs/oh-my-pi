@@ -2,7 +2,7 @@ import { afterAll, afterEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
-import type { DispatchHold, SimpleStreamOptions, ThinkingContent } from "@oh-my-pi/pi-ai";
+import type { ThinkingContent } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -142,13 +142,7 @@ async function createHarness(
 			messages: [],
 		},
 		convertToLlm,
-		// As a transport does: the request goes out past the loop's hold, which hears of it, before the model answers.
-		// That is the evidence a run's request left, and only a run with it takes a retry attempt over: an empty stop's
-		// continuation carries the attempt it continues that way.
-		streamFn: (requestedModel, context, streamOptions?: SimpleStreamOptions) => {
-			(streamOptions?.beforeDispatch as DispatchHold | undefined)?.onDispatch?.();
-			return mock.stream(requestedModel, context, streamOptions);
-		},
+		streamFn: mock.stream,
 	});
 
 	const session = new AgentSession({
