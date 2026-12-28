@@ -53,9 +53,12 @@ describe("isolated run's IRC wake hold", () => {
 		const id = "WakeHandOff";
 		const artifactsDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-isolation-wake-"));
 		tempRoots.push(artifactsDir);
+		// The run keeps its baseline in the workspace's task-isolation dir, the dir holding `mergedDir`.
+		const slot = await fs.mkdtemp(path.join(os.tmpdir(), "omp-isolation-slot-"));
+		tempRoots.push(slot);
 		const events: string[] = [];
 		vi.spyOn(worktreeModule, "ensureIsolation").mockResolvedValue({
-			mergedDir: "/repo/isolated",
+			mergedDir: path.join(slot, "m"),
 			backend: natives.IsoBackendKind.Rcopy,
 			fellBack: false,
 			fallbackReason: null,

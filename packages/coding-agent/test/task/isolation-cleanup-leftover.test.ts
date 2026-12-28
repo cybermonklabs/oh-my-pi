@@ -495,7 +495,8 @@ describe("an isolated run whose capture writes one nested patch but not the next
 		const cleanup = vi.fn(async () => {
 			throw new Error("a partial capture must not clean the workspace up");
 		});
-		const workspace: IsolationWorkspace = { dir, retain, cleanup };
+		// The run keeps its baseline in the workspace's task-isolation dir, the dir holding `dir`.
+		const workspace: IsolationWorkspace = { dir, baseDir: root, retain, cleanup };
 		const release = vi.fn();
 		const delta = {
 			rootPatch: "root changes",
