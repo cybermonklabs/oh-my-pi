@@ -10,6 +10,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { until } from "../fixtures/daemon-proc-harness";
 
 it("reports a running background job and the earliest live scheduled wake to an extension", async () => {
 	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
@@ -92,7 +93,8 @@ it("reports every agent's work from the session that owns the job manager, and a
 		agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
 		sessionManager,
 		modelRegistry,
-		settings: Settings.isolated(),
+		// Services off: this session launches none of its own.
+		settings: Settings.isolated({ "launch.enabled": false }),
 		extensionRunner: runner,
 		ownedAsyncJobManager: jobs,
 		agentId: "Main",
@@ -118,6 +120,9 @@ it("reports every agent's work from the session that owns the job manager, and a
 	});
 	try {
 		const ctx = runner.createContext();
+		// A top-level session first asks the daemon on this machine (none here) for the services an earlier process left
+		// running, whatever `launch.enabled` says, and reads busy until it answers.
+		await until(() => (ctx.pendingWork().turnRunning ? undefined : true), "the service board's startup probe");
 		const childJob = jobs.register(
 			"bash",
 			"child job",
