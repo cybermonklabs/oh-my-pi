@@ -784,6 +784,15 @@ const PLAN_MODE_REFERENCE_MESSAGE_TYPE = "plan-mode-reference";
  */
 const PLAN_REFERENCE_PROMPT_ENTRY_TYPE = "plan-reference-prompt";
 const POST_PROMPT_DRAIN_TIMEOUT_MS = 5_000;
+/** What a dispose's teardown before the seal and the close reports ({@link AgentSession} `#disposeTeardown`). */
+interface DisposeTeardown {
+	/** The agent run and its event handlers settled within the drain deadline. */
+	drained: boolean;
+	/** The stored prompt's apply failed, with this error. */
+	promptApplyError: { error: unknown } | undefined;
+	/** The first error a disposer registered during the teardown threw; every such disposer ran. */
+	disposerError: { error: unknown } | undefined;
+}
 const AGENT_START_POLICY_MAX_ATTEMPTS = 3;
 /** Why a background delivery's receipt is discarded when a session transition drops its record unwritten. */
 const RECORDS_LEFT_WITH_SESSION = "The session the record was sent to was replaced before it reached the transcript";
@@ -10160,7 +10169,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 	}
 
-	async #doDispose(options: AgentSessionDisposeOptions = {}): Promise<void> {
+	/**
+	 * Every step of a dispose before the seal and the close of the session manager ({@link #doDispose}): what it
+	 * reports is whether the agent run settled within the drain deadline, the stored prompt's apply failure, and the
+	 * first failure of a disposer registered during the teardown. Each of those disposers runs, whichever of them
+	 * throws. A throw out of this method (a disposer `beginDispose` drains, a teardown step that fails) still leaves
+	 * the seal and the close to {@link #doDispose}.
+	 */
+	async #disposeTeardown(options: AgentSessionDisposeOptions): Promise<DisposeTeardown> {
 		this.beginDispose();
 		// Disposal may already be marked; only the captured prompt apply is allowed to finish for parked state.
 		let promptApplyError: { error: unknown } | undefined;
@@ -10326,7 +10342,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.agent.withInputToolChoice = undefined;
 		}
 		// beginDispose() drained the rest; this catches registrations made during teardown.
-		for (const dispose of this.#disposers.splice(0)) dispose();
+		let disposerError: { error: unknown } | undefined;
+		for (const dispose of this.#disposers.splice(0)) {
+			try {
+				dispose();
+			} catch (error) {
+				disposerError ??= { error };
+			}
+		}
 		this.#eventListeners = [];
 		this.#runStateListeners.clear();
 		this.#ircWakeHoldListeners.clear();
@@ -10346,6 +10369,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				livePromptBuild,
 			});
 		}
+		return { drained, promptApplyError, disposerError };
+	}
+
+	async #doDispose(options: AgentSessionDisposeOptions = {}): Promise<void> {
+		// The seal and the close below run whatever the teardown does: they give the session's journal (its writer
+		// claim, its ownership lease) back, and a revive that failed must never leave that claim held because a
+		// disposer or a teardown step threw. The teardown's failure is thrown once the close has run.
+		let teardown: DisposeTeardown | undefined;
+		let teardownError: { error: unknown } | undefined;
+		try {
+			teardown = await this.#disposeTeardown(options);
+		} catch (error) {
+			teardownError = { error };
+		}
+		teardownError ??= teardown?.disposerError;
+		const drained = teardown?.drained ?? false;
+		const promptApplyError = teardown?.promptApplyError;
 
 		// Event handlers can reopen the append writer while they persist their
 		// terminal message; that pipeline has drained (or hit the deadline).
@@ -10418,6 +10458,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// their receipts, as `/new` discards what the outgoing session leaves.
 		this.#settleDiscardedIrcRecords(this.#irc.clearPending(), RECORDS_LEFT_WITH_DISPOSED_SESSION);
 		if (closeError) throw closeError.error;
+		if (teardownError) throw teardownError.error;
 		if (promptApplyError) throw promptApplyError.error;
 	}
 
