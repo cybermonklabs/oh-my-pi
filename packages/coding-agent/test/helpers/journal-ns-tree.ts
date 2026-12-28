@@ -1,7 +1,9 @@
 /**
- * Fixtures for the tree-ledger rows: one interface over the file store (a ready domain in a scratch directory) and
- * the memory store (one `MemorySessionStorage`), so each row runs on both.
+ * Fixtures for the tree-ledger rows: one interface over the file store (a ready domain in a scratch directory), the
+ * memory store (one `MemorySessionStorage`) and a keyed store (an `IndexedSessionStorage` on SQL or Redis), so each
+ * row runs on every store.
  */
+import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import {
@@ -27,7 +29,8 @@ import {
 	type Unknown,
 } from "../../src/session/journal-ns";
 import { publishAbsentForRebind } from "../../src/session/journal-ns/publish";
-import { __setTreeStoreFaultForTests } from "../../src/session/journal-ns/tree/store";
+import { __setTreeStoreFaultForTests, adapterOf } from "../../src/session/journal-ns/tree/store";
+import type { IndexedSessionStorage } from "../../src/session/indexed-session-storage";
 import { FileSessionStorage, MemorySessionStorage, type SessionStorage } from "../../src/session/session-storage";
 import { encodeSpendSidecar } from "../../src/session/session-spend";
 import { allocationLines, mutableFamily, publishJournal, reserved, sealedStage, tmpDomain } from "./journal-ns";
@@ -41,7 +44,7 @@ export interface PublishedChild {
 }
 
 export interface TreeFixture {
-	readonly kind: "file" | "memory";
+	readonly kind: "file" | "memory" | "keyed";
 	readonly store: TreeStore;
 	readonly storage: SessionStorage;
 	/** A key under the fixture's bucket (file: its ready domain). */
@@ -216,6 +219,25 @@ export function fileFixture(): TreeFixture {
 	};
 }
 
+/** A managed child's first publication as the store's own mutation commit (memory, keyed; SQL refuses it until C1e). */
+async function committedChild(
+	store: TreeStore,
+	key: string,
+	text: string,
+	admission: ProducerCapability | undefined,
+): Promise<PublishedChild | NsRefusal | Unknown> {
+	const capability: ProducerCapability = admission ?? {
+		__brand: "ProducerCapability",
+		producerId: "never-admitted",
+		capabilityId: "never-admitted",
+		childKey: key,
+		scopes: [],
+	};
+	const receipt = await commitJournalMutation(store, key, Buffer.from(text), capability);
+	if ("kind" in receipt) return receipt;
+	return { incarnation: receipt.incarnation, receipt };
+}
+
 export function memoryFixture(storage = new MemorySessionStorage()): TreeFixture {
 	const store = treeStoreFor(storage);
 	if (isRefusal(store)) throw new Error("no memory tree store");
@@ -230,18 +252,7 @@ export function memoryFixture(storage = new MemorySessionStorage()): TreeFixture
 		},
 		async nest() {},
 		scopeOf: key => expectScope(classifySlotScope({ store, key }), key),
-		async publishChild(key, text, admission) {
-			const capability: ProducerCapability = admission ?? {
-				__brand: "ProducerCapability",
-				producerId: "never-admitted",
-				capabilityId: "never-admitted",
-				childKey: key,
-				scopes: [],
-			};
-			const receipt = await commitJournalMutation(store, key, Buffer.from(text), capability);
-			if ("kind" in receipt) return receipt;
-			return { incarnation: receipt.incarnation, receipt };
-		},
+		publishChild: (key, text, admission) => committedChild(store, key, text, admission),
 		read: async key => (storage.existsSync(key) ? storage.readTextSync(key) : undefined),
 		async setSpend(key, cost) {
 			storage.writeTextSync(key, storage.readTextSync(key), { spendCost: cost });
@@ -251,6 +262,51 @@ export function memoryFixture(storage = new MemorySessionStorage()): TreeFixture
 			__setTreeStoreFaultForTests({ read: (_namespace, what) => what === rootKey || what === "listing" });
 		},
 		remove: async () => __setTreeStoreFaultForTests(undefined),
+	};
+}
+
+/**
+ * A keyed store's fixture: `storage` loaded every key when it opened, and `dispose` frees its store. Each fixture keys
+ * under a bucket of its own, so fixtures on one database never share a key.
+ */
+export function keyedFixture(storage: IndexedSessionStorage, dispose: () => Promise<void>): TreeFixture {
+	const store = treeStoreFor(storage);
+	if (isRefusal(store)) throw new Error(`no keyed tree store: ${JSON.stringify(store)}`);
+	const adapter = adapterOf(store);
+	if (isRefusal(adapter)) throw new Error("the keyed tree store has no adapter");
+	const bucket = `bucket-${randomUUID().slice(0, 8)}`;
+	const append = async (key: string, text: string) => {
+		const writer = storage.openWriter(key);
+		await writer.append(text);
+		await writer.close();
+	};
+	return {
+		kind: "keyed",
+		store,
+		storage,
+		key: (...parts) => [bucket, ...parts].join("/"),
+		async put(key, text) {
+			await storage.writeText(key, text);
+			const incarnation = await adapter.incarnationOf(key);
+			if (typeof incarnation !== "string") throw new Error(`no incarnation: ${JSON.stringify(incarnation)}`);
+			return incarnation;
+		},
+		async nest() {},
+		scopeOf: key => expectScope(classifySlotScope({ store, key }), key),
+		publishChild: (key, text, admission) => committedChild(store, key, text, admission),
+		read: async key => (storage.presenceSync(key) === "present" ? storage.readText(key) : undefined),
+		async setSpend(key, cost) {
+			storage.writeTextSync(key, await storage.readText(key), { spendCost: cost });
+			await storage.drain(key);
+		},
+		appendRaw: append,
+		async breakRecord(rootKey) {
+			__setTreeStoreFaultForTests({ read: (_namespace, what) => what === rootKey || what === "listing" });
+		},
+		async remove() {
+			__setTreeStoreFaultForTests(undefined);
+			await dispose();
+		},
 	};
 }
 

@@ -4,6 +4,7 @@
  * a binding compares the binding's revision (a cached binding is a hint), and one that takes a store re-reads and
  * retries a lost race at most `TREE_REPEATS` times, then answers `busy`.
  */
+import { IndexedSessionStorage } from "../../indexed-session-storage";
 import { FileSessionStorage, MemorySessionStorage, type SessionStorage } from "../../session-storage";
 import { isRefusal, JournalNsUsageError, type NsRefusal, type Unknown } from "../errors";
 import type { FamilyRef } from "../gates";
@@ -12,6 +13,7 @@ import { type ByteProof, proofOfBytes, sameProof } from "../proof";
 import { appendOwned, type WriterBinding } from "../writer";
 import { classifyFamily, fileTreeStore } from "./file-store";
 import { memoryTreeStore } from "./memory-store";
+import { sqlTreeStore } from "./sql-store";
 import {
 	adapterOf,
 	type ChainRecord,
@@ -99,6 +101,8 @@ function holderOf(treeId: string, role: "obligation" | "producer", id: string): 
 export function treeStoreFor(storage: SessionStorage): TreeStore | NsRefusal {
 	if (storage instanceof FileSessionStorage) return fileTreeStore();
 	if (storage instanceof MemorySessionStorage) return memoryTreeStore(storage.journalNsMap());
+	const keyed = storage instanceof IndexedSessionStorage ? storage.journalNsBackend() : undefined;
+	if (keyed) return sqlTreeStore(keyed);
 	return { kind: "unsupported", path: "", reason: "this session store has no tree ledger adapter" };
 }
 

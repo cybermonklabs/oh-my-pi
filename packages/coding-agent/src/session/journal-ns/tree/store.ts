@@ -7,6 +7,7 @@
 import { randomBytes } from "node:crypto";
 import { isRefusal, type NsRefusal, type Unknown } from "../errors";
 import type { ByteProof } from "../proof";
+import type { SqlTreeBackend } from "../../sql-session-storage";
 import type {
 	CapabilityState,
 	MutationReceipt,
@@ -18,6 +19,38 @@ import type {
 	TreeRecord,
 	TreeStore,
 } from "./types";
+
+/** A keyed session store's tree ledger backend (`SessionStorageBackend.journalNs()`). */
+export type KeyedTreeBackend = SqlTreeBackend;
+
+/**
+ * What `IndexedSessionStorage.journalNsBackend()` hands a keyed adapter: the backend's tree ledger, the store's local
+ * index (synchronous; a candidate list for scope chains, never authority) and the backend's own bodies and keys.
+ */
+export interface KeyedJournalNs {
+	readonly tree: KeyedTreeBackend;
+	/** Whether the local index holds `key`; "unknown" when it has not loaded it. */
+	presence(key: string): "present" | "absent" | "unknown";
+	/** The stored body at `key`, read from the backend; undefined when the backend holds none. */
+	readStored(key: string): Promise<string | undefined>;
+	/** The keys the backend holds under each of `dirs` (any depth) and among `paths`. */
+	listStored(scope: { readonly dirs: readonly string[]; readonly paths: readonly string[] }): Promise<string[]>;
+}
+
+/** The session ID a journal's first line names, if it is a session header. */
+export function sessionIdOfText(text: string): string | undefined {
+	for (const line of text.split("\n", 2)) {
+		try {
+			const value: unknown = JSON.parse(line);
+			if (typeof value === "object" && value !== null && "type" in value && value.type === "session") {
+				return "id" in value && typeof value.id === "string" ? value.id : undefined;
+			}
+		} catch {
+			// not this line
+		}
+	}
+	return undefined;
+}
 
 /** How often a discovery or a lost revision race is retried before the answer is `busy` (D.6, Redis). */
 export const TREE_REPEATS = 3;
