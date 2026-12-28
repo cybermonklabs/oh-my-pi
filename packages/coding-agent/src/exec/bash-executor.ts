@@ -190,8 +190,9 @@ export const SETTLED_TRACE_HISTORY_BYTES = 64 * 1024;
 
 /**
  * A copy of `trace` with only the newest history entries whose JSON fits {@link SETTLED_TRACE_HISTORY_BYTES}, marked
- * `historyTruncated` as the native journal marks its own evictions (oldest first). Always a new object, so no copy
- * is the key a live run is bound under (`attachShellTrace`).
+ * `historyTruncated` as the native journal marks its own evictions (oldest first); its `historyDropped` still counts
+ * only the journal's evictions. Always a new object, so no copy is the key a live run is bound under
+ * (`attachShellTrace`).
  */
 export function boundSettledTrace(trace: ShellTrace): ShellTrace {
 	const history = trace.history;

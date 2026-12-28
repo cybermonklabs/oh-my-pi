@@ -14,7 +14,7 @@ use crate::bash::{
 	syntax::NodeId,
 	trace::{
 		self,
-		history::{HistoryData, HistoryEvent},
+		history::{HistoryData, HistoryDrop, HistoryEvent, HistoryLimit},
 		syntax::UnitSyntax,
 	},
 };
@@ -498,6 +498,70 @@ impl<'a> Runtime<'a> {
 			result.message = Some("Replay unavailable: this trace has no retained history".into());
 		}
 		result
+	}
+
+	/// Name, at the head of a replay, the entries the journal evicted before
+	/// its first one: how many, and the limits that evicted them. A replay
+	/// then never starts after them unannounced.
+	pub(super) fn note_drops(&mut self, drops: &[HistoryDrop], options: &Options) {
+		let drops: Vec<&HistoryDrop> = drops.iter().filter(|drop| drop.events != 0).collect();
+		let total: u64 = drops.iter().map(|drop| drop.events).sum();
+		if total == 0 || (options.cursor.is_none() && options.cursor_seq.is_none()) {
+			return;
+		}
+		let limits = match drops.as_slice() {
+			[drop] => format!("its limit of {}", limit_text(drop)),
+			_ => format!(
+				"its limits of {}",
+				drops
+					.iter()
+					.map(|drop| format!("{} ({})", limit_text(drop), grouped(drop.events)))
+					.collect::<Vec<_>>()
+					.join(" and ")
+			),
+		};
+		let events = if total == 1 { "event" } else { "events" };
+		let notice = format!(
+			"Replay starts after {} {events} the trace journal dropped at {limits}",
+			grouped(total)
+		);
+		self.message = Some(match self.message.take() {
+			Some(message) => format!("{notice} · {message}"),
+			None => notice,
+		});
+	}
+}
+
+/// `12345` as `12,345`.
+fn grouped(value: u64) -> String {
+	let digits = value.to_string();
+	let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+	for (index, digit) in digits.chars().enumerate() {
+		if index != 0 && (digits.len() - index).is_multiple_of(3) {
+			out.push(',');
+		}
+		out.push(digit);
+	}
+	out
+}
+
+/// A journal limit as the replay notice names it: `20,000 events`,
+/// `2 MiB of output`, `8 MiB of payload`.
+fn limit_text(drop: &HistoryDrop) -> String {
+	const MIB: u64 = 1024 * 1024;
+	let bytes = |max: u64| {
+		if max != 0 && max.is_multiple_of(MIB) {
+			format!("{} MiB", max / MIB)
+		} else if max != 0 && max.is_multiple_of(1024) {
+			format!("{} KiB", max / 1024)
+		} else {
+			format!("{} bytes", grouped(max))
+		}
+	};
+	match drop.limit {
+		HistoryLimit::Events => format!("{} events", grouped(drop.max)),
+		HistoryLimit::OutputBytes => format!("{} of output", bytes(drop.max)),
+		HistoryLimit::Bytes => format!("{} of payload", bytes(drop.max)),
 	}
 }
 fn root_event(event: &HistoryEvent, root: Option<Vpid>) -> bool {

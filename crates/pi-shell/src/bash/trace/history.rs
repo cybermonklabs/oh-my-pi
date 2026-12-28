@@ -59,6 +59,42 @@ pub const HISTORY_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum retained payload bytes (semantic data and output combined).
 pub const HISTORY_BYTES: usize = 8 * 1024 * 1024;
 
+/// A retention limit of the journal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HistoryLimit {
+	/// [`HISTORY_EVENTS`] entries.
+	Events,
+	/// [`HISTORY_OUTPUT_BYTES`] of output.
+	OutputBytes,
+	/// [`HISTORY_BYTES`] of payload.
+	Bytes,
+}
+
+impl HistoryLimit {
+	const ALL: [Self; 3] = [Self::Events, Self::OutputBytes, Self::Bytes];
+
+	/// The limit's value: entries for [`Self::Events`], bytes otherwise.
+	pub const fn max(self) -> u64 {
+		match self {
+			Self::Events => HISTORY_EVENTS as u64,
+			Self::OutputBytes => HISTORY_OUTPUT_BYTES as u64,
+			Self::Bytes => HISTORY_BYTES as u64,
+		}
+	}
+}
+
+/// Entries the journal evicted, oldest first, while it was over one limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryDrop {
+	/// The limit the journal was over.
+	pub limit:  HistoryLimit,
+	/// The limit's value when the entries were evicted.
+	pub max:    u64,
+	/// How many entries it evicted.
+	pub events: u64,
+}
+
 fn bounded(bytes: &[u8]) -> BString {
 	text::cut(bytes, super::ARG_BYTES).into()
 }
@@ -304,6 +340,8 @@ impl HistoryData {
 pub(super) struct Journal {
 	pub entries:    VecDeque<HistoryEvent>,
 	pub truncated:  bool,
+	/// Entries [`Self::trim`] evicted, indexed as [`HistoryLimit::ALL`].
+	dropped:        [u64; 3],
 	output_bytes:   usize,
 	retained_bytes: usize,
 	producers:      HashMap<CmdTag, (u32, u32)>,
@@ -335,16 +373,42 @@ impl Journal {
 		self.trim();
 	}
 
+	/// The entries [`Self::trim`] evicted so far, per limit that evicted them;
+	/// empty when it evicted none.
+	pub fn drops(&self) -> Vec<HistoryDrop> {
+		HistoryLimit::ALL
+			.into_iter()
+			.zip(self.dropped)
+			.filter(|&(_, events)| events != 0)
+			.map(|(limit, events)| HistoryDrop { limit, max: limit.max(), events })
+			.collect()
+	}
+
+	/// The first limit the retained entries exceed, in [`HistoryLimit::ALL`]
+	/// order.
+	const fn over_limit(&self) -> Option<HistoryLimit> {
+		if self.entries.len() > HISTORY_EVENTS {
+			Some(HistoryLimit::Events)
+		} else if self.output_bytes > HISTORY_OUTPUT_BYTES {
+			Some(HistoryLimit::OutputBytes)
+		} else if self.retained_bytes > HISTORY_BYTES {
+			Some(HistoryLimit::Bytes)
+		} else {
+			None
+		}
+	}
+
+	/// Evict the oldest entries while any limit is exceeded, counting each
+	/// against the limit that forced it.
 	fn trim(&mut self) {
-		while self.entries.len() > HISTORY_EVENTS
-			|| self.output_bytes > HISTORY_OUTPUT_BYTES
-			|| self.retained_bytes > HISTORY_BYTES
-		{
-			if let Some(old) = self.entries.pop_front() {
-				self.output_bytes -= old.data.output_len();
-				self.retained_bytes -= old.data.retained_bytes();
-				self.truncated = true;
-			}
+		while let Some(limit) = self.over_limit() {
+			let Some(old) = self.entries.pop_front() else {
+				break;
+			};
+			self.output_bytes -= old.data.output_len();
+			self.retained_bytes -= old.data.retained_bytes();
+			self.truncated = true;
+			self.dropped[limit as usize] += 1;
 		}
 	}
 

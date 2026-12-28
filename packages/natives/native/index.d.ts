@@ -611,7 +611,8 @@ export declare class RunTrace {
    * The `ShellTrace` JSON with byte-offset layout, current node states and
    * ordered replay `history`. The newest 20,000 records retain at most
    * 2 MiB visible output and 8 MiB payload; `historyTruncated` explicitly
-   * reports eviction. History timestamps are measured ns since `RunStart`;
+   * reports eviction, and `historyDropped` counts the evicted records per
+   * limit. History timestamps are measured ns since `RunStart`;
    * output identifies its real producer (`u`, `n`, `command`) when known.
    * Semantic entries carry their actual `vpid`; `rootVpid` distinguishes
    * root lifecycle from owned tool children even after journal trimming.

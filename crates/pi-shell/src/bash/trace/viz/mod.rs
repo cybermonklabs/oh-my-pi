@@ -15,7 +15,7 @@ use serde::Deserialize;
 
 use super::{
 	Inner, Node,
-	history::HistoryEvent,
+	history::{HistoryDrop, HistoryEvent},
 	syntax::{RootKind, SyntaxTree, UnitSyntax},
 };
 use crate::bash::{
@@ -70,7 +70,7 @@ impl VizSource for Inner {
 }
 
 pub(super) fn live(inner: &Inner, options: &Options) -> Result<String, VizError> {
-	let runtime = Runtime::reduce(
+	let mut runtime = Runtime::reduce(
 		inner,
 		inner.journal.entries.iter(),
 		options,
@@ -79,6 +79,7 @@ pub(super) fn live(inner: &Inner, options: &Options) -> Result<String, VizError>
 		inner.t_ns,
 		inner.journal.truncated,
 	);
+	runtime.note_drops(&inner.journal.drops(), options);
 	Ok(serde_json::to_string(&printer::render(inner, &runtime, options))?)
 }
 
@@ -140,6 +141,8 @@ struct StoredTrace {
 	t_ns:              u64,
 	#[serde(default, rename = "historyTruncated")]
 	history_truncated: bool,
+	#[serde(default, rename = "historyDropped")]
+	history_dropped:   Vec<HistoryDrop>,
 }
 
 /// A persisted native trace, decoded once and sharing the same native renderer
@@ -255,7 +258,7 @@ impl StoredVisualization {
 	/// Reports JSON serialization failures.
 	pub fn presentation_json(&self, options: &Options) -> Result<String, VizError> {
 		let trace = &self.trace;
-		let runtime = Runtime::reduce(
+		let mut runtime = Runtime::reduce(
 			self,
 			trace.history.iter(),
 			options,
@@ -264,6 +267,7 @@ impl StoredVisualization {
 			trace.t_ns,
 			trace.history_truncated,
 		);
+		runtime.note_drops(&trace.history_dropped, options);
 		Ok(serde_json::to_string(&printer::render(self, &runtime, options))?)
 	}
 }

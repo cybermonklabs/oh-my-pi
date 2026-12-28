@@ -276,6 +276,9 @@ pub struct Snapshot {
 	/// At least one journal entry/output byte was evicted by the caps.
 	#[serde(rename = "historyTruncated", skip_serializing_if = "std::ops::Not::not")]
 	pub history_truncated: bool,
+	/// The entries the journal evicted, per limit that evicted them.
+	#[serde(rename = "historyDropped", skip_serializing_if = "Vec::is_empty")]
+	pub history_dropped:   Vec<history::HistoryDrop>,
 }
 
 /// A unit as the fold keeps it.
@@ -1084,6 +1087,7 @@ impl Inner {
 			diags:             self.diags.clone(),
 			history:           self.journal.entries.iter().cloned().collect(),
 			history_truncated: self.journal.truncated,
+			history_dropped:   self.journal.drops(),
 		}
 	}
 }
@@ -1112,6 +1116,10 @@ impl Serialize for SnapshotJson<'_> {
 		out.serialize_field("history", &inner.journal.entries)?;
 		if inner.journal.truncated {
 			out.serialize_field("historyTruncated", &true)?;
+		}
+		let dropped = inner.journal.drops();
+		if !dropped.is_empty() {
+			out.serialize_field("historyDropped", &dropped)?;
 		}
 		out.end()
 	}

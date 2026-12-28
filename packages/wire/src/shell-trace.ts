@@ -208,6 +208,18 @@ export interface ShellTraceHistoryEvent {
 	pid?: number;
 }
 
+/** A retention limit of the native replay journal: its records, its visible output bytes, or its payload bytes. */
+export type ShellTraceHistoryLimit = "events" | "outputBytes" | "bytes";
+
+/** Records the native journal evicted, oldest first, while it was over one limit. */
+export interface ShellTraceHistoryDrop {
+	limit: ShellTraceHistoryLimit;
+	/** The limit's value when the records were evicted: records for `events`, bytes otherwise. */
+	max: number;
+	/** How many records it evicted. */
+	events: number;
+}
+
 export interface ShellTrace {
 	v: 1;
 	/** Semantic/output revision, including assignments/coalesced bytes; monotonic poll key. */
@@ -228,6 +240,9 @@ export interface ShellTrace {
 	history?: ShellTraceHistoryEvent[];
 	/** True when any replay record or output byte was evicted. */
 	historyTruncated?: boolean;
+	/** The records the native journal evicted, per limit that evicted them; absent when it evicted none. A replay
+	 * names their count and limit at its head. */
+	historyDropped?: ShellTraceHistoryDrop[];
 	/** The last ≤ 8 diagnostics. */
 	diags?: ShellTraceDiag[];
 }
@@ -442,6 +457,19 @@ function historyEntry(value: unknown): value is ShellTraceHistoryEvent {
 	);
 }
 
+function count(value: unknown): value is number {
+	return finite(value) && Number.isInteger(value) && value >= 0;
+}
+
+function historyDrop(value: unknown): value is ShellTraceHistoryDrop {
+	return (
+		record(value) &&
+		(value.limit === "events" || value.limit === "outputBytes" || value.limit === "bytes") &&
+		count(value.max) &&
+		count(value.events)
+	);
+}
+
 /** Validate an untrusted persisted/native trace, including nested nodes and replay entries.
  * Callers should memoize by input reference; validating a journal is linear in its retained size.
  * This guard never caches mutable input objects as trusted. */
@@ -461,6 +489,7 @@ export function isShellTrace(value: unknown): value is ShellTrace {
 				items.every((item: unknown) => record(item) && string(item.code) && bytes(item.message)),
 		) &&
 		optional(value, "history", items => Array.isArray(items) && items.every(historyEntry)) &&
-		optional(value, "historyTruncated", boolean)
+		optional(value, "historyTruncated", boolean) &&
+		optional(value, "historyDropped", items => Array.isArray(items) && items.every(historyDrop))
 	);
 }
