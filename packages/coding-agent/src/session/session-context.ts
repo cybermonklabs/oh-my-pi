@@ -32,13 +32,16 @@ import {
 	createCompactionSummaryMessage,
 	createCustomMessage,
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
+	isFromOutsideRuns,
 	isNoContinuationBoundary,
 	isReplyOutsideRuns,
+	isResultOfTurn,
 	kPersistedSessionEntryId,
 	type PersistedAssistantMessage,
 	PREWALK_PLAN_MESSAGE_TYPE,
 	RETRY_REPLACED_TURN_ENTRY_TYPE,
 	REWIND_REPORT_MESSAGE_TYPE,
+	runIdOf,
 	VIBE_MODE_CONTEXT_MESSAGE_TYPE,
 	withoutLeftOutTurns,
 } from "./messages";
@@ -120,36 +123,27 @@ function withTurnsLeftOutAfter(turn: LeftOutTurn): LeftOutTurn[] {
 
 /**
  * `turns`, left out of a rebuilt context after one message in this order with `after` the run's message after them
- * ({@link runMessageAfter}), without each failed turn a retry replaced: one of the runs' turns that a run's assistant
- * turn follows (the retry's answer), with the tool results paired with its calls, wherever they sit. The live context
- * dropped such a turn and its results before the retry asked again, so no later request carried them. A reply from
- * outside the runs ({@link isReplyOutsideRuns}) is no retry's answer, so the run's message that decides comes after
- * those replies, and after the tool results of their calls. Nor is a failed such reply a turn a retry replaced: the
- * live context keeps it on the message before it also where an assistant turn follows it
- * (`withFailedRepliesOutsideRunsLeftOut`), so it is held here too.
+ * ({@link runMessageAfter}), without each failed turn a retry replaced: a run's turn ({@link runIdOf}) that an assistant
+ * turn follows (the retry's answer), with the results of its calls ({@link isResultOfTurn}: its run's), wherever they
+ * sit. The live context dropped such a turn and its results before the retry asked again, so no later request carried
+ * them. A message from outside the runs ({@link isFromOutsideRuns}), or a result of such a reply's calls, is no retry's
+ * answer, so the run's message that decides comes after those. Nor is a failed reply from outside the runs a turn a
+ * retry replaced: the live context keeps it on the message before it also where an assistant turn follows it
+ * (`withFailedRepliesOutsideRunsLeftOut`), so it is held here too. A turn that records no run id (stored before run
+ * ids, or the session's own record) is held: no replacement is derived from it.
  */
 function turnsHeldBefore(turns: readonly LeftOutTurn[], after: AgentMessage | undefined): LeftOutTurn[] {
-	const outsideCallIds = new Set<string>();
-	for (const turn of turns) {
-		if (turn.role !== "assistant" || !isReplyOutsideRuns(turn)) continue;
-		for (const block of turn.content) {
-			if (block.type === "toolCall") outsideCallIds.add(block.id);
-		}
-	}
+	const outsideReplies = turns.filter(turn => isReplyOutsideRuns(turn));
 	const replaced = new Set<LeftOutTurn>();
 	for (let index = 0; index < turns.length; index++) {
 		const turn = turns[index];
-		if (turn.role !== "assistant" || isReplyOutsideRuns(turn)) continue;
-		const callIds = new Set<string>();
-		for (const block of turn.content) {
-			if (block.type === "toolCall") callIds.add(block.id);
-		}
+		if (turn.role !== "assistant" || runIdOf(turn) === undefined) continue;
 		const later = turns.slice(index + 1);
-		const results = later.filter(result => result.role === "toolResult" && callIds.has(result.toolCallId));
+		const results: LeftOutTurn[] = later.filter(result => isResultOfTurn(turn, result));
 		let next: AgentMessage | undefined = after;
 		for (const candidate of later) {
-			if (results.includes(candidate) || isReplyOutsideRuns(candidate)) continue;
-			if (candidate.role === "toolResult" && outsideCallIds.has(candidate.toolCallId)) continue;
+			if (results.includes(candidate) || isFromOutsideRuns(candidate)) continue;
+			if (outsideReplies.some(reply => isResultOfTurn(reply, candidate))) continue;
 			next = candidate;
 			break;
 		}
@@ -162,25 +156,28 @@ function turnsHeldBefore(turns: readonly LeftOutTurn[], after: AgentMessage | un
 
 /**
  * The run's message after `messages[index]`: the first continuation boundary after it
- * ({@link isNoContinuationBoundary}) past the replies from outside the runs ({@link isReplyOutsideRuns}) and past the
- * tool results of `ownCallIds` (a failed turn's own calls, whose results belong to it wherever they sit), or the first
- * of the runs' assistant turns a row it passes carries ({@link getLeftOutTurns}: a retry that failed again); undefined
- * when none follows. A reply from outside the runs is no retry's answer, so this message alone tells whether a retry
- * replaced a failed turn there. `afterReplyOutsideRuns` is whether such a reply comes first.
+ * ({@link isNoContinuationBoundary}) past the replies and tool results from outside the runs
+ * ({@link isFromOutsideRuns}) and past the results of `turn`'s calls ({@link isResultOfTurn}: the failed turn's own,
+ * which belong to it wherever they sit, never another run's or one from outside the runs with a call's id), or the
+ * first of the runs' assistant turns a row it passes carries ({@link getLeftOutTurns}: a retry that failed again);
+ * undefined when none follows. A message from outside the runs is no retry's answer, so this message alone tells
+ * whether a retry replaced a failed turn there. `afterReplyOutsideRuns` is whether such a message comes first.
  */
 function runMessageAfter(
 	messages: readonly AgentMessage[],
 	index: number,
-	ownCallIds: ReadonlySet<string> = new Set(),
+	turn?: AgentMessage,
 ): { message: AgentMessage | undefined; afterReplyOutsideRuns: boolean } {
 	let afterReplyOutsideRuns = false;
 	for (let next = index + 1; next < messages.length; next++) {
 		const message = messages[next];
-		if (message.role === "toolResult" && ownCallIds.has(message.toolCallId)) continue;
-		const outside = isReplyOutsideRuns(message);
+		if (turn !== undefined && isResultOfTurn(turn, message)) continue;
+		const outside = isFromOutsideRuns(message);
 		if (!outside && !isNoContinuationBoundary(message)) return { message, afterReplyOutsideRuns };
 		if (outside) afterReplyOutsideRuns = true;
-		const carried = getLeftOutTurns(message)?.find(turn => turn.role === "assistant" && !isReplyOutsideRuns(turn));
+		const carried = getLeftOutTurns(message)?.find(
+			carriedTurn => carriedTurn.role === "assistant" && !isReplyOutsideRuns(carriedTurn),
+		);
 		if (carried) return { message: carried, afterReplyOutsideRuns };
 	}
 	return { message: undefined, afterReplyOutsideRuns };
@@ -461,12 +458,16 @@ export function isTranscriptEntry(entry: SessionEntry): entry is TranscriptEntry
  * with and each later request replayed it as a bare user message.
  *
  * A result is appended after the assistant turn that called it, so only the
- * newest run turn on the branch can own this call — an older one would mean
- * the result arrived out of its turn, which is itself an orphan. A reply from
- * outside the runs ({@link isReplyOutsideRuns}) owns no run's call: one that
- * arrived at the failed turn's message_end is stored before that turn's
- * placeholders, which still belong to the run's turn before it. An empty
- * branch has nothing to pair with either.
+ * newest turn of the result's run ({@link runIdOf}) on the branch can own
+ * this call — an older one would mean the result arrived out of its turn,
+ * which is itself an orphan — and another run's turn never does, even with
+ * the call's id. A result that records no run id (stored before run ids,
+ * from outside the runs, or the session's own) pairs as before run ids: with
+ * the newest turn that is no reply from outside the runs
+ * ({@link isReplyOutsideRuns}), by the call id. Such a reply owns no run's
+ * call: one that arrived at the failed turn's message_end is stored before
+ * that turn's placeholders, which still belong to the run's turn before it.
+ * An empty branch has nothing to pair with either.
  *
  * `branch` is a thunk, not an array: only a synthetic result can be orphaned,
  * and every other message on the persistence path (every user turn, above all)
@@ -474,10 +475,16 @@ export function isTranscriptEntry(entry: SessionEntry): entry is TranscriptEntry
  */
 export function isOrphanedSyntheticResult(branch: () => readonly SessionEntry[], message: AgentMessage): boolean {
 	if (!isSyntheticToolResultMessage(message)) return false;
+	const runId = runIdOf(message);
 	const entries = branch();
 	for (let index = entries.length - 1; index >= 0; index--) {
 		const entry = entries[index];
-		if (entry.type !== "message" || entry.message.role !== "assistant" || isReplyOutsideRuns(entry.message)) continue;
+		if (entry.type !== "message" || entry.message.role !== "assistant") continue;
+		if (runId !== undefined) {
+			if (runIdOf(entry.message) !== runId) continue;
+			return !isResultOfTurn(entry.message, message);
+		}
+		if (isReplyOutsideRuns(entry.message)) continue;
 		return !entry.message.content.some(block => block.type === "toolCall" && block.id === message.toolCallId);
 	}
 	return true;
@@ -1149,10 +1156,13 @@ export function buildSessionContext(
 	// for what may sit between them) is such a kept turn: after a turn this
 	// rebuild leaves out (no continuation finished it, or a compaction cut it
 	// off), it would ask the model to pick up from nothing. Keep a run's failed
-	// turn that a reply from outside the runs follows and no run's later
-	// assistant turn replaced (`runMessageAfter`): such a reply is no retry's
-	// answer, so the live context still holds the turn as a message, with its
-	// tool results wherever they sit, and every request after it sends it.
+	// turn that a message from outside the runs follows and no later assistant turn
+	// replaced (`runMessageAfter`): such a reply is no retry's answer, so the
+	// live context still holds the turn as a message, with its tool results
+	// wherever they sit, and every request after it sends it. A dropped turn
+	// takes along the results of its own calls (`isResultOfTurn`), never a
+	// result of another run's call or a run's result for a call a reply from
+	// outside the runs copied.
 	if (!options?.transcript) {
 		for (let i = messages.length - 1; i >= 0; i--) {
 			const message = messages[i];
@@ -1172,20 +1182,17 @@ export function buildSessionContext(
 			// tool_result placeholders after it. Dropping only the assistant would
 			// strand those results with no preceding tool_use — a shape providers
 			// reject — so remove the paired results alongside the turn.
-			const droppedToolCallIds = new Set<string>();
-			for (const block of message.content) {
-				if (block.type === "toolCall") droppedToolCallIds.add(block.id);
-			}
+			const emittedToolCalls = message.content.some(block => block.type === "toolCall");
 			if (!isReplyOutsideRuns(message)) {
-				const after = runMessageAfter(messages, i, droppedToolCallIds);
+				const after = runMessageAfter(messages, i, message);
 				if (after.afterReplyOutsideRuns && after.message?.role !== "assistant") continue;
 			}
 			messages.splice(i, 1);
 			const removed: LeftOutTurn[] = [message];
-			if (droppedToolCallIds.size > 0) {
+			if (emittedToolCalls) {
 				for (let j = messages.length - 1; j >= i; j--) {
 					const candidate = messages[j];
-					if (candidate?.role === "toolResult" && droppedToolCallIds.has(candidate.toolCallId)) {
+					if (candidate && isResultOfTurn(message, candidate)) {
 						messages.splice(j, 1);
 						removed.splice(1, 0, candidate);
 					}

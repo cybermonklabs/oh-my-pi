@@ -1,10 +1,10 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
-import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, DispatchHold, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
+import { Agent, type AgentMessage, createSyntheticToolResultMessage } from "@oh-my-pi/pi-agent-core";
+import type { AssistantMessage, DispatchHold, Message, SimpleStreamOptions, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import * as envApiKey from "@oh-my-pi/pi-ai/env-api-key";
 import { createMockModel, type MockHandler } from "@oh-my-pi/pi-ai/providers/mock";
-import { getLeftOutTurns } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import { getLeftOutTurns, setLeftOutTurns } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -13,13 +13,20 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import {
 	convertToLlm,
+	isFromOutsideRuns,
 	isReplyOutsideRuns,
 	kPersistedSessionEntryId,
+	markOutsideRuns,
+	markReplyOutsideRuns,
+	markRunMessage,
 	type PersistedAssistantMessage,
 	RETRY_REPLACED_TURN_ENTRY_TYPE,
 	restoreLeftOutTurns,
+	runIdOf,
 } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { retryOwnershipChecks } from "@oh-my-pi/pi-coding-agent/session/retry-ownership";
+import { isOrphanedSyntheticResult } from "@oh-my-pi/pi-coding-agent/session/session-context";
+import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
@@ -81,16 +88,16 @@ describe("a run's turn beside an outside reply with the same persistence key", (
 
 	/**
 	 * A session whose model answers `responses` in order, the first written at its message_end (a failed turn with
-	 * content, or an empty stop), whose HTTP status is `errorStatus` when given. At that message_end the replies from
-	 * outside the agent's runs `outsides` gives arrive, after it in the live context; by default one, a separate copy of
-	 * the first reply, with the same persistence key, content and error text. The session stamps them as no run's
-	 * replies and queues their writes after the first reply's, so all the entries are on the branch when the recovery
-	 * looks for the run's turn. The session writes to `storage` (the default storage when not given). With `autoRetry`
-	 * false, the session retries no failed turn by itself.
+	 * content, or an empty stop), whose HTTP status is `errorStatus` when given (a function gives it per failed reply).
+	 * At that message_end the replies from outside the agent's runs `outsides` gives arrive, after it in the live
+	 * context; by default one, a separate copy of the first reply, with the same persistence key, content and error
+	 * text. The session stamps them as no run's replies and queues their writes after the first reply's, so all the
+	 * entries are on the branch when the recovery looks for the run's turn. The session writes to `storage` (the
+	 * default storage when not given). With `autoRetry` false, the session retries no failed turn by itself.
 	 */
 	function startSession(
 		responses: MockHandler[],
-		errorStatus?: number,
+		errorStatus?: number | ((error: AssistantMessage) => number | undefined),
 		storage?: SessionStorage,
 		outsides: (first: AssistantMessage) => AssistantMessage[] = first => [structuredClone(first)],
 		autoRetry = true,
@@ -111,7 +118,12 @@ describe("a run's turn beside an outside reply with the same persistence key", (
 				const stream = new AssistantMessageEventStream();
 				void (async () => {
 					for await (const event of source) {
-						stream.push(event.type === "error" ? { ...event, error: { ...event.error, errorStatus } } : event);
+						if (event.type !== "error") {
+							stream.push(event);
+							continue;
+						}
+						const status = typeof errorStatus === "function" ? errorStatus(event.error) : errorStatus;
+						stream.push({ ...event, error: { ...event.error, errorStatus: status } });
 					}
 				})();
 				return stream;
@@ -1011,6 +1023,547 @@ describe("a run's turn beside an outside reply with the same persistence key", (
 			branch: [{ outsideRuns: true }],
 		});
 	});
+
+	it("records the run's id on its turn and placeholder, and none on an outside reply that copied the turn with it", async () => {
+		const { session, sessionManager, run } = startStalledToolCall("assistant", "error", { sameKey: true });
+		await session.prompt("Write the draft.");
+		await session.waitForIdle();
+		await sessionManager.flush();
+		const stored = sessionManager.getEntries().flatMap(entry => (entry.type === "message" ? [entry.message] : []));
+		const turn = stored.find(message => message.role === "assistant" && !isReplyOutsideRuns(message));
+		const outside = stored.find(message => isReplyOutsideRuns(message));
+		const placeholder = stored.find(message => message.role === "toolResult");
+		const runId = runIdOf(turn);
+		expect({
+			runId: typeof runId === "string" && runId.length > 0,
+			sameKey: !!outside && sessionMessagePersistenceKey(outside) === sessionMessagePersistenceKey(run.firstReply!),
+			placeholder: runIdOf(placeholder) === runId,
+			// The outside reply arrived as a copy of the run's turn, with its id: the session cleared it.
+			outside: outside !== undefined && !("runId" in outside),
+		}).toEqual({ runId: true, sameKey: true, placeholder: true, outside: true });
+	});
+
+	it.each([
+		{ sameKey: false, pruneSecond: true },
+		{ sameKey: true, pruneSecond: false },
+		{ sameKey: true, pruneSecond: true },
+	] as const)(
+		"marks continued only the held turn of the run a stall continuation continued, after a reopen and a manual Retry that raced it (same key: $sameKey, prune second: $pruneSecond)",
+		async ({ sameKey, pruneSecond }) => {
+			vi.spyOn(Date, "now").mockReturnValue(Date.now());
+			const manual: Array<Promise<boolean>> = [];
+			let requestsBeforeManual: number | undefined;
+			const { session, sessionManager, mock, run, retryReplacedMarks } = startSession(
+				[
+					{
+						content: [
+							"First partial reply.",
+							{ type: "toolCall", id: "first-call", name: "write", arguments: {} },
+						],
+						stopReason: "error",
+						errorMessage: BAD_REQUEST_400,
+						responseId: "first-response",
+					},
+					{
+						content: [
+							"Second partial reply.",
+							{ type: "toolCall", id: "second-call", name: "write", arguments: {} },
+						],
+						stopReason: "error",
+						errorMessage: "OpenAI completions stream stalled while waiting for the next event",
+						responseId: sameKey ? "first-response" : "second-response",
+					},
+					async () => {
+						manual.push(session.retry());
+						await manual.at(-1);
+						return { content: ["Recovered from the second run."] };
+					},
+				],
+				error => (error.errorMessage === BAD_REQUEST_400 ? 400 : undefined),
+				undefined,
+				first => [
+					{
+						...structuredClone(first),
+						content: [{ type: "text", text: "Outside the first run." }],
+						stopReason: "stop",
+						errorMessage: undefined,
+					},
+				],
+			);
+			await session.prompt("First work.");
+			await session.waitForIdle();
+			await sessionManager.flush();
+			expect(mock.calls).toHaveLength(1);
+			const file = sessionManager.getSessionFile();
+			if (!file) throw new Error("Expected a stored session");
+			const reopened = await SessionManager.open(file, sessionManager.getSessionDir(), undefined, {
+				suppressBreadcrumb: true,
+			});
+			try {
+				session.agent.replaceMessages(reopened.buildSessionContext().messages);
+			} finally {
+				await reopened.close();
+			}
+			const failedRuns = (messages: readonly AgentMessage[]) =>
+				messages.flatMap(message =>
+					message.role === "assistant" && !isReplyOutsideRuns(message) && message.stopReason === "error"
+						? [message]
+						: [],
+				);
+			expect(failedRuns(session.agent.state.messages).map(reply => textOf(reply.content))).toEqual([
+				"First partial reply.",
+			]);
+			let secondFailedReply: AssistantMessage | undefined;
+			let pruned = false;
+			session.subscribe(event => {
+				if (event.type === "auto_retry_start") {
+					requestsBeforeManual = mock.calls.length;
+					manual.push(session.retry());
+				}
+				if (
+					event.type === "message_end" &&
+					event.message.role === "assistant" &&
+					event.message.errorMessage?.includes("stream stalled")
+				) {
+					secondFailedReply = event.message;
+					session.agent.emitExternalEvent({
+						type: "message_end",
+						message: {
+							...structuredClone(event.message),
+							content: [{ type: "text", text: "Outside the second run." }],
+							stopReason: "stop",
+							errorMessage: undefined,
+						},
+					});
+				}
+				if (
+					pruneSecond &&
+					event.type === "message_start" &&
+					event.message.role === "assistant" &&
+					mock.calls.length === 3
+				) {
+					pruned = session.agent.state.messages.includes(secondFailedReply!);
+					session.agent.replaceMessages(
+						session.agent.state.messages.filter(
+							message =>
+								message !== secondFailedReply &&
+								!(message.role === "toolResult" && message.toolCallId === "second-call"),
+						),
+					);
+				}
+			});
+			await session.prompt("Second work.");
+			await session.waitForIdle();
+			await sessionManager.flush();
+			const stored = sessionManager
+				.getEntries()
+				.flatMap(entry => (entry.type === "message" ? failedRuns([entry.message]) : []));
+			expect(stored.map(reply => textOf(reply.content))).toEqual(["First partial reply.", "Second partial reply."]);
+			const [first, second] = stored;
+			expect(sessionMessagePersistenceKey(first!) === sessionMessagePersistenceKey(second!)).toBe(sameKey);
+			expect(requestsBeforeManual).toBe(2);
+			expect(await Promise.all(manual)).toEqual([false, false]);
+			expect(mock.calls).toHaveLength(3);
+			expect(run.retryEnds).toEqual([{ success: true, attempt: 1 }]);
+			expect(retryReplacedMarks()).toEqual([]);
+			expect(
+				mock.calls[2]!.context.messages.flatMap(message =>
+					message.role === "toolResult" ? [message.toolCallId] : [],
+				),
+			).toEqual(["first-call", "second-call"]);
+			expect(conversation(mock.calls[2]!.context.messages).map(turn => turn.text)).not.toContain(
+				"Outside the second run.",
+			);
+			expect(pruned).toBe(pruneSecond);
+			expect(failedRuns(session.agent.state.messages).map(reply => textOf(reply.content))).toEqual(
+				pruneSecond ? ["First partial reply."] : ["First partial reply.", "Second partial reply."],
+			);
+			// The first run's held turn has the second's persistence key in two of the rows: it holds no turn of the second
+			// run, which the live context pruned, so nothing marks the second turn continued and a rebuild leaves it out.
+			expect({
+				stamps: [first?.continued, second?.continued],
+				rebuilt: failedRuns(sessionManager.buildSessionContext().messages).map(reply => textOf(reply.content)),
+			}).toEqual({
+				stamps: [undefined, pruneSecond ? undefined : true],
+				rebuilt: pruneSecond ? ["First partial reply."] : ["First partial reply.", "Second partial reply."],
+			});
+		},
+	);
+
+	it.each([
+		{ copiedCallId: false, autoRetry: false },
+		{ copiedCallId: true, autoRetry: false },
+		{ copiedCallId: false, autoRetry: true },
+		{ copiedCallId: true, autoRetry: true },
+	] as const)(
+		"keeps the run's placeholder live and after a reopen when a failed outside reply copied its call (copied call ID: $copiedCallId, automatic stall continuation: $autoRetry)",
+		async ({ copiedCallId, autoRetry }) => {
+			const { session, sessionManager, mock, run, sameKeyStamps } = startSession(
+				[
+					{
+						content: [
+							{ type: "toolCall", name: "write", arguments: { path: "draft.md", content: "unfinished" } },
+						],
+						stopReason: "error",
+						errorMessage: "OpenAI completions stream stalled while waiting for the next event",
+					},
+					{ content: ["Recovered."] },
+				],
+				undefined,
+				undefined,
+				first => [
+					{
+						...structuredClone(first),
+						content: [
+							{ type: "text", text: OUTSIDE_NOTE },
+							...first.content.map(block =>
+								block.type === "toolCall" && !copiedCallId ? { ...block, id: "outside-only-call" } : block,
+							),
+						],
+					},
+				],
+				autoRetry,
+			);
+			await session.prompt("Write the draft.");
+			await session.waitForIdle();
+			await sessionManager.flush();
+			const call = run.firstReply?.content.find(block => block.type === "toolCall");
+			if (!call) throw new Error("Expected the run's tool call");
+			expect(sameKeyStamps(run.contextAtFirstReply ?? [])).toEqual([{ outsideRuns: false }, { outsideRuns: true }]);
+			const placeholders = (messages: readonly AgentMessage[]) =>
+				messages.flatMap(message => (message.role === "toolResult" ? [message.toolCallId] : []));
+			expect(placeholders(session.agent.state.messages)).toEqual([call.id]);
+			expect(
+				placeholders(
+					sessionManager.getBranch().flatMap(entry => (entry.type === "message" ? [entry.message] : [])),
+				),
+			).toEqual([call.id]);
+			if (autoRetry) {
+				expect(mock.calls).toHaveLength(2);
+				expect(placeholders(mock.calls[1]!.context.messages)).toEqual([call.id]);
+			} else {
+				expect(mock.calls).toHaveLength(1);
+			}
+			const sessionFile = sessionManager.getSessionFile();
+			if (!sessionFile) throw new Error("Expected a session file");
+			const reopened = await SessionManager.open(sessionFile, sessionManager.getSessionDir(), undefined, {
+				suppressBreadcrumb: true,
+			});
+			try {
+				const rebuilt = reopened.buildSessionContext().messages;
+				// With no continuation nothing marks the failed turn continued: a rebuild leaves it out, and the prompt
+				// carries it with its placeholder (and the outside reply), as it does with no outside reply.
+				if (!autoRetry) expect(rebuilt.map(message => message.role)).toEqual(["user"]);
+				const path = autoRetry ? rebuilt : withCarriedTurns(rebuilt);
+				expect(placeholders(path)).toEqual([call.id]);
+				expect(
+					path.flatMap(message =>
+						message.role === "assistant" && !isReplyOutsideRuns(message)
+							? message.content.flatMap(block => (block.type === "toolCall" ? [block.id] : []))
+							: [],
+					),
+				).toEqual([call.id]);
+			} finally {
+				await reopened.close();
+			}
+		},
+	);
+
+	it("a manual Retry removes the run's turn with its own placeholder only: not its run's placeholder for another call, nor one from outside the runs with its call's id", async () => {
+		const { session, sessionManager, mock } = startStalledToolCall("assistant", "error");
+		await session.prompt("Write the draft.");
+		await session.waitForIdle();
+		await sessionManager.flush();
+		const live = session.agent.state.messages;
+		const turn = live.find(message => message.role === "assistant" && !isReplyOutsideRuns(message));
+		const own = live.find(message => message.role === "toolResult");
+		if (turn?.role !== "assistant" || own?.role !== "toolResult")
+			throw new Error("Expected the run's turn and placeholder");
+		// Two placeholders in the same tail that are not the turn's: its run's for a call the turn did not make, and one
+		// from outside the runs with the turn's call id.
+		const otherCall = { ...structuredClone(own), toolCallId: "unrelated-call" };
+		const outsideCopy = structuredClone(own);
+		markOutsideRuns(outsideCopy);
+		expect([runIdOf(otherCall), runIdOf(outsideCopy)]).toEqual([runIdOf(turn), undefined]);
+		session.agent.replaceMessages([...live, otherCall, outsideCopy]);
+
+		const retried = await session.retry();
+		await session.waitForIdle();
+		const after = session.agent.state.messages;
+		expect({
+			retried,
+			calls: mock.calls.length,
+			turn: after.includes(turn),
+			own: after.includes(own),
+			otherCall: after.includes(otherCall),
+			outsideCopy: after.includes(outsideCopy),
+		}).toEqual({ retried: true, calls: 2, turn: false, own: false, otherCall: true, outsideCopy: true });
+	});
+
+	it("a manual Retry takes a carried run turn out with its own placeholder only, not one from outside the runs with its call's id carried after it", async () => {
+		const { session, sessionManager, mock } = startSession(
+			[{ content: ["Recovered."] }],
+			undefined,
+			undefined,
+			() => [],
+			false,
+		);
+		const own = createSyntheticToolResultMessage(
+			{ type: "toolCall", id: "call-x", name: "write", arguments: {} },
+			"error",
+		);
+		markRunMessage(own, "run-a");
+		const messages: Message[] = [
+			userPrompt("Write the draft.", 900),
+			failedTurn("", ["call-x"], "run-a", 1_000),
+			own,
+		];
+		for (const message of messages) sessionManager.appendMessage(message);
+		// A rebuild leaves the failed turn out with its placeholder, and the prompt carries them. A placeholder from
+		// outside the runs with the turn's call id is carried right after them.
+		const [prompt] = sessionManager.buildSessionContext().messages;
+		if (!prompt) throw new Error("Expected the prompt");
+		const outsideCopy = structuredClone(own);
+		markOutsideRuns(outsideCopy);
+		const carrier = { ...prompt };
+		setLeftOutTurns(carrier, [...(getLeftOutTurns(prompt) ?? []), outsideCopy]);
+		session.agent.replaceMessages([carrier]);
+		const results = () =>
+			withCarriedTurns(session.agent.state.messages).flatMap(message =>
+				message.role === "toolResult"
+					? [runIdOf(message) ?? (isFromOutsideRuns(message) ? "outside" : "none")]
+					: [],
+			);
+		expect(results()).toEqual(["run-a", "outside"]);
+
+		const retried = await session.retry();
+		await session.waitForIdle();
+		expect({ retried, calls: mock.calls.length, results: results() }).toEqual({
+			retried: true,
+			calls: 1,
+			results: ["outside"],
+		});
+	});
+
+	it.each([{ copiedCallId: true }, { copiedCallId: false }] as const)(
+		"a rebuild keeps listed a failed run turn that a tool result from outside the runs follows (copied call ID: $copiedCallId)",
+		({ copiedCallId }) => {
+			const { sessionManager } = startSession([], undefined, undefined, () => [], false);
+			const own = createSyntheticToolResultMessage(
+				{ type: "toolCall", id: "call-x", name: "write", arguments: {} },
+				"error",
+			);
+			markRunMessage(own, "run-a");
+			const outsideResult: ToolResultMessage = {
+				role: "toolResult",
+				toolCallId: copiedCallId ? "call-x" : "outside-call",
+				toolName: "read",
+				content: [{ type: "text", text: "Outside result." }],
+				isError: false,
+				timestamp: 1_009,
+			};
+			markOutsideRuns(outsideResult);
+			const messages: Message[] = [
+				userPrompt("Write the draft.", 900),
+				failedTurn("", ["call-x"], "run-a", 1_000),
+				own,
+				outsideResult,
+			];
+			for (const message of messages) sessionManager.appendMessage(message);
+			// A result from outside the runs came after the failed turn and its placeholder: the live context keeps the
+			// turn, and so does a rebuild, also when the outside result has the turn's call id.
+			expect(
+				sessionManager
+					.buildSessionContext()
+					.messages.map(message =>
+						message.role === "toolResult" ? `toolResult:${runIdOf(message) ?? "none"}` : message.role,
+					),
+			).toEqual(["user", "assistant", "toolResult:run-a", "toolResult:none"]);
+		},
+	);
+
+	it.each([
+		{ placeholder: "the run's", own: true },
+		{ placeholder: "an outside copy of the run's", own: false },
+	] as const)(
+		"offers the tool-call Retry for a failed run turn only by its own placeholder ($placeholder placeholder)",
+		async ({ own }) => {
+			const { session, sessionManager } = startSession([], undefined, undefined, () => [], false);
+			const turn = failedTurn("", ["call-x"], "run-a", 1_000);
+			const placeholder = createSyntheticToolResultMessage(
+				{ type: "toolCall", id: "call-x", name: "write", arguments: {} },
+				"error",
+			);
+			if (own) markRunMessage(placeholder, "run-a");
+			else markOutsideRuns(placeholder);
+			const messages: Message[] = [userPrompt("Write the draft.", 900), turn, placeholder];
+			for (const message of messages) sessionManager.appendMessage(message);
+			session.agent.replaceMessages(messages);
+			expect(session.hasAbortedToolCallTail).toBe(own);
+		},
+	);
+
+	it("a manual Retry asks again the run's failed turn past a tool result from outside the runs after it", async () => {
+		const { session, sessionManager, mock } = startStalledToolCall("assistant", "error");
+		await session.prompt("Write the draft.");
+		await session.waitForIdle();
+		await sessionManager.flush();
+		const turn = session.agent.state.messages.find(
+			message => message.role === "assistant" && !isReplyOutsideRuns(message),
+		);
+		if (turn?.role !== "assistant") throw new Error("Expected the run's turn");
+		// A result an external event ends after the run's turn and its placeholder: a call ran outside the runs.
+		const outsideResult: ToolResultMessage = {
+			role: "toolResult",
+			toolCallId: "outside-call",
+			toolName: "read",
+			content: [{ type: "text", text: "Outside result." }],
+			isError: false,
+			timestamp: turn.timestamp + 9,
+		};
+		session.agent.emitExternalEvent({ type: "message_end", message: outsideResult });
+		await sessionManager.flush();
+
+		const retried = await session.retry();
+		await session.waitForIdle();
+		const after = session.agent.state.messages;
+		expect({
+			retried,
+			calls: mock.calls.length,
+			turn: after.includes(turn),
+			outsideResult: after.includes(outsideResult),
+		}).toEqual({ retried: true, calls: 2, turn: false, outsideResult: true });
+	});
+
+	it("pairs a placeholder being written with the newest turn of its own run, past a later run's turn", () => {
+		const turn = failedTurn("", ["call-x"], "run-a", 1_000);
+		const later = failedTurn("Later run.", ["call-y"], "run-b", 2_000);
+		const branch = [turn, later].map((message, index) => ({ type: "message", id: `entry-${index}`, message }));
+		const placeholderOf = (runId: string | undefined) => {
+			const placeholder = createSyntheticToolResultMessage(
+				{ type: "toolCall", id: "call-x", name: "write", arguments: {} },
+				"error",
+			);
+			if (runId) markRunMessage(placeholder, runId);
+			return placeholder;
+		};
+		const orphaned = (runId: string | undefined) =>
+			isOrphanedSyntheticResult(() => branch as unknown as SessionEntry[], placeholderOf(runId));
+		// The run's placeholder pairs with its turn; another run's with the same call id does not. A placeholder stored
+		// before run ids pairs with the newest turn that is no reply from outside the runs, as before run ids: here the
+		// later run's, which made no such call.
+		expect({ own: orphaned("run-a"), otherRun: orphaned("run-c"), beforeRunIds: orphaned(undefined) }).toEqual({
+			own: false,
+			otherRun: true,
+			beforeRunIds: true,
+		});
+	});
+
+	it.each([
+		{ runIds: true, carried: ["assistant:run-b", "toolResult:run-b"] },
+		// Entries stored before run ids record none: no replacement is derived from them, and both failed turns stay
+		// carried with their placeholders.
+		{
+			runIds: false,
+			carried: ["assistant:none", "toolResult:none", "assistant:none", "toolResult:none"],
+		},
+	] as const)(
+		"a rebuild leaves out the failed turn of a run that a later run's turn replaced, with only its own placeholder, though both used one call id (run ids: $runIds)",
+		({ runIds, carried }) => {
+			const { sessionManager } = startSession([], undefined, undefined, () => [], false);
+			const placeholderOf = (runId: string | undefined) => {
+				const placeholder = createSyntheticToolResultMessage(
+					{ type: "toolCall", id: "call-x", name: "write", arguments: {} },
+					"error",
+				);
+				if (runId) markRunMessage(placeholder, runId);
+				return placeholder;
+			};
+			const first = runIds ? "run-a" : undefined;
+			const second = runIds ? "run-b" : undefined;
+			const messages: Message[] = [
+				userPrompt("Write the draft.", 900),
+				failedTurn("First try.", ["call-x"], first, 1_000),
+				placeholderOf(first),
+				failedTurn("Second try.", ["call-x"], second, 2_000),
+				placeholderOf(second),
+			];
+			for (const message of messages) sessionManager.appendMessage(message);
+			const rebuilt = sessionManager.buildSessionContext().messages;
+			expect({
+				listed: rebuilt.map(message => message.role),
+				carried: (getLeftOutTurns(rebuilt[0]!) ?? []).map(turn => `${turn.role}:${runIdOf(turn) ?? "none"}`),
+			}).toEqual({ listed: ["user"], carried: [...carried] });
+		},
+	);
+
+	it("a manual Retry of a stalled turn stored before run ids finds it past an outside reply, as before run ids", async () => {
+		const { session, sessionManager, mock } = startSession(
+			[{ content: ["Recovered."] }],
+			undefined,
+			undefined,
+			() => [],
+			false,
+		);
+		const turn = failedTurn("", ["call-x"], undefined, 1_000);
+		const outside: AssistantMessage = { ...failedTurn("Outside.", [], undefined, 1_000), stopReason: "stop" };
+		markReplyOutsideRuns(outside);
+		const placeholder = createSyntheticToolResultMessage(
+			{ type: "toolCall", id: "call-x", name: "write", arguments: {} },
+			"error",
+		);
+		const messages: Message[] = [userPrompt("Write the draft.", 900), turn, outside, placeholder];
+		for (const message of messages) sessionManager.appendMessage(message);
+		session.agent.replaceMessages(messages);
+
+		const retried = await session.retry();
+		await session.waitForIdle();
+		const after = session.agent.state.messages;
+		expect({
+			retried,
+			calls: mock.calls.length,
+			turn: after.includes(turn),
+			placeholder: after.includes(placeholder),
+			outside: after.includes(outside),
+		}).toEqual({ retried: true, calls: 1, turn: false, placeholder: false, outside: true });
+	});
+
+	/** A user prompt at `timestamp`. */
+	function userPrompt(text: string, timestamp: number): Message {
+		return { role: "user", content: text, timestamp };
+	}
+
+	/**
+	 * A failed assistant turn (a 400) with `text` and a call for each of `calls`, at `timestamp`, which records `runId`
+	 * as its run's id when given; with none, it reads as stored before run ids.
+	 */
+	function failedTurn(text: string, calls: readonly string[], runId: string | undefined, timestamp: number) {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected bundled Anthropic test model to exist");
+		const turn: AssistantMessage = {
+			role: "assistant",
+			content: [
+				...(text ? [{ type: "text" as const, text }] : []),
+				...calls.map(id => ({ type: "toolCall" as const, id, name: "write", arguments: {} })),
+			],
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "error",
+			errorMessage: BAD_REQUEST_400,
+			timestamp,
+		};
+		if (runId) markRunMessage(turn, runId);
+		return turn;
+	}
 
 	/** A message's role and text, and whether it is a reply from outside the runs. */
 	interface Turn {

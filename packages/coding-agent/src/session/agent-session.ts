@@ -518,6 +518,7 @@ import {
 	buildReplanTitleContext,
 	buildTitleDriftTurns,
 	CHECKPOINT_ACTIVE_REMINDER_TYPE,
+	clearRunId,
 	type CustomMessage,
 	type CustomMessagePayload,
 	convertMessagesForContextView,
@@ -533,9 +534,11 @@ import {
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
 	type InterruptedThinkingDetails,
 	isExcludedFromContext,
+	isFromOutsideRuns,
 	isReplyOutsideRuns,
 	kPersistedSessionEntryId,
-	markReplyOutsideRuns,
+	markOutsideRuns,
+	markRunMessage,
 	type PersistedAssistantMessage,
 	titleContextWordCount,
 	isUserAuthoredMessage,
@@ -547,6 +550,7 @@ import {
 	PLAN_MODE_CONTEXT_MESSAGE_TYPE,
 	type PythonExecutionMessage,
 	REWIND_REPORT_MESSAGE_TYPE,
+	runIdOf,
 	SILENT_ABORT_MARKER,
 	SKILL_PROMPT_MESSAGE_TYPE,
 	sanitizeAssistantForReparentedHistory,
@@ -2483,6 +2487,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#visibleCompactionRecoveryGeneration: number | undefined;
 	/** Monotonic count of `agent_start` events emitted on this session; detects attempts that end without starting a run. */
 	#runEpoch = 0;
+	/**
+	 * Each of the agent's newest runs, by the run's ordinal (`AgentEventOrder.run`): its id, made at random as the run
+	 * starts ({@link #runFor}) and recorded on every assistant turn and tool result the run writes
+	 * ({@link RunMessage}), and the calls of an earlier turn it runs again (`resumedCalls`, a tool replay): their results
+	 * record the run id of the turn that made the call (none for a turn stored before run ids), as they are its results.
+	 */
+	#runs = new Map<number, { id: string; resumedCalls?: Map<string, string | undefined> }>();
 	/**
 	 * Whether the `agent.continue()` run currently starting still needs a wake preparation if no delivered batch
 	 * prepared it before its first model call. Cleared once that first call is prepared or when the attempt ends.
@@ -7431,6 +7442,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * event/persistence pipeline during teardown.
 	 */
 	#handleAgentEvent = (event: AgentEvent): Promise<void> => {
+		// Whose message the event ends, as the run emits it, before the queued handlers and before any snapshot of the
+		// context (an end's snapshot copies the messages): every copy records the run's id ({@link #stampMessageOwner}).
+		this.#stampMessageOwner(event);
 		// Taken as the run emits it, before the queued handlers: the call that awaited the run reads it at once.
 		if (event.type === "agent_start") {
 			this.#runCount++;
@@ -8262,6 +8276,90 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#filterPendingNextTurnMessages(message => !dropped.has(message));
 	}
 
+	/**
+	 * The agent's run with ordinal `run` ({@link #runs}): its id is made at random the first time the session sees an
+	 * event of the run, its start, and never from anything a message holds, so no copy of a message and no other run has
+	 * it. The newest 64 runs are kept: a run's events reach the session while it runs, and while its end is handled.
+	 */
+	#runFor(run: number): { id: string; resumedCalls?: Map<string, string | undefined> } {
+		let entry = this.#runs.get(run);
+		if (entry === undefined) {
+			entry = { id: crypto.randomUUID() };
+			this.#runs.set(run, entry);
+			for (const old of this.#runs.keys()) {
+				if (this.#runs.size <= 64) break;
+				this.#runs.delete(old);
+			}
+		}
+		return entry;
+	}
+
+	/**
+	 * Records whose message `event` ends ({@link RunMessage}), before the message is persisted: an assistant turn or a
+	 * tool result one of the agent's runs ended records the run's id, or, for the result of a call of an earlier turn
+	 * the run runs again, that turn's; a reply or a tool result from outside the runs is stamped as one
+	 * ({@link markOutsideRuns}) and records no run's id, though it copies one. A run's start makes its
+	 * id, and finds the turns of the calls it runs again.
+	 *
+	 * The agent loop sends each assistant turn in its `message_end` as a copy and keeps its own object for its context,
+	 * which a run's `turn_end` and its `agent_end` (the settled messages) hand back: those objects record the same id,
+	 * by the same rule, given here as those events arrive, so a turn read from the settled messages (a failed turn a
+	 * recovery keeps) is still its run's. A message of theirs that already records an id or the outside stamp keeps it.
+	 */
+	#stampMessageOwner(event: AgentEvent): void {
+		const order = eventOrderOf(event);
+		if (event.type === "agent_start") {
+			if (order === undefined || order.external) return;
+			const run = this.#runFor(order.run);
+			if (!event.resumedToolCallIds?.length || run.resumedCalls) return;
+			run.resumedCalls = new Map();
+			const messages = this.agent.state.messages;
+			for (const callId of event.resumedToolCallIds) {
+				const turn = messages.findLast(
+					message =>
+						message.role === "assistant" &&
+						!isReplyOutsideRuns(message) &&
+						message.content.some(block => block.type === "toolCall" && block.id === callId),
+				);
+				run.resumedCalls.set(callId, runIdOf(turn));
+			}
+			return;
+		}
+		if (event.type === "turn_end" || event.type === "agent_end") {
+			if (order === undefined || order.external) return;
+			const run = this.#runFor(order.run);
+			const settled = event.type === "agent_end" ? event.messages : [event.message, ...event.toolResults];
+			for (const message of settled) {
+				if (message.role !== "assistant" && message.role !== "toolResult") continue;
+				if (runIdOf(message) !== undefined || isFromOutsideRuns(message)) continue;
+				this.#stampRunWrite(run, message);
+			}
+			return;
+		}
+		if (event.type !== "message_end") return;
+		const { message } = event;
+		if (message.role !== "assistant" && message.role !== "toolResult") return;
+		if (order === undefined || order.external) {
+			markOutsideRuns(message);
+			return;
+		}
+		this.#stampRunWrite(this.#runFor(order.run), message);
+	}
+
+	/**
+	 * Records on `message`, an assistant turn or a tool result `run` wrote, the run's id, or, for the result of a call
+	 * of an earlier turn the run runs again, that turn's ({@link #stampMessageOwner}).
+	 */
+	#stampRunWrite(run: { id: string; resumedCalls?: Map<string, string | undefined> }, message: AgentMessage): void {
+		if (message.role === "toolResult" && run.resumedCalls?.has(message.toolCallId)) {
+			const turnRunId = run.resumedCalls.get(message.toolCallId);
+			if (turnRunId === undefined) clearRunId(message);
+			else markRunMessage(message, turnRunId);
+			return;
+		}
+		markRunMessage(message, run.id);
+	}
+
 	#processAgentEvent = async (
 		event: AgentEvent,
 		endSnapshot?: { messages: AgentMessage[]; turnId: number; ttsrInterrupted?: boolean; runEnd?: boolean },
@@ -8277,6 +8375,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			ordinal: this.agent.eventOrdinal,
 			external: true,
 		};
+		// Whose message the event ends, before any await and before its persistence is queued below: a run's records
+		// the run's id, a reply from outside the runs is stamped as one and records none ({@link #stampMessageOwner}).
+		this.#stampMessageOwner(event);
 		// The run's own last reply, taken as its end arrives, before any await: a newer run's reply can take the slot
 		// while this end's maintenance waits, and another run's reply is not this end's.
 		const endRun = event.type === "agent_end" ? eventOrderOf(event)?.run : undefined;
@@ -8349,11 +8450,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#lastAssistantReply = { message: event.message, order: replyOrder };
 			// An external reply never settles a retry nor stands for a run: it does not outrank a kept failure. Its
 			// stamp is stored with it (persistence is queued below, after this), so every copy of it a rebuild, a
-			// reload or a resume hands back is still no run's reply ({@link isReplyOutsideRuns}). One that arrives while
-			// a transition or a manual compaction holds the events never reaches this handler: the pause stamps it
-			// ({@link #pauseAgentEvents}).
-			if (replyOrder.external) markReplyOutsideRuns(event.message);
-			else this.#lastReply = { message: event.message, order: replyOrder };
+			// reload or a resume hands back is still no run's reply ({@link isReplyOutsideRuns}); it was given at the
+			// top of this handler. One that arrives while a transition or a manual compaction holds the events never
+			// reaches this handler: the pause stamps it ({@link #pauseAgentEvents}).
+			if (!replyOrder.external) this.#lastReply = { message: event.message, order: replyOrder };
 			// A failed reply from outside the runs that this reply came after without leaves the live request history
 			// here, onto the message before it, as a rebuild leaves it out: the next request is the same, live or after a
 			// reload.
@@ -11465,14 +11565,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const kept: AgentEvent[] = [];
 		const drainedWrites = new Set<DrainedAgentEvent>();
 		const unsubscribeKeep = this.agent.subscribe(event => {
-			// The stamp the subscription's handler gives a reply from outside the runs, by the same rule
-			// ({@link #processAgentEvent}), given here, before the event is kept: each write of a kept event (the drain,
-			// the release, a disposal) stores its message alone, and the event's order, which says whose the reply is,
-			// does not go with it. Unstamped, the record would read back as a run's reply.
-			if (event.type === "message_end" && event.message.role === "assistant") {
-				const order = eventOrderOf(event);
-				if (order === undefined || order.external) markReplyOutsideRuns(event.message);
-			}
+			// The stamp the subscription's handler gives the message an event ends, by the same rule
+			// ({@link #processAgentEvent}, {@link #stampMessageOwner}), given here, before the event is kept: each write
+			// of a kept event (the drain, the release, a disposal) stores its message alone, and the event's order, which
+			// says whose the message is, does not go with it. Unstamped, a reply from outside the runs would read back as
+			// a run's reply, and a run's message would record no run's id.
+			this.#stampMessageOwner(event);
 			kept.push(event);
 		});
 		let released = false;

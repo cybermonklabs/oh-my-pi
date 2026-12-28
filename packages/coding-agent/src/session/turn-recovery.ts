@@ -95,10 +95,13 @@ import {
 	type CustomMessage,
 	isEmptyAssistantStop,
 	isExcludedFromContext,
+	isFromOutsideRuns,
 	isReplyOutsideRuns,
+	isResultOfTurn,
 	isUserAuthoredMessage,
 	operatorTitleText,
 	RETRY_REPLACED_TURN_ENTRY_TYPE,
+	runIdOf,
 	withoutLeftOutTurns,
 	withoutTrailingRepliesOutsideRuns,
 } from "./messages";
@@ -272,11 +275,13 @@ function expandCarriedTurnsForResume(messages: readonly AgentMessage[]): AgentMe
 
 /**
  * `messages` with each failed reply from outside the agent's runs ({@link isReplyOutsideRuns}, stopped by an error or
- * an abort) right before `reply`, and the tool results paired with its calls, moved onto the message before them
- * ({@link getLeftOutTurns}), as a rebuild of the session leaves such a reply out (`buildSessionContext`). `reply` came
- * after them without them, so the next request carries none of them, live or after a reload: the conversion puts a
- * carried turn back only where no assistant turn follows it. They stay in the context, on that message. Undefined
- * when no such reply sits right before `reply`.
+ * an abort) right before `reply`, and the results of its own calls ({@link isResultOfTurn}), moved onto the message
+ * before them ({@link getLeftOutTurns}), as a rebuild of the session leaves such a reply out (`buildSessionContext`).
+ * `reply` came after them without them, so the next request carries none of them, live or after a reload: the
+ * conversion puts a carried turn back only where no assistant turn follows it. They stay in the context, on that
+ * message. A run's result between them ({@link runIdOf}: a placeholder the loop wrote after the reply arrived at the
+ * run's turn's message_end) is no part of such a reply, also when the reply copied its call's id: it stays in the list,
+ * where it is. Undefined when no such reply sits right before `reply`.
  */
 export function withFailedRepliesOutsideRunsLeftOut(
 	messages: readonly AgentMessage[],
@@ -284,6 +289,7 @@ export function withFailedRepliesOutsideRunsLeftOut(
 ): AgentMessage[] | undefined {
 	const replyIndex = messages.lastIndexOf(reply);
 	const leftOut: LeftOutTurn[] = [];
+	const runResults: AgentMessage[] = [];
 	let start = replyIndex;
 	while (start > 0) {
 		let index = start - 1;
@@ -291,21 +297,20 @@ export function withFailedRepliesOutsideRunsLeftOut(
 		const candidate = messages[index];
 		if (candidate?.role !== "assistant" || !isReplyOutsideRuns(candidate) || candidate.continued === true) break;
 		if (candidate.stopReason !== "error" && candidate.stopReason !== "aborted") break;
-		const callIds = new Set<string>();
-		for (const block of candidate.content) {
-			if (block.type === "toolCall") callIds.add(block.id);
-		}
+		const between = messages.slice(index + 1, start);
 		const results: LeftOutTurn[] = [];
-		for (const result of messages.slice(index + 1, start)) {
-			if (result.role !== "toolResult" || !callIds.has(result.toolCallId)) break;
-			results.push(result);
+		const runs: AgentMessage[] = [];
+		for (const result of between) {
+			if (isResultOfTurn(candidate, result)) results.push(result);
+			else if (runIdOf(result) !== undefined) runs.push(result);
 		}
-		if (results.length !== start - index - 1) break;
+		if (results.length + runs.length !== between.length) break;
 		leftOut.unshift(candidate, ...results);
+		runResults.unshift(...runs);
 		start = index;
 	}
 	if (leftOut.length === 0) return undefined;
-	const kept = [...messages.slice(0, start), ...messages.slice(replyIndex)];
+	const kept = [...messages.slice(0, start), ...runResults, ...messages.slice(replyIndex)];
 	// With no message before them, a rebuild drops them too.
 	const previous = messages[start - 1];
 	if (previous) kept[start - 1] = withTurnsCarried(previous, leftOut);
@@ -390,17 +395,19 @@ function endsOnContinueReminder(messages: readonly AgentMessage[]): boolean {
 }
 
 /**
- * The end of the run's failed or aborted turn that ends `messages`, past the replies from outside the runs
- * ({@link isReplyOutsideRuns}) and the synthetic tool results after it in any order: a reply from outside the runs can
- * arrive at the turn's message_end, before the loop writes the placeholder results of its calls. Undefined when no
- * such turn ends them. A reply from outside the runs is never the turn a retry asks again, as the automatic retry finds
- * the run's turn behind it; it is no part of that turn, and a retry keeps it.
+ * The end of the run's failed or aborted turn that ends `messages`, past the replies and the tool results from outside
+ * the runs ({@link isFromOutsideRuns}: they record no run's id, though they copy one) and the synthetic tool results
+ * after it, in any order: a reply from outside the runs can arrive at the turn's message_end, before the loop writes
+ * the placeholder results of its calls. Undefined when no such turn ends them. A message from outside the runs is never
+ * the turn a retry asks again, nor a result that shows the turn's calls ran, as the automatic retry finds the run's
+ * turn behind it; it is no part of that turn, and a retry keeps it. A turn that records no run id and has no outside
+ * stamp (stored before run ids, or the session's own abort record) is a run's turn here, as before run ids.
  */
 function retryableAssistantTurnEnd(messages: readonly AgentMessage[]): number | undefined {
 	let turnEnd = conversationEnd(messages);
 	for (; turnEnd > 0; turnEnd--) {
 		const last = messages[turnEnd - 1]!;
-		if (!isReplyOutsideRuns(last) && !isSyntheticToolResultMessage(last)) break;
+		if (!isFromOutsideRuns(last) && !isSyntheticToolResultMessage(last)) break;
 	}
 	const message = messages[turnEnd - 1];
 	if (message?.role !== "assistant") return undefined;
@@ -410,20 +417,17 @@ function retryableAssistantTurnEnd(messages: readonly AgentMessage[]): number | 
 
 /**
  * The synthetic tool results in `messages` of the run's turn that ends at `turnEnd`
- * ({@link retryableAssistantTurnEnd}): the placeholders after it paired with its calls. They belong to the turn
- * wherever they sit, also past a reply from outside the runs.
+ * ({@link retryableAssistantTurnEnd}): the placeholders after it that are the results of its calls
+ * ({@link isResultOfTurn}: written by its run, with the id of one of its calls). They belong to the turn wherever they
+ * sit, also past a reply from outside the runs; a placeholder of another run, or from outside the runs, is none of
+ * them though it has one of its calls' ids, nor is one of its run's placeholders for a call the turn did not make.
  */
 function syntheticResultsOf(messages: readonly AgentMessage[], turnEnd: number): Set<AgentMessage> {
 	const turn = messages[turnEnd - 1];
-	const callIds = new Set<string>();
-	if (turn?.role === "assistant") {
-		for (const block of turn.content) {
-			if (block.type === "toolCall") callIds.add(block.id);
-		}
-	}
 	const results = new Set<AgentMessage>();
+	if (!turn) return results;
 	for (const message of messages.slice(turnEnd)) {
-		if (isSyntheticToolResultMessage(message) && callIds.has(message.toolCallId)) results.add(message);
+		if (isSyntheticToolResultMessage(message) && isResultOfTurn(turn, message)) results.add(message);
 	}
 	return results;
 }
@@ -824,7 +828,8 @@ type RecoveryTarget = {
 /**
  * What a recovery writes on the session entry of a failed assistant turn: a
  * closing retry saga's `retryRecovery`, and `continued` on a turn kept in
- * context that a later turn has continued from (`AssistantMessage.continued`).
+ * context that a later turn has continued from (`AssistantMessage.continued`):
+ * only on the entry whose message records the turn's run id ({@link runIdOf}).
  */
 type RecoveryStamp = RecoveryTarget & {
 	retryRecovery?: AssistantRetryRecovery;
@@ -835,17 +840,22 @@ type RecoveryStamp = RecoveryTarget & {
  * The assistant entry of `branch` that `entryId` names, else the newest one
  * whose message has `persistenceKey` and is a run's reply: every caller looks
  * for a run's turn, and a reply from outside the runs is never one, even with
- * the same key and content ({@link isReplyOutsideRuns}).
+ * the same key and content ({@link isReplyOutsideRuns}). With `runId`, only an
+ * entry whose message records that run's id ({@link runIdOf}) is the turn's:
+ * another run's turn with the same key, or the entry an id of another run's
+ * turn names, is not.
  */
 function branchAssistantEntry(
 	branch: readonly SessionEntry[],
 	entryId: string | undefined,
 	persistenceKey: string,
+	runId?: string,
 ): RecoveryTarget | undefined {
 	let byKey: RecoveryTarget | undefined;
 	for (let index = branch.length - 1; index >= 0; index--) {
 		const entry = branch[index]!;
 		if (entry.type !== "message" || entry.message.role !== "assistant") continue;
+		if (runId !== undefined && runIdOf(entry.message) !== runId) continue;
 		if (entry.id === entryId) return { entryId: entry.id };
 		if (byKey || sessionMessagePersistenceKey(entry.message) !== persistenceKey) continue;
 		if (isReplyOutsideRuns(entry.message)) continue;
@@ -2829,9 +2839,12 @@ export class TurnRecovery {
 	/**
 	 * The `continued` stamps for the kept turns a successful turn continued
 	 * from (`taken`, or those kept now): each one the live context still holds
-	 * (matched by persistence key among the runs' replies: a reply from outside
-	 * the runs with the same key is another reply, and holds no run's turn) and
-	 * the current branch records. Forgets every kept turn: one the live context
+	 * and the current branch records, matched by the turn's run id
+	 * ({@link runIdOf}) and then its persistence key. Another run's turn with
+	 * the same key, or a reply from outside the runs with it, holds no kept
+	 * turn. Each stamp goes only on the entry whose message records the run
+	 * id. A kept turn stored before run ids records none: no
+	 * stamp is derived from it. Forgets every kept turn: one the live context
 	 * dropped (a compaction, a switch across a compaction boundary, a prune)
 	 * stays unmarked, as the context rebuilt from the session leaves it out too.
 	 */
@@ -2839,21 +2852,23 @@ export class TurnRecovery {
 		const turns = taken ?? this.#keptTurns;
 		if (!taken) this.#keptTurns = [];
 		if (turns.length === 0) return [];
-		const liveKeys = new Set<string>();
+		const live = new Set<string>();
 		for (const message of this.#host.agent.state.messages) {
-			if (message.role !== "assistant" || isReplyOutsideRuns(message)) continue;
+			const runId = runIdOf(message);
+			if (message.role !== "assistant" || runId === undefined) continue;
 			const key = sessionMessagePersistenceKey(message);
-			if (key) liveKeys.add(key);
+			if (key) live.add(`${runId}\0${key}`);
 		}
-		const held: { turn: AssistantMessage; persistenceKey: string }[] = [];
+		const held: { turn: AssistantMessage; runId: string; persistenceKey: string }[] = [];
 		for (const turn of turns) {
+			const runId = runIdOf(turn);
 			const persistenceKey = sessionMessagePersistenceKey(turn);
-			if (persistenceKey === undefined || !liveKeys.has(persistenceKey)) continue;
+			if (runId === undefined || persistenceKey === undefined || !live.has(`${runId}\0${persistenceKey}`)) continue;
 			await this.#host.waitForSessionMessagePersistence(turn);
-			held.push({ turn, persistenceKey });
+			held.push({ turn, runId, persistenceKey });
 		}
-		const targetOf = (branch: readonly SessionEntry[], { turn, persistenceKey }: (typeof held)[number]) =>
-			branchAssistantEntry(branch, this.#host.persistedAssistantEntryId(turn), persistenceKey);
+		const targetOf = (branch: readonly SessionEntry[], { turn, runId, persistenceKey }: (typeof held)[number]) =>
+			branchAssistantEntry(branch, this.#host.persistedAssistantEntryId(turn), persistenceKey, runId);
 		// A held turn's entry, if written, is in the branch's newest part unless a compaction appended since put the cut
 		// past it while the live context kept the turn.
 		const branch = await storedBranchFor(this.#host.sessionManager, newest =>
@@ -6631,17 +6646,13 @@ export class TurnRecovery {
 	}
 
 	/**
-	 * Removes only the specific failed assistant turn `selected` (and any paired tool results right after it) from the
-	 * carrier holding it in `messages`, leaving every earlier carried failure intact.
+	 * Removes only the specific failed assistant turn `selected` (and the results of its calls right after it,
+	 * {@link isResultOfTurn}) from the carrier holding it in `messages`, leaving every earlier carried failure intact.
 	 */
 	#removeSelectedLeftOutTurn(
 		messages: readonly AgentMessage[],
 		selected: AssistantMessage,
 	): AgentMessage[] | undefined {
-		const callIds = new Set<string>();
-		for (const block of selected.content) {
-			if (block.type === "toolCall") callIds.add(block.id);
-		}
 		let changed = false;
 		const next = messages.map(message => {
 			const carried = getLeftOutTurns(message);
@@ -6651,11 +6662,7 @@ export class TurnRecovery {
 			);
 			if (targetIndex < 0) return message;
 			let end = targetIndex + 1;
-			while (end < carried.length) {
-				const candidate = carried[end];
-				if (candidate.role !== "toolResult" || !callIds.has(candidate.toolCallId)) break;
-				end++;
-			}
+			while (end < carried.length && isResultOfTurn(selected, carried[end]!)) end++;
 			changed = true;
 			const remaining = [...carried.slice(0, targetIndex), ...carried.slice(end)];
 			if (remaining.length === 0) {

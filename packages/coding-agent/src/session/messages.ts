@@ -52,7 +52,15 @@ import {
 } from "@oh-my-pi/pi-agent-core/compaction/message-cache";
 import { convertMessageToLlm, wrapFileMention } from "@oh-my-pi/pi-agent-core/compaction/messages";
 import { INPUT_THINKING_OWNER, type InputThinkingOwner } from "@oh-my-pi/pi-agent-core/types";
-import type { AssistantMessage, ImageContent, Message, TextContent, Tool, UserMessage } from "@oh-my-pi/pi-ai";
+import type {
+	AssistantMessage,
+	ImageContent,
+	Message,
+	TextContent,
+	Tool,
+	ToolResultMessage,
+	UserMessage,
+} from "@oh-my-pi/pi-ai";
 import {
 	copyLeftOutTurns,
 	copyPerCallContextMessage,
@@ -1395,14 +1403,91 @@ export type PersistedAssistantMessage = AssistantMessage & { [kPersistedSessionE
  */
 export type ReplyOutsideRuns = AssistantMessage & { outsideRuns?: true };
 
-/** Stamps `message` as a reply from outside the agent's runs ({@link ReplyOutsideRuns}). */
+/**
+ * Stamps `message` as a reply from outside the agent's runs ({@link ReplyOutsideRuns}). Such a reply records no run's id
+ * ({@link runIdOf}), also when it is a copy of a run's reply: a copied id is cleared here.
+ */
 export function markReplyOutsideRuns(message: AssistantMessage): void {
 	(message as ReplyOutsideRuns).outsideRuns = true;
+	clearRunId(message);
 }
 
 /** Whether `message` is a reply from outside the agent's runs ({@link ReplyOutsideRuns}). */
 export function isReplyOutsideRuns(message: AgentMessage): boolean {
 	return message.role === "assistant" && (message as ReplyOutsideRuns).outsideRuns === true;
+}
+
+/**
+ * Stamps `message`, an assistant reply or a tool result an external event's `message_end` ended, as one from outside
+ * the agent's runs, by the stamp a reply has ({@link ReplyOutsideRuns}): it records no run's id ({@link runIdOf}), also
+ * when it is a copy of a run's message.
+ */
+export function markOutsideRuns(message: AgentMessage): void {
+	if (message.role === "assistant") {
+		markReplyOutsideRuns(message);
+	} else if (message.role === "toolResult") {
+		Object.assign(message, { outsideRuns: true });
+		clearRunId(message);
+	}
+}
+
+/** Whether `message` is an assistant reply or a tool result from outside the agent's runs ({@link markOutsideRuns}). */
+export function isFromOutsideRuns(message: AgentMessage): boolean {
+	if (message.role !== "assistant" && message.role !== "toolResult") return false;
+	return "outsideRuns" in message && message.outsideRuns === true;
+}
+
+/**
+ * A message one of the agent's runs wrote: each assistant turn of a run (with its tool calls) and each tool result it
+ * writes (a call's result, the placeholder result of a call that never ran) records the run's id. The session makes
+ * the id at random when the run starts, never from anything a message holds ({@link markRunMessage}): two runs can
+ * write replies with one persistence key and one tool-call id, and a reply from outside the runs can copy both, but no
+ * two runs have one id, and a message from outside the runs records none ({@link markOutsideRuns}). Which run's a turn,
+ * a tool result or a kept turn is, is read from this id; the persistence key and the tool-call ids are checked only
+ * after it. A message that records no id and has no outside stamp was stored before run ids existed, or is a record
+ * the session wrote itself (the abort record of a cut-off turn, the results of its interrupted calls): the rules from
+ * before run ids apply to it. Providers build their wire messages from named fields and never send it.
+ */
+export type RunMessage = (AssistantMessage | ToolResultMessage) & { runId?: string };
+
+/** Records that `message`, an assistant turn or a tool result, is one of run `runId`'s ({@link RunMessage}). */
+export function markRunMessage(message: AgentMessage, runId: string): void {
+	if (message.role === "assistant" || message.role === "toolResult") (message as RunMessage).runId = runId;
+}
+
+/** Clears the run id `message` carries: a message from outside the runs records none ({@link RunMessage}). */
+export function clearRunId(message: AgentMessage): void {
+	if ("runId" in message) delete (message as RunMessage).runId;
+}
+
+/**
+ * The id of the run that wrote `message` ({@link RunMessage}); undefined for a message no run wrote (one from outside
+ * the runs, a user or custom message, a record the session wrote) and for one stored before run ids.
+ */
+export function runIdOf(message: AgentMessage | undefined): string | undefined {
+	if (message === undefined || (message.role !== "assistant" && message.role !== "toolResult")) return undefined;
+	if (isFromOutsideRuns(message)) return undefined;
+	const runId = (message as RunMessage).runId;
+	return typeof runId === "string" ? runId : undefined;
+}
+
+/**
+ * Whether `result` is the result of one of `turn`'s calls: it has the id of one of the turn's calls, and a run's result
+ * ({@link runIdOf}) is only its own run's turn's. A run's turn takes no result from outside the runs
+ * ({@link isFromOutsideRuns}), and no result of another run, though either has the call's id; nor is one of the run's
+ * results for a call the turn did not make. A result that records no id and has no outside stamp (stored before run
+ * ids, or the session's own) pairs by the call id alone, as before run ids, as does a turn from outside the runs or one
+ * stored before run ids with any result that records no run id.
+ */
+export function isResultOfTurn(turn: AgentMessage, result: AgentMessage): result is ToolResultMessage {
+	if (turn.role !== "assistant" || result.role !== "toolResult") return false;
+	const resultRunId = runIdOf(result);
+	if (resultRunId !== undefined) {
+		if (resultRunId !== runIdOf(turn)) return false;
+	} else if (isFromOutsideRuns(result) && runIdOf(turn) !== undefined) {
+		return false;
+	}
+	return turn.content.some(block => block.type === "toolCall" && block.id === result.toolCallId);
 }
 
 /**

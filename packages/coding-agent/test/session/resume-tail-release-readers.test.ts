@@ -290,11 +290,13 @@ function idsMissingFromRecords(entries: readonly SessionEntry[]): Record<string,
 /**
  * `value` as JSON, with each entry id minted after the reopen ({@link REOPEN_IDS} on) named by its order of first
  * appearance: the two runs of a feature mint other ids at other times (the partial one names a cold store's file when
- * it reads the entries before the cut), which changes no entry.
+ * it reads the entries before the cut), which changes no entry. The id of each agent run, which its messages record
+ * (`runId`, the whole minted id), is named the same way: it is made when the run starts, after a different count of
+ * ids on each path.
  */
 function withMintedIdsNamed(value: unknown): string {
 	const names = new Map<string, string>();
-	return JSON.stringify(value).replace(/\b001[0-9a-f]{5}\b/g, id => {
+	return JSON.stringify(value).replace(/\b(?:00000000-0000-4000-8000-0000)?001[0-9a-f]{5}\b/g, id => {
 		let name = names.get(id);
 		if (name === undefined) {
 			name = `minted-${names.size + 1}`;
@@ -310,10 +312,30 @@ function sessionOutcome(manager: SessionManager, requests: readonly unknown[]): 
 }
 
 /**
+ * `value` with the digest of each stored line it points to (a `line` beside a `digest`, as a reducer state of a resume
+ * record holds) that records a minted UUID (a run id) taken again over the line in `file` with its minted ids named
+ * ({@link withMintedIdsNamed}): the run id is made after a different count of ids on each path, which changes the
+ * stored digest but nothing else in the line. Every other digest stays as stored.
+ */
+function withLineDigestsNamed(value: unknown, file: Uint8Array): unknown {
+	if (Array.isArray(value)) return value.map(item => withLineDigestsNamed(item, file));
+	if (value === null || typeof value !== "object") return value;
+	const plain: Record<string, unknown> = Object.fromEntries(
+		Object.entries(value).map(([key, field]) => [key, withLineDigestsNamed(field, file)]),
+	);
+	const line = plain.line as { start?: unknown; bytes?: unknown } | null | undefined;
+	if (typeof plain.digest !== "string" || typeof line?.start !== "number" || typeof line.bytes !== "number")
+		return plain;
+	const text = new TextDecoder().decode(file.subarray(line.start, line.start + line.bytes));
+	if (!/\b00000000-0000-4000-8000-0000001[0-9a-f]{5}\b/.test(text)) return plain;
+	return { ...plain, digest: new Bun.CryptoHasher("sha256").update(withMintedIdsNamed(text)).digest("hex") };
+}
+
+/**
  * What a later full open of the fixture's stored session gives, {@link withMintedIdsNamed}: a {@link storedOutcome}
- * whose newest entries are {@link withRecordStatesDecoded}, and the newest messages of the context it rebuilds for the
- * model, without their {@link TIMINGS}. Every compaction record's id filter holds each entry before its cut
- * ({@link idsMissingFromRecords}).
+ * whose newest entries are {@link withRecordStatesDecoded} and {@link withLineDigestsNamed}, and the newest messages of
+ * the context it rebuilds for the model, without their {@link TIMINGS}. Every compaction record's id filter holds each
+ * entry before its cut ({@link idsMissingFromRecords}).
  */
 async function reopenedOutcome(f: Fixture): Promise<string> {
 	const reopened = await SessionManager.open(f.file, f.dir, new FullReadStorage(), { suppressBreadcrumb: true });
@@ -323,9 +345,10 @@ async function reopenedOutcome(f: Fixture): Promise<string> {
 		expect(idsMissingFromRecords(entries)).toEqual({});
 		const withoutTimings = (value: unknown) =>
 			JSON.parse(JSON.stringify(value, (key, field) => (Object.hasOwn(TIMINGS, key) ? undefined : field)));
+		const file = await Bun.file(f.file).bytes();
 		const stored = {
 			shape: shapeOf(entries),
-			newest: withoutTimings(entries.slice(-6).map(withRecordStatesDecoded)),
+			newest: withLineDigestsNamed(withoutTimings(entries.slice(-6).map(withRecordStatesDecoded)), file),
 			leaf: reopened.getLeafId(),
 		};
 		const context = withoutTimings(reopened.buildSessionContext().messages.slice(-6));
