@@ -640,6 +640,7 @@ if [ "${LEGACY:-0}" != 1 ]; then
 fi
 case "\$inv" in ignored | ignored-display | ignored-root | ignored-opt | opt-build) has --test_timeout=1200 ;; esac
 case "\$inv" in ignored-display | ignored-root | sticky-user | sticky-root | ignored-opt | opt-build) has --strategy=TestRunner=local ;; esac
+case " \${args[*]} " in *" --test_arg=--include-ignored "*) has --strategy=TestRunner=local ;; esac
 [ "\$inv" = ignored-display ] || [ -z "\$display" ] || { echo "stub: bazel test (\$inv) gives DISPLAY" >&2; exit 2; }
 if [ "\$inv" = main ]; then
 	[ "\${targets[0]:-}" = //crates/... ] || { echo "stub: main run's targets are [\${targets[*]}]" >&2; exit 2; }

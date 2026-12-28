@@ -972,7 +972,9 @@ if [ -z "$only" ]; then
 	done
 else
 	# Only the listed tests, and the canary: each target once, with libtest's
-	# --exact filters for its names.
+	# --exact filters for its names. Out of the sandbox: one of them launches an
+	# application, and macOS ignores the arguments and the environment that a
+	# sandboxed process gives an application.
 	{
 		cat "$tmp/only.tsv"
 		printf '%s\n' "$RUST_TEST_CANARY" | awk '{ t = $1; $1 = ""; sub(/^ +/, ""); print t "\t" $0 }'
@@ -984,7 +986,7 @@ else
 		while IFS=$'\t' read -r t name; do
 			[ "$t" = "$target" ] && filters+=(--test_arg="$name")
 		done <"$tmp/only-run.tsv"
-		bazel_test "only-$n" "$tmpdir_under" "${flaky_flags[@]}" --test_arg=--include-ignored --test_arg=--exact "${filters[@]}" -- "$target"
+		bazel_test "only-$n" "$tmpdir_under" --strategy=TestRunner=local "${flaky_flags[@]}" --test_arg=--include-ignored --test_arg=--exact "${filters[@]}" -- "$target"
 	done < <(cut -f1 "$tmp/only-run.tsv" | LC_ALL=C sort -u)
 fi
 if [ ! -s "$rows" ]; then
