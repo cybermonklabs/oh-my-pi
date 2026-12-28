@@ -15,6 +15,13 @@ export interface IrcSessionName {
 	 * report for it is that conversation's only while the conversation's branch still holds the turn that asked.
 	 */
 	entryId?: string;
+	/**
+	 * The sender session's leaf was at the root as the send started (no entry yet, or a leaf reset to the root, as
+	 * `resetLeaf` does, before the next entry): the message asked from before any entry of its branch, a place every
+	 * branch of that conversation holds. Never set with {@link entryId}. A name with neither does not say where the
+	 * message asked (the sender's leaf could not be read).
+	 */
+	beforeFirstEntry?: true;
 }
 
 /** Serializable peer message retained in coordination result snapshots. */

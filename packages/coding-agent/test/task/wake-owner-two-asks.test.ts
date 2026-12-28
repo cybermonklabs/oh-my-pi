@@ -22,6 +22,7 @@ import { IrcBus, type IrcSend } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { sessionNameOf } from "@oh-my-pi/pi-coding-agent/irc/owner-report";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { IrcBridge } from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
 import { attachIrcWakeTurnMonitor } from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import type { IrcDeliveryReceipt } from "@oh-my-pi/pi-tui/tools/irc";
@@ -388,7 +389,8 @@ it("keeps a settled report the asking conversation's while its branch holds any 
 }, 20_000);
 
 /**
- * An ask that named no entry is on every branch of its conversation: after two later asks with entries, a leaf move
+ * An ask made before its conversation's first entry (`beforeFirstEntry`, which `sessionNameOf` stamps on a send from a
+ * session with no entry yet) is on every branch of its conversation: after two later asks with entries, a leaf move
  * back past both leaves the job that conversation's, and the report is its task result, once. The binding then names
  * no entry (neither `entryId` nor `askedAt`).
  */
@@ -405,11 +407,17 @@ it("keeps an instance-stamped ask without an entry after both later named asks l
 		if (entryId) acceptedEntries.add(entryId);
 	});
 	try {
-		// The conversation's first ask names its instance and no entry, as a send made before its first turn does.
+		// A session with no entry yet names itself so: no entry, and marked as before its first entry.
+		const { live: fresh } = rows.session({ model: rows.sol, answer: () => ({ content: ["fresh"] }) });
+		const freshName = sessionNameOf(fresh);
+		expect(freshName?.entryId).toBeUndefined();
+		expect(freshName?.beforeFirstEntry).toBe(true);
+		// The conversation's first ask names its instance and session, made before its first entry.
 		const entryless = await IrcBus.global().send({
 			from: parent,
 			to: child,
 			fromInstance: original,
+			fromSession: { sessionId: main.sessionManager.getSessionId(), beforeFirstEntry: true },
 			body: "first, from the conversation without a leaf",
 		});
 		expect(entryless.outcome).toBe("woken");
@@ -447,3 +455,133 @@ it("keeps an instance-stamped ask without an entry after both later named asks l
 		await manager.dispose({ timeoutMs: 1_000 });
 	}
 }, 20_000);
+
+/**
+ * An ask can name its conversation and no entry for a reason other than being sent before the conversation's first
+ * entry: the asking session's leaf was not read (`sessionNameOf` of a handle that cannot read it) or not confirmed
+ * (`conversationOf` read the session changing). Such an ask does not say where it was made, so it exempts no other ask
+ * from the entry check: after it and two named asks, a leaf move back past where all three were made leaves the job
+ * the conversation's no longer, and the report is one marked message, no task result. The binding names the named
+ * asks.
+ */
+it("an ask whose entry was not read keeps the named asks' entry check", async () => {
+	const manager = new AsyncJobManager({});
+	const main = await parentSession(manager, "this thread");
+	const original = main.instanceId;
+	await promptAndSettle(main, firstPrompt);
+	const reports = reportsToParent();
+	const { live, one, two } = twiceHeldChild(manager);
+	try {
+		// After the conversation's first turn, an ask that names the session and no entry: its leaf was not read.
+		const unread = await IrcBus.global().send({
+			from: parent,
+			to: child,
+			fromInstance: original,
+			fromSession: { sessionId: main.sessionManager.getSessionId() },
+			body: "first, from the conversation whose leaf was not read",
+		});
+		expect(unread.outcome).toBe("woken");
+		await withTimeout(one.ready.promise, 3_000, "the ask without an entry did not start the real child");
+		const first = await askFrom(main, "an ask with the first turn's leaf");
+		expect(first.outcome).toBe("injected");
+		one.go.resolve();
+		await withTimeout(two.ready.promise, 3_000, "the real child never reached the next step");
+		await promptAndSettle(main, secondPrompt);
+		const second = await askFrom(main, "an ask with the second leaf");
+		expect(second.outcome).toBe("injected");
+		expect((await main.navigateTree(promptEntry(main, firstPrompt), { origin: "outside" })).cancelled).toBe(false);
+		await promptAndSettle(main, laterPrompt);
+		expect(main.instanceId).toBe(original);
+		expect(main.holdsEntry(first.entryId)).toBe(false);
+		expect(main.holdsEntry(second.entryId)).toBe(false);
+		two.go.resolve();
+		await settle(live, manager, main, reports);
+		const binding = manager.getJob(child)?.ownerConversation;
+		const state = {
+			seen: seenBy(main),
+			bindingNamesAnEntry: binding?.entryId !== undefined || binding?.askedAt !== undefined,
+		};
+		console.log(`unread entry: ${JSON.stringify({ ...state, binding, holder: manager.resultClaimHolder(child) })}`);
+		expect(state).toEqual({ seen: { marked: 1, unmarked: 0 }, bindingNamesAnEntry: true });
+	} finally {
+		one.go.resolve();
+		two.go.resolve();
+		await manager.dispose({ timeoutMs: 1_000 });
+	}
+}, 20_000);
+
+/**
+ * Two asks of one conversation that the child takes in one batched wake (the relay answers that conversation once):
+ * one whose entry was not read and one made at a named entry, in either order. The binding keeps both, so it names the
+ * named ask's entry: a leaf move back past it leaves the job the conversation's no longer, and the report is one
+ * marked message, no task result.
+ */
+it.each(["unread first", "named first"] as const)(
+	"a batched owner wake still checks the named ask (%s)",
+	async order => {
+		const manager = new AsyncJobManager({});
+		const main = await parentSession(manager, "this thread");
+		const original = main.instanceId;
+		await promptAndSettle(main, firstPrompt);
+		await promptAndSettle(main, secondPrompt);
+		const reports = reportsToParent();
+		const { live, one, two } = twiceHeldChild(manager);
+		await live.setWorkPoolYieldItems([{ id: "reader-queued-item", index: 0 }]);
+		const firstParked = Promise.withResolvers<void>();
+		const secondParked = Promise.withResolvers<void>();
+		let parked = 0;
+		const queue = IrcBridge.prototype.queueDeferredWake;
+		vi.spyOn(IrcBridge.prototype, "queueDeferredWake").mockImplementation(function (this: IrcBridge, records) {
+			queue.call(this, records);
+			if (++parked === 1) firstParked.resolve();
+			if (parked === 2) secondParked.resolve();
+		});
+		const unreadBody = "coalesced ask whose entry was unread";
+		const namedBody = "coalesced ask with a named entry";
+		const unread = () =>
+			IrcBus.global().send({
+				from: parent,
+				to: child,
+				fromInstance: original,
+				fromSession: { sessionId: main.sessionManager.getSessionId() },
+				body: unreadBody,
+			});
+		const named = () => askFrom(main, namedBody);
+		try {
+			if (order === "unread first") expect((await unread()).outcome).toBe("woken");
+			if (order === "unread first") await withTimeout(firstParked.promise, 3_000, "first wake was not parked");
+			const bound = await named();
+			if (order === "named first") await withTimeout(firstParked.promise, 3_000, "first wake was not parked");
+			expect(bound.outcome).toBe("woken");
+			if (order === "named first") expect((await unread()).outcome).toBe("woken");
+			expect(live.hasQueuedIrcFrom(parent)).toBe(true);
+			await withTimeout(secondParked.promise, 3_000, "second wake was not parked");
+			await live.setWorkPoolYieldItems([]);
+			await withTimeout(one.ready.promise, 3_000, "the batched wake did not start");
+			const messages = live.agent.state.messages.filter(
+				record => record.role === "custom" && record.customType === "irc:incoming",
+			);
+			expect(messages.map(record => Reflect.get(Reflect.get(record, "details") as object, "message"))).toEqual(
+				order === "unread first" ? [unreadBody, namedBody] : [namedBody, unreadBody],
+			);
+			one.go.resolve();
+			await withTimeout(two.ready.promise, 3_000, "the batched wake did not reach its second tool");
+			expect((await main.navigateTree(promptEntry(main, firstPrompt), { origin: "outside" })).cancelled).toBe(false);
+			await promptAndSettle(main, laterPrompt);
+			expect(main.instanceId).toBe(original);
+			expect(main.holdsEntry(bound.entryId)).toBe(false);
+			two.go.resolve();
+			await settle(live, manager, main, reports);
+			const binding = manager.getJob(child)?.ownerConversation;
+			const state = { seen: seenBy(main), bindingNamesTheAsk: binding?.entryId === bound.entryId };
+			console.log(JSON.stringify({ order, state, binding }));
+			expect(state).toEqual({ seen: { marked: 1, unmarked: 0 }, bindingNamesTheAsk: true });
+		} finally {
+			one.go.resolve();
+			two.go.resolve();
+			await live.setWorkPoolYieldItems([]);
+			await manager.dispose({ timeoutMs: 1_000 });
+		}
+	},
+	20_000,
+);

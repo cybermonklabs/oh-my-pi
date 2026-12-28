@@ -3627,7 +3627,22 @@ interface WakeSource {
 	fromSession?: IrcSessionName;
 }
 
+/** The wakers of a turn, one per sender session instance: the relay answers each once ({@link wakeAsks} keeps all). */
 function wakeSources(records: AgentMessage[], selfId: string): WakeSource[] {
+	const sources: WakeSource[] = [];
+	for (const source of wakeAsks(records, selfId)) {
+		// Two agents that held one name in turn are two wakers, each owed its own answer.
+		if (sources.some(known => known.from === source.from && known.fromInstance === source.fromInstance)) continue;
+		sources.push(source);
+	}
+	return sources;
+}
+
+/**
+ * Every record that asked a turn for an answer, in order, one per record: a sender instance's records stay apart, so
+ * an owner binding reads where each of them asked ({@link wakeSources} collapses them for the relay).
+ */
+function wakeAsks(records: AgentMessage[], selfId: string): WakeSource[] {
 	const sources: WakeSource[] = [];
 	for (const record of records) {
 		if (record.role !== "custom") continue;
@@ -3637,8 +3652,6 @@ function wakeSources(records: AgentMessage[], selfId: string): WakeSource[] {
 		const instance = details ? Reflect.get(details, "fromInstance") : undefined;
 		const fromInstance = typeof instance === "string" ? instance : undefined;
 		const fromSession = details ? ircSessionName(Reflect.get(details, "fromSession")) : undefined;
-		// Two agents that held one name in turn are two wakers, each owed its own answer.
-		if (sources.some(source => source.from === from && source.fromInstance === fromInstance)) continue;
 		// Automated wake-turn relays are answers, not wake sources: relaying one
 		// back would ping-pong two idle peers forever. A broadcast leg is not one
 		// either: it asks no one in particular, so relaying every woken peer's
@@ -3670,6 +3683,7 @@ function ircSessionName(value: unknown): IrcSessionName | undefined {
 		sessionId: value.sessionId,
 		...(typeof value.title === "string" && value.title ? { title: value.title } : {}),
 		...(typeof value.entryId === "string" && value.entryId ? { entryId: value.entryId } : {}),
+		...(value.beforeFirstEntry === true && !value.entryId ? { beforeFirstEntry: true as const } : {}),
 	};
 }
 
@@ -4010,8 +4024,10 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 		const ownerSources = wakeSources(records, id).filter(source => source.from === ownerId);
 		const namedAsker = (source: WakeSource | undefined): string | undefined =>
 			source?.instanceGuessed ? undefined : source?.fromInstance;
-		for (const source of ownerSources) {
-			const instance = namedAsker(source);
+		// Every ask of the owner's records, also two of one conversation that the relay answers once: each names where
+		// in that conversation it asked, and an ask whose entry was not read exempts none of them.
+		for (const source of wakeAsks(records, id)) {
+			const instance = source.from === ownerId ? namedAsker(source) : undefined;
 			if (instance !== undefined) addAsk({ instanceId: instance, ...source.fromSession });
 		}
 		const ownerWoken = ownerSources.length > 0;
@@ -4118,20 +4134,32 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			if (current === undefined || !asker) return undefined;
 			// Every entry that conversation asked at, when it asked from more than one: the job stays its while its
 			// branch holds any of them (`holdsAnAsk`), so a leaf move after the turn settled that leaves the newest ask
-			// but keeps an older one does not take the report from it. An ask that named no entry is on every branch of
-			// its conversation: with one, the job stays that conversation's wherever its leaf moves, so the binding
-			// names no entry at all (neither `entryId` nor `askedAt`), and `holdsAnAsk` holds.
+			// but keeps an older one does not take the report from it. An ask made at the root, before any entry of its
+			// branch (`beforeFirstEntry`: a new session, or a leaf reset to the root), is on every branch of its
+			// conversation: with one, the job stays that conversation's wherever its leaf moves, so the binding names no
+			// entry at all (neither `entryId` nor `askedAt`), and `holdsAnAsk` holds. An ask that names no entry for
+			// another reason (its leaf was not read) says nowhere it was made: it exempts no other ask, and the binding
+			// names the entries of the asks that named one.
 			const own = askers.get(current) ?? [];
-			const askedNowhere = own.some(ask => ask.entryId === undefined);
-			const entries = new Set(own.flatMap(ask => (ask.entryId === undefined ? [] : [ask.entryId])));
-			const asks = !askedNowhere && entries.size > 1 ? { askedAt: [...entries] } : {};
+			const askedFromTheStart = own.some(ask => ask.beforeFirstEntry === true);
+			const entries = [...new Set(own.flatMap(ask => (ask.entryId === undefined ? [] : [ask.entryId])))];
+			const asks = !askedFromTheStart && entries.length > 1 ? { askedAt: entries } : {};
 			// What the asker's capture did not name, the holder's session names, read while it runs that instance; the
-			// entry stays the asker's own, never the one the holder is at now: it names where the ask was made.
-			const { entryId: askedEntry, ...asked } = asker;
-			const entry = askedNowhere || askedEntry === undefined ? {} : { entryId: askedEntry };
-			if (asker.sessionId) return { ownerInstanceId: current, ownerConversation: { ...asked, ...entry, ...asks } };
-			const { entryId: _now, ...named } = conversationOf(holder.session, current) ?? asker;
-			return { ownerInstanceId: current, ownerConversation: { ...named, ...entry, ...asks } };
+			// entry stays the asker's own, never the one the holder is at now: it names where the ask was made. An asker
+			// whose entry was not read is bound at the newest entry an ask of its conversation named.
+			const { entryId: askedEntry, beforeFirstEntry: _start, ...asked } = asker;
+			const boundEntry = askedFromTheStart ? undefined : (askedEntry ?? entries.at(-1));
+			const entry = boundEntry === undefined ? {} : { entryId: boundEntry };
+			const start = askedFromTheStart ? { beforeFirstEntry: true as const } : {};
+			if (asker.sessionId) {
+				return { ownerInstanceId: current, ownerConversation: { ...asked, ...entry, ...asks, ...start } };
+			}
+			const {
+				entryId: _now,
+				beforeFirstEntry: _nowStart,
+				...named
+			} = conversationOf(holder.session, current) ?? asker;
+			return { ownerInstanceId: current, ownerConversation: { ...named, ...entry, ...asks, ...start } };
 		};
 		const registerWakeJob = (): void => {
 			if (wakeJob) return;

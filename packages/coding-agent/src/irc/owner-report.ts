@@ -59,8 +59,9 @@ export function holdsAnAsk(
 
 /**
  * The session id and title of `session`, with the id of its leaf entry, read from that session: what a send stamps
- * as `fromSession`, so the entry names where in the conversation the send asked. Undefined when the session names
- * none (a peer handle that lost its home thread, a test double).
+ * as `fromSession`, so the entry names where in the conversation the send asked; a session whose leaf is at the root
+ * (no entry yet, or reset there) is marked `beforeFirstEntry` instead. Undefined when the session names none (a peer
+ * handle that lost its home thread, a test double).
  */
 export function sessionNameOf(session: AgentSessionHandle | null | undefined): IrcSessionName | undefined {
 	if (!session) return undefined;
@@ -72,11 +73,14 @@ export function sessionNameOf(session: AgentSessionHandle | null | undefined): I
 			getLeafId?: () => string | null;
 		};
 		const title = manager.getSessionName?.()?.trim();
-		const entryId = manager.getLeafId?.() ?? undefined;
+		// A leaf read as none (`null`) is at the root, before any entry of the branch (a new session, or a leaf reset
+		// there); a handle that cannot read it names none.
+		const leaf = manager.getLeafId?.();
 		return {
 			sessionId,
 			...(title ? { title } : {}),
-			...(entryId !== undefined ? { entryId } : {}),
+			...(typeof leaf === "string" ? { entryId: leaf } : {}),
+			...(leaf === null ? { beforeFirstEntry: true as const } : {}),
 		};
 	} catch {
 		return undefined;
@@ -134,6 +138,7 @@ export function conversationOf(
 		sessionId,
 		...(name.title ? { title: name.title } : {}),
 		...(name.entryId !== undefined ? { entryId: name.entryId } : {}),
+		...(name.beforeFirstEntry ? { beforeFirstEntry: true as const } : {}),
 	};
 }
 
