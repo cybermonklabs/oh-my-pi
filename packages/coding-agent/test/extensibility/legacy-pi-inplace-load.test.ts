@@ -686,6 +686,25 @@ describe("legacy-pi in-place module loading (issue #1674)", () => {
 		expect(await loaded("same.js")).toBe("same.js");
 	});
 
+	// A hard link is the file under a second name: the stale listing resolves the new `.js` name to the `.ts` sibling,
+	// which shares its inode, so only the path tells the module Bun was asked for from the one it found.
+	for (const reload of [true, false]) {
+		it(`runs a .js module hard-linked to a .ts module this process already loaded from its own path (reload: ${reload})`, async () => {
+			const dir = await writePackage({
+				"package.json": JSON.stringify({ name: "hard-linked-sibling" }),
+				"same.ts": "export const loadedFrom = import.meta.url;\n",
+			});
+			const loadedFrom = async (file: string) =>
+				Reflect.get(Object(await loadLegacyPiModule(path.join(dir, file), { reload })), "loadedFrom");
+			const fileUrl = async (file: string) => url.pathToFileURL(await fs.realpath(path.join(dir, file))).href;
+			expect(await loadedFrom("same.ts")).toStartWith(await fileUrl("same.ts"));
+
+			await fs.link(path.join(dir, "same.ts"), path.join(dir, "same.js"));
+
+			expect(await loadedFrom("same.js")).toStartWith(await fileUrl("same.js"));
+		});
+	}
+
 	it("preserves named imports from CommonJS defineProperty and exportStar patterns", async () => {
 		const dir = await writePackage({
 			"package.json": JSON.stringify({ name: "cjs-export-helper-ext", version: "1.0.0", type: "module" }),
