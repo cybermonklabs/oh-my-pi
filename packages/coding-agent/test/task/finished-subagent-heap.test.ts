@@ -432,6 +432,7 @@ it("keeps no part of a finished subagent's conversation in the heap", async () =
 		expect(last.subagents, report).toBe(total);
 		expect(stub.reads, report).toBe(SCENARIO === "reads" ? 2 * total : 0);
 		expect(stub.messages, report).toBe(SCENARIO === "messages" ? total : 0);
+		// In `cooldown` the wake turns end on a route stop and send nothing, so no finished subagent asks again.
 		expect(stub.revived.size, report).toBe(SCENARIO === "messages" ? total : 0);
 		expect(perSubagent, report).toBeLessThan(MAX_HEAP_BYTES_PER_FINISHED_SUBAGENT);
 	} finally {
