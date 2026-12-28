@@ -2799,6 +2799,12 @@ export class TurnRecovery {
 		this.#host.scheduleAgentContinue({
 			source: "empty-stop-retry",
 			generation: this.#host.promptGeneration(),
+			// The retry carries on the attempt this end holds, if one is open: the run it claims the agent with takes it
+			// (`successor-claimed`) whether or not that run's request reports that it left, so that run's end decides,
+			// the retry budget stays the attempt's, and the stop cap above closes the attempt once.
+			onRunClaimed: run => {
+				if (end !== undefined) this.#step({ type: "successor-claimed", token: end, run });
+			},
 		});
 		return "continue";
 	}

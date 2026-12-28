@@ -111,6 +111,8 @@ async function createHarness(
 		extensionRunner?: ExtensionRunner;
 		provider?: string;
 		id?: string;
+		/** False: the stream function reads no dispatch hold, as an extension's own SDK or a native bridge does. */
+		reportsDispatch?: boolean;
 	} = {},
 ): Promise<Harness & { mock: MockModel }> {
 	const tempDir = TempDir.createSync("@pi-empty-stop-guard-");
@@ -143,11 +145,13 @@ async function createHarness(
 		},
 		convertToLlm,
 		// As a transport does: the request goes out past the loop's hold, which hears of it, before the model answers.
-		// That report is the evidence that a run's request left: an empty-stop retry's run takes an open retry attempt
-		// only on it, and without it the attempt closes when the retry's follow-up work ends.
-		streamFn: (model, context, options) => {
-			(options?.beforeDispatch as DispatchHold | undefined)?.onDispatch?.();
-			return mock.stream(model, context, options);
+		// A stream function that reads no hold reports nothing; an empty-stop retry's run takes the open retry attempt
+		// either way.
+		streamFn: (model, context, streamOptions) => {
+			if (options.reportsDispatch !== false) {
+				(streamOptions?.beforeDispatch as DispatchHold | undefined)?.onDispatch?.();
+			}
+			return mock.stream(model, context, streamOptions);
 		},
 	});
 
@@ -163,6 +167,15 @@ async function createHarness(
 	activeHarnesses.push(harness);
 	return { ...harness, mock };
 }
+
+/**
+ * A transport that reports its dispatch, and a stream function that reports nothing (an extension's own SDK, a native
+ * bridge). An empty stop carries no output, so only the first gives a run evidence that its request left.
+ */
+const STREAM_KINDS = [
+	["a stream that reports its dispatch", true],
+	["a stream that reports no dispatch", false],
+] as const;
 
 function assistantText(messages: AgentMessage[]): string {
 	return messages
@@ -576,112 +589,126 @@ describe("AgentSession empty stop guard", () => {
 		},
 	);
 
-	it("ends auto-retry state when empty stop retries hit the cap", async () => {
-		mockSchedulerWaitWithClock();
-		const { session, mock } = await createHarness(
-			[{ throw: "503 service unavailable: overloaded_error" }, emptyStop(), emptyStop(), emptyStop(), emptyStop()],
-			{
-				"retry.enabled": true,
-				"retry.baseDelayMs": 5,
-				"retry.maxDelayMs": 5_000,
-				"retry.maxRetries": 2,
-			},
-		);
-		const retryStartEvents: Array<Extract<AgentSessionEvent, { type: "auto_retry_start" }>> = [];
-		const retryEndEvents: Array<Extract<AgentSessionEvent, { type: "auto_retry_end" }>> = [];
-		session.subscribe(event => {
-			if (event.type === "auto_retry_start") {
-				retryStartEvents.push(event);
-			}
-			if (event.type === "auto_retry_end") {
-				retryEndEvents.push(event);
-			}
-		});
+	it.each(STREAM_KINDS)(
+		"ends auto-retry state when empty stop retries hit the cap (%s)",
+		async (_label, reportsDispatch) => {
+			mockSchedulerWaitWithClock();
+			const { session, mock } = await createHarness(
+				[
+					{ throw: "503 service unavailable: overloaded_error" },
+					emptyStop(),
+					emptyStop(),
+					emptyStop(),
+					emptyStop(),
+				],
+				{
+					"retry.enabled": true,
+					"retry.baseDelayMs": 5,
+					"retry.maxDelayMs": 5_000,
+					"retry.maxRetries": 2,
+				},
+				{ reportsDispatch },
+			);
+			const retryStartEvents: Array<Extract<AgentSessionEvent, { type: "auto_retry_start" }>> = [];
+			const retryEndEvents: Array<Extract<AgentSessionEvent, { type: "auto_retry_end" }>> = [];
+			session.subscribe(event => {
+				if (event.type === "auto_retry_start") {
+					retryStartEvents.push(event);
+				}
+				if (event.type === "auto_retry_end") {
+					retryEndEvents.push(event);
+				}
+			});
 
-		await expectPromptCompletes(session.prompt("recover from transient error"));
-		await session.waitForIdle();
+			await expectPromptCompletes(session.prompt("recover from transient error"));
+			await session.waitForIdle();
 
-		expect(mock.calls).toHaveLength(5);
-		expect(session.isRetrying).toBe(false);
-		expect(session.retryAttempt).toBe(0);
-		expect(retryStartEvents).toHaveLength(1);
-		expect(retryStartEvents[0]?.attempt).toBe(1);
-		expect(retryEndEvents.filter(event => event.success)).toEqual([]);
-		expect(retryEndEvents).toHaveLength(1);
-		expect(retryEndEvents[0]).toMatchObject({
-			type: "auto_retry_end",
-			success: false,
-			attempt: 1,
-		});
-		expect(retryEndEvents[0]?.finalError).toContain("empty stop");
-		expect(reminderMessages(session.agent.state.messages)).toHaveLength(3);
-		expect(emptyAssistantStops(session.agent.state.messages)).toHaveLength(0);
+			expect(mock.calls).toHaveLength(5);
+			expect(session.isRetrying).toBe(false);
+			expect(session.retryAttempt).toBe(0);
+			expect(retryStartEvents).toHaveLength(1);
+			expect(retryStartEvents[0]?.attempt).toBe(1);
+			expect(retryEndEvents.filter(event => event.success)).toEqual([]);
+			expect(retryEndEvents).toHaveLength(1);
+			expect(retryEndEvents[0]).toMatchObject({
+				type: "auto_retry_end",
+				success: false,
+				attempt: 1,
+			});
+			expect(retryEndEvents[0]?.finalError).toContain("empty stop");
+			expect(reminderMessages(session.agent.state.messages)).toHaveLength(3);
+			expect(emptyAssistantStops(session.agent.state.messages)).toHaveLength(0);
 
-		mock.push({ content: ["fresh unrelated success"], stopReason: "stop" });
-		await session.prompt("start unrelated turn after cap");
-		await session.waitForIdle();
+			mock.push({ content: ["fresh unrelated success"], stopReason: "stop" });
+			await session.prompt("start unrelated turn after cap");
+			await session.waitForIdle();
 
-		expect(mock.calls).toHaveLength(6);
-		expect(retryEndEvents).toHaveLength(1);
-		expect(session.isRetrying).toBe(false);
-		expect(session.retryAttempt).toBe(0);
-		expect(assistantText(session.agent.state.messages)).toContain("fresh unrelated success");
+			expect(mock.calls).toHaveLength(6);
+			expect(retryEndEvents).toHaveLength(1);
+			expect(session.isRetrying).toBe(false);
+			expect(session.retryAttempt).toBe(0);
+			expect(assistantText(session.agent.state.messages)).toContain("fresh unrelated success");
 
-		mock.push({ throw: "503 service unavailable: overloaded_error" });
-		mock.push({ content: ["fresh retry success"], stopReason: "stop" });
-		await expectPromptCompletes(session.prompt("recover with fresh retry budget"));
-		await session.waitForIdle();
+			mock.push({ throw: "503 service unavailable: overloaded_error" });
+			mock.push({ content: ["fresh retry success"], stopReason: "stop" });
+			await expectPromptCompletes(session.prompt("recover with fresh retry budget"));
+			await session.waitForIdle();
 
-		expect(mock.calls).toHaveLength(8);
-		expect(retryStartEvents).toHaveLength(2);
-		expect(retryStartEvents[1]?.attempt).toBe(1);
-		expect(retryEndEvents).toHaveLength(2);
-		expect(retryEndEvents[1]).toMatchObject({
-			type: "auto_retry_end",
-			success: true,
-			attempt: 1,
-		});
-		expect(session.isRetrying).toBe(false);
-		expect(session.retryAttempt).toBe(0);
-	});
+			expect(mock.calls).toHaveLength(8);
+			expect(retryStartEvents).toHaveLength(2);
+			expect(retryStartEvents[1]?.attempt).toBe(1);
+			expect(retryEndEvents).toHaveLength(2);
+			expect(retryEndEvents[1]).toMatchObject({
+				type: "auto_retry_end",
+				success: true,
+				attempt: 1,
+			});
+			expect(session.isRetrying).toBe(false);
+			expect(session.retryAttempt).toBe(0);
+		},
+	);
 
-	it("preserves auto-retry budget across empty stop continuations", async () => {
-		mockSchedulerWaitWithClock();
-		const { session, mock } = await createHarness(
-			[
-				{ throw: "503 service unavailable: overloaded_error" },
-				emptyStop(),
-				{ throw: "503 service unavailable: overloaded_error" },
-				{ throw: "503 service unavailable: overloaded_error" },
-			],
-			{
-				"retry.enabled": true,
-				"retry.baseDelayMs": 5,
-				"retry.maxDelayMs": 5_000,
-				"retry.maxRetries": 2,
-			},
-		);
-		const retryEndEvents: Array<Extract<AgentSessionEvent, { type: "auto_retry_end" }>> = [];
-		session.subscribe(event => {
-			if (event.type === "auto_retry_end") {
-				retryEndEvents.push(event);
-			}
-		});
+	it.each(STREAM_KINDS)(
+		"preserves auto-retry budget across empty stop continuations (%s)",
+		async (_label, reportsDispatch) => {
+			mockSchedulerWaitWithClock();
+			const { session, mock } = await createHarness(
+				[
+					{ throw: "503 service unavailable: overloaded_error" },
+					emptyStop(),
+					{ throw: "503 service unavailable: overloaded_error" },
+					{ throw: "503 service unavailable: overloaded_error" },
+				],
+				{
+					"retry.enabled": true,
+					"retry.baseDelayMs": 5,
+					"retry.maxDelayMs": 5_000,
+					"retry.maxRetries": 2,
+				},
+				{ reportsDispatch },
+			);
+			const retryEndEvents: Array<Extract<AgentSessionEvent, { type: "auto_retry_end" }>> = [];
+			session.subscribe(event => {
+				if (event.type === "auto_retry_end") {
+					retryEndEvents.push(event);
+				}
+			});
 
-		await expectPromptCompletes(session.prompt("recover without replenishing retries"));
-		await session.waitForIdle();
+			await expectPromptCompletes(session.prompt("recover without replenishing retries"));
+			await session.waitForIdle();
 
-		expect(mock.calls).toHaveLength(4);
-		expect(retryEndEvents.filter(event => event.success)).toEqual([]);
-		expect(retryEndEvents).toHaveLength(1);
-		expect(retryEndEvents[0]).toMatchObject({
-			type: "auto_retry_end",
-			success: false,
-			attempt: 2,
-		});
-		expect(session.isRetrying).toBe(false);
-		expect(reminderMessages(session.agent.state.messages)).toHaveLength(1);
-	});
+			expect(mock.calls).toHaveLength(4);
+			expect(retryEndEvents.filter(event => event.success)).toEqual([]);
+			expect(retryEndEvents).toHaveLength(1);
+			expect(retryEndEvents[0]).toMatchObject({
+				type: "auto_retry_end",
+				success: false,
+				attempt: 2,
+			});
+			expect(session.isRetrying).toBe(false);
+			expect(reminderMessages(session.agent.state.messages)).toHaveLength(1);
+		},
+	);
 
 	it("preserves Codex commentary when discarding a colliding empty final stop", async () => {
 		const timestamp = 1_725_287_000_000;
