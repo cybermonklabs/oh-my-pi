@@ -3,9 +3,13 @@
  *
  * Uses the Discogs API to extract structured metadata about releases.
  * API docs: https://www.discogs.com/developers
+ *
+ * Since December 1, 2026 the API answers 401 to every request without credentials, so the
+ * handler sends the personal access token in `DISCOGS_TOKEN`, and without one says so instead
+ * of falling back to the website, which refuses scripted clients.
  */
 
-import { tryParseJson, USER_AGENT } from "@oh-my-pi/pi-utils";
+import { $env, tryParseJson, USER_AGENT } from "@oh-my-pi/pi-utils";
 import type { RenderResult, SpecialHandler } from "./types";
 import { buildResult, loadPage } from "./types";
 
@@ -249,6 +253,23 @@ function buildMasterMarkdown(master: DiscogsMaster): string {
 	return sections.join("\n");
 }
 
+/** Where a Discogs user makes a personal access token. */
+const DISCOGS_TOKEN_SETTINGS = "https://www.discogs.com/settings/developers";
+
+/** The answer when Discogs cannot be read without (or with this) token: what is wrong and how to fix it. */
+function discogsAuthResult(url: string, fetchedAt: string, reason: string): RenderResult {
+	return buildResult(
+		[
+			"# Discogs needs a token",
+			"",
+			`${reason} The Discogs API rejects every request without credentials (401 since December 1, 2026).`,
+			"",
+			`Set \`DISCOGS_TOKEN\` to a personal access token from ${DISCOGS_TOKEN_SETTINGS}.`,
+		].join("\n"),
+		{ url, method: "discogs", fetchedAt, notes: ["Discogs API: DISCOGS_TOKEN required"] },
+	);
+}
+
 export const handleDiscogs: SpecialHandler = async (
 	url: string,
 	timeout: number,
@@ -272,15 +293,20 @@ export const handleDiscogs: SpecialHandler = async (
 
 		const apiUrl = isRelease ? `https://api.discogs.com/releases/${id}` : `https://api.discogs.com/masters/${id}`;
 
+		const token = $env.DISCOGS_TOKEN;
+		if (!token) return discogsAuthResult(url, fetchedAt, "`DISCOGS_TOKEN` is not set.");
+
 		const result = await loadPage(apiUrl, {
 			timeout,
 			signal,
 			headers: {
 				Accept: "application/json",
 				"User-Agent": USER_AGENT,
+				Authorization: `Discogs token=${token}`,
 			},
 		});
 
+		if (result.status === 401) return discogsAuthResult(url, fetchedAt, "Discogs refused `DISCOGS_TOKEN` (401).");
 		if (!result.ok) return null;
 
 		let md: string;
