@@ -6,11 +6,12 @@
  * `flush()`, a second atomic append (as vibe's mode exit makes: custom entries and a mode change), the store's lock
  * going, and the window's expiry.
  *
- * The session's frontier lets its sends append, so every window send is an append here; the atomic appends' own
- * whole writes are full writes.
+ * The session's frontier lets the sends of those orderings append, so every window send is an append there; the atomic
+ * appends' own whole writes are full writes. The last cases owe a change no append carries, whose sends are full writes.
  */
 import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
 import { AsyncLocalStorage } from "node:async_hooks";
+import * as fs from "node:fs/promises";
 import {
 	IndexedSessionStorage,
 	type SessionStorageBackend,
@@ -3441,4 +3442,494 @@ describe("SessionManager lock-wait window interleavings", () => {
 			first: [],
 		});
 	}, 120_000);
+});
+
+/** What storage and the session say of a change no append carries, and of the entry appended behind it. */
+interface OwedState {
+	change: boolean;
+	behind: number;
+	unsaved: boolean;
+	failure: string | undefined;
+}
+
+const LOCK_TIMEOUT = "canceling statement due to lock timeout";
+const SAVED: OwedState = { change: true, behind: 1, unsaved: false, failure: undefined };
+const REPORTED: OwedState = { change: false, behind: 0, unsaved: true, failure: LOCK_TIMEOUT };
+
+/**
+ * A session with one stored turn on a store whose writes can meet a lock, on the fake clock, which starts at 0 here;
+ * disposing it lets the lock go and closes the session.
+ */
+class OwedRig implements AsyncDisposable {
+	readonly errors: string[] = [];
+	readonly #start: number;
+	readonly #outcomes: Record<string, unknown> = {};
+	readonly #logs = (["warn", "info", "error"] as const).map(level =>
+		spyOn(logger, level).mockImplementation(() => {}),
+	);
+
+	private constructor(
+		readonly backend: LockingBackend,
+		readonly storage: LockWaitStorage,
+		readonly manager: SessionManager,
+		private readonly turn: string,
+	) {
+		manager.onPersistenceError(error => this.errors.push(error.message));
+		backend.writes.length = 0;
+		vi.useFakeTimers();
+		this.#start = performance.now();
+	}
+
+	static async open(): Promise<OwedRig> {
+		const backend = new LockingBackend();
+		const storage = new LockWaitStorage(backend);
+		await storage.initialize();
+		const manager = SessionManager.create("/cwd", "/sessions/proj", storage);
+		const turn = manager.appendMessage(assistantMessage("as first stored"));
+		await manager.flush();
+		await storage.drain();
+		return new OwedRig(backend, storage, manager, turn);
+	}
+
+	/** Edit the stored turn in place, and ask for the rewrite that carries it. */
+	edit(): Promise<void> {
+		this.manager.updateEntryBody(this.turn, entry => {
+			if (entry.type === "message" && entry.message.role === "assistant")
+				entry.message.content = [{ type: "text", text: "edited in place" }];
+		});
+		return this.manager.rewriteEntries();
+	}
+
+	append(text: string): void {
+		this.manager.appendMessage({ role: "user", content: text, timestamp: Date.now() });
+	}
+
+	at(ms: number): Promise<void> {
+		return advanceTo(this.#start, ms);
+	}
+
+	track(name: string, work: Promise<unknown>): void {
+		trackOutcome(this.#outcomes, name, work);
+	}
+
+	/** How each call {@link track} followed ended: "resolved", or its error's message. */
+	outcomes(): Record<string, unknown> {
+		return Object.fromEntries(
+			Object.entries(this.#outcomes).map(([name, end]) => [name, end instanceof Error ? end.message : end]),
+		);
+	}
+
+	/** The kind of each write the store was asked for since the `from`th, in order. */
+	writes(from = 0): Array<"append" | "full"> {
+		return this.backend.writes.slice(from).map(write => write.kind);
+	}
+
+	state(holdsChange = (journal: string) => journal.includes("edited in place")): OwedState {
+		const journal = this.backend.files.get(this.manager.getSessionFile() ?? "") ?? "";
+		return {
+			change: holdsChange(journal),
+			behind: journal.split("behind the change").length - 1,
+			unsaved: this.manager.holdsUnsavedChange(),
+			failure: this.manager.getPersistenceFailure()?.message,
+		};
+	}
+
+	async [Symbol.asyncDispose](): Promise<void> {
+		this.backend.unlock();
+		// A timer the fake clock armed never fires on the real one, so a window left open ends before the switch.
+		await this.at(performance.now() - this.#start + WINDOW_MS + FENCE_MS * 2);
+		vi.useRealTimers();
+		for (const log of this.#logs) log.mockRestore();
+		await this.manager.close().catch(() => undefined);
+	}
+}
+
+// Each case ends with the change stored, or with its failure reported: never unsaved while a flush or close resolves.
+describe("a change no append carries, behind a lock of its store", () => {
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	const changes: Array<{
+		change: string;
+		make: (rig: OwedRig) => Promise<unknown>;
+		holds: (journal: string) => boolean;
+		before?: "append"[];
+	}> = [
+		{
+			change: "an in-place edit",
+			make: rig => {
+				rig.backend.locked = true;
+				return rig.edit();
+			},
+			holds: journal => journal.includes("edited in place"),
+		},
+		{
+			change: "a header change",
+			make: rig => {
+				rig.backend.locked = true;
+				return rig.manager.addWorkspaceDirectory("/another-root");
+			},
+			holds: journal => journal.includes('"/another-root"'),
+		},
+		{
+			change: "a title its slot could not take",
+			make: rig => {
+				rig.backend.updateSessionTitle = async () => {
+					rig.backend.locked = true;
+					throw new Error("the slot was refused");
+				};
+				return rig.manager.setSessionName("the new title", "user");
+			},
+			holds: journal => (journal.split("\n")[0] ?? "").includes("the new title"),
+			before: ["append"],
+		},
+		{
+			change: "the header a move writes at its destination",
+			make: rig => {
+				const move = rig.backend.move.bind(rig.backend);
+				rig.backend.move = async (...args) => {
+					await move(...args);
+					rig.backend.locked = true;
+				};
+				return rig.manager.moveTo("/moved-to", "/sessions/moved-to");
+			},
+			holds: journal => (journal.split("\n")[1] ?? "").includes('"cwd":"/moved-to"'),
+		},
+	];
+	it.each(changes)(
+		"sends the session whole until $change lands, when an entry arrives behind the refused write",
+		async ({ make, holds, before = [] }) => {
+			await using rig = await OwedRig.open();
+			rig.track("change", make(rig));
+			// A move reads the disk first, which the fake clock does not wait for.
+			while (!rig.writes().includes("full")) await fs.stat(import.meta.path);
+			await rig.at(500);
+			rig.append("behind the change");
+			await rig.at(OPENED + 50);
+			rig.track("flush", rig.manager.flush());
+			await rig.at(OPENED + 100);
+			const whileLocked = { state: rig.state(holds), outcomes: rig.outcomes() };
+			rig.backend.unlock();
+			await rig.at(TIMER + 100);
+			expect({
+				whileLocked,
+				outcomes: rig.outcomes(),
+				state: rig.state(holds),
+				errors: rig.errors,
+				writes: rig.writes(),
+			}).toEqual({
+				whileLocked: {
+					state: { ...REPORTED, failure: undefined },
+					outcomes: { change: LOCK_TIMEOUT },
+				},
+				outcomes: { change: LOCK_TIMEOUT, flush: "resolved" },
+				state: SAVED,
+				errors: [],
+				writes: [...before, "full", "full"],
+			});
+		},
+	);
+
+	const triggers: Array<{ trigger: string; send: (rig: OwedRig) => void }> = [
+		{ trigger: "its next append", send: rig => rig.append("after the lock") },
+		{ trigger: "a flush", send: rig => rig.track("sent by", rig.manager.flush()) },
+		{ trigger: "its close", send: rig => rig.track("sent by", rig.manager.close()) },
+		{
+			trigger: "another session's write",
+			send: rig => {
+				const other = SessionManager.create("/cwd", "/sessions/other", rig.storage);
+				other.appendMessage(assistantMessage("another session's turn"));
+			},
+		},
+	];
+	it.each(triggers)(
+		"reports an in-place edit a lock kept out for a whole window, refuses a flush while it is unsaved, and stores it with $trigger once the lock goes",
+		async ({ send }) => {
+			await using rig = await OwedRig.open();
+			rig.backend.locked = true;
+			rig.track("edit", rig.edit());
+			await rig.at(500);
+			rig.append("behind the change");
+			await rig.at(EXPIRY + FENCE_MS + 100);
+			const expired = { state: rig.state(), errors: [...rig.errors], writes: rig.writes() };
+			rig.track("flush behind the lock", rig.manager.flush());
+			await rig.at(EXPIRY + FENCE_MS * 2 + 200);
+			expect({ expired, outcomes: rig.outcomes(), state: rig.state() }).toEqual({
+				expired: { state: REPORTED, errors: [LOCK_TIMEOUT], writes: ["full", "full", "full"] },
+				outcomes: { edit: LOCK_TIMEOUT, "flush behind the lock": LOCK_TIMEOUT },
+				state: REPORTED,
+			});
+			rig.backend.unlock();
+			send(rig);
+			await rig.at(EXPIRY + FENCE_MS * 2 + 600);
+			expect({ state: rig.state(), sentBy: rig.outcomes()["sent by"] ?? "resolved" }).toEqual({
+				state: SAVED,
+				sentBy: "resolved",
+			});
+		},
+	);
+
+	it("rejects a flush while an in-place edit a lock refused is owed, although every entry is stored", async () => {
+		await using rig = await OwedRig.open();
+		rig.backend.locked = true;
+		rig.track("edit", rig.edit());
+		await rig.at(OPENED + 50);
+		rig.track("flush behind the lock", rig.manager.flush());
+		await rig.at(OPENED + FENCE_MS + 100);
+		const refused = rig.state();
+		rig.backend.unlock();
+		rig.track("flush", rig.manager.flush());
+		await rig.at(OPENED + FENCE_MS + 200);
+		expect({ refused, outcomes: rig.outcomes(), state: rig.state(), errors: rig.errors }).toEqual({
+			refused: REPORTED,
+			outcomes: { edit: LOCK_TIMEOUT, "flush behind the lock": LOCK_TIMEOUT, flush: "resolved" },
+			state: { ...SAVED, behind: 0 },
+			errors: [LOCK_TIMEOUT],
+		});
+	});
+
+	it("sends the session whole from a window a refused append opened, once an in-place edit made inside it is refused too", async () => {
+		await using rig = await OwedRig.open();
+		rig.backend.locked = true;
+		rig.append("behind the change");
+		await rig.at(OPENED + 50);
+		rig.track("edit", rig.edit());
+		await rig.at(OPENED + FENCE_MS + 100);
+		rig.track("flush", rig.manager.flush());
+		rig.backend.unlock();
+		await rig.at(OPENED + FENCE_MS + 500);
+		expect({
+			outcomes: rig.outcomes(),
+			state: rig.state(),
+			errors: rig.errors,
+			writes: rig.writes(),
+		}).toEqual({
+			outcomes: { edit: LOCK_TIMEOUT, flush: "resolved" },
+			state: SAVED,
+			errors: [],
+			writes: ["append", "full", "full"],
+		});
+	});
+
+	it("keeps a window open for an in-place edit once its own send stored every entry", async () => {
+		await using rig = await OwedRig.open();
+		rig.backend.locked = true;
+		rig.append("behind the change");
+		await rig.at(TIMER + 50);
+		rig.track("edit", rig.edit());
+		await rig.at(TIMER + 150);
+		// The window's append lands, and the rewrite behind it meets the lock again.
+		rig.backend.unlock();
+		rig.backend.locked = true;
+		await rig.at(TIMER + 150 + FENCE_MS + 50);
+		const refused = { outcomes: rig.outcomes(), state: rig.state(), errors: [...rig.errors] };
+		rig.track("flush", rig.manager.flush());
+		rig.backend.unlock();
+		await rig.at(TIMER + 150 + FENCE_MS + 300);
+		expect({ refused, outcomes: rig.outcomes(), state: rig.state(), writes: rig.writes() }).toEqual({
+			refused: {
+				outcomes: { edit: LOCK_TIMEOUT },
+				state: { ...REPORTED, behind: 1, failure: undefined },
+				errors: [],
+			},
+			outcomes: { edit: LOCK_TIMEOUT, flush: "resolved" },
+			state: SAVED,
+			writes: ["append", "append", "full", "full"],
+		});
+	});
+
+	it("stores the title slot of a rename made inside a window with the window's next send", async () => {
+		await using rig = await OwedRig.open();
+		rig.backend.locked = true;
+		rig.append("behind the change");
+		await rig.at(OPENED + 50);
+		rig.track("rename", rig.manager.setSessionName("the new title", "user"));
+		rig.track("flush", rig.manager.flush());
+		rig.backend.unlock();
+		await rig.at(TIMER + 100);
+		expect({
+			outcomes: rig.outcomes(),
+			state: rig.state(journal => (journal.split("\n")[0] ?? "").includes("the new title")),
+			writes: rig.writes(),
+		}).toEqual({
+			outcomes: { rename: "resolved", flush: "resolved" },
+			state: SAVED,
+			writes: ["append", "full"],
+		});
+	});
+
+	it("sends a refused append alone while a title slot from before the window waits for the next full rewrite", async () => {
+		await using rig = await OwedRig.open();
+		const landing = Promise.withResolvers<void>();
+		const writeFull = rig.backend.writeFull.bind(rig.backend);
+		rig.backend.writeFull = async (...args) => {
+			await landing.promise;
+			return writeFull(...args);
+		};
+		rig.track("rewrite", rig.manager.rewriteEntries());
+		await rig.at(10);
+		// A rename while a rewrite is on its way appends its entry after it, and leaves its slot to the next one.
+		rig.track("rename", rig.manager.setSessionName("the new title", "user"));
+		landing.resolve();
+		await rig.at(50);
+		const sent = rig.backend.writes.length;
+		rig.backend.locked = true;
+		rig.append("behind the change");
+		await rig.at(50 + OPENED + 50);
+		rig.backend.unlock();
+		rig.track("flush", rig.manager.flush());
+		// The slot still owed keeps the append's landing from ending the window: its timer does, 250 ms later.
+		await rig.at(50 + TIMER + 400);
+		expect({ outcomes: rig.outcomes(), behind: rig.state().behind, writes: rig.writes(sent) }).toEqual({
+			outcomes: { rewrite: "resolved", rename: "resolved", flush: "resolved" },
+			behind: 1,
+			writes: ["append", "append"],
+		});
+	});
+
+	it("resolves a close called inside the window once one whole write stored the edit and the entry behind it", async () => {
+		await using rig = await OwedRig.open();
+		rig.backend.locked = true;
+		rig.track("edit", rig.edit());
+		await rig.at(500);
+		rig.append("behind the change");
+		await rig.at(OPENED + 50);
+		rig.track("close", rig.manager.close());
+		await rig.at(OPENED + 100);
+		const whileLocked = rig.outcomes();
+		rig.backend.unlock();
+		await rig.at(TIMER + 100);
+		expect({ whileLocked, outcomes: rig.outcomes(), state: rig.state(), writes: rig.writes() }).toEqual({
+			whileLocked: { edit: LOCK_TIMEOUT },
+			outcomes: { edit: LOCK_TIMEOUT, close: "resolved" },
+			state: SAVED,
+			writes: ["full", "full"],
+		});
+	});
+
+	it("keeps an entry that raced an atomic batch a lock kept out, reports it, and then owes only that entry's append", async () => {
+		await using rig = await OwedRig.open();
+		rig.backend.locked = true;
+		rig.track(
+			"batch",
+			rig.manager.appendEntriesAtomically(() => rig.manager.appendCustomEntry("batch", { text: "staged" })),
+		);
+		await rig.at(500);
+		rig.append("behind the change");
+		await rig.at(EXPIRY + FENCE_MS + 100);
+		const expired = { outcomes: rig.outcomes(), state: rig.state(), errors: [...rig.errors] };
+		rig.backend.unlock();
+		const sent = rig.backend.writes.length;
+		rig.track("flush", rig.manager.flush());
+		await rig.at(EXPIRY + FENCE_MS + 300);
+		expect({
+			expired,
+			flush: rig.outcomes().flush,
+			state: rig.state(journal => !journal.includes("staged")),
+			writes: rig.writes(sent),
+		}).toEqual({
+			expired: { outcomes: { batch: LOCK_TIMEOUT }, state: REPORTED, errors: [LOCK_TIMEOUT] },
+			flush: "resolved",
+			state: SAVED,
+			writes: ["append"],
+		});
+	});
+
+	it("holds nothing unsaved, and writes nothing more, once an atomic batch a lock kept out is rolled back", async () => {
+		await using rig = await OwedRig.open();
+		rig.backend.locked = true;
+		rig.track(
+			"batch",
+			rig.manager.appendEntriesAtomically(() => rig.manager.appendCustomEntry("batch", { text: "staged" })),
+		);
+		await rig.at(EXPIRY + FENCE_MS + 100);
+		const sent = rig.backend.writes.length;
+		rig.track("flush", rig.manager.flush());
+		await rig.at(EXPIRY + FENCE_MS * 2 + 200);
+		expect({
+			outcomes: rig.outcomes(),
+			unsaved: rig.manager.holdsUnsavedChange(),
+			writes: rig.writes(sent),
+		}).toEqual({ outcomes: { batch: LOCK_TIMEOUT, flush: "resolved" }, unsaved: false, writes: [] });
+	});
+
+	it("carries an edit a lock refused before it in an atomic batch's own whole write", async () => {
+		await using rig = await OwedRig.open();
+		rig.backend.locked = true;
+		rig.track("edit", rig.edit());
+		await rig.at(OPENED + 50);
+		const refused = rig.state();
+		rig.backend.unlock();
+		const sent = rig.backend.writes.length;
+		rig.track(
+			"batch",
+			rig.manager.appendEntriesAtomically(() => rig.append("behind the change")),
+		);
+		await rig.at(OPENED + 200);
+		expect({ refused, outcomes: rig.outcomes(), state: rig.state(), writes: rig.writes(sent) }).toEqual({
+			refused: REPORTED,
+			outcomes: { edit: LOCK_TIMEOUT, batch: "resolved" },
+			state: SAVED,
+			writes: ["full"],
+		});
+	});
+
+	it("still owes an edit a lock refused after a move that was refused, and stores it", async () => {
+		await using rig = await OwedRig.open();
+		rig.backend.locked = true;
+		rig.track("edit", rig.edit());
+		await rig.at(OPENED + 50);
+		const refused = rig.state();
+		rig.backend.unlock();
+		rig.backend.move = async () => {
+			throw new Error("the destination was refused");
+		};
+		rig.track("move", rig.manager.moveTo("/moved-to", "/sessions/moved-to"));
+		await rig.at(OPENED + 200);
+		expect({ refused, outcomes: rig.outcomes(), state: rig.state() }).toEqual({
+			refused: REPORTED,
+			outcomes: { edit: LOCK_TIMEOUT, move: "the destination was refused" },
+			state: { ...SAVED, behind: 0 },
+		});
+	});
+
+	it("still owes an edit a lock refused once a later send of it fails for another reason", async () => {
+		await using rig = await OwedRig.open();
+		rig.backend.locked = true;
+		rig.track("edit", rig.edit());
+		await rig.at(OPENED + 50);
+		rig.backend.unlock();
+		const writeFull = rig.backend.writeFull.bind(rig.backend);
+		rig.backend.writeFull = async () => {
+			throw new Error("the connection was lost");
+		};
+		rig.append("behind the change");
+		await rig.at(OPENED + 200);
+		const failed = rig.state();
+		rig.backend.writeFull = writeFull;
+		rig.append("after the lost connection");
+		rig.track("flush", rig.manager.flush());
+		await rig.at(OPENED + 400);
+		expect({ failed, outcomes: rig.outcomes(), state: rig.state() }).toEqual({
+			failed: { ...REPORTED, failure: "the connection was lost" },
+			outcomes: { edit: LOCK_TIMEOUT, flush: "resolved" },
+			state: SAVED,
+		});
+	});
+
+	it("owes nothing of a session it left: a new session's flush writes nothing and resolves", async () => {
+		await using rig = await OwedRig.open();
+		rig.backend.locked = true;
+		rig.track("edit", rig.edit());
+		await rig.at(OPENED + 50);
+		const sent = rig.backend.writes.length;
+		await rig.manager.newSession({ drop: true });
+		rig.track("flush", rig.manager.flush());
+		await rig.at(OPENED + FENCE_MS + 200);
+		expect({ outcomes: rig.outcomes(), writes: rig.writes(sent) }).toEqual({
+			outcomes: { edit: LOCK_TIMEOUT, flush: "resolved" },
+			writes: [],
+		});
+	});
 });

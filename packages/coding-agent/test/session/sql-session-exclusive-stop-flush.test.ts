@@ -2,11 +2,12 @@
  * Under `OMP_SESSION_EXCLUSIVE=1` a session that loses its file to another writer stops: it seals itself, names the
  * stop on stderr, gives back the claims its store holds, and only then ends the process. Until the process ends, a
  * caller that flushes or closes the session must not be told an entry is saved when storage does not hold it: not the
- * turn whose write met the loss, and not a turn the agent finished during the stop's wait, which the seal drops. Each
- * case holds its store's release of the claims, so the stop waits there and the process lives on, and reads what
- * `flush()`, `flushSync()` and `close()` reported meanwhile. Two paths of the release reach the stop: the recovery of
- * a queued append's write conflict, once an older build put another session over the file (every SQL backend), and a
- * lease another holder took over, which the database fence finds (the backends whose claim is a lease row). The
+ * turn whose write met the loss, not a turn the agent finished during the stop's wait, which the seal drops, and not an
+ * in-place edit whose rewrite a lock refused before the loss. Each case holds its store's release of the claims, so the
+ * stop waits there and the process lives on, and reads what `flush()`, `flushSync()` and `close()` reported meanwhile.
+ * Two paths of the release reach the stop: the recovery of a queued append's write conflict, once an older build put
+ * another session over the file (every SQL backend), and a lease another holder took over, which the database fence
+ * finds (the backends whose claim is a lease row). The
  * controls stop a session before it writes anything (a resume another process holds; an idle session whose heartbeat
  * finds its lease taken over): storage then holds every entry, so flush and close resolve, also when the load owes a
  * republish (an older build's version, a torn record), and so does `AgentSession.dispose()`; only a turn the seal
@@ -209,6 +210,45 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				untouched: true,
 			});
 			releaseNext?.();
+		}, 30_000);
+
+		it("rejects flush, flushSync and close with the stop when the takeover met a session that owed an in-place edit a lock refused, every entry stored", async () => {
+			// If this fails, close resolves with the edit stored nowhere: a stopped session writes nothing more.
+			using _exclusive = exclusive();
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const storage = await db.open({ lease: STILL });
+			using hold = holdClaimRelease(storage);
+			const file = sessionFile(db);
+			await storage.writeText(file, transcript(ID, "before"));
+			const manager = await resume(storage, file);
+			const before = await db.row(file);
+			const unlock = await db.lockLeaseRow(ID);
+			let refused: string;
+			try {
+				manager.updateEntryBody("m1", entry => {
+					if (entry.type === "message" && entry.message.role === "user") entry.message.content = "edited in place";
+				});
+				refused = await outcome(manager.rewriteEntries());
+			} finally {
+				await unlock();
+			}
+			const release = await takeOver(db, file);
+
+			// No heartbeat runs: the flush's own send of the edit is the first write to meet the fence.
+			const flushed = await outcome(manager.flush());
+			await until(() => hold.reached, 10_000, { what: "the stop to reach its release of the store's claims" });
+			const sync = syncOutcome(manager);
+			const closed = await outcome(manager.close());
+
+			const stop = expect.stringContaining(TAKEN_OVER);
+			expect({
+				refused: refused !== "resolved",
+				flushed,
+				sync,
+				closed,
+				untouched: Bun.deepEquals(await db.row(file), before),
+			}).toEqual({ refused: true, flushed: stop, sync: stop, closed: stop, untouched: true });
+			release();
 		}, 30_000);
 	});
 }
