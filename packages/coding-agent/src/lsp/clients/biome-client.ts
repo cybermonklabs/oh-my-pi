@@ -4,7 +4,9 @@ import { isRecord, logger, ptree } from "@oh-my-pi/pi-utils";
 import type { Diagnostic, DiagnosticSeverity, LinterClient, ServerConfig } from "../types";
 import {
 	BiomeCleanupError,
+	BiomeNativeRun,
 	BiomeRunOwner,
+	type BiomeRunReport,
 	type BiomeRunState,
 	endRunLeftovers,
 	killGroupOnExit,
@@ -17,33 +19,57 @@ import { disposeBiomeScans, nextBiomeRequest, scheduleBiomeScan } from "./biome-
 
 export const BIOME_ROOT_MARKERS = ["biome.json", "biome.jsonc"] as const;
 
-/** The executable, arguments and project directory of the client a lint runs for. */
-export interface BiomeLintClient {
+/** The executable, arguments, project directory and run limits of the client a routed run is for. */
+export interface BiomeRouteClient {
 	readonly command: string;
 	readonly args: string[];
 	readonly cwd: string;
+	readonly limits: LinterCliLimits;
 }
 
 /**
- * Runs a lint for `client` on the thread whose scheduler bounds the process's native scans. `budgetMs` is how long
- * the caller waits for it ({@link LinterClient.lint}).
+ * A routed request whose caller stopped waiting before the native tree's exit was confirmed: the report of that run,
+ * which the route's thread owns until the exit, and the failure the request got there.
  */
-export type BiomeLintRoute = (
-	client: BiomeLintClient,
-	filePath: string,
-	signal: AbortSignal,
-	budgetMs?: number,
-) => Promise<Diagnostic[]>;
-
-let lintRoute: BiomeLintRoute | undefined;
+export interface BiomeRouteCleanup {
+	readonly cleanup: BiomeRunReport;
+	readonly message: string;
+}
 
 /**
- * Send every lint of this thread's clients through `route`. Each thread loads
- * its own scheduler, so a subagent worker routes its lints to the main
- * thread's, which serves the whole process.
+ * Biome's native runs for this thread's clients, on the thread whose scheduler bounds the process's native scans and
+ * whose exit kill ends a run's tree when the process exits.
  */
-export function setBiomeLintRoute(route: BiomeLintRoute): void {
-	lintRoute = route;
+export interface BiomeRoute {
+	/** Lint `filePath` for `client`; `budgetMs` is how long the caller waits ({@link LinterClient.lint}). */
+	lint(
+		client: BiomeRouteClient,
+		filePath: string,
+		signal: AbortSignal,
+		budgetMs?: number,
+	): Promise<{ readonly diagnostics: Diagnostic[] } | BiomeRouteCleanup>;
+	/** Format `content` as `filePath` for `client` ({@link LinterClient.format}). */
+	format(
+		client: BiomeRouteClient,
+		filePath: string,
+		content: string,
+		signal: AbortSignal,
+	): Promise<{ readonly content: string } | BiomeRouteCleanup>;
+}
+
+let route: BiomeRoute | undefined;
+
+/**
+ * Send every lint and format of this thread's clients through `next`. Each thread loads its own scheduler, and a
+ * worker thread's exit kills do not run when another thread ends the process, so a subagent worker routes its runs
+ * to the main thread, which serves the whole process.
+ */
+export function setBiomeRoute(next: BiomeRoute): void {
+	route = next;
+}
+
+function isRouteCleanup(outcome: object): outcome is BiomeRouteCleanup {
+	return "cleanup" in outcome;
 }
 
 export interface LinterCliResult {
@@ -273,28 +299,40 @@ export class BiomeClient implements LinterClient {
 	readonly #lifetime = new AbortController();
 	/** Caller-facing completions of formats and routed lints, which `dispose` joins. */
 	readonly #pending = new Set<Promise<unknown>>();
-	/** Every native run this client starts, lint and format alike, until its tree's exit is confirmed. */
-	readonly #runs = new BiomeRunOwner();
+	/**
+	 * Every native run of this client's formats, every lint run the scheduler gives one of its requests at the run's
+	 * spawn, and every routed run another thread reported, until its tree's exit is confirmed.
+	 */
+	readonly #runs: BiomeRunOwner;
 	readonly #command: string;
 	readonly #args: string[];
 	readonly #formatArgs: string[];
 	readonly #identity: string;
 	readonly #limits: LinterCliLimits;
 
+	/** `runs` owns the client's native runs; a client the main thread starts for a worker's lint shares one. */
 	constructor(
 		config: Pick<ServerConfig, "command" | "resolvedCommand" | "args"> & Partial<ServerConfig>,
 		private readonly cwd: string,
 		limits: LinterCliLimits = {},
+		runs: BiomeRunOwner = new BiomeRunOwner(),
 	) {
 		this.#command = config.resolvedCommand ?? config.command;
 		this.#args = runArgs(config.args ?? []);
 		this.#formatArgs = configPathArgs(this.#args);
 		this.#identity = JSON.stringify([cwd, this.#command, this.#args]);
 		this.#limits = limits;
+		this.#runs = runs;
 	}
 
 	format(filePath: string, content: string, signal?: AbortSignal): Promise<string> {
 		const combined = signal ? AbortSignal.any([signal, this.#lifetime.signal]) : this.#lifetime.signal;
+		if (route) {
+			combined.throwIfAborted();
+			// The route carries the lifetime signal, so disposal cancels the request there.
+			const formatting = this.#routed(route.format(this.#routeClient(), filePath, content, combined));
+			return this.#join(formatting.then(outcome => outcome.content));
+		}
 		return this.#join(this.#format(filePath, content, combined));
 	}
 
@@ -387,11 +425,10 @@ export class BiomeClient implements LinterClient {
 	async lint(filePath: string, signal?: AbortSignal, budgetMs?: number): Promise<Diagnostic[]> {
 		const combined = signal ? AbortSignal.any([signal, this.#lifetime.signal]) : this.#lifetime.signal;
 		combined.throwIfAborted();
-		if (lintRoute) {
+		if (route) {
 			// The route carries the lifetime signal, so disposal cancels the request there.
-			return this.#join(
-				lintRoute({ command: this.#command, args: this.#args, cwd: this.cwd }, filePath, combined, budgetMs),
-			);
+			const linting = this.#routed(route.lint(this.#routeClient(), filePath, combined, budgetMs));
+			return this.#join(linting.then(outcome => outcome.diagnostics));
 		}
 		// Numbered before the reads below, which can finish after a later request's.
 		const request = nextBiomeRequest();
@@ -408,7 +445,7 @@ export class BiomeClient implements LinterClient {
 			state,
 			// Requests share a native attempt only at equal bounds, so no caller inherits another's shorter limit.
 			JSON.stringify([this.#identity, bounds.timeoutMs, bounds.maxRssBytes]),
-			async scanSignal => {
+			async (scanSignal, track) => {
 				if ((await snapshotState(target)) !== state) {
 					throw reportError("cancelled: target was superseded before analysis");
 				}
@@ -428,7 +465,9 @@ export class BiomeClient implements LinterClient {
 					this.#command,
 					scanSignal,
 					bounds,
-					this.#runs,
+					// The scheduler gives the run, at its spawn, to the client of the earliest request still waiting, and
+					// names it to a request that stops waiting while it goes on.
+					{ add: track },
 				);
 				if (result.exceeded) {
 					const error = linterBoundError("Biome lint", result.exceeded);
@@ -448,7 +487,24 @@ export class BiomeClient implements LinterClient {
 				return diagnostics;
 			},
 			combined,
+			this.#runs,
 		);
+	}
+
+	#routeClient(): BiomeRouteClient {
+		return { command: this.#command, args: this.#args, cwd: this.cwd, limits: this.#limits };
+	}
+
+	/**
+	 * A run the route started on another thread. One whose exit is unconfirmed when its caller stops waiting is listed
+	 * here until that thread confirms the exit, so the lease of the adapter that asked holds until then.
+	 */
+	async #routed<T extends object>(request: Promise<T | BiomeRouteCleanup>): Promise<T> {
+		const outcome = await request;
+		if (!isRouteCleanup(outcome)) return outcome;
+		const run = BiomeNativeRun.mirror(outcome.cleanup);
+		this.#runs.add(run);
+		throw new BiomeCleanupError(run, outcome.message);
 	}
 
 	#parseJsonOutput(output: string, target: string, resolvedCwd: string, stderr: string): Diagnostic[] {
