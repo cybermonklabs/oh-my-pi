@@ -121,7 +121,8 @@ export function unconfirmedOwnerReport(
 	holder?: string,
 ): IrcSend {
 	const conversation = options.conversation;
-	const toAsker = conversation !== undefined && holder === conversation.instanceId;
+	// MUTANT m2: the report never says it is the asking conversation's own.
+	const toAsker = conversation !== undefined && holder === conversation.instanceId && holder.length < 0;
 	return {
 		from: agentId,
 		to: ownerId,
