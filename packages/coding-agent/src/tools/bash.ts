@@ -62,7 +62,7 @@ import {
 	type LiteralShellCommandSegment,
 	tokenizeShellSegments,
 } from "./shell-tokenize";
-import { ToolAbortError } from "./tool-errors";
+import { renderError, ToolAbortError } from "./tool-errors";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import { toolResult } from "./tool-result";
 import { clampTimeout, TOOL_TIMEOUTS } from "./tool-timeouts";
@@ -557,6 +557,23 @@ function normalizeResultOutput(result: BashResult | BashInteractiveResult): stri
 }
 
 /**
+ * The artifact references of an error a bash call throws when it ends without a completed result (a cancel, a
+ * missing exit status): the whole trace snapshot `settleRunTrace` saved (`traceArtifactId`) and the sink's raw
+ * capture (`artifactId`, set once the output spilled). Each holds the output up to where the run stopped, of which
+ * the error's own text keeps only a bounded part, and the error is all its caller gets. The raw footer comes last,
+ * where the bash renderer reads it.
+ */
+function formatUnfinishedArtifactNotices(
+	result: BashResult | BashInteractiveResult,
+	traceArtifactId: string | undefined,
+): string {
+	const notices: string[] = [];
+	if (traceArtifactId) notices.push(`[shell trace: artifact://${traceArtifactId}]`);
+	if (result.artifactId) notices.push(`[raw output: artifact://${result.artifactId}]`);
+	return notices.length > 0 ? `\n\n${notices.join("\n")}` : "";
+}
+
+/**
  * Incrementally decodes cumulative client-terminal snapshots. Normal snapshots
  * append only the unseen suffix; a host-side rolling/truncated window retires
  * the old decoder and starts from the replacement snapshot without losing
@@ -805,15 +822,17 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		result: BashResult | BashInteractiveResult,
 		timeoutSec: number | undefined,
 		outputText: string,
+		traceArtifactId: string | undefined,
 	): void {
 		const captureNotice = result.artifactError ? `\n\n[${formatArtifactErrorNotice(result.artifactError)}]` : "";
+		const artifactNotices = formatUnfinishedArtifactNotices(result, traceArtifactId);
 		if (result.cancelled) {
 			// Local executor output already carries a leading `[Command cancelled]`
 			// notice from the sink; PTY/bridge output does not, so annotate only
 			// the latter.
 			const out = normalizeResultOutput(result);
 			const annotated = out.startsWith("[Command cancelled]") ? out : out ? `${out}\n\n[Command aborted]` : out;
-			throw new ToolError(`${annotated || "Command aborted"}${captureNotice}`);
+			throw new ToolError(`${annotated || "Command aborted"}${captureNotice}${artifactNotices}`);
 		}
 		if (result.timedOut === true) {
 			const out = normalizeResultOutput(result);
@@ -822,7 +841,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			throw new ToolError(`${out ? `${out}\n\n[${message}]` : message}${captureNotice}`);
 		}
 		if (result.exitCode === undefined) {
-			throw new ToolError(`${outputText}\n\nCommand failed: missing exit status${captureNotice}`);
+			throw new ToolError(`${outputText}\n\nCommand failed: missing exit status${captureNotice}${artifactNotices}`);
 		}
 	}
 
@@ -931,7 +950,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		}
 
 		// Non-timeout cancellations and missing exit status still propagate as thrown errors.
-		this.#throwIfUnfinished(result, timeoutSec, outputText);
+		this.#throwIfUnfinished(result, timeoutSec, outputText, options.traceArtifactId);
 		await invalidateGithubCacheForBashResult(options.command, options.cwd, result);
 
 		// No-op for already-bounded output; see `inlineCap` above.
@@ -1120,10 +1139,12 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					});
 					await reported;
 				};
-				const { path: artifactPath, id: artifactId } = (await this.session.allocateOutputArtifact?.("bash")) ?? {};
 				let traceArtifactId: string | undefined;
-				const wallTimeStart = performance.now();
+				// Inside the try: every way out of the run settles `completion`, which a cancelled foreground wait awaits.
 				try {
+					const { path: artifactPath, id: artifactId } =
+						(await this.session.allocateOutputArtifact?.("bash")) ?? {};
+					const wallTimeStart = performance.now();
 					const result = await executeBash(options.command, {
 						cwd: options.commandCwd,
 						env: options.sessionEnv,
@@ -1574,8 +1595,13 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				// The command's job aborts with the call's own reason, as an eval cell's does; a shell
 				// starts no subagent that reads it.
 				autoBgManager.cancel(job.jobId, undefined, signal?.reason);
+				// The aborted run settles at once, and its error names the artifacts holding the output up to the
+				// cancel. A released job is never listed or delivered, so this call's error is the one place to name them.
+				const settled = await job.completion.promise;
 				autoBgManager.releaseForegroundJob(job.jobId);
-				throw new ToolAbortError(job.getLatestText() || "Command aborted");
+				throw new ToolAbortError(
+					settled.kind === "failed" ? renderError(settled.error) : job.getLatestText() || "Command aborted",
+				);
 			}
 			if (waitResult.kind !== "promoted") {
 				job.background();
@@ -1994,6 +2020,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						? `${out}\n\n[Command aborted]`
 						: "Command aborted";
 				if (result.artifactError) message += `\n\n[${formatArtifactErrorNotice(result.artifactError)}]`;
+				message += formatUnfinishedArtifactNotices(result, traceArtifactId);
 				if (signal?.aborted) {
 					throw new ToolAbortError(message);
 				}
