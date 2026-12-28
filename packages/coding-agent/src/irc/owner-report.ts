@@ -66,7 +66,6 @@ export function conversationOf(
 	}
 	const wanted = instanceId ?? identity.instanceId;
 	if (wanted === undefined) return undefined;
-	if (identity.instanceChanging) return wanted === identity.instanceId ? undefined : { instanceId: wanted };
 	const { sessionId } = identity;
 	if (identity.instanceId !== wanted || !sessionId) return { instanceId: wanted };
 	// The title is no identity: it is kept only when it was read from the same session.
