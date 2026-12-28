@@ -564,6 +564,12 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	readonly #deliveries: AsyncJobDelivery[] = [];
 	readonly #inFlightDeliveries: AsyncJobDelivery[] = [];
 	readonly #suppressedDeliveries = new Set<string>();
+	/**
+	 * Attempts in flight when their id was acknowledged. The acknowledgement belongs to the attempt, so it outlives
+	 * the row's eviction, which clears the id's marker: a sink that refuses the attempt after that does not hand
+	 * the acknowledged result on to another owner (`#refuseDelivery`).
+	 */
+	readonly #acknowledgedAttempts = new WeakSet<AsyncJobDelivery>();
 	readonly #silentResults = new WeakSet<AsyncJob>();
 	/**
 	 * Settled jobs whose completion push a foreground snapshot superseded: the
@@ -998,6 +1004,11 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 
 		for (const jobId of uniqueJobIds) {
 			this.#suppressedDeliveries.add(jobId);
+			const job = this.#jobs.get(jobId);
+			for (const attempt of this.#inFlightDeliveries) {
+				if (job ? this.#isDeliveryOf(attempt, job) : attempt.jobId === jobId)
+					this.#acknowledgedAttempts.add(attempt);
+			}
 		}
 
 		const before = this.#deliveries.length;
@@ -1937,7 +1948,9 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			ownerId: delivery.ownerId,
 		});
 		const route = delivery.messageOwners;
-		if (route === undefined || this.#isDeliveryDropped(delivery)) return;
+		// An attempt acknowledged while the sink held it stays acknowledged after the row's eviction cleared its id.
+		const dropped = this.#isDeliveryDropped(delivery) || this.#acknowledgedAttempts.has(delivery);
+		if (route === undefined || dropped) return;
 		delivery.messageOwners = route.slice(route.findIndex(owner => owner.sink === sink) + 1);
 		const job = this.#deliveryRow(delivery);
 		if (job) this.#messageOwners.set(job, delivery.messageOwners);

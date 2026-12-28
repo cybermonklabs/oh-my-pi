@@ -11,7 +11,8 @@ import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mo
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { IrcDeliveryReceipt, IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import { buildJobResult } from "@oh-my-pi/pi-coding-agent/async/job-control";
+import { AsyncJobManager, DELIVERY_REFUSED } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { sendCleanseFollowUp } from "@oh-my-pi/pi-coding-agent/cleanse/agent";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -2907,4 +2908,160 @@ describe("a write's failure notice goes by the instances its sender recorded", (
 		await manager.drainDeliveries();
 		expect({ status: manager.getJob(job)?.status, notices }).toEqual({ status: "failed", notices: [job] });
 	}, 30_000);
+});
+
+describe("a failure notice its sender already acknowledged goes to no other owner when a worker's sink refuses it", () => {
+	/**
+	 * `Planner` sends from main and its name is held on a worker; the parent's sink names the parent's conversation.
+	 * Returns the manager, the sender's tools, the worker and the notices the parent takes.
+	 */
+	async function senderOnMainNameOnWorker() {
+		const manager = new AsyncJobManager({});
+		cleanups.push(() => manager.dispose());
+		const worker = await startBridgeWorker();
+		const parent = realSession("Parent");
+		register("Parent", parent);
+		const planner = realSession("Planner", undefined, undefined, manager, undefined, "Parent");
+		register("Planner", planner, { parentId: "Parent" });
+		const notices: Array<{ id: string; text: string; parentsConversation: boolean }> = [];
+		manager.registerDeliverySink(
+			"Parent",
+			(id, text, row) => {
+				notices.push({ id, text, parentsConversation: row?.ownerInstanceId === parent.instanceId });
+			},
+			{ instanceId: () => parent.instanceId },
+		);
+		return { manager, worker, planner, notices };
+	}
+
+	for (const mode of ["open", "snapshot", "snapshot-dispose", "snapshot-evict"] as const) {
+		it(`a write's failure a wait recovered: ${mode}`, async () => {
+			const { manager, worker, planner, notices } = await senderOnMainNameOnWorker();
+			register("Scout", realSession("Scout"));
+			await worker.open("Planner", { parentId: "Parent" });
+			await worker.registerPeerNoticeSink(manager, "Planner");
+			expect(refInstanceId(registry.get("Planner"))).not.toBe(planner.instanceId);
+			const bus = IrcBus.global();
+			const send = bus.send.bind(bus);
+			const started = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			cleanups.push(() => release.resolve());
+			vi.spyOn(bus, "send").mockImplementation(async (message, signal) => {
+				started.resolve();
+				await release.promise;
+				return send(message, signal);
+			});
+			const tools = plannerTools(planner, manager);
+			const id = (
+				await new WriteTool(tools).execute("write", {
+					path: "agent://Scout",
+					content: "question",
+				})
+			).details?.message?.jobId;
+			if (!id) throw new Error("Expected the send to return a queued job");
+			await started.promise;
+			register("Scout", realSession("Scout"));
+			release.resolve();
+			await manager.waitForAll();
+			const row = manager.getJob(id);
+			if (!row) throw new Error("Expected the failed send's row");
+			expect({ status: row.status, pending: manager.isDeliveryPending(id) }).toEqual({
+				status: "failed",
+				pending: true,
+			});
+			const viewed =
+				mode === "open"
+					? ""
+					: buildJobResult(tools, manager, "wait", [row], [])
+							.content.map(part => (part.type === "text" ? part.text : ""))
+							.join("");
+			const recovered = {
+				seen: viewed.includes(REFUSED),
+				acknowledged: manager.isDeliverySuppressed(id),
+				consumed: manager.isJobResultConsumed(id),
+			};
+			if (mode === "snapshot-dispose") await planner.dispose();
+			if (mode === "snapshot-evict") expect(manager.evictCompletedJobs({ ownerId: "Planner" })).toBe(1);
+			expect(await manager.drainDeliveries({ timeoutMs: 3_000 })).toBe(true);
+			const log = await worker.peerNoticeSinkLog();
+			expect({
+				refusedOnWorker: log.reads.length > 0,
+				takenOnWorker: log.deliveries.length,
+				recovered,
+				notices: notices.map(notice => [notice.id === id, notice.parentsConversation]),
+			}).toEqual({
+				refusedOnWorker: true,
+				takenOnWorker: 0,
+				recovered: { seen: mode !== "open", acknowledged: mode !== "open", consumed: mode !== "open" },
+				notices: mode === "open" ? [[true, true]] : [],
+			});
+		}, 30_000);
+	}
+
+	for (const mode of ["open", "consumed", "retired", "consumed-evict", "consumed-dispose"] as const) {
+		it(`a message job acknowledged while the worker's refusal is in flight: ${mode}`, async () => {
+			const { manager, worker, planner, notices } = await senderOnMainNameOnWorker();
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			cleanups.push(() => release.resolve());
+			const original = manager.registerDeliverySink.bind(manager);
+			let refusal: unknown;
+			vi.spyOn(manager, "registerDeliverySink").mockImplementation((owner, sink, options) =>
+				original(
+					owner,
+					async (...args) => {
+						const outcome = await sink(...args);
+						refusal = outcome;
+						entered.resolve();
+						await release.promise;
+						return outcome;
+					},
+					options,
+				),
+			);
+			await worker.open("Planner", { parentId: "Parent" });
+			await worker.registerPeerNoticeSink(manager, "Planner");
+			expect(refInstanceId(registry.get("Planner"))).not.toBe(planner.instanceId);
+			const id = manager.register(
+				"message",
+				"failure",
+				async () => {
+					throw new Error("Scout refused delivery");
+				},
+				{
+					ownerId: "Planner",
+					ownerInstanceId: planner.instanceId,
+					messageFailureOwners: planner.lineage,
+					queued: true,
+				},
+			);
+			await manager.waitForAll();
+			await entered.promise;
+			expect({ status: manager.getJob(id)?.status, refusal }).toEqual({
+				status: "failed",
+				refusal: DELIVERY_REFUSED,
+			});
+			const consumed = mode.startsWith("consumed") ? manager.consumeJobResults([id]) : 0;
+			const acknowledged = { consumed, suppressed: manager.isDeliverySuppressed(id) };
+			if (mode === "retired") manager.retireRegistrations(manager.getOwnedRegistrations("Planner"), "Planner");
+			if (mode === "consumed-evict") expect(manager.evictCompletedJobs({ ownerId: "Planner" })).toBe(1);
+			if (mode === "consumed-dispose") await planner.dispose();
+			release.resolve();
+			expect(await manager.drainDeliveries({ timeoutMs: 3_000 })).toBe(true);
+			const log = await worker.peerNoticeSinkLog();
+			expect({
+				refusedOnWorker: log.reads.length > 0,
+				takenOnWorker: log.deliveries.length,
+				acknowledged,
+				notices: notices.map(notice => [notice.id === id, notice.text, notice.parentsConversation]),
+			}).toEqual({
+				refusedOnWorker: true,
+				takenOnWorker: 0,
+				acknowledged: mode.startsWith("consumed")
+					? { consumed: 1, suppressed: true }
+					: { consumed: 0, suppressed: false },
+				notices: mode === "open" ? [[true, "Scout refused delivery", true]] : [],
+			});
+		}, 30_000);
+	}
 });
