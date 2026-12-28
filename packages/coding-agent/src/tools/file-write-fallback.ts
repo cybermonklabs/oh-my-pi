@@ -247,22 +247,31 @@ export interface FallbackRegistration<Handler> {
 }
 
 type FallbackGroup<Handler> = () => Iterable<FallbackRegistration<Handler>>;
+type RegisteredGroup<Handler> = { registrations: FallbackGroup<Handler>; active: boolean };
+type LiveRegistration<Handler> = FallbackRegistration<Handler> & { group: RegisteredGroup<Handler> };
 
-function addGroup<Handler>(groups: FallbackGroup<Handler>[], group: FallbackGroup<Handler>): () => void {
+function addGroup<Handler>(groups: RegisteredGroup<Handler>[], registrations: FallbackGroup<Handler>): () => void {
+	const group = { registrations, active: true };
 	groups.push(group);
 	return () => {
+		group.active = false;
 		const index = groups.indexOf(group);
 		if (index !== -1) groups.splice(index, 1);
 	};
 }
 
-function* registrations<Handler>(groups: FallbackGroup<Handler>[]): Iterable<FallbackRegistration<Handler>> {
-	// A concurrent shutdown can remove a group while a handler is running.
-	for (const group of Array.from(groups)) yield* group();
+function* registrations<Handler>(groups: RegisteredGroup<Handler>[]): Iterable<LiveRegistration<Handler>> {
+	for (const group of Array.from(groups)) {
+		if (!group.active) continue;
+		for (const registration of group.registrations()) {
+			if (!group.active) break;
+			yield { ...registration, group };
+		}
+	}
 }
 
-const fallbackHandlers: FallbackGroup<BoundFileWriteFallbackHandler>[] = [];
-const deleteFallbackHandlers: FallbackGroup<BoundFileDeleteFallbackHandler>[] = [];
+const fallbackHandlers: RegisteredGroup<BoundFileWriteFallbackHandler>[] = [];
+const deleteFallbackHandlers: RegisteredGroup<BoundFileDeleteFallbackHandler>[] = [];
 
 export function addFileWriteFallbackGroup(group: FallbackGroup<BoundFileWriteFallbackHandler>): () => void {
 	return addGroup(fallbackHandlers, group);
@@ -350,7 +359,7 @@ function getLockProbeDenial(dst: string): HeldFileProbeDeniedError | undefined {
 
 async function checkFallbackLocks(
 	target: string,
-	{ checkLocks, extensionPath }: FallbackRegistration<unknown>,
+	{ checkLocks, extensionPath, group }: LiveRegistration<unknown>,
 ): Promise<boolean> {
 	if (!checkLocks) return false;
 	let clear: boolean;
@@ -360,6 +369,7 @@ async function checkFallbackLocks(
 		logger.warn("Privileged file lock check failed", { dst: target, extension: extensionPath, error: String(error) });
 		return false;
 	}
+	if (!group.active) return false;
 	if (clear === false) {
 		throw Object.assign(new Error(`EBUSY: '${target}' is held open by a file lock`), { code: "EBUSY", path: target });
 	}
@@ -427,6 +437,7 @@ export async function deleteFileWithFallback(dst: string, file?: BunFile): Promi
 		const sessionId = mutationSessionStorage.getStore();
 		for (const registration of registrations(deleteFallbackHandlers)) {
 			if (requiresLockCheck && !(await checkFallbackLocks(target, registration))) continue;
+			if (!registration.group.active) continue;
 			try {
 				if (await registration.handler({ dst: target, cause: error, confirmedFile, sessionId })) return;
 			} catch (handlerError) {
@@ -530,6 +541,7 @@ export async function writeFileWithFallback(dst: string, content: string, file?:
 					const sessionId = mutationSessionStorage.getStore();
 					for (const registration of registrations(fallbackHandlers)) {
 						if (requiresLockCheck && !(await checkFallbackLocks(target, registration))) continue;
+						if (!registration.group.active) continue;
 						try {
 							if (await registration.handler({ dst: target, content, cause: failure.cause, sessionId })) return;
 						} catch (handlerError) {

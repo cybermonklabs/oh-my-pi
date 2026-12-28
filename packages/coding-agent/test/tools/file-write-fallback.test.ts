@@ -255,6 +255,63 @@ describe.skipIf(!kernelModeBits)("against real kernel permissions", () => {
 		await expect(fs.lstat(dst)).rejects.toMatchObject({ code: "ENOENT" });
 	});
 
+	it.each(["write", "delete"] as const)(
+		"does not %s with a broker disposed during its lock check",
+		async operation => {
+			if (operation === "write" && process.platform !== "linux") return;
+			const dst = path.join(dir, "note.txt");
+			await Bun.write(dst, "original");
+			const write = operation === "write";
+			if (write) await fs.chmod(dst, 0);
+			else await lock(dir, 0);
+			const checked = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const checkLocks = async (target: string) => {
+				const hidden = write ? dst : dir;
+				await fs.chmod(hidden, 0o700);
+				try {
+					assertNotHeldOpen(target);
+				} finally {
+					await fs.chmod(hidden, 0);
+				}
+				checked.resolve();
+				await release.promise;
+				return true;
+			};
+			const dispose =
+				operation === "write"
+					? addFileWriteFallback(async req => {
+							await fs.chmod(req.dst, 0o600);
+							await Bun.write(req.dst, req.content);
+							return true;
+						}, checkLocks)
+					: addFileDeleteFallback(async req => {
+							await fs.chmod(dir, 0o700);
+							await fs.unlink(req.dst);
+							return true;
+						}, checkLocks);
+			disposers.push(dispose);
+			const change = operation === "write" ? writeFileWithFallback(dst, "changed") : deleteFileWithFallback(dst);
+			const failure = change.then(
+				() => null,
+				(error: unknown) => error,
+			);
+			const reachedCheck = await Promise.race([checked.promise.then(() => true), failure.then(() => false)]);
+			dispose();
+			release.resolve();
+			const result = await failure;
+			await fs.chmod(dir, 0o700);
+			if (write) await fs.chmod(dst, 0o600);
+			expect(reachedCheck).toBe(true);
+			expect(
+				await Bun.file(dst)
+					.text()
+					.catch(() => null),
+			).toBe("original");
+			expect(result).toMatchObject(denial);
+		},
+	);
+
 	it.each([false, true])("brokers a confirmed file unlink (via BunFile: %s)", async viaHandle => {
 		const dst = path.join(dir, "note.txt");
 		await Bun.write(dst, "payload");

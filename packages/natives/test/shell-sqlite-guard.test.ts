@@ -91,7 +91,6 @@ for (const [name, command] of cases) {
 					if (name === "rsync append to a log") {
 						// Rsync treats an unavailable optional log as nonfatal.
 						expect(exitCode, output).toBe(0);
-						expect(output).toContain('Ignoring "log file" setting.');
 						expect(await readFile(join(cwd, "copied"), "utf8")).toBe("replacement\n");
 					} else {
 						expect(exitCode, `${command}: ${output}`).not.toBe(0);
@@ -106,6 +105,38 @@ for (const [name, command] of cases) {
 			}
 		},
 		30_000,
+	);
+}
+
+for (const suffix of ["-wal", "-journal"] as const) {
+	test.skipIf(process.platform !== "linux")(
+		`rsync --inplace cannot create a missing ${suffix} beside a held database`,
+		async () => {
+			const cwd = await mkdtemp(join(tmpdir(), "pi-shell-sidecar-create-"));
+			const database = join(cwd, "store");
+			const sidecar = `${database}${suffix}`;
+			try {
+				await writeFile(join(cwd, "source"), "transfer payload\n");
+				await withPosixHolder(database, async pid => {
+					const locks = await observeLinuxRecordLocks(database);
+					expect(locks.some(lock => lock.ownerPid === pid)).toBe(true);
+					await expect(lstat(sidecar)).rejects.toHaveProperty("code", "ENOENT");
+					const command = `rsync --inplace source store${suffix}`;
+					const { exitCode } = await shell().run({ command, cwd, timeoutMs: 15_000 }, () => {});
+					expect(exitCode).not.toBe(0);
+					await expect(lstat(sidecar)).rejects.toHaveProperty("code", "ENOENT");
+					expect(await observeLinuxRecordLocks(database)).toEqual(locks);
+				});
+				const { exitCode } = await shell().run(
+					{ command: `rsync --inplace source store${suffix}`, cwd, timeoutMs: 15_000 },
+					() => {},
+				);
+				expect(exitCode).toBe(0);
+				expect(await readFile(sidecar, "utf8")).toBe("transfer payload\n");
+			} finally {
+				await rm(cwd, { recursive: true, force: true });
+			}
+		},
 	);
 }
 

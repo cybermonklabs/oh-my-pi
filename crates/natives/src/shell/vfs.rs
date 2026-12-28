@@ -48,6 +48,7 @@ use omp_vfs::{
 };
 
 use super::{change_privacy::FileChangePrivacy, changes::FileChangeSink};
+use crate::held_files::{guarded_fs, native_filesystem};
 
 /// Largest payload moved by one `read`/`write` round trip. Larger requests
 /// are served short, which every `Read`/`Write` caller already handles, and
@@ -478,24 +479,12 @@ pub struct ShellFilesystem {
 }
 
 impl ShellFilesystem {
-	fn guarded(fs: Fs) -> Fs {
-		#[cfg(target_os = "linux")]
-		let fs = fs
-			.with_native_mutation_guard(crate::held_files::check_sqlite_mutation)
-			.with_native_child_open(crate::held_files::open_sqlite_child_redirection)
-			.with_native_read_guard(
-				crate::held_files::check_sqlite_read,
-				crate::held_files::sqlite_read_guard_needed,
-			);
-		fs
-	}
-
 	/// Filesystem facade backed by this provider.
 	pub fn into_fs(self) -> Fs {
-		let fs = Self::guarded(Fs::new(Arc::new(JsFileSystem {
+		let fs = guarded_fs(Fs::new(Arc::new(JsFileSystem {
 			bridge:             Arc::new(Bridge { handler: self.handler }),
 			native_local_paths: self.native_local_paths.unwrap_or(false),
-			native:             Self::guarded(Fs::native()),
+			native:             native_filesystem(),
 			cleanup:            false,
 		})));
 		if self.on_file_change.is_none() && self.on_access.is_none() {
@@ -518,7 +507,7 @@ impl ShellFilesystem {
 	/// Async facade for walker searches: `filesystem`'s provider, or the
 	/// native host filesystem when absent.
 	pub fn resolve(filesystem: Option<Self>) -> Fs {
-		filesystem.map_or_else(|| Self::guarded(Fs::native()), Self::into_fs)
+		filesystem.map_or_else(native_filesystem, Self::into_fs)
 	}
 }
 

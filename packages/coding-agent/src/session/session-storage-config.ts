@@ -369,8 +369,12 @@ function openFailure(source: string, dsnFile: string, err: unknown): SessionStor
 		(label): label is string => typeof label === "string" && label.length > 0,
 	);
 	const detail = labels.length > 0 ? `${error.message} (${labels.join(" ")})` : error.message;
+	const hint =
+		process.platform === "linux" && code === "SQLITE_IOERR_LOCK"
+			? " If this process opened the database before SQLite lock protection was installed, close those connections. Call requireSqliteLocksForDsn before opening any Bun.SQL SQLite connection."
+			: "";
 	return new SessionStorageConfigError(
-		`${source} names ${dsnFile}, but the session database could not be opened: ${detail}`,
+		`${source} names ${dsnFile}, but the session database could not be opened: ${detail}${hint}`,
 		{ cause: error },
 	);
 }

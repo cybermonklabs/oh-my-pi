@@ -63,43 +63,37 @@ it.skipIf(process.platform !== "linux")("protects SQLite opened and locked befor
 		expect(actual).toMatchObject([
 			{
 				status: "rejected",
-				reason: expect.objectContaining({
-					message: expect.stringContaining(
-						`'${writePath}' is held open by this process outside the SQLite lock guard. Close it first.`,
-					),
-				}),
+				reason: expect.objectContaining({ message: expect.stringMatching(/\bEBUSY\b/) }),
 			},
 			{
 				status: "rejected",
-				reason: expect.objectContaining({
-					message: expect.stringContaining(
-						`'${readPath}-shm' is held open by this process outside the SQLite lock guard. Close it first.`,
-					),
-				}),
+				reason: expect.objectContaining({ code: "EBUSY" }),
 			},
 		]);
 		expect(await stat(writePath)).toMatchObject({ size: 4096 });
 		expect(after).toEqual(before);
-		const unguarded: ReturnType<typeof heldFileKind> = HeldFileKind.UnguardedSqlite;
-		expect(heldFileKind(`${readPath}-shm`, true)).toBe(unguarded);
+		const unguarded: HeldFileKind | null = heldFileKind(`${readPath}-shm`, true);
+		expect(unguarded).toBe(HeldFileKind.UnguardedSqlite);
 
 		// Logical and JSON candidate admission must not inspect an unguarded
 		// database through a fresh descriptor before deciding how to read it.
-		const heldMessage = `'${readPath}' is held open by this process outside the SQLite lock guard. Close it first.`;
-		await expect(read.execute("legacy-table", { path: `${readPath}:entries` })).rejects.toThrow(heldMessage);
-		await expect(write.execute("legacy-table-write", { path: `${readPath}:entries`, content: "{}" })).rejects.toThrow(
-			heldMessage,
+		await expect(read.execute("legacy-table", { path: `${readPath}:entries` })).rejects.toHaveProperty(
+			"code",
+			"EBUSY",
 		);
-		await expect(read.execute("legacy-json", { path: `${readPath}-shm?q=.name` })).rejects.toThrow(
-			`'${readPath}-shm' is held open by this process outside the SQLite lock guard. Close it first.`,
+		await expect(write.execute("legacy-table-write", { path: `${readPath}:entries`, content: "{}" })).rejects.toThrow(
+			/\bEBUSY\b/,
+		);
+		await expect(read.execute("legacy-json", { path: `${readPath}-shm?q=.name` })).rejects.toHaveProperty(
+			"code",
+			"EBUSY",
 		);
 		const archiveAlias = join(directory, "held.zip");
 		await link(readPath, archiveAlias);
-		const aliasMessage = `'${archiveAlias}' is held open by this process outside the SQLite lock guard. Close it first.`;
-		await expect(read.execute("legacy-archive-read", { path: archiveAlias })).rejects.toThrow(aliasMessage);
+		await expect(read.execute("legacy-archive-read", { path: archiveAlias })).rejects.toHaveProperty("code", "EBUSY");
 		await expect(
 			write.execute("legacy-archive-write", { path: `${archiveAlias}:member.txt`, content: "changed" }),
-		).rejects.toThrow(aliasMessage);
+		).rejects.toThrow(/\bEBUSY\b/);
 		// M3 tries these archive headers before opening a container. Neither
 		// sniff may release the legacy connection's locks through an alias.
 		for (const [name, selector] of [
@@ -108,16 +102,19 @@ it.skipIf(process.platform !== "linux")("protects SQLite opened and locked befor
 		] as const) {
 			const alias = join(directory, name);
 			await link(readPath, alias);
-			await expect(read.execute("legacy-archive-sniff", { path: `${alias}${selector}` })).rejects.toThrow(
-				`'${alias}' is held open by this process outside the SQLite lock guard. Close it first.`,
+			await expect(read.execute("legacy-archive-sniff", { path: `${alias}${selector}` })).rejects.toHaveProperty(
+				"code",
+				"EBUSY",
 			);
 		}
 		expect(await observe(readPath)).toEqual(before[1]);
 
-		const unlockedMessage = `'${unlockedPath}' is held open by this process outside the SQLite lock guard. Close it first.`;
-		await expect(read.execute("unlocked-raw", { path: `${unlockedPath}:raw` })).rejects.toThrow(unlockedMessage);
+		await expect(read.execute("unlocked-raw", { path: `${unlockedPath}:raw` })).rejects.toHaveProperty(
+			"code",
+			"EBUSY",
+		);
 		await expect(write.execute("unlocked-overwrite", { path: unlockedPath, content: "changed" })).rejects.toThrow(
-			unlockedMessage,
+			/\bEBUSY\b/,
 		);
 		expect(await observeLinuxRecordLocks(unlockedPath)).toEqual([]);
 

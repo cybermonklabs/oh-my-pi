@@ -1,8 +1,11 @@
 import { SQL } from "bun";
-import { strictEqual } from "node:assert/strict";
+import { match, rejects, strictEqual } from "node:assert/strict";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { resolveSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage-config";
+import {
+	resolveSessionStorage,
+	SessionStorageConfigError,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage-config";
 import { Database, requireSqliteLocksForDsn } from "@oh-my-pi/pi-utils/sqlite-database";
 
 const [, , directory, scheme, mode] = process.argv;
@@ -26,6 +29,34 @@ if (mode === "direct") {
 		settings: Settings.isolated(),
 		env: { OMP_SESSION_STORAGE: "sql", OMP_SESSION_SQL_DSN_FILE: dsnFile },
 	};
+	if (mode === "legacy") {
+		const legacy = new SQL(dsn);
+		try {
+			await legacy`CREATE TABLE witness (value TEXT)`;
+			await legacy`INSERT INTO witness VALUES ('legacy connection survived')`;
+			await rejects(
+				() => resolveSessionStorage(input),
+				(error: unknown) => {
+					if (!(error instanceof SessionStorageConfigError)) throw error;
+					const cause: unknown = error.cause;
+					if (!(cause instanceof Error) || !("code" in cause)) throw error;
+					strictEqual(cause.code, "SQLITE_IOERR_LOCK");
+					match(error.message, /close.*connection/i);
+					match(error.message, /requireSqliteLocksForDsn/);
+					return true;
+				},
+			);
+			strictEqual((await legacy`SELECT value FROM witness`)[0]?.value, "legacy connection survived");
+		} finally {
+			await legacy.close();
+		}
+		const reopened = await resolveSessionStorage(input);
+		const file = "/sessions/project/recovered.jsonl";
+		const text = '{"type":"session","id":"recovered"}\n';
+		await reopened.writeText(file, text);
+		strictEqual(await reopened.readText(file), text);
+		process.exit(0);
+	}
 	const first = await resolveSessionStorage(input);
 	const sessionDir = "/sessions/project";
 	const session = `${sessionDir}/a.jsonl`;

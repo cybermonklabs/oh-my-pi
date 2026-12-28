@@ -4,8 +4,10 @@ use std::{io, path::Path};
 /// reading. It does not reserve the inode against path replacement.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NativeReads {
-	pub(crate) check:  Option<fn(&Path) -> io::Result<()>>,
-	pub(crate) needed: Option<fn() -> bool>,
+	pub(crate) check:    Option<fn(&Path) -> io::Result<()>>,
+	pub(crate) needed:   Option<fn() -> bool>,
+	#[cfg(target_os = "linux")]
+	pub(crate) check_at: Option<crate::NativeAtGuard>,
 }
 
 impl NativeReads {
@@ -88,7 +90,11 @@ impl NativeReads {
 		write!(prefix, "/proc/self/fd/{}", dir.as_raw_fd())?;
 		let end = capacity - prefix.len();
 		// An inaccessible procfs directory must not look like a missing leaf.
-		std::fs::metadata(Path::new(OsStr::from_bytes(&bytes[..end])))?;
+		if let Err(error) = std::fs::metadata(Path::new(OsStr::from_bytes(&bytes[..end]))) {
+			return self
+				.check_at
+				.map_or(Err(error), |check| check(dir, leaf, crate::NativeAtAccess::Read { follow }));
+		}
 		bytes[end] = b'/';
 		let len = end + 1 + leaf.as_bytes().len();
 		let Some(tail) = bytes.get_mut(end + 1..len) else {

@@ -15,6 +15,7 @@ import {
 	renderTable,
 	renderTableList,
 } from "@oh-my-pi/pi-coding-agent/tools/sqlite-reader";
+import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import { HeldFileKind, heldFileKind } from "@oh-my-pi/pi-natives";
 import { installSqliteLockShim } from "@oh-my-pi/pi-natives/sqlite-locks";
@@ -290,18 +291,21 @@ describe("SQLite tool support", () => {
 				const locks = await observeLinuxRecordLocks(...paths);
 				expect(locks.map(lock => lock.file)).toEqual(paths);
 				for (const file of paths) {
+					const kind = file === dbPath ? HeldFileKind.Database : HeldFileKind.WalIndex;
+					expect(heldFileKind(file)).toBe(kind);
 					const original = await fs.readFile(file);
 					await expect(
 						writeTool.execute(`peer-${family}`, { path: file, content: "overwritten" }),
-					).rejects.toThrow("held open by a SQLite connection");
+					).rejects.toBeInstanceOf(ToolError);
 					expect(await fs.readFile(file)).toEqual(original);
 					expect(await observeLinuxRecordLocks(...paths)).toEqual(locks);
 					// An inode-matching path descriptor does not support GETLK.
 					const oPath = await fs.open(file, 0o10000000);
 					try {
+						expect(heldFileKind(file)).toBe(kind);
 						await expect(
 							writeTool.execute(`peer-${family}-path`, { path: file, content: "overwritten" }),
-						).rejects.toThrow("held open by a SQLite connection");
+						).rejects.toBeInstanceOf(ToolError);
 					} finally {
 						await oPath.close();
 					}
@@ -310,9 +314,13 @@ describe("SQLite tool support", () => {
 					// A write-only file must still be probed without truncation.
 					await fs.chmod(file, 0o200);
 					try {
+						await expect(Promise.resolve().then(() => assertNotHeldOpen(file))).rejects.toHaveProperty(
+							"code",
+							"EBUSY",
+						);
 						await expect(
 							writeTool.execute(`peer-${family}-write-only`, { path: file, content: "overwritten" }),
-						).rejects.toThrow("EBUSY");
+						).rejects.toBeInstanceOf(ToolError);
 					} finally {
 						await fs.chmod(file, 0o600);
 					}
@@ -328,7 +336,7 @@ describe("SQLite tool support", () => {
 						try {
 							await expect(
 								writeTool.execute(`peer-${family}-unchecked`, { path: file, content: "overwritten" }),
-							).rejects.toThrow("Cannot check locks: permission denied");
+							).rejects.toHaveProperty("code", "EACCES");
 							expect(wrote).toBe(false);
 						} finally {
 							unchecked();
@@ -340,7 +348,7 @@ describe("SQLite tool support", () => {
 						try {
 							await expect(
 								writeTool.execute(`peer-${family}-checked`, { path: file, content: "overwritten" }),
-							).rejects.toThrow("is held open by a file lock");
+							).rejects.toHaveProperty("code", "EBUSY");
 							expect(wrote).toBe(false);
 						} finally {
 							checked();

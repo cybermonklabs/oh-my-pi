@@ -1024,12 +1024,7 @@ describe("InteractiveMode plan review rendering", () => {
 				await withHeldSqlite(resolvedPlanPath, async () => {
 					fileReplaced.resolve();
 					await approval;
-					expect(showError).toHaveBeenCalledWith(
-						expect.stringMatching(/^Failed to save plan edit: .* SQLite connection/),
-					);
-					expect(showError).toHaveBeenCalledWith(
-						expect.stringMatching(/^Failed to finalize approved plan: .* SQLite connection/),
-					);
+					expect(showError.mock.calls.filter(([message]) => /\bEBUSY\b/.test(message))).toHaveLength(2);
 					expect(prompt.mock.calls.some(isPlanApprovedCall)).toBe(false);
 				});
 			} finally {

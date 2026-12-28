@@ -1,4 +1,4 @@
-import { renameSync } from "node:fs";
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 
@@ -222,6 +222,55 @@ function recordingError(error: unknown, action: string): BrowserRecordingError {
 	if (error instanceof BrowserRecordingError) return error;
 	const message = error instanceof Error ? error.message : String(error);
 	return new BrowserRecordingError(`${action} failed: ${message}`);
+}
+
+function publishRecording(video: string, destination: string, sheet: { path: string; destination: string }): void {
+	const previous = fsSync.lstatSync(destination, { throwIfNoEntry: false });
+	if (previous?.isDirectory() || fsSync.lstatSync(sheet.destination, { throwIfNoEntry: false })?.isDirectory()) {
+		throw new BrowserRecordingError("A recording output path is a directory");
+	}
+	const encoded = fsSync.lstatSync(video);
+	const backup = previous && TempDir.createSync(path.join(path.dirname(destination), ".omp-recording-backup-"));
+	const original = backup?.join("video");
+	let moved = false;
+	let published = false;
+	let preserveBackup = false;
+	try {
+		if (original) {
+			fsSync.renameSync(destination, original);
+			moved = true;
+		}
+		fsSync.renameSync(video, destination);
+		published = true;
+		fsSync.renameSync(sheet.path, sheet.destination);
+	} catch (error) {
+		try {
+			const current = fsSync.lstatSync(destination, { throwIfNoEntry: false });
+			if (published && current?.dev === encoded.dev && current.ino === encoded.ino) {
+				assertNotHeldOpen(destination);
+				if (original) fsSync.renameSync(original, destination);
+				else fsSync.unlinkSync(destination);
+			} else if (moved && original) {
+				if (current) throw new Error("the video destination changed");
+				fsSync.renameSync(original, destination);
+			}
+		} catch (rollbackError) {
+			preserveBackup = moved;
+			throw new BrowserRecordingError(
+				`Could not publish the recording (${String(error)}) or restore its video (${String(rollbackError)})` +
+					(preserveBackup ? `. The previous video is at ${original}` : ""),
+			);
+		}
+		throw error;
+	} finally {
+		if (!preserveBackup) {
+			try {
+				backup?.removeSync();
+			} catch {
+				// A cleanup failure must not hide the publication or rollback outcome.
+			}
+		}
+	}
 }
 
 /** Page function (self-contained): draw a pointer and click ripples that follow page mouse events. Re-entrant. */
@@ -597,9 +646,12 @@ export class RecordingController {
 			const stat = await fs.stat(video);
 			context.signal?.throwIfAborted();
 			assertNotHeldOpen(active.path);
-			if (sheet) assertNotHeldOpen(contactPath);
-			renameSync(video, active.path);
-			if (sheet) renameSync(sheet.path, contactPath);
+			if (sheet) {
+				assertNotHeldOpen(contactPath);
+				publishRecording(video, active.path, { path: sheet.path, destination: contactPath });
+			} else {
+				fsSync.renameSync(video, active.path);
+			}
 			if (preview) context.output?.push({ type: "image", data: preview.data, mimeType: preview.mimeType });
 			return {
 				path: active.path,

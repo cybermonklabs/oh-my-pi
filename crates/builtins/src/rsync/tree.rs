@@ -643,7 +643,11 @@ impl Tree {
 		if let Some(root) = self.native_root() {
 			let at = self.locate(root, rel)?;
 			#[cfg(target_os = "linux")]
-			self.check_mutation(&at)?;
+			self.inner.fs.as_async().native_mutations().check_write_at(
+				at.dir.fd(),
+				OsStr::from_bytes(at.name.to_bytes()),
+				create,
+			)?;
 			let mut flags = libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_NOCTTY;
 			if create {
 				flags |= libc::O_CREAT;

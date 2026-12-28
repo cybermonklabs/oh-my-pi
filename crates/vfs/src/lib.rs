@@ -80,6 +80,8 @@ pub use file::{File, FileHandle, POLL_SLICE};
 pub use file::{fd_reads_can_block, readable_within, reads_can_block, wait_readable};
 pub use fs::{BlockingFs, Fs};
 pub use metadata::Metadata;
+#[cfg(target_os = "linux")]
+pub use mutation::{NativeAtAccess, NativeAtGuard};
 pub use mutation::{NativeChildOpen, NativeMutations};
 pub use options::{
 	CanonicalizeOptions, DirOptions, MissingHandling, OpenOptions, ResolveMode, TempOptions,

@@ -6,7 +6,7 @@ The fork's earlier release notes are archived in [packages/coding-agent/CHANGELO
 
 ### Breaking Changes
 
-- On Linux, an extension write broker needs `checkLocks` to write to paths the agent cannot inspect.
+- Extension delete brokers need `checkLocks` on every platform to remove paths the agent cannot inspect. On Linux, write brokers also need `checkLocks` for those paths.
 - Removed built-in historical-session consultation (`seance`, `sourceSession` and `/seance`), including source-artifact lookups. Saved transcripts and artifacts remain readable, but archived consults cannot be revived.
 - Rust SDK: `SessionTree::tree` is a `DeepJson<Vec<Map<String, Value>>>`, which derefs to the list of roots and drops a tree of any depth without overflowing the stack; take the list out with `into_inner()` and drop it with `drop_deep`
 - `SqlSessionStorage` with `createTable: false` (`OMP_SESSION_SQL_CREATE_TABLE=0`) refuses to start until `<table>_blobs` and `<table>_refs` exist; docs/session.md gives their DDL for each dialect. Start-up on every engine refuses a blob or reference table without its primary key, on PostgreSQL and MySQL one the store's login cannot write, and on PostgreSQL a reference table without an index led by `sha256` (`<table>_rhash`).

@@ -8,7 +8,7 @@ use std::{cmp::Ordering, collections::BinaryHeap, path::Path};
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 
-use crate::{shell::vfs::ShellFilesystem, task};
+use crate::{held_files, task};
 
 /// Options for fuzzy file path search.
 #[napi(object)]
@@ -398,7 +398,7 @@ pub fn fuzzy_find<'env>(
 		env,
 		"fuzzy_find",
 		ct,
-		ShellFilesystem::resolve(None),
+		held_files::native_filesystem(),
 		move |fs| async move { fuzzy_find_async(&fs, config, cancel).await },
 	)
 }

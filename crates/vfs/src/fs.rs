@@ -966,6 +966,14 @@ impl Fs {
 		self
 	}
 
+	/// Check a leaf relative to the directory that the native syscall uses.
+	#[cfg(target_os = "linux")]
+	pub fn with_native_at_guard(mut self, check: crate::NativeAtGuard) -> Self {
+		self.scope.mutations.2 = Some(check);
+		self.scope.reads.check_at = Some(check);
+		self
+	}
+
 	/// Admission checks for callers performing native filesystem fast paths.
 	pub const fn native_mutations(&self) -> NativeMutations {
 		self.scope.mutations
@@ -979,7 +987,8 @@ impl Fs {
 		check: fn(&Path) -> io::Result<()>,
 		needed: fn() -> bool,
 	) -> Self {
-		self.scope.reads = NativeReads { check: Some(check), needed: Some(needed) };
+		self.scope.reads.check = Some(check);
+		self.scope.reads.needed = Some(needed);
 		self
 	}
 

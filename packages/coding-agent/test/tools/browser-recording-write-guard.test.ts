@@ -1,4 +1,5 @@
-import { expect, setSystemTime, test } from "bun:test";
+import { expect, setSystemTime, spyOn, test } from "bun:test";
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
@@ -45,12 +46,9 @@ for (const extension of ["webm", "mp4"] as const) {
 				const video = dir.join(`live.${extension}`);
 				const recorder = new RecordingController();
 				await recorder.start(source, video, dir.path());
-				let refusal: unknown;
 				await withHeldSqlite(video, async () => {
-					refusal = await recorder.stop().catch((error: unknown) => error);
+					await expect(recorder.stop()).rejects.toThrow(/\bEBUSY\b/);
 				});
-				expect(refusal).toBeInstanceOf(Error);
-				expect((refusal as Error).message).toContain(`'${video}' is held open by a SQLite connection`);
 				expect(recorder.status().active).toBe(false);
 			});
 		},
@@ -66,12 +64,9 @@ test.skipIf(process.platform !== "linux")(
 			await fs.writeFile(video, "previous video");
 			const recorder = new RecordingController();
 			await recorder.start(source, video, dir.path(), { contactSheet: true });
-			let refusal: unknown;
 			await withHeldSqlite(contact, async () => {
-				refusal = await recorder.stop().catch((error: unknown) => error);
+				await expect(recorder.stop()).rejects.toThrow(/\bEBUSY\b/);
 			});
-			expect(refusal).toBeInstanceOf(Error);
-			expect((refusal as Error).message).toContain(`'${contact}' is held open by a SQLite connection`);
 			expect(await fs.readFile(video, "utf8")).toBe("previous video");
 		});
 	},
@@ -91,6 +86,54 @@ test.skipIf(process.platform === "win32")(
 			expect(result).toMatchObject({ path: video, contactSheet: contact, bytes: "encoded libvpx-vp9".length });
 			expect(await fs.readFile(video, "utf8")).toBe("encoded libvpx-vp9");
 			expect(await fs.readFile(contact, "base64")).toBe(png.toBase64());
+		});
+	},
+);
+
+test.skipIf(process.platform === "win32")(
+	"recordStop preserves the old video when the contact path is a directory",
+	async () => {
+		await withEncoder(async (dir, source) => {
+			const video = dir.join("video.webm");
+			const contact = `${video}.contact.png`;
+			await fs.writeFile(video, "previous video");
+			const before = await fs.stat(video);
+			await fs.mkdir(contact);
+			const recorder = new RecordingController();
+			await recorder.start(source, video, dir.path(), { contactSheet: true });
+			await expect(recorder.stop()).rejects.toBeInstanceOf(Error);
+			expect(await fs.readFile(video, "utf8")).toBe("previous video");
+			expect((await fs.stat(video)).ino).toBe(before.ino);
+			expect((await fs.stat(contact)).isDirectory()).toBe(true);
+		});
+	},
+);
+
+test.skipIf(process.platform === "win32")(
+	"recordStop restores the previous video if the final contact rename fails",
+	async () => {
+		await withEncoder(async (dir, source) => {
+			const video = dir.join("video.webm");
+			const contact = `${video}.contact.png`;
+			await fs.writeFile(video, "previous video");
+			await fs.writeFile(contact, "previous sheet");
+			const before = await fs.stat(video);
+			const rename = fsSync.renameSync;
+			let attempted = false;
+			using _failPublish = spyOn(fsSync, "renameSync").mockImplementation((from, to) => {
+				if (to === contact && path.basename(String(from)) === "contact.png") {
+					attempted = true;
+					throw Object.assign(new Error("contact rename failed"), { code: "EIO" });
+				}
+				rename(from, to);
+			});
+			const recorder = new RecordingController();
+			await recorder.start(source, video, dir.path(), { contactSheet: true });
+			await expect(recorder.stop()).rejects.toBeInstanceOf(Error);
+			expect(attempted).toBe(true);
+			expect(await fs.readFile(video, "utf8")).toBe("previous video");
+			expect((await fs.stat(video)).ino).toBe(before.ino);
+			expect(await fs.readFile(contact, "utf8")).toBe("previous sheet");
 		});
 	},
 );
@@ -143,12 +186,9 @@ test.skipIf(process.platform !== "linux")(
 		const dest = dir.join("frame-screenshot-1970-01-01T00-00-00-000.png");
 		setSystemTime(new Date(0));
 		try {
-			let refusal: unknown;
 			await withHeldSqlite(dest, async () => {
-				refusal = await capture().catch((error: unknown) => error);
+				await expect(capture()).rejects.toMatchObject({ code: "EBUSY", path: dest });
 			});
-			expect(refusal).toBeInstanceOf(Error);
-			expect((refusal as Error).message).toContain(`'${dest}' is held open by a SQLite connection`);
 			expect(screenshots).toEqual([]);
 			expect(output.finish()).toEqual([]);
 			await fs.writeFile(dest, "previous screenshot");

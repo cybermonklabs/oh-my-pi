@@ -5,8 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { observeLinuxRecordLocks } from "../../coding-agent/test/fixtures/linux-record-locks";
 import { withHeldSqlite } from "../../coding-agent/test/fixtures/with-held-sqlite";
-import { assertNotHeldOpen } from "../../utils/src/held-file";
-import { ensureSqliteOfdLocks } from "../native/sqlite-locks.js";
+import { HeldFileKind } from "../native/index.js";
+import { ensureSqliteOfdLocks, heldFileMutation } from "../native/sqlite-locks.js";
 
 test.skipIf(process.platform !== "linux")(
 	"the native SQLite guard names the database when refusing a WAL or SHM write",
@@ -18,7 +18,7 @@ test.skipIf(process.platform !== "linux")(
 				for (const suffix of ["-wal", "-shm"]) {
 					const sidecar = db + suffix;
 					expect(await Bun.file(sidecar).exists()).toBe(true);
-					expect(() => assertNotHeldOpen(sidecar)).toThrow(`'${db}' is held open by a SQLite connection`);
+					expect(heldFileMutation(sidecar)).toMatchObject({ databasePath: db });
 				}
 			});
 		} finally {
@@ -43,9 +43,10 @@ test.skipIf(process.platform !== "linux")(
 				await rename(requestedWal, saved);
 				try {
 					await symlink(resolvedWal, requestedWal);
-					expect(() => assertNotHeldOpen(requestedWal)).toThrow(
-						`'${requested}' is held open by a SQLite connection`,
-					);
+					expect(heldFileMutation(requestedWal)).toMatchObject({
+						kind: HeldFileKind.Wal,
+						databasePath: requested,
+					});
 				} finally {
 					await rm(requestedWal, { force: true });
 					await rename(saved, requestedWal);
@@ -55,7 +56,7 @@ test.skipIf(process.platform !== "linux")(
 			await rm(resolvedWal);
 			await withHeldSqlite(resolved, async () => {
 				await symlink(resolvedWal, requestedWal);
-				expect(() => assertNotHeldOpen(requestedWal)).toThrow(`'${resolved}' is held open by a SQLite connection`);
+				expect(heldFileMutation(requestedWal)).toMatchObject({ kind: HeldFileKind.Wal, databasePath: resolved });
 			});
 		} finally {
 			await rm(cwd, { recursive: true, force: true });
@@ -83,9 +84,9 @@ test.skipIf(process.platform !== "linux")(
 			await symlink(alias, indirect);
 			expect(await Bun.file(join(cwd, "other.db")).exists()).toBe(false);
 			for (const requested of [alias, indirect]) {
-				expect(() => assertNotHeldOpen(requested)).toThrow(
-					`EBUSY: '${requested}' is held open by a SQLite connection`,
-				);
+				const refusal = heldFileMutation(requested);
+				expect(refusal?.kind).toBe(HeldFileKind.WalIndex);
+				expect(refusal?.databasePath).toBeUndefined();
 			}
 			expect(await observeLinuxRecordLocks(index)).toEqual(locks);
 		} finally {

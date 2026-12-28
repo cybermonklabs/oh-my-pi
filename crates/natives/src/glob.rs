@@ -27,7 +27,7 @@ use napi::{
 };
 use napi_derive::napi;
 
-use crate::{shell::vfs::ShellFilesystem, task};
+use crate::{held_files, shell::vfs::ShellFilesystem, task};
 
 /// Resolved filesystem entry kind for glob filters and match metadata.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -318,7 +318,7 @@ pub fn read_file_beneath(
 		env,
 		"readFileBeneath",
 		ct,
-		ShellFilesystem::resolve(None),
+		held_files::native_filesystem(),
 		move |fs| async move {
 			let read = read_beneath(
 				&fs,

@@ -1,18 +1,24 @@
 import { Database as BunDatabase } from "bun:sqlite";
 import { deepStrictEqual, ok } from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { Database } from "@oh-my-pi/pi-utils/sqlite-database";
+import { Database, SqliteLockProtectionError } from "@oh-my-pi/pi-utils/sqlite-database";
 import { observeLinuxRecordLocks } from "./linux-record-locks";
 
 const [mode, file] = process.argv.slice(2);
 if (!file || mode === undefined) throw new Error("expected connection mode and database path");
 using seed = new BunDatabase(":memory:");
 const unshimmed = mode === "raw-control";
-using db = unshimmed
-	? new BunDatabase(":memory:")
-	: mode === "deserialize"
-		? Database.deserialize(seed.serialize())
-		: new Database(mode === "default" ? undefined : mode);
+function connect(): BunDatabase {
+	try {
+		if (unshimmed) return new BunDatabase(":memory:");
+		if (mode === "deserialize") return Database.deserialize(seed.serialize());
+		return new Database(mode === "default" ? undefined : mode);
+	} catch (error) {
+		if (error instanceof SqliteLockProtectionError) process.exit(78);
+		throw error;
+	}
+}
+using db = connect();
 db.run("ATTACH DATABASE ? AS attached", [file]);
 db.run("CREATE TABLE attached.entries (value TEXT)");
 db.run("INSERT INTO attached.entries VALUES ('attached')");

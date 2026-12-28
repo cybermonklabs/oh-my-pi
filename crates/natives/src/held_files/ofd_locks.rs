@@ -215,10 +215,29 @@ pub(super) fn may_have_legacy_locks() -> bool {
 	!STRICT_READY.load(Ordering::Acquire)
 		|| HAD_COMPAT_POSIX.load(Ordering::Acquire)
 		|| POSIX_HELD.lock().releasable()
-		|| PRE_INSTALL
-			.lock()
-			.as_ref()
-			.is_none_or(|open| !open.is_empty())
+		|| PRE_INSTALL.lock().as_ref().is_none_or(|open| {
+			open
+				.iter()
+				.any(|(&fd, &inode)| is_legacy_sqlite_descriptor(fd, inode))
+		})
+}
+
+fn is_legacy_sqlite_descriptor(fd: c_int, inode: Inode) -> bool {
+	let stat = match fd_stat(fd) {
+		Ok(stat) => stat,
+		Err(error) => return error.raw_os_error() != Some(libc::EBADF),
+	};
+	if stat.st_dev != inode.dev || stat.st_ino != inode.ino {
+		return false;
+	}
+	// A connection can take its first lock before it writes a header.
+	if stat.st_size == 0 {
+		return true;
+	}
+	match super::linux::header_kind(fd, None) {
+		Ok(kind) => kind.is_some(),
+		Err(error) => error.raw_os_error() != Some(libc::EBADF),
+	}
 }
 
 /// A readable loaded segment of the executable.
@@ -766,6 +785,39 @@ mod tests {
 
 		assert!(descriptors.contains_key(&reader.as_raw_fd()));
 		assert!(!descriptors.contains_key(&log.as_raw_fd()));
+	}
+
+	#[test]
+	fn a_pre_install_plain_reader_does_not_disable_repository_comparison() {
+		let _serial = SERIAL.lock();
+		let dir = tempfile::tempdir().unwrap();
+		let input_path = dir.path().join("input");
+		let sqlite_path = dir.path().join("store.db");
+		std::fs::write(&input_path, b"an ordinary prompt on stdin\n").unwrap();
+		std::fs::write(&sqlite_path, b"SQLite format 3\0").unwrap();
+		let input = File::open(input_path).unwrap();
+		let sqlite = read_write(&sqlite_path);
+		assert_eq!(posix_lock(&sqlite), 0);
+		let old_strict = STRICT_READY.swap(true, Ordering::AcqRel);
+		let old_compat = HAD_COMPAT_POSIX.swap(false, Ordering::AcqRel);
+		let old_posix = std::mem::replace(&mut *POSIX_HELD.lock(), PosixHeld::Inodes(HashSet::new()));
+		let old_descriptors = PRE_INSTALL
+			.lock()
+			.replace(HashMap::from([(input.as_raw_fd(), inode_of(input.as_raw_fd()).unwrap())]));
+		let plain = may_have_legacy_locks();
+		PRE_INSTALL
+			.lock()
+			.as_mut()
+			.unwrap()
+			.insert(sqlite.as_raw_fd(), inode_of(sqlite.as_raw_fd()).unwrap());
+		let database = may_have_legacy_locks();
+		*PRE_INSTALL.lock() = old_descriptors;
+		*POSIX_HELD.lock() = old_posix;
+		HAD_COMPAT_POSIX.store(old_compat, Ordering::Release);
+		STRICT_READY.store(old_strict, Ordering::Release);
+
+		assert!(!plain, "an ordinary prompt must allow the Git checkout comparison");
+		assert!(database, "an open legacy database must keep the Git comparison off");
 	}
 
 	/// SQLite's syscalls, as they are before [`install`] replaces them.

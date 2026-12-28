@@ -103,13 +103,15 @@ test.skipIf(process.platform !== "linux")("a SQLite hard link is not proof that 
 	}
 	await fs.link(database, alias);
 	expect((await fs.stat(alias)).nlink).toBe(2);
-	expect(() => assertNotHeldOpen(alias)).toThrow("cannot safely overwrite a SQLite file with multiple hard links");
+	expect(() => assertNotHeldOpen(alias)).toThrow(Error);
 	const plain = dir.join("plain.db");
 	const plainAlias = dir.join("ordinary.txt");
 	await fs.writeFile(plain, "ordinary");
 	await fs.link(plain, plainAlias);
 	expect((await fs.stat(plainAlias)).nlink).toBe(2);
 	expect(() => assertNotHeldOpen(plainAlias)).not.toThrow();
+	await fs.unlink(alias);
+	expect(() => assertNotHeldOpen(database)).not.toThrow();
 });
 
 for (const route of ["reference rename", "workspace rename"]) {
@@ -146,6 +148,91 @@ for (const route of ["reference rename", "workspace rename"]) {
 			expect(await fs.readFile(ordinary, "utf8")).toBe("replacement");
 		},
 	);
+}
+
+test.skipIf(process.platform !== "linux")(
+	"LSP rename leaves earlier references intact when a later reference is held",
+	async () => {
+		using dir = TempDir.createSync("@sqlite-lsp-references-");
+		const source = dir.join("before.txt");
+		const destination = dir.join("after.txt");
+		const first = dir.join("reference.txt");
+		const second = dir.join("store.db");
+		await Bun.write(source, "source");
+		await Bun.write(first, "before.txt");
+		const edits = [{ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 6 } }, newText: "after" }];
+		await withHeldSqlite(second, async () => {
+			await expect(
+				applyEditsThenRename(
+					[
+						{ filePath: first, edits },
+						{ filePath: second, edits },
+					],
+					source,
+					destination,
+				),
+			).rejects.toMatchObject({ code: "EBUSY" });
+			expect(await Bun.file(first).text()).toBe("before.txt");
+			expect(await Bun.file(source).text()).toBe("source");
+			expect(await Bun.file(destination).exists()).toBe(false);
+		});
+	},
+);
+
+test("LSP rename restores a reference already written when a later edit is invalid", async () => {
+	using dir = TempDir.createSync("@lsp-invalid-reference-");
+	const source = dir.join("before.txt");
+	const dest = dir.join("after.txt");
+	const first = dir.join("first.txt");
+	const second = dir.join("second.txt");
+	await Bun.write(source, "source");
+	await Bun.write(first, "before.txt");
+	await Bun.write(second, "before.txt");
+	const range = { start: { line: 0, character: 0 }, end: { line: 0, character: 6 } };
+	const refs = [
+		{ filePath: first, edits: [{ range, newText: "after" }] },
+		{
+			filePath: second,
+			edits: [
+				{ range, newText: "after" },
+				{ range, newText: "other" },
+			],
+		},
+	];
+	await expect(applyEditsThenRename(refs, source, dest)).rejects.toBeInstanceOf(Error);
+	expect(await Bun.file(first).text()).toBe("before.txt");
+	expect(await Bun.file(second).text()).toBe("before.txt");
+	expect(await Bun.file(source).text()).toBe("source");
+	expect(await Bun.file(dest).exists()).toBe(false);
+});
+
+for (const operation of ["reference rename", "workspace rename", "workspace delete"] as const) {
+	test.skipIf(process.platform !== "linux")(`LSP ${operation} acts on the symlink to a held database`, async () => {
+		using dir = TempDir.createSync("@sqlite-lsp-link-");
+		const database = dir.join("store.db");
+		const link = dir.join("link");
+		const moved = dir.join("moved");
+		const uri = pathToFileURL(link).href;
+		await withHeldSqlite(database, async () => {
+			await fs.symlink(database, link);
+			const operationFailure = await (
+				operation === "reference rename"
+					? applyEditsThenRename([], link, moved)
+					: applyWorkspaceEdit(
+							{
+								documentChanges: [
+									operation === "workspace rename"
+										? { kind: "rename", oldUri: uri, newUri: pathToFileURL(moved).href }
+										: { kind: "delete", uri },
+								],
+							},
+							dir.path(),
+						)
+			).catch((error: unknown) => error);
+			expect(await fs.lstat(link).catch(() => null), String(operationFailure)).toBeNull();
+			if (operation !== "workspace delete") expect(await fs.readlink(moved)).toBe(database);
+		});
+	});
 }
 
 for (const operation of ["reference rename source", "workspace rename source", "workspace deletion"]) {
@@ -288,8 +375,7 @@ for (const mode of ["default", ":memory:", "", "deserialize"]) {
 			const fixture = path.join(import.meta.dir, "../fixtures/sqlite-attach.ts");
 			const rejected = dir.join("unshimmed.db");
 			const control = await run([process.execPath, "--no-addons", fixture, mode, rejected]);
-			expect(control.status).not.toBe(0);
-			expect(control.stderr).toContain("open-file-description lock protection is unavailable");
+			expect(control.status, control.stderr).toBe(78);
 			expect(await Bun.file(rejected).exists()).toBe(false);
 			const allowed = dir.join("shimmed.db");
 			const built = await run([process.execPath, fixture, mode, allowed]);

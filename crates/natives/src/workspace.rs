@@ -17,8 +17,7 @@ use napi_derive::napi;
 
 use crate::{
 	glob::{FileType, GlobMatch},
-	shell::vfs::ShellFilesystem,
-	task,
+	held_files, task,
 };
 
 const AGENTS_MD_FILENAME: &str = "AGENTS.md";
@@ -322,7 +321,7 @@ pub fn list_workspace<'env>(
 		env,
 		"listWorkspace",
 		ct,
-		ShellFilesystem::resolve(None),
+		held_files::native_filesystem(),
 		move |fs| async move {
 			let max_depth = max_depth as usize;
 			let collect_agents_md = collect_agents_md.unwrap_or(false);

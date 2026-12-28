@@ -133,6 +133,20 @@ pub fn ensure_sqlite_ofd_locks() -> bool {
 	}
 }
 
+pub(crate) fn guarded_fs(fs: omp_vfs::Fs) -> omp_vfs::Fs {
+	#[cfg(target_os = "linux")]
+	let fs = fs
+		.with_native_mutation_guard(check_sqlite_mutation)
+		.with_native_child_open(open_sqlite_child_redirection)
+		.with_native_read_guard(check_sqlite_read, sqlite_read_guard_needed)
+		.with_native_at_guard(linux::check_at);
+	fs
+}
+
+pub(crate) fn native_filesystem() -> omp_vfs::Fs {
+	guarded_fs(omp_vfs::Fs::native())
+}
+
 /// Guard an embedded filesystem mutation without routing a native path through
 /// JS.
 pub(crate) fn check_sqlite_mutation(path: &std::path::Path) -> std::io::Result<()> {
@@ -170,7 +184,7 @@ mod linux {
 		fs::{Metadata, OpenOptions},
 		io,
 		os::{
-			fd::AsRawFd,
+			fd::{AsRawFd, BorrowedFd, FromRawFd},
 			unix::{
 				ffi::OsStrExt,
 				fs::{MetadataExt, OpenOptionsExt},
@@ -211,7 +225,10 @@ mod linux {
 	}
 
 	/// The SQLite file kind a header shows.
-	fn header_kind(fd: c_int, linked_sidecar_size: Option<u64>) -> io::Result<Option<HeldFileKind>> {
+	pub(super) fn header_kind(
+		fd: c_int,
+		linked_sidecar_size: Option<u64>,
+	) -> io::Result<Option<HeldFileKind>> {
 		let mut header = [0_u8; 2 * WAL_INDEX_HEADER];
 		// SAFETY: the buffer is writable for its full length; pread does not
 		// change the descriptor's offset or take ownership of the descriptor.
@@ -280,17 +297,20 @@ mod linux {
 	const PROBE_FAILED: c_int = 4;
 	const PROBE_DATABASE_LOCKED: c_int = 5;
 	const PROBE_WAL_INDEX_LOCKED: c_int = 6;
+	const PROBE_HARDLINK: c_int = 7;
 	const PROBE_ERRNO_BASE: c_int = 8;
 
 	enum ProbeHeaders {
 		Ignore,
 		RequireFdScan,
 		ClassifyLocked,
+		Direct { gvisor: bool },
 	}
 
 	// In the fork child, use only async-signal-safe syscalls and stack data.
 	// The descriptor, including on error, is closed by _exit in the child.
 	fn probe_in_child(
+		dir: c_int,
 		path: &CStr,
 		target: &Metadata,
 		raw_read: bool,
@@ -298,7 +318,7 @@ mod linux {
 	) -> io::Result<c_int> {
 		let flags = libc::O_CLOEXEC | libc::O_NONBLOCK;
 		// SAFETY: `path` is NUL-terminated and the flags do not create a file.
-		let mut fd = unsafe { libc::open(path.as_ptr(), flags | libc::O_RDONLY) };
+		let mut fd = unsafe { libc::openat(dir, path.as_ptr(), flags | libc::O_RDONLY) };
 		let readable = fd >= 0;
 		if !readable {
 			let error = io::Error::last_os_error();
@@ -306,7 +326,7 @@ mod linux {
 				return Err(error);
 			}
 			// SAFETY: as above; O_WRONLY does not change the file by itself.
-			fd = unsafe { libc::open(path.as_ptr(), flags | libc::O_WRONLY) };
+			fd = unsafe { libc::openat(dir, path.as_ptr(), flags | libc::O_WRONLY) };
 			if fd < 0 {
 				return Err(io::Error::last_os_error());
 			}
@@ -314,6 +334,9 @@ mod linux {
 		let inode = super::ofd_locks::inode_of(fd).ok_or_else(io::Error::last_os_error)?;
 		if inode.dev != target.dev() || inode.ino != target.ino() {
 			return Ok(PROBE_REPLACED);
+		}
+		if let ProbeHeaders::Direct { gvisor } = headers {
+			return direct_probe(fd, readable, target, gvisor);
 		}
 		let linked_sidecar_size = (!raw_read && target.nlink() > 1).then_some(target.len());
 		if matches!(headers, ProbeHeaders::RequireFdScan)
@@ -340,6 +363,7 @@ mod linux {
 	}
 
 	fn probe_from_child(
+		dir: c_int,
 		path: &Path,
 		target: &Metadata,
 		raw_read: bool,
@@ -355,7 +379,7 @@ mod linux {
 			return Err(io::Error::last_os_error());
 		}
 		if pid == 0 {
-			let status = match probe_in_child(&path, target, raw_read, headers) {
+			let status = match probe_in_child(dir, &path, target, raw_read, headers) {
 				Ok(status) => status,
 				Err(error) => match error.raw_os_error() {
 					// Linux userspace errno values fit in the rest of the exit byte.
@@ -387,7 +411,11 @@ mod linux {
 		if !libc::WIFEXITED(status) {
 			return Err(io::Error::other("SQLite header probe child did not exit normally"));
 		}
-		match libc::WEXITSTATUS(status) {
+		probe_result(libc::WEXITSTATUS(status))
+	}
+
+	fn probe_result(status: c_int) -> io::Result<Option<HeldFileKind>> {
+		match status {
 			PROBE_CLEAR => Ok(None),
 			PROBE_SQLITE => Err(io::Error::other(
 				"cannot list /proc/self/fd to check for locally open SQLite files",
@@ -395,12 +423,96 @@ mod linux {
 			PROBE_LOCKED => Ok(Some(HeldFileKind::Locked)),
 			PROBE_DATABASE_LOCKED => Ok(Some(HeldFileKind::Database)),
 			PROBE_WAL_INDEX_LOCKED => Ok(Some(HeldFileKind::WalIndex)),
+			PROBE_HARDLINK => {
+				Err(io::Error::other("cannot safely overwrite a SQLite file with multiple hard links"))
+			},
 			PROBE_REPLACED => Err(io::Error::other("file was replaced during the lock check")),
 			code if code > PROBE_ERRNO_BASE => {
 				Err(io::Error::from_raw_os_error(code - PROBE_ERRNO_BASE))
 			},
 			_ => Err(io::Error::other("SQLite header probe failed")),
 		}
+	}
+
+	fn direct_probe(
+		fd: c_int,
+		readable: bool,
+		target: &Metadata,
+		gvisor: bool,
+	) -> io::Result<c_int> {
+		let locked = is_locked(fd, libc::F_GETLK)? || is_locked(fd, libc::F_OFD_GETLK)?;
+		if !locked && (target.nlink() <= 1 || (!readable && !gvisor)) {
+			return Ok(PROBE_CLEAR);
+		}
+		if !readable {
+			return if locked {
+				Ok(PROBE_LOCKED)
+			} else {
+				Err(io::ErrorKind::PermissionDenied.into())
+			};
+		}
+		let linked_size = (target.nlink() > 1).then_some(target.len());
+		match header_kind(fd, linked_size)? {
+			Some(HeldFileKind::Locked) => Ok(PROBE_LOCKED),
+			Some(_) if !locked => Ok(PROBE_HARDLINK),
+			Some(HeldFileKind::Database) => Ok(PROBE_DATABASE_LOCKED),
+			Some(HeldFileKind::WalIndex) => Ok(PROBE_WAL_INDEX_LOCKED),
+			_ if locked => Ok(PROBE_LOCKED),
+			_ => Ok(PROBE_CLEAR),
+		}
+	}
+
+	fn metadata_at(dir: c_int, path: &Path, follow: bool) -> io::Result<Option<Metadata>> {
+		if dir == libc::AT_FDCWD {
+			return path_metadata(path, follow);
+		}
+		let path = CString::new(path.as_os_str().as_bytes())?;
+		let flags = libc::O_PATH | libc::O_CLOEXEC | if follow { 0 } else { libc::O_NOFOLLOW };
+		// SAFETY: the directory remains borrowed and the pathname is
+		// NUL-terminated.
+		let fd = unsafe { libc::openat(dir, path.as_ptr(), flags) };
+		if fd < 0 {
+			let error = io::Error::last_os_error();
+			return match error.kind() {
+				io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => Ok(None),
+				_ => Err(error),
+			};
+		}
+		// SAFETY: the open returned an owned O_PATH descriptor. Closing it
+		// does not release the record locks of an ordinary open description.
+		unsafe { std::fs::File::from_raw_fd(fd) }
+			.metadata()
+			.map(Some)
+	}
+
+	pub(super) fn check_at(
+		dir: BorrowedFd<'_>,
+		leaf: &OsStr,
+		access: omp_vfs::NativeAtAccess,
+	) -> io::Result<()> {
+		use omp_vfs::NativeAtAccess::{Create, Entry, Read};
+
+		let dir = dir.as_raw_fd();
+		let path = Path::new(leaf);
+		let follow = matches!(access, Read { follow: true });
+		let target = metadata_at(dir, path, follow)?;
+		let held = match (access, target.as_ref()) {
+			(Read { .. }, Some(target)) if target.is_file() => {
+				let inode = super::ofd_locks::Inode { dev: target.dev(), ino: target.ino() };
+				super::ofd_locks::may_hold_legacy_locks(inode)
+					&& file_kind_at(dir, path, target, true, LockTarget::Direct)?.is_some()
+			},
+			(Entry | Create, Some(target)) if target.is_file() => {
+				file_kind_at(dir, path, target, false, LockTarget::Direct)?.is_some()
+					|| sidecar_kind_at(dir, path)?.is_some()
+			},
+			(Create, None) => sidecar_kind_at(dir, path)?.is_some(),
+			_ => false,
+		};
+		if held {
+			return Err(io::Error::from_raw_os_error(libc::EBUSY));
+		}
+		Ok(())
 	}
 
 	fn path_metadata(path: &Path, follow: bool) -> io::Result<Option<Metadata>> {
@@ -533,6 +645,10 @@ mod linux {
 	}
 
 	fn sidecar_kind(path: &Path) -> io::Result<Option<HeldFileKind>> {
+		sidecar_kind_at(libc::AT_FDCWD, path)
+	}
+
+	fn sidecar_kind_at(dir: c_int, path: &Path) -> io::Result<Option<HeldFileKind>> {
 		let Some(name) = path.file_name().map(OsStr::as_bytes) else {
 			return Ok(None);
 		};
@@ -550,8 +666,8 @@ mod linux {
 		} else {
 			LockTarget::JournalSibling
 		};
-		if let Some(target) = path_metadata(&sibling, true)?
-			&& let Some(kind) = file_kind(&sibling, &target, false, sibling_target)?
+		if let Some(target) = metadata_at(dir, &sibling, true)?
+			&& let Some(kind) = file_kind_at(dir, &sibling, &target, false, sibling_target)?
 		{
 			return Ok(Some(if wal && kind != HeldFileKind::Locked {
 				HeldFileKind::Wal
@@ -561,16 +677,18 @@ mod linux {
 		}
 		if wal {
 			sibling.as_mut_os_string().push("-shm");
-			if let Some(target) = path_metadata(&sibling, true)? {
-				return file_kind(&sibling, &target, false, LockTarget::WalSibling).map(|kind| {
-					kind.map(|kind| {
-						if kind == HeldFileKind::Locked {
-							kind
-						} else {
-							HeldFileKind::Wal
-						}
-					})
-				});
+			if let Some(target) = metadata_at(dir, &sibling, true)? {
+				return file_kind_at(dir, &sibling, &target, false, LockTarget::WalSibling).map(
+					|kind| {
+						kind.map(|kind| {
+							if kind == HeldFileKind::Locked {
+								kind
+							} else {
+								HeldFileKind::Wal
+							}
+						})
+					},
+				);
 			}
 		}
 		Ok(None)
@@ -598,6 +716,16 @@ mod linux {
 		raw_read: bool,
 		lock_target: LockTarget,
 	) -> io::Result<Option<HeldFileKind>> {
+		file_kind_at(libc::AT_FDCWD, path, target, raw_read, lock_target)
+	}
+
+	fn file_kind_at(
+		dir: c_int,
+		path: &Path,
+		target: &Metadata,
+		raw_read: bool,
+		lock_target: LockTarget,
+	) -> io::Result<Option<HeldFileKind>> {
 		if !target.is_file() {
 			return Ok(None);
 		}
@@ -607,11 +735,11 @@ mod linux {
 		let mut open_here = false;
 		let mut header_checked = false;
 		let Ok(fds) = local_fds() else {
-			return probe_from_child(path, target, raw_read, ProbeHeaders::RequireFdScan);
+			return probe_from_child(dir, path, target, raw_read, ProbeHeaders::RequireFdScan);
 		};
 		for fd in fds {
 			let Ok(fd) = fd else {
-				return probe_from_child(path, target, raw_read, ProbeHeaders::RequireFdScan);
+				return probe_from_child(dir, path, target, raw_read, ProbeHeaders::RequireFdScan);
 			};
 			let Some(inode) = super::ofd_locks::inode_of(fd) else {
 				continue;
@@ -674,7 +802,7 @@ mod linux {
 				return Ok(None);
 			}
 			// The caller's own F_GETLK cannot see its process-owned locks.
-			return probe_from_child(path, target, raw_read, headers);
+			return probe_from_child(dir, path, target, raw_read, headers);
 		}
 		if raw_read {
 			return Ok(None);
@@ -682,7 +810,12 @@ mod linux {
 		if !matches!(lock_target, LockTarget::Direct) {
 			// A connection might open the sibling after the fd scan. Probe
 			// it in a child so closing the probe cannot release its locks.
-			return probe_from_child(path, target, false, headers);
+			return probe_from_child(dir, path, target, false, headers);
+		}
+		let gvisor = omp_vfs::on_gvisor();
+		let inode = super::ofd_locks::Inode { dev: target.dev(), ino: target.ino() };
+		if dir != libc::AT_FDCWD || super::ofd_locks::may_hold_legacy_locks(inode) {
+			return probe_from_child(dir, path, target, false, ProbeHeaders::Direct { gvisor });
 		}
 		// NONBLOCK avoids hanging if the path became a FIFO before the open.
 		let mut options = OpenOptions::new();
@@ -698,32 +831,6 @@ mod linux {
 		if !same_inode(&peer_metadata, target) {
 			return Err(io::Error::other("file was replaced during the lock check"));
 		}
-		let fd = peer.as_raw_fd();
-		// Older gVisor reports a peer's shared POSIX and OFD locks through
-		// their respective commands, unlike Linux. Do not depend on the PID.
-		let locked = is_locked(fd, libc::F_GETLK)? || is_locked(fd, libc::F_OFD_GETLK)?;
-		if !locked && (peer_metadata.nlink() <= 1 || (!readable && !omp_vfs::on_gvisor())) {
-			return Ok(None);
-		}
-		if !readable {
-			return if locked {
-				Ok(Some(HeldFileKind::Locked))
-			} else {
-				Err(io::ErrorKind::PermissionDenied.into())
-			};
-		}
-		let linked_sidecar_size = (peer_metadata.nlink() > 1).then_some(peer_metadata.len());
-		let kind = header_kind(fd, linked_sidecar_size)?;
-		if kind == Some(HeldFileKind::Locked) {
-			return Ok(kind);
-		}
-		// gVisor can report no conflict through one hard link even while
-		// a peer holds a lock on the same device and inode via another.
-		if !locked && kind.is_some() {
-			return Err(io::Error::other(
-				"cannot safely overwrite a SQLite file with multiple hard links",
-			));
-		}
-		Ok(kind.or_else(|| locked.then_some(HeldFileKind::Locked)))
+		probe_result(direct_probe(peer.as_raw_fd(), readable, &peer_metadata, gvisor)?)
 	}
 }

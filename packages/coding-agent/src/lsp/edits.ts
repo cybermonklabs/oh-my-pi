@@ -181,7 +181,7 @@ async function assertTreeNotHeldOpen(filePath: string): Promise<void> {
 		throw error;
 	}
 	if (!stat.isDirectory()) {
-		assertNotHeldOpen(filePath);
+		if (stat.isFile()) assertNotHeldOpen(filePath);
 		return;
 	}
 	for await (const entry of await fs.opendir(filePath)) {
@@ -203,38 +203,51 @@ export interface RenameReferenceEdit {
  *
  * The reference edits (import/usage rewrites in other files) must be written
  * before the move so their positions match the pre-move file contents, but a
- * failed move must not leave those files half-rewritten: each edited file is
- * snapshotted first, and if `mkdir`/`rename` throws, every snapshot is restored
- * before the error propagates. A failed move therefore leaves the source,
- * destination, and every reference file exactly as they were.
+ * failed move must not leave those files half-rewritten. Keep the original
+ * text of each attempted write so an edit or move failure can restore it.
  *
- * @throws the original `mkdir`/`rename` error, after rolling back the edits.
+ * @throws The original failure after rollback, or an aggregate if restoration also fails.
  */
 export async function applyEditsThenRename(
 	references: RenameReferenceEdit[],
 	source: string,
 	dest: string,
 ): Promise<void> {
-	assertNotHeldOpen(source);
-	assertNotHeldOpen(dest);
-	const backups: Array<{ filePath: string; original: string }> = [];
-	for (const { filePath, edits } of references) {
-		assertNotHeldOpen(filePath);
-		backups.push({ filePath, original: await readTextFromDisk(filePath) });
-		await applyTextEdits(filePath, edits);
-	}
+	await assertTreeNotHeldOpen(source);
+	await assertTreeNotHeldOpen(dest);
+	for (const { filePath } of references) assertNotHeldOpen(filePath);
+	const backups = new Map<string, string>();
 	try {
+		for (const { filePath, edits } of references) {
+			assertNotHeldOpen(filePath);
+			const content = await readTextFromDisk(filePath);
+			const result = applyTextEditsToString(content, edits);
+			assertNotHeldOpen(filePath);
+			if (!backups.has(filePath)) backups.set(filePath, content);
+			await Bun.write(filePath, result);
+		}
 		await fs.mkdir(path.dirname(dest), { recursive: true });
 		await assertTreeNotHeldOpen(source);
 		await assertTreeNotHeldOpen(dest);
 		await fs.rename(source, dest);
 	} catch (err) {
-		await Promise.all(
-			backups.map(async ({ filePath, original }) => {
+		const failures: { filePath: string; error: unknown }[] = [];
+		// Paths can alias the same file. Undo later writes before earlier ones.
+		for (const [filePath, original] of [...backups].reverse()) {
+			try {
 				assertNotHeldOpen(filePath);
 				await Bun.write(filePath, original);
-			}),
-		);
+			} catch (error) {
+				failures.push({ filePath, error });
+			}
+		}
+		if (failures.length > 0) {
+			throw new AggregateError(
+				[err, ...failures.map(failure => failure.error)],
+				`Could not restore ${failures.map(failure => failure.filePath).join(", ")} after ${String(err)}`,
+				{ cause: err },
+			);
+		}
 		throw err;
 	}
 }
@@ -580,7 +593,7 @@ export async function applyWorkspaceEdit(
 						// source, so let fs.rename change the case in place instead.
 						const sourceStat = await fs.lstat(oldPath);
 						if (sourceStat.dev !== targetStat.dev || sourceStat.ino !== targetStat.ino) {
-							assertNotHeldOpen(oldPath);
+							if (sourceStat.isFile()) assertNotHeldOpen(oldPath);
 							const holdDir = await fs.mkdtemp(path.join(path.dirname(newPath), ".omp-displaced-"));
 							const holdFile = path.join(holdDir, path.basename(newPath));
 							try {
@@ -648,7 +661,7 @@ export async function applyWorkspaceEdit(
 				try {
 					const stat = await fs.lstat(filePath);
 					found = true;
-					if (!stat.isDirectory() || !op.options?.recursive) assertNotHeldOpen(filePath);
+					if (stat.isFile()) assertNotHeldOpen(filePath);
 					if (stat.isDirectory() && !op.options?.recursive) {
 						await fs.rmdir(filePath);
 					} else {

@@ -4,7 +4,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 
 const fixture = path.join(import.meta.dir, "../fixtures/bunsql-before-strict.ts");
 
-async function run(scheme: string, mode: "session" | "direct") {
+async function run(scheme: string, mode: "session" | "direct" | "legacy") {
 	using dir = TempDir.createSync("@pi-session-storage-sqlite-locks-");
 	const child = Bun.spawn([process.execPath, fixture, dir.path(), scheme, mode], { stderr: "pipe" });
 	const [status, stderr] = await Promise.all([child.exited, child.stderr.text()]);
@@ -19,4 +19,8 @@ for (const scheme of ["sqlite", "FILE"]) {
 
 it.skipIf(process.platform !== "linux")("protects a directly opened SQLite DSN padded with whitespace", () =>
 	run(" \tsqlite", "direct"),
+);
+
+it.skipIf(process.platform !== "linux")("tells an embedder how to reopen a legacy SQLite session database", () =>
+	run("sqlite", "legacy"),
 );
