@@ -365,6 +365,17 @@ export function mintSessionId(): string {
 const writerManagers = new Set<WeakRef<SessionManager>>();
 
 /**
+ * The managers of this thread that hold an opt-in to resume a session on a store that takes no ownership lease (the
+ * call's, or a path-aimed write's that a held key vouched for): the write guard of each such store
+ * ({@link SessionStorage.guardSessionWrites}) asks them which session a key must still hold. Weak, so a manager
+ * nobody holds drops out.
+ */
+const consentHolders = new Set<WeakRef<SessionManager>>();
+
+/** The stores this thread installed that write guard on, once each. */
+const consentGuardedStores = new WeakSet<SessionStorage>();
+
+/**
  * Whether this process runs under `OMP_SESSION_EXCLUSIVE=1`: its launcher
  * named the session it resumes (a pod's recorded id), so no path may move it
  * to another id. Every path that would (a session another process holds, a
@@ -2567,10 +2578,21 @@ export class SessionManager {
 	#openedFromStore: string | undefined;
 	/**
 	 * The id of the session this manager resumed with the call's explicit opt-in on a store that takes no ownership
-	 * lease (`allowUnleasedResume`). Bound to that session: a load of another one, or a new session, clears it, so
-	 * coming back to the session later needs the opt-in again.
+	 * lease (`allowUnleasedResume`): the id its header named when the opt-in was given. Bound to that session: a
+	 * load of another one, or a new session, clears it, so coming back to the session later needs the opt-in again.
+	 * While it is the session this manager has, every write to its key checks first that the key still holds that
+	 * session ({@link #guardConsentedWrites}).
 	 */
-	#unleasedConsent: string | undefined;
+	get #unleasedConsent(): string | undefined {
+		return this.#unleasedConsentId;
+	}
+	set #unleasedConsent(sessionId: string | undefined) {
+		this.#unleasedConsentId = sessionId;
+		if (sessionId !== undefined) this.#guardConsentedWrites();
+	}
+	#unleasedConsentId: string | undefined;
+	/** This manager's entry in {@link consentHolders}, once it held an opt-in. */
+	#consentRef: WeakRef<SessionManager> | undefined;
 	/** This manager's entry in {@link writerManagers}, once an agent loop owns it. */
 	#writerRef: WeakRef<SessionManager> | undefined;
 	/**
@@ -3290,6 +3312,51 @@ export class SessionManager {
 	static mayWriteUnclaimedJournal(file: string, storage: SessionStorageReads, thisProcessWroteIt = false): boolean {
 		if (!sessionStoreTakesNoLease(storage)) return true;
 		return thisProcessWroteIt || SessionManager.holdsJournalForWriting(file, storage);
+	}
+
+	/**
+	 * Make every write to the key of a session resumed with an opt-in on this manager's store check, first, that the
+	 * key still holds that session ({@link SessionStorage.guardSessionWrites}). The opt-in was for the session the
+	 * person named, not for its key: on a store that takes no ownership lease another omp process may store a
+	 * different session at that key, and a write this process makes through the opt-in — its own next entry, a
+	 * title, a custom entry a path-aimed caller appends — is then refused ({@link SessionKeyReplacedError}) rather
+	 * than written into that session or moved to a sibling. Once per store; a store without the hook keeps only the
+	 * manager's own checks.
+	 */
+	#guardConsentedWrites(): void {
+		if (!this.#consentRef) {
+			this.#consentRef = new WeakRef(this);
+			consentHolders.add(this.#consentRef);
+		}
+		const storage = this.#storage;
+		if (!storage.guardSessionWrites || consentGuardedStores.has(storage) || !sessionStoreTakesNoLease(storage))
+			return;
+		consentGuardedStores.add(storage);
+		const consented = SessionManager.#consentedSessionAt;
+		storage.guardSessionWrites(key => consented(storage, key) ?? consented(storage, key, true));
+	}
+
+	/**
+	 * The session `key` on `storage` must still hold for a write to it: the session a manager of this thread resumed
+	 * there with an opt-in, and still has. `undefined` when no such manager holds the key. Only a live manager
+	 * counts, unless `sealed`: a sealed manager still makes its closing writes (a {@link seal} lets the final
+	 * `close()` run), which go through the opt-in as every earlier write did, so the write guard asks for those too.
+	 * A path-aimed write never borrows a sealed manager's opt-in.
+	 */
+	static #consentedSessionAt(storage: SessionStorage, key: string, sealed = false): string | undefined {
+		for (const ref of consentHolders) {
+			const manager = ref.deref();
+			if (!manager) {
+				consentHolders.delete(ref);
+				continue;
+			}
+			if (manager.#released !== sealed || manager.#storage !== storage) continue;
+			const sessionId = manager.#unleasedConsentId;
+			if (sessionId === undefined || sessionId !== manager.#sessionId) continue;
+			const held = manager.#sessionFile;
+			if (held !== undefined && sameJournal(storage, held, key)) return sessionId;
+		}
+		return undefined;
 	}
 
 	/**
@@ -11689,6 +11756,12 @@ export class SessionManager {
 				throwIfMissing: true,
 			});
 			if (manager.getSessionFile() !== sessionPath) return null;
+			// A key a live manager of this process resumed with an opt-in (#consentedSessionAt) takes writes for that
+			// session alone: another session stored there since is another omp process's. The rename then goes on
+			// under that consent, so each of its writes re-checks the key (#guardConsentedWrites).
+			const bound = SessionManager.#consentedSessionAt(storage, sessionPath);
+			if (bound !== undefined && bound !== manager.getSessionId()) return null;
+			if (bound !== undefined && sessionStoreTakesNoLease(storage)) manager.#unleasedConsent = bound;
 			if (!(await manager.setSessionName(title, "user"))) return null;
 			return manager.getSessionName() ?? null;
 		} finally {
@@ -11779,6 +11852,11 @@ export class SessionManager {
 					{ awaitPendingAppends: false },
 				);
 				if (manager.getSessionId() !== sessionId || manager.getSessionFile() !== key) return "refused";
+				// As {@link renameSessionTitle}: a key this process vouches for takes entries for that session alone,
+				// and each write re-checks it.
+				const bound = SessionManager.#consentedSessionAt(storage, key);
+				if (bound !== undefined && bound !== sessionId) return "refused";
+				if (bound !== undefined && sessionStoreTakesNoLease(storage)) manager.#unleasedConsent = bound;
 				const holding = options?.holding;
 				if (holding && !holding.some(entryId => manager?.getEntry(entryId) !== undefined)) return "no-records";
 				for (const entry of entries) manager.appendCustomEntry(entry.customType, entry.data);
