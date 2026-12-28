@@ -142,6 +142,10 @@ function readEntitlements(plist: string): Map<string, boolean> {
  * - an element plist does not know: rcodesign refuses it, plistlib skips it;
  * - a comment, a processing instruction or an element inside such an element's text: rcodesign refuses an element
  *   there and text after a comment or a processing instruction, plistlib joins the text around it;
+ * - an element inside `<true>` or `<false>`: rcodesign refuses it, plistlib reads a key there as the entry's key
+ *   (`<true><key>...</key></true>` reads as that key, true);
+ * - an entity reference the plist does not define (`&x;`): rcodesign refuses it, while expat skips it (the DOCTYPE
+ *   names an external DTD, which it does not read) and plistlib joins the text on either side of it;
  * - a `<plist>` that does not hold exactly one element: rcodesign refuses a second, plistlib reads the last.
  * XML that is not well-formed exits 3. Then plistlib (FMT_XML) decodes the plist, exiting 5 when it refuses it, and
  * the program writes the value as JSON (a value JSON has no form for is written as its repr).
@@ -151,7 +155,8 @@ import json, plistlib, sys
 from xml.parsers import expat
 
 TEXT_VALUES = {"key", "string", "data", "date", "integer", "real"}
-ELEMENTS = TEXT_VALUES | {"plist", "dict", "array", "true", "false"}
+EMPTY_VALUES = {"true", "false"}
+ELEMENTS = TEXT_VALUES | EMPTY_VALUES | {"plist", "dict", "array"}
 raw = sys.stdin.buffer.read()
 parser = expat.ParserCreate()
 parser.buffer_text = True
@@ -169,7 +174,7 @@ def in_text_value():
 def start(name, attributes):
     if name not in ELEMENTS:
         refuse(f"<{name}> is no plist element")
-    if in_text_value():
+    if open_elements and open_elements[-1][0] in TEXT_VALUES | EMPTY_VALUES:
         refuse(f"<{name}> inside <{open_elements[-1][0]}>")
     if open_elements:
         open_elements[-1][1] += 1
@@ -193,12 +198,16 @@ def inside_text_value(what):
 def cdata():
     refuse("a CDATA section")
 
+def skipped_entity(name, is_parameter_entity):
+    refuse(f"an entity &{name}; the plist does not define")
+
 parser.StartElementHandler = start
 parser.EndElementHandler = end
 parser.CharacterDataHandler = text
 parser.CommentHandler = inside_text_value("a comment")
 parser.ProcessingInstructionHandler = inside_text_value("a processing instruction")
 parser.StartCdataSectionHandler = cdata
+parser.SkippedEntityHandler = skipped_entity
 try:
     parser.Parse(raw, True)
 except expat.ExpatError as error:
@@ -318,6 +327,31 @@ describe("macOS release binary entitlements", () => {
 				"an element inside a key: rcodesign 0.29.0 refuses it",
 				plistOf(`<key><key/>${KEY}</key>`, "<true/>"),
 				"<key> inside <key>",
+			],
+			[
+				"a key inside <true>, which plistlib reads as the entry's key: rcodesign 0.29.0 refuses it",
+				plistOf(`<true>${LINE}</true>`),
+				"<key> inside <true>",
+			],
+			[
+				"a key inside <false>, which plistlib reads as the entry's key: rcodesign 0.29.0 refuses it",
+				plistOf(`<false>${LINE}</false>`),
+				"<key> inside <false>",
+			],
+			[
+				"an entity the plist does not define inside a key, which plistlib skips: rcodesign 0.29.0 refuses it",
+				plistOf("<key>com.apple.security.automation.&x;apple-events</key>", "<true/>"),
+				"an entity &x; the plist does not define",
+			],
+			[
+				"an entity the plist does not define between a dict's entries: rcodesign 0.29.0 refuses it",
+				plistOf("&x;", LINE, "<true/>"),
+				"an entity &x; the plist does not define",
+			],
+			[
+				"an entity the plist does not define inside <true>: rcodesign 0.29.0 refuses it",
+				plistOf(LINE, "<true>&x;</true>"),
+				"an entity &x; the plist does not define",
 			],
 		];
 		for (const [name, plist, why] of REFUSED) {
