@@ -382,7 +382,11 @@ import {
 } from "./loop-limit";
 import type { LoopConditionConfig, LoopLimitRuntime } from "@oh-my-pi/pi-tui/status-line/loop";
 import { OAuthManualInputManager } from "./oauth-manual-input";
-import { formatLeftTranscriptWriteFailure, formatPersistenceNotice } from "./persistence-failure";
+import {
+	formatLeftTranscriptWriteFailure,
+	formatPersistenceNotice,
+	formatUnkeptBatchFailure,
+} from "./persistence-failure";
 import { resolveComposerHint } from "@oh-my-pi/pi-tui/prompt/composer-hints";
 import { hintUsage } from "../utils/usage-counter";
 import {
@@ -2957,6 +2961,12 @@ export class InteractiveMode implements InteractiveModeContext {
 				// A transcript a transition left lacks what it could not write: nothing retries it, and this session saves.
 				if (error instanceof LeftTranscriptWriteError) {
 					this.showWarning(formatLeftTranscriptWriteFailure(error));
+					return;
+				}
+				// An atomic batch whose write outcome is unknown is rolled back out of memory: no write retries it.
+				const unkept = formatUnkeptBatchFailure(error);
+				if (unkept) {
+					this.showWarning(unkept);
 					return;
 				}
 				const detail = truncateToWidth(

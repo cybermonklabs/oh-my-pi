@@ -9,12 +9,22 @@ import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mod
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { LeftTranscriptWriteError, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import {
+	LeftTranscriptWriteError,
+	SessionManager,
+	SessionPersistenceIndeterminateError,
+} from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionWriteOutcomeUnknownError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { LspStartupServerInfo } from "@oh-my-pi/pi-coding-agent/tools";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 import { cfgStartupQuiet } from "@oh-my-pi/pi-coding-agent/modes/settings";
+
+// A session path as long as a real one: the session directory names the working directory. The notice cuts the
+// store's message at 110 columns, and a path this long fills that line.
+const TYPICAL_SESSION_PATH =
+	"/home/user/.omp/agent/sessions/--home-user-src-project--/2026-12-28T12-00-00-000Z_0194d6a2-7c1e-7d3a-9f00-1234567890ab.jsonl";
 
 describe("InteractiveMode LSP startup events", () => {
 	let authStorage: AuthStorage;
@@ -148,5 +158,66 @@ describe("InteractiveMode LSP startup events", () => {
 		expect(showWarning.mock.calls.map(([warning]) => warning)).toEqual([
 			"Session transcript /sessions/a/left.jsonl lacks 1 event(s) a session transition could not write there (EACCES: permission denied). Nothing retries them; the current session keeps saving.",
 		]);
+	});
+
+	// If this regresses, the user reads that a batch whose write outcome is unknown stays in memory and is retried,
+	// while the manager rolled it back out of memory and its next write removes it from the store if it landed.
+	it("says a batch whose write outcome is unknown was not kept, may be stored, and goes at the next write", async () => {
+		await mode.init();
+		const manager = session.sessionManager;
+		await manager.ensureOnDisk();
+		await manager.flush();
+		const showWarning = vi.spyOn(mode, "showWarning").mockImplementation(() => {});
+		const lost = new SessionWriteOutcomeUnknownError(TYPICAL_SESSION_PATH, new Error("Connection closed"));
+		const lostCommit = vi.spyOn(manager.getStorage(), "writeLinesAtomic").mockRejectedValue(lost);
+		const failure = await manager
+			.appendEntriesAtomically(() => manager.appendCustomEntry("unknown-outcome-batch", {}))
+			.catch((error: unknown) => error);
+		lostCommit.mockRestore();
+
+		expect(failure).toBeInstanceOf(SessionPersistenceIndeterminateError);
+		// What the notice says happened: the batch is rolled back out of memory.
+		expect(JSON.stringify(manager.getEntries())).not.toContain("unknown-outcome-batch");
+		const warnings = showWarning.mock.calls.map(([warning]) => warning);
+		expect(warnings).toHaveLength(1);
+		const warning = warnings[0] ?? "";
+		expect(warning).toStartWith("Session persistence failed: a batch of session entries was not kept.");
+		expect(warning).toContain("It may or may not have reached the session store");
+		expect(warning).toContain("the next write removes it");
+		expect(warning).toContain("The outcome of a write to the session store is unknown");
+		expect(warning).not.toContain("remain in memory");
+		expect(warning).not.toContain("retry");
+		expect(warning).not.toContain("repair");
+		// The failure flush() and close() report claims no repair: none ran.
+		expect((failure as Error).message).toStartWith("Session persistence is indeterminate: no repair was attempted");
+		expect((failure as Error).message).not.toContain("repair failed");
+		await manager.recoverPersistenceFromCurrentState();
+		expect(manager.getPersistenceFailure()).toBeUndefined();
+	});
+
+	// If this regresses, a write outside a batch whose outcome is unknown loses its retry notice, or the notice's cut
+	// of the store's message drops the words that say the outcome is unknown.
+	it("keeps the retry notice for a write outside a batch whose outcome is unknown, with the outcome in the cut", async () => {
+		await mode.init();
+		const manager = session.sessionManager;
+		await manager.ensureOnDisk();
+		await manager.flush();
+		const showWarning = vi.spyOn(mode, "showWarning").mockImplementation(() => {});
+		const lost = new SessionWriteOutcomeUnknownError(TYPICAL_SESSION_PATH, new Error("Connection closed"));
+		const lostCommit = vi.spyOn(manager.getStorage(), "writeLinesAtomic").mockRejectedValue(lost);
+		const failure = await manager.rewriteEntries().catch((error: unknown) => error);
+		lostCommit.mockRestore();
+
+		expect(failure).toBeInstanceOf(SessionWriteOutcomeUnknownError);
+		const warnings = showWarning.mock.calls.map(([warning]) => warning);
+		expect(warnings).toHaveLength(1);
+		const warning = warnings[0] ?? "";
+		expect(warning).toStartWith(
+			"Session persistence failed: The outcome of a write to the session store is unknown:",
+		);
+		expect(warning).toEndWith("Unsaved entries remain in memory; persistence will retry on the next entry.");
+		expect(warning).not.toContain("not kept");
+		await manager.recoverPersistenceFromCurrentState();
+		expect(manager.getPersistenceFailure()).toBeUndefined();
 	});
 });

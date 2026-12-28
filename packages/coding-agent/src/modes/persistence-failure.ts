@@ -1,7 +1,12 @@
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { replaceTabs, shortenPath, TRUNCATE_LENGTHS, truncateToWidth } from "@oh-my-pi/pi-tui/render/render-utils";
 import type { SessionContinuation } from "../session/session-listing";
-import { LeftTranscriptWriteError, type SessionPersistenceNotice } from "../session/session-manager";
+import {
+	LeftTranscriptWriteError,
+	SessionPersistenceIndeterminateError,
+	type SessionPersistenceNotice,
+} from "../session/session-manager";
+import { SessionWriteOutcomeUnknownError } from "../session/session-storage";
 
 /**
  * A `dispose()` rejection and every failure inside it. A rejection may BE the failure a caller is looking for and
@@ -19,14 +24,39 @@ export function disposalFailures(error: unknown): unknown[] {
 }
 
 /**
+ * The notice for an atomic entry batch whose write outcome is unknown, or `undefined` for any other failure. The
+ * manager rolled the batch back, so its entries are not in memory, and it ran no repair: the write may still have
+ * committed, and the next write removes the batch's records from the store if it did. Told by the failure's data, as
+ * observers first hear it ({@link SessionWriteOutcomeUnknownError.atomicBatch}) and as flush(), close() and a late
+ * observer get it (a {@link SessionPersistenceIndeterminateError} that ran no repair over that write). What happened
+ * comes first; the store's message, cut to one line, follows it.
+ */
+export function formatUnkeptBatchFailure(failure: Error): string | undefined {
+	const write =
+		failure instanceof SessionPersistenceIndeterminateError && !failure.repairAttempted
+			? failure.operationError
+			: failure;
+	if (!(write instanceof SessionWriteOutcomeUnknownError) || !write.atomicBatch) return undefined;
+	const detail = truncateToWidth(
+		replaceTabs(sanitizeText(write.message)).replace(/[\r\n]+/g, " "),
+		TRUNCATE_LENGTHS.LINE,
+	);
+	return `Session persistence failed: a batch of session entries was not kept. It may or may not have reached the session store, and the next write removes it from there. ${detail}`;
+}
+
+/**
  * First-failure notice. The store keeps the unlanded entries in memory and
  * retries the whole transcript on the next write, so this reports a retryable
  * condition and claims nothing about durability — the write may still land.
+ * An atomic batch whose write outcome is unknown is the exception: it is not
+ * kept (see {@link formatUnkeptBatchFailure}).
  * `sanitizeText` leaves tabs and newlines intact, so both are normalized here
  * to keep the result on one line.
  */
 export function formatPersistenceFailure(failure: Error | string): string {
 	if (failure instanceof LeftTranscriptWriteError) return formatLeftTranscriptWriteFailure(failure);
+	const unkept = typeof failure === "string" ? undefined : formatUnkeptBatchFailure(failure);
+	if (unkept) return unkept;
 	const message = typeof failure === "string" ? failure : failure.message;
 	const detail = truncateToWidth(replaceTabs(sanitizeText(message)).replace(/[\r\n]+/g, " "), TRUNCATE_LENGTHS.LINE);
 	return `Session persistence failed: ${detail}. Writes are retried; unsaved entries stay in memory until the store accepts them again.`;

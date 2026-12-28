@@ -20,7 +20,12 @@ import {
 	SessionManager,
 	SessionPersistenceIndeterminateError,
 } from "../../src/session/session-manager";
-import { FileSessionStorage } from "../../src/session/session-storage";
+import { FileSessionStorage, SessionWriteOutcomeUnknownError } from "../../src/session/session-storage";
+
+// A session path as long as a real one: the session directory names the working directory. The notice cuts the
+// store's message at 110 columns, and a path this long fills that line.
+const TYPICAL_SESSION_PATH =
+	"/home/user/.omp/agent/sessions/--home-user-src-project--/2026-12-28T12-00-00-000Z_0194d6a2-7c1e-7d3a-9f00-1234567890ab.jsonl";
 
 const tempDirs: TempDir[] = [];
 
@@ -463,6 +468,90 @@ describe("headless persistence-failure surface", () => {
 		expect(printed).not.toContain("in memory");
 		// Reported, not latched: an RPC exit decision counts only the current transcript's failures.
 		expect(manager.getPersistenceFailure()).toBeUndefined();
+	});
+
+	// If this regresses, a headless client reads that a batch whose write outcome is unknown stays in memory and is
+	// retried, while the manager rolled it back out of memory and its next write removes it from the store if it landed.
+	it("says a batch whose write outcome is unknown was not kept, in RPC frames and the print line", async () => {
+		const manager = makeSessionManager();
+		await manager.ensureOnDisk();
+		manager.appendMessage(assistant("seed"));
+		await manager.flush();
+		const frames: unknown[] = [];
+		const stderr = captureStderr();
+		const lost = new SessionWriteOutcomeUnknownError(TYPICAL_SESSION_PATH, new Error("Connection closed"));
+		const lostCommit = spyOn(manager.getStorage(), "writeLinesAtomic").mockRejectedValue(lost);
+		let failure: unknown;
+		try {
+			registerRpcPersistenceSurface({ sessionManager: manager }, frame => {
+				frames.push(frame);
+			});
+			failure = await manager
+				.appendEntriesAtomically(() => manager.appendCustomEntry("unknown-outcome-batch", {}))
+				.catch((error: unknown) => error);
+			// A surface wired after the failure hears the failure flush() and close() report.
+			registerRpcPersistenceSurface({ sessionManager: manager }, frame => {
+				frames.push(frame);
+			});
+		} finally {
+			lostCommit.mockRestore();
+			stderr.restore();
+		}
+
+		expect(failure).toBeInstanceOf(SessionPersistenceIndeterminateError);
+		const printed = formatPersistenceFailure(failure as Error);
+		expect(frames.map(frame => (isRecord(frame) ? frame.message : frame))).toEqual([printed, printed]);
+		expect(printed).toStartWith("Session persistence failed: a batch of session entries was not kept.");
+		expect(printed).toContain("It may or may not have reached the session store, and the next write removes it");
+		expect(printed).toContain("The outcome of a write to the session store is unknown");
+		expect(printed).not.toContain("Writes are retried");
+		expect(printed).not.toContain("in memory");
+		expect(printed).not.toContain("repair");
+		await manager.recoverPersistenceFromCurrentState();
+	});
+
+	// If this regresses, a failure whose entries do stay in memory loses its retry text, the notice's cut of the
+	// store's message drops the words that say a write's outcome is unknown, or a repair that ran and failed reads as
+	// one that never ran.
+	it("keeps the retry text for a write outside a batch whose outcome is unknown and a batch whose repair failed", async () => {
+		const outside = formatPersistenceFailure(
+			new SessionWriteOutcomeUnknownError(TYPICAL_SESSION_PATH, new Error("Connection closed")),
+		);
+		expect(outside).toStartWith(
+			"Session persistence failed: The outcome of a write to the session store is unknown:",
+		);
+		expect(outside).toEndWith(
+			"Writes are retried; unsaved entries stay in memory until the store accepts them again.",
+		);
+
+		const manager = makeSessionManager();
+		await manager.ensureOnDisk();
+		manager.appendMessage(assistant("seed"));
+		await manager.flush();
+		const storage = manager.getStorage();
+		const publish = storage.writeLinesAtomic?.bind(storage);
+		// The batch lands but its answer is lost; the repair that follows fails before it writes anything.
+		const writes = spyOn(storage, "writeLinesAtomic")
+			.mockImplementationOnce(async (path, lines, options) => {
+				await publish?.(path, lines, options);
+				throw new Error("acknowledgement lost");
+			})
+			.mockRejectedValueOnce(new Error("disk unplugged"));
+		const failure = await manager
+			.appendEntriesAtomically(() => manager.appendCustomEntry("refused-batch", {}))
+			.catch((error: unknown) => error);
+		writes.mockRestore();
+
+		expect(failure).toBeInstanceOf(SessionPersistenceIndeterminateError);
+		expect((failure as Error).message).toBe(
+			'Session persistence is indeterminate after "acknowledgement lost" and authoritative repair failed.',
+		);
+		const printed = formatPersistenceFailure(failure as Error);
+		expect(printed).toEndWith(
+			"Writes are retried; unsaved entries stay in memory until the store accepts them again.",
+		);
+		expect(printed).not.toContain("not kept");
+		await manager.recoverPersistenceFromCurrentState();
 	});
 
 	it("reports a store failure latched before print mode subscribed, exactly once", async () => {

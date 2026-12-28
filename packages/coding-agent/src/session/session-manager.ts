@@ -2701,20 +2701,31 @@ async function sessionSnapshotIsCurrent(
 
 /**
  * The storage may have published a write that rejected, and an authoritative
- * repair could not be proven durable. Callers must fail closed until recovery.
+ * repair could not be proven durable, or none was attempted
+ * ({@link repairAttempted}). Callers must fail closed until recovery.
  */
 export class SessionPersistenceIndeterminateError extends AggregateError {
 	readonly operationError: Error;
 	readonly recoveryErrors: readonly Error[];
+	/**
+	 * Whether an authoritative repair ran. None runs after a write whose outcome
+	 * the store could not settle ({@link SessionWriteOutcomeUnknownError}): that
+	 * write may still commit, so a repair could not tell what it found.
+	 */
+	readonly repairAttempted: boolean;
 
-	constructor(operationError: Error, recoveryErrors: readonly Error[]) {
+	constructor(operationError: Error, recoveryErrors: readonly Error[], options: { repairAttempted?: boolean } = {}) {
+		const repairAttempted = options.repairAttempted ?? true;
 		super(
 			[operationError, ...recoveryErrors],
-			`Session persistence is indeterminate after "${operationError.message}" and authoritative repair failed.`,
+			repairAttempted
+				? `Session persistence is indeterminate after "${operationError.message}" and authoritative repair failed.`
+				: `Session persistence is indeterminate: no repair was attempted after "${operationError.message}".`,
 		);
 		this.name = "SessionPersistenceIndeterminateError";
 		this.operationError = operationError;
 		this.recoveryErrors = [...recoveryErrors];
+		this.repairAttempted = repairAttempted;
 	}
 }
 
@@ -5318,8 +5329,12 @@ export class SessionManager {
 		}
 	}
 
-	#latchIndeterminate(operationError: Error, recoveryErrors: readonly Error[]): SessionPersistenceIndeterminateError {
-		const error = new SessionPersistenceIndeterminateError(operationError, recoveryErrors);
+	#latchIndeterminate(
+		operationError: Error,
+		recoveryErrors: readonly Error[],
+		options: { repairAttempted?: boolean } = {},
+	): SessionPersistenceIndeterminateError {
+		const error = new SessionPersistenceIndeterminateError(operationError, recoveryErrors, options);
 		this.#diskFailure = error;
 		// The frontier stays: a repair body that landed unverified starts with
 		// the same entries, and any other change to the file's size makes the
@@ -6855,10 +6870,12 @@ export class SessionManager {
 						// which publishes this transcript: a size the store refused published nothing to read back.
 						if (!queuedRecovery && this.#recoverQueuedConflict(error, sessionFile)) return "handedOver";
 						// A write whose outcome the store could not settle is not read back: the read could see the
-						// state from before a COMMIT that still lands. An open batch's failure is indeterminate then.
+						// state from before a COMMIT that still lands. An open batch's failure is indeterminate then,
+						// and its observers hear that the write carried the batch, which the batch's failure rolls back.
 						if (error instanceof SessionWriteOutcomeUnknownError) {
-							if (this.#atomicEntryBatch) this.#atomicEntryBatch.outcomeUnknown = true;
-							throw error;
+							if (!this.#atomicEntryBatch) throw error;
+							this.#atomicEntryBatch.outcomeUnknown = true;
+							throw new SessionWriteOutcomeUnknownError(error.path, error.cause, { atomicBatch: true });
 						}
 						let landed = false;
 						try {
@@ -10228,7 +10245,9 @@ export class SessionManager {
 				this.#fileIsCurrent = false;
 				this.#rewriteRequired = true;
 				if (repairError instanceof SessionPersistenceIndeterminateError) throw repairError;
-				throw this.#latchIndeterminate(operationError, [toError(repairError)]);
+				throw this.#latchIndeterminate(operationError, [toError(repairError)], {
+					repairAttempted: !batch.outcomeUnknown,
+				});
 			}
 			const retainedNotifications = batch.deferredNotifications.filter(entry => !batch.entryIds.has(entry.id));
 			this.#atomicEntryBatch = undefined;
