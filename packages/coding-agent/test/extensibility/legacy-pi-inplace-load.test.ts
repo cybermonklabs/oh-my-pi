@@ -670,6 +670,22 @@ describe("legacy-pi in-place module loading (issue #1674)", () => {
 		}
 	});
 
+	// Bun keeps a directory's listing from its first lookup there, and resolves a `.js` path that listing lacks to its
+	// TypeScript sibling: the module shared once per process (a custom tool's) would be the sibling's.
+	it("loads a shared .js module written beside a .ts module this process already loaded, not the .ts module", async () => {
+		const dir = await writePackage({
+			"package.json": JSON.stringify({ name: "shared-sibling" }),
+			"same.ts": 'export const loaded = "same.ts";\n',
+		});
+		const loaded = async (file: string) =>
+			Reflect.get(Object(await loadLegacyPiModule(path.join(dir, file), { reload: false })), "loaded");
+		expect(await loaded("same.ts")).toBe("same.ts");
+
+		await fs.writeFile(path.join(dir, "same.js"), 'export const loaded = "same.js";\n', "utf8");
+
+		expect(await loaded("same.js")).toBe("same.js");
+	});
+
 	it("preserves named imports from CommonJS defineProperty and exportStar patterns", async () => {
 		const dir = await writePackage({
 			"package.json": JSON.stringify({ name: "cjs-export-helper-ext", version: "1.0.0", type: "module" }),

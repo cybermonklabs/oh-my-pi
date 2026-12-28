@@ -504,6 +504,32 @@ it("fails the load instead of naming bytes it did not run when a hook outside th
 	);
 });
 
+// Bun keeps a directory's listing from its first lookup there, and resolves a `.js` or `.cjs` path that listing lacks
+// to its TypeScript sibling. An extension written beside a sibling this process already loaded must run its own source.
+for (const [sibling, entry] of [
+	["same.ts", "same.js"],
+	["same.cts", "same.cjs"],
+]) {
+	it(`runs a ${entry} extension written beside a ${sibling} extension this process already loaded, not ${sibling}`, async () => {
+		using root = TempDir.createSync("@reducer-sibling-");
+		await Bun.write(root.join("package.json"), JSON.stringify({ name: "reducer-sibling" }));
+		const id = (file: string) => `fixture.sibling.${root.join(file)}`;
+		const source = (file: string) =>
+			/\.c[jt]s$/.test(file)
+				? `module.exports = api => api.registerSessionReducer(${labelReducerSource(id(file), file)});\n`
+				: `export default api => api.registerSessionReducer(${labelReducerSource(id(file), file)});\n`;
+		await Bun.write(root.join(sibling), source(sibling));
+		const siblingHash = await bindForHash(root, await importExtensionModule(root.join(sibling), root.path()));
+		expect(siblingHash).toBe(sha256(source(sibling)));
+
+		await Bun.write(root.join(entry), source(entry));
+		const entryHash = await bindForHash(root, await importExtensionModule(root.join(entry), root.path()));
+
+		expect(entryHash).toBe(sha256(source(entry)));
+		expect(decodeReducerState(foldSessionReducers([], new Set(), 0), id(entry))).toBe(entry);
+	});
+}
+
 it("preserves first branch times, including numeric keys, prototype names and nonfinite ledger values", () => {
 	const entries: SessionEntry[] = [
 		{
