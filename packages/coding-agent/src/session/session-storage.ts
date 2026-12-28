@@ -445,15 +445,8 @@ export class SqlDriverError extends Error {
 	 */
 	constructor(driverError: unknown, ours?: unknown, depth = 0) {
 		const { cause, ...fields } = driverCodes(driverError);
-		const sqlstate = typeof fields.errno === "string" ? fields.errno : fields.sqlState;
-		const labels = [fields.code, sqlstate].filter(label => label !== undefined).join(" ");
-		// Held as deep as a classifier reads a chain (four), and no deeper: a cause past that is dropped, not kept raw.
-		const held =
-			cause === undefined || depth >= 4
-				? undefined
-				: cause === ours
-					? cause
-					: SqlDriverError.of(cause, ours, depth + 1);
+		const labels = driverLabels(fields);
+		const held = heldCause(cause, ours, depth);
 		super(
 			labels ? `SQL client error ${labels}` : "SQL client error with no code",
 			held === undefined ? undefined : { cause: held },
@@ -464,29 +457,54 @@ export class SqlDriverError extends Error {
 	}
 
 	/**
-	 * `error` held: itself when it is held already; for an `AggregateError`, an `AggregateError` of its errors
-	 * held one by one, with it as its `driverError`, since a classifier reads every error of one; else a
-	 * {@link SqlDriverError} that holds it.
+	 * `error` held: itself when it is held already; for an `AggregateError`, an `AggregateError` with the client's
+	 * own code fields and its `cause` held as a {@link SqlDriverError} holds them, its errors held one by one, and
+	 * the client's as its `driverError`; else a {@link SqlDriverError} that holds it.
+	 *
+	 * A classifier reads an `AggregateError`'s own fields (a deadlock's `errno` and `sqlState`), or its errors and
+	 * not its own fields or cause (a refusal), as it reads a bare one; so each held one classifies as the bare one
+	 * does. The shape and the codes are kept at every depth a classifier reads (four), and an aggregate there keeps
+	 * its errors, held one level deeper as plain {@link SqlDriverError}s with no cause, where no classifier reads
+	 * them; past that only the cause chain is cut.
 	 */
 	static of(error: unknown, ours?: unknown, depth = 0): Error & SqlDriverCodes {
 		if (error instanceof SqlDriverError || heldAggregates.has(error as object)) return error as Error;
-		if (error instanceof AggregateError && depth < 4) {
-			let inner: unknown[];
-			try {
-				inner = Array.isArray(error.errors) ? error.errors : [];
-			} catch {
-				inner = [];
-			}
-			const held = new AggregateError(
-				inner.map(each => (each === ours ? each : SqlDriverError.of(each, ours, depth + 1))),
-				`SQL client errors (${inner.length})`,
-			);
-			Object.defineProperty(held, "driverError", { value: error, enumerable: false });
-			heldAggregates.add(held);
-			return held;
+		if (!(error instanceof AggregateError) || depth > 4) return new SqlDriverError(error, ours, depth);
+		let inner: unknown[];
+		try {
+			inner = Array.isArray(error.errors) ? error.errors : [];
+		} catch {
+			inner = [];
 		}
-		return new SqlDriverError(error, ours, depth);
+		const { cause, ...fields } = driverCodes(error);
+		const labels = driverLabels(fields);
+		const count = `${inner.length} error${inner.length === 1 ? "" : "s"}`;
+		const held = heldCause(cause, ours, depth);
+		const aggregate = new AggregateError(
+			inner.map(each => (each === ours ? each : SqlDriverError.of(each, ours, depth + 1))),
+			labels ? `SQL client error ${labels} (${count})` : `SQL client errors (${inner.length})`,
+			held === undefined ? undefined : { cause: held },
+		);
+		Object.assign(aggregate, fields);
+		Object.defineProperty(aggregate, "driverError", { value: error, enumerable: false });
+		heldAggregates.add(aggregate);
+		return aggregate;
 	}
+}
+
+/** A held error's labels: its code and its SQLSTATE (PostgreSQL's `errno`, else MySQL's `sqlState`), as present. */
+function driverLabels(fields: SqlDriverCodes): string {
+	const sqlstate = typeof fields.errno === "string" ? fields.errno : fields.sqlState;
+	return [fields.code, sqlstate].filter(label => label !== undefined).join(" ");
+}
+
+/**
+ * A held error's `cause`, of the client's error at `depth`: `ours` as it is, any other held one level deeper. Held
+ * as deep as a classifier reads a chain (four), and no deeper: a cause past that is dropped, not kept raw.
+ */
+function heldCause(cause: unknown, ours: unknown, depth: number): unknown {
+	if (cause === undefined || depth >= 4) return undefined;
+	return cause === ours ? cause : SqlDriverError.of(cause, ours, depth + 1);
 }
 
 /** The code fields a held client error keeps (see {@link SqlDriverError}). */

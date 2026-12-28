@@ -10,6 +10,8 @@ import { describe, expect, it } from "bun:test";
 import { SessionPersistenceIndeterminateError } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	driverText,
+	isIdleTransactionTimeout,
+	isPostgresLeaseFenceTimeout,
 	isSessionStoreOutage,
 	isSessionStoreWriteRefusal,
 	isSqlStoreError,
@@ -17,6 +19,7 @@ import {
 	SessionLockError,
 	SessionWriteConflictError,
 	SqlDriverError,
+	storeUnavailable,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 
 function shaped(fields: Record<string, unknown>, message = "store error"): Error {
@@ -388,5 +391,154 @@ describe("a client's error held by the store classifies as the error it holds", 
 		});
 		expect(driverText(SqlDriverError.of(unreadable))).toBe("");
 		expect(driverText(SqlDriverError.of(Object.assign(Object.create(null), { errno: "57014" })))).toBe("");
+	});
+});
+
+/**
+ * Every exported classifier that reads a client's codes, fed the bare error and the held one: the decision must be
+ * the same. A held `AggregateError` keeps the client aggregate's own code fields and cause (a classifier that reads
+ * an error's own fields reads an aggregate's: the fence timeout's cause), and its errors held one by one (the
+ * refusal and SQL-store classifiers read an aggregate's errors, never its own fields or cause). At the depth a
+ * classifier stops reading a chain (four) the held error keeps the codes and the shape the bare one has there.
+ */
+describe("each exported classifier decides a held client error as it decides the bare one", () => {
+	interface Decisions {
+		refusal: boolean;
+		outage: boolean;
+		sql: boolean;
+		idle: boolean;
+		fenceTimeout: boolean;
+	}
+	const decisions = (error: unknown): Decisions => ({
+		refusal: isSessionStoreWriteRefusal(error),
+		outage: isSessionStoreOutage(error),
+		sql: isSqlStoreError(error),
+		idle: isIdleTransactionTimeout(error),
+		// The SQL store's fence refusal carries the held client error as its cause.
+		fenceTimeout: isPostgresLeaseFenceTimeout(storeUnavailable("PostgreSQL session lease check timed out", error)),
+	});
+	const no: Decisions = { refusal: false, outage: false, sql: false, idle: false, fenceTimeout: false };
+	const refused: Decisions = { ...no, refusal: true, outage: true, sql: true };
+	/** A client's `AggregateError` with the code fields `fields` on itself, of `errors` (one uncoded error by default). */
+	const coded = (
+		fields: Record<string, unknown>,
+		message: string,
+		errors: unknown[] = [new Error(`underlying: ${message}`)],
+		options?: ErrorOptions,
+	): AggregateError => Object.assign(new AggregateError(errors, message, options), fields);
+	const at = (depth: number, error: Error): Error => {
+		let chain = error;
+		for (let level = 0; level < depth; level++) chain = new Error(`level ${level}`, { cause: chain });
+		return chain;
+	};
+	const full = { code: "SQLITE_FULL", errno: 13 };
+	const lockTimeout = { code: "ERR_POSTGRES_SERVER_ERROR", errno: "55P03", severity: "ERROR" };
+	const idleEnd = { code: "ERR_POSTGRES_SERVER_ERROR", errno: "25P03", severity: "FATAL" };
+	const deadlock = { code: "ERR_POSTGRES_SERVER_ERROR", errno: "40P01" };
+	const terminated = (): Error => pgServerError("57P01", "terminating connection");
+	const parity: Array<[string, () => unknown, Decisions]> = [
+		[
+			"a lock timeout (55P03)",
+			() => shaped(lockTimeout, "canceling statement due to lock timeout"),
+			{ ...no, sql: true, fenceTimeout: true },
+		],
+		[
+			"an AggregateError with a lock timeout's codes on itself",
+			() => coded(lockTimeout, "lock timeout"),
+			{ ...no, fenceTimeout: true },
+		],
+		[
+			"an AggregateError with an idle end's codes on itself, and an outage as its cause",
+			() => coded(idleEnd, "idle", undefined, { cause: terminated() }),
+			no,
+		],
+		[
+			"an AggregateError with a deadlock's codes on itself, holding an outage",
+			() => coded(deadlock, "deadlock", [terminated()]),
+			refused,
+		],
+		[
+			"an AggregateError with codes on itself, holding PgBouncer's query_wait_timeout",
+			() => coded({ ...deadlock, errno: "08P01" }, "pooler", [pgServerError("08P01", "query_wait_timeout")]),
+			refused,
+		],
+		[
+			"an uncoded error whose cause is a full disk",
+			() => new Error("write failed", { cause: shaped({ code: "ENOSPC" }) }),
+			{ ...no, refusal: true, outage: true },
+		],
+		["an idle end (25P03)", () => pgServerError("25P03", "idle"), { ...refused, idle: true }],
+		...[3, 4, 5].map((depth): [string, () => unknown, Decisions] => [
+			`an AggregateError with SQLITE_FULL on itself, ${depth} deep`,
+			() => at(depth, coded(full, "aggregate")),
+			no,
+		]),
+		// Its errors are read one level deeper: at depth three that is four, read; at four it is five, past the limit.
+		[
+			"an AggregateError holding SQLITE_FULL, 3 deep",
+			() => at(3, new AggregateError([shaped(full)], "of one")),
+			refused,
+		],
+		["an AggregateError holding SQLITE_FULL, 4 deep", () => at(4, new AggregateError([shaped(full)], "of one")), no],
+		["SQLITE_FULL, 4 deep", () => at(4, shaped(full)), refused],
+		["SQLITE_FULL, 5 deep", () => at(5, shaped(full)), no],
+		["an idle end, 4 deep", () => at(4, shaped(idleEnd)), { ...refused, idle: true }],
+		["an idle end, 5 deep", () => at(5, shaped(idleEnd)), no],
+		// An idle end's codes on an AggregateError four deep: its errors are five deep, and its own codes are never read.
+		["an AggregateError with an idle end's codes on itself, 4 deep", () => at(4, coded(idleEnd, "idle")), no],
+	];
+	for (const [what, make, expected] of parity) {
+		it(`${what}: held, the same decision`, () => {
+			const bare = make();
+			const held = SqlDriverError.of(bare);
+			expect(held).not.toBe(bare);
+			expect({ bare: decisions(bare), held: decisions(held) }).toEqual({ bare: expected, held: expected });
+		});
+	}
+
+	it("holds a client AggregateError with codes on itself and a cause: the codes and the held cause kept, each error held, none of its text printed", () => {
+		// Joined, so the sentinel is in no line of this file: a printed error shows the source lines around its first frame.
+		const SECRET = ["HELD", "AGGREGATE", "5C1D"].join("_");
+		const dsn = `mysql://omp:${SECRET}@db.example.invalid/sessions`;
+		const cause = shaped({ code: "ERR_MYSQL_CONNECTION_CLOSED" }, `rollback: ${dsn}`);
+		const codes = { code: "ERR_MYSQL_SERVER_ERROR", errno: 1213, sqlState: "40001" };
+		const member = shaped(codes, `member: ${dsn}`);
+		const client = coded(codes, `deadlock from a wrapped MySQL driver: ${dsn}`, [member], { cause });
+		const held = SqlDriverError.of(client);
+		expect(held).toBeInstanceOf(AggregateError);
+		expect({ code: held.code, errno: held.errno, sqlState: held.sqlState, message: held.message }).toEqual({
+			code: "ERR_MYSQL_SERVER_ERROR",
+			errno: 1213,
+			sqlState: "40001",
+			message: "SQL client error ERR_MYSQL_SERVER_ERROR 40001 (1 error)",
+		});
+		expect(Reflect.get(held, "driverError")).toBe(client);
+		expect(driverText(held)).toBe(client.message);
+		// The cause, held as a client error's is.
+		expect(held.cause).toBeInstanceOf(SqlDriverError);
+		expect({
+			code: Reflect.get(held.cause as object, "code"),
+			message: (held.cause as Error).message,
+			driverError: Reflect.get(held.cause as object, "driverError"),
+		}).toEqual({
+			code: "ERR_MYSQL_CONNECTION_CLOSED",
+			message: "SQL client error ERR_MYSQL_CONNECTION_CLOSED",
+			driverError: cause,
+		});
+		// Each error, held one by one.
+		const [inner] = (held as AggregateError).errors;
+		expect(inner).toBeInstanceOf(SqlDriverError);
+		expect({ errno: Reflect.get(inner, "errno"), driverError: Reflect.get(inner, "driverError") }).toEqual({
+			errno: 1213,
+			driverError: member,
+		});
+		expect(Bun.inspect(held, { depth: 8 })).not.toContain(SECRET);
+		// And it classifies as the bare one: an AggregateError is read by its errors (a MySQL server error: a SQL store's
+		// error, and no refusal), never by its own fields or its cause.
+		expect(decisions(held)).toEqual(decisions(client));
+		expect(decisions(client)).toEqual({ ...no, sql: true });
+		// With no codes of its own, the message counts its errors.
+		const uncoded = SqlDriverError.of(new AggregateError([member, cause], `two: ${dsn}`));
+		expect(uncoded.message).toBe("SQL client errors (2)");
 	});
 });

@@ -2112,17 +2112,15 @@ function storeErrorFields(error: unknown): {
 	return { ...fields, reason: ours.reason ?? fields.reason, message: ours.message };
 }
 /**
- * What a lease fence's refusal hands its caller as the cause: the SQLSTATE and the driver code, which recovery
- * reads (`isPostgresLeaseFenceTimeout` matches `cause.errno === "55P03"`), and none of the driver's text. The
- * outer message is the store's own, but a consumer that prints a cause chain renders the inner one, and
- * `Bun.inspect()` does.
+ * What a lease fence's refusal hands its caller as the cause: the held client error itself (see
+ * {@link heldErrorsClient}; the same object, as every client error reaches the store held). It keeps the SQLSTATE
+ * and the driver code, which recovery reads (`isPostgresLeaseFenceTimeout` matches `cause.errno === "55P03"`), and
+ * the driver's own error as its `driverError`, which no message, `Bun.inspect()` or log line prints. The outer
+ * message is the store's own, but a consumer that prints a cause chain renders the inner one, and `Bun.inspect()`
+ * does: that one names the codes alone.
  */
 function leaseFenceCause(error: unknown): Error {
-	const { sqlstate, code } = storeErrorFields(error);
-	return Object.assign(new Error(""), {
-		...(sqlstate !== null ? { errno: sqlstate } : {}),
-		...(code !== null ? { code } : {}),
-	});
+	return SqlDriverError.of(error);
 }
 /** Whether `error` is {@link PG_READ_ONLY_CHECK}'s refusal. */
 function isPgReadOnlyRefusal(error: unknown): boolean {
