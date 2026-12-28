@@ -226,6 +226,10 @@ it.each(["spawned", "asked"] as const)(
 			expect(reports).toHaveLength(1);
 			expect(reports[0]!.msg.body).toContain(unconfirmed);
 			expect(reports[0]!.msg.body).toContain(`session ${sessionId}`);
+			// Words true for the reader: this conversation still holds the name, and moved back past the asking turn.
+			expect(reports[0]!.msg.body).toContain("moved back past");
+			expect(reports[0]!.msg.body).not.toContain("no longer holds your name");
+			expect(reports[0]!.msg.body).not.toContain("for this conversation (");
 			const atMain = seenBy(main);
 			expect(atMain.unmarked).toBe(0);
 			expect(atMain.marked).toHaveLength(1);

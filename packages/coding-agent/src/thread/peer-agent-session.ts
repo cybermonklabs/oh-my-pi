@@ -230,6 +230,11 @@ export class PeerAgentSession implements AgentSessionHandle {
 		return mainBridge().remote.call("waitForIrcReplies", this);
 	}
 
+	/** One call to main, where the session runs: see {@link AgentSessionHandle.holdsEntry}. */
+	holdsEntry(entryId: string): Promise<boolean> {
+		return mainBridge().remote.call("holdsEntry", this, entryId);
+	}
+
 	prompt(text: string, options?: PromptOptions): Promise<boolean> {
 		return mainBridge().remote.call("prompt", this, text, options);
 	}

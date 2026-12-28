@@ -113,22 +113,37 @@ function describeConversation(conversation: OwnerConversation): string {
 }
 
 /**
- * The body of an owner report sent by IRC. To the conversation the report answers (`toAsker`: that conversation
- * holds the owner's name again, as after a `/new` that rolled back), it says the report is this conversation's,
- * sent as a message because it could not be delivered there as a task result. To any other conversation of the
- * owner's name it carries the mark: a report for another conversation, named when it is known, and not a task
- * result of the one that reads it. Then the report as a task result would have carried it.
+ * Who reads an owner report sent by IRC: the conversation it answers, still holding the turn that asked
+ * (`"asker"`); that conversation after it moved its leaf back past the turn that asked (`"left"`); or another
+ * conversation of the owner's name (`"other"`).
+ */
+export type OwnerReportReader = "asker" | "left" | "other";
+
+/**
+ * The body of an owner report sent by IRC, in words true for its reader. To the conversation the report answers
+ * (it holds the owner's name again, as after a `/new` that rolled back), it says the report is this conversation's,
+ * sent as a message because it could not be delivered there as a task result. To that conversation once it moved
+ * back past the turn that asked, it says so: the ask is no longer in this conversation, so the report is not its
+ * task result. To any other conversation of the owner's name it carries the mark: a report for another
+ * conversation, named when it is known, and not a task result of the one that reads it. Then the report as a task
+ * result would have carried it.
  */
 export function unconfirmedOwnerReportBody(
 	agentId: string,
 	report: string,
 	conversation: OwnerConversation | undefined,
-	toAsker = false,
+	reader: OwnerReportReader = "other",
 ): string {
-	if (conversation && toAsker) {
+	if (conversation && reader === "asker") {
 		return (
 			`Report from ${agentId} for this conversation (${describeConversation(conversation)}), sent as a message ` +
 			`because it could not be delivered here as a task result.\n\n${report}`
+		);
+	}
+	if (conversation && reader === "left") {
+		return (
+			`Report from ${agentId} for a turn this conversation (${describeConversation(conversation)}) moved back ` +
+			`past, so it could not be delivered here. It is not a task result of this conversation.\n\n${report}`
 		);
 	}
 	const mark = conversation
@@ -156,9 +171,11 @@ export interface UnconfirmedOwnerReportOptions {
 
 /**
  * The IRC send of an owner report. It asks nothing (`wakeRelay`), so the owner's turn does not answer it back.
- * `holder` is the session instance that holds the owner's name as the report is sent (undefined: none is known).
- * When the holder is the conversation the report is for, the report says it is that conversation's and is
- * addressed to it (`toInstance`): a holder that changed conversation meanwhile refuses it, and
+ * `holder` is the session instance that holds the owner's name as the report is sent (undefined: none is known),
+ * and `holdsAsk` whether that session still holds the turn that asked (`AgentSessionHandle.holdsEntry`; undefined:
+ * not known, which counts as held, as an entry the session cannot place does). When the holder is the conversation
+ * the report is for, the report says it is that conversation's, or that the conversation moved back past the turn
+ * that asked, and is addressed to it (`toInstance`): a holder that changed conversation meanwhile refuses it, and
  * {@link sendUnconfirmedOwnerReport} sends it again, so those words never reach another conversation. Any other
  * report carries the mark and no `toInstance`: it goes to whoever holds the owner's name.
  */
@@ -168,13 +185,15 @@ export function unconfirmedOwnerReport(
 	report: string,
 	options: UnconfirmedOwnerReportOptions = {},
 	holder?: string,
+	holdsAsk?: boolean,
 ): IrcSend {
 	const conversation = options.conversation;
 	const toAsker = conversation !== undefined && holder === conversation.instanceId;
+	const reader: OwnerReportReader = !toAsker ? "other" : holdsAsk === false ? "left" : "asker";
 	return {
 		from: agentId,
 		to: ownerId,
-		body: unconfirmedOwnerReportBody(agentId, report, conversation, toAsker),
+		body: unconfirmedOwnerReportBody(agentId, report, conversation, reader),
 		wakeRelay: true,
 		...(toAsker && conversation ? { toInstance: conversation.instanceId } : {}),
 		...(options.replyTo !== undefined ? { replyTo: options.replyTo } : {}),
@@ -207,11 +226,16 @@ export async function sendUnconfirmedOwnerReport(
 		for (let resends = 0; ; resends++) {
 			if (!stillOwed(agentId, ownerId, options)) return;
 			// The instance a send to the name is addressed to now, read as the bus reads it (`IrcBus.send`).
-			const holder =
-				options.conversation !== undefined
-					? refInstanceId(addressedRecord(AgentRegistry.global(), ownerId))
+			const ref = options.conversation !== undefined ? addressedRecord(AgentRegistry.global(), ownerId) : undefined;
+			const holder = refInstanceId(ref);
+			const asked = options.conversation;
+			const holdsAsk =
+				asked?.entryId !== undefined && holder === asked.instanceId
+					? await holdsEntryOf(ref?.session, asked.entryId)
 					: undefined;
-			const receipt = await IrcBus.global().send(unconfirmedOwnerReport(agentId, ownerId, report, options, holder));
+			const receipt = await IrcBus.global().send(
+				unconfirmedOwnerReport(agentId, ownerId, report, options, holder, holdsAsk),
+			);
 			if (receipt.outcome !== "failed") {
 				recordDelivery(agentId, ownerId, options);
 				return;
@@ -233,6 +257,22 @@ export async function sendUnconfirmedOwnerReport(
 			to: ownerId,
 			error: error instanceof Error ? error.message : String(error),
 		});
+	}
+}
+
+/**
+ * Whether `session` still holds the turn that asked at `entryId` (`AgentSessionHandle.holdsEntry`, one call to a
+ * session homed on another thread). Undefined when that cannot be read: no session, a handle without the check, or
+ * a check that failed.
+ */
+async function holdsEntryOf(session: AgentSessionHandle | undefined, entryId: string): Promise<boolean | undefined> {
+	try {
+		return await session?.holdsEntry?.(entryId);
+	} catch (error) {
+		logger.warn("Owner report: whether the owner still holds the asking turn could not be read", {
+			error: error instanceof Error ? error.message : String(error),
+		});
+		return undefined;
 	}
 }
 

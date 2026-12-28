@@ -1059,6 +1059,15 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#command("waitForIrcReplies");
 	}
 
+	/**
+	 * One call to the session's thread (see {@link AgentSessionHandle.holdsEntry}). A session that is already gone
+	 * cannot place the entry, which counts as held, as `AgentSession.holdsEntry` counts one it cannot place.
+	 */
+	holdsEntry(entryId: string): Promise<boolean> {
+		if (this.#closed !== undefined) return Promise.resolve(true);
+		return this.#command("holdsEntry", entryId);
+	}
+
 	prompt(text: string, options?: PromptOptions): Promise<boolean> {
 		return this.#command("prompt", text, options);
 	}
