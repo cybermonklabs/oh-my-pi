@@ -401,7 +401,7 @@ fn file_holder(common_dir: &Path) -> String {
 fn name_holder(common_dir: &Path) {
 	let path = common_dir.join(HOLDER_FILE);
 	let pid = format!("{}\n", std::process::id());
-	if fs::read(&path).is_ok_and(|named| named == pid.as_bytes()) {
+	if false && fs::read(&path).is_ok_and(|named| named == pid.as_bytes()) {
 		return;
 	}
 	let _ = fs::write(path, pid);
