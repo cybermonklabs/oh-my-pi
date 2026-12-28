@@ -41,6 +41,8 @@ export interface PyToolBridgeEntry {
 	onAgentResults?: ToolBridgeOptions["onAgentResults"];
 	/** The `eval` call the cell runs under ({@link ToolBridgeOptions.spawnCallId}). */
 	spawnCallId?: string;
+	/** The model step the `eval` call pinned for the cell's peer messages ({@link ToolBridgeOptions.ircStep}). */
+	ircStep?: string;
 	abortRequested?: () => boolean;
 }
 
@@ -140,6 +142,7 @@ async function callSessionToolPromptOnAbort(
 		onReply: entry.onReply,
 		onAgentResults: entry.onAgentResults,
 		spawnCallId: entry.spawnCallId,
+		ircStep: entry.ircStep,
 		identity,
 	});
 	const signal = entry.shieldedSignal ?? entry.signal;

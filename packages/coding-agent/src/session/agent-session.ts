@@ -492,7 +492,9 @@ import {
 	heldRecord,
 	IrcBridge,
 	type IrcBridgeHost,
+	type IrcContextMessage,
 	type IrcPendingSnapshot,
+	ircMessagesInContext,
 	ircRecordsForModel,
 } from "./irc-bridge";
 import {
@@ -793,6 +795,28 @@ const AGENT_START_POLICY_MAX_ATTEMPTS = 3;
 const RECORDS_LEFT_WITH_SESSION = "The session the record was sent to was replaced before it reached the transcript";
 /** Why a background delivery's receipt is discarded when its session is disposed before the record is written. */
 const RECORDS_LEFT_WITH_DISPOSED_SESSION = "Session disposed before the records reached it";
+
+/**
+ * Tool calls whose model step's IRC context a session keeps by call id ({@link AgentSession.ircMessagesAnsweredBy});
+ * the oldest go beyond it. A call reads its step's record as it runs, right after that step. An `eval` call pins its
+ * step's record instead ({@link AgentSession.holdIrcStepContext}), since a background cell can write after any number
+ * of later calls, and a later step can give a call the same id.
+ */
+const IRC_STEP_CONTEXT_CAP = 256;
+/**
+ * Pinned step records a session keeps ({@link AgentSession.holdIrcStepContext}), whatever runs them: `async.maxJobs`
+ * can lift the running-job limit (`0`), and a cell with `timeout: 0` can run for good. The oldest pin past it is
+ * released: its cell's later peer message answers nothing, as for a record that is gone. It is above the default job
+ * limit (`async.maxJobs`, 100), so a session within that limit keeps every pin.
+ */
+export const IRC_PINNED_STEP_CAP = 128;
+
+/** The IRC messages one model step's request sent ({@link AgentSession.ircMessagesAnsweredBy}). */
+interface IrcStepContext {
+	/** `#sessionGeneration` when the step ran: a step of a conversation a transition left is no latest step. */
+	sessionGeneration: number;
+	messages: readonly IrcContextMessage[];
+}
 
 /**
  * How long the first turn waits for deferred UI/RPC MCP startup (the sdk's startup barrier
@@ -2171,6 +2195,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#sessionGeneration = 0;
 	/** Bumped by every user interrupt (abort with {@link USER_INTERRUPT_LABEL}), live run or not. */
 	#userInterruptCount = 0;
+	/**
+	 * The IRC messages each recent model step's request sent, by the id of each tool call of the step's reply
+	 * ({@link #recordModelStepIrcContext}), oldest first; at most {@link IRC_STEP_CONTEXT_CAP} calls.
+	 */
+	readonly #ircStepContexts = new Map<string, IrcStepContext>();
+	/**
+	 * The step records `eval` calls pinned ({@link holdIrcStepContext}), by each pin's own key, oldest first; at most
+	 * {@link IRC_PINNED_STEP_CAP}. A pin is the step's own: a later step that gives a call the same id records under
+	 * that id ({@link #ircStepContexts}), never over a pin.
+	 */
+	readonly #pinnedIrcSteps = new Map<string, IrcStepContext>();
+	/** Pins made so far: the next pin's key ({@link #pinnedIrcSteps}). */
+	#ircStepPins = 0;
+	/** The latest model step's record ({@link #ircStepContexts}), for a call no recorded reply holds. */
+	#latestIrcStepContext: IrcStepContext | undefined;
 	/** Extension asides sent with `triggerTurn` (see {@link #strandedRecordWakes}). */
 	readonly #turnRequestingAsides = new WeakSet<AgentMessage>();
 	/** `triggerTurn` asides sent but not yet queued, folded or prompted (see {@link #admitTurnRequestingAside}). */
@@ -2649,12 +2688,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#handBackToBus(agentId, messages, unrecorded, kept, { retryAtMs, reason: stop.reason });
 	}
 
-	/** Drops each kept run input its agent answered with the irc tool after taking it (`IrcBusApi.answeredSince`). */
+	/**
+	 * Drops each kept run input its agent answered with a peer message before its run ended (`IrcBusApi.answered`: one
+	 * that names it by `replyTo`, or one a model step sent with it in its request context).
+	 */
 	#forgetAnsweredRunInput(agentId: string): void {
 		const bus = IrcBus.global();
-		this.#irc.forgetAnsweredRunInput(agentId, (message, takenAt) =>
-			bus.answeredSince(agentId, message.from, takenAt),
-		);
+		this.#irc.forgetAnsweredRunInput(agentId, message => bus.answered(agentId, message));
 	}
 
 	/**
@@ -4410,6 +4450,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#tools.recordPrimaryModelCall(prompt);
 			this.#recordModelCallSystemPrompt(this.#tools.baseOfSystemPrompt(prompt));
 		});
+		this.agent.setOnModelStepContext((reply, context) => this.#recordModelStepIrcContext(reply, context));
 		this.agent.setCapturePreparedModelCall(draft => {
 			const listener = this.#unsubscribeAgent;
 			if (!listener) return;
@@ -19840,6 +19881,76 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	deliverIrcMessage(msg: IrcMessage): Promise<"injected" | "woken"> {
 		// The sender's context is active here; the delivery is the recipient's work.
 		return this.#inLogContext(() => this.#irc.deliver(msg));
+	}
+
+	/**
+	 * Ids of the IRC messages from `from` that the request of this session's model step making tool call `toolCallId`
+	 * sent ({@link #recordModelStepIrcContext}): a peer message that call sends `from` answers them. A call no recorded
+	 * reply holds reads the latest step of this conversation; none when no step of it ran.
+	 *
+	 * `spawnCallId`: the `eval` call a bridged call's cell runs under. Then only the step that call pinned as it started
+	 * answers (`ircStep`, {@link holdIrcStepContext}), and nothing when the pin is gone: the latest step, or a later step
+	 * the provider gave the same call id, can hold a message the cell's step never did, which the write would then
+	 * settle without an answer.
+	 */
+	ircMessagesAnsweredBy(
+		toolCallId: string | undefined,
+		from: string,
+		spawnCallId?: string,
+		ircStep?: string,
+	): string[] {
+		const latest = this.#latestIrcStepContext;
+		const step =
+			spawnCallId !== undefined
+				? ircStep === undefined
+					? undefined
+					: this.#pinnedIrcSteps.get(ircStep)
+				: ((toolCallId === undefined ? undefined : this.#ircStepContexts.get(toolCallId)) ??
+					(latest?.sessionGeneration === this.#sessionGeneration ? latest : undefined));
+		return step?.messages.filter(message => message.from === from).map(message => message.id) ?? [];
+	}
+
+	/**
+	 * Pins the record of tool call `toolCallId`'s model step ({@link ircMessagesAnsweredBy}) until `release` runs, under
+	 * a key of its own (`step`): an `eval` call pins it as it starts, while the record under its id is its own step's,
+	 * and keeps it while its cells run, so a background cell that writes after many later calls, or after a later step
+	 * the provider gave the same call id, still answers by the step it was started from. Nothing is pinned when the
+	 * call's step has no record. Past {@link IRC_PINNED_STEP_CAP} pins the oldest is released. `release` is idempotent.
+	 */
+	holdIrcStepContext(toolCallId: string): { readonly step: string; release(): void } {
+		const step = `irc-step-pin-${++this.#ircStepPins}`;
+		const record = this.#ircStepContexts.get(toolCallId);
+		if (record) {
+			this.#pinnedIrcSteps.set(step, record);
+			for (const oldest of this.#pinnedIrcSteps.keys()) {
+				if (this.#pinnedIrcSteps.size <= IRC_PINNED_STEP_CAP) break;
+				this.#pinnedIrcSteps.delete(oldest);
+			}
+		}
+		return { step, release: () => void this.#pinnedIrcSteps.delete(step) };
+	}
+
+	/**
+	 * Keeps the IRC messages a model step's request sent (`context`: what the agent loop's `transformContext` returned
+	 * for it, so a record a `context` hook removed is not there), under the id of each tool call of its `reply`. The
+	 * loop calls it before any of those calls runs.
+	 */
+	#recordModelStepIrcContext(reply: AssistantMessage, context: readonly AgentMessage[]): void {
+		const step: IrcStepContext = {
+			sessionGeneration: this.#sessionGeneration,
+			messages: ircMessagesInContext(context),
+		};
+		this.#latestIrcStepContext = step;
+		for (const part of reply.content) {
+			if (part.type !== "toolCall") continue;
+			this.#ircStepContexts.delete(part.id);
+			this.#ircStepContexts.set(part.id, step);
+		}
+		// A pin keeps its own reference to its record ({@link #pinnedIrcSteps}): this cap drops none.
+		for (const id of this.#ircStepContexts.keys()) {
+			if (this.#ircStepContexts.size <= IRC_STEP_CONTEXT_CAP) break;
+			this.#ircStepContexts.delete(id);
+		}
 	}
 
 	/** Recognizes parent IRC steering at message consumption, without promoting queued requests. */

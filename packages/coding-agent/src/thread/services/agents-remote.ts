@@ -397,8 +397,8 @@ export class RemoteIrcBus implements IrcBusApi {
 		return this.#remote.callSync("sentSince", from, to, sinceTs);
 	}
 
-	answeredSince(from: string, to: string, sinceTs: number): boolean {
-		return this.#remote.callSync("answeredSince", from, to, sinceTs);
+	answered(from: string, message: IrcMessage): boolean {
+		return this.#remote.callSync("answered", from, message);
 	}
 
 	unansweredSends(from: string, sinceTs: number): UnansweredSend[] {

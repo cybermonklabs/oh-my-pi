@@ -614,6 +614,11 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			emitUpdate: ((text: string, details: EvalToolDetails) => void) | undefined,
 			foreground: () => boolean,
 		): Promise<AgentToolResult<EvalToolDetails | undefined>> => {
+			// A peer message a cell sends answers by this call's model step (`ToolSession.ircMessagesAnsweredBy`): pin its
+			// record before anything here awaits, while the record under this call's id is its own step's (a later step
+			// can give a call the same id), and keep it while the cells run, also in the background after any number of
+			// later calls. Nothing up to the cells' start below throws: each await there catches.
+			const pin = session.holdIrcStepContext?.(_toolCallId);
 			// Re-check the retained namespace against the streamed planning snapshot:
 			// timers, background work, or concurrent session users may have changed
 			// it after the speculative children started. On mismatch the children
@@ -644,8 +649,9 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 					emitUpdate,
 					foreground,
 					toolCallId: _toolCallId,
+					ircStep: pin?.step,
 				}),
-			);
+			).finally(() => pin?.release());
 			return session.trackEvalExecution?.(execution, sessionAbortController) ?? execution;
 		};
 
@@ -873,6 +879,8 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		foreground: () => boolean;
 		/** The `eval` call the cells run under: the spawns their bridged calls make record it as theirs. */
 		toolCallId: string;
+		/** The model step that call pinned (`ToolSession.holdIrcStepContext`): the cells' peer messages answer by it. */
+		ircStep: string | undefined;
 	}): Promise<AgentToolResult<EvalToolDetails | undefined>> {
 		const {
 			session,
@@ -885,6 +893,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			emitUpdate,
 			foreground,
 			toolCallId,
+			ircStep,
 		} = options;
 		let outputSink: OutputSink | undefined;
 		let outputSummary: OutputSummary | undefined;
@@ -1054,6 +1063,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 						onReply,
 						onAgentResults,
 						spawnCallId: toolCallId,
+						ircStep,
 						onStatus: event => {
 							if (event.op === EVAL_TIMEOUT_PAUSE_OP) {
 								idle?.pause();

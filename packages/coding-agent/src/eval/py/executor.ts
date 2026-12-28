@@ -131,6 +131,8 @@ export interface PythonExecutorOptions {
 	onAgentResults?: PyToolBridgeEntry["onAgentResults"];
 	/** The `eval` call the cell runs under ({@link PyToolBridgeEntry.spawnCallId}). */
 	spawnCallId?: string;
+	/** The model step the `eval` call pinned for the cell's peer messages ({@link PyToolBridgeEntry.ircStep}). */
+	ircStep?: string;
 	/** @internal Bridge session id, set by `executePython` before delegating. */
 	bridgeSessionId?: string;
 	/** @internal Bridge endpoint info, set by `executePython` before delegating. */

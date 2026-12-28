@@ -97,7 +97,7 @@ export type AgentLifecycleProtocol = {
 export type IrcBusProtocol = {
 	send: RpcMethod<[msg: IrcSend, signal?: AbortSignal], IrcDeliveryReceipt>;
 	sentSince: RpcMethod<[from: string, to: string, sinceTs: number], boolean>;
-	answeredSince: RpcMethod<[from: string, to: string, sinceTs: number], boolean>;
+	answered: RpcMethod<[from: string, message: IrcMessage], boolean>;
 	unansweredSends: RpcMethod<[from: string, sinceTs: number], UnansweredSend[]>;
 	trackQueuedSend: RpcMethod<
 		[from: string, targets: string[], settled: Promise<void>, options?: QueuedSendOptions],

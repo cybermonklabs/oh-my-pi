@@ -127,6 +127,28 @@ export function ircRecordsForModel(messages: AgentMessage[], epoch: string): Age
 	return kept.length === messages.length ? messages : kept.reverse();
 }
 
+/** An IRC message a model step's request context held ({@link ircMessagesInContext}): its id and its sender. */
+export interface IrcContextMessage {
+	id: string;
+	from: string;
+}
+
+/**
+ * The IRC messages `context` holds as `irc:incoming` records, in order: each one's id and sender. Read from the
+ * context a model step's request sent (`AgentSession.ircMessagesAnsweredBy`), so a record a `context` hook removed is
+ * not there, and none that reached the session after that request is.
+ */
+export function ircMessagesInContext(context: readonly AgentMessage[]): IrcContextMessage[] {
+	const messages: IrcContextMessage[] = [];
+	for (const record of context) {
+		const details = ircRecordDetails(record);
+		if (typeof details?.id === "string" && typeof details.from === "string") {
+			messages.push({ id: details.id, from: details.from });
+		}
+	}
+	return messages;
+}
+
 /**
  * The `irc:incoming` record of `msg` as a subagent's transcript keeps a message the bus holds for it: one an idle
  * delivery would build ({@link IrcBridge.deliver}), for the turn of a later process that reads it.
@@ -357,14 +379,14 @@ export class IrcBridge {
 	}
 
 	/**
-	 * Drops from what {@link keepStoppedRunInput} kept each message `answered` says its agent answered after taking it
-	 * (`takenAt`, when the record was built): a run that answered its sender with the irc tool before its route
-	 * stopped owes that message nothing more, so it goes back to no one.
+	 * Drops from what {@link keepStoppedRunInput} kept each message `answered` says its agent answered
+	 * (`IrcBusApi.answered`: a peer message naming it by `replyTo`, or sent by a model step that had it in context):
+	 * a run that answered it before its route stopped owes it nothing more, so it goes back to no one.
 	 */
-	forgetAnsweredRunInput(agentId: string, answered: (message: IrcMessage, takenAt: number) => boolean): void {
+	forgetAnsweredRunInput(agentId: string, answered: (message: IrcMessage) => boolean): void {
 		this.#stoppedRunInput = this.#stoppedRunInput.filter(record => {
 			const message = this.#deliveredMessages.get(record) ?? incomingMessage(record, agentId);
-			return !message || !answered(message, record.timestamp);
+			return !message || !answered(message);
 		});
 	}
 

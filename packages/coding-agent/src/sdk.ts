@@ -3028,6 +3028,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getHindsightSessionState: () => session?.getHindsightSessionState(),
 			getMnemopiSessionState: () => session?.getMnemopiSessionState(),
 			getAgentId: () => resolvedAgentId,
+			ircMessagesAnsweredBy: (toolCallId, from, spawnCallId, ircStep) =>
+				session?.ircMessagesAnsweredBy(toolCallId, from, spawnCallId, ircStep) ?? [],
+			// With no session yet, the pin names no step: a peer message the cell sends answers nothing.
+			holdIrcStepContext: toolCallId => session?.holdIrcStepContext(toolCallId) ?? { step: "", release: () => {} },
 			getPromptCacheKey: () => {
 				if (!session) return undefined;
 				const model = session.agent.state.model;

@@ -43,6 +43,16 @@ function ownTranscriptRefusal(to: string, agentId: string): IrcDeliveryReceipt {
 	};
 }
 
+/**
+ * The agent a message addressed to `name` reaches: the agent the registry resolves the name to, registered under
+ * another id when `name` is a live alias of it (the transcript a pane runs, which peers know by its file name), else
+ * `name` itself. The bus delivers under this id, and an `agent://` write reads what its send answers by it
+ * ({@link IrcSend.answers}), so both name the same agent.
+ */
+export function ircRecipientId(registry: Pick<AgentRegistryApi, "get">, name: string): string {
+	return registry.get(name)?.id ?? name;
+}
+
 /** Which messages a bus {@link IrcBusApi.wait} consumes. */
 export interface IrcWaitFilter {
 	/** Only messages from this agent. */
@@ -83,7 +93,28 @@ interface InFlightSend {
 /** Mailbox cap per agent; oldest messages are dropped beyond it. */
 const MAILBOX_CAP = 100;
 
-export type IrcSend = Omit<IrcMessage, "id" | "ts"> & { sequence?: number };
+/**
+ * Answer marks kept per agent ({@link IrcBusApi.answered}); the oldest go beyond it. A run's end reads them for the
+ * messages that run took, so only a run that took more messages than this can miss a mark: such a message is handed
+ * back or its sender told, never dropped unanswered.
+ */
+const ANSWER_MARK_CAP = 1_000;
+
+export type IrcSend = Omit<IrcMessage, "id" | "ts"> & {
+	sequence?: number;
+	/**
+	 * Ids of the messages from the agent `to` reaches ({@link ircRecipientId}) that the request context of the model
+	 * step making this send held (the step whose tool call sends it). A direct send with no `replyTo` answers each of
+	 * them ({@link IrcBusApi.answered}); one with a `replyTo` answers that message only. The recipient never gets this
+	 * field.
+	 */
+	answers?: readonly string[];
+};
+
+/** A message `from` answered ({@link IrcBusApi.answered}): the agent its answer reached. */
+interface AnswerMark {
+	to: string;
+}
 
 export interface UnansweredSend {
 	to: string;
@@ -275,10 +306,13 @@ export interface IrcBusApi {
 	/** Whether `from` successfully sent `to` anything, progress included, at or after `sinceTs`. */
 	sentSince(from: string, to: string, sinceTs: number): boolean;
 	/**
-	 * Whether `from` sent `to` a direct message at or after `sinceTs`: an answer, which no progress note, relay or
-	 * broadcast leg is. A route stop hands back no message its run already answered so.
+	 * Whether `from` answered `message`, a message sent to it, with a direct send that reached `message`'s sender: a
+	 * send whose `replyTo` names `message`, or a send with no `replyTo` that a model step of `from` made with
+	 * `message` in its request context ({@link IrcSend.answers}). No progress note, relay or broadcast leg answers,
+	 * and neither does a send that names another message by its `replyTo`. A route stop hands back no message its run
+	 * answered so.
 	 */
-	answeredSince(from: string, to: string, sinceTs: number): boolean;
+	answered(from: string, message: IrcMessage): boolean;
 	/** Agents `from` messaged directly at or after `sinceTs` that have not answered since. */
 	unansweredSends(from: string, sinceTs: number): UnansweredSend[];
 	/** Reserve one sequence for all legs before discovery or revival. */
@@ -425,6 +459,8 @@ export class IrcBus implements IrcBusApi {
 	readonly #lastProgress = new Map<string, Map<string, SendMark>>();
 	/** The latest job-carried reply per agent → owner; see {@link IrcBus.recordReply}. */
 	readonly #lastJobReply = new Map<string, Map<string, SendMark>>();
+	/** The messages each agent answered with a direct send, by agent, then by message id; see {@link answered}. */
+	readonly #answers = new Map<string, Map<string, AnswerMark>>();
 	/** Last {@link SendMark.seq} handed out, taken at reservation or inline send. */
 	#sendSeq = 0;
 	/** Sends awaiting their delivery; {@link forgetAgent} flags those from or to the agent it forgets. */
@@ -480,14 +516,14 @@ export class IrcBus implements IrcBusApi {
 	 * sent to that agent, so delivery, the receipt and the reply bookkeeping
 	 * all name the agent that received it.
 	 */
-	async send({ sequence, ...msg }: IrcSend, orderedSignal?: AbortSignal): Promise<IrcDeliveryReceipt> {
+	async send({ sequence, answers, ...msg }: IrcSend, orderedSignal?: AbortSignal): Promise<IrcDeliveryReceipt> {
 		const queued = sequence === undefined ? undefined : this.#queuedSends.get(sequence);
 		const leg = queued?.from === msg.from ? queued.targets.get(msg.to) : undefined;
 		if (sequence !== undefined && !leg) {
 			return { to: msg.to, outcome: "failed", error: "Message reservation has closed." };
 		}
 		try {
-			const resolved = this.#registry.get(msg.to)?.id ?? msg.to;
+			const resolved = ircRecipientId(this.#registry, msg.to);
 			if (resolved !== msg.to && resolved === msg.from) return ownTranscriptRefusal(msg.to, resolved);
 			const message: IrcMessage = { ...msg, to: resolved, id: Snowflake.next(), ts: queued?.at ?? Date.now() };
 			const mark: SendMark = { ts: message.ts, seq: sequence ?? ++this.#sendSeq };
@@ -513,6 +549,7 @@ export class IrcBus implements IrcBusApi {
 				this.#record(this.#lastSent, message.from, receipt.to, mark);
 				if (!recipientForgotten && !message.broadcast && !message.wakeRelay) {
 					this.#record(this.#lastDirect, message.from, receipt.to, mark);
+					this.#recordAnswers(message.from, receipt.to, message.replyTo, answers);
 				}
 			}
 			return receipt;
@@ -529,6 +566,28 @@ export class IrcBus implements IrcBusApi {
 		}
 		// Deliveries can settle out of order; keep the latest send.
 		if ((sent.get(to)?.seq ?? 0) < mark.seq) sent.set(to, mark);
+	}
+
+	/**
+	 * Records what a direct send of `from` that reached `to` answered ({@link answered}): the message its `replyTo`
+	 * names, else each message from `to` its model step had in context (`answers`).
+	 */
+	#recordAnswers(from: string, to: string, replyTo: string | undefined, answers: readonly string[] = []): void {
+		const ids = replyTo !== undefined ? [replyTo] : answers;
+		if (ids.length === 0) return;
+		let answered = this.#answers.get(from);
+		if (!answered) {
+			answered = new Map();
+			this.#answers.set(from, answered);
+		}
+		for (const id of ids) {
+			answered.delete(id);
+			answered.set(id, { to });
+		}
+		for (const id of answered.keys()) {
+			if (answered.size <= ANSWER_MARK_CAP) break;
+			answered.delete(id);
+		}
 	}
 
 	/** Instance half of {@link IrcBus.recordReply}: records the job-carried reply on this bus. */
@@ -569,6 +628,12 @@ export class IrcBus implements IrcBusApi {
 				if (sendersKeep && this.#keepsSentMarks(from)) continue;
 				if (marks.delete(agentId) && marks.size === 0) table.delete(from);
 			}
+		}
+		// Like the direct marks, on both sides: what the agent answered, and the answers that reached it.
+		this.#answers.delete(agentId);
+		for (const [from, answered] of this.#answers) {
+			for (const [id, mark] of answered) if (mark.to === agentId) answered.delete(id);
+			if (answered.size === 0) this.#answers.delete(from);
 		}
 		this.#mailboxes.delete(agentId);
 		const waiters = this.#waiters.get(agentId);
@@ -990,9 +1055,9 @@ export class IrcBus implements IrcBusApi {
 		return [this.#lastSent, this.#lastProgress].some(table => (table.get(from)?.get(to)?.ts ?? -1) >= sinceTs);
 	}
 
-	/** See {@link IrcBusApi.answeredSince}. */
-	answeredSince(from: string, to: string, sinceTs: number): boolean {
-		return (this.#lastDirect.get(from)?.get(to)?.ts ?? -1) >= sinceTs;
+	/** See {@link IrcBusApi.answered}. */
+	answered(from: string, message: IrcMessage): boolean {
+		return this.#answers.get(from)?.get(message.id)?.to === message.from;
 	}
 
 	trackQueuedSend(
@@ -1020,7 +1085,7 @@ export class IrcBus implements IrcBusApi {
 				leg.done.resolve();
 				if (broadcast) continue;
 				const recipients = new Set(leg.probes?.keys());
-				recipients.add(this.#registry.get(target)?.id ?? target);
+				recipients.add(ircRecipientId(this.#registry, target));
 				for (const recipient of recipients) this.#notifyQueuedSendChanged(from, recipient);
 			}
 		};

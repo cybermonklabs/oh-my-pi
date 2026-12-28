@@ -54,6 +54,8 @@ export interface VmRunState {
 	onAgentResults?: ToolBridgeOptions["onAgentResults"];
 	/** The `eval` call the run's cell runs under ({@link ToolBridgeOptions.spawnCallId}). */
 	spawnCallId?: string;
+	/** The model step the `eval` call pinned for the cell's peer messages ({@link ToolBridgeOptions.ircStep}). */
+	ircStep?: string;
 }
 
 /** Isolated runtime transport used by the context manager and startup regression fixtures. */
@@ -945,6 +947,7 @@ async function handleToolCall(session: JsSession, msg: Extract<WorkerOutbound, {
 			onReply: pending.runState.onReply,
 			onAgentResults: pending.runState.onAgentResults,
 			spawnCallId: pending.runState.spawnCallId,
+			ircStep: pending.runState.ircStep,
 			emitStatus: (event: JsStatusEvent) => {
 				trackDeferPhase(pending, event);
 				pending.runState.onDisplay?.({ type: "status", event });

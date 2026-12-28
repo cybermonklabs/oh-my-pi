@@ -701,6 +701,7 @@ export class Agent {
 	#onBeforeYield?: () => Promise<void> | void;
 	#onTurnEnd?: (messages: AgentMessage[], signal?: AbortSignal, context?: AgentTurnEndContext) => Promise<void> | void;
 	#onModelCallSystemPrompt?: (systemPrompt: string[]) => void;
+	#onModelStepContext?: (reply: AssistantMessage, context: readonly AgentMessage[]) => void;
 	#capturePreparedModelCall?: (draft: PreparedModelCall) => (() => void) | undefined;
 	#beforeModelCall?: AgentBeforeModelCall;
 	#additionalBeforeModelCalls = new Set<AgentBeforeModelCall>();
@@ -2052,6 +2053,14 @@ export class Agent {
 		this.#onModelCallSystemPrompt = fn;
 	}
 
+	/**
+	 * Called with each model step's reply and the context its request sent, as the loop's `transformContext` returned
+	 * it, before any of the reply's tool calls runs ({@link AgentLoopConfig.onModelStepContext}).
+	 */
+	setOnModelStepContext(fn: ((reply: AssistantMessage, context: readonly AgentMessage[]) => void) | undefined): void {
+		this.#onModelStepContext = fn;
+	}
+
 	setCapturePreparedModelCall(fn: ((draft: PreparedModelCall) => (() => void) | undefined) | undefined): void {
 		this.#capturePreparedModelCall = fn;
 	}
@@ -3311,6 +3320,7 @@ export class Agent {
 				this.#withdrawnMessages.get(loopAbortController)?.has(input) === true,
 			cancelPreparedInput: () => loopAbortController.abort(),
 			onModelCallSystemPrompt: prompt => this.#onModelCallSystemPrompt?.(prompt),
+			onModelStepContext: (reply, context) => this.#onModelStepContext?.(reply, context),
 			capturePreparedModelCall: this.#capturePreparedModelCall
 				? (model, context, systemPrompt, baseSystemPrompt, inBandTools, sourceTools) =>
 						this.#capturePreparedModelCall?.({

@@ -64,6 +64,8 @@ interface SendParams {
 	to: string;
 	message: string;
 	progress?: boolean;
+	/** Ids of the messages from `to` in the request context of the model step that sends it (`IrcSend.answers`). */
+	answers?: readonly string[];
 }
 
 interface SendOrder {
@@ -200,6 +202,7 @@ async function deliverSend(
 						sequence: order?.sequence,
 						...(isBroadcast ? { broadcast: true } : {}),
 						...(params.progress ? { progress: true } : {}),
+						...(params.answers ? { answers: params.answers } : {}),
 					},
 					order?.signal,
 				);
