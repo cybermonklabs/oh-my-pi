@@ -1,0 +1,46 @@
+# Whether a user on Linux may signal the `sudo` that they started, and what becomes of its
+# root process. Builds nothing. A push starts it, because GitHub dispatches only a workflow
+# file that has run before.
+name: evidence, a user signals their own sudo (Linux)
+on:
+  push:
+    branches: [legion/INFRA-8093-evidence-sudo-linux]
+permissions:
+  contents: read
+jobs:
+  probe:
+    name: signals to one's own sudo (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: The EVIDENCE lines
+        shell: bash
+        run: |
+          # No -e: a refused signal is an answer here.
+          set +e -u
+          . /etc/os-release; echo "EVIDENCE host: $PRETTY_NAME, kernel $(uname -r), $(sudo -V | head -1), uid $(id -u)"
+          sudo -n grep -rhE '^Defaults.*use_pty' /etc/sudoers /etc/sudoers.d | sed 's/^/EVIDENCE sudoers: /'
+          ids() { ps -o pid=,ppid=,ruid=,euid=,suid=,stat=,args= -p "$1" 2>/dev/null || echo "gone"; }
+          may() { local e; if e=$(kill -0 "$1" 2>&1); then echo "allowed"; else echo "refused (${e##*- })"; fi; }
+          below() { local p; for p in $(pgrep -P "$1"); do echo "$p"; below "$p"; done; }
+          failed=0
+          look() { # NAME SUDO
+            local name=$1 s=$2 p kids
+            [ "$(ps -o comm= -p "$s")" = sudo ] || { echo "EVIDENCE $name: pid $s is no sudo: $(ids "$s")"; failed=1; return; }
+            kids=$(below "$s")
+            echo "EVIDENCE $name: pid ppid ruid euid suid stat args"
+            echo "EVIDENCE $name: sudo:  $(ids "$s") | kill -0 $(may "$s")"
+            for p in $kids; do echo "EVIDENCE $name: below: $(ids "$p") | kill -0 $(may "$p")"; done
+            kill -KILL "$s"; echo "EVIDENCE $name: kill -KILL of sudo $s: exit $?"
+            sleep 2
+            echo "EVIDENCE $name: 2 s later: sudo:  $(ids "$s")"
+            for p in $kids; do echo "EVIDENCE $name: 2 s later: below: $(ids "$p")"; done
+            for p in $kids; do sudo -n kill -KILL "$p" 2>/dev/null; done
+          }
+          echo "== started from a shell without a terminal, as the bash tool runs it"
+          sudo -n sleep 61 </dev/null >/dev/null 2>&1 &
+          s=$!; sleep 2; look no-terminal "$s"
+          echo "== started in a terminal"
+          script -qfc 'sudo -n sleep 62' /dev/null </dev/null >/dev/null 2>&1 &
+          sleep 2; look terminal "$(pgrep -u root -x sudo -f 'sudo -n sleep 62' | head -1)"
+          exit $failed
