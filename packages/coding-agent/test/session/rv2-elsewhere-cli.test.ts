@@ -4,7 +4,9 @@
  * other project directories hold files the id table does not name. Outside the role's own directory the start may
  * read only the files the table names (R1), plus the heads a continuation search reads in the directory of the file
  * it opens (R4). Every read of a session's bytes and every load is recorded by path. SQLite always; PostgreSQL, MySQL
- * and Redis where the test URLs name a server.
+ * and Redis where the test URLs name a server. Redis takes no ownership lease, so its start resumes only with the
+ * person's opt-in for the session it opens (`--allow-unleased-resume=<id>`); a start without it refuses
+ * (`leaseless-by-id-open.test.ts`).
  */
 import { expect, it } from "bun:test";
 import * as fs from "node:fs";
@@ -148,8 +150,11 @@ for (const backend of backends) {
 								return (original as (...callArgs: unknown[]) => unknown).apply(this, args);
 							};
 						}
+						// On Redis the start resumes only with the opt-in for X: these rows are about what a start that
+						// goes on reads, and the refusal without the opt-in is `leaseless-by-id-open.test.ts`'s.
+						const optIn = backend.kind === "redis" ? [`--allow-unleased-resume=${X}`] : [];
 						manager = await createSessionManager(
-							parseArgs([flag, X]),
+							parseArgs([flag, X, ...optIn]),
 							cwd,
 							Settings.isolated({ "marketplace.autoUpdate": "off" }),
 						);
