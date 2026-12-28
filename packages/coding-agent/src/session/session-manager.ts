@@ -364,7 +364,7 @@ const writerManagers = new Set<WeakRef<SessionManager>>();
 
 /**
  * The managers of this thread that hold an opt-in to resume a session on a store that takes no ownership lease (the
- * call's, or a path-aimed write's that a held key vouched for): the write guard of each such store
+ * call's, the tree's, or a path-aimed write's that a held key vouched for): the write guard of each such store
  * ({@link SessionStorage.guardSessionWrites}) asks them which session a key must still hold. Weak, so a manager
  * nobody holds drops out.
  */
@@ -372,6 +372,13 @@ const consentHolders = new Set<WeakRef<SessionManager>>();
 
 /** The stores this thread installed that write guard on, once each. */
 const consentGuardedStores = new WeakSet<SessionStorage>();
+
+/**
+ * The sessions writer managers of this thread created, by store and key, on a store that takes no ownership lease:
+ * the id each wrote into its header there. A subagent transcript in a tree this thread holds is vouched for only when
+ * its key still holds the session created at it (`#heldTreeHolds`, {@link SessionManager.holdsJournalForWriting}).
+ */
+const createdSessions = new WeakMap<SessionStorageReads, Map<string, string>>();
 
 /**
  * Whether this process runs under `OMP_SESSION_EXCLUSIVE=1`: its launcher
@@ -3171,7 +3178,13 @@ export class SessionManager {
 			throw refusal;
 		}
 		const consentBefore = this.#unleasedConsent;
-		if (unleasedConsentCovers(options?.allowUnleasedResume, this.#sessionId) && this.#isResume()) {
+		// A resume the call opted into, or one the tree consents to (a transcript this thread created, under a tree
+		// it holds; #heldTreeHolds): every write to the key re-checks that it still holds this session.
+		if (
+			this.#isResume() &&
+			(unleasedConsentCovers(options?.allowUnleasedResume, this.#sessionId) ||
+				(this.#sessionFile !== undefined && this.#heldTreeHolds(this.#sessionFile, this.#sessionId)))
+		) {
 			this.#unleasedConsent = this.#sessionId;
 		}
 		// Only a store that takes no ownership lease reads this registry (a subagent transcript goes on as the tree
@@ -3181,6 +3194,7 @@ export class SessionManager {
 			writerManagers.add(this.#writerRef);
 			SessionManager.writerRegistrations++;
 		}
+		this.#bindCreatedSession();
 		if (alreadyOwned) return () => {};
 		let undone = false;
 		return () => {
@@ -3243,17 +3257,19 @@ export class SessionManager {
 	}
 
 	/**
-	 * Whether a live agent loop of this process holds `file` on `storage`: that journal itself, or the tree it is a
-	 * transcript in. A write aimed at a path rather than at the session's own manager (a title rename, a custom
-	 * entry appended to a session this process left) asks this through {@link mayWriteUnclaimedJournal} when the
-	 * store takes no ownership lease: nothing else there tells this process's session from another omp process's,
-	 * so a write it cannot vouch for would land in a journal another process may be writing.
+	 * Whether a live agent loop of this process holds `file` on `storage`: that journal itself, or a transcript in
+	 * its tree that a writer of this thread created ({@link #bindCreatedSession}). A write aimed at a path rather than
+	 * at the session's own manager (a title rename, a custom entry appended to a session this process left) asks this
+	 * through {@link mayWriteUnclaimedJournal} when the store takes no ownership lease: nothing else there tells this
+	 * process's session from another omp process's, so a write it cannot vouch for would land in a journal another
+	 * process may be writing. A key in the tree that this thread never created is another process's transcript.
 	 *
 	 * The journal is the one the store's own writer slots name, not the one a path resolves to
 	 * ({@link sameJournal}): a store that keeps keys as given holds `x/./y` and `x/y` as two sessions, and a
 	 * writer on one of them vouches for neither the other's title nor its entries.
 	 */
 	static holdsJournalForWriting(file: string, storage: SessionStorageReads): boolean {
+		const createdInTree = createdSessions.get(storage)?.has(file) === true;
 		for (const ref of writerManagers) {
 			const manager = ref.deref();
 			if (!manager) {
@@ -3264,7 +3280,7 @@ export class SessionManager {
 			const held = manager.#sessionFile;
 			if (held !== undefined && sameJournal(storage, held, file)) return true;
 			const dir = artifactsDirectoryFor(held);
-			if (dir !== null && file.startsWith(artifactsKeyPrefix(dir))) return true;
+			if (createdInTree && dir !== null && file.startsWith(artifactsKeyPrefix(dir))) return true;
 		}
 		return false;
 	}
@@ -3328,6 +3344,32 @@ export class SessionManager {
 			if (held !== undefined && sameJournal(storage, held, key)) return sessionId;
 		}
 		return undefined;
+	}
+
+	/**
+	 * The session a path-aimed write to `key` on `storage` must find there: the one a live manager of this thread
+	 * resumed there with an opt-in ({@link #consentedSessionAt}), else the one a writer of this thread created there
+	 * ({@link #bindCreatedSession}). `undefined` when this thread vouches for no session at the key.
+	 */
+	static #boundSessionAt(storage: SessionStorage, key: string): string | undefined {
+		return SessionManager.#consentedSessionAt(storage, key) ?? createdSessions.get(storage)?.get(key);
+	}
+
+	/**
+	 * Record the session this writer created (not a resume) at its key on a store that takes no ownership lease,
+	 * with the id its header holds, so a later resume or path-aimed write through the tree's consent can tell this
+	 * thread's transcript from one another process stored at the key ({@link #heldTreeHolds}).
+	 */
+	#bindCreatedSession(): void {
+		const file = this.#sessionFile;
+		if (!this.#persist || !file || !this.#writerOwned || this.#isResume()) return;
+		if (!sessionStoreTakesNoLease(this.#storage)) return;
+		let created = createdSessions.get(this.#storage);
+		if (!created) {
+			created = new Map();
+			createdSessions.set(this.#storage, created);
+		}
+		created.set(file, this.#sessionId);
 	}
 
 	/**
@@ -3423,15 +3465,21 @@ export class SessionManager {
 		// given for would resume that journal with no opt-in of this call's own.
 		if (unleasedConsentCovers(allow, sessionId)) return undefined;
 		if (this.#unleasedConsent === sessionId && this.#sessionId === sessionId) return undefined;
-		if (file !== undefined && this.#heldTreeHolds(file)) return undefined;
+		if (file !== undefined && this.#heldTreeHolds(file, sessionId)) return undefined;
 		return new SessionStoreUnleasedError(sessionId);
 	}
 
 	/**
-	 * Whether `file` is a transcript in the artifacts directory of a journal that a writer manager of this thread
-	 * holds on this same store, or of one such a manager held and then left (a switch, `/new`): a subagent
-	 * transcript goes on as the tree it belongs to does. This is the consent
+	 * Whether `file`, holding session `sessionId`, is a transcript in the artifacts directory of a journal that a
+	 * writer manager of this thread holds on this same store, or of one such a manager held and then left (a switch,
+	 * `/new`), and is the very session a writer of this thread created at that key ({@link #bindCreatedSession}): a
+	 * subagent transcript goes on as the tree it belongs to does. This is the consent
 	 * {@link appendCustomEntriesToFile} gives a path-aimed write through `thisProcessWroteIt`.
+	 *
+	 * The consent binds to the session, not the key: a key in the tree that this thread never created, or one that
+	 * holds another session than the one created there (another omp process stored it), is refused as any
+	 * other resume without an opt-in is, and a resume it does cover re-checks the key on every write
+	 * ({@link #guardConsentedWrites}).
 	 *
 	 * The left journals count because the agent registry deliberately keeps an earlier session's subagents after a
 	 * `/new` or a session switch (`registry/persisted-agents.ts`), and reviving one of them is a supported
@@ -3439,17 +3487,18 @@ export class SessionManager {
 	 * of this process held, naming an opt-in no subagent build can pass (`task/spawn-spec.ts` records
 	 * `allowUnleasedResume: "N"`).
 	 *
-	 * What this vouches for is exactly "a tree a writer manager of this process held": by creation, by a resume
-	 * that opted in, or by a program's own in-process switch, which {@link setSessionFile} without `entryPoint`
-	 * is deliberately not refused for. That last one is why this is NOT "a tree this process wrote": a program
-	 * can switch a writer manager onto a journal another process wrote, and its tree is vouched for from then.
-	 * That reach is older than the left journals; leaving the session now keeps it rather than ending it.
+	 * The tree is "a tree a writer manager of this process held": by creation, by a resume that opted in, or by a
+	 * program's own in-process switch, which {@link setSessionFile} without `entryPoint` is deliberately not refused
+	 * for. The transcript in it is narrower: one a writer of this thread created there, so a transcript another
+	 * process put in a tree this one holds is not vouched for. That reach is older than the left journals; leaving
+	 * the session now keeps it rather than ending it.
 	 *
 	 * A manager stops vouching when it is sealed, which {@link AgentSession.dispose} does before it closes, so a
 	 * live loop's own teardown ends its consent. A bare {@link close} sets neither the writer flag nor the seal,
 	 * so a manager closed WITHOUT a dispose goes on vouching until a collection drops its weak reference.
 	 */
-	#heldTreeHolds(file: string): boolean {
+	#heldTreeHolds(file: string, sessionId: string): boolean {
+		if (createdSessions.get(this.#storage)?.get(file) !== sessionId) return false;
 		const treeHolds = (journal: string | undefined): boolean => {
 			const dir = artifactsDirectoryFor(journal);
 			return dir !== null && file.startsWith(artifactsKeyPrefix(dir));
@@ -11708,10 +11757,11 @@ export class SessionManager {
 				throwIfMissing: true,
 			});
 			if (manager.getSessionFile() !== sessionPath) return null;
-			// A key a live manager of this process resumed with an opt-in (#consentedSessionAt) takes writes for that
-			// session alone: another session stored there since is another omp process's. The rename then goes on
-			// under that consent, so each of its writes re-checks the key (#guardConsentedWrites).
-			const bound = SessionManager.#consentedSessionAt(storage, sessionPath);
+			// A key this process vouches for (#boundSessionAt: a session resumed there with an opt-in, or a transcript
+			// a writer of this thread created there) takes writes for that session alone: another session stored there
+			// since is another omp process's. The rename then goes on under that consent, so each of its writes
+			// re-checks the key (#guardConsentedWrites).
+			const bound = SessionManager.#boundSessionAt(storage, sessionPath);
 			if (bound !== undefined && bound !== manager.getSessionId()) return null;
 			if (bound !== undefined && sessionStoreTakesNoLease(storage)) manager.#unleasedConsent = bound;
 			if (!(await manager.setSessionName(title, "user"))) return null;
@@ -11806,7 +11856,7 @@ export class SessionManager {
 				if (manager.getSessionId() !== sessionId || manager.getSessionFile() !== key) return "refused";
 				// As {@link renameSessionTitle}: a key this process vouches for takes entries for that session alone,
 				// and each write re-checks it.
-				const bound = SessionManager.#consentedSessionAt(storage, key);
+				const bound = SessionManager.#boundSessionAt(storage, key);
 				if (bound !== undefined && bound !== sessionId) return "refused";
 				if (bound !== undefined && sessionStoreTakesNoLease(storage)) manager.#unleasedConsent = bound;
 				const holding = options?.holding;
