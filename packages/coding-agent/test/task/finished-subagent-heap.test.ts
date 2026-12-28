@@ -83,6 +83,10 @@ const MAX_HEAP_BYTES_PER_FINISHED_SUBAGENT = 256 * 1024;
 /** In every prompt of the parent (the probe writes it) and in nothing a subagent sees. */
 const PARENT_MARK = "FINISHED-SUBAGENT-HEAP-PARENT";
 const SUBAGENT_PATTERN = /finished-subagent-(\d+)/;
+/** A subagent's registry id (its task's name, `Sub<n>`), whose number its token carries. */
+const SUBAGENT_ID_PATTERN = /Sub(\d+)/;
+/** The probe's cooldown messages, which a subagent answers in a turn that takes one as its newest input. */
+const COOLDOWN_MESSAGES = ["A first message", "A second message"];
 const MODEL = "stub-model";
 
 type Block = { type: "text"; text: string } | { type: "tool_use"; name: string; input: Record<string, unknown> };
@@ -185,6 +189,10 @@ class Stub {
 	readonly coolingRequests: Record<RequestKind, number> = { parent: 0, sub: 0, other: 0 };
 	/** How long each summary request is held before its answer (the probe's control call). */
 	holdSummaryMs = 0;
+	/** Requests of each subagent whose newest input is a {@link COOLDOWN_MESSAGES} message: the turns that answer one. */
+	readonly cooldownAnswers = new Map<number, number>();
+	/** Subagents a request of which holds one {@link COOLDOWN_MESSAGES} message twice. */
+	readonly repeatedCooldownMessages = new Set<number>();
 
 	constructor(payloadPath: string, payload: string) {
 		this.#payloadPath = payloadPath;
@@ -268,6 +276,12 @@ class Stub {
 		}
 		const sub = Number(match[1]);
 		this.started.add(sub);
+		const newest = messages.at(-1);
+		const newestText = newest?.role === "user" ? userTexts([newest]) : "";
+		if (COOLDOWN_MESSAGES.some(body => newestText.includes(body))) {
+			this.cooldownAnswers.set(sub, (this.cooldownAnswers.get(sub) ?? 0) + 1);
+		}
+		if (COOLDOWN_MESSAGES.some(body => texts.split(body).length > 2)) this.repeatedCooldownMessages.add(sub);
 		const calls = COMPACTING ? (this.#served.get(sub) ?? 0) : messages.filter(m => m.role === "assistant").length;
 		if (calls < BASH_CALLS) {
 			if (COMPACTING) this.#served.set(sub, calls + 1);
@@ -437,8 +451,8 @@ function isReading(value: unknown): value is Reading {
 	].every(key => typeof fields[key] === "number");
 }
 
-/** Runs the probe against `stub` on `port`; returns its JSON line and its readings. */
-async function probe(root: string, port: number): Promise<{ output: string; readings: Reading[] }> {
+/** Runs the probe against `stub` on `port`; returns its JSON line, its readings and its `queuedTo`. */
+async function probe(root: string, port: number): Promise<{ output: string; readings: Reading[]; queuedTo: string[] }> {
 	const home = path.join(root, "home");
 	const agentDir = path.join(root, "agent");
 	await fs.mkdir(agentDir, { recursive: true });
@@ -505,7 +519,11 @@ async function probe(root: string, port: number): Promise<{ output: string; read
 	if (!Array.isArray(readings) || readings.length !== BATCHES.length || !readings.every(isReading)) {
 		throw new Error(`Unexpected probe output: ${output}`);
 	}
-	return { output, readings };
+	const queuedTo = "queuedTo" in result ? result.queuedTo : undefined;
+	if (!Array.isArray(queuedTo) || !queuedTo.every(id => typeof id === "string")) {
+		throw new Error(`Unexpected probe output: ${output}`);
+	}
+	return { output, readings, queuedTo };
 }
 
 // If this regresses, a long session's memory grows with every subagent it has run, by about the size of each one's
@@ -537,7 +555,7 @@ it(
 			},
 		});
 		try {
-			const { output, readings } = await probe(root, server.port!);
+			const { output, readings, queuedTo } = await probe(root, server.port!);
 			const [first, last] = [readings[0]!, readings[readings.length - 1]!];
 			const added = BATCHES[BATCHES.length - 1]!;
 			const perSubagent = (last.heapSize - first.heapSize) / added;
@@ -547,7 +565,7 @@ it(
 			const parked = last.parkRss;
 			const report = [
 				`finished-subagent-heap: ${Math.round(perSubagent)} B of heap per finished subagent between ${first.subagents} and ${last.subagents} (bound ${MAX_HEAP_BYTES_PER_FINISHED_SUBAGENT}); RSS ${Math.round(rssPerSubagent)} B per subagent; unparked ${readings.map(reading => reading.unparked).join(",")}${readings.some(reading => reading.unparkedEarly !== undefined) ? ` (early ${readings.map(reading => reading.unparkedEarly).join(",")})` : ""}`,
-				`payload ${PAYLOAD_BYTES} B x ${BASH_CALLS} bash calls per subagent; spawn ${SPAWN}; scenario ${SCENARIO}; stub: task calls ${JSON.stringify(stub.taskCalls)}, started ${stub.started.size}, finished ${stub.finished.size}, revived ${stub.revived.size}, revive requests ${stub.reviveRequests}, reads ${stub.reads}, messages ${stub.messages}, other calls ${stub.otherCalls}, warms ${JSON.stringify(stub.warms)}, summaries ${[...stub.summaries.values()].reduce((sum, count) => sum + count, 0)} over ${stub.summaries.size} subagents, cooling windows ${stub.coolingWindows}, requests while cooling ${JSON.stringify(stub.coolingRequests)}`,
+				`payload ${PAYLOAD_BYTES} B x ${BASH_CALLS} bash calls per subagent; spawn ${SPAWN}; scenario ${SCENARIO}; stub: task calls ${JSON.stringify(stub.taskCalls)}, started ${stub.started.size}, finished ${stub.finished.size}, revived ${stub.revived.size}, revive requests ${stub.reviveRequests}, reads ${stub.reads}, messages ${stub.messages}, other calls ${stub.otherCalls}, warms ${JSON.stringify(stub.warms)}, summaries ${[...stub.summaries.values()].reduce((sum, count) => sum + count, 0)} over ${stub.summaries.size} subagents, cooling windows ${stub.coolingWindows}, requests while cooling ${JSON.stringify(stub.coolingRequests)}, answers to cooldown messages ${JSON.stringify([...stub.cooldownAnswers])}, repeated cooldown messages ${JSON.stringify([...stub.repeatedCooldownMessages])}`,
 				`RssAnon ${first.rssAnon === null || last.rssAnon === null ? "UNKNOWN (no RssAnon in /proc/self/status)" : `${Math.round((anon(last) - anon(first)) / added)} B per subagent`}`,
 				...(parked
 					? [
@@ -580,6 +598,21 @@ it(
 			if (COMPACTING) expect(stub.summaries.size, report).toBe(total);
 			// The cooldown held: no request landed while the model cooled, once a batch.
 			if (COOLING) expect([stub.coolingWindows, stub.coolingRequests.sub], report).toEqual([BATCHES.length, 0]);
+			// A peer's message that reached a subagent while its wake turn ran (the turn then ended on the route stop)
+			// is answered once the cooldown ends, once: one turn takes it as its newest input, and no request of the
+			// subagent holds it twice. Its other message was the stopped turn's.
+			if (SCENARIO === "cooldown-peer") {
+				const subs = queuedTo.map(id => Number(SUBAGENT_ID_PATTERN.exec(id)?.[1]));
+				expect(subs.length, report).toBe(total - BATCHES.length);
+				expect(
+					subs.map(sub => stub.cooldownAnswers.get(sub) ?? 0),
+					report,
+				).toEqual(subs.map(() => 1));
+				expect(
+					subs.filter(sub => stub.repeatedCooldownMessages.has(sub)),
+					report,
+				).toEqual([]);
+			}
 			if (SCENARIO !== "live") {
 				expect(
 					readings.map(reading => reading.unparked),

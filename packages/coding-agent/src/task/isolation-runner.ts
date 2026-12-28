@@ -866,11 +866,13 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 					await cleanup;
 				}
 			}
-			// The run's end is done with the worktree: a held peer message may now wake a turn in it.
+		} finally {
+			// The run's end is done with the worktree, whether its cleanup succeeded or threw: a held peer message may
+			// now wake a turn in it. A throw that skipped this release kept the agent owing those messages a turn, so
+			// the lifecycle never parked it.
 			if (releaseIrcWakes && opts.baseOptions.deferIrcWakeRelease)
 				opts.baseOptions.deferIrcWakeRelease(releaseIrcWakes);
 			else releaseIrcWakes?.();
-		} finally {
 			// The id is this launch's until the workspace cleanup this `finally` hands on, and the cleanup the run
 			// deferred, have settled, whether they succeed or fail: until then a second launch of the id would open
 			// its workspace where that cleanup still deletes.

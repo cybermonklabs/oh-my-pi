@@ -11,6 +11,7 @@
 
 import { type IrcDeliveryReceipt, type IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
 import { logger, Snowflake } from "@oh-my-pi/pi-utils";
+import { onSelectorCooldownsCleared } from "../config/model-registry";
 import { type AgentLifecycleApi, AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { AgentRegistry, type AgentRegistryApi, isLive, MAIN_AGENT_ID } from "../registry/agent-registry";
 import {
@@ -121,6 +122,18 @@ interface QueuedSend {
 	wakeRelay: boolean;
 }
 
+/** The longest delay `setTimeout` keeps; a later deadline re-arms when this one fires. */
+const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
+
+/** Messages a recipient took and handed back undelivered (see {@link IrcBusApi.holdUndelivered}). */
+interface HeldDelivery {
+	/** Oldest first. */
+	messages: IrcMessage[];
+	/** When the route stop that left them ends (epoch ms); undefined when it names no end. */
+	retryAtMs: number | undefined;
+	timer: NodeJS.Timeout | undefined;
+}
+
 function inOrder<T>(tails: Map<string, Promise<void>>, key: string, run: () => Promise<T>): Promise<T> {
 	const result = (tails.get(key) ?? Promise.resolve()).then(run);
 	const clear = () => {
@@ -171,6 +184,16 @@ export interface IrcBusApi {
 	 * returned release runs; see {@link IrcBus.holdSentMarks}.
 	 */
 	holdSentMarks(agentId: string): () => void;
+	/**
+	 * Keep `messages`, which their recipient `to` took but whose run could not answer them (it ended on a route
+	 * stop, which a wake turn now would meet again), and deliver them to it again, oldest first and once each, as a
+	 * send delivers (a parked recipient revives): once `retryAtMs` (the stop's end) passes, when a thread clears its
+	 * model cooldowns, or when a run of the recipient finds a route ({@link deliverHeld}). Meanwhile the recipient owes
+	 * them nothing and may park. A recipient killed or removed meanwhile drops them.
+	 */
+	holdUndelivered(to: string, messages: IrcMessage[], retryAtMs?: number): void;
+	/** Deliver at once what {@link holdUndelivered} keeps for `to`: a run of it found a route. */
+	deliverHeld(to: string): void;
 }
 
 export class IrcBus implements IrcBusApi {
@@ -226,6 +249,20 @@ export class IrcBus implements IrcBusApi {
 		IrcBus.#global?.forgetAgent(agentId);
 	}
 
+	/**
+	 * {@link IrcBusApi.deliverHeld} on the installed bus: a run of `agentId` found a route. With no bus yet nothing
+	 * was held.
+	 */
+	static deliverHeld(agentId: string): void {
+		IrcBus.#global?.deliverHeld(agentId);
+	}
+
+	/** What {@link holdUndelivered} keeps, by recipient. */
+	readonly #held = new Map<string, HeldDelivery>();
+	/** Each recipient's redelivery in progress, so two of one recipient go out in order. */
+	readonly #heldTails = new Map<string, Promise<void>>();
+	/** Messages {@link deliverHeld} took and has yet to deliver, by recipient. */
+	readonly #redelivering = new Map<string, number>();
 	readonly #registry: AgentRegistryApi;
 	readonly #lifecycle: () => AgentLifecycleApi;
 	readonly #mailboxes = new Map<string, IrcMessage[]>();
@@ -257,9 +294,19 @@ export class IrcBus implements IrcBusApi {
 		// An agent that stops being live (parked, killed, unregistered) keeps no
 		// marks, so a parked agent keeps only its registry record. Every status
 		// change asks; forgetAgent skips an agent that is still live.
-		this.#unsubscribe = registry.onChange(event => {
+		const unsubscribeRegistry = registry.onChange(event => {
 			if (event.type !== "metadata_changed") this.forgetAgent(event.ref.id);
 		});
+		// A cleared cooldown can let a held message's recipient answer it before its stop's end.
+		const unsubscribeCooldowns = onSelectorCooldownsCleared(() => {
+			for (const to of [...this.#held.keys()]) this.deliverHeld(to);
+		});
+		this.#unsubscribe = () => {
+			unsubscribeRegistry();
+			unsubscribeCooldowns();
+			for (const held of this.#held.values()) clearTimeout(held.timer);
+			this.#held.clear();
+		};
 	}
 
 	/**
@@ -356,10 +403,14 @@ export class IrcBus implements IrcBusApi {
 	 * until this bus's registry reports the agent parked, aborted or gone. A
 	 * send still delivering from it then records no mark unless its sent marks
 	 * are held; one still delivering to it records only a live or held sender's
-	 * sent or progress mark, no direct mark, and buffers nothing for it.
+	 * sent or progress mark, no direct mark, and buffers nothing for it. The
+	 * messages {@link holdUndelivered} keeps for the agent go once it is killed
+	 * or gone; a parked agent keeps them, as they wait for it to answer.
 	 */
 	forgetAgent(agentId: string): void {
-		if (isLive(this.#registry.get(agentId))) return;
+		const ref = this.#registry.get(agentId);
+		if (isLive(ref)) return;
+		if (!ref || ref.status === "aborted") this.#dropHeld(agentId);
 		const held = this.#sentMarkHolds.has(agentId);
 		for (const table of [this.#lastSent, this.#lastDirect, this.#lastProgress, this.#lastJobReply]) {
 			const sendersKeep = table === this.#lastSent || table === this.#lastProgress;
@@ -408,6 +459,129 @@ export class IrcBus implements IrcBusApi {
 	/** Whether `agentId` keeps its sent and progress marks: it is live, or they are held ({@link holdSentMarks}). */
 	#keepsSentMarks(agentId: string): boolean {
 		return this.#sentMarkHolds.has(agentId) || isLive(this.#registry.get(agentId));
+	}
+
+	/** See {@link IrcBusApi.holdUndelivered}. */
+	holdUndelivered(to: string, messages: IrcMessage[], retryAtMs?: number): void {
+		if (messages.length === 0) return;
+		const ref = this.#registry.get(to);
+		// A killed or removed recipient owes them nothing any more (see forgetAgent).
+		if (!ref || ref.status === "aborted") {
+			logger.debug("IrcBus: held messages of an agent killed or gone dropped", { to, count: messages.length });
+			return;
+		}
+		let held = this.#held.get(to);
+		if (!held) {
+			held = { messages: [], retryAtMs, timer: undefined };
+			this.#held.set(to, held);
+		}
+		held.messages.push(...messages);
+		// The newest stop says when the recipient can answer.
+		held.retryAtMs = retryAtMs;
+		this.#armHeldTimer(to, held);
+	}
+
+	/** See {@link IrcBusApi.deliverHeld}. */
+	deliverHeld(to: string): void {
+		const held = this.#held.get(to);
+		if (!held) return;
+		this.#held.delete(to);
+		clearTimeout(held.timer);
+		// Each message leaves the hold before it goes out, so it reaches the recipient once; one the recipient
+		// cannot answer yet comes back through holdUndelivered.
+		this.#redelivering.set(to, (this.#redelivering.get(to) ?? 0) + held.messages.length);
+		void inOrder(this.#heldTails, to, async () => {
+			for (const message of held.messages) {
+				try {
+					await this.#redeliver(message);
+				} finally {
+					const left = (this.#redelivering.get(to) ?? 1) - 1;
+					if (left > 0) this.#redelivering.set(to, left);
+					else this.#redelivering.delete(to);
+				}
+			}
+		});
+	}
+
+	/**
+	 * Whether a message to `to` (to any agent when omitted) has yet to reach its recipient: held
+	 * ({@link holdUndelivered}), taken to be delivered again, or a send still delivering (a parked recipient reviving).
+	 * Main thread only; a host or test that waits for every agent to settle reads it.
+	 */
+	hasPendingDeliveries(to?: string): boolean {
+		const matches = (agentId: string): boolean => to === undefined || agentId === to;
+		for (const agentId of this.#held.keys()) if (matches(agentId)) return true;
+		for (const agentId of this.#redelivering.keys()) if (matches(agentId)) return true;
+		for (const flight of this.#inFlight) if (matches(flight.to)) return true;
+		return false;
+	}
+
+	/** Delivers what is held for `to` once its stop's end passes. */
+	#armHeldTimer(to: string, held: HeldDelivery): void {
+		clearTimeout(held.timer);
+		held.timer = undefined;
+		const retryAtMs = held.retryAtMs;
+		if (retryAtMs === undefined) return;
+		const timer = setTimeout(
+			() => {
+				if (this.#held.get(to) !== held) return;
+				if (Date.now() < retryAtMs) this.#armHeldTimer(to, held);
+				else this.deliverHeld(to);
+			},
+			Math.min(Math.max(0, retryAtMs - Date.now()), MAX_TIMER_DELAY_MS),
+		);
+		timer.unref?.();
+		held.timer = timer;
+	}
+
+	#dropHeld(agentId: string): void {
+		const held = this.#held.get(agentId);
+		if (!held) return;
+		this.#held.delete(agentId);
+		clearTimeout(held.timer);
+		logger.debug("IrcBus: held messages of an agent killed or gone dropped", {
+			to: agentId,
+			count: held.messages.length,
+		});
+	}
+
+	/**
+	 * Delivers a held message again, as {@link send} delivers it, and records its marks again: forgetting the parked
+	 * recipient dropped them.
+	 */
+	async #redeliver(message: IrcMessage): Promise<void> {
+		const flight: InFlightSend = { from: message.from, to: message.to, fromForgotten: false, toForgotten: false };
+		this.#inFlight.add(flight);
+		let receipt: IrcDeliveryReceipt;
+		try {
+			receipt = await this.#deliver(message, flight);
+		} catch (error) {
+			receipt = { to: message.to, outcome: "failed", error: error instanceof Error ? error.message : String(error) };
+		} finally {
+			this.#inFlight.delete(flight);
+		}
+		if (receipt.outcome === "failed") {
+			logger.warn("IrcBus: a held message could not be delivered again", {
+				from: message.from,
+				to: message.to,
+				id: message.id,
+				error: receipt.error,
+			});
+			return;
+		}
+		// As a send records them: an agent forgotten during the delivery records nothing unless its sent marks are held.
+		if (flight.fromForgotten && !this.#keepsSentMarks(message.from)) return;
+		const recipientForgotten = flight.toForgotten && !isLive(this.#registry.get(flight.to));
+		if (recipientForgotten && !this.#keepsSentMarks(message.from)) return;
+		const mark: SendMark = { ts: message.ts, seq: ++this.#sendSeq };
+		if (message.progress) {
+			this.#record(this.#lastProgress, message.from, receipt.to, mark);
+			return;
+		}
+		this.#record(this.#lastSent, message.from, receipt.to, mark);
+		if (!recipientForgotten && !message.broadcast && !message.wakeRelay) {
+			this.#record(this.#lastDirect, message.from, receipt.to, mark);
+		}
 	}
 
 	/**

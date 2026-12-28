@@ -47,6 +47,24 @@ export function discardRecordReceipts(records: readonly AgentMessage[], error: E
 	for (const record of records) (record as CommittableAsideMessage)[ASIDE_MESSAGE_DISCARD]?.(error);
 }
 
+/** The message {@link IrcBridge.deliver} built `record` from, addressed to `to`; undefined for any other record. */
+function incomingMessage(record: AgentMessage, to: string): IrcMessage | undefined {
+	if (record.role !== "custom" || record.customType !== "irc:incoming" || !isRecord(record.details)) return undefined;
+	const { id, from, message, replyTo, wakeRelay, broadcast, progress } = record.details;
+	if (typeof id !== "string" || typeof from !== "string" || typeof message !== "string") return undefined;
+	return {
+		id,
+		from,
+		to,
+		body: message,
+		ts: record.timestamp,
+		...(typeof replyTo === "string" ? { replyTo } : {}),
+		...(wakeRelay === true ? { wakeRelay: true } : {}),
+		...(broadcast === true ? { broadcast: true } : {}),
+		...(progress === true ? { progress: true } : {}),
+	};
+}
+
 /** Owns incoming IRC queues and the session's non-interrupting aside queue. */
 export class IrcBridge {
 	/** Tracks parent IRC steers by object identity without trusting prompt text or publication on receipt. */
@@ -209,6 +227,25 @@ export class IrcBridge {
 		const records = this.#deferredWakes;
 		this.#deferredWakes = [];
 		return records;
+	}
+
+	/**
+	 * Takes every queued message `deliver` built a record from, wake-parked ones first, then interrupts, then asides
+	 * (the order the stranded-aside resume takes them in), each as the message it was delivered as, addressed to
+	 * `agentId`; every other record stays queued. For the bus to deliver them again (`IrcBusApi.holdUndelivered`).
+	 */
+	takeIncomingMessages(agentId: string): IrcMessage[] {
+		const messages: IrcMessage[] = [];
+		const take = (records: AgentMessage[]): AgentMessage[] =>
+			records.filter(record => {
+				const message = incomingMessage(record, agentId);
+				if (message) messages.push(message);
+				return message === undefined;
+			});
+		this.#deferredWakes = take(this.#deferredWakes);
+		this.#interrupts = take(this.#interrupts);
+		this.#asides = take(this.#asides);
+		return messages;
 	}
 
 	/** Surfaces and consumes every queued incoming record before automatic injection; with

@@ -15,6 +15,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { executeSend } from "@oh-my-pi/pi-coding-agent/irc/messaging";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
@@ -270,9 +271,17 @@ async function waitForFinished(expected: number): Promise<void> {
 	}
 }
 
+/** The bus on this thread, which every subagent's messages go through (`task.workerThreads: 0`). */
+function bus(): IrcBus {
+	const installed = IrcBus.global();
+	if (!(installed instanceof IrcBus)) throw new Error("the IRC bus on this thread is a worker's proxy");
+	return installed;
+}
+
 /**
- * Polls until every subagent is settled (parked with its session let go, or idle in `live`) or `waitMs` passed;
- * returns how many are not.
+ * Polls until every subagent is settled (parked with its session let go, or idle in `live`) and no message waits to
+ * reach one (a delivery reviving a parked one, or one the bus holds for later), or `waitMs` passed; returns how many
+ * subagents are not settled.
  */
 async function waitForPark(waitMs: number): Promise<number> {
 	const deadline = Date.now() + waitMs;
@@ -281,7 +290,7 @@ async function waitForPark(waitMs: number): Promise<number> {
 		const unsettled = subagentRefs().filter(ref =>
 			scenario === "live" ? ref.status !== "idle" : ref.status !== "parked" || ref.session !== null,
 		).length;
-		if (unsettled === 0 || Date.now() > deadline) return unsettled;
+		if ((unsettled === 0 && !bus().hasPendingDeliveries()) || Date.now() > deadline) return unsettled;
 		await Bun.sleep(50);
 	}
 }
@@ -380,9 +389,13 @@ async function send(from: string, ids: readonly string[], message: string): Prom
 	return results.filter(result => result.isError);
 }
 
+/** In `cooldown-peer`: the subagents a message reached while their wake turn ran, which each owe it an answer. */
+const queuedTo: string[] = [];
+
 /**
  * The `cooldown` scenarios: cools the stub model with no set end (the stub counts what lands meanwhile), sends the
- * messages, waits for every wake turn to end on its route stop, and clears the cooldown.
+ * messages, waits for every wake turn to end on its route stop, and clears the cooldown; then waits until each
+ * message the bus held through the cooldown is delivered and answered.
  */
 async function cooldown(ids: readonly string[]): Promise<void> {
 	const parentId = session.getAgentId() ?? "main";
@@ -418,6 +431,12 @@ async function cooldown(ids: readonly string[]): Promise<void> {
 		modelRegistry.clearSuppressedSelectors();
 		await stubControl("cooling=0");
 	}
+	if (peer && together) queuedTo.push(...to);
+	// The cleared cooldown sends what the bus held: each subagent that held a message revives and answers it, and
+	// its answer may revive the sender.
+	await waitUntil("the held messages' delivery", () => !bus().hasPendingDeliveries());
+	await Bun.sleep(1_000);
+	await waitUntil("the answers after the cooldown", () => noSubagentRunning() && !bus().hasPendingDeliveries());
 }
 
 /**
@@ -521,5 +540,5 @@ await session.dispose();
 authStorage.close();
 
 process.stdout.write(
-	`${JSON.stringify({ batches, idleTtlMs, spawns, scenario, warmIntervalMs, reviveCycles: REVIVE_CYCLES, readings })}\n`,
+	`${JSON.stringify({ batches, idleTtlMs, spawns, scenario, warmIntervalMs, reviveCycles: REVIVE_CYCLES, queuedTo, readings })}\n`,
 );

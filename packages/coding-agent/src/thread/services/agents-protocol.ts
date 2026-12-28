@@ -120,4 +120,6 @@ export type IrcBusProtocol = {
 	forgetAgent: RpcMethod<[agentId: string], void>;
 	/** Returns a sync release, which main also runs if the worker dies first. */
 	holdSentMarks: RpcMethod<[agentId: string], () => void>;
+	holdUndelivered: RpcMethod<[to: string, messages: IrcMessage[], retryAtMs?: number], void>;
+	deliverHeld: RpcMethod<[to: string], void>;
 };

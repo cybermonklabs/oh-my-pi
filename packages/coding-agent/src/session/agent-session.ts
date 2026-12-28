@@ -225,6 +225,7 @@ import { GoalRuntime } from "../goals/runtime";
 import type { GoalModeState, GoalTokenUsage } from "../goals/state";
 import type { HindsightSessionState } from "../hindsight/state";
 import { InternalUrlRouter, type LocalProtocolOptions } from "../internal-urls";
+import { IrcBus } from "../irc/bus";
 import { type ChainJudge, hasNativeJudge, journalJudgmentUsage, resolveJudge, sharedJudgmentCache } from "../judgment";
 import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
 import type { JobWidgetEntry } from "@oh-my-pi/pi-tui/tools/job-widget";
@@ -2594,8 +2595,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// non-streaming session, so without this guard it would wake/fold into the still-old context
 			// and race the transition's own reset — same rationale as #drainStrandedQueuedMessages.
 			if (this.#unsubscribeAgent === undefined) return;
-			// The last run ended on a route stop: a wake now would end on it again (see #routeStopped).
-			if (this.#routeStopped) return;
+			// The last run ended on a route stop: a wake now would end on it again (see #routeStopped). The bus
+			// keeps a subagent's IRC messages until the stop can have ended, so it parks meanwhile.
+			if (this.#routeStopped) {
+				this.#returnStrandedIrcToBus();
+				return;
+			}
 			// An ACP client that defers agent-initiated turns owns the turn lifecycle: with no client
 			// prompt in flight it can neither show nor cancel a turn started here, and ACP v1 cannot
 			// represent one after its client turn ended. Leave the records queued, as the aside branches
@@ -2611,6 +2616,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		} finally {
 			custody.release();
 		}
+	}
+
+	/**
+	 * After a route stop, hands the IRC messages still queued here back to the bus with the stop's end (a
+	 * `model_cooldown`'s `retryAtMs`), which delivers them again, in order, once that end passes, when a thread clears
+	 * its cooldowns, or once a run of this agent finds a route ({@link IrcBus.holdUndelivered}). This session then
+	 * owes them no turn ({@link ircWakesPending}), so the lifecycle parks it during the cooldown instead of holding its
+	 * conversation live, and a revive answers them. Only a subagent's: the main session never parks, and its records
+	 * wait for the next prompt. Under a wake hold the hold's release resumes them first.
+	 */
+	#returnStrandedIrcToBus(): void {
+		const agentId = this.#agentId;
+		if (agentId === undefined || this.#agentKind !== "sub" || this.#ircWakeHolds > 0) return;
+		// The bus delivers through the process's registry: an agent it does not know keeps its records here.
+		if (AgentRegistry.global().get(agentId) === undefined) return;
+		const messages = this.#irc.takeIncomingMessages(agentId);
+		if (messages.length === 0) return;
+		const stop = this.#lastRouteStop;
+		IrcBus.global().holdUndelivered(agentId, messages, stop?.code === "model_cooldown" ? stop.retryAtMs : undefined);
+		this.#notifyIrcWakeHolds();
 	}
 
 	/**
@@ -6420,6 +6445,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (event.stop) {
 				this.#lastRouteStop = event.stop;
 				this.#lastRouteStopRun = this.#runCount;
+			} else if (
+				this.#agentId !== undefined &&
+				this.#agentKind === "sub" &&
+				event.messages.some(
+					message =>
+						message.role === "assistant" && message.stopReason !== "error" && message.stopReason !== "aborted",
+				)
+			) {
+				// A route answered this agent: what the bus keeps for it after an earlier stop can be answered too.
+				IrcBus.deliverHeld(this.#agentId);
 			}
 			if (this.#drainedAsideRun && !this.agent.state.isStreaming) this.#clearDrainedAsideRun(this.#drainedAsideRun);
 		}

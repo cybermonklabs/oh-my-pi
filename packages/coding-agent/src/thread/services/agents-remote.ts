@@ -442,4 +442,12 @@ export class RemoteIrcBus implements IrcBusApi {
 	holdSentMarks(agentId: string): () => void {
 		return this.#remote.callSync("holdSentMarks", agentId);
 	}
+
+	holdUndelivered(to: string, messages: IrcMessage[], retryAtMs?: number): void {
+		this.#remote.notify("holdUndelivered", to, messages, retryAtMs);
+	}
+
+	deliverHeld(to: string): void {
+		this.#remote.notify("deliverHeld", to);
+	}
 }

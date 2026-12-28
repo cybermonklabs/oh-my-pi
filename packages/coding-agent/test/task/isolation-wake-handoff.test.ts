@@ -1,7 +1,8 @@
 /**
  * `runIsolatedSubprocess` hands the run's IRC wake hold to a caller that takes it over
  * (`ExecutorOptions.deferIrcWakeRelease`, as `runStructuredSubagent` does) and releases nothing itself, so held peer
- * messages wake the agent only once that caller has merged the run's changes. This test runs the real runner;
+ * messages wake the agent only once that caller has merged the run's changes. With no such caller it releases the
+ * hold itself at its end, also when its workspace cleanup throws. This test runs the real runner;
  * `structured-subagent.test.ts` covers the caller with the runner mocked.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
@@ -98,5 +99,49 @@ describe("isolated run's IRC wake hold", () => {
 		events.push("merge");
 		handedOver?.();
 		expect(events).toEqual(["handed over", "merge", "wakes released"]);
+	});
+
+	it("is released when the run's own workspace cleanup throws", async () => {
+		// If this regresses, a cleanup that rejects (`cleanupIsolation`'s `fs.rm`, on a directory the run left read-only)
+		// skips the release: the agent keeps its held peer messages for good, owes them a turn, and never parks.
+		const id = "WakeCleanupThrow";
+		const artifactsDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-isolation-wake-"));
+		tempRoots.push(artifactsDir);
+		const events: string[] = [];
+		vi.spyOn(worktreeModule, "ensureIsolation").mockResolvedValue({
+			mergedDir: "/repo/isolated",
+			backend: natives.IsoBackendKind.Rcopy,
+			fellBack: false,
+			fallbackReason: null,
+		});
+		vi.spyOn(worktreeModule, "captureIsolationBaseline").mockResolvedValue(BASELINE);
+		vi.spyOn(worktreeModule, "cleanupIsolation").mockRejectedValue(
+			Object.assign(new Error("EACCES: permission denied, rmdir '/repo/isolated/locked'"), { code: "EACCES" }),
+		);
+		vi.spyOn(worktreeModule, "captureDeltaPatch").mockResolvedValue({ rootPatch: "", nestedPatches: [] });
+		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+			options.deferIrcWakeRelease?.(() => events.push("wakes released"));
+			return result(options.id);
+		});
+
+		const run = runIsolatedSubprocess({
+			baseOptions: {
+				cwd: "/repo",
+				agent: { name: "task", description: "Task agent", systemPrompt: "test", source: "bundled" },
+				task: "Do work",
+				index: 0,
+				id,
+				keepAlive: false,
+			},
+			context: { repoRoot: "/repo" },
+			openWorkspace: nativeWorkspace(undefined),
+			agentId: id,
+			mergeMode: "patch",
+			artifactsDir,
+			buildFailureResult: error => ({ ...result(id), exitCode: 1, error: String(error) }),
+		});
+
+		await expect(run).rejects.toThrow("EACCES");
+		expect(events).toEqual(["wakes released"]);
 	});
 });
