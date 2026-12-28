@@ -15,7 +15,7 @@ const CAPABILITIES = [
 	"module-wrapper",
 	"plain-load",
 	"call-site",
-	"resolve-origin",
+	"owned-load",
 	"plain-record",
 	"key-split",
 	"mixed-form",
@@ -24,7 +24,7 @@ const CAPABILITIES = [
 ];
 
 /** The capabilities whose absence each has a refusal case here. */
-const REFUSED = ["plain-record", "key-split", "mixed-form", "commonjs-answer", "own-hooks"] as const;
+const REFUSED = ["owned-load", "plain-record", "key-split", "mixed-form", "commonjs-answer", "own-hooks"] as const;
 
 const DESCRIBE = "bun:loader capability refusals";
 const INVENTORY = "inventories every refusal of a missing capability";

@@ -3,11 +3,11 @@
 
 /**
  * The extension loader's one binding of `bun:loader`, the builtin of Oh My Pi's own Bun build that serves an
- * extension load's modules from the load's tables. Only `legacy-pi-compat.ts` imports this module.
+ * extension load's modules from the load's tables.
  */
 import type * as BunLoader from "bun:loader";
 
-export type { Contents, ImportSite, LoadTable, Resolved, ResolveMode, TableAnswer } from "bun:loader";
+export type { Contents, ImportSite, Loader, LoadTable, OwnedLoad, OwnedStep, Resolved, ResolveMode, TableAnswer } from "bun:loader";
 
 /** Every capability of `bun:loader` that the extension loader needs. */
 const REQUIRED_CAPABILITIES = [
@@ -18,7 +18,7 @@ const REQUIRED_CAPABILITIES = [
 	"module-wrapper",
 	"plain-load",
 	"call-site",
-	"resolve-origin",
+	"owned-load",
 	"plain-record",
 	"key-split",
 	"mixed-form",

@@ -13,7 +13,7 @@ const CAPABILITIES = [
 	"module-wrapper",
 	"plain-load",
 	"call-site",
-	"resolve-origin",
+	"owned-load",
 	"plain-record",
 	"key-split",
 	"mixed-form",

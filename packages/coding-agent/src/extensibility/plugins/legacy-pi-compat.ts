@@ -37,11 +37,14 @@ import {
 	type ImportSite,
 	type LoadTable,
 	nativeOnlyResolveHook,
+	type OwnedLoad,
+	type OwnedStep,
 	ownHook,
 	type Resolved,
 	type ResolveMode,
 	type TableAnswer,
 } from "./bun-loader";
+import { compileCommonJsBody } from "./native-compile";
 import {
 	parseFirstWinsJsonc,
 	STARTUP_COMPILER_OPTIONS,
@@ -5477,10 +5480,12 @@ function getCommonJsRequirePrototype(nativeRequire: NodeJS.Require): object {
 }
 
 // Captured once, when this module initializes, so that no later change of
-// these globals reaches `mintNativeImportMeta` or `setNativeImportMetaRequire`.
+// these globals reaches `mintNativeImportMeta`, `setNativeImportMetaRequire`
+// or the body that `evaluateGraphCommonJs` binds.
 const promiseThen = Promise.prototype.then;
 const peekPromise = Bun.peek;
 const peekStatus = Bun.peek.status;
+const functionBind = Function.prototype.bind;
 /**
  * Bun's own setter of `require` on the prototype that every `ImportMeta` of
  * this global shares, found through this module's own `import.meta`. Bun keeps
@@ -5577,13 +5582,96 @@ function mintNativeImportMeta(contextKey: string, metaGraphRequire: NodeJS.Requi
  * value. A failure before the body runs, in a rebuild's read or in compiling
  * the body, is not kept: Bun reads and parses the file again on the next reach.
  */
-function evaluateGraphCommonJs(modulePath: string, owner: LegacyPiLoad, imported = false): unknown {
+function evaluateGraphCommonJs(
+	modulePath: string,
+	owner: LegacyPiLoad,
+	imported = false,
+	attribution?: OwnedLoad,
+): unknown {
 	const context = owner.commonJs;
 	const cached = context.cache.get(modulePath);
-	if (cached) return cached.exports;
+	if (cached) {
+		if (!attribution) return cached.exports;
+		const result = attribution.cachedCommonJS(cached);
+		publishGraphCommonJsRecord(owner, modulePath);
+		return result;
+	}
 	if (context.rejected.has(modulePath)) throw context.rejected.get(modulePath);
 	const metadata = context.modules.get(modulePath);
 	if (!metadata) throw new Error(`Missing graph-owned CommonJS definition: ${loadRecordKey(owner, modulePath)}`);
+	if (attribution) {
+		const loader = bunLoader();
+		let bodyEntered = false;
+		let compilingLoader = getLoader(metadata.targetPath);
+		const compileGraph = (module: NodeJS.Module): (() => void) => {
+			const filename = metadata.targetPath;
+			const dirname = path.dirname(filename);
+			const source = readSourceSync(filename);
+			const nativeRequire = createRequire(filename);
+			const ownedRequire = graphRequireCall(createRequire(metadata.key), owner);
+			const graphRequire = requireOfNativeLayout(
+				nativeRequire,
+				ownedRequire,
+				getCommonJsRequirePrototype(nativeRequire),
+			);
+			const compiled = compileCommonJsBody({
+				key: metadata.key,
+				source,
+				loader: compilingLoader,
+				wrapper: loader.moduleWrapper(),
+			});
+			if (compiled.text === null) throw new Error(`Missing native CommonJS text identity: ${metadata.key}`);
+			recordLoadText(owner, metadata.key, compiled.text, source, compilingLoader);
+			module.filename = filename;
+			module.id = filename;
+			module.path = dirname;
+			module.require = graphRequire;
+			context.cache.set(modulePath, module);
+			context.evaluating.add(modulePath);
+			bodyEntered = true;
+			const exports = module.exports;
+			// A bound function adds no frame to a stack trace, where a wrapper that
+			// calls the body would add one to every require.
+			if (compiled.argumentCount === 6) {
+				const meta = mintNativeImportMeta(metadata.key, requireOfNativeLayout(nativeRequire, ownedRequire));
+				return Reflect.apply(functionBind, compiled.fn, [
+					exports,
+					exports,
+					graphRequire,
+					module,
+					filename,
+					dirname,
+					meta,
+				]);
+			}
+			return Reflect.apply(functionBind, compiled.fn, [exports, exports, graphRequire, module, filename, dirname]);
+		};
+		const listed = bunRequireCacheOf()[metadata.key];
+		try {
+			if (isUnloadedRequireRecord(listed)) return attribution.firstCommonJS(listed, compileGraph(listed));
+			return attribution.requireUnderKey(metadata.key, (type, referrer): OwnedStep => {
+				const step = loader.requireStep(modulePath, type, referrer);
+				if (type !== undefined || "decision" in step || "handler" in step) return step;
+				return {
+					loader: step.loader,
+					evaluate: module => {
+						compilingLoader = step.loader as JavaScriptLoader;
+						return compileGraph(module);
+					},
+				};
+			});
+		} catch (error) {
+			// The body runs inside Bun's call of the bound function, so its throw
+			// first reaches code of this module here.
+			if (bodyEntered) context.cache.delete(modulePath);
+			throw error;
+		} finally {
+			if (bodyEntered) {
+				context.evaluating.delete(modulePath);
+				delete metadata.definition;
+			}
+		}
+	}
 	let { definition } = metadata;
 	if (!definition) {
 		const targetPath = metadata.targetPath;
@@ -5744,15 +5832,11 @@ function requireOwned(
 	specifier: string,
 	rest: readonly unknown[],
 ): unknown {
-	const loadKey = (key: string): unknown => {
+	const loadKey = (key: string, attribution: OwnedLoad): unknown => {
 		const { sourcePath, rank } = splitLoadKey(key);
 		const owner = rank === null ? undefined : legacyPiLoads.get(rank);
-		if (!owner?.graph.commonJs.has(sourcePath)) return requireUnderKeyOf(key, sourcePath, owner);
-		const moduleExports = evaluateGraphCommonJs(sourcePath, owner);
-		// An owned require reaches no load table, so it publishes the record
-		// itself, and bun:loader's `requireWithOwner` keeps that module there.
-		publishGraphCommonJsRecord(owner, sourcePath);
-		return moduleExports;
+		if (!owner?.graph.commonJs.has(sourcePath)) return requireUnderKeyOf(key, sourcePath, owner, attribution);
+		return evaluateGraphCommonJs(sourcePath, owner, false, attribution);
 	};
 	return Reflect.apply(bunLoader().requireWithOwner, undefined, [
 		load.ownerKey,
@@ -5763,34 +5847,25 @@ function requireOwned(
 	]);
 }
 
-/**
- * Bun's own `require` of `sourcePath`, served under `key` from the step that
- * Bun's `require` of the path takes next, with no second resolution: a user
- * hook's decision or Bun's loader through `requireUnderKey`, which serves the
- * key's ES record when it exists; a `Module._extensions` handler that user code
- * assigned is called on a record of the key, unless that ES record exists,
- * since Bun's `require` returns it before it reads the extension registry.
- * An ES graph file of `owner` uses {@link esModuleAnswer}'s text, including
- * the pending walk snapshot, so its owned require and imports get one record.
- */
-function requireUnderKeyOf(key: string, sourcePath: string, owner: LegacyPiLoad | undefined): unknown {
+/** Typed requests and hook/handler steps keep Bun's selection; only untyped loader steps may use graph ES text. */
+function requireUnderKeyOf(
+	key: string,
+	sourcePath: string,
+	owner: LegacyPiLoad | undefined,
+	attribution: OwnedLoad,
+): unknown {
 	const loader = bunLoader();
-	const step = loader.requireStep(sourcePath);
-	if ("decision" in step) return loader.requireUnderKey(key, { decision: step.decision });
-	if ("loader" in step) {
+	return attribution.requireUnderKey(key, (type, referrer): OwnedStep => {
+		const step = loader.requireStep(sourcePath, type, referrer);
+		if (type !== undefined || "decision" in step || "handler" in step) return step;
 		const answer =
 			owner?.graph.modules.has(sourcePath) &&
 			!owner.graph.commonJs.has(sourcePath) &&
 			!isEsModuleRecord(bunRequireCacheOf()[key])
 				? esModuleAnswer(sourcePath, pendingGraphSources.get(key))
 				: null;
-		return loader.requireUnderKey(key, answer ? { decision: answer } : { loader: step.loader });
-	}
-	if (isEsModuleRecord(bunRequireCacheOf()[key]))
-		return loader.requireUnderKey(key, { loader: getLoader(sourcePath) });
-	const record = loader.makeModuleRecord(key, null);
-	Reflect.apply(step.handler, record, [record, sourcePath]);
-	return record.exports;
+		return answer ? { decision: answer } : step;
+	});
 }
 
 /** Only the actual builtin value is adapted; lookalike user objects pass through. */
