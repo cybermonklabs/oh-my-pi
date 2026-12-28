@@ -43,7 +43,7 @@ import { InternalUrlRouter } from "../../internal-urls/router";
 import { EventBus } from "../../utils/event-bus";
 import * as TypeBox from "../legacy-typebox";
 import { resolveExtensionDirectory } from "./directory-resolution";
-import { installLegacyPiSpecifierShim, loadLegacyPiModule } from "../plugins/legacy-pi-compat";
+import { installLegacyPiSpecifierShim, loadLegacyPiModuleWithSource } from "../plugins/legacy-pi-compat";
 import { getEnabledPlugins, resolvePluginExtensionPaths } from "../plugins/loader";
 
 import { resolvePath, withHostGuard } from "../utils";
@@ -539,18 +539,6 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 }
 
 /**
- * Hash the module before import. Prepared factories keep this value, so rebinding cannot accidentally name bytes
- * that changed on disk after the code was loaded. Inline factories have no module file.
- */
-async function extensionModuleHash(resolvedPath: string): Promise<string | undefined> {
-	try {
-		return new Bun.CryptoHasher("sha256").update(await Bun.file(resolvedPath).bytes()).digest("hex");
-	} catch {
-		return undefined;
-	}
-}
-
-/**
  * Create an Extension object with empty collections.
  */
 function createExtension(extensionPath: string, resolvedPath: string): Extension {
@@ -609,9 +597,8 @@ export async function importExtensionModule(
 	const { path: extensionPath, scope } = toExtensionPathEntry(input);
 	const resolvedPath = resolvePath(extensionPath, cwd);
 	try {
-		const moduleHash = await extensionModuleHash(resolvedPath);
-		const module = (await withHostGuard(() => loadLegacyPiModule(resolvedPath))) as LoadedExtensionModule;
-		const factory = getExtensionFactory(module);
+		const { module, entrySource } = await withHostGuard(() => loadLegacyPiModuleWithSource(resolvedPath));
+		const factory = getExtensionFactory(module as LoadedExtensionModule);
 
 		if (typeof factory !== "function") {
 			return {
@@ -623,6 +610,10 @@ export async function importExtensionModule(
 			};
 		}
 
+		// Hash the source the import read, not a second read of the file: prepared factories keep this value, so
+		// rebinding cannot name bytes that changed on disk after the code was loaded. Inline factories have no file.
+		const moduleHash =
+			entrySource === undefined ? undefined : new Bun.CryptoHasher("sha256").update(entrySource).digest("hex");
 		return { path: extensionPath, scope, factory, resolvedPath, moduleHash, error: null };
 	} catch (err) {
 		const message = err instanceof Error ? err.message : String(err);
