@@ -14,6 +14,7 @@
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { parseTitleSlotFromContent } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import { collectSubSessions } from "@oh-my-pi/pi-coding-agent/session/sub-sessions";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
 import {
@@ -182,23 +183,29 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					expect(child.getHeader()?.cwd).toBe(cwd);
 				}
 				const original = (await db.row(childFile))?.content;
+				if (original === undefined) throw new Error("the child journal is not stored");
 
-				// The same lease loss can start the child's follow before the parent finishes flushing. Hold the
-				// parent's artifact copy open after its real writer has stored the child, so the follow still waits.
+				// The same lease loss can start the child's follow before the parent finishes flushing. The copy
+				// stages the child journal and publishes it as one whole write, so a destination another writer
+				// took is refused instead of overwritten (`copyTranscriptIfSize`, session-transcript-tree.ts); it
+				// opens no truncating writer. Hold that publication after it has stored the child, so the follow,
+				// which waits for the parent's artifact copy, still waits.
 				const copyStored = Promise.withResolvers<string>();
 				const finishCopy = Promise.withResolvers<void>();
-				const openWriter = storage.openWriter.bind(storage);
-				storage.openWriter = (file, options) => {
-					const writer = openWriter(file, options);
-					if (file !== childFile && path.basename(file) === "Worker.jsonl" && options?.flags === "w") {
-						const close = writer.close.bind(writer);
-						writer.close = async () => {
-							await close();
-							copyStored.resolve(file);
-							await finishCopy.promise;
-						};
-					}
-					return writer;
+				const holdCopy = async (file: string): Promise<void> => {
+					if (file === childFile || path.basename(file) !== "Worker.jsonl") return;
+					copyStored.resolve(file);
+					await finishCopy.promise;
+				};
+				const writeLinesAtomic = storage.writeLinesAtomic.bind(storage);
+				storage.writeLinesAtomic = async (file, lines, atomic) => {
+					await writeLinesAtomic(file, lines, atomic);
+					await holdCopy(file);
+				};
+				const writeTextAtomic = storage.writeTextAtomic.bind(storage);
+				storage.writeTextAtomic = async (file, content, atomic) => {
+					await writeTextAtomic(file, content, atomic);
+					await holdCopy(file);
 				};
 				parent.appendMessage(userTurn("parent's turn after losing the lease"));
 				const parentFlushed = parent.flush();
@@ -219,6 +226,19 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				expect(child.getSessionFile()).toBe(childFile);
 				const copied = await db.row(target);
 				if (!copied) throw new Error("the parent did not copy the child journal");
+				// The gate above holds every whole write of a `Worker.jsonl` key other than the child's own, so
+				// say which one it held: this child journal, not an empty mark for a journal the copy could not
+				// take and not a body that grew a record of its own. One record is left out, the head's title
+				// slot, removed the way production removes it: the store overlays the first
+				// SESSION_TITLE_SLOT_BYTES bytes of a read (`titledBytes`, indexed-session-storage.ts) and the
+				// loader drops the first line when it parses as a slot (`splitTitleSlot`, session-loader.ts).
+				// The copy's read through the store lays the title the store holds now over the head, so that
+				// record alone may differ; everything after it is compared whole, a stray title slot included.
+				const pastHeadSlot = (text: string): string => {
+					expect(parseTitleSlotFromContent(text)).toBeDefined();
+					return text.slice(text.indexOf("\n") + 1);
+				};
+				expect(pastHeadSlot(copied.content)).toBe(pastHeadSlot(original));
 				const other = await db.open({ claims: false });
 				let expectedId = childId;
 				let expectedTime = creationTime;

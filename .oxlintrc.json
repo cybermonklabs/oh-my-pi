@@ -3,6 +3,7 @@
 	"categories": {
 		"correctness": "warn"
 	},
+	"jsPlugins": ["./scripts/oxlint/omp-plugin.mjs"],
 	"rules": {
 		"eslint/prefer-const": "error",
 		"eslint/no-unused-vars": [
@@ -53,6 +54,7 @@
 		"packages/stats/test/**",
 		"packages/snapcompact/research/**",
 		"packages/coding-agent/src/export/html/**",
+		"scripts/oxlint/fixtures/**",
 		"**/*.js",
 		"**/*.mjs",
 		"**/*.cjs",
