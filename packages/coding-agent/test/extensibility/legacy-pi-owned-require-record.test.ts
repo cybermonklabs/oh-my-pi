@@ -9,9 +9,15 @@
  * record, which belongs to that file: code that no load owns still gets the selected load's record by its later import
  * and `require`, as by its earlier ones.
  *
- * Each fixture has a graph CommonJS file `c.cjs` of load X whose `read()` requires `b.ts` by a computed specifier, and
- * an `imp()` of x.ts that imports it by a computed specifier, so that b.ts is outside X's graph. Load A holds b.ts,
- * and load T, held in flight at its top-level await, tags it. Each evaluation of b.ts logs the key it runs under.
+ * The `writePackage` fixture has a graph CommonJS file `c.cjs` of load X whose `read()` requires `b.ts` by a computed
+ * specifier, and an `imp()` of x.ts that imports it by a computed specifier, so that b.ts is outside X's graph. With
+ * `withLoads`, load A holds b.ts, and load T, held in flight at its top-level await, tags it. Each evaluation of b.ts
+ * logs the key it runs under.
+ *
+ * The `writeCommonJsImportPackage` fixture instead puts the computed `import()` of `b.mjs` or `b.cjs` in an `imp()` of
+ * c.cjs, so the import runs in a body that Bun's CommonJS compiler numbered under c.cjs's key in X. It has no load T.
+ * Its native twin runs the same steps on the same files with no loader, in a child process that has no fixture state,
+ * so b counts its runs in a log of its own.
  */
 import { afterAll, describe, expect, it } from "bun:test";
 import assert from "node:assert/strict";
@@ -158,6 +164,45 @@ function keyQueries(file: string): string[] {
 		.sort();
 }
 
+/** What native Bun, with no loader, gives for `script` run in `dir`: the line it prints, parsed. */
+async function nativeTwin(dir: string, script: string): Promise<unknown> {
+	const child = Bun.spawn([process.execPath, "-e", script], { cwd: dir, stdout: "pipe", stderr: "pipe" });
+	const [out, err, code] = await Promise.all([
+		new Response(child.stdout).text(),
+		new Response(child.stderr).text(),
+		child.exited,
+	]);
+	const line = out.split("\n").find(entry => entry.startsWith("OK "));
+	if (!line) throw new Error(`native twin exited ${code} with no outcome:\n${out}\n${err.slice(0, 2000)}`);
+	return JSON.parse(line.slice("OK ".length));
+}
+
+const RUNS = "omp-owned-require-record-runs";
+
+/** A package whose c.cjs, a graph file of load X, imports b.<ext> by a computed specifier, and whose load A holds it. */
+async function writeCommonJsImportPackage(ext: "mjs" | "cjs"): Promise<string> {
+	const dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "omp-owned-require-record-")));
+	tempRoots.push(dir);
+	const files: Record<string, string> = {
+		"package.json": JSON.stringify({ name: "owned-require-record", type: "module" }),
+		[`b.${ext}`]: [
+			`(globalThis[Symbol.for(${JSON.stringify(RUNS)})] ??= []).push(${JSON.stringify(dir)});`,
+			ext === "mjs" ? "export const obj = {};" : "exports.obj = {};",
+		].join("\n"),
+		"c.cjs": `exports.imp = () => import(["./b", ${JSON.stringify(ext)}].join("."));\n`,
+		"a.mjs": `import * as b from "./b.${ext}";\nexport { b };\n`,
+		"x.mjs": 'import c from "./c.cjs";\nexport const imp = () => c.imp();\n',
+	};
+	for (const [rel, text] of Object.entries(files)) await fs.writeFile(path.join(dir, rel), text, "utf8");
+	return dir;
+}
+
+/** How often the b file of `dir` ran in this process. */
+function runsOf(dir: string): number {
+	const log: unknown = Reflect.get(globalThis, Symbol.for(RUNS));
+	return Array.isArray(log) ? log.filter(entry => entry === dir).length : 0;
+}
+
 describe("an owned require whose target is outside its load's graph", () => {
 	it("gets, after a require of the plain path from code that no load owns, that require's record, T's while T is in flight and tags the file, and makes no record and evaluates the file no more", async () => {
 		const dir = await writePackage(true);
@@ -280,4 +325,55 @@ describe("code that no load owns, after a load's own import of a file outside it
 			keys: ["?mtime", "?omp-context", "plain"],
 		});
 	});
+
+	for (const ext of ["mjs", "cjs"] as const) {
+		it(`keeps A's record of b.${ext} by its import and its require, before and after a computed import() in X's graph CommonJS file, which gets the plain-path record that native Bun gives it, and b.${ext} runs once more for it`, async () => {
+			const dir = await writeCommonJsImportPackage(ext);
+			const b = path.join(dir, `b.${ext}`);
+			const twin = await nativeTwin(
+				dir,
+				[
+					'const a = await import("./a.mjs");',
+					'const x = await import("./x.mjs");',
+					`const b = ${JSON.stringify(b)};`,
+					"const reaches = async () => ({ imported: (await import(b)).obj, required: require(b).obj });",
+					"const before = await reaches();",
+					"const own = (await x.imp()).obj;",
+					"const after = await reaches();",
+					"const outcome = {",
+					"	beforeIsA: before.imported === a.b.obj && before.required === a.b.obj,",
+					"	ownIsA: own === a.b.obj,",
+					"	ownIsPlain: own === require.cache[b]?.exports.obj,",
+					"	afterIsA: after.imported === a.b.obj && after.required === a.b.obj,",
+					`	runs: globalThis[Symbol.for(${JSON.stringify(RUNS)})].length,`,
+					"};",
+					'console.log("OK " + JSON.stringify(outcome));',
+				].join("\n"),
+			);
+			expect(twin).toEqual({ beforeIsA: true, ownIsA: true, ownIsPlain: true, afterIsA: true, runs: 1 });
+			assert(isRecord(twin));
+			const a = await loadLegacyPiModule(path.join(dir, "a.mjs"), { reload: false });
+			assert(isRecord(a));
+			const aObj = objOf(a.b);
+			const x = await loadLegacyPiModule(path.join(dir, "x.mjs"), { reload: false });
+			assert(isRecord(x) && typeof x.imp === "function");
+			const before = await hostReaches(b);
+			const own = objOf(await x.imp());
+			const after = await hostReaches(b);
+			const plain = hostRequire.cache[b];
+			expect<unknown>({
+				outcome: {
+					beforeIsA: before.imported === aObj && before.required === aObj,
+					ownIsA: own === aObj,
+					ownIsPlain: plain !== undefined && own === objOf(plain.exports),
+					afterIsA: after.imported === aObj && after.required === aObj,
+					runs: runsOf(dir),
+				},
+				keys: keyQueries(b),
+			}).toEqual({
+				outcome: { ...twin, ownIsA: false, runs: 2 },
+				keys: ["?omp-context", "plain"],
+			});
+		});
+	}
 });
