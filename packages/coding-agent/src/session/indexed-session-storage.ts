@@ -17,6 +17,7 @@ import {
 	type SessionStorageStat,
 	type SessionStorageWriter,
 	type SessionStorageWriteOptions,
+	withinReadBackDeadline,
 	type WriteTextAtomicOptions,
 } from "./session-storage";
 import { SESSION_TITLE_SLOT_BYTES } from "./session-entries";
@@ -2252,11 +2253,16 @@ export class IndexedSessionStorage implements SessionStorage {
 				// before a COMMIT that still lands (see SessionWriteOutcomeUnknownError).
 				if (!(error instanceof SessionWriteOutcomeUnknownError)) {
 					try {
-						if (await ready.isStored()) {
+						// Within the store's deadline for the read-back, past which the outcome is unknown.
+						if (await withinReadBackDeadline(path, err, () => ready.isStored())) {
 							this.#dropFrame(path, mtimeMs);
 							return;
 						}
-					} catch {
+					} catch (readError) {
+						if (readError instanceof SessionWriteOutcomeUnknownError) {
+							this.#failFrame(path, mtimeMs);
+							throw readError;
+						}
 						// Preserve the original write failure; verification was unavailable.
 					}
 				}

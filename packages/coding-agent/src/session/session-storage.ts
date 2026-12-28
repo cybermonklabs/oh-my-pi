@@ -272,6 +272,47 @@ export class SessionWriteOutcomeUnknownError extends Error {
 	}
 }
 
+/** The deadline (a `performance.now()` time) by which the read-back of a failed write must end, by its error. */
+const readBackDeadlines = new WeakMap<object, number>();
+
+/**
+ * Give the read-back of the write that failed with `error` the store's `deadline`, a `performance.now()` time: a store
+ * that waited for a lost write's transaction (see {@link SessionWriteOutcomeUnknownError}) bounds that wait and the
+ * read-back after it with one deadline.
+ */
+export function setReadBackDeadline(error: unknown, deadline: number): void {
+	if (typeof error === "object" && error !== null) readBackDeadlines.set(error, deadline);
+}
+
+/**
+ * Run `read`, a read-back of `path` after the write that failed with `error`, within the deadline the store gave it
+ * (see {@link setReadBackDeadline}). At that deadline the caller stops waiting, and the write's outcome is unknown:
+ * {@link SessionWriteOutcomeUnknownError}, with `error` as its cause, is thrown. The clock when the read's answer
+ * arrives decides, not which of the answer and the timer runs first: an answer that arrives at or past the deadline
+ * is as late. A write with no deadline reads as before.
+ */
+export async function withinReadBackDeadline<T>(path: string, error: unknown, read: () => Promise<T>): Promise<T> {
+	const deadline = typeof error === "object" && error !== null ? readBackDeadlines.get(error) : undefined;
+	if (deadline === undefined) return read();
+	const left = deadline - performance.now();
+	if (left <= 0) throw new SessionWriteOutcomeUnknownError(path, error);
+	const work = read().then(value => {
+		if (performance.now() >= deadline) throw new SessionWriteOutcomeUnknownError(path, error);
+		return value;
+	});
+	work.catch(() => undefined);
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const late = new Promise<never>((_, reject) => {
+		timer = setTimeout(() => reject(new SessionWriteOutcomeUnknownError(path, error)), left);
+		timer.unref?.();
+	});
+	try {
+		return await Promise.race([work, late]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
 /**
  * The two kinds of refused write. An outage (a full disk, a store that is down, busy or read-only for
  * now) ends when the store comes back, so a session waits for a write to land on the same store. A

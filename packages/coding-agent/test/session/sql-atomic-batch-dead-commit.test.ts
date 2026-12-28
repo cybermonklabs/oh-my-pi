@@ -175,6 +175,18 @@ abstract class CommitHold {
 	poolTaken = 0;
 	/** How many statements naming the session the store's client sent after the lost answer, while held. */
 	storeSentWhileHeld = 0;
+	/** Those statements, each with when it was sent, in ms after the lost answer. */
+	readonly sentWhileHeldQueries: string[] = [];
+	/** Each statement the store's client got an answer to after the lost answer while held, up to its first `;`. */
+	readonly observedSql: string[] = [];
+	/** How long {@link occupyPool} keeps the pool's connections, from when it took them. */
+	poolHoldMs = STORE_WAIT_MS + SETTLE_SLACK_MS + 1_000;
+	/** When {@link occupyPool} gave the pool's connections back, in ms after the lost answer. */
+	poolFreedAtMs: number | undefined;
+	/** How long the answer of the first read that shows the held write waits before the store's client gets it. */
+	readbackDelayMs = 0;
+	/** How many reads showed the held write. */
+	readbacks = 0;
 	/** The session's file, once armed: the reads of its rows are the ones recorded. */
 	protected file = "";
 	#armed = false;
@@ -259,7 +271,8 @@ abstract class CommitHold {
 		const taken = await Promise.all(Array.from({ length: SESSION_SQL_POOL_MAX }, () => reserve()));
 		await Promise.all(taken.map(connection => connection.unsafe("SELECT 1")));
 		this.poolTaken = taken.length;
-		this.#poolFreed = Bun.sleep(STORE_WAIT_MS + SETTLE_SLACK_MS + 1_000).then(async () => {
+		this.#poolFreed = Bun.sleep(this.poolHoldMs).then(async () => {
+			this.poolFreedAtMs = this.sinceLost();
 			await Promise.all(taken.map(connection => connection.release()));
 		});
 	}
@@ -346,14 +359,21 @@ abstract class CommitHold {
 		const afterLoss = this.#heldSince !== undefined;
 		const sentWhileHeld = afterLoss && !this.#letGo;
 		const committedWhenSent = this.#serverCommitted;
-		if (sentWhileHeld && this.#namesSession(query, values)) this.storeSentWhileHeld++;
+		if (sentWhileHeld && this.#namesSession(query, values)) {
+			this.storeSentWhileHeld++;
+			this.sentWhileHeldQueries.push(`${Math.round(this.sinceLost())} ms: ${query.slice(0, 90)}`);
+		}
 		const rowLock = this.target === "rewrite" && this.takesRowLock(query);
 		const result = await executor.unsafe(query, values);
+		if (afterLoss && this.held()) this.observedSql.push(query.split(";", 1)[0] ?? query);
 		if (rowLock) this.#sizeBefore = Number((result[0] as { byte_len?: unknown } | undefined)?.byte_len);
 		if (!afterLoss || !this.#readsSession(query, values)) return result;
 		const shows = this.#shows(query, result);
 		// A later read runs after the server committed: commits do not go back.
-		if (shows === "write") this.#serverCommitted = true;
+		if (shows === "write") {
+			this.#serverCommitted = true;
+			if (this.readbacks++ === 0 && this.readbackDelayMs) await Bun.sleep(this.readbackDelayMs);
+		}
 		this.rowReads.push({ sentWhileHeld, shows, beforeAnswer: this.held() });
 		if (shows === "before" || (shows === "unknown" && sentWhileHeld)) {
 			this.readsWhileHeld.push(query.slice(0, 160));
@@ -623,6 +643,26 @@ interface DeadCommitRun {
 	 * sent any statement naming the session after the lost answer while the server held the COMMIT.
 	 */
 	pool?: { taken: number; storeSentWhileHeld: boolean };
+	/**
+	 * With a pool hold of its own length: the statements naming the session the store's client sent while held, when
+	 * the pool gave its connections back and when the hold ended, both in ms after the lost answer.
+	 */
+	late?: { sent: string[]; poolFreedAtMs: number | undefined; endedMs: number | undefined };
+	/** With a read-back delay, how many reads showed the held write. */
+	readbacks?: number;
+}
+
+interface DeadCommitOptions {
+	foreignAppend?: boolean;
+	target?: HoldTarget;
+	control?: Control;
+	pool?: Pool;
+	/** Keep the COMMIT held for all of `heldMs`, even once the batch settled. */
+	holdFull?: boolean;
+	/** How long the full pool keeps its connections, from when it took them (see {@link CommitHold.poolHoldMs}). */
+	poolHoldMs?: number;
+	/** How long the answer of the first read that shows the held write waits (see {@link CommitHold.readbackDelayMs}). */
+	readbackDelay?: number;
 }
 
 /** The id of the record {@link appendForeignChild} appends. */
@@ -655,7 +695,7 @@ async function deadCommit(
 	url: string,
 	lockWait: LockWait,
 	heldMs: number,
-	options: { foreignAppend?: boolean; target?: HoldTarget; control?: Control; pool?: Pool } = {},
+	options: DeadCommitOptions = {},
 ): Promise<DeadCommitRun> {
 	const late: number[] = [];
 	for (;;) {
@@ -679,8 +719,11 @@ async function deadCommitOnce(
 		target = "rewrite",
 		control,
 		pool,
-	}: { foreignAppend?: boolean; target?: HoldTarget; control?: Control; pool?: Pool },
-): Promise<{ run: DeadCommitRun; endedMs: number }> {
+		holdFull = false,
+		poolHoldMs,
+		readbackDelay,
+	}: DeadCommitOptions,
+): Promise<{ run: DeadCommitRun; endedMs: number; settledMs: number }> {
 	const temp = TempDir.createSync("@omp-batch-dead-commit-");
 	await using cleanup = new AsyncDisposableStack();
 	cleanup.defer(() => temp.removeSync());
@@ -690,8 +733,10 @@ async function deadCommitOnce(
 	if (lockWait === "short") cleanup.defer(await shortenLockWaits(db));
 	const hold = adapter === "postgres" ? new PostgresHold(db, target) : new MysqlHold(db, target);
 	if (control === "late-answer") hold.answerDelayMs = LATE_ANSWER_MS;
+	hold.readbackDelayMs = readbackDelay ?? 0;
 	if (pool === "full") {
 		hold.fillPool = true;
+		if (poolHoldMs !== undefined) hold.poolHoldMs = poolHoldMs;
 		cleanup.defer(() => hold.poolFreed);
 	}
 	// One connection wider than deployed: the held transaction keeps its connection until it commits, where a lost
@@ -738,7 +783,7 @@ async function deadCommitOnce(
 	let controlRows: number | undefined;
 	if (control === "read-before-end") await hold.readRow();
 	if (control === "full-read-before-end") controlRows = await hold.readFull();
-	await until(() => settled || hold.sinceLost() >= heldMs, heldMs + 5_000, { pollMs: 10 });
+	await until(() => (settled && !holdFull) || hold.sinceLost() >= heldMs, heldMs + 5_000, { pollMs: 10 });
 	const settledWhileHeld = settled;
 	const storedWhileHeld = await storedIds(db, file, ids);
 	const preBatch = preBatchLeaf === undefined ? [] : [preBatchLeaf];
@@ -772,6 +817,10 @@ async function deadCommitOnce(
 	if (control) run.rowReads = hold.rowReads;
 	if (controlRows !== undefined) run.controlRows = controlRows;
 	if (pool) run.pool = { taken: hold.poolTaken, storeSentWhileHeld: hold.storeSentWhileHeld > 0 };
+	if (poolHoldMs !== undefined) {
+		run.late = { sent: hold.sentWhileHeldQueries, poolFreedAtMs: hold.poolFreedAtMs, endedMs: hold.endedMs };
+	}
+	if (readbackDelay !== undefined) run.readbacks = hold.readbacks;
 	if (target === "create") {
 		run.created = { whileHeld: createdWhileHeld, after: createdAfter };
 		const content = (await db.row(file))?.content ?? "";
@@ -796,7 +845,111 @@ async function deadCommitOnce(
 			stored: (await storedIds(db, file, [FOREIGN_ID])) === "all",
 		};
 	}
-	return { run, endedMs: hold.endedMs ?? Number.POSITIVE_INFINITY };
+	return { run, endedMs: hold.endedMs ?? Number.POSITIVE_INFINITY, settledMs };
+}
+
+/** How long the held COMMIT of {@link deadCommitOnce}'s read-back rows lasts: it ends inside the store's wait. */
+const READBACK_HELD_MS = 1_500;
+/** How long the answer of the read-back waits in its row: past the store's deadline. */
+const READBACK_DELAY_MS = 6_500;
+/** How long the statements of {@link lateConnectionStatements} are collected once the pool gave its connections back. */
+const LATE_WATCH_MS = 350;
+/** How long {@link lateConnectionStatements}'s control keeps the pool full: the store's wait gets a connection in time. */
+const IN_TIME_POOL_MS = 1_000;
+
+/**
+ * The statements the store sends once the batch's first write lost its COMMIT's answer while the server holds the
+ * COMMIT. Every other connection of the store's pool is taken, and the list holds what was sent after the pool gave
+ * them back: on PostgreSQL what the store's client sent, on MySQL each transaction opening, version read and ROLLBACK
+ * the server's general log shows. With `full` the pool gives them back past the store's deadline; without it, after
+ * {@link IN_TIME_POOL_MS}, in time for the store's wait, so the control sees the wait's statements after the general
+ * log's baseline, whenever the server logs them.
+ */
+async function lateConnectionStatements(
+	adapter: "postgres" | "mysql",
+	url: string,
+	{ full, claims, reserve = true }: { full: boolean; claims: boolean; reserve?: boolean },
+): Promise<string[]> {
+	await using cleanup = new AsyncDisposableStack();
+	const temp = TempDir.createSync("@omp-batch-late-connection-");
+	cleanup.defer(() => temp.removeSync());
+	useAgentDir(cleanup, temp.join("agent"));
+	const db = await openLeaseDb(adapter, url);
+	cleanup.defer(() => db[Symbol.asyncDispose]());
+	const hold = adapter === "postgres" ? new PostgresHold(db, "create") : new MysqlHold(db, "create");
+	hold.fillPool = true;
+	if (!full) hold.poolHoldMs = IN_TIME_POOL_MS;
+	const storage = await db.open({
+		claims,
+		lease: STILL,
+		// A client without reserve() opens each transaction of the wait itself (see #settleLostWrite).
+		wrap: client => (reserve ? hold.wrap(client) : { ...hold.wrap(client), reserve: undefined }),
+		poolMax: SESSION_SQL_POOL_MAX + 1,
+	});
+	await hold.install();
+	cleanup.defer(() => hold.dispose());
+	const cwd = temp.join("project");
+	fs.mkdirSync(cwd, { recursive: true });
+	const manager = SessionManager.create(cwd, SessionManager.getDefaultSessionDir(cwd, undefined, storage), storage, {
+		suppressBreadcrumb: true,
+	});
+	cleanup.defer(() => manager.close().catch(() => undefined));
+	manager.appendMessage(userTurn("before the batch"));
+	await manager.flush();
+	const file = manager.getSessionFile();
+	if (!file) throw new Error("UNKNOWN: the session has no file");
+	await hold.arm(file);
+	if (adapter === "mysql") {
+		await db.sql("SET GLOBAL log_output = 'TABLE'");
+		await db.sql("SET GLOBAL general_log = ON");
+		cleanup.defer(async () => {
+			await db.sql("SET GLOBAL general_log = OFF");
+		});
+	}
+	const logged = async (): Promise<string[]> =>
+		(
+			await db.sql(
+				"SELECT argument FROM mysql.general_log WHERE CONVERT(argument USING utf8mb4) REGEXP " +
+					"'^(BEGIN|START TRANSACTION|SELECT VERSION[(][)] AS version|ROLLBACK)( |$)' ORDER BY event_time",
+			)
+		).map(row => String(row.argument));
+	const batch = outcome(
+		manager.appendEntriesAtomically(() => {
+			manager.appendMessage(userTurn("batch one"));
+			manager.appendMessage(userTurn("batch two"));
+		}),
+	);
+	await Promise.race([
+		hold.lost,
+		batch.then(result => {
+			throw new Error(`UNKNOWN: the batch settled (${described(result)}) before its COMMIT was held`);
+		}),
+	]);
+	try {
+		const baseline = adapter === "mysql" ? (await logged()).length : 0;
+		let before = 0;
+		if (!full) {
+			if (hold.poolTaken !== SESSION_SQL_POOL_MAX) {
+				throw new Error(`UNKNOWN: the pool was not full (${hold.poolTaken} taken)`);
+			}
+			await hold.poolFreed;
+		} else {
+			const first = await Promise.race([
+				batch.then(described),
+				hold.poolFreed.then(() => "the pool came back first"),
+			]);
+			if (first !== "SessionPersistenceIndeterminateError" || hold.poolTaken !== SESSION_SQL_POOL_MAX) {
+				throw new Error(`UNKNOWN: the batch did not fail with the pool full (${first}, ${hold.poolTaken} taken)`);
+			}
+			before = hold.observedSql.length;
+			await hold.poolFreed;
+		}
+		await Bun.sleep(LATE_WATCH_MS);
+		return adapter === "mysql" ? (await logged()).slice(baseline) : hold.observedSql.slice(before);
+	} finally {
+		await hold.release();
+		await batch;
+	}
 }
 
 for (const { adapter, url } of LEASE_BACKENDS) {
@@ -954,6 +1107,94 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 		}
 
 		it(
+			"sends nothing on a connection the full pool gives back past the store's deadline, while the server still holds the COMMIT",
+			async () => {
+				// If this regresses, the store's wait for the lost transaction, once its connection comes back past its
+				// deadline, still sends its statements on the session while the server holds the COMMIT.
+				const run = await deadCommit(adapter, url ?? "", "short", OUTLASTING_MS, {
+					target: "create",
+					pool: "full",
+					poolHoldMs: STORE_WAIT_MS + 1_000,
+					holdFull: true,
+				});
+				const freed = run.late?.poolFreedAtMs;
+				const ended = run.late?.endedMs;
+				if (freed === undefined || ended === undefined || !(freed > STORE_WAIT_MS && freed < ended)) {
+					throw new Error(
+						`UNKNOWN: the pool did not come back past the deadline and before the hold ended (${JSON.stringify(run.late)})`,
+					);
+				}
+				expect({
+					batch: run.batch,
+					settledWithin: run.settledWithin,
+					pool: run.pool,
+					sent: run.late?.sent,
+				}).toEqual({
+					batch: "SessionPersistenceIndeterminateError",
+					settledWithin: "the store's bound",
+					pool: { taken: SESSION_SQL_POOL_MAX, storeSentWhileHeld: false },
+					sent: [],
+				});
+			},
+			TIMEOUT,
+		);
+
+		// One deadline covers the store's wait and the caller's read-back after it.
+		for (const readbackDelay of [0, READBACK_DELAY_MS]) {
+			it(
+				readbackDelay === 0
+					? "control: a COMMIT that ends inside the store's wait, read back at once, settles as the server settled it"
+					: "fails as indeterminate at the store's deadline when the read-back after its wait does not answer by then",
+				async () => {
+					// If this regresses, the caller's read-back after the store's wait runs outside that wait's deadline:
+					// the batch settles only when the read-back answers, past the store's bound.
+					const observed = await deadCommitOnce(adapter, url ?? "", "short", READBACK_HELD_MS, {
+						target: "create",
+						readbackDelay,
+					});
+					if (observed.endedMs > HELD_END_MAX_MS) {
+						throw new Error(`UNKNOWN: the hold ended past the store's wait (${Math.round(observed.endedMs)} ms)`);
+					}
+					if (!observed.run.readbacks) throw new Error("UNKNOWN: no read showed the held write");
+					expect({
+						batch: observed.run.batch,
+						settledWithin: observed.run.settledWithin,
+						readsWhileHeld: observed.run.readsWhileHeld,
+					}).toEqual({
+						batch: readbackDelay === 0 ? "resolved" : "SessionPersistenceIndeterminateError",
+						settledWithin: "the store's bound",
+						readsWhileHeld: [],
+					});
+				},
+				TIMEOUT,
+			);
+		}
+
+		// A connection the full pool gives back past the deadline sends no statement at all, not even a transaction's
+		// opening, a settings or version read, or a ROLLBACK; for a store that claims sessions and for one that does not.
+		for (const claims of adapter === "mysql" ? [true, false] : [true]) {
+			const kind = claims ? "a store that claims sessions" : "a store that does not claim sessions";
+			it(
+				`control: sees the store's wait open a transaction on a connection it gets in time (${kind})`,
+				async () => {
+					// If this regresses, the check below cannot see a transaction's opening: its empty list proves nothing.
+					const sql = await lateConnectionStatements(adapter, url ?? "", { full: false, claims });
+					expect(sql.some(statement => /^(BEGIN|START TRANSACTION)/i.test(statement))).toBe(true);
+				},
+				TIMEOUT,
+			);
+			it(
+				`sends no statement on a connection the full pool gives back past the lost write's deadline (${kind})`,
+				async () => {
+					// If this regresses, the store's wait still opens a transaction, or reads the server's version, on a
+					// connection it got after it stopped waiting.
+					expect(await lateConnectionStatements(adapter, url ?? "", { full: true, claims })).toEqual([]);
+				},
+				TIMEOUT,
+			);
+		}
+
+		it(
 			"never takes a rolled-back batch's landed records in, and re-parents another writer's record on them past them",
 			async () => {
 				// If this regresses, the recovery of the next write takes the batch's records in as another writer's
@@ -1052,6 +1293,69 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 			TIMEOUT,
 		);
 	});
+}
+
+// MySQL 5.7, where the store claims no session: its wait for a lost write reads the server's version first.
+const legacyUrl = process.env.OMP_TEST_SQL_MYSQL57_URL;
+describe.skipIf(!legacyUrl)("a lost COMMIT on MySQL 5.7, with a store that does not claim sessions", () => {
+	it(
+		"control: sees the store's wait open a transaction on a connection it gets in time",
+		async () => {
+			const sql = await lateConnectionStatements("mysql", legacyUrl ?? "", { full: false, claims: false });
+			expect(sql.some(statement => /^(BEGIN|START TRANSACTION)/i.test(statement))).toBe(true);
+		},
+		TIMEOUT,
+	);
+	it(
+		"sends no statement on a connection the full pool gives back past the lost write's deadline",
+		async () => {
+			// If this regresses, the store's wait reads the server's version, or opens a transaction, on a connection it
+			// got after it stopped waiting.
+			expect(await lateConnectionStatements("mysql", legacyUrl ?? "", { full: true, claims: false })).toEqual([]);
+		},
+		TIMEOUT,
+	);
+});
+
+// A client without reserve(): the wait's transactions are the driver's, whose START TRANSACTION and ROLLBACK a late
+// connection still sends (the stated limit, see #settleLostWrite); the server's version was read at start-up.
+for (const [server, serverUrl] of [
+	["MySQL-family", LEASE_BACKENDS.find(backend => backend.adapter === "mysql")?.url],
+	["MySQL 5.7", legacyUrl],
+] as const) {
+	describe.skipIf(!serverUrl)(
+		`a lost COMMIT with a client without reserve() (${server}, a store that does not claim sessions)`,
+		() => {
+			it(
+				"control: sees the store's wait open a transaction on a connection it gets in time",
+				async () => {
+					const sql = await lateConnectionStatements("mysql", serverUrl ?? "", {
+						full: false,
+						claims: false,
+						reserve: false,
+					});
+					expect(sql.some(statement => /^(BEGIN|START TRANSACTION)/i.test(statement))).toBe(true);
+				},
+				TIMEOUT,
+			);
+			it(
+				"sends no version query, nor anything past the driver's transaction opening and ROLLBACK, on a connection the full pool gives back past the deadline",
+				async () => {
+					// If this regresses, the store's wait reads the server's version on a connection it got after it stopped
+					// waiting.
+					const sql = await lateConnectionStatements("mysql", serverUrl ?? "", {
+						full: true,
+						claims: false,
+						reserve: false,
+					});
+					expect(sql.filter(statement => !/^(BEGIN|START TRANSACTION|ROLLBACK)$/i.test(statement.trim()))).toEqual(
+						[],
+					);
+				},
+				TIMEOUT,
+			);
+		},
+	);
 }
 
 describe("an atomic batch whose COMMIT answer is lost (sqlite)", () => {

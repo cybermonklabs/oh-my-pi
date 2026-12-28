@@ -288,6 +288,7 @@ import {
 	type SessionStorageWriter,
 	SessionWriteConflictError,
 	SessionWriteOutcomeUnknownError,
+	withinReadBackDeadline,
 	sessionHeaderIdInPrefix,
 	sessionIdRowKey,
 	sessionLeaseId,
@@ -5622,7 +5623,7 @@ export class SessionManager {
 					throw this.#latchIndeterminate(operationError, recoveryErrors, { batch });
 				}
 				try {
-					if (!(await this.#bodyMatchesStorage(target, body))) {
+					if (!(await withinReadBackDeadline(target, error, () => this.#bodyMatchesStorage(target, body)))) {
 						recoveryErrors.push(new Error("Authoritative session repair did not match durable storage."));
 						throw this.#latchIndeterminate(operationError, recoveryErrors, { batch });
 					}
@@ -6978,8 +6979,16 @@ export class SessionManager {
 						}
 						let landed = false;
 						try {
-							landed = await this.#bodyMatchesStorage(sessionFile, body);
-						} catch {
+							// Within the store's deadline for the read-back (see withinReadBackDeadline).
+							landed = await withinReadBackDeadline(sessionFile, error, () =>
+								this.#bodyMatchesStorage(sessionFile, body),
+							);
+						} catch (readError) {
+							// Past that deadline the write's outcome is unknown, as when the store could not settle it.
+							if (readError instanceof SessionWriteOutcomeUnknownError) {
+								if (batch) batch.outcomeUnknown = true;
+								throw readError;
+							}
 							// Preserve the publish error when durable state cannot be read back.
 						}
 						if (!landed) throw error;
