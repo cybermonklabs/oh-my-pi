@@ -364,16 +364,25 @@ function normalizeCandidateArgs(args: string[]): string[] {
 	return split;
 }
 
+/** Whether process `pid` runs as `uid`, real and effective, by `/proc/<pid>/status` (Linux). */
+async function runsAsUid(pid: number, uid: number): Promise<boolean> {
+	const status = await fs.readFile(`/proc/${pid}/status`, "utf8").catch(() => null);
+	const ids = status ? /^Uid:\s+(\d+)\s+(\d+)/m.exec(status) : null;
+	return ids !== null && Number(ids[1]) === uid && Number(ids[2]) === uid;
+}
+
+/** The processes among `candidates` that run as `uid` ({@link runsAsUid}). */
+async function ownedBy(candidates: Process[], uid: number): Promise<Process[]> {
+	const owned = await Promise.all(candidates.map(candidate => runsAsUid(candidate.pid, uid)));
+	return candidates.filter((_, index) => owned[index]);
+}
+
 /**
- * The live Chromium-family browser holding a profile, whatever executable it
- * runs: a compiled launcher (Arch's /usr/bin/chromium) execs a binary whose
- * path neither realpath nor {@link resolveWrapperTarget} can derive. POSIX
- * Chromium links `<profile>/SingletonLock` to `<hostname>-<pid>`; the owner must
- * still name the profile in its argv, so a stale lock whose pid was recycled is ignored.
+ * The live process a profile's lock names, whatever executable it runs, with its argv. POSIX Chromium
+ * links `<profile>/SingletonLock` to `<hostname>-<pid>`; the owner must still name the profile in its
+ * argv, so a stale lock whose pid was recycled is ignored.
  */
-export async function findProfileLockOwner(
-	userDataDir: string,
-): Promise<{ owner: Process; executable: string } | null> {
+async function readProfileLock(userDataDir: string): Promise<{ owner: Process; args: string[] } | null> {
 	const normalizedUserDataDir = normalizeUserDataDir(userDataDir);
 	const lock = await fs.readlink(path.join(normalizedUserDataDir, "SingletonLock")).catch(() => null);
 	const match = lock ? /^(.+)-(\d+)$/.exec(lock) : null;
@@ -386,12 +395,47 @@ export async function findProfileLockOwner(
 	} catch {
 		return null;
 	}
-	const executable = args[0];
-	if (!executable || !isChromiumBrowserExecutable(executable)) return null;
 	const profile = findUserDataDirInArgs(args);
 	return profile !== null && path.isAbsolute(profile) && normalizeUserDataDir(profile) === normalizedUserDataDir
-		? { owner, executable }
+		? { owner, args }
 		: null;
+}
+
+/**
+ * The live Chromium-family browser holding a profile, to name it in a message only. It may be another
+ * user's, and `executable` is what the process says of itself (argv[0]): a browser omp may take over
+ * comes from {@link findOwnProfileLockOwner}.
+ */
+export async function findProfileLockOwner(
+	userDataDir: string,
+): Promise<{ owner: Process; executable: string } | null> {
+	const lock = await readProfileLock(userDataDir);
+	const executable = lock?.args[0];
+	return lock && executable && isChromiumBrowserExecutable(executable) ? { owner: lock.owner, executable } : null;
+}
+
+/**
+ * This user's live Chromium-family browser holding a profile, whatever executable it runs: a compiled
+ * launcher (Arch's /usr/bin/chromium) execs a binary whose path neither realpath nor
+ * {@link resolveWrapperTarget} can derive.
+ *
+ * Only a browser of this user may be adopted: the lock must be a symlink this user owns, the owner
+ * process must run as this user (real and effective uid), and its executable is the one
+ * `/proc/<pid>/exe` names, not its argv[0]. Without these checks another user's browser, on a profile
+ * in a shared directory, gives this user (or root) its CDP port. Linux only, since the checks read
+ * `/proc`; elsewhere no browser is adopted through a profile lock.
+ */
+async function findOwnProfileLockOwner(userDataDir: string): Promise<{ owner: Process; executable: string } | null> {
+	const uid = process.getuid?.();
+	if (process.platform !== "linux" || uid === undefined) return null;
+	const lockStat = await fs.lstat(path.join(userDataDir, "SingletonLock")).catch(() => null);
+	if (!lockStat?.isSymbolicLink() || lockStat.uid !== uid) return null;
+	const owner = (await readProfileLock(userDataDir))?.owner;
+	if (!owner || !(await runsAsUid(owner.pid, uid))) return null;
+	const link = await fs.readlink(`/proc/${owner.pid}/exe`).catch(() => null);
+	// An upgrade replaces the file under a running browser; the kernel then marks the path.
+	const executable = link?.replace(/ \(deleted\)$/, "");
+	return executable && isChromiumBrowserExecutable(executable) ? { owner, executable } : null;
 }
 
 /**
@@ -415,11 +459,15 @@ export async function findReusableCdp(
 	// for Chromium-family browsers on Linux.
 	const executablePath = await fs.realpath(exe).catch(() => exe);
 	const wrapperTarget = process.platform === "linux" && isChromium ? await resolveWrapperTarget(executablePath) : null;
-	const candidates = Process.fromPath(wrapperTarget ?? executablePath).filter(
+	const found = Process.fromPath(wrapperTarget ?? executablePath).filter(
 		candidate => candidate.status() === ProcessStatus.Running,
 	);
+	// Only this user's browsers are probed or adopted. Root with CAP_SYS_PTRACE resolves every user's
+	// /proc/<pid>/exe, so the lookup by path also finds browsers that other users run.
+	const uid = process.getuid?.();
+	const candidates = process.platform === "linux" && uid !== undefined ? await ownedBy(found, uid) : found;
 	if (isChromium && normalizedRequestedUserDataDir !== null) {
-		const holder = await findProfileLockOwner(normalizedRequestedUserDataDir);
+		const holder = await findOwnProfileLockOwner(normalizedRequestedUserDataDir);
 		if (holder && !candidates.some(candidate => candidate.pid === holder.owner.pid)) {
 			// Adopt only the requested browser under another path; a different browser
 			// on this profile is not what the caller asked for.
