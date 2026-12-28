@@ -54,6 +54,30 @@ function crossDevice(): Error {
 }
 
 /**
+ * The gate files a journal path leaves in its directory once a writer took its gate: the sidecar `.<name>.lock.os`,
+ * which file storage keeps for good (`FileSessionStorage.#osGatePath`). Windows gates with a named mutex and leaves
+ * no file.
+ */
+function gateFiles(journal: string): string[] {
+	return process.platform === "win32" ? [] : [`.${path.basename(journal)}.lock.os`];
+}
+
+type RenameSync = (from: string, to: string) => void;
+
+/**
+ * Spy on `fs.renameSync`, the call file storage's `rename` makes under the destination's publish gate, so a fault
+ * there meets the gate as a real one would: a rename of one of `journals` goes to `onJournal` with the real call, any
+ * other rename runs as it would. The caller restores the spy.
+ */
+function spyOnJournalRename(journals: string[], onJournal: (from: string, to: string, rename: RenameSync) => void) {
+	const renameSync = fs.renameSync.bind(fs);
+	return spyOn(fs, "renameSync").mockImplementation((from, to) => {
+		if (journals.includes(from.toString())) return onJournal(from.toString(), to.toString(), renameSync);
+		return renameSync(from, to);
+	});
+}
+
+/**
  * Wait for `barrier`, a step inside `move`. When `move` settles first the barrier sits on a step the move never
  * took: fail at once, so the caller's `finally` restores its spies, rather than hang until the timeout with them live.
  */
@@ -369,10 +393,10 @@ describe("SessionManager.moveTo", () => {
 		await Bun.write(path.join(oldArtifacts, "1.bash.log"), "saved output");
 		const destinationDir = path.join(testAgentDir, "destination");
 		const destinationFile = path.join(destinationDir, path.basename(oldFile));
-		// The session file crosses devices both ways (the move and its rollback); the artifacts cannot move at all.
+		// The session file crosses devices both ways (the move and its rollback): `fs.renameSync` refuses it under the
+		// publish gate the storage rename took first. The artifacts cannot move at all.
 		let journalCrossed = 0;
-		const journalSpy = spyOnStorageRename(session, async (from, to, renameJournal) => {
-			if (from !== oldFile && from !== destinationFile) return renameJournal(from, to);
+		const journalSpy = spyOnJournalRename([oldFile, destinationFile], () => {
 			journalCrossed++;
 			throw crossDevice();
 		});
@@ -393,7 +417,8 @@ describe("SessionManager.moveTo", () => {
 		expect(session.getSessionFile()).toBe(oldFile);
 		expect(getHeader(await loadEntriesFromFile(oldFile))?.cwd).toBe(cwdA);
 		expect(await Bun.file(path.join(oldArtifacts, "1.bash.log")).text()).toBe("saved output");
-		expect(await fsp.readdir(destinationDir)).toEqual([]);
+		// No journal and nothing else: what stays is the gate the move's rename took there, which file storage keeps.
+		expect((await fsp.readdir(destinationDir)).sort()).toEqual(gateFiles(destinationFile));
 		await session.close();
 	});
 
@@ -403,9 +428,11 @@ describe("SessionManager.moveTo", () => {
 		const oldFile = session.getSessionFile()!;
 		const destinationDir = path.join(testAgentDir, "destination");
 		const unlink = fs.unlinkSync.bind(fs);
-		const journalSpy = spyOnStorageRename(session, async (from, to, rename) => {
-			if (from === oldFile) throw crossDevice();
-			return rename(from, to);
+		// `fs.renameSync` refuses the session file under the publish gate the storage rename took first: it is copied.
+		let journalCrossed = 0;
+		const journalSpy = spyOnJournalRename([oldFile], () => {
+			journalCrossed++;
+			throw crossDevice();
 		});
 		const unlinkSpy = spyOn(fs, "unlinkSync").mockImplementation(file => {
 			if (file.toString() === oldFile) throw Object.assign(new Error("source removal denied"), { code: "EACCES" });
@@ -417,9 +444,11 @@ describe("SessionManager.moveTo", () => {
 			journalSpy.mockRestore();
 			unlinkSpy.mockRestore();
 		}
+		expect(journalCrossed).toBe(1);
 		expect(session.getSessionFile()).toBe(oldFile);
 		expect(getHeader(await loadEntriesFromFile(oldFile))?.cwd).toBe(cwdA);
-		expect(await fsp.readdir(destinationDir)).toEqual([]);
+		// No journal and nothing else: what stays is the gate the move's rename took there, which file storage keeps.
+		expect((await fsp.readdir(destinationDir)).sort()).toEqual(gateFiles(oldFile));
 		await session.close();
 	});
 
