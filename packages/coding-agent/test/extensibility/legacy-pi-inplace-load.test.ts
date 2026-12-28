@@ -1702,12 +1702,13 @@ describe("legacy-pi in-place module loading (issue #1674)", () => {
 		SEAM_ROW_TIMEOUT_MS,
 	);
 
-	it("preserves native-addon rewrites inside wrapped CommonJS dependencies", async () => {
+	it("resolves native-addon requires inside wrapped CommonJS dependencies without rewriting source", async () => {
 		const dir = await writePackage({
 			"package.json": JSON.stringify({ name: "native-cjs-consumer", version: "1.0.0", type: "module" }),
 			"index.js": [
 				'import loader from "native-loader";',
 				"export const loadSource = loader.load.toString();",
+				"export const resolvedAddon = loader.resolve();",
 				"export default function (pi) { void pi; }",
 			].join("\n"),
 			"node_modules/native-loader/package.json": JSON.stringify({
@@ -1715,8 +1716,12 @@ describe("legacy-pi in-place module loading (issue #1674)", () => {
 				version: "1.0.0",
 				main: "index.cjs",
 			}),
-			"node_modules/native-loader/index.cjs":
-				'module.exports = { load: () => require("@fixture/native-platform") };\n',
+			"node_modules/native-loader/index.cjs": [
+				"module.exports = {",
+				'	load: () => require("@fixture/native-platform"),',
+				'	resolve: () => require.resolve("@fixture/native-platform"),',
+				"};",
+			].join("\n"),
 			"node_modules/native-loader/node_modules/@fixture/native-platform/package.json": JSON.stringify({
 				name: "@fixture/native-platform",
 				version: "1.0.0",
@@ -1727,11 +1732,13 @@ describe("legacy-pi in-place module loading (issue #1674)", () => {
 
 		const mod = await loadLegacyPiModule(path.join(dir, "index.js"));
 		const loadSource = Reflect.get(Object(mod), "loadSource");
+		const resolvedAddon = Reflect.get(Object(mod), "resolvedAddon");
 		const addon = await fs.realpath(
 			path.join(dir, "node_modules/native-loader/node_modules/@fixture/native-platform/binding.node"),
 		);
 
-		expect(loadSource).toContain(addon.replaceAll("\\", "/"));
+		expect(loadSource).toBe('() => require("@fixture/native-platform")');
+		expect(resolvedAddon).toBe(addon);
 	});
 
 	it("remaps legacy pi-ai utils/oauth subpaths to registry OAuth exports", async () => {

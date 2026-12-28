@@ -3,7 +3,8 @@ import { bunLoader, type Loader } from "./bun-loader";
 export interface CommonJsBodyRequest {
 	readonly key: string;
 	readonly source: string;
-	readonly loader: Loader;
+	readonly loader: Loader | null;
+	readonly reach: "require" | "import";
 	readonly wrapper: readonly [start: string, end: string] | null;
 }
 
@@ -14,5 +15,5 @@ export interface CompiledCommonJsBody {
 }
 
 export function compileCommonJsBody(request: CommonJsBodyRequest): CompiledCommonJsBody {
-	return bunLoader().compileCommonJS({ ...request, reach: "require" });
+	return bunLoader().compileCommonJS(request);
 }

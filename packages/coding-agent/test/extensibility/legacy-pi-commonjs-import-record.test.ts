@@ -14,6 +14,7 @@
 import { afterAll, describe, expect, it } from "bun:test";
 import assert from "node:assert/strict";
 import * as fs from "node:fs/promises";
+import { createRequire } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import { loadLegacyPiModule } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/legacy-pi-compat";
@@ -25,10 +26,16 @@ afterAll(async () => {
 	for (const dir of tempRoots) await removeWithRetries(dir);
 });
 
+const COMPAT_PATH = path.join(import.meta.dir, "../../src/extensibility/plugins/legacy-pi-compat.ts");
+
 async function writePackage(files: Record<string, string>): Promise<string> {
 	const dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "omp-commonjs-import-record-")));
 	tempRoots.push(dir);
-	for (const [rel, text] of Object.entries(files)) await fs.writeFile(path.join(dir, rel), text, "utf8");
+	for (const [rel, text] of Object.entries(files)) {
+		const abs = path.join(dir, rel);
+		await fs.mkdir(path.dirname(abs), { recursive: true });
+		await fs.writeFile(abs, text, "utf8");
+	}
 	return dir;
 }
 
@@ -246,5 +253,355 @@ describe("a literal import() of a file outside the graph in a graph CommonJS fil
 			loads[name] = named(await mod.failures(), `${path.join(dir, "c.cjs")}${new URL(mod.url).search}`);
 		}
 		expect(loads).toEqual({ default: twin, "reload: false": twin });
+	});
+});
+
+const MODULE_WRAPPER_PAIR = [
+	"(function (exports, require, module, __filename, __dirname) { var WRAPPED = 'pair'; ",
+	"\n});",
+] as const;
+
+const P5_FILES = {
+	"package.json": JSON.stringify({ name: "p5-module-wrapper", type: "module" }),
+	"r.cjs": [
+		"module.exports = {",
+		'	from: "file",',
+		'	wrapped: typeof WRAPPED === "string" ? WRAPPED : null,',
+		"	args: arguments.length,",
+		"};",
+	].join("\n"),
+	"index.mjs": [
+		'export const lazy = () => import("./r.cjs");',
+		"export const url = import.meta.url;",
+		"export default function (pi) { void pi; }",
+	].join("\n"),
+};
+
+describe("CommonJS reach under overridden Module.wrapper", () => {
+	it("P5 import reach under Module.wrapper", async () => {
+		const dir = await writePackage(P5_FILES);
+		const rPath = path.join(dir, "r.cjs");
+		const entry = path.join(dir, "index.mjs");
+		const twin = await nativeTwin(
+			dir,
+			[
+				'const { default: Module } = await import("node:module");',
+				`Module.wrapper = ${JSON.stringify(MODULE_WRAPPER_PAIR)};`,
+				`const ns = await import(${JSON.stringify(rPath)});`,
+				'console.log("OK " + JSON.stringify(ns.default));',
+			].join("\n"),
+		);
+		expect(twin).toEqual({});
+		const loaded = await nativeTwin(
+			dir,
+			[
+				`const { loadLegacyPiModule } = await import(${JSON.stringify(COMPAT_PATH)});`,
+				`const mod = await loadLegacyPiModule(${JSON.stringify(entry)});`,
+				'const { default: Module } = await import("node:module");',
+				`Module.wrapper = ${JSON.stringify(MODULE_WRAPPER_PAIR)};`,
+				"const ns = await mod.lazy();",
+				'console.log("OK " + JSON.stringify(ns.default));',
+			].join("\n"),
+		);
+		expect(loaded).toEqual(twin);
+	});
+
+	it("P5 bridge under Module.wrapper", async () => {
+		const dir = await writePackage(P5_FILES);
+		const rPath = path.join(dir, "r.cjs");
+		const entry = path.join(dir, "index.mjs");
+		const twin = await nativeTwin(
+			dir,
+			[
+				'const { default: Module, createRequire } = await import("node:module");',
+				"const req = createRequire(import.meta.url);",
+				`Module.wrapper = ${JSON.stringify(MODULE_WRAPPER_PAIR)};`,
+				`console.log("OK " + JSON.stringify(req(${JSON.stringify(rPath)})));`,
+			].join("\n"),
+		);
+		expect(twin).toEqual({ from: "file", wrapped: "pair", args: 5 });
+		const loaded = await nativeTwin(
+			dir,
+			[
+				`const { loadLegacyPiModule } = await import(${JSON.stringify(COMPAT_PATH)});`,
+				`const mod = await loadLegacyPiModule(${JSON.stringify(entry)});`,
+				'const { default: Module } = await import("node:module");',
+				`Module.wrapper = ${JSON.stringify(MODULE_WRAPPER_PAIR)};`,
+				`const key = ${JSON.stringify(rPath)} + new URL(mod.url).search;`,
+				"const value = globalThis.__ompLegacyPiRequireGraphModule(key);",
+				'console.log("OK " + JSON.stringify(value));',
+			].join("\n"),
+		);
+		expect(loaded).toEqual(twin);
+	});
+
+	it("P5 require in progress under Module.wrapper", async () => {
+		const dir = await writePackage(P5_FILES);
+		const rPath = path.join(dir, "r.cjs");
+		const entry = path.join(dir, "index.mjs");
+		const twin = await nativeTwin(
+			dir,
+			[
+				'const { default: Module, createRequire } = await import("node:module");',
+				"const req = createRequire(import.meta.url);",
+				`Module.wrapper = ${JSON.stringify(MODULE_WRAPPER_PAIR)};`,
+				`console.log("OK " + JSON.stringify(req(${JSON.stringify(rPath)})));`,
+			].join("\n"),
+		);
+		expect(twin).toEqual({ from: "file", wrapped: "pair", args: 5 });
+		const loaded = await nativeTwin(
+			dir,
+			[
+				`const { loadLegacyPiModule } = await import(${JSON.stringify(COMPAT_PATH)});`,
+				`await loadLegacyPiModule(${JSON.stringify(entry)});`,
+				'const { default: Module, createRequire } = await import("node:module");',
+				"const hostRequire = createRequire(import.meta.url);",
+				`Module.wrapper = ${JSON.stringify(MODULE_WRAPPER_PAIR)};`,
+				`console.log("OK " + JSON.stringify(hostRequire(${JSON.stringify(rPath)})));`,
+			].join("\n"),
+		);
+		expect(loaded).toEqual(twin);
+	});
+});
+
+describe("CommonJS text registration on non-attributed routes", () => {
+	it("P6 builtin createRequire", async () => {
+		const evalKey = "omp-p6-builtin-create-require-evals";
+		const files = {
+			"package.json": JSON.stringify({ name: "p6-builtin-create-require", type: "module" }),
+			"dep.mjs": [
+				`const log = (globalThis[Symbol.for(${JSON.stringify(evalKey)})] ??= []);`,
+				"log.push(import.meta.dir);",
+				"export const token = {};",
+			].join("\n"),
+			"c.cjs": [
+				"exports.loadDep = () => {",
+				'	const mod = process.getBuiltinModule("module");',
+				"	const ownRequire = mod.createRequire(__filename);",
+				'	return ownRequire("./dep.mjs");',
+				"};",
+				"exports.dep = exports.loadDep();",
+			].join("\n"),
+			"index.mjs": [
+				'import * as dep from "./dep.mjs";',
+				'import c from "./c.cjs";',
+				"export const fromStatic = dep;",
+				"export const same = c.dep === dep;",
+				"export const tokenSame = c.dep.token === dep.token;",
+				"export const loadDep = c.loadDep;",
+				"export default function (pi) { void pi; }",
+			].join("\n"),
+		};
+		const dir = await writePackage(files);
+		const twin = await nativeTwin(
+			dir,
+			[
+				'const mod = await import("./index.mjs");',
+				`const evaluations = globalThis[Symbol.for(${JSON.stringify(evalKey)})].length;`,
+				'console.log("OK " + JSON.stringify({ same: mod.same, tokenSame: mod.tokenSame, laterSame: mod.loadDep() === mod.fromStatic, evaluations }));',
+			].join("\n"),
+		);
+		expect(twin).toEqual({ same: true, tokenSame: true, laterSame: true, evaluations: 1 });
+		const first = await loadLegacyPiModule(path.join(dir, "index.mjs"));
+		const second = await loadLegacyPiModule(path.join(dir, "index.mjs"));
+		assert(
+			isRecord(first) &&
+				isRecord(second) &&
+				typeof first.loadDep === "function" &&
+				typeof second.loadDep === "function",
+		);
+		expect(second.fromStatic, "each default load has its own dep.mjs record").not.toBe(first.fromStatic);
+		// Calling first's getBuiltinModule("module") after second loads rules out plain-table fallback to the newest load.
+		expect({
+			first: { same: first.same, tokenSame: first.tokenSame, laterSame: first.loadDep() === first.fromStatic },
+			second: { same: second.same, tokenSame: second.tokenSame, laterSame: second.loadDep() === second.fromStatic },
+		}).toEqual({
+			first: { same: true, tokenSame: true, laterSame: true },
+			second: { same: true, tokenSame: true, laterSame: true },
+		});
+		const log: unknown = Reflect.get(globalThis, Symbol.for(evalKey));
+		expect(Array.isArray(log) ? log.filter(entry => entry === dir).length : 0, "dep.mjs runs once per load").toBe(2);
+	});
+
+	it("P6 literal package import", async () => {
+		const dir = await writePackage({
+			"package.json": JSON.stringify({ name: "p6-literal-package-import", type: "module" }),
+			"node_modules/base/package.json": JSON.stringify({
+				name: "base",
+				version: "1.0.0",
+				main: "main.cjs",
+				module: "module.mjs",
+			}),
+			"node_modules/base/main.cjs": 'module.exports = { marker: "main.cjs" };\n',
+			"node_modules/base/module.mjs": 'export const marker = "module.mjs";\n',
+			"c.cjs": [
+				'const name = ["base"].join("/");',
+				'exports.literal = () => import("base").then(m => m.marker);',
+				"exports.computed = () => import(name).then(m => m.marker);",
+			].join("\n"),
+			"index.mjs": [
+				'import c from "./c.cjs";',
+				"export const literal = await c.literal();",
+				"export const computed = await c.computed();",
+				"export default function (pi) { void pi; }",
+			].join("\n"),
+		});
+		const twin = await nativeTwin(
+			dir,
+			'const mod = await import("./index.mjs");\nconsole.log("OK " + JSON.stringify({ literal: mod.literal, computed: mod.computed }));',
+		);
+		expect(twin).toEqual({ literal: "main.cjs", computed: "main.cjs" });
+		const loaded = await loadLegacyPiModule(path.join(dir, "index.mjs"));
+		assert(isRecord(loaded));
+		expect({ literal: loaded.literal, computed: loaded.computed }).toEqual({
+			literal: "module.mjs",
+			computed: "main.cjs",
+		});
+	});
+});
+
+describe("plain unloaded cache entries under import", () => {
+	it("g-plain-unloaded-import", async () => {
+		const evalKey = "omp-g-plain-unloaded-import-evals";
+		const files = {
+			"package.json": JSON.stringify({ name: "plain-unloaded-import", type: "module" }),
+			"target.cjs": [
+				`const log = (globalThis[Symbol.for(${JSON.stringify(evalKey)})] ??= []);`,
+				"log.push(__filename);",
+				'module.exports = { tag: "body" };',
+			].join("\n"),
+			"index.mjs": [
+				'export const lazy = () => import("./target.cjs");',
+				"export const url = import.meta.url;",
+				"export default function (pi) { void pi; }",
+			].join("\n"),
+		};
+		const twinDir = await writePackage(files);
+		const twinTarget = path.join(twinDir, "target.cjs");
+		const twin = await nativeTwin(
+			twinDir,
+			[
+				'const { createRequire } = await import("node:module");',
+				"const req = createRequire(import.meta.url);",
+				'const fake = { loaded: false, exports: { tag: "V" } };',
+				`const key = ${JSON.stringify(twinTarget)};`,
+				"req.cache[key] = fake;",
+				"const ns = await import(key);",
+				`const runs = (globalThis[Symbol.for(${JSON.stringify(evalKey)})] ?? []).length;`,
+				'console.log("OK " + JSON.stringify({ defaultTag: ns.default?.tag, fakeLoaded: fake.loaded, fakeExportsTag: fake.exports?.tag, fakeHasFilename: "filename" in fake, cacheReplaced: req.cache[key] !== fake, cacheLoaded: req.cache[key]?.loaded, cacheExportsSame: req.cache[key]?.exports === ns.default, runs }));',
+			].join("\n"),
+		);
+		expect(twin).toEqual({
+			defaultTag: "body",
+			fakeLoaded: false,
+			fakeExportsTag: "V",
+			fakeHasFilename: false,
+			cacheReplaced: true,
+			cacheLoaded: true,
+			cacheExportsSame: true,
+			runs: 1,
+		});
+
+		const dir = await writePackage(files);
+		const targetPath = path.join(dir, "target.cjs");
+		const mod = await loadLegacyPiModule(path.join(dir, "index.mjs"));
+		assert(isRecord(mod) && typeof mod.url === "string");
+		const key = `${targetPath}${new URL(mod.url).search}`;
+		const hostRequire = createRequire(import.meta.url);
+		const fake: Record<string, unknown> = { loaded: false, exports: { tag: "V" } };
+		hostRequire.cache[key] = fake as unknown as NodeJS.Module;
+		const ns: unknown = await import(key);
+		assert(isRecord(ns) && isRecord(ns.default));
+		const log: unknown = Reflect.get(globalThis, Symbol.for(evalKey));
+		const runs = Array.isArray(log) ? log.filter(entry => entry === targetPath).length : 0;
+		const fakeExports = fake.exports;
+		expect({
+			defaultTag: ns.default.tag,
+			fakeLoaded: fake.loaded,
+			fakeExportsTag: isRecord(fakeExports) ? fakeExports.tag : undefined,
+			fakeHasFilename: "filename" in fake,
+			cacheReplaced: hostRequire.cache[key] !== (fake as unknown as NodeJS.Module),
+			cacheLoaded: hostRequire.cache[key]?.loaded,
+			cacheExportsSame: hostRequire.cache[key]?.exports === ns.default,
+			runs,
+		}).toEqual(twin);
+	});
+});
+
+describe("a graph file's module kind by reach", () => {
+	for (const ext of ["cjs", "cts"] as const) {
+		it(`a graph CommonJS file's require of a typeless .${ext} file with "use strict" and import.meta gets its ES module, as native Bun`, async () => {
+			const runsKey = `omp-strict-meta-require-${ext}`;
+			const files = {
+				"package.json": JSON.stringify({ name: `strict-meta-${ext}` }),
+				[`subject.${ext}`]: [
+					'"use strict";',
+					`(globalThis[Symbol.for(${JSON.stringify(runsKey)})] ??= []).push(typeof arguments);`,
+					"import.meta.url;",
+				].join("\n"),
+				"c.cjs": [
+					`const subject = require("./subject.${ext}");`,
+					"module.exports = { kind: Object.prototype.toString.call(subject), names: Object.keys(subject) };",
+				].join("\n"),
+				"index.mjs": [
+					'import c from "./c.cjs";',
+					"export const required = c;",
+					"export default function (pi) { void pi; }",
+				].join("\n"),
+			};
+			const twin = await nativeTwin(
+				await writePackage(files),
+				[
+					'const mod = await import("./index.mjs");',
+					`console.log("OK " + JSON.stringify({ required: mod.required, runs: globalThis[Symbol.for(${JSON.stringify(runsKey)})] }));`,
+				].join("\n"),
+			);
+			expect(twin).toEqual({ required: { kind: "[object Module]", names: [] }, runs: ["undefined"] });
+			const mod = await loadLegacyPiModule(path.join(await writePackage(files), "index.mjs"));
+			assert(isRecord(mod));
+			expect({ required: mod.required, runs: Reflect.get(globalThis, Symbol.for(runsKey)) }).toEqual(twin);
+		});
+	}
+
+	it("a .mjs file in a type: commonjs package that an import reaches and a require reaches first is one CommonJS record with one body run, where native Bun gives an ES module", async () => {
+		const runsKey = "omp-require-first-mjs";
+		const files = {
+			"package.json": JSON.stringify({ name: "require-first-mjs", type: "commonjs" }),
+			"subject.mjs": `(globalThis[Symbol.for(${JSON.stringify(runsKey)})] ??= []).push(typeof arguments);\n`,
+			"c.cjs": 'module.exports = () => require("./subject.mjs");',
+			"index.mjs": [
+				'import c from "./c.cjs";',
+				"export const viaRequire = c;",
+				'export const viaImport = () => import("./subject.mjs");',
+				"export default function (pi) { void pi; }",
+			].join("\n"),
+		};
+		const twin = await nativeTwin(
+			await writePackage(files),
+			[
+				'const mod = await import("./index.mjs");',
+				"const required = mod.viaRequire();",
+				"const imported = await mod.viaImport();",
+				'console.log("OK " + JSON.stringify({',
+				"	requireKind: Object.prototype.toString.call(required),",
+				"	importNames: Object.keys(imported).sort(),",
+				'	defaultIsRequired: "default" in imported ? imported.default === required : null,',
+				`	runs: globalThis[Symbol.for(${JSON.stringify(runsKey)})],`,
+				"}));",
+			].join("\n"),
+		);
+		// Native Bun's require of a .mjs file makes it an ES module whatever its package's type.
+		expect(twin).toEqual({ requireKind: "[object Module]", importNames: [], defaultIsRequired: null, runs: ["undefined"] });
+		const mod = await loadLegacyPiModule(path.join(await writePackage(files), "index.mjs"));
+		assert(isRecord(mod) && typeof mod.viaRequire === "function" && typeof mod.viaImport === "function");
+		const required: unknown = mod.viaRequire();
+		const imported: unknown = await mod.viaImport();
+		assert(isRecord(imported));
+		expect({
+			requireKind: Object.prototype.toString.call(required),
+			importNames: Object.keys(imported).sort(),
+			defaultIsRequired: "default" in imported ? imported.default === required : null,
+			runs: Reflect.get(globalThis, Symbol.for(runsKey)),
+		}).toEqual({ requireKind: "[object Object]", importNames: ["default"], defaultIsRequired: true, runs: ["object"] });
 	});
 });

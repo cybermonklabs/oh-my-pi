@@ -1,7 +1,7 @@
 /**
  * The JSX and TypeScript transform settings that Bun fixed for this process
- * when it started, for the legacy extension loader's own transform of a
- * CommonJS body ({@link startupTranspiler}).
+ * when it started, read via {@link STARTUP_COMPILER_OPTIONS} by
+ * `ownModuleKind` and `esModuleAnswer` in `legacy-pi-compat.ts`.
  *
  * Bun reads its configuration once, at startup, from the working directory of
  * that moment and from the flags before the script, which stay in
@@ -37,9 +37,6 @@
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
-
-/** A Bun transform loader for source that does not run as it is: JSX, TypeScript, or both. */
-export type StartupLoader = "jsx" | "ts" | "tsx";
 
 /**
  * The startup settings, each present only where configuration sets it, under
@@ -386,29 +383,3 @@ function readStartupCompilerOptions(): StartupCompilerOptions {
 
 /** The transform settings of this process's startup, read when this module is first imported. */
 export const STARTUP_COMPILER_OPTIONS: StartupCompilerOptions = readStartupCompilerOptions();
-
-const STARTUP_TSCONFIG =
-	Object.keys(STARTUP_COMPILER_OPTIONS).length > 0
-		? JSON.stringify({ compilerOptions: STARTUP_COMPILER_OPTIONS })
-		: undefined;
-const startupTranspilers = new Map<StartupLoader, Bun.Transpiler>();
-
-/**
- * The transpiler for `loader` with the startup settings
- * ({@link STARTUP_COMPILER_OPTIONS}), which Bun's own tsconfig reader parses as
- * it parsed them for the process. It emits the automatic JSX runtime's import
- * and drops imports a module uses only as types.
- */
-export function startupTranspiler(loader: StartupLoader): Bun.Transpiler {
-	let transpiler = startupTranspilers.get(loader);
-	if (!transpiler) {
-		transpiler = new Bun.Transpiler({
-			loader,
-			autoImportJSX: true,
-			trimUnusedImports: true,
-			...(STARTUP_TSCONFIG === undefined ? {} : { tsconfig: STARTUP_TSCONFIG }),
-		});
-		startupTranspilers.set(loader, transpiler);
-	}
-	return transpiler;
-}

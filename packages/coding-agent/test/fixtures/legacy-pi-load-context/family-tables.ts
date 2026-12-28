@@ -763,6 +763,9 @@ export const PACKAGE_DATA_VALUE = { value: "assetpkg data v1" };
 export const PACKAGE_NOTES = "assetpkg notes v1\n";
 const MAIN_VALUE = { value: "main.json" };
 const MODULE_VALUE = { value: "module.mjs" };
+const EXTENSION_MAIN_VALUE = { value: "extroot main.json" };
+const DIRECTORY_MAIN_VALUE = { value: "dirroot lib/index.json" };
+const INDEX_VALUE = { value: "indexroot index.json" };
 
 /** The places a literal import names a non-source file by, and how it reads the file; every pair is a member. */
 export const ASSET_TARGET_NAMES = ["relative", "imports", "absolute", "file-url", "bare"] as const;
@@ -960,6 +963,37 @@ export const ASSET_MEMBERS: Readonly<Record<string, AssetMember>> = {
 		computed: true,
 		nativeValue: MAIN_VALUE,
 	},
+	"root.extension-computed": {
+		kind: "root",
+		covers: ["bare target", "computed native selection"],
+		title: "a computed import of a package root whose module is a source file and whose main names a JSON file without its extension from a nested CommonJS file gives native's main",
+		specifier: () => "extroot",
+		computed: true,
+		nativeValue: EXTENSION_MAIN_VALUE,
+	},
+	"root.directory-computed": {
+		kind: "root",
+		covers: ["bare target", "computed native selection"],
+		title: "a computed import of a package root whose module is a source file and whose main is a directory with a JSON index from a nested CommonJS file gives native's main",
+		specifier: () => "dirroot",
+		computed: true,
+		nativeValue: DIRECTORY_MAIN_VALUE,
+	},
+	"root.index-computed": {
+		kind: "root",
+		covers: ["bare target", "computed native selection"],
+		title: "a computed import of a package root whose module is a source file, with no main and a JSON index, from a nested CommonJS file gives native's index",
+		specifier: () => "indexroot",
+		computed: true,
+		nativeValue: INDEX_VALUE,
+	},
+	"root.mjs-main-computed": {
+		kind: "missing",
+		covers: ["bare target", "computed native selection", "missing targets", "keyed errors"],
+		title: "a computed import of a package root with no module whose main only a .mjs file completes from a nested CommonJS file gives native's error, which names the file as native names it",
+		specifier: () => "mjsroot",
+		computed: true,
+	},
 	"exclusion.null-exact": {
 		kind: "exclusion",
 		covers: ["bare target", "exports-map exclusion"],
@@ -1040,6 +1074,27 @@ export const ASSET_LAYOUT: Readonly<Record<string, string>> = {
 	}),
 	"node_modules/mixedroot/main.json": `${JSON.stringify(MAIN_VALUE)}\n`,
 	"node_modules/mixedroot/module.mjs": `export default ${JSON.stringify(MODULE_VALUE)};\n`,
+	"node_modules/extroot/package.json": JSON.stringify({
+		name: "extroot",
+		version: "1.0.0",
+		main: "./main",
+		module: "./module.mjs",
+	}),
+	"node_modules/extroot/main.json": `${JSON.stringify(EXTENSION_MAIN_VALUE)}\n`,
+	"node_modules/extroot/module.mjs": `export default ${JSON.stringify(MODULE_VALUE)};\n`,
+	"node_modules/dirroot/package.json": JSON.stringify({
+		name: "dirroot",
+		version: "1.0.0",
+		main: "./lib",
+		module: "./module.mjs",
+	}),
+	"node_modules/dirroot/lib/index.json": `${JSON.stringify(DIRECTORY_MAIN_VALUE)}\n`,
+	"node_modules/dirroot/module.mjs": `export default ${JSON.stringify(MODULE_VALUE)};\n`,
+	"node_modules/indexroot/package.json": JSON.stringify({ name: "indexroot", version: "1.0.0", module: "./module.mjs" }),
+	"node_modules/indexroot/index.json": `${JSON.stringify(INDEX_VALUE)}\n`,
+	"node_modules/indexroot/module.mjs": `export default ${JSON.stringify(MODULE_VALUE)};\n`,
+	"node_modules/mjsroot/package.json": JSON.stringify({ name: "mjsroot", version: "1.0.0", main: "./lib" }),
+	"node_modules/mjsroot/lib.mjs": 'export default { value: "mjsroot lib.mjs" };\n',
 };
 
 /** The fixture manifest's import map, which the `#imports` targets name. */

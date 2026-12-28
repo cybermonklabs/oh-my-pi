@@ -2540,3 +2540,172 @@ describe("host code's own import of a .cjs file that no load holds, which an imp
 		});
 	}
 });
+
+/** First stack frame whose location matches `target`: function name, 1-based line and 1-based column. */
+function firstFileFrame(stack: string, target: string): { fn: string | null; line: number; column: number } | null {
+	for (const raw of stack.split("\n")) {
+		const at = /^\s+at (.*)$/.exec(raw);
+		if (!at) continue;
+		const named = /^(.*?) \((.*)\)$/.exec(at[1]);
+		const fn = named ? named[1] : null;
+		const location = named ? named[2] : at[1];
+		const pos = /^(.*):(\d+):(\d+)$/.exec(location);
+		if (!pos || pos[1] !== target) continue;
+		return { fn, line: Number(pos[2]), column: Number(pos[3]) };
+	}
+	return null;
+}
+
+const MISSING_IMPORT_CJS = [
+	"const failure = reach => reach.then(() => null, error => {",
+	"	const fields = { class: error?.constructor?.name };",
+	'	for (const key of ["code", "message", "specifier", "referrer", "requireStack", "importKind"]) {',
+	"		if (error?.[key] !== undefined) fields[key] = error[key];",
+	"	}",
+	"	return fields;",
+	"});",
+	'exports.missingImport = () => failure(import("./missing.mjs"));',
+].join("\n");
+
+const THROW_BODY_CJS = [
+	"exports.marker = 1;",
+	"function run() {",
+	'	throw new Error("body-boom");',
+	"}",
+	"run();",
+].join("\n");
+
+function normalizeImporter(value: unknown, importer: string): unknown {
+	return JSON.parse(JSON.stringify(value).replaceAll(importer, "<importer>"));
+}
+
+describe("non-attributed CommonJS routes compile through Bun's native CommonJS compiler", () => {
+	it("P3 bridge diagnostics and stack frame equal native Bun", async () => {
+		const root = await writeTree({
+			"package.json": PACKAGE_JSON,
+			"c.cjs": MISSING_IMPORT_CJS,
+			"throw.cjs": THROW_BODY_CJS,
+			"index.ts": [
+				'export const lazy = () => [import("./c.cjs"), import("./throw.cjs")];',
+				"export const url = import.meta.url;",
+				ENTRY_DEFAULT_EXPORT,
+			].join("\n"),
+		});
+		const cPlain = path.join(root, "c.cjs");
+		const throwPlain = path.join(root, "throw.cjs");
+		const twinRaw = await nativeTwin(
+			root,
+			[
+				'const { createRequire } = await import("node:module");',
+				"const req = createRequire(import.meta.url);",
+				`const c = req(${JSON.stringify(cPlain)});`,
+				"const missing = await c.missingImport();",
+				'let stack = "";',
+				`try { req(${JSON.stringify(throwPlain)}); } catch (error) { stack = String(error?.stack ?? ""); }`,
+				'console.log("OK " + JSON.stringify({ missing, stack }));',
+			].join("\n"),
+		);
+		assert(isRecord(twinRaw) && typeof twinRaw.stack === "string");
+		const twin = {
+			missing: normalizeImporter(twinRaw.missing, cPlain),
+			frame: firstFileFrame(twinRaw.stack, throwPlain),
+		};
+		expect(twin, "native require diagnostics and stack frame").toMatchObject({
+			missing: { referrer: "<importer>" },
+			frame: { fn: "run", line: 3 },
+		});
+
+		const mod = await load(path.join(root, "index.ts"));
+		assert(typeof mod.url === "string");
+		const query = new URL(mod.url).search;
+		const cKey = `${cPlain}${query}`;
+		const throwKey = `${throwPlain}${query}`;
+		const bridge: unknown = Reflect.get(globalThis, "__ompLegacyPiRequireGraphModule");
+		assert(typeof bridge === "function");
+		const c: unknown = bridge(cKey);
+		assert(isRecord(c) && typeof c.missingImport === "function");
+		const missing = normalizeImporter(await c.missingImport(), cKey);
+		let frame: { fn: string | null; line: number; column: number } | null = null;
+		try {
+			bridge(throwKey);
+		} catch (error) {
+			frame = firstFileFrame(String(error instanceof Error ? error.stack : ""), throwKey);
+		}
+		expect({ missing, frame }, "bridge diagnostics and stack frame").toEqual(twin);
+	});
+
+	it("P4 foreign-key serve diagnostics and stack frame equal native Bun", async () => {
+		for (const reach of ["import", "require"] as const) {
+			const root = await writeTree({
+				"package.json": PACKAGE_JSON,
+				"b.cjs": MISSING_IMPORT_CJS,
+				"throw.cjs": THROW_BODY_CJS,
+				"index.ts": [
+					'export const lazy = () => [import("./b.cjs"), import("./throw.cjs")];',
+					"export const url = import.meta.url;",
+					ENTRY_DEFAULT_EXPORT,
+				].join("\n"),
+				"other.ts": ["export const url = import.meta.url;", ENTRY_DEFAULT_EXPORT].join("\n"),
+			});
+			const bPlain = path.join(root, "b.cjs");
+			const throwPlain = path.join(root, "throw.cjs");
+			const twinRaw = await nativeTwin(
+				root,
+				[
+					'const { createRequire } = await import("node:module");',
+					"const req = createRequire(import.meta.url);",
+					reach === "import"
+						? `const b = (await import(${JSON.stringify(bPlain)})).default;`
+						: `const b = req(${JSON.stringify(bPlain)});`,
+					"const missing = await b.missingImport();",
+					'let stack = "";',
+					reach === "import"
+						? `try { await import(${JSON.stringify(throwPlain)}); } catch (error) { stack = String(error?.stack ?? ""); }`
+						: `try { req(${JSON.stringify(throwPlain)}); } catch (error) { stack = String(error?.stack ?? ""); }`,
+					'console.log("OK " + JSON.stringify({ missing, stack }));',
+				].join("\n"),
+			);
+			assert(isRecord(twinRaw) && typeof twinRaw.stack === "string");
+			const twin = {
+				missing: normalizeImporter(twinRaw.missing, bPlain),
+				frame: firstFileFrame(twinRaw.stack, throwPlain),
+			};
+			expect(twin, `native ${reach} diagnostics and stack frame`).toMatchObject({
+				missing: { referrer: "<importer>" },
+				frame: { fn: "run", line: 3 },
+			});
+
+			const l1 = await load(path.join(root, "index.ts"));
+			const l2 = await load(path.join(root, "other.ts"));
+			assert(typeof l1.url === "string" && typeof l2.url === "string");
+			const q1 = new URL(l1.url).search;
+			const q2 = new URL(l2.url).search;
+			const bKey1 = `${bPlain}${q1}`;
+			const throwKey1 = `${throwPlain}${q1}`;
+			const bKey2 = `${bPlain}${q2}`;
+			const throwKey2 = `${throwPlain}${q2}`;
+			let missing: unknown;
+			let frame: { fn: string | null; line: number; column: number } | null = null;
+			if (reach === "import") {
+				const ns: unknown = await import(bKey2);
+				assert(isRecord(ns) && isRecord(ns.default) && typeof ns.default.missingImport === "function");
+				missing = normalizeImporter(await ns.default.missingImport(), bKey1);
+				try {
+					await import(throwKey2);
+				} catch (error) {
+					frame = firstFileFrame(String(error instanceof Error ? error.stack : ""), throwKey1);
+				}
+			} else {
+				const b: unknown = hostRequire(bKey2);
+				assert(isRecord(b) && typeof b.missingImport === "function");
+				missing = normalizeImporter(await b.missingImport(), bKey1);
+				try {
+					hostRequire(throwKey2);
+				} catch (error) {
+					frame = firstFileFrame(String(error instanceof Error ? error.stack : ""), throwKey1);
+				}
+			}
+			expect({ missing, frame }, `foreign-key ${reach} diagnostics and stack frame`).toEqual(twin);
+		}
+	});
+});

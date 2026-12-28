@@ -269,7 +269,12 @@ declare module "bun:loader" {
 		step: { decision: Contents; loader?: never } | { loader: BunLoaderName; decision?: never },
 	): unknown;
 
-	/** Bun's own compile of one CommonJS file, under `key`, wrapped as Bun's own loading wraps it. */
+	/**
+	 * Bun's own compile of one CommonJS file, under `key`, wrapped as Bun's own loading wraps it, whatever module type
+	 * Bun's resolver gives the key's plain path. Text that Bun gives an ES module both under the CommonJS type and with
+	 * no type, such as text with an `export` or `import` statement, a top-level `await` or `import.meta` alone, throws a
+	 * TypeError.
+	 */
 	export function compileCommonJS(request: {
 		key: string;
 		source: string;
