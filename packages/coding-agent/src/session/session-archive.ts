@@ -35,6 +35,7 @@ import {
 	SESSION_HEADER_READ_LIMIT,
 	sessionLeaseId,
 	sessionStagingPath,
+	type UnleasedResumeConsent,
 	unleasedClaimError,
 } from "./session-storage";
 import { confirmWriterClaim, confirmWriterClaimNow, revokeLease, type WriterLease } from "./writer-lease";
@@ -932,9 +933,15 @@ export interface RestoreLease {
  * live path on the file store and confirmed ({@link confirmWriterClaim}). Nothing is touched when it refuses: another
  * live process holds the session ({@link SessionHeldElsewhereError}), since that process writes the live transcript
  * and its artifacts; the store counted the claim held without its ownership lease (the store's reason); or which
- * session the archive is cannot be decided.
+ * session the archive is cannot be decided. `options.allowUnleasedResume` is the caller's explicit opt-in to resume on
+ * a store that takes no ownership lease: the lease carries it for the session the archive holds alone
+ * ({@link WriterLease.consent}).
  */
-export async function claimRestoreLease(archiveFile: string, agentDir?: string): Promise<RestoreLease> {
+export async function claimRestoreLease(
+	archiveFile: string,
+	agentDir?: string,
+	options?: { allowUnleasedResume?: UnleasedResumeConsent },
+): Promise<RestoreLease> {
 	const sessionPath = restorePath(archiveFile, agentDir);
 	const sessionId = await restoreIdentity(archiveFile, sessionPath);
 	if (sessionId instanceof Error) throw sessionId;
@@ -948,7 +955,11 @@ export async function claimRestoreLease(archiveFile: string, agentDir?: string):
 		);
 	}
 	try {
-		const lease = await confirmWriterClaim(storage, { sessionId, file: sessionPath, release });
+		const lease = await confirmWriterClaim(
+			storage,
+			{ sessionId, file: sessionPath, release },
+			{ allowUnleasedResume: options?.allowUnleasedResume },
+		);
 		return {
 			lease,
 			release: () => {
@@ -1084,8 +1095,43 @@ export async function restoreArchivedSession(
 	agentDir?: string,
 ): Promise<RestoredSession> {
 	const dir = agentDir ?? getAgentDir();
+	return withRestoreGcLock(dir, archiveFile, () => restoreArchivedSessionLocked(lease, archiveFile, dir));
+}
+
+/**
+ * {@link restoreArchivedSession} for a caller that holds no lease of the session yet and must judge the restore
+ * before it moves anything (a switch on a store that takes no ownership lease): everything it decides on is read
+ * inside the gc lock. Inside the lock it takes the restore's lease ({@link claimRestoreLease}, minted with the
+ * caller's opt-in `allowUnleasedResume`), so the lease is of the session the archive holds then, not of one a read
+ * before the lock saw; it hands that lease to `admit`, which judges it (and anything else it must read under the
+ * lock) and throws to refuse; only then does it restore under the lease, and it gives the claim back however that
+ * ends. A refusal leaves the archive and the sessions tree as they were.
+ */
+export async function restoreArchivedSessionAdmitted(
+	archiveFile: string,
+	admit: (lease: WriterLease) => Promise<void>,
+	options?: { agentDir?: string; allowUnleasedResume?: UnleasedResumeConsent },
+): Promise<RestoredSession> {
+	const dir = options?.agentDir ?? getAgentDir();
+	return withRestoreGcLock(dir, archiveFile, async () => {
+		const held = await claimRestoreLease(archiveFile, dir, { allowUnleasedResume: options?.allowUnleasedResume });
+		try {
+			await admit(held.lease);
+			return await restoreArchivedSessionLocked(held.lease, archiveFile, dir);
+		} finally {
+			held.release();
+		}
+	});
+}
+
+/** Run `restore` holding the gc lock of `dir`, waiting up to 30 s for a maintenance run that holds it. */
+async function withRestoreGcLock(
+	dir: string,
+	archiveFile: string,
+	restore: () => Promise<RestoredSession>,
+): Promise<RestoredSession> {
 	try {
-		return await withGcLock(dir, () => restoreArchivedSessionLocked(lease, archiveFile, dir), { waitMs: 30_000 });
+		return await withGcLock(dir, restore, { waitMs: 30_000 });
 	} catch (error) {
 		if (error instanceof Error && error.message.startsWith("GC already running")) {
 			throw new Error(
