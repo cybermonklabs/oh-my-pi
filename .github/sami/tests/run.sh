@@ -76,6 +76,7 @@ trap 'rm -rf -- "$scratch"' EXIT
 pass=0
 fail=0
 skip=0
+os="$(uname -s)"
 
 # findings_out imports sc.py, whose bytecode takes about 0.4 s to compile:
 # compiled once, outside the tree, so that each case's python3 -B (which
@@ -452,6 +453,14 @@ own_default() {
 run() {
 	local name="$1" want="$2" msg="$3" entries="$4" body="$5"
 	if [ -n "$only" ] && ! [[ "$name" =~ $only ]]; then return 0; fi
+	# The XV* cases are the Linux job's display step, which reads
+	# /proc/<pid>/stat and uses GNU stat (-c), getfacl and setfacl. Only XV6,
+	# XV11, XV11b and XV12 stop before it, in the lists every job reads.
+	if [ "$os" != Linux ] && [[ "$name" == XV* && "$name" != XV@(6|11|11b|12)-* ]]; then
+		skip=$((skip + 1))
+		printf 'SKIP %-44s the display step runs on Linux only; this is %s\n' "$name" "$os"
+		return 0
+	fi
 	local w
 	w="$(mktemp -d "$scratch/case.XXXXXX")"
 	mkdir -p "$w/bin" "$w/repo/.github/sami" "$w/tmp" "$w/logs" "$w/reflink"
@@ -631,6 +640,7 @@ if [ "${LEGACY:-0}" != 1 ]; then
 fi
 case "\$inv" in ignored | ignored-display | ignored-root | ignored-opt | opt-build) has --test_timeout=1200 ;; esac
 case "\$inv" in ignored-display | ignored-root | sticky-user | sticky-root | ignored-opt | opt-build) has --strategy=TestRunner=local ;; esac
+case " \${args[*]} " in *" --test_arg=--include-ignored "*) has --strategy=TestRunner=local ;; esac
 [ "\$inv" = ignored-display ] || [ -z "\$display" ] || { echo "stub: bazel test (\$inv) gives DISPLAY" >&2; exit 2; }
 if [ "\$inv" = main ]; then
 	[ "\${targets[0]:-}" = //crates/... ] || { echo "stub: main run's targets are [\${targets[*]}]" >&2; exit 2; }
@@ -1637,6 +1647,10 @@ export CAN="$PR p::canary"
 ONLY="$ONLYT" CANARY="$CAN" KNOWN_OUTPUT="$CAN" OWN_TESTS="m::langinfo m::strftime p::canary" OWN_PRINTS="p::canary" run K1-only-listed-tests-ran 0 "Ran here, as .github/sami/only.txt names: $D m::strftime" '' 'exit 9'
 ONLY="$ONLYT
 $D m::gone" CANARY="$CAN" KNOWN_OUTPUT="$CAN" OWN_TESTS="m::langinfo m::strftime p::canary" OWN_PRINTS="p::canary" run K2-only-listed-test-absent 1 "$D m::gone is in .github/sami/only.txt but did not run here" '' 'exit 9'
+# K18: a listed test that is #[ignore]d runs too. Without --include-ignored
+# libtest reports it ignored, and nothing runs it (sami-checks run
+# 52238303943, the open built-in's Launch Services test).
+ONLY="$ONLYT" CANARY="$CAN" KNOWN_OUTPUT="$CAN" OWN_TESTS="m::langinfo m::strftime p::canary" OWN_PRINTS="p::canary" NOT_MSG='::error' OWN_BODY="if [ \"\$OWN_TARGET\" = $D ]; then case \" \${args[*]} \" in *' --test_arg=--include-ignored '*) ;; *) FILTERED=1 rt $D PASSED lt_ignored m::langinfo m::strftime >\"\$bep\"; exit 0 ;; esac; fi; own_default" run K18-only-listed-ignored-test-runs 0 "Ran here, as .github/sami/only.txt names: $D m::strftime" '' 'exit 9'
 ONLY="$ONLYT" CANARY="$CAN" KNOWN_OUTPUT="$CAN" OWN_TESTS="m::langinfo m::strftime p::canary" OWN_PRINTS="" run K3-only-nothing-printed 1 'UNKNOWN: no passing test.s output' '' 'exit 9'
 ONLY="$ONLYT" CANARY="$CAN" KNOWN_OUTPUT="$D m::langinfo" OWN_TESTS="m::langinfo m::strftime p::canary" OWN_PRINTS="m::langinfo" run K4-only-canary-silent 1 "UNKNOWN: the canary $PR p::canary printed nothing" '' 'exit 9'
 ONLY="$ONLYT" CANARY="$CAN" KNOWN_OUTPUT="$CAN" OWN_TESTS="m::langinfo m::strftime p::canary" OWN_PRINTS="p::canary" OWN_BODY="if [ \"\$OWN_TARGET\" = $D ]; then FMT=json rt $D FAILED printf '{ \"type\": \"suite\", \"event\": \"started\", \"test_count\": 2 }\n{ \"type\": \"test\", \"name\": \"m::langinfo\", \"event\": \"failed\", \"stdout\": \"left: 1\" }\n{ \"type\": \"test\", \"name\": \"m::strftime\", \"event\": \"ok\" }\n{ \"type\": \"suite\", \"event\": \"failed\", \"passed\": 1, \"failed\": 1, \"ignored\": 0, \"measured\": 0, \"filtered_out\": 1, \"exec_time\": 0.0 }\n' >\"\$bep\"; exit 3; fi; own_default" run K5-only-listed-test-fails 1 "$D m::langinfo failed and is not in" '' 'exit 9'

@@ -55,9 +55,10 @@
 # sami-checks.yml's rust-test-compare job reads to check that a run from a
 # build seed and a cold run of one commit agree test by test.
 # With RUST_TEST_ONLY naming a list (the macOS job names that inventory), it
-# runs only the tests that list names, each target once with --exact, and
-# fails unless each of them ran here; the failure, skip and output rules are
-# the same.
+# runs only the tests that list names, each target once with --exact and
+# --include-ignored (a listed test may be #[ignore]d, and no other job runs
+# it), and fails unless each of them ran here; the failure, skip and output
+# rules are the same.
 #
 # Skips. libtest has no outcome for a test that skips itself: such a test
 # returns early, and passes. So a test that cannot run here prints the marker
@@ -971,7 +972,9 @@ if [ -z "$only" ]; then
 	done
 else
 	# Only the listed tests, and the canary: each target once, with libtest's
-	# --exact filters for its names.
+	# --exact filters for its names. Out of the sandbox: one of them launches an
+	# application, and macOS ignores the arguments and the environment that a
+	# sandboxed process gives an application.
 	{
 		cat "$tmp/only.tsv"
 		printf '%s\n' "$RUST_TEST_CANARY" | awk '{ t = $1; $1 = ""; sub(/^ +/, ""); print t "\t" $0 }'
@@ -983,7 +986,7 @@ else
 		while IFS=$'\t' read -r t name; do
 			[ "$t" = "$target" ] && filters+=(--test_arg="$name")
 		done <"$tmp/only-run.tsv"
-		bazel_test "only-$n" "$tmpdir_under" "${flaky_flags[@]}" --test_arg=--exact "${filters[@]}" -- "$target"
+		bazel_test "only-$n" "$tmpdir_under" --strategy=TestRunner=local "${flaky_flags[@]}" --test_arg=--include-ignored --test_arg=--exact "${filters[@]}" -- "$target"
 	done < <(cut -f1 "$tmp/only-run.tsv" | LC_ALL=C sort -u)
 fi
 if [ ! -s "$rows" ]; then
