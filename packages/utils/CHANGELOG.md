@@ -45,6 +45,7 @@
 
 ### Fixed
 
+- `fetchWithRetry` keeps its default limit of a minute when `maxDelayMs` is 0 or below, instead of trying again without any wait.
 - `readByteSourceChunks` rejects a reversed, negative or non-integer range with an `ArchiveError` before any read, instead of yielding nothing, and a chunked read of a plain tar member holds each range to its own length, so a source that returns one range short and the next one long fails the read instead of yielding shifted bytes
 - `writeTarArchive` holds a `Blob` member's stream and padding to the size its header records, so a file that grows or shrinks while it is packed fails the write instead of being written under a header with its old size; it also takes an async iterable of members, each taken once the one before it is written
 - `ArchiveReader.readFileChunks` refuses a member over `maxMemberSize` naming the member size limit, not memory, since a chunked read never holds the member whole

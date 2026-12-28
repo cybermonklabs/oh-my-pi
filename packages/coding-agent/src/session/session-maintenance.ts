@@ -7639,7 +7639,7 @@ export class SessionMaintenance {
 										maxAttempts: retrySettings.maxRetries + 1,
 										baseDelayMs: retrySettings.baseDelayMs,
 										maxDelayMs:
-											retrySettings.maxDelayMs === 0 ? Number.MAX_SAFE_INTEGER : retrySettings.maxDelayMs,
+											retrySettings.maxDelayMs > 0 ? retrySettings.maxDelayMs : Number.MAX_SAFE_INTEGER,
 										onRetry: () => {
 											summaryProviderRetried = true;
 										},

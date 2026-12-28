@@ -764,7 +764,9 @@ export interface StreamOptions {
 	 * If the server's requested delay exceeds this value, the request fails immediately
 	 * with an error containing the requested delay, allowing higher-level retry logic
 	 * to handle it with user visibility.
-	 * Default: 60000 (60 seconds). Set to 0 to disable the cap.
+	 * Default: 60000 (60 seconds). At 0 or below, calls through the Anthropic client and Cursor calls have no cap.
+	 * Chat completions, Responses, Azure and Google calls, and Kimi Code and Synthetic in either format, keep a cap of
+	 * 60 seconds.
 	 */
 	maxRetryDelayMs?: number;
 	/**

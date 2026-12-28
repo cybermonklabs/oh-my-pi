@@ -1,4 +1,5 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
+import { scheduler } from "node:timers/promises";
 import {
 	extractRetryHint,
 	type FetchWithRetryOptions,
@@ -242,6 +243,21 @@ it("clamps elapsed retry-after HTTP dates and accepts delimited numeric values w
 	expect(extractRetryHint(undefined, '{"error":"rate_limited","retry-after":""}')).toBeUndefined();
 	expect(extractRetryHint(undefined, "Retry-After:\n500")).toBeUndefined();
 	expect(extractRetryHint(undefined, "retry-after: 30-60")).toBeUndefined();
+});
+
+it.each([0, -1])("keeps the default cap on a wait when the caller's is %d", async maxDelayMs => {
+	const waits: number[] = [];
+	const wait = spyOn(scheduler, "wait").mockImplementation(async ms => void waits.push(ms!));
+	const asking = (seconds: string) => async () =>
+		new Response("busy", { status: 503, headers: { "Retry-After": seconds } });
+	try {
+		await runFetch(asking("60"), { maxDelayMs });
+		expect(waits).toEqual([60_000, 60_000]);
+		await runFetch(asking("61"), { maxDelayMs });
+		expect(waits).toHaveLength(2);
+	} finally {
+		wait.mockRestore();
+	}
 });
 
 it("honors a body Retry-After HTTP date when deciding whether to fail fast in fetchWithRetry", async () => {
