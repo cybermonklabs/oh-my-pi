@@ -1,0 +1,334 @@
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import {
+	createInitializedDirectory,
+	type FamilyRef,
+	gateCovers,
+	type GateToken,
+	inspectDirectory,
+	isRefusal,
+	JournalNsUsageError,
+	NS_DIR,
+	resolveFamily,
+	tryWithGates,
+} from "../../../src/session/journal-ns";
+import { allocateSlot, leaseRecordPath } from "../../../src/session/journal-ns/domain";
+import { domainUnderGate } from "../../../src/session/journal-ns/gates";
+import {
+	allocationLines,
+	appendBulkAllocations,
+	countGateLocks,
+	countMetadataReads,
+	failGatePrimitive,
+	runNsChildSync,
+	spawnNsChild,
+	type TmpDomain,
+	tmpDomain,
+} from "../../helpers/journal-ns";
+
+function family(target: string): FamilyRef {
+	const resolved = resolveFamily(target, "mutate");
+	if (isRefusal(resolved)) throw new Error(`${target} did not resolve: ${JSON.stringify(resolved)}`);
+	return resolved;
+}
+
+/** In a second process: take the gate of `target`'s directory once and report what came back. */
+function childTriesGate(...targets: string[]): unknown[] {
+	return runNsChildSync(`
+for (const target of ${JSON.stringify(targets)}) {
+	const fam = ns.resolveFamily(target, "mutate");
+	say(ns.isRefusal(fam) ? fam : ns.tryWithGates([fam], () => "ran"));
+}`);
+}
+
+/** Whether names fold case where `dir` lives: the expected probed policy. */
+function expectedPolicy(dir: string): "exact" | "ascii-fold" {
+	const probe = path.join(dir, "Probe-Case");
+	fs.writeFileSync(probe, "");
+	try {
+		return fs.existsSync(path.join(dir, "probe-case")) ? "ascii-fold" : "exact";
+	} finally {
+		fs.unlinkSync(probe);
+	}
+}
+
+describe("journal-ns domains and gates", () => {
+	let scratch: TmpDomain;
+
+	beforeEach(() => {
+		scratch = tmpDomain();
+	});
+
+	afterEach(() => {
+		scratch.remove();
+	});
+
+	it("createInitializedDirectory makes a ready domain and refuses an existing directory", () => {
+		const dir = path.join(scratch.root, "fresh");
+		const status = createInitializedDirectory(dir, "archive");
+		const stat = fs.statSync(dir, { bigint: true });
+		expect(status).toEqual({
+			dir,
+			identity: { volume: String(stat.dev), fileId: String(stat.ino) },
+			state: "ready",
+			role: "archive",
+			namePolicy: expectedPolicy(scratch.root),
+		});
+		expect(inspectDirectory(dir)).toEqual(status);
+		if (process.platform !== "win32") expect(fs.statSync(path.join(dir, NS_DIR)).mode & 0o777).toBe(0o700);
+		const registry = JSON.parse(fs.readFileSync(path.join(dir, NS_DIR, "registry"), "utf8"));
+		expect(registry).toMatchObject({
+			format: "omp-ns/1",
+			dir: { volume: String(stat.dev), fileId: String(stat.ino) },
+			state: "ready",
+			customJournals: [],
+		});
+		expect(allocationLines(dir)).toEqual([]);
+
+		// An existing directory is occupied, not a lock-domain refusal, and stays uninitialized.
+		const existing = path.join(scratch.root, "existing");
+		fs.mkdirSync(existing);
+		expect(createInitializedDirectory(existing, "sessions")).toEqual({ kind: "occupied", path: existing });
+		expect(fs.existsSync(path.join(existing, NS_DIR))).toBe(false);
+		expect(inspectDirectory(existing)).toMatchObject({ dir: existing, state: "uninitialized" });
+
+		// A ready domain is occupied too, and its registry is untouched.
+		expect(createInitializedDirectory(dir, "sessions")).toEqual({ kind: "occupied", path: dir });
+		expect(JSON.parse(fs.readFileSync(path.join(dir, NS_DIR, "registry"), "utf8"))).toEqual(registry);
+	});
+
+	it("an uninitialized directory resolves for read and refuses for mutate", () => {
+		const dir = path.join(scratch.root, "legacy");
+		fs.mkdirSync(dir);
+		const stat = fs.statSync(dir, { bigint: true });
+		expect(resolveFamily(path.join(dir, "a.jsonl"), "read")).toEqual({
+			__brand: "FamilyRef",
+			path: path.join(dir, "a.jsonl"),
+			dir,
+			dirIdentity: { volume: String(stat.dev), fileId: String(stat.ino) },
+			stem: "a",
+			entry: "journal",
+			slotKey: "a.jsonl",
+		});
+		expect(resolveFamily(path.join(dir, "a.jsonl"), "mutate")).toEqual({
+			kind: "lock-domain-unavailable",
+			dir,
+			reason: expect.any(String),
+			rerun: `omp session init-file-storage --apply --session-dir ${dir}`,
+		});
+		// Control: the same name in a ready domain resolves for mutate.
+		expect(isRefusal(resolveFamily(path.join(scratch.dir, "a.jsonl"), "mutate"))).toBe(false);
+	});
+
+	it("a child process gets busy while this process holds the gate, and a different directory does not contend", () => {
+		const other = scratch.domain("other").dir;
+		const held = family(path.join(scratch.dir, "a.jsonl"));
+		const seen = tryWithGates([held], () =>
+			childTriesGate(path.join(scratch.dir, "b.jsonl"), path.join(other, "c.jsonl")),
+		);
+		expect(seen).toEqual([{ kind: "busy", path: scratch.dir }, "ran"]);
+		// Released: the child takes it.
+		expect(childTriesGate(path.join(scratch.dir, "b.jsonl"))).toEqual(["ran"]);
+	});
+
+	it("takes one gate for two spellings of one directory", () => {
+		const link = path.join(scratch.root, "link-to-sessions");
+		fs.symlinkSync(scratch.dir, link, "dir");
+		const rootLink = path.join(scratch.root, "root-link");
+		fs.symlinkSync(scratch.root, rootLink, "dir");
+		const relative = path.relative(process.cwd(), scratch.dir);
+		const families = [
+			family(path.join(scratch.dir, "a.jsonl")),
+			family(path.join(link, "b.jsonl")),
+			family(path.join(relative, "c.jsonl")),
+			family(path.join(rootLink, "sessions", "d.jsonl")),
+		];
+		// The relative spelling resolves to the absolute one; the two links are spellings of their own.
+		expect(new Set(families.map(f => f.dir)).size).toBe(3);
+		const locks = countGateLocks();
+		try {
+			expect(tryWithGates(families, () => "ran")).toBe("ran");
+			expect(locks.calls()).toBe(1);
+		} finally {
+			locks.restore();
+		}
+	});
+
+	it("two hard links of one journal in one directory are one gate", () => {
+		const a = path.join(scratch.dir, "a.jsonl");
+		fs.writeFileSync(a, '{"type":"session"}\n');
+		fs.linkSync(a, path.join(scratch.dir, "b.jsonl"));
+		const families = [family(a), family(path.join(scratch.dir, "b.jsonl"))];
+		const locks = countGateLocks();
+		try {
+			expect(tryWithGates(families, () => "ran")).toBe("ran");
+			expect(locks.calls()).toBe(1);
+		} finally {
+			locks.restore();
+		}
+	});
+
+	it("refuses a route substituted after resolve", () => {
+		const resolved = family(path.join(scratch.dir, "a.jsonl"));
+		fs.renameSync(scratch.dir, path.join(scratch.root, "sessions.moved"));
+		// Another ready domain takes the place of the resolved directory.
+		expect(isRefusal(createInitializedDirectory(scratch.dir, "sessions"))).toBe(false);
+		let ran = false;
+		expect(
+			tryWithGates([resolved], () => {
+				ran = true;
+			}),
+		).toMatchObject({ kind: "changed", path: resolved.path });
+		expect(ran).toBe(false);
+		// Control: the same name resolved again in the new directory takes its gate.
+		expect(tryWithGates([family(path.join(scratch.dir, "a.jsonl"))], () => "ran")).toBe("ran");
+	});
+
+	it("the gate is the directory itself: removing an unrelated sidecar does not change it", () => {
+		for (const name of ["a.jsonl.spend", ".a.jsonl.lock", ".a.jsonl.lock.os", "notes.txt"]) {
+			fs.writeFileSync(path.join(scratch.dir, name), "");
+		}
+		const held = family(path.join(scratch.dir, "a.jsonl"));
+		const seen = tryWithGates([held], () => {
+			for (const name of ["a.jsonl.spend", ".a.jsonl.lock", ".a.jsonl.lock.os", "notes.txt"]) {
+				fs.unlinkSync(path.join(scratch.dir, name));
+			}
+			return childTriesGate(path.join(scratch.dir, "a.jsonl"));
+		});
+		expect(seen).toEqual([{ kind: "busy", path: scratch.dir }]);
+		expect(childTriesGate(path.join(scratch.dir, "a.jsonl"))).toEqual(["ran"]);
+	});
+
+	it("a removed or substituted lease record refuses, never bootstraps", async () => {
+		const resolved = family(path.join(scratch.dir, "a.jsonl"));
+		const slot = tryWithGates([resolved], gates => allocateSlot(domainUnderGate(gates, resolved), resolved.slotKey));
+		if (isRefusal(slot)) throw new Error(`slot not allocated: ${JSON.stringify(slot)}`);
+		const record = leaseRecordPath(scratch.dir, slot);
+		expect(tryWithGates([resolved], () => "ran")).toBe("ran");
+
+		const holder = spawnNsChild(`
+const lease = nsNative.journalNsNative().openLease(${JSON.stringify(record)}, "omp-ns-test-lease");
+say(lease.tryLock() ? "held" : "busy");
+await waitLine();
+lease.close();`);
+		try {
+			expect(await holder.next()).toBe("held");
+			const lines = allocationLines(scratch.dir);
+			const slotsDir = path.join(scratch.dir, NS_DIR, "slots");
+
+			fs.unlinkSync(record);
+			expect(tryWithGates([resolved], () => "ran")).toMatchObject({
+				kind: "lock-domain-unavailable",
+				dir: scratch.dir,
+			});
+			expect(allocationLines(scratch.dir)).toEqual(lines);
+			expect(fs.readdirSync(slotsDir)).toEqual([]);
+
+			fs.writeFileSync(record, "");
+			expect(tryWithGates([resolved], () => "ran")).toMatchObject({
+				kind: "lock-domain-unavailable",
+				dir: scratch.dir,
+			});
+			expect(allocationLines(scratch.dir)).toEqual(lines);
+			expect(fs.readdirSync(slotsDir)).toEqual([path.basename(record)]);
+		} finally {
+			holder.send("done");
+			expect(await holder.finish()).toBe(0);
+		}
+	});
+
+	it("a registry copied from another directory is refused", () => {
+		const other = scratch.domain("other").dir;
+		const before = family(path.join(other, "x.jsonl"));
+		fs.copyFileSync(path.join(scratch.dir, NS_DIR, "registry"), path.join(other, NS_DIR, "registry"));
+		expect(resolveFamily(path.join(other, "x.jsonl"), "mutate")).toMatchObject({
+			kind: "lock-domain-unavailable",
+			dir: other,
+		});
+		expect(inspectDirectory(other)).toMatchObject({ dir: other, problem: expect.any(String) });
+		expect(tryWithGates([before], () => "ran")).toMatchObject({ kind: "lock-domain-unavailable", dir: other });
+		// Control: the directory the registry belongs to is unaffected.
+		expect(tryWithGates([family(path.join(scratch.dir, "x.jsonl"))], () => "ran")).toBe("ran");
+	});
+
+	it("refuses a directory whose gate primitive reports ENOLCK or EOPNOTSUPP", () => {
+		const resolved = family(path.join(scratch.dir, "a.jsonl"));
+		const listing = () => [fs.readdirSync(scratch.dir), fs.readdirSync(path.join(scratch.dir, NS_DIR))];
+		const before = listing();
+		for (const code of ["ENOLCK", "EOPNOTSUPP"]) {
+			const seam = failGatePrimitive(code);
+			try {
+				let ran = false;
+				const result = tryWithGates([resolved], () => {
+					ran = true;
+					fs.writeFileSync(path.join(scratch.dir, "a.jsonl"), "{}\n");
+				});
+				expect(result).toEqual({ kind: "unsupported", path: scratch.dir, reason: expect.stringContaining(code) });
+				expect(ran).toBe(false);
+				expect(listing()).toEqual(before);
+
+				const fresh = path.join(scratch.root, `fresh-${code}`);
+				expect(createInitializedDirectory(fresh, "sessions")).toEqual({
+					kind: "unsupported",
+					path: fresh,
+					reason: expect.stringContaining(code),
+				});
+				expect(fs.existsSync(path.join(fresh, NS_DIR))).toBe(false);
+			} finally {
+				seam.restore();
+			}
+		}
+		// Control: the real primitive takes the gate.
+		expect(tryWithGates([resolved], () => "ran")).toBe("ran");
+	});
+
+	it("reads only the allocation log's new tail after the first gate", () => {
+		appendBulkAllocations(scratch.dir, 10_000);
+		const logBytes = fs.statSync(path.join(scratch.dir, NS_DIR, "allocations")).size;
+		const resolved = family(path.join(scratch.dir, "a.jsonl"));
+		const reads = countMetadataReads();
+		try {
+			expect(tryWithGates([resolved], () => "ran")).toBe("ran");
+			expect(reads.bytes()).toBe(logBytes);
+
+			// Another process allocates one slot; this process then reads only that line.
+			const allocated = runNsChildSync(`
+const fam = ns.resolveFamily(${JSON.stringify(path.join(scratch.dir, "b.jsonl"))}, "mutate");
+say(ns.tryWithGates([fam], gates => nsDomain.allocateSlot(nsGates.domainUnderGate(gates, fam), fam.slotKey)));`);
+			expect(allocated).toMatchObject([{ seq: 10_001, slotKey: "b.jsonl" }]);
+			reads.reset();
+			const other = family(path.join(scratch.dir, "b.jsonl"));
+			const seenSlot = tryWithGates([resolved, other], gates => domainUnderGate(gates, other).slots.get("b.jsonl"));
+			expect(seenSlot).toMatchObject({ seq: 10_001, slotKey: "b.jsonl" });
+			expect(reads.bytes()).toBeGreaterThan(0);
+			expect(reads.bytes()).toBeLessThan(4096);
+		} finally {
+			reads.restore();
+		}
+	});
+
+	it("a commit body that returns a promise throws a usage error and the gate is released", () => {
+		const resolved = family(path.join(scratch.dir, "a.jsonl"));
+		expect(() => tryWithGates([resolved], async () => "late")).toThrow(JournalNsUsageError);
+		expect(childTriesGate(path.join(scratch.dir, "a.jsonl"))).toEqual(["ran"]);
+		expect(tryWithGates([resolved], () => "ran")).toBe("ran");
+	});
+
+	it("nested tryWithGates throws a usage error", () => {
+		const outer = family(path.join(scratch.dir, "a.jsonl"));
+		const inner = family(path.join(scratch.domain("other").dir, "b.jsonl"));
+		let token: GateToken | undefined;
+		expect(() =>
+			tryWithGates([outer], gates => {
+				token = gates;
+				expect(gateCovers(gates, outer)).toBe(true);
+				expect(gateCovers(gates, inner)).toBe(false);
+				return tryWithGates([inner], () => "inner");
+			}),
+		).toThrow(JournalNsUsageError);
+		// The token is dead once its commit ends, and both gates are free.
+		expect(gateCovers(token!, outer)).toBe(false);
+		expect(tryWithGates([outer, inner], () => "ran")).toBe("ran");
+	});
+});

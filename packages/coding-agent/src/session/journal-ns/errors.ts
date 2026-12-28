@@ -65,6 +65,13 @@ export function isRefusal(value: unknown): value is NsRefusal {
 	return typeof kind === "string" && Object.hasOwn(REFUSAL_KINDS, kind);
 }
 
+/** An answer the module cannot determine (design I, L5): never read as "free" or "empty". */
+export interface Unknown {
+	readonly kind: "unknown";
+	readonly reason: string;
+	readonly scope?: string;
+}
+
 /** A programmer error: a wrong token, nested gates, a promise returned from a gate body, a revoked binding used. */
 export class JournalNsUsageError extends Error {
 	constructor(message: string) {

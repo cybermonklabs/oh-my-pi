@@ -1,0 +1,250 @@
+/**
+ * Fixtures for the journal-ns rows: a ready domain in a scratch directory, a second process that runs a script
+ * against the same module, and native seams that count or fail a primitive.
+ */
+import { randomBytes } from "node:crypto";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { createInitializedDirectory, type DirRole, type DomainStatus, isRefusal } from "../../src/session/journal-ns";
+import { NS_DIR } from "../../src/session/journal-ns/names";
+import {
+	__setJournalNsNativeForTests,
+	defaultJournalNsNative,
+	type NsDirectoryHandle,
+} from "../../src/session/journal-ns/native";
+
+const PACKAGE_DIR = path.resolve(import.meta.dir, "..", "..");
+const MODULE_DIR = path.join(PACKAGE_DIR, "src", "session", "journal-ns");
+
+/** A scratch root holding ready domains; `remove()` deletes it. */
+export interface TmpDomain {
+	readonly root: string;
+	/** The first ready domain, `<root>/sessions`. */
+	readonly dir: string;
+	readonly status: DomainStatus;
+	/** Another ready domain under the same root. */
+	domain(name: string, role?: DirRole): DomainStatus;
+	remove(): void;
+}
+
+export function tmpDomain(role: DirRole = "sessions"): TmpDomain {
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), "omp-ns-"));
+	const domain = (name: string, domainRole: DirRole = role): DomainStatus => {
+		const status = createInitializedDirectory(path.join(root, name), domainRole);
+		if (isRefusal(status)) throw new Error(`domain ${name} not created: ${JSON.stringify(status)}`);
+		return status;
+	};
+	const status = domain("sessions");
+	return { root, dir: status.dir, status, domain, remove: () => fs.rmSync(root, { recursive: true, force: true }) };
+}
+
+/** The lines of a domain's allocation log. */
+export function allocationLines(dir: string): string[] {
+	const text = fs.readFileSync(path.join(dir, NS_DIR, "allocations"), "utf8");
+	return text === "" ? [] : text.trimEnd().split("\n");
+}
+
+/**
+ * Append `count` well-formed allocation lines for keys `bulk-<n>.jsonl` (no lease records: these slots are never
+ * gated). Each line is one write, as the module appends.
+ */
+export function appendBulkAllocations(dir: string, count: number): void {
+	const existing = allocationLines(dir).length;
+	const lines: string[] = [];
+	for (let n = 1; n <= count; n++) {
+		const seq = existing + n;
+		lines.push(
+			JSON.stringify({
+				seq,
+				slotKey: `bulk-${seq}.jsonl`,
+				slotId: seq.toString(16).padStart(16, "0"),
+				nonce: randomBytes(8).toString("hex"),
+				lease: { volume: "0", fileId: String(seq) },
+			}),
+		);
+	}
+	fs.appendFileSync(path.join(dir, NS_DIR, "allocations"), `${lines.join("\n")}\n`);
+}
+
+const PRELUDE = `
+import * as fs from "node:fs";
+import * as path from "node:path";
+import * as ns from ${JSON.stringify(path.join(MODULE_DIR, "index.ts"))};
+import * as nsDomain from ${JSON.stringify(path.join(MODULE_DIR, "domain.ts"))};
+import * as nsGates from ${JSON.stringify(path.join(MODULE_DIR, "gates.ts"))};
+import * as nsNative from ${JSON.stringify(path.join(MODULE_DIR, "native.ts"))};
+void fs; void path; void ns; void nsDomain; void nsGates; void nsNative;
+/** One JSON line on stdout. */
+const say = (value: unknown) => process.stdout.write(JSON.stringify(value) + "\\n");
+const stdinLines = (async function* () {
+	const decoder = new TextDecoder();
+	let buffered = "";
+	for await (const chunk of Bun.stdin.stream()) {
+		buffered += decoder.decode(chunk, { stream: true });
+		for (let nl = buffered.indexOf("\\n"); nl >= 0; nl = buffered.indexOf("\\n")) {
+			yield buffered.slice(0, nl);
+			buffered = buffered.slice(nl + 1);
+		}
+	}
+})();
+/** The next line the parent writes to stdin. */
+const waitLine = async (): Promise<string | undefined> => (await stdinLines.next()).value;
+/** Block this thread (a gate body cannot await) until \`file\` exists. */
+const holdUntilFile = (file: string) => {
+	const cell = new Int32Array(new SharedArrayBuffer(4));
+	while (!fs.existsSync(file)) Atomics.wait(cell, 0, 0, 2);
+};
+void say; void waitLine; void holdUntilFile;
+`;
+
+function writeChildScript(body: string): string {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-ns-child-"));
+	const file = path.join(dir, "child.ts");
+	fs.writeFileSync(file, `${PRELUDE}\n${body}\n`);
+	return file;
+}
+
+/**
+ * Run `body` in a second process to completion and return the JSON values it printed with `say`. Synchronous, so a
+ * gate body of this process can hold its gate while the child runs. The body sees `ns` (the public module),
+ * `nsDomain`, `nsGates`, `nsNative`, `fs`, `path`, `say`, `waitLine` and `holdUntilFile`.
+ */
+export function runNsChildSync(body: string, env: Record<string, string | undefined> = {}): unknown[] {
+	const file = writeChildScript(body);
+	try {
+		const child = Bun.spawnSync([process.execPath, file], {
+			cwd: PACKAGE_DIR,
+			env: { ...process.env, ...env },
+			stdin: "ignore",
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const stdout = child.stdout.toString();
+		if (child.exitCode !== 0) throw new Error(`child exited ${child.exitCode}: ${child.stderr.toString()}`);
+		return stdout
+			.split("\n")
+			.filter(line => line !== "")
+			.map(line => JSON.parse(line) as unknown);
+	} finally {
+		fs.rmSync(path.dirname(file), { recursive: true, force: true });
+	}
+}
+
+/** A second process with stdin and stdout barriers. */
+export interface NsChild {
+	/** The next JSON value the child printed with `say`. */
+	next(): Promise<unknown>;
+	/** Write one line to the child's stdin (its `waitLine()` returns it). */
+	send(line: string): void;
+	/** Close stdin and wait for the exit code. */
+	finish(): Promise<number>;
+	kill(): void;
+}
+
+export function spawnNsChild(body: string, env: Record<string, string | undefined> = {}): NsChild {
+	const file = writeChildScript(body);
+	const child = Bun.spawn([process.execPath, file], {
+		cwd: PACKAGE_DIR,
+		env: { ...process.env, ...env },
+		stdin: "pipe",
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	const reader = child.stdout.getReader();
+	const decoder = new TextDecoder();
+	let buffered = "";
+	const stderr = new Response(child.stderr).text();
+	const cleanup = () => fs.rmSync(path.dirname(file), { recursive: true, force: true });
+	return {
+		async next() {
+			for (;;) {
+				const nl = buffered.indexOf("\n");
+				if (nl >= 0) {
+					const line = buffered.slice(0, nl);
+					buffered = buffered.slice(nl + 1);
+					return JSON.parse(line) as unknown;
+				}
+				const { done, value } = await reader.read();
+				if (done) throw new Error(`child ended before its next line: ${await stderr}`);
+				buffered += decoder.decode(value, { stream: true });
+			}
+		},
+		send(line) {
+			child.stdin.write(`${line}\n`);
+			child.stdin.flush();
+		},
+		async finish() {
+			child.stdin.end();
+			const code = await child.exited;
+			cleanup();
+			return code;
+		},
+		kill() {
+			child.kill("SIGKILL");
+			cleanup();
+		},
+	};
+}
+
+/** A directory handle that forwards to `inner`, with `tryLockGate` replaced. */
+function handleWith(inner: NsDirectoryHandle, tryLockGate: () => boolean): NsDirectoryHandle {
+	return {
+		get volume() {
+			return inner.volume;
+		},
+		get fileId() {
+			return inner.fileId;
+		},
+		tryLockGate,
+		unlockGate: () => inner.unlockGate(),
+		close: () => inner.close(),
+	};
+}
+
+/** Count every native `tryLockGate` call until `restore()`. */
+export function countGateLocks(): { readonly calls: () => number; restore(): void } {
+	let calls = 0;
+	__setJournalNsNativeForTests({
+		openDirectory: dir => {
+			const inner = defaultJournalNsNative.openDirectory(dir);
+			return handleWith(inner, () => {
+				calls++;
+				return inner.tryLockGate();
+			});
+		},
+	});
+	return { calls: () => calls, restore: () => __setJournalNsNativeForTests(undefined) };
+}
+
+/** Make every gate primitive throw `code` (`ENOLCK`, `EOPNOTSUPP`, …) until `restore()`. */
+export function failGatePrimitive(code: string): { restore(): void } {
+	__setJournalNsNativeForTests({
+		openDirectory: dir => {
+			const inner = defaultJournalNsNative.openDirectory(dir);
+			return handleWith(inner, () => {
+				throw Object.assign(new Error(`take directory gate: injected ${code}`), { code });
+			});
+		},
+	});
+	return { restore: () => __setJournalNsNativeForTests(undefined) };
+}
+
+/** Count the bytes the module reads from its metadata through the native read seam until `restore()`. */
+export function countMetadataReads(): { readonly bytes: () => number; reset(): void; restore(): void } {
+	let bytes = 0;
+	__setJournalNsNativeForTests({
+		readSync: (fd, buffer, offset, length, position) => {
+			const got = defaultJournalNsNative.readSync(fd, buffer, offset, length, position);
+			bytes += got;
+			return got;
+		},
+	});
+	return {
+		bytes: () => bytes,
+		reset: () => {
+			bytes = 0;
+		},
+		restore: () => __setJournalNsNativeForTests(undefined),
+	};
+}
