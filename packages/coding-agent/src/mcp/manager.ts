@@ -301,6 +301,12 @@ export interface MCPStartupRetryPolicy {
 const DEFAULT_STARTUP_RETRY_POLICY: MCPStartupRetryPolicy = { retryBaseMs: 15_000, retryMaxMs: 5 * 60_000 };
 
 /** A pending retry must not keep the process alive. */
+/** Counts `work` as this thread's actor work under way until it settles: an MCP connect, reconnect or tool load. */
+function holdActorWorkUntil(work: Promise<unknown>): void {
+	const release = holdActorWork();
+	work.then(release, release);
+}
+
 function setUnrefTimer(fire: () => void, delayMs: number): () => void {
 	const timer = setTimeout(fire, delayMs);
 	timer.unref();
@@ -1333,6 +1339,7 @@ export class MCPManager implements MCPManagerApi {
 					if (!retrying) release();
 				});
 			this.#startupUpdates.set(name, startupUpdate);
+			holdActorWorkUntil(startupUpdate);
 			if (config.lazy) dormantLoads.push(startupUpdate);
 		}
 
@@ -2018,6 +2025,7 @@ export class MCPManager implements MCPManagerApi {
 		// Registered as the server's reconnect: status reads `connecting`, and waiters join it.
 		const pending = attempt.catch(() => null);
 		this.#pendingReconnections.set(name, pending);
+		holdActorWorkUntil(pending);
 		try {
 			await attempt;
 		} catch (error) {
@@ -2205,7 +2213,7 @@ export class MCPManager implements MCPManagerApi {
 		// This attempt settles the startup retry armed now, whoever started it; a retry that a newer
 		// startup arms meanwhile is not this attempt's to settle.
 		const retry = this.#startupRetries.get(name);
-		const releaseWork = retry ? holdActorWork() : undefined;
+		const releaseWork = holdActorWork();
 		const attempt = this.#doReconnect(name, options);
 		this.#pendingReconnections.set(name, attempt);
 		let connection: MCPServerConnection | null = null;
@@ -2213,7 +2221,7 @@ export class MCPManager implements MCPManagerApi {
 			connection = await attempt;
 			return connection;
 		} finally {
-			releaseWork?.();
+			releaseWork();
 			if (this.#pendingReconnections.get(name) === attempt) this.#pendingReconnections.delete(name);
 			if (connection) {
 				this.#forgetStartupRetry(name);

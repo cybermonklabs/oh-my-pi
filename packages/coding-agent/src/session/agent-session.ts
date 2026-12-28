@@ -5898,6 +5898,8 @@ export class AgentSession implements SettingsScope, AgentViewSession, ActorWorkS
 				this.#preparingSteers.size > 0 ||
 				this.#abortUnwinds.size > 0 ||
 				this.#inFlightEventHandlers.size > 0 ||
+				// A startup-deferred extension factory still running can register commands, tools and timers.
+				this.#deferredExtensionLoad !== undefined ||
 				this.hasPostPromptWork ||
 				this.isRetrying ||
 				this.#ttsr.resumeGate !== undefined ||
