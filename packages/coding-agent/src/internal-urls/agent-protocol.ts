@@ -38,6 +38,7 @@ import {
 	settledRosterRevision,
 } from "../registry/persisted-agents";
 import { enqueueSend, executeSend, isIrcEnabled, type ResolvedRecipient, resolvedRecipient } from "../irc/messaging";
+import { sessionNameOf } from "../irc/owner-report";
 import agentPromptDoc from "../prompts/internal-urls/agent.md" with { type: "text" };
 import agentProgressTemplate from "../prompts/tools/agent-url-progress.md" with { type: "text" };
 import agentSupersededTemplate from "../prompts/tools/agent-url-superseded.md" with { type: "text" };
@@ -274,6 +275,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			senderId,
 			// Read from the sending session itself, never from whatever holds the sender's name.
 			senderInstanceId: session.getAgentSession?.()?.instanceId,
+			senderSession: sessionNameOf(session.getAgentSession?.()),
 			sessionFileHint: session.getSessionFile?.(),
 			storage: sessionTreeStorage(session),
 		};

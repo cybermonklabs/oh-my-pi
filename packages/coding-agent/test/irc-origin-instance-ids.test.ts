@@ -828,7 +828,14 @@ describe("a wake-turn relay answers only the session instance whose message woke
 				{ instanceId: () => main.instanceId },
 			);
 			const child = idleSubagent("Child", { parentId: "Main", jobManager, deferWake: true });
-			expect((await IrcBus.global().send({ from: "Main", to: "Child", body: "work" })).outcome).toBe("woken");
+			// A real send stamps the conversation it came from; one the bus read from the name names none.
+			const sent = await IrcBus.global().send({
+				from: "Main",
+				to: "Child",
+				body: "work",
+				fromInstance: main.instanceId,
+			});
+			expect(sent.outcome).toBe("woken");
 			if (renew) await main.newSession();
 			child.wakeDeferred();
 			await child.settled();

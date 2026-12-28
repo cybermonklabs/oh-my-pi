@@ -5,6 +5,7 @@ import type { StructuredSubagentOutput } from "@oh-my-pi/pi-tui/tools/task";
 import type { EvalHeldAgentResult } from "@oh-my-pi/pi-tui/tools/eval";
 import type { OutputMeta } from "@oh-my-pi/pi-tui/tools/output-meta";
 import { IrcBus } from "../irc/bus";
+import { type OwnerConversation, sendUnconfirmedOwnerReport } from "../irc/owner-report";
 import type { JobWidgetInputs, JobWidgetRegistry } from "../job-widgets/types";
 
 const DELIVERY_RETRY_BASE_MS = 500;
@@ -181,6 +182,11 @@ export interface AsyncJob {
 	 */
 	ownerInstanceId?: string;
 	/**
+	 * The owner conversation {@link ownerInstanceId} names, as the job's registrant read it when it bound the job:
+	 * what the owner is told the result was for when the result cannot reach that conversation.
+	 */
+	ownerConversation?: OwnerConversation;
+	/**
 	 * Registry id of the subagent this job runs (task/tan/vibe jobs). Lets
 	 * job-view code link a job row to its AgentRegistry ref even when the job
 	 * id differs from the agent id (vibe turn jobs, tan clones).
@@ -258,8 +264,16 @@ export interface PublishSettledOptions {
 	ownerId?: string;
 	/** See {@link AsyncJob.ownerInstanceId}. */
 	ownerInstanceId?: string;
+	/** See {@link AsyncJob.ownerConversation}. */
+	ownerConversation?: OwnerConversation;
 	agentId?: string;
 }
+
+/**
+ * The {@link AsyncJob.ownerInstanceId} of a job whose owner had no conversation when the job was bound (its name
+ * held no record): only a sink that names no conversation takes it, never a session that takes the name later.
+ */
+export const NO_OWNER_CONVERSATION = "no-owner-conversation";
 
 /**
  * Whether a sink that delivers into instance `sinkInstance` may take `job`: a job bound to an owner instance
@@ -271,6 +285,24 @@ export function sinkTakesJob(
 ): boolean {
 	if (job?.ownerInstanceId === undefined || sinkInstance === undefined) return true;
 	return sinkInstance() === job.ownerInstanceId;
+}
+
+/**
+ * A bound job's result that its owner conversation cannot take (another conversation holds the name, or none takes
+ * deliveries for it): it goes to the owner's name by IRC, marked as a report for that conversation, instead of
+ * staying only on the job row. An unbound result keeps the row alone, as before.
+ */
+export function reportUndeliveredOwnerResult(
+	job: Pick<AsyncJob, "ownerId" | "ownerInstanceId" | "ownerConversation" | "agentId">,
+	text: string,
+): void {
+	if (job.ownerInstanceId === undefined || job.ownerId === undefined || job.agentId === undefined) return;
+	void sendUnconfirmedOwnerReport(
+		job.agentId,
+		job.ownerId,
+		text,
+		job.ownerConversation ? { conversation: job.ownerConversation } : {},
+	);
 }
 
 export interface AsyncJobManagerOptions {
@@ -336,6 +368,8 @@ interface AsyncJobDelivery {
 	 * was evicted still goes only to that owner instance.
 	 */
 	ownerInstanceId?: string;
+	/** The job's {@link AsyncJob.ownerConversation}, taken with {@link ownerInstanceId}. */
+	ownerConversation?: OwnerConversation;
 	messageOwners?: readonly MessageDeliveryOwner[];
 	promise?: Promise<void>;
 	/**
@@ -381,6 +415,8 @@ export interface AsyncJobRegisterOptions {
 	ownerId?: string;
 	/** See {@link AsyncJob.ownerInstanceId}. */
 	ownerInstanceId?: string;
+	/** See {@link AsyncJob.ownerConversation}. */
+	ownerConversation?: OwnerConversation;
 	messageFailureOwners?: readonly string[];
 	/** Registry id of the subagent this job runs; see {@link AsyncJob.agentId}. */
 	agentId?: string;
@@ -694,6 +730,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			promise: Promise.resolve(),
 			ownerId: options?.ownerId,
 			...(options?.ownerInstanceId ? { ownerInstanceId: options.ownerInstanceId } : {}),
+			...(options?.ownerConversation ? { ownerConversation: options.ownerConversation } : {}),
 			agentId: options?.agentId,
 			...(options?.agentInstanceId ? { agentInstanceId: options.agentInstanceId } : {}),
 			process: options?.process,
@@ -805,6 +842,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			promise: Promise.resolve(),
 			ownerId: options.ownerId,
 			...(options.ownerInstanceId ? { ownerInstanceId: options.ownerInstanceId } : {}),
+			...(options.ownerConversation ? { ownerConversation: options.ownerConversation } : {}),
 			agentId: options.agentId,
 			resultText: result.text,
 			structured: result.structured,
@@ -1703,6 +1741,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			nextAttemptAt: Date.now(),
 			ownerId: job.ownerId,
 			...(job.ownerInstanceId ? { ownerInstanceId: job.ownerInstanceId } : {}),
+			...(job.ownerConversation ? { ownerConversation: job.ownerConversation } : {}),
 			messageOwners,
 			jobSnapshot: {
 				type: job.type,
@@ -1799,11 +1838,13 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		// also for the live message owner this call just re-picked.
 		if (sink && !sinkTakesJob(delivery, this.#sinkInstances.get(sink))) {
 			// The owner's name now belongs to another conversation than the one this result is for: it is not
-			// handed to that one. The job row keeps the result until retention eviction.
+			// handed to that one. The job row keeps the result until retention eviction, and the owner's name gets
+			// it by IRC, marked as a report for the conversation it was bound to.
 			logger.warn("Async job delivery refused: the owner's name holds another session instance", {
 				jobId: delivery.jobId,
 				ownerId: delivery.ownerId,
 			});
+			reportUndeliveredOwnerResult({ ...delivery, agentId: delivery.jobSnapshot.agentId }, delivery.text);
 			delivery.promise = Promise.resolve();
 			this.#notifyDeliverySettled(delivery);
 			return delivery.promise;
@@ -1812,11 +1853,14 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			// Dead-letter: owned delivery with no live sink (session disposed or
 			// parked), or unowned delivery with no default sink. Drop it — the
 			// job row keeps its result/error text until retention eviction, so
-			// the outcome stays inspectable via job queries and agent:// reads.
+			// the outcome stays inspectable via job queries and agent:// reads. A
+			// result bound to an owner conversation also goes to the owner's name
+			// by IRC, marked: no sink took it for that conversation.
 			logger.warn("Async job delivery dead-lettered: no delivery sink", {
 				jobId: delivery.jobId,
 				ownerId: delivery.ownerId,
 			});
+			reportUndeliveredOwnerResult({ ...delivery, agentId: delivery.jobSnapshot.agentId }, delivery.text);
 			delivery.promise = Promise.resolve();
 			this.#notifyDeliverySettled(delivery);
 			return delivery.promise;
@@ -1915,6 +1959,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			latestDetails: snapshot.latestDetails,
 			...(delivery.ownerId !== undefined ? { ownerId: delivery.ownerId } : {}),
 			...(delivery.ownerInstanceId ? { ownerInstanceId: delivery.ownerInstanceId } : {}),
+			...(delivery.ownerConversation ? { ownerConversation: delivery.ownerConversation } : {}),
 		};
 	}
 

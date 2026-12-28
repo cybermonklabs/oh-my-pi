@@ -75,6 +75,26 @@ it("counts a queued reply for the conversation its sender addressed it to, not a
 	}
 });
 
+it("takes a leg's address only from the send's own entry for that name, not from an inherited property", () => {
+	// If this regresses, a send to an agent named like an object property ("constructor", "toString") whose
+	// address the sender never captured reads the inherited value as its address, and that leg counts as a reply
+	// queued for the recipient although it answers nobody.
+	const bus = IrcBus.global();
+	const settled = Promise.withResolvers<void>();
+	try {
+		for (const [index, target] of ["constructor", "toString", "hasOwnProperty", "__proto__"].entries()) {
+			const run = { ...RUN, run: index + 1 };
+			bus.trackQueuedSend(SENDER, [target], settled.promise, { run, toInstances: {} });
+			expect(bus.repliesSince(SENDER, target, 0, RUN.sessionKey).queued).toEqual([]);
+			// The control: the same leg with an address of its own counts for that address.
+			bus.trackQueuedSend(SENDER, [target], settled.promise, { run, toInstances: { [target]: "addressed" } });
+			expect(bus.repliesSince(SENDER, target, 0, RUN.sessionKey, "addressed").queued).toEqual([run.run]);
+		}
+	} finally {
+		settled.resolve();
+	}
+});
+
 it("ends the ordering wait of a leg whose alias never resolved when that leg ends", async () => {
 	// If this regresses, a peer relay waits behind a settled leg for an alias probe that may never answer.
 	const bus = IrcBus.global();

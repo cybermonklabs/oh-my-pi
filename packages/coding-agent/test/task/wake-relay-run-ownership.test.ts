@@ -16,6 +16,7 @@ import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
+import { executeSend } from "@oh-my-pi/pi-coding-agent/irc/messaging";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, refInstanceId } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
@@ -416,6 +417,140 @@ it("does not tell a waker its failed wake left a message queued when another dri
 		child.close();
 	}
 }, 30_000);
+
+// ReadComposedIrcAstra's rows on the E9 head: what another drive queued is not the failed wake's, and the wake's
+// own queued message, still queued when it failed, is.
+for (const foreign of [false, true]) {
+	it(`tells a waker its failed wake produced no answer when only another drive's progress is queued (foreign: ${foreign})`, async () => {
+		const settle = holdSettleOpenDuringWake(2);
+		const child = await startRun({
+			beforeResponse: settle.beforeResponse,
+			respond: (request, context) => {
+				if (request === 2) return { content: [], stopReason: "error", errorMessage: "WAKE_FAILURE" };
+				if (request === 3 && foreign) return writeToPeer("PARENT_PROGRESS", true);
+				if (request === (foreign ? 4 : 3)) return { content: ["PARENT_ANSWER"] };
+				return answer(context);
+			},
+		});
+		const queued = holdQueuedMessage();
+		try {
+			expect((await child.run).output).toBe(REPORT);
+			const bus = IrcBus.global();
+			expect((await bus.send({ from: PEER_ID, to: AGENT_ID, body: PEER_BODY })).outcome).toBe("woken");
+			await settle.turnEnded;
+			const session = localSession(AgentRegistry.global().get(AGENT_ID)?.session);
+			const answered = settle.replied("PARENT_ANSWER");
+			const followUp = runSubagentFollowUpTurn({
+				id: AGENT_ID,
+				agent: { ...AGENT, tools: [...AGENT.tools] },
+				message: PARENT_BODY,
+				structured: false,
+				artifactsDir: child.artifactsDir,
+				storeMaskCwd: child.cwd,
+			});
+			await answered;
+			expect(bus.pendingReplyDeliveries(AGENT_ID, PEER_ID, 0)).toHaveLength(foreign ? 1 : 0);
+			settle.release();
+			const failure = (await child.peerInbox)?.body;
+			const progress = foreign ? bus.wait(PEER_ID, { from: AGENT_ID }, 5_000) : undefined;
+			queued.release();
+			await followUp;
+			await session.waitForIrcReplies();
+			if (progress) expect((await progress)?.body).toBe("PARENT_PROGRESS");
+			expect(failure).toContain("WAKE_FAILURE");
+			expect(failure).toContain("No answer was produced.");
+		} finally {
+			queued.release();
+			settle.release();
+			child.close();
+		}
+	}, 30_000);
+}
+
+it("tells a waker its failed wake's own queued progress is still queued", async () => {
+	const child = await startRun({
+		respond: (request, context) => {
+			if (request === 2) return writeToPeer("OWN_PROGRESS", true);
+			if (request === 3) return { content: [], stopReason: "error", errorMessage: "WAKE_FAILURE" };
+			return answer(context);
+		},
+	});
+	const queued = holdQueuedMessage();
+	try {
+		expect((await child.run).output).toBe(REPORT);
+		const bus = IrcBus.global();
+		expect((await bus.send({ from: PEER_ID, to: AGENT_ID, body: PEER_BODY })).outcome).toBe("woken");
+		const failure = (await child.peerInbox)?.body;
+		const progress = bus.wait(PEER_ID, { from: AGENT_ID }, 5_000);
+		queued.release();
+		expect((await progress)?.body).toBe("OWN_PROGRESS");
+		expect(failure).toContain("WAKE_FAILURE");
+		expect(failure).toContain("A message from this turn is still queued");
+	} finally {
+		queued.release();
+		child.close();
+	}
+}, 30_000);
+
+// A run a later drive starts after the wake's observation closed is not the wake's: its progress to the peer does
+// not stand for the wake's reply, which the wake's cancelled queued send never delivered.
+for (const laterSends of [false, true]) {
+	it(`relays the wake's own reply when its queued send is cancelled (later drive sends progress: ${laterSends})`, async () => {
+		const sent = Promise.withResolvers<void>();
+		const child = await startRun({
+			beforeResponse: async request => {
+				if (request !== 4) return;
+				if (laterSends) {
+					const registry = AgentRegistry.global();
+					const session = localSession(registry.get(AGENT_ID)?.session);
+					const result = await executeSend(
+						{ registry, senderId: AGENT_ID, senderInstanceId: session.instanceId },
+						{ to: PEER_ID, message: "later progress", progress: true },
+					);
+					if (result.isError) throw new Error(JSON.stringify(result.details));
+				}
+				sent.resolve();
+			},
+			respond: (request, context) =>
+				request === 2 ? writeToPeer("CANCELLED") : request === 3 ? { content: ["FIRST REPLY"] } : answer(context),
+		});
+		const queued = holdQueuedMessage();
+		const stop = new AbortController();
+		try {
+			expect((await child.run).output).toBe(REPORT);
+			const bus = IrcBus.global();
+			expect((await bus.send({ from: PEER_ID, to: AGENT_ID, body: PEER_BODY })).outcome).toBe("woken");
+			await queued.fallbackReserved;
+			const session = localSession(AgentRegistry.global().get(AGENT_ID)?.session);
+			const followUp = runSubagentFollowUpTurn({
+				id: AGENT_ID,
+				agent: { ...AGENT, tools: [...AGENT.tools] },
+				message: PARENT_BODY,
+				structured: false,
+				artifactsDir: child.artifactsDir,
+				storeMaskCwd: child.cwd,
+			});
+			await sent.promise;
+			if (laterSends) {
+				expect((await child.peerInbox)?.body).toBe("later progress");
+				expect(bus.sentRunsSince(AGENT_ID, PEER_ID, 0, session.instanceKey)).toHaveLength(1);
+			}
+			const relay = laterSends ? waitForPeerRelay(stop.signal) : child.peerInbox;
+			const messages = manager.getRunningJobs({ ownerId: AGENT_ID }).filter(job => job.type === "message");
+			expect(messages).toHaveLength(1);
+			expect(manager.cancel(messages[0]!.id, { ownerId: AGENT_ID })).toBe(true);
+			queued.release();
+			await followUp;
+			await session.waitForIrcReplies();
+			stop.abort();
+			expect((await relay)?.body).toBe("FIRST REPLY");
+		} finally {
+			stop.abort();
+			queued.release();
+			child.close();
+		}
+	}, 30_000);
+}
 
 it("delivers PEER_REPLY after another drive sends progress to the same peer", async () => {
 	const settle = holdSettleOpenDuringWake(2);

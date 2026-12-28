@@ -238,7 +238,7 @@ import type { GoalModeState, GoalTokenUsage } from "../goals/state";
 import type { HindsightSessionState } from "../hindsight/state";
 import { InternalUrlRouter, type LocalProtocolOptions } from "../internal-urls";
 import { type ChainJudge, hasNativeJudge, journalJudgmentUsage, resolveJudge, sharedJudgmentCache } from "../judgment";
-import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
+import type { IrcMessage, IrcSessionName } from "@oh-my-pi/pi-tui/tools/irc";
 import type { JobWidgetEntry } from "@oh-my-pi/pi-tui/tools/job-widget";
 import type { DaemonCompletionNotification } from "../launch/protocol";
 import {
@@ -1641,9 +1641,9 @@ type TurnObservation = {
 	 */
 	turnEnded: boolean;
 	/**
-	 * The agent's newest ordinal when a drive this session did not observe claimed it
-	 * ({@link ObservedTurn.ownsRun}); `undefined` while no such drive has. Ordinals only rise, so a
-	 * run above it started after that drive took the session and is not this turn's.
+	 * The agent's newest ordinal when a drive this session did not observe claimed it, or when the observation
+	 * closed, whichever came first ({@link ObservedTurn.ownsRun}); `undefined` while neither has. Ordinals only rise,
+	 * so a run above it started after that drive took the session, or after the turn closed, and is not this turn's.
 	 */
 	foreignFrom: number | undefined;
 	/** The runs that are this turn's, as its monitor was handed them: the one answer to "is this run mine?". */
@@ -3783,10 +3783,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		await this.#closeTurnObservation(observation);
 	}
 
-	/** Runs an observation's finish exactly once; the observer detaches synchronously before the first await. */
+	/**
+	 * Runs an observation's finish exactly once; the observer detaches synchronously before the first await. A
+	 * closed turn has no runs after this point: its last own run is the newest the agent has taken now, so a run a
+	 * later drive starts is never this turn's answer, also to a relay or a check that reads it after the close.
+	 */
 	async #closeTurnObservation(observation: TurnObservation): Promise<void> {
 		if (observation.closed) return;
 		observation.closed = true;
+		observation.foreignFrom ??= this.agent.eventOrdinal;
 		if (this.#openTurnObservation === observation) this.#openTurnObservation = undefined;
 		try {
 			await observation.finish(observation.turnError, observation.end ?? {});
@@ -22722,6 +22727,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** The session instance of the parent conversation whose message became the steer `message`, when it named one. */
 	parentIrcSteerInstance(message: AgentMessage): string | undefined {
 		return this.#irc.parentSteerInstance(message);
+	}
+
+	/** The session id and title of the parent conversation whose message became the steer `message`, when it named them. */
+	parentIrcSteerSession(message: AgentMessage): IrcSessionName | undefined {
+		return this.#irc.parentSteerSession(message);
 	}
 
 	/** Waits for any in-flight IRC wake-turn relays. */
