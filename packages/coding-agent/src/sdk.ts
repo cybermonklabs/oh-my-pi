@@ -3207,8 +3207,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getArtifactsDir,
 			getSessionId: () => sessionManager.getSessionId?.() ?? null,
 		};
+		// The local:// override is published the same way.
+		let localOverridePublication: SnapshotPublication<LocalProtocolOptions | undefined> | undefined;
 		if (options.localProtocolOptions && !options.parentTaskPrefix) {
-			LocalProtocolHandler.setOverride(options.localProtocolOptions);
+			const localOverridePublished = LocalProtocolHandler.publishOverride(options.localProtocolOptions);
+			localOverridePublication = localOverridePublished;
+			startupCleanup.defer(() => localOverridePublished.withdraw());
 		}
 		toolSession.getArtifactsDir = getArtifactsDir;
 		toolSession.localProtocolOptions = localProtocolOptions;
@@ -6723,6 +6727,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 		skillsPublication?.commit();
 		rulesPublication?.commit();
+		localOverridePublication?.commit();
 		startupCleanup.move();
 		return {
 			session,

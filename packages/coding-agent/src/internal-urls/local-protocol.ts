@@ -24,6 +24,7 @@ import type {
 	SchemeSpec,
 	UrlCompletion,
 } from "./types";
+import { PublishedSnapshot, type SnapshotPublication } from "../utils/published-snapshot";
 import { formatByteSize } from "../utils/video";
 
 export interface LocalProtocolOptions {
@@ -474,21 +475,31 @@ export class LocalProtocolHandler implements ProtocolHandler {
 		write: { via: "file", payload: "text", scope: "sandbox", tier: () => "read" },
 	};
 
-	static #override: LocalProtocolOptions | undefined;
+	static readonly #override = new PublishedSnapshot<LocalProtocolOptions | undefined>(undefined);
 
 	/**
 	 * Install a process-global override that wins over the AgentRegistry-based
-	 * derivation. Used by top-level SDK consumers that wire
-	 * `localProtocolOptions` on `createAgentSession`; subagents keep their
-	 * inherited mapping session-bound.
+	 * derivation, as a live holder. Top-level SDK startups that wire
+	 * `localProtocolOptions` on `createAgentSession` publish theirs with
+	 * {@link publishOverride} instead; subagents keep their inherited mapping
+	 * session-bound.
 	 */
 	static setOverride(value: LocalProtocolOptions | undefined): void {
-		LocalProtocolHandler.#override = value;
+		LocalProtocolHandler.#override.set(value);
+	}
+
+	/**
+	 * Publish a top-level startup's override before it knows it goes live. The startup commits the publication
+	 * once it does, and withdraws it when it fails, which hands the override back to the newest earlier one that
+	 * no failed startup published.
+	 */
+	static publishOverride(value: LocalProtocolOptions): SnapshotPublication<LocalProtocolOptions | undefined> {
+		return LocalProtocolHandler.#override.publish(value);
 	}
 
 	/** Reset the process-global override. Test-only. */
 	static resetOverrideForTests(): void {
-		LocalProtocolHandler.#override = undefined;
+		LocalProtocolHandler.#override.set(undefined);
 	}
 
 	/**
@@ -514,7 +525,7 @@ export class LocalProtocolHandler implements ProtocolHandler {
 	static resolveOptions(context?: ResolveContext): LocalProtocolOptions | undefined {
 		const fromContext = context?.localProtocolOptions;
 		if (fromContext) return fromContext;
-		const override = LocalProtocolHandler.#override;
+		const override = LocalProtocolHandler.#override.value;
 		if (override) return override;
 		const main = AgentRegistry.global()
 			.list()

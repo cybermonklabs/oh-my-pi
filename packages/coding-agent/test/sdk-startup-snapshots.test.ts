@@ -10,6 +10,7 @@ import {
 	type Skill,
 	setActiveSkills,
 } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
+import { LocalProtocolHandler, type LocalProtocolOptions } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { AgentIdOwnedError } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
@@ -19,10 +20,11 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 /**
- * skill:// and rule:// read process-wide snapshots that each top-level startup publishes before it knows
- * whether it will take `Main`. A startup that then fails must leave the snapshot to the live session.
+ * skill://, rule:// and an SDK caller's local:// override read process-wide snapshots that each top-level startup
+ * publishes before it knows whether it will take `Main`. A startup that then fails must leave the snapshot to the
+ * live session.
  */
-describe("skill:// and rule:// snapshots of top-level startups that fail", () => {
+describe("skill://, rule:// and local:// snapshots of top-level startups that fail", () => {
 	let registry: ModelRegistry;
 	let settingsDir: TempDir;
 	const dirs: TempDir[] = [];
@@ -53,6 +55,7 @@ describe("skill:// and rule:// snapshots of top-level startups that fail", () =>
 		resetActiveSkillsForTests();
 		resetActiveRulesForTests();
 		AsyncJobManager.resetForTests();
+		LocalProtocolHandler.resetOverrideForTests();
 	});
 
 	/** A hold the test releases when it chooses; teardown releases it too, before it waits for the startups. */
@@ -65,11 +68,12 @@ describe("skill:// and rule:// snapshots of top-level startups that fail", () =>
 	/**
 	 * Starts a top-level session that takes `Main` only while it is free. `beforePublication` holds it inside its
 	 * extension factory, before it publishes its snapshots; `afterPublication` holds it at the history admission
-	 * after it published them, before it registers.
+	 * after it published them, before it registers. `localProtocolOptions` is the SDK caller's local:// override.
 	 */
 	function startup(
 		skills: readonly Skill[],
 		holds: { beforePublication?: Promise<void>; afterPublication?: Promise<void> } = {},
+		localProtocolOptions?: LocalProtocolOptions,
 	) {
 		const dir = TempDir.createSync("omp-startup-snapshots-");
 		dirs.push(dir);
@@ -111,6 +115,7 @@ describe("skill:// and rule:// snapshots of top-level startups that fail", () =>
 			cacheWarming: false,
 			workspaceTree: { rootPath: dir.path(), rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
 			expectedAgentRef: null,
+			localProtocolOptions,
 		}).then(
 			({ session }): AgentSession | Error => {
 				sessions.push(session);
@@ -123,8 +128,8 @@ describe("skill:// and rule:// snapshots of top-level startups that fail", () =>
 	}
 
 	/** A startup that takes `Main` and goes live. */
-	async function live(skills: readonly Skill[]): Promise<AgentSession> {
-		const outcome = await startup(skills).outcome;
+	async function live(skills: readonly Skill[], localProtocolOptions?: LocalProtocolOptions): Promise<AgentSession> {
+		const outcome = await startup(skills, {}, localProtocolOptions).outcome;
 		if (outcome instanceof Error) throw outcome;
 		expect(AgentRegistry.global().get(MAIN_AGENT_ID)?.session).toBe(outcome);
 		return outcome;
@@ -182,5 +187,32 @@ describe("skill:// and rule:// snapshots of top-level startups that fail", () =>
 		gate.resolve();
 		expect(await older.outcome).toBeInstanceOf(AgentIdOwnedError);
 		expect(getActiveSkills()).toBe(shared);
+	});
+
+	it("leaves the live session's local:// override when a startup that published its own after it fails", async () => {
+		const gate = hold();
+		const lateOptions: LocalProtocolOptions = { getArtifactsDir: () => "/late", getSessionId: () => "late" };
+		const late = startup([], { beforePublication: gate.promise }, lateOptions);
+		await late.enteredFactory;
+		const nextOptions: LocalProtocolOptions = { getArtifactsDir: () => "/next", getSessionId: () => "next" };
+		await live([], nextOptions);
+		expect(LocalProtocolHandler.resolveOptions()).toBe(nextOptions);
+
+		gate.resolve();
+		expect(await late.outcome).toBeInstanceOf(AgentIdOwnedError);
+		expect(LocalProtocolHandler.resolveOptions()).toBe(nextOptions);
+	});
+
+	it("drops a failed startup's local:// override when the live session installed none", async () => {
+		const gate = hold();
+		const lateOptions: LocalProtocolOptions = { getArtifactsDir: () => "/late", getSessionId: () => "late" };
+		const late = startup([], { beforePublication: gate.promise }, lateOptions);
+		await late.enteredFactory;
+		const next = await live([]);
+
+		gate.resolve();
+		expect(await late.outcome).toBeInstanceOf(AgentIdOwnedError);
+		// With no override, local:// follows the live `Main` session.
+		expect(LocalProtocolHandler.resolveOptions()?.getSessionId?.()).toBe(next.sessionManager.getSessionId());
 	});
 });
