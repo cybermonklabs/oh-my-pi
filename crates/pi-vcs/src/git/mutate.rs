@@ -1291,6 +1291,10 @@ pub fn detach_git_dir(
 		fs::remove_file(&git_entry)?;
 	}
 	if let Some(admin) = own_admin {
+		// A `git worktree add` of the source repository reads every
+		// registration and dies on one half deleted: delete it under the
+		// repository's registration lock (`pi_iso::lock_worktree_registrations`).
+		let _registration = pi_iso::lock_worktree_registrations(&source_common);
 		fs::remove_dir_all(admin)?;
 	}
 	gix::init(worktree_root).map_err(|e| Error::backend("git init", e))?;

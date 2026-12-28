@@ -792,6 +792,13 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 		}
 		return rememberAgentArtifacts(result);
 	} catch (err) {
+		// The caller gets the reason in its result; the log names it too, since a run that failed before its
+		// workspace opened has no session and so writes nothing else under its id.
+		logger.warn("Isolated task failed", {
+			agentId: opts.agentId,
+			workspaceOpened: workspace !== undefined,
+			error: err instanceof Error ? err.message : String(err),
+		});
 		return rememberAgentArtifacts(opts.buildFailureResult(err));
 	} finally {
 		/** The workspace cleanup this `finally` hands on to go on after the result. */

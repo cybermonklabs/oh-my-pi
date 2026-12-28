@@ -1,7 +1,9 @@
 //! Cross-platform fallback isolation: git worktree, or plain recursive copy.
 //!
 //! When `lower` is a git working tree, [`start`](IsolationBackend::start)
-//! materializes `merged` via `git worktree add --detach <merged> HEAD`.
+//! registers `merged` via `git worktree add --detach --no-checkout <merged>
+//! HEAD` under the repository's registration lock (`crate::registration`),
+//! then checks it out with `git reset --hard` outside the lock.
 //! Stop tears it down with `git worktree remove --force`. This lets git
 //! itself manage refs/index/HEAD inside `merged`, keeping
 //! [`diff`](IsolationBackend::diff) on the `git diff` path.
@@ -55,7 +57,14 @@ impl IsolationBackend for RcopyBackend {
 		let merged = std::path::absolute(merged).unwrap_or_else(|_| merged.to_path_buf());
 		tree::prepare_destination(&merged, "rcopy", tree::remove_existing)?;
 		if is_git_worktree(&lower) {
-			git_worktree_add(&lower, &merged)?;
+			// Only the registration is written under the repository's lock
+			// (`crate::registration`); the checkout of every file runs outside
+			// it, so isolated runs of one repository still check out together.
+			{
+				let _registration = crate::lock_worktree_registrations(&git_common_dir(&lower)?);
+				git_worktree_add(&lower, &merged)?;
+			}
+			git_checkout(&merged)?;
 			// `worktree add --detach HEAD` lands on a clean checkout. omp
 			// (and friends) expect `merged` to mirror `lower`'s **live**
 			// working tree, so seed the index + working tree + untracked
@@ -73,7 +82,13 @@ impl IsolationBackend for RcopyBackend {
 		// use git to remove it (so the parent repo's worktree list stays
 		// consistent). Otherwise just rm -rf.
 		if is_git_worktree(merged) {
+			// A workspace still registered in its source repository: its
+			// removal deletes that registration.
+			let registration = git_common_dir(merged)
+				.ok()
+				.map(|common| crate::lock_worktree_registrations(&common));
 			let _ = git_worktree_remove(merged);
+			drop(registration);
 		}
 		match std::fs::remove_dir_all(merged) {
 			Ok(()) => Ok(()),
@@ -90,15 +105,35 @@ fn is_git_worktree(path: &Path) -> bool {
 	std::fs::symlink_metadata(path.join(".git")).is_ok()
 }
 
+/// Register `merged` as a linked worktree of `lower` at `HEAD`, detached and
+/// with nothing checked out yet ([`git_checkout`] fills it).
 fn git_worktree_add(lower: &Path, merged: &Path) -> IsoResult<()> {
 	let args = [
 		OsStr::new("worktree"),
 		OsStr::new("add"),
 		OsStr::new("--detach"),
+		OsStr::new("--no-checkout"),
 		merged.as_os_str(),
 		OsStr::new("HEAD"),
 	];
 	checked("git worktree add", run_git(lower, &args, None)?).map(drop)
+}
+
+/// Check out `HEAD` into the worktree [`git_worktree_add`] registered: the
+/// command `git worktree add` itself runs for its checkout. Unlike that add,
+/// it runs no `post-checkout` hook.
+fn git_checkout(merged: &Path) -> IsoResult<()> {
+	let args = ["reset", "--hard", "--no-recurse-submodules", "--quiet"];
+	checked("git reset --hard", run_git(merged, &args, None)?).map(drop)
+}
+
+/// The common git dir of the repository `cwd` is in (a linked worktree's is
+/// its main repository's), absolute.
+fn git_common_dir(cwd: &Path) -> IsoResult<std::path::PathBuf> {
+	let out = git_capture(cwd, &["rev-parse", "--git-common-dir"])?;
+	let text = String::from_utf8(out)
+		.map_err(|err| IsoError::other(format!("git common dir is not valid UTF-8: {err}")))?;
+	Ok(cwd.join(text.trim_end_matches(['\r', '\n'])))
 }
 
 fn git_worktree_remove(merged: &Path) -> IsoResult<()> {

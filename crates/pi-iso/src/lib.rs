@@ -40,6 +40,7 @@ mod linux_reflink;
 mod overlayfs;
 mod projfs;
 mod rcopy;
+mod registration;
 #[cfg(all(test, unix))]
 mod testprog;
 mod tree;
@@ -47,6 +48,7 @@ mod windows_block_clone;
 mod zfs;
 
 pub use diff::{ChangeKind, Diff, FileChange};
+pub use registration::{RegistrationGuard, lock_worktree_registrations};
 pub use tree::CloneExclusions;
 
 /// Stable identifier for which backend a build was compiled with.
