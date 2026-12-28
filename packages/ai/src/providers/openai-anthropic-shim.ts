@@ -107,6 +107,9 @@ export function streamOpenAIAnthropicShim(
 					? (options?.thinkingBudgets?.[reasoningEffort] ?? ANTHROPIC_THINKING[reasoningEffort])
 					: undefined;
 
+				// As in the OpenAI transports, the setting only shortens the client's own limit of a minute: a longer
+				// wait goes to the caller's retry at once. 0 and below leave that minute.
+				const maxRetryDelayMs = options?.maxRetryDelayMs ?? 0;
 				const innerStream = streamAnthropic(requestModel, context, {
 					apiKey,
 					temperature: options?.temperature,
@@ -119,6 +122,7 @@ export function streamOpenAIAnthropicShim(
 					maxTokens: options?.maxTokens ?? model.maxTokens ?? undefined,
 					signal: options?.signal,
 					retryRateLimits: options?.retryRateLimits,
+					maxRetryDelayMs: maxRetryDelayMs > 0 ? Math.min(maxRetryDelayMs, 60_000) : undefined,
 					headers: mergedHeaders,
 					cacheRetention: config.forwardCacheOptions ? options?.cacheRetention : undefined,
 					metadata: config.forwardCacheOptions ? options?.metadata : undefined,
@@ -159,6 +163,7 @@ export function streamOpenAIAnthropicShim(
 					maxHttpAttempts: options?.maxHttpAttempts,
 					signal: options?.signal,
 					retryRateLimits: options?.retryRateLimits,
+					maxRetryDelayMs: options?.maxRetryDelayMs,
 					headers: mergedHeaders,
 					cacheRetention: config.forwardCacheOptions ? options?.cacheRetention : undefined,
 					metadata: config.forwardCacheOptions ? options?.metadata : undefined,

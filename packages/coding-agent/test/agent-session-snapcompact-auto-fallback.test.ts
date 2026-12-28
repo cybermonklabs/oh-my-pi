@@ -292,6 +292,9 @@ describe("AgentSession auto-snapcompact local-blocker fallback", () => {
 
 describe("automatic soft-compaction summary retry ownership", () => {
 	const LONG_RATE_LIMIT = "429 rate_limit_error retry-after-ms=60144000";
+	const flush = async () => {
+		for (let turn = 0; turn < 100; turn++) await Promise.resolve();
+	};
 
 	it("advances a long usage-limit failure to the next candidate without an inner retry", async () => {
 		const harness = createHarness({
@@ -371,6 +374,36 @@ describe("automatic soft-compaction summary retry ownership", () => {
 		expect(wait).toHaveBeenCalledWith(120_000, expect.anything());
 	});
 
+	it.each([0, -1])(
+		"waits before it tries a final soft summary again when retry.maxDelayMs is %d",
+		async maxDelayMs => {
+			const harness = createHarness({
+				provider: "anthropic",
+				id: "claude-sonnet-4-6",
+				methodOrder: ["soft"],
+				settings: { "models.offline": true, "retry.baseDelayMs": 5_000, "retry.maxDelayMs": maxDelayMs },
+			});
+			vi.spyOn(harness.registry.modelRegistry, "getAvailable").mockReturnValue([harness.session.model!]);
+			vi.spyOn(SessionMaintenance.prototype, "resolveCompactionModelCandidates").mockReturnValue([
+				harness.session.model!,
+			]);
+			vi.useFakeTimers();
+			vi.spyOn(Math, "random").mockReturnValue(0);
+			const soft = harness.stubSoftSummarizer(request =>
+				request === 1 ? "overloaded_error: temporary transport failure" : undefined,
+			);
+			harness.triggerThreshold();
+			await flush();
+			vi.advanceTimersByTime(3_750);
+
+			const result = await harness.ended();
+			await harness.session.waitForIdle();
+			expect(result.errorMessage).toBeUndefined();
+			expect(soft.requests).toHaveLength(2);
+			expect(soft.retries.map(retry => retry.delayMs)).toEqual([3_750]);
+		},
+	);
+
 	it("recovers a final soft summary through a 12-second outage with the configured retry budget", async () => {
 		const harness = createHarness({
 			provider: "anthropic",
@@ -395,9 +428,6 @@ describe("automatic soft-compaction summary retry ownership", () => {
 		);
 		const ended = harness.ended();
 		harness.triggerThreshold();
-		const flush = async () => {
-			for (let turn = 0; turn < 100; turn++) await Promise.resolve();
-		};
 		await flush();
 		for (const delayMs of [3_750, 6_000, 6_000, 6_000]) {
 			vi.advanceTimersByTime(delayMs);

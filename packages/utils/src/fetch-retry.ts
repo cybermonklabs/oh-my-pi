@@ -374,7 +374,7 @@ export interface FetchWithRetryOptions extends RequestInit {
 	/**
 	 * Per-delay cap. Server-provided `Retry-After` hints exceeding this return
 	 * the current response immediately — caller deals with the `!response.ok`.
-	 * Default `60_000`.
+	 * Default `60_000`, also for a value of 0 or below: a setting that is switched off.
 	 */
 	maxDelayMs?: number;
 	/**
@@ -429,7 +429,7 @@ export async function fetchWithRetry(
 ): Promise<Response> {
 	const {
 		maxAttempts = DEFAULT_MAX_ATTEMPTS,
-		maxDelayMs = DEFAULT_MAX_DELAY_MS,
+		maxDelayMs: requestedMaxDelayMs = DEFAULT_MAX_DELAY_MS,
 		defaultDelayMs,
 		prepareInit,
 		shouldRetryResponse,
@@ -437,6 +437,7 @@ export async function fetchWithRetry(
 		timeout = false,
 		...baseInit
 	} = options;
+	const maxDelayMs = requestedMaxDelayMs > 0 ? requestedMaxDelayMs : DEFAULT_MAX_DELAY_MS;
 	const signal = baseInit.signal as AbortSignal | undefined;
 
 	for (let attempt = 0; ; attempt++) {

@@ -1,4 +1,5 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
+import { scheduler } from "node:timers/promises";
 import { streamGoogle } from "@oh-my-pi/pi-ai/providers/google";
 import { CONTINUATION_MAX_ATTEMPTS } from "@oh-my-pi/pi-ai/providers/google-shared";
 import type { AssistantMessage, Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
@@ -106,8 +107,14 @@ describe("Google output continuation (Gemini API path)", () => {
 				if (retry && attempt === 2) return overloaded();
 				return sseResponse(secondSegment);
 			});
-			const result = await streamGoogle(genaiModel, context, { apiKey: "k", fetch, maxRetryDelayMs: 0 }).result();
+			const waits: number[] = [];
+			const wait = spyOn(scheduler, "wait").mockImplementation(async ms => void waits.push(ms!));
+			// A negative limit is no limit, and no reason to try again without a wait.
+			const result = await streamGoogle(genaiModel, context, { apiKey: "k", fetch, maxRetryDelayMs: -1 })
+				.result()
+				.finally(() => wait.mockRestore());
 			expectOneGeneration(result);
+			expect(waits).toEqual(retry ? [500] : []);
 			expect(bodies).toHaveLength(retry ? 3 : 2);
 			expect(bodies[0].continuationToken).toBeUndefined();
 			for (const body of bodies.slice(1)) expect(body).toEqual({ ...bodies[0], continuationToken: "tok-1" });
@@ -129,7 +136,7 @@ describe("Google output continuation (Gemini API path)", () => {
 			apiKey: "k",
 			fetch,
 			streamFirstEventTimeoutMs: 50,
-			maxRetryDelayMs: 0,
+			maxRetryDelayMs: 1,
 		}).result();
 
 		expect(resumeInits).toHaveLength(CONTINUATION_MAX_ATTEMPTS);

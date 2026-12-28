@@ -146,7 +146,7 @@ describe("direct Google response observers", () => {
 		const { seen, onResponse } = recordResponses(requestId => (requestId === "gem-2" ? resumed : first).delivered());
 		const result = await streamGoogle(gemini, context, {
 			apiKey: "k",
-			maxRetryDelayMs: 0,
+			maxRetryDelayMs: 1,
 			onResponse,
 			fetch: queue([
 				first.response,

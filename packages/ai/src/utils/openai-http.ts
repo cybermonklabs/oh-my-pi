@@ -34,6 +34,9 @@ import { getShouldRetryFromHeaders, getZeroRateLimitHeader } from "./retry-after
  */
 const DEFAULT_MAX_ATTEMPTS = 6;
 
+/** Longest wait before one more attempt; a response that asks for a longer one ends the request. */
+const MAX_RETRY_DELAY_MS = 60_000;
+
 /** Bound the `Error.message` allocation for proxy HTML error pages and the like. */
 const MAX_DETAIL_CHARS = 4096;
 
@@ -76,6 +79,11 @@ export interface OpenAIStreamRequestInit {
 	maxAttempts?: number;
 	/** `false`: a 429 ends the request after one attempt (see `StreamOptions.retryRateLimits`). */
 	retryRateLimits?: boolean;
+	/**
+	 * The caller's cap on one wait (see `StreamOptions.maxRetryDelayMs`): a response that asks for a longer one ends
+	 * the request. It only shortens this transport's own cap, {@link MAX_RETRY_DELAY_MS}; 0 and below leave that one.
+	 */
+	maxRetryDelayMs?: number;
 	/** Optional caller-specific gate composed with shared transport retry exclusions. */
 	shouldRetryResponse?: (response: Response, bodyText: string) => boolean | Promise<boolean>;
 	/**
@@ -116,6 +124,7 @@ export async function postOpenAIStream<TEvent>(init: OpenAIStreamRequestInit): P
 			signal: init.signal,
 			fetch: init.fetch,
 			maxAttempts: init.maxAttempts ?? DEFAULT_MAX_ATTEMPTS,
+			maxDelayMs: Math.min(init.maxRetryDelayMs ?? MAX_RETRY_DELAY_MS, MAX_RETRY_DELAY_MS),
 			// A server/gateway `x-should-retry: false` verdict is terminal, as it was
 			// under the removed SDK client. A proxy concurrency-admission 429
 			// (`rate_limit_type: max_parallel_requests`) surfaces immediately instead of

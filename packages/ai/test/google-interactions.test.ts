@@ -1,4 +1,5 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
+import { scheduler } from "node:timers/promises";
 import { Effort } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { streamGoogleInteractions } from "@oh-my-pi/pi-ai/providers/google-interactions";
@@ -596,15 +597,21 @@ describe("Gemini Interactions errors", () => {
 
 	it("spends exactly the transport's two retries on a persistent 503 and forbids any later replay", async () => {
 		const { fetch, captured } = scripted([() => jsonError(503, "The model is overloaded.", "unavailable")]);
+		const waits: number[] = [];
+		const wait = spyOn(scheduler, "wait").mockImplementation(async ms => void waits.push(ms!));
 
+		// A negative limit is no limit, and no reason to try again without a wait.
 		const message = await streamGoogleInteractions(hydrogen, userTurn, {
 			apiKey: "k",
 			fetch,
-			maxRetryDelayMs: 0,
+			maxRetryDelayMs: -1,
 			...noWait,
-		}).result();
+		})
+			.result()
+			.finally(() => wait.mockRestore());
 
 		expect(captured.bodies).toHaveLength(3);
+		expect(waits).toEqual([2_000, 4_000]);
 		expect(message.errorStatus).toBe(503);
 		expect(AIError.is(AIError.classifyMessage(message), AIError.Flag.RetriesExhausted)).toBe(true);
 		expect(AIError.retriable(AIError.classifyMessage(message))).toBe(false);

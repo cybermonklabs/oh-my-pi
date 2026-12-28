@@ -1134,6 +1134,7 @@ const streamOpenAICompletionsOnce = (
 						signal: guardedRequestSignal,
 						maxAttempts: options?.maxHttpAttempts,
 						retryRateLimits: options?.retryRateLimits,
+						maxRetryDelayMs: options?.maxRetryDelayMs,
 						fetch: wrapFetchForCopilotFallback(
 							wrapFetchForRequestCompression(options?.fetch ?? fetch, model),
 							model.provider === "github-copilot",

@@ -160,6 +160,7 @@ const streamAzureOpenAIResponsesOnce = (
 						signal: guardedRequestSignal,
 						fetch: options?.fetch,
 						retryRateLimits: options?.retryRateLimits,
+						maxRetryDelayMs: options?.maxRetryDelayMs,
 						// Transient 408/429/5xx get Retry-After-aware transport retries;
 						// the guard above covers every attempt and backoff sleep with one
 						// budget, so retries cannot extend the caller's deadline.
