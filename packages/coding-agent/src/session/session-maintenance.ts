@@ -138,6 +138,7 @@ import {
 	setCompactionSummaryEntry,
 	storedVariantKey,
 } from "./compaction-summary-entry";
+import type { ContinuationRequest, NewRunSource } from "./continuation-sources";
 import type { EntryPatch } from "./entry-patches";
 import {
 	assistantTurnDelivered,
@@ -690,24 +691,25 @@ export interface SessionMaintenanceHost {
 	memoryBackendSession(): MemoryBackendOperationContext["session"];
 	emitSessionEvent(event: AgentSessionEvent, options?: { detachExtensions?: boolean }): Promise<void>;
 	emitNotice(level: "info" | "warning" | "error", message: string, source?: string): void;
-	scheduleAgentContinue(options: {
-		source: string;
-		delayMs?: number;
-		generation?: number;
-		shouldContinue?: () => boolean;
-		/** The tool choice the continued run's first turn goes out with; see `Agent.continue`. */
-		toolChoice?: ToolChoice;
-		hasQueuedInput?: () => boolean;
-		onSkip?: (
-			reason:
-				| "aborted"
-				| "stale-generation"
-				| "session-unavailable"
-				| "should-continue-false"
-				| "post-restore-unavailable",
-		) => void;
-		onError?: () => void;
-	}): void;
+	scheduleAgentContinue(
+		options: ContinuationRequest<{
+			delayMs?: number;
+			generation?: number;
+			shouldContinue?: () => boolean;
+			/** The tool choice the continued run's first turn goes out with; see `Agent.continue`. */
+			toolChoice?: ToolChoice;
+			hasQueuedInput?: () => boolean;
+			onSkip?: (
+				reason:
+					| "aborted"
+					| "stale-generation"
+					| "session-unavailable"
+					| "should-continue-false"
+					| "post-restore-unavailable",
+			) => void;
+			onError?: () => void;
+		}>,
+	): void;
 	scheduleCompactionContinuation(options: {
 		generation: number;
 		autoContinue: boolean;
@@ -823,7 +825,7 @@ export interface SessionMaintenanceHost {
 	 * Ends the run in flight at the boundary of its current turn and goes on in a new run, whose route hook serves
 	 * the requested model. `source` names the continuation.
 	 */
-	continueInNewRun(source: string): void;
+	continueInNewRun(source: NewRunSource): void;
 	abort(options?: {
 		goalReason?: "interrupted" | "internal";
 		reason?: string;

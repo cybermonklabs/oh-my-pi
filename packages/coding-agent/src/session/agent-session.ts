@@ -464,6 +464,7 @@ import {
 	shouldPromptCodexAutoRedeem,
 } from "./codex-auto-reset";
 import { approvedPlanFileOf } from "./cold-message";
+import type { ContinuationRequest, NewRunSource } from "./continuation-sources";
 import { promptCacheEntryLapsed } from "./prompt-cache-entry";
 import { COST_GATE_NOTICE_SOURCE, CostCapError, type CostCapRefusal, CostGate, type CostGateApi } from "./cost-gate";
 import { CREDENTIAL_DISABLED_NOTICE_SOURCE } from "./credential-disabled-notice";
@@ -1406,8 +1407,12 @@ type AgentContinueSkipReason =
 	| "should-continue-false"
 	| "post-restore-unavailable";
 
-type ScheduledAgentContinueOptions = {
-	source: string;
+/**
+ * A continuation request: its source and the claim its class asks for ({@link ContinuationRequest}), and these options.
+ */
+type ScheduledAgentContinueOptions = ContinuationRequest<ScheduledAgentContinueSettings>;
+
+type ScheduledAgentContinueSettings = {
 	delayMs?: number;
 	generation?: number;
 	shouldContinue?: () => boolean;
@@ -1424,12 +1429,6 @@ type ScheduledAgentContinueOptions = {
 	 * child's): checked with nothing awaited before the claim; false claims nothing, as a skip.
 	 */
 	mayClaim?: () => boolean;
-	/**
-	 * Called with the ordinal of the run that serves this continuation as that run claims the agent
-	 * ({@link AgentContinueOptions.onRunClaimed}): its own run's, or, coalesced onto a continuation already scheduled,
-	 * that one's.
-	 */
-	onRunClaimed?: (runOrdinal: number) => void;
 	/** Messages the continued turn answers, handed to the turn observer (see `#startTurnObservation`). */
 	turnRecords?: AgentMessage[];
 	/**
@@ -1621,7 +1620,7 @@ type ActiveAgentContinue = {
 	schedulerToken: number;
 	turnEnded: boolean;
 	source: string;
-	/** The run this continuation claims the agent with ({@link ScheduledAgentContinueOptions.onRunClaimed}). */
+	/** The run this continuation claims the agent with ({@link TurnRecovery.continuationClaim}). */
 	runClaim: ContinueRunClaim;
 	coalescedSources: Map<string, (() => boolean) | undefined>;
 	promise: Promise<AgentContinueOutcome>;
@@ -1878,7 +1877,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * model) ends it at a turn boundary ({@link #continueInNewRun}): the continuation's source, so the next run's hook
 	 * serves that choice.
 	 */
-	#runContinueSource: string | undefined;
+	#runContinueSource: NewRunSource | undefined;
 	/** Leave a model-return handoff's route to the next run's hook, including later selections made before it starts. */
 	#modelReturnPending: { session: number; prompt: number } | undefined;
 	/** Entries of tools mounted under `xd://`; empty when virtual devices are unmounted. */
@@ -8829,7 +8828,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				eventPromptGeneration === this.#promptGeneration
 			) {
 				maintenanceRoute("continue-in-new-run", { source: runContinueSource });
-				this.#scheduleAgentContinue({ source: runContinueSource, generation: eventPromptGeneration });
+				this.#scheduleAgentContinue({
+					source: runContinueSource,
+					generation: eventPromptGeneration,
+					claim: "none",
+				});
 				await settleContinuing({ willContinue: true });
 				return;
 			}
@@ -9870,7 +9873,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * requested model) takes effect without changing the run's route. `source` names the continuation. With no run in
 	 * flight it does nothing and returns false.
 	 */
-	#continueInNewRun(source: string): boolean {
+	#continueInNewRun(source: NewRunSource): boolean {
 		if (!this.agent.endRunAfterTurn()) return false;
 		this.#runContinueSource = source;
 		return true;
@@ -9948,8 +9951,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 	}
 
-	/** Schedules `options`' continuation; false when a cancelled end's scope refused it (its skip was reported). */
+	/**
+	 * Schedules `options`' continuation; false when a cancelled end's scope refused it (its skip was reported). The run
+	 * that serves it takes what {@link TurnRecovery.continuationClaim} reads now: the claim the request states and,
+	 * scheduled within an end routine's scope, the attempt that end holds, so no call site opts in.
+	 */
 	#scheduleAgentContinue(options: ScheduledAgentContinueOptions): boolean {
+		const onRunClaimed = this.#recovery.continuationClaim(options);
 		// Exactly one terminal callback per request (a skip, a failure, a completed claim), whatever ends it.
 		let finished = false;
 		const once =
@@ -10003,10 +10011,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					if (!active.turnEnded) {
 						active.coalescedSources.set(options.source, options.hasQueuedInput);
 						// The active continuation's run serves this request too.
-						if (options.onRunClaimed) {
-							if (active.runClaim.ordinal !== undefined) options.onRunClaimed(active.runClaim.ordinal);
-							else active.runClaim.watchers.push(options.onRunClaimed);
-						}
+						if (active.runClaim.ordinal !== undefined) onRunClaimed(active.runClaim.ordinal);
+						else active.runClaim.watchers.push(onRunClaimed);
 						logger.debug("agent.continue coalesced after scheduling", {
 							source: options.source,
 							schedulerToken: request.schedulerToken,
@@ -10054,7 +10060,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					: undefined;
 				const runClaim: ContinueRunClaim = {
 					ordinal: undefined,
-					watchers: options.onRunClaimed ? [options.onRunClaimed] : [],
+					watchers: [onRunClaimed],
 				};
 				const promise = this.#runAgentContinue(signal, request, coalescedSources, onStart, runClaim);
 				const attempt: ActiveAgentContinue = {
@@ -10110,6 +10116,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				delayMs: 100,
 				generation: options.generation,
 				hasQueuedInput: () => this.#hasDrainableQueuedMessages(),
+				claim: "none",
 			});
 		}
 		if (!options.autoContinue) return false;
@@ -10177,6 +10184,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						generation,
 						hasQueuedInput: () => this.#hasDrainableQueuedMessages(),
 						mayClaim: successorLive,
+						claim: "none",
 					});
 					return;
 				}
@@ -15351,6 +15359,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				generation: this.#promptGeneration,
 				turnRecords: [prompt],
 				refusalEndsRun: true,
+				claim: "none",
 			});
 			onScheduled?.();
 			await this.#waitForPostPromptRecovery();
@@ -18136,6 +18145,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#scheduleAgentContinue({
 			source: "queued-message-drain",
 			hasQueuedInput: () => this.#hasEligibleQueueDrainInput(),
+			claim: "none",
 			shouldContinue: () => {
 				this.#queuedMessageDrainScheduled = false;
 				return this.#modeExitDrainSuppressionDepth === 0 && this.#canAutoContinueForFollowUp();
@@ -18284,6 +18294,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				let skipped = false;
 				this.#scheduleAgentContinue({
 					source: "maintenance-release",
+					claim: "none",
 					hasQueuedInput: pending,
 					shouldContinue: () => pending() && this.#canContinueReleasedBatch(staged),
 					onSkip: () => {
@@ -21965,6 +21976,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#scheduleAgentContinue({
 			source: "checkpoint-rewind-reminder",
 			generation: this.#promptGeneration,
+			claim: "none",
 		});
 		return true;
 	}
@@ -22165,6 +22177,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// If the continuation never runs (new prompt, dispose, compaction,
 			// handoff), the forced choice must not leak onto an unrelated turn.
 			onSkip: () => this.#toolChoiceQueue.removeByLabel("plan-mode-decision"),
+			claim: "none",
 		});
 		return true;
 	}
@@ -24962,7 +24975,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// whatever run was live before it: an older stop still unwinding ended that run, and a
 		// continuation that named no generation was read against it and dropped, so a committed
 		// re-answer never reached the provider.
-		this.#scheduleAgentContinue({ source: "ask-reanswer", generation: this.#promptGeneration });
+		this.#scheduleAgentContinue({ source: "ask-reanswer", generation: this.#promptGeneration, claim: "none" });
 	}
 
 	/**

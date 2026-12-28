@@ -9,6 +9,7 @@ import { isTodoPhase, todoReducer } from "../tools/todo";
 import { type TodoItem, type TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
 import { buildNamedToolChoice } from "../utils/tool-choice";
 import type { AgentSessionEvent } from "./agent-session-events";
+import type { ContinuationRequest } from "./continuation-sources";
 import type { SessionManager } from "./session-manager";
 
 import { cfgTaskBatch, cfgTaskEager } from "../task/settings";
@@ -80,7 +81,7 @@ export interface TodoTrackerHost {
 	model(): Model | undefined;
 	agentKind(): "main" | "sub";
 	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
-	scheduleAgentContinue(options: { source: string; generation?: number }): void;
+	scheduleAgentContinue(options: ContinuationRequest<{ generation?: number }>): void;
 	promptGeneration(): number;
 	hasPendingAsyncWake(): boolean;
 	getActiveToolNames(): string[];
@@ -326,6 +327,7 @@ export class TodoTracker {
 		this.#host.scheduleAgentContinue({
 			source: "todo-reminder",
 			generation: this.#host.promptGeneration(),
+			claim: "none",
 		});
 		return true;
 	}

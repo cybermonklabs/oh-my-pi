@@ -189,6 +189,13 @@ describe("AgentSession retry whose own run a TTSR rule interrupts", () => {
 	 */
 	function createTtsrRetrySession(options: {
 		continuation: "hold" | "stop";
+		/** The repair's run, and each continuation after it, gets an empty stop instead of {@link CONTINUATION_ANSWER}. */
+		emptyStopsAfterRepair?: boolean;
+		/**
+		 * False: the requests after the interrupted one report no dispatch, as a stream function that reads no dispatch
+		 * hold (an extension's own SDK, a native bridge) does.
+		 */
+		reportsRepairDispatch?: boolean;
 		heldEnds?: readonly number[];
 		scheduleBeforeInterruptedEnd?: boolean;
 		holdInterruptedContinuation?: boolean;
@@ -205,7 +212,12 @@ describe("AgentSession retry whose own run a TTSR rule interrupts", () => {
 		if (!model) throw new Error("Expected bundled Anthropic test model to exist");
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		const mock = createMockModel({
-			responses: [{ throw: RETRIABLE_SERVER_ERROR }, { content: [CONTINUATION_ANSWER] }],
+			responses: [
+				{ throw: RETRIABLE_SERVER_ERROR },
+				...(options.emptyStopsAfterRepair
+					? Array.from({ length: 4 }, () => ({ content: [] }))
+					: [{ content: [CONTINUATION_ANSWER] }]),
+			],
 		});
 		/** Releases every hold, so a probe that failed midway leaves nothing waiting. */
 		const teardown = Promise.withResolvers<void>();
@@ -255,7 +267,9 @@ describe("AgentSession retry whose own run a TTSR rule interrupts", () => {
 			// The session's conversion, so the continuation's request carries the TTSR injection as a production one does.
 			convertToLlm,
 			streamFn: (streamModel, context, streamOptions) => {
-				(streamOptions?.beforeDispatch as DispatchHold | undefined)?.onDispatch?.();
+				if (requests < 2 || options.reportsRepairDispatch !== false) {
+					(streamOptions?.beforeDispatch as DispatchHold | undefined)?.onDispatch?.();
+				}
 				if (++requests === 2) {
 					return abortableTextStream(streamModel, streamOptions?.signal, VIOLATION, () => {
 						interruptedStreamEnded = true;
@@ -535,6 +549,35 @@ describe("AgentSession retry whose own run a TTSR rule interrupts", () => {
 			isStreaming: false,
 		});
 	});
+
+	// The repair carries on the interrupted run's turn, outside every end's scope: its run takes the attempt the end of
+	// the interrupted run holds, whether or not its request reports that it left, so the empty stop cap the repair's run
+	// then reaches ends that attempt once.
+	it.each([
+		["a repair whose request reports its dispatch", true],
+		["a repair whose request reports no dispatch", false],
+	] as const)(
+		"closes the retry once at the empty stop cap after a TTSR repair (%s)",
+		async (_label, reportsRepairDispatch) => {
+			const held = createTtsrRetrySession({
+				continuation: "hold",
+				emptyStopsAfterRepair: true,
+				reportsRepairDispatch,
+			});
+			held.releaseContinuation.resolve();
+			try {
+				expect(await outcome(held.session.prompt("First task."))).toBe("returned");
+				expect(await outcome(held.session.waitForIdle())).toBe("returned");
+				expect(held.requests()).toBe(6);
+				expect(held.retryEvents).toEqual([
+					"start 1",
+					expect.stringContaining("end 1: Assistant returned empty stop"),
+				]);
+			} finally {
+				held.teardown.resolve();
+			}
+		},
+	);
 
 	it("settles the retry once, returns from waitForIdle and clears the TTSR resume gate when the continuation's run ends before it sends", async () => {
 		// The continuation's run is stopped at its model call before any request goes out: no reply, no message_end.
