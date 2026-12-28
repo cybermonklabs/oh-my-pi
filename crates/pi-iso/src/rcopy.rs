@@ -329,7 +329,7 @@ fn run_git(
 /// The other git processes of a start write no registration and spawn
 /// plainly.
 fn run_registration_git(repo: &Path, args: &[impl AsRef<OsStr>]) -> IsoResult<Output> {
-	run_git_spawned(repo, args, None, crate::git_process::spawn_dying_with_this_process)
+	run_git_spawned(repo, args, None, spawn_piped)
 }
 
 /// How [`run_command`] starts its child: `cmd`, its stdout and stderr to
