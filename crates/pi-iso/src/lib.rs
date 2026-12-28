@@ -475,6 +475,30 @@ pub struct PhasePlant {
 
 thread_local! {
 	static PLANT_LOCK: std::cell::Cell<[f64; 3]> = const { std::cell::Cell::new([0.0; 3]) };
+	static PLANT_SCAN: std::cell::Cell<[f64; 5]> = const { std::cell::Cell::new([0.0; 5]) };
+	static PLANT_RUN: std::cell::Cell<[f64; 3]> = const { std::cell::Cell::new([0.0; 3]) };
+}
+
+/// Sets one part of this thread's last lock scan (0 holder, 1 intent, 2 dir, 3 rm, 4 entries).
+#[doc(hidden)]
+pub fn plant_scan(i: usize, v: f64) {
+	PLANT_SCAN.with(|c| {
+		let mut a = c.get();
+		a[i] = v;
+		c.set(a);
+	});
+}
+
+/// Resets this thread's lock-scan split.
+#[doc(hidden)]
+pub fn plant_scan_reset() {
+	PLANT_SCAN.with(|c| c.set([0.0; 5]));
+}
+
+/// Sets this thread's last run_command split (spawn, attach+wait, drain).
+#[doc(hidden)]
+pub fn plant_set_run(v: [f64; 3]) {
+	PLANT_RUN.with(|c| c.set(v));
 }
 
 /// What the last registration-lock take of this thread spent: in-process wait, lock file, holder file and scan.
@@ -504,6 +528,20 @@ impl PhasePlant {
 		self.extra.push(("lock_inproc", inproc));
 		self.extra.push(("lock_file", file));
 		self.extra.push(("lock_scan", scan));
+		let [h, i, d, r, n] = PLANT_SCAN.with(std::cell::Cell::get);
+		self.extra.push(("scan_holder", h));
+		self.extra.push(("scan_intent", i));
+		self.extra.push(("scan_dir", d));
+		self.extra.push(("scan_rm", r));
+		self.extra.push(("scan_n", n));
+	}
+
+	/// Adds the split of this thread's last run_command.
+	pub fn run_detail(&mut self) {
+		let [s, w, d] = PLANT_RUN.with(std::cell::Cell::get);
+		self.extra.push(("wa_spawn", s));
+		self.extra.push(("wa_wait", w));
+		self.extra.push(("wa_drain", d));
 	}
 
 	/// Prints the line.

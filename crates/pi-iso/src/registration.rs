@@ -381,6 +381,7 @@ fn file_holder(common_dir: &Path) -> String {
 
 fn lock(common_dir: &Path, policy: &Policy) -> Result<RegistrationGuard, RegistrationLockError> {
 	let plant_t0 = Instant::now();
+	crate::plant_scan_reset();
 	let key = fs::canonicalize(common_dir).unwrap_or_else(|_| common_dir.to_path_buf());
 	let mut wait = Wait {
 		common_dir,
@@ -437,7 +438,9 @@ fn lock(common_dir: &Path, policy: &Policy) -> Result<RegistrationGuard, Registr
 	};
 	let plant_file = plant_t0.elapsed();
 	if let Some(file) = file {
+		let plant_h = Instant::now();
 		let _ = fs::write(guard.key.join(HOLDER_FILE), format!("{}\n", std::process::id()));
+		crate::plant_scan(0, plant_h.elapsed().as_secs_f64() * 1000.0);
 		guard.file = Some(file);
 		// Only with the lock of every omp process: under the fallback another
 		// process may be writing a registration now.
@@ -513,9 +516,14 @@ fn remove_dead_writers_registration(common_dir: &Path) {
 	let intent_file = common_dir.join(INTENT_FILE);
 	// A live writer no longer holds the lock: its add is over, whatever
 	// became of its intent.
+	let plant_i = Instant::now();
 	let dead = Intent::read(&intent_file).filter(|intent| !intent.writer_alive());
+	crate::plant_scan(1, plant_i.elapsed().as_secs_f64() * 1000.0);
+	let plant_d = Instant::now();
+	let mut plant_n = 0.0;
 	if let Ok(entries) = fs::read_dir(common_dir.join("worktrees")) {
 		for entry in entries.filter_map(Result::ok) {
+			plant_n += 1.0;
 			if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
 				continue;
 			}
@@ -541,9 +549,13 @@ fn remove_dead_writers_registration(common_dir: &Path) {
 			};
 		}
 	}
+	crate::plant_scan(2, plant_d.elapsed().as_secs_f64() * 1000.0);
+	crate::plant_scan(4, plant_n);
 	// After the registration: a removal cut short leaves the intent for the
 	// next holder.
+	let plant_r = Instant::now();
 	let _ = fs::remove_file(intent_file);
+	crate::plant_scan(3, plant_r.elapsed().as_secs_f64() * 1000.0);
 }
 
 /// Say, once per registration and process, that the half-written

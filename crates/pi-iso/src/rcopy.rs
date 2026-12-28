@@ -86,6 +86,7 @@ impl IsolationBackend for RcopyBackend {
 				plant.lap("intend_add");
 				git_worktree_add(&lower, &merged, &source.head)?;
 				plant.lap("worktree_add");
+				plant.run_detail();
 			}
 			plant.lap("lock_release");
 			git_checkout(&merged)?;
@@ -420,7 +421,10 @@ pub(crate) fn run_command(
 	limits: Limits,
 	spawn: Spawn,
 ) -> Result<Output, RunFailure> {
+	let plant_s = Instant::now();
 	let mut child = spawn(&mut cmd, stdin.is_some()).map_err(RunFailure::Spawn)?;
+	let plant_spawn = plant_s.elapsed().as_secs_f64() * 1000.0;
+	let plant_w = Instant::now();
 	let pipes = Pipes::attach(&mut child, stdin).map_err(|err| {
 		reap(&mut child);
 		RunFailure::Run(IsoError::other(format!("{label}: start pipe threads: {err}")))
@@ -443,9 +447,12 @@ pub(crate) fn run_command(
 			},
 		}
 	};
+	let plant_wait = plant_w.elapsed().as_secs_f64() * 1000.0;
+	let plant_dr = Instant::now();
 	let deadline = Instant::now() + limits.drain;
 	let stdout = pipes.stdout.collect(deadline);
 	let stderr = pipes.stderr.collect(deadline);
+	crate::plant_set_run([plant_spawn, plant_wait, plant_dr.elapsed().as_secs_f64() * 1000.0]);
 	if status.success()
 		&& let Some(written) = pipes.stdin
 	{
