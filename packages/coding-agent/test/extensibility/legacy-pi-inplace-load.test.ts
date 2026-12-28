@@ -625,6 +625,84 @@ describe("legacy-pi in-place module loading (issue #1674)", () => {
 		expect(second.importedObject).not.toBe(first.importedObject);
 	});
 
+	// Extensions load in parallel. A dependency's own import of a graph-owned CommonJS package carries no reload tag, so
+	// it cannot say which load it belongs to; it must still reach the module.exports each extension imported.
+	it("gives an extension and its dependency one CommonJS module.exports when extensions load in parallel", async () => {
+		const extension = [
+			'import imported from "direct";',
+			'import required from "./required.cjs";',
+			'import { viaDependency } from "esm-dependency";',
+			"export const sameObject = imported === required && imported === viaDependency;",
+			"export default function (pi) { void pi; }",
+		].join("\n");
+		const dir = await writePackage({
+			"package.json": JSON.stringify({ name: "parallel-cjs-identity-ext", version: "1.0.0", type: "module" }),
+			"node_modules/direct/package.json": JSON.stringify({ name: "direct", version: "1.0.0", main: "index.cjs" }),
+			"node_modules/direct/index.cjs": "module.exports = { instance: Symbol() };\n",
+			"node_modules/esm-dependency/package.json": JSON.stringify({
+				name: "esm-dependency",
+				version: "1.0.0",
+				type: "module",
+				main: "index.js",
+			}),
+			"node_modules/esm-dependency/index.js": 'import direct from "direct";\nexport const viaDependency = direct;\n',
+			// A CommonJS module of the extension that requires the package makes it graph-owned.
+			"required.cjs": 'module.exports = require("direct");\n',
+			"first.ts": extension,
+			"second.ts": extension,
+		});
+
+		const loaded = await Promise.all(["first.ts", "second.ts"].map(file => loadLegacyPiModule(path.join(dir, file))));
+
+		for (const mod of loaded) {
+			assert(isRecord(mod));
+			expect(mod.sameObject).toBe(true);
+		}
+	});
+
+	// Loads that run at once share a CommonJS module only when their walks read the same source: a reload that starts
+	// while an earlier load is still evaluating must run the edited module, not the earlier load's copy.
+	it("runs the edited CommonJS module when a reload starts while an earlier load is still evaluating", async () => {
+		const key = `__ompLegacyInplaceOverlap${Bun.hash(String(Math.random()))}`;
+		const gate = Promise.withResolvers<void>();
+		const reached = [Promise.withResolvers<string>(), Promise.withResolvers<string>()];
+		let reachedCount = 0;
+		Reflect.set(globalThis, key, {
+			gate: gate.promise,
+			reached: (label: string) => reached[reachedCount++]?.resolve(label),
+		});
+		const dependencySource = (label: string) => `module.exports = { label: ${JSON.stringify(label)} };\n`;
+		const dir = await writePackage({
+			"package.json": JSON.stringify({ name: "overlapping-cjs-ext", version: "1.0.0", type: "module" }),
+			"dependency.cjs": dependencySource("old"),
+			// Each load's entry reports the dependency it got, then holds its load open until both loads have.
+			"index.ts": [
+				'import dependency from "./dependency.cjs";',
+				`const overlap = globalThis[${JSON.stringify(key)}];`,
+				"overlap.reached(dependency.label);",
+				"await overlap.gate;",
+				"export const label = dependency.label;",
+				"export default function (pi) { void pi; }",
+			].join("\n"),
+		});
+		const entry = path.join(dir, "index.ts");
+		try {
+			const first = loadLegacyPiModule(entry);
+			expect(await reached[0].promise).toBe("old");
+			await fs.writeFile(path.join(dir, "dependency.cjs"), dependencySource("new"), "utf8");
+			const second = loadLegacyPiModule(entry);
+			expect(await reached[1].promise).toBe("new");
+			gate.resolve();
+			const [firstModule, secondModule] = await Promise.all([first, second]);
+			assert(isRecord(firstModule) && isRecord(secondModule));
+			expect(firstModule.label).toBe("old");
+			expect(secondModule.label).toBe("new");
+		} finally {
+			gate.resolve();
+			Reflect.deleteProperty(globalThis, key);
+		}
+	});
+
 	it("preserves named imports from CommonJS defineProperty and exportStar patterns", async () => {
 		const dir = await writePackage({
 			"package.json": JSON.stringify({ name: "cjs-export-helper-ext", version: "1.0.0", type: "module" }),

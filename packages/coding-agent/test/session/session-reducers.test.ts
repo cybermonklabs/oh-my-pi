@@ -5,6 +5,8 @@ import {
 	bindPreparedExtensions,
 	importExtensionModule,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import type { PreparedExtension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import { __resetLegacyPiResolutionCache } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/legacy-pi-compat";
 import { buildResumeRecordCandidate, readResumeRecord } from "@oh-my-pi/pi-coding-agent/session/resume-record";
 import type { CompactionEntry, SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -220,6 +222,127 @@ it("runs a reloaded extension's reducer from the source its module hash names wh
 	expect(await load()).not.toBe(oldHash);
 	expect(label()).toBe("new");
 	expect(reducerRegistry.validReducerSnapshot(snapshot)).toBe(false);
+});
+
+/** A reducer whose state is the label its module was written with. */
+function labelReducerSource(id: string, label: string): string {
+	return `{
+	id: ${JSON.stringify(id)},
+	version: 1,
+	scope: "file",
+	retains: "the label its module was written with",
+	init: () => ${JSON.stringify(label)},
+	step: () => undefined,
+	read: state => state,
+	validate: state => typeof state === "string",
+}`;
+}
+
+// Two reloads overlap when the second captures an edited file before the first has run the source it captured. The
+// first must still run its own source: if it ran the second's, it would put new reducer code under the old module hash,
+// and a state stored by the old code would be read as current.
+async function expectOverlappingReloadsToRunTheirOwnSource(
+	root: TempDir,
+	file: string,
+	id: string,
+	source: (label: string) => string,
+): Promise<void> {
+	const bind = async (prepared: PreparedExtension) => {
+		expect(prepared.error).toBeNull();
+		expect((await bindPreparedExtensions([prepared], root.path())).errors).toEqual([]);
+		return prepared.moduleHash;
+	};
+	const label = () => decodeReducerState(foldSessionReducers([], new Set(), 0), id);
+	await Bun.write(file, source("old"));
+	const oldHash = await bind(await importExtensionModule(file, root.path()));
+	const snapshot = foldSessionReducers([], new Set(), 0);
+	expect(label()).toBe("old");
+
+	// Each reload stops at its read of held/package.json: it reads that file after it captured the extension's source
+	// and before it runs it.
+	const manifest = fs.realpathSync(root.join("held", "package.json"));
+	const holds = [0, 1].map(() => ({ reached: Promise.withResolvers<void>(), release: Promise.withResolvers<void>() }));
+	let reads = 0;
+	const realFile = Bun.file.bind(Bun);
+	const spy = spyOn(Bun, "file").mockImplementation(((target: string | URL, options?: BlobPropertyBag) => {
+		const handle = realFile(target, options);
+		if (target !== manifest) return handle;
+		return new Proxy(handle, {
+			get(blob, prop) {
+				const hold = prop === "json" ? holds[reads] : undefined;
+				if (!hold) {
+					const value: unknown = Reflect.get(blob, prop);
+					return typeof value === "function" ? value.bind(blob) : value;
+				}
+				reads++;
+				return async () => {
+					hold.reached.resolve();
+					await hold.release.promise;
+					return blob.json();
+				};
+			},
+		});
+	}) as typeof Bun.file);
+	const startReload = async (hold: (typeof holds)[number]) => {
+		// The first load cached what it read of the dependency's package; without that cache the reload reads it again.
+		__resetLegacyPiResolutionCache();
+		const pending = importExtensionModule(file, root.path());
+		const finishedWithoutHold = await Promise.race([
+			hold.reached.promise.then(() => false),
+			pending.then(() => true),
+		]);
+		expect(finishedWithoutHold).toBe(false);
+		return { pending };
+	};
+	try {
+		const first = await startReload(holds[0]);
+		await Bun.write(file, source("new"));
+		const second = await startReload(holds[1]);
+
+		holds[0].release.resolve();
+		expect(await bind(await first.pending)).toBe(oldHash);
+		expect(label()).toBe("old");
+		expect(reducerRegistry.validReducerSnapshot(snapshot)).toBe(true);
+
+		holds[1].release.resolve();
+		expect(await bind(await second.pending)).not.toBe(oldHash);
+		expect(label()).toBe("new");
+		expect(reducerRegistry.validReducerSnapshot(snapshot)).toBe(false);
+	} finally {
+		for (const hold of holds) hold.release.resolve();
+		spy.mockRestore();
+	}
+}
+
+it("runs each overlapping reload of a CommonJS extension from the source its module hash names", async () => {
+	using root = TempDir.createSync("@reducer-overlap-cjs-");
+	await Bun.write(root.join("held", "package.json"), "{}\n");
+	await Bun.write(root.join("held", "dependency.cjs"), "module.exports = {};\n");
+	const id = `fixture.overlap-cjs.${root.path()}`;
+	await expectOverlappingReloadsToRunTheirOwnSource(
+		root,
+		root.join("extension.cjs"),
+		id,
+		label => `require("./held/dependency.cjs");
+module.exports = api => api.registerSessionReducer(${labelReducerSource(id, label)});
+`,
+	);
+});
+
+it("runs each overlapping reload of an extension another extension require()s from the source its module hash names", async () => {
+	using root = TempDir.createSync("@reducer-overlap-required-");
+	await Bun.write(root.join("held", "package.json"), "{}\n");
+	await Bun.write(root.join("held", "dependency.cjs"), "module.exports = {};\n");
+	const file = root.join("extension.ts");
+	const id = `fixture.overlap-required.${root.path()}`;
+	const source = (label: string) => `import "./held/dependency.cjs";
+export default api => api.registerSessionReducer(${labelReducerSource(id, label)});
+`;
+	// Another extension's require() of the file makes every later load of it take the synchronous source path.
+	await Bun.write(file, source("old"));
+	await Bun.write(root.join("requirer.ts"), `require("./extension.ts");\nexport default () => {};\n`);
+	expect((await importExtensionModule(root.join("requirer.ts"), root.path())).error).toBeNull();
+	await expectOverlappingReloadsToRunTheirOwnSource(root, file, id, source);
 });
 
 it("preserves first branch times, including numeric keys, prototype names and nonfinite ledger values", () => {
