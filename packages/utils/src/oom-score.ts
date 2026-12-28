@@ -30,6 +30,9 @@ import * as os from "node:os";
 /** The nice value of tool processes on Linux: 19, the kernel's lowest priority. Like the OOM adjustment, a constant. */
 export const TOOL_NICE = 19;
 
+/** The most threads of one process that {@link setToolNice} sets. */
+const THREADS_MAX = 500;
+
 /**
  * Give this process the OOM adjustment of tool processes (Linux), best
  * effort: where the write is refused, the value stays. Only for the first
@@ -50,17 +53,18 @@ export function setToolOomScore(score = "/proc/self/oom_score_adj"): void {
  * tool processes, {@link TOOL_NICE} (Linux), best effort: where a call is
  * refused, that thread keeps its value. Linux sets a nice value per thread,
  * and a thread starts with its creator's, so each thread listed in
- * `/proc/<pid>/task` is set, and the list is read again until it names no
- * thread not yet set (a thread that one not yet set started meanwhile has
- * that one's value). For this process, only in the first code of a tool
- * process: Oh My Pi itself keeps its value. For a tool process spawned
- * without a way to set the value before its exec, right after the spawn:
- * what it starts before the call keeps Oh My Pi's value. Never throws.
+ * `/proc/<pid>/task` is set, and the list is read a second time, for a
+ * thread that one not yet set started meanwhile. No further, and at most
+ * {@link THREADS_MAX}: the caller waits, and a program may start threads all
+ * the time. For this process, only in the first code of a tool process: Oh
+ * My Pi itself keeps its value. For a tool process spawned without a way to
+ * set the value before its exec, right after the spawn: what it starts
+ * before the call keeps Oh My Pi's value. Never throws.
  */
 export function setToolNice(pid: number | "self" = "self"): void {
 	if (process.platform !== "linux") return;
 	const set = new Set<string>();
-	for (;;) {
+	for (let pass = 0; pass < 2; pass++) {
 		let tasks: string[];
 		try {
 			tasks = fs.readdirSync(`/proc/${pid}/task`);
@@ -68,9 +72,9 @@ export function setToolNice(pid: number | "self" = "self"): void {
 			// No /proc, or the process ended: the threads keep their values.
 			return;
 		}
-		const fresh = tasks.filter(task => !set.has(task));
-		if (fresh.length === 0) return;
-		for (const task of fresh) {
+		for (const task of tasks) {
+			if (set.size === THREADS_MAX) return;
+			if (set.has(task)) continue;
 			set.add(task);
 			try {
 				os.setPriority(Number(task), TOOL_NICE);
@@ -91,8 +95,8 @@ export function setToolNice(pid: number | "self" = "self"): void {
  * Not the shell's nice value: a shell has no builtin that sets it, a
  * `renice` command is not on every machine, and an interactive shell runs
  * the user's rc files before its `-c` string, so what they start would keep
- * Oh My Pi's value. The PTY spawn sets it before the shell's first
- * instruction (`PtySession.startArgv`'s `toolNice`).
+ * Oh My Pi's value. The PTY spawn sets it right after the shell's exec
+ * (`PtySession.startArgv`'s `toolNice`).
  */
 export function toolShellScript(script: string, syntax: "posix" | "fish" = "posix"): string {
 	if (process.platform !== "linux") return script;

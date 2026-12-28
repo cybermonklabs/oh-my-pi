@@ -30,8 +30,9 @@ mod seccomp;
 #[cfg(any(feature = "util.ls", feature = "util.stat", feature = "util.find"))]
 mod fsmeta;
 mod host;
+pub use host::lower_tool_priority;
 #[cfg(target_os = "linux")]
-pub use host::{TOOL_NICE, lower_tool_priority, prefer_oom_kill};
+pub use host::{HostFiles, TOOL_NICE, prefer_oom_kill};
 #[cfg(unix)]
 pub use host::read_process_umask;
 mod openfile;

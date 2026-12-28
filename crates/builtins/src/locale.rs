@@ -1880,12 +1880,13 @@ fn start_locale_utility(
 			{
 				libc::_exit(CHILD_NO_DIRECTORY);
 			}
-			// The utility and its descendants get the tool OOM adjustment and
-			// nice value, best effort. This clone child has its own memory, so the write
+			// The utility and its descendants get the tool OOM adjustment,
+			// best effort. This clone child has its own memory, so the write
 			// changes its value alone. The temporary `/dev/null` descriptor
 			// is already closed, leaving room for the score file's open.
+			// Not their nice value: the query waits for the utility under a
+			// deadline, which it would miss beside busy CPUs.
 			crate::host::prefer_oom_kill();
-			crate::host::lower_tool_priority();
 			libc::execve(program.as_ptr(), argv.as_ptr().cast(), envp.as_ptr().cast());
 			libc::_exit(CHILD_NO_PROGRAM);
 		}

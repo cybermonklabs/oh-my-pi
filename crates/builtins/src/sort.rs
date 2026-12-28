@@ -53,6 +53,7 @@ impl Compressor {
 				prog:  self.prog.clone(),
 				error: err,
 			})?;
+		crate::host::lower_tool_priority(child.id());
 		// Piped by `ChildEnv::command`, so this is always present.
 		let stderr = child.stderr.take().expect("compressor stderr is piped");
 		let forwarder = self.env.forward_stderr(stderr);
