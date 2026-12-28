@@ -16,7 +16,10 @@ const CHILD_DIR: &str = "OMP_NS_DIR";
 const MARK: &str = "omp-ns-child:";
 
 fn nonce() -> u128 {
-	SystemTime::now().duration_since(UNIX_EPOCH).expect("system clock").as_nanos()
+	SystemTime::now()
+		.duration_since(UNIX_EPOCH)
+		.expect("system clock")
+		.as_nanos()
 }
 
 fn scratch(label: &str) -> PathBuf {
@@ -104,12 +107,20 @@ fn identity_same_through_symlinked_parent() {
 	let through_link = platform::Directory::open(&root.join("link")).expect("open through link");
 	let direct = platform::Directory::open(&real).expect("open real");
 	assert_eq!(through_link.identity(), direct.identity());
-	let followed = platform::identity(&root.join("link"), true).expect("identify").expect("present");
+	let followed = platform::identity(&root.join("link"), true)
+		.expect("identify")
+		.expect("present");
 	assert_eq!((followed.volume, followed.file_id), direct.identity());
 	assert_eq!(followed.kind, EntryKind::Directory);
-	let itself = platform::identity(&root.join("link"), false).expect("identify link").expect("present");
+	let itself = platform::identity(&root.join("link"), false)
+		.expect("identify link")
+		.expect("present");
 	assert_eq!(itself.kind, EntryKind::Symlink);
-	assert!(platform::identity(&root.join("absent"), false).expect("identify absent").is_none());
+	assert!(
+		platform::identity(&root.join("absent"), false)
+			.expect("identify absent")
+			.is_none()
+	);
 	let _ = fs::remove_dir_all(&root);
 }
 
@@ -140,7 +151,12 @@ fn rename_no_replace_refuses_dangling_symlink_target() {
 		return;
 	}
 	assert_eq!(code_of(platform::rename_no_replace(&from, &to)), "EEXIST");
-	assert!(fs::symlink_metadata(&to).expect("link stays").file_type().is_symlink());
+	assert!(
+		fs::symlink_metadata(&to)
+			.expect("link stays")
+			.file_type()
+			.is_symlink()
+	);
 	assert_eq!(fs::read(&from).expect("read stage"), b"stage");
 	let _ = fs::remove_dir_all(&root);
 }
@@ -209,7 +225,10 @@ fn anchor_mode_and_owner_are_checked() {
 	fs::create_dir(&anchor).expect("create anchor");
 	let (_, account) = platform::anchor_location().expect("locate anchor");
 	fs::set_permissions(&anchor, fs::Permissions::from_mode(0o755)).expect("chmod 0755");
-	assert_eq!(platform::anchor_state(&anchor, &account).expect("inspect"), AnchorState::InsecureMode);
+	assert_eq!(
+		platform::anchor_state(&anchor, &account).expect("inspect"),
+		AnchorState::InsecureMode
+	);
 	fs::set_permissions(&anchor, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
 	assert_eq!(platform::anchor_state(&anchor, &account).expect("inspect"), AnchorState::Ok);
 	let other = if account == "0" { "1" } else { "0" };
@@ -217,24 +236,32 @@ fn anchor_mode_and_owner_are_checked() {
 	let _ = fs::remove_dir_all(&root);
 }
 
-/// Whether names fold in `root`. A non-folding directory fails the row on
-/// macOS and Windows, whose runner temporary directories fold by default, and
-/// skips it elsewhere.
-fn names_fold(root: &Path) -> bool {
+/// Whether a name written in `root` is found under another case.
+fn probe_folds(root: &Path) -> bool {
 	fs::write(root.join("fold-probe"), b"").expect("write fold probe");
-	if root.join("FOLD-PROBE").exists() {
+	root.join("FOLD-PROBE").exists()
+}
+
+/// Whether names fold in `root`. The runner temporary directories of macOS and
+/// Windows fold by default, so a non-folding one fails the row there.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn names_fold(root: &Path) -> bool {
+	assert!(probe_folds(root), "names do not fold in {}", root.display());
+	true
+}
+
+/// Whether names fold in `root`. A non-folding directory skips the row here.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn names_fold(root: &Path) -> bool {
+	if probe_folds(root) {
 		return true;
 	}
-	assert!(
-		!cfg!(any(target_os = "macos", target_os = "windows")),
-		"names do not fold in {}",
-		root.display()
-	);
 	println!("skip: names do not fold in {}", root.display());
 	false
 }
 
-/// Re-run this binary for one row as the child `role`, with `dir` as its directory.
+/// Re-run this binary for one row as the child `role`, with `dir` as its
+/// directory.
 fn spawn_child(row: &str, role: &str, dir: &Path) -> std::process::Child {
 	Command::new(env::current_exe().expect("test binary"))
 		.args(["--exact", &format!("journal_ns::tests::{row}"), "--nocapture", "--test-threads=1"])
@@ -264,10 +291,13 @@ fn child_dir() -> PathBuf {
 fn case_alias_gate_contends_across_processes() {
 	if let Ok(role) = env::var(CHILD_ROLE) {
 		if role == "gate" {
-			let mut handle = platform::Directory::open(&child_dir().join("sess")).expect("child opens sess");
+			let mut handle =
+				platform::Directory::open(&child_dir().join("sess")).expect("child opens sess");
 			println!("{MARK}first={}", handle.try_lock().expect("child gate"));
 			let mut line = String::new();
-			std::io::stdin().read_line(&mut line).expect("wait for the parent");
+			std::io::stdin()
+				.read_line(&mut line)
+				.expect("wait for the parent");
 			println!("{MARK}second={}", handle.try_lock().expect("child gate again"));
 			handle.unlock().expect("child release");
 		}
@@ -278,13 +308,19 @@ fn case_alias_gate_contends_across_processes() {
 		return;
 	}
 	fs::create_dir(root.join("Sess")).expect("create Sess");
-	let mut held = platform::Directory::open(&root.join("SESS")).expect("open through the absent alias");
+	let mut held =
+		platform::Directory::open(&root.join("SESS")).expect("open through the absent alias");
 	assert!(held.try_lock().expect("parent gate"));
 	let mut child = spawn_child("case_alias_gate_contends_across_processes", "gate", &root);
 	let mut lines = BufReader::new(child.stdout.take().expect("child stdout")).lines();
 	assert_eq!(next_mark(&mut lines), "first=false");
 	held.unlock().expect("parent release");
-	child.stdin.as_mut().expect("child stdin").write_all(b"go\n").expect("signal the child");
+	child
+		.stdin
+		.as_mut()
+		.expect("child stdin")
+		.write_all(b"go\n")
+		.expect("signal the child");
 	assert_eq!(next_mark(&mut lines), "second=true");
 	assert!(child.wait().expect("child exit").success());
 	let _ = fs::remove_dir_all(&root);
@@ -296,7 +332,10 @@ fn case_alias_publish_refused_across_processes() {
 		if role == "publish" {
 			let dir = child_dir();
 			fs::write(dir.join("stage-b"), b"B").expect("child writes its stage");
-			let result = platform::rename_no_replace(&dir.join("stage-b"), &dir.join("SESS").join("ALPHA.jsonl"));
+			let result = platform::rename_no_replace(
+				&dir.join("stage-b"),
+				&dir.join("SESS").join("ALPHA.jsonl"),
+			);
 			println!("{MARK}result={}", code_of(result));
 		}
 		return;

@@ -24,7 +24,10 @@ pub struct PlatformFileLock {
 }
 
 fn wide_name(name: &str) -> Vec<u16> {
-	format!(r"Global\{name}").encode_utf16().chain(std::iter::once(0)).collect()
+	format!(r"Global\{name}")
+		.encode_utf16()
+		.chain(std::iter::once(0))
+		.collect()
 }
 
 pub fn try_acquire(path: &str) -> io::Result<Option<PlatformFileLock>> {

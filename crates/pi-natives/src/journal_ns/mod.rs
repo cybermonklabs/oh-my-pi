@@ -50,7 +50,8 @@ fn error_code(error: &io::Error) -> &'static str {
 /// JS `Error` whose `code` property is the errno-style name of `error`.
 fn js_error(env: &Env, error: &io::Error, context: &str) -> Error {
 	Error::from(
-		JsError::from(Error::new(error_code(error), format!("{context}: {error}"))).into_unknown(*env),
+		JsError::from(Error::new(error_code(error), format!("{context}: {error}")))
+			.into_unknown(*env),
 	)
 }
 
@@ -114,9 +115,11 @@ impl AnchorState {
 	}
 }
 
-/// A directory opened by handle. Identity comes from the handle, so every
-/// spelling of one physical directory (a link, a relative path, another case
-/// on a folding volume) reports the same identity and contends for one gate.
+/// A directory opened by handle.
+///
+/// Identity comes from the handle, so every spelling of one physical directory
+/// (a link, a relative path, another case on a folding volume) reports the
+/// same identity and contends for one gate.
 #[napi(js_name = "NsDirectory")]
 pub struct NsDirectory {
 	inner:   Option<platform::Directory>,
@@ -136,13 +139,15 @@ impl NsDirectory {
 		Ok(Self { inner: Some(inner), volume: volume.to_string(), file_id: file_id.to_string() })
 	}
 
-	/// Decimal volume identity; equals `String(fs.statSync(path, {bigint: true}).dev)`.
+	/// Decimal volume identity; equals `String(fs.statSync(path, {bigint:
+	/// true}).dev)`.
 	#[napi(getter)]
 	pub fn volume(&self) -> String {
 		self.volume.clone()
 	}
 
-	/// Decimal file identity; equals `String(fs.statSync(path, {bigint: true}).ino)`.
+	/// Decimal file identity; equals `String(fs.statSync(path, {bigint:
+	/// true}).ino)`.
 	#[napi(getter)]
 	pub fn file_id(&self) -> String {
 		self.file_id.clone()
@@ -154,14 +159,18 @@ impl NsDirectory {
 	#[napi]
 	pub fn try_lock_gate(&mut self, env: &Env) -> Result<bool> {
 		let inner = self.live(env)?;
-		inner.try_lock().map_err(|error| js_error(env, &error, "take directory gate"))
+		inner
+			.try_lock()
+			.map_err(|error| js_error(env, &error, "take directory gate"))
 	}
 
 	/// Release the gate this handle holds; a handle that holds none is a no-op.
 	#[napi]
 	pub fn unlock_gate(&mut self, env: &Env) -> Result<()> {
 		let inner = self.live(env)?;
-		inner.unlock().map_err(|error| js_error(env, &error, "release directory gate"))
+		inner
+			.unlock()
+			.map_err(|error| js_error(env, &error, "release directory gate"))
 	}
 
 	/// Release the gate (if held) and the handle. Idempotent.
@@ -208,10 +217,11 @@ pub fn ns_identity(env: &Env, path: String, follow: bool) -> Result<Option<NsIde
 	}))
 }
 
-/// Rename `from` to `to` without ever replacing `to`. Linux
-/// `renameat2(RENAME_NOREPLACE)`, macOS `renamex_np(RENAME_EXCL)`, Windows
-/// `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING`. Throws with `code`
-/// EEXIST when `to` exists (a dangling symlink included), EXDEV across
+/// Rename `from` to `to` without ever replacing `to`.
+///
+/// Linux `renameat2(RENAME_NOREPLACE)`, macOS `renamex_np(RENAME_EXCL)`,
+/// Windows `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING`. Throws with
+/// `code` EEXIST when `to` exists (a dangling symlink included), EXDEV across
 /// volumes, ENOTSUP when the filesystem lacks the flag.
 #[napi(js_name = "nsRenameNoReplace")]
 pub fn ns_rename_no_replace(env: &Env, from: String, to: String) -> Result<()> {
@@ -255,14 +265,18 @@ impl NsLease {
 	#[napi]
 	pub fn try_lock(&mut self, env: &Env) -> Result<bool> {
 		let inner = self.inner.as_mut().ok_or_else(|| closed_error(env))?;
-		inner.try_lock().map_err(|error| js_error(env, &error, "take lease"))
+		inner
+			.try_lock()
+			.map_err(|error| js_error(env, &error, "take lease"))
 	}
 
 	/// Release the lease this handle holds; a handle that holds none is a no-op.
 	#[napi]
 	pub fn unlock(&mut self, env: &Env) -> Result<()> {
 		let inner = self.inner.as_mut().ok_or_else(|| closed_error(env))?;
-		inner.unlock().map_err(|error| js_error(env, &error, "release lease"))
+		inner
+			.unlock()
+			.map_err(|error| js_error(env, &error, "release lease"))
 	}
 
 	/// Release the lease (if held) and the handle. Idempotent.
@@ -309,7 +323,7 @@ pub fn ns_reservation_anchor(env: &Env) -> Result<NsReservationAnchor> {
 		None => AnchorState::Unsupported,
 	};
 	Ok(NsReservationAnchor {
-		path: path.map(|path| path.to_string_lossy().into_owned()).unwrap_or_default(),
+		path: path.map_or_else(String::new, |path| path.to_string_lossy().into_owned()),
 		account,
 		state: state.as_str().to_owned(),
 	})

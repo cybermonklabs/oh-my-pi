@@ -128,7 +128,10 @@ impl Lease {
 			.open(path)?;
 		let metadata = file.metadata()?;
 		if !metadata.is_file() {
-			return Err(io::Error::new(io::ErrorKind::InvalidInput, "lease target is not a regular file"));
+			return Err(io::Error::new(
+				io::ErrorKind::InvalidInput,
+				"lease target is not a regular file",
+			));
 		}
 		Ok(Self { volume: metadata.dev(), file_id: metadata.ino(), file, held: false })
 	}
@@ -180,7 +183,11 @@ pub fn probe(path: &Path, _windows_key: &str) -> io::Result<Probe> {
 	};
 	let conflicting =
 		file_lock::whole_file_lock(&file, file_lock::PROBE_COMMAND, libc::F_RDLCK as libc::c_short)?;
-	Ok(if conflicting == libc::F_UNLCK as libc::c_short { Probe::Free } else { Probe::Held })
+	Ok(if conflicting == libc::F_UNLCK as libc::c_short {
+		Probe::Free
+	} else {
+		Probe::Held
+	})
 }
 
 #[cfg(target_os = "android")]
@@ -189,11 +196,16 @@ pub fn probe(_path: &Path, _windows_key: &str) -> io::Result<Probe> {
 }
 
 pub fn identity(path: &Path, follow: bool) -> io::Result<Option<Identity>> {
-	let metadata = if follow { fs::metadata(path) } else { fs::symlink_metadata(path) };
+	let metadata = if follow {
+		fs::metadata(path)
+	} else {
+		fs::symlink_metadata(path)
+	};
 	let metadata = match metadata {
 		Ok(metadata) => metadata,
 		Err(error)
-			if error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ENOTDIR) =>
+			if error.kind() == io::ErrorKind::NotFound
+				|| error.raw_os_error() == Some(libc::ENOTDIR) =>
 		{
 			return Ok(None);
 		},
@@ -275,6 +287,10 @@ const ANCHOR_BASE: Option<&str> = None;
 
 /// The anchor path for this account (`None` where the platform has none),
 /// and the account it belongs to.
+#[expect(
+	clippy::unnecessary_wraps,
+	reason = "the Windows twin reads the account SID, which can fail"
+)]
 pub fn anchor_location() -> io::Result<(Option<PathBuf>, String)> {
 	// SAFETY: getuid has no preconditions and cannot fail.
 	let uid = unsafe { libc::getuid() };
@@ -282,7 +298,8 @@ pub fn anchor_location() -> io::Result<(Option<PathBuf>, String)> {
 	Ok((ANCHOR_BASE.map(|base| Path::new(base).join(&account)), account))
 }
 
-/// State of the anchor at `path` for `account` (a decimal uid). Never creates it.
+/// State of the anchor at `path` for `account` (a decimal uid). Never creates
+/// it.
 pub fn anchor_state(path: &Path, account: &str) -> io::Result<AnchorState> {
 	let metadata = match fs::symlink_metadata(path) {
 		Ok(metadata) => metadata,

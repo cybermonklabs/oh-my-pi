@@ -19,9 +19,10 @@ use windows::{
 use windows_sys::Win32::{
 	Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, LocalFree},
 	Security::{
-		ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, Authorization::{ConvertSidToStringSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT},
-		DACL_SECURITY_INFORMATION, GetAce, GetTokenInformation, OWNER_SECURITY_INFORMATION, TOKEN_QUERY, TOKEN_USER,
-		TokenUser,
+		ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
+		Authorization::{ConvertSidToStringSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT},
+		DACL_SECURITY_INFORMATION, GetAce, GetTokenInformation, OWNER_SECURITY_INFORMATION,
+		TOKEN_QUERY, TOKEN_USER, TokenUser,
 	},
 	System::Threading::{GetCurrentProcess, OpenProcessToken},
 };
@@ -71,11 +72,15 @@ pub const fn os_error_code(code: i32) -> Option<&'static str> {
 }
 
 fn win_error(error: &windows::core::Error) -> io::Error {
-	io::Error::from_raw_os_error(error.code().0 & 0xFFFF)
+	io::Error::from_raw_os_error(error.code().0 & 0xffff)
 }
 
 fn wide(path: &Path) -> Vec<u16> {
-	path.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+	path
+		.as_os_str()
+		.encode_wide()
+		.chain(std::iter::once(0))
+		.collect()
 }
 
 /// Opens a handle that only reads attributes, never blocks others (all share
@@ -111,7 +116,8 @@ fn identity_of(info: &BY_HANDLE_FILE_INFORMATION) -> (u64, u64) {
 	)
 }
 
-/// A directory opened by handle; its gate is the `Global\` name of its identity.
+/// A directory opened by handle; its gate is the `Global\` name of its
+/// identity.
 pub struct Directory {
 	_file:   File,
 	volume:  u64,
@@ -199,11 +205,19 @@ pub fn probe(path: &Path, windows_key: &str) -> io::Result<Probe> {
 		Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Probe::Absent),
 		Err(error) => return Err(error),
 	}
-	Ok(if is_name_held(windows_key)? { Probe::Held } else { Probe::Free })
+	Ok(if is_name_held(windows_key)? {
+		Probe::Held
+	} else {
+		Probe::Free
+	})
 }
 
 pub fn identity(path: &Path, follow: bool) -> io::Result<Option<Identity>> {
-	let metadata = if follow { fs::metadata(path) } else { fs::symlink_metadata(path) };
+	let metadata = if follow {
+		fs::metadata(path)
+	} else {
+		fs::symlink_metadata(path)
+	};
 	let metadata = match metadata {
 		Ok(metadata) => metadata,
 		Err(error)
@@ -245,7 +259,8 @@ pub fn identity(path: &Path, follow: bool) -> io::Result<Option<Identity>> {
 pub fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
 	let from = wide(from);
 	let to = wide(to);
-	// SAFETY: both strings are live and NUL-terminated for the duration of the call.
+	// SAFETY: both strings are live and NUL-terminated for the duration of the
+	// call.
 	unsafe { MoveFileExW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr()), MOVE_FILE_FLAGS(0)) }
 		.map_err(|error| win_error(&error))
 }
@@ -253,7 +268,8 @@ pub fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
 /// The current account's SID string.
 fn current_user_sid() -> io::Result<String> {
 	let mut token = ptr::null_mut();
-	// SAFETY: the pseudo handle needs no closing; `token` receives an owned handle.
+	// SAFETY: the pseudo handle needs no closing; `token` receives an owned
+	// handle.
 	if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token) } == 0 {
 		return Err(io::Error::last_os_error());
 	}
@@ -282,14 +298,16 @@ fn token_user_sid(token: *mut c_void) -> io::Result<String> {
 	{
 		return Err(io::Error::last_os_error());
 	}
-	// SAFETY: the call filled `buffer` with a TOKEN_USER whose SID points into it.
+	// SAFETY: the call filled `buffer` with a TOKEN_USER whose SID points into
+	// it.
 	let user = unsafe { &*buffer.as_ptr().cast::<TOKEN_USER>() };
 	sid_string(user.User.Sid)
 }
 
 fn sid_string(sid: *mut c_void) -> io::Result<String> {
 	let mut text = ptr::null_mut::<u16>();
-	// SAFETY: `sid` points to a valid SID; `text` receives a LocalAlloc'd string.
+	// SAFETY: `sid` points to a valid SID; `text` receives a LocalAlloc'd
+	// string.
 	if unsafe { ConvertSidToStringSidW(sid, &raw mut text) } == 0 {
 		return Err(io::Error::last_os_error());
 	}
@@ -308,8 +326,12 @@ fn sid_string(sid: *mut c_void) -> io::Result<String> {
 /// `%ProgramData%\omp\session-locks\<SID>` and the SID.
 pub fn anchor_location() -> io::Result<(Option<PathBuf>, String)> {
 	let sid = current_user_sid()?;
-	let path = std::env::var_os("ProgramData")
-		.map(|base| PathBuf::from(base).join("omp").join("session-locks").join(&sid));
+	let path = std::env::var_os("ProgramData").map(|base| {
+		PathBuf::from(base)
+			.join("omp")
+			.join("session-locks")
+			.join(&sid)
+	});
 	Ok((path, sid))
 }
 
@@ -348,7 +370,8 @@ pub fn anchor_state(path: &Path, account: &str) -> io::Result<AnchorState> {
 		return Err(io::Error::from_raw_os_error(status.cast_signed()));
 	}
 	let state = dacl_state(owner, dacl, account);
-	// SAFETY: `descriptor` was allocated by GetNamedSecurityInfoW and is freed once.
+	// SAFETY: `descriptor` was allocated by GetNamedSecurityInfoW and is freed
+	// once.
 	unsafe { LocalFree(descriptor) };
 	state
 }
@@ -373,7 +396,8 @@ fn dacl_state(owner: *mut c_void, dacl: *mut ACL, account: &str) -> io::Result<A
 		if header.AceType != ACCESS_ALLOWED_ACE_TYPE {
 			continue;
 		}
-		// SAFETY: an ACCESS_ALLOWED_ACE_TYPE entry has the ACCESS_ALLOWED_ACE layout.
+		// SAFETY: an ACCESS_ALLOWED_ACE_TYPE entry has the ACCESS_ALLOWED_ACE
+		// layout.
 		let allowed = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
 		if allowed.Mask & WRITE_RIGHTS == 0 {
 			continue;
