@@ -17,7 +17,6 @@ import {
 	composeRecallQuery,
 	prepareEmbeddableRetentionTranscript,
 	prepareRetentionTranscript,
-	prepareUserRetentionTranscript,
 	stripRetentionProtocolMarkers,
 	truncateRecallQuery,
 } from "../hindsight/content";
@@ -46,6 +45,13 @@ import mnemopiInstructions from "../prompts/system/mnemopi-instructions.md" with
 import { type MnemopiBackendConfig, type MnemopiBankConfig, type MnemopiScoping, truncateApproxTokens } from "./config";
 import { mnemopiEmbedClient } from "./embed-client";
 import { cfgMnemopiAutoRetain, cfgMnemopiInjectionTokenLimit } from "./settings";
+import {
+	inRetainedTurn,
+	type RetainedTurn,
+	retainedExtractText,
+	takeTurnRequest,
+	type TurnRequest,
+} from "./turn-extraction";
 
 /** A rendered recall block and where each tracked memory's text starts in it. */
 interface RecallBlock {
@@ -910,20 +916,25 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 
 	maybeRetainOnAgentEnd(_messages: AgentMessage[]): Promise<void> {
 		if (!this.config.autoRetain || this.aliasOf) return Promise.resolve();
-		return this.#requestRetention(false);
+		// The turn's fact extraction sends what this turn end publishes: its ticket is taken now (`turn-extraction.ts`).
+		return this.#requestRetention(false, {}, takeTurnRequest(this.session));
 	}
 
 	forceRetainCurrentSession(options: { extract?: boolean } = {}): Promise<void> {
 		if (this.aliasOf) return Promise.resolve();
-		return this.#requestRetention(true, options);
+		const turn: TurnRequest =
+			options.extract === false
+				? { request: undefined, missing: "the retention extracts nothing" }
+				: takeTurnRequest(this.session);
+		return this.#requestRetention(true, options, turn);
 	}
 
-	async #requestRetention(forced: boolean, options: { extract?: boolean } = {}): Promise<void> {
+	async #requestRetention(forced: boolean, options: { extract?: boolean }, turn: TurnRequest): Promise<void> {
 		const sessionId = this.sessionId;
 		const manager = this.session.sessionManager;
 		const retain = () =>
 			this.sessionId === sessionId && this.session.sessionManager === manager
-				? this.#retainCurrentSession(forced, options)
+				? this.#retainCurrentSession(forced, options, turn)
 				: Promise.resolve();
 		// A failed earlier operation is reported to its caller; it must not prevent a later turn from retaining.
 		const run = this.#retainRun ? this.#retainRun.then(retain, retain) : retain();
@@ -935,7 +946,7 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		}
 	}
 
-	async #retainCurrentSession(forced: boolean, options: { extract?: boolean }): Promise<void> {
+	async #retainCurrentSession(forced: boolean, options: { extract?: boolean }, turn: TurnRequest): Promise<void> {
 		const sessionId = this.sessionId;
 		const manager = this.session.sessionManager;
 		const due = withLoopPhase("mnemopi.retain", () => {
@@ -954,14 +965,18 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 			readMemoryTranscript(manager, {
 				afterUserTurn: this.lastRetainedTurn,
 				gate: { lastUserTurn: this.lastRetainedTurn, everyNTurns: this.config.retainEveryNTurns, forced },
+				// A stale refusal of the extraction's ticket builds it again from the entries still on the branch.
+				recallEntryIds: true,
 			}),
 		);
 		if (this.sessionId !== sessionId || this.session.sessionManager !== manager || read.recallMessages!.length === 0)
 			return;
-		await this.retainMessages(read.recallMessages!, forced ? sessionId : `${sessionId}-${Date.now()}`, {
-			...options,
-			retainedThroughUserTurn: read.userTurns,
-		});
+		await this.retainMessages(
+			read.recallMessages!,
+			forced ? sessionId : `${sessionId}-${Date.now()}`,
+			{ ...turn, session: this.session, entryIds: read.recallEntryIds ?? [] },
+			{ ...options, retainedThroughUserTurn: read.userTurns },
+		);
 		if (this.sessionId === sessionId && this.session.sessionManager === manager) {
 			this.lastRetainedTurn = Math.max(this.lastRetainedTurn, read.userTurns);
 			const bank = this.#local().retain.bank;
@@ -972,9 +987,14 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		}
 	}
 
+	/**
+	 * Stores `messages`, a retained turn's transcript. Its fact extraction runs in the background with `turn` carried to
+	 * it: the backend sends it with the turn's ticket, and never without one (`turn-extraction.ts`).
+	 */
 	async retainMessages(
 		messages: Array<{ role: string; content: string }>,
 		sourceId: string,
+		turn: RetainedTurn,
 		options: { extract?: boolean; retainedThroughUserTurn?: number } = {},
 	): Promise<void> {
 		// Label this body's transcript formatting and synchronous remember() work;
@@ -982,29 +1002,31 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 		return withLoopPhase("mnemopi.retain", () => {
 			const { transcript, messageCount } = prepareRetentionTranscript(messages, true);
 			if (!transcript) return;
-			const { transcript: extractText } = prepareUserRetentionTranscript(messages);
+			const extractText = retainedExtractText(messages);
 			const { transcript: embedText } = prepareEmbeddableRetentionTranscript(messages);
 			const shouldExtract = options.extract !== false && extractText !== null;
-			this.rememberInScope(transcript, {
-				source: "coding-agent-transcript",
-				importance: 0.65,
-				metadata: {
-					session_id: this.sessionId,
-					source_id: sourceId,
-					message_count: messageCount,
-					...(options.retainedThroughUserTurn === undefined
-						? {}
-						: { retained_through_user_turn: options.retainedThroughUserTurn }),
-					cwd: this.session.sessionManager.getCwd(),
-				},
-				scope: "bank",
-				extract: shouldExtract,
-				extractEntities: shouldExtract,
-				extractText: shouldExtract ? extractText : null,
-				embedText,
-				veracity: "unknown",
-				memoryType: "episode",
-			});
+			inRetainedTurn(turn, () =>
+				this.rememberInScope(transcript, {
+					source: "coding-agent-transcript",
+					importance: 0.65,
+					metadata: {
+						session_id: this.sessionId,
+						source_id: sourceId,
+						message_count: messageCount,
+						...(options.retainedThroughUserTurn === undefined
+							? {}
+							: { retained_through_user_turn: options.retainedThroughUserTurn }),
+						cwd: this.session.sessionManager.getCwd(),
+					},
+					scope: "bank",
+					extract: shouldExtract,
+					extractEntities: shouldExtract,
+					extractText: shouldExtract ? extractText : null,
+					embedText,
+					veracity: "unknown",
+					memoryType: "episode",
+				}),
+			);
 		});
 	}
 
