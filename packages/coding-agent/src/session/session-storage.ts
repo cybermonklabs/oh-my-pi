@@ -227,16 +227,17 @@ export class SessionLeaseLostError extends Error {
 }
 
 /**
- * A session another live omp process holds, where this process was about to
- * move the session's own files: a restore of an archived session publishes its
- * transcript and artifact tree and drops the archive copy, and the holder
- * writes those same paths. Nothing was touched.
+ * A session another live writer holds, where this process was about to take
+ * it: a restore of an archived session publishes its transcript and artifact
+ * tree and drops the archive copy, and the holder writes those same paths
+ * (`restored`); a switch whose load read another session than its header
+ * probe named would adopt that session (`resumed`). Nothing was touched.
  */
 export class SessionHeldElsewhereError extends Error {
 	readonly sessionId: string;
 
-	constructor(sessionId: string, detail: string) {
-		super(`Session ${sessionId} cannot be restored: ${detail}`);
+	constructor(sessionId: string, detail: string, action: "restored" | "resumed" = "restored") {
+		super(`Session ${sessionId} cannot be ${action}: ${detail}`);
 		this.name = "SessionHeldElsewhereError";
 		this.sessionId = sessionId;
 	}

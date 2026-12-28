@@ -257,6 +257,7 @@ import {
 	SESSION_HEADER_PREFIX_BYTES,
 	type SessionAcquireOptions,
 	type SessionClaimHolder,
+	SessionHeldElsewhereError,
 	SessionLeaseLostError,
 	type SessionLeaseUnavailableError,
 	SessionReadConflictError,
@@ -6857,7 +6858,12 @@ export class SessionManager {
 	 * the switch gives up the session it has or loads anything: it rejects
 	 * with {@link SessionLeaseUnavailableError}. File storage takes its writer
 	 * claim before the load too; a session another process holds there loads
-	 * as before and moves to a sibling at its first write.
+	 * as before and moves to a sibling at its first write. A load that reads
+	 * another session than the probe named (the file was replaced in between)
+	 * claims that session under its own id and goes on under that claim, or
+	 * refuses it, keeping the session it has with its claim: one another writer
+	 * holds with {@link SessionHeldElsewhereError}, one whose lease cannot be
+	 * taken with {@link SessionLeaseUnavailableError}.
 	 */
 	async setSessionFile(
 		sessionFile: string,
@@ -6974,19 +6980,34 @@ export class SessionManager {
 	}
 
 	/**
-	 * Take the writer claim of `sessionId` at `file` for a moment, and throw the reason when the store could take
-	 * it only without its ownership lease ({@link unleasedClaimError}): a switch whose load read another session
-	 * than the one its claim covers refuses that session as it refuses the one it probed. The claim goes back
-	 * either way; the adoption claims as it does for any switch.
+	 * The writer claim of `sessionId` at `file`, for a switch whose load read another session than the one its header
+	 * probe named (`probedId`; the file was replaced in between). The switch adopts that session under this claim,
+	 * taken under its own id, and keeps it through the adoption, or does not adopt it at all: a session another writer
+	 * holds is refused ({@link SessionHeldElsewhereError}), and so is one whose claim the store could take only
+	 * without its ownership lease ({@link unleasedClaimError}), whose claim goes back. A refusal leaves the switch's
+	 * caller on the session it had, with that session's claim, and the holder's lease as it was.
 	 */
-	async #refuseUnleasedSwitchTarget(sessionId: string, file: string): Promise<void> {
+	async #claimChangedSwitchTarget(sessionId: string, file: string, probedId: string | undefined): Promise<() => void> {
 		const storage = this.#storage;
+		const options: SessionAcquireOptions = { writer: true, onLost: () => this.#onSessionClaimLost(sessionId) };
 		const release = storage.acquireSessionClaim
-			? await storage.acquireSessionClaim(sessionId, file, { writer: true })
-			: (storage.claimSession?.(sessionId, file, { writer: true }) ?? null);
-		const refusal = release ? unleasedClaimError(release) : undefined;
-		release?.();
-		if (refusal) throw refusal;
+			? await storage.acquireSessionClaim(sessionId, file, options)
+			: (storage.claimSession?.(sessionId, file, options) ?? null);
+		if (!release) {
+			const probed = probedId === undefined ? "no session" : `session ${probedId}`;
+			throw new SessionHeldElsewhereError(
+				sessionId,
+				`another writer holds it (another omp process, or another session of this one). ${file} held ${probed} ` +
+					"when this switch began, and the switch changed nothing.",
+				"resumed",
+			);
+		}
+		const refusal = unleasedClaimError(release);
+		if (refusal) {
+			release();
+			throw refusal;
+		}
+		return release;
 	}
 
 	async #setSessionFile(
@@ -7105,6 +7126,9 @@ export class SessionManager {
 		let loaded: LoadedTranscript | undefined;
 		let headerCwd: string | undefined;
 		let headerCwdEnterable = false;
+		// The claim a switch took on the session its load read when that is not the one its probe named: adopted with
+		// that session's id below, as the probed session's claim would be, and given back by a throw before then.
+		let changedTarget: { sessionId: string; release: () => void; holder: undefined; adopted: boolean } | undefined;
 		try {
 			const refreshWithRead = readsRefreshing(this.#storage);
 			// An earlier probe is only a strategy hint; the refreshing visit below must read the current bytes.
@@ -7214,17 +7238,20 @@ export class SessionManager {
 			// A write in the session left that the gap drains were the first to see refused can stop the session too.
 			if (this.#exclusiveStop) await this.#refuseSwitchAfterStop(this.#exclusiveStop);
 			// The load read another session than the one the switch's claim covers (the file changed after the
-			// probe): check that session's claim, before this manager takes it, and refuse it when its lease cannot
-			// be taken. The session left keeps its claim until then. A claim the store refused because another live
-			// process holds the session is not probed again: the holder answered, and asking a second time would run
-			// another claim statement against a row lease, which can take the row from a holder whose heartbeat
-			// lapsed and then delete it on release.
+			// probe): that session is claimed under its own id before this manager takes it, and the switch adopts it
+			// under that claim, kept from here to the adoption, or refuses it: one another writer holds
+			// (SessionHeldElsewhereError), or one whose lease cannot be taken. The session left keeps its claim until
+			// then, and keeps it through a refusal. A claim the store refused because another live process holds the
+			// session is not probed again: the holder answered, and asking a second time would run another claim
+			// statement against a row lease, which can take the row from a holder whose heartbeat lapsed and then
+			// delete it on release.
 			const claimingSwitch = options?.claimingSwitch;
 			const loadedId = loaded.header?.id;
+			const probedId = options?.claimed?.sessionId ?? claimingSwitch?.probedId;
 			if (
 				claimingSwitch &&
 				loadedId !== undefined &&
-				loadedId !== (options?.claimed?.sessionId ?? claimingSwitch.probedId) &&
+				loadedId !== probedId &&
 				!(
 					loadedId === priorSessionId &&
 					priorSessionFile !== undefined &&
@@ -7232,7 +7259,12 @@ export class SessionManager {
 				) &&
 				!this.#reclaimsJournalHandedToClone(loadedId, resolvedSessionFile)
 			) {
-				await this.#refuseUnleasedSwitchTarget(loadedId, resolvedSessionFile);
+				changedTarget = {
+					sessionId: loadedId,
+					release: await this.#claimChangedSwitchTarget(loadedId, resolvedSessionFile, probedId),
+					holder: undefined,
+					adopted: false,
+				};
 			}
 			if (outgoingClaim) {
 				outgoingClaim.release?.();
@@ -7267,6 +7299,7 @@ export class SessionManager {
 		} catch (error) {
 			// A load this switch does not adopt closes the store of older entry bodies it opened, now, not at a collection.
 			loaded?.coldStore?.close();
+			changedTarget?.release();
 			throw error;
 		} finally {
 			if (switching) {
@@ -7372,8 +7405,10 @@ export class SessionManager {
 		this.#artifactManagerSessionFile = null;
 		if (loaded.sanitized) this.#bodyRevision++;
 		// Adopt a lease taken before the load with the id, before any await:
-		// nothing observes the id without its claim, or a held id at all.
-		const claimed = options?.claimed;
+		// nothing observes the id without its claim, or a held id at all. A
+		// session the load read in place of the probed one goes on under the
+		// claim taken on its own id; the probed one's goes back (setSessionFile).
+		const claimed = changedTarget ?? options?.claimed;
 		if (claimed && claimed.sessionId === this.#sessionId) {
 			claimed.adopted = true;
 			// A write while the switch loaded landed in the session left and claimed it again, or a move off it then
