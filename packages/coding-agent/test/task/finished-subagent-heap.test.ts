@@ -43,8 +43,14 @@
  * {@link DIRTY_PARENT_BYTES} of uncommitted change: they fail when a parked isolated subagent's session stays
  * reachable, or the heap grows past the bound per finished subagent.
  *
- * `OMP_TEST_FINISHED_SUBAGENT_ROWS` picks the rows: `conversation` (the first row), `extensions`, `isolated`, or every
- * row (default).
+ * The trim row (`grows by at most …`) runs the `parked` scenario twice, shared and isolated from the dirty parent
+ * checkout, and reads `RssAnon` after a full trim of the native heap at each reading: it fails when the isolated
+ * subagents' growth after the trim is more than {@link MAX_ISOLATED_TRIMMED_GROWTH_RATIO} times the shared ones' and
+ * more than {@link ISOLATED_TRIMMED_GROWTH_FLOOR} bytes a subagent, or the isolated run's last batch starts more than
+ * {@link MAX_ISOLATED_THREAD_STARTS_PER_BATCH} threads.
+ *
+ * `OMP_TEST_FINISHED_SUBAGENT_ROWS` picks the rows: `conversation` (the first row), `extensions`, `isolated`, `trim`,
+ * or every row (default).
  */
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
@@ -68,10 +74,14 @@ const COMPACTING = SCENARIO === "compaction" || SCENARIO === "compaction-message
 const COOLING = SCENARIO.startsWith("cooldown");
 /** In `revived`: how many times each subagent is revived by a message (the probe reads the same variable). */
 const REVIVE_CYCLES = Number(Bun.env.OMP_TEST_FINISHED_SUBAGENT_REVIVE_CYCLES ?? 3);
-/** Which rows run: `conversation` (the first), `extensions` (the extension rows), `isolated`, or every row (default). */
+/**
+ * Which rows run: `conversation` (the first), `extensions` (the extension rows), `isolated`, `trim`, or every row
+ * (default).
+ */
 const ROWS = Bun.env.OMP_TEST_FINISHED_SUBAGENT_ROWS ?? "all";
 /** Whether {@link ROWS} picks the rows named `rows`. */
-const runsRows = (rows: "conversation" | "extensions" | "isolated"): boolean => ROWS === "all" || ROWS === rows;
+const runsRows = (rows: "conversation" | "extensions" | "isolated" | "trim"): boolean =>
+	ROWS === "all" || ROWS === rows;
 /** Extension files the extension rows put in the agent dir beside the marker extension; paths from the cwd. */
 const EXTRA_EXTENSIONS = (Bun.env.OMP_TEST_FINISHED_SUBAGENT_EXTENSIONS ?? "").split(",").filter(Boolean);
 /**
@@ -110,6 +120,27 @@ const MAX_HEAP_BYTES_PER_FINISHED_SUBAGENT = 256 * 1024;
  * as diff text, so a process that keeps one baseline per parked subagent grows by about twice the bound per subagent.
  */
 const DIRTY_PARENT_BYTES = 512 * 1024;
+/**
+ * The trim row's bound: after a full trim, isolated subagents from the dirty parent checkout may grow the process's
+ * `RssAnon` by at most this many times what shared subagents grow it by, per subagent, or by
+ * {@link ISOLATED_TRIMMED_GROWTH_FLOOR} if that is more. A `git` call that drained its child's pipes on threads of its
+ * own left 481 to 800 KB a subagent (glibc keeps each new thread's arena).
+ */
+const MAX_ISOLATED_TRIMMED_GROWTH_RATIO = 2;
+/**
+ * The trim row allows isolated subagents this much growth per subagent, however little the shared row grows. The
+ * shared row's growth moves between 62 and 272 KB a subagent from run to run, and twice a low reading failed correct
+ * code (isolated 234 KB against shared 92 KB). With the fixes, isolated subagents grew 140 to 247 KB a subagent; with
+ * per-call helper threads and tokio's blocking pool, 481 to 800 KB.
+ */
+const ISOLATED_TRIMMED_GROWTH_FLOOR = 360_000;
+/**
+ * The trim row's bound on the threads the isolated run starts during its last batch of 60 (sampled every 50 ms). A
+ * thread may get a glibc arena of its own, which keeps memory after the thread ends. This row counts 6 to 16 with
+ * isolation start, stop and tree walks on pi-iso's fixed pool, 35 to 40 with them on tokio's blocking pool, 38 to 79
+ * when each `git` call drains its child's pipes on helper threads, and over 140 with both; the bound sits between.
+ */
+const MAX_ISOLATED_THREAD_STARTS_PER_BATCH = 24;
 /** In every prompt of the parent (the probe writes it) and in nothing a subagent sees. */
 const PARENT_MARK = "FINISHED-SUBAGENT-HEAP-PARENT";
 const SUBAGENT_PATTERN = /finished-subagent-(\d+)/;
@@ -545,6 +576,8 @@ interface Reading {
 	unparkedEarly?: number;
 	rssAnon: number | null;
 	parkRss?: { live: MemoryPoint; parkedBeforeCollection: MemoryPoint };
+	/** With {@link ProbeRow.trim}: `RssAnon` after a full trim of the native heap, and whether the trim thread woke. */
+	trimmed?: { rssAnon: number | null; trimThreadWoke: boolean };
 	/** The marker extension's counts (see the probe's `marker`); null when the row put no extension in the agent dir. */
 	marker: { live: number; evaluations: number; bindings: number; cwds: number } | null;
 }
@@ -580,12 +613,18 @@ interface ProbeRow {
 	extensions: boolean;
 	/** With {@link isolated}, the bytes of uncommitted change the parent checkout carries (none by default). */
 	dirtyBytes?: number;
+	/** Each reading is also taken after a full trim of the native heap (`trimmed`). */
+	trim?: boolean;
 }
 
 interface ProbeRun {
 	stub: Stub;
 	output: string;
 	readings: Reading[];
+	/** Each batch's wall time in ms, from the parent's prompt to every subagent of it finished. */
+	batchMs: number[];
+	/** The threads each batch started (sampled; -1 when none could be listed: UNKNOWN). */
+	batchThreadStarts: number[];
 	/**
 	 * After the last reading, every subagent parked: the markers a heap snapshot holds (null when its layout is
 	 * UNKNOWN) and the markers the WeakRefs still reach; null when the row loads no extension.
@@ -685,6 +724,7 @@ async function probe(root: string, port: number, row: ProbeRow): Promise<Omit<Pr
 				OMP_TEST_FINISHED_SUBAGENT_ISOLATED: row.isolated ? "1" : "0",
 				OMP_TEST_FINISHED_SUBAGENT_DIRTY_BYTES: String(row.dirtyBytes ?? 0),
 				OMP_TEST_FINISHED_SUBAGENT_DISCOVERY: row.extensions ? "1" : "0",
+				OMP_TEST_FINISHED_SUBAGENT_TRIM: row.trim ? "1" : "0",
 				BUN_JSC_useJIT: "0",
 				BUN_JSC_useEagerCodeBlockJettisonTiming: "1",
 			},
@@ -703,11 +743,22 @@ async function probe(root: string, port: number, row: ProbeRow): Promise<Omit<Pr
 	if (typeof result !== "object" || result === null || !("readings" in result) || !("finalMarkers" in result)) {
 		throw new Error(`Unexpected probe output: ${output}`);
 	}
-	const { readings, finalMarkers } = result as { readings: unknown; finalMarkers: ProbeRun["finalMarkers"] };
+	const { readings, finalMarkers, batchMs, batchThreadStarts } = result as {
+		readings: unknown;
+		finalMarkers: ProbeRun["finalMarkers"];
+		batchMs?: unknown;
+		batchThreadStarts?: unknown;
+	};
 	if (!Array.isArray(readings) || readings.length !== BATCHES.length || !readings.every(isReading)) {
 		throw new Error(`Unexpected probe output: ${output}`);
 	}
-	return { output, readings, finalMarkers };
+	if (!Array.isArray(batchMs) || !batchMs.every(ms => typeof ms === "number")) {
+		throw new Error(`Unexpected probe output: ${output}`);
+	}
+	if (!Array.isArray(batchThreadStarts) || !batchThreadStarts.every(count => typeof count === "number")) {
+		throw new Error(`Unexpected probe output: ${output}`);
+	}
+	return { output, readings, batchMs, batchThreadStarts, finalMarkers };
 }
 
 /**
@@ -926,5 +977,70 @@ describe.skipIf(!runsRows("isolated"))("isolated subagents", () => {
 			expect(perSubagent, report).toBeLessThan(MAX_HEAP_BYTES_PER_FINISHED_SUBAGENT);
 		},
 		TEST_TIMEOUT_MS,
+	);
+});
+
+/**
+ * `RssAnon` growth per added subagent between the first and the last reading after their full trims; UNKNOWN (a
+ * string) when a reading has no trimmed `RssAnon` or its trim thread never woke.
+ */
+function trimmedGrowthPerSubagent(readings: readonly Reading[]): number | string {
+	const [first, last] = [readings[0]!, readings[readings.length - 1]!];
+	const unknown = readings.find(reading => !reading.trimmed?.trimThreadWoke || reading.trimmed.rssAnon === null);
+	if (unknown)
+		return `UNKNOWN: no trimmed RssAnon, or no trim, at ${unknown.subagents} (${JSON.stringify(unknown.trimmed)})`;
+	return (last.trimmed!.rssAnon! - first.trimmed!.rssAnon!) / addedBetween(first, last);
+}
+
+// If this regresses, each isolated subagent a session runs leaves native memory that a full trim of the native heap
+// does not give back: a `git` call that drained its child's pipes on new threads left each thread's glibc arena
+// behind, holding the diff it read (481 to 800 KB a subagent, where a shared subagent leaves 62 to 272 KB).
+describe.skipIf(!runsRows("trim"))("native memory of isolated subagents", () => {
+	it(
+		`grows by at most ${MAX_ISOLATED_TRIMMED_GROWTH_RATIO} times what shared subagents grow it by, or ${ISOLATED_TRIMMED_GROWTH_FLOOR} B a subagent, after a full trim`,
+		async () => {
+			const parked = { scenario: "parked", idleTtlMs: 1_000, warming: false, compacting: false, extensions: false };
+			const shared = await runProbe({ ...parked, isolated: false, trim: true });
+			const isolated = await runProbe({ ...parked, isolated: true, dirtyBytes: DIRTY_PARENT_BYTES, trim: true });
+			const growth = {
+				shared: trimmedGrowthPerSubagent(shared.readings),
+				isolated: trimmedGrowthPerSubagent(isolated.readings),
+			};
+			const ratio =
+				typeof growth.shared === "number" && typeof growth.isolated === "number"
+					? growth.isolated / growth.shared
+					: Number.NaN;
+			const describeRun = (name: string, run: ProbeRun) =>
+				`${name}: trimmed RssAnon ${run.readings.map(reading => reading.trimmed?.rssAnon).join(",")} at ${run.readings.map(reading => reading.subagents).join(",")} subagents; batch ms ${run.batchMs.join(",")}; thread starts ${run.batchThreadStarts.join(",")}; unparked ${run.readings.map(reading => reading.unparked).join(",")}; probe: ${run.output}`;
+			const report = [
+				`finished-subagent-heap, trim: RssAnon growth per subagent after a full trim: shared ${typeof growth.shared === "number" ? Math.round(growth.shared) : growth.shared} B, isolated from ${DIRTY_PARENT_BYTES} B of uncommitted change ${typeof growth.isolated === "number" ? Math.round(growth.isolated) : growth.isolated} B; ratio ${ratio.toFixed(2)} (bound ${MAX_ISOLATED_TRIMMED_GROWTH_RATIO}, or ${ISOLATED_TRIMMED_GROWTH_FLOOR} B)`,
+				describeRun("shared", shared),
+				describeRun("isolated", isolated),
+			].join("\n");
+			console.log(report);
+			const total = SPAWN ? BATCHES.reduce((sum, size) => sum + size, 0) : 0;
+			for (const run of [shared, isolated]) {
+				expect(run.stub.finished.size, report).toBe(total);
+				expect(
+					run.readings.map(reading => reading.unparked),
+					report,
+				).toEqual(run.readings.map(() => 0));
+			}
+			// The instrument: both rows read a trimmed RssAnon after a trim that ran, and the shared row grows, so a
+			// bound relative to it can fail.
+			expect([typeof growth.shared, typeof growth.isolated], report).toEqual(["number", "number"]);
+			expect(growth.shared as number, report).toBeGreaterThan(0);
+			const threadStarts = isolated.batchThreadStarts[isolated.batchThreadStarts.length - 1]!;
+			expect(threadStarts, `UNKNOWN: no thread listed\n${report}`).toBeGreaterThanOrEqual(0);
+			// The row: the isolated subagents' growth after a trim, against the shared ones' (the floor covers a shared
+			// row that came in low), and the threads they start, which is where that growth came from.
+			const growthBound = Math.max(
+				MAX_ISOLATED_TRIMMED_GROWTH_RATIO * (growth.shared as number),
+				ISOLATED_TRIMMED_GROWTH_FLOOR,
+			);
+			expect(growth.isolated as number, report).toBeLessThanOrEqual(growthBound);
+			expect(threadStarts, report).toBeLessThanOrEqual(MAX_ISOLATED_THREAD_STARTS_PER_BATCH);
+		},
+		2 * TEST_TIMEOUT_MS,
 	);
 });

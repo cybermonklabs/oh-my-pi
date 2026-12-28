@@ -10,7 +10,7 @@
  * Prints one JSON line with every reading.
  */
 import { heapStats } from "bun:jsc";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -23,6 +23,7 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { getCacheWarmingDelayMs } from "@oh-my-pi/pi-coding-agent/session/cache-warmer";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
+import { htmlToMarkdown } from "@oh-my-pi/pi-natives";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 
 const [root, modelsPath, batchesArg, ttlArg, spawnArg] = process.argv.slice(2);
@@ -79,6 +80,11 @@ const dirtyBytes = Number(Bun.env.OMP_TEST_FINISHED_SUBAGENT_DIRTY_BYTES ?? 0);
  * extensions the test put in the agent dir (`extensions/`); off by default.
  */
 const discovery = Bun.env.OMP_TEST_FINISHED_SUBAGENT_DISCOVERY === "1";
+/**
+ * `OMP_TEST_FINISHED_SUBAGENT_TRIM=1`: each reading is also taken after a full trim of the native heap (see
+ * {@link trimmedReading}), as `trimmed`.
+ */
+const TRIM = Bun.env.OMP_TEST_FINISHED_SUBAGENT_TRIM === "1";
 /** Where the test's marker extension keeps its counts and a WeakRef to the marker each evaluation of it made. */
 const MARKER_STATE = Symbol.for("omp.test.finished-subagent-heap-marker");
 /** The class of the 1 MiB marker each evaluation of the marker extension's module holds in its scope. */
@@ -170,6 +176,11 @@ interface HeapReading {
 	/** In `park-rss`: the batch finished and live after forced collections, then parked before any collection. */
 	parkRss?: { live: MemoryPoint; parkedBeforeCollection: MemoryPoint };
 	/**
+	 * With {@link TRIM}: `RssAnon` once the natives' trim ran after the reading, and whether its thread woke (false
+	 * when no such thread is listed: UNKNOWN).
+	 */
+	trimmed?: { rssAnon: number | null; trimThreadWoke: boolean };
+	/**
 	 * The test's marker extension (null when the test put none in the agent dir): its 1 MiB markers still reachable
 	 * (each module evaluation makes one), the evaluations, factory calls and distinct `session_start` cwds so far.
 	 */
@@ -179,6 +190,45 @@ interface HeapReading {
 interface MemoryPoint {
 	heapSize: number;
 	rssAnon: number | null;
+}
+
+/**
+ * The natives addon's trim thread (`pi-heap-trim`, crates/pi-natives/src/memory.rs): its voluntary context switches,
+ * which count its wake-ups; UNKNOWN when no thread of that name is listed (it starts with the first counted job).
+ */
+function trimThreadSwitches(): number | "UNKNOWN" {
+	for (const tid of readdirSync("/proc/self/task")) {
+		try {
+			if (readFileSync(`/proc/self/task/${tid}/comm`, "utf8").trim() !== "pi-heap-trim") continue;
+			const match = /^voluntary_ctxt_switches:\s+(\d+)$/m.exec(
+				readFileSync(`/proc/self/task/${tid}/status`, "utf8"),
+			);
+			return match ? Number(match[1]) : "UNKNOWN";
+		} catch {
+			// The thread ended between the listing and the read.
+		}
+	}
+	return "UNKNOWN";
+}
+
+/** How long {@link trimmedReading} waits after its counted job: past the natives trimmer's 5 s quiet period. */
+const NATIVE_TRIM_WAIT_MS = 6_500;
+
+/**
+ * `RssAnon` after a full trim: the natives addon trims glibc (`malloc_trim(0)`, every arena) once its quiet period
+ * passes after the last counted job, so one counted job and a wait past that period leave in glibc's arenas only
+ * what is in use or what a trim cannot return. The trim thread's wake-ups before and after witness that it ran.
+ */
+async function trimmedReading(): Promise<NonNullable<HeapReading["trimmed"]>> {
+	const before = trimThreadSwitches();
+	await htmlToMarkdown("<p>trim</p>");
+	await Bun.sleep(NATIVE_TRIM_WAIT_MS);
+	const after = trimThreadSwitches();
+	// A thread not listed before started with the counted job: every wake-up it counts is this trim's.
+	return {
+		rssAnon: rssAnon(),
+		trimThreadWoke: typeof after === "number" && after > (typeof before === "number" ? before : 0),
+	};
 }
 
 /** This process's anonymous resident memory (`RssAnon`), in bytes; null when /proc/self/status has none. */
@@ -553,11 +603,40 @@ const readings: HeapReading[] = [];
 /** Subagents of the batches before this one, which the parent already read or messaged. */
 const visited = new Set<string>();
 let started = 0;
+/** Each batch's wall time, from the parent's prompt to every subagent of the batch finished and the parent idle. */
+const batchMs: number[] = [];
+/**
+ * Each batch's thread starts: the threads of this process seen while the batch ran (sampled every 50 ms, so a thread
+ * that lives under 50 ms may be missed) that were not there as it began; -1 (UNKNOWN) when no thread could be listed.
+ */
+const batchThreadStarts: number[] = [];
+/** The ids of this process's threads now; none when /proc/self/task cannot be read. */
+function threadIds(): string[] {
+	try {
+		return readdirSync("/proc/self/task");
+	} catch {
+		return [];
+	}
+}
 for (const [batch, size] of batches.entries()) {
 	if (spawns) started += size;
-	await session.prompt(`${PARENT_MARK} set ${batch + 1}: start the subagents of this set.`);
-	await waitForFinished(started);
-	await session.waitForIdle();
+	const batchStart = performance.now();
+	const threadsBefore = new Set(threadIds());
+	const threadsStarted = new Set<string>();
+	const sampleThreads = () => {
+		for (const tid of threadIds()) if (!threadsBefore.has(tid)) threadsStarted.add(tid);
+	};
+	const threadSampler = setInterval(sampleThreads, 50);
+	try {
+		await session.prompt(`${PARENT_MARK} set ${batch + 1}: start the subagents of this set.`);
+		await waitForFinished(started);
+		await session.waitForIdle();
+	} finally {
+		clearInterval(threadSampler);
+	}
+	sampleThreads();
+	batchMs.push(Math.round(performance.now() - batchStart));
+	batchThreadStarts.push(threadsBefore.size === 0 ? -1 : threadsStarted.size);
 	const ids = subagentRefs()
 		.map(ref => ref.id)
 		.filter(id => !visited.has(id));
@@ -614,6 +693,7 @@ for (const [batch, size] of batches.entries()) {
 		...reading,
 		...(unparkedEarly === undefined ? {} : { unparkedEarly }),
 		...(parkRss === undefined ? {} : { parkRss }),
+		...(TRIM ? { trimmed: await trimmedReading() } : {}),
 	});
 }
 // After the last reading, so the snapshot's own allocations move none of them: the markers a heap snapshot holds
@@ -626,5 +706,5 @@ await session.dispose();
 authStorage.close();
 
 process.stdout.write(
-	`${JSON.stringify({ batches, idleTtlMs, spawns, scenario, isolated, dirtyBytes, discovery, warmIntervalMs, reviveCycles: REVIVE_CYCLES, rootExtensions, subagentExtensions, readings, finalMarkers })}\n`,
+	`${JSON.stringify({ batches, idleTtlMs, spawns, scenario, isolated, dirtyBytes, discovery, warmIntervalMs, reviveCycles: REVIVE_CYCLES, rootExtensions, subagentExtensions, readings, batchMs, batchThreadStarts, finalMarkers })}\n`,
 );
