@@ -3127,14 +3127,15 @@ impl HostFiles {
 	pub unsafe fn close(&self) {
 		let close = || {
 			for &(fd, file) in &self.0 {
-				if Self::closed_by_exec(fd) == Some(file) {
+				if Self::closed_by_exec(fd).is_some() || file.2 == 0 {
 					// SAFETY: closes a descriptor of the child's own table.
 					unsafe { libc::syscall(libc::SYS_close, fd) };
 				}
 			}
 		};
 		// SAFETY: system calls alone.
-		unsafe { keeping_errno(close) };
+		unsafe { *libc::__errno_location() = *libc::__errno_location() };
+		close();
 	}
 
 	/// The file open at `fd`, where an exec closes that descriptor.
