@@ -1227,9 +1227,10 @@ function onUncappedRecords(
  * reminder records the session's ledger, at times followed by a ledger of another session id and at times by an entry
  * the ledger's reader refuses. One session in eight, by draws of a third such stream, runs under pi-legion's vendor base
  * trial: a request journals its exposure where the branch's newest one differs, at times followed by a Task child's
- * record in the same journal. At each compaction and at the head, a delivery ledger restored from a resume over the
- * newest record must answer every frame as one restored from every entry, with a frame no entry names that hits a
- * dropped slice's filter where the omissions are dense.
+ * record in the same journal, and half of its branch switches leave the file's newest exposure on the branch they left.
+ * At each compaction and at the head, a delivery ledger restored from a resume over the newest record must answer every
+ * frame as one restored from every entry, with a frame no entry names that hits a dropped slice's filter where the
+ * omissions are dense.
  * Without `plugins` none of these entries is written and no choice is drawn for them.
  * At each compaction every bounded reducer's bound is applied to its state folded from every entry before the cut, and
  * counted where it drops something, and the keys it dropped are kept to count the later entries that touch them again;
@@ -1454,18 +1455,24 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 			return { v: 1, live: { ...live, surface: "system_prompt", transform: "vendor-base" } };
 		});
 		let vendorDecision = 0;
+		// Whether no request decides anew before the next compaction.
+		let vendorHeld = false;
 		// Each exposure journaled, by its record's JSON.
 		const vendorJournal: { id: string; text: string }[] = [];
 		const newestExposure = () => {
 			const onBranch = new Set(session.getBranch().map(entry => entry.id));
 			return vendorJournal.findLast(row => onBranch.has(row.id))?.text;
 		};
+		const newestDecision = () => {
+			const text = newestExposure();
+			return vendorExposures.findIndex(record => JSON.stringify(record) === text);
+		};
 		/**
 		 * pi-legion's `journalVendorBase`: the exposure of a request's decision, where the branch's newest one differs. One
 		 * request in five decides anew. After half of the exposures comes the record of a Task child whose lineage is lost.
 		 */
 		const journalVendorBase = () => {
-			if (vendorNext() < 0.2) vendorDecision = Math.floor(vendorNext() * vendorExposures.length);
+			if (!vendorHeld && vendorNext() < 0.2) vendorDecision = Math.floor(vendorNext() * vendorExposures.length);
 			const record = vendorExposures[vendorDecision]!;
 			const text = JSON.stringify(record);
 			if (newestExposure() === text) return;
@@ -1588,9 +1595,17 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 		/**
 		 * Moves the leaf back to the head an earlier move left, or to one of the newest 300 entries of the branch, before
 		 * or after its newest compaction, so the next entry starts a side branch; an event follows, so the file's last
-		 * line holds the new leaf as a reopen reads it.
+		 * line holds the new leaf as a reopen reads it. Half of a vendor base trial's moves leave an exposure of their own
+		 * behind, and the decision then stays the one the new branch records until its next compaction: a request journals
+		 * nothing before it, so the file's newest exposure is not the branch's.
 		 */
 		const switchBranch = () => {
+			const leavesExposure = vendorTrial && vendorNext() < 0.5;
+			if (leavesExposure) {
+				vendorHeld = true;
+				vendorDecision = (newestDecision() + 1) % vendorExposures.length;
+				journalVendorBase();
+			}
 			const path = session.getBranch();
 			const back = abandoned.length > 0 && next() < 0.4 ? abandoned.pop()! : undefined;
 			const target = back?.id ?? path[path.length - 2 - int(Math.min(300, path.length - 2))]!.id;
@@ -1600,6 +1615,12 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 			cases.branchSwitches++;
 			const onBranch = new Set(session.getBranch().map(entry => entry.id));
 			context = context.filter(result => onBranch.has(result));
+			if (leavesExposure) {
+				const decision = newestDecision();
+				// A branch that holds no exposure yet gets one at its next request.
+				if (decision === -1) vendorHeld = false;
+				else vendorDecision = decision;
+			}
 			event();
 		};
 		/** Two attached files a person sent, which records carry for two hours. */
@@ -3130,6 +3151,7 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 			previousLeftOut = compaction.resume === undefined;
 			sinceCompaction = 0;
 			compactEvery = 120 + int(300);
+			vendorHeld = false;
 			if (midRun) cases.midRunCompactions++;
 			const at = `seed ${seed} at entry ${entries.length}`;
 			// No reducer refuses but `core.vibe-lifecycle`, on a revoke of a stopped worker's mode-exit tombstone in the span
