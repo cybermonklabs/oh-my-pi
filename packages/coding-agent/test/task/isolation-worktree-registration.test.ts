@@ -1,0 +1,101 @@
+/**
+ * Isolated subagents of one repository that start together each register a linked worktree in it (the rcopy backend's
+ * `git worktree add`) and soon delete that registration again (`detachGitDir`). Git takes no lock there: an add reads
+ * every registration and dies on one that another add is still writing, or that a detach is deleting
+ * (`fatal: failed to read .git/worktrees/m/commondir: Success`), and the subagent whose add died never started.
+ *
+ * The `git` first on the probe process's PATH stands in for that race: a `worktree add` that starts while another is
+ * still running fails as git does, and an add stays running until another add has failed (or for a hold), so two adds
+ * that may overlap do overlap.
+ */
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+
+const PROBE = path.join(import.meta.dir, "../fixtures/worktree-registration-probe.ts");
+
+const FAKE_GIT = `#!/bin/sh
+if [ "$1" = "-C" ] && [ "$3" = "worktree" ] && [ "$4" = "add" ]; then
+	if ! mkdir "$PROBE_STATE/inflight" 2>/dev/null; then
+		: > "$PROBE_STATE/overlap"
+		echo "fatal: failed to read .git/worktrees/m/commondir: Success" >&2
+		exit 128
+	fi
+	ticks=0
+	while [ ! -e "$PROBE_STATE/overlap" ] && [ "$ticks" -lt 40 ]; do
+		sleep 0.05
+		ticks=$((ticks + 1))
+	done
+	"$PROBE_REAL_GIT" "$@"
+	code=$?
+	: > "$PROBE_STATE/add-done"
+	rmdir "$PROBE_STATE/inflight"
+	exit "$code"
+fi
+exec "$PROBE_REAL_GIT" "$@"
+`;
+
+let root: string;
+
+beforeEach(async () => {
+	root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-worktree-registration-"));
+});
+
+afterEach(async () => {
+	await fs.rm(root, { recursive: true, force: true });
+});
+
+async function runProbe(scenario: "adds" | "detach"): Promise<Record<string, unknown>> {
+	const realGit = Bun.which("git");
+	if (!realGit) throw new Error("git is not on PATH");
+	const repo = path.join(root, "repo");
+	const bin = path.join(root, "bin");
+	const state = path.join(root, "state");
+	await Promise.all([fs.mkdir(repo), fs.mkdir(bin), fs.mkdir(state)]);
+	for (const args of [
+		["init", "-q", "-b", "main"],
+		["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "base"],
+	]) {
+		const git = Bun.spawnSync([realGit, "-C", repo, ...args], { stderr: "pipe" });
+		expect(git.exitCode, git.stderr.toString()).toBe(0);
+	}
+	await fs.writeFile(path.join(repo, "tracked.txt"), "tracked\n");
+	const add = Bun.spawnSync([realGit, "-C", repo, "add", "tracked.txt"], { stderr: "pipe" });
+	expect(add.exitCode, add.stderr.toString()).toBe(0);
+	const commit = Bun.spawnSync(
+		[realGit, "-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "file"],
+		{ stderr: "pipe" },
+	);
+	expect(commit.exitCode, commit.stderr.toString()).toBe(0);
+	await fs.writeFile(path.join(bin, "git"), FAKE_GIT, { mode: 0o755 });
+
+	const child = Bun.spawn([process.execPath, PROBE, scenario, repo, path.join(root, "iso"), state], {
+		cwd: path.join(import.meta.dir, "../../../.."),
+		env: {
+			...process.env,
+			PATH: `${bin}${path.delimiter}${process.env.PATH ?? ""}`,
+			PROBE_REAL_GIT: realGit,
+			PROBE_STATE: state,
+		},
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	const [stdout, stderr, exitCode] = await Promise.all([
+		new Response(child.stdout).text(),
+		new Response(child.stderr).text(),
+		child.exited,
+	]);
+	expect(exitCode, stderr).toBe(0);
+	return JSON.parse(stdout) as Record<string, unknown>;
+}
+
+describe.skipIf(process.platform === "win32")("worktree registrations of isolated runs in one repository", () => {
+	it("register one at a time, so isolated starts that begin together all start", async () => {
+		expect(await runProbe("adds")).toEqual({ results: ["ok", "ok"] });
+	}, 60_000);
+
+	it("are not deleted while another isolated start is registering its own", async () => {
+		expect(await runProbe("detach")).toEqual({ first: "ok", detach: "ok", addDoneAtDetach: true, second: "ok" });
+	}, 60_000);
+});
