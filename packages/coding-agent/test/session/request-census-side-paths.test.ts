@@ -7,20 +7,25 @@
  * A committed `/tree` whose context install fails leaves the live history behind the journal (the stale mark): the
  * live history still holds A's later turn, the journal's branch only its root turn. Each row drives its path after
  * such a move and after one that installs (the control), on a real session with the provider transport each path
- * uses. A path that runs only after the turn's own rebuild (advisor, prewalk classifier, title drift) gets the mark
- * before the prompt: that is the latest point it can observe and still send, since only a settled `await` lies
- * between the prompt's builder call and the classifier's, and a mark during the run makes every source refuse at
- * the turn's end. Such a row shows the path took a ticket of its own path and sent the journal's branch. The census
- * module is imported where a row needs it, so a build without it fails each row alone.
+ * uses. Each row commits the move at the latest point its path can observe it, after every rebuild of the live
+ * history before the path's own builder call, so a path that read the live history would send A's later turn:
+ * - the advisor reviews the primary's turns after the turn's own rebuild: its row moves before the prompt;
+ * - the auto-prewalk classifier is asked after the prompt's builder call. Under `prewalk.auto: "on"` a task that
+ *   follows an auto handoff first returns to its planning model (`beginAutoTask` awaits the restore), and the row
+ *   moves while that restore prepares the model;
+ * - the title-drift judgment runs at the run's end: its row moves inside the run's model call.
+ * Such a row shows the path took a ticket of its own path and sent the journal's branch. The census module is
+ * imported where a row needs it, so a build without it fails each row alone.
  */
 import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as path from "node:path";
 // The SDK first, as the session runtime loads it.
 import "@oh-my-pi/pi-coding-agent/sdk";
-import { Agent } from "@oh-my-pi/pi-agent-core";
+import { type } from "@oh-my-pi/omptype";
+import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import * as ai from "@oh-my-pi/pi-ai";
-import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
 import { __resetProxyCache } from "@oh-my-pi/pi-ai/utils/proxy";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -135,11 +140,24 @@ const DIRECT = {
 	confidence: 0.85,
 };
 
+/** A confident prewalk: under `prewalk.auto: "on"` the task plans on its model and hands off at its first write. */
+const PREWALK = {
+	type: "choice",
+	choice: "prewalk",
+	probabilities: { prewalk: 0.9, primary: 0.07, direct: 0.03 },
+	confidence: 0.9,
+};
+
 /**
  * Stub `fetch` as the Anthropic Messages API (answered by `anthropic`, else refused with `captured`) and the System
- * One judge (a route question answered {@link DIRECT}, any other refused), recording each request.
+ * One judge (route questions answered from `routes` in order, then {@link DIRECT}; any other refused), recording each
+ * request.
  */
-function stubProviders(admitted: string[], anthropic?: (request: number) => Response): Sent[] {
+function stubProviders(
+	admitted: string[],
+	anthropic?: (request: number) => Response,
+	routes: Array<typeof DIRECT> = [],
+): Sent[] {
 	const sent: Sent[] = [];
 	vi.spyOn(globalThis, "fetch").mockImplementation(
 		asGlobalFetch(async (input, init) => {
@@ -155,7 +173,7 @@ function stubProviders(admitted: string[], anthropic?: (request: number) => Resp
 				return questions.includes("route")
 					? Response.json({
 							model: "jev",
-							answers: { route: DIRECT },
+							answers: { route: routes.shift() ?? DIRECT },
 							usage: { input_tokens: 8, output_tokens: 2 },
 						})
 					: new Response("bad request", { status: 400 });
@@ -219,7 +237,8 @@ describe("the session's requests outside its main loop and side stream show the 
 
 	/**
 	 * A real session on a journal with one user turn per mark of `marks`, each answered, its agent holding the
-	 * journal's context; the main loop answers from a mock model. Only Anthropic and TypeSafe credentials exist.
+	 * journal's context; the main loop answers from a mock model (`responses` in order, else "done") and may call
+	 * `tools`. Only Anthropic and TypeSafe credentials exist.
 	 */
 	async function openSession(
 		tempDir: TempDir,
@@ -229,6 +248,8 @@ describe("the session's requests outside its main loop and side stream show the 
 			settings?: Record<string, unknown>;
 			roles?: Record<string, string>;
 			config?: Partial<ConstructorParameters<typeof AgentSession>[0]>;
+			tools?: AgentTool[];
+			responses?: MockResponse[];
 		} = {},
 	) {
 		const model = options.model ?? bundled("anthropic", "claude-sonnet-4-5");
@@ -248,40 +269,69 @@ describe("the session's requests outside its main loop and side stream show the 
 		await manager.flush();
 		const settings = Settings.isolated({ "retry.enabled": false, "todo.enabled": false, ...options.settings });
 		for (const [role, selector] of Object.entries(options.roles ?? {})) settings.setModelRole(role, selector);
-		const main = createMockModel({ handler: { content: ["done"] } });
+		const main = createMockModel(
+			options.responses ? { responses: options.responses } : { handler: { content: ["done"] } },
+		);
+		const tools = options.tools ?? [];
+		const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
 		const session = new AgentSession({
 			agent: new Agent({
 				getApiKey: () => "sk-ant-test",
-				initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
+				initialState: { model, systemPrompt: ["Test"], tools, messages: [] },
 				convertToLlm,
 				streamFn: main.stream,
 			}),
 			sessionManager: manager,
 			settings,
-			modelRegistry: new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml")),
+			modelRegistry,
+			...(tools.length > 0 ? { toolRegistry: new Map(tools.map(tool => [tool.name, tool])) } : {}),
 			...options.config,
 		});
 		openSessions.push(session);
 		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
-		return { session, manager, model };
+		return { session, manager, model, modelRegistry };
+	}
+
+	/** What a `/tree` move left: how it settled, whether the live history matches the journal, where A's later turn is. */
+	interface Moved {
+		outcome: string;
+		matches: boolean;
+		liveHasLater: boolean;
+		landedHasLater: boolean;
 	}
 
 	/**
-	 * `/tree` back to A's root turn: A's later turn goes back to the editor. With `fault`, both context installs fail
-	 * after the move committed: the live history keeps the later turn, and the session is marked stale.
+	 * `/tree` back to A's later turn's parent: that turn goes back to the editor. With `fault`, both context installs
+	 * fail after the move committed: the live history keeps the later turn, and the session is marked stale. Returns
+	 * what the move left, for a move made inside the code under test, where a failed `expect` would be caught there.
 	 */
-	async function moveToRootBranch(session: AgentSession, fault: boolean): Promise<void> {
+	async function moveBack(session: AgentSession, fault: boolean): Promise<Moved> {
 		const install = fault
 			? spyOn(session, "replaceMessagesFromSessionContext").mockImplementation(() => {
 					throw new Error("cannot install the landed branch");
 				})
 			: undefined;
-		const result = await session.navigateTree(entryOf(session, A_LATER));
+		const outcome = await outcomeOf(session.navigateTree(entryOf(session, A_LATER)).then(result => result.cancelled));
 		install?.mockRestore();
-		expect(result.cancelled).toBeFalse();
-		expect(session.contextMatchesJournal).toBe(!fault);
-		expect(marksIn(session.messages).includes(A_LATER)).toBe(fault);
-		expect(marksIn(session.sessionManager.buildSessionContext().messages)).not.toContain(A_LATER);
+		return {
+			outcome,
+			matches: session.contextMatchesJournal,
+			liveHasLater: marksIn(session.messages).includes(A_LATER),
+			landedHasLater: marksIn(session.sessionManager.buildSessionContext().messages).includes(A_LATER),
+		};
+	}
+
+	/** What {@link moveBack} leaves: the move committed; only a faulted install leaves A's later turn live. */
+	const moved = (fault: boolean): Moved => ({
+		outcome: "ran: false",
+		matches: !fault,
+		liveHasLater: fault,
+		landedHasLater: false,
+	});
+
+	/** {@link moveBack} made from the test itself. */
+	async function moveToRootBranch(session: AgentSession, fault: boolean): Promise<void> {
+		expect(await moveBack(session, fault)).toEqual(moved(fault));
 	}
 
 	it.each([
@@ -362,27 +412,57 @@ describe("the session's requests outside its main loop and side stream show the 
 	);
 
 	it.each([false, true])(
-		"prewalk-classifier: after a committed /tree (install fault: %p), the next prompt's judgment shows its ticket and sends the journal's branch",
+		"prewalk-classifier: a /tree committed while the next task returns from an auto handoff (install fault: %p): the judgment shows its ticket and sends the journal's branch",
 		async fault => {
 			using tempDir = TempDir.createSync("@omp-census-side-prewalk-");
 			const admitted = await watchCensus();
-			const sent = stubProviders(admitted);
-			const { session } = await openSession(tempDir, A_WHOLE, {
-				settings: { "compaction.enabled": false, "prewalk.enabled": false, "prewalk.auto": "suggest" },
+			// Task one's route question is answered with a confident prewalk: it plans here and hands off at its write.
+			const sent = stubProviders(admitted, undefined, [PREWALK]);
+			const writeSchema = type({});
+			const write: AgentTool<typeof writeSchema, undefined> = {
+				name: "write",
+				label: "Write",
+				description: "Write a file",
+				parameters: writeSchema,
+				execute: async () => ({ content: [{ type: "text", text: "wrote" }], details: undefined }),
+			};
+			const { session, model, modelRegistry } = await openSession(tempDir, [A_ROOT], {
+				settings: { "compaction.enabled": false, "prewalk.enabled": false, "prewalk.auto": "on" },
 				roles: { judge: "typesafe/jev-1.14.0", smol: "anthropic/claude-sonnet-4-6:low" },
+				tools: [write as AgentTool],
+				responses: [
+					{ content: [{ type: "toolCall", id: "write", name: "write", arguments: {} }], stopReason: "toolUse" },
+					{ content: ["done one"] },
+					{ content: ["done two"] },
+				],
 			});
-			await moveToRootBranch(session, fault);
+			// Task one, A's later turn: the judge says prewalk, and its write hands off to the `smol` model.
+			await session.prompt(`${A_LATER} ${TASK}: trace the sync engine, then fix the stale cursor`);
+			expect(session.model?.id).toBe("claude-sonnet-4-6");
 
-			await session.prompt(`${C_TEXT} trace the sync engine, then fix the stale cursor (fault ${fault})`);
+			// The next task first returns to its planning model; the move commits while that model is prepared, after
+			// the prompt's own builder call and before the classifier's. The judgment can go out after the prompt returns.
+			const prepare = modelRegistry.refreshSelectedModelMetadata.bind(modelRegistry);
+			let move: Moved | undefined;
+			spyOn(modelRegistry, "refreshSelectedModelMetadata").mockImplementation(async selected => {
+				if (!move && selected.id === model.id) move = await moveBack(session, fault);
+				return prepare(selected);
+			});
+			await session.prompt(`${C_TEXT} trace the cache layer, then fix the eviction race (fault ${fault})`);
+			await until(() => sent.filter(request => request.questions.includes("route")).length > 1);
 
 			const routes = sent.filter(request => request.questions.includes("route"));
-			expect(routes).toHaveLength(1);
-			expect(routes[0]).toMatchObject({ marks: [A_ROOT, C_TEXT], admitted: "prewalk-classifier" });
+			expect({ move, model: session.model?.id, routes: routes.length }).toEqual({
+				move: moved(fault),
+				model: model.id,
+				routes: 2,
+			});
+			expect(routes[1]).toMatchObject({ marks: [A_ROOT, C_TEXT], admitted: "prewalk-classifier" });
 		},
 	);
 
 	it.each([false, true])(
-		"title-drift: after a committed /tree (install fault: %p), the judgment after the next prompt shows its ticket and sends the journal's branch",
+		"title-drift: after a /tree committed inside the run's model call (install fault: %p), the judgment at the run's end sends no turn the move left",
 		async fault => {
 			using tempDir = TempDir.createSync("@omp-census-side-drift-");
 			const admitted = await watchCensus();
@@ -393,14 +473,25 @@ describe("the session's requests outside its main loop and side stream show the 
 				config: { autoTitle: true },
 			});
 			await session.sessionManager.setSessionName("Fix parser recovery", "auto");
-			await moveToRootBranch(session, fault);
+			// The judgment runs at the run's end, after the prompt's builder calls: the move commits inside the run.
+			let move: Moved | undefined;
+			const main = createMockModel({
+				handler: async () => {
+					move ??= await moveBack(session, fault);
+					return { content: ["done"] };
+				},
+			});
+			session.agent.streamFn = main.stream;
 
 			await session.prompt(`${C_TEXT} now draft the release notes for the parser (fault ${fault})`);
+			await session.waitForIdle();
 			await until(() => sent.some(request => request.questions.includes("fits")));
 
 			const judged = sent.filter(request => request.questions.includes("fits"));
-			expect(judged.length).toBeGreaterThan(0);
-			expect(judged[0]).toMatchObject({ marks: [A_ROOT, C_TEXT], admitted: "title-drift" });
+			expect({ move, judged: judged.map(({ marks, admitted }) => ({ marks, admitted })) }).toEqual({
+				move: moved(fault),
+				judged: [{ marks: [A_ROOT, C_TEXT], admitted: "title-drift" }],
+			});
 		},
 	);
 
