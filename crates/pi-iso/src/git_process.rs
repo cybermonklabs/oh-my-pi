@@ -623,9 +623,6 @@ mod linux_spawn {
 					return errno_now();
 				}
 			}
-			if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
-				return errno_now();
-			}
 			// This process may have ended before the signal was armed; then
 			// nothing would ever send it.
 			if libc::getppid() != plan.parent {
