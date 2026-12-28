@@ -1754,6 +1754,13 @@ const MYSQL_PACKET_HEADROOM = 1024 * 1024;
  */
 const BLOB_PARTS_PATH = BLOB_PREFIX;
 const SCHEMA_DOCS = 'docs/session.md ("SQL session storage")';
+/** How the CLI opens the store with `createTable: false`, which a refusal to make a table names beside the option. */
+const CREATE_TABLE_OFF = "OMP_SESSION_SQL_CREATE_TABLE=0";
+/** `table a`, or `tables a, b and c`: the tables a refusal names. */
+function tableList(tables: readonly string[]): string {
+	if (tables.length <= 1) return `table ${tables.join("")}`;
+	return `tables ${tables.slice(0, -1).join(", ")} and ${tables.at(-1)}`;
+}
 /** How long a SQLite connection waits for another process's write lock, when the client sets no wait itself. */
 const SQLITE_BUSY_TIMEOUT_MS = 5000;
 /** Attempts per write the database rolls back so that it can run again (see {@link isRetryableConflict}). */
@@ -3923,6 +3930,18 @@ function isPrivilegeRefusal(error: unknown): boolean {
 	const code = "code" in error ? error.code : undefined;
 	if (errno === "42501" || errno === 1044 || errno === 1142 || errno === 1227) return true;
 	return typeof code === "string" && (code.startsWith("SQLITE_READONLY") || code === "SQLITE_AUTH");
+}
+/**
+ * A start-up `CREATE` of the store's tables refused for want of the privilege to create, read by its code and
+ * never by the server's text: PostgreSQL `insufficient_privilege` (SQLSTATE 42501: no `CREATE` on the schema),
+ * MySQL and MariaDB `ER_TABLEACCESS_DENIED_ERROR` (errno 1142: no `CREATE` for the table, which MySQL asks even
+ * of `CREATE TABLE IF NOT EXISTS` on a table that exists) and `ER_DBACCESS_DENIED_ERROR` (1044: no right on the
+ * database).
+ */
+function isCreateRefusal(error: unknown): boolean {
+	if (!(error instanceof Error)) return false;
+	const errno = "errno" in error ? error.errno : undefined;
+	return errno === "42501" || errno === 1142 || errno === 1044;
 }
 
 /**
@@ -6334,18 +6353,25 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * unless the table is there (with its index, for the id table; MySQL refuses
 	 * `CREATE TABLE IF NOT EXISTS` without its privilege even for a table that
 	 * exists): the table check decides whether the store uses the spend table.
+	 * A login that may not make one of the other tables is refused, with a
+	 * {@link StoreError} that names the table and what to do and holds the
+	 * client's error as its cause: on MySQL by the error of that table's
+	 * statement ({@link #makeTable}), on PostgreSQL by that of the round trip,
+	 * once {@link #postgres} has tried it on new connections, and only where
+	 * this login has no `CREATE` on the schema. Both read the error's code
+	 * ({@link isCreateRefusal}), never its text.
 	 */
 	async #createTables(look: TablesPresentRow | undefined): Promise<{ indexMade: boolean; ids: boolean }> {
 		const lease = this.#q.lease;
 		const ids = this.#q.ids;
 		const idTable = `${this.#table}_ids`;
 		if (this.#adapter !== "postgres") {
-			await this.#setup(this.#q.createTable);
-			await this.#setup(this.#q.createPartsTable);
-			await this.#setup(this.#q.createBlobsTable);
-			await this.#setup(this.#q.createRefsTable);
+			await this.#makeTable(this.#table, this.#q.createTable);
+			await this.#makeTable(`${this.#table}_parts`, this.#q.createPartsTable);
+			await this.#makeTable(`${this.#table}_blobs`, this.#q.createBlobsTable);
+			await this.#makeTable(`${this.#table}_refs`, this.#q.createRefsTable);
 			if (this.#q.createRefsIndex) await this.#setup(this.#q.createRefsIndex);
-			if (lease) await this.#setup(lease.createTable);
+			if (lease) await this.#makeTable(this.#leaseTable, lease.createTable);
 			try {
 				await this.#setup(this.#q.spend.createTable);
 			} catch (err) {
@@ -6389,6 +6415,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		}
 		let indexMade = false;
 		let idsMade = idStatements !== undefined;
+		// The last attempt's refused batch and the tables it set out to make (see the catch below).
+		let refusedBatch: { error: unknown; tables: string[] } | undefined;
 		await this.#postgres("open", "start-up", async transaction => {
 			// Each attempt decides afresh: a transaction the server ended for idleness runs again (see #postgres).
 			indexMade = false;
@@ -6418,7 +6446,21 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				}
 			}
 			if (canCreate && !now?.spend) missing.push(this.#q.spend.createTable);
-			if (missing.length > 0) await transaction.unsafe(missing.join("; "));
+			if (missing.length > 0) {
+				try {
+					await transaction.unsafe(missing.join("; "));
+				} catch (err) {
+					const tables: Array<readonly [boolean | undefined, string]> = [
+						[now?.session, this.#table],
+						[now?.parts, `${this.#table}_parts`],
+						[now?.blobs, `${this.#table}_blobs`],
+						[now?.refs, `${this.#table}_refs`],
+						[!lease || now?.lease, this.#leaseTable],
+					];
+					refusedBatch = { error: err, tables: tables.filter(([there]) => !there).map(([, table]) => table) };
+					throw err;
+				}
+			}
 			if (!idStatements?.length) return;
 			// A refusal caught here, inside the transaction, leaves its connection to it (see #postgres).
 			await transaction.unsafe("SAVEPOINT omp_session_ids");
@@ -6431,8 +6473,50 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				logger.debug("SqlSessionStorage keeps no id table", { table: idTable, why: toError(err).message });
 				idsMade = false;
 			}
+		}).catch((err: unknown) => {
+			// A login without CREATE on the schema, refused at the batch on every connection #postgres tried: the
+			// refusal names what it could not make and what to do. A login with CREATE there that is refused
+			// anyway (a tablespace it may not use) keeps the codes alone, as no remedy here would be true.
+			const batch = refusedBatch;
+			if (canCreate || batch === undefined || batch.error !== err || !isCreateRefusal(err)) throw err;
+			throw new StoreError(
+				`SqlSessionStorage: the store's login may not create ${tableList(batch.tables)} in schema ` +
+					`${quoteIdentifier(this.#schema ?? PG_SCHEMA)}. Grant it CREATE on that schema, or apply the schema ` +
+					`in ${SCHEMA_DOCS} yourself and open the store with createTable: false (${CREATE_TABLE_OFF}).`,
+				undefined,
+				{ cause: err },
+			);
 		});
 		return { indexMade, ids: idsMade };
+	}
+
+	/**
+	 * Run `statement`, the start-up `CREATE TABLE IF NOT EXISTS` of `table`, on MySQL or SQLite (see
+	 * {@link #setup}). A MySQL or MariaDB login refused it for want of the privilege ({@link isCreateRefusal}) is
+	 * refused naming the table and what to do, and the client's error, held, is the cause, so its codes reach a
+	 * start-up refusal. MySQL asks for `CREATE` even when the table exists, as when another login made it: one
+	 * look says which case this is, and so which remedy comes first. A look that fails too leaves the wording for
+	 * a table that is not there, whose remedies hold in both cases.
+	 */
+	async #makeTable(table: string, statement: string): Promise<void> {
+		try {
+			await this.#setup(statement);
+		} catch (err) {
+			if (this.#adapter !== "mysql" || !isCreateRefusal(err)) throw err;
+			const exists = await this.#hasTable(table).catch(() => false);
+			const database = "on the database the connection string names";
+			throw new StoreError(
+				exists
+					? `SqlSessionStorage: table ${table} exists, but the store's login may not create it, and MySQL asks ` +
+							`for that privilege even when the table exists. Open the store with createTable: false ` +
+							`(${CREATE_TABLE_OFF}) to use the tables as they are, or grant the login CREATE ${database}.`
+					: `SqlSessionStorage: the store's login may not create table ${table}. Grant it CREATE ${database}, ` +
+							`or apply the schema in ${SCHEMA_DOCS} yourself and open the store with createTable: false ` +
+							`(${CREATE_TABLE_OFF}).`,
+				undefined,
+				{ cause: err },
+			);
+		}
 	}
 
 	/**

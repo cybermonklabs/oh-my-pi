@@ -492,12 +492,6 @@ export class SqlDriverError extends Error {
 	}
 }
 
-/** A held error's labels: its code and its SQLSTATE (PostgreSQL's `errno`, else MySQL's `sqlState`), as present. */
-function driverLabels(fields: SqlDriverCodes): string {
-	const sqlstate = typeof fields.errno === "string" ? fields.errno : fields.sqlState;
-	return [fields.code, sqlstate].filter(label => label !== undefined).join(" ");
-}
-
 /**
  * A held error's `cause`, of the client's error at `depth`: `ours` as it is, any other held one level deeper. Held
  * as deep as a classifier reads a chain (four), and no deeper: a cause past that is dropped, not kept raw.
@@ -546,6 +540,27 @@ function driverCodes(error: unknown): SqlDriverCodes & { cause?: unknown } {
 		...(typeof severity === "string" && /^[A-Z]{1,16}$/.test(severity) ? { severity } : {}),
 		...(cause !== undefined && cause !== null ? { cause } : {}),
 	};
+}
+
+/**
+ * The labels a held client error is named by, in a message or a refusal, in this order: the driver's `code`, the
+ * SQLSTATE (PostgreSQL's string `errno`, else MySQL's `sqlState`), then MySQL's error number (a numeric
+ * `errno`), which tells apart refusals MySQL sends under one SQLSTATE: under 42000, 1049 is an unknown database,
+ * 1044 a login with no right on the database, 1142 a table privilege it lacks. Each only when it has the shape
+ * of one: a code an identifier or a SQLSTATE, a SQLSTATE five upper-case letters or digits, an error number a
+ * non-negative integer (not a system call's negative errno). SQLite's numeric `errno` is the result code its
+ * `code` (`SQLITE_...`) already names, so it is not repeated.
+ */
+export function driverLabels({ code, errno, sqlState }: SqlDriverCodes): string {
+	const coded = code !== undefined && (DRIVER_CODE_RE.test(code) || SQLSTATE_RE.test(code)) ? code : undefined;
+	const sqlstate = typeof errno === "string" ? errno : sqlState;
+	const number =
+		typeof errno === "number" && Number.isSafeInteger(errno) && errno >= 0 && !coded?.startsWith("SQLITE_")
+			? String(errno)
+			: undefined;
+	return [coded, sqlstate !== undefined && SQLSTATE_RE.test(sqlstate) ? sqlstate : undefined, number]
+		.filter(label => label !== undefined)
+		.join(" ");
 }
 
 /**

@@ -17,9 +17,9 @@
  * connection URL (the driver's own error embeds the string, so it is not
  * attached as a cause either), and a database that cannot be opened each
  * refuse in those terms; the last also names the driver's code and, when a
- * server answered, the SQLSTATE it answered with, or the store's own reason
- * when the store refused, and keeps the driver's own error only where no
- * printer reads it ({@link SqlDriverError}). There is no
+ * server answered, the SQLSTATE it answered with and MySQL's error number, and
+ * the store's own reason when the store refused, and keeps the driver's own
+ * error only where no printer reads it ({@link SqlDriverError}). There is no
  * fallback to file storage: a misconfigured `sql` refuses to start rather than
  * quietly writing sessions somewhere else. With `openOnFirstUse`
  * (`omp --no-session`) every refusal but the last still comes at once; the
@@ -33,6 +33,7 @@ import { SQL } from "bun";
 import { Settings } from "../config/settings";
 import { IndexedSessionStorage, SessionOpenRefusal } from "./indexed-session-storage";
 import {
+	driverLabels,
 	FileSessionStorage,
 	MemorySessionStorage,
 	type SessionStorage,
@@ -358,21 +359,25 @@ export async function resolveSessionStorage({
 
 /**
  * The refusal for a database that could not be opened: the variable or
- * setting and the path it named, the driver's code and, when a server
- * answered, its SQLSTATE; never the connection string, and never the driver's
- * own sentence. When the store itself refused (a {@link StoreError}: a table
- * it may not make, a lock syntax the server refuses), the store's own message
- * follows, since this repository wrote it and it names the reason no code
- * does; the type says so, never the text.
+ * setting and the path it named, then the driver's code, the SQLSTATE when a
+ * server answered, and MySQL's error number, in that order ({@link driverLabels});
+ * never the connection string, and never the driver's own sentence. When the
+ * store itself refused (a {@link StoreError}: a table it may not make, a lock
+ * syntax the server refuses), the store's own message follows, since this
+ * repository wrote it and it names the reason no code does; the type says so,
+ * never the text. Such a refusal names the codes of the client error it was
+ * caused by, when its cause is one.
  *
  * That sentence is the driver's, the pooler's or a wrapped client's words, and
  * such a text can quote the connection string it tried, password and all; on a
- * real server it names the login at least. So it is in no message: the code
- * and the SQLSTATE already tell a refused connection, a login the server does
- * not know and a password it rejects apart (Bun gives every server refusal one
- * code, `ERR_POSTGRES_SERVER_ERROR` or `ERR_MYSQL_SERVER_ERROR`, and the
- * SQLSTATE says which: 57P03 starting up, 53300 no connection slot left, 28P01
- * a password it rejects). The driver's error is the refusal's cause, as a
+ * real server it names the login at least. So it is in no message: the code,
+ * the SQLSTATE and the error number already tell a refused connection, a login
+ * the server does not know and a password it rejects apart (Bun gives every
+ * server refusal one code, `ERR_POSTGRES_SERVER_ERROR` or
+ * `ERR_MYSQL_SERVER_ERROR`, and the SQLSTATE says which: 57P03 starting up,
+ * 53300 no connection slot left, 28P01 a password it rejects; MySQL sends many
+ * refusals under 42000, and the number says which: 1049 an unknown database,
+ * 1044 no right on it). The driver's error is the refusal's cause, as a
  * {@link SqlDriverError}, which holds it where no printer of a cause chain reads.
  *
  * The same sentence is the description a store may repeat in a message of its
@@ -382,10 +387,9 @@ export async function resolveSessionStorage({
 function openFailure(source: string, dsnFile: string, err: unknown): SessionOpenRefusal {
 	const driver = SqlDriverError.of(err);
 	const opening = `${source} names ${dsnFile}, but the session database could not be opened`;
-	// Only fields of an identifier's shape reach a SqlDriverError: a `code` the driver set to anything else,
-	// and a SQLSTATE field that is not five upper-case letters or digits, are not repeated.
-	const sqlstate = typeof driver.errno === "string" ? driver.errno : driver.sqlState;
-	const named = [driver.code, sqlstate].filter((label): label is string => label !== undefined).join(" ");
+	// The store's own refusal holds no code itself: the client error it was caused by, held, has them.
+	const codes = err instanceof StoreError && driver.cause instanceof SqlDriverError ? driver.cause : driver;
+	const named = driverLabels(codes);
 	const coded = named.length > 0 ? `${opening} (${named})` : opening;
 	const words = err instanceof StoreError ? `${coded}: ${err.message}` : coded;
 	return new SessionOpenRefusal(new SessionStorageConfigError(words, { cause: driver }), words);

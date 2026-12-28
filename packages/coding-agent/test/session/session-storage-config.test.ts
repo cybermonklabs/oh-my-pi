@@ -30,8 +30,9 @@ import {
 	resolveSessionStorage,
 	SessionStorageConfigError,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage-config";
-import { localBlob, SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import { localBlob, SqlSessionStorage, StoreError } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { getBlobsDir, getConfigRootDir, postmortem, setAgentDir, TempDir, toError } from "@oh-my-pi/pi-utils";
+import { heldDriver, heldDriverText } from "../helpers/driver-text";
 import { refusingMysql, refusingPostgres, stopRefusingServers } from "../helpers/refusing-sql-servers";
 
 /** The tables of the SQLite file at `databasePath`: none until a store's open has run its DDL. */
@@ -559,7 +560,7 @@ describe("resolveSessionStorage", () => {
 		[1045, "28000", "Access denied for user 'app'@'localhost' (using password: YES)"],
 		[1040, "08004", "Too many connections"],
 	])(
-		"names the SQLSTATE of a MySQL server's refusal (error %d) beside the driver's code",
+		"names the SQLSTATE and the error number of a MySQL server's refusal (error %d) beside the driver's code",
 		async (errno, sqlState, message) => {
 			const dsnFile = await writeDsnFile(refusingMysql(errno, sqlState, message));
 			const error = await rejection(
@@ -568,13 +569,289 @@ describe("resolveSessionStorage", () => {
 					env: { OMP_SESSION_STORAGE: "sql", OMP_SESSION_SQL_DSN_FILE: dsnFile },
 				}),
 			);
+			// MySQL sends many refusals under one SQLSTATE (42000: an unknown database, no right on it, a table
+			// privilege), so its error number follows the SQLSTATE.
 			expect(error.message).toBe(
-				`OMP_SESSION_SQL_DSN_FILE names ${dsnFile}, but the session database could not be opened (ERR_MYSQL_SERVER_ERROR ${sqlState})`,
+				`OMP_SESSION_SQL_DSN_FILE names ${dsnFile}, but the session database could not be opened (ERR_MYSQL_SERVER_ERROR ${sqlState} ${errno})`,
 			);
 			expect(heldDriverError(error).message).toContain(message);
 			expect(Bun.inspect(error)).not.toContain(message);
 			expect(error.message).not.toContain("hunter2");
 		},
+	);
+});
+
+const MYSQL_URL = process.env.OMP_TEST_SQL_MYSQL_URL;
+const POSTGRES_URL = process.env.OMP_TEST_SQL_POSTGRES_URL;
+/** What a refusal to make a table says to do instead, at its end. */
+const APPLY_YOURSELF =
+	'or apply the schema in docs/session.md ("SQL session storage") yourself and open the store with ' +
+	"createTable: false (OMP_SESSION_SQL_CREATE_TABLE=0).";
+let refusalLogins = 0;
+
+/** What every refusal of a start-up opens with, for the DSN file at `dsnFile`. */
+function opening(dsnFile: string): string {
+	return `OMP_SESSION_SQL_DSN_FILE names ${dsnFile}, but the session database could not be opened`;
+}
+
+/** `base` with another login, password or database. */
+function urlWith(base: string, change: { user?: string; password?: string; database?: string }): string {
+	const url = new URL(base);
+	if (change.user !== undefined) url.username = change.user;
+	if (change.password !== undefined) url.password = change.password;
+	if (change.database !== undefined) url.pathname = `/${change.database}`;
+	return url.toString();
+}
+
+/** The refusal of the CLI's start-up on `url` (through a DSN file, with `env` beside it), and that file. */
+async function refusedStartUp(
+	url: string,
+	env: NodeJS.ProcessEnv = {},
+): Promise<{ dsnFile: string; error: SessionStorageConfigError }> {
+	const dsnFile = await writeDsnFile(`${url}\n`);
+	const error = await rejection(
+		resolveSessionStorage({
+			settings: Settings.isolated(),
+			env: { OMP_SESSION_STORAGE: "sql", OMP_SESSION_SQL_DSN_FILE: dsnFile, ...env },
+		}),
+	);
+	return { dsnFile, error };
+}
+
+/** How the CLI's start-up on `url` ends: `opened` (the store drained), or its refusal's message. */
+async function startUp(url: string, env: NodeJS.ProcessEnv = {}): Promise<string> {
+	const dsnFile = await writeDsnFile(`${url}\n`);
+	try {
+		const storage = await resolveSessionStorage({
+			settings: Settings.isolated(),
+			env: { OMP_SESSION_STORAGE: "sql", OMP_SESSION_SQL_DSN_FILE: dsnFile, ...env },
+		});
+		if (storage instanceof SqlSessionStorage) await storage.drain();
+		return "opened";
+	} catch (err) {
+		return toError(err).message;
+	}
+}
+
+/**
+ * The client's own text a refusal keeps where no printer reads it: under the store's own error when the store
+ * refused. The control of every row that says the refusal does not show it.
+ */
+function clientText(error: Error): string {
+	const held = heldDriver(error).driverError;
+	return held instanceof StoreError ? heldDriverText(held) : heldDriverText(error);
+}
+
+/** Whether a refusal shows `text`: in its message, or in what `Bun.inspect` prints of it. */
+function shows(error: Error, text: string): { inMessage: boolean; printed: boolean } {
+	return { inMessage: error.message.includes(text), printed: Bun.inspect(error, { depth: 8 }).includes(text) };
+}
+
+/** A MySQL database and login of their own for one row; the login has no right until the row grants one. */
+interface MysqlLogin extends AsyncDisposable {
+	/** The server's own login (root), which grants. */
+	readonly admin: SQL;
+	/** The row's database, empty. */
+	readonly database: string;
+	readonly user: string;
+	/** The login as grants name it: `'user'@'host'`. */
+	readonly account: string;
+	/** The login's connection URL for `database`. */
+	readonly url: string;
+}
+
+async function mysqlLogin(): Promise<MysqlLogin> {
+	const n = refusalLogins++;
+	const database = `omp_refusal_${process.pid}_${n}`;
+	const user = `omp_refusal_${process.pid}_${n}`;
+	const password = Bun.randomUUIDv7();
+	const admin = new SQL(MYSQL_URL ?? "");
+	// For the host the server sees for this client: see sql-session-lease-fixture.ts.
+	const [seen] = (await admin.unsafe("SELECT SUBSTRING_INDEX(USER(), '@', -1) AS host")) as Array<{ host: string }>;
+	const account = `'${user}'@'${String(seen?.host).replaceAll("'", "''")}'`;
+	const dispose = async () => {
+		await admin.unsafe(`DROP DATABASE IF EXISTS ${database}`);
+		await admin.unsafe(`DROP USER IF EXISTS ${account}`);
+		await admin.end();
+	};
+	try {
+		await admin.unsafe(`CREATE DATABASE ${database}`);
+		await admin.unsafe(`CREATE USER ${account} IDENTIFIED BY '${password}'`);
+	} catch (err) {
+		await dispose();
+		throw err;
+	}
+	const url = urlWith(MYSQL_URL ?? "", { user, password, database });
+	return { admin, database, user, account, url, [Symbol.asyncDispose]: dispose };
+}
+
+/** A PostgreSQL database of its own for one row, and a login with no right there beyond PUBLIC's. */
+interface PostgresLogin extends AsyncDisposable {
+	/** The database's owner (the test's own login), connected to it. */
+	readonly owner: SQL;
+	readonly role: string;
+	/** The login's connection URL for the database. */
+	readonly url: string;
+}
+
+async function postgresLogin(): Promise<PostgresLogin> {
+	const n = refusalLogins++;
+	const database = `omp_refusal_${process.pid}_${n}`;
+	const role = `omp_refusal_${process.pid}_${n}`;
+	const admin = new SQL(POSTGRES_URL ?? "");
+	const owner = new SQL(urlWith(POSTGRES_URL ?? "", { database }));
+	const dispose = async () => {
+		await owner.end();
+		await admin.unsafe(
+			`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '${database}' AND pid <> pg_backend_pid()`,
+		);
+		await admin.unsafe(`DROP DATABASE IF EXISTS ${database}`);
+		await admin.unsafe(`DROP ROLE IF EXISTS ${role}`);
+		await admin.end();
+	};
+	try {
+		await admin.unsafe(`CREATE DATABASE ${database}`);
+		// Membership lets the clean-up end the login's connections (see sql-session-postgres-hardening.test.ts).
+		await admin.unsafe(`CREATE ROLE ${role} LOGIN`);
+		await admin.unsafe(`GRANT ${role} TO CURRENT_USER`);
+	} catch (err) {
+		await dispose();
+		throw err;
+	}
+	return { owner, role, url: urlWith(POSTGRES_URL ?? "", { user: role, database }), [Symbol.asyncDispose]: dispose };
+}
+
+// What an operator reads when start-up refuses on a real server: each refusal names its own cause, by the
+// driver's code, the SQLSTATE and MySQL's error number (MySQL sends all four MySQL refusals here under 42000),
+// and a refusal to make a table names the table and what to do. None shows the server's own sentence, which
+// names the login; each row reads that sentence from where the refusal keeps it, as the control.
+describe("a start-up refusal on a real server names its cause, and for a table it may not make, what to do", () => {
+	it.skipIf(!MYSQL_URL)(
+		"MySQL, an unknown database: error 1049",
+		async () => {
+			const absent = `omp_refusal_${process.pid}_absent`;
+			const { dsnFile, error } = await refusedStartUp(urlWith(MYSQL_URL ?? "", { database: absent }));
+			const text = clientText(error);
+			expect({ message: error.message, names: text.includes(absent), ...shows(error, text) }).toEqual({
+				message: `${opening(dsnFile)} (ERR_MYSQL_SERVER_ERROR 42000 1049)`,
+				names: true,
+				inMessage: false,
+				printed: false,
+			});
+		},
+		60_000,
+	);
+
+	it.skipIf(!MYSQL_URL)(
+		"MySQL, a login with no right on the database: error 1044",
+		async () => {
+			await using login = await mysqlLogin();
+			const { dsnFile, error } = await refusedStartUp(login.url);
+			const text = clientText(error);
+			expect({ message: error.message, names: text.includes(login.user), ...shows(error, text) }).toEqual({
+				message: `${opening(dsnFile)} (ERR_MYSQL_SERVER_ERROR 42000 1044)`,
+				names: true,
+				inMessage: false,
+				printed: false,
+			});
+		},
+		60_000,
+	);
+
+	it.skipIf(!MYSQL_URL)(
+		"MySQL, a login that may not CREATE in an empty database: error 1142, the table, and what to do",
+		async () => {
+			await using login = await mysqlLogin();
+			await login.admin.unsafe(`GRANT SELECT, INSERT, UPDATE, DELETE ON ${login.database}.* TO ${login.account}`);
+			const { dsnFile, error } = await refusedStartUp(login.url);
+			const text = clientText(error);
+			// The first remedy it names: with CREATE on the database, the same start-up opens.
+			await login.admin.unsafe(`GRANT CREATE ON ${login.database}.* TO ${login.account}`);
+			expect({
+				message: error.message,
+				names: text.includes(login.user),
+				...shows(error, text),
+				remedied: await startUp(login.url),
+			}).toEqual({
+				message:
+					`${opening(dsnFile)} (ERR_MYSQL_SERVER_ERROR 42000 1142): SqlSessionStorage: the store's login ` +
+					"may not create table omp_session_files. Grant it CREATE on the database the connection string " +
+					`names, ${APPLY_YOURSELF}`,
+				names: true,
+				inMessage: false,
+				printed: false,
+				remedied: "opened",
+			});
+		},
+		60_000,
+	);
+
+	it.skipIf(!MYSQL_URL)(
+		"MySQL, a login that may not CREATE, on tables another login made: error 1142, the table, and what to do",
+		async () => {
+			await using login = await mysqlLogin();
+			const owner = new SQL(urlWith(MYSQL_URL ?? "", { database: login.database }));
+			try {
+				await (await SqlSessionStorage.create({ client: owner, claims: true })).drain();
+			} finally {
+				await owner.end();
+			}
+			await login.admin.unsafe(`GRANT SELECT, INSERT, UPDATE, DELETE ON ${login.database}.* TO ${login.account}`);
+			const { dsnFile, error } = await refusedStartUp(login.url);
+			const text = clientText(error);
+			expect({
+				message: error.message,
+				names: text.includes(login.user),
+				...shows(error, text),
+				// The first remedy it names: with OMP_SESSION_SQL_CREATE_TABLE=0, the same start-up opens.
+				remedied: await startUp(login.url, { OMP_SESSION_SQL_CREATE_TABLE: "0" }),
+			}).toEqual({
+				message:
+					`${opening(dsnFile)} (ERR_MYSQL_SERVER_ERROR 42000 1142): SqlSessionStorage: table omp_session_files ` +
+					"exists, but the store's login may not create it, and MySQL asks for that privilege even when the " +
+					"table exists. Open the store with createTable: false (OMP_SESSION_SQL_CREATE_TABLE=0) to use the " +
+					"tables as they are, or grant the login CREATE on the database the connection string names.",
+				names: true,
+				inMessage: false,
+				printed: false,
+				remedied: "opened",
+			});
+		},
+		60_000,
+	);
+
+	it.skipIf(!POSTGRES_URL)(
+		"PostgreSQL, a login without CREATE on the schema of a new database: SQLSTATE 42501, the tables, and what to do",
+		async () => {
+			await using login = await postgresLogin();
+			// The control on the case: PostgreSQL 15 and later give PUBLIC no CREATE on a new database's public.
+			const [rights] = (await login.owner.unsafe(
+				`SELECT has_schema_privilege('${login.role}', 'public', 'CREATE') AS can`,
+			)) as Array<{ can: boolean }>;
+			const { dsnFile, error } = await refusedStartUp(login.url);
+			const text = clientText(error);
+			// The first remedy it names: with CREATE on the schema, the same start-up opens.
+			await login.owner.unsafe(`GRANT CREATE ON SCHEMA public TO ${login.role}`);
+			expect({
+				can: rights?.can,
+				message: error.message,
+				client: text,
+				...shows(error, text),
+				remedied: await startUp(login.url),
+			}).toEqual({
+				can: false,
+				message:
+					`${opening(dsnFile)} (ERR_POSTGRES_SERVER_ERROR 42501): SqlSessionStorage: the store's login may not ` +
+					"create tables omp_session_files, omp_session_files_parts, omp_session_files_blobs, " +
+					'omp_session_files_refs and omp_session_leases in schema "public". Grant it CREATE on that schema, ' +
+					APPLY_YOURSELF,
+				client: "permission denied for schema public",
+				inMessage: false,
+				printed: false,
+				remedied: "opened",
+			});
+		},
+		60_000,
 	);
 });
 

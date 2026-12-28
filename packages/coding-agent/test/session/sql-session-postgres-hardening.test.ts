@@ -24,6 +24,7 @@ import {
 	type SqlSessionStorageClient,
 	type SqlSessionStorageResult,
 	type SqlSessionStorageTransaction,
+	StoreError,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { SQL } from "bun";
 import {
@@ -37,10 +38,15 @@ import {
 } from "./sql-session-lease-fixture";
 import { recordingClient, type SentStatement } from "./sql-statement-recorder";
 
-/** The driver's own text a refusal keeps under its cause's `driverError`, where no printer reads it; "" if none. */
+/**
+ * The driver's own text a refusal keeps where no printer reads it: under its cause's `driverError`, or, when the
+ * store itself refused, under that `StoreError`'s cause; "" if none.
+ */
 function heldDriverText(error: unknown): string {
 	const cause = error instanceof Error ? error.cause : undefined;
-	const driver = cause instanceof Error ? Reflect.get(cause, "driverError") : undefined;
+	const held = cause instanceof Error ? Reflect.get(cause, "driverError") : undefined;
+	const driver =
+		held instanceof StoreError && held.cause instanceof Error ? Reflect.get(held.cause, "driverError") : held;
 	return driver instanceof Error ? driver.message : "";
 }
 
@@ -627,15 +633,25 @@ describe.skipIf(!pgUrl)("OMP_SESSION_SQL_CREATE_TABLE on PostgreSQL", () => {
 		);
 		const refused = `${toError(error).name}: ${toError(error).message}`;
 
-		// The refusal names the server's codes (42501, insufficient_privilege); the server's sentence is the
-		// driver's, so it is only in the error the refusal holds as its cause's `driverError`, which no printer
-		// reads. A refusal that does not match shows whole.
+		// The refusal names the server's codes (42501, insufficient_privilege), the table the login may not make,
+		// and what to do; the server's sentence is the driver's, so it is only in the error the refusal holds as
+		// its cause, under the store's own error, as `driverError`, which no printer reads.
 		expect({
-			refusal: refused.endsWith("could not be opened (ERR_POSTGRES_SERVER_ERROR 42501)") ? "codes" : refused,
-			held: heldDriverText(error).includes(permissionDenied) ? permissionDenied : heldDriverText(error),
-			printed: Bun.inspect(error).includes(permissionDenied),
+			refusal: refused,
+			held: heldDriverText(error),
+			printed: Bun.inspect(error, { depth: 8 }).includes(permissionDenied),
 			made: await login.exists(PARTS_TABLE),
-		}).toEqual({ refusal: "codes", held: permissionDenied, printed: false, made: false });
+		}).toEqual({
+			refusal:
+				`SessionStorageConfigError: OMP_SESSION_SQL_DSN_FILE names ${login.dir.join("dsn")}, but the session ` +
+				"database could not be opened (ERR_POSTGRES_SERVER_ERROR 42501): SqlSessionStorage: the store's login " +
+				`may not create table ${PARTS_TABLE} in schema "public". Grant it CREATE on that schema, or apply the ` +
+				'schema in docs/session.md ("SQL session storage") yourself and open the store with createTable: false ' +
+				"(OMP_SESSION_SQL_CREATE_TABLE=0).",
+			held: permissionDenied,
+			printed: false,
+			made: false,
+		});
 	}, 60_000);
 
 	it("refuses the login, with OMP_SESSION_SQL_CREATE_TABLE=0, at the table check naming omp_session_files_parts, and sends no CREATE", async () => {

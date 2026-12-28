@@ -2645,9 +2645,9 @@ describe("session blobs in the SQL session storage", () => {
 				}).toEqual({
 					name: "SessionRenameRaceError",
 					raced: [src, dst, 5],
-					// MySQL's injected collision carries its error number alone, which is no code the message names.
+					// MySQL's injected collision carries its error number alone, and the message names that number.
 					cause: {
-						mysql: "SQL client error with no code",
+						mysql: "SQL client error 1062",
 						postgres: "SQL client error 23505",
 						sqlite: "SQL client error SQLITE_CONSTRAINT_PRIMARYKEY",
 					}[adapter],

@@ -392,6 +392,30 @@ describe("a client's error held by the store classifies as the error it holds", 
 		expect(driverText(SqlDriverError.of(unreadable))).toBe("");
 		expect(driverText(SqlDriverError.of(Object.assign(Object.create(null), { errno: "57014" })))).toBe("");
 	});
+
+	it("names a held error by its code, its SQLSTATE and MySQL's error number, in that order, each of its shape", () => {
+		const named = (fields: Record<string, unknown>): string => SqlDriverError.of(shaped(fields)).message;
+		expect({
+			mysql: named({ code: "ERR_MYSQL_SERVER_ERROR", errno: 1049, sqlState: "42000" }),
+			mysqlWithoutSqlstate: named({ code: "ERR_MYSQL_SERVER_ERROR", errno: 1040 }),
+			numberAlone: named({ errno: 1142 }),
+			postgres: named({ code: "ERR_POSTGRES_SERVER_ERROR", errno: "42501" }),
+			sqlite: named({ code: "SQLITE_BUSY", errno: 5 }),
+			negative: named({ code: "ERR_MYSQL_CONNECTION_REFUSED", errno: -111 }),
+			fraction: named({ errno: 10.5 }),
+			infinite: named({ errno: Number.POSITIVE_INFINITY }),
+		}).toEqual({
+			mysql: "SQL client error ERR_MYSQL_SERVER_ERROR 42000 1049",
+			mysqlWithoutSqlstate: "SQL client error ERR_MYSQL_SERVER_ERROR 1040",
+			numberAlone: "SQL client error 1142",
+			postgres: "SQL client error ERR_POSTGRES_SERVER_ERROR 42501",
+			// SQLite's number is the result code its code already names.
+			sqlite: "SQL client error SQLITE_BUSY",
+			negative: "SQL client error ERR_MYSQL_CONNECTION_REFUSED",
+			fraction: "SQL client error with no code",
+			infinite: "SQL client error with no code",
+		});
+	});
 });
 
 /**
@@ -510,7 +534,7 @@ describe("each exported classifier decides a held client error as it decides the
 			code: "ERR_MYSQL_SERVER_ERROR",
 			errno: 1213,
 			sqlState: "40001",
-			message: "SQL client error ERR_MYSQL_SERVER_ERROR 40001 (1 error)",
+			message: "SQL client error ERR_MYSQL_SERVER_ERROR 40001 1213 (1 error)",
 		});
 		expect(Reflect.get(held, "driverError")).toBe(client);
 		expect(driverText(held)).toBe(client.message);

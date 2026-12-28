@@ -746,7 +746,7 @@ describe("a refused open's driver text reaches no message, printed error or log 
 	const ECHO = `pooler could not connect to postgres://omp:${SENTINEL}@db.example.invalid:5432/sessions`;
 	const poolers = {
 		PostgreSQL: { url: () => refusingPostgres("28P01", ECHO), codes: "ERR_POSTGRES_SERVER_ERROR 28P01" },
-		MySQL: { url: () => refusingMysql(1045, "28000", ECHO), codes: "ERR_MYSQL_SERVER_ERROR 28000" },
+		MySQL: { url: () => refusingMysql(1045, "28000", ECHO), codes: "ERR_MYSQL_SERVER_ERROR 28000 1045" },
 	};
 
 	/** The configured store for `env`, opened on its first use. */
