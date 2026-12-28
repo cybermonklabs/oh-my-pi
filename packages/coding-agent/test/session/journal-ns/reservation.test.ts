@@ -2,6 +2,7 @@
  * Session-ID reservation, the reservation anchor and slot leases (design N1, N.3-N.4): build plan Task 4.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -17,6 +18,7 @@ import {
 	tryWithGates,
 } from "../../../src/session/journal-ns";
 import { TEST_RESERVATION_ANCHOR_ENV } from "../../../src/session/journal-ns/anchor";
+import { __setJournalNsHooksForTests } from "../../../src/session/journal-ns/hooks";
 import { __setJournalNsNativeForTests, defaultJournalNsNative } from "../../../src/session/journal-ns/native";
 import { idKeyFor } from "../../../src/session/journal-ns/reservation";
 import { acquireSlotLease, type SlotLease } from "../../../src/session/journal-ns/slots";
@@ -72,6 +74,7 @@ describe("journal-ns ID reservation and slot leases", () => {
 	});
 
 	afterEach(() => {
+		__setJournalNsHooksForTests(undefined);
 		__setJournalNsNativeForTests(undefined);
 		scratch.remove();
 	});
@@ -128,6 +131,48 @@ holdUntilFile(${JSON.stringify(release)});`);
 			expect(await holder.finish()).toBe(0);
 		}
 		expect(idRecords(testAnchor(), "one-id")).toHaveLength(1);
+	});
+
+	it("a reservation waits out another process's hold of the anchor gate and never reads a stuck gate as a held ID", async () => {
+		const anchor = testAnchor();
+		const release = path.join(scratch.root, "release");
+		// The holder keeps the anchor's gate for 1.5 s on its own clock (this process is blocked inside the reservation).
+		const brief = spawnNsChild(`
+const handle = nsNative.journalNsNative().openDirectory(${JSON.stringify(anchor)});
+say(handle.tryLockGate() ? "holding" : "not held");
+Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1500);
+handle.close();`);
+		const waited = `waited-${randomUUID()}`;
+		try {
+			expect(await brief.next()).toBe("holding");
+			const reservation = reserveSessionId(waited);
+			expect(isRefusal(reservation) ? reservation : { held: reservation.held }).toEqual({ held: true });
+			if (!isRefusal(reservation)) reservation.release();
+		} finally {
+			expect(await brief.finish()).toBe(0);
+		}
+		// A gate held past the wait is not an answer about the ID: lock-domain-unavailable, never busy.
+		__setJournalNsHooksForTests({ anchorGateWaitMs: () => 300 });
+		const stuck = spawnNsChild(`
+const handle = nsNative.journalNsNative().openDirectory(${JSON.stringify(anchor)});
+say(handle.tryLockGate() ? "holding" : "not held");
+holdUntilFile(${JSON.stringify(release)});
+handle.close();`);
+		const blocked = `blocked-${randomUUID()}`;
+		try {
+			expect(await stuck.next()).toBe("holding");
+			expect(reserveSessionId(blocked)).toMatchObject({
+				kind: "lock-domain-unavailable",
+				reason: "the reservation anchor's gate stayed held for 300 ms; the ID's state is unknown",
+			});
+		} finally {
+			fs.writeFileSync(release, "");
+			expect(await stuck.finish()).toBe(0);
+		}
+		// Control: with the gate free, the same ID reserves.
+		const control = reserveSessionId(blocked);
+		expect(isRefusal(control) ? control : { held: control.held }).toEqual({ held: true });
+		if (!isRefusal(control)) control.release();
 	});
 
 	it("same-process reuse is refcounted and handover keeps one mutation token", () => {

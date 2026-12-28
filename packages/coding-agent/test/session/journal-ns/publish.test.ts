@@ -24,7 +24,9 @@ import {
 	type SealedStage,
 	sealStage,
 	tryWithGates,
+	type Unknown,
 	updateBindingDecision,
+	withGatesRetrying,
 } from "../../../src/session/journal-ns";
 import { allocateSlot, bodyOf, type DecisionRecord } from "../../../src/session/journal-ns/decision-record";
 import { domainUnderGate } from "../../../src/session/journal-ns/gates";
@@ -51,8 +53,8 @@ function journal(sessionId: string, reservation: IdReservation): JournalIntent {
 	return { kind: "journal", sessionId, reservation, reason: "create" };
 }
 
-function published(value: PublishReceipt | NsRefusal): PublishReceipt {
-	if (isRefusal(value)) throw new Error(`not published: ${JSON.stringify(value)}`);
+function published(value: PublishReceipt | NsRefusal | Unknown): PublishReceipt {
+	if (isRefusal(value) || "kind" in value) throw new Error(`not published: ${JSON.stringify(value)}`);
 	return value;
 }
 
@@ -135,6 +137,12 @@ const fam = ns.resolveFamily(${JSON.stringify(target)}, "mutate");
 const reservation = ns.reserveSessionId(${JSON.stringify(id)});
 const bytes = ${JSON.stringify(sessionHeader(id) + message(1))};
 const stage = ns.createStage(fam);
+// Each setup step reports its refusal instead of racing with it.
+const setup = [fam, reservation, stage].find(step => ns.isRefusal(step));
+if (setup) {
+	say({ setup });
+	process.exit(0);
+}
 fs.writeSync(stage.fd, bytes);
 const sealed = ns.sealStageSync(stage);
 say("ready");
@@ -150,6 +158,7 @@ const stageFile = nsStage.stagePathOf(sealed);
 say({
 	id: ${JSON.stringify(id)},
 	kind: ns.isRefusal(result) ? result.kind : "published",
+	refusal: ns.isRefusal(result) ? result : null,
 	bytes,
 	stageBytes: fs.existsSync(stageFile) ? fs.readFileSync(stageFile, "utf8") : null,
 });
@@ -160,6 +169,8 @@ ns.releaseStage(sealed);`);
 			for (const child of children) expect(await child.next()).toBe("ready");
 			for (const child of children) child.send("go");
 			const results = (await Promise.all(children.map(child => child.next()))) as ContenderResult[];
+			// Anything but one publication and one `occupied` fails here with the whole refusal, reason included.
+			expect(results.filter(result => result.kind !== "published" && result.kind !== "occupied")).toEqual([]);
 			expect(results.map(result => result.kind).sort()).toEqual(["occupied", "published"]);
 			const winners = results.filter(result => result.kind === "published");
 			const losers = results.filter(result => result.kind === "occupied");
@@ -501,11 +512,15 @@ for (;;) {
 		const family = mutableFamily(target);
 		const reservation = reserved(id);
 		const sealed = sealedStage(family, sessionHeader(id));
+		let settled = false;
 		try {
 			expect(await watcher.next()).toBe("watching");
+			// The watcher polls the same directory gate, so this publication waits out its brief holds.
 			const receipt = published(
-				tryWithGates([family], gates =>
-					publishAbsent(gates, family, sealed, { ...journal(id, reservation), bind: "owner" }),
+				await withGatesRetrying(
+					[family],
+					gates => publishAbsent(gates, family, sealed, { ...journal(id, reservation), bind: "owner" }),
+					{ attempts: 10_000, delayMs: 1 },
 				),
 			);
 			expect(await watcher.next()).toBe("busy");
@@ -516,8 +531,11 @@ for (;;) {
 			});
 			releaseWriter(receipt.writer!);
 			expect(receipt.writer!.state).toBe("revoked");
+			settled = true;
 		} finally {
-			expect(await watcher.finish()).toBe(0);
+			// A failure above leaves the watcher polling forever: stop it so the failure is reported, not a timeout.
+			if (settled) expect(await watcher.finish()).toBe(0);
+			else await watcher.kill();
 			releaseStage(sealed);
 			reservation.release();
 		}

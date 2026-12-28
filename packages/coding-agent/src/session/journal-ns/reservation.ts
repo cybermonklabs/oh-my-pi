@@ -32,6 +32,7 @@ import {
 } from "./domain";
 import { errorCode, ioRefusal, isRefusal, JournalNsUsageError, type NsRefusal } from "./errors";
 import { pauseSync } from "./gates";
+import { journalNsHooks } from "./hooks";
 import { type FileIdentity, journalNsNative, type NsDirectoryHandle, type NsLeaseHandle } from "./native";
 
 export interface IdReservation {
@@ -41,9 +42,14 @@ export interface IdReservation {
 	release(): void;
 }
 
-/** The anchor's gate is taken without waiting; contention (a short allocation elsewhere) is retried this often. */
-const ANCHOR_GATE_ATTEMPTS = 250;
-const ANCHOR_GATE_DELAY_MS = 2;
+/**
+ * The anchor's gate is held only for a short allocation (a registry read, a log tail read, one appended record). It
+ * is polled for up to this long, with a backoff of at most `ANCHOR_GATE_MAX_DELAY_MS`. A slow disk can stretch one
+ * allocation far past a fixed number of short retries, and contention on the anchor says nothing about the ID, so it
+ * is never answered `busy` (D.4 keeps `busy` for an ID another process holds).
+ */
+const ANCHOR_GATE_WAIT_MS = 10_000;
+const ANCHOR_GATE_MAX_DELAY_MS = 25;
 
 const SAFE_ID = /^[A-Za-z0-9_-]{1,128}$/;
 
@@ -71,7 +77,7 @@ function anchorLog(anchor: ReservationAnchor, identity: FileIdentity, registry: 
 
 /**
  * Run `body` under the anchor's own directory gate, whose route must still reach the directory the handle opened.
- * Contention is retried briefly, then `busy`.
+ * Contention is waited out for up to `ANCHOR_GATE_WAIT_MS`; a gate held past that is `lock-domain-unavailable`.
  */
 function withAnchorGate<T>(anchor: ReservationAnchor, body: (identity: FileIdentity) => T | NsRefusal): T | NsRefusal {
 	const native = journalNsNative();
@@ -83,16 +89,24 @@ function withAnchorGate<T>(anchor: ReservationAnchor, body: (identity: FileIdent
 		return ioRefusal(anchor.path, error);
 	}
 	try {
-		let acquired = false;
-		for (let attempt = 0; attempt < ANCHOR_GATE_ATTEMPTS && !acquired; attempt++) {
-			if (attempt > 0) pauseSync(ANCHOR_GATE_DELAY_MS);
+		const waitMs = journalNsHooks().anchorGateWaitMs?.() ?? ANCHOR_GATE_WAIT_MS;
+		const deadline = performance.now() + waitMs;
+		let delay = 1;
+		for (;;) {
+			let acquired: boolean;
 			try {
 				acquired = handle.tryLockGate();
 			} catch (error) {
 				return gatePrimitiveRefusal(anchor.path, error);
 			}
+			if (acquired) break;
+			if (performance.now() >= deadline) {
+				const reason = `the reservation anchor's gate stayed held for ${waitMs} ms; the ID's state is unknown`;
+				return unavailable(anchor.path, reason);
+			}
+			pauseSync(delay);
+			delay = Math.min(delay * 2, ANCHOR_GATE_MAX_DELAY_MS);
 		}
-		if (!acquired) return { kind: "busy", path: anchor.path };
 		const identity = { volume: handle.volume, fileId: handle.fileId };
 		const routed = anchorIdentity(anchor);
 		if (isRefusal(routed)) return routed;

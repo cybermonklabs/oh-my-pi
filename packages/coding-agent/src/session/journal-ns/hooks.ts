@@ -15,6 +15,8 @@ export interface JournalNsHooks {
 	afterRename?(path: string): void;
 	/** After `updateBindingDecision` commits, before it returns to its caller. */
 	afterDecisionCommit?(path: string): void;
+	/** The longest wait for the reservation anchor's gate, in milliseconds (a test shortens it). */
+	anchorGateWaitMs?(): number;
 }
 
 let current: JournalNsHooks = {};
