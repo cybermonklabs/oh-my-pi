@@ -10,10 +10,14 @@
  * the test holds, in the one transaction whose COMMIT the test holds (a transaction-local setting, set just before
  * that COMMIT, arms the trigger), so no other write of the table waits for the test's lock. MySQL and MariaDB have
  * no deferred trigger: there the server keeps the transaction open, with its locks, after the store hears that its
- * COMMIT answer was lost, and commits it when the hold ends. Each case runs
- * with the server's lock wait defaults, and with a 2 s default (a deployment's `lock_timeout` or
- * `innodb_lock_wait_timeout`), shorter than the held COMMIT. With the server's defaults, the store's removal of the
- * write's staging parts also waits for the held transaction, with no bound of its own.
+ * COMMIT answer was lost, and commits it when the hold ends.
+ *
+ * A held COMMIT that outlasts the store's bound runs with the server's lock wait defaults, and with a 2 s default
+ * (a deployment's `lock_timeout` or `innodb_lock_wait_timeout`), shorter than the held COMMIT. A held COMMIT that
+ * ends within the bound runs with the 2 s default alone. With the server's defaults, the store's removal of the
+ * write's staging parts, after the lost answer, waits for the held transaction with no bound of its own: the batch
+ * would then settle as the server settled it without the store's wait for that transaction, and the row would not
+ * show that wait works.
  *
  * The batch's own write is the one held: a rewrite of the session's row, which the session's first write made in
  * the batch's opening. The session's first write, the insert of its row, is held in rows of its own: the store waits
@@ -631,31 +635,65 @@ async function deadCommit(
 for (const { adapter, url } of LEASE_BACKENDS) {
 	if (adapter === "sqlite") continue;
 	describe.skipIf(!url)(`an atomic batch whose COMMIT answer is lost while the server runs it (${adapter})`, () => {
-		for (const lockWait of ["short", "default"] as const) {
-			it(
-				`settles as the server settled it, with no read before the COMMIT ended (${lockWait} lock waits)`,
-				async () => {
-					// If this regresses, the store reads the session back while the lost transaction still holds its
-					// COMMIT, finds none of the batch, and fails the batch; the batch then lands, and the next recovery
-					// takes its records in: the API reported a failure for a batch that is stored.
-					const run = await deadCommit(adapter, url ?? "", lockWait, HELD_MS);
-					expect(run).toEqual({
-						batch: "resolved",
-						settledWhileHeld: false,
-						settledWithin: "the store's bound",
-						readsWhileHeld: [],
-						storedWhileHeld: "none",
-						storedAfter: "all",
-						inMemory: "all",
-						nextWrite: "resolved",
-						inMemoryAfterNextWrite: "all",
-						storedAfterNextWrite: "all",
-						reported: [],
-					});
-				},
-				TIMEOUT,
-			);
+		// A COMMIT that ends within the store's bound: with the short lock waits alone (see the header).
+		it(
+			"settles as the server settled it, with no read before the COMMIT ended (short lock waits)",
+			async () => {
+				// If this regresses, the store reads the session back while the lost transaction still holds its
+				// COMMIT, finds none of the batch, and fails the batch; the batch then lands, and the next recovery
+				// takes its records in: the API reported a failure for a batch that is stored.
+				const run = await deadCommit(adapter, url ?? "", "short", HELD_MS);
+				expect(run).toEqual({
+					batch: "resolved",
+					settledWhileHeld: false,
+					settledWithin: "the store's bound",
+					readsWhileHeld: [],
+					storedWhileHeld: "none",
+					storedAfter: "all",
+					inMemory: "all",
+					nextWrite: "resolved",
+					inMemoryAfterNextWrite: "all",
+					storedAfterNextWrite: "all",
+					reported: [],
+				});
+			},
+			TIMEOUT,
+		);
 
+		it(
+			"settles a lost COMMIT of the session's first write as the server settled it, with no read before it ended (short lock waits)",
+			async () => {
+				// If this regresses, the store's wait for the lost transaction does not see the row that transaction
+				// inserted, so it reads the session back while the insert's COMMIT is still held, finds no row, and
+				// fails the write that then lands; the batch fails with it.
+				const run = await deadCommit(adapter, url ?? "", "short", HELD_MS, { target: "create" });
+				expect({
+					batch: run.batch,
+					settledWhileHeld: run.settledWhileHeld,
+					readsWhileHeld: run.readsWhileHeld,
+					created: run.created,
+					inMemory: run.inMemory,
+					nextWrite: run.nextWrite,
+					inMemoryAfterNextWrite: run.inMemoryAfterNextWrite,
+					storedAfterNextWrite: run.storedAfterNextWrite,
+					reported: run.reported,
+				}).toEqual({
+					batch: "resolved",
+					settledWhileHeld: false,
+					readsWhileHeld: [],
+					created: { whileHeld: "none", after: "all" },
+					inMemory: "all",
+					nextWrite: "resolved",
+					inMemoryAfterNextWrite: "all",
+					storedAfterNextWrite: "all",
+					reported: [],
+				});
+			},
+			TIMEOUT,
+		);
+
+		// A COMMIT that outlasts the store's bound: with the server's lock waits, and with the short ones.
+		for (const lockWait of ["short", "default"] as const) {
 			it(
 				`fails as indeterminate within the store's bound, and never takes the batch in, when the COMMIT outlasts it (${lockWait} lock waits)`,
 				async () => {
@@ -675,38 +713,6 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 						inMemoryAfterNextWrite: "none",
 						storedAfterNextWrite: "none",
 						reported: ["SessionWriteOutcomeUnknownError"],
-					});
-				},
-				TIMEOUT,
-			);
-
-			it(
-				`settles a lost COMMIT of the session's first write as the server settled it, with no read before it ended (${lockWait} lock waits)`,
-				async () => {
-					// If this regresses, the store's wait for the lost transaction does not see the row that transaction
-					// inserted, so it reads the session back while the insert's COMMIT is still held, finds no row, and
-					// fails the write that then lands; the batch fails with it.
-					const run = await deadCommit(adapter, url ?? "", lockWait, HELD_MS, { target: "create" });
-					expect({
-						batch: run.batch,
-						settledWhileHeld: run.settledWhileHeld,
-						readsWhileHeld: run.readsWhileHeld,
-						created: run.created,
-						inMemory: run.inMemory,
-						nextWrite: run.nextWrite,
-						inMemoryAfterNextWrite: run.inMemoryAfterNextWrite,
-						storedAfterNextWrite: run.storedAfterNextWrite,
-						reported: run.reported,
-					}).toEqual({
-						batch: "resolved",
-						settledWhileHeld: false,
-						readsWhileHeld: [],
-						created: { whileHeld: "none", after: "all" },
-						inMemory: "all",
-						nextWrite: "resolved",
-						inMemoryAfterNextWrite: "all",
-						storedAfterNextWrite: "all",
-						reported: [],
 					});
 				},
 				TIMEOUT,
