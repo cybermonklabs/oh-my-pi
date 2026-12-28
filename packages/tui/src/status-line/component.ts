@@ -22,7 +22,7 @@ import {
 	visibleWidth,
 } from "../index";
 import { adjustHsv, formatNumber, getProjectDir, hexToRgb, logger, rgbToHex } from "@oh-my-pi/pi-utils";
-import { historyStillLoading, NO_USAGE_STATISTICS } from "./host";
+import { NO_USAGE_STATISTICS, readSessionHistory } from "./host";
 import type {
 	ActiveRepoContext,
 	StatusAccountIdentity as OAuthAccountIdentity,
@@ -442,6 +442,8 @@ interface ContextUsageMemo {
 	systemPromptRef: readonly string[] | undefined;
 	toolsRef: readonly any[] | undefined;
 	skillsRef: readonly any[] | undefined;
+	/** The session could not answer (its history is being read whole): the answer stood in, and is read again. */
+	standIn: boolean;
 }
 
 /**
@@ -2648,6 +2650,7 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 		const cache = this.#contextUsageCache;
 		if (
 			cache &&
+			!cache.standIn &&
 			cache.messagesRef === messages &&
 			cache.length === length &&
 			cache.lastFingerprint === lastFingerprint &&
@@ -2664,7 +2667,19 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 			return { usedTokens: cache.usedTokens, contextWindow: cache.contextWindow };
 		}
 
-		const usage = typeof this.session.getContextUsage === "function" ? this.session.getContextUsage() : undefined;
+		// Every render's read of what the session's history answers goes through readSessionHistory (status-line/host).
+		let answered = false;
+		const usage = readSessionHistory(
+			this.session.sessionManager,
+			"context",
+			() => {
+				const read =
+					typeof this.session.getContextUsage === "function" ? this.session.getContextUsage() : undefined;
+				answered = true;
+				return read;
+			},
+			undefined,
+		);
 		const usedTokens = usage?.tokens ?? 0;
 		const contextWindow = usage?.contextWindow ?? modelContextWindow;
 		this.#contextUsageCache = {
@@ -2683,6 +2698,7 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 			systemPromptRef: systemPrompt,
 			toolsRef: tools,
 			skillsRef: skills,
+			standIn: !answered,
 		};
 		return { usedTokens, contextWindow };
 	}
@@ -2702,7 +2718,13 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 		this.refreshUsageInBackground();
 
 		// Get usage statistics
-		const aggregateUsageStats = this.session.sessionManager?.getUsageStatistics() ?? NO_USAGE_STATISTICS;
+		const sessionManager = this.session.sessionManager;
+		const aggregateUsageStats = readSessionHistory(
+			sessionManager,
+			"usage",
+			() => sessionManager?.getUsageStatistics() ?? NO_USAGE_STATISTICS,
+			NO_USAGE_STATISTICS,
+		);
 		const usageStats = {
 			...aggregateUsageStats,
 			tokensPerSecond: this.#getTokensPerSecond(),
@@ -2750,7 +2772,12 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 		const turnElapsedMs = this.getTurnElapsedMs();
 		const promptCache =
 			settings.leftSegments.includes("cache") || settings.rightSegments.includes("cache")
-				? this.session.getPromptCacheStatus?.(nowMs, breakdown.usedTokens)
+				? readSessionHistory(
+						sessionManager,
+						"prompt cache",
+						() => this.session.getPromptCacheStatus?.(nowMs, breakdown.usedTokens),
+						undefined,
+					)
 				: undefined;
 		this.#syncPromptCacheTimer(promptCache, nowMs);
 		return {
@@ -3071,35 +3098,7 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 		return 0;
 	}
 
-	/**
-	 * The line for `layout`, and what every entry point of this bar builds through. A session a resume read from
-	 * its newest compaction on answers a segment's read from its resume record; while such a session is read whole
-	 * again, because a declaration bound or a reducer's setting changed since that record was built, the read
-	 * throws. A render is not a caller that can wait for it, and an uncaught error of a render reaches the process,
-	 * which treats it as fatal: the bar shows the line it last built, or none, until the read answers again.
-	 */
 	#buildStatusLine(width: number, layout: StatusLineLayout = "box", previewTitle?: string): CachedStatusLine {
-		try {
-			return this.#buildStatusLineNow(width, layout, previewTitle);
-		} catch (error) {
-			if (!historyStillLoading(this.session.sessionManager, error)) throw error;
-			const shown = this.#statusLineRenderCache[layout];
-			return (
-				shown ?? {
-					content: "",
-					dimmedContent: "",
-					width: 0,
-					availableWidth: width,
-					renderRevision: this.#renderRevision,
-					inputRevision: this.#statusLineInputRevision,
-					previewTitle,
-					externalInputs: this.#externalInputsProbe,
-				}
-			);
-		}
-	}
-
-	#buildStatusLineNow(width: number, layout: StatusLineLayout, previewTitle?: string): CachedStatusLine {
 		const effectiveSettings = this.#resolveSettings();
 		const externalInputs = this.#externalInputsProbe;
 		this.#readStatusLineExternalInputs(externalInputs);

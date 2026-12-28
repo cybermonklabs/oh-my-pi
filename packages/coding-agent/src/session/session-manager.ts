@@ -8306,6 +8306,8 @@ export class SessionManager {
 		let loaded: LoadedTranscript | undefined;
 		let headerCwd: string | undefined;
 		let headerCwdEnterable = false;
+		let reprobed: SetSessionFileOptions["opened"];
+		let recordedCwd: string | undefined;
 		try {
 			const refreshWithRead = readsRefreshing(this.#storage);
 			// An earlier probe is only a strategy hint; the refreshing visit below must read the current bytes.
@@ -8379,69 +8381,78 @@ export class SessionManager {
 					preloaded,
 					refresh: refreshWithRead,
 				}));
-			if (loaded.invalidHeader) {
-				throw new Error(
-					`Cannot resume session "${resolvedSessionFile}": the session header is missing or malformed. The file was not modified.`,
-				);
-			}
-			if (options?.expectedSessionId !== undefined && loaded.header?.id !== options.expectedSessionId) {
-				throw new Error(`Session ${options.expectedSessionId} no longer holds journal "${resolvedSessionFile}".`);
-			}
-			// Every await of the load runs before the new file is set, so the file, the id and the entries change in
-			// one step: a write in between would claim the session left's id at the new file's path. The load itself
-			// migrates the entries, applies their prune and patch records, and gives the blobs they name their
-			// reference rows (see #loadTranscript).
-			// Another writer can replace the transcript between `open`'s header probe and this load, which reads it
-			// again: the workspace then comes from the header loaded here (#openWorkspace, set with the new file
-			// below), so whether its cwd can be entered is read even when that cwd is this manager's.
-			const opened = options?.opened;
-			const reprobed = opened && loaded.header?.cwd !== opened.probedCwd ? opened : undefined;
-			const recordedCwd = loaded.header?.cwd;
-			if (recordedCwd) {
-				headerCwd = path.resolve(recordedCwd);
+			// The checks below judge the transcript the switch adopts, and they judge every read of it: a cut whose
+			// record the last of them refuses is read whole again, and the switch goes back to the first check with
+			// that read. Its header is checked, its workspace is chosen from it, the writes made while it was read
+			// land, and an exclusive stop met meanwhile refuses the switch, as for the first read: another writer can
+			// replace the transcript, and the session left can stop, during the second read as during the first. A
+			// whole read holds every entry, which no record can refuse, so the checks run twice at most.
+			for (;;) {
+				if (loaded.invalidHeader) {
+					throw new Error(
+						`Cannot resume session "${resolvedSessionFile}": the session header is missing or malformed. The file was not modified.`,
+					);
+				}
+				if (options?.expectedSessionId !== undefined && loaded.header?.id !== options.expectedSessionId) {
+					throw new Error(
+						`Session ${options.expectedSessionId} no longer holds journal "${resolvedSessionFile}".`,
+					);
+				}
+				// Every await of the load runs before the new file is set, so the file, the id and the entries change in
+				// one step: a write in between would claim the session left's id at the new file's path. The load itself
+				// migrates the entries, applies their prune and patch records, and gives the blobs they name their
+				// reference rows (see #loadTranscript).
+				// Another writer can replace the transcript between `open`'s header probe and this load, which reads it
+				// again: the workspace then comes from the header loaded here (#openWorkspace, set with the new file
+				// below), so whether its cwd can be entered is read even when that cwd is this manager's.
+				const opened = options?.opened;
+				reprobed = opened && loaded.header?.cwd !== opened.probedCwd ? opened : undefined;
+				recordedCwd = loaded.header?.cwd;
+				headerCwd = recordedCwd ? path.resolve(recordedCwd) : undefined;
 				headerCwdEnterable =
+					headerCwd !== undefined &&
 					(reprobed !== undefined || headerCwd !== path.resolve(this.#cwd)) &&
 					(await directoryIsEnterable(headerCwd));
-			}
-			// A write while the switch loaded went to the session left, or to the sibling a move off it made: let it
-			// land there, and a recovery it started finish, before the new file is set, as the drain above did for the
-			// writes before. A follow is not waited for: one that moves now is recorded (#activeSwitch), and once the
-			// new file is set it moves nothing (#switchedSince). Bound: GAP_DRAIN_PASSES drains. A write's bytes go to
-			// the writer of the file it was made at when it is made (#appendToCurrentSessionFile), so a write after the
-			// last drain still lands in the session left; only its confirmation is not waited for.
-			for (
-				let pass = 0;
-				pass < GAP_DRAIN_PASSES &&
-				(this.#diskTail !== drainedTail ||
-					this.#queuedConflictRecovery ||
-					this.#pendingWholeRewrite ||
-					this.#pendingAppendConfirmations.size > 0);
-				pass++
-			) {
-				await this.#pendingWholeRewrite;
-				await this.#drainWrites();
-				for (let wait = 0; this.#queuedConflictRecovery && wait <= MAX_WRITE_CONFLICT_RECOVERIES; wait++) {
-					await this.#queuedConflictRecovery;
+				// A write while the switch loaded went to the session left, or to the sibling a move off it made: let it
+				// land there, and a recovery it started finish, before the new file is set, as the drain above did for
+				// the writes before. A follow is not waited for: one that moves now is recorded (#activeSwitch), and once
+				// the new file is set it moves nothing (#switchedSince). Bound: GAP_DRAIN_PASSES drains. A write's bytes go
+				// to the writer of the file it was made at when it is made (#appendToCurrentSessionFile), so a write after
+				// the last drain still lands in the session left; only its confirmation is not waited for.
+				for (
+					let pass = 0;
+					pass < GAP_DRAIN_PASSES &&
+					(this.#diskTail !== drainedTail ||
+						this.#queuedConflictRecovery ||
+						this.#pendingWholeRewrite ||
+						this.#pendingAppendConfirmations.size > 0);
+					pass++
+				) {
+					await this.#pendingWholeRewrite;
+					await this.#drainWrites();
+					for (let wait = 0; this.#queuedConflictRecovery && wait <= MAX_WRITE_CONFLICT_RECOVERIES; wait++) {
+						await this.#queuedConflictRecovery;
+					}
+					drainedTail = this.#diskTail;
 				}
-				drainedTail = this.#diskTail;
-			}
-			// A write in the session left that the gap drains were the first to see refused can stop the session too.
-			if (this.#exclusiveStop) await this.#refuseSwitchAfterStop(this.#exclusiveStop);
-			// The workspace probe and the drains above await, and a declaration bound or a reducer's setting changed
-			// while they ran leaves a record this build refuses. Read the session whole here, where this manager still
-			// holds the session it had and every reader of it reads that one: a refused cut adopted first is what each
-			// scheduled reader (a status line's render) meets until a load after the adoption finishes, and a read of
-			// it throws where no caller can catch it.
-			if (options?.admit === true && loaded.history) {
-				const refusal = admissionRefusal(loaded);
-				if (refusal) {
-					SessionManager.historyFallbacks[refusal] = (SessionManager.historyFallbacks[refusal] ?? 0) + 1;
-					loaded.coldStore?.close();
-					loaded = await this.#loadTranscript(resolvedSessionFile, {
-						throwIfMissing: options?.throwIfMissing,
-						refresh: refreshWithRead,
-					});
-				}
+				// A write in the session left that the gap drains were the first to see refused can stop the session too.
+				if (this.#exclusiveStop) await this.#refuseSwitchAfterStop(this.#exclusiveStop);
+				// The workspace probe and the drains above await, and a declaration bound or a reducer's setting changed
+				// while they ran leaves a record this build refuses. Read the session whole here, where this manager
+				// still holds the session it had and every reader of it reads that one: a refused cut adopted first is
+				// what each scheduled reader (a status line's render) meets until a load after the adoption finishes,
+				// and a read of it throws where no caller can catch it. No await separates this check from the adoption
+				// below once it passes.
+				const refusal = options?.admit === true && loaded.history ? admissionRefusal(loaded) : undefined;
+				if (!refusal) break;
+				SessionManager.historyFallbacks[refusal] = (SessionManager.historyFallbacks[refusal] ?? 0) + 1;
+				const refused = loaded;
+				loaded = undefined;
+				refused.coldStore?.close();
+				loaded = await this.#loadTranscript(resolvedSessionFile, {
+					throwIfMissing: options?.throwIfMissing,
+					refresh: refreshWithRead,
+				});
 			}
 			// A writer a write opened since then is the session left's too: its appends go there.
 			if (this.#writer) this.#closeWriterEventually();
@@ -8679,17 +8690,24 @@ export class SessionManager {
 			return undefined;
 		}
 		if (!head || head.header.version !== CURRENT_SESSION_VERSION) return undefined;
-		const { header, titleSlot } = head;
-		let tail = await retryRacedRead(() => this.#readTranscriptTail(filePath, header, titleSlot));
+		let used = head;
+		let tail = await retryRacedRead(() => this.#readTranscriptTail(filePath, used.header, used.titleSlot));
 		if (tail && failClosed && probed) {
 			// A path removed or unreadable since: the full load applies the missing-file rules.
 			const stored = await readSessionHead(filePath, storage, tail.size).catch(() => undefined);
 			if (!stored || stored.header.version !== CURRENT_SESSION_VERSION) return undefined;
 			if (!Bun.deepEquals(stored, probed, true)) {
+				used = stored;
 				tail = await retryRacedRead(() => this.#readTranscriptTail(filePath, stored.header, stored.titleSlot));
 			}
 		}
 		if (!tail) return undefined;
+		// The head and the suffix are one revision of the file only if the head stored once the suffix was read is the
+		// one the suffix was read under: a file replaced between the reads, even at the same size and header id, can
+		// hold another cwd and other entries. A head that differs reads the session whole, one read, which the caller
+		// checks as it checks every read.
+		const after = await readSessionHead(filePath, storage, tail.size).catch(() => undefined);
+		if (!after || !Bun.deepEquals(after, used, true)) return undefined;
 		const loaded = await this.#streamTranscript(filePath, {}, undefined, tail);
 		if (!loaded?.header || loaded.migrated || loaded.sanitized) {
 			loaded?.coldStore?.close();

@@ -98,9 +98,21 @@ export interface StatusLineSession {
 		/**
 		 * False while a session a resume read from its newest compaction on has not read the entries before that
 		 * cut: the reads of such a session are answered from its resume record, and a record this build refuses
-		 * leaves them with nothing to answer from until the session is read whole ({@link readUsageStatistics}).
+		 * leaves them with nothing to answer from until the session is read whole ({@link readSessionHistory}).
 		 */
 		isHistoryLoaded?(): boolean;
+		/**
+		 * The journal the manager holds: kept through a move, a rename and a reload, new for any other session, even a
+		 * copy under the same header id. With {@link readRevision} and {@link bodyRevision}, what an answer of
+		 * {@link readSessionHistory} is kept by.
+		 */
+		getJournal?(): object;
+		/** Bumped each time the entries are replaced by entries read in whole (a new cut read at the same path too). */
+		readonly readRevision?: number;
+		/** Bumped when entries change in place. */
+		readonly bodyRevision?: number;
+		/** The active branch's leaf, which context use and the prompt cache answer for. */
+		getLeafId?(): string | null;
 	};
 	modelRegistry: {
 		isUsingSubscription(model: Model): boolean;
@@ -136,7 +148,10 @@ export interface FooterSession {
 	 * entry in the session, so compaction does not reset the counters, and it
 	 * folds in usage carried by completed `task` tool results.
 	 */
-	sessionManager: Pick<StatusLineSession["sessionManager"], "getUsageStatistics" | "isHistoryLoaded">;
+	sessionManager: Pick<
+		StatusLineSession["sessionManager"],
+		"getUsageStatistics" | "isHistoryLoaded" | "getJournal" | "readRevision" | "bodyRevision" | "getLeafId"
+	>;
 }
 
 /** What a session manager's usage read answers with. */
@@ -158,12 +173,11 @@ export const NO_USAGE_STATISTICS: SessionUsageStatistics = {
 
 /**
  * Whether `error` is a read of a session that has not read the entries before its newest compaction's cut, made
- * while the session is still reading them: the reads of such a session are answered from its resume record, and a
- * record this build refuses leaves them with nothing to answer from until the whole read lands. A renderer shows
- * what it last showed in that case; every other failure, and any failure of a session that holds every entry, is
- * the caller's and is thrown.
+ * while the session is still without them: the reads of such a session are answered from its resume record, and a
+ * record this build refuses leaves them with nothing to answer from until the whole read lands. Every other failure,
+ * and any failure of a session that holds every entry, is the caller's ({@link readSessionHistory}).
  */
-export function historyStillLoading(
+function historyStillLoading(
 	sessionManager: Pick<StatusLineSession["sessionManager"], "isHistoryLoaded">,
 	error: unknown,
 ): boolean {
@@ -172,6 +186,71 @@ export function historyStillLoading(
 		error.name === "SessionHistoryNotLoadedError" &&
 		sessionManager.isHistoryLoaded?.() === false
 	);
+}
+
+/** What a render shows of a session's history: each is read through {@link readSessionHistory}. */
+export type SessionHistoryRead = "usage" | "context" | "prompt cache";
+
+/** What a session's journal last answered a render for one read, with the state of the entries it answered for. */
+interface HistoryAnswer {
+	state: string;
+	answer: unknown;
+}
+
+/** The last answer of each journal, by read. */
+const lastHistoryAnswers = new WeakMap<object, Map<SessionHistoryRead, HistoryAnswer>>();
+
+/** What {@link readSessionHistory} reads of a session manager: whether history is loaded, and what keeps an answer. */
+type HistoryIdentity = Pick<
+	StatusLineSession["sessionManager"],
+	"isHistoryLoaded" | "getJournal" | "readRevision" | "bodyRevision" | "getLeafId"
+>;
+
+/**
+ * The entries an answer of `what` was read from: the read and body revisions of the journal, and for context use and
+ * the prompt cache the active branch's leaf. Undefined when the manager names no journal or revision, as a session
+ * adapter may not: such an answer is kept by nothing, and no other answer stands in for it.
+ */
+function historyState(sessionManager: HistoryIdentity, what: SessionHistoryRead): string | undefined {
+	const { readRevision, bodyRevision } = sessionManager;
+	if (readRevision === undefined || bodyRevision === undefined) return undefined;
+	const leaf = what === "usage" ? "" : `:${sessionManager.getLeafId?.() ?? "root"}`;
+	return `${readRevision}:${bodyRevision}${leaf}`;
+}
+
+/**
+ * The one way a status-line, footer or preview render reads what a session's history answers (its usage totals, its
+ * context use, its prompt cache): every such path calls its reader as `read`, here. A session a resume read from its
+ * newest compaction on answers these reads from its resume record, and a record this build refuses (a declaration
+ * bound, or a reducer's setting changed, since the record was built) answers nothing until the session is read whole:
+ * the read throws. A render is not a caller that can wait for that, and an uncaught error of a render reaches the
+ * process, which treats it as fatal. So while the session is without its history ({@link historyStillLoading}), the
+ * render gets what this read last answered for the same journal at the same read and body revisions (and, for context
+ * use and the prompt cache, the same branch), or `none`: a copy under the same header id is another journal, and a
+ * new cut read at the same path is another read revision. Every other failure is thrown.
+ */
+export function readSessionHistory<T>(
+	sessionManager: HistoryIdentity | undefined,
+	what: SessionHistoryRead,
+	read: () => T,
+	none: T,
+): T {
+	const journal = sessionManager?.getJournal?.();
+	try {
+		const answer = read();
+		const state = sessionManager && historyState(sessionManager, what);
+		if (journal && state !== undefined) {
+			let answers = lastHistoryAnswers.get(journal);
+			if (!answers) lastHistoryAnswers.set(journal, (answers = new Map()));
+			answers.set(what, { state, answer });
+		}
+		return answer;
+	} catch (error) {
+		if (!sessionManager || !historyStillLoading(sessionManager, error)) throw error;
+		const last = journal ? lastHistoryAnswers.get(journal)?.get(what) : undefined;
+		const state = historyState(sessionManager, what);
+		return last && state !== undefined && last.state === state ? (last.answer as T) : none;
+	}
 }
 
 /**
