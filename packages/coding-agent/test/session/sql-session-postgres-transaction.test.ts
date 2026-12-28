@@ -2280,36 +2280,23 @@ const OPERATIONS = {
 			[/^DELETE FROM "public"\.omp_session_files_blobs WHERE sha256 IN /, "write"],
 		],
 	},
-	referencesComplete: {
+	blobParts: {
 		async drive(fake) {
-			expect(await (await claiming(fake)).blobTier.referencesComplete?.()).toBe(false);
-		},
-		sites: [[/^SELECT sha256, path FROM "public"\.omp_session_files_refs WHERE path IN /, "read"]],
-	},
-	markReferencesComplete: {
-		async drive(fake) {
-			await (await claiming(fake)).blobTier.markReferencesComplete?.();
-		},
-		sites: [[INSERT_REF, "write"]],
-	},
-	backfillReferences: {
-		async drive(fake) {
-			fake.server.blobs.set(ICON_HASH, { content: ICON, byteLen: ICON.byteLength });
-			await (await claiming(fake)).blobTier.backfillReferences?.(FILE, [ICON_HASH]);
-		},
-		sites: [
-			[LOCK_BLOBS_SHARED, "write"],
-			[INSERT_REF, "write"],
-		],
-	},
-	referenced: {
-		async drive(fake) {
-			fake.server.refs.push({ path: FILE, sha256: ICON_HASH });
-			expect(await (await claiming(fake)).blobTier.referenced?.([ICON_HASH, IMAGE_HASH])).toEqual(
-				new Set([ICON_HASH]),
+			// A parted blob of the icon, whose row lists one part, the image, whose row holds it whole.
+			const list = new TextEncoder().encode(IMAGE_HASH);
+			fake.server.blobs
+				.set(ICON_HASH, { content: list, byteLen: list.byteLength + 1 })
+				.set(IMAGE_HASH, { content: IMAGE, byteLen: IMAGE.byteLength });
+			expect(await (await claiming(fake)).blobTier.blobParts?.([ICON_HASH, IMAGE_HASH])).toEqual(
+				new Map([[ICON_HASH, [IMAGE_HASH]]]),
 			);
 		},
-		sites: [[REFERENCED, "read"]],
+		sites: [
+			[
+				/^SELECT sha256, content, byte_len FROM "public"\.omp_session_files_blobs WHERE sha256 IN .* AND byte_len <> /,
+				"read",
+			],
+		],
 	},
 	claim: {
 		async drive(fake) {

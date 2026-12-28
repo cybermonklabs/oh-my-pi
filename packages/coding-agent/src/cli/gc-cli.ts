@@ -28,7 +28,7 @@ import {
 import { Settings } from "../config/settings";
 import type { Setting } from "../config/registry";
 
-import { BLOB_HASH_RE, BLOB_STAGING_RE, blobStagingPath, type SessionBlobSweep } from "../session/blob-store";
+import { BLOB_STAGING_RE, blobStagingPath, type SessionBlobSweep, type SessionBlobTier } from "../session/blob-store";
 import { listSessionsReadOnly, type SessionInfo, type SessionStatus } from "../session/session-listing";
 import { parseTerminalBreadcrumb } from "../session/session-paths";
 import { sessionArtifactsPath, sqliteNumber } from "../session/session-db-purge";
@@ -45,7 +45,7 @@ import {
 	restoreArchivedSessionLocked,
 } from "../session/session-archive";
 import { codeOf, statIfPresent, withGcLock } from "../session/gc-lock";
-import { readSessionHeaderId, transcriptByteChunks } from "../session/session-loader";
+import { collectBlobRefHashes, readSessionHeaderId, transcriptByteChunks } from "../session/session-loader";
 import {
 	FileSessionStorage,
 	retryRacedRead,
@@ -83,7 +83,8 @@ import { applyStrip, planStrip, type StripPlan } from "./gc-strip";
 import { createProgressTracker, type ProgressOutput, type ProgressTracker } from "./progress-reporter";
 
 const BLOB_FILE_RE = /^([a-f0-9]{64})(?:\.[A-Za-z0-9][A-Za-z0-9._-]{0,31})?$/;
-const BLOB_REF_RE = /\bblob:sha256:([a-f0-9]{64})\b/gi;
+/** A blob reference spelled out in a line's raw text; see {@link collectBlobHashesFromText}. */
+const SPELLED_BLOB_REF_RE = /\bblob:sha256:([a-f0-9]{64})\b/gi;
 const JSONL_GLOB = new Bun.Glob("**/*.jsonl");
 /** Top-level transcripts: `<sessionsRoot>/<cwd>/<id>.jsonl`. */
 const TRANSCRIPT_GLOB = new Bun.Glob("*/*.jsonl");
@@ -122,11 +123,6 @@ export interface GcCommandFlags {
 	json?: boolean;
 	agentDir?: string;
 	blobs?: boolean;
-	/**
-	 * With the blob phase under SQL session storage: write the references of every stored transcript's
-	 * blobs, then the mark that later sweeps take the blobs stored sessions name from the references.
-	 */
-	backfillRefs?: boolean;
 	archive?: boolean;
 	wal?: boolean;
 	stale?: boolean;
@@ -160,13 +156,6 @@ export interface BlobGcResult {
 	errors: string[];
 	/** Under SQL session storage: the blob table's rows no session names (see `SessionBlobTier.sweep`). */
 	table?: SessionBlobSweep;
-	/**
-	 * Set under SQL session storage when the blobs stored sessions name came from the references table, whose
-	 * mark a full backfill wrote, and no stored transcript was read.
-	 */
-	fromReferences?: true;
-	/** `--backfill-refs`: the stored sessions whose blob references it wrote, and whether it wrote the mark. */
-	backfill?: { sessions: number; marked: boolean };
 }
 
 export interface ArchiveGcResult {
@@ -337,8 +326,6 @@ interface ResolvedGcOptions {
 	json: boolean;
 	agentDir: string;
 	runBlobs: boolean;
-	/** `--backfill-refs`: see {@link GcCommandFlags.backfillRefs}. */
-	backfillRefs: boolean;
 	runArchive: boolean;
 	runWal: boolean;
 	runStale: boolean;
@@ -419,7 +406,6 @@ async function resolveOptions({
 		agentDir,
 		restoreTarget,
 		runBlobs: selected ? flags.blobs === true : read(cfgGcBlobs),
-		backfillRefs: flags.backfillRefs === true,
 		runArchive: selected ? flags.archive === true : read(cfgGcArchive),
 		runWal: selected ? flags.wal === true : read(cfgGcWal),
 		runStale: selected ? flags.stale === true : read(cfgGcStale),
@@ -606,14 +592,27 @@ async function sessionTreeCensus(
 	}
 }
 
+/**
+ * Add to `hashes` every blob `text`, one transcript line, references, read two ways, so gc keeps the union:
+ * - as the session loader reads it ({@link collectBlobRefHashes}), after its JSON is decoded, so a reference whose
+ *   characters are escaped (`blob\u003asha256:…`) counts;
+ * - as its raw text spells it, in any case and anywhere: in prose, and in a line that does not parse (a torn write, a
+ *   damaged backup or archive), which the loader cannot read.
+ * The second only keeps more. A line with neither `sha256` nor a `\u` escape names no blob either way.
+ */
 function collectBlobHashesFromText(text: string, hashes: Set<string>): void {
-	for (const match of text.matchAll(BLOB_REF_RE)) {
-		const hash = match[1]?.toLowerCase();
-		if (hash && BLOB_HASH_RE.test(hash)) hashes.add(hash);
+	if (!/sha256|\\u/i.test(text)) return;
+	for (const match of text.matchAll(SPELLED_BLOB_REF_RE)) hashes.add((match[1] ?? "").toLowerCase());
+	let line: unknown;
+	try {
+		line = JSON.parse(text);
+	} catch {
+		return;
 	}
+	collectBlobRefHashes(line, hashes);
 }
 
-/** Scan raw references one complete line at a time, holding only the current chunk and partial line. */
+/** Scan one complete line at a time, holding only the current chunk and partial line. */
 async function collectBlobHashesFromChunks(chunks: AsyncIterable<Uint8Array>, hashes: Set<string>): Promise<void> {
 	const decoder = new TextDecoder();
 	const lines = new ConcatSink();
@@ -1011,6 +1010,33 @@ function isIncompleteRestoreSource(file: string, restores: readonly IncompleteSe
 	return false;
 }
 
+/** A blob tier that reads the parts a parted blob's row lists. */
+type PartsTier = SessionBlobTier & Required<Pick<SessionBlobTier, "blobParts">>;
+
+/**
+ * `named` and the parts each parted one's row lists, at every depth: each part is a blob row of its own, which can
+ * itself be parted, as when a blob's first part is a smaller blob the table held already. The parts' references
+ * are not consulted: a row copied in, or one an older build wrote, can lack them, and a sweep that trusted them
+ * would delete a part of a blob a transcript names. A row the walk met already is not read again, so a list that
+ * names an earlier row ends it.
+ */
+async function withListedParts(tier: PartsTier, named: ReadonlySet<string>): Promise<Set<string>> {
+	const needed = new Set(named);
+	let frontier = [...needed];
+	while (frontier.length > 0) {
+		const next: string[] = [];
+		for (const parts of (await tier.blobParts(frontier)).values()) {
+			for (const part of parts) {
+				if (needed.has(part)) continue;
+				needed.add(part);
+				next.push(part);
+			}
+		}
+		frontier = next;
+	}
+	return needed;
+}
+
 async function runBlobGc(
 	options: ResolvedGcOptions,
 	archiveSessionsRoot: string,
@@ -1045,30 +1071,16 @@ async function runBlobGc(
 		// so a reference in any of them keeps its blob. The whole refresh comes
 		// first: such a store loads only the paths a process asks for, and a
 		// census of those alone would judge unused every blob the others name.
-		// A store whose references a full backfill marked complete names those
-		// blobs in its references table instead, and no transcript is read; it
-		// takes the whole refresh as well, which reads each row's path, size and
-		// time but no transcript, so no keyed gc judges a blob unused while only
-		// part of the store is loaded.
 		const tier = storage.blobTier;
 		const keyed = storage instanceof FileSessionStorage ? undefined : storage;
-		const marked = keyed !== undefined && !options.backfillRefs && (await tier?.referencesComplete?.()) === true;
 		await keyed?.refresh?.();
-		let backfill: BlobGcResult["backfill"];
-		if (keyed && !marked) {
+		if (keyed) {
 			const stored = keyed.listAllSync?.();
 			if (stored === undefined) {
 				throw new Error(
 					"blob gc cannot enumerate the configured session storage, so it cannot prove a blob unreferenced",
 				);
 			}
-			// Every stored session's references, a session another process holds included: a reference only keeps a
-			// blob, so the backfill writes them under no session's claim. A held session's open referenced only the
-			// blobs it named then, and a writer older than the references table writes none.
-			const writing =
-				options.backfillRefs && tier?.markReferencesComplete && tier.backfillReferences ? tier : undefined;
-			if (writing) backfill = { sessions: 0, marked: false };
-			let unwritten = 0;
 			for (const file of stored) {
 				let named = new Set<string>();
 				try {
@@ -1083,19 +1095,6 @@ async function runBlobGc(
 					continue;
 				}
 				for (const hash of named) referenced.hashes.add(hash);
-				if (!writing?.backfillReferences || !backfill || named.size === 0) continue;
-				try {
-					await writing.backfillReferences(file, [...named]);
-					backfill.sessions++;
-				} catch (error) {
-					unwritten++;
-					referenced.unresolved.push(`${file}: its blob references could not be written: ${errorMessage(error)}`);
-				}
-			}
-			// The mark says every stored session's references are written: only once none failed.
-			if (writing?.markReferencesComplete && backfill && unwritten === 0) {
-				await writing.markReferencesComplete();
-				backfill.marked = true;
 			}
 		}
 		try {
@@ -1108,6 +1107,18 @@ async function runBlobGc(
 		} catch (error) {
 			referenced.unresolved.push(`Could not inspect local restore state: ${errorMessage(error)}`);
 		}
+		// A transcript that names a parted blob needs every part its row lists, at every depth, whatever
+		// references the table holds: the table's sweep keeps them with the blobs transcripts name.
+		let kept: ReadonlySet<string> = referenced.hashes;
+		if (tier?.blobParts) {
+			try {
+				kept = await withListedParts(tier as PartsTier, referenced.hashes);
+			} catch (error) {
+				referenced.unresolved.push(
+					`blob table: the parts of the parted blobs transcripts name could not be read (${errorMessage(error)})`,
+				);
+			}
+		}
 		const { candidates, staging } = await collectBlobCandidates(blobDir, options.track);
 		const result: BlobGcResult = {
 			referenced: referenced.hashes.size,
@@ -1116,8 +1127,6 @@ async function runBlobGc(
 			deleted: 0,
 			bytes: 0,
 			errors: [],
-			...(marked ? { fromReferences: true } : {}),
-			...(backfill ? { backfill } : {}),
 		};
 		// A sweep that could not finish reading keeps. Every refusal above is a
 		// reading this run knows is incomplete — a path it could not follow, a
@@ -1147,20 +1156,8 @@ async function runBlobGc(
 			return result;
 		}
 		const deleteBeforeMs = Date.now() - GC_WRITE_GRACE_MS;
-		// Marked: a local blob file goes only where the blob table holds its blob and no reference names it.
-		// The references name only blobs the table holds, so they cannot tell who uses a file the table lacks.
-		let tableHeld: ReadonlySet<string> | undefined;
-		let tableNamed: ReadonlySet<string> | undefined;
-		if (marked && tier?.referenced) {
-			const unread = candidates
-				.filter(candidate => candidate.mtimeMs <= deleteBeforeMs && !referenced.hashes.has(candidate.hash))
-				.map(candidate => candidate.hash);
-			tableHeld = new Set((await tier.sizes(unread)).keys());
-			tableNamed = await tier.referenced([...tableHeld]);
-		}
 		for (const candidate of options.track.each("Scanning blobs", candidates)) {
 			if (referenced.hashes.has(candidate.hash)) continue;
-			if (marked && (!tableHeld?.has(candidate.hash) || tableNamed?.has(candidate.hash) !== false)) continue;
 			if (candidate.mtimeMs > deleteBeforeMs) continue;
 			if (options.apply && !(await deleteBlobCandidate(candidate, deleteBeforeMs, result))) continue;
 			result.wouldDelete += candidate.paths.length;
@@ -1176,9 +1173,9 @@ async function runBlobGc(
 		}
 		// Under SQL session storage, the blob table's rows no session names go as well, while the
 		// sessions read above are still held.
-		if (storage.blobTier) {
+		if (tier) {
 			try {
-				result.table = await storage.blobTier.sweep(referenced.hashes, deleteBeforeMs, options.apply);
+				result.table = await tier.sweep(kept, deleteBeforeMs, options.apply);
 			} catch (error) {
 				result.errors.push(`blob table: ${errorMessage(error)}`);
 			}
@@ -2248,13 +2245,6 @@ function renderText(result: GcResult): string {
 			const table = result.blobs.table;
 			lines.push(`blob table: ${table.deleted}/${table.candidates} rows, ${formatBytes(table.bytes)}`);
 		}
-		if (result.blobs.fromReferences) lines.push("blob refs: read from the references table (marked complete)");
-		if (result.blobs.backfill) {
-			const backfill = result.blobs.backfill;
-			lines.push(
-				`blob refs backfill: ${backfill.sessions} sessions, ${backfill.marked ? "marked complete" : "not marked"}`,
-			);
-		}
 		if (result.blobs.errors.length > 0) lines.push(`blob errors: ${result.blobs.errors.length}`);
 	}
 	if (result.archive) {
@@ -2450,11 +2440,7 @@ export async function runGcCommand(args: GcCommandArgs): Promise<GcResult> {
 	const options = await resolveOptions(args);
 	const archiveRoot = getArchivedSessionsDir(options.agentDir);
 	if (!options.apply && args.progress === process.stderr && process.stderr.isTTY) {
-		process.stderr.write(
-			options.backfillRefs && options.runBlobs && options.restoreTarget === undefined
-				? "Dry run: nothing will be deleted; with SQL session storage, --backfill-refs still writes blob references and their mark. Pass --apply to delete.\n"
-				: "Dry run: nothing will be changed. Pass --apply to apply.\n",
-		);
+		process.stderr.write("Dry run: nothing will be changed. Pass --apply to apply.\n");
 	}
 	// Built outside the lock so a phase that throws after an earlier one
 	// deleted something still has somewhere to say what was done.

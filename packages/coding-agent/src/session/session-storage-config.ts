@@ -218,13 +218,7 @@ function isSessionStorage(value: unknown): value is SessionStorage {
 	for (const method of ["store", "sizes", "read", "repair", "reference", "sweep"]) {
 		if (typeof Reflect.get(tier, method) !== "function") return false;
 	}
-	for (const method of [
-		"referencesComplete",
-		"markReferencesComplete",
-		"backfillReferences",
-		"referenced",
-		"readToFile",
-	]) {
+	for (const method of ["blobParts", "readToFile"]) {
 		const capability = Reflect.get(tier, method);
 		if (capability !== undefined && typeof capability !== "function") return false;
 	}
