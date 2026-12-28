@@ -710,47 +710,56 @@ mod tests {
 	/// descriptor its owner closes next would stay open meanwhile. Here a
 	/// FIFO's reader end: a writer opened after the close must find no reader
 	/// (`ENXIO`), not pair with the reader the program closed.
+	///
+	/// It runs in a process of its own: a program that another test starts holds
+	/// a copy of the reader from its fork to its exec, and a writer opened
+	/// meanwhile pairs with that copy.
 	#[cfg(target_os = "linux")]
 	#[test]
 	fn a_dropped_watch_leaves_the_wait_before_its_descriptor_closes() {
 		use std::os::unix::{ffi::OsStrExt as _, fs::OpenOptionsExt as _};
 
-		let dir = tempfile::tempdir().unwrap();
-		for round in 0..20 {
-			// A FIFO of its own each round: one that a writer ever tried to
-			// open reads as hung up under gVisor releases before
-			// google/gvisor@d6786915, so its reader would be ready at once.
-			let path = dir.path().join(format!("f{round}"));
-			let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
-			// SAFETY: a valid NUL-terminated path.
-			assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
-			let nonblocking = |read: bool| {
-				std::fs::OpenOptions::new()
-					.read(read)
-					.write(!read)
-					.custom_flags(libc::O_NONBLOCK)
-					.open(&path)
-			};
-			let reader = nonblocking(true).unwrap();
-			// The FIFO never had a writer, so its reader is never ready: the
-			// readiness thread waits on it until something ends the wait.
-			let watch = watch(reader.as_raw_fd(), READ, Waker::noop()).unwrap();
-			while !POLLER.polling.lock().ids.contains(&watch.0) {
-				assert!(
-					POLLER.entries.lock().iter().any(|e| e.id == watch.0),
-					"the reader of a FIFO that never had a writer was ready"
-				);
-				thread::yield_now();
-			}
-			drop(watch);
-			drop(reader);
-			let writer = nonblocking(false);
-			assert_eq!(
-				writer.as_ref().err().and_then(io::Error::raw_os_error),
-				Some(libc::ENXIO),
-				"a writer paired with a reader end the program closed: {writer:?}"
-			);
-		}
+		crate::sys::in_blocking_writer_process(
+			concat!(module_path!(), "::a_dropped_watch_leaves_the_wait_before_its_descriptor_closes"),
+			|| {
+				let dir = tempfile::tempdir().unwrap();
+				for round in 0..20 {
+					// A FIFO of its own each round: one that a writer ever tried to
+					// open reads as hung up under gVisor releases before
+					// google/gvisor@d6786915, so its reader would be ready at once.
+					let path = dir.path().join(format!("f{round}"));
+					let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+					// SAFETY: a valid NUL-terminated path.
+					assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+					let nonblocking = |read: bool| {
+						std::fs::OpenOptions::new()
+							.read(read)
+							.write(!read)
+							.custom_flags(libc::O_NONBLOCK)
+							.open(&path)
+					};
+					let reader = nonblocking(true).unwrap();
+					// The FIFO never had a writer, so its reader is never ready: the
+					// readiness thread waits on it until something ends the wait.
+					let watch = watch(reader.as_raw_fd(), READ, Waker::noop()).unwrap();
+					while !POLLER.polling.lock().ids.contains(&watch.0) {
+						assert!(
+							POLLER.entries.lock().iter().any(|e| e.id == watch.0),
+							"the reader of a FIFO that never had a writer was ready"
+						);
+						thread::yield_now();
+					}
+					drop(watch);
+					drop(reader);
+					let writer = nonblocking(false);
+					assert_eq!(
+						writer.as_ref().err().and_then(io::Error::raw_os_error),
+						Some(libc::ENXIO),
+						"a writer paired with a reader end the program closed: {writer:?}"
+					);
+				}
+			},
+		);
 	}
 
 	/// A watched read end that closes lets its pipe go at once, so its writer
