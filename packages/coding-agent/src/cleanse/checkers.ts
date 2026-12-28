@@ -27,6 +27,8 @@ interface CheckerPlan {
 	label: string;
 	language: string;
 	cwd: string;
+	/** Where relative paths in the checker's output start, when that is not `cwd`. */
+	outputRoot?: string;
 	executable: string;
 	args: string[];
 	parser: CleanseParserKind;
@@ -43,6 +45,7 @@ interface PlanRequest {
 	args: string[];
 	parser: CleanseParserKind;
 	executable?: string;
+	outputRoot?: string;
 	mutates?: boolean;
 	/** Skip silently instead of recording a skip when the binary is missing (alternative toolings). */
 	optional?: boolean;
@@ -50,6 +53,9 @@ interface PlanRequest {
 
 interface DiscoveryState {
 	projectCwd: string;
+	/** The repository's root, up to which local tools are looked for; `projectCwd` outside a repository. */
+	repositoryRoot: string;
+	/** See {@link listProjectFiles}. */
 	files: string[];
 	plans: CheckerPlan[];
 	skipped: SkippedCleanseCheck[];
@@ -111,7 +117,7 @@ export async function discoverCleanseDiagnosticSuite(
 	const resolvedCwd = await fs.realpath(absoluteCwd).catch(() => absoluteCwd);
 	const state: DiscoveryState = {
 		projectCwd: resolvedCwd,
-		files: await listProjectFiles(resolvedCwd),
+		...(await listProjectFiles(resolvedCwd)),
 		plans: [],
 		skipped: [],
 		includeTests: options.includeTests === true,
@@ -224,7 +230,7 @@ export async function buildCustomCleanseSuite(
 ): Promise<CleanseDiagnosticSuite> {
 	const absoluteCwd = path.resolve(projectCwd);
 	const resolvedCwd = await fs.realpath(absoluteCwd).catch(() => absoluteCwd);
-	const files = await listProjectFiles(resolvedCwd);
+	const { files, repositoryRoot } = await listProjectFiles(resolvedCwd);
 	const plans: CheckerPlan[] = [];
 	const skipped: SkippedCleanseCheck[] = [];
 	for (const [index, spec] of specs.entries()) {
@@ -245,7 +251,7 @@ export async function buildCustomCleanseSuite(
 			const candidate = path.resolve(resolvedCwd, root, binary);
 			executable = (await Bun.file(candidate).exists()) ? candidate : undefined;
 		} else {
-			executable = resolveBinary(resolvedCwd, root, [binary]);
+			executable = resolveBinary(path.resolve(resolvedCwd, root), repositoryRoot, [binary]);
 		}
 		if (!executable) {
 			skipped.push({ label, language, reason: `executable not found: ${binary}` });
@@ -274,14 +280,24 @@ function normalizeCustomRoot(projectCwd: string, cwd: string | undefined): strin
 	return relative.split(path.sep).join("/") || ".";
 }
 
-async function listProjectFiles(cwd: string): Promise<string[]> {
+/**
+ * The files under `cwd`, as paths from it. When `cwd` is a subdirectory of a repository, also the files right in a
+ * directory above it, as `../name`: they can configure a checker that runs in `cwd`, and are not checked themselves.
+ */
+async function listProjectFiles(cwd: string): Promise<Pick<DiscoveryState, "files" | "repositoryRoot">> {
 	try {
 		const repository = vcs.require(cwd);
+		const prefix = repository.prefixOf(cwd) ?? "";
 		const [tracked, untracked] = await Promise.all([
 			repository.lsFiles(false, false),
 			repository.lsFiles(true, true),
 		]);
-		return normalizeFiles([...tracked, ...untracked]);
+		const files = normalizeFiles(
+			[...tracked, ...untracked]
+				.filter(file => file.startsWith(prefix) || prefix.startsWith(file.slice(0, file.lastIndexOf("/") + 1)))
+				.map(file => (file.startsWith(prefix) ? file.slice(prefix.length) : path.posix.relative(prefix, file))),
+		);
+		return { files, repositoryRoot: path.resolve(cwd, path.posix.relative(prefix, "")) };
 	} catch {
 		const files: string[] = [];
 		for await (const entry of new Bun.Glob("**/*").scan({ cwd, absolute: false, dot: true, onlyFiles: true })) {
@@ -289,7 +305,7 @@ async function listProjectFiles(cwd: string): Promise<string[]> {
 			if (hasIgnoredDirectory(normalized)) continue;
 			files.push(normalized);
 		}
-		return normalizeFiles(files);
+		return { files: normalizeFiles(files), repositoryRoot: cwd };
 	}
 }
 
@@ -315,7 +331,7 @@ function markerRoots(files: readonly string[], matches: (file: string, basename:
 	const roots: string[] = [];
 	for (const file of files) {
 		if (!matches(file, path.posix.basename(file))) continue;
-		roots.push(path.posix.dirname(file));
+		roots.push(file.startsWith("../") ? "." : path.posix.dirname(file));
 	}
 	return topmostRoots(roots);
 }
@@ -335,7 +351,9 @@ function topmostRoots(roots: readonly string[]): string[] {
 }
 
 function containsExtension(files: readonly string[], extensions: readonly string[]): boolean {
-	return files.some(file => extensions.some(extension => file.toLowerCase().endsWith(extension)));
+	return files.some(
+		file => !file.startsWith("../") && extensions.some(extension => file.toLowerCase().endsWith(extension)),
+	);
 }
 
 function rootsForBasenames(files: readonly string[], basenames: Record<string, true>): string[] {
@@ -346,8 +364,18 @@ function rootsForPattern(files: readonly string[], pattern: RegExp): string[] {
 	return markerRoots(files, file => pattern.test(file));
 }
 
-function resolveBinary(projectCwd: string, root: string, names: readonly string[]): string | undefined {
-	const cwd = path.resolve(projectCwd, root);
+/**
+ * The files called `name` that apply to a checker in `root`, nearest first: its own, and for the start directory
+ * also those in the directories above it ({@link listProjectFiles}).
+ */
+function configurationFiles(files: readonly string[], root: string, name: string): string[] {
+	const own = path.posix.join(root, name);
+	const above = files.filter(file => root === "." && file.startsWith("../") && path.posix.basename(file) === name);
+	return [...files.filter(file => file === own), ...above.sort((left, right) => left.length - right.length)];
+}
+
+/** The executable for a checker in `cwd`: from a tool directory of `cwd` or one above it up to `top`, else PATH. */
+function resolveBinary(cwd: string, top: string, names: readonly string[]): string | undefined {
 	const searchDirectories: string[] = [];
 	let current = cwd;
 	while (true) {
@@ -357,9 +385,9 @@ function resolveBinary(projectCwd: string, root: string, names: readonly string[
 			path.join(current, "venv", process.platform === "win32" ? "Scripts" : "bin"),
 			path.join(current, "vendor", "bin"),
 		);
-		if (current === projectCwd) break;
+		if (current === top) break;
 		const parent = path.dirname(current);
-		if (parent === current || (!parent.startsWith(`${projectCwd}${path.sep}`) && parent !== projectCwd)) break;
+		if (parent === current || (!parent.startsWith(`${top}${path.sep}`) && parent !== top)) break;
 		current = parent;
 	}
 	const searchPath = [...new Set(searchDirectories), Bun.env.PATH ?? ""].filter(Boolean).join(path.delimiter);
@@ -372,7 +400,7 @@ function resolveBinary(projectCwd: string, root: string, names: readonly string[
 
 function addPlan(state: DiscoveryState, request: PlanRequest): void {
 	const cwd = path.resolve(state.projectCwd, request.root);
-	const executable = request.executable ?? resolveBinary(state.projectCwd, request.root, request.binaries);
+	const executable = request.executable ?? resolveBinary(cwd, state.repositoryRoot, request.binaries);
 	const rootLabel = request.root === "." ? "." : request.root;
 	if (!executable) {
 		if (request.optional) return;
@@ -389,6 +417,7 @@ function addPlan(state: DiscoveryState, request: PlanRequest): void {
 		label: `${request.label} (${rootLabel})`,
 		language: request.language,
 		cwd,
+		outputRoot: request.outputRoot,
 		executable,
 		args: request.args,
 		parser: request.parser,
@@ -403,7 +432,7 @@ function formatCommand(argv: readonly string[]): string {
 
 async function discoverRust(state: DiscoveryState): Promise<void> {
 	for (const root of rootsForBasenames(state.files, { "Cargo.toml": true })) {
-		const cargo = resolveBinary(state.projectCwd, root, ["cargo"]);
+		const cargo = resolveBinary(path.resolve(state.projectCwd, root), state.repositoryRoot, ["cargo"]);
 		if (!cargo) {
 			addPlan(state, {
 				id: "clippy",
@@ -416,9 +445,9 @@ async function discoverRust(state: DiscoveryState): Promise<void> {
 			});
 			continue;
 		}
-		let packages: string[];
+		let workspace: CargoWorkspace;
 		try {
-			packages = await cargoWorkspacePackages(state, root, cargo);
+			workspace = await cargoWorkspace(state, root, cargo);
 		} catch (error) {
 			state.skipped.push({
 				label: `cargo clippy (${root})`,
@@ -427,6 +456,7 @@ async function discoverRust(state: DiscoveryState): Promise<void> {
 			});
 			continue;
 		}
+		const { packages, outputRoot, fix } = workspace;
 		if (packages.length === 0) {
 			state.skipped.push({
 				label: `cargo clippy (${root})`,
@@ -445,13 +475,9 @@ async function discoverRust(state: DiscoveryState): Promise<void> {
 			executable: cargo,
 			args: [
 				"clippy",
-				"--fix",
-				"--allow-dirty",
+				...(fix ? ["--fix", "--allow-dirty", "--allow-staged", "--broken-code", "--allow-no-vcs"] : []),
 				"--all-targets",
 				"--no-deps",
-				"--allow-staged",
-				"--broken-code",
-				"--allow-no-vcs",
 				...packageArgs,
 				"--message-format=json",
 				"--",
@@ -459,7 +485,8 @@ async function discoverRust(state: DiscoveryState): Promise<void> {
 				"warnings",
 			],
 			parser: "rust",
-			mutates: true,
+			outputRoot,
+			mutates: fix,
 		});
 		if (state.includeTests) {
 			addPlan(state, {
@@ -471,13 +498,24 @@ async function discoverRust(state: DiscoveryState): Promise<void> {
 				executable: cargo,
 				args: ["test", "--no-fail-fast", "--all-targets", ...packageArgs, "--message-format=json"],
 				parser: "rust-test",
+				outputRoot,
 			});
 		}
 	}
 }
 
-async function cargoWorkspacePackages(state: DiscoveryState, root: string, cargo: string): Promise<string[]> {
-	const manifest = path.resolve(state.projectCwd, root, "Cargo.toml");
+interface CargoWorkspace {
+	packages: string[];
+	/** The workspace's directory: cargo prints file paths from there. */
+	outputRoot?: string;
+	/** Whether clippy may rewrite the packages: not one that also has files outside the start directory. */
+	fix: boolean;
+}
+
+/** The packages at or below the start directory; when it has none, the package it is part of. */
+async function cargoWorkspace(state: DiscoveryState, root: string, cargo: string): Promise<CargoWorkspace> {
+	const [nearest = "Cargo.toml"] = configurationFiles(state.files, root, "Cargo.toml");
+	const manifest = path.resolve(state.projectCwd, nearest);
 	const result = await ptree.exec(
 		[cargo, "metadata", "--no-deps", "--format-version=1", "--manifest-path", manifest],
 		{
@@ -506,23 +544,26 @@ async function cargoWorkspacePackages(state: DiscoveryState, root: string, cargo
 			if (typeof member === "string") workspaceMembers.add(member);
 		}
 	}
-	const allowedFiles = new Set(state.files);
+	const outputRoot = typeof parsed.workspace_root === "string" ? parsed.workspace_root : undefined;
+	const projectFiles = new Set(state.files.filter(file => !file.startsWith("../")));
 	const packages: string[] = [];
-	if (!Array.isArray(parsed.packages)) return packages;
+	let enclosing: string | undefined;
+	if (!Array.isArray(parsed.packages)) return { packages, outputRoot, fix: true };
 	for (const value of parsed.packages) {
 		if (!isRecord(value) || typeof value.id !== "string" || !workspaceMembers.has(value.id)) continue;
 		if (typeof value.name !== "string" || typeof value.manifest_path !== "string") continue;
 		const relativeManifest = path.relative(state.projectCwd, value.manifest_path).split(path.sep).join("/");
-		if (allowedFiles.has(relativeManifest)) packages.push(value.name);
+		if (projectFiles.has(relativeManifest)) packages.push(value.name);
+		else if (relativeManifest === nearest) enclosing = value.name;
 	}
-	return [...new Set(packages)].sort();
+	if (packages.length === 0 && enclosing) return { packages: [enclosing], outputRoot, fix: false };
+	return { packages: [...new Set(packages)].sort(), outputRoot, fix: true };
 }
 
 function discoverGo(state: DiscoveryState): void {
 	const workRoots = rootsForBasenames(state.files, { "go.work": true });
 	const roots = workRoots.length > 0 ? workRoots : rootsForBasenames(state.files, { "go.mod": true });
 	for (const root of roots) {
-		const prefix = root === "." ? "" : `${root}/`;
 		addPlan(state, {
 			id: "go-vet",
 			label: "go vet",
@@ -540,7 +581,7 @@ function discoverGo(state: DiscoveryState): void {
 			binaries: ["staticcheck"],
 			args: ["-f", "json", "./..."],
 			parser: "staticcheck",
-			optional: !state.files.includes(`${prefix}staticcheck.conf`),
+			optional: configurationFiles(state.files, root, "staticcheck.conf").length === 0,
 		});
 		if (state.includeTests) {
 			addPlan(state, {
@@ -612,13 +653,12 @@ async function discoverPython(state: DiscoveryState): Promise<void> {
 	const pyprojectRoots = rootsForBasenames(state.files, { "pyproject.toml": true });
 	const pyprojectContent = new Map<string, string>();
 	for (const root of pyprojectRoots) {
-		const file = root === "." ? "pyproject.toml" : `${root}/pyproject.toml`;
-		pyprojectContent.set(
-			root,
-			await Bun.file(path.resolve(state.projectCwd, file))
+		const texts = configurationFiles(state.files, root, "pyproject.toml").map(file =>
+			Bun.file(path.resolve(state.projectCwd, file))
 				.text()
 				.catch(() => ""),
 		);
+		pyprojectContent.set(root, (await Promise.all(texts)).join("\n"));
 	}
 	const withSection = (section: string): string[] =>
 		pyprojectRoots.filter(root => pyprojectContent.get(root)?.includes(section) === true);
@@ -750,7 +790,7 @@ async function discoverJavaScript(state: DiscoveryState): Promise<void> {
 async function discoverPackageTests(state: DiscoveryState): Promise<void> {
 	const candidates: Array<{ root: string; manager: string }> = [];
 	for (const file of state.files) {
-		if (path.posix.basename(file) !== "package.json") continue;
+		if (path.posix.basename(file) !== "package.json" || file.startsWith("../")) continue;
 		let manifest: unknown;
 		try {
 			manifest = await Bun.file(path.resolve(state.projectCwd, file)).json();
@@ -943,7 +983,7 @@ function discoverElixir(state: DiscoveryState): void {
 }
 
 function discoverShell(state: DiscoveryState): void {
-	const shellFiles = state.files.filter(file => /\.(?:sh|bash|ksh|zsh)$/.test(file));
+	const shellFiles = state.files.filter(file => !file.startsWith("../") && /\.(?:sh|bash|ksh|zsh)$/.test(file));
 	if (shellFiles.length === 0) return;
 	for (let index = 0; index < shellFiles.length; index += SHELLCHECK_BATCH_SIZE) {
 		const batch = shellFiles.slice(index, index + SHELLCHECK_BATCH_SIZE);
@@ -973,8 +1013,7 @@ function discoverHaskell(state: DiscoveryState): void {
 			parser: "hlint",
 		});
 		if (state.includeTests) {
-			const prefix = root === "." ? "" : `${root}/`;
-			const useStack = state.files.includes(`${prefix}stack.yaml`);
+			const useStack = configurationFiles(state.files, root, "stack.yaml").length > 0;
 			addPlan(state, {
 				id: useStack ? "stack-test" : "cabal-test",
 				label: useStack ? "stack test" : "cabal test",
@@ -1044,13 +1083,14 @@ function discoverLua(state: DiscoveryState): void {
 function discoverCpp(state: DiscoveryState): void {
 	if (!containsExtension(state.files, [".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx"])) return;
 	for (const root of rootsForBasenames(state.files, { "compile_commands.json": true })) {
+		const [database = ""] = configurationFiles(state.files, root, "compile_commands.json");
 		addPlan(state, {
 			id: "clang-tidy",
 			label: "clang-tidy",
 			language: "C/C++",
 			root: ".",
 			binaries: ["run-clang-tidy", "run-clang-tidy.py"],
-			args: ["-quiet", "-p", path.resolve(state.projectCwd, root)],
+			args: ["-quiet", "-p", path.resolve(state.projectCwd, path.dirname(database))],
 			parser: "generic",
 		});
 	}
@@ -1110,6 +1150,11 @@ function discoverZig(state: DiscoveryState): void {
 	}
 }
 
+function wrapperScript(state: DiscoveryState, root: string, names: readonly string[]): string | undefined {
+	const [script] = names.flatMap(name => configurationFiles(state.files, root, name));
+	return script === undefined ? undefined : path.resolve(state.projectCwd, script);
+}
+
 function discoverJvm(state: DiscoveryState): void {
 	if (!containsExtension(state.files, [".java", ".kt", ".kts", ".scala"])) return;
 	const gradleRoots = rootsForBasenames(state.files, {
@@ -1119,13 +1164,7 @@ function discoverJvm(state: DiscoveryState): void {
 		"settings.gradle.kts": true,
 	});
 	for (const root of gradleRoots) {
-		const unixWrapper = path.posix.join(root, "gradlew");
-		const windowsWrapper = path.posix.join(root, "gradlew.bat");
-		const wrapper = state.files.includes(unixWrapper)
-			? path.resolve(state.projectCwd, unixWrapper)
-			: state.files.includes(windowsWrapper)
-				? path.resolve(state.projectCwd, windowsWrapper)
-				: undefined;
+		const wrapper = wrapperScript(state, root, ["gradlew", "gradlew.bat"]);
 		addPlan(state, {
 			id: "gradle-check",
 			label: "Gradle check",
@@ -1150,13 +1189,7 @@ function discoverJvm(state: DiscoveryState): void {
 		}
 	}
 	for (const root of rootsForBasenames(state.files, { "pom.xml": true })) {
-		const unixWrapper = path.posix.join(root, "mvnw");
-		const windowsWrapper = path.posix.join(root, "mvnw.cmd");
-		const wrapper = state.files.includes(unixWrapper)
-			? path.resolve(state.projectCwd, unixWrapper)
-			: state.files.includes(windowsWrapper)
-				? path.resolve(state.projectCwd, windowsWrapper)
-				: undefined;
+		const wrapper = wrapperScript(state, root, ["mvnw", "mvnw.cmd"]);
 		addPlan(state, {
 			id: "maven-verify",
 			label: "Maven verify",
@@ -1228,7 +1261,7 @@ async function runChecker(
 		});
 		if (fresh.length > 0) onDiagnostics(fresh);
 	};
-	const context = { checker: plan.label, projectCwd, checkerCwd: plan.cwd };
+	const context = { checker: plan.label, projectCwd, checkerCwd: plan.outputRoot ?? plan.cwd };
 	const inProject = (diagnostics: CleanseDiagnostic[]): CleanseDiagnostic[] =>
 		diagnostics.filter(diagnostic => diagnostic.file === undefined || allowedFiles.has(diagnostic.file));
 	const result = (exitCode: number | null, diagnostics: CleanseDiagnostic[]): CleanseCheckResult => ({

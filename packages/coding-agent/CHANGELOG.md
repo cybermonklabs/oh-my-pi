@@ -189,6 +189,7 @@ The fork's earlier release notes are archived in [packages/coding-agent/CHANGELO
 
 ### Fixed
 
+- `omp cleanse` started in a subdirectory of a repository reports the errors its checkers find, instead of `Clean` over an error that a checker configured at the repository's root found. It runs a checker configured in the subdirectory there, instead of looking for the subdirectory inside itself, and leaves the repository's other directories alone.
 - `omp render` prints the whole stored history with `display.collapseCompacted: false`: the live chat's limit, `display.historyReplayMessages`, does not apply to it.
 - A negative `retry.maxDelayMs` no longer takes the waits away between the tries of a compaction's last summary.
 - Memory instructions, auto-learn guidance, the auto-learn capture prompt and the `recall`, `reflect` and `memory_edit` descriptions now name only the tools the session can call, by the names it calls them (for an aliased tool, its wire name, such as `learn_project`); `learn` guidance no longer needs `manage_skill`, and an advisor's memory block names none and carries the same memory as the session's prompt, from one read per prompt build.
