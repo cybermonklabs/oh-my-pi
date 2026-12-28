@@ -3,7 +3,7 @@ import { errorDisplayText } from "@oh-my-pi/pi-ai/error";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type AgentMessage, agentPauseGate } from "@oh-my-pi/pi-agent-core";
-import { type ApiKey, completeSimple, Effort, type Model, retryTransientCompletion } from "@oh-my-pi/pi-ai";
+import { type ApiKey, Effort, type Model, retryTransientCompletion } from "@oh-my-pi/pi-ai";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
 import {
 	getAgentDbPath,
@@ -88,6 +88,7 @@ import {
 	cfgMemoriesThreadScanLimit,
 } from "./settings";
 import { cfgMemoryBackend } from "../memory-backend/settings";
+import { noConversation, sendComplete } from "../session/provider-send";
 
 interface MemoryRuntimeConfig {
 	enabled: boolean;
@@ -1139,7 +1140,7 @@ async function runStage1Job(options: {
 
 		const response = await retryTransientCompletion(
 			() =>
-				completeSimple(
+				sendComplete(
 					model,
 					{
 						systemPrompt: [stageOneSystemTemplate],
@@ -1158,6 +1159,7 @@ async function runStage1Job(options: {
 						// each request here, at the provider boundary.
 						beforeDispatch: agentPauseGate.dispatchHold(options.signal),
 					},
+					noConversation("memories-stage-one"),
 				),
 			{ provider: model.provider, maxAttempts: model.api === "openai-completions" ? 1 : undefined },
 		);
@@ -1290,7 +1292,7 @@ async function runConsolidationModel(options: {
 
 	const response = await retryTransientCompletion(
 		() =>
-			completeSimple(
+			sendComplete(
 				model,
 				{
 					systemPrompt: [consolidationSystemTemplate],
@@ -1305,6 +1307,7 @@ async function runConsolidationModel(options: {
 					maxHttpAttempts: model.api === "openai-completions" ? 3 : undefined,
 					beforeDispatch: agentPauseGate.dispatchHold(options.signal),
 				},
+				noConversation("memories-consolidation"),
 			),
 		{ provider: model.provider, maxAttempts: model.api === "openai-completions" ? 1 : undefined },
 	);

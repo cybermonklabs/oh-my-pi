@@ -52,6 +52,7 @@ import type { JsStatusEvent } from "./js/shared/types";
 import { cfgDisabledProviders } from "../config/model-settings";
 import { cfgRetry } from "../session/settings";
 import { RefusalWalk } from "@oh-my-pi/pi-ai/refusal-walk";
+import { noConversation, ticketedCompleteImpl } from "../session/provider-send";
 
 /** Synthetic bridge name reserved for the `completion()` helper across both runtimes. */
 export const EVAL_COMPLETION_BRIDGE_NAME = "__completion__";
@@ -429,7 +430,11 @@ async function executeCompletion(
 						// but its `completion()` call is a new request: hold it here.
 						beforeDispatch: agentPauseGate.dispatchHold(signal),
 					},
-					{ telemetry, oneshotKind: "eval_completion" },
+					{
+						telemetry,
+						oneshotKind: "eval_completion",
+						completeImpl: ticketedCompleteImpl(noConversation("eval-completion")),
+					},
 				);
 				session.costGate?.record(response.usage.cost.total);
 			} catch (error) {

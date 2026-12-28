@@ -4,7 +4,6 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { type AgentTelemetry, agentPauseGate, instrumentedCompleteSimple } from "@oh-my-pi/pi-agent-core";
 import type { Api, AssistantMessage, Model } from "@oh-my-pi/pi-ai";
-import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import {
 	getAgentDir,
 	getSkillDescriptionsDbPath,
@@ -26,6 +25,7 @@ import { CostCapError, type CostGateApi } from "../session/cost-gate";
 import compressDescriptionPrompt from "../prompts/skills/compress-description.md" with { type: "text" };
 import { Semaphore } from "../task/parallel";
 import type { Skill } from "./skills";
+import { noConversation, ticketedCompleteImpl, ticketedTransportFetch } from "../session/provider-send";
 
 const MAX_PREVIEW_CHARS = 100;
 // A sentence or word cut shorter than this discards too much; cut at the budget instead.
@@ -119,6 +119,7 @@ export function createSkillDescriptionCompressor(
 			};
 			const signal = AbortSignal.any([AbortSignal.timeout(30_000), refused.signal]);
 			const beforeDispatch = agentPauseGate.dispatchHold(signal, gate ? refuseAttempt : undefined);
+			const ticket = noConversation("skill-description");
 			let response: AssistantMessage;
 			try {
 				response = await instrumentedCompleteSimple(
@@ -137,10 +138,14 @@ export function createSkillDescriptionCompressor(
 						// budget runs can still expire it; that compression fails and
 						// is retried at the next prompt render, like any failed one.
 						beforeDispatch,
-						fetch: gate ? transportFetch(model, undefined, beforeDispatch) : undefined,
+						fetch: gate ? ticketedTransportFetch(ticket, model, beforeDispatch) : undefined,
 						onAttempt: message => gate?.record(message.usage.cost.total),
 					},
-					{ telemetry: options.getTelemetry?.(), oneshotKind: "skill_description" },
+					{
+						telemetry: options.getTelemetry?.(),
+						oneshotKind: "skill_description",
+						completeImpl: ticketedCompleteImpl(ticket),
+					},
 				);
 			} catch (error) {
 				if (refused.signal.aborted) throw refused.signal.reason;

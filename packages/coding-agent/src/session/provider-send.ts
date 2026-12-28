@@ -22,17 +22,73 @@ import {
 	type Context,
 	chatTextBackend,
 	completeSimple,
+	complete as completeRequest,
 	createNativeJudge,
 	type DispatchHold,
+	downloadOpenRouterVideo,
+	downloadVideo,
+	embed,
+	embedOpenAI,
+	type FetchImpl,
+	generateAntigravityImage,
+	generateFactoryDroidImage,
+	generateGoogleImage,
+	generateHostedImage,
+	generateImage,
+	generateOpenAIImage,
+	generateOpenRouterImage,
+	type ImageGenerationOptions,
+	type ImageGenerationRequest,
+	type ImageGenerationResult,
 	type JudgeOptions,
 	type Model,
-	type NativeJudge,
+	NativeJudge,
+	pollOpenRouterVideo,
+	pollVideo,
+	postSpeechRequest,
+	rerank,
+	rerankOpenRouter,
 	type SimpleStreamOptions,
+	type SpeechOptions,
+	type SpeechRequest,
+	type SpeechResult,
+	stream as streamRequest,
 	streamSimple,
+	submitOpenRouterVideo,
+	submitVideo,
+	synthesizeOpenAiSpeech,
+	synthesizeSpeech,
+	synthesizeXaiSpeech,
 	type TextBackend,
+	type TranscriptionOptions,
+	type TranscriptionRequest,
+	type TranscriptionResult,
+	transcribeAudio,
+	transcribeOpenAI,
 } from "@oh-my-pi/pi-ai";
+import {
+	type AuthGatewayBootOptions,
+	type AuthGatewayRouteOptions,
+	type AuthGatewayRouter,
+	type AuthGatewayServerHandle,
+	createAuthGatewayRouter,
+	startAuthGateway,
+} from "@oh-my-pi/pi-ai/auth-gateway";
+import type { AnthropicOptions } from "@oh-my-pi/pi-ai/providers/anthropic";
+import {
+	assertModelCallAllowed,
+	guardedRequestUrl,
+	guardModelCall,
+	guardModelRequest,
+} from "@oh-my-pi/pi-ai/model-call-guard";
+import { type ConnectionPrewarmOptions, prewarmModelConnection } from "@oh-my-pi/pi-ai/providers/connection-prewarm";
 import type { prewarmOpenAICodexResponses } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
+import { type OpenAICompletionsOptions, streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
+import { type OpenAIResponsesOptions, streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/register-builtins";
+import { dispatchWhenOpen } from "@oh-my-pi/pi-ai/utils/dispatch-hold";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import {
 	NO_CONVERSATION_REQUESTS,
 	type NoConversationRequest,
@@ -426,3 +482,240 @@ export const carriedTicketStreamFn: StreamFn = (model, context, options) => {
 	}
 	return sendStream(model, context, options, ticket);
 };
+
+/** The ticket `options` carry ({@link carrySendTicket}), if any: for a step of the session's send that has no hold of its own (an upload of the request's images). */
+export function carriedSendTicket(options: object | undefined): SendTicket | undefined {
+	return (options as CarryingOptions | undefined)?.[CARRIED_TICKET];
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Sends with no request builder in front: transports other than chat (images, speech, transcription, prewarm),
+// requests a caller builds by hand (web search, provider file uploads), and the hosts that forward an outside
+// client's request (the auth gateway, legacy extension shims). Each takes its ticket as a required parameter, as
+// sendStream and sendComplete do; the ticket's check runs where the request reaches the wire.
+// ---------------------------------------------------------------------------------------------------------------
+
+/**
+ * `fetchImpl` with `ticket` checked as the last step of each call: the call waits out `/pause` ({@link sendHold}), and
+ * the probe that reads the gate and the ticket runs in the same synchronous step as `fetchImpl`
+ * ({@link dispatchWhenOpen}). For a POST to `model`, the model-call guards are read in that step too: a cooldown
+ * recorded while the request was parked holds it, and the call rejects with `ModelCallRefusedError`. Any other method
+ * (the GET of an image a generation already made) is no model call and reads no guard. A refused ticket fails the
+ * call with the refusal, and nothing is sent.
+ */
+export function ticketedFetch(ticket: SendTicket, fetchImpl: FetchImpl = fetch, model?: Model<Api>): FetchImpl {
+	return (input, init) => {
+		const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+		const method = init?.method ?? (input instanceof Request ? input.method : "GET");
+		return dispatchWhenOpen(sendHold(ticket, signal ?? undefined), signal, () => {
+			if (model && method === "POST") assertModelCallAllowed(model);
+			return fetchImpl(input, init);
+		});
+	};
+}
+
+/** Generate an image with `model`; each request of the generation goes through {@link ticketedFetch}. */
+export function sendImageGeneration(
+	model: Model<Api>,
+	request: ImageGenerationRequest,
+	options: ImageGenerationOptions,
+	ticket: SendTicket,
+): Promise<ImageGenerationResult> {
+	return generateImage(model, request, { ...options, fetch: ticketedFetch(ticket, options.fetch, model) });
+}
+
+/** Synthesize speech with `model`; its request goes through {@link ticketedFetch}. */
+export function sendSpeech(
+	model: Model<Api>,
+	request: SpeechRequest,
+	options: SpeechOptions,
+	ticket: SendTicket,
+): Promise<SpeechResult> {
+	return synthesizeSpeech(model, request, { ...options, fetch: ticketedFetch(ticket, options.fetch, model) });
+}
+
+/**
+ * Transcribe audio with `model`. The ticket is checked as the request starts and nothing waits out `/pause`: the
+ * audio is the user's own dictation, which `/pause` (a hold on the agent's requests) does not stop.
+ */
+export function sendTranscription(
+	model: Model<Api>,
+	request: TranscriptionRequest,
+	options: TranscriptionOptions,
+	ticket: SendTicket,
+): Promise<TranscriptionResult> {
+	checkTicket(ticket);
+	return transcribeAudio(model, request, options);
+}
+
+/** A warm-up `HEAD` to `model`'s host. A refused ticket skips it at the last step, as `options.skipIf` does. */
+export function sendConnectionPrewarm(
+	model: Model<Api>,
+	options: ConnectionPrewarmOptions | undefined,
+	ticket: SendTicket,
+): Promise<void> {
+	const skipIf = options?.skipIf;
+	return prewarmModelConnection(model, {
+		...options,
+		skipIf: () => {
+			if (skipIf?.() === true) return true;
+			try {
+				checkTicket(ticket);
+				return false;
+			} catch {
+				return true;
+			}
+		},
+	});
+}
+
+/**
+ * A request a caller builds by hand (a web search request): `request` gets the fetch to send with
+ * ({@link ticketedFetch} over `fetchImpl`), and runs under the model-call guards of `model` (`guardModelRequest`).
+ */
+export function sendModelRequest<T>(
+	model: Model<Api>,
+	ticket: SendTicket,
+	request: (fetchImpl: FetchImpl) => Promise<T>,
+	fetchImpl?: FetchImpl,
+): Promise<T> {
+	return guardModelRequest(model, () => request(ticketedFetch(ticket, fetchImpl, model)));
+}
+
+/**
+ * The URL of a `fetchWithRetry` request to `model`, read before every attempt: the ticket and the model-call guards
+ * are checked there, so a refusal ends the request unretried. Send it with {@link ticketedFetch} (no model: the guards
+ * are read here) so each attempt also waits out `/pause`.
+ */
+export function ticketedRequestUrl<U extends string | URL>(
+	ticket: SendTicket,
+	model: Model<Api>,
+	url: U,
+): (attempt: number) => U {
+	const guarded = guardedRequestUrl(model, url);
+	return attempt => {
+		checkTicket(ticket);
+		return guarded(attempt);
+	};
+}
+
+/** `transportFetch` for `model` with `ticket`'s hold composed over `hold` (a caller's own hold, such as a budget). */
+export function ticketedTransportFetch(ticket: SendTicket, model: Model<Api>, hold?: DispatchHold): FetchImpl {
+	return transportFetch(model, undefined, sendHold(ticket, undefined, hold));
+}
+
+/** Stream one OpenAI Responses request with the provider's own options, under the model-call guards. */
+export function sendOpenAIResponsesStream(
+	model: Model<"openai-responses">,
+	context: Context,
+	options: OpenAIResponsesOptions,
+	ticket: SendTicket,
+): AssistantMessageEventStream {
+	return guardModelCall(model, () =>
+		streamOpenAIResponses(model, context, {
+			...options,
+			beforeDispatch: sendHold(ticket, options.signal, options.beforeDispatch),
+		}),
+	);
+}
+
+/** Stream one OpenAI Chat Completions request with the provider's own options, under the model-call guards. */
+export function sendOpenAICompletionsStream(
+	model: Model<"openai-completions">,
+	context: Context,
+	options: OpenAICompletionsOptions,
+	ticket: SendTicket,
+): AssistantMessageEventStream {
+	return guardModelCall(model, () =>
+		streamOpenAICompletions(model, context, {
+			...options,
+			beforeDispatch: sendHold(ticket, options.signal, options.beforeDispatch),
+		}),
+	);
+}
+
+/** Stream one Anthropic Messages request with the provider's own options, under the model-call guards. */
+export function sendAnthropicStream(
+	model: Model<"anthropic-messages">,
+	context: Context,
+	options: AnthropicOptions | undefined,
+	ticket: SendTicket,
+): AssistantMessageEventStream {
+	return guardModelCall(model, () =>
+		streamAnthropic(model, context, {
+			...options,
+			beforeDispatch: sendHold(ticket, options?.signal, options?.beforeDispatch),
+		}),
+	);
+}
+
+/** The auth gateway's HTTP server; every provider request its routes send goes through {@link ticketedFetch}. */
+export function startTicketedAuthGateway(options: AuthGatewayBootOptions, ticket: SendTicket): AuthGatewayServerHandle {
+	return startAuthGateway({ ...options, fetch: ticketedFetch(ticket, options.fetch) });
+}
+
+/** The auth gateway's routes without a listener (`omp auth-gateway stdio`), sending as {@link startTicketedAuthGateway}. */
+export function createTicketedAuthGatewayRouter(
+	options: AuthGatewayRouteOptions,
+	ticket: SendTicket,
+): AuthGatewayRouter {
+	return createAuthGatewayRouter({ ...options, fetch: ticketedFetch(ticket, options.fetch) });
+}
+
+/** A function whose call checks `ticket` first. */
+function checkedCall<Args extends unknown[], Result>(
+	ticket: SendTicket,
+	call: (...args: Args) => Result,
+): (...args: Args) => Result {
+	return (...args) => {
+		checkTicket(ticket);
+		return call(...args);
+	};
+}
+
+/**
+ * pi-ai's root send functions for a legacy extension (`extensibility/legacy-pi-ai-shim.ts`), each sending with
+ * `ticket`. The chat functions go through {@link sendStream} and {@link sendComplete}; every other one checks the
+ * ticket as it is called.
+ */
+export function legacyPiAiSends(ticket: SendTicket) {
+	class TicketedNativeJudge extends NativeJudge {
+		constructor(...args: ConstructorParameters<typeof NativeJudge>) {
+			checkTicket(ticket);
+			super(...args);
+		}
+	}
+	return {
+		NativeJudge: TicketedNativeJudge,
+		chatTextBackend: checkedCall(ticket, chatTextBackend),
+		complete: checkedCall(ticket, completeRequest),
+		completeSimple: ((model, context, options) =>
+			sendComplete(model, context, options, ticket)) as typeof completeSimple,
+		createNativeJudge: checkedCall(ticket, createNativeJudge),
+		downloadOpenRouterVideo: checkedCall(ticket, downloadOpenRouterVideo),
+		downloadVideo: checkedCall(ticket, downloadVideo),
+		embed: checkedCall(ticket, embed),
+		embedOpenAI: checkedCall(ticket, embedOpenAI),
+		generateAntigravityImage: checkedCall(ticket, generateAntigravityImage),
+		generateFactoryDroidImage: checkedCall(ticket, generateFactoryDroidImage),
+		generateGoogleImage: checkedCall(ticket, generateGoogleImage),
+		generateHostedImage: checkedCall(ticket, generateHostedImage),
+		generateImage: checkedCall(ticket, generateImage),
+		generateOpenAIImage: checkedCall(ticket, generateOpenAIImage),
+		generateOpenRouterImage: checkedCall(ticket, generateOpenRouterImage),
+		pollOpenRouterVideo: checkedCall(ticket, pollOpenRouterVideo),
+		pollVideo: checkedCall(ticket, pollVideo),
+		postSpeechRequest: checkedCall(ticket, postSpeechRequest),
+		rerank: checkedCall(ticket, rerank),
+		rerankOpenRouter: checkedCall(ticket, rerankOpenRouter),
+		stream: checkedCall(ticket, streamRequest),
+		streamSimple: ((model, context, options) => sendStream(model, context, options, ticket)) as typeof streamSimple,
+		submitOpenRouterVideo: checkedCall(ticket, submitOpenRouterVideo),
+		submitVideo: checkedCall(ticket, submitVideo),
+		synthesizeOpenAiSpeech: checkedCall(ticket, synthesizeOpenAiSpeech),
+		synthesizeSpeech: checkedCall(ticket, synthesizeSpeech),
+		synthesizeXaiSpeech: checkedCall(ticket, synthesizeXaiSpeech),
+		transcribeAudio: checkedCall(ticket, transcribeAudio),
+		transcribeOpenAI: checkedCall(ticket, transcribeOpenAI),
+	};
+}

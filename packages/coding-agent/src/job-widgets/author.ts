@@ -26,6 +26,7 @@ import type { CostGateApi } from "../session/cost-gate";
 import type { JobWidgetSourceSample } from "./runtime";
 import { JOB_WIDGET_SPEC_SCHEMA, type JobWidgetSpec } from "./spec";
 import type { JobWidgetBrief } from "./types";
+import { noConversation, ticketedCompleteImpl } from "../session/provider-send";
 
 /** What the author is asked to write a spec for. */
 export interface JobWidgetAuthorRequest {
@@ -247,7 +248,11 @@ export function createModelJobWidgetAuthor(options: ModelJobWidgetAuthorOptions)
 				// job: `/pause` holds the request here.
 				beforeDispatch: agentPauseGate.dispatchHold(signal),
 			},
-			{ telemetry: resolveTelemetry(options.telemetry?.(), sessionId), oneshotKind: "job_widget" },
+			{
+				telemetry: resolveTelemetry(options.telemetry?.(), sessionId),
+				oneshotKind: "job_widget",
+				completeImpl: ticketedCompleteImpl(noConversation("job-widget-author")),
+			},
 		);
 		costGate?.record(response.usage.cost.total);
 		options.onUsage?.(response);

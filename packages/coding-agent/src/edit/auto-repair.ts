@@ -14,7 +14,7 @@
  * raw candidates being reverts — hence the explicit revert rejection.
  */
 import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
-import { completeSimple, retryTransientCompletion } from "@oh-my-pi/pi-ai";
+import { retryTransientCompletion } from "@oh-my-pi/pi-ai";
 import { errorDisplayText } from "@oh-my-pi/pi-ai/error";
 import { diffLineRuns, editDiffString, parseCodeStatus } from "@oh-my-pi/pi-natives";
 import { logger, prompt } from "@oh-my-pi/pi-utils";
@@ -26,6 +26,7 @@ import repairPromptSource from "./auto-repair.md" with { type: "text" };
 import type { AppliedEditSnapshot } from "./blackbox";
 
 import { cfgEditAutoRepairEnabled } from "./settings";
+import { noConversation, sendComplete } from "../session/provider-send";
 
 /** Context lines shown around the culprit hunks. */
 const CONTEXT_LINES = 6;
@@ -386,7 +387,7 @@ export async function attemptEditAutoRepair(options: {
 		const response = await retryTransientCompletion(
 			async () => {
 				session.costGate?.admit();
-				const attempt = await completeSimple(
+				const attempt = await sendComplete(
 					model,
 					{ messages: [{ role: "user", content: builtPrompt, timestamp: Date.now() }] },
 					{
@@ -401,6 +402,7 @@ export async function attemptEditAutoRepair(options: {
 						// the edit with its parse warning, as any slow repair does.
 						beforeDispatch: agentPauseGate.dispatchHold(signal),
 					},
+					noConversation("edit-auto-repair"),
 				);
 				session.costGate?.record(attempt.usage.cost.total);
 				return attempt;

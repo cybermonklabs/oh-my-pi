@@ -1,5 +1,4 @@
 import type { ApiKeyResolver } from "@oh-my-pi/pi-ai";
-import { transcribeAudio } from "@oh-my-pi/pi-ai/transcription";
 import type { Api, Model } from "@oh-my-pi/pi-catalog/types";
 import { AudioCapture } from "@oh-my-pi/pi-natives";
 import type { ModelBrowserRegistry } from "@oh-my-pi/pi-tui/overlays/model-browser";
@@ -14,6 +13,7 @@ import { evaluateSubmitTrigger } from "./submit-trigger";
 import { encodePcm16Wav, floatToPcm16 } from "./wav";
 
 import { cfgSttLanguage, cfgSttSubmitTrigger } from "./settings";
+import { noConversation, sendTranscription } from "../session/provider-send";
 
 export type SttState = "idle" | "recording" | "transcribing";
 
@@ -337,7 +337,7 @@ export class STTController {
 		let finalText = "";
 		try {
 			const language = cfgSttLanguage.get(this.#settings);
-			const result = await transcribeAudio(
+			const result = await sendTranscription(
 				model,
 				{
 					audio: encodePcm16Wav(this.#cloudAudio),
@@ -350,6 +350,7 @@ export class STTController {
 					apiKey: this.#registry.resolver(model, this.#getSessionId?.()),
 					signal: abort.signal,
 				},
+				noConversation("stt-dictation"),
 			);
 			finalText = result.text.trim();
 		} catch (err) {

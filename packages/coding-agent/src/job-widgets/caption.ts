@@ -15,6 +15,7 @@ import systemPrompt from "../prompts/system/job-caption-system.md" with { type: 
 import userPrompt from "../prompts/system/job-caption-user.md" with { type: "text" };
 import { type ModelJobWidgetAuthorOptions, redactWidgetSample, resolveWidgetModel } from "./author";
 import type { JobWidgetBrief } from "./types";
+import { noConversation, ticketedCompleteImpl } from "../session/provider-send";
 
 /**
  * Writes the caption of a command's job from its brief (command, intent,
@@ -99,7 +100,11 @@ export function createModelJobCaptionWriter(options: ModelJobWidgetAuthorOptions
 				disableReasoning: true,
 				maxTokens: MAX_CAPTION_TOKENS,
 			},
-			{ telemetry: resolveTelemetry(options.telemetry?.(), sessionId), oneshotKind: "job_caption" },
+			{
+				telemetry: resolveTelemetry(options.telemetry?.(), sessionId),
+				oneshotKind: "job_caption",
+				completeImpl: ticketedCompleteImpl(noConversation("job-widget-caption")),
+			},
 		);
 		costGate?.record(response.usage.cost.total);
 		options.onUsage?.(response);

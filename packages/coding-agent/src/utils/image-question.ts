@@ -1,7 +1,7 @@
 import { agentPauseGate, instrumentedCompleteSimple, resolveTelemetry } from "@oh-my-pi/pi-agent-core";
 import { errorDisplayText } from "@oh-my-pi/pi-ai/error";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
-import { type Api, type AssistantMessage, completeSimple, type Model, type Usage } from "@oh-my-pi/pi-ai";
+import type { Api, AssistantMessage, Model, Usage } from "@oh-my-pi/pi-ai";
 import { prompt } from "@oh-my-pi/pi-utils";
 import { extractTextContent } from "../commit/utils";
 import {
@@ -18,6 +18,7 @@ import type { LoadedImageInput } from "./image-loading";
 
 import { cfgImagesBlockImages } from "../modes/settings";
 import { cfgImagesQuestionTimeoutMs } from "../tools/settings";
+import type { CompleteImpl } from "../session/provider-send";
 
 /** Vision-capable model selected for an explicit image question. */
 export interface ResolvedImageQuestionModel {
@@ -86,7 +87,7 @@ export async function askImageQuestion(
 	image: LoadedImageInput,
 	question: string,
 	signal: AbortSignal | undefined,
-	completeImpl: typeof completeSimple = completeSimple,
+	completeImpl: CompleteImpl,
 ): Promise<ImageQuestionResult> {
 	if (cfgImagesBlockImages.get(session.settings)) {
 		throw new ToolError(

@@ -149,6 +149,23 @@ export const SESSION_REQUEST_PATHS = {
 		refused:
 			"built once more from the committed conversation; a refusal after that skips the extraction, and a notice names the cause",
 	},
+	"speech-enhance": {
+		source: "side",
+		sends: "one block of a streamed or final assistant reply (thinking too in `all` mode), rewritten for speech",
+		refused: "the rewrite is dropped and the block falls back to the mechanical cleanup, with no request",
+	},
+	"mnemopi-extract": {
+		source: "side",
+		sends: "Mnemopi's fact extraction over the user turns a turn end retains",
+		refused:
+			"the turn's entries still on the committed branch are sent once under a new ticket; with no user message left, or on a second refusal, the extraction is dropped with a log line",
+	},
+	"annotate-summary": {
+		source: "side",
+		sends: "`/annotate`'s summary of a session message the user picked",
+		refused:
+			"the message is re-read from the committed branch and sent once more; a message gone from it is reported to the user",
+	},
 	"compaction-summary": {
 		source: "journal",
 		sends: "a compaction's summary request: the branch's entries",
@@ -268,6 +285,171 @@ export const NO_CONVERSATION_REQUESTS = {
 		file: "packages/coding-agent/src/sdk.ts",
 		reason:
 			"the Codex Responses WebSocket opened when a session is created, before its first turn: a connection and its session id, no message of the conversation",
+	},
+	"auth-gateway-check-probe": {
+		file: "packages/coding-agent/src/cli/auth-gateway-cli.ts",
+		reason:
+			"`omp auth-gateway check --strict`: a fixed connectivity prompt to each credential's model; no omp session runs in this process",
+	},
+	"auth-gateway-http": {
+		file: "packages/coding-agent/src/cli/auth-gateway-cli.ts",
+		reason: "`omp auth-gateway serve` forwards an outside client's own request; no omp session runs in this process",
+	},
+	"auth-gateway-stdio": {
+		file: "packages/coding-agent/src/cli/auth-gateway-stdio.ts",
+		reason:
+			"`omp auth-gateway stdio` forwards an outside client's own request read from stdin; no omp session runs in this process",
+	},
+	bench: {
+		file: "packages/coding-agent/src/cli/bench-cli.ts",
+		reason: "`omp bench`: its fixed benchmark prompts; no session",
+	},
+	"dry-balance": {
+		file: "packages/coding-agent/src/cli/dry-balance-cli.ts",
+		reason: "`omp dry-balance`: a fixed probe prompt per credential; no session",
+	},
+	"if-bench": {
+		file: "packages/coding-agent/src/if-bench/index.ts",
+		reason: "the instruction-following bench: its fixed dataset prompts; no session",
+	},
+	"commit-changelog": {
+		file: "packages/coding-agent/src/commit/changelog/generate.ts",
+		reason: "`omp commit`: the staged diff and the changelog's current entries; no conversation",
+	},
+	"commit-conventional": {
+		file: "packages/coding-agent/src/commit/conventional/inference.ts",
+		reason: "`omp commit`: analysis prompts built from the staged diff; no conversation",
+	},
+	"commit-message": {
+		file: "packages/coding-agent/src/utils/commit-message-generator.ts",
+		reason: "an isolated task's commit message: the task's diff; no conversation",
+	},
+	"edit-auto-repair": {
+		file: "packages/coding-agent/src/edit/auto-repair.ts",
+		reason:
+			"the edit tool call's own argument and the file it edits, written by the model in a turn whose model call carried the ticket",
+	},
+	"eval-completion": {
+		file: "packages/coding-agent/src/eval/completion-bridge.ts",
+		reason:
+			"an eval cell's `completion()` prompt: the tool call's own argument, written by the model in a turn whose model call carried the ticket",
+	},
+	"read-image-question": {
+		file: "packages/coding-agent/src/tools/read.ts",
+		reason:
+			"`read <image>?q=`: the image file and the question, the tool call's own argument, written by the model in a turn whose model call carried the ticket",
+	},
+	"image-gen-tool": {
+		file: "packages/coding-agent/src/tools/image-gen.ts",
+		reason:
+			"the image tool's prompt and input images: the tool call's own argument, written by the model in a turn whose model call carried the ticket",
+	},
+	"tts-tool": {
+		file: "packages/coding-agent/src/tools/tts.ts",
+		reason:
+			"the tts tool's text: the tool call's own argument, written by the model in a turn whose model call carried the ticket",
+	},
+	"web-search-anthropic": {
+		file: "packages/coding-agent/src/web/search/providers/anthropic.ts",
+		reason:
+			"the web search query: the tool call's own argument, written by the model in a turn whose model call carried the ticket",
+	},
+	"web-search-codex": {
+		file: "packages/coding-agent/src/web/search/providers/codex.ts",
+		reason:
+			"the web search query: the tool call's own argument, written by the model in a turn whose model call carried the ticket",
+	},
+	"web-search-gemini-code-assist": {
+		file: "packages/coding-agent/src/web/search/providers/gemini.ts",
+		reason:
+			"the web search query (Cloud Code Assist): the tool call's own argument, written by the model in a turn whose model call carried the ticket",
+	},
+	"web-search-gemini-api": {
+		file: "packages/coding-agent/src/web/search/providers/gemini.ts",
+		reason:
+			"the web search query (Gemini API): the tool call's own argument, written by the model in a turn whose model call carried the ticket",
+	},
+	"web-search-openai": {
+		file: "packages/coding-agent/src/web/search/providers/openai.ts",
+		reason:
+			"the web search query: the tool call's own argument, written by the model in a turn whose model call carried the ticket",
+	},
+	"web-search-openrouter": {
+		file: "packages/coding-agent/src/web/search/providers/openrouter.ts",
+		reason:
+			"the web search query: the tool call's own argument, written by the model in a turn whose model call carried the ticket",
+	},
+	"web-search-perplexity-responses": {
+		file: "packages/coding-agent/src/web/search/providers/perplexity.ts",
+		reason:
+			"the web search query (Responses API): the tool call's own argument, written by the model in a turn whose model call carried the ticket",
+	},
+	"web-search-perplexity-completions": {
+		file: "packages/coding-agent/src/web/search/providers/perplexity.ts",
+		reason:
+			"the web search query (Chat Completions API): the tool call's own argument, written by the model in a turn whose model call carried the ticket",
+	},
+	"web-search-xai": {
+		file: "packages/coding-agent/src/web/search/providers/xai.ts",
+		reason:
+			"the web search query: the tool call's own argument, written by the model in a turn whose model call carried the ticket",
+	},
+	"x-reader": {
+		file: "packages/coding-agent/src/web/scrapers/twitter.ts",
+		reason:
+			"the X post the read tool was given: the tool call's own argument, written by the model in a turn whose model call carried the ticket",
+	},
+	"job-widget-author": {
+		file: "packages/coding-agent/src/job-widgets/author.ts",
+		reason: "a background job's redacted output samples; no conversation text",
+	},
+	"job-widget-caption": {
+		file: "packages/coding-agent/src/job-widgets/caption.ts",
+		reason:
+			"a bash call's command and intent: the tool call's own argument, written by the model in a turn whose model call carried the ticket",
+	},
+	"skill-description": {
+		file: "packages/coding-agent/src/extensibility/skill-descriptions.ts",
+		reason: "a skill file's description text to compress; no conversation",
+	},
+	"memories-stage-one": {
+		file: "packages/coding-agent/src/memories/index.ts",
+		reason:
+			"a finished thread's stored rollout items read from disk, with no live session that could build the request",
+	},
+	"memories-consolidation": {
+		file: "packages/coding-agent/src/memories/index.ts",
+		reason:
+			"raw memories and rollout summaries already derived from finished threads, with no live session that could build the request",
+	},
+	"mnemopi-consolidation": {
+		file: "packages/coding-agent/src/mnemopi/backend.ts",
+		reason:
+			"Mnemopi's requests other than a retained turn's extraction (consolidation of stored memories, a `retain` tool's text): stored memories and tool arguments, no live history",
+	},
+	"sharpshooter-consolidate": {
+		file: "packages/coding-agent/src/sharpshooter/consolidate.ts",
+		reason: "sharpshooter's stored memory files; no conversation",
+	},
+	"stt-dictation": {
+		file: "packages/coding-agent/src/stt/stt-controller.ts",
+		reason: "the user's dictated audio, sent to be transcribed before it becomes a message; no history",
+	},
+	"connection-prewarm": {
+		file: "packages/coding-agent/src/session/connection-prewarm.ts",
+		reason: "a `HEAD` to the model's host; no body",
+	},
+	"legacy-pi-ai": {
+		file: "packages/coding-agent/src/extensibility/legacy-pi-ai-shim.ts",
+		reason: "a legacy extension's own request over what it passes",
+	},
+	"legacy-coding-agent-compact": {
+		file: "packages/coding-agent/src/extensibility/legacy-pi-coding-agent-shim.ts",
+		reason: "a legacy extension's own compaction request over what it passes",
+	},
+	"provider-files-purge": {
+		file: "packages/coding-agent/src/cli/images-cli.ts",
+		reason: "`omp images purge`: deletes of cached provider file handles by id; no conversation",
 	},
 } as const satisfies Record<string, { file: `packages/coding-agent/src/${string}.ts`; reason: string }>;
 
