@@ -107,7 +107,7 @@ export default {
 				const type = literalString(node.arguments[0]);
 				if (type === "task") {
 					taskJobs.push(node);
-					if (file !== ANCHOR && !propertyOf(node.arguments[3], "ownerId")) {
+					if (file !== ANCHOR && node.arguments[3]?.type === "ObjectExpression" && !propertyOf(node.arguments[3], "ownerId")) {
 						context.report({ node, messageId: "unowned" });
 					}
 				} else if (type === undefined && /manager$/i.test(endName(calledMember(node).receiver) ?? "")) {
