@@ -48,6 +48,21 @@ function failures(error: unknown): string[] {
 	return [error instanceof Error ? error.message : String(error)];
 }
 
+/**
+ * A SQLite rollback failure: an `AggregateError` of the failures, whose cause is the store's own StoreError with the
+ * same text after the store's prefix, so storeErrorFields keeps that text when it logs the failure.
+ */
+function expectRollbackFailure(failure: unknown): void {
+	expect(failure).toBeInstanceOf(AggregateError);
+	const { cause, message } = failure as AggregateError;
+	expect(cause).toBeInstanceOf(Error);
+	expect([(cause as Error).constructor.name, (cause as Error).name, (cause as Error).message]).toEqual([
+		"StoreError",
+		"StoreError",
+		`SqlSessionStorage: ${message}`,
+	]);
+}
+
 /** A store on a private in-memory database, with `before` deciding what each of its statements does. */
 async function memoryStore(
 	table: string,
@@ -89,7 +104,7 @@ it("closes its SQLite connection when a failed transaction's ROLLBACK fails for 
 	const failure = await rejectionOf(storage.writeText("/sessions/p/write.jsonl", "body\n"));
 
 	// The caller learns both failures: the write's own, and the rollback that could not clean up after it.
-	expect(failure).toBeInstanceOf(AggregateError);
+	expectRollbackFailure(failure);
 	expect(failures(failure)).toEqual(["database is locked", "disk I/O error"]);
 	expect(sent.map(statement => statement.sql)).toContain("ROLLBACK");
 	// And the transaction did not survive its own failed cleanup: the file's write lock is free.
@@ -157,7 +172,7 @@ it("closes its SQLite connection when the ROLLBACK failure only says the transac
 	const path = "/sessions/p/claimed.jsonl";
 	const failure = await rejectionOf(storage.writeText(path, "body\n"));
 
-	expect(failure).toBeInstanceOf(AggregateError);
+	expectRollbackFailure(failure);
 	// The write did not commit, so no read of it may answer its bytes.
 	const read = await storage.readText(path).then(
 		text => text,
@@ -204,7 +219,7 @@ it("reports a connection it could not close, with every failure, instead of the 
 		const failure = await rejectionOf(storage.writeText("/sessions/p/unclosed.jsonl", "body\n"));
 
 		// Both original failures reach the caller, and the close's own failure beside them, not instead of them.
-		expect(failure).toBeInstanceOf(AggregateError);
+		expectRollbackFailure(failure);
 		expect(failures(failure).slice(0, 2)).toEqual(["database is locked", "disk I/O error"]);
 		expect(failures(failure)).toHaveLength(3);
 		// And the error says what is true: the connection was not closed, which the held write lock shows.
@@ -234,7 +249,7 @@ it("tries the ROLLBACK again on a private database, where a close would destroy 
 		failing = true;
 		const failure = await rejectionOf(storage.writeText("/sessions/p/lost.jsonl", "lost\n"));
 
-		expect(failure).toBeInstanceOf(AggregateError);
+		expectRollbackFailure(failure);
 		expect(failures(failure)).toEqual(["database is locked", "disk I/O error"]);
 		// The database is still there: its sessions read back, and the store writes again.
 		failing = false;
@@ -260,7 +275,7 @@ it("closes a private database's connection when the second ROLLBACK fails too", 
 		failing = true;
 		const failure = await rejectionOf(storage.writeText("/sessions/p/wedged.jsonl", "body\n"));
 
-		expect(failure).toBeInstanceOf(AggregateError);
+		expectRollbackFailure(failure);
 		expect((failure as AggregateError).message).toContain("closed");
 		failing = false;
 		// The connection is gone, so the next write fails at once instead of joining the open transaction.

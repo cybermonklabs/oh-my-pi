@@ -1,6 +1,6 @@
-// The store's StoreError, imported from the store module.
-import { StoreError } from "./sql-session-storage";
+// Another file uses the store without spelling its prefix.
+import { SqlSessionStorage } from "./sql-session-storage";
 
-export function refuse(): Error {
-	return new StoreError("SqlSessionStorage: an error of the store's own StoreError, authored in another file");
+export function describe(): string {
+	return `${SqlSessionStorage.name} keeps its sessions in a SQL database`;
 }

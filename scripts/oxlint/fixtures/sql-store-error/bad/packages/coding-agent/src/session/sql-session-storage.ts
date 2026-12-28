@@ -1,7 +1,18 @@
-// Planted: `SqlSessionStorage:` messages authored by errors that are no StoreError, one per line.
+// Planted: errors the store throws or builds that the rule does not list, and its prefix spelled outside its
+// factory. Rounds 1 to 5 found each row's form; round 6 reads the store by an allowlist.
+import { toError } from "@oh-my-pi/pi-utils";
+import { SessionWriteConflictError } from "./elsewhere";
+import { SessionReadConflictError } from "./session-storage";
+import { STORE_NAME, ZzStoreFailure } from "./zz-store-words";
+
 declare const detail: string;
 
-class StoreError extends Error {}
+/** The one factory of store messages: it writes the prefix before the text it is given. */
+class StoreError extends Error {
+	constructor(message: string, options?: ErrorOptions) {
+		super(`SqlSessionStorage: ${message}`, options);
+	}
+}
 
 class Refused extends Error {
 	constructor() {
@@ -22,7 +33,7 @@ const E = Error;
 
 export function author(): Error[] {
 	return [
-		new StoreError("SqlSessionStorage: the one site here that is right"),
+		new StoreError("the one site here that is right"),
 		new Error("SqlSessionStorage: a bare Error"),
 		new Error('SqlSessionStorage: a bare Error, "single-quoted"'),
 		new TypeError(`SqlSessionStorage: a TypeError from a template ${detail}`),
@@ -167,4 +178,102 @@ export function rewritten(): Error[] {
 		new Rebound("SqlSessionStorage: StoreError rebound by a destructuring assignment"),
 		new Narrowed("SqlSessionStorage: StoreError rebound by &&="),
 	];
+}
+
+// Round 6: the store module is read by an allowlist. Each row below is a form the readers found, or one the lists
+// leave out, written without the prefix unless the row is about the prefix.
+declare const key: string;
+declare const work: Promise<void>;
+declare function make(message: string): Error;
+const NAME = "SqlSessionStorage";
+const STOP = new StoreError("a stop thrown through a name");
+class Returns {
+	constructor() {
+		return new StoreError("a constructor that returns an error");
+	}
+}
+
+export async function listed(): Promise<unknown[]> {
+	return [
+		await Promise.reject("SqlSessionStorage: SQLite answered PRAGMA data_version with no row"),
+		await Promise.reject("SQLite answered PRAGMA data_version with no row"),
+		await Promise.reject(new Error("a rejection with a built-in error")),
+		new ZzStoreFailure(`${STORE_NAME}: an imported class handed an imported name`),
+		new Error({ __proto__: { toString: () => String.fromCharCode(83) + " marker" } } as unknown as string),
+		new Error(String.fromCharCode(83, 113, 108) + " marker"),
+		new globalThis[key]("a constructor read off the global object by a computed key"),
+		new SessionWriteConflictError("p", 1, 2),
+		new Middle(),
+		new Returns(),
+		new Date(),
+		new Promise<void>(resolve => resolve()),
+		new AggregateError([], "an AggregateError with no cause"),
+		new AggregateError([], "an AggregateError whose cause is no StoreError", { cause: make("x") }),
+		new (flag ? StoreError : Error)("a constructor chosen by a condition"),
+		new StoreError("x").constructor("a constructor read off an error"),
+		Reflect.construct(StoreError, ["Reflect builds what it is handed"]),
+		structuredClone(STOP),
+		new Function("return 1"),
+		Error.prepareStackTrace,
+		globalThis.Error,
+		new SessionReadConflictError("SqlSessionStorage: a listed class handed the prefix"),
+		new StoreError(`${NAME}: the store's name held in a constant`),
+		"SqlSessionStorage : the store's name before a spaced colon",
+	];
+}
+
+export function thrown(kind: number): void {
+	const { promise, reject: fail } = Promise.withResolvers<void>();
+	const { reject } = Promise.withResolvers<void>();
+	switch (kind) {
+		case 0:
+			throw "SQLite answered PRAGMA data_version with no row";
+		case 1:
+			throw make("an unlisted function");
+		case 2:
+			throw STOP;
+		case 3:
+			throw flag ? new StoreError("a") : new StoreError("b");
+		case 4:
+			throw new ZzStoreFailure("SqlSessionStorage: an imported class handed the prefix");
+		case 5:
+			try {
+				void promise;
+			} catch (err) {
+				err = new StoreError("a rethrow of a written name");
+				throw err;
+			}
+			return;
+		case 6:
+			try {
+				void promise;
+			} catch ({ cause }) {
+				throw cause;
+			}
+			return;
+		case 7:
+			void work.then(err => {
+				throw err;
+			});
+			return;
+		case 8:
+			fail("a reject under another name");
+			return;
+		case 9:
+			[kind].forEach(reject);
+			return;
+		case 10:
+			throw toError(`${STORE_NAME}: toError handed an imported name`);
+		default:
+			reject("a reject of no error");
+	}
+}
+
+// Round 6: forms the store does not use, so the rule allows none of them: `Error.captureStackTrace`, a member of the
+// global object that is no error builder, and a `reject` handed on uncalled.
+export function unused(): void {
+	const { reject } = Promise.withResolvers<void>();
+	Error.captureStackTrace(STOP);
+	globalThis.queueMicrotask(() => {});
+	void work.then(undefined, reject);
 }

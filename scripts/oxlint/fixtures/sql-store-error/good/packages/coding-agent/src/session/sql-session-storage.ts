@@ -1,100 +1,123 @@
-// Every `SqlSessionStorage:` message is authored by the StoreError this file declares at its top level, or by a class
-// of this file that extends it, or reaches nothing that can build an error.
-declare const detail: string;
+// Each form the store may throw or build, which omp/sql-store-error lists, at least once: a mutant that drops a list
+// entry or an allowance turns this tree red.
+import { ConcatSink, logger } from "@oh-my-pi/pi-utils";
+import { IndexedSessionStorage, SessionAppendBatchRolledBackError } from "./indexed-session-storage";
+import {
+	SessionLeaseLostError,
+	SessionReadConflictError,
+	SessionWriteConflictError,
+	storeUnavailable,
+} from "./session-storage";
+import { eexist, enoent } from "./session-storage-errors";
 
-export class StoreError extends Error {
-	constructor(message: string, options?: ErrorOptions) {
-		super(message, options);
+/** The one factory of store messages: it writes the prefix before the text it is given. */
+class StoreError extends Error {
+	constructor(
+		message: string,
+		readonly reason?: string,
+		options?: ErrorOptions,
+	) {
+		super(`SqlSessionStorage: ${message}`, options);
 		this.name = "StoreError";
 	}
 }
 
+/** A class of the module that extends StoreError, and one that extends that. */
 class FenceLockRefused extends StoreError {
-	constructor() {
-		super("SqlSessionStorage: a fence's lock read was refused");
+	constructor(readonly refusal: unknown) {
+		super("a fence's lock read was refused within its bound", undefined, { cause: refusal });
 	}
 }
-
 class LateFenceLockRefused extends FenceLockRefused {}
 
-class BlobsGoneError extends LateFenceLockRefused {
-	constructor(count: number) {
-		super(`SqlSessionStorage: ${count} session image(s) are gone`);
+/** The listed error classes the module declares. */
+export class SessionRenameRaceError extends Error {
+	constructor(src: string) {
+		super(`Session rename of ${src} met a new session`);
 	}
 }
+class LeaseFenceCause extends Error {}
 
-/** A message held in a constant: each place it is read hands it to the StoreError or compares it. */
-const REFUSAL = "SqlSessionStorage: a write was refused by a constant";
-/** A constant that is no store message, read inside a template that starts with it. */
-const DRIVER = "the driver";
-
-/** A function of this file whose parameter reaches only the StoreError. */
-function refuse(message: string): StoreError {
-	return new StoreError(message);
+/** Classes of the module that build no error: one that extends nothing, one that extends a listed import. */
+class Tier {
+	constructor(readonly name: string) {}
 }
+class Storage extends IndexedSessionStorage {}
 
-class Writer {
-	/** A private method whose parameter reaches only the StoreError. */
-	#refused(message: string): StoreError {
-		return new StoreError(message);
+export class Store {
+	/** The listed helper: each return is the rollback failure's AggregateError, with its StoreError cause. */
+	async #sqliteRollbackFailure(err: unknown, again: unknown): Promise<AggregateError> {
+		const message = "a SQLite transaction failed and its ROLLBACK failed too";
+		return new AggregateError([err, again], message, { cause: new StoreError(message) });
 	}
 
-	write(): StoreError {
-		return this.#refused("SqlSessionStorage: a write refused through a private method");
+	async thrown(kind: number, path: string, work: Promise<void>): Promise<void> {
+		switch (kind) {
+			case 0:
+				throw new StoreError("a write was refused");
+			case 1:
+				throw new FenceLockRefused(path);
+			case 2:
+				throw new LateFenceLockRefused(path);
+			case 3:
+				throw new SessionAppendBatchRolledBackError(path, undefined);
+			case 4:
+				throw new SessionLeaseLostError(path, "id");
+			case 5:
+				throw new SessionReadConflictError(path);
+			case 6:
+				throw new SessionWriteConflictError(path, 1, 2);
+			case 7:
+				throw eexist(path);
+			case 8:
+				throw enoent(path);
+			case 9:
+				throw storeUnavailable("lease check timed out", Object.assign(new LeaseFenceCause(""), { errno: "55P03" }));
+			case 10:
+				throw new SessionRenameRaceError(path);
+			case 11:
+				throw await this.#sqliteRollbackFailure(path, undefined);
+			case 12:
+				return Promise.reject(new StoreError("a rejection"));
+			case 13:
+				try {
+					await work;
+				} catch (err) {
+					if (err instanceof AggregateError) logger.warn("a rollback failure");
+					throw err;
+				}
+				return;
+			case 14:
+				return work.catch(err => {
+					throw err;
+				});
+			case 15:
+				return work.then(undefined, err => Promise.reject(err));
+			default: {
+				const { promise, resolve, reject } = Promise.withResolvers<void>();
+				work.then(resolve, err => reject(err));
+				if (kind < 0) reject(new StoreError("a negative kind"));
+				return promise;
+			}
+		}
 	}
-}
 
-export function author(count: number, error: Error): unknown[] {
-	// A warning through a built-in that builds no error; a comparison with the store's message.
-	console.warn("SqlSessionStorage: the session table has no index on path");
-	console.warn.call(console, "SqlSessionStorage: a warning through .call");
-	const refused = error.message === REFUSAL;
-	return [
-		refused,
-		new Writer().write(),
-		refuse("SqlSessionStorage: a write refused through a function of this file"),
-		new StoreError("SqlSessionStorage: a write was refused"),
-		new StoreError('SqlSessionStorage: a "single-quoted" message'),
-		new StoreError("SqlSessionStorage: " + detail),
-		new StoreError(REFUSAL),
-		new FenceLockRefused(),
-		new BlobsGoneError(count),
-		new LateFenceLockRefused(),
-		new Error("the driver closed the connection"),
-		new Error(`${DRIVER} closed the connection, read through a constant`),
-		new AggregateError([new Error("x")], "two failures, neither the store's"),
-		// A constructor that builds no error, inside a StoreError, by its name, through an alias, off globalThis.
-		new StoreError(new RegExp("SqlSessionStorage: a pattern").source),
-		new StoreError(String(new R("SqlSessionStorage: (\\w+)"))),
-		new StoreError(String(new Pattern("SqlSessionStorage: (\\d+)"))),
-		new StoreError(new URL("SqlSessionStorage:session").protocol),
-		// StoreError through an alias, and a message in a tagged template.
-		new S("SqlSessionStorage: an alias of StoreError"),
-		new StoreError(String.raw`SqlSessionStorage: a raw message`),
-	];
-}
-
-const R = RegExp;
-const { RegExp: Pattern } = globalThis;
-const S = StoreError;
-
-// The store's StoreError either way a condition goes, a raw template whose `\x3a` builds no colon (named, and
-// through a constant that holds String.raw), and a concatenation that spells another prefix.
-declare const flag: boolean;
-const raw = String.raw;
-
-export function chosen(): Error[] {
-	return [
-		new (flag ? StoreError : S)("SqlSessionStorage: StoreError either way"),
-		new Error(String.raw`SqlSessionStorage\x3a the raw text holds no colon`),
-		new Error(raw`SqlSessionStorage\x3a the raw text of String.raw held in a constant holds no colon`),
-		new Error("SqlSession" + "s: not the store's prefix"),
-	];
-}
-
-// A constructor that builds no error, read off globalThis with `?.` and held in a constant, inside a StoreError.
-const Text = globalThis?.String;
-
-export function optional(): StoreError {
-	return new StoreError(Text("SqlSessionStorage: a message through String read off globalThis with ?."));
+	built(): unknown[] {
+		logger.warn("SqlSessionStorage could not close a connection");
+		return [
+			new Map(),
+			new Set(),
+			new WeakMap(),
+			new WeakSet(),
+			new RegExp("x"),
+			new TextDecoder(),
+			new Uint8Array(1),
+			new Uint32Array(1),
+			new Bun.CryptoHasher("sha256"),
+			new Bun.SHA256(),
+			new ConcatSink(),
+			new Tier("blobs"),
+			new Storage(),
+		];
+	}
 }
