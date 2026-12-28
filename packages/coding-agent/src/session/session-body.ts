@@ -12,9 +12,10 @@ import { getPrivateTempDir } from "@oh-my-pi/pi-utils/dirs";
 import { digestChunksSync, digestStream } from "../utils/file-hash";
 import { openPrivateTempFile, openPrivateTempFileSync, type PrivateTempFile } from "../utils/owner-private-dir";
 import { BLOCK_ZSTD_LEVEL } from "./block-zstd-level";
-import type { SessionStorageBackend } from "./indexed-session-storage";
+import type { SessionKeyGuard, SessionStorageBackend } from "./indexed-session-storage";
 import {
 	LINE_STREAM_CHUNK,
+	SessionKeyReplacedError,
 	SessionLeaseLostError,
 	SessionWriteConflictError,
 	sessionHeaderIdInPrefix,
@@ -40,8 +41,14 @@ export interface FullBody {
 	/**
 	 * Store the body, unless `mayPublish` (the commit guard) answers false
 	 * before the write starts or, for a streamed write, at the stream's end.
+	 * `guard` goes to the backend's write ({@link SessionKeyGuard}).
 	 */
-	publish(mtimeMs: number, expectedSize: number | null | undefined, mayPublish?: () => boolean): Promise<void>;
+	publish(
+		mtimeMs: number,
+		expectedSize: number | null | undefined,
+		mayPublish?: () => boolean,
+		guard?: SessionKeyGuard,
+	): Promise<void>;
 	/** Whether the backend holds exactly this body. */
 	isStored(): Promise<boolean>;
 	/** Free what the body holds, once its publish (and any read-back) has settled. */
@@ -469,9 +476,9 @@ export class FullBodies {
 		return {
 			byteLength: Buffer.byteLength(content, "utf-8"),
 			title,
-			publish: async (mtimeMs, expectedSize, mayPublish) => {
+			publish: async (mtimeMs, expectedSize, mayPublish, guard) => {
 				if (mayPublish?.() === false) return;
-				await this.#backend.writeFull(path, content, mtimeMs, title, expectedSize);
+				await this.#backend.writeFull(path, content, mtimeMs, title, expectedSize, guard);
 			},
 			// The stored text as it is: the title metadata the read returns beside it is not the body's.
 			isStored: async () => (await this.#backend.readFull(path))?.text === content,
@@ -554,10 +561,19 @@ export class FullBodies {
 		return {
 			byteLength: kept.byteLength,
 			title: kept.title,
-			publish: (mtimeMs, expectedSize, mayPublish) =>
+			publish: (mtimeMs, expectedSize, mayPublish, guard) =>
 				publishStream(
 					chunks =>
-						writeFullStream.call(this.#backend, path, chunks, kept.byteLength, mtimeMs, kept.title, expectedSize),
+						writeFullStream.call(
+							this.#backend,
+							path,
+							chunks,
+							kept.byteLength,
+							mtimeMs,
+							kept.title,
+							expectedSize,
+							guard,
+						),
 					kept.chunks(),
 					mayPublish,
 				),
@@ -603,7 +619,8 @@ export class FullBodies {
 	 * an error naming the session, the path and the cause (and `spoolError`,
 	 * why the spool failed), besides failing the write as any publish does;
 	 * the next full rewrite tries the spool, and this, again. A refusal the
-	 * caller resolves (a size conflict, a lost claim) is not logged.
+	 * caller resolves (a size conflict, a lost claim, a key that holds
+	 * another session) is not logged.
 	 */
 	#streamedBody(
 		path: string,
@@ -629,7 +646,7 @@ export class FullBodies {
 		return {
 			byteLength: measured.bytes,
 			title: measured.title,
-			publish: async (mtimeMs, expectedSize, mayPublish) => {
+			publish: async (mtimeMs, expectedSize, mayPublish, guard) => {
 				try {
 					await publishStream(
 						chunks =>
@@ -641,12 +658,17 @@ export class FullBodies {
 								mtimeMs,
 								measured.title,
 								expectedSize,
+								guard,
 							),
 						streamLines(lines, measured),
 						mayPublish,
 					);
 				} catch (err) {
-					if (!(err instanceof SessionWriteConflictError) && !(err instanceof SessionLeaseLostError)) {
+					if (
+						!(err instanceof SessionWriteConflictError) &&
+						!(err instanceof SessionLeaseLostError) &&
+						!(err instanceof SessionKeyReplacedError)
+					) {
 						logger.error("Session rewrite not stored: its spool cannot be used, and streaming it failed", {
 							session: measured.sessionId,
 							path,

@@ -740,8 +740,10 @@ export interface SessionStorage {
 	 * it carries the whole journal, its header included). `SessionManager` installs one on a store that takes no
 	 * ownership lease, for the sessions a call resumed with its explicit opt-in: nothing else there keeps another
 	 * omp process from storing a different session at the key, and the consent was for the session, not the key.
-	 * Optional: a store without it publishes as before, and only the manager's own checks
-	 * ({@link SessionManager.setSessionName}) apply.
+	 * Redis storage makes the check inside the script that writes, so no other process's write can land between the
+	 * check and the write; an indexed store whose backend cannot ({@link SessionStorageBackend.checksKeyGuards})
+	 * reads the key just before the write instead. Optional: a store without it publishes as before, and only the
+	 * manager's own checks ({@link SessionManager.setSessionName}) apply.
 	 */
 	guardSessionWrites?(guard: (path: string) => string | undefined): void;
 	/**
