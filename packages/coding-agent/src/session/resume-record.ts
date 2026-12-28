@@ -175,6 +175,13 @@ export function buildResumeRecord(source: ResumeRecordSource): ResumeRecord | un
 	}
 }
 
+/**
+ * Adjacent span entries the store-mask walk of {@link buildResumeRecordCandidate} asks in a row before it turns to the
+ * other end of the span. A run reads its cold records in order, so a store that keeps its one latest decompressed block
+ * decompresses each block of a run once.
+ */
+export const MASK_WALK_RUN = 1024;
+
 /** The record {@link buildResumeRecord} builds, before its size cap and error policy: for measurement. */
 export function buildResumeRecordCandidate(source: ResumeRecordSource): ResumeRecord | undefined {
 	const { entries, path, copy, sessionId } = source;
@@ -241,10 +248,27 @@ export function buildResumeRecordCandidate(source: ResumeRecordSource): ResumeRe
 		const held = source.held?.(carried.entry.id);
 		candidates.push({ entry: held ?? carried.entry, onPath: carried.onPath, stored: held === undefined });
 	}
+	// Ask every entry of the span before copying any: a change leaves the record out, and copies made before it would be
+	// thrown away. Ask from both ends, newest first, a run of adjacent entries at a time: on a 450,000-entry session a
+	// change near either end then ends the walk in under 0.2 s, where one direction took 8 s to reach a change at the
+	// other end, and each run reads its records in order, as a cold store's block cache needs.
+	if (maskChanged) {
+		for (let newer = cut.fileIndex, older = from; older < newer;) {
+			const newerRunStart = Math.max(older, newer - MASK_WALK_RUN);
+			for (let index = newer - 1; index >= newerRunStart; index--) {
+				if (maskChanged(entries[index]!, "entry")) return undefined;
+			}
+			newer = newerRunStart;
+			const olderRunEnd = Math.min(newer, older + MASK_WALK_RUN);
+			for (let index = older; index < olderRunEnd; index++) {
+				if (maskChanged(entries[index]!, "entry")) return undefined;
+			}
+			older = olderRunEnd;
+		}
+	}
 	const folded: SessionEntry[] = [];
 	for (let index = from; index < cut.fileIndex; index++) {
 		const entry = entries[index]!;
-		if (maskChanged?.(entry, "entry")) return undefined;
 		ids?.add(entry.id);
 		const copied = copy(withoutRecord(entry));
 		const line = source.line ? source.line(entry.id) : storedSessionLine(entry);
