@@ -1839,6 +1839,7 @@ fn fork_exec(
 				}
 				#[cfg(target_os = "linux")]
 				host.close();
+				libc::syscall(libc::SYS_setpriority, libc::PRIO_PROCESS, 0, omp_builtins::TOOL_NICE);
 				for (n, &ign) in ignore.iter().enumerate().skip(1) {
 					let n = n as i32;
 					if n == libc::SIGKILL || n == libc::SIGSTOP {

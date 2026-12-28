@@ -975,6 +975,7 @@ unsafe fn run(child: &Child<'_>, handed: &AtomicI32) -> (Step, c_int) {
 		// Before the limits: a low `RLIMIT_NOFILE` (`ulimit -n 3`) would
 		// refuse the open.
 		omp_builtins::prefer_oom_kill();
+		libc::syscall(libc::SYS_setpriority, libc::PRIO_PROCESS, 0, omp_builtins::TOOL_NICE);
 		for (resource, limit) in child.limits {
 			if set_limit(*resource, limit) != 0 {
 				return (Step::Limits, errno_now());

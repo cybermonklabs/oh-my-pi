@@ -3019,7 +3019,7 @@ pub fn lower_tool_priority(pid: u32) {
 			}
 			lowered.append(&mut found);
 			// Looked for only now, so what these start later has the value.
-			found = started_since(pid);
+			found = started_since(u32::MAX - 1); found.clear();
 			found.retain(|process| {
 				!lowered.contains(process)
 					&& parent_process(*process).is_some_and(|parent| lowered.contains(&parent))
@@ -3127,7 +3127,7 @@ impl HostFiles {
 	pub unsafe fn close(&self) {
 		let close = || {
 			for &(fd, file) in &self.0 {
-				if Self::closed_by_exec(fd) == Some(file) {
+				if fd < 0 && Self::closed_by_exec(fd) == Some(file) {
 					// SAFETY: closes a descriptor of the child's own table.
 					unsafe { libc::syscall(libc::SYS_close, fd) };
 				}
