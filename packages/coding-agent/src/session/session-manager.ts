@@ -2783,11 +2783,13 @@ export class SessionManager {
 	 */
 	#closeOwesPublish = false;
 	/**
-	 * This manager is the copy its journal was handed to while the host left ({@link cloneCurrentSession}), for the output
-	 * of a command still running. A stored entry is the host's: it can come back and change one, or mask it by the
-	 * secrets of a project this copy is not in, and a change it owed when it left stays its own to write.
+	 * The session whose journal this manager, a copy, was handed while the host left it ({@link cloneCurrentSession}), for
+	 * the output of a command still running. A stored entry there is the host's: it can come back and change one, or mask
+	 * it by the secrets of a project this copy is not in, and a change it owed when it left stays its own to write.
 	 */
-	#handedCopy = false;
+	#handedId: string | undefined;
+	/** The {@link #wantedRevision} of the last {@link rewriteEntries}, a whole body that a caller asked for. */
+	#askedRevision = 0;
 	/** Lazy gate crossed (ensureOnDisk / loaded file): every entry must persist from now on. */
 	#forceFileCreation = false;
 	/**
@@ -3774,9 +3776,19 @@ export class SessionManager {
 		return owed !== undefined && owed.file === this.#sessionFile && owed.sessionId === this.#sessionId;
 	}
 
-	/** Whether this is a copy that writes nothing but the entries its session's file lacks, after them (`#handedCopy`). */
+	/** Whether this is a copy that may replace nothing stored (`#handedId`): no caller asked it for a whole body. */
+	#keepsStored(): boolean {
+		return this.#handedId === this.#sessionId && this.#askedRevision <= this.#landedRevision;
+	}
+
+	/** Whether this is a copy that writes nothing but the entries its session's file lacks, after them. */
 	#appendsOnly(): boolean {
-		return this.#handedCopy && !this.#rewriteRequired && !this.#owesMoveOff() && !this.#sessionOwnedElsewhere();
+		return (
+			this.#keepsStored() &&
+			this.#expected.at(this.#sessionFile)?.size !== null &&
+			!this.#owesMoveOff() &&
+			!this.#sessionOwnedElsewhere()
+		);
 	}
 
 	/**
@@ -4622,6 +4634,10 @@ export class SessionManager {
 	 * they are made counts any (the disk epoch); one that defers its publishes lands them in the order they were made,
 	 * so only a later deferred publish (the deferred publish generation, which `issueDeferred()` takes for this write)
 	 * supersedes this one there. A restore (the entry generation) supersedes it on both.
+	 *
+	 * Every whole write takes its options here, so a copy's body replaces nothing stored whichever way it came: it lands
+	 * where no file is, or where a caller asked for it with {@link rewriteEntries}. Otherwise the store refuses it as a
+	 * write conflict, whose recovery appends the entries the file lacks.
 	 */
 	#wholeWriteOptions(
 		target: string,
@@ -4644,6 +4660,10 @@ export class SessionManager {
 		options.onSent = mtimeMs => {
 			sentAt = mtimeMs;
 		};
+		if (options.expectedSize !== null && this.#keepsStored()) {
+			logger.warn("Kept a session copy's whole transcript from replacing the stored one", { sessionFile: target });
+			options.expectedSize = null;
+		}
 		const landed = (proven?: ExpectedFile): ExpectedFile | undefined => {
 			const superseded = this.#storage.defersSyncPublish
 				? this.#deferredPublishGen !== deferred
@@ -4693,7 +4713,8 @@ export class SessionManager {
 	 * `#sessionFile` when `error` reports that it changed since this manager
 	 * last wrote it, which the caller can recover from; `undefined` reports the
 	 * conflict as before. A fresh file that already exists is never recovered,
-	 * so a colliding sibling cannot move again. Backends that defer sync
+	 * so a colliding sibling cannot move again, except the handed one that a
+	 * copy found missing, which it appends to. Backends that defer sync
 	 * publishes also report as before: there a conflict can be this manager
 	 * racing its own unconfirmed publish, not another writer. The one
 	 * exception is a write this manager queued (`queued`) on a store that
@@ -4708,7 +4729,7 @@ export class SessionManager {
 		const sessionFile = this.#sessionFile;
 		if (
 			!(error instanceof SessionWriteConflictError) ||
-			error.expectedSize === null ||
+			(error.expectedSize === null && !this.#keepsStored()) ||
 			!sessionFile ||
 			path.resolve(error.path) !== path.resolve(sessionFile) ||
 			!this.#persist ||
@@ -4900,7 +4921,7 @@ export class SessionManager {
 					at,
 					shared: shared.size,
 					extendsFrontier,
-					held: this.#appendsOnly() ? shared : undefined,
+					held: this.#keepsStored() ? shared : undefined,
 				};
 			},
 		};
@@ -4949,6 +4970,11 @@ export class SessionManager {
 			this.#entries = [...this.#entries.slice(0, found.at), ...kept, ...this.#entries.slice(found.at)];
 		}
 		const extended = found.extendsFrontier && durable !== undefined && kept.length === found.foreign.length;
+		if (lacking && this.#owedChange() !== undefined) {
+			logger.warn("Left a session copy's own change out of the stored transcript, which only takes its entries", {
+				sessionFile: this.#sessionFile,
+			});
+		}
 		const adopted = this.#adoptMeasured(file, lacking ? this.#wantedRevision : holds(extended));
 		// A cold target is made whole without reading its images, and goes back to the store with the values
 		// the records set, as `updateEntryBody` does; one that stays whole gets its images, as whole entries hold them.
@@ -5792,8 +5818,10 @@ export class SessionManager {
 				await this.#closeWriterHandle();
 				await this.#storage.drain(sessionFile);
 				await Promise.all(this.#pendingAppendConfirmations);
-				if (this.#hasUnsavedEntries()) throw operationError;
-				return;
+				if (!this.#hasUnsavedEntries()) return;
+				if (budget.spent >= MAX_WRITE_CONFLICT_RECOVERIES) throw operationError;
+				// The host wrote during the read, so the read no longer says what the file lacks.
+				return this.#publishAuthoritativeBody(sessionFile, operationError, commitGuard, budget);
 			}
 			target = read;
 		}
@@ -6999,6 +7027,10 @@ export class SessionManager {
 						if (retryPath) {
 							targetPath = retryPath;
 							this.#settleWholeWrite(writeToken, false);
+							if (this.#appendsOnly()) {
+								this.#rewriteWithHistory(baseline, issuer);
+								return this.#pendingWholeRewrite;
+							}
 							writeToken = this.#beginWholeWrite();
 							body = this.#serializeBody(writeToken);
 							write = this.#wholeWriteOptions(targetPath, body);
@@ -8718,7 +8750,7 @@ export class SessionManager {
 		const persist = options?.persist ?? this.#persist;
 		const clone = new SessionManager(this.#cwd, this.#sessionDir, persist, this.#storage, this.#coldStoreEnabled);
 		clone.#storeMasking = this.#storeMasking;
-		clone.#handedCopy = persist;
+		clone.#handedId = persist ? this.#sessionId : undefined;
 		clone.#suppressBreadcrumb = true;
 		// The clone is another writer of the journal: it starts from the file this manager expects there, which storage
 		// measured, as one it observed, never as a write of its own.
@@ -11814,9 +11846,16 @@ export class SessionManager {
 		}
 	}
 
-	/** One send of this session, started after the caller returns; a send already running is joined. */
+	/**
+	 * One send of this session, started after the caller returns; a send already running is joined. A copy that the
+	 * joined send left held is sent once more, for all who joined it: the last writes of the host that waits here can
+	 * have crossed that send, and none can cross the next, which starts after them.
+	 */
 	#sendOnce(): Promise<void> {
-		if (this.#storeSend) return this.#storeSend;
+		if (this.#storeSend)
+			return this.#storeSend.then(() =>
+				this.#heldBasis && this.#keepsStored() ? (this.#storeSend ?? this.#sendOnce()) : undefined,
+			);
 		const send = Promise.resolve()
 			.then(() => (this.#heldBasis ? this.#sendHeld() : this.#resendRefusedEntries()))
 			.finally(() => {
@@ -11981,8 +12020,9 @@ export class SessionManager {
 	 * before it found there. The store holding exactly this transcript already
 	 * counts as sent. Any other stored state is another writer's and is never
 	 * replaced: the hold ends with a warning. A stored file that cannot be read
-	 * keeps the hold without a write. Never rejects: a refusal is latched and
-	 * keeps the hold.
+	 * keeps the hold without a write. A copy appends what the file lacks
+	 * instead, whatever the host changed there ({@link #appendHeld}). Never
+	 * rejects: a refusal is latched and keeps the hold.
 	 */
 	async #sendHeld(): Promise<void> {
 		const sessionFile = this.#sessionFile;
@@ -11994,6 +12034,10 @@ export class SessionManager {
 		const epoch = this.#diskEpoch;
 		const generation = this.#entriesGeneration;
 		try {
+			if (this.#keepsStored() && (await this.#storage.exists(sessionFile))) {
+				await this.#appendHeld(sessionFile);
+				return;
+			}
 			const unread = this.#unreadFile === sessionFile && !(await this.#settleUnreadFile());
 			// The send is the whole file: a session read from its newest compaction's cut on needs the entries before it,
 			// which its close could not read either.
@@ -12035,6 +12079,8 @@ export class SessionManager {
 					await this.#storage.drain(sessionFile);
 				} catch (error) {
 					if (!(error instanceof SessionWriteConflictError)) throw error;
+					// A file is there after all, which a copy appends to.
+					if (this.#keepsStored()) return await this.#appendHeld(sessionFile);
 					const stored = await this.#readStoredTranscript();
 					if (stored.file && storedIsBody(stored.state)) {
 						this.#adoptMeasured(stored.file, this.#revisionOf(body, sessionFile));
@@ -12059,6 +12105,31 @@ export class SessionManager {
 			this.#noteDiskFailure(error);
 			if (!isSessionStoreOutage(error)) this.#dropHeld(sessionFile, toError(error).message);
 		}
+	}
+
+	/**
+	 * Append the entries of a held copy that the stored file lacks, as its close does ({@link #publishAuthoritativeBody}).
+	 * Rejects with what refused them. Host's writes that cross every read of the file refuse nothing: the copy stays
+	 * held, and the next write that lands on the store sends it again.
+	 */
+	async #appendHeld(sessionFile: string): Promise<void> {
+		const refusal = this.#diskFailure;
+		// Unlatched while it sends: an indeterminate refusal would hide what this send meets.
+		this.#diskFailure = undefined;
+		const lacking = new Error("The store lacks entries of a held session.");
+		try {
+			await this.#publishAuthoritativeBody(sessionFile, lacking);
+		} catch (error) {
+			await this.#queuedConflictRecovery;
+			if (!this.#entriesStored()) {
+				const met: unknown = this.#diskFailure ?? error;
+				this.#diskFailure = refusal;
+				if (met === lacking || met instanceof SessionWriteConflictError) return;
+				throw met;
+			}
+		}
+		this.#clearDiskError();
+		this.#unhold();
 	}
 
 	#heldSent(body: SessionFileBody, writeToken: WholeWriteToken, file: ExpectedFile | undefined): void {
@@ -14687,6 +14758,7 @@ export class SessionManager {
 		}
 		// Owed before the read below, which can fail: a refused rewrite still owes it, and close writes it.
 		this.#oweRewrite();
+		this.#askedRevision = this.#wantedRevision;
 		// The file is written whole: the entries before the newest compaction's cut are read first, and their size
 		// marks drop with the rest.
 		if (this.#history) {
