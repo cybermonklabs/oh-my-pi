@@ -244,6 +244,7 @@ import {
 	carrySpendSidecar,
 	copyTreeJournals,
 	heldJournalSpend,
+	isUncopiedJournalOf,
 	markUncopiedJournals,
 	isSpendSidecarName,
 	moveSpendSidecar,
@@ -4079,7 +4080,9 @@ export class SessionManager {
 	 * sibling, and move this transcript, `childFile`, to the same relative path
 	 * under the last sibling's artifacts directory once the parent's artifact
 	 * copy there has landed. An existing destination must hold this same child
-	 * journal before the follow adopts the path. A refused destination leaves
+	 * journal before the follow adopts the path, or be the empty journal the
+	 * parent's copy left marked uncopied for this transcript (the parent's own
+	 * copy, pending, which the follow fills). A refused destination leaves
 	 * the entries pending and the failure visible to flush and close.
 	 * When the parent does not go on here (another process holds or moved it,
 	 * and nothing records where), this transcript forks to a session of its own
@@ -4159,7 +4162,7 @@ export class SessionManager {
 			return undefined;
 		});
 		if (!destination || !stillFollowing()) return;
-		const nextSize = this.#storage.existsSync(next) ? this.#storage.statSync(next).size : null;
+		let nextSize = this.#storage.existsSync(next) ? this.#storage.statSync(next).size : null;
 		const header = destination.header;
 		const own = this.#header;
 		if (
@@ -4169,14 +4172,30 @@ export class SessionManager {
 				header.timestamp !== own.timestamp ||
 				(header.parentSession ?? null) !== (own.parentSession ?? null))
 		) {
-			this.#noteDiskFailure(new Error(`Cannot follow the parent: ${next} does not hold this child journal.`));
-			return;
+			// The parent's copy of this transcript that failed left an empty journal there, marked uncopied with this
+			// transcript as its source (`markUncopiedJournals`): that is the parent's own copy, pending, which this
+			// transcript fills. Anything else there is another journal, and the follow refuses it.
+			const pending =
+				!header &&
+				nextSize === 0 &&
+				(await isUncopiedJournalOf(this.#storage, next, childFile).catch(error => {
+					if (stillFollowing()) this.#noteDiskFailure(error);
+					return undefined;
+				}));
+			if (pending === undefined || !stillFollowing()) return;
+			// The size read again after the mark's read: a write there since makes it another journal's.
+			nextSize = this.#storage.existsSync(next) ? this.#storage.statSync(next).size : null;
+			if (!pending || nextSize !== 0) {
+				this.#noteDiskFailure(new Error(`Cannot follow the parent: ${next} does not hold this child journal.`));
+				return;
+			}
 		}
 		this.#closeWriterEventually();
 		this.#sessionClaim?.release?.();
 		this.#sessionClaim = undefined;
 		this.#sessionFile = next;
-		// The parent's copy holds a copy of this transcript, which this manager goes on in.
+		// The parent's copy holds a copy of this transcript (or will, once this manager fills its pending copy), which
+		// this manager goes on in.
 		this.#journal = { copiedFrom: this.#journal };
 		this.#heldAdoptionFile = undefined;
 		if (this.#activeSwitch) this.#activeSwitch.left = { id: this.#sessionId, file: next };
