@@ -29,6 +29,14 @@
 		"eslint/no-unmodified-loop-condition": "off",
 		"eslint/no-unused-expressions": "off"
 	},
+	"overrides": [
+		{
+			"files": ["packages/*/src/**/*.{ts,tsx}"],
+			"rules": {
+				"omp/model-route-census": "error"
+			}
+		}
+	],
 	"ignorePatterns": [
 		"**/vendor/**",
 		"**/node_modules/**",
