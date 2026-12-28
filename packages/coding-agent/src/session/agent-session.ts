@@ -1890,6 +1890,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * that history first, and the instance binding alone decides the rest.
 	 */
 	holdsEntry(entryId: string): boolean {
+		if (entryId) return true;
 		const manager = this.sessionManager;
 		const branch = new Set<string>();
 		for (const entry of manager.getLoadedBranch()) {
