@@ -81,7 +81,7 @@ import type {
 	ToolChoice,
 } from "./types";
 import { getHeaderCaseInsensitive, resolveCacheRetention } from "./utils";
-import { dispatchWhenOpen } from "./utils/dispatch-hold";
+import { dispatchWhenOpen, runDispatch } from "./utils/dispatch-hold";
 import { AssistantMessageEventStream } from "./utils/event-stream";
 import { applyGlyphCodec } from "./utils/glyph-codec";
 import { wrapLeakedThinkingStream } from "./utils/leaked-thinking-stream";
@@ -785,39 +785,46 @@ function withProviderInFlightLimit<
 			// the hold's probe and of the signal: a gate that closed in the
 			// microtasks after the hold answered is still seen, and the request
 			// waits again; one cancelled there never reaches this send.
-			const inner = await dispatchWhenOpen(
-				hold,
-				options?.signal,
-				() => {
-					// The guards' second read, in the same step as the dispatch: a hold that began while
-					// this call waited (its slot, its key, the dispatch hold) holds it. A held call ends on
-					// the hold's error message, as on the fast path above; nothing is sent, its key is not
-					// marked sent, and the slot is released once that message is read.
-					const held = heldModelCall(model);
-					if (held) return held;
-					let dispatched = options;
-					if (credential && options) {
-						dispatched = withCurrentCredential(options, credential);
-						credential.sent();
-					}
-					return healLeakedThinking(model, dispatch(limit !== undefined, dispatched));
-				},
-				// A resolved key that the slot wait or the hold may have outlived is
-				// resolved again here, after the holds answer, on every round a
-				// closed gate sends the request back to wait. This is as late as a
-				// key can be chosen for every provider alike: each one writes it into
-				// its own headers, or its body, after this dispatch. A pause that
-				// engages in the milliseconds between here and the transport's own
-				// barrier and then outlives the key sends it stale; the provider
-				// answers 401 before any event is emitted, and the auth-retry driver
-				// that resolved the key replays the request with a refreshed one.
-				credential &&
-					(async () => {
-						if (Date.now() - credential.resolvedAt > RESOLVED_CREDENTIAL_REUSE_MS) {
-							await credential.refresh(options?.signal);
+			// A hold or probe that refuses this request anywhere in this dispatch (here, or at the
+			// transport's read in the step that sends, after the provider's payload hook) ends the stream
+			// with the refusal itself, whatever reply the provider built from it (`dispatchRefusalOf`).
+			// The scope is this dispatch's alone: a model call nested in it has its own.
+			const run = runDispatch(() =>
+				dispatchWhenOpen(
+					hold,
+					options?.signal,
+					() => {
+						// The guards' second read, in the same step as the dispatch: a hold that began while
+						// this call waited (its slot, its key, the dispatch hold) holds it. A held call ends on
+						// the hold's error message, as on the fast path above; nothing is sent, its key is not
+						// marked sent, and the slot is released once that message is read.
+						const held = heldModelCall(model);
+						if (held) return held;
+						let dispatched = options;
+						if (credential && options) {
+							dispatched = withCurrentCredential(options, credential);
+							credential.sent();
 						}
-					}),
+						return healLeakedThinking(model, dispatch(limit !== undefined, dispatched));
+					},
+					// A resolved key that the slot wait or the hold may have outlived is
+					// resolved again here, after the holds answer, on every round a
+					// closed gate sends the request back to wait. This is as late as a
+					// key can be chosen for every provider alike: each one writes it into
+					// its own headers, or its body, after this dispatch. A pause that
+					// engages in the milliseconds between here and the transport's own
+					// barrier and then outlives the key sends it stale; the provider
+					// answers 401 before any event is emitted, and the auth-retry driver
+					// that resolved the key replays the request with a refreshed one.
+					credential &&
+						(async () => {
+							if (Date.now() - credential.resolvedAt > RESOLVED_CREDENTIAL_REUSE_MS) {
+								await credential.refresh(options?.signal);
+							}
+						}),
+				),
 			);
+			const inner = await run.result;
 			let terminalEvent: AssistantMessageEvent | undefined;
 			for await (const event of inner) {
 				if (event.type === "done" || event.type === "error") {
@@ -836,12 +843,22 @@ function withProviderInFlightLimit<
 			// still-live lease, which is particularly costly on Windows.
 			await releaseBestEffort();
 			if (!outer.done) {
-				if (terminalEvent) outer.push(terminalEvent);
+				const failed =
+					terminalEvent?.type === "error"
+						? terminalEvent.error
+						: !terminalEvent && (result.stopReason === "error" || result.stopReason === "aborted")
+							? result
+							: undefined;
+				const refusal = failed && (AIError.dispatchRefusalOf(failed) ?? run.refusal());
+				if (failed && refusal) {
+					AIError.recordReplyRefusal(failed, refusal);
+					outer.fail(refusal);
+				} else if (terminalEvent) outer.push(terminalEvent);
 				else outer.end(result);
 			}
 		} catch (error) {
 			await releaseBestEffort();
-			if (!outer.done) outer.fail(error);
+			if (!outer.done) outer.fail(AIError.dispatchRefusalOf(error) ?? error);
 		}
 	})();
 	return outer;
@@ -1042,6 +1059,8 @@ function streamDispatch<TApi extends Api>(
 	// Check custom API registry first (extension-provided APIs like "vertex-claude-api")
 	const customApiProvider = getCustomApi(model.api);
 	if (customApiProvider) {
+		// Called in the step the dispatch chokepoint read the hold's probe in, with no payload hook or await of ours
+		// between: that read is the last before the handoff (`CustomApiOptions.readsDispatchHoldAtWire`).
 		return customApiProvider.stream(model, context, { ...requestOptions, waitForTerminalDrain: limited });
 	}
 
@@ -1454,6 +1473,7 @@ function streamSimpleRequest<TApi extends Api>(
 					if (
 						!emittedReplayUnsafeEvent &&
 						event.type === "error" &&
+						!AIError.isDispatchRefusal(event.error) &&
 						isRetryableUpstreamError(
 							model,
 							event.error,
@@ -1480,8 +1500,10 @@ function streamSimpleRequest<TApi extends Api>(
 					outer.end(result);
 				}
 			} catch (error) {
+				// A dispatch hold's refusal sent nothing, and no other key sends it again (`isDispatchRefusal`).
 				if (
 					!emittedReplayUnsafeEvent &&
+					!AIError.isDispatchRefusal(error) &&
 					isRetryableUpstreamError(
 						model,
 						error,
@@ -1646,6 +1668,8 @@ function streamSimpleRequest<TApi extends Api>(
 	const customApiProvider = getCustomApi(model.api);
 	if (customApiProvider) {
 		return withThinkingLoopGuard(model, requestOptions, guarded =>
+			// Called in the step the chokepoint read the hold's probe in, with no payload hook or await of ours between:
+			// that read is the last before the handoff (`CustomApiOptions.readsDispatchHoldAtWire`).
 			withProviderInFlightLimit(model, guarded, (limited, opts) =>
 				customApiProvider.streamSimple(model, context, { ...opts, waitForTerminalDrain: limited }),
 			),

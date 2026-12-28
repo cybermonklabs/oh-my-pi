@@ -6,6 +6,7 @@ export * from "./auth-gateway/types";
 export * from "./auth-retry";
 export * from "./auth-storage";
 export * from "./error/rate-limit";
+export { dispatchRefusalOf, isDispatchRefusal, WireReadUnsupportedError } from "./error/dispatch-refusal";
 export * from "./embeddings";
 export * from "./images";
 export * from "./judgment";

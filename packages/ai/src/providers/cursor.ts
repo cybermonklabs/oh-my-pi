@@ -228,7 +228,7 @@ import {
 	kStreamingPartialJson,
 } from "../utils/block-symbols";
 import { deterministicUuid } from "../utils/deterministic-id";
-import { dispatchWhenOpen, reportDispatch } from "../utils/dispatch-hold";
+import { dispatchWhenOpen, refusedDispatch, reportDispatch } from "../utils/dispatch-hold";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { armPreResponseTimeout } from "../utils/idle-iterator";
 import { connectProxiedSocket, getProxyForUrl } from "../utils/proxy";
@@ -1896,8 +1896,36 @@ function streamCursorWithWireMode(
 			if (options?.signal?.aborted) {
 				onTransportAbort?.();
 			} else {
-				runTransport.write(frameConnectMessage(requestBytes));
-				heartbeatTimer = setInterval(sendHeartbeat, 5000);
+				// The run request is the conversation. Over HTTP/2 it is a body frame on the stream the dispatch
+				// above opened, written awaits later: it goes out in the same synchronous step as a last read of the
+				// hold's probe, so a hold that refuses or closes after the stream opened sends no conversation.
+				// Over HTTP/1 the transport fetch reads the hold in the step that posts it.
+				const requestTransport = runTransport;
+				const requestFrame = frameConnectMessage(requestBytes);
+				let written = true;
+				if (transportMode === "http2") {
+					try {
+						await stream.trackLocalWork(
+							dispatchWhenOpen(options?.beforeDispatch, options?.signal, () =>
+								requestTransport.write(requestFrame),
+							),
+						);
+					} catch (error) {
+						if (!options?.signal?.aborted || refusedDispatch(error)) {
+							// The run request never went out, and the turn ends on this error: the stream's own
+							// settlement is no longer read.
+							void h2Completion.promise.catch(() => {});
+							throw error;
+						}
+						// Cancelled while the run request waited on the hold: close the stream as a cancellation
+						// before it does, and settle on it below.
+						written = false;
+						onTransportAbort?.();
+					}
+				} else {
+					requestTransport.write(requestFrame);
+				}
+				if (written) heartbeatTimer = setInterval(sendHeartbeat, 5000);
 			}
 			if (relay) {
 				const transportSettled = h2Completion.promise.then(
@@ -1946,10 +1974,14 @@ function streamCursorWithWireMode(
 						close: () => unpark(undefined),
 						resume: (nextModel, nextContext, nextOptions) => {
 							const results = collectRelayedResults(nextContext.messages, relay.held);
+							// Over HTTP/1 the parked run posts through the transport fetch of the request that opened
+							// it, which cannot read the resuming request's hold: a hold that must be read at the wire
+							// sends the request as a new run instead, which reads it there.
 							const mismatch =
 								unparked || h2Settled || nextOptions?.signal?.aborted
 									? "ended"
 									: !nextOptions?.externalToolExecutor ||
+										  (transportMode !== "http2" && nextOptions.beforeDispatch?.requiresWireRead === true) ||
 										  nextModel.id !== model.id ||
 										  nextOptions.wireModelId !== wireModelId ||
 										  (nextOptions.conversationId ?? nextOptions.sessionId) !== conversationKey
@@ -1996,14 +2028,24 @@ function streamCursorWithWireMode(
 					}
 					if (options.signal?.aborted) abortTransport();
 					else options.signal?.addEventListener("abort", abortTransport, { once: true });
-					for (const [callId, { execMsg, mcpCall }] of relay.held) {
-						const result = resumption.results.get(callId)!;
-						sendExecClientMessage(
-							resultWriter,
-							execMsg,
-							"mcpResult",
-							buildMcpResultFromToolResult(mcpCall, result),
-						);
+					const sendResults = (): void => {
+						for (const [callId, { execMsg, mcpCall }] of relay.held) {
+							const result = resumption.results.get(callId)!;
+							sendExecClientMessage(
+								resultWriter,
+								execMsg,
+								"mcpResult",
+								buildMcpResultFromToolResult(mcpCall, result),
+							);
+						}
+					};
+					// The results are the resuming request's conversation: over HTTP/2 they go out in the same
+					// synchronous step as the last read of that request's hold (over HTTP/1 such a hold never
+					// resumes a run, see `resume`). A hold that refuses ends that request with nothing sent.
+					if (transportMode === "http2" && !options.signal?.aborted) {
+						await stream.trackLocalWork(dispatchWhenOpen(options.beforeDispatch, options.signal, sendResults));
+					} else {
+						sendResults();
 					}
 					log("relay", "resumed", { calls: [...relay.held.keys()], backlog: relay.backlog.length });
 					const stepListed =
@@ -2112,10 +2154,13 @@ function streamCursorWithWireMode(
 		} catch (caughtError) {
 			if (relay) clearTimeout(relay.quietTimer);
 			let error = caughtError;
+			// A dispatch hold's refusal sent nothing, and no fallback or retry below sends it again.
+			const refused = refusedDispatch(error);
 			const h2Unavailable = transportMode === "http2" && isHttp2Unavailable(error);
 			if (h2Unavailable && isHttp2AlpnRejected(error)) http2Unavailable.set(model.baseUrl || CURSOR_API_URL, true);
 			if (
 				h2Unavailable &&
+				!refused &&
 				options?.transport !== "http2" &&
 				!sawProgressOrSideEffect &&
 				!options?.signal?.aborted &&
@@ -2168,6 +2213,7 @@ function streamCursorWithWireMode(
 			if (h2Unavailable) error = mapH2TransportError(error, model.baseUrl || CURSOR_API_URL);
 			const fallbackWireModelId =
 				wireMode === "normalized" &&
+				!refused &&
 				!sawProgressOrSideEffect &&
 				!options?.signal?.aborted &&
 				isCursorModelNotFound(error)
@@ -2226,6 +2272,7 @@ function streamCursorWithWireMode(
 			const noProgressResumes = repeatedCheckpoint ? (retryContext?.noProgressResumes ?? 0) + 1 : 0;
 			const canRetryFromCheckpoint =
 				replaySafe &&
+				!refused &&
 				!options?.signal?.aborted &&
 				retryAttempt < CURSOR_MAX_STREAM_RETRIES &&
 				noProgressResumes <= 2 &&

@@ -36,7 +36,7 @@ import {
 	sanitizeOpenAIResponsesAssistantHistoryItemsForReplay,
 } from "../utils";
 import { createAbortSourceTracker } from "../utils/abort";
-import { dispatchWhenOpen } from "../utils/dispatch-hold";
+import { dispatchWhenOpen, refusedDispatch } from "../utils/dispatch-hold";
 import { withReplaySafeStreamRetry } from "../utils/empty-completion-retry";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import type { RawHttpRequestDump } from "../utils/http-inspector";
@@ -1035,7 +1035,8 @@ const streamOpenAIResponsesOnce = (
 				} catch (error) {
 					const upgrade = error instanceof ResponsesWebSocketTransportError ? error : undefined;
 					try {
-						if (!isPreSendTransportFallback(error, requestSignal)) {
+						// A dispatch hold's refusal sent nothing, and no other transport sends it.
+						if (refusedDispatch(error) || !isPreSendTransportFallback(error, requestSignal)) {
 							if (upgrade?.status !== undefined && !requestSignal.aborted) {
 								throw new AIError.ProviderHttpError(upgrade.message, upgrade.status, {
 									headers: upgrade.headers,
@@ -1250,6 +1251,8 @@ const streamOpenAIResponsesOnce = (
 							}
 							break;
 						} catch (error) {
+							// A dispatch hold's refusal sent nothing, and no fallback below sends it again.
+							if (refusedDispatch(error)) throw error;
 							const capturedErrorResponse = error instanceof OpenAIHttpError ? error.captured : undefined;
 							const reasoningEffortFallback =
 								!heldPrefix && activeReasoningEffortFallbackKey && activeRequestParams && !requestSignal.aborted
@@ -1591,6 +1594,7 @@ const streamOpenAIResponsesOnce = (
 						!useWebSocket &&
 						!sawReplayUnsafeOutput &&
 						!requestSignal.aborted &&
+						!refusedDispatch(streamFailure) &&
 						!abortTracker.wasCallerAbort() &&
 						transientStreamRetryAttempt < OPENAI_RESPONSES_MAX_TRANSIENT_STREAM_RETRIES &&
 						!(options?.retryRateLimits === false && AIError.status(streamFailure) === 429) &&
