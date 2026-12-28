@@ -134,18 +134,12 @@ test.skipIf(process.platform !== "linux")(
 		const output = new RunOutput();
 		const screenshots: ScreenshotResult[] = [];
 		const capture = () =>
-			captureFrameScreenshot(
-				frame,
-				"body",
-				new AbortController().signal,
-				selector => selector,
-				{
-					session: { cwd: dir.path(), browserScreenshotDir: dir.path() },
-					output,
-					screenshots,
-					pointer: new PointerSpace(),
-				},
-			);
+			captureFrameScreenshot(frame, "body", new AbortController().signal, selector => selector, {
+				session: { cwd: dir.path(), browserScreenshotDir: dir.path() },
+				output,
+				screenshots,
+				pointer: new PointerSpace(),
+			});
 		const dest = dir.join("frame-screenshot-1970-01-01T00-00-00-000.png");
 		setSystemTime(new Date(0));
 		try {

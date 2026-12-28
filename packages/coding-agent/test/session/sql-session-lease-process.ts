@@ -50,6 +50,7 @@
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import * as path from "node:path";
+import { ensureSqliteOfdLocks } from "@oh-my-pi/pi-natives/sqlite-locks";
 import { parseArgs } from "../../src/cli/args";
 import { Settings } from "../../src/config/settings";
 import { createSessionManager } from "../../src/main";
@@ -133,6 +134,9 @@ function clockIsolatedClient(client: SqlSessionStorageClient): SqlSessionStorage
 		end: () => acquisitionClock.exit(() => client.end?.() ?? Promise.resolve()),
 	};
 }
+
+// Like the CLI, install the SQLite lock shim before any connection can take POSIX locks.
+if (process.platform === "linux") ensureSqliteOfdLocks();
 
 const config = JSON.parse(process.argv[2] ?? "{}") as Config;
 const connect = (): InstanceType<typeof SQL> => (config.durable ? new SQL(config.dsn) : openTestSqlClient(config.dsn));
