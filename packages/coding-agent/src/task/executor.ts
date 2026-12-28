@@ -3840,7 +3840,7 @@ export function buildWakeRelayBody(args: {
 			: undefined;
 
 	const headline = args.error
-		? `Wake turn failed: ${asSentence(args.error)}`
+		? `Wake turn failed: ${args.error}.`
 		: args.aborted
 			? `Wake turn was cancelled${args.abortReason?.trim() ? `: ${args.abortReason.trim()}` : ""}.`
 			: undefined;
