@@ -1369,34 +1369,39 @@ export class IndexedSessionStorage implements SessionStorage {
 	}
 
 	/**
-	 * Quiesce every pending backend op, then report a failure of a drain-tracked op not reported before.
-	 * With `path`: the first failure on `path`, else a failure on another path while no write has landed
-	 * on the store since it (it may be the store refusing every write), once per path. Without `path`: the
-	 * first failure on any path. A failure on another path after a write landed is never reported to
-	 * `path`'s drain.
+	 * Without `path`: quiesce every pending backend op, then report the first failure of a drain-tracked op on any
+	 * path not reported before. With `path`: wait for the ops queued on `path` alone, then report the first failure
+	 * on `path`, else a failure on another path while no write has landed on the store since it (it may be the store
+	 * refusing every write), once per path. A failure on another path after a write landed is never reported to
+	 * `path`'s drain, and a write still in flight on another path is never waited for.
 	 */
 	async drain(path?: string): Promise<void> {
-		// Quiesce EVERY pending backend operation, not just the drain-tracked
-		// fire-and-forget publishes: an atomic write whose commit guard passed
-		// just before a terminal seal is still on the wire with
-		// `trackDrain: false`, and a graceful shutdown (SessionManager.close)
-		// must not return while it can still publish under a reopened path.
-		// An asynchronous write still waiting for its turn, or preparing its
-		// body, has queued nothing yet, so its place in the write order counts too.
-		while (this.#drainPending.size > 0 || this.#pathPending.size > 0 || this.#asyncWriteTail.size > 0) {
-			await Promise.allSettled([
-				...this.#drainPending,
-				...this.#pathPending.values(),
-				...this.#asyncWriteTail.values(),
-			]);
-		}
 		if (path === undefined) {
+			// Quiesce EVERY pending backend operation, not just the drain-tracked
+			// fire-and-forget publishes: an atomic write whose commit guard passed
+			// just before a terminal seal is still on the wire with
+			// `trackDrain: false`, and a graceful shutdown must not return while
+			// it can still publish under a reopened path. An asynchronous write
+			// still waiting for its turn, or preparing its body, has queued
+			// nothing yet, so its place in the write order counts too.
+			while (this.#drainPending.size > 0 || this.#pathPending.size > 0 || this.#asyncWriteTail.size > 0) {
+				await Promise.allSettled([
+					...this.#drainPending,
+					...this.#pathPending.values(),
+					...this.#asyncWriteTail.values(),
+				]);
+			}
 			const first = this.#drainErrors.values().next().value;
 			this.#drainErrors.clear();
 			this.#unconfirmedFailure = undefined;
 			if (first) throw first;
 			return;
 		}
+		// The same ops, on `path` alone: every backend operation queued on it, drain-tracked or not, and each
+		// asynchronous write that took its place in the path's write order. An operation on a path runs after
+		// the ones queued on it before, so the last one queued settles last. With many sessions writing to one
+		// store, a moment with no write in flight on any path need not come, so other paths are not waited for.
+		await this._settlePath(path);
 		const own = this.#drainErrors.get(path);
 		this.#drainErrors.delete(path);
 		const unconfirmed = this.#unconfirmedFailure;
@@ -1412,6 +1417,29 @@ export class IndexedSessionStorage implements SessionStorage {
 
 	ensureDirSync(_dir: string): void {
 		// Indexed backends are flat: directories are derived from key prefixes.
+	}
+
+	/**
+	 * Wait until `path` has no backend operation queued and no asynchronous write holding a place in its write
+	 * order; an operation queued meanwhile is waited for too. Reports no failure: that stays for the path's drain.
+	 */
+	protected async _settlePath(path: string): Promise<void> {
+		for (;;) {
+			const queued = this.#pathPending.get(path);
+			const ordered = this.#asyncWriteTail.get(path);
+			if (queued === undefined && ordered === undefined) return;
+			await Promise.allSettled([queued, ordered]);
+		}
+	}
+
+	/** Wait for what is queued on `path` now, not for an operation queued after this call. Reports no failure. */
+	protected async _settleQueuedNow(path: string): Promise<void> {
+		await Promise.allSettled([this.#pathPending.get(path), this.#asyncWriteTail.get(path)]);
+	}
+
+	/** The paths with a backend operation queued or an asynchronous write holding a place in their write order. */
+	protected _pathsWithQueuedWrites(): string[] {
+		return [...new Set([...this.#pathPending.keys(), ...this.#asyncWriteTail.keys()])];
 	}
 
 	existsSync(path: string): boolean {
