@@ -75,6 +75,11 @@ describe("fitOutputTokensToContextWindow", () => {
 		);
 	});
 
+	test("never raises an explicit cap below the floor", () => {
+		// A compaction summary asks for the room it counted; the floor would push it past the window.
+		expect(fitOutputTokensToContextWindow(deepseek, promptOf(990_000), 577, tokenizer)).toBe(577);
+	});
+
 	test("counts system prompt, active and retired tool definitions, not just messages", () => {
 		const tool = (description: string) => ({ name: "t", description, parameters: {} as never });
 		const context: Context = {
