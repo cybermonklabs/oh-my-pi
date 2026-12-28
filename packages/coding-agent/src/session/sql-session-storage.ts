@@ -36,12 +36,14 @@ import {
 	canonicalSessionIdPrefixEnd,
 	driverText,
 	isCanonicalSessionIdPrefix,
+	isSessionStoreOutage,
 	MAX_SESSION_HEADER_NESTING,
 	MAX_STORED_SESSION_ID_CHARS,
 	readClientArray,
 	type SessionAcquireOptions,
 	type SessionClaimHolder,
 	type SessionClaimOptions,
+	SessionClaimRefusedError,
 	SessionLeaseLostError,
 	SessionReadConflictError,
 	SqlDriverError,
@@ -948,6 +950,10 @@ interface LeaseQueries {
 	 * expiry while every beat reports it held.
 	 */
 	heartbeatWaiting(count: number): Statement;
+	/**
+	 * The `session_id` of each row among `@sid0` … whose holder is one of `@hld0` …: the beat's read of the claims the
+	 * database still holds, and with one of each the read that confirms a claim whose outcome was unknown.
+	 */
 	heldBy(count: number): Statement;
 	release: Statement;
 	/**
@@ -1577,6 +1583,24 @@ async function retryLockRefusals<T>(boundMs: number, attempt: (deadline: number)
 class FenceLockRefused extends StoreError {
 	constructor(readonly refusal: unknown) {
 		super("SqlSessionStorage: a fence's lock read was refused within its bound", undefined, { cause: refusal });
+	}
+}
+
+/**
+ * A claim statement whose outcome is unknown (its write was sent and its connection ended before the answer), and
+ * whose confirming read failed too (see `SqlSessionStorageBackend.#confirmClaim`): the claim is not held, and its
+ * release deletes by its holder token whatever the statement may have left. Its `cause` is the claim statement's
+ * error, whose codes the refusal names; never leaves the store.
+ */
+class ClaimUnconfirmedError extends StoreError {
+	constructor(
+		claimError: unknown,
+		readonly confirmError: unknown,
+	) {
+		super("SqlSessionStorage: a claim whose outcome is unknown could not be confirmed", undefined, {
+			cause: claimError,
+		});
+		this.name = "ClaimUnconfirmedError";
 	}
 }
 
@@ -4657,6 +4681,17 @@ interface LeaseClaim {
 	foreign: boolean;
 	/** The claim statement in flight, or the one that answered. */
 	attempt: Promise<boolean> | undefined;
+	/**
+	 * Whether a claim statement of this acquisition failed with an outage after its write was sent, so that whether
+	 * it wrote the row was unknown (see `#runClaim`). The release deletes by `holder` whenever this is set, also
+	 * when the claim never answered held.
+	 */
+	outcomeUnknown: boolean;
+	/**
+	 * Set by that release while the row such a statement may have written is not known to be deleted: its delete
+	 * failed or gave up, so the row ages out by the lease clock.
+	 */
+	rowLeft: boolean;
 	/** Heartbeat round current when the claim statement answered: only a later round can find the lease gone. */
 	heldRound: number;
 	/**
@@ -5244,6 +5279,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				refs: 0,
 				state: "pending",
 				foreign: false,
+				outcomeUnknown: false,
+				rowLeft: false,
 				attempt: undefined,
 				heldRound: 0,
 				validUntil: Number.POSITIVE_INFINITY,
@@ -5293,12 +5330,21 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * hearing the holder once, and the session claimed then, all within
 	 * `waitMs`: while another process writes, PostgreSQL retries the busy
 	 * advisory lock without queuing; a claim behind a lock is refused once
-	 * its bound has passed. A claim statement that fails for another reason (a
-	 * client error: the connection ended, the database is unreachable) holds
-	 * nothing: the store drops that claim and runs a new one, a second apart,
-	 * while `waitMs` lasts, and rejects with the last statement's error, held
-	 * as every client error is (its codes, never the driver's text), once it
-	 * has passed. Without `waitMs` the first such error rejects.
+	 * its bound has passed. A claim statement that fails for another reason
+	 * holds nothing unless the database confirms its row: one whose write
+	 * was sent before its connection ended (an outage, see
+	 * {@link isSessionStoreOutage}) may have committed, so the store reads
+	 * whether this acquisition's own row exists and holds the claim when it
+	 * does (see `#runClaim`). Otherwise it drops that claim, whose release
+	 * deletes by its holder token whatever an unknown outcome may have left,
+	 * and runs a new one a second later while it meets an outage: while
+	 * `waitMs` lasts, or once without `waitMs`, since no wait means no wait
+	 * for another holder, not no second try. A failure of any other kind (a
+	 * missing privilege, a constraint) rejects at once, and so does a claim
+	 * whose confirming read failed too, once that delete has run. Each
+	 * rejects with {@link SessionClaimRefusedError}, which names the codes
+	 * (never the driver's text) and says when the delete failed as well, so
+	 * that the row ages out by the lease clock.
 	 */
 	async acquire(
 		sessionId: string,
@@ -5311,6 +5357,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const lockDeadline =
 			started + Math.min(SQLITE_CLAIM_RELEASE_WINDOW_MS, options.waitMs ?? Number.POSITIVE_INFINITY);
 		let waiting = false;
+		// Whether a claim with no `waitMs` has had its one more try after an outage.
+		let outageRetried = false;
 		for (;;) {
 			const lockBound = options.waitMs === undefined ? LEASE_CLAIM_LOCK_BOUND_MS : deadline - performance.now();
 			const claim = this.claim(sessionId, file, options.onLost, lockBound);
@@ -5325,11 +5373,23 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				if (await this.#ensureClaimed(claim)) return claim;
 			} catch (err) {
 				logger.debug("SqlSessionStorage could not claim a session", { sessionId, ...storeErrorFields(err) });
-				// Not held: drop this registration as a refusal does, and run a new claim while the wait lasts.
+				// Not held: drop this registration as a refusal does. A claim whose outcome stayed unknown deletes the row
+				// it may have written there, by its holder token, before this goes on.
 				this.release(claim, file, options.onLost, settle);
 				await this.#releases.get(claim.sessionId);
-				const remaining = deadline - performance.now();
-				if (remaining <= 0) throw err;
+				const unconfirmed = err instanceof ClaimUnconfirmedError;
+				const refusal = new SessionClaimRefusedError(
+					sessionId,
+					err instanceof ClaimUnconfirmedError ? err.cause : err,
+					claim.rowLeft ? this.#expiryMs : undefined,
+				);
+				// Only an outage ends on its own: any other failure is the database's answer, and a claim it could
+				// neither answer nor confirm is cleared up as far as the store can.
+				if (unconfirmed || !isSessionStoreOutage(err)) throw refusal;
+				const remaining =
+					options.waitMs === undefined ? (outageRetried ? 0 : LEASE_WAIT_POLL_MS) : deadline - performance.now();
+				if (remaining <= 0) throw refusal;
+				outageRetried = true;
 				await Bun.sleep(Math.min(LEASE_WAIT_POLL_MS, remaining));
 				continue;
 			}
@@ -5374,8 +5434,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * same claim. The last reference waits until `settle` reports this
 	 * store's queued writes under the claim settled, then deletes the lease
 	 * row this store holds (or releases the SQLite lock), unless a new claim
-	 * revived it meanwhile; `drain()` waits for that delete, so a clean exit
-	 * frees the session at once.
+	 * revived it meanwhile, and so it does by the claim's holder token when a
+	 * claim statement's outcome stayed unknown, also if the claim never
+	 * answered held (see `#runClaim`). `drain()` waits for that delete, so a
+	 * clean exit frees the session at once.
 	 *
 	 * The release callback itself never waits. `SessionManager.close()` gives
 	 * its claim up before it drains. A delete would wait on writes in flight
@@ -5425,7 +5487,12 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				}
 				const held = await (claim.attempt ?? Promise.resolve(false)).catch(() => false);
 				const lease = this.#q.lease;
-				if (!held || claim.state === "lost" || !lease) return;
+				// A held claim deletes its row unless it was lost. One whose claim statement's outcome was unknown (see
+				// #runClaim) deletes by its holder token even when it never answered held: the token names this
+				// acquisition alone, so the delete can remove no other claim's row.
+				if (!lease || (held ? claim.state === "lost" : !claim.outcomeUnknown)) return;
+				// Until the delete completes, the row an unknown outcome may have left is not known to be gone.
+				if (!held) claim.rowLeft = true;
 				// The statement timeout covers a blocked DELETE; this bound also covers waiting for a connection
 				// and for COMMIT to finish. At it the delete stops (see PgLeaseRelease) and the row is left to
 				// expire. `releaseHeld`'s own bound reaches this release only once it holds a connection: while
@@ -5438,7 +5505,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				if (outcome === "timeout") {
 					pgRelease?.cancel();
 					this.#releaseStopped(sessionId, pgRelease);
-				}
+				} else claim.rowLeft = false;
 			})
 			.catch(err => {
 				// `releaseHeld`'s bound can stop this release before its own does, and the stop then arrives
@@ -5722,7 +5789,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * lock wait is bounded (the claim's `lockBoundMs`, see
 	 * {@link LEASE_CLAIM_LOCK_BOUND_MS}): a claim that waited that long behind
 	 * another transaction (the holder's write in flight) is refused, the
-	 * session held by that process.
+	 * session held by that process. A write sent before an outage (the
+	 * connection ended before its answer, or before `COMMIT`'s) may have
+	 * committed: the claim is held when its own row is there
+	 * ({@link #confirmClaim}), and fails with the statement's error when it is
+	 * not.
 	 */
 	async #runClaim(claim: LeaseClaim): Promise<boolean> {
 		const deadline = performance.now() + claim.lockBoundMs;
@@ -5754,6 +5825,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		};
 		let sentAt = performance.now();
 		let held = false;
+		// Whether the claim's write went to the client: from then on an outage leaves unknown whether it committed.
+		let sent = false;
 		const { claimLock } = lease;
 		try {
 			if (claimLock) {
@@ -5764,6 +5837,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 						const left = Math.max(1, Math.ceil(deadline - performance.now()));
 						await transaction.unsafe(`SET LOCAL lock_timeout = ${left}`);
 						sentAt = performance.now();
+						sent = true;
 						return (await run(transaction, lease.claim, values)).length > 0;
 					});
 					if (result !== undefined) {
@@ -5789,6 +5863,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 									this.#mysqlLocks === "mariadb" && lease.insertWithin
 										? lease.insertWithin(Math.max(0, deadline - performance.now()) / 1000)
 										: lease.insert;
+								sent = true;
 								await run(transaction, row ? lease.take : insert, values);
 								held = true;
 							}),
@@ -5805,13 +5880,57 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				}
 			}
 		} catch (err) {
-			if (!isLockTimeoutError(err)) throw err;
-			// Another transaction holds the lease row (or the session's lock) for longer than a claim waits: its process holds the session.
-			logger.debug("SqlSessionStorage claim waited past its lock bound", { sessionId: claim.sessionId });
-			return false;
+			if (isLockTimeoutError(err)) {
+				// Another transaction holds the lease row (or the session's lock) for longer than a claim waits: its process holds the session.
+				logger.debug("SqlSessionStorage claim waited past its lock bound", { sessionId: claim.sessionId });
+				return false;
+			}
+			if (!sent || !isSessionStoreOutage(err)) throw err;
+			claim.outcomeUnknown = true;
+			held = await this.#confirmClaim(claim, lease, err);
+			if (!held) throw err;
 		}
 		if (held) claim.validUntil = sentAt + this.#expiryMs - this.#heartbeatMs;
 		return held;
+	}
+
+	/**
+	 * Whether `claim`'s own lease row exists, for a claim statement whose
+	 * outcome is unknown: its write was sent and its connection ended before
+	 * the answer, or before `COMMIT`'s, arrived. The row would carry this
+	 * acquisition's holder token, which no other claim writes, so finding it
+	 * proves this claim wrote it. The read runs on another connection (the
+	 * store closed the one that ended, or the pool dropped it) and gets
+	 * {@link LEASE_RELEASE_BOUND_MS} to answer. One that fails or does not
+	 * answer in time rejects with {@link ClaimUnconfirmedError}: the claim
+	 * is then not held, and its release deletes by the token whatever the
+	 * statement may have left (see {@link release}).
+	 */
+	async #confirmClaim(claim: LeaseClaim, lease: LeaseQueries, claimError: unknown): Promise<boolean> {
+		let found = false;
+		try {
+			const read = this.#readOne("claim", lease.heldBy(1), { sid0: claim.sessionId, hld0: claim.holder }).then(
+				rows => {
+					found = rows.length > 0;
+				},
+			);
+			if ((await withinBound(read, LEASE_RELEASE_BOUND_MS)) === "timeout") {
+				throw new StoreError(
+					`SqlSessionStorage: the read that confirms a claim gave no answer within ${LEASE_RELEASE_BOUND_MS} ms`,
+				);
+			}
+		} catch (confirmError) {
+			logger.debug("SqlSessionStorage could not confirm a claim whose outcome is unknown", {
+				sessionId: claim.sessionId,
+				...storeErrorFields(confirmError),
+			});
+			throw new ClaimUnconfirmedError(claimError, confirmError);
+		}
+		logger.debug("SqlSessionStorage read whether a claim whose outcome was unknown is held", {
+			sessionId: claim.sessionId,
+			held: found,
+		});
+		return found;
 	}
 
 	/** Mark `claim` lost, once, and tell every caller under it. */

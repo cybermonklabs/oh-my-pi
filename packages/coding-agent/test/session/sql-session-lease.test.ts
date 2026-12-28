@@ -11,7 +11,12 @@ import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { isSessionStoreOutage, SessionLeaseLostError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import {
+	defaultSessionStorage,
+	isSessionStoreOutage,
+	SessionLeaseLostError,
+	setDefaultSessionStorage,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { PG_CONDITIONAL_PARAMETERS, pgOpening } from "@oh-my-pi/pi-coding-agent/session/sql-session-postgres-settings";
 import {
 	postgresWriteIdleCapMs,
@@ -164,8 +169,9 @@ interface ClaimFailures {
  * claimant's connection would; each failure counts `left` down and `failed` up.
  */
 function failingClaims(client: SqlSessionStorageClient, db: LeaseDb, failures: ClaimFailures): SqlSessionStorageClient {
+	// The claim's own insert; never a MySQL start-up's zero-row grants probe of the lease table, which ends `WHERE 1 = 0`.
 	const claim = new RegExp(
-		`^(?:SET STATEMENT innodb_lock_wait_timeout = \\d+ FOR )?INSERT INTO (?:"[^"]+"\\.)?${db.leaseTable} `,
+		`^(?!.* WHERE 1 = 0$)(?:SET STATEMENT innodb_lock_wait_timeout = \\d+ FOR )?INSERT INTO (?:"[^"]+"\\.)?${db.leaseTable} `,
 	);
 	const code = db.adapter === "postgres" ? "ERR_POSTGRES_CONNECTION_CLOSED" : "ERR_MYSQL_CONNECTION_CLOSED";
 	const failing = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
@@ -1622,7 +1628,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				content: (await db.row(file))?.content,
 				leases: await db.leases(ID),
 			}).toEqual({
-				refusal: `SqlDriverError: SQL client error ${code}`,
+				refusal: claimRefusal(ID, code),
 				words: CLAIM_DRIVER_WORDS,
 				printed: false,
 				triedAgain: true,
@@ -1632,6 +1638,458 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			});
 			await manager.close().catch(() => undefined);
 		}, 30_000);
+	});
+}
+
+/**
+ * The refusal a claim the database could not take rejects with, as `String()` prints it: `expiresInS` when the
+ * lease row the claim may have written could not be deleted either.
+ */
+function claimRefusal(id: string, codes: string, expiresInS?: number): string {
+	const head = `SessionClaimRefusedError: Session ${id} could not be claimed: the session database failed the claim (${codes})`;
+	return expiresInS === undefined
+		? `${head}. Nothing was written to the session; try again.`
+		: `${head}, and the lease row it may have written could not be deleted: it expires by the lease clock within ` +
+				`${expiresInS} s. Nothing was written to the session; try again once that row has expired.`;
+}
+
+/** The steps of a claim a {@link claimFaults} client fails, each while its count is above zero, and what it sent. */
+interface ClaimFaults {
+	/** Claim writes whose COMMIT runs, and then fails as if its answer was lost. */
+	lost: number;
+	/** Reads that confirm a claim whose outcome is unknown, failed unsent. */
+	confirm: number;
+	/** Deletes of a lease row, failed unsent. */
+	release: number;
+	/** Claim writes that ran, confirming reads sent, and deletes sent. */
+	writes: number;
+	confirms: number;
+	deletes: number;
+}
+
+function noClaimFaults(): ClaimFaults {
+	return { lost: 0, confirm: 0, release: 0, writes: 0, confirms: 0, deletes: 0 };
+}
+
+/**
+ * `client`, which fails steps of a claim of `db`'s lease table with a closed connection's code, as a server that
+ * ended the connection would: a claim write whose COMMIT ran (the reserved connection's `COMMIT` on PostgreSQL, the
+ * transaction's end on MySQL and MariaDB) while `faults.lost` counts, the read that confirms a claim (`SELECT
+ * session_id … WHERE holder IN`) while `faults.confirm` does, and the delete of a lease row while `faults.release`
+ * does. Every other statement runs as it is.
+ */
+function claimFaults(client: SqlSessionStorageClient, db: LeaseDb, faults: ClaimFaults): SqlSessionStorageClient {
+	const table = `(?:"[^"]+"\\.)?${db.leaseTable}`;
+	const write = new RegExp(
+		`^(?!.* WHERE 1 = 0$)(?:SET STATEMENT innodb_lock_wait_timeout = \\d+ FOR )?INSERT INTO ${table} `,
+	);
+	const confirm = new RegExp(`^SELECT session_id FROM ${table} WHERE holder IN `);
+	const remove = new RegExp(`^DELETE FROM ${table} WHERE session_id = `);
+	const code = db.adapter === "postgres" ? "ERR_POSTGRES_CONNECTION_CLOSED" : "ERR_MYSQL_CONNECTION_CLOSED";
+	const closed = () => Object.assign(new Error(CLAIM_DRIVER_WORDS), { code });
+	const loseAnswer = () => {
+		if (faults.lost <= 0) return;
+		faults.lost--;
+		throw closed();
+	};
+	// `wrote` hears each claim write that ran, so the step that ends its transaction can lose the answer.
+	const faulty = (executor: SqlSessionStorageTransaction, wrote: () => void): SqlSessionStorageTransaction => ({
+		async unsafe(query, values) {
+			if (confirm.test(query)) {
+				if (faults.confirm > 0) {
+					faults.confirm--;
+					throw closed();
+				}
+				faults.confirms++;
+			}
+			if (remove.test(query)) {
+				if (faults.release > 0) {
+					faults.release--;
+					throw closed();
+				}
+				faults.deletes++;
+			}
+			const result = await executor.unsafe(query, values);
+			if (write.test(query)) {
+				faults.writes++;
+				wrote();
+			}
+			return result;
+		},
+	});
+	return {
+		options: client.options,
+		unsafe: faulty(client, () => {}).unsafe,
+		async transaction(callback) {
+			let claimed = false;
+			const result = await client.transaction(transaction =>
+				callback(
+					faulty(transaction, () => {
+						claimed = true;
+					}),
+				),
+			);
+			if (claimed) loseAnswer();
+			return result;
+		},
+		end: () => client.end?.() ?? Promise.resolve(),
+		...reserveWrapped(client, connection => {
+			let claimed = false;
+			const wrapped = faulty(connection, () => {
+				claimed = true;
+			});
+			return {
+				async unsafe(query, values) {
+					const result = await wrapped.unsafe(query, values);
+					if (query === "COMMIT" && claimed) {
+						claimed = false;
+						loseAnswer();
+					}
+					return result;
+				},
+			};
+		}),
+	};
+}
+
+/**
+ * `client`, whose claim write of `db`'s lease table the database refuses with the codes of a missing privilege, as
+ * Bun's client gives them: PostgreSQL's 42501, MySQL's and MariaDB's 1142 under SQLSTATE 42000.
+ */
+function refusingClaims(client: SqlSessionStorageClient, db: LeaseDb): SqlSessionStorageClient {
+	const write = new RegExp(
+		`^(?!.* WHERE 1 = 0$)(?:SET STATEMENT innodb_lock_wait_timeout = \\d+ FOR )?INSERT INTO (?:"[^"]+"\\.)?${db.leaseTable} `,
+	);
+	const codes =
+		db.adapter === "postgres"
+			? { name: "PostgresError", code: "ERR_POSTGRES_SERVER_ERROR", errno: "42501", severity: "ERROR" }
+			: { name: "MySQLError", code: "ERR_MYSQL_SERVER_ERROR", errno: 1142, sqlState: "42000" };
+	const refusing = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+		async unsafe(query, values) {
+			if (write.test(query)) throw Object.assign(new Error(CLAIM_DRIVER_WORDS), codes);
+			return executor.unsafe(query, values);
+		},
+	});
+	return {
+		options: client.options,
+		unsafe: refusing(client).unsafe,
+		transaction: callback => client.transaction(transaction => callback(refusing(transaction))),
+		end: () => client.end?.() ?? Promise.resolve(),
+		...reserveWrapped(client, refusing),
+	};
+}
+
+/**
+ * The ways a session is claimed with no wait for another holder, each run on the stored session at `file`: what a
+ * run that claimed resolves to, read from its result and the store after it (`done`), and what that is.
+ */
+const NO_WAIT_PATHS: Array<{
+	name: string;
+	run(storage: SqlSessionStorage, file: string): Promise<unknown>;
+	done(db: LeaseDb, file: string, result: unknown): Promise<unknown>;
+	expected: unknown;
+}> = [
+	{
+		name: "the automatic resume",
+		async run(storage, file) {
+			const manager = await SessionManager.open(file, path.dirname(file), storage, { suppressBreadcrumb: true });
+			try {
+				await manager.claimOpenedSession();
+				return manager.getSessionFile() === file ? "kept its file and id" : "moved to a new id";
+			} finally {
+				await manager.close();
+			}
+		},
+		async done(_db, _file, result) {
+			return result;
+		},
+		expected: "kept its file and id",
+	},
+	{
+		name: "a rename",
+		async run(storage, file) {
+			const before = defaultSessionStorage();
+			setDefaultSessionStorage(storage);
+			try {
+				return await SessionManager.renameSessionTitle(file, "Renamed after an outage");
+			} finally {
+				setDefaultSessionStorage(before);
+			}
+		},
+		async done(db, file, result) {
+			return [result, (await db.row(file))?.content.includes("Renamed after an outage")];
+		},
+		expected: ["Renamed after an outage", true],
+	},
+	{
+		name: "a delete",
+		async run(storage, file) {
+			await SessionManager.deleteSessionFile(file, storage);
+			return "deleted";
+		},
+		async done(db, file, result) {
+			return [result, await db.row(file)];
+		},
+		expected: ["deleted", undefined],
+	},
+	{
+		name: "a move",
+		async run(storage, file) {
+			const manager = await SessionManager.open(file, path.dirname(file), storage, { suppressBreadcrumb: true });
+			try {
+				await manager.moveTo("/moved", path.join(path.dirname(path.dirname(file)), "-moved-"));
+				return manager.getSessionFile();
+			} finally {
+				await manager.close();
+			}
+		},
+		async done(db, file, result) {
+			return [typeof result === "string" && result.includes(`${path.sep}-moved-${path.sep}`), await db.row(file)];
+		},
+		expected: [true, undefined],
+	},
+];
+
+for (const { adapter, url } of ROW_LEASE_BACKENDS) {
+	describe.skipIf(!url)(`SqlSessionStorage claims the database could not answer (${adapter})`, () => {
+		const closedCode = adapter === "postgres" ? "ERR_POSTGRES_CONNECTION_CLOSED" : "ERR_MYSQL_CONNECTION_CLOSED";
+
+		// A claim whose COMMIT ran holds the session. If this regresses, a claim whose answer was lost is refused while
+		// its row stays, fresh, under a holder token nobody releases: another process finds the session held.
+		it("holds a claim whose COMMIT ran but whose answer was lost, once a read on another connection finds its row; its release deletes the row and another store claims the session", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const file = sessionFile(db);
+			const original = await db.open({ claims: false });
+			await original.writeText(file, transcript(ID, "before"));
+			await original.drain();
+			const faults = noClaimFaults();
+			const claimant = await db.open({ lease: STILL, wrap: client => claimFaults(client, db, faults) });
+			const contender = await db.open({ lease: STILL });
+			// Every claim write commits and loses its answer: only the read of the claim's own row can say it holds.
+			faults.lost = Number.POSITIVE_INFINITY;
+			const release = await claimant.acquireSessionClaim?.(ID, file).catch((err: unknown) => err);
+			faults.lost = 0;
+			const whileHeld = (await db.leases(ID)).map(lease => lease.pid);
+			if (typeof release === "function") release();
+			await claimant.drain();
+			const afterRelease = await db.leases(ID);
+			const next = await contender.acquireSessionClaim?.(ID, file);
+			next?.();
+			await contender.drain();
+			expect({
+				outcome: typeof release === "function" ? "held" : String(release),
+				writes: faults.writes,
+				confirms: faults.confirms,
+				whileHeld,
+				afterRelease,
+				next: typeof next,
+			}).toEqual({
+				outcome: "held",
+				writes: 1,
+				confirms: 1,
+				whileHeld: [process.pid],
+				afterRelease: [],
+				next: "function",
+			});
+		}, 30_000);
+
+		// A claim the database could neither answer nor confirm leaves no row. If this regresses, the refused claim's
+		// row stays fresh under a holder token nobody releases, and another process finds the session held.
+		it("refuses a claim whose answer was lost when the read that would confirm it fails too, deleting its row by its holder token first", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const file = sessionFile(db);
+			const original = await db.open({ claims: false });
+			await original.writeText(file, transcript(ID, "before"));
+			await original.drain();
+			const faults = noClaimFaults();
+			const claimant = await db.open({ lease: STILL, wrap: client => claimFaults(client, db, faults) });
+			const contender = await db.open({ lease: STILL });
+			faults.lost = 1;
+			faults.confirm = 1;
+			const refused = await rejection(claimant.acquireSessionClaim?.(ID, file) ?? Promise.resolve());
+			// Read before any drain: the delete ran before the refusal.
+			const leases = await db.leases(ID);
+			const next = await contender.acquireSessionClaim?.(ID, file);
+			next?.();
+			await contender.drain();
+			expect({
+				refusal: String(refused),
+				expiresInMs: refused instanceof Error ? Reflect.get(refused, "leaseExpiresInMs") : "not an error",
+				printed: Bun.inspect(refused, { depth: 8 }).includes(CLAIM_DRIVER_WORDS),
+				writes: faults.writes,
+				deletes: faults.deletes,
+				leases,
+				next: typeof next,
+			}).toEqual({
+				refusal: claimRefusal(ID, closedCode),
+				expiresInMs: undefined,
+				printed: false,
+				writes: 1,
+				deletes: 1,
+				leases: [],
+				next: "function",
+			});
+		}, 30_000);
+
+		// The refusal says when the row stays. If this regresses, the person is told to try again at once, and the
+		// next process finds the session held by a row this one could not delete.
+		it("says the lease row ages out by the lease clock when the read that would confirm a lost answer and the delete both fail", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const file = sessionFile(db);
+			const original = await db.open({ claims: false });
+			await original.writeText(file, transcript(ID, "before"));
+			await original.drain();
+			const faults = noClaimFaults();
+			const claimant = await db.open({ lease: STILL, wrap: client => claimFaults(client, db, faults) });
+			const contender = await db.open({ lease: STILL });
+			faults.lost = 1;
+			faults.confirm = 1;
+			faults.release = 1;
+			const refused = await rejection(claimant.acquireSessionClaim?.(ID, file) ?? Promise.resolve());
+			const leases = (await db.leases(ID)).map(lease => lease.pid);
+			const next = await contender.acquireSessionClaim?.(ID, file);
+			next?.();
+			expect({
+				refusal: String(refused),
+				expiresInMs: refused instanceof Error ? Reflect.get(refused, "leaseExpiresInMs") : "not an error",
+				leases,
+				next,
+			}).toEqual({
+				refusal: claimRefusal(ID, closedCode, STILL.expiryMs / 1000),
+				expiresInMs: STILL.expiryMs,
+				leases: [process.pid],
+				next: null,
+			});
+		}, 30_000);
+
+		// The next start keeps the session. If this regresses, the row of a claim whose answer was lost stays after
+		// its process let go, and the next process's automatic resume moves the session to a new id.
+		for (const read of ["answers", "fails"] as const) {
+			it(`gives the next process's automatic resume the same session after an open whose claim's answer was lost, when the confirming read ${read}`, async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const file = sessionFile(db);
+				const faults = noClaimFaults();
+				const first = await db.open({ lease: STILL, wrap: client => claimFaults(client, db, faults) });
+				await first.writeText(file, transcript(ID, "before"));
+				await first.drain();
+				const manager = await SessionManager.open(file, path.dirname(file), first, { suppressBreadcrumb: true });
+				faults.lost = 1;
+				faults.confirm = read === "fails" ? 1 : 0;
+				const outcome = await manager.claimOpenedSession().then(
+					() => "opened",
+					(err: unknown) => String(err),
+				);
+				const idAfterOpen = manager.getSessionId();
+				await manager.close().catch(() => undefined);
+				await first.drain();
+				// The next process: another store, as the person's next `omp` with the automatic resume.
+				const next = await db.open({ lease: STILL });
+				const other = await SessionManager.open(file, path.dirname(file), next, { suppressBreadcrumb: true });
+				const nextOutcome = await other.claimOpenedSession().then(
+					() => "opened",
+					(err: unknown) => String(err),
+				);
+				const report = {
+					outcome,
+					idAfterOpen,
+					nextOutcome,
+					nextId: other.getSessionId(),
+					nextFile: other.getSessionFile(),
+					leases: (await db.leases(ID)).map(lease => lease.pid),
+				};
+				await other.close();
+				expect(report).toEqual({
+					outcome: read === "answers" ? "opened" : claimRefusal(ID, closedCode),
+					idAfterOpen: ID,
+					nextOutcome: "opened",
+					nextId: ID,
+					nextFile: file,
+					leases: [process.pid],
+				});
+			}, 30_000);
+		}
+
+		// No wait means no wait for another holder, not no second try. If this regresses, one dropped connection fails
+		// a start, a rename, a delete or a move that a second try a moment later would have done.
+		for (const noWait of NO_WAIT_PATHS) {
+			it(`gets ${noWait.name} past one closed connection on its claim by one more try, and refuses it after a second, naming the session, with nothing written`, async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const failures: ClaimFailures = { left: 0, failed: 0 };
+				const storage = await db.open({ lease: STILL, wrap: client => failingClaims(client, db, failures) });
+				const once = sessionFile(db, ID);
+				const always = sessionFile(db, OTHER_ID);
+				await storage.writeText(once, transcript(ID, "before"));
+				await storage.writeText(always, transcript(OTHER_ID, "before"));
+				await storage.drain();
+				failures.left = 1;
+				const transient = await noWait.run(storage, once).then(
+					result => noWait.done(db, once, result),
+					(err: unknown) => String(err),
+				);
+				const transientFailed = failures.failed;
+				const pathsBefore = await db.paths();
+				failures.left = Number.POSITIVE_INFINITY;
+				failures.failed = 0;
+				const persistent = await noWait.run(storage, always).then(
+					result => result,
+					(err: unknown) => String(err),
+				);
+				failures.left = 0;
+				expect({
+					transient,
+					transientFailed,
+					persistent,
+					persistentTries: failures.failed,
+					paths: await db.paths(),
+					content: (await db.row(always))?.content,
+					leases: await db.leases(OTHER_ID),
+				}).toEqual({
+					transient: noWait.expected,
+					transientFailed: 1,
+					persistent: claimRefusal(OTHER_ID, closedCode),
+					persistentTries: 2,
+					paths: pathsBefore,
+					content: transcript(OTHER_ID, "before"),
+					leases: [],
+				});
+			}, 30_000);
+		}
+
+		// Only an outage is waited out. If this regresses, a claim the database refuses for good (a missing privilege)
+		// makes an explicit resume wait its whole 35 s before it says why.
+		it("refuses an open that waits for its claim at once, in under 1 s, when the database refuses the claim with a missing privilege's codes", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const storage = await db.open({ lease: STILL, wrap: client => refusingClaims(client, db) });
+			const file = sessionFile(db);
+			await storage.writeText(file, transcript(ID, "before"));
+			await storage.drain();
+			const manager = await SessionManager.open(file, path.dirname(file), storage, { suppressBreadcrumb: true });
+			const started = performance.now();
+			const outcome = await manager.claimOpenedSession({ waitMs: SESSION_OPEN_CLAIM_WAIT_MS }).then(
+				() => "opened",
+				(err: unknown) => err,
+			);
+			const elapsedMs = performance.now() - started;
+			expect({
+				refusal: String(outcome),
+				underOneSecond: elapsedMs < 1000,
+				printed: Bun.inspect(outcome, { depth: 8 }).includes(CLAIM_DRIVER_WORDS),
+				id: manager.getSessionId(),
+				content: (await db.row(file))?.content,
+				leases: await db.leases(ID),
+			}).toEqual({
+				refusal: claimRefusal(
+					ID,
+					adapter === "postgres" ? "ERR_POSTGRES_SERVER_ERROR 42501" : "ERR_MYSQL_SERVER_ERROR 42000 1142",
+				),
+				underOneSecond: true,
+				printed: false,
+				id: ID,
+				content: transcript(ID, "before"),
+				leases: [],
+			});
+			await manager.close().catch(() => undefined);
+		}, 60_000);
 	});
 }
 

@@ -57,6 +57,13 @@ const cases: Array<[string, unknown, Kind]> = [
 		shaped({ name: "PostgresError", code: "ERR_POSTGRES_CONNECTION_TIMEOUT" }, "Connection timeout after 2s"),
 		"outage",
 	],
+	// What Bun's client gives on MySQL 8.4 and MariaDB 11.8 alike when the server ends the connection (`KILL
+	// CONNECTION` from another session), idle, in a statement, inside a transaction and at its COMMIT: no error number.
+	[
+		"a MySQL or MariaDB connection the server closed",
+		shaped({ name: "MySQLError", code: "ERR_MYSQL_CONNECTION_CLOSED" }, "Connection closed"),
+		"outage",
+	],
 	[
 		"a read-only transaction (25006)",
 		pgServerError("25006", "cannot execute INSERT in a read-only transaction"),

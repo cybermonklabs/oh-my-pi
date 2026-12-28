@@ -1965,6 +1965,13 @@ export class SelectorController {
 								}
 							},
 							onRename: async (session: SessionInfo, title: string): Promise<string | null> => {
+								// The picker shows a thrown error's message as it is, so a claim the session store
+								// could not take says which action failed, as a failed delete does.
+								const renameFailure = (error: unknown): Error =>
+									new Error(
+										`Failed to rename session: ${error instanceof Error ? error.message : String(error)}`,
+										{ cause: error },
+									);
 								if (this.ctx.sessionManager.getSessionFile() === session.path) {
 									// A session that has only been read does not hold
 									// its ownership lease, so another omp process can
@@ -1975,11 +1982,16 @@ export class SelectorController {
 									// and refuse while someone else holds it. A storage
 									// that claims nothing has no other owner to refuse for.
 									const storage = this.ctx.sessionManager.getStorage();
-									const claim = storage.acquireSessionClaim
-										? await storage.acquireSessionClaim(session.id, session.path)
-										: storage.claimSession
-											? storage.claimSession(session.id, session.path)
-											: () => {};
+									let claim: (() => void) | null;
+									try {
+										claim = storage.acquireSessionClaim
+											? await storage.acquireSessionClaim(session.id, session.path)
+											: storage.claimSession
+												? storage.claimSession(session.id, session.path)
+												: () => {};
+									} catch (error) {
+										throw renameFailure(error);
+									}
 									if (!claim) {
 										throw new Error(
 											"Failed to rename session: it is currently in use by another omp process",
@@ -1992,9 +2004,14 @@ export class SelectorController {
 										claim();
 									}
 								}
-								const renamed = await SessionManager.renameSessionTitle(session.path, title, {
-									cwd: session.cwd,
-								});
+								let renamed: string | null;
+								try {
+									renamed = await SessionManager.renameSessionTitle(session.path, title, {
+										cwd: session.cwd,
+									});
+								} catch (error) {
+									throw renameFailure(error);
+								}
 								// The picker renders the failure itself; throwing
 								// hands it the reason so it can show one message
 								// instead of two.

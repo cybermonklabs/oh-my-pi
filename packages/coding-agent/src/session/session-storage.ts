@@ -262,8 +262,10 @@ const SESSION_STORE_UNAVAILABLE_CODE = "ERR_SESSION_STORE_UNAVAILABLE";
 /**
  * Error codes of a store that refuses writes, by kind: a file system that is full (`ENOSPC`, `EDQUOT`),
  * or that is read-only or denies the write; Bun's SQL client with a PostgreSQL connection refused,
- * closed or not answered; a SQLite database that is full, or read-only; and a store's
- * explicit temporary refusal ({@link storeUnavailable}).
+ * closed or not answered, or a MySQL or MariaDB connection closed (MySQL 8.4 and MariaDB 11.8 both give
+ * a connection the server ends, by `KILL CONNECTION` from another session among others, this code and
+ * no server error number); a SQLite database that is full, or read-only; and a store's explicit
+ * temporary refusal ({@link storeUnavailable}).
  */
 const STORE_REFUSED_CODES: Record<string, StoreRefusal> = {
 	ENOSPC: "outage",
@@ -274,6 +276,7 @@ const STORE_REFUSED_CODES: Record<string, StoreRefusal> = {
 	ERR_POSTGRES_CONNECTION_REFUSED: "outage",
 	ERR_POSTGRES_CONNECTION_CLOSED: "outage",
 	ERR_POSTGRES_CONNECTION_TIMEOUT: "outage",
+	ERR_MYSQL_CONNECTION_CLOSED: "outage",
 	SQLITE_FULL: "outage",
 	SQLITE_READONLY: "permission",
 	[SESSION_STORE_UNAVAILABLE_CODE]: "outage",
@@ -756,6 +759,40 @@ function idleTimeoutIn(error: unknown, depth: number): boolean {
 	return idleTimeoutIn(error.cause, depth + 1);
 }
 
+/**
+ * A claim of session `sessionId` the session store could not take: its database refused the claim (a missing
+ * privilege, a constraint) or did not answer it (a connection the server ended) on its last try (see
+ * {@link SessionAcquireOptions.waitMs}). Nothing was written to the session. The message names the session and
+ * the client's error codes ({@link driverLabels}), never the client's words; the error is the `cause`, held as
+ * every client error is. `leaseExpiresInMs` is set when the claim's outcome stayed unknown and the delete of the
+ * lease row it may have written failed too: that row then ages out by the lease clock within that long, and until
+ * then another process finds the session held. The CLI prints the message alone, as one `Error:` line.
+ */
+export class SessionClaimRefusedError extends Error {
+	readonly sessionId: string;
+	/** The client's error codes, or `""` when the error carries none. */
+	readonly codes: string;
+	readonly leaseExpiresInMs: number | undefined;
+
+	constructor(sessionId: string, cause: unknown, leaseExpiresInMs?: number) {
+		const codes = driverLabels(SqlDriverError.of(cause));
+		const left =
+			leaseExpiresInMs === undefined
+				? ""
+				: ", and the lease row it may have written could not be deleted: it expires by the lease clock within " +
+					`${Math.ceil(leaseExpiresInMs / 1000)} s`;
+		super(
+			`Session ${sessionId} could not be claimed: the session database failed the claim (${codes || "no error code"})${left}. ` +
+				`Nothing was written to the session; try again${leaseExpiresInMs === undefined ? "" : " once that row has expired"}.`,
+			{ cause },
+		);
+		this.name = "SessionClaimRefusedError";
+		this.sessionId = sessionId;
+		this.codes = codes;
+		this.leaseExpiresInMs = leaseExpiresInMs;
+	}
+}
+
 /** The process that holds a session's claim, as a waiting claimant is told. */
 export interface SessionClaimHolder {
 	host: string;
@@ -820,13 +857,17 @@ export interface SessionClaimOptions {
 export interface SessionAcquireOptions extends SessionClaimOptions {
 	/**
 	 * While another process holds the claim, wait up to this long for its
-	 * lease to go or expire, then claim; while the claim statement fails (a
-	 * client error), run it again up to this long, then reject with its
-	 * error. Without it a held claim refuses at once, and a failed one
-	 * rejects. A SQLite claim of a lock another process holds, an OS lock
-	 * that names no lease, neither waits nor refuses at once: either way it
-	 * keeps trying the lock for a moment, and never tries it again past this
-	 * (see `SQLITE_CLAIM_RELEASE_WINDOW_MS` in
+	 * lease to go or expire, then claim; while the claim fails with an outage
+	 * ({@link isSessionStoreOutage}: a connection the server ended, a database
+	 * that is down), claim again a second apart up to this long. Without it a
+	 * held claim refuses at once, and a claim that meets an outage is tried
+	 * once more, a second later: no wait means no wait for another holder,
+	 * not no second try. A failure of any other kind (a missing privilege, a
+	 * constraint), and an outage on the last try, rejects with
+	 * {@link SessionClaimRefusedError}. A SQLite claim of a lock another
+	 * process holds, an OS lock that names no lease, neither waits nor
+	 * refuses at once: either way it keeps trying the lock for a moment, and
+	 * never tries it again past this (see `SQLITE_CLAIM_RELEASE_WINDOW_MS` in
 	 * sql-session-storage.ts).
 	 */
 	waitMs?: number;
@@ -1318,8 +1359,10 @@ export interface SessionStorage {
 	 * the claim is known held or refused: `null` when another process holds
 	 * it (after waiting up to `options.waitMs` for that holder's lease to go or
 	 * expire) or when `sessionPath` now holds a different session. A claim
-	 * the database could not answer is neither: it rejects with the client's
-	 * error once `options.waitMs` has passed, and never answers held. Only SQL
+	 * the database could not take is neither: it is tried again while it
+	 * meets an outage, as `options.waitMs` says, then rejects with
+	 * {@link SessionClaimRefusedError}, and never answers held unless the
+	 * database confirmed the claim's row. Only SQL
 	 * storage implements it; `SessionManager` claims an opened session through
 	 * it before anything else runs, and through `claimSession` at the first
 	 * write on other backends (or at open, for a launcher-named session that
