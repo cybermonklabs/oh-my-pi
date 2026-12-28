@@ -993,7 +993,7 @@ function buildExecutorOptions(
 		parentArtifactManager: preparedSession ? undefined : live.parentArtifactManager,
 		parentAgentId: session.getAgentId?.() ?? MAIN_AGENT_ID,
 		// The conversation that spawns the agent, read where the spawn started: its wake turns' reports are its.
-		spawner,
+		spawner: conversationOf(session.getAgentSession?.()),
 		rootSessionId: spawnRootSessionId(session),
 		parentPromptCacheKey: session.getPromptCacheKey?.(),
 		parentServiceTier: session.getServiceTierByFamily ? (session.getServiceTierByFamily() ?? null) : undefined,
@@ -1147,9 +1147,6 @@ function describeSalvagedWork(result: SingleResult): string {
  * lease or child dispatch; callers keep responsibility for their result text.
  */
 export async function runStructuredSubagent(request: StructuredSubagentRequest): Promise<StructuredSubagentResult> {
-	// The conversation that spawns the agent, read from its own session where the spawn starts, before any await
-	// (agent discovery among them): a change of conversation during one cannot make the spawn name the next one.
-	const spawner = conversationOf(request.session.getAgentSession?.());
 	const policy = await applySpawnHook(request, await resolveEffectiveSubagentPolicy(request));
 	const lease = await leaseArtifacts(request.session, request.invocationKind);
 	const cleanupArtifacts = (): Promise<void> => removeTemporaryLease(lease);
@@ -1181,7 +1178,7 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 			label: request.identity?.label ?? (request.invocationKind === "eval" ? "EvalAgent" : undefined),
 		});
 		if (policy.preparedSession === undefined) await refreshSkillsForAutoload(request.session, policy.agent);
-		const baseOptions = buildExecutorOptions(request, policy, lease, id, spawner);
+		const baseOptions = buildExecutorOptions(request, policy, lease, id, undefined);
 		baseOptions.onCleanupDeferred = completion => {
 			deferredCleanup = completion;
 		};
