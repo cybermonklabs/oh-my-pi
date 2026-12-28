@@ -3,6 +3,8 @@
  * The fence's locks stop every claim, however stale the dead holder's heartbeat.
  * The idle timeout frees those locks so a restarted process can claim the session within
  * its open's wait. A live holder keeps the session even if its own stalled append times out.
+ * A live holder whose heartbeat's commit stalls past an expiry lets its lease lapse, while that
+ * commit's row lock keeps the restarted process out until its wait ends.
  */
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
@@ -29,7 +31,9 @@ import {
 } from "./sql-session-lease-fixture";
 
 // These tests wait in real time on purpose: a lease expires on the database clock and the server ends an
-// idle transaction on its own timer, which no fake timer reaches.
+// idle transaction on its own timer, which no fake timer reaches. The rows about a live holder age its lease
+// by a clock of the case's own instead: their stores' lease statements read it in place of the server's clock,
+// rewritten in the test's client wrapper (see openTestClock), and a stall of the database stops it too.
 
 const ID = "01a1f000-0000-7000-8000-000000000d01";
 const SHORT = { expiryMs: 3000, heartbeatMs: 500 };
@@ -235,6 +239,334 @@ function dyingClient(client: SqlSessionStorageClient, fence?: RegExp): DyingClie
 	};
 }
 
+/** How long the case's lease clock sleeps between its steps. */
+const TICK_MS = 100;
+/**
+ * A step of the case's clock longer than this is a stall, of the database (its last update did not commit) or of
+ * this process (its sleep ran over), and moves the clock by nothing.
+ */
+const STALLED_STEP_MS = 2 * TICK_MS;
+/**
+ * The case's clock counts from 0, so a lease stamp below one day is its own. Any other came from the server's
+ * clock, by a statement that reached the server as the store wrote it, and is aged by the server's clock, so it
+ * cannot read as fresh.
+ */
+const TEST_CLOCK_SPAN_MS = 86_400_000;
+/** How the store reads the server's clock in its PostgreSQL lease statements: what {@link TestClock.wrap} replaces. */
+const SERVER_NOW = DB_NOW.postgres;
+/** A read of the server's clock in any spelling PostgreSQL has. None may remain in a rewritten lease statement. */
+const SERVER_CLOCK_READ =
+	/\b(?:clock_timestamp|statement_timestamp|transaction_timestamp|timeofday|now)\s*\(|\b(?:current_timestamp|current_time|localtimestamp|localtime)\b/i;
+let clocks = 0;
+
+/** What {@link TestClock.wrap} did to the lease statements of the case's stores. */
+interface ClockAudit {
+	/** Each lease statement the wrapper refused, as the store wrote it. */
+	readonly missed: readonly string[];
+	/** How many heartbeat updates went to the server reading the case's clock. */
+	readonly heartbeats: number;
+	/** How many claims went to the server reading the case's clock. */
+	readonly claims: number;
+}
+
+/**
+ * A lease clock the case controls: a row of a table of its own that counts from 0. A loop on its own connection
+ * sleeps {@link TICK_MS}, then moves the row on by the time measured since its last update was sent (that
+ * update's round trip and the sleep), so a lease never ages slower than real time. A step longer than
+ * {@link STALLED_STEP_MS} moves it by nothing: a stall of the database or of this process stops it as it stops
+ * the holder's heartbeat, so a case decides the same way however long such a stall lasts. A lease whose own
+ * heartbeat stalls still ages, as the clock goes on. The case's stores read it in place of the server's clock
+ * through {@link wrap}. It runs in real time on purpose: the holder's heartbeat and the restarted process's wait
+ * run on the store's real timers, which no fake timer reaches. Its table outlives the case's stores: open it
+ * before them, so it is disposed after them.
+ */
+interface TestClock extends AsyncDisposable {
+	/**
+	 * `client`, for a store of `db`, with each lease statement (one that names `db`'s lease table) rewritten when
+	 * it is sent: every {@link SERVER_NOW} in it reads the clock's row instead. The rewrite is strict, as a miss
+	 * would put the case back on the server's clock with no sign: a lease statement that still reads the server's
+	 * clock once rewritten, or that writes a heartbeat stamp with no substitution, never reaches the server. The
+	 * wrapper throws and records it in {@link audit}, and each case asserts the audit holds no such statement, as
+	 * a store can swallow the throw (a heartbeat logs its failure and beats again).
+	 */
+	wrap(db: LeaseDb, client: SqlSessionStorageClient): SqlSessionStorageClient;
+	audit(): ClockAudit;
+	/** `sessionId`'s lease rows in `db`, each aged by the clock that stamped it (see {@link TEST_CLOCK_SPAN_MS}). */
+	leases(db: LeaseDb, sessionId: string): Promise<Array<{ holder: string; ageMs: number }>>;
+	/** Move the clock on by `ms` at once. */
+	advance(ms: number): Promise<void>;
+	/**
+	 * Make every later COMMIT of an update of `db`'s lease table wait, at a deferred trigger, while a stall lasts.
+	 * Installed after the case's stores opened: a store refuses to start on a lease table with a trigger.
+	 */
+	holdCommits(db: LeaseDb): Promise<void>;
+	/** Stall those commits ("beats"), or those commits and the clock ("database"), until {@link resume}. */
+	stall(what: "beats" | "database"): Promise<void>;
+	/** Whether a commit waits at the trigger now. */
+	commitHeld(): Promise<boolean>;
+	/** End the stall: a held commit goes on, and so does the clock. */
+	resume(): Promise<void>;
+}
+
+async function openTestClock(url: string): Promise<TestClock> {
+	const client = new SQL(url, { max: 1 });
+	const name = `lc_${process.pid}_${Date.now().toString(36)}_${clocks++}`;
+	const table = `"public".${name}`;
+	const hold = `"public".${name}_hold`;
+	let ticking = true;
+	let ticker: Promise<unknown> = Promise.resolve();
+	const read = `(SELECT ms FROM ${table})`;
+	const missed: string[] = [];
+	let heartbeats = 0;
+	let claims = 0;
+	try {
+		await client.unsafe(
+			`CREATE TABLE ${table} (ms bigint NOT NULL, stalled_commits boolean NOT NULL, stalled_clock boolean NOT NULL)`,
+		);
+		await client.unsafe(`INSERT INTO ${table} VALUES (0, false, false)`);
+		// Names the held transaction in pg_stat_activity while it waits, so the case can see the stall took hold.
+		await client.unsafe(
+			`CREATE FUNCTION ${hold}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN ` +
+				`IF (SELECT stalled_commits FROM ${table}) THEN ` +
+				`PERFORM pg_catalog.set_config('application_name', '${name}', true); ` +
+				`WHILE (SELECT stalled_commits FROM ${table}) LOOP PERFORM pg_catalog.pg_sleep(0.01); END LOOP; ` +
+				"END IF; RETURN NULL; END $$",
+		);
+		ticker = (async () => {
+			let sent = performance.now();
+			let carried = 0;
+			while (ticking) {
+				await Bun.sleep(TICK_MS);
+				if (!ticking) break;
+				// The step runs from the last update's send to this one's: that update's round trip and the sleep.
+				// Whole milliseconds go in, and the fraction left over goes into the next step.
+				const now = performance.now();
+				const stepMs = now - sent > STALLED_STEP_MS ? 0 : now - sent + carried;
+				const ms = Math.floor(stepMs);
+				carried = stepMs - ms;
+				sent = now;
+				await client.unsafe(`UPDATE ${table} SET ms = ms + ${ms} WHERE NOT stalled_clock`);
+			}
+		})().then(
+			() => undefined,
+			(err: unknown) => err ?? new Error("the test clock stopped"),
+		);
+	} catch (error) {
+		await client.end();
+		throw error;
+	}
+	return {
+		wrap(db, client) {
+			const leases = db.leaseTable;
+			const inserts = new RegExp(`INSERT INTO (?:"[^"]+"\\.)?${leases}\\b`);
+			const rewrite = (query: string): string => {
+				if (!query.includes(leases)) return query;
+				const substitutions = query.split(SERVER_NOW).length - 1;
+				const rewritten = query.replaceAll(SERVER_NOW, read);
+				const stamps = /\bheartbeat_at\s*=/.test(query) || inserts.test(query);
+				if (SERVER_CLOCK_READ.test(rewritten) || (stamps && substitutions === 0)) {
+					missed.push(query);
+					throw new Error(`the case's clock did not replace the server's clock in a lease statement: ${query}`);
+				}
+				if (query.includes(" SET heartbeat_at = ")) heartbeats++;
+				if (inserts.test(query) && query.includes("acquired_at = CASE WHEN")) claims++;
+				return rewritten;
+			};
+			const onClock = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+				async unsafe(query, values) {
+					return executor.unsafe(rewrite(query), values);
+				},
+			});
+			const { reserve } = reserveWrapped(client, onClock);
+			return {
+				options: client.options,
+				unsafe: onClock(client).unsafe,
+				transaction: callback => client.transaction(transaction => callback(onClock(transaction))),
+				end: () => client.end?.() ?? Promise.resolve(),
+				...(reserve ? { reserve } : {}),
+			};
+		},
+		audit: () => ({ missed: [...missed], heartbeats, claims }),
+		async leases(db, sessionId) {
+			const rows = await db.sql(
+				`SELECT holder, CASE WHEN heartbeat_at < ${TEST_CLOCK_SPAN_MS} THEN (SELECT ms FROM ${table}) ` +
+					`ELSE ${DB_NOW.postgres} END - heartbeat_at AS age FROM ${db.leaseTable} WHERE session_id = @1`,
+				[sessionId],
+			);
+			return rows.map(row => ({ holder: String(row.holder), ageMs: Number(row.age) }));
+		},
+		async advance(ms) {
+			await client.unsafe(`UPDATE ${table} SET ms = ms + ${Math.trunc(ms)}`);
+		},
+		async holdCommits(db) {
+			await client.unsafe(
+				`CREATE CONSTRAINT TRIGGER ${name}_hold AFTER UPDATE ON "public".${db.leaseTable} ` +
+					`DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION ${hold}()`,
+			);
+		},
+		async stall(what) {
+			await client.unsafe(`UPDATE ${table} SET stalled_commits = true, stalled_clock = ${what === "database"}`);
+		},
+		async commitHeld() {
+			return (
+				(await client.unsafe("SELECT 1 FROM pg_catalog.pg_stat_activity WHERE application_name = $1", [name]))
+					.length > 0
+			);
+		},
+		async resume() {
+			await client.unsafe(`UPDATE ${table} SET stalled_commits = false, stalled_clock = false`);
+		},
+		async [Symbol.asyncDispose]() {
+			ticking = false;
+			try {
+				const stopped = await ticker;
+				await client.unsafe(`DROP FUNCTION IF EXISTS ${hold}() CASCADE`);
+				await client.unsafe(`DROP TABLE IF EXISTS ${table}`);
+				if (stopped) throw stopped;
+			} finally {
+				await client.end();
+			}
+		},
+	};
+}
+
+/** A restarted process's client (see {@link heldClaimant}). */
+interface HeldClaimant {
+	readonly client: SqlSessionStorageClient;
+	/** Start no transaction until `settled` settles. */
+	hold(settled: Promise<unknown>): void;
+	/** How many of its statements met a lock timeout (SQLSTATE 55P03). */
+	lockTimeouts(): number;
+}
+
+/** `client`, as a restarted process's store sends through it, whose transactions can be held back by the case. */
+function heldClaimant(client: SqlSessionStorageClient): HeldClaimant {
+	let held: Promise<unknown> = Promise.resolve();
+	let lockTimeouts = 0;
+	const counted = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
+		async unsafe(query, values) {
+			try {
+				return await executor.unsafe(query, values);
+			} catch (err) {
+				if ((err as { errno?: unknown } | null)?.errno === "55P03") lockTimeouts++;
+				throw err;
+			}
+		},
+	});
+	const { reserve } = reserveWrapped(client, counted);
+	return {
+		client: {
+			options: client.options,
+			unsafe: counted(client).unsafe,
+			transaction: callback => client.transaction(transaction => callback(counted(transaction))),
+			end: () => client.end?.() ?? Promise.resolve(),
+			...(reserve
+				? {
+						reserve: async () => {
+							await held;
+							return reserve();
+						},
+					}
+				: {}),
+		},
+		hold(settled) {
+			held = settled.catch(() => undefined);
+		},
+		lockTimeouts: () => lockTimeouts,
+	};
+}
+
+/** What a restarted process's open behind a live holder left (see {@link waitBehindLiveHolder}). */
+interface LiveHolderWait {
+	readonly holder: SqlSessionStorage;
+	readonly release: (() => void) | null | undefined;
+	readonly taken: (() => void) | null;
+	readonly waited: boolean;
+	readonly elapsedMs: number;
+	/** The holder's lease after its write and when the wait ended, aged by the case's clock. */
+	readonly before: { holder: string; ageMs: number } | undefined;
+	readonly after: { holder: string; ageMs: number } | undefined;
+	/** The lock timeouts the restarted process's statements met, with a stall. */
+	readonly lockTimeouts: number;
+}
+
+/**
+ * A live holder claims the session and writes; a restarted process then opens it with an open's wait, the lease
+ * statements of both stores on `clock` (see {@link TestClock.wrap}), and the lease is read again as the wait ends.
+ * With `stall`, the stall begins as the restarted process first hears the holder; its next try starts only once
+ * a heartbeat's commit is held and `stall.held` ran, and the stall ends once the lease was read.
+ */
+async function waitBehindLiveHolder(
+	db: LeaseDb,
+	clock: TestClock,
+	stall?: { what: "beats" | "database"; held?: () => Promise<void> },
+): Promise<LiveHolderWait> {
+	const holder = await db.open({ lease: SHORT, wrap: client => clock.wrap(db, client) });
+	const file = sessionFile(db);
+	const release = await holder.acquireSessionClaim?.(ID, file);
+	expect(clock.audit().missed).toEqual([]);
+	expect(typeof release).toBe("function");
+	await holder.writeText(file, transcript(ID, "a live holder"));
+	await holder.drain();
+	const [before] = await clock.leases(db, ID);
+
+	let claimant: HeldClaimant | undefined;
+	const restarted = await db.open({
+		lease: SHORT,
+		wrap: client => {
+			const onClock = clock.wrap(db, client);
+			if (!stall) return onClock;
+			claimant = heldClaimant(onClock);
+			return claimant.client;
+		},
+	});
+	if (stall) await clock.holdCommits(db);
+	let waited = false;
+	let held: Promise<void> | undefined;
+	try {
+		const started = performance.now();
+		const taken = await restarted.acquireSessionClaim?.(ID, file, {
+			waitMs: OPEN_WAIT_MS,
+			onWait: () => {
+				waited = true;
+				if (!stall || held) return;
+				const { what, held: onceHeld } = stall;
+				held = (async () => {
+					await clock.stall(what);
+					await until(() => clock.commitHeld(), 10_000, { what: "a heartbeat's commit to be held" });
+					await onceHeld?.();
+				})();
+				claimant?.hold(held);
+			},
+		});
+		const elapsedMs = performance.now() - started;
+		await held;
+		const [after] = await clock.leases(db, ID);
+		expect(clock.audit().missed).toEqual([]);
+		return {
+			holder,
+			release,
+			taken: taken ?? null,
+			waited,
+			elapsedMs,
+			before,
+			after,
+			lockTimeouts: claimant?.lockTimeouts() ?? 0,
+		};
+	} finally {
+		if (stall) await clock.resume();
+	}
+}
+
+/**
+ * What the case's clock wrapper did (see {@link TestClock.wrap}): it refused no lease statement, and sent the
+ * holder's heartbeats and the claims on the case's clock.
+ */
+function onTheCaseClock(clock: TestClock): { missed: readonly string[]; heartbeats: boolean; claims: boolean } {
+	const { missed, heartbeats, claims } = clock.audit();
+	return { missed, heartbeats: heartbeats > 0, claims: claims > 0 };
+}
+
 for (const { adapter, url } of ROW_LEASE_BACKENDS.filter(backend => backend.adapter === "postgres")) {
 	describe.skipIf(!url)(`SqlSessionStorage claim after its holder died inside a write (${adapter})`, () => {
 		it("lets the restarted process take the session within its open's wait", async () => {
@@ -285,33 +617,86 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS.filter(backend => backend.adap
 		}, 60_000);
 
 		it("still makes the restarted process wait, and refuses it, while a live holder keeps the session", async () => {
+			// The lease ages by the case's own clock, which a stall of the database or of this process stops as it
+			// stops the heartbeat: the live holder's lease cannot lapse part-way through the wait (see openTestClock).
+			await using clock = await openTestClock(url ?? "");
 			await using db = await openLeaseDb(adapter, url ?? "");
-			const holder = await db.open({ lease: SHORT });
-			const file = sessionFile(db);
-			const release = await holder.acquireSessionClaim?.(ID, file);
-			expect(typeof release).toBe("function");
-			await holder.writeText(file, transcript(ID, "a live holder"));
-			await holder.drain();
-			const [before] = await db.leases(ID);
-
-			const restarted = await db.open({ lease: SHORT });
-			let waited = false;
-			const started = performance.now();
-			const taken = await restarted.acquireSessionClaim?.(ID, file, {
-				waitMs: OPEN_WAIT_MS,
-				onWait: () => {
-					waited = true;
-				},
-			});
-			const elapsedMs = performance.now() - started;
-			const [after] = await db.leases(ID);
+			const { taken, waited, elapsedMs, before, after, release } = await waitBehindLiveHolder(db, clock);
 			expect({
-				taken: taken ?? null,
+				taken,
 				waited,
 				waitedItsWholeWait: elapsedMs >= OPEN_WAIT_MS - 1000,
 				holderKept: after?.holder === before?.holder && (after?.ageMs ?? Number.POSITIVE_INFINITY) < SHORT.expiryMs,
 			}).toEqual({ taken: null, waited: true, waitedItsWholeWait: true, holderKept: true });
+			expect(onTheCaseClock(clock)).toEqual({ missed: [], heartbeats: true, claims: true });
 			release?.();
+		}, 60_000);
+
+		it("still refuses the restarted process, and the live holder keeps the session, when a stall holds the database, its heartbeat's commit and the case's clock alike, past an expiry", async () => {
+			// The row above under the shape of its one failure: a stall that holds a heartbeat's commit, and its row
+			// lock, past an expiry. On the server's clock the lease lapses under it while that lock keeps the
+			// restarted process out (the next row), and the row read `holderKept: false`. The case's clock stops
+			// with the database, so the row no longer depends on how fast the database commits.
+			await using clock = await openTestClock(url ?? "");
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const wait = await waitBehindLiveHolder(db, clock, { what: "database" });
+			expect({
+				taken: wait.taken,
+				waited: wait.waited,
+				waitedItsWholeWait: wait.elapsedMs >= OPEN_WAIT_MS - 1000,
+				holderKept:
+					wait.after?.holder === wait.before?.holder &&
+					(wait.after?.ageMs ?? Number.POSITIVE_INFINITY) < SHORT.expiryMs,
+				keptOutByTheHeldCommit: wait.lockTimeouts > 0,
+			}).toEqual({
+				taken: null,
+				waited: true,
+				waitedItsWholeWait: true,
+				holderKept: true,
+				keptOutByTheHeldCommit: true,
+			});
+			expect(onTheCaseClock(clock)).toEqual({ missed: [], heartbeats: true, claims: true });
+			wait.release?.();
+		}, 60_000);
+
+		it("lets a live holder's lease lapse while a stall holds its heartbeat's commit past an expiry, the commit's row lock keeping the restarted process out until its wait ends", async () => {
+			// Only the heartbeat stalls, so its lease goes on ageing: the clock is moved past an expiry while the
+			// commit is held. The holder counts its claim valid only until its last answered heartbeat's send time
+			// plus the expiry less one interval (see "ends a claim's validity at its heartbeat's send time" in
+			// sql-session-lease.test.ts), so it stops counting the claim held before the row lapses. On the server's
+			// clock the lease lapses under the held commit as well, so this row records the behaviour; it does not
+			// guard the case's clock.
+			await using clock = await openTestClock(url ?? "");
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const wait = await waitBehindLiveHolder(db, clock, {
+				what: "beats",
+				held: () => clock.advance(SHORT.expiryMs + SHORT.heartbeatMs),
+			});
+			expect({
+				taken: wait.taken,
+				waited: wait.waited,
+				waitedItsWholeWait: wait.elapsedMs >= OPEN_WAIT_MS - 1000,
+				rowNamesTheHolder: wait.after !== undefined && wait.after.holder === wait.before?.holder,
+				leaseLapsed: (wait.after?.ageMs ?? 0) > SHORT.expiryMs,
+				keptOutByTheHeldCommit: wait.lockTimeouts > 0,
+			}).toEqual({
+				taken: null,
+				waited: true,
+				waitedItsWholeWait: true,
+				rowNamesTheHolder: true,
+				leaseLapsed: true,
+				keptOutByTheHeldCommit: true,
+			});
+			// Nobody took the lapsed lease: once its commit went on, the holder's next heartbeat renews it, and the
+			// holder never counted its claim lost.
+			await until(
+				async () => ((await clock.leases(db, ID))[0]?.ageMs ?? Number.POSITIVE_INFINITY) < SHORT.expiryMs,
+				10_000,
+				{ what: "the holder's heartbeat to renew its lapsed lease" },
+			);
+			expect(wait.holder.sessionClaimLost?.(ID)).toBe(false);
+			expect(onTheCaseClock(clock)).toEqual({ missed: [], heartbeats: true, claims: true });
+			wait.release?.();
 		}, 60_000);
 
 		it("keeps a live holder's lease when the server ends its stalled append", async () => {
@@ -612,3 +997,41 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS.filter(backend => backend.adap
 		);
 	});
 }
+
+/** Whether the keys of `T` are exactly `Keys`. */
+type ExactKeys<T, Keys extends PropertyKey> = [keyof T] extends [Keys]
+	? [Keys] extends [keyof T]
+		? true
+		: false
+	: false;
+/**
+ * Every option the published factories take, `SqlSessionStorage.create` and `createOnFirstUse` (the package root
+ * exports both), by name. None carries SQL text: `table` and `leaseTable` are identifiers the store checks
+ * against `IDENT_RE` and `LEASE_IDENT_RE` before it writes them into a statement, and `lease` holds two numbers.
+ * That is why the live-holder rows above swap the lease's clock in their client wrapper, not by an option.
+ * Adding or removing a key fails `check:types` here: check the new key carries no SQL text, then list it.
+ */
+type PublishedOptionKey =
+	| "client"
+	| "adapter"
+	| "table"
+	| "createTable"
+	| "maxBlobBytes"
+	| "claims"
+	| "leaseTable"
+	| "lease"
+	| "pgAppendStatementBytes";
+type CreateOptions = Parameters<typeof SqlSessionStorage.create>[0];
+type FirstUseOptions = Parameters<typeof SqlSessionStorage.createOnFirstUse>[0];
+
+describe("SqlSessionStorage published factory options", () => {
+	it("take no SQL text: their keys are exactly the census", () => {
+		const census: [
+			ExactKeys<CreateOptions, PublishedOptionKey>,
+			ExactKeys<FirstUseOptions, PublishedOptionKey>,
+			ExactKeys<NonNullable<CreateOptions["lease"]>, "expiryMs" | "heartbeatMs">,
+			ExactKeys<NonNullable<FirstUseOptions["lease"]>, "expiryMs" | "heartbeatMs">,
+		] = [true, true, true, true];
+		expect(census).toEqual([true, true, true, true]);
+	});
+});
