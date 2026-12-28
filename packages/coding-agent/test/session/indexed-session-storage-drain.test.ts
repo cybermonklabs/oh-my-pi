@@ -4,7 +4,8 @@
  * store since it: the store may be refusing every write (session-manager-close-drain-latch.test.ts holds a
  * session to that). Once a later write lands the store accepts writes, and the failure is reported only to
  * its own path's drain: a subagent's failed append on a store its parent shares does not fail the parent's
- * flush or close. A drain with no path reports the first failure of any path.
+ * flush or close. A drain with no path reports the first failure of any path. Also which queued writes a drain of one
+ * path and a session manager's close wait for.
  */
 import { describe, expect, it } from "bun:test";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
@@ -17,7 +18,10 @@ import {
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { nextTurn, until } from "../helpers/refusing-session-stores";
 
-/** An in-memory backend whose writes to `failing` fail while it is set, and whose appends to `held` wait for `release()`. */
+/**
+ * An in-memory backend whose writes to `failing` fail while it is set, and whose appends to `held` wait for
+ * `release()`. {@link hold} holds further paths, each with a release of its own.
+ */
 class PathFailingBackend implements SessionStorageBackend {
 	failing: string | undefined;
 	/** Writes it failed. */
@@ -27,6 +31,7 @@ class PathFailingBackend implements SessionStorageBackend {
 	/** Appends to `held` waiting now. */
 	holding = 0;
 	readonly #gate = Promise.withResolvers<void>();
+	readonly #holds = new Map<string, { gate: PromiseWithResolvers<void>; waiting: number }>();
 	readonly files = new Map<string, string>();
 
 	#write(path: string): void {
@@ -39,6 +44,19 @@ class PathFailingBackend implements SessionStorageBackend {
 	release(): void {
 		this.held = undefined;
 		this.#gate.resolve();
+	}
+
+	/** Hold the appends to `path` until the returned `release()`; `waiting()` counts those that wait now. */
+	hold(path: string): { waiting: () => number; release: () => void } {
+		const hold = { gate: Promise.withResolvers<void>(), waiting: 0 };
+		this.#holds.set(path, hold);
+		return {
+			waiting: () => hold.waiting,
+			release: () => {
+				this.#holds.delete(path);
+				hold.gate.resolve();
+			},
+		};
 	}
 
 	init(): Promise<void> {
@@ -68,6 +86,12 @@ class PathFailingBackend implements SessionStorageBackend {
 			this.holding++;
 			await this.#gate.promise;
 			this.holding--;
+		}
+		const hold = this.#holds.get(path);
+		if (hold) {
+			hold.waiting++;
+			await hold.gate.promise;
+			hold.waiting--;
 		}
 		this.#write(path);
 		this.files.set(path, (this.files.get(path) ?? "") + line);
@@ -374,5 +398,228 @@ describe("IndexedSessionStorage.drain of one path", () => {
 		}
 		expect(manager.getSessionFile()).toBe(targetFile);
 		await manager.close();
+	});
+});
+
+describe("SessionManager.close and the sessions its manager had", () => {
+	const ANSWER = "the subagent's last line";
+
+	/** A subagent's stored transcript whose next line, once queued, stays on the wire until `release()`. */
+	interface HeldWorker {
+		queue(): Promise<void>;
+		release(): void;
+		/** Whether the store has that line. */
+		stored(): boolean;
+	}
+
+	/** A subagent of the session at `file`. */
+	async function workerOf(
+		backend: PathFailingBackend,
+		storage: IndexedSessionStorage,
+		file: string,
+	): Promise<HeldWorker> {
+		const worker = `${file.slice(0, -".jsonl".length)}/Worker.jsonl`;
+		await storage.writeTextAtomic(worker, "worker\n");
+		const { waiting, release } = backend.hold(worker);
+		const queue = async () => {
+			storage.openWriter(worker).appendSync?.(`${ANSWER}\n`);
+			await until(() => waiting() > 0, "the subagent's append reaching the backend");
+		};
+		const stored = () => backend.files.get(worker) === `worker\n${ANSWER}\n`;
+		return { queue, release, stored };
+	}
+
+	/** Give the manager's current session one turn, and wait until the store has it. */
+	async function answered(manager: SessionManager): Promise<{ file: string; question: string }> {
+		const question = manager.appendMessage({ role: "user", content: "a question", timestamp: Date.now() });
+		manager.appendMessage(assistant("an answer"));
+		await manager.flush();
+		return { file: manager.getSessionFile() as string, question };
+	}
+
+	/** Start the manager's close. `returned()` reads whether it is over after more turns than one that waits for nothing takes. */
+	function closing(manager: SessionManager) {
+		let closed = false;
+		const done = manager.close().then(() => {
+			closed = true;
+		});
+		const returned = async () => {
+			for (let turn = 0; turn < 400; turn++) await nextTurn();
+			return closed;
+		};
+		return { done, returned };
+	}
+
+	const leaves: Array<{
+		how: string;
+		leave: (manager: SessionManager, question: string, target: string) => unknown;
+	}> = [
+		{ how: "/new", leave: manager => manager.newSession() },
+		{ how: "a fork", leave: manager => manager.fork() },
+		{ how: "a branch", leave: (manager, question) => manager.createBranchedSession(question) },
+		{ how: "a switch", leave: (manager, _question, target) => manager.setSessionFile(target) },
+	];
+	for (const { how, leave } of leaves) {
+		for (const when of ["open when", "queued after"] as const) {
+			it(`waits for a subagent's write ${when} ${how} left its session, and a flush does not`, async () => {
+				// If this regresses, a process that exits once its session closed loses the subagent's last lines: this
+				// store has no claims whose release would wait for them.
+				const { backend, storage } = await indexedStore();
+				const other = SessionManager.create("/cwd", "/sessions/target", storage);
+				const target = await answered(other);
+				await other.close();
+				const manager = SessionManager.create("/cwd", "/sessions/main", storage);
+				const { file, question } = await answered(manager);
+				const worker = await workerOf(backend, storage, file);
+				let close: Promise<void> | undefined;
+				try {
+					if (when === "open when") await worker.queue();
+					await leave(manager, question, target.file);
+					expect(manager.getSessionFile()).not.toBe(file);
+					if (when === "queued after") await worker.queue();
+					let flushed = false;
+					const flush = answered(manager).then(() => {
+						flushed = true;
+					});
+					await until(() => flushed, "the new session's flush while the left one's write is on the wire");
+					await flush;
+					const { done, returned } = closing(manager);
+					close = done;
+					expect(await returned()).toBe(false);
+				} finally {
+					worker.release();
+					await close;
+				}
+				expect(worker.stored()).toBe(true);
+			});
+		}
+	}
+
+	const [FIRST, SECOND, CURRENT] = ["the session left first", "the session left second", "the current session"];
+	for (const { held, later } of [
+		{ held: CURRENT, later: FIRST },
+		{ held: FIRST, later: CURRENT },
+		{ held: SECOND, later: FIRST },
+		{ held: FIRST, later: SECOND },
+	]) {
+		it(`waits for a write in ${later} that a subagent queues while the close waits for one in ${held}`, async () => {
+			// If this regresses, the close looks at each session once: a subagent that still works queues a line after its
+			// session's turn, and the process that exits after the close loses it.
+			const { backend, storage } = await indexedStore();
+			const manager = SessionManager.create("/cwd", "/sessions/main", storage);
+			const workers = new Map<string, HeldWorker>();
+			for (const session of [FIRST, SECOND, CURRENT]) {
+				if (session !== FIRST) await manager.newSession();
+				workers.set(session, await workerOf(backend, storage, (await answered(manager)).file));
+			}
+			const before = workers.get(held);
+			const after = workers.get(later);
+			if (!before || !after) throw new Error("a session has no subagent");
+			let close: Promise<void> | undefined;
+			try {
+				await before.queue();
+				const { done, returned } = closing(manager);
+				close = done;
+				expect(await returned()).toBe(false);
+				await after.queue();
+				before.release();
+				expect(await returned()).toBe(false);
+			} finally {
+				before.release();
+				after.release();
+				await close;
+			}
+			expect([before.stored(), after.stored()]).toEqual([true, true]);
+		});
+	}
+
+	for (const left of [false, true]) {
+		it(`waits for a subagent's write under a session file named otherwise than by its id${left ? ", once the manager left it" : ""}`, async () => {
+			// If this regresses, the subagents of a session resumed from a file such as `current.jsonl` are not found by
+			// the session's id, and a process that exits after the close loses their last lines.
+			const { backend, storage } = await indexedStore();
+			const manager = await SessionManager.open("/sessions/current.jsonl", undefined, storage, {
+				initialCwd: "/cwd",
+			});
+			const { file } = await answered(manager);
+			expect(file).toBe("/sessions/current.jsonl");
+			const worker = await workerOf(backend, storage, file);
+			if (left) await manager.newSession();
+			await worker.queue();
+			const { done, returned } = closing(manager);
+			try {
+				expect(await returned()).toBe(false);
+			} finally {
+				worker.release();
+				await done;
+			}
+			expect(worker.stored()).toBe(true);
+		});
+	}
+
+	it("returns while sessions it never had have writes on the wire", async () => {
+		// If this regresses, a close waits for the other sessions of its store, and among many that write a moment with
+		// nothing queued need not come.
+		const { backend, storage } = await indexedStore();
+		const manager = await SessionManager.open("/sessions/current.jsonl", undefined, storage, { initialCwd: "/cwd" });
+		await answered(manager);
+		await manager.newSession();
+		await answered(manager);
+		const other = SessionManager.create("/cwd", "/sessions/main", storage);
+		const others = [
+			await workerOf(backend, storage, "/sessions/current-2.jsonl"),
+			await workerOf(backend, storage, (await answered(other)).file),
+		];
+		for (const worker of others) await worker.queue();
+		const { done, returned } = closing(manager);
+		try {
+			expect(await returned()).toBe(true);
+		} finally {
+			for (const worker of others) worker.release();
+			await done;
+		}
+		await other.close();
+	});
+
+	it("of a subagent returns while another subagent of its session has a write on the wire", async () => {
+		// If this regresses, each subagent that ends waits for a moment in which its session and all its other subagents
+		// write nothing, though each of them closes its own transcript.
+		const { backend, storage } = await indexedStore();
+		const parent = SessionManager.create("/cwd", "/sessions/main", storage);
+		const { file } = await answered(parent);
+		const sibling = await workerOf(backend, storage, file);
+		const child = await SessionManager.open(`${file.slice(0, -".jsonl".length)}/Child.jsonl`, undefined, storage, {
+			initialCwd: "/cwd",
+		});
+		await answered(child);
+		await sibling.queue();
+		const { done, returned } = closing(child);
+		try {
+			expect(await returned()).toBe(true);
+		} finally {
+			sibling.release();
+			await done;
+		}
+		await parent.close();
+	});
+
+	it("leaves a failed write of a left session to that session's own drain", async () => {
+		// If this regresses, the close takes the failure of a session that another manager has open by now, and that
+		// manager's drain no longer reports that its line was refused.
+		const { backend, storage } = await indexedStore();
+		const manager = SessionManager.create("/cwd", "/sessions/main", storage);
+		const { file } = await answered(manager);
+		await manager.newSession();
+		await answered(manager);
+		backend.failing = file;
+		storage.openWriter(file).appendSync?.("refused\n");
+		await until(() => backend.refused > 0, "the refused append");
+		await nextTurn();
+		backend.failing = undefined;
+		// A write lands, so the failure counts against its own path alone.
+		await storage.writeTextAtomic("/sessions/other.jsonl", "other\n");
+
+		await expect(manager.close()).resolves.toBeUndefined();
+		await expect(storage.drain(file)).rejects.toThrow(`the store refused a write to ${file}`);
 	});
 });

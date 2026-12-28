@@ -3699,9 +3699,9 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 	 * it committed, and another session's queued image or release, which more
 	 * sessions writing images or closing can keep in flight, is not waited for.
 	 */
-	override async drain(path?: string, options?: { artifacts?: boolean }): Promise<void> {
+	override async drain(path?: string): Promise<void> {
 		try {
-			await super.drain(path, options);
+			await super.drain(path);
 			// A blob this land tries and still cannot land is warned about; one its pass did not try (see SqlBlobTier)
 			// gets no warning line of its own, since its failure names the blob whose write ended the pass. Either
 			// stays queued, and the drain does not reject for it.
@@ -3709,6 +3709,12 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 		} finally {
 			await (path === undefined ? this.#backend.releasesSettled() : this.#backend.releasesSettledFor(path));
 		}
+	}
+
+	/** Also the claim releases of `files` in flight, so that a closed session's lease is gone. */
+	protected override _openWork(files: readonly string[]): Promise<void>[] {
+		const releases = files.map(file => this.#backend.releaseInFlight(file)).filter(release => release !== undefined);
+		return [...super._openWork(files), ...releases];
 	}
 }
 
@@ -4747,18 +4753,24 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
-	 * Resolve once every claim release in flight that fences `path` has finished: one that named it, and the release
-	 * of the lease that fences it by its key alone, as #fencesOf finds it (a subagent transcript under the session's
-	 * artifacts directory). Another lease's release is not waited for.
+	 * Resolve once every claim release in flight that fences `path` has finished ({@link releaseInFlight}). Another
+	 * lease's release is not waited for.
 	 */
 	async releasesSettledFor(path: string): Promise<void> {
 		for (;;) {
-			const leaseId = this.#leasedPaths.get(path)?.sessionId ?? sessionLeaseId(path);
-			const release =
-				this.#releasesByPath.get(path) ?? (leaseId === undefined ? undefined : this.#releases.get(leaseId));
+			const release = this.releaseInFlight(path);
 			if (!release) return;
 			await release;
 		}
+	}
+
+	/**
+	 * A claim release in flight that fences `path`: one that named it, or the release of the lease that fences it by
+	 * its key alone, as #fencesOf finds it (a subagent transcript under the session's artifacts directory).
+	 */
+	releaseInFlight(path: string): Promise<void> | undefined {
+		const leaseId = this.#leasedPaths.get(path)?.sessionId ?? sessionLeaseId(path);
+		return this.#releasesByPath.get(path) ?? (leaseId === undefined ? undefined : this.#releases.get(leaseId));
 	}
 
 	/** Whether this store's claim on the lease `leaseId` (see {@link sessionLeaseId}) is lost to another holder. */
