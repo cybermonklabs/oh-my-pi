@@ -384,7 +384,9 @@ it("does not tell a waker its failed wake left a message queued when another dri
 	try {
 		expect((await child.run).output).toBe(REPORT);
 		const bus = IrcBus.global();
-		expect((await bus.send({ from: PEER_ID, to: AGENT_ID, body: PEER_BODY })).outcome).toBe("woken");
+		// The peer's message names the conversation it came from, as a real send does.
+		const fromInstance = refInstanceId(AgentRegistry.global().get(PEER_ID));
+		expect((await bus.send({ from: PEER_ID, to: AGENT_ID, body: PEER_BODY, fromInstance })).outcome).toBe("woken");
 		await settle.turnEnded;
 		const session = localSession(AgentRegistry.global().get(AGENT_ID)?.session);
 		const answered = settle.replied("PARENT_ANSWER");
