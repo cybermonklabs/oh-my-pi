@@ -7,7 +7,7 @@
  * dies. Each runs against SQLite always and against PostgreSQL and MySQL when
  * `OMP_TEST_SQL_POSTGRES_URL` / `OMP_TEST_SQL_MYSQL_URL` name a database.
  */
-import { describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { isSessionStoreOutage, SessionLeaseLostError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -1686,6 +1686,9 @@ const ROLLBACK_ON_TIMEOUT_SERVERS = [
 	{ setting: "ON", url: MYSQL_ROT_URL },
 ] as const;
 
+/** How long a lock-refusal row's tables may take to make, and to drop: DDL that waits on the disk (see the rows). */
+const TABLES_BOUND_MS = 120_000;
+
 for (const { setting, url } of ROLLBACK_ON_TIMEOUT_SERVERS) {
 	describe.skipIf(!url)(
 		`SqlSessionStorage lock reads that first meet another transaction's lock (MySQL family, innodb_rollback_on_timeout ${setting})`,
@@ -1696,9 +1699,24 @@ for (const { setting, url } of ROLLBACK_ON_TIMEOUT_SERVERS) {
 				expect(Number(row?.rot)).toBe(setting === "ON" ? 1 : 0);
 			}
 
-			it("keeps a fence's share lock after its lock read met another transaction's lock, so a takeover waits for the write", async () => {
-				await using db = await openLeaseDb("mysql", url ?? "");
+			// Each row's tables are made before the row and dropped after it, under a bound of their own. A CREATE or
+			// DROP TABLE waits for the server to flush its data dictionary to disk, and on a node busy with I/O each
+			// took up to 3 s (a store's first open, 10.7 s), so inside a row they used up the 30 s that is there for
+			// the row's lock waits. The row's own stores then open on tables that are already there.
+			let db: LeaseDb;
+			let opened: LeaseDb | undefined;
+			beforeEach(async () => {
+				opened = db = await openLeaseDb("mysql", url ?? "");
 				await expectSetting(db);
+				await db.open({ lease: STILL });
+			}, TABLES_BOUND_MS);
+			afterEach(async () => {
+				const done = opened;
+				opened = undefined;
+				await done?.[Symbol.asyncDispose]();
+			}, TABLES_BOUND_MS);
+
+			it("keeps a fence's share lock after its lock read met another transaction's lock, so a takeover waits for the write", async () => {
 				let gate: GatedClient | undefined;
 				const fence = new RegExp(
 					`FROM ${db.leaseTable} WHERE session_id = \\? AND holder = \\? (FOR SHARE|LOCK IN SHARE MODE)`,
@@ -1752,8 +1770,6 @@ for (const { setting, url } of ROLLBACK_ON_TIMEOUT_SERVERS) {
 			}, 30_000);
 
 			it("keeps a claim's row lock after its lock read met another transaction's lock, so one claimant holds the session", async () => {
-				await using db = await openLeaseDb("mysql", url ?? "");
-				await expectSetting(db);
 				const file = sessionFile(db);
 				// A holder that died: its lease is stale on the database clock.
 				const dead = await db.open({ lease: STILL });
@@ -1802,8 +1818,6 @@ for (const { setting, url } of ROLLBACK_ON_TIMEOUT_SERVERS) {
 			}, 30_000);
 
 			it("keeps the share lock of a write to a session its store holds no claim on after its lock read met another transaction's lock, so a claim waits for the write", async () => {
-				await using db = await openLeaseDb("mysql", url ?? "");
-				await expectSetting(db);
 				const file = sessionFile(db);
 				// A holder that died: its lease row is there, and stale on the database clock.
 				const dead = await db.open({ lease: STILL });
