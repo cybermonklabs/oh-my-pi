@@ -272,10 +272,10 @@ describe("browser open options CDP helpers", () => {
 			relay: false,
 			notice: text => notices.push(text) > 0,
 		});
-		const begin = (guid: unknown, suggestedFilename: unknown) =>
+		const begin = (guid: unknown, suggestedFilename: unknown, url = "https://example.com/") =>
 			listeners.get("Browser.downloadWillBegin")!({
 				guid,
-				url: "https://example.com/",
+				url,
 				suggestedFilename,
 				frameId: "frame",
 			});
@@ -560,6 +560,32 @@ describe("browser open options CDP helpers", () => {
 		expect((await fs.readdir(directory)).sort()).toEqual(["report (1).txt", "report.txt"]);
 	});
 
+	it("takes a finished download out of the hidden folder while another session of the browser moves it", async () => {
+		const { directory, hidden, downloads, complete, report } = await fakeDownloads();
+		await downloads.enable(directory);
+		const guid = crypto.randomUUID();
+		const saved = path.join(hidden, guid);
+		await Bun.write(saved, "bytes");
+		// Between this session's first look and its next, the other one moves the file.
+		const { lstat } = fs;
+		spyOn(fs, "lstat").mockImplementationOnce((file =>
+			lstat(file).finally(() => fs.rename(saved, path.join(directory, guid)))) as typeof lstat);
+		expect(await complete(guid, saved)).toBe(report);
+		expect(await Bun.file(report).text()).toBe("bytes");
+		expect(await Bun.file(path.join(directory, guid)).exists()).toBe(false);
+	});
+
+	it("keeps the user's changes to a finished download when a backup brings its hidden folder back", async () => {
+		const { directory, hidden, downloads } = await fakeDownloads();
+		const guid = crypto.randomUUID();
+		const [own, saved] = [path.join(directory, guid), path.join(hidden, guid)];
+		await Bun.write(own, "the user's own");
+		await Bun.write(saved, "bytes");
+		await downloads.enable(directory);
+		expect(await Bun.file(own).text()).toBe("the user's own");
+		expect(await Bun.file(saved).text()).toBe("bytes");
+	});
+
 	it("takes a finished download no tab tracks out of another tab's hidden folder, under its GUID", async () => {
 		const { directory, elsewhere, downloads, end } = await fakeDownloads();
 		await downloads.enable(directory);
@@ -573,30 +599,120 @@ describe("browser open options CDP helpers", () => {
 		expect(await fs.readdir(path.dirname(saved))).toEqual([]);
 	});
 
+	/** Longer ago than the time after which a leftover counts as abandoned. */
+	const dayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000 - 60_000);
+
+	const unfinishedName = () => `${crypto.randomUUID()}.crdownload`;
+
 	it("clears what ended tabs left in the hidden folders of the folder a tab opens with", async () => {
 		const { directory, downloads } = await fakeDownloads();
 		const guid = crypto.randomUUID();
 		const left = (tab: string, file: string) => path.join(directory, `.omp-downloads-${tab}`, file);
 		const files = {
 			complete: left("a", guid),
-			old: left("a", "old.crdownload"),
-			fresh: left("b", "new.crdownload"),
-			unknown: left("b", "old.pdf"),
-			own: path.join(directory, "own", "old.crdownload"),
+			old: left("a", unfinishedName()),
+			fresh: left("b", unfinishedName()),
+			own: path.join(directory, "own", unfinishedName()),
 		};
 		for (const file of Object.values(files)) await Bun.write(file, "bytes");
-		const dayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000 - 60_000);
-		for (const file of [files.old, files.unknown, files.own]) await fs.utimes(file, dayAgo, dayAgo);
+		// Chrome of another tab can have made this one just now, for a file it is about to save.
+		await fs.mkdir(path.join(directory, ".omp-downloads-fresh"));
+		const emptied = path.dirname(files.old);
+		for (const entry of [files.old, files.own, emptied]) await fs.utimes(entry, dayAgo, dayAgo);
 		await downloads.enable(directory);
-		expect((await fs.readdir(directory)).sort()).toEqual([".omp-downloads-b", guid, "own"].sort());
-		expect(await fs.readdir(path.dirname(files.own))).toEqual(["old.crdownload"]);
-		expect((await fs.readdir(path.dirname(files.fresh))).sort()).toEqual(["new.crdownload", "old.pdf"]);
+		expect((await fs.readdir(directory)).sort()).toEqual(
+			[".omp-downloads-b", ".omp-downloads-fresh", guid, "own"].sort(),
+		);
+		expect(await Bun.file(files.own).exists()).toBe(true);
+		expect(await Bun.file(files.fresh).exists()).toBe(true);
 		expect(await Bun.file(path.join(directory, guid)).text()).toBe("bytes");
 
-		// Each wait enables again, when Chromium may be about to save into a folder that looks empty.
-		await fs.mkdir(path.dirname(files.old));
+		// Each wait enables again, when Chromium may be about to save into the old, empty folder of a tab long open.
+		await fs.mkdir(emptied);
+		await fs.utimes(emptied, dayAgo, dayAgo);
 		await downloads.enable(directory);
-		expect(await fs.readdir(path.dirname(files.old))).toEqual([]);
+		expect(await fs.readdir(emptied)).toEqual([]);
+	});
+
+	it.each([
+		{ kind: "a file of another name", name: "keep.crdownload", make: (file: string) => Bun.write(file, "bytes") },
+		{
+			kind: "a link",
+			name: unfinishedName(),
+			make: async (file: string) => {
+				const target = path.join(await tempDir(), "own");
+				await Bun.write(target, "bytes");
+				await fs.utimes(target, dayAgo, dayAgo);
+				await fs.symlink(target, file);
+			},
+		},
+		{ kind: "a directory", name: unfinishedName(), make: (file: string) => fs.mkdir(file) },
+		{
+			kind: "a complete download it cannot move",
+			name: crypto.randomUUID(),
+			make: async (file: string) => {
+				await Bun.write(file, "bytes");
+				spyOn(fs, "rename").mockRejectedValueOnce(new Error("EACCES"));
+			},
+		},
+	])(
+		"deletes only Chromium's old unfinished file from a hidden folder, not $kind beside it",
+		async ({ name, make }) => {
+			const { directory, downloads } = await fakeDownloads();
+			const folder = path.join(directory, ".omp-downloads-personal");
+			const unfinished = path.join(folder, unfinishedName());
+			await Bun.write(unfinished, "bytes");
+			await make(path.join(folder, name));
+			for (const entry of [unfinished, path.join(folder, name)]) await fs.utimes(entry, dayAgo, dayAgo);
+			await downloads.enable(directory);
+			expect(await fs.readdir(folder)).toEqual([name]);
+		},
+	);
+
+	it("opens a tab when a leftover cannot be deleted, and still clears the others", async () => {
+		const { directory, downloads } = await fakeDownloads();
+		const folders = ["a", "b"].map(tab => path.join(directory, `.omp-downloads-${tab}`));
+		for (const folder of folders) {
+			const files = [path.join(folder, unfinishedName()), path.join(folder, unfinishedName())];
+			for (const file of files) await Bun.write(file, "bytes");
+			for (const entry of [...files, folder]) await fs.utimes(entry, dayAgo, dayAgo);
+		}
+		// Whichever the cleanup comes to first: the order in which a folder lists its entries is not the test's to choose.
+		spyOn(fs, "rm").mockRejectedValueOnce(new Error("EACCES"));
+		await downloads.enable(directory);
+		const [folder, ...others] = await fs.readdir(directory);
+		expect(others).toEqual([]);
+		expect(await fs.readdir(path.join(directory, folder!))).toHaveLength(1);
+	});
+
+	it("names its hidden folder at the close only for a running download whose file is there", async () => {
+		const { directory, hidden, elsewhere, downloads, begin } = await fakeDownloads();
+		await downloads.enable(directory);
+		const [own, other] = [crypto.randomUUID(), crypto.randomUUID()];
+		await Bun.write(path.join(hidden, `${own}.crdownload`), "bytes");
+		// Chrome has one folder for all its tabs: that of the tab that opened or waited last.
+		await Bun.write(path.join(elsewhere, ".omp-downloads-other", `${other}.crdownload`), "bytes");
+		begin(own, "own.txt", "https://example.com/own");
+		begin(other, "other.txt", "https://example.com/other");
+		const note = await downloads.close();
+		expect(note).toContain(`the download of https://example.com/own. Its unfinished file is in ${hidden}.`);
+		expect(note).not.toContain("https://example.com/other");
+	});
+
+	it("says nothing at the close of a running download that Chrome saves in another tab's folder", async () => {
+		const { directory, elsewhere, downloads, begin } = await fakeDownloads();
+		await downloads.enable(directory);
+		const guid = crypto.randomUUID();
+		await Bun.write(path.join(elsewhere, ".omp-downloads-other", `${guid}.crdownload`), "bytes");
+		begin(guid, "report.txt");
+		expect(await downloads.close()).toBeUndefined();
+	});
+
+	it("opens a tab on a folder it cannot list", async () => {
+		const { directory, downloads } = await fakeDownloads();
+		const listed = spyOn(fs, "readdir").mockRejectedValueOnce(new Error("EACCES"));
+		await downloads.enable(directory);
+		expect(listed).toHaveBeenCalledTimes(1);
 	});
 
 	it("lets Chromium save straight into the tab's temporary folder when the user named none", async () => {
@@ -1336,11 +1452,11 @@ await Promise.withResolvers().promise;`;
 	it("keeps an unfinished download out of the user's sight, also after its tab closes, and says where it is", async () => {
 		const progressed = Promise.withResolvers<void>();
 		const ended = Promise.withResolvers<void>();
-		const held = () =>
+		const held = (first: Uint8Array) =>
 			new Response(
 				new ReadableStream({
 					async start(controller) {
-						controller.enqueue(new Uint8Array(100_000));
+						controller.enqueue(first);
 						await ended.promise;
 						controller.close();
 					},
@@ -1350,8 +1466,9 @@ await Promise.withResolvers().promise;`;
 		const server = serve(url => {
 			switch (url.pathname) {
 				case "/file":
+					return held(payload);
 				case "/background":
-					return held();
+					return held(new Uint8Array(100_000));
 				case "/sw.js":
 					return new Response("self.addEventListener('install', () => self.skipWaiting());", {
 						headers: { "content-type": "text/javascript" },
@@ -1388,6 +1505,25 @@ await Promise.withResolvers().promise;`;
 			do asked = await rejectionMessage(run(name, "await tab.waitForDownload({ timeout: 100 });"));
 			while (asked.includes("no download started"));
 			expect(asked).toContain("is still running");
+			// The close names the folder of a file that is there, and Chrome makes the file in its own time too.
+			const saved = async () => {
+				const files = (await fs.readdir(path.join(directory, folder!))).map(file =>
+					path.join(directory, folder!, file),
+				);
+				const contents = await Promise.all(
+					files.map(file =>
+						Bun.file(file)
+							.bytes()
+							.catch(() => undefined),
+					),
+				);
+				return contents.some(content => content && Bun.deepEquals(content, payload));
+			};
+			while (!(await saved())) await Bun.sleep(10);
+			// The answer waits only so long for what the worker says of its close. That clock stands still here, since a
+			// slow machine takes longer.
+			onTestFinished(() => void vi.useRealTimers());
+			vi.useFakeTimers();
 			const closed = await invoke({ action: "close", name });
 			expect(await hidden()).toEqual(["hidden"]);
 			expect(closed.content).toEqual([

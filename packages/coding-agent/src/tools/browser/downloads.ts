@@ -91,11 +91,13 @@ const FILE_TIME_SLACK_MS = 2_000;
  * files it fetches for itself, so omp could not clear those from among the user's own.
  */
 const HIDDEN_FOLDER_PREFIX = ".omp-downloads-";
-/** How long nobody has written to an unfinished download before the next tab in its folder takes it for abandoned. */
+/** How long an unfinished download or a hidden folder is unchanged before the next tab there takes it for abandoned. */
 const ABANDONED_AFTER_MS = 24 * 60 * 60 * 1000;
 
 /** Chromium names an `allowAndName` download after its GUID, a lowercase UUID. */
 const DOWNLOAD_GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** What Chromium adds to that name until the download is complete. */
+const UNFINISHED_SUFFIX = ".crdownload";
 
 /** Chrome's interrupt reasons that mean it refused the file rather than failed to fetch it. */
 const BLOCKED_REASONS: Record<string, true> = {
@@ -120,7 +122,6 @@ export class DownloadManager {
 	readonly #relay: boolean;
 	readonly #notice: (text: string) => boolean;
 	#directory?: string;
-	/** Where Chromium saves when `#directory` is a folder the user named. */
 	#hidden?: string;
 	#arming?: Promise<void>;
 	#session?: CDPSession;
@@ -181,11 +182,10 @@ export class DownloadManager {
 
 	/**
 	 * Point the browser's one download folder at this tab's folder. Per tab, files are saved under their download GUID
-	 * so tabs never overwrite each other's, and each tab moves its own into its folder under the suggested name. In a
-	 * folder the user named, they stay in a hidden one until they are complete. A connected browser with a window keeps
-	 * its own folder, since the user's downloads and Chrome's own files go there too, and Chrome replaces same-named
-	 * files in a folder a client names. The relay cannot point Chrome anywhere (the tab supervisor refuses a folder for
-	 * it).
+	 * so tabs never overwrite each other's, and each tab moves its own into its folder under the suggested name. A
+	 * connected browser with a window keeps its own folder, since the user's downloads and Chrome's own files go there
+	 * too, and Chrome replaces same-named files in a folder a client names. The relay cannot point Chrome anywhere (the
+	 * tab supervisor refuses a folder for it).
 	 */
 	async enable(directory?: string): Promise<void> {
 		if (this.#relay) return;
@@ -200,7 +200,7 @@ export class DownloadManager {
 		const resolved = folder && path.resolve(folder);
 		if (resolved) await fs.mkdir(resolved, { recursive: true });
 		if (this.#perTab && resolved && resolved !== this.#defaultDirectory && resolved !== this.#directory) {
-			// Not again at each wait: Chromium may be about to save into a hidden folder that looks empty.
+			// Not again at each wait: Chromium may be about to save into the old, empty hidden folder of a tab long open.
 			await sweepHiddenFolders(resolved);
 			// Chromium makes the folder when it first saves there.
 			this.#hidden = path.join(resolved, `${HIDDEN_FOLDER_PREFIX}${this.#targetId}`);
@@ -338,8 +338,9 @@ export class DownloadManager {
 	}
 
 	/**
-	 * Detach event listeners and reject outstanding waits. Resolves with what to tell of a download still running, whose
-	 * file is where its user would not look.
+	 * Detach event listeners and reject outstanding waits. The file of a download still running is where its user would
+	 * not look, so the answer names the place if it is this tab's folder. Chromium has one folder for all its tabs: it
+	 * can also be another tab's, which this one does not know.
 	 */
 	async close(): Promise<string | undefined> {
 		this.#closed = true;
@@ -360,12 +361,14 @@ export class DownloadManager {
 		session.off("Browser.downloadWillBegin", this.#willBegin);
 		session.off("Browser.downloadProgress", this.#progress);
 		await session.detach().catch(() => undefined);
-		if (!this.#hidden) return undefined;
-		// Fails while a file is there or when Chromium never saved: nothing to tidy up either way.
-		await fs.rmdir(this.#hidden).catch(() => undefined);
-		if (this.#pending.size === 0) return undefined;
-		const urls = Array.from(this.#pending.values(), pending => pending.url).join(", ");
-		return `The tab closed during the download of ${urls}. Its unfinished file is in ${this.#hidden}. If Chrome still completes it, omp moves it to ${this.#directory}, at the latest when a tab next downloads there.`;
+		const hidden = this.#hidden;
+		if (!hidden) return undefined;
+		const urls: string[] = [];
+		for (const { guid, url } of this.#pending.values())
+			if (await isUnfinishedFile(path.join(hidden, `${guid}${UNFINISHED_SUFFIX}`))) urls.push(url);
+		await fs.rmdir(hidden).catch(() => undefined);
+		if (urls.length === 0) return undefined;
+		return `The tab closed during the download of ${urls.join(", ")}. Its unfinished file is in ${hidden}. If Chrome still completes it, omp moves it to ${this.#directory}, at the latest when a tab next downloads there.`;
 	}
 
 	#note(text: string): void {
@@ -998,7 +1001,6 @@ async function savedFileAppears(...files: string[]): Promise<boolean> {
 	return false;
 }
 
-/** Where a download saved in a hidden folder goes: the user's folder around it. One saved elsewhere stays there. */
 function outsideHiddenFolder(saved: string): string {
 	const folder = path.dirname(saved);
 	return path.basename(folder).startsWith(HIDDEN_FOLDER_PREFIX)
@@ -1024,22 +1026,39 @@ async function leaveHiddenFolder(saved: string, guid: string): Promise<string> {
 
 /**
  * Clear what tabs and browsers that ended during a download left in the hidden folders of `folder`. Another omp can have
- * one of them open, so only age tells that an unfinished download is abandoned.
+ * one of them open, so only age tells that an unfinished download or an empty folder is abandoned. What cannot be
+ * cleared stays: the tab that opens does not need it gone.
  */
 async function sweepHiddenFolders(folder: string): Promise<void> {
-	for (const entry of await fs.readdir(folder, { withFileTypes: true })) {
+	for (const entry of await fs.readdir(folder, { withFileTypes: true }).catch(() => [])) {
 		if (!entry.isDirectory() || !entry.name.startsWith(HIDDEN_FOLDER_PREFIX)) continue;
 		const hidden = path.join(folder, entry.name);
+		// Asked first, since each file that leaves the folder changes it.
+		const abandoned = await isAbandoned(hidden);
 		for (const file of await fs.readdir(hidden).catch(() => [])) {
 			const saved = path.join(hidden, file);
-			await leaveHiddenFolder(saved, file);
-			if (!file.endsWith(".crdownload")) continue;
-			const stat = await fs.stat(saved).catch(() => undefined);
-			if (stat && stat.mtimeMs < Date.now() - ABANDONED_AFTER_MS) await fs.rm(saved, { force: true });
+			// One that moved up before is back after a restore from a backup, and the user can have changed it there since.
+			const taken = await fs.lstat(path.join(folder, file)).then(
+				() => true,
+				() => false,
+			);
+			if (!taken) await leaveHiddenFolder(saved, file);
+			if ((await isUnfinishedFile(saved)) && (await isAbandoned(saved))) await fs.rm(saved).catch(() => undefined);
 		}
-		// Chromium makes the folder again if its tab is open; one that still holds a file stays.
-		await fs.rmdir(hidden).catch(() => undefined);
+		if (abandoned) await fs.rmdir(hidden).catch(() => undefined);
 	}
+}
+
+/** Whether Chromium made this file for an unfinished download: a user's own folder can have the hidden one's prefix. */
+async function isUnfinishedFile(file: string): Promise<boolean> {
+	if (!file.endsWith(UNFINISHED_SUFFIX) || !DOWNLOAD_GUID.test(path.basename(file, UNFINISHED_SUFFIX))) return false;
+	const stat = await fs.lstat(file).catch(() => undefined);
+	return stat?.isFile() === true;
+}
+
+async function isAbandoned(entry: string): Promise<boolean> {
+	const stat = await fs.stat(entry).catch(() => undefined);
+	return stat !== undefined && stat.mtimeMs < Date.now() - ABANDONED_AFTER_MS;
 }
 
 /**

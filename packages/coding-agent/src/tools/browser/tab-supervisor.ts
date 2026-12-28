@@ -3712,7 +3712,6 @@ function closeAbandonedWorkerPage(browser: PuppeteerBrowserHandle, worker: Worke
 		.finally(() => void releaseBrowser(browser, { kill: false }).catch(() => undefined));
 }
 
-/** Resolves with the closed tab's note, if it left one. */
 async function waitForClosed(tab: WorkerTabSession): Promise<string | undefined> {
 	const { promise, resolve } = Promise.withResolvers<string | undefined>();
 	const unsubscribe = tab.worker.onMessage(msg => {
