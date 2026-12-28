@@ -22,6 +22,7 @@ import {
 	verifyEstablishedLease,
 } from "./domain";
 import { errorCode, ioRefusal, isRefusal, JournalNsUsageError, type NsRefusal, type Unknown } from "./errors";
+import { journalNsHooks } from "./hooks";
 import {
 	asciiFold,
 	type ClassifiedEntry,
@@ -75,7 +76,7 @@ function inMetadata(abs: string): boolean {
 	return abs.split(path.sep).some(component => asciiFold(component) === NS_DIR);
 }
 
-/** Open `dir` by handle for its identity, then read its domain. */
+/** Open `dir` by handle for its identity, then read its domain (without its gate). */
 function openDomain(dir: string): { readonly identity: FileIdentity; readonly loaded: LoadedDomain } | NsRefusal {
 	let handle: NsDirectoryHandle;
 	try {
@@ -85,6 +86,7 @@ function openDomain(dir: string): { readonly identity: FileIdentity; readonly lo
 	}
 	const identity = { volume: handle.volume, fileId: handle.fileId };
 	handle.close();
+	journalNsHooks().ungatedDomainRead?.(dir);
 	return { identity, loaded: loadDomain(dir, identity) };
 }
 
@@ -212,9 +214,18 @@ const gateOnlyAncestors = new WeakMap<DirectoryRef, GateOnlyAncestor>();
 /**
  * The nearest initialized ancestor of `dir` when it is a ready domain this process may mutate; anything else (an
  * ancestor that is initializing, foreign or bound to another anchor, or no initialized ancestor at all) refuses.
+ * `covered`: a running commit's gated view of a directory; reaching that directory (by identity) takes the view, never
+ * a second read of its domain without the gate (D.3).
  */
-function readyAncestor(dir: string, uninitialized: NsRefusal): GateOnlyAncestor | NsRefusal {
+function readyAncestor(dir: string, uninitialized: NsRefusal, covered?: GatedDomain): GateOnlyAncestor | NsRefusal {
 	for (let parent = path.dirname(dir); ; parent = path.dirname(parent)) {
+		if (covered) {
+			const routed = journalNsNative().identity(parent, true);
+			if (routed && sameIdentity(routed, covered.identity)) {
+				const refusal = anchorBindingRefusal(parent, covered.registry.reservation);
+				return refusal ?? { dir: parent, identity: covered.identity, registryId: covered.registry.registryId };
+			}
+		}
 		const opened = openDomain(parent);
 		if (isRefusal(opened)) return opened;
 		const { loaded } = opened;
@@ -274,16 +285,19 @@ export function resolveDirectory(dir: string, purpose: "read" | "mutate"): Direc
 }
 
 /**
- * Under the held gate of a gate-only ref (design N.6): the directory is still uninitialized, its nearest initialized
- * ancestor is still the same ready domain, and a fresh listing holds no protected entry.
+ * Under the held gate of a gate-only ref (design N.6), after every ready view of the commit was read and checked
+ * (D.3): the directory is still uninitialized, its nearest initialized ancestor is still the same ready domain, and a
+ * fresh listing holds no protected entry. When the token also covers that ancestor, the comparison uses its gated view.
  */
-function recheckGateOnly(ref: DirectoryRef): NsRefusal | undefined {
+function recheckGateOnly(ref: DirectoryRef, domains: ReadonlyMap<string, GatedDomain>): NsRefusal | undefined {
+	journalNsHooks().gatedStep?.("gate-only-recheck", ref.path);
 	const ancestor = gateOnlyAncestors.get(ref);
 	const refusal = (reason: string): NsRefusal => initRefusal(ref.path, reason);
 	if (!ancestor) return refusal("the gate-only ref was not issued by resolveDirectory");
 	const { status } = loadDomain(ref.path, ref.dirIdentity);
 	if (status.state !== "uninitialized") return refusal(`the gate-only directory became ${status.state}`);
-	const current = readyAncestor(ref.path, refusal("the directory is uninitialized"));
+	const covered = domains.get(identityKey(ancestor.identity));
+	const current = readyAncestor(ref.path, refusal("the directory is uninitialized"), covered);
 	if (isRefusal(current)) return current;
 	if (!sameIdentity(current.identity, ancestor.identity) || current.registryId !== ancestor.registryId) {
 		return refusal("the gate-only directory's ready ancestor changed");
@@ -402,15 +416,15 @@ function gateOutcome<T>(targets: readonly GateTarget[], commit: (gates: GateToke
 		const routeRefusal = revalidateRoutes(groups, held);
 		if (routeRefusal) return refuse(routeRefusal);
 		const domains = new Map<string, GatedDomain>();
+		const gateOnly: DirectoryRef[] = [];
 		for (const [index, group] of groups.entries()) {
 			const handle = held[index]!;
 			if (group.targets.some(isGateOnly)) {
 				for (const target of group.targets) {
-					const refusal =
-						target.__brand === "DirectoryRef" && target.gateOnly
-							? recheckGateOnly(target)
-							: initRefusal(group.dir, "a gate-only directory holds no family or domain");
-					if (refusal) return refuse(refusal);
+					if (target.__brand !== "DirectoryRef" || !target.gateOnly) {
+						return refuse(initRefusal(group.dir, "a gate-only directory holds no family or domain"));
+					}
+					gateOnly.push(target);
 				}
 				continue;
 			}
@@ -435,6 +449,12 @@ function gateOutcome<T>(targets: readonly GateTarget[], commit: (gates: GateToke
 					});
 				}
 			}
+			journalNsHooks().gatedStep?.("view", group.dir);
+		}
+		// The gate-only recheck is a preflight (D.3): after every ready view, before the token and the body.
+		for (const ref of gateOnly) {
+			const refusal = recheckGateOnly(ref, domains);
+			if (refusal) return refuse(refusal);
 		}
 		const token: GateToken = Object.freeze({ __brand: "GateToken" });
 		const covered = new Set(groups.map(group => identityKey(group.identity)));

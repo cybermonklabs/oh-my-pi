@@ -17,6 +17,10 @@ export interface JournalNsHooks {
 	afterDecisionCommit?(path: string): void;
 	/** The longest wait for the reservation anchor's gate, in milliseconds (a test shortens it). */
 	anchorGateWaitMs?(): number;
+	/** A step of a gated commit under its gates: a ready view read and checked, or a gate-only recheck (in order). */
+	gatedStep?(step: "view" | "gate-only-recheck", dir: string): void;
+	/** A domain read without its gate (resolution, or a gate-only ancestor the token does not cover). */
+	ungatedDomainRead?(dir: string): void;
 }
 
 let current: JournalNsHooks = {};

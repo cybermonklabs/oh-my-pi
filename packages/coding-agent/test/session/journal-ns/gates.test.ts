@@ -18,6 +18,7 @@ import {
 import { allocateSlot } from "../../../src/session/journal-ns/decision-record";
 import { leaseRecordPath } from "../../../src/session/journal-ns/domain";
 import { ambientGateToken, domainUnderGate } from "../../../src/session/journal-ns/gates";
+import { __setJournalNsHooksForTests } from "../../../src/session/journal-ns/hooks";
 import {
 	allocationLines,
 	appendBulkAllocations,
@@ -59,6 +60,28 @@ function expectedPolicy(dir: string): "exact" | "ascii-fold" {
 		return fs.existsSync(path.join(dir, "probe-case")) ? "ascii-fold" : "exact";
 	} finally {
 		fs.unlinkSync(probe);
+	}
+}
+
+/**
+ * Run `body` while recording the gated steps of every commit (the body appends its own) and the directories whose
+ * domain is read without their gate.
+ */
+function withGateTrace<T>(body: (steps: string[]) => T): {
+	readonly value: T;
+	readonly steps: string[];
+	readonly ungated: string[];
+} {
+	const steps: string[] = [];
+	const ungated: string[] = [];
+	__setJournalNsHooksForTests({
+		gatedStep: (step, dir) => steps.push(`${step} ${dir}`),
+		ungatedDomainRead: dir => ungated.push(dir),
+	});
+	try {
+		return { value: body(steps), steps, ungated };
+	} finally {
+		__setJournalNsHooksForTests(undefined);
 	}
 }
 
@@ -428,6 +451,53 @@ say(ns.isRefusal(ref) ? ref : ns.tryWithGates([ref], () => "ran"));`);
 		// The gate was released: the same directory's own gate is free for another target.
 		fs.unlinkSync(path.join(sub, "late.jsonl"));
 		expect(tryWithGates([ref], () => "ran")).toBe("ran");
+	});
+
+	it("the gate-only recheck runs after the ready views, against the gated ancestor view", () => {
+		// Gates are taken in identity order. The gate-only directory must sort before its ancestor, so that a recheck
+		// inside the per-directory loop would run before the ancestor's view: find a ready domain whose identity sorts
+		// after a plain directory made before it, then move that directory under the domain.
+		const plain = [0, 1, 2, 3].map(n => path.join(scratch.root, `plain-${n}`));
+		for (const dir of plain) fs.mkdirSync(dir);
+		const ino = (dir: string): bigint => fs.statSync(dir, { bigint: true }).ino;
+		let pair: { readonly ancestor: string; readonly moved: string } | undefined;
+		for (let n = 0; n < 4 && !pair; n++) {
+			const candidate = scratch.domain(`ancestor-${n}`).dir;
+			const moved = plain.find(dir => ino(dir) < ino(candidate));
+			if (moved) pair = { ancestor: candidate, moved };
+		}
+		if (!pair) throw new Error("no plain directory sorts before a ready domain made after it");
+		const { ancestor } = pair;
+		const sub = path.join(ancestor, "tools");
+		fs.renameSync(pair.moved, sub);
+		fs.writeFileSync(path.join(sub, "0.bash.log"), "output");
+		const gateOnly = directoryRef(sub);
+		const ancestorRef = directoryRef(ancestor);
+		expect([gateOnly.gateOnly, ancestorRef.gateOnly]).toEqual([true, false]);
+		const trace = withGateTrace(steps =>
+			tryWithGates([ancestorRef, gateOnly], () => {
+				steps.push("body");
+				return "ran";
+			}),
+		);
+		expect(trace.value).toBe("ran");
+		expect(trace.steps).toEqual([`view ${ancestor}`, `gate-only-recheck ${sub}`, "body"]);
+		expect(trace.ungated.filter(dir => dir === ancestor)).toEqual([]);
+	});
+
+	it("a gate-only ref alone still rechecks with an ungated read of its ancestor and runs the body", () => {
+		const sub = path.join(scratch.dir, "tools");
+		fs.mkdirSync(sub);
+		const gateOnly = directoryRef(sub);
+		const trace = withGateTrace(steps =>
+			tryWithGates([gateOnly], () => {
+				steps.push("body");
+				return "ran";
+			}),
+		);
+		expect(trace.value).toBe("ran");
+		expect(trace.steps).toEqual([`gate-only-recheck ${sub}`, "body"]);
+		expect(trace.ungated.filter(dir => dir === scratch.dir)).toEqual([scratch.dir]);
 	});
 
 	it("a directory ref and a family of the same directory take one gate", () => {
