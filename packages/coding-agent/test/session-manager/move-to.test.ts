@@ -13,6 +13,7 @@ import { getConfigRootDir, setAgentDir } from "@oh-my-pi/pi-utils";
 
 // -- helpers ----------------------------------------------------------------
 
+import { secondFilesystemDir } from "../fixtures/second-filesystem";
 import { makeAssistantMessage } from "./helpers";
 
 function getHeader(entries: unknown[]): SessionHeader | undefined {
@@ -88,30 +89,6 @@ function reachBarrier<T>(barrier: Promise<T>, move: Promise<void>): Promise<T> {
 			throw new Error("moveTo settled without reaching the barrier on the session file's rename");
 		}),
 	]);
-}
-
-/**
- * A directory on another filesystem than `os.tmpdir()`, where the test sessions live, so a move into it really
- * crosses devices: `configured` when set (the rows pass `OMP_TEST_CROSS_DEVICE_DIR`), else `/dev/shm` (tmpfs on
- * Linux). `undefined` when neither qualifies: whether such a move works is then unknown here. The answer is
- * absolute, as the destination `moveTo` resolves is, so a relative value compares equal. A candidate qualifies only
- * once this process has made a directory in it and removed it again, as the move row's own `mkdtemp` must: a file,
- * a device, or a directory it may not write or search falls through to the next candidate.
- */
-function secondFilesystemDir(configured: string | undefined): string | undefined {
-	const tmpDevice = fs.statSync(os.tmpdir()).dev;
-	for (const value of [configured, "/dev/shm"]) {
-		if (!value) continue;
-		const candidate = path.resolve(value);
-		try {
-			if (fs.statSync(candidate).dev === tmpDevice) continue;
-			fs.rmdirSync(fs.mkdtempSync(path.join(candidate, "omp-move-probe-")));
-			return candidate;
-		} catch {
-			// Absent, or it refused the directory: not a candidate.
-		}
-	}
-	return undefined;
 }
 
 const otherFilesystem = secondFilesystemDir(process.env.OMP_TEST_CROSS_DEVICE_DIR);
