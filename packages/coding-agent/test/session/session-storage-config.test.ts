@@ -927,6 +927,47 @@ describe("a start-up refusal on a real server names its cause, and for a table i
 		60_000,
 	);
 
+	// A limit the start-up keeps, not one it closes: its look reads which tables are there and their columns and keys,
+	// not every constraint on them. A table another login made with a constraint the store's writes break opens, and
+	// the first such write is refused with the database's error number; no row is stored (docs/session.md says so).
+	it.skipIf(!MYSQL_URL)(
+		"MySQL, a login without CREATE, on tables another login made with a constraint the store's writes break: it opens, and the first write is refused with the error number, storing nothing",
+		async () => {
+			await using login = await mysqlLogin();
+			await ownerMadeTables(login);
+			await login.admin.unsafe(
+				`ALTER TABLE ${login.database}.omp_session_files ADD CONSTRAINT omp_no_bytes CHECK (byte_len = 0)`,
+			);
+			await login.admin.unsafe(`GRANT SELECT, INSERT, UPDATE, DELETE ON ${login.database}.* TO ${login.account}`);
+			const [server] = (await login.admin.unsafe("SELECT VERSION() AS version")) as Array<{ version: string }>;
+			// MySQL 8 names a broken CHECK constraint 3819, MariaDB 4025.
+			const errno = /mariadb/i.test(String(server?.version)) ? "4025" : "3819";
+			const file = "/sessions/p/constrained.jsonl";
+			const client = new SQL(login.url);
+			try {
+				const storage = await SqlSessionStorage.create({ client, claims: true });
+				const refused = await storage.writeText(file, "a line the table's constraint refuses\n").then(
+					() => undefined,
+					(err: unknown) => Bun.inspect(err, { depth: 8 }),
+				);
+				const [row] = (await login.admin.unsafe(
+					`SELECT COUNT(*) AS n FROM ${login.database}.omp_session_files WHERE path = ?`,
+					[file],
+				)) as Array<{ n: number | bigint | string }>;
+				await storage.drain().catch(() => undefined);
+				expect({
+					namesErrno: refused?.includes(errno),
+					// The server's own words name the constraint; the store holds them.
+					showsServerText: refused?.includes("omp_no_bytes"),
+					stored: Number(row?.n),
+				}).toEqual({ namesErrno: true, showsServerText: false, stored: 0 });
+			} finally {
+				await client.end();
+			}
+		},
+		60_000,
+	);
+
 	it.skipIf(!MYSQL_URL)(
 		"MySQL, a login without CREATE, on tables another login made but one: error 1142, that table, and what to do",
 		async () => {
