@@ -164,9 +164,18 @@ export interface MemoryStats {
 	>;
 }
 
-/** Collect post-GC memory counters for reports without capturing credentials or other live strings. */
-export function collectMemoryStats(): MemoryStats {
-	Bun.gc(true);
+/** Options for {@link collectMemoryStats}. */
+export interface CollectMemoryStatsOptions {
+	/** Run a full collection first, so the heap counters count live objects only. Default true. */
+	gc?: boolean;
+}
+
+/**
+ * Collect memory counters for reports without capturing credentials or other live strings.
+ * The counters are post-GC unless `options.gc` is false.
+ */
+export function collectMemoryStats(options: CollectMemoryStatsOptions = {}): MemoryStats {
+	if (options.gc !== false) Bun.gc(true);
 	const heap = heapStats();
 
 	// Never serialize a heap snapshot or runtime-derived type names: both can contain secrets.

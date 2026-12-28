@@ -21,6 +21,7 @@ import {
 	serviceStatus,
 	stopService,
 } from "../launch/services";
+import { collectMemoryStats } from "../debug/profiler";
 import type { ProcReadDetails } from "@oh-my-pi/pi-tui/tools/proc-render";
 import procPromptDoc from "../prompts/internal-urls/proc.md" with { type: "text" };
 import type { ToolSession } from "../tools";
@@ -135,6 +136,35 @@ function streamsResource(url: InternalUrl, session: ToolSession, id: string, str
 	return textResource(url, chunk.start > 0 ? `[first ${formatBytes(chunk.start)} no longer kept]\n${text}` : text);
 }
 
+/**
+ * `proc://memory`: this process's heap and RSS counters, so a long-running omp can be
+ * measured without the TUI's `/debug` report. A full collection runs first, so the heap
+ * counters count live objects; `?gc=0` reads them without one (no pause, garbage included).
+ * `null` for every other proc:// URL.
+ */
+function memoryTarget(url: InternalUrl): { gc: boolean } | null {
+	if (url.rawHost !== "memory") return null;
+	const path = url.rawPathname ?? url.pathname;
+	const params = [...url.searchParams];
+	const gcParam = url.searchParams.get("gc");
+	if (
+		url.hash ||
+		(path !== "" && path !== "/") ||
+		params.some(([key]) => key !== "gc") ||
+		params.length > 1 ||
+		(gcParam !== null && gcParam !== "0" && gcParam !== "1")
+	)
+		throw new Error(
+			`Invalid proc://memory URL: ${url.rawHref ?? url.href}. Use proc://memory (after a full GC) or proc://memory?gc=0 (no GC).`,
+		);
+	return { gc: gcParam !== "0" };
+}
+
+function memoryResource(url: InternalUrl, gc: boolean): InternalResource {
+	const stats = collectMemoryStats({ gc });
+	return textResource(url, JSON.stringify({ gc, ...stats }, null, 2));
+}
+
 /** Caller-visible background jobs and project services. Reads never acknowledge delivery. */
 export class ProcProtocolHandler implements ProtocolHandler {
 	readonly scheme = "proc";
@@ -163,6 +193,7 @@ export class ProcProtocolHandler implements ProtocolHandler {
 	async locate(url: InternalUrl, context?: ResolveContext, options?: LocateOptions): Promise<string | null> {
 		const session = context?.session;
 		if (!session) throw new Error("proc:// requires a tool session");
+		if (memoryTarget(url)) return null;
 		const { id, action } = target(url);
 		if (!id || action !== "stdin" || !cfgLaunchEnabled.get(session.settings)) return null;
 		if (ownerJobs(session).some(job => job.id === id)) return null;
@@ -174,6 +205,8 @@ export class ProcProtocolHandler implements ProtocolHandler {
 	async resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource> {
 		const session = context?.session;
 		if (!session) throw new Error("proc:// requires a tool session");
+		const memory = memoryTarget(url);
+		if (memory) return memoryResource(url, memory.gc);
 		const procTarget = target(url);
 		const { id } = procTarget;
 		if (procTarget.action === "streams") return streamsResource(url, session, id, procTarget.stream);
