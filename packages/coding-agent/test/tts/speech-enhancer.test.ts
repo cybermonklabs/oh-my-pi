@@ -2,13 +2,19 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import type { Model } from "@oh-my-pi/pi-ai";
-import * as ai from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { BlockAccumulator, SpeechEnhancer } from "@oh-my-pi/pi-coding-agent/tts/speech-enhancer";
+import type { SessionSend } from "@oh-my-pi/pi-coding-agent/session/provider-send";
+import { type SessionRequestTicket, StaleRequestError } from "@oh-my-pi/pi-coding-agent/session/session-request-census";
+import {
+	BlockAccumulator,
+	SpeechEnhancer,
+	type SpeechRequestHost,
+} from "@oh-my-pi/pi-coding-agent/tts/speech-enhancer";
+import { Vocalizer } from "@oh-my-pi/pi-coding-agent/tts/vocalizer";
 
 const authStorages: AuthStorage[] = [];
 const modelConfigDirs: string[] = [];
@@ -32,6 +38,62 @@ afterEach(() => {
 	for (const configDir of modelConfigDirs.splice(0)) fs.rmSync(configDir, { recursive: true, force: true });
 });
 
+function textReply(text: string): AssistantMessage {
+	return { stopReason: "stop", content: text ? [{ type: "text", text }] : [] } as unknown as AssistantMessage;
+}
+
+interface SentRewrite {
+	ticket: SessionRequestTicket;
+	model: Model;
+	block: string;
+	options: SimpleStreamOptions;
+}
+
+/**
+ * One session's request builder as the speech enhancer reaches it: each `requestSend` issues a fresh ticket, and the
+ * request's `completeImpl` records what it sends with that ticket, then answers with `reply`. `reply`'s `refuse` sets
+ * the stale refusal the request reports, as the session's sender does when it refuses the ticket at the send.
+ */
+function fakeSpeechHost(
+	name: string,
+	reply: (refuse: (error: StaleRequestError) => void) => Promise<AssistantMessage>,
+) {
+	const sent: SentRewrite[] = [];
+	const requestSend = vi.fn((requestPath: "speech-enhance"): SessionSend => {
+		const ticket: SessionRequestTicket = {
+			path: requestPath,
+			staleMarks: 0,
+			generation: 0,
+			leafId: name,
+			branchVersion: 0,
+		};
+		let refusal: StaleRequestError | undefined;
+		const completeImpl = async (model: Model, context: Context, options: SimpleStreamOptions) => {
+			sent.push({ ticket, model, block: String(context.messages[0]?.content), options });
+			return reply(error => {
+				refusal = error;
+			});
+		};
+		return {
+			path: requestPath,
+			messages: [],
+			ticket,
+			completeImpl,
+			refusal: () => refusal,
+		} as unknown as SessionSend;
+	});
+	const host: SpeechRequestHost = { requestSend };
+	return { host, requestSend, sent };
+}
+
+async function tinyEnhancer(sessionId: string): Promise<SpeechEnhancer> {
+	const model = getBundledModel("anthropic", "claude-haiku-4-5");
+	if (!model) throw new Error("Expected bundled Claude Haiku 4.5 model");
+	const settings = Settings.isolated({ modelRoles: { tiny: `${model.provider}/${model.id}` } });
+	const registry = await createRegistry(settings, [model]);
+	return new SpeechEnhancer({ settings, registry, sessionId });
+}
+
 describe("SpeechEnhancer rewriting", () => {
 	it("uses a reasoning-safe rewrite budget when the catalog disables reasoning", async () => {
 		const baseModel = getBundledModel("anthropic", "claude-sonnet-4-5");
@@ -39,20 +101,16 @@ describe("SpeechEnhancer rewriting", () => {
 		const model = { ...baseModel, reasoning: false };
 		const settings = Settings.isolated({ modelRoles: { tiny: `${model.provider}/${model.id}` } });
 		const registry = await createRegistry(settings, [model]);
-		const completeSimpleMock = vi.spyOn(ai, "completeSimple").mockResolvedValue({
-			stopReason: "stop",
-			content: [{ type: "text", text: "Spoken text" }],
-		} as never);
+		const speaker = fakeSpeechHost("main", async () => textReply("Spoken text"));
 
 		const rewritten = await new SpeechEnhancer({ settings, registry, sessionId: "session-1" }).rewrite(
 			"**Spoken text**",
+			speaker.host,
 		);
-		const options = completeSimpleMock.mock.calls[0]?.[2] as
-			| { disableReasoning?: boolean; maxTokens?: number }
-			| undefined;
 
 		expect(rewritten).toBe("Spoken text");
-		expect(options).toMatchObject({ disableReasoning: true, maxTokens: 1536 });
+		expect(speaker.requestSend).toHaveBeenCalledWith("speech-enhance");
+		expect(speaker.sent[0]?.options).toMatchObject({ disableReasoning: true, maxTokens: 1536 });
 	});
 
 	it("selects an available local-inference tiny model", async () => {
@@ -62,17 +120,114 @@ describe("SpeechEnhancer rewriting", () => {
 		if (!paidModel) throw new Error("Expected bundled Claude Haiku 4.5 model");
 		const settings = Settings.isolated({ modelRoles: { tiny: `${localModel.provider}/${localModel.id}` } });
 		const registry = await createRegistry(settings, [localModel, paidModel]);
-		const completeSimpleMock = vi.spyOn(ai, "completeSimple").mockResolvedValue({
-			stopReason: "stop",
-			content: [{ type: "text", text: "Local spoken text" }],
-		} as never);
+		const speaker = fakeSpeechHost("main", async () => textReply("Local spoken text"));
 
 		const rewritten = await new SpeechEnhancer({ settings, registry, sessionId: "session-local" }).rewrite(
 			"**Local spoken text**",
+			speaker.host,
 		);
 
 		expect(rewritten).toBe("Local spoken text");
-		expect(completeSimpleMock.mock.calls[0]?.[0]).toBe(localModel);
+		expect(speaker.sent[0]?.model).toBe(localModel);
+	});
+
+	it("drops the rewrite when the session refuses the send as stale, with no second attempt", async () => {
+		const enhancer = await tinyEnhancer("session-stale");
+		const refusal = new StaleRequestError(
+			"Cannot send until the committed session context can be rebuilt: a /tree move failed to install",
+			"speech-enhance",
+		);
+		// The sender refused the ticket at the send, and the transport answered with a transient failure: without the
+		// refusal check the retry loop would send the block again.
+		const speaker = fakeSpeechHost("main", async refuse => {
+			refuse(refusal);
+			return {
+				stopReason: "error",
+				errorMessage: "503 Service Unavailable",
+				errorStatus: 503,
+				content: [],
+			} as unknown as AssistantMessage;
+		});
+
+		const rewritten = await enhancer.rewrite("A block of the reply.", speaker.host);
+
+		expect(rewritten).toBeNull();
+		expect(speaker.requestSend).toHaveBeenCalledTimes(1);
+		expect(speaker.sent).toHaveLength(1);
+	});
+
+	it("drops the rewrite when the send rejects with the stale refusal, with no second attempt", async () => {
+		const enhancer = await tinyEnhancer("session-stale-reject");
+		const refusal = new StaleRequestError("Cannot send: a checkpoint rewind committed", "speech-enhance");
+		const speaker = fakeSpeechHost("main", async refuse => {
+			refuse(refusal);
+			throw refusal;
+		});
+
+		expect(await enhancer.rewrite("A block of the reply.", speaker.host)).toBeNull();
+		expect(speaker.sent).toHaveLength(1);
+	});
+
+	it("falls back with nothing sent when the session cannot build the request", async () => {
+		const enhancer = await tinyEnhancer("session-unbuildable");
+		const requestSend = vi.fn((_path: "speech-enhance"): SessionSend => {
+			throw new StaleRequestError(
+				"Cannot send until the committed session context can be rebuilt: rebuild failed",
+				"speech-enhance",
+			);
+		});
+
+		expect(await enhancer.rewrite("A block of the reply.", { requestSend })).toBeNull();
+		expect(requestSend).toHaveBeenCalledTimes(1);
+	});
+
+	it("sends nothing for a block no session spoke", async () => {
+		const enhancer = await tinyEnhancer("session-none");
+		expect(await enhancer.rewrite("An ask tool question.", undefined)).toBeNull();
+	});
+});
+
+describe("Vocalizer speaking sessions", () => {
+	it("sends each block's rewrite with the ticket of the session that spoke its first delta", async () => {
+		const model = getBundledModel("anthropic", "claude-haiku-4-5");
+		if (!model) throw new Error("Expected bundled Claude Haiku 4.5 model");
+		const settings = Settings.isolated({
+			modelRoles: { tiny: `${model.provider}/${model.id}` },
+			"speech.enabled": true,
+			"speech.enhanced": true,
+		});
+		const registry = await createRegistry(settings, [model]);
+		const allSent = Promise.withResolvers<void>();
+		let sends = 0;
+		// An empty rewrite: the model judged the block unspeakable, so no synthesis session opens.
+		const reply = async () => {
+			if (++sends === 3) allSent.resolve();
+			return textReply("");
+		};
+		const main = fakeSpeechHost("main", reply);
+		const subagent = fakeSpeechHost("subagent", reply);
+		const speech = new Vocalizer(() => {
+			throw new Error("no block is speakable, so no player opens");
+		});
+		speech.setModelSource({ settings, registry });
+		speech.setEnhancer(new SpeechEnhancer({ settings, registry, sessionId: "session-main" }));
+
+		speech.pushDelta("The main session starts a block", main.host);
+		// The view focuses a subagent before the block ends: the block stays the main session's.
+		speech.pushDelta(" and ends it.\n\n", subagent.host);
+		speech.pushDelta("The subagent's block.\n\n", subagent.host);
+		// Back on the main session: its block does not coalesce with the subagent's held one.
+		speech.pushDelta("Back on the main session.", main.host);
+		speech.flush();
+		await allSent.promise;
+
+		expect(main.sent.map(send => send.block)).toEqual([
+			"The main session starts a block and ends it.",
+			"Back on the main session.",
+		]);
+		expect(main.sent.map(send => send.ticket.leafId)).toEqual(["main", "main"]);
+		expect(subagent.sent.map(send => send.block)).toEqual(["The subagent's block."]);
+		expect(subagent.sent.map(send => send.ticket.leafId)).toEqual(["subagent"]);
 	});
 });
 

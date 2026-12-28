@@ -344,6 +344,11 @@ export const NO_CONVERSATION_REQUESTS = {
 		reason:
 			"the image tool's prompt and input images: the tool call's own argument, written by the model in a turn whose model call carried the ticket",
 	},
+	"ask-question-speech": {
+		file: "packages/coding-agent/src/tools/ask.ts",
+		reason:
+			"the ask tool's questions rewritten for speech: the tool call's own argument, written by the model in a turn whose model call carried the ticket",
+	},
 	"tts-tool": {
 		file: "packages/coding-agent/src/tools/tts.ts",
 		reason:

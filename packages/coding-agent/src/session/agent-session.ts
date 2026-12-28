@@ -17927,6 +17927,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return baseCtx.withdrawQueued;
 			},
 			hasQueuedMessages: baseCtx.hasPendingMessages,
+			// `/annotate`'s summary of a picked session message: built from the committed conversation, once more after a
+			// stale refusal.
+			sendFromCommitted: <T>(path: "annotate-summary", send: (request: SessionSend) => Promise<T>) =>
+				this.sendFromCommitted(path, send),
 		} as unknown as CustomCommandContext;
 
 		try {

@@ -10,19 +10,23 @@
  *   rewriter.
  * - {@link SpeechEnhancer} — the per-session rewrite service the event
  *   controller hands to the vocalizer. Resolves the tiny/smol role (same chain
- *   as the auto-thinking classifier), sends one bounded completion per block,
- *   and returns null on any failure or timeout so the caller falls back to the
+ *   as the auto-thinking classifier), sends one bounded completion per block
+ *   through the request builder of the session that spoke the block
+ *   ({@link SpeechRequestHost}, path `speech-enhance`), and returns null on any
+ *   failure, timeout or stale refusal so the caller falls back to the
  *   mechanical {@link SpeakableStream} cleanup — speech never blocks on the
  *   model.
  */
 import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
-import { type AssistantMessage, completeSimple, retryTransientCompletion } from "@oh-my-pi/pi-ai";
+import { type AssistantMessage, retryTransientCompletion } from "@oh-my-pi/pi-ai";
 import { logger, prompt } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../config/model-registry";
 import { roleCandidatePool } from "../config/model-roles";
 import { getModelMatchPreferences, resolveModelRoleValue } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import speechRewritePrompt from "../prompts/system/speech-rewrite.md" with { type: "text" };
+import type { SessionSend } from "../session/provider-send";
+import { StaleRequestError } from "../session/session-request-census";
 
 const SYSTEM_PROMPT = prompt.render(speechRewritePrompt);
 // Rewrite budget: a paragraph in, a spoken paragraph (usually shorter) out.
@@ -36,12 +40,24 @@ const REWRITE_TIMEOUT_MS = 6000;
 /** Bound block characters sent to the model (huge diffs/code dumps get elided). */
 const MAX_BLOCK_CHARS = 4000;
 
-/** Session-scoped dependencies; mirrors the auto-thinking classifier's deps. */
+/**
+ * Session-scoped dependencies; mirrors the auto-thinking classifier's deps. `sessionId` resolves the credential
+ * (the session's side stream sends what the request's options carry and resolves no key itself).
+ */
 export interface SpeechEnhancerDeps {
 	settings: Settings;
 	registry: ModelRegistry;
 	sessionId: string;
 	metadataResolver?: (provider: string) => Record<string, unknown> | undefined;
+}
+
+/**
+ * The session that spoke a block: its request builder builds the block's rewrite request (path `speech-enhance`)
+ * from the conversation it publishes, and its side stream sends it with that ticket (cooldowns, `/pause`,
+ * concurrency caps, cost gate). An `AgentSession` is one.
+ */
+export interface SpeechRequestHost {
+	requestSend(path: "speech-enhance"): Pick<SessionSend, "completeImpl" | "refusal">;
 }
 
 function extractText(content: AssistantMessage["content"]): string {
@@ -64,12 +80,15 @@ export class SpeechEnhancer {
 	}
 
 	/**
-	 * Rewrite `block` for speech. Returns the spoken text (empty string when
-	 * the model judged the block unspeakable — pure code/markup), or null when
-	 * the rewrite failed, timed out, or no model/key resolved; the caller then
-	 * falls back to mechanical normalization.
+	 * Rewrite `block` for speech with the request builder of `host`, the session that spoke it. Returns the spoken
+	 * text (empty string when the model judged the block unspeakable — pure code/markup), or null when the rewrite
+	 * failed, timed out, no model/key resolved, no session spoke the block, or the session refused the request as
+	 * stale (it cannot build it, or a transition committed after the build); the caller then falls back to
+	 * mechanical normalization. A stale refusal sends no further attempt.
 	 */
-	async rewrite(block: string, signal?: AbortSignal): Promise<string | null> {
+	async rewrite(block: string, host: SpeechRequestHost | undefined, signal?: AbortSignal): Promise<string | null> {
+		// A block with no host (a session on a worker thread) has no request builder to send its rewrite.
+		if (!host) return null;
 		try {
 			const { settings, registry, sessionId } = this.#deps;
 			// `@tiny` expands a configured `modelRoles.tiny` and otherwise falls
@@ -84,36 +103,54 @@ export class SpeechEnhancer {
 			if (!apiKey) return null;
 			// Resolve metadata after getApiKey so the session-sticky credential is recorded first.
 			const metadata = this.#deps.metadataResolver?.(model.provider);
+			// Built from the conversation the speaking session publishes now: a session that cannot rebuild its
+			// committed context throws here, and a transition that commits after this refuses every send with it.
+			const request = host.requestSend("speech-enhance");
 			// The deadline bounds the model, not a human's `/pause`: a pause engaged
 			// before this block's rewrite parks it here, before any attempt arms
 			// its deadline, so the resume still rewrites it.
 			await agentPauseGate.dispatchHold(signal)();
+			// A stale refusal ends the retries: no later attempt goes out with a ticket that can never pass.
+			const stale = new AbortController();
+			const attempts = signal ? AbortSignal.any([signal, stale.signal]) : stale.signal;
+			const staleRefusal = (error?: unknown): StaleRequestError | undefined => {
+				const refused = request.refusal() ?? (error instanceof StaleRequestError ? error : undefined);
+				if (refused) stale.abort(refused);
+				return refused;
+			};
 			const response = await retryTransientCompletion(
-				() => {
+				async () => {
 					const timeout = AbortSignal.timeout(REWRITE_TIMEOUT_MS);
-					const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
-					return completeSimple(
-						model,
-						{
-							systemPrompt: [SYSTEM_PROMPT],
-							messages: [{ role: "user", content: boundBlock(block), timestamp: Date.now() }],
-						},
-						{
-							apiKey: registry.resolver(model, sessionId),
-							sessionId,
-							maxTokens: ANSWER_MAX_TOKENS,
-							disableReasoning: true,
-							metadata,
-							signal: requestSignal,
-							// Each attempt holds at the provider boundary too. A pause
-							// engaged once its deadline runs can still expire it, and
-							// that block falls back to the mechanical cleanup, as any
-							// slow rewrite does.
-							beforeDispatch: agentPauseGate.dispatchHold(requestSignal),
-						},
-					);
+					const requestSignal = AbortSignal.any([attempts, timeout]);
+					let reply: AssistantMessage;
+					try {
+						// The session's side stream holds each attempt at the provider boundary
+						// under `/pause` too. A pause engaged once its deadline runs can still
+						// expire it, and that block falls back to the mechanical cleanup, as any
+						// slow rewrite does.
+						reply = await request.completeImpl(
+							model,
+							{
+								systemPrompt: [SYSTEM_PROMPT],
+								messages: [{ role: "user", content: boundBlock(block), timestamp: Date.now() }],
+							},
+							{
+								apiKey: registry.resolver(model, sessionId),
+								sessionId,
+								maxTokens: ANSWER_MAX_TOKENS,
+								disableReasoning: true,
+								metadata,
+								signal: requestSignal,
+							},
+						);
+					} catch (error) {
+						throw staleRefusal(error) ?? error;
+					}
+					const refused = staleRefusal();
+					if (refused) throw refused;
+					return reply;
 				},
-				{ signal, provider: model.provider },
+				{ signal: attempts, provider: model.provider },
 			);
 			if (response.stopReason === "error") {
 				logger.debug("speech-enhancer: rewrite errored", { error: response.errorMessage });
@@ -121,7 +158,11 @@ export class SpeechEnhancer {
 			}
 			return extractText(response.content);
 		} catch (error) {
-			if (!signal?.aborted) {
+			if (error instanceof StaleRequestError) {
+				logger.debug("speech-enhancer: rewrite dropped, the session refused it as stale", {
+					error: error.message,
+				});
+			} else if (!signal?.aborted) {
 				logger.debug("speech-enhancer: rewrite failed", {
 					error: error instanceof Error ? error.message : String(error),
 				});
@@ -165,6 +206,11 @@ export class BlockAccumulator {
 		}
 		this.#partial = text;
 		return out;
+	}
+
+	/** Whether a block is in progress: lines or a partial line taken in and not yet emitted. */
+	get pending(): boolean {
+		return this.#lines.length > 0 || this.#partial.length > 0;
 	}
 
 	/**

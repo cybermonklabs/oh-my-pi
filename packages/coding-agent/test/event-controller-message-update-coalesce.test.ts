@@ -125,7 +125,7 @@ describe("EventController message_update coalescing", () => {
 	});
 
 	it("speaks every delta exactly once even when intermediate snapshots are coalesced away", async () => {
-		const { emit } = createStreamingFixture();
+		const { ctx, emit } = createStreamingFixture();
 		const pushDelta = vi.spyOn(vocalizer, "pushDelta");
 		cfgSpeechEnabled.set(settings, true);
 		cfgSpeechMode.set(settings, "assistant");
@@ -137,10 +137,11 @@ describe("EventController message_update coalescing", () => {
 		vi.advanceTimersByTime(33);
 		await flushMicrotasks();
 
+		// Each delta names the session that spoke it: the viewed session, whose request builder sends its rewrite.
 		expect(pushDelta).toHaveBeenCalledTimes(3);
-		expect(pushDelta).toHaveBeenNthCalledWith(1, "one ");
-		expect(pushDelta).toHaveBeenNthCalledWith(2, "one two ");
-		expect(pushDelta).toHaveBeenNthCalledWith(3, "one two three ");
+		expect(pushDelta).toHaveBeenNthCalledWith(1, "one ", ctx.viewSession);
+		expect(pushDelta).toHaveBeenNthCalledWith(2, "one two ", ctx.viewSession);
+		expect(pushDelta).toHaveBeenNthCalledWith(3, "one two three ", ctx.viewSession);
 	});
 
 	it("serializes a tail event behind an in-flight window flush", async () => {
