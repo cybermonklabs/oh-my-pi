@@ -31,6 +31,7 @@ import type { AgentSession } from "../session/agent-session";
 import { ModelCooldownError } from "../session/model-router";
 import type { SlashCommandHost } from "../slash-commands/types";
 import { USER_INTERRUPT_LABEL } from "../session/messages";
+import { failureAfterCommitMessage } from "../session/failures-after-commit";
 
 function toExtensionAgentInfo(ref: AgentRef): ExtensionAgentInfo {
 	return {
@@ -498,10 +499,23 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 				wrapSessionChange(
 					async () => {
 						const success = await session.newSession({ parentSession: newOptions?.parentSession });
-						if (success && newOptions?.setup) {
-							await newOptions.setup(session.sessionManager);
+						if (!success) return { cancelled: true };
+						if (newOptions?.setup) {
+							// The setup runs after the new session committed, and its throw does not undo that: the
+							// call resolves as started. The hosts here (print, RPC, subagents) have no channel of their
+							// own for a transition's failures after its commit and leave them to the session's `error`
+							// notices, so the setup's failure is one of those too.
+							const sessionId = session.sessionId;
+							try {
+								await newOptions.setup(session.sessionManager);
+							} catch (error) {
+								session.emitNotice(
+									"error",
+									failureAfterCommitMessage(`Started new session ${sessionId}`, "new session", error),
+								);
+							}
 						}
-						return { cancelled: !success };
+						return { cancelled: false };
 					},
 					{ detachesRun: true },
 				),

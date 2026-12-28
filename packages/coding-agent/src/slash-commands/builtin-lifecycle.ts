@@ -11,6 +11,7 @@ import { memoryBeforeCwdMove, rebindMemoryBackendForCwd } from "../hindsight/bac
 import { memoryStatsUnavailableMessage, resolveMemoryBackend } from "../memory-backend";
 import { continuesConversation } from "../modes/utils/conversation-position";
 import type { FreshSessionResult, HandoffResult } from "../session/agent-session";
+import { FailuresAfterCommit } from "../session/failures-after-commit";
 import { MaintenanceBusyError, type ManualPass } from "../session/agent-session-types";
 import { handoffCancellation } from "../session/session-handoff";
 import { COMPACT_MODES, parseCompactArgs } from "../session/compact-modes";
@@ -96,6 +97,10 @@ async function reportFailedRollback(runtime: SlashCommandRuntime, rollbackError:
  * flush settings, move the session file, re-scope the process, rolling back
  * on failure. Returns a result when the move did not complete; `undefined`
  * on success so the caller can report its own confirmation.
+ *
+ * A `moveSession` that resolves moved the session, also when a step after its
+ * commit failed: the process follows it, and each such failure is output once,
+ * after that work, on every exit of it. A rejection moved nothing.
  */
 async function relocateHeadlessSession(
 	runtime: SlashCommandRuntime,
@@ -108,35 +113,40 @@ async function relocateHeadlessSession(
 	}
 	if (runtime.sessionManager.isHistoryLoaded?.() === false) await runtime.sessionManager.loadHistory();
 	const previousState = runtime.sessionManager.captureState();
+	const failuresAfterCommit = new FailuresAfterCommit();
 	try {
-		await runtime.session.moveSession(resolvedPath);
+		await runtime.session.moveSession(resolvedPath, undefined, { failuresAfterCommit });
 	} catch (err) {
 		return usage(`Move failed: ${errorMessage(err)}`, runtime);
 	}
 	try {
-		setProjectDir(resolvedPath);
-	} catch (err) {
 		try {
-			await runtime.sessionManager.rollbackMove(previousState);
-		} catch (rollbackError) {
-			return reportFailedRollback(runtime, rollbackError);
+			setProjectDir(resolvedPath);
+		} catch (err) {
+			try {
+				await runtime.sessionManager.rollbackMove(previousState);
+			} catch (rollbackError) {
+				return reportFailedRollback(runtime, rollbackError);
+			}
+			return usage(`Move failed: ${errorMessage(err)}`, runtime);
 		}
-		return usage(`Move failed: ${errorMessage(err)}`, runtime);
-	}
-	try {
-		await rescopeHeadlessToCwd(runtime, resolvedPath);
-	} catch (err) {
 		try {
-			await runtime.sessionManager.rollbackMove(previousState);
-			await rescopeHeadlessToCwd(runtime, previousState.cwd);
-		} catch (rollbackError) {
-			return reportFailedRollback(runtime, rollbackError);
+			await rescopeHeadlessToCwd(runtime, resolvedPath);
+		} catch (err) {
+			try {
+				await runtime.sessionManager.rollbackMove(previousState);
+				await rescopeHeadlessToCwd(runtime, previousState.cwd);
+			} catch (rollbackError) {
+				return reportFailedRollback(runtime, rollbackError);
+			}
+			return usage(`Move failed: ${errorMessage(err)}`, runtime);
 		}
-		return usage(`Move failed: ${errorMessage(err)}`, runtime);
+		await runtime.notifyConfigChanged?.();
+		await runtime.notifyTitleChanged?.();
+		return undefined;
+	} finally {
+		for (const message of failuresAfterCommit.messages) await runtime.output(message);
 	}
-	await runtime.notifyConfigChanged?.();
-	await runtime.notifyTitleChanged?.();
-	return undefined;
 }
 
 /** Session id `/pin` and `/unpin` act on (the argument's match, else the active session), or the usage result. */

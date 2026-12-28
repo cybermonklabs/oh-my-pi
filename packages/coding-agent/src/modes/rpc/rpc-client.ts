@@ -723,7 +723,11 @@ export class RpcClient {
 	}
 
 	/**
-	 * Subscribe to agent events.
+	 * Subscribe to agent events: the agent loop's turn, message and tool execution events ({@link AgentEvent}), and
+	 * nothing else. No session event comes here: no `notice`, no model, thinking level, compaction, retry or queue
+	 * event. A step that failed after a session transition committed (a `switch_session`, `new_session`, `fork`,
+	 * `branch` or `navigate_tree` whose response reports success) is such a notice, so it reaches
+	 * {@link onSessionEvent} only.
 	 */
 	onEvent(listener: RpcEventListener): () => void {
 		this.#eventListeners.push(listener);
@@ -736,7 +740,12 @@ export class RpcClient {
 	}
 
 	/**
-	 * Subscribe to all top-level session events, including non-core session state events.
+	 * Subscribe to all top-level session events: the agent events {@link onEvent} delivers, and the session's own
+	 * (notices, model and thinking level changes, compaction, retries, queue updates).
+	 *
+	 * A step that failed after a session transition committed comes here once, as an `error` notice, while the
+	 * command's response still reports the transition as done: the session stays where the transition took it. A
+	 * `set_event_filter` selection without `notice` drops it.
 	 */
 	onSessionEvent(listener: RpcSessionEventListener): () => void {
 		this.#sessionEventListeners.push(listener);
