@@ -1,10 +1,12 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import type { DispatchHold, FetchImpl } from "@oh-my-pi/pi-ai";
-import { addModelCallGuard } from "@oh-my-pi/pi-ai/model-call-guard";
+import { addModelCallGuard, ModelCallRefusedError } from "@oh-my-pi/pi-ai/model-call-guard";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { embed } from "@oh-my-pi/pi-mnemopi/core/embeddings";
+import { configuredModel } from "@oh-my-pi/pi-mnemopi/core/guard-model";
 import { complete } from "@oh-my-pi/pi-mnemopi/core/local-llm";
 import { Mnemopi, type MnemopiOptions } from "@oh-my-pi/pi-mnemopi/core/memory";
+import { fetchBehindHold } from "@oh-my-pi/pi-mnemopi/core/remote-dispatch";
 import { type MnemopiLlmCompleteOptions, withMnemopiRuntimeOptions } from "@oh-my-pi/pi-mnemopi/core/runtime-options";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
@@ -317,4 +319,88 @@ describe("remote requests behind the instance's beforeDispatch", () => {
 			removeGuard();
 		}
 	});
+});
+
+// `fetch` sends a `post` as a POST: a send behind the hold whose method is spelled in lower case reads the guards in
+// its send step like an upper-case one.
+describe("fetchBehindHold with a lowercase post", () => {
+	for (const held of [false, true]) {
+		it(held ? "a send a guard holds is not made" : "control: the send goes out when no guard holds it", async () => {
+			const model = configuredModel("openai/lowercase-post", "https://mnemopi.example.test/v1");
+			const g = gate();
+			const sent: string[] = [];
+			const removeGuard = addModelCallGuard({
+				refuse: candidate => (held && candidate.id === model.id ? "held by the test guard" : undefined),
+			});
+			try {
+				const pending = fetchBehindHold(
+					async (input, init) => {
+						sent.push(
+							(input instanceof Request ? new Request(input, init) : new Request(String(input), init)).method,
+						);
+						return completionReply("remote summary");
+					},
+					g.hold,
+					model,
+				)("https://mnemopi.example.test/v1/chat/completions", { method: "post" });
+				if (held) await expect(pending).rejects.toBeInstanceOf(ModelCallRefusedError);
+				else expect((await pending).ok).toBe(true);
+				expect(sent).toEqual(held ? [] : ["POST"]);
+			} finally {
+				removeGuard();
+			}
+		});
+	}
+});
+
+// The method the guards judge is the method that goes out: a caller that rewrites its init while the request waits on
+// the hold sends the rewritten method, and the guards read that one, in the step that sends it.
+describe("fetchBehindHold reads the method after the hold", () => {
+	for (const held of [false, true]) {
+		it(
+			held
+				? "a GET rewritten to a post while it waits is held by a guard that closed meanwhile"
+				: "control: a GET rewritten to a post while it waits goes out as a POST when no guard holds it",
+			async () => {
+				const model = configuredModel("openai/method-after-hold", "https://mnemopi.example.test/v1");
+				const g = gate();
+				const sent: string[] = [];
+				let refuse = false;
+				const removeGuard = addModelCallGuard({
+					refuse: candidate => (refuse && candidate.id === model.id ? "held by the test guard" : undefined),
+				});
+				try {
+					g.close();
+					const init: RequestInit = { method: "GET" };
+					const pending = fetchBehindHold(
+						async (input, requestInit) => {
+							sent.push(
+								(input instanceof Request
+									? new Request(input, requestInit)
+									: new Request(String(input), requestInit)
+								).method,
+							);
+							return completionReply("remote summary");
+						},
+						g.hold,
+						model,
+					)("https://mnemopi.example.test/v1/chat/completions", init).then(
+						() => "sent",
+						error => (error instanceof ModelCallRefusedError ? "held" : String(error)),
+					);
+					await g.parked;
+					expect(sent).toEqual([]);
+					init.method = "post";
+					refuse = held;
+					g.open();
+					expect({ result: await pending, sent }).toEqual(
+						held ? { result: "held", sent: [] } : { result: "sent", sent: ["POST"] },
+					);
+				} finally {
+					g.open();
+					removeGuard();
+				}
+			},
+		);
+	}
 });

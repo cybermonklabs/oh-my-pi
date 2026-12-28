@@ -160,6 +160,8 @@
 		"@oh-my-pi/pi-wire": "catalog:"
 	},
 	"devDependencies": {
+		"@babel/parser": "catalog:",
+		"@babel/types": "catalog:",
 		"@types/bun": "catalog:"
 	},
 	"engines": {

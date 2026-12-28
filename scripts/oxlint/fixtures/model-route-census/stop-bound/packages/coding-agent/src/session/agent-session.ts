@@ -11,8 +11,7 @@ export class AgentSession {
 		this.agent.addBeforeModelCall(() => undefined);
 		this.agent.addBeforeModelCall(async (_context, signal, call) => {
 			const stop = await this.#returnToRequestedModel(call, signal);
-			if (stop) return stop;
-			return undefined;
+			return stop;
 		});
 		this.agent.setRouteHook(
 			() => undefined,

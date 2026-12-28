@@ -1,5 +1,5 @@
 import { resolveExtraCa, withExtraCaInit } from "@oh-my-pi/pi-utils";
-import { assertModelCallAllowed } from "../model-call-guard";
+import { assertModelCallAllowed, requestMethod } from "../model-call-guard";
 import { coworkFetch } from "../providers/cowork-fetch";
 import { withInferenceUserAgent } from "../providers/inference-headers";
 import type { Api, DispatchHold, FetchImpl, Model, TransportWrapper } from "../types";
@@ -66,7 +66,11 @@ type TransportFetch = FetchImpl & { [TRANSPORT_FETCH]?: TransportFetchStamp };
  * that calls `fetchImpl` ({@link dispatchWhenOpen}): a request never goes out
  * while a hold that carries a probe reads closed. A hold without one is only
  * awaited. As the POST is handed to `fetchImpl`, in that same step, each hold
- * is told it goes out ({@link DispatchHold.onDispatch}).
+ * is told it goes out ({@link DispatchHold.onDispatch}). In that step too, each
+ * POST reads the model-call guards (`assertModelCallAllowed`), with or without
+ * a hold: a key resolution, an `onPayload` hook or a hold can outlast the
+ * call's own read when it started. Only the unheld traffic
+ * ({@link withoutDispatchHold}) goes out without that read.
  *
  * `wrap` is the caller's `wrapTransport`: a wrapper around the built fetch,
  * for a caller that must *see* each attempt and its response — the only way
@@ -115,7 +119,7 @@ export function transportFetch(
 	const holds = stamp ? [...stamp.holds] : [];
 	if (addHold) holds.push(addHold);
 	const wraps = addWrap ? [...(stamp?.wraps ?? []), addWrap] : (stamp?.wraps ?? []);
-	return buildTransportFetch(model, base, holds, wraps, wraps.length > 0);
+	return buildTransportFetch(model, base, holds, wraps, wraps.length > 0, true);
 }
 
 /**
@@ -131,8 +135,9 @@ export function transportFetch(
  * holds at the wire right after them. Holding them as well only parks them
  * under their own absolute timeouts, which a pause outlasts. Everything else
  * the transport does (User-Agent, `NODE_EXTRA_CA_CERTS`, proxy, `PI_REQ_DEBUG`)
- * still applies. A fetch this layer did not build, or one with no hold that no
- * hold can join later, is returned unchanged.
+ * still applies. The model-call guards are not read for it either: a request
+ * that stops paid work, or prepares a held one, must go out while the model is
+ * held. A fetch this layer did not build is returned unchanged.
  *
  * The caller's `wrapTransport` does not apply either. Its state is the
  * inference request's — an attempt budget, the caller's report-back — and this
@@ -143,13 +148,11 @@ export function transportFetch(
  */
 export function withoutDispatchHold(fetchImpl: FetchImpl): FetchImpl {
 	const stamp = (fetchImpl as TransportFetch)[TRANSPORT_FETCH];
-	// A live build never stands in for its own unheld transport, even while it
-	// has no hold: a hold that joins it later would gate the unheld traffic
-	// too, and it runs the caller's wrappers.
-	if (!stamp || (stamp.holds.length === 0 && !stamp.live)) return fetchImpl;
-	// Not live, so a hold given for it later builds another transport instead
-	// of gating this one.
-	stamp.unheld ??= buildTransportFetch(stamp.model, stamp.base, [], [], false);
+	if (!stamp) return fetchImpl;
+	// Never the build itself, even one with no hold: that build reads the model-call guards before each POST, and a
+	// hold that joins it later would gate the unheld traffic too. Not live, so a hold given for it later builds
+	// another transport instead of gating this one.
+	stamp.unheld ??= buildTransportFetch(stamp.model, stamp.base, [], [], false, false);
 	return stamp.unheld;
 }
 
@@ -226,11 +229,11 @@ function buildTransportFetch(
 	holds: DispatchHold[],
 	wraps: readonly TransportWrapper[],
 	live: boolean,
+	readsGuards: boolean,
 ): TransportFetch {
 	const proxyUrl = getProxyForProvider(model.provider);
 
 	const inner: FetchImpl = async (input, init) => {
-		const method = init?.method ?? (input instanceof Request ? input.method : "GET");
 		const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
 		const authorize = (init as TransportRequestInit | undefined)?.[WIRE_AUTHORIZATION];
 		const skipDispatchReport = (init as TransportRequestInit | undefined)?.[SKIP_DISPATCH_REPORT] === true;
@@ -256,13 +259,15 @@ function buildTransportFetch(
 			holds,
 			signal,
 			() => {
-				// A request that waited on a hold or on its wire authorization reads the
-				// model-call guards in the step of its send as well: either wait can
-				// outlast the provider's own read. A held request is not sent, and the
-				// fetch rejects with the hold's error. Unheld traffic (a workflow stop,
-				// a cancellation, a token mint) is built with no hold and no
-				// authorization, and goes out.
-				if (method === "POST" && (holds.length > 0 || authorize)) assertModelCallAllowed(model);
+				// The method is read here, from the request that goes out (`wireInit`, after the wire authorization):
+				// an authorization that turns a GET into a POST sends a POST, so the POST is what the guards judge.
+				// Upper-cased as the runtime sends it: a caller's wrapper that forwards `post` sends a POST.
+				const method = requestMethod(input, wireInit);
+				// Every POST reads the model-call guards in the step of its send, with a hold or without one: a hold,
+				// a wire authorization, a key resolution or an `onPayload` hook can each outlast the call's own read
+				// when it started. A held request is not sent, and the fetch rejects with the hold's error. Unheld
+				// traffic (a workflow stop, a cancellation, a token mint) is built not to read them, and goes out.
+				if (method === "POST" && readsGuards) assertModelCallAllowed(model);
 				// Recorded for the request that is now going out, not for one a
 				// hold still gates or an abort cancelled.
 				if (method === "POST") recordDispatchOrigin(model, input);

@@ -1,21 +1,18 @@
-// Planted: the gate returns a stop bound with `let`, which the rule does not read as the stop: it reads only a
-// `const` that nothing assigns again.
+// Planted: the session keeps its census counts, but its gate calls the return to the requested model only in a
+// function nested in its callback, which runs after the gate has answered: no stop is held for the call it gated.
 interface Agent {
 	setRouteHook(hook: (() => void) | undefined, onRouteChange?: () => void): void;
 	addBeforeModelCall(gate: (context: unknown, signal: unknown, call: unknown) => unknown): () => void;
 }
 
 export class AgentSession {
-	constructor(
-		readonly agent: Agent,
-		readonly other: Agent,
-	) {}
+	constructor(readonly agent: Agent) {}
 
 	install(): void {
 		this.agent.addBeforeModelCall(() => undefined);
-		this.agent.addBeforeModelCall(async (_context, signal, call) => {
-			let stop = await this.#returnToRequestedModel(call, signal);
-			return stop;
+		this.agent.addBeforeModelCall((_context, signal, call) => {
+			queueMicrotask(() => void this.#returnToRequestedModel(call, signal));
+			return undefined;
 		});
 		this.agent.setRouteHook(
 			() => undefined,

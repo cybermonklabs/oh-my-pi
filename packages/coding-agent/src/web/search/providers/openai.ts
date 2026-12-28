@@ -1,6 +1,6 @@
 import { type Api, type AuthStorage, type Model, withAuth } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
-import { guardModelRequest } from "@oh-my-pi/pi-ai/model-call-guard";
+import { guardedFetch, guardModelRequest } from "@oh-my-pi/pi-ai/model-call-guard";
 import { applySessionHeader } from "@oh-my-pi/pi-ai/providers/inference-headers";
 import { isRedirectedOpenAIModel, withOpenAIVendorBaseUrl } from "@oh-my-pi/pi-ai/providers/openai-vendor-model";
 import { vendorRequestFetch } from "@oh-my-pi/pi-catalog/compat/vendor-base-url";
@@ -286,7 +286,11 @@ export async function searchOpenAIResponses(params: SearchParams): Promise<Searc
 				headers.set("Authorization", `Bearer ${apiKey}`);
 				headers.set("Content-Type", "application/json");
 				applySessionHeader(headers, params.model.compat, params.sessionId);
-				const fetchImpl = vendorRequestFetch(params.fetch, isRedirectedOpenAIModel(params.model));
+				// The send reads the model-call guards in its own step, after the headers it waits for.
+				const fetchImpl = guardedFetch(
+					params.model,
+					vendorRequestFetch(params.fetch, isRedirectedOpenAIModel(params.model)),
+				);
 				const response = await fetchImpl(responsesEndpoint(params.model.baseUrl), {
 					method: "POST",
 					headers,

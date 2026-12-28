@@ -348,11 +348,29 @@ const DEFAULT_MAX_DELAY_MS = 60_000;
 const DEFAULT_MAX_ATTEMPTS = 5;
 
 /**
+ * Whether `error`, or a cause it wraps, is a request a check before its send held: pi-ai's model-call guards mark
+ * their refusal with the field `heldByModelCallGuard` (`markHeldModelCall`). Nothing went out, and the check that held
+ * it holds a resend too, so the refusal is final and is not retried.
+ */
+function isHeldRequest(error: unknown): boolean {
+	const seen = new Set<object>();
+	let link: unknown = error;
+	while (link !== null && typeof link === "object" && !seen.has(link)) {
+		if ("heldByModelCallGuard" in link && link.heldByModelCallGuard === true) return true;
+		seen.add(link);
+		link = "cause" in link ? link.cause : undefined;
+	}
+	return false;
+}
+
+/**
  * Fetch with bounded retries and sensible defaults. Retries on any
  * `isRetryableStatus` (5xx, 408, 429) and on transient network errors. Server
  * `Retry-After`/quota hints are honoured up to `maxDelayMs`; a hint that exceeds
  * the cap returns the current response so the caller can fail fast. Aborts on
- * `init.signal` propagate as `"Request was aborted"`.
+ * `init.signal` propagate as `"Request was aborted"`. A request a model-call
+ * guard held as it was sent (pi-ai's transport reads the guards in the step that
+ * sends) is thrown at once, unretried: nothing went out, and the hold is final.
  *
  * The caller is responsible for inspecting `!response.ok` once the call returns.
  */
@@ -394,7 +412,7 @@ export async function fetchWithRetry(
 		} catch (error) {
 			if (signal?.aborted) throw new Error("Request was aborted");
 			const wrapped = wrapNetworkError(error);
-			if (attempt + 1 >= maxAttempts) throw wrapped;
+			if (attempt + 1 >= maxAttempts || isHeldRequest(error)) throw wrapped;
 			await waitForRetry(resolveDefaultDelay(defaultDelayMs, attempt, maxDelayMs), signal);
 			continue;
 		}

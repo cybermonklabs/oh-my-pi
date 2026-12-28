@@ -568,6 +568,12 @@ export interface TurnRecoveryHost {
 	modelFallbackDisabled?(): boolean;
 	/** Whether a person can be asked to confirm reserve spending before a model call (`retry.usageReservePolicy: confirm`). */
 	hasUsageFallbackConfirmer?(): boolean;
+	/**
+	 * Whether `reason` is the message of a request the session's cost cap refused, at any time
+	 * (`AgentSession.reportCostCapRefusal`), read without reading the cap again: a held reply with that reason is the
+	 * cap's hold, though a later refusal names another spend.
+	 */
+	isCostCapRefusal?(reason: string): boolean;
 	/** The model the session asked for; the route serving a run is the agent's ({@link model}). */
 	requestedModel(): Model | undefined;
 	/** The session's model router (`model-router.ts`), which the agent's route hook asks once per run. */
@@ -3227,6 +3233,20 @@ export class TurnRecovery {
 	#isUsagePreflightBlocked(message: AssistantMessage): boolean {
 		return message.errorMessage?.startsWith(USAGE_PREFLIGHT_BLOCKED_PREFIX) === true;
 	}
+
+	/**
+	 * A reply the session's cost cap held (`addModelCallGuard` in the session): no request went out, and its reason is
+	 * one of the cap's refusals. The cap refuses every other request of the session too, so a retry, a fallback or a
+	 * cooldown of the requested model would only meet the cap again, or cool a healthy model for a request it never
+	 * received. Known by a refusal the session's cap made, not by its latest one: the refusal names the spend, and a
+	 * later refusal in the same scope (another call, the tree's spend grown) does not make an earlier hold a failure.
+	 * A call another guard held keeps its retry and fallback: the cooldown guard (`installModelCooldownGuard`) holds a
+	 * request to a cooling route, and moving to the fallback route, which is not cooling, is how the turn goes on.
+	 */
+	#isCostCapHold(message: AssistantMessage): boolean {
+		if (!AIError.isHeldModelCall(message) || message.errorMessage === undefined) return false;
+		return this.#host.isCostCapRefusal?.(message.errorMessage) === true;
+	}
 	/**
 	 * Retry an empty, reason-less provider abort: a turn with no content that
 	 * carries the generic sentinel (bare `abort()`), whether the provider
@@ -3358,6 +3378,7 @@ export class TurnRecovery {
 	isRetryableError(message: AssistantMessage): boolean {
 		if (message.stopReason !== "error") return false;
 		if (this.#isUsagePreflightBlocked(message)) return false;
+		if (this.#isCostCapHold(message)) return false;
 		if (AIError.isResponsesRequestBodyReadTimeout(message)) return false;
 		const model = this.#host.model();
 		const immutableAnthropicThinkingError =
@@ -4914,6 +4935,7 @@ export class TurnRecovery {
 		if (!model) return false;
 		if (message.stopReason !== "error") return false;
 		if (this.#isUsagePreflightBlocked(message)) return false;
+		if (this.#isCostCapHold(message)) return false;
 		if (this.#hasReplayUnsafeOutput(message)) return false;
 		// A content refusal/sensitivity stop is the model's decision, not a route
 		// failure — switching to the base model would just re-trigger it.
@@ -4943,6 +4965,7 @@ export class TurnRecovery {
 	isHardErrorFallbackEligible(message: AssistantMessage): boolean {
 		if (message.stopReason !== "error") return false;
 		if (this.#isUsagePreflightBlocked(message)) return false;
+		if (this.#isCostCapHold(message)) return false;
 		const model = this.#host.model();
 		if (!model) return false;
 		const immutableAnthropicThinkingError =
