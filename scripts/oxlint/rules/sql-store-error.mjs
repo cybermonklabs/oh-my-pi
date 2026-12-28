@@ -3,21 +3,26 @@
 // `storeErrorFields` (packages/coding-agent/src/session/sql-session-storage.ts) decides an error's provenance by its
 // type: a StoreError keeps its message on the store's warnings, and any other error is the driver's, whose message
 // is dropped. So an error the store writes as a bare `Error` loses its message silently. This rule reports each
-// error authored with a message that starts `SqlSessionStorage:` unless it is StoreError or a class of the same
-// file that extends it, directly or through another such class.
+// error authored with a message that starts `SqlSessionStorage:` unless it is the store's StoreError or a class of
+// the same file that extends it, directly or through another such class.
 //
 // What a constructor can be, read through the file's bindings with oxlint's scope analysis:
-// - the store's own error: StoreError, a class that extends it, or a name bound to one of them only. Never reported.
+// - the store's own error: the StoreError class the store module declares at its top level (in another file, that
+//   class imported from the store module), a class that extends it, or a name bound to one of them only. Never
+//   reported. Any other class called StoreError (one declared inside a function, a global of that name) is no
+//   store error: it is read as anything else below.
 // - a built-in error (`Error`, `TypeError`, `AggregateError`, ...): named, read off the global object
 //   (`globalThis.Error`, `globalThis["Error"]`), or through a name bound to one: a `const`, a binding destructured
 //   off the global object (`const { Error: E } = globalThis`), a name assigned one (`let A; A = Error`), or another
 //   such name (`const F = E`). Its message is the argument the constructor reads it from: the first, the second for
 //   `AggregateError(errors, message)`, the third for `SuppressedError(error, suppressed, message)`.
 // - a built-in constructor that builds no error (`RegExp`, `URL`, `Map`, ...): out of this rule.
+// - a choice, `c ? X : Y`, `X || Y`, `X ?? Y` or `X && Y`: each of the values it can hand on, directly or through a
+//   name bound to it (`const C = flag ? Error : TypeError`).
 // - anything else: a class of the file that does not reach StoreError (`class Agg extends AggregateError`), an
 //   import, a parameter, a call's result, a member of another object. Its message argument is unknown, so any
 //   argument that is a store message is reported.
-// A name bound to several values can be each of them: it passes only if each is the store's own error or no error.
+// A name or a choice that can be several values passes only if each is the store's own error or no error.
 //
 // The sites read:
 // - `new X(...)`: reported for a built-in error or anything else.
@@ -26,16 +31,24 @@
 // - `super(...)` in a class: its constructor is the class's superclass, read as above.
 // - each as X itself through `X.call(thisArg, ...)`, `X.apply(thisArg, [...])`, `X.bind(thisArg, ...)(...)` and
 //   `(0, X)(...)`, and with X wrapped in `(x)`, `x as T`, `x!` or `x satisfies T`.
-// A message is read when its source says how it starts: a string, a template (tagged too: `String.raw`...``), or a
-// concatenation that starts with one.
+// A message is read by the string its source says it starts with: a string; a template, up to its first
+// interpolation; a template tagged `String.raw` by its raw text, which is the string `String.raw` builds (so
+// `\x3a` there is no colon), and one with another tag by its text; a concatenation `a + b`, joined while each part
+// is a string the source spells out in full (`"SqlSession" + "Storage: ..."`).
 //
 // What it cannot see: a message held in a constant, starting with an interpolation (`${PREFIX}: ...`), chosen by a
-// condition, or spread from an array; `.apply` given an array that is not written in place; a subclass of StoreError
-// declared in another file (read as an import: reported with `new`); and an error built out of its sight: by
-// `Reflect.construct(Error, [...])` or `Reflect.apply`, or by a helper function the store calls with the message.
-// It is a net under the type rule, not a second decider.
+// condition, or spread from an array; `.apply` given an array that is not written in place; a constructor held by
+// an object or a call's result and called without `new` (`errors.E(...)`, `const B = Error.bind(x); B(...)`); a
+// subclass of StoreError declared in another file (read as an import: reported with `new`); and an error built out
+// of its sight: by `Reflect.construct(Error, [...])` or `Reflect.apply`, or by a helper function the store calls
+// with the message. It is a net under the type rule, not a second decider.
+import * as path from "node:path";
+import { repoPath } from "../repo-path.mjs";
+
 const PREFIX = "SqlSessionStorage:";
 const STORE_ERROR = "StoreError";
+/** The store module, from the repository root: the StoreError it declares at its top level is the store's own. */
+const STORE_MODULE = "packages/coding-agent/src/session/sql-session-storage.ts";
 /** Each built-in error constructor, with the index of the argument it reads its message from. */
 const BUILT_IN_ERRORS = new Map([
 	["Error", 0],
@@ -87,6 +100,8 @@ const NO_ERRORS = new Set([
 const GLOBAL_OBJECTS = new Set(["globalThis", "global", "window", "self"]);
 /** The wrappers that leave a value as it is: `(x)`, `x as T`, `x!`, `x satisfies T`. */
 const WRAPPERS = new Set(["ParenthesizedExpression", "TSAsExpression", "TSNonNullExpression", "TSSatisfiesExpression"]);
+/** The statements that export a declaration and leave it at the module's top level. */
+const EXPORTS = new Set(["ExportNamedDeclaration", "ExportDefaultDeclaration"]);
 
 const STORE = { kind: "store" };
 const NO_ERROR = { kind: "no error" };
@@ -100,29 +115,52 @@ function bare(node) {
 	return node;
 }
 
-/** The text a message expression starts with, when the source says it: a string, a template, `"..." + x`. */
-function leadingText(node) {
+/**
+ * What the source says a string expression's value starts with: `{ text, whole }`, `whole` when `text` is all of
+ * it, or undefined when the source does not say. A string; a template, up to its first interpolation; a tagged
+ * template, by its raw text when `isRaw(tag)` (the string `String.raw` builds) and else by its text, never whole
+ * (the tag builds the value); `a + b`, joined while each part is a string the source spells out in full.
+ */
+function leading(node, isRaw) {
 	node = bare(node);
 	switch (node?.type) {
 		case "Literal":
-			return typeof node.value === "string" ? node.value : undefined;
+			return typeof node.value === "string" ? { text: node.value, whole: true } : undefined;
 		case "TemplateLiteral":
-			return node.quasis[0]?.value.cooked ?? node.quasis[0]?.value.raw;
+			return quasiText(node, false, false);
 		case "TaggedTemplateExpression":
-			return leadingText(node.quasi);
-		case "BinaryExpression":
-			return node.operator === "+" ? leadingText(node.left) : undefined;
+			return quasiText(node.quasi, isRaw(node.tag), true);
+		case "BinaryExpression": {
+			if (node.operator !== "+") return undefined;
+			const left = leading(node.left, isRaw);
+			// A string the source spells out in part still starts what it is joined into.
+			if (left?.whole !== true) return left;
+			const right = leading(node.right, isRaw);
+			return { text: left.text + (right?.text ?? ""), whole: right?.whole === true };
+		}
 		default:
 			return undefined;
 	}
 }
 
-const isStoreMessage = node => leadingText(node)?.startsWith(PREFIX) === true;
+/** A template's text up to its first interpolation: raw (`raw`) or cooked; whole when it has none and no tag. */
+function quasiText(template, raw, tagged) {
+	const value = template.quasis[0]?.value;
+	const text = raw ? value?.raw : (value?.cooked ?? value?.raw);
+	if (typeof text !== "string") return undefined;
+	return { text, whole: template.expressions.length === 0 && (raw || !tagged) };
+}
+
+/** The whole string an expression is, when the source spells it out (no tag is read as `String.raw`). */
+function stringValue(node) {
+	const value = leading(node, () => false);
+	return value?.whole ? value.text : undefined;
+}
 
 /** The name a key reads: `name` written plainly, or a string in brackets (`["name"]`). */
 function keyName(key, computed) {
-	if (!computed) return key.type === "Identifier" ? key.name : leadingText(key);
-	return bare(key)?.type === "Literal" ? leadingText(key) : undefined;
+	if (!computed && key.type === "Identifier") return key.name;
+	return stringValue(key);
 }
 
 /** The name a member expression reads, `x.name` or `x["name"]`. */
@@ -137,9 +175,8 @@ function calleeName(node) {
 	return key === undefined ? "(an expression)" : `${calleeName(node.object)}.${key}`;
 }
 
-/** A global's kind by its name. */
+/** A global's kind by its name. A global called StoreError is not the store's: the store module declares that one. */
 function globalKind(name) {
-	if (name === STORE_ERROR) return STORE;
 	if (BUILT_IN_ERRORS.has(name)) return { kind: "error", name, message: BUILT_IN_ERRORS.get(name) };
 	return NO_ERRORS.has(name) ? NO_ERROR : UNKNOWN;
 }
@@ -172,12 +209,13 @@ export default {
 		},
 		messages: {
 			notStoreError:
-				"`{{name}}` authors a `SqlSessionStorage:` message but is no StoreError: storeErrorFields decides provenance by type and drops this message. Throw a StoreError, or a class of this file that extends it.",
+				"`{{name}}` authors a `SqlSessionStorage:` message but is not the store's StoreError: storeErrorFields decides provenance by type and drops this message. Throw the StoreError the store module declares, or a class of this file that extends it.",
 		},
 		schema: [],
 	},
 	create(context) {
 		const { sourceCode } = context;
+		const file = repoPath(context);
 		/** the enclosing classes, innermost last */
 		const classes = [];
 
@@ -191,6 +229,15 @@ export default {
 		};
 		const isGlobalObject = node =>
 			bare(node)?.type === "Identifier" && GLOBAL_OBJECTS.has(bare(node).name) && variableOf(bare(node)) === null;
+		/** `String.raw`, off the global `String`, named or read off the global object. */
+		const isStringRaw = tag => {
+			tag = bare(tag);
+			if (memberKey(tag) !== "raw") return false;
+			const object = bare(tag.object);
+			if (object?.type === "Identifier") return object.name === "String" && variableOf(object) === null;
+			return memberKey(object) === "String" && isGlobalObject(object.object);
+		};
+		const isStoreMessage = node => leading(node, isStringRaw)?.text.startsWith(PREFIX) === true;
 
 		/** The kinds of constructor an expression can be: see the header. */
 		const kindsOf = (node, seen = new Set()) => {
@@ -211,6 +258,10 @@ export default {
 					const key = memberKey(node);
 					return key !== undefined && isGlobalObject(node.object) ? [globalKind(key)] : [UNKNOWN];
 				}
+				case "ConditionalExpression":
+					return [...kindsOf(node.consequent, seen), ...kindsOf(node.alternate, seen)];
+				case "LogicalExpression":
+					return [...kindsOf(node.left, seen), ...kindsOf(node.right, seen)];
 				case "ClassExpression":
 				case "ClassDeclaration":
 					return [classKind(node, seen)];
@@ -218,15 +269,32 @@ export default {
 					return [UNKNOWN];
 			}
 		};
+		/** Whether a class is the store's StoreError: the one the store module declares at its top level. */
+		const isStoreClass = node => {
+			if (file !== STORE_MODULE || node.type !== "ClassDeclaration" || node.id?.name !== STORE_ERROR) return false;
+			const holder = EXPORTS.has(node.parent?.type) ? node.parent.parent : node.parent;
+			return holder?.type === "Program";
+		};
+		/** Whether an imported name is StoreError imported from the store module: `import { StoreError } from "./..."`. */
+		const isStoreImport = local => {
+			const specifier = local.parent;
+			const declaration = specifier?.parent;
+			if (specifier?.type !== "ImportSpecifier" || declaration?.type !== "ImportDeclaration") return false;
+			const source = declaration.source?.value;
+			if (keyName(specifier.imported, false) !== STORE_ERROR || typeof source !== "string") return false;
+			if (!source.startsWith(".")) return false;
+			const target = path.posix.join(path.posix.dirname(file), source);
+			return target.replace(/\.[cm]?[jt]s$/, "") === STORE_MODULE.replace(/\.ts$/, "");
+		};
 		const classKind = (node, seen) => {
-			if (node.id?.name === STORE_ERROR) return STORE;
+			if (isStoreClass(node)) return STORE;
 			if (!node.superClass) return UNKNOWN;
 			return kindsOf(node.superClass, seen).every(kind => kind === STORE) ? STORE : UNKNOWN;
 		};
 		/** What a declaration binds a name to. */
 		const definedKinds = (def, seen) => {
 			if (def.type === "ClassName") return [classKind(def.node, seen)];
-			if (def.type === "ImportBinding") return [def.name.name === STORE_ERROR ? STORE : UNKNOWN];
+			if (def.type === "ImportBinding") return [isStoreImport(def.name) ? STORE : UNKNOWN];
 			if (def.type !== "Variable") return [UNKNOWN];
 			const { id, init } = def.node;
 			if (id === def.name) return init ? kindsOf(init, seen) : [];

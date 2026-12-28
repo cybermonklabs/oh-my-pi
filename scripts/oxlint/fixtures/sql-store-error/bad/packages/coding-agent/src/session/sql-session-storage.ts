@@ -64,3 +64,30 @@ class AggSuper extends AggregateError {
 		super([], "SqlSessionStorage: a subclass of AggregateError, its own message");
 	}
 }
+
+// Below the rows above, so they keep their lines: a class of its own also called StoreError, a global of that name,
+// constructors chosen by a condition or a logical operator, and the prefix split over a concatenation.
+declare const flag: boolean;
+const C = flag ? Error : TypeError;
+const L = globalThis.Error ?? Error;
+
+export function shadowed(): Error {
+	class StoreError extends Error {}
+	return new StoreError("SqlSessionStorage: a class of its own that is also called StoreError");
+}
+
+export function chosen(): Error[] {
+	return [
+		new (globalThis as unknown as { StoreError: ErrorConstructor }).StoreError(
+			"SqlSessionStorage: a global StoreError",
+		),
+		(flag ? Error : TypeError)("SqlSessionStorage: a constructor chosen by a condition, called without new"),
+		C("SqlSessionStorage: a const chosen by a condition, called without new"),
+		L("SqlSessionStorage: a const chosen by ??, called without new"),
+		(globalThis.Error || Error)("SqlSessionStorage: a constructor chosen by ||, called without new"),
+		(Error && TypeError)("SqlSessionStorage: a constructor chosen by &&, called without new"),
+		new (flag ? StoreError : Error)("SqlSessionStorage: a condition that can be StoreError or Error"),
+		new Error("SqlSession" + "Storage: the prefix split over a concatenation"),
+		new Error("SqlSession" + `Storage: the prefix split over a concatenation, then ${detail}`),
+	];
+}

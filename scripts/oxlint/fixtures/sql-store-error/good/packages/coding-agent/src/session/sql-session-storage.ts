@@ -1,10 +1,11 @@
-// Every `SqlSessionStorage:` message is authored by StoreError or a class of this file that extends it.
+// Every `SqlSessionStorage:` message is authored by the StoreError this file declares at its top level, or by a class
+// of this file that extends it.
 declare const logger: { warn(message: string): void };
 declare function warn(message: string): void;
 declare const detail: string;
 declare const PREFIX: string;
 
-class StoreError extends Error {
+export class StoreError extends Error {
 	constructor(message: string, options?: ErrorOptions) {
 		super(message, options);
 		this.name = "StoreError";
@@ -55,3 +56,16 @@ export function author(count: number): Error[] {
 const R = RegExp;
 const { RegExp: Pattern } = globalThis;
 const S = StoreError;
+
+// The store's StoreError either way a condition goes, a raw template whose `\x3a` builds no colon, a concatenation
+// that spells another prefix, and one whose parts before the prefix's end are not all spelled out.
+declare const flag: boolean;
+
+export function chosen(): Error[] {
+	return [
+		new (flag ? StoreError : S)("SqlSessionStorage: StoreError either way"),
+		new Error(String.raw`SqlSessionStorage\x3a the raw text holds no colon`),
+		new Error("SqlSession" + "s: not the store's prefix"),
+		new Error("SqlSession" + detail + "Storage: a prefix the source does not spell out"),
+	];
+}
