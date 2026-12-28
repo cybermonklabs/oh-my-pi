@@ -101,11 +101,11 @@ async function watchCensus(plant?: SessionRequestPath): Promise<string[]> {
 		spyOn(prototype, "issue").mockImplementation(function (
 			this: SessionRequestCensus,
 			requestPath: SessionRequestPath,
-			staleMarks: number,
+			binding: Parameters<SessionRequestCensus["issue"]>[1],
 		): SessionRequestTicket {
 			return requestPath === plant
-				? Object.freeze({ path: requestPath, staleMarks })
-				: issue.call(this, requestPath, staleMarks);
+				? Object.freeze({ path: requestPath, ...binding })
+				: issue.call(this, requestPath, binding);
 		});
 	}
 	return admitted;

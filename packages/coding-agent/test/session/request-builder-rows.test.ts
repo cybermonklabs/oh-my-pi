@@ -538,9 +538,10 @@ describe("every provider request is built from the journal or refused", () => {
 			// Not a static import: a build before the request builder has no such module (see CENSUS_MODULE).
 			const { SessionRequestCensus, SessionRequestCensusError } = (await import(CENSUS_MODULE)) as typeof Census;
 			const census = new SessionRequestCensus();
-			const issued = census.issue("prompt", 0);
-			const forged = { path: "prompt", staleMarks: 0 };
-			const otherCensus = new SessionRequestCensus().issue("prompt", 0);
+			const binding = { staleMarks: 0, generation: 0, leafId: null, branchVersion: 0 };
+			const issued = census.issue("prompt", binding);
+			const forged = { path: "prompt", ...binding };
+			const otherCensus = new SessionRequestCensus().issue("prompt", binding);
 
 			expect(census.admit(issued, "a provider call")).toBe(issued);
 			for (const ticket of [forged, otherCensus, undefined, null, "prompt"]) {

@@ -661,13 +661,15 @@ import { type IrcSessionDelivery, mintSessionInstanceId } from "./session-instan
 import { SessionMemory, type SessionMemoryHost } from "./session-memory";
 import { buildSessionMetadata } from "./session-metadata";
 import { SessionProviderBoundary, type SessionProviderBoundaryHost } from "./session-provider-boundary";
+import { refusalOf, SessionSender, type SessionSend, sendHold } from "./provider-send";
 import {
 	carryRequestTicket,
 	censusDispatchHold,
 	SESSION_REQUEST_PATHS,
-	SessionRequestCensus,
+	type SessionRequestBinding,
 	type SessionRequestPath,
 	type SessionRequestTicket,
+	StaleRequestError,
 	takeRequestTicket,
 } from "./session-request-census";
 import { kRequestImagePlaceholder, SessionStatsTracker, type SessionStatsTrackerHost } from "./session-stats";
@@ -2764,8 +2766,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#contextStale: { cause: unknown } | undefined;
 	/** How many times a failed install marked the context stale: a ticket issued before the latest mark is void. */
 	#staleMarks = 0;
-	/** This session's request tickets, and the check each of its provider calls passes ({@link #requestConversation}). */
-	readonly #requestCensus = new SessionRequestCensus();
+	/**
+	 * How many transitions committed (and rollbacks of published ones): a ticket issued before the latest is void, since
+	 * the conversation it was built from is no longer the one this session publishes.
+	 */
+	#transitionGeneration = 0;
+	/**
+	 * This session's sender: it issues the request builder's tickets ({@link #requestConversation}) and checks each at
+	 * the send, as the last step before bytes leave ({@link #checkTicketBinding}).
+	 */
+	readonly #sender = new SessionSender(ticket => this.#checkTicketBinding(ticket));
 	/** The ticket each run's latest model-call admission took, by run ordinal, for the provider call it admitted. */
 	readonly #modelCallTickets = new Map<number | undefined, SessionRequestTicket>();
 	/** Bumped by newSession()/switchSession() at the same point they clear the pending IRC/aside
@@ -14416,10 +14426,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#staleMarks++;
 	}
 
-	#staleContextError(cause: unknown): Error {
-		return new Error(`Cannot send until the committed session context can be rebuilt: ${describeThrown(cause)}`, {
-			cause,
-		});
+	#staleContextError(cause: unknown, path: SessionRequestPath): StaleRequestError {
+		return new StaleRequestError(
+			`Cannot send until the committed session context can be rebuilt: ${describeThrown(cause)}`,
+			path,
+			{ cause },
+		);
 	}
 
 	/**
@@ -14438,19 +14450,86 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const stale = this.#contextStale;
 		const { source } = SESSION_REQUEST_PATHS[path];
 		if (stale && source !== "journal") {
-			if (source === "run") throw this.#staleContextError(stale.cause);
+			if (source === "run") throw this.#staleContextError(stale.cause, path);
 			// A rebuild would replace the history a streaming run holds: a run start waits as for any busy agent.
 			if (this.agent.state.isStreaming) {
-				throw source === "turn" ? new AgentBusyError() : this.#staleContextError(stale.cause);
+				throw source === "turn" ? new AgentBusyError() : this.#staleContextError(stale.cause, path);
 			}
 			try {
 				this.replaceMessagesFromSessionContext(this.buildDisplaySessionContext().messages);
 			} catch (error) {
 				this.#markContextStale(error);
-				throw this.#staleContextError(error);
+				throw this.#staleContextError(error, path);
 			}
 		}
-		return { messages: this.agent.state.messages, ticket: this.#requestCensus.issue(path, this.#staleMarks) };
+		return { messages: this.agent.state.messages, ticket: this.#sender.issue(path, this.#requestBinding()) };
+	}
+
+	/** The conversation this session publishes now, as a ticket binds it ({@link SessionRequestBinding}). */
+	#requestBinding(): SessionRequestBinding {
+		return {
+			staleMarks: this.#staleMarks,
+			generation: this.#transitionGeneration,
+			leafId: this.sessionManager.getLeafId(),
+			branchVersion: this.sessionManager.getBranchSelectionVersion(),
+		};
+	}
+
+	/**
+	 * The sender's check of a ticket at the send, the last step before bytes leave: no stale mark may have come since
+	 * it was issued, unless its path builds from the journal. A transition that committed and failed its install while
+	 * the request was built left what the builder handed out behind the journal. Pure: it runs in a transport's probe.
+	 */
+	#checkTicketBinding(ticket: SessionRequestTicket): void {
+		if (SESSION_REQUEST_PATHS[ticket.path].source === "journal" || ticket.staleMarks === this.#staleMarks) return;
+		throw this.#staleContextError(
+			this.#contextStale?.cause ?? new Error("a transition's install failed meanwhile"),
+			ticket.path,
+		);
+	}
+
+	/**
+	 * A request of `path` built from the conversation this session publishes, for code outside the session that sends
+	 * one (an extension's capture agent, an extraction, a judgment): the messages the request builder built it from, its
+	 * ticket, and the session's sender bound to that ticket. Throws as the builder does: while a committed transition's
+	 * install failed and the history cannot be rebuilt, with the cause ({@link StaleRequestError}).
+	 */
+	requestSend(path: SessionRequestPath): SessionSend {
+		const { messages, ticket } = this.#requestConversation(path);
+		const streamFn: StreamFn = (model, context, options) =>
+			this.#sideStreamFn(model, context, carryRequestTicket(options, ticket));
+		return {
+			path,
+			messages,
+			ticket,
+			streamFn,
+			completeImpl: async (model, context, options) => (await streamFn(model, context, options)).result(),
+			hold: (signal, next) => sendHold(ticket, signal, next),
+			refusal: () => refusalOf(ticket),
+		};
+	}
+
+	/**
+	 * Build a request of `path` from the committed conversation ({@link requestSend}) and send it with `send`. When a
+	 * send with its ticket is refused as stale (a transition committed after the build), it is built again once from
+	 * the conversation committed then and sent; a second stale refusal rejects with that refusal
+	 * ({@link StaleRequestError}, its cause the transition's), which the caller reports to the user.
+	 */
+	async sendFromCommitted<T>(path: SessionRequestPath, send: (request: SessionSend) => Promise<T>): Promise<T> {
+		for (let built = 1; ; built++) {
+			const request = this.requestSend(path);
+			let result: T;
+			try {
+				result = await send(request);
+			} catch (error) {
+				const refused = request.refusal();
+				if (refused === undefined || built >= 2) throw refused ?? error;
+				continue;
+			}
+			const refused = request.refusal();
+			if (refused === undefined) return result;
+			if (built >= 2) throw refused;
+		}
 	}
 
 	/**
@@ -14460,9 +14539,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Throws before anything is sent.
 	 */
 	#admitProviderCall(ticket: unknown, call: string): void {
-		const admitted = this.#requestCensus.admit(ticket, call);
-		if (SESSION_REQUEST_PATHS[admitted.path].source === "journal" || admitted.staleMarks === this.#staleMarks) return;
-		throw this.#staleContextError(this.#contextStale?.cause ?? new Error("a transition's install failed meanwhile"));
+		this.#sender.admit(ticket, call);
 	}
 
 	/**

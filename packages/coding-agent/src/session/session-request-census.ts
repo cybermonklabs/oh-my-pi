@@ -67,16 +67,79 @@ export const SESSION_REQUEST_PATHS = {
 /** A path by which a session sends a provider request ({@link SESSION_REQUEST_PATHS}). */
 export type SessionRequestPath = keyof typeof SESSION_REQUEST_PATHS;
 
-/** The builder's admission of one request: what a provider call shows the census. */
-export interface SessionRequestTicket {
-	readonly path: SessionRequestPath;
+/**
+ * What the request builder read when it issued a ticket: the conversation the request was built from. A ticket binds
+ * it, and the send refuses the ticket when the session no longer publishes that conversation
+ * ({@link StaleRequestError}).
+ */
+export interface SessionRequestBinding {
 	/**
 	 * The session's count of stale marks when the builder issued the ticket. A mark after it means a transition
 	 * committed and failed its install while the request was being built: what the builder handed out is no longer
 	 * what the journal holds.
 	 */
 	readonly staleMarks: number;
+	/**
+	 * The session's count of committed transitions (a `/tree` move, a checkpoint rewind, a switch, a new session, a
+	 * fork, a branch, a context reset, a rollback of a published switch) when the builder issued the ticket. A commit
+	 * after it moved the conversation the request was built from, whether or not its install succeeded.
+	 */
+	readonly generation: number;
+	/** The leaf of the branch the request was built from (`SessionManager.getLeafId`). */
+	readonly leafId: string | null;
+	/**
+	 * The session manager's branch selection count when the builder issued the ticket
+	 * (`SessionManager.getBranchSelectionVersion`): a leaf moved to another branch, not appended to, bumps it.
+	 */
+	readonly branchVersion: number;
 }
+
+/** The builder's admission of one request: what a provider call shows the census. */
+export interface SessionRequestTicket extends SessionRequestBinding {
+	readonly path: SessionRequestPath;
+}
+
+/**
+ * A send refused because its ticket no longer binds the conversation the session publishes: a transition committed
+ * after the request was built, the leaf moved to another branch, or a failed install left the live history behind the
+ * journal. Nothing was sent. The caller builds the request again once from the committed conversation; a second
+ * refusal reaches the user with {@link cause}.
+ */
+export class StaleRequestError extends Error {
+	override readonly name = "StaleRequestError";
+	constructor(
+		message: string,
+		readonly path: SessionRequestPath,
+		options?: { cause?: unknown },
+	) {
+		super(message, options);
+	}
+}
+
+/**
+ * Every provider request of `packages/coding-agent/src` that carries no conversation text, by key, with the one source
+ * file that sends it and what it sends. A request of this list takes `noConversation(key)` (`provider-send.ts`) as its
+ * ticket, and only in `file`; every other request takes a ticket from the session's request builder.
+ */
+export const NO_CONVERSATION_REQUESTS = {
+	"host-title": {
+		file: "packages/coding-agent/src/session/agent-session.ts",
+		reason:
+			"a title for text a host passes in (the first prompt it submits, a plan's topic): that text and the title instructions, never the session's history, so no transition can make it stale",
+	},
+	"task-label": {
+		file: "packages/coding-agent/src/task/label.ts",
+		reason: "a subagent's UI label: the assignment text the parent hands the subagent and the label instructions",
+	},
+	"attached-image-description": {
+		file: "packages/coding-agent/src/session/session-provider-boundary.ts",
+		reason:
+			"a vision model's description of images for a text-only route: the images and the fixed description instructions, no message text",
+	},
+} as const satisfies Record<string, { file: `packages/coding-agent/src/${string}.ts`; reason: string }>;
+
+/** A request of {@link NO_CONVERSATION_REQUESTS}, by key. */
+export type NoConversationRequest = keyof typeof NO_CONVERSATION_REQUESTS;
 
 /** A provider call of the session that carries no ticket its request builder issued. */
 export class SessionRequestCensusError extends Error {
@@ -107,9 +170,15 @@ export function takeRequestTicket<Options extends object>(
 export class SessionRequestCensus {
 	readonly #issued = new WeakSet<SessionRequestTicket>();
 
-	/** A ticket for one request of `path`, issued while the session had `staleMarks` stale marks. Only the builder calls it. */
-	issue(path: SessionRequestPath, staleMarks: number): SessionRequestTicket {
-		const ticket: SessionRequestTicket = Object.freeze({ path, staleMarks });
+	/** A ticket for one request of `path`, built from the conversation `binding` names. Only the builder calls it. */
+	issue(path: SessionRequestPath, binding: SessionRequestBinding): SessionRequestTicket {
+		const ticket: SessionRequestTicket = Object.freeze({
+			path,
+			staleMarks: binding.staleMarks,
+			generation: binding.generation,
+			leafId: binding.leafId,
+			branchVersion: binding.branchVersion,
+		});
 		this.#issued.add(ticket);
 		return ticket;
 	}
