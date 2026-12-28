@@ -124,7 +124,6 @@ import shlex
 import subprocess
 import sys
 import time
-import tomllib
 import xml.etree.ElementTree as ET
 from collections import Counter
 
@@ -12913,6 +12912,9 @@ def newline_violations(root, path, config):
         return None, f"{path} could not be read"
     style = "Auto"
     if config is not None:
+        # Not at the top of the file: the ubuntu-22.04 rust_test job loads this file with Python 3.10,
+        # which has no tomllib.
+        import tomllib
         try:
             style = tomllib.loads(open(config, encoding="utf-8").read()).get("newline_style", "Auto")
         except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
@@ -14071,6 +14073,7 @@ def ts_surface(tree, reviewed=()):
             elif path not in entries:
                 entries[path] = (f"cannot be read as JSON ({w or 'it is no object'})", None)
         elif name == "bunfig.toml" and path not in entries:
+            import tomllib  # not at the top of the file: see newline_violations
             try:
                 section = tomllib.loads(open(os.path.join(tree, path), encoding="utf-8").read()).get("test")
             except (OSError, ValueError) as e:

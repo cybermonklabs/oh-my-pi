@@ -20,7 +20,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import types
 
 here = os.path.dirname(os.path.abspath(__file__))
 argv = sys.argv[1:]
@@ -617,23 +616,10 @@ def rust_record(text):
 
 def _sc():
     """sc.py, the reader of the sami-checks rows that run a binary under the runner (set.sh,
-    gvisor-run.sh), loaded from that file as it is. sc.py imports tomllib, which its parse_libtest
-    never calls: where this Python has none, a module with nothing in it stands in while sc.py
-    loads, so that a call into it would fail, not pass, and is taken away again (config-reader
-    reads whether this Python has tomllib)."""
-    stand_in = False
-    try:
-        import tomllib  # noqa: F401
-    except ImportError:
-        sys.modules["tomllib"] = types.ModuleType("tomllib")
-        stand_in = True
-    try:
-        spec = importlib.util.spec_from_file_location("sc", os.path.join(here, "..", "..", "sami-checks", "sc.py"))
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-    finally:
-        if stand_in:
-            del sys.modules["tomllib"]
+    gvisor-run.sh), loaded from that file as it is."""
+    spec = importlib.util.spec_from_file_location("sc", os.path.join(here, "..", "..", "sami-checks", "sc.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
     return mod
 
 
