@@ -10,11 +10,13 @@
 import { afterEach, describe, expect, it, setDefaultTimeout } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { gzipSync } from "node:zlib";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createSessionManager } from "@oh-my-pi/pi-coding-agent/main";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
+import { getArchivedSessionsDir } from "@oh-my-pi/pi-coding-agent/session/session-archive";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	defaultSessionStorage,
@@ -25,7 +27,7 @@ import {
 	SessionStoreUnleasedError,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
-import { getConfigRootDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { getAgentDir, getConfigRootDir, getSessionsDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { RedisClient, SQL } from "bun";
 import { transcript } from "./sql-session-lease-fixture";
 
@@ -694,5 +696,114 @@ describe.skipIf(!REDIS_URL)("a fork of a session resumed with the opt-in", () =>
 		expect(manager.getSessionId()).not.toBe(id);
 
 		await expect(manager.setSessionFile(file, { entryPoint: true })).rejects.toThrow(refusal(id));
+	});
+});
+
+/**
+ * A session `gc --archive` packed into this case's own agent dir: its gzip in the archive, under the name the live
+ * transcript had, and the transcript the store keeps at the live path a restore publishes it back to. `storedId`
+ * puts another session at that path in the store instead.
+ */
+async function archivedSession(storage: SessionStorage, dir: TempDir, storedId?: string) {
+	setAgentDir(dir.join("agent"));
+	cleanups.push(() => setAgentDir(path.join(getConfigRootDir(), "agent")));
+	const id = Bun.randomUUIDv7();
+	const name = `2026-11-17T00-00-00-000Z_${id}.jsonl`;
+	const live = path.join(getSessionsDir(getAgentDir()), "--project--", name);
+	const archive = path.join(getArchivedSessionsDir(getAgentDir()), "--project--", `${name}.gz`);
+	fs.mkdirSync(path.dirname(archive), { recursive: true });
+	fs.writeFileSync(archive, gzipSync(transcript(id, "archived", dir.path())));
+	const storedText = transcript(storedId ?? id, "stored", dir.path());
+	storage.ensureDirSync(path.dirname(live));
+	await storage.writeText(live, storedText);
+	await storage.drain();
+	return { id, live, archive, storedText };
+}
+
+/** The archived session's copies on disk: the gzip, and the transcript a restore publishes. */
+function onDisk(archived: { live: string; archive: string }): { archived: boolean; live: boolean } {
+	return { archived: fs.existsSync(archived.archive), live: fs.existsSync(archived.live) };
+}
+
+describe.skipIf(!REDIS_URL)("a switch to a gc --archive copy on a store that takes no ownership lease", () => {
+	/** A live agent loop on a session of its own, to switch from. */
+	async function switcher(storage: SessionStorage, dir: TempDir) {
+		const manager = SessionManager.create(dir.path(), dir.join("sessions"), storage);
+		cleanups.push(() => manager.close());
+		const session = await agentOn(manager, dir.path());
+		await appendTurn(manager);
+		return { manager, session, mine: { id: manager.getSessionId(), file: manager.getSessionFile() } };
+	}
+
+	for (const optIn of ["without an opt-in", "with another session's opt-in"] as const) {
+		it(`is refused ${optIn} before the restore moves either copy`, async () => {
+			const dir = scratch();
+			const storage = await sharedStore();
+			const archived = await archivedSession(storage, dir);
+			const { manager, session, mine } = await switcher(storage, dir);
+			const allowUnleasedResume = optIn === "without an opt-in" ? undefined : Bun.randomUUIDv7();
+
+			await expect(
+				session.switchSession(archived.archive, { allowUnleasedResume, keepModel: true }),
+			).rejects.toThrow(refusal(archived.id));
+			expect(onDisk(archived)).toEqual({ archived: true, live: false });
+			expect({ id: manager.getSessionId(), file: manager.getSessionFile() }).toEqual(mine);
+			expect(await storage.readText(archived.live)).toBe(archived.storedText);
+		});
+	}
+
+	it("is refused before the restore when the store holds another session at the live path", async () => {
+		// The opt-in names the archived session, but the load reads the store at the live path, and the store
+		// holds another session there: that one is judged before the restore too.
+		const dir = scratch();
+		const storage = await sharedStore();
+		const other = Bun.randomUUIDv7();
+		const archived = await archivedSession(storage, dir, other);
+		const { manager, session, mine } = await switcher(storage, dir);
+
+		await expect(
+			session.switchSession(archived.archive, { allowUnleasedResume: archived.id, keepModel: true }),
+		).rejects.toThrow(refusal(other));
+		expect(onDisk(archived)).toEqual({ archived: true, live: false });
+		expect({ id: manager.getSessionId(), file: manager.getSessionFile() }).toEqual(mine);
+	});
+
+	it("restores and opens the archived session with the opt-in for it", async () => {
+		// The control: the same switch with the opt-in restores, so the refusals above are about the opt-in.
+		const dir = scratch();
+		const storage = await sharedStore();
+		const archived = await archivedSession(storage, dir);
+		const { manager, session } = await switcher(storage, dir);
+
+		expect(await session.switchSession(archived.archive, { allowUnleasedResume: archived.id, keepModel: true })).toBe(
+			true,
+		);
+		expect(manager.getSessionId()).toBe(archived.id);
+		expect(onDisk(archived)).toEqual({ archived: false, live: true });
+	});
+
+	it("the command line's resume of the archive path moves neither copy without the opt-in", async () => {
+		// A guard: the command resolves the path in the configured store, which holds no `.gz` key, so it stops
+		// before any restore.
+		const dir = scratch();
+		const storage = await sharedStore();
+		const archived = await archivedSession(storage, dir);
+		const storageBefore = defaultSessionStorage();
+		cleanups.push(() => setDefaultSessionStorage(storageBefore));
+		setDefaultSessionStorage(storage);
+		const settings = Settings.isolated({ "marketplace.autoUpdate": "off", "compaction.enabled": false });
+		const parsed = parseArgs(["--resume", archived.archive, "--session-dir", path.dirname(archived.live)]);
+		const opened = await createSessionManager(parsed, dir.path(), settings, async () => "keep", {
+			deferTransferChecks: true,
+		}).then(
+			manager => {
+				cleanups.push(() => manager?.close());
+				return manager?.getSessionId();
+			},
+			() => undefined,
+		);
+
+		expect(opened).toBeUndefined();
+		expect(onDisk(archived)).toEqual({ archived: true, live: false });
 	});
 });
