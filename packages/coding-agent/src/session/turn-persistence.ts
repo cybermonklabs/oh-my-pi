@@ -18,7 +18,6 @@
  * `AgentSession`.
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { isReplyOutsideRuns } from "./messages";
 import type { SessionEntry } from "./session-entries";
@@ -75,24 +74,6 @@ export function sessionMessagePersistenceKey(message: AgentMessage): string | un
  */
 export function stampedPersistenceKey(key: string, message: AgentMessage): string {
 	return isReplyOutsideRuns(message) ? `${key}\0outside` : key;
-}
-
-/**
- * Whether two assistant messages are the same reply: the same object, or the same {@link sessionMessagePersistenceKey},
- * read from fields stamped on the reply when it was made and stored with it, which every copy of it keeps. The session
- * hands a stored reply back as a copy often: every model-context rebuild (a tree navigation's, a reload's, a dropped
- * turn's) copies a failed or cut-off reply and carries the message before a dropped turn as a copy, a context read back
- * from the session file (a reload, a resume) holds new objects throughout, and a dropped turn's branch copies every
- * later row under a new entry id. Object identity survives none of them and the entry id not the last; a reply read
- * back from the file knows no entry id at all unless it failed or was cut off (`kPersistedSessionEntryId`). The content
- * is not compared: a rebuilt context unmasks the secrets the live reply carries masked. A message with no timestamp has
- * no key to tell it by, so only the object says it is the same. Two replies the key cannot tell apart (one model, one
- * millisecond, no response id, one stop reason) read as one.
- */
-export function isSameReply(left: AssistantMessage, right: AssistantMessage): boolean {
-	if (left === right) return true;
-	if (typeof left.timestamp !== "number" || typeof right.timestamp !== "number") return false;
-	return sessionMessagePersistenceKey(left) === sessionMessagePersistenceKey(right);
 }
 
 /**

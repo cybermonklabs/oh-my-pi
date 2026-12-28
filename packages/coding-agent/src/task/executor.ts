@@ -2482,7 +2482,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	 * with: a tree navigation, a context rebuild or a reload during this run makes any of them the session's
 	 * newest run reply again, an older one or one on another branch as readily as the last, and hands it
 	 * back as a copy. So each is kept by its object and by the identity stored with it
-	 * ({@link sessionMessagePersistenceKey}, what `isSameReply` compares), from the transcript and from
+	 * ({@link sessionMessagePersistenceKey}, which every copy of it keeps), from the transcript and from
 	 * every branch of the session's tree, and whether a terminal failure was retained in front of them.
 	 *
 	 * Then every reply of a run this monitor does not serve ({@link RunMonitorArgs.ownsRun}), as it ends: a
@@ -2507,7 +2507,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	const refuseReply = (message: AgentMessage | undefined): void => {
 		if (message?.role !== "assistant") return;
 		refusedReplies.add(message);
-		// As `isSameReply` reads it: a reply with no timestamp has no stored identity, only its object.
+		// A reply with no timestamp has no stored identity, only its object.
 		if (typeof message.timestamp !== "number") return;
 		const key = sessionMessagePersistenceKey(message);
 		if (key !== undefined) refusedReplyKeys.add(key);

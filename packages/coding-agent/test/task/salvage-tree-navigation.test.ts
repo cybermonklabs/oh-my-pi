@@ -39,7 +39,7 @@ const baseAgent: AgentDefinition = {
 	source: "bundled",
 };
 
-/** Each reply its own millisecond: no two replies share the identity a reply is told apart by (`isSameReply`). */
+/** Each reply its own millisecond: no two replies share the identity a reply is told apart by (`sessionMessagePersistenceKey`). */
 let replyClock = Date.now();
 
 /** A reply of `session`'s model, as an earlier task's run ended with it. */

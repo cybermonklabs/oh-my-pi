@@ -26,7 +26,7 @@
  * salvage read's `runsOnly` argument by the row whose newest reply came from outside the agent's
  * runs; the boundary by the silent-drive rows, also once a rebuilt context hands the reply the drive
  * began with back as a copy, which the boundary refuses by the identity stored with the reply
- * (`isSameReply`), never by the object. The boundary refuses every reply the session held when the
+ * (`sessionMessagePersistenceKey`), never by the object. The boundary refuses every reply the session held when the
  * drive began, not only that one: the rows whose prompt navigates the tree bound it for an earlier
  * task's reply on the drive's branch and on another branch, and the rows whose session could not list
  * its replies at the start (read from the newest compaction on, or switched to another session file)
@@ -105,7 +105,7 @@ function retryFailure(errorMessage: string): RetryFailure {
 	return { error: assistantMessage({ stopReason: "error", errorMessage }), order: { run: 1, ordinal: 1 } };
 }
 
-/** Each reply's own millisecond: no two replies share the key a reply's identity is read from (`isSameReply`). */
+/** Each reply's own millisecond: no two replies share the key a reply's identity is read from (`sessionMessagePersistenceKey`). */
 let replyClock = Date.now();
 
 function assistantMessage(fields: Partial<AssistantMessage> & Pick<AssistantMessage, "stopReason">): AssistantMessage {
@@ -968,7 +968,7 @@ describe("subagent drive result ownership", () => {
 	for (const keys of ["share", "do not share"] as const) {
 		it(`salvages ${keys === "share" ? "neither of two replies from different drives that share" : "its own cut-off reply when it does not share"} the persistence key of the reply it began with`, async () => {
 			// The boundary tells the reply the drive began with from a later one by the persistence key stored
-			// with each (`isSameReply`), because a rebuilt context hands the stored reply back as a copy. Two
+			// with each (`sessionMessagePersistenceKey`), because a rebuilt context hands the stored reply back as a copy. Two
 			// different replies can share that key: one millisecond, one provider and model, one stop reason,
 			// and no response id. Then nothing tells whose the newest one is, and the salvage takes neither:
 			// the drive reports no last activity, as it does for a drive that left no reply. A collision must
