@@ -274,14 +274,20 @@ describe.skipIf(!POSTGRES)("a pooler that ends a session's logins with client_lo
 			const manager = await SessionManager.open(file, sessionsDir(db), storage, { suppressBreadcrumb: true });
 			const notices: SessionPersistenceNotice[] = [];
 			manager.onPersistenceNotice(notice => notices.push(notice));
+			const refusal = "PostgresError: client_login_timeout";
+			// A read that needs a login shows that the pool has given up every ended connection.
+			const refuseLogins = async (): Promise<void> => {
+				proxy.refuseLogins("client_login_timeout");
+				await until(async () => (await settled(storage.readText(file))) === refusal, 5000);
+			};
 
-			proxy.refuseLogins("client_login_timeout");
+			await refuseLogins();
 			manager.appendMessage(userTurn("claimed first"));
 			const claim = await settled(manager.flush());
 			proxy.refuseLogins(undefined);
 			await storedAgain(manager);
 
-			proxy.refuseLogins("client_login_timeout");
+			await refuseLogins();
 			manager.appendMessage(userTurn("appended"));
 			const append = await settled(manager.flush());
 			const readBack = await settled(manager.flush());
@@ -291,7 +297,6 @@ describe.skipIf(!POSTGRES)("a pooler that ends a session's logins with client_lo
 			proxy.refuseLogins(undefined);
 			await storedAgain(manager);
 
-			const refusal = "PostgresError: client_login_timeout";
 			expect({
 				claim,
 				append,

@@ -724,11 +724,8 @@ export class TcpProxy {
 			port: 0,
 			socket: {
 				open: client => {
-					if (this.#loginRefusal) {
-						this.loginsRefused++;
-						client.end(this.#loginRefusal);
-						return;
-					}
+					// Answered once its login arrives: an end before that can reset the connection and lose the refusal.
+					if (this.#loginRefusal) return;
 					const pair: ProxyPair = {
 						toUpstream: { socket: undefined, pending: [] },
 						toClient: { socket: client, pending: [] },
@@ -766,7 +763,11 @@ export class TcpProxy {
 					);
 				},
 				data: (client, data) => {
-					if (!client.data) return;
+					if (!client.data) {
+						if (this.#loginRefusal) this.loginsRefused++;
+						client.end(this.#loginRefusal);
+						return;
+					}
 					const side = client.data.toUpstream;
 					client.data.wire?.fromClient(new Uint8Array(data));
 					side.pending.push(new Uint8Array(data));
@@ -823,7 +824,8 @@ export class TcpProxy {
 
 	/**
 	 * End every connection and answer each new one as PgBouncer refuses a login: a FATAL error of its own, SQLSTATE
-	 * 08P01 with `text`, and the end of the connection. With no `text`, logins pass again.
+	 * 08P01 with `text`, and the end of the connection. With no `text`, logins pass again. A client learns of the end of
+	 * its connections only later: until then a statement can still go out on one and fail with "Connection closed".
 	 */
 	refuseLogins(text: string | undefined): void {
 		if (text === undefined) {
