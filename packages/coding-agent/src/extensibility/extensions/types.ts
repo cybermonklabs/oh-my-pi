@@ -2763,7 +2763,9 @@ export interface Extension {
 	resolvedPath: string;
 	/**
 	 * SHA-256 of the entry module's exact bytes: the ones the import read and ran. Kept when a prepared factory is
-	 * rebound. Imported modules are not covered; a change there needs a registration's `version` raised.
+	 * rebound in the thread that imported it; another thread imports the module again and binds it under the hash of
+	 * the bytes that import ran. Imported modules are not covered; a change there needs a registration's `version`
+	 * raised.
 	 */
 	moduleHash?: string;
 	/** Reducers declared by this factory, used to admit its open-time hooks before any runs. */

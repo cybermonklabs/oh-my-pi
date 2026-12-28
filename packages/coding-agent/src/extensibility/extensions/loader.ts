@@ -629,6 +629,42 @@ export async function importExtensionModule(
 	}
 }
 
+/**
+ * Factories that import their module in the thread that binds them, by the import each runs: a prepared extension
+ * another thread sent carries one (see {@link factoryImportedOnBind}).
+ */
+const importsOnBind = new WeakMap<ExtensionFactory, () => Promise<PreparedExtension>>();
+
+/**
+ * A factory that imports its module through `load` in the thread that binds it. A binding runs the factory that import
+ * gives under the hash of the bytes that import ran, not the hash the sending thread prepared: when the file changed
+ * in between, no record built under the old hash is read for the new code.
+ */
+export function factoryImportedOnBind(load: () => Promise<PreparedExtension>): ExtensionFactory {
+	const factory: ExtensionFactory = async api => {
+		const imported = await load();
+		if (!imported.factory) throw new Error(imported.error ?? `Extension ${imported.resolvedPath} exports no factory`);
+		await imported.factory(api);
+	};
+	importsOnBind.set(factory, load);
+	return factory;
+}
+
+/** What `prepared`, whose factory is `factory`, binds as: itself, or for a factory imported on bind, its import. */
+async function importOnBind(prepared: PreparedExtension, factory: ExtensionFactory): Promise<PreparedExtension> {
+	const load = importsOnBind.get(factory);
+	if (!load) return prepared;
+	const imported = await load();
+	if (imported.factory && imported.moduleHash !== prepared.moduleHash) {
+		logger.warn("Extension changed after another thread prepared it; bound under the hash of the bytes it ran", {
+			path: prepared.resolvedPath,
+			preparedHash: prepared.moduleHash,
+			runHash: imported.moduleHash,
+		});
+	}
+	return imported;
+}
+
 async function bindExtension(
 	extensionPath: string,
 	imported: PreparedExtension,
@@ -636,13 +672,18 @@ async function bindExtension(
 	eventBus: EventBus,
 	runtime: IExtensionRuntime,
 ): Promise<{ extension: Extension | null; error: string | null }> {
-	const factory = imported.factory;
-	if (imported.error !== null || factory === null) {
+	const preparedFactory = imported.factory;
+	if (imported.error !== null || preparedFactory === null) {
 		return { extension: null, error: imported.error };
 	}
 	try {
+		const bound = await importOnBind(imported, preparedFactory);
+		const factory = bound.factory;
+		if (factory === null) {
+			return { extension: null, error: bound.error ?? `Extension ${imported.resolvedPath} exports no factory` };
+		}
 		const extension = createExtension(extensionPath, imported.resolvedPath);
-		extension.moduleHash = imported.moduleHash;
+		extension.moduleHash = bound.moduleHash;
 		// A host's inline factory has no module path: a child session rebinds it at `inline` scope, under the owner
 		// that factory already has.
 		const owner = imported.scope === "inline" ? inlineReducerOwner(factory, extensionPath) : imported.resolvedPath;
