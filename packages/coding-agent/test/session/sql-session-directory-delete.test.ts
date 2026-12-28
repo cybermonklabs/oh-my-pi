@@ -4,6 +4,7 @@ import { SessionWriteConflictError } from "@oh-my-pi/pi-coding-agent/session/ses
 import type {
 	SqlSessionStorage,
 	SqlSessionStorageClient,
+	SqlSessionStorageResult,
 	SqlSessionStorageTransaction,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import {
@@ -689,22 +690,96 @@ for (const share of [95, 99]) {
 // over a store whose tables hold hundreds of rows, most of them under the deleted directory. Each statement that takes
 // row locks (a DELETE, an UPDATE, a locking read) is EXPLAINed on its own connection, in its transaction, just before
 // it runs, and must read every table by a key: a scan of the table (ALL) or of a whole key (index), or a read with no
-// key, locks rows outside the directory until the delete commits. The rows above each guard one statement; this one
-// guards the statements nobody listed. Before it, the delete of the spend rows (`DELETE FROM <table>_spend WHERE path
-// IN (…)`) was planned as ALL on MySQL 8.4 and MariaDB 11.8.
+// key, locks rows outside the directory until the delete commits. A key alone is not enough: a range of a key can be
+// as broad as the table, so the connection's handler counters around the statement's run must show it stepped through
+// no more index rows than it took, plus one step past each key or range it was given and a few rows a range shares
+// with the directory's siblings. A statement is classified by its own words, whatever comments it starts or ends with,
+// and a statement the audit cannot classify fails it. The rows above each guard one statement; this one guards the
+// statements nobody listed. Before it, the delete of the spend rows (`DELETE FROM <table>_spend WHERE path IN (…)`)
+// was planned as ALL on MySQL 8.4 and MariaDB 11.8.
 
-/** A statement the store sent, and the plan EXPLAIN gave it just before it ran when it takes row locks. */
+/**
+ * A statement the store sent, and how the audit classified it ({@link statementKind}). One that takes row locks also
+ * has the plan EXPLAIN gave it just before it ran and, from its connection's handler counters around its run, the
+ * index rows it stepped through after positioning on each key or range (`steps`: Handler_read_next and
+ * Handler_read_prev) and the rows it took (`taken`: the rows a DELETE or an UPDATE changed, Handler_delete and
+ * Handler_update, or the rows a locking read returned).
+ */
 interface AuditedStatement extends SentStatement {
+	kind: StatementKind;
 	plan?: Array<Record<string, unknown>>;
+	steps?: number;
+	taken?: number;
 }
 
-/** A statement that takes row locks on MySQL or MariaDB: a DELETE, an UPDATE or a locking read. */
-const TAKES_ROW_LOCKS = /^(?:DELETE|UPDATE)\b|\b(?:FOR UPDATE|FOR SHARE|LOCK IN SHARE MODE)(?: NOWAIT| SKIP LOCKED)?$/i;
+/**
+ * What a statement does with row locks on MySQL and MariaDB: `locks` rows it reads (a DELETE, an UPDATE, a locking
+ * read), takes `none` beyond the keys it names (a plain read, an INSERT of values, a session or transaction statement),
+ * or is `unclassified`: the audit cannot tell (an INSERT from a SELECT, a CTE, MariaDB's `SET STATEMENT … FOR`).
+ */
+type StatementKind = "locks" | "none" | "unclassified";
+
+/** A plain comment at a statement's start: `/* … *\/`, or `-- …` or `# …` to the end of its line; or whitespace. */
+const LEADING_COMMENT = /^(?:\s+|\/\*(?:(?!\*\/)[\s\S])*\*\/|(?:--(?=\s|$)|#)[^\n]*)/;
+/** A plain comment at a statement's end, as {@link LEADING_COMMENT}. */
+const TRAILING_COMMENT = /(?:\s+|\/\*(?:(?!\*\/)[\s\S])*\*\/|(?:--(?=\s|$)|#)[^\n]*)$/;
+
+/**
+ * `query`'s own words: an executable comment (`/*! … *\/`, MariaDB's `/*M! … *\/`) gives the text a server runs, and
+ * the plain comments and whitespace at its start and end are dropped, as many as there are.
+ */
+function statementWords(query: string): string {
+	let words = query.replace(/\/\*M?!(?:\d{5,6})?((?:(?!\*\/)[\s\S])*)\*\//g, " $1 ");
+	for (let found = LEADING_COMMENT.exec(words); found?.[0]; found = LEADING_COMMENT.exec(words))
+		words = words.slice(found[0].length);
+	for (let found = TRAILING_COMMENT.exec(words); found?.[0]; found = TRAILING_COMMENT.exec(words))
+		words = words.slice(0, found.index);
+	return words;
+}
+
+/** A locking read's clause at a statement's end. */
+const LOCKING_CLAUSE = /\b(?:FOR\s+UPDATE|FOR\s+SHARE|LOCK\s+IN\s+SHARE\s+MODE)(?:\s+(?:NOWAIT|SKIP\s+LOCKED))?$/i;
+
+/**
+ * How {@link audited} classifies `query`, by its own words ({@link statementWords}). A `#` or `--` inside a quoted
+ * literal reads as a comment to {@link statementWords}, so a locking clause at the end of the text as sent counts too.
+ */
+function statementKind(query: string): StatementKind {
+	const words = statementWords(query);
+	if (/^SET\s+STATEMENT\b/i.test(words)) return "unclassified";
+	if (/^(?:DELETE|UPDATE)\b/i.test(words)) return "locks";
+	if (LOCKING_CLAUSE.test(words) || LOCKING_CLAUSE.test(query.trim())) return "locks";
+	if (/^(?:SELECT|SHOW|SET|START\s+TRANSACTION|BEGIN|COMMIT|ROLLBACK)\b/i.test(words)) return "none";
+	if (/^(?:INSERT|REPLACE)\b/i.test(words) && !/\bSELECT\b/i.test(words)) return "none";
+	return "unclassified";
+}
+
+/** The handler counters the audit reads around a locking statement's run, on the statement's own connection. */
+const HANDLER_COUNTERS = ["Handler_read_next", "Handler_read_prev", "Handler_delete", "Handler_update"] as const;
+type HandlerCounts = Record<(typeof HANDLER_COUNTERS)[number], number>;
+
+/** `executor`'s connection's {@link HANDLER_COUNTERS}; an absent or non-numeric one is UNKNOWN, never zero. */
+async function handlerCounts(executor: SqlSessionStorageTransaction): Promise<HandlerCounts> {
+	const names = HANDLER_COUNTERS.map(name => `'${name}'`).join(", ");
+	const rows = (await executor.unsafe(`SHOW SESSION STATUS WHERE Variable_name IN (${names})`)) as Array<
+		Record<string, unknown>
+	>;
+	const found = new Map(rows.map(row => [String(row.Variable_name), Number(row.Value)]));
+	const counts = {} as HandlerCounts;
+	for (const name of HANDLER_COUNTERS) {
+		const value = found.get(name);
+		if (value === undefined || !Number.isFinite(value)) throw new Error(`UNKNOWN: the server reports no ${name}`);
+		counts[name] = value;
+	}
+	return counts;
+}
 
 /**
  * `client`, which, while `on()`, records every statement the store sends through it (alone, in a transaction, or on a
- * reserved connection) into `into`, EXPLAINs each one that takes row locks on the same connection just before it
- * runs, and records each transaction's isolation level into `levels`.
+ * reserved connection) into `into`, with its {@link statementKind}; EXPLAINs each one that takes row locks on the same
+ * connection just before it runs and reads that connection's handler counters around its run, one such statement at a
+ * time on a connection (a statement sent alone, which may go to any connection of the pool, runs with its EXPLAIN and
+ * counters in one transaction of its own); and records each transaction's isolation level into `levels`.
  */
 function audited(
 	client: SqlSessionStorageClient,
@@ -712,20 +787,49 @@ function audited(
 	levels: string[],
 	on: () => boolean,
 ): SqlSessionStorageClient {
-	const exec = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
-		async unsafe(query, values) {
-			if (on()) {
-				const sent: AuditedStatement = { sql: query, values: [...(values ?? [])] };
-				if (TAKES_ROW_LOCKS.test(query.trim()))
-					sent.plan = (await executor.unsafe(`EXPLAIN ${query}`, values)) as AuditedStatement["plan"];
+	const measured = async (
+		executor: SqlSessionStorageTransaction,
+		sent: AuditedStatement,
+		query: string,
+		values: unknown[] | undefined,
+	): Promise<SqlSessionStorageResult> => {
+		sent.plan = (await executor.unsafe(`EXPLAIN ${query}`, values)) as AuditedStatement["plan"];
+		const before = await handlerCounts(executor);
+		const result = await executor.unsafe(query, values);
+		const after = await handlerCounts(executor);
+		const delta = (name: keyof HandlerCounts): number => after[name] - before[name];
+		sent.steps = delta("Handler_read_next") + delta("Handler_read_prev");
+		sent.taken = /^(?:DELETE|UPDATE)\b/i.test(statementWords(query))
+			? delta("Handler_delete") + delta("Handler_update")
+			: result.length;
+		return result;
+	};
+	const exec = (executor: SqlSessionStorageTransaction, alone = false): SqlSessionStorageTransaction => {
+		// The locking statements measured on this connection, one at a time, so no other's counts land in a window.
+		let measuring: Promise<unknown> = Promise.resolve();
+		return {
+			async unsafe(query, values) {
+				if (!on()) return executor.unsafe(query, values);
+				const sent: AuditedStatement = { sql: query, values: [...(values ?? [])], kind: statementKind(query) };
 				into.push(sent);
-			}
-			return executor.unsafe(query, values);
-		},
-	});
+				if (sent.kind !== "locks") return executor.unsafe(query, values);
+				if (!alone) {
+					const run = measuring.then(() => measured(executor, sent, query, values));
+					measuring = run.catch(() => undefined);
+					return run;
+				}
+				let result: SqlSessionStorageResult | undefined;
+				await client.transaction(async transaction => {
+					result = await measured(transaction, sent, query, values);
+				});
+				if (!result) throw new Error("the audited statement's transaction returned no result");
+				return result;
+			},
+		};
+	};
 	return {
 		options: client.options,
-		unsafe: (query, values) => exec(client).unsafe(query, values),
+		unsafe: (query, values) => exec(client, true).unsafe(query, values),
 		transaction: callback =>
 			client.transaction(async transaction => {
 				if (on()) {
@@ -737,7 +841,7 @@ function audited(
 				return callback(exec(transaction));
 			}),
 		end: () => client.end?.() ?? Promise.resolve(),
-		...reserveWrapped(client, exec),
+		...reserveWrapped(client, connection => exec(connection)),
 	};
 }
 
@@ -745,12 +849,20 @@ function audited(
 const AROUND = ["/outer/left.jsonl", "/z/right.jsonl"];
 /** 399 more session rows under the directory, each with a part, a spend row, a reference and an id row. */
 const BULK = Array.from({ length: 399 }, (_, index) => `${STEM}/bulk/${String(index).padStart(4, "0")}.jsonl`);
+/**
+ * 48 session rows outside the directory, each with a part, a spend row, a reference and an id row: 24 sort before it
+ * and 24 after, three times {@link STEP_SLACK} on each side, so a range of the directory's that runs past it on either
+ * side steps through more index rows than the audit allows.
+ */
+const FAR = ["/outer/far", "/z/far"].flatMap(head =>
+	Array.from({ length: 24 }, (_, index) => `${head}/${String(index).padStart(4, "0")}.jsonl`),
+);
 
 /**
  * Fill `store` for a directory delete of {@link FILE}: the session, {@link UNDER}, {@link BESIDE} and {@link AROUND}
- * written through the store with a reference to one blob, {@link BULK} and a staged part under the directory inserted
- * beside them, a spend row for every session row, and fresh statistics on every table. Returns the paths outside the
- * directory, which the delete keeps.
+ * written through the store with a reference to one blob, {@link BULK} and a staged part under the directory and
+ * {@link FAR} outside it inserted beside them, a spend row for every session row, and fresh statistics on every table.
+ * Returns the paths outside the directory, which the delete keeps.
  */
 async function fillDirectory(db: LeaseDb, store: SqlSessionStorage): Promise<string[]> {
 	const image = Buffer.alloc(2048, 9);
@@ -761,9 +873,10 @@ async function fillDirectory(db: LeaseDb, store: SqlSessionStorage): Promise<str
 		await store.writeText(file, transcript(ID, `blob:sha256:${hash}`));
 	await store.drain();
 	const insert = async (relation: string, columns: string, row: (path: string, index: number) => unknown[]) => {
-		const width = row(BULK[0] ?? "", 0).length;
-		for (let start = 0; start < BULK.length; start += 100) {
-			const batch = BULK.slice(start, start + 100);
+		const inserted = [...BULK, ...FAR];
+		const width = row(inserted[0] ?? "", 0).length;
+		for (let start = 0; start < inserted.length; start += 100) {
+			const batch = inserted.slice(start, start + 100);
 			const tuples = batch.map(
 				(_, index) =>
 					`(${Array.from({ length: width }, (_, column) => `@${index * width + column + 1}`).join(", ")})`,
@@ -777,14 +890,14 @@ async function fillDirectory(db: LeaseDb, store: SqlSessionStorage): Promise<str
 	await insert(db.table, "path, content, mtime_ms, byte_len", path => [path, "", 0, 0]);
 	await insert(`${db.table}_parts`, "path, start_offset, content", path => [path, 0, ""]);
 	await insert(`${db.table}_refs`, "path, sha256", path => [path, hash]);
-	await insert(`${db.table}_ids`, "path, session_id", (_, index) => [
-		BULK[index],
+	await insert(`${db.table}_ids`, "path, session_id", (path, index) => [
+		path,
 		`01a1f600-0000-7000-8000-${String(index).padStart(12, "0")}`,
 	]);
 	await db.sql(`INSERT INTO ${db.table}_parts (path, start_offset, content) VALUES (@1, 0, 'staged')`, [
 		`${STEM}/Unpublished.jsonl#staging-1796462400000-dead`,
 	]);
-	const spendRows = [...BULK, FILE, ...UNDER, ...BESIDE, ...AROUND];
+	const spendRows = [...BULK, ...FAR, FILE, ...UNDER, ...BESIDE, ...AROUND];
 	for (let start = 0; start < spendRows.length; start += 100) {
 		const batch = spendRows.slice(start, start + 100);
 		await db.sql(
@@ -793,7 +906,7 @@ async function fillDirectory(db: LeaseDb, store: SqlSessionStorage): Promise<str
 		);
 	}
 	for (const suffix of ["", "_parts", "_refs", "_ids", "_spend"]) await db.sql(`ANALYZE TABLE ${db.table}${suffix}`);
-	return [...BESIDE, ...AROUND].sort();
+	return [...BESIDE, ...AROUND, ...FAR].sort();
 }
 
 /** The statements of `audited` whose plan reads a table by a scan (ALL), a scan of a whole key (index) or no key. */
@@ -806,6 +919,34 @@ function scanningStatements(audited: readonly AuditedStatement[]): string[] {
 			({ sql, plan }) =>
 				`${sql.slice(0, 100)} :: ${plan?.map(row => `${row.table}:${row.type}:${row.key}`).join(" ")}`,
 		);
+}
+
+/**
+ * Index rows a locking statement may step through beyond the rows it takes and one step past each key or range it was
+ * given: the rows a range of the directory shares with its siblings (the session's own file, `<dir> b.jsonl` and
+ * `<dir>-x/…` sort between `@stem` and `@dir_end`), three here. A range that runs past the directory steps through
+ * {@link FAR}'s rows too, and a broad range of a key through hundreds.
+ */
+const STEP_SLACK = 8;
+
+/**
+ * The locking statements of `audited` that stepped through more index rows than they took, plus one per value they
+ * were given (a key, or a bound of a range, each of which may cost a step past its last row), plus {@link STEP_SLACK}:
+ * a range of a key that reads far more of the table than the statement's batch, which a plan's type and key alone do
+ * not show. Each with its steps, the rows it took and its values.
+ */
+function overreadStatements(audited: readonly AuditedStatement[]): string[] {
+	return audited
+		.filter(({ steps, taken, values }) => steps === undefined || steps > (taken ?? 0) + values.length + STEP_SLACK)
+		.map(
+			({ sql, steps, taken, values }) =>
+				`${sql.slice(0, 100)} :: steps ${steps}, taken ${taken}, values ${values.length}`,
+		);
+}
+
+/** The statements of `audited` the audit could not classify ({@link statementKind}). */
+function unclassifiedStatements(audited: readonly AuditedStatement[]): string[] {
+	return audited.filter(({ kind }) => kind === "unclassified").map(({ sql }) => sql.slice(0, 100));
 }
 
 for (const isolation of ["READ COMMITTED", "REPEATABLE READ"] as const) {
@@ -829,7 +970,7 @@ for (const isolation of ["READ COMMITTED", "REPEATABLE READ"] as const) {
 				await store.deleteSessionWithArtifacts(FILE);
 				await store.drain();
 				on = false;
-				const locking = statements.filter(({ plan }) => plan !== undefined);
+				const locking = statements.filter(({ kind }) => kind === "locks");
 				// Each table that held rows under the directory, and whether a locking statement of the delete named it.
 				const tables = Object.fromEntries(
 					["", "_parts", "_refs", "_ids", "_spend"].map(suffix => [
@@ -837,11 +978,22 @@ for (const isolation of ["READ COMMITTED", "REPEATABLE READ"] as const) {
 						locking.some(({ sql }) => new RegExp(`\\b${db.table}${suffix}\\b`).test(sql)),
 					]),
 				);
-				const shapes: Record<string, number> = {};
-				for (const { sql, plan } of locking) {
+				// Each locking statement shape with its plan, how many times it ran, and the most steps and rows taken of a run.
+				const shapes: Record<string, { runs: number; steps: number; taken: number }> = {};
+				for (const { sql, plan, steps, taken } of locking) {
 					const key = `${sql.slice(0, 80)} :: ${plan?.map(row => `${row.table}:${row.type}:${row.key}:${row.rows}`).join(" ")}`;
-					shapes[key] = (shapes[key] ?? 0) + 1;
+					const shape = (shapes[key] ??= { runs: 0, steps: 0, taken: 0 });
+					shape.runs += 1;
+					shape.steps = Math.max(shape.steps, steps ?? Number.NaN);
+					shape.taken = Math.max(shape.taken, taken ?? Number.NaN);
 				}
+				const others: Record<string, number> = {};
+				for (const { sql, kind } of statements.filter(({ kind }) => kind !== "locks")) {
+					const key = `${kind} :: ${sql.slice(0, 60)}`;
+					others[key] = (others[key] ?? 0) + 1;
+				}
+				// The lock of the directory's session rows, which steps through each of them: the counters' own control.
+				const lockSteps = locking.find(({ sql }) => LOCK_UNDER.test(sql))?.steps;
 				console.log(
 					"DIRECTORY_DELETE_STATEMENTS",
 					JSON.stringify({
@@ -849,9 +1001,12 @@ for (const isolation of ["READ COMMITTED", "REPEATABLE READ"] as const) {
 						isolation,
 						captured: statements.length,
 						locking: locking.length,
+						unclassified: unclassifiedStatements(statements).length,
+						lockSteps,
 						levels: [...new Set(levels)],
 						tables,
 						shapes,
+						others,
 					}),
 				);
 				// An empty capture is no pass: the delete sent statements, some taking row locks on each table it cleared.
@@ -859,7 +1014,10 @@ for (const isolation of ["READ COMMITTED", "REPEATABLE READ"] as const) {
 				expect(locking.length).toBeGreaterThan(0);
 				expect(Object.values(tables).every(Boolean)).toBe(true);
 				expect([...new Set(levels)]).toEqual([isolation]);
+				expect(unclassifiedStatements(statements)).toEqual([]);
 				expect(scanningStatements(locking)).toEqual([]);
+				expect(lockSteps).toBeGreaterThanOrEqual(BULK.length);
+				expect(overreadStatements(locking)).toEqual([]);
 				expect((await db.paths()).sort()).toEqual(outside);
 				for (const suffix of ["_parts", "_spend", "_refs", "_ids"]) {
 					const paths = await db.sql(`SELECT DISTINCT path FROM ${db.table}${suffix}`);
@@ -872,6 +1030,116 @@ for (const isolation of ["READ COMMITTED", "REPEATABLE READ"] as const) {
 		60_000,
 	);
 }
+
+// The audit must see what it guards against. Through the audited client of a filled store, each statement below runs
+// in a transaction that is rolled back, and the audit must classify it and judge it as written: a scan behind comments
+// at its start or end, a range of the primary key that steps through the table for one row (its plan's type and key
+// pass), a keyed read of one row (passes), and an INSERT from a SELECT (unclassified).
+it.skipIf(!process.env.OMP_TEST_SQL_MYSQL_URL)(
+	"the statement audit judges commented statements by their own words and bounds the rows a keyed plan steps through, on mysql",
+	async () => {
+		await using db = await openLeaseDb("mysql", process.env.OMP_TEST_SQL_MYSQL_URL ?? "");
+		const statements: AuditedStatement[] = [];
+		const levels: string[] = [];
+		let on = false;
+		const wrapped: { client?: SqlSessionStorageClient } = {};
+		const store = await db.open({
+			claims: false,
+			wrap: inner => {
+				wrapped.client = audited(inner, statements, levels, () => on);
+				return wrapped.client;
+			},
+		});
+		const auditedClient = wrapped.client;
+		if (!auditedClient) throw new Error("the store's client was not audited");
+		await fillDirectory(db, store);
+		const spend = `${db.table}_spend`;
+		const count = async () => Number((await db.sql(`SELECT COUNT(*) AS n FROM ${spend}`))[0]?.n);
+		const before = await count();
+		const forced = `DELETE /*+ INDEX(${spend} PRIMARY) */ /*M! ${spend} */ FROM ${spend} /*M! FORCE INDEX (PRIMARY) */`;
+		const broad = "path >= ? AND REVERSE(path) = REVERSE(?)";
+		const cases = [
+			{
+				what: "a scan behind comments at its start",
+				sql: `/* trace */ -- note\n# more\n  /* two */ DELETE FROM ${spend} WHERE mtime < 0`,
+				values: [],
+				judged: { kind: "locks", scan: true, overread: false },
+			},
+			{
+				what: "a locking scan behind comments at its end",
+				sql: `SELECT path, mtime FROM ${spend} WHERE mtime < 0 FOR UPDATE /* trace */ -- note`,
+				values: [],
+				judged: { kind: "locks", scan: true, overread: false },
+			},
+			{
+				what: "a keyed locking read of one row",
+				sql: `SELECT path, mtime FROM ${spend} WHERE path = ? FOR UPDATE`,
+				values: [AROUND[0]],
+				judged: { kind: "locks", scan: false, overread: false },
+			},
+			{
+				what: "a locking read of a broad range of the primary key, for one row",
+				sql: `SELECT path, mtime FROM ${spend} FORCE INDEX (PRIMARY) WHERE ${broad} FOR UPDATE`,
+				values: ["/", AROUND[0]],
+				judged: { kind: "locks", scan: false, overread: true },
+			},
+			{
+				what: "a DELETE of a broad range of the primary key, of one row",
+				sql: `${forced} WHERE ${broad}`,
+				values: ["/", AROUND[0]],
+				judged: { kind: "locks", scan: false, overread: true },
+			},
+			{
+				what: "an INSERT from a SELECT",
+				sql: `INSERT INTO ${spend} (path, summary, mtime) SELECT CONCAT(path, '~'), summary, mtime FROM ${spend} WHERE mtime < 0`,
+				values: [],
+				judged: { kind: "unclassified", scan: false, overread: false },
+			},
+		];
+		const rollback = new Error("rolled back");
+		const judged: Array<{ what: string; kind?: string; scan: boolean; overread: boolean }> = [];
+		const seen: Array<Record<string, unknown>> = [];
+		on = true;
+		try {
+			for (const { what, sql, values } of cases) {
+				const from = statements.length;
+				await auditedClient
+					.transaction(async transaction => {
+						await transaction.unsafe(sql, values);
+						throw rollback;
+					})
+					.catch(error => {
+						if (error !== rollback) throw error;
+					});
+				const ran = statements.slice(from).filter(statement => statement.sql === sql);
+				const [statement] = ran;
+				judged.push({
+					what,
+					kind: ran.length === 1 ? statement?.kind : `${ran.length} runs`,
+					scan: scanningStatements(ran).length > 0,
+					overread: statement?.kind === "locks" && overreadStatements(ran).length > 0,
+				});
+				seen.push({ what, plan: statement?.plan, steps: statement?.steps, taken: statement?.taken });
+			}
+		} finally {
+			on = false;
+		}
+		console.log("STATEMENT_AUDIT_CONTROLS", JSON.stringify({ server: db.server, seen }));
+		expect(judged).toEqual(cases.map(({ what, judged }) => ({ what, ...judged })));
+		// The broad reads stepped through the table for the one row they took, on a plan of the primary key's range.
+		for (const entry of seen.filter(({ what }) => String(what).includes("broad range"))) {
+			expect((entry.plan as Array<Record<string, unknown>>).map(row => [row.type, row.key])).toEqual([
+				["range", "PRIMARY"],
+			]);
+			expect(entry.taken).toBe(1);
+			expect(entry.steps).toBeGreaterThanOrEqual(BULK.length);
+		}
+		// Every statement was rolled back: the spend rows are all there.
+		expect(before).toBeGreaterThan(BULK.length);
+		expect(await count()).toBe(before);
+	},
+	60_000,
+);
 
 // A directory delete deletes the spend rows of the session rows it locked. Planned as a scan of the spend table, at
 // REPEATABLE READ that DELETE locked every spend row, so a write to any other session's spend row waited until the
