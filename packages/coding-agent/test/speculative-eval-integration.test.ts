@@ -25,7 +25,7 @@ import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 
 const temporaryDirectories: string[] = [];
-const pythonIt = process.env.PI_PYTHON_INTEGRATION === "1" ? it : it.skip;
+const pythonIt = process.env.PI_TEST_PYTHON_INTEGRATION === "1" ? it : it.skip;
 
 afterEach(async () => {
 	vi.restoreAllMocks();
