@@ -21,6 +21,7 @@ import { CURRENT_SESSION_VERSION, type SessionEntry } from "@oh-my-pi/pi-coding-
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { collectUntil } from "../helpers/gc";
 
 const TIMESTAMP = "2026-01-01T00:00:00.000Z";
 
@@ -117,20 +118,6 @@ function refsToBodies(entries: readonly SessionEntry[]): BodyRef[] {
 	return refs;
 }
 
-/**
- * Full collections, each in a later task than the last read, until `done`
- * holds or `rounds` pass: a `WeakRef` keeps its target alive until the task
- * that made or read it ends, and `Bun.sleep(0)` ends the task without waiting
- * for a clock.
- */
-async function collectGarbage(done: () => boolean, rounds = 20): Promise<void> {
-	for (let round = 0; round < rounds && !done(); round++) {
-		await Bun.sleep(0);
-		Bun.gc(true);
-	}
-	await Bun.sleep(0);
-}
-
 function alive(refs: readonly BodyRef[]): string[] {
 	return refs.filter(({ ref }) => ref.deref() !== undefined).map(({ label }) => label);
 }
@@ -208,7 +195,7 @@ describe("bodies of compacted live turns", () => {
 		// The model's recorded requests hold the bodies they sent; a provider keeps none.
 		mock.reset();
 
-		await collectGarbage(() => alive(refs).length === 0);
+		await collectUntil(() => alive(refs).length === 0);
 		expect(alive(refs)).toEqual([]);
 	});
 });

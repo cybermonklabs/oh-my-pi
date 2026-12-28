@@ -165,10 +165,11 @@ export function setRemoteDisposeTimeoutForTests(ms: number | undefined): void {
 
 /**
  * What a worker's end leaves on an agent whose session held a change its storage had not durably taken
- * ({@link RemoteAgentSession.holdsUnsavedChange}), after the subject that names the worker.
+ * ({@link RemoteAgentSession.holdsUnsavedChange}), after the subject that names the worker. The transcript can hold
+ * the change all the same: a stop between a write that lands and the session's word of it leaves that word set.
  */
 export const UNSAVED_CHANGE_LOST =
-	"exited before the session wrote a change it owed its transcript; the change is not confirmed written";
+	"exited before storage confirmed a change the session owed its transcript; the transcript may lack it";
 
 /** Main-side proxy of a worker's publisher (remote-object kind `"agent-session-host"`). */
 export class SessionHostClient {

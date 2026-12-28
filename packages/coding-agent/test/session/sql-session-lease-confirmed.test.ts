@@ -489,9 +489,11 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 	describe.skipIf(!url)(`SqlSessionStorage confirmed claims (${adapter})`, () => {
 		it("confirms a claim only once its statement answered that it holds the lease, and no longer once released", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
-			// A row lease's claim statement, held after it ran and before its transaction commits.
+			// A row lease's claim statement, held after it ran and before its transaction commits. MariaDB bounds the
+			// insert's lock wait with a SET STATEMENT prefix.
 			const claimStatement = new RegExp(
-				`^(?:INSERT INTO (?:"[^"]+"\\.)?${db.leaseTable} |UPDATE (?:"[^"]+"\\.)?${db.leaseTable} SET acquired_at)`,
+				"^(?:(?:SET STATEMENT innodb_lock_wait_timeout = \\d+ FOR )?" +
+					`INSERT INTO (?:"[^"]+"\\.)?${db.leaseTable} |UPDATE (?:"[^"]+"\\.)?${db.leaseTable} SET acquired_at)`,
 			);
 			let gate: GatedClient | undefined;
 			const storage = await db.open({

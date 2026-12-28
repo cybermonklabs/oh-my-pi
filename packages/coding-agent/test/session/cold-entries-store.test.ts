@@ -34,6 +34,8 @@ import {
 	TempDir,
 } from "@oh-my-pi/pi-utils";
 import { coldDirIn, withoutAccountId } from "../helpers/account-id";
+import { collectUntil } from "../helpers/gc";
+import { collectGarbage } from "../helpers/heap-snapshot";
 import { HAS_PROC_FD } from "../helpers/open-descriptors";
 import { DEEP_LEVELS, nestedChain, nestingOf } from "../../../ai/test/helpers/deep-nesting";
 
@@ -214,18 +216,6 @@ function coldStoreDescriptors(dir = COLD_DIR): Map<string, string> {
 		if (target.startsWith(`${dir}${path.sep}`)) found.set(fd, target);
 	}
 	return found;
-}
-
-/**
- * Run full collections until `done` holds, at most `rounds` times. Finalizers
- * run as tasks after a collection, so each round yields one event-loop turn;
- * no clock is involved.
- */
-async function collectGarbage(done: () => boolean, rounds = 20): Promise<void> {
-	for (let round = 0; round < rounds && !done(); round++) {
-		Bun.gc(true);
-		await Bun.sleep(0);
-	}
 }
 
 /** Text longer than a persisted line keeps: a full write cuts it. */
@@ -751,7 +741,7 @@ describe("cold entry store", () => {
 		const clone = original.cloneCurrentSession({ persist: false });
 		original.releaseRetainedEntries();
 		original = undefined;
-		await collectGarbage(() => false, 3);
+		await collectGarbage();
 
 		expect(clone.coldStoreStats().coldEntries).toBe(2);
 		expect(textOf(entry(clone, "u1"))).toBe(`u1 ${BODY}`);
@@ -779,7 +769,7 @@ describe("cold entry store", () => {
 			const [fd, target] = await opened();
 
 			const stillOpen = () => coldStoreDescriptors().get(fd) === target;
-			await collectGarbage(() => !stillOpen());
+			await collectUntil(() => !stillOpen());
 			expect(stillOpen()).toBe(false);
 		},
 	);

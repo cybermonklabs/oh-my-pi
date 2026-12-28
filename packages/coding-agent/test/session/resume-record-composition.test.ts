@@ -118,6 +118,7 @@ import { plainYml } from "../helpers/masker-sources";
 import {
 	classifyFence,
 	droppedKeys,
+	FIXED_STATE_MAX_BYTES,
 	MEMORY_REDUCERS,
 	memoryFenceCause,
 	TOUCHED_AGAIN_REDUCERS,
@@ -441,6 +442,7 @@ const PLUGIN_REDUCERS = [
 	"pi-envoy.stale-asks",
 	"pi-legion.workspace-notices",
 	"pi-legion.trial-journal",
+	"pi-legion.vendor-base-record",
 ];
 const HOUR = 3_600_000;
 /**
@@ -781,6 +783,16 @@ interface PluginCases {
 	invalidStaleAskEntries: number;
 	/** Composed records whose span from the previous record's cut holds an entry of the ledger's kind. */
 	staleAskEntriesOnPreviousRecord: number;
+	/** Vendor base exposures journaled: `pi-legion.vendor-base-record` keeps the key of the branch's newest. */
+	vendorExposures: number;
+	/** Of those, exposures the session journaled before: older ones of the branch, or ones of a branch it left. */
+	vendorExposuresReturned: number;
+	/** Records of the same journal written right after an exposure, which the reducer passes over. */
+	recordsAfterVendorExposure: number;
+	/** Compactions before whose cut the file's newest exposure lies on a branch the session left. */
+	vendorExposuresOffBranch: number;
+	/** Composed records whose span from the previous record's cut holds an exposure. */
+	vendorExposuresOnPreviousRecord: number;
 	/** Delivery ledgers restored from a resume over a record and compared with one restored from every entry. */
 	ledgerRestores: number;
 	/** Frames those ledgers answered only once their omissions loaded every entry. */
@@ -875,6 +887,11 @@ function noPluginCases(): PluginCases {
 		foreignStaleAskLedgers: 0,
 		invalidStaleAskEntries: 0,
 		staleAskEntriesOnPreviousRecord: 0,
+		vendorExposures: 0,
+		vendorExposuresReturned: 0,
+		recordsAfterVendorExposure: 0,
+		vendorExposuresOffBranch: 0,
+		vendorExposuresOnPreviousRecord: 0,
 		ledgerRestores: 0,
 		ledgerFramesWaited: 0,
 		absentFramesWaited: 0,
@@ -1124,6 +1141,8 @@ interface OpenRead {
 	readonly document?: { id: string; query: MemoryTranscriptQuery };
 	/** Compared by the answers of a delivery ledger restored from it, not by the read's own answer. */
 	readonly byLedger?: true;
+	/** The answer by the generator's own account of what it wrote, which the full open must give. */
+	readonly known?: unknown;
 }
 
 /** One run over the generated sessions: memory off or Hindsight on, with what it counts and the writer it uses. */
@@ -1206,9 +1225,12 @@ function onUncappedRecords(
  * already, and a restart at times launches another trial, at times one of more than 16 experiments. One session in
  * eight, by draws of another stream of its own, runs pi-envoy's turn-end stale-ask check: a run that continues its
  * reminder records the session's ledger, at times followed by a ledger of another session id and at times by an entry
- * the ledger's reader refuses. At each compaction and at the head, a delivery ledger restored from a resume over the
- * newest record must answer every frame as one restored from every entry, with a frame no entry names that hits a
- * dropped slice's filter where the omissions are dense.
+ * the ledger's reader refuses. One session in eight, by draws of a third such stream, runs under pi-legion's vendor base
+ * trial: a request journals its exposure where the branch's newest one differs, at times followed by a Task child's
+ * record in the same journal, and half of its branch switches leave the file's newest exposure on the branch they left.
+ * At each compaction and at the head, a delivery ledger restored from a resume over the newest record must answer every
+ * frame as one restored from every entry, with a frame no entry names that hits a dropped slice's filter where the
+ * omissions are dense.
  * Without `plugins` none of these entries is written and no choice is drawn for them.
  * At each compaction every bounded reducer's bound is applied to its state folded from every entry before the cut, and
  * counted where it drops something, and the keys it dropped are kept to count the later entries that touch them again;
@@ -1301,6 +1323,13 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 		// Each `experiments` entry written, by its record's JSON, and each record journaled, by its JSON.
 		const trialJournal: { id: string; text: string }[] = [];
 		const journaledRecords = new Map<string, unknown>();
+		const journalExperiment = (record: unknown): string => {
+			const text = JSON.stringify(record);
+			const id = session.appendCustomEntry("experiments", record);
+			trialJournal.push({ id, text });
+			journaledRecords.set(text, record);
+			return id;
+		};
 		/**
 		 * A launch of the pod's process under a trial, as `readLaunchTrialPrompt` reads it: one arm of each of one or two
 		 * experiments, the reader refusing a second arm of one, and in one launch in ten of 17 to 24 experiments, past the
@@ -1409,6 +1438,51 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 						: { prompted: Object.fromEntries(prompted) },
 				);
 				pluginCases.invalidStaleAskEntries++;
+			}
+		};
+		// The vendor base trial's choices come from another stream of their own, as the trial's do: no session of
+		// `CARD_READS_REGRESSION_SEEDS` runs one either.
+		const vendorNext = seeded(seed + 0x8888_8888);
+		const vendorTrial = plugins ? vendorNext() < 1 / 8 : false;
+		// What a request's decision may give (`TrialExposure` of pi-legion's src/vendor-base-trial.ts), as its record.
+		const vendorExposures = [
+			{ arm: "vendor", status: "applied", version: "1" },
+			{ arm: "vendor", status: "failed", detail: "Error: the vendor base module threw" },
+			{ arm: null, status: "excluded", detail: "another assignee" },
+			{ arm: null, status: "inactive" },
+		].map(exposure => {
+			const live = { experiment: `vendor-base-${seed}`, issueKey: `POD-${seed}`, ...exposure };
+			return { v: 1, live: { ...live, surface: "system_prompt", transform: "vendor-base" } };
+		});
+		let vendorDecision = 0;
+		// Whether no request decides anew before the next compaction.
+		let vendorHeld = false;
+		// Each exposure journaled, by its record's JSON.
+		const vendorJournal: { id: string; text: string }[] = [];
+		const newestExposure = () => {
+			const onBranch = new Set(session.getBranch().map(entry => entry.id));
+			return vendorJournal.findLast(row => onBranch.has(row.id))?.text;
+		};
+		const newestDecision = () => {
+			const text = newestExposure();
+			return vendorExposures.findIndex(record => JSON.stringify(record) === text);
+		};
+		/**
+		 * pi-legion's `journalVendorBase`: the exposure of a request's decision, where the branch's newest one differs. One
+		 * request in five decides anew. After half of the exposures comes the record of a Task child whose lineage is lost.
+		 */
+		const journalVendorBase = () => {
+			if (!vendorHeld && vendorNext() < 0.2) vendorDecision = Math.floor(vendorNext() * vendorExposures.length);
+			const record = vendorExposures[vendorDecision]!;
+			const text = JSON.stringify(record);
+			if (newestExposure() === text) return;
+			if (vendorJournal.some(row => row.text === text)) pluginCases.vendorExposuresReturned++;
+			vendorJournal.push({ id: journalExperiment(record), text });
+			pluginCases.vendorExposures++;
+			if (vendorNext() < 0.5) {
+				const rootSessionId = `ses_vendor_root_${seed}_${vendorJournal.length}`;
+				journalExperiment({ v: 1, live: { issueKey: null, ancestry: "unverified", rootSessionId } });
+				pluginCases.recordsAfterVendorExposure++;
 			}
 		};
 		// One session in six spends on side calls past the two buckets of 1,024 origins a usage state keeps, and one in
@@ -1521,9 +1595,17 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 		/**
 		 * Moves the leaf back to the head an earlier move left, or to one of the newest 300 entries of the branch, before
 		 * or after its newest compaction, so the next entry starts a side branch; an event follows, so the file's last
-		 * line holds the new leaf as a reopen reads it.
+		 * line holds the new leaf as a reopen reads it. Half of a vendor base trial's moves leave an exposure of their own
+		 * behind, and the decision then stays the one the new branch records until its next compaction: a request journals
+		 * nothing before it, so the file's newest exposure is not the branch's.
 		 */
 		const switchBranch = () => {
+			const leavesExposure = vendorTrial && vendorNext() < 0.5;
+			if (leavesExposure) {
+				vendorHeld = true;
+				vendorDecision = (newestDecision() + 1) % vendorExposures.length;
+				journalVendorBase();
+			}
 			const path = session.getBranch();
 			const back = abandoned.length > 0 && next() < 0.4 ? abandoned.pop()! : undefined;
 			const target = back?.id ?? path[path.length - 2 - int(Math.min(300, path.length - 2))]!.id;
@@ -1533,6 +1615,12 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 			cases.branchSwitches++;
 			const onBranch = new Set(session.getBranch().map(entry => entry.id));
 			context = context.filter(result => onBranch.has(result));
+			if (leavesExposure) {
+				const decision = newestDecision();
+				// A branch that holds no exposure yet gets one at its next request.
+				if (decision === -1) vendorHeld = false;
+				else vendorDecision = decision;
+			}
 			event();
 		};
 		/** Two attached files a person sent, which records carry for two hours. */
@@ -1988,16 +2076,16 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 			for (const [index, record] of trialRecords.entries()) {
 				const text = JSON.stringify(record);
 				if (held.has(text) && index !== again) continue;
-				trialJournal.push({ id: session.appendCustomEntry("experiments", record), text });
-				journaledRecords.set(text, record);
+				journalExperiment(record);
 			}
 		};
 		/**
-		 * What a request writes before its model call: the trial records it journals, the held notices it hands, and a
-		 * controller re-read and an answers list as older plugins wrote them.
+		 * What a request writes before its model call: the trial records and the vendor base exposure it journals, the held
+		 * notices it hands, and a controller re-read and an answers list as older plugins wrote them.
 		 */
 		const request = (byUser: boolean) => {
 			journalTrial();
+			if (vendorTrial) journalVendorBase();
 			for (const notice of held.splice(0)) {
 				if (next() < 0.15) {
 					held.push(notice);
@@ -2584,6 +2672,7 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 			// A request asks about the cards it holds, all shown within the 72 hours the stream keeps a frame: the card
 			// readers forget a dropped card 72 hours after it left, on the premise that no call asks about one then.
 			const recentCards = cards.filter(row => row.at > Date.now() - 72 * HOUR);
+			const exposed = newestExposure();
 			return [
 				...reads,
 				plugin("pi-envoy.live-context", undefined),
@@ -2618,6 +2707,10 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 						},
 					},
 				].map(record => plugin("pi-legion.trial-journal", { record })),
+				...vendorExposures.map(record => ({
+					...plugin("pi-legion.vendor-base-record", record),
+					known: JSON.stringify(record) === exposed,
+				})),
 			];
 		};
 		/**
@@ -2683,7 +2776,7 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 						read: () => unknown;
 						expected: unknown;
 					}[] = [];
-					for (const [index, { reducer, query, read, document, byLedger }] of openReads(opened).entries()) {
+					for (const [index, { reducer, query, read, document, byLedger, known }] of openReads(opened).entries()) {
 						const before = { ...hits };
 						const fallbacksBefore = { ...fallbacks };
 						const readStarted = performance.now();
@@ -2710,6 +2803,12 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 							}
 						}
 						const expected = await references[index]!.read();
+						if (known !== undefined && expected !== known) {
+							failures.push(
+								`${at}: the ${reducer.id} read ${(JSON.stringify(asStored(query)) ?? "").slice(0, 240)} of the full ` +
+									`open answers ${String(expected)}, and by the entries the session wrote ${String(known)}`,
+							);
+						}
 						if (fenced) fencedReads.push({ reducer, query, read, expected });
 						else if (!byLedger) {
 							cases.readsCompared++;
@@ -2985,6 +3084,10 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 				}
 				const trialRecordsBeforeCut = beforeCut(trialJournal).filter(row => onBranch.has(row.id));
 				if (new Set(trialRecordsBeforeCut.map(row => row.text)).size > 16) pluginCases.trialRecordsPastBound++;
+				const newestBeforeCut = beforeCut(vendorJournal).at(-1);
+				if (newestBeforeCut !== undefined && !onBranch.has(newestBeforeCut.id)) {
+					pluginCases.vendorExposuresOffBranch++;
+				}
 			}
 			const folded = structuredClone(
 				entries.slice(0, cut).map(entry => {
@@ -3048,6 +3151,7 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 			previousLeftOut = compaction.resume === undefined;
 			sinceCompaction = 0;
 			compactEvery = 120 + int(300);
+			vendorHeld = false;
 			if (midRun) cases.midRunCompactions++;
 			const at = `seed ${seed} at entry ${entries.length}`;
 			// No reducer refuses but `core.vibe-lifecycle`, on a revoke of a stopped worker's mode-exit tombstone in the span
@@ -3105,6 +3209,10 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 					span.some(entry => entry.type === "custom" && entry.customType === "envoy-stale-asks-prompted")
 				) {
 					pluginCases.staleAskEntriesOnPreviousRecord++;
+				}
+				if (vendorJournal.length > 0) {
+					const journaled = new Set(vendorJournal.map(row => row.id));
+					if (span.some(entry => journaled.has(entry.id))) pluginCases.vendorExposuresOnPreviousRecord++;
 				}
 				// A marker in the span that moves a scope's position from where the base record's cut left it.
 				if (hindsight && span.some(entry => [...retainScopes([entry]).values()].some(Boolean))) {
@@ -3206,7 +3314,12 @@ async function hindsightSession(seed: number, leg: Leg): Promise<void> {
 				for (const reducer of plugins?.reducers ?? []) {
 					if (!Object.hasOwn(compaction.resume.reducers.states, reducer)) {
 						failures.push(`${at}: the record holds no state of ${reducer}`);
+						continue;
 					}
+					const most = FIXED_STATE_MAX_BYTES[reducer];
+					if (most === undefined) continue;
+					const bytes = Buffer.byteLength(JSON.stringify(decodeReducerState(compaction.resume.reducers, reducer)));
+					if (bytes > most) failures.push(`${at}: the state of ${reducer} holds ${bytes} bytes, over ${most}`);
 				}
 				records.push({ states: compaction.resume.reducers.states, cut, moved });
 				// A rollover whose record keeps its request as a stub: the request a later resume reads from history.

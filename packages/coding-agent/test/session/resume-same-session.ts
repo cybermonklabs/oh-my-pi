@@ -135,11 +135,15 @@ export interface PodSession {
 	/** The recall scopes the hidden recalls name, and every recalled text. */
 	recallScopes: string[];
 	recallTexts: string[];
-	/** Roster blocks, Envoy events and card ids, workspace notices, the Envoy session, vibe owners, date-and-cwd roots. */
+	/**
+	 * Roster blocks, Envoy events and card ids, workspace notices, vendor base exposures (oldest first), the Envoy
+	 * session, vibe owners, date-and-cwd roots.
+	 */
 	rosterBlocks: string[];
 	events: string[];
 	cards: string[];
 	workspaceNotices: string[];
+	vendorExposures: Record<string, unknown>[];
 	envoySession: string;
 	vibeOwners: string[];
 	dateCwdRoots: string[];
@@ -426,6 +430,25 @@ function appendPluginKinds(manager: SessionManager, round: number, written: PodS
 	});
 	manager.appendCustomMessageEntry("legion-phase-reminder", `The current phase still owes work (${round}).`, true);
 	manager.appendCustomEntry("legion-stall-watch", { call: `call-${round}`, state: "told", at });
+	// A vendor base exposure, another each round, then the record of a Task child whose lineage is lost, which is none.
+	const exposure = {
+		v: 1,
+		live: {
+			experiment: "vendor-base",
+			arm: "vendor",
+			issueKey: "POD-1",
+			status: "failed",
+			detail: `Error: the vendor base module threw in round ${round}`,
+			surface: "system_prompt",
+			transform: "vendor-base",
+		},
+	};
+	written.vendorExposures.push(exposure);
+	manager.appendCustomEntry("experiments", exposure);
+	manager.appendCustomEntry("experiments", {
+		v: 1,
+		live: { issueKey: null, ancestry: "unverified", rootSessionId: `ses_root_${round}` },
+	});
 	manager.appendCustomEntry("envoy-stream-branch", { id: `branch-${round}` });
 	manager.appendCustomEntry("envoy-dispatch-first", { content: `dispatch first ${round}` });
 	manager.appendCustomEntry("envoy-runtime-context", { kind: "model", text: `runtime context ${round}`, at });
@@ -534,6 +557,7 @@ export async function generatePodSession(
 		events: [],
 		cards: [],
 		workspaceNotices: [],
+		vendorExposures: [],
 		envoySession: "",
 		vibeOwners: ["main", "planner"],
 		dateCwdRoots: ["conversation-0", "conversation-1"],

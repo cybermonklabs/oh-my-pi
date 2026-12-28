@@ -48,6 +48,7 @@ import {
 	LeaseProcess,
 	openLeaseDb,
 	ROW_LEASE_BACKENDS,
+	rejection,
 	reserveWrapped,
 	STILL,
 	TcpProxy,
@@ -370,6 +371,78 @@ async function newSessionRig(db: LeaseDb) {
 	const errors: Error[] = [];
 	manager.onPersistenceError(error => errors.push(error));
 	return { manager, file: manager.getSessionFile() ?? "", id: manager.getSessionId(), notices, errors, fences };
+}
+
+/** Each write of `file` that `storage` is asked for from now on, in order: the session whole, or entries appended to it. */
+function recordWriteKinds(storage: SqlSessionStorage, file: string): Array<"whole" | "append"> {
+	const kinds: Array<"whole" | "append"> = [];
+	const atomic = storage.writeLinesAtomic.bind(storage);
+	const sync = storage.writeLinesSync.bind(storage);
+	const openWriter = storage.openWriter.bind(storage);
+	storage.writeLinesAtomic = (target, lines, options) => {
+		if (target === file) kinds.push("whole");
+		return atomic(target, lines, options);
+	};
+	storage.writeLinesSync = (target, lines, options) => {
+		if (target === file) kinds.push("whole");
+		sync(target, lines, options);
+	};
+	storage.openWriter = (target, options) => {
+		const writer = openWriter(target, options);
+		if (target !== file) return writer;
+		const append = writer.append.bind(writer);
+		const appendSync = writer.appendSync?.bind(writer);
+		writer.append = line => {
+			kinds.push("append");
+			return append(line);
+		};
+		if (appendSync) {
+			writer.appendSync = line => {
+				kinds.push("append");
+				appendSync(line);
+			};
+		}
+		return writer;
+	};
+	return kinds;
+}
+
+/**
+ * A {@link windowRig} whose lease row another connection holds locked until `unlock` runs. `edit` edits the stored
+ * turn in place, appends an entry once the rewrite that carries the edit waits behind the lock, and returns what that
+ * rewrite rejects with. `stored` counts the edited text, the text it replaced and the appended entry in the database.
+ */
+async function lockedEditRig(db: LeaseDb, windowMs = WINDOW_MS) {
+	const rig = await windowRig(db, windowMs);
+	const { file, manager } = rig;
+	const writes = recordWriteKinds(rig.storage, file);
+	const warn = spyOn(logger, "warn");
+	const lock = await db.lockLeaseRow(ID);
+	let unlocked: Promise<void> | undefined;
+	return {
+		...rig,
+		writes,
+		unlock: () => (unlocked ??= lock()),
+		opened: () =>
+			until(() => warn.mock.calls.some(([message]) => message === LOCK_WAIT_OPENED), 10_000, { pollMs: 5 }),
+		async edit(): Promise<unknown> {
+			manager.updateEntryBody("m1", entry => {
+				if (entry.type === "message" && entry.message.role === "user") entry.message.content = "edited in place";
+			});
+			const refused = rejection(manager.rewriteEntries());
+			await until(() => writes.length > 0, 10_000, { pollMs: 5 });
+			manager.appendMessage(userTurn("appended behind the rewrite"));
+			return refused;
+		},
+		async stored(): Promise<{ edited: number; replaced: number; appended: number }> {
+			const content = (await db.row(file))?.content ?? "";
+			return {
+				edited: occurrences(content, "edited in place"),
+				replaced: occurrences(content, '"content":"before"'),
+				appended: occurrences(content, "appended behind the rewrite"),
+			};
+		},
+	};
 }
 
 /** A path's name for a heap count: its two halves, joined only where a path is made, so no frame of a test holds the whole. */
@@ -1541,6 +1614,177 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				stored: occurrences((await db.row(file))?.content ?? "", "closed past the window"),
 				holds: manager.holdsTranscript(),
 			}).toEqual({ held: true, stored: 1, holds: false });
+		}, 45_000);
+
+		// The entry behind the refused rewrite opens the window; if the window sent that entry alone, the store would keep
+		// the old text while flush() resolves and no failure is reported.
+		it("stores an in-place edit whose rewrite a lock of its lease row refused, and the entry appended behind it, in one whole write once the lock goes", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const rig = await lockedEditRig(db);
+			let refused: unknown;
+			try {
+				refused = await rig.edit();
+				await rig.opened();
+			} finally {
+				await rig.unlock();
+				vi.restoreAllMocks();
+			}
+			await rig.manager.flush();
+			expect({
+				refused: LOCK_WAIT_ERRNOS.includes(errnoOf(refused)),
+				stored: await rig.stored(),
+				unsaved: rig.manager.holdsUnsavedChange(),
+				failure: rig.manager.getPersistenceFailure(),
+				errors: rig.errors,
+				writes: rig.writes,
+				id: rig.manager.getSessionId(),
+				notices: rig.notices,
+			}).toEqual({
+				refused: true,
+				stored: { edited: 1, replaced: 0, appended: 1 },
+				unsaved: false,
+				failure: undefined,
+				errors: [],
+				writes: ["whole", "whole"],
+				id: ID,
+				notices: [],
+			});
+			await rig.manager.close();
+		}, 45_000);
+
+		for (const via of ["its next append", "another session's write"] as const) {
+			it(`reports an in-place edit a lock of its lease row kept out for a whole window, rejects a flush meanwhile, and stores it with ${via} once the lock goes`, async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const rig = await lockedEditRig(db, 1000);
+				let flushed: unknown;
+				let sent: string[] = [];
+				try {
+					await rig.edit();
+					await until(() => rig.errors.length > 0, 15_000);
+					sent = [...rig.writes];
+					flushed = await rig.manager.flush().then(
+						() => "flushed",
+						(err: unknown) => err,
+					);
+				} finally {
+					await rig.unlock();
+					vi.restoreAllMocks();
+				}
+				expect({
+					errors: rig.errors.map(error => LOCK_WAIT_ERRNOS.includes(errnoOf(error))),
+					flushed: LOCK_WAIT_ERRNOS.includes(errnoOf(flushed)),
+					stored: await rig.stored(),
+					unsaved: rig.manager.holdsUnsavedChange(),
+					sent: [...new Set(sent)],
+				}).toEqual({
+					errors: [true],
+					flushed: true,
+					stored: { edited: 0, replaced: 1, appended: 0 },
+					unsaved: true,
+					sent: ["whole"],
+				});
+				if (via === "its next append") rig.manager.appendMessage(userTurn("appended after the lock"));
+				else {
+					const other = SessionManager.create(db.dir.path(), path.dirname(rig.file), rig.storage, {
+						suppressBreadcrumb: true,
+					});
+					other.appendMessage(createAssistantMessage("another session's turn"));
+					await other.flush();
+					await other.close();
+				}
+				await until(() => !rig.manager.holdsUnsavedChange(), 15_000);
+				expect({
+					stored: await rig.stored(),
+					failure: rig.manager.getPersistenceFailure(),
+					id: rig.manager.getSessionId(),
+				}).toEqual({ stored: { edited: 1, replaced: 0, appended: 1 }, failure: undefined, id: ID });
+				await rig.manager.close();
+			}, 45_000);
+		}
+
+		it("resolves a close called while an in-place edit waits behind a lock of its lease row once one whole write stored it", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const rig = await lockedEditRig(db);
+			let closing: Promise<unknown> | undefined;
+			try {
+				await rig.edit();
+				await rig.opened();
+				closing = rig.manager.close().then(
+					() => "closed",
+					(err: unknown) => err,
+				);
+			} finally {
+				await rig.unlock();
+				vi.restoreAllMocks();
+			}
+			expect({
+				closed: await closing,
+				stored: await rig.stored(),
+				errors: rig.errors,
+				writes: rig.writes,
+			}).toEqual({
+				closed: "closed",
+				stored: { edited: 1, replaced: 0, appended: 1 },
+				errors: [],
+				writes: ["whole", "whole"],
+			});
+		}, 45_000);
+
+		it("keeps an entry that raced an atomic batch a lock of its lease row kept out, and owes only that entry's append after the batch is rolled back", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const rig = await lockedEditRig(db, 1000);
+			let batch: unknown;
+			try {
+				const appending = rejection(
+					rig.manager.appendEntriesAtomically(() => rig.manager.appendMessage(userTurn("staged in the batch"))),
+				);
+				await until(() => rig.writes.length > 0, 10_000, { pollMs: 5 });
+				rig.manager.appendMessage(userTurn("appended behind the rewrite"));
+				batch = await appending;
+			} finally {
+				await rig.unlock();
+				vi.restoreAllMocks();
+			}
+			const reported = rig.errors.map(error => LOCK_WAIT_ERRNOS.includes(errnoOf(error)));
+			const sent = rig.writes.length;
+			await rig.manager.flush();
+			expect({
+				batch: LOCK_WAIT_ERRNOS.includes(errnoOf(batch)),
+				reported,
+				stored: await rig.stored(),
+				staged: occurrences((await db.row(rig.file))?.content ?? "", "staged in the batch"),
+				unsaved: rig.manager.holdsUnsavedChange(),
+				failure: rig.manager.getPersistenceFailure(),
+				writes: rig.writes.slice(sent),
+			}).toEqual({
+				batch: true,
+				reported: [true],
+				stored: { edited: 0, replaced: 1, appended: 1 },
+				staged: 0,
+				unsaved: false,
+				failure: undefined,
+				writes: ["append"],
+			});
+			await rig.manager.close();
+		}, 45_000);
+
+		it("sends a refused append again as one append, and nothing more, when no change is owed that needs a whole write", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const rig = await lockedEditRig(db);
+			try {
+				rig.manager.appendMessage(userTurn("appended behind the lock"));
+				await rig.opened();
+			} finally {
+				await rig.unlock();
+				vi.restoreAllMocks();
+			}
+			await rig.manager.flush();
+			await rig.manager.close();
+			expect({
+				stored: occurrences((await db.row(rig.file))?.content ?? "", "appended behind the lock"),
+				errors: rig.errors,
+				writes: rig.writes,
+			}).toEqual({ stored: 1, errors: [], writes: ["append", "append"] });
 		}, 45_000);
 
 		it.skipIf(adapter !== "postgres")(

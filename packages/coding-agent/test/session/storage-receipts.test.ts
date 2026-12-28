@@ -241,7 +241,7 @@ describe("file storage reports each change of a session file under the publish l
 		const file = path.join(dir, "titled-locked.jsonl");
 		const expected = written(file, BODY);
 		// A publisher of a binary from before the OS gate holds the lockfile alone, and its rename is still to come.
-		fs.writeFileSync(path.join(dir, ".titled-locked.jsonl.lock"), `${process.pid}:${Date.now()}\n`);
+		fs.writeFileSync(path.join(dir, ".titled-locked.jsonl.lock"), `${process.ppid}:${Date.now()}\n`);
 		const reports: ExpectedFile[] = [];
 
 		const titled = storage.updateSessionTitle(
@@ -345,7 +345,7 @@ describe("file storage reports each change of a session file under the publish l
 	it("creates no file while another writer holds the path's publish lock", () => {
 		const file = path.join(dir, "locked.jsonl");
 		// A publisher of a binary from before the OS gate holds the lockfile alone, and its rename is still to come.
-		fs.writeFileSync(path.join(dir, ".locked.jsonl.lock"), `${process.pid}:${Date.now()}\n`);
+		fs.writeFileSync(path.join(dir, ".locked.jsonl.lock"), `${process.ppid}:${Date.now()}\n`);
 
 		expect(() => storage.openWriter(file, { expected: () => absentExpectedFile(file) })).toThrow(SessionLockError);
 		expect(fs.existsSync(file)).toBe(false);

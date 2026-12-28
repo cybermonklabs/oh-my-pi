@@ -175,7 +175,7 @@ describe("FileSessionStorage writer", () => {
 		// A binary that predates the OS gate publishes under the lockfile alone:
 		// it claimed the name and passed its size check, and its rename will
 		// replace this file. Appending now would land a line that rename erases.
-		fs.writeFileSync(path.join(tempDir, ".legacy-held.jsonl.lock"), `${process.pid}:${Date.now()}\n`);
+		fs.writeFileSync(path.join(tempDir, ".legacy-held.jsonl.lock"), `${process.ppid}:${Date.now()}\n`);
 		expect(() => appendSync("new-entry\n")).toThrow(SessionLockError);
 		expect(fs.readFileSync(sessionPath, "utf8")).toBe("old\n");
 		await expect(writer.close()).rejects.toBeInstanceOf(SessionLockError);
@@ -503,10 +503,10 @@ describe("FileSessionStorage.writeTextSync", () => {
 		const sessionPath = path.join(tempDir, "session.jsonl");
 		storage.writeTextSync(sessionPath, "original\n");
 		const lockPath = path.join(tempDir, ".session.jsonl.lock");
-		// A live holder (this process) is never stolen: both the writer and the
-		// rewrite must wait out the bounded retry window and then reject rather
-		// than publish around the lock.
-		fs.writeFileSync(lockPath, `${process.pid}:${Date.now()}\n`);
+		// A live holder (here the parent process) is never stolen: both the
+		// writer and the rewrite must wait out the bounded retry window and then
+		// reject rather than publish around the lock.
+		fs.writeFileSync(lockPath, `${process.ppid}:${Date.now()}\n`);
 		try {
 			await expect(storage.writeTextAtomic(sessionPath, "replacement\n")).rejects.toBeInstanceOf(SessionLockError);
 			expect(() => storage.writeTextSync(sessionPath, "replacement\n")).toThrow(SessionLockError);

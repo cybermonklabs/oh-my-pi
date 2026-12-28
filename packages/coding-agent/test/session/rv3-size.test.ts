@@ -62,6 +62,7 @@ import { logger, stringifyDeepJson, TempDir } from "@oh-my-pi/pi-utils";
 import { $ } from "bun";
 import { replayControlPatchFile } from "./resume-replay/controls";
 import {
+	declarationMismatch,
 	declaredAsHead,
 	PLUGIN_REDUCERS,
 	type PluginSizeFixtureResult,
@@ -100,7 +101,7 @@ function assistant(text: string): AssistantMessage {
 const writerBytes = (record: unknown) => Buffer.byteLength(stringifyDeepJson(record) ?? "", "utf8");
 
 async function pluginSizeFixture(
-	mode: "source" | "five-day",
+	mode: "source" | "five-day" | "declarations",
 	plugins: readonly string[] = SIZE_PLUGINS,
 	control = SIZE_CONTROL,
 ) {
@@ -151,6 +152,7 @@ function assertPluginSizeFixture(result: PluginSizeFixtureResult, hours: number)
 	expect(result.legacyGatePayloadBytes).toBe(hours * 2_500);
 	expect(result.followChanges).toBe(Math.floor((hours + 4) / 6));
 	expect(result.phaseReminders).toBe(result.followChanges);
+	expect(result.vendorExposures).toBe(result.followChanges);
 	expect(result.rows).toHaveLength(hours / 4);
 	expect(result.rows.map((row, index) => rowFaults(row, index, result))).toEqual(result.rows.map(() => []));
 }
@@ -278,10 +280,11 @@ describe("the actual-plugin record size fixture", () => {
 		});
 	});
 
+	const declared = (ids: readonly string[]) => new Map(ids.map(id => [id, {}]));
+	const registered = (ids: readonly string[]) =>
+		ids.map(id => ({ id, owner: `/legion/${id}.ts`, moduleHash: "0".repeat(64) }));
+
 	it("accepts the head's plugin reducers less exactly the one a control removes", () => {
-		const declared = (ids: readonly string[]) => new Map(ids.map(id => [id, {}]));
-		const registered = (ids: readonly string[]) =>
-			ids.map(id => ({ id, owner: `/legion/${id}.ts`, moduleHash: "0".repeat(64) }));
 		const stall = "pi-legion.phase-stall";
 		const less = PLUGIN_REDUCERS.filter(id => id !== stall);
 		const lessAnother = less.filter(id => id !== "pi-legion.trial-journal");
@@ -301,6 +304,34 @@ describe("the actual-plugin record size fixture", () => {
 		);
 		expect(declaredAsHead(declared(PLUGIN_REDUCERS), unhashed, [])).toBe(false);
 	});
+
+	it("names the reducers that Legion declares and the harness does not expect, and those it expects and Legion lacks", () => {
+		const stall = "pi-legion.phase-stall";
+		const ids = [...PLUGIN_REDUCERS.filter(id => id !== "pi-envoy.stale-asks"), "pi-envoy.extra"];
+		const lines = (removed: readonly string[]) =>
+			declarationMismatch(declared(ids), registered(ids), removed).split("\n");
+		expect(lines([])).toContain("Declared by Legion, not expected by the harness: pi-envoy.extra");
+		expect(lines([])).toContain("Expected by the harness, not declared by Legion: pi-envoy.stale-asks");
+		// A checkout that still declares the reducer its control removes.
+		expect(lines([stall])).toContain(`Declared by Legion, not expected by the harness: ${stall}, pi-envoy.extra`);
+	});
+
+	it.skipIf(SIZE_PLUGINS.length === 0 || SIZE_CONTROL !== "")(
+		"declarations: takes the actual plugins with no control and with one that leaves them whole, not with one that removes a reducer they declare",
+		async () => {
+			for (const control of ["", "range-from-zero"]) {
+				expect(await pluginSizeFixture("declarations", SIZE_PLUGINS, control)).toEqual({
+					stdout: "",
+					stderr: "",
+					exitCode: 0,
+				});
+			}
+			const refused = await pluginSizeFixture("declarations", SIZE_PLUGINS, "legion-phase-stall-removed");
+			expect(refused.exitCode).toBe(1);
+			expect(refused.stderr).toContain("Declared by Legion, not expected by the harness: pi-legion.phase-stall\n");
+		},
+		180_000,
+	);
 
 	it.skipIf(SIZE_PLUGINS.length === 0)(
 		"source fixture: preserves plugin reads and legacy none rules at the first four-hour cut",

@@ -99,6 +99,8 @@ function loadedSubagents(storage: SessionStorage, stem: string, marker: PathMark
 
 /** How many strings of the heap name `marker`'s paths, after full collections. */
 async function pathCount(marker: PathMarker): Promise<number> {
+	// JSC's global object keeps the last string a regular expression matched, a path among them: match another.
+	/-/.exec("-");
 	await collectGarbage();
 	return countHeapStringsMatching(takeV8HeapSnapshot(), text => namesPath(text, marker));
 }

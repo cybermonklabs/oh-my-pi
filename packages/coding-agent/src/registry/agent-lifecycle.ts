@@ -28,7 +28,13 @@ import { isEnoent, logger, postmortem, untilAborted, withTimeout } from "@oh-my-
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 import type { AgentSessionDisposeOptions, OwnedJobsEnd } from "../session/agent-session-types";
 import { type HistoryGuardFailure, isHistoryGuardFailure } from "../session/session-history-error";
-import { isSameJournalFile, readSessionHeaderIdSync, storedJournalLiveness } from "../session/session-storage";
+import { readSessionHeaderId } from "../session/session-loader";
+import {
+	isSameJournalFile,
+	livenessNeedsStoredId,
+	readSessionHeaderIdSync,
+	storedJournalLiveness,
+} from "../session/session-storage";
 import { countSubagentRun, subagentStartsHeld } from "../session/subagent-start-gate";
 import { trackLateCleanup } from "../utils/late-cleanup";
 import {
@@ -791,9 +797,10 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 					} catch (error) {
 						const reason = error instanceof Error ? error.message : String(error);
 						this.#registry.setParkError(id, reason, ref);
-						logger.error("AgentLifecycleManager.park: the session could not write what it owes; it stays live", {
+						logger.error("AgentLifecycleManager.park: the session's owed write was not confirmed", {
 							id,
 							error: reason,
+							live: ref.session === session,
 						});
 						if (this.#adopted.get(id) === adopted) this.#armTimer(id, adopted);
 						return;
@@ -966,7 +973,16 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	 * delivery needs the id that actually received it and whether a transcript
 	 * was rebuilt to get there.
 	 */
-	async ensureLiveTarget(id: string, coldRevive?: ColdReviveOptions): Promise<LiveAgentTarget> {
+	ensureLiveTarget(id: string, coldRevive?: ColdReviveOptions): Promise<LiveAgentTarget> {
+		return this.#ensureLiveTarget(id, coldRevive);
+	}
+
+	/** {@link ensureLiveTarget}; `stored` is the id an earlier pass read in the store's own row of `ref`'s transcript. */
+	async #ensureLiveTarget(
+		id: string,
+		coldRevive?: ColdReviveOptions,
+		stored?: { ref: AgentRef; id: string | undefined },
+	): Promise<LiveAgentTarget> {
 		const expectedFile = coldRevive?.expectedSessionFile;
 		const parked = this.#registry.get(id);
 		if (expectedFile !== undefined) this.#assertRestoreTarget(id, parked, expectedFile);
@@ -1036,7 +1052,14 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		// its own claim, which keeps a second writer off the session it names
 		// (SQL claims it at the revived session's first write).
 		if (ref.sessionFile) {
-			const holder = storedJournalLiveness(ref.sessionFile, transcriptStorage(ref));
+			const storage = transcriptStorage(ref);
+			if (stored?.ref !== ref && livenessNeedsStoredId(ref.sessionFile, storage)) {
+				// The read yields, so the next pass makes every check above again: another call can have started the
+				// revive to join, or the ref can be gone.
+				const storedId = await readSessionHeaderId(ref.sessionFile, storage);
+				return this.#ensureLiveTarget(id, coldRevive, { ref, id: storedId });
+			}
+			const holder = storedJournalLiveness(ref.sessionFile, storage, stored?.id);
 			if (holder !== "free") return this.#liveJournalTarget(ref.id, ref.sessionFile, holder);
 		}
 		// Until the agent it brings back parks, is killed or goes, it is a live child of that session, which refuses a

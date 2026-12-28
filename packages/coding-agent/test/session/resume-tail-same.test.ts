@@ -179,8 +179,10 @@ function pluginQueries(id: string, session: PodSession): unknown[] {
 			return [[]];
 		case "pi-legion.trial-journal":
 			// A prompt asks whether the branch journals a prepared policy, and a journal write whether it journals a
-			// record: the generated sessions journal none.
+			// record: the generated sessions journal no prepared policy, and not this record.
 			return [{ prepared: true }, { record: UNJOURNALED_TRIAL_RECORD }];
+		case "pi-legion.vendor-base-record":
+			return [...session.vendorExposures, UNJOURNALED_TRIAL_RECORD];
 		default:
 			return [undefined];
 	}

@@ -1076,6 +1076,124 @@ describe("date-cwd-reminder", () => {
 				}
 			});
 
+			/**
+			 * A session written under `dir` that a resume reads from its newest cut on: 1.6 MB before the cut, then a kept
+			 * request, the compaction, an answer (`older`) and the leaf.
+			 */
+			const writeLongSession = async (dir: string) => {
+				const padding = "test.date-cwd-scope-padding";
+				registerCarryRule(padding, "none");
+				const writer = SessionManager.create(dir, dir, new FileSessionStorage(), { suppressBreadcrumb: true });
+				writer.appendMessage({ role: "user", content: "first", timestamp: 1 });
+				for (let n = 0; n < 4; n++) writer.appendCustomEntry(padding, { value: "x".repeat(400_000) });
+				const kept = writer.appendMessage({ role: "user", content: "kept", timestamp: 5 });
+				writer.appendCompaction("summary", undefined, kept, 100);
+				const older = writer.appendMessage(createAssistantMessage("an answer after the compaction"));
+				writer.appendMessage({ role: "user", content: "the last request", timestamp: 9 });
+				await writer.flush();
+				const file = writer.getSessionFile()!;
+				await writer.close();
+				return { file, older };
+			};
+			const foreignPlacement: DateCwdReminderPlacement = {
+				conversation: "user:5:",
+				turn: "user:5:",
+				reminder: renderDateCwdReminder("2026-08-15", "/elsewhere"),
+				placement: "prefix",
+			};
+
+			// If this regresses, the first request after a Retry or a tree move in a resumed process reads the whole
+			// session, or the injector forgets, or keeps, the reminders of other turns than after a full open.
+			it.each<{
+				step: string;
+				continues: boolean;
+				take: (manager: SessionManager, older: string) => void;
+			}>([
+				{
+					step: "a compaction in this process put its leaf before the newest cut",
+					continues: true,
+					take: manager => {
+						manager.appendMessage(createAssistantMessage("an answer before the next cut"));
+						const kept = manager.appendMessage({ role: "user", content: "kept next", timestamp: 20 });
+						manager.appendCompaction("next summary", undefined, kept, 100);
+					},
+				},
+				{
+					step: "the branch moved back to an older entry",
+					continues: false,
+					take: (manager, older) => manager.branch(older),
+				},
+				{
+					step: "another writer placed a reminder after its leaf",
+					continues: false,
+					take: manager => {
+						manager.appendCustomEntry(DATE_CWD_REMINDER_CUSTOM_TYPE, foreignPlacement);
+						manager.appendMessage({ role: "user", content: "a request after it", timestamp: 20 });
+					},
+				},
+			])(
+				"judges from the entries a resume holds whether a request continues the one before it once $step",
+				async ({ continues, take }) => {
+					using tempDir = TempDir.createSync("@pi-date-cwd-scope-");
+					const { file, older } = await writeLongSession(tempDir.path());
+					const stored = await Bun.file(file).bytes();
+					for (const whole of [false, true]) {
+						await Bun.write(file, stored);
+						const manager = await SessionManager.open(file, tempDir.path(), new FileSessionStorage(), {
+							suppressBreadcrumb: true,
+						});
+						try {
+							if (whole) await manager.loadHistory();
+							const fences = SessionManager.historyFenceHits.total;
+							const journal = createSessionDateCwdReminderJournal(manager);
+							const before = journal.scope!();
+							take(manager, older);
+							expect(journal.scope!() === before).toBe(continues);
+							expect(SessionManager.historyFenceHits.total - fences).toBe(0);
+							expect(manager.isHistoryLoaded()).toBe(whole);
+						} finally {
+							await manager.close();
+						}
+					}
+				},
+			);
+
+			// If this regresses, a session another process compacted past this one's leaf loses, after a reload, the
+			// reminders its turns were sent with, or reads its whole history for a leaf the first entry held names.
+			it.each([
+				{ leaf: "right before the cut from the entries it holds", between: false },
+				{ leaf: "further before the cut after reading the older entries", between: true },
+			])("continues from a leaf a reload left $leaf", async ({ between }) => {
+				using tempDir = TempDir.createSync("@pi-date-cwd-scope-reload-");
+				const { file } = await writeLongSession(tempDir.path());
+				const stored = await Bun.file(file).bytes();
+				const other = await SessionManager.open(file, tempDir.path(), new FileSessionStorage(), {
+					suppressBreadcrumb: true,
+				});
+				if (between) other.appendMessage(createAssistantMessage("an answer written elsewhere"));
+				const kept = other.appendMessage({ role: "user", content: "kept elsewhere", timestamp: 20 });
+				other.appendCompaction("a summary written elsewhere", undefined, kept, 100);
+				await other.flush();
+				await other.close();
+				const continued = await Bun.file(file).bytes();
+
+				await Bun.write(file, stored);
+				const manager = await SessionManager.open(file, tempDir.path(), new FileSessionStorage(), {
+					suppressBreadcrumb: true,
+				});
+				try {
+					const journal = createSessionDateCwdReminderJournal(manager);
+					const before = journal.scope!();
+					await Bun.write(file, continued);
+					await manager.setSessionFile(file);
+					expect(manager.isHistoryLoaded()).toBe(false);
+					expect(await manager.withHistory(() => journal.scope!())).toBe(before);
+					expect(manager.isHistoryLoaded()).toBe(between);
+				} finally {
+					await manager.close();
+				}
+			});
+
 			it("starts the history after /clear afresh even when its first turn repeats an earlier one", () => {
 				using tempDir = TempDir.createSync("@pi-date-cwd-clear-");
 				const sessionManager = SessionManager.inMemory(tempDir.path());

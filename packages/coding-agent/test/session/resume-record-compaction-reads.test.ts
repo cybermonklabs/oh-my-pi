@@ -35,14 +35,15 @@ import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settin
 import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { unpackOrigins, usageReducer } from "@oh-my-pi/pi-coding-agent/session/session-usage";
 import { TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
-import { ContextNotesTool } from "@oh-my-pi/pi-coding-agent/tools/context-notes";
-import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
+import { ContextNotesTool, type ContextNotesToolDetails } from "@oh-my-pi/pi-coding-agent/tools/context-notes";
+import { isRecord, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { asGlobalFetch } from "../helpers/fetch-mock";
 import {
 	answer,
 	gatewayModelsYml,
 	gatewaySessionOptions,
+	type MessagesRequest,
 	mockGatewayFetch,
 	streamedAnswer,
 } from "../helpers/anthropic-gateway";
@@ -275,8 +276,9 @@ interface Opened {
 }
 
 /**
- * Open the session at `file` as a resume does, on the gateway's Anthropic models, or with `openai` on its Responses
- * models, with `settings` and `extensions`; the Anthropic gateway answers each request with `reply` of its number.
+ * Open the session at `file` as a resume does, on the gateway's Anthropic models (`models`, a `models.yml`, where
+ * given), or with `openai` on its Responses models, with `settings` and `extensions`; the Anthropic gateway answers each
+ * request with `reply` of its number.
  */
 async function open(
 	f: Fixture,
@@ -284,11 +286,13 @@ async function open(
 	options: {
 		settings?: Record<string, unknown>;
 		extensions?: ExtensionFactory[];
+		models?: string;
 		openai?: boolean;
 		reply?: (turn: number) => Response;
 	} = {},
 ): Promise<Opened> {
-	await Bun.write(`${f.dir}/models.yml`, options.openai ? openAIGatewayModelsYml() : gatewayModelsYml());
+	const models = options.models ?? (options.openai ? openAIGatewayModelsYml() : gatewayModelsYml());
+	await Bun.write(`${f.dir}/models.yml`, models);
 	const fetch = options.openai
 		? mockOpenAIGatewayFetch("openai-responses")
 		: mockGatewayFetch(options.reply ?? answer);
@@ -597,7 +601,7 @@ describe("speculative compaction after a partial resume", () => {
 					maintenance.maybeStartSpeculativeCompaction(50_000 - 8_192, 100_000);
 					expect(maintenance.speculationState).toBe("running");
 					for (let turn = 0; turn < 1000 && maintenance.speculationState === "running"; turn++) {
-						await Promise.resolve();
+						await Bun.sleep(1);
 					}
 					expect(maintenance.speculationState).toBe("armed");
 					expect(compact).toHaveBeenCalledTimes(1);
@@ -1131,14 +1135,17 @@ function promptTooLong(): Response {
 	);
 }
 
-/** A reply that spent its output cap on reasoning over a prompt that fills the window: a length stop with no text. */
-function lengthStop(turn: number): Response {
+/**
+ * A reply that spent its output cap on reasoning over a prompt of `inputTokens`, which fill the window unless given: a
+ * length stop with no text.
+ */
+function lengthStop(turn: number, inputTokens = 990_000): Response {
 	return streamedAnswer(
 		turn,
 		{ type: "thinking", thinking: "" },
 		[{ type: "thinking_delta", thinking: "planning the answer" }],
 		"max_tokens",
-		{ inputTokens: 990_000 },
+		{ inputTokens },
 	);
 }
 
@@ -1169,6 +1176,54 @@ function reasoningOnlyStop(turn: number): Response {
 		"end_turn",
 	);
 }
+
+/** The gateway's Claude Opus 5.5 with a larger-window Claude Sonnet 4.6 as its context promotion target. */
+const PROMOTION_MODELS_YML = `${gatewayModelsYml(200_000)}      - {id: claude-sonnet-4-6, name: Claude Sonnet 4.6, reasoning: true, input: [text, image], contextWindow: 1000000, maxTokens: 128000, cost: {input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75}}
+    modelOverrides:
+      claude-opus-5-5: {contextPromotionTarget: anthropic/claude-sonnet-4-6}
+`;
+
+/**
+ * Recoveries that drop the turn a prompt ran and compact nothing: the settings and replies that lead to each, the model
+ * each request of the prompt goes to, and how many of the dropped turns a branch marker records.
+ */
+const DROPPED_TURNS: {
+	recovery: string;
+	settings?: Record<string, unknown>;
+	models?: string;
+	reply: (turn: number) => Response;
+	requested: string[];
+	markers: number;
+}[] = [
+	{
+		recovery: "promotes the model after an overflow",
+		settings: { "contextPromotion.enabled": true },
+		models: PROMOTION_MODELS_YML,
+		reply: turn => (turn === 1 ? promptTooLong() : answer(turn)),
+		requested: ["claude-opus-5-5", "claude-sonnet-4-6"],
+		markers: 0,
+	},
+	{
+		recovery: "retries a length stop that left room in the window",
+		settings: { "compaction.enabled": true },
+		reply: turn => (turn === 1 ? lengthStop(turn, 10) : answer(turn)),
+		requested: Array(2).fill("claude-opus-5-5"),
+		markers: 0,
+	},
+	{
+		recovery: "gives up on empty stops at the retry cap",
+		reply: reasoningOnlyStop,
+		requested: Array(4).fill("claude-opus-5-5"),
+		markers: 4,
+	},
+	{
+		recovery: "gives up on length stops at the retry cap",
+		settings: { "compaction.enabled": true },
+		reply: turn => lengthStop(turn, 10),
+		requested: Array(4).fill("claude-opus-5-5"),
+		markers: 1,
+	},
+];
 
 /**
  * Moves the fixed clock a minute past the one the session was written under: a resumed process stamps the turns it
@@ -1331,6 +1386,49 @@ describe("turn recovery after a partial resume", () => {
 		expect(full.result).toContain('"discardedEntryId"');
 		expect(partial.result).toBe(full.result);
 	}, 120_000);
+
+	// If this regresses, a recovery that drops its turn without a compaction reads the whole session in a resumed process
+	// to find that turn's entry, though this process ran the turn after the cut, or leaves another branch than a full
+	// open.
+	it.each(DROPPED_TURNS)(
+		"$recovery as after a full open, without reading older history",
+		async ({ settings, models, reply: gatewayReply, requested, markers }) => {
+			using dir = TempDir.createSync("@omp-resume-turn-dropped-");
+			const f = await generate(dir.path(), { newest: "keeps" });
+			const [partial, full] = await onBothPaths(
+				f,
+				async ({ session, manager, requests }) => {
+					resumeLater();
+					await session.prompt("the next request");
+					await session.waitForIdle();
+					const held = manager.getLoadedBranch();
+					return {
+						requested: requests.map(request => (request as MessagesRequest).model),
+						markers: held.filter(
+							entry =>
+								entry.type === "branch_summary" &&
+								isRecord(entry.details) &&
+								"discardedEntryId" in entry.details,
+						).length,
+						repliesWithNoText: held.filter(
+							entry =>
+								entry.type === "message" &&
+								entry.message.role === "assistant" &&
+								!entry.message.content.some(block => block.type === "text"),
+						).length,
+						outcome: turnOutcome(manager, requests),
+					};
+				},
+				{ settings, models, reply: gatewayReply },
+			);
+			expect(full.result).toMatchObject({ requested, markers, repliesWithNoText: 0 });
+			expect(partial.reads).toEqual(NO_READS);
+			expect(partial.loaded).toBe(false);
+			expect(full.reads).toEqual(FULL_READS);
+			expect(partial.result).toEqual(full.result);
+		},
+		120_000,
+	);
 });
 
 /** The mock API source of the refused route's models. */
@@ -2135,6 +2233,51 @@ describe("a prewalk withdrawal after a partial resume", () => {
 	);
 });
 
+/**
+ * `run` with the context notes tool of the session `f`, once after a partial resume and once after a full one, ids and
+ * clock fixed: the details of each call it makes, the history reads, and whether the history was loaded, the partial
+ * run's first.
+ */
+async function onBothNotebooks(
+	f: Fixture,
+	run: (tool: ContextNotesTool) => Promise<ContextNotesToolDetails[]>,
+): Promise<[Omit<Run, "compaction">, Omit<Run, "compaction">]> {
+	const settings = Settings.isolated({ "compaction.experimentalContextManagement": true });
+	const runs: Omit<Run, "compaction">[] = [];
+	for (const [storage, full] of [
+		[new FileSessionStorage(), false],
+		[new FullReadStorage(), true],
+	] as const) {
+		await Bun.write(f.file, f.bytes);
+		const undo = deterministic(REOPEN_IDS);
+		const manager = await SessionManager.open(f.file, f.dir, storage, { suppressBreadcrumb: true });
+		try {
+			expect(manager.isHistoryLoaded()).toBe(full);
+			const before = countersNow();
+			const tool = ContextNotesTool.createIf({
+				cwd: f.dir,
+				hasUI: false,
+				settings,
+				getSessionFile: () => manager.getSessionFile() ?? null,
+				getSessionId: () => manager.getSessionId(),
+				getSessionSpawns: () => null,
+				sessionManager: manager,
+			});
+			if (!tool) throw new Error("Expected the context notes tool");
+			const details = await run(tool);
+			runs.push({
+				reads: readsSince(before),
+				loaded: manager.isHistoryLoaded(),
+				result: withMintedIdsNamed(details),
+			});
+		} finally {
+			await manager.close();
+			undo();
+		}
+	}
+	return [runs[0]!, runs[1]!];
+}
+
 describe("context notes after a partial resume", () => {
 	// If this regresses, the context notes tool in a resumed process walks the whole branch to read the notebook and
 	// the leaf, meets the fence and fails, where a full open answers and saves.
@@ -2145,48 +2288,40 @@ describe("context notes after a partial resume", () => {
 			tail: manager =>
 				manager.appendCustomEntry(CONTEXT_NOTES_ENTRY_TYPE, { version: 1, text: "notes after the cut" }),
 		});
-		const settings = Settings.isolated({ "compaction.experimentalContextManagement": true });
-		const runs: { reads: Reads; loaded: boolean; result: unknown }[] = [];
-		for (const [storage, full] of [
-			[new FileSessionStorage(), false],
-			[new FullReadStorage(), true],
-		] as const) {
-			await Bun.write(f.file, f.bytes);
-			const undo = deterministic(REOPEN_IDS);
-			const manager = await SessionManager.open(f.file, f.dir, storage, { suppressBreadcrumb: true });
-			try {
-				expect(manager.isHistoryLoaded()).toBe(full);
-				const before = countersNow();
-				const tool = ContextNotesTool.createIf({
-					cwd: f.dir,
-					hasUI: false,
-					settings,
-					getSessionFile: () => manager.getSessionFile() ?? null,
-					getSessionId: () => manager.getSessionId(),
-					getSessionSpawns: () => null,
-					sessionManager: manager,
-				});
-				if (!tool) throw new Error("Expected the context notes tool");
-				const read = await tool.execute("read", {});
-				const saved = await tool.execute("write", { text: "notes the resumed process wrote" });
-				const reread = await tool.execute("reread", {});
-				runs.push({
-					reads: readsSince(before),
-					loaded: manager.isHistoryLoaded(),
-					result: withMintedIdsNamed([read.details, saved.details, reread.details]),
-				});
-			} finally {
-				await manager.close();
-				undo();
-			}
-		}
-		const [partial, full] = runs as [(typeof runs)[number], (typeof runs)[number]];
+		const [partial, full] = await onBothNotebooks(f, async tool => {
+			const read = await tool.execute("read", {});
+			const saved = await tool.execute("write", { text: "notes the resumed process wrote" });
+			const reread = await tool.execute("reread", {});
+			return [read.details!, saved.details!, reread.details!];
+		});
 		expect(partial.reads).toEqual(NO_READS);
 		expect(partial.loaded).toBe(false);
 		expect(full.reads).toEqual(FULL_READS);
 		expect(partial.result).toContain('"notes after the cut"');
 		expect(partial.result).toContain('"notes the resumed process wrote"');
 		expect(partial.result).toBe(full.result);
+	}, 120_000);
+
+	// If this regresses, the context notes tool in a resumed process answers that no notes are stored where the newest
+	// revision lies before the cut, and the agent goes on without the notes a full open gives it.
+	it("reads a notebook whose newest revision lies before the cut after reading the history once, as a full open does", async () => {
+		using dir = TempDir.createSync("@omp-resume-context-notes-before-cut-");
+		const f = await generate(dir.path(), {
+			newest: "keeps",
+			beforeCut: manager => {
+				manager.appendCustomEntry(CONTEXT_NOTES_ENTRY_TYPE, { version: 1, text: "older notes" });
+				manager.appendCustomEntry(CONTEXT_NOTES_ENTRY_TYPE, { version: 1, text: "notes before the cut" });
+			},
+		});
+		const [partial, full] = await onBothNotebooks(f, async tool => [(await tool.execute("read", {})).details!]);
+		expect(full.result).toContain('"notes before the cut"');
+		expect(partial.result).toBe(full.result);
+		expect(partial.reads).toEqual({
+			loads: 1,
+			fallbacks: { "read the context notes before the cut": 1 },
+			fences: 0,
+		});
+		expect(full.reads).toEqual(FULL_READS);
 	}, 120_000);
 });
 
