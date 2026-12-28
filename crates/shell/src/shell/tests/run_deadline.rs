@@ -9,17 +9,11 @@
 //! The clock is paused, so every time below is the runtime's, not the
 //! machine's, and each line of output is read as a chunk of its own
 //! (`READ_LEN`), so the drain's length does not depend on how the pipe's
-//! bytes happen to be read. The slow-consumer and no-deadline tests off
-//! Linux, the drain-stall test and the close tests at the end are the
-//! exceptions (see there).
+//! bytes happen to be read. The no-deadline test off Linux and the close
+//! tests at the end are the exceptions (see there).
 
 use super::*;
-use crate::{
-	cancel::Deadline,
-	commands::{
-		SessionCommandFuture, SessionCommandHandler, SessionCommandRequest, SessionCommandResult,
-	},
-};
+use crate::testkit::checkpoint::Checkpoint;
 
 /// Ten lines of seven bytes each.
 const TEN_LINES: &str = "for i in 0 1 2 3 4 5 6 7 8 9; do echo chunk$i; done";
@@ -32,45 +26,13 @@ fn deadline() -> CancelToken {
 	CancelToken::with_timeout(Some(DEADLINE))
 }
 
-/// The command `written`, which a test provides and its script ends with: at
-/// its call all the script wrote is in the run's pipe.
-///
-/// The paused clock does not wait for the thread that writes a run's output
-/// on macOS and Windows (`sys::fs::BlockingWriter`), so while the script
-/// writes, the clock can move to any timer that is set. The times of a test
-/// whose script writes therefore start at this call.
-struct Written {
-	deadline: Option<Arc<Deadline>>,
-	called:   CancellationToken,
-}
-
-impl SessionCommandHandler for Written {
-	fn call(&self, _request: SessionCommandRequest) -> SessionCommandFuture {
-		if let Some(deadline) = &self.deadline {
-			deadline.resume();
-		}
-		self.called.cancel();
-		Box::pin(async {
-			Ok(SessionCommandResult {
-				stdout:    String::new(),
-				stderr:    String::new(),
-				exit_code: 0,
-			})
-		})
-	}
-}
-
-/// `written` for one run; the run's token, whose `timeout` starts at the
-/// call; and a token that the call cancels.
+/// The command `written`, with which a script reaches its [`Checkpoint`];
+/// the run's token, whose `timeout` starts there; and a token cancelled
+/// there.
 fn from_written(timeout: Option<Duration>) -> (SessionCommands, CancelToken, CancellationToken) {
-	let deadline = timeout.map(|timeout| Arc::new(Deadline::new(timeout)));
-	if let Some(deadline) = &deadline {
-		deadline.pause();
-	}
-	let called = CancellationToken::new();
-	let handler = Written { deadline: deadline.clone(), called: called.clone() };
-	let commands = SessionCommands::new(["written".to_owned()], Arc::new(handler));
-	(commands, CancelToken::with_deadline(deadline), called)
+	let (checkpoint, cancel) = Checkpoint::new(timeout);
+	let written = checkpoint.reached();
+	(checkpoint.commands(), cancel, written)
 }
 
 /// What `run` gives, within `limit` of the call that cancels `written`.
@@ -129,33 +91,35 @@ fn ten_chunks() -> Vec<String> {
 	(0..10).map(|i| format!("chunk{i}\n")).collect()
 }
 
-/// The reviewer's case: a command that ends at once, a 1.5 s deadline, and a
-/// consumer that takes its ten chunks a second apart. The drain outlasts the
-/// deadline; the run reports the command's status and every chunk.
+/// A command that ends at once, a 1.5 s deadline, and a consumer that takes
+/// its ten chunks a second apart. The drain outlasts the deadline; the run
+/// reports the command's status and every chunk.
 ///
-/// The clock is paused on Linux only. On macOS and Windows each write to the
-/// run's output pipe goes to the descriptor's writer thread
-/// (`sys::fs::BlockingWriter`), a thread the paused clock does not wait
-/// for: while the shell waits for it to write a line, every task may be
-/// waiting, and the runtime would move its clock on to the deadline before
-/// the command has ended. There the clock runs: the command has `DEADLINE`
-/// to run, and the consumer's second between chunks is within `DRAIN_STALL`.
-#[cfg_attr(target_os = "linux", tokio::test(start_paused = true))]
-#[cfg_attr(not(target_os = "linux"), tokio::test)]
+/// The deadline and the consumer start once the script wrote every line.
+#[tokio::test(start_paused = true)]
 async fn a_slow_consumer_past_the_deadline_keeps_the_status_and_every_chunk() {
 	let _lines = OneReadPerLine::new();
 	let (tx, rx) = flume::bounded::<String>(0);
-	let consumer = slow_consumer(rx);
-	let started = time::Instant::now();
+	let (commands, cancel, written) = from_written(Some(DEADLINE));
+	let consuming = tokio::spawn(async move {
+		written.cancelled().await;
+		(time::Instant::now(), slow_consumer(rx))
+	});
 	let result = Shell::new(None)
 		.run(
-			ShellRunOptions { command: TEN_LINES.into(), ..Default::default() },
+			ShellRunOptions {
+				command: format!("{TEN_LINES}; written"),
+				commands: Some(commands),
+				..Default::default()
+			},
 			Some(tx),
-			deadline(),
+			cancel,
 		)
 		.await
 		.expect("run");
-	let ran = started.elapsed();
+	let ended = time::Instant::now();
+	let (started, consumer) = consuming.await.expect("start the consumer");
+	let ran = ended - started;
 	assert_eq!(
 		(result.exit_code, result.timed_out, result.cancelled, result.output_dropped),
 		(Some(0), false, false, false)
@@ -165,20 +129,27 @@ async fn a_slow_consumer_past_the_deadline_keeps_the_status_and_every_chunk() {
 	assert!(ran >= Duration::from_secs(9), "the run ended after {ran:?}");
 }
 
-/// The same through `execute_shell_streams`' byte readers, on Unix and on
-/// the same clocks. The Windows byte reader's drain of what its pipe holds
-/// is `output_drain`'s.
+/// The same through `execute_shell_streams`' byte readers, on Unix. The
+/// Windows byte reader's drain of what its pipe holds is `output_drain`'s.
 #[cfg(unix)]
-#[cfg_attr(target_os = "linux", tokio::test(start_paused = true))]
-#[cfg_attr(not(target_os = "linux"), tokio::test)]
+#[tokio::test(start_paused = true)]
 async fn streams_with_a_slow_consumer_past_the_deadline_keep_the_status_and_every_chunk() {
 	let _lines = OneReadPerLine::new();
 	let (tx, rx) = flume::bounded::<Bytes>(0);
-	let consumer = slow_consumer(rx);
+	let (checkpoint, cancel) = Checkpoint::new(Some(DEADLINE));
+	let written = checkpoint.reached();
+	let consumer = tokio::spawn(async move {
+		written.cancelled().await;
+		slow_consumer(rx).await.expect("consumer")
+	});
 	let result = execute_shell_streams(
-		ShellExecuteOptions { command: TEN_LINES.into(), ..Default::default() },
+		ShellExecuteOptions {
+			command: format!("{TEN_LINES}; test -e written://done"),
+			filesystem: checkpoint.filesystem(),
+			..Default::default()
+		},
 		StreamSinks { stdout: Some(tx), stderr: None },
-		deadline(),
+		cancel,
 	)
 	.await
 	.expect("execute");
@@ -199,34 +170,35 @@ async fn streams_with_a_slow_consumer_past_the_deadline_keep_the_status_and_ever
 /// `DRAIN_STALL`: the run reports the command's status and that the output
 /// it did not take was dropped.
 ///
-/// The clock runs here: the command's output goes through the descriptor's
-/// writer thread on macOS (and on Linux for a pipe whose private
-/// description cannot be opened), a thread the paused clock does not wait
-/// for, so a paused runtime can move its clock to the deadline while the
-/// line is still on its way, and the run then reads as timed out. Its times
-/// are therefore the machine's: the command has `DEADLINE` to run, and the
-/// run ends once the drain has stalled, which a loaded machine reaches late
-/// but never early. It must end within the release base's bound, 250 ms
-/// after the stall (Unix 3.75 s, Windows 6.75 s); a drain that never ends
-/// fails once a second `DRAIN_STALL` has passed instead of hanging. The next
-/// test holds the same bound on the paused clock, for `drain_readers` alone.
-#[tokio::test]
+/// The clock is paused, so a loaded machine can neither bring the deadline
+/// before the command's end nor the drain's end past its bound. While a
+/// drain that never ends leaves the runtime idle, the clock moves on to the
+/// watchdog, a second `DRAIN_STALL`. The clock stands still during a call
+/// that blocks the runtime's thread or runs on its blocking pool: such time
+/// is not measured, and only the runner's limit ends one that never returns.
+#[tokio::test(start_paused = true)]
 async fn past_the_deadline_a_consumer_that_takes_nothing_ends_the_drain_after_drain_stall() {
 	let (tx, rx) = flume::bounded::<String>(0);
-	let started = time::Instant::now();
+	let (commands, cancel, written) = from_written(Some(DEADLINE));
 	let shell = Shell::new(None);
 	let run = shell.run(
-		ShellRunOptions { command: "echo one".into(), ..Default::default() },
+		ShellRunOptions {
+			command: "echo one; written".into(),
+			commands: Some(commands),
+			..Default::default()
+		},
 		Some(tx),
-		deadline(),
+		cancel,
 	);
 	let bound = DEADLINE + DRAIN_STALL + Duration::from_millis(250);
 	let watchdog = DEADLINE + 2 * DRAIN_STALL;
-	let result = time::timeout(watchdog, run)
-		.await
-		.unwrap_or_else(|_| panic!("the drain did not end within {watchdog:?}"))
-		.expect("run");
-	let ran = started.elapsed();
+	let measuring = async {
+		written.cancelled().await;
+		time::Instant::now()
+	};
+	let (result, started) = tokio::join!(within(watchdog, &written, run), measuring);
+	let ran = time::Instant::now() - started;
+	let result = result.expect("run");
 	assert_eq!(
 		(result.exit_code, result.timed_out, result.cancelled, result.output_dropped),
 		(Some(0), false, false, true)
@@ -240,13 +212,13 @@ async fn past_the_deadline_a_consumer_that_takes_nothing_ends_the_drain_after_dr
 	assert!(rx.try_recv().is_err(), "the chunk nobody took is dropped");
 }
 
-/// The timing of the test above on the paused clock: past the deadline,
-/// `drain_readers` ends a drain whose consumer takes nothing `DRAIN_STALL`
-/// after the deadline, or after the last chunk taken past it, not later
-/// (within the 250 ms the release base's bound allowed). The readers never
-/// end and the consumer's activity is this test's own writer, on the paused
-/// clock: the times are exact on every platform. A drain that never ends
-/// fails at a second `DRAIN_STALL`, a timer the paused clock moves to.
+/// The timing of the test above in `drain_readers` alone: past the deadline,
+/// it ends a drain whose consumer takes nothing `DRAIN_STALL` after the
+/// deadline, or after the last chunk taken past it, and at most 250 ms
+/// later. The readers never end and the
+/// consumer's activity is this test's own writer, on the paused clock: the
+/// times are exact on every platform. A drain that never ends fails at a
+/// second `DRAIN_STALL`, a timer the paused clock moves to.
 #[tokio::test(start_paused = true)]
 async fn a_stalled_drain_ends_drain_stall_after_the_deadline_or_its_last_chunk() {
 	for taken in [None, Some(DEADLINE + Duration::from_secs(1))] {
@@ -296,8 +268,8 @@ async fn a_stalled_drain_ends_drain_stall_after_the_deadline_or_its_last_chunk()
 /// that works on each chunk for `2 * DRAIN_STALL`, longer than any stall or
 /// shutdown bound a drain has, still gets every chunk, and the run reports
 /// the command's status with nothing lost. The clock is paused on Linux
-/// only, as in the slow-consumer tests above: elsewhere a paused runtime
-/// could move its clock to the watchdog while the writer thread writes.
+/// only: elsewhere a paused runtime could move its clock to the watchdog
+/// while the writer thread writes.
 #[cfg_attr(target_os = "linux", tokio::test(start_paused = true))]
 #[cfg_attr(not(target_os = "linux"), tokio::test)]
 async fn a_no_deadline_drain_waits_at_its_consumers_pace_without_a_stall_bound() {
@@ -449,7 +421,7 @@ async fn a_chain_segment_after_the_deadline_does_not_start() {
 	let shell = Shell::new(Some(ShellOptions { minimizer: Some(minimizer), ..Default::default() }));
 	// The first segment, a function since a segment is one simple command.
 	let first = "first() { printf 'one\\n'; written; }";
-	shell
+	let defined = shell
 		.run(
 			ShellRunOptions { command: first.into(), ..Default::default() },
 			None,
@@ -457,6 +429,7 @@ async fn a_chain_segment_after_the_deadline_does_not_start() {
 		)
 		.await
 		.expect("define the first segment");
+	assert_eq!(defined.exit_code, Some(0), "the first segment is not defined");
 	let marker = root.join("second-segment-ran");
 	let command = format!("first; printf two > '{}'", marker.display());
 	let (commands, cancel, _) = from_written(Some(DEADLINE));
