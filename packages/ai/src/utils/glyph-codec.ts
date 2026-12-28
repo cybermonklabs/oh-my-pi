@@ -29,9 +29,9 @@ interface GlyphEncodedContext extends Context {
 }
 
 /** Per-request glyph codec applied at the provider wire boundary. */
-export interface GlyphCodec {
+export interface GlyphCodec<C extends Context = Context> {
 	/** Context with model-bound glyphs encoded and one conditional convention notice. */
-	context: Context;
+	context: C;
 	/** Decodes glyph tokens live: text and tool-call deltas, partial snapshots, completed tool calls, and the terminal message. */
 	wrap(inner: AssistantMessageEventStream): AssistantMessageEventStream;
 	/** Decodes Cursor Pi calls and encodes their provider-bound results. */
@@ -58,7 +58,7 @@ export function decodeGlyphText(text: string): string {
  * Encode a context for the provider wire without mutating stored history.
  * Reapplying it to the returned branded context is an inert identity pass.
  */
-export function applyGlyphCodec(context: Context): GlyphCodec {
+export function applyGlyphCodec<C extends Context>(context: C): GlyphCodec<C> {
 	if (isGlyphEncodedContext(context)) {
 		return {
 			context,
@@ -72,7 +72,7 @@ export function applyGlyphCodec(context: Context): GlyphCodec {
 	let noticeAdded = false;
 	let systemPrompt = context.systemPrompt;
 	let tools = context.tools;
-	let messages = context.messages;
+	let messages: Message[] = context.messages;
 
 	// Context.systemPrompt is typed string[], but legacy (earendil-works)
 	// extensions pass a bare string; provider paths tolerate it via
@@ -127,7 +127,9 @@ export function applyGlyphCodec(context: Context): GlyphCodec {
 	};
 	let cursorHandlersWrapped = false;
 	return {
-		context: encodedContext,
+		// The encoded messages are the given ones with only their text replaced, so they keep the given shape (a
+		// `ProviderContext` stays one).
+		context: encodedContext as GlyphEncodedContext & C,
 		wrap(inner) {
 			return active || cursorHandlersWrapped ? wrapGlyphStream(inner) : inner;
 		},

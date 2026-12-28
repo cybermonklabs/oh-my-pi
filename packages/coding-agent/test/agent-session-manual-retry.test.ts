@@ -774,10 +774,10 @@ describe("AgentSession manual retry", () => {
 		session = undefined;
 
 		const restoredMessages = reopenedManager.buildSessionContext().messages;
-		// The failed tool-call turn AND its paired synthetic tool result are both
-		// dropped from provider context — leaving a stranded tool result with no
-		// preceding tool_use would be rejected by provider converters.
-		expect(restoredMessages.map(message => message.role)).toEqual(["user"]);
+		// The failed tool-call turn ends its run and no message of the runs follows it: the rebuild keeps it with its
+		// paired synthetic tool result as messages, where the live context holds them. Both stay, so no tool result is
+		// stranded without its tool_use, which provider converters reject.
+		expect(restoredMessages.map(message => message.role)).toEqual(["user", "assistant", "toolResult"]);
 		const transcriptMessages = reopenedManager.buildSessionContext({ transcript: true }).messages;
 		expect(transcriptMessages.at(-1)?.role).toBe("toolResult");
 		const transcriptAssistant = transcriptMessages.findLast(
@@ -803,8 +803,8 @@ describe("AgentSession manual retry", () => {
 		});
 		session.subscribe(() => {});
 
-		// Provider context dropped the failed turn, so the tail predicate must
-		// fall back to the persisted display transcript (mirrors retry()).
+		// The provider context holds the failed turn and its placeholder at its tail, as the live context did, so the
+		// tail predicate finds them there (mirrors retry()).
 		expect(session.hasAbortedToolCallTail).toBe(true);
 		await expect(session.retry()).resolves.toBe(true);
 		await session.waitForIdle();

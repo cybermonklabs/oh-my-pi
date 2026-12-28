@@ -6,7 +6,12 @@ import { createAssistantMessage, createUserMessage } from "./helpers";
 
 /** A reply the host marks as one no run's request answered: a run's view of the history leaves it out. */
 function outsideReply(text: string): AgentMessage {
-	return { ...createAssistantMessage([{ type: "text", text }]), outside: true };
+	// The mark is this test's own: no message type declares it.
+	const reply: AgentMessage & { outside: true } = {
+		...createAssistantMessage([{ type: "text", text }]),
+		outside: true,
+	};
+	return reply;
 }
 
 /** The view a continuation's run reads the history through: every message but the marked replies. */

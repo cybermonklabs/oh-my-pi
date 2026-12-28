@@ -677,7 +677,7 @@ import {
 	type SystemPromptPreparation,
 } from "./session-tools";
 import { promptCacheModelKey, resolveKimiApiFormat, resolveWebsocketPreference } from "./settings-stream-fn";
-import type { ShakeMode, ShakeResult } from "./shake-types";
+import type { KeptTurnMarkFailure, ShakeMode, ShakeResult } from "./shake-types";
 import { SESSION_OPEN_CLAIM_WAIT_MS } from "./sql-session-storage";
 import { ProviderFallbackRecord } from "./provider-fallback-record";
 import { carryImageDrops, type RecordedImageDrop, recordedImageDrops } from "./provider-image-budget";
@@ -5364,6 +5364,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#buildVisibleCompactionContext(includeUnpersisted ? this.agent.state.messages : []),
 			buildDisplaySessionContext: (model, options) => this.buildDisplaySessionContext(model, options),
 			replaceMessagesFromSessionContext: messages => this.replaceMessagesFromSessionContext(messages),
+			markKeptTurns: () => this.#recovery.markKeptTurns(),
 			appendEvalStateContext: () => this.#appendLiveEvalStateContext(),
 			persistEvalStateContext: () => {
 				// The rewritten history carries no snapshot yet, so always build one.
@@ -8100,6 +8101,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 				return;
 			}
+			// A reply that ended before a stop moved the generation on (an Esc as a failed continuation's message ends),
+			// and that the live context still holds: the next request sends it, so the file records it too, on the
+			// branch it ended on.
+			if (message.role === "assistant" && this.agent.state.messages.includes(message)) {
+				await this.#persistSessionMessageIfMissing(
+					message,
+					this.#promptGeneration,
+					() =>
+						this.#isOriginJournal(origin) &&
+						this.sessionManager.getBranchSelectionVersion() === origin.branch.version,
+					origin,
+				);
+				return;
+			}
 			// The message has already left the agent queue. If it was a deferred TTSR
 			// delivery, queue cleanup cannot clear its reservation.
 			if (message.role === "custom" && message.customType === "ttsr-injection") {
@@ -10632,7 +10647,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Publish a run's settle: report idle, emit the public `agent_end` (held out
 	 * of the eager display pass until maintenance routing decides whether the
 	 * agent continues), then notify extensions. A deferred end can publish again
-	 * after the work it was waiting for drains without resuming it.
+	 * after the work it was waiting for drains without resuming it. Every way a
+	 * run stops publishes here, so an end with the agent's own work over first
+	 * marks the kept turns the live context still holds
+	 * ({@link TurnRecovery.markKeptTurnsAtRunEnd}).
 	 */
 	async #settleAgentEnd(
 		event: AgentEndEvent,
@@ -10642,7 +10660,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#settledAgentEnds.add(event);
 		// This run's own end supersedes any end an earlier run left open for a continuation.
 		this.#continuationAgentEnd = undefined;
-		this.#emitRunState("idle");
 		// Tagged isTerminal so subscribers can tell final settles from scheduled
 		// continuations, and `yielded` so they can tell the agent's own follow-up
 		// work (retries, reminders, compaction) from a finished turn that only
@@ -10650,10 +10667,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// `yielded` alone also covers queued steer/follow-up and IRC continuations,
 		// which `#flushPendingAgentEnd` re-tags non-terminal.
 		const awaitingAsyncWork = options?.willContinue === true && options.awaitingAsyncWork === true;
+		const yielded = !options?.willContinue || awaitingAsyncWork;
+		// No continuation of the agent's own follows a yielded end: the next request sends the kept turns the live
+		// context holds, so they are marked before the session reports idle. Nothing to mark awaits nothing.
+		const keptTurnMarks = yielded ? this.#recovery.markKeptTurnsAtRunEnd() : undefined;
+		if (keptTurnMarks) {
+			try {
+				await keptTurnMarks;
+			} catch (error) {
+				logger.error("Marking the kept turns at a run's end failed", { error: String(error) });
+			}
+		}
+		this.#emitRunState("idle");
 		await this.#emitSessionEvent({
 			...event,
 			isTerminal: !options?.willContinue,
-			yielded: !options?.willContinue || awaitingAsyncWork,
+			yielded,
 			...(awaitingAsyncWork ? { awaitingAsyncWork } : {}),
 		});
 		void this.#emitAgentEndNotification([...activeMessages], options).catch(err => {
@@ -14277,7 +14306,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#maintenance.speculationState;
 	}
 	/** Strip image content from the current branch and persist the rewrite. */
-	async dropImages(): Promise<{ removed: number; tokensFreed: number }> {
+	async dropImages(): Promise<{ removed: number; tokensFreed: number; keptTurnMarks?: KeptTurnMarkFailure }> {
 		// The rewrite writes every entry: those before the newest compaction's cut are read first.
 		if (this.sessionManager.isHistoryLoaded?.() === false) await this.sessionManager.loadHistory();
 		return this.#maintenance.dropImages();
