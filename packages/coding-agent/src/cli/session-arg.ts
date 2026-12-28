@@ -1,6 +1,7 @@
 import * as path from "node:path";
 import { findMostRecentSession, resolveResumableSession } from "../session/session-listing";
 import { SessionManager } from "../session/session-manager";
+import { ownSessionFilter } from "../session/session-paths";
 import { defaultSessionStorage } from "../session/session-storage";
 import { installConfiguredSessionStorage, SessionStorageConfigError } from "../session/session-storage-config";
 
@@ -41,7 +42,10 @@ export async function resolveSessionFileArg(sessionArg: string | undefined, cwd:
 		if (!match) throw new Error(`Session "${sessionArg}" not found.`);
 		return match.session.path;
 	}
-	const recent = await findMostRecentSession(SessionManager.getDefaultSessionDir(cwd, undefined, storage));
+	const dir = SessionManager.getDefaultSessionDir(cwd, undefined, storage);
+	// Another directory can share the bucket's name (`~/foo/bar` and `~/foo-bar`): pick only this one's sessions.
+	const own = ownSessionFilter(cwd, dir);
+	const recent = await findMostRecentSession(dir, storage, session => own(session.cwd));
 	if (!recent) throw new Error(`No sessions found for ${cwd}. Pass a session file or id.`);
 	return recent;
 }

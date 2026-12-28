@@ -6,6 +6,7 @@ import {
 	computeDefaultSessionDir,
 	hasPositiveMovedProjectEvidence,
 	readCwdIdentity,
+	resetSessionMigrationStateForTests,
 	writeTerminalBreadcrumb,
 } from "@oh-my-pi/pi-coding-agent/session/session-paths";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -74,6 +75,9 @@ describe("legacy session directory migration", () => {
 						expect(fs.readFileSync(path.join(oldDir, "active.jsonl"), "utf8")).toBe("legacy\n");
 						expect(fs.readFileSync(path.join(destination, "active.jsonl"), "utf8")).toBe("canonical\n");
 					} else {
+						// The old name goes at the next start, once it was quiet for a start.
+						resetSessionMigrationStateForTests();
+						computeDefaultSessionDir(cwd, new FileSessionStorage(), sessionsRoot);
 						expect(fs.existsSync(oldDir)).toBe(false);
 					}
 				} finally {
@@ -120,7 +124,9 @@ describe("legacy session directory migration", () => {
 		const source = path.join(legacyDir, "active.jsonl");
 		const destination = path.join(canonicalDir, "active.jsonl");
 		fs.mkdirSync(legacyDir, { recursive: true });
-		fs.writeFileSync(source, "live-before\n");
+		// A session of this cwd, so the header rule lets it reach the collision guard.
+		const head = `${JSON.stringify({ type: "session", version: 3, id: "active", timestamp: "2025-01-01T00:00:00Z", cwd })}\n`;
+		fs.writeFileSync(source, `${head}live-before\n`);
 		fs.writeFileSync(destination, "stale\n");
 		const fd = fs.openSync(source, "a");
 
@@ -128,7 +134,7 @@ describe("legacy session directory migration", () => {
 		fs.writeSync(fd, "live-after\n");
 		fs.closeSync(fd);
 
-		expect(fs.readFileSync(source, "utf8")).toBe("live-before\nlive-after\n");
+		expect(fs.readFileSync(source, "utf8")).toBe(`${head}live-before\nlive-after\n`);
 		expect(fs.readFileSync(destination, "utf8")).toBe("stale\n");
 	});
 
@@ -143,10 +149,12 @@ describe("legacy session directory migration", () => {
 
 		fs.mkdirSync(legacyDir, { recursive: true });
 		const recreated = path.join(legacyDir, "active.jsonl");
-		fs.writeFileSync(recreated, "older-process-write\n");
+		// A session of this cwd, so the header rule lets it reach the collision guard.
+		const head = `${JSON.stringify({ type: "session", version: 3, id: "active", timestamp: "2025-01-01T00:00:00Z", cwd })}\n`;
+		fs.writeFileSync(recreated, `${head}older-process-write\n`);
 		computeDefaultSessionDir(cwd, storage, sessionsRoot);
 
-		expect(fs.readFileSync(recreated, "utf8")).toBe("older-process-write\n");
+		expect(fs.readFileSync(recreated, "utf8")).toBe(`${head}older-process-write\n`);
 		expect(fs.readFileSync(destination, "utf8")).toBe("canonical\n");
 	});
 });
@@ -187,7 +195,7 @@ function newMachine(): Machine {
 	return machine;
 }
 
-/** Start omp once in `cwd` on `machine`: a new process, so the once-per-process legacy home sweep runs again. */
+/** Start omp once in `cwd` on `machine`: a new process, which sweeps the legacy buckets unless a start recorded it. */
 function startOmp(machine: Machine, action: "create" | "list", cwd: string): unknown {
 	const out = path.join(machine.tmp, `probe-${Bun.randomUUIDv7()}.json`);
 	const child = Bun.spawnSync([process.execPath, SESSION_START_PROBE, action, cwd, out], {
@@ -227,7 +235,7 @@ function fileUnderLegacyName(from: string, to: string): void {
 	fs.rmdirSync(from);
 }
 
-describe("legacy home sweep at each process start", () => {
+describe("legacy home sweep at the first start", () => {
 	const TIMEOUT = 180_000;
 
 	test(
@@ -275,11 +283,13 @@ describe("legacy home sweep at each process start", () => {
 			const observed = {
 				listedInHome: listedIds(machine, machine.inHome),
 				moved: fs.existsSync(made.file),
-				// Each entry the session left under the legacy name, or "removed" once it moved whole.
-				legacyLeft: fs.existsSync(legacy) ? fs.readdirSync(legacy).sort() : "removed",
+				// A start beside home: it lists none of ~/x's sessions, and removes the old names, quiet since the start
+				// in ~/x that placed the new ones.
 				listedBeside: listedIds(machine, machine.beside),
+				// Each entry the session left under the legacy name: none. The directory stays, as /home/u-x's own.
+				legacyLeft: fs.existsSync(legacy) ? fs.readdirSync(legacy).sort() : "removed",
 			};
-			expect(observed).toEqual({ listedInHome: [made.id], moved: true, legacyLeft: "removed", listedBeside: [] });
+			expect(observed).toEqual({ listedInHome: [made.id], moved: true, listedBeside: [], legacyLeft: [] });
 		},
 		TIMEOUT,
 	);
@@ -301,6 +311,8 @@ describe("legacy home sweep at each process start", () => {
 			fs.writeFileSync(artifact, "artifact\n");
 			const headerless = path.join(shared, "headerless.jsonl");
 			fs.writeFileSync(headerless, "not a session header\n");
+			// The starts above recorded a sweep (the done record); an omp from before home-relative names left none.
+			fs.rmSync(path.join(machine.sessions, ".legacy-migration-done"));
 			const observed = {
 				// The first start sweeps; each start after it reads where the sessions ended up.
 				sweptFromBeside: listedIds(machine, machine.beside),

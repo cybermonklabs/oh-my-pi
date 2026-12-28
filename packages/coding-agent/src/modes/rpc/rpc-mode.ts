@@ -61,6 +61,7 @@ import type {
 } from "../../session/agent-session-types";
 import { CACHE_WARMING_MODES } from "../../session/cache-warmer";
 import { findMostRecentSessionWithContinuation } from "../../session/session-listing";
+import { ownSessionFilter } from "../../session/session-paths";
 import { probeSessionLeases } from "../../session/session-storage";
 import { SessionExclusiveStopError } from "../../session/session-manager";
 import {
@@ -1213,12 +1214,15 @@ export async function handleRpcSessionChange(
 	throw new Error("Unsupported RPC session change command");
 }
 
-/** `requestedModel` is optional: a host that records no requested model compares the model it serves. */
+/**
+ * `requestedModel` is optional: a host that records no requested model compares the model it serves. Without
+ * `sessionManager`, the session's cwd is the process's.
+ */
 export type RpcOpenSessionSession = Pick<
 	AgentSession,
 	"newSession" | "switchSession" | "sessionFile" | "sessionId" | "messages" | "model" | "setModel"
 > &
-	Partial<Pick<AgentSession, "requestedModel">>;
+	Partial<Pick<AgentSession, "requestedModel" | "sessionManager">>;
 
 /**
  * Continue the newest non-empty session in `sessionDir`, or start a fresh one
@@ -1242,7 +1246,9 @@ export async function openRpcSession(
 ): Promise<RpcOpenSessionResult> {
 	if (!session.sessionFile) throw new Error("open_session requires session persistence (omit --no-session)");
 	const dir = path.resolve(sessionDir);
-	const recent = await findMostRecentSessionWithContinuation(dir);
+	// Another directory can share the bucket's name (`~/foo/bar` and `~/foo-bar`): pick only this one's sessions.
+	const own = ownSessionFilter(session.sessionManager?.getCwd() ?? process.cwd(), dir);
+	const recent = await findMostRecentSessionWithContinuation(dir, undefined, candidate => own(candidate.cwd));
 	const latest = recent ? (recent.continuation?.session.path ?? recent.path) : null;
 	const current = path.resolve(session.sessionFile);
 	const alreadyOpen = latest

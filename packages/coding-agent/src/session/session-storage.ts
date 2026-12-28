@@ -35,6 +35,7 @@ import {
 	type SpendFileIdentity,
 	sameJournalLength,
 	sameJournalState,
+	spendFromMovedSidecar,
 	spendFromSidecar,
 	spendSidecarPath,
 } from "./session-spend";
@@ -1293,6 +1294,81 @@ export function moveSpendSidecar(journal: string, nextJournal: string, held: Hel
 	}
 }
 
+/**
+ * Gives a spend sidecar file whole text: `publish(sidecar, text)` gives the name `sidecar` a file that holds `text`
+ * whole, never by writing a file the name holds in place; it throws when it cannot.
+ */
+export type PublishSpendSidecar = (sidecar: string, text: string) => void;
+
+/**
+ * Bind at `movedTo` the summary that `journal`'s sidecar holds when it names the file now at `movedTo` (a move cut
+ * short before its summary followed; {@link spendFromMovedSidecar}), then remove `journal`'s sidecar. `publish` gives
+ * the bound summary its name at `movedTo`, and `journal`'s sidecar goes only after it, so a write that fails keeps the
+ * summary at the old name. A summary at that name that is this one (an earlier recovery linked it) gives up the name
+ * first; one that already binds `movedTo` (an earlier recovery published it) stays, and `journal`'s goes; any other
+ * stays, and so does `journal`'s. Whether a summary binds `movedTo` now; throws when its write fails.
+ */
+export function recoverMovedSpendSidecar(journal: string, movedTo: string, publish: PublishSpendSidecar): boolean {
+	const orphan = spendSidecarPath(journal);
+	const target = spendSidecarPath(movedTo);
+	let text: string;
+	let state: fs.BigIntStats;
+	try {
+		text = fs.readFileSync(orphan, "latin1");
+		state = fs.statSync(movedTo, { bigint: true });
+	} catch {
+		return false;
+	}
+	const cost = text.length === SPEND_SIDECAR_BYTES ? spendFromMovedSidecar(text, state) : undefined;
+	const bound = cost === undefined ? undefined : encodeSpendSidecar(cost, state);
+	if (bound === undefined) return false;
+	const there = fs.lstatSync(target, { bigint: true, throwIfNoEntry: false });
+	if (there) {
+		const linked = fs.lstatSync(orphan, { bigint: true });
+		if (linked.dev !== there.dev || linked.ino !== there.ino) {
+			if (heldJournalSpend(movedTo) === undefined) return false;
+			removeSpendSidecar(journal);
+			return true;
+		}
+	}
+	publish(target, bound);
+	noteOwnChange(movedTo, state);
+	removeSpendSidecar(journal);
+	return true;
+}
+
+/**
+ * After a move gave the journal `journal` its name (a link, a rename, or a copy of `copiedFrom`), bind the summary
+ * its sidecar holds to the file as it is now: `publish` gives the sidecar's name a new file with the bound summary,
+ * so the summary there is never part written. The summary must name that file ({@link spendFromMovedSidecar}: a link
+ * or a rename moved only its change time), or, for a copy, the file `copiedFrom` at the copy's length (the caller
+ * compared their bytes). Whether a summary binds `journal` now; throws when the write fails, so the move can bind it
+ * at a later start.
+ */
+export function rebindMovedSpendSidecar(journal: string, publish: PublishSpendSidecar, copiedFrom?: string): boolean {
+	const sidecar = spendSidecarPath(journal);
+	let text: string;
+	try {
+		text = fs.readFileSync(sidecar, "latin1");
+	} catch (err) {
+		if (isEnoent(err)) return false;
+		throw err;
+	}
+	if (text.length !== SPEND_SIDECAR_BYTES) return false;
+	const state = fs.statSync(journal, { bigint: true });
+	if (spendFromSidecar(text, state) !== undefined) return true;
+	let cost = spendFromMovedSidecar(text, state);
+	if (cost === undefined && copiedFrom !== undefined) {
+		const source = fs.statSync(copiedFrom, { bigint: true, throwIfNoEntry: false });
+		if (source?.size === state.size) cost = spendFromMovedSidecar(text, source);
+	}
+	const bound = cost === undefined ? undefined : encodeSpendSidecar(cost, state);
+	if (bound === undefined) return false;
+	publish(sidecar, bound);
+	noteOwnChange(journal, state);
+	return true;
+}
+
 /** Remove the spend sidecar of `journal` (a `.jsonl` path), if it has one. Best effort, as {@link moveSpendSidecar}. */
 export function removeSpendSidecar(journal: string): void {
 	if (!journal.endsWith(".jsonl")) return;
@@ -2470,33 +2546,6 @@ function readSessionHeaderIdSync(sessionPath: string): string | undefined {
 			if (id !== undefined || read < SESSION_HEADER_FIRST_READ_BYTES) return id;
 			const full = fs.readSync(fd, sessionHeaderBuffer, 0, SESSION_HEADER_PREFIX_BYTES, 0);
 			return sessionHeaderIdInPrefix(sessionHeaderBuffer.toString("utf8", 0, full));
-		} finally {
-			fs.closeSync(fd);
-		}
-	} catch {
-		return undefined;
-	}
-}
-
-/**
- * The cwd in the header of the session file at `sessionPath`
- * ({@link storedSessionHeaderRecord}), read synchronously from the bounded
- * prefix {@link readSessionHeaderIdSync} reads, or `undefined` when there is no
- * readable file, no header in that prefix, or no absolute cwd in the header.
- */
-export function readSessionHeaderCwdSync(sessionPath: string): string | undefined {
-	try {
-		const fd = fs.openSync(sessionPath, "r");
-		try {
-			const read = fs.readSync(fd, sessionHeaderBuffer, 0, SESSION_HEADER_FIRST_READ_BYTES, 0);
-			let stored = storedSessionHeaderRecord(sessionHeaderBuffer.toString("utf8", 0, read));
-			// Only a file whose header line did not fit is read again.
-			if (stored === undefined && read === SESSION_HEADER_FIRST_READ_BYTES) {
-				const full = fs.readSync(fd, sessionHeaderBuffer, 0, SESSION_HEADER_PREFIX_BYTES, 0);
-				stored = storedSessionHeaderRecord(sessionHeaderBuffer.toString("utf8", 0, full));
-			}
-			const cwd = stored?.header?.cwd;
-			return typeof cwd === "string" && path.isAbsolute(cwd) ? cwd : undefined;
 		} finally {
 			fs.closeSync(fd);
 		}

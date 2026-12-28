@@ -139,6 +139,20 @@ export function spendFromSidecar(text: string, file: SpendFileIdentity): number 
 	return hexCost(match[1]!);
 }
 
+/**
+ * {@link spendFromSidecar} for a journal a move renamed or linked: the sidecar must name the file's device, inode,
+ * size and modification time. Its change time, which a rename or a link moves, is not compared.
+ */
+export function spendFromMovedSidecar(text: string, file: SpendFileIdentity): number | undefined {
+	const match = SIDECAR_FORMAT.exec(text);
+	if (!match) return undefined;
+	if (crcHex(text.slice(0, -10)) !== match[7]) return undefined;
+	const named = identityFields(file);
+	// The last identity field is the change time.
+	for (let field = 0; field < named.length - 1; field++) if (named[field] !== match[field + 2]) return undefined;
+	return hexCost(match[1]!);
+}
+
 /** Whether two states of a journal are one file at one length: the same device, inode and size. */
 export function sameJournalLength(a: SpendFileIdentity, b: SpendFileIdentity): boolean {
 	return a.dev === b.dev && a.ino === b.ino && a.size === b.size;

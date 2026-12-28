@@ -254,6 +254,7 @@ import {
 	computeDefaultSessionDir,
 	hasPositiveMovedProjectEvidence,
 	materializeTerminalBreadcrumb,
+	ownSessionFilter,
 	readTerminalBreadcrumbEntry,
 	resolveManagedSessionRoot,
 	worktreeSessionDirs,
@@ -14432,6 +14433,9 @@ export class SessionManager {
 	): Promise<SessionManager> {
 		const dir = sessionDir ?? SessionManager.getDefaultSessionDir(cwd, undefined, storage);
 		const resolvedCwd = path.resolve(cwd);
+		// Another directory can share the bucket's name (`~/foo/bar` and `~/foo-bar`): pick only this one's sessions.
+		const ownCwd = ownSessionFilter(cwd, dir);
+		const own = (session: SessionInfo) => ownCwd(session.cwd);
 		const breadcrumb = await readTerminalBreadcrumbEntry();
 		let chosenSession: string | null | undefined;
 		let recentSelection: RecentSessionSelection | undefined;
@@ -14468,7 +14472,7 @@ export class SessionManager {
 				// When an explicit sessionDir is reused across the move, the stale
 				// breadcrumb file may be the newest entry there; prefer a genuine
 				// current-cwd session.
-				recentSelection = await findMostRecentSessionWithContinuation(dir, storage);
+				recentSelection = await findMostRecentSessionWithContinuation(dir, storage, own);
 				let newestInTargetDir = recentSelection?.path ?? null;
 				const breadcrumbFile = path.resolve(breadcrumb.sessionFile);
 				const breadcrumbCwdMissing = !fs.existsSync(breadcrumbCwd);
@@ -14538,16 +14542,17 @@ export class SessionManager {
 		}
 
 		if (chosenSession === undefined) {
-			recentSelection = await findMostRecentSessionWithContinuation(dir, storage);
+			recentSelection = await findMostRecentSessionWithContinuation(dir, storage, own);
 			chosenSession = recentSelection?.path ?? null;
 		}
 		if (chosenSession) {
 			const fromBreadcrumb = !!breadcrumb && path.resolve(chosenSession) === path.resolve(breadcrumb.sessionFile);
+			// A link into a copy whose header names the other directory sharing the bucket is not followed either.
 			const continuation = fromBreadcrumb
-				? await findSessionContinuation(chosenSession, storage)
+				? await findSessionContinuation(chosenSession, storage, { accept: own })
 				: chosenSession === recentSelection?.path
 					? recentSelection.continuation
-					: await findRecentSessionContinuation(chosenSession, storage);
+					: await findRecentSessionContinuation(chosenSession, storage, own);
 			if (continuation) {
 				options.onSessionContinuation?.(continuation);
 				chosenSession = continuation.session.path;
@@ -14580,7 +14585,9 @@ export class SessionManager {
 		storage: SessionStorage = defaultSessionStorage(),
 	): Promise<SessionInfo[]> {
 		const dir = sessionDir ?? SessionManager.getDefaultSessionDir(cwd, undefined, storage);
-		const sessions = await listSessions(dir, storage);
+		// Another directory can share the bucket's name (`~/foo/bar` and `~/foo-bar`): list this one's sessions.
+		const own = ownSessionFilter(cwd, dir);
+		const sessions = (await listSessions(dir, storage)).filter(session => own(session.cwd));
 		return sortPinnedFirst(sessions, await loadPinnedSessionIds());
 	}
 
@@ -14610,7 +14617,14 @@ export class SessionManager {
 			loadPinnedSessionIds(),
 			worktreeScope === "repo" ? worktreeSessionDirs(cwd, dir, storage) : [],
 		]);
-		return listSessionsForPicker(dir, storage, pinned, siblingDirs);
+		const listing = await listSessionsForPicker(dir, storage, pinned, siblingDirs);
+		const ownCwd = ownSessionFilter(cwd, dir);
+		const own = (session: SessionInfo) => ownCwd(session.cwd);
+		return {
+			...listing,
+			sessions: listing.sessions.filter(own),
+			complete: listing.complete.then(rows => rows.filter(own)),
+		};
 	}
 
 	/** Picker-facing cross-project listing, same rules and passes as {@link listForPicker}. */

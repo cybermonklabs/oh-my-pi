@@ -23,7 +23,7 @@ import { findArchivedSessionFiles } from "./session-archive";
 import type { SessionHeader } from "./session-entries";
 import { WHOLE_SESSION_ID_RE } from "./session-id-format";
 import { readAdoptionSlices, readSessionHeaderId, sessionHeaderAdoption, visitEntriesFromFile } from "./session-loader";
-import { computeDefaultSessionDir } from "./session-paths";
+import { computeDefaultSessionDir, isLegacyMigrationOldName } from "./session-paths";
 import {
 	defaultSessionStorage,
 	FileSessionStorage,
@@ -1342,9 +1342,25 @@ export function isEmptySession(session: SessionInfo): boolean {
 	return true;
 }
 
-/** Picker-facing view of a session list: empties dropped, pinned sessions kept. */
+/** Picker-facing view of a session list: empties dropped, pinned sessions kept, one row per session id. */
 function filterSessionsForPicker(sessions: SessionInfo[], pinnedIds: ReadonlySet<string>): SessionInfo[] {
-	return sessions.filter(session => pinnedIds.has(session.id) || !isEmptySession(session));
+	return oneRowPerSession(sessions.filter(session => pinnedIds.has(session.id) || !isEmptySession(session)));
+}
+
+/**
+ * One row per session id, in order. The legacy session migration keeps a session's old name beside its new one until
+ * the old name is quiet for one start, so a listing of both buckets finds the session twice: the row kept is the
+ * first, unless that one is the name the migration keeps and the other is not.
+ */
+export function oneRowPerSession<T extends { id: string; path: string }>(sessions: readonly T[]): T[] {
+	const rows = new Map<string, T>();
+	for (const session of sessions) {
+		const first = rows.get(session.id);
+		if (first === undefined) rows.set(session.id, session);
+		else if (isLegacyMigrationOldName(first.path) && !isLegacyMigrationOldName(session.path))
+			rows.set(session.id, session);
+	}
+	return sessions.filter(session => rows.get(session.id) === session);
 }
 
 /**
@@ -1532,15 +1548,18 @@ export interface RecentSessionSelection {
  * Select and follow the most recent non-empty session as one operation.
  * Each candidate is read fresh. Only this operation's own scans are shared
  * with the continuation search; no stat-keyed cache entry is trusted.
+ * `accept` limits the choice to the sessions it accepts (a bucket another
+ * directory shares lists that directory's sessions too).
  */
 export async function findMostRecentSessionWithContinuation(
 	sessionDir: string,
 	storage: SessionStorage = defaultSessionStorage(),
+	accept?: (session: SessionInfo) => boolean,
 ): Promise<RecentSessionSelection | undefined> {
 	const scanned = new Map<string, SessionInfo>();
-	const picked = await mostRecentNonEmptySession(sessionDir, storage, scanned);
+	const picked = await mostRecentNonEmptySession(sessionDir, storage, scanned, accept);
 	if (!picked) return undefined;
-	return { path: picked.path, continuation: await recentSessionContinuation(picked, storage, scanned) };
+	return { path: picked.path, continuation: await recentSessionContinuation(picked, storage, scanned, accept) };
 }
 
 /** The fresh scans of this selection only, optionally retained for its continuation step. */
@@ -1548,6 +1567,7 @@ async function mostRecentNonEmptySession(
 	sessionDir: string,
 	storage: SessionStorage,
 	scanned?: Map<string, SessionInfo>,
+	accept?: (session: SessionInfo) => boolean,
 ): Promise<SessionInfo | undefined> {
 	// A store that cannot read the directory fails the selection: answering "no session" would start a new
 	// conversation in place of the one `--continue` or `open_session` asked for.
@@ -1558,7 +1578,7 @@ async function mostRecentNonEmptySession(
 		// the head window must keep a session from being skipped as empty.
 		for await (const { sessions } of sessionGroups(statNewestFirst(files, storage), storage, true, 0, true)) {
 			for (const session of sessions) scanned?.set(path.resolve(session.path), session);
-			const found = sessions.find(session => !isEmptySession(session));
+			const found = sessions.find(session => !isEmptySession(session) && (accept?.(session) ?? true));
 			if (found) return found;
 		}
 	} catch {
@@ -1567,13 +1587,14 @@ async function mostRecentNonEmptySession(
 	return undefined;
 }
 
-/** Exported for testing */
+/** The most recent session in `sessionDir` that `accept` accepts (every one by default). Exported for testing. */
 export async function findMostRecentSession(
 	sessionDir: string,
 	storage: SessionStorage = defaultSessionStorage(),
+	accept?: (session: SessionInfo) => boolean,
 ): Promise<string | null> {
 	const sessions = await scanSessionDir(sessionDir, storage, false);
-	return sessions[0]?.path ?? null;
+	return (accept ? sessions.find(accept) : sessions[0])?.path ?? null;
 }
 
 /** Where the conversation of a resumed session file went on (see {@link findSessionContinuation}). */
@@ -1726,6 +1747,11 @@ export interface FindSessionContinuationOptions {
 	 * now holds another session, follow the session its name records.
 	 */
 	matchedByFileName?: boolean;
+	/**
+	 * Follow a link only to a copy this accepts: a bucket another directory shares (`~/foo/bar` and `~/foo-bar`)
+	 * holds that directory's sessions too, and a copy whose header names it is not this directory's conversation.
+	 */
+	accept?: (session: SessionInfo) => boolean;
 }
 
 /**
@@ -1786,15 +1812,17 @@ export async function findSessionContinuation(
 	// A shared store (`session.storage: sql`) may hold copies another process wrote since this one loaded the directory.
 	await storage.refresh?.({ dirs: [path.dirname(target)] });
 	const continuations = await continuationsAfter(target, since, storage);
-	const children = continuations.get(rootId);
-	if (!children) return undefined;
+	const accepted = (sessions: SessionInfo[] | undefined) =>
+		options.accept === undefined ? sessions : sessions?.filter(options.accept);
+	const children = accepted(continuations.get(rootId));
+	if (!children?.length) return undefined;
 	const activityOf = activityReader(storage);
 	// A replaced file holds no turn of the session its name records, so every
 	// copy that continues that session counts; otherwise the file is the first copy.
 	const copies = replaced || !start ? [...children] : [start];
 	const seen = new Set([target, ...copies.map(copy => copy.path)]);
 	for (let i = 0; i < copies.length; i++) {
-		const next = continuations.get(copies[i].id);
+		const next = accepted(continuations.get(copies[i].id));
 		if (!next) continue;
 		const { id: newestTurn } = await activityOf(copies[i]);
 		for (const copy of next) {
@@ -1985,16 +2013,21 @@ async function findUnlistedContinuation(
 export async function findRecentSessionContinuation(
 	sessionPath: string,
 	storage: SessionStorage = defaultSessionStorage(),
+	accept?: (session: SessionInfo) => boolean,
 ): Promise<SessionContinuation | undefined> {
 	const picked = await scanSessionFile(path.resolve(sessionPath), storage, { withStatus: false, fresh: true });
-	return picked ? recentSessionContinuation(picked, storage) : undefined;
+	return picked ? recentSessionContinuation(picked, storage, undefined, accept) : undefined;
 }
 
-/** The continuation of a fresh selection; `scanned` belongs only to the operation that made that selection. */
+/**
+ * The continuation of a fresh selection; `scanned` belongs only to the operation that made that selection. A link
+ * is followed, up or down, only to a copy `accept` accepts (every one by default).
+ */
 async function recentSessionContinuation(
 	picked: SessionInfo,
 	storage: SessionStorage,
 	scanned?: ReadonlyMap<string, SessionInfo>,
+	accept?: (session: SessionInfo) => boolean,
 ): Promise<SessionContinuation | undefined> {
 	const target = path.resolve(picked.path);
 	// Walk the links up to the first copy.
@@ -2002,7 +2035,7 @@ async function recentSessionContinuation(
 	const ancestors = new Set([root.path]);
 	while (root.continuationOf) {
 		const parent = await findSessionInDirectory(path.dirname(target), root.continuationOf, storage);
-		if (!parent || ancestors.has(parent.path)) break;
+		if (!parent || ancestors.has(parent.path) || (accept && !accept(parent))) break;
 		ancestors.add(parent.path);
 		root = parent;
 	}
@@ -2015,7 +2048,9 @@ async function recentSessionContinuation(
 	const remaining: SessionInfo[] = [];
 	for (let i = 0; i < copies.length; i++) {
 		const copy = copies[i];
-		const children = (continuations.get(copy.id) ?? []).filter(child => !seen.has(child.path));
+		const children = (continuations.get(copy.id) ?? []).filter(
+			child => !seen.has(child.path) && (accept?.(child) ?? true),
+		);
 		for (const child of children) {
 			seen.add(child.path);
 			parentOf.set(child.path, copy);
@@ -2466,8 +2501,13 @@ export async function findSessionFiles(
 		storage instanceof FileSessionStorage
 			? await dedupeRealPaths(await scanBucketFiles(sessionsRoot, `*_${idPrefix}*.jsonl`))
 			: storage.listFilesSync(sessionsRoot, "*/*.jsonl");
-	// `*_` can also match an underscore inside an id; keep true id-prefix matches only.
-	return files.filter(file => sessionIdFromSessionPath(file)?.startsWith(idPrefix));
+	// `*_` can also match an underscore inside an id; keep true id-prefix matches only, and one name per session (the
+	// legacy migration keeps an old name beside the new one for a start).
+	const matches = files.flatMap(file => {
+		const id = sessionIdFromSessionPath(file);
+		return id?.startsWith(idPrefix) ? [{ id, path: file }] : [];
+	});
+	return oneRowPerSession(matches).map(match => match.path);
 }
 
 /**

@@ -1,5 +1,6 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { blobExtensionForImageMimeType } from "@oh-my-pi/pi-tui/prompt/image-format";
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import {
@@ -393,6 +394,50 @@ function firstRecordFromPrefix(
 	const end = jsonContainerEnd(text, 0);
 	if (end === -1) return final ? { entry: undefined, slot } : HEADER_INCOMPLETE;
 	return { entry: tryParseJson<FileEntry>(text.slice(0, end)) ?? undefined, slot };
+}
+
+/** Whether `p` names one place on its own: on Windows a drive with its root, or a UNC share; elsewhere, absolute. */
+export function isFullyQualifiedPath(p: string): boolean {
+	return process.platform === "win32" ? /^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/])/.test(p) : path.isAbsolute(p);
+}
+
+/**
+ * {@link readSessionHeaderSync} when no header could be read yet: the file could not be read, or it ends inside its
+ * first record, which a writer may still be writing. A later read may find one.
+ */
+export const HEADER_UNREAD = Symbol("header-unread");
+
+/**
+ * The header of the session file at `filePath`, read synchronously as {@link readSessionHeaderId} reads a file:
+ * {@link SESSION_HEADER_FIRST_READ} bytes, and up to {@link SESSION_HEADER_READ_LIMIT} only when the first record
+ * runs past them. `undefined` when the file does not start with a valid session header, {@link HEADER_UNREAD} when
+ * no header could be read yet.
+ */
+export function readSessionHeaderSync(filePath: string): SessionHeader | undefined | typeof HEADER_UNREAD {
+	let fd: number;
+	try {
+		fd = fsSync.openSync(filePath, "r");
+	} catch {
+		return HEADER_UNREAD;
+	}
+	try {
+		for (const limit of [SESSION_HEADER_FIRST_READ, SESSION_HEADER_READ_LIMIT]) {
+			const prefix = Buffer.allocUnsafe(limit);
+			const read = fsSync.readSync(fd, prefix, 0, limit, 0);
+			const first = firstRecordFromPrefix(
+				prefix.subarray(0, read),
+				read === limit && limit === SESSION_HEADER_READ_LIMIT,
+			);
+			if (first !== HEADER_INCOMPLETE) return isValidSessionHeader(first.entry) ? first.entry : undefined;
+			// The file ends inside its first record: its writer may not have finished it.
+			if (read < limit) return HEADER_UNREAD;
+		}
+		return undefined;
+	} catch {
+		return HEADER_UNREAD;
+	} finally {
+		fsSync.closeSync(fd);
+	}
 }
 
 /**

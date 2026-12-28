@@ -3551,6 +3551,17 @@ export declare enum ReadSkip {
 export declare function readTextFromClipboard(): Promise<string | undefined | null>
 
 /**
+ * Rename `from` to `to` only while nothing is at `to`, in one step.
+ *
+ * Returns `"renamed"`; `"exists"` when anything is at `to`, an empty
+ * directory included; or `"unsupported"` when this platform or the
+ * filesystem has no such rename (Windows, other Unix systems, a filesystem
+ * without the flag), so the caller must check and rename under a lock of its
+ * own. Throws for every other failure.
+ */
+export declare function renameNoReplace(from: string, to: string): string
+
+/**
  * Render Mermaid diagram text (flowchart, state, sequence, class, ER, or
  * xychart) to ASCII/Unicode art. Synchronous: callers render inside the
  * TUI compositor.

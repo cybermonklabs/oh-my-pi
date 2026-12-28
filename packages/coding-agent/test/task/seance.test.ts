@@ -248,6 +248,9 @@ describe("seance source resolution", () => {
 			const backupFile = path.join(legacyDir, "orphan.jsonl.1700000000000.bak");
 			await writeSession(backupFile, "orphan-id", cwd);
 			const originalBackup = await fs.readFile(backupFile);
+			// A session of `~/seance-readonly-probe` under its legacy name, which a sweep would move.
+			const legacyJournal = path.join(legacyDir, "probe.jsonl");
+			await writeSession(legacyJournal, "probe-id", path.join(os.homedir(), "seance-readonly-probe"));
 
 			const sourceFile = path.join(defaultSessionDir, "source.jsonl");
 			await writeSession(sourceFile, "source-id", cwd);
@@ -266,6 +269,7 @@ describe("seance source resolution", () => {
 			expect(await fs.readFile(backupFile)).toEqual(originalBackup);
 			expect((await fs.stat(legacyDir)).isDirectory()).toBe(true);
 			await expect(fs.stat(migratedLegacyDir)).rejects.toThrow();
+			expect((await fs.stat(legacyJournal)).isFile()).toBe(true);
 		});
 	});
 });

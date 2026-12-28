@@ -69,6 +69,7 @@ pub mod iso;
 pub mod prof;
 pub mod ps;
 pub mod pty;
+pub mod rename;
 pub mod shell;
 pub mod summary;
 pub mod task;

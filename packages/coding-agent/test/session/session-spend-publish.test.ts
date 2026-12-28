@@ -36,7 +36,10 @@ import {
 	SESSION_STAGING_RE,
 	type SessionStorageWriter,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
-import { computeDefaultSessionDir } from "@oh-my-pi/pi-coding-agent/session/session-paths";
+import {
+	computeDefaultSessionDir,
+	resetSessionMigrationStateForTests,
+} from "@oh-my-pi/pi-coding-agent/session/session-paths";
 import { listTreeJournals } from "@oh-my-pi/pi-coding-agent/modes/subagent-spend-tracker";
 import {
 	copyTranscript,
@@ -1767,6 +1770,14 @@ describe("a copy of an artifacts tree carries each summary to its own bytes (fil
 
 			// Every journal reads its own total at its new path: a rename moves the change time the summary binds, so
 			// the directly renamed one is rebound. Per journal, because one kept summary cannot stand for another's.
+			expect({
+				moved: await spendOf(storage, path.join(canonical, "moved.jsonl")),
+				nested: await spendOf(storage, path.join(canonical, "moved", "Worker.jsonl")),
+				staying: await spendOf(storage, path.join(canonical, "staying.jsonl")),
+			}).toEqual({ moved: 0.25, nested: 3, staying: 0.5 });
+			// The legacy name goes at the next start, once it was quiet for a start, and each journal keeps its total.
+			resetSessionMigrationStateForTests();
+			computeDefaultSessionDir(cwd, storage, root);
 			expect({
 				moved: await spendOf(storage, path.join(canonical, "moved.jsonl")),
 				nested: await spendOf(storage, path.join(canonical, "moved", "Worker.jsonl")),

@@ -7,6 +7,11 @@ import { findMostRecentSession, resolveResumableSession } from "@oh-my-pi/pi-cod
 import { loadEntriesFromFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
+	computeDefaultSessionDir,
+	resetSessionMigrationStateForTests,
+} from "@oh-my-pi/pi-coding-agent/session/session-paths";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import {
 	getConfigRootDir,
 	getSessionsDir,
 	removeSyncWithRetries,
@@ -238,6 +243,9 @@ describe("SessionManager temp cwd session dirs", () => {
 		if (!sessionFile) throw new Error("Expected session file path");
 
 		const expectedDir = path.join(getSessionsDir(), expectedTempSessionDirName(tempCwd));
+		// The old name goes at the next start, once it was quiet for a start.
+		resetSessionMigrationStateForTests();
+		computeDefaultSessionDir(tempCwd, new FileSessionStorage());
 		expect(fs.existsSync(legacyDir)).toBe(false);
 		expect(path.dirname(sessionFile)).toBe(expectedDir);
 		expect(fs.existsSync(path.join(expectedDir, "carried.jsonl"))).toBe(true);
@@ -265,6 +273,8 @@ describe("SessionManager temp cwd session dirs", () => {
 		if (!sessionFile) throw new Error("Expected session file path");
 
 		const expectedDir = path.join(getSessionsDir(), expectedTempSessionDirName(tempCwd));
+		resetSessionMigrationStateForTests();
+		computeDefaultSessionDir(tempCwd, new FileSessionStorage());
 		expect(fs.existsSync(hashedDir)).toBe(false);
 		expect(path.dirname(sessionFile)).toBe(expectedDir);
 		expect(fs.existsSync(path.join(expectedDir, "stranded.jsonl"))).toBe(true);
