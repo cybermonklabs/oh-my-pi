@@ -4202,8 +4202,10 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 	/**
 	 * {@link IndexedSessionStorage.drain}, then the blob writes queued so far,
 	 * then the claim releases in flight, so a closed session's lease is gone.
-	 * With `path`, only the releases of claims that fenced `path`: another
-	 * session's release, which more sessions closing can keep in flight, is not waited for.
+	 * With `path`, no blob write and only the releases of claims that fenced
+	 * `path`: each write of `path` landed the blobs its content names before
+	 * it committed, and another session's queued image or release, which more
+	 * sessions writing images or closing can keep in flight, is not waited for.
 	 */
 	override async drain(path?: string): Promise<void> {
 		try {
@@ -4211,7 +4213,7 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 			// A blob this land tries and still cannot land is warned about; one its pass did not try (see SqlBlobTier)
 			// gets no warning line of its own, since its failure names the blob whose write ended the pass. Either
 			// stays queued, and the drain does not reject for it.
-			await this.#backend.blobs.land().catch(() => undefined);
+			if (path === undefined) await this.#backend.blobs.land().catch(() => undefined);
 		} finally {
 			await (path === undefined ? this.#backend.releasesSettled() : this.#backend.releasesSettledFor(path));
 		}
@@ -4250,10 +4252,10 @@ export class SqlSessionStorage extends IndexedSessionStorage {
  * reads (blob sizes, rows whose bytes do not hash to their key, blob bytes),
  * each row it rewrites, and the reference transaction. On connections that
  * are all repairless its first read, of blob sizes, fails, so it queues no
- * image and writes no reference: it closes r. A drain
- * ({@link SqlSessionStorage.drain}, which lands every queued blob) is a call
- * of its own and one land, so it closes at most r more, however many blobs
- * stay queued.
+ * image and writes no reference: it closes r. A drain of the whole store
+ * ({@link SqlSessionStorage.drain} with no path, which lands every queued
+ * blob) is a call of its own and one land, so it closes at most r more,
+ * however many blobs stay queued; a drain of one path lands none.
  *
  * Bytes that do not hash to their reference are never stored. A blob larger
  * than one row takes is stored as parts (see {@link BLOB_PARTS_PATH}).
