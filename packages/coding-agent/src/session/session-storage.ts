@@ -2752,14 +2752,38 @@ export class FileSessionStorage implements SessionStorage {
 		const lockPath = this.#publishLockPath(fpath);
 		const osGate = this.#acquireOsPublishLock(fpath, this.#osGatePath(lockPath));
 		try {
-			this.#acquirePublishLock(fpath, lockPath);
+			const claimed = this.#claimPublishLock(fpath, lockPath);
 			try {
 				return task();
 			} finally {
-				this.#releasePublishLock(fpath, lockPath);
+				if (claimed) this.#releasePublishLock(fpath, lockPath);
 			}
 		} finally {
 			osGate.release();
+		}
+	}
+
+	/**
+	 * Claim the lockfile for {@link #withPublishLock}, or return false when the directory refuses this process a new
+	 * entry. The lockfile excludes a previous binary's publisher, which stages a file beside the journal and renames
+	 * it in: where this process may not create an entry, a publisher with the same rights cannot do that either, and
+	 * the OS gate held around this call still excludes every current writer. What then runs under the gate is an
+	 * in-place write (a title, a writer opened on the journal), or it fails with the directory's own error (an
+	 * unlink, a rename). So a session whose directory is read-only, as after a delete that directory refused, keeps
+	 * its title and its later turns.
+	 */
+	#claimPublishLock(fpath: string, lockPath: string): boolean {
+		try {
+			this.#acquirePublishLock(fpath, lockPath);
+			return true;
+		} catch (err) {
+			if (!hasFsCode(err, "EACCES") && !hasFsCode(err, "EPERM") && !hasFsCode(err, "EROFS")) throw err;
+			try {
+				fs.accessSync(path.dirname(lockPath), fs.constants.W_OK);
+			} catch {
+				return false;
+			}
+			throw err;
 		}
 	}
 
@@ -2844,7 +2868,7 @@ export class FileSessionStorage implements SessionStorage {
 				}
 			}
 			if (!held) {
-				const gate = NativeFileLock.tryAcquire(gatePath);
+				const gate = this.#tryAcquireOsGate(gatePath);
 				if (gate.acquired) return gate;
 				gate.release();
 			}
@@ -2852,6 +2876,27 @@ export class FileSessionStorage implements SessionStorage {
 				throw new SessionLockError(fpath, "another writer holds the publish lock");
 			}
 			sleepSyncMs(SESSION_PUBLISH_LOCK_POLL_MS);
+		}
+	}
+
+	/**
+	 * {@link NativeFileLock.tryAcquire}, failing with the filesystem's own error when the gate file cannot be opened.
+	 * The native error carries no code ("Permission denied (os error 13)"), so a caller that tells EACCES or ENOENT
+	 * apart, or a person reading why a delete was refused, would get an unknown failure instead of the directory's.
+	 */
+	#tryAcquireOsGate(gatePath: string): NativeFileLock {
+		try {
+			return NativeFileLock.tryAcquire(gatePath);
+		} catch (err) {
+			// Open the gate file as the native claim does: an open the filesystem refuses fails with its code.
+			let fd: number;
+			try {
+				fd = fs.openSync(gatePath, fs.constants.O_RDWR | fs.constants.O_CREAT, 0o600);
+			} catch (openErr) {
+				throw toError(openErr);
+			}
+			fs.closeSync(fd);
+			throw err;
 		}
 	}
 
