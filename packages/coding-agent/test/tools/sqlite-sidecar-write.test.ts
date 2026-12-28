@@ -76,7 +76,7 @@ for (const mode of ["wal", "journal"] as const) {
 						await helpers.writeFile(target, "replaced");
 					}
 					for (const target of [sidecar, alias, hardLink]) {
-						await expect(helpers.writeFile(target, "replaced")).rejects.toThrow("EBUSY");
+						await expect(helpers.writeFile(target, "replaced")).rejects.toMatchObject({ code: "EBUSY" });
 					}
 				} else {
 					const shell = new Shell();

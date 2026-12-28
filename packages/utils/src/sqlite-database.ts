@@ -4,7 +4,9 @@ import { ensureSqliteOfdLocks, heldFileKind } from "@oh-my-pi/pi-natives/sqlite-
 export type { SQLQueryBindings, Statement } from "bun:sqlite";
 
 export class SqliteLockProtectionError extends Error {}
-export class SqliteLegacyConnectionError extends SqliteLockProtectionError {}
+export class SqliteLegacyConnectionError extends SqliteLockProtectionError {
+	readonly code = "SQLITE_IOERR_LOCK";
+}
 
 /** Protect a Bun SQL SQLite connection before its constructor can open the file. */
 export function requireSqliteLocksForDsn(dsn: string): void {

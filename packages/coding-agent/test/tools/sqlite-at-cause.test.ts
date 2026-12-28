@@ -78,7 +78,7 @@ for (const mode of ["eval write()", "LSP overwrite"]) {
 							dir.path(),
 						);
 			const before = await fs.readFile(target);
-			await expect(overwrite(target)).rejects.toThrow("held open by a SQLite connection");
+			await expect(overwrite(target)).rejects.toMatchObject({ code: "EBUSY" });
 			expect(await fs.readFile(target)).toEqual(before);
 			expect(await observeLinuxRecordLocks(target, `${target}-shm`)).toEqual(locks);
 			await overwrite(plain);
@@ -139,7 +139,7 @@ for (const route of ["reference rename", "workspace rename"]) {
 							dir.path(),
 						);
 			await withHeldSqlite(target, async () => {
-				await expect(rename(target)).rejects.toThrow("held open by a SQLite connection");
+				await expect(rename(target)).rejects.toMatchObject({ code: "EBUSY" });
 				expect(await fs.readFile(source, "utf8")).toBe("replacement");
 			});
 			const ordinary = dir.join("ordinary.txt");
@@ -257,7 +257,7 @@ for (const operation of ["reference rename source", "workspace rename source", "
 			}
 		};
 		await withHeldSqlite(source, async () => {
-			await expect(mutate()).rejects.toThrow("held open by a SQLite connection");
+			await expect(mutate()).rejects.toMatchObject({ code: "EBUSY" });
 			expect(await Bun.file(destination).exists()).toBe(false);
 		});
 		await fs.writeFile(source, "ordinary file");
@@ -291,7 +291,7 @@ for (const operation of ["move directory", "overwrite directory", "delete direct
 					},
 					dir.path(),
 				),
-			).rejects.toThrow("held open by a SQLite connection");
+			).rejects.toMatchObject({ code: "EBUSY" });
 		});
 	});
 }
@@ -345,7 +345,7 @@ for (const [family, header] of [
 					},
 					emitStatus: () => {},
 				});
-				await expect(helpers.writeFile(target, "replacement")).rejects.toThrow("held open by a file lock");
+				await expect(helpers.writeFile(target, "replacement")).rejects.toMatchObject({ code: "EBUSY" });
 				expect(await fs.readFile(target)).toEqual(before);
 				expect(await observeLinuxRecordLocks(target)).toEqual(locks);
 			} finally {

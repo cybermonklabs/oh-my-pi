@@ -1,8 +1,10 @@
 import { expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
+import { readFile, stat } from "node:fs/promises";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import type { Browser, Page } from "puppeteer-core";
+import type { CallToolResponse } from "../../../mnemopi/src/mcp-server";
 import { DownloadManager } from "../../src/tools/browser/downloads";
 import { BrowserNetworkManager } from "../../src/tools/browser/network";
 import { RunOutput } from "../../src/tools/browser/run-output";
@@ -24,10 +26,7 @@ const page = {
 	}),
 } as unknown as Page;
 
-async function exportMemory(
-	destination: string,
-	dataDir = path.join(path.dirname(destination), "memory"),
-): Promise<void> {
+async function exportMemory(destination: string, dataDir: string): Promise<CallToolResponse> {
 	const server = path.resolve(import.meta.dir, "../../../mnemopi/src/mcp-server.ts");
 	const request = {
 		jsonrpc: "2.0",
@@ -43,10 +42,7 @@ async function exportMemory(
 	});
 	const [code, stdout, stderr] = await Promise.all([child.exited, child.stdout.text(), child.stderr.text()]);
 	if (code !== 0) throw new Error(`mnemopi MCP server exited ${code}: ${stderr}`);
-	const { result } = JSON.parse(stdout);
-	const payload = JSON.parse(result.content[0].text);
-	if (result.isError) throw new Error(payload.message);
-	expect(payload.status).toBe("exported");
+	return JSON.parse(stdout).result;
 }
 
 const writers = {
@@ -88,7 +84,6 @@ const writers = {
 			await daemon.close();
 		}
 	},
-	"mnemopi MCP export": exportMemory,
 };
 
 for (const [name, write] of Object.entries(writers)) {
@@ -100,19 +95,35 @@ for (const [name, write] of Object.entries(writers)) {
 		expect(await Bun.file(plain).text()).not.toBe("old contents");
 		const db = dir.join("live.db");
 		await withHeldSqlite(db, async () => {
-			await expect(write(db)).rejects.toThrow("held open by a SQLite connection");
+			await expect(write(db)).rejects.toMatchObject({ code: "EBUSY" });
 		});
 	});
 }
+
+test.skipIf(process.platform !== "linux")("mnemopi MCP export refuses to overwrite a peer's SQLite database", async () => {
+	using dir = TempDir.createSync("@sqlite-peer-export-");
+	const plain = dir.join("plain.json");
+	expect((await exportMemory(plain, dir.path())).isError).toBeUndefined();
+	expect(await Bun.file(plain).json()).toBeObject();
+	const db = dir.join("peer.db");
+	await withHeldSqlite(db, async () => {
+		expect((await exportMemory(db, dir.path())).isError).toBe(true);
+	});
+});
 
 test.skipIf(process.platform !== "linux")(
 	"mnemopi MCP export refuses to overwrite the bank it is exporting",
 	async () => {
 		using dir = TempDir.createSync("@sqlite-own-output-");
-		await exportMemory(dir.join("plain.json"), dir.path());
+		const plain = dir.join("plain.json");
+		expect((await exportMemory(plain, dir.path())).isError).toBeUndefined();
+		expect(await Bun.file(plain).json()).toBeObject();
 		const db = dir.join("mnemopi.db");
-		await expect(exportMemory(db, dir.path())).rejects.toThrow("held open");
-		expect(await Bun.file(db).slice(0, 16).text()).toBe("SQLite format 3\0");
+		const { dev, ino } = await stat(db, { bigint: true });
+		const before = await readFile(db);
+		expect((await exportMemory(db, dir.path())).isError).toBe(true);
+		expect(await stat(db, { bigint: true })).toMatchObject({ dev, ino });
+		expect(await readFile(db)).toEqual(before);
 	},
 );
 

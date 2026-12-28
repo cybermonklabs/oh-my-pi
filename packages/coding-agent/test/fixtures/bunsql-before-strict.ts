@@ -1,5 +1,5 @@
 import { SQL } from "bun";
-import { match, rejects, strictEqual } from "node:assert/strict";
+import { deepStrictEqual, rejects, strictEqual } from "node:assert/strict";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -8,6 +8,7 @@ import {
 	SessionStorageConfigError,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage-config";
 import { Database, requireSqliteLocksForDsn, SqliteLegacyConnectionError } from "@oh-my-pi/pi-utils/sqlite-database";
+import { observeLinuxRecordLocks } from "./linux-record-locks";
 
 const [, , directory, scheme, mode] = process.argv;
 if (!directory || !scheme) throw new Error("expected a temporary directory and SQLite URL scheme");
@@ -35,19 +36,26 @@ if (mode === "direct") {
 		const legacy = new SQL(dsn);
 		try {
 			if (mode === "legacy-wal") await legacy`PRAGMA journal_mode = WAL`;
+			strictEqual((await legacy`PRAGMA journal_mode`)[0]?.journal_mode, mode === "legacy-wal" ? "wal" : "delete");
 			await legacy`CREATE TABLE witness (value TEXT)`;
 			await legacy`INSERT INTO witness VALUES ('legacy connection survived')`;
+			await legacy`BEGIN`;
+			strictEqual((await legacy`SELECT value FROM witness`)[0]?.value, "legacy connection survived");
+			const paths = mode === "legacy-wal" ? [database, `${database}-shm`] : [database];
+			const locks = await observeLinuxRecordLocks(...paths);
+			deepStrictEqual(locks.map(lock => [lock.file, lock.ownerPid]), paths.map(file => [file, process.pid]));
 			await rejects(
 				() => resolveSessionStorage(input),
 				(error: unknown) => {
 					if (!(error instanceof SessionStorageConfigError)) throw error;
 					if (!(error.cause instanceof SqliteLegacyConnectionError)) throw error;
-					match(error.message, /close.*connection/i);
-					match(error.message, /requireSqliteLocksForDsn/);
+					strictEqual(error.cause.code, "SQLITE_IOERR_LOCK");
 					return true;
 				},
 			);
+			deepStrictEqual(await observeLinuxRecordLocks(...paths), locks);
 			strictEqual((await legacy`SELECT value FROM witness`)[0]?.value, "legacy connection survived");
+			await legacy`ROLLBACK`;
 		} finally {
 			await legacy.close();
 		}

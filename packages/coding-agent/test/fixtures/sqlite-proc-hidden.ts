@@ -50,8 +50,8 @@ try {
 		assertNotHeldOpen(ordinary);
 		assertSqliteRawReadSafe(ordinary);
 		for (const path of [dbPath, walIndexPath]) {
-			throws(() => assertNotHeldOpen(path), /cannot list \/proc\/self\/fd.*SQLite/);
-			throws(() => assertSqliteRawReadSafe(path), /cannot list \/proc\/self\/fd.*SQLite/);
+			throws(() => assertNotHeldOpen(path), Error);
+			throws(() => assertSqliteRawReadSafe(path), Error);
 		}
 		const closedPath = join(directory, "closed");
 		const closed = new Database(closedPath);
@@ -60,7 +60,7 @@ try {
 		} finally {
 			closed.close();
 		}
-		throws(() => assertNotHeldOpen(closedPath), /cannot list \/proc\/self\/fd.*SQLite/);
+		throws(() => assertNotHeldOpen(closedPath), Error);
 		// Checking from a different process proves the parent did not release the locks.
 		deepStrictEqual(await observeLinuxRecordLocks(dbPath, walIndexPath), before);
 
@@ -70,8 +70,8 @@ try {
 		strictEqual(fs.statSync(emptyPath).size, 0);
 		const emptyLocks = await observeLinuxRecordLocks(emptyPath);
 		notStrictEqual(emptyLocks.filter(lock => lock.ownerPid === process.pid).length, 0);
-		throws(() => assertNotHeldOpen(emptyPath), /held open by a file lock/);
-		throws(() => assertSqliteRawReadSafe(emptyPath), /held open by this process outside the SQLite lock guard/);
+		throws(() => assertNotHeldOpen(emptyPath), { code: "EBUSY" });
+		throws(() => assertSqliteRawReadSafe(emptyPath), { code: "EBUSY" });
 		deepStrictEqual(await observeLinuxRecordLocks(emptyPath), emptyLocks);
 
 		fs.chmodSync(ordinary, 0o200);

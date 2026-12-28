@@ -42,7 +42,7 @@ test.skipIf(process.platform !== "linux" || process.getuid?.() === 0)(
 				return true;
 			});
 			try {
-				await expect(deleteFileWithFallback(db)).rejects.toThrow("permission denied");
+				await expect(deleteFileWithFallback(db)).rejects.toMatchObject({ code: "EACCES" });
 				const checked = addFileDeleteFallback(
 					async req => {
 						await fs.unlink(req.dst);
@@ -88,12 +88,16 @@ test.skipIf(process.platform !== "linux")(
 		}
 		await fs.link(db, alias);
 		const before = await fs.readFile(db);
+		let brokerCalled = false;
 		const dispose = addFileWriteFallback(async req => {
+			brokerCalled = true;
 			await fs.writeFile(req.dst, req.content);
 			return true;
 		});
 		try {
-			await expect(writeFileWithFallback(alias, "replacement")).rejects.toThrow("multiple hard links");
+			await expect(writeFileWithFallback(alias, "replacement")).rejects.toBeInstanceOf(Error);
+			expect(brokerCalled).toBe(false);
+			expect((await fs.stat(alias)).ino).toBe((await fs.stat(db)).ino);
 			expect(await fs.readFile(db)).toEqual(before);
 		} finally {
 			dispose();

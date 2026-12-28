@@ -22,9 +22,16 @@ export async function withHeldSqlite(db: string, run: () => Promise<void>): Prom
 		expect(ready).toBe("ready\n");
 		const locks = await observeLinuxRecordLocks(db, `${db}-shm`);
 		expect(locks.map(lock => lock.file)).toEqual([db, `${db}-shm`]);
-		const original = await fs.readFile(db);
+		const snapshot = () =>
+			Promise.all(
+				[db, `${db}-wal`, `${db}-shm`].map(async file => {
+					const { dev, ino } = await fs.stat(file, { bigint: true });
+					return { dev, ino, bytes: await fs.readFile(file) };
+				}),
+			);
+		const original = await snapshot();
 		await run();
-		expect(await fs.readFile(db)).toEqual(original);
+		expect(await snapshot()).toEqual(original);
 		expect(await observeLinuxRecordLocks(db, `${db}-shm`)).toEqual(locks);
 	} finally {
 		reader.releaseLock();

@@ -13,6 +13,6 @@ db.run("BEGIN EXCLUSIVE");
 strictEqual(fs.statSync(file).size, 0);
 const before = await observeLinuxRecordLocks(file);
 notStrictEqual(before.filter(lock => lock.ownerPid === process.pid).length, 0);
-throws(() => assertSqliteRawReadSafe(file), /outside the SQLite lock guard/);
-throws(() => assertNotHeldOpen(file), /held open by a file lock/);
+throws(() => assertSqliteRawReadSafe(file), { code: "EBUSY" });
+throws(() => assertNotHeldOpen(file), { code: "EBUSY" });
 deepStrictEqual(await observeLinuxRecordLocks(file), before);

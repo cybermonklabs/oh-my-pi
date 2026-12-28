@@ -21,7 +21,7 @@ it.skipIf(process.platform !== "linux")("protects a directly opened SQLite DSN p
 	run(" \tsqlite", "direct"),
 );
 
-it.skipIf(process.platform !== "linux")("tells an embedder how to reopen a legacy SQLite session database", () =>
+it.skipIf(process.platform !== "linux")("refuses a session store whose rollback connection predates lock protection", () =>
 	run("sqlite", "legacy"),
 );
 
