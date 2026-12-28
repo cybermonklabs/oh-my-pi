@@ -184,6 +184,8 @@ export interface SchemeHost {
 	subagent: boolean;
 	/** `agent://` writes (messages) reach other agents; false hides the messaging guidance. Default: true. */
 	agentMessaging?: boolean;
+	/** Tool names the system prompt counts as present (its `tools`, mounted tool commands included); omitted means none. */
+	tools?: readonly string[];
 }
 
 /**

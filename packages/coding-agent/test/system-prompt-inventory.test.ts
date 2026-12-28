@@ -585,4 +585,37 @@ describe("system prompt tool inventory", () => {
 		expect(withoutRead).not.toContain("help://read/urls");
 		expect(withoutRead).toContain("named service");
 	});
+
+	// The section must not tell a session to use a tool it lacks; a session with both tools keeps the full text.
+	it("names read and grep in the internal URL section only when the session has them", async () => {
+		const internalUrls = async (toolNames: string[]) => {
+			const { text } = await prompt({ tools: TOOLS, nativeTools: true, inlineToolDescriptors: false, toolNames });
+			const section = /# Internal URLs\n[\s\S]*?(?=\n# |\n⁂|$)/.exec(text)?.[0];
+			if (!section?.includes("history://<id>")) throw new Error("no Internal URLs section listing history://");
+			return section;
+		};
+
+		const both = await internalUrls(["read", "grep", "bash"]);
+		expect(both).toContain(
+			"Most FS/bash tools resolve these; path selectors: `read` docs. Further sub-paths, queries, limits: help://read/urls.",
+		);
+		expect(both).toContain("Back-to-back `read`, `glob`, `grep` and `find` calls instead share one line per tool.");
+		expect(both).toContain("`read` and `grep` of `history://<id>` with no `?` parameters see only this text");
+
+		// The tools of an agent limited to web search and the code graph.
+		const neither = await internalUrls(["web_search", "codegraph"]);
+		expect(neither).not.toContain("`read`");
+		expect(neither).not.toContain("`grep`");
+		expect(neither).toContain("Most FS/bash tools resolve these.");
+		expect(neither).toContain("with no `?` parameters sees only this text");
+
+		const readOnly = await internalUrls(["read", "bash"]);
+		expect(readOnly).toContain("path selectors: `read` docs.");
+		expect(readOnly).toContain("`read` of `history://<id>` with no `?` parameters sees only this text");
+		expect(readOnly).not.toContain("`grep`");
+
+		const grepOnly = await internalUrls(["grep", "bash"]);
+		expect(grepOnly).toContain("`grep` of `history://<id>` with no `?` parameters sees only this text");
+		expect(grepOnly).not.toContain("`read`");
+	});
 });
