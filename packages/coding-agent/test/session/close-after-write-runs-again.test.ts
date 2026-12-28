@@ -13,6 +13,7 @@ import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-age
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { RedisClient, SQL } from "bun";
+import { cleanupRedisPrefix } from "../helpers/redis-session-fixture";
 
 setDefaultTimeout(60_000);
 const REDIS_URL = process.env.OMP_TEST_REDIS_URL;
@@ -86,13 +87,11 @@ describe("a close after a write that followed a completed close", () => {
 
 	it.skipIf(!REDIS_URL)("Redis runs the close again", async () => {
 		const client = new RedisClient(REDIS_URL);
-		const storage = await RedisSessionStorage.create({
-			client,
-			prefix: `omp-close-after-write:${crypto.randomUUID()}:`,
-		});
+		const prefix = `omp-close-after-write:${crypto.randomUUID()}:`;
+		const storage = await RedisSessionStorage.create({ client, prefix });
 		cleanups.push(async () => {
 			await storage.drain().catch(() => undefined);
-			client.close();
+			await cleanupRedisPrefix(client, prefix);
 		});
 		expect(await closeAfterWrite(storage)).toEqual({ ranAgain: true, stored: true });
 	});
