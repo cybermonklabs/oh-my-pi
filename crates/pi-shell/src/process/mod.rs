@@ -15,6 +15,14 @@
 //! ([`ProcessOptions::embedded`]). Embedded, the shell shares its process
 //! with a runtime that owns signal handlers and descriptors: see
 //! [`ProcessOptions::embedded`] for what changes.
+//!
+//! Every whole read here (a script, a startup file, a script on stdin) is
+//! bounded as the builtins hold input ([`pi_builtins::held`]): past
+//! `INPUT_MAX` it fails with the named error (`input longer than
+//! 268435456 bytes`), where bash and zsh would grow until the process runs
+//! out of memory (`omp bash /dev/zero`).
+
+#![deny(clippy::disallowed_methods, reason = "every whole read here goes through pi_builtins::held")]
 
 mod host;
 mod pending_fs;
@@ -24,7 +32,7 @@ mod timer;
 
 use std::{
 	fs,
-	io::{self, IsTerminal, Read, Write},
+	io::{self, IsTerminal, Write},
 	mem,
 	path::PathBuf,
 	task::Context,
@@ -128,6 +136,14 @@ fn os_path(bytes: &[u8]) -> PathBuf {
 	PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
 }
 
+/// The whole of the file at `path`, bounded ([`pi_builtins::held`]): past
+/// the limit, the named error.
+fn read_file(path: impl AsRef<std::path::Path>) -> io::Result<Vec<u8>> {
+	let mut text = Vec::new();
+	pi_builtins::held::read_to_end(&mut fs::File::open(path)?, &mut text)?;
+	Ok(text)
+}
+
 /// `PATH` of `env`, or the shell's default when unset.
 fn search_path(env: &[(BString, BString)]) -> BString {
 	env.iter()
@@ -189,8 +205,7 @@ pub fn read_script(
 		return Err(ScriptError::new(dollar0, &path, "Is a directory", 126));
 	}
 	let mut text = Vec::new();
-	file
-		.read_to_end(&mut text)
+	pi_builtins::held::read_to_end(&mut file, &mut text)
 		.map_err(|err| ScriptError::new(dollar0, &path, &strerror(&err), 126))?;
 	let head = &text[..text.len().min(80)];
 	let first_line = head.split(|&c| c == b'\n').next().unwrap_or(head);
@@ -233,10 +248,15 @@ pub fn read_zsh_script(
 	} else {
 		None
 	};
-	if let Some(path) = path
-		&& let Ok(text) = fs::read(os_path(&path))
-	{
-		return Ok((path, text));
+	if let Some(path) = path {
+		match read_file(os_path(&path)) {
+			Ok(text) => return Ok((path, text)),
+			// Past the limit the named error, not "can't open input file".
+			Err(err) if pi_builtins::held::is_too_long(&err) => {
+				return Err(ScriptError::new(&args.shell_name, script, &strerror(&err), 127));
+			},
+			Err(_) => {},
+		}
 	}
 	let mut text = args.shell_name.to_vec();
 	text.extend_from_slice(b": can't open input file: ");
@@ -273,8 +293,7 @@ pub fn input(
 		},
 		invocation::Input::Stdin if whole_stdin => {
 			let mut source = Vec::new();
-			io::stdin()
-				.read_to_end(&mut source)
+			pi_builtins::held::read_to_end(&mut io::stdin(), &mut source)
 				.map_err(|err| ScriptError::new(&args.shell_name, b"-", &strerror(&err), 2))?;
 			Ok(Input { source, origin: Origin::Command, argv0, args: args.args.clone() })
 		},
@@ -550,7 +569,7 @@ pub fn pretty_print_mode(launch: &mut Launch) -> Option<i32> {
 	}
 	let input = &mut launch.input;
 	if matches!(input.origin, Origin::Stdin)
-		&& let Err(err) = io::stdin().read_to_end(&mut input.source)
+		&& let Err(err) = pi_builtins::held::read_to_end(&mut io::stdin(), &mut input.source)
 	{
 		let err = ScriptError::new(&args.shell_name, b"-", &strerror(&err), 2);
 		let _ = io::stderr().write_all(&err.text);
@@ -682,7 +701,7 @@ pub fn shell_init(
 				else {
 					continue;
 				};
-				match fs::read(os_path(&path)) {
+				match read_file(os_path(&path)) {
 					Ok(text) => startup.push((path, BString::from(text))),
 					Err(err) => report(&path, strerror(&err).as_bytes()),
 				}
@@ -694,7 +713,7 @@ pub fn shell_init(
 		// bash's `start_debugger`: bashdb's start file with function and
 		// error tracing (and `extdebug`); without it, debugging is off.
 		let file = invocation::DEBUGGER_START_FILE;
-		match fs::read(file) {
+		match read_file(file) {
 			Ok(text) => {
 				startup.push((BString::from(file), BString::from(text)));
 				options.extend([

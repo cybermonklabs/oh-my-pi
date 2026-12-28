@@ -1,9 +1,9 @@
-//! Commands the fix gives no check of their own, stopped by the run's
-//! deadline or a cancel all the same. The fix paces no builtin loop by
-//! itself (an in-process producer that never waits: `yes` or `seq` writing
-//! to the null device), and `read` looks at no cancel flag of its own (a
-//! read that waits on input that never comes: a pipe from `sleep`, a FIFO
-//! with no writer; or a loop of reads of input that never ends). The
+//! Commands stopped by the run's deadline or a cancel through the one
+//! check of the fix (`probe::pace`: the control word and the turn, between
+//! every two parts of a builtin and before every read): an in-process
+//! producer that never waits (`yes` or `seq` writing to the null device), a
+//! `read` that waits on input that never comes (a pipe from `sleep`, a FIFO
+//! with no writer), and a loop of reads of input that never ends. The
 //! in-process `cat` and `head` reading a regular file that is always ready
 //! (a sparse 1 TiB file, on every platform) stop at a cancel and at their
 //! own `timeout`, whether the file is an operand or stdin.
@@ -65,8 +65,8 @@ fn assert_cancel_stops(command: &str, cwd: Option<&std::path::Path>) {
 }
 
 /// The in-process `yes` writing to the null device never waits for its
-/// reader. With no pace of the fix's own in its loop, the run's deadline
-/// still ends it: a timeout within 1 s of the deadline, an idle process.
+/// reader. The run's deadline ends it: a timeout within 1 s of the
+/// deadline, an idle process.
 #[test]
 fn the_deadline_ends_yes_to_the_null_device() {
 	assert_deadline_stops("PATH=/definitely-missing; yes > /dev/null; echo after");
@@ -96,10 +96,19 @@ fn a_cancel_ends_seq_to_the_null_device() {
 	);
 }
 
+/// omp 19's `cancel_stops_an_endless_read`: the run's deadline ends `read`
+/// of `/dev/zero`, whose input never runs out and never waits, within 1 s
+/// of the deadline, and the process is idle.
+#[cfg(unix)]
+#[test]
+fn the_deadline_ends_a_read_of_an_always_ready_fd() {
+	assert_deadline_stops("read x < /dev/zero; echo after");
+}
+
 /// A `read` that waits on a pipe whose writer (the in-process `sleep
-/// 1000`) never writes: with no check of the cancel flag in `read`, the
-/// cancel still ends the wait and the writer within 1 s. A wait that went
-/// on would hold no CPU, so the bound on the report is what shows it.
+/// 1000`) never writes: the cancel ends the wait and the writer within
+/// 1 s. A wait that went on would hold no CPU, so the bound on the report
+/// is what shows it.
 #[test]
 fn a_cancel_ends_a_read_of_a_pipe_that_never_writes() {
 	assert_cancel_stops("PATH=/definitely-missing; { sleep 1000; } | read x; echo after", None);

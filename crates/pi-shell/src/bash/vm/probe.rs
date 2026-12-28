@@ -14,6 +14,7 @@ use pi_builtins::held::Held;
 use super::{
 	Cx, Kernel,
 	builtins::history::io::{ErrKind, HistErr, HistOp},
+	control::Ctl,
 	glob::Walk,
 	proc::{Live, PathSearch, Probe, ProbeResult, Scratch, Vproc},
 };
@@ -39,9 +40,10 @@ pub fn cached<'s>(sc: &'s Scratch, p: &Probe) -> Option<&'s ProbeResult> {
 /// ([`pi_builtins::held`]).
 pub use pi_builtins::held::INPUT_MAX;
 
-/// Reads one turn of an op that reads input makes, over all its parts,
-/// before it lets the scheduler run (a cancel, the other jobs): input that
-/// never runs out (`/dev/zero`, `yes 'a\'`) never parks the op.
+/// Reads one turn of an op makes, over all its parts (a part counts as a
+/// read: [`pace_part`]), before it lets the scheduler run (a cancel, the
+/// other jobs): input that never runs out (`/dev/zero`, `yes 'a\'`) never
+/// parks the op.
 const READS_PER_TURN: u32 = 4096;
 
 /// Bytes one turn of an op takes, as [`READS_PER_TURN`].
@@ -54,38 +56,88 @@ pub fn too_long() -> BString {
 }
 
 /// The one check of an op that reads input in parts (a `read` of
-/// continuation lines, `select` over empty lines) and in turns: each part
-/// is a probe, and the probe runs it before each of its reads, so it runs
-/// between every two parts and through a long one. Its counters and the
-/// deadline belong to the op, not to a part. No builtin looks at the
-/// deadline or the cancel itself.
+/// continuation lines, `select` over empty lines) and in turns. The probe
+/// runs it before each of its reads, so it runs through a long part; the
+/// builtin part loop runs it between every two parts ([`pace_part`]), so it
+/// runs also for parts that read nothing. Its counters and the deadline
+/// belong to the op, not to a part. No builtin looks at the deadline or the
+/// cancel itself.
 ///
 /// - The deadline of bash's `read -t` (the timer in `sc.live`, armed by the
 ///   first part and kept through every part): once it has passed the read
 ///   is expired ([`ReadProgress::expired`](super::proc::ReadProgress::expired)),
 ///   and the probe in flight or the next one answers `timed_out` with what
 ///   it holds. Polling the timer also wakes the op at the deadline.
+/// - A pending control request (a cancel, a signal, a pause, a suspend; the
+///   control word, `ctl`) parks the op on `key` and wakes it at once, so the
+///   dispatch loop's safepoint applies it before the op reads on.
 /// - The turn's reads and bytes spent (counted over every part of the op)
-///   park the op on `key` and wake it at once, so the scheduler runs: it
-///   applies a cancel (or any control request) and runs the other jobs.
+///   park the op the same way, so the scheduler runs: it applies a cancel
+///   the host gives it between steps and runs the other jobs.
+///
+/// Under CPU load a cancel reached the session late on the Windows runners
+/// (two spinning threads per CPU): the session's `run_with` task, woken
+/// from outside the runtime, was polled 340-648 ms after the cancel fired
+/// (0.2-2.9 ms on Ubuntu), and each hop after it took less than 0.5 ms
+/// (`read_runaway_r5::Loaded`). The thread that sees the abort now stops
+/// the run itself ([`RunStopper`](crate::session::RunStopper)).
 ///
 /// # Errors
 ///
 /// The wait key to park on (the op is woken at once).
-pub(super) fn pace(tcx: &mut Context<'_>, sc: &mut Scratch, key: WaitKey) -> Result<(), WaitKey> {
+pub(super) fn pace(
+	tcx: &mut Context<'_>,
+	ctl: &Ctl,
+	sc: &mut Scratch,
+	key: WaitKey,
+) -> Result<(), WaitKey> {
 	let expired = match &mut sc.live {
 		Live::Timer(timer) => timer.poll(tcx).is_ready(),
 		_ => false,
 	};
 	let io = sc.io().read();
 	io.expired |= expired;
-	if io.turn_reads >= READS_PER_TURN || io.turn_bytes >= BYTES_PER_TURN {
+	if ctl.word() != 0 || io.turn_reads >= READS_PER_TURN || io.turn_bytes >= BYTES_PER_TURN {
 		io.turn_reads = 0;
 		io.turn_bytes = 0;
 		tcx.waker().wake_by_ref();
 		return Err(key);
 	}
 	Ok(())
+}
+
+/// The builtin part loop's check, between every two parts of an op
+/// (`run_builtin`): [`pace`], with the part counted as a read of the turn.
+/// A builtin whose parts read nothing (`hash` or `type -P` of many names,
+/// one PATH search each) is so stopped by a cancel or the run's deadline as
+/// a read is. A builtin over operands continues at the operand it stopped
+/// at ([`super::builtins::Operands`]), so a part costs the same whatever
+/// came before it, and the count of parts bounds the turn.
+///
+/// # Errors
+///
+/// The wait key to park on (the op is woken at once): the one `p`, the next
+/// part, waits on when it must wait.
+pub(super) fn pace_part(k: &Kernel, sc: &mut Scratch, p: &Probe) -> Result<(), WaitKey> {
+	sc.io().read().turn_reads += 1;
+	pace(&mut Context::from_waker(&k.waker), &k.ctl, sc, part_key(p))
+}
+
+/// The wait key of the op that asks `p`, as [`perform`] parks it.
+fn part_key(p: &Probe) -> WaitKey {
+	match p {
+		Probe::Input { fd, .. } | Probe::Ready { fd } => WaitKey::Read { fd: *fd },
+		Probe::Read { path } => match dev_fd(path) {
+			Some(fd) => WaitKey::Read { fd },
+			None => WaitKey::Fs { op: FsOp::Open, path: path.clone() },
+		},
+		Probe::Stat { path, .. }
+		| Probe::Access { path, .. }
+		| Probe::Path { path, .. }
+		| Probe::Chdir { path }
+		| Probe::RealPath { path } => WaitKey::Fs { op: FsOp::Stat, path: path.clone() },
+		_ => WaitKey::Fs { op: FsOp::Stat, path: BString::default() },
+	}
 }
 
 /// Drop each NUL of `input[from..]` that follows a NUL. The reader drops
@@ -315,7 +367,7 @@ pub fn perform(
 				// `. /dev/stdin`: the engine's fd, not the host process's.
 				let handle = vp.fds.handle(fd);
 				loop {
-					pace(&mut tcx, sc, WaitKey::Read { fd })?;
+					pace(&mut tcx, &k.ctl, sc, WaitKey::Read { fd })?;
 					let io = sc.io().read();
 					let mut buf = [0u8; 8192];
 					// One byte past the limit tells a longer input from one
@@ -458,7 +510,7 @@ pub fn perform(
 			let lines = (*lines).max(1) as usize;
 			let key = WaitKey::Read { fd: *fd };
 			loop {
-				pace(&mut tcx, sc, key.clone())?;
+				pace(&mut tcx, &k.ctl, sc, key.clone())?;
 				// The bytes so far and the delimiters among them, beside
 				// `sc.live` (the timer), kept from turn to turn.
 				let io = sc.io().read();
@@ -537,7 +589,7 @@ pub fn perform(
 							let at = Deadline(cx.host.now_ns().saturating_add(*t));
 							sc.live = Live::Timer(cx.host.timer(at));
 						}
-						let paced = pace(&mut tcx, sc, key.clone());
+						let paced = pace(&mut tcx, &k.ctl, sc, key.clone());
 						let io = sc.io().read();
 						if timeout_ns.is_some() && io.expired {
 							// Partial input is kept, as bash's `read -t` does.
@@ -1031,5 +1083,32 @@ mod tests {
 		assert_eq!(dev_fd(b"/proc/thread-self/fd/5"), Some(5));
 		assert_eq!(dev_fd(b"/dev/fdx"), None);
 		assert_eq!(dev_fd(b"/proc/1/fd/3"), None);
+	}
+}
+
+#[cfg(test)]
+mod pace_tests {
+	use std::task::Waker;
+
+	use super::*;
+	use crate::bash::signal::Signal;
+
+	/// Contract: [`pace`], the check of an op that reads in parts and of
+	/// the builtin part loop ([`pace_part`]), stops the op at its first
+	/// check once a control request is pending, before the turn's reads or
+	/// bytes are spent: a cancel a `ControlHandle` sends from another thread
+	/// while a step runs ends the op at its next part or read. With no
+	/// request the op goes on. The session applies its own cancel only
+	/// between steps, so no session row can see this check.
+	#[test]
+	fn pace_stops_an_op_at_its_first_check_once_a_cancel_is_pending() {
+		let mut tcx = Context::from_waker(Waker::noop());
+		let ctl = Ctl::new();
+		let mut sc = Scratch::default();
+		let key = WaitKey::Read { fd: 0 };
+		assert_eq!(pace(&mut tcx, &ctl, &mut sc, key.clone()), Ok(()), "no request pending");
+		assert_eq!(sc.io().read().turn_reads, 0, "the check spends no read of the turn");
+		ctl.request_cancel(Signal::Term);
+		assert_eq!(pace(&mut tcx, &ctl, &mut sc, key.clone()), Err(key), "a cancel pending");
 	}
 }

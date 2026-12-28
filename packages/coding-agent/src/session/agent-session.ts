@@ -22575,6 +22575,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#bash.abort();
 	}
 
+	/**
+	 * Cancel running bash commands and wait for their runs to end, up to `ABORT_STOP_WAIT_MS`:
+	 * `true` once every run has ended, `false` when one was still going (its stop is not confirmed).
+	 */
+	stopBash(): Promise<boolean> {
+		return this.#bash.stop();
+	}
+
 	/** Whether a bash command is currently running */
 	get isBashRunning(): boolean {
 		return this.#bash.isRunning;

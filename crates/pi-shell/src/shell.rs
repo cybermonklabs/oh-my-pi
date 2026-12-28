@@ -10,7 +10,7 @@ use std::{
 	io::{self},
 	path::Path,
 	sync::{
-		Arc,
+		Arc, OnceLock,
 		atomic::{AtomicBool, AtomicU8, Ordering},
 	},
 	time::Duration,
@@ -34,8 +34,8 @@ use crate::{
 	minimizer,
 	output_decode::CaptureDecoder,
 	session::{
-		Children, Image, LatestImage, RunOptions, RunOutcome, RunStdio, Session, SessionConfig,
-		SessionError,
+		Children, Image, LatestImage, RunOptions, RunOutcome, RunStdio, RunStopper, Session,
+		SessionConfig, SessionError,
 	},
 	taps::PipeTaps,
 	vfs::VfsFs,
@@ -620,11 +620,17 @@ type Joined<T> = std::result::Result<T, tokio::task::JoinError>;
 /// dropped (its command killed with `KILL`). `Err` is the reason the run was
 /// stopped, with the run's own result when it wound down within the grace
 /// (`None`: dropped): a caller keeps a session only that run left usable.
+///
+/// The stop also goes to the session's run in flight through `stopper`
+/// (set by the task once it has its session), from this thread: the run's
+/// own future sees `cancel` only when it is polled, and on a loaded Windows
+/// runner that poll came 340-648 ms after the cancel fired.
 async fn await_run<T>(
 	task: &mut tokio::task::JoinHandle<T>,
 	ct: &CancelToken,
 	deadline: &RunDeadline,
 	cancel: &CancellationToken,
+	stopper: &OnceLock<RunStopper>,
 ) -> std::result::Result<Joined<T>, (AbortReason, Option<Joined<T>>)> {
 	let mut reason = tokio::select! {
 		res = &mut *task => return Ok(res),
@@ -635,6 +641,9 @@ async fn await_run<T>(
 			res = &mut *task => return Ok(res),
 			reason = ct.wait_abort() => reason,
 		};
+	}
+	if let Some(stopper) = stopper.get() {
+		stopper.stop();
 	}
 	cancel.cancel();
 	let ended = time::timeout(CANCEL_RUN_GRACE, &mut *task).await.ok();
@@ -670,12 +679,14 @@ async fn run_shell_session(
 ) -> Result<ShellRunResult> {
 	let tokio_cancel = CancellationToken::new();
 	let deadline = Arc::new(RunDeadline::default());
+	let stopper = Arc::new(OnceLock::new());
 	let mut run_task = tokio::spawn({
 		let session = session.clone();
 		let abort_state = abort_state.clone();
 		let active = active.clone();
 		let tokio_cancel = tokio_cancel.clone();
 		let deadline = deadline.clone();
+		let stopper = stopper.clone();
 		let at = ct.emplace_abort_token();
 		async move {
 			let mut session_guard = session.lock().await;
@@ -686,12 +697,13 @@ async fn run_shell_session(
 				*active.lock() = Some(SessionHandles::of(&core.session));
 				session_guard.insert(core)
 			};
+			let _ = stopper.set(core.session.stopper());
 			abort_state.set(at).await;
 			run_shell_command(core, &run_config, on_chunk, tokio_cancel, deadline).await
 		}
 	});
 
-	let res = match await_run(&mut run_task, ct, &deadline, &tokio_cancel).await {
+	let res = match await_run(&mut run_task, ct, &deadline, &tokio_cancel, &stopper).await {
 		Ok(res) => res,
 		Err((reason, ended)) => {
 			abort_state.clear().await;
@@ -732,17 +744,20 @@ async fn run_shell_oneshot(
 ) -> Result<ShellExecuteResult> {
 	let tokio_cancel = CancellationToken::new();
 	let deadline = Arc::new(RunDeadline::default());
+	let stopper = Arc::new(OnceLock::new());
 	let mut task = tokio::spawn({
 		let tokio_cancel = tokio_cancel.clone();
 		let deadline = deadline.clone();
+		let stopper = stopper.clone();
 		async move {
 			// The session ends with this task: its background jobs end with it.
 			let mut session = create_session_for_run(&config, Some(&tokio_cancel), None).await?;
+			let _ = stopper.set(session.session.stopper());
 			run_shell_command(&mut session, &run_config, on_chunk, tokio_cancel, deadline).await
 		}
 	});
 
-	let joined = match await_run(&mut task, &ct, &deadline, &tokio_cancel).await {
+	let joined = match await_run(&mut task, &ct, &deadline, &tokio_cancel, &stopper).await {
 		Ok(result) => result,
 		Err((reason, _)) => return Ok(cancelled_result(reason)),
 	};
@@ -760,16 +775,19 @@ async fn run_shell_oneshot_streams(
 ) -> Result<ShellExecuteResult> {
 	let tokio_cancel = CancellationToken::new();
 	let deadline = Arc::new(RunDeadline::default());
+	let stopper = Arc::new(OnceLock::new());
 	let mut task = tokio::spawn({
 		let tokio_cancel = tokio_cancel.clone();
 		let deadline = deadline.clone();
+		let stopper = stopper.clone();
 		async move {
 			let mut session = create_session_for_run(&config, Some(&tokio_cancel), None).await?;
+			let _ = stopper.set(session.session.stopper());
 			run_shell_command_streams(&mut session, &run_config, streams, tokio_cancel, deadline).await
 		}
 	});
 
-	let joined = match await_run(&mut task, &ct, &deadline, &tokio_cancel).await {
+	let joined = match await_run(&mut task, &ct, &deadline, &tokio_cancel, &stopper).await {
 		Ok(result) => result,
 		Err((reason, _)) => return Ok(cancelled_result(reason)),
 	};

@@ -851,6 +851,7 @@ mod tests {
 			arith_at: None,
 			discard: false,
 			resume: None,
+			operands: None,
 		};
 		let job = BString::from("%1");
 		let outcome = match name {

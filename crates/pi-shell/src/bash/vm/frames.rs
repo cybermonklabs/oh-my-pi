@@ -1172,6 +1172,17 @@ impl Shell {
 							state
 						});
 						let saved = objs.saved(cx.host, img.saved);
+						// The delimiters among the input a read held, which its
+						// probe counts as it reads (`ReadProgress::seen`): counted
+						// once here, so the restored read of several lines
+						// (`mapfile -n`) still stops at its last line.
+						#[expect(clippy::naive_bytecount, reason = "bytecount is not a pi-shell dependency")]
+						let seen = match &img.probing {
+							Some(Probe::Input { delim: Some(d), .. }) => {
+								img.input.iter().filter(|&&c| c == *d).count()
+							},
+							_ => 0,
+						};
 						// I/O progress only where the image holds some
 						// (`Scratch::io`).
 						let io = if img.redir_done == 0
@@ -1200,6 +1211,7 @@ impl Shell {
 									Box::new(ReadProgress {
 										// An image holds at most the limit (a probe drops what passed it).
 										input: pi_builtins::held::Held::from_vec(img.input).unwrap_or_default(),
+										seen,
 										resume: img.resume,
 										..ReadProgress::default()
 									})

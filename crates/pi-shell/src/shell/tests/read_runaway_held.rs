@@ -93,9 +93,9 @@ const SED_EXIT_PANIC: i64 = 4;
 const SED_EXIT_SPACE: i64 = 1;
 
 /// GNU `diff`'s status for trouble, 2. GNU diffutils 3.10 src/system.h:58
-/// `#define EXIT_TROUBLE 2`; src/io.c:87-88 a failed read calls
-/// `pfatal_with_name`, which is `die (EXIT_TROUBLE, ...)` (src/util.c:88-92);
-/// src/diff.c:301 `exit_failure = EXIT_TROUBLE` for a buffer it cannot grow.
+/// `#define EXIT_TROUBLE 2`; src/io.c:85-86 a failed read calls
+/// `pfatal_with_name`, which is `die (EXIT_TROUBLE, ...)` (src/util.c:87-91);
+/// src/diff.c:299 `exit_failure = EXIT_TROUBLE` for a buffer it cannot grow.
 const DIFF_EXIT_TROUBLE: i64 = 2;
 
 /// `jq`'s status for a system error, 2. jq 1.7.1 src/main.c:173

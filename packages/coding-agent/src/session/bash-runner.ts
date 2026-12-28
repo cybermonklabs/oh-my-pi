@@ -3,6 +3,7 @@ import type { Agent } from "@oh-my-pi/pi-agent-core";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
 import {
+	ABORT_STOP_WAIT_MS,
 	type BashPtyOptions,
 	type BashResult,
 	drainAbortedShells,
@@ -69,6 +70,8 @@ export interface BashRunnerHost {
 export class BashRunner {
 	readonly #host: BashRunnerHost;
 	#abortControllers = new Set<AbortController>();
+	/** One per command in flight: resolves once its run has ended, which can be after its result. */
+	#commandEnds = new Set<Promise<void>>();
 	/** Session ids of cancelled commands; a command keeps the id it started under across transitions. */
 	#cancelledSessionIds = new Set<string>();
 	#pendingMessages: PendingBashMessage[] = [];
@@ -127,6 +130,9 @@ export class BashRunner {
 
 			const abortController = new AbortController();
 			this.#abortControllers.add(abortController);
+			const commandEnd = Promise.withResolvers<void>();
+			this.#commandEnds.add(commandEnd.promise);
+			const run: { ended?: Promise<void> } = {};
 			let result: BashResult;
 			try {
 				result = await executeBashCommand(command, {
@@ -139,12 +145,20 @@ export class BashRunner {
 					cwd,
 					timeout: clampTimeout("bash", undefined, cfgToolsMaxTimeout.get(this.#host.settings)) * 1000,
 					onMinimizedSave: originalText => this.#saveOriginalArtifact(target, originalText),
+					onRun: ended => {
+						run.ended = ended;
+					},
 					env: shellEnv,
 					useUserShell: options?.useUserShell,
 					pty: options?.pty,
 				});
 			} finally {
 				this.#abortControllers.delete(abortController);
+				// A cancelled result waits for its run only up to a bound, so the run may still be going.
+				void (run.ended ?? Promise.resolve()).then(() => {
+					this.#commandEnds.delete(commandEnd.promise);
+					commandEnd.resolve();
+				});
 			}
 			if (result.cancelled) this.#cancelledSessionIds.add(target.sessionId);
 			targetTransferred = true;
@@ -179,6 +193,24 @@ export class BashRunner {
 	/** Cancels every running bash command. */
 	abort(): void {
 		for (const abortController of this.#abortControllers) abortController.abort();
+	}
+
+	/**
+	 * Cancels every running bash command and waits for each one's run to end, up to
+	 * {@link ABORT_STOP_WAIT_MS}: `true` once every run has ended, `false` when one was still going
+	 * at that bound (its stop is not confirmed).
+	 */
+	async stop(): Promise<boolean> {
+		const ends = [...this.#commandEnds];
+		this.abort();
+		if (ends.length === 0) return true;
+		const { promise: elapsed, resolve } = Promise.withResolvers<boolean>();
+		const timer = setTimeout(() => resolve(false), ABORT_STOP_WAIT_MS);
+		try {
+			return await Promise.race([Promise.all(ends).then(() => true), elapsed]);
+		} finally {
+			clearTimeout(timer);
+		}
 	}
 
 	/** Waits for every cancelled command's native TERM→KILL cleanup, whichever session it started under. */

@@ -8269,6 +8269,14 @@ fn substitute(
 			pattern.set_to_string(shell_out, pattern.is_newline_terminated());
 		}
 
+		// `p` and `w` write the pattern space before the check after each
+		// command: check first, so no pattern space past the limit is written
+		// (the output of the `e` flag's command can pass it beside the hold
+		// space). GNU sed fails as it reads that output, before either write
+		// (sed 4.9 sed/execute.c:1156 `str_append`, :1176-1179).
+		if sub.print_flag || sub.write_file.is_some() {
+			check_held(pattern.held_len(), context.hold.content.len(), context)?;
+		}
 		if sub.print_flag {
 			write_chunk(output, context, pattern)?;
 		}

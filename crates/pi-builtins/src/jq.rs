@@ -275,8 +275,8 @@ mod filter {
 	};
 
 	use jaq_core::{
-		Ctx, DataT, Error as CoreError, Exn, RunPtr, ValT as _, Vars, box_iter::box_once, compile,
-		data, load, native,
+		Ctx, DataT, Error as CoreError, Exn, RunPtr, ValR, ValT as _, Vars, box_iter::box_once,
+		compile, data, load, native,
 	};
 	use jaq_std::{
 		ValT as _,
@@ -299,8 +299,51 @@ mod filter {
 		const CHECK_CANCELLATION: bool = true;
 
 		fn cancelled(data: &Self::Data<'_>) -> bool {
-			data.session.cancelled()
+			data.session.cancelled() || data.session.input.over.get().is_some()
 		}
+
+		const CHECK_COLLECT: bool = true;
+
+		/// An array the filter builds (`[f]`, such as `[inputs]`) holds its
+		/// values: what each takes kept ([`read::kept_size`]) counts, and past
+		/// [`crate::held::input_max`] the array fails with the named error.
+		/// The run then stops ([`read::Position::over`]) and ends with jq's
+		/// status for a system error, 2, also when a `try` caught the error.
+		fn collect<'a>(
+			data: &Self::Data<'a>,
+			held: &mut usize,
+			value: &Self::V<'a>,
+		) -> Result<(), CoreError<Self::V<'a>>> {
+			let limit = crate::held::input_max();
+			*held = held.saturating_add(read::kept_size(value, limit));
+			over_limit(data.session, *held, limit)
+		}
+
+		const CHECK_ADD: bool = true;
+
+		/// A sum `+` or `+=` returns may be kept and grown again (`reduce
+		/// inputs as $x ([]; . + [$x])`), so what it takes kept counts
+		/// ([`read::sum_size`]): past [`crate::held::input_max`] the sum fails
+		/// as [`Kind::collect`] fails.
+		fn add<'a>(data: &Self::Data<'a>, l: Self::V<'a>, r: Self::V<'a>) -> ValR<Self::V<'a>> {
+			let before = read::length(&l).max(read::length(&r));
+			let sum = (l + r)?;
+			let limit = crate::held::input_max();
+			match read::sum_size(before, &sum, limit) {
+				Some(size) => over_limit(data.session, size, limit).map(|()| sum),
+				None => Ok(sum),
+			}
+		}
+	}
+
+	/// The error of a value that takes `size` kept, past `limit`: the run then
+	/// stops ([`read::Position::over`]) and ends with jq's status for a system
+	/// error, 2, also when a `try` caught the error.
+	fn over_limit(session: &Session, size: usize, limit: usize) -> Result<(), CoreError<Val>> {
+		crate::held::check_limit(size, limit).map_err(|error| {
+			session.input.over.set(Some(error));
+			CoreError::str(error)
+		})
 	}
 
 	/// What natives see while a filter runs.
@@ -663,7 +706,10 @@ def tonumber: tonumber_;
 		// so it ends the run as an I/O error, as in jq, also when it reached the
 		// filter through `input` or a `try` there caught it
 		let read_error = core::cell::Cell::new(None);
-		let read_failed = || read_error.take().map(|e| Error::Io(None, e));
+		let read_failed = || {
+			let over = || session.input.over.get().map(|e| Error::Io(None, e.into()));
+			read_error.take().map(|e| Error::Io(None, e)).or_else(over)
+		};
 		let iter = RcIter::new(iter.map(|r| {
 			r.map_err(|e| {
 				let message = e.to_string();
@@ -677,12 +723,17 @@ def tonumber: tonumber_;
 
 		let data = Data { lut: &filter.lut, inputs: &iter, session };
 		let ctx = Ctx::<Kind>::new(&data, Vars::new(vars.iter().cloned()));
-		let inputs: Inputs<'_, Val> = if null_input { &null } else { data.inputs };
+		let mut inputs: Inputs<'_, Val> = if null_input { &null } else { data.inputs };
 
 		// the last input's error is returned; earlier ones are reported as the
 		// next input arrives
 		let mut failed = None;
-		for item in inputs {
+		loop {
+			// An array that held too much stops the run (`read_failed`).
+			if session.input.over.get().is_some() {
+				break;
+			}
+			let Some(item) = inputs.next() else { break };
 			// Stdin reads observe cancellation; file/slurped inputs need this
 			// check, and the patched jaq-core polls during filter evaluation.
 			if session.cancelled() {
@@ -885,11 +936,10 @@ mod read {
 	}
 
 	/// All values of the JSON file at `path`, as one array: its text and the
-	/// values parsed from it are held together ([`Bounded`]).
+	/// values parsed from it are held together ([`SliceVals`]).
 	pub fn json_array(fs: &BlockingFs, path: &Path) -> io::Result<Val> {
 		let bytes = load_file(fs, path)?;
-		let read = Bounded::new(&bytes[..], Rc::new(Cell::new(0)), bytes.len(), true);
-		read_many(json_reader(read)?).collect()
+		SliceVals::new(&bytes, Rc::new(Cell::new(0))).collect()
 	}
 
 	/// Ignore one UTF-8 BOM at the start of each JSON input, never within a
@@ -933,6 +983,15 @@ mod read {
 		pub filename: RefCell<Val>,
 		/// Newline-terminated lines of that input read so far.
 		pub lines:    Rc<Cell<usize>>,
+		/// The memory the input value being read takes ([`Scan::cost`]), or
+		/// all values, slurped (`-s`): past [`crate::held::input_max`] the
+		/// read fails. Emptied after each value read one by one: what a filter
+		/// keeps of many values (`[inputs]`) is counted where it keeps them
+		/// ([`kept_size`]).
+		pub held:     Rc<Cell<usize>>,
+		/// The limit an array the filter built passed: the run stops and
+		/// fails with it.
+		pub over:     Cell<Option<crate::held::TooLong>>,
 	}
 
 	impl Position {
@@ -962,95 +1021,304 @@ mod read {
 			}));
 		}
 		let (raw, lines) = (cli.raw_input, Rc::clone(&pos.lines));
-		// The memory one value takes (all values, slurped) is input held.
-		let taken = Rc::new(Cell::new(0));
-		let read = Bounded::new(read, Rc::clone(&taken), 0, !raw);
-		let slurp = cli.slurp;
+		let read = Bounded::new(read, Rc::clone(&pos.held), 0, !raw);
 		let stream = core::iter::once_with(move || {
 			enter();
 			values(raw, read, lines, count_lines)
 		});
-		let stream = stream.flatten().inspect(move |value| {
-			if !slurp && value.is_ok() {
-				taken.set(0);
-			}
-		});
-		collect_if(cli.slurp, stream)
+		one_by_one(cli.slurp, stream.flatten(), pos)
 	}
 
-	/// What a parsed value holds for each value and member beside the bytes
-	/// of its text: its `Val`, its slot in the array or object holding it
-	/// (`Vec` growth, a map entry and its index) and the container's own
-	/// allocation, estimated.
-	const NODE_BYTES: usize = 64;
+	/// The input values as the filter takes them: slurped (`-s`), all of
+	/// them held together as one value; else one by one, each value's count
+	/// ([`Position::held`]) starting anew.
+	fn one_by_one<'a>(
+		slurp: bool,
+		values: impl Iterator<Item = io::Result<Val>> + 'a,
+		pos: &'a Position,
+	) -> Vals<'a> {
+		if slurp { collect_if(true, values) } else { Box::new(values.inspect(move |_| pos.held.set(0))) }
+	}
 
-	/// What a string holds beside its bytes: its shared allocation's counts
-	/// and header, estimated.
-	const STRING_BYTES: usize = 32;
+	/// What each value takes in the array, object or slurp that holds it:
+	/// its `Val`, twice over for the room a growing `Vec` keeps beside its
+	/// values (it doubles its capacity as it grows).
+	const SLOT_BYTES: usize = 2 * size_of::<Val>();
 
-	/// Where a scan of JSON text is: inside a string, after a backslash.
+	/// What an array or object owns beside its values: its shared
+	/// allocation's counts and the `Vec` or map in it, estimated.
+	const CONTAINER_BYTES: usize = 64;
+
+	/// What an object member holds beside its key and its value: its entry's
+	/// hash and its slot in the map's index, twice over for growth.
+	const MEMBER_BYTES: usize = 4 * size_of::<usize>();
+
+	/// What a string owns beside its bytes: its boxed `Bytes` handle (four
+	/// words) and the allocations' headers, estimated.
+	const STRING_BYTES: usize = 64;
+
+	/// What a string takes for each byte: its buffer grows by doubling while
+	/// the string is parsed and keeps its capacity, up to twice its length.
+	const STRING_BYTE: usize = 2;
+
+	/// What a number owns beside its `Val` when it is kept as its text (one
+	/// with a fraction or an exponent) or as a big integer (one longer than
+	/// [`SHORT_INTEGER`]): a shared allocation, its header and the digits'
+	/// own, estimated, beside one byte for each digit.
+	const NUMBER_BYTES: usize = 64;
+
+	/// The longest number, sign included, that is always a machine integer:
+	/// the largest `isize` has 19 digits.
+	const SHORT_INTEGER: usize = 18;
+
+	/// A number or literal being scanned.
+	#[derive(Clone, Copy)]
+	struct Token {
+		/// Its bytes so far.
+		len:    usize,
+		/// It starts as a number does (a digit or a sign).
+		number: bool,
+		/// It was charged [`NUMBER_BYTES`].
+		owns:   bool,
+	}
+
+	/// Where a scan of JSON text is: inside a string, after a backslash,
+	/// inside a number or literal.
 	#[derive(Clone, Copy, Default)]
 	struct Scan {
 		in_string: bool,
 		escaped:   bool,
+		token:     Option<Token>,
 	}
 
 	impl Scan {
 		/// The memory the values parsed from `text`, the next bytes of the
-		/// input, take: every byte of a string, key, number or literal,
-		/// [`STRING_BYTES`] for each string and [`NODE_BYTES`] for each
-		/// array, object, element and member (each `[`, `{`, `,` and `:`).
-		/// White space takes none.
+		/// input, take: at least each value's own size, the size of its slot
+		/// and what it owns. Each value (each string, number, literal, array
+		/// and object) takes [`SLOT_BYTES`]; an array or object
+		/// [`CONTAINER_BYTES`] more and each object member (each `:`)
+		/// [`MEMBER_BYTES`]; a string [`STRING_BYTES`] and [`STRING_BYTE`]
+		/// for each byte; a number or literal one byte for each of its bytes,
+		/// and [`NUMBER_BYTES`] more for a number kept as text or as a big
+		/// integer. White space and the other separators take none.
 		fn cost(&mut self, text: &[u8]) -> usize {
-			let mut cost = 0usize;
-			for &byte in text {
-				if self.in_string {
-					if self.escaped {
-						self.escaped = false;
-						cost += 1;
-					} else if byte == b'\\' {
-						self.escaped = true;
-					} else if byte == b'"' {
-						self.in_string = false;
-					} else {
-						cost += 1;
-					}
+			text.iter().fold(0usize, |cost, &byte| cost.saturating_add(self.step(byte)))
+		}
+
+		/// [`Scan::cost`] of the next byte.
+		#[inline(always)]
+		fn step(&mut self, byte: u8) -> usize {
+			if self.in_string {
+				if self.escaped {
+					self.escaped = false;
+					STRING_BYTE
+				} else if byte == b'\\' {
+					self.escaped = true;
+					0
+				} else if byte == b'"' {
+					self.in_string = false;
+					0
 				} else {
-					cost = cost.saturating_add(match byte {
-						b'"' => {
-							self.in_string = true;
-							STRING_BYTES
-						},
-						b'[' | b'{' | b',' | b':' => NODE_BYTES,
-						b' ' | b'\t' | b'\n' | b'\r' => 0,
-						_ => 1,
-					});
+					STRING_BYTE
 				}
+			} else {
+				if !ends_token(byte) {
+					return self.token_byte(byte);
+				}
+				self.token = None;
+				match byte {
+					b'"' => {
+						self.in_string = true;
+						SLOT_BYTES + STRING_BYTES
+					},
+					b'[' | b'{' => SLOT_BYTES + CONTAINER_BYTES,
+					b':' => MEMBER_BYTES,
+					_ => 0,
+				}
+			}
+		}
+
+		/// [`Scan::cost`] of a byte of a number or literal: the first one
+		/// starts a value.
+		#[inline(always)]
+		fn token_byte(&mut self, byte: u8) -> usize {
+			let mut cost = 1;
+			let token = self.token.get_or_insert_with(|| {
+				cost += SLOT_BYTES;
+				Token { len: 0, number: matches!(byte, b'0'..=b'9' | b'+' | b'-'), owns: false }
+			});
+			token.len += 1;
+			if token.number
+				&& !token.owns
+				&& (matches!(byte, b'.' | b'e' | b'E') || token.len > SHORT_INTEGER)
+			{
+				token.owns = true;
+				cost += NUMBER_BYTES;
 			}
 			cost
 		}
 	}
 
-	/// A reader that fails once the input it has handed out since `taken`
-	/// was last reset (the input of one value, or of all values slurped)
-	/// would take more than [`crate::held::input_max`] bytes in memory beside
-	/// the `beside` bytes held with it (a file operand's text).
+	/// Whether `byte`, outside a string, ends a number or literal: white
+	/// space, a bracket, a separator or a quote.
+	#[inline(always)]
+	const fn ends_token(byte: u8) -> bool {
+		matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | b'[' | b']' | b'{' | b'}' | b',' | b':' | b'"')
+	}
+
+	/// Where the first value of `text` ends (past any white space before
+	/// it) and the memory it takes, as [`Scan::cost`] counts it; `None` when
+	/// `text` holds only white space. A number or literal ends before the
+	/// first byte that ends it ([`ends_token`]), a string at its closing
+	/// quote, an array or object at the bracket that closes it; any other
+	/// byte is a value of its own, which the parser rejects.
+	///
+	/// It runs once for each value of a file operand, in this crate's
+	/// unoptimized code in a test build, so it walks the bytes by index and
+	/// counts a number or literal at once ([`token_cost`]).
+	fn next_value(text: &[u8]) -> Option<(usize, usize)> {
+		let mut at = 0;
+		while at < text.len() && matches!(text[at], b' ' | b'\t' | b'\n' | b'\r') {
+			at += 1;
+		}
+		let first = *text.get(at)?;
+		if !ends_token(first) {
+			let start = at;
+			let mut fraction = false;
+			while at < text.len() && !ends_token(text[at]) {
+				fraction |= matches!(text[at], b'.' | b'e' | b'E');
+				at += 1;
+			}
+			return Some((at, token_cost(first, at - start, fraction)));
+		}
+		let mut scan = Scan::default();
+		let mut cost = scan.step(first);
+		at += 1;
+		if !matches!(first, b'"' | b'[' | b'{') {
+			return Some((at, cost));
+		}
+		let mut depth = usize::from(first != b'"');
+		while at < text.len() && (scan.in_string || depth > 0) {
+			let byte = text[at];
+			let in_string = scan.in_string;
+			cost = cost.saturating_add(scan.step(byte));
+			if !in_string {
+				match byte {
+					b'[' | b'{' => depth += 1,
+					b']' | b'}' => depth -= 1,
+					_ => {},
+				}
+			}
+			at += 1;
+		}
+		Some((at, cost))
+	}
+
+	/// What a number or literal of `len` bytes starting with `first` takes,
+	/// as [`Scan::token_byte`] counts it byte by byte: [`SLOT_BYTES`], one
+	/// byte for each of its bytes, and [`NUMBER_BYTES`] for a number with a
+	/// fraction or an exponent (`fraction`) or longer than [`SHORT_INTEGER`].
+	const fn token_cost(first: u8, len: usize, fraction: bool) -> usize {
+		let owns = matches!(first, b'0'..=b'9' | b'+' | b'-') && (fraction || len > SHORT_INTEGER);
+		SLOT_BYTES + len + if owns { NUMBER_BYTES } else { 0 }
+	}
+
+	/// What `value` takes kept in an array: its slot and what it owns alone,
+	/// counted as [`Scan::cost`] counts the same value read. A part another
+	/// value shares (an `Rc` or a string buffer with another owner) takes no
+	/// more memory for this one, so it does not count. Stops counting past
+	/// `stop`.
+	pub fn kept_size(value: &Val, stop: usize) -> usize {
+		use jaq_json::{Num, Rc};
+		let mut size = 0usize;
+		let mut todo: Vec<Box<dyn Iterator<Item = &Val> + '_>> = Vec::new();
+		let mut next = Some(value);
+		loop {
+			let Some(value) = next.take().or_else(|| todo.last_mut().and_then(Iterator::next)) else {
+				if todo.pop().is_none() {
+					return size;
+				}
+				continue;
+			};
+			size = size.saturating_add(SLOT_BYTES).saturating_add(match value {
+				Val::Null | Val::Bool(_) | Val::Num(Num::Int(_) | Num::Float(_)) => 0,
+				Val::Num(Num::BigInt(n)) => if Rc::strong_count(n) == 1 { NUMBER_BYTES } else { 0 },
+				Val::Num(Num::Dec(n)) => if Rc::strong_count(n) == 1 { NUMBER_BYTES + n.len() } else { 0 },
+				Val::BStr(b) | Val::TStr(b) => {
+					STRING_BYTES + if b.is_unique() { b.len().saturating_mul(STRING_BYTE) } else { 0 }
+				},
+				Val::Arr(a) if Rc::strong_count(a) == 1 => {
+					todo.push(Box::new(a.iter()));
+					CONTAINER_BYTES
+				},
+				Val::Obj(o) if Rc::strong_count(o) == 1 => {
+					todo.push(Box::new(o.iter().flat_map(|(k, v)| [k, v])));
+					CONTAINER_BYTES.saturating_add(o.len().saturating_mul(MEMBER_BYTES))
+				},
+				Val::Arr(_) | Val::Obj(_) => 0,
+			});
+			if size > stop {
+				return size;
+			}
+		}
+	}
+
+	/// The length `+` grows: an array's values, an object's members, a
+	/// string's bytes; 0 for any other value.
+	pub fn length(value: &Val) -> usize {
+		match value {
+			Val::Arr(a) => a.len(),
+			Val::Obj(o) => o.len(),
+			Val::BStr(b) | Val::TStr(b) => b.len(),
+			_ => 0,
+		}
+	}
+
+	/// What `sum`, the sum of a `+` whose longer side had length `before`
+	/// ([`length`]), takes kept ([`kept_size`]), when it is counted:
+	///
+	/// - a string: each time (it counts its bytes at once);
+	/// - an array or an object: each time its length reaches a power of two.
+	///   A count walks the whole sum, so a sum that `reduce` grows one value
+	///   at a time is counted after 1, 2, 4, 8, ... values, and the counts of
+	///   a sum grown to n values walk fewer than 2n values in all. Between two
+	///   counts the sum can grow to twice the values it had at the last.
+	///
+	/// `None` for a sum not counted: a number, `null`, a boolean, and an
+	/// array or an object between two powers of two (or no longer than
+	/// its longer side).
+	pub fn sum_size(before: usize, sum: &Val, stop: usize) -> Option<usize> {
+		let reached =
+			|after: usize| after > before && (before == 0 || after.ilog2() > before.ilog2());
+		match sum {
+			Val::BStr(_) | Val::TStr(_) => Some(kept_size(sum, stop)),
+			Val::Arr(a) if reached(a.len()) => Some(kept_size(sum, stop)),
+			Val::Obj(o) if reached(o.len()) => Some(kept_size(sum, stop)),
+			_ => None,
+		}
+	}
+
+	/// A reader that fails once the input it handed out since `held` was
+	/// last emptied ([`Position::held`]) would take more than
+	/// [`crate::held::input_max`] bytes in memory beside the `beside` bytes
+	/// held with it (a file operand's text).
 	///
 	/// JSON input is counted as the values parsed from it take memory
-	/// ([`Scan::cost`]), not by its length: `[[],[],...]` takes far more as
-	/// values than as text. Raw input (`-R`) is counted by its bytes.
+	/// ([`Scan::cost`]), not by its length: `[[],[],...]` and `0 0 0 ...`
+	/// take far more as values than as text. Raw input (`-R`) is counted as
+	/// its lines take memory as strings.
 	struct Bounded<R> {
 		read:   R,
-		taken:  Rc<Cell<usize>>,
+		held:   Rc<Cell<usize>>,
 		beside: usize,
 		limit:  usize,
 		json:   Option<Scan>,
 	}
 
 	impl<R> Bounded<R> {
-		fn new(read: R, taken: Rc<Cell<usize>>, beside: usize, json: bool) -> Self {
+		fn new(read: R, held: Rc<Cell<usize>>, beside: usize, json: bool) -> Self {
 			let json = json.then(Scan::default);
-			Self { read, taken, beside, limit: crate::held::input_max(), json }
+			Self { read, held, beside, limit: crate::held::input_max(), json }
 		}
 	}
 
@@ -1066,17 +1334,86 @@ mod read {
 
 	impl<R: BufRead> BufRead for Bounded<R> {
 		fn fill_buf(&mut self) -> io::Result<&[u8]> {
-			crate::held::check_limit(self.taken.get().saturating_add(self.beside), self.limit)?;
+			crate::held::check_limit(self.held.get().saturating_add(self.beside), self.limit)?;
 			self.read.fill_buf()
 		}
 
 		fn consume(&mut self, n: usize) {
-			let cost = match (&mut self.json, self.read.fill_buf()) {
-				(Some(scan), Ok(text)) => scan.cost(&text[..n.min(text.len())]),
-				_ => n,
+			let cost = match self.read.fill_buf() {
+				Ok(text) => {
+					let text = &text[..n.min(text.len())];
+					match &mut self.json {
+						Some(scan) => scan.cost(text),
+						// Each raw line is a string value.
+						None => text.len().saturating_mul(STRING_BYTE).saturating_add(
+							memchr::memchr_iter(b'\n', text).count().saturating_mul(SLOT_BYTES + STRING_BYTES),
+						),
+					}
+				},
+				Err(_) => n,
 			};
-			self.taken.update(|taken| taken.saturating_add(cost));
+			self.held.update(|held| held.saturating_add(cost));
 			self.read.consume(n);
+		}
+	}
+
+	/// The JSON values of a file operand's text, each parsed from its slice
+	/// by jaq's slice parser (`parse_single`), which is far faster than
+	/// [`read_many`] reading the text byte by byte. Before a value is parsed,
+	/// the scan finds where it ends and what it takes ([`next_value`]) and
+	/// adds that to `held` ([`Position::held`]), so a value past the limit
+	/// fails before it is built. Text the slice parser does not take as one
+	/// value (an error, or values the scan reads as one, like `1-2`) is read
+	/// as a stream from there on ([`read_many`] of a [`Bounded`] reader),
+	/// which parses it and reports its error as it would on standard input.
+	struct SliceVals<'a> {
+		/// The text not yet parsed.
+		text:   &'a [u8],
+		held:   Rc<Cell<usize>>,
+		/// The whole text, held beside the values.
+		beside: usize,
+		limit:  usize,
+		/// The rest of the text read as a stream, once the slice parser
+		/// rejected a value.
+		stream: Option<Vals<'a>>,
+	}
+
+	impl<'a> SliceVals<'a> {
+		/// The values of `bytes`, past one UTF-8 BOM at its start.
+		fn new(bytes: &'a [u8], held: Rc<Cell<usize>>) -> Self {
+			let text = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+			Self { text, held, beside: bytes.len(), limit: crate::held::input_max(), stream: None }
+		}
+	}
+
+	impl<'a> Iterator for SliceVals<'a> {
+		type Item = io::Result<Val>;
+
+		fn next(&mut self) -> Option<Self::Item> {
+			if let Some(stream) = &mut self.stream {
+				return stream.next();
+			}
+			let (end, cost) = next_value(self.text)?;
+			let held = self.held.get().saturating_add(cost);
+			if let Err(error) = crate::held::check_limit(held.saturating_add(self.beside), self.limit) {
+				self.text = &[];
+				return Some(Err(error.into()));
+			}
+			let (value, rest) = self.text.split_at(end);
+			if let Ok(value) = jaq_json::read::parse_single(value) {
+				self.held.set(held);
+				self.text = rest;
+				return Some(Ok(value));
+			}
+			let read = Bounded {
+				read:   self.text,
+				held:   Rc::clone(&self.held),
+				beside: self.beside,
+				limit:  self.limit,
+				json:   Some(Scan::default()),
+			};
+			self.text = &[];
+			self.stream.insert(Box::new(read_many(read))).next()
 		}
 	}
 
@@ -1103,26 +1440,21 @@ mod read {
 			}));
 		}
 		let raw = cli.raw_input;
-		// The memory one value takes (all values of all files, slurped) is
-		// input held, beside the text of the file it is read from.
-		let taken = Rc::new(Cell::new(0));
-		let reset = Rc::clone(&taken);
-		let slurp = cli.slurp;
+		// The memory the values take ([`Position::held`]) is held beside the
+		// text of the file they are read from.
 		let stream = files.flat_map(move |(name, bytes)| {
 			pos.enter(name);
 			let lines = Rc::clone(&pos.lines);
-			let taken = Rc::clone(&taken);
-			FileVals::new(bytes, move |bytes| {
-				let read = Bounded::new(&bytes[..], taken, bytes.len(), !raw);
-				values(raw, read, lines, count_lines)
+			let held = Rc::clone(&pos.held);
+			FileVals::new(bytes, move |bytes| -> Vals<'_> {
+				if raw || count_lines {
+					values(raw, Bounded::new(&bytes[..], held, bytes.len(), !raw), lines, count_lines)
+				} else {
+					Box::new(SliceVals::new(bytes, held))
+				}
 			})
 		});
-		let stream = stream.inspect(move |value| {
-			if !slurp && value.is_ok() {
-				reset.set(0);
-			}
-		});
-		collect_if(cli.slurp, stream)
+		one_by_one(cli.slurp, stream, pos)
 	}
 
 	self_cell!(
@@ -1245,6 +1577,28 @@ mod read {
 	#[allow(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
 	mod tests {
 		use std::io::{BufReader, Cursor, Read};
+
+		/// The scan of a file operand's values (`next_value`) ends each value
+		/// where the parser does and counts it as the scan of a stream
+		/// (`Scan::cost`) counts the same bytes.
+		#[test]
+		fn next_value_ends_and_counts_a_value_as_the_stream_scan_does() {
+			for (text, end) in [
+				("0\n", 1),
+				(" -12.5e3,", 8),
+				("true]", 4),
+				("1234567890123456789 ", 19),
+				("\"a\\\"b\" 1", 6),
+				("[1,{\"k\":[2,\"]\"]}] x", 17),
+				("] 1", 1),
+				("[1,", 3),
+			] {
+				let (at, cost) = super::next_value(text.as_bytes()).expect("a value");
+				assert_eq!(at, end, "{text:?}");
+				assert_eq!(cost, super::Scan::default().cost(&text.as_bytes()[..at]), "{text:?}");
+			}
+			assert_eq!(super::next_value(b" \n\t"), None);
+		}
 
 		#[test]
 		fn json_bom_can_span_input_buffers_without_losing_other_prefixes() {
@@ -1574,7 +1928,13 @@ impl Utility for Jq {
 		let color = !cli.in_place && cli.color_if(|| stdout_is_terminal);
 
 		let mut stdout = host.stdout_writer();
-		match real_main(&cli, host, &mut stdout, color) {
+		// Off a terminal, with standard error elsewhere, outputs are batched
+		// ([`Paced`]); `--unbuffered` and `-j` deliver each output.
+		let paced = !stdout_is_terminal
+			&& !cli.unbuffered
+			&& !cli.join_output
+			&& !matches!(stdout, crate::host::StreamWriter::Shared(_));
+		match real_main(&cli, host, &mut stdout, color, paced) {
 			Ok(exit) => exit,
 			Err(error) => {
 				let _ = write!(host.stderr, "{error}");
@@ -1642,11 +2002,96 @@ impl Session {
 	}
 }
 
+/// jq's standard output when `paced`: outputs gather up to
+/// [`Paced::CAPACITY`] and go to the shell's writer in one write, as jq's
+/// own standard output off a terminal is fully buffered (C stdio). What is
+/// pending is delivered before jq may wait (a read of standard input, the
+/// load of a file operand), so what jq printed shows before it blocks. Not
+/// paced, each output is one write, flushed through its newline: into the
+/// shell's pipe, that write took most of the time of `jq -c . n | tail -n 1`
+/// over 50 Mi numbers (`read_runaway_utils_r5`'s timing rows).
+struct Paced<'w> {
+	out:     RefCell<&'w mut dyn Write>,
+	pending: RefCell<Vec<u8>>,
+	/// A delivery before a wait failed: the next write reports it.
+	failed:  Cell<Option<io::Error>>,
+	paced:   bool,
+}
+
+impl<'w> Paced<'w> {
+	const CAPACITY: usize = 64 << 10;
+
+	fn new(out: &'w mut dyn Write, paced: bool) -> Self {
+		Self { out: RefCell::new(out), pending: RefCell::new(Vec::new()), failed: Cell::new(None), paced }
+	}
+
+	/// Writes the pending output to the shell's writer.
+	fn deliver(&self) -> io::Result<()> {
+		if let Some(error) = self.failed.take() {
+			return Err(error);
+		}
+		let mut pending = self.pending.borrow_mut();
+		if pending.is_empty() {
+			return Ok(());
+		}
+		let written = self.out.borrow_mut().write_all(&pending);
+		pending.clear();
+		written
+	}
+
+	/// [`Paced::deliver`] before jq may wait; a failure is reported by the
+	/// next write.
+	fn deliver_before_wait(&self) {
+		if let Err(error) = self.deliver() {
+			self.failed.set(Some(error));
+		}
+	}
+}
+
+impl Write for &Paced<'_> {
+	fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+		self.write_all(buf)?;
+		Ok(buf.len())
+	}
+
+	fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+		if !self.paced {
+			return self.out.borrow_mut().write_all(buf);
+		}
+		let full = {
+			let mut pending = self.pending.borrow_mut();
+			pending.extend_from_slice(buf);
+			pending.len() >= Paced::CAPACITY
+		};
+		if full { self.deliver() } else { Ok(()) }
+	}
+
+	fn flush(&mut self) -> io::Result<()> {
+		self.deliver()?;
+		self.out.borrow_mut().flush()
+	}
+}
+
+/// Standard input that delivers jq's pending output ([`Paced`]) before each
+/// read, which may wait.
+struct DeliverFirst<'p, 'w, R> {
+	read: R,
+	out:  &'p Paced<'w>,
+}
+
+impl<R: io::Read> io::Read for DeliverFirst<'_, '_, R> {
+	fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+		self.out.deliver_before_wait();
+		self.read.read(buf)
+	}
+}
+
 fn real_main(
 	cli: &Cli,
 	host: &mut Host,
 	stdout: &mut dyn Write,
 	color: bool,
+	paced: bool,
 ) -> Result<i32, Error> {
 	let fs = host.fs().clone();
 	let session = Session::new(host);
@@ -1689,6 +2134,7 @@ fn real_main(
 	let counts_lines = program.counts_lines;
 
 	let printer = output::Printer::new(cli, color);
+	let stdout = Paced::new(stdout, paced);
 	let run = |inputs: read::Vals<'_>, on_error, out: &mut dyn Write| {
 		let filter = &program.filter;
 		let mut buf = Vec::new();
@@ -1697,9 +2143,9 @@ fn real_main(
 	};
 
 	let last = if cli.files.is_empty() {
-		let stdin = io::BufReader::new(&mut host.stdin);
+		let stdin = io::BufReader::new(DeliverFirst { read: &mut host.stdin, out: &stdout });
 		let inputs = read::stdin(cli, stdin, &session.input, counts_lines);
-		output::with_stdout(stdout, |out| run(inputs, OnError::Continue, out))?
+		output::with_stdout(&mut &stdout, |out| run(inputs, OnError::Continue, out))?
 	} else if cli.in_place {
 		let mut last = None;
 		for operand in &cli.files {
@@ -1746,6 +2192,7 @@ fn real_main(
 		let unreadable = Cell::new(false);
 		let files = cli.files.iter().filter_map(|operand| {
 			let name = operand.display().to_string();
+			stdout.deliver_before_wait();
 			match read::load_file(&fs, &host.resolve(operand)) {
 				Ok(file) => Some((Val::from(name), file)),
 				Err(e) => {
@@ -1756,7 +2203,7 @@ fn real_main(
 			}
 		});
 		let inputs = read::files(cli, files, &session.input, counts_lines);
-		let last = output::with_stdout(stdout, |out| run(inputs, OnError::Continue, out))?;
+		let last = output::with_stdout(&mut &stdout, |out| run(inputs, OnError::Continue, out))?;
 		if unreadable.get() {
 			return Err(Error::Unreadable);
 		}
@@ -2054,6 +2501,107 @@ mod tests {
 		assert_eq!((code, out, err), (0, "2\n".repeat(200), String::new()));
 	}
 
+	/// Contract: each held value counts at least its own size (its `Val`
+	/// slot, with the room a growing `Vec` keeps, and what it owns), not
+	/// only the bytes of its text: 4096 numbers `0`, 8 KiB of text, take
+	/// more than 64 KiB as values, where one byte for each digit and the
+	/// text count 12 KiB. Held together, slurped (`-s`) or kept in an array
+	/// the filter builds (`[inputs]`, also inside a `try`), from standard
+	/// input or a file operand, they fail with the named error and jq's
+	/// status 2 (cited at `a_value_past_the_limit_fails_with_the_named_error`);
+	/// read one at a time, as the filter takes them or as `input` and
+	/// `inputs` read them for a filter that keeps only a count, they pass.
+	#[test]
+	fn each_held_value_counts_its_slot() {
+		let _limit = crate::held::TestLimit::set(64 << 10);
+		let numbers = "0\n".repeat(4096);
+		let dir = tempfile::tempdir().unwrap();
+		std::fs::write(dir.path().join("n"), &numbers).unwrap();
+		for (args, stdin) in [
+			(&["-s", "length"][..], numbers.as_str()),
+			(&["-s", "length", "n"], ""),
+			(&["-n", "[inputs] | length"], numbers.as_str()),
+			(&["-n", "[inputs] | length", "n"], ""),
+			(&["-n", "try ([inputs] | length) catch \"caught\"", "n"], ""),
+			(&["-c", "[., inputs] | length", "n"], ""),
+		] {
+			let (code, out, err) = run_jq_in(dir.path().into(), HashMap::new(), args, stdin);
+			assert_eq!((code, out.as_str()), (2, ""), "{args:?}: {err}");
+			assert!(err.contains("input longer than 65536 bytes"), "{args:?}: {err}");
+		}
+		for (args, stdin) in [(&["-c", "."][..], numbers.as_str()), (&["-c", ".", "n"], "")] {
+			let (code, out, err) = run_jq_in(dir.path().into(), HashMap::new(), args, stdin);
+			assert_eq!((code, out, err), (0, numbers.clone(), String::new()), "{args:?}");
+		}
+		for (args, stdin, want) in [
+			(&["-n", "reduce inputs as $x (0; . + 1)"][..], numbers.as_str(), "4096\n"),
+			(&["-n", "reduce inputs as $x (0; . + 1)", "n"], "", "4096\n"),
+			(&["-n", "[limit(3; inputs)] | length", "n"], "", "3\n"),
+		] {
+			let (code, out, err) = run_jq_in(dir.path().into(), HashMap::new(), args, stdin);
+			assert_eq!((code, out.as_str(), err.as_str()), (0, want, ""), "{args:?}");
+		}
+	}
+
+	/// Contract: a sum `+` or `+=` returns counts what it takes kept
+	/// (`read::sum_size`). An array (appended to, prepended to, or grown by
+	/// `+=` in an object), a string or an object that `reduce` grows from
+	/// 4096 numbers `0` past 64 KiB fails with the named error and jq's
+	/// status 2, also inside a `try`; the same sums that stay under the limit
+	/// pass, and so do numbers added. Before, `+` counted nothing, so
+	/// `reduce inputs as $x ([]; . + [$x])` grew with no limit.
+	#[test]
+	fn a_sum_that_grows_past_the_limit_fails() {
+		let _limit = crate::held::TestLimit::set(64 << 10);
+		let numbers = "0\n".repeat(4096);
+		for args in [
+			&["-n", "reduce inputs as $x ([]; . + [$x]) | length"][..],
+			&["-n", "reduce inputs as $x ([]; [$x] + .) | length"],
+			&["-n", "reduce inputs as $x ({a: []}; .a += [$x]) | .a | length"],
+			&["-n", "reduce inputs as $x (\"\"; . + \"0123456789abcdef\") | length"],
+			&["-n", "reduce inputs as $x ({}; . + {(length | tostring): $x}) | length"],
+			&["-n", "try (reduce inputs as $x ([]; . + [$x]) | length) catch \"caught\""],
+		] {
+			let (code, out, err) = run_jq(args, &numbers);
+			assert_eq!((code, out.as_str()), (2, ""), "{args:?}: {err}");
+			assert!(err.contains("input longer than 65536 bytes"), "{args:?}: {err}");
+		}
+		for (args, want) in [
+			(&["-n", "[limit(100; inputs)] | reduce .[] as $x ([]; . + [$x]) | length"][..], "100\n"),
+			(&["-n", "reduce limit(100; inputs) as $x (\"\"; . + \"ab\") | length"], "200\n"),
+			(&["-n", "reduce limit(100; inputs) as $x ({}; . + {(length | tostring): $x}) | length"], "100\n"),
+			(&["-n", "reduce inputs as $x (0; . + $x + 1)"], "4096\n"),
+		] {
+			let (code, out, err) = run_jq(args, &numbers);
+			assert_eq!((code, out.as_str(), err.as_str()), (0, want, ""), "{args:?}");
+		}
+	}
+
+	/// Contract: a file operand's values, parsed from its slice where the
+	/// scan finds a whole value and as a stream from the first text the slice
+	/// parser rejects, are those of the same text on standard input, errors
+	/// included: scalars, containers and strings with escapes, values with
+	/// nothing between them (`1"a"[2]`, `1-2`, which the scan reads as one),
+	/// a BOM, and text that does not parse.
+	#[test]
+	fn a_file_operand_reads_as_standard_input_does() {
+		let dir = tempfile::tempdir().unwrap();
+		for text in [
+			"1 [2,{\"a\":[3]}] \"s\\\"t\" null true 1.5e3 -0 123456789012345678901234567890\n",
+			"1\"a\"[2]{\"b\":1}3",
+			"1-2 3",
+			"\u{feff}[1] 2",
+			"[1, 2",
+			"{\"a\" 1}",
+			"1 2 ]",
+		] {
+			std::fs::write(dir.path().join("in.json"), text).unwrap();
+			let from_stdin = run_jq_in(dir.path().into(), HashMap::new(), &["-c", "."], text);
+			let from_file = run_jq_in(dir.path().into(), HashMap::new(), &["-c", ".", "in.json"], "");
+			assert_eq!(from_file, from_stdin, "{text:?}");
+		}
+	}
+
 	/// Records every write it receives, and fails each one when `fail` is set.
 	#[derive(Default)]
 	struct Writes {
@@ -2077,7 +2625,21 @@ mod tests {
 		let (mut host, _) = Host::for_test("jq", stdin, ".");
 		let argv = std::iter::once("jq").chain(args.iter().copied());
 		let cli = Jq::try_parse_from(argv).expect("valid arguments").cli;
-		super::real_main(&cli, &mut host, out, false).unwrap_or_else(|error| error.report())
+		super::real_main(&cli, &mut host, out, false, false).unwrap_or_else(|error| error.report())
+	}
+
+	/// Contract: paced (off a terminal), outputs reach the shell's writer
+	/// in batches, not one write each, and every byte arrives in order.
+	#[test]
+	fn paced_outputs_reach_the_writer_in_batches() {
+		let numbers = "0\n".repeat(1000);
+		let (mut host, _) = Host::for_test("jq", numbers.as_str(), ".");
+		let cli = Jq::try_parse_from(["jq", "-c", "."]).expect("valid arguments").cli;
+		let mut out = Writes::default();
+		let code = super::real_main(&cli, &mut host, &mut out, false, true).unwrap_or_else(|e| e.report());
+		assert_eq!(code, 0);
+		assert_eq!(out.calls.concat(), numbers.into_bytes());
+		assert!(out.calls.len() < 10, "{} writes", out.calls.len());
 	}
 
 	#[test]

@@ -4,7 +4,11 @@ load("@rules_rust//rust:defs.bzl", "rust_doc_test", "rust_library", "rust_test")
 
 package(default_visibility = ["//visibility:public"])
 
-exports_files(["Cargo.toml"])
+# clippy.toml: the read-limit gate's list, which .bazelrc's clippy-ported reads.
+exports_files([
+    "Cargo.toml",
+    "clippy.toml",
+])
 
 # Feature list mirrors cargo's resolved default set. The test target compiles the
 # same sources, so it takes the same list: a module gated on a feature (`locale`)

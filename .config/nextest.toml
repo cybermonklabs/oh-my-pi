@@ -317,3 +317,15 @@ slow-timeout = { period = "60s", terminate-after = 1 }
 [[profile.ci.overrides]]
 filter = 'package(pi-builtins) & test(=find::tests::delete_removes_nothing_through_an_operand_swapped_for_a_symlink_4)'
 slow-timeout = { period = "60s", terminate-after = 1 }
+
+# The shell rows that spin two threads per CPU to load the host
+# (`read_runaway_r5::*_under_cpu_load`) time a cancel under that load: any
+# row beside them that times a run is starved too. Each takes every test
+# thread, so it runs alone.
+[[profile.default.overrides]]
+filter = 'package(pi-shell) & test(/_under_cpu_load$/)'
+threads-required = "num-test-threads"
+
+[[profile.ci.overrides]]
+filter = 'package(pi-shell) & test(/_under_cpu_load$/)'
+threads-required = "num-test-threads"

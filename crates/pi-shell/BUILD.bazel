@@ -4,7 +4,11 @@ load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
 
 package(default_visibility = ["//visibility:public"])
 
-exports_files(["Cargo.toml"])
+# clippy.toml: the read-limit gate's list, which .bazelrc's clippy-strict reads.
+exports_files([
+    "Cargo.toml",
+    "clippy.toml",
+])
 
 # build.rs concatenates src/minimizer/defs/*.toml into OUT_DIR/builtin_filters.toml,
 # consumed via include_str!(concat!(env!("OUT_DIR"), ...)) in minimizer/engine.rs.

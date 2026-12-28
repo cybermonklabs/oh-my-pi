@@ -93,6 +93,13 @@ export interface BashExecutorOptions {
 	 */
 	onStart?: (pids: () => readonly number[]) => void;
 	/**
+	 * Invoked once the embedded shell starts the command, with a promise that resolves when its run
+	 * has ended (never rejects). A cancelled command's result waits for that end only up to
+	 * {@link ABORT_STOP_WAIT_MS}, so the run can still be going when the result returns. Not called
+	 * on the user-shell paths.
+	 */
+	onRun?: (ended: Promise<void>) => void;
+	/**
 	 * Invoked before the run when the session's persistent shell is busy with
 	 * another command, so this one runs in a fork of it instead: it sees the
 	 * session's shell state as of before that command, and the state it sets
@@ -308,6 +315,27 @@ const CANCELLED_RUN_SETTLE_TIMEOUT_MS = 30_000;
 const abortedShells = new Map<string, Set<Promise<void>>>();
 const ABORT_KILL_GRACE_MS = 1_250;
 const ABORT_CLEANUP_LIMIT_MS = 5_000;
+/**
+ * How long a cancelled command's result waits for its run to end. The shell ends a cancelled run by
+ * TERM, then KILL after its one-second grace, so a run still going past this bound is stuck: the
+ * result then says its stop is not confirmed.
+ */
+export const ABORT_STOP_WAIT_MS = 5_000;
+
+/** Whether `promise` settles within `ms`. */
+async function settlesWithin(promise: Promise<unknown>, ms: number): Promise<boolean> {
+	const { promise: elapsed, resolve } = Promise.withResolvers<boolean>();
+	const timer = setTimeout(() => resolve(false), ms);
+	try {
+		const settled = promise.then(
+			() => true,
+			() => true,
+		);
+		return await Promise.race([settled, elapsed]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
 
 function trackAbortedShell(
 	agentSessionKey: string | undefined,
@@ -947,6 +975,12 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			},
 		);
 		options?.onStart?.(() => executionShell.pids());
+		options?.onRun?.(
+			runPromise.then(
+				() => undefined,
+				() => undefined,
+			),
+		);
 
 		const winner = await Promise.race<
 			{ kind: "result"; result: ShellRunResult } | { kind: "timeout" } | { kind: "abort" }
@@ -964,10 +998,15 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			} else {
 				void Promise.allSettled([runPromise, cleanupPromise]);
 			}
+			let notice = "Command cancelled";
 			if (winner.kind === "abort") {
 				trackAbortedShell(options?.sessionKey, runPromise, cleanupPromise);
+				// A cancelled result reads as a stopped command (`abort_bash`, Esc, a turn's abort), so it waits
+				// for the run to end: a `read` of an always-ready fd once went on for hours after its result.
+				if (!(await settlesWithin(runPromise, ABORT_STOP_WAIT_MS))) {
+					notice = `Command cancelled, but its run had not ended ${ABORT_STOP_WAIT_MS / 1000} seconds after the cancel: its stop is not confirmed`;
+				}
 			}
-			let notice = "Command cancelled";
 			if (winner.kind === "timeout" && deadlineTimeoutMs !== undefined) {
 				const seconds = Math.round(deadlineTimeoutMs / 1000);
 				// With an explicit timeout the native shell owns enforcement and

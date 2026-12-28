@@ -20,6 +20,7 @@ import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { $env, isRecord, logger, postmortem, Snowflake, toError } from "@oh-my-pi/pi-utils";
 import { formatModelStringWithRouting } from "../../config/model-resolver";
+import { ABORT_STOP_WAIT_MS } from "../../exec/bash-executor";
 import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../../discovery/helpers";
 import {
 	type ExtensionAskDialogQuestion,
@@ -3049,7 +3050,15 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "abort_bash": {
-				session.abortBash();
+				// A client reads this answer as "the command stopped", so it comes once the runs have ended.
+				if (!(await session.stopBash())) {
+					return error(
+						id,
+						"abort_bash",
+						`The shell command had not stopped ${ABORT_STOP_WAIT_MS / 1000} seconds after the cancel: its stop is not confirmed`,
+						"stop_unconfirmed",
+					);
+				}
 				return success(id, "abort_bash");
 			}
 

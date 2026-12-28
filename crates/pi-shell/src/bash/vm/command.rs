@@ -4660,12 +4660,12 @@ fn run_builtin(
 		let log = std::mem::take(&mut sc.logs[Slot::Builtin as usize]);
 		// The progress the builtin's last run left: this run continues from
 		// it ([`builtins::Resume`]).
-		let resume = sc
+		let (resume, operands) = sc
 			.io
 			.as_deref_mut()
 			.and_then(|io| io.read.as_deref_mut())
-			.and_then(|r| r.resume.take());
-		let (res, log, resume) = {
+			.map_or((None, None), |r| (r.resume.take(), r.operands.take()));
+		let (res, log, resume, operands) = {
 			let e = sc.exec.as_ref().expect("exec");
 			let mut ctx = Ctx::new(k, cx, vp, sc.probes(), line, name);
 			ctx.log = log;
@@ -4673,12 +4673,14 @@ fn run_builtin(
 			ctx.arrayref.clone_from(&e.arrayref);
 			ctx.resumed = e.resumed;
 			ctx.resume = resume;
+			ctx.operands = operands;
 			let r = builtins::run(id, &mut ctx, &e.argv);
 			// Not through `command`.
 			let fatal = ctx.usage_error && !e.via_command;
 			let log = std::mem::take(&mut ctx.log);
 			let resume = ctx.resume.take();
-			(r.map(|o| (o, ctx.chunks, fatal)), log, resume)
+			let operands = ctx.operands.take();
+			(r.map(|o| (o, ctx.chunks, fatal)), log, resume, operands)
 		};
 		// A run that stopped for its next part leaves its progress for the
 		// next run; the answers of the parts it holds are not kept twice.
@@ -4688,6 +4690,16 @@ fn run_builtin(
 			let io = sc.io();
 			io.probes.retain(|(q, _)| !resume.consumed(q));
 			io.read().resume = Some(resume);
+		}
+		// A run that stopped at an operand leaves where the next run starts;
+		// the answers of the operands before it leave the log
+		// ([`builtins::Operands`]).
+		if res.is_err()
+			&& let Some(operands) = operands
+		{
+			let io = sc.io();
+			io.probes.drain(..operands.answered.min(io.probes.len()));
+			io.read().operands = Some(operands);
 		}
 		// The slot still holds the empty `Vec` `take` left there (the
 		// builtin has only `sc.probes()`): no drop of that placeholder.
@@ -4700,10 +4712,13 @@ fn run_builtin(
 				return settle_builtin(k, vp, cx, line, id, sc, outcome, chunks, fatal);
 			},
 			Err(Need::Probe(p)) => {
-				// Each part's probe paces the op before every read: the
-				// deadline, the cancel and the turn, counted over all parts
-				// ([`probe::pace`]); no builtin looks at them itself.
-				let r = probe::perform_mut(k, cx, vp, &mut sc, &p);
+				// Between every two parts the op is paced: the deadline, the
+				// cancel and the turn, counted over all parts
+				// ([`probe::pace_part`]); a part that reads paces it before
+				// every read too ([`probe::pace`]). No builtin looks at them
+				// itself.
+				let r = probe::pace_part(k, &mut sc, &p)
+					.and_then(|()| probe::perform_mut(k, cx, vp, &mut sc, &p));
 				vp.frames.last_mut().expect("frame").scratch = Some(sc);
 				if let Err(key) = r {
 					return Some(Flow::Block(key));
@@ -4920,7 +4935,9 @@ fn builtin_zsh_stop(
 			vp.frames[fi].scratch = Some(sc);
 			return Some(flow);
 		},
-		Stop::Probe(p) => exec::settle_probe(k, cx, vp, &mut sc, Slot::Builtin, &p)
+		// Paced between parts as a probe of the builtin is (`run_builtin`).
+		Stop::Probe(p) => probe::pace_part(k, &mut sc, &p)
+			.and_then(|()| exec::settle_probe(k, cx, vp, &mut sc, Slot::Builtin, &p))
 			.err()
 			.map(Flow::Block),
 		stop => Some(exec::stop_flow(k, vp, cx, line, stop)),

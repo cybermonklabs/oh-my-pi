@@ -263,6 +263,9 @@ pub struct Ctx<'a, 'c> {
 	/// The progress the run before left ([`Resume`]), and the progress this
 	/// run leaves when it asks for its next part.
 	pub(crate) resume: Option<Resume>,
+	/// The progress over its operands the run before left ([`Operands`]),
+	/// and the progress this run leaves when an operand asks for a probe.
+	pub(crate) operands: Option<Operands>,
 }
 
 /// The progress a builtin that reads in parts (each part a probe answered
@@ -286,6 +289,37 @@ impl Resume {
 		};
 		matches!(p, Probe::Input { fd: f, part: q, bash_read, .. } if *f == fd && *q < part && *bash_read == bash)
 	}
+}
+
+/// The progress of a builtin over its operands, each of which may ask
+/// probes (`hash`, `type`, `command -v`, zsh `hash` and `whence`): the next
+/// run starts at the operand it stopped at, with the output of the operands
+/// before it, and their answers leave the log. A run over n names then asks
+/// and walks each answer once; before, each part ran the builtin again from
+/// its first name, O(n) answers walked per part, O(n²) for the op. Not
+/// imaged: a restored op starts its operands again and asks their answers
+/// again.
+pub(crate) struct Operands {
+	/// The operand the next run starts at.
+	pub next:     usize,
+	/// The answers the operands before `next` took, which leave the log.
+	pub answered: usize,
+	/// The status so far.
+	pub status:   i32,
+	/// The output and diagnostics of the operands before `next`.
+	pub chunks:   Vec<Chunk>,
+}
+
+/// Where an operand started ([`Ctx::operand_mark`]).
+#[derive(Clone, Copy)]
+pub(crate) struct OperandMark {
+	/// The answers taken before it.
+	answered: usize,
+	/// The chunks emitted before it.
+	chunks:   usize,
+	/// The bytes of the last chunk then, when it was output (later output
+	/// to the same fd joins it).
+	last:     usize,
 }
 
 impl<'a, 'c> Ctx<'a, 'c> {
@@ -315,6 +349,7 @@ impl<'a, 'c> Ctx<'a, 'c> {
 			resumed: 0,
 			arith_at: None,
 			resume: None,
+			operands: None,
 		}
 	}
 
@@ -369,6 +404,53 @@ impl<'a, 'c> Ctx<'a, 'c> {
 	/// builtin that walks its own answers instead of searching per probe).
 	pub const fn answered(&self) -> &'a [(Probe, ProbeResult)] {
 		self.probes
+	}
+
+	/// Where a builtin that loops over its operands starts this run: the
+	/// operand and the status the run before left (its chunks restored), or
+	/// the first operand. Code before the loop runs again on each run: it
+	/// must emit and change nothing it did not emit and change on the first
+	/// run ([`Self::resuming_operands`]).
+	pub(crate) fn operands_start(&mut self) -> (usize, i32) {
+		match self.operands.take() {
+			Some(p) => {
+				self.chunks = p.chunks;
+				(p.next, p.status)
+			},
+			None => (0, 0),
+		}
+	}
+
+	/// Whether this run continues over operands a run before began.
+	pub(crate) const fn resuming_operands(&self) -> bool {
+		self.operands.is_some()
+	}
+
+	/// Where the next operand starts: `out` (stdout the builtin buffers) is
+	/// queued first, so all output before the operand is in the chunks.
+	pub(crate) fn operand_mark(&mut self, out: &mut Vec<u8>) -> OperandMark {
+		if !out.is_empty() {
+			self.out(&std::mem::take(out));
+		}
+		let last = match self.chunks.last() {
+			Some(Chunk::Out(_, buf)) => buf.len(),
+			_ => 0,
+		};
+		OperandMark { answered: self.probe_at.get(), chunks: self.chunks.len(), last }
+	}
+
+	/// The operand `next`, which started at `mark`, stopped for `need`:
+	/// what it emitted is dropped (the next run starts there and emits it
+	/// again; the caller drops its buffered output) and the progress is left
+	/// for the next run.
+	pub(crate) fn operands_stop(&mut self, next: usize, mark: OperandMark, status: i32, need: Need) -> Need {
+		self.chunks.truncate(mark.chunks);
+		if let Some(Chunk::Out(_, buf)) = self.chunks.last_mut() {
+			buf.truncate(mark.last);
+		}
+		let chunks = std::mem::take(&mut self.chunks);
+		self.operands = Some(Operands { next, answered: mark.answered, status, chunks });
+		need
 	}
 
 	/// Expand the array subscript text a builtin was given (bash's

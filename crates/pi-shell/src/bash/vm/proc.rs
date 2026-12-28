@@ -2753,7 +2753,8 @@ pub struct ReadProgress {
 	/// Delimiters among `input` (a probe of several lines: `mapfile`), so a
 	/// turn never counts them again.
 	pub seen:       usize,
-	/// Reads of the op's turn, over all its parts.
+	/// Reads of the op's turn, over all its parts (each part counts as one,
+	/// [`super::probe::pace_part`]).
 	pub turn_reads: u32,
 	/// Bytes of the op's turn, over all its parts.
 	pub turn_bytes: usize,
@@ -2762,6 +2763,9 @@ pub struct ReadProgress {
 	/// The progress a builtin that reads in parts left for its next run
 	/// ([`super::builtins::Resume`]).
 	pub(crate) resume: Option<super::builtins::Resume>,
+	/// The progress over its operands a builtin left for its next run
+	/// ([`super::builtins::Operands`]; not imaged).
+	pub(crate) operands: Option<super::builtins::Operands>,
 }
 
 /// The I/O progress only zsh code keeps ([`ScratchIo::zsh`]).

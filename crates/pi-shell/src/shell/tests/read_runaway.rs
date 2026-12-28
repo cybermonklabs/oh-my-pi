@@ -50,6 +50,16 @@ pub(super) fn run_bounded(
 	cancel: CancelToken,
 ) -> Ran {
 	let _guard = shell_test_lock().blocking_lock();
+	run_bounded_held(command, cwd, cancel)
+}
+
+/// [`run_bounded`] for a caller that holds the shell test lock (a row that
+/// loads the CPU while no other shell run of this process runs).
+pub(super) fn run_bounded_held(
+	command: &str,
+	cwd: Option<&std::path::Path>,
+	cancel: CancelToken,
+) -> Ran {
 	let (tx, rx) = std::sync::mpsc::channel();
 	let command = command.to_owned();
 	let cwd = cwd.map(|path| path.to_string_lossy().into_owned());
@@ -237,11 +247,51 @@ fn a_cancel_ends_a_read_of_an_always_ready_fd() {
 	assert_stopped(&ran, command);
 }
 
+/// The field case (2026-12-29): `read -t 1 < /dev/zero` in a loop in a bash
+/// job; the job was cancelled, and the read's buffer grew for two hours
+/// more. Here the same read with no `-t` is cancelled after 1 s: the peak
+/// resident set grows by less than 32 MiB in the run and by less than 8 MiB
+/// in the 2 s after it, the run reports within 1 s of the cancel, and the
+/// script goes no further. Linux only: the peak resets there
+/// ([`PEAK_RESETS`](super::read_runaway_kit::PEAK_RESETS)).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_cancel_ends_a_read_of_an_always_ready_fd_and_its_growth() {
+	use super::read_runaway_kit::{peak_rss, reset_peak, run_measured_until};
+	let command = "read x < /dev/zero; echo after";
+	let measured = run_measured_until(command, None, 512 << 20, Some(Duration::from_secs(1)));
+	reset_peak();
+	let before = peak_rss();
+	std::thread::sleep(Duration::from_secs(2));
+	let after = peak_rss().saturating_sub(before);
+	eprintln!("{command}: after the run the peak resident set grew {} KiB in 2 s", after >> 10);
+	assert!(!measured.watched, "{command}: the run grew past 512 MiB");
+	assert!(measured.grew < 32 << 20, "{command}: the run grew {} MiB", measured.grew_mib());
+	assert!(after < 8 << 20, "{command}: {} KiB more in the 2 s after the run", after >> 10);
+	assert!(
+		measured.ran.elapsed < Duration::from_secs(2),
+		"{command}: reported {:?} after it started, the cancel at 1 s",
+		measured.ran.elapsed
+	);
+	assert_stopped(&measured.ran, command);
+}
+
 /// Defect 2 for `mapfile` (one line, so it reads a byte at a time).
 #[cfg(unix)]
 #[test]
 fn a_cancel_ends_mapfile_of_an_always_ready_fd() {
 	let command = "mapfile -n 1 a < /dev/zero; echo after";
+	let ran = run_bounded(command, None, aborted_after(Duration::from_secs(1)));
+	assert_stopped(&ran, command);
+}
+
+/// Defect 2 for `read -n 1`: every NUL is dropped, so no character comes
+/// and each part of the read ends at once without waiting (omp 19's
+/// `cancel_stops_a_read_whose_parts_never_wait`).
+#[cfg(unix)]
+#[test]
+fn a_cancel_ends_read_n_1_of_an_always_ready_fd() {
+	let command = "read -n 1 x < /dev/zero; echo after";
 	let ran = run_bounded(command, None, aborted_after(Duration::from_secs(1)));
 	assert_stopped(&ran, command);
 }
