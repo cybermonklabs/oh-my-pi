@@ -28,11 +28,36 @@ export function asRecord(value: unknown): Record<string, unknown> | null {
 	return isRecord(value) ? value : null;
 }
 
+/**
+ * `DOMException`'s own `name` getter. As a Web IDL attribute getter it throws for any receiver that is not a real
+ * DOMException.
+ */
+const domExceptionNameGetter =
+	typeof DOMException === "function"
+		? Object.getOwnPropertyDescriptor(DOMException.prototype, "name")?.get
+		: undefined;
+
+/**
+ * Whether `value` is a real `DOMException`, such as the `AbortError` an aborted signal throws. Web IDL makes it a
+ * native error, but `Error.isError` answers `false` for it in Bun, and its `Object.prototype.toString` tag is
+ * `[object DOMException]`. A Proxy or an object made from its prototype fails the getter's brand check.
+ */
+function isDOMException(value: unknown): boolean {
+	if (!domExceptionNameGetter || typeof value !== "object" || value === null) return false;
+	try {
+		domExceptionNameGetter.call(value);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 export function toError(value: unknown): Error {
 	try {
 		const isError =
-			Error.isError?.(value) ??
-			(value instanceof Error && Object.prototype.toString.call(value) === "[object Error]");
+			(Error.isError?.(value) ??
+				(value instanceof Error && Object.prototype.toString.call(value) === "[object Error]")) ||
+			isDOMException(value);
 		return isError ? (value as Error) : new Error(String(value));
 	} catch {
 		return new Error("Thrown value cannot be converted to text", { cause: value });

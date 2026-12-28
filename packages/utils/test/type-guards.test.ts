@@ -31,4 +31,17 @@ describe("toError", () => {
 			expect(error.cause).toBe(value);
 		}
 	});
+
+	it("preserves a DOMException, such as the AbortError an aborted signal throws", () => {
+		const abort = new DOMException("operation aborted", "AbortError");
+		expect(toError(abort)).toBe(abort);
+		const controller = new AbortController();
+		controller.abort();
+		expect(toError(controller.signal.reason)).toBe(controller.signal.reason);
+	});
+
+	it("does not take a Proxy of a DOMException for an error", () => {
+		const forgedAbort = new Proxy(new DOMException("operation aborted", "AbortError"), {});
+		expect(toError(forgedAbort)).not.toBe(forgedAbort);
+	});
 });
