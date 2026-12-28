@@ -23,11 +23,14 @@ import {
 import { logger, toError } from "@oh-my-pi/pi-utils";
 import { heldDriver, heldDriverText, loggedText } from "../helpers/driver-text";
 import {
+	type Census,
 	type CensusScenario,
+	censusLine,
 	censusMember,
 	censusMembers,
 	clientCensus,
 	outsideTheBoundary,
+	stackSite,
 	within,
 } from "../helpers/recording-client";
 import { LEASE_BACKENDS, openLeaseDb, transcript } from "./sql-session-lease-fixture";
@@ -816,6 +819,32 @@ function storeCensus(adapter: SqlSessionStorageAdapter, url: string): CensusScen
 }
 
 /**
+ * Where a census names the store boundary's accesses (see "What a site is" at the head of `recording-client.ts`), each
+ * found by its text in the store's module, as its line number moves when the store changes. `boundary`: the
+ * `return get();` of `read` in `heldErrorsClient`, which names each read below `options` and each call made through
+ * `read`. `transaction`: the line where the boundary's async `transaction` calls the client's `transaction()` itself.
+ */
+async function boundarySites(): Promise<{ boundary: string; transaction: string }> {
+	const file = Bun.resolveSync("@oh-my-pi/pi-coding-agent/session/sql-session-storage", import.meta.dir);
+	const lines = (await Bun.file(file).text()).split("\n");
+	const start = lines.findIndex(line => line.startsWith("function heldErrorsClient("));
+	const end = lines.findIndex((line, index) => start >= 0 && index > start && line === "}");
+	const after = (from: number, text: string): number =>
+		lines.findIndex((line, index) => from >= 0 && index > from && index < end && line.includes(text));
+	const read = after(start, "const read = <T>(get: () => T): T => {");
+	const returned = after(read, "return get();");
+	const transaction = after(start, "client.transaction(");
+	if (returned < 0 || returned - read > 3 || transaction < 0) {
+		throw new Error(`no \`return get();\` of \`read\` or \`client.transaction(\` in heldErrorsClient, in ${file}`);
+	}
+	const storeFile = file.split("/").slice(-2).join("/");
+	return {
+		boundary: `${storeFile}:${returned + 1}:${(lines[returned] ?? "").indexOf("get();") + 1}`,
+		transaction: `${storeFile}:${transaction + 1}:${(lines[transaction] ?? "").indexOf("transaction(") + 1}`,
+	};
+}
+
+/**
  * Every read and call a store makes of its client, of its `options` and of what its calls give, from open to
  * close, made at run time (see `clientCensus`), on each database the run has. Each must be held: a throw there,
  * and a rejection of a call, reaches the store as a held error and shows its text nowhere. Nothing is allowed
@@ -896,18 +925,348 @@ describe("the census of every read and call a store makes of its client, at run 
 		expect(census.entries.map(entry => entry.site)).toEqual([first?.site, first?.site]);
 	});
 
+	/**
+	 * Two calls of `read` in the step `twice`: the first under a `catch` that holds a throw there, the second where
+	 * nothing does.
+	 */
+	const twiceInOneStep = (read: (client: SqlSessionStorageClient) => unknown): CensusScenario => ({
+		planted: planted({ code: "ERR_POSTGRES_CONNECTION_CLOSED" }),
+		sentinel: SENTINEL,
+		async run({ recorder, step }) {
+			const client = recorder.client(noDatabase({ adapter: "sqlite" }));
+			await step("twice", async () => {
+				try {
+					read(client);
+				} catch (err) {
+					SqlDriverError.of(err);
+				}
+				read(client);
+			});
+		},
+	});
+
+	it("two accesses at one site in one step are its first and its second, each planted: the held one held, the next shown", async () => {
+		// The read is no call in tail position, so the function that makes it keeps its frame: one site, its line.
+		const census = await clientCensus(
+			twiceInOneStep(client => {
+				void Reflect.get(client, "options");
+			}),
+		);
+		expect(
+			census.entries.map(entry => `${entry.step}: ${censusMember(entry)} #${entry.occurrence}: ${entry.route}`),
+		).toEqual(["twice: client get options #1: held", "twice: client get options #2: shown"]);
+		const [first] = census.entries;
+		expect(first?.site).toContain("sql-session-driver-text.test.ts:");
+		expect(census.entries.map(entry => entry.site)).toEqual([first?.site, first?.site]);
+	});
+
+	it("an access a function makes in a tail call is met at the line that called the function, a site of its own each time", async () => {
+		// An arrow function whose body is a call ends in that call: JavaScriptCore drops its frame there (a proper
+		// tail call, in strict code), so each access takes the site of the line in the step that called it.
+		const census = await clientCensus(twiceInOneStep(client => Reflect.get(client, "options")));
+		expect(
+			census.entries.map(entry => `${entry.step}: ${censusMember(entry)} #${entry.occurrence}: ${entry.route}`),
+		).toEqual(["twice: client get options #1: held", "twice: client get options #1: shown"]);
+		const [first, second] = census.entries.map(entry => entry.site);
+		expect([first, second]).toEqual([
+			expect.stringContaining("sql-session-driver-text.test.ts:"),
+			expect.stringContaining("sql-session-driver-text.test.ts:"),
+		]);
+		expect(first).not.toBe(second);
+	});
+
+	it("a checkout path with a space changes no site: the recorder knows its own frames by their whole path", () => {
+		const test = "packages/coding-agent/test/session/sql-session-driver-text.test.ts";
+		/**
+		 * The stack of a read recorded in a checkout at `root`, as JavaScriptCore prints it: the recorder's own frames
+		 * (where the site is taken, the trap), then this file's line `line` that made the read, a frame with a name
+		 * (`at <name> (<path>:<line>:<column>)`) or, `bare`, without one (`at <path>:<line>:<column>`).
+		 */
+		const siteIn = (root: string, line: number, bare: boolean): string => {
+			const own = `${root}/packages/coding-agent/test/helpers/recording-client.ts`;
+			const reader = bare ? `${root}/${test}:${line}:26` : `<anonymous> (${root}/${test}:${line}:26)`;
+			const frames = [`codeSite (${own}:172:9)`, `#note (${own}:396:40)`, `get (${own}:276:28)`, reader];
+			return stackSite(["Error", ...frames.map(frame => `    at ${frame}`)].join("\n"), own);
+		};
+		const roots = ["/home/ci/src", "/home/ci/my checkout", "/home/ci/a (copy) of it"];
+		// Two reads at two lines are two sites, each this file's line. Cut at a space, the path of the recorder's own
+		// frame would not be its own, and both reads would be named at that frame's line: one site, so a census whose
+		// planted run met the two in another order than its first run would plant one where it meant the other.
+		const expected = [
+			"session/sql-session-driver-text.test.ts:16:26",
+			"session/sql-session-driver-text.test.ts:20:26",
+		];
+		for (const bare of [false, true]) {
+			expect(roots.map(root => [root, siteIn(root, 16, bare), siteIn(root, 20, bare)])).toEqual(
+				roots.map(root => [root, ...expected]),
+			);
+		}
+		// The control: the engine's own stack of this line, read the same way.
+		expect(stackSite(new Error().stack ?? "", "/no/such/recording-client.ts")).toMatch(
+			/^session\/sql-session-driver-text\.test\.ts:\d+:\d+$/,
+		);
+	});
+
+	/** Each store census, run once for the rows that read it: one for each database and URL. */
+	const storeCensuses = new Map<string, Promise<Census>>();
+	const storeCensusOn = (adapter: SqlSessionStorageAdapter, url: string): Promise<Census> => {
+		const key = JSON.stringify([adapter, url]);
+		const census = storeCensuses.get(key) ?? clientCensus(storeCensus(adapter, url));
+		storeCensuses.set(key, census);
+		return census;
+	};
+
 	for (const { adapter, url } of LEASE_BACKENDS) {
 		it.skipIf(!url)(
 			`${adapter}: every read and call, from open to close, is held`,
 			async () => {
-				const census = await clientCensus(storeCensus(adapter, url ?? ""));
+				const census = await storeCensusOn(adapter, url ?? "");
 				// The scenario ran to its refusal, which the store met as a held error.
 				expect(census.baseline.shown).toBe(false);
 				expect(census.baseline.outcome.map(line => line.slice(0, line.indexOf(":")))).toContain("refusal");
 				expect(censusMembers(census.entries)).toEqual(expect.arrayContaining(CENSUS_REACHES[adapter]));
 				expect(outsideTheBoundary(census.entries)).toEqual([]);
+				// The recorder records a description as its lookup alone, and nothing below it (see the head of
+				// `recording-client.ts`): the store makes none.
+				expect(census.entries.filter(entry => entry.trap === "describe").map(censusLine)).toEqual([]);
+			},
+			600_000,
+		);
+
+		it.skipIf(!url)(
+			`${adapter}: the store's boundary names each read below options, and each call it makes through its read, at that read's \`return get();\`, not at the line that wrote it; the client's transaction() keeps its own line`,
+			async () => {
+				const sites = await boundarySites();
+				const census = await storeCensusOn(adapter, url ?? "");
+				const reaches = CENSUS_REACHES[adapter];
+				const transaction = "client.transaction apply";
+				// The store's `read` is given each of these as an arrow function whose body is the read or the call, a
+				// tail call: `options.adapter` is read in the `field` of the store's `options` getter, named at `read`.
+				const throughRead = census.entries.filter(
+					entry => (entry.on === "options" || entry.trap === "apply") && censusMember(entry) !== transaction,
+				);
+				const viaRead = reaches.filter(
+					member => (member.startsWith("options ") || member.endsWith(" apply")) && member !== transaction,
+				);
+				expect(censusMembers(throughRead)).toEqual(expect.arrayContaining(viaRead));
+				const offBoundary = throughRead.filter(entry => entry.route !== "held" || entry.site !== sites.boundary);
+				expect(offBoundary.map(censusLine)).toEqual([]);
+				// The boundary's async `transaction` calls the client's `transaction()` itself, not through `read`: the
+				// call keeps that line. Only the MySQL census meets it.
+				const transactions = census.entries.filter(entry => censusMember(entry) === transaction);
+				expect(transactions.length > 0).toBe(reaches.includes(transaction));
+				const offOwn = transactions.filter(entry => entry.route !== "held" || entry.site !== sites.transaction);
+				expect(offOwn.map(censusLine)).toEqual([]);
+				// The control: a read of a member of the client, a transaction handle or a reserved connection is no call,
+				// so it keeps its own line in the store's module. Some of the engine's own reads of `then` have no frame.
+				const reads = census.entries.filter(entry => entry.on !== "options" && entry.trap === "get" && entry.site);
+				const ownReads = reaches.filter(member => member.includes(" get ") && !member.startsWith("options "));
+				expect(censusMembers(reads)).toEqual(expect.arrayContaining(ownReads));
+				const storeModule = sites.boundary.slice(0, sites.boundary.indexOf(":") + 1);
+				const notOwn = reads.filter(entry => entry.site === sites.boundary || !entry.site.startsWith(storeModule));
+				expect(notOwn.map(censusLine)).toEqual([]);
 			},
 			600_000,
 		);
 	}
+});
+
+/**
+ * Where the recorder cannot see, the census fails, naming the path; it never passes without what it did not see.
+ * A proxy must give a nonconfigurable, nonwritable property's own value, so a recording client of a client that
+ * holds its `options` that way gives the raw `options`, and a read of `options.adapter` there is never recorded or
+ * planted, whether the first run or only a planted run makes it. `instrument()` cannot take the place of a member a
+ * client holds nonconfigurable. The controls are the same reads where the recorder can see: each is planted, and
+ * routed. A value the recorder gives as it is (a description's value, the client's prototype) does not fail the
+ * census, and nothing beneath it is recorded: the last two rows pin that as it is.
+ */
+describe("the census fails naming each path where the recorder cannot see", () => {
+	/** A client of no database that holds its `options` as a nonconfigurable, nonwritable property. */
+	const fixedOptions = (): SqlSessionStorageClient =>
+		Object.defineProperty(noDatabase({ adapter: "sqlite" }), "options", { configurable: false, writable: false });
+
+	/** A read of `options.adapter`, in the step `adapter`, through a recording client of `client`. */
+	const adapterRead = (client: SqlSessionStorageClient): CensusScenario => ({
+		planted: planted({ code: "ERR_POSTGRES_CONNECTION_CLOSED" }),
+		sentinel: SENTINEL,
+		async run({ recorder, step }) {
+			const recorded = recorder.client(client);
+			await step("adapter", async () => {
+				void recorded.options.adapter;
+			});
+		},
+	});
+
+	it("the control: beneath options the recorder can wrap, options.adapter is planted, also beneath a frozen client's getter", async () => {
+		const options = { adapter: "sqlite" };
+		// A frozen client's getter binds no proxy to what it gives: only a fixed value, or a getter left out, does.
+		const frozen = Object.freeze(Object.defineProperty(noDatabase(options), "options", { get: () => options }));
+		for (const client of [noDatabase({ adapter: "sqlite" }), frozen]) {
+			const census = await clientCensus(adapterRead(client));
+			expect(census.entries.map(entry => `${entry.step}: ${censusMember(entry)}: ${entry.route}`)).toEqual([
+				"adapter: client get options: shown",
+				"adapter: options get adapter: shown",
+			]);
+		}
+	});
+
+	it("options held nonconfigurable and nonwritable fail the census, which names client.options and the line that read it", async () => {
+		const error = await rejection(clientCensus(adapterRead(fixedOptions())));
+		const [first, ...paths] = error.message.split("\n");
+		expect(first).toBe("the census cannot see 1 path, so it plants nothing read or called there:");
+		expect(paths).toHaveLength(1);
+		expect(paths[0]).toMatch(
+			/^- client\.options, at \S*sql-session-driver-text\.test\.ts:\d+:\d+ in step "adapter": a nonconfigurable, nonwritable property, whose own value a proxy must give as it is/,
+		);
+	});
+
+	it("a path only a planted run meets, on a way the first run did not take, fails the census too", async () => {
+		const census = clientCensus({
+			planted: planted({ code: "ERR_POSTGRES_CONNECTION_CLOSED" }),
+			sentinel: SENTINEL,
+			async run({ recorder, step }) {
+				const recorded = recorder.client(fixedOptions());
+				await step("error path", async () => {
+					try {
+						void recorded.unsafe;
+					} catch {
+						// Only where the read of `unsafe` threw, which the first run never met.
+						void recorded.options.adapter;
+					}
+				});
+			},
+		});
+		const error = await rejection(census);
+		const [first, ...paths] = error.message.split("\n");
+		expect(first).toBe("the census cannot see 1 path, so it plants nothing read or called there:");
+		expect(paths).toHaveLength(1);
+		expect(paths[0]).toMatch(
+			/^- client\.options, at \S*sql-session-driver-text\.test\.ts:\d+:\d+ in step "error path": a nonconfigurable, nonwritable property/,
+		);
+	});
+
+	it("a member instrument() cannot take the place of fails the census, named; one it can is planted and put back", async () => {
+		/** Reads of `members` of `client` itself, recorded as `the client itself`, in the step `read`. */
+		const ownReads = (client: SqlSessionStorageClient, members: readonly string[]): CensusScenario => ({
+			planted: planted({ code: "ERR_POSTGRES_CONNECTION_CLOSED" }),
+			sentinel: SENTINEL,
+			async run({ recorder, step }) {
+				const restore = recorder.instrument(client, members, "the client itself");
+				try {
+					await step("read", async () => {
+						for (const member of members) void Reflect.get(client, member);
+					});
+				} finally {
+					restore();
+				}
+			},
+		});
+		// Its `options` is nonconfigurable but writable: a proxy of it may wrap `options`; no accessor can replace it.
+		const client = Object.defineProperty(noDatabase({ adapter: "sqlite" }), "options", { configurable: false });
+		const unsafe = Reflect.getOwnPropertyDescriptor(client, "unsafe");
+		// The control: `unsafe`, whose place an accessor can take, is planted.
+		const census = await clientCensus(ownReads(client, ["unsafe"]));
+		expect(census.entries.map(entry => `${entry.step}: ${censusMember(entry)}: ${entry.route}`)).toEqual([
+			"read: the client itself get unsafe: shown",
+		]);
+		const error = await rejection(clientCensus(ownReads(client, ["unsafe", "options"])));
+		const [first, ...paths] = error.message.split("\n");
+		expect(first).toBe("the census cannot see 1 path, so it plants nothing read or called there:");
+		expect(paths).toHaveLength(1);
+		expect(paths[0]).toMatch(
+			/^- the client itself\.options, at \S*sql-session-driver-text\.test\.ts:\d+:\d+ in step "": the client lets no accessor take its place/,
+		);
+		// Each run put `unsafe` back as it was.
+		expect(Reflect.getOwnPropertyDescriptor(client, "unsafe")).toEqual(unsafe);
+	});
+
+	it("a description's value is the client's own: the census records the lookup alone and does not fail, and a getter below that value runs unseen", async () => {
+		/**
+		 * A read of `options.adapter` in the step `adapter`, through what `reach` gives of a recording client whose
+		 * `options.adapter` is a getter that counts its runs.
+		 */
+		const adapterThrough = (reach: (client: SqlSessionStorageClient) => unknown) => {
+			const runs = { count: 0 };
+			const scenario: CensusScenario = {
+				planted: planted({ code: "ERR_POSTGRES_CONNECTION_CLOSED" }),
+				sentinel: SENTINEL,
+				async run({ recorder, step }) {
+					const client = recorder.client(
+						noDatabase({
+							get adapter() {
+								runs.count++;
+								return "sqlite";
+							},
+						}),
+					);
+					await step("adapter", async () => {
+						void Reflect.get(reach(client) as object, "adapter");
+					});
+				},
+			};
+			return { runs, scenario };
+		};
+		// The control: through a read of `options`, the getter is recorded and planted.
+		const read = adapterThrough(client => client.options);
+		const seen = await clientCensus(read.scenario);
+		expect(seen.entries.map(entry => `${entry.step}: ${censusMember(entry)}: ${entry.route}`)).toEqual([
+			"adapter: client get options: shown",
+			"adapter: options get adapter: shown",
+		]);
+		expect(read.runs.count).toBe(1);
+		// Through the description's value: the lookup is the one access, and the getter ran in the first run unseen.
+		const described = adapterThrough(client => Reflect.getOwnPropertyDescriptor(client, "options")?.value);
+		const census = await clientCensus(described.scenario);
+		expect(census.entries.map(entry => `${entry.step}: ${censusMember(entry)}: ${entry.route}`)).toEqual([
+			"adapter: client describe options: shown",
+		]);
+		expect(described.runs.count).toBe(1);
+	});
+
+	it("the client's prototype is not recorded: a method called through it is neither recorded nor planted, and the census does not fail", async () => {
+		/** A client whose `ping`, a method of its prototype, counts the times it ran to its end. */
+		class PingingClient {
+			readonly options = { adapter: "sqlite" };
+			pings = 0;
+			ping(): string {
+				this.pings++;
+				return "pong";
+			}
+		}
+		/** A call of `ping`, in the step `ping`, made by `reach` with a recording client. */
+		const pingThrough = (reach: (client: PingingClient) => unknown) => {
+			const raw = new PingingClient();
+			const scenario: CensusScenario = {
+				planted: planted({ code: "ERR_POSTGRES_CONNECTION_CLOSED" }),
+				sentinel: SENTINEL,
+				async run({ recorder, step }) {
+					const client = recorder.client(raw);
+					await step("ping", async () => {
+						// Awaited, so a planted rejection reaches the step.
+						await reach(client);
+					});
+				},
+			};
+			return { raw, scenario };
+		};
+		// The control: through the client, the read of `ping` and its call are recorded and planted.
+		const through = pingThrough(client => client.ping());
+		const seen = await clientCensus(through.scenario);
+		expect(
+			seen.entries.map(entry => `${entry.step}: ${censusMember(entry)} (${entry.mode}): ${entry.route}`),
+		).toEqual([
+			"ping: client get ping (throw): shown",
+			"ping: client.ping apply (throw): shown",
+			"ping: client.ping apply (reject): shown",
+		]);
+		// Through the prototype: neither the read of `ping` nor its call is recorded, only what `ping` reads and
+		// writes of the client it was called on (its write of `pings` describes that property first).
+		const prototype = pingThrough(client => (Object.getPrototypeOf(client) as PingingClient).ping.call(client));
+		const census = await clientCensus(prototype.scenario);
+		expect(
+			census.entries.map(entry => `${entry.step}: ${censusMember(entry)} (${entry.mode}): ${entry.route}`),
+		).toEqual(["ping: client get pings (throw): shown", "ping: client describe pings (throw): shown"]);
+		// `ping` ran to its end in the first run; each planted run stopped it before its write.
+		expect(prototype.raw.pings).toBe(1);
+	});
 });

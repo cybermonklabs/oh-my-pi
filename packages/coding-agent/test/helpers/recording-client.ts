@@ -4,8 +4,8 @@
  *
  * {@link ClientRecorder} gives the code under test a recording client: a proxy that logs every `get`, `has`,
  * `ownKeys`, property description and call made of the client, of its `options`, of a transaction handle it
- * passes and of a connection it reserves, each with the code site that made it (the first stack frame outside
- * this file, used only to tell two sites apart). {@link clientCensus} runs a scenario once to find its accesses,
+ * passes and of a connection it reserves, each with its code site (a label used only to tell two accesses apart;
+ * see "What a site is" below). {@link clientCensus} runs a scenario once to find its accesses,
  * then once more per access with that one access throwing a planted error (a call: once throwing, once
  * rejecting), and routes the access by where the planted error went. Each access is planted on its own, not
  * each site: one site can be met first under a `catch` that holds the error and later where nothing does,
@@ -23,6 +23,59 @@
  * - `unreached`: the run with that access armed never made it, so nothing is known of it.
  * - `hung`: the run with that access armed did not end within {@link RUN_BOUND_MS}; the census goes on without it.
  *
+ * What a site is: `<directory>/<file>:<line>:<column>` of the innermost stack frame outside this file that
+ * JavaScriptCore (Bun's engine) kept. It is a label, not always the line that made the access: the engine does not
+ * keep every frame, and no census can name a frame the engine dropped. A frame is in this file when its whole path,
+ * spaces and all, is this file's: a checkout path with a space (`/home/me/my work/...`) changes no site.
+ *
+ * - In strict code (every module) the engine drops the frame of a function that is not async at a call it makes
+ *   in tail position (a proper tail call). An access made in that call (`Reflect.get(client, key)` as an arrow
+ *   function's body, the call in `return client.unsafe(text)`) is named at the line that called the function, so
+ *   two calls of it from two lines are two sites, each met first there.
+ * - Bun's transpiler puts some calls in tail position that the source does not: it runs
+ *   `const r = client.unsafe(text); return r;` as `return client.unsafe(text);`. Such a call is named at its
+ *   caller's line too.
+ * - A read that is no call (`client.options`, the read of `unsafe` before that call) keeps the function's own
+ *   line, and so does every call an async function makes.
+ * - A tail call to a builtin the optimizer inlines (`Object.keys`, `Reflect.ownKeys`) drops the frame only until
+ *   the function that makes it is optimized, so the same reader can give two sites (its callers' lines) and later
+ *   one (its own line). A census whose first run met such an access before the optimizer did, and whose planted
+ *   run meets it after, finds the access `unreached`.
+ * - The store's boundary: `read` in `heldErrorsClient` (`session/sql-session-storage.ts`) is given each read below
+ *   `options`, and each call the store makes of its client but `transaction()`, of a transaction handle and of a
+ *   reserved connection, as an arrow function whose body is one call: of `Reflect.get` for a read below `options`
+ *   (`() => Reflect.get(options, key)`), of the client's member for a call (`() => client.unsafe(query, values)`).
+ *   That call is in tail position, so each of those is named at that `read`'s `return get();`, not at the line that
+ *   wrote it; find that line by its text, as its number moves when the store changes. A body that reads with no call
+ *   (`() => options[key]`) makes no tail call, and its read would keep its own line. The client's `transaction()`,
+ *   which the boundary's async `transaction` calls itself, and each read of a member of the client (`client.unsafe`,
+ *   `client.end`) keep their own lines.
+ *
+ * Where the recorder cannot see, the census fails, naming each path: a path it cannot see is a finding, never a
+ * silent pass. A proxy must give a nonconfigurable, nonwritable property's own value, so a function or an
+ * `options` held that way is given as it is, and nothing read or called of it is recorded or planted; and
+ * {@link ClientRecorder.instrument} cannot take the place of a member the client holds nonconfigurable, or of a new
+ * one on a client that takes no new property. A census that went on there would pass without the accesses it
+ * never saw.
+ *
+ * What the census does not fail on: the recorder records only what it wraps, which is the client, its `options`, a
+ * transaction handle, a reserved connection and a function read from one of them. It gives every other value as it
+ * is, and nothing read or called beneath that value is recorded or planted, with no failure. That class is:
+ *
+ * - A property description's value. A description is the client's own, so
+ *   `Reflect.getOwnPropertyDescriptor(client, "options")?.value` is recorded as the lookup alone
+ *   (`client describe options`), and nothing read or called of that value (the getter of its `adapter`) is.
+ * - The client's prototype. The proxy has no `getPrototypeOf` trap, so `Object.getPrototypeOf(client)` is not
+ *   recorded and gives the client's own prototype: a method read from it is not recorded, and its call
+ *   (`.ping.call(client)`) is neither recorded nor planted. Only what the method then reads of `client` is.
+ * - An object below `options` (`options.ssl`), and any other object a read gives that is not `options`. The read is
+ *   recorded (`options get ssl`); nothing read or called of what it gave is.
+ * - What a call answers, but for the connection `reserve()` gives: a statement's answer, its `then` and its rows.
+ *
+ * The store censuses meet no property description (a row checks it), and nothing in the store reads its client's
+ * prototype. Below `options` the store reads only `adapter`, `filename` and `max`, none of them an object. It does
+ * read what its client's calls answer (the `then` of each answer, a statement's rows), and no throw is planted there.
+ *
  * A planted throw, not the stack of the access, tells whether a site is inside the boundary: what happens to a
  * throw there is the contract itself, whatever the code around the site is called, while a stack test would
  * name the boundary's own helpers and break when one is renamed. Watching `SqlDriverError.of` receive the
@@ -39,7 +92,7 @@ export type CensusTrap = "get" | "has" | "ownKeys" | "describe" | "apply";
 
 export type CensusRoute = "held" | "dropped" | "shown" | "unreached" | "hung";
 
-/** One read or call: what of the client it was made on, how, and the code site that made it. */
+/** One read or call: what of the client it was made on, how, and its code site. */
 export interface ClientAccess {
 	/**
 	 * `client` (or the name {@link ClientRecorder.instrument} was given), `options`, `transaction` (a handle the
@@ -50,7 +103,14 @@ export interface ClientAccess {
 	readonly trap: CensusTrap;
 	/** The property read, described or tested; empty for `ownKeys` and for a call. */
 	readonly key: string;
-	/** `<directory>/<file>:<line>:<column>` of the first stack frame outside this file; empty when there is none. */
+	/**
+	 * `<directory>/<file>:<line>:<column>` of the innermost stack frame outside this file that the engine kept; empty
+	 * when there is none. A label to tell accesses apart, not always the line that made the access: an access made in
+	 * a call in tail position (one Bun's transpiler put there too) is named at the line that called the function
+	 * making it; a tail call to a builtin the optimizer inlines keeps that frame once it is optimized; and every call
+	 * and every read below `options` that the store's boundary makes through its `read` is named at that `read`'s
+	 * `return get();` in `session/sql-session-storage.ts` (see "What a site is" at the head of this file).
+	 */
 	readonly site: string;
 }
 
@@ -76,16 +136,40 @@ export interface CensusFault {
 type Kind = "client" | "options" | "handle" | "function";
 
 const HERE = import.meta.path;
-const FRAME = /(\/[^()\s]*):(\d+):(\d+)\)?$/;
+/**
+ * A stack frame as JavaScriptCore prints it, `at <name> (<path>:<line>:<column>)` or `at <path>:<line>:<column>`:
+ * the path is all of it, spaces and parentheses too.
+ */
+const FRAME = /(?:\(|\bat )(\/.*):(\d+):(\d+)\)?$/;
 const NEVER = new Promise<void>(() => {});
 
-/** The code site of the access being recorded: the first stack frame outside this file. */
-function codeSite(): string {
-	for (const line of (new Error().stack ?? "").split("\n").slice(1)) {
+/** Why the recorder cannot see beneath a value a proxy must give as it is. */
+const FIXED_VALUE =
+	"a nonconfigurable, nonwritable property, whose own value a proxy must give as it is, so nothing read or " +
+	"called of it is recorded or planted";
+
+/** Why the recorder cannot see a member of the client that {@link ClientRecorder.instrument} cannot take over. */
+const FIXED_MEMBER =
+	"the client lets no accessor take its place (a nonconfigurable property, or a new one on a client that takes " +
+	"no new property), so no read of it is recorded or planted";
+
+/**
+ * The site in `stack`, an `Error`'s stack as JavaScriptCore prints it: `<directory>/<file>:<line>:<column>` of its
+ * innermost frame whose path is not `own`, or empty when there is none. A path is compared whole: cut at a space (a
+ * checkout at `/home/me/my work/`), the recorder's own frames would not be `own`, and its own line would name every
+ * access.
+ */
+export function stackSite(stack: string, own: string): string {
+	for (const line of stack.split("\n").slice(1)) {
 		const frame = FRAME.exec(line.trim());
-		if (frame?.[1] && frame[1] !== HERE) return `${frame[1].split("/").slice(-2).join("/")}:${frame[2]}:${frame[3]}`;
+		if (frame?.[1] && frame[1] !== own) return `${frame[1].split("/").slice(-2).join("/")}:${frame[2]}:${frame[3]}`;
 	}
 	return "";
+}
+
+/** The code site of the access being recorded: the innermost stack frame outside this file that the engine kept. */
+function codeSite(): string {
+	return stackSite(new Error().stack ?? "", HERE);
 }
 
 function sameOccurrence(one: ClientOccurrence, other: ClientOccurrence): boolean {
@@ -103,6 +187,12 @@ function sameOccurrence(one: ClientOccurrence, other: ClientOccurrence): boolean
 export class ClientRecorder {
 	/** Every access recorded, with the step of the scenario it was made in and its occurrence there. */
 	readonly accesses: ClientOccurrence[] = [];
+	/**
+	 * Each path where the recorder could not see, once each, as `<path>, at <site> in step "<step>": <why>`: a
+	 * value it would record that a proxy must give as it is, or a member {@link instrument} could not take the place
+	 * of. {@link clientCensus} fails naming them.
+	 */
+	readonly unplantable: string[] = [];
 	/** The step of the scenario running now. */
 	step = "";
 	readonly #fault: CensusFault | undefined;
@@ -136,19 +226,19 @@ export class ClientRecorder {
 	/**
 	 * Record, as `on`, the reads of `members` that code holding `client` itself makes, not through a recording
 	 * client of it: each member becomes an accessor of `client`'s own. A read a recording client of `client`
-	 * forwards is recorded once, by that client. A member `client` holds fixed is left as it is. Returns what puts
-	 * the members back.
+	 * forwards is recorded once, by that client. A member whose place no accessor can take (a nonconfigurable
+	 * property, or a new one on a client that takes no new property) is left as it is and noted in
+	 * {@link unplantable}, which fails the census. Returns what puts the members back.
 	 */
 	instrument(client: object, members: readonly string[], on: string): () => void {
-		const originals = members
-			.map(member => ({ member, original: Reflect.getOwnPropertyDescriptor(client, member) }))
-			.filter(({ original }) => original?.configurable !== false);
-		for (const { member, original } of originals) {
+		const taken: Array<{ member: string; original: PropertyDescriptor | undefined }> = [];
+		for (const member of members) {
+			const original = Reflect.getOwnPropertyDescriptor(client, member);
 			const read = (): unknown => {
 				if (!original) return Reflect.get(Object.getPrototypeOf(client) as object, member, client);
 				return original.get ? original.get.call(client) : original.value;
 			};
-			Object.defineProperty(client, member, {
+			const placed = Reflect.defineProperty(client, member, {
 				configurable: true,
 				get: () => {
 					if (this.#forwarding > 0) return read();
@@ -156,9 +246,11 @@ export class ClientRecorder {
 					return this.#dress(client, on, "client", member, read());
 				},
 			});
+			if (placed) taken.push({ member, original });
+			else this.#cannotPlant(`${on}.${member}`, FIXED_MEMBER);
 		}
 		return () => {
-			for (const { member, original } of originals) {
+			for (const { member, original } of taken) {
 				if (original) Object.defineProperty(client, member, original);
 				else Reflect.deleteProperty(client, member);
 			}
@@ -219,18 +311,29 @@ export class ClientRecorder {
 		return proxy;
 	}
 
-	/** What a read of `key` gives: a function or the client's `options` recorded too, anything else as it is. */
+	/**
+	 * What a read of `key` gives: a function or the client's `options` recorded too, anything else as it is. One of
+	 * those that `inner` holds as a nonconfigurable, nonwritable property is given as it is, as a proxy must give
+	 * that property's own value, and its path is noted in {@link unplantable}: nothing read or called of it would be
+	 * recorded.
+	 */
 	#dress(inner: object, on: string, kind: Kind, key: PropertyKey, value: unknown): unknown {
 		// A function's own members (`call`, `apply`, `bind`) run it through its recording proxy already.
 		if (kind === "function") return value;
+		const recorded =
+			typeof value === "function"
+				? { value, on: `${on}.${String(key)}`, kind: "function" as const }
+				: kind === "client" && key === "options" && typeof value === "object" && value !== null
+					? { value, on: "options", kind: "options" as const }
+					: undefined;
+		if (!recorded) return value;
 		const own = Reflect.getOwnPropertyDescriptor(inner, key);
-		// A proxy must give a fixed property's own value: the read is recorded, the value passed as it is.
-		if (own?.configurable === false && own.writable === false) return value;
-		if (typeof value === "function") return this.#wrap(value, `${on}.${String(key)}`, "function");
-		if (kind === "client" && key === "options" && typeof value === "object" && value !== null) {
-			return this.#wrap(value, "options", "options");
+		// The read itself is recorded and planted (a trap may always throw); what it gives cannot be.
+		if (own?.configurable === false && own.writable === false) {
+			this.#cannotPlant(`${on}.${String(key)}`, FIXED_VALUE);
+			return value;
 		}
-		return value;
+		return this.#wrap(recorded.value, recorded.on, recorded.kind);
 	}
 
 	#call(fn: object, on: string, self: unknown, args: unknown[]): unknown {
@@ -308,6 +411,12 @@ export class ClientRecorder {
 		return fault;
 	}
 
+	/** Note `path`, met at the code site running now, as one where the recorder cannot see, and `why`. */
+	#cannotPlant(path: string, why: string): void {
+		const line = `${path}, at ${codeSite() || "no frame"} in step "${this.step}": ${why}`;
+		if (!this.unplantable.includes(line)) this.unplantable.push(line);
+	}
+
 	#throwIf(fault: CensusFault | undefined): void {
 		if (fault) throw fault.error;
 	}
@@ -361,7 +470,12 @@ const RUN_BOUND_MS = 60_000;
 /** How long a run waits, at the end of the step the first run met its access in, for a store's timer to meet it. */
 const SITE_WAIT_MS = 5000;
 
-/** Run `scenario` once, then once per access it made, with a throw (and, at a call, a rejection) planted there. */
+/**
+ * Run `scenario` once, then once per access it made, with a throw (and, at a call, a rejection) planted there.
+ * Rejects, naming each path, where a run met a path the recorder cannot see (see
+ * {@link ClientRecorder.unplantable}): the first run's at once, before anything is planted, and a planted run's
+ * once every run has ended.
+ */
 export async function clientCensus(scenario: CensusScenario): Promise<Census> {
 	const shownBy = [
 		vi.spyOn(logger, "error"),
@@ -436,22 +550,38 @@ export async function clientCensus(scenario: CensusScenario): Promise<Census> {
 	};
 	try {
 		const first = await once();
+		failUnseen(first.recorder.unplantable);
 		const entries: CensusEntry[] = [];
+		// A planted run can go where the first did not (a step's own error path): what it could not see is named too.
+		const unseen = new Set<string>();
 		for (const at of first.recorder.accesses) {
 			const modes: ReadonlyArray<CensusFault["mode"]> = at.trap === "apply" ? ["throw", "reject"] : ["throw"];
 			for (const mode of modes) {
 				const error = scenario.planted();
 				const fault: CensusFault = { at, mode, error, fired: Promise.withResolvers<void>(), firedYet: false };
 				const again = await once(fault, at.step);
+				for (const line of again.recorder.unplantable) unseen.add(line);
 				const route = again.hung ? "hung" : routeOf(fault.firedYet, again.shown, again.received.includes(error));
 				entries.push({ ...at, mode, route, outcome: again.outcome });
 			}
 		}
+		failUnseen([...unseen]);
 		return { baseline: { outcome: first.outcome, shown: first.shown }, entries };
 	} finally {
 		process.off("unhandledRejection", onUnhandled);
 		for (const spy of [...shownBy, held]) spy.mockRestore();
 	}
+}
+
+/**
+ * Fail the census naming each path in `unplantable`: an access there was never recorded, so never planted, and a
+ * census that went on would pass without it.
+ */
+function failUnseen(unplantable: readonly string[]): void {
+	if (unplantable.length === 0) return;
+	const paths = unplantable.length === 1 ? "1 path" : `${unplantable.length} paths`;
+	const lines = unplantable.map(line => `- ${line}`).join("\n");
+	throw new Error(`the census cannot see ${paths}, so it plants nothing read or called there:\n${lines}`);
 }
 
 function routeOf(fired: boolean, shown: boolean, held: boolean): CensusRoute {
