@@ -93,10 +93,32 @@ it("runs code behind a lazy import() from a split chunk of the compiled binary",
 	expect(result.exitCode).toBe(0);
 	expect(result.text().trim()).toBe("lazy chunk");
 }, 30_000);
+/**
+ * The entitlements a signer reads from an XML property list: the keys of the
+ * top-level dict and their boolean values. A comment holds no entry. Any other
+ * shape throws, so a plist that a signer would read differently fails here.
+ */
+function readEntitlements(plist: string): Map<string, boolean> {
+	const body = plist.replace(/<!--[\s\S]*?-->/g, "");
+	const dict = /<plist\b[^>]*>\s*<dict>([\s\S]*)<\/dict>\s*<\/plist>\s*$/.exec(body)?.[1];
+	if (dict === undefined) throw new Error("entitlements: the plist holds no top-level <dict>");
+	const entry = /\s*<key>([^<]+)<\/key>\s*<(true|false)\s*\/>/y;
+	const entitlements = new Map<string, boolean>();
+	while (dict.slice(entry.lastIndex).trim() !== "") {
+		const from = entry.lastIndex;
+		const match = entry.exec(dict);
+		if (!match) throw new Error(`entitlements: unreadable entry at ${JSON.stringify(dict.slice(from, from + 80))}`);
+		entitlements.set(match[1], match[2] === "true");
+	}
+	return entitlements;
+}
+
 describe("macOS release binary entitlements", () => {
 	it("allows Xcode MCP automation through Apple Events", async () => {
-		const entitlements = await Bun.file(path.join(repoRoot, "scripts/macos-entitlements.plist")).text();
+		const entitlements = readEntitlements(
+			await Bun.file(path.join(repoRoot, "scripts/macos-entitlements.plist")).text(),
+		);
 
-		expect(entitlements).toContain("<key>com.apple.security.automation.apple-events</key>\n\t<true/>");
+		expect(entitlements.get("com.apple.security.automation.apple-events")).toBe(true);
 	});
 });
