@@ -1000,7 +1000,9 @@ pythonIt("claims a Python read started before the outer eval call finishes strea
 
 	const host = new CodingAgentSpeculativeExecutionHost(settings, session, { hasHandlers: () => false });
 	const mock = createMockModel({ responses: [] });
-	const args = { language: "py", code: 'tool.read({"path": "note.txt"})' };
+	// `tool.<name>` is async in the Python prelude: an unawaited call only builds a coroutine and
+	// reads nothing, so the shadow planner admits only the awaited form, as the cell runs it.
+	const args = { language: "py", code: 'await tool.read({"path": "note.txt"})' };
 	let turn = 0;
 	const streamFn = (_model: unknown, _context: Context) => {
 		const response = new AssistantMessageEventStream();
