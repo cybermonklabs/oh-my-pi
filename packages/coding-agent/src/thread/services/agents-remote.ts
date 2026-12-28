@@ -25,6 +25,8 @@ import {
 	type AgentReleaseOptions,
 	type AgentReviveState,
 	type ColdReviveOptions,
+	type CorpseReclaimOptions,
+	type CorpseVerdict,
 	type LiveAgentTarget,
 	type LiveTargetOptions,
 	type PersistedSubagentReviverFactory,
@@ -328,6 +330,10 @@ export class RemoteAgentLifecycle implements AgentLifecycleApi {
 		throw new Error("The persisted subagent reviver factory is owned by the main thread");
 	}
 
+	addSessionReviverFactory(_factory: PersistedSubagentReviverFactory, _name: string): () => void {
+		throw new Error("The persisted subagent reviver factories are owned by the main thread");
+	}
+
 	/**
 	 * A reviver stays on this thread with the session it rebuilds, in the revive table; main's adoption names its
 	 * entry, as plain data revived by {@link reviveParked} and dropped by {@link dropParked}.
@@ -353,6 +359,10 @@ export class RemoteAgentLifecycle implements AgentLifecycleApi {
 
 	reclaimDeadCorpse(id: string, expected: AgentRef): Promise<boolean> {
 		return this.#remote.call("reclaimDeadCorpse", id, expected);
+	}
+
+	reclaimDeadCorpseVerdict(id: string, expected: AgentRef, options?: CorpseReclaimOptions): Promise<CorpseVerdict> {
+		return this.#remote.call("reclaimDeadCorpseVerdict", id, expected, options);
 	}
 
 	abortParked(id: string, expected: AgentRef): Promise<boolean> {

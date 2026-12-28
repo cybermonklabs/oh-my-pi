@@ -523,7 +523,7 @@ postgresTest(
 						close: () => connection.close(),
 						release: () => connection.release(),
 						async unsafe(query, values) {
-							const read = query.startsWith("SELECT byte_len,") && query.includes(" AS head,");
+							const read = query.startsWith("SELECT 0 AS lead_at, byte_len,") && query.includes(" AS head,");
 							if (armed && read && values?.includes(target)) {
 								// The server's own statement timeout, in the read's transaction.
 								await connection.unsafe("SET LOCAL statement_timeout = '10ms'");
@@ -1014,7 +1014,7 @@ postgresTest(
 						close: () => connection.close(),
 						release: () => connection.release(),
 						async unsafe(query, values) {
-							const read = query.startsWith("SELECT byte_len,") && query.includes(" AS head,");
+							const read = query.startsWith("SELECT 0 AS lead_at, byte_len,") && query.includes(" AS head,");
 							if (armed && read && values?.includes(target)) {
 								// The server's own statement timeout, in the read-back's transaction.
 								await connection.unsafe("SET LOCAL statement_timeout = '10ms'");

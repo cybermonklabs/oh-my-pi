@@ -336,11 +336,15 @@ describe("a session manager's load that a full rewrite races", () => {
 		expect({
 			closed,
 			stats: stats(manager.coldStoreStats()),
+			unracedPasses: unraced.storage.passes,
 			passes: storage.passes,
 			probes: storage.probes,
 		}).toEqual({
 			closed: 1,
 			stats: stats(whole.coldStoreStats()),
+			// The unraced open's own passes, its read and the check before its adoption: a read added to every load
+			// fails here, which the count of the raced open beside it cannot tell.
+			unracedPasses: 1 + ADOPTION_CHECK_PASSES,
 			// The race costs one retry: the unraced open's passes (its read and its check) and one more.
 			passes: unraced.storage.passes + 1,
 			probes: BODY_PROBES,

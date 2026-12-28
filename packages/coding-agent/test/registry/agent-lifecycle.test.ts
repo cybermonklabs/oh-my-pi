@@ -226,7 +226,16 @@ describe("AgentLifecycleManager", () => {
 		// A stale expected ref (points at a different agent) is never reclaimed.
 		expect(await lifecycle.reclaimDeadCorpse("Corpse-Sub", adopted)).toBe(false);
 
-		// The corpse is reclaimed, and its id becomes registerable again.
+		// With no reviver factory installed, nothing reads the corpse's transcript: no answer, so it stays registered.
+		expect(await lifecycle.reclaimDeadCorpse("Corpse-Sub", corpse)).toBe(false);
+		expect(registry.get("Corpse-Sub")).toBe(corpse);
+
+		// A factory that read the transcript and found nothing to revive is an answer: the corpse is reclaimed, and its
+		// id becomes registerable again.
+		lifecycle.setPersistedSubagentReviverFactory(
+			async () => undefined,
+			() => 0,
+		);
 		expect(await lifecycle.reclaimDeadCorpse("Corpse-Sub", corpse)).toBe(true);
 		expect(registry.get("Corpse-Sub")).toBeUndefined();
 		const respawn = registry.registerIfAvailable(

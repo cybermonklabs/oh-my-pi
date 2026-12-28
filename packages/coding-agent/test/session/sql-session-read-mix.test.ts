@@ -242,6 +242,28 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				release?.();
 			}, 120_000);
 		}
+
+		it("yields one body's bytes from the read's offset, or a read conflict, when the other store rewrites the session to more bytes between two pages, keeping the pages already read, and the old body's last part starts and ends where a part of the new body does", async () => {
+			// If this regresses, on MySQL a read from an offset, which runs in no snapshot, of a session another
+			// process rewrote meanwhile to more bytes, changing only its last entry, yields the new body cut at the
+			// old one's size, its last line cut, as a whole read: the new body's part there has the start and the
+			// length of the old body's last part, so only that part's bytes tell the two bodies apart.
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const { writer, file, release } = await sessionOf(db);
+			const before = wholeMiBBody(5);
+			const after = grownLastPad(before, 30_000);
+			await writer.writeText(file, before);
+			const reader = await readerOf(db);
+			const fromByte = 2 * MiB + MiB / 2;
+
+			const outcome = await racedRead(reader, file, fromByte, () => writer.writeText(file, after), {
+				"old body": Buffer.from(before).subarray(fromByte).toString("utf8"),
+				"new body": Buffer.from(after).subarray(fromByte).toString("utf8"),
+			});
+
+			expect(["old body", "new body", "read conflict"]).toContain(outcome);
+			release?.();
+		}, 120_000);
 	});
 }
 
