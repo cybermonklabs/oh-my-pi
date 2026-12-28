@@ -261,13 +261,14 @@ export async function sendUnconfirmedOwnerReport(
 }
 
 /**
- * Whether `session` still holds the turn that asked at `entryId` (`AgentSessionHandle.holdsEntry`, one call to a
- * session homed on another thread). Undefined when that cannot be read: no session, a handle without the check, or
- * a check that failed.
+ * Whether `session` still holds the turn that asked at `entryId` (`AgentSessionHandle.holdsEntry` on this thread,
+ * `readHoldsEntry` by one call to a session homed on another). Undefined when that cannot be read: no session, a
+ * handle without either, or a check that failed.
  */
 async function holdsEntryOf(session: AgentSessionHandle | undefined, entryId: string): Promise<boolean | undefined> {
 	try {
-		return await session?.holdsEntry?.(entryId);
+		if (session?.holdsEntry) return session.holdsEntry(entryId);
+		return await session?.readHoldsEntry?.(entryId);
 	} catch (error) {
 		logger.warn("Owner report: whether the owner still holds the asking turn could not be read", {
 			error: error instanceof Error ? error.message : String(error),

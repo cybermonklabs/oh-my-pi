@@ -1060,10 +1060,10 @@ export class RemoteAgentSession implements AgentViewSession {
 	}
 
 	/**
-	 * One call to the session's thread (see {@link AgentSessionHandle.holdsEntry}). A session that is already gone
+	 * One call to the session's thread (see `AgentSessionHandle.readHoldsEntry`). A session that is already gone
 	 * cannot place the entry, which counts as held, as `AgentSession.holdsEntry` counts one it cannot place.
 	 */
-	holdsEntry(entryId: string): Promise<boolean> {
+	readHoldsEntry(entryId: string): Promise<boolean> {
 		if (this.#closed !== undefined) return Promise.resolve(true);
 		return this.#command("holdsEntry", entryId);
 	}
