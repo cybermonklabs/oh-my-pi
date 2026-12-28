@@ -2575,9 +2575,17 @@ export class SessionManager {
 	#closePromise: Promise<void> | undefined;
 	/**
 	 * Whether {@link #closePromise} has already completed. A close that is still running is shared with every
-	 * caller; a completed one is reused only while the journal it freed is still free (see {@link close}).
+	 * caller; a completed one is reused only while nothing was written since it completed and the journal it
+	 * freed is still free (see {@link close}).
 	 */
 	#closeCompleted = false;
+	/**
+	 * How many writes this manager has handed its store: each entry it appends, each whole rewrite, each title
+	 * slot. A completed close is reused only while this still reads {@link #writesAtCompletedClose}.
+	 */
+	#writes = 0;
+	/** {@link #writes} as it read when the close this manager last completed did. */
+	#writesAtCompletedClose = 0;
 	/** A subagent transcript's follow of its parent session to the sibling it moved to (see {@link #followParentMove}). */
 	#parentMoveFollow: Promise<void> | undefined;
 	/** The transcript {@link #parentMoveFollow} was started for (see {@link #parentMoveFollowOfThisFile}). */
@@ -5566,6 +5574,7 @@ export class SessionManager {
 	async #rewriteAtomically(queuedRecovery = false): Promise<void> {
 		if (!this.#persist || !this.#sessionFile) return;
 		if (this.#released) return;
+		this.#writes++;
 		// The body is the whole file: the entries before the newest compaction's cut of a session read from it on are
 		// read first, or the body's serialization refuses (SessionHistoryNotLoadedError).
 		if (this.#history) await this.loadHistory();
@@ -5755,6 +5764,7 @@ export class SessionManager {
 
 	#appendToSessionFile(entry: SessionEntry): void {
 		if (this.#released || !this.#persist || !this.#sessionFile) return;
+		this.#writes++;
 		// The delete of this file is running: the entry stays past the frontier.
 		if (this.#pendingDropOfSessionFile()) return;
 		if (this.#atomicEntryBatch) {
@@ -6057,6 +6067,7 @@ export class SessionManager {
 	 * already published the header, and with it the title.
 	 */
 	async #writeTitleSlot(update: SessionTitleUpdate): Promise<void> {
+		this.#writes++;
 		const epoch = this.#diskEpoch;
 		const slotFailed = await this.#scheduleDiskWork(
 			async () => {
@@ -9235,16 +9246,25 @@ export class SessionManager {
 		// session's last write takes writes again — must get a fresh attempt rather than the first failure for the
 		// life of the manager, with the entries it was still holding never written.
 		//
-		// A completed close is kept only while the journal it freed is still free. A close does not seal the
-		// manager: a write after it claims the session again (see the release in #closeOnce's `finally`), and only
-		// another close gives that claim back. Handing the earlier close's result to the caller that asks after
-		// such a write would leave the reclaimed journal held for the life of the process.
+		// A completed close is kept only while nothing was written since it completed. A close does not seal the
+		// manager: a write after it opens the writer again, and on a store that claims sessions takes the session's
+		// claim again (see the release in #closeOnce's `finally`); only another close flushes that write, closes the
+		// writer and gives the claim back. Handing the earlier close's result to the caller that asks after such a
+		// write would leave the write unflushed and the writer open, and a reclaimed journal held, for the life of the
+		// process. A store that claims nothing (Redis, a store without `claimSession`) has no claim to show the
+		// write, so the write count does; a claim taken again without a write (a caller that claims for writing
+		// after the close) reruns the close too.
 		const memo = this.#closePromise;
-		if (memo && !(this.#closeCompleted && this.#sessionClaim?.release !== undefined)) return memo;
+		const reusable =
+			this.#closeCompleted &&
+			this.#writes === this.#writesAtCompletedClose &&
+			this.#sessionClaim?.release === undefined;
+		if (memo && (!this.#closeCompleted || reusable)) return memo;
 		this.#closeCompleted = false;
 		return (this.#closePromise = this.#closeOnce().then(
 			() => {
 				this.#closeCompleted = true;
+				this.#writesAtCompletedClose = this.#writes;
 			},
 			(error: unknown) => {
 				this.#closePromise = undefined;
