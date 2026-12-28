@@ -2892,10 +2892,10 @@ impl ChildEnv {
 /// Standard input for a utility builtin: the command's fd 0 plus the
 /// cancellation flag.
 ///
-/// On unix, when fd 0 is a descriptor whose reads can block (a pipe, FIFO,
-/// terminal, socket or device), reads wait for readiness in short
-/// slices so an abort or `timeout` is observed even when input never arrives on
-/// a blocked pipe. A cancelled read fails with [`pi_vfs::cancelled`], not EOF,
+/// When fd 0 is a descriptor whose reads can block (on unix, a pipe, FIFO,
+/// terminal, socket or device; on Windows, a pipe), reads wait for readiness
+/// in short slices so an abort or `timeout` is observed even when input never
+/// arrives. A cancelled read fails with [`pi_vfs::cancelled`], not EOF,
 /// so a utility never reports a result for input it did not finish reading
 /// (`timeout 1 md5sum - < big` printed a checksum of a prefix); it unwinds
 /// rather than leaving a detached thread writing to descriptors the host has
@@ -2904,6 +2904,10 @@ pub(crate) struct Stdin {
 	file:   OpenFile,
 	#[cfg_attr(not(unix), allow(dead_code, reason = "readiness polling is unix-only"))]
 	fd:     Option<i32>,
+	/// Whether fd 0 is a Windows pipe, decided once here rather than by a
+	/// `GetFileType` before every read.
+	#[cfg_attr(not(windows), allow(dead_code, reason = "Windows pipes have no pollable descriptor"))]
+	pipe:   bool,
 	/// The command's cancellation. A provider-backed fd 0 (`< virtual://f`) has
 	/// no descriptor to poll, and the facade that opened it is usually the
 	/// outer command's, not this command's (a `timeout` operand), so its reads
@@ -2911,7 +2915,27 @@ pub(crate) struct Stdin {
 	cancel: CommandCancel,
 }
 
+/// Whether fd 0 needs the Windows pipe readiness probe; `false` off Windows
+/// and for a provider-backed or in-process fd 0.
+#[cfg(windows)]
+fn is_pipe_file(file: &OpenFile) -> bool {
+	matches!(file, OpenFile::File(file) if crate::openfile::is_pipe(file))
+}
+
+#[cfg(not(windows))]
+const fn is_pipe_file(_file: &OpenFile) -> bool {
+	false
+}
+
 impl Stdin {
+	/// fd 0 over `file`, classified once: whether its reads wait for
+	/// readiness and how.
+	fn new(file: OpenFile, cancel: CommandCancel) -> Self {
+		let fd = pollable_fd(&file);
+		let pipe = is_pipe_file(&file);
+		Self { file, fd, pipe, cancel }
+	}
+
 	/// Mirror of `std::io::Stdin::lock`; the handle is already the lockable
 	/// target, so this is the identity.
 	pub const fn lock(&mut self) -> &mut Self {
@@ -2927,9 +2951,7 @@ impl Stdin {
 	/// Duplicates fd 0 for a helper thread (`ifne` pumping its input into the
 	/// command); the duplicate observes the same cancellation.
 	pub fn try_clone(&self) -> io::Result<Self> {
-		let file = self.file.try_clone()?;
-		let fd = pollable_fd(&file);
-		Ok(Self { file, fd, cancel: self.cancel.clone() })
+		Ok(Self::new(self.file.try_clone()?, self.cancel.clone()))
 	}
 
 	/// Whether the command was cancelled, for utilities that read fd 0's
@@ -2964,11 +2986,24 @@ impl Read for Stdin {
 		if self.cancel.fired() {
 			return Err(pi_vfs::cancelled());
 		}
+		// A zero-byte read returns 0 at once, as read(2) does on a pipe,
+		// terminal or file: no readiness wait (one would last until input
+		// came), and no zero-byte `ReadFile`, which on an empty Windows pipe
+		// waits for data too.
+		if buf.is_empty() {
+			return Ok(0);
+		}
 		#[cfg(unix)]
 		if let Some(fd) = self.fd {
 			// SAFETY: `fd` is owned by the live `OpenFile` held in this struct.
 			let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
 			pi_vfs::wait_readable(fd, || self.cancel.fired())?;
+		}
+		#[cfg(windows)]
+		if self.pipe
+			&& let OpenFile::File(file) = &self.file
+		{
+			pi_vfs::wait_pipe_readable(file, || self.cancel.fired())?;
 		}
 		match (&self.file, &self.cancel.token) {
 			(OpenFile::Vfs(file), Some(token)) => file.read_until_cancelled(buf, token),
@@ -3632,8 +3667,6 @@ fn build_host(invocation: Opened, spec: Spec) -> Result<Host, Early> {
 			});
 		},
 	};
-	// The `OpenFile` is kept alive by the `Stdin` below, so the fd stays valid.
-	let stdin_fd = pollable_fd(&stdin);
 	let stdin_is_search_input = openfile::is_piped_input(&stdin);
 
 	// One flag, shared: the adapter flips it on cancellation, and a blocked
@@ -3701,11 +3734,7 @@ fn build_host(invocation: Opened, spec: Spec) -> Result<Host, Early> {
 	let stdout = SigpipeGuard::wrap(stdout, GuardedStream::Stdout, &sigpipe, &command_cancel);
 
 	Ok(Host {
-		stdin: Stdin {
-			file:   stdin,
-			fd:     stdin_fd,
-			cancel: command_cancel,
-		},
+		stdin: Stdin::new(stdin, command_cancel),
 		stdout,
 		stderr,
 		stdout_is_file: stdout_destination.regular_file,
@@ -4111,6 +4140,54 @@ mod testing {
 		file
 	}
 
+	/// The read end of `pipe` as a file.
+	#[cfg(any(unix, windows))]
+	fn pipe_file(pipe: std::io::PipeReader) -> std::fs::File {
+		#[cfg(unix)]
+		return std::os::fd::OwnedFd::from(pipe).into();
+		#[cfg(windows)]
+		return std::os::windows::io::OwnedHandle::from(pipe).into();
+	}
+
+	/// A zero-byte read of fd 0 returns 0 at once, as read(2) does: on a pipe
+	/// with no data whose writer is open, a closed pipe, a file and the
+	/// terminal (the console on Windows). Each read runs on a thread of its
+	/// own, so one that waits fails the row instead of hanging it.
+	#[cfg(any(unix, windows))]
+	#[test]
+	fn a_zero_byte_read_of_stdin_returns_at_once() {
+		fn zero_read(what: &str, file: std::fs::File) {
+			let cancel = CommandCancel { flag: Arc::new(AtomicBool::new(false)), token: None, silences: true };
+			let mut stdin = Stdin::new(OpenFile::from(file), cancel);
+			let (done, result) = std::sync::mpsc::sync_channel(1);
+			std::thread::spawn(move || {
+				let _ = done.send(stdin.read(&mut []).map_err(|error| error.to_string()));
+			});
+			let read = result.recv_timeout(std::time::Duration::from_secs(3));
+			assert_eq!(read, Ok(Ok(0)), "a zero-byte read of {what}");
+		}
+		let (open, _writer) = std::io::pipe().expect("open pipe");
+		zero_read("a pipe with no data whose writer is open", pipe_file(open));
+		let (closed, writer) = std::io::pipe().expect("closed pipe");
+		drop(writer);
+		zero_read("a closed pipe", pipe_file(closed));
+		let dir = tempfile::tempdir().expect("file fixture");
+		std::fs::write(dir.path().join("input"), b"xyz").expect("write the file");
+		zero_read("a file", std::fs::File::open(dir.path().join("input")).expect("open the file"));
+		#[cfg(unix)]
+		let (terminal, _master) = {
+			let pty = nix::pty::openpty(None, None).expect("a terminal");
+			(std::fs::File::from(pty.slave), pty.master)
+		};
+		#[cfg(windows)]
+		let terminal = std::fs::OpenOptions::new()
+			.read(true)
+			.write(true)
+			.open("CONIN$")
+			.expect("UNKNOWN: no console input to read on this runner");
+		zero_read("the terminal", terminal);
+	}
+
 	/// Failure mode: a program a builtin starts, its child included, keeps
 	/// Oh My Pi's OOM adjustment, so the kernel, picking one process to kill
 	/// for lack of memory, may kill Oh My Pi in its place; or the spawn
@@ -4382,6 +4459,7 @@ mod testing {
 			};
 			let host = Self {
 				stdin:                 Stdin {
+					pipe:   false,
 					file:   OpenFile::stream(stdin),
 					fd:     None,
 					cancel: command_cancel.clone(),
