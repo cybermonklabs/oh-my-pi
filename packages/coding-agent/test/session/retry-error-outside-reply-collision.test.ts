@@ -1,7 +1,14 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent, type AgentMessage, createSyntheticToolResultMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, DispatchHold, Message, SimpleStreamOptions, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import {
+	type AssistantMessage,
+	type DispatchHold,
+	type Message,
+	type SimpleStreamOptions,
+	streamSimple,
+	type ToolResultMessage,
+} from "@oh-my-pi/pi-ai";
 import * as envApiKey from "@oh-my-pi/pi-ai/env-api-key";
 import { createMockModel, type MockHandler } from "@oh-my-pi/pi-ai/providers/mock";
 import { getLeftOutTurns, setLeftOutTurns } from "@oh-my-pi/pi-ai/utils/block-symbols";
@@ -1254,6 +1261,7 @@ describe("a run's turn beside an outside reply with the same persistence key", (
 				// With no continuation nothing marks the failed turn continued: a rebuild leaves it out, and the prompt
 				// carries it with its placeholder (and the outside reply), as it does with no outside reply.
 				if (!autoRetry) expect(rebuilt.map(message => message.role)).toEqual(["user"]);
+				expect(await nextRequest(rebuilt)).toEqual(await nextRequest(session.agent.state.messages));
 				const path = autoRetry ? rebuilt : withCarriedTurns(rebuilt);
 				expect(placeholders(path)).toEqual([call.id]);
 				expect(
@@ -1268,6 +1276,75 @@ describe("a run's turn beside an outside reply with the same persistence key", (
 			}
 		},
 	);
+
+	// Regression: a manual Retry whose provider made the call again with the failed turn's call id; the reopened session
+	// dropped the successful retry's tool result with the failed turn's placeholder, as the retried calls were kept by
+	// bare id across the whole branch.
+	it.each([true, false])("reopen retains the successful retry's tool result (reused call ID: %s)", async reused => {
+		const firstId = "provider-call-1";
+		const secondId = reused ? firstId : "provider-call-2";
+		const { session, sessionManager, mock } = startSession(
+			[
+				{
+					content: [{ type: "toolCall", id: firstId, name: "lookup", arguments: {} }],
+					stopReason: "error",
+					errorMessage: BAD_REQUEST_400,
+				},
+				{ content: [{ type: "toolCall", id: secondId, name: "lookup", arguments: {} }] },
+				{ content: ["I found the value."] },
+			],
+			400,
+			undefined,
+			() => [],
+			false,
+		);
+		let calls = 0;
+		session.agent.setTools([
+			{
+				name: "lookup",
+				label: "Lookup",
+				description: "Look up the fixture value",
+				parameters: { type: "object", properties: {} },
+				execute: async () => {
+					calls++;
+					return { content: [{ type: "text", text: "The fixture value is 47." }], details: {} };
+				},
+			},
+		]);
+		await session.prompt("Find the value.");
+		await session.waitForIdle();
+		expect(calls).toBe(0);
+		expect(await session.retry()).toBe(true);
+		await session.waitForIdle();
+		await sessionManager.flush();
+		expect(mock.calls).toHaveLength(3);
+		expect(calls).toBe(1);
+		const resultIds = (messages: readonly AgentMessage[]) =>
+			messages.flatMap(message =>
+				message.role === "toolResult" && textOf(message.content) === "The fixture value is 47."
+					? [message.toolCallId]
+					: [],
+			);
+		expect(resultIds(mock.calls[2]!.context.messages)).toEqual([secondId]);
+		expect(resultIds(session.agent.state.messages)).toEqual([secondId]);
+		expect(
+			sessionManager
+				.getEntries()
+				.some(entry => entry.type === "custom" && entry.customType === RETRY_REPLACED_TURN_ENTRY_TYPE),
+		).toBe(true);
+		const file = sessionManager.getSessionFile();
+		if (!file) throw new Error("Expected a stored session file");
+		const reopened = await SessionManager.open(file, sessionManager.getSessionDir(), undefined, {
+			suppressBreadcrumb: true,
+		});
+		try {
+			const rawMessages = reopened.getEntries().flatMap(entry => (entry.type === "message" ? [entry.message] : []));
+			expect(resultIds(rawMessages)).toEqual([secondId]);
+			expect(resultIds(reopened.buildSessionContext().messages)).toEqual([secondId]);
+		} finally {
+			await reopened.close();
+		}
+	});
 
 	it("a manual Retry removes the run's turn with its own placeholder only: not its run's placeholder for another call, nor one from outside the runs with its call's id", async () => {
 		const { session, sessionManager, mock } = startStalledToolCall("assistant", "error");
@@ -1461,12 +1538,9 @@ describe("a run's turn beside an outside reply with the same persistence key", (
 
 	it.each([
 		{ runIds: true, carried: ["assistant:run-b", "toolResult:run-b"] },
-		// Entries stored before run ids record none: no replacement is derived from them, and both failed turns stay
-		// carried with their placeholders.
-		{
-			runIds: false,
-			carried: ["assistant:none", "toolResult:none", "assistant:none", "toolResult:none"],
-		},
+		// Entries stored before run ids record none: the rebuild reads them as before run ids, where the later failed
+		// turn replaced the first, and the call id took both placeholders with it.
+		{ runIds: false, carried: ["assistant:none"] },
 	] as const)(
 		"a rebuild leaves out the failed turn of a run that a later run's turn replaced, with only its own placeholder, though both used one call id (run ids: $runIds)",
 		({ runIds, carried }) => {
@@ -1527,6 +1601,166 @@ describe("a run's turn beside an outside reply with the same persistence key", (
 			outside: after.includes(outside),
 		}).toEqual({ retried: true, calls: 1, turn: false, placeholder: false, outside: true });
 	});
+
+	// Regression: a failed reply from outside the runs with a call of its own, which no run answers. The live context
+	// holds the reply as it came, so the next request sends the call with the result the conversion makes for it; the
+	// rebuild of a reopened session stripped the call as dangling, and its request sent neither.
+	it.each([
+		{ copiedCallId: false, autoRetry: false },
+		{ copiedCallId: true, autoRetry: false },
+		{ copiedCallId: false, autoRetry: true },
+		{ copiedCallId: true, autoRetry: true },
+	] as const)(
+		"after a failed outside reply beside the run's stalled call, the next request is the same live and after a reopen (copied call ID: $copiedCallId, automatic stall continuation: $autoRetry)",
+		async ({ copiedCallId, autoRetry }) => {
+			const { session, sessionManager, mock } = startSession(
+				[
+					{
+						content: [
+							{ type: "toolCall", name: "write", arguments: { path: "draft.md", content: "unfinished" } },
+						],
+						stopReason: "error",
+						errorMessage: "OpenAI completions stream stalled while waiting for the next event",
+					},
+					...(autoRetry ? [{ content: ["Recovered."] }] : []),
+				],
+				undefined,
+				undefined,
+				first => [
+					{
+						...structuredClone(first),
+						content: [
+							{ type: "text", text: OUTSIDE_NOTE },
+							...first.content.map(block =>
+								block.type === "toolCall" && !copiedCallId ? { ...block, id: "outside-only-call" } : block,
+							),
+						],
+					},
+				],
+				autoRetry,
+			);
+			await session.prompt("Write the draft.");
+			await session.waitForIdle();
+			await sessionManager.flush();
+			expect(mock.calls).toHaveLength(autoRetry ? 2 : 1);
+			const file = sessionManager.getSessionFile();
+			if (!file) throw new Error("Expected a session file");
+			const reopened = await SessionManager.open(file, sessionManager.getSessionDir(), undefined, {
+				suppressBreadcrumb: true,
+			});
+			let rebuilt: AgentMessage[];
+			try {
+				rebuilt = reopened.buildSessionContext().messages;
+			} finally {
+				await reopened.close();
+			}
+			const live = await wireRequest(session.agent.state.messages);
+			// The control: the live request sends the outside reply with its call.
+			expect(live.converted.filter(line => line.startsWith(`assistant:error:${OUTSIDE_NOTE}:[`))).toEqual([
+				`assistant:error:${OUTSIDE_NOTE}:[${copiedCallId ? "mock-tc-1" : "outside-only-call"}]`,
+			]);
+			expect(await wireRequest(rebuilt)).toEqual(live);
+		},
+	);
+
+	// Regression: a turn with a tool call whose retry failed too. The live context keeps the first attempt with its
+	// call's placeholder (the retry continued from it) beside the second; a reopened session sent only the second, as
+	// nothing in the file said the first was kept. A file without run ids or without the retry's annotation gives the
+	// same request, from the same `continued` stamp.
+	it.each([
+		{ toolCall: false, strip: false, stripRecovery: false },
+		{ toolCall: false, strip: true, stripRecovery: false },
+		{ toolCall: true, strip: false, stripRecovery: false },
+		{ toolCall: true, strip: true, stripRecovery: false },
+		{ toolCall: false, strip: false, stripRecovery: true },
+		{ toolCall: false, strip: true, stripRecovery: true },
+		{ toolCall: true, strip: false, stripRecovery: true },
+		{ toolCall: true, strip: true, stripRecovery: true },
+	] as const)(
+		"two failed attempts (the retry failed again), reopened, give the live request (tool call: $toolCall, run ids stripped: $strip, retryRecovery stripped: $stripRecovery)",
+		async ({ toolCall, strip, stripRecovery }) => {
+			const { session, sessionManager, mock, run } = startSession(
+				[
+					{
+						content: toolCall
+							? ["Partial answer.", { type: "toolCall", name: "write", arguments: { path: "a.md" } }]
+							: ["Partial answer."],
+						stopReason: "error",
+						errorMessage: RETRIABLE_SERVER_ERROR,
+					},
+					{
+						content: toolCall
+							? ["Partial again.", { type: "toolCall", name: "write", arguments: { path: "b.md" } }]
+							: ["Partial again."],
+						stopReason: "error",
+						errorMessage: RETRIABLE_SERVER_ERROR,
+					},
+				],
+				undefined,
+				undefined,
+				() => [],
+			);
+			session.setTextOutputCommitted(false);
+			await session.prompt("First task.");
+			await session.waitForIdle();
+			await sessionManager.flush();
+			expect({ calls: mock.calls.length, retryEnds: run.retryEnds }).toEqual({
+				calls: 2,
+				retryEnds: [{ success: false, attempt: 1 }],
+			});
+			const file = sessionManager.getSessionFile();
+			if (!file) throw new Error("Expected a session file");
+			let target = file;
+			let dir = sessionManager.getSessionDir();
+			const removed = { runId: 0, retryRecovery: 0 };
+			if (strip || stripRecovery) {
+				// The same lines without `runId` (as an omp before run ids wrote them) and, with `stripRecovery`, without
+				// `retryRecovery` (an omp before that field, or a stop before the retry saga closed).
+				dir = path.join(tempDir.path(), "older-copy");
+				target = path.join(dir, path.basename(file));
+				const scrub = (value: unknown): void => {
+					if (Array.isArray(value)) {
+						for (const item of value) scrub(item);
+						return;
+					}
+					if (!value || typeof value !== "object") return;
+					const record = value as Record<string, unknown>;
+					if (strip && "runId" in record && "role" in record) {
+						delete record.runId;
+						removed.runId++;
+					}
+					if (stripRecovery && "retryRecovery" in record) {
+						delete record.retryRecovery;
+						removed.retryRecovery++;
+					}
+					for (const field of Object.values(record)) scrub(field);
+				};
+				const lines = (await Bun.file(file).text()).split("\n").map(line => {
+					if (!line.trim()) return line;
+					const record = JSON.parse(line);
+					scrub(record);
+					return JSON.stringify(record);
+				});
+				await Bun.write(target, lines.join("\n"));
+			}
+			// The control: each stripped field was in the file.
+			expect({ runId: removed.runId > 0, retryRecovery: removed.retryRecovery > 0 }).toEqual({
+				runId: strip,
+				retryRecovery: stripRecovery,
+			});
+			const reopened = await SessionManager.open(target, dir, undefined, { suppressBreadcrumb: true });
+			let rebuilt: AgentMessage[];
+			try {
+				rebuilt = reopened.buildSessionContext().messages;
+			} finally {
+				await reopened.close();
+			}
+			const live = await wireRequest(session.agent.state.messages);
+			// The control: with a tool call, the live request sends both attempts.
+			expect(live.converted.filter(line => line.startsWith("assistant:error:"))).toHaveLength(toolCall ? 2 : 1);
+			expect(await wireRequest(rebuilt)).toEqual(live);
+		},
+	);
 
 	/** A user prompt at `timestamp`. */
 	function userPrompt(text: string, timestamp: number): Message {
@@ -1610,6 +1844,58 @@ describe("a run's turn beside an outside reply with the same persistence key", (
 		});
 		await agent.prompt("Next task.");
 		return conversation(mock.calls[0]?.context.messages ?? []).map(({ role, text }) => ({ role, text }));
+	}
+
+	/**
+	 * The request a session sends for a next prompt after `messages`: the messages as the conversion gives them (role,
+	 * stop, text, call ids, result ids), and the Anthropic provider's wire body, read at its payload hook, then
+	 * aborted before it goes out.
+	 */
+	async function wireRequest(messages: readonly AgentMessage[]): Promise<{ converted: string[]; wire: string[] }> {
+		const prompt: AgentMessage = { role: "user", content: "Next.", timestamp: 9_999_999_999_999 };
+		const converted = convertToLlm(restoreLeftOutTurns([...messages, prompt]));
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected bundled Anthropic test model to exist");
+		const controller = new AbortController();
+		const payload = Promise.withResolvers<unknown>();
+		const stream = streamSimple(
+			model,
+			{ systemPrompt: ["Test"], messages: converted, tools: [] },
+			{
+				apiKey: "test-key",
+				signal: controller.signal,
+				onPayload: body => {
+					payload.resolve(body);
+					controller.abort();
+				},
+			},
+		);
+		void stream.result().then(
+			message => payload.reject(new Error(`No request body was built (${message.errorMessage})`)),
+			error => payload.reject(error),
+		);
+		const body = (await payload.promise) as { messages?: Array<{ role: string; content: unknown }> };
+		const blockShape = (block: Record<string, unknown>): string => {
+			if (block.type === "text") return `text(${String(block.text).slice(0, 40)})`;
+			if (block.type === "tool_use") return `tool_use(${String(block.id)})`;
+			if (block.type === "tool_result") return `tool_result(${String(block.tool_use_id)})`;
+			return String(block.type);
+		};
+		return {
+			converted: converted.map(message => {
+				if (message.role === "assistant") {
+					const calls = message.content.flatMap(block => (block.type === "toolCall" ? [block.id] : []));
+					return `assistant:${message.stopReason}:${textOf(message.content)}:[${calls.join(",")}]`;
+				}
+				if (message.role === "toolResult") return `toolResult:${message.toolCallId}:${textOf(message.content)}`;
+				return `${message.role}:${textOf(message.content)}`;
+			}),
+			wire: (body.messages ?? []).map(({ role, content }) => {
+				const blocks =
+					typeof content === "string" ? [{ type: "text", text: content }] : (content as Record<string, unknown>[]);
+				return `${role}:${blocks.map(blockShape).join("+")}`;
+			}),
+		};
 	}
 
 	/** Each of `messages`, each followed by the turns it carries ({@link getLeftOutTurns}): path order. */

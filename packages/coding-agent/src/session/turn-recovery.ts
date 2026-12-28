@@ -1227,9 +1227,12 @@ export class TurnRecovery {
 	/**
 	 * Failed turns kept in context to be continued from: by a retry
 	 * (`preserveFailedTurn`), or by a stream-stall or malformed-call
-	 * continuation outside any retry. The next successful settle marks
-	 * `continued` those the live context still holds and forgets the rest; a
-	 * new prompt forgets them all.
+	 * continuation outside any retry. The next successful settle, the end of
+	 * the retry saga that kept them (recovered, spent or cancelled), or a
+	 * failure that ends the run ({@link onErrorSettledWithoutRetry}) marks
+	 * `continued` those the live context still holds and forgets the rest: the
+	 * live context keeps them, and every later request sends them. A new prompt
+	 * forgets them all.
 	 */
 	#keptTurns: AssistantMessage[] = [];
 	#usageLimitOutcomes = new WeakMap<AssistantMessage, Promise<UsageLimitOutcome>>();
@@ -1992,7 +1995,8 @@ export class TurnRecovery {
 
 	/**
 	 * Closes the open attempt on a failure no retry and no compaction continuation took, when its decider end `end` (the
-	 * failure's end routine) owns it. `order` is where the failed reply stands ({@link eventOrderOf}).
+	 * failure's end routine) owns it, and marks `continued` the kept turns the live context still holds when no saga is
+	 * left open. `order` is where the failed reply stands ({@link eventOrderOf}).
 	 */
 	async onErrorSettledWithoutRetry(
 		message: AssistantMessage,
@@ -2031,6 +2035,10 @@ export class TurnRecovery {
 						},
 			};
 		});
+		// The run ends on this failure, and the live context still holds the turns its continuations kept, with their
+		// reminders: the next request sends them, so a context rebuilt from the session keeps them too. A saga this end
+		// closed marked them as it ended; one it does not own marks them when it ends.
+		if (this.#retryAttempt === 0) await this.#writeRecoveryStamps(await this.#continuedStamps());
 	}
 
 	/** Persists an otherwise skipped terminal empty error turn. */
@@ -2067,9 +2075,9 @@ export class TurnRecovery {
 	 * session stopped on a pinned error. Nothing ran and nothing needs
 	 * replaying: keep the failed turn in context so the model sees its own
 	 * output, append a hidden corrective reminder, and resume; once a
-	 * continuation succeeds, the turn is marked `continued` if the live context
-	 * still holds it, so a context rebuilt from the session keeps it, and the
-	 * reminder after it, too.
+	 * continuation succeeds, or the run ends on a failure, the turn is marked
+	 * `continued` if the live context still holds it, so a context rebuilt from
+	 * the session keeps it, and the reminder after it, too.
 	 * Bounded per prompt; past the cap the error surfaces as before.
 	 */
 	handleMalformedFunctionCallStop(message: AssistantMessage): boolean {
@@ -2120,9 +2128,9 @@ export class TurnRecovery {
 	 * from the trailing assistant message would be a prefill, which newer Claude
 	 * models reject: keep the partial turn in context, append a hidden reminder
 	 * to pick up where the text stopped, and continue; once a continuation
-	 * succeeds, the turn is marked `continued` if the live context still holds
-	 * it, so a context rebuilt from the session keeps it, and the reminder after
-	 * it, too.
+	 * succeeds, or the run ends on a failure, the turn is marked `continued` if
+	 * the live context still holds it, so a context rebuilt from the session
+	 * keeps it, and the reminder after it, too.
 	 * Honors `retry.enabled`; bounded per prompt, past the cap the error
 	 * surfaces as before.
 	 * A socket close counts here but not for tool turns: without tool calls there
@@ -2542,9 +2550,10 @@ export class TurnRecovery {
 	 * record, the terminal empty error turn), computes the annotations on the attempts it retried and starts writing
 	 * them, publishes `auto_retry_end` with those annotations, then awaits that write and resolves `retryPromise`
 	 * (`done`, on the idle-only record). `published` settles once the record writes and the publication are over, and
-	 * rejects with what either threw: what a close's awaiter waits for. A recovered end stamps `continued` the kept turns
-	 * its answer continued from:
-	 * `keptTurns` when they were taken with the saga ({@link noteReplyEnd}), else those kept now. The saga is taken
+	 * rejects with what either threw: what a close's awaiter waits for. Every end stamps `continued` the kept turns its
+	 * later attempts went out from and the live context still holds, recovered, spent or cancelled: with the
+	 * annotations when it records its attempts ({@link #pendingRetryErrorUpdates}), else alone. `keptTurns` when they
+	 * were taken with the saga ({@link noteReplyEnd}), else those kept now. The saga is taken
 	 * before the first await, so a reply that settles while the outcome is written finds no open saga, and a saga that
 	 * starts meanwhile keeps its own attempt count, errors, refusal walk and retry promise.
 	 * Publishing and releasing run in `finally`, so a session write that throws
@@ -2597,6 +2606,11 @@ export class TurnRecovery {
 						retryErrors = updates.retryErrors;
 						stampsWritten = updates.write();
 						// Awaited below, after the publication.
+						stampsWritten.catch(() => {});
+					} else {
+						// An end that records no attempts (a cancelled wait, a refusal or cap it ends on) leaves its kept
+						// turns, and the reminders after them, in the live context too: every later request sends them.
+						stampsWritten = this.#writeRecoveryStamps(await this.#continuedStamps(keptTurns));
 						stampsWritten.catch(() => {});
 					}
 				} catch (error) {
@@ -2769,16 +2783,17 @@ export class TurnRecovery {
 
 	/**
 	 * The annotations a closing saga writes on its pending errors (`retryRecovery`), computed (its reads may await),
-	 * and the write of their stamps, which the caller starts. A recovered saga closes on a successful turn, which also
-	 * continued from the kept turns (`keptTurns` when they were taken with the saga): their `continued` stamps go in
-	 * the same write.
+	 * and the write of their stamps, which the caller starts. The saga's later attempts went out with the kept turns
+	 * (`keptTurns` when they were taken with the saga, else those kept now) in context, and the live context holds
+	 * them on, also when no attempt succeeded: every later request sends them. Their `continued` stamps go in the same
+	 * write, so a model context rebuilt from the session keeps them too.
 	 */
 	async #pendingRetryErrorUpdates(
 		pendingRetryErrors: readonly PendingRetryError[],
 		completion: RetryErrorCompletion,
 		keptTurns?: AssistantMessage[],
 	): Promise<{ retryErrors: RetryErrorUpdate[]; write: () => Promise<void> }> {
-		const stamps = completion.status === "recovered" ? await this.#continuedStamps(keptTurns) : [];
+		const stamps = await this.#continuedStamps(keptTurns);
 		// Each pending entry was found when its turn failed. A compaction this saga appended since can leave it before
 		// the newest cut: the whole branch is read for it then, as a full open reads it.
 		const branch = await storedBranchFor(this.#host.sessionManager, newest =>
@@ -2837,8 +2852,9 @@ export class TurnRecovery {
 	}
 
 	/**
-	 * The `continued` stamps for the kept turns a successful turn continued
-	 * from (`taken`, or those kept now): each one the live context still holds
+	 * The `continued` stamps for the kept turns (`taken`, or those kept now)
+	 * that a successful turn continued from, or that the live context holds on
+	 * after the saga or run that kept them ended: each one the live context still holds
 	 * and the current branch records, matched by the turn's run id
 	 * ({@link runIdOf}) and then its persistence key. Another run's turn with
 	 * the same key, or a reply from outside the runs with it, holds no kept

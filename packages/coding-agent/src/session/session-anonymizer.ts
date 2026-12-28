@@ -184,6 +184,7 @@ const FIELD_RULES: Record<string, Rule> = {
 		"__synthetic",
 		"executed",
 		"continued",
+		"outsideRuns",
 		"interrupted",
 		"conflictCount",
 		"madeExecutable",
