@@ -600,6 +600,24 @@ describe("Cursor HTTP/2 run request", () => {
 		expect(got).toBe(refusal);
 	});
 
+	// A failed HTTP/2 negotiation marks its endpoint HTTP/1-only for later requests; a refusal with that text is no
+	// such failure.
+	test("a refusal that reads as HTTP/2 being unavailable leaves the next request on HTTP/2", async () => {
+		const target = model("cursor-agent", "cursor", "https://cursor-alpn-cache.invalid");
+		const wire = fakeWire();
+		const first = await refusedRunRequest(
+			target,
+			{ fetch: wire.fetch },
+			"Cursor run transport could not negotiate HTTP/2: stale ticket, the run request was refused",
+		);
+		const next = await refusedRunRequest(target, { fetch: wire.fetch });
+
+		expect(first.got).toBe(first.refusal);
+		expect(next.opened ? "HTTP/2" : `HTTP/1, ${failure(next.got)}`).toBe("HTTP/2");
+		expect(next.got).toBe(next.refusal);
+		expect(wire.requests).toEqual([]);
+	});
+
 	// Its text is the one an unknown wire model fails with, which sends a request whose effort went out as a
 	// parameter again under the discovered sibling model id.
 	test("a refusal that reads as an unknown wire model is not sent again under the discovered model id", async () => {

@@ -2157,7 +2157,10 @@ function streamCursorWithWireMode(
 			// A dispatch hold's refusal sent nothing, and no fallback or retry below sends it again.
 			const refused = refusedDispatch(error);
 			const h2Unavailable = transportMode === "http2" && isHttp2Unavailable(error);
-			if (h2Unavailable && isHttp2AlpnRejected(error)) http2Unavailable.set(model.baseUrl || CURSOR_API_URL, true);
+			// A refusal says nothing about the endpoint: only a failed negotiation marks it HTTP/1-only.
+			if (h2Unavailable && !refused && isHttp2AlpnRejected(error)) {
+				http2Unavailable.set(model.baseUrl || CURSOR_API_URL, true);
+			}
 			if (
 				h2Unavailable &&
 				!refused &&
