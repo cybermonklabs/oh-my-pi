@@ -1,5 +1,5 @@
 import { mkdirSync } from "node:fs";
-import * as fsp from "node:fs/promises";
+import * as fsp from "@oh-my-pi/pi-utils/fs-promises";
 import * as nodePath from "node:path";
 import { type ApiKey, getOpenRouterHeaders, withAuth } from "@oh-my-pi/pi-ai";
 import { isCyberPolicyRefusal, ProviderHttpError } from "@oh-my-pi/pi-ai/error";

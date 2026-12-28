@@ -12,7 +12,7 @@
  * takes the single-writer lock on (or appends breadcrumbs to) a live session.
  */
 import { Database } from "bun:sqlite";
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import type { UiNode } from "@oh-my-pi/pi-tui";

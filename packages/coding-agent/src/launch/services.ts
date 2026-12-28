@@ -1,5 +1,5 @@
 /** Session-owned named services: `proc` units of the omp daemon in the session's project scope. */
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 import { TERMINAL_STATES } from "../cli/ps-model";
 import { formatDuration } from "@oh-my-pi/pi-utils";
@@ -114,6 +114,12 @@ export function hasLiveOwnedService(session: ToolSession): boolean {
 	return ((session as ServiceSession)[serviceStateKey]?.owned.size ?? 0) > 0;
 }
 
+/** Services this session owns or holds on its lease that have not ended: its share of the actor's background work. */
+export function liveServiceCount(session: ToolSession): number {
+	const state = (session as ServiceSession)[serviceStateKey];
+	return (state?.owned.size ?? 0) + (state?.unownedLeases.size ?? 0);
+}
+
 export function waitForOwnedServiceCompletion(session: ToolSession, signal?: AbortSignal): Promise<void> {
 	if (signal?.aborted || !hasLiveOwnedService(session)) return Promise.resolve();
 	const { promise, resolve } = Promise.withResolvers<void>();
@@ -199,6 +205,17 @@ function subscribe(session: ToolSession, client: DaemonClient): void {
 			stopped: event.stopped,
 		});
 	});
+	// A held unit that ends drops out of this session's count, whether or not an owner event reports it.
+	const unsubscribeUnits = client.onUnit(event => {
+		const { unit } = event;
+		if (!event.removed && !TERMINAL_STATES[unit.state]) return;
+		const { owned, unownedLeases } = serviceState(session);
+		if (unownedLeases.get(unit.key)?.id === unit.id) unownedLeases.delete(unit.key);
+		if (owned.get(unit.key)?.id === unit.id) {
+			owned.delete(unit.key);
+			notifyListeners(session);
+		}
+	});
 	// Leases died with the old connection: retake them before the units' idle grace runs out.
 	const unsubscribeReconnect = client.onReconnect(() => {
 		for (const [key, service] of serviceState(session).owned) {
@@ -248,6 +265,7 @@ function subscribe(session: ToolSession, client: DaemonClient): void {
 	});
 	const detach = (): void => {
 		unsubscribeNotify();
+		unsubscribeUnits();
 		unsubscribeReconnect();
 		unsubscribe({ preservePending: true });
 		state.subscribed = false;
@@ -288,7 +306,9 @@ export async function listServices(session: ToolSession, signal?: AbortSignal): 
 	);
 	const owner = serviceOwner(session);
 	serviceState(session).owned.clear();
-	for (const unit of units) if (unit.owner === owner) track(session, unit);
+	for (const unit of units) {
+		if (unit.owner === owner) track(session, unit);
+	}
 	return units;
 }
 

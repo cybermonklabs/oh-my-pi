@@ -8,7 +8,7 @@
  * `getManagedSkillsDir()` — auto-management can never touch authored skills.
  */
 import { constants as fsConstants, type Stats } from "node:fs";
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 import { getAgentDir, isEnoent, parseFrontmatter } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";

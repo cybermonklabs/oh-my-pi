@@ -1,5 +1,5 @@
 /** Managed Chrome-for-Testing installation with bounded downloads and atomic publication. */
-import * as fsp from "node:fs/promises";
+import * as fsp from "./fs-promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { type ArchiveLimits, extractArchive } from "./ar";

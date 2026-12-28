@@ -7,7 +7,7 @@
  * a command (untraced, or with the run's trace: what runs now, loop
  * iterations, the values it bound) and threads the run's output in.
  */
-import { setImmediate } from "node:timers/promises";
+import { yieldToEventLoop } from "@oh-my-pi/pi-utils/async";
 import { RunTrace } from "@oh-my-pi/pi-natives";
 import { type Accessor, signal } from "@oh-my-pi/pi-tui";
 import { logger } from "@oh-my-pi/pi-utils";
@@ -92,7 +92,7 @@ export function presentShellTrace(
 			await frameSlots.acquire();
 			try {
 				// Neither archive serialization nor native rendering is on the paint stack.
-				await setImmediate();
+				await yieldToEventLoop();
 				const source = live ?? (await restoreShellVisualization(trace));
 				return source && decodeShellPresentation(await source.presentAsync(options));
 			} catch (error) {

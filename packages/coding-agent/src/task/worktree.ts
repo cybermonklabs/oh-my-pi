@@ -1,6 +1,6 @@
 import { type NestedRepoPatch } from "./task-details";
 import type { Dirent } from "node:fs";
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { VcsCommitAuthor, VcsGitRepo } from "@oh-my-pi/pi-natives";

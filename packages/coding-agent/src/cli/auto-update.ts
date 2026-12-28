@@ -14,7 +14,7 @@
  * under `<natives directory>/<version>-<leaf digest prefix>/`, leaving the package
  * copy free for bun or npm to replace during an update.
  */
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 import type { VersionUpdate } from "../modes/view-model/prompt/welcome";
 import {

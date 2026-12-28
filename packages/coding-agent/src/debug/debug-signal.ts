@@ -10,7 +10,7 @@
  *
  * Actions need the main event loop: a wedged main thread never answers.
  */
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 import { formatBytes, getReportsDir, isEnoent, logger, withTimeout } from "@oh-my-pi/pi-utils";
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";

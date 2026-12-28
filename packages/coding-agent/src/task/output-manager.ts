@@ -11,7 +11,7 @@
  * This enables reliable agent:// URL resolution and prevents artifact
  * collisions across repeated or nested task invocations.
  */
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import { isWindowsReservedBasename } from "@oh-my-pi/pi-utils";
 import { ADVISOR_TRANSCRIPT_STEM, JSONL_SUFFIX } from "../advisor/transcript-names";
 import type { Settings } from "../config/settings";

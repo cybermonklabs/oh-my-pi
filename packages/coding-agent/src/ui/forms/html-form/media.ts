@@ -6,7 +6,7 @@
  * A card's pictures also decode to a few pixels, which the terminal draws
  * onto the card as characters.
  */
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 import { logger } from "@oh-my-pi/pi-utils";
 import { signal } from "@oh-my-pi/pi-tui";

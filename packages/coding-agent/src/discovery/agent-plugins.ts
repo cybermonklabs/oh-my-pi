@@ -15,7 +15,7 @@
  * skip roots governed by this standard via `legacyProviderAllowed`.
  */
 import type { Dirent, Stats } from "node:fs";
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 import { getPluginsDir, isEnoent, normalizeFrontmatterKeys, parseFrontmatter } from "@oh-my-pi/pi-utils";
 import { registerProvider } from "../capability";

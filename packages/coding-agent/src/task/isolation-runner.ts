@@ -18,7 +18,7 @@
  *
  * Step 1 happens once per top-level call; steps 2 and 3 are per-spawn.
  */
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 import type * as natives from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";

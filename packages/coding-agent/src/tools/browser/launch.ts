@@ -15,6 +15,7 @@ import {
 } from "@oh-my-pi/pi-utils";
 import type * as BrowsersNs from "@oh-my-pi/pi-utils/browsers";
 import { chromeUserAgent } from "@oh-my-pi/pi-utils/headers";
+import { holdHostWork, runHostOperation } from "@oh-my-pi/pi-utils/host-work";
 import type { BunFile } from "bun";
 import type {
 	Browser,
@@ -213,6 +214,17 @@ async function importPuppeteerWithSafeCwd(safeDir: string): Promise<typeof Puppe
 		try {
 			// Dynamic import is intentional: Puppeteer probes cwd during module initialization.
 			const module = await import("puppeteer-core");
+			const connection = module.Connection.prototype;
+			const send = Object.getOwnPropertyDescriptor(connection, "_rawSend");
+			if (typeof send?.value !== "function") throw new Error("Puppeteer has no CDP request boundary");
+			Object.defineProperty(connection, "_rawSend", {
+				...send,
+				value: new Proxy(send.value, {
+					apply(target, receiver, args) {
+						return runHostOperation(`CDP ${args[1]}`, () => Reflect.apply(target, receiver, args));
+					},
+				}),
+			});
 			loaded = module.default;
 			jsHandleConstructor = module.JSHandle;
 			timeoutErrorConstructor = module.TimeoutError;
@@ -279,6 +291,7 @@ export async function loadPuppeteerInWorker(safeDir: string): Promise<typeof Pup
 
 /** Normalize transport event rejections before they cross browser or worker boundaries. */
 export async function connectPuppeteer(puppeteer: typeof Puppeteer, options: ConnectOptions): Promise<Browser> {
+	using _work = { [Symbol.dispose]: holdHostWork("browser connection") };
 	try {
 		return await puppeteer.connect(options);
 	} catch (error) {
@@ -827,6 +840,7 @@ export function buildHeadlessLaunchArgs(
 }
 
 export async function launchHeadlessBrowser(opts: LaunchHeadlessOptions): Promise<LaunchHeadlessResult> {
+	using _work = { [Symbol.dispose]: holdHostWork("browser launch") };
 	const vp = opts.viewport ?? DEFAULT_VIEWPORT;
 	const initialViewport = {
 		width: vp.width,
@@ -913,6 +927,7 @@ export async function closeLaunchedBrowser({
 	browser,
 	userDataDir,
 }: Pick<LaunchHeadlessResult, "browser" | "userDataDir">): Promise<void> {
+	using _work = { [Symbol.dispose]: holdHostWork("browser close") };
 	const pid = browser.process()?.pid;
 	if (userDataDir !== undefined && pid !== undefined) {
 		await killTreeOnce(pid).catch(() => undefined);

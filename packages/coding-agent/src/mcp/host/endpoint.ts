@@ -24,6 +24,7 @@
  * resume GETs of that stream alone.
  */
 import { isRecord, logger, stableStringifyJson } from "@oh-my-pi/pi-utils";
+import { housekeeping, runHostOperation } from "@oh-my-pi/pi-utils/host-work";
 import type { ChildSpawn, ManagedChild, ManagedChildState, ModuleTunnel, ModuleUnit } from "../../daemon/module";
 import {
 	type MCPTransportKind,
@@ -1486,7 +1487,10 @@ export class McpEndpoint implements ModuleUnit {
 		if (this.#idleMs <= 0 || !current || this.#inflight > 0 || this.#forwarded > 0) return;
 		if (this.era === "legacy" && current.sessionBearing) return;
 		// Every change of activity re-arms the timer, so it only fires after a full quiet period.
-		this.#idleTimer = setTimeout(() => void this.#stopPeer("idle"), this.#idleMs);
+		this.#idleTimer = housekeeping(
+			setTimeout(() => void runHostOperation("MCP idle cleanup", () => this.#stopPeer("idle")), this.#idleMs),
+			"Only waits to close an idle MCP peer.",
+		);
 		this.#idleTimer.unref();
 	}
 

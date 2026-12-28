@@ -12,6 +12,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { IpcConnection, ipcEndpoint, Process, processOutputFiles } from "@oh-my-pi/pi-natives";
+import { housekeeping } from "@oh-my-pi/pi-utils/host-work";
 import { isSameProcess, processStartTime } from "../../src/daemon/children";
 import {
 	DAEMON_DIR_ENV,
@@ -273,6 +274,10 @@ export class TestDaemon {
 			stdout: "ignore",
 			stderr: Bun.file(path.join(this.root, `daemon-${this.#spawns}.stderr`)),
 		});
+		housekeeping(
+			proc,
+			"The independently started fixture daemon reports its project processes through its own ledger.",
+		);
 		this.#proc = proc;
 		const deadline = Date.now() + START_TIMEOUT_MS;
 		let lastError: unknown;
@@ -329,7 +334,9 @@ export class TestDaemon {
 				// Unreachable: killed below.
 			}
 			const proc = this.#proc!;
-			await Promise.race([proc.exited, Bun.sleep(5_000)]);
+			const { promise: timedOut, resolve } = Promise.withResolvers<void>();
+			using _shutdownDeadline = setTimeout(resolve, 5_000);
+			await Promise.race([proc.exited, timedOut]);
 			if (this.running) {
 				proc.kill("SIGKILL");
 				await proc.exited;

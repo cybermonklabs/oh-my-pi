@@ -1,6 +1,6 @@
 import { expect, it, spyOn, vi } from "bun:test";
-import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import { daemonDbPath } from "../../src/daemon/paths";
 import { DAEMON_RESUME_LEASE_GRACE_MS, GLOBAL_SCOPE, type OpenRequest } from "../../src/daemon/protocol";
 import { DaemonStore } from "../../src/daemon/store";

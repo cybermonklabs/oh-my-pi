@@ -16,6 +16,7 @@
  * inline ahead of their frame. A `gone` naming a held blob re-uploads it.
  */
 import { logger } from "@oh-my-pi/pi-utils";
+import { housekeeping } from "@oh-my-pi/pi-utils/host-work";
 import {
 	TSP_DEFAULT_APC_LIMIT,
 	TSP_DEFAULT_CREDITS,
@@ -78,7 +79,7 @@ export interface NativeClock {
 export const SYSTEM_CLOCK: NativeClock = {
 	now: () => performance.now(),
 	setTimeout(fn, ms) {
-		const timer = setTimeout(fn, ms);
+		const timer = housekeeping(setTimeout(fn, ms), "Only schedules terminal protocol handshakes and repaints.");
 		timer.unref?.();
 		return () => clearTimeout(timer);
 	},

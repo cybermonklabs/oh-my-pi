@@ -8,7 +8,7 @@
  */
 
 import * as fs from "node:fs";
-import type { FileHandle } from "node:fs/promises";
+import type { FileHandle } from "./fs-promises";
 import * as os from "node:os";
 import { Process, type ProcessTerminateOptions } from "@oh-my-pi/pi-natives";
 import type { Spawn, Subprocess } from "bun";

@@ -1,5 +1,5 @@
 import { Buffer } from "node:buffer";
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import { redactHeaders } from "./http-inspector";
 import { decodeRequestBodyBytes } from "./request-body";
 

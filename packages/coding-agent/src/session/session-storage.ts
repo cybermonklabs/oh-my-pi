@@ -1,5 +1,5 @@
 import * as fs from "node:fs";
-import * as fsp from "node:fs/promises";
+import * as fsp from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 import { FileLock as NativeFileLock } from "@oh-my-pi/pi-natives";
 import { isEexist, isEnotempty, isFsError, spillIdOfFileName } from "@oh-my-pi/pi-utils";

@@ -13,7 +13,7 @@
  *     the broker already has.
  *   - `status` — health-pings the configured remote broker.
  */
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as readline from "node:readline";

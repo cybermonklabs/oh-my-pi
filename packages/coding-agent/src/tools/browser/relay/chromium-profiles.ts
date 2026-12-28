@@ -2,7 +2,7 @@
  * Chromium browsers on this machine and their profiles, read from their user data directories without touching them:
  * where omp registers its native messaging host, and whether a profile already loads an omp install folder.
  */
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { chromiumExit, chromiumProcesses } from "@oh-my-pi/pi-natives";

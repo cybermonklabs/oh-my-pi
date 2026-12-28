@@ -1,4 +1,4 @@
-import * as fsp from "node:fs/promises";
+import * as fsp from "@oh-my-pi/pi-utils/fs-promises";
 import { createRequire } from "node:module";
 import * as path from "node:path";
 import {

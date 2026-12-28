@@ -21,7 +21,7 @@ import {
  * into the director's conversation exactly like an async `task` result, and
  * `vibe_wait` can block on the first settling turn with `hub`-wait semantics.
  */
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { logger, prompt, Snowflake, untilAborted } from "@oh-my-pi/pi-utils";

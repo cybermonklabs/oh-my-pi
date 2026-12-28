@@ -1,4 +1,4 @@
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import { clearSubmittedText } from "./helpers/draft";
 import { APP_NAME, errorMessage, formatAge } from "@oh-my-pi/pi-utils";
 import { formatKeyHint } from "../ui/keys/hints";

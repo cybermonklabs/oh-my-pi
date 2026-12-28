@@ -27,6 +27,7 @@ import {
 	untrack,
 } from "@oh-my-pi/pi-tui";
 import { formatDuration } from "@oh-my-pi/pi-utils";
+import { housekeeping } from "@oh-my-pi/pi-utils/host-work";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import "../styles/dock";
 import type { WorkingTerm } from "../styles/dock/working";
@@ -129,7 +130,10 @@ export function WorkingRow(props: WorkingRowProps): JSXNode {
 	const tick = signal(0);
 	const live = typeof spec.label === "function";
 	if (live || variant?.kind === "retry") {
-		const timer = setInterval(() => tick.set(tick.peek() + 1), live ? LIVE_LABEL_MS : NATIVE_TICK_MS);
+		const timer = housekeeping(
+			setInterval(() => tick.set(tick.peek() + 1), live ? LIVE_LABEL_MS : NATIVE_TICK_MS),
+			"Only repaints the working status label and retry countdown.",
+		);
 		timer.unref?.();
 		onCleanup(() => clearInterval(timer));
 	}

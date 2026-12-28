@@ -1,6 +1,6 @@
 /** Built-in push-mode uploader composition and command uploader support. */
 
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { directoryIsEnterableSync, getProjectDir, logger } from "@oh-my-pi/pi-utils";

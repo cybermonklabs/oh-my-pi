@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 import type * as Zlib from "node:zlib";
 import { Shell } from "@oh-my-pi/pi-natives";

@@ -1,4 +1,4 @@
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 
 export async function listFiles(rootDir: string, subPath = ""): Promise<string[]> {

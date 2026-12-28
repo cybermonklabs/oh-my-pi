@@ -10,7 +10,7 @@
  * deliberately runs no diff or keyword check of its own.
  */
 import { randomUUID } from "node:crypto";
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 import { getProjectDir, prompt, sanitizeText } from "@oh-my-pi/pi-utils";
 import { createProgressReporter } from "../cli/progress-reporter";

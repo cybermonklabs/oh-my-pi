@@ -953,14 +953,32 @@ export interface WithdrawQueuedResult {
 }
 
 /**
- * Work that keeps a session busy. The session that owns the async job manager (the top-level session) counts the
- * running jobs (`backgroundJobs`) and pending job-result deliveries (part of `turnRunning`) of every agent on that
- * manager, its subagents' included; any other session counts only its own.
+ * Work that keeps a session busy, and when it next starts work on its own. The session that owns the async job manager
+ * (the top-level session) reports its whole actor: the running jobs and pending job-result deliveries of every agent on
+ * that manager, and the work of every live session and timer on its thread, a session's teardown included. Each live
+ * subagent worker thread counts as one background job until the thread stops, whatever its sessions do. Any other
+ * session counts only its own.
  */
 export interface PendingWork {
+	/**
+	 * Work runs now: a turn or its tail, a job result waiting for its turn, a compaction, a side turn, an advisor review,
+	 * a user command, a timer callback, a model request in flight, a transcript reset, a session's teardown.
+	 * The top-level session stays busy if a work source is unreadable.
+	 */
 	turnRunning: boolean;
+	/**
+	 * Running background jobs, live subagent worker threads, and live project services. The top-level session reads
+	 * the live project service count from the daemon's own store.
+	 * Each other session counts services it owns or holds on its lease.
+	 */
 	backgroundJobs: number;
+	/**
+	 * Earliest known deadline for scheduled work (ISO 8601), or null. For the job-manager owner this
+	 * includes raw timers anywhere in the actor as well as managed timers, scheduled prompts, and retries.
+	 */
 	earliestWakeup: string | null;
+	/** Reasons the top-level session could not read all sources. When present, the session is busy. */
+	unknown?: string[];
 }
 
 export interface ExtensionContext {
@@ -979,7 +997,7 @@ export interface ExtensionContext {
 	 * does. Returns false when this session owns no running job by that id, or no session owns the context.
 	 */
 	cancelAsyncJob(id: string): boolean;
-	/** Live work and the next managed timer deadline (ISO 8601), if any; {@link PendingWork} says whose jobs count. */
+	/** Live work and the next scheduled deadline, if any. See {@link PendingWork} for whose work counts. */
 	pendingWork(): PendingWork;
 	/** Hand a running tool call in this session to the job manager. Returns the job ID on acceptance. */
 	backgroundToolCall(toolCallId: string): string | undefined;
@@ -1133,6 +1151,8 @@ export interface ExtensionContext {
 	setTimeout(callback: (...args: unknown[]) => void, ms?: number, ...args: unknown[]): Timer;
 	/** Clear a timer scheduled via {@link setInterval} or {@link setTimeout}. */
 	clearTimer(timer: Timer): void;
+	/** Exclude a raw timer or in-process cron job used for housekeeping. Provide a nonempty reason. */
+	housekeeping<T extends Timer | Bun.CronJob>(handle: T, reason: string): T;
 	/**
 	 * Attach trusted, extension-authored instructions to the next provider
 	 * request with developer/system priority where supported. Present only while

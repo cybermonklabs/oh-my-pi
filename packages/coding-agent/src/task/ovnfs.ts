@@ -30,7 +30,7 @@
  * const open = ovnfsWorkspace("/work/ovnfs/bin/ovnfs", parentSessionId);
  * const workspace = await open(repoRoot, "AuthRefactor"); // workspace.dir: /work/.tree/agents/omp-authrefactor-1a2b3c
  */
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 import { logger } from "@oh-my-pi/pi-utils";
 import { callOvnfs, checkoutStem, type NewReply, newCheckout, removeCheckout } from "../ovnfs/checkouts";

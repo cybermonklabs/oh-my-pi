@@ -9,7 +9,7 @@
  * the headings of the lines it shows (`grep`'s `# dir/` and `## file`). Their short results pass whole, but for runs
  * of lines already seen that pay for their marker.
  */
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 import { Tokenizer } from "@oh-my-pi/pi-agent-core";
 import { countNewlines, spillUrl } from "@oh-my-pi/pi-utils";

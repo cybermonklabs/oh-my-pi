@@ -1,4 +1,4 @@
-import * as net from "node:net";
+import * as net from "@oh-my-pi/pi-utils/net";
 import * as tls from "node:tls";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { AbortError } from "../error/abort";

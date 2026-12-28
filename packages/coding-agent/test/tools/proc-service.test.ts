@@ -52,6 +52,7 @@ function stubClient(request: (operation: DaemonOp, signal?: AbortSignal) => Prom
 		onCompletion: () => () => {},
 		onNotify: () => () => {},
 		onReconnect: () => () => {},
+		onUnit: () => () => {},
 		close() {},
 		request,
 	} as unknown as DaemonClient;

@@ -24,6 +24,7 @@
 import { createHash } from "node:crypto";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { VERSION } from "@oh-my-pi/pi-utils/dirs";
+import { PendingRequestMap } from "@oh-my-pi/pi-utils/host-work";
 import { type CollabHostSnapshot, listCollabHosts, resolveCollabHostLink } from "../../../collab/registry";
 import { BROWSER_PAGE_PROTOCOL_TIMEOUT_MS } from "../launch";
 import { redactUrlForLog } from "../../../utils/redact-url";
@@ -843,14 +844,14 @@ export class RelayBridge {
 	 * refused retry leaves the entry for the next hello.
 	 */
 	#closeOnHello = new Map<string, CloseIntent>();
-	#pendingRpc = new Map<
+	#pendingRpc = new PendingRequestMap<
 		string,
 		{
 			resolve: (value: unknown) => void;
 			reject: (err: Error) => void;
 			timer: NodeJS.Timeout;
 		}
-	>();
+	>("browser extension replies");
 	/**
 	 * Timed-out RPCs whose late success still needs undoing (a tab Chrome created after omp gave up), by
 	 * `instance:id`.

@@ -2,7 +2,7 @@
  * Count a file or text through every embedded offline tokenizer and print a
  * per-encoding stats table (see `crates/natives/src/utok`).
  */
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 import * as natives from "@oh-my-pi/pi-natives";
 import { formatBytes, pluralize } from "@oh-my-pi/pi-utils";

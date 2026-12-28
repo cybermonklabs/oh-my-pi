@@ -16,7 +16,7 @@
  * ```
  */
 
-import * as fs from "node:fs/promises";
+import * as fs from "./fs-promises";
 
 export interface FsError extends Error {
 	code: string;

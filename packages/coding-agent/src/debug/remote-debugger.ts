@@ -15,7 +15,7 @@
  */
 
 import { startRemoteDebugger } from "bun:jsc";
-import * as net from "node:net";
+import * as net from "@oh-my-pi/pi-utils/net";
 
 const DEFAULT_HOST = "127.0.0.1";
 /** How long to keep probing for the inspector socket before giving up. */

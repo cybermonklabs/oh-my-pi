@@ -1,5 +1,5 @@
 import type * as nodeFs from "node:fs";
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 import {
 	type AssistantMessage,

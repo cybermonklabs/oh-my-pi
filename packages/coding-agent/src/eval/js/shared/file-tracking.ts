@@ -19,7 +19,7 @@
  * builtins (`echo > f`, `rm`), and writes from other programs unless they report over the touch channel,
  * as ovnfs does.
  */
-import type * as ChildProcess from "node:child_process";
+import childProcess from "@oh-my-pi/pi-utils/child-process";
 import * as path from "node:path";
 import { TOUCH_ID_ENV, TOUCH_SOCK_ENV, TOUCH_SYNC_ENV, TOUCH_TRACKER, touchHookEnv } from "../../touch-hook/env";
 import type { RunTouchLog } from "../worker-protocol";
@@ -31,9 +31,6 @@ interface Tracker {
 }
 
 type Env = Record<string, string | undefined>;
-
-/** The module object `require` returns: the one whose functions can be replaced. */
-const childProcess: typeof ChildProcess = require("node:child_process");
 
 let tracker: Tracker | undefined;
 /** The running cell's touch log; set by {@link trackRun}. */

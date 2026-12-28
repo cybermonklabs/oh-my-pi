@@ -11,7 +11,7 @@
  */
 
 import * as crypto from "node:crypto";
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { directoryExists, directoryIsMissing, pathIsWithin } from "@oh-my-pi/pi-utils";

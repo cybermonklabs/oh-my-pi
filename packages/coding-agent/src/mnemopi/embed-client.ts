@@ -9,6 +9,7 @@
 import * as path from "node:path";
 import { isFastembedModelCached } from "@oh-my-pi/pi-mnemopi/core/fastembed-model-cache";
 import { $env, getFastembedCacheDir, logger, withTimeout } from "@oh-my-pi/pi-utils";
+import { holdHostWork } from "@oh-my-pi/pi-utils/host-work";
 import {
 	INFER_CONNECTION_CLOSED,
 	INFER_EMBED_INIT_TIMEOUT_MS,
@@ -105,6 +106,7 @@ export class MnemopiEmbedClient {
 		// keyword-only memory instead of waiting forever on a turn or on shutdown.
 		timeoutMs: number = INFER_EMBED_INIT_TIMEOUT_MS,
 	): Promise<string | undefined> {
+		using _work = { [Symbol.dispose]: holdHostWork("embedding model load") };
 		const id = String(++this.#nextRequestId);
 		const { promise, resolve } = Promise.withResolvers<string | undefined>();
 		let key: string;
@@ -138,6 +140,7 @@ export class MnemopiEmbedClient {
 		texts: string[],
 		batchSize: number | undefined,
 	): Promise<number[][]> {
+		using _work = { [Symbol.dispose]: holdHostWork("embedding request") };
 		const { key, connection } = this.#ensureConnection(model, cacheDir);
 		const id = String(++this.#nextRequestId);
 		const { promise, resolve } = Promise.withResolvers<number[][] | Error>();

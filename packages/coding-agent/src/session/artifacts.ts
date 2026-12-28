@@ -4,7 +4,7 @@
  * Spill `N` is the file `<N>.log` at the session's `local://` root, read back as
  * `local://<N>.log` (see `spillUrl` in `@oh-my-pi/pi-utils`).
  */
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 import { isEexist, logger, spillFileName, spillIdOfFileName, toError } from "@oh-my-pi/pi-utils";
 import { replaceFileAtomically } from "../utils/atomic-file";

@@ -3,7 +3,7 @@
  * rendering a registered marker block (or one side of it) with its original
  * file line numbers, and splicing replacement content over registered blocks.
  */
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import { type ConflictEntry, renderConflictRegion } from "./conflict-region";
 import { PREVIEW_LIMITS } from "../utils/render-utils";
 import { ToolError, throwIfAborted } from "./tool-errors";

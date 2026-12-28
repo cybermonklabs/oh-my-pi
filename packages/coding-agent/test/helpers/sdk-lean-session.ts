@@ -72,6 +72,12 @@ export class LeanSessionKit {
 		return (await this.create(options)).session;
 	}
 
+	async startAfterModelDiscovery(options: Partial<CreateAgentSessionOptions> = {}): Promise<AgentSession> {
+		const { session, startBackgroundModelDiscovery } = await this.create(options);
+		await startBackgroundModelDiscovery?.();
+		return session;
+	}
+
 	async disposeSessions(): Promise<void> {
 		for (const session of this.sessions.splice(0).reverse()) {
 			if (!session.isDisposed) await session.dispose();

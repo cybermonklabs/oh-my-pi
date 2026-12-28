@@ -1,8 +1,8 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { isAscii, isUtf8 } from "node:buffer";
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
-import { setImmediate } from "node:timers/promises";
+import { yieldToEventLoop } from "@oh-my-pi/pi-utils/async";
 import {
 	ConcatSink,
 	getBlobsDir,
@@ -1048,7 +1048,7 @@ export async function visitEntriesFromFileStream(
 		}
 		bytesSinceYield = 0;
 		entriesSinceYield = 0;
-		await setImmediate();
+		await yieldToEventLoop();
 	};
 
 	const visitParsed = async (entries: Iterable<FileEntry>): Promise<void> => {

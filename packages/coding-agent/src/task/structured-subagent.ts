@@ -4,7 +4,7 @@
  * The two public frontends deliberately retain their presentation concerns, but
  * every decision that affects what a child may run lives here.
  */
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as os from "node:os";
 import path from "node:path";
 import { isEnoent, once, prompt, Snowflake } from "@oh-my-pi/pi-utils";

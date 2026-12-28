@@ -6,7 +6,9 @@
  */
 import { afterEach, expect, it, spyOn } from "bun:test";
 import * as daemonClientModule from "../src/daemon/client";
+import { InferConnection } from "../src/daemon/modules/infer";
 import { MnemopiEmbedClient } from "../src/mnemopi/embed-client";
+import { LeanSessionKit } from "./helpers/sdk-lean-session";
 
 const stalls: Array<{ mockRestore(): void }> = [];
 
@@ -41,4 +43,25 @@ it("retries a timed-out model load on a fresh daemon connection instead of the w
 	} finally {
 		await client.terminate();
 	}
+});
+
+it("counts an embedding request until its tunnel closes", async () => {
+	await using kit = new LeanSessionKit("@pi-embed-work-", { keys: ["openai"] });
+	const owner = await kit.startAfterModelDiscovery();
+	await kit.disposeSessions();
+	const idle = { turnRunning: false, backgroundJobs: 0, earliestWakeup: null };
+	expect(owner.pendingWork()).toEqual(idle);
+	const sent = spyOn(InferConnection.prototype, "send").mockImplementation(() => {});
+	const client = new MnemopiEmbedClient();
+	const request = client.embed("fast-bge-base-en-v1.5", kit.dir.path(), ["fixture"], undefined);
+	const settled = request.catch(error => error);
+	try {
+		expect(sent).toHaveBeenCalledWith(expect.objectContaining({ type: "embed", texts: ["fixture"] }));
+		expect(owner.pendingWork()).toMatchObject({ turnRunning: true });
+	} finally {
+		await client.terminate();
+		sent.mockRestore();
+		expect(await settled).toEqual(new Error("mnemopi embed client terminated"));
+	}
+	expect(owner.pendingWork()).toEqual(idle);
 });

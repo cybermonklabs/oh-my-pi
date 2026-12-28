@@ -2,7 +2,7 @@
  * Extension loader - loads TypeScript extension modules using native Bun import.
  */
 import type * as fs1 from "node:fs";
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import * as zod from "@oh-my-pi/omptype/zod";
@@ -28,6 +28,7 @@ import type { ExecOptions } from "../../exec/exec";
 import { execCommand } from "../../exec/exec";
 import { getCodingAgentApi } from "../host-api";
 import type { SendUserMessageOptions } from "../../session/agent-session";
+import { runActorOperation } from "../../session/actor-work";
 import {
 	type CarryRule,
 	type CarryRuleOptions,
@@ -626,7 +627,7 @@ async function runExtensionFactory(
 	const providerRegistrationCheckpoint = [...runtime.pendingProviderRegistrations];
 
 	try {
-		await factory(api);
+		await runActorOperation(() => Promise.try(() => factory(api)));
 	} catch (error) {
 		runtime.pendingProviderRegistrations.splice(
 			0,
@@ -648,7 +649,9 @@ export async function importExtensionModule(
 	const { path: extensionPath, scope } = toExtensionPathEntry(input);
 	const resolvedPath = resolvePath(extensionPath, cwd);
 	try {
-		const { namespace, entrySource } = await withHostGuard(() => loadLegacyPiModuleWithSource(resolvedPath));
+		const { namespace, entrySource } = await runActorOperation(() =>
+			withHostGuard(() => loadLegacyPiModuleWithSource(resolvedPath)),
+		);
 		const module = namespace as LoadedExtensionModule;
 		const factory = getExtensionFactory(module);
 

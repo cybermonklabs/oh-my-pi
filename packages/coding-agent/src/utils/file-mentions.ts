@@ -5,7 +5,7 @@
  * we automatically inject the file contents as a FileMentionMessage
  * so the agent doesn't need to read them manually.
  */
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import path from "node:path";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import type { EditStore } from "@oh-my-pi/pi-natives";

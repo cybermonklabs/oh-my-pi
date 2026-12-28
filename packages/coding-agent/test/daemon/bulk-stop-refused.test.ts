@@ -1,7 +1,7 @@
 import { expect, it, mock, spyOn } from "bun:test";
-import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Process, ProcessStatus } from "@oh-my-pi/pi-natives";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import type { DaemonModule } from "../../src/daemon/module";
 import { daemonDbPath, unitLogDir } from "../../src/daemon/paths";
 import { GLOBAL_SCOPE, type UnitPolicy, type UnitSnapshot } from "../../src/daemon/protocol";

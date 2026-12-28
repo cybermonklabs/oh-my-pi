@@ -15,7 +15,7 @@
  * Project-level config is deliberately ignored: `omp update` modifies a global
  * install, and the working directory it runs from is incidental.
  */
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { isEnoent, isRecord } from "@oh-my-pi/pi-utils";

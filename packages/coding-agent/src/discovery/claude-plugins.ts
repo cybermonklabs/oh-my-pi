@@ -6,7 +6,7 @@
  * or passed via `--plugin-dir`.
  * Priority: 70 (below claude.ts at 80, so project overrides in .claude/ take precedence)
  */
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 import { isRecord, logger, pathIsWithinLexical } from "@oh-my-pi/pi-utils";
 import { registerProvider } from "../capability";

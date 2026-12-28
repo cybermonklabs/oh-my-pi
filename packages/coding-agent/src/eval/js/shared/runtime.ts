@@ -230,7 +230,7 @@ export class JsRuntime {
 	/**
 	 * Capture the current values of every owned global back into this owner's
 	 * global stack. A cell may rebind a reserved injected global (e.g.
-	 * `var fs = await import("node:fs/promises")`); without this, the next
+	 * `var fs = await import("@oh-my-pi/pi-utils/fs-promises")`); without this, the next
 	 * `activateGlobalOwner` would restore the install-time value and silently
 	 * clobber the reassignment. Called after each run so bindings persist across
 	 * cells like the eval persistence contract promises.

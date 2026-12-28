@@ -1,5 +1,6 @@
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import { isEnoent, logger, ptree } from "@oh-my-pi/pi-utils";
+import { PendingRequestMap } from "@oh-my-pi/pi-utils/host-work";
 import { NON_INTERACTIVE_ENV } from "../exec/non-interactive-env";
 import { encodeMessageFrame, MessageFramer, MessageFramingError } from "../jsonrpc/message-framing";
 import { ToolAbortError } from "../tools/tool-errors";
@@ -66,7 +67,7 @@ export class DapClient {
 	/** Optional socket to close on dispose (socket mode only). */
 	readonly #socket?: { end(): void };
 	#requestSeq = 0;
-	#pendingRequests = new Map<number, DapPendingRequest>();
+	readonly #pendingRequests = new PendingRequestMap<number, DapPendingRequest>("debug adapter replies");
 	#isReading = false;
 	#disposed = false;
 	#lastActivity = Date.now();

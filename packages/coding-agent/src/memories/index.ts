@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { errorDisplayText } from "@oh-my-pi/pi-ai/error";
 import { AsyncLocalStorage } from "node:async_hooks";
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 import { type AgentMessage, agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import {

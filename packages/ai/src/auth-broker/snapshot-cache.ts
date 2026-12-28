@@ -6,7 +6,7 @@
  * still the trust boundary; a process that can read both the token and this file
  * can decrypt the snapshot.
  */
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 import { asStrictBytes, isEnoent, logger, postmortem } from "@oh-my-pi/pi-utils";
 import type { SnapshotResponse } from "./types";

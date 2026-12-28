@@ -10,6 +10,7 @@
  */
 import * as tty from "node:tty";
 import { logger } from "@oh-my-pi/pi-utils";
+import { housekeeping } from "@oh-my-pi/pi-utils/host-work";
 import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
 import { guardTerminalOutput, releaseTerminalOutput, terminalOutputFd } from "@oh-my-pi/pi-utils/terminal-output-guard";
 import { TSP_APC_ID } from "@oh-my-pi/pi-wire";
@@ -250,7 +251,10 @@ export function createTerminalDriver(
 			return;
 		}
 		if (watchdog.armed && !stallPoll) {
-			stallPoll = setInterval(() => sampleStall(stream!.pending()), STALL_POLL_MS);
+			stallPoll = housekeeping(
+				setInterval(() => sampleStall(stream!.pending()), STALL_POLL_MS),
+				"Only watches the terminal output buffer for a disconnected display.",
+			);
 			stallPoll.unref?.();
 		} else if (!watchdog.armed && stallPoll) {
 			stopStallPoll();
@@ -591,7 +595,10 @@ export function createTerminalDriver(
 					kittyReady.set(true);
 					resolve();
 				};
-				const timer = setTimeout(finish, GHOSTTY_IMAGE_DELAY_MS);
+				const timer = housekeeping(
+					setTimeout(finish, GHOSTTY_IMAGE_DELAY_MS),
+					"Only delays image display while the terminal enables its image protocol.",
+				);
 				cancelKittyHold = finish;
 				kittyReady.set(false);
 			}

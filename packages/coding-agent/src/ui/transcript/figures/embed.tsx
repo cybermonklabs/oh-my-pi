@@ -12,7 +12,7 @@
  *
  * Terminal look: `src/ui/styles/figures/figure.ts` (`omp.embed`).
  */
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 import {
 	computed,

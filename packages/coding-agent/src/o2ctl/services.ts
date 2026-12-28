@@ -1,5 +1,5 @@
 /** `o2ctl services`: project service management from the embedded shell. */
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import type { ShellCommandRequest, ShellCommandResult } from "@oh-my-pi/pi-natives";
 import { isEnoent } from "@oh-my-pi/pi-utils";
 import type { ToolSession } from "../tools";

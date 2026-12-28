@@ -28,7 +28,7 @@
  */
 import type { BigIntStats } from "node:fs";
 import * as fsSync from "node:fs";
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import { pipeline } from "node:stream/promises";
 import { createGzip } from "node:zlib";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";

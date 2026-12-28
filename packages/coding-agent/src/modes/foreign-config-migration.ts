@@ -13,7 +13,7 @@
  * const tools = await pendingForeignConfigMigration([settings.getGlobalSettings(), settings.getProjectSettings()]);
  * if (tools.length > 0) await offerForeignConfigMigration(mode, tools);
  */
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import {

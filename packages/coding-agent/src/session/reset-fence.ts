@@ -4,7 +4,7 @@
  * beside the agent database and leave a marker in it, so another process on
  * that database neither spends while an attempt is in flight nor right after one.
  */
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 import { getAgentDbPath, isEnoent, logger, withFileLock } from "@oh-my-pi/pi-utils";
 import type { ResetCreditAccountStatus, ResetCreditRedeemOutcome, ResetCreditTarget } from "./auth-storage";

@@ -28,6 +28,7 @@
  */
 import { logger } from "@oh-my-pi/pi-utils";
 import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
+import { housekeeping } from "@oh-my-pi/pi-utils/host-work";
 import type {
 	FramePlan,
 	HistoryRowMark,
@@ -904,7 +905,10 @@ export class TermBackend {
 		if (this.#frame !== undefined && dueAtMs >= this.#frameDueAtMs) return;
 		clearTimeout(this.#frame);
 		this.#frameDueAtMs = dueAtMs;
-		this.#frame = setTimeout(() => this.renderNow(), Math.max(0, dueAtMs - now));
+		this.#frame = housekeeping(
+			setTimeout(() => this.renderNow(), Math.max(0, dueAtMs - now)),
+			"Only repaints a terminal frame.",
+		);
 	}
 
 	#renderDelayMs(now: number): number {
@@ -1011,7 +1015,7 @@ export class TermBackend {
 			clearTimeout(this.#tick);
 		}
 		this.#tickDelay = delay;
-		this.#tick = setTimeout(this.#onTick, delay);
+		this.#tick = housekeeping(setTimeout(this.#onTick, delay), "Only advances the terminal animation clock.");
 	}
 
 	readonly #onTick = (): void => {
@@ -1022,7 +1026,7 @@ export class TermBackend {
 			const wait = this.#lastFrame + interval - performance.now();
 			if (wait > 0) {
 				this.#tickDelay = wait;
-				this.#tick = setTimeout(this.#onTick, wait);
+				this.#tick = housekeeping(setTimeout(this.#onTick, wait), "Only re-arms a terminal animation tick.");
 				return;
 			}
 		}

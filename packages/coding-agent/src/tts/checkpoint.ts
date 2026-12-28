@@ -4,7 +4,7 @@
  * TTS worker installs on first load; `omp setup speech` drives the same path
  * through the worker's `download` request.
  */
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 import { getTinyModelsCacheDir, logger } from "@oh-my-pi/pi-utils";
 import { installPinnedHubFiles, type PinnedHubFileProgress } from "../downloads/pinned-hub-files";

@@ -4,7 +4,7 @@
  * omp credential store remains the durable owner of exported OAuth grants.
  */
 import { createHash, randomUUID } from "node:crypto";
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 import { withFileLock } from "@oh-my-pi/pi-utils";
 import { REMOTE_REFRESH_SENTINEL } from "../../auth/types";

@@ -5,7 +5,7 @@
  * certificate, drives Claude Code through a headless PTY/xterm, and returns the
  * first completed /v1/messages request/response exchange.
  */
-import * as net from "node:net";
+import * as net from "@oh-my-pi/pi-utils/net";
 import * as path from "node:path";
 import * as tls from "node:tls";
 import * as zlib from "node:zlib";

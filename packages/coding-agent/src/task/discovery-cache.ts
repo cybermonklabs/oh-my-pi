@@ -1,6 +1,6 @@
 import { deserialize, serialize } from "bun:jsc";
 import { type BigIntStats, constants } from "node:fs";
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 import { FrontmatterError, isRecord, logger } from "@oh-my-pi/pi-utils";
 import packageJson from "../../package.json" with { type: "json" };

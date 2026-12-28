@@ -9,7 +9,7 @@
  * `maxOpen` cap close unreferenced ones. Workers survive daemon re-execs and crashes and are
  * re-adopted in {@link disasmModule.restore}.
  */
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 import { ipcEndpoint } from "@oh-my-pi/pi-natives";
 import { acquireFileLock, errorMessage, type FileLockHandle, logger, tryAcquireFileLock } from "@oh-my-pi/pi-utils";

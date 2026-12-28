@@ -10,7 +10,7 @@
  *   `git://diff/unstaged` (index → working tree), `git://diff/<base>` (merge base with `<base>` → HEAD).
  * - `git://<rev>` — friendly fallback resolving any revision as a commit.
  */
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 import type { VcsCommitDetails, VcsDiffOptions, VcsGitRepo, VcsHeadState, VcsNumstatEntry } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";

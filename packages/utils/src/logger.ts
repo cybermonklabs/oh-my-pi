@@ -21,6 +21,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { isPromise } from "node:util/types";
 import { getLogsDir, localDay } from "./dirs";
+import { housekeeping } from "./host-work";
 import { RotatingFileSink } from "./logger/rotating-file";
 import { isPidAlive } from "./pid";
 import { sanitizeText } from "./sanitize-text";
@@ -282,13 +283,16 @@ const scheduledPruneDirs = new Set<string>();
 function schedulePruneStaleProcessLogs(dir: string): void {
 	if (scheduledPruneDirs.has(dir)) return;
 	scheduledPruneDirs.add(dir);
-	const immediate = setImmediate(async () => {
-		try {
-			await pruneStaleProcessLogs(dir);
-		} finally {
-			scheduledPruneDirs.delete(dir);
-		}
-	});
+	const immediate = housekeeping(
+		setImmediate(async () => {
+			try {
+				await pruneStaleProcessLogs(dir);
+			} finally {
+				scheduledPruneDirs.delete(dir);
+			}
+		}),
+		"Only starts retention for diagnostic log files.",
+	);
 	immediate.unref();
 }
 

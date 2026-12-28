@@ -14,7 +14,7 @@
  * @example
  * const reply = await callSocket<{ total: number }>(socket, "glob", { dir, pattern: "*.ts" }, signal);
  */
-import * as net from "node:net";
+import * as net from "@oh-my-pi/pi-utils/net";
 import { isRecord, untilAborted } from "@oh-my-pi/pi-utils";
 
 /** The ovnfs admin protocol generation this client speaks. */

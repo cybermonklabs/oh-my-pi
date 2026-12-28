@@ -10,7 +10,7 @@
  * requests are answered by SmolLM and ngram together (`blend.ts`). Engine
  * state that fails to load is wiped and rebuilt the same way.
  */
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 import type { Database } from "bun:sqlite";
 import { type PredictedWord, TextPredictor } from "@oh-my-pi/pi-natives";

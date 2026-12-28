@@ -6,7 +6,7 @@
  * marker listing every digest, so a warm start is one small read and any
  * change to the pinned set reads as not ready.
  */
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 import { isEnoent, logger, withFileLock } from "@oh-my-pi/pi-utils";
 import { sha256File } from "../utils/file-hash";

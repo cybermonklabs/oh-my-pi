@@ -1,5 +1,5 @@
 /** Per-user discovery for terminal clients; sidebar chats never publish an endpoint. */
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import * as path from "node:path";
 import { getBrowserRelayInstallRegistryFile } from "@oh-my-pi/pi-utils/dirs";
 import { getWslNetworkingMode } from "./wsl-networking";

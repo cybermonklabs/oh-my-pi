@@ -10,7 +10,7 @@
  * `Hash()` (OSCrypt's input) is the same concatenation without the device id and keyed with the seed as a plain
  * SHA-256 prefix; the digest is then encrypted with a key Chrome derives from the OS key store.
  */
-import * as fs from "node:fs/promises";
+import * as fs from "@oh-my-pi/pi-utils/fs-promises";
 import { brotliDecompressSync, gunzipSync, zstdDecompressSync } from "node:zlib";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { chromiumJson, type JsonValue } from "./canonical-json";
