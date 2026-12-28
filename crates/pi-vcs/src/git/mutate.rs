@@ -1057,29 +1057,88 @@ impl GitRepo {
 		Ok(hook_is_executable(&hook).then_some(hook))
 	}
 
-	/// Remove a linked worktree, returning false when dirty and not forced.
+	/// Remove a linked worktree of this repository, returning false when
+	/// dirty and not forced.
+	///
+	/// `path` names the checkout's root, spelled any way that leads there.
+	/// Anything else (a checkout another repository registered, this
+	/// repository's own checkout, a directory inside a linked worktree) is
+	/// refused, and nothing is deleted.
 	pub fn worktree_remove(&self, path: &Path, force: bool) -> Result<bool> {
 		let Some(linked) = Self::discover(path)? else {
 			return Ok(false);
 		};
+		// A symlink passed as the target leads to the checkout to delete:
+		// deleting the link would leave the checkout behind, its `.git` file
+		// naming a registration that is gone. As with `git worktree remove`,
+		// the link itself stays. Some Windows file systems (RAM disks among
+		// them) name no final path; there a path that is no link is the
+		// checkout as given.
+		let checkout = match fs::canonicalize(path) {
+			Ok(real) => real,
+			Err(_) if !fs::symlink_metadata(path)?.file_type().is_symlink() => path.to_path_buf(),
+			Err(err) => return Err(err.into()),
+		};
+		let admin = linked.info().git_dir.clone();
+		self.check_worktree_registration(path, &checkout, &admin)?;
 		if !force && tracked_worktree_dirty(&linked)? {
 			return Ok(false);
 		}
-		let admin = linked.info().git_dir.clone();
-		// Git writes the registration's path resolved: through no symlink,
-		// and on Windows with the long name of a directory `TEMP` may name
-		// short. So the two paths are compared resolved.
-		let resolve = |dir: &Path| fs::canonicalize(dir).unwrap_or_else(|_| normalize_path(dir));
-		let registered =
-			resolve(&admin).starts_with(resolve(&self.info().common_dir.join("worktrees")));
-		fs::remove_dir_all(path)?;
-		if registered {
-			// A `git worktree add` of this repository reads every
-			// registration and dies on one half deleted.
-			let _registration = pi_iso::lock_worktree_registrations(&self.info().common_dir);
-			fs::remove_dir_all(admin)?;
-		}
+		fs::remove_dir_all(&checkout)?;
+		// A `git worktree add` of this repository reads every registration
+		// and dies on one half deleted.
+		let _registration = pi_iso::lock_worktree_registrations(&self.info().common_dir);
+		fs::remove_dir_all(admin)?;
 		Ok(true)
+	}
+
+	/// Refuses the removal of `path` (resolved, `checkout`) unless `admin`,
+	/// the registration its `.git` file names, is one of this repository's
+	/// and names `checkout` back.
+	///
+	/// Both sides are compared by file identity. Git writes these paths
+	/// resolved, while this repository and the target may each be spelled
+	/// through a symlink, a short (8.3) name, another case, a `\\?\` prefix
+	/// or a share of the local drive, and no comparison of spellings matches
+	/// a share with its drive.
+	fn check_worktree_registration(&self, path: &Path, checkout: &Path, admin: &Path) -> Result<()> {
+		let registrations = self.info().common_dir.join("worktrees");
+		let ours = admin
+			.parent()
+			.is_some_and(|parent| pi_iso::same_file(parent, &registrations).unwrap_or(false));
+		if !ours {
+			return Err(Error::backend(
+				"git worktree remove",
+				format!(
+					"{} is not a linked worktree of this repository: its registration {} is not in {}",
+					path.display(),
+					admin.display(),
+					registrations.display()
+				),
+			));
+		}
+		// Git 2.48's `worktree.useRelativePaths` writes `gitdir` relative to
+		// the registration; the join keeps an absolute one as it is.
+		let back = fs::read_to_string(admin.join("gitdir")).map(|back| admin.join(back.trim_end()));
+		let names_checkout = back
+			.as_ref()
+			.is_ok_and(|back| pi_iso::same_file(back, &checkout.join(".git")).unwrap_or(false));
+		if !names_checkout {
+			return Err(Error::backend(
+				"git worktree remove",
+				format!(
+					"{} is not the root of a linked worktree of this repository: its registration {} \
+					 names {}",
+					path.display(),
+					admin.display(),
+					back.map_or_else(
+						|err| format!("no checkout ({err})"),
+						|back| back.display().to_string()
+					)
+				),
+			));
+		}
+		Ok(())
 	}
 
 	/// Prune linked-worktree administration entries whose back-reference
@@ -1266,9 +1325,11 @@ pub fn detach_git_dir(
 	let source_common =
 		fs::canonicalize(source_common_dir).unwrap_or_else(|_| normalize_path(source_common_dir));
 	let original = GitRepo::require(worktree_root)?;
-	let iso_common = fs::canonicalize(&original.info().common_dir)
-		.unwrap_or_else(|_| normalize_path(&original.info().common_dir));
-	if iso_common != source_common {
+	// By file identity: the copy's `.git` names the source as git wrote it,
+	// resolved and with the drive letter it was given, while the caller may
+	// spell the source through a share of that drive, which no resolved
+	// spelling matches.
+	if !pi_iso::same_file(&original.info().common_dir, source_common_dir).unwrap_or(false) {
 		return Ok(DetachGitDirResult::Independent);
 	}
 	let repo = original.gix()?;
@@ -3336,6 +3397,15 @@ fn copy_named_files(dir: &Path, prefix: &str) -> Result<Vec<(String, Vec<u8>)>> 
 	Ok(out)
 }
 
+/// The registration the worktree `.git` file `git_entry` names, when that
+/// registration names `git_entry` back: a `.git` file copied from another
+/// worktree names that worktree's registration, which is not this one's to
+/// delete.
+///
+/// The two are compared by file identity. Git writes `gitdir` resolved, or
+/// with `worktree.useRelativePaths` relative to the registration, while
+/// `git_entry` may be spelled through a symlink, a short (8.3) name or a share
+/// of the drive.
 fn registered_admin(git_entry: &Path) -> Result<Option<PathBuf>> {
 	let text = fs::read_to_string(git_entry)?;
 	let Some(raw) = text.trim().strip_prefix("gitdir:") else {
@@ -3348,10 +3418,8 @@ fn registered_admin(git_entry: &Path) -> Result<Option<PathBuf>> {
 			.join(raw.trim()),
 	);
 	let back = fs::read_to_string(admin.join("gitdir")).unwrap_or_default();
-	let real_back =
-		fs::canonicalize(back.trim()).unwrap_or_else(|_| normalize_path(Path::new(back.trim())));
-	let real_entry = fs::canonicalize(git_entry).unwrap_or_else(|_| normalize_path(git_entry));
-	Ok((real_back == real_entry).then_some(admin))
+	let names_entry = pi_iso::same_file(&admin.join(back.trim()), git_entry).unwrap_or(false);
+	Ok(names_entry.then_some(admin))
 }
 
 fn write_loose_ref(git_dir: &Path, name: &str, id: gix::hash::ObjectId) -> Result<()> {
