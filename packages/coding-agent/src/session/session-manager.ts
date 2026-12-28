@@ -12,6 +12,7 @@ import type {
 import {
 	directoryIsEnterable,
 	directoryIsMissing,
+	getAgentDir,
 	getBlobsDir,
 	getProjectDir,
 	getSessionsDir,
@@ -149,7 +150,13 @@ import {
 } from "./session-entries";
 import { currentRuntimeIdentity, type RuntimeIdentity } from "./runtime-identity";
 import type { SessionStorageChunk } from "./indexed-session-storage";
-import { claimRestoreLease, isArchivedSessionPath, restoreArchivedSession } from "./session-archive";
+import {
+	claimRestoreLease,
+	isArchivedSessionPath,
+	liveSessionPathForArchive,
+	restoreArchivedSession,
+	restoreIdentity,
+} from "./session-archive";
 import {
 	findMostRecentSessionWithContinuation,
 	findRecentSessionContinuation,
@@ -7583,6 +7590,13 @@ export class SessionManager {
 	 * journal this manager has, or the session belongs to a tree a live agent loop of this thread holds
 	 * ({@link #leaselessRefusal}). A journal this process created and left is refused too. The load checks again the
 	 * session it read, should another one have appeared at the path since this probe.
+	 *
+	 * A `gc --archive` copy (`.jsonl.gz`) is judged before the load restores it, since the restore moves files: it
+	 * publishes the transcript at its live path on disk and drops the gzip, and the load then reads the store at that
+	 * live path. Both the session the restore would publish ({@link restoreIdentity}) and the one the store holds at
+	 * the live path are judged here, so a switch refused for either leaves the archive and the sessions tree as they
+	 * were. An archive outside this agent's archive, or one whose session cannot be decided, is left to the restore,
+	 * which refuses it before it moves anything.
 	 */
 	async #setLeaselessSessionFile(
 		sessionFile: string,
@@ -7590,17 +7604,23 @@ export class SessionManager {
 		allowUnleasedResume: UnleasedResumeConsent | undefined,
 	): Promise<void> {
 		const key = await SessionManager.#sessionKey(sessionFile, this.#storage);
-		await SessionManager.#pendingAppends.get(path.resolve(key));
-		const sessionId = await readSessionHeaderId(key, this.#storage);
-		if (sessionId !== undefined && !this.#readsAgainItsJournal(sessionId, key)) {
-			const refusal = this.#leaselessRefusal(sessionId, key, allowUnleasedResume);
+		// The agent dir the restore resolves the archive against (`restoreArchivedSession`).
+		const live = isArchivedSessionPath(key) ? liveSessionPathForArchive(key, getAgentDir()) : undefined;
+		const probedFile = live ?? key;
+		await SessionManager.#pendingAppends.get(path.resolve(probedFile));
+		const sessionId = await readSessionHeaderId(probedFile, this.#storage);
+		const restored = live === undefined ? undefined : await restoreIdentity(key, live);
+		const publishedId = typeof restored === "string" ? restored : undefined;
+		for (const id of new Set([sessionId, publishedId])) {
+			if (id === undefined || this.#readsAgainItsJournal(id, probedFile)) continue;
+			const refusal = this.#leaselessRefusal(id, probedFile, allowUnleasedResume);
 			if (refusal) throw refusal;
 		}
 		await this.#setSessionFile(key, {
 			switched,
 			allowUnleasedResume,
 			entryPoint: true,
-			leaselessSwitch: { probedId: sessionId },
+			leaselessSwitch: { probedId: sessionId ?? publishedId },
 		});
 	}
 
