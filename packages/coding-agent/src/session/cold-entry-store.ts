@@ -2,8 +2,9 @@
  * The store of cold entries' records (see `cold-entries.ts`): a temporary
  * file the account owns alone, or zstd-compressed blocks in memory, with the
  * records read back parsed and frozen through a small cache, and the pacing of
- * full collections that record reads and a load's writes share.
+ * the collections that record reads and a load's writes share.
  */
+import * as jsc from "bun:jsc";
 import * as fs from "node:fs";
 import { logger } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
@@ -33,7 +34,7 @@ const CACHE_BYTES = 16 * 1024 * 1024;
  */
 const WRITE_BATCH_BYTES = 1024 * 1024;
 /**
- * Record bytes read back, or written by a load, between two full collections.
+ * Record bytes read back, or written by a load, between two paced collections.
  * One synchronous loop over many cold entries (an extension reading every
  * message's content at a session start) would otherwise pile up the parse
  * garbage of every record it reads before the engine collects any of it, and
@@ -43,15 +44,44 @@ const WRITE_BATCH_BYTES = 1024 * 1024;
  * about two; 32 and 64 MiB peaked higher.
  */
 const COLLECT_AFTER_RECORD_BYTES = 16 * 1024 * 1024;
+/**
+ * A full collection waits until the records read since the last one reach the heap in use after it, divided by this,
+ * and at least {@link COLLECT_AFTER_RECORD_BYTES}; the paced collections between are eden collections. A full
+ * collection marks the whole live heap: with 1.3 GiB live it took about 330 ms, an eden one 8-16 ms. At one full
+ * collection per 16 MiB, a resume-record build that read 3.9 GB of records in a session holding about 3 GiB spent more
+ * than half of a 127 s block in them. Measured on the 344 MiB transcript above: eden collections alone peaked at about
+ * 830 MiB, this pacing at about 610 MiB, as full ones did; with 1.3 GiB live besides, the load and loop took about 4 s
+ * this way against 18 s with a full collection every 16 MiB.
+ */
+const FULL_COLLECTION_HEAP_DIVISOR = 4;
 /** Record bytes counted since the last collection the pacing ran, across stores. */
 let recordBytesSinceCollection = 0;
+/** Record bytes counted since the last full collection the pacing ran. */
+let recordBytesSinceFullCollection = 0;
+/** Record bytes after which the pacing runs its next full collection ({@link FULL_COLLECTION_HEAP_DIVISOR}). */
+let fullCollectionAfterBytes = COLLECT_AFTER_RECORD_BYTES;
 
-/** Count `bytes` of records; past {@link COLLECT_AFTER_RECORD_BYTES}, run a full collection and count again. */
+/**
+ * Count `bytes` of records; past {@link COLLECT_AFTER_RECORD_BYTES}, collect and count again: a full collection once
+ * the bytes since the last full one reach {@link fullCollectionAfterBytes}, else an eden collection, which takes the
+ * young garbage a record read leaves at a cost that follows that garbage rather than the live heap. The eden
+ * collection is asked for by name: `Bun.gc(false)` lets the engine choose the scope, and it may choose a full one.
+ */
 export function paceCollection(bytes: number): void {
 	recordBytesSinceCollection += bytes;
+	recordBytesSinceFullCollection += bytes;
 	if (recordBytesSinceCollection < COLLECT_AFTER_RECORD_BYTES) return;
 	recordBytesSinceCollection = 0;
+	if (recordBytesSinceFullCollection < fullCollectionAfterBytes) {
+		jsc.edenGC();
+		return;
+	}
+	recordBytesSinceFullCollection = 0;
 	Bun.gc(true);
+	fullCollectionAfterBytes = Math.max(
+		COLLECT_AFTER_RECORD_BYTES,
+		process.memoryUsage().heapUsed / FULL_COLLECTION_HEAP_DIVISOR,
+	);
 }
 
 /** Where one entry's record lives, read from the entry's hidden slots. */
