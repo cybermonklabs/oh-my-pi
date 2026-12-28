@@ -3,6 +3,13 @@ import { ensureSqliteOfdLocks } from "@oh-my-pi/pi-natives/sqlite-locks";
 
 export type { SQLQueryBindings, Statement } from "bun:sqlite";
 
+export class SqliteLockProtectionError extends Error {}
+
+/** Protect a Bun SQL SQLite connection before its constructor can open the file. */
+export function requireSqliteLocksForDsn(dsn: string): void {
+	if (dsn === ":memory:" || /^(?:sqlite|file):/i.test(dsn)) requireSqliteLocks("session storage");
+}
+
 function requireSqliteLocks(filename: string): void {
 	if (process.platform !== "linux") return;
 	let cause: unknown;
@@ -11,7 +18,7 @@ function requireSqliteLocks(filename: string): void {
 	} catch (error) {
 		cause = error;
 	}
-	throw new Error(
+	throw new SqliteLockProtectionError(
 		`Cannot open SQLite database "${filename}": open-file-description lock protection is unavailable. Use a supported Bun build and rebuild the Oh My Pi native addon.`,
 		{ cause },
 	);
