@@ -5729,7 +5729,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		}
 		const built = await Promise.all(advisorToolBuilds);
 		// The last await before the constructor: a write left open across its synchronous reads idles past the store's cap.
-		await sessionManager.flush().catch(() => undefined);
+		await sessionManager.settleOwnWrites();
 		// Wrapped like every registry tool: `ExtensionToolWrapper` is where the
 		// approval mode, per-tool `tools.approval.<tool>` policies and
 		// `autoApprove` are enforced. The advisor's loop and its Cursor exec

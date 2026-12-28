@@ -3868,7 +3868,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#usagePreflightReadyForNextModelCall = false;
 			this.#usagePreflightReadyModel = undefined;
 		};
-		this.agent.beforeRunLoop = () => this.#flushBeforeAgentStartRecall();
+		this.agent.beforeRunLoop = () => this.#settleWritesBeforeAgentStartRecall();
 		// Past the point where a storage makes turns wait on its queued transcript appends, each model request
 		// waits until it admits more: a backend that falls behind slows the turn, and the loop's abort signal ends
 		// the wait.
@@ -8989,14 +8989,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * The agent's `beforeRunLoop`: settles the store's queued writes before a run whose `agent_start` Mnemopi lookup
-	 * folds the whole transcript in one synchronous step ({@link MnemopiSessionState.agentStartRecallFoldDue}), as a
-	 * write transaction open across that fold idles past the store's cap and the server ends it. Undefined, with nothing
-	 * to wait for, for any other run. A failed flush stays with the write path, which latched it.
+	 * The agent's `beforeRunLoop`: settles this session's writes before a run whose `agent_start` Mnemopi lookup folds
+	 * the whole transcript in one synchronous step ({@link MnemopiSessionState.agentStartRecallFoldDue}), as a write
+	 * transaction open across that fold idles past the store's cap and the server ends it. Undefined, with nothing to
+	 * wait for, for any other run.
 	 */
-	#flushBeforeAgentStartRecall(): Promise<void> | undefined {
+	#settleWritesBeforeAgentStartRecall(): Promise<void> | undefined {
 		if (!this.getMnemopiSessionState()?.agentStartRecallFoldDue()) return undefined;
-		return this.sessionManager.flush().catch(() => undefined);
+		return this.sessionManager.settleOwnWrites();
 	}
 
 	/**
@@ -9011,14 +9011,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * when the entry lapsed since they were written (the request writes the whole prompt anyway), and what came due by
 	 * its time goes out at the run's next request (`onlyIfLapsed`).
 	 *
-	 * The lapse check can fold every entry in one synchronous step, so the writes queued before it are flushed first:
-	 * a write transaction left open across that fold can pass the store's idle cap. A failed flush stays with the
-	 * write path, which reports it. A newer prompt that supersedes this one during the flush releases nothing here.
+	 * The lapse check can fold every entry in one synchronous step, so this session's writes settle first: a write
+	 * transaction left open across that fold can pass the store's idle cap. A newer prompt that supersedes this one
+	 * during that wait releases nothing here.
 	 */
 	async #releaseWithheldPromptChangesIfDue(onlyIfLapsed = false): Promise<void> {
 		if (!this.#tools.keepsStoredPromptBytes) return;
 		const generation = this.#promptGeneration;
-		await this.sessionManager.flush().catch(() => undefined);
+		await this.sessionManager.settleOwnWrites();
 		if (this.#promptGeneration !== generation) return;
 		const lapsed = this.#maintenance.promptCacheLapsed();
 		if (onlyIfLapsed && !lapsed) return;

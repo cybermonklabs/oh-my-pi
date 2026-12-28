@@ -11345,6 +11345,32 @@ export class SessionManager {
 	}
 
 	/**
+	 * Wait until the writes this session has under way have settled, for a caller about to run a long synchronous step:
+	 * a write transaction left open across it can idle past the store's cap, and the server ends it. Unlike
+	 * {@link flush}, which waits until no session of the store has a pending write, a moment that busy sessions on a
+	 * few connections seldom leave, this waits for no other session: a store runs such a write of another one again.
+	 * Never rejects: a failed write stays with the write path, which latched it.
+	 */
+	async settleOwnWrites(): Promise<void> {
+		await this.#waitedFor(async () => {
+			for (let pass = 0; pass < GAP_DRAIN_PASSES; pass++) {
+				const file = this.#sessionFile;
+				if (!this.#persist || !file) return;
+				await this.#pendingWholeRewrite?.catch(() => undefined);
+				await this.#scheduleDiskWork(async () => {
+					const writer = this.#writer;
+					if (writer?.isOpen() && !writer.getError()) await writer.flush();
+				}).catch(() => undefined);
+				await this.#storage.confirmWrites?.(file).catch(() => undefined);
+				await Promise.all(this.#pendingAppendConfirmations);
+				if (!this.#parentMoveFollow && !this.#queuedConflictRecovery && !this.#pendingWholeRewrite) return;
+				await this.#parentMoveFollow?.catch(() => undefined);
+				await this.#queuedConflictRecovery?.catch(() => undefined);
+			}
+		});
+	}
+
+	/**
 	 * {@link flush}. The atomic persistence lock's holder (`holdsLock`) drives an open lock-wait window, since the
 	 * window's own sends need that lock ({@link #driveLockWait}), and rejects as soon as the window ends with its lock
 	 * wait latched: the steps after it would wait behind a send still on its way while the holder keeps every other

@@ -33,7 +33,7 @@ export class MemoryBackend implements SessionStorageBackend {
 		const text = this.sessions.get(path);
 		return Promise.resolve(text === undefined ? null : { text, title: undefined });
 	}
-	readSlices(): Promise<[string, string, undefined]> {
+	readSlices(_path: string, _prefixBytes: number, _suffixBytes: number): Promise<[string, string, undefined]> {
 		return Promise.resolve(["", "", undefined]);
 	}
 	writeFull(path: string, content: string): Promise<void> {
