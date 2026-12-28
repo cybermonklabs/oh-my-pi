@@ -12,8 +12,8 @@
  *   prompt-cache hook, whose read folds them.
  *
  * These wait in real time: the cap is the database's own timeout. They run when `OMP_TEST_SQL_POSTGRES_URL` names a
- * database. A last case, on file storage, supersedes a request's prompt while the hook flushes: that request releases
- * nothing of the prompt it no longer serves.
+ * database. A last case, on file storage, supersedes a request's prompt while the hook waits in `settleOwnWrites()`:
+ * that request releases nothing of the prompt it no longer serves.
  */
 import { describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
@@ -340,7 +340,7 @@ describe.skipIf(!POSTGRES?.url)("a write queued before a fold of every entry (po
 	}, 120_000);
 });
 
-it("makes no prompt-cache read for a request whose prompt a newer one superseded while its writes were flushed", async () => {
+it("makes no prompt-cache read for a request whose prompt a newer one superseded while its writes settled", async () => {
 	using dir = TempDir.createSync("@omp-write-settled-superseded-");
 	const gateway = await gatewaySetup(dir);
 	const creator = SessionManager.create(dir.path(), dir.join("sessions"));
@@ -359,11 +359,11 @@ it("makes no prompt-cache read for a request whose prompt a newer one superseded
 	}) as typeof read);
 	const settle = SessionTools.prototype.settleModelSwitch;
 	vi.spyOn(SessionTools.prototype, "settleModelSwitch").mockImplementationOnce(function (this: SessionTools) {
-		const flush = manager.flush.bind(manager);
-		vi.spyOn(manager, "flush").mockImplementationOnce(() => {
+		const settleWrites = manager.settleOwnWrites.bind(manager);
+		vi.spyOn(manager, "settleOwnWrites").mockImplementationOnce(() => {
 			superseded = true;
 			void session.abort();
-			return flush();
+			return settleWrites();
 		});
 		return settle.call(this);
 	});
