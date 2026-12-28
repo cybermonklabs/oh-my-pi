@@ -51,6 +51,16 @@ const POSTGRES_URL = Bun.env.OMP_TEST_SQL_POSTGRES_URL?.trim();
  * 2 MiB of the command's output: 397,328 B per turn against 58,692 B of conversation (6.8x) with 256 KiB of output.
  */
 const MAX_HEAP_PER_TURN_FACTOR = Number(Bun.env.OMP_TEST_RUNNING_HEAP_MAX_FACTOR ?? 4);
+/**
+ * Object classes a running subagent must not keep more of turn after turn, counted per subagent-turn from R2i to R3
+ * (turns 25 to 45 of each subagent by default, when a bounded cache of fewer entries per subagent is already full).
+ * The conversation is plain objects, arrays and strings; a Map or a BigInt kept per turn is bookkeeping that outlives
+ * its use. Before the fix each turn kept one of each for the session's life, 1.0 per subagent-turn: the agent loop's
+ * prepared tool dispatch of the reply (a Map) and, through its prepared arguments, the TTSR inspection of the call (a
+ * BigInt fingerprint).
+ */
+const PER_TURN_CLASSES = ["Map", "BigInt"];
+const MAX_CLASS_COUNT_PER_TURN = 0.25;
 const TEST_TIMEOUT_MS = 900_000;
 const ARRIVAL_DEADLINE_MS = 300_000;
 
@@ -426,6 +436,8 @@ it(
 		const contextBytes = contextPerTurn.length
 			? Math.round(contextPerTurn.reduce((sum, value) => sum + value, 0) / contextPerTurn.length)
 			: Number.NaN;
+		const countPerTurn = (name: string, before: Reading, after: Reading) =>
+			((after.objectTypeCounts[name] ?? 0) - (before.objectTypeCounts[name] ?? 0)) / turns;
 		const lines = [
 			`running-subagent-heap: mode ${MODE}, store ${POSTGRES_URL ? "postgres" : "sqlite"}, ${SUBAGENTS} subagents, checkpoints ${CHECKPOINTS.join(",")}, ${DELTAS} deltas x ${DELTA_BYTES} B + ${OUTPUT_BYTES} B output per turn, subscription ${SUBSCRIPTION}, overlay ${JSON.stringify(CONFIG_OVERLAY)}`,
 			`heap per subagent-turn: ${Math.round(perTurn)} B (R2i->R3), ${Math.round(perTurnFirst)} B (R1->R2); bound ${MAX_HEAP_PER_TURN_FACTOR} x ${contextBytes} B, the conversation JSON per turn (${(perTurn / contextBytes).toFixed(2)}x)`,
@@ -441,6 +453,7 @@ it(
 			`object types R1->R2: ${typeGrowth(r1, r2, turns)}`,
 			`object types R2->R2i (idle): ${typeGrowth(r2, r2i, 1)}`,
 			`stub: task calls ${JSON.stringify(stub.taskCalls)}, finished ${stub.finished.size}, other calls ${stub.otherCalls}`,
+			`kept per subagent-turn (bound ${MAX_CLASS_COUNT_PER_TURN}): ${PER_TURN_CLASSES.map(name => `${name} ${countPerTurn(name, r2i, r3).toFixed(2)} (R2i->R3), ${countPerTurn(name, r1, r2).toFixed(2)} (R1->R2)`).join(", ")}`,
 		];
 		if (snapshotFiles.length === 2) {
 			const before = await readSnapshot(snapshotFiles[0]!);
@@ -453,6 +466,11 @@ it(
 		for (const reading of [r1, r2, r2i, r3]) expect(reading.statuses.running, report).toBe(SUBAGENTS);
 		expect(contextPerTurn.length, report).toBe(SUBAGENTS);
 		expect(perTurn, report).toBeLessThan(MAX_HEAP_PER_TURN_FACTOR * contextBytes);
+		for (const name of PER_TURN_CLASSES) {
+			expect(countPerTurn(name, r2i, r3), `${name} per subagent-turn\n${report}`).toBeLessThan(
+				MAX_CLASS_COUNT_PER_TURN,
+			);
+		}
 		readings = {};
 	},
 	TEST_TIMEOUT_MS,
