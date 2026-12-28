@@ -44,10 +44,12 @@ describe.skipIf(!SHOULD_RUN)("python eval workflow helpers", () => {
 		const root = path.join(tempDir.path(), "artifacts", "local");
 		const kernel = await PythonKernel.start({ cwd: tempDir.path() });
 		try {
+			// The prelude has `read` and `write` and no `append` (src/prompts/tools/eval.md), so the
+			// second write reads the first one back through the same root.
 			const code = [
 				"p = write('local://notes/merge-map.md', 'hello')",
 				"print('WROTE', str(p))",
-				"append('local://notes/merge-map.md', ' world')",
+				"write('local://notes/merge-map.md', read('local://notes/merge-map.md') + ' world')",
 				"print('READ', read('local://notes/merge-map.md'))",
 			].join("\n");
 			const result = await executePythonWithKernel(kernel, code, { localRoots: { local: root } });
