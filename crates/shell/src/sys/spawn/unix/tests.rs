@@ -14,6 +14,8 @@ use bstr::{BString, ByteSlice};
 use parking_lot::Mutex;
 
 use super::{Scope, State, Sweep, process_umask};
+#[cfg(target_os = "linux")]
+use crate::testkit::skips::say_skip;
 use crate::{
 	bash::{
 		ChildRedir, ChildRedirs, CmdTag, EnvView, ExitStatus, ExtProc, File, FileKind, JobId, OnBusy,
@@ -22,6 +24,9 @@ use crate::{
 	sys::{
 		proc::{self, ProcState},
 		spawn::{NativeSpawner, Sessions, SpawnConfig},
+	},
+	testkit::skips::{
+		ALONE_SKIPS, assert_only_its_skip_is_said, repeat_skips, skip_after_ordinary_lines,
 	},
 };
 
@@ -696,42 +701,8 @@ fn shebang_less_script_fails_with_enoexec_on_both_paths() {
 /// Set in the process [`alone`] starts.
 const ALONE: &str = "PI_SHELL_TEST_ALONE";
 
-/// Set in the processes [`alone`] and [`glibc_signals::isolated`] start, to
-/// the file where their test says it skipped ([`say_skip`]).
-const ALONE_SKIPS: &str = "PI_SHELL_TEST_ALONE_SKIPS";
-
 /// How long a test run alone ([`alone`]) may take before it is killed.
 const ALONE_FOR: Duration = Duration::from_secs(120);
-
-/// Says that the running test checked nothing, or left a row out, and why:
-/// `skipping: <why>` in its record, and, in a process that names
-/// [`ALONE_SKIPS`], in that file, which the test that started the process
-/// reads back and says in its own record ([`repeat_skips`]). libtest keeps
-/// a passing test's output to itself, so a skip said only there would reach
-/// no reader, and the summary would read a check that could not fail as a
-/// pass. Only this call says a skip there: the other output of the body
-/// stays in its process, whatever its words.
-fn say_skip(why: &str) {
-	use std::io::Write as _;
-
-	eprintln!("skipping: {why}");
-	if let Some(path) = std::env::var_os(ALONE_SKIPS) {
-		let mut skips = std::fs::OpenOptions::new()
-			.append(true)
-			.open(&path)
-			.unwrap_or_else(|e| panic!("open {path:?}, which {ALONE_SKIPS} names: {e}"));
-		writeln!(skips, "{}", why.replace('\n', " ")).unwrap();
-	}
-}
-
-/// Says in this test's record each skip that its body said in a process of
-/// its own, in the file `skips` ([`ALONE_SKIPS`]): the body's skip is this
-/// test's skip.
-fn repeat_skips(skips: &std::path::Path) {
-	for why in std::fs::read_to_string(skips).unwrap().lines() {
-		eprintln!("skipping: {why}");
-	}
-}
 
 /// Run test `name` (its path below this module) again, alone, in a process
 /// of its own, and fail where it fails there; true in that process, where
@@ -860,63 +831,7 @@ fn a_body_that_skips_alone() {
 /// alone, as any test does.
 #[test]
 fn a_skip_in_the_process_run_alone_is_said_by_its_test() {
-	assert_only_its_skip_is_said("a_body_that_skips_alone");
-}
-
-/// The body of a fixture of [`assert_only_its_skip_is_said`]: ordinary
-/// lines that start like a skip, and then a skip.
-fn skip_after_ordinary_lines() {
-	println!("skipped: this line is the body's own output, not a skip");
-	println!("skipping: this line is the body's own output, not a skip");
-	say_skip("this fixture's body checks no property");
-}
-
-/// Runs the fixture `name` (its path below this module), whose body is
-/// [`skip_after_ordinary_lines`] in a process of its own, as its own test,
-/// and asserts that its record holds the body's skip and nothing else that
-/// its process wrote, libtest's lines there included.
-#[track_caller]
-fn assert_only_its_skip_is_said(name: &str) {
-	let test = format!("sys::spawn::unix::tests::{name}");
-	let output = std::process::Command::new(std::env::current_exe().unwrap())
-		.args(["--ignored", "--exact", &test, "--show-output"])
-		.env_remove(ALONE)
-		.env_remove(ALONE_SKIPS)
-		// It would leave the test without a record.
-		.env_remove("RUST_TEST_NOCAPTURE")
-		.stdin(std::process::Stdio::null())
-		.output()
-		.unwrap();
-	let said = format!(
-		"{}{}",
-		String::from_utf8_lossy(&output.stdout),
-		String::from_utf8_lossy(&output.stderr)
-	);
-	assert!(
-		output.status.success() && said.contains("1 passed"),
-		"the fixture did not pass: {said}"
-	);
-	assert!(
-		said
-			.lines()
-			.any(|line| line == "skipping: this fixture's body checks no property"),
-		"the skip of the process run alone is not in its test's record: {said}"
-	);
-	assert!(
-		!said.contains("the body's own output"),
-		"the body's own output reached its test's record: {said}"
-	);
-	let record = said
-		.split_once(&format!("---- {test} stdout ----\n"))
-		.and_then(|(_, rest)| rest.split_once("\nsuccesses:\n"))
-		.map_or("", |(record, _)| record.trim_end());
-	assert!(
-		!record.is_empty()
-			&& record
-				.lines()
-				.all(|line| line == "skipping: this fixture's body checks no property"),
-		"the test's record is not its body's skip alone: {said}"
-	);
+	assert_only_its_skip_is_said("sys::spawn::unix::tests::a_body_that_skips_alone");
 }
 
 /// Failure mode: a program that cannot start spawns anyway (the engine then
@@ -3530,7 +3445,9 @@ mod glibc_signals {
 	/// runs its body isolated, as this module's tests do.
 	#[test]
 	fn a_skip_in_an_isolated_process_is_said_by_its_test() {
-		assert_only_its_skip_is_said("glibc_signals::a_body_that_skips_isolated");
+		assert_only_its_skip_is_said(
+			"sys::spawn::unix::tests::glibc_signals::a_body_that_skips_isolated",
+		);
 	}
 
 	/// Install a seccomp filter that answers `clone3` with `ENOSYS` and

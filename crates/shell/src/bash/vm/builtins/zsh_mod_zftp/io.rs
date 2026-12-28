@@ -1130,6 +1130,7 @@ mod tests {
 	use crate::{
 		bash::{Engine, EngineConfig, MemStore, fd::FdTable, ids::Vpid, signal::SigSet},
 		sys::test_probe as probe,
+		testkit::{absent, skips::say_skip},
 	};
 
 	/// The client end's fd in the vproc.
@@ -1188,13 +1189,19 @@ mod tests {
 	/// the abort waits and sends no urgent byte; it sends it once they are
 	/// out, so the urgent mark comes right after them. A plain write handed
 	/// the three bytes to the thread and sent the urgent byte at once, which
-	/// could reach the server first.
+	/// could reach the server first. Where the kernel carries no urgent data,
+	/// the three checks of the urgent byte are left out, and the test says so.
 	#[test]
 	fn an_abort_sends_its_urgent_byte_after_iac_ip_iac() {
 		crate::sys::in_blocking_writer_process(
 			concat!(module_path!(), "::an_abort_sends_its_urgent_byte_after_iac_ip_iac"),
 			|| {
-				let oob = probe::urgent_data_is_carried();
+				let no_oob = probe::urgent_data_absent();
+				if let Some(line) = no_oob
+					&& !absent::record("an_abort_sends_its_urgent_byte_after_iac_ip_iac", line)
+				{
+					say_skip(line);
+				}
 				let (k, mut store) = kernel();
 				let mut host = host();
 				let mut cx = Cx { host: &mut host, store: &mut store };
@@ -1206,16 +1213,14 @@ mod tests {
 				assert!(first.is_err(), "the abort was done while the writer thread held IAC IP IAC");
 				drop(held);
 				assert!(matches!(answered(&k, &mut cx, &mut vp, &mut sc, &op), ZftpAns::Done));
-				if oob {
+				if no_oob.is_none() {
 					assert!(probe::urgent_arrives(&server, 10_000), "no urgent byte within 10 s");
 					assert!(!probe::at_mark(&server), "the urgent byte came before IAC IP IAC");
-				} else {
-					eprintln!("this system carries no TCP urgent data: the mark is not checked");
 				}
 				let mut got = [0u8; 3];
 				server.read_exact(&mut got).unwrap();
 				assert_eq!(got, [IAC, IP, IAC]);
-				if oob {
+				if no_oob.is_none() {
 					assert!(probe::at_mark(&server), "the urgent mark is not right after IAC IP IAC");
 				}
 			},

@@ -453,7 +453,8 @@ impl Drop for HeldWriters {
 /// `StdFile` takes the [`BlockingWriter`] route. `test` is the test's full
 /// path (`module_path!()` and its name): the child runs exactly that test,
 /// which then runs `body`. A process of its own keeps the route from
-/// reaching the tests that run beside it in one process.
+/// reaching the tests that run beside it in one process. A skip `body` says
+/// there ([`say_skip`](crate::testkit::skips::say_skip)) is said here too.
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) fn in_blocking_writer_process(test: &str, body: impl FnOnce()) {
 	if *FORCE_BLOCKING_WRITER {
@@ -461,9 +462,12 @@ pub(crate) fn in_blocking_writer_process(test: &str, body: impl FnOnce()) {
 		return;
 	}
 	let name = test.split_once("::").map_or(test, |(_, rest)| rest);
+	let skips = tempfile::NamedTempFile::new().expect("the file for the child's skips");
 	let out = std::process::Command::new(std::env::current_exe().expect("the test binary"))
-		.args([name, "--exact", "--nocapture", "--test-threads=1"])
+		// The test may be one that runs only in a child process (#[ignore]).
+		.args([name, "--exact", "--include-ignored", "--nocapture", "--test-threads=1"])
 		.env(FORCE_BLOCKING_WRITER_ENV, "1")
+		.env(crate::testkit::skips::ALONE_SKIPS, skips.path())
 		.output()
 		.expect("run the test in a child process");
 	let stdout = String::from_utf8_lossy(&out.stdout);
@@ -473,6 +477,7 @@ pub(crate) fn in_blocking_writer_process(test: &str, body: impl FnOnce()) {
 		out.status,
 		String::from_utf8_lossy(&out.stderr)
 	);
+	crate::testkit::skips::repeat_skips(skips.path());
 }
 
 /// Test only: sets `O_NONBLOCK` on the open file description `fd` names,
@@ -501,17 +506,31 @@ pub(crate) mod test_probe {
 	/// `SIOCATMARK` (Linux `asm-generic/sockios.h`).
 	const SIOCATMARK: libc::c_ulong = 0x8905;
 
-	/// Whether this system carries TCP urgent data (`MSG_OOB`) end to end: a
-	/// control on a connection of its own, whose other end must see it
-	/// (`POLLPRI`) within a second. gVisor sends it but never signals it.
-	pub(crate) fn urgent_data_is_carried() -> bool {
+	/// The line that says this system carries no TCP urgent data, for
+	/// [`crate::testkit::absent::record`], or `None` where it carries it. On a
+	/// connection of its own, a byte sent as urgent (`MSG_OOB`) goes before an
+	/// ordinary one. Where urgent data is carried, an ordinary read steps over
+	/// the urgent byte and finds the second; gVisor drops the flag, so there
+	/// the first is an ordinary byte too. One of them always comes, so the
+	/// read has no limit: a slow system must not pass for one that carries
+	/// none.
+	pub(crate) fn urgent_data_absent() -> Option<&'static str> {
+		use std::io::{Read as _, Write as _};
+
 		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-		let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-		let (server, _) = listener.accept().unwrap();
+		let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+		let (mut server, _) = listener.accept().unwrap();
 		// SAFETY: a valid one-byte buffer.
-		let sent =
-			unsafe { libc::send(client.as_raw_fd(), b"!".as_ptr().cast(), 1, libc::MSG_OOB) == 1 };
-		sent && urgent_arrives(&server, 1_000)
+		let sent = unsafe { libc::send(client.as_raw_fd(), b"!".as_ptr().cast(), 1, libc::MSG_OOB) };
+		assert_eq!(sent, 1, "send(MSG_OOB): {}", std::io::Error::last_os_error());
+		client.write_all(b".").unwrap();
+		let mut first = [0u8; 1];
+		server.read_exact(&mut first).unwrap();
+		match &first {
+			b"." => None,
+			b"!" => Some("ABSENT: TCP urgent data: a byte sent with MSG_OOB came as ordinary data"),
+			other => panic!("the connection carried {other:?}, which nobody sent"),
+		}
 	}
 
 	/// Whether urgent data arrives at `fd` within `ms` milliseconds
@@ -2986,6 +3005,32 @@ mod tests {
 			FsPoll::Ready(r) => r,
 			FsPoll::Pending(_) => panic!("StdFs never pends"),
 		}
+	}
+
+	/// The fixture of
+	/// [`a_skip_in_a_blocking_writer_process_is_said_by_its_test`]: a test
+	/// whose body, in the process [`in_blocking_writer_process`] starts,
+	/// prints ordinary lines that start like a skip, and then skips.
+	#[cfg(target_os = "linux")]
+	#[test]
+	#[ignore = "run as a child process by a_skip_in_a_blocking_writer_process_is_said_by_its_test"]
+	fn a_body_that_skips_in_a_blocking_writer_process() {
+		in_blocking_writer_process(
+			concat!(module_path!(), "::a_body_that_skips_in_a_blocking_writer_process"),
+			crate::testkit::skips::skip_after_ordinary_lines,
+		);
+	}
+
+	/// Failure mode: a test that leaves checks out in the process
+	/// [`in_blocking_writer_process`] ran it in passes in silence, so a check
+	/// nobody made reads as a pass; or the body's ordinary output reaches the
+	/// test's record, where a line that starts like a skip reads as one.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_skip_in_a_blocking_writer_process_is_said_by_its_test() {
+		crate::testkit::skips::assert_only_its_skip_is_said(
+			"sys::fs::tests::a_body_that_skips_in_a_blocking_writer_process",
+		);
 	}
 
 	/// A temp name is this process's pid and a counter, so a node an earlier

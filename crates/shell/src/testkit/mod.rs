@@ -15,6 +15,8 @@
 //! - [`golden`]: the golden event checker.
 //! - [`absent`]: a test's record of a capability its run-time probe found
 //!   missing (sami checks' gVisor rows).
+//! - `skips` (tests, Unix): a test's skip, said in its own record also where
+//!   its body ran in a process of its own.
 
 pub mod absent;
 pub mod child;
@@ -27,6 +29,8 @@ mod memfs;
 pub mod program;
 mod rng;
 pub mod run;
+#[cfg(all(test, unix))]
+pub(crate) mod skips;
 
 pub use crate::testkit::{
 	conformance::store_conformance,
