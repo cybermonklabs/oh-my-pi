@@ -4,7 +4,8 @@
  * keeps its id and its file, and the store ends with each entry once, in order. That holds while more entries come,
  * while the store is away, however many answers are lost in a row, and for a session's very first write. A read of the
  * store that fails proves nothing about whose file it is, also in the recovery of a real other writer's conflict; a
- * file that was read and is another session's, or a lease another holder took, still moves the session off.
+ * file that was read and is another session's, or a lease another holder took, still moves the session off. A whole
+ * rewrite counts as landed by the length and the time it sent, never by the length alone.
  * SQLite always; PostgreSQL and MySQL when `OMP_TEST_SQL_POSTGRES_URL` / `OMP_TEST_SQL_MYSQL_URL` name a database.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
@@ -32,10 +33,15 @@ import {
 const ID = "01a1f200-0000-7000-8000-00000000000c";
 const STEM = `2026-11-17T00-00-00-000Z_${ID}`;
 
-/** One store's connections to its server: they can lose the answer to a COMMIT that landed, or refuse every statement. */
+/**
+ * One store's connections to its server: they can lose the answer to a COMMIT that landed, end before a COMMIT that
+ * then does not land, or refuse every statement.
+ */
 class Link {
 	/** How many of the next commits that write a session's row land without their answer. */
 	loseAnswers = 0;
+	/** How many of the next commits that write a session's row end their connection and do not land. */
+	dropCommits = 0;
 	/** The store is away from the moment an answer is lost. */
 	goesAway = false;
 	lost = 0;
@@ -56,7 +62,10 @@ class Link {
 			transaction: async callback => {
 				this.#reach();
 				const state = { rowWritten: false };
-				await client.transaction(transaction => callback(this.#watch(transaction, state)));
+				await client.transaction(async transaction => {
+					await callback(this.#watch(transaction, state));
+					this.#dropCommit(state);
+				});
 				this.#answerCommit(state);
 			},
 			end: () => client.end?.() ?? Promise.resolve(),
@@ -87,6 +96,13 @@ class Link {
 		throw this.#failure("Connection closed", "CONNECTION_CLOSED");
 	}
 
+	#dropCommit(state: { rowWritten: boolean }): void {
+		if (!state.rowWritten || this.dropCommits === 0) return;
+		state.rowWritten = false;
+		this.dropCommits--;
+		throw this.#failure("Connection closed", "CONNECTION_CLOSED");
+	}
+
 	#failure(message: string, code: string): Error {
 		return Object.assign(new Error(message), { code: `ERR_${this.#driver}_${code}` });
 	}
@@ -95,6 +111,11 @@ class Link {
 		return {
 			unsafe: async (query, values) => {
 				this.#reach();
+				if (/^\s*BEGIN\b/.test(query)) state.rowWritten = false;
+				if (query === "COMMIT" && state.rowWritten && this.dropCommits > 0) {
+					await executor.unsafe("ROLLBACK");
+					this.#dropCommit(state);
+				}
 				const answer = await executor.unsafe(query, values);
 				if (this.#writesRow.test(query)) state.rowWritten = true;
 				if (query === "COMMIT") this.#answerCommit(state);
@@ -230,6 +251,45 @@ function onReadBack(storage: SqlSessionStorage, file: string, when: "before" | "
 		await refresh(scope);
 		if (first && when === "after") during();
 	});
+}
+
+/** Change the text of the turn `m1` in place, with no write. */
+function editTurn(manager: SessionManager, text: string): void {
+	manager.updateEntryBody("m1", entry => {
+		if (entry.type === "message" && entry.message.role === "user") entry.message.content = text;
+	});
+}
+
+/**
+ * The length of each whole body the store is given from now on. Without `reports` the store tells no write's time, as
+ * an extension's own store does.
+ */
+function countBodies({ storage }: Rig, reports = true): number[] {
+	const bodies: number[] = [];
+	const atomic = storage.writeLinesAtomic.bind(storage);
+	storage.writeLinesAtomic = (file, lines, options) => {
+		bodies.push(Buffer.byteLength(Array.from(lines).join("")));
+		return atomic(file, lines, reports ? options : { ...options, onSent: undefined });
+	};
+	const sync = storage.writeLinesSync.bind(storage);
+	storage.writeLinesSync = (file, lines, options) => {
+		bodies.push(Buffer.byteLength(Array.from(lines).join("")));
+		sync(file, lines, reports ? options : { ...options, onSent: undefined });
+	};
+	return bodies;
+}
+
+/** As an older build, which claims nothing, does: append one turn that makes the file `bytes` longer. */
+async function appendOfLength(db: LeaseDb, file: string, bytes: number): Promise<void> {
+	const line = (content: string): string => {
+		const message = { role: "user", content, timestamp: 1 };
+		return `${JSON.stringify({ type: "message", id: "theirs", parentId: null, timestamp: "2026-11-17T00:00:09.000Z", message })}\n`;
+	};
+	const older = await db.open({ claims: false });
+	const writer = older.openWriter(file);
+	await writer.append(line(`theirs ${"x".repeat(bytes - line("theirs ").length)}`));
+	await writer.close();
+	await older.drain();
 }
 
 /** Replace the row of `file` with `content`, as another process that claims nothing does. */
@@ -463,6 +523,152 @@ for (const { adapter, url } of LEASE_BACKENDS) {
 				turns: ["edited in place", "after it"],
 			});
 		}, 30_000);
+
+		// If one fails, an edit that is not stored counts as stored: `flush()` resolves, and nothing writes it later.
+		for (const { store, reports } of [
+			{ store: "a store that reports the time of its writes", reports: true },
+			{ store: "an extension's store that reports none", reports: false },
+		]) {
+			it(`does not take an older build's append that reaches the same length for its own rewrite, on ${store}`, async () => {
+				await using rig = await openRig(adapter, url ?? "");
+				const { db, link, manager, file } = rig;
+				const bodies = countBodies(rig, reports);
+				await manager.rewriteEntries();
+				const old = (await db.row(file))?.byteLen ?? 0;
+				editTurn(manager, `edited in place ${"x".repeat(3000)}`);
+				link.dropCommits = 1;
+				const lost = await settled(manager.rewriteEntries());
+				await appendOfLength(db, file, (bodies.at(-1) ?? 0) - old);
+				const sameLength = (await db.row(file))?.byteLen === bodies.at(-1);
+				manager.appendMessage(userTurn("after it"));
+				const flushed = await settled(manager.flush());
+				const countedStored = !manager.holdsUnsavedChange();
+				const storedThen = await storedTurns(db, file);
+				const closed = await settled(manager.close());
+				const turns = await storedTurns(db, file);
+				expect({
+					lost,
+					sameLength,
+					flushed,
+					countedStored: countedStored && !storedThen[0]?.startsWith("edited in place"),
+					closed,
+					edited: turns[0]?.startsWith("edited in place"),
+					theirs: turns.filter(turn => turn.startsWith("theirs")).length,
+					ours: turns.filter(turn => turn.startsWith("after it")).length,
+				}).toEqual({
+					lost: "Error: Connection closed",
+					sameLength: true,
+					flushed: "stored",
+					countedStored: false,
+					closed: "stored",
+					edited: true,
+					theirs: 1,
+					ours: 1,
+				});
+			}, 30_000);
+		}
+
+		it("does not take the body before an edit of the same length for its own rewrite, where the last 64 KiB are the same too", async () => {
+			await using rig = await openRig(adapter, url ?? "");
+			const { db, link, manager, file } = rig;
+			editTurn(manager, "old text");
+			manager.appendMessage(userTurn("y".repeat(80 * 1024)));
+			await manager.rewriteEntries();
+			const before = (await db.row(file))?.content ?? "";
+			editTurn(manager, "new text");
+			link.dropCommits = 1;
+			const lost = await settled(manager.rewriteEntries());
+			const bodies = countBodies(rig);
+			manager.appendMessage(userTurn("after it"));
+			const flushed = await settled(manager.flush());
+			const countedStored = !manager.holdsUnsavedChange() && (await storedTurns(db, file))[0] !== "new text";
+			const closed = await settled(manager.close());
+			const after = (await db.row(file))?.content ?? "";
+			const edited = after.slice(0, after.trimEnd().lastIndexOf("\n") + 1);
+			expect({
+				lost,
+				flushed,
+				countedStored,
+				closed,
+				bodies: bodies.length,
+				turns: (await storedTurns(db, file)).filter(turn => turn.length < 100),
+				sameLength: edited.length === before.length,
+				sameEnd: edited.slice(-64 * 1024) === before.slice(-64 * 1024),
+			}).toEqual({
+				lost: "Error: Connection closed",
+				flushed: "stored",
+				countedStored: false,
+				closed: "stored",
+				bodies: 1,
+				turns: ["new text", "after it"],
+				sameLength: true,
+				sameEnd: true,
+			});
+		}, 30_000);
+
+		it("sends one body in all for an edit of the same length whose answer alone was lost", async () => {
+			await using rig = await openRig(adapter, url ?? "");
+			const { db, link, manager, file } = rig;
+			editTurn(manager, "old text");
+			await manager.rewriteEntries();
+			const length = (await db.row(file))?.byteLen;
+			const bodies = countBodies(rig);
+			editTurn(manager, "new text");
+			// Away at once, so only the row the store holds later can tell.
+			link.goesAway = true;
+			link.loseAnswers = 1;
+			const reportedStored = (await settled(manager.rewriteEntries())) === "stored";
+			link.away = false;
+			const sameLength = (await db.row(file))?.byteLen === length;
+			manager.appendMessage(userTurn("after it"));
+			const flushed = await settled(manager.flush());
+			const unsaved = manager.holdsUnsavedChange();
+			const closed = await settled(manager.close());
+			const turns = await storedTurns(db, file);
+			expect({ reportedStored, sameLength, flushed, unsaved, closed, bodies: bodies.length, turns }).toEqual({
+				reportedStored: false,
+				sameLength: true,
+				flushed: "stored",
+				unsaved: false,
+				closed: "stored",
+				bodies: 1,
+				turns: ["new text", "after it"],
+			});
+		}, 30_000);
+
+		for (const { which, writesBefore } of [
+			{ which: "the first write of a store just opened", writesBefore: false },
+			{ which: "a write right after another of the same store", writesBefore: true },
+		]) {
+			it(`does not take the body before an edit of the same length for its own rewrite while the clock stands still, for ${which}`, async () => {
+				await using rig = await openRig(adapter, url ?? "");
+				const { db, file } = rig;
+				editTurn(rig.manager, "old text");
+				await rig.manager.rewriteEntries();
+				const content = (await db.row(file))?.content ?? "";
+				await rig.manager.close();
+				vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+				await replaceRow(db, file, content);
+				const link = new Link(adapter, db.table);
+				const storage = await db.open({ lease: STILL, wrap: link.wrap });
+				const manager = await SessionManager.open(file, sessionsDir(db), storage, { suppressBreadcrumb: true });
+				if (writesBefore) await manager.rewriteEntries();
+				editTurn(manager, "new text");
+				link.dropCommits = 1;
+				const lost = await settled(manager.rewriteEntries());
+				manager.appendMessage(userTurn("after it"));
+				const flushed = await settled(manager.flush());
+				const countedStored = !manager.holdsUnsavedChange() && (await storedTurns(db, file))[0] !== "new text";
+				const closed = await settled(manager.close());
+				expect({ lost, flushed, countedStored, closed, turns: await storedTurns(db, file) }).toEqual({
+					lost: "Error: Connection closed",
+					flushed: "stored",
+					countedStored: false,
+					closed: "stored",
+					turns: ["new text", "after it"],
+				});
+			}, 30_000);
+		}
 
 		it("never counts as another writer's race: the session keeps its id through more lost answers than those would take to move it", async () => {
 			await using rig = await openRig(adapter, url ?? "");

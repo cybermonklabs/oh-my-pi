@@ -1503,6 +1503,7 @@ export class IndexedSessionStorage implements SessionStorage {
 		const mtimeMs = this.#allocMtimeMs();
 		this.#setIndex(path, body.byteLength, mtimeMs);
 		this.#pushFrame(path, { mtimeMs, previous });
+		options?.onSent?.(mtimeMs);
 		const write = this.#enqueuePath(path, () => body.publish(mtimeMs, options?.expectedSize), {
 			trackDrain: true,
 		});
@@ -2204,6 +2205,7 @@ export class IndexedSessionStorage implements SessionStorage {
 			const mtimeMs = this.#allocMtimeMs();
 			this.#setIndex(path, ready.byteLength, mtimeMs);
 			this.#pushFrame(path, { mtimeMs, previous });
+			options?.onSent?.(mtimeMs);
 			// Set when the commit guard refuses the publish, which then writes nothing.
 			let refused = false;
 			const mayPublish =
@@ -2535,6 +2537,10 @@ export class IndexedSessionStorage implements SessionStorage {
 		if (mtimeMs > this.#nextMtimeMs) this.#nextMtimeMs = mtimeMs;
 	}
 
+	/**
+	 * A write's time, later than that of every write this store made or read: a session tells its own write that lost
+	 * its answer by it ({@link SessionStorageWriteOptions.onSent}), also while the clock stands still or steps back.
+	 */
 	#allocMtimeMs(): number {
 		const now = Date.now();
 		const next = now > this.#nextMtimeMs ? now : this.#nextMtimeMs + 1;

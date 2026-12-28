@@ -1394,6 +1394,13 @@ interface WholeWriteToken {
 	settled: boolean;
 }
 
+/** A whole write that got no answer, and the time it sent with its body, where the store told one that names it. */
+interface UnansweredRewrite {
+	readonly body: SessionFileBody;
+	readonly token: WholeWriteToken;
+	readonly sentAt: number | undefined;
+}
+
 /** Active in-place patch token on a shared {@link JournalProvenance} cell. */
 interface PatchWriteToken {
 	readonly cell: JournalProvenance;
@@ -3027,8 +3034,8 @@ export class SessionManager {
 	 * ({@link #recoversQueuedConflicts}).
 	 */
 	#unreadFile: string | undefined;
-	/** The whole write whose lost answer left {@link #unreadFile} unread: the row's length tells whether it landed. */
-	#unansweredRewrite: { body: SessionFileBody; token: WholeWriteToken } | undefined;
+	/** The whole write whose lost answer left {@link #unreadFile} unread: the row tells whether it landed. */
+	#unansweredRewrite: UnansweredRewrite | undefined;
 	/** Whether {@link #pendingWholeRewrite} only sends missing entries once the unread file is settled. */
 	#pendingReadBackAppends = false;
 	/** How many flushes, closes and batches a caller waits for ({@link #waitedFor}). */
@@ -4571,14 +4578,19 @@ export class SessionManager {
 		published: () => ExpectedFile | undefined;
 		landed: (proven?: ExpectedFile) => ExpectedFile | undefined;
 		issueDeferred: () => number;
+		sentAt: () => number | undefined;
 	} {
 		const epoch = this.#diskEpoch;
 		let deferred = this.#deferredPublishGen;
 		let published: ExpectedFile | undefined;
+		let sentAt: number | undefined;
 		const options = this.#expected.writeOptions(this.#storage, target, next => {
 			published = next;
 			this.#adopt(next, "own", this.#revisionOf(body, target));
 		});
+		options.onSent = mtimeMs => {
+			sentAt = mtimeMs;
+		};
 		const landed = (proven?: ExpectedFile): ExpectedFile | undefined => {
 			const superseded = this.#storage.defersSyncPublish
 				? this.#deferredPublishGen !== deferred
@@ -4595,7 +4607,7 @@ export class SessionManager {
 			deferred = ++this.#deferredPublishGen;
 			return deferred;
 		};
-		return { options, published: () => published, landed, issueDeferred };
+		return { options, published: () => published, landed, issueDeferred, sentAt: () => sentAt };
 	}
 
 	/**
@@ -4673,7 +4685,7 @@ export class SessionManager {
 	 * that write when it was a whole one. Returns whether it did. An open atomic batch rolls its entries back instead,
 	 * so its write is its repair's to settle ({@link #latchIndeterminate}).
 	 */
-	#noteUnanswered(file: string, error: unknown, rewrite?: { body: SessionFileBody; token: WholeWriteToken }): boolean {
+	#noteUnanswered(file: string, error: unknown, rewrite?: UnansweredRewrite): boolean {
 		if (file !== this.#sessionFile || this.#atomicEntryBatch || !this.#recoversQueuedConflicts()) return false;
 		if (!leavesWriteOpen(error)) return false;
 		this.#unreadFile = file;
@@ -4691,9 +4703,9 @@ export class SessionManager {
 
 	/**
 	 * Settle {@link #unreadFile} from its row, its header and the bytes past the size storage last confirmed, which cost
-	 * the same however long the session is. A file of that size holds nothing new. A whole write that got no answer
-	 * landed when the file has its body's size, and when both sizes are equal the retry writes that body again. Other
-	 * bytes past the confirmed size must be this session's next entries, then ones another writer appended
+	 * the same however long the session is. A whole write that got no answer landed when the file has its body's size and
+	 * the time that write sent. Any other file of the confirmed size holds nothing new, so the retry writes that body
+	 * again. Other bytes past it must be this session's next entries, then ones another writer appended
 	 * ({@link #tailScan}). `false` when these do not tell, as for a shorter file or another session's: then only a whole
 	 * read does. Rejects when the store cannot be read, and changes nothing. Bytes another writer changed before the
 	 * confirmed size without moving it stay unseen, as they are to the size check of every append.
@@ -4705,19 +4717,23 @@ export class SessionManager {
 		await this.#storage.confirmWrites?.(file).catch(() => undefined);
 		await this.#storage.refresh?.({ paths: [file] });
 		if (!this.#storage.existsSync(file)) return false;
-		const { size } = this.#storage.statSync(file);
+		const { size, mtimeMs } = this.#storage.statSync(file);
 		const [head] = await this.#storage.readTextSlices(file, SESSION_HEADER_PREFIX_BYTES, 0);
 		if (sessionHeaderIdInPrefix(head) !== this.#sessionId) return false;
 		const current = (): boolean =>
 			this.#unreadFile === file && this.#sessionFile === file && this.#expected.at(file) === confirmed;
 		if (!current()) return false;
 		const rewrite = this.#unansweredRewrite;
-		if (size === confirmed?.size) {
+		// The size alone proves nothing: an older build's append can reach it, and the body before the edit can have it.
+		// Two stores can still give a write the same time, so a writer without the lease that also reaches this size in
+		// the same millisecond is taken for this write.
+		const landed = rewrite?.sentAt !== undefined && size === rewrite.body.bytes && mtimeMs === rewrite.sentAt;
+		if (size === confirmed?.size && !landed) {
 			this.#fileRead();
 			return true;
 		}
 		const witness = readWitness(this.#storage, file);
-		if (rewrite && size === rewrite.body.bytes) {
+		if (rewrite && landed) {
 			const stored = witness.end(size, true);
 			this.#fileRead();
 			this.#adoptMeasured(stored, this.#revisionOf(rewrite.body, file));
@@ -5808,7 +5824,7 @@ export class SessionManager {
 						throw this.#latchIndeterminate(operationError, recoveryErrors);
 					}
 				} catch (readFailure) {
-					this.#noteUnanswered(target, error, { body, token: writeToken });
+					this.#noteUnanswered(target, error, { body, token: writeToken, sentAt: write.sentAt() });
 					if (readFailure instanceof SessionPersistenceIndeterminateError) throw readFailure;
 					recoveryErrors.push(toError(readFailure));
 					throw this.#latchIndeterminate(operationError, recoveryErrors);
@@ -6978,7 +6994,11 @@ export class SessionManager {
 						(succeeded, refusal) => {
 							this.#settleWholeWrite(deferredToken, succeeded, refusal);
 							if (refusal)
-								this.#noteUnanswered(deferredTarget, refusal, { body: deferredBody, token: deferredToken });
+								this.#noteUnanswered(deferredTarget, refusal, {
+									body: deferredBody,
+									token: deferredToken,
+									sentAt: deferredWrite.sentAt(),
+								});
 						},
 						issuer,
 					);
@@ -7298,7 +7318,8 @@ export class SessionManager {
 						const batch = this.#atomicEntryBatch !== undefined;
 						// Its row tells later whether it landed ({@link #settleUnreadFile}): the body is not read for it here.
 						if (!batch && this.#diskEpoch === epoch) {
-							if (this.#noteUnanswered(sessionFile, error, { body, token: writeToken })) throw error;
+							const rewrite = { body, token: writeToken, sentAt: write.sentAt() };
+							if (this.#noteUnanswered(sessionFile, error, rewrite)) throw error;
 						}
 						// A body proven durable despite its failed acknowledgement has published, except while an
 						// atomic entry batch is open: the body carries the batch's uncommitted entries, so the

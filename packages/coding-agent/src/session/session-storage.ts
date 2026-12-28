@@ -408,6 +408,12 @@ export interface SessionStorageWriteOptions {
 	 * order ({@link confirmedExpectedFile}).
 	 */
 	onPublished?: (next: ExpectedFile) => void;
+	/**
+	 * Called before the write goes to the backend with the time it stores beside the body, the value a later
+	 * {@link SessionStorage.statSync} of the write that landed gives. It is later than the time of every write the store
+	 * knows. A store that keeps no such time does not call it.
+	 */
+	onSent?: (mtimeMs: number) => void;
 }
 
 /** A delete of a session file that reports the file it left at the path ({@link SessionStorage.deleteSessionWithArtifacts}). */
