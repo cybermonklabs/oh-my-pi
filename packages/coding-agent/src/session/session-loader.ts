@@ -21,9 +21,13 @@ import * as snapcompact from "@oh-my-pi/snapcompact";
 import { stripBom } from "../edit/normalize";
 import { Semaphore } from "../task/parallel";
 import {
+	type SessionCoverItem,
+	type SessionReadCover,
 	type SessionStorageChunk,
+	type SessionStorageChunksStart,
 	type SessionStorageFullRead,
 	type SessionStorageReadTitle,
+	type SessionStoredCover,
 	titledBytes,
 } from "./indexed-session-storage";
 import { isArchivedSessionPath } from "./session-archive";
@@ -168,6 +172,8 @@ export interface VisitEntriesFromFileStreamOptions {
 	onChunk?: (chunk: Uint8Array) => void;
 	/** Called with the stored bytes consumed, before any display title overlay, for persisted-size accounting. */
 	onStoredChunk?: (chunk: Uint8Array) => void;
+	/** Called with a stored read's start record, before any byte ({@link SessionStorage.readChunks} with `"stored"`). */
+	onStart?: (start: SessionStorageChunksStart) => void;
 	/**
 	 * Storage holding the transcript. A storage with `readChunks` (file and
 	 * key-indexed ones such as `session.storage: sql`) streams it; any other is
@@ -216,6 +222,8 @@ export interface SessionLoadResult {
 	malformedRecords: number;
 	/** Byte length of the snapshot actually parsed, or `null` when the path did not exist. */
 	sourceSize?: number | null;
+	/** Whether the last byte parsed is a line end; unset when the read parsed no byte. */
+	endsWithLineEnd?: boolean;
 	/** {@link sessionContentDigest} of the parsed snapshot, when the load was asked for one. */
 	sourceDigest?: string;
 	/**
@@ -230,6 +238,12 @@ export interface SessionLoadResult {
 	 * whether the session still holds that snapshot ({@link sessionSnapshotHolds}).
 	 */
 	sourceFingerprintRead?: "text" | "chunks";
+	/**
+	 * With {@link LoadSessionOptions.digest}, on a storage that checks reads by what they covered
+	 * ({@link SessionStorage.readStoredCover}): what this read covered, complete and of the size it parsed, which
+	 * {@link sessionSnapshotHolds} compares with what the store holds when asked (a `"cover"` proof).
+	 */
+	sourceCover?: SessionReadCover;
 	/**
 	 * The revision of the session this read was of, where the storage names revisions
 	 * ({@link SessionStorageStat.revision}): set by a caller that stated the path right before and right after the read
@@ -307,6 +321,7 @@ export function parseSessionContent(content: string, title?: SessionTitleUpdate)
 		titleSlot: slot,
 		malformedRecords,
 		sourceSize: Buffer.byteLength(content, "utf8"),
+		endsWithLineEnd: content.length > 0 ? content.endsWith("\n") : undefined,
 		invalidHeader: entries.length > 0 ? !isValidSessionHeader(entries[0]) : malformedRecords > 0,
 	};
 }
@@ -535,8 +550,15 @@ export interface SessionSuffixVisit {
 	malformedRecords: number;
 	/** Start byte of the proof range, including the byte before the requested line window. */
 	from: number;
-	/** SHA-256 of the raw bytes in `[from, size)`, for a later snapshot proof. */
+	/**
+	 * SHA-256 of the raw bytes in `[from, size)`, for a later snapshot proof: the proof of a cut read where its storage
+	 * names no revision ({@link SessionCutVisit.proof}), and on every storage the window a later read of the entries
+	 * before a resume's cut checks the session still holds when the full parse recovers them (`SessionHistory.basis`
+	 * in session-manager.ts), whatever was appended since.
+	 */
 	sha256: string;
+	/** Whether the last byte read is a line end; unset when the read gave no byte. */
+	endsWithLineEnd?: boolean;
 }
 
 /**
@@ -576,6 +598,7 @@ async function visitSuffixChunks(
 	let size = start;
 	let malformedRecords = 0;
 	const hasher = new Bun.CryptoHasher(SNAPSHOT_DIGEST_ALGORITHM);
+	let last: number | undefined;
 	const take = (line: Uint8Array, offset: number, terminated = true): void => {
 		if (!hasPayload(line, 0, line.length)) return;
 		if (startsWithByteOrderMark(line)) {
@@ -594,6 +617,7 @@ async function visitSuffixChunks(
 		for await (const chunk of chunks) {
 			size += chunk.byteLength;
 			hasher.update(chunk);
+			if (chunk.byteLength > 0) last = chunk[chunk.byteLength - 1];
 			for (const line of lines.appendAndFlushLines(chunk)) {
 				const offset = position;
 				position += line.byteLength + 1;
@@ -610,7 +634,13 @@ async function visitSuffixChunks(
 	}
 	const rest = lines.flush();
 	if (rest && !skipping) take(rest, position, false);
-	return { size, malformedRecords, from: start, sha256: hasher.digest("hex") };
+	return {
+		size,
+		malformedRecords,
+		from: start,
+		sha256: hasher.digest("hex"),
+		endsWithLineEnd: last === undefined ? undefined : last === 0x0a,
+	};
 }
 
 /** What {@link readSessionCut} read: the suffix, with the head and the revision of the session it came from. */
@@ -620,9 +650,12 @@ export interface SessionCutVisit extends SessionSuffixVisit {
 	/** The revision read, where the storage names revisions ({@link SessionStorageStat.revision}). */
 	revision: string | undefined;
 	/**
-	 * What tells whether a store that names no revision still holds what this read read ({@link sessionSnapshotHolds}).
+	 * What tells whether a store that names no revision still holds what this read read ({@link sessionSnapshotHolds}):
+	 * what the read covered, on a storage that checks that ({@link SessionStorage.readStoredCover}), else the read's
+	 * own head and bytes. Undefined for a read of a revision the storage names on a storage that does not check
+	 * covers: the revision binds it, and the caller compares the revision the path holds instead.
 	 */
-	proof: SessionSnapshotProof & { kind: "cut" };
+	proof: (SessionSnapshotProof & { kind: "cut" | "cover" }) | undefined;
 }
 
 /**
@@ -657,20 +690,38 @@ export async function readSessionCut(
 		return undefined;
 	}
 	const suffix = await visitSuffixChunks(filePath, bytesAfterStart(chunks), start, visit);
+	const cover = provedCover(storage, record.cover, suffix.size);
 	return {
 		...suffix,
 		// The size of the revision read: the suffix's size is where its last byte ends, the `start` bytes before it
 		// counted, so the head is judged by the parse the load of a session of that size runs.
 		head: adoptedHead(storage, filePath, suffix.size, record.head, record.title),
 		revision: record.revision,
-		proof: {
-			kind: "cut",
-			from: suffix.from,
-			size: suffix.size,
-			sha256: suffix.sha256,
-			head: cutHeadDigest(record.head, record.title),
-		},
+		proof: cover
+			? { kind: "cover", cover }
+			: record.revision !== undefined
+				? undefined
+				: {
+						kind: "cut",
+						from: suffix.from,
+						size: suffix.size,
+						sha256: suffix.sha256,
+						head: cutHeadDigest(record.head, record.title),
+					},
 	};
+}
+
+/**
+ * `cover`, what a read that parsed `size` bytes of a session on `storage` covered, as the proof of that read: only a
+ * complete one of that size, on a storage that can tell whether it still holds it
+ * ({@link SessionStorage.readStoredCover}).
+ */
+function provedCover(
+	storage: SessionStorage,
+	cover: SessionReadCover | undefined,
+	size: number,
+): SessionReadCover | undefined {
+	return cover?.complete && cover.size === size && storage.readStoredCover ? cover : undefined;
 }
 
 /** The stored bytes of a chunked read whose start record was taken already; the read closes with this one. */
@@ -1169,6 +1220,7 @@ export async function visitEntriesFromFileStream(
 		const shown = options.onChunk ? titledBytes(0) : undefined;
 		for await (const item of chunks) {
 			if (!(item instanceof Uint8Array)) {
+				options.onStart?.(item);
 				// The stored read's start record: the title the storage lays over the head is the session's.
 				const slot = shown?.(item);
 				if (item.title) parser.showTitle(item.title, slot);
@@ -1277,6 +1329,7 @@ export async function loadEntriesFromFileStream(
 	const entries: FileEntry[] = [];
 	let malformedRecords = 0;
 	let bytesConsumed = 0;
+	let lastStored: number | undefined;
 	// The stored bytes' digest, and the display bytes' once the read's start record lays a title slot over their head
 	// (`onChunk` gets that slot before any stored byte); without one the display bytes are the stored bytes, hashed
 	// once (see {@link snapshotFingerprint}).
@@ -1285,6 +1338,8 @@ export async function loadEntriesFromFileStream(
 		: undefined;
 	let storedSeen = false;
 	let titleSlot: SessionTitleUpdate | undefined;
+	// What the stored read covered, from its start record (SessionStorageChunksStart.cover).
+	let cover: SessionReadCover | undefined;
 	try {
 		titleSlot = await visitEntriesFromFileStream(
 			filePath,
@@ -1297,9 +1352,13 @@ export async function loadEntriesFromFileStream(
 				},
 				throwIfMissing: true,
 				chunks: options?.chunks,
+				onStart: start => {
+					cover = start.cover;
+				},
 				onStoredChunk: chunk => {
 					storedSeen = true;
 					bytesConsumed += chunk.byteLength;
+					if (chunk.byteLength > 0) lastStored = chunk[chunk.byteLength - 1];
 					digests?.stored.update(chunk);
 				},
 				onChunk: digests
@@ -1327,9 +1386,11 @@ export async function loadEntriesFromFileStream(
 		titleSlot,
 		malformedRecords,
 		sourceSize: bytesConsumed,
+		endsWithLineEnd: lastStored === undefined ? undefined : lastStored === 0x0a,
 		sourceDigest,
 		sourceFingerprint,
 		sourceFingerprintRead: sourceFingerprint === undefined ? undefined : "chunks",
+		sourceCover: digests ? provedCover(options?.storage ?? defaultSessionStorage(), cover, bytesConsumed) : undefined,
 		invalidHeader: entries.length > 0 ? !isValidSessionHeader(entries[0]) : malformedRecords > 0,
 	};
 }
@@ -1508,12 +1569,15 @@ function textFingerprint(text: string, title: SessionStorageReadTitle): { finger
 
 /**
  * What tells whether a store that names no revision ({@link SessionStorageStat.revision}) still holds the snapshot
- * of a session one read read ({@link sessionSnapshotHolds}). `"cut"`: a read from a compaction's cut
- * ({@link readSessionCut}), by the digest of the head and title its start record gave ({@link cutHeadDigest}) and by
- * the size and SHA-256 of its bytes from `from` on. `"text"` and `"chunks"`: a whole read, by the
- * {@link SessionLoadResult.sourceFingerprint} of the read of that kind.
+ * of a session one read read ({@link sessionSnapshotHolds}). `"cover"`: a read on a storage that checks reads by what
+ * they covered ({@link SessionStorage.readStoredCover}), by its size, its title and the digest of each stored unit it
+ * covered, as its client computed them from the bytes it read ({@link SessionReadCover}). `"cut"`: a read from a
+ * compaction's cut ({@link readSessionCut}) on another storage, by the digest of the head and title its start record
+ * gave ({@link cutHeadDigest}) and by the size and SHA-256 of its bytes from `from` on. `"text"` and `"chunks"`: a
+ * whole read on another storage, by the {@link SessionLoadResult.sourceFingerprint} of the read of that kind.
  */
 export type SessionSnapshotProof =
+	| { kind: "cover"; cover: SessionReadCover }
 	| { kind: "cut"; from: number; size: number; sha256: string; head: string }
 	| { kind: "text"; fingerprint: string }
 	| { kind: "chunks"; fingerprint: string };
@@ -1530,11 +1594,16 @@ function cutHeadDigest(head: Uint8Array, title: SessionStorageReadTitle): string
 }
 
 /**
- * Whether the session at `filePath` still holds the snapshot `proof` names, by one more read of the kind that took
- * it: for a cut, one more {@link SessionStorage.readChunksWithHead} from the same byte, whose head and title, size and
- * bytes must be the ones the cut read gave; for a whole read, one more whole read of its kind, whose fingerprint must
- * be the one the load took. False for a session gone, cut short or rewritten during this read
- * (`SessionReadConflictError`); another error rejects.
+ * Whether the session at `filePath` still holds the snapshot `proof` names. A `"cover"` proof asks the store what it
+ * holds now for the same read ({@link SessionStorage.readStoredCover}: one statement or script, whose server digests
+ * the stored units, so none of the session's bytes cross a wire), and the session holds the snapshot exactly where
+ * the size, the title and every unit's digest are the ones the read computed. This compare is the one place a
+ * store's revision (the SQL revision design's, which every write changes) takes the place of the cover. Any other
+ * proof is checked by one more read of the kind that took it, on the machine that holds the store: for a cut, one
+ * more {@link SessionStorage.readChunksWithHead} from the same byte, whose head and title, size and bytes must be
+ * the ones the cut read gave; for a whole read, one more whole read of its kind, whose fingerprint must be the one
+ * the load took. False for a session gone, cut short or rewritten during this read (`SessionReadConflictError`);
+ * another error rejects.
  */
 export async function sessionSnapshotHolds(
 	filePath: string,
@@ -1542,6 +1611,12 @@ export async function sessionSnapshotHolds(
 	proof: SessionSnapshotProof,
 ): Promise<boolean> {
 	try {
+		if (proof.kind === "cover") {
+			const read = proof.cover;
+			const byRevision = read.items.some(item => item.kind === "v");
+			const stored = await storage.readStoredCover?.(filePath, read.from, read.head, byRevision);
+			return stored !== undefined && sameCover(read, stored);
+		}
 		if (proof.kind === "text") {
 			const { text, title } = await readStoredText(storage, filePath);
 			return textFingerprint(text, title).fingerprint === proof.fingerprint;
@@ -1569,23 +1644,45 @@ export async function sessionSnapshotHolds(
 }
 
 /**
+ * Whether `stored`, what a store holds of a session ({@link SessionStorage.readStoredCover}), is what a read covered
+ * (`read`): the same size, the same title metadata, and the same items, each of the same kind and start with the
+ * same digest, whatever order the store gave them in.
+ */
+function sameCover(read: SessionStoredCover, stored: SessionStoredCover): boolean {
+	if (read.size !== stored.size || read.items.length !== stored.items.length) return false;
+	if (
+		read.title?.title !== stored.title?.title ||
+		read.title?.source !== stored.title?.source ||
+		read.title?.updatedAt !== stored.title?.updatedAt
+	) {
+		return false;
+	}
+	const key = (item: SessionCoverItem): string => `${item.kind}:${item.at}:${item.digest}`;
+	const held = new Set(stored.items.map(key));
+	return held.size === stored.items.length && read.items.every(item => held.has(key(item)));
+}
+
+/**
  * Parse a whole-text load once, retaining the digest and invalid-header policy of `loadSessionFile`: `text`, the
  * stored bytes, with `title`, the title the storage keeps beside them ({@link readStoredText}).
  */
 function loadSessionText(
-	text: string,
-	title: SessionStorageReadTitle,
+	read: SessionStorageFullRead,
+	storage: SessionStorage,
 	options?: LoadSessionOptions,
 ): { loaded: SessionLoadResult; sourceSize: number } {
+	const { text, title } = read;
 	// Parse and count the stored bytes, with the title the storage keeps beside them. The digest is that of the
 	// display bytes, as `sessionContentDigest` reads them (a title can project a short stored transcript to a whole
-	// 256-byte slot); the fingerprint covers the stored bytes too, as `sessionSnapshotFingerprint` reads them.
+	// 256-byte slot); the fingerprint covers the stored bytes too, as `sessionSnapshotFingerprint` reads them; what
+	// the read covered, where the storage checks that, is what tells whether the store still holds them.
 	const loaded = parseSessionContent(text, title);
 	if (options?.digest) {
 		const { fingerprint, display } = textFingerprint(text, title);
 		loaded.sourceDigest = display;
 		loaded.sourceFingerprint = fingerprint;
 		loaded.sourceFingerprintRead = "text";
+		loaded.sourceCover = provedCover(storage, read.cover, loaded.sourceSize ?? 0);
 	}
 	return {
 		loaded: loaded.invalidHeader ? { ...loaded, entries: [] } : loaded,
@@ -1628,7 +1725,7 @@ async function loadWithKnownSize(
 		options?.refresh && storage.readTextRefreshing
 			? await storage.readTextRefreshing(filePath, "stored")
 			: await readStoredText(storage, filePath);
-	return loadSessionText(read.text, read.title, options);
+	return loadSessionText(read, storage, options);
 }
 
 /**
@@ -1700,12 +1797,16 @@ export interface SessionFileVisit {
 	malformedRecords: number;
 	/** Bytes read, or `null` when the path did not exist. */
 	sourceSize: number | null;
+	/** Whether the last byte read is a line end; unset when the read gave no byte. */
+	endsWithLineEnd?: boolean;
 	/** Non-empty session data without a valid leading session header: nothing was visited. */
 	invalidHeader: boolean;
 	/** With {@link LoadSessionOptions.digest}: the read's {@link SessionLoadResult.sourceFingerprint}. */
 	sourceFingerprint?: string;
 	/** With {@link LoadSessionOptions.digest}: the read's {@link SessionLoadResult.sourceFingerprintRead}. */
 	sourceFingerprintRead?: "text" | "chunks";
+	/** With {@link LoadSessionOptions.digest}: the read's {@link SessionLoadResult.sourceCover}. */
+	sourceCover?: SessionReadCover;
 }
 
 /**
@@ -1737,9 +1838,11 @@ export function visitLoadedSession(
 		titleSlot: loaded.titleSlot,
 		malformedRecords: loaded.malformedRecords,
 		sourceSize: loaded.sourceSize ?? null,
+		endsWithLineEnd: loaded.endsWithLineEnd,
 		invalidHeader: loaded.invalidHeader,
 		sourceFingerprint: loaded.sourceFingerprint,
 		sourceFingerprintRead: loaded.sourceFingerprintRead,
+		sourceCover: loaded.sourceCover,
 	};
 }
 
@@ -1784,7 +1887,7 @@ export async function visitSessionFile(
 			return missingSessionVisit(caught, filePath, storage, options);
 		}
 		if (read !== undefined) {
-			const { loaded, sourceSize } = loadSessionText(read.text, read.title, options);
+			const { loaded, sourceSize } = loadSessionText(read, storage, options);
 			return visitLoadedSession({ ...loaded, sourceSize }, visit);
 		}
 		size = Number.POSITIVE_INFINITY;
@@ -1794,6 +1897,7 @@ export async function visitSessionFile(
 
 	let malformedRecords = 0;
 	let sourceSize = 0;
+	let lastStored: number | undefined;
 	let sawEntry = false;
 	let invalidHeader = false;
 	let visitorError: { error: unknown } | undefined;
@@ -1803,6 +1907,8 @@ export async function visitSessionFile(
 		? { stored: new Bun.CryptoHasher(SNAPSHOT_DIGEST_ALGORITHM) }
 		: undefined;
 	let storedSeen = false;
+	// What the stored read covered, from its start record (SessionStorageChunksStart.cover).
+	let cover: SessionReadCover | undefined;
 	try {
 		const titleSlot = await visitEntriesFromFileStream(
 			filePath,
@@ -1829,9 +1935,13 @@ export async function visitSessionFile(
 				onMalformedRecord: () => {
 					malformedRecords++;
 				},
+				onStart: start => {
+					cover = start.cover;
+				},
 				onStoredChunk: chunk => {
 					storedSeen = true;
 					sourceSize += chunk.byteLength;
+					if (chunk.byteLength > 0) lastStored = chunk[chunk.byteLength - 1];
 					digests?.stored.update(chunk);
 				},
 				onChunk: digests
@@ -1852,9 +1962,11 @@ export async function visitSessionFile(
 			titleSlot,
 			malformedRecords,
 			sourceSize,
+			endsWithLineEnd: lastStored === undefined ? undefined : lastStored === 0x0a,
 			invalidHeader: invalidHeader || (!sawEntry && malformedRecords > 0),
 			sourceFingerprint,
 			sourceFingerprintRead: sourceFingerprint === undefined ? undefined : "chunks",
+			sourceCover: digests ? provedCover(storage, cover, sourceSize) : undefined,
 		};
 	} catch (caught) {
 		if (visitorError) throw visitorError.error;
@@ -1926,7 +2038,7 @@ export async function probeSessionFile(
 			};
 		}
 		if (read !== undefined) {
-			const { loaded, sourceSize } = loadSessionText(read.text, read.title, options);
+			const { loaded, sourceSize } = loadSessionText(read, storage, options);
 			const first = loaded.entries[0];
 			return {
 				header: isValidSessionHeader(first) ? first : undefined,

@@ -24,6 +24,7 @@ import type {
 	SessionStorageFullRead,
 	SessionStorageIndexEntry,
 	SessionStorageReadTitle,
+	SessionStoredCover,
 } from "./indexed-session-storage";
 import type { SessionTitleSlotEntry } from "./session-entries";
 import { assertStoredSessionRange } from "./session-entry-ranges";
@@ -186,9 +187,25 @@ export class SessionWriteConflictError extends Error {
 export class SessionReadConflictError extends Error {
 	readonly path: string;
 
-	constructor(path: string) {
-		super(`Session file ${JSON.stringify(path)} was replaced or removed while it was read; read it again.`);
+	/** @param options `cause`: the store's own failure, where one refused the read and this reports it. */
+	constructor(path: string, options?: ErrorOptions) {
+		super(`Session file ${JSON.stringify(path)} was replaced or removed while it was read; read it again.`, options);
 		this.name = "SessionReadConflictError";
+		this.path = path;
+	}
+}
+
+/**
+ * A read of a session whose stored bytes are not UTF-8, on a store that hands its bytes over as decoded text
+ * (Redis): the text the read would give is not the bytes the store holds, so it gives none. Not a race: a read of
+ * the same bytes again meets the same bytes.
+ */
+export class SessionStoredBytesNotUtf8Error extends Error {
+	readonly path: string;
+
+	constructor(path: string) {
+		super(`Session file ${JSON.stringify(path)} cannot be read: its stored bytes are not UTF-8.`);
+		this.name = "SessionStoredBytesNotUtf8Error";
 		this.path = path;
 	}
 }
@@ -947,6 +964,24 @@ export interface SessionStorage {
 	 * backend that cannot give one) leaves the caller to read the session whole. Wrappers must forward it.
 	 */
 	readChunksWithHead?(path: string, fromByte: number, headBytes: number): AsyncIterable<SessionStorageChunk>;
+	/**
+	 * What the store holds now of the session at `path` for a read from `fromByte` with its first `headBytes` bytes
+	 * ({@link SessionStoredCover}): its size, its title metadata and the digest of each stored unit such a read covers,
+	 * from one statement (PostgreSQL, MySQL, MariaDB, SQLite) or one script (Redis) whose server computes the digests
+	 * over the stored bytes (SQLite reads them on its own machine), so none of the session's bytes cross a wire. The
+	 * view takes the path's stored size and time from the same answer. It equals the `cover` a read of the same
+	 * `fromByte` and `headBytes` gave ({@link SessionStorageChunksStart.cover}, {@link SessionStorageFullRead.cover})
+	 * exactly while the store holds that read's bytes and title. With `byRevision`, for a read whose cover names the
+	 * revision its store gave the bytes (a `"v"` item: Redis's generation token), a store that still holds a revision
+	 * answers with it and hashes nothing. Undefined when the path holds no session. Optional: a store without it
+	 * (file, memory storage) gives its reads no cover. Wrappers must forward it.
+	 */
+	readStoredCover?(
+		path: string,
+		fromByte: number,
+		headBytes: number,
+		byRevision?: boolean,
+	): Promise<SessionStoredCover | undefined>;
 	/**
 	 * {@link readText} of `path`, read afresh by its key: the store is read whether or not this storage's view holds
 	 * the path, after this storage's own queued writes of it, and the view takes the path's stored size and time, or

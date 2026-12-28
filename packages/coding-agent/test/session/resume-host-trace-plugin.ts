@@ -189,11 +189,12 @@ export function createResumeHostTracePlugin(options: ResumeHostTracePluginOption
 				"})) as ChunksStartRow[];\n\t\tresumeHostPartRows(path, 0, 0);",
 				file,
 			);
-			// A limited page gets the part that holds its limit as the bytes before it (`cut`): count what came back.
+			// A page returns each part's bytes within it (`bytes`), a slice of the part or all of it, or on PostgreSQL a
+			// part it holds whole as its text (`content`): count what came back.
 			code = replaceOne(
 				code,
-				"this.#readChunksOne(pass, page, { path, next: pass.next, end, cut, ...anchor, ...last }),\n\t\t\t)) as PartRow[];",
-				'this.#readChunksOne(pass, page, { path, next: pass.next, end, cut, ...anchor, ...last }),\n\t\t\t)) as PartRow[];\n\t\t\tresumeHostPartRows(path, parts.length, parts.reduce((sum, part) => sum + (part.cut?.byteLength ?? Buffer.byteLength(part.content!, "utf8")), 0));',
+				"this.#readChunksOne(pass, this.#q.readParts, { path, first, from, reach, end, ...anchor, ...last }),\n\t\t\t)) as PartRow[];",
+				'this.#readChunksOne(pass, this.#q.readParts, { path, first, from, reach, end, ...anchor, ...last }),\n\t\t\t)) as PartRow[];\n\t\t\tresumeHostPartRows(path, slices.length, slices.reduce((sum, slice) => sum + (slice.bytes?.byteLength ?? Buffer.byteLength(slice.content ?? "")), 0));',
 				file,
 			);
 			return `import { resumeHostPartRows } from ${helper};\n${code}`;

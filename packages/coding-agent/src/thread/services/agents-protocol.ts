@@ -9,6 +9,8 @@ import type {
 	AgentLifecycleDisposeOptions,
 	AgentReleaseOptions,
 	ColdReviveOptions,
+	CorpseReclaimOptions,
+	CorpseVerdict,
 	LiveAgentTarget,
 	LiveTargetOptions,
 } from "../../registry/agent-lifecycle";
@@ -97,6 +99,7 @@ export type AgentLifecycleProtocol = {
 	adopt: RpcMethod<[id: string, opts: AdoptOptions, expected?: AgentRefExpectation], void>;
 	has: RpcMethod<[id: string, expected?: AgentRefExpectation], boolean>;
 	reclaimDeadCorpse: RpcMethod<[id: string, expected: AgentRef], boolean>;
+	reclaimDeadCorpseVerdict: RpcMethod<[id: string, expected: AgentRef, options?: CorpseReclaimOptions], CorpseVerdict>;
 	abortParked: RpcMethod<[id: string, expected: AgentRef], boolean>;
 	manages: RpcMethod<[registry: AgentRegistryApi], boolean>;
 	isParking: RpcMethod<[id: string, expected?: AgentRefExpectation], boolean>;

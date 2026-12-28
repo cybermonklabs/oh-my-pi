@@ -124,6 +124,164 @@ export class WarmReviveInputsMissingError extends Error {
 
 const AGENT_RELEASE_GRACE_MS = 5000;
 
+/**
+ * How long {@link AgentLifecycleManager.reclaimDeadCorpse} waits for its reviver factories' answers: one deadline for
+ * the whole check, from its first ask, so a factory that joins later gets the time left, never a fresh bound. A factory
+ * reads the parked agent's transcript and, for a seance, first waits for the model catalog's background refresh, whose
+ * provider fetches are each bounded by 15 s (`RUNTIME_DYNAMIC_MODEL_FETCH_TIMEOUT_MS`); twice that leaves the transcript
+ * read room after a refresh that ran to its own bound. The spawn that asks holds the id's launch reservation while it
+ * waits, so a factory still silent then ends the wait: it may yet find the agent revivable, so the parked agent keeps
+ * the id and the spawn is refused with {@link ReviverFactoryUnansweredError}, which names that factory.
+ */
+export const RECLAIM_FACTORY_ANSWER_BOUND_MS = 30_000;
+
+/** How long a reclaim waits before it says what it waits for ({@link CorpseReclaimOptions.onWait}). */
+export const RECLAIM_WAIT_NOTICE_MS = 3_000;
+
+/** What a reclaim still waits for, once it has waited {@link RECLAIM_WAIT_NOTICE_MS}. */
+export interface ReclaimWait {
+	/** The id the parked agent holds. */
+	agentId: string;
+	/** The reviver factories that have not answered yet. */
+	factories: string[];
+	/** The bound on the whole check, from its first ask ({@link RECLAIM_FACTORY_ANSWER_BOUND_MS}). */
+	boundMs: number;
+}
+
+/** The progress line a spawn shows while a reclaim waits ({@link ReclaimWait}). */
+export function reclaimWaitText(wait: ReclaimWait): string {
+	return `waiting up to ${wait.boundMs / 1000} s for ${wait.factories.join(" and ")} to say whether parked agent ${wait.agentId} may revive`;
+}
+
+/** Options of {@link AgentLifecycleApi.reclaimDeadCorpseVerdict}. */
+export interface CorpseReclaimOptions {
+	/** The spawn's cancel: the reclaim stops waiting at once and keeps the parked agent, since no factory said none. */
+	signal?: AbortSignal;
+	/** Called from {@link RECLAIM_WAIT_NOTICE_MS} with the factories still silent, and again whenever that set changes. */
+	onWait?: (wait: ReclaimWait) => void;
+}
+
+/**
+ * How a spawn refused over a parked agent goes on: Vibe's runtime alone ends a parked agent ({@link
+ * AgentLifecycleApi.abortParked}), so no user command frees the id while the agent's transcript is kept.
+ */
+const SPAWN_ELSEWHERE = "spawn under another id, since no user command frees the id of a parked agent";
+
+/** That the reviver factories in `factories` did not say in time whether the parked agent can come back. */
+function silentFactoriesPart(factories: readonly string[], boundMs: number): string {
+	return `${factories.join(" and ")} did not answer within ${boundMs / 1000} s whether the parked agent that holds it can come back`;
+}
+
+/** Why a spawn's id stays with a parked agent whose reviver factories in `factories` did not answer in time. */
+function silentFactoriesReason(factories: readonly string[], boundMs: number): string {
+	return `${silentFactoriesPart(factories, boundMs)}; ${SPAWN_ELSEWHERE}`;
+}
+
+/** Why a reclaim the spawn cancelled kept the parked agent. */
+const RECLAIM_CANCELLED =
+	"the spawn was cancelled before every reviver factory said whether the parked agent that holds it can come back";
+
+/**
+ * The verdict of a reclaim that keeps a parked ref: each factory in `decisive` (one that can revive it, or that failed)
+ * and the factories in `silent` (still silent at the deadline) named in the reason, and the first failure as the cause.
+ */
+function keptVerdict(
+	id: string,
+	sessionFile: string,
+	decisive: readonly AskedFactory[],
+	silent: readonly string[],
+): CorpseVerdict {
+	const parts: string[] = [];
+	let cause: unknown;
+	for (const { name, answer } of decisive) {
+		if (answer?.kind === "revivable") parts.push(`${name} can revive the parked agent that holds it`);
+		if (answer?.kind !== "failed") continue;
+		// No answer: whether the ref can come back is unknown, and an unknown never reclaims.
+		const { error } = answer;
+		cause ??= error;
+		const said = error instanceof Error ? error.message : String(error);
+		parts.push(`${name} could not tell whether the parked agent that holds it can come back (${said})`);
+		const nested = error instanceof Error ? error.cause : undefined;
+		logger.warn("AgentLifecycleManager.reclaimDeadCorpse: kept the ref, its transcript gave no answer", {
+			id,
+			sessionFile,
+			factory: name,
+			error: said,
+			...(nested !== undefined ? { cause: nested instanceof Error ? nested.message : String(nested) } : {}),
+		});
+	}
+	if (silent.length > 0) {
+		// A factory still silent may yet find the ref revivable: it is kept, and the spawn learns which.
+		parts.push(silentFactoriesPart(silent, RECLAIM_FACTORY_ANSWER_BOUND_MS));
+		logger.warn("AgentLifecycleManager.reclaimDeadCorpse: kept the ref, a reviver factory did not answer in time", {
+			id,
+			sessionFile,
+			factories: silent,
+			boundMs: RECLAIM_FACTORY_ANSWER_BOUND_MS,
+		});
+	}
+	return {
+		reclaimed: false,
+		reason: `${parts.join("; ")}; ${SPAWN_ELSEWHERE}`,
+		...(cause !== undefined ? { cause } : {}),
+		...(decisive.length === 0 ? { silentFactories: [...silent] } : {}),
+	};
+}
+
+/** What {@link AgentLifecycleApi.reclaimDeadCorpseVerdict} found. */
+export interface CorpseVerdict {
+	/** True when the corpse was unregistered. */
+	reclaimed: boolean;
+	/** Why a parked ref with a transcript was kept, in the words a spawn's refusal carries; absent for any other ref. */
+	reason?: string;
+	/** The error of the reviver factory that kept the ref, when one failed (a seance's unavailable model). */
+	cause?: unknown;
+	/** The reviver factories that did not answer within {@link RECLAIM_FACTORY_ANSWER_BOUND_MS}. */
+	silentFactories?: string[];
+}
+
+/** How a spawn's refusal names the process-wide reviver factory ({@link ReviverFactoryUnansweredError}). */
+const PROCESS_WIDE_REVIVER_FACTORY = "the process-wide reviver factory";
+
+/** A reviver factory with the name a spawn's refusal gives it when it does not answer in time. */
+interface NamedReviverFactory {
+	readonly factory: PersistedSubagentReviverFactory;
+	readonly name: string;
+}
+
+/** One reviver factory's answer to a reclaim. */
+type ReviverFactoryAnswer = { kind: "revivable" } | { kind: "none" } | { kind: "failed"; error: unknown };
+
+/**
+ * A reviver factory a reclaim asked, with its answer once it lands (undefined while it is silent) and the time it
+ * landed by the clock (`Date.now()`).
+ */
+interface AskedFactory {
+	readonly name: string;
+	answer: ReviverFactoryAnswer | undefined;
+	answeredAt: number | undefined;
+}
+
+/** Ask `entry` whether `ref` can come back; its answer lands in the returned slot, and `rouse` wakes the reclaim. */
+function askReviverFactory(entry: NamedReviverFactory, ref: AgentRef, rouse: () => void): AskedFactory {
+	const slot: AskedFactory = { name: entry.name, answer: undefined, answeredAt: undefined };
+	const land = (answer: ReviverFactoryAnswer) => {
+		slot.answer = answer;
+		slot.answeredAt = Date.now();
+		rouse();
+	};
+	try {
+		// A direct `then`: an answer lands one turn after its factory settles, ahead of a deadline that fires later.
+		void entry.factory(ref).then(
+			reviver => land(reviver ? { kind: "revivable" } : { kind: "none" }),
+			(error: unknown) => land({ kind: "failed", error }),
+		);
+	} catch (error) {
+		land({ kind: "failed", error });
+	}
+	return slot;
+}
+
 async function persistAgentTombstone(sessionFile: string, storage: SessionStorage): Promise<void> {
 	const tombstone = getAgentTombstonePath(sessionFile);
 	try {
@@ -314,12 +472,19 @@ export interface AgentLifecycleDisposeOptions {
 export interface AgentLifecycleApi {
 	/** Install the factory used to cold-revive `parked` refs restored from disk. */
 	setPersistedSubagentReviverFactory(factory: PersistedSubagentReviverFactory, idleTtlMs: () => number): void;
+	/**
+	 * Add a factory a host scopes to one of its sessions, for a reclaim to ask; `name` names it in a spawn's refusal
+	 * when it does not answer in time. Returns its removal.
+	 */
+	addSessionReviverFactory(factory: PersistedSubagentReviverFactory, name: string): () => void;
 	/** Take ownership of a finished subagent and arm its idle TTL. */
 	adopt(id: string, opts: AdoptOptions, expected?: AgentRefExpectation): void;
 	/** True if the id is adopted (and still bound to `expected` when given). */
 	has(id: string, expected?: AgentRefExpectation): boolean;
-	/** Reclaim a provably-dead parked corpse so a fresh spawn can reuse its id. */
+	/** Reclaim a parked corpse no factory that read its transcript can bring back, so a spawn can reuse its id. */
 	reclaimDeadCorpse(id: string, expected: AgentRef): Promise<boolean>;
+	/** {@link reclaimDeadCorpse}, with why a parked ref it kept stays (what a refused spawn says). */
+	reclaimDeadCorpseVerdict(id: string, expected: AgentRef, options?: CorpseReclaimOptions): Promise<CorpseVerdict>;
 	/** End a parked ref no revive can bring back: `aborted`, in one step with the check that no revive holds it. */
 	abortParked(id: string, expected: AgentRef): Promise<boolean>;
 	/** True when this lifecycle owns `registry` (identity comparison). */
@@ -403,6 +568,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		this.#reopens.clear();
 		this.#parks.clear();
 		this.#persistedReviverFactory = undefined;
+		this.#sessionReviverFactories.clear();
 	}
 
 	readonly #registry: AgentRegistryApi;
@@ -427,6 +593,13 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	readonly #releaseWaiters = new Map<string, PromiseWithResolvers<void>>();
 	#unsubscribe: (() => void) | undefined;
 	#persistedReviverFactory: PersistedSubagentReviverFactory | undefined;
+	/**
+	 * Factories hosts scoped to one of their sessions ({@link addSessionReviverFactory}); only
+	 * {@link reclaimDeadCorpse} asks them.
+	 */
+	readonly #sessionReviverFactories = new Set<NamedReviverFactory>();
+	/** Wakes each reclaim waiting on its factories, so it asks a factory installed meanwhile at once. */
+	readonly #reclaimWaiters = new Set<() => void>();
 	/** Resolves the TTL applied when a cold-revived ref is adopted on demand (read per revive). */
 	#persistedReviveTtlMs: () => number = () => 0;
 	/** Set once {@link dispose} runs; blocks late revivals from adopting into a torn-down manager. */
@@ -450,6 +623,32 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	setPersistedSubagentReviverFactory(factory: PersistedSubagentReviverFactory, idleTtlMs: () => number): void {
 		this.#persistedReviverFactory = factory;
 		this.#persistedReviveTtlMs = idleTtlMs;
+		for (const rouse of this.#reclaimWaiters) rouse();
+	}
+
+	/**
+	 * Add a reviver factory a host scopes to one of its sessions because it cannot install one process-wide (ACP hosts
+	 * several top-level sessions in one process, each with its own auth, models and settings). This manager revives
+	 * nothing through it: {@link reclaimDeadCorpse} asks it, with the process-wide one, whether a parked ref can come
+	 * back, so a spawn never takes the id of an agent that session could revive. `name` names it in the refusal of a
+	 * spawn it did not answer in time ({@link ReviverFactoryUnansweredError}). Returns its removal, for the end of the
+	 * session.
+	 */
+	addSessionReviverFactory(factory: PersistedSubagentReviverFactory, name: string): () => void {
+		const entry: NamedReviverFactory = { factory, name };
+		this.#sessionReviverFactories.add(entry);
+		for (const rouse of this.#reclaimWaiters) rouse();
+		return () => {
+			this.#sessionReviverFactories.delete(entry);
+		};
+	}
+
+	/** Every reviver factory installed now: each session's, then the process-wide one. */
+	#reviverFactories(): NamedReviverFactory[] {
+		const factories = [...this.#sessionReviverFactories];
+		const processWide = this.#persistedReviverFactory;
+		if (processWide) factories.push({ factory: processWide, name: PROCESS_WIDE_REVIVER_FACTORY });
+		return factories;
 	}
 
 	/**
@@ -530,35 +729,133 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	/**
 	 * Reclaim a provably-dead parked corpse so a fresh spawn can reuse its id.
 	 * Refuses live, adopted, in-flight, or cold-revivable refs. For a parked ref
-	 * restored from disk, the persisted factory is consulted before removal
+	 * restored from disk, the reviver factories are consulted before removal
 	 * because cold revivers are created lazily by {@link ensureLive}.
+	 *
+	 * Only an answer reclaims. A factory answers for a transcript it read: a
+	 * reviver (the ref can come back) or none (its transcript holds no session
+	 * contract, its run was isolated, or its workspace is gone). Every factory
+	 * that can read the transcript is asked, the process-wide one and each one a
+	 * host scoped to one of its sessions ({@link addSessionReviverFactory}), and
+	 * the ref is reclaimed only when all of them answer none. The factories
+	 * installed when the ref is freed are the ones that answered: one a session
+	 * adds, or the process installs, while the others answer is asked too. A
+	 * factory that fails gave no answer, whatever the failure (a read the store refused,
+	 * `SessionReadConflictError`; a store that is down; a seance whose saved
+	 * model is not available now; anything it could not place), and where no
+	 * factory is installed there is none to ask: whether the ref can come back
+	 * is then unknown, so it stays registered and the reason is logged. Each
+	 * answer is awaited at most {@link RECLAIM_FACTORY_ANSWER_BOUND_MS}: a factory
+	 * silent by then may yet find the agent revivable, so the ref stays and the
+	 * verdict names it ({@link reclaimDeadCorpseVerdict}). A ref
+	 * with no transcript has nothing any factory could revive it from.
 	 *
 	 * Only refs in the registry this manager owns are touched; the transcript
 	 * stays readable at `history://<id>`. Returns true when the corpse was
 	 * unregistered.
 	 */
 	async reclaimDeadCorpse(id: string, expected: AgentRef): Promise<boolean> {
-		const ref = this.#registry.get(id);
-		if (ref !== expected || ref.status !== "parked" || ref.session) return false;
-		if (this.#adopted.has(id) || this.#parks.has(id) || this.#revivals.has(id)) return false;
+		return (await this.reclaimDeadCorpseVerdict(id, expected)).reclaimed;
+	}
 
-		const persistedFactory = ref.sessionFile ? this.#persistedReviverFactory : undefined;
-		if (persistedFactory) {
-			try {
-				if (await persistedFactory(ref)) return false;
-			} catch (error) {
-				logger.warn("AgentLifecycleManager.reclaimDeadCorpse: persisted reviver probe failed", {
-					id,
-					error: error instanceof Error ? error.message : String(error),
-				});
-				return false;
+	/**
+	 * {@link reclaimDeadCorpse}, with why a parked ref it kept stays: what a refused spawn says ({@link spawnIdRefusal}).
+	 * One deadline bounds the whole check ({@link RECLAIM_FACTORY_ANSWER_BOUND_MS}, from the first ask). A factory that
+	 * can revive the ref, or that fails, decides at once: the ref is kept with that factory's reason and error, whatever
+	 * the factories still silent would say. Only when every factory installed has answered none is the ref freed. An
+	 * answer that lands at or after the deadline, by the clock, is late and counts as none given: the verdict never
+	 * hangs on whether the deadline's timer or the answer runs first. A cancel (`options.signal`) ends the wait at once
+	 * and keeps the ref, since no factory said none.
+	 */
+	async reclaimDeadCorpseVerdict(
+		id: string,
+		expected: AgentRef,
+		options: CorpseReclaimOptions = {},
+	): Promise<CorpseVerdict> {
+		const held: CorpseVerdict = { reclaimed: false };
+		const { signal, onWait } = options;
+		const ref = this.#registry.get(id);
+		if (ref !== expected || ref.status !== "parked" || ref.session) return held;
+		if (this.#adopted.has(id) || this.#parks.has(id) || this.#revivals.has(id)) return held;
+		if (signal?.aborted) return { reclaimed: false, reason: RECLAIM_CANCELLED };
+		if (!ref.sessionFile) return { reclaimed: this.#registry.unregister(id, ref) };
+
+		const asked = new Map<PersistedSubagentReviverFactory, AskedFactory>();
+		let wake = Promise.withResolvers<void>();
+		const rouse = () => wake.resolve();
+		const deadlineAt = Date.now() + RECLAIM_FACTORY_ANSWER_BOUND_MS;
+		let deadlinePassed = false;
+		let noticed = false;
+		let notifiedFor: string | undefined;
+		const deadline = setTimeout(() => {
+			deadlinePassed = true;
+			rouse();
+		}, RECLAIM_FACTORY_ANSWER_BOUND_MS);
+		// The clock as well as the timer: a decisive answer that lands in the deadline's own turn, before the timer runs,
+		// still names the factories the deadline leaves silent.
+		const timedOut = () => deadlinePassed || Date.now() >= deadlineAt;
+		const notice = setTimeout(() => {
+			noticed = true;
+			rouse();
+		}, RECLAIM_WAIT_NOTICE_MS);
+		signal?.addEventListener("abort", rouse, { once: true });
+		this.#reclaimWaiters.add(rouse);
+		try {
+			for (;;) {
+				// Every factory installed now that was not asked yet: all of them at first, then any a session added, or
+				// the process installed, while the others were answering. It gets the time left before the deadline.
+				for (const entry of this.#reviverFactories()) {
+					if (!asked.has(entry.factory)) asked.set(entry.factory, askReviverFactory(entry, ref, rouse));
+				}
+				if (asked.size === 0) {
+					// No factory can read the transcript (a host that installs none): no answer, and an unknown never reclaims.
+					logger.warn(
+						"AgentLifecycleManager.reclaimDeadCorpse: kept the ref, no reviver factory can read its transcript",
+						{ id, sessionFile: ref.sessionFile },
+					);
+					return {
+						reclaimed: false,
+						reason: `no reviver factory is installed to read the transcript of the parked agent that holds it; ${SPAWN_ELSEWHERE}`,
+					};
+				}
+				const slots = [...asked.values()];
+				// An answer counts where it landed before the deadline, by the clock at its landing.
+				const inTime = slots.filter(slot => slot.answeredAt !== undefined && slot.answeredAt < deadlineAt);
+				const decisive = inTime.filter(slot => slot.answer?.kind !== "none");
+				const silent = slots.filter(slot => !inTime.includes(slot)).map(slot => slot.name);
+				if (decisive.length > 0) return keptVerdict(id, ref.sessionFile, decisive, timedOut() ? silent : []);
+				if (signal?.aborted) return { reclaimed: false, reason: RECLAIM_CANCELLED };
+				if (silent.length === 0) {
+					// The factories awaited I/O; another lifecycle operation may now own or
+					// have replaced this ref. Revalidate every reclaim invariant.
+					if (this.#registry.get(id) !== ref || ref.status !== "parked" || ref.session) return held;
+					if (this.#adopted.has(id) || this.#parks.has(id) || this.#revivals.has(id)) return held;
+					// Nothing was awaited since this pass found no factory left to ask: every factory installed now
+					// answered none.
+					return { reclaimed: this.#registry.unregister(id, ref) };
+				}
+				if (timedOut()) return keptVerdict(id, ref.sessionFile, [], silent);
+				const waitingFor = silent.join("\n");
+				if (noticed && waitingFor !== notifiedFor) {
+					notifiedFor = waitingFor;
+					try {
+						onWait?.({ agentId: id, factories: silent, boundMs: RECLAIM_FACTORY_ANSWER_BOUND_MS });
+					} catch (error) {
+						logger.warn("AgentLifecycleManager.reclaimDeadCorpse: the wait notice failed", {
+							id,
+							error: error instanceof Error ? error.message : String(error),
+						});
+					}
+				}
+				await wake.promise;
+				wake = Promise.withResolvers<void>();
 			}
-			// The factory awaited I/O; another lifecycle operation may now own or
-			// have replaced this ref. Revalidate every reclaim invariant.
-			if (this.#registry.get(id) !== ref || ref.status !== "parked" || ref.session) return false;
-			if (this.#adopted.has(id) || this.#parks.has(id) || this.#revivals.has(id)) return false;
+		} finally {
+			clearTimeout(deadline);
+			clearTimeout(notice);
+			signal?.removeEventListener("abort", rouse);
+			this.#reclaimWaiters.delete(rouse);
 		}
-		return this.#registry.unregister(id, ref);
 	}
 
 	/**
@@ -1184,6 +1481,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		this.#revivals.clear();
 		this.#parks.clear();
 		this.#persistedReviverFactory = undefined;
+		this.#sessionReviverFactories.clear();
 		if (AgentLifecycleManager.#global === this) AgentLifecycleManager.#global = undefined;
 	}
 
@@ -1349,24 +1647,72 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	}
 }
 
-/** A fresh spawn's id is held by another agent generation, so the spawn may not take it. */
+/**
+ * A fresh spawn's id is held by another agent generation, so the spawn may not take it. `reason` says why, in the
+ * message; `options.cause` carries it (the error of the reviver factory that kept a parked agent, or the reason).
+ */
 export class AgentIdOwnedError extends Error {
-	constructor(agentId: string) {
-		super(`Agent "${agentId}" is already owned by another session generation.`);
+	constructor(agentId: string, reason?: string, options?: ErrorOptions) {
+		super(
+			`Agent "${agentId}" is already owned by another session generation${reason ? `: ${reason}` : ""}.`,
+			options,
+		);
 	}
 }
 
 /**
- * Whether a fresh spawn may register `id` in `registry`: no agent holds it, or the one that does is a provably-dead
- * parked corpse — no live session, no reviver — which this reclaims (#8490). Reclaiming leaves the corpse's transcript
+ * A spawn's refusal when the id it asked for is held by a parked agent whose reviver factories did not all answer
+ * within {@link RECLAIM_FACTORY_ANSWER_BOUND_MS} whether it can come back: a silent factory may yet find it revivable,
+ * so the parked agent keeps the id. `factories` names the silent ones.
+ */
+export class ReviverFactoryUnansweredError extends AgentIdOwnedError {
+	readonly agentId: string;
+	readonly factories: string[];
+	readonly boundMs: number;
+
+	constructor(agentId: string, factories: string[], boundMs: number) {
+		const reason = silentFactoriesReason(factories, boundMs);
+		super(agentId, reason, { cause: reason });
+		this.name = "ReviverFactoryUnansweredError";
+		this.agentId = agentId;
+		this.factories = factories;
+		this.boundMs = boundMs;
+	}
+}
+
+/**
+ * Whether a fresh spawn may register `id` in `registry`: no agent holds it, or the one that does is a parked corpse —
+ * no live session, no reviver — that every reviver factory able to read its transcript found no way back for, which
+ * this reclaims (#8490, {@link AgentLifecycleManager.reclaimDeadCorpse}). Reclaiming leaves the corpse's transcript
  * readable at `history://`. The isolation runner and the task executor ask while they hold the id's launch reservation
  * ({@link AgentRegistryApi.reserveLaunch}), before the workspace and the spawn's transcript open, so no second launch
  * of the id passes in between; `createAgentSession` asks again before it writes the transcript it was handed. A
- * refused spawn changes nothing another agent owns.
+ * refused spawn changes nothing another agent owns. {@link spawnIdRefusal} also says why a spawn is refused.
  */
 export async function freeAgentIdForSpawn(registry: AgentRegistryApi, id: string): Promise<boolean> {
+	return (await spawnIdRefusal(registry, id)) === undefined;
+}
+
+/**
+ * The refusal a fresh spawn of `id` throws, or undefined when it may register the id ({@link freeAgentIdForSpawn}): a
+ * {@link ReviverFactoryUnansweredError} when a reviver factory did not say in time whether the parked agent holding
+ * the id can come back, else an {@link AgentIdOwnedError}. `options` carries the spawn's cancel and its wait notice
+ * ({@link CorpseReclaimOptions}).
+ */
+export async function spawnIdRefusal(
+	registry: AgentRegistryApi,
+	id: string,
+	options?: CorpseReclaimOptions,
+): Promise<AgentIdOwnedError | undefined> {
 	const current = registry.get(id);
-	if (!current) return true;
+	if (!current) return undefined;
 	const lifecycle = AgentLifecycleManager.global();
-	return lifecycle.manages(registry) && (await lifecycle.reclaimDeadCorpse(id, current));
+	if (!lifecycle.manages(registry)) return new AgentIdOwnedError(id);
+	const verdict = await lifecycle.reclaimDeadCorpseVerdict(id, current, options);
+	if (verdict.reclaimed) return undefined;
+	if (verdict.silentFactories?.length) {
+		return new ReviverFactoryUnansweredError(id, verdict.silentFactories, RECLAIM_FACTORY_ANSWER_BOUND_MS);
+	}
+	if (verdict.reason === undefined) return new AgentIdOwnedError(id);
+	return new AgentIdOwnedError(id, verdict.reason, { cause: verdict.cause ?? verdict.reason });
 }

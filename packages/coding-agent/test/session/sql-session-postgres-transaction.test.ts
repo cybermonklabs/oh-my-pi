@@ -169,9 +169,21 @@ const DELETE_STAGING = /^DELETE FROM "public"\.omp_session_files_parts WHERE pat
 const STAGED_BYTES =
 	/^SELECT octet_length\(content\) AS len FROM "public"\.omp_session_files_parts WHERE path = \$1 FOR UPDATE$/;
 const RENAME_PARTS = /^UPDATE "public"\.omp_session_files_parts SET path = /;
-const CHUNKS_START = /^SELECT byte_len, octet_length\(content\) AS content_len, /;
-const CHUNKS_PAGE =
-	/^SELECT start_offset, content FROM "public"\.omp_session_files_parts WHERE path = \$1 AND start_offset >= /;
+/** A chunked read's first query: the session's row (`lead_at` 0), then the parts of the head it was asked for. */
+const CHUNKS_START = /^SELECT 0 AS lead_at, byte_len, octet_length\(content\) AS content_len, /;
+/**
+ * A page of a chunked read: the session's bytes from `$1` up to `$2` at most, the parts it holds whole as text and
+ * the slice of a part it cuts at `$2` as bytes.
+ */
+const CHUNKS_PAGE = /^SELECT start_offset, octet_length\(content\) AS len, CASE WHEN start_offset >= /;
+/**
+ * What the store holds of a session for a read, in one statement (`DialectQueries.readCover`): the row's size, time
+ * and title, and the server's digest of each part the read covers; none of its bytes.
+ */
+const COVER_READ = /^SELECT 's' AS k, 0 AS o, r\.byte_len, r\.mtime_ms, /;
+/** The digest of the fake server's one part of a session of `size` bytes, at offset 0, as the server computes it. */
+const partDigestOf = (size: number): string =>
+	new Bun.CryptoHasher("sha256").update(`0:${"x".repeat(size)}`).digest("hex");
 /** An exact range read: only the bytes of the range, cut in the query from the row and the parts it overlaps. */
 const RANGE_READ = /^SELECT bytes FROM \(SELECT 0 AS range_start, /;
 /** The title columns of a session row no title update or titled full write set, as each read of the row gives them. */
@@ -519,19 +531,34 @@ function answer(
 		const size = server.sessions.get(session) ?? 0;
 		return reply([
 			{
+				lead_at: 0,
 				byte_len: size,
 				content_len: 0,
 				...UNTITLED,
 				head: new Uint8Array(),
+				lead_row: new Uint8Array(),
 				first_part: size > 0 ? 0 : -1,
 				first_id: size > 0 ? "1" : null,
 			},
 		]);
 	}
+	if (COVER_READ.test(sql)) {
+		// The session's bytes are one part at offset 0, none in the row: its row, then that part's digest.
+		if (session === undefined) return reply([]);
+		const size = server.sessions.get(session) ?? 0;
+		return reply([
+			{ k: "s", o: 0, byte_len: size, mtime_ms: 1, ...UNTITLED, d: null },
+			...(size > 0 ? [{ k: "r", o: 0, byte_len: null, mtime_ms: null, ...UNTITLED, d: partDigestOf(size) }] : []),
+		]);
+	}
 	if (CHUNKS_PAGE.test(sql)) {
-		// A page from `next` (the second value): the session's one part when the page starts at it.
-		const size = server.sessions.get(first) ?? 0;
-		return reply(size > 0 && Number(bound[1]) === 0 ? [{ start_offset: 0, content: "x".repeat(size) }] : []);
+		// A page from the first value up to the second: the session's one part, whole as text when it ends by the page's
+		// end, else cut there as bytes, when the page starts at it.
+		const size = session === undefined ? 0 : (server.sessions.get(session) ?? 0);
+		const [from, end] = [Number(bound[0]), Number(bound[1])];
+		if (size === 0 || from !== 0) return reply([]);
+		if (size <= end) return reply([{ start_offset: 0, len: size, content: "x".repeat(size), bytes: null }]);
+		return reply([{ start_offset: 0, len: size, content: null, bytes: Buffer.from("x".repeat(end)) }]);
 	}
 	if (RANGE_READ.test(sql)) {
 		// The session's bytes are one part at offset 0, none in the row; the driver reads that part whole.
@@ -2114,6 +2141,21 @@ const OPERATIONS = {
 			[CHUNKS_START, "read"],
 			[CHUNKS_PAGE, "read"],
 		],
+	},
+	readCover: {
+		async drive(fake) {
+			// A session of two bytes: the server digests its one part, and none of its bytes come back.
+			fake.server.sessions.set(FILE, 2);
+			const storage = await claiming(fake);
+			expect(await storage.readStoredCover?.(FILE, 0, 0)).toEqual({
+				size: 2,
+				title: undefined,
+				items: [{ kind: "r", at: 0, digest: partDigestOf(2) }],
+			});
+			// A path that holds no session has none.
+			expect(await storage.readStoredCover?.(OTHER_FILE, 0, 0)).toBeUndefined();
+		},
+		sites: [[COVER_READ, "read"]],
 	},
 	readRange: {
 		async drive(fake) {

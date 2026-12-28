@@ -53,7 +53,7 @@ async function createSqlite(): Promise<{ client: InstanceType<typeof SQL>; stora
  */
 function recordQueries(
 	client: InstanceType<typeof SQL>,
-	onRows?: (query: string, rows: unknown[]) => void,
+	onRows?: (query: string, rows: unknown[], values: unknown[] | undefined) => void,
 ): { client: SqlSessionStorageClient; queries: string[] } {
 	const queries: string[] = [];
 	const wrapped: SqlSessionStorageClient = {
@@ -61,7 +61,7 @@ function recordQueries(
 		async unsafe(query, values) {
 			queries.push(query);
 			const rows = await client.unsafe(query, values);
-			onRows?.(query, rows);
+			onRows?.(query, rows, values);
 			return rows;
 		},
 		transaction(callback) {
@@ -340,12 +340,16 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 		await client.end();
 	});
 
-	it("readChunks streams the parts in start_offset order, a part per chunk, from any offset", async () => {
+	it("readChunks gives a part per chunk and cuts only a part longer than its page, from any offset", async () => {
 		const { client, storage } = await createSqlite();
 		const path = "/sessions/p/parts.jsonl";
-		// Three-byte characters put the full write's 1 MiB cut one byte early; each append is a part of its own size.
+		// Three-byte characters put the full write's 1 MiB cut one byte early; each append is a part of its own size,
+		// the first one 13 MiB of four-byte characters, longer than a page.
 		const body = `${"€".repeat(400_000)}\n`;
-		const appends = Array.from({ length: 10 }, (_, n) => `${n}:${"😀".repeat(n * 30_000)}€\n`);
+		const appends = [
+			`L:${"😀".repeat((13 * MiB) / 4)}\n`,
+			...Array.from({ length: 10 }, (_, n) => `${n}:${"😀".repeat(n * 30_000)}€\n`),
+		];
 		await storage.writeText(path, body);
 		const writer = storage.openWriter(path);
 		for (const line of appends) await writer.append(line);
@@ -357,9 +361,29 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 				[path],
 			)) as Array<{ len: number }>
 		).map(part => part.len);
+		// The pages of a read from the start reach 1, 2, 4 and 8 MiB past where the last one stopped, then 12 MiB. A
+		// page holds the part the read is in and the parts after it that start before its reach, whole, within 12 MiB
+		// of where it starts: a later part that would run past that starts the next page, and a part longer than that
+		// comes cut there, as one chunk each side of the cut.
+		let total = 0;
+		const partEnds = partSizes.map(size => (total += size));
+		const ends: number[] = [];
+		for (let at = 0, span = MiB, part = 0; at < expected.length; span = Math.min(span * 2, 12 * MiB)) {
+			const reach = Math.min(at + span, expected.length);
+			const bound = at + 12 * MiB;
+			at = Math.min(partEnds[part]!, bound);
+			ends.push(at);
+			if (at < partEnds[part]!) continue;
+			for (part++; part < partEnds.length && partEnds[part - 1]! < reach && partEnds[part]! <= bound; part++) {
+				at = partEnds[part]!;
+				ends.push(at);
+			}
+		}
+		const chunkSizes = ends.map((end, n) => end - (ends[n - 1] ?? 0));
+		expect(chunkSizes.length).toBeGreaterThan(partSizes.length);
 
 		const chunks = await Array.fromAsync(storage.readChunks(path));
-		expect(chunks.map(chunk => chunk.byteLength)).toEqual(partSizes);
+		expect(chunks.map(chunk => chunk.byteLength)).toEqual(chunkSizes);
 		expect(Buffer.concat(chunks).equals(expected)).toBe(true);
 
 		const bodyBytes = Buffer.byteLength(body);
@@ -452,9 +476,9 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 		let paged = 0;
 		let pages = 0;
 		const { client } = recordQueries(raw, (query, rows) => {
-			if (!query.startsWith("SELECT start_offset, content FROM")) return;
+			if (!query.startsWith("SELECT start_offset, ")) return;
 			pages++;
-			for (const row of rows as Array<{ content: string }>) paged += Buffer.byteLength(row.content);
+			for (const row of rows as Array<{ bytes: Uint8Array | null }>) paged += row.bytes?.byteLength ?? 0;
 		});
 		const storage = await createLoaded({ client });
 		const path = "/sessions/p/windowed.jsonl";
@@ -495,21 +519,23 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 			1,
 			Buffer.byteLength(legacy),
 		]);
-		// Where the bytes the read's statements returned end: the row's own from the read's offset, a part's from its
-		// start, whole or cut.
+		// Where the bytes the read's statements returned end: the row's own from the read's offset, a part's from where
+		// the page starts (its first value) or from the part's start, when that is later.
 		let from = 0;
 		let reach = 0;
-		const { client } = recordQueries(raw, (query, rows) => {
+		const { client } = recordQueries(raw, (query, rows, values) => {
 			for (const row of rows as Array<Record<string, unknown>>) {
 				// An empty head (a read from at or past the row's own bytes) returned no byte, so it reaches nowhere.
-				if (query.startsWith("SELECT byte_len, ") && row.head instanceof Uint8Array && row.head.byteLength > 0) {
+				if (
+					query.startsWith("SELECT 0 AS lead_at, ") &&
+					row.head instanceof Uint8Array &&
+					row.head.byteLength > 0
+				) {
 					reach = Math.max(reach, from + row.head.byteLength);
 				}
-				if (!query.startsWith("SELECT start_offset, ")) continue;
-				// A part comes back whole as its content, or cut as its bytes before the limit.
-				const returned =
-					row.cut instanceof Uint8Array ? row.cut.byteLength : Buffer.byteLength(String(row.content));
-				reach = Math.max(reach, Number(row.start_offset) + returned);
+				if (!query.startsWith("SELECT start_offset, ") || !(row.bytes instanceof Uint8Array)) continue;
+				const at = Math.max(Number(row.start_offset), Number(values?.[0]));
+				reach = Math.max(reach, at + row.bytes.byteLength);
 			}
 		});
 		// A synchronous call (`openWriter`) refuses a path the storage has not loaded, as every other case here loads it.
