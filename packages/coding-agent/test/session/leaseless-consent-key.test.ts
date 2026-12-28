@@ -23,6 +23,7 @@ import {
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { RedisClient } from "bun";
+import { cleanupRedisPrefix } from "../helpers/redis-session-fixture";
 import { transcript } from "./sql-session-lease-fixture";
 
 setDefaultTimeout(60_000);
@@ -43,14 +44,17 @@ function refusal(id: string): string {
 	);
 }
 
-/** A store under `prefix` on a client of its own, which `capture` is handed. */
+/**
+ * A store under `prefix` on a client of its own, which `capture` is handed. Its cleanup deletes every key under
+ * `prefix`, so the last of a prefix's stores to close leaves none.
+ */
 async function sharedStore(prefix: string, capture?: (client: RedisClient) => void): Promise<RedisSessionStorage> {
 	const client = new RedisClient(REDIS_URL);
 	const storage = await RedisSessionStorage.create({ client, prefix });
 	capture?.(client);
 	cleanups.push(async () => {
 		await storage.drain().catch(() => undefined);
-		client.close();
+		await cleanupRedisPrefix(client, prefix);
 	});
 	return storage;
 }

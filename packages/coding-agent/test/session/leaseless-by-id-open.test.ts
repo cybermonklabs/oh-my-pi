@@ -15,6 +15,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { defaultSessionStorage, setDefaultSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { getConfigRootDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { RedisClient } from "bun";
+import { cleanupRedisPrefix } from "../helpers/redis-session-fixture";
 import { transcript } from "./sql-session-lease-fixture";
 
 setDefaultTimeout(60_000);
@@ -39,10 +40,11 @@ async function goneDirectorySession() {
 	const dir = TempDir.createSync("@omp-leaseless-by-id-");
 	cleanups.push(() => dir.remove());
 	const client = new RedisClient(REDIS_URL);
-	const storage = await RedisSessionStorage.create({ client, prefix: `omp-leaseless-by-id:${crypto.randomUUID()}:` });
+	const prefix = `omp-leaseless-by-id:${crypto.randomUUID()}:`;
+	const storage = await RedisSessionStorage.create({ client, prefix });
 	cleanups.push(async () => {
 		await storage.drain().catch(() => undefined);
-		client.close();
+		await cleanupRedisPrefix(client, prefix);
 	});
 	const storageBefore = defaultSessionStorage();
 	cleanups.push(() => setDefaultSessionStorage(storageBefore));

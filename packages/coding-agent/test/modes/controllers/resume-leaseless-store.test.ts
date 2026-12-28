@@ -31,6 +31,7 @@ import * as natives from "@oh-my-pi/pi-natives";
 import { getConfigRootDir, postmortem, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import { RedisClient } from "bun";
+import { cleanupRedisPrefix } from "../../helpers/redis-session-fixture";
 import { transcript } from "../../session/sql-session-lease-fixture";
 
 const REDIS_URL = process.env.OMP_TEST_REDIS_URL;
@@ -91,13 +92,11 @@ describe.skipIf(!REDIS_URL)("/resume on a store that takes no ownership lease", 
 		const tempDir = TempDir.createSync("@pi-resume-leaseless-");
 		cleanups.push(() => tempDir.remove());
 		const client = new RedisClient(REDIS_URL);
-		const storage = await RedisSessionStorage.create({
-			client,
-			prefix: `omp-resume-leaseless:${crypto.randomUUID()}:`,
-		});
+		const prefix = `omp-resume-leaseless:${crypto.randomUUID()}:`;
+		const storage = await RedisSessionStorage.create({ client, prefix });
 		cleanups.push(async () => {
 			await storage.drain().catch(() => undefined);
-			client.close();
+			await cleanupRedisPrefix(client, prefix);
 		});
 		return { storage, ...(await pickerOn(storage, tempDir)) };
 	}
@@ -183,13 +182,11 @@ async function leaselessLaunch(): Promise<LeaselessLaunch> {
 	const tempDir = TempDir.createSync("@pi-restart-leaseless-");
 	cleanups.push(() => tempDir.remove());
 	const client = new RedisClient(REDIS_URL);
-	const storage = await RedisSessionStorage.create({
-		client,
-		prefix: `omp-restart-leaseless:${crypto.randomUUID()}:`,
-	});
+	const prefix = `omp-restart-leaseless:${crypto.randomUUID()}:`;
+	const storage = await RedisSessionStorage.create({ client, prefix });
 	cleanups.push(async () => {
 		await storage.drain().catch(() => undefined);
-		client.close();
+		await cleanupRedisPrefix(client, prefix);
 	});
 	setDefaultSessionStorage(storage);
 	setAgentDir(tempDir.join("agent"));
