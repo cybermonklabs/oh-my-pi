@@ -4,7 +4,7 @@ import * as path from "node:path";
 import type { Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
-import { isEnoent } from "@oh-my-pi/pi-utils";
+import { $flag, isEnoent } from "@oh-my-pi/pi-utils";
 
 export async function withEnv(
 	overrides: Record<string, string | undefined>,
@@ -93,7 +93,7 @@ export interface AuthGatewayE2EStatus {
 	reason?: string;
 }
 
-export const AUTH_GATEWAY_E2E_URL = Bun.env.OMP_E2E_GATEWAY_URL ?? "http://127.0.0.1:4000";
+export const AUTH_GATEWAY_E2E_URL = Bun.env.OMP_TEST_E2E_GATEWAY_URL ?? "http://127.0.0.1:4000";
 
 const AUTH_GATEWAY_TOKEN_PATH = path.join(os.homedir(), ".omp", "auth-gateway.token");
 const AUTH_GATEWAY_HEALTH_TIMEOUT_MS = 500;
@@ -106,7 +106,8 @@ export function checkAuthGatewayE2EAvailable(): Promise<AuthGatewayE2EStatus> {
 }
 
 async function readAuthGatewayE2EStatus(): Promise<AuthGatewayE2EStatus> {
-	if (!Bun.env.E2E) return { ok: false, reason: "E2E env not set" };
+	// A value, not presence: E2E=0 (or false, no, off) keeps the live legs off, as e2eApiKey does.
+	if (!$flag("E2E")) return { ok: false, reason: "E2E is not 1, true, yes or on" };
 	let token: string;
 	try {
 		token = (await Bun.file(AUTH_GATEWAY_TOKEN_PATH).text()).trim();
