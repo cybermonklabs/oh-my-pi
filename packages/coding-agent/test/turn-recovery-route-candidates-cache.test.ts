@@ -18,6 +18,7 @@ import { ModelRouter } from "@oh-my-pi/pi-coding-agent/session/model-router";
 import { cfgRetryFallbackChains, cfgRetryModelFallback } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { COLLECT_DEADLINE_MS, collected } from "./helpers/gc";
 
 const definition = {
 	name: "Fixture",
@@ -174,6 +175,25 @@ describe("TurnRecovery.routeCandidates cache", () => {
 		expect(walksAfterFirst).toBeGreaterThan(0);
 		for (let i = 0; i < 10; i++) expect(recovery.routeCandidates(requested).map(c => c.spelling)).toEqual(fresh());
 		expect(walk.mock.calls.length).toBe(walksAfterFirst);
+	});
+
+	// If this regresses, each live session keeps the whole catalog of every route it asked for before a rebuild.
+	test("keeps no replaced catalog alive for a route it was asked for before", async () => {
+		const { registry, recovery, requested } = await setup();
+		const other = registry.find("route-b", "beta") as Model;
+		const replaced = (() => {
+			recovery.routeCandidates(other);
+			return new WeakRef<object>(registry.getAvailable());
+		})();
+		registry.registerProvider("route-d", {
+			api: "openai-completions",
+			baseUrl: "https://route-d.example.invalid/v1",
+			apiKey: "key-route-d",
+			models: [{ ...definition, id: "delta" }],
+		});
+		recovery.routeCandidates(requested);
+		expect(await collected(replaced, COLLECT_DEADLINE_MS)).toBe(true);
+		expect(recovery.routeCandidates(requested).length).toBe(3);
 	});
 
 	test("a caller that changes a returned list or record does not change the next answer", async () => {

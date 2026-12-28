@@ -831,6 +831,8 @@ export class TurnRecovery {
 			authChecks: ReadonlyArray<readonly [Model, boolean]>;
 		}
 	>();
+	/** The available-model snapshot {@link #routeWalks} were read from, held weakly: a replaced catalog can go. */
+	#routeWalksSnapshot: WeakRef<readonly Model[]> | undefined;
 	#retryAbortController: AbortController | undefined;
 	/**
 	 * Whether the latest {@link abortRetry} stops the turn (the user's Esc, an abort)
@@ -2977,6 +2979,11 @@ export class TurnRecovery {
 		if (!cfgRetryModelFallback.get(this.#host.settings) || this.#host.modelFallbackDisabled?.()) {
 			return [first, ...this.#walkRouteCandidates(requested, requestedSelector, requestedRoute).rest];
 		}
+		const available = this.#host.modelRegistry.getAvailable();
+		if (this.#routeWalksSnapshot?.deref() !== available) {
+			this.#routeWalks.clear();
+			this.#routeWalksSnapshot = new WeakRef(available);
+		}
 		const walkId = `${requestedRoute}\u0000${requestedSelector}`;
 		const key = this.#routeWalkKey(requested);
 		let walk = this.#routeWalks.get(walkId);
@@ -2990,14 +2997,15 @@ export class TurnRecovery {
 	}
 
 	/**
-	 * Every input of the chain walk besides the requested route and selector and the
-	 * configured-auth checks it made ({@link #sameAuth}): the requested model, the
-	 * settings (chains, roles, provider order), the model usage order the resolver
-	 * ranks matches by, the registry's catalog and credentials (its available-model
-	 * snapshot, which changes with either), its runtime registrations (its
-	 * composition epoch: a discovery-only provider changes which wildcard chain
-	 * applies without changing the snapshot), the session's recorded role, and its
-	 * list candidates, by value, since their arrays are exposed.
+	 * Every input of the chain walk besides the requested route and selector, the
+	 * configured-auth checks it made ({@link #sameAuth}) and the registry's catalog
+	 * and credentials (its available-model snapshot, which changes with either:
+	 * {@link #routeWalksSnapshot}): the requested model, the settings (chains, roles,
+	 * provider order), the model usage order the resolver ranks matches by, the
+	 * registry's runtime registrations (its composition epoch: a discovery-only
+	 * provider changes which wildcard chain applies without changing the snapshot),
+	 * the session's recorded role, and its list candidates, by value, since their
+	 * arrays are exposed.
 	 */
 	#routeWalkKey(requested: Model): unknown[] {
 		const settings = this.#host.settings;
@@ -3007,7 +3015,6 @@ export class TurnRecovery {
 			requested,
 			settings.revision,
 			settings.getStorage()?.getModelUsageOrder(),
-			registry.getAvailable(),
 			registry.compositionEpoch,
 			this.#host.sessionManager?.getLastModelChangeRole?.({ skipEphemeral: true }),
 			candidates?.role,
