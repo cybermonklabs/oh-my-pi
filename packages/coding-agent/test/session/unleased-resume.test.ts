@@ -12,7 +12,7 @@ import * as fsp from "node:fs/promises";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
-import { restoreArchivedSession } from "@oh-my-pi/pi-coding-agent/session/session-archive";
+import { claimRestoreLease, restoreArchivedSession } from "@oh-my-pi/pi-coding-agent/session/session-archive";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	FileSessionStorage,
@@ -486,6 +486,16 @@ describe("a resume on file storage whose lease cannot be taken", () => {
 	});
 });
 
+/** Restore `archive` the way `omp gc --restore` does: under the session's writer lease, taken for the restore. */
+async function restoreUnderLease(archive: string, agentDir: string): Promise<void> {
+	const held = await claimRestoreLease(archive, agentDir);
+	try {
+		await restoreArchivedSession(held.lease, archive, agentDir);
+	} finally {
+		held.release();
+	}
+}
+
 describe("an archived session whose lease cannot be taken", () => {
 	it("is refused before its transcript is published and its archive copy dropped", async () => {
 		const { dir, owners } = scratch();
@@ -498,7 +508,7 @@ describe("an archived session whose lease cannot be taken", () => {
 		fs.writeFileSync(archive, Bun.gzipSync(Buffer.from(transcript(id, "archived", dir.path()))));
 		const archived = fs.readFileSync(archive);
 		unusable(dir, owners);
-		await expect(restoreArchivedSession(archive, agentDir)).rejects.toThrow(refusal(id, owners));
+		await expect(restoreUnderLease(archive, agentDir)).rejects.toThrow(refusal(id, owners));
 		expect({ live: fs.existsSync(live), archive: fs.readFileSync(archive).equals(archived) }).toEqual({
 			live: false,
 			archive: true,
@@ -517,7 +527,7 @@ describe("an archived session whose lease cannot be taken", () => {
 		fs.writeFileSync(archive, Bun.gzipSync(Buffer.from(transcript(id, "archived", dir.path()))));
 		const archived = fs.readFileSync(archive);
 		unusable(dir, owners);
-		await expect(restoreArchivedSession(archive, agentDir)).rejects.toThrow(refusal(id, owners));
+		await expect(restoreUnderLease(archive, agentDir)).rejects.toThrow(refusal(id, owners));
 		expect({ live: fs.existsSync(live), archive: fs.readFileSync(archive).equals(archived) }).toEqual({
 			live: false,
 			archive: true,
@@ -536,19 +546,29 @@ describe("an archived session whose lease cannot be taken", () => {
 		// What another process would meet at the moment the archive copy is dropped: the transcript is at its live
 		// path by then, so a claim granted there would let that process write the session this restore is opening.
 		const atRemoval: Array<{ live: boolean; taken: boolean }> = [];
+		// The removal takes the archive off its name (a rename to a private name) and drops it there, or, before
+		// round 8, removed the name: either is the moment of removal.
+		const atArchive = (target: unknown) => {
+			if (path.resolve(String(target)) !== path.resolve(archive)) return;
+			const elsewhere = new FileSessionStorage().claimSession(id, live, { writer: true });
+			atRemoval.push({ live: fs.existsSync(live), taken: elsewhere !== null });
+			elsewhere?.();
+		};
 		const realRm = fsp.rm.bind(fsp);
+		const realRename = fsp.rename.bind(fsp);
 		const rm = spyOn(fsp, "rm").mockImplementation((async (target: string, options?: object) => {
-			if (path.resolve(String(target)) === path.resolve(archive)) {
-				const elsewhere = new FileSessionStorage().claimSession(id, live, { writer: true });
-				atRemoval.push({ live: fs.existsSync(live), taken: elsewhere !== null });
-				elsewhere?.();
-			}
+			atArchive(target);
 			return await realRm(target, options);
 		}) as typeof fsp.rm);
+		const rename = spyOn(fsp, "rename").mockImplementation((async (source: string, destination: string) => {
+			atArchive(source);
+			return await realRename(source, destination);
+		}) as typeof fsp.rename);
 		try {
-			await restoreArchivedSession(archive, agentDir);
+			await restoreUnderLease(archive, agentDir);
 		} finally {
 			rm.mockRestore();
+			rename.mockRestore();
 		}
 		expect(atRemoval).toEqual([{ live: true, taken: false }]);
 		expect(fs.existsSync(live)).toBe(true);
@@ -601,7 +621,7 @@ describe("a resume on SQLite whose lease cannot be taken", () => {
 		const holder = new FileSessionStorage().claimSession(id, live, { writer: true });
 		expect(holder).toBeFunction();
 		cleanups.push(() => holder?.());
-		await expect(restoreArchivedSession(archive, agentDir)).rejects.toThrow(
+		await expect(restoreUnderLease(archive, agentDir)).rejects.toThrow(
 			`Session ${id} cannot be restored: another omp process holds it`,
 		);
 		expect({
@@ -626,7 +646,7 @@ describe("a resume on SQLite whose lease cannot be taken", () => {
 		fs.writeFileSync(archive, Bun.gzipSync(Buffer.from(body)));
 		const archived = fs.readFileSync(archive);
 		unusable(dir, owners);
-		await expect(restoreArchivedSession(archive, agentDir)).rejects.toThrow(refusal(id, owners));
+		await expect(restoreUnderLease(archive, agentDir)).rejects.toThrow(refusal(id, owners));
 		expect({ live: fs.existsSync(live), archive: fs.readFileSync(archive).equals(archived) }).toEqual({
 			live: false,
 			archive: true,

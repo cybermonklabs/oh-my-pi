@@ -149,7 +149,7 @@ import {
 } from "./session-entries";
 import { currentRuntimeIdentity, type RuntimeIdentity } from "./runtime-identity";
 import type { SessionStorageChunk } from "./indexed-session-storage";
-import { isArchivedSessionPath, restoreArchivedSession } from "./session-archive";
+import { claimRestoreLease, isArchivedSessionPath, restoreArchivedSession } from "./session-archive";
 import {
 	findMostRecentSessionWithContinuation,
 	findRecentSessionContinuation,
@@ -7306,8 +7306,17 @@ export class SessionManager {
 			const requestedFile = preloaded
 				? sessionFile
 				: await SessionManager.#sessionKey(sessionFile, this.#storage, options?.newSession?.parentSession);
+			// An archived session comes back under its own lease, from a writer claim the store confirmed at its live
+			// path before anything moves; the restore checks that lease at each step and the claim goes back after.
 			resolvedSessionFile = isArchivedSessionPath(requestedFile)
-				? (await restoreArchivedSession(requestedFile)).sessionPath
+				? await (async () => {
+						const { lease, release } = await claimRestoreLease(requestedFile);
+						try {
+							return (await restoreArchivedSession(lease, requestedFile)).sessionPath;
+						} finally {
+							release();
+						}
+					})()
 				: requestedFile;
 			// Keep this point read after pending writes, claim release and archive restoration. On Redis it reads
 			// the transcript and its stored row together; neither the resolver nor #open's earlier workspace probe

@@ -6,7 +6,11 @@ import { pipeline } from "node:stream/promises";
 import { createGunzip, gzipSync } from "node:zlib";
 import { type GcResult, runGcCommand } from "@oh-my-pi/pi-coding-agent/cli/gc-cli";
 import { exportFromFile } from "@oh-my-pi/pi-coding-agent/export/html";
-import { restoreArchivedSession } from "@oh-my-pi/pi-coding-agent/session/session-archive";
+import {
+	claimRestoreLease,
+	type RestoredSession,
+	restoreArchivedSession,
+} from "@oh-my-pi/pi-coding-agent/session/session-archive";
 import { withGcLock } from "@oh-my-pi/pi-coding-agent/session/gc-lock";
 import { SESSION_TITLE_SLOT_BYTES } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { resolveResumableSession } from "@oh-my-pi/pi-coding-agent/session/session-listing";
@@ -62,6 +66,16 @@ async function archiveEverything(): Promise<GcResult> {
 			retainNewestPerCwd: 0,
 		},
 	});
+}
+
+/** Restore `archive` the way `omp gc --restore` does: under the session's writer lease, taken for the restore. */
+async function restore(archive: string): Promise<RestoredSession> {
+	const held = await claimRestoreLease(archive, root);
+	try {
+		return await restoreArchivedSession(held.lease, archive, root);
+	} finally {
+		held.release();
+	}
 }
 
 beforeEach(async () => {
@@ -277,7 +291,7 @@ test("restoring an archived session waits for a maintenance run instead of faili
 	});
 	await acquired.promise;
 
-	const restoring = restoreArchivedSession(archiveFile, root);
+	const restoring = restore(archiveFile);
 	// The lock is a file and waiting for it is a real retry loop against the
 	// real clock; there is no signal to await for "the restore is queued".
 	await Bun.sleep(100);
@@ -334,11 +348,11 @@ test("a damaged archive is reported as unreadable, not as a session that does no
 
 test("opening an archived session a second time finds the one already restored", async () => {
 	await archiveEverything();
-	const first = await restoreArchivedSession(archiveFile, root);
+	const first = await restore(archiveFile);
 
 	// What a second process that queued for the lock sees: the archive is gone
 	// and the live transcript is there, which is what it wanted.
-	const second = await restoreArchivedSession(archiveFile, root);
+	const second = await restore(archiveFile);
 
 	expect(second.sessionPath).toBe(first.sessionPath);
 	expect(await Bun.file(sessionFile).exists()).toBe(true);
@@ -353,7 +367,7 @@ test("a restore whose artifact tree did not come back can be finished by a retry
 	// the archive beside the `.gz` the first attempt kept.
 	await Bun.write(sessionFile, Bun.gunzipSync(await fs.readFile(archiveFile)));
 
-	const second = await restoreArchivedSession(archiveFile, root);
+	const second = await restore(archiveFile);
 
 	expect(second.artifactsRestored).toBe(true);
 	expect(await Bun.file(path.join(artifacts, "sub.jsonl")).text()).toContain("sub-1");
@@ -364,7 +378,7 @@ test("a restore refuses an archive that is not the session already at that path"
 	await archiveEverything();
 	await Bun.write(sessionFile, sessionBody(SESSION_ID, "a different conversation", root));
 
-	await expect(restoreArchivedSession(archiveFile, root)).rejects.toThrow("different session file");
+	await expect(restore(archiveFile)).rejects.toThrow("different session file");
 	expect(await Bun.file(archiveFile).exists()).toBe(true);
 });
 
@@ -385,7 +399,7 @@ test("a restore never replaces a session another process started at the path whi
 		return realStat(target);
 	}) as typeof fs.stat);
 	try {
-		await expect(restoreArchivedSession(archiveFile, root)).rejects.toThrow("different session file");
+		await expect(restore(archiveFile)).rejects.toThrow("different session file");
 	} finally {
 		stat.mockRestore();
 		other.release?.();
@@ -407,7 +421,7 @@ test("a half-restored session that has since been resumed still gets its artifac
 		`${JSON.stringify({ type: "message", id: "m3", message: { role: "user", content: "later" } })}\n`,
 	);
 
-	const restored = await restoreArchivedSession(archiveFile, root);
+	const restored = await restore(archiveFile);
 
 	expect(restored.artifactsRestored).toBe(true);
 	expect(await Bun.file(path.join(artifacts, "sub.jsonl")).text()).toContain("sub-1");
@@ -424,7 +438,7 @@ test("a restore never overwrites a live artifact file with the archived copy", a
 	await Bun.write(sessionFile, Bun.gunzipSync(await fs.readFile(archiveFile)));
 	await Bun.write(path.join(artifacts, "sub.jsonl"), "NEWER-LIVE\n");
 
-	await restoreArchivedSession(archiveFile, root);
+	await restore(archiveFile);
 
 	expect(await Bun.file(path.join(artifacts, "sub.jsonl")).text()).toBe("NEWER-LIVE\n");
 });
@@ -440,7 +454,7 @@ test("a restore interrupted mid-copy leaves no partial file for the retry to mis
 	await fs.mkdir(artifacts, { recursive: true });
 	await Bun.write(path.join(artifacts, "sub.jsonl.1.2.restore.tmp"), "COMPLETE-SUBAG");
 
-	const restored = await restoreArchivedSession(archiveFile, root);
+	const restored = await restore(archiveFile);
 
 	expect(restored.artifactsRestored).toBe(true);
 	expect(await Bun.file(path.join(artifacts, "sub.jsonl")).text()).toBe("COMPLETE-SUBAGENT-TRANSCRIPT\n");
@@ -454,7 +468,7 @@ test("a restore reports a live directory standing where an archived artifact fil
 	await Bun.write(sessionFile, Bun.gunzipSync(await fs.readFile(archiveFile)));
 	await fs.mkdir(path.join(artifacts, "sub.jsonl"), { recursive: true });
 
-	const restored = await restoreArchivedSession(archiveFile, root);
+	const restored = await restore(archiveFile);
 
 	expect(restored.artifactsRestored).toBe(false);
 	expect(restored.notRestored.join("\n")).toContain("artifact tree");
@@ -548,7 +562,7 @@ test("a restore of a title-prefixed archive refuses while another writer holds t
 	const held = new FileSessionStorage().claimSession(SPANNING_ID, live, { writer: true });
 	expect(held).not.toBeNull();
 	try {
-		await expect(restoreArchivedSession(archive, root)).rejects.toThrow("another omp process holds it");
+		await expect(restore(archive)).rejects.toThrow("another omp process holds it");
 	} finally {
 		held?.();
 	}
@@ -560,7 +574,7 @@ test("a restore of a title-prefixed archive refuses while another writer holds t
 test("the same title-prefixed archive restores when nobody holds the session", async () => {
 	const { archive, live } = await titledSpanningArchive();
 
-	const restored = await restoreArchivedSession(archive, root);
+	const restored = await restore(archive);
 
 	expect(restored.sessionPath).toBe(live);
 	expect(await Bun.file(live).exists()).toBe(true);
@@ -576,7 +590,7 @@ test("a restore refuses a held session whose header is past the header prefix re
 	const held = new FileSessionStorage().claimSession(SPANNING_ID, live, { writer: true });
 	expect(held).not.toBeNull();
 	try {
-		await expect(restoreArchivedSession(archive, root)).rejects.toThrow("another omp process holds it");
+		await expect(restore(archive)).rejects.toThrow("another omp process holds it");
 	} finally {
 		held?.();
 	}
@@ -585,7 +599,7 @@ test("a restore refuses a held session whose header is past the header prefix re
 
 	// The control: with nobody holding it, the same oversized archive restores, so the refusal above is the
 	// holder's and not the size's.
-	const restored = await restoreArchivedSession(archive, root);
+	const restored = await restore(archive);
 	expect(restored.sessionPath).toBe(live);
 });
 
@@ -596,7 +610,7 @@ test("a restore refuses an archive whose session id cannot be read at all, rathe
 	const live = path.join(getSessionsDir(root), "--work--", "no-header.jsonl");
 	await Bun.write(archive, gzipSync(Buffer.from(`${JSON.stringify({ type: "message", id: "m1" })}\n`)));
 
-	await expect(restoreArchivedSession(archive, root)).rejects.toThrow("names no session");
+	await expect(restore(archive)).rejects.toThrow("names no session");
 
 	expect(await Bun.file(live).exists()).toBe(false);
 	expect(await Bun.file(archive).exists()).toBe(true);
@@ -627,7 +641,7 @@ test("a restore refuses an archive whose name and header name different sessions
 	const held = new FileSessionStorage().claimSession(HEADER_ID, live, { writer: true });
 	expect(held).not.toBeNull();
 	try {
-		await expect(restoreArchivedSession(archive, root)).rejects.toThrow(
+		await expect(restore(archive)).rejects.toThrow(
 			`its name says session ${NAME_ID} and the header of its transcript says session ${HEADER_ID}`,
 		);
 	} finally {
