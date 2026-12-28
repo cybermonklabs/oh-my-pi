@@ -13,17 +13,17 @@
 //! hook, copying uncommitted changes) runs outside it.
 //!
 //! The lock holds across omp processes: its holder also holds the OS lock
-//! (`flock`, `LockFileEx`) of [`LOCK_FILE`] in the common dir, and writes its
-//! pid to [`HOLDER_FILE`]. A wait for the lock is bounded and visible: past
-//! [`WAIT_NOTICE`] it says once which process holds it, past [`WAIT_LIMIT`] it
-//! gives up with [`RegistrationLockError::TimedOut`], and the start it waits
-//! for can cancel it ([`with_wait_hooks`]). Only a lock file that cannot be
-//! created for want of permission (or on a read-only filesystem), or whose
-//! filesystem refuses file locks (`ENOLCK`, as on an NFS mount without a lock
-//! daemon), makes the lock fall back to one within this process, which it
-//! says once. Any other failure to open or lock the file is waited out like a
-//! held lock: a Windows sharing violation, for one, is another process that
-//! has the file open.
+//! (`flock`, `LockFileEx`) of [`LOCK_FILE`] in the common dir, and names its
+//! process in [`HOLDER_FILE`] ([`name_holder`]). A wait for the lock is
+//! bounded and visible: past [`WAIT_NOTICE`] it says once which process holds
+//! it, past [`WAIT_LIMIT`] it gives up with
+//! [`RegistrationLockError::TimedOut`], and the start it waits for can cancel
+//! it ([`with_wait_hooks`]). Only a lock file that cannot be created for want
+//! of permission (or on a read-only filesystem), or whose filesystem refuses
+//! file locks (`ENOLCK`, as on an NFS mount without a lock daemon), makes the
+//! lock fall back to one within this process, which it says once. Any other
+//! failure to open or lock the file is waited out like a held lock: a Windows
+//! sharing violation, for one, is another process that has the file open.
 //!
 //! A holder that died (killed during its `git worktree add`) can leave a
 //! registration half written, which every later `git worktree add` of the
@@ -32,14 +32,17 @@
 //! name, its own pid and that pid's start time. The next holder removes a
 //! half-written registration only when an intent names it and its writer is
 //! dead: the pid is gone, or now names a process that started at another
-//! time ([`remove_dead_writers_registration`]). A half-written registration
-//! that no intent names is left alone and told once: a `git worktree add` run
-//! outside omp, which takes no lock (stock Git takes none either), may be
-//! writing it.
+//! time ([`remove_dead_writers_registration`]). It reads that registration
+//! alone: every start of the repository waits for the lock, twice, so what a
+//! holder does under it adds up over a burst of starts. A half-written
+//! registration that no intent names is left alone and told once: a `git
+//! worktree add` run outside omp, which takes no lock (stock Git takes none
+//! either), may be writing it. A holder looks for those at most once per
+//! [`UNCLAIMED_LOOK_INTERVAL`] ([`tell_unclaimed_registrations`]).
 
 use std::{
 	cell::RefCell,
-	collections::HashSet,
+	collections::{HashMap, HashSet},
 	fmt,
 	fs::{self, File, OpenOptions, TryLockError},
 	io,
@@ -82,6 +85,12 @@ const MAX_PAUSE: Duration = Duration::from_millis(25);
 /// whether its start was cancelled or its time is up.
 const IN_PROCESS_PAUSE: Duration = Duration::from_millis(50);
 
+/// How long after a holder of this process looked over every registration of
+/// a repository for half-written ones that no intent names
+/// ([`tell_unclaimed_registrations`]) the next one looks again. The look reads
+/// each registration under the lock.
+const UNCLAIMED_LOOK_INTERVAL: Duration = Duration::from_mins(1);
+
 /// Common dirs whose registrations this process is writing or deleting now.
 static HELD: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
 /// Signalled each time a common dir leaves [`HELD`].
@@ -90,6 +99,9 @@ static RELEASED: Condvar = Condvar::new();
 static TOLD_FALLBACK: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
 /// Half-written registrations whose being left alone has been told.
 static TOLD_UNCLAIMED: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
+/// When a holder of this process last looked over the registrations of each
+/// common dir for half-written ones that no intent names.
+static LOOKED_UNCLAIMED: LazyLock<Mutex<HashMap<PathBuf, Instant>>> = LazyLock::new(Mutex::default);
 /// When this process started, as [`process_start`] reads it.
 static OWN_START: LazyLock<Option<u64>> = LazyLock::new(|| process_start(std::process::id()));
 
@@ -379,6 +391,22 @@ fn file_holder(common_dir: &Path) -> String {
 		)
 }
 
+/// Write this process's pid to [`HOLDER_FILE`] of `common_dir`, unless the
+/// file names it already, as it does while this process takes the lock again
+/// and again (each isolated start takes it twice). A rewrite truncates the
+/// file, and ext4 (`auto_da_alloc`) and XFS start writing out a file that was
+/// truncated and written again when it is closed: under write load the close
+/// waits, under the lock that every start of the repository waits for. Only
+/// a holder writes the file, so what it says under the lock holds.
+fn name_holder(common_dir: &Path) {
+	let path = common_dir.join(HOLDER_FILE);
+	let pid = format!("{}\n", std::process::id());
+	if fs::read(&path).is_ok_and(|named| named == pid.as_bytes()) {
+		return;
+	}
+	let _ = fs::write(path, pid);
+}
+
 fn lock(common_dir: &Path, policy: &Policy) -> Result<RegistrationGuard, RegistrationLockError> {
 	let key = fs::canonicalize(common_dir).unwrap_or_else(|_| common_dir.to_path_buf());
 	let mut wait = Wait {
@@ -434,11 +462,12 @@ fn lock(common_dir: &Path, policy: &Policy) -> Result<RegistrationGuard, Registr
 		None => None,
 	};
 	if let Some(file) = file {
-		let _ = fs::write(guard.key.join(HOLDER_FILE), format!("{}\n", std::process::id()));
+		name_holder(&guard.key);
 		guard.file = Some(file);
 		// Only with the lock of every omp process: under the fallback another
 		// process may be writing a registration now.
 		remove_dead_writers_registration(&guard.key);
+		tell_unclaimed_registrations(&guard.key);
 	}
 	Ok(guard)
 }
@@ -502,33 +531,26 @@ fn tell_fallback(common_dir: &Path, lock_file: &Path, step: &str, err: &io::Erro
 /// `git worktree add` writes `locked` (`initializing`), `gitdir`, `commondir`
 /// and `HEAD`, each created empty and then filled; with the lock held, no omp
 /// step is writing one now, and every `git worktree add` of the repository
-/// dies on one. A half-written registration that no dead writer's intent
-/// names stays, told once; so does one someone locked with a reason of their
-/// own.
+/// dies on one. Only the registration a dead writer's intent names is read;
+/// one locked with a reason of its own stays.
 fn remove_dead_writers_registration(common_dir: &Path) {
 	let intent_file = common_dir.join(INTENT_FILE);
 	// A live writer no longer holds the lock: its add is over, whatever
 	// became of its intent.
-	let dead = Intent::read(&intent_file).filter(|intent| !intent.writer_alive());
-	if let Ok(entries) = fs::read_dir(common_dir.join("worktrees")) {
-		for entry in entries.filter_map(Result::ok) {
-			if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-				continue;
-			}
-			let admin = entry.path();
-			let Some(gap) = incomplete(&admin) else {
-				continue;
-			};
-			if !dead.as_ref().is_some_and(|intent| intent.names(&admin)) {
-				tell_unclaimed(&admin, &gap);
-				continue;
-			}
+	if let Some(intent) = Intent::read(&intent_file).filter(|intent| !intent.writer_alive()) {
+		// A name of more than one component names no registration
+		// (`Intent::names` compares the last one with the whole name).
+		let admin = common_dir.join("worktrees").join(&intent.name);
+		if fs::symlink_metadata(&admin).is_ok_and(|meta| meta.is_dir())
+			&& intent.names(&admin)
+			&& let Some(gap) = incomplete(&admin)
+		{
 			match fs::remove_dir_all(&admin) {
 				Ok(()) => notice(&format!(
 					"removed the incomplete worktree registration {} ({gap}), left by omp process {} \
 					 that died while it wrote it",
 					admin.display(),
-					dead.as_ref().map_or(0, |intent| intent.pid)
+					intent.pid
 				)),
 				Err(err) => notice(&format!(
 					"cannot remove the incomplete worktree registration {} ({gap}): {err}",
@@ -540,6 +562,42 @@ fn remove_dead_writers_registration(common_dir: &Path) {
 	// After the registration: a removal cut short leaves the intent for the
 	// next holder.
 	let _ = fs::remove_file(intent_file);
+}
+
+/// Tell ([`tell_unclaimed`]) each half-written registration of `common_dir`
+/// that no dead writer's intent names, which the holder leaves alone. Only a
+/// holder whose notices someone hears looks, and at most once per
+/// [`UNCLAIMED_LOOK_INTERVAL`] in this process: the look reads every
+/// registration of the repository, under the lock.
+fn tell_unclaimed_registrations(common_dir: &Path) {
+	if !HOOKS.with(|hooks| hooks.borrow().is_some()) {
+		return;
+	}
+	{
+		let mut looked = LOOKED_UNCLAIMED
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner);
+		let now = Instant::now();
+		if looked
+			.get(common_dir)
+			.is_some_and(|at| now.duration_since(*at) < UNCLAIMED_LOOK_INTERVAL)
+		{
+			return;
+		}
+		looked.insert(common_dir.to_path_buf(), now);
+	}
+	let Ok(entries) = fs::read_dir(common_dir.join("worktrees")) else {
+		return;
+	};
+	for entry in entries.filter_map(Result::ok) {
+		if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+			continue;
+		}
+		let admin = entry.path();
+		if let Some(gap) = incomplete(&admin) {
+			tell_unclaimed(&admin, &gap);
+		}
+	}
 }
 
 /// Say, once per registration and process, that the half-written
@@ -889,6 +947,45 @@ mod tests {
 		let _ = fs::remove_dir_all(dir);
 	}
 
+	/// A holder whose process the holder file names already leaves the file
+	/// as it is: a rewrite truncates it, and the close of a file truncated and
+	/// written again can wait for the disk ([`name_holder`]), under the lock.
+	/// A holder of another process than the file names writes its own pid.
+	#[test]
+	fn a_holder_the_holder_file_names_leaves_the_file_alone() {
+		let dir = scratch("holder-named");
+		let holder = dir.join(HOLDER_FILE);
+		let own = format!("{}\n", std::process::id());
+		// A time no write gives the file: a rewrite sets it to now.
+		let long_ago = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(86_400);
+		let age = |path: &Path| {
+			File::options()
+				.write(true)
+				.open(path)
+				.unwrap()
+				.set_modified(long_ago)
+				.unwrap();
+		};
+		let written = |path: &Path| fs::metadata(path).unwrap().modified().unwrap() != long_ago;
+		drop(lock_worktree_registrations(&dir).unwrap());
+		let first = fs::read_to_string(&holder).unwrap();
+		age(&holder);
+		drop(lock_worktree_registrations(&dir).unwrap());
+		let again = (fs::read_to_string(&holder).unwrap(), written(&holder));
+		// Control: a file that names another process is written again.
+		fs::write(&holder, "1\n").unwrap();
+		age(&holder);
+		drop(lock_worktree_registrations(&dir).unwrap());
+		let other = (fs::read_to_string(&holder).unwrap(), written(&holder));
+		assert_eq!(
+			(first, again, other),
+			(own.clone(), (own.clone(), false), (own, true)),
+			"(first holder's file, the same process's next holder: file and rewritten, another \
+			 process's file then: file and rewritten)"
+		);
+		let _ = fs::remove_dir_all(dir);
+	}
+
 	/// A wait that reaches its limit gives up with an error that names itself
 	/// and the holder.
 	#[test]
@@ -1160,6 +1257,73 @@ mod tests {
 		assert!(result.is_ok(), "{result:?}");
 		assert!(live.exists(), "a live writer's registration went");
 		assert!(outside.exists(), "an outside git's fresh registration went");
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	/// A burst of holders looks over the registrations of their repository
+	/// for half-written ones that no intent names once, not each holder: the
+	/// look reads every registration under the lock, which each start of the
+	/// repository waits for twice, so a look per holder adds up over a burst
+	/// of starts.
+	#[test]
+	fn a_burst_of_holders_looks_over_the_registrations_once() {
+		let dir = scratch("look-burst");
+		half_written(&dir, "first");
+		let (looked, first) = noticed(Arc::default(), || lock_worktree_registrations(&dir).map(drop));
+		half_written(&dir, "second");
+		let (next, second) = noticed(Arc::default(), || lock_worktree_registrations(&dir).map(drop));
+		assert!(looked.is_ok() && next.is_ok(), "{looked:?} {next:?}");
+		assert_eq!(first.len(), 1, "{first:?}");
+		assert!(second.is_empty(), "the next holder looked over the registrations again: {second:?}");
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	/// The first holder past [`UNCLAIMED_LOOK_INTERVAL`] after a look looks
+	/// again, and tells what was half written since.
+	#[test]
+	fn the_first_holder_past_the_interval_looks_again() {
+		let dir = scratch("look-again");
+		let (looked, first) = noticed(Arc::default(), || lock_worktree_registrations(&dir).map(drop));
+		let second = half_written(&dir, "second");
+		// As if the interval had passed since that look.
+		let past = Instant::now()
+			.checked_sub(UNCLAIMED_LOOK_INTERVAL)
+			.expect("a clock that runs longer than the interval");
+		LOOKED_UNCLAIMED
+			.lock()
+			.unwrap()
+			.insert(fs::canonicalize(&dir).unwrap(), past);
+		let (again, notices) =
+			noticed(Arc::default(), || lock_worktree_registrations(&dir).map(drop));
+		assert!(looked.is_ok() && again.is_ok(), "{looked:?} {again:?}");
+		assert!(first.is_empty(), "{first:?}");
+		assert_eq!(notices.len(), 1, "{notices:?}");
+		assert!(
+			notices[0].contains(&format!("{}", second.display())),
+			"{notices:?} names no {}",
+			second.display()
+		);
+		let _ = fs::remove_dir_all(dir);
+	}
+
+	/// A dead writer's intent whose name is more than one path component
+	/// removes nothing, also a half-written registration where that name
+	/// leads: no omp writes such a name.
+	#[test]
+	fn an_intent_named_past_the_registrations_removes_nothing() {
+		let dir = scratch("intent-escape");
+		let target = dir.join("aside");
+		fs::create_dir_all(dir.join("worktrees")).unwrap();
+		fs::create_dir_all(&target).unwrap();
+		fs::write(target.join("locked"), "initializing\n").unwrap();
+		fs::write(target.join("gitdir"), "").unwrap();
+		let (pid, start) = killed_process();
+		intent_of(&dir, "../aside", pid, start);
+		let (result, notices) =
+			noticed(Arc::default(), || lock_worktree_registrations(&dir).map(drop));
+		assert!(result.is_ok(), "{result:?}");
+		assert!(target.exists(), "a dead writer's intent removed {} {notices:?}", target.display());
+		assert!(!dir.join(INTENT_FILE).exists(), "the dead writer's intent stayed");
 		let _ = fs::remove_dir_all(dir);
 	}
 
