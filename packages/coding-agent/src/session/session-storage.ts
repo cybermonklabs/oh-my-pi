@@ -574,8 +574,8 @@ const SESSION_STORE_UNAVAILABLE_CODE = "ERR_SESSION_STORE_UNAVAILABLE";
 
 /**
  * Error codes of a store that refuses writes, by kind: a file system that is full (`ENOSPC`, `EDQUOT`),
- * or that is read-only or denies the write; Bun's SQL client with a PostgreSQL connection refused,
- * closed or not answered; a SQLite database that is full, or read-only; and a provider's store that
+ * or that is read-only or denies the write; Bun's SQL client with a PostgreSQL or MySQL connection refused,
+ * closed, not made or not answered; a SQLite database that is full, or read-only; and a provider's store that
  * cannot reach its service ({@link storeUnavailable}).
  */
 const STORE_REFUSED_CODES: Record<string, StoreRefusal> = {
@@ -585,12 +585,29 @@ const STORE_REFUSED_CODES: Record<string, StoreRefusal> = {
 	EACCES: "permission",
 	EPERM: "permission",
 	ERR_POSTGRES_CONNECTION_REFUSED: "outage",
+	ERR_POSTGRES_CONNECTION_FAILED: "outage",
 	ERR_POSTGRES_CONNECTION_CLOSED: "outage",
 	ERR_POSTGRES_CONNECTION_TIMEOUT: "outage",
+	ERR_MYSQL_CONNECTION_REFUSED: "outage",
+	ERR_MYSQL_CONNECTION_FAILED: "outage",
+	ERR_MYSQL_CONNECTION_CLOSED: "outage",
+	ERR_MYSQL_CONNECTION_TIMEOUT: "outage",
 	SQLITE_FULL: "outage",
 	SQLITE_READONLY: "permission",
 	[SESSION_STORE_UNAVAILABLE_CODE]: "outage",
 };
+
+/**
+ * The codes among them of a store that went away with a write on its way: its COMMIT may have landed with only the
+ * answer lost. A connection refused or never made carried no write.
+ */
+const UNANSWERED_CODES: ReadonlySet<string> = new Set([
+	"ERR_POSTGRES_CONNECTION_CLOSED",
+	"ERR_POSTGRES_CONNECTION_TIMEOUT",
+	"ERR_MYSQL_CONNECTION_CLOSED",
+	"ERR_MYSQL_CONNECTION_TIMEOUT",
+	SESSION_STORE_UNAVAILABLE_CODE,
+]);
 
 /**
  * The error a store throws for a write its backing service could not take for now (a server that is
@@ -717,6 +734,28 @@ function sqlStoreErrorIn(error: unknown, depth: number): boolean {
  */
 export function isSessionStoreOutage(error: unknown): boolean {
 	return refusalOf(error, 0) === "outage";
+}
+
+/**
+ * Whether `error`, or an error it wraps, leaves open what the store did with the write that met it: the connection
+ * ended before the answer came, so only a read of the store tells. A server that ends its connections (57P01, 57P02),
+ * and PgBouncer losing its server, end one the same way. Every other error is an answer, or met no write.
+ */
+export function leavesWriteOpen(error: unknown): boolean {
+	return writeOpenIn(error, 0);
+}
+
+function writeOpenIn(error: unknown, depth: number): boolean {
+	if (!(error instanceof Error) || depth > 4 || isWriterFault(error)) return false;
+	if (error instanceof AggregateError) {
+		const errors: unknown[] = error.errors;
+		return errors.some(inner => writeOpenIn(inner, depth + 1));
+	}
+	const { code, errno } = error as { code?: unknown; errno?: unknown };
+	if (typeof code !== "string") return writeOpenIn(error.cause, depth + 1);
+	if (UNANSWERED_CODES.has(code)) return true;
+	if (code !== "ERR_POSTGRES_SERVER_ERROR") return false;
+	return errno === "57P01" || errno === "57P02" || (errno === "08P01" && isPgBouncerRefusal(error.message));
 }
 
 /**

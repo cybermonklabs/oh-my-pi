@@ -130,15 +130,15 @@ export function installFullDisk(watches: (fpath: string) => boolean, full = true
 	return disk;
 }
 
-/** How the SQL seam fails: two refusals, and one write error that is not a refusal (42501). */
-export type SqlRefusal = "read-only" | "connection" | "permission";
+/** How the SQL seam fails: three refusals, and one write error that is not a refusal (42501). */
+export type SqlRefusal = "read-only" | "connection" | "mysql connection" | "permission";
 
 /**
  * SQLite behind the client interface the SQL store drives, failing as a PostgreSQL store behind a
  * pooler does while `refusal` is set: "read-only" refuses every write with 25006 (a pooled backend left
- * in a read-only transaction), "connection" refuses every statement (the pooler is down), and
- * "permission" fails every write with 42501 (a role without the grant), which is not a refusal but is an error
- * of the SQL store (isSqlStoreError).
+ * in a read-only transaction), "connection" refuses every statement (the pooler is down), "mysql connection"
+ * does so with the code Bun's MySQL client gives, and "permission" fails every write with 42501 (a role without the
+ * grant), which is not a refusal but is an error of the SQL store (isSqlStoreError).
  */
 export class RefusingSqlClient implements SqlSessionStorageClient {
 	readonly options: SqlSessionStorageClient["options"];
@@ -158,7 +158,7 @@ export class RefusingSqlClient implements SqlSessionStorageClient {
 	#refuses(query: string | undefined, sessionPath: string | undefined): boolean {
 		if (this.refusal === undefined) return false;
 		if (this.refusesPath && (sessionPath === undefined || !this.refusesPath(sessionPath))) return false;
-		if (this.refusal === "connection") return true;
+		if (this.refusal === "connection" || this.refusal === "mysql connection") return true;
 		return query === undefined || /^\s*(INSERT|UPDATE|DELETE)\b/i.test(query);
 	}
 
@@ -168,6 +168,11 @@ export class RefusingSqlClient implements SqlSessionStorageClient {
 			return Object.assign(new Error("Failed to connect"), {
 				name: "PostgresError",
 				code: "ERR_POSTGRES_CONNECTION_REFUSED",
+			});
+		if (this.refusal === "mysql connection")
+			return Object.assign(new Error("Failed to connect"), {
+				name: "MySQLError",
+				code: "ERR_MYSQL_CONNECTION_REFUSED",
 			});
 		if (this.refusal === "permission")
 			return Object.assign(new Error("permission denied for table omp_session_files"), {

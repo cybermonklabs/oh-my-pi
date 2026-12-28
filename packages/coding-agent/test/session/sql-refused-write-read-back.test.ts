@@ -2,12 +2,14 @@
  * What SQL storage and `SessionManager` read back after a whole write of a session failed. A lock wait past its bound
  * that ends the write before its COMMIT stores nothing, so nothing is read back: a session whose rewrite a lock keeps
  * out sends it again for a whole window, and each refusal would read the stored transcript twice. After any other
- * failure, a COMMIT whose answer failed above all, the body may be stored, and only the read tells. SQLite always;
+ * failure, a COMMIT whose answer failed above all, the body may be stored, and only a read tells: the store reads the
+ * body back once, at once, and the session then settles its file from the row, the header and the bytes past the size
+ * the store last confirmed, which stay the same however long the session is. SQLite always;
  * PostgreSQL and MySQL when `OMP_TEST_SQL_POSTGRES_URL` / `OMP_TEST_SQL_MYSQL_URL` name a database, and a server that
  * rolls back only the statement that waited beside one that rolls back the transaction
  * (`OMP_TEST_SQL_MYSQL_ROT_URL`, `innodb_rollback_on_timeout=ON`).
  */
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { isSessionStoreLockWait } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -19,6 +21,7 @@ import type {
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { SQL } from "bun";
 import { byteSize } from "../helpers/longest-value";
+import { generateSession, KiB, MiB } from "./resume-tail-fixture";
 import {
 	LEASE_BACKENDS,
 	type LeaseDb,
@@ -55,11 +58,11 @@ function holdsStoredText(value: unknown): boolean {
 	return typeof value === "string" && value.includes(STORED);
 }
 
-/** A session of 5 MiB: {@link STORED} as `m1`, then a turn of 128 KiB after another. */
-function longTranscript(): string {
+/** A session of 5 MiB, or of `turns` turns: {@link STORED} as `m1`, then a turn of 128 KiB after another. */
+function longTranscript(turns = 41): string {
 	const turn = { role: "user", content: "x".repeat(128 * 1024), timestamp: 1 };
 	const lines = [transcript(ID, STORED)];
-	for (let n = 2; n <= 41; n++) {
+	for (let n = 2; n <= turns; n++) {
 		const entry = { type: "message", id: `m${n}`, parentId: `m${n - 1}`, timestamp: "2026-11-17T00:00:00.000Z" };
 		lines.push(`${JSON.stringify({ ...entry, message: turn })}\n`);
 	}
@@ -87,7 +90,7 @@ class Wire {
 	readonly #onTranscripts: RegExp;
 
 	constructor(table: string) {
-		this.#writesRow = new RegExp(`^(?:INSERT INTO|UPDATE) \\S*${table}\\b`);
+		this.#writesRow = new RegExp(`\\b(?:INSERT (?:IGNORE )?INTO|UPDATE) \\S*${table}\\b`);
 		this.#onTranscripts = new RegExp(`\\b${table}(?:_parts)?\\b`);
 	}
 
@@ -336,6 +339,202 @@ for (const { server, adapter, url } of SERVERS) {
 			},
 			60_000,
 		);
+	});
+}
+
+/** The most the server may answer for one read-back of an append: the header's window and what the append left. */
+const HEADER_AND_TAIL = 64 * 1024 + 4 * 1024;
+
+/** A session whose next append's COMMIT lands without its answer: `lose()` makes that append, and counts from there. */
+function unanswered(wire: Wire, manager: SessionManager) {
+	let away = false;
+	wire.before = async () => {
+		if (away) throw lostConnection();
+	};
+	return {
+		async lose(goesAway = false): Promise<void> {
+			const failed = Promise.withResolvers<void>();
+			const stop = manager.onPersistenceError(() => failed.resolve());
+			wire.committed = () => {
+				wire.committed = undefined;
+				away = goesAway;
+				throw lostConnection();
+			};
+			manager.appendMessage(userTurn("the append whose answer was lost"));
+			await failed.promise;
+			stop();
+			wire.transcriptBytes = 0;
+		},
+		back(): void {
+			away = false;
+		},
+	};
+}
+
+for (const { adapter, url } of LEASE_BACKENDS) {
+	describe.skipIf(!url)(`the read-back of a write that lost its answer (${adapter})`, () => {
+		it("answers the header and the tail for an append, as many bytes for a session of 1 MiB as for one of 5 MiB", async () => {
+			const answered: number[] = [];
+			for (const turns of [9, 41]) {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				const { storage, wire, file } = await openStored(db, longTranscript(turns));
+				const manager = await resumed(storage, file);
+				await unanswered(wire, manager).lose();
+				manager.appendMessage(userTurn("after it"));
+				await manager.flush();
+				answered.push(wire.transcriptBytes);
+				expect((await db.row(file))?.content.split('"after it"').length).toBe(2);
+				await manager.close();
+			}
+			const [short = 0, long = 0] = answered;
+			expect({ bounded: long <= HEADER_AND_TAIL, grows: long - short > 1024, read: short > 0 }).toEqual({
+				bounded: true,
+				grows: false,
+				read: true,
+			});
+		}, 60_000);
+
+		it("answers no more than that at each try while the store fails after the header", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const { storage, wire, file } = await openStored(db, longTranscript());
+			const manager = await resumed(storage, file);
+			await unanswered(wire, manager).lose();
+			const readChunks = storage.readChunks.bind(storage);
+			let failures = 3;
+			vi.spyOn(storage, "readChunks").mockImplementation(((...args: Parameters<typeof readChunks>) => {
+				if (failures-- > 0) throw lostConnection();
+				return readChunks(...args);
+			}) as typeof storage.readChunks);
+			let tries = 0;
+			const refresh = storage.refresh.bind(storage);
+			storage.refresh = scope => {
+				tries++;
+				return refresh(scope);
+			};
+			const outcomes: string[] = [];
+			manager.appendMessage(userTurn("after it"));
+			while (outcomes.at(-1) !== "stored" && outcomes.length < 5) {
+				outcomes.push(
+					await manager.flush().then(
+						() => "stored",
+						(error: unknown) => String(error),
+					),
+				);
+			}
+			expect({
+				first: outcomes[0],
+				last: outcomes.at(-1),
+				tries,
+				bounded: wire.transcriptBytes <= tries * HEADER_AND_TAIL,
+				stored: (await db.row(file))?.content.split('"after it"').length,
+			}).toEqual({ first: "Error: Connection closed", last: "stored", tries: 4, bounded: true, stored: 2 });
+			await manager.close();
+		}, 60_000);
+
+		it("answers nothing of the session while the store is away, and reads no older entry of one resumed in part", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const generated = await generateSession(db.dir.join("generated"), 3 * MiB, { lastBefore: 300 * KiB });
+			const wire = new Wire(db.table);
+			const storage = await db.open({ lease: STILL, wrap: wire.wrap });
+			const file = path.join(db.dir.path(), "sessions", "-project-", path.basename(generated.file));
+			await storage.writeText(file, await Bun.file(generated.file).text());
+			const manager = await resumed(storage, file);
+			const inPart = !manager.isHistoryLoaded();
+			const lost = unanswered(wire, manager);
+			await lost.lose(true);
+			manager.appendMessage(userTurn("after it"));
+			await rejection(manager.flush());
+			const whileAway = wire.transcriptBytes;
+			lost.back();
+			await manager.flush();
+			expect({
+				inPart,
+				whileAway,
+				bounded: wire.transcriptBytes > 0 && wire.transcriptBytes <= HEADER_AND_TAIL,
+				stillInPart: !manager.isHistoryLoaded(),
+				stored: (await db.row(file))?.content.split('"after it"').length,
+			}).toEqual({ inPart: true, whileAway: 0, bounded: true, stillInPart: true, stored: 2 });
+			await manager.close();
+		}, 60_000);
+
+		it("reads the body of a whole rewrite at most once, by the store at once, and settles it later from the row", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const { storage, wire, file } = await openStored(db, longTranscript());
+			const manager = await resumed(storage, file);
+			const size = storage.statSync(file).size;
+			let away = false;
+			wire.before = async () => {
+				if (away) throw lostConnection();
+			};
+			let writes = 0;
+			const writeLinesAtomic = storage.writeLinesAtomic.bind(storage);
+			storage.writeLinesAtomic = (...args) => {
+				writes++;
+				return writeLinesAtomic(...args);
+			};
+			const rewrite = async (goesAway: boolean): Promise<{ bytes: number; stored: boolean; writes: number }> => {
+				wire.committed = () => {
+					wire.committed = undefined;
+					away = goesAway;
+					throw lostConnection();
+				};
+				wire.transcriptBytes = 0;
+				writes = 0;
+				const outcome = await refusedEdit(manager).then(
+					() => "refused",
+					() => "stored",
+				);
+				if (goesAway) {
+					for (let n = 0; n < 2; n++) await rejection(manager.flush()).catch(() => undefined);
+					away = false;
+				}
+				manager.appendMessage(userTurn("after it"));
+				await manager.flush();
+				return { bytes: wire.transcriptBytes, stored: outcome === "stored", writes };
+			};
+			const up = await rewrite(false);
+			const down = await rewrite(true);
+			expect({
+				up: { ...up, bytes: up.bytes <= size + 64 * 1024 },
+				down: { ...down, bytes: down.bytes <= HEADER_AND_TAIL },
+			}).toEqual({ up: { bytes: true, stored: true, writes: 1 }, down: { bytes: true, stored: false, writes: 1 } });
+			await manager.close();
+		}, 60_000);
+
+		it("starts at a random time of its own when no caller waits for it, and at once for a flush", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			const { storage, wire, file } = await openStored(db);
+			const manager = await resumed(storage, file);
+			const lost = unanswered(wire, manager);
+			const random = vi.spyOn(Math, "random").mockReturnValue(0.4);
+			const refresh = storage.refresh.bind(storage);
+			let read: PromiseWithResolvers<number> = Promise.withResolvers();
+			storage.refresh = scope => {
+				read.resolve(performance.now());
+				return refresh(scope);
+			};
+			try {
+				await lost.lose();
+				let from = performance.now();
+				manager.appendMessage(userTurn("no caller waits"));
+				const byItself = (await read.promise) - from;
+				await manager.flush();
+				await lost.lose();
+				read = Promise.withResolvers();
+				from = performance.now();
+				manager.appendMessage(userTurn("a flush waits"));
+				const flushed = manager.flush();
+				const forAFlush = (await read.promise) - from;
+				await flushed;
+				expect({ byItself: byItself >= 1100, forAFlush: forAFlush < 800 }).toEqual({
+					byItself: true,
+					forAFlush: true,
+				});
+			} finally {
+				random.mockRestore();
+			}
+			await manager.close();
+		}, 60_000);
 	});
 }
 

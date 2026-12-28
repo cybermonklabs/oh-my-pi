@@ -12,9 +12,11 @@ import {
 	isSessionStoreOutage,
 	isSessionStoreWriteRefusal,
 	isSqlStoreError,
+	leavesWriteOpen,
 	SessionLeaseLostError,
 	SessionLockError,
 	SessionWriteConflictError,
+	storeUnavailable,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 
 function shaped(fields: Record<string, unknown>, message = "store error"): Error {
@@ -52,6 +54,16 @@ const cases: Array<[string, unknown, Kind]> = [
 		shaped({ name: "PostgresError", code: "ERR_POSTGRES_CONNECTION_TIMEOUT" }, "Connection timeout after 2s"),
 		"outage",
 	],
+	[
+		"a PostgreSQL connection that ended before it was made",
+		shaped({ name: "PostgresError", code: "ERR_POSTGRES_CONNECTION_FAILED" }, "Connection closed"),
+		"outage",
+	],
+	...["REFUSED", "FAILED", "CLOSED", "TIMEOUT"].map((what): [string, unknown, "outage"] => [
+		`a MySQL connection (${what})`,
+		shaped({ name: "MySQLError", code: `ERR_MYSQL_CONNECTION_${what}` }, "no connection"),
+		"outage",
+	]),
 	[
 		"a read-only transaction (25006)",
 		pgServerError("25006", "cannot execute INSERT in a read-only transaction"),
@@ -247,6 +259,48 @@ describe("isSessionStoreWriteRefusal and isSessionStoreOutage", () => {
 				refusal: kind !== "none",
 				outage: kind === "outage",
 			});
+		});
+	}
+});
+
+/**
+ * Which errors leave open whether the write that met them landed: `SessionManager` reads the store back before it
+ * writes again only after these, since after every other one the store holds what it held.
+ */
+const openWriteCases: Array<[string, unknown, boolean]> = [
+	["a PostgreSQL connection closed", shaped({ code: "ERR_POSTGRES_CONNECTION_CLOSED" }), true],
+	["a PostgreSQL connection that is not answered", shaped({ code: "ERR_POSTGRES_CONNECTION_TIMEOUT" }), true],
+	["a MySQL connection closed", shaped({ code: "ERR_MYSQL_CONNECTION_CLOSED" }), true],
+	["a MySQL connection that is not answered", shaped({ code: "ERR_MYSQL_CONNECTION_TIMEOUT" }), true],
+	["a backend the server ends (57P01)", pgServerError("57P01", "terminating connection"), true],
+	["a server that crashes (57P02)", pgServerError("57P02", "terminating connection"), true],
+	["a pooler that lost its server", pgServerError("08P01", "query_wait_timeout"), true],
+	["a provider's store that cannot reach its service", storeUnavailable("not reachable"), true],
+	[
+		"an error whose cause is one",
+		new Error("the write failed", { cause: shaped({ code: "ERR_MYSQL_CONNECTION_CLOSED" }) }),
+		true,
+	],
+	[
+		"a transaction that failed with one, and whose ROLLBACK failed too",
+		new AggregateError([shaped({ code: "ERR_POSTGRES_CONNECTION_CLOSED" }), new Error("no connection")]),
+		true,
+	],
+	["a PostgreSQL connection refused", shaped({ code: "ERR_POSTGRES_CONNECTION_REFUSED" }), false],
+	["a MySQL connection never made", shaped({ code: "ERR_MYSQL_CONNECTION_FAILED" }), false],
+	["a lock another transaction held (55P03)", pgServerError("55P03", "lock timeout"), false],
+	["a full database disk (53100)", pgServerError("53100", "could not extend file"), false],
+	["a role without the grant (42501)", pgServerError("42501", "permission denied"), false],
+	["a malformed message (08P01)", pgServerError("08P01", "invalid message format"), false],
+	["a write conflict", new SessionWriteConflictError("/s.jsonl", 10, 12), false],
+	["a full disk", shaped({ code: "ENOSPC" }), false],
+	["an error with no code", new Error("boom"), false],
+];
+
+describe("leavesWriteOpen", () => {
+	for (const [what, error, open] of openWriteCases) {
+		it(`${open ? "is" : "is not"} true of ${what}`, () => {
+			expect(leavesWriteOpen(error)).toBe(open);
 		});
 	}
 });
