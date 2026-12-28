@@ -7,7 +7,8 @@
 //!   under the source's `GIT_DIR` and `GIT_WORK_TREE` resets the source and
 //!   loses its uncommitted changes, and a `GIT_INDEX_FILE` overrides even an
 //!   explicit `--git-dir`.
-//! - The rcopy backend's git children die with omp
+//! - The rcopy backend's git children that write or delete a registration (`git
+//!   worktree add`, `git worktree remove`) die with omp
 //!   ([`spawn_dying_with_this_process`]): a `git worktree add` that outlived a
 //!   killed omp would go on writing its registration after the registration
 //!   lock (`crate::registration`) was released with omp, under the next

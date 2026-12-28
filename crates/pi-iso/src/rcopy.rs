@@ -171,7 +171,7 @@ fn git_worktree_add(lower: &Path, merged: &Path, head: &str) -> IsoResult<()> {
 		merged.as_os_str(),
 		OsStr::new(head),
 	];
-	checked("git worktree add", run_git(lower, &args, None)?).map(drop)
+	checked("git worktree add", run_registration_git(lower, &args)?).map(drop)
 }
 
 /// Check out `HEAD` into the worktree [`git_worktree_add`] registered: the
@@ -202,7 +202,7 @@ pub(crate) fn post_checkout_hook_path(repo: &Path) -> IsoResult<PathBuf> {
 fn git_worktree_remove(merged: &Path) -> IsoResult<()> {
 	let args =
 		[OsStr::new("worktree"), OsStr::new("remove"), OsStr::new("--force"), merged.as_os_str()];
-	checked("git worktree remove", run_git(merged, &args, None)?).map(drop)
+	checked("git worktree remove", run_registration_git(merged, &args)?).map(drop)
 }
 
 /// Replicate `lower`'s live working tree on top of a freshly-checked-out
@@ -313,20 +313,39 @@ fn run_git(
 	args: &[impl AsRef<OsStr>],
 	stdin: Option<Arc<Vec<u8>>>,
 ) -> IsoResult<Output> {
+	run_git_spawned(repo, args, stdin, Command::spawn)
+}
+
+/// [`run_git`] for a git that writes or deletes a registration (`worktree
+/// add`, `worktree remove`), which dies with this process
+/// ([`crate::git_process::spawn_dying_with_this_process`]): one that outlived
+/// omp would go on writing after the registration lock was released with omp.
+/// The other git processes of a start spawn plainly: on Linux the parent-death
+/// signal needs a hook between fork and exec, which makes std fork this
+/// (large) process instead of using `posix_spawn`.
+fn run_registration_git(repo: &Path, args: &[impl AsRef<OsStr>]) -> IsoResult<Output> {
+	run_git_spawned(repo, args, None, crate::git_process::spawn_dying_with_this_process)
+}
+
+/// [`run_git`], started by `spawn`.
+fn run_git_spawned(
+	repo: &Path,
+	args: &[impl AsRef<OsStr>],
+	stdin: Option<Arc<Vec<u8>>>,
+	spawn: fn(&mut Command) -> io::Result<Child>,
+) -> IsoResult<Output> {
 	let mut git_dir = OsString::from("--git-dir=");
 	git_dir.push(repo.join(".git"));
 	let mut work_tree = OsString::from("--work-tree=");
 	work_tree.push(repo);
 	let mut named = vec![git_dir, work_tree];
 	named.extend(args.iter().map(|arg| arg.as_ref().to_owned()));
-	run_program(Path::new("git"), repo, &named, stdin, GIT_LIMITS)
+	run_program(Path::new("git"), repo, &named, stdin, GIT_LIMITS, spawn)
 }
 
 /// Run `<program> -C <cwd> <args>` (git, or a stand-in for it), feeding
 /// `stdin` when given, with none of the repository-local Git variables of
-/// this process's environment (`crate::git_process`), and so that it dies
-/// with this process: a `git worktree add` that outlived omp would go on
-/// writing its registration after the registration lock was released.
+/// this process's environment (`crate::git_process`), started by `spawn`.
 ///
 /// # Errors
 /// - [`IsoError::Unavailable`] when `program` is not on `PATH`.
@@ -340,6 +359,7 @@ fn run_program(
 	args: &[impl AsRef<OsStr>],
 	stdin: Option<Arc<Vec<u8>>>,
 	limits: Limits,
+	spawn: fn(&mut Command) -> io::Result<Child>,
 ) -> IsoResult<Output> {
 	let mut label = String::from("git");
 	for arg in args {
@@ -349,14 +369,13 @@ fn run_program(
 	let mut cmd = Command::new(program);
 	crate::git_process::clear_local_git_env(&mut cmd);
 	cmd.arg("-C").arg(cwd).args(args);
-	run_command(cmd, &label, stdin, limits, crate::git_process::spawn_dying_with_this_process)
-		.map_err(|failure| match failure {
-			RunFailure::Spawn(err) if err.kind() == io::ErrorKind::NotFound => IsoError::unavailable(
-				"`git` not on PATH; rcopy cannot materialise a worktree from a git source",
-			),
-			RunFailure::Spawn(err) => IsoError::other(format!("spawn {label}: {err}")),
-			RunFailure::Run(err) => err,
-		})
+	run_command(cmd, &label, stdin, limits, spawn).map_err(|failure| match failure {
+		RunFailure::Spawn(err) if err.kind() == io::ErrorKind::NotFound => IsoError::unavailable(
+			"`git` not on PATH; rcopy cannot materialise a worktree from a git source",
+		),
+		RunFailure::Spawn(err) => IsoError::other(format!("spawn {label}: {err}")),
+		RunFailure::Run(err) => err,
+	})
 }
 
 /// Why [`run_command`] has no output.
@@ -720,8 +739,15 @@ mod tests {
 		);
 
 		let patch = Arc::new(vec![b'p'; 4 * 1024 * 1024]);
-		let output = run_program(&git, root.path(), &["apply"], Some(patch), GIT_LIMITS)
-			.expect("stub consumes stdin and exits");
+		let output = run_program(
+			&git,
+			root.path(),
+			&["apply"],
+			Some(patch),
+			GIT_LIMITS,
+			crate::git_process::spawn_dying_with_this_process,
+		)
+		.expect("stub consumes stdin and exits");
 		let err = checked("git apply", output).expect_err("exit 42 is a failure");
 		assert!(
 			err.to_string()
@@ -739,8 +765,15 @@ mod tests {
 		let limits = Limits { exit: Duration::from_millis(200), drain: Duration::from_secs(5) };
 
 		let started = Instant::now();
-		let err = run_program(&git, root.path(), &["worktree", "add"], None, limits)
-			.expect_err("stalled child must fail");
+		let err = run_program(
+			&git,
+			root.path(),
+			&["worktree", "add"],
+			None,
+			limits,
+			crate::git_process::spawn_dying_with_this_process,
+		)
+		.expect_err("stalled child must fail");
 		assert!(started.elapsed() < Duration::from_secs(10), "took {:?}", started.elapsed());
 		assert!(err.to_string().contains("did not exit within 200ms"), "{err}");
 	}
@@ -759,7 +792,14 @@ mod tests {
 		let limits = Limits { exit: Duration::from_secs(10), drain: Duration::from_millis(200) };
 
 		let started = Instant::now();
-		let result = run_program(&git, root.path(), &["worktree", "add"], None, limits);
+		let result = run_program(
+			&git,
+			root.path(),
+			&["worktree", "add"],
+			None,
+			limits,
+			crate::git_process::spawn_dying_with_this_process,
+		);
 		let elapsed = started.elapsed();
 		if let Ok(pid) = fs::read_to_string(&pid_file) {
 			let _ = Command::new("kill").arg(pid.trim()).status();
@@ -855,6 +895,12 @@ exit {exit}
 			.expect("run git worktree add");
 		let merged = root.path().join("merged");
 		let ours = RcopyBackend.start(lower, &merged);
+		if let Err(err) = &ours {
+			eprintln!("rcopy start failed: {err}");
+		}
+		if !stock.status.success() {
+			eprintln!("stock git worktree add failed: {}", String::from_utf8_lossy(&stock.stderr));
+		}
 		let record = |checkout: &Path| fs::read_to_string(checkout.join(RECORD)).ok();
 		[(record(&control), !stock.status.success()), (record(&merged), ours.is_err())]
 	}
@@ -986,7 +1032,12 @@ exit {exit}
 			.stdin(Stdio::null())
 			.output()
 			.expect("run the start in a child");
-		assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
+		assert!(
+			output.status.success(),
+			"{}\n{}",
+			String::from_utf8_lossy(&output.stdout),
+			String::from_utf8_lossy(&output.stderr)
+		);
 
 		assert_eq!(git_in(&lower, &["status", "--porcelain"]), status, "the source changed");
 		assert_eq!(fs::read_to_string(lower.join("tracked.txt")).unwrap(), "unstaged\n");

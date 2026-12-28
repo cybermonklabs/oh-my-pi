@@ -18,10 +18,12 @@
 //! [`WAIT_NOTICE`] it says once which process holds it, past [`WAIT_LIMIT`] it
 //! gives up with [`RegistrationLockError::TimedOut`], and the start it waits
 //! for can cancel it ([`with_wait_hooks`]). Only a lock file that cannot be
-//! created for want of permission (or on a read-only filesystem) makes the
-//! lock fall back to one within this process, which it says once. Any other
-//! failure to open or lock the file is waited out like a held lock: a Windows
-//! sharing violation, for one, is another process that has the file open.
+//! created for want of permission (or on a read-only filesystem), or whose
+//! filesystem refuses file locks (`ENOLCK`, as on an NFS mount without a lock
+//! daemon), makes the lock fall back to one within this process, which it
+//! says once. Any other failure to open or lock the file is waited out like a
+//! held lock: a Windows sharing violation, for one, is another process that
+//! has the file open.
 //!
 //! A holder that died (killed during its `git worktree add`) can leave a
 //! registration half written, which every later `git worktree add` of the
@@ -410,21 +412,28 @@ fn lock(common_dir: &Path, policy: &Policy) -> Result<RegistrationGuard, Registr
 		{
 			Ok(file) => break Some(file),
 			Err(err) if falls_back(&err) => {
-				tell_fallback(&guard.key, &path, &err);
+				tell_fallback(&guard.key, &path, "create", &err);
 				break None;
 			},
 			Err(_) => wait.pause(|| file_holder(&guard.key))?,
 		}
 	};
-	if let Some(file) = file {
-		loop {
+	let file = match file {
+		Some(file) => loop {
 			match file.try_lock() {
-				Ok(()) => break,
+				Ok(()) => break Some(file),
+				Err(TryLockError::Error(err)) if lock_refused(&err) => {
+					tell_fallback(&guard.key, &path, "lock", &err);
+					break None;
+				},
 				Err(TryLockError::WouldBlock | TryLockError::Error(_)) => {
 					wait.pause(|| file_holder(&guard.key))?;
 				},
 			}
-		}
+		},
+		None => None,
+	};
+	if let Some(file) = file {
 		let _ = fs::write(guard.key.join(HOLDER_FILE), format!("{}\n", std::process::id()));
 		guard.file = Some(file);
 		// Only with the lock of every omp process: under the fallback another
@@ -447,15 +456,38 @@ fn falls_back(err: &io::Error) -> bool {
 	matches!(err.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem)
 }
 
+/// Whether a failure to lock the open lock file is its filesystem refusing
+/// file locks, which no wait ends: `ENOLCK` (an NFS mount without a lock
+/// daemon), locks unsupported (`EOPNOTSUPP`, `ENOTSUP`, `ENOSYS`; on Windows
+/// `ERROR_INVALID_FUNCTION`, `ERROR_NOT_SUPPORTED`). The lock then falls back
+/// to this process, as for a lock file that cannot be created.
+fn lock_refused(err: &io::Error) -> bool {
+	#[cfg(unix)]
+	if err.raw_os_error().is_some_and(|code| {
+		code == libc::ENOLCK
+			|| code == libc::EOPNOTSUPP
+			|| code == libc::ENOTSUP
+			|| code == libc::ENOSYS
+	}) {
+		return true;
+	}
+	#[cfg(windows)]
+	if matches!(err.raw_os_error(), Some(1 | 50)) {
+		return true;
+	}
+	err.kind() == io::ErrorKind::Unsupported
+}
+
 /// Say, once per common dir and process, that the lock of `common_dir` holds
-/// within this process only because `lock_file` cannot be created.
-fn tell_fallback(common_dir: &Path, lock_file: &Path, err: &io::Error) {
+/// within this process only because `lock_file` cannot be created or locked
+/// (`step`).
+fn tell_fallback(common_dir: &Path, lock_file: &Path, step: &str, err: &io::Error) {
 	let mut told = TOLD_FALLBACK.lock().unwrap_or_else(PoisonError::into_inner);
 	if told.contains(common_dir) {
 		return;
 	}
 	let heard = notice(&format!(
-		"cannot create {} ({err}): worktree registrations of {} are locked within this process only",
+		"cannot {step} {} ({err}): worktree registrations of {} are locked within this process only",
 		lock_file.display(),
 		common_dir.display()
 	));
@@ -915,18 +947,14 @@ mod tests {
 	}
 
 	/// A lock file that cannot be opened for another reason than permission
-	/// (here a directory in its place) is waited out, not fallen back from.
+	/// is waited out, not fallen back from: a directory in its place, and, on
+	/// every OS, a common dir that is a regular file.
 	#[test]
 	fn a_lock_file_that_cannot_be_opened_is_waited_out() {
 		let dir = scratch("unopenable");
 		fs::create_dir_all(dir.join(LOCK_FILE)).unwrap();
 		let policy = quick(Duration::from_millis(100), Duration::from_millis(600));
-		let (result, notices) = noticed(Arc::default(), || lock(&dir, &policy).map(drop));
-		// Windows reports a directory opened as a file as access denied, which
-		// is a permission error there.
-		if cfg!(windows) {
-			assert!(result.is_ok(), "{result:?}");
-		} else {
+		let waited_out = |result: Result<(), RegistrationLockError>, notices: Vec<String>| {
 			let message = result
 				.expect_err("the lock was taken without its file")
 				.to_string();
@@ -937,7 +965,19 @@ mod tests {
 					.all(|n| !n.contains("within this process only")),
 				"{notices:?}"
 			);
+		};
+		let (result, notices) = noticed(Arc::default(), || lock(&dir, &policy).map(drop));
+		// Windows reports a directory opened as a file as access denied, which
+		// is a permission error there.
+		if cfg!(windows) {
+			assert!(result.is_ok(), "{result:?}");
+		} else {
+			waited_out(result, notices);
 		}
+		let file = dir.join("a-file");
+		fs::write(&file, "not a common dir\n").unwrap();
+		let (result, notices) = noticed(Arc::default(), || lock(&file, &policy).map(drop));
+		waited_out(result, notices);
 		let _ = fs::remove_dir_all(dir);
 	}
 
