@@ -12,6 +12,7 @@ import type { FileHandle } from "node:fs/promises";
 import * as os from "node:os";
 import { Process, type ProcessTerminateOptions } from "@oh-my-pi/pi-natives";
 import type { Spawn, Subprocess } from "bun";
+import { setToolNice, TOOL_NICE } from "./oom-score";
 import { TempDir } from "./temp";
 import { whichFresh } from "./which";
 
@@ -29,8 +30,9 @@ const SUBREAPER_KILL_POLL_MS = 5;
  * The launcher of a tool process (`exec`'s `toolOomScore`, {@link spawnToolProcess}): this build's runtime,
  * run as `-e` without a config file or a `.env` file, and with no environment but `BUN_BE_BUN` (the target's
  * environment could load code into it: `BUN_INSPECT_PRELOAD`, `BUN_OPTIONS`). It reads `{ file, argv, env }` as
- * JSON on its fd 3, sets its own OOM adjustment to 1000 and replaces itself with the file. The program keeps the
- * pid, inherits the adjustment, and starts with exactly that argv and environment, and with every signal the
+ * JSON on its fd 3, sets its own OOM adjustment to 1000 and its nice value to 19 (`setPriority` sets the calling
+ * thread's, the main thread's, which makes the exec) and replaces itself with the file. The program keeps the
+ * pid, inherits both values, and starts with exactly that argv and environment, and with every signal the
  * runtime ignores at its default, as `Bun.spawn` starts it. On its fd 4 the launcher writes `R` just before the
  * exec, which closes that fd, and after a failed exec its error as JSON; it then exits 127.
  */
@@ -40,6 +42,9 @@ const { file, argv, env } = JSON.parse(fs.readFileSync(3, "utf8"));
 fs.closeSync(3);
 try {
 	fs.writeFileSync("/proc/self/oom_score_adj", "1000");
+} catch {}
+try {
+	require("node:os").setPriority(${TOOL_NICE});
 } catch {}
 // An exec keeps an ignored signal ignored and resets a handled one.
 process.on("SIGPIPE", () => {});
@@ -268,15 +273,16 @@ export interface ToolLaunchOptions {
 }
 
 /**
- * `Bun.spawn(cmd, options)` of a tool process: on Linux it runs with OOM adjustment 1000 from its first
- * instruction (its startup hooks included: Python's `sitecustomize`), which what it starts inherits, so the
- * kernel prefers to kill it over this process when it picks one to kill for lack of memory; this process keeps
- * its own value. The launcher ({@link TOOL_EXEC_SCRIPT}), this build's runtime, sets the value and execs the
- * program in its place: one runtime start per spawn, before this resolves. A program that cannot exec fails with
- * the error of that exec, and is never spawned again; nor is one whose launcher's report cannot be read, which
- * fails with that error once the launcher is ended. Where the launcher cannot start or ends before its exec (no
- * `/proc`), `cmd` is spawned itself, unless `launch.signal` or `options.signal` aborted. Elsewhere `Bun.spawn` as it
- * is.
+ * `Bun.spawn(cmd, options)` of a tool process: on Linux it runs with OOM adjustment 1000 and nice value 19 from
+ * its first instruction (its startup hooks included: Python's `sitecustomize`), which what it starts inherits, so
+ * the kernel prefers to kill it over this process when it picks one to kill for lack of memory, and runs this
+ * process's threads first where its threads and theirs want the same CPU; this process keeps its own values. The
+ * launcher ({@link TOOL_EXEC_SCRIPT}), this build's runtime, sets the values and execs the program in its place:
+ * one runtime start per spawn, before this resolves. A program that cannot exec fails with the error of that
+ * exec, and is never spawned again; nor is one whose launcher's report cannot be read, which fails with that
+ * error once the launcher is ended. Where the launcher cannot start or ends before its exec (no `/proc`), `cmd` is
+ * spawned itself ({@link niceUnlaunched}), unless `launch.signal` or `options.signal` aborted. Elsewhere
+ * `Bun.spawn` as it is.
  */
 export async function spawnToolProcess<
 	const In extends Spawn.Writable = "ignore",
@@ -293,7 +299,7 @@ export async function spawnToolProcess<
 		launch.signal?.throwIfAborted();
 		// Aborted while the launcher started, which the abort may have refused: the program's spawn is aborted.
 		options.signal?.throwIfAborted();
-		return Bun.spawn<In, Out, Err>(cmd, options);
+		return niceUnlaunched(Bun.spawn<In, Out, Err>(cmd, options));
 	}
 	const report = await untilLaunched(launched.report, launch.signal);
 	if (report === "aborted") {
@@ -306,7 +312,18 @@ export async function spawnToolProcess<
 	launch.signal?.throwIfAborted();
 	// Ended before the exec by `options.signal`: the program's spawn was aborted.
 	if (options.signal?.aborted) return launched.proc;
-	return Bun.spawn<In, Out, Err>(cmd, options);
+	return niceUnlaunched(Bun.spawn<In, Out, Err>(cmd, options));
+}
+
+/**
+ * `proc`, a tool process spawned itself because its launcher cannot start or run here: on Linux its threads get
+ * the nice value of tool processes right after its exec ({@link setToolNice}), and this process's keep theirs.
+ * Nothing here sets it before the exec without lowering a thread of this process, which cannot raise it back:
+ * what the program starts in the moment before the call keeps this process's value.
+ */
+function niceUnlaunched<P extends { pid: number }>(proc: P): P {
+	setToolNice(proc.pid);
+	return proc;
 }
 
 /**
@@ -1150,10 +1167,12 @@ export function spawn<In extends InMask = InMask>(cmd: string[], opts?: ChildSpa
 export interface ExecOptions extends Omit<ChildSpawnOptions, "stderr" | "stdin">, WaitOptions {
 	input?: string | Buffer | Uint8Array;
 	/**
-	 * On Linux, run `cmd` as a tool process ({@link spawnToolProcess}): with OOM adjustment 1000 from its first
-	 * instruction, which what it starts inherits, so the kernel prefers to kill it over this process when it picks one
-	 * to kill for lack of memory; this process keeps its own value. One runtime start per call. A program that cannot
-	 * exec fails with the error of that exec. Ignored elsewhere.
+	 * On Linux, run `cmd` as a tool process ({@link spawnToolProcess}): with OOM adjustment 1000 and nice value 19
+	 * from its first instruction, which what it starts inherits, so the kernel prefers to kill it over this process
+	 * when it picks one to kill for lack of memory, and runs this process's threads first where its threads and
+	 * theirs want the same CPU; this process keeps its own values. One runtime start per call. A program that cannot
+	 * exec fails with the error of that exec. Where the launcher cannot start or run, `cmd` is spawned itself, and
+	 * its nice value is set right after its exec. Ignored elsewhere.
 	 */
 	toolOomScore?: boolean;
 }
@@ -1168,7 +1187,8 @@ export async function exec(cmd: string[], opts?: ExecOptions): Promise<ExecResul
 	const launched =
 		toolOomScore && process.platform === "linux" ? await spawnToolLauncher(plan.argv, plan.options) : null;
 	if (!launched) {
-		using child = plan.start(Bun.spawn(plan.argv, plan.options));
+		const proc = Bun.spawn(plan.argv, plan.options);
+		using child = plan.start(toolOomScore ? niceUnlaunched(proc) : proc);
 		return await child.wait(waitOptions);
 	}
 	// The launcher's deadline and abort are the program's: it becomes the program.
@@ -1179,7 +1199,7 @@ export async function exec(cmd: string[], opts?: ExecOptions): Promise<ExecResul
 	// Ended before the exec by this call's deadline or abort: the call ends with that.
 	if (settled === "ran" || launcher.exitReason?.aborted) return await launcher.wait(waitOptions);
 	// It cannot run here.
-	using child = plan.start(Bun.spawn(plan.argv, plan.options));
+	using child = plan.start(niceUnlaunched(Bun.spawn(plan.argv, plan.options)));
 	return await child.wait(waitOptions);
 }
 

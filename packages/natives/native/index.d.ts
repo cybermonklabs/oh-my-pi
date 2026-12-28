@@ -4169,6 +4169,13 @@ export interface PtyArgvStartOptions {
   cols?: number
   /** PTY row count. */
   rows?: number
+  /**
+   * Linux: start the executable at the nice value of tool processes, 19,
+   * from its first instruction, so what it runs before any code of the
+   * caller's (a shell's rc files) inherits it too; this process's threads
+   * keep theirs. Ignored elsewhere.
+   */
+  toolNice?: boolean
 }
 
 /** Effective terminal dimensions shared by PTY sessions and screen emulators. */
