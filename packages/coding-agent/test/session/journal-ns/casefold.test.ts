@@ -1,7 +1,8 @@
 /**
  * Design N's control on a case-folding directory: two processes, the first using an absent case alias, the second
  * attempting a competing gate and publication. It needs a real case-folding directory, which the test pods cannot
- * mount: `OMP_TEST_CASEFOLD_DIR` names one (an ext4 casefold mount on the platform runner). Unset, the row skips.
+ * mount: `OMP_TEST_CASEFOLD_DIR` names one. sami-checks' coding-agent shards mount an ext4 casefold directory for it
+ * (`.github/sami-checks/fold.sh`). Unset, the row skips.
  */
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
