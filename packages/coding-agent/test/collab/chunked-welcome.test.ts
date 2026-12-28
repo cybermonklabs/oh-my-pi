@@ -395,4 +395,48 @@ describe("collab chunked welcome (#3144)", () => {
 		const shown = events.filter(event => event === "local-new" || event === "render" || event.startsWith("error:"));
 		expect(shown).toEqual(["local-new", "render", `error:${failure}`]);
 	});
+	// The join fails on the todo reload after the replica rendered: the replica's switch committed all the same, so its
+	// failure is shown once, and the join rejects with the todo failure.
+	it("shows a failure after the replica activation committed once when the todo reload after the render rejects", async () => {
+		const events: string[] = [];
+		const failure = "Switched to session replica, but finishing the switch failed: injected failure after the commit";
+		const ctx = makeCancelledSwitchGuestContext(async (_path, options) => {
+			options?.failuresAfterCommit?.add(failure);
+			return true;
+		}, events);
+		// Only the replica's reload fails: the local session the failed join goes back to reloads its todos.
+		let todoReloads = 0;
+		ctx.reloadTodos = async () => {
+			todoReloads++;
+			if (todoReloads === 1) throw new Error("todos failure");
+		};
+		const guest = new CollabGuestLink(ctx);
+
+		try {
+			await expect(guest.join(host.link)).rejects.toThrow("todos failure");
+			expect(events.filter(event => event.startsWith("error:"))).toEqual([`error:${failure}`]);
+		} finally {
+			await guest.leave("test cleanup").catch(() => {});
+		}
+	});
+	it("shows a failure after the local session's /new committed once when the todo reload after the render rejects", async () => {
+		const events: string[] = [];
+		const failure =
+			"Started new session local, but finishing the new session failed: injected failure after the commit";
+		const newSession = async (options?: TransitionReporting) => {
+			events.push("local-new");
+			options?.failuresAfterCommit?.add(failure);
+			return true;
+		};
+		const ctx = makeCancelledSwitchGuestContext(async () => true, events, newSession);
+		const guest = new CollabGuestLink(ctx);
+		await guest.join(host.link);
+		ctx.reloadTodos = () => Promise.reject(new Error("todos failure"));
+		events.length = 0;
+
+		await expect(guest.leave("test done")).rejects.toThrow("todos failure");
+
+		const shown = events.filter(event => event === "local-new" || event === "render" || event.startsWith("error:"));
+		expect(shown).toEqual(["local-new", "render", `error:${failure}`]);
+	});
 });

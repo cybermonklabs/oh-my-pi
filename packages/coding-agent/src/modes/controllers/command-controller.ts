@@ -1387,10 +1387,13 @@ export class CommandController {
 		}
 	}
 
-	async #runNewSessionFlow(options?: NewSessionOptions, label: string = "New session started"): Promise<void> {
+	async #runNewSessionFlow(options?: NewSessionOptions): Promise<void> {
 		this.ctx.clearTransientSessionUi();
 
 		await this.#cancelMaintenance();
+		// `/delete` drops the journal it leaves. A drop that fails keeps that journal in storage and is reported with
+		// the transition's other failures, so the notice below says "deleted" only when the journal is gone.
+		const droppedSessionFile = options?.drop ? this.ctx.sessionManager.getSessionFile() : undefined;
 		// The transcript is rebuilt below, which clears a notice the session emitted while the transition ran: a step
 		// that failed after the new journal opened is taken here and shown after that.
 		const failedAfterCommit = new FailuresAfterCommit();
@@ -1402,25 +1405,42 @@ export class CommandController {
 		) {
 			return;
 		}
-		// A focused subagent view keeps its own history: return to the main session
-		// first so the transcript below cannot rebuild from the subagent's surviving
-		// conversation, then drop any turn-scoped anchors (coalescing timers,
-		// in-flight dispatches) the session boundary orphaned.
-		if (this.ctx.focusedAgentId) await this.ctx.unfocusSession();
-		this.ctx.eventController.resetTranscriptAnchors();
-		this.ctx.resetObserverRegistry();
-		setSessionTerminalTitle(this.ctx.sessionManager.getSessionName(), this.ctx.sessionManager.getCwd());
+		try {
+			// A focused subagent view keeps its own history: return to the main session
+			// first so the transcript below cannot rebuild from the subagent's surviving
+			// conversation, then drop any turn-scoped anchors (coalescing timers,
+			// in-flight dispatches) the session boundary orphaned.
+			if (this.ctx.focusedAgentId) await this.ctx.unfocusSession();
+			this.ctx.eventController.resetTranscriptAnchors();
+			this.ctx.resetObserverRegistry();
+			setSessionTerminalTitle(this.ctx.sessionManager.getSessionName(), this.ctx.sessionManager.getCwd());
 
-		this.ctx.statusLine.invalidate();
-		this.ctx.statusLine.resetActiveTime();
-		this.ctx.updateEditorBorderColor();
-		this.ctx.clearTransientSessionUi();
-		this.ctx.resetTranscript();
+			this.ctx.statusLine.invalidate();
+			this.ctx.statusLine.resetActiveTime();
+			this.ctx.updateEditorBorderColor();
+			this.ctx.clearTransientSessionUi();
+			this.ctx.resetTranscript();
 
-		this.ctx.present([new Spacer(1), new Text(`${theme.fg("accent", `${theme.status.success} ${label}`)}`, 1, 1)]);
-		await this.ctx.reloadTodos();
-		for (const message of failedAfterCommit.messages) this.ctx.showError(message);
+			const label =
+				droppedSessionFile && !(await this.#storageHolds(droppedSessionFile))
+					? "Session deleted"
+					: "New session started";
+			this.ctx.present([new Spacer(1), new Text(`${theme.fg("accent", `${theme.status.success} ${label}`)}`, 1, 1)]);
+			await this.ctx.reloadTodos();
+		} finally {
+			// On every exit of the work above: a step of it that throws must not drop a failure of the transition.
+			for (const message of failedAfterCommit.messages) this.ctx.showError(message);
+		}
 		this.ctx.ui.requestRender(true, { clearScrollback: true });
+	}
+
+	/** Whether the session's storage still holds `sessionFile`; a lookup that fails counts as held. */
+	async #storageHolds(sessionFile: string): Promise<boolean> {
+		try {
+			return await this.ctx.sessionManager.getStorage().exists(sessionFile);
+		} catch {
+			return true;
+		}
 	}
 
 	async handleClearCommand(): Promise<void> {
@@ -1449,24 +1469,27 @@ export class CommandController {
 			this.ctx.showWarning("Wait for the current response to finish or abort it before resetting the context.");
 			return;
 		}
-		// Drop the rendered transcript so the UI matches the now-empty model
-		// context (mirrors #runNewSessionFlow's teardown, minus the new session —
-		// the session id, title, and transcript file all survive).
-		this.ctx.clearTransientSessionUi();
-		this.ctx.resetTranscript();
-		this.ctx.statusLine.invalidate();
-		this.ctx.updateEditorBorderColor();
-		const noun = result.droppedCount === 1 ? "message" : "messages";
-		this.ctx.present([
-			new Spacer(1),
-			new Text(
-				`${theme.fg("accent", `${theme.status.success} Context reset — ${result.droppedCount} ${noun} dropped; session continues.`)}`,
-				1,
-				1,
-			),
-		]);
-		this.ctx.ui.requestRender(true, { clearScrollback: true });
-		for (const message of failedAfterCommit.messages) this.ctx.showError(message);
+		try {
+			// Drop the rendered transcript so the UI matches the now-empty model
+			// context (mirrors #runNewSessionFlow's teardown, minus the new session —
+			// the session id, title, and transcript file all survive).
+			this.ctx.clearTransientSessionUi();
+			this.ctx.resetTranscript();
+			this.ctx.statusLine.invalidate();
+			this.ctx.updateEditorBorderColor();
+			const noun = result.droppedCount === 1 ? "message" : "messages";
+			this.ctx.present([
+				new Spacer(1),
+				new Text(
+					`${theme.fg("accent", `${theme.status.success} Context reset — ${result.droppedCount} ${noun} dropped; session continues.`)}`,
+					1,
+					1,
+				),
+			]);
+			this.ctx.ui.requestRender(true, { clearScrollback: true });
+		} finally {
+			for (const message of failedAfterCommit.messages) this.ctx.showError(message);
+		}
 	}
 
 	async handleDeleteCommand(): Promise<void> {
@@ -1474,7 +1497,7 @@ export class CommandController {
 			this.ctx.showError("Nothing to delete (in-memory session)");
 			return;
 		}
-		await this.#runNewSessionFlow({ drop: true }, "Session deleted");
+		await this.#runNewSessionFlow({ drop: true });
 	}
 
 	async handleForkCommand(placement?: "pane" | "window"): Promise<void> {
@@ -1513,24 +1536,26 @@ export class CommandController {
 			this.ctx.showError("Fork failed (session not persisted or cancelled)");
 			return;
 		}
+		try {
+			this.ctx.statusLine.invalidate();
+			this.ctx.ui.requestRender();
 
-		this.ctx.statusLine.invalidate();
-		this.ctx.ui.requestRender();
-
-		this.ctx.present([
-			new Spacer(1),
-			new Text(
-				theme.fg(
-					"accent",
-					previousSessionId
-						? `${theme.status.success} Session forked · return to original: ${resumeCommand(previousSessionId)} or /resume ${previousSessionId}`
-						: `${theme.status.success} Session forked`,
+			this.ctx.present([
+				new Spacer(1),
+				new Text(
+					theme.fg(
+						"accent",
+						previousSessionId
+							? `${theme.status.success} Session forked · return to original: ${resumeCommand(previousSessionId)} or /resume ${previousSessionId}`
+							: `${theme.status.success} Session forked`,
+					),
+					1,
+					1,
 				),
-				1,
-				1,
-			),
-		]);
-		for (const message of failedAfterCommit.messages) this.ctx.showError(message);
+			]);
+		} finally {
+			for (const message of failedAfterCommit.messages) this.ctx.showError(message);
+		}
 	}
 
 	async #handleForkTerminalCommand(placement: "pane" | "window"): Promise<void> {
@@ -1882,28 +1907,35 @@ export class CommandController {
 		if (this.ctx.sessionManager.isHistoryLoaded?.() === false) await this.ctx.sessionManager.loadHistory();
 
 		const previousState = this.ctx.sessionManager.captureState();
+		// A move that resolves moved the session, also when a step after its commit failed: that failure is taken here
+		// and shown once the cwd work below is done. A move that rejects did not move it.
+		const failedAfterCommit = new FailuresAfterCommit();
 		try {
-			await this.ctx.session.moveSession(resolvedPath);
+			await this.ctx.session.moveSession(resolvedPath, undefined, { failuresAfterCommit: failedAfterCommit });
 		} catch (err) {
 			this.ctx.showError(`Move failed: ${err instanceof Error ? err.message : String(err)}`);
 			return false;
 		}
-		let applied = false;
 		try {
-			applied = await this.ctx.applyCwdChange(resolvedPath);
-		} catch (error) {
-			await this.#restoreAfterMoveFailure(previousState, error);
-			return false;
-		}
-		if (!applied) {
-			await this.#restoreAfterMoveFailure(previousState);
-			return false;
-		}
+			let applied = false;
+			try {
+				applied = await this.ctx.applyCwdChange(resolvedPath);
+			} catch (error) {
+				await this.#restoreAfterMoveFailure(previousState, error);
+				return false;
+			}
+			if (!applied) {
+				await this.#restoreAfterMoveFailure(previousState);
+				return false;
+			}
 
-		this.ctx.updateEditorBorderColor();
-		await this.ctx.reloadTodos();
-		this.ctx.ui.requestRender();
-		return true;
+			this.ctx.updateEditorBorderColor();
+			await this.ctx.reloadTodos();
+			this.ctx.ui.requestRender();
+			return true;
+		} finally {
+			for (const message of failedAfterCommit.messages) this.ctx.showError(message);
+		}
 	}
 
 	async handleRenameCommand(title: string): Promise<void> {

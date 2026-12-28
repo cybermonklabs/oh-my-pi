@@ -131,36 +131,68 @@ export function entryOf(session: AgentSession, text: string): string {
 	return entry.id;
 }
 
+/** A step of a caller's work after a transition that {@link surfaceOf} stubs, and that {@link failNextStep} can fail. */
+export type SurfaceStep = "present" | "renderInitialMessages" | "reloadTodos";
+
+const failingSteps = new WeakMap<InteractiveMode, Map<SurfaceStep, Error>>();
+
+/**
+ * The next `step` of `mode` under {@link surfaceOf} fails with `message` once it is shown: the transcript render or the
+ * todo reload rejects, or the mount throws, as one that cannot finish does.
+ */
+export function failNextStep(mode: InteractiveMode, step: SurfaceStep, message: string): void {
+	let steps = failingSteps.get(mode);
+	if (!steps) {
+		steps = new Map();
+		failingSteps.set(mode, steps);
+	}
+	steps.set(step, new Error(message));
+}
+
+function failIfAsked(mode: InteractiveMode, step: SurfaceStep): void {
+	const error = failingSteps.get(mode)?.get(step);
+	if (!error) return;
+	failingSteps.get(mode)?.delete(step);
+	throw error;
+}
+
 /**
  * What the user is shown from now on, in order: each transcript render or reset (with the journal the session runs
- * then), each mount of new chat content, and each status, warning and error line. `onStatus` sees each status with
- * its options, so a row can take a status's action.
+ * then), each mount of new chat content, and each status, warning and error line. `onShown` sees each line as it is
+ * shown, and a status's options with it, so a row can take a status's action or wait for a line.
  */
 export function surfaceOf(
 	mode: InteractiveMode,
 	session: AgentSession,
-	onStatus?: (message: string, options?: ShowStatusOptions) => void,
+	onShown?: (line: string, options?: ShowStatusOptions) => void,
 ): string[] {
 	const seen: string[] = [];
+	const show = (line: string, options?: ShowStatusOptions) => {
+		seen.push(line);
+		onShown?.(line, options);
+	};
 	vi.spyOn(mode, "renderInitialMessages").mockImplementation(async () => {
-		seen.push(`render: ${session.sessionFile}`);
+		show(`render: ${session.sessionFile}`);
+		failIfAsked(mode, "renderInitialMessages");
 	});
 	vi.spyOn(mode, "resetTranscript").mockImplementation(() => {
-		seen.push(`reset transcript: ${session.sessionFile}`);
+		show(`reset transcript: ${session.sessionFile}`);
 	});
 	vi.spyOn(mode, "present").mockImplementation(() => {
-		seen.push("present");
+		show("present");
+		failIfAsked(mode, "present");
 	});
-	vi.spyOn(mode, "reloadTodos").mockResolvedValue(undefined);
+	vi.spyOn(mode, "reloadTodos").mockImplementation(async () => {
+		failIfAsked(mode, "reloadTodos");
+	});
 	vi.spyOn(mode, "showStatus").mockImplementation((message, options) => {
-		seen.push(`status: ${message}`);
-		onStatus?.(message, options);
+		show(`status: ${message}`, options);
 	});
 	vi.spyOn(mode, "showWarning").mockImplementation(message => {
-		seen.push(`warning: ${message}`);
+		show(`warning: ${message}`);
 	});
 	vi.spyOn(mode, "showError").mockImplementation(message => {
-		seen.push(`error: ${message}`);
+		show(`error: ${message}`);
 	});
 	return seen;
 }
