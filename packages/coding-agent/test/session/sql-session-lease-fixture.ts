@@ -159,6 +159,12 @@ export interface LeaseDb extends AsyncDisposable {
 			 * and says why; such a case is not evidence about behaviour at the deployed width.
 			 */
 			poolMax?: number;
+			/**
+			 * With it, the store's reads get a client of their own of this many connections
+			 * (`SqlSessionStorageOptions.readClient`), wrapped by `wrap` too, as the CLI opens it at
+			 * `SESSION_SQL_READ_POOL_MAX`. Without it the reads share the store's client.
+			 */
+			readPoolMax?: number;
 		},
 	): Promise<SqlSessionStorage>;
 	/** Run `query` on the fixture's own client; `@1`, `@2` … are the dialect's placeholders. */
@@ -192,7 +198,7 @@ export async function openLeaseDb(adapter: SqlSessionStorageAdapter, url: string
 	acquired.defer(() => endLeaseClient(admin));
 	// Another process may hold the SQLite write lock for a moment.
 	if (adapter === "sqlite") await admin.unsafe("PRAGMA busy_timeout = 5000");
-	const stores: Array<{ storage: SqlSessionStorage; client: SqlClient }> = [];
+	const stores: Array<{ storage: SqlSessionStorage; client: SqlClient; readClient: SqlClient | undefined }> = [];
 	const [version] =
 		adapter === "mysql" ? ((await admin.unsafe("SELECT VERSION() AS version")) as Array<{ version: string }>) : [];
 	const server: LeaseServer = /mariadb/i.test(version?.version ?? "") ? "mariadb" : adapter;
@@ -212,12 +218,15 @@ export async function openLeaseDb(adapter: SqlSessionStorageAdapter, url: string
 		dir,
 		sql,
 		async open(options = {}) {
-			const { dsn: storeDsn, wrap, load, poolMax, ...storeOptions } = options;
+			const { dsn: storeDsn, wrap, load, poolMax, readPoolMax, ...storeOptions } = options;
 			const client = leaseClient(storeDsn ?? dsn, poolMax);
+			const readClient =
+				readPoolMax === undefined || adapter === "sqlite" ? undefined : leaseClient(storeDsn ?? dsn, readPoolMax);
 			let storage: SqlSessionStorage;
 			try {
 				storage = await SqlSessionStorage.create({
 					client: wrap ? wrap(client) : client,
+					readClient: readClient && wrap ? wrap(readClient) : readClient,
 					table,
 					leaseTable,
 					claims: true,
@@ -225,9 +234,10 @@ export async function openLeaseDb(adapter: SqlSessionStorageAdapter, url: string
 				});
 			} catch (error) {
 				await endLeaseClient(client);
+				if (readClient) await endLeaseClient(readClient);
 				throw error;
 			}
-			stores.push({ storage, client });
+			stores.push({ storage, client, readClient });
 			if (load !== false) await storage.refresh();
 			return storage;
 		},
@@ -292,13 +302,14 @@ export async function openLeaseDb(adapter: SqlSessionStorageAdapter, url: string
 			// Disposed last: the admin connection and the fixture's directory.
 			cleanup.defer(() => resources.disposeAsync());
 			cleanup.defer(() => dropSessionStoreTables(admin, table, leaseTable));
-			for (const { storage, client } of stores) {
+			for (const { storage, client, readClient } of stores) {
 				cleanup.defer(async () => {
 					try {
 						await storage.releaseHeldClaims?.();
 						await storage.drain().catch(() => undefined);
 					} finally {
 						await endLeaseClient(client);
+						if (readClient) await endLeaseClient(readClient);
 					}
 				});
 			}

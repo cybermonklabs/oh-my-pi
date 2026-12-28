@@ -77,6 +77,13 @@ const SESSION_SQL_DSN_FILE_SETTING = cfgSessionSqlDsnFile.id;
  * (a heartbeat's wait queueing behind the pool, INFRA-9191), so it would be green for the wrong reason.
  */
 export const SESSION_SQL_POOL_MAX = 2;
+/**
+ * How many server connections a deployed store's reads may open, in a pool of their own (see
+ * `SqlSessionStorageOptions.readClient`): a read never queues behind a write transaction that sits idle on one of
+ * the {@link SESSION_SQL_POOL_MAX} write connections. A `history://` read of a running agent waited on the shared
+ * pool until the server ended two such writes for idleness. Exported so a test opens its store at the deployed widths.
+ */
+export const SESSION_SQL_READ_POOL_MAX = 2;
 const SESSION_SQL_POOL_IDLE_TIMEOUT_SECONDS = (2 * SESSION_LEASE_HEARTBEAT_MS) / 1000;
 
 /** A session-storage configuration the process refuses to start with. */
@@ -339,16 +346,22 @@ export async function resolveSessionStorage({
 			`${source} names ${dsnFile}, but its contents are not a connection URL the database driver accepts`,
 		);
 	}
+	// Reads get a pool of their own, so none queues behind a write transaction (SESSION_SQL_READ_POOL_MAX). SQLite
+	// has one connection, which the store uses for both.
+	const readClient = String(client.options.adapter).toLowerCase().startsWith("sqlite")
+		? undefined
+		: new SQL(dsn, { max: SESSION_SQL_READ_POOL_MAX, idleTimeout: SESSION_SQL_POOL_IDLE_TIMEOUT_SECONDS });
 	const createTableValue = env[SESSION_SQL_CREATE_TABLE_ENV]?.trim().toLowerCase();
 	const createTable = !(createTableValue === "0" || createTableValue === "false");
 	// The CLI claims every session it writes, so a second live process moves off it.
-	const options = { client, claims: true, createTable };
-	// The client stays open: the next use tries the database again.
+	const options = { client, readClient, claims: true, createTable };
+	// The clients stay open: the next use tries the database again.
 	if (openOnFirstUse) return SqlSessionStorage.createOnFirstUse(options, err => openFailure(source, dsnFile, err));
 	try {
 		return await SqlSessionStorage.create(options);
 	} catch (err) {
 		void client.end().catch(() => undefined);
+		void readClient?.end().catch(() => undefined);
 		throw openFailure(source, dsnFile, err);
 	}
 }

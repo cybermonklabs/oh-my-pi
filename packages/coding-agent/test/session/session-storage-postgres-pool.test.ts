@@ -1,13 +1,18 @@
 import { describe, expect, it } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { resolveSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage-config";
+import {
+	resolveSessionStorage,
+	SESSION_SQL_POOL_MAX,
+	SESSION_SQL_READ_POOL_MAX,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage-config";
 import { SESSION_LEASE_HEARTBEAT_MS } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { SQL } from "bun";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { POSTGRES_TRANSACTION_POOLER, until } from "./sql-session-lease-fixture";
 
 const POSTGRES_DSN = process.env.OMP_TEST_POSTGRES_DSN;
-const POOL_MAX = 2;
+// The store's write pool and its read pool, both on the one connection URL.
+const POOL_MAX = SESSION_SQL_POOL_MAX + SESSION_SQL_READ_POOL_MAX;
 const IDLE_WAIT_TIMEOUT_MS = 25_000;
 const POLL_INTERVAL_MS = 50;
 

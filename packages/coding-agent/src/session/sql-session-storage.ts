@@ -154,6 +154,22 @@ export interface SqlSessionStorageOptions {
 	/** Connected `Bun.SQL` instance (PostgreSQL, MySQL, or SQLite). */
 	client: SqlSessionStorageClient;
 	/**
+	 * The client the store's reads run on (PostgreSQL and MySQL), a pool of
+	 * its own on the same database. The rule it keeps: a read never waits for
+	 * a connection a write holds. A write transaction keeps its connection
+	 * from its first statement to its `COMMIT`, and while the process is busy
+	 * it can sit idle in that transaction for seconds, up to the
+	 * idle-in-transaction timeout that ends it (SQLSTATE 25P03). On one pool,
+	 * a read queued for a connection behind such writes; on this one, a read
+	 * waits only for other reads. On PostgreSQL each read transaction runs
+	 * one read's statements and nothing else; on MySQL a chunked read from
+	 * inside the title slot keeps its snapshot transaction while its consumer
+	 * reads (see `#inReadSnapshot`). Default: `client`, so reads and writes
+	 * share one pool, as before. SQLite ignores it: its one connection serves
+	 * every call in turn.
+	 */
+	readClient?: SqlSessionStorageClient;
+	/**
 	 * Override the auto-detected adapter. Useful when the client is wrapped
 	 * (e.g. by a pool) and `client.options.adapter` is unreliable.
 	 */
@@ -4660,6 +4676,8 @@ interface LeaseFence {
 
 class SqlSessionStorageBackend implements SessionStorageBackend {
 	readonly #client: SqlSessionStorageClient;
+	/** The client reads run on ({@link SqlSessionStorageOptions.readClient}); `#client` on SQLite. */
+	readonly #readClient: SqlSessionStorageClient;
 	readonly #adapter: SqlSessionStorageAdapter;
 	readonly #table: string;
 	readonly #leaseTable: string;
@@ -4804,6 +4822,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	constructor(options: SqlSessionStorageOptions) {
 		this.#client = options.client;
 		this.#adapter = options.adapter ?? detectAdapter(options.client);
+		this.#readClient = this.#adapter === "sqlite" ? options.client : (options.readClient ?? options.client);
 		const table = options.table ?? DEFAULT_TABLE;
 		if (!IDENT_RE.test(table)) {
 			throw new StoreError(
@@ -6792,7 +6811,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 *   connection and throws the first error.
 	 * - A refused `reserve()` is thrown as it is.
 	 * `work` must never wait for another transaction of this store: in a pool
-	 * of one server connection it would wait for its own.
+	 * of one server connection it would wait for its own. A read reserves its
+	 * connection from the read client ({@link SqlSessionStorageOptions.readClient}),
+	 * every other transaction from `client`, so a read never queues behind a write.
 	 */
 	async #postgres<T>(
 		operation: PgOperation,
@@ -6810,7 +6831,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		let idleOnce = false;
 		for (let attempt = 1; ;) {
 			if (leaseRelease?.cancelled) throw new PgLeaseReleaseStopped();
-			const reserving = this.#client.reserve?.();
+			const reserving = (mode === "read" ? this.#readClient : this.#client).reserve?.();
 			if (!reserving) throw new StoreError(PG_NO_RESERVE);
 			const reserved = await reserving;
 			if (leaseRelease) {
@@ -7230,10 +7251,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	/**
 	 * Run a read: on PostgreSQL in a `READ ONLY` transaction of its own (see
 	 * {@link #postgres}), as every other statement there; elsewhere straight
-	 * on the client.
+	 * on the client. Either way on the read client, never behind a write.
 	 */
 	async #read<T>(operation: PgOperation, work: (executor: SqlSessionStorageTransaction) => Promise<T>): Promise<T> {
-		if (this.#adapter !== "postgres") return work(this.#client);
+		if (this.#adapter !== "postgres") return work(this.#readClient);
 		return this.#postgres(operation, "read", work);
 	}
 
@@ -8049,7 +8070,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	async *#inReadSnapshot(
 		read: (snapshot: SqlSessionStorageTransaction) => AsyncGenerator<SessionStorageChunk>,
 	): AsyncGenerator<SessionStorageChunk> {
-		const reserving = this.#client.reserve?.();
+		const reserving = this.#readClient.reserve?.();
 		if (!reserving) {
 			yield* this.#inClientTransaction(read);
 			return;
@@ -8085,7 +8106,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	): AsyncGenerator<SessionStorageChunk> {
 		const opened = Promise.withResolvers<SqlSessionStorageTransaction>();
 		const ended = Promise.withResolvers<void>();
-		const transaction = this.#client.transaction(async snapshot => {
+		const transaction = this.#readClient.transaction(async snapshot => {
 			opened.resolve(snapshot);
 			await ended.promise;
 		});
