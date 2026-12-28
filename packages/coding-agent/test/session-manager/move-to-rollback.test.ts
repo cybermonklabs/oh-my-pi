@@ -12,19 +12,12 @@ import { spendSidecarPath } from "@oh-my-pi/pi-coding-agent/session/session-spen
 import { FileSessionStorage, SessionLockError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { FileLock as NativeFileLock } from "@oh-my-pi/pi-natives";
 import { getConfigRootDir, setAgentDir } from "@oh-my-pi/pi-utils";
+import { gateFiles, secondFilesystemDir, spyOnJournalRename } from "../helpers/second-filesystem";
 import { beginSettingsTest, restoreSettingsTestState } from "../helpers/settings-test-state";
 
 /** The OS gate's sidecar that file storage keeps beside a journal path it locked (`FileSessionStorage.#osGatePath`). */
 function gateOf(journal: string): string {
 	return `.${path.basename(journal)}.lock.os`;
-}
-
-/**
- * The gate files a journal path leaves in its directory once a writer took its gate: the sidecar, which file storage
- * keeps for good (see `FileSessionStorage.#osGatePath`). Windows gates with a named mutex and leaves no file.
- */
-function gateFiles(journal: string): string[] {
-	return process.platform === "win32" ? [] : [gateOf(journal)];
 }
 
 async function listing(dir: string): Promise<string[]> {
@@ -33,20 +26,6 @@ async function listing(dir: string): Promise<string[]> {
 
 function fault(message: string, code: string): Error {
 	return Object.assign(new Error(message), { code });
-}
-
-type RenameSync = (from: string, to: string) => void;
-
-/**
- * Spy on `fs.renameSync`, the call file storage's `rename` makes under the destination's publish lock: a rename of
- * one of `journals` goes to `onJournal` with the real call, any other rename runs as it would. The caller restores it.
- */
-function spyOnJournalRename(journals: string[], onJournal: (from: string, to: string, rename: RenameSync) => void) {
-	const renameSync = fs.renameSync.bind(fs);
-	return spyOn(fs, "renameSync").mockImplementation((from, to) => {
-		if (journals.includes(from.toString())) return onJournal(from.toString(), to.toString(), renameSync);
-		return renameSync(from, to);
-	});
 }
 
 /**
@@ -64,32 +43,20 @@ function denyArtifactMove(artifacts: string, beforeRefusal?: () => void) {
 	});
 }
 
-/**
- * A writable directory on another filesystem than `os.tmpdir()`, where the test sessions live, so a move into it
- * really crosses devices: `OMP_TEST_CROSS_DEVICE_DIR` when set, else `/dev/shm` (tmpfs on Linux). `undefined` when
- * neither qualifies: what such a move leaves behind is then unknown here.
- */
-function secondFilesystemDir(): string | undefined {
-	const tmpDevice = fs.statSync(os.tmpdir()).dev;
-	for (const candidate of [process.env.OMP_TEST_CROSS_DEVICE_DIR, "/dev/shm"]) {
-		if (!candidate) continue;
-		try {
-			fs.accessSync(candidate, fs.constants.W_OK);
-			if (fs.statSync(candidate).dev !== tmpDevice) return candidate;
-		} catch {
-			// Absent or not writable: not a candidate.
-		}
-	}
-	return undefined;
+const fallbackFilesystem = secondFilesystemDir(undefined);
+const otherFilesystem = secondFilesystemDir(process.env.OMP_TEST_CROSS_DEVICE_DIR);
+/** With no second filesystem a real cross-device row is skipped, and its name says the result is unknown. */
+function realCrossDeviceRow(dir: string | undefined, name: string): string {
+	if (dir !== undefined) return name;
+	return `UNKNOWN, skipped (no writable second filesystem; set OMP_TEST_CROSS_DEVICE_DIR): ${name}`;
 }
 
-const otherFilesystem = secondFilesystemDir();
-/** With no second filesystem the real cross-device row is skipped, and its name says the result is unknown. */
-const realCrossDeviceName = "leaves the destination only its gate when a move across two real filesystems rolls back";
-const realCrossDeviceRow =
-	otherFilesystem === undefined
-		? `UNKNOWN, skipped (no writable second filesystem; set OMP_TEST_CROSS_DEVICE_DIR): ${realCrossDeviceName}`
-		: realCrossDeviceName;
+/** A value `OMP_TEST_CROSS_DEVICE_DIR` may hold, made under `scratch`, and the directory chosen for it. */
+interface CrossDeviceCandidate {
+	what: string;
+	rootSkips?: true;
+	make(scratch: string): { configured: string; chosen: string };
+}
 
 describe("SessionManager.moveTo that does not land", () => {
 	let testAgentDir: string;
@@ -206,8 +173,9 @@ describe("SessionManager.moveTo that does not land", () => {
 		await session.close();
 	});
 
-	it.skipIf(otherFilesystem === undefined)(realCrossDeviceRow, async () => {
-		const destinationDir = await fsp.mkdtemp(path.join(otherFilesystem!, "omp-move-rollback-"));
+	/** A move into a fresh directory under `filesystem` whose artifacts cannot follow: it crosses devices both ways. */
+	async function rollBackAcrossFilesystems(filesystem: string): Promise<void> {
+		const destinationDir = await fsp.mkdtemp(path.join(filesystem, "omp-move-rollback-"));
 		try {
 			const { session, oldFile, oldArtifacts, sourceDir, sourceBefore } = await sessionOnDisk();
 			expect(fs.statSync(oldFile).dev).not.toBe(fs.statSync(destinationDir).dev);
@@ -237,7 +205,54 @@ describe("SessionManager.moveTo that does not land", () => {
 		} finally {
 			await fsp.rm(destinationDir, { recursive: true, force: true });
 		}
-	});
+	}
+
+	const acrossFilesystems = "leaves the destination only its gate when a move across two real filesystems rolls back";
+	it.skipIf(otherFilesystem === undefined)(realCrossDeviceRow(otherFilesystem, acrossFilesystems), () =>
+		rollBackAcrossFilesystems(otherFilesystem!),
+	);
+
+	/**
+	 * What `OMP_TEST_CROSS_DEVICE_DIR` may name, made in a fresh directory on the fallback filesystem, and the directory
+	 * `secondFilesystemDir` must choose for it: the candidate itself, absolute, or the fallback past one it cannot use.
+	 */
+	const candidates: CrossDeviceCandidate[] = [
+		{
+			what: "a relative directory",
+			make: scratch => ({ configured: path.relative(process.cwd(), scratch), chosen: scratch }),
+		},
+		{ what: "/dev/null", make: () => ({ configured: "/dev/null", chosen: fallbackFilesystem! }) },
+		{
+			what: "a directory it may write but not search (mode 0666)",
+			// A directory's mode refuses root nothing.
+			rootSkips: true,
+			make: scratch => {
+				fs.chmodSync(scratch, 0o666);
+				return { configured: scratch, chosen: fallbackFilesystem! };
+			},
+		},
+	];
+	for (const { what, rootSkips, make } of candidates) {
+		const name = `rolls back across two real filesystems when OMP_TEST_CROSS_DEVICE_DIR is ${what}`;
+		const rootSkipped = rootSkips === true && process.getuid?.() === 0;
+		it.skipIf(fallbackFilesystem === undefined || rootSkipped)(
+			rootSkipped
+				? `UNKNOWN, skipped (root searches any directory): ${name}`
+				: realCrossDeviceRow(fallbackFilesystem, name),
+			async () => {
+				const scratch = await fsp.mkdtemp(path.join(fallbackFilesystem!, "omp-move-candidate-"));
+				try {
+					const { configured, chosen } = make(scratch);
+					const dir = secondFilesystemDir(configured);
+					expect(dir).toBe(chosen);
+					await rollBackAcrossFilesystems(dir!);
+				} finally {
+					fs.chmodSync(scratch, 0o700);
+					await fsp.rm(scratch, { recursive: true, force: true });
+				}
+			},
+		);
+	}
 
 	it("keeps a destination gate sidecar that a writer there took before the move", async () => {
 		const { session, oldFile, oldArtifacts } = await sessionOnDisk();
