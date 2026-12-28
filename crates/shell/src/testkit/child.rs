@@ -75,6 +75,36 @@ pub fn on_path(name: &str) -> String {
 		.to_string()
 }
 
+/// The variable in which a [`below_sudo`] command finds the pid of the `sh`
+/// above `sudo`.
+#[cfg(unix)]
+pub const ABOVE_SUDO: &str = "PI_SHELL_TEST_ABOVE_SUDO";
+
+/// A `sh` of this user that runs the arguments the caller adds as a command
+/// of this user too, with `sudo`, a process of root's, between the two.
+///
+/// # Errors
+///
+/// Why this user cannot have such a chain, for the test's `skipped: ` line.
+#[cfg(unix)]
+pub fn below_sudo() -> Result<std::process::Command, String> {
+	// SAFETY: geteuid has no preconditions.
+	let uid = unsafe { libc::geteuid() };
+	if uid == 0 {
+		return Err("this user is root, so root's process is not another user's".into());
+	}
+	let probe = std::process::Command::new("sudo")
+		.args(["-n", "true"])
+		.output();
+	if !probe.as_ref().is_ok_and(|out| out.status.success()) {
+		return Err(format!("this user may not run `sudo -n true`: {probe:?}"));
+	}
+	let mut sh = std::process::Command::new("sh");
+	// The `exit` keeps `sh` from replacing itself with `sudo`, its last command.
+	sh.args(["-c", &format!("sudo -n -u '#{uid}' env \"{ABOVE_SUDO}=$$\" \"$@\"; exit $?"), "sh"]);
+	Ok(sh)
+}
+
 /// `sh` text that waits until the [`Gate`] on its fd 3 opens.
 ///
 /// It reads fd 3 to end of file. `sh` runs a trap during the read, and under

@@ -1401,6 +1401,55 @@ async fn kill_builtin_refuses_ancestors_but_not_unrelated_processes() {
 	assert!(output.contains("child=0"), "an unrelated child must remain signallable: {output:?}");
 }
 
+/// The ancestors do not end at a process of root's: on macOS the user's
+/// terminal runs above root's `login`. This test's shell runs below `sudo`,
+/// in a test process of its own, and aims at the user's `sh` above it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+	not(target_os = "macos"),
+	ignore = "needs `sudo` without a password; macOS alone hides records of other users"
+)]
+async fn kill_builtin_refuses_an_ancestor_above_sudo() {
+	use crate::testkit::child::{ABOVE_SUDO, below_sudo};
+	const NAME: &str = "shell::tests::process_control::kill_builtin_refuses_an_ancestor_above_sudo";
+	let Ok(above) = std::env::var(ABOVE_SUDO) else {
+		let mut command = match below_sudo() {
+			Ok(command) => Command::from(command),
+			Err(why) => {
+				eprintln!("kill_builtin_refuses_an_ancestor_above_sudo: skipped: {why}");
+				return;
+			},
+		};
+		let output = command
+			.arg(std::env::current_exe().expect("current test executable"))
+			.args(["--exact", NAME, "--include-ignored", "--nocapture", "--test-threads=1"])
+			.output()
+			.await
+			.expect("the run below sudo");
+		let (out, err) =
+			(String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+		assert!(output.status.success(), "the run below sudo failed:\n{out}\n{err}");
+		assert!(out.contains("1 passed"), "the run below sudo ran no test:\n{out}\n{err}");
+		return;
+	};
+	// SAFETY: getppid has no preconditions.
+	let parent = unsafe { libc::getppid() };
+	let owner = Command::new("ps")
+		.args(["-o", "uid=", "-p", &parent.to_string()])
+		.output()
+		.await
+		.expect("start ps");
+	assert_eq!(String::from_utf8_lossy(&owner.stdout).trim(), "0", "root's process is between");
+	// `CONT` harms nothing where the guard lets it through; `-0` passes it.
+	let (_, output) =
+		execute_captured(format!("kill -0 {above}; echo probe=$?; kill -CONT {above}; echo kill=$?"))
+			.await;
+	assert!(output.starts_with("probe=0\n"), "the user may signal {above}: {output:?}");
+	assert!(output.contains("refusing to signal the shell process"), "{output:?}");
+	assert!(output.ends_with("kill=1\n"), "{output:?}");
+}
+
 /// `pkill` removes the shell PID from the candidate set before sending the
 /// selected signal, even when that PID is requested explicitly.
 #[tokio::test(flavor = "multi_thread")]
