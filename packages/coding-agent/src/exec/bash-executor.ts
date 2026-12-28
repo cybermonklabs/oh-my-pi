@@ -22,7 +22,7 @@ import { toolShellScript } from "@oh-my-pi/pi-utils/oom-score";
 import { Settings } from "../config/settings";
 import type { MinimizedMeta } from "@oh-my-pi/pi-tui/tools/output-meta";
 import { OutputSink, type OutputSummary } from "@oh-my-pi/pi-tui/tools/streaming-output";
-import { attachShellTrace } from "@oh-my-pi/pi-tui/tools/shell-viz";
+import { attachShellTrace, detachShellTrace } from "@oh-my-pi/pi-tui/tools/shell-viz";
 import {
 	resolveOutputMaxColumns,
 	resolveOutputSinkArtifactMaxBytes,
@@ -175,6 +175,33 @@ const URL_CWD_RE = /^[a-z][a-z0-9+.-]*:\/\//i;
 const TRACE_POLL_MS = 80;
 
 /**
+ * Most bytes (as JSON) of replay history a settled trace keeps: about the output a bash result keeps inline. The
+ * native journal keeps up to 20,000 entries, 2 MiB of output and 8 MiB in all per run, and a settled trace rides in
+ * its tool result for the whole conversation, so keeping that whole would let each call hold megabytes the model
+ * never sees.
+ */
+export const SETTLED_TRACE_HISTORY_BYTES = 64 * 1024;
+
+/**
+ * A copy of `trace` with only the newest history entries whose JSON fits {@link SETTLED_TRACE_HISTORY_BYTES}, marked
+ * `historyTruncated` as the native journal marks its own evictions (oldest first). Always a new object, so no copy
+ * is the key a live run is bound under (`attachShellTrace`).
+ */
+export function boundSettledTrace(trace: ShellTrace): ShellTrace {
+	const history = trace.history;
+	if (!history?.length) return { ...trace };
+	let bytes = 0;
+	let keep = history.length;
+	while (keep > 0) {
+		const size = JSON.stringify(history[keep - 1]).length;
+		if (bytes + size > SETTLED_TRACE_HISTORY_BYTES) break;
+		bytes += size;
+		keep--;
+	}
+	return keep === 0 ? { ...trace } : { ...trace, history: history.slice(keep), historyTruncated: true };
+}
+
+/**
  * Polls `trace` every {@link TRACE_POLL_MS} while the run is in flight and
  * forwards each changed snapshot; `stop()` takes the final one.
  *
@@ -205,7 +232,10 @@ function pollRunTrace(trace: RunTrace, onTrace: (trace: ShellTrace) => void): { 
 		stop: () => {
 			clearInterval(timer);
 			poll();
-			return latest;
+			// Settled: the snapshot outlives the run in its tool result, the run's native journal does not.
+			if (!latest) return undefined;
+			detachShellTrace(latest);
+			return boundSettledTrace(latest);
 		},
 	};
 }

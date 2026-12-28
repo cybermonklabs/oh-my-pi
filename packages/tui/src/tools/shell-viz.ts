@@ -20,6 +20,15 @@ export function attachShellTrace(snapshot: ShellTrace, trace: RunTrace): void {
 }
 
 /**
+ * Unbind `snapshot` from its run once the run settled: the run's native journal then dies with its `RunTrace`
+ * instead of living as long as the snapshot (a tool result keeps its snapshot for the conversation's life). A later
+ * paint restores the snapshot like any historical trace ({@link shellVisualization}).
+ */
+export function detachShellTrace(snapshot: ShellTrace): void {
+	visualizations.delete(snapshot);
+}
+
+/**
  * Historical traces restore their canonical native archive only once per snapshot.
  * `undefined` when the engine rejects the snapshot (e.g. a `tool_result` hook rewrote
  * `script`); callers then render the plain command and output.

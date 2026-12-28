@@ -27,7 +27,7 @@ import {
 	ToolCallBackgrounder,
 } from "../async";
 import type { Settings } from "../config/settings";
-import { applyDirenvPreflight, type BashResult, executeBash } from "../exec/bash-executor";
+import { applyDirenvPreflight, type BashResult, boundSettledTrace, executeBash } from "../exec/bash-executor";
 import { InternalUrlRouter } from "../internal-urls";
 import { sessionResolveContext } from "../internal-urls/context";
 import { InternalUrlFilesystem, UrlFsError } from "../internal-urls/url-filesystem";
@@ -878,7 +878,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		}
 		if (options.replies?.length) details.replies = [...options.replies];
 		if (shaped?.spotlight) details.spotlight = shaped.spotlight;
-		// Native history is bounded; retain it whole so persisted calls remain replayable.
+		// The executor bounds the settled trace (`boundSettledTrace`): the result keeps it for the conversation's life.
 		const trace = "trace" in result ? result.trace : undefined;
 		if (trace) details.trace = trace;
 
@@ -994,7 +994,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const details: BashToolDetails = {
 			async: { state: "running", jobId, type: "bash" },
 		};
-		if (options.trace) details.trace = options.trace;
+		// A live run's snapshot, bound to the run: keep a bounded copy, as for a settled call.
+		if (options.trace) details.trace = boundSettledTrace(options.trace);
 		if (options.replies?.length) details.replies = [...options.replies];
 		if (timeoutSec === undefined) {
 			details.timeoutDisabled = true;
