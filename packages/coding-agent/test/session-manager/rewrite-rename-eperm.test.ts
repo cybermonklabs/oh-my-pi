@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -160,8 +161,45 @@ describe("FileSessionStorage.writeTextAtomic commitGuard cleanup", () => {
 		expect(await Bun.file(target).exists()).toBe(false);
 	});
 
+	it("discards the staged temp when commitGuard passes before the publish lock and refuses under it", async () => {
+		const renames: string[] = [];
+		class RecordingStorage extends FileSessionStorage {
+			override renameSync(source: string, targetPath: string): void {
+				renames.push(`${source} -> ${targetPath}`);
+				super.renameSync(source, targetPath);
+			}
+		}
+		const storage = new RecordingStorage();
+		const existing = path.join(sessionDir, "session.jsonl");
+		const absent = path.join(sessionDir, "absent.jsonl");
+		await fsp.writeFile(existing, "seed\n");
+		const seeded = await fsp.stat(existing, { bigint: true });
+
+		// Another writer publishes after the early check and before this one takes the lock. The guard
+		// reads that phase: it passes while the target's publish lock (`.<name>.lock` beside it) is free
+		// and refuses while it is held, so only the check under the lock, right before the size check
+		// and rename, can stop the write.
+		const refusedUnderLock = new Set<string>();
+		const guardFor = (target: string) => () => {
+			const name = path.basename(target);
+			const locked = fs.existsSync(path.join(path.dirname(target), `.${name}.lock`));
+			if (locked) refusedUnderLock.add(name);
+			return !locked;
+		};
+		await storage.writeTextAtomic(existing, "next\n", { commitGuard: guardFor(existing) });
+		await storage.writeTextAtomic(absent, "next\n", { commitGuard: guardFor(absent) });
+
+		expect(renames).toEqual([]);
+		expect(await listTempFiles()).toEqual([]);
+		expect(await fsp.readFile(existing, "utf8")).toBe("seed\n");
+		expect((await fsp.stat(existing, { bigint: true })).ino).toBe(seeded.ino);
+		expect(await Bun.file(absent).exists()).toBe(false);
+		expect([...refusedUnderLock].sort()).toEqual(["absent.jsonl", "session.jsonl"]);
+	});
+
 	it("discards the staged temp when the EPERM move-aside fallback's commitGuard rejects", async () => {
 		let epermAttempted = false;
+		let guardBeforeEperm = 0;
 		let guardAfterEperm = 0;
 		class EpermThenGuardStorage extends FileSessionStorage {
 			override renameSync(source: string, targetPath: string): void {
@@ -180,14 +218,16 @@ describe("FileSessionStorage.writeTextAtomic commitGuard cleanup", () => {
 			// Pass until the EPERM rename has been attempted, then reject: the fallback's own check is the
 			// one under test. How often a publication asks before it publishes is each storage's business —
 			// this one asks once before taking its lock and again under it — so the guard reads the phase,
-			// not a call count.
+			// not a call count. It must still have been asked before the first rename.
 			commitGuard: () => {
 				if (epermAttempted) guardAfterEperm += 1;
+				else guardBeforeEperm += 1;
 				return !epermAttempted;
 			},
 		});
 
 		expect(epermAttempted).toBe(true);
+		expect(guardBeforeEperm).toBeGreaterThan(0);
 		expect(guardAfterEperm).toBeGreaterThan(0);
 		expect(await listTempFiles()).toEqual([]);
 		// Backup was restored, so target still holds the seed content.
@@ -198,6 +238,7 @@ describe("FileSessionStorage.writeTextAtomic commitGuard cleanup", () => {
 
 	it("discards the staged temp when the ENOENT move-aside branch's commitGuard rejects", async () => {
 		let epermAttempted = false;
+		let guardBeforeEperm = 0;
 		let guardAfterEperm = 0;
 		class EpermMissingTargetStorage extends FileSessionStorage {
 			override renameSync(source: string, targetPath: string): void {
@@ -214,11 +255,13 @@ describe("FileSessionStorage.writeTextAtomic commitGuard cleanup", () => {
 		await storage.writeTextAtomic(target, "next\n", {
 			commitGuard: () => {
 				if (epermAttempted) guardAfterEperm += 1;
+				else guardBeforeEperm += 1;
 				return !epermAttempted;
 			},
 		});
 
 		expect(epermAttempted).toBe(true);
+		expect(guardBeforeEperm).toBeGreaterThan(0);
 		expect(guardAfterEperm).toBeGreaterThan(0);
 		expect(await listTempFiles()).toEqual([]);
 		expect(await Bun.file(target).exists()).toBe(false);
