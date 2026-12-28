@@ -955,6 +955,8 @@ export class TurnRecovery {
 			authChecks: ReadonlyArray<readonly [Model, boolean]>;
 		}
 	>();
+	/** The available-model snapshot {@link #routeWalks} were read from, held weakly: a replaced catalog can go. */
+	#routeWalksSnapshot: WeakRef<readonly Model[]> | undefined;
 	#retryAbortController: AbortController | undefined;
 	/**
 	 * The prompt generation of the work the open retry attempt retries, recorded where the attempt is
@@ -3854,6 +3856,11 @@ export class TurnRecovery {
 		if (!cfgRetryModelFallback.get(this.#host.settings) || this.#host.modelFallbackDisabled?.()) {
 			return [first, ...this.#withServingRoutes(this.#walkRouteCandidates(requested, requestedSelector).rest)];
 		}
+		const available = this.#host.modelRegistry.getAvailable();
+		if (this.#routeWalksSnapshot?.deref() !== available) {
+			this.#routeWalks.clear();
+			this.#routeWalksSnapshot = new WeakRef(available);
+		}
 		const walkId = `${servingRouteKey(requested)}\u0000${requestedSelector}`;
 		const key = this.#routeWalkKey(requested);
 		let walk = this.#routeWalks.get(walkId);
@@ -3880,16 +3887,17 @@ export class TurnRecovery {
 	}
 
 	/**
-	 * Every input of the chain walk besides the requested route and selector and the
-	 * configured-auth checks it made ({@link #sameAuth}): the requested model, the
-	 * settings (chains, roles, provider order), the model usage order the resolver
-	 * ranks matches by, the registry's catalog and credentials (its available-model
-	 * snapshot, which changes with either), its runtime registrations (its
-	 * composition epoch: a discovery-only provider changes which wildcard chain
-	 * applies without changing the snapshot), the session's recorded role, and its
-	 * list candidates, by value, since their arrays are exposed. The route each
-	 * candidate serves on is not an input: the walk marks none, and
-	 * {@link routeCandidates} reads it from the agent's model resolver on every call.
+	 * Every input of the chain walk besides the requested route and selector, the
+	 * configured-auth checks it made ({@link #sameAuth}) and the registry's catalog
+	 * and credentials (its available-model snapshot, which changes with either:
+	 * {@link #routeWalksSnapshot}): the requested model, the settings (chains, roles,
+	 * provider order), the model usage order the resolver ranks matches by, the
+	 * registry's runtime registrations (its composition epoch: a discovery-only
+	 * provider changes which wildcard chain applies without changing the snapshot),
+	 * the session's recorded role, and its list candidates, by value, since their
+	 * arrays are exposed. The route each candidate serves on is not an input: the
+	 * walk marks none, and {@link routeCandidates} reads it from the agent's model
+	 * resolver on every call.
 	 */
 	#routeWalkKey(requested: Model): unknown[] {
 		const settings = this.#host.settings;
@@ -3899,7 +3907,6 @@ export class TurnRecovery {
 			requested,
 			settings.revision,
 			settings.getStorage()?.getModelUsageOrder(),
-			registry.getAvailable(),
 			registry.compositionEpoch,
 			this.#host.sessionManager?.getLastModelChangeRole?.({ skipEphemeral: true }),
 			candidates?.role,
