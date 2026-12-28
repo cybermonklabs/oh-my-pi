@@ -39,7 +39,7 @@ pub(super) fn spawn(slave: OwnedFd, spawn: &Spawn<'_>) -> io::Result<Child> {
 	}
 	let mut seal = Seal::new();
 	#[cfg(target_os = "linux")]
-	let tool_nice = spawn.tool_nice;
+	let host = omp_builtins::HostFiles::list(&[]);
 	// SAFETY: the hook runs in the forked child after std attached the slave
 	// as fds 0-2, and makes only async-signal-safe system calls on memory
 	// reserved before the fork.
@@ -61,19 +61,20 @@ pub(super) fn spawn(slave: OwnedFd, spawn: &Spawn<'_>) -> io::Result<Child> {
 			if controlling == -1 {
 				return Err(io::Error::last_os_error());
 			}
-			seal.apply();
-			// The forked child's one thread is the one that execs.
 			#[cfg(target_os = "linux")]
-			if tool_nice {
-				omp_builtins::lower_tool_priority();
-			}
+			host.close();
+			seal.apply();
 			Ok(())
 		});
 	}
 	// `command` drops this process's copies of the slave on return.
-	command
+	let child = command
 		.spawn()
-		.map_err(|err| io::Error::new(err.kind(), format!("{}: {err}", spawn.program)))
+		.map_err(|err| io::Error::new(err.kind(), format!("{}: {err}", spawn.program)))?;
+	if spawn.tool_nice {
+		omp_builtins::lower_tool_priority(child.id());
+	}
+	Ok(child)
 }
 
 /// `cwd` when it is a directory, else `env`'s `HOME`; `None` keeps this
@@ -93,7 +94,9 @@ const SIGNALS: libc::c_int = 32;
 /// Marks every descriptor above the standard three close-on-exec in the
 /// forked child, so `exec` leaves the program none of this process's
 /// (closing them instead would also close the pipe std reports a failed
-/// `exec` on). Everything it needs is reserved before the fork.
+/// `exec` on; on Linux those listed before the spawn are closed too,
+/// [`omp_builtins::HostFiles`]). Everything it needs is reserved before the
+/// fork.
 struct Seal {
 	/// Room for the child's list of its descriptors.
 	#[cfg(target_os = "macos")]

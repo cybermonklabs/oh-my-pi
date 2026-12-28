@@ -37,6 +37,7 @@ import {
 	belowToolScore,
 	SHELL_AND_CHILD_NICE,
 	threadNices,
+	UNTIL_TOOL_NICE,
 } from "../../utils/test/helpers/tool-process";
 import { isShellTrace } from "@oh-my-pi/pi-wire";
 import { createProductionChildEnv } from "../../../scripts/test-env";
@@ -277,7 +278,7 @@ describe("executeBash", () => {
 		async () => {
 			const before = os.getPriority();
 			const { run } = await runInPtyUserShell(
-				"#!/bin/sh\n/usr/bin/cut -d' ' -f19 /proc/self/stat\nexec /bin/sh -c \"$3\"\n",
+				`#!/bin/sh\n${UNTIL_TOOL_NICE}\n/usr/bin/cut -d' ' -f19 /proc/self/stat\nexec /bin/sh -c "$3"\n`,
 				`[ -t 1 ] || exit 1; ${SHELL_AND_CHILD_NICE}`,
 			);
 			const result = await run;

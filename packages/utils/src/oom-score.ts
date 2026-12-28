@@ -91,8 +91,8 @@ export function setToolNice(pid: number | "self" = "self"): void {
  * Not the shell's nice value: a shell has no builtin that sets it, a
  * `renice` command is not on every machine, and an interactive shell runs
  * the user's rc files before its `-c` string, so what they start would keep
- * Oh My Pi's value. The PTY spawn sets it before the shell's first
- * instruction (`PtySession.startArgv`'s `toolNice`).
+ * Oh My Pi's value. The PTY spawn sets it right after the shell's exec
+ * (`PtySession.startArgv`'s `toolNice`).
  */
 export function toolShellScript(script: string, syntax: "posix" | "fish" = "posix"): string {
 	if (process.platform !== "linux") return script;
