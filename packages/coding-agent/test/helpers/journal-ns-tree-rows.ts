@@ -52,7 +52,12 @@ export async function begin(
 	);
 }
 
-function obligation(id: string, sourceKey: string, frontier: Obligation["frontier"], extra: Partial<Obligation> = {}) {
+export function obligation(
+	id: string,
+	sourceKey: string,
+	frontier: Obligation["frontier"],
+	extra: Partial<Obligation> = {},
+) {
 	return {
 		obligationId: id,
 		originSlot: sourceKey,

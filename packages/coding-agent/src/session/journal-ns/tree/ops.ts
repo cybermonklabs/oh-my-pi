@@ -13,6 +13,7 @@ import { type ByteProof, proofOfBytes, sameProof } from "../proof";
 import { appendOwned, type WriterBinding } from "../writer";
 import { classifyFamily, fileTreeStore } from "./file-store";
 import { memoryTreeStore } from "./memory-store";
+import { redisTreeStore } from "./redis-store";
 import { sqlTreeStore } from "./sql-store";
 import {
 	adapterOf,
@@ -102,7 +103,7 @@ export function treeStoreFor(storage: SessionStorage): TreeStore | NsRefusal {
 	if (storage instanceof FileSessionStorage) return fileTreeStore();
 	if (storage instanceof MemorySessionStorage) return memoryTreeStore(storage.journalNsMap());
 	const keyed = storage instanceof IndexedSessionStorage ? storage.journalNsBackend() : undefined;
-	if (keyed) return sqlTreeStore(keyed);
+	if (keyed) return keyed.tree.kind === "sql" ? sqlTreeStore(keyed, keyed.tree) : redisTreeStore(keyed, keyed.tree);
 	return { kind: "unsupported", path: "", reason: "this session store has no tree ledger adapter" };
 }
 

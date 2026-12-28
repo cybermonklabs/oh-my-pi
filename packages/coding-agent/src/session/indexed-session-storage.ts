@@ -1465,8 +1465,37 @@ export class IndexedSessionStorage implements SessionStorage {
 				const entries = await this.#backend.loadIndex(this.#backend.scopeReads ? scope : undefined);
 				return Array.from(entries, entry => entry.path);
 			},
+			commit: (key, work) => this.commitJournalMutation(key, work),
 		};
 		return this.#journalNs;
+	}
+
+	/**
+	 * A journal-ns mutation commit on `path` that a keyed tree adapter runs as its backend's own script: in `path`'s
+	 * write order, after every backend write queued on it, with a new mtime; when it reports the size it committed,
+	 * the local index takes it, as for a write of this store's own.
+	 */
+	async commitJournalMutation<T>(
+		path: string,
+		work: (mtimeMs: number) => Promise<{ readonly result: T; readonly size?: number }>,
+	): Promise<T> {
+		if (this.#deferredOpen) await this.pendingOpen();
+		let committed: { readonly result: T; readonly size?: number } | undefined;
+		await this.#inAsyncWriteOrder([path], async () => {
+			if (!this.#pathLoaded(path)) await this.#loadPaths([path]);
+			const mtimeMs = this.#allocMtimeMs();
+			// After every backend write queued on the path, as the work reads the body it commits after.
+			await this.#enqueuePath(
+				path,
+				async () => {
+					committed = await work(mtimeMs);
+					if (committed.size === undefined) return false;
+					this.#setIndex(path, committed.size, mtimeMs);
+				},
+				{ trackDrain: false },
+			);
+		});
+		return committed!.result;
 	}
 
 	ensureDirSync(_dir: string): void {
