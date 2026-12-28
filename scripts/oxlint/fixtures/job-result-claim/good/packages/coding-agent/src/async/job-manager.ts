@@ -1,27 +1,25 @@
-// The manager's own rows: the payload its claim and its inspection return, its emptiness check, a skipped
-// delivery's text queued again, the outcomes and snapshots it records, and a refused delivery copied to the
-// owner's report, which takes the claim.
+// The manager holds each row's result beside the row, in a map only this module reads: its claim and its inspection
+// return it, its emptiness check reads it, a delivery's text comes from it, and a refused delivery's owner report
+// takes the claim.
 export interface AsyncJobManagerApi {
 	getJob(id: string): AsyncJob | undefined;
-	getRunningJobs(filter?: AsyncJobFilter): AsyncJob[];
-	getRecentJobs(limit?: number, filter?: AsyncJobFilter): AsyncJob[];
-	getAllJobs(filter?: AsyncJobFilter): AsyncJob[];
-	getDeliveryState(filter?: AsyncJobFilter): AsyncJobDeliveryState;
 	claimResult(ref: AsyncJobResultRef, claimant: ResultClaimant): ResultClaim;
 	inspectResult(ref: AsyncJobResultRef, viewer: ResultViewer): ResultInspection;
 }
 
-interface AsyncJobDelivery {
-	jobId: string;
-	registration: string | undefined;
-	text: string;
-	ownerId?: string;
-	ownerInstanceId?: string;
-	jobSnapshot: Pick<AsyncJob, "type" | "status" | "structured" | "agentId">;
+const rowResults = new WeakMap<AsyncJob, RowResult>();
+
+function recordResult(job: AsyncJob, result: RowResult): void {
+	rowResults.set(job, { ...rowResults.get(job), ...result });
+}
+
+function payloadOf(job: AsyncJob): JobResultPayload {
+	const result = rowResults.get(job);
+	return { ...(result?.text !== undefined ? { text: result.text } : {}) };
 }
 
 export function reportUndeliveredOwnerResult(
-	job: Pick<AsyncJob, "id" | "ownerId" | "ownerInstanceId" | "agentId"> & { registration?: string | undefined },
+	job: Pick<AsyncJob, "id" | "ownerId" | "ownerInstanceId"> & { registration?: string | undefined },
 	manager: Pick<AsyncJobManagerApi, "claimResult">,
 ): void {
 	if (job.ownerInstanceId === undefined || job.ownerId === undefined) return;
@@ -29,88 +27,41 @@ export function reportUndeliveredOwnerResult(
 	void sendUnconfirmedOwnerReport(job.ownerId, () => manager.claimResult(ref, REPORT_CLAIMANT));
 }
 
-function payloadOf(job: AsyncJob): JobResultPayload {
-	return {
-		...(job.resultText !== undefined ? { text: job.resultText } : {}),
-		...(job.errorText !== undefined ? { error: job.errorText } : {}),
-		...(job.structured ? { structured: job.structured } : {}),
-	};
-}
-
 export class AsyncJobManager implements AsyncJobManagerApi {
 	readonly #jobs = new Map<string, AsyncJob>();
-	readonly #claims = new Map<string, ResultClaimRoute>();
-	readonly #deliveries: AsyncJobDelivery[] = [];
+	readonly #deliveries: Array<{ jobId: string; text: string }> = [];
 
-	register(job: AsyncJob, run: () => Promise<string | AsyncJobRunResult>): void {
-		void run().then(
-			outcome => {
-				const text = typeof outcome === "string" ? outcome : outcome.text;
-				const structured = typeof outcome === "string" ? undefined : outcome.structured;
-				if (structured) job.structured = structured;
-				job.resultText = text;
-				this.#enqueueDelivery(job, text);
-			},
-			error => {
-				if (error instanceof AsyncJobError && error.structured) job.structured = error.structured;
-				const errorText = error instanceof Error ? error.message : String(error);
-				job.errorText = errorText;
-				this.#enqueueDelivery(job, errorText);
-			},
-		);
-	}
-
-	publishCompleted(id: string, result: AsyncJobRunResult): void {
-		this.#jobs.set(id, { id, status: "completed", resultText: result.text, structured: result.structured });
-	}
-
-	backgroundJob(job: AsyncJob): void {
-		this.#enqueueDelivery(job, job.status === "completed" ? (job.resultText ?? "") : (job.errorText ?? ""));
-	}
-
-	unwatchJobs(job: AsyncJob): void {
-		this.#enqueueDelivery(job, job.status === "completed" ? (job.resultText ?? "") : (job.errorText ?? ""));
+	publishCompleted(job: AsyncJob, result: AsyncJobRunResult): void {
+		this.#jobs.set(job.id, job);
+		recordResult(job, { text: result.text, structured: result.structured });
+		this.#enqueueDelivery(job);
 	}
 
 	getJob(id: string): AsyncJob | undefined {
 		return this.#jobs.get(id);
 	}
 
-	claimResult(ref: AsyncJobResultRef, claimant: ResultClaimant): ResultClaim {
+	claimResult(ref: AsyncJobResultRef, _claimant: ResultClaimant): ResultClaim {
 		const job = this.#jobs.get(ref.id);
-		if (!job || this.#resultRefusal(job)) return { won: false, reason: "empty" };
-		this.#claims.set(job.id, claimant.route);
-		const won = (): ResultClaim => ({ won: true, payload: payloadOf(job) });
-		return won();
+		if (!job) return { won: false, reason: "gone" };
+		const refusal = this.#resultRefusal(job);
+		return refusal ? { won: false, reason: refusal } : { won: true, payload: payloadOf(job) };
 	}
 
 	inspectResult(ref: AsyncJobResultRef, _viewer: ResultViewer): ResultInspection {
 		const job = this.#jobs.get(ref.id);
-		return job && !this.#resultRefusal(job) ? { visible: true, payload: payloadOf(job) } : { visible: false };
+		if (!job) return { visible: false, reason: "gone" };
+		const refusal = this.#resultRefusal(job);
+		return refusal ? { visible: false, reason: refusal } : { visible: true, payload: payloadOf(job) };
 	}
 
 	#resultRefusal(job: AsyncJob): "empty" | undefined {
-		return job.resultText === undefined && job.errorText === undefined ? "empty" : undefined;
+		const result = rowResults.get(job);
+		return result?.text === undefined && result?.error === undefined ? "empty" : undefined;
 	}
 
-	#enqueueDelivery(job: AsyncJob, text: string): void {
-		this.#deliveries.push({ jobId: job.id, text, jobSnapshot: { type: job.type, structured: job.structured } });
-	}
-
-	#deliverDelivery(delivery: AsyncJobDelivery, sink: AsyncJobDeliverySink | undefined): Promise<void> {
-		if (delivery.ownerId !== undefined && delivery.ownerInstanceId === undefined) {
-			reportUndeliveredOwnerResult({ ...delivery, id: delivery.jobId, agentId: delivery.jobSnapshot.agentId }, this);
-			return Promise.resolve();
-		}
-		if (!sink) {
-			reportUndeliveredOwnerResult({ ...delivery, id: delivery.jobId, agentId: delivery.jobSnapshot.agentId }, this);
-			return Promise.resolve();
-		}
-		return sink(delivery);
-	}
-
-	#reconstructEvictedJob(delivery: AsyncJobDelivery): AsyncJob {
-		const snapshot = delivery.jobSnapshot;
-		return { id: delivery.jobId, status: "completed", resultText: delivery.text, structured: snapshot.structured };
+	#enqueueDelivery(job: AsyncJob): void {
+		const result = rowResults.get(job);
+		this.#deliveries.push({ jobId: job.id, text: (job.status === "completed" ? result?.text : result?.error) ?? "" });
 	}
 }

@@ -11,6 +11,7 @@ import { settingsThreadService } from "../../src/thread/services/settings";
 import { collectGarbage } from "../helpers/heap-snapshot";
 import { rejectionMessage, rejectionOf } from "../helpers/rejection";
 import { type Probe, ResultFrames, RuntimeWorkers } from "../helpers/runtime-service-workers";
+import { inspectedResult } from "../helpers/job-result";
 
 /** The timeout of each case's teardown: far past what stopping its workers takes. */
 const TEARDOWN_TIMEOUT_MS = 30_000;
@@ -328,10 +329,11 @@ describe("this file's worker fixture", () => {
 		}
 		await keptSettles;
 		await Promise.all(closes);
+		const keptResult = inspectedResult(manager, keptRow);
 		expect({
 			readiness,
 			heldResult,
-			kept: { resultText: keptRow?.resultText, errorText: keptRow?.errorText },
+			kept: { resultText: keptResult?.text, errorText: keptResult?.error },
 			stopped:
 				stopped instanceof AggregateError
 					? stopped.errors.map(error => (error instanceof Error ? error.message : String(error)))

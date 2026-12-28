@@ -126,6 +126,12 @@ export function agentProgress(
 	return first;
 }
 
+/**
+ * One job's row. A settled job's result (its text, its error and its structured output) is not on the row: the
+ * manager holds it beside the row ({@link rowResults}) and hands it out only as the payload of
+ * {@link AsyncJobManagerApi.claimResult} or `inspectResult`. A copy, a spread or a serialization of a row carries none
+ * of it, and no key of the row reads it (test/async-job-result-payload.types.ts).
+ */
 export interface AsyncJob {
 	id: string;
 	/**
@@ -155,15 +161,6 @@ export interface AsyncJob {
 	intent?: string;
 	abortController: AbortController;
 	promise: Promise<void>;
-	resultText?: string;
-	errorText?: string;
-	/**
-	 * Parsed structured completion for a job whose work selected an output
-	 * schema. Set from the body's {@link AsyncJobRunResult} or from an
-	 * {@link AsyncJobError}. The job row is the carrier — every delivery
-	 * attempt, redelivery, and `proc://` snapshot reads it from here.
-	 */
-	structured?: StructuredSubagentOutput;
 	/** Latest progress text the running job reported (a bash job's output tail). */
 	progressText?: string;
 	/** Latest tool-render details reported by the running job. */
@@ -407,12 +404,29 @@ function conversationRefusal(
 	return holdsAnAsk(job.ownerConversation, viewer.holdsEntry) ? undefined : "left";
 }
 
+/** A settled job's result as the manager holds it beside the row: its text, its error, its structured output. */
+type RowResult = Pick<JobResultPayload, "text" | "error" | "structured">;
+
+/**
+ * Each row's settled result, held beside the row and never on it. Only this module reads it: {@link payloadOf} for a
+ * claim or an inspection, `#resultRefusal` for whether a row holds a result at all, and `#enqueueDelivery` for the
+ * text a delivery of the row carries. Keyed by the row object, so a copy of a row holds none of it, and a row nothing
+ * keeps any more takes its result with it.
+ */
+const rowResults = new WeakMap<AsyncJob, RowResult>();
+
+/** Record (part of) `job`'s settled result beside the row. */
+function recordResult(job: AsyncJob, result: RowResult): void {
+	rowResults.set(job, { ...rowResults.get(job), ...result });
+}
+
 /** The result `job` holds, as a claim or an inspection returns it. */
 function payloadOf(job: AsyncJob): JobResultPayload {
+	const result = rowResults.get(job);
 	return {
-		...(job.resultText !== undefined ? { text: job.resultText } : {}),
-		...(job.errorText !== undefined ? { error: job.errorText } : {}),
-		...(job.structured ? { structured: job.structured } : {}),
+		...(result?.text !== undefined ? { text: result.text } : {}),
+		...(result?.error !== undefined ? { error: result.error } : {}),
+		...(result?.structured ? { structured: result.structured } : {}),
 		...(job.latestDetails?.meta ? { meta: job.latestDetails.meta } : {}),
 	};
 }
@@ -517,9 +531,9 @@ interface AsyncJobDelivery {
 	 * snapshotted at enqueue time. `#deliverDelivery` falls back to
 	 * reconstructing an `AsyncJob`-shaped record from this when the live job
 	 * row has already been evicted (retention elapsed while delivery kept
-	 * retrying) or another registration took its id — without it, a recovered
-	 * delivery would silently drop `structured` even though `text` survives on
-	 * the delivery itself.
+	 * retrying) or another registration took its id. It holds no result: the
+	 * delivery carries its text, and a sink takes the result itself only as the
+	 * payload of its claim.
 	 */
 	jobSnapshot: Pick<
 		AsyncJob,
@@ -529,7 +543,6 @@ interface AsyncJobDelivery {
 		| "endTime"
 		| "label"
 		| "intent"
-		| "structured"
 		| "agentId"
 		| "agentOutputPublished"
 		| "latestDetails"
@@ -995,30 +1008,29 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				job.endTime = Date.now();
 				const text = typeof outcome === "string" ? outcome : outcome.text;
 				const structured = typeof outcome === "string" ? undefined : outcome.structured;
-				if (structured) job.structured = structured;
+				recordResult(job, { text, ...(structured ? { structured } : {}) });
 				if (typeof outcome !== "string" && outcome.agentOutputPublished !== undefined) {
 					job.agentOutputPublished = outcome.agentOutputPublished;
 				}
-				if (job.status === "cancelled") {
-					job.resultText = text;
-				} else {
+				if (job.status !== "cancelled") {
 					job.status = "completed";
-					job.resultText = text;
 					this.#recordAgentReply(job);
 					if (typeof outcome !== "string" && outcome.silent) this.#silentResults.add(job);
-					else this.#enqueueDelivery(job, text);
+					else this.#enqueueDelivery(job);
 				}
 			} catch (error) {
 				job.endTime = Date.now();
-				if (error instanceof AsyncJobError && error.structured) job.structured = error.structured;
 				const errorText = error instanceof Error ? error.message : String(error);
-				job.errorText = errorText;
+				recordResult(job, {
+					error: errorText,
+					...(error instanceof AsyncJobError && error.structured ? { structured: error.structured } : {}),
+				});
 				if (job.status !== "cancelled") {
 					const cancelledByRun = error instanceof AsyncJobCancelledError;
 					job.status = cancelledByRun ? "cancelled" : "failed";
 					if (cancelledByRun) job.cancelledByRun = true;
 					this.#recordAgentReply(job);
-					this.#enqueueDelivery(job, errorText);
+					this.#enqueueDelivery(job);
 				}
 			}
 			if (this.#releasedForegroundJobs.has(id)) this.#discardForegroundJob(id);
@@ -1066,14 +1078,13 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			...(options.ownerInstanceId ? { ownerInstanceId: options.ownerInstanceId } : {}),
 			...(options.ownerConversation ? { ownerConversation: options.ownerConversation } : {}),
 			agentId: options.agentId,
-			resultText: result.text,
-			structured: result.structured,
 			agentOutputPublished: result.agentOutputPublished,
 		};
+		recordResult(job, { text: result.text, ...(result.structured ? { structured: result.structured } : {}) });
 		this.#jobs.set(id, job);
 		this.#recordAgentReply(job);
 		if (result.silent) this.#silentResults.add(job);
-		else this.#enqueueDelivery(job, result.text);
+		else this.#enqueueDelivery(job);
 		this.#scheduleEviction(id);
 		return id;
 	}
@@ -1157,7 +1168,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		this.#discardListeners.delete(job);
 		this.#suppressedDeliveries.delete(jobId);
 		if (job.status === "completed" || job.status === "failed") {
-			this.#enqueueDelivery(job, job.status === "completed" ? (job.resultText ?? "") : (job.errorText ?? ""));
+			this.#enqueueDelivery(job);
 		}
 		return true;
 	}
@@ -1233,7 +1244,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				!this.#claims.has(jobId) &&
 				!this.#hasPendingDelivery(job)
 			) {
-				this.#enqueueDelivery(job, job.status === "completed" ? (job.resultText ?? "") : (job.errorText ?? ""));
+				this.#enqueueDelivery(job);
 			}
 			const held = this.#evictionsAfterWatch.get(jobId);
 			if (held === undefined) continue;
@@ -1405,7 +1416,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	/** Why `job` has no result to hand over: still running, or none recorded (an owner's cancel). */
 	#resultRefusal(job: AsyncJob): "running" | "empty" | undefined {
 		if (job.status === "running") return "running";
-		if (job.resultText === undefined && job.errorText === undefined) return "empty";
+		const result = rowResults.get(job);
+		if (result?.text === undefined && result?.error === undefined) return "empty";
 		return undefined;
 	}
 
@@ -2159,7 +2171,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		return this.#supersededDeliveries.has(jobId);
 	}
 
-	#enqueueDelivery(job: AsyncJob, text: string): void {
+	/** Queue the delivery of settled `job`'s result: its text, or its error's for a failure or a run's own cancel. */
+	#enqueueDelivery(job: AsyncJob): void {
 		// Skip delivery if already acknowledged, or retired with its owner's transcript
 		if (this.isDeliverySuppressed(job.id) || this.isRegistrationRetired(job.registration)) {
 			return;
@@ -2167,10 +2180,11 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		const messageOwners = this.#messageOwners.get(job);
 		const messageOwner = this.#liveMessageOwner(messageOwners);
 		if (messageOwner) job.ownerId = messageOwner.ownerId;
+		const result = rowResults.get(job);
 		this.#queueDelivery({
 			jobId: job.id,
 			registration: job.registration,
-			text,
+			text: (job.status === "completed" ? result?.text : result?.error) ?? "",
 			attempt: 0,
 			nextAttemptAt: Date.now(),
 			ownerId: job.ownerId,
@@ -2184,7 +2198,6 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				endTime: job.endTime,
 				label: job.label,
 				intent: job.intent,
-				structured: job.structured,
 				agentId: job.agentId,
 				agentOutputPublished: job.agentOutputPublished,
 				latestDetails: job.latestDetails,
@@ -2391,10 +2404,9 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 * Rebuild a minimal {@link AsyncJob} from a delivery's enqueue-time
 	 * snapshot when the live job row was already evicted by the time this
 	 * delivery attempt runs (retention elapsed while delivery kept retrying),
-	 * or a later job took its id. Lets the sink still render
-	 * `type`/`label`/`structured` and read the result's registration instead of
-	 * silently losing them, matching what `job.resultText` would have carried
-	 * had the row survived.
+	 * or a later job took its id. Lets the sink still render `type`/`label`
+	 * and read the result's registration instead of silently losing them. It
+	 * holds no result: the delivery hands the sink its text.
 	 */
 	#reconstructEvictedJob(delivery: AsyncJobDelivery): AsyncJob {
 		const snapshot = delivery.jobSnapshot;
@@ -2409,8 +2421,6 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			intent: snapshot.intent,
 			abortController: new AbortController(),
 			promise: Promise.resolve(),
-			resultText: delivery.text,
-			structured: snapshot.structured,
 			agentId: snapshot.agentId,
 			agentOutputPublished: snapshot.agentOutputPublished,
 			latestDetails: snapshot.latestDetails,

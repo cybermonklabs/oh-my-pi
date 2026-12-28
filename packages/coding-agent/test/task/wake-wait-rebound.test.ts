@@ -28,6 +28,7 @@ import type { IrcDeliveryReceipt } from "@oh-my-pi/pi-tui/tools/irc";
 import { withTimeout } from "@oh-my-pi/pi-utils";
 import type { JobManagerHostApi } from "../fixtures/remote-job-manager-host";
 import { useRouteRows } from "../helpers/model-route-rows";
+import { inspectedResult } from "../helpers/job-result";
 
 const rows = useRouteRows({ name: "wake-wait-rebound" });
 const parent = "WakeParent";
@@ -279,7 +280,7 @@ it.each([
 			const job = manager.getJob(child);
 			expect(job?.ownerInstanceId).toBe(second.instanceId);
 			expect(job?.status).toBe("completed");
-			expect(job?.resultText).toContain(marker);
+			expect(inspectedResult(manager, job)?.text).toContain(marker);
 			// No marked report to the owner's name: the report reached a conversation that asked.
 			expect(toParent).toHaveLength(0);
 			const firstText = firstResult.content.map(block => (block.type === "text" ? block.text : "")).join("\n");

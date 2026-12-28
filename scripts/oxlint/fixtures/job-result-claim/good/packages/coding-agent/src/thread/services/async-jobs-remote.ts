@@ -1,13 +1,12 @@
-// A worker's copy of main's row, its manager's inspection asked of main by name, and a refused delivery's report.
+// A worker's copy of main's row, which carries no result, its manager's inspection asked of main by name, and a
+// refused delivery's report.
 export class RemoteAsyncJob {
-	readonly resultText?: string;
-	readonly errorText?: string;
-	readonly structured?: AsyncJob["structured"];
+	readonly id: string;
+	readonly status: AsyncJob["status"];
 
 	constructor(wire: AsyncJobWire) {
-		this.resultText = wire.resultText;
-		this.errorText = wire.errorText;
-		this.structured = wire.structured;
+		this.id = wire.id;
+		this.status = wire.status;
 	}
 }
 

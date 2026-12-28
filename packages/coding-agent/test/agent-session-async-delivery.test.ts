@@ -600,7 +600,6 @@ describe("AgentSession owner-routed async delivery", () => {
 					startTime: Date.now(),
 					abortController: new AbortController(),
 					promise: Promise.resolve(),
-					resultText: result,
 					latestDetails: { meta },
 				},
 			};
@@ -631,14 +630,12 @@ describe("AgentSession owner-routed async delivery", () => {
 			label: "SchemaProbe",
 			abortController: new AbortController(),
 			promise: Promise.resolve(),
-			resultText: "done",
-			structured: { source: "caller", mode: "permissive", status: "valid", data: { summary: "ok", count: 7 } },
 		};
 		const entry: AsyncResultEntry = {
 			jobId: "SchemaProbe",
 			result: "done",
 			job,
-			structured: job.structured,
+			structured: { source: "caller", mode: "permissive", status: "valid", data: { summary: "ok", count: 7 } },
 			durationMs: 1000,
 			epoch: 0,
 		};
@@ -669,14 +666,12 @@ describe("AgentSession owner-routed async delivery", () => {
 			label: "Foo-t1",
 			abortController: new AbortController(),
 			promise: Promise.resolve(),
-			resultText: "done",
-			structured: { source: "caller", mode: "permissive", status: "valid", data: { summary: "ok" } },
 		};
 		const entry: AsyncResultEntry = {
 			jobId: "Foo-t1-2",
 			result: "done",
 			job,
-			structured: job.structured,
+			structured: { source: "caller", mode: "permissive", status: "valid", data: { summary: "ok" } },
 			durationMs: 1000,
 			epoch: 0,
 		};
@@ -884,7 +879,11 @@ describe("AgentSession owner-routed async delivery", () => {
 			label: "SchemaProbe",
 			abortController: new AbortController(),
 			promise: Promise.resolve(),
-			resultText: "done",
+		};
+		const entry: AsyncResultEntry = {
+			jobId: "SchemaProbe",
+			result: "done",
+			job,
 			structured: {
 				source: "caller",
 				mode: "strict",
@@ -892,12 +891,6 @@ describe("AgentSession owner-routed async delivery", () => {
 				error: "missing required field 'count'",
 				data: { summary: "ok" },
 			},
-		};
-		const entry: AsyncResultEntry = {
-			jobId: "SchemaProbe",
-			result: "done",
-			job,
-			structured: job.structured,
 			durationMs: 1000,
 			epoch: 0,
 		};
@@ -923,19 +916,17 @@ describe("AgentSession owner-routed async delivery", () => {
 			label: "SchemaProbe",
 			abortController: new AbortController(),
 			promise: Promise.resolve(),
-			resultText: "done",
+		};
+		const entry: AsyncResultEntry = {
+			jobId: "SchemaProbe",
+			result: "done",
+			job,
 			structured: {
 				source: "caller",
 				mode: "strict",
 				status: "invalid",
 				error: "subagent yielded no data",
 			},
-		};
-		const entry: AsyncResultEntry = {
-			jobId: "SchemaProbe",
-			result: "done",
-			job,
-			structured: job.structured,
 			durationMs: 1000,
 			epoch: 0,
 		};
@@ -957,14 +948,12 @@ describe("AgentSession owner-routed async delivery", () => {
 			label: "DeadStream",
 			abortController: new AbortController(),
 			promise: Promise.resolve(),
-			errorText: "failed",
-			structured: { source: "agent", mode: "permissive", status: "unavailable", error },
 		};
 		const entry: AsyncResultEntry = {
 			jobId: "DeadStream",
 			result: "failed",
 			job,
-			structured: job.structured,
+			structured: { source: "agent", mode: "permissive", status: "unavailable", error },
 			durationMs: 1000,
 			epoch: 0,
 		};

@@ -53,7 +53,10 @@ export type ResultClaimWire =
 /** Remote-object kind of the root `AsyncJobManager`. */
 export const ASYNC_JOB_MANAGER_KIND = "async-job-manager";
 
-/** Cloneable projection of one job row. */
+/**
+ * Cloneable projection of one job row. Like the row, it carries no settled result: a worker takes one only through
+ * `claimResult` or `inspectResult` on main.
+ */
 export interface AsyncJobWire {
 	readonly id: string;
 	readonly type: AsyncJobType;
@@ -62,9 +65,6 @@ export interface AsyncJobWire {
 	readonly endTime?: number;
 	readonly label: string;
 	readonly intent?: string;
-	readonly resultText?: string;
-	readonly errorText?: string;
-	readonly structured?: AsyncJob["structured"];
 	readonly progressText?: string;
 	readonly latestDetails?: AsyncJobDetails;
 	readonly ownerId?: string;

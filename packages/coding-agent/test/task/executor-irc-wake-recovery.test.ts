@@ -26,6 +26,7 @@ import {
 	seedTurns,
 	useRouteRows,
 } from "../helpers/model-route-rows";
+import { inspectedResult } from "../helpers/job-result";
 import type { ReplyBusApi } from "../fixtures/wake3-reply-bus";
 
 const rows = useRouteRows({ name: "executor-irc-wake-recovery" });
@@ -240,12 +241,14 @@ describe("parent-owned wake recovery", () => {
 				expect(settlements).toHaveBeenCalledTimes(1);
 				expect(job?.status).toBe(status);
 				if (outcome === "report") {
-					expect(job?.resultText).toBe(report);
+					expect(inspectedResult(manager, job)?.text).toBe(report);
 					expect(deliveries).toEqual([report]);
 				} else {
-					expect(job?.errorText).toMatch(outcome === "empty" ? /failed.*(?:report|answer|output)/i : /cancel/i);
+					expect(inspectedResult(manager, job)?.error).toMatch(
+						outcome === "empty" ? /failed.*(?:report|answer|output)/i : /cancel/i,
+					);
 					// A cancellation the parent did not make reaches it like a failure.
-					expect(deliveries).toEqual([job?.errorText ?? ""]);
+					expect(deliveries).toEqual([inspectedResult(manager, job)?.error ?? ""]);
 				}
 				// The job's delivery answers the parent's message.
 				if (path === "woken") expect(IrcBus.global().unansweredSends(parent, 0)).toEqual([]);
@@ -452,8 +455,8 @@ describe("parent-owned wake recovery", () => {
 				expect(settlements).toHaveBeenCalledTimes(1);
 				const job = manager.getJob(child);
 				expect(job?.status).toBe("cancelled");
-				expect(job?.errorText).toMatch(/cancel/i);
-				expect(deliveries).toEqual([job?.errorText ?? ""]);
+				expect(inspectedResult(manager, job)?.error).toMatch(/cancel/i);
+				expect(deliveries).toEqual([inspectedResult(manager, job)?.error ?? ""]);
 			} finally {
 				await manager.dispose({ timeoutMs: 1_000 });
 			}
@@ -486,9 +489,9 @@ describe("parent-owned wake recovery", () => {
 				expect(settlements).toHaveBeenCalledTimes(1);
 				const job = manager.getJob(child);
 				expect(job?.status).toBe("failed");
-				expect(job?.errorText).toContain("returned no report");
-				expect(job?.errorText).toContain("Recovery did not start: session-unavailable");
-				expect(deliveries).toEqual([job?.errorText ?? ""]);
+				expect(inspectedResult(manager, job)?.error).toContain("returned no report");
+				expect(inspectedResult(manager, job)?.error).toContain("Recovery did not start: session-unavailable");
+				expect(deliveries).toEqual([inspectedResult(manager, job)?.error ?? ""]);
 			} finally {
 				await manager.dispose({ timeoutMs: 1_000 });
 			}
@@ -549,9 +552,9 @@ describe("parent-owned wake recovery", () => {
 					expect(settlements).toHaveBeenCalledTimes(1);
 					const job = manager.getJob(child);
 					expect(job?.status).toBe("failed");
-					expect(job?.errorText).toContain(`[${SOL_ROUTE}] ${rateLimit}`);
-					expect(job?.errorText).toContain(reasons[outcome]);
-					expect(deliveries).toEqual([job?.errorText ?? ""]);
+					expect(inspectedResult(manager, job)?.error).toContain(`[${SOL_ROUTE}] ${rateLimit}`);
+					expect(inspectedResult(manager, job)?.error).toContain(reasons[outcome]);
+					expect(deliveries).toEqual([inspectedResult(manager, job)?.error ?? ""]);
 				} finally {
 					await manager.dispose({ timeoutMs: 1_000 });
 				}
@@ -584,9 +587,9 @@ describe("parent-owned wake recovery", () => {
 				expect(settlements).toHaveBeenCalledTimes(1);
 				const job = manager.getJob(child);
 				expect(job?.status).toBe("cancelled");
-				expect(job?.errorText).toContain("Retry cancelled");
-				expect(job?.errorText).not.toContain(rateLimit);
-				expect(deliveries).toEqual([job?.errorText ?? ""]);
+				expect(inspectedResult(manager, job)?.error).toContain("Retry cancelled");
+				expect(inspectedResult(manager, job)?.error).not.toContain(rateLimit);
+				expect(deliveries).toEqual([inspectedResult(manager, job)?.error ?? ""]);
 				if (path === "woken") expect(IrcBus.global().unansweredSends(parent, 0)).toEqual([]);
 			} finally {
 				await manager.dispose({ timeoutMs: 1_000 });
@@ -778,7 +781,7 @@ describe("parent-owned wake recovery", () => {
 
 				const job = manager.getJob(child);
 				expect(job?.status).toBe("cancelled");
-				expect(deliveries).toEqual(delivered ? [job?.errorText ?? ""] : []);
+				expect(deliveries).toEqual(delivered ? [inspectedResult(manager, job)?.error ?? ""] : []);
 			} finally {
 				await manager.dispose({ timeoutMs: 1_000 });
 			}
@@ -1318,11 +1321,11 @@ describe("parent-owned wake recovery", () => {
 				// what this row is about.
 				if (recipient === "bound") {
 					expect(job?.status).toBe("completed");
-					expect(job?.resultText).toContain("queued a message during this turn");
+					expect(inspectedResult(manager, job)?.text).toContain("queued a message during this turn");
 				} else {
 					expect(AgentRegistry.global().get(parent)?.session).not.toBe(woke);
 					expect(job?.status).toBe("failed");
-					expect(job?.errorText).toContain("The subagent returned no report");
+					expect(inspectedResult(manager, job)?.error).toContain("The subagent returned no report");
 				}
 			} finally {
 				settleRelease.resolve();
@@ -1425,7 +1428,7 @@ describe("parent-owned wake recovery", () => {
 			expect(IrcBus.global().pendingReplyDeliveries(child, parent, 0)).toHaveLength(1);
 			expect(job.ownerInstanceId).toBe(owner.instanceId);
 			expect(job.status).toBe("failed");
-			expect(job.errorText).toContain("The subagent returned no report");
+			expect(inspectedResult(manager, job)?.error).toContain("The subagent returned no report");
 		} finally {
 			clock.mockRestore();
 			held.release();
@@ -1478,7 +1481,7 @@ describe("parent-owned wake recovery", () => {
 			expect(sent).toBe(true);
 			expect(job.ownerInstanceId).toBe(owner.instanceId);
 			expect(job.status).toBe("failed");
-			expect(job.errorText).toContain("The subagent returned no report");
+			expect(inspectedResult(manager, job)?.error).toContain("The subagent returned no report");
 		} finally {
 			held.release();
 			await manager.dispose({ timeoutMs: 1_000 });
@@ -1547,8 +1550,8 @@ describe("parent-owned wake recovery", () => {
 				await manager.drainDeliveries({ filter: { ownerId: parent } });
 				expect(unavailable).toHaveBeenCalled();
 				expect(job.status).toBe("failed");
-				expect(job.errorText).toContain("The subagent returned no report");
-				expect(job.errorText).toContain("could not be checked");
+				expect(inspectedResult(manager, job)?.error).toContain("The subagent returned no report");
+				expect(inspectedResult(manager, job)?.error).toContain("could not be checked");
 				expect(deliveries.join("\n")).not.toContain("queued a message during this turn");
 			} finally {
 				settleRelease.resolve();
@@ -1660,7 +1663,7 @@ describe("parent-owned wake recovery", () => {
 			const job = manager.getJob(child)!;
 			expect(job.ownerInstanceId).toBe(NO_OWNER_CONVERSATION);
 			expect(job.status).toBe("failed");
-			expect(job.errorText).toContain("The subagent returned no report");
+			expect(inspectedResult(manager, job)?.error).toContain("The subagent returned no report");
 		} finally {
 			await manager.dispose({ timeoutMs: 1_000 });
 		}
@@ -1757,7 +1760,7 @@ describe("parent-owned wake recovery", () => {
 						? { status: "completed", message: "completed", sent: [1] }
 						: { status: "failed", message: missing ? "failed" : "completed", sent: [] },
 				);
-				if (!answered) expect(job.errorText).toContain("The subagent returned no report");
+				if (!answered) expect(inspectedResult(manager, job)?.error).toContain("The subagent returned no report");
 			} finally {
 				held.release();
 				releaseMarks();

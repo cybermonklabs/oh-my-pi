@@ -5,7 +5,8 @@
 // - A member that ends the owner's jobs ends what its conversation asked for, so it is another conversation: it also
 //   calls `this.#beginInstanceChange()`, or is listed in ENDS_JOBS_WITHOUT_ANOTHER_CONVERSATION with why no
 //   conversation goes on as this one. A session that kept its instance would lose the report its conversation still
-//   waits for. A member ends the owner's jobs when it calls (or takes, as `this.#cancelOwnAsyncJobs.bind(this)`) one
+//   waits for. A member ends the owner's jobs when it calls (or takes, as `this.#cancelOwnAsyncJobs.bind(this)` or
+//   `const { cancelAll } = manager`) one
 //   of OWNER_JOB_ENDERS, or calls (or takes) a job-ending member (JOB_ENDING) on a receiver that holds a job manager
 //   (scripts/oxlint/lib/receivers.mjs: a name ending in `JobManager`/`jobManager`, a name or property declared with a
 //   type that names `AsyncJobManager` or `AsyncJobManagerApi` anywhere, as `Pick<AsyncJobManagerApi, "cancelAll">` or
@@ -21,7 +22,8 @@
 // The members of OWNER_JOB_ENDERS call the job manager directly and are read through their callers. A listed member
 // that no longer ends the jobs, or now begins an instance change, is reported too.
 //
-// What it cannot see: a job manager the file reaches only through an untyped call result, an untyped callback
+// What it cannot see: a job manager the file reaches only through an untyped call result of another file's
+// function (a function of this file reads as what it returns), an untyped callback
 // parameter, a collection, or a type that matches its shape and names no type (lib/receivers.mjs names those); a
 // job-ending member called by a computed name; and jobs ended on the session's behalf by a helper of another file that
 // a member hands the job manager to.
@@ -148,6 +150,21 @@ export default {
 			},
 			MemberExpression(node) {
 				if (!callees.has(node)) consider(node, tracker.current("AgentSession"));
+			},
+			ObjectPattern(node) {
+				// `const { cancelAll } = manager` takes the member off its receiver, as `manager.cancelAll` read does.
+				const declarator =
+					node.parent?.type === "VariableDeclarator" && node.parent.id === node ? node.parent : undefined;
+				const assigned =
+					node.parent?.type === "AssignmentExpression" && node.parent.left === node ? node.parent : undefined;
+				const receiver = declarator?.init ?? assigned?.right;
+				if (!receiver) return;
+				const member = tracker.current("AgentSession");
+				for (const property of node.properties) {
+					if (property.type !== "Property") continue;
+					const name = keyName(property.key, property.computed);
+					if (name !== undefined && JOB_ENDING.has(name)) direct.push({ node: property, name, member, receiver });
+				}
 			},
 			"Program:exit"() {
 				if (!tracker.found("AgentSession")) {

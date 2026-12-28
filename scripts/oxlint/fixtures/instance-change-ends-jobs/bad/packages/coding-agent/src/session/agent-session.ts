@@ -1,7 +1,8 @@
 // A transition that ends the owner's jobs and keeps the instance, one that begins an instance change and leaves the
 // jobs running, the listed disposal now beginning an instance change, a listed job ender that no longer ends a job,
 // and two members that cancel the owner's jobs on the job manager directly, one through an alias, and keep the
-// instance.
+// instance; one takes `cancelAll` off the job manager by a destructuring, one reaches it through a method declared
+// without a return type.
 export class AgentSession {
 	#asyncJobManager: AsyncJobManager | undefined;
 	#agentId = "agent";
@@ -56,6 +57,19 @@ export class AgentSession {
 
 	#stopWarmer(): void {
 		this.#warmer.cancel();
+	}
+
+	#stopDestructured(): void {
+		const { cancelAll } = this.#asyncJobManager!;
+		cancelAll.call(this.#asyncJobManager, { ownerId: this.#agentId });
+	}
+
+	#jobsOf() {
+		return this.#asyncJobManager;
+	}
+
+	#stopThroughUntypedHelper(): void {
+		this.#jobsOf()?.cancelAll({ ownerId: this.#agentId });
 	}
 }
 

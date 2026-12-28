@@ -20,6 +20,7 @@ import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { localSession } from "../helpers/local-session";
+import { inspectedResult } from "../helpers/job-result";
 
 const AGENT_ID = "FocusedYield";
 const PARENT_ID = "Main";
@@ -271,9 +272,10 @@ it("publishes a consumed parent injection during a peer wake without publishing 
 		expect(JSON.stringify(child.mock.calls.at(-1)?.context.messages)).toContain("Publish the follow-up");
 		expect(await Bun.file(child.artifact).text()).toContain("NEGATIVE_FINAL");
 		expect(child.deliveries.filter(text => text.includes("NEGATIVE_FINAL"))).toHaveLength(1);
-		expect(
-			manager.getAllJobs({ ownerId: PARENT_ID }).filter(job => job.resultText?.includes("NEGATIVE_FINAL")),
-		).toHaveLength(1);
+		const negativeJobs = manager.getAllJobs({ ownerId: PARENT_ID });
+		expect(negativeJobs.filter(job => inspectedResult(manager, job)?.text?.includes("NEGATIVE_FINAL"))).toHaveLength(
+			1,
+		);
 		const peerOnly = await bus.send({ from: "Peer", to: AGENT_ID, body: "One more check?" });
 		expect(peerOnly.outcome).toBe("woken");
 		await child.session.waitForIdle();
@@ -331,8 +333,9 @@ for (const source of ["queued steering", "async completion"] as const) {
 			expect(JSON.stringify(child.mock.calls.at(-1)?.context.messages)).toContain("Publish fresh result");
 			expect(await Bun.file(child.artifact).text()).toContain("PARENT_FRESH_FINAL");
 			expect(child.deliveries.filter(text => text.includes("PARENT_FRESH_FINAL"))).toHaveLength(1);
+			const freshJobs = manager.getAllJobs({ ownerId: PARENT_ID });
 			expect(
-				manager.getAllJobs({ ownerId: PARENT_ID }).filter(job => job.resultText?.includes("PARENT_FRESH_FINAL")),
+				freshJobs.filter(job => inspectedResult(manager, job)?.text?.includes("PARENT_FRESH_FINAL")),
 			).toHaveLength(1);
 			if (source === "queued steering") {
 				await child.session.steer("Continue without parent input", undefined, { attribution: "agent" });

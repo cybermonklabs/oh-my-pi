@@ -4,6 +4,7 @@ import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { AsyncJobError, AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { buildAsyncResultBatchMessage } from "@oh-my-pi/pi-coding-agent/session/async-job-delivery";
 import { plainTurnAbortReason } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
+import { inspectedResult } from "./helpers/job-result";
 
 async function waitForJobEviction(manager: AsyncJobManager, jobId: string): Promise<void> {
 	const deadline = Date.now() + 2_000;
@@ -112,7 +113,7 @@ describe("AsyncJobManager", () => {
 
 		expect(completions).toEqual([{ jobId, text: "command failed" }]);
 		expect(manager.getJob(jobId)?.status).toBe("failed");
-		expect(manager.getJob(jobId)?.errorText).toBe("command failed");
+		expect(inspectedResult(manager, jobId)?.error).toBe("command failed");
 	});
 
 	test("retains structured output from a job body result", async () => {
@@ -132,7 +133,7 @@ describe("AsyncJobManager", () => {
 		await manager.drainDeliveries({ timeoutMs: 2_000 });
 
 		expect(completions).toEqual([{ jobId, text: "task done" }]);
-		expect(manager.getJob(jobId)?.structured?.data).toEqual({ count: 7 });
+		expect(inspectedResult(manager, jobId)?.structured?.data).toEqual({ count: 7 });
 	});
 
 	test("keeps structured output and images when delivery succeeds after job eviction", async () => {
@@ -148,7 +149,12 @@ describe("AsyncJobManager", () => {
 			onJobComplete: async (jobId, _text, job) => {
 				sinkCalls += 1;
 				if (sinkCalls === 1) throw new Error("simulated delivery failure");
-				delivered.push({ jobId, structured: job?.structured, images: job?.latestDetails?.images });
+				// The row retention evicted while this delivery was pending: the manager's inspection still reads it.
+				delivered.push({
+					jobId,
+					structured: inspectedResult(manager, job)?.structured,
+					images: job?.latestDetails?.images,
+				});
 			},
 		});
 
@@ -382,8 +388,8 @@ describe("AsyncJobManager", () => {
 
 		const job = manager.getJob(jobId);
 		expect(job?.status).toBe("failed");
-		expect(job?.errorText).toBe("schema_violation: missing required fields: count");
-		expect(job?.structured?.status).toBe("invalid");
+		expect(inspectedResult(manager, job)?.error).toBe("schema_violation: missing required fields: count");
+		expect(inspectedResult(manager, job)?.structured?.status).toBe("invalid");
 	});
 
 	test("cancels a running job by id", async () => {
@@ -438,7 +444,7 @@ describe("AsyncJobManager", () => {
 
 		release.resolve();
 		await reap.completion;
-		expect(manager.getJob(jobId)?.resultText).toBe("late result");
+		expect(inspectedResult(manager, jobId)?.text).toBe("late result");
 	});
 
 	test.each(["single", "bulk"] as const)("keeps %s cancelled work reapable past retention", async kind => {
@@ -463,7 +469,7 @@ describe("AsyncJobManager", () => {
 			expect(reap.pendingJobIds).toEqual([jobId]);
 			release.resolve();
 			await reap.completion;
-			expect(manager.getJob(jobId)?.resultText).toBe("cleanup finished");
+			expect(inspectedResult(manager, jobId)?.text).toBe("cleanup finished");
 			expect(await manager.waitForOwnerJobs("owner")).toBe(true);
 			vi.advanceTimersByTime(25);
 			expect(manager.getJob(jobId)).toBeUndefined();
@@ -705,7 +711,7 @@ describe("AsyncJobManager", () => {
 			await manager.drainDeliveries({ timeoutMs: 2_000 });
 
 			vi.advanceTimersByTime(1_000);
-			expect(manager.getJob(jobId)?.resultText).toBe("orphan result");
+			expect(inspectedResult(manager, jobId)?.text).toBe("orphan result");
 
 			expect(manager.consumeJobResults([jobId])).toBe(1);
 			vi.advanceTimersByTime(25);
@@ -1147,7 +1153,8 @@ describe("AsyncJobManager", () => {
 			});
 			manager.watchJobs([id]);
 			await manager.waitForAll();
-			expect(manager.getJob(id)).toMatchObject({ status: "completed", resultText: "delivered" });
+			expect(manager.getJob(id)?.status).toBe("completed");
+			expect(inspectedResult(manager, id)?.text).toBe("delivered");
 			manager.unwatchJobs([id]);
 			await manager.drainDeliveries();
 			expect(notices).toEqual([]);
@@ -1192,7 +1199,7 @@ describe("AsyncJobManager", () => {
 		// into the default sink; the outcome stays readable on the job row.
 		expect(drained).toBe(true);
 		expect(defaultDeliveries).toEqual([]);
-		expect(manager.getJob("orphan-1")?.resultText).toBe("orphan result");
+		expect(inspectedResult(manager, "orphan-1")?.text).toBe("orphan result");
 	});
 
 	test("waitForOwnerJobs settles cancelled jobs and skips suppressed ones on request", async () => {

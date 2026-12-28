@@ -36,6 +36,7 @@ import type { IrcDeliveryReceipt } from "@oh-my-pi/pi-tui/tools/irc";
 import { withTimeout } from "@oh-my-pi/pi-utils";
 import type { JobManagerHostApi } from "../fixtures/remote-job-manager-host";
 import { useRouteRows } from "../helpers/model-route-rows";
+import { inspectedResult } from "../helpers/job-result";
 
 const rows = useRouteRows({ name: "wake-owner-rebind" });
 const parent = "WakeParent";
@@ -261,7 +262,7 @@ it.each([
 		const job = manager.getJob(child);
 		expect(job?.ownerInstanceId).toBe(second.instanceId);
 		expect(job?.status).toBe("completed");
-		expect(job?.resultText).toContain(marker);
+		expect(inspectedResult(manager, job)?.text).toContain(marker);
 		expect(seenBy(second)).toEqual({ marked: [], unmarked: 1 });
 		expect(seenBy(first)).toEqual({ marked: [], unmarked: 0 });
 		expect(toParent).toHaveLength(0);
@@ -440,7 +441,7 @@ async function refusedReportReadLater(
 		expect(seenBy(first)).toEqual({ marked: [], unmarked: 0 });
 		const job = manager.getJob(child);
 		expect(job?.status).toBe("completed");
-		expect(job?.resultText).toContain(marker);
+		expect(inspectedResult(manager, job)?.text).toContain(marker);
 		// The report that failed for good handed the result's claim back: nobody holds it.
 		expect(manager.resultClaimHolder(child)).toBeUndefined();
 

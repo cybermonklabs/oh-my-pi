@@ -14,10 +14,9 @@
 // - a name or a property given such an expression (`const journal = destination.manager`, `this.#bus = bus`,
 //   `const { manager: journal } = destination`), through any number of steps;
 // - `new <Type>(…)`, or a call of a listed type's static member (`IrcBus.global()`, `SessionManager.open(…)`);
-// - a call of a member that `calls` (optional) names, on any receiver (`manager.getJob(id)` for a job row);
 // - `a ?? b`, `a || b` or `c ? a : b` when one side holds it, and `await a`;
-// - with `elements` (optional), an element of one that holds it: `for (const job of jobs)`, `jobs[i]`, and a
-//   parameter declared without a type of a callback handed to a call on it (`jobs.map(job => …)`).
+// - a call of a function or method of the file declared without a return type, which reads as what it returns
+//   (`#jobs() { return this.#asyncJobManager; }`, `const bus = () => IrcBus.global()`).
 // A type the file cannot show to name no listed type is `unresolved(expression)`: one whose value may be a type
 // imported from another file (`journal: SessionJournal`, `bus: Pick<ImportedBus, "send">`, `Journal | undefined`),
 // `typeof x`, `import("…")` or `any`, itself or through a union, an intersection, a type argument, an element, an
@@ -26,11 +25,10 @@
 // are not the kind, each with why.
 // With `exact`, a type holds the kind only when it is a listed type, alone or in a union or intersection: for a rule
 // whose receiver of the kind is exempt from a check, so a wider match would hide a call.
-// What it cannot see: an object that reaches a name through a call whose result type the file does not declare
-// (`store.load(info)`); without `elements`, a callback's parameter declared without a type
-// (`managers.forEach(m => …)`) and an element of a collection (`managers[0]`); and a type that holds the kind by its
-// shape alone, naming no listed type (`journal: { branch(id: string): void }`). Names are read file-wide, not by
-// scope.
+// What it cannot see: an object that reaches a name through a call of another file's function whose result type
+// the file does not declare (`store.load(info)`), a callback's parameter declared without a type (`managers.forEach(m => …)`), an element of a
+// collection (`managers[0]`), and a type that holds the kind by its shape alone, naming no listed type
+// (`journal: { branch(id: string): void }`). Names are read file-wide, not by scope.
 import { keyName, unwrap } from "./class-members.mjs";
 
 /** Whether the type annotation (or type) `node` is one of `types`, alone or in a union or intersection. */
@@ -175,6 +173,8 @@ function propertyName(node) {
 /** The casts that give an expression a type: `x as T`, `<T>x`. */
 const CASTS = new Set(["TSAsExpression", "TSTypeAssertion"]);
 /** The wrappers that keep an expression's value and type: `x!`, `x satisfies T`, `(x)`, `a?.b`. */
+const FUNCTIONS = new Set(["FunctionDeclaration", "FunctionExpression", "ArrowFunctionExpression"]);
+
 const WRAPPERS = new Set([
 	"TSNonNullExpression",
 	"TSSatisfiesExpression",
@@ -184,15 +184,12 @@ const WRAPPERS = new Set([
 
 /**
  * A tracker for one kind of object. `types` are the type names that declare it, `names` (optional) the names an
- * expression that holds it ends with, `calls` (optional) the members whose calls return it, `elements` whether an
- * element of an expression that holds it holds it too (a collection of the kind), `exact` whether only a listed type
- * itself declares it (not a type that mentions one), and `others` (optional) the names of types of other files the
- * rule knows are not the kind, each with why (a type the file cannot show is otherwise unresolved). Merge `visitors`
- * into the rule's visitors; call `holds(expression)` and `unresolved(expression)` once the walk is done (in
- * `Program:exit`).
+ * expression that holds it ends with, `exact` whether only a listed type itself declares it (not a type that mentions
+ * one), and `others` (optional) the names of types of other files the rule knows are not the kind, each with why (a
+ * type the file cannot show is otherwise unresolved). Merge `visitors` into the rule's visitors; call
+ * `holds(expression)` and `unresolved(expression)` once the walk is done (in `Program:exit`).
  */
-export function receiverTracker({ types, names = /(?!)/, calls = [], elements = false, exact = false, others = {} }) {
-	const callNames = new Set(calls);
+export function receiverTracker({ types, names = /(?!)/, exact = false, others = {} }) {
 	const typeNames = new Set(types);
 	const otherNames = new Set(Object.keys(others));
 	/** [kind, name, annotation]: a name, property, function or method declared with a type */
@@ -210,6 +207,25 @@ export function receiverTracker({ types, names = /(?!)/, calls = [], elements = 
 
 	const giveFunction = (name, fn) => {
 		if (fn?.returnType) declared.push(["fn", name, fn.returnType]);
+	};
+	/**
+	 * What a call of `fn` reads by, `[kind, name]`, when `fn` declares no return type, so its calls read as what it
+	 * returns: a function declaration, a function given to a name, a method (a getter as a property), or a function
+	 * given to a class property (called as a method). Undefined for a function the file calls by no name.
+	 */
+	const returnTarget = fn => {
+		if (!fn || fn.returnType) return undefined;
+		if (fn.type === "FunctionDeclaration") return fn.id ? ["fn", fn.id.name] : undefined;
+		const parent = fn.parent;
+		if (parent?.type === "VariableDeclarator" && parent.id?.type === "Identifier") return ["fn", parent.id.name];
+		if (parent?.type !== "MethodDefinition" && parent?.type !== "PropertyDefinition") return undefined;
+		const key = keyName(parent.key, parent.computed);
+		if (key === undefined) return undefined;
+		return [parent.type === "MethodDefinition" && parent.kind === "get" ? "prop" : "method", key];
+	};
+	const giveReturn = (fn, expression) => {
+		const target = returnTarget(fn);
+		if (target && expression) given.push([...target, expression]);
 	};
 	const declareType = (name, ...nodes) => {
 		if (!name) return;
@@ -347,6 +363,14 @@ export function receiverTracker({ types, names = /(?!)/, calls = [], elements = 
 				giveFunction(node.id.name, init);
 			}
 		},
+		ReturnStatement(node) {
+			let fn = node.parent;
+			while (fn && !FUNCTIONS.has(fn.type)) fn = fn.parent;
+			giveReturn(fn, node.argument);
+		},
+		ArrowFunctionExpression(node) {
+			if (node.body?.type !== "BlockStatement") giveReturn(node, node.body);
+		},
 		AssignmentExpression(node) {
 			if (node.operator !== "=" && node.operator !== "??=" && node.operator !== "||=") return;
 			const left = unwrap(node.left);
@@ -357,28 +381,6 @@ export function receiverTracker({ types, names = /(?!)/, calls = [], elements = 
 			}
 		},
 	};
-	if (elements) {
-		/** An untyped parameter of a callback handed to a call on `receiver` is given an element of it. */
-		const giveCallbackParams = node => {
-			const call = node.parent;
-			if (call?.type !== "CallExpression" || !call.arguments.includes(node)) return;
-			const callee = unwrap(call.callee);
-			if (callee?.type !== "MemberExpression") return;
-			for (const param of node.params) {
-				const target = param.type === "AssignmentPattern" ? param.left : param;
-				if (target?.type === "Identifier" && !target.typeAnnotation) {
-					given.push(["name", target.name, { type: "ElementOf", argument: callee.object }]);
-				}
-			}
-		};
-		visitors.ArrowFunctionExpression = giveCallbackParams;
-		visitors.FunctionExpression = giveCallbackParams;
-		visitors.ForOfStatement = node => {
-			const declaration = node.left;
-			const id = declaration?.type === "VariableDeclaration" ? declaration.declarations[0]?.id : unwrap(declaration);
-			if (id?.type === "Identifier") given.push(["name", id.name, { type: "ElementOf", argument: node.right }]);
-		};
-	}
 
 	/**
 	 * What `expression` reads as by `table` (`held`: whether it holds the kind; `unread`: the part of its type the
@@ -406,12 +408,8 @@ export function receiverTracker({ types, names = /(?!)/, calls = [], elements = 
 				return has(table.name, node.name);
 			case "MemberExpression": {
 				const key = propertyName(node);
-				if (key !== undefined) return (table === held && names.test(key)) || has(table.prop, key);
-				// `jobs[i]`: an element of a collection that holds the kind.
-				return elements && node.computed ? lookup(table, node.object) : undefined;
+				return key !== undefined ? (table === held && names.test(key)) || has(table.prop, key) : undefined;
 			}
-			case "ElementOf":
-				return lookup(table, node.argument);
 			case "ConditionalExpression":
 				return lookup(table, node.consequent) || lookup(table, node.alternate);
 			case "LogicalExpression":
@@ -428,7 +426,7 @@ export function receiverTracker({ types, names = /(?!)/, calls = [], elements = 
 				if (table === held && object?.type === "Identifier" && typeNames.has(object.name)) return true;
 				const key = propertyName(callee);
 				if (key === undefined) return undefined;
-				return (table === held && callNames.has(key)) || has(table.method, key);
+				return has(table.method, key);
 			}
 			default:
 				return undefined;

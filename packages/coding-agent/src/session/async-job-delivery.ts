@@ -42,7 +42,7 @@ export interface AsyncResultEntry {
 	 * The job's structured output, from the claim the injection took on its result (`AsyncJobManagerApi.claimResult`,
 	 * route `delivery`): the message reads no result from the job row.
 	 */
-	structured?: AsyncJob["structured"];
+	structured?: StructuredSubagentOutput;
 	durationMs: number | undefined;
 	/**
 	 * Owning session's async-delivery generation at enqueue time. A session

@@ -15,6 +15,7 @@ import { AgentRegistry, refInstanceId } from "@oh-my-pi/pi-coding-agent/registry
 import { attachIrcWakeTurnMonitor } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { withTimeout } from "@oh-my-pi/pi-utils";
 import { useRouteRows } from "../helpers/model-route-rows";
+import { inspectedResult } from "../helpers/job-result";
 
 const rows = useRouteRows({ name: "wake-parked-owner-reply" });
 const parent = "WakeParent";
@@ -113,6 +114,7 @@ it.each(["live", "parked"] as const)(
 			await withTimeout(live.waitForIrcReplies(), 5_000, "The wake did not finish");
 			const job = manager.getJob(child)!;
 			await job.promise.catch(() => undefined);
+			const result = inspectedResult(manager, job);
 			const state = {
 				queued,
 				ownerStatus: registry.get(parent)?.status,
@@ -121,7 +123,7 @@ it.each(["live", "parked"] as const)(
 				// The reply is still in the queue when the wake decides.
 				stillQueued: IrcBus.global().pendingReplyDeliveries(child, parent, 0).length,
 				status: job.status,
-				text: job.status === "completed" ? job.resultText : job.errorText,
+				text: job.status === "completed" ? result?.text : result?.error,
 			};
 			console.log(`RW4A parked-owner ${ownerState}: ${JSON.stringify(state)}`);
 			expect(state).toMatchObject({

@@ -24,6 +24,7 @@ import { settingsThreadService } from "../../src/thread/services/settings";
 import type { ToolSession } from "../../src/tools";
 import { EventBus, emitSubagentFrame } from "../../src/utils/event-bus";
 import { collectGarbage } from "../helpers/heap-snapshot";
+import { inspectedResult } from "../helpers/job-result";
 
 /** Worker-side probe the test calls through the function it registers at boot. */
 export type RuntimeProbe = (op: string, ...args: unknown[]) => unknown;
@@ -222,7 +223,8 @@ const probe: RuntimeProbe = async (op, ...args) => {
 				abortedBefore: aborted,
 				abortedAfter: job.abortController.signal.aborted,
 				status: settled?.status,
-				resultText: settled?.resultText,
+				// The worker's row carries no result: the worker's manager inspects main's.
+				resultText: inspectedResult(jobs, settled)?.text,
 			};
 		}
 		case "awaitWaitStart": {

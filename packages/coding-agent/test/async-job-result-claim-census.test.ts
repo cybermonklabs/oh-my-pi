@@ -1,22 +1,22 @@
 /**
  * A settled async job's result reaches its owner only inside the job manager's one claim on it (`claimResult`), and a
- * view shows it only inside the manager's inspection (`inspectResult`). If a route regresses to reading the row's
- * `resultText`, `errorText` or `structured` itself, two routes can hand the same result over, or a view can hand over
- * a result whose claim another route holds. This is the runtime census beside omp/job-result-claim
- * (scripts/oxlint/rules/job-result-claim.mjs), which counts reads by name and cannot see a read of `structured`, a
- * computed member, destructuring or a copy of the row.
+ * view shows it only inside the manager's inspection (`inspectResult`). If a route took the result another way, two
+ * routes could hand the same result over, or a view could hand over a result whose claim another route holds. The
+ * row's type has no result to read (test/async-job-result-payload.types.ts): the manager holds it beside the row, in a
+ * map of its own module. This census checks at run time that each route takes it out of that map only through the
+ * manager's claim or inspection.
  *
- * Each row settles a job in a real AsyncJobManager and makes the row `getJob(id)` returns a census: each of its
- * `resultText`, `errorText` and `structured` records every read while the route runs. Reads before the route starts
- * (the job's own settle, and the queueing of its delivery) are not recorded. The route runs through its real entry
- * point, and each read it made must come from the manager's `payloadOf` or `#resultRefusal` while the manager's
- * `claimResult` (a route that hands the result over) or `inspectResult` (a view) runs. A row whose route read nothing
- * fails: a census that saw nothing is no pass.
+ * Each row settles a job in a real AsyncJobManager, with a result whose structured output is one known object, and
+ * opens a census on its row while the route runs: every `WeakMap` read keyed by the row whose value holds that object
+ * is a read of the row's result. Reads before the route starts (the job's own settle, and the queueing of its
+ * delivery) are not recorded. The route runs through its real entry point, and each read it made must come from the
+ * manager's `payloadOf` or `#resultRefusal` while the manager's `claimResult` (a route that hands the result over) or
+ * `inspectResult` (a view) runs. A row whose route read nothing fails: a census that saw nothing is no pass.
  *
  * Why the census wraps the two methods instead of looking for them on the stack: JavaScriptCore drops the frame of a
  * caller whose call is in tail position, and `claimResult` returns `won()` so, so its `payloadOf` reads show no
  * `claimResult` frame. The census marks which of the two methods runs, and names the reader by the frame under the
- * getter.
+ * census's `WeakMap.prototype.get`.
  *
  * Routes driven: `wait` (WaitTool), a kill (executeCancel), the session's delivery as its yield queue injects it (a
  * real AgentSession over a mock model), that delivery for a result whose row retention evicted, the marked owner
@@ -68,23 +68,24 @@ const STRUCTURED: StructuredSubagentOutput = {
 /** A viewer that names no conversation: the job is bound to none, so it sees the result. */
 const ANY_VIEWER = { instanceId: undefined, holdsEntry: undefined };
 
+/** Undoes each census's `WeakMap.prototype.get`, newest first. */
+const restores: Array<() => void> = [];
+
 afterEach(() => {
+	for (const restore of restores.splice(0).reverse()) restore();
 	vi.restoreAllMocks();
 	IrcBus.resetGlobalForTests();
 	AgentRegistry.resetGlobalForTests();
 	VibeSessionRegistry.resetGlobalForTests();
 });
 
-const RESULT_FIELDS = ["resultText", "errorText", "structured"] as const;
-type ResultField = (typeof RESULT_FIELDS)[number];
 type ResultApi = "claimResult" | "inspectResult";
 
-/** The getter each census field reads through; the frame under it made the read. */
+/** The `WeakMap.prototype.get` a census installs; the frame under it made the read. */
 const CENSUS_GETTER = "censusRead";
 const MANAGER_FILE = /[\\/]src[\\/]async[\\/]job-manager\.ts$/;
 
 interface CensusRead {
-	field: ResultField;
 	/** The manager's method running when the read was made, if one was. */
 	api: ResultApi | undefined;
 	/** The stack frame that made the read. */
@@ -102,7 +103,7 @@ function stackNow(): string {
 	}
 }
 
-/** The frame under the census getter in `stack`: the code that read the field. */
+/** The frame under the census getter in `stack`: the code that read the result. */
 function readerOf(stack: string): string {
 	const frames = stack
 		.split("\n")
@@ -128,7 +129,7 @@ function isClaimedRead(read: CensusRead): boolean {
 
 /**
  * The reads of `row`'s result while the census is open, and which of `manager`'s `claimResult` and `inspectResult`
- * ran then. The row keeps its values: the census reads and writes them through.
+ * ran then. A read is a `WeakMap` read keyed by `row` whose value is the row's result; every map reads as before.
  */
 class ResultCensus {
 	readonly reads: CensusRead[] = [];
@@ -154,22 +155,22 @@ class ResultCensus {
 			});
 		}
 		const census = this;
-		for (const field of RESULT_FIELDS) {
-			let value: unknown = row[field];
-			Object.defineProperty(row, field, {
-				configurable: true,
-				enumerable: true,
-				get: function censusRead() {
-					if (census.#open) {
-						census.reads.push({ field, api: census.#running.at(-1), reader: readerOf(stackNow()) });
-					}
-					return value;
-				},
-				set(next: unknown) {
-					value = next;
-				},
-			});
-		}
+		const get = Object.getOwnPropertyDescriptor(WeakMap.prototype, "get")!;
+		const read = get.value as (this: WeakMap<object, unknown>, key: object) => unknown;
+		Object.defineProperty(WeakMap.prototype, "get", {
+			...get,
+			value: function censusRead(this: WeakMap<object, unknown>, key: object): unknown {
+				const value = read.call(this, key);
+				// The row's result is the value that holds the job's structured output, by identity.
+				const result =
+					typeof value === "object" && value !== null && Reflect.get(value, "structured") === STRUCTURED;
+				if (census.#open && key === row && result) {
+					census.reads.push({ api: census.#running.at(-1), reader: readerOf(stackNow()) });
+				}
+				return value;
+			},
+		});
+		restores.push(() => Object.defineProperty(WeakMap.prototype, "get", get));
 	}
 
 	open(): void {
@@ -466,7 +467,7 @@ it.each(ROUTES.map(row => [row.route, row] as const))(
 				apis: [...census.apis],
 				stray: census
 					.stray()
-					.map(read => `${read.field} read ${read.api ? `during ${read.api}` : "outside them"} by ${read.reader}`),
+					.map(read => `read ${read.api ? `during ${read.api}` : "outside them"} by ${read.reader}`),
 			}).toEqual({ handedOver: true, census: "saw reads", apis: [row.api], stray: [] });
 		} finally {
 			await manager.dispose({ timeoutMs: 1_000 });
@@ -475,20 +476,57 @@ it.each(ROUTES.map(row => [row.route, row] as const))(
 	20_000,
 );
 
-it("reports a read of the row's result made beside the route, not by the manager", async () => {
-	// Control: if the census accepted any read, every row above would pass whatever its route read.
+it("reports a read of the row's result the manager made outside its claim and its inspection", async () => {
+	// Control: if the census accepted any read, every row above would pass whatever its route read. A work pool's
+	// `consumeJobResults` takes the claim on results its caller hands over itself, and reads whether the row holds one
+	// with neither `claimResult` nor `inspectResult` running.
 	const manager = new AsyncJobManager({});
 	try {
 		const job = startJob(manager, "bash", { id: "census-control" });
 		await job.settled;
 		const shown = await job.census.during(async () => {
 			const inspected = inspectAsyncJob(manager, OWNER, job.id, ANY_VIEWER)?.output ?? "";
-			return `${inspected}\n${job.row.resultText}`;
+			manager.consumeJobResults([job.id]);
+			return inspected;
 		});
 		expect({
 			handedOver: shown.includes(MARKER),
-			stray: job.census.stray().map(read => `${read.field} ${read.api ?? "outside"}`),
-		}).toEqual({ handedOver: true, stray: ["resultText outside"] });
+			stray: job.census
+				.stray()
+				.map(read => `${read.api ?? "outside"} ${read.reader.replace(/^at (?:async )?(\S+) .*$/, "$1")}`),
+		}).toEqual({ handedOver: true, stray: ["outside #resultRefusal"] });
+	} finally {
+		await manager.dispose({ timeoutMs: 1_000 });
+	}
+});
+
+it("keeps a settled job's result off its row: the row, a spread of it and its JSON hold none of it", async () => {
+	const manager = new AsyncJobManager({});
+	try {
+		const job = startJob(manager, "bash", { id: "census-copy" });
+		await job.settled;
+		/** Whether `value` is the result's text or structured output, or holds one within a few levels. */
+		const holdsResult = (value: unknown, depth: number): boolean =>
+			value === MARKER ||
+			value === STRUCTURED ||
+			(depth > 0 &&
+				typeof value === "object" &&
+				value !== null &&
+				!(value instanceof AbortController) &&
+				!(value instanceof Promise) &&
+				Reflect.ownKeys(value).some(key => holdsResult(Reflect.get(value, key), depth - 1)));
+		const copy = { ...job.row };
+		expect({
+			row: Reflect.ownKeys(job.row).filter(key => holdsResult(Reflect.get(job.row, key), 3)),
+			spread: Reflect.ownKeys(copy).filter(key => holdsResult(Reflect.get(copy, key), 3)),
+			json: JSON.stringify(job.row).includes(MARKER),
+			// A descriptor read by the old field names (round 9's escape) finds no property: the row has none.
+			descriptors: ["resultText", "errorText", "structured"].map(
+				key => Object.getOwnPropertyDescriptor(job.row, key)?.value,
+			),
+			// The result is there, for the manager's claim or inspection.
+			inspected: inspectAsyncJob(manager, OWNER, job.id, ANY_VIEWER)?.output?.includes(MARKER),
+		}).toEqual({ row: [], spread: [], json: false, descriptors: [undefined, undefined, undefined], inspected: true });
 	} finally {
 		await manager.dispose({ timeoutMs: 1_000 });
 	}

@@ -158,7 +158,10 @@ class WorkerJobFeed {
 	}
 }
 
-/** Worker-side job row: a projection of main's row plus local stand-ins for its live fields. */
+/**
+ * Worker-side job row: a projection of main's row plus local stand-ins for its live fields. It carries no settled
+ * result, as main's row does not: a worker's route takes one through `claimResult` or `inspectResult` on main.
+ */
 export class RemoteAsyncJob implements AsyncJob {
 	readonly id: string;
 	readonly registration?: string;
@@ -168,9 +171,6 @@ export class RemoteAsyncJob implements AsyncJob {
 	readonly endTime?: number;
 	readonly label: string;
 	readonly intent?: string;
-	readonly resultText?: string;
-	readonly errorText?: string;
-	readonly structured?: AsyncJob["structured"];
 	readonly progressText?: string;
 	readonly latestDetails?: AsyncJobDetails;
 	readonly ownerId?: string;
@@ -196,9 +196,6 @@ export class RemoteAsyncJob implements AsyncJob {
 		this.endTime = wire.endTime;
 		this.label = wire.label;
 		this.intent = wire.intent;
-		this.resultText = wire.resultText;
-		this.errorText = wire.errorText;
-		this.structured = wire.structured;
 		this.progressText = wire.progressText;
 		this.latestDetails = wire.latestDetails;
 		this.ownerId = wire.ownerId;

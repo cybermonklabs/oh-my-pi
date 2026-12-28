@@ -27,6 +27,7 @@ import { EventBus } from "../../src/utils/event-bus";
 import type { PythonResult } from "../../src/eval/py/executor";
 import type { ToolSession } from "../../src/tools";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { inspectedResult } from "../helpers/job-result";
 
 const SMOL: Model<Api> = {
 	id: "smol",
@@ -522,7 +523,9 @@ describe("judge_batch bridge", () => {
 		const job = manager?.getJob(created.id);
 		expect(job?.status).toBe("completed");
 		// Five attempts: a, three parse retries on b, c — cost counts every attempt, not settled items.
-		expect(job?.resultText).toMatch(/^judged 3\/3 · 1 failed · \$0\.0050 · p\/smol · [\d.]+s$/);
+		expect(manager && inspectedResult(manager, job)?.text).toMatch(
+			/^judged 3\/3 · 1 failed · \$0\.0050 · p\/smol · [\d.]+s$/,
+		);
 	});
 
 	it("retries an image-backed item once and preserves its prepared image for the answer", async () => {

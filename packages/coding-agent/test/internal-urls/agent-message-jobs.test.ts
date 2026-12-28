@@ -9,6 +9,7 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
+import { inspectedResult } from "../helpers/job-result";
 
 let manager: AsyncJobManager;
 let notices: string[];
@@ -217,7 +218,7 @@ it("leaves execution capacity for shell work while accepted peer writes are held
 		}
 		const shell = manager.register("bash", "ordinary shell work", async () => "finished while delivery was held");
 		await manager.getJob(shell)?.promise;
-		expect(manager.getJob(shell)?.resultText).toBe("finished while delivery was held");
+		expect(inspectedResult(manager, shell)?.text).toBe("finished while delivery was held");
 		expect(received).toEqual([]);
 	} finally {
 		release.resolve();

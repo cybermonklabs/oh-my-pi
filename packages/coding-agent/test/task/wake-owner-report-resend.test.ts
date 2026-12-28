@@ -36,6 +36,7 @@ import { RemoteAsyncJobManager } from "@oh-my-pi/pi-coding-agent/thread/services
 import { YieldTool } from "@oh-my-pi/pi-coding-agent/tools/yield";
 import type { IrcDeliveryReceipt } from "@oh-my-pi/pi-tui/tools/irc";
 import { logger, withTimeout } from "@oh-my-pi/pi-utils";
+import { inspectedResult } from "../helpers/job-result";
 import { useRouteRows } from "../helpers/model-route-rows";
 
 const rows = useRouteRows({ name: "executor-irc-wake-recovery" });
@@ -311,7 +312,8 @@ it.each(["refused by the owner's sink", "dead-lettered with no sink"] as const)(
 			// The dead letter's manager keeps the row with its result. The owner's own manager drops it at the /new's
 			// commit, as it drops every settled job of the conversation the /new leaves (`evictCompletedJobs`).
 			if (publisher !== manager) {
-				expect(publisher.getJob(jobId)).toMatchObject({ status: "completed", resultText: marker });
+				expect(publisher.getJob(jobId)?.status).toBe("completed");
+				expect(inspectedResult(publisher, jobId)?.text).toBe(marker);
 			}
 		} finally {
 			transition.release();
@@ -367,7 +369,6 @@ it("sends a result a worker's delivery sink refuses during the owner's /new agai
 			status: "completed",
 			startTime: Date.now(),
 			label: child,
-			resultText: marker,
 			ownerId: parent,
 			agentId: child,
 			ownerInstanceId: spawner.instanceId,
@@ -435,7 +436,8 @@ it("logs a refused report whose owner is gone when its transition ends, and the 
 		const context = await withTimeout(logged.promise, 3_000, "the failure was not logged");
 		expect(context).toMatchObject({ from: child, to: parent, resends: 1 });
 		expect(toParent.sends).toHaveLength(2);
-		expect(manager.getJob(jobId)).toMatchObject({ status: "completed", resultText: marker });
+		expect(manager.getJob(jobId)?.status).toBe("completed");
+		expect(inspectedResult(manager, jobId)?.text).toBe(marker);
 	} finally {
 		transition.release();
 		await newing;
