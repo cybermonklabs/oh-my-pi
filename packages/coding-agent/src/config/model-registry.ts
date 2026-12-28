@@ -996,7 +996,15 @@ export function heldProviderId(
  * Model registry - loads and manages models, resolves API keys via AuthStorage.
  */
 export class ModelRegistry {
-	#models: Model<Api>[] = [];
+	#catalog: Model<Api>[] = [];
+	get #models(): Model<Api>[] {
+		return this.#catalog;
+	}
+	/** Drops the snapshots filtered from the replaced catalog too, which would keep its models until the next read. */
+	set #models(models: Model<Api>[]) {
+		this.#catalog = models;
+		this.#availableSnapshots.clear();
+	}
 	#unprojectedModels: Model<Api>[] = [];
 	/**
 	 * Full-snapshot input to `#projectBaseModels`: resolved built-in, cached, and

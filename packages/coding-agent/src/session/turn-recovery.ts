@@ -937,6 +937,8 @@ export class TurnRecovery {
 		string,
 		{ key: readonly unknown[]; rest: readonly RouteCandidate[]; checks: readonly RouteWalkCheck[] }
 	>();
+	/** The available-model snapshot {@link #routeWalks} were read from, held weakly: a replaced catalog can go. */
+	#routeWalksSnapshot: WeakRef<readonly Model[]> | undefined;
 	#retryAbortController: AbortController | undefined;
 	/**
 	 * Whether the latest {@link abortRetry} stops the turn (the user's Esc, an abort)
@@ -3397,6 +3399,11 @@ export class TurnRecovery {
 		// only to the served model's own chain. A session held to its own chain walks that chain alone.
 		const selectorFallback =
 			this.#exclusiveRetryFallbackRole === undefined ? this.requestedSelectorFallback(requested) : undefined;
+		const available = this.#host.modelRegistry.getAvailable();
+		if (this.#routeWalksSnapshot?.deref() !== available) {
+			this.#routeWalks.clear();
+			this.#routeWalksSnapshot = new WeakRef(available);
+		}
 		const walkId = `${requestedRoute}\u0000${requestedSelector}`;
 		const key = this.#routeWalkKey(requested, selectorFallback);
 		let walk = this.#routeWalks.get(walkId);
@@ -3413,17 +3420,18 @@ export class TurnRecovery {
 	}
 
 	/**
-	 * Every input of the chain walk besides the requested route and selector and the
-	 * checks it records ({@link RouteWalkCheck}): the requested model, the settings
-	 * (chains, roles, disabled providers, provider order, offline mode), the model
-	 * usage order the resolver ranks matches by, the registry's catalog and
-	 * credentials (its available-model snapshot, which changes with either), its
-	 * runtime registrations (its composition epoch: a discovery-only provider
-	 * changes which wildcard chain applies without changing the snapshot), the
-	 * session's recorded role, the session's requested model (a role's own selector
-	 * is read against it), the active model's provider while offline (offline chains
-	 * keep its provider alone), the selector fallback the requested model serves,
-	 * and the session's list candidates, by value, since their arrays are exposed.
+	 * Every input of the chain walk besides the requested route and selector, the
+	 * checks it records ({@link RouteWalkCheck}) and the registry's catalog and
+	 * credentials (its available-model snapshot, which changes with either:
+	 * {@link #routeWalksSnapshot}): the requested model, the settings (chains, roles,
+	 * disabled providers, provider order, offline mode), the model usage order the
+	 * resolver ranks matches by, the registry's runtime registrations (its
+	 * composition epoch: a discovery-only provider changes which wildcard chain
+	 * applies without changing the snapshot), the session's recorded role, the
+	 * session's requested model (a role's own selector is read against it), the
+	 * active model's provider while offline (offline chains keep its provider
+	 * alone), the selector fallback the requested model serves, and the session's
+	 * list candidates, by value, since their arrays are exposed.
 	 */
 	#routeWalkKey(
 		requested: Model,
@@ -3436,7 +3444,6 @@ export class TurnRecovery {
 			requested,
 			settings.revision,
 			settings.getStorage()?.getModelUsageOrder(),
-			registry.getAvailable(),
 			registry.compositionEpoch,
 			this.#host.sessionManager?.getLastModelChangeRole?.({ skipEphemeral: true }),
 			this.#host.requestedModel(),
