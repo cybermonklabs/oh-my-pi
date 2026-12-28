@@ -184,7 +184,9 @@ for (const kind of backends)
 					});
 				}
 				const result = await createSessionManager(
-					parseArgs(["--resume", X.slice(0, 8)]),
+					// The opt-in a store that takes no ownership lease (Redis) asks for before the command resumes anything;
+					// a store that leases ignores it.
+					parseArgs(["--resume", X.slice(0, 8), "--allow-unleased-resume"]),
 					w.cwd,
 					Settings.isolated({ "marketplace.autoUpdate": "off" }),
 				);
