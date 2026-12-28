@@ -27,7 +27,7 @@ import {
 	VERSION,
 } from "@oh-my-pi/pi-utils/dirs";
 
-import { setToolOomScore } from "@oh-my-pi/pi-utils/oom-score";
+import { setToolNice, setToolOomScore } from "@oh-my-pi/pi-utils/oom-score";
 import { declareWorkerHostEntry, installWorkerInbox, isWorkerHostSelector } from "@oh-my-pi/pi-utils/worker-host";
 import { installSqliteLockShim } from "@oh-my-pi/pi-natives/sqlite-locks";
 import { isNativeShell, runNativeShell } from "./cli/native-shell";
@@ -260,8 +260,13 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
 		return true;
 	}
 	if (arg === JS_EVAL_PROCESS_ARG) {
-		// A tool process (`spawnJsProcess`): what its cells start inherits the OOM adjustment.
-		setToolOomScore();
+		// A tool process (`spawnJsProcess`): what its cells start inherits the OOM adjustment and the nice value,
+		// set on each of its threads here. Only where this module is the process's entry, on its main thread:
+		// a program that imports `runCli` and passes it this selector (an SDK embedding, a test) keeps its own.
+		if (isProcessEntry && Bun.isMainThread) {
+			setToolOomScore();
+			setToolNice();
+		}
 		// This selector is the synchronous bootstrap boundary: keep the evaluator
 		// runtime and postmortem/inspector graph out of ordinary startup without
 		// putting an await ahead of the subprocess message handler.
