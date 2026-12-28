@@ -2531,6 +2531,17 @@ export declare function hashlineStripPrefixes(lines: Array<string>): Array<strin
  */
 export declare function hasMatch(content: string | Uint8Array, pattern: string | Uint8Array, ignoreCase?: boolean | undefined | null, multiline?: boolean | undefined | null): boolean
 
+/** What the idle trimmer has done in this process so far. */
+export interface HeapTrimCount {
+  /** `malloc_trim(0)` calls that returned. */
+  trims: number
+  /**
+   * Those of them that released memory: glibc returned 1, having given
+   * pages of some arena back to the OS.
+   */
+  releasing: number
+}
+
 /**
  * How `path` is held by this process: open through another descriptor and
  * locked. `null` when it is not, and always outside Linux.
@@ -3544,6 +3555,12 @@ export interface ReadFileBeneathResult {
   /** The file's bytes; absent when `skip` is set. */
   content?: Uint8Array
 }
+
+/**
+ * The idle trimmer's [`HeapTrimCount`], each `malloc_trim` counted after it
+ * returns. Both stay 0 where nothing trims: off Linux with glibc.
+ */
+export declare function readHeapTrimCount(): HeapTrimCount
 
 /**
  * Read an image from the system clipboard.

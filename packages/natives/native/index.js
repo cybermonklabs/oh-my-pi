@@ -135,6 +135,7 @@ export const parseKittySequence = nativeBindings.parseKittySequence ?? missingNa
 export const pdfToMarkdown = nativeBindings.pdfToMarkdown ?? missingNativeExport("pdfToMarkdown");
 export const rasterizeSvg = nativeBindings.rasterizeSvg ?? missingNativeExport("rasterizeSvg");
 export const readFileBeneath = nativeBindings.readFileBeneath ?? missingNativeExport("readFileBeneath");
+export const readHeapTrimCount = nativeBindings.readHeapTrimCount ?? missingNativeExport("readHeapTrimCount");
 export const readImageFromClipboard = nativeBindings.readImageFromClipboard ?? missingNativeExport("readImageFromClipboard");
 export const readTextFromClipboard = nativeBindings.readTextFromClipboard ?? missingNativeExport("readTextFromClipboard");
 export const renderMermaidAscii = nativeBindings.renderMermaidAscii ?? missingNativeExport("renderMermaidAscii");
