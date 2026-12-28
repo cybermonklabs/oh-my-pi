@@ -11875,9 +11875,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Append the messages a transition's pause kept to `manager`'s journal. A message the journal already holds by its
-	 * persistence key (a tool result the transition's abort journaled, say) is not written again, as the session's own
-	 * writes check ({@link #persistSessionMessageIfMissing}).
+	 * Append the messages a transition's pause kept to `manager`'s journal. A message the branch it goes on already holds
+	 * is not written again, as the session's own writes check ({@link #persistSessionMessageIfMissing}). A reply is held
+	 * only as the same reply: the same persistence key, content and error text, and the same stamp of whether it came
+	 * from outside the agent's runs ({@link isReplyOutsideRuns}). Two different replies can share the key (one
+	 * millisecond, one model, one stop reason, no response id): the key alone would drop the second, or let a reply from
+	 * outside the runs stand for a run's. On the branch a `/tree` move left, a tool result is held by its key alone (a
+	 * tool result the transition's abort journaled, say).
 	 */
 	async #appendKeptMessages(
 		manager: SessionManager,
@@ -11897,7 +11901,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						leaf !== null &&
 						manager
 							.getBranch(leaf)
-							.some(entry => entry.type === "message" && sessionMessagePersistenceKey(entry.message) === key)
+							.some(
+								entry =>
+									entry.type === "message" &&
+									sessionMessagePersistenceKey(entry.message) === key &&
+									(message.role !== "assistant" ||
+										(entry.message.role === "assistant" &&
+											sameMessageContent(entry.message, message) &&
+											entry.message.errorMessage === message.errorMessage &&
+											isReplyOutsideRuns(entry.message) === isReplyOutsideRuns(message))),
+							)
 					)
 						continue;
 					branch.leftLeaf = manager.appendMessageToBranch(message, leaf);
