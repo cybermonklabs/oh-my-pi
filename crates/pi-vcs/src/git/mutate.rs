@@ -1069,9 +1069,7 @@ impl GitRepo {
 		// Git writes the registration's path resolved: through no symlink,
 		// and on Windows with the long name of a directory `TEMP` may name
 		// short. So the two paths are compared resolved.
-		let resolve = |dir: &Path| fs::canonicalize(dir).unwrap_or_else(|_| normalize_path(dir));
-		let registered =
-			resolve(&admin).starts_with(resolve(&self.info().common_dir.join("worktrees")));
+		let registered = admin.starts_with(self.info().common_dir.join("worktrees"));
 		fs::remove_dir_all(path)?;
 		if registered {
 			// A `git worktree add` of this repository reads every
