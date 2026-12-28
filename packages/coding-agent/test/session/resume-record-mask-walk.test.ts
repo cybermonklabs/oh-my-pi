@@ -39,6 +39,8 @@ function build(changed: (span: readonly SessionEntry[]) => SessionEntry | undefi
 			events.push(`ask ${entry.id}`);
 			return entry.id === changedId;
 		},
+		// More than two walk runs: a span past the span limit.
+		maxSpanEntries: Number.POSITIVE_INFINITY,
 	});
 	const asked = events.filter(event => event.startsWith("ask ")).map(event => event.slice(4));
 	const copied = events.filter(event => event.startsWith("copy ")).map(event => event.slice(5));
