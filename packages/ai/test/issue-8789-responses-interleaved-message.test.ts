@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import type { ResponseInput } from "@oh-my-pi/pi-ai/providers/openai-responses-wire";
 import { buildResponsesInput } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { AssistantMessage, Context, ToolResultMessage } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
@@ -77,7 +78,7 @@ describe("buildResponsesInput #8789 interleaved assistant message", () => {
 
 		const items = buildResponsesInput({
 			model,
-			context,
+			context: toProviderContext(context, model),
 			strictResponsesPairing: false,
 			supportsImageDetailOriginal: false,
 		});
@@ -126,7 +127,7 @@ describe("buildResponsesInput #8789 interleaved assistant message", () => {
 
 		const items = buildResponsesInput({
 			model,
-			context,
+			context: toProviderContext(context, model),
 			strictResponsesPairing: false,
 			supportsImageDetailOriginal: false,
 		});

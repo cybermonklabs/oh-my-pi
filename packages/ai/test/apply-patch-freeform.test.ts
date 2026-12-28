@@ -17,6 +17,7 @@ import {
 	convertResponsesAssistantMessage,
 	processResponsesStream,
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { AssistantMessage, Model, ModelSpec, Tool, ToolResultMessage } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
@@ -283,9 +284,13 @@ describe("request params: freeform custom tools", () => {
 	});
 
 	test("codex responses leaves parallel tool calls unset for custom tools", async () => {
+		const requestModel = makeCodexModel({ applyPatchToolType: "freeform" });
 		const params = await buildTransformedCodexRequestBody(
-			makeCodexModel({ applyPatchToolType: "freeform" }),
-			{ messages: [{ role: "user", content: "edit", timestamp: 0 }], tools: [editTool] },
+			requestModel,
+			toProviderContext(
+				{ messages: [{ role: "user", content: "edit", timestamp: 0 }], tools: [editTool] },
+				requestModel,
+			),
 			undefined,
 		);
 

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
@@ -52,7 +53,10 @@ function generation(nativeFinishReason: string, id = responseId): Response {
 describe("OpenRouter native generation failures", () => {
 	it("surfaces a malformed upstream response instead of a billed empty success", async () => {
 		const { fetchImpl, requests } = createFetch({ output: [] }, generation("MALFORMED_RESPONSE"));
-		const result = await streamOpenAIResponses(model, context, { apiKey: "test-key", fetch: fetchImpl }).result();
+		const result = await streamOpenAIResponses(model, toProviderContext(context, model), {
+			apiKey: "test-key",
+			fetch: fetchImpl,
+		}).result();
 
 		expect(result.stopReason).toBe("error");
 		expect(result.errorMessage).toContain("MALFORMED_RESPONSE");
@@ -74,7 +78,10 @@ describe("OpenRouter native generation failures", () => {
 				},
 			],
 		);
-		const result = await streamOpenAIResponses(model, context, { apiKey: "test-key", fetch: fetchImpl }).result();
+		const result = await streamOpenAIResponses(model, toProviderContext(context, model), {
+			apiKey: "test-key",
+			fetch: fetchImpl,
+		}).result();
 
 		expect(result.stopReason).toBe("error");
 		expect(result.errorMessage).toContain("MALFORMED_FUNCTION_CALL");
@@ -85,7 +92,10 @@ describe("OpenRouter native generation failures", () => {
 
 	it("surfaces a malformed response when metadata lags (404) on an empty stop with billed non-reasoning output", async () => {
 		const { fetchImpl, requests } = createFetch({ output: [] }, new Response("not ready", { status: 404 }));
-		const result = await streamOpenAIResponses(model, context, { apiKey: "test-key", fetch: fetchImpl }).result();
+		const result = await streamOpenAIResponses(model, toProviderContext(context, model), {
+			apiKey: "test-key",
+			fetch: fetchImpl,
+		}).result();
 
 		expect(result.stopReason).toBe("error");
 		expect(result.errorMessage).toContain("MALFORMED_RESPONSE");
@@ -109,7 +119,7 @@ describe("OpenRouter native generation failures", () => {
 		],
 	] as const)("preserves the empty stop without replay for %s", async (_name, metadata) => {
 		const requests: string[] = [];
-		const result = await streamOpenAIResponses(model, context, {
+		const result = await streamOpenAIResponses(model, toProviderContext(context, model), {
 			apiKey: "test-key",
 			fetch: async (input, init) => {
 				const url = String(input);
@@ -127,7 +137,10 @@ describe("OpenRouter native generation failures", () => {
 		"leaves terminal %s retries to the appropriate layer",
 		async reason => {
 			const { fetchImpl, requests } = createFetch({ output: [], native_finish_reason: reason }, generation("STOP"));
-			const result = await streamOpenAIResponses(model, context, { apiKey: "test-key", fetch: fetchImpl }).result();
+			const result = await streamOpenAIResponses(model, toProviderContext(context, model), {
+				apiKey: "test-key",
+				fetch: fetchImpl,
+			}).result();
 			expect(result.stopReason).toBe("error");
 			expect(result.errorMessage).toContain(reason);
 			expect(requests).toEqual(
@@ -144,7 +157,7 @@ describe("OpenRouter native generation failures", () => {
 			baseUrl: "https://openrouter.ai/api/v1",
 		});
 		const { fetchImpl } = createFetch({ output: [] }, new Response("not ready", { status: 404 }));
-		const result = await streamOpenAIResponses(customProviderModel, context, {
+		const result = await streamOpenAIResponses(customProviderModel, toProviderContext(context, customProviderModel), {
 			apiKey: "test-key",
 			fetch: async (input, init) => {
 				const url = String(input);
@@ -166,7 +179,10 @@ describe("OpenRouter native generation failures", () => {
 		["unrecognized native reason", 604, () => generation("NEW_PROVIDER_REASON")],
 	] as const)("keeps existing empty-stop recovery for %s", async (_name, outputTokens, metadata) => {
 		const { fetchImpl } = createFetch({ output: [], usage: { ...usage, output_tokens: outputTokens } }, metadata());
-		const result = await streamOpenAIResponses(model, context, { apiKey: "test-key", fetch: fetchImpl }).result();
+		const result = await streamOpenAIResponses(model, toProviderContext(context, model), {
+			apiKey: "test-key",
+			fetch: fetchImpl,
+		}).result();
 		expect(result.stopReason).toBe("stop");
 		expect(result.errorMessage).toBeUndefined();
 		expect(result.usage.output).toBe(outputTokens);
@@ -185,7 +201,10 @@ describe("OpenRouter native generation failures", () => {
 				item: { type: "reasoning", id: "rs_1", summary: [], encrypted_content: "opaque-signature" },
 			},
 		]);
-		const result = await streamOpenAIResponses(model, context, { apiKey: "test-key", fetch: fetchImpl }).result();
+		const result = await streamOpenAIResponses(model, toProviderContext(context, model), {
+			apiKey: "test-key",
+			fetch: fetchImpl,
+		}).result();
 		expect(result.stopReason).toBe("stop");
 		expect(result.content).toContainEqual(
 			expect.objectContaining({ type: "thinking", thinkingSignature: expect.any(String) }),
@@ -197,7 +216,7 @@ describe("OpenRouter native generation failures", () => {
 		const { compat: _compat, ...baseSpec } = model;
 		const otherModel = buildModel({ ...baseSpec, provider: "openai", baseUrl: "https://other.example/v1" });
 		let calls = 0;
-		const result = await streamOpenAIResponses(otherModel, context, {
+		const result = await streamOpenAIResponses(otherModel, toProviderContext(context, otherModel), {
 			apiKey: "other-key",
 			fetch: async () => {
 				calls++;
@@ -211,7 +230,7 @@ describe("OpenRouter native generation failures", () => {
 	it("honors caller cancellation during the diagnostic lookup", async () => {
 		const controller = new AbortController();
 		let lookups = 0;
-		const result = await streamOpenAIResponses(model, context, {
+		const result = await streamOpenAIResponses(model, toProviderContext(context, model), {
 			apiKey: "test-key",
 			signal: controller.signal,
 			fetch: async (input, init) => {

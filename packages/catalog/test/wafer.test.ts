@@ -7,6 +7,7 @@
  * catalog contract and the case-sensitive id pass-through against the wire.
  */
 import { describe, expect, it } from "bun:test";
+import { toProviderContext } from "@oh-my-pi/pi-ai";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import type { Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { createModelManager } from "@oh-my-pi/pi-catalog/model-manager";
@@ -93,10 +94,14 @@ describe("Wafer Serverless provider", () => {
 			systemPrompt: ["t"],
 			messages: [{ role: "user", content: "hi", timestamp: Date.now() }],
 		};
-		const stream = streamOpenAICompletions(model as Model<"openai-completions">, context, {
-			apiKey: "wfr_test",
-			fetch: fetchMock,
-		});
+		const stream = streamOpenAICompletions(
+			model as Model<"openai-completions">,
+			toProviderContext(context, model as Model<"openai-completions">),
+			{
+				apiKey: "wfr_test",
+				fetch: fetchMock,
+			},
+		);
 		for await (const _event of stream) {
 			/* drain */
 		}

@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { streamFactoryDroid } from "../src/providers/factory-droid";
+import { toProviderContext } from "../src/stream";
 import type { Context, Message } from "../src/types";
 import corpus from "./fixtures/factory-droid-native-requests.json" with { type: "json" };
 import { factoryModel, workosJwt } from "./helpers/factory-droid";
@@ -96,7 +97,7 @@ async function encode(capture: NativeCapture, turn: 0 | 1): Promise<NativeReques
 		],
 	};
 	let request: NativeRequest | undefined;
-	await streamFactoryDroid(model, context, {
+	await streamFactoryDroid(model, toProviderContext(context, model), {
 		apiKey: workosJwt({ external_org_id: "org-capture" }),
 		sessionId: "native-parity",
 		...(disabled ? { disableReasoning: true } : { reasoning: capture.effort as Effort }),

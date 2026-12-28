@@ -9,6 +9,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { sessionMessagePersistenceKey } from "@oh-my-pi/pi-coding-agent/session/turn-persistence";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 const failingToolSchema = type({ value: type("string") });
@@ -186,4 +187,166 @@ describe("AgentSession terminal error persistence", () => {
 			});
 		},
 	);
+
+	/** A reply from outside the run, made from one of the run's turns. */
+	function outsideReply(base: AssistantMessage, text: string, timestamp: number): AssistantMessage {
+		return {
+			...structuredClone(base),
+			content: [{ type: "text", text }],
+			stopReason: "stop",
+			errorMessage: undefined,
+			timestamp,
+		};
+	}
+
+	/** Each assistant turn on the stored branch, by its error or its text. */
+	function storedAssistantTurns(sessionManager: SessionManager): string[] {
+		return sessionManager.getBranch().flatMap(entry => {
+			if (entry.type !== "message" || entry.message.role !== "assistant") return [];
+			const { message } = entry;
+			const text = message.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("");
+			return [message.errorMessage ?? text];
+		});
+	}
+
+	const terminalFailure = "400 Bad Request: invalid_request_error (the run's own failure)";
+
+	// An empty failed turn from outside the run, made from the run's turn as it started, can share the run's failed turn's
+	// persistence key. It takes no place of the run's turn: the run's failure goes after the outside rows stored before
+	// it, and before the reply stored after it.
+	for (const sameKey of [false, true]) {
+		it(`keeps the failed turn's place beside an earlier empty turn from outside the run (same key: ${sameKey})`, async () => {
+			const { session, sessionManager } = await createHarness([
+				{ content: [], stopReason: "error", errorMessage: terminalFailure },
+			]);
+			let earlier: AssistantMessage | undefined;
+			let ending: AssistantMessage | undefined;
+			const release = session.agent.subscribe(event => {
+				if (event.type !== "message_start" && event.type !== "message_end") return;
+				if (event.message.role !== "assistant") return;
+				if (event.type === "message_start" && !earlier) {
+					const started = event.message;
+					earlier = {
+						...structuredClone(started),
+						stopReason: "error",
+						content: [],
+						errorMessage: "Earlier failure from outside the run",
+						timestamp: started.timestamp - (sameKey ? 0 : 1),
+					};
+					session.agent.emitExternalEvent({ type: "message_end", message: earlier });
+					session.agent.emitExternalEvent({
+						type: "message_end",
+						message: outsideReply(started, "Outside earlier", started.timestamp + 10),
+					});
+				}
+				if (event.type === "message_end" && event.message.errorMessage === terminalFailure && !ending) {
+					ending = event.message;
+					session.agent.emitExternalEvent({
+						type: "message_end",
+						message: outsideReply(ending, "Outside later", ending.timestamp + 20),
+					});
+				}
+			});
+			try {
+				await session.prompt("Fail beside outside turns");
+				await session.waitForIdle();
+				await sessionManager.flush();
+			} finally {
+				release();
+			}
+			const [earlierKey, endingKey] = [earlier, ending].map(turn => turn && sessionMessagePersistenceKey(turn));
+			expect({ earlierKey: typeof earlierKey, endingKey: typeof endingKey }).toEqual({
+				earlierKey: "string",
+				endingKey: "string",
+			});
+			expect(earlierKey === endingKey).toBe(sameKey);
+			expect(storedAssistantTurns(sessionManager)).toEqual(["Outside earlier", terminalFailure, "Outside later"]);
+		});
+	}
+
+	// No count of other empty turns noted meanwhile drops the run's failed turn's place.
+	for (const total of [32, 33]) {
+		it(`keeps the failed turn's place among ${total} empty turns noted`, async () => {
+			const { session, sessionManager } = await createHarness([
+				{ content: [], stopReason: "error", errorMessage: terminalFailure },
+			]);
+			let emitted = 0;
+			const release = session.subscribe(event => {
+				if (emitted || event.type !== "message_end" || event.message.role !== "assistant") return;
+				if (event.message.errorMessage !== terminalFailure) return;
+				const base = event.message;
+				emitted++;
+				session.agent.emitExternalEvent({
+					type: "message_end",
+					message: outsideReply(base, "Outside later", base.timestamp + 10),
+				});
+				for (let index = 1; index < total; index++) {
+					emitted++;
+					session.agent.emitExternalEvent({
+						type: "message_end",
+						message: {
+							...structuredClone(base),
+							errorMessage: `Other unfinished error ${index}`,
+							timestamp: base.timestamp + 10 + index,
+						},
+					});
+				}
+			});
+			try {
+				await session.prompt("Fail among other empty turns");
+				await session.waitForIdle();
+				await sessionManager.flush();
+			} finally {
+				release();
+			}
+			expect({ emitted, stored: storedAssistantTurns(sessionManager) }).toEqual({
+				emitted: total,
+				stored: [terminalFailure, "Outside later"],
+			});
+		});
+	}
+
+	// The turn's id is a field of the message, so every copy keeps it: the live context's copy, the copy the session
+	// writes and the copy the session file holds when it is read again. Once the session is idle, it holds no place.
+	it("keeps the failed turn's id in the session file read again, and no place once idle", async () => {
+		const { session, sessionManager, tempDir } = await createHarness([
+			{ content: [], stopReason: "error", errorMessage: terminalFailure },
+		]);
+		let sent = false;
+		session.subscribe(event => {
+			if (sent || event.type !== "message_end" || event.message.role !== "assistant") return;
+			sent = true;
+			session.agent.emitExternalEvent({
+				type: "message_end",
+				message: outsideReply(event.message, "Outside reply", event.message.timestamp + 7),
+			});
+		});
+		await session.prompt("Fail, then reopen");
+		await session.waitForIdle();
+		await sessionManager.flush();
+		const failedIds = (messages: readonly AgentMessage[]) =>
+			messages.flatMap(message =>
+				message.role === "assistant" && message.stopReason === "error" ? [message.turnId] : [],
+			);
+		const live = failedIds(session.agent.state.messages);
+		const reopened = await SessionManager.open(sessionManager.getSessionFile()!, tempDir.path());
+		try {
+			const stored = failedIds(
+				reopened.getBranch().flatMap(entry => (entry.type === "message" ? [entry.message] : [])),
+			);
+			expect({
+				idType: typeof live[0],
+				stored,
+				order: storedAssistantTurns(reopened),
+				places: session.unwrittenEmptyTurnPlaceCount,
+			}).toEqual({
+				idType: "string",
+				stored: live,
+				order: [terminalFailure, "Outside reply"],
+				places: 0,
+			});
+		} finally {
+			await reopened.close();
+		}
+	});
 });

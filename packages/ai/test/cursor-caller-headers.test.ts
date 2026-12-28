@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import * as http2 from "node:http2";
 import { streamCursor } from "@oh-my-pi/pi-ai/providers/cursor";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import {
@@ -115,7 +116,11 @@ const context: Context = { messages: [{ role: "user", content: "headers", timest
 /** Drive one request to completion and hand back the headers the server saw. */
 async function send(headers: Record<string, string>): Promise<http2.IncomingHttpHeaders> {
 	const baseUrl = await startServer();
-	const stream = streamCursor(makeModel(baseUrl), context, { apiKey: "test-token", headers });
+	const requestModel = makeModel(baseUrl);
+	const stream = streamCursor(requestModel, toProviderContext(context, requestModel), {
+		apiKey: "test-token",
+		headers,
+	});
 	for await (const _event of stream) {
 		// drain
 	}

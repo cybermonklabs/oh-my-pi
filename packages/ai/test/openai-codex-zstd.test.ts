@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { streamOpenAICodexResponses } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { __resetProxyCache } from "@oh-my-pi/pi-ai/utils/proxy";
 import { resetRequestCompressionForTesting } from "@oh-my-pi/pi-ai/utils/request-compression";
@@ -93,7 +94,7 @@ async function runAndCaptureRequests(options?: { baseUrl?: string; statuses?: nu
 		});
 	});
 
-	const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
+	const result = await streamOpenAICodexResponses(model, toProviderContext(createCodexTestContext(), model), {
 		apiKey: token,
 		fetch: fetchMock as FetchImpl,
 		onPayload: async () => PINNED_PAYLOAD,

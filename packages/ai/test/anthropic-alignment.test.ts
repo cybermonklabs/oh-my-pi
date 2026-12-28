@@ -21,7 +21,7 @@ import { buildAnthropicHeaders, mapStainlessArch, mapStainlessOs } from "@oh-my-
 import type { MessageCreateParams } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
 import { getClaudeCodeVersion } from "@oh-my-pi/pi-ai/providers/claude-code-fingerprint";
 import { getEnvApiKey } from "@oh-my-pi/pi-ai/env-api-key";
-import { streamSimple } from "@oh-my-pi/pi-ai/stream";
+import { streamSimple, toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type {
 	AssistantMessage,
 	CacheRetention,
@@ -97,7 +97,7 @@ function captureAnthropicPayload(
 	options?: CaptureAnthropicOptions,
 ): Promise<unknown> {
 	const { promise, resolve } = Promise.withResolvers<unknown>();
-	streamAnthropic(model, context, {
+	streamAnthropic(model, toProviderContext(context, model), {
 		apiKey: "sk-ant-oat-test",
 		isOAuth: options?.isOAuth ?? true,
 		cacheRetention: options?.cacheRetention,
@@ -546,7 +546,10 @@ describe("Anthropic request fingerprint alignment", () => {
 
 		await streamAnthropic(
 			adaptiveModel,
-			{ systemPrompt: ["Stay concise."], messages: [{ role: "user", content: "Hi", timestamp: Date.now() }] },
+			toProviderContext(
+				{ systemPrompt: ["Stay concise."], messages: [{ role: "user", content: "Hi", timestamp: Date.now() }] },
+				adaptiveModel,
+			),
 			{ apiKey: "sk-ant-api-test", thinkingEnabled: false, fetch: fetchMock },
 		).result();
 
@@ -582,17 +585,20 @@ describe("Anthropic request fingerprint alignment", () => {
 
 		await streamAnthropic(
 			adaptiveModel,
-			{
-				systemPrompt: ["Stay concise."],
-				messages: [{ role: "user", content: "Use the tool", timestamp: Date.now() }],
-				tools: [
-					{
-						name: "lookup",
-						description: "Lookup a value",
-						parameters: { type: "object", properties: {}, additionalProperties: false },
-					},
-				],
-			},
+			toProviderContext(
+				{
+					systemPrompt: ["Stay concise."],
+					messages: [{ role: "user", content: "Use the tool", timestamp: Date.now() }],
+					tools: [
+						{
+							name: "lookup",
+							description: "Lookup a value",
+							parameters: { type: "object", properties: {}, additionalProperties: false },
+						},
+					],
+				},
+				adaptiveModel,
+			),
 			{ apiKey: "sk-ant-api-test", toolChoice: "any", fetch: fetchMock },
 		).result();
 
@@ -619,17 +625,20 @@ describe("Anthropic request fingerprint alignment", () => {
 		let capturedOptions: { headers?: Record<string, string> } | undefined;
 		await streamAnthropic(
 			adaptiveModel,
-			{
-				systemPrompt: ["Stay concise."],
-				messages: [{ role: "user", content: "Use the tool", timestamp: Date.now() }],
-				tools: [
-					{
-						name: "lookup",
-						description: "Lookup a value",
-						parameters: { type: "object", properties: {}, additionalProperties: false },
-					},
-				],
-			},
+			toProviderContext(
+				{
+					systemPrompt: ["Stay concise."],
+					messages: [{ role: "user", content: "Use the tool", timestamp: Date.now() }],
+					tools: [
+						{
+							name: "lookup",
+							description: "Lookup a value",
+							parameters: { type: "object", properties: {}, additionalProperties: false },
+						},
+					],
+				},
+				adaptiveModel,
+			),
 			{
 				apiKey: "sk-ant-api-test",
 				toolChoice: "any",
@@ -671,14 +680,14 @@ describe("Anthropic request fingerprint alignment", () => {
 		};
 
 		const short = captureBeta();
-		await streamAnthropic(ANTHROPIC_MODEL, cacheContext, {
+		await streamAnthropic(ANTHROPIC_MODEL, toProviderContext(cacheContext, ANTHROPIC_MODEL), {
 			apiKey: "sk-ant-api-test",
 			fetch: short.fetchMock,
 		}).result();
 		expect(short.beta()).not.toContain("extended-cache-ttl-2025-04-11");
 
 		const long = captureBeta();
-		await streamAnthropic(ANTHROPIC_MODEL, cacheContext, {
+		await streamAnthropic(ANTHROPIC_MODEL, toProviderContext(cacheContext, ANTHROPIC_MODEL), {
 			apiKey: "sk-ant-api-test",
 			cacheRetention: "long",
 			fetch: long.fetchMock,
@@ -688,14 +697,14 @@ describe("Anthropic request fingerprint alignment", () => {
 		// OAuth defaults to 1h retention, but the beta stays off that path: Anthropic honors
 		// `ttl: "1h"` for OAuth without it, and the header must match CC's fingerprint.
 		const oauthDefault = captureBeta();
-		await streamAnthropic(ANTHROPIC_MODEL, cacheContext, {
+		await streamAnthropic(ANTHROPIC_MODEL, toProviderContext(cacheContext, ANTHROPIC_MODEL), {
 			apiKey: "sk-ant-oat-test",
 			fetch: oauthDefault.fetchMock,
 		}).result();
 		expect(oauthDefault.beta()).not.toContain("extended-cache-ttl-2025-04-11");
 
 		const proxy = captureBeta();
-		await streamAnthropic(UMANS_ANTHROPIC_MODEL, cacheContext, {
+		await streamAnthropic(UMANS_ANTHROPIC_MODEL, toProviderContext(cacheContext, UMANS_ANTHROPIC_MODEL), {
 			apiKey: "sk-umans-test",
 			cacheRetention: "long",
 			fetch: proxy.fetchMock,
@@ -728,7 +737,10 @@ describe("Anthropic request fingerprint alignment", () => {
 
 		await streamAnthropic(
 			vertexModel,
-			{ systemPrompt: ["Stay concise."], messages: [{ role: "user", content: "Hi", timestamp: Date.now() }] },
+			toProviderContext(
+				{ systemPrompt: ["Stay concise."], messages: [{ role: "user", content: "Hi", timestamp: Date.now() }] },
+				vertexModel,
+			),
 			{ apiKey: "vertex-adc", cacheRetention: "long", fetch: fetchMock },
 		).result();
 
@@ -763,7 +775,10 @@ describe("Anthropic request fingerprint alignment", () => {
 		}) as typeof fetch;
 		const context: Context = { messages: [{ role: "user", content: "Hello there", timestamp: Date.now() }] };
 
-		await streamAnthropic(ANTHROPIC_MODEL, context, { apiKey: "sk-ant-oat-test", fetch: fetchMock }).result();
+		await streamAnthropic(ANTHROPIC_MODEL, toProviderContext(context, ANTHROPIC_MODEL), {
+			apiKey: "sk-ant-oat-test",
+			fetch: fetchMock,
+		}).result();
 
 		expect(requests).toHaveLength(2);
 		expect(requests[0].userAgent).not.toBe("claude-cli/99.0.0 (external, cli)");
@@ -776,7 +791,7 @@ describe("Anthropic request fingerprint alignment", () => {
 			requests.push({ userAgent: new Headers(init?.headers).get("User-Agent") ?? "", body: "" });
 			return new Response(tooOld, { status: 400, headers: { "Content-Type": "application/json" } });
 		}) as typeof fetch;
-		const result = await streamAnthropic(ANTHROPIC_MODEL, context, {
+		const result = await streamAnthropic(ANTHROPIC_MODEL, toProviderContext(context, ANTHROPIC_MODEL), {
 			apiKey: "sk-ant-oat-test",
 			fetch: alwaysTooOld,
 		}).result();
@@ -823,7 +838,10 @@ describe("Anthropic request fingerprint alignment", () => {
 
 		await streamAnthropic(
 			vertexModel,
-			{ systemPrompt: ["Stay concise."], messages: [{ role: "user", content: "Hi", timestamp: Date.now() }] },
+			toProviderContext(
+				{ systemPrompt: ["Stay concise."], messages: [{ role: "user", content: "Hi", timestamp: Date.now() }] },
+				vertexModel,
+			),
 			{
 				apiKey: "vertex-adc",
 				thinkingEnabled: true,
@@ -861,7 +879,10 @@ describe("Anthropic request fingerprint alignment", () => {
 		// instead of dropped on the floor (#3288).
 		await streamAnthropic(
 			ANTHROPIC_MODEL,
-			{ systemPrompt: ["Stay concise."], messages: [{ role: "user", content: "Hi", timestamp: Date.now() }] },
+			toProviderContext(
+				{ systemPrompt: ["Stay concise."], messages: [{ role: "user", content: "Hi", timestamp: Date.now() }] },
+				ANTHROPIC_MODEL,
+			),
 			{ apiKey: "sk-ant-api-test", thinkingEnabled: true, fetch: fetchMock },
 		).result();
 
@@ -870,7 +891,10 @@ describe("Anthropic request fingerprint alignment", () => {
 		capturedBeta = undefined;
 		await streamAnthropic(
 			ANTHROPIC_MODEL,
-			{ systemPrompt: ["Stay concise."], messages: [{ role: "user", content: "Hi", timestamp: Date.now() }] },
+			toProviderContext(
+				{ systemPrompt: ["Stay concise."], messages: [{ role: "user", content: "Hi", timestamp: Date.now() }] },
+				ANTHROPIC_MODEL,
+			),
 			{ apiKey: "sk-ant-api-test", thinkingEnabled: false, fetch: fetchMock },
 		).result();
 
@@ -1377,10 +1401,13 @@ describe("Anthropic request fingerprint alignment", () => {
 
 		streamAnthropic(
 			ANTHROPIC_MODEL,
-			{
-				systemPrompt: ["Stay concise."],
-				messages: [{ role: "user", content: "Hi", timestamp: Date.now() }],
-			},
+			toProviderContext(
+				{
+					systemPrompt: ["Stay concise."],
+					messages: [{ role: "user", content: "Hi", timestamp: Date.now() }],
+				},
+				ANTHROPIC_MODEL,
+			),
 			{
 				apiKey: "sk-ant-oat-test",
 				isOAuth: true,
@@ -1418,10 +1445,13 @@ describe("Anthropic request fingerprint alignment", () => {
 
 		streamAnthropic(
 			ANTHROPIC_MODEL,
-			{
-				systemPrompt: ["Stay concise."],
-				messages: [{ role: "user", content: "Hi", timestamp: Date.now() }],
-			},
+			toProviderContext(
+				{
+					systemPrompt: ["Stay concise."],
+					messages: [{ role: "user", content: "Hi", timestamp: Date.now() }],
+				},
+				ANTHROPIC_MODEL,
+			),
 			{
 				apiKey: "sk-ant-oat-test",
 				isOAuth: true,
@@ -3232,11 +3262,14 @@ describe("cch attestation", () => {
 
 		streamAnthropic(
 			ANTHROPIC_MODEL,
-			{
-				systemPrompt: ["Be helpful."],
-				// Above the gzip floor, so the official-API request is compressed.
-				messages: [{ role: "user", content: "hello ".repeat(500), timestamp: Date.now() }],
-			},
+			toProviderContext(
+				{
+					systemPrompt: ["Be helpful."],
+					// Above the gzip floor, so the official-API request is compressed.
+					messages: [{ role: "user", content: "hello ".repeat(500), timestamp: Date.now() }],
+				},
+				ANTHROPIC_MODEL,
+			),
 			{ apiKey: "sk-ant-oat-test", isOAuth: true, signal: controller.signal, fetch: fakeFetch },
 		);
 

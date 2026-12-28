@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { renderDemotedThinking } from "@oh-my-pi/pi-ai/dialect";
 import { streamGoogle } from "@oh-my-pi/pi-ai/providers/google";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
@@ -24,7 +25,7 @@ async function captureGooglePayload(
 	const fetchMock: FetchImpl = async () =>
 		new Response("", { status: 200, headers: { "content-type": "text/event-stream" } });
 
-	await streamGoogle(model, context, {
+	await streamGoogle(model, toProviderContext(context, model), {
 		apiKey: "test-key",
 		onPayload: payload => {
 			captured = payload as { config: { systemInstruction?: unknown }; contents: unknown[] };
@@ -138,7 +139,7 @@ describe("Google provider system prompts", () => {
 			});
 		const reply = await streamGoogle(
 			model,
-			{ messages: [{ role: "user", content: "hi", timestamp: 1 }] },
+			toProviderContext({ messages: [{ role: "user", content: "hi", timestamp: 1 }] }, model),
 			{
 				apiKey: "test-key",
 				fetch: sse,

@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import { DEFAULT_SHAKE_CONFIG } from "@oh-my-pi/pi-agent-core/compaction";
+import { toProviderContext } from "@oh-my-pi/pi-ai";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { createOpenAIResponsesHistoryPayload } from "@oh-my-pi/pi-ai/utils";
@@ -354,7 +355,7 @@ describe("AgentSession Responses request-body timeout recovery", () => {
 			const activeModel = harness.session.agent.state.model as Model<"openai-responses">;
 			await streamOpenAIResponses(
 				activeModel,
-				{ messages: messages as Context["messages"] },
+				toProviderContext({ messages: messages as Context["messages"] }, activeModel),
 				{
 					apiKey: "local-test-key",
 					providerSessionState: harness.session.providerSessionState,

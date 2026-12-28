@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { streamGoogle } from "@oh-my-pi/pi-ai/providers/google";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
@@ -29,7 +30,10 @@ const context: Context = { messages: [{ role: "user", content: "hi", timestamp: 
 async function failedTurn(status: number, body: unknown) {
 	const fetchImpl: FetchImpl = async () =>
 		new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
-	const result = await streamGoogle(model, context, { apiKey: "k", fetch: fetchImpl }).result();
+	const result = await streamGoogle(model, toProviderContext(context, model), {
+		apiKey: "k",
+		fetch: fetchImpl,
+	}).result();
 	const errorMessage = result.errorMessage ?? "";
 	return { errorMessage, error: new AIError.ProviderHttpError(errorMessage, result.errorStatus ?? status) };
 }

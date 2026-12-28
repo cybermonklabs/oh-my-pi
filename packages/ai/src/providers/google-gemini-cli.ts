@@ -24,6 +24,7 @@ import type {
 	AssistantMessage,
 	Context,
 	Model,
+	ProviderContext,
 	ProviderSessionState,
 	StreamFunction,
 	StreamOptions,
@@ -60,6 +61,7 @@ import {
 	retainThoughtSignature,
 	startTextOrThinkingBlock,
 } from "./google-shared";
+import { providerRequestContext } from "../provider-context";
 
 /**
  * Thinking level for Gemini 3 models. Re-exported from `google-shared` so existing
@@ -487,9 +489,10 @@ interface CloudCodeAssistResponseChunk {
 
 export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
 	model: Model<"google-gemini-cli">,
-	context: Context,
+	providerContext: ProviderContext,
 	options?: GoogleGeminiCliOptions,
 ): AssistantMessageEventStream => {
+	const context = providerRequestContext(providerContext, model);
 	const stream = new AssistantMessageEventStream();
 
 	(async () => {

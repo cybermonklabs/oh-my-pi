@@ -28,6 +28,7 @@ import type {
 	Context,
 	FetchImpl,
 	Model,
+	ProviderContext,
 	StopReason,
 	StreamFunction,
 	StreamOptions,
@@ -63,6 +64,7 @@ import { parseAnthropicInputTransformations, THINKING_BINDING_CONTROLS_BETA } fr
 import { fitBedrockAnthropicPayload } from "./bedrock-anthropic";
 import { isBedrockRequestMetadataValue } from "./bedrock-request-metadata";
 import { transformMessages } from "./transform-messages";
+import { providerRequestContext } from "../provider-context";
 
 /**
  * Headers SigV4 generates for itself. A caller cannot be allowed to supply these:
@@ -788,9 +790,10 @@ function createBedrockAnthropicCompactionClient(
 
 export const streamBedrock: StreamFunction<"bedrock-converse-stream"> = (
 	model: Model<"bedrock-converse-stream">,
-	context: Context,
+	providerContext: ProviderContext,
 	options: BedrockOptions,
 ): AssistantMessageEventStream => {
+	const context = providerRequestContext(providerContext, model);
 	if (options.anthropicCompaction !== undefined && supportsBedrockConverseCompaction(model)) {
 		let requestLocation: { region: string; base: URL } | undefined;
 		const getRequestLocation = (): { region: string; base: URL } => {

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import * as BedrockProvider from "@oh-my-pi/pi-ai/providers/amazon-bedrock";
 import { setBedrockProviderModule, streamBedrock } from "@oh-my-pi/pi-ai/providers/register-builtins";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { AssistantMessage, Context, Model } from "@oh-my-pi/pi-ai/types";
 import type { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -76,7 +77,8 @@ describe("register-builtins lazy streams", () => {
 			streamBedrock: () => source,
 		});
 
-		const stream = streamBedrock(createModel(), baseContext, {});
+		const requestModel = createModel();
+		const stream = streamBedrock(requestModel, toProviderContext(baseContext, requestModel), {});
 		const result = await Promise.race([stream.result(), Bun.sleep(100).then(() => "timeout" as const)]);
 
 		expect(result).not.toBe("timeout");
@@ -99,7 +101,8 @@ describe("register-builtins lazy streams", () => {
 			streamBedrock: () => source,
 		});
 
-		const stream = streamBedrock(createModel(), baseContext, {});
+		const requestModel = createModel();
+		const stream = streamBedrock(requestModel, toProviderContext(baseContext, requestModel), {});
 		const result = await Promise.race([stream.result(), Bun.sleep(100).then(() => "timeout" as const)]);
 
 		expect(result).not.toBe("timeout");
@@ -135,7 +138,10 @@ describe("register-builtins lazy streams", () => {
 			},
 		});
 
-		const stream = streamBedrock(createModel(), baseContext, { streamIdleTimeoutMs: 10 });
+		const requestModel = createModel();
+		const stream = streamBedrock(requestModel, toProviderContext(baseContext, requestModel), {
+			streamIdleTimeoutMs: 10,
+		});
 		const result = await Promise.race([stream.result(), Bun.sleep(500).then(() => "timeout" as const)]);
 
 		expect(result).not.toBe("timeout");
@@ -182,7 +188,7 @@ describe("register-builtins lazy streams", () => {
 		// default because model.compat was ignored on this path).
 		const model = createModel({ reasoning: true, compat: { streamIdleTimeoutMs: 20 } });
 		expect(model.compat.streamIdleTimeoutMs).toBe(20);
-		const stream = streamBedrock(model, baseContext, {});
+		const stream = streamBedrock(model, toProviderContext(baseContext, model), {});
 		// Real-clock race guard (matching this file's other lazy-stream tests):
 		// the lazy watchdog runs on the platform clock, so fake timers cannot
 		// drive it; the 20ms compat deadline settles the result long before the
@@ -237,7 +243,7 @@ describe("register-builtins lazy streams", () => {
 			// First-event watchdog stays out of this case's scope (mirrors the
 			// direct-Anthropic 0-disable test): fake-timer advancement could
 			// otherwise outrun the microtask that consumes the first event.
-			const resultPromise = streamBedrock(model, baseContext, {
+			const resultPromise = streamBedrock(model, toProviderContext(baseContext, model), {
 				signal: abortController.signal,
 				streamFirstEventTimeoutMs: 0,
 			}).result();
@@ -298,7 +304,8 @@ describe("register-builtins lazy streams", () => {
 			},
 		});
 
-		const stream = streamBedrock(createModel(), baseContext, {
+		const requestModel = createModel();
+		const stream = streamBedrock(requestModel, toProviderContext(baseContext, requestModel), {
 			signal: abortController.signal,
 			streamIdleTimeoutMs: 500,
 		});

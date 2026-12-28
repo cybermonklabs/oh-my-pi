@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -51,7 +52,7 @@ async function capturePayload(
 		},
 		{ preconnect: fetch.preconnect },
 	);
-	await streamOpenAICompletions(model, testContext, {
+	await streamOpenAICompletions(model, toProviderContext(testContext, model), {
 		apiKey: "test-key",
 		fetch: fetchMock,
 		disableReasoning: options.disableReasoning,

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import { scheduler } from "node:timers/promises";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { streamOllama } from "@oh-my-pi/pi-ai/providers/ollama";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, Model } from "@oh-my-pi/pi-ai/types";
 import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -35,7 +36,7 @@ describe("Ollama malformed tool-call JSON errors", () => {
 	afterEach(() => vi.restoreAllMocks());
 	it.each([true, false])("refuses truncated arguments with done=%s", async done => {
 		const raw = '{"path":"repaired.txt","content":"hello';
-		const result = await streamOllama(model, context, {
+		const result = await streamOllama(model, toProviderContext(context, model), {
 			apiKey: "ollama",
 			fetch: async () =>
 				new Response(
@@ -63,7 +64,7 @@ describe("Ollama malformed tool-call JSON errors", () => {
 			return new Response(llamaToolParseFailure, { status: 500 });
 		};
 
-		const result = await streamOllama(model, context, {
+		const result = await streamOllama(model, toProviderContext(context, model), {
 			apiKey: "ollama",
 			fetch: fetchMock,
 		}).result();
@@ -79,7 +80,7 @@ describe("Ollama malformed tool-call JSON errors", () => {
 		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
 		const fetchMock = async () => new Response(llamaToolParseFailure, { status: 500 });
 
-		const result = await streamOllama(model, context, {
+		const result = await streamOllama(model, toProviderContext(context, model), {
 			apiKey: "ollama",
 			fetch: fetchMock,
 		}).result();

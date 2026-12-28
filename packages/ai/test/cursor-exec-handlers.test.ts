@@ -12,6 +12,7 @@ import {
 	type ToolCallState,
 } from "@oh-my-pi/pi-ai/providers/cursor";
 import { streamCursor as lazyStreamCursor, setCursorProviderModule } from "@oh-my-pi/pi-ai/providers/register-builtins";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { AssistantMessage, Context, CursorExecHandlers, Model, ToolResultMessage } from "@oh-my-pi/pi-ai/types";
 import { kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
@@ -97,7 +98,7 @@ function cursorAssistant(
 
 function captureCursorPayload(context: Context, model: Model<"cursor-agent"> = cursorModel): Promise<AgentRunRequest> {
 	const { promise, resolve, reject } = Promise.withResolvers<AgentRunRequest>();
-	streamCursor(model, context, {
+	streamCursor(model, toProviderContext(context, model), {
 		apiKey: "test-token",
 		onPayload: payload => {
 			if (isAgentRunRequest(payload)) {
@@ -1952,7 +1953,10 @@ describe("Cursor exec local-work tracking (issue #4593)", () => {
 			},
 		});
 
-		const stream = lazyStreamCursor(cursorModel, { messages: [] }, { apiKey: "test", streamIdleTimeoutMs: 5 });
+		const stream = lazyStreamCursor(cursorModel, toProviderContext({ messages: [] }, cursorModel), {
+			apiKey: "test",
+			streamIdleTimeoutMs: 5,
+		});
 		const result = await stream.result();
 
 		expect(providerSignal?.aborted).toBe(false);
@@ -1984,7 +1988,10 @@ describe("Cursor exec local-work tracking (issue #4593)", () => {
 			},
 		});
 
-		const stream = lazyStreamCursor(cursorModel, { messages: [] }, { apiKey: "test", streamIdleTimeoutMs: 10 });
+		const stream = lazyStreamCursor(cursorModel, toProviderContext({ messages: [] }, cursorModel), {
+			apiKey: "test",
+			streamIdleTimeoutMs: 10,
+		});
 		const result = await stream.result();
 
 		expect(providerSignal?.aborted).toBe(true);

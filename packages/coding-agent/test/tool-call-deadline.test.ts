@@ -6,10 +6,10 @@ import type { AgentTool, AgentToolContext, ToolCallContext } from "@oh-my-pi/pi-
 import { ToolCallDeadline } from "@oh-my-pi/pi-agent-core/tool-deadline";
 import {
 	type Api,
-	type Context,
 	clearCustomApis,
 	type Model,
 	type ModelSpec,
+	type ProviderContext,
 	registerCustomApi,
 } from "@oh-my-pi/pi-ai";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
@@ -79,7 +79,7 @@ async function runnerWith(factories: ExtensionFactory[], ui?: Pick<ExtensionUICo
  */
 async function bashCallSession(tempDir: TempDir, extensions: ExtensionFactory[]) {
 	const api = "test-tool-call-deadline";
-	const contexts: Context[] = [];
+	const contexts: ProviderContext[] = [];
 	registerCustomApi(api, (_model, context) => {
 		contexts.push(context);
 		const stream = new AssistantMessageEventStream();

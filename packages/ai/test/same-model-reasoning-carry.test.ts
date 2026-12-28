@@ -15,7 +15,7 @@ import { gunzipSync } from "node:zlib";
 import { streamDevin } from "@oh-my-pi/pi-ai/providers/devin";
 import { convertMessages } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
-import { stream } from "@oh-my-pi/pi-ai/stream";
+import { stream, toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Api, AssistantMessage, Message, Model, ModelSpec } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import {
@@ -104,18 +104,14 @@ async function responsesAssistantItems(
 	controller.abort();
 	// OpenRouter's default wire is the Responses transport.
 	const responsesModel = model as unknown as Model<"openai-responses">;
-	streamOpenAIResponses(
-		responsesModel,
-		{ messages },
-		{
-			apiKey: "test-key",
-			signal: controller.signal,
-			providerSessionState: new Map(),
-			reasoning: "low",
-			...options,
-			onPayload: payload => resolve(payload),
-		},
-	);
+	streamOpenAIResponses(responsesModel, toProviderContext({ messages }, responsesModel), {
+		apiKey: "test-key",
+		signal: controller.signal,
+		providerSessionState: new Map(),
+		reasoning: "low",
+		...options,
+		onPayload: payload => resolve(payload),
+	});
 	const payload = await promise;
 	const input = payload && typeof payload === "object" && "input" in payload ? payload.input : undefined;
 	if (!Array.isArray(input)) throw new Error("Responses input missing");
@@ -136,7 +132,7 @@ async function devinRequest(model: Model<"devin-agent">, messages: Message[]) {
 		requestPayload = new Uint8Array(init?.body as ArrayBuffer);
 		return new Response(new Uint8Array());
 	}) as typeof fetch;
-	await streamDevin(model, { messages }, { apiKey: "token", fetch: fetchImpl }).result();
+	await streamDevin(model, toProviderContext({ messages }, model), { apiKey: "token", fetch: fetchImpl }).result();
 	if (!requestPayload) throw new Error("Devin chat request was not captured");
 	const view = new DataView(requestPayload.buffer, requestPayload.byteOffset, requestPayload.byteLength);
 	// Connect envelope: flag byte (bit 0 = gzip; small bodies go uncompressed), u32 length, message.
@@ -495,9 +491,10 @@ describe("chat-completions and Devin parsers confirm their reasoning as the trac
 		const body = new Uint8Array([...frame({ deltaThinking: TRACE }), ...frame({ deltaText: "Patched." })]);
 		const fetchImpl = (async (input: string | URL | Request) =>
 			new Response(String(input).includes("GetUserJwt") ? authPayload : body)) as typeof fetch;
+		const requestModel = target("devin-agent", "devin", "kimi-k3");
 		const prior = await streamDevin(
-			target("devin-agent", "devin", "kimi-k3"),
-			{ messages: [{ role: "user", content: "fix the bug", timestamp: 0 }] },
+			requestModel,
+			toProviderContext({ messages: [{ role: "user", content: "fix the bug", timestamp: 0 }] }, requestModel),
 			{ apiKey: "token", fetch: fetchImpl },
 		).result();
 

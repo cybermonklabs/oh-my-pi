@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 
@@ -41,7 +42,7 @@ describe("openai-completions upstream provider capture", () => {
 				]),
 			);
 
-		const result = await streamOpenAICompletions(model, baseContext(), {
+		const result = await streamOpenAICompletions(model, toProviderContext(baseContext(), model), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 		}).result();
@@ -63,7 +64,7 @@ describe("openai-completions upstream provider capture", () => {
 				]),
 			);
 
-		const result = await streamOpenAICompletions(model, baseContext(), {
+		const result = await streamOpenAICompletions(model, toProviderContext(baseContext(), model), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 		}).result();

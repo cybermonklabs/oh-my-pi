@@ -9,7 +9,15 @@ import { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { addModelCallGuard } from "@oh-my-pi/pi-ai/model-call-guard";
 import { createMockModel, type MockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
-import type { Api, AssistantMessage, Context, FetchImpl, Model, ModelSpec } from "@oh-my-pi/pi-ai/types";
+import type {
+	Api,
+	AssistantMessage,
+	Context,
+	FetchImpl,
+	Model,
+	ModelSpec,
+	ProviderContext,
+} from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
@@ -174,7 +182,7 @@ describe("the context an api receives from pi-ai's entry points", () => {
 	const API = "test-held-reply-entry" as Api;
 	const SOURCE = "test/held-reply-entry";
 	const model = { api: API, provider: "held-entry", id: "held-entry-model" } as Model<Api>;
-	let received: Context[] = [];
+	let received: ProviderContext[] = [];
 
 	beforeAll(() => {
 		registerCustomApi(

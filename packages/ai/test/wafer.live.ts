@@ -9,6 +9,7 @@
  */
 
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 
@@ -41,7 +42,11 @@ const context: Context = {
 	messages: [{ role: "user", content: "Say hi.", timestamp: Date.now() }],
 };
 
-const stream = streamOpenAICompletions(model as Model<"openai-completions">, context, { apiKey, fetch: fetchImpl });
+const stream = streamOpenAICompletions(
+	model as Model<"openai-completions">,
+	toProviderContext(context, model as Model<"openai-completions">),
+	{ apiKey, fetch: fetchImpl },
+);
 let text = "";
 let stopReason: string | undefined;
 let cost = 0;

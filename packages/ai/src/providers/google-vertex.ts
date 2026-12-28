@@ -1,7 +1,7 @@
 import { resolveVertexEndpointHost } from "@oh-my-pi/pi-catalog/hosts";
 import { $env } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
-import type { Context, FetchImpl, Model, StreamFunction } from "../types";
+import type { FetchImpl, Model, ProviderContext, StreamFunction } from "../types";
 import type { AssistantMessageEventStream } from "../utils/event-stream";
 import { fetchAuthorizedAtWire, type WireAuthorization, withoutDispatchHold } from "../utils/transport-fetch";
 import { getVertexAccessToken } from "./google-auth";
@@ -11,6 +11,7 @@ import {
 	type GoogleSharedStreamOptions,
 	streamGoogleGenAI,
 } from "./google-shared";
+import { providerRequestContext } from "../provider-context";
 
 export interface GoogleVertexOptions extends GoogleSharedStreamOptions {
 	project?: string;
@@ -21,9 +22,10 @@ const API_VERSION = "v1";
 
 export const streamGoogleVertex: StreamFunction<"google-vertex"> = (
 	model: Model<"google-vertex">,
-	context: Context,
+	providerContext: ProviderContext,
 	options?: GoogleVertexOptions,
 ): AssistantMessageEventStream => {
+	const context = providerRequestContext(providerContext, model);
 	return streamGoogleGenAI({
 		model,
 		options,

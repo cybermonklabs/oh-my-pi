@@ -241,6 +241,7 @@ import {
 	anthropicWireToolFields,
 } from "./anthropic-tool-schema";
 import { ANTHROPIC_FALLBACK_FLAGS, type AnthropicFallback, reportProviderFallback } from "./provider-fallbacks";
+import { providerRequestContext } from "../provider-context";
 
 export {
 	applyClaudeToolPrefix,
@@ -4123,10 +4124,12 @@ const streamAnthropicOnce = (
  * Public entry: retry benign empty completions before they reach the agent
  * loop. The inner attempt owns Anthropic provider-failure retries.
  */
-export const streamAnthropic: StreamFunction<"anthropic-messages"> = (model, context, options) =>
-	withReplaySafeStreamRetry(withoutDisabledExperimentalBetas(model), context, options, streamAnthropicOnce, {
+export const streamAnthropic: StreamFunction<"anthropic-messages"> = (model, providerContext, options) => {
+	const context = providerRequestContext(providerContext, model);
+	return withReplaySafeStreamRetry(withoutDisabledExperimentalBetas(model), context, options, streamAnthropicOnce, {
 		retryEmptyCompletion: true,
 	});
+};
 
 /**
  * Whether a request body carries a field the kill switch withholds. A frozen

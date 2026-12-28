@@ -4,6 +4,7 @@ import {
 	buildResponsesInput,
 	hoistInterleavedResponsesToolBatchMessages,
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { AssistantMessage, Context, ToolResultMessage } from "@oh-my-pi/pi-ai/types";
 import { createOpenAIResponsesHistoryPayload } from "@oh-my-pi/pi-ai/utils";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -84,7 +85,7 @@ it("pairs a call missing from a native snapshot before sending its result (#1147
 
 	const items = buildResponsesInput({
 		model,
-		context,
+		context: toProviderContext(context, model),
 		strictResponsesPairing: false,
 		supportsImageDetailOriginal: false,
 		repairOrphanOutputs: true,

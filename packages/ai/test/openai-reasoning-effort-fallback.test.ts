@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { streamAzureOpenAIResponses } from "@oh-my-pi/pi-ai/providers/azure-openai-responses";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, FetchImpl, Model, ProviderSessionState } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -369,7 +370,8 @@ describe("OpenAI reasoning effort fallback retry", () => {
 			{ preconnect: fetch.preconnect },
 		);
 
-		const result = await streamOpenAICompletions(createCompletionsModel(), testContext, {
+		const requestModel = createCompletionsModel();
+		const result = await streamOpenAICompletions(requestModel, toProviderContext(testContext, requestModel), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 			reasoning: "xhigh",
@@ -390,7 +392,8 @@ describe("OpenAI reasoning effort fallback retry", () => {
 			{ preconnect: fetch.preconnect },
 		);
 
-		const result = await streamOpenAICompletions(createCompletionsModel(), testContext, {
+		const requestModel = createCompletionsModel();
+		const result = await streamOpenAICompletions(requestModel, toProviderContext(testContext, requestModel), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 			reasoning: "xhigh",
@@ -413,7 +416,7 @@ describe("OpenAI reasoning effort fallback retry", () => {
 		const providerSessionState = new Map<string, ProviderSessionState>();
 		const model = createAzureAstraCompletionsModel();
 
-		const first = await streamOpenAICompletions(model, testContext, {
+		const first = await streamOpenAICompletions(model, toProviderContext(testContext, model), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 			reasoning: "max",
@@ -423,16 +426,19 @@ describe("OpenAI reasoning effort fallback retry", () => {
 
 		const second = await streamOpenAICompletions(
 			model,
-			{
-				messages: testContext.messages,
-				tools: [
-					{
-						name: "read",
-						description: "Read a file",
-						parameters: { type: "object", properties: {} },
-					},
-				],
-			},
+			toProviderContext(
+				{
+					messages: testContext.messages,
+					tools: [
+						{
+							name: "read",
+							description: "Read a file",
+							parameters: { type: "object", properties: {} },
+						},
+					],
+				},
+				model,
+			),
 			{
 				apiKey: "test-key",
 				fetch: fetchMock,
@@ -460,7 +466,8 @@ describe("OpenAI reasoning effort fallback retry", () => {
 		);
 		const providerSessionState = new Map<string, ProviderSessionState>();
 
-		const result = await streamOpenAIResponses(createResponsesModel(), testContext, {
+		const requestModel = createResponsesModel();
+		const result = await streamOpenAIResponses(requestModel, toProviderContext(testContext, requestModel), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 			reasoning: "xhigh",
@@ -489,7 +496,8 @@ describe("OpenAI reasoning effort fallback retry", () => {
 			{ preconnect: fetch.preconnect },
 		);
 
-		const result = await streamOpenAIResponses(createMaxLadderResponsesModel(), testContext, {
+		const requestModel = createMaxLadderResponsesModel();
+		const result = await streamOpenAIResponses(requestModel, toProviderContext(testContext, requestModel), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 			reasoning: "max",
@@ -510,7 +518,8 @@ describe("OpenAI reasoning effort fallback retry", () => {
 			{ preconnect: fetch.preconnect },
 		);
 
-		const result = await streamOpenAIResponses(createResponsesModel(), testContext, {
+		const requestModel = createResponsesModel();
+		const result = await streamOpenAIResponses(requestModel, toProviderContext(testContext, requestModel), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 			reasoning: "medium",
@@ -536,7 +545,8 @@ describe("OpenAI reasoning effort fallback retry", () => {
 			{ preconnect: fetch.preconnect },
 		);
 
-		const result = await streamAzureOpenAIResponses(createAzureResponsesModel(), testContext, {
+		const requestModel = createAzureResponsesModel();
+		const result = await streamAzureOpenAIResponses(requestModel, toProviderContext(testContext, requestModel), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 			azureBaseUrl: "https://azure.example.test/openai/v1",
@@ -559,7 +569,8 @@ describe("OpenAI reasoning effort fallback retry", () => {
 			{ preconnect: fetch.preconnect },
 		);
 
-		const result = await streamOpenAIResponses(createMaxLadderResponsesModel(), testContext, {
+		const requestModel = createMaxLadderResponsesModel();
+		const result = await streamOpenAIResponses(requestModel, toProviderContext(testContext, requestModel), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 			reasoning: "high",
@@ -583,7 +594,8 @@ describe("OpenAI reasoning effort fallback retry", () => {
 			{ preconnect: fetch.preconnect },
 		);
 
-		const result = await streamOpenAIResponses(createMaxLadderResponsesModel(), testContext, {
+		const requestModel = createMaxLadderResponsesModel();
+		const result = await streamOpenAIResponses(requestModel, toProviderContext(testContext, requestModel), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 			reasoning: "high",
@@ -608,7 +620,8 @@ describe("OpenAI reasoning effort fallback retry", () => {
 			{ preconnect: fetch.preconnect },
 		);
 
-		const result = await streamOpenAIResponses(createMaxLadderResponsesModel(), testContext, {
+		const requestModel = createMaxLadderResponsesModel();
+		const result = await streamOpenAIResponses(requestModel, toProviderContext(testContext, requestModel), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 			reasoning: "high",
@@ -634,7 +647,8 @@ describe("OpenAI reasoning effort fallback retry", () => {
 			{ preconnect: fetch.preconnect },
 		);
 
-		const off = await streamOpenAIResponses(createMaxLadderResponsesModel(), testContext, {
+		const requestModel = createMaxLadderResponsesModel();
+		const off = await streamOpenAIResponses(requestModel, toProviderContext(testContext, requestModel), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 			reasoning: "high",
@@ -643,7 +657,8 @@ describe("OpenAI reasoning effort fallback retry", () => {
 		}).result();
 		expect(off.stopReason).toBe("stop");
 
-		const normal = await streamOpenAIResponses(createMaxLadderResponsesModel(), testContext, {
+		const requestModel2 = createMaxLadderResponsesModel();
+		const normal = await streamOpenAIResponses(requestModel2, toProviderContext(testContext, requestModel2), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 			reasoning: "high",
@@ -677,7 +692,8 @@ describe("OpenAI reasoning effort fallback retry", () => {
 			{ preconnect: fetch.preconnect },
 		);
 
-		const disabled = await streamOpenAICompletions(createNoneEffortCompletionsModel(), testContext, {
+		const requestModel = createNoneEffortCompletionsModel();
+		const disabled = await streamOpenAICompletions(requestModel, toProviderContext(testContext, requestModel), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 			reasoning: "high",
@@ -686,7 +702,8 @@ describe("OpenAI reasoning effort fallback retry", () => {
 		}).result();
 		expect(disabled.stopReason).toBe("stop");
 
-		const enabled = await streamOpenAICompletions(createNoneEffortCompletionsModel(), testContext, {
+		const requestModel2 = createNoneEffortCompletionsModel();
+		const enabled = await streamOpenAICompletions(requestModel2, toProviderContext(testContext, requestModel2), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 			reasoning: "high",
@@ -708,7 +725,8 @@ describe("OpenAI reasoning effort fallback retry", () => {
 			{ preconnect: fetch.preconnect },
 		);
 
-		const result = await streamOpenAIResponses(createMaxLadderResponsesModel(), testContext, {
+		const requestModel = createMaxLadderResponsesModel();
+		const result = await streamOpenAIResponses(requestModel, toProviderContext(testContext, requestModel), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 			reasoning: "high",
@@ -730,7 +748,8 @@ describe("OpenAI reasoning effort fallback retry", () => {
 			{ preconnect: fetch.preconnect },
 		);
 
-		const result = await streamOpenAIResponses(createMaxLadderResponsesModel(), testContext, {
+		const requestModel = createMaxLadderResponsesModel();
+		const result = await streamOpenAIResponses(requestModel, toProviderContext(testContext, requestModel), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 			reasoning: "xhigh",
@@ -750,7 +769,8 @@ describe("OpenAI reasoning effort fallback retry", () => {
 			{ preconnect: fetch.preconnect },
 		);
 
-		const result = await streamOpenAIResponses(createResponsesModel(), testContext, {
+		const requestModel = createResponsesModel();
+		const result = await streamOpenAIResponses(requestModel, toProviderContext(testContext, requestModel), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 			reasoning: "xhigh",
@@ -775,7 +795,7 @@ describe("OpenAI reasoning effort fallback retry", () => {
 		const providerSessionState = new Map<string, ProviderSessionState>();
 		const model = createLocalQwenModel("llama.cpp", "http://127.0.0.1:8080/v1");
 
-		const first = await streamOpenAICompletions(model, testContext, {
+		const first = await streamOpenAICompletions(model, toProviderContext(testContext, model), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 			reasoning: "medium",
@@ -792,7 +812,7 @@ describe("OpenAI reasoning effort fallback retry", () => {
 		expect(bodies[1]!.chat_template_kwargs).toEqual({ preserve_thinking: true });
 
 		// Remembered per session: the next request pre-strips without a 400.
-		const second = await streamOpenAICompletions(model, testContext, {
+		const second = await streamOpenAICompletions(model, toProviderContext(testContext, model), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 			reasoning: "medium",
@@ -816,7 +836,7 @@ describe("OpenAI reasoning effort fallback retry", () => {
 		);
 		const model = createLocalQwenModel("vllm", "http://127.0.0.1:8000/v1");
 
-		const result = await streamOpenAICompletions(model, testContext, {
+		const result = await streamOpenAICompletions(model, toProviderContext(testContext, model), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 			reasoning: "medium",
@@ -847,7 +867,7 @@ describe("OpenAI reasoning effort fallback retry", () => {
 		);
 		const model = createLocalQwenModel("llama.cpp", "http://127.0.0.1:8080/v1");
 
-		const result = await streamOpenAICompletions(model, testContext, {
+		const result = await streamOpenAICompletions(model, toProviderContext(testContext, model), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 			reasoning: "xhigh",

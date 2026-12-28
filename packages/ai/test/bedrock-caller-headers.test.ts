@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { streamBedrock } from "@oh-my-pi/pi-ai/providers/amazon-bedrock";
-import { streamSimple } from "@oh-my-pi/pi-ai/stream";
+import { streamSimple, toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Model } from "@oh-my-pi/pi-ai/types";
 import { USER_AGENT } from "@oh-my-pi/pi-utils";
 import {
@@ -27,7 +27,8 @@ describe("Bedrock caller headers", () => {
 	it("forwards caller headers but never lets them supply SigV4's own", async () => {
 		const seen: { headers?: Record<string, string> } = {};
 		await withSkippedBedrockAuth(async () => {
-			const stream = streamBedrock(model(), context, {
+			const requestModel = model();
+			const stream = streamBedrock(requestModel, toProviderContext(context, requestModel), {
 				region: "us-east-1",
 				fetch: capturingBedrockFetch(seen),
 				headers: {
@@ -60,7 +61,8 @@ describe("Bedrock caller headers", () => {
 	it("does not leave a differently cased duplicate of a header it sets itself", async () => {
 		const seen: { headers?: Record<string, string> } = {};
 		await withSkippedBedrockAuth(async () => {
-			const stream = streamBedrock(model(), context, {
+			const requestModel = model();
+			const stream = streamBedrock(requestModel, toProviderContext(context, requestModel), {
 				region: "us-east-1",
 				fetch: capturingBedrockFetch(seen),
 				headers: {
@@ -92,7 +94,11 @@ describe("amazon-bedrock user-agent default", () => {
 	it("defaults user-agent to the shared omp UA when no headers are set", async () => {
 		const seen: { headers?: Record<string, string> } = {};
 		await withSkippedBedrockAuth(async () => {
-			const stream = streamBedrock(model(), context, { region: "us-east-1", fetch: capturingBedrockFetch(seen) });
+			const requestModel = model();
+			const stream = streamBedrock(requestModel, toProviderContext(context, requestModel), {
+				region: "us-east-1",
+				fetch: capturingBedrockFetch(seen),
+			});
 			await stream.result();
 		});
 
@@ -105,7 +111,7 @@ describe("amazon-bedrock user-agent default", () => {
 		const seen: { headers?: Record<string, string> } = {};
 		const modelWithHeaders = bedrockTestModel({ headers: { "User-Agent": "from-model", "X-Model": "m" } });
 		await withSkippedBedrockAuth(async () => {
-			const stream = streamBedrock(modelWithHeaders, context, {
+			const stream = streamBedrock(modelWithHeaders, toProviderContext(context, modelWithHeaders), {
 				region: "us-east-1",
 				fetch: capturingBedrockFetch(seen),
 				headers: { "user-agent": "from-caller" },
@@ -126,7 +132,7 @@ describe("amazon-bedrock user-agent default", () => {
 			headers: { Host: "evil.example.com", "Content-Type": "text/plain" },
 		});
 		await withSkippedBedrockAuth(async () => {
-			const stream = streamBedrock(modelWithHeaders, context, {
+			const stream = streamBedrock(modelWithHeaders, toProviderContext(context, modelWithHeaders), {
 				region: "us-east-1",
 				fetch: capturingBedrockFetch(seen),
 			});

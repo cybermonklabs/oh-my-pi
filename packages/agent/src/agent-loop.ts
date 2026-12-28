@@ -568,6 +568,16 @@ function carriesProviderOutput(message: AssistantMessage): boolean {
 	);
 }
 
+/**
+ * Starts the assistant turn `message` holds when it has no identity yet: it takes the `turnId` of `from` (the message
+ * of the same turn it replaces, such as the streaming partial a final message follows) or a new random id. The loop
+ * calls it where it takes a turn's message as its own, before any copy, so every copy keeps the id.
+ */
+export function startAssistantTurn(message: AssistantMessage, from?: AssistantMessage | null): AssistantMessage {
+	message.turnId ??= from?.turnId ?? crypto.randomUUID();
+	return message;
+}
+
 function snapshotAssistantMessage(message: AssistantMessage): AssistantMessage {
 	return {
 		...message,
@@ -962,6 +972,7 @@ function createGateStopMessage(model: Model, reason: string | undefined): Assist
 		stopReason: "aborted",
 		errorMessage: reason ?? "Stopped before model call",
 		timestamp: Date.now(),
+		turnId: crypto.randomUUID(),
 	};
 }
 
@@ -2504,7 +2515,7 @@ async function runLoopBody(
 					// repaired mark rides the snapshot (object spread), and the minted
 					// ids are already claimed at run scope.
 					ensureUniqueToolCallIds(message, toolCallIdsDispatchedUnder(currentContext));
-					message = snapshotAssistantMessage(message);
+					message = startAssistantTurn(snapshotAssistantMessage(message));
 					currentContext.messages.push(message);
 					stream.push({ type: "message_start", message: snapshotAssistantMessage(message) });
 					stream.push(
@@ -3520,7 +3531,7 @@ async function streamAssistantResponse(
 								throw new HarmonyLeakInterruption(detection, removed, recovered);
 							}
 						}
-						finalMessage = snapshotAssistantMessage(finalMessage);
+						finalMessage = startAssistantTurn(snapshotAssistantMessage(finalMessage), partialMessage);
 						// Unhealed DSML markup must not reach history, including reasoning
 						// and turns with a valid structured call. Only a failed text-only
 						// call needs the recovery nudge.
@@ -3648,7 +3659,7 @@ async function streamAssistantResponse(
 
 					switch (event.type) {
 						case "start":
-							partialMessage = event.partial;
+							partialMessage = startAssistantTurn(event.partial, partialMessage);
 							if (addedPartial) {
 								context.messages[context.messages.length - 1] = partialMessage;
 								completedToolCallIds.clear();
@@ -3743,7 +3754,7 @@ async function streamAssistantResponse(
 										);
 									}
 								}
-								partialMessage = event.partial;
+								partialMessage = startAssistantTurn(event.partial, partialMessage);
 								context.messages[context.messages.length - 1] = partialMessage;
 								config.onAssistantMessageEvent?.(partialMessage, event);
 								// Track which blocks are still streaming: open blocks are
@@ -3828,7 +3839,7 @@ async function streamAssistantResponse(
 				if (config.transformAssistantMessage) {
 					await config.transformAssistantMessage(trailing, requestSignal);
 				}
-				trailing = snapshotAssistantMessage(trailing);
+				trailing = startAssistantTurn(snapshotAssistantMessage(trailing), partialMessage);
 				const finalToolCallsCanDispatch =
 					!requestSignal?.aborted &&
 					(canDispatchFinalToolCalls?.(trailing) ??
@@ -4070,7 +4081,7 @@ function emitAbortedAssistantMessage(
 	if (toolCallAbortMessages) {
 		retained.toolCallAbortMessages = toolCallAbortMessages;
 	}
-	const abortedMessage = snapshotAssistantMessage(retained);
+	const abortedMessage = startAssistantTurn(snapshotAssistantMessage(retained));
 	if (addedPartial) {
 		context.messages[context.messages.length - 1] = abortedMessage;
 	} else {

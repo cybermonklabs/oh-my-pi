@@ -7,6 +7,7 @@ import type { Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { removeWithRetries } from "../../utils/src/temp";
+import { toProviderContext } from "../src/stream";
 import { withEnv } from "./helpers";
 
 const profileArn = "arn:aws:bedrock:us-east-2:1234567890:application-inference-profile/company-opus-48";
@@ -45,7 +46,7 @@ describe("Bedrock inference profile ARNs", () => {
 			{ preconnect: fetch.preconnect },
 		);
 
-		const result = await streamBedrock(profileModel, userContext(), {
+		const result = await streamBedrock(profileModel, toProviderContext(userContext(), profileModel), {
 			bearerToken: "test-token",
 			fetch: customFetch,
 			maxTokens: 16,
@@ -88,7 +89,7 @@ describe("Bedrock inference profile ARNs", () => {
 		controller.abort();
 		const { promise, resolve } = Promise.withResolvers<unknown>();
 
-		void streamBedrock(profileModel, context, {
+		void streamBedrock(profileModel, toProviderContext(context, profileModel), {
 			bearerToken: "test-token",
 			signal: controller.signal,
 			reasoning: Effort.High,
@@ -162,7 +163,7 @@ async function capturedRequestUrl(
 		},
 		{ preconnect: fetch.preconnect },
 	);
-	const result = await streamBedrock(model, userContext(), {
+	const result = await streamBedrock(model, toProviderContext(userContext(), model), {
 		bearerToken: "test-token",
 		fetch: customFetch,
 		maxTokens: 16,
@@ -378,7 +379,7 @@ describe("Bedrock error handling", () => {
 		["BigInt", 1n],
 		["circular object", circular],
 	])("surfaces a stream error when %s is thrown", async (_name, thrown) => {
-		const result = await streamBedrock(profileModel, userContext(), {
+		const result = await streamBedrock(profileModel, toProviderContext(userContext(), profileModel), {
 			bearerToken: "test-token",
 			maxTokens: 16,
 			onPayload: () => {

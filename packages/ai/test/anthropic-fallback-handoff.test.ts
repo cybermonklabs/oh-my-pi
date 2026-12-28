@@ -9,6 +9,7 @@ import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { encodeStream } from "@oh-my-pi/pi-ai/providers/anthropic-messages-server";
 import type { AnthropicOptions } from "@oh-my-pi/pi-ai/providers/anthropic";
 import type { MessageParam } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { AssistantMessageEvent, FetchImpl, Model, ToolResultMessage } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
@@ -115,7 +116,7 @@ const user = { role: "user", content: "Read a.txt", timestamp: 0 } as const;
 const fallbacks = [{ model: "claude-opus-4-8" }];
 
 async function collect(options: AnthropicOptions) {
-	const stream = streamAnthropic(model, { messages: [user] }, options);
+	const stream = streamAnthropic(model, toProviderContext({ messages: [user] }, model), options);
 	const events: AssistantMessageEvent[] = [];
 	for await (const event of stream) events.push(event);
 	return { events, message: await stream.result() };
@@ -178,7 +179,13 @@ describe("server-side fallback handoff", () => {
 	it("never forwards the declined call to a gateway client", async () => {
 		const { options } = scriptedAnthropic([servedTurnEvents]);
 		const sse = await new Response(
-			encodeStream(streamAnthropic(model, { messages: [user] }, { ...options, fallbacks }), "claude-fable-5"),
+			encodeStream(
+				streamAnthropic(model, toProviderContext({ messages: [user] }, model), {
+					...options,
+					fallbacks,
+				}),
+				"claude-fable-5",
+			),
 		).text();
 
 		expect(sse).toContain("toolu_served");
@@ -203,7 +210,11 @@ describe("server-side fallback handoff", () => {
 	])("replays only the retained output $label", async ({ withFallbacks, expected, fallbackThinking }) => {
 		const { options, requests } = scriptedAnthropic([servedTurnEvents, plainTurnEvents]);
 		const requestOptions = withFallbacks ? { ...options, fallbacks } : options;
-		const turn = await streamAnthropic(model, { messages: [user] }, requestOptions).result();
+		const turn = await streamAnthropic(
+			model,
+			toProviderContext({ messages: [user] }, model),
+			requestOptions,
+		).result();
 		const result: ToolResultMessage = {
 			role: "toolResult",
 			toolCallId: "toolu_served",
@@ -212,7 +223,11 @@ describe("server-side fallback handoff", () => {
 			isError: false,
 			timestamp: 0,
 		};
-		await streamAnthropic(model, { messages: [user, turn, result] }, requestOptions).result();
+		await streamAnthropic(
+			model,
+			toProviderContext({ messages: [user, turn, result] }, model),
+			requestOptions,
+		).result();
 
 		const replayed = requests[1]?.messages.find(message => message.role === "assistant")?.content;
 		if (!Array.isArray(replayed)) throw new Error("expected the handoff turn on the wire");
@@ -242,31 +257,27 @@ describe("server-side fallback handoff", () => {
 			{ type: "message_stop" },
 		];
 		const { options } = scriptedAnthropic([creditTurn]);
-		const stream = streamAnthropic(
-			model,
-			{ messages: [user] },
-			{
-				...options,
-				fallbacks,
-				fallbackCreditRedemption: {
-					token: "fct_credit",
-					prefillClaim: true,
-					params: {
-						model: "claude-fable-5",
-						messages: [{ role: "user", content: "Read a.txt" }],
-						max_tokens: 1024,
-						stream: true,
-						fallbacks,
-					},
-					betas: ["fallback-credit-2026-06-01"],
-					expiresAt: Date.now() + 60_000,
-					refusedContent: [
-						{ type: "thinking", thinking: "primary plan", thinkingSignature: "sig-primary" },
-						{ type: "text", text: "Partial " },
-					],
+		const stream = streamAnthropic(model, toProviderContext({ messages: [user] }, model), {
+			...options,
+			fallbacks,
+			fallbackCreditRedemption: {
+				token: "fct_credit",
+				prefillClaim: true,
+				params: {
+					model: "claude-fable-5",
+					messages: [{ role: "user", content: "Read a.txt" }],
+					max_tokens: 1024,
+					stream: true,
+					fallbacks,
 				},
+				betas: ["fallback-credit-2026-06-01"],
+				expiresAt: Date.now() + 60_000,
+				refusedContent: [
+					{ type: "thinking", thinking: "primary plan", thinkingSignature: "sig-primary" },
+					{ type: "text", text: "Partial " },
+				],
 			},
-		);
+		});
 
 		// Resolve each event's block when it is consumed, as the agent loop does.
 		const ids: string[] = [];

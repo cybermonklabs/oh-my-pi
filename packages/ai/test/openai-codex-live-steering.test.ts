@@ -6,6 +6,7 @@ import {
 	type OpenAICodexResponsesOptions,
 	streamOpenAICodexResponses,
 } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type {
 	AssistantMessage,
 	Context,
@@ -199,7 +200,11 @@ async function streamHeldTurn(
 	messages: Message[],
 	streamOptions: OpenAICodexResponsesOptions,
 ) {
-	const stream = streamOpenAICodexResponses(model, { systemPrompt: SYSTEM, messages }, streamOptions);
+	const stream = streamOpenAICodexResponses(
+		model,
+		toProviderContext({ systemPrompt: SYSTEM, messages }, model),
+		streamOptions,
+	);
 	for await (const event of stream) {
 		if (event.type !== "text_delta") continue;
 		const id = `resp_${creates().length}`;
@@ -275,7 +280,7 @@ describe("codex live steering", () => {
 
 		const first = await streamOpenAICodexResponses(
 			model,
-			{ systemPrompt: SYSTEM, messages: [user] },
+			toProviderContext({ systemPrompt: SYSTEM, messages: [user] }, model),
 			options(state, steering.source),
 		).result();
 
@@ -293,7 +298,7 @@ describe("codex live steering", () => {
 		const steerMessage: UserMessage = { role: "user", content: "use tabs", timestamp: Date.now() };
 		const second = await streamOpenAICodexResponses(
 			model,
-			{ systemPrompt: SYSTEM, messages: [user, first, steerMessage] },
+			toProviderContext({ systemPrompt: SYSTEM, messages: [user, first, steerMessage] }, model),
 			options(state),
 		).result();
 
@@ -358,7 +363,7 @@ describe("codex live steering", () => {
 			const user: UserMessage = { role: "user", content: "Draft a plan", timestamp: Date.now() };
 			const result = await streamOpenAICodexResponses(
 				model,
-				{ systemPrompt: SYSTEM, messages: [user] },
+				toProviderContext({ systemPrompt: SYSTEM, messages: [user] }, model),
 				options(new Map(), source),
 			).result();
 			expect(sent).toBe(false);
@@ -409,7 +414,7 @@ describe("codex live steering", () => {
 
 		const first = await streamOpenAICodexResponses(
 			model,
-			{ systemPrompt: SYSTEM, messages: [user] },
+			toProviderContext({ systemPrompt: SYSTEM, messages: [user] }, model),
 			options(state, steering.source),
 		).result();
 		expect(steering.settled()).toBe("accepted");
@@ -428,7 +433,7 @@ describe("codex live steering", () => {
 
 		await streamOpenAICodexResponses(
 			model,
-			{ systemPrompt: SYSTEM, messages: [user, first, toolResult, steerMessage] },
+			toProviderContext({ systemPrompt: SYSTEM, messages: [user, first, toolResult, steerMessage] }, model),
 			options(state),
 		).result();
 
@@ -467,9 +472,10 @@ describe("codex live steering", () => {
 		const steering = oneShotSteering("keep it small");
 		const user: UserMessage = { role: "user", content: "Plan the project", timestamp: Date.now() };
 
+		const requestModel = createGpt6Model();
 		const message = await streamOpenAICodexResponses(
-			createGpt6Model(),
-			{ systemPrompt: SYSTEM, messages: [user] },
+			requestModel,
+			toProviderContext({ systemPrompt: SYSTEM, messages: [user] }, requestModel),
 			options(new Map(), steering.source),
 		).result();
 
@@ -521,7 +527,7 @@ describe("codex live steering", () => {
 
 		const first = await streamOpenAICodexResponses(
 			model,
-			{ systemPrompt: SYSTEM, messages: [user] },
+			toProviderContext({ systemPrompt: SYSTEM, messages: [user] }, model),
 			options(state, steering.source),
 		).result();
 		expect(steering.settled()).toBe("accepted");
@@ -544,7 +550,7 @@ describe("codex live steering", () => {
 		const releasePayload = Promise.withResolvers<void>();
 		let held = false;
 		let sseRequests = 0;
-		const loser = streamOpenAICodexResponses(model, context, {
+		const loser = streamOpenAICodexResponses(model, toProviderContext(context, model), {
 			...options(state),
 			onPayload: async () => {
 				if (held) return undefined;
@@ -566,7 +572,7 @@ describe("codex live steering", () => {
 			}) as FetchImpl,
 		}).result();
 		await payloadReached.promise;
-		const winner = streamOpenAICodexResponses(model, context, options(state)).result();
+		const winner = streamOpenAICodexResponses(model, toProviderContext(context, model), options(state)).result();
 		await winnerSent.promise;
 		releasePayload.resolve();
 		const loserResult = await loser;
@@ -616,14 +622,14 @@ describe("codex live steering", () => {
 
 		const first: AssistantMessage = await streamOpenAICodexResponses(
 			model,
-			{ systemPrompt: SYSTEM, messages: [user] },
+			toProviderContext({ systemPrompt: SYSTEM, messages: [user] }, model),
 			options(state, steering.source),
 		).result();
 		expect(steering.settled()).toBe("rejected");
 
 		const steerMessage: UserMessage = { role: "user", content: "one more thing", timestamp: Date.now() };
 		const context: Context = { systemPrompt: SYSTEM, messages: [user, first, steerMessage] };
-		await streamOpenAICodexResponses(model, context, options(state)).result();
+		await streamOpenAICodexResponses(model, toProviderContext(context, model), options(state)).result();
 
 		expect(creates()[1]?.previous_response_id).toBe("resp_1");
 		expect(creates()[1]?.input).toEqual([
@@ -652,7 +658,7 @@ describe("codex live steering", () => {
 
 		const first = await streamOpenAICodexResponses(
 			model,
-			{ systemPrompt: SYSTEM, messages: [user] },
+			toProviderContext({ systemPrompt: SYSTEM, messages: [user] }, model),
 			options(state, steering.source),
 		).result();
 		expect(first.stopReason).toBe("stop");
@@ -664,7 +670,7 @@ describe("codex live steering", () => {
 		const next = oneShotSteering("and another");
 		await streamOpenAICodexResponses(
 			model,
-			{ systemPrompt: SYSTEM, messages: [user, first, steerMessage] },
+			toProviderContext({ systemPrompt: SYSTEM, messages: [user, first, steerMessage] }, model),
 			options(state, next.source),
 		).result();
 		expect(next.settled()).toBeUndefined();
@@ -772,7 +778,7 @@ describe("codex live steering", () => {
 
 		const first = await streamOpenAICodexResponses(
 			model,
-			{ systemPrompt: SYSTEM, messages: [user] },
+			toProviderContext({ systemPrompt: SYSTEM, messages: [user] }, model),
 			options(state, steering.source),
 		).result();
 		// Replaying here would re-emit the streamed reasoning, so the provider
@@ -790,7 +796,7 @@ describe("codex live steering", () => {
 		const next = oneShotSteering("and another");
 		const retry = await streamOpenAICodexResponses(
 			model,
-			{ systemPrompt: SYSTEM, messages: [user, steerMessage] },
+			toProviderContext({ systemPrompt: SYSTEM, messages: [user, steerMessage] }, model),
 			options(state, next.source),
 		).result();
 		expect(retry.stopReason).toBe("stop");
@@ -832,9 +838,10 @@ describe("codex WebSocket reopen under a model-call hold", () => {
 		try {
 			const user: UserMessage = { role: "user", content: "Draft a plan", timestamp: Date.now() };
 			const requestOptions = options(new Map());
+			const requestModel = createGpt6Model();
 			const result = await streamOpenAICodexResponses(
-				createGpt6Model(),
-				{ systemPrompt: SYSTEM, messages: [user] },
+				requestModel,
+				toProviderContext({ systemPrompt: SYSTEM, messages: [user] }, requestModel),
 				requestOptions,
 			).result();
 
@@ -874,9 +881,10 @@ describe("codex WebSocket request read after its waits", () => {
 					return undefined;
 				},
 			};
+			const requestModel = createGpt6Model();
 			const result = await streamOpenAICodexResponses(
-				createGpt6Model(),
-				{ systemPrompt: SYSTEM, messages: [user] },
+				requestModel,
+				toProviderContext({ systemPrompt: SYSTEM, messages: [user] }, requestModel),
 				requestOptions,
 			).result();
 
@@ -915,9 +923,10 @@ describe("codex held reopen settles steering", () => {
 			const steering = oneShotSteering("use tabs");
 			const user: UserMessage = { role: "user", content: "Draft a plan", timestamp: Date.now() };
 			const state = new Map<string, ProviderSessionState>();
+			const requestModel = createGpt6Model();
 			const result = await streamOpenAICodexResponses(
-				createGpt6Model(),
-				{ systemPrompt: SYSTEM, messages: [user] },
+				requestModel,
+				toProviderContext({ systemPrompt: SYSTEM, messages: [user] }, requestModel),
 				options(state, steering.source),
 			).result();
 

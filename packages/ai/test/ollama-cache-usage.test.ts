@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import type { Context } from "@oh-my-pi/pi-ai";
 import { streamOllama } from "@oh-my-pi/pi-ai/providers/ollama";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
 function createOllamaModel() {
@@ -46,7 +47,8 @@ describe("Ollama chat usage accounting", () => {
 			);
 		};
 
-		const result = await streamOllama(createOllamaModel(), context, {
+		const requestModel = createOllamaModel();
+		const result = await streamOllama(requestModel, toProviderContext(context, requestModel), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 		}).result();
@@ -65,7 +67,8 @@ describe("Ollama chat usage accounting", () => {
 			);
 		};
 
-		const result = await streamOllama(createOllamaModel(), context, {
+		const requestModel = createOllamaModel();
+		const result = await streamOllama(requestModel, toProviderContext(context, requestModel), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 		}).result();
@@ -83,7 +86,8 @@ describe("Ollama chat usage accounting", () => {
 				{ status: 200 },
 			);
 
-		const result = await streamOllama(createPricedOllamaModel(), context, {
+		const requestModel = createPricedOllamaModel();
+		const result = await streamOllama(requestModel, toProviderContext(context, requestModel), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 		}).result();

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { errorDisplayText } from "@oh-my-pi/pi-ai/error";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import {
 	buildRequest,
@@ -512,7 +513,7 @@ describe("Google Gemini CLI alignment", () => {
 
 		const model: Model<"google-gemini-cli"> = createModel("google-antigravity", "claude-sonnet-4-6", true);
 
-		const result = await streamGoogleGeminiCli(model, createContext(), {
+		const result = await streamGoogleGeminiCli(model, toProviderContext(createContext(), model), {
 			apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
 			fetch: fetchMock,
 		}).result();
@@ -530,7 +531,8 @@ describe("Google Gemini CLI alignment", () => {
 			return new Response('{"error":{"message":"bad request"}}', { status: 400 });
 		};
 
-		await streamGoogleGeminiCli(createModel("google-antigravity", "claude-sonnet-5-5", true), createContext(), {
+		const requestModel = createModel("google-antigravity", "claude-sonnet-5-5", true);
+		await streamGoogleGeminiCli(requestModel, toProviderContext(createContext(), requestModel), {
 			apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
 			fetch: fetchMock,
 		}).result();
@@ -546,7 +548,7 @@ describe("Google Gemini CLI alignment", () => {
 		};
 
 		const model = createModel("google-antigravity");
-		await streamGoogleGeminiCli(model, createContext(), {
+		await streamGoogleGeminiCli(model, toProviderContext(createContext(), model), {
 			apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
 			fetch: fetchMock,
 		}).result();
@@ -583,7 +585,7 @@ describe("Google Gemini CLI alignment", () => {
 		const model: Model<"google-gemini-cli"> = createModel("google-antigravity", "gemini-3.5-flash", true);
 
 		const events: AssistantMessageEvent[] = [];
-		const stream = streamGoogleGeminiCli(model, createContext(), {
+		const stream = streamGoogleGeminiCli(model, toProviderContext(createContext(), model), {
 			apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
 			fetch: fetchMock,
 		});
@@ -641,7 +643,7 @@ describe("Google Gemini CLI alignment", () => {
 		const model: Model<"google-gemini-cli"> = createModel("google-antigravity", "gemini-3.5-flash", true);
 
 		const events: AssistantMessageEvent[] = [];
-		const stream = streamGoogleGeminiCli(model, createContext(), {
+		const stream = streamGoogleGeminiCli(model, toProviderContext(createContext(), model), {
 			apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
 			fetch: fetchMock,
 		});
@@ -675,7 +677,7 @@ describe("Google Gemini CLI alignment", () => {
 		const fetchMock: FetchImpl = async () => new Response(validationRequiredBody, { status: 403 });
 		const model = createModel("google-antigravity");
 
-		const stream = streamGoogleGeminiCli(model, createContext(), {
+		const stream = streamGoogleGeminiCli(model, toProviderContext(createContext(), model), {
 			apiKey: JSON.stringify({ token: "token", projectId: "proj-123", email: "dev@example.com" }),
 			fetch: fetchMock,
 		});
@@ -694,7 +696,7 @@ describe("Google Gemini CLI alignment", () => {
 		const model = createModel("google-antigravity");
 		const email = "retry-after-ms=3600000@example.test";
 
-		const stream = streamGoogleGeminiCli(model, createContext(), {
+		const stream = streamGoogleGeminiCli(model, toProviderContext(createContext(), model), {
 			apiKey: JSON.stringify({ token: "token", projectId: "proj-123", email }),
 			fetch: fetchMock,
 		});
@@ -717,7 +719,7 @@ describe("Google Gemini CLI alignment", () => {
 			};
 
 			const model = createModel("google-gemini-cli");
-			const stream = streamGoogleGeminiCli(model, createContext(), {
+			const stream = streamGoogleGeminiCli(model, toProviderContext(createContext(), model), {
 				apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
 				maxRetryDelayMs: 1000,
 				fetch: fetchMock,
@@ -769,7 +771,7 @@ describe("Google Gemini CLI alignment", () => {
 
 			const model = createModel("google-gemini-cli");
 			const events: AssistantMessageEvent[] = [];
-			const stream = streamGoogleGeminiCli(model, createContext(), {
+			const stream = streamGoogleGeminiCli(model, toProviderContext(createContext(), model), {
 				apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
 				fetch: fetchMock,
 			});
@@ -812,7 +814,7 @@ describe("Google Gemini CLI alignment", () => {
 
 			const model = createModel("google-gemini-cli");
 			const events: AssistantMessageEvent[] = [];
-			const stream = streamGoogleGeminiCli(model, createContext(), {
+			const stream = streamGoogleGeminiCli(model, toProviderContext(createContext(), model), {
 				apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
 				fetch: fetchMock,
 			});
@@ -856,7 +858,7 @@ describe("Google Gemini CLI alignment", () => {
 
 			const model = createModel("google-gemini-cli");
 			const events: AssistantMessageEvent[] = [];
-			const stream = streamGoogleGeminiCli(model, createContext(), {
+			const stream = streamGoogleGeminiCli(model, toProviderContext(createContext(), model), {
 				apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
 				fetch: fetchMock,
 			});
@@ -896,7 +898,7 @@ describe("Google Gemini CLI alignment", () => {
 			};
 			const model = createModel("google-gemini-cli");
 			const events: AssistantMessageEvent[] = [];
-			const stream = streamGoogleGeminiCli(model, createContext(), {
+			const stream = streamGoogleGeminiCli(model, toProviderContext(createContext(), model), {
 				apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
 				fetch: fetchMock,
 			});
@@ -932,7 +934,7 @@ describe("Google Gemini CLI alignment", () => {
 			};
 			const model = createModel("google-gemini-cli");
 			const events: AssistantMessageEvent[] = [];
-			const stream = streamGoogleGeminiCli(model, createContext(), {
+			const stream = streamGoogleGeminiCli(model, toProviderContext(createContext(), model), {
 				apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
 				fetch: fetchMock,
 			});
@@ -969,7 +971,7 @@ describe("Google Gemini CLI alignment", () => {
 			};
 			const model = createModel("google-gemini-cli");
 			const events: AssistantMessageEvent[] = [];
-			const stream = streamGoogleGeminiCli(model, createContext(), {
+			const stream = streamGoogleGeminiCli(model, toProviderContext(createContext(), model), {
 				apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
 				fetch: fetchMock,
 			});
@@ -1009,7 +1011,7 @@ describe("Google Gemini CLI alignment", () => {
 
 			const model = createModel("google-gemini-cli");
 			const events: AssistantMessageEvent[] = [];
-			const stream = streamGoogleGeminiCli(model, createContext(), {
+			const stream = streamGoogleGeminiCli(model, toProviderContext(createContext(), model), {
 				apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
 				fetch: fetchMock,
 			});
@@ -1049,7 +1051,7 @@ describe("Google Gemini CLI alignment", () => {
 			};
 			const model = createModel("google-gemini-cli");
 			const events: AssistantMessageEvent[] = [];
-			const stream = streamGoogleGeminiCli(model, createContext(), {
+			const stream = streamGoogleGeminiCli(model, toProviderContext(createContext(), model), {
 				apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
 				fetch: fetchMock,
 			});
@@ -1085,7 +1087,7 @@ describe("Google Gemini CLI alignment", () => {
 			};
 			const model = createModel("google-gemini-cli");
 			const events: AssistantMessageEvent[] = [];
-			const stream = streamGoogleGeminiCli(model, createContext(), {
+			const stream = streamGoogleGeminiCli(model, toProviderContext(createContext(), model), {
 				apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
 				fetch: fetchMock,
 			});

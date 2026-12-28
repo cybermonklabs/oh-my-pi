@@ -273,6 +273,7 @@ import {
 } from "./cursor/exec-modern";
 import { CursorExecOrder } from "./cursor/exec-order";
 import { handleInteractionQuery, protoUnknownFields } from "./cursor/interaction-query";
+import { providerRequestContext } from "../provider-context";
 
 export const CURSOR_API_URL = CURSOR_DEFAULT_BASE_URL;
 export { CURSOR_CLIENT_VERSION };
@@ -2443,8 +2444,12 @@ function resumeParkedCursorRun(
 }
 
 /** Streams a Cursor Agent turn, retrying a discovered effort id when its normalized wire id is unavailable. */
-export const streamCursor: StreamFunction<"cursor-agent"> = (model, context, options) =>
-	resumeParkedCursorRun(model, context, options) ?? streamCursorWithWireMode(model, context, options, "normalized");
+export const streamCursor: StreamFunction<"cursor-agent"> = (model, providerContext, options) => {
+	const context = providerRequestContext(providerContext, model);
+	return (
+		resumeParkedCursorRun(model, context, options) ?? streamCursorWithWireMode(model, context, options, "normalized")
+	);
+};
 
 export type ToolCallState = ToolCall & {
 	[kStreamingBlockIndex]: number;

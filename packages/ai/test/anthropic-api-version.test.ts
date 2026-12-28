@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Model } from "@oh-my-pi/pi-ai/types";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -49,7 +50,7 @@ async function capture(model: Model<"anthropic-messages">, apiKey: string): Prom
 	}) as typeof fetch;
 	await streamAnthropic(
 		model,
-		{ messages: [{ role: "user", content: "Hi", timestamp: 0 }] },
+		toProviderContext({ messages: [{ role: "user", content: "Hi", timestamp: 0 }] }, model),
 		{ apiKey, thinkingEnabled: false, temperature: 0.2, topP: 0.3, topK: 4, fetch: fetchMock },
 	).result();
 	if (!captured) throw new Error("request was not sent");

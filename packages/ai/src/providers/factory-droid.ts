@@ -27,6 +27,7 @@ import type {
 	Context,
 	Model,
 	ModelSpec,
+	ProviderContext,
 	ServiceTier,
 	StreamFunction,
 	StreamOptions,
@@ -43,6 +44,7 @@ import { streamFactoryDroidGemini } from "./factory-droid/gemini";
 import { encodeFactoryDroidCompletionsToolName } from "./factory-droid/tool-names";
 import { conversationSessionId } from "./inference-headers";
 import { streamAnthropic, streamOpenAICompletions, streamOpenAIResponses } from "./register-builtins";
+import { providerRequestContext, toProviderContext } from "../provider-context";
 
 /**
  * Factory Droid subscription provider — sidecar-free transport over Factory's
@@ -491,7 +493,7 @@ function streamMessagesWire(a: Attempt, inner: Model<"anthropic-messages">): Ass
 				options?.onSseEvent?.(event, servedFor);
 			}) satisfies NonNullable<AnthropicOptions["onSseEvent"]>)
 		: undefined;
-	return streamAnthropic(inner, a.context, {
+	return streamAnthropic(inner, toProviderContext(a.context, inner), {
 		...a.forwarded,
 		signal: fallbackAbort
 			? a.forwarded.signal
@@ -560,7 +562,7 @@ function streamResponsesWire(a: Attempt, inner: Model<"openai-responses">): Assi
 	const verbosity = options?.textVerbosity ?? policy.responsesVerbosity;
 	// Native declares every function tool non-strict; OpenAI treats an absent flag as strict.
 	const tools = a.context.tools?.map(tool => ({ ...tool, strict: false }));
-	return streamOpenAIResponses(inner, tools ? { ...a.context, tools } : a.context, {
+	return streamOpenAIResponses(inner, toProviderContext(tools ? { ...a.context, tools } : a.context, inner), {
 		...a.forwarded,
 		sessionId: sessionUuid,
 		parentSessionId: affinityUuid,
@@ -626,7 +628,7 @@ function streamCompletionsWire(a: Attempt, inner: Model<"openai-completions">): 
 	const extraBody = buildCompletionsReasoningBody(a.route.policy, a.effort, a.disabled);
 	const source = streamOpenAICompletions(
 		{ ...inner, compat: { ...inner.compat, extraBody } },
-		encodeCompletionsToolNames(a.context, encode),
+		toProviderContext(encodeCompletionsToolNames(a.context, encode), inner),
 		{
 			...a.forwarded,
 			sessionId: a.sessionUuid,
@@ -751,9 +753,10 @@ export function isFactoryDroidModel(model: Model<Api>): model is Model<"factory-
 
 export const streamFactoryDroid: StreamFunction<"factory-droid-agent"> = (
 	model: Model<"factory-droid-agent">,
-	context: Context,
+	providerContext: ProviderContext,
 	options?: FactoryDroidOptions,
 ): AssistantMessageEventStream => {
+	const context = providerRequestContext(providerContext, model);
 	const stream = new AssistantMessageEventStream();
 
 	(async () => {

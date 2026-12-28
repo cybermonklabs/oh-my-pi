@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { AnthropicMessages } from "@oh-my-pi/pi-ai/providers/anthropic-client";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type {
 	AssistantMessage,
 	AssistantMessageEvent,
@@ -199,7 +200,7 @@ describe("anthropic-messages foreign-signed thinking escalation", () => {
 			return successRequest() as never;
 		});
 
-		const stream = streamAnthropic(model, foreignSignedContext, {
+		const stream = streamAnthropic(model, toProviderContext(foreignSignedContext, model), {
 			apiKey: "sk-test",
 			providerSessionState,
 		});
@@ -243,7 +244,7 @@ describe("anthropic-messages foreign-signed thinking escalation", () => {
 			} as never;
 		});
 
-		const stream = streamAnthropic(model, foreignSignedContext, {
+		const stream = streamAnthropic(model, toProviderContext(foreignSignedContext, model), {
 			apiKey: "sk-test",
 			providerSessionState,
 		});
@@ -276,7 +277,7 @@ describe("anthropic-messages foreign-signed thinking escalation", () => {
 			thinkingReplayDisabled: true,
 		} as ProviderSessionState);
 
-		const stream = streamAnthropic(model, foreignSignedContext, {
+		const stream = streamAnthropic(model, toProviderContext(foreignSignedContext, model), {
 			apiKey: "sk-test",
 			providerSessionState,
 		});
@@ -315,7 +316,7 @@ describe("anthropic-messages foreign-signed thinking escalation", () => {
 			return successRequest() as never;
 		});
 
-		const stream = streamAnthropic(siblingModel, crossModelSignedContext, {
+		const stream = streamAnthropic(siblingModel, toProviderContext(crossModelSignedContext, siblingModel), {
 			apiKey: "sk-test",
 			providerSessionState,
 		});

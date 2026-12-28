@@ -9,6 +9,7 @@ import type {
 	TextContent,
 	Tool,
 } from "@oh-my-pi/pi-ai";
+import { toProviderContext } from "@oh-my-pi/pi-ai";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { wireModel } from "@oh-my-pi/pi-ai/providers/wire-model";
 import { streamFactoryDroid } from "@oh-my-pi/pi-ai/providers/factory-droid";
@@ -221,7 +222,7 @@ async function factoryRequestBody(model: Model<"factory-droid-agent">, context: 
 	const [header, claims] = [{ alg: "none" }, { external_org_id: "org-1" }].map(part =>
 		Buffer.from(JSON.stringify(part)).toString("base64url"),
 	);
-	await streamFactoryDroid(model, context, {
+	await streamFactoryDroid(model, toProviderContext(context, model), {
 		apiKey: `${header}.${claims}.sig`,
 		fetch: fetch as typeof globalThis.fetch,
 	}).result();
@@ -234,7 +235,7 @@ async function anthropicRequestBody(model: Model<"anthropic-messages">, context:
 	const { promise, resolve } = Promise.withResolvers<unknown>();
 	const controller = new AbortController();
 	controller.abort();
-	streamAnthropic(model, context, {
+	streamAnthropic(model, toProviderContext(context, model), {
 		apiKey: "sk-ant-api-test",
 		signal: controller.signal,
 		onPayload: payload => resolve(payload),
@@ -950,11 +951,10 @@ describe("provider context image budgets", () => {
 			Buffer.from(JSON.stringify(part)).toString("base64url"),
 		);
 		const ask: Message = { role: "user", content: [text("think")], timestamp: 0 };
-		const turn = await streamFactoryDroid(
-			argon,
-			{ systemPrompt: [], messages: [ask] },
-			{ apiKey: `${header}.${claims}.sig`, fetch: fetch as typeof globalThis.fetch },
-		).result();
+		const turn = await streamFactoryDroid(argon, toProviderContext({ systemPrompt: [], messages: [ask] }, argon), {
+			apiKey: `${header}.${claims}.sig`,
+			fetch: fetch as typeof globalThis.fetch,
+		}).result();
 		expect(turn.providerPayload?.type).toBe("geminiNativeContent");
 		const context: Context = {
 			systemPrompt: [],

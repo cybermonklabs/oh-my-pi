@@ -18,6 +18,7 @@ import {
 	convertResponsesAssistantMessage,
 	processResponsesStream,
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { AssistantMessage, Context, Model, ModelSpec, Tool, ToolResultMessage } from "@oh-my-pi/pi-ai/types";
 import { sanitizeOpenAIResponsesHistoryItemsForReplay } from "@oh-my-pi/pi-ai/utils";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -173,17 +174,21 @@ describe("OpenAI GA computer contract", () => {
 			};
 			expect(subscription.supportsComputerUse).toBe(false);
 
-			const regular = await buildTransformedCodexRequestBody(subscription, context, {
-				toolChoice: { type: "computer" },
-				responsesLite: false,
-			});
+			const regular = await buildTransformedCodexRequestBody(
+				subscription,
+				toProviderContext(context, subscription),
+				{
+					toolChoice: { type: "computer" },
+					responsesLite: false,
+				},
+			);
 			expect(regular.tools).toMatchObject([
 				{ type: "function", name: "computer" },
 				{ type: "function", name: "read" },
 			]);
 			expect(regular.tool_choice).toEqual({ type: "function", name: "computer" });
 
-			const lite = await buildTransformedCodexRequestBody(subscription, context, {
+			const lite = await buildTransformedCodexRequestBody(subscription, toProviderContext(context, subscription), {
 				toolChoice: { type: "computer" },
 				responsesLite: true,
 			});
@@ -208,14 +213,14 @@ describe("OpenAI GA computer contract", () => {
 			type: "computer",
 		});
 
-		const regular = await buildTransformedCodexRequestBody(optedIn, context, {
+		const regular = await buildTransformedCodexRequestBody(optedIn, toProviderContext(context, optedIn), {
 			toolChoice: { type: "function", name: "computer" },
 			responsesLite: false,
 		});
 		expect(regular.tools).toEqual([{ type: "computer" }]);
 		expect(regular.tool_choice).toEqual({ type: "computer" });
 
-		const lite = await buildTransformedCodexRequestBody(optedIn, context, {
+		const lite = await buildTransformedCodexRequestBody(optedIn, toProviderContext(context, optedIn), {
 			toolChoice: { type: "function", name: "computer" },
 			responsesLite: true,
 		});
@@ -511,7 +516,7 @@ describe("OpenAI GA computer contract", () => {
 		};
 		const replay = buildResponsesInput({
 			model: supported,
-			context: { messages: [previous] },
+			context: toProviderContext({ messages: [previous] }, supported),
 			strictResponsesPairing: false,
 			supportsImageDetailOriginal: true,
 			nativeHistory: { replay: true, filterReasoning: false },
@@ -548,9 +553,10 @@ describe("OpenAI GA computer contract", () => {
 				},
 			],
 		};
+		const requestModel = model("openai-responses");
 		const input = buildResponsesInput({
-			model: model("openai-responses"),
-			context,
+			model: requestModel,
+			context: toProviderContext(context, requestModel),
 			strictResponsesPairing: false,
 			supportsImageDetailOriginal: true,
 			repairOrphanOutputs: true,
@@ -593,7 +599,7 @@ describe("OpenAI GA computer contract", () => {
 		};
 		const replay = buildResponsesInput({
 			model: unsupported,
-			context: { messages: [previous] },
+			context: toProviderContext({ messages: [previous] }, unsupported),
 			strictResponsesPairing: false,
 			supportsImageDetailOriginal: true,
 			nativeHistory: { replay: true, filterReasoning: false },
@@ -654,7 +660,7 @@ describe("OpenAI GA computer contract", () => {
 		};
 		const replay = buildResponsesInput({
 			model: supported,
-			context: { messages: [oldAssistant, replacementAssistant, staleResult] },
+			context: toProviderContext({ messages: [oldAssistant, replacementAssistant, staleResult] }, supported),
 			strictResponsesPairing: true,
 			supportsImageDetailOriginal: true,
 			nativeHistory: { replay: true, filterReasoning: false },
@@ -873,7 +879,7 @@ describe("OpenAI GA computer contract", () => {
 			tools: [computerTool],
 		};
 		for (const responsesLite of [false, true]) {
-			const body = await buildTransformedCodexRequestBody(current, context, {
+			const body = await buildTransformedCodexRequestBody(current, toProviderContext(context, current), {
 				toolChoice: { type: "computer" },
 				responsesLite,
 			});

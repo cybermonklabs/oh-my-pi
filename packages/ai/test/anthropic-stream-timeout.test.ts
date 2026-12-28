@@ -3,6 +3,7 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import { addModelCallGuard } from "@oh-my-pi/pi-ai/model-call-guard";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { AnthropicMessagesClient, type AnthropicMessagesClientLike } from "@oh-my-pi/pi-ai/providers/anthropic-client";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { waitForDelayOrAbort } from "./helpers";
@@ -268,7 +269,7 @@ describe("anthropic first-event timeout retries", () => {
 		const client = { messages: { create } } as AnthropicMessagesClientLike;
 		const providerRetryWait = vi.fn(async (_delayMs: number, _signal: AbortSignal | undefined) => {});
 
-		const resultPromise = streamAnthropic(model, context, {
+		const resultPromise = streamAnthropic(model, toProviderContext(context, model), {
 			client,
 			streamFirstEventTimeoutMs: 1,
 			providerRetryWait,
@@ -323,7 +324,7 @@ describe("anthropic first-event timeout retries", () => {
 		const client = { messages: { create } } as AnthropicMessagesClientLike;
 		const providerRetryWait = vi.fn(async () => {});
 
-		const resultPromise = streamAnthropic(model, context, {
+		const resultPromise = streamAnthropic(model, toProviderContext(context, model), {
 			client,
 			streamFirstEventTimeoutMs: 1,
 			streamIdleTimeoutMs: 60_000,
@@ -367,7 +368,7 @@ describe("anthropic first-event timeout retries", () => {
 		}) as unknown as AnthropicMessagesClientLike["messages"]["create"];
 		const client = { messages: { create } } as AnthropicMessagesClientLike;
 
-		const result = await streamAnthropic(model, context, {
+		const result = await streamAnthropic(model, toProviderContext(context, model), {
 			client,
 			streamFirstEventTimeoutMs: 20,
 		}).result();
@@ -398,7 +399,7 @@ describe("anthropic first-event timeout retries", () => {
 		const client = { messages: { create } } as AnthropicMessagesClientLike;
 		const providerRetryWait = vi.fn(async () => {});
 
-		const result = await streamAnthropic(model, context, {
+		const result = await streamAnthropic(model, toProviderContext(context, model), {
 			client,
 			streamFirstEventTimeoutMs: 1,
 			providerRetryWait,
@@ -424,7 +425,7 @@ describe("anthropic first-event timeout retries", () => {
 		const controller = new AbortController();
 		setTimeout(() => controller.abort(), 1);
 
-		const result = await streamAnthropic(model, context, {
+		const result = await streamAnthropic(model, toProviderContext(context, model), {
 			client,
 			signal: controller.signal,
 			streamFirstEventTimeoutMs: 10,
@@ -471,7 +472,7 @@ describe("anthropic first-event timeout retries", () => {
 		const client = { messages: { create } } as AnthropicMessagesClientLike;
 		const providerRetryWait = vi.fn(async () => {});
 
-		const result = await streamAnthropic(model, context, {
+		const result = await streamAnthropic(model, toProviderContext(context, model), {
 			client,
 			streamFirstEventTimeoutMs: 5000,
 			streamIdleTimeoutMs: 50,
@@ -541,7 +542,7 @@ describe("anthropic model compat stream idle timeout floor", () => {
 		const compatModel = buildModel({ ...baseModel, compat: { streamIdleTimeoutMs: 50 } });
 		const { attempt, client } = createStalledAfterFirstEventClient();
 
-		const result = await streamAnthropic(compatModel, context, {
+		const result = await streamAnthropic(compatModel, toProviderContext(context, compatModel), {
 			client,
 			streamFirstEventTimeoutMs: 5_000,
 		}).result();
@@ -561,7 +562,7 @@ describe("anthropic model compat stream idle timeout floor", () => {
 		});
 
 		let settled = false;
-		const resultPromise = streamAnthropic(compatModel, context, {
+		const resultPromise = streamAnthropic(compatModel, toProviderContext(context, compatModel), {
 			client,
 			signal: controller.signal,
 			// First-event watchdog stays out of this case's scope: it would need to
@@ -623,7 +624,10 @@ describe("anthropic provider retry delays", () => {
 		const client = { messages: { create } } as AnthropicMessagesClientLike;
 		const providerRetryWait = vi.fn(async () => {});
 
-		const result = await streamAnthropic(model, context, { client, providerRetryWait }).result();
+		const result = await streamAnthropic(model, toProviderContext(context, model), {
+			client,
+			providerRetryWait,
+		}).result();
 
 		// Header says 30s; the 2s exponential backoff must not undercut it.
 		expect(attempt).toBe(2);
@@ -651,7 +655,10 @@ describe("anthropic provider retry delays", () => {
 		const client = { messages: { create } } as AnthropicMessagesClientLike;
 		const providerRetryWait = vi.fn(async (_delayMs: number, _signal: AbortSignal | undefined) => {});
 
-		const result = await streamAnthropic(model, context, { client, providerRetryWait }).result();
+		const result = await streamAnthropic(model, toProviderContext(context, model), {
+			client,
+			providerRetryWait,
+		}).result();
 
 		expect(attempt).toBe(2);
 		expect(providerRetryWait).toHaveBeenCalledTimes(1);
@@ -688,7 +695,7 @@ describe("anthropic provider retry delays", () => {
 			refuse: candidate => (held && candidate.id === model.id ? "held: cyber_policy" : undefined),
 		});
 		try {
-			const result = await streamAnthropic(model, context, {
+			const result = await streamAnthropic(model, toProviderContext(context, model), {
 				client,
 				providerRetryWait: async () => {
 					held = holdDuringWait;
@@ -716,7 +723,10 @@ describe("anthropic provider retry delays", () => {
 		const client = { messages: { create } } as AnthropicMessagesClientLike;
 		const providerRetryWait = vi.fn(async (_delayMs: number, _signal: AbortSignal | undefined) => {});
 
-		const result = await streamAnthropic(model, context, { client, providerRetryWait }).result();
+		const result = await streamAnthropic(model, toProviderContext(context, model), {
+			client,
+			providerRetryWait,
+		}).result();
 
 		expect(attempt).toBe(1);
 		expect(providerRetryWait).not.toHaveBeenCalled();
@@ -742,7 +752,10 @@ describe("anthropic provider retry delays", () => {
 		const client = { messages: { create } } as AnthropicMessagesClientLike;
 		const providerRetryWait = vi.fn(async (_delayMs: number, _signal: AbortSignal | undefined) => {});
 
-		const result = await streamAnthropic(model, context, { client, providerRetryWait }).result();
+		const result = await streamAnthropic(model, toProviderContext(context, model), {
+			client,
+			providerRetryWait,
+		}).result();
 
 		expect(attempt).toBe(11);
 		expect(providerRetryWait.mock.calls.map(call => call[0])).toEqual([
@@ -767,7 +780,10 @@ describe("anthropic provider retry delays", () => {
 		const client = new AnthropicMessagesClient({ apiKey: "sk-test", maxRetries: 0, fetch: fetchImpl });
 		const providerRetryWait = vi.fn(async (_delayMs: number, _signal: AbortSignal | undefined) => {});
 
-		const result = await streamAnthropic(model, context, { client, providerRetryWait }).result();
+		const result = await streamAnthropic(model, toProviderContext(context, model), {
+			client,
+			providerRetryWait,
+		}).result();
 
 		expect(attempt).toBe(2);
 		expect(providerRetryWait).toHaveBeenCalledTimes(1);
@@ -788,7 +804,10 @@ describe("anthropic retry-after cap (maxRetryDelayMs)", () => {
 		]);
 		const providerRetryWait = vi.fn(async () => {});
 
-		const result = await streamAnthropic(model, context, { client, providerRetryWait }).result();
+		const result = await streamAnthropic(model, toProviderContext(context, model), {
+			client,
+			providerRetryWait,
+		}).result();
 
 		expect(calls.count).toBe(1);
 		expect(providerRetryWait).not.toHaveBeenCalled();
@@ -806,7 +825,7 @@ describe("anthropic retry-after cap (maxRetryDelayMs)", () => {
 		]);
 		const providerRetryWait = vi.fn(async () => {});
 
-		const result = await streamAnthropic(model, context, {
+		const result = await streamAnthropic(model, toProviderContext(context, model), {
 			client,
 			providerRetryWait,
 			maxRetryDelayMs: 5_000,
@@ -828,7 +847,7 @@ describe("anthropic retry-after cap (maxRetryDelayMs)", () => {
 		]);
 		const providerRetryWait = vi.fn(async () => {});
 
-		const result = await streamAnthropic(model, context, {
+		const result = await streamAnthropic(model, toProviderContext(context, model), {
 			client,
 			providerRetryWait,
 			maxRetryDelayMs: -1,
@@ -849,7 +868,7 @@ describe("anthropic retry-after cap (maxRetryDelayMs)", () => {
 		]);
 		const providerRetryWait = vi.fn(async () => {});
 
-		const result = await streamAnthropic(model, context, {
+		const result = await streamAnthropic(model, toProviderContext(context, model), {
 			client,
 			providerRetryWait,
 			maxRetryDelayMs: 0,
@@ -870,7 +889,7 @@ describe("anthropic retry-after cap (maxRetryDelayMs)", () => {
 		]);
 		const providerRetryWait = vi.fn(async () => {});
 
-		const result = await streamAnthropic(model, context, {
+		const result = await streamAnthropic(model, toProviderContext(context, model), {
 			client,
 			providerRetryWait,
 			maxRetryDelayMs: 60_000,
@@ -893,7 +912,7 @@ describe("anthropic retry-after cap (maxRetryDelayMs)", () => {
 		}) as unknown as AnthropicMessagesClientLike["messages"]["create"];
 		const providerRetryWait = vi.fn(async () => {});
 
-		const result = await streamAnthropic(model, context, {
+		const result = await streamAnthropic(model, toProviderContext(context, model), {
 			client: { messages: { create } },
 			providerRetryWait,
 			maxRetryDelayMs: 5_000,
@@ -917,7 +936,7 @@ describe("anthropic retry-after cap (maxRetryDelayMs)", () => {
 		}) as unknown as AnthropicMessagesClientLike["messages"]["create"];
 		const providerRetryWait = vi.fn(async () => {});
 
-		const result = await streamAnthropic(model, context, {
+		const result = await streamAnthropic(model, toProviderContext(context, model), {
 			client: { messages: { create } },
 			providerRetryWait,
 			maxRetryDelayMs: 5_000,
@@ -940,7 +959,7 @@ describe("anthropic retry-after cap (maxRetryDelayMs)", () => {
 		}) as unknown as AnthropicMessagesClientLike["messages"]["create"];
 		const providerRetryWait = vi.fn(async () => {});
 
-		const result = await streamAnthropic(model, context, {
+		const result = await streamAnthropic(model, toProviderContext(context, model), {
 			client: { messages: { create } },
 			providerRetryWait,
 			maxRetryDelayMs: 5_000,
@@ -962,7 +981,10 @@ describe("anthropic retry-after cap (maxRetryDelayMs)", () => {
 			});
 		};
 
-		const result = await streamAnthropic(model, context, { fetch, maxRetryDelayMs: 5 }).result();
+		const result = await streamAnthropic(model, toProviderContext(context, model), {
+			fetch,
+			maxRetryDelayMs: 5,
+		}).result();
 
 		expect(calls).toBe(1);
 		expect(result.stopReason).toBe("error");
@@ -996,7 +1018,7 @@ describe("anthropic rate limit under a caller that can send the request elsewher
 		const { calls, fetch } = countingFetch(rateLimited);
 		const providerRetryWait = vi.fn(async () => {});
 
-		const result = await streamAnthropic(model, context, {
+		const result = await streamAnthropic(model, toProviderContext(context, model), {
 			fetch,
 			providerRetryWait,
 			retryRateLimits: false,
@@ -1015,7 +1037,10 @@ describe("anthropic rate limit under a caller that can send the request elsewher
 		const { calls, fetch } = countingFetch(rateLimited);
 		const providerRetryWait = vi.fn(async (_delayMs: number, _signal: AbortSignal | undefined) => {});
 
-		const result = await streamAnthropic(model, context, { fetch, providerRetryWait }).result();
+		const result = await streamAnthropic(model, toProviderContext(context, model), {
+			fetch,
+			providerRetryWait,
+		}).result();
 
 		expect(calls.count).toBe(11);
 		expect(providerRetryWait.mock.calls.map(call => call[0])).toEqual([
@@ -1036,7 +1061,7 @@ describe("anthropic rate limit under a caller that can send the request elsewher
 		);
 		const providerRetryWait = vi.fn(async () => {});
 
-		const result = await streamAnthropic(model, context, {
+		const result = await streamAnthropic(model, toProviderContext(context, model), {
 			fetch,
 			providerRetryWait,
 			retryRateLimits: false,

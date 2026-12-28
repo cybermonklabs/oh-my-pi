@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { convertCodexResponsesMessages } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import type { ResponseInput } from "@oh-my-pi/pi-ai/providers/openai-responses-wire";
 import { buildResponsesInput } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { AssistantMessage, Context, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai/types";
 import { createOpenAIResponsesHistoryPayload } from "@oh-my-pi/pi-ai/utils";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -106,7 +107,12 @@ describe("issue #6913: Harmony control-token escaping at the request boundary", 
 		const { context } = harmonyPoisonedContext();
 
 		const wire = collectWireText(
-			buildResponsesInput({ model, context, strictResponsesPairing: false, supportsImageDetailOriginal: false }),
+			buildResponsesInput({
+				model,
+				context: toProviderContext(context, model),
+				strictResponsesPairing: false,
+				supportsImageDetailOriginal: false,
+			}),
 		);
 
 		expect(wire).toContain(ESCAPED);
@@ -129,7 +135,12 @@ describe("issue #6913: Harmony control-token escaping at the request boundary", 
 		const { context } = harmonyPoisonedContext();
 
 		const wire = collectWireText(
-			buildResponsesInput({ model, context, strictResponsesPairing: false, supportsImageDetailOriginal: false }),
+			buildResponsesInput({
+				model,
+				context: toProviderContext(context, model),
+				strictResponsesPairing: false,
+				supportsImageDetailOriginal: false,
+			}),
 		);
 
 		expect(wire).toContain(MARKER);
@@ -154,7 +165,12 @@ describe("issue #6913: Harmony control-token escaping at the request boundary", 
 		const { context } = harmonyPoisonedContext();
 
 		const wire = collectWireText(
-			buildResponsesInput({ model, context, strictResponsesPairing: false, supportsImageDetailOriginal: false }),
+			buildResponsesInput({
+				model,
+				context: toProviderContext(context, model),
+				strictResponsesPairing: false,
+				supportsImageDetailOriginal: false,
+			}),
 		);
 
 		expect(wire).toContain(ESCAPED);
@@ -189,7 +205,7 @@ describe("issue #6913: Harmony control-token escaping at the request boundary", 
 		const wire = collectWireText(
 			buildResponsesInput({
 				model,
-				context: { messages: [user] },
+				context: toProviderContext({ messages: [user] }, model),
 				strictResponsesPairing: false,
 				supportsImageDetailOriginal: false,
 				nativeHistory: { replay: true, filterReasoning: false },
@@ -227,7 +243,7 @@ describe("issue #6913: Harmony control-token escaping at the request boundary", 
 		const wire = collectWireText(
 			buildResponsesInput({
 				model,
-				context: { messages: [user] },
+				context: toProviderContext({ messages: [user] }, model),
 				strictResponsesPairing: false,
 				supportsImageDetailOriginal: false,
 				nativeHistory: { replay: true, filterReasoning: false },
@@ -344,7 +360,7 @@ describe("issue #6913: Harmony control-token escaping at the request boundary", 
 		const wire = collectWireText(
 			buildResponsesInput({
 				model,
-				context: { messages: [assistant, toolResult] },
+				context: toProviderContext({ messages: [assistant, toolResult] }, model),
 				strictResponsesPairing: false,
 				supportsImageDetailOriginal: false,
 			}),

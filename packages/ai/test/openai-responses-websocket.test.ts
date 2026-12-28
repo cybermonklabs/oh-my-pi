@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { ServerWebSocket } from "bun";
-import { streamSimple } from "@oh-my-pi/pi-ai";
+import { streamSimple, toProviderContext } from "@oh-my-pi/pi-ai";
 import { addModelCallGuard } from "@oh-my-pi/pi-ai/model-call-guard";
 import { type as schemaType } from "@oh-my-pi/omptype";
 import { streamOpenAIResponses, type OpenAIResponsesOptions } from "@oh-my-pi/pi-ai/providers/openai-responses";
@@ -63,7 +63,7 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 		});
 		for (const text of ["first frame", "second frame"]) {
 			const context: Context = { messages: [{ role: "user", content: text, timestamp: 1 }] };
-			const result = await streamOpenAIResponses(fixture.model, context, {
+			const result = await streamOpenAIResponses(fixture.model, toProviderContext(context, fixture.model), {
 				...fixture.options,
 				preferWebsockets: true,
 				beforeDispatch,
@@ -78,7 +78,11 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 
 	it("keeps a gateway on HTTP/SSE without explicit opt-in", async () => {
 		const fixture = endpoint();
-		const result = await streamOpenAIResponses(fixture.model, fixture.context, fixture.options).result();
+		const result = await streamOpenAIResponses(
+			fixture.model,
+			toProviderContext(fixture.context, fixture.model),
+			fixture.options,
+		).result();
 		expect(result.stopReason).toBe("stop");
 		expect(result.content).toMatchObject([{ type: "text", text: "HTTP" }]);
 		expect(fixture.httpRequests).toHaveLength(1);
@@ -95,7 +99,7 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 		const fixture = endpoint();
 		const removeGuard = addModelCallGuard({ refuse: () => (held ? "held: cyber_policy" : undefined) });
 		try {
-			const result = await streamOpenAIResponses(fixture.model, fixture.context, {
+			const result = await streamOpenAIResponses(fixture.model, toProviderContext(fixture.context, fixture.model), {
 				...fixture.options,
 				preferWebsockets: true,
 			}).result();
@@ -185,7 +189,7 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 			},
 		});
 		try {
-			const result = await streamOpenAIResponses(fixture.model, fixture.context, {
+			const result = await streamOpenAIResponses(fixture.model, toProviderContext(fixture.context, fixture.model), {
 				...fixture.options,
 				preferWebsockets: true,
 			}).result();
@@ -207,7 +211,7 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 	it("runs an explicit WS payload hook for an already-aborted request without connecting", async () => {
 		const fixture = endpoint();
 		let payloadCalls = 0;
-		const result = await streamOpenAIResponses(fixture.model, fixture.context, {
+		const result = await streamOpenAIResponses(fixture.model, toProviderContext(fixture.context, fixture.model), {
 			...fixture.options,
 			preferWebsockets: true,
 			signal: AbortSignal.abort(),
@@ -223,7 +227,7 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 
 	it("does not connect when a payload hook rejects the candidate", async () => {
 		const fixture = endpoint();
-		const result = await streamOpenAIResponses(fixture.model, fixture.context, {
+		const result = await streamOpenAIResponses(fixture.model, toProviderContext(fixture.context, fixture.model), {
 			...fixture.options,
 			preferWebsockets: true,
 			onPayload: () => {
@@ -239,7 +243,7 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 	it("rebuilds HTTP storage controls and reapplies payload replacement after a rejected upgrade", async () => {
 		const fixture = endpoint(undefined, { rejectUpgrade: () => new Response("SSE only", { status: 404 }) });
 		const stores: unknown[] = [];
-		const result = await streamOpenAIResponses(fixture.model, fixture.context, {
+		const result = await streamOpenAIResponses(fixture.model, toProviderContext(fixture.context, fixture.model), {
 			...fixture.options,
 			preferWebsockets: true,
 			statefulResponses: true,
@@ -267,9 +271,15 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 			},
 		};
 		for (let turn = 0; turn < 2; turn++) {
-			expect((await streamOpenAIResponses(fixture.model, fixture.context, options).result()).stopReason).toBe(
-				"stop",
-			);
+			expect(
+				(
+					await streamOpenAIResponses(
+						fixture.model,
+						toProviderContext(fixture.context, fixture.model),
+						options,
+					).result()
+				).stopReason,
+			).toBe("stop");
 		}
 		expect(fixture.requests).toHaveLength(2);
 		expect(fixture.upgrades).toHaveLength(1);
@@ -285,7 +295,7 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 			const fixture = endpoint(socket => {
 				send(socket, [{ ...textEvents("WS", "resp_done").at(-1)!, type: "response.done" }]);
 			});
-			const result = await streamOpenAIResponses(fixture.model, fixture.context, {
+			const result = await streamOpenAIResponses(fixture.model, toProviderContext(fixture.context, fixture.model), {
 				...fixture.options,
 				preferWebsockets: true,
 				streamIdleTimeoutMs: 5000,
@@ -305,7 +315,7 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 	it("uses response.create on the standard path with unchanged auth and custom headers", async () => {
 		const fixture = endpoint();
 		const observed: string[] = [];
-		const result = await streamOpenAIResponses(fixture.model, fixture.context, {
+		const result = await streamOpenAIResponses(fixture.model, toProviderContext(fixture.context, fixture.model), {
 			...fixture.options,
 			preferWebsockets: true,
 			headers: { "X-Test-Header": "preserved", "OpenAI-Organization": "test-org" },
@@ -341,18 +351,23 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 		);
 		const model = { ...fixture.model, preferWebsockets: true };
 		const options = { ...fixture.options, fetch: customFetch };
-		const modelOptIn = await streamOpenAIResponses(model, fixture.context, options).result();
+		const modelOptIn = await streamOpenAIResponses(
+			model,
+			toProviderContext(fixture.context, model),
+			options,
+		).result();
 		expect(modelOptIn.content).toMatchObject([{ type: "text", text: "WS" }]);
 		expect(fetchCalls).toBe(0);
 
-		const requestOptOut = await streamOpenAIResponses(model, fixture.context, {
+		const requestOptOut = await streamOpenAIResponses(model, toProviderContext(fixture.context, model), {
 			...options,
 			preferWebsockets: false,
 		}).result();
 		expect(requestOptOut.content).toMatchObject([{ type: "text", text: "HTTP" }]);
 		expect(fetchCalls).toBe(1);
 
-		const modelOptOut = await streamOpenAIResponses({ ...model, preferWebsockets: false }, fixture.context, {
+		const requestModel = { ...model, preferWebsockets: false };
+		const modelOptOut = await streamOpenAIResponses(requestModel, toProviderContext(fixture.context, requestModel), {
 			...options,
 			preferWebsockets: true,
 		}).result();
@@ -400,10 +415,13 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 			extraBody: { custom_gateway_field: "same" },
 			onPayload: payload => ({ ...(payload as object), metadata: { source: "hook" } }),
 		};
-		const http = await streamOpenAIResponses(model, fixture.context, options).result();
+		const http = await streamOpenAIResponses(model, toProviderContext(fixture.context, model), options).result();
 		expect(http.stopReason).toBe("stop");
 		expect(http.content).toContainEqual(expect.objectContaining({ type: "text", text: "HTTP" }));
-		const ws = await streamOpenAIResponses(model, fixture.context, { ...options, preferWebsockets: true }).result();
+		const ws = await streamOpenAIResponses(model, toProviderContext(fixture.context, model), {
+			...options,
+			preferWebsockets: true,
+		}).result();
 		expect(ws.stopReason).toBe("stop");
 		expect(ws.content).toContainEqual(expect.objectContaining({ type: "text", text: "WS accepted" }));
 		expect(fixture.httpRequests).toHaveLength(1);
@@ -849,7 +867,11 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 			},
 		});
 		const options = { ...fixture.options, preferWebsockets: true, statefulResponses: true };
-		const first = await streamOpenAIResponses(fixture.model, fixture.context, options).result();
+		const first = await streamOpenAIResponses(
+			fixture.model,
+			toProviderContext(fixture.context, fixture.model),
+			options,
+		).result();
 		expect(first.stopReason).toBe("stop");
 		await fixture.waitForClosed(1);
 		// Bun's server close callback can run before the client even receives completed.
@@ -857,9 +879,12 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 		await clientClosed.promise;
 		const second = await streamOpenAIResponses(
 			fixture.model,
-			{
-				messages: [...fixture.context.messages, first, { role: "user", content: "Next", timestamp: 2 }],
-			},
+			toProviderContext(
+				{
+					messages: [...fixture.context.messages, first, { role: "user", content: "Next", timestamp: 2 }],
+				},
+				fixture.model,
+			),
 			options,
 		).result();
 		expect(second.stopReason).toBe("stop");
@@ -883,7 +908,11 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 			},
 		};
 		for (const turn of [1, 2]) {
-			const result = await streamOpenAIResponses(fixture.model, fixture.context, options).result();
+			const result = await streamOpenAIResponses(
+				fixture.model,
+				toProviderContext(fixture.context, fixture.model),
+				options,
+			).result();
 			expect(result.stopReason).toBe("stop");
 			expect(result.content).toMatchObject([{ type: "text", text: `TURN ${turn}` }]);
 		}
@@ -895,7 +924,7 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 
 	it("rejects previous_response_id injected by onPayload rather than silently changing it", async () => {
 		const fixture = endpoint();
-		const result = await streamOpenAIResponses(fixture.model, fixture.context, {
+		const result = await streamOpenAIResponses(fixture.model, toProviderContext(fixture.context, fixture.model), {
 			...fixture.options,
 			preferWebsockets: true,
 			onPayload: payload => ({ ...(payload as object), previous_response_id: "resp_foreign" }),
@@ -908,7 +937,7 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 
 	it("rejects background requests locally", async () => {
 		const fixture = endpoint();
-		const result = await streamOpenAIResponses(fixture.model, fixture.context, {
+		const result = await streamOpenAIResponses(fixture.model, toProviderContext(fixture.context, fixture.model), {
 			...fixture.options,
 			preferWebsockets: true,
 			extraBody: { background: true },
@@ -984,12 +1013,16 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 		});
 		const controller = new AbortController();
 		const options = { ...fixture.options, preferWebsockets: true };
-		const first = streamOpenAIResponses(fixture.model, fixture.context, {
+		const first = streamOpenAIResponses(fixture.model, toProviderContext(fixture.context, fixture.model), {
 			...options,
 			signal: controller.signal,
 		}).result();
 		await firstSeen.promise;
-		const second = streamOpenAIResponses(fixture.model, fixture.context, options).result();
+		const second = streamOpenAIResponses(
+			fixture.model,
+			toProviderContext(fixture.context, fixture.model),
+			options,
+		).result();
 		await secondSeen.promise;
 		controller.abort();
 		expect((await first).stopReason).toBe("aborted");
@@ -1013,7 +1046,7 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 				else if (failure === "malformed") socket.send("not JSON");
 				else socket.close(1011, "dropped");
 			});
-			const result = await streamOpenAIResponses(fixture.model, fixture.context, {
+			const result = await streamOpenAIResponses(fixture.model, toProviderContext(fixture.context, fixture.model), {
 				...fixture.options,
 				preferWebsockets: true,
 			}).result();
@@ -1030,7 +1063,7 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 			send(socket, textEvents("PARTIAL", "resp_partial").slice(0, 4));
 			socket.close(1011, "dropped after output");
 		});
-		const stream = streamOpenAIResponses(fixture.model, fixture.context, {
+		const stream = streamOpenAIResponses(fixture.model, toProviderContext(fixture.context, fixture.model), {
 			...fixture.options,
 			preferWebsockets: true,
 		});
@@ -1045,7 +1078,7 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 
 	it("closes sockets without provider session state instead of retaining an unreachable pool", async () => {
 		const fixture = endpoint();
-		const result = await streamOpenAIResponses(fixture.model, fixture.context, {
+		const result = await streamOpenAIResponses(fixture.model, toProviderContext(fixture.context, fixture.model), {
 			...fixture.options,
 			preferWebsockets: true,
 			providerSessionState: undefined,
@@ -1058,12 +1091,18 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 	it("releaseSession closes only that conversation and close cleans the remainder", async () => {
 		const fixture = endpoint();
 		const options = { ...fixture.options, preferWebsockets: true };
-		await streamOpenAIResponses(fixture.model, fixture.context, options).result();
-		await streamOpenAIResponses(fixture.model, fixture.context, { ...options, sessionId: "other" }).result();
+		await streamOpenAIResponses(fixture.model, toProviderContext(fixture.context, fixture.model), options).result();
+		await streamOpenAIResponses(fixture.model, toProviderContext(fixture.context, fixture.model), {
+			...options,
+			sessionId: "other",
+		}).result();
 		for (const state of fixture.providerSessionState.values()) state.releaseSession?.("main");
 		await fixture.waitForClosed(1);
 		expect(fixture.sockets.size).toBe(1);
-		await streamOpenAIResponses(fixture.model, fixture.context, { ...options, sessionId: "other" }).result();
+		await streamOpenAIResponses(fixture.model, toProviderContext(fixture.context, fixture.model), {
+			...options,
+			sessionId: "other",
+		}).result();
 		expect(fixture.upgrades).toHaveLength(2);
 		for (const state of fixture.providerSessionState.values()) state.close();
 		await fixture.waitForClosed(2);
@@ -1100,14 +1139,14 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 			await server.stop(true);
 		});
 		const fixture = endpoint();
-		const result = await streamOpenAIResponses(
-			{
-				...fixture.model,
-				baseUrl: `http://127.0.0.1:${server.port}/v1`,
-			},
-			fixture.context,
-			{ ...fixture.options, preferWebsockets: true },
-		).result();
+		const requestModel = {
+			...fixture.model,
+			baseUrl: `http://127.0.0.1:${server.port}/v1`,
+		};
+		const result = await streamOpenAIResponses(requestModel, toProviderContext(fixture.context, requestModel), {
+			...fixture.options,
+			preferWebsockets: true,
+		}).result();
 		expect(result.stopReason).toBe("error");
 		expect(upgradeAttempts).toBe(1);
 		expect(postAttempts).toBe(0);
@@ -1115,7 +1154,7 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 
 	it("handles a signal aborted before the handshake without opening a socket", async () => {
 		const fixture = endpoint();
-		const result = await streamOpenAIResponses(fixture.model, fixture.context, {
+		const result = await streamOpenAIResponses(fixture.model, toProviderContext(fixture.context, fixture.model), {
 			...fixture.options,
 			preferWebsockets: true,
 			signal: AbortSignal.abort(),
@@ -1129,7 +1168,7 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 		const fixture = endpoint(() => {});
 		// The fixture's 1 s first-event deadline: a shorter one can expire during the
 		// WebSocket handshake on a loaded machine, which falls back to HTTP instead.
-		const result = await streamOpenAIResponses(fixture.model, fixture.context, {
+		const result = await streamOpenAIResponses(fixture.model, toProviderContext(fixture.context, fixture.model), {
 			...fixture.options,
 			preferWebsockets: true,
 		}).result();
@@ -1147,12 +1186,20 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 			else send(socket, textEvents("AFTER CLOSE", "resp_after_close"));
 		});
 		const options = { ...fixture.options, preferWebsockets: true };
-		const first = streamOpenAIResponses(fixture.model, fixture.context, options).result();
+		const first = streamOpenAIResponses(
+			fixture.model,
+			toProviderContext(fixture.context, fixture.model),
+			options,
+		).result();
 		await firstSeen.promise;
 		for (const state of fixture.providerSessionState.values()) state.close();
 		expect((await first).stopReason).toBe("error");
 		await fixture.waitForClosed(1);
-		const second = await streamOpenAIResponses(fixture.model, fixture.context, options).result();
+		const second = await streamOpenAIResponses(
+			fixture.model,
+			toProviderContext(fixture.context, fixture.model),
+			options,
+		).result();
 		expect(second.stopReason).toBe("stop");
 		expect(fixture.upgrades).toHaveLength(2);
 		expect(fixture.requests[1]?.body.previous_response_id).toBeUndefined();
@@ -1167,7 +1214,7 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 				},
 			]),
 		);
-		const result = await streamOpenAIResponses(fixture.model, fixture.context, {
+		const result = await streamOpenAIResponses(fixture.model, toProviderContext(fixture.context, fixture.model), {
 			...fixture.options,
 			preferWebsockets: true,
 		}).result();
@@ -1196,7 +1243,7 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 						])
 					: sse(textEvents("HTTP RETRIED", "retried")),
 		});
-		const result = await streamOpenAIResponses(fixture.model, fixture.context, {
+		const result = await streamOpenAIResponses(fixture.model, toProviderContext(fixture.context, fixture.model), {
 			...fixture.options,
 			providerSessionState: undefined,
 			preferWebsockets: true,
@@ -1214,10 +1261,24 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 			else send(socket, textEvents("INDEPENDENT", "independent"));
 		});
 		const options = { ...fixture.options, sessionId: undefined, preferWebsockets: true };
-		expect((await streamOpenAIResponses(fixture.model, fixture.context, options).result()).stopReason).toBe("error");
-		expect((await streamOpenAIResponses(fixture.model, fixture.context, options).result()).content).toMatchObject([
-			{ type: "text", text: "INDEPENDENT" },
-		]);
+		expect(
+			(
+				await streamOpenAIResponses(
+					fixture.model,
+					toProviderContext(fixture.context, fixture.model),
+					options,
+				).result()
+			).stopReason,
+		).toBe("error");
+		expect(
+			(
+				await streamOpenAIResponses(
+					fixture.model,
+					toProviderContext(fixture.context, fixture.model),
+					options,
+				).result()
+			).content,
+		).toMatchObject([{ type: "text", text: "INDEPENDENT" }]);
 		expect(fixture.upgrades).toHaveLength(2);
 		expect(fixture.httpRequests).toHaveLength(0);
 	});
@@ -1229,8 +1290,16 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 			cacheRetention: "none",
 			preferWebsockets: true,
 		};
-		expect((await streamOpenAIResponses(fixture.model, fixture.context, options).result()).stopReason).toBe("error");
-		const result = await streamOpenAIResponses(fixture.model, fixture.context, {
+		expect(
+			(
+				await streamOpenAIResponses(
+					fixture.model,
+					toProviderContext(fixture.context, fixture.model),
+					options,
+				).result()
+			).stopReason,
+		).toBe("error");
+		const result = await streamOpenAIResponses(fixture.model, toProviderContext(fixture.context, fixture.model), {
 			...options,
 			apiKey: "new-test-key",
 		}).result();
@@ -1246,13 +1315,29 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 			else send(socket, textEvents("REPLACEMENT", `replacement_${index}`));
 		});
 		const options = { ...fixture.options, preferWebsockets: true };
-		const old = streamOpenAIResponses(fixture.model, fixture.context, options).result();
+		const old = streamOpenAIResponses(
+			fixture.model,
+			toProviderContext(fixture.context, fixture.model),
+			options,
+		).result();
 		await arrived.promise;
 		for (const state of fixture.providerSessionState.values()) state.releaseSession?.("main");
-		const replacement = streamOpenAIResponses(fixture.model, fixture.context, options).result();
+		const replacement = streamOpenAIResponses(
+			fixture.model,
+			toProviderContext(fixture.context, fixture.model),
+			options,
+		).result();
 		expect((await old).stopReason).toBe("error");
 		expect((await replacement).stopReason).toBe("stop");
-		expect((await streamOpenAIResponses(fixture.model, fixture.context, options).result()).stopReason).toBe("stop");
+		expect(
+			(
+				await streamOpenAIResponses(
+					fixture.model,
+					toProviderContext(fixture.context, fixture.model),
+					options,
+				).result()
+			).stopReason,
+		).toBe("stop");
 		expect(fixture.upgrades).toHaveLength(2);
 		expect(fixture.requests[2]?.connection).toBe(fixture.requests[1]?.connection);
 		expect(fixture.httpRequests).toHaveLength(0);
@@ -1278,17 +1363,20 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 		});
 		const result = await streamOpenAIResponses(
 			fixture.model,
-			{
-				...fixture.context,
-				tools: [
-					{
-						name: "lookup",
-						description: "Look up a value",
-						strict: true,
-						parameters: schemaType({ query: "string" }),
-					},
-				],
-			},
+			toProviderContext(
+				{
+					...fixture.context,
+					tools: [
+						{
+							name: "lookup",
+							description: "Look up a value",
+							strict: true,
+							parameters: schemaType({ query: "string" }),
+						},
+					],
+				},
+				fixture.model,
+			),
 			{ ...fixture.options, preferWebsockets: true },
 		).result();
 		expect(result.content).toMatchObject([{ type: "text", text: "STRICT RECOVERED" }]);
@@ -1314,12 +1402,26 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 			else send(socket, textEvents("EFFORT RECOVERED", `effort_${index}`));
 		});
 		const options: OpenAIResponsesOptions = { ...fixture.options, preferWebsockets: true, reasoning: "high" };
-		expect((await streamOpenAIResponses(fixture.model, fixture.context, options).result()).content).toMatchObject([
-			{ type: "text", text: "EFFORT RECOVERED" },
-		]);
+		expect(
+			(
+				await streamOpenAIResponses(
+					fixture.model,
+					toProviderContext(fixture.context, fixture.model),
+					options,
+				).result()
+			).content,
+		).toMatchObject([{ type: "text", text: "EFFORT RECOVERED" }]);
 		expect(fixture.requests[0]?.body.reasoning).toMatchObject({ effort: "high" });
 		expect(fixture.requests[1]?.body.reasoning).toMatchObject({ effort: "medium" });
-		expect((await streamOpenAIResponses(fixture.model, fixture.context, options).result()).stopReason).toBe("stop");
+		expect(
+			(
+				await streamOpenAIResponses(
+					fixture.model,
+					toProviderContext(fixture.context, fixture.model),
+					options,
+				).result()
+			).stopReason,
+		).toBe("stop");
 		expect(fixture.requests[2]?.body.reasoning).toMatchObject({ effort: "medium" });
 		expect(fixture.upgrades).toHaveLength(1);
 		expect(fixture.httpRequests).toHaveLength(0);
@@ -1344,13 +1446,17 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 			tools: [{ name: "lookup", description: "Look up", parameters: schemaType({ query: "string" }) }],
 		};
 		const options = { ...fixture.options, preferWebsockets: true };
-		expect((await streamOpenAIResponses(fixture.model, context, options).result()).stopReason).toBe("error");
+		expect(
+			(await streamOpenAIResponses(fixture.model, toProviderContext(context, fixture.model), options).result())
+				.stopReason,
+		).toBe("error");
 		expect(fixture.upgrades).toHaveLength(1);
 		expect(fixture.requests).toHaveLength(1);
 		expect(fixture.httpRequests).toHaveLength(0);
-		expect((await streamOpenAIResponses(fixture.model, context, options).result()).content).toMatchObject([
-			{ type: "text", text: "HTTP" },
-		]);
+		expect(
+			(await streamOpenAIResponses(fixture.model, toProviderContext(context, fixture.model), options).result())
+				.content,
+		).toMatchObject([{ type: "text", text: "HTTP" }]);
 		expect(fixture.httpRequests).toHaveLength(1);
 	});
 
@@ -1375,12 +1481,19 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 			...fixture.context,
 			tools: [{ name: "lookup", description: "Look up", parameters: schemaType({ query: "string" }) }],
 		};
-		const failure = await streamOpenAIResponses(fixture.model, context, options).result();
+		const failure = await streamOpenAIResponses(
+			fixture.model,
+			toProviderContext(context, fixture.model),
+			options,
+		).result();
 		expect(failure.stopReason).toBe("error");
 		expect(failure.errorStatus).toBe(429);
 		expect(fixture.requests).toHaveLength(1);
 		expect(fixture.httpRequests).toHaveLength(0);
-		expect((await streamOpenAIResponses(fixture.model, context, options).result()).stopReason).toBe("stop");
+		expect(
+			(await streamOpenAIResponses(fixture.model, toProviderContext(context, fixture.model), options).result())
+				.stopReason,
+		).toBe("stop");
 		expect(fixture.upgrades).toHaveLength(2);
 		expect(fixture.httpRequests).toHaveLength(0);
 	});
@@ -1408,12 +1521,19 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 					]);
 			});
 			const options = { ...fixture.options, preferWebsockets: true };
-			const first = await streamOpenAIResponses(fixture.model, fixture.context, options).result();
+			const first = await streamOpenAIResponses(
+				fixture.model,
+				toProviderContext(fixture.context, fixture.model),
+				options,
+			).result();
 			const failed = await streamOpenAIResponses(
 				fixture.model,
-				{
-					messages: [...fixture.context.messages, first, { role: "user", content: "Next", timestamp: 2 }],
-				},
+				toProviderContext(
+					{
+						messages: [...fixture.context.messages, first, { role: "user", content: "Next", timestamp: 2 }],
+					},
+					fixture.model,
+				),
 				options,
 			).result();
 			expect(failed.stopReason).toBe("error");
@@ -1432,9 +1552,15 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 		const fixture = endpoint(undefined, { rejectUpgrade: () => pendingUpgrade.promise });
 		const options = { ...fixture.options, preferWebsockets: true, streamFirstEventTimeoutMs: 100 };
 		for (let call = 0; call < 3; call++) {
-			expect((await streamOpenAIResponses(fixture.model, fixture.context, options).result()).stopReason).toBe(
-				"stop",
-			);
+			expect(
+				(
+					await streamOpenAIResponses(
+						fixture.model,
+						toProviderContext(fixture.context, fixture.model),
+						options,
+					).result()
+				).stopReason,
+			).toBe("stop");
 		}
 		// One timeout falls back for its own request only; the second consecutive one sticks.
 		expect(fixture.upgrades).toHaveLength(2);
@@ -1465,7 +1591,11 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 		};
 		const texts: string[] = [];
 		for (let call = 0; call < 4; call++) {
-			const result = await streamOpenAIResponses(fixture.model, fixture.context, options).result();
+			const result = await streamOpenAIResponses(
+				fixture.model,
+				toProviderContext(fixture.context, fixture.model),
+				options,
+			).result();
 			expect(result.stopReason).toBe("stop");
 			texts.push(result.content.map(block => (block.type === "text" ? block.text : "")).join(""));
 		}
@@ -1481,8 +1611,16 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 			else send(socket, textEvents("AFTER_PROTOCOL_ERROR", "after_protocol_error"));
 		});
 		const options = { ...fixture.options, preferWebsockets: true };
-		const failed = await streamOpenAIResponses(fixture.model, fixture.context, options).result();
-		const next = await streamOpenAIResponses(fixture.model, fixture.context, options).result();
+		const failed = await streamOpenAIResponses(
+			fixture.model,
+			toProviderContext(fixture.context, fixture.model),
+			options,
+		).result();
+		const next = await streamOpenAIResponses(
+			fixture.model,
+			toProviderContext(fixture.context, fixture.model),
+			options,
+		).result();
 		expect(failed.stopReason).toBe("error");
 		expect(next.content).toMatchObject([{ type: "text", text: "AFTER_PROTOCOL_ERROR" }]);
 		expect(fixture.upgrades).toHaveLength(2);
@@ -1493,7 +1631,7 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 	it("does not turn pre-exchange queue overflow into session-wide SSE downgrade", async () => {
 		const fixture = endpoint();
 		const options = { ...fixture.options, preferWebsockets: true };
-		const failed = await streamOpenAIResponses(fixture.model, fixture.context, {
+		const failed = await streamOpenAIResponses(fixture.model, toProviderContext(fixture.context, fixture.model), {
 			...options,
 			onResponse: async () => {
 				const socket = fixture.sockets.get(1)!;
@@ -1507,7 +1645,11 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 				await fixture.waitForClosed(1);
 			},
 		}).result();
-		const next = await streamOpenAIResponses(fixture.model, fixture.context, options).result();
+		const next = await streamOpenAIResponses(
+			fixture.model,
+			toProviderContext(fixture.context, fixture.model),
+			options,
+		).result();
 		expect(failed.stopReason).toBe("error");
 		expect(next.content).toMatchObject([{ type: "text", text: "WS" }]);
 		expect(failed.errorMessage).toContain("queue");
@@ -1529,16 +1671,28 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 			preferWebsockets: true,
 			cacheRetention: "none",
 		};
-		const first = streamOpenAIResponses(fixture.model, fixture.context, options).result();
+		const first = streamOpenAIResponses(
+			fixture.model,
+			toProviderContext(fixture.context, fixture.model),
+			options,
+		).result();
 		const firstPeer = await firstSocket.promise;
-		const second = streamOpenAIResponses(fixture.model, fixture.context, options).result();
+		const second = streamOpenAIResponses(
+			fixture.model,
+			toProviderContext(fixture.context, fixture.model),
+			options,
+		).result();
 		const secondPeer = await secondSocket.promise;
 		send(firstPeer, textEvents("COMPLETED_SIBLING", "completed_sibling"));
 		expect((await first).stopReason).toBe("stop");
 		await fixture.waitForClosed(1);
 		secondPeer.terminate();
 		expect((await second).stopReason).toBe("error");
-		const next = await streamOpenAIResponses(fixture.model, fixture.context, options).result();
+		const next = await streamOpenAIResponses(
+			fixture.model,
+			toProviderContext(fixture.context, fixture.model),
+			options,
+		).result();
 		expect(next.content).toMatchObject([{ type: "text", text: "HTTP" }]);
 		expect(fixture.upgrades).toHaveLength(2);
 		expect(fixture.requests).toHaveLength(2);
@@ -1612,7 +1766,11 @@ describe("standard OpenAI Responses WebSocket dispatch hold", () => {
 				},
 			};
 			// A fresh socket: the handshake itself waits for the hold.
-			const first = streamOpenAIResponses(fixture.model, fixture.context, options).result();
+			const first = streamOpenAIResponses(
+				fixture.model,
+				toProviderContext(fixture.context, fixture.model),
+				options,
+			).result();
 			await asked.promise;
 			expect(fixture.upgrades).toHaveLength(0);
 			expect(fixture.requests).toHaveLength(0);
@@ -1624,7 +1782,11 @@ describe("standard OpenAI Responses WebSocket dispatch hold", () => {
 			// The reused socket opens nothing; its frame waits for the hold instead.
 			asked = Promise.withResolvers<void>();
 			gate = Promise.withResolvers<void>();
-			const second = streamOpenAIResponses(fixture.model, fixture.context, options).result();
+			const second = streamOpenAIResponses(
+				fixture.model,
+				toProviderContext(fixture.context, fixture.model),
+				options,
+			).result();
 			await asked.promise;
 			expect(fixture.requests).toHaveLength(1);
 			now += 10_000;

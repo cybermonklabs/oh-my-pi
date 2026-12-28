@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from "bun:test";
 import * as http2 from "node:http2";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { streamCursor } from "@oh-my-pi/pi-ai/providers/cursor";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, CursorToolResultHandler, Model, ToolResultMessage } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import {
@@ -567,7 +568,7 @@ async function collectStream(
 	model: Model<"cursor-agent">,
 	options?: { signal?: AbortSignal; onToolResult?: CursorToolResultHandler },
 ) {
-	const stream = streamCursor(model, context, {
+	const stream = streamCursor(model, toProviderContext(context, model), {
 		apiKey: "test-token",
 		signal: options?.signal,
 		onToolResult: options?.onToolResult,
@@ -781,7 +782,8 @@ describe("Cursor terminal lifecycle after turnEnded", () => {
 		scenario = { kind: "hang-after-turn" };
 		const baseUrl = await startServer();
 		const controller = new AbortController();
-		const stream = streamCursor(makeModel(baseUrl), context, {
+		const requestModel = makeModel(baseUrl);
+		const stream = streamCursor(requestModel, toProviderContext(context, requestModel), {
 			apiKey: "test-token",
 			signal: controller.signal,
 		});
@@ -815,7 +817,8 @@ describe("Cursor terminal lifecycle after turnEnded", () => {
 		const paired: string[] = [];
 		const handlerStarted = Promise.withResolvers<void>();
 		const handlerDone = Promise.withResolvers<void>();
-		const stream = streamCursor(makeModel(baseUrl), context, {
+		const requestModel = makeModel(baseUrl);
+		const stream = streamCursor(requestModel, toProviderContext(context, requestModel), {
 			apiKey: "test-token",
 			execHandlers: {
 				async read() {
@@ -880,7 +883,8 @@ describe("Cursor terminal lifecycle after turnEnded", () => {
 		const paired: string[] = [];
 		const handlerStarted = Promise.withResolvers<void>();
 		const handlerDone = Promise.withResolvers<void>();
-		const stream = streamCursor(makeModel(baseUrl), context, {
+		const requestModel = makeModel(baseUrl);
+		const stream = streamCursor(requestModel, toProviderContext(context, requestModel), {
 			apiKey: "test-token",
 			execHandlers: {
 				async read() {
@@ -942,7 +946,8 @@ describe("Cursor terminal lifecycle after turnEnded", () => {
 		const controller = new AbortController();
 		const handlerStarted = Promise.withResolvers<void>();
 		const handlerDone = Promise.withResolvers<void>();
-		const stream = streamCursor(makeModel(baseUrl), context, {
+		const requestModel = makeModel(baseUrl);
+		const stream = streamCursor(requestModel, toProviderContext(context, requestModel), {
 			apiKey: "test-token",
 			signal: controller.signal,
 			execHandlers: {

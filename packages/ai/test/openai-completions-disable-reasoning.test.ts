@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, FetchImpl, Model, ModelSpec } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -89,7 +90,7 @@ async function captureDisableReasoningPayload(model: Model<"openai-completions">
 		{ preconnect: fetch.preconnect },
 	);
 
-	const result = await streamOpenAICompletions(model, testContext, {
+	const result = await streamOpenAICompletions(model, toProviderContext(testContext, model), {
 		apiKey: "test-key",
 		fetch: fetchMock,
 		disableReasoning: true,
@@ -131,16 +132,19 @@ describe("OpenAI completions disableReasoning and thinking dialects", () => {
 		const { promise, resolve } = Promise.withResolvers<Record<string, unknown>>();
 		streamOpenAICompletions(
 			model,
-			{
-				messages: testContext.messages,
-				tools: [
-					{
-						name: "read",
-						description: "Read a file",
-						parameters: { type: "object", properties: {} },
-					},
-				],
-			},
+			toProviderContext(
+				{
+					messages: testContext.messages,
+					tools: [
+						{
+							name: "read",
+							description: "Read a file",
+							parameters: { type: "object", properties: {} },
+						},
+					],
+				},
+				model,
+			),
 			{
 				apiKey: "test-key",
 				fetch: createMockFetchForQwen(resolve),
@@ -153,7 +157,7 @@ describe("OpenAI completions disableReasoning and thinking dialects", () => {
 		expect(payload.reasoning_effort).toBe("none");
 
 		const { promise: noToolsPromise, resolve: resolveNoTools } = Promise.withResolvers<Record<string, unknown>>();
-		streamOpenAICompletions(model, testContext, {
+		streamOpenAICompletions(model, toProviderContext(testContext, model), {
 			apiKey: "test-key",
 			fetch: createMockFetchForQwen(resolveNoTools),
 			reasoning: "high",
@@ -213,7 +217,7 @@ describe("OpenAI completions disableReasoning and thinking dialects", () => {
 
 		// 1. Enabled check using stream call
 		const { promise, resolve } = Promise.withResolvers<unknown>();
-		streamOpenAICompletions(model, testContext, {
+		streamOpenAICompletions(model, toProviderContext(testContext, model), {
 			apiKey: "test-key",
 			fetch: createMockFetchForQwen(resolve),
 			reasoning: "medium",
@@ -225,16 +229,19 @@ describe("OpenAI completions disableReasoning and thinking dialects", () => {
 		const { promise: p2, resolve: r2 } = Promise.withResolvers<unknown>();
 		streamOpenAICompletions(
 			model,
-			{
-				messages: testContext.messages,
-				tools: [
-					{
-						name: "read",
-						description: "Read a file",
-						parameters: { type: "object", properties: {} },
-					},
-				],
-			},
+			toProviderContext(
+				{
+					messages: testContext.messages,
+					tools: [
+						{
+							name: "read",
+							description: "Read a file",
+							parameters: { type: "object", properties: {} },
+						},
+					],
+				},
+				model,
+			),
 			{
 				apiKey: "test-key",
 				fetch: createMockFetchForQwen(r2),
@@ -265,7 +272,7 @@ describe("OpenAI completions disableReasoning and thinking dialects", () => {
 		});
 
 		const { promise, resolve } = Promise.withResolvers<unknown>();
-		streamOpenAICompletions(model, testContext, {
+		streamOpenAICompletions(model, toProviderContext(testContext, model), {
 			apiKey: "test-key",
 			fetch: createMockFetchForQwen(resolve),
 			reasoning: "medium",
@@ -282,7 +289,7 @@ describe("OpenAI completions disableReasoning and thinking dialects", () => {
 		const model = getBundledModel<"openai-completions">("fireworks", "qwen3.7-plus");
 
 		const { promise, resolve } = Promise.withResolvers<unknown>();
-		streamOpenAICompletions(model, testContext, {
+		streamOpenAICompletions(model, toProviderContext(testContext, model), {
 			apiKey: "test-key",
 			fetch: createMockFetchForQwen(resolve),
 			// no reasoning requested
@@ -322,7 +329,7 @@ describe("OpenAI completions disableReasoning and thinking dialects", () => {
 		});
 
 		const { promise, resolve } = Promise.withResolvers<unknown>();
-		streamOpenAICompletions(model, testContext, {
+		streamOpenAICompletions(model, toProviderContext(testContext, model), {
 			apiKey: "test-key",
 			fetch: createMockFetchForQwen(resolve),
 			reasoning: "medium",
@@ -333,16 +340,19 @@ describe("OpenAI completions disableReasoning and thinking dialects", () => {
 		const { promise: p2, resolve: r2 } = Promise.withResolvers<unknown>();
 		streamOpenAICompletions(
 			model,
-			{
-				messages: testContext.messages,
-				tools: [
-					{
-						name: "read",
-						description: "Read a file",
-						parameters: { type: "object", properties: {} },
-					},
-				],
-			},
+			toProviderContext(
+				{
+					messages: testContext.messages,
+					tools: [
+						{
+							name: "read",
+							description: "Read a file",
+							parameters: { type: "object", properties: {} },
+						},
+					],
+				},
+				model,
+			),
 			{
 				apiKey: "test-key",
 				fetch: createMockFetchForQwen(r2),

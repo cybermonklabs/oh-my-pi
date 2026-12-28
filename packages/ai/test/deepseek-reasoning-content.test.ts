@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { renderDemotedThinking } from "@oh-my-pi/pi-ai/dialect";
 import { convertMessages, streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { AssistantMessage, FetchImpl, Model, ModelSpec, ThinkingContent, ToolCall } from "@oh-my-pi/pi-ai/types";
 import { removeDsmlToolMarkupLeak } from "@oh-my-pi/pi-ai/utils/dsml-leak";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -644,7 +645,11 @@ describe("DeepSeek reasoning_content tool-call replay", () => {
 			);
 			const options = { apiKey: "k", fetch: fetchMock, reasoning: Effort.High };
 			const user = { role: "user" as const, content: "go", timestamp: 0 };
-			const first = await streamOpenAICompletions(model, { messages: [user] }, options).result();
+			const first = await streamOpenAICompletions(
+				model,
+				toProviderContext({ messages: [user] }, model),
+				options,
+			).result();
 			expect(first.content[0]).toMatchObject({ type: "thinking", thinking: "Check the file." });
 
 			const toolResult = {
@@ -655,7 +660,11 @@ describe("DeepSeek reasoning_content tool-call replay", () => {
 				isError: false,
 				timestamp: 1,
 			};
-			await streamOpenAICompletions(model, { messages: [user, first, toolResult] }, options).result();
+			await streamOpenAICompletions(
+				model,
+				toProviderContext({ messages: [user, first, toolResult] }, model),
+				options,
+			).result();
 			const replay = bodies[1]?.messages.find(message => message.role === "assistant");
 			expect(replay?.content).toEqual([{ type: "thinking", thinking: [{ type: "text", text: "Check the file." }] }]);
 			expect(replay?.tool_calls).toHaveLength(1);

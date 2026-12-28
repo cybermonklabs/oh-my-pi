@@ -28,6 +28,7 @@ import type {
 	FetchImpl,
 	Model,
 	ModelSpec,
+	ProviderContext,
 	SimpleStreamOptions,
 	TransportWrapper,
 	Usage,
@@ -235,7 +236,7 @@ describe("beforeDispatch", () => {
 		const keys: unknown[] = [];
 		registerCustomApi(
 			API,
-			(_model: Model<Api>, _context: Context, options?: SimpleStreamOptions) => {
+			(_model: Model<Api>, _context: ProviderContext, options?: SimpleStreamOptions) => {
 				keys.push(options?.apiKey);
 				const stream = new AssistantMessageEventStream();
 				queueMicrotask(() => {

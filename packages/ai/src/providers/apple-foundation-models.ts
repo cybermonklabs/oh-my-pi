@@ -31,6 +31,7 @@ import { AssistantMessageEventStream } from "../utils/event-stream";
 import { decodeFoundationModelsArguments, toFoundationModelsSchema, toolWireSchema } from "../utils/schema";
 import { transformMessages } from "./transform-messages";
 import { joinTextWithImagePlaceholder, partitionVisionContent } from "./vision-guard";
+import { providerRequestContext } from "../provider-context";
 
 /** Options for the `apple-foundation-models` API. */
 export interface AppleFoundationModelsOptions extends StreamOptions {
@@ -244,9 +245,10 @@ async function* generate(request: GenerateRequest, signal: AbortSignal | undefin
 /** Streams one turn from the on-device Apple Foundation Model. */
 export const streamAppleFoundationModels: StreamFunction<"apple-foundation-models"> = (
 	model,
-	context,
+	providerContext,
 	options = {},
 ) => {
+	const context = providerRequestContext(providerContext, model);
 	const stream = new AssistantMessageEventStream();
 	const output: AssistantMessage = {
 		role: "assistant",

@@ -9,6 +9,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import type { Api, AssistantMessage, Model } from "@oh-my-pi/pi-ai";
+import { toProviderContext } from "@oh-my-pi/pi-ai";
 import * as envApiKey from "@oh-my-pi/pi-ai/env-api-key";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { AnthropicMessages } from "@oh-my-pi/pi-ai/providers/anthropic-client";
@@ -133,11 +134,15 @@ describe("rate-limit retry: a rate limit reported inside the response stream", (
 			streamFn: (model, context, options) => {
 				requestedModels.push(model.id);
 				if (model.id === PRIMARY) {
-					return streamAnthropic(model as Model<"anthropic-messages">, context, {
-						...options,
-						apiKey: `${model.provider}-test-key`,
-						providerRetryWait: async () => {},
-					});
+					return streamAnthropic(
+						model as Model<"anthropic-messages">,
+						toProviderContext(context, model as Model<"anthropic-messages">),
+						{
+							...options,
+							apiKey: `${model.provider}-test-key`,
+							providerRetryWait: async () => {},
+						},
+					);
 				}
 				return answerStream(model, `Answered on ${model.id}`);
 			},

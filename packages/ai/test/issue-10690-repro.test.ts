@@ -4,6 +4,7 @@ import {
 	convertResponsesAssistantMessage,
 	SYNTHETIC_REASONING_REPLAY_PLACEHOLDER,
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import { createOpenAIResponsesHistoryPayload } from "@oh-my-pi/pi-ai/utils";
 import type { AssistantMessage, Context, Model } from "@oh-my-pi/pi-ai/types";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -42,7 +43,7 @@ function abortedSignal(): AbortSignal {
 
 function capture(model: Model<"openai-responses">, context: Context): Promise<ResponsesPayload> {
 	const { promise, resolve } = Promise.withResolvers<ResponsesPayload>();
-	streamOpenAIResponses(model, context, {
+	streamOpenAIResponses(model, toProviderContext(context, model), {
 		apiKey: "sk-test",
 		reasoning: Effort.XHigh,
 		signal: abortedSignal(),

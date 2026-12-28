@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { streamAnthropic } from "../src/providers/anthropic";
 import type { AnthropicMessagesClientLike } from "../src/providers/anthropic-client";
+import { toProviderContext } from "../src/stream";
 import type { Context, Model } from "../src/types";
 import { waitForDelayOrAbort } from "./helpers";
 
@@ -134,7 +135,7 @@ describe("anthropic ping keepalive idle cap", () => {
 		const providerRetryWait = vi.fn(async () => {});
 
 		let settled = false;
-		const resultPromise = streamAnthropic(model, context, {
+		const resultPromise = streamAnthropic(model, toProviderContext(context, model), {
 			client,
 			streamFirstEventTimeoutMs: 1_000,
 			streamIdleTimeoutMs: 1_000,
@@ -195,7 +196,7 @@ describe("anthropic ping keepalive idle cap", () => {
 		});
 		const providerRetryWait = vi.fn(async () => {});
 		let settled = false;
-		const resultPromise = streamAnthropic(model, context, {
+		const resultPromise = streamAnthropic(model, toProviderContext(context, model), {
 			client,
 			signal: controller.signal,
 			streamFirstEventTimeoutMs: 1_000,
@@ -246,7 +247,7 @@ describe("anthropic ping keepalive idle cap", () => {
 		const providerRetryWait = vi.fn(async () => {});
 
 		let settled = false;
-		const resultPromise = streamAnthropic(model, context, {
+		const resultPromise = streamAnthropic(model, toProviderContext(context, model), {
 			client,
 			streamFirstEventTimeoutMs: 1_000,
 			streamIdleTimeoutMs: 1_000,

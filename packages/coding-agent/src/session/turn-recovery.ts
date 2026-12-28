@@ -879,8 +879,22 @@ export interface JournalGuard {
 	readonly place: JournalPlace;
 }
 
-/** How many unwritten empty turns' places a session keeps ({@link TurnRecovery} `#unwrittenEmptyTurnPlaces`). */
-const UNWRITTEN_EMPTY_TURN_PLACES_KEPT = 32;
+/**
+ * How many places of unwritten empty turns a session holds before it says so, once ({@link TurnRecovery}
+ * `#unwrittenEmptyTurnPlaces`): a sanity bound, not a cap. A place leaves only with its turn.
+ */
+const UNWRITTEN_EMPTY_TURN_PLACES_SANITY_BOUND = 10_000;
+
+/**
+ * Where a content-less error turn its message_end did not write belongs
+ * ({@link TurnRecovery.noteUnwrittenEmptyTurn}).
+ */
+interface UnwrittenEmptyTurnPlace {
+	/** The stored branch's end as the session's persistence reached the turn. */
+	readonly after: string | undefined;
+	/** Whether the turn's run is over: its end routine ended, the conversation changed or the session is going. */
+	ended: boolean;
+}
 
 /**
  * The owner of rows whose ownership nothing takes back once held: a retry close took its saga before its first await
@@ -1713,7 +1727,11 @@ export class TurnRecovery {
 				end: settled.announced ? { success: false, attempt: context.attempt, finalError: reason } : undefined,
 			};
 		});
-		await closed;
+		try {
+			await closed;
+		} finally {
+			this.#retireEndedEmptyTurnPlaces();
+		}
 	}
 
 	/** Runs `routine` as end routine (or resume) `token`: what it decides and schedules is that end's. */
@@ -1788,6 +1806,49 @@ export class TurnRecovery {
 	/** The session began its disposal: an attempt no live run owns waits for the disposal's cancellation to settle it. */
 	beginDispose(): void {
 		this.#step({ type: "dispose-begin" });
+	}
+
+	/**
+	 * The end routine of a run is over, and the run's own messages (`agent_end`'s, `messages`) are stored, so the places
+	 * of its unwritten empty turns are noted ({@link noteUnwrittenEmptyTurn}). Each such place goes as soon as no retry
+	 * can still write its turn ({@link #retireEndedEmptyTurnPlaces}).
+	 */
+	retireRunTurns(messages: readonly AgentMessage[]): void {
+		for (const message of messages) {
+			if (message.role !== "assistant" || message.turnId === undefined) continue;
+			const place = this.#unwrittenEmptyTurnPlaces.get(message.turnId);
+			if (place) place.ended = true;
+		}
+		this.#retireEndedEmptyTurnPlaces();
+	}
+
+	/**
+	 * The conversation changes (a session transition) or the session is being disposed: the run of every turn whose
+	 * place the session holds is over, and each place goes as soon as no retry can still write its turn.
+	 */
+	retireAllTurns(): void {
+		for (const place of this.#unwrittenEmptyTurnPlaces.values()) place.ended = true;
+		this.#retireEndedEmptyTurnPlaces();
+	}
+
+	/** How many places of unwritten empty turns the session holds ({@link noteUnwrittenEmptyTurn}): a test seam. */
+	get unwrittenEmptyTurnPlaceCount(): number {
+		return this.#unwrittenEmptyTurnPlaces.size;
+	}
+
+	/**
+	 * Drops the place of each turn whose run is over, once nothing can write such a turn: no retry attempt is open or
+	 * parked, no end routine, resume or follow-up work runs, and no retry's end write runs. The writers of a failed turn
+	 * are its run's end routine and the retry that took the failure; with both over, the turn is never written.
+	 */
+	#retireEndedEmptyTurnPlaces(): void {
+		if (this.#unwrittenEmptyTurnPlaces.size === 0) return;
+		const ownership = this.#ownership;
+		if (ownership.open || ownership.parked > 0 || ownership.liveEnds > 0 || ownership.pendingSuccessors > 0) return;
+		if (this.#sagaEndWrites.size > 0 || this.#parkedRoutines.size > 0) return;
+		for (const [turnId, place] of this.#unwrittenEmptyTurnPlaces) {
+			if (place.ended) this.#unwrittenEmptyTurnPlaces.delete(turnId);
+		}
 	}
 
 	/**
@@ -2823,7 +2884,10 @@ export class TurnRecovery {
 			() => {},
 		);
 		this.#sagaEndWrites.add(pending);
-		void pending.then(() => this.#sagaEndWrites.delete(pending));
+		void pending.then(() => {
+			this.#sagaEndWrites.delete(pending);
+			this.#retireEndedEmptyTurnPlaces();
+		});
 		return { published: published.promise, done };
 	}
 
@@ -2877,26 +2941,33 @@ export class TurnRecovery {
 
 	/**
 	 * Where each content-less error turn its message_end did not write belongs ({@link noteUnwrittenEmptyTurn}), by the
-	 * turn's persistence key: the stored branch's end as the session's persistence reached the turn. Keyed by the turn,
-	 * not by its message object: the end that writes it later holds the run's settled copy of the turn, another object
-	 * than the one its message_end carried. A key leaves when its turn is written, and the oldest past
-	 * {@link UNWRITTEN_EMPTY_TURN_PLACES_KEPT} (turns a retry replaced, never written).
+	 * turn's own id (`turnId`): the end that writes it later holds another copy of the turn (the run's settled copy),
+	 * which keeps the id, and two turns can share every other field. A place leaves only with its turn: when the turn is
+	 * written ({@link #persistTerminalEmptyErrorTurn}), or once its run is over and nothing can write it any more
+	 * ({@link retireRunTurns}, {@link retireAllTurns}). No size bound drops one.
 	 */
-	readonly #unwrittenEmptyTurnPlaces = new Map<string, string | undefined>();
+	readonly #unwrittenEmptyTurnPlaces = new Map<string, UnwrittenEmptyTurnPlace>();
+	/** Whether the session said that it holds more places than {@link UNWRITTEN_EMPTY_TURN_PLACES_SANITY_BOUND}. */
+	#unwrittenEmptyTurnPlacesReported = false;
 
 	/**
-	 * Notes the place of `message`, a content-less error turn its message_end does not write, as that write's step on
-	 * the session's persistence tail runs: the branch ends at the turn's input and the run's earlier rows, and nothing
-	 * the tail stores later (a reply from outside the run) is there yet. A later writer of the turn
-	 * ({@link #persistTerminalEmptyErrorTurn}) puts it there, before those rows. The first note holds.
+	 * Notes the place of `message`, a content-less error turn of a run that its message_end does not write, as that
+	 * write's step on the session's persistence tail runs: the branch ends at the turn's input and the run's earlier
+	 * rows, and nothing the tail stores later (a reply from outside the run) is there yet. A later writer of the turn
+	 * ({@link #persistTerminalEmptyErrorTurn}) puts it there, before those rows. The first note holds. A turn without
+	 * an id (no agent loop started it) gets no place.
 	 */
 	noteUnwrittenEmptyTurn(message: AssistantMessage): void {
-		const key = sessionMessagePersistenceKey(message);
-		if (key === undefined || this.#unwrittenEmptyTurnPlaces.has(key)) return;
-		this.#unwrittenEmptyTurnPlaces.set(key, this.#journal.branchEnd());
-		if (this.#unwrittenEmptyTurnPlaces.size > UNWRITTEN_EMPTY_TURN_PLACES_KEPT) {
-			const [oldest] = this.#unwrittenEmptyTurnPlaces.keys();
-			if (oldest !== undefined) this.#unwrittenEmptyTurnPlaces.delete(oldest);
+		const turnId = message.turnId;
+		if (turnId === undefined || this.#unwrittenEmptyTurnPlaces.has(turnId)) return;
+		this.#unwrittenEmptyTurnPlaces.set(turnId, { after: this.#journal.branchEnd(), ended: false });
+		const count = this.#unwrittenEmptyTurnPlaces.size;
+		if (count > UNWRITTEN_EMPTY_TURN_PLACES_SANITY_BOUND && !this.#unwrittenEmptyTurnPlacesReported) {
+			this.#unwrittenEmptyTurnPlacesReported = true;
+			logger.warn("The session holds more places of unwritten empty turns than expected; none is dropped", {
+				count,
+				bound: UNWRITTEN_EMPTY_TURN_PLACES_SANITY_BOUND,
+			});
 		}
 	}
 
@@ -2921,16 +2992,21 @@ export class TurnRecovery {
 		if (this.#walkDroppedTurns.has(message) && this.#walkDroppedTurns.get(message) === message.errorMessage) {
 			return;
 		}
-		if (this.#host.sessionMessageAlreadyPersisted(message)) return;
+		const turnId = message.turnId;
+		if (this.#host.sessionMessageAlreadyPersisted(message)) {
+			if (turnId !== undefined) this.#unwrittenEmptyTurnPlaces.delete(turnId);
+			return;
+		}
 		await settleRequestCapture(message);
-		if (this.#host.sessionMessageAlreadyPersisted(message)) return;
-		const key = sessionMessagePersistenceKey(message);
-		if (key !== undefined && this.#unwrittenEmptyTurnPlaces.has(key)) {
-			if (this.#journal.appendTurnAt(guard, message, this.#unwrittenEmptyTurnPlaces.get(key))) {
-				this.#unwrittenEmptyTurnPlaces.delete(key);
-			}
-		} else {
+		if (this.#host.sessionMessageAlreadyPersisted(message)) {
+			if (turnId !== undefined) this.#unwrittenEmptyTurnPlaces.delete(turnId);
+			return;
+		}
+		const place = turnId === undefined ? undefined : this.#unwrittenEmptyTurnPlaces.get(turnId);
+		if (turnId === undefined || !place) {
 			this.#journal.appendTurn(guard, message);
+		} else if (this.#journal.appendTurnAt(guard, message, place.after)) {
+			this.#unwrittenEmptyTurnPlaces.delete(turnId);
 		}
 	}
 

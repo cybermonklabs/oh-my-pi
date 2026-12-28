@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, setSystemTime, test, vi } from "bun:test";
+import { toProviderContext } from "@oh-my-pi/pi-ai";
 import * as compatAuth from "@oh-my-pi/pi-catalog/compat/auth";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -4729,7 +4730,10 @@ describe("ModelRegistry runtime discovery", () => {
 		};
 		await streamOpenAICompletions(
 			advertised as Model<"openai-completions">,
-			{ messages: [{ role: "user", content: "Reply with exactly OK.", timestamp: Date.now() }] },
+			toProviderContext(
+				{ messages: [{ role: "user", content: "Reply with exactly OK.", timestamp: Date.now() }] },
+				advertised as Model<"openai-completions">,
+			),
 			{ apiKey: "TEST_KEY", fetch: chatFetch, reasoning: "high" },
 		).result();
 		expect(requestPayload?.reasoning_effort).toBe("high");
@@ -5411,7 +5415,10 @@ describe("ModelRegistry runtime discovery", () => {
 		};
 		await streamOpenAICompletions(
 			advertised as Model<"openai-completions">,
-			{ messages: [{ role: "user", content: "Reply with exactly OK.", timestamp: Date.now() }] },
+			toProviderContext(
+				{ messages: [{ role: "user", content: "Reply with exactly OK.", timestamp: Date.now() }] },
+				advertised as Model<"openai-completions">,
+			),
 			{ apiKey: "TEST_KEY", fetch: chatFetch, reasoning: "max" },
 		).result();
 		expect(requestPayload?.reasoning_effort).toBe("max");
@@ -5420,7 +5427,10 @@ describe("ModelRegistry runtime discovery", () => {
 		// so a user picking "off" still paid for reasoning.
 		await streamOpenAICompletions(
 			advertised as Model<"openai-completions">,
-			{ messages: [{ role: "user", content: "Reply with exactly OK.", timestamp: Date.now() }] },
+			toProviderContext(
+				{ messages: [{ role: "user", content: "Reply with exactly OK.", timestamp: Date.now() }] },
+				advertised as Model<"openai-completions">,
+			),
 			{ apiKey: "TEST_KEY", fetch: chatFetch, disableReasoning: true },
 		).result();
 		expect(requestPayload?.reasoning_effort).toBe("none");

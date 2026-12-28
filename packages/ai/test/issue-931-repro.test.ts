@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, Model, OpenAICompat } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -19,7 +20,7 @@ function captureResponsesPayload(
 	reasoning: "minimal" | "low" | "medium" | "high" | "xhigh",
 ): Promise<Record<string, unknown>> {
 	const { promise, resolve } = Promise.withResolvers<Record<string, unknown>>();
-	streamOpenAIResponses(model, testContext, {
+	streamOpenAIResponses(model, toProviderContext(testContext, model), {
 		apiKey: "test-key",
 		signal: createAbortedSignal(),
 		reasoning,

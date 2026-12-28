@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Api, Context, Model, ModelSpec } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { COPILOT_API_HEADERS } from "@oh-my-pi/pi-catalog/wire/github-copilot";
@@ -63,7 +64,7 @@ describe("GitHub Copilot long-context variant wire model id", () => {
 		});
 
 		const model = makeLongContextVariant({ api: "anthropic-messages" });
-		const result = await streamAnthropic(model, testContext, {
+		const result = await streamAnthropic(model, toProviderContext(testContext, model), {
 			apiKey: "ghu_test_copilot_token",
 			fetch: fetchMock as unknown as typeof fetch,
 		}).result();
@@ -85,7 +86,7 @@ describe("GitHub Copilot long-context variant wire model id", () => {
 			requestModelId: "gpt-5.5",
 			name: "GPT-5.5 (1M)",
 		});
-		const result = await streamOpenAIResponses(model, testContext, {
+		const result = await streamOpenAIResponses(model, toProviderContext(testContext, model), {
 			apiKey: "ghu_test_copilot_token",
 			fetch: fetchMock as unknown as typeof fetch,
 		}).result();
@@ -107,7 +108,7 @@ describe("GitHub Copilot long-context variant wire model id", () => {
 			requestModelId: "gemini-3.1-pro-preview",
 			name: "Gemini 3.1 Pro (1M)",
 		});
-		const result = await streamOpenAICompletions(model, testContext, {
+		const result = await streamOpenAICompletions(model, toProviderContext(testContext, model), {
 			apiKey: "ghu_test_copilot_token",
 			fetch: fetchMock as unknown as typeof fetch,
 		}).result();
@@ -173,7 +174,7 @@ describe("GitHub Copilot Responses image detail clamp (#2822)", () => {
 			// The mocked fetch returns 401; this test only cares about what was
 			// serialized onto the wire, which `fetchMock` captures into `body`
 			// before `.result()` settles. Tolerate the result rejecting.
-			await streamOpenAIResponses(model, context, {
+			await streamOpenAIResponses(model, toProviderContext(context, model), {
 				apiKey: "ghu_test_copilot_token",
 				fetch: fetchMock as unknown as typeof fetch,
 			}).result();

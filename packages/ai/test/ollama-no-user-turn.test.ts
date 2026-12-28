@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import type { Context } from "@oh-my-pi/pi-ai";
 import { streamOllama } from "@oh-my-pi/pi-ai/providers/ollama";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
 interface OllamaChatMessagePayload {
@@ -59,7 +60,11 @@ describe("Ollama no-user-turn handling", () => {
 			],
 		};
 
-		await streamOllama(createOllamaModel(), context, { apiKey: "test-key", fetch: fetchMock }).result();
+		const requestModel = createOllamaModel();
+		await streamOllama(requestModel, toProviderContext(context, requestModel), {
+			apiKey: "test-key",
+			fetch: fetchMock,
+		}).result();
 
 		const roles = payload?.messages?.map(m => m.role);
 		expect(roles).toContain("user");
@@ -76,7 +81,8 @@ describe("Ollama no-user-turn handling", () => {
 			messages: [{ role: "user", content: "hi", timestamp: 0 }],
 		};
 
-		const result = await streamOllama(createOllamaModel(), context, {
+		const requestModel = createOllamaModel();
+		const result = await streamOllama(requestModel, toProviderContext(context, requestModel), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 			providerRetryWait: async () => {},

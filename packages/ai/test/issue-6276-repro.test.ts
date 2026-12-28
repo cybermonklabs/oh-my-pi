@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { streamBedrock } from "@oh-my-pi/pi-ai/providers/amazon-bedrock";
 import { crc32 } from "@oh-my-pi/pi-ai/providers/aws-eventstream";
-import { streamSimple } from "@oh-my-pi/pi-ai/stream";
+import { streamSimple, toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
@@ -104,7 +104,8 @@ async function capturePayload(options: {
 	const controller = new AbortController();
 	controller.abort();
 	const { promise, resolve } = Promise.withResolvers<GuardrailPayload>();
-	const stream = streamBedrock(model(), context, {
+	const requestModel = model();
+	const stream = streamBedrock(requestModel, toProviderContext(context, requestModel), {
 		...options,
 		bearerToken: "test-token",
 		signal: controller.signal,
@@ -175,7 +176,8 @@ describe("issue #6276 — Amazon Bedrock guardrails", () => {
 	});
 
 	it("keeps model content filtering distinct from guardrail intervention", async () => {
-		const result = await streamBedrock(model(), context, {
+		const requestModel = model();
+		const result = await streamBedrock(requestModel, toProviderContext(context, requestModel), {
 			bearerToken: "test-token",
 			fetch: stopReasonFetch("content_filtered"),
 		}).result();

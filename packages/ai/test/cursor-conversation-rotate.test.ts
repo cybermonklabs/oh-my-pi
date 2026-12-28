@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from "bun:test";
 import * as http2 from "node:http2";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { streamCursor } from "@oh-my-pi/pi-ai/providers/cursor";
-import { streamSimple } from "@oh-my-pi/pi-ai/stream";
+import { streamSimple, toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import {
@@ -286,7 +286,8 @@ async function runToEnd(
 	sessionId: string,
 	ctx: Context = context,
 ): Promise<{ type: "done" | "error"; message?: string; errorId?: number; errorStatus?: number }> {
-	const stream = streamCursor(makeModel(baseUrl), ctx, { apiKey: "test-token", sessionId });
+	const requestModel = makeModel(baseUrl);
+	const stream = streamCursor(requestModel, toProviderContext(ctx, requestModel), { apiKey: "test-token", sessionId });
 	let terminal: { type: "done" | "error"; message?: string; errorId?: number; errorStatus?: number } = {
 		type: "done",
 	};
@@ -384,7 +385,8 @@ describe("Cursor conversationId rotation (issue #8345)", () => {
 			return undefined;
 		};
 		const run = async () => {
-			const stream = streamCursor(makeModel(baseUrl), resumeContext(), {
+			const requestModel = makeModel(baseUrl);
+			const stream = streamCursor(requestModel, toProviderContext(resumeContext(), requestModel), {
 				apiKey: "test-token",
 				sessionId: "sess-resume",
 				onPayload: capture,

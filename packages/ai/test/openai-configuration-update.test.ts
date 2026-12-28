@@ -5,6 +5,7 @@ import {
 	planStableOpenAIEffort,
 } from "@oh-my-pi/pi-ai/providers/openai-configuration-update";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, FetchImpl, Model, ProviderSessionState } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
@@ -182,24 +183,35 @@ describe("openai-codex configuration_update", () => {
 		const history = [firstUser, firstAssistant, secondUser, secondAssistant];
 		const sidePrompt = { role: "user" as const, content: "side", timestamp: 5 };
 
-		await buildTransformedCodexRequestBody(model, turnContext([firstUser]), { ...parent, reasoning: "high" });
+		await buildTransformedCodexRequestBody(model, toProviderContext(turnContext([firstUser]), model), {
+			...parent,
+			reasoning: "high",
+		});
 		const parentFollowUp = await buildTransformedCodexRequestBody(
 			model,
-			turnContext([firstUser, firstAssistant, secondUser]),
+			toProviderContext(turnContext([firstUser, firstAssistant, secondUser]), model),
 			{ ...parent, reasoning: "medium" },
 		);
-		const plain = await buildTransformedCodexRequestBody(model, turnContext([...history, sidePrompt]), {
-			...side,
-			reasoning: "medium",
-		});
-		const minimized = await buildTransformedCodexRequestBody(model, turnContext([...history, sidePrompt]), {
-			...side,
-			reasoning: "medium",
-			minimizeEffort: true,
-		});
+		const plain = await buildTransformedCodexRequestBody(
+			model,
+			toProviderContext(turnContext([...history, sidePrompt]), model),
+			{
+				...side,
+				reasoning: "medium",
+			},
+		);
+		const minimized = await buildTransformedCodexRequestBody(
+			model,
+			toProviderContext(turnContext([...history, sidePrompt]), model),
+			{
+				...side,
+				reasoning: "medium",
+				minimizeEffort: true,
+			},
+		);
 		const parentNext = await buildTransformedCodexRequestBody(
 			model,
-			turnContext([...history, { role: "user", content: "three", timestamp: 6 }]),
+			toProviderContext(turnContext([...history, { role: "user", content: "three", timestamp: 6 }]), model),
 			{ ...parent, reasoning: "medium" },
 		);
 
@@ -213,14 +225,19 @@ describe("openai-codex configuration_update", () => {
 
 	it("keeps a minimized side request at the requested effort when the parent has no baseline", async () => {
 		// Lowering the request-level effort would forfeit the cached prefix.
-		const body = await buildTransformedCodexRequestBody(createCodexModel("gpt-6-astra"), turnContext([firstUser]), {
-			apiKey: "token",
-			sessionId: "fresh:side:1",
-			parentSessionId: "fresh",
-			providerSessionState: new Map<string, ProviderSessionState>(),
-			reasoning: "high",
-			minimizeEffort: true,
-		});
+		const requestModel = createCodexModel("gpt-6-astra");
+		const body = await buildTransformedCodexRequestBody(
+			requestModel,
+			toProviderContext(turnContext([firstUser]), requestModel),
+			{
+				apiKey: "token",
+				sessionId: "fresh:side:1",
+				parentSessionId: "fresh",
+				providerSessionState: new Map<string, ProviderSessionState>(),
+				reasoning: "high",
+				minimizeEffort: true,
+			},
+		);
 		expect(body.reasoning?.effort).toBe("high");
 		expect(shape(body.input)).toEqual(["user"]);
 	});
@@ -230,7 +247,7 @@ describe("openai-codex configuration_update", () => {
 		const providerSessionState = new Map<string, ProviderSessionState>();
 		const options = { apiKey: "token", sessionId: "astra-session", providerSessionState };
 
-		const first = await buildTransformedCodexRequestBody(model, turnContext([firstUser]), {
+		const first = await buildTransformedCodexRequestBody(model, toProviderContext(turnContext([firstUser]), model), {
 			...options,
 			reasoning: "low",
 		});
@@ -238,7 +255,7 @@ describe("openai-codex configuration_update", () => {
 
 		const second = await buildTransformedCodexRequestBody(
 			model,
-			turnContext([firstUser, firstAssistant, secondUser]),
+			toProviderContext(turnContext([firstUser, firstAssistant, secondUser]), model),
 			{ ...options, reasoning: "high" },
 		);
 		expect(second.reasoning?.effort).toBe("low");
@@ -254,10 +271,13 @@ describe("openai-codex configuration_update", () => {
 		const providerSessionState = new Map<string, ProviderSessionState>();
 		const options = { apiKey: "token", sessionId: "sol-session", providerSessionState };
 
-		await buildTransformedCodexRequestBody(model, turnContext([firstUser]), { ...options, reasoning: "low" });
+		await buildTransformedCodexRequestBody(model, toProviderContext(turnContext([firstUser]), model), {
+			...options,
+			reasoning: "low",
+		});
 		const second = await buildTransformedCodexRequestBody(
 			model,
-			turnContext([firstUser, firstAssistant, secondUser]),
+			toProviderContext(turnContext([firstUser, firstAssistant, secondUser]), model),
 			{ ...options, reasoning: "high" },
 		);
 		expect(second.reasoning?.effort).toBe("high");
@@ -275,10 +295,13 @@ describe("openai-codex configuration_update", () => {
 		const providerSessionState = new Map<string, ProviderSessionState>();
 		const options = { apiKey: "token", sessionId: "cc-switch-session", providerSessionState };
 
-		await buildTransformedCodexRequestBody(model, turnContext([firstUser]), { ...options, reasoning: "low" });
+		await buildTransformedCodexRequestBody(model, toProviderContext(turnContext([firstUser]), model), {
+			...options,
+			reasoning: "low",
+		});
 		const second = await buildTransformedCodexRequestBody(
 			model,
-			turnContext([firstUser, firstAssistant, secondUser]),
+			toProviderContext(turnContext([firstUser, firstAssistant, secondUser]), model),
 			{ ...options, reasoning: "high" },
 		);
 		expect(second.reasoning?.effort).toBe("high");
@@ -341,7 +364,7 @@ describe("openai-responses configuration_update", () => {
 			return sse(`resp_${bodies.length}`);
 		});
 		const run = (context: Context, reasoning: "low" | "high") =>
-			streamOpenAIResponses(model, context, {
+			streamOpenAIResponses(model, toProviderContext(context, model), {
 				apiKey: "test-key",
 				fetch: fetchMock,
 				providerSessionState,
@@ -433,7 +456,7 @@ describe("openai-responses configuration_update", () => {
 		const bodies: RequestBody[] = [];
 		const fetchMock = strictProxy(bodies);
 		const run = (context: Context, reasoning: "medium" | "low" | "high" | "xhigh") =>
-			streamOpenAIResponses(model, context, {
+			streamOpenAIResponses(model, toProviderContext(context, model), {
 				apiKey: "test-key",
 				fetch: fetchMock,
 				providerSessionState,

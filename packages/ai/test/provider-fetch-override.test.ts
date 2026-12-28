@@ -4,6 +4,7 @@ import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-response
 import type { Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ResponsesWebSocketConnection } from "../src/providers/responses-websocket-connection";
+import { toProviderContext } from "../src/stream";
 import { withOfficialVendorEndpoints } from "./helpers";
 
 withOfficialVendorEndpoints();
@@ -57,10 +58,14 @@ describe("StreamOptions.fetch override", () => {
 			{ preconnect: fetch.preconnect },
 		);
 
-		const result = await streamOpenAICompletions(openAICompletionsModel, baseContext(), {
-			apiKey: "test-key",
-			fetch: customFetch,
-		}).result();
+		const result = await streamOpenAICompletions(
+			openAICompletionsModel,
+			toProviderContext(baseContext(), openAICompletionsModel),
+			{
+				apiKey: "test-key",
+				fetch: customFetch,
+			},
+		).result();
 
 		expect(result.stopReason).toBe("stop");
 		expect(calls.length).toBeGreaterThanOrEqual(1);
@@ -113,10 +118,14 @@ describe("StreamOptions.fetch override", () => {
 			throw new Error("A custom fetch without WS opt-in must not open a socket");
 		});
 		try {
-			const result = await streamOpenAIResponses(openAIResponsesModel, baseContext(), {
-				apiKey: "test-key",
-				fetch: customFetch,
-			}).result();
+			const result = await streamOpenAIResponses(
+				openAIResponsesModel,
+				toProviderContext(baseContext(), openAIResponsesModel),
+				{
+					apiKey: "test-key",
+					fetch: customFetch,
+				},
+			).result();
 
 			expect(result.stopReason).toBe("stop");
 			expect(result.content).toContainEqual(expect.objectContaining({ type: "text", text: "hi" }));

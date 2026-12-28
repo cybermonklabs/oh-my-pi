@@ -7,6 +7,7 @@ import {
 	type AnthropicSlowModeSignal,
 	parseAnthropicSlowModeHeaders,
 } from "@oh-my-pi/pi-ai/providers/anthropic-slow-mode";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { withOfficialAnthropicEndpoint } from "./helpers";
@@ -183,7 +184,7 @@ describe("parseAnthropicSlowModeHeaders", () => {
 describe("Anthropic provider slow mode", () => {
 	it("stamps `anthropic-usage-limit: slow` on first-party OAuth requests only while active", async () => {
 		const active = scriptedFetch([() => successResponse()]);
-		await streamAnthropic(MODEL, CONTEXT, {
+		await streamAnthropic(MODEL, toProviderContext(CONTEXT, MODEL), {
 			apiKey: "sk-ant-oat-test",
 			fetch: active.fetch,
 			anthropicSlowMode: recordingHooks(
@@ -194,7 +195,7 @@ describe("Anthropic provider slow mode", () => {
 		expect(active.usageLimitHeaders).toEqual(["slow"]);
 
 		const idle = scriptedFetch([() => successResponse()]);
-		await streamAnthropic(MODEL, CONTEXT, {
+		await streamAnthropic(MODEL, toProviderContext(CONTEXT, MODEL), {
 			apiKey: "sk-ant-oat-test",
 			fetch: idle.fetch,
 			anthropicSlowMode: recordingHooks(
@@ -206,7 +207,7 @@ describe("Anthropic provider slow mode", () => {
 
 		// API-key requests are outside the subscription lane even when the caller is active.
 		const apiKey = scriptedFetch([() => successResponse()]);
-		await streamAnthropic(MODEL, CONTEXT, {
+		await streamAnthropic(MODEL, toProviderContext(CONTEXT, MODEL), {
 			apiKey: "sk-ant-api03-test",
 			fetch: apiKey.fetch,
 			anthropicSlowMode: recordingHooks(
@@ -231,7 +232,7 @@ describe("Anthropic provider slow mode", () => {
 			() => true,
 			failure => (failure.signal?.status === "slot_busy" ? { delayMs: 12_345, capacityWait: true } : undefined),
 		);
-		const result = await streamAnthropic(MODEL, CONTEXT, {
+		const result = await streamAnthropic(MODEL, toProviderContext(CONTEXT, MODEL), {
 			apiKey: "sk-ant-oat-test",
 			credentialId: 7,
 			fetch: scripted.fetch,
@@ -272,7 +273,7 @@ describe("Anthropic provider slow mode", () => {
 			() => true,
 			failure => (failure.signal?.status === "slot_busy" ? { delayMs: 12_345, capacityWait: true } : undefined),
 		);
-		const result = await streamAnthropic(MODEL, CONTEXT, {
+		const result = await streamAnthropic(MODEL, toProviderContext(CONTEXT, MODEL), {
 			apiKey: "sk-ant-oat-test",
 			fetch: scripted.fetch,
 			anthropicSlowMode: hooks,
@@ -315,7 +316,7 @@ describe("Anthropic provider slow mode", () => {
 					? { delayMs: 12_345, capacityWait: true }
 					: undefined,
 		);
-		const result = await streamAnthropic(MODEL, CONTEXT, {
+		const result = await streamAnthropic(MODEL, toProviderContext(CONTEXT, MODEL), {
 			apiKey: "sk-ant-oat-test",
 			fetch: scripted.fetch,
 			anthropicSlowMode: hooks,
@@ -357,7 +358,7 @@ describe("Anthropic provider slow mode", () => {
 			() => true,
 			failure => (failure.signal?.status === "slot_busy" ? { delayMs: 12_345, capacityWait: true } : undefined),
 		);
-		const result = await streamAnthropic(MODEL, CONTEXT, {
+		const result = await streamAnthropic(MODEL, toProviderContext(CONTEXT, MODEL), {
 			apiKey: "sk-ant-oat-test",
 			fetch: scripted.fetch,
 			anthropicSlowMode: hooks,
@@ -394,7 +395,7 @@ describe("Anthropic provider slow mode", () => {
 				return { delayMs: 0, capacityWait: false };
 			},
 		);
-		const result = await streamAnthropic(MODEL, CONTEXT, {
+		const result = await streamAnthropic(MODEL, toProviderContext(CONTEXT, MODEL), {
 			apiKey: "sk-ant-oat-test",
 			fetch: scripted.fetch,
 			anthropicSlowMode: hooks,
@@ -416,7 +417,7 @@ describe("Anthropic provider slow mode", () => {
 			() => true,
 			() => undefined,
 		);
-		const result = await streamAnthropic(MODEL, CONTEXT, {
+		const result = await streamAnthropic(MODEL, toProviderContext(CONTEXT, MODEL), {
 			apiKey: "sk-ant-oat-test",
 			fetch: scripted.fetch,
 			anthropicSlowMode: hooks,

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { streamDevin } from "@oh-my-pi/pi-ai/providers/devin";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, Model, ToolCall } from "@oh-my-pi/pi-ai/types";
 import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -52,7 +53,10 @@ describe("streamDevin args streaming", () => {
 			String(input).includes("GetUserJwt")
 				? new Response(authPayload)
 				: new Response(toolCallDelta(raw, StopReason.FUNCTION_CALL))) as typeof fetch;
-		const result = await streamDevin(devinModel, context, { apiKey: "token", fetch: fetchImpl }).result();
+		const result = await streamDevin(devinModel, toProviderContext(context, devinModel), {
+			apiKey: "token",
+			fetch: fetchImpl,
+		}).result();
 		expect(result.stopReason).toBe("toolUse");
 		const call = result.content.find(block => block.type === "toolCall");
 		if (!call) throw new Error("Expected tool call");
@@ -86,7 +90,10 @@ describe("streamDevin args streaming", () => {
 			);
 		}) as typeof fetch;
 
-		const stream = streamDevin(devinModel, context, { apiKey: "token", fetch: fetchImpl });
+		const stream = streamDevin(devinModel, toProviderContext(context, devinModel), {
+			apiKey: "token",
+			fetch: fetchImpl,
+		});
 		const snapshots: unknown[] = [];
 		for await (const event of stream) {
 			if (event.type === "toolcall_delta") {

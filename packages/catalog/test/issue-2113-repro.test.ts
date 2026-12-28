@@ -17,6 +17,7 @@
  * moonshot discovery mapper and stamps default thinking metadata.
  */
 import { describe, expect, it } from "bun:test";
+import { toProviderContext } from "@oh-my-pi/pi-ai";
 import { type OpenAICompletionsOptions, streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import type { AssistantMessage, Context } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -93,7 +94,11 @@ async function runHiTurn(
 		return buildMockMoonshotResponse();
 	}) as typeof fetch;
 
-	const stream = streamOpenAICompletions(model, basicContext(), { apiKey: "test-key", fetch: fetchMock, ...options });
+	const stream = streamOpenAICompletions(model, toProviderContext(basicContext(), model), {
+		apiKey: "test-key",
+		fetch: fetchMock,
+		...options,
+	});
 	for await (const _ of stream) {
 		// drain until terminal event
 	}
@@ -175,7 +180,7 @@ describe("issue #2113 — moonshot kimi-k2.6 discovery and wire format", () => {
 			return buildMockMoonshotResponse();
 		}) as typeof fetch;
 
-		const stream = streamOpenAICompletions(model, basicContext(), {
+		const stream = streamOpenAICompletions(model, toProviderContext(basicContext(), model), {
 			apiKey: "test-key",
 			reasoning: "high",
 			fetch: fetchMock,

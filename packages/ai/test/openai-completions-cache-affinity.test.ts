@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { type OpenAICompletionsOptions, streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
-import { streamSimple } from "@oh-my-pi/pi-ai/stream";
+import { streamSimple, toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { AssistantMessage, Context, FetchImpl, Model, SimpleStreamOptions, Usage } from "@oh-my-pi/pi-ai/types";
 import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -71,7 +71,7 @@ async function captureRequest(
 		return chatCompletionsSse();
 	};
 
-	await streamOpenAICompletions(requestModel, requestContext, {
+	await streamOpenAICompletions(requestModel, toProviderContext(requestContext, requestModel), {
 		apiKey: "test-key",
 		...options,
 		fetch: fetchMock,
@@ -172,11 +172,15 @@ describe("OpenAI Chat Completions explicit prompt cache policy", () => {
 			sent = true;
 			return chatCompletionsSse();
 		};
-		const result = await streamOpenAICompletions(openAI56CompletionsModel, context, {
-			apiKey: "test-key",
-			promptCache: { mode: "implicit", ttl: "12h" },
-			fetch: fetchMock,
-		}).result();
+		const result = await streamOpenAICompletions(
+			openAI56CompletionsModel,
+			toProviderContext(context, openAI56CompletionsModel),
+			{
+				apiKey: "test-key",
+				promptCache: { mode: "implicit", ttl: "12h" },
+				fetch: fetchMock,
+			},
+		).result();
 
 		expect(sent).toBe(false);
 		expect(result.stopReason).toBe("error");

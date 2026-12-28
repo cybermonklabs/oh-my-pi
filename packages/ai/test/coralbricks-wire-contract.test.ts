@@ -9,6 +9,7 @@
  */
 import { describe, expect, it } from "bun:test";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModels } from "@oh-my-pi/pi-catalog/models";
@@ -75,7 +76,7 @@ async function captureRequest(
 		},
 		{ preconnect: fetch.preconnect },
 	);
-	const result = await streamOpenAICompletions(model, capturedUserTurn, {
+	const result = await streamOpenAICompletions(model, toProviderContext(capturedUserTurn, model), {
 		apiKey: "cb-test-key",
 		fetch: fetchMock,
 		...options,
@@ -181,7 +182,7 @@ describe("CoralBricks wire contract", () => {
 				]),
 			{ preconnect: fetch.preconnect },
 		);
-		const result = await streamOpenAICompletions(model, capturedUserTurn, {
+		const result = await streamOpenAICompletions(model, toProviderContext(capturedUserTurn, model), {
 			apiKey: "cb-test-key",
 			fetch: fetchMock,
 			reasoning: "high",
@@ -215,7 +216,7 @@ describe("CoralBricks wire contract", () => {
 				]),
 			{ preconnect: fetch.preconnect },
 		);
-		const result = await streamOpenAICompletions(model, capturedUserTurn, {
+		const result = await streamOpenAICompletions(model, toProviderContext(capturedUserTurn, model), {
 			apiKey: "cb-test-key",
 			fetch: fetchMock,
 		}).result();

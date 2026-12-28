@@ -23,8 +23,8 @@ import type {
 	AssistantMessage,
 	AssistantMessageEvent,
 	AssistantMessageEventStream as AssistantMessageEventStreamType,
-	Context,
 	Model,
+	ProviderContext,
 	SimpleStreamOptions,
 } from "../types";
 import { createAbortSourceTracker } from "../utils/abort";
@@ -36,6 +36,7 @@ import {
 	iterateWithIdleTimeout,
 } from "../utils/idle-iterator";
 import { notifyProviderResponse } from "../utils/provider-response";
+import { toProviderContext } from "../provider-context";
 
 /**
  * Fields that must not cross the wire — either non-serializable (functions,
@@ -152,13 +153,18 @@ function buildHeaders(model: Model<Api>, apiKey: string | undefined): Record<str
  * for SSE framing they don't use — that overhead is dominated by provider
  * latency, so we always stream rather than maintaining a parallel
  * non-streaming path.
+ *
+ * `context` is serialized whole into the request body, so it takes a {@link ProviderContext} and is projected again
+ * here, on entry: a value cast to that type or changed after the projection still sends only the fields
+ * `PROVIDER_MESSAGE_FIELDS` allows, never a local one (`turnId`, a held call's mark, `completedAt`).
  */
 export function streamPiNative<TApi extends Api>(
 	model: Model<TApi>,
-	context: Context,
+	context: ProviderContext,
 	options?: SimpleStreamOptions,
 ): AssistantMessageEventStreamType {
 	const stream = new AssistantMessageEventStream();
+	const wireContext = toProviderContext(context, model);
 
 	void (async () => {
 		const callerSignal = options?.signal;
@@ -192,7 +198,7 @@ export function streamPiNative<TApi extends Api>(
 			);
 			const body = JSON.stringify({
 				modelId: `${model.provider}/${model.id}`,
-				context,
+				context: wireContext,
 				options: buildWireOptions(options),
 				stream: true,
 			});

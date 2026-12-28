@@ -6919,6 +6919,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			} catch (error) {
 				logger.error("Ending a run's end routine threw", { error: toError(error).message });
 			} finally {
+				// The run's end is over: once its own messages are stored, the places its unwritten empty turns hold go as
+				// soon as no retry can still write them.
+				const runTurns = event.messages;
+				void this.#messageEndPersistenceTail.then(() => this.#recovery.retireRunTurns(runTurns));
 				this.#inFlightAgentEndMaintenance.delete(promise);
 				resolve();
 				// This turn's end is published: an end it held open settles if nothing else owes it.
@@ -7345,8 +7349,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			return;
 		}
-		// A content-less error turn is not written here; a later writer records it in the place it has now.
-		if (message.role === "assistant" && isEmptyErrorTurn(message)) this.#recovery.noteUnwrittenEmptyTurn(message);
+		// A content-less error turn of a run is not written here; a later writer records it in the place it has now. A
+		// reply from outside the run has no later writer, so it takes no place.
+		if (message.role === "assistant" && isEmptyErrorTurn(message) && !this.#externalReplies.has(message)) {
+			this.#recovery.noteUnwrittenEmptyTurn(message);
+		}
 		await this.#persistSessionMessageIfMissing(message, promptGeneration);
 	}
 
@@ -10532,6 +10539,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Before anything awaits: a reload keeps the session id, so only the transition itself can supersede
 		// a pending idle check or an in-flight recap that belong to the transcript being replaced.
 		this.#idleMaintenance?.invalidate();
+		// The conversation changes: the places of the leaving conversation's unwritten empty turns go once no retry can
+		// write them.
+		this.#recovery.retireAllTurns();
 		if (this.#sessionTransitionDepth++ === 0) {
 			const settled = Promise.withResolvers<void>();
 			this.#sessionTransitionSettled = settled.promise;
@@ -10841,6 +10851,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#isDisposed = true;
 		// Attempts no live run owns wait for this disposal's cancellation, which settles them with its stop or cut-off.
 		this.#recovery.beginDispose();
+		// No run of this session goes on: the places of its unwritten empty turns go once no retry can write them.
+		this.#recovery.retireAllTurns();
 		// Disposal is the one cancellation no resume follows: the records below are flushed into
 		// the transcript with no turn, and #resumeStrandedIrcAsides refuses from here on. Decide
 		// the end an earlier run left open for that turn now, while listeners are still attached,
@@ -11766,6 +11778,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	get isAborting(): boolean {
 		return this.agent.isAborting;
+	}
+
+	/**
+	 * How many places of unwritten empty turns the session holds (`TurnRecovery.unwrittenEmptyTurnPlaceCount`): a test
+	 * seam. A place goes with its turn, so once the session is idle a place left is one that outlived its turn.
+	 */
+	get unwrittenEmptyTurnPlaceCount(): number {
+		return this.#recovery.unwrittenEmptyTurnPlaceCount;
 	}
 
 	/**

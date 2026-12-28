@@ -16,6 +16,7 @@
  * transport (the proxy doesn't whitelist Anthropic beta features either).
  */
 import { describe, expect, it } from "bun:test";
+import { toProviderContext } from "@oh-my-pi/pi-ai";
 import { buildAnthropicClientOptions, streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import type { Context, TJsonSchema, Tool } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -70,7 +71,7 @@ describe("issue #2558 — GitHub Copilot Anthropic transport rejects eager_input
 
 	it("omits the per-tool eager_input_streaming flag on the wire payload", async () => {
 		const { promise, resolve } = Promise.withResolvers<unknown>();
-		streamAnthropic(model, CONTEXT, {
+		streamAnthropic(model, toProviderContext(CONTEXT, model), {
 			apiKey: COPILOT_BEARER,
 			signal: aborted(),
 			onPayload: payload => resolve(payload),

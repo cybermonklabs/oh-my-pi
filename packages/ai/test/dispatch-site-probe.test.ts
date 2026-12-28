@@ -16,7 +16,7 @@ import http2 from "node:http2";
 import { NativeJudge } from "@oh-my-pi/pi-ai";
 import { registerCustomApi, unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { streamCursor } from "@oh-my-pi/pi-ai/providers/cursor";
-import { stream } from "@oh-my-pi/pi-ai/stream";
+import { stream, toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Api, AssistantMessage, Context, DispatchHold, Model } from "@oh-my-pi/pi-ai/types";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -236,7 +236,7 @@ describe("Cursor HTTP/2", () => {
 					// The stream never answers: end the turn once its request is open.
 					setImmediate(() => abort.abort());
 				};
-				return streamCursor(model, context, {
+				return streamCursor(model, toProviderContext(context, model), {
 					apiKey: "fake",
 					transport: "http2",
 					beforeDispatch: hold,

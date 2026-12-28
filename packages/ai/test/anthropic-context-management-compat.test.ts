@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
-import { completeSimple } from "@oh-my-pi/pi-ai/stream";
+import { completeSimple, toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, Model, ModelSpec } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -42,7 +42,7 @@ async function captureRequest(
 	}>();
 	await streamAnthropic(
 		model,
-		{ systemPrompt: [], messages: [{ role: "user", content: "continue", timestamp: 0 }] },
+		toProviderContext({ systemPrompt: [], messages: [{ role: "user", content: "continue", timestamp: 0 }] }, model),
 		{
 			apiKey,
 			thinkingEnabled: true,

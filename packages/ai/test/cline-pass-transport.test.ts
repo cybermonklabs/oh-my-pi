@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, FetchImpl, Model, Tool, Usage } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -136,7 +137,7 @@ async function capturePayload(options: {
 		},
 		{ preconnect: fetch.preconnect },
 	);
-	const result = await streamOpenAICompletions(model, options.context ?? context, {
+	const result = await streamOpenAICompletions(model, toProviderContext(options.context ?? context, model), {
 		apiKey: "test-key",
 		fetch: fetchMock,
 		maxTokens: 64,
@@ -210,7 +211,7 @@ describe("ClinePass OpenAI transport", () => {
 		const firstFetch: FetchImpl = Object.assign(async () => toolCompletionResponse(freeTierDeepseek.id), {
 			preconnect: fetch.preconnect,
 		});
-		const assistant = await streamOpenAICompletions(freeTierDeepseek, context, {
+		const assistant = await streamOpenAICompletions(freeTierDeepseek, toProviderContext(context, freeTierDeepseek), {
 			apiKey: "test-key",
 			fetch: firstFetch,
 			maxTokens: 64,
@@ -297,7 +298,7 @@ describe("ClinePass OpenAI transport", () => {
 		const firstFetch: FetchImpl = Object.assign(async () => toolCompletionResponse(model.id), {
 			preconnect: fetch.preconnect,
 		});
-		const assistant = await streamOpenAICompletions(model, context, {
+		const assistant = await streamOpenAICompletions(model, toProviderContext(context, model), {
 			apiKey: "test-key",
 			fetch: firstFetch,
 			maxTokens: 64,

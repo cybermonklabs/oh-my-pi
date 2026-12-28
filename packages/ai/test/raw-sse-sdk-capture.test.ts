@@ -5,6 +5,7 @@ import type { RawMessageStreamEvent } from "@oh-my-pi/pi-ai/providers/anthropic-
 import { streamAzureOpenAIResponses } from "@oh-my-pi/pi-ai/providers/azure-openai-responses";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, FetchImpl, Model, RawSseEvent } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -176,11 +177,15 @@ describe("SDK raw SSE capture", () => {
 		const fetchMock = createFetchResponse(openAIResponsesEvents);
 		const observed: RawSseEvent[] = [];
 
-		const result = await streamOpenAIResponses(openAIResponsesModel, context, {
-			apiKey: "test-key",
-			fetch: fetchMock,
-			onSseEvent: recordEvent(observed),
-		}).result();
+		const result = await streamOpenAIResponses(
+			openAIResponsesModel,
+			toProviderContext(context, openAIResponsesModel),
+			{
+				apiKey: "test-key",
+				fetch: fetchMock,
+				onSseEvent: recordEvent(observed),
+			},
+		).result();
 
 		expect(result.stopReason).toBe("stop");
 		expect(fetchMock).toHaveBeenCalledTimes(1);
@@ -219,11 +224,15 @@ describe("SDK raw SSE capture", () => {
 		const fetchMock = createFetchResponse(chunks);
 		const observed: RawSseEvent[] = [];
 
-		const result = await streamOpenAICompletions(openAICompletionsModel, context, {
-			apiKey: "test-key",
-			fetch: fetchMock,
-			onSseEvent: recordEvent(observed),
-		}).result();
+		const result = await streamOpenAICompletions(
+			openAICompletionsModel,
+			toProviderContext(context, openAICompletionsModel),
+			{
+				apiKey: "test-key",
+				fetch: fetchMock,
+				onSseEvent: recordEvent(observed),
+			},
+		).result();
 
 		expect(result.stopReason).toBe("stop");
 		// Observers receive every raw wire frame as it arrives (types.ts
@@ -241,13 +250,17 @@ describe("SDK raw SSE capture", () => {
 		const fetchMock = createFetchResponse(openAIResponsesEvents);
 		const observed: RawSseEvent[] = [];
 
-		const result = await streamAzureOpenAIResponses(azureOpenAIResponsesModel, context, {
-			apiKey: "test-key",
-			fetch: fetchMock,
-			azureBaseUrl: azureOpenAIResponsesModel.baseUrl,
-			azureApiVersion: "v1",
-			onSseEvent: recordEvent(observed),
-		}).result();
+		const result = await streamAzureOpenAIResponses(
+			azureOpenAIResponsesModel,
+			toProviderContext(context, azureOpenAIResponsesModel),
+			{
+				apiKey: "test-key",
+				fetch: fetchMock,
+				azureBaseUrl: azureOpenAIResponsesModel.baseUrl,
+				azureApiVersion: "v1",
+				onSseEvent: recordEvent(observed),
+			},
+		).result();
 
 		expect(result.stopReason).toBe("stop");
 		expect(observed.map(event => event.event)).toEqual(openAIResponsesEvents.map(event => event.type));
@@ -257,7 +270,7 @@ describe("SDK raw SSE capture", () => {
 	it("records Anthropic SDK events from the decoded stream", async () => {
 		const observed: RawSseEvent[] = [];
 
-		const result = await streamAnthropic(anthropicModel, context, {
+		const result = await streamAnthropic(anthropicModel, toProviderContext(context, anthropicModel), {
 			client: createAnthropicSdkClient(anthropicEvents),
 			onSseEvent: recordEvent(observed),
 		}).result();
@@ -271,7 +284,7 @@ describe("SDK raw SSE capture", () => {
 	it("keeps Anthropic direct SSE parsing wired to the raw observer", async () => {
 		const observed: RawSseEvent[] = [];
 
-		const result = await streamAnthropic(anthropicModel, context, {
+		const result = await streamAnthropic(anthropicModel, toProviderContext(context, anthropicModel), {
 			client: createAnthropicRawClient(anthropicEvents),
 			onSseEvent: recordEvent(observed),
 		}).result();

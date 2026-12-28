@@ -9,6 +9,7 @@ import { describe, expect, it } from "bun:test";
 import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry";
 import type { OAuthController } from "@oh-my-pi/pi-ai/registry/oauth/types";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 
@@ -40,16 +41,24 @@ describe("Fire Pass provider", () => {
 			messages: [{ role: "user", content: "ping", timestamp: Date.now() }],
 		};
 
-		for await (const _ of streamOpenAICompletions(glm as Model<"openai-completions">, context, {
-			apiKey: "fpk_test",
-			fetch: fetchMock,
-		})) {
+		for await (const _ of streamOpenAICompletions(
+			glm as Model<"openai-completions">,
+			toProviderContext(context, glm as Model<"openai-completions">),
+			{
+				apiKey: "fpk_test",
+				fetch: fetchMock,
+			},
+		)) {
 		}
 
-		for await (const _ of streamOpenAICompletions(kimi as Model<"openai-completions">, context, {
-			apiKey: "fpk_test",
-			fetch: fetchMock,
-		})) {
+		for await (const _ of streamOpenAICompletions(
+			kimi as Model<"openai-completions">,
+			toProviderContext(context, kimi as Model<"openai-completions">),
+			{
+				apiKey: "fpk_test",
+				fetch: fetchMock,
+			},
+		)) {
 		}
 
 		expect(bodies.length).toBe(2);

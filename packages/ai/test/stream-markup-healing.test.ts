@@ -7,7 +7,7 @@ import {
 } from "@oh-my-pi/pi-ai/dialect";
 import { streamGoogleGeminiCli } from "@oh-my-pi/pi-ai/providers/google-gemini-cli";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
-import { stream } from "@oh-my-pi/pi-ai/stream";
+import { stream, toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, FetchImpl, Model, TextContent, ThinkingContent, Tool, ToolCall } from "@oh-my-pi/pi-ai/types";
 import { getStreamMarkupHealingPattern, StreamMarkupHealing } from "@oh-my-pi/pi-ai/utils/stream-markup-healing";
 import { stripDsmlToolMarkup } from "@oh-my-pi/pi-ai/utils/dsml-leak";
@@ -88,7 +88,7 @@ it("preserves a parse-error sentinel through Kimi markup healing", async () => {
 		"<|tool_calls_section_begin|><|tool_call_begin|>functions.write:0<|tool_call_argument_begin|>" +
 		raw +
 		"<|tool_call_end|><|tool_calls_section_end|>";
-	const result = await streamOpenAICompletions(model, baseContext(), {
+	const result = await streamOpenAICompletions(model, toProviderContext(baseContext(), model), {
 		apiKey: "test-key",
 		fetch: mockFetch([chunk(model.id, { content: text }), chunk(model.id, {}, "stop"), "[DONE]"]),
 	}).result();
@@ -237,7 +237,7 @@ describe("openai-completions leaked thinking healing", () => {
 			"[DONE]",
 		]);
 
-		const result = await streamOpenAICompletions(geminiModel, baseContext(), {
+		const result = await streamOpenAICompletions(geminiModel, toProviderContext(baseContext(), geminiModel), {
 			apiKey: "test",
 			fetch: fetchMock,
 		}).result();
@@ -264,7 +264,7 @@ describe("openai-completions leaked thinking healing", () => {
 			"[DONE]",
 		]);
 
-		const result = await streamOpenAICompletions(geminiModel, baseContext(), {
+		const result = await streamOpenAICompletions(geminiModel, toProviderContext(baseContext(), geminiModel), {
 			apiKey: "test",
 			fetch: fetchMock,
 		}).result();
@@ -353,7 +353,7 @@ describe("google-gemini-cli leaked thinking healing", () => {
 
 		const result = await streamGoogleGeminiCli(
 			model,
-			{ ...baseContext(), tools: [readTool] },
+			toProviderContext({ ...baseContext(), tools: [readTool] }, model),
 			{
 				apiKey: JSON.stringify({ token: "test-token", projectId: "test-project" }),
 				fetch: fetchMock,
@@ -881,7 +881,10 @@ describe("Kimi K2 leaked markup healing", () => {
 			"[DONE]",
 		]);
 
-		const result = await streamOpenAICompletions(model, baseContext(), { apiKey: "test", fetch: fetchMock }).result();
+		const result = await streamOpenAICompletions(model, toProviderContext(baseContext(), model), {
+			apiKey: "test",
+			fetch: fetchMock,
+		}).result();
 
 		const text = result.content
 			.filter(b => b.type === "text")
@@ -920,7 +923,10 @@ describe("Kimi K2 leaked markup healing", () => {
 			"[DONE]",
 		]);
 
-		const result = await streamOpenAICompletions(model, baseContext(), { apiKey: "test", fetch: fetchMock }).result();
+		const result = await streamOpenAICompletions(model, toProviderContext(baseContext(), model), {
+			apiKey: "test",
+			fetch: fetchMock,
+		}).result();
 
 		const text = result.content
 			.filter(b => b.type === "text")
@@ -948,7 +954,10 @@ describe("Kimi K2 leaked markup healing", () => {
 
 		const fetchMock = mockFetch([chunk(model.id, { content: leaked }), chunk(model.id, {}, "stop"), "[DONE]"]);
 
-		const result = await streamOpenAICompletions(model, baseContext(), { apiKey: "test", fetch: fetchMock }).result();
+		const result = await streamOpenAICompletions(model, toProviderContext(baseContext(), model), {
+			apiKey: "test",
+			fetch: fetchMock,
+		}).result();
 		const toolCalls = result.content.filter((b): b is ToolCall => b.type === "toolCall");
 
 		expect(toolCalls).toHaveLength(2);
@@ -971,7 +980,10 @@ describe("Kimi K2 leaked markup healing", () => {
 			"[DONE]",
 		]);
 
-		const result = await streamOpenAICompletions(model, baseContext(), { apiKey: "test", fetch: fetchMock }).result();
+		const result = await streamOpenAICompletions(model, toProviderContext(baseContext(), model), {
+			apiKey: "test",
+			fetch: fetchMock,
+		}).result();
 		const toolCalls = result.content.filter((b): b is ToolCall => b.type === "toolCall");
 
 		expect(toolCalls).toHaveLength(1);
@@ -987,7 +999,10 @@ describe("Kimi K2 leaked markup healing", () => {
 			"[DONE]",
 		]);
 
-		const result = await streamOpenAICompletions(model, baseContext(), { apiKey: "test", fetch: fetchMock }).result();
+		const result = await streamOpenAICompletions(model, toProviderContext(baseContext(), model), {
+			apiKey: "test",
+			fetch: fetchMock,
+		}).result();
 		const text = result.content
 			.filter(b => b.type === "text")
 			.map(b => b.text)
@@ -1006,7 +1021,10 @@ describe("Kimi K2 leaked markup healing", () => {
 			"[DONE]",
 		]);
 
-		const result = await streamOpenAICompletions(model, baseContext(), { apiKey: "test", fetch: fetchMock }).result();
+		const result = await streamOpenAICompletions(model, toProviderContext(baseContext(), model), {
+			apiKey: "test",
+			fetch: fetchMock,
+		}).result();
 		const text = result.content
 			.filter(b => b.type === "text")
 			.map(b => b.text)
@@ -1032,7 +1050,10 @@ describe("Kimi K2 leaked markup healing", () => {
 			"[DONE]",
 		]);
 
-		const result = await streamOpenAICompletions(model, baseContext(), { apiKey: "test", fetch: fetchMock }).result();
+		const result = await streamOpenAICompletions(model, toProviderContext(baseContext(), model), {
+			apiKey: "test",
+			fetch: fetchMock,
+		}).result();
 		expect(result.stopReason).toBe("error");
 		expect(result.errorMessage).toContain("content_filter");
 	});
@@ -1064,7 +1085,10 @@ describe("Kimi K2 leaked markup healing", () => {
 			"[DONE]",
 		]);
 
-		const result = await streamOpenAICompletions(model, baseContext(), { apiKey: "test", fetch: fetchMock }).result();
+		const result = await streamOpenAICompletions(model, toProviderContext(baseContext(), model), {
+			apiKey: "test",
+			fetch: fetchMock,
+		}).result();
 		const toolCalls = result.content.filter((b): b is ToolCall => b.type === "toolCall");
 		expect(toolCalls).toHaveLength(1);
 		expect(toolCalls[0].id).toBe("call_structured_abc");
@@ -1098,7 +1122,10 @@ describe("Kimi K2 leaked markup healing", () => {
 			"[DONE]",
 		]);
 
-		const result = await streamOpenAICompletions(model, baseContext(), { apiKey: "test", fetch: fetchMock }).result();
+		const result = await streamOpenAICompletions(model, toProviderContext(baseContext(), model), {
+			apiKey: "test",
+			fetch: fetchMock,
+		}).result();
 		const thinking = result.content
 			.filter((b): b is ThinkingContent => b.type === "thinking")
 			.map(b => b.thinking)
@@ -1118,7 +1145,10 @@ describe("Kimi K2 leaked markup healing", () => {
 			"[DONE]",
 		]);
 
-		const result = await streamOpenAICompletions(model, baseContext(), { apiKey: "test", fetch: fetchMock }).result();
+		const result = await streamOpenAICompletions(model, toProviderContext(baseContext(), model), {
+			apiKey: "test",
+			fetch: fetchMock,
+		}).result();
 		const thinking = result.content
 			.filter((b): b is ThinkingContent => b.type === "thinking")
 			.map(b => b.thinking)
@@ -1156,7 +1186,10 @@ describe("Kimi K2 leaked markup healing", () => {
 			"[DONE]",
 		]);
 
-		const result = await streamOpenAICompletions(model, baseContext(), { apiKey: "test", fetch: fetchMock }).result();
+		const result = await streamOpenAICompletions(model, toProviderContext(baseContext(), model), {
+			apiKey: "test",
+			fetch: fetchMock,
+		}).result();
 		const toolCalls = result.content.filter((b): b is ToolCall => b.type === "toolCall");
 		expect(toolCalls).toHaveLength(2);
 		expect(toolCalls.map(call => call.name)).toEqual(["read", "write"]);
@@ -1169,7 +1202,10 @@ describe("Kimi K2 leaked markup healing", () => {
 		const prose = "Use <|tool_call_end|> to close a call.";
 		const fetchMock = mockFetch([chunk(model.id, { content: prose }), chunk(model.id, {}, "stop"), "[DONE]"]);
 
-		const result = await streamOpenAICompletions(model, baseContext(), { apiKey: "test", fetch: fetchMock }).result();
+		const result = await streamOpenAICompletions(model, toProviderContext(baseContext(), model), {
+			apiKey: "test",
+			fetch: fetchMock,
+		}).result();
 		const text = result.content
 			.filter(b => b.type === "text")
 			.map(b => b.text)
@@ -1288,7 +1324,7 @@ describe("OpenAI completions MiniMax thinking healing", () => {
 			"[DONE]",
 		]);
 
-		const result = await streamOpenAICompletions(model, baseContext(), {
+		const result = await streamOpenAICompletions(model, toProviderContext(baseContext(), model), {
 			apiKey: "test-key",
 			fetch: fetchMock,
 		}).result();
@@ -1324,7 +1360,7 @@ describe("OpenAI completions provider DSML envelope healing", () => {
 
 		const result = await streamOpenAICompletions(
 			model,
-			{ messages: [{ role: "user", content: "Check Fedora", timestamp: Date.now() }] },
+			toProviderContext({ messages: [{ role: "user", content: "Check Fedora", timestamp: Date.now() }] }, model),
 			{ apiKey: "test-key", fetch: fetchMock },
 		).result();
 
@@ -1367,7 +1403,10 @@ describe("OpenAI completions provider DSML envelope healing", () => {
 
 		const result = await streamOpenAICompletions(
 			model,
-			{ messages: [{ role: "user", content: "Check Fedora", timestamp: Date.now() }], tools: [bashTool] },
+			toProviderContext(
+				{ messages: [{ role: "user", content: "Check Fedora", timestamp: Date.now() }], tools: [bashTool] },
+				model,
+			),
 			{
 				apiKey: "test-key",
 				reasoning: "high",
@@ -1413,7 +1452,10 @@ describe("OpenAI completions provider DSML envelope healing", () => {
 
 		const result = await streamOpenAICompletions(
 			model,
-			{ messages: [{ role: "user", content: "grep the log", timestamp: Date.now() }], tools: [bashTool] },
+			toProviderContext(
+				{ messages: [{ role: "user", content: "grep the log", timestamp: Date.now() }], tools: [bashTool] },
+				model,
+			),
 			{ apiKey: "test-key", fetch: fetchMock },
 		).result();
 
@@ -1447,7 +1489,10 @@ describe("OpenAI completions provider DSML envelope healing", () => {
 
 		const result = await streamOpenAICompletions(
 			model,
-			{ messages: [{ role: "user", content: "Read a.ts and b.ts", timestamp: Date.now() }], tools: [readTool] },
+			toProviderContext(
+				{ messages: [{ role: "user", content: "Read a.ts and b.ts", timestamp: Date.now() }], tools: [readTool] },
+				model,
+			),
 			{ apiKey: "test-key", reasoning: "high", fetch: fetchMock },
 		).result();
 
@@ -1481,7 +1526,10 @@ describe("OpenAI completions provider DSML envelope healing", () => {
 
 		const result = await streamOpenAICompletions(
 			model,
-			{ messages: [{ role: "user", content: "Read a.ts and b.ts", timestamp: Date.now() }], tools: [readTool] },
+			toProviderContext(
+				{ messages: [{ role: "user", content: "Read a.ts and b.ts", timestamp: Date.now() }], tools: [readTool] },
+				model,
+			),
 			{ apiKey: "test-key", reasoning: "high", fetch: fetchMock },
 		).result();
 
@@ -1508,7 +1556,10 @@ describe("OpenAI completions provider DSML envelope healing", () => {
 
 		const result = await streamOpenAICompletions(
 			model,
-			{ messages: [{ role: "user", content: "Read a.ts", timestamp: Date.now() }], tools: [readTool] },
+			toProviderContext(
+				{ messages: [{ role: "user", content: "Read a.ts", timestamp: Date.now() }], tools: [readTool] },
+				model,
+			),
 			{ apiKey: "test-key", fetch: fetchMock },
 		).result();
 
@@ -1539,7 +1590,10 @@ describe("OpenAI completions provider DSML envelope healing", () => {
 
 		const result = await streamOpenAICompletions(
 			model,
-			{ messages: [{ role: "user", content: "Read a.ts and b.ts", timestamp: Date.now() }], tools: [readTool] },
+			toProviderContext(
+				{ messages: [{ role: "user", content: "Read a.ts and b.ts", timestamp: Date.now() }], tools: [readTool] },
+				model,
+			),
 			{ apiKey: "test-key", fetch: fetchMock },
 		).result();
 

@@ -17,6 +17,7 @@
 import { describe, expect, it } from "bun:test";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
@@ -78,7 +79,7 @@ describe("server-declared repetition stops (#12525)", () => {
 	for (const choice of REPETITION_CHOICES) {
 		it(`classifies ${JSON.stringify(choice)} as a thinking loop and drops the partial`, async () => {
 			const { fetchMock, requests } = repetitionStream(choice);
-			const result = await streamOpenAICompletions(model, context, {
+			const result = await streamOpenAICompletions(model, toProviderContext(context, model), {
 				apiKey: "test-key",
 				fetch: fetchMock,
 			}).result();
@@ -96,7 +97,10 @@ describe("server-declared repetition stops (#12525)", () => {
 
 	it("keeps the raw stop reasons for diagnosis", async () => {
 		const { fetchMock } = repetitionStream({ finish_reason: "repetition", stop_reason: "repetition_detected" });
-		const result = await streamOpenAICompletions(model, context, { apiKey: "test-key", fetch: fetchMock }).result();
+		const result = await streamOpenAICompletions(model, toProviderContext(context, model), {
+			apiKey: "test-key",
+			fetch: fetchMock,
+		}).result();
 
 		expect(result.errorMessage).toContain("finish_reason=repetition");
 		expect(result.errorMessage).toContain("stop_reason=repetition_detected");
@@ -104,7 +108,10 @@ describe("server-declared repetition stops (#12525)", () => {
 
 	it("leaves an ordinary stop finish untouched", async () => {
 		const { fetchMock } = repetitionStream({ finish_reason: "stop" });
-		const result = await streamOpenAICompletions(model, context, { apiKey: "test-key", fetch: fetchMock }).result();
+		const result = await streamOpenAICompletions(model, toProviderContext(context, model), {
+			apiKey: "test-key",
+			fetch: fetchMock,
+		}).result();
 
 		expect(result.stopReason).toBe("stop");
 		expect(AIError.is(result.errorId, AIError.Flag.ThinkingLoop)).toBe(false);

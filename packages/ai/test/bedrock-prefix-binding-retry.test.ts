@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { streamBedrock } from "@oh-my-pi/pi-ai/providers/amazon-bedrock";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { AssistantMessage, Context, Model, Tool } from "@oh-my-pi/pi-ai/types";
 import { logger } from "@oh-my-pi/pi-utils";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -113,7 +114,7 @@ describe("Bedrock signed-thinking prefix mismatch recovery", () => {
 		let result: AssistantMessage | undefined;
 
 		await withSkippedBedrockAuth(async () => {
-			result = await streamBedrock(target, context, {
+			result = await streamBedrock(target, toProviderContext(context, target), {
 				fetch,
 				maxTokens: 64,
 				reasoning: Effort.Medium,
@@ -161,7 +162,7 @@ describe("Bedrock signed-thinking prefix mismatch recovery", () => {
 		let result: AssistantMessage | undefined;
 
 		await withSkippedBedrockAuth(async () => {
-			result = await streamBedrock(target, context, {
+			result = await streamBedrock(target, toProviderContext(context, target), {
 				fetch,
 				maxTokens: 64,
 				reasoning: Effort.Medium,
@@ -178,7 +179,7 @@ describe("Bedrock signed-thinking prefix mismatch recovery", () => {
 		let result: AssistantMessage | undefined;
 
 		await withSkippedBedrockAuth(async () => {
-			result = await streamBedrock(target, context, {
+			result = await streamBedrock(target, toProviderContext(context, target), {
 				fetch,
 				maxTokens: 64,
 				reasoning: Effort.Medium,
@@ -195,7 +196,7 @@ describe("Bedrock signed-thinking prefix mismatch recovery", () => {
 		let result: AssistantMessage | undefined;
 
 		await withSkippedBedrockAuth(async () => {
-			result = await streamBedrock(boundTarget, context, {
+			result = await streamBedrock(boundTarget, toProviderContext(context, boundTarget), {
 				fetch,
 				maxTokens: 64,
 				reasoning: Effort.Medium,
@@ -227,7 +228,7 @@ describe("Bedrock signed-thinking prefix mismatch recovery", () => {
 		let result: AssistantMessage | undefined;
 
 		await withSkippedBedrockAuth(async () => {
-			result = await streamBedrock(boundTarget, context, {
+			result = await streamBedrock(boundTarget, toProviderContext(context, boundTarget), {
 				fetch,
 				maxTokens: 64,
 				reasoning: Effort.Medium,

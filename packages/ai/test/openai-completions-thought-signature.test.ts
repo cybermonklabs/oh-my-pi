@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { FetchImpl, Message, ModelSpec, ToolCall } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
@@ -83,11 +84,10 @@ function findToolCall(messages: Message[]): ToolCall {
 async function expectThoughtSignatureRoundTrip(signature: SignatureShape): Promise<void> {
 	const payloads: unknown[] = [];
 	const fetchMock = createFetch(signature, payloads);
-	const assistant = await streamOpenAICompletions(
-		model,
-		{ messages: [userMessage] },
-		{ apiKey: "test-key", fetch: fetchMock },
-	).result();
+	const assistant = await streamOpenAICompletions(model, toProviderContext({ messages: [userMessage] }, model), {
+		apiKey: "test-key",
+		fetch: fetchMock,
+	}).result();
 	const toolCall = findToolCall([assistant]);
 	const toolResult: Message = {
 		role: "toolResult",
@@ -98,11 +98,10 @@ async function expectThoughtSignatureRoundTrip(signature: SignatureShape): Promi
 		timestamp: 2,
 	};
 	const restoredMessages: Message[] = JSON.parse(JSON.stringify([userMessage, assistant, toolResult]));
-	await streamOpenAICompletions(
-		model,
-		{ messages: restoredMessages },
-		{ apiKey: "test-key", fetch: fetchMock },
-	).result();
+	await streamOpenAICompletions(model, toProviderContext({ messages: restoredMessages }, model), {
+		apiKey: "test-key",
+		fetch: fetchMock,
+	}).result();
 
 	const replayPayload = payloads[1];
 	if (typeof replayPayload !== "object" || replayPayload === null) {
@@ -187,11 +186,10 @@ describe("OpenAI-compatible Gemini thought signatures", () => {
 			{ preconnect: fetch.preconnect },
 		);
 
-		const assistant = await streamOpenAICompletions(
-			model,
-			{ messages: [userMessage] },
-			{ apiKey: "test-key", fetch: fetchMock },
-		).result();
+		const assistant = await streamOpenAICompletions(model, toProviderContext({ messages: [userMessage] }, model), {
+			apiKey: "test-key",
+			fetch: fetchMock,
+		}).result();
 		const toolCall = findToolCall([assistant]);
 		const toolResult: Message = {
 			role: "toolResult",
@@ -203,7 +201,7 @@ describe("OpenAI-compatible Gemini thought signatures", () => {
 		};
 		await streamOpenAICompletions(
 			model,
-			{ messages: [userMessage, assistant, toolResult] },
+			toProviderContext({ messages: [userMessage, assistant, toolResult] }, model),
 			{ apiKey: "test-key", fetch: fetchMock },
 		).result();
 

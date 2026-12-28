@@ -11,6 +11,7 @@ import { afterEach, describe, expect, it, setSystemTime } from "bun:test";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import type { MessageCreateParams } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
 import type { AnthropicOptions } from "@oh-my-pi/pi-ai/providers/anthropic";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type {
 	AssistantMessage,
 	Context,
@@ -127,7 +128,7 @@ function session(fetch: FetchImpl, overrides: Partial<AnthropicOptions> = {}) {
 			messages.push({ role: "user", content, timestamp: ++timestamp });
 			const reply = await streamAnthropic(
 				MODEL,
-				{ systemPrompt, messages: [...messages, ...extra], tools },
+				toProviderContext({ systemPrompt, messages: [...messages, ...extra], tools }, MODEL),
 				{ apiKey: "sk-ant-api03-test", sessionId: "session-1", providerSessionState, fetch, ...overrides },
 			).result();
 			if (reply.stopReason !== "error") messages.push(reply);

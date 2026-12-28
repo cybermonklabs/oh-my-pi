@@ -16,6 +16,7 @@ import {
 } from "@oh-my-pi/pi-ai/error/rate-limit";
 import { streamGoogle } from "@oh-my-pi/pi-ai/providers/google";
 import { streamGoogleGeminiCli } from "@oh-my-pi/pi-ai/providers/google-gemini-cli";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
@@ -497,7 +498,10 @@ describe("parseRateLimitReason", () => {
 					}),
 				{ preconnect: globalThis.fetch.preconnect },
 			);
-			return streamGoogle(googleModel, context, { apiKey: "test-key", fetch: fetchImpl }).result();
+			return streamGoogle(googleModel, toProviderContext(context, googleModel), {
+				apiKey: "test-key",
+				fetch: fetchImpl,
+			}).result();
 		};
 
 		const transientCapacity = await runWith429({
@@ -580,7 +584,10 @@ describe("parseRateLimitReason", () => {
 			contextWindow: 200_000,
 			maxTokens: 32_000,
 		});
-		const googleStream = streamGoogle(googleModel, context, { apiKey: "test-key", fetch: sseFetch });
+		const googleStream = streamGoogle(googleModel, toProviderContext(context, googleModel), {
+			apiKey: "test-key",
+			fetch: sseFetch,
+		});
 		const googleResult = await googleStream.result();
 		expect(googleResult.stopReason).toBe("error");
 		expect(parseRateLimitReason(googleResult.errorMessage ?? "")).toBe("MODEL_CAPACITY_EXHAUSTED");
@@ -599,7 +606,7 @@ describe("parseRateLimitReason", () => {
 			contextWindow: 200_000,
 			maxTokens: 8192,
 		});
-		const cliStream = streamGoogleGeminiCli(cliModel, context, {
+		const cliStream = streamGoogleGeminiCli(cliModel, toProviderContext(context, cliModel), {
 			apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
 			fetch: sseFetch,
 		});

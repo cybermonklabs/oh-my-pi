@@ -1,5 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import { addModelCallGuard, type JudgmentRequest, ModelCallRefusedError, NativeJudge } from "@oh-my-pi/pi-ai";
+import {
+	addModelCallGuard,
+	type JudgmentRequest,
+	ModelCallRefusedError,
+	NativeJudge,
+	toProviderContext,
+} from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { streamOpenAICodexResponses } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
@@ -84,7 +90,7 @@ describe("a cyber_policy refusal on the OpenAI transports", () => {
 				}),
 		);
 
-		const result = await streamOpenAICodexResponses(model, context, {
+		const result = await streamOpenAICodexResponses(model, toProviderContext(context, model), {
 			apiKey: codexToken("acct-cyber-400"),
 			fetch,
 		}).result();
@@ -103,7 +109,7 @@ describe("a cyber_policy refusal on the OpenAI transports", () => {
 				}),
 		);
 
-		const result = await streamOpenAICodexResponses(model, context, {
+		const result = await streamOpenAICodexResponses(model, toProviderContext(context, model), {
 			apiKey: codexToken("acct-cyber-500"),
 			fetch,
 		}).result();
@@ -126,7 +132,7 @@ describe("a cyber_policy refusal on the OpenAI transports", () => {
 				}),
 		);
 
-		const result = await streamOpenAICodexResponses(model, context, {
+		const result = await streamOpenAICodexResponses(model, toProviderContext(context, model), {
 			apiKey: codexToken("acct-cyber-event"),
 			fetch,
 		}).result();
@@ -145,7 +151,7 @@ describe("a cyber_policy refusal on the OpenAI transports", () => {
 				}),
 		);
 
-		const result = await streamOpenAICodexResponses(model, context, {
+		const result = await streamOpenAICodexResponses(model, toProviderContext(context, model), {
 			apiKey: codexToken("acct-server-event"),
 			fetch,
 		}).result();
@@ -274,7 +280,7 @@ describe("a cyber_policy refusal on the OpenAI transports", () => {
 			);
 		});
 		try {
-			const result = await streamOpenAICodexResponses(model, context, {
+			const result = await streamOpenAICodexResponses(model, toProviderContext(context, model), {
 				apiKey: codexToken("acct-codex-429"),
 				fetch,
 			}).result();

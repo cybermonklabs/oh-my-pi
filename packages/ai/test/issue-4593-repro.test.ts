@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as BedrockProvider from "@oh-my-pi/pi-ai/providers/amazon-bedrock";
 import { setBedrockProviderModule, streamBedrock } from "@oh-my-pi/pi-ai/providers/register-builtins";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { AssistantMessage, Context, Model } from "@oh-my-pi/pi-ai/types";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { iterateWithIdleTimeout } from "@oh-my-pi/pi-ai/utils/idle-iterator";
@@ -158,7 +159,10 @@ describe("idle watchdog local-work deferral (issue #4593)", () => {
 			},
 		});
 
-		const stream = streamBedrock(createModel(), baseContext, { streamIdleTimeoutMs: 50 });
+		const requestModel = createModel();
+		const stream = streamBedrock(requestModel, toProviderContext(baseContext, requestModel), {
+			streamIdleTimeoutMs: 50,
+		});
 		const result = await stream.result();
 
 		expect(providerSignal?.aborted).toBe(false);
@@ -197,7 +201,10 @@ describe("idle watchdog local-work deferral (issue #4593)", () => {
 					return source;
 				},
 			});
-			const resultPromise = streamBedrock(createModel(), baseContext, { streamIdleTimeoutMs: idleMs }).result();
+			const requestModel = createModel();
+			const resultPromise = streamBedrock(requestModel, toProviderContext(baseContext, requestModel), {
+				streamIdleTimeoutMs: idleMs,
+			}).result();
 			await settle();
 
 			// The tool result goes upstream 100 ms before the pre-tool deadline...
@@ -245,7 +252,10 @@ describe("idle watchdog local-work deferral (issue #4593)", () => {
 					return source;
 				},
 			});
-			const resultPromise = streamBedrock(createModel(), baseContext, { streamIdleTimeoutMs: idleMs }).result();
+			const requestModel = createModel();
+			const resultPromise = streamBedrock(requestModel, toProviderContext(baseContext, requestModel), {
+				streamIdleTimeoutMs: idleMs,
+			}).result();
 			await settle();
 
 			vi.advanceTimersByTime(idleMs - 100);

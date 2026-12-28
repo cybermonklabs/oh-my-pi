@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import { toProviderContext } from "@oh-my-pi/pi-ai";
 import * as compatAuth from "@oh-my-pi/pi-catalog/compat/auth";
 import * as fs from "node:fs";
 import type { Model, ProviderSessionState, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
@@ -257,7 +258,7 @@ describe("task sibling prompt-cache routing", () => {
 							wireKey = (
 								await buildTransformedCodexRequestBody(
 									requestModel as Model<"openai-codex-responses">,
-									context,
+									toProviderContext(context, requestModel as Model<"openai-codex-responses">),
 									cacheOptions,
 								)
 							).prompt_cache_key;
@@ -836,7 +837,7 @@ describe("task sibling prompt-cache routing", () => {
 							? (
 									await buildTransformedCodexRequestBody(
 										model as Model<"openai-codex-responses">,
-										context,
+										toProviderContext(context, model as Model<"openai-codex-responses">),
 										cacheOptions,
 									)
 								).prompt_cache_key

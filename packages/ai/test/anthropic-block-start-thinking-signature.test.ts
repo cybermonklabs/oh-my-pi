@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
+import { toProviderContext } from "@oh-my-pi/pi-ai/stream";
 import type { Context } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
@@ -67,7 +68,7 @@ describe("Anthropic thinking signatures", () => {
 		{ name: "native deltas over a block-start signature", startSignature: "discarded", deltas: [SIGNATURE] },
 	])("keeps the signature from $name", async ({ startSignature, deltas }) => {
 		const context: Context = { messages: [{ role: "user", content: "Think and reply.", timestamp: 0 }] };
-		const message = await streamAnthropic(model, context, {
+		const message = await streamAnthropic(model, toProviderContext(context, model), {
 			apiKey: "local-test-key",
 			thinkingEnabled: true,
 			fetch: async () => thinkingResponse(startSignature, deltas),
