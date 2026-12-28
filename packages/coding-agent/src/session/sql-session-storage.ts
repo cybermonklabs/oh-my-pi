@@ -150,6 +150,67 @@ export interface SqlSessionStorageResult extends Array<unknown> {
 	command?: string;
 }
 
+/** The journal-ns tree ledger's tables of one session table `<t>`, as the store's statements spell them. */
+export interface SqlTreeTables {
+	/** `<t>_trees`: one tree record per root key, with its revision. */
+	readonly trees: string;
+	/** `<t>_retained` and `<t>_retained_parts`: sealed retained objects and their text. */
+	readonly retained: string;
+	readonly retainedParts: string;
+	/** `<t>_retained_refs`: the holders of each retained object. */
+	readonly retainedRefs: string;
+	/** `<t>_receipts`: per key, the pending and settled mutation receipts and the child slot's L1 capability state. */
+	readonly receipts: string;
+}
+
+/**
+ * What {@link SqlSessionStorageBackend.journalNs} hands the tree ledger's SQL adapter (`journal-ns/tree/sql-store.ts`):
+ * the dialect, the store's namespace and tree tables, and the store's own reads and transactions (`BEGIN IMMEDIATE` on
+ * SQLite; on PostgreSQL and MySQL a transaction that a deadlock aborts runs again).
+ */
+export interface SqlTreeBackend {
+	readonly kind: "sql";
+	readonly adapter: SqlSessionStorageAdapter;
+	readonly namespace: {
+		readonly kind: SqlSessionStorageAdapter;
+		readonly database: string;
+		readonly schema?: string;
+		readonly table: string;
+	};
+	readonly tables: SqlTreeTables;
+	/** Run reads outside a transaction (on SQLite in the store's call queue); the tables exist first. */
+	read<T>(work: (executor: SqlSessionStorageTransaction) => Promise<T>): Promise<T>;
+	/** Run `work` in one transaction of the store; a throw rolls all of it back. The tables exist first. */
+	write(work: (executor: SqlSessionStorageTransaction) => Promise<void>): Promise<void>;
+}
+
+/**
+ * `CREATE TABLE IF NOT EXISTS` of each tree table. Keys are MySQL `VARCHAR(512)` in `utf8mb4_bin` (a PAD SPACE
+ * collation: the adapter refuses a key with a trailing space) and PostgreSQL `TEXT COLLATE "C"`. `<t>_receipts.capability`
+ * holds a managed child slot's L1 capability state, which file storage keeps in the slot's decision record.
+ */
+function treeTableStatements(adapter: SqlSessionStorageAdapter, tables: SqlTreeTables): string[] {
+	const mysql = adapter === "mysql";
+	const key = mysql ? "VARCHAR(512) NOT NULL" : adapter === "postgres" ? 'TEXT COLLATE "C" NOT NULL' : "TEXT NOT NULL";
+	const id = mysql ? "VARCHAR(64) NOT NULL" : "TEXT NOT NULL";
+	const text = mysql ? "LONGTEXT" : "TEXT";
+	const integer = adapter === "sqlite" ? "INTEGER" : "BIGINT";
+	const end = mysql ? ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin" : ")";
+	return [
+		`CREATE TABLE IF NOT EXISTS ${tables.trees} (root_key ${key} PRIMARY KEY, tree_id ${id}, ` +
+			`revision ${integer} NOT NULL, record ${text} NOT NULL, mtime_ms ${integer} NOT NULL${end}`,
+		`CREATE TABLE IF NOT EXISTS ${tables.retained} (object_id ${id} PRIMARY KEY, origin_key ${key}, ` +
+			`incarnation ${id}, record_boundary ${integer} NOT NULL, byte_len ${integer} NOT NULL, ` +
+			`proof ${text} NOT NULL, created_ms ${integer} NOT NULL${end}`,
+		`CREATE TABLE IF NOT EXISTS ${tables.retainedParts} (object_id ${id}, start_offset ${integer} NOT NULL, ` +
+			`content ${text} NOT NULL, PRIMARY KEY (object_id, start_offset)${end}`,
+		`CREATE TABLE IF NOT EXISTS ${tables.retainedRefs} (object_id ${id}, holder ${key}, ` +
+			`PRIMARY KEY (object_id, holder)${end}`,
+		`CREATE TABLE IF NOT EXISTS ${tables.receipts} (path ${key} PRIMARY KEY, pending ${text} NULL, ` +
+			`settled ${text} NULL, capability ${text} NULL${end}`,
+	];
+}
+
 export interface SqlSessionStorageOptions {
 	/** Connected `Bun.SQL` instance (PostgreSQL, MySQL, or SQLite). */
 	client: SqlSessionStorageClient;
@@ -1993,7 +2054,9 @@ type PgOperation =
 	| "blob.repair"
 	| "blob.reference"
 	| "blob.sweep"
-	| "blob.mark";
+	| "blob.mark"
+	| "tree.read"
+	| "tree.write";
 /**
  * The lease steps among {@link PgOperation}. Their logs name a failure by its codes and never by a message the
  * store did not write; {@link PG_REPAIR_WARNING} fires inside `#postgres`, which every lease step routes
@@ -4684,6 +4747,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	#pendingOpen: () => Promise<void> | undefined = () => undefined;
 	/** The SQLite database file a `lock` claim is keyed by. */
 	readonly #sqliteFile: string | undefined;
+	/** {@link journalNs}'s answer, made on first use. */
+	#tree: SqlTreeBackend | undefined;
+	/** The tree tables' creation, once per store; a failed one runs again on the next use. */
+	#treeTables: Promise<void> | undefined;
 	readonly #expiryMs: number;
 	readonly #heartbeatMs: number;
 	/**
@@ -7207,6 +7274,63 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	/** `name` as the store's statements spell it: with its schema on PostgreSQL once start-up read it. */
 	#relation(name: string): string {
 		return this.#schema === undefined ? name : `${quoteIdentifier(this.#schema)}.${name}`;
+	}
+
+	/**
+	 * {@link SessionStorageBackend.journalNs}: the tree ledger over this store's database. The namespace is the
+	 * database (a SQLite file by its resolved path; a private SQLite database is its own) and the session table. The
+	 * tree tables are made on first use when the store makes its tables.
+	 */
+	journalNs(): SqlTreeBackend {
+		if (this.#tree) return this.#tree;
+		const relation = (suffix: string) => this.#relation(`${this.#table}_${suffix}`);
+		const tables: SqlTreeTables = {
+			trees: relation("trees"),
+			retained: relation("retained"),
+			retainedParts: relation("retained_parts"),
+			retainedRefs: relation("retained_refs"),
+			receipts: relation("receipts"),
+		};
+		const ready = () => {
+			this.#treeTables ??= this.#createTreeTables(tables).catch((error: unknown) => {
+				this.#treeTables = undefined;
+				throw error;
+			});
+			return this.#treeTables;
+		};
+		const options = this.#client.options;
+		const database =
+			this.#adapter === "sqlite"
+				? (this.#sqliteFile ?? `private:${randomBytes(16).toString("hex")}`)
+				: `${String(options.hostname ?? options.host ?? "")}:${String(options.port ?? "")}/${String(options.database ?? "")}`;
+		this.#tree = {
+			kind: "sql",
+			adapter: this.#adapter,
+			namespace: {
+				kind: this.#adapter,
+				database,
+				...(this.#schema === undefined ? {} : { schema: this.#schema }),
+				table: this.#table,
+			},
+			tables,
+			read: async work => {
+				await ready();
+				return this.#exclusive(() => this.#read("tree.read", work));
+			},
+			write: async work => {
+				await ready();
+				await this.#transaction("tree.write", work);
+			},
+		};
+		return this.#tree;
+	}
+
+	/** Make the tree tables, unless the store makes no tables (then they are the operator's to provision). */
+	async #createTreeTables(tables: SqlTreeTables): Promise<void> {
+		if (!this.#createTable) return;
+		await this.#exclusive(async () => {
+			for (const query of treeTableStatements(this.#adapter, tables)) await this.#setup(query);
+		});
 	}
 
 	/**

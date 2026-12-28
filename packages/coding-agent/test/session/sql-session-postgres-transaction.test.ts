@@ -34,6 +34,12 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { BlobStore, type SessionBlobTier } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import type { SessionStorageBackend } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
+import {
+	beginTreeOperation,
+	isRefusal,
+	resolveTreeBinding,
+	treeStoreFor,
+} from "@oh-my-pi/pi-coding-agent/session/journal-ns/index";
 import type { SessionMessageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { resolveBlobRefsInEntries } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import {
@@ -2431,6 +2437,27 @@ const OPERATIONS = {
 		sites: [
 			[/^INSERT INTO "public"\.omp_session_leases .* - 3600000 OR /, "write"],
 			[/^DELETE FROM "public"\.omp_session_leases WHERE session_id IN \(SELECT /, "write"],
+		],
+	},
+	journalNs: {
+		async drive(fake) {
+			// The tree ledger's handle sends nothing; its reads and commits do, after the tree tables are made.
+			const store = treeStoreFor(await claiming(fake));
+			if (isRefusal(store)) throw new Error("the SQL store has no tree ledger");
+			expect(await resolveTreeBinding(store, FILE)).toEqual({ kind: "no-record" });
+			await beginTreeOperation(store, {
+				rootKey: FILE,
+				rootIncarnation: "unbound",
+				operationId: "op-1",
+				kind: "copy",
+				scopes: [],
+			});
+		},
+		sites: [
+			[/^CREATE TABLE IF NOT EXISTS "public"\.omp_session_files_trees /, "write"],
+			[/^SELECT revision, record FROM "public"\.omp_session_files_trees WHERE root_key = \$1$/, "read"],
+			[/^SELECT revision FROM "public"\.omp_session_files_trees WHERE root_key = \$1 FOR UPDATE$/, "write"],
+			[/^INSERT INTO "public"\.omp_session_files_trees /, "write"],
 		],
 	},
 } satisfies Record<Operation, Driver>;

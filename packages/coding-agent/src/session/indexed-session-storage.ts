@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { ConcatSink, isEnoent, logger, toError } from "@oh-my-pi/pi-utils";
 import { mapWithConcurrencyLimitAllSettled } from "../task/parallel";
+import type { KeyedJournalNs, KeyedTreeBackend } from "./journal-ns/tree/store";
 import { encodeLines, type FullBody, FullBodies } from "./session-body";
 import {
 	artifactsKeyPrefix,
@@ -345,6 +346,8 @@ export interface SessionStorageBackend {
 	 * backend applies. Optional, as {@link findPathsById} is.
 	 */
 	findPathsByIdPrefix?(prefix: string): Promise<SessionStorageIndexEntry[] | undefined>;
+	/** The journal-ns tree ledger over this store (build plan Tasks 11-12); absent where the backend has none. */
+	journalNs?(): KeyedTreeBackend;
 	/**
 	 * {@link loadIndex} of `scope` and {@link findPathsById} of `id`, both from one read of the store, in which the
 	 * backend decides afresh, at every call, whether its id table may be read (Redis: the path index's mark, read in
@@ -998,6 +1001,8 @@ export class IndexedSessionStorage implements SessionStorage {
 	readonly #loadedPrefixes = new Set<string>();
 	/** How many open sessions hold each path's key scope ({@link holdPath}); a path no session holds has no entry. */
 	readonly #pathHolds = new Map<string, number>();
+	/** {@link journalNsBackend}'s answer, made on first use. */
+	#journalNs: KeyedJournalNs | undefined;
 	/**
 	 * Last holds released while another writer, queued operation or claim still needs the path, or while a
 	 * {@link refresh} whose read is in flight keeps the path's local entry ({@link #refreshWindows}).
@@ -1438,6 +1443,30 @@ export class IndexedSessionStorage implements SessionStorage {
 			unconfirmed.reportedTo.add(path);
 			throw unconfirmed.error;
 		}
+	}
+
+	/**
+	 * The backend's tree ledger for the journal-ns keyed adapters, with this store's local index (the candidate roots
+	 * of a scope chain, never authority) and the backend's own bodies and keys; undefined when the backend has none.
+	 */
+	journalNsBackend(): KeyedJournalNs | undefined {
+		if (this.#journalNs) return this.#journalNs;
+		const tree = this.#backend.journalNs?.();
+		if (!tree) return undefined;
+		this.#journalNs = {
+			tree,
+			presence: key => this.presenceSync(key),
+			readStored: async key => {
+				if (this.#deferredOpen) await this.pendingOpen();
+				return (await this.#backend.readFull(key))?.text;
+			},
+			listStored: async scope => {
+				if (this.#deferredOpen) await this.pendingOpen();
+				const entries = await this.#backend.loadIndex(this.#backend.scopeReads ? scope : undefined);
+				return Array.from(entries, entry => entry.path);
+			},
+		};
+		return this.#journalNs;
 	}
 
 	ensureDirSync(_dir: string): void {

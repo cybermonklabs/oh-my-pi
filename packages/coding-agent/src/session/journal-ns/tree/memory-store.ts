@@ -15,6 +15,7 @@ import {
 	type ReceiptState,
 	recordBoundaryOf,
 	revisionOf,
+	sessionIdOfText,
 	type StoredBody,
 	staleRevision,
 	storeOf,
@@ -87,20 +88,6 @@ function sameRef(a: RetainedRef, b: RetainedRef): boolean {
 		a.recordBoundary === b.recordBoundary &&
 		sameProof(a.proof, b.proof)
 	);
-}
-
-function sessionIdOf(text: string): string | undefined {
-	for (const line of text.split("\n", 2)) {
-		try {
-			const value: unknown = JSON.parse(line);
-			if (typeof value === "object" && value !== null && "type" in value && value.type === "session") {
-				return "id" in value && typeof value.id === "string" ? value.id : undefined;
-			}
-		} catch {
-			// not this line
-		}
-	}
-	return undefined;
 }
 
 class MemoryTreeAdapter implements TreeAdapter {
@@ -218,7 +205,7 @@ class MemoryTreeAdapter implements TreeAdapter {
 			const listed = request.exactKeys.includes(key) || prefixes.some(prefix => key.startsWith(prefix));
 			if (!listed) continue;
 			if (key.endsWith(".jsonl")) {
-				const sessionId = sessionIdOf(this.#ns.read(key) ?? "");
+				const sessionId = sessionIdOfText(this.#ns.read(key) ?? "");
 				members.push({ key, form: "live", ...(sessionId ? { sessionId } : {}) });
 			} else if (key.endsWith(".jsonl.gz")) {
 				members.push({ key, form: "archive" });
