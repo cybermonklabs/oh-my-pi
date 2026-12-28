@@ -81,7 +81,7 @@ afterEach(async () => {
 	stdoutSpy = undefined;
 	stderrSpy?.mockRestore();
 	stderrSpy = undefined;
-	process.exitCode = originalExitCode;
+	process.exitCode = originalExitCode ?? 0;
 	restoreSettingsTestState(settingsState);
 	settingsState = undefined;
 	// gc and Settings.init open agent.db under root; Windows cannot delete an open file.
