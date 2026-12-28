@@ -956,7 +956,13 @@ impl Fs {
 	/// Install a synchronous host-file mutation check. Clones and blocking
 	/// views retain it; provider-owned operations do not call it.
 	pub fn with_native_mutation_guard(mut self, check: fn(&Path) -> io::Result<()>) -> Self {
-		self.scope.mutations = NativeMutations(Some(check));
+		self.scope.mutations.0 = Some(check);
+		self
+	}
+
+	/// Set the host opener used in the forked child for deferred redirections.
+	pub fn with_native_child_open(mut self, open: crate::NativeChildOpen) -> Self {
+		self.scope.mutations.1 = Some(open);
 		self
 	}
 

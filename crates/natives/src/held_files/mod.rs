@@ -14,8 +14,11 @@
 //! peer.
 
 #[cfg(target_os = "linux")]
+mod deferred_open;
+#[cfg(target_os = "linux")]
 mod ofd_locks;
-
+#[cfg(target_os = "linux")]
+pub(crate) use deferred_open::open_sqlite_child_redirection;
 use napi_derive::napi;
 
 /// The kind of a file held with record locks.
@@ -185,7 +188,7 @@ mod linux {
 	const WAL_INDEX_HEADER: usize = 48;
 
 	/// Query a whole-file write conflict without taking any lock.
-	fn is_locked(fd: c_int, command: c_int) -> io::Result<bool> {
+	pub(super) fn is_locked(fd: c_int, command: c_int) -> io::Result<bool> {
 		// SAFETY: `flock` is plain data; all-zero is a valid value.
 		let mut probe: libc::flock = unsafe { std::mem::zeroed() };
 		probe.l_type = libc::F_WRLCK as libc::c_short;
@@ -532,16 +535,9 @@ mod linux {
 		let Some(name) = path.file_name().map(OsStr::as_bytes) else {
 			return Ok(None);
 		};
-		let (base, wal) = if let Some(base) = name.strip_suffix(b"-wal") {
-			(base, true)
-		} else if let Some(base) = name.strip_suffix(b"-journal") {
-			(base, false)
-		} else {
+		let Some((base, wal)) = sidecar_base(name) else {
 			return Ok(None);
 		};
-		if base.is_empty() || base == b"." || base == b".." {
-			return Ok(None);
-		}
 
 		// SQLite locks the database or WAL index, not the WAL or journal.
 		// Check each sibling directly; stripping another suffix can name
@@ -577,6 +573,15 @@ mod linux {
 			}
 		}
 		Ok(None)
+	}
+
+	pub(super) fn sidecar_base(name: &[u8]) -> Option<(&[u8], bool)> {
+		let (base, wal) = if let Some(base) = name.strip_suffix(b"-wal") {
+			(base, true)
+		} else {
+			(name.strip_suffix(b"-journal")?, false)
+		};
+		(!base.is_empty() && base != b"." && base != b"..").then_some((base, wal))
 	}
 
 	#[derive(Clone, Copy)]
@@ -659,7 +664,7 @@ mod linux {
 			if raw_read && super::ofd_locks::has_managed_locks(inode) {
 				return Ok(None);
 			}
-			if !raw_read && target.nlink() > 1 && !header_checked {
+			if !raw_read && target.nlink() > 1 && !header_checked && omp_vfs::on_gvisor() {
 				return Err(io::ErrorKind::PermissionDenied.into());
 			}
 			if !super::ofd_locks::may_hold_legacy_locks(inode) {
@@ -694,7 +699,7 @@ mod linux {
 		// Older gVisor reports a peer's shared POSIX and OFD locks through
 		// their respective commands, unlike Linux. Do not depend on the PID.
 		let locked = is_locked(fd, libc::F_GETLK)? || is_locked(fd, libc::F_OFD_GETLK)?;
-		if !locked && peer_metadata.nlink() <= 1 {
+		if !locked && (peer_metadata.nlink() <= 1 || (!readable && !omp_vfs::on_gvisor())) {
 			return Ok(None);
 		}
 		if !readable {

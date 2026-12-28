@@ -1,9 +1,11 @@
+import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { lstat, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { watch } from "node:fs";
+import { chmod, link, lstat, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { release, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { observeLinuxRecordLocks } from "../../coding-agent/test/fixtures/linux-record-locks";
-import { astEdit, Shell } from "../native/index.js";
+import { astEdit, Shell, type ShellRunResult } from "../native/index.js";
 
 const shell = () => new Shell({ sessionEnv: { PATH: "/nonexistent", LC_ALL: "C" } });
 
@@ -11,7 +13,7 @@ const holder = `
 const { Database } = require("bun:sqlite");
 const db = new Database(process.argv[1]);
 try {
-  if (process.argv[2] !== "empty") {
+  if (process.argv[2] === "initialized") {
     db.run("CREATE TABLE entries (value TEXT NOT NULL)");
     db.run("INSERT INTO entries VALUES ('live')");
   }
@@ -105,6 +107,115 @@ for (const [name, command] of cases) {
 		30_000,
 	);
 }
+
+test.skipIf(process.platform !== "linux")(
+	"deferred truncate redirection refuses a SQLite lock acquired after spawn",
+	async () => {
+		const cwd = await mkdtemp(join(tmpdir(), "pi-shell-late-sqlite-"));
+		const path = join(cwd, "store");
+		let running: Promise<ShellRunResult> | undefined;
+		const watching = new AbortController();
+		try {
+			const start = join(cwd, "start");
+			const fifo = join(cwd, "fifo");
+			const mkfifo = Bun.spawnSync(["/bin/mkfifo", start, fifo]);
+			expect(mkfifo.exitCode, mkfifo.stderr.toString()).toBe(0);
+			{
+				using db = new Database(path);
+				db.run("CREATE TABLE entries (value TEXT)");
+				db.run("INSERT INTO entries VALUES ('live')");
+			}
+			const before = await readFile(path);
+			const inode = (await stat(path)).ino;
+			expect(await observeLinuxRecordLocks(path)).toEqual([]);
+			const marker = Promise.withResolvers<void>();
+			watch(cwd, { signal: watching.signal }, (_event, name) => {
+				if (name === "ready") marker.resolve();
+			});
+			let output = "";
+			const launched = shell().run(
+				{
+					command: '{ /bin/true < start 3> ready 4< fifo > store & job=$!; wait "$job"; }',
+					cwd,
+					timeoutMs: 60_000,
+				},
+				(_error, chunk) => {
+					output += chunk;
+				},
+			);
+			running = launched;
+			const release = async (fifoPath: string) => {
+				const writer = Bun.spawn(["/bin/sh", "-c", ': > "$1"', "writer", fifoPath], {
+					timeout: 30_000,
+					killSignal: "SIGKILL",
+				});
+				expect(await writer.exited).toBe(0);
+			};
+			await release(start);
+			// The child creates the marker between the first open and its second
+			// FIFO wait, so the peer acquires the lock after the spawn preflight.
+			await Promise.race([
+				marker.promise,
+				launched.then(() => {
+					throw new Error(`shell child exited before the second FIFO: ${output}`);
+				}),
+			]);
+			await withPosixHolder(
+				path,
+				async pid => {
+					const locks = await observeLinuxRecordLocks(path);
+					expect(locks.some(lock => lock.ownerPid === pid)).toBe(true);
+					await release(fifo);
+					const { exitCode } = await launched;
+					expect(exitCode, output).toBe(1);
+					expect(output).toContain("Device or resource busy");
+					expect((await stat(path)).ino).toBe(inode);
+					expect(await readFile(path)).toEqual(before);
+					expect(await observeLinuxRecordLocks(path)).toEqual(locks);
+				},
+				"existing",
+			);
+		} finally {
+			watching.abort();
+			await running?.catch(() => {});
+			await rm(cwd, { recursive: true, force: true });
+		}
+	},
+	75_000,
+);
+
+// gVisor can miss a peer's record lock through a different hard link.
+test.skipIf(process.platform !== "linux" || process.getuid?.() === 0 || release().endsWith("-gvisor"))(
+	"embedded shell overwrites an unlocked write-only file with two hard links",
+	async () => {
+		const cwd = await mkdtemp(join(tmpdir(), "pi-shell-write-only-"));
+		const target = join(cwd, "target");
+		const alias = join(cwd, "alias");
+		try {
+			await writeFile(target, "before\n");
+			await link(target, alias);
+			const { ino, nlink } = await stat(target);
+			expect(nlink).toBe(2);
+			expect(await observeLinuxRecordLocks(target)).toEqual([]);
+			await chmod(target, 0o200);
+			await expect(readFile(target)).rejects.toHaveProperty("code", "EACCES");
+			let output = "";
+			const { exitCode } = await shell().run(
+				{ command: "printf 'replacement\\n' > target", cwd },
+				(_error, chunk) => {
+					output += chunk;
+				},
+			);
+			expect(exitCode, output).toBe(0);
+			await chmod(target, 0o600);
+			expect((await stat(target)).ino).toBe(ino);
+			expect(await readFile(alias, "utf8")).toBe("replacement\n");
+		} finally {
+			await rm(cwd, { recursive: true, force: true });
+		}
+	},
+	30_000,
+);
 
 test.skipIf(process.platform !== "linux")(
 	"embedded shell keeps ordinary writes, reads, and exclusive creates",

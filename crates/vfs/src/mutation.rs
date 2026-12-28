@@ -1,6 +1,10 @@
-use std::{fs, io, path::Path};
+use std::{ffi::CStr, fs, io, os::raw::c_int, path::Path};
 
 use crate::OpenOptions;
+
+/// Opens a native redirection in the forked child. Implementations may use only
+/// async-signal-safe operations. A successful call transfers the descriptor.
+pub type NativeChildOpen = unsafe fn(&CStr, c_int, u32) -> io::Result<c_int>;
 
 /// Admission checks for content and namespace mutations of host files.
 ///
@@ -8,9 +12,18 @@ use crate::OpenOptions;
 /// checks nor the following syscalls reserve the inode against a concurrent
 /// lock acquisition or path replacement.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct NativeMutations(pub(crate) Option<fn(&Path) -> io::Result<()>>);
+pub struct NativeMutations(
+	pub(crate) Option<fn(&Path) -> io::Result<()>>,
+	pub(crate) Option<NativeChildOpen>,
+);
 
 impl NativeMutations {
+	/// The opener that enforces policy in the process applying a deferred
+	/// redirection.
+	pub const fn child_open(self) -> Option<NativeChildOpen> {
+		self.1
+	}
+
 	/// Check a host target whose contents may change, following symlinks.
 	pub fn check(self, path: &Path) -> io::Result<()> {
 		match self.0 {

@@ -482,6 +482,7 @@ impl ShellFilesystem {
 		#[cfg(target_os = "linux")]
 		let fs = fs
 			.with_native_mutation_guard(crate::held_files::check_sqlite_mutation)
+			.with_native_child_open(crate::held_files::open_sqlite_child_redirection)
 			.with_native_read_guard(
 				crate::held_files::check_sqlite_read,
 				crate::held_files::sqlite_read_guard_needed,

@@ -495,6 +495,7 @@ impl Launcher {
 		&self,
 		mut spec: SpawnSpec<'_>,
 		changes: Option<SpawnChanges>,
+		child_open: Option<omp_vfs::NativeChildOpen>,
 		runtime: &tokio::runtime::Handle,
 	) -> SpawnFuture {
 		let observed = spec.stdio[1..]
@@ -512,10 +513,12 @@ impl Launcher {
 		// Only Unix kernels refuse a busy program.
 		#[cfg(not(unix))]
 		let _ = runtime;
-		match self
-			.spawner
-			.start_tracked(spec, self.spawns.measured(lineage.label), changes)
-		{
+		match self.spawner.start_tracked_with_child_open(
+			spec,
+			self.spawns.measured(lineage.label),
+			changes,
+			child_open,
+		) {
 			crate::sys::Started::Done(spawned) => {
 				Box::pin(std::future::ready(spawned.map(|child| self.started(child, relays, lineage))))
 			},
@@ -847,6 +850,10 @@ impl crate::bash::Host for PiHost {
 			}
 			spec
 		};
+		let child_open = self
+			.vfs
+			.as_ref()
+			.and_then(|vfs| vfs.filesystem().native_mutations().child_open());
 		let log = self
 			.vfs
 			.as_ref()
@@ -877,7 +884,9 @@ impl crate::bash::Host for PiHost {
 			.filter(|_| urls::names_url(&spec))
 			.map(crate::vfs::VfsFs::filesystem)
 		else {
-			let pending = self.launcher.launch(spec, changes, &self.runtime);
+			let pending = self
+				.launcher
+				.launch(spec, changes, child_open, &self.runtime);
 			return Box::pin(async move { logged(pending.await) });
 		};
 		let launcher = self.launcher.clone();
@@ -887,7 +896,7 @@ impl crate::bash::Host for PiHost {
 			let hosted = urls::resolve(&fs, &names).await?;
 			logged(
 				rest
-					.launch(&hosted, |spec| launcher.launch(spec, changes, &runtime))
+					.launch(&hosted, |spec| launcher.launch(spec, changes, child_open, &runtime))
 					.await,
 			)
 		})

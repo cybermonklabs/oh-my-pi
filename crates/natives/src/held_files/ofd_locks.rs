@@ -406,7 +406,7 @@ pub(super) fn inode_of(fd: c_int) -> Option<Inode> {
 	Some(Inode { dev: stat.st_dev, ino: stat.st_ino })
 }
 
-fn fd_stat(fd: c_int) -> std::io::Result<libc::stat> {
+pub(super) fn fd_stat(fd: c_int) -> std::io::Result<libc::stat> {
 	let mut stat = MaybeUninit::<libc::stat>::uninit();
 	// SAFETY: `stat` is valid for writes of one `struct stat`.
 	if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {

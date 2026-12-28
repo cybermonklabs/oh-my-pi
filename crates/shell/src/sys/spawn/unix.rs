@@ -1076,8 +1076,9 @@ pub(super) fn start(
 	spec: SpawnSpec<'_>,
 	measured: bool,
 	changes: Option<SpawnChanges>,
+	child_open: Option<omp_vfs::NativeChildOpen>,
 ) -> Started {
-	try_start(shared, spec, measured, changes).unwrap_or_else(|e| Started::Done(Err(e)))
+	try_start(shared, spec, measured, changes, child_open).unwrap_or_else(|e| Started::Done(Err(e)))
 }
 
 fn try_start(
@@ -1085,6 +1086,7 @@ fn try_start(
 	spec: SpawnSpec<'_>,
 	measured: bool,
 	changes: Option<SpawnChanges>,
+	child_open: Option<omp_vfs::NativeChildOpen>,
 ) -> io::Result<Started> {
 	let SpawnSpec {
 		path,
@@ -1182,7 +1184,7 @@ fn try_start(
 	#[cfg(target_os = "linux")]
 	let measuring = report.is_some();
 	let direct = |fds: &[(i32, Source)]| match &redirs {
-		Some(redirs) => fork_redirs(&program, fds, place, redirs, seccomp.as_ref(), None),
+		Some(redirs) => fork_redirs(&program, fds, place, redirs, child_open, seccomp.as_ref(), None),
 		None => launch(&shared.state, &program, fds, place, seccomp.as_ref()),
 	};
 	#[cfg(target_os = "linux")]
@@ -1202,7 +1204,7 @@ fn try_start(
 			if redirs.is_none() && is_busy(&launched) && !may_need_script_fallback(path, cwd) =>
 		{
 			let waits = ChildRedirs { list: Vec::new(), exec_diag };
-			fork_redirs(&program, &fds, place, &waits, seccomp.as_ref(), Some((&report, status)))
+			fork_redirs(&program, &fds, place, &waits, None, seccomp.as_ref(), Some((&report, status)))
 		},
 		OnBusy::Retry | OnBusy::Child { .. } if redirs.is_none() && is_busy(&launched) => {
 			// A child that took the terminal before its exec was refused gave
@@ -2192,6 +2194,7 @@ fn fork_redirs(
 	fds: &[(i32, Source)],
 	place: Place,
 	redirs: &ChildRedirs,
+	child_open: Option<omp_vfs::NativeChildOpen>,
 	seccomp: Option<&Seccomp>,
 	busy: Option<(&[u8], u8)>,
 ) -> io::Result<(i32, Place)> {
@@ -2358,10 +2361,23 @@ fn fork_redirs(
 			for step in &steps {
 				match step {
 					ChildStep::Open { fds, path, flags, mode, diag } => {
-						let fd = libc::open(path.as_ptr(), *flags, libc::c_uint::from(*mode));
-						if fd < 0 {
-							child_fail(diag, errno(), 1, texts);
-						}
+						let result = match child_open {
+							Some(open) => open(path, *flags, (*mode).into()),
+							None => {
+								let fd = libc::open(path.as_ptr(), *flags, libc::c_uint::from(*mode));
+								if fd < 0 {
+									Err(io::Error::last_os_error())
+								} else {
+									Ok(fd)
+								}
+							},
+						};
+						let fd = match result {
+							Ok(fd) => fd,
+							Err(err) => {
+								child_fail(diag, err.raw_os_error().unwrap_or(libc::EIO), 1, texts)
+							},
+						};
 						for &target in fds {
 							if target != fd && libc::dup2(fd, target) < 0 {
 								child_fail(diag, errno(), 1, texts);
