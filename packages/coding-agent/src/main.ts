@@ -143,9 +143,11 @@ import {
 	type SessionClaimHolder,
 	SessionLeaseUnavailableError,
 	SessionStoreUnleasedError,
+	sessionStoreTakesNoLease,
 	setDefaultSessionStorage,
 	type UnleasedResumeConsent,
 	unleasedClaimError,
+	unleasedConsentCovers,
 } from "./session/session-storage";
 import { resolveSessionStorage, SessionStorageConfigError } from "./session/session-storage-config";
 import { forkIfMovedAway } from "./session/session-transfer";
@@ -1347,6 +1349,8 @@ async function openResumeTarget(
 	allowUnleasedResume: UnleasedResumeConsent = false,
 ): Promise<SessionManager | undefined> {
 	const { session, continuation } = target;
+	// Before the move prompt below: a resume the store refuses must not ask a question whose answer it then ignores.
+	refuseUncoveredLeaselessResume(session.id, allowUnleasedResume);
 	if (continuation) onSessionContinuation?.(continuation);
 	if (!resumeInCwd) {
 		const moveResult = await moveMissingCwdSessionIfNeeded(
@@ -1376,6 +1380,18 @@ async function openResumeTarget(
 			deferTransferChecks,
 		),
 	);
+}
+
+/**
+ * Refuse the command's resume of session `sessionId` when the store takes no ownership lease
+ * ({@link sessionStoreTakesNoLease}) and the command's `--allow-unleased-resume` does not cover that session:
+ * before anything is asked (the move prompt for a session whose directory is gone) or written. The open and the
+ * claim judge the same again, against the header the load reads.
+ */
+function refuseUncoveredLeaselessResume(sessionId: string, allowUnleasedResume: UnleasedResumeConsent): void {
+	if (sessionStoreTakesNoLease(defaultSessionStorage()) && !unleasedConsentCovers(allowUnleasedResume, sessionId)) {
+		throw new SessionStoreUnleasedError(sessionId);
+	}
 }
 
 function sessionOpenElsewhereError(sessionId: string): SessionResolutionError {
@@ -1451,6 +1467,8 @@ async function openOrCreateSessionById(
 		throw unleased;
 	}
 	try {
+		// Next, as openResumeTarget's first step and still before the move question or any write: a store that takes
+		// no ownership lease refuses this resume without an opt-in that covers the session.
 		const manager = await openResumeTarget(
 			sessionId,
 			target,
