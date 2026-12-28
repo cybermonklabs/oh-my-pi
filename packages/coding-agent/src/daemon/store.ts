@@ -140,7 +140,7 @@ function decodeRow(row: UnitRow, env: Record<string, string> | undefined): Store
 	};
 }
 
-function readUnits(db: Database): StoredUnit[] {
+function readUnits(db: Database, errors: "ignore" | "throw" = "ignore"): StoredUnit[] {
 	const envs = new Map<string, Record<string, string>>();
 	for (const row of db.query<EnvRow, []>("SELECT hash, env FROM envs").all()) {
 		envs.set(row.hash, JSON.parse(row.env) as Record<string, string>);
@@ -150,6 +150,7 @@ function readUnits(db: Database): StoredUnit[] {
 		try {
 			units.push(decodeRow(row, row.env_hash === null ? undefined : envs.get(row.env_hash)));
 		} catch (error) {
+			if (errors === "throw") throw error;
 			logger.warn("Skipping malformed daemon unit row", {
 				id: row.id,
 				error: error instanceof Error ? error.message : String(error),
@@ -292,13 +293,14 @@ export class DaemonStore {
 	}
 }
 
-/** Read the persisted units without opening the store for writing (offline `omp ps`). Empty when absent. */
-export function readStoredUnits(dbPath: string): StoredUnit[] {
-	if (!fs.existsSync(dbPath)) return [];
+/** Read persisted units read-only. Callers that require a complete inventory request errors instead of partial data. */
+export function readStoredUnits(dbPath: string, errors: "ignore" | "throw" = "ignore"): StoredUnit[] {
+	if (errors === "ignore" && !fs.existsSync(dbPath)) return [];
 	const db = new Database(dbPath, { readonly: true });
 	try {
-		return readUnits(db);
+		return readUnits(db, errors);
 	} catch (error) {
+		if (errors === "throw") throw error;
 		logger.debug("Daemon store is unreadable", { error: error instanceof Error ? error.message : String(error) });
 		return [];
 	} finally {
