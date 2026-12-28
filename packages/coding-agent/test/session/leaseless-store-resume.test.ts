@@ -7,8 +7,9 @@
  * transcript under a journal a live agent loop of this process holds on the same store goes on as its tree does.
  * One process; Redis (`OMP_TEST_REDIS_URL`, each store under a prefix of its own) is the shared store.
  */
-import { afterEach, describe, expect, it, setDefaultTimeout } from "bun:test";
+import { afterEach, describe, expect, it, setDefaultTimeout, spyOn } from "bun:test";
 import * as fs from "node:fs";
+import * as fsp from "node:fs/promises";
 import * as path from "node:path";
 import { gzipSync } from "node:zlib";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
@@ -706,13 +707,14 @@ describe.skipIf(!REDIS_URL)("a fork of a session resumed with the opt-in", () =>
 /**
  * A session `gc --archive` packed into this case's own agent dir: its gzip in the archive, under the name the live
  * transcript had, and the transcript the store keeps at the live path a restore publishes it back to. `storedId`
- * puts another session at that path in the store instead.
+ * puts another session at that path in the store instead. `neutralName` names the transcript without its session id,
+ * so only the archive's header says which session it is.
  */
-async function archivedSession(storage: SessionStorage, dir: TempDir, storedId?: string) {
+async function archivedSession(storage: SessionStorage, dir: TempDir, storedId?: string, neutralName = false) {
 	setAgentDir(dir.join("agent"));
 	cleanups.push(() => setAgentDir(path.join(getConfigRootDir(), "agent")));
 	const id = Bun.randomUUIDv7();
-	const name = `2026-11-17T00-00-00-000Z_${id}.jsonl`;
+	const name = neutralName ? "archive-without-id.jsonl" : `2026-11-17T00-00-00-000Z_${id}.jsonl`;
 	const live = path.join(getSessionsDir(getAgentDir()), "--project--", name);
 	const archive = path.join(getArchivedSessionsDir(getAgentDir()), "--project--", `${name}.gz`);
 	fs.mkdirSync(path.dirname(archive), { recursive: true });
@@ -770,6 +772,102 @@ describe.skipIf(!REDIS_URL)("a switch to a gc --archive copy on a store that tak
 		).rejects.toThrow(refusal(other));
 		expect(onDisk(archived)).toEqual({ archived: true, live: false });
 		expect({ id: manager.getSessionId(), file: manager.getSessionFile() }).toEqual(mine);
+	});
+
+	it("refuses to restore a different archive installed after consent was checked", async () => {
+		const dir = scratch();
+		const storage = await sharedStore();
+		const archived = await archivedSession(storage, dir, undefined, true);
+		const { manager, session, mine } = await switcher(storage, dir);
+		const replacement = Bun.randomUUIDv7();
+		const replacementGzip = gzipSync(transcript(replacement, "replacement archive", dir.path()));
+		const lockPath = path.join(getAgentDir(), "gc.lock");
+		const originalOpen = fsp.open;
+		let swapped = false;
+		const lock = spyOn(fsp, "open").mockImplementation(async (...args: Parameters<typeof originalOpen>) => {
+			if (!swapped && args[0] === lockPath && args[1] === "wx") {
+				swapped = true;
+				const next = archived.archive + ".replacement";
+				fs.writeFileSync(next, replacementGzip);
+				fs.renameSync(next, archived.archive);
+			}
+			return originalOpen(...args);
+		});
+		try {
+			const switching = session.switchSession(archived.archive, {
+				allowUnleasedResume: archived.id,
+				keepModel: true,
+			});
+			const outcome = await switching.then(
+				() => "switched",
+				() => "refused",
+			);
+			expect(swapped).toBe(true);
+			const liveBody = fs.existsSync(archived.live) ? fs.readFileSync(archived.live, "utf8") : "";
+			const seen = {
+				outcome,
+				sameSession: manager.getSessionId() === mine.id,
+				...onDisk(archived),
+				wroteReplacement: liveBody.includes(replacement),
+			};
+			expect(seen).toEqual({
+				outcome: "refused",
+				sameSession: true,
+				archived: true,
+				live: false,
+				wroteReplacement: false,
+			});
+		} finally {
+			lock.mockRestore();
+		}
+	});
+
+	it("a store key replaced after preflight is refused before the archive is moved", async () => {
+		const dir = scratch();
+		const prefix = `review-archive-key:${crypto.randomUUID()}:`;
+		const storage = await sharedStore(prefix);
+		const other = await sharedStore(prefix);
+		const archived = await archivedSession(storage, dir);
+		const { manager, session, mine } = await switcher(storage, dir);
+		const replacement = Bun.randomUUIDv7();
+		const replacementBody = transcript(replacement, "replacement stored session", dir.path());
+		const lockPath = path.join(getAgentDir(), "gc.lock");
+		const originalOpen = fsp.open;
+		let swapped = false;
+		const lock = spyOn(fsp, "open").mockImplementation(async (...args: Parameters<typeof originalOpen>) => {
+			if (!swapped && args[0] === lockPath && args[1] === "wx") {
+				swapped = true;
+				await other.writeText(archived.live, replacementBody);
+				await other.drain();
+			}
+			return originalOpen(...args);
+		});
+		try {
+			const switching = session.switchSession(archived.archive, {
+				allowUnleasedResume: archived.id,
+				keepModel: true,
+			});
+			const refused = await switching.then(
+				() => false,
+				(error: unknown) => error instanceof Error && error.message.includes(refusal(replacement)),
+			);
+			expect(swapped).toBe(true);
+			const seen = {
+				refused,
+				sameSession: manager.getSessionId() === mine.id,
+				...onDisk(archived),
+				redisUnchanged: (await other.readText(archived.live)) === replacementBody,
+			};
+			expect(seen).toEqual({
+				refused: true,
+				sameSession: true,
+				archived: true,
+				live: false,
+				redisUnchanged: true,
+			});
+		} finally {
+			lock.mockRestore();
+		}
 	});
 
 	it("restores and opens the archived session with the opt-in for it", async () => {

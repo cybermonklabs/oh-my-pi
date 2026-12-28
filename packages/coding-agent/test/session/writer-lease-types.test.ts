@@ -10,6 +10,10 @@
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import {
+	restoreArchivedSession,
+	restoreArchivedSessionLocked,
+} from "@oh-my-pi/pi-coding-agent/session/session-archive";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	FileSessionStorage,
@@ -87,6 +91,11 @@ export function typeRows(storage: SessionStorage, store: SessionStore, manager: 
 	manager.startAgentLoop(() => {});
 	// @ts-expect-error an undefined lease
 	manager.startAgentLoop(undefined);
+	// An archive restore publishes under the lease of the session it restores, taken before anything moves.
+	// @ts-expect-error no lease
+	void restoreArchivedSessionLocked("a.jsonl.gz");
+	// @ts-expect-error no lease
+	void restoreArchivedSession("a.jsonl.gz");
 	// Only writer-lease.ts makes a lease.
 	// @ts-expect-error the constructor is private
 	new WriterLease();

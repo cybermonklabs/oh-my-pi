@@ -12,7 +12,6 @@ import type {
 import {
 	directoryIsEnterable,
 	directoryIsMissing,
-	getAgentDir,
 	getBlobsDir,
 	getProjectDir,
 	getSessionsDir,
@@ -150,13 +149,7 @@ import {
 } from "./session-entries";
 import { currentRuntimeIdentity, type RuntimeIdentity } from "./runtime-identity";
 import type { SessionStorageChunk } from "./indexed-session-storage";
-import {
-	claimRestoreLease,
-	isArchivedSessionPath,
-	liveSessionPathForArchive,
-	restoreArchivedSession,
-	restoreIdentity,
-} from "./session-archive";
+import { isArchivedSessionPath, restoreArchivedSessionAdmitted } from "./session-archive";
 import {
 	findMostRecentSessionWithContinuation,
 	findRecentSessionContinuation,
@@ -3240,17 +3233,28 @@ export class SessionManager {
 	 * On a store that claims nothing, make this manager's lease one of `sessionId` at `file` minted with the opt-in
 	 * `allow` (its consent is `sessionId` when `allow` covers it). The lease it replaces is revoked; for the same
 	 * session, the writer opened under that lease closes first, so the next append opens one under this lease.
+	 * `admitted` is such a lease the switch already minted and judged inside the gc lock ({@link #admitRestore}): it is
+	 * the one taken when it is of that session and file and not revoked, so the session goes on under the very lease
+	 * whose consent was judged.
 	 */
-	#takeUnclaimedLease(sessionId: string, file: string, allow: UnleasedResumeConsent | undefined): void {
+	#takeUnclaimedLease(
+		sessionId: string,
+		file: string,
+		allow: UnleasedResumeConsent | undefined,
+		admitted?: WriterLease,
+	): void {
 		if (this.#storage.claimSession || this.#storage.acquireSessionClaim) return;
 		const held = this.#unclaimedLease;
 		if (held?.sessionId === sessionId) this.#closeWriterEventually();
 		revokeLease(held, held?.sessionId === sessionId ? "superseded" : "switched");
-		this.#unclaimedLease = confirmWriterClaimNow(
-			this.#leaseSource,
-			{ sessionId, file, release: undefined },
-			{ allowUnleasedResume: allow },
-		);
+		this.#unclaimedLease =
+			admitted?.sessionId === sessionId && admitted.file === file && admitted.revoked === undefined
+				? admitted
+				: confirmWriterClaimNow(
+						this.#leaseSource,
+						{ sessionId, file, release: undefined },
+						{ allowUnleasedResume: allow },
+					);
 	}
 
 	/**
@@ -7610,12 +7614,12 @@ export class SessionManager {
 	 * ({@link #leaselessRefusal}). A journal this process created and left is refused too. The load checks again the
 	 * session it read, should another one have appeared at the path since this probe.
 	 *
-	 * A `gc --archive` copy (`.jsonl.gz`) is judged before the load restores it, since the restore moves files: it
-	 * publishes the transcript at its live path on disk and drops the gzip, and the load then reads the store at that
-	 * live path. Both the session the restore would publish ({@link restoreIdentity}) and the one the store holds at
-	 * the live path are judged here, so a switch refused for either leaves the archive and the sessions tree as they
-	 * were. An archive outside this agent's archive, or one whose session cannot be decided, is left to the restore,
-	 * which refuses it before it moves anything.
+	 * A `gc --archive` copy (`.jsonl.gz`) is not probed here. The restore moves files (it publishes the transcript at its
+	 * live path on disk and drops the gzip, and the load then reads the store at that live path), and the archive or the
+	 * store's live key can change while the switch waits for the gc lock the restore takes, so a probe here would judge
+	 * what the restore no longer moves. Both are read and judged inside that lock instead, before anything moves
+	 * ({@link #admitRestore}). An archive outside this agent's archive, or one whose session cannot be decided, is
+	 * refused by the restore there too.
 	 */
 	async #setLeaselessSessionFile(
 		sessionFile: string,
@@ -7623,23 +7627,20 @@ export class SessionManager {
 		allowUnleasedResume: UnleasedResumeConsent | undefined,
 	): Promise<void> {
 		const key = await SessionManager.#sessionKey(sessionFile, this.#storage);
-		// The agent dir the restore resolves the archive against (`restoreArchivedSession`).
-		const live = isArchivedSessionPath(key) ? liveSessionPathForArchive(key, getAgentDir()) : undefined;
-		const probedFile = live ?? key;
-		await SessionManager.#pendingAppends.get(path.resolve(probedFile));
-		const sessionId = await readSessionHeaderId(probedFile, this.#storage);
-		const restored = live === undefined ? undefined : await restoreIdentity(key, live);
-		const publishedId = typeof restored === "string" ? restored : undefined;
-		for (const id of new Set([sessionId, publishedId])) {
-			if (id === undefined || this.#readsAgainItsJournal(id, probedFile)) continue;
-			const refusal = this.#leaselessRefusal(id, probedFile, allowUnleasedResume);
-			if (refusal) throw refusal;
+		let sessionId: string | undefined;
+		if (!isArchivedSessionPath(key)) {
+			await SessionManager.#pendingAppends.get(path.resolve(key));
+			sessionId = await readSessionHeaderId(key, this.#storage);
+			if (sessionId !== undefined && !this.#readsAgainItsJournal(sessionId, key)) {
+				const refusal = this.#leaselessRefusal(sessionId, key, allowUnleasedResume);
+				if (refusal) throw refusal;
+			}
 		}
 		await this.#setSessionFile(key, {
 			switched,
 			allowUnleasedResume,
 			entryPoint: true,
-			leaselessSwitch: { probedId: sessionId ?? publishedId },
+			leaselessSwitch: { probedId: sessionId },
 		});
 	}
 
@@ -7650,6 +7651,49 @@ export class SessionManager {
 			this.#sessionFile !== undefined &&
 			sameJournal(this.#storage, this.#sessionFile, file)
 		);
+	}
+
+	/**
+	 * Judge the restore a person's or an agent's switch to a `gc --archive` copy asks for, on a store that takes no
+	 * ownership lease ({@link #setLeaselessSessionFile}), inside the gc lock and before anything moves
+	 * ({@link restoreArchivedSessionAdmitted}): what it reads cannot change before the restore acts on it.
+	 *
+	 * `lease` is the restore's, taken inside that lock for the session the archive holds then and minted with the call's
+	 * opt-in, so its consent is the opt-in for that session alone ({@link WriterLease.consent}): an archive swapped for
+	 * another session's while the switch waited for the lock is judged as the session it now holds. The session the
+	 * store keeps at the live key, which the load then reads, is read here too and judged under a lease minted for it
+	 * here with the call's opt-in (`allow`). Each refuses ({@link SessionStoreUnleasedError}) unless its lease carries the
+	 * consent, the switch reads again the journal this manager has, or the tree consents ({@link #leaselessRefusal}).
+	 *
+	 * Returns the session the load is to find at the live key (the store's, or the archive's when the store holds none
+	 * there), and the lease the load adopts when it finds that session ({@link #takeUnclaimedLease}).
+	 */
+	async #admitRestore(
+		lease: WriterLease,
+		allow: UnleasedResumeConsent | undefined,
+	): Promise<{ probedId: string; lease: WriterLease | undefined }> {
+		const live = lease.file;
+		if (!this.#readsAgainItsJournal(lease.sessionId, live)) {
+			const refusal = this.#leaselessRefusal(lease.sessionId, live, lease.consent);
+			if (refusal) throw refusal;
+		}
+		await SessionManager.#pendingAppends.get(path.resolve(live));
+		await this.#storage.refresh?.({ paths: [live] });
+		const storedId = await readSessionHeaderId(live, this.#storage);
+		if (storedId === undefined) return { probedId: lease.sessionId, lease: undefined };
+		const stored = confirmWriterClaimNow(
+			this.#leaseSource,
+			{ sessionId: storedId, file: live, release: undefined },
+			{ allowUnleasedResume: allow },
+		);
+		if (!this.#readsAgainItsJournal(storedId, live)) {
+			const refusal = this.#leaselessRefusal(storedId, live, stored?.consent);
+			if (refusal) {
+				revokeLease(stored, "released");
+				throw refusal;
+			}
+		}
+		return { probedId: storedId, lease: stored };
 	}
 
 	async #setSessionFile(
@@ -7683,7 +7727,9 @@ export class SessionManager {
 			/**
 			 * Set by a switch on a store that takes no ownership lease ({@link #setLeaselessSessionFile}): the session
 			 * id its header probe found and judged. A load that reads another session there judges that one too, before
-			 * this manager takes it.
+			 * this manager takes it. A switch to a `gc --archive` copy probes nothing first: its restore judges the
+			 * archive and the store's live key inside the gc lock ({@link #admitRestore}), and the session it found
+			 * there is the one the load checks against.
 			 */
 			leaselessSwitch?: { probedId: string | undefined };
 			/**
@@ -7788,6 +7834,9 @@ export class SessionManager {
 		let changedTarget:
 			| { sessionId: string; release: () => void; holder: undefined; adopted: boolean; lease: WriterLease }
 			| undefined;
+		// What a leaseless switch judged before the load: its header probe's session, or the session the restore of an
+		// archive found at the live key inside the gc lock, with the lease minted for it there (#admitRestore).
+		let leaselessJudged: { probedId: string | undefined; lease?: WriterLease } | undefined = options?.leaselessSwitch;
 		try {
 			const refreshWithRead = readsRefreshing(this.#storage);
 			// An earlier probe is only a strategy hint; the refreshing visit below must read the current bytes.
@@ -7806,16 +7855,18 @@ export class SessionManager {
 				? sessionFile
 				: await SessionManager.#sessionKey(sessionFile, this.#storage, options?.newSession?.parentSession);
 			// An archived session comes back under its own lease, from a writer claim the store confirmed at its live
-			// path before anything moves; the restore checks that lease at each step and the claim goes back after.
+			// path, taken inside the gc lock before anything moves; the restore checks that lease at each step and the
+			// claim goes back after. A leaseless switch judges it there too, before the restore moves anything.
+			const admit = async (lease: WriterLease): Promise<void> => {
+				if (options?.leaselessSwitch)
+					leaselessJudged = await this.#admitRestore(lease, options.allowUnleasedResume);
+			};
 			resolvedSessionFile = isArchivedSessionPath(requestedFile)
-				? await (async () => {
-						const { lease, release } = await claimRestoreLease(requestedFile);
-						try {
-							return (await restoreArchivedSession(lease, requestedFile)).sessionPath;
-						} finally {
-							release();
-						}
-					})()
+				? (
+						await restoreArchivedSessionAdmitted(requestedFile, admit, {
+							allowUnleasedResume: options?.allowUnleasedResume,
+						})
+					).sessionPath
 				: requestedFile;
 			// Keep this point read after pending writes, claim release and archive restoration. On Redis it reads
 			// the transcript and its stored row together; neither the resolver nor #open's earlier workspace probe
@@ -7933,11 +7984,10 @@ export class SessionManager {
 				const target = await this.#claimChangedSwitchTarget(loadedId, resolvedSessionFile, probedId);
 				changedTarget = { sessionId: loadedId, ...target, holder: undefined, adopted: false };
 			}
-			const leaselessSwitch = options?.leaselessSwitch;
 			if (
-				leaselessSwitch &&
+				leaselessJudged &&
 				loadedId !== undefined &&
-				loadedId !== leaselessSwitch.probedId &&
+				loadedId !== leaselessJudged.probedId &&
 				!(
 					loadedId === priorSessionId &&
 					priorSessionFile !== undefined &&
@@ -8068,8 +8118,9 @@ export class SessionManager {
 		if (!sameAsPriorJournal) {
 			this.#openedFromStore = header.id;
 			// The opt-in is the call's, for the session it opens, and goes in that session's lease: one opened without
-			// it gets a lease with none.
-			this.#takeUnclaimedLease(header.id, resolvedSessionFile, options?.allowUnleasedResume);
+			// it gets a lease with none. The session a restore's admission judged inside the gc lock goes on under the
+			// lease it was judged under.
+			this.#takeUnclaimedLease(header.id, resolvedSessionFile, options?.allowUnleasedResume, leaselessJudged?.lease);
 		}
 		SessionManager.transcriptLoads[loaded.history ? "partial" : "full"]++;
 		this.#expectedDiskSize = sourceSize;
