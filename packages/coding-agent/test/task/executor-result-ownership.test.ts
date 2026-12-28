@@ -17,15 +17,16 @@
  * refactored onto `routeStop.reason` or `failure.error` reads this drive's own state as the state
  * it started with and reports nothing.
  *
- * The drive asks the session's own reader for nothing. `getLastAssistantMessage` has exactly one
- * caller left in `task/executor.ts`, the cancellation salvage (`:2468`), so no `runsOnly` argument
- * of the drive's own result reads can be got wrong: there is no drive-start read to mutate. What
- * remains is one reader in each half. The session's own filter
- * (`session/agent-session.ts:9679`) is bounded by the row before last, so a filter that stopped
- * filtering cannot leave every caller of the option looking right and reading the wrong reply. The
- * salvage reads the session on purpose - it runs where the monitor saw no reply of its own - and no
- * row here bounds it; it can still surface an earlier drive's report as a cancelled drive's last
- * activity, which the commit body states.
+ * The drive's own result reads ask the session's reader for nothing: they read the monitor's own
+ * replies. The reader has two callers left in `task/executor.ts`, both for the cancellation salvage,
+ * which reads the session on purpose (it runs where the monitor saw no reply of its own): the
+ * boundary it takes when the monitor is given its session, and the salvage read itself. Each is
+ * bounded here. The session's own filter is bounded by the row that reads it both ways (and, across
+ * the copies a rebuilt context hands back, by `test/session/run-only-reply-reader.test.ts`); the
+ * salvage read's `runsOnly` argument by the row whose newest reply came from outside the agent's
+ * runs; the boundary by the silent-drive rows, also once a rebuilt context hands the reply the drive
+ * began with back as a copy, which the boundary refuses by the identity stored with the reply
+ * (`isSameReply`), never by the object.
  *
  * Three of these bounds hold at this commit and had no row of their own, which is why the rows for
  * them exist: a mutation diagonal over the drive's result reads — dropping each bound in turn —
@@ -96,6 +97,9 @@ function retryFailure(errorMessage: string): RetryFailure {
 	return { error: assistantMessage({ stopReason: "error", errorMessage }), order: { run: 1, ordinal: 1 } };
 }
 
+/** Each reply's own millisecond: no two replies share the key a reply's identity is read from (`isSameReply`). */
+let replyClock = Date.now();
+
 function assistantMessage(fields: Partial<AssistantMessage> & Pick<AssistantMessage, "stopReason">): AssistantMessage {
 	return {
 		role: "assistant",
@@ -111,7 +115,7 @@ function assistantMessage(fields: Partial<AssistantMessage> & Pick<AssistantMess
 			totalTokens: 0,
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 		},
-		timestamp: Date.now(),
+		timestamp: ++replyClock,
 		...fields,
 	} as AssistantMessage;
 }
@@ -158,6 +162,11 @@ interface HarnessOptions {
 	 * started, without emitting a reply for it: what maintenance records when it gives up on a turn.
 	 */
 	retainsAfterFirstPrompt?: AssistantMessage;
+	/**
+	 * A terminal failure the session retained before this drive began that nothing during the drive
+	 * clears: the session's reader answers with it all along, as the real reader does while it holds one.
+	 */
+	retainedThroughout?: AssistantMessage;
 }
 
 /**
@@ -220,12 +229,13 @@ function createHarness(options: HarnessOptions): AgentSession {
 		// that returns a reply no run of this drive produced, and that changes its answer while the
 		// drive runs, is what the executor must not decide a result from.
 		getLastAssistantMessage: (readerOptions?: { runsOnly?: boolean }) => {
-			const retained = prompts === 0 ? options.retainedUntilFirstPrompt : undefined;
+			const retained = (prompts === 0 ? options.retainedUntilFirstPrompt : undefined) ?? options.retainedThroughout;
 			const newest = runReplies[runReplies.length - 1];
 			if (readerOptions?.runsOnly === true) return retained ?? newest;
 			return retained ?? options.externalReply ?? newest;
 		},
 		get retainedTerminalFailure(): AssistantMessage | undefined {
+			if (options.retainedThroughout) return options.retainedThroughout;
 			return prompts === 0 ? options.retainedUntilFirstPrompt : options.retainsAfterFirstPrompt;
 		},
 		get lastRouteStop(): RouteStop | undefined {
@@ -698,5 +708,137 @@ describe("subagent drive result ownership", () => {
 		expect(result.exitCode).toBe(1);
 		expect(everything).not.toContain(PREVIOUS_DRIVE_FAILURE);
 		expect(everything).not.toContain(PREVIOUS_DRIVE_TEXT);
+	}, 30_000);
+
+	/** An agent session of its own: the real reader, a transcript in memory. */
+	const liveSession = () =>
+		new AgentSession({
+			agent: new Agent({ initialState: { systemPrompt: ["system prompt"], messages: [], tools: [] } }),
+			sessionManager: SessionManager.inMemory(tempDir.path()),
+			settings: Settings.isolated({ "compaction.enabled": false }),
+			modelRegistry: { find: () => undefined } as never,
+		});
+
+	for (const rebuild of ["a tree navigation to that reply", "a model-context rebuild"] as const) {
+		it(`salvages nothing from the drive before it when ${rebuild} hands that reply back as a copy`, async () => {
+			// The silent-drive row above, through the real session's reader and transcript. The drive
+			// before this one was cut off (a `length` stop), and a context rebuilt from the session hands
+			// a cut-off reply out as a copy of the stored one. This drive's run rebuilds the context and is
+			// cancelled before it sends anything: the transcript's newest reply is still the earlier
+			// drive's, now as a copy. The boundary refused that reply by its object, so it salvaged the
+			// copy as this drive's last activity; the identity stored with the reply is in the copy too.
+			const live = liveSession();
+			try {
+				live.sessionManager.appendMessage({ role: "user", content: "the earlier drive", timestamp: Date.now() });
+				const earlier = live.sessionManager.appendMessage(
+					assistantMessage({ stopReason: "length", content: [{ type: "text", text: PREVIOUS_DRIVE_TEXT }] }),
+				);
+				// An entry after the earlier reply, so the navigation moves the leaf and rebuilds.
+				live.sessionManager.appendCustomEntry("after-the-earlier-drive", {});
+				live.replaceMessagesFromSessionContext(live.buildDisplaySessionContext().messages);
+				const began = live.getLastAssistantMessage({ runsOnly: true });
+				const cancel = new AbortController();
+				let copied = false;
+				vi.spyOn(live, "prompt").mockImplementation(async () => {
+					if (rebuild === "a tree navigation to that reply") {
+						const navigation = await live.navigateTree(earlier);
+						if (navigation.cancelled) throw new Error("Expected the navigation to the earlier reply");
+					} else {
+						live.replaceMessagesFromSessionContext(live.buildDisplaySessionContext().messages);
+					}
+					const now = live.getLastAssistantMessage({ runsOnly: true });
+					copied = now !== began && textOf(now) === PREVIOUS_DRIVE_TEXT;
+					cancel.abort();
+					return true;
+				});
+
+				const result = await drive(live, cancel.signal);
+
+				const everything = `${result.error ?? ""}\n${result.stderr}\n${result.output ?? ""}`;
+				expect({
+					began: textOf(began),
+					copied,
+					exitCode: result.exitCode,
+					salvaged: everything.includes(PREVIOUS_DRIVE_TEXT),
+				}).toEqual({ began: PREVIOUS_DRIVE_TEXT, copied: true, exitCode: 1, salvaged: false });
+			} finally {
+				await live.dispose();
+			}
+		}, 30_000);
+	}
+
+	it("salvages nothing from a newer reply from outside the runs when its runs send no request", async () => {
+		// The salvage reads the session for runs only. A reply from outside the agent's runs, newer than
+		// the reply the drive began with, is neither: it is no activity of this drive, and as the
+		// transcript's newest it stands in front of the reply the boundary refuses. Read without the
+		// option, the salvage took its text as this drive's last activity.
+		const live = liveSession();
+		try {
+			live.agent.appendMessage(
+				assistantMessage({ stopReason: "stop", content: [{ type: "text", text: PREVIOUS_DRIVE_TEXT }] }),
+			);
+			live.agent.emitExternalEvent({
+				type: "message_end",
+				message: assistantMessage({ stopReason: "stop", content: [{ type: "text", text: EXTERNAL_REPLY_TEXT }] }),
+			});
+			for (let turn = 0; turn < 50 && textOf(live.getLastAssistantMessage()) !== EXTERNAL_REPLY_TEXT; turn++) {
+				const { promise, resolve } = Promise.withResolvers<void>();
+				setImmediate(resolve);
+				await promise;
+			}
+			const cancel = new AbortController();
+			vi.spyOn(live, "prompt").mockImplementation(async () => {
+				cancel.abort();
+				return true;
+			});
+
+			const result = await drive(live, cancel.signal);
+
+			const everything = `${result.error ?? ""}\n${result.stderr}\n${result.output ?? ""}`;
+			expect({
+				newest: textOf(live.getLastAssistantMessage()),
+				exitCode: result.exitCode,
+				outside: everything.includes(EXTERNAL_REPLY_TEXT),
+				earlier: everything.includes(PREVIOUS_DRIVE_TEXT),
+			}).toEqual({ newest: EXTERNAL_REPLY_TEXT, exitCode: 1, outside: false, earlier: false });
+		} finally {
+			await live.dispose();
+		}
+	}, 30_000);
+
+	it("does not report a terminal failure retained before it began that no run of its own cleared", async () => {
+		// The retained-failure bound taken at drive start (`retainedFailureAtStart`): a record the session
+		// already held when the drive began is the drive before it's. This row keeps that record through
+		// the whole drive, which a hand-built session can do. No real AgentSession path to that state was
+		// found, so the row stays at this level. A real session clears the record at every run's start
+		// (`agent_start`) and sets it only when it prunes a run's terminal failure or maintenance gives up
+		// on a turn, and the drive first reads it after its prompt resolved and the session went idle.
+		// Under the executor's `throwOnDrop` that prompt either started a run, which cleared the record,
+		// or threw (`PromptDroppedError`, `AgentBusyError`) and left the drive through its error path,
+		// retries included, before any read. One gap is left: a prompt parked on a maintenance record
+		// joins the release's run already in flight (`parkedOnRecord`) instead of starting one, so a
+		// record set after that run started and before the drive began would still be there. Building
+		// that needs a maintenance release and a late record at once.
+		const result = await drive(
+			createHarness({
+				began: [
+					assistantMessage({
+						stopReason: "error",
+						errorMessage: PREVIOUS_DRIVE_FAILURE,
+						content: [{ type: "text", text: PREVIOUS_DRIVE_TEXT }],
+					}),
+				],
+				retainedThroughout: assistantMessage({ stopReason: "error", errorMessage: PRUNED_REFUSAL }),
+				silentRuns: true,
+			}),
+		);
+
+		const everything = `${result.error ?? ""}\n${result.stderr}\n${result.output ?? ""}`;
+		expect({ exitCode: result.exitCode, stderr: result.stderr }).toEqual({
+			exitCode: 1,
+			stderr: SUBAGENT_WARNING_MISSING_YIELD,
+		});
+		expect(everything).not.toContain(PRUNED_REFUSAL);
+		expect(everything).not.toContain(PREVIOUS_DRIVE_FAILURE);
 	}, 30_000);
 });

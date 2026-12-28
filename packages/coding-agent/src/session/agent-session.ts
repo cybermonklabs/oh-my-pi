@@ -533,7 +533,9 @@ import {
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
 	type InterruptedThinkingDetails,
 	isExcludedFromContext,
+	isReplyOutsideRuns,
 	kPersistedSessionEntryId,
+	markReplyOutsideRuns,
 	type PersistedAssistantMessage,
 	titleContextWordCount,
 	isUserAuthoredMessage,
@@ -7350,8 +7352,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * what a kept retry failure is ordered against ({@link retryFailureOutranks}).
 	 */
 	#lastReply: { message: AssistantMessage; order: AgentEventOrder } | undefined;
-	/** Assistant replies from outside the agent's runs (an external event's): no run's answer, no evidence. */
-	readonly #externalReplies = new WeakSet<AgentMessage>();
 	/**
 	 * Tool calls emitted by assistant turns of the current agent run. A mid-turn
 	 * transcript rebuild keeps only these unpaired calls live; calls left unpaired
@@ -8311,8 +8311,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// toolUse) assistant message and skipping settle-only work.
 		if (event.type === "message_end" && event.message.role === "assistant") {
 			this.#lastAssistantReply = { message: event.message, order: replyOrder };
-			// An external reply never settles a retry nor stands for a run: it does not outrank a kept failure.
-			if (replyOrder.external) this.#externalReplies.add(event.message);
+			// An external reply never settles a retry nor stands for a run: it does not outrank a kept failure. Its
+			// stamp is stored with it (persistence is queued below, after this), so every copy of it a rebuild, a
+			// reload or a resume hands back is still no run's reply ({@link isReplyOutsideRuns}).
+			if (replyOrder.external) markReplyOutsideRuns(event.message);
 			else this.#lastReply = { message: event.message, order: replyOrder };
 			// A reply with output to a request sent after the open retry's failure answers that retry: it is over now,
 			// before this reply's handling (which can end late) or a newer failure decides anything.
@@ -10430,12 +10432,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return { args, additionalContext, deadlineMs };
 	}
 
-	/** Find the last assistant message in agent state (including aborted ones); `runsOnly` skips external replies. */
+	/**
+	 * Find the last assistant message in agent state (including aborted ones); `runsOnly` skips replies from outside the
+	 * agent's runs, by the stamp stored with each ({@link isReplyOutsideRuns}): a context rebuilt from the session hands
+	 * a reply back as a copy, and the copy is still the reply it copies.
+	 */
 	#findLastAssistantMessage(runsOnly = false): AssistantMessage | undefined {
 		const messages = this.agent.state.messages;
 		for (let i = messages.length - 1; i >= 0; i--) {
 			const msg = messages[i];
-			if (msg.role === "assistant" && !(runsOnly && this.#externalReplies.has(msg))) {
+			if (msg.role === "assistant" && !(runsOnly && isReplyOutsideRuns(msg))) {
 				return msg as AssistantMessage;
 			}
 		}

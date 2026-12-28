@@ -129,6 +129,7 @@ import { SKILL_PROMPT_MESSAGE_TYPE } from "../session/messages";
 import { SessionManager, type SessionPersistenceView } from "../session/session-manager";
 import { maskStoredData } from "../session/session-entry-mask";
 import { artifactKey, defaultSessionStorage, type SessionStorage } from "../session/session-storage";
+import { isSameReply } from "../session/turn-persistence";
 import { truncateTail } from "@oh-my-pi/pi-tui/tools/streaming-output";
 import {
 	AUTO_THINKING,
@@ -2472,8 +2473,9 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	/**
 	 * What the session's reader answered with when this monitor took the session over, and whether a
 	 * terminal failure was retained in front of it then: the work of a drive or a wake turn that had
-	 * already ended, never of this one. {@link captureSalvage} refuses it, so a cancelled run that
-	 * produced nothing of its own salvages nothing.
+	 * already ended, never of this one. {@link captureSalvage} refuses that reply by the identity stored
+	 * with it ({@link isSameReply}), not by the object, so a cancelled run that produced nothing of its
+	 * own salvages nothing, also after a context rebuild handed the reply back as a copy.
 	 */
 	let replyAtStart: AssistantMessage | undefined;
 	let retainedAtStart: AssistantMessage | undefined;
@@ -2583,10 +2585,13 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		// still ends with the one the drive before it produced, and that is the earlier drive's last
 		// activity, not this drive's. The two bounds below are what tells them apart.
 		try {
+			// Runs only: a reply from outside the agent's runs is no run's last activity, and as the
+			// transcript's newest it would stand in front of the reply the boundary refuses.
 			const last = session.getLastAssistantMessage({ runsOnly: true });
-			// The reply the monitor began with, by identity: an earlier drive's reply reads exactly
-			// like one of this drive's, so only the object tells them apart.
-			if (!last || last === replyAtStart) return;
+			// The reply the monitor began with, by the identity stored with it: an earlier drive's reply
+			// reads exactly like one of this drive's, and a context rebuilt meanwhile (a tree navigation,
+			// a reload) hands it back as a copy, which a comparison of objects took for a new reply.
+			if (!last || (replyAtStart !== undefined && isSameReply(last, replyAtStart))) return;
 			// A terminal failure the session had retained when the boundary was taken stands in
 			// front of the transcript's own last reply, so the boundary never saw the reply it is
 			// meant to refuse here. A run's start clears that retention, and the reader then falls

@@ -1383,6 +1383,28 @@ export const kPersistedSessionEntryId = Symbol("persistedSessionEntryId");
 /** An assistant message that knows the session entry storing it ({@link kPersistedSessionEntryId}). */
 export type PersistedAssistantMessage = AssistantMessage & { [kPersistedSessionEntryId]?: string };
 
+/**
+ * An assistant reply that came from outside the agent's runs: an external event's `message_end`, which no model request
+ * of a run answered, so it is no run's answer and no evidence of one. The session stamps it at that `message_end`
+ * ({@link markReplyOutsideRuns}), before the message is queued for persistence, so the stamp is stored with the reply
+ * and every copy of the reply keeps it: the copy a model-context rebuild hands out for a failed or cut-off reply, the
+ * carrier copy of the message before a dropped turn, the context a reload or a tree navigation reads back from the
+ * session file, the rows a dropped turn's branch copies, and a resumed process. A set of the reply objects kept none
+ * of them. A reply stored before the stamp existed reads as a run's. Providers build their wire messages from named
+ * fields and never send it.
+ */
+export type ReplyOutsideRuns = AssistantMessage & { outsideRuns?: true };
+
+/** Stamps `message` as a reply from outside the agent's runs ({@link ReplyOutsideRuns}). */
+export function markReplyOutsideRuns(message: AssistantMessage): void {
+	(message as ReplyOutsideRuns).outsideRuns = true;
+}
+
+/** Whether `message` is a reply from outside the agent's runs ({@link ReplyOutsideRuns}). */
+export function isReplyOutsideRuns(message: AgentMessage): boolean {
+	return message.role === "assistant" && (message as ReplyOutsideRuns).outsideRuns === true;
+}
+
 /** True when a message is kept out of model context (e.g. `!!` bash or `$$` python runs). */
 export function isExcludedFromContext(message: AgentMessage): boolean {
 	return "excludeFromContext" in message && message.excludeFromContext === true;
