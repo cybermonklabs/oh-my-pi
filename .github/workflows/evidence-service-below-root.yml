@@ -1,0 +1,40 @@
+# One case of agent-session-leftover-processes.test.ts on macOS, with the native addon of the same commit. A push
+# starts it, because GitHub dispatches only a workflow file that has run before.
+name: evidence, a service's process below root (macOS)
+
+on:
+  push:
+    branches: [legion/INFRA-8093-evidence-session-below-sudo]
+
+permissions:
+  contents: read
+
+# The test runs with passwordless sudo and could read the job's token.
+cache-mode: none
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  evidence:
+    name: leftover processes below root
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/bun-install
+        with:
+          cache: "false"
+      - name: Toolchain (rust-toolchain.toml's channel, minimal profile)
+        run: |
+          ch=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml | head -n 1)
+          rustup toolchain install "$ch" --profile minimal --no-self-update
+          echo "RUSTUP_TOOLCHAIN=$ch" >> "$GITHUB_ENV"
+      - name: Build the native addon
+        run: bun run build:native
+      - name: The EVIDENCE lines
+        working-directory: packages/coding-agent
+        run: bun test ./test/agent-session-leftover-processes.test.ts -t "beside the same chain without root"
