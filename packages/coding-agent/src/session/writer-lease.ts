@@ -16,6 +16,12 @@
  * resume, an archive restore) takes the lease as a typed parameter. A lease the store loses, or that its holder
  * releases, closes, seals, switches away from or moves off, is revoked ({@link WriterLease.revoke}), and every later
  * use of it refuses.
+ *
+ * A lease also carries the caller's explicit opt-in to resume its session on a store that takes no ownership lease
+ * ({@link WriterLease.consent}), bound by the mint to the lease's own session. {@link journalWrite} hands the lease
+ * to the store with each write, and such a store checks the write against that consent (Redis inside the script that
+ * writes): the key must still hold the session the opt-in named. The consent a write is checked against is always
+ * its own lease's, never a lookup over managers or stores.
  */
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -51,7 +57,9 @@ import {
 	SessionWriterUnprovenError,
 	sessionHeaderIdInPrefix,
 	sessionLeaseId,
+	type UnleasedResumeConsent,
 	unleasedClaimError,
+	unleasedConsentCovers,
 	type WriteTextAtomicOptions,
 } from "./session-storage";
 import type { SessionTitleUpdate } from "./session-title-slot";
@@ -244,8 +252,12 @@ export class WriterLease {
 	/** The lease the store holds it under: the parent session's for a subagent transcript (see `sessionLeaseId`). */
 	readonly leaseId: string;
 	/**
-	 * The session id a leaseless store's opt-in names, which a write to such a store is checked against; `undefined`
-	 * where the store claims sessions itself.
+	 * The session the caller's explicit opt-in to resume on a store that takes no ownership lease named
+	 * (`allowUnleasedResume`) when this lease was minted: always this lease's own {@link sessionId}, or `undefined`
+	 * when the opt-in did not cover it (or there was none). Set once, by the mint ({@link confirmWriterClaim}), from
+	 * the opt-in and the claim's session, so a bare `true` binds to the session claimed and an id binds to that
+	 * session alone. A store that takes no ownership lease checks each write under this lease against it
+	 * ({@link journalWrite}); a lifecycle transition that needs the opt-in (a resume, a restore) reads it here.
 	 */
 	readonly consent: string | undefined;
 	/** The claim's release, which the store proves a provisional lease by; see {@link #prove}. */
@@ -348,8 +360,11 @@ export class WriterLease {
 
 /** How {@link confirmWriterClaim} confirms a claim. */
 export interface WriterClaimOptions {
-	/** The session id a leaseless store's opt-in names (member 2); see {@link WriterLease.consent}. */
-	readonly consent?: string;
+	/**
+	 * The caller's explicit opt-in to resume on a store that takes no ownership lease (`allowUnleasedResume`): the
+	 * lease's {@link WriterLease.consent} is the claim's session when it covers it.
+	 */
+	readonly allowUnleasedResume?: UnleasedResumeConsent;
 	/**
 	 * The attempt that minted this session's id, for a session its holder is creating now: a claim the store counted
 	 * held without its ownership lease then gives a provisional `fresh-attempt` lease ({@link WriterLeaseBasis})
@@ -441,11 +456,13 @@ function mint(
 	// The store took the ownership lease for this very claim as it was asked: the lease is a confirmed one.
 	const confirmed = proof === "confirmed";
 	const refusal = provisional || confirmed ? undefined : refused;
+	// The opt-in binds to the claim's own session: a bare `true` to it, an id only when it is that id.
+	const consent = unleasedConsentCovers(options.allowUnleasedResume, claim.sessionId) ? claim.sessionId : undefined;
 	const lease = WriterLease[MINT]({
 		storage,
 		sessionId: claim.sessionId,
 		file: claim.file,
-		consent: options.consent,
+		consent,
 		basis: provisional ? "fresh-attempt" : "confirmed",
 		unleased: provisional ? unleased : undefined,
 		release: claim.release,
@@ -460,7 +477,8 @@ function mint(
  * the lease of it. A claim the store answered held, and that holds its ownership lease, is confirmed; an optimistic
  * claim whose statement still runs (SQL `claimSession` on PostgreSQL or MySQL) is confirmed by waiting for the
  * store's answer (`confirmSessionClaim`). A store that claims nothing (Redis, a store without claims) has nothing to
- * confirm: its lease carries `consent`, which a write to it is checked against.
+ * confirm. `options.allowUnleasedResume` is the caller's explicit opt-in to resume on a store that takes no ownership
+ * lease: the lease's {@link WriterLease.consent} is the claim's session when the opt-in covers it.
  *
  * Rejects, with nothing written and the claim still the caller's to release: {@link SessionLeaseLostError} when the
  * store refused the claim or lost it to another holder; the store's reason
@@ -766,9 +784,10 @@ class LeasedWriter implements SessionStorageWriter {
 
 /**
  * The ONE journal write function: check that `lease` is current and is session `sessionId`'s at `file`
- * ({@link WriterLease.assertCurrent}), then make `write` on the lease's store. A lease that is revoked or not this
- * journal's refuses with nothing written (the check throws, before any raw write). The append writer it opens checks
- * the lease again before each append.
+ * ({@link WriterLease.assertCurrent}), then make `write` on the lease's store, handing the store the lease with it. A
+ * lease that is revoked or not this journal's refuses with nothing written (the check throws, before any raw write).
+ * The append writer it opens checks the lease again before each append. A store that takes no ownership lease checks
+ * each write against the lease's {@link WriterLease.consent}: there is no other way to give a write a guard.
  */
 export function journalWrite(
 	lease: WriterLease,
@@ -855,25 +874,25 @@ export function journalWrite(
 		case "artifacts-copy":
 			return rawCopyArtifactsDirectory(write.fromDir, write.toDir, check);
 		case "open-writer":
-			return new LeasedWriter(lease, sessionId, file, rawOpenWriter(storage, file, write.options));
+			return new LeasedWriter(lease, sessionId, file, rawOpenWriter(storage, lease, file, write.options));
 		case "lines-sync":
-			return rawWriteLinesSync(storage, file, write.lines, write.options);
+			return rawWriteLinesSync(storage, lease, file, write.lines, write.options);
 		case "text-sync":
-			return rawWriteTextSync(storage, file, write.content, write.options);
+			return rawWriteTextSync(storage, lease, file, write.content, write.options);
 		case "lines-atomic":
-			return rawWriteLinesAtomic(storage, file, write.lines, write.options);
+			return rawWriteLinesAtomic(storage, lease, file, write.lines, write.options);
 		case "text-atomic":
-			return rawWriteTextAtomic(storage, file, write.content, write.options);
+			return rawWriteTextAtomic(storage, lease, file, write.content, write.options);
 		case "text":
-			return rawWriteText(storage, file, write.content);
+			return rawWriteText(storage, file, write.content, lease);
 		case "title":
-			return rawUpdateSessionTitle(storage, file, write.update);
+			return rawUpdateSessionTitle(storage, lease, file, write.update);
 		case "rename":
-			return rawRename(storage, file, write.to, write.noReplace);
+			return rawRename(storage, lease, file, write.to, write.noReplace);
 		case "delete":
-			return rawDeleteSessionWithArtifacts(storage, file);
+			return rawDeleteSessionWithArtifacts(storage, lease, file);
 		case "delete-if":
-			return rawDeleteSessionWithArtifactsIf(storage, file, write.shouldDelete);
+			return rawDeleteSessionWithArtifactsIf(storage, lease, file, write.shouldDelete);
 	}
 }
 
@@ -1067,7 +1086,7 @@ export async function copyJournalForInspection(
 			// copy's own lease, which ends after that.
 			try {
 				if (!(storage instanceof FileSessionStorage)) {
-					await rawDeleteSessionWithArtifacts(storage, file);
+					await rawDeleteSessionWithArtifacts(storage, undefined, file);
 					if (await storage.exists(file)) await rawUnlink(storage, file);
 				}
 			} finally {

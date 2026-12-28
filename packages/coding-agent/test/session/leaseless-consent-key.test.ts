@@ -21,6 +21,12 @@ import {
 	setDefaultSessionStorage,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
+import {
+	beginLeaseMove,
+	confirmWriterClaim,
+	journalWrite,
+	type WriterLease,
+} from "@oh-my-pi/pi-coding-agent/session/writer-lease";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { RedisClient } from "bun";
 import { cleanupRedisPrefix } from "../helpers/redis-session-fixture";
@@ -247,7 +253,7 @@ describe.skipIf(!REDIS_URL)("writes through an opt-in, once another process stor
  * record names the script `before` ran at, once it has.
  */
 function beforeScript(client: RedisClient, tags: readonly string[], before: () => Promise<void>, marker?: string) {
-	const hit: { tag?: string } = {};
+	const hit: { tag?: string; guard?: string } = {};
 	const send = client.send.bind(client);
 	const spy = spyOn(client, "send").mockImplementation(async (command: string, args: string[]) => {
 		const tag =
@@ -256,6 +262,8 @@ function beforeScript(client: RedisClient, tags: readonly string[], before: () =
 				: undefined;
 		if (tag && (marker === undefined || args.some(arg => arg.includes(marker)))) {
 			hit.tag = tag;
+			// The session the script's key guard asks the key to hold (`=<id>`), the next-to-last argument.
+			hit.guard = args.at(-2);
 			await before();
 		}
 		return send(command, args);
@@ -296,13 +304,18 @@ interface GuardedStore {
 	header: string;
 	/** Where a rename of `file` goes; nothing is stored there first. */
 	moved: string;
+	/** A's id. */
+	id: string;
+	/** A writer lease of A at `file`, minted with the opt-in for A, as the manager's resume with the opt-in takes. */
+	lease: WriterLease;
 	/** Store a session B as long as A at `file` from the other process; returns the bytes it stored. */
 	storeElsewhere(): Promise<string>;
 }
 
 /**
- * Session A stored on Redis at `file` by a store whose writes to `file` are checked for A (`guardSessionWrites`, as
- * the manager asks for a resume with the opt-in), and a second store under the same prefix for the other process.
+ * Session A stored on Redis at `file`, a writer lease of A there whose consent is A (each write under it is checked
+ * for A, as the manager's writes for a resume with the opt-in are), and a second store under the same prefix for the
+ * other process.
  */
 async function guardedStore(): Promise<GuardedStore> {
 	const dir = TempDir.createSync("@omp-consent-key-");
@@ -319,7 +332,11 @@ async function guardedStore(): Promise<GuardedStore> {
 	elsewhere.ensureDirSync(sessions);
 	await storage.writeText(file, stored);
 	await storage.drain();
-	storage.guardSessionWrites(key => (key === file ? id : undefined));
+	const lease = await confirmWriterClaim(
+		storage,
+		{ sessionId: id, file, release: undefined },
+		{ allowUnleasedResume: id },
+	);
 	const turn = { type: "message", id: "m2", parentId: "m1", timestamp: "2026-11-17T00:00:01.000Z" };
 	return {
 		prefix,
@@ -330,6 +347,8 @@ async function guardedStore(): Promise<GuardedStore> {
 		rewritten: `${stored}${JSON.stringify({ ...turn, message: { role: "user", content: "rewritten", timestamp: 2 } })}\n`,
 		header: `${stored.split("\n")[0]}\n`,
 		moved: path.join(sessions, "moved.jsonl"),
+		id,
+		lease,
 		storeElsewhere: async () => {
 			const body = sameSizeSession(stored, dir.path());
 			await elsewhere.writeText(file, body);
@@ -351,7 +370,7 @@ interface ManagerSite {
 	write: (manager: SessionManager) => unknown;
 }
 
-/** A write of a guarded store the race below covers, the script `tag` that makes it, and what it leaves. */
+/** A journal write under the guarded store's lease the race below covers, the script `tag` that makes it, and what it leaves. */
 interface StorageSite {
 	site: string;
 	tag: string;
@@ -441,8 +460,18 @@ describe.skipIf(!REDIS_URL)("a session another process stores at the key just be
 		{
 			site: "a whole write",
 			tag: "OMP_WRITE_FULL",
-			write: async ({ storage, file, rewritten }) => {
-				await storage.writeText(file, rewritten);
+			write: async ({ storage, lease, id, file, rewritten }) => {
+				await journalWrite(lease, id, file, { kind: "text", content: rewritten });
+				await storage.drain();
+			},
+			landed: async ({ prefix, file, rewritten }) => expect(await freshRead(prefix, file)).toBe(rewritten),
+		},
+		{
+			// A synchronous whole write returns before its publish; the publish's refusal comes with the drain.
+			site: "a synchronous whole write",
+			tag: "OMP_WRITE_FULL",
+			write: async ({ storage, lease, id, file, rewritten }) => {
+				journalWrite(lease, id, file, { kind: "text-sync", content: rewritten });
 				await storage.drain();
 			},
 			landed: async ({ prefix, file, rewritten }) => expect(await freshRead(prefix, file)).toBe(rewritten),
@@ -450,21 +479,23 @@ describe.skipIf(!REDIS_URL)("a session another process stores at the key just be
 		{
 			site: "a staged whole write",
 			tag: "OMP_WRITE_STAGED",
-			write: ({ storage, file, rewritten }) => storage.writeLinesAtomic(file, rewritten.split(/(?<=\n)/)),
+			write: ({ lease, id, file, rewritten }) =>
+				journalWrite(lease, id, file, { kind: "lines-atomic", lines: rewritten.split(/(?<=\n)/) }),
 			landed: async ({ prefix, file, rewritten }) => expect(await freshRead(prefix, file)).toBe(rewritten),
 		},
 		{
 			site: "a truncation",
 			tag: "OMP_WRITE_FULL",
-			write: ({ storage, file }) => storage.openWriter(file, { flags: "w" }).close(),
+			write: ({ lease, id, file }) =>
+				journalWrite(lease, id, file, { kind: "open-writer", options: { flags: "w" } }).close(),
 			landed: async ({ prefix, file }) => expect((await freshRead(prefix, file)) ?? "").toBe(""),
 		},
 		{
 			// The key a truncation emptied may take the append of the session's own header, and nothing else.
 			site: "the header append after a truncation",
 			tag: "OMP_APPEND",
-			write: async ({ storage, file, header }) => {
-				const writer = storage.openWriter(file, { flags: "w" });
+			write: async ({ lease, id, file, header }) => {
+				const writer = journalWrite(lease, id, file, { kind: "open-writer", options: { flags: "w" } });
 				try {
 					await writer.append(header);
 				} finally {
@@ -476,7 +507,17 @@ describe.skipIf(!REDIS_URL)("a session another process stores at the key just be
 		{
 			site: "a rename, at its source key",
 			tag: "OMP_MOVE",
-			write: ({ storage, file, moved }) => storage.rename(file, moved),
+			// A journal's rename goes only inside its lease's move to the destination.
+			write: async ({ lease, id, file, moved }) => {
+				const settle = beginLeaseMove(lease, moved);
+				let landed = false;
+				try {
+					await journalWrite(lease, id, file, { kind: "rename", to: moved, noReplace: false });
+					landed = true;
+				} finally {
+					settle(landed);
+				}
+			},
 			landed: async ({ prefix, file, moved, stored }) =>
 				expect({ file: await freshRead(prefix, file), moved: await freshRead(prefix, moved) }).toEqual({
 					file: null,
@@ -484,15 +525,9 @@ describe.skipIf(!REDIS_URL)("a session another process stores at the key just be
 				}),
 		},
 		{
-			site: "an unlink",
-			tag: "OMP_REMOVE",
-			write: ({ storage, file }) => storage.unlink(file),
-			landed: async ({ prefix, file }) => expect(await freshRead(prefix, file)).toBeNull(),
-		},
-		{
 			site: "a delete with its artifacts",
 			tag: "OMP_REMOVE",
-			write: ({ storage, file }) => storage.deleteSessionWithArtifacts(file),
+			write: ({ lease, id, file }) => journalWrite(lease, id, file, { kind: "delete" }),
 			landed: async ({ prefix, file }) => expect(await freshRead(prefix, file)).toBeNull(),
 		},
 	];
@@ -612,4 +647,57 @@ describe.skipIf(!REDIS_URL)("a transcript under a tree resumed with an opt-in", 
 		expect(() => opened.claimForWriting({ entryPoint: true })).toThrow(refusal(other));
 		expect(await freshRead(prefix, target)).toBe(body);
 	});
+});
+
+describe.skipIf(!REDIS_URL)("independently consented Redis managers on one storage instance", () => {
+	// Manager A resumed A with the opt-in; manager B, on the same storage instance, resumed B at the same key with an
+	// opt-in for B after the other process stored B there. Each write is checked against the consent of the lease it
+	// goes under: B's append asks the key to hold B, whatever A is doing, so the other process putting A back at the
+	// key just before B's script refuses B's append. With A sealed and closed first, the control.
+	for (const olderLive of [false, true]) {
+		it(`checks B's append for B, not A, when A is put back at the key before its script (A live: ${olderLive})`, async () => {
+			const fx = await resumedWithOptIn();
+			if (!olderLive) {
+				fx.manager.seal();
+				await fx.manager.close();
+			}
+			const b = await fx.storeElsewhere(fx.file, Bun.randomUUIDv7(), "body B");
+			const consent = { allowUnleasedResume: b.other, entryPoint: true };
+			const bManager = await SessionManager.open(fx.file, path.dirname(fx.file), fx.storage, {
+				suppressBreadcrumb: true,
+				...consent,
+			});
+			cleanups.push(() => bManager.close().catch(() => undefined));
+			bManager.claimForWriting(consent);
+			expect({ id: bManager.getSessionId(), consent: bManager.resumedWithUnleasedConsent() }).toEqual({
+				id: b.other,
+				consent: true,
+			});
+			const marker = "B-only-entry";
+			let replacement: string | undefined;
+			const hit = beforeScript(
+				fx.client,
+				["OMP_APPEND"],
+				async () => {
+					replacement = (await fx.storeElsewhere(fx.file, fx.id, "body A")).body;
+				},
+				marker,
+			);
+			const rejected = await Promise.resolve()
+				.then(() => bManager.appendCustomEntry(marker, {}))
+				.then(() => bManager.flush())
+				.then(
+					() => false,
+					(error: unknown) => error instanceof Error && error.name === "SessionKeyReplacedError",
+				);
+			expect(hit.tag).toBe("OMP_APPEND");
+			const after = await freshRead(fx.prefix, fx.file);
+			expect({
+				guard: hit.guard,
+				rejected,
+				untouched: after === replacement,
+				markerLanded: after?.includes(marker),
+			}).toEqual({ guard: `=${b.other}`, rejected: true, untouched: true, markerLanded: false });
+		});
+	}
 });

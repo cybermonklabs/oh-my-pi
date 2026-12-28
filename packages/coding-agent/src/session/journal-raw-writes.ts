@@ -2,7 +2,8 @@
  * The raw journal writes of a session store: every call here writes, moves or deletes a session journal (or a file
  * beside it) with no check of who may. Only `writer-lease.ts` imports this module (an `eslint/no-restricted-imports`
  * entry in `.oxlintrc.json` refuses it anywhere else): every journal write goes through that module's one write
- * function, which first checks that the caller's `WriterLease` is current.
+ * function, which first checks that the caller's `WriterLease` is current, and hands that lease to the store with the
+ * write: a store that takes no ownership lease checks the write against the lease's consent (`SessionStorage`).
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -18,71 +19,86 @@ import {
 } from "./session-storage";
 import type { SessionTitleUpdate } from "./session-title-slot";
 import { copyTranscript, type TranscriptPlacement, treePlacements } from "./session-transcript-tree";
+import type { WriterLease } from "./writer-lease";
 
-/** Open the append writer of `file`. */
+/** Open the append writer of `file`: every write it makes goes under `lease`. */
 export function rawOpenWriter(
 	storage: SessionStorage,
+	lease: WriterLease,
 	file: string,
 	options?: { flags?: "a" | "w"; onError?: (err: Error) => void },
 ): SessionStorageWriter {
-	return storage.openWriter(file, options);
+	return storage.openWriter(file, options, lease);
 }
 
 /** Replace `file` with `lines`, synchronously (a store without a line writer gets them joined). */
 export function rawWriteLinesSync(
 	storage: SessionStorage,
+	lease: WriterLease,
 	file: string,
 	lines: Iterable<string>,
 	options?: SessionStorageWriteOptions,
 ): void {
-	if (storage.writeLinesSync) storage.writeLinesSync(file, lines, options);
-	else storage.writeTextSync(file, Array.from(lines).join(""), options);
+	if (storage.writeLinesSync) storage.writeLinesSync(file, lines, options, lease);
+	else storage.writeTextSync(file, Array.from(lines).join(""), options, lease);
 }
 
 /** Replace `file` with `content`, synchronously. */
 export function rawWriteTextSync(
 	storage: SessionStorage,
+	lease: WriterLease,
 	file: string,
 	content: string,
 	options?: SessionStorageWriteOptions,
 ): void {
-	storage.writeTextSync(file, content, options);
+	storage.writeTextSync(file, content, options, lease);
 }
 
 /** Replace `file` with `lines` in one atomic publish (a store without a line writer gets them joined). */
 export function rawWriteLinesAtomic(
 	storage: SessionStorage,
+	lease: WriterLease,
 	file: string,
 	lines: Iterable<string>,
 	options?: WriteTextAtomicOptions,
 ): Promise<void> {
 	return storage.writeLinesAtomic
-		? storage.writeLinesAtomic(file, lines, options)
-		: storage.writeTextAtomic(file, Array.from(lines).join(""), options);
+		? storage.writeLinesAtomic(file, lines, options, lease)
+		: storage.writeTextAtomic(file, Array.from(lines).join(""), options, lease);
 }
 
 /** Replace `file` with `content` in one atomic publish. */
 export function rawWriteTextAtomic(
 	storage: SessionStorage,
+	lease: WriterLease,
 	file: string,
 	content: string,
 	options?: WriteTextAtomicOptions,
 ): Promise<void> {
-	return storage.writeTextAtomic(file, content, options);
+	return storage.writeTextAtomic(file, content, options, lease);
 }
 
 /** Write `file`'s title slot. */
 export function rawUpdateSessionTitle(
 	storage: SessionStorage,
+	lease: WriterLease,
 	file: string,
 	update: SessionTitleUpdate,
 ): Promise<void> {
-	return storage.updateSessionTitle(file, update);
+	return storage.updateSessionTitle(file, update, lease);
 }
 
 /** Move `file` to `to`; with `noReplace`, refused when `to` exists (on a store that can tell). */
-export function rawRename(storage: SessionStorage, file: string, to: string, noReplace: boolean): Promise<void> {
-	return noReplace && storage.renameNoReplace ? storage.renameNoReplace(file, to) : storage.rename(file, to);
+export function rawRename(
+	storage: SessionStorage,
+	lease: WriterLease,
+	file: string,
+	to: string,
+	noReplace: boolean,
+): Promise<void> {
+	return noReplace && storage.renameNoReplace
+		? storage.renameNoReplace(file, to, lease)
+		: storage.rename(file, to, lease);
 }
 
 /**
@@ -416,9 +432,13 @@ export async function rawCopyArtifactsDirectory(source: string, destination: str
 	await fs.promises.cp(source, destination, { recursive: true, force: false, errorOnExist: false });
 }
 
-/** Delete the session journal `file` and its artifacts. */
-export function rawDeleteSessionWithArtifacts(storage: SessionStorage, file: string): Promise<void> {
-	return storage.deleteSessionWithArtifacts(file);
+/** Delete the session journal `file` and its artifacts; `undefined` for a journal no session lease covers. */
+export function rawDeleteSessionWithArtifacts(
+	storage: SessionStorage,
+	lease: WriterLease | undefined,
+	file: string,
+): Promise<void> {
+	return storage.deleteSessionWithArtifacts(file, lease);
 }
 
 /**
@@ -442,15 +462,24 @@ export async function rawCopyJournal(storage: SessionStorage, from: string, to: 
  */
 export function rawDeleteSessionWithArtifactsIf(
 	storage: SessionStorage,
+	lease: WriterLease,
 	file: string,
 	shouldDelete: (content: string) => boolean,
 ): Promise<boolean> | undefined {
-	return storage.deleteSessionWithArtifactsIf?.(file, shouldDelete);
+	return storage.deleteSessionWithArtifactsIf?.(file, shouldDelete, lease);
 }
 
-/** Write the whole file `file` (a file beside a journal, or a new journal's first bytes). */
-export function rawWriteText(storage: SessionStorage, file: string, content: string): Promise<void> {
-	return storage.writeText(file, content);
+/**
+ * Write the whole file `file`: a new journal's first bytes under its `lease`, or a file beside a journal, which takes
+ * none.
+ */
+export function rawWriteText(
+	storage: SessionStorage,
+	file: string,
+	content: string,
+	lease?: WriterLease,
+): Promise<void> {
+	return storage.writeText(file, content, lease);
 }
 
 /** Remove the file `file`. */
