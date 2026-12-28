@@ -308,7 +308,10 @@ class Counter {
 			for (const result of results) {
 				for (const row of result as Array<Record<string, unknown>>) {
 					this.rows++;
-					for (const value of Object.values(row)) this.bytes += byteSize(value);
+					for (const [column, value] of Object.entries(row)) {
+						// On PostgreSQL a part's identity is the transaction that wrote it, whose digits grow with the server's use.
+						if (column !== "first_id") this.bytes += byteSize(value);
+					}
 				}
 			}
 			return rows;
