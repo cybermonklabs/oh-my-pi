@@ -162,6 +162,17 @@ describe("SessionManager cwd adoption on resume", () => {
 		expect(manager.getSessionDir()).toBe(path.resolve(launchSessions));
 	});
 
+	it("forgets the directory kept for new sessions once a session whose directory is gone opens", async () => {
+		const launch = makeTempDir();
+		const launchSessions = path.join(launch, "sessions");
+		const manager = SessionManager.create(launch, launchSessions);
+		manager.setCwdWithoutRelocation(launch, launchSessions);
+		await manager.setSessionFile(await writeOrphanedSession(makeTempDir()));
+		await manager.newSession();
+
+		expect(manager.getSessionDir()).toBe(SessionManager.getDefaultSessionDir(launch));
+	});
+
 	it("clears fallback persistence after adopting an accessible session", async () => {
 		const launch = makeTempDir();
 		const deniedFile = await writeOrphanedSession(makeTempDir());

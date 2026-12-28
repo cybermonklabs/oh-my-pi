@@ -22399,6 +22399,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			/** Collab snapshot adoption keeps the guest's process cwd and marks the replica runtime-only. */
 			preserveLocalCwd?: boolean;
 			/**
+			 * Stay in the current directory when the session was recorded in another. The file stays where it is,
+			 * so the session still opens from the recorded directory; a new session goes to the current session directory.
+			 */
+			keepCwd?: boolean;
+			/**
 			 * Use this model instead of the target's saved one, like an explicit
 			 * `--model` at startup, and record it in the session when it differs.
 			 */
@@ -22554,9 +22559,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const recordedCwd = this.sessionManager.getRecordedCwd() ?? previousSessionState.cwd;
 			if (options?.preserveLocalCwd) {
 				this.sessionManager.setCwdWithoutRelocation(previousSessionState.cwd);
+			} else if (options?.keepCwd) {
+				// Only for a directory that differs: it also keeps changes of the workspace out of the file.
+				if (path.resolve(recordedCwd) !== path.resolve(previousSessionState.cwd)) {
+					const { cwd, sessionDir } = previousSessionState;
+					this.sessionManager.setCwdWithoutRelocation(cwd, sessionDir);
+				}
 			} else {
 				if (!options?.onCwdChange && path.resolve(recordedCwd) !== path.resolve(previousSessionState.cwd)) {
-					throw SESSION_CWD_CHANGE_REJECTED;
+					if (switchingToDifferentSession) throw SESSION_CWD_CHANGE_REJECTED;
+					// Reopened while it runs in another directory than its file records: it stays there.
+					const { cwd, fallbackSessionDir } = previousSessionState;
+					this.sessionManager.setCwdWithoutRelocation(cwd, fallbackSessionDir);
 				}
 				if (options?.onCwdChange) {
 					if (path.resolve(newCwd) !== path.resolve(previousSessionState.cwd)) {

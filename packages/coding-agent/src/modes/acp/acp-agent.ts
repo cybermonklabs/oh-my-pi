@@ -2010,7 +2010,7 @@ export class AcpAgent implements Agent {
 			}),
 		);
 		try {
-			const success = await session.switchSession(sourcePath);
+			const success = await session.switchSession(sourcePath, { keepCwd: true });
 			if (!success) {
 				throw new Error(`ACP session fork was cancelled: ${params.sessionId}`);
 			}
@@ -2037,7 +2037,7 @@ export class AcpAgent implements Agent {
 			}),
 		);
 		try {
-			const success = await session.switchSession(sessionPath);
+			const success = await session.switchSession(sessionPath, { keepCwd: true });
 			if (!success) {
 				throw new Error(`ACP session load was cancelled: ${protocolSessionId}`);
 			}

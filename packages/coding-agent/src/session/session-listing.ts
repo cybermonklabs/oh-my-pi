@@ -2367,6 +2367,11 @@ function isHeaderOf(line: ScannedLine, wanted: string): boolean {
 	return line.valid && line.type === "session" && line.id?.toLowerCase() === wanted;
 }
 
+/** True when `line` is a title slot, which stands before the header in a file omp began with one. */
+function isTitleSlot(line: ScannedLine): boolean {
+	return line.valid && line.type === "title";
+}
+
 /** When the entry on `line` moved the conversation ({@link movesConversation}), in epoch milliseconds; else `undefined`. */
 function turnTime(line: ScannedLine): number | undefined {
 	if (!line.valid) return undefined;
@@ -2395,10 +2400,12 @@ async function* wholeTextChunk(storage: SessionStorage, file: string): AsyncGene
 async function streamLastTurn(wanted: string, chunks: () => AsyncIterable<Uint8Array>): Promise<number | undefined> {
 	for (let pass = 0; ; pass++) {
 		let header: boolean | undefined;
+		let first = true;
 		let lastTurn = Number.NEGATIVE_INFINITY;
 		const scanner = new EntryLineScanner(line => {
-			if (header === undefined) header = isHeaderOf(line, wanted);
-			else if (header) lastTurn = turnTime(line) ?? lastTurn;
+			if (header) lastTurn = turnTime(line) ?? lastTurn;
+			else if (header === undefined && !(first && isTitleSlot(line))) header = isHeaderOf(line, wanted);
+			first = false;
 		}, true);
 		const decoder = new TextDecoder();
 		try {
@@ -2442,10 +2449,11 @@ async function copyLastTurn(file: string, id: string, storage: SessionStorage): 
 		} catch {
 			return undefined;
 		}
-		const end = prefix.indexOf("\n");
+		const lines = prefix.split("\n", 3);
+		const at = isTitleSlot(scanLine(lines[0])) ? 1 : 0;
 		// The header line runs past the head window: read larger windows.
-		if (end < 0 && Buffer.byteLength(prefix) >= head) continue;
-		if (!isHeaderOf(scanLine(end < 0 ? prefix : prefix.slice(0, end)), wanted)) return undefined;
+		if (lines.length < at + 2 && Buffer.byteLength(prefix) >= head) continue;
+		if (!isHeaderOf(scanLine(lines[at] ?? ""), wanted)) return undefined;
 		// A tail shorter than its window is the whole file. Otherwise its first line is cut off, and is not read;
 		// a tail that is all one cut line needs a larger window.
 		const whole = Buffer.byteLength(suffix) < tail;

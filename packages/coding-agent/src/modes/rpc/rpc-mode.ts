@@ -72,6 +72,7 @@ import {
 	assertSessionIdFormat,
 	findMostRecentSessionWithContinuation,
 	resolveResumeTarget,
+	type SessionContinuation,
 } from "../../session/session-listing";
 import { probeSessionLeases } from "../../session/session-storage";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
@@ -276,10 +277,17 @@ type RpcOutput = (
 		| object,
 ) => void;
 
+/** A stored session that `switch_session` or `open_session` opens. */
+export interface RpcStoredSession {
+	sessionPath: string;
+	/** Open it in the present directory although it was recorded in another ({@link storedSession}). */
+	keepCwd?: boolean;
+}
+
 /** A session-changing command, with `switch_session` resolved to the file it opens. */
 export type RpcSessionChangeCommand =
 	| Extract<RpcCommand, { type: "new_session" } | { type: "branch" } | { type: "fork" }>
-	| (Extract<RpcCommand, { type: "switch_session" }> & { sessionPath: string });
+	| (Extract<RpcCommand, { type: "switch_session" }> & RpcStoredSession);
 
 export type RpcQueueModeCommand = Extract<
 	RpcCommand,
@@ -1110,7 +1118,7 @@ export async function handleRpcSessionChange(
 		}
 
 		case "switch_session": {
-			const options = requestedModel ? { model: requestedModel } : undefined;
+			const options = { model: requestedModel, keepCwd: command.keepCwd };
 			const cancelled = !(await session.switchSession(command.sessionPath, options));
 			if (!cancelled) subagentRegistry?.clear();
 			return { type: "switch_session", data: { cancelled } };
@@ -1147,7 +1155,7 @@ export type RpcOpenSessionSession = Pick<
 /** Where `open_session` lands, decided by {@link findRpcOpenSessionTarget} before anything changes. */
 export interface RpcOpenSessionTarget {
 	/** The saved session to continue; `null` starts `fresh`. */
-	resume: string | null;
+	resume: RpcStoredSession | null;
 	/** The active session already is the one to continue or start: opening changes nothing. */
 	alreadyOpen: boolean;
 	/** The fresh session to start when `resume` is null. */
@@ -1182,16 +1190,16 @@ export async function findRpcOpenSessionTarget(
 	if (sessionId === undefined) {
 		if (dir === undefined) throw new Error("sessionDir or sessionId is required");
 		const recent = await findMostRecentSessionWithContinuation(dir);
-		const resume = recent ? (recent.continuation?.session.path ?? recent.path) : null;
+		const resume = recent ? storedSession(session.sessionManager, recent.path, recent.continuation) : null;
 		const alreadyOpen = resume
-			? current === path.resolve(resume)
+			? current === path.resolve(resume.sessionPath)
 			: path.dirname(current) === dir && session.messages.length === 0;
 		return { resume, alreadyOpen, fresh: { sessionDir: dir } };
 	}
 	assertSessionIdFormat(sessionId);
 	const manager = session.sessionManager;
 	const resume = (await findSessionFileById(manager, sessionId, dir)) ?? null;
-	if (resume) return { resume, alreadyOpen: current === path.resolve(resume) };
+	if (resume) return { resume, alreadyOpen: current === path.resolve(resume.sessionPath) };
 	// A session started under this id has no file to find until its first write.
 	if (manager.getSessionId() === sessionId) return { resume: null, alreadyOpen: true };
 	await manager.assertSessionIdAvailable(sessionId, dir);
@@ -1216,7 +1224,7 @@ export async function openRpcSession(
 	let cancelled = false;
 	if (!alreadyOpen) {
 		cancelled = resume
-			? !(await session.switchSession(resume, model ? { model } : undefined))
+			? !(await session.switchSession(resume.sessionPath, { model, keepCwd: resume.keepCwd }))
 			: !(await session.newSession(target.fresh));
 		if (!cancelled) subagentRegistry?.clear();
 	}
@@ -1256,14 +1264,14 @@ async function findRpcModel(session: RpcModelLookupSession, provider: string, mo
  * its conversation went on in.
  * @throws Error unless exactly one of `sessionPath` and `sessionId` is given, or when no session matches `sessionId`.
  */
-async function resolveRpcSessionPath(
+export async function findRpcSwitchTarget(
 	sessionManager: RpcSessionLookup,
 	command: { sessionPath?: string; sessionId?: string },
-): Promise<string> {
+): Promise<RpcStoredSession> {
 	const { sessionPath, sessionId } = command;
 	if (sessionPath !== undefined) {
 		if (sessionId !== undefined) throw new Error("Give sessionPath or sessionId, not both");
-		return sessionPath;
+		return { sessionPath, keepCwd: false };
 	}
 	if (sessionId === undefined) throw new Error("sessionPath or sessionId is required");
 	const found = await findSessionFileById(sessionManager, sessionId);
@@ -1272,21 +1280,38 @@ async function resolveRpcSessionPath(
 }
 
 /**
- * The file of the session `sessionId` names, resolved as `--resume <id>` resolves it and followed to the copy its
+ * The stored session at `file`, or the copy its conversation went on in. RPC mode refuses a session recorded in
+ * another directory than the present one. Not so a newer copy that replaced one recorded here
+ * (`continuation.insteadOf`): it opens in the present directory, as the replaced copy would have.
+ */
+function storedSession(
+	sessionManager: RpcSessionLookup,
+	file: string,
+	continuation: SessionContinuation | undefined,
+): RpcStoredSession {
+	const replaced = continuation?.insteadOf;
+	return {
+		sessionPath: continuation?.session.path ?? file,
+		keepCwd: replaced && (!replaced.cwd || path.resolve(replaced.cwd) === path.resolve(sessionManager.getCwd())),
+	};
+}
+
+/**
+ * The session `sessionId` names, resolved as `--resume <id>` resolves it and followed to the copy its
  * conversation went on in: only in `sessionDir` when given, else in this session's directory, then every project's.
  */
 async function findSessionFileById(
 	sessionManager: RpcSessionLookup,
 	sessionId: string,
 	sessionDir?: string,
-): Promise<string | undefined> {
+): Promise<RpcStoredSession | undefined> {
 	const target = await resolveResumeTarget(
 		sessionId,
 		sessionManager.getCwd(),
 		sessionDir ?? (sessionManager.getSessionDir() || undefined),
 		{ allowGlobalFallback: sessionDir === undefined },
 	);
-	return target?.session.path;
+	return target && storedSession(sessionManager, target.session.path, target.continuation);
 }
 
 /** The optional `provider`/`modelId` pair of `open_session` or `switch_session`, validated like `set_model`. */
@@ -2741,7 +2766,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					command.type === "switch_session" ? await resolveRequestedRpcModel(session, command) : undefined;
 				const change: RpcSessionChangeCommand =
 					command.type === "switch_session"
-						? { ...command, sessionPath: await resolveRpcSessionPath(session.sessionManager, command) }
+						? { ...command, ...(await findRpcSwitchTarget(session.sessionManager, command)) }
 						: command;
 				if (command.type === "new_session" && command.sessionId !== undefined) {
 					await session.sessionManager.assertSessionIdAvailable(command.sessionId);

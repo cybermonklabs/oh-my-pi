@@ -391,7 +391,7 @@ export function createPersistedSubagentReviverFactory(
 			const root = ctx.session;
 			const manager = root.sessionManager;
 			const recordedCwd =
-				resumedSessionFile && manager.getSessionFile() === resumedSessionFile
+				manager.keptCwd || (resumedSessionFile && manager.getSessionFile() === resumedSessionFile)
 					? manager.getRecordedCwd()
 					: undefined;
 			const resumeCwd = recordedCwd ? { recorded: recordedCwd, launch: manager.getCwd() } : undefined;

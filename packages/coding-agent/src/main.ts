@@ -1,5 +1,6 @@
 import * as fsSync from "node:fs";
 import * as os from "node:os";
+import * as path from "node:path";
 import * as tty from "node:tty";
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
@@ -2601,7 +2602,9 @@ export async function runRootCommand(
 			!parsedArgs.noSession
 		) {
 			if (normalizePathForComparison(sessionManager.getCwd()) !== normalizePathForComparison(cwd)) {
-				sessionManager.setCwdWithoutRelocation(cwd);
+				// The session directory stays the launch's too, so a later lookup or new session starts there.
+				const sessionDir = parsedArgs.sessionDir ?? (await SessionManager.getDefaultSessionDirAsync(cwd));
+				sessionManager.setCwdWithoutRelocation(cwd, path.resolve(sessionDir));
 				resumedInLaunchCwd = true;
 			}
 		} else if ((typeof parsedArgs.resume === "string" || foreignSource) && sessionManager && !parsedArgs.noSession) {
