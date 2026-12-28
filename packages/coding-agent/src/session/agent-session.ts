@@ -11734,7 +11734,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Compact the active session history. */
 	async compact(customInstructions?: string, options?: CompactOptions): Promise<CompactionResult> {
 		return this.#inLogContext(async () => {
-			await this.applyPendingPrompt("stored prompt compact");
+			// With no prompt to apply, the pass claims the session before this call returns, as handoff does.
+			if (this.#tools.hasPendingPromptApply) await this.applyPendingPrompt("stored prompt compact");
 			return this.#maintenance.compact(customInstructions, options);
 		});
 	}
@@ -18915,7 +18916,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	async handoff(customInstructions?: string, options?: SessionHandoffOptions): Promise<HandoffResult | undefined> {
 		return this.#inLogContext(async () => {
-			await this.applyPendingPrompt("stored prompt handoff");
+			// With no prompt to apply, the handoff claims the session before this call returns: a prompt sent
+			// next waits for its compaction instead of starting on the history the handoff replaces.
+			if (this.#tools.hasPendingPromptApply) await this.applyPendingPrompt("stored prompt handoff");
 			return this.#maintenance.handoff(customInstructions, options);
 		});
 	}

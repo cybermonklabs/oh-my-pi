@@ -193,6 +193,8 @@ describe.each([false, true])("AgentSession compaction cancellation source (exper
 		const agentPrompt = vi.spyOn(session.agent, "prompt").mockImplementation(async () => {});
 
 		const compaction = session.compact();
+		// The pass claims the session before compact() returns, so a prompt sent next parks.
+		expect(session.isCompacting).toBe(true);
 		await started.promise;
 
 		let promptSettled = false;
