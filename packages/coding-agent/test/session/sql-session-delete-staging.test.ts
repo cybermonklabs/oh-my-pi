@@ -161,7 +161,9 @@ describe.skipIf(!MYSQL_URL)("deleting a MySQL session while another client write
 				// so another client's write under the directory after it waits for the delete to end.
 				gate = gatedClient(
 					client,
-					new RegExp(`^SELECT path FROM ${db.table}(?: FORCE INDEX \\(PRIMARY\\))? WHERE path IN .* FOR UPDATE$`),
+					new RegExp(
+						`^SELECT path(?:, mtime_ms)? FROM ${db.table}(?: FORCE INDEX \\(PRIMARY\\))? WHERE path IN .* FOR UPDATE$`,
+					),
 					"before",
 				);
 				return gate.client;

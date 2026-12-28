@@ -69,6 +69,8 @@ const BLOB_SHARE_LOCK = /^SELECT sha256 FROM \S*_blobs WHERE .* (?:FOR SHARE|LOC
 const BLOB_EXCLUSIVE_LOCK = /^SELECT sha256 FROM \S*_blobs WHERE .* FOR UPDATE$/;
 /** The index hint of a directory delete's lock of session rows on MySQL and MariaDB, as a pattern. */
 const FORCED = "(?: FORCE INDEX \\(PRIMARY\\))?";
+/** The move of a path's parts to another path (on MySQL and MariaDB with the primary key forced). */
+const PARTS_RENAME = /^UPDATE \S*_parts(?: FORCE INDEX \(PRIMARY\))? SET path\b/;
 
 function sha256(data: Buffer): string {
 	return new Bun.SHA256().update(data).digest("hex");
@@ -1607,7 +1609,7 @@ describe("session blobs in the SQL session storage", () => {
 				await storage.writeLinesAtomic(file, body.split(/(?<=\n)/));
 				await storage.drain();
 				// The staged swap ran: its rename of the staging parts is the only `UPDATE … SET path` here.
-				expect(queries.filter(query => /^UPDATE \S*_parts SET path\b/.test(query))).toHaveLength(1);
+				expect(queries.filter(query => PARTS_RENAME.test(query))).toHaveLength(1);
 				expect((await db.row(file))?.content).toBe(body);
 				const refs = await db.sql(`SELECT sha256 FROM ${db.table}_refs WHERE path = @1`, [file]);
 				expect(refs.map(row => String(row.sha256))).toEqual([sha256(named)]);
@@ -1641,7 +1643,7 @@ describe("session blobs in the SQL session storage", () => {
 				expect((await db.row(file))?.content).toBe("");
 				// The swap ran (its look at the staged parts), and renamed nothing.
 				expect(queries.filter(query => /AS len FROM \S*_parts WHERE path = /.test(query))).toHaveLength(1);
-				expect(queries.filter(query => /^UPDATE \S*_parts SET path\b/.test(query))).toEqual([]);
+				expect(queries.filter(query => PARTS_RENAME.test(query))).toEqual([]);
 			});
 
 			// A copy (`copyTranscript`, as a session's subagent transcripts are copied to a fork) appends the source's
@@ -2809,7 +2811,9 @@ describe("session blobs in the SQL session storage", () => {
 						wrap: client => {
 							gate = gatedClient(
 								deadlockLog(client, deadlocks),
-								new RegExp(`^SELECT path FROM \\S*\\b${db.table}\\b${FORCED} WHERE path IN \\(.*FOR UPDATE$`),
+								new RegExp(
+									`^SELECT path(?:, mtime_ms)? FROM \\S*\\b${db.table}\\b${FORCED} WHERE path IN \\(.*FOR UPDATE$`,
+								),
 								"after",
 							);
 							return gate.client;
@@ -3105,7 +3109,9 @@ describe("session blobs in the SQL session storage", () => {
 						wrap: client => {
 							gate = gatedClient(
 								client,
-								new RegExp(`^SELECT path FROM \\S*\\b${db.table}${FORCED} WHERE path IN \\(.* FOR UPDATE$`),
+								new RegExp(
+									`^SELECT path(?:, mtime_ms)? FROM \\S*\\b${db.table}${FORCED} WHERE path IN \\(.* FOR UPDATE$`,
+								),
 							);
 							return gate.client;
 						},
