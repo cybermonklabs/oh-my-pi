@@ -611,6 +611,11 @@ interface DialectQueries {
 	/** The hash and size of `count` hashes' rows, bound as `@h0` to `@h<count - 1>`; reads no content. */
 	selectBlobSizes(count: number): Statement;
 	/**
+	 * Of `count` hashes (`h0`…), the parted blobs' rows, whose bytes are their list of parts (see
+	 * {@link BLOB_PARTS_PATH}): hash, bytes and size; a whole blob's bytes are not read.
+	 */
+	partLists(count: number): Statement;
+	/**
 	 * PostgreSQL and MySQL: each of `count` hashes' whole rows (not a parted
 	 * blob's list of parts) with the hex SHA-256 the server computes of its
 	 * bytes; SQLite has no such function, so its rows are read and hashed here.
@@ -643,7 +648,7 @@ interface DialectQueries {
 	refsOf(count: number): Statement;
 	/**
 	 * Of `count` hashes, the ones a reference row names, read without a lock: a delete's on PostgreSQL and SQLite
-	 * (MySQL's is {@link referencedOne}), and a marked `gc`'s check of its local blob files on every dialect.
+	 * (MySQL's is {@link referencedOne}).
 	 */
 	referenced(count: number): Statement;
 	/**
@@ -654,8 +659,9 @@ interface DialectQueries {
 	/** Drop the reference of `@path` to `@sha256`. */
 	deleteRef: Statement;
 	/**
-	 * The references (path and hash) of session paths that have no session row (deleted by a build that kept no
-	 * references): neither a parted blob's nor the mark {@link REFS_COMPLETE_PATH}.
+	 * The references (path and hash) of paths that have no session row (deleted by a build that kept no
+	 * references), but a parted blob's: a mark an earlier build wrote (`#omp-refs-complete`) is one, so the sweep
+	 * drops it.
 	 */
 	danglingRefs: Statement;
 	/** PostgreSQL and SQLite: drop the reference of `@path` to `@sha256` while `@path` has no session row. */
@@ -1465,14 +1471,6 @@ const HEAD_READ_BATCH = 100;
 /** Bytes one blob read asks for (a larger blob is read alone), so a read holds at most about this much at a time. */
 const BLOB_READ_BYTES = 16 * 1024 * 1024;
 /**
- * The reference row that marks the references table complete: a full backfill (`omp gc --blobs
- * --backfill-refs`) wrote the references of every stored session's blobs, so `gc` takes the blobs stored
- * sessions name from the table. Its reserved path is not a session's and the
- * dangling sweep skips it; its hash is no blob's.
- */
-const REFS_COMPLETE_PATH = "#omp-refs-complete";
-const REFS_COMPLETE_HASH = "0".repeat(64);
-/**
  * Tries of one blob write before the transcript write waiting for it fails; the blob stays queued for the next.
  * An error whose repairs are spent ends them at once (see {@link SqlSessionStorageBackend.repairsSpent}).
  */
@@ -1715,8 +1713,7 @@ type PgOperation =
 	| "blob.wrong"
 	| "blob.repair"
 	| "blob.reference"
-	| "blob.sweep"
-	| "blob.mark";
+	| "blob.sweep";
 /** The SQLSTATE of a PostgreSQL server error (Bun's `errno`), or `undefined` for any other error. */
 function pgSqlstate(error: unknown): string | undefined {
 	if (!(error instanceof Error)) return undefined;
@@ -2901,6 +2898,11 @@ function buildQueries(
 		selectBlobs: count =>
 			sql(`SELECT sha256, content, byte_len FROM ${blobs} WHERE sha256 IN (${inList("h", count)})`),
 		selectBlobSizes: count => sql(`SELECT sha256, byte_len FROM ${blobs} WHERE sha256 IN (${inList("h", count)})`),
+		partLists: count =>
+			sql(
+				`SELECT sha256, content, byte_len FROM ${blobs} WHERE sha256 IN (${inList("h", count)}) ` +
+					`AND byte_len <> ${blobByteLength}`,
+			),
 		blobDigests:
 			adapter === "sqlite"
 				? undefined
@@ -2939,7 +2941,7 @@ function buildQueries(
 		deleteRef: sql(`DELETE FROM ${refs} WHERE path = @path AND sha256 = @sha256`),
 		danglingRefs: sql(
 			`SELECT r.path AS path, r.sha256 AS sha256 FROM ${refs} AS r ` +
-				`WHERE substr(r.path, 1, ${BLOB_PARTS_PATH.length}) <> '${BLOB_PARTS_PATH}' AND r.path <> '${REFS_COMPLETE_PATH}' ` +
+				`WHERE substr(r.path, 1, ${BLOB_PARTS_PATH.length}) <> '${BLOB_PARTS_PATH}' ` +
 				`AND NOT EXISTS (SELECT 1 FROM ${table} AS f WHERE f.path = r.path)`,
 		),
 		// The statement looks for the session row again: PostgreSQL's look sees every commit before it, and SQLite
@@ -3293,6 +3295,15 @@ function rowNumber(value: number | bigint | string): number {
 	if (typeof value === "number") return value;
 	if (typeof value === "bigint") return Number(value);
 	return Number.parseInt(value, 10);
+}
+/**
+ * The parts a parted blob's row lists, in order, as the tier reads the row back: `undefined` for a row that holds
+ * its blob whole (its `byte_len` is its bytes' length), else each 64-hex-digit key its bytes hold.
+ */
+function listedParts(row: BlobRow): string[] | undefined {
+	const content = Buffer.from(row.content.buffer, row.content.byteOffset, row.content.byteLength);
+	if (rowNumber(row.byte_len) === content.byteLength) return undefined;
+	return content.toString("latin1").match(/[0-9a-f]{64}/g) ?? [];
 }
 /**
  * The title metadata a row's title columns hold: `undefined` when no title
@@ -3920,20 +3931,8 @@ class SqlBlobTier implements SessionBlobTier {
 		return this.#backend.sweepBlobs(referenced, beforeMs, apply);
 	}
 
-	referencesComplete(): Promise<boolean> {
-		return this.#backend.referencesComplete();
-	}
-
-	markReferencesComplete(): Promise<void> {
-		return this.#backend.markReferencesComplete();
-	}
-
-	backfillReferences(sessionPath: string, hashes: readonly string[]): Promise<void> {
-		return this.#backend.backfillReferences(sessionPath, hashes);
-	}
-
-	referenced(hashes: readonly string[]): Promise<Set<string>> {
-		return this.#backend.referencedBlobs(hashes);
+	blobParts(hashes: readonly string[]): Promise<Map<string, string[]>> {
+		return this.#backend.blobParts(hashes);
 	}
 }
 
@@ -7507,22 +7506,6 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
-	 * `omp gc --blobs --backfill-refs`'s reference write: {@link addReferences} in a transaction of its own
-	 * under no session's fence, so a session another process holds gets its references too. A reference only
-	 * keeps a blob, so it needs no claim; the blob rows are locked shared before it, as every reference write
-	 * locks them, and one written after a delete took the session's row names a path with no row, which gc's
-	 * dangling sweep drops.
-	 */
-	async backfillReferences(path: string, hashes: readonly string[]): Promise<void> {
-		const opening = this.#pendingOpen();
-		if (opening) await opening;
-		const named = new Set(hashes);
-		await this.#withBlobRefs(named, allowGone =>
-			this.#transaction("blob.reference", transaction => this.#addRefs(transaction, path, named, allowGone)),
-		);
-	}
-
-	/**
 	 * Run `write` (a transcript write that adds references to `named`). When a
 	 * delete took a blob of this store's that it names after the blob landed
 	 * ({@link BlobsGoneError}), land the blob again from this machine's blob
@@ -7786,46 +7769,34 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		return true;
 	}
 
-	/** Whether the references table holds the mark {@link REFS_COMPLETE_PATH}: one read by its key. */
-	async referencesComplete(): Promise<boolean> {
+	/**
+	 * The parts each parted blob row of `hashes` lists in its own row, one level, as {@link #wholeBlob} reads them;
+	 * a hash the table lacks or holds whole is not in the answer. gc keeps them with each blob a transcript names,
+	 * whatever references the table holds.
+	 */
+	async blobParts(hashes: readonly string[]): Promise<Map<string, string[]>> {
 		const opening = this.#pendingOpen();
 		if (opening) await opening;
-		const rows = (await this.#exclusive(() =>
-			this.#readOne("blob.mark", this.#q.refsOf(1), listValues("p", [REFS_COMPLETE_PATH])),
-		)) as RefRow[];
-		return rows.some(row => row.sha256 === REFS_COMPLETE_HASH);
-	}
-
-	/** Write the mark {@link REFS_COMPLETE_PATH}, in a transaction of its own (a reference row, the last of the lock order). */
-	async markReferencesComplete(): Promise<void> {
-		const opening = this.#pendingOpen();
-		if (opening) await opening;
-		await this.#fencedTransaction("blob.mark", [], async transaction => {
-			await run(transaction, this.#q.insertRef, { path: REFS_COMPLETE_PATH, sha256: REFS_COMPLETE_HASH });
-		});
-	}
-
-	/** Of `hashes`, the ones a reference names, read by the references' `sha256` index, 100 hashes a read. */
-	async referencedBlobs(hashes: readonly string[]): Promise<Set<string>> {
-		const opening = this.#pendingOpen();
-		if (opening) await opening;
-		const named = new Set<string>();
+		const lists = new Map<string, string[]>();
 		for (const batch of batches(hashes, BLOB_READ_BATCH)) {
-			const query = this.#q.referenced(batch.length);
 			const rows = (await this.#exclusive(() =>
-				this.#readOne("blob.mark", query, listValues("h", batch)),
-			)) as HashRow[];
-			for (const row of rows) named.add(row.sha256);
+				this.#readOne("blob.sweep", this.#q.partLists(batch.length), listValues("h", batch)),
+			)) as BlobRow[];
+			for (const row of rows) {
+				const keys = listedParts(row);
+				if (keys !== undefined) lists.set(row.sha256, keys);
+			}
 		}
-		return named;
+		return lists;
 	}
 
 	/**
-	 * `omp gc`'s sweep of the blob table: drop the references of session paths
-	 * that have no session row, then delete each blob row created before
-	 * `beforeMs` that no reference names and `referenced` (the hashes gc found
-	 * named in any session's transcript) lacks, as a session delete does (see
-	 * {@link #deleteOrphans}). Without `apply`, only counts.
+	 * `omp gc`'s sweep of the blob table: drop the references of paths that
+	 * have no session row, then delete each blob row created before `beforeMs`
+	 * that no reference names and `referenced` (the hashes gc found named in
+	 * any session's transcript, with the parts each parted one lists) lacks, as
+	 * a session delete does (see {@link #deleteOrphans}), but for a part of a
+	 * deleted parted blob that `referenced` holds. Without `apply`, only counts.
 	 */
 	async sweepBlobs(referenced: ReadonlySet<string>, beforeMs: number, apply: boolean): Promise<SessionBlobSweep> {
 		const opening = this.#pendingOpen();
@@ -7875,9 +7846,11 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 					[],
 					[...batch, ...(await this.#partsOf(transaction, batch))],
 				);
+				// A part `referenced` holds stays, though its parted blob goes: a transcript needs it.
 				deleted = await this.#deleteOrphans(
 					transaction,
 					batch.filter(hash => locked.has(hash)),
+					referenced,
 				);
 			});
 			for (const hash of deleted) {
@@ -8550,8 +8523,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * (or, on a small table, scans the primary key) into other blobs'
 	 * entries, which other transactions change under their own blob locks.
 	 * This one's row lock alone keeps every reference to it from changing.
+	 * A part `keep` holds is not taken with its parted blob (gc's sweep: a
+	 * transcript needs it, whatever references name it).
 	 */
-	async #deleteOrphans(transaction: SqlSessionStorageTransaction, locked: readonly string[]): Promise<string[]> {
+	async #deleteOrphans(
+		transaction: SqlSessionStorageTransaction,
+		locked: readonly string[],
+		keep?: ReadonlySet<string>,
+	): Promise<string[]> {
 		if (locked.length === 0) return [];
 		const referenced = new Set<string>();
 		const one = this.#q.referencedOne;
@@ -8578,7 +8557,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		}
 		this.blobs.forget(orphans);
 		logger.info("Deleted session blobs no session names any more", { blobs: orphans.length });
-		return [...orphans, ...(await this.#deleteOrphans(transaction, parts))];
+		const taken = keep === undefined ? parts : parts.filter(part => !keep.has(part));
+		return [...orphans, ...(await this.#deleteOrphans(transaction, taken, keep))];
 	}
 
 	/**

@@ -1937,21 +1937,18 @@ function* blobRefSitesIn(
 }
 
 /**
- * Cheap synchronous precheck: does this value's tree contain any `blob:sha256:` string?
- * Early-exits on the first hit, so blob-free entries skip the
- * {@link collectBlobRefSites} descent entirely. Conservative — a blob ref in a
- * non-resolved position still returns true, which only costs an extra (no-op) walk.
- * Like that walk it keeps its own stack, so it checks a value of any depth
- * `JSON.parse` reads; it reads each container once, so a cycle ends.
+ * Each string in `value`'s tree that is a blob reference (`blob:sha256:…`), in any position, until `visit` answers
+ * true. It keeps its own stack, so it walks a value of any depth `JSON.parse` reads, and it reads each container
+ * once, so a cycle ends. Answers whether `visit` stopped it.
  */
-function containsBlobRef(value: unknown): boolean {
-	if (typeof value === "string") return isBlobRef(value);
+function eachBlobRefString(value: unknown, visit: (ref: string) => boolean): boolean {
+	if (typeof value === "string") return isBlobRef(value) && visit(value);
 	if (typeof value !== "object" || value === null) return false;
 	const seen = new Set<object>();
 	const pending: object[] = [value];
-	// Whether `member` is a blob reference; a container is left to walk.
-	const isRef = (member: unknown): boolean => {
-		if (typeof member === "string") return isBlobRef(member);
+	// Whether `member` is a blob reference `visit` stopped at; a container is left to walk.
+	const stops = (member: unknown): boolean => {
+		if (typeof member === "string") return isBlobRef(member) && visit(member);
 		if (typeof member === "object" && member !== null) pending.push(member);
 		return false;
 	};
@@ -1960,12 +1957,37 @@ function containsBlobRef(value: unknown): boolean {
 		if (seen.has(container)) continue;
 		seen.add(container);
 		if (Array.isArray(container)) {
-			for (const member of container) if (isRef(member)) return true;
+			for (const member of container) if (stops(member)) return true;
 		} else {
-			for (const key in container) if (isRef(Reflect.get(container, key))) return true;
+			for (const key in container) if (stops(Reflect.get(container, key))) return true;
 		}
 	}
 	return false;
+}
+
+/**
+ * Cheap synchronous precheck: does this value's tree contain any `blob:sha256:` string?
+ * Early-exits on the first hit, so blob-free entries skip the
+ * {@link collectBlobRefSites} descent entirely. Conservative — a blob ref in a
+ * non-resolved position still returns true, which only costs an extra (no-op) walk.
+ */
+function containsBlobRef(value: unknown): boolean {
+	return eachBlobRefString(value, () => true);
+}
+
+/**
+ * Add to `into` the hash of every blob reference in `value`, a parsed transcript line, in any position: each string
+ * the loader reads as a reference, parsed as the loader parses it ({@link parseBlobRef}). That covers every blob the
+ * loader resolves from the line, now (images, provider URLs, Cursor records) or when context rebuilding draws a
+ * snapcompact frame, and the line's JSON escapes are already decoded, so `blob\u003asha256:…` counts. `omp gc` keeps
+ * the blobs this finds.
+ */
+export function collectBlobRefHashes(value: unknown, into: Set<string>): void {
+	eachBlobRefString(value, ref => {
+		const hash = parseBlobRef(ref);
+		if (hash) into.add(hash);
+		return false;
+	});
 }
 
 /**
