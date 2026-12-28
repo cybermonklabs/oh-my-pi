@@ -95,25 +95,30 @@ it("runs code behind a lazy import() from a split chunk of the compiled binary",
 }, 30_000);
 /**
  * The entitlements the signer reads from an XML property list: the keys of the top-level dict and their boolean
- * values, as Python's plistlib reads them. scripts/ci-macos-sign.sh signs with rcodesign 0.29.0, which reads the
- * plist with the Rust `plist` crate (`plist::Value::from_reader_xml`, plist 1.7.0); plistlib agrees with it on what
- * this test needs: text other than whitespace outside the elements (before the XML declaration too) is refused, a
- * comment holds no entry, and a key's character references are decoded. They part on whitespace before the
- * declaration, which rcodesign skips and plistlib refuses, so this test may refuse a plist the signer takes, never
- * the reverse. A value other than a boolean throws, so an entry of a shape this test does not know fails it. With
- * no python3 on PATH it throws: the test fails, it never skips.
+ * values. scripts/ci-macos-sign.sh signs with rcodesign 0.29.0, which reads the plist with the Rust `plist` crate
+ * (`plist::Value::from_reader_xml`, plist 1.7.0). Python's plistlib decodes the values, but it reads on through
+ * shapes that rcodesign refuses or reads otherwise, so a strict pass with expat (the XML parser plistlib itself
+ * uses) runs first and refuses them; see READ_AS_THE_SIGNER. The rows of "read as the signer reads them" came from
+ * rcodesign 0.29.0 itself: it signed a Mach-O binary with each row's plist, and `rcodesign print-signature-info`
+ * read back the entitlements it embedded; each row's name says what it did. Known plists this reader refuses while
+ * rcodesign 0.29.0 signs them with every entitlement: whitespace before the XML declaration (expat refuses it), a
+ * CDATA section of whitespace between entries, a comment at the start or end of a key, a `<plist>` inside `<true>`,
+ * and an element name with a namespace prefix. A value other than a boolean throws, so an entry of a shape this test
+ * does not know fails it. With no python3 on PATH it throws: the test fails, it never skips.
  */
 function readEntitlements(plist: string): Map<string, boolean> {
 	const python = Bun.which("python3");
 	if (python === null) throw new Error("entitlements: no python3 on PATH, so plistlib cannot read the plist");
-	const read = Bun.spawnSync([python, "-I", "-c", PLISTLIB_READ], {
+	const read = Bun.spawnSync([python, "-I", "-c", READ_AS_THE_SIGNER], {
 		stdin: Buffer.from(plist),
 		stdout: "pipe",
 		stderr: "pipe",
 	});
-	if (read.exitCode !== 0) {
-		throw new Error(`entitlements: plistlib refuses the plist: ${read.stderr.toString().trim()}`);
-	}
+	const why = read.stderr.toString().trim();
+	if (read.exitCode === 3) throw new Error(`entitlements: the plist is no well-formed XML: ${why}`);
+	if (read.exitCode === 4) throw new Error(`entitlements: rcodesign 0.29.0 refuses or misreads the plist: ${why}`);
+	if (read.exitCode === 5) throw new Error(`entitlements: plistlib refuses the plist: ${why}`);
+	if (read.exitCode !== 0) throw new Error(`entitlements: the reader exited ${read.exitCode}: ${why}`);
 	const dict: unknown = JSON.parse(read.stdout.toString());
 	if (typeof dict !== "object" || dict === null || Array.isArray(dict)) {
 		throw new Error(`entitlements: the plist's top level is no dict: ${read.stdout.toString()}`);
@@ -128,9 +133,87 @@ function readEntitlements(plist: string): Map<string, boolean> {
 	return entitlements;
 }
 
-/** plistlib's reading of the XML plist on stdin, as JSON; a value JSON has no form for is written as its repr. */
-const PLISTLIB_READ =
-	"import json, plistlib, sys; json.dump(plistlib.load(sys.stdin.buffer, fmt=plistlib.FMT_XML), sys.stdout, default=repr)";
+/**
+ * A Python program that reads the XML plist on stdin. First a strict pass with expat refuses, exiting 4 with the
+ * reason on stderr, each shape that rcodesign 0.29.0 refuses or reads otherwise while plistlib reads on:
+ * - a CDATA section: rcodesign skips it, so a key written in one reads as the empty key;
+ * - text other than whitespace outside the elements whose text is their value (key, string, data, date, integer,
+ *   real): rcodesign refuses it, plistlib skips it (`<true>no</true>`, text between a dict's entries);
+ * - an element plist does not know: rcodesign refuses it, plistlib skips it;
+ * - a comment, a processing instruction or an element inside such an element's text: rcodesign refuses an element
+ *   there and text after a comment or a processing instruction, plistlib joins the text around it;
+ * - a `<plist>` that does not hold exactly one element: rcodesign refuses a second, plistlib reads the last.
+ * XML that is not well-formed exits 3. Then plistlib (FMT_XML) decodes the plist, exiting 5 when it refuses it, and
+ * the program writes the value as JSON (a value JSON has no form for is written as its repr).
+ */
+const READ_AS_THE_SIGNER = `
+import json, plistlib, sys
+from xml.parsers import expat
+
+TEXT_VALUES = {"key", "string", "data", "date", "integer", "real"}
+ELEMENTS = TEXT_VALUES | {"plist", "dict", "array", "true", "false"}
+raw = sys.stdin.buffer.read()
+parser = expat.ParserCreate()
+parser.buffer_text = True
+open_elements = []  # [name, child elements so far], innermost last
+
+class Refused(Exception):
+    pass
+
+def refuse(why):
+    raise Refused(f"{why} (line {parser.CurrentLineNumber})")
+
+def in_text_value():
+    return bool(open_elements) and open_elements[-1][0] in TEXT_VALUES
+
+def start(name, attributes):
+    if name not in ELEMENTS:
+        refuse(f"<{name}> is no plist element")
+    if in_text_value():
+        refuse(f"<{name}> inside <{open_elements[-1][0]}>")
+    if open_elements:
+        open_elements[-1][1] += 1
+    open_elements.append([name, 0])
+
+def end(name):
+    name, children = open_elements.pop()
+    if name == "plist" and children != 1:
+        refuse(f"<plist> holds {children} elements, not one")
+
+def text(data):
+    if open_elements and not in_text_value() and data.strip():
+        refuse(f"text {data.strip()!r} inside <{open_elements[-1][0]}>")
+
+def inside_text_value(what):
+    def handler(*_):
+        if in_text_value():
+            refuse(f"{what} inside <{open_elements[-1][0]}>")
+    return handler
+
+def cdata():
+    refuse("a CDATA section")
+
+parser.StartElementHandler = start
+parser.EndElementHandler = end
+parser.CharacterDataHandler = text
+parser.CommentHandler = inside_text_value("a comment")
+parser.ProcessingInstructionHandler = inside_text_value("a processing instruction")
+parser.StartCdataSectionHandler = cdata
+try:
+    parser.Parse(raw, True)
+except expat.ExpatError as error:
+    sys.stderr.write(str(error))
+    sys.exit(3)
+except Refused as why:
+    sys.stderr.write(str(why))
+    sys.exit(4)
+try:
+    value = plistlib.loads(raw, fmt=plistlib.FMT_XML)
+except Exception as error:
+    sys.stderr.write(repr(error))
+    sys.exit(5)
+json.dump(value, sys.stdout, default=repr)
+`;
 
 /** An XML property list whose top-level dict holds `lines`. */
 function plistOf(...lines: string[]): string {
@@ -157,31 +240,90 @@ describe("macOS release binary entitlements", () => {
 
 	describe("read as the signer reads them", () => {
 		const KEY = "com.apple.security.automation.apple-events";
+		const LINE = `<key>${KEY}</key>`;
 
-		it("refuses text before the XML declaration: rcodesign (plist::Value::from_reader_xml) refuses it; plistlib agrees", () => {
-			const plist = `entitlements\n${plistOf(`<key>${KEY}</key>`, "<true/>")}`;
+		it("refuses text before the XML declaration: rcodesign 0.29.0 refuses it", () => {
+			const plist = `entitlements\n${plistOf(LINE, "<true/>")}`;
 
-			expect(() => readEntitlements(plist)).toThrow("plistlib refuses");
+			expect(() => readEntitlements(plist)).toThrow("the plist is no well-formed XML");
 		});
 
-		it("reads a key written with a character reference as that key: rcodesign decodes it; plistlib agrees", () => {
+		it("reads a key written with a character reference as that key: rcodesign 0.29.0 decodes it", () => {
 			const plist = plistOf("<key>com.apple.security.automation.apple&#45;events</key>", "<true/>");
 
 			expect([...readEntitlements(plist)]).toEqual([[KEY, true]]);
 		});
 
-		it("reads <false/> as false: rcodesign reads it so; plistlib agrees", () => {
-			expect([...readEntitlements(plistOf(`<key>${KEY}</key>`, "<false/>"))]).toEqual([[KEY, false]]);
+		it("reads <false/> as false: rcodesign 0.29.0 reads it so", () => {
+			expect([...readEntitlements(plistOf(LINE, "<false/>"))]).toEqual([[KEY, false]]);
 		});
 
-		it("reads no entry inside a comment: rcodesign skips comments; plistlib agrees", () => {
-			expect([...readEntitlements(plistOf("<!--", `<key>${KEY}</key>`, "<true/>", "-->"))]).toEqual([]);
+		it("reads no entry inside a comment: rcodesign 0.29.0 skips comments", () => {
+			expect([...readEntitlements(plistOf("<!--", LINE, "<true/>", "-->"))]).toEqual([]);
 		});
 
-		it("refuses an entry that is no boolean, which rcodesign signs as it reads it: this test knows only booleans", () => {
-			const plist = plistOf(`<key>${KEY}</key>`, "<true/>", "<key>groups</key>", "<array/>");
+		it("reads whitespace and a comment inside <true> as true: rcodesign 0.29.0 skips them", () => {
+			expect([...readEntitlements(plistOf(LINE, "<true> \u00a0 <!-- note --> </true>"))]).toEqual([[KEY, true]]);
+		});
+
+		it("refuses an entry that is no boolean, which rcodesign 0.29.0 signs as it reads it: this test knows only booleans", () => {
+			const plist = plistOf(LINE, "<true/>", "<key>groups</key>", "<array/>");
 
 			expect(() => readEntitlements(plist)).toThrow("groups holds [], no boolean");
 		});
+
+		// Each plist here passed plistlib alone; what rcodesign 0.29.0 did with it is in its name.
+		const REFUSED: Array<[string, string, string]> = [
+			[
+				"a key in a CDATA section: rcodesign 0.29.0 signs it as the empty key, without the entitlement",
+				plistOf(`<key><![CDATA[${KEY}]]></key>`, "<true/>"),
+				"a CDATA section",
+			],
+			[
+				"a key split by a CDATA section: rcodesign 0.29.0 signs it as `com.apple.security.automation.`",
+				plistOf("<key>com.apple.security.automation.<![CDATA[apple-events]]></key>", "<true/>"),
+				"a CDATA section",
+			],
+			[
+				"text inside <true>: rcodesign 0.29.0 refuses it",
+				plistOf(LINE, "<true>no</true>"),
+				"text 'no' inside <true>",
+			],
+			[
+				"text between a dict's entries: rcodesign 0.29.0 refuses it",
+				plistOf("junk", LINE, "<true/>"),
+				"text 'junk' inside <dict>",
+			],
+			[
+				"a second element in <plist>: rcodesign 0.29.0 refuses it",
+				plistOf(LINE, "<false/>").replace("</dict>\n</plist>", `</dict>\n<dict>${LINE}<true/></dict>\n</plist>`),
+				"<plist> holds 2 elements, not one",
+			],
+			[
+				"an element plist does not know: rcodesign 0.29.0 refuses it",
+				plistOf("<note/>", LINE, "<true/>"),
+				"<note> is no plist element",
+			],
+			[
+				"a key split by a comment: rcodesign 0.29.0 refuses the text after it",
+				plistOf("<key>com.apple.security.automation.<!-- note -->apple-events</key>", "<true/>"),
+				"a comment inside <key>",
+			],
+			[
+				"a key split by a processing instruction: rcodesign 0.29.0 refuses the text after it",
+				plistOf("<key>com.apple.security.automation.<?note?>apple-events</key>", "<true/>"),
+				"a processing instruction inside <key>",
+			],
+			[
+				"an element inside a key: rcodesign 0.29.0 refuses it",
+				plistOf(`<key><key/>${KEY}</key>`, "<true/>"),
+				"<key> inside <key>",
+			],
+		];
+		for (const [name, plist, why] of REFUSED) {
+			it(`refuses ${name}`, () => {
+				expect(() => readEntitlements(plist)).toThrow(`rcodesign 0.29.0 refuses or misreads the plist: ${why}`);
+			});
+		}
 	});
 });
