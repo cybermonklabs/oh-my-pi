@@ -40,6 +40,7 @@ import type { AgentSession, AgentSessionEvent } from "../session/agent-session";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 import memoryRecallChangesPrompt from "../prompts/system/memory-recall-changes.md" with { type: "text" };
 import mnemopiInstructions from "../prompts/system/mnemopi-instructions.md" with { type: "text" };
+import { toolWireName } from "../tools/builtin-names";
 import { MnemopiBank } from "./bank";
 import { type MnemopiBackendConfig, type MnemopiBankConfig, type MnemopiScoping, truncateApproxTokens } from "./config";
 import { requireMnemopi } from "./module";
@@ -256,10 +257,22 @@ export interface MnemopiSessionStateApi {
  * backend that failed to start retains nothing. Read from the settings, not from a
  * Mnemopi state: a session renders its first system prompt before its state exists.
  * A live `mnemopi.*` edit re-applies the backend, so the state's config agrees with the settings.
+ * They tell the model to use `recall`, `retain` or `reflect` only when `toolRefs` (the
+ * tools the session can call, as `promptToolRefs` names them) holds it, by the name it gives.
  */
-export function renderMnemopiInstructions(settings: Settings, subagent: boolean): string {
-	return prompt.render(mnemopiInstructions, { autoRetain: !subagent && cfgMnemopiAutoRetain.get(settings) });
+export function renderMnemopiInstructions(
+	settings: Settings,
+	subagent: boolean,
+	toolRefs: Readonly<Record<string, string>>,
+): string {
+	return prompt.render(mnemopiInstructions, {
+		autoRetain: !subagent && cfgMnemopiAutoRetain.get(settings),
+		toolRefs,
+	});
 }
+
+/** The memory tools the instructions can name. */
+const kInstructionMemoryTools = ["recall", "retain", "reflect"] as const;
 
 /** A transcript's recall and retention tracking. */
 export interface MnemopiConversationTracking {
@@ -761,16 +774,35 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 	/**
 	 * Cuts a recall block to what the prompt carries next to the memory instructions: the
 	 * canonical prompt budget (`mnemopi.injectionTokenLimit`), keeping a prefix of the block
-	 * that ends in "…" when it cut one.
+	 * that ends in "…" when it cut one. It leaves room for the instructions as they read with
+	 * every memory tool, so the block's share does not move with the session's tools.
 	 */
 	budgetRecallBlock(block: string): string {
-		const instructions = renderMnemopiInstructions(this.session.settings, this.aliasOf !== undefined);
+		const instructions = renderMnemopiInstructions(
+			this.session.settings,
+			this.aliasOf !== undefined,
+			this.#everyMemoryToolRefs(),
+		);
 		return truncateApproxTokens(
 			[instructions, block].join("\n\n").trim(),
 			cfgMnemopiInjectionTokenLimit.get(this.session.settings),
 		)
 			.slice(instructions.length)
 			.trim();
+	}
+
+	/**
+	 * Every memory tool the instructions can name, each by the longer of the names a prompt can give it: its wire
+	 * name, when a request offers it at top level, or its bare name, when the session mounts it as a command.
+	 */
+	#everyMemoryToolRefs(): Record<string, string> {
+		const registry = { get: (name: string) => this.session.getToolByName(name) };
+		const refs: Record<string, string> = {};
+		for (const name of kInstructionMemoryTools) {
+			const wireName = toolWireName(registry, name);
+			refs[name] = wireName.length > name.length ? wireName : name;
+		}
+		return refs;
 	}
 
 	/**

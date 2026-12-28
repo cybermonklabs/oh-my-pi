@@ -66,7 +66,12 @@ import {
 	formatAdvisorMemoryPrompt,
 } from "./advisor/watchdog";
 import { AsyncJobManager, type AsyncJobManagerApi, ToolCallBackgrounder } from "./async";
-import { AutoLearnController, buildAutoLearnInstructions } from "./autolearn/controller";
+import {
+	AUTO_LEARN_TOOL_NAMES,
+	type AutoLearnCaptureContent,
+	AutoLearnController,
+	buildAutoLearnInstructions,
+} from "./autolearn/controller";
 import { createAutoresearchExtension } from "./autoresearch";
 import { autoresearchControlReducer } from "./autoresearch/state";
 import { loadCapability, reset as resetCapabilities } from "./capability";
@@ -222,7 +227,7 @@ import { isEvalNamespaceTool, MCPEvalNamespaceCatalog } from "./mcp/eval-namespa
 import { mapPromptArguments } from "./mcp/prompt-args";
 import { MCP_CONNECTION_STATUS_EVENT_CHANNEL, type McpConnectionStatusEvent } from "./mcp/startup-events";
 import { resolveMCPToolAlias } from "./mcp/tool-bridge";
-import { createSessionMemoryRuntimeContext, resolveMemoryBackend } from "./memory-backend";
+import { createSessionMemoryRuntimeContext, renderMemoryInstructions, resolveMemoryBackend } from "./memory-backend";
 import {
 	appendRecallBlock,
 	type ConversationRecall,
@@ -444,7 +449,7 @@ import {
 	resolveToolCallIntent,
 } from "./job-widgets";
 import { createBrowserPrelude } from "./tools/browser/host-prelude";
-import { isMCPToolName, normalizeToolNames, presentationOrder } from "./tools/builtin-names";
+import { isMCPToolName, normalizeToolNames, presentationOrder, promptToolRefs } from "./tools/builtin-names";
 import { createRatchetPrelude } from "./ratchet/prelude-definition";
 import { createArchivePrelude } from "./archive/prelude-definition";
 import { ToolContextStore, type ToolSecretBoundary } from "./tools/context";
@@ -2067,13 +2072,26 @@ function skillMutationFromDetails(
 	return { name, action };
 }
 
-/** Build a private capture runner over a detached message snapshot and provider session. */
+/**
+ * Build a private capture runner over a detached message snapshot and provider session. A capture prompt given as a
+ * function is rendered from the capture tools this run offers, each by the name it offers it by.
+ */
 export function createAutoLearnCaptureRunner(
 	options: AutoLearnCaptureRunnerOptions,
-): (content: string, signal?: AbortSignal) => Promise<void> {
+): (content: AutoLearnCaptureContent, signal?: AbortSignal) => Promise<void> {
 	return async (content, signal) => {
 		const captureTools = options.captureTools();
 		if (captureTools.length === 0 || signal?.aborted) return;
+		const captureText =
+			typeof content === "string"
+				? content
+				: content(
+						promptToolRefs(
+							new Map(captureTools.map(tool => [tool.name, tool])),
+							captureTools.map(tool => tool.name),
+							[],
+						),
+					);
 		// One snapshot of the source turn before any await: the primary keeps running while a capture is built.
 		const source = options.sourceAgent.state;
 		const sourceModel = source.model;
@@ -2193,7 +2211,7 @@ export function createAutoLearnCaptureRunner(
 		const captureMessage: CustomMessage = {
 			role: "custom",
 			customType: "autolearn-nudge",
-			content,
+			content: captureText,
 			display: false,
 			attribution: "agent",
 			timestamp: Date.now(),
@@ -5496,17 +5514,27 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				processSnapshots?.setRules(nextActiveRules);
 			}
 			const memoryBackend = restrictToolNames ? undefined : await resolveMemoryBackend(settings);
-			const backendInstructions = memoryBackend
-				? await memoryBackend.buildDeveloperInstructions(agentDir, sessionManager.getCwd(), settings, session, {
-						taskDepth,
-						sessionManager,
-					})
-				: undefined;
-			// Advisors get the backend's memory block (sharpshooter decisions, mnemopi/
-			// hindsight instructions) wrapped as shared background knowledge; the
-			// tool-availability caveat lives in the wrapper template. The session hands
-			// it to them when this render commits.
-			const advisorMemory = { prompt: formatAdvisorMemoryPrompt(backendInstructions) };
+			// The tools this build mounts as commands; with `toolNames`, every tool its requests let the model call.
+			const mountedPromptToolNames = toolCommands ? toolCommandEntries(toolCommands).map(entry => entry.name) : [];
+			// The memory and auto-learn instructions tell the model to use only those tools, named as the prompt names them.
+			const offeredToolRefs = promptToolRefs(tools, toolNames, mountedPromptToolNames);
+			// One read of the backend's memory per build. The session's instructions and its advisors' block are both
+			// renders of it, so both carry the same memory (local's file snapshot, Mnemopi's and Hindsight's recall,
+			// Hindsight's mental models, Sharpshooter's decisions), whatever changes after the read.
+			const memoryRead = await memoryBackend?.buildDeveloperInstructions(
+				agentDir,
+				sessionManager.getCwd(),
+				settings,
+				session,
+				{ taskDepth, sessionManager },
+			);
+			const backendInstructions = renderMemoryInstructions(memoryRead, { toolRefs: offeredToolRefs });
+			// Advisors get the backend's memory block wrapped as shared background knowledge. An advisor calls its own
+			// tools, not this session's, so its block names no tool: each memory tool an advisor has describes itself.
+			// The session hands the block to them when this render commits.
+			const advisorMemory = {
+				prompt: formatAdvisorMemoryPrompt(renderMemoryInstructions(memoryRead, { toolRefs: {} })),
+			};
 			const inlineToolDescriptors = resolveInlineToolDescriptors(renderSettings, renderModel);
 			// Report the request switches with the build, rather than mutating the agent while rendering a candidate.
 			// SessionTools applies them only when that prompt commits; a held rebuild keeps the bound prompt's switches.
@@ -5554,13 +5582,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// a request whose context lacks a hidden one sends it again, and a block one follows the prompt.
 			let memoryInstructions = backendInstructions;
 			if (memoryBackend && memoryRecall !== undefined) {
-				const instructions = await memoryBackend.buildDeveloperInstructions(
-					agentDir,
-					sessionManager.getCwd(),
-					settings,
-					session,
-					{ recallDelivered: true, taskDepth, sessionManager },
-				);
+				const instructions = renderMemoryInstructions(memoryRead, {
+					toolRefs: offeredToolRefs,
+					recallDelivered: true,
+				});
 				memoryInstructions = withoutDeliveredRecall(instructions, memoryRecall.text);
 			}
 
@@ -5575,15 +5600,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// not just an active name): a custom/extension tool that merely shares the
 			// name is not built-in, and the settings reconcile adds/removes the built-ins
 			// as `autolearn.enabled` flips — so a subagent that filtered them out or a
-			// same-named custom tool while auto-learn is off get no guidance.
-			const autoLearnInstructions = restrictToolNames
-				? undefined
-				: buildAutoLearnInstructions({
-						manageSkill: hasSession
-							? session.hasBuiltInTool("manage_skill")
-							: builtInRegistryToolNames.has("manage_skill"),
-						learn: hasSession ? session.hasBuiltInTool("learn") : builtInRegistryToolNames.has("learn"),
-					});
+			// same-named custom tool while auto-learn is off get no guidance. A built-in
+			// the session registers but its requests do not offer gets none either.
+			const offersBuiltIn = (name: string): boolean =>
+				name in offeredToolRefs && (hasSession ? session.hasBuiltInTool(name) : builtInRegistryToolNames.has(name));
+			// Each by the name the request offers it by.
+			const autoLearnToolRefs = Object.fromEntries(
+				AUTO_LEARN_TOOL_NAMES.filter(offersBuiltIn).map(name => [name, offeredToolRefs[name]]),
+			);
+			const autoLearnInstructions = restrictToolNames ? undefined : buildAutoLearnInstructions(autoLearnToolRefs);
 			const appendParts: string[] = [];
 			if (memoryInstructions) appendParts.push(memoryInstructions);
 			if (autoLearnInstructions) appendParts.push(autoLearnInstructions);
@@ -5672,7 +5697,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// Mounted reader commands stay out of the direct inventory, but their skill
 			// capability still drives catalog/URI guidance: project them into the
 			// compact metadata map (inventory rendering stays driven by `toolNames`).
-			const mountedPromptToolNames = toolCommands ? toolCommandEntries(toolCommands).map(entry => entry.name) : [];
 			const promptTools = projectSystemPromptToolMetadata(
 				tools,
 				nativeTools && !inlineToolDescriptors
@@ -6714,10 +6738,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// they mount no tool commands. Images are inlined,
 			// and the provider boundary handles text-only advisor models.
 			toolCommands: undefined,
-			// Each slate binds its own predicate in `create`. The primary's active
-			// set, and the callback that mutates it, are not advisor state.
+			// Each slate binds its own predicate and registry in `create`. The primary's
+			// active set, the callback that mutates it, and its tools (whose wire names a
+			// description would give) are not advisor state.
 			isToolActive: undefined,
 			setActiveToolNames: undefined,
+			toolRegistry: undefined,
 		});
 		// Advisor rosters build synchronously; `task` is the one built-in that
 		// discovers asynchronously, so resolve its agents once up front.
@@ -6751,6 +6777,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// unavailable built-in (lsp with language servers off) is not advertised.
 				const activeToolNames = new Set<string>();
 				advisorSession.isToolActive = name => activeToolNames.has(name);
+				const advisorRegistry = new Map<string, Tool>();
+				advisorSession.toolRegistry = advisorRegistry;
 				// Cleanup the slate's tools register runs when the slate is released, and goes with it.
 				const releaseCallbacks = new Set<() => void>();
 				advisorSession.registerDisposeCallback = callback => {
@@ -6767,6 +6795,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						activeToolNames.delete(name);
 						continue;
 					}
+					advisorRegistry.set(name, tool);
 					// Wrapped like every registry tool: `ExtensionToolWrapper` is where the
 					// approval mode, per-tool `tools.approval.<tool>` policies and
 					// `autoApprove` are enforced. The advisor's loop and its Cursor exec
@@ -7858,9 +7887,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			settings,
 			primaryPromptCacheKey: model => session.getPromptCacheKeyForModel(model),
 			captureTools: () =>
-				(["manage_skill", "learn"] as const)
-					.map(name => session.getToolByName(name))
-					.filter((tool): tool is AgentTool => tool !== undefined),
+				AUTO_LEARN_TOOL_NAMES.map(name => session.getToolByName(name)).filter(
+					(tool): tool is AgentTool => tool !== undefined,
+				),
 			onPayload,
 			onResponse,
 			// A stopped capture spent requests nobody saw; say why it ended.

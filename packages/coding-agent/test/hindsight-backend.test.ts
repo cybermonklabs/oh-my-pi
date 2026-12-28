@@ -22,6 +22,10 @@ import {
 	cfgHindsightRetainMission,
 	cfgHindsightScoping,
 } from "@oh-my-pi/pi-coding-agent/hindsight/settings";
+import {
+	renderMemoryInstructions,
+	viewMemoryInstructions,
+} from "@oh-my-pi/pi-coding-agent/memory-backend/instructions";
 import { findDeliveredRecall } from "@oh-my-pi/pi-coding-agent/memory-backend/recall-entry";
 import { HindsightRetainQueue, type HindsightSessionState } from "@oh-my-pi/pi-coding-agent/hindsight/state";
 import type { AgentSession, AgentSessionEventListener } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -37,8 +41,10 @@ import {
 	gatewayModelsYml,
 	gatewaySessionOptions,
 	mockGatewayFetch,
+	textOf,
 	withoutCacheControl,
 } from "./helpers/anthropic-gateway";
+import { memoryBlock, namedBuiltinTools } from "./helpers/prompt-tool-names";
 
 interface FakeSessionDeps {
 	sessionId: string;
@@ -352,7 +358,11 @@ describe("hindsightBackend first-turn injection", () => {
 		state(session).mentalModelsSnippet = "<mental_models>\n# User Preferences\nprefers tabs\n</mental_models>";
 		state(session).lastRecallSnippet = "<memories>\nrecalled fact\n</memories>";
 
-		const prompt = await hindsightBackend.buildDeveloperInstructions("/tmp", "/tmp", settings, session as never);
+		// A prompt build renders them for the tools its request offers; the instructions name only those.
+		const prompt = renderMemoryInstructions(
+			await hindsightBackend.buildDeveloperInstructions("/tmp", "/tmp", settings, session as never),
+			{ toolRefs: { recall: "recall", retain: "retain" } },
+		);
 		expect(prompt).toContain("Use `recall` proactively");
 		expect(prompt).toContain("Use `retain` to record");
 		// The static instructions mention the tags too; match the injected block opener (tag + newline).
@@ -764,6 +774,129 @@ it("delivers a real Hindsight retry after new content without changing the answe
 		expect(continuesCachedPrompt(first, second)).toBe(true);
 		expect(withoutCacheControl(third.system)).toBe(withoutCacheControl(first.system));
 		expect(continuesCachedPrompt(second, third)).toBe(true);
+	} finally {
+		await session?.dispose();
+		authStorage.close();
+		gateway.restore();
+	}
+}, 30_000);
+
+it("tells the model to use only the memory tools the request offers", async () => {
+	using dir = TempDir.createSync("@hindsight-instruction-tools-");
+	await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+	vi.spyOn(HindsightApi.prototype, "recall").mockResolvedValue({ results: [] } as never);
+	const gateway = mockGatewayFetch(turn => answer(turn));
+	const authStorage = createInMemoryAuthStorage();
+	const sessions: AgentSession[] = [];
+	try {
+		const modelRegistry = new ModelRegistry(authStorage, dir.join("models.yml"));
+		const model = modelRegistry.find("anthropic", "claude-opus-5-5");
+		if (!model) throw new Error("Expected the gateway's prefix-bound model");
+		// Each session registers the memory tools; its requests offer none of them, then `recall`, then all three. A
+		// session keeps its bound prompt across a tool change, so each roster gets its own session.
+		const rosters = [["read"], ["read", "recall"], ["read", "recall", "retain", "reflect"]];
+		// What `/memory view` shows: the backend's block for the session's own tools, with no prompt build's list.
+		const viewed: string[][] = [];
+		for (const [index, toolNames] of rosters.entries()) {
+			const settings = hsSettings({
+				"compaction.enabled": false,
+				"hindsight.mentalModelsEnabled": false,
+				"hindsight.autoRetain": false,
+			});
+			const { session } = await createAgentSession({
+				...gatewaySessionOptions(dir),
+				sessionManager: SessionManager.create(dir.path(), dir.join(`sessions-${index}`)),
+				authStorage,
+				modelRegistry,
+				model,
+				settings,
+				toolNames,
+				contextFiles: [],
+				skills: [],
+			});
+			sessions.push(session);
+			await session.prompt("Say ok.");
+			const view = await viewMemoryInstructions(hindsightBackend, dir.path(), dir.path(), settings, session);
+			viewed.push(namedBuiltinTools(memoryBlock(view ?? "")));
+		}
+		const memoryTools = ["recall", "reflect", "retain"];
+		const offered = gateway.requests.map(request => (request.tools ?? []).map(tool => tool.name));
+		expect(offered.map(names => names.filter(name => memoryTools.includes(name)).sort())).toEqual([
+			[],
+			["recall"],
+			["recall", "reflect", "retain"],
+		]);
+		const expected = [[], ["recall"], ["recall", "retain", "reflect"]];
+		expect(gateway.requests.map(request => namedBuiltinTools(memoryBlock(textOf(request.system))))).toEqual(expected);
+		expect(viewed).toEqual(expected);
+	} finally {
+		for (const session of sessions) await session.dispose();
+		authStorage.close();
+		gateway.restore();
+	}
+}, 30_000);
+
+it("hands the advisor the memory the primary prompt carries, from one read of the session's state", async () => {
+	using dir = TempDir.createSync("@hindsight-advisor-snapshot-");
+	await Bun.write(dir.join("models.yml"), gatewayModelsYml());
+	vi.spyOn(HindsightApi.prototype, "recall").mockResolvedValue({ results: [] } as never);
+	const gateway = mockGatewayFetch(turn => answer(turn));
+	const authStorage = createInMemoryAuthStorage();
+	let session: AgentSession | undefined;
+	try {
+		const modelRegistry = new ModelRegistry(authStorage, dir.join("models.yml"));
+		const model = modelRegistry.find("anthropic", "claude-opus-5-5");
+		if (!model) throw new Error("Expected the gateway's prefix-bound model");
+		const settings = hsSettings({
+			"advisor.enabled": true,
+			"compaction.enabled": false,
+			"hindsight.mentalModelsEnabled": false,
+			"hindsight.autoRetain": false,
+		});
+		settings.setModelRole("advisor", `${model.provider}/${model.id}`);
+		const started = Promise.withResolvers<void>();
+		const realStart = hindsightBackend.start;
+		vi.spyOn(hindsightBackend, "start").mockImplementation(async options => {
+			await realStart.call(hindsightBackend, options);
+			started.resolve();
+		});
+		({ session } = await createAgentSession({
+			...gatewaySessionOptions(dir),
+			sessionManager: SessionManager.create(dir.path(), dir.join("sessions")),
+			authStorage,
+			modelRegistry,
+			model,
+			settings,
+			toolNames: ["read"],
+			contextFiles: [],
+			skills: [],
+		}));
+		await started.promise;
+		const hindsight = session.getHindsightSessionState();
+		if (!hindsight) throw new Error("Expected a Hindsight session state");
+		// The mental models change after every read, as a reload may publish new ones while a prompt builds.
+		let reads = 0;
+		const marker = () => `<mental_models>\nDecision marker ${reads}.\n</mental_models>`;
+		hindsight.mentalModelsSnippet = marker();
+		const build = hindsightBackend.buildDeveloperInstructions;
+		vi.spyOn(hindsightBackend, "buildDeveloperInstructions").mockImplementation(async (...args) => {
+			const instructions = await build.apply(hindsightBackend, args);
+			reads++;
+			hindsight.mentalModelsSnippet = marker();
+			return instructions;
+		});
+		await session.refreshBaseSystemPrompt();
+		const decision = (text: string) => /Decision marker \d+\./.exec(text)?.[0];
+		const primary = decision(session.agent.state.systemPrompt.join("\n"));
+		expect(primary).toBeDefined();
+		// A live advisor takes the block the build handed it at its next runtime build, as `/advisor` off and on makes.
+		expect([session.toggleAdvisorEnabled(), session.toggleAdvisorEnabled()]).toEqual([false, true]);
+		const advisor = session.getAdvisorAgent();
+		if (!advisor) throw new Error("Expected advisor agent to exist");
+		const context = /<memory-context>\n[\s\S]*?\n<\/memory-context>/.exec(
+			advisor.state.systemPrompt.join("\n\n"),
+		)?.[0];
+		expect(decision(context ?? "")).toBe(primary);
 	} finally {
 		await session?.dispose();
 		authStorage.close();

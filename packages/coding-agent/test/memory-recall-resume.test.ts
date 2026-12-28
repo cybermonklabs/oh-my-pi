@@ -97,6 +97,7 @@ function startProcess(
 			resolver: () => async () => undefined,
 		},
 		getToolCommandEntries: () => [],
+		getToolByName: () => undefined,
 		emitNotice: vi.fn(),
 		getHindsightSessionState: () => undefined,
 		subscribe: () => () => {},

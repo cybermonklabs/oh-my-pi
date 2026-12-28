@@ -343,6 +343,7 @@ function mnemopi(manager: SessionManager): MnemopiProcess {
 		modelRegistry: { getApiKeyForProvider: async () => undefined, resolver: () => async () => undefined },
 		getXdevToolEntries: () => [],
 		getHindsightSessionState: () => undefined,
+		getToolByName: () => undefined,
 		emitNotice: () => {},
 		subscribe: (listener: (event: AgentSessionEvent) => void) => {
 			listeners.add(listener);
