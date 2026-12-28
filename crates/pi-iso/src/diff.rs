@@ -270,9 +270,7 @@ fn parse_git_diff(blob: &[u8]) -> Vec<FileChange> {
 async fn walk_diff(lower: &Path, merged: &Path) -> IsoResult<Diff> {
 	let lower = lower.to_path_buf();
 	let merged = merged.to_path_buf();
-	tokio::task::spawn_blocking(move || walk_diff_blocking(&lower, &merged))
-		.await
-		.map_err(|err| IsoError::other(format!("walk_diff join: {err}")))?
+	crate::pool::run(move || walk_diff_blocking(&lower, &merged)).await?
 }
 
 fn walk_diff_blocking(lower: &Path, merged: &Path) -> IsoResult<Diff> {

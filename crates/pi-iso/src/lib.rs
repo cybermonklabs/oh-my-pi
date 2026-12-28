@@ -42,6 +42,7 @@ mod identity;
 mod linux_reflink;
 mod overlayfs;
 mod pipes;
+pub mod pool;
 mod projfs;
 mod rcopy;
 mod registration;

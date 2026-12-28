@@ -8,10 +8,10 @@
 //! - `iso_probe(kind?)` — backend availability, with an optional explicit kind
 //!   override; falls back to the native backend when omitted.
 //! - `iso_start(kind?, lower, merged, signal?, onNotice?)` / `iso_stop(kind?,
-//!   merged)` — sync syscalls run on Tokio's blocking pool so the JS side gets
-//!   a normal Promise. A start's `signal` ends its waits for a repository's
-//!   worktree registration lock, and `onNotice` hears what those waits say
-//!   ([`wait_hooks`]).
+//!   merged)` — sync syscalls run on pi-iso's fixed thread pool
+//!   ([`pi_iso::pool`]) so the JS side gets a normal Promise. A start's
+//!   `signal` ends its waits for a repository's worktree registration lock, and
+//!   `onNotice` hears what those waits say ([`wait_hooks`]).
 //! - `iso_diff(lower, merged)` — backend-agnostic diff capture; emits one
 //!   [`IsoFileChange`] per file. `diff` is `Some(unified)` for text files and
 //!   `None` for binary files — callers copy the bytes from `merged` directly if
@@ -165,13 +165,13 @@ pub fn iso_start<'e>(
 	let cancel = task::CancelToken::new(None, signal);
 	let hooks = wait_hooks(cancel.clone(), on_notice);
 	task::future(env, "iso.start", async move {
-		tokio::task::spawn_blocking(move || {
+		pi_iso::pool::run(move || {
 			pi_iso::with_wait_hooks(hooks, || {
 				pi_iso::backend(resolved).start(&lower_path, &merged_path)
 			})
 		})
 		.await
-		.map_err(|err| Error::from_reason(format!("iso_start join: {err}")))?
+		.map_err(to_napi_error)?
 		.map_err(to_napi_error)?;
 		match cancel.abort_reason() {
 			Some(reason) => Err(Error::from_reason(format!("Aborted: {reason:?}"))),
@@ -204,9 +204,9 @@ pub(crate) fn wait_hooks(
 pub async fn iso_stop(kind: Option<IsoBackendKind>, merged: String) -> Result<()> {
 	let resolved = kind.map_or_else(BackendKind::native, from_napi_kind);
 	let merged_path = std::path::PathBuf::from(merged);
-	tokio::task::spawn_blocking(move || pi_iso::backend(resolved).stop(&merged_path))
+	pi_iso::pool::run(move || pi_iso::backend(resolved).stop(&merged_path))
 		.await
-		.map_err(|err| Error::from_reason(format!("iso_stop join: {err}")))?
+		.map_err(to_napi_error)?
 		.map_err(to_napi_error)
 }
 
