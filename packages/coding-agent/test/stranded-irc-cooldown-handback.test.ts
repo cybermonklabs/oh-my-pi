@@ -212,6 +212,8 @@ describe("a finished subagent whose wake turn its route stops", () => {
 			untimed?: boolean;
 			first?: IrcMessage;
 			during?: (live: AgentSession) => unknown;
+			/** Runs before the peer's message wakes the turn. */
+			beforeWake?: (live: AgentSession) => void;
 			/** Keep the transcript in a file, for a reader to open it again. */
 			journal?: boolean;
 		} = {},
@@ -251,6 +253,7 @@ describe("a finished subagent whose wake turn its route stops", () => {
 		} else {
 			rows.registry.suppressSelector(SOL_ROUTE, cooldownEnd, "error: 429 rate limited");
 		}
+		options.beforeWake?.(live);
 		// The agent emits the wake turn's start to listeners while it streams.
 		let during: Promise<unknown> | undefined;
 		const unsubscribe = live.agent.subscribe(event => {
@@ -1995,6 +1998,45 @@ describe("a finished subagent whose wake turn its route stops", () => {
 		await live.waitForIdle();
 		expect(answers(requests, FIRST)).toBe(1);
 		expect([told("m1"), told("m2")]).toEqual([false, false]);
+		expect(bus.hasPendingDeliveries(AGENT_ID)).toBe(false);
+	});
+
+	it("holds nothing, and tells the sender, when the stopped run's own record of the waking message failed to append", async () => {
+		// If this regresses, the bus holds a message whose record the transcript lacks, which a process exit then loses.
+		const handback = vi.spyOn(bus, "holdUndelivered");
+		const sends = vi.spyOn(bus, "send");
+		let tried = false;
+		await strand({
+			journal: true,
+			cooldownMs: LONG_COOLDOWN_MS,
+			// The run's own record of its waking message fails to append.
+			beforeWake: live => {
+				const manager = live.sessionManager;
+				const append = manager.appendCustomMessageEntry.bind(manager);
+				vi.spyOn(manager, "appendCustomMessageEntry").mockImplementation((...args) => {
+					if (args[0] === "irc:incoming" && JSON.stringify(args[3]).includes(FIRST)) {
+						tried = true;
+						throw new Error("injected transcript write failure on the waking message's record");
+					}
+					return append(...args);
+				});
+			},
+		});
+		const took = () =>
+			handback.mock.calls.some(
+				([, messages, stop]) =>
+					Reflect.get(stop, "unsaved") === undefined && messages.some(message => message.id === "m1"),
+			);
+		const told = () =>
+			sends.mock.calls.some(
+				([message]) =>
+					message.from === AGENT_ID &&
+					message.to === PEER_ID &&
+					message.replyTo === "m1" &&
+					message.body.includes("could not keep the message"),
+			);
+		expect(await waitFor(() => took() || told(), 3_000)).toBe(true);
+		expect([tried, took(), told()]).toEqual([true, false, true]);
 		expect(bus.hasPendingDeliveries(AGENT_ID)).toBe(false);
 	});
 });
