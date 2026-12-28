@@ -1134,8 +1134,10 @@ describe("a worker proxy carries the addressed instance across the link", () => 
 	});
 
 	it("sentSince and recordReply carry the instance the bookkeeping is about", () => {
-		// If this regresses, `RemoteIrcBus.sentSince`/`recordReply` drop the instance, so on a worker a reply to one
-		// conversation of a name counts toward another, and a wake relay thinks it already answered when it did not.
+		// If this regresses, `RemoteIrcBus.sentSince`/`recordReply` drop the instance. `recordReply`'s instance keeps
+		// reply bookkeeping per conversation, so without it a reply on a worker to one conversation of a name counts
+		// toward another. `sentSince` stays only for workers older than this bus, which still ask it over RPC; the
+		// wake relay asks `repliesSince`.
 		const sentCalls: unknown[][] = [];
 		const replyCalls: unknown[][] = [];
 		const remote = {
