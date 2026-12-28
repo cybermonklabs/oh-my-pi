@@ -395,6 +395,111 @@ postgresTest(
 	SLOW,
 );
 
+/** An assistant reply that cost `total`, which the store's spend summary of its journal adds up. */
+function paidReply(text: string, total: number) {
+	const entry = assistant(text);
+	entry.usage.cost.total = total;
+	return entry;
+}
+
+/**
+ * What ends a sealed session's hold: a send that another session's landed write starts (`later`), or the send the
+ * close makes at once when PostgreSQL ended its transactions for idleness (`by the close`, the inline 25P03 send).
+ * Either sends the held transcript, or meets another writer's bytes at the path and drops the hold. Under `later`,
+ * every write of the close meets 25P03 before its first statement, its inline send included, so that send keeps
+ * the hold. A reader of the journal's spend (the subagent spend tracker) reads it again on each settlement: if this
+ * regresses, it reads once for nothing, or before the send that published the summary.
+ */
+for (const end of ["sent later", "dropped later", "sent by the close", "dropped by the close"] as const) {
+	postgresTest(
+		`a held transcript ${end} says once, after the hold ended, that its journal settled`,
+		async () => {
+			await using db = await openLeaseDb("postgres", POSTGRES!);
+			const fault = watchWrites(db);
+			const { storage, manager, file } = await seededManager(db, fault.wrap);
+			const seeded = await db.row(file);
+			if (!seeded) throw new Error(`Session was not stored: ${file}`);
+			manager.appendMessage(paidReply("first pass", 0.125));
+			await manager.flush();
+			const spend = async () => (await storage.readSpend!([file])).get(file);
+			expect(await spend()).toBe(0.125);
+			const byClose = end.endsWith("by the close");
+			const drops = end.startsWith("dropped");
+			// Another writer puts back the transcript as it was seeded: not this session's to replace.
+			const elsewhere = await db.open({ claims: false });
+			const replaceStored = async () => {
+				await elsewhere.writeTextAtomic(file, seeded.content);
+				await elsewhere.drain();
+			};
+			// Whether the manager held its transcript at each settlement it said of `file`.
+			const settled: boolean[] = [];
+			const off = SessionManager.onJournalSettled(path => {
+				if (path === file) settled.push(manager.holdsTranscript());
+			});
+			const chunks = storage.readChunks!;
+			let sendRead = false;
+			using _read = spyOn(storage, "readChunks").mockImplementation(async function* (
+				target: string,
+				fromByte?: number,
+				view?: "stored",
+				maxBytes?: number,
+			) {
+				if (view !== "stored") {
+					yield* chunks(target, fromByte);
+					return;
+				}
+				// The close holds the transcript and its own send reads the store: the stall that ended the close's
+				// transactions is over, and for a drop another writer's bytes are stored now.
+				if (byClose && target === file && !sendRead && manager.holdsTranscript()) {
+					sendRead = true;
+					fault.inject("none");
+					if (drops) await replaceStored();
+				}
+				yield* chunks(target, fromByte ?? 0, view, maxBytes);
+			} as typeof chunks);
+			using warn = spyOn(logger, "warn").mockImplementation(() => {});
+			try {
+				fault.inject(byClose ? "timeouts" : "refuse-before");
+				manager.appendMessage(paidReply(FINAL, 0.625));
+				manager.seal({ keepEntries: true });
+				if (end === "sent by the close") await manager.close();
+				else await expect(manager.close()).rejects.toThrow();
+				expect(sendRead).toBe(byClose);
+				if (!byClose) {
+					expect(manager.holdsTranscript()).toBe(true);
+					expect(settled).toEqual([]);
+					fault.inject("none");
+					expect(await spend()).toBe(0.125);
+					if (drops) await replaceStored();
+					const other = SessionManager.create(db.dir.path(), db.dir.join("other"), storage, {
+						suppressBreadcrumb: true,
+					});
+					other.appendMessage(assistant("a write on the same store"));
+					await other.close();
+				}
+				expect({
+					held: manager.holdsTranscript(),
+					stored: await messages(db, file),
+					dropped: droppedReasons(warn),
+					settled,
+				}).toEqual({
+					held: false,
+					stored: drops ? [SEED] : [SEED, "first pass", FINAL],
+					dropped: drops ? ["another writer changed the file"] : [],
+					settled: [false],
+				});
+				// A send publishes the spend summary of the body it sent: both replies.
+				if (!drops) expect(await spend()).toBe(0.75);
+			} finally {
+				off();
+				fault.inject("none");
+				manager.releaseRetainedEntries();
+			}
+		},
+		SLOW,
+	);
+}
+
 postgresTest(
 	"a held 25P03 transcript does not replace a write made under its shared lease before the hold",
 	async () => {
