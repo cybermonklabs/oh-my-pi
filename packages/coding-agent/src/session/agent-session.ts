@@ -11232,6 +11232,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#maintenance.clearPrefixToolCalls();
 		// The newest request's arm holds a copy of the messages; the warmer let go of its own at dispose's cancel.
 		this.#lastRequestArm = undefined;
+		// The records of the newest replies hold those replies, so they go with the transcript (the reset above):
+		// `#lastReply` outlives its run's end, as what a kept retry failure is ordered against, and
+		// `#lastAssistantReply` outlives a run that never reached its end.
+		this.#lastReply = undefined;
+		this.#lastAssistantReply = undefined;
 	}
 
 	/** Close this session's edit stores after the terminal dispose flush, on every dispose path. */
