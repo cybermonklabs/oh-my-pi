@@ -1,9 +1,9 @@
 /**
  * omp/sql-store-error (scripts/oxlint/rules/sql-store-error.mjs): an error authored with a `SqlSessionStorage:`
  * message is a StoreError, so `storeErrorFields` keeps its message. Real oxlint over
- * scripts/oxlint/fixtures/sql-store-error: each planted author in `bad` is found at its line, and `good`, whose
- * store errors are StoreErrors directly or through two levels of subclass and whose warnings are no errors, is
- * clean.
+ * scripts/oxlint/fixtures/sql-store-error: each planted author in `bad` is found at its line, and `good` is clean:
+ * its store errors are StoreErrors directly, through two levels of subclass or through an alias, its warnings are
+ * no errors, and the constructors it calls that build no error (`RegExp`, `URL`) are out of the rule.
  */
 import { describe, expect, it } from "bun:test";
 import { lintFixture } from "./oxlint";
@@ -31,10 +31,29 @@ describe("omp/sql-store-error", () => {
 			`omp/sql-store-error ${STORE}:35`,
 			`omp/sql-store-error ${STORE}:36`,
 			`omp/sql-store-error ${STORE}:37`,
+			// AggregateError, whose message is its second argument, through an alias with and without `new`;
+			// SuppressedError, whose message is its third; a subclass of AggregateError with no constructor of its own.
+			`omp/sql-store-error ${STORE}:38`,
+			`omp/sql-store-error ${STORE}:39`,
+			`omp/sql-store-error ${STORE}:40`,
+			`omp/sql-store-error ${STORE}:41`,
+			// Error without `new` through an alias of an alias, a binding destructured off globalThis, and a `let`
+			// assigned it after its declaration.
+			`omp/sql-store-error ${STORE}:42`,
+			`omp/sql-store-error ${STORE}:43`,
+			`omp/sql-store-error ${STORE}:44`,
+			// Error through `.call`, `.apply`, `.bind(...)(...)` and a comma expression; a message in a tagged template.
+			`omp/sql-store-error ${STORE}:45`,
+			`omp/sql-store-error ${STORE}:46`,
+			`omp/sql-store-error ${STORE}:47`,
+			`omp/sql-store-error ${STORE}:48`,
+			`omp/sql-store-error ${STORE}:49`,
+			// `super([], message)` in a subclass of AggregateError.
+			`omp/sql-store-error ${STORE}:64`,
 		]);
 	});
 
-	it("passes store errors that are StoreErrors directly or through subclasses, and warnings", async () => {
+	it("passes store errors that are StoreErrors, warnings, and constructors that build no error", async () => {
 		expect(await lintFixture("sql-store-error", "good")).toEqual([]);
 	});
 });
