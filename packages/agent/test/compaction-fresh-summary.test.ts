@@ -205,7 +205,7 @@ describe("fresh compaction summaries", () => {
 		expect(accepted.map(({ maxTokens }) => maxTokens)).toEqual([13_107]);
 	});
 
-	test("an overflow below the input floor splits the window on a message boundary", async () => {
+	test("a window below the input floor with too little output room splits on a message boundary unsent", async () => {
 		const model = getModel(40_000);
 		const { accepted, rejected } = rejectOverflow(40_000, model);
 		const previous = earlierFacts(245);
@@ -220,7 +220,7 @@ describe("fresh compaction summaries", () => {
 
 		expect(await generateSummary(messages, model, 16_384, "test-key", undefined, undefined, previous)).toBe("short");
 
-		expect(rejected()).toBe(1);
+		expect(rejected()).toBe(0);
 		expect(accepted).toHaveLength(2);
 		for (const { prompt } of accepted) expect(prompt).not.toContain("characters truncated");
 		accepted.forEach(({ prompt }, i) => expect(prompt).toContain(`END-OF-TURN-${i}`));

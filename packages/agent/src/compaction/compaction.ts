@@ -995,6 +995,10 @@ export async function generateSummary(
 ): Promise<string> {
 	const { limit, room: outputRoom } = regularSummaryOutput(model, reserveTokens, options);
 	let outputLimit = limit;
+	const contextWindow =
+		model.contextWindow && model.contextWindow > 0 ? model.contextWindow : DEFAULT_SUMMARY_INPUT_WINDOW;
+	// The call a retry replaces; a retry must ask for less.
+	let rejected: { error: unknown; promptTokens: number; maxTokens: number; ceiling: number } | undefined;
 
 	// Serialize conversation to text so model doesn't try to continue it
 	// Convert to LLM messages first (handles custom app messages when caller provides a transformer).
@@ -1036,7 +1040,32 @@ export async function generateSummary(
 			end--;
 		}
 	}
-	do {
+	/** Re-plans a rejected or too-large window smaller; false when it cannot shrink. */
+	function shrinkInput(
+		planned: { text: string; budget: { tokens: number; exact: boolean }; end: number },
+		budgetTokens: number,
+		carriedTokens: number,
+		canDropMessage: boolean,
+	): boolean {
+		// Halve what was actually SENT, not the budget it was planned against:
+		// the rejection proves the plan was fiction, so converging on the real
+		// cap must not spend a call per level of an imaginary ladder. The cheap
+		// fit path never counted this window, so pay for the exact size here —
+		// one tokenization is nothing against the provider round trip already lost.
+		const windowTokens = planned.budget.exact ? planned.budget.tokens : tokenizer.countTokens(planned.text, "strict");
+		const sent = Math.min(budgetTokens, windowTokens);
+		if (sent > minSummaryInputTokens(model)) {
+			inputBudget = carriedTokens + Math.max(minSummaryInputTokens(model), Math.floor(sent / 2));
+		} else if (canDropMessage && planned.end > start + 1) {
+			// Below the input floor, the retry drops at least the last whole message.
+			windowFloor = sent - 1;
+			inputBudget = carriedTokens + windowFloor;
+		} else {
+			return false;
+		}
+		return true;
+	}
+	for (;;) {
 		// Cancellation ends the fold: no window starts on an aborted signal.
 		if (signal?.aborted) throw new AIError.AbortError("Summarization aborted", { cause: signal.reason });
 		// The previous call's actual output is input to this one. Pack only
@@ -1046,54 +1075,65 @@ export async function generateSummary(
 			: "";
 		const carriedTokens = head ? tokenizer.countTokens(head, "strict") : 0;
 		const budgetTokens = Math.max(windowFloor, inputBudget - carriedTokens);
-		const { text, budget, end } = nextWindow(budgetTokens);
-		// The room that is left bounds the output, so prompt and output stay inside the window together.
+		const planned = nextWindow(budgetTokens);
+		const { text, budget, end } = planned;
 		const inputTokens = carriedTokens + Math.min(budget.tokens, budgetTokens);
-		const maxTokens = Math.min(outputLimit, Math.max(1_024, summaryUsableTokens(model) - inputTokens));
-		try {
-			carriedSummary = await summarizeConversationWindow(
-				head + (budget.fits ? text : clampConversationToBudget(text, budgetTokens, budget.tokens)),
-				model,
-				maxTokens,
-				apiKey,
-				signal,
-				customInstructions,
-				options,
+		const promptText = summaryPromptText(
+			head + (budget.fits ? text : clampConversationToBudget(text, budgetTokens, budget.tokens)),
+			customInstructions,
+			options,
+		);
+		const promptTokens = tokenizer.countTokens(`${SUMMARIZATION_SYSTEM_PROMPT}\n${promptText}`, "strict");
+		const retryCeiling = rejected ? rejected.ceiling - 1 : Number.POSITIVE_INFINITY;
+		// All output, thinking a provider adds on top included, stays inside the window; a remote endpoint has its own.
+		const ceiling = options?.remoteEndpoint
+			? retryCeiling
+			: Math.min(model.maxTokens || Number.POSITIVE_INFINITY, contextWindow - promptTokens, retryCeiling);
+		const most = Math.min(outputLimit, rejected?.maxTokens ?? Number.POSITIVE_INFINITY, retryCeiling);
+		const maxTokens = Math.min(most, ceiling, Math.max(1_024, summaryUsableTokens(model) - inputTokens));
+		// A remote endpoint adds no thinking, so its output is its maxTokens alone.
+		const notSmaller =
+			rejected !== undefined &&
+			(promptTokens + maxTokens >= rejected.promptTokens + rejected.maxTokens ||
+				(!options?.remoteEndpoint && promptTokens + ceiling >= rejected.promptTokens + rejected.ceiling));
+		// A retry no smaller than its rejected call, or too little room for a summary: shrink without a call.
+		if (notSmaller || maxTokens < Math.min(1_024, most)) {
+			if (shrinkInput(planned, budgetTokens, carriedTokens, true)) continue;
+			if (rejected && notSmaller) throw rejected.error;
+		}
+		if (ceiling < 1) {
+			throw AIError.attach(
+				new Error(
+					`Summarization prompt is too long: ${promptTokens} tokens leave no output room in the ${contextWindow}-token context window`,
+				),
+				AIError.create(AIError.Flag.ContextOverflow),
 			);
+		}
+		try {
+			const callModel =
+				ceiling < (model.maxTokens || Number.POSITIVE_INFINITY) ? { ...model, maxTokens: ceiling } : model;
+			carriedSummary = await summarizeConversationWindow(promptText, callModel, maxTokens, apiKey, signal, options);
 		} catch (error) {
 			// The catalog window can overstate what the provider actually accepts:
 			// `claude-sonnet-4-5` advertises 1M but is beta-gated to 200k on OAuth
 			// credentials (see `anthropic.ts` — the 1M beta is never advertised).
 			// Halve and re-plan rather than failing the whole compaction on a
 			// window size only the provider can tell us is wrong.
-			// Halve what was actually SENT, not the budget it was planned against:
-			// the rejection proves the plan was fiction, so converging on the real
-			// cap must not spend a call per level of an imaginary ladder. The cheap
-			// fit path never counted this window, so pay for the exact size here —
-			// one tokenization is nothing against the provider round trip already lost.
-			const sentTokens = budget.exact ? budget.tokens : tokenizer.countTokens(text, "strict");
-			const sent = Math.min(budgetTokens, sentTokens);
-			const inputCanShrink = sent > minSummaryInputTokens(model);
 			const outputCanShrink = maxTokens > outputRoom;
 			if (
 				!AIError.is(AIError.classify(error), AIError.Flag.ContextOverflow) ||
-				!(inputCanShrink || outputCanShrink || end > start + 1)
+				!(shrinkInput(planned, budgetTokens, carriedTokens, !outputCanShrink) || outputCanShrink)
 			) {
 				throw error;
 			}
-			if (inputCanShrink) {
-				inputBudget = carriedTokens + Math.max(minSummaryInputTokens(model), Math.floor(sent / 2));
-			} else if (!outputCanShrink) {
-				// Below the input floor, the retry drops at least the last whole message.
-				windowFloor = sent - 1;
-				inputBudget = carriedTokens + windowFloor;
-			}
 			outputLimit = outputRoom;
+			rejected = { error, promptTokens, maxTokens, ceiling };
 			continue;
 		}
+		rejected = undefined;
 		start = end;
-	} while (start < llmMessages.length);
-	return carriedSummary ?? "";
+		if (start >= llmMessages.length) return carriedSummary ?? "";
+	}
 }
 
 /** Summarizes `promptText` through the configured remote compaction endpoint. */
@@ -1166,16 +1206,12 @@ function completeSummaryPrompt(
 	);
 }
 
-/** One summarization call over a single conversation window. */
-async function summarizeConversationWindow(
+/** The user prompt of one summarization call over a single conversation window. */
+function summaryPromptText(
 	conversationText: string,
-	model: Model,
-	maxTokens: number,
-	apiKey: ApiKey,
-	signal: AbortSignal | undefined,
 	customInstructions: string | undefined,
 	options: SummaryOptions | undefined,
-): Promise<string> {
+): string {
 	let basePrompt = options?.promptOverride || SUMMARIZATION_PROMPT;
 	if (customInstructions) {
 		basePrompt = `${basePrompt}\n\nAdditional focus: ${customInstructions}`;
@@ -1184,7 +1220,18 @@ async function summarizeConversationWindow(
 	let promptText = `<conversation>\n${conversationText}\n</conversation>\n\n`;
 	promptText += formatAdditionalContext(options?.extraContext);
 	promptText += basePrompt;
+	return promptText;
+}
 
+/** One summarization call over a single conversation window. */
+async function summarizeConversationWindow(
+	promptText: string,
+	model: Model,
+	maxTokens: number,
+	apiKey: ApiKey,
+	signal: AbortSignal | undefined,
+	options: SummaryOptions | undefined,
+): Promise<string> {
 	if (options?.remoteEndpoint) {
 		return requestRemoteSummary(options.remoteEndpoint, promptText, model, maxTokens, apiKey, signal, options);
 	}
