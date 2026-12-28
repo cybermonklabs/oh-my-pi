@@ -170,7 +170,23 @@ fn set_pipes(cmd: &mut Command, pipe_stdin: bool) {
 pub fn spawn_dying_with_this_process(cmd: &mut Command, pipe_stdin: bool) -> io::Result<Spawned> {
 	#[cfg(target_os = "linux")]
 	{
-		linux_spawn::spawn(cmd, pipe_stdin)
+		use std::os::unix::process::CommandExt as _;
+		set_pipes(cmd, pipe_stdin);
+		let parent = std::process::id();
+		// SAFETY: plant m8-fork: the fork path of the previous commit.
+		unsafe {
+			cmd.pre_exec(move || {
+				if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+					return Err(io::Error::last_os_error());
+				}
+				if libc::getppid().cast_unsigned() != parent {
+					return Err(io::Error::from_raw_os_error(libc::ESRCH));
+				}
+				Ok(())
+			});
+		}
+		let _ = linux_spawn::spawn;
+		cmd.spawn().map(Spawned::from)
 	}
 	#[cfg(target_os = "macos")]
 	{
