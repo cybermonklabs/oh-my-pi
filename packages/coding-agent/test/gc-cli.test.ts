@@ -1989,14 +1989,31 @@ describe("runGcCommand cold-session archive", () => {
 
 	test("does not publish a partial restored journal when the copy a linkless filesystem falls back to fails", async () => {
 		// No hard links (EPERM), so the publish copies; the copy makes the live path, writes part of the
-		// transcript, and runs out of space.
-		const { link, copyFile } = { link: fs.link.bind(fs), copyFile: fs.copyFile.bind(fs) };
+		// transcript, and runs out of space. The fault is put on whichever way the copy writes the live path: an
+		// exclusive open and its writes, or `copyFile` with `COPYFILE_EXCL`.
+		const { link, open, copyFile } = {
+			link: fs.link.bind(fs),
+			open: fs.open.bind(fs),
+			copyFile: fs.copyFile.bind(fs),
+		};
 		await expectFailedRollbackPublishesNothing("rollback-copy", session => [
 			spyOn(fs, "link").mockImplementation(async (source, destination) => {
 				if (String(destination) === session) {
 					throw Object.assign(new Error("operation not permitted"), { code: "EPERM" });
 				}
 				await link(source, destination);
+			}),
+			spyOn(fs, "open").mockImplementation(async (file, flags, mode) => {
+				const handle = await open(file, flags, mode);
+				if (String(file) !== session || flags !== "wx") return handle;
+				const write = handle.write.bind(handle);
+				Object.defineProperty(handle, "write", {
+					value: async (buffer: Uint8Array, offset: number, length: number) => {
+						await write(buffer, offset, Math.min(length, 16));
+						throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
+					},
+				});
+				return handle;
 			}),
 			spyOn(fs, "copyFile").mockImplementation(async (source, destination, mode) => {
 				if (String(destination) === session) {

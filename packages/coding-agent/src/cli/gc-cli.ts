@@ -1504,9 +1504,17 @@ async function gzipSessionFile(source: string, destination: string): Promise<{ o
 	}
 }
 
-/** Undo one `gzipSessionFile`: put the transcript back and drop the archive copy. */
-async function restoreGzipSessionFile(source: string, destination: string): Promise<void> {
-	await inflateArchivedTranscript(source, destination);
+/**
+ * Undo one `gzipSessionFile`: put the transcript back and drop the archive copy. `sessionId` is the session whose
+ * lease the caller holds (`undefined` for a transcript without a session header): an archive replaced since it was
+ * written inflates to another session's transcript, which is not published, and the archive is then kept.
+ */
+async function restoreGzipSessionFile(
+	source: string,
+	destination: string,
+	sessionId: string | undefined,
+): Promise<void> {
+	await inflateArchivedTranscript(source, destination, sessionId);
 	await fs.unlink(source);
 }
 
@@ -1566,13 +1574,15 @@ async function archiveAlreadyHolds(source: string, destination: string): Promise
 /**
  * Move one session into the archive: the transcript compressed, then its
  * artifact tree. Returns the symlink target the transcript named, if any,
- * which is now a copy omp no longer uses.
+ * which is now a copy omp no longer uses. `sessionId` is the session whose
+ * lease the caller holds, the one a rollback may put back.
  *
  * A destination that already holds this very transcript is a move a killed
  * run did not finish, and is finished here rather than reported forever.
  */
 async function moveSessionWithArtifacts(
 	candidate: ArchiveCandidate,
+	sessionId: string | undefined,
 ): Promise<{ orphanedTarget?: string; brokenLinks: number }> {
 	const sourceSession = candidate.session.path;
 	const destSession = candidate.destinationPath;
@@ -1607,7 +1617,7 @@ async function moveSessionWithArtifacts(
 		for (const move of moved.reverse()) {
 			try {
 				if (move.compressed) {
-					await restoreGzipSessionFile(move.destination, move.source);
+					await restoreGzipSessionFile(move.destination, move.source, sessionId);
 				} else {
 					await movePath(move.destination, move.source);
 				}
@@ -1759,7 +1769,7 @@ async function runArchiveGc(
 		// a session under its writer and lose the turn it was about to append.
 		// The dry run takes the lease too, so `wouldArchive` counts what
 		// `--apply` would really take.
-		let tree: { leases: FileLockHandle[]; transcripts: Set<string> } | null = null;
+		let tree: SessionTreeLeases | null = null;
 		try {
 			tree = await tryAcquireSessionTreeLeases(
 				candidate.session.path,
@@ -1771,7 +1781,7 @@ async function runArchiveGc(
 			}
 			result.wouldArchive += 1;
 			if (!options.apply) continue;
-			const { orphanedTarget, brokenLinks } = await moveSessionWithArtifacts(candidate);
+			const { orphanedTarget, brokenLinks } = await moveSessionWithArtifacts(candidate, tree.sessionId);
 			result.archived += 1;
 			result.brokenLinks += brokenLinks;
 			if (orphanedTarget) result.orphanedTargets.push(orphanedTarget);
@@ -1811,6 +1821,14 @@ async function readArtifactSessionId(file: string): Promise<string | undefined> 
 	return readSessionHeaderId(file, LOCAL_SESSION_FILES);
 }
 
+/** The leases of a session's tree ({@link tryAcquireSessionTreeLeases}). */
+interface SessionTreeLeases {
+	leases: FileLockHandle[];
+	transcripts: Set<string>;
+	/** The session id the tree's own transcript names, whose lease is among `leases`; none without a header. */
+	sessionId: string | undefined;
+}
+
 /**
  * Leases of every transcript in a session: its own and those nested in its
  * artifact tree (subagent sessions, or any file a process can open with
@@ -1819,18 +1837,17 @@ async function readArtifactSessionId(file: string): Promise<string | undefined> 
  * not read as live. Null, with every lease taken so far released, when any of
  * them is live or cannot be probed (an unknown owner counts as live).
  */
-async function tryAcquireSessionTreeLeases(
-	transcript: string,
-	files: string[],
-): Promise<{ leases: FileLockHandle[]; transcripts: Set<string> } | null> {
+async function tryAcquireSessionTreeLeases(transcript: string, files: string[]): Promise<SessionTreeLeases | null> {
 	const leases: FileLockHandle[] = [];
 	const leasedIds = new Set<string>();
 	const transcripts = new Set<string>([transcript]);
+	let transcriptSessionId: string | undefined;
 	for (const file of files) {
 		let lease: FileLockHandle | null;
 		try {
 			const sessionId = await readArtifactSessionId(file);
 			if (sessionId === undefined) continue;
+			if (file === transcript) transcriptSessionId = sessionId;
 			transcripts.add(file);
 			if (leasedIds.has(sessionId)) continue;
 			lease = tryAcquireSessionLease(sessionId);
@@ -1845,7 +1862,7 @@ async function tryAcquireSessionTreeLeases(
 		}
 		leases.push(lease);
 	}
-	return { leases, transcripts };
+	return { leases, transcripts, sessionId: transcriptSessionId };
 }
 
 /**
@@ -1919,7 +1936,7 @@ async function runCompressGc(options: ResolvedGcOptions, archiveRoot: string): P
 			}
 		}
 		if (candidates.length === 0) continue;
-		let tree: { leases: FileLockHandle[]; transcripts: Set<string> } | null = null;
+		let tree: SessionTreeLeases | null = null;
 		try {
 			tree = await tryAcquireSessionTreeLeases(transcript, files);
 			if (tree === null) {
@@ -2020,7 +2037,7 @@ async function runStripGc(options: ResolvedGcOptions, archiveRoot: string): Prom
 			`${options.apply ? `${result.stripped}/${result.wouldStrip} stripped` : `${result.wouldStrip} to strip`}, ${formatBytes(result.bytes)}`,
 	};
 	await options.track.pool(`${verb} sessions`, transcripts, pool, async transcript => {
-		let tree: { leases: FileLockHandle[]; transcripts: Set<string> } | null = null;
+		let tree: SessionTreeLeases | null = null;
 		try {
 			if (!(await isIdleTranscript(transcript, idleBeforeMs))) return;
 			const files = await collectSessionFiles(transcript);

@@ -17,7 +17,7 @@
  * then artifact tree), which is also what the archive phase does in reverse,
  * so both hold `<agentDir>/gc.lock` while they do it.
  */
-import { constants as fsConstants } from "node:fs";
+import type { BigIntStats } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { pipeline } from "node:stream/promises";
@@ -187,8 +187,18 @@ export async function inflateArchivedBytes(file: string): Promise<Uint8Array> {
  * filesystems would otherwise rule out. The publish never replaces a file:
  * a transcript another process started at the path while this one inflated
  * (and holds the lease of) stays, and this rejects with `EEXIST`.
+ *
+ * `sessionId` is the session whose writer claim the caller holds while this publishes, and the inflated transcript's
+ * own header must name it (`undefined`: name none, for a transcript without a session header, which no claim
+ * covers). The claim was decided from what `source` held before this reads it again, so a `source` replaced in
+ * between inflates to another session's transcript: that is not published, and this rejects with nothing at
+ * `destination` and `source` left where it is.
  */
-export async function inflateArchivedTranscript(source: string, destination: string): Promise<number> {
+export async function inflateArchivedTranscript(
+	source: string,
+	destination: string,
+	sessionId: string | undefined,
+): Promise<number> {
 	await fs.mkdir(path.dirname(destination), { recursive: true });
 	const tempPath = sessionStagingPath(destination);
 	let size: number;
@@ -201,6 +211,17 @@ export async function inflateArchivedTranscript(source: string, destination: str
 		throw archiveReadError(source, error);
 	}
 	try {
+		// The header of the bytes about to be published, not of the archive read before: those are what lands.
+		const inflatedId = await readSessionHeaderId(tempPath, new FileSessionStorage());
+		if (inflatedId !== sessionId) {
+			const found = inflatedId === undefined ? "no session" : `session ${inflatedId}`;
+			const claimed = sessionId === undefined ? "no session" : `session ${sessionId}`;
+			throw new Error(
+				`Cannot restore "${source}": the transcript it inflates to names ${found}, but this restore holds the ` +
+					`writer claim of ${claimed}. The archive changed after that claim was taken from it, so nothing ` +
+					`was restored and the archive is kept.`,
+			);
+		}
 		await publishWithoutReplacing(tempPath, destination);
 	} finally {
 		await fs.rm(tempPath, { force: true });
@@ -209,40 +230,124 @@ export async function inflateArchivedTranscript(source: string, destination: str
 }
 
 /**
- * Put `file` at `destination` unless something is there already (`EEXIST`): a hard link, which the kernel refuses
- * over an existing name, or, on a filesystem without hard links, an exclusive copy. A copy that fails after it made
- * `destination` (a full disk) removes what it wrote, so a failed publish leaves no partial transcript at the real
- * path; one refused with `EEXIST` made nothing, and the file there is left alone.
+ * Put `file` at `destination` unless something is there already, and return the identity (device, inode, size and
+ * times) of the file this put there: a hard link, which the kernel refuses over an existing name, or, on a filesystem
+ * without hard links, an exclusive copy ({@link copyExclusive}). Rejects with `EEXIST` when `destination` already
+ * holds something, which is left alone.
  */
-async function publishWithoutReplacing(file: string, destination: string): Promise<void> {
+async function publishWithoutReplacing(file: string, destination: string): Promise<BigIntStats> {
 	try {
 		await fs.link(file, destination);
 	} catch (error) {
 		const code = error instanceof Error && "code" in error ? error.code : undefined;
 		if (code !== "EPERM" && code !== "ENOTSUP" && code !== "EOPNOTSUPP" && code !== "ENOSYS") throw error;
+		return await copyExclusive(file, destination);
+	}
+	// The link is `file` under a second name, so `file` has the published file's identity; `destination` may name
+	// another process's file by now.
+	return await fs.stat(file, { bigint: true });
+}
+
+/**
+ * Copy `file` to `destination` as a new file this makes there (`wx`: never over an existing name), and return the
+ * copy's identity. A copy that fails once it has made `destination` (a full disk) removes it, so no partial file is
+ * left at the real path, but only while the name still holds the file it made (the same device and inode): another
+ * process may have put its own file there since, and that one stays. A copy that fails before it made `destination`
+ * (`file` cannot be opened, or the name is taken) made nothing, and removes nothing.
+ */
+async function copyExclusive(file: string, destination: string): Promise<BigIntStats> {
+	const source = await fs.open(file, "r");
+	try {
+		const mode = (await source.stat()).mode & 0o7777;
+		const target = await fs.open(destination, "wx", mode);
+		let made: BigIntStats | undefined;
 		try {
-			await fs.copyFile(file, destination, fsConstants.COPYFILE_EXCL);
-		} catch (copyError) {
-			if (!isEexist(copyError)) await fs.rm(destination, { force: true });
-			throw copyError;
+			made = await target.stat({ bigint: true });
+			const chunk = Buffer.allocUnsafe(64 * 1024);
+			for (;;) {
+				const { bytesRead } = await source.read(chunk, 0, chunk.byteLength, null);
+				if (bytesRead === 0) break;
+				let written = 0;
+				while (written < bytesRead) {
+					written += (await target.write(chunk, written, bytesRead - written)).bytesWritten;
+				}
+			}
+			// `open` applies the umask; the copy keeps the mode of what it copies, as `copyFile` does.
+			await target.chmod(mode);
+			const published = await target.stat({ bigint: true });
+			await target.close();
+			return published;
+		} catch (error) {
+			await target.close().catch(() => undefined);
+			if (made) {
+				const now = await fs.lstat(destination, { bigint: true }).catch(() => undefined);
+				if (now?.dev === made.dev && now.ino === made.ino) await fs.unlink(destination).catch(() => undefined);
+			}
+			throw error;
 		}
+	} finally {
+		await source.close();
+	}
+}
+
+/**
+ * The writer claims an artifact-tree restore takes for the transcripts in the tree (a subagent's, or any file with a
+ * session header), one per session and held until the tree is done, and the transcripts it did not bring back because
+ * it could not take their session's claim. The restored session's own claim is the caller's, and it covers a
+ * transcript of that session in the tree too.
+ */
+class ArtifactClaims {
+	readonly refused: string[] = [];
+	readonly #sessionId: string;
+	readonly #releases = new Map<string, () => void>();
+
+	constructor(sessionId: string) {
+		this.#sessionId = sessionId;
+	}
+
+	/**
+	 * Take the writer claim of `sessionId` to publish its transcript at `destination`. False, with the refusal
+	 * recorded, when it cannot be taken.
+	 */
+	take(sessionId: string, destination: string): boolean {
+		if (sessionId === this.#sessionId || this.#releases.has(sessionId)) return true;
+		const release = new FileSessionStorage().claimSession(sessionId, destination, { writer: true });
+		const unleased = release ? unleasedClaimError(release) : undefined;
+		if (release && !unleased) {
+			this.#releases.set(sessionId, release);
+			return true;
+		}
+		release?.();
+		this.refused.push(`${destination} (session ${sessionId}${unleased ? `: ${unleased.message}` : ""})`);
+		return false;
+	}
+
+	release(): void {
+		for (const release of this.#releases.values()) release();
+		this.#releases.clear();
 	}
 }
 
 /**
  * Copy one entry out of the archive, resolving symlinks into real files.
  *
- * Each file lands on a temp beside its destination and is renamed into place,
- * so a killed restore never leaves a partial file at a real path — if it did,
- * the retry below would take that partial for a finished one, skip it, and
- * then drop the archive's complete copy.
+ * Each file lands on a temp beside its destination and is published from
+ * there the way the transcript is ({@link publishWithoutReplacing}), so a
+ * killed restore never leaves a partial file at a real path — if it did, the
+ * retry below would take that partial for a finished one, skip it, and then
+ * drop the archive's complete copy — and a file another process puts at the
+ * name after the check below stays.
  *
  * An entry the live tree already holds is left alone: when a restore is
  * finishing an interrupted attempt the live side is the newer one. A live
  * entry of a different kind (a directory where the archive holds a file) is
  * not something a restore may resolve, so it is reported instead.
+ *
+ * A transcript is published only under its session's writer claim
+ * ({@link ArtifactClaims}): one whose session another process holds is that
+ * process's to write, so it is left in the archive and recorded as refused.
  */
-async function copyEntryDereferenced(source: string, destination: string): Promise<void> {
+async function copyEntryDereferenced(source: string, destination: string, claims: ArtifactClaims): Promise<void> {
 	const stat = await fs.stat(source).catch(error => {
 		// A link whose target is gone: nothing to carry, nothing to lose.
 		if (isEnoent(error)) return undefined;
@@ -259,7 +364,7 @@ async function copyEntryDereferenced(source: string, destination: string): Promi
 		// would otherwise come back readable to more than it was.
 		await fs.chmod(destination, stat.mode & 0o7777);
 		for (const entry of await fs.readdir(source)) {
-			await copyEntryDereferenced(path.join(source, entry), path.join(destination, entry));
+			await copyEntryDereferenced(path.join(source, entry), path.join(destination, entry), claims);
 		}
 		return;
 	}
@@ -273,18 +378,41 @@ async function copyEntryDereferenced(source: string, destination: string): Promi
 	const tempPath = sessionStagingPath(destination);
 	try {
 		await fs.copyFile(source, tempPath);
-		await fs.rename(tempPath, destination);
-	} catch (error) {
+		// The session the staged bytes name, since those are the bytes published.
+		const sessionId = await readSessionHeaderId(tempPath, new FileSessionStorage());
+		if (sessionId !== undefined && !claims.take(sessionId, destination)) return;
+		try {
+			await publishWithoutReplacing(tempPath, destination);
+		} catch (error) {
+			// A file put at the name since the check above stays; a directory there is reported, as above.
+			if (!isEexist(error) || (await fs.lstat(destination)).isDirectory()) throw error;
+		}
+	} finally {
 		await fs.rm(tempPath, { force: true });
-		throw error;
 	}
 }
 
-/** Bring an archived artifact tree home, then drop the archive's copy. */
-async function copyTreeDereferenced(source: string, destination: string): Promise<void> {
+/**
+ * Bring an archived artifact tree home, then drop the archive's copy. `sessionId` is the restored session's, whose
+ * writer claim the caller holds; a transcript of any other session in the tree is published under a claim of its own
+ * ({@link ArtifactClaims}). When one of those claims is refused, that transcript stays in the archive, the archive
+ * keeps the whole tree, and this rejects naming it: a restore after that session is closed finishes the tree.
+ */
+async function copyTreeDereferenced(source: string, destination: string, sessionId: string): Promise<void> {
 	await fs.mkdir(path.dirname(destination), { recursive: true });
-	await copyEntryDereferenced(source, destination);
-	await fs.rm(source, { recursive: true, force: true });
+	const claims = new ArtifactClaims(sessionId);
+	try {
+		await copyEntryDereferenced(source, destination, claims);
+		if (claims.refused.length > 0) {
+			throw new Error(
+				`the transcripts of sessions another omp process holds stay in the archive, with the rest of the tree: ` +
+					`${claims.refused.join("; ")}. Close those sessions, then restore again.`,
+			);
+		}
+		await fs.rm(source, { recursive: true, force: true });
+	} finally {
+		claims.release();
+	}
 }
 
 /**
@@ -401,12 +529,17 @@ export async function restoreIdentity(archiveFile: string, sessionPath: string):
  * is published and the archive dropped under the same lease the refusal checks. Nothing is touched unless the claim
  * is this process's own: a claim the store refuses because another live process holds the session ends the restore
  * ({@link SessionHeldElsewhereError}), since that process writes the live transcript and its artifacts, and a
- * claim counted held without its lease ends it with the reason ({@link unleasedClaimError}).
+ * claim counted held without its lease ends it with the reason ({@link unleasedClaimError}). `publish` is given the
+ * claimed session's id, which is the session it may publish.
  *
  * A restore whose session cannot be decided ends too, with nothing published and the archive left where it is
  * (see {@link restoreIdentity}).
  */
-async function underRestoreLease<T>(archiveFile: string, sessionPath: string, publish: () => Promise<T>): Promise<T> {
+async function underRestoreLease<T>(
+	archiveFile: string,
+	sessionPath: string,
+	publish: (sessionId: string) => Promise<T>,
+): Promise<T> {
 	const sessionId = await restoreIdentity(archiveFile, sessionPath);
 	if (sessionId instanceof Error) throw sessionId;
 	const release = new FileSessionStorage().claimSession(sessionId, sessionPath, { writer: true });
@@ -420,7 +553,7 @@ async function underRestoreLease<T>(archiveFile: string, sessionPath: string, pu
 	try {
 		const refusal = unleasedClaimError(release);
 		if (refusal) throw refusal;
-		return await publish();
+		return await publish(sessionId);
 	} finally {
 		release();
 	}
@@ -445,13 +578,13 @@ export async function restoreArchivedSessionLocked(archiveFile: string, agentDir
 	// The whole publication runs under the session's own writer claim: a restore moves the transcript to its live
 	// path and drops the archive copy, so a lease this process cannot take refuses before any of that, and one it
 	// holds is not given up between the publication and the removal.
-	return await underRestoreLease(archiveFile, sessionPath, async () => {
+	return await underRestoreLease(archiveFile, sessionPath, async sessionId => {
 		const archiveArtifacts = archiveFile.slice(0, -ARCHIVED_SESSION_SUFFIX.length);
 		const liveArtifacts = sessionPath.slice(0, -SESSION_SUFFIX.length);
 		let bytes: number | undefined;
 		if (!(await pathExists(sessionPath))) {
 			try {
-				bytes = await inflateArchivedTranscript(archiveFile, sessionPath);
+				bytes = await inflateArchivedTranscript(archiveFile, sessionPath, sessionId);
 			} catch (error) {
 				// A transcript appeared at the path while this one inflated (another process started a session there):
 				// it is judged below as one already live, and never replaced.
@@ -475,7 +608,7 @@ export async function restoreArchivedSessionLocked(archiveFile: string, agentDir
 		let artifactsRestored = !hasArtifacts && (await pathExists(liveArtifacts));
 		if (hasArtifacts) {
 			try {
-				await copyTreeDereferenced(archiveArtifacts, liveArtifacts);
+				await copyTreeDereferenced(archiveArtifacts, liveArtifacts, sessionId);
 				artifactsRestored = true;
 			} catch (error) {
 				notRestored.push(
