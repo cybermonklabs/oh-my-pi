@@ -3448,15 +3448,18 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 		this.acquireSessionClaim = async (sessionId, file, options) => {
 			const free = takeSqlWriterSlot(writers, sessionId, file, options);
 			if (!free) return null;
-			const claim = await backend.acquire(sessionId, file, options ?? {}, settle).catch((err: unknown) => {
+			const acquired = await backend.acquire(sessionId, file, options ?? {}, settle).catch((err: unknown) => {
 				free();
 				throw err;
 			});
-			if (!claim) {
+			if (!acquired) {
 				free();
 				return null;
 			}
-			return claimRelease(claim, sessionId, withWriterSlot(free, releaser(claim, file, options?.onLost)));
+			const release = withWriterSlot(free, releaser(acquired.claim, file, options?.onLost));
+			// A claim whose statement failed holds no lease row, on every engine: a resume under it is refused.
+			if (acquired.unleased) return markUnleasedClaim(release, sessionId, acquired.unleased.cause);
+			return claimRelease(acquired.claim, sessionId, release);
 		};
 		this.sessionClaimLost = sessionId => backend.claimLost(sessionId);
 		this.sessionClaimHolder = sessionId => backend.claimHolder(sessionId);
@@ -3910,6 +3913,18 @@ interface SqliteLock {
 	readonly unleased?: { readonly cause: unknown };
 }
 
+/**
+ * What {@link SqlSessionStorageBackend.acquire} answers when the store may write under the claim: the claim, and,
+ * when its claim statement failed rather than answered (the database refused the lease row, or could not be
+ * reached), that failure. Such a claim counts as held, so a new session is never moved off its file, but it holds no
+ * lease and guards nothing: the release a store gives for it is recorded with the failure (`markUnleasedClaim`), so a
+ * resume refuses to go on under it.
+ */
+interface AcquiredLeaseClaim {
+	readonly claim: LeaseClaim;
+	readonly unleased?: { readonly cause: unknown };
+}
+
 /** SQLite claims' OS locks by database file and session id, shared by every store of this process. */
 const sqliteLocks = new Map<string, SqliteLock>();
 
@@ -4305,16 +4320,19 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * `waitMs`: while another process writes, PostgreSQL retries the busy
 	 * advisory lock without queuing; a claim behind a lock is refused once
 	 * its bound has passed. A claim statement that fails for another reason (the
-	 * database is unreachable) counts as held, as a file claim that cannot be
-	 * probed does: it never refuses a session, and the first write under it
-	 * runs the statement again.
+	 * database refuses the lease row, or cannot be reached), on any engine,
+	 * answers the claim with that failure ({@link AcquiredLeaseClaim}): it counts
+	 * as held, so a new session is never moved off its file, but it holds no
+	 * lease, so the release the store gives for it is marked unleased and a
+	 * resume under it is refused (`unleasedClaimError`), as a file claim that
+	 * cannot be probed is. The first write under it runs the statement again.
 	 */
 	async acquire(
 		sessionId: string,
 		file: string,
 		options: SessionAcquireOptions,
 		settle: (paths: readonly string[]) => Promise<void>,
-	): Promise<LeaseClaim | null> {
+	): Promise<AcquiredLeaseClaim | null> {
 		const started = performance.now();
 		const deadline = started + (options.waitMs ?? 0);
 		const lockDeadline =
@@ -4331,10 +4349,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				continue;
 			}
 			try {
-				if (await this.#ensureClaimed(claim)) return claim;
+				if (await this.#ensureClaimed(claim)) return { claim };
 			} catch (err) {
 				logger.debug("SqlSessionStorage could not claim a session", { sessionId, error: toError(err).message });
-				return claim;
+				return { claim, unleased: { cause: err } };
 			}
 			// Refused: drop this registration; a later claim starts a statement of its own.
 			// A claim another caller of this store still shares stays lost until they release it.

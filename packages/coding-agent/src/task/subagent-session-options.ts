@@ -465,6 +465,11 @@ async function buildSubagentSessionSteps(
 			// journal the revive abandoned stays open for a second process. `createAgentSession` adopts this claim
 			// (its own `claimForWriting` is then a no-op), and `buildSubagentSession` gives it back for a build that
 			// fails at any step from here on.
+			//
+			// The claim is first taken as an open's is (`claimOpenedSession`), which waits for the store's answer: a
+			// SQL store's claim statement runs in the background of a plain claim, so only the answer shows a statement
+			// that failed (a read-only database, a lease row the database refuses), and that claim holds no lease.
+			await sessionManager.claimOpenedSession();
 			progress.releaseClaim = sessionManager.claimForWriting();
 		}
 		// A revive of a record that holds a spawn spec (the warm revive too) writes its file header's workspace roots

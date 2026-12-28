@@ -1,0 +1,234 @@
+/**
+ * A resume on PostgreSQL or MySQL session storage whose claim statement fails, rather than answers, holds no lease,
+ * so it is refused, as a resume whose file or SQLite lock cannot be probed is: `SessionLeaseUnavailableError`, with
+ * the database's error as the reason, the stored transcript unchanged, and no lease row. Before, the store caught the
+ * failure and handed back the pending claim, and every entry point adopted the session with no lease.
+ *
+ * Each engine gets a fault the statement meets: PostgreSQL a database whose default is `default_transaction_read_only
+ * = on` with table creation off (every write is refused, also the lease row), MySQL a CHECK constraint that refuses
+ * the lease row of the resumed session's id only. Each fault is shown to be real first (an insert meets it), and each
+ * entry point has a control on the same server without the fault, which resumes the session under one lease row.
+ *
+ * Entry points: the CLI's resume (`createSessionManager` with `--resume <file>`, as `omp --resume` runs it), RPC
+ * `switch_session` (`setSessionFile` with a claim, as `AgentSession.switchSession` calls it), and the `/resume`
+ * picker (`InteractiveMode.handleResumeSession`). A cold subagent revive has its rows beside the revive cases
+ * (`test/task/subagent-revive-failed-claim-statement.test.ts`).
+ */
+import { afterEach, beforeAll, describe, expect, it, setDefaultTimeout, vi } from "bun:test";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import * as core from "@oh-my-pi/pi-agent-core";
+import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { createSessionManager } from "@oh-my-pi/pi-coding-agent/main";
+import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import {
+	defaultSessionStorage,
+	SessionLeaseUnavailableError,
+	setDefaultSessionStorage,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { SQL } from "bun";
+import { type FaultKind, faultyDatabase } from "./sql-failed-claim-statement-fixture";
+import { transcript } from "./sql-session-lease-fixture";
+
+setDefaultTimeout(120_000);
+
+const SERVERS: Array<{ kind: FaultKind; url: string | undefined }> = [
+	{ kind: "postgres", url: process.env.OMP_TEST_SQL_POSTGRES_URL },
+	{ kind: "mysql", url: process.env.OMP_TEST_SQL_MYSQL_URL },
+];
+
+const storageBefore = defaultSessionStorage();
+const cleanups: Array<() => Promise<void> | void> = [];
+
+beforeAll(async () => {
+	await initTheme();
+});
+
+afterEach(async () => {
+	vi.restoreAllMocks();
+	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+	setDefaultSessionStorage(storageBefore);
+	resetSettingsForTest();
+});
+
+/** A scratch directory with a stored session `id` at `file` under `sessions/`, recorded as started there. */
+function scratch() {
+	const dir = TempDir.createSync("@omp-sql-failed-claim-");
+	cleanups.push(() => dir.remove());
+	const sessionsDir = dir.join("sessions");
+	fs.mkdirSync(sessionsDir, { recursive: true });
+	const id = Bun.randomUUIDv7();
+	const file = path.join(sessionsDir, `2026-11-17T00-00-00-000Z_${id}.jsonl`);
+	return { dir, sessionsDir, id, file, body: transcript(id, "stored", dir.path()) };
+}
+
+/** The store under test, on the database `db`, as the default storage the entry points open sessions in. */
+async function openStore(kind: FaultKind, dsn: string): Promise<SqlSessionStorage> {
+	const client = new SQL(dsn);
+	const storage = await SqlSessionStorage.create({
+		client,
+		claims: true,
+		createTable: kind === "postgres" ? false : undefined,
+	});
+	cleanups.push(async () => {
+		await storage.releaseHeldClaims?.();
+		await storage.drain().catch(() => undefined);
+		await client.end();
+	});
+	await storage.refresh();
+	setDefaultSessionStorage(storage);
+	return storage;
+}
+
+for (const { kind, url } of SERVERS) {
+	describe.skipIf(!url)(`a resume whose ${kind} claim statement fails`, () => {
+		/** The database with the session stored, the fault on or off, and the store under test. */
+		async function setUp(fault: boolean) {
+			const s = scratch();
+			const db = await faultyDatabase(kind, url ?? "");
+			cleanups.push(() => db[Symbol.asyncDispose]());
+			await db.seed(s.file, s.body);
+			if (fault) await db.deny(s.id);
+			const storage = await openStore(kind, db.dsn);
+			return { ...s, db, storage };
+		}
+
+		/** What a refusal leaves: the error, the lease rows of the session and whether its transcript is unchanged. */
+		async function aftermath(fx: Awaited<ReturnType<typeof setUp>>, error: unknown) {
+			return {
+				refused: error instanceof SessionLeaseUnavailableError,
+				reason: error instanceof Error && fx.db.fault.test(error.message),
+				leaseRows: await fx.db.leaseRows(fx.id),
+				unchanged: (await fx.db.read(fx.file)) === fx.body,
+			};
+		}
+
+		it("CLI resume (--resume <file>): refused with the database's error, no lease row, nothing written", async () => {
+			const fx = await setUp(true);
+			let error: unknown;
+			try {
+				const manager = await createSessionManager(
+					parseArgs(["--resume", fx.file, "--session-dir", fx.sessionsDir]),
+					fx.dir.path(),
+					Settings.isolated(),
+				);
+				if (manager) cleanups.push(() => manager.close());
+			} catch (caught) {
+				error = caught;
+			}
+			expect(await aftermath(fx, error)).toEqual({ refused: true, reason: true, leaseRows: 0, unchanged: true });
+		});
+
+		it("control: CLI resume on the same server without the fault resumes the session under one lease row", async () => {
+			const fx = await setUp(false);
+			const manager = await createSessionManager(
+				parseArgs(["--resume", fx.file, "--session-dir", fx.sessionsDir]),
+				fx.dir.path(),
+				Settings.isolated(),
+			);
+			if (manager) cleanups.push(() => manager.close());
+			expect({ id: manager?.getSessionId(), leaseRows: await fx.db.leaseRows(fx.id) }).toEqual({
+				id: fx.id,
+				leaseRows: 1,
+			});
+		});
+
+		it("RPC switch_session (setSessionFile with a claim): refused, the session it had kept, no lease row", async () => {
+			const fx = await setUp(true);
+			const manager = SessionManager.create(fx.dir.path(), fx.dir.join("scratch"), fx.storage);
+			cleanups.push(() => manager.close());
+			const before = manager.getSessionId();
+			let error: unknown;
+			try {
+				await manager.setSessionFile(fx.file, { claim: {} });
+			} catch (caught) {
+				error = caught;
+			}
+			expect({ ...(await aftermath(fx, error)), kept: manager.getSessionId() === before }).toEqual({
+				refused: true,
+				reason: true,
+				leaseRows: 0,
+				unchanged: true,
+				kept: true,
+			});
+		});
+
+		it("control: RPC switch_session on the same server without the fault adopts the session under one lease row", async () => {
+			const fx = await setUp(false);
+			const manager = SessionManager.create(fx.dir.path(), fx.dir.join("scratch"), fx.storage);
+			cleanups.push(() => manager.close());
+			await manager.setSessionFile(fx.file, { claim: {} });
+			expect({ id: manager.getSessionId(), leaseRows: await fx.db.leaseRows(fx.id) }).toEqual({
+				id: fx.id,
+				leaseRows: 1,
+			});
+		});
+
+		/** An interactive mode on a new session in `fx.dir/scratch`, and what its `/resume` pick of `fx.file` did. */
+		async function pick(fx: Awaited<ReturnType<typeof setUp>>) {
+			await Settings.init({ inMemory: true, cwd: fx.dir.path() });
+			const settings = Settings.isolated({ "compaction.enabled": false });
+			const authStorage = await AuthStorage.create(fx.dir.join("testauth.db"));
+			cleanups.push(() => authStorage.close());
+			const modelRegistry = new ModelRegistry(authStorage);
+			const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
+			if (!model) throw new Error("Expected claude-sonnet-4-5 to exist in registry");
+			const session = new AgentSession({
+				agent: new core.Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
+				sessionManager: SessionManager.create(fx.dir.path(), fx.dir.join("scratch"), fx.storage),
+				settings,
+				modelRegistry,
+				toolRegistry: new Map(),
+				rebuildSystemPrompt: async () => ({ systemPrompt: ["Test"] }),
+			});
+			cleanups.push(() => session.dispose().catch(() => undefined));
+			const mode = new InteractiveMode(session, "test");
+			vi.spyOn(mode, "addMessageToChat").mockReturnValue([]);
+			vi.spyOn(mode, "ensureLoadingAnimation").mockImplementation(() => {});
+			vi.spyOn(mode.settings, "flush").mockResolvedValue(undefined);
+			mode.ui.requestRender = vi.fn();
+			const shown = vi.spyOn(mode, "showError");
+			let error: unknown;
+			try {
+				await mode.handleResumeSession(fx.file, { followContinuation: true });
+			} catch (caught) {
+				error = caught;
+			}
+			return { session, error, shown: shown.mock.calls.map(([message]) => String(message)) };
+		}
+
+		it("/resume picker: refused with the database's error shown, the session it had kept, no lease row", async () => {
+			const fx = await setUp(true);
+			const { session, error, shown } = await pick(fx);
+			const refusal = shown.find(message =>
+				message.includes("cannot be resumed: its ownership lease cannot be taken"),
+			);
+			expect({
+				refused: error instanceof SessionLeaseUnavailableError || refusal !== undefined,
+				reason: fx.db.fault.test(refusal ?? (error instanceof Error ? error.message : "")),
+				adopted: session.sessionManager.getSessionId() === fx.id,
+				leaseRows: await fx.db.leaseRows(fx.id),
+				unchanged: (await fx.db.read(fx.file)) === fx.body,
+			}).toEqual({ refused: true, reason: true, adopted: false, leaseRows: 0, unchanged: true });
+		});
+
+		it("control: /resume picker on the same server without the fault adopts the session under one lease row", async () => {
+			const fx = await setUp(false);
+			const { session, error, shown } = await pick(fx);
+			expect({
+				error: error === undefined ? undefined : String(error),
+				shown,
+				adopted: session.sessionManager.getSessionId() === fx.id,
+				leaseRows: await fx.db.leaseRows(fx.id),
+			}).toEqual({ error: undefined, shown: [], adopted: true, leaseRows: 1 });
+		});
+	});
+}

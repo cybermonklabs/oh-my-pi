@@ -6824,7 +6824,8 @@ export class SessionManager {
 	 * its file are written to it first; when that load fails, the switch
 	 * rejects with the failure and changes nothing. With `claim`, a session
 	 * whose claim the store could take only without its ownership lease (see
-	 * {@link unleasedClaimError}; file storage and SQLite) is refused before
+	 * {@link unleasedClaimError}; file storage and SQLite whose lock cannot be
+	 * probed, and SQL storage whose claim statement failed) is refused before
 	 * the switch gives up the session it has or loads anything: it rejects
 	 * with {@link SessionLeaseUnavailableError}. File storage takes its writer
 	 * claim before the load too; a session another process holds there loads
