@@ -710,6 +710,15 @@ async function probe(root: string, port: number, row: ProbeRow): Promise<Omit<Pr
 	return { output, readings, finalMarkers };
 }
 
+/**
+ * The subagents a row added between its first and its last reading, which its per-subagent figures divide by: every
+ * batch after the first. Without spawns (`OMP_TEST_FINISHED_SUBAGENT_SPAWN=0`) no reading counts any subagent, and the
+ * figures divide by the sizes of those batches.
+ */
+function addedBetween(first: Reading, last: Reading): number {
+	return SPAWN ? last.subagents - first.subagents : BATCHES.slice(1).reduce((sum, size) => sum + size, 0);
+}
+
 /** `RssAnon` growth per added subagent between two readings, or UNKNOWN when either reading has none. */
 function rssAnonPerSubagent(first: Reading, last: Reading, added: number): string {
 	return first.rssAnon === null || last.rssAnon === null
@@ -731,7 +740,8 @@ it.skipIf(!runsRows("conversation"))(
 			extensions: false,
 		});
 		const [first, last] = [readings[0]!, readings[readings.length - 1]!];
-		const added = BATCHES[BATCHES.length - 1]!;
+		const added = addedBetween(first, last);
+		const lastBatch = BATCHES[BATCHES.length - 1]!;
 		const perSubagent = (last.heapSize - first.heapSize) / added;
 		const rssPerSubagent = (last.rss - first.rss) / added;
 		const total = SPAWN ? BATCHES.reduce((sum, size) => sum + size, 0) : 0;
@@ -743,7 +753,7 @@ it.skipIf(!runsRows("conversation"))(
 			`RssAnon ${rssAnonPerSubagent(first, last, added)}`,
 			...(parked
 				? [
-						`park-rss, last batch of ${added}: live ${parked.live.heapSize} B heap, ${parked.live.rssAnon} B RssAnon; parked before collection ${parked.parkedBeforeCollection.heapSize} B, ${parked.parkedBeforeCollection.rssAnon} B; parked after collection ${last.heapSize} B, ${last.rssAnon} B; parking freed ${Math.round((parked.live.heapSize - last.heapSize) / added)} B heap and ${Math.round((anon(parked.live) - anon(last)) / added)} B RssAnon per subagent`,
+						`park-rss, last batch of ${lastBatch}: live ${parked.live.heapSize} B heap, ${parked.live.rssAnon} B RssAnon; parked before collection ${parked.parkedBeforeCollection.heapSize} B, ${parked.parkedBeforeCollection.rssAnon} B; parked after collection ${last.heapSize} B, ${last.rssAnon} B; parking freed ${Math.round((parked.live.heapSize - last.heapSize) / lastBatch)} B heap and ${Math.round((anon(parked.live) - anon(last)) / lastBatch)} B RssAnon per subagent`,
 					]
 				: []),
 			`probe: ${output}`,
@@ -756,6 +766,8 @@ it.skipIf(!runsRows("conversation"))(
 			report,
 		).toEqual([]);
 		expect(stub.finished.size, report).toBe(total);
+		// The figures divide by every subagent the readings span, not by the last batch alone.
+		expect(added, report).toBe(BATCHES.slice(1).reduce((sum, size) => sum + size, 0));
 		expect(stub.taskCalls, report).toEqual(SPAWN ? BATCHES.map((_, index) => index + 1) : []);
 		expect(last.subagents, report).toBe(total);
 		expect(stub.reads, report).toBe(SCENARIO === "reads" ? 2 * total : 0);
@@ -801,7 +813,7 @@ describe.skipIf(!runsRows("extensions"))("extension modules of finished subagent
 				extensions: true,
 			});
 			const [first, last] = [readings[0]!, readings[readings.length - 1]!];
-			const added = BATCHES[BATCHES.length - 1]!;
+			const added = addedBetween(first, last);
 			const perSubagent = (last.heapSize - first.heapSize) / added;
 			const total = SPAWN ? BATCHES.reduce((sum, size) => sum + size, 0) : 0;
 			const counts = (field: "live" | "evaluations" | "bindings" | "cwds") =>
@@ -818,6 +830,8 @@ describe.skipIf(!runsRows("extensions"))("extension modules of finished subagent
 				report,
 			).toEqual([]);
 			expect(stub.finished.size, report).toBe(total);
+			// The figures divide by every subagent the readings span, not by the last batch alone.
+			expect(added, report).toBe(BATCHES.slice(1).reduce((sum, size) => sum + size, 0));
 			expect(
 				readings.map(reading => reading.unparked),
 				report,
@@ -882,7 +896,7 @@ describe.skipIf(!runsRows("isolated"))("isolated subagents", () => {
 				dirtyBytes,
 			});
 			const [first, last] = [readings[0]!, readings[readings.length - 1]!];
-			const added = BATCHES[BATCHES.length - 1]!;
+			const added = addedBetween(first, last);
 			const perSubagent = (last.heapSize - first.heapSize) / added;
 			const total = SPAWN ? BATCHES.reduce((sum, size) => sum + size, 0) : 0;
 			const report = [
@@ -896,6 +910,8 @@ describe.skipIf(!runsRows("isolated"))("isolated subagents", () => {
 				report,
 			).toEqual([]);
 			expect(stub.finished.size, report).toBe(total);
+			// The figures divide by every subagent the readings span, not by the last batch alone.
+			expect(added, report).toBe(BATCHES.slice(1).reduce((sum, size) => sum + size, 0));
 			expect(last.subagents, report).toBe(total);
 			expect(
 				readings.map(reading => reading.unparked),
