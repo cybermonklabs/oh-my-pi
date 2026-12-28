@@ -135,8 +135,9 @@ export interface SqlSessionStorageClient extends SqlSessionStorageTransaction {
 	 */
 	reserve?(): Promise<SqlSessionStorageReservedConnection>;
 	/**
-	 * `Bun.SQL` exposes the parsed connection options here. We only consult
-	 * `adapter` to pick the dialect; the field is typed as
+	 * `Bun.SQL` exposes the parsed connection options here. The store reads
+	 * `adapter` to pick the dialect, `filename` on SQLite and `max` (the pool
+	 * width), each through its client boundary; `adapter` is typed as
 	 * `string | undefined` so the real `Bun.SQL` instance type slots in
 	 * without casting (it reports `string | undefined` across adapters).
 	 */
@@ -2248,9 +2249,13 @@ function isPrivateSqliteDatabase(filename: unknown): boolean {
  * busy wait only ever waits on other processes. Private databases
  * ({@link isPrivateSqliteDatabase}), and wrappers that hide
  * `options.filename`, queue per client object.
+ *
+ * `filename` is that field as the store read it, through its client boundary
+ * (see `heldErrorsClient`). `client` is the raw client, and only a key here:
+ * the queue of a client object is found by its identity, so stores that share
+ * one client share it, and nothing of the client is read or called.
  */
-function sqliteQueue(client: SqlSessionStorageClient): SqliteQueue {
-	const filename = client.options.filename;
+function sqliteQueue(client: SqlSessionStorageClient, filename: unknown): SqliteQueue {
 	if (typeof filename !== "string" || isPrivateSqliteDatabase(filename)) {
 		let queue = sqliteClientQueues.get(client);
 		if (!queue) {
@@ -2302,7 +2307,10 @@ function sqliteWriteSlot(path: string): number {
 /** {@link SqliteWrites} by client: a store has one client, and stores that share a client share its connection. */
 const sqliteClientWrites = new WeakMap<SqlSessionStorageClient, SqliteWrites>();
 
-/** The write counts of `client`'s connection (see {@link SqliteWrites}), shared by every store on that client. */
+/**
+ * The write counts of `client`'s connection (see {@link SqliteWrites}), shared by every store on that client. `client`
+ * is the raw client, and only a key: its counts are found by its identity, and nothing of it is read or called.
+ */
 function sqliteWrites(client: SqlSessionStorageClient): SqliteWrites {
 	let writes = sqliteClientWrites.get(client);
 	if (!writes) {
@@ -2340,8 +2348,13 @@ function sqliteFileIdentity(file: string, create: boolean): string {
 	}
 }
 
+/** `client` is the store's own, behind its boundary (see `heldErrorsClient`), so its read of `options.adapter` is held. */
 function detectAdapter(client: SqlSessionStorageClient): SqlSessionStorageAdapter {
-	const reported = String(client.options?.adapter ?? "").toLowerCase();
+	const adapter: unknown = client.options?.adapter;
+	// A primitive converts without running any code. An object's conversion is the client's own code, which can
+	// throw the client's text where nothing holds it, so an object reports no dialect.
+	const reported =
+		typeof adapter === "object" || typeof adapter === "function" ? "" : String(adapter ?? "").toLowerCase();
 	if (reported === "postgres" || reported === "postgresql" || reported === "pg") return "postgres";
 	if (reported === "mysql" || reported === "mariadb") return "mysql";
 	if (reported === "sqlite" || reported === "sqlite3") return "sqlite";
@@ -4742,8 +4755,10 @@ interface LeaseFence {
  * as it was thrown (a {@link StoreError}, a lease refusal, an error of a statement that is held already), and
  * where the client rejects with an error of its own whose cause is that one (Bun's transaction does, when
  * its rollback fails), the client's error is held and the store's stays its cause as it was thrown.
- * `options`, `reserve` and `end` are the client's own, read at each use. The raw client stays the key of
- * everything that is keyed by it (the SQLite queue), so stores that share one client still share that.
+ * `options`, `reserve` and `end` are the client's own, read at each use, and so is each field below `options`
+ * (`adapter`, `filename`, `max`): a wrapper's getter there can throw as well. The raw client stays the key of
+ * everything that is keyed by it (the SQLite queue and write counts), so stores that share one client still
+ * share those; a key is found by its identity, and nothing of the client is read or called for it.
  */
 function heldErrorsClient(client: SqlSessionStorageClient): SqlSessionStorageClient {
 	const held = (err: unknown): never => {
@@ -4767,7 +4782,13 @@ function heldErrorsClient(client: SqlSessionStorageClient): SqlSessionStorageCli
 	});
 	return {
 		get options() {
-			return read(() => client.options);
+			const options = read(() => client.options);
+			if (typeof options !== "object" || options === null) return options;
+			// The proxy's target is the store's own empty object, never the client's: the engine checks each answer
+			// against the target's own property, and that check of the client's object (a wrapper's proxy there can
+			// throw in it too) would run after `read` returned, where nothing holds it.
+			const field = (_target: object, key: string | symbol) => read(() => Reflect.get(options, key));
+			return new Proxy<typeof options>({}, { get: field });
 		},
 		unsafe: (query, values) => call(() => client.unsafe(query, values)),
 		transaction: async callback => {
@@ -4971,9 +4992,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		this.#createTable = options.createTable !== false;
 		this.#maxRowBlobBytes = options.maxBlobBytes ?? MAX_BLOB_BYTES;
 		this.#pgStatementBytes = options.pgAppendStatementBytes ?? PG_APPEND_STATEMENT_BYTES;
-		this.#sqliteQueue = this.#adapter === "sqlite" ? sqliteQueue(options.client) : undefined;
-		this.#sqliteWrites = this.#adapter === "sqlite" ? sqliteWrites(options.client) : undefined;
+		// Read through the boundary, once, for the queue's key and the file's; the raw client is only a key below.
 		const filename = this.#client.options.filename;
+		this.#sqliteQueue = this.#adapter === "sqlite" ? sqliteQueue(options.client, filename) : undefined;
+		this.#sqliteWrites = this.#adapter === "sqlite" ? sqliteWrites(options.client) : undefined;
 		this.#sqliteFile =
 			this.#adapter === "sqlite" && typeof filename === "string" && !isPrivateSqliteDatabase(filename)
 				? path.resolve(filename)

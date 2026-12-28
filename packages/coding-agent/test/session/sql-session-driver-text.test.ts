@@ -9,15 +9,27 @@
 
 import { SQL } from "bun";
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import { SessionLeaseLostError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import * as path from "node:path";
+import { SessionLeaseLostError, SqlDriverError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import {
 	SqlSessionStorage,
+	type SqlSessionStorageAdapter,
 	type SqlSessionStorageClient,
+	type SqlSessionStorageOptions,
 	type SqlSessionStorageReservedConnection,
 	type SqlSessionStorageTransaction,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
-import { toError } from "@oh-my-pi/pi-utils";
+import { logger, toError } from "@oh-my-pi/pi-utils";
 import { heldDriver, heldDriverText, loggedText } from "../helpers/driver-text";
+import {
+	type CensusScenario,
+	censusMember,
+	censusMembers,
+	clientCensus,
+	outsideTheBoundary,
+	within,
+} from "../helpers/recording-client";
+import { LEASE_BACKENDS, openLeaseDb, transcript } from "./sql-session-lease-fixture";
 
 const ID = "0196f0d2-6b1e-7c4a-9f3e-2d5a8b7c6e47";
 const FILE = `/sessions/p/2026-11-21T08-00-00-000Z_${ID}.jsonl`;
@@ -163,6 +175,127 @@ describe("a client whose members throw a pooler's text when they are read", () =
 		expectHeldOnly(toError(thrown), logged);
 		expect(Reflect.get(heldDriver(thrown), "code")).toBe("ERR_POSTGRES_CONNECTION_CLOSED");
 	});
+});
+
+/** A client of no database whose `options` is `options`: a statement or a transaction is refused. */
+function noDatabase(options: SqlSessionStorageClient["options"]): SqlSessionStorageClient {
+	return {
+		options,
+		unsafe: () => Promise.reject(new Error("an unexpected statement")),
+		transaction: () => Promise.reject(new Error("an unexpected transaction")),
+	};
+}
+
+/** What constructing a store on `options` threw, at once: a store reads its client's options as it is made. */
+function constructionThrow(options: SqlSessionStorageOptions): unknown {
+	try {
+		SqlSessionStorage.createOnFirstUse(options, toError);
+	} catch (err) {
+		return err;
+	}
+	throw new Error("constructing the store did not throw");
+}
+
+/** What a caller is shown of an error: its type and message, and the code its classifiers read. */
+function shown(error: unknown): Record<string, unknown> {
+	const { name, message } = toError(error);
+	return { name, message, code: Reflect.get(toError(error), "code") };
+}
+
+/**
+ * Each field the store reads below its client's `options` (`adapter`, `filename`, `max`) is read through the
+ * boundary as `options` itself is, so a wrapper whose getter there throws reaches the caller held. The SQLite
+ * queue's lookup reads `options.filename` the same way: the raw client is only the queue's key.
+ */
+describe("a client whose options, or a field below them, throw a pooler's text when they are read", () => {
+	const closed = planted({ code: "ERR_POSTGRES_CONNECTION_CLOSED" });
+	/** A client whose `options` getter throws the planted text, counting its reads in `reads`. */
+	function throwingOptions(reads: { count: number }): SqlSessionStorageClient {
+		return {
+			get options(): SqlSessionStorageClient["options"] {
+				reads.count++;
+				throw closed();
+			},
+			unsafe: () => Promise.reject(new Error("an unexpected statement")),
+			transaction: () => Promise.reject(new Error("an unexpected transaction")),
+		};
+	}
+
+	it("options, with the adapter given as sqlite: the SQLite queue's lookup reads it through the boundary, once", () => {
+		const logged = loggedText();
+		const reads = { count: 0 };
+		const thrown = constructionThrow({ client: throwingOptions(reads), adapter: "sqlite" });
+		expectHeldOnly(toError(thrown), logged);
+		expect(Reflect.get(heldDriver(thrown), "code")).toBe("ERR_POSTGRES_CONNECTION_CLOSED");
+		expect(reads.count).toBe(1);
+		// The outcome the other dialects, and a detected one, already gave.
+		for (const adapter of [undefined, "postgres", "mysql"] as const) {
+			const other = constructionThrow({ client: throwingOptions({ count: 0 }), ...(adapter ? { adapter } : {}) });
+			expect(shown(other)).toEqual(shown(thrown));
+		}
+	});
+
+	for (const [field, reported] of [
+		["adapter", {}],
+		["filename", { adapter: "sqlite" }],
+	] as const) {
+		it(`options.${field}: its getter's throw is held as the options getter's is, at once`, () => {
+			const logged = loggedText();
+			const reads = { count: 0 };
+			const options = Object.defineProperty({ ...reported }, field, {
+				get() {
+					reads.count++;
+					throw closed();
+				},
+			});
+			const thrown = constructionThrow({ client: noDatabase(options) });
+			expectHeldOnly(toError(thrown), logged);
+			expect(Reflect.get(heldDriver(thrown), "code")).toBe("ERR_POSTGRES_CONNECTION_CLOSED");
+			expect(reads.count).toBe(1);
+			expect(shown(thrown)).toEqual(shown(constructionThrow({ client: throwingOptions({ count: 0 }) })));
+		});
+	}
+
+	it("options.adapter, an object whose own conversion throws: it is never converted, and the refusal is the one for no adapter", () => {
+		const logged = loggedText();
+		let conversions = 0;
+		const adapter = {
+			toString(): string {
+				conversions++;
+				throw closed();
+			},
+		};
+		// The type says a string; a wrapper may report anything.
+		const thrown = toError(constructionThrow({ client: noDatabase({ adapter } as unknown as { adapter?: string }) }));
+		expect(conversions).toBe(0);
+		expect(thrown.message).not.toContain(SENTINEL);
+		expect(Bun.inspect(thrown, { depth: 8 })).not.toContain(SENTINEL);
+		expect(logged()).not.toContain(SENTINEL);
+		// The control: a client that reports no adapter is refused in the same words.
+		expect(thrown.name).toBe("StoreError");
+		expect(shown(thrown)).toEqual(shown(constructionThrow({ client: noDatabase({}) })));
+	});
+
+	it("two stores on one SQLite client, the adapter given, still share its queue: writes from both at once all land", async () => {
+		const sqlite = new SQL("sqlite://:memory:");
+		try {
+			const one = await SqlSessionStorage.create({ client: sqlite, adapter: "sqlite" });
+			const two = await SqlSessionStorage.create({ client: sqlite, adapter: "sqlite" });
+			const files = Array.from({ length: 8 }, (_, i) => {
+				const id = `0196f0d2-6b1e-7c4a-9f3e-2d5a8b7c6e${String(i).padStart(2, "0")}`;
+				return {
+					file: `/sessions/q/2026-11-21T08-00-00-000Z_${id}.jsonl`,
+					header: `${JSON.stringify({ type: "session", id })}\n`,
+				};
+			});
+			// One connection runs the statements of both: a BEGIN of one store while the other's transaction is
+			// open there fails, so their writes land only when both queue on the client's one queue.
+			await Promise.all(files.map(({ file, header }, i) => (i % 2 === 0 ? one : two).writeText(file, header)));
+			for (const { file, header } of files) expect(await two.readText(file)).toBe(header);
+		} finally {
+			await sqlite.end();
+		}
+	}, 30_000);
 });
 
 /** A store on tables nobody made yet on the test MySQL server, through `wrap`; `drop` removes what it made. */
@@ -328,5 +461,200 @@ describe.skipIf(!MYSQL)("a MySQL store's own refusals carry a client's codes and
 				await drop();
 			}
 		}, 60_000);
+	}
+});
+
+/** Lease timings under which a store beats its heartbeat about three times a second. */
+const CENSUS_LEASE = { expiryMs: 4000, heartbeatMs: 300 };
+
+/**
+ * What a store's census refuses, on each database, to take the store down its refusal path, and the error each
+ * refusal plants: on SQLite a COMMIT and then the ROLLBACK, so the store closes the connection it can no longer
+ * read the state of (its `end()`); on PostgreSQL an insert and the ROLLBACK after it, so it closes the reserved
+ * connection; on MySQL an insert, which fails the client's transaction.
+ */
+const CENSUS_REFUSALS: Record<SqlSessionStorageAdapter, { statement: RegExp; error: () => Error }> = {
+	sqlite: { statement: /^(?:COMMIT|ROLLBACK)$/, error: planted({ code: "SQLITE_IOERR" }) },
+	postgres: {
+		statement: /\bINSERT INTO\b|^ROLLBACK$/,
+		error: planted({ code: "ERR_POSTGRES_SERVER_ERROR", errno: "XX000" }),
+	},
+	mysql: {
+		statement: /\bINSERT INTO\b/,
+		error: planted({ code: "ERR_MYSQL_SERVER_ERROR", errno: 1146, sqlState: "42S02" }),
+	},
+};
+
+/**
+ * The members each database's census must reach, so a census that met nothing cannot pass: `options` and the
+ * fields the store reads below it, statements, and on each database the members its own paths use (SQLite's
+ * `end()`, PostgreSQL's reserved connections, MySQL's transactions and reserved connection).
+ */
+const CENSUS_REACHES: Record<SqlSessionStorageAdapter, string[]> = {
+	sqlite: [
+		"client get end",
+		"client get options",
+		"client get unsafe",
+		"client.end apply",
+		"client.end get call",
+		"client.unsafe apply",
+		"options get adapter",
+		"options get filename",
+	],
+	postgres: [
+		"client get options",
+		"client get reserve",
+		"client.reserve apply",
+		"client.reserve get call",
+		"options get adapter",
+		"options get filename",
+		"options get max",
+		"reserved get release",
+		"reserved get unsafe",
+		"reserved.release apply",
+		"reserved.unsafe apply",
+	],
+	mysql: [
+		"client get options",
+		"client get reserve",
+		"client get transaction",
+		"client get unsafe",
+		"client.transaction apply",
+		"client.unsafe apply",
+		"options get adapter",
+		"options get filename",
+		"options get max",
+		"transaction get unsafe",
+		"transaction.unsafe apply",
+	],
+};
+
+/**
+ * A store on a database of its own on `adapter`, through a recording client, from open to close: it opens
+ * (detecting its dialect), claims a session, writes it, reads it back, lists, finds it by id, lands a blob,
+ * beats its heartbeat (where a claim is a lease row, whose beat reads the pool width below `options`), meets
+ * the refusals {@link CENSUS_REFUSALS} names in a write, then releases its claim and drains.
+ */
+function storeCensus(adapter: SqlSessionStorageAdapter, url: string): CensusScenario {
+	const refusal = CENSUS_REFUSALS[adapter];
+	return {
+		// No code: a code the store acts on (a closed connection, a conflict) would send it down its retries.
+		planted: () => new Error(ECHO),
+		sentinel: SENTINEL,
+		async run({ recorder, step, race, cleanup }) {
+			const db = await openLeaseDb(adapter, url);
+			try {
+				let refusing = false;
+				const opened: { storage?: SqlSessionStorage; release?: (() => void) | null | undefined } = {};
+				await step("open", async () => {
+					opened.storage = await db.open({
+						lease: CENSUS_LEASE,
+						wrap: client =>
+							recorder.client(
+								refusingStatements(client, query => refusing && refusal.statement.test(query), refusal.error),
+							),
+					});
+				});
+				const store = opened.storage;
+				if (!store) return;
+				const file = path.join(db.dir.path(), "sessions", "-census-", `2026-11-17T00-00-00-000Z_${ID}.jsonl`);
+				await step("claim", async () => {
+					opened.release = await store.acquireSessionClaim?.(ID, file);
+				});
+				await step("write", async () => {
+					await store.writeText(file, transcript(ID, "census"));
+					await store.readText(file);
+					await store.refresh();
+					await store.findPathsById(ID);
+					const data = Buffer.from(`a session image the census lands ${sequence++}`);
+					const hash = new Bun.SHA256().update(data).digest("hex");
+					store.blobTier.store(hash, data, "image/png");
+					await land(store, hash);
+					await store.drain();
+				});
+				if (adapter !== "sqlite") {
+					// A beat reads the pool width below `options`; ten beats' time is plenty for one.
+					const beat = recorder.until(access => access.on === "options" && access.key === "max");
+					await step("heartbeat", () => race(within(beat, 10 * CENSUS_LEASE.heartbeatMs)));
+				}
+				await step("refusal", async () => {
+					refusing = true;
+					try {
+						await store.writeText(file, transcript(ID, "refused"));
+					} finally {
+						refusing = false;
+					}
+				});
+				await step("close", async () => {
+					opened.release?.();
+					await store.releaseHeldClaims?.();
+					await store.drain();
+				});
+			} finally {
+				await cleanup("dispose", () => db[Symbol.asyncDispose]());
+			}
+		},
+	};
+}
+
+/**
+ * Every read and call a store makes of its client, of its `options` and of what its calls give, from open to
+ * close, made at run time (see `clientCensus`), on each database the run has. Each must be held: a throw there,
+ * and a rejection of a call, reaches the store as a held error and shows its text nowhere. Nothing is allowed
+ * outside the store's boundary. The SQLite queue and write counts find their entry by the raw client's identity,
+ * which is no read of it: a proxy's traps do not run for it, so it needs no allowance, and a read of the raw client
+ * there would be a site of its own, routed as any other.
+ */
+describe("the census of every read and call a store makes of its client, at run time", () => {
+	it("the census's control: a throw that nothing holds is routed dropped, and shown once its text is shown", async () => {
+		const census = await clientCensus({
+			planted: planted({ code: "ERR_POSTGRES_CONNECTION_CLOSED" }),
+			sentinel: SENTINEL,
+			async run({ recorder, step }) {
+				const client = recorder.client(noDatabase({ adapter: "sqlite" }));
+				// No step gives back what it read: a promise resolved with a proxy reads its `then`, a read of its own.
+				await step("held", async () => {
+					try {
+						void client.options;
+					} catch (err) {
+						throw SqlDriverError.of(err);
+					}
+				});
+				await step("dropped", async () => {
+					try {
+						void client.unsafe;
+					} catch {
+						// Let go.
+					}
+				});
+				await step("shown", async () => {
+					try {
+						void client.transaction;
+					} catch (err) {
+						logger.warn("a read of the client failed", { message: toError(err).message });
+					}
+				});
+			},
+		});
+		expect(census.entries.map(entry => `${censusMember(entry)}: ${entry.route}`)).toEqual([
+			"client get options: held",
+			"client get unsafe: dropped",
+			"client get transaction: shown",
+		]);
+	});
+
+	for (const { adapter, url } of LEASE_BACKENDS) {
+		it.skipIf(!url)(
+			`${adapter}: every read and call, from open to close, is held`,
+			async () => {
+				const census = await clientCensus(storeCensus(adapter, url ?? ""));
+				// The scenario ran to its refusal, which the store met as a held error.
+				expect(census.baseline.shown).toBe(false);
+				expect(census.baseline.outcome.map(line => line.slice(0, line.indexOf(":")))).toContain("refusal");
+				expect(censusMembers(census.entries)).toEqual(expect.arrayContaining(CENSUS_REACHES[adapter]));
+				expect(outsideTheBoundary(census.entries)).toEqual([]);
+			},
+			600_000,
+		);
 	}
 });

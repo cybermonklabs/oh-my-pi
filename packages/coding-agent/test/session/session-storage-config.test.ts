@@ -8,7 +8,7 @@
 
 import { SQL } from "bun";
 import { Database } from "bun:sqlite";
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -39,7 +39,14 @@ import {
 	StoreError,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { getBlobsDir, getConfigRootDir, postmortem, setAgentDir, TempDir, toError } from "@oh-my-pi/pi-utils";
-import { heldDriver, heldDriverText } from "../helpers/driver-text";
+import { heldDriver, heldDriverText, loggedText } from "../helpers/driver-text";
+import {
+	type CensusAllowance,
+	censusMember,
+	censusMembers,
+	clientCensus,
+	outsideTheBoundary,
+} from "../helpers/recording-client";
 import { refusingMysql, refusingPostgres, stopRefusingServers } from "../helpers/refusing-sql-servers";
 import { reserveWrapped } from "./sql-session-lease-fixture";
 
@@ -1098,6 +1105,191 @@ describe("a start-up refusal on a real server names its cause, and for a table i
 		},
 		60_000,
 	);
+});
+
+/**
+ * A failed open at start-up ends the client it made, in the background. What that `end()` does, a throw at once
+ * or a rejection, changes nothing of the refusal and is shown nowhere: not in the refusal, its printed form, its
+ * cause chain or a log line. Each row plants a pooler's text, with a connection string, in the `end()` of the
+ * client the configuration made (Bun binds `end` on the client itself, so the row sets its own there as the store's
+ * factory receives the client), and compares the refusal with the one a clean `end()` leaves.
+ */
+describe("resolveSessionStorage's cleanup after a failed open", () => {
+	const SENTINEL = "POOLER_CLEANUP_6C1D";
+	const ECHO = `pooler could not close postgres://omp:${SENTINEL}@db.example.invalid:5432/sessions`;
+	type End = (real: () => Promise<void>) => Promise<void>;
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	/**
+	 * The refusal of an open of the empty SQLite database `dsnFile` names, with no tables and none to be made, whose
+	 * client's `end()` is `end`; how often that ran; every log line; and every rejection nothing handled.
+	 */
+	async function refusal(dsnFile: string, end: End) {
+		const create = SqlSessionStorage.create.bind(SqlSessionStorage);
+		let ends = 0;
+		let ended: Promise<void> | undefined;
+		vi.spyOn(SqlSessionStorage, "create").mockImplementation(options => {
+			const client = options.client;
+			const real = client.end;
+			Object.defineProperty(client, "end", {
+				configurable: true,
+				value: () => {
+					ends++;
+					ended = end(() => real?.call(client) ?? Promise.resolve());
+					return ended;
+				},
+			});
+			return create(options);
+		});
+		const unhandled: unknown[] = [];
+		const onUnhandled = (reason: unknown) => unhandled.push(reason);
+		process.on("unhandledRejection", onUnhandled);
+		const logged = loggedText();
+		try {
+			const error = await rejection(
+				resolveSessionStorage({
+					settings: Settings.isolated(),
+					env: {
+						OMP_SESSION_STORAGE: "sql",
+						OMP_SESSION_SQL_DSN_FILE: dsnFile,
+						OMP_SESSION_SQL_CREATE_TABLE: "0",
+					},
+				}),
+			);
+			// The cleanup runs in the background: wait for what end() returned to settle, then one turn of the event
+			// loop, after which a rejection nothing handled has been reported.
+			await Promise.allSettled([ended]);
+			const turn = Promise.withResolvers<void>();
+			setImmediate(turn.resolve);
+			await turn.promise;
+			return { error, ends, logged: logged(), unhandled };
+		} finally {
+			process.off("unhandledRejection", onUnhandled);
+			vi.restoreAllMocks();
+		}
+	}
+
+	const clean: End = real => real();
+
+	it("the control: a clean end() runs once after the failed open, and the refusal names the path", async () => {
+		const dsnFile = await writeDsnFile("sqlite://:memory:");
+		const { error, ends, unhandled } = await refusal(dsnFile, clean);
+		expect(ends).toBe(1);
+		expect(unhandled).toEqual([]);
+		expect(error.message).toStartWith(
+			`OMP_SESSION_SQL_DSN_FILE names ${dsnFile}, but the session database could not be opened`,
+		);
+	});
+
+	const faults: Array<[string, End]> = [
+		[
+			"throws at once",
+			real => {
+				void real();
+				throw new Error(ECHO);
+			},
+		],
+		[
+			"rejects",
+			async real => {
+				await real();
+				throw new Error(ECHO);
+			},
+		],
+	];
+	for (const [how, end] of faults) {
+		it(`an end() that ${how} with a pooler's text leaves the refusal a clean end() leaves, and is shown nowhere`, async () => {
+			const dsnFile = await writeDsnFile("sqlite://:memory:");
+			const control = await refusal(dsnFile, clean);
+			const { error, ends, logged, unhandled } = await refusal(dsnFile, end);
+			expect(ends).toBe(1);
+			expect(error.message).toBe(control.error.message);
+			expect(error.message).not.toContain(SENTINEL);
+			expect(Bun.inspect(error, { depth: 12 })).not.toContain(SENTINEL);
+			expect(logged).not.toContain(SENTINEL);
+			expect(unhandled).toEqual([]);
+			// What the refusal holds is the open's error, as the control's does, not the cleanup's.
+			expect(heldDriverError(error).message).toBe(heldDriverError(control.error).message);
+		});
+	}
+
+	/** The client members a census records of the client the configuration holds itself. */
+	const CLIENT_MEMBERS = ["options", "unsafe", "transaction", "reserve", "end"];
+	const CLEANUP_REASON =
+		"the cleanup after a failed open ends the client the configuration made inside Promise.try(...).catch(() => " +
+		"undefined): a throw or a rejection there is dropped, shown nowhere, and the refusal stays openFailure's";
+	const CONFIG_ALLOWANCES: CensusAllowance[] = [
+		{ on: "the configuration's client", trap: "get", key: "end", route: "dropped", reason: CLEANUP_REASON },
+		{ on: "the configuration's client.end", trap: "apply", key: "", route: "dropped", reason: CLEANUP_REASON },
+	];
+
+	/**
+	 * The census of a failed open (see `clientCensus`): every read and call of the client the configuration made,
+	 * by the store, which the open hands a recording client of it, and by the configuration itself, whose reads of
+	 * the client it holds are recorded as `the configuration's client` from the moment it hands the client on. A
+	 * store read the store's boundary did not hold would be held here by `openFailure`, which holds what the open
+	 * threw; the store's own census, in sql-session-driver-text.test.ts, has no `openFailure` and names it.
+	 */
+	it("the census of a failed open: each read is held, but the cleanup's end(), which is dropped and leaves the refusal as it was", async () => {
+		const dsnFile = await writeDsnFile("sqlite://:memory:");
+		const create = SqlSessionStorage.create.bind(SqlSessionStorage);
+		const census = await clientCensus({
+			planted: () => new Error(ECHO),
+			sentinel: SENTINEL,
+			async run({ recorder, step }) {
+				const restores: Array<() => void> = [];
+				const opening = vi.spyOn(SqlSessionStorage, "create").mockImplementation(options => {
+					restores.push(recorder.instrument(options.client, CLIENT_MEMBERS, "the configuration's client"));
+					return create({ ...options, client: recorder.client(options.client) });
+				});
+				try {
+					await step("failed open", () =>
+						resolveSessionStorage({
+							settings: Settings.isolated(),
+							env: {
+								OMP_SESSION_STORAGE: "sql",
+								OMP_SESSION_SQL_DSN_FILE: dsnFile,
+								OMP_SESSION_SQL_CREATE_TABLE: "0",
+							},
+						}),
+					);
+				} finally {
+					opening.mockRestore();
+					for (const restore of restores) restore();
+				}
+			},
+		});
+		expect(census.baseline.shown).toBe(false);
+		expect(census.baseline.outcome).toHaveLength(1);
+		const allowed = census.entries.filter(entry =>
+			CONFIG_ALLOWANCES.some(allowance => censusMember(allowance) === censusMember(entry)),
+		);
+		const routes = allowed.map(
+			entry => `${censusMember(entry)}${entry.mode === "reject" ? ", rejecting" : ""}: ${entry.route}`,
+		);
+		expect(routes.sort()).toEqual([
+			"the configuration's client get end: dropped",
+			"the configuration's client.end apply, rejecting: dropped",
+			"the configuration's client.end apply: dropped",
+		]);
+		// What the cleanup's end() does leaves the refusal the open met, word for word.
+		for (const entry of allowed) expect(entry.outcome).toEqual(census.baseline.outcome);
+		expect(censusMembers(census.entries)).toEqual(
+			expect.arrayContaining([
+				"client get options",
+				"client get unsafe",
+				"client.unsafe apply",
+				"options get adapter",
+				"options get filename",
+				"the configuration's client get end",
+				"the configuration's client.end apply",
+			]),
+		);
+		expect(outsideTheBoundary(census.entries, CONFIG_ALLOWANCES)).toEqual([]);
+	}, 120_000);
 });
 
 // `openOnFirstUse` (a `--no-session` run): the configuration is checked at once,

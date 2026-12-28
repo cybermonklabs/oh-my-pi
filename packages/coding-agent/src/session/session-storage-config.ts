@@ -352,7 +352,8 @@ export async function resolveSessionStorage({
 	try {
 		return await SqlSessionStorage.create(options);
 	} catch (err) {
-		void client.end().catch(() => undefined);
+		// The refusal is what the open met: an end() that throws at once, or rejects, is dropped, never shown.
+		void Promise.try(() => client.end()).catch(() => undefined);
 		throw openFailure(source, dsnFile, err).error;
 	}
 }
