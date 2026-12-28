@@ -1028,10 +1028,11 @@ describe("subagent drive result ownership", () => {
 		// on a turn, and the drive first reads it after its prompt resolved and the session went idle.
 		// Under the executor's `throwOnDrop` that prompt either started a run, which cleared the record,
 		// or threw (`PromptDroppedError`, `AgentBusyError`) and left the drive through its error path,
-		// retries included, before any read. One gap is left: a prompt parked on a maintenance record
-		// joins the release's run already in flight (`parkedOnRecord`) instead of starting one, so a
-		// record set after that run started and before the drive began would still be there. Building
-		// that needs a maintenance release and a late record at once.
+		// retries included, before any read. A prompt parked on a maintenance record joins the release's
+		// run already in flight (`parkedOnRecord`) only while a terminal's release walk runs that turn,
+		// and only interactive mode's own session takes a terminal's record: a drive's session holds
+		// records its taker releases, so a drive parked on one starts its own run when the record settles,
+		// or is refused as busy (test/task/length-stop-release-drive.test.ts).
 		const result = await drive(
 			createHarness({
 				began: [
