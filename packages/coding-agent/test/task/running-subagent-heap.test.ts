@@ -76,6 +76,13 @@ type Block = { type: "text"; text: string } | { type: "tool_use"; name: string; 
 type Message = { role?: string; content?: unknown };
 type MessagesRequest = { system?: unknown; tools?: Array<{ name?: string }>; messages?: Message[] };
 
+/** One kind of work the hook watches: operations started since the CLI started, and those in flight by label. */
+interface WorkReport {
+	started: number;
+	inFlight: number;
+	open: string[];
+}
+
 interface Reading {
 	heapSize: number;
 	extraMemorySize: number;
@@ -84,9 +91,18 @@ interface Reading {
 	rss: number;
 	rssAnon: number | null;
 	statuses: Record<string, number>;
-	/** Whether the CLI went quiet before the reading, and after how long; absent under the control. */
+	/** The CLI's fetches (its model requests) and `Bun.SQL` operations (its session store) the hook watches. */
+	work: Record<"fetch" | "sql", WorkReport>;
+	/** Whether the CLI settled before the reading, after how long, and what it waited on; absent under the control. */
 	settled?: boolean;
 	settleMs?: number;
+	waitedOn?: string[];
+}
+
+function workLine(reading: Reading): string {
+	return Object.entries(reading.work)
+		.map(([kind, work]) => `${kind} ${work.inFlight} in flight of ${work.started} started`)
+		.join(", ");
 }
 
 function pad(index: number): string {
@@ -389,12 +405,14 @@ it(
 			const heap = async (): Promise<Reading> => {
 				const reading = (await (await fetch(`http://127.0.0.1:${port}/heap`)).json()) as Reading;
 				// A reading taken while work is in flight counts that work as heap a turn kept.
-				if (reading.settled === false)
+				if (reading.settled === false) {
+					const open = Object.entries(reading.work).map(([kind, work]) => `${kind} ${JSON.stringify(work.open)}`);
 					throw new Error(
-						`The CLI did not go quiet within ${reading.settleMs} ms, so its heap reading is not settled`,
+						`The CLI did not go quiet within ${reading.settleMs} ms, so its heap reading is not settled: ${workLine(reading)} (${open.join(", ")}); it waited on ${reading.waitedOn?.join("; ")}`,
 					);
+				}
 				const waited = reading.settleMs === undefined ? "none (control)" : `${reading.settleMs} ms`;
-				console.log(`heap reading: settle wait ${waited}`);
+				console.log(`heap reading: settle wait ${waited}; ${workLine(reading)}`);
 				return reading;
 			};
 			const snapshot = async (name: string): Promise<void> => {
@@ -452,6 +470,10 @@ it(
 			: Number.NaN;
 		const countPerTurn = (name: string, before: Reading, after: Reading) =>
 			((after.objectTypeCounts[name] ?? 0) - (before.objectTypeCounts[name] ?? 0)) / turns;
+		const startedPerTurn = (kind: "fetch" | "sql") => (r3.work[kind].started - r2i.work[kind].started) / turns;
+		const settleWaits = Object.entries(readings)
+			.map(([name, reading]) => `${name} ${reading.settleMs ?? "none"}`)
+			.join(", ");
 		const lines = [
 			`running-subagent-heap: mode ${MODE}, store ${POSTGRES_URL ? "postgres" : "sqlite"}, ${SUBAGENTS} subagents, checkpoints ${CHECKPOINTS.join(",")}, ${DELTAS} deltas x ${DELTA_BYTES} B + ${OUTPUT_BYTES} B output per turn, subscription ${SUBSCRIPTION}, overlay ${JSON.stringify(CONFIG_OVERLAY)}`,
 			`heap per subagent-turn: ${Math.round(perTurn)} B (R2i->R3), ${Math.round(perTurnFirst)} B (R1->R2); bound ${MAX_HEAP_PER_TURN_FACTOR} x ${contextBytes} B, the conversation JSON per turn (${(perTurn / contextBytes).toFixed(2)}x)`,
@@ -468,6 +490,7 @@ it(
 			`object types R2->R2i (idle): ${typeGrowth(r2, r2i, 1)}`,
 			`stub: task calls ${JSON.stringify(stub.taskCalls)}, finished ${stub.finished.size}, other calls ${stub.otherCalls}`,
 			`kept per subagent-turn (bound ${MAX_CLASS_COUNT_PER_TURN}): ${PER_TURN_CLASSES.map(name => `${name} ${countPerTurn(name, r2i, r3).toFixed(2)} (R2i->R3), ${countPerTurn(name, r1, r2).toFixed(2)} (R1->R2)`).join(", ")}`,
+			`watched work started per subagent-turn (R2i->R3): fetch ${startedPerTurn("fetch").toFixed(2)}, sql ${startedPerTurn("sql").toFixed(2)}; settle waits (ms) ${settleWaits}`,
 		];
 		if (snapshotFiles.length === 2) {
 			const before = await readSnapshot(snapshotFiles[0]!);
@@ -480,6 +503,10 @@ it(
 		for (const reading of [r1, r2, r2i, r3]) expect(reading.statuses.running, report).toBe(SUBAGENTS);
 		expect(contextPerTurn.length, report).toBe(SUBAGENTS);
 		expect(perTurn, report).toBeLessThan(MAX_HEAP_PER_TURN_FACTOR * contextBytes);
+		// The settle waits on the work the hook watches, which covers the turns only if their model requests and session
+		// store operations go through it: each subagent-turn sends one model request.
+		expect(startedPerTurn("fetch"), report).toBeGreaterThanOrEqual(1);
+		expect(startedPerTurn("sql"), report).toBeGreaterThan(0);
 		for (const name of PER_TURN_CLASSES) {
 			expect(countPerTurn(name, r2i, r3), `${name} per subagent-turn\n${report}`).toBeLessThan(
 				MAX_CLASS_COUNT_PER_TURN,
