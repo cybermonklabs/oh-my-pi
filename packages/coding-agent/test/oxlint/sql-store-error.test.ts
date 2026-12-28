@@ -3,8 +3,8 @@
  * `throw` (or a promise's rejection) carries only a listed error, any construction or builder read the rule does not
  * list is a finding, and the store's message prefix is spelled only in StoreError's constructor, its one factory.
  * Real oxlint over scripts/oxlint/fixtures/sql-store-error: each planted row of `bad` is found at its line with the
- * kind of finding its form gives; `good`, which holds each listed form at least once, is clean; and a store module
- * whose StoreError writes no prefix, with no listed helper, is found.
+ * kind of finding its form gives; `good`, which holds each listed form at least once and imports every listed name of
+ * every listed module, is clean; and a store module whose StoreError writes no prefix, with no listed helper, is found.
  */
 import { describe, expect, it } from "bun:test";
 import { type OxlintFinding, lintFixture } from "./oxlint";
@@ -24,6 +24,13 @@ const KINDS: ReadonlyArray<readonly [string, RegExp]> = [
 	["rejectName", /binds a promise's reject function/],
 	["constructorCall", /calls an object's constructor/],
 	["helper", /is listed as a helper/],
+	["importModule", /is imported by the store module but not listed in/],
+	["importName", /is imported by the store module but not listed for that module/],
+	["namespaceRead", /reads the namespace import of/],
+	["dynamicImport", /loads a module at run time/],
+	["loader", /other than through a member the rule lists/],
+	["abortThrow", /throws an abort signal's reason/],
+	["unresolvedKey", /reads a computed key the rule cannot resolve/],
 ];
 
 /** `<file>:<line> <kind>` of each finding, sorted by file, line and kind. */
@@ -45,6 +52,9 @@ describe("omp/sql-store-error", () => {
 			`${OTHER}:5 prefix`,
 			// The listed helper `#sqliteRollbackFailure` is missing (reported at the module's first line).
 			`${STORE}:3 helper`,
+			// Round 7: imports of modules the rule does not list.
+			`${STORE}:4 importModule`,
+			`${STORE}:6 importModule`,
 			// Subclasses of Error that are not StoreError's: the superclass read is a builder read, and their
 			// `super(...)` spells the prefix.
 			`${STORE}:17 builder`,
@@ -242,6 +252,44 @@ describe("omp/sql-store-error", () => {
 			`${STORE}:276 builder`,
 			`${STORE}:277 globalObject`,
 			`${STORE}:278 rejectName`,
+			// Round 7: `node:assert` and a re-export from a module the rule does not list; an abort's reason that is no
+			// StoreError, and `throwIfAborted`; `Promise.reject` through a const key and a template key; `reject`
+			// destructured through a computed key; keys the rule cannot read; `import()` and `require`.
+			`${STORE}:283 importModule`,
+			`${STORE}:284 importModule`,
+			`${STORE}:290 abortThrow`,
+			`${STORE}:290 throwOperand`,
+			`${STORE}:291 throwOperand`,
+			`${STORE}:292 abortThrow`,
+			`${STORE}:294 throwOperand`,
+			`${STORE}:295 throwOperand`,
+			`${STORE}:296 rejectName`,
+			`${STORE}:298 unresolvedKey`,
+			`${STORE}:299 unresolvedKey`,
+			`${STORE}:300 unresolvedKey`,
+			`${STORE}:301 dynamicImport`,
+			`${STORE}:302 dynamicImport`,
+			// Round 8: names of listed modules the rule does not list for them (pi-utils' `withTimeout` by name, renamed,
+			// as a string; a default import; `export { ... } from` and `export *`), loads by `import ... = require`;
+			// a namespace import read through an unlisted name, a static key, and held whole; `import.meta.require`,
+			// `process.getBuiltinModule` read and destructured, and `require` held.
+			`${STORE}:309 importName`,
+			`${STORE}:310 importName`,
+			`${STORE}:311 importName`,
+			`${STORE}:312 importName`,
+			`${STORE}:315 importName`,
+			`${STORE}:316 importName`,
+			`${STORE}:317 dynamicImport`,
+			`${STORE}:321 importName`,
+			`${STORE}:322 importName`,
+			`${STORE}:323 namespaceRead`,
+			`${STORE}:324 importName`,
+			`${STORE}:325 loader`,
+			`${STORE}:326 loader`,
+			`${STORE}:327 loader`,
+			`${STORE}:328 dynamicImport`,
+			// Round 9: CommonJS `module.require`.
+			`${STORE}:330 loader`,
 			// The prefix spelled in a file that imports the store's StoreError.
 			`${USER}:5 prefix`,
 		]);
@@ -256,7 +304,7 @@ describe("omp/sql-store-error", () => {
 		]);
 	});
 
-	it("passes each listed throw, construction and builder read, and a prefix written only by the factory", async () => {
+	it("passes each listed throw, construction, builder read and import name, and the factory's prefix", async () => {
 		expect(await lintFixture("sql-store-error", "good")).toEqual([]);
 	});
 });

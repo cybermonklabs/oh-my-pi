@@ -277,3 +277,56 @@ export function unused(): void {
 	globalThis.queueMicrotask(() => {});
 	void work.then(undefined, reject);
 }
+
+// Round 7: an import of a module the rule does not list, and modules loaded at run time; an abort's reason, and a
+// signal that throws it; and promise rejection reached through a static computed key, or one the rule cannot read.
+import * as zzAssert from "node:assert";
+export { STOP as REEXPORTED } from "./zz-elsewhere";
+declare const anyKey: string;
+declare const controller: AbortController;
+
+export async function round7(row: unknown): Promise<unknown[]> {
+	zzAssert.ok(row, "SQLite answered PRAGMA data_version with no row");
+	AbortSignal.abort("a reason of no error").throwIfAborted();
+	controller.abort("an abort whose reason is a string");
+	controller.signal.throwIfAborted();
+	const method = "reject";
+	await Promise[method]("a rejection through a const key");
+	await Promise[`reject`]("a rejection through a template key");
+	const { ["reject"]: fail } = Promise.withResolvers<void>();
+	fail("a reject destructured through a computed key");
+	const { [anyKey]: other } = Promise.withResolvers<void>();
+	const hidden = Promise[anyKey];
+	work[anyKey]("a call through a key the rule cannot read");
+	await import("node:assert");
+	require("node:assert");
+	return [other, hidden];
+}
+
+// Round 8: names of a listed module the rule does not list for it: by name, renamed to a listed name, as a string,
+// by default, through a namespace (an unlisted member, a static key, the namespace held), re-exported, and `export *`;
+// modules loaded at run time through `import ... = require`, `import.meta`, `process`, a `require` held and `module`.
+import { withTimeout } from "@oh-my-pi/pi-utils";
+import { withTimeout as postmortem } from "@oh-my-pi/pi-utils";
+import { "withTimeout" as wait } from "@oh-my-pi/pi-utils";
+import piUtils from "@oh-my-pi/pi-utils";
+import * as utils from "@oh-my-pi/pi-utils";
+import * as nodeFs from "node:fs";
+export { withTimeout as zzWait } from "@oh-my-pi/pi-utils";
+export * from "./session-storage-errors";
+import zzRequired = require("node:assert");
+
+export async function round8(row: unknown): Promise<unknown[]> {
+	await withTimeout(Promise.withResolvers<never>().promise, 0, "a data version read timed out");
+	await utils.withTimeout(Promise.withResolvers<never>().promise, 0, "a member of a namespace");
+	await utils["withTimeout"](Promise.withResolvers<never>().promise, 0, "a static key of a namespace");
+	const whole = utils;
+	nodeFs.rmSync("a member of node:fs the rule does not list");
+	import.meta.require("node:assert").ok(row, "loaded through import.meta");
+	process.getBuiltinModule("node:assert").ok(row, "loaded through process");
+	const { getBuiltinModule } = process;
+	const load = require;
+	zzRequired.ok(row, "loaded by import ... = require");
+	module.require("node:assert").ok(row, "loaded through module");
+	return [postmortem, wait, piUtils, whole, getBuiltinModule, load];
+}

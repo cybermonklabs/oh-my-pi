@@ -27,8 +27,45 @@
 //      and storeErrorFields reads through its StoreError cause;
 //    - the global object (`globalThis`, `global`, `window`, `self`) is not read at all;
 //    - a `.constructor(...)` call, and a `reject` bound under another name or read where it is not called, are
-//      findings (`new Promise(executor)` is no listed constructor).
-// Each allowance is one the store uses; a check of the store that needs no allowance gets none.
+//      findings (`new Promise(executor)` is no listed constructor);
+//    - a member's name is read through a static computed key as through a dot (`Promise["reject"]`,
+//      ``Promise[`reject`]``, `Promise[method]` with `const method = "reject"`, `{ ["reject"]: fail }`); a computed key
+//      the rule cannot read is a finding where it is called, destructured, or read off `Promise`;
+//    - `abort(reason)` takes what `throw` takes, and `throwIfAborted()`, which throws a signal's reason, is a finding;
+//    - values are imported only from the modules the rule lists, each with why, and of each module only the names it
+//      lists: a module, and any name of it, can throw its own errors with any text (`node:assert` does, and
+//      pi-utils' `withTimeout` rejects with `new Error(text)` for the text it is handed). The name is the one the
+//      module exports, whatever the store calls it: `{ withTimeout as wait }` imports `withTimeout`, a default
+//      import `default`, `export { x } from` the name `x`, and `export * from` every name, which is a finding. A
+//      namespace import (`import * as fs`) is read only through a listed name (`fs.statSync`), and any other read of
+//      it (`fs.rmSync`, `fs[key]`, `fs` held or handed on) is a finding, since the namespace reaches every name of
+//      the module. The rule lists the names read through a namespace import instead of refusing the import, because
+//      the store reads `node:fs`, `node:os` and `node:path` each through one, by one to three names. `import type`,
+//      and an import whose every name is written `type` (`import { type X } from`), build nothing and are not read;
+//    - a module is not loaded at run time: `import()`, `import x = require(...)` and any read of `require` (a call,
+//      or the function held, as `const load = require`) are findings, and `process`, `import.meta` and `module`,
+//      through which one loads (`process.getBuiltinModule(...)`, `import.meta.require(...)`, `module.require(...)`),
+//      are read only through the members the rule lists of each (the store reads `process.pid`, and nothing of
+//      `import.meta` or `module`).
+// Each allowance is one the store uses; a check of the store that needs no allowance gets none. `Promise.any` is no
+// finding: it rejects with an AggregateError of what it was given, and storeErrorFields keeps the message of each
+// StoreError it holds, however deep (a `Promise.any` of a `Promise.any`).
+//
+// Known limits. storeErrorFields drops the text of an error that is not a StoreError on purpose, so a form the rule
+// misses loses a store message from the log and leaks nothing. The rule therefore closes the forms store code would
+// write and does not detect these contrived ones, each with why real code does not write it:
+//    - a thenable object (`await { then: (_ok, fail) => fail("...") }`): the warning-level `unicorn(no-thenable)`
+//      already flags it, so the tree has none;
+//    - a generator's `.throw(...)` (`(function* () {})().throw("...")`): code throws where it is, not through a
+//      generator it made only to throw;
+//    - a reflective read of a constructor (`Object.getPrototypeOf(StoreError)`, which is `Error`): code names the
+//      class it builds;
+//    - a key the rule cannot read, off a `withResolvers()` result held in a variable, called by another name (`const
+//      fail = deferred[key]; fail("...")`): code destructures `reject`, or calls `deferred.reject`, by its name;
+//    - `abort` or `throwIfAborted` reached through `.call` (`AbortSignal.abort.call(AbortSignal, "...")`,
+//      `signal.throwIfAborted.call(signal)`): code calls a method, not its `call`;
+//    - `AbortSignal.abort` held in a variable, or `throwIfAborted` bound (`const check =
+//      signal.throwIfAborted.bind(signal)`): code calls each where it reads it.
 // Anything else is a finding that names the expression, whatever its argument. Each list entry gives its reason.
 import { repoPath } from "../repo-path.mjs";
 
@@ -138,6 +175,97 @@ const IMPORTED_CONSTRUCTORS = new Map([
 	["ConcatSink", { from: "@oh-my-pi/pi-utils", why: "a byte sink" }],
 	["IndexedSessionStorage", { from: "./indexed-session-storage", why: "the storage SqlSessionStorage extends" }],
 ]);
+/**
+ * The modules the store module imports values from, each with why, and the names it imports of each (for a namespace
+ * import, the names it reads through it): a module, and any name of it, can throw its own errors with any text, so an
+ * import from another module, or of another name, is a finding (`import type` builds nothing and is not read).
+ */
+const IMPORTS = new Map([
+	["node:crypto", { why: "the random bytes of the store's lease token", names: ["randomBytes"] }],
+	[
+		"node:fs",
+		{
+			why: "the size and descriptor of a local blob file the store streams; it rethrows the system's errors as they are",
+			names: ["closeSync", "openSync", "statSync"],
+		},
+	],
+	["node:os", { why: "the host name a lease row records", names: ["hostname"] }],
+	["node:path", { why: "the paths of local blob files", names: ["join", "resolve"] }],
+	[
+		"@oh-my-pi/pi-utils",
+		{
+			why: "the logger, toError, the blob directory and the file locks every session storage uses",
+			names: ["ConcatSink", "getBlobsDir", "isEnoent", "logger", "postmortem", "Snowflake", "toError"],
+		},
+	],
+	["../utils/file-hash", { why: "the digest of a blob read as a stream", names: ["digestStream"] }],
+	["./blob-store", { why: "the blob reference prefix and the blob tier's interface", names: ["BLOB_PREFIX"] }],
+	[
+		"./indexed-session-storage",
+		{
+			why: "the storage SqlSessionStorage extends, and its append-batch refusal",
+			names: ["IndexedSessionStorage", "SessionAppendBatchRolledBackError"],
+		},
+	],
+	[
+		"./session-entries",
+		{
+			why: "the size and entry type of a session's title slot",
+			names: ["SESSION_TITLE_SLOT_BYTES", "SESSION_TITLE_SLOT_ENTRY_TYPE"],
+		},
+	],
+	["./session-id-format", { why: "the canonical session id's pattern", names: ["CANONICAL_SESSION_ID_RE"] }],
+	[
+		"./session-spend",
+		{ why: "the encoding of a session's spend summary", names: ["decodeSpendSummary", "encodeSpendSummary"] },
+	],
+	[
+		"./session-staging",
+		{
+			why: "the age of stale staging and the bounds of UTF-8 parts",
+			names: ["STALE_STAGING_MS", "utf8PartEnd", "utf8Parts"],
+		},
+	],
+	[
+		"./session-storage",
+		{
+			why: "the session storage contract: ids, leases and its typed refusals",
+			names: [
+				"canonicalSessionIdPrefixEnd",
+				"isCanonicalSessionIdPrefix",
+				"MAX_SESSION_HEADER_NESTING",
+				"MAX_STORED_SESSION_ID_CHARS",
+				"SessionLeaseLostError",
+				"SessionReadConflictError",
+				"SessionWriteConflictError",
+				"sessionHeaderIdInPrefix",
+				"sessionIdRowKey",
+				"sessionLeaseId",
+				"storeUnavailable",
+				"storedSessionHeader",
+				"storedSessionId",
+				"tryAcquireSessionLease",
+			],
+		},
+	],
+	["./session-storage-errors", { why: "the Node-shaped EEXIST and ENOENT errors", names: ["eexist", "enoent"] }],
+	[
+		"./sql-session-postgres-settings",
+		{
+			why: "the PostgreSQL connection settings and repair retries",
+			names: ["PG_CONDITIONAL_PARAMETERS", "PG_REPAIR_RETRIES", "pgOpening"],
+		},
+	],
+]);
+/**
+ * The objects through which a module loads at run time, each with the members the store reads of it and why: any
+ * other read of one is a finding (`process.getBuiltinModule(...)`, `import.meta.require(...)`, `module.require(...)`).
+ */
+const LOADERS = new Map([
+	["process", new Map([["pid", "the process id a lease row records"]])],
+	["import.meta", new Map()],
+	["module", new Map()],
+]);
 /** Built-ins that build an error, or anything at all, when read: the rule allows each only where it lists it. */
 const BUILDERS = new Set([
 	"Error",
@@ -177,15 +305,16 @@ function bare(node) {
 	return node;
 }
 
-/** The name a member expression reads, `x.name`, `x["name"]` or `x.#name`, or undefined for a computed one. */
-function memberKey(member) {
+/**
+ * The name a member expression reads: `x.name`, `x.#name`, or a computed key that `resolve` reads as a static string
+ * (`x["name"]`, ``x[`name`]``, `x[NAME]` with `const NAME = "name"`); undefined when it cannot.
+ */
+function memberKey(member, resolve) {
 	if (member?.type !== "MemberExpression") return undefined;
 	const key = member.property;
 	if (!member.computed && key.type === "Identifier") return key.name;
 	if (!member.computed && key.type === "PrivateIdentifier") return `#${key.name}`;
-	const value = bare(key);
-	if (value?.type === "Literal" && typeof value.value === "string") return value.value;
-	return undefined;
+	return member.computed ? resolve(key) : undefined;
 }
 
 /** Whether a string spells the prefix, the store's name before a colon, or ends with a start of the store's name. */
@@ -260,6 +389,20 @@ export default {
 				"`{{text}}` binds a promise's reject function under another name than `reject`, or reads it where it is not called: the rule checks what a store promise rejects with at each call of that name.",
 			constructorCall:
 				"`{{name}}(...)` calls an object's constructor, which may be an error constructor read unseen. Throw `new StoreError(...)`.",
+			importModule:
+				"`{{name}}` is imported by the store module but not listed in scripts/oxlint/rules/sql-store-error.mjs: a module can throw its own errors, with any text, which storeErrorFields drops. Use a listed module, or list this one with why.",
+			importName:
+				"`{{name}}` of `{{module}}` is imported by the store module but not listed for that module in scripts/oxlint/rules/sql-store-error.mjs: a name of a listed module can throw its own errors with any text (`withTimeout` of @oh-my-pi/pi-utils rejects with `new Error(text)`), which storeErrorFields drops. Use a listed name, or list this one with why.",
+			namespaceRead:
+				"`{{text}}` reads the namespace import of `{{module}}` other than through a listed name: the namespace reaches every name of the module, and a name can throw its own errors with any text. Read a listed name through it (`{{name}}.<name>`).",
+			dynamicImport:
+				"`{{text}}` loads a module at run time, which the rule cannot list: its errors, and the module's own, may carry any text. Import a listed module statically.",
+			loader:
+				"`{{text}}` reads `{{name}}` other than through a member the rule lists, and through it a module loads at run time (`process.getBuiltinModule(...)`, `import.meta.require(...)`, `module.require(...)`): its errors, and the module's own, may carry any text. Read only a listed member, or list this one with why.",
+			abortThrow:
+				"`{{text}}` throws an abort signal's reason, which may be any value with any text. Throw `new StoreError(...)`.",
+			unresolvedKey:
+				"`{{text}}` reads a computed key the rule cannot resolve to a static name, so it may be a promise's `reject`. Use the member's name.",
 			helper:
 				"`{{name}}` is listed as a helper that builds the store's errors, but the store module declares none of that name.",
 		},
@@ -289,6 +432,22 @@ export default {
 			return null;
 		};
 		const writtenAfter = variable => variable.references.some(reference => reference.isWrite() && !reference.init);
+		/**
+		 * The static string an expression is: a string literal, a template with no expression, or a `const` bound to
+		 * one and never written. Undefined when it is not one.
+		 */
+		const staticString = (node, depth = 0) => {
+			const value = bare(node);
+			if (value?.type === "Literal" && typeof value.value === "string") return value.value;
+			if (value?.type === "TemplateLiteral" && value.expressions.length === 0) return value.quasis[0].value.cooked;
+			if (value?.type !== "Identifier" || depth > 8) return undefined;
+			const variable = variableOf(value);
+			const def = variable?.defs.length === 1 ? variable.defs[0] : undefined;
+			if (def?.type !== "Variable" || def.parent?.kind !== "const" || def.node.id !== def.name) return undefined;
+			if (writtenAfter(variable)) return undefined;
+			return staticString(def.node.init, depth + 1);
+		};
+		const memberName = member => memberKey(member, staticString);
 		const isGlobal = (node, names) =>
 			node?.type === "Identifier" && names.has(node.name) && variableOf(node) === null;
 
@@ -357,7 +516,7 @@ export default {
 		const constructorKind = newNode => {
 			const callee = bare(newNode.callee);
 			if (callee?.type === "MemberExpression" && !callee.computed && isGlobal(callee.object, new Set(["Bun"]))) {
-				return BUN_CONSTRUCTORS.has(memberKey(callee)) ? "plain" : null;
+				return BUN_CONSTRUCTORS.has(memberName(callee)) ? "plain" : null;
 			}
 			if (callee?.type !== "Identifier") return null;
 			const variable = variableOf(callee);
@@ -396,7 +555,7 @@ export default {
 				const variable = variableOf(callee);
 				return variable?.defs[0]?.type === "FunctionName" && !writtenAfter(variable) ? callee.name : undefined;
 			}
-			const key = memberKey(callee);
+			const key = memberName(callee);
 			return key?.startsWith("#") && callee.object.type === "ThisExpression" && HELPERS.has(key) ? key : undefined;
 		};
 
@@ -437,7 +596,7 @@ export default {
 			if (fn.params[0] !== def.name) return false;
 			const call = fn.parent;
 			if (call?.type !== "CallExpression") return false;
-			const method = memberKey(bare(call.callee));
+			const method = memberName(bare(call.callee));
 			return (method === "catch" && call.arguments[0] === fn) || (method === "then" && call.arguments[1] === fn);
 		};
 		const checkThrown = (operand, at, how) => {
@@ -446,7 +605,45 @@ export default {
 		/** Whether a call rejects a promise: `reject(...)`, `x.reject(...)`, `Promise.reject(...)`. */
 		const isReject = call => {
 			const callee = bare(call.callee);
-			return (callee?.type === "Identifier" && callee.name === "reject") || memberKey(callee) === "reject";
+			return (callee?.type === "Identifier" && callee.name === "reject") || memberName(callee) === "reject";
+		};
+		/** The name a specifier takes from its module: `{ a as b }` takes `a`, a default import `default`. */
+		const importedName = specifier => {
+			if (specifier.type === "ImportDefaultSpecifier") return "default";
+			const name = specifier.type === "ExportSpecifier" ? specifier.local : specifier.imported;
+			return name.name ?? name.value;
+		};
+		/** The member expression that reads a member of `node` (through the wrappers), or undefined. */
+		const memberRead = node => {
+			let at = node;
+			while (WRAPPERS.has(at.parent?.type)) at = at.parent;
+			const parent = at.parent;
+			return parent?.type === "MemberExpression" && parent.object === at ? parent : undefined;
+		};
+		/** Each value read of a namespace import is a read of a listed name through it (`fs.statSync`). */
+		const checkNamespace = (specifier, module, names) => {
+			for (const variable of sourceCode.getDeclaredVariables(specifier)) {
+				for (const { identifier } of variable.references) {
+					if (inType(identifier)) continue;
+					const member = memberRead(identifier);
+					const name = member && memberName(member);
+					if (name === undefined) {
+						report(identifier, "namespaceRead", {
+							text: shown(member ?? identifier.parent ?? identifier),
+							module,
+							name: identifier.name,
+						});
+					} else if (!names.includes(name)) report(member, "importName", { name, module });
+				}
+			}
+		};
+		/** A read of `process` or `import.meta` is a read of a member the rule lists of it (`process.pid`). */
+		const checkLoaderRead = (node, name) => {
+			const member = memberRead(node);
+			const key = member && memberName(member);
+			if (key === undefined || !LOADERS.get(name).has(key)) {
+				report(node, "loader", { text: shown(member ?? node.parent ?? node), name });
+			}
 		};
 		const visitors = {
 			Literal(node) {
@@ -509,8 +706,54 @@ export default {
 			},
 			CallExpression(node) {
 				const callee = bare(node.callee);
-				if (memberKey(callee) === "constructor") report(node, "constructorCall", { name: shown(callee) });
+				const method = memberName(callee);
+				if (method === "constructor") report(node, "constructorCall", { name: shown(callee) });
 				if (isReject(node)) checkThrown(node.arguments[0], node, shown(callee));
+				// An abort's reason is what a signal throws: `abort(reason)` takes what `throw` takes.
+				if (method === "abort" && node.arguments.length > 0) checkThrown(node.arguments[0], node, shown(callee));
+				if (method === "throwIfAborted") report(node, "abortThrow", { text: shown(node) });
+				if (callee?.type === "MemberExpression" && callee.computed && method === undefined) {
+					report(node, "unresolvedKey", { text: shown(callee) });
+				}
+			},
+			ImportExpression(node) {
+				report(node, "dynamicImport", { text: shown(node) });
+			},
+			TSImportEqualsDeclaration(node) {
+				// `import x = require("m")` loads `m` by `require`.
+				if (node.importKind !== "type" && node.moduleReference.type === "TSExternalModuleReference") {
+					report(node, "dynamicImport", { text: shown(node) });
+				}
+			},
+			MetaProperty(node) {
+				if (node.meta.name === "import" && node.property.name === "meta") checkLoaderRead(node, "import.meta");
+			},
+			"ImportDeclaration, ExportNamedDeclaration, ExportAllDeclaration"(node) {
+				if (!node.source || node.importKind === "type" || node.exportKind === "type") return;
+				const values = (node.specifiers ?? []).filter(
+					specifier => specifier.importKind !== "type" && specifier.exportKind !== "type",
+				);
+				// `import { type X } from "m"`: every name is a type, so it builds nothing, as `import type` does.
+				if (values.length === 0 && node.specifiers?.length > 0) return;
+				const module = node.source.value;
+				const listed = IMPORTS.get(module);
+				if (!listed) {
+					report(node.source, "importModule", { name: module });
+					return;
+				}
+				// `export * from "m"` re-exports every name of `m`.
+				if (node.type === "ExportAllDeclaration") report(node, "importName", { name: "*", module });
+				for (const specifier of values) {
+					if (specifier.type === "ImportNamespaceSpecifier") checkNamespace(specifier, module, listed.names);
+					else if (!listed.names.includes(importedName(specifier))) {
+						report(specifier, "importName", { name: importedName(specifier), module });
+					}
+				}
+			},
+			MemberExpression(node) {
+				// `Promise[key]` with a key the rule cannot read may be its `reject`, wherever it is read.
+				if (!node.computed || memberName(node) !== undefined) return;
+				if (isGlobal(bare(node.object), new Set(["Promise"]))) report(node, "unresolvedKey", { text: shown(node) });
 			},
 			NewExpression(node) {
 				// `new Promise(executor)` is unlisted too: its executor's reject is a function of any name.
@@ -518,8 +761,13 @@ export default {
 			},
 			Property(node) {
 				// `{ reject: other } = Promise.withResolvers()`: the reject function under another name.
-				const key = node.computed ? undefined : (node.key.name ?? node.key.value);
-				if (node.parent?.type !== "ObjectPattern" || key !== "reject") return;
+				if (node.parent?.type !== "ObjectPattern") return;
+				const key = node.computed ? staticString(node.key) : (node.key.name ?? node.key.value);
+				if (key === undefined) {
+					report(node, "unresolvedKey", { text: shown(node) });
+					return;
+				}
+				if (key !== "reject") return;
 				const value = node.value.type === "AssignmentPattern" ? node.value.left : node.value;
 				if (!(value.type === "Identifier" && value.name === "reject"))
 					report(node, "rejectName", { text: shown(node) });
@@ -527,7 +775,7 @@ export default {
 			"Identifier, MemberExpression"(node) {
 				// A reject function read where it is neither called nor handed on.
 				const named =
-					node.type === "Identifier" ? isRead(node) && node.name === "reject" : memberKey(node) === "reject";
+					node.type === "Identifier" ? isRead(node) && node.name === "reject" : memberName(node) === "reject";
 				if (!named || inType(node)) return;
 				let at = node;
 				while (WRAPPERS.has(at.parent?.type)) at = at.parent;
@@ -544,6 +792,15 @@ export default {
 				if (!isRead(node) || inType(node) || variableOf(node) !== null) return;
 				if (GLOBAL_OBJECTS.has(node.name)) {
 					report(node, "globalObject", { name: node.name, text: shown(node.parent ?? node) });
+					return;
+				}
+				// `require`, called or held (`const load = require`), loads a module at run time.
+				if (node.name === "require") {
+					report(node, "dynamicImport", { text: shown(node.parent ?? node) });
+					return;
+				}
+				if (LOADERS.has(node.name)) {
+					checkLoaderRead(node, node.name);
 					return;
 				}
 				if (!BUILDERS.has(node.name)) return;

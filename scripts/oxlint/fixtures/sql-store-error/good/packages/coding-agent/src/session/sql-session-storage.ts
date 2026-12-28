@@ -1,14 +1,49 @@
 // Each form the store may throw or build, which omp/sql-store-error lists, at least once: a mutant that drops a list
 // entry or an allowance turns this tree red.
-import { ConcatSink, logger } from "@oh-my-pi/pi-utils";
+import { randomBytes } from "node:crypto";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import {
+	ConcatSink,
+	type FileLockHandle,
+	getBlobsDir,
+	isEnoent,
+	logger,
+	postmortem,
+	Snowflake,
+	toError as asError,
+} from "@oh-my-pi/pi-utils";
+import { digestStream } from "../utils/file-hash";
+import { BLOB_PREFIX } from "./blob-store";
 import { IndexedSessionStorage, SessionAppendBatchRolledBackError } from "./indexed-session-storage";
 import {
+	canonicalSessionIdPrefixEnd,
+	isCanonicalSessionIdPrefix,
+	MAX_SESSION_HEADER_NESTING,
+	MAX_STORED_SESSION_ID_CHARS,
 	SessionLeaseLostError,
 	SessionReadConflictError,
 	SessionWriteConflictError,
+	sessionHeaderIdInPrefix,
+	sessionIdRowKey,
+	sessionLeaseId,
 	storeUnavailable,
+	storedSessionHeader,
+	storedSessionId,
+	tryAcquireSessionLease,
 } from "./session-storage";
+import { SESSION_TITLE_SLOT_BYTES, SESSION_TITLE_SLOT_ENTRY_TYPE } from "./session-entries";
+import { CANONICAL_SESSION_ID_RE } from "./session-id-format";
+import { decodeSpendSummary, encodeSpendSummary } from "./session-spend";
+import { STALE_STAGING_MS, utf8PartEnd, utf8Parts } from "./session-staging";
 import { eexist, enoent } from "./session-storage-errors";
+import type { SessionTitleUpdate } from "./session-title-slot";
+// Every name a type, from a module the rule does not list: it builds nothing, as `import type` does.
+import { type ZzSessionRow } from "./zz-session-rows";
+import { PG_CONDITIONAL_PARAMETERS, PG_REPAIR_RETRIES, pgOpening } from "./sql-session-postgres-settings";
+// A listed name of a listed module, re-exported under another name.
+export { BLOB_PREFIX as LISTED_PREFIX } from "./blob-store";
 
 /** The one factory of store messages: it writes the prefix before the text it is given. */
 class StoreError extends Error {
@@ -120,4 +155,66 @@ export class Store {
 			new Storage(),
 		];
 	}
+}
+
+/**
+ * Each listed name read (through a namespace import by a dot or a static key, a type read of the namespace too), the
+ * process's listed member, an abort whose reason is a StoreError, and promise members named by static keys.
+ */
+export async function listedForms(
+	controller: AbortController,
+	update: SessionTitleUpdate,
+	row: ZzSessionRow,
+	lock: FileLockHandle,
+	stats: fs.Stats,
+): Promise<unknown[]> {
+	controller.abort(new StoreError("an abort whose reason is the store's error"));
+	const method = "reject";
+	const { ["resolve"]: settle, promise } = Promise.withResolvers<void>();
+	settle();
+	await promise;
+	return [
+		randomBytes,
+		fs.closeSync,
+		fs.openSync,
+		fs["statSync"],
+		os.hostname,
+		path.join,
+		path.resolve,
+		getBlobsDir,
+		isEnoent,
+		postmortem,
+		Snowflake,
+		asError,
+		digestStream,
+		BLOB_PREFIX,
+		canonicalSessionIdPrefixEnd,
+		isCanonicalSessionIdPrefix,
+		MAX_SESSION_HEADER_NESTING,
+		MAX_STORED_SESSION_ID_CHARS,
+		sessionHeaderIdInPrefix,
+		sessionIdRowKey,
+		sessionLeaseId,
+		storedSessionHeader,
+		storedSessionId,
+		tryAcquireSessionLease,
+		SESSION_TITLE_SLOT_BYTES,
+		SESSION_TITLE_SLOT_ENTRY_TYPE,
+		CANONICAL_SESSION_ID_RE,
+		decodeSpendSummary,
+		encodeSpendSummary,
+		STALE_STAGING_MS,
+		utf8PartEnd,
+		utf8Parts,
+		PG_CONDITIONAL_PARAMETERS,
+		PG_REPAIR_RETRIES,
+		pgOpening,
+		process.pid,
+		update,
+		row,
+		lock,
+		stats,
+		Promise[method](new StoreError("a rejection through a const key")),
+		Promise[`resolve`](1),
+	];
 }

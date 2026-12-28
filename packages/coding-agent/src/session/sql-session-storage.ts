@@ -2069,25 +2069,42 @@ function pgCancelReason(error: Error, sqlstate: string | undefined): StoreErrorR
 	return sqlstate === "57014" ? "cancelled" : undefined;
 }
 /**
+ * How many errors {@link storeErrorFields} reads of one failure at most, in all: its cause chain and the errors it
+ * holds share this one budget.
+ */
+const STORE_ERROR_FIELDS_ERRORS = 64;
+/**
  * What a log of a failed store step tells of `error`: its SQLSTATE (PostgreSQL's `errno`, MySQL's `sqlState`),
  * Bun's error code and its {@link StoreErrorReason}, from `error` or the first error of its `cause` chain that
- * has any of them, and the message of a {@link StoreError}. Never another message: a pooler's or a wrapped
- * client's text can quote the connection string it tried, and the logger writes what it is given.
+ * has any of them, the message of the first {@link StoreError} on that chain, and under `errors` the message of
+ * every other StoreError the failure holds: on the chain, in each AggregateError's own `errors` (`Promise.any`
+ * rejects with one, of what it was given), and in their causes and errors in turn, in the order a walk depth
+ * first meets them. Each error is read once, so a cycle ends the walk, and at most
+ * {@link STORE_ERROR_FIELDS_ERRORS} are read in all, the chain's included. Never another message: a pooler's or
+ * a wrapped client's text can quote the connection string it tried, and the logger writes what it is given.
+ *
+ * @internal Exported for its tests.
  */
-function storeErrorFields(error: unknown): {
+export function storeErrorFields(error: unknown): {
 	sqlstate: string | null;
 	code: string | null;
 	reason: StoreErrorReason | null;
 	message?: string;
+	errors?: string[];
 } {
-	let at: unknown = error;
 	// The outermost error this repository wrote, if any: it gives the message and, where it has one, the
 	// reason. The walk does NOT stop at it — a store wrapper such as FenceLockRefused carries the driver's
 	// error as its cause, and hiding that cause's SQLSTATE would lose the 55P03 recovery reads.
 	let ours: StoreError | undefined;
 	/** The first codes in the chain, which may be above or below the store's own error. */
 	let codes: { sqlstate: string | null; code: string | null; reason: StoreErrorReason | null } | undefined;
-	for (let depth = 0; depth <= 4 && at instanceof Error; depth++) {
+	// The chain is read to its end: a coded wrapper can carry a store refusal as its cause, and a store refusal a
+	// coded driver error as its. `read` is the whole failure's budget: the chain's errors count once, and the walk
+	// below reads them again at no cost.
+	const read = new Set<Error>();
+	let at: unknown = error;
+	while (at instanceof Error && !read.has(at) && read.size < STORE_ERROR_FIELDS_ERRORS) {
+		read.add(at);
 		const sqlState = "sqlState" in at && typeof at.sqlState === "string" ? at.sqlState : undefined;
 		const sqlstate = pgSqlstate(at) ?? sqlState;
 		const code = pgErrorCode(at);
@@ -2095,13 +2112,32 @@ function storeErrorFields(error: unknown): {
 		if (codes === undefined && (sqlstate !== undefined || code !== undefined)) {
 			codes = { sqlstate: sqlstate ?? null, code: code ?? null, reason: pgCancelReason(at, sqlstate) ?? null };
 		}
-		// Both halves are wanted, and they sit at different depths: a coded wrapper can carry a store refusal
-		// as its cause, and a store refusal can carry a coded driver error as its. Stopping at the first of
-		// either loses the other, so the walk runs on until it has both or the chain ends.
-		if (codes !== undefined && ours !== undefined) break;
 		at = at.cause;
 	}
-	const fields = codes ?? { sqlstate: null, code: null, reason: null };
+	// Every other store refusal the failure holds, however deep: an AggregateError's member can be another
+	// AggregateError (`Promise.any` of `Promise.any`), or a wrapper whose cause is the refusal.
+	const held: string[] = [];
+	const visited = new Set<Error>();
+	const next: unknown[] = [error];
+	while (next.length > 0) {
+		const each = next.pop();
+		if (!(each instanceof Error) || visited.has(each)) continue;
+		if (!read.has(each)) {
+			if (read.size >= STORE_ERROR_FIELDS_ERRORS) continue;
+			read.add(each);
+		}
+		visited.add(each);
+		if (each instanceof StoreError && each !== ours) held.push(each.message);
+		const inner: unknown[] = each instanceof AggregateError && Array.isArray(each.errors) ? each.errors : [];
+		next.push(each.cause);
+		for (let index = Math.min(inner.length, STORE_ERROR_FIELDS_ERRORS) - 1; index >= 0; index--) {
+			next.push(inner[index]);
+		}
+	}
+	const fields = {
+		...(codes ?? { sqlstate: null, code: null, reason: null }),
+		...(held.length > 0 ? { errors: held } : {}),
+	};
 	if (!ours) return fields;
 	return { ...fields, reason: ours.reason ?? fields.reason, message: ours.message };
 }
@@ -6408,7 +6444,9 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		const without = (reason: string, level: "debug" | "warn" = "warn"): void => {
 			// A table that is simply not there is the documented optional case, and says so quietly; a table that is
 			// there and cannot take the record is a deployment that meant to have one, so it is said out loud.
-			logger[level]("SqlSessionStorage records no blobs a delete keeps", { table: name, reason });
+			const context = { table: name, reason };
+			if (level === "warn") logger.warn("SqlSessionStorage records no blobs a delete keeps", context);
+			else logger.debug("SqlSessionStorage records no blobs a delete keeps", context);
 		};
 		// MySQL and MariaDB alone reserve a connection for this. There the kept table's statements take a METADATA
 		// lock, whose wait is `lock_wait_timeout` and not `innodb_lock_wait_timeout`, and the settings that bound
