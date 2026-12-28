@@ -1,69 +1,91 @@
 {
  "jobs": [
   {
-   "id": "static",
+   "id": "b1",
    "os": "ubuntu-24.04",
    "addon": false,
    "commit": "7cdc7cddd44a7993fcc57b0c0d1f60fb8a8a6ce0",
    "steps": [
     {
-     "name": "types, the commit",
-     "cmd": [
-      "bun",
-      "check",
-      "--no-script",
-      "-p",
-      "tsconfig.tools.json"
-     ],
-     "expect": "exit0"
-    },
-    {
-     "name": "types, a planted error in the test",
-     "cmd": [
-      "bun",
-      "check",
-      "--no-script",
-      "-p",
-      "tsconfig.tools.json"
-     ],
-     "expect": "report",
-     "files": {
-      "scripts/test-preload-cleanup.test.ts": "planted-cleanup.test.ts"
-     }
-    },
-    {
-     "name": "types, a planted error in test-env.ts",
-     "cmd": [
-      "bun",
-      "check",
-      "--no-script",
-      "-p",
-      "tsconfig.tools.json"
-     ],
-     "expect": "report",
-     "files": {
-      "scripts/test-env.ts": "planted-test-env.ts"
-     }
-    },
-    {
-     "name": "lint and format, the commit",
+     "name": "types, lint, format",
      "cmd": [
       "bash",
       "-c",
-      "export PATH=$(dirname $(ls -d /opt/hostedtoolcache/node/*/x64/bin/node | sort -V | tail -1)):$PATH; node --version && node node_modules/oxlint/bin/oxlint scripts && node node_modules/oxfmt/bin/oxfmt --check 'scripts/**/*.ts'"
+      "export PATH=$(dirname $(ls -d /opt/hostedtoolcache/node/*/x64/bin/node | sort -V | tail -1)):$PATH; bun check --no-script -p tsconfig.tools.json && node node_modules/oxlint/bin/oxlint scripts && node node_modules/oxfmt/bin/oxfmt --check 'scripts/**/*.ts'"
      ],
-     "expect": "exit0"
+     "expect": "exit0",
+     "files": {
+      "scripts/test-preload-cleanup.test.ts": "test-preload-cleanup.test.ts",
+      "scripts/test-env.ts": "new-test-env.ts"
+     }
     },
     {
-     "name": "lint and format, planted",
+     "name": "cleanup tests, corrected",
      "cmd": [
-      "bash",
-      "-c",
-      "export PATH=$(dirname $(ls -d /opt/hostedtoolcache/node/*/x64/bin/node | sort -V | tail -1)):$PATH; node --version && node node_modules/oxlint/bin/oxlint scripts && node node_modules/oxfmt/bin/oxfmt --check 'scripts/**/*.ts'"
+      "bun",
+      "test",
+      "scripts/test-preload-cleanup.test.ts"
+     ],
+     "expect": "pass",
+     "files": {
+      "scripts/test-preload-cleanup.test.ts": "test-preload-cleanup.test.ts",
+      "scripts/test-env.ts": "new-test-env.ts"
+     },
+     "tmp": 1
+    },
+    {
+     "name": "cleanup tests, 7cdc7cddd44a's test-env.ts",
+     "cmd": [
+      "bun",
+      "test",
+      "scripts/test-preload-cleanup.test.ts"
+     ],
+     "expect": {
+      "fail": [
+       "stay while a process that forbids inspection"
+      ]
+     },
+     "files": {
+      "scripts/test-preload-cleanup.test.ts": "test-preload-cleanup.test.ts"
+     },
+     "tmp": 1
+    },
+    {
+     "name": "cleanup tests, broken: an unreadable process counts as a user",
+     "cmd": [
+      "bun",
+      "test",
+      "scripts/test-preload-cleanup.test.ts"
      ],
      "expect": "report",
      "files": {
-      "scripts/test-env.ts": "planted-test-env.ts"
+      "scripts/test-preload-cleanup.test.ts": "test-preload-cleanup.test.ts",
+      "scripts/test-env.ts": "broken-unreadable-counts.ts"
+     },
+     "tmp": 1
+    },
+    {
+     "name": "stress",
+     "cmd": [
+      "bun",
+      "{here}/stress.ts"
+     ],
+     "expect": "exit0",
+     "files": {
+      "scripts/test-preload-cleanup.test.ts": "test-preload-cleanup.test.ts",
+      "scripts/test-env.ts": "new-test-env.ts"
+     }
+    },
+    {
+     "name": "measure",
+     "cmd": [
+      "bun",
+      "{here}/measure.ts"
+     ],
+     "expect": "report",
+     "files": {
+      "scripts/test-preload-cleanup.test.ts": "test-preload-cleanup.test.ts",
+      "scripts/test-env.ts": "new-test-env.ts"
      }
     }
    ]

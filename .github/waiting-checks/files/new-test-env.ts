@@ -461,25 +461,31 @@ function isProcessAlive(pid: number): boolean {
  * arguments it started with name the entry, or its working directory is in it. A child has them in
  * its environment, as HOME, the config root or the first entry of PATH, and can outlive the owner:
  * when `scripts/ci-test-ts.ts` is killed, the `bun test` it started runs on. A person's shell shows
- * in its working directory, and their pager or editor in its arguments. A process whose files under
- * /proc this account may not read, another account's, is passed over: `mkdtemp` opens the directory
- * to this account alone, so only root's could use it.
+ * in its working directory, and their pager or editor in its arguments.
+ *
+ * Linux shows every account a process's arguments, but refuses its environment and working directory
+ * when the process is another account's or forbids inspection, as ssh-agent does. Such a process
+ * keeps a directory only when its arguments name it, and is passed over otherwise, even if it uses
+ * one: counted as a user of every directory, one ssh-agent would stop the sweep for as long as it runs.
  */
 function namesInUse(names: readonly string[]): Set<string> {
 	const used = new Set<string>();
 	for (const pid of fs.readdirSync("/proc")) {
 		if (!/^\d+$/.test(pid)) continue;
-		let uses: string[];
-		try {
-			uses = [
-				fs.readlinkSync(`/proc/${pid}/cwd`),
-				fs.readFileSync(`/proc/${pid}/environ`, "utf8"),
-				fs.readFileSync(`/proc/${pid}/cmdline`, "utf8"),
-			];
-		} catch {
-			continue;
+		// Each on its own: a refused one says nothing about the others.
+		for (const read of [
+			() => fs.readlinkSync(`/proc/${pid}/cwd`),
+			() => fs.readFileSync(`/proc/${pid}/environ`, "utf8"),
+			() => fs.readFileSync(`/proc/${pid}/cmdline`, "utf8"),
+		]) {
+			let use: string;
+			try {
+				use = read();
+			} catch {
+				continue;
+			}
+			for (const name of names) if (use.includes(name)) used.add(name);
 		}
-		for (const name of names) if (uses.some(use => use.includes(name))) used.add(name);
 	}
 	return used;
 }
@@ -488,9 +494,9 @@ function namesInUse(names: readonly string[]): Set<string> {
  * Removes the directories {@link makeOwnedTempDir} made for processes that ended before they could
  * remove them (SIGKILL, a crash, SIGTERM, Ctrl-C). One goes only when all of this holds: its name is
  * exactly such a name, of this kernel and pid namespace; its pid names no process now (one that a
- * new process has taken since keeps it until that one ends); no live process uses it
- * ({@link namesInUse}); and it is a directory, not a link, of this account. What cannot be read or
- * removed stays, and never stops the run that is starting.
+ * new process has taken since keeps it until that one ends); no live process is seen to use it
+ * ({@link namesInUse}); and it is a directory, not a link, of this account. A directory that cannot
+ * be examined or removed stays, and never stops the run that is starting.
  *
  * The preload listens to no signal, which would remove the directories at once: a listener runs only
  * when the test yields, so a test in an endless loop would no longer end on SIGTERM or Ctrl-C.

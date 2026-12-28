@@ -386,6 +386,46 @@ describe("the test preload's temporary directories", () => {
 		CASE_TIMEOUT_MS,
 	);
 
+	// Root may inspect every process.
+	it.skipIf(!SWEEPS || process.getuid?.() === 0)(
+		"stay while a process that forbids inspection has them in its arguments, which stops no other's removal",
+		async () => {
+			const dirs = makeRunDirs(1);
+			try {
+				const run = startRun(dirs, "hang");
+				await waitForProbes(dirs, 1);
+				const [root, bin] = probeDirsOf(dirs, run.pid);
+				run.kill("SIGKILL");
+				await run.exited;
+				// Linux lets no process of this account inspect one whose program the account may not read.
+				const program = path.join(dirs.dir, "sh");
+				fs.copyFileSync("/bin/sh", program);
+				fs.chmodSync(program, 0o111);
+				const closed = Bun.spawn([program, "-c", "read line", "sh", path.join(root!, "socket")], {
+					cwd: dirs.dir,
+					env: {},
+					stdin: "pipe",
+					stdout: "ignore",
+					stderr: "ignore",
+				});
+				try {
+					expect(() => fs.readlinkSync(`/proc/${closed.pid}/cwd`)).toThrow("EACCES");
+					expect(() => fs.readFileSync(`/proc/${closed.pid}/environ`)).toThrow("EACCES");
+					await runAgain(dirs);
+					expect({ root: fs.existsSync(root!), bin: fs.existsSync(bin!) }).toEqual({ root: true, bin: false });
+				} finally {
+					closed.kill("SIGKILL");
+					await closed.exited;
+				}
+				await runAgain(dirs);
+				expect(preloadDirs(dirs.tmp)).toEqual([]);
+			} finally {
+				await endCase(dirs);
+			}
+		},
+		CASE_TIMEOUT_MS,
+	);
+
 	it.skipIf(!SWEEPS)(
 		"are swept only when ours, with an owner of this kernel and pid namespace that is gone, and in no one's use",
 		async () => {
@@ -394,8 +434,8 @@ describe("the test preload's temporary directories", () => {
 				await runAgain(dirs);
 				// The probe's process has ended. Its directory was `omp-test-root-<pid>-<kernel>-XXXXXX`.
 				const [ended] = probePids(dirs);
-				const [, kernel = ""] =
-					new RegExp(`^omp-test-root-${ended}-(.+)-[^-]{6}$`).exec(path.basename(probeDirsOf(dirs, ended!)[0]!)) ?? [];
+				const [root] = probeDirsOf(dirs, ended!);
+				const [, kernel = ""] = /^omp-test-root-\d+-(.+)-[^-]{6}$/.exec(path.basename(root!)) ?? [];
 				expect(kernel).not.toBe("");
 				const otherKernel = `${kernel[0] === "0" ? "1" : "0"}${kernel.slice(1)}`;
 				const removed = [`omp-test-root-${ended}-${kernel}-dead01`, `omp-test-bin-${ended}-${kernel}-dead02`];
