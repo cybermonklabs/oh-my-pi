@@ -189,6 +189,43 @@ describe("github-cache db layer", () => {
 		expect(getCached("gitlab.com/g/p", "mr-diff", 1, false)?.rendered).toBe("mr-diff-body");
 	});
 
+	it("keeps the schema version a newer omp wrote, so that omp does not drop the shared rows", () => {
+		// A newer omp on the same host shares this file and drops its live table
+		// whenever it reads a version below its own.
+		const newer = new Database(process.env.OMP_GITHUB_CACHE_DB!);
+		newer.run(`
+			CREATE TABLE github_view_cache (
+				auth_key TEXT NOT NULL, repo TEXT NOT NULL,
+				kind TEXT NOT NULL CHECK (kind IN ('issue','pr','pr-diff','mr','mr-diff','gl-issue')),
+				number INTEGER NOT NULL, include_comments INTEGER NOT NULL, fetched_at INTEGER NOT NULL,
+				payload TEXT NOT NULL, rendered TEXT NOT NULL, source_url TEXT, revision TEXT,
+				PRIMARY KEY (auth_key, repo, kind, number, include_comments)
+			);
+			PRAGMA user_version = 6;
+		`);
+		newer.close();
+		resetCacheForTests();
+
+		putCached({
+			authKey: TEST_AUTH_KEY,
+			repo: TEST_REPO,
+			kind: "pr-diff",
+			number: 7,
+			includeComments: false,
+			payload: { unified: "", files: [] },
+			rendered: "diff-body",
+		});
+		resetCacheForTests();
+
+		const raw = new Database(process.env.OMP_GITHUB_CACHE_DB!);
+		try {
+			expect(raw.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version).toBe(6);
+		} finally {
+			raw.close();
+		}
+		expect(getCached(TEST_REPO, "pr-diff", 7, false, TEST_AUTH_KEY)?.rendered).toBe("diff-body");
+	});
+
 	it("preserves rows across openDb() and honors the configured hard TTL via per-lookup sweep", async () => {
 		const DAY_MS = 86_400_000;
 		const fourteenDaysAgo = Date.now() - 14 * DAY_MS;

@@ -149,10 +149,24 @@ export function openDb(): Database | null {
 				source_url       TEXT,
 				PRIMARY KEY (auth_key, repo, kind, number, include_comments, fetched_at)
 			);
+			CREATE TABLE IF NOT EXISTS github_pr_diff_revision (
+				auth_key   TEXT    NOT NULL,
+				repo       TEXT    NOT NULL,
+				number     INTEGER NOT NULL,
+				account    TEXT    NOT NULL,
+				base_sha   TEXT    NOT NULL,
+				head_sha   TEXT    NOT NULL,
+				fetched_at INTEGER NOT NULL,
+				rendered   TEXT    NOT NULL,
+				PRIMARY KEY (auth_key, repo, number)
+			);
 			CREATE INDEX IF NOT EXISTS idx_github_view_cache_fetched ON github_view_cache(fetched_at);
 			CREATE INDEX IF NOT EXISTS idx_github_view_cache_generation_retained ON github_view_cache_generation(retained_at);
-			PRAGMA user_version = 4;
+			CREATE INDEX IF NOT EXISTS idx_github_pr_diff_revision_fetched ON github_pr_diff_revision(fetched_at);
 		`);
+		// Never lower the version: a newer omp sharing this file drops its live
+		// table, every session's rows with it, when it finds a version below its own.
+		if (userVersion === undefined || userVersion < 4) db.run("PRAGMA user_version = 4");
 		protectDbFiles(dbPath);
 		cachedDb = db;
 		// No eviction on open: the default hard TTL is a coarse
@@ -172,8 +186,56 @@ function evictExpired(db: Database, hardTtlMs: number): void {
 		const cutoff = Date.now() - hardTtlMs;
 		db.query("DELETE FROM github_view_cache WHERE fetched_at < ?").run(cutoff);
 		db.query("DELETE FROM github_view_cache_generation WHERE retained_at < ?").run(cutoff);
+		db.query("DELETE FROM github_pr_diff_revision WHERE fetched_at < ?").run(cutoff);
 	} catch (err) {
 		logger.debug("github cache: eviction failed", { err: String(err) });
+	}
+}
+
+/**
+ * A pull request diff too large for `gh pr diff`, with the base and head
+ * commits it was read between and the GitHub account gh read it as. Push
+ * invalidation leaves these rows alone: a diff between two commits stays true,
+ * so a reader checks the live commits and account and reuses the row instead
+ * of reading every file page again.
+ */
+export interface PrDiffAtRevision {
+	account: string;
+	baseSha: string;
+	headSha: string;
+	rendered: string;
+}
+
+export function getPrDiffAtRevision(authKey: string, repo: string, number: number): PrDiffAtRevision | null {
+	const db = openDb();
+	if (!db) return null;
+	try {
+		const row = db
+			.query(
+				"SELECT account, base_sha, head_sha, rendered FROM github_pr_diff_revision WHERE auth_key = ? AND repo = ? AND number = ?",
+			)
+			.get(authKey, normalizeRepo(repo), number) as
+			| { account: string; base_sha: string; head_sha: string; rendered: string }
+			| undefined;
+		return row
+			? { account: row.account, baseSha: row.base_sha, headSha: row.head_sha, rendered: row.rendered }
+			: null;
+	} catch (err) {
+		logger.debug("github cache: revision diff read failed", { err: String(err) });
+		return null;
+	}
+}
+
+export function putPrDiffAtRevision(authKey: string, repo: string, number: number, diff: PrDiffAtRevision): void {
+	const db = openDb();
+	if (!db) return;
+	try {
+		db.query(
+			"INSERT OR REPLACE INTO github_pr_diff_revision (auth_key, repo, number, account, base_sha, head_sha, fetched_at, rendered) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+		).run(authKey, normalizeRepo(repo), number, diff.account, diff.baseSha, diff.headSha, Date.now(), diff.rendered);
+		protectDbFiles(getGithubCacheDbPath());
+	} catch (err) {
+		logger.debug("github cache: revision diff write failed", { err: String(err) });
 	}
 }
 
@@ -658,6 +720,7 @@ export function clearAll(): void {
 	try {
 		db.query("DELETE FROM github_view_cache").run();
 		db.query("DELETE FROM github_view_cache_generation").run();
+		db.query("DELETE FROM github_pr_diff_revision").run();
 	} catch (err) {
 		logger.debug("github cache: clear failed", { err: String(err) });
 	}

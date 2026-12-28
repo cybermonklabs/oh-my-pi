@@ -1,11 +1,15 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import { type ForgeCliSpec, runForgeCli } from "@oh-my-pi/pi-coding-agent/utils/forge-cli";
+import { github } from "@oh-my-pi/pi-coding-agent/utils/github";
 
 const spec: ForgeCliSpec = {
 	bin: process.execPath,
 	displayName: "fixture forge",
 	installMessage: "fixture runtime unavailable",
-	env: { ...process.env },
+	env: {},
 	timeoutMs: 10_000,
 };
 const captureBytes = 8 * 1024 * 1024;
@@ -52,5 +56,46 @@ describe("forge stdout capture completeness", () => {
 
 		expect(result.stdout).toBe(marker);
 		expect(result.stdoutTruncated).not.toBe(true);
+	});
+});
+
+describe("forge spawn environment", () => {
+	const saved = { PATH: process.env.PATH, OMP_SESSION_ID: process.env.OMP_SESSION_ID, GH_REPO: process.env.GH_REPO };
+	let tmp: string | undefined;
+
+	afterEach(() => {
+		for (const [name, value] of Object.entries(saved)) {
+			if (value === undefined) delete process.env[name];
+			else process.env[name] = value;
+		}
+		if (tmp) fs.rmSync(tmp, { recursive: true, force: true });
+		tmp = undefined;
+	});
+
+	/** Put a `gh` on PATH that prints the named variable. */
+	function fakeGhPrinting(variable: string): void {
+		tmp = fs.mkdtempSync(path.join(os.tmpdir(), "forge-env-"));
+		fs.writeFileSync(path.join(tmp, "gh"), `#!/bin/sh\nprintf "%s" "$${variable}"\n`, { mode: 0o755 });
+		process.env.PATH = `${tmp}${path.delimiter}${saved.PATH ?? ""}`;
+	}
+
+	it("gives gh the environment of the moment it runs, not of module load", async () => {
+		// Set after `utils/github` loaded, as a session_start hook sets the session id.
+		fakeGhPrinting("OMP_SESSION_ID");
+		process.env.OMP_SESSION_ID = "session-set-after-load";
+
+		const result = await github.run(process.cwd(), ["--version"]);
+
+		expect(result.exitCode).toBe(0);
+		expect(result.stdout).toBe("session-set-after-load");
+	});
+
+	it("puts a call's own variables over the process environment", async () => {
+		fakeGhPrinting("GH_REPO");
+		process.env.GH_REPO = "process/repo";
+
+		const result = await github.run(process.cwd(), ["--version"], undefined, { env: { GH_REPO: "call/repo" } });
+
+		expect(result.stdout).toBe("call/repo");
 	});
 });

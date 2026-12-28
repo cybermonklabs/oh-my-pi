@@ -5,11 +5,16 @@ import { appendRepoFlag, ghApiHostArgs, parseRepoRef } from "./gh-common";
 import type { ViewLookupResult } from "./gh-view";
 import {
 	getOrFetchView,
+	getPrDiffAtRevision,
 	getRetainedGeneration,
+	type PrDiffAtRevision,
+	putPrDiffAtRevision,
+	resolveCacheTtl,
 	retainCachedGeneration,
 	resolveGithubCacheAuthKey,
 } from "./github-cache";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolAbortError } from "./tool-errors";
 
 export const PR_DIFF_FILES_PAGE_SIZE = 100;
 export const PR_DIFF_FILES_MAX = 3000;
@@ -282,9 +287,19 @@ export interface GhPrFileApi {
 	patch?: string;
 }
 
-export interface GhPrApi {
-	changed_files?: number;
+/** The base and head commits a large diff is read between, and the account gh reads it as. */
+type PrRevision = Omit<PrDiffAtRevision, "rendered">;
+
+interface GhPrRevisionResponse {
+	data?: {
+		viewer?: { login?: string };
+		repository?: { pullRequest?: { baseRefOid?: string; headRefOid?: string; changedFiles?: number } | null } | null;
+	};
 }
+
+// GraphQL, because no REST response names the account it was served to.
+const PR_REVISION_QUERY =
+	"query($owner: String!, $name: String!, $number: Int!) { viewer { login } repository(owner: $owner, name: $name) { pullRequest(number: $number) { baseRefOid headRefOid changedFiles } } }";
 
 /**
  * GitHub rejects the aggregate PR diff endpoint with HTTP 406 once the diff
@@ -377,17 +392,12 @@ export async function fetchPrDiffViaFilesApi(
 	repo: string,
 	number: number,
 	signal: AbortSignal | undefined,
+	changedFiles: number | undefined,
 ): Promise<string> {
 	const ref = parseRepoRef(repo);
-	const pull = await github.json<GhPrApi>(
-		cwd,
-		["api", ...ghApiHostArgs(ref), "--method", "GET", `/repos/${ref.slug}/pulls/${number}`],
-		signal,
-		{ repoProvided: true },
-	);
-	if ((pull.changed_files ?? 0) > PR_DIFF_FILES_MAX) {
+	if ((changedFiles ?? 0) > PR_DIFF_FILES_MAX) {
 		throw new ToolError(
-			`Pull request changes ${pull.changed_files} files, exceeding GitHub's ${PR_DIFF_FILES_MAX}-file limit for the per-file diff API.`,
+			`Pull request changes ${changedFiles} files, exceeding GitHub's ${PR_DIFF_FILES_MAX}-file limit for the per-file diff API.`,
 		);
 	}
 
@@ -424,25 +434,116 @@ export async function fetchPrDiffViaFilesApi(
 	return sections.length > 0 ? `${sections.join("\n")}\n` : "";
 }
 
+/** One pull request read: its revision when the account and both commits are known, and its file count. */
+async function readPrRevision(
+	cwd: string,
+	repo: string,
+	number: number,
+	signal: AbortSignal | undefined,
+): Promise<{ revision: PrRevision | undefined; changedFiles: number | undefined }> {
+	const ref = parseRepoRef(repo);
+	const [owner = "", name = ""] = ref.slug.split("/");
+	const response = await github.json<GhPrRevisionResponse>(
+		cwd,
+		[
+			"api",
+			"graphql",
+			...ghApiHostArgs(ref),
+			"-f",
+			`query=${PR_REVISION_QUERY}`,
+			"-f",
+			`owner=${owner}`,
+			"-f",
+			`name=${name}`,
+			"-F",
+			`number=${number}`,
+		],
+		signal,
+		// A GraphQL call names no repository in its path; GH_REPO names it for a gh that picks credentials by repository.
+		{ repoProvided: true, env: { GH_REPO: repo } },
+	);
+	const account = response.data?.viewer?.login;
+	const pull = response.data?.repository?.pullRequest;
+	const baseSha = pull?.baseRefOid;
+	const headSha = pull?.headRefOid;
+	return {
+		revision: account && baseSha && headSha ? { account, baseSha, headSha } : undefined,
+		changedFiles: pull?.changedFiles,
+	};
+}
+
+/**
+ * Read a diff too large for `gh pr diff`. The copy stored for the PR is reused
+ * while its base and head commits and the account gh reads as are unchanged,
+ * so a reread costs one pull request read instead of every file page.
+ */
+async function fetchLargePrDiff(
+	cwd: string,
+	repo: string,
+	number: number,
+	signal: AbortSignal | undefined,
+	revisionKey: string | null,
+	stored: PrDiffAtRevision | null,
+): Promise<string> {
+	const { revision, changedFiles } = await readPrRevision(cwd, repo, number, signal);
+	if (
+		stored &&
+		revision &&
+		stored.account === revision.account &&
+		stored.baseSha === revision.baseSha &&
+		stored.headSha === revision.headSha
+	) {
+		return stored.rendered;
+	}
+	const text = await fetchPrDiffViaFilesApi(cwd, repo, number, signal, changedFiles);
+	if (!revisionKey || !revision) return text;
+	// Each file page is its own read, so a push between them mixes two heads.
+	let after: PrRevision | undefined;
+	try {
+		after = (await readPrRevision(cwd, repo, number, signal)).revision;
+	} catch (err) {
+		if (err instanceof ToolAbortError) throw err;
+		logger.debug("pull request reread after the file pages failed; large diff not stored", {
+			repo,
+			number,
+			err: String(err),
+		});
+	}
+	if (after && (after.baseSha !== revision.baseSha || after.headSha !== revision.headSha)) {
+		throw new ToolError(`${repo}#${number} changed while its diff was read; read it again.`);
+	}
+	if (after?.account === revision.account) {
+		putPrDiffAtRevision(revisionKey, repo, number, { ...revision, rendered: text });
+	}
+	return text;
+}
+
 export async function fetchPrDiffFresh(
 	cwd: string,
 	repo: string,
 	number: number,
 	signal: AbortSignal | undefined,
+	revisionKey: string | null = null,
 ): Promise<{ rendered: string; sourceUrl: string | undefined; payload: PrDiffPayload }> {
-	const args = ["pr", "diff", String(number), "--color", "never"];
-	appendRepoFlag(args, repo, String(number));
+	// A stored copy means `gh pr diff` already refused this PR as too large.
+	const stored = revisionKey ? getPrDiffAtRevision(revisionKey, repo, number) : null;
 	let text: string;
-	try {
-		text = await github.text(cwd, args, signal, { repoProvided: true, trimOutput: false });
-	} catch (err) {
-		if (!isPrDiffTooLargeError(err)) throw err;
-		logger.debug("gh pr diff exceeded GitHub's aggregate line limit; falling back to per-file API", {
-			repo,
-			number,
-			err: String(err),
-		});
-		text = await fetchPrDiffViaFilesApi(cwd, repo, number, signal);
+	if (stored) {
+		text = await fetchLargePrDiff(cwd, repo, number, signal, revisionKey, stored);
+	} else {
+		const args = ["pr", "diff", String(number), "--color", "never"];
+		appendRepoFlag(args, repo, String(number));
+		try {
+			text = await github.text(cwd, args, signal, { repoProvided: true, trimOutput: false });
+		} catch (err) {
+			if (!isPrDiffTooLargeError(err)) throw err;
+			logger.debug("gh pr diff exceeded GitHub's aggregate line limit; falling back to per-file API", {
+				repo,
+				number,
+				err: String(err),
+			});
+			text = await fetchLargePrDiff(cwd, repo, number, signal, revisionKey, null);
+		}
 	}
 	const payload = parsePrUnifiedDiff(text);
 	// `rendered` already carries the verbatim diff; blank the payload copy so
@@ -459,7 +560,8 @@ export async function fetchPrDiffFresh(
  */
 export async function getOrFetchPrDiff(options: PrDiffLookupOptions): Promise<ViewLookupResult<PrDiffPayload>> {
 	const authKey = options.cacheAuthKey === undefined ? (resolveGithubCacheAuthKey() ?? null) : options.cacheAuthKey;
-	const doFetch = () => fetchPrDiffFresh(options.cwd, options.repo, options.number, options.signal);
+	const revisionKey = authKey !== null && resolveCacheTtl(options.settings).enabled ? authKey : null;
+	const doFetch = () => fetchPrDiffFresh(options.cwd, options.repo, options.number, options.signal, revisionKey);
 	const lookup = await getOrFetchView<PrDiffPayload>({
 		repo: options.repo,
 		kind: "pr-diff",

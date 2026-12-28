@@ -20,6 +20,10 @@ import {
 	tryResolveCurrentRepoFresh,
 } from "@oh-my-pi/pi-coding-agent/tools/gh-common";
 import { sanitizeRemoteName } from "@oh-my-pi/pi-coding-agent/tools/gh-pr-checkout";
+import {
+	invalidatePullRequestsForRepo,
+	resetForTests as resetCacheForTests,
+} from "@oh-my-pi/pi-coding-agent/tools/github-cache";
 import { github } from "@oh-my-pi/pi-coding-agent/utils/github";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import { withRepoLock } from "@oh-my-pi/pi-coding-agent/utils/repo-lock";
@@ -304,11 +308,21 @@ describe("getOrFetchPrDiff diff-too-large fallback", () => {
 		);
 	}
 
+	/** The GraphQL pull request read, as GitHub answers it. */
+	function pullRequestRead(changedFiles: number): never {
+		return {
+			data: {
+				viewer: { login: "agent" },
+				repository: { pullRequest: { baseRefOid: "a".repeat(40), headRefOid: "1".repeat(40), changedFiles } },
+			},
+		} as never;
+	}
+
 	it("reassembles a unified diff from the per-file API when gh pr diff returns HTTP 406", async () => {
 		vi.spyOn(github, "text").mockRejectedValue(http406());
 		const jsonSpy = vi
 			.spyOn(github, "json")
-			.mockResolvedValueOnce({ changed_files: 2 } as never)
+			.mockResolvedValueOnce(pullRequestRead(2))
 			.mockResolvedValueOnce([
 				{
 					filename: "src/big.ts",
@@ -346,7 +360,7 @@ describe("getOrFetchPrDiff diff-too-large fallback", () => {
 	it("keeps files with omitted patches visible instead of dropping them", async () => {
 		vi.spyOn(github, "text").mockRejectedValue(http406());
 		vi.spyOn(github, "json")
-			.mockResolvedValueOnce({ changed_files: 1 } as never)
+			.mockResolvedValueOnce(pullRequestRead(1))
 			.mockResolvedValueOnce([
 				{ filename: "assets/logo.png", status: "modified", additions: 0, deletions: 0 },
 			] as unknown as never);
@@ -365,7 +379,7 @@ describe("getOrFetchPrDiff diff-too-large fallback", () => {
 	it("preserves paths containing a diff-header delimiter", async () => {
 		vi.spyOn(github, "text").mockRejectedValue(http406());
 		vi.spyOn(github, "json")
-			.mockResolvedValueOnce({ changed_files: 1 } as never)
+			.mockResolvedValueOnce(pullRequestRead(1))
 			.mockResolvedValueOnce([
 				{
 					filename: "dir b/file.ts",
@@ -389,13 +403,13 @@ describe("getOrFetchPrDiff diff-too-large fallback", () => {
 
 	it("rejects instead of silently reviewing a PR beyond the files API cap", async () => {
 		vi.spyOn(github, "text").mockRejectedValue(http406());
-		const jsonSpy = vi.spyOn(github, "json").mockResolvedValueOnce({ changed_files: 3001 } as never);
+		const jsonSpy = vi.spyOn(github, "json").mockResolvedValueOnce(pullRequestRead(3001));
 
 		await expect(
 			getOrFetchPrDiff({ cwd: "/tmp/test", repo: "owner/repo", number: 82, cacheAuthKey: null }),
 		).rejects.toThrow("exceeding GitHub's 3000-file limit");
 		expect(jsonSpy.mock.calls).toHaveLength(1);
-		expect(jsonSpy.mock.calls[0]?.[1]).toContain("/repos/owner/repo/pulls/82");
+		expect(jsonSpy.mock.calls[0]?.[1]).toContain("number=82");
 	});
 
 	it("propagates non-406 errors without hitting the files endpoint", async () => {
@@ -406,6 +420,142 @@ describe("getOrFetchPrDiff diff-too-large fallback", () => {
 			getOrFetchPrDiff({ cwd: "/tmp/test", repo: "owner/repo", number: 81, cacheAuthKey: null }),
 		).rejects.toThrow("authentication required");
 		expect(jsonSpy).not.toHaveBeenCalled();
+	});
+
+	describe("with the persistent cache", () => {
+		let cacheDir: string;
+		let savedCacheDb: string | undefined;
+
+		beforeEach(async () => {
+			cacheDir = await fs.mkdtemp(path.join(os.tmpdir(), "gh-pr-diff-cache-"));
+			savedCacheDb = process.env.OMP_GITHUB_CACHE_DB;
+			process.env.OMP_GITHUB_CACHE_DB = path.join(cacheDir, "github-cache.db");
+			resetCacheForTests();
+		});
+
+		afterEach(async () => {
+			resetCacheForTests();
+			if (savedCacheDb === undefined) delete process.env.OMP_GITHUB_CACHE_DB;
+			else process.env.OMP_GITHUB_CACHE_DB = savedCacheDb;
+			await removeWithRetries(cacheDir);
+		});
+
+		/**
+		 * Pull request 90 of owner/repo as GitHub serves it to the account gh runs
+		 * as. It answers the REST and the GraphQL form of the pull request read, so
+		 * the tests hold whichever form the code uses.
+		 */
+		function fakePullRequest() {
+			const pr = {
+				head: "1".repeat(40),
+				base: "a".repeat(40),
+				account: "agent-a",
+				marker: "first",
+				beforeFilesPage: () => {},
+			};
+			const calls: string[] = [];
+			vi.spyOn(github, "text").mockImplementation(async () => {
+				calls.push("pr diff");
+				throw http406();
+			});
+			vi.spyOn(github, "json").mockImplementation(async (_cwd, args, _signal, options) => {
+				if (args.some(arg => arg.endsWith("/pulls/90/files"))) {
+					calls.push("files");
+					pr.beforeFilesPage();
+					return [
+						{ filename: `src/${pr.marker}.ts`, status: "added", additions: 1, patch: "@@ -0,0 +1 @@\n+x" },
+					] as never;
+				}
+				calls.push("pull request");
+				if (args.includes("graphql")) {
+					// A gh that picks its credential by repository reaches this one only when the call names it.
+					if (options?.env?.GH_REPO !== "owner/repo")
+						throw new Error("GraphQL: Could not resolve to a Repository");
+					return {
+						data: {
+							viewer: { login: pr.account },
+							repository: { pullRequest: { baseRefOid: pr.base, headRefOid: pr.head, changedFiles: 1 } },
+						},
+					} as never;
+				}
+				return { changed_files: 1, head: { sha: pr.head }, base: { ref: "main", sha: pr.base } } as never;
+			});
+			const read = async () => {
+				calls.length = 0;
+				const result = await getOrFetchPrDiff({
+					cwd: "/tmp/test",
+					repo: "owner/repo",
+					number: 90,
+					cacheAuthKey: "test-auth",
+				});
+				return { calls: [...calls], files: result.payload.files.map(f => f.path) };
+			};
+			return { pr, read };
+		}
+
+		it("rereads a large diff whose head did not move with one pull request read, after a push dropped the live row", async () => {
+			const { pr, read } = fakePullRequest();
+			expect(await read()).toEqual({
+				calls: ["pr diff", "pull request", "files", "pull request"],
+				files: ["src/first.ts"],
+			});
+
+			// Another session's `git push` to the repository drops every live PR row.
+			invalidatePullRequestsForRepo("owner/repo");
+			expect(await read()).toEqual({ calls: ["pull request"], files: ["src/first.ts"] });
+
+			// Control: once the head moves, the files are read again.
+			invalidatePullRequestsForRepo("owner/repo");
+			pr.head = "2".repeat(40);
+			pr.marker = "head-moved";
+			expect(await read()).toEqual({
+				calls: ["pull request", "files", "pull request"],
+				files: ["src/head-moved.ts"],
+			});
+		});
+
+		it("reads the files again when the base branch moved under the same name", async () => {
+			const { pr, read } = fakePullRequest();
+			await read();
+			invalidatePullRequestsForRepo("owner/repo");
+
+			// The base branch gained commits the head already has: same name, new merge base, smaller diff.
+			pr.base = "b".repeat(40);
+			pr.marker = "base-moved";
+			expect(await read()).toEqual({
+				calls: ["pull request", "files", "pull request"],
+				files: ["src/base-moved.ts"],
+			});
+		});
+
+		it("does not reuse a diff that another GitHub account read", async () => {
+			const { pr, read } = fakePullRequest();
+			await read();
+			invalidatePullRequestsForRepo("owner/repo");
+
+			// gh now runs as another account, through a change omp cannot see in its own environment.
+			pr.account = "agent-b";
+			expect((await read()).calls).toEqual(["pull request", "files", "pull request"]);
+		});
+
+		it("refuses a diff whose head moved while its files were read, and keeps no copy of it", async () => {
+			const { pr, read } = fakePullRequest();
+			pr.beforeFilesPage = () => {
+				// A push lands after the pull request read and before the file page.
+				pr.head = "2".repeat(40);
+				pr.marker = "pushed";
+				pr.beforeFilesPage = () => {};
+			};
+			await expect(read()).rejects.toThrow("changed while");
+
+			// The head goes back to the first commit: nothing from the mixed read may answer for it.
+			pr.head = "1".repeat(40);
+			pr.marker = "first";
+			expect(await read()).toEqual({
+				calls: ["pr diff", "pull request", "files", "pull request"],
+				files: ["src/first.ts"],
+			});
+		});
 	});
 });
 
