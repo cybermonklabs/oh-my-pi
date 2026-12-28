@@ -1049,7 +1049,10 @@ async function sweepHiddenFolders(folder: string): Promise<void> {
 	}
 }
 
-/** Whether Chromium made this file for an unfinished download: a user's own folder can have the hidden one's prefix. */
+/**
+ * Whether a file has the name and type of Chromium's unfinished ones. A user's own folder can have the hidden one's
+ * prefix, so its other files are not omp's to delete.
+ */
 async function isUnfinishedFile(file: string): Promise<boolean> {
 	if (!file.endsWith(UNFINISHED_SUFFIX) || !DOWNLOAD_GUID.test(path.basename(file, UNFINISHED_SUFFIX))) return false;
 	const stat = await fs.lstat(file).catch(() => undefined);
@@ -1069,7 +1072,10 @@ async function isGuidFile(source: string, guid: string): Promise<boolean> {
 	return DOWNLOAD_GUID.test(guid) && path.basename(source) === guid && (await fs.lstat(source)).isFile();
 }
 
-/** Whether two paths name one folder on this machine, as with a trailing slash or a link. */
+/**
+ * Whether two paths name one folder on this machine, as with a trailing slash or a link. A bind mount of it reads as
+ * another folder: a file moved there gets a numbered name.
+ */
 async function isSameFolder(one: string, other: string): Promise<boolean> {
 	try {
 		return (await fs.realpath(one)) === (await fs.realpath(other));
