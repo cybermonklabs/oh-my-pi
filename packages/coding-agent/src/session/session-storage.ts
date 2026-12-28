@@ -1275,6 +1275,12 @@ export interface SessionStorage {
 	/** Streaming {@link writeTextAtomic}, optional on the same terms as {@link writeLinesSync}. */
 	writeLinesAtomic?(path: string, lines: Iterable<string>, options?: WriteTextAtomicOptions): Promise<void>;
 	/**
+	 * Whether `error`, which a whole write of this storage ({@link writeTextAtomic}, {@link writeLinesAtomic}) threw,
+	 * proves that the write stored nothing: `SessionManager` then does not read the transcript back to look for the
+	 * body. Optional: without it every failed whole write is read back.
+	 */
+	storedNothing?(error: unknown): boolean;
+	/**
 	 * Move `path` to `nextPath`. With `options`, file storage moves only the file they expect, under the publish
 	 * locks of both paths, and reports it at the destination; a rename across filesystems fails with `EXDEV` as it
 	 * does without them (see {@link FileSessionStorage.moveAcrossDevices}). Callers send `options` only to a store

@@ -5529,6 +5529,7 @@ export class SessionManager {
 						body,
 						this.#revisionOf(body, target),
 						() => this.#diskEpoch === epoch,
+						error,
 					);
 					// A write of this manager's that ran meanwhile supersedes the repair, which its caller reports.
 					if (this.#diskEpoch !== epoch) return;
@@ -6327,13 +6328,17 @@ export class SessionManager {
 	 * when it holds `body` and `current` still answers true once the read ends; `undefined`, adopting nothing, when it
 	 * does not. A body read back whole is this manager's whichever write left it, but the file is one a read found,
 	 * never one a write of its own returned: a write of its own that landed during the read is newer than it.
+	 * `failure` is what the write of `body` threw: nothing is read when storage says that it stored nothing
+	 * ({@link SessionStorage.storedNothing}).
 	 */
 	async #readBackBody(
 		target: string,
 		body: SessionFileBody,
 		holds: number | undefined,
 		current: () => boolean,
+		failure?: unknown,
 	): Promise<ExpectedFile | undefined> {
+		if (this.#storage.storedNothing?.(failure)) return undefined;
 		const witness = readWitness(this.#storage, target);
 		if (!(await this.#bodyMatchesStorage(target, body))) return undefined;
 		const file = witness.end(body.bytes, true);
@@ -6964,6 +6969,7 @@ export class SessionManager {
 								body,
 								batch ? undefined : this.#revisionOf(body, sessionFile),
 								() => this.#diskEpoch === epoch,
+								error,
 							);
 						} catch {
 							// Preserve the publish error when durable state cannot be read back.
