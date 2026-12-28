@@ -947,7 +947,7 @@ export function copyColdEntry(entry: SessionEntry, overrides?: Readonly<Record<s
  * writing a new one. Pass `imagesExternalized` for an entry parsed from a
  * session file, whose image data are blob references already, and `paced`
  * from a load, which converts a whole transcript in one burst: the record's
- * bytes count toward the next full collection
+ * bytes count toward the next paced collection
  * (`COLLECT_AFTER_RECORD_BYTES` in cold-entry-store.ts), as a read's do. Returns false,
  * changing nothing, when every value stays, `entry` is cold already, the
  * store is closed, or the record cannot be made, which only a value JSON
