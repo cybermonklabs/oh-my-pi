@@ -275,10 +275,11 @@ interface ClockAudit {
  * update's round trip and the sleep), so a lease never ages slower than real time. A step longer than
  * {@link STALLED_STEP_MS} moves it by nothing: a stall of the database or of this process stops it as it stops
  * the holder's heartbeat, so a case decides the same way however long such a stall lasts. A lease whose own
- * heartbeat stalls still ages, as the clock goes on. The case's stores read it in place of the server's clock
- * through {@link wrap}. It runs in real time on purpose: the holder's heartbeat and the restarted process's wait
- * run on the store's real timers, which no fake timer reaches. Its table outlives the case's stores: open it
- * before them, so it is disposed after them.
+ * heartbeat stalls still ages only while this process does not stall with it (its heartbeat's commit held, say):
+ * the clock goes on then. The case's stores read it in place of the server's clock through {@link wrap}. It runs
+ * in real time on purpose: the holder's heartbeat and the restarted process's wait run on the store's real timers,
+ * which no fake timer reaches. Its table outlives the case's stores: open it before them, so it is disposed after
+ * them.
  */
 interface TestClock extends AsyncDisposable {
 	/**
