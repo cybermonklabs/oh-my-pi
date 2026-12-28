@@ -2990,8 +2990,9 @@ function assertBunResolvesEntry(entryRealPath: string): void {
 }
 
 /**
- * Whether Bun resolves file path `specifier` from `directory` to that file (by path, or by inode for another spelling
- * of it), or finds nothing there.
+ * Whether Bun resolves file path `specifier` from `directory` to that path (by its real path, for another spelling of
+ * it), or finds nothing there. A path, not an inode, names the module Bun loads: a hard link to a sibling shares the
+ * sibling's inode and is still another module.
  */
 function bunResolvesToItself(specifier: string, directory: string): boolean {
 	let resolved: string;
@@ -3002,8 +3003,7 @@ function bunResolvesToItself(specifier: string, directory: string): boolean {
 	}
 	if (resolved === specifier) return true;
 	try {
-		const [found, wanted] = [fs.statSync(resolved), fs.statSync(specifier)];
-		return found.dev === wanted.dev && found.ino === wanted.ino;
+		return fs.realpathSync(resolved) === fs.realpathSync(specifier);
 	} catch {
 		return false;
 	}
