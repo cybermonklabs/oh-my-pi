@@ -1454,10 +1454,14 @@ describe("openai-codex streaming", () => {
 
 	it("waits for caller abort when SSE streams only no-progress status events", async () => {
 		const controller = new AbortController();
-		setTimeout(() => controller.abort(), 30);
+		let statusEvents = 0;
 		const result = await runCodex(createSseTestModel(), createCodexTestContext(), {
 			fetch: captureFetch(request => createNoProgressCodexSse(request.signal)),
 			signal: controller.signal,
+			// Enough of them to show that none ends the stream.
+			onSseEvent: event => {
+				if (event.data.includes("response.in_progress") && ++statusEvents === 15) controller.abort();
+			},
 		});
 
 		expect(result.stopReason).toBe("aborted");
@@ -1976,16 +1980,21 @@ describe("openai-codex streaming", () => {
 		expect(result.content.find(block => block.type === "text")?.text).toBe("Recovered");
 	});
 
-	/** Fetch whose first `stalls` responses are empty 200 SSE bodies that never send an event. */
+	/**
+	 * Fetch whose first `stalls` responses are 200 SSE bodies that never send an event. For a case on the fake clock:
+	 * it moves by 10 ms, the limit that these cases set, once the stream waits for the first event of such a body.
+	 */
 	function stallingFetch(stalls: number) {
 		return captureFetch((request, index) => {
 			if (request.signal?.aborted) throw request.signal.reason;
-			if (index < stalls) return createStalledErrorResponse(200, request.signal);
-			return sseResponse(createStatefulCodexSse("Recovered after empty SSE stall", "resp_retry"));
+			if (index >= stalls)
+				return sseResponse(createStatefulCodexSse("Recovered after empty SSE stall", "resp_retry"));
+			return createStalledErrorResponse(200, request.signal, () => queueMicrotask(() => vi.advanceTimersByTime(10)));
 		});
 	}
 
 	it("recovers an empty SSE watchdog timeout without inheriting the aborted transport", async () => {
+		vi.useFakeTimers();
 		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
 		const fetchMock = stallingFetch(1);
 		const result = await runCodex(createSseTestModel(), createCodexTestContext(), {
@@ -1999,6 +2008,7 @@ describe("openai-codex streaming", () => {
 	});
 
 	it("exhausts the provider retry budget on repeated empty SSE stalls", async () => {
+		vi.useFakeTimers();
 		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
 		const fetchMock = stallingFetch(Number.POSITIVE_INFINITY);
 		const result = await runCodex(createSseTestModel(), createCodexTestContext(), {
@@ -2014,6 +2024,7 @@ describe("openai-codex streaming", () => {
 	});
 
 	it("honors caller cancellation during backoff after an empty SSE stall", async () => {
+		vi.useFakeTimers();
 		const callerAbort = new AbortController();
 		const wait = scheduler.wait.bind(scheduler);
 		vi.spyOn(scheduler, "wait").mockImplementation((delay, options) => {
@@ -2036,27 +2047,15 @@ describe("openai-codex streaming", () => {
 		["retryable 503 inspected by fetchWithRetry", 503],
 	] as const)("bounds a stalled error body with the pre-response deadline (%s, #12664)", async (_label, status) => {
 		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
-		const callerAbort = new AbortController();
 		const fetchMock = captureFetch(request => createStalledErrorResponse(status, request.signal));
-		const resultPromise = runCodex(createSseTestModel(), createCodexTestContext(), {
+		const result = await runCodex(createSseTestModel(), createCodexTestContext(), {
 			fetch: fetchMock,
-			signal: callerAbort.signal,
+			signal: new AbortController().signal,
 			streamFirstEventTimeoutMs: 10,
 		});
-		const backstop = Promise.withResolvers<never>();
-		// Platform-clock backstop: fails the test (instead of hanging) if the body stays stuck.
-		const backstopTimer = setTimeout(() => {
-			callerAbort.abort();
-			backstop.reject(new Error("stalled error body exceeded the test backstop"));
-		}, 1_000);
-		try {
-			const result = await Promise.race([resultPromise, backstop.promise]);
-			expect(fetchMock.requests).toHaveLength(1);
-			expect(result.stopReason).toBe("error");
-			expect(result.errorMessage).toContain("timed out");
-		} finally {
-			clearTimeout(backstopTimer);
-		}
+		expect(fetchMock.requests).toHaveLength(1);
+		expect(result.stopReason).toBe("error");
+		expect(result.errorMessage).toContain("timed out");
 	});
 
 	it.each([
@@ -2970,6 +2969,7 @@ describe("openai-codex streaming", () => {
 		functionCall({ id: `fc_${id}`, call_id: `call_${id}`, name: "todo", arguments: args });
 
 	it("surfaces a websocket idle-timeout error when status events never make semantic progress", async () => {
+		vi.useFakeTimers();
 		let interval: NodeJS.Timeout | undefined;
 		const ws = installScriptedWebSocket(socket => {
 			socket.sendJson(itemAdded(stalledCall("ws_stalled")));
@@ -2985,7 +2985,27 @@ describe("openai-codex streaming", () => {
 		});
 		using options = wsSession("ws-no-progress-session", { streamIdleTimeoutMs: 5 });
 		try {
-			const result = await runCodex(createCodexTestModel(CHATGPT_BACKEND), createCodexTestContext(), options);
+			const stream = streamOpenAICodexResponses(
+				createCodexTestModel(CHATGPT_BACKEND),
+				createCodexTestContext(),
+				options,
+			);
+			let toolCallTaken = false;
+			let ended = false;
+			void (async () => {
+				for await (const event of stream) toolCallTaken ||= event.type === "toolcall_end";
+				ended = true;
+			})();
+			// The clock stands still until the tool call is in, so the idle limit bounds the status events alone.
+			while (!toolCallTaken && !ended) {
+				vi.advanceTimersByTime(0);
+				await scheduler.yield();
+			}
+			for (let ms = 0; ms < 20 && !ended; ms++) {
+				vi.advanceTimersByTime(1);
+				await scheduler.yield();
+			}
+			const result = await stream.result();
 			expect(ws.requests).toHaveLength(1);
 			expect(result.stopReason).toBe("error");
 			expect(result.errorMessage).toContain("idle timeout waiting for websocket");

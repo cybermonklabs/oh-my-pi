@@ -235,30 +235,41 @@ const noSseFallback: FetchImpl = async () => {
 	throw new Error("SSE fallback should not be called");
 };
 
-/** Response whose body stream errors when `signal` aborts (an open socket that never finishes). */
+/**
+ * Response whose body stream errors when `signal` aborts (an open socket that never finishes). `onStall` runs when a
+ * reader has taken every chunk and waits for more.
+ */
 function abortableResponse(
 	signal: AbortSignal | undefined,
 	init: ResponseInit,
 	start: (controller: ReadableStreamDefaultController<Uint8Array>) => (() => void) | void,
+	onStall?: () => void,
 ): Response {
 	let stop: (() => void) | undefined;
 	let onAbort: (() => void) | undefined;
-	const stream = new ReadableStream<Uint8Array>({
-		start(controller) {
-			stop = start(controller) ?? undefined;
-			onAbort = () => {
+	const stream = new ReadableStream<Uint8Array>(
+		{
+			start(controller) {
+				stop = start(controller) ?? undefined;
+				onAbort = () => {
+					stop?.();
+					const reason = signal?.reason;
+					controller.error(reason instanceof Error ? reason : new Error("request aborted"));
+				};
+				if (signal?.aborted) queueMicrotask(onAbort);
+				else signal?.addEventListener("abort", onAbort, { once: true });
+			},
+			pull() {
+				onStall?.();
+			},
+			cancel() {
 				stop?.();
-				const reason = signal?.reason;
-				controller.error(reason instanceof Error ? reason : new Error("request aborted"));
-			};
-			if (signal?.aborted) queueMicrotask(onAbort);
-			else signal?.addEventListener("abort", onAbort, { once: true });
+				if (onAbort) signal?.removeEventListener("abort", onAbort);
+			},
 		},
-		cancel() {
-			stop?.();
-			if (onAbort) signal?.removeEventListener("abort", onAbort);
-		},
-	});
+		// With a buffer to fill, the stream would pull before the reader waits.
+		{ highWaterMark: 0 },
+	);
 	return new Response(stream, init);
 }
 
@@ -284,13 +295,23 @@ export function createNoProgressCodexSse(signal: AbortSignal | undefined): Respo
 }
 
 /**
- * Non-2xx response whose error body is delivered partially and then stalls
- * until the request signal aborts (issue #12664).
+ * Response whose body is delivered partially and then stalls until the
+ * request signal aborts (issue #12664). `onStall` runs when a reader has taken
+ * that part and waits for the rest.
  */
-export function createStalledErrorResponse(status: number, signal: AbortSignal | undefined): Response {
-	return abortableResponse(signal, { status, headers: { "content-type": "application/json" } }, controller => {
-		controller.enqueue(new TextEncoder().encode('{"error":{"message":"synthetic incomplete'));
-	});
+export function createStalledErrorResponse(
+	status: number,
+	signal: AbortSignal | undefined,
+	onStall?: () => void,
+): Response {
+	return abortableResponse(
+		signal,
+		{ status, headers: { "content-type": "application/json" } },
+		controller => {
+			controller.enqueue(new TextEncoder().encode('{"error":{"message":"synthetic incomplete'));
+		},
+		onStall,
+	);
 }
 
 type WsHeaders = Record<string, string>;
