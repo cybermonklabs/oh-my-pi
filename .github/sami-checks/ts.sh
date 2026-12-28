@@ -58,12 +58,15 @@ one() { # <row> <unit> <dir> <bound seconds> <bun test args...>
 
 # HOME-backed tracked fixtures must stay outside temp roots, which product privacy excludes.
 # Keep each invocation's disposable HOME in job-owned $SC, outside uploaded $SC/res.
+# OMP_TEST_TEMP_GUARD=1: the tree's temp guard (scripts/test-temp-guard.ts) checks that each test file
+# leaves the system's temporary directory as it found it. It turns itself on from GITHUB_ACTIONS, which
+# env -i removes, so it is named here; the runner's /tmp is this job's alone.
 bunrun() { # <dir> <bound seconds> <JUnit report> <log> <bun test args...>: one `bun test`; returns its exit
 	local dir=$1 bound=$2 junit=$3 log=$4 home rc
 	shift 4
 	home=$(mktemp -d "$SC/home.XXXXXXXXXX")
 	(cd "$SC_TREE/$dir" && timeout -k 10 "$bound" env -i PATH="$(dirname "$bun"):/usr/bin:/bin" HOME="$home" \
-		OMP_TEST_TIMEOUT="$omp_timeout" ${chrome_env[@]+"${chrome_env[@]}"} \
+		OMP_TEST_TIMEOUT="$omp_timeout" OMP_TEST_TEMP_GUARD=1 ${chrome_env[@]+"${chrome_env[@]}"} \
 		"$bun" test --timeout="$((omp_timeout * 1000))" --reporter=junit --reporter-outfile="$junit" "$@" < /dev/null) > "$log" 2>&1
 	rc=$?
 	rm -rf "${home:?}"

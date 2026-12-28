@@ -1,0 +1,503 @@
+import { describe, expect, it } from "bun:test";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { distinctDirectories } from "../../../scripts/test-temp-guard";
+
+// scripts/test-temp-guard.ts, through the preload every `bun test` here runs. Each case runs `bun test` on files
+// of its own, with a directory of the case's own as the system's temporary directory (OMP_TEST_SYSTEM_TMPDIRS),
+// so what the files leave there reaches no other process.
+const preload = path.join(import.meta.dir, "../../../scripts/test-preload.ts");
+
+interface GuardedRun {
+	exitCode: number;
+	output: string;
+}
+
+/**
+ * The parts every file here starts with: the system's temporary directory, and a wait for a file to appear. Two
+ * parallel files run in two processes, which share no event, so each polls for the other's file.
+ */
+const HEADER = `import { test } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+const system = process.env.OMP_TEST_SYSTEM_TMPDIRS!;
+const rendezvous = process.env.OMP_TEST_GUARD_RENDEZVOUS!;
+async function until(name: string) {
+	const deadline = Date.now() + 20_000;
+	while (!fs.existsSync(path.join(rendezvous, name))) {
+		if (Date.now() > deadline) throw new Error("no " + name);
+		await Bun.sleep(10);
+	}
+}
+`;
+
+/** `system` and a rendezvous directory beside it, in `root`. */
+function directories(root: string): { system: string; rendezvous: string } {
+	const system = path.join(root, "system");
+	const rendezvous = path.join(root, "rendezvous");
+	fs.mkdirSync(system);
+	fs.mkdirSync(rendezvous);
+	return { system, rendezvous };
+}
+
+/** Writes `files` (name and body, after {@link HEADER}) to `root`/files, beside a bunfig.toml that preloads the guard. */
+function writeFiles(root: string, files: Record<string, string>): void {
+	const cwd = path.join(root, "files");
+	fs.mkdirSync(cwd, { recursive: true });
+	fs.writeFileSync(path.join(cwd, "bunfig.toml"), `[test]\npreload = [${JSON.stringify(preload)}]\n`);
+	for (const [name, body] of Object.entries(files)) fs.writeFileSync(path.join(cwd, name), HEADER + body);
+}
+
+/**
+ * Runs `bun test args` in `root`/files, with the check on unless `env` says. Its output is kept, never passed
+ * through, and each of its lines is quoted (`| ` before it): an assertion that prints it does not print a line
+ * that reads as one of this file's own run, such as its count of passed and failed tests.
+ */
+async function runBunTest(root: string, args: string[], env: Record<string, string> = {}): Promise<GuardedRun> {
+	const proc = Bun.spawn([process.execPath, "test", ...args], {
+		cwd: path.join(root, "files"),
+		env: {
+			...process.env,
+			OMP_TEST_SYSTEM_TMPDIRS: path.join(root, "system"),
+			OMP_TEST_GUARD_RENDEZVOUS: path.join(root, "rendezvous"),
+			OMP_TEST_TEMP_GUARD: "1",
+			...env,
+		},
+		stdin: "ignore",
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	const [stdout, stderr, exitCode] = await Promise.all([
+		new Response(proc.stdout).text(),
+		new Response(proc.stderr).text(),
+		proc.exited,
+	]);
+	const output = `${stdout}\n${stderr}`
+		.split("\n")
+		.map(line => `| ${line}`)
+		.join("\n");
+	return { exitCode, output };
+}
+
+/** Runs `bun test args` on `files` (name and body, after {@link HEADER}) in `root`, with the check on unless `env` says. */
+async function runGuarded(
+	root: string,
+	files: Record<string, string>,
+	args: string[],
+	env: Record<string, string> = {},
+): Promise<GuardedRun> {
+	writeFiles(root, files);
+	return runBunTest(root, args, env);
+}
+
+/** The changes the guard's failures in `run` list, each once and sorted, as "made <path> (<kind>)" and the like. */
+function changesIn(run: GuardedRun): string[] {
+	const found = new Set<string>();
+	for (const line of run.output.split("\n")) {
+		const change = /^\| {3}(made|removed|replaced|changed) +(.*)$/.exec(line);
+		if (change) found.add(`${change[1]} ${change[2]}`);
+	}
+	return [...found].sort();
+}
+
+/** The other files' windows the guard's failures in `run` name, each once and sorted, with their times as `<time>`. */
+function windowsNamed(run: GuardedRun): string[] {
+	const found = new Set<string>();
+	for (const failure of run.output.split("ran in the same window").slice(1)) {
+		for (const line of failure.split("\n")) {
+			const named = /^\| {3}(\S.* \(process \d+, .*\))$/.exec(line);
+			if (named) found.add(named[1]!.replace(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z/g, "<time>"));
+		}
+	}
+	return [...found].sort();
+}
+
+/** Waits in this process for `name` in `dir`, as a file's `until` does. */
+async function arrival(dir: string, name: string): Promise<void> {
+	const deadline = Date.now() + 20_000;
+	while (!fs.existsSync(path.join(dir, name))) {
+		if (Date.now() > deadline) throw new Error(`no ${name}`);
+		await Bun.sleep(10);
+	}
+}
+
+describe("the test temp guard", () => {
+	it("fails a file that leaves an entry in the system's temporary directory, and names the entry", async () => {
+		using tmp = TempDir.createSync("@omp-temp-guard-");
+		const { system } = directories(tmp.path());
+		const run = await runGuarded(
+			tmp.path(),
+			{ "leaves.test.ts": `test("leaves a file", () => fs.writeFileSync(path.join(system, "left.txt"), "x"));\n` },
+			["--isolate", "./leaves.test.ts"],
+		);
+		expect(run.output).toContain("test temp guard:");
+		expect(run.output).toContain(`made     ${path.join(system, "left.txt")} (file, 1 bytes)`);
+		expect(run.exitCode).toBe(1);
+	}, 60_000);
+
+	it("fails a file that removes an entry another process left there", async () => {
+		using tmp = TempDir.createSync("@omp-temp-guard-");
+		const { system } = directories(tmp.path());
+		fs.writeFileSync(path.join(system, "planted.txt"), "another process's");
+		const run = await runGuarded(
+			tmp.path(),
+			{ "sweeps.test.ts": `test("sweeps", () => fs.rmSync(path.join(system, "planted.txt")));\n` },
+			["--isolate", "./sweeps.test.ts"],
+		);
+		expect(run.output).toContain(`removed  ${path.join(system, "planted.txt")}`);
+		expect(run.exitCode).toBe(1);
+	}, 60_000);
+
+	it("fails a file that makes an entry there and removes it again", async () => {
+		using tmp = TempDir.createSync("@omp-temp-guard-");
+		const { system } = directories(tmp.path());
+		const run = await runGuarded(
+			tmp.path(),
+			{
+				"blips.test.ts": `test("blips", () => {
+	fs.writeFileSync(path.join(system, "blip"), "");
+	fs.rmSync(path.join(system, "blip"));
+});
+`,
+			},
+			["--isolate", "./blips.test.ts"],
+		);
+		expect(run.output).toContain(`changed  ${system} (directory: an entry was made or removed in it`);
+		expect(run.exitCode).toBe(1);
+	}, 60_000);
+
+	it("gives each file a temporary directory of its own, which TMPDIR names to its children and which goes when it ends", async () => {
+		using tmp = TempDir.createSync("@omp-temp-guard-");
+		const { system } = directories(tmp.path());
+		const own = `test("uses its own", () => {
+	const own = os.tmpdir();
+	const guardDir = path.dirname(own);
+	if (path.dirname(guardDir) !== system || !path.basename(guardDir).startsWith("omp-test-tmp-")) throw new Error("tmpdir " + own);
+	const child = Bun.spawnSync([process.execPath, "-e", "process.stdout.write(require('node:os').tmpdir())"]);
+	if (child.stdout.toString() !== own) throw new Error("child tmpdir " + child.stdout.toString());
+	fs.writeFileSync(path.join(own, "mine.txt"), "x");
+	fs.writeFileSync(path.join(rendezvous, path.basename(Bun.main) + ".dir"), own);
+});
+`;
+		const run = await runGuarded(tmp.path(), { "one.test.ts": own, "two.test.ts": own }, [
+			"--isolate",
+			"./one.test.ts",
+			"./two.test.ts",
+		]);
+		expect(run.output).not.toContain("test temp guard:");
+		expect(run.exitCode).toBe(0);
+		const dirs = ["one", "two"].map(name =>
+			fs.readFileSync(path.join(tmp.path(), "rendezvous", `${name}.test.ts.dir`), "utf8"),
+		);
+		expect(new Set(dirs).size).toBe(2);
+		for (const dir of dirs) expect(fs.existsSync(dir)).toBe(false);
+		// What stays is the guard's own directory, holding the windows the files recorded.
+		const left = fs.readdirSync(system);
+		expect(left).toHaveLength(1);
+		expect(left[0]).toStartWith("omp-test-tmp-");
+		expect(fs.readdirSync(path.join(system, left[0]!))).toEqual(["windows"]);
+	}, 60_000);
+
+	it("does not check with OMP_TEST_TEMP_GUARD=0", async () => {
+		using tmp = TempDir.createSync("@omp-temp-guard-");
+		const { system } = directories(tmp.path());
+		const run = await runGuarded(
+			tmp.path(),
+			{ "leaves.test.ts": `test("leaves a file", () => fs.writeFileSync(path.join(system, "left.txt"), "x"));\n` },
+			["--isolate", "./leaves.test.ts"],
+			{ OMP_TEST_TEMP_GUARD: "0" },
+		);
+		expect(run.output).not.toContain("test temp guard:");
+		expect(run.exitCode).toBe(0);
+		expect(fs.existsSync(path.join(system, "left.txt"))).toBe(true);
+	}, 60_000);
+
+	it("does not fail a file for the own directory of a `bun test` it starts, made and removed while it runs", async () => {
+		using tmp = TempDir.createSync("@omp-temp-guard-");
+		directories(tmp.path());
+		const run = await runGuarded(
+			tmp.path(),
+			{
+				"parent.test.ts": `test("starts a bun test", () => {
+	const child = Bun.spawnSync([process.execPath, "test", "./child.test.ts"], { cwd: path.dirname(Bun.main) });
+	if (child.exitCode !== 0) throw new Error("child: " + child.stdout.toString() + child.stderr.toString());
+}, 30_000);
+`,
+				"child.test.ts": `test("runs inside the other's window", () => {});\n`,
+			},
+			["--isolate", "./parent.test.ts"],
+		);
+		expect(run.output).not.toContain("test temp guard:");
+		expect(run.exitCode).toBe(0);
+	}, 60_000);
+
+	it("fails both of two parallel files whose windows hold a change, each naming the other", async () => {
+		using tmp = TempDir.createSync("@omp-temp-guard-");
+		const { system } = directories(tmp.path());
+		const run = await runGuarded(
+			tmp.path(),
+			{
+				"writer.test.ts": `test("writes while the other runs", async () => {
+	await until("bystander-started");
+	fs.writeFileSync(path.join(system, "from-writer.txt"), "w");
+	fs.writeFileSync(path.join(rendezvous, "writer-wrote"), "");
+}, 30_000);
+`,
+				"bystander.test.ts": `test("runs while the other writes", async () => {
+	fs.writeFileSync(path.join(rendezvous, "bystander-started"), "");
+	await until("writer-wrote");
+}, 30_000);
+`,
+			},
+			["--parallel=2", "--parallel-delay=0", "./writer.test.ts", "./bystander.test.ts"],
+		);
+		const failures = run.output.split("test temp guard:").slice(1);
+		expect(failures).toHaveLength(2);
+		const named = failures.map(failure => {
+			expect(failure).toContain(`made     ${path.join(system, "from-writer.txt")}`);
+			const others = failure.split("ran in the same window")[1] ?? "";
+			return ["writer.test.ts", "bystander.test.ts"].filter(file => others.includes(`${file} (process `));
+		});
+		expect(named.flat().sort()).toEqual(["bystander.test.ts", "writer.test.ts"]);
+		expect(run.exitCode).toBe(1);
+	}, 60_000);
+
+	it("fails a file that leaves an entry whose name starts as the guard's own directory's does", async () => {
+		using tmp = TempDir.createSync("@omp-temp-guard-");
+		const { system } = directories(tmp.path());
+		const run = await runGuarded(
+			tmp.path(),
+			{
+				"leaves.test.ts": `test("leaves entries named like the guard's own directory", () => {
+	fs.writeFileSync(path.join(system, "omp-test-tmp-planted.txt"), "x");
+	fs.mkdirSync(path.join(system, "omp-test-tmp-planted"));
+	fs.writeFileSync(path.join(system, "omp-test-tmp-planted", "left.txt"), "x");
+});
+`,
+			},
+			["--isolate", "./leaves.test.ts"],
+		);
+		expect(changesIn(run)).toEqual(
+			[
+				`made ${path.join(system, "omp-test-tmp-planted.txt")} (file, 1 bytes)`,
+				`made ${path.join(system, "omp-test-tmp-planted")} (directory)`,
+				`made ${path.join(system, "omp-test-tmp-planted", "left.txt")} (file, 1 bytes)`,
+			].sort(),
+		);
+		expect(run.exitCode).toBe(1);
+	}, 60_000);
+
+	// The socket relocation directory is `omp-<euid>` in the last listed directory, which stands for /tmp: here the
+	// case's own system directory.
+	it.skipIf(process.geteuid === undefined)(
+		"does not fail a file for a relocated socket's bind lock that another process makes or removes while it runs",
+		async () => {
+			using tmp = TempDir.createSync("@omp-temp-guard-");
+			const { system, rendezvous } = directories(tmp.path());
+			const relocated = path.join(system, `omp-${process.geteuid!()}`);
+			fs.mkdirSync(relocated, { mode: 0o700 });
+			const ending = path.join(relocated, `${"a".repeat(16)}.sock.bind.lock`);
+			const starting = path.join(relocated, `${"b".repeat(16)}.sock.bind.lock`);
+			fs.writeFileSync(ending, "");
+			writeFiles(tmp.path(), {
+				"bystander.test.ts": `test("runs while another process binds", async () => {
+	fs.writeFileSync(path.join(rendezvous, "started"), "");
+	await until("bound");
+}, 30_000);
+`,
+			});
+			const running = runBunTest(tmp.path(), ["--isolate", "./bystander.test.ts"]);
+			await arrival(rendezvous, "started");
+			// While the file runs, one bind ends and removes its lock, and another starts and makes one: the first
+			// lock is in the file's first listing and the second in its last.
+			fs.rmSync(ending);
+			fs.writeFileSync(starting, "");
+			fs.writeFileSync(path.join(rendezvous, "bound"), "");
+			const run = await running;
+			fs.rmSync(starting);
+			expect(changesIn(run)).toEqual([]);
+			expect(run.exitCode).toBe(0);
+		},
+		60_000,
+	);
+
+	it.skipIf(process.geteuid === undefined)(
+		"fails a file for any other entry it leaves in the socket relocation directory, a link at a lock's path included",
+		async () => {
+			using tmp = TempDir.createSync("@omp-temp-guard-");
+			const { system } = directories(tmp.path());
+			const relocated = path.join(system, `omp-${process.geteuid!()}`);
+			fs.mkdirSync(relocated, { mode: 0o700 });
+			const lockPath = path.join(relocated, `${"c".repeat(16)}.sock.bind.lock`);
+			const run = await runGuarded(
+				tmp.path(),
+				{
+					"leaves.test.ts": `test("leaves entries beside the sockets", () => {
+	const relocated = ${JSON.stringify(relocated)};
+	fs.writeFileSync(path.join(relocated, "left.txt"), "x");
+	fs.writeFileSync(path.join(relocated, "left.bind.lock"), "");
+	fs.symlinkSync("left.bind.lock", ${JSON.stringify(lockPath)});
+});
+`,
+				},
+				["--isolate", "./leaves.test.ts"],
+			);
+			expect(changesIn(run)).toEqual(
+				[
+					`made ${path.join(relocated, "left.txt")} (file, 1 bytes)`,
+					`made ${path.join(relocated, "left.bind.lock")} (file, 0 bytes)`,
+					`made ${lockPath} (symlink)`,
+				].sort(),
+			);
+			expect(run.exitCode).toBe(1);
+		},
+		60_000,
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"names a file killed before its last hook as killed, and only in the failures of the windows that overlap it",
+		async () => {
+			using tmp = TempDir.createSync("@omp-temp-guard-");
+			const { system, rendezvous } = directories(tmp.path());
+			writeFiles(tmp.path(), {
+				"killed.test.ts": `test("is killed while another file runs", async () => {
+	fs.writeFileSync(path.join(rendezvous, "killed-pid"), String(process.pid));
+	await until("leaver-started");
+	process.kill(process.pid, "SIGKILL");
+}, 30_000);
+`,
+				"leaver.test.ts": `test("leaves a file once the other is gone", async () => {
+	fs.writeFileSync(path.join(rendezvous, "leaver-started"), "");
+	await until("killed-pid");
+	const pid = Number(fs.readFileSync(path.join(rendezvous, "killed-pid"), "utf8"));
+	const deadline = Date.now() + 20_000;
+	for (;;) {
+		try {
+			process.kill(pid, 0);
+		} catch {
+			break;
+		}
+		if (Date.now() > deadline) throw new Error("not killed");
+		await Bun.sleep(10);
+	}
+	fs.writeFileSync(path.join(system, "from-leaver.txt"), "x");
+}, 30_000);
+`,
+				"later.test.ts": `test("leaves a file after both", () => fs.writeFileSync(path.join(system, "from-later.txt"), "x"));\n`,
+			});
+			// Two runs at once, of one ledger: the killed file's window overlaps the leaver's.
+			const [, leaver] = await Promise.all([
+				runBunTest(tmp.path(), ["--isolate", "./killed.test.ts"]),
+				runBunTest(tmp.path(), ["--isolate", "./leaver.test.ts"]),
+			]);
+			const later = await runBunTest(tmp.path(), ["--isolate", "./later.test.ts"]);
+			const killedPid = fs.readFileSync(path.join(rendezvous, "killed-pid"), "utf8");
+			expect(changesIn(leaver)).toEqual([`made ${path.join(system, "from-leaver.txt")} (file, 1 bytes)`]);
+			expect(windowsNamed(leaver)).toEqual([
+				`killed.test.ts (process ${killedPid}, <time> to killed before its last hook, gone by <time>)`,
+			]);
+			// The later file starts after the killed one was found gone: no window overlaps its own.
+			expect(changesIn(later)).toEqual([`made ${path.join(system, "from-later.txt")} (file, 1 bytes)`]);
+			expect(windowsNamed(later)).toEqual([]);
+		},
+		60_000,
+	);
+
+	it("removes from the window log each record that can overlap no window still running or yet to start", async () => {
+		using tmp = TempDir.createSync("@omp-temp-guard-");
+		const { system } = directories(tmp.path());
+		const ledger = path.join(system, `omp-test-tmp-${process.getuid?.() ?? "user"}`, "windows");
+		fs.mkdirSync(ledger, { recursive: true });
+		const now = Date.now();
+		const minute = 60_000;
+		// A process that has ended, and this one, which runs while the file does.
+		const ended = Bun.spawnSync([process.execPath, "-e", ""]).pid;
+		const plant = (name: string, window: { pid: number; start: number; end?: number }) =>
+			fs.writeFileSync(
+				path.join(ledger, `${name}.json`),
+				JSON.stringify({ file: `/planted/${name}.test.ts`, ...window }),
+			);
+		plant("ended-before-running", { pid: ended, start: now - 11 * minute, end: now - 10 * minute });
+		plant("day-old", { pid: process.pid, start: now - 25 * 60 * minute });
+		plant("running", { pid: process.pid, start: now - 5 * minute });
+		plant("ended-while-running", { pid: ended, start: now - 4 * minute, end: now - 3 * minute });
+		const run = await runGuarded(tmp.path(), { "quiet.test.ts": `test("leaves nothing", () => {});\n` }, [
+			"--isolate",
+			"./quiet.test.ts",
+		]);
+		const left = fs
+			.readdirSync(ledger)
+			.map(name => {
+				const record: { file: string } = JSON.parse(fs.readFileSync(path.join(ledger, name), "utf8"));
+				return path.basename(record.file);
+			})
+			.sort();
+		expect(left).toEqual(["ended-while-running.test.ts", "quiet.test.ts", "running.test.ts"]);
+		expect(run.exitCode).toBe(0);
+	}, 60_000);
+
+	// omp exports CI=true and AGENT=1 to every command an agent runs, and agents share the machine's temporary
+	// directory, so another agent's entry there would fail a correct file. The check reads neither.
+	it("does not check in an omp agent's shell, and checks with OMP_TEST_TEMP_GUARD=1 or on GitHub Actions", async () => {
+		const leaves = {
+			"leaves.test.ts": `test("leaves an entry", () => fs.writeFileSync(path.join(system, "left.txt"), "x"));\n`,
+		};
+		const outcome = async (env: Record<string, string>) => {
+			using tmp = TempDir.createSync("@omp-temp-guard-");
+			const { system } = directories(tmp.path());
+			const run = await runGuarded(tmp.path(), leaves, ["--isolate", "./leaves.test.ts"], env);
+			return { exitCode: run.exitCode, changes: changesIn(run).map(change => change.replace(system, "<system>")) };
+		};
+		const checked = { exitCode: 1, changes: ["made <system>/left.txt (file, 1 bytes)"] };
+		expect({
+			agent: await outcome({ OMP_TEST_TEMP_GUARD: "", GITHUB_ACTIONS: "", CI: "true", AGENT: "1" }),
+			forced: await outcome({ OMP_TEST_TEMP_GUARD: "1", GITHUB_ACTIONS: "", CI: "" }),
+			github: await outcome({ OMP_TEST_TEMP_GUARD: "", GITHUB_ACTIONS: "true", CI: "" }),
+		}).toEqual({ agent: { exitCode: 0, changes: [] }, forced: checked, github: checked });
+	}, 60_000);
+
+	it.skipIf(process.platform === "win32")(
+		"removes the directory of its own that a file killed before its last hook left",
+		async () => {
+			using tmp = TempDir.createSync("@omp-temp-guard-");
+			const { system } = directories(tmp.path());
+			const guardDir = path.join(system, `omp-test-tmp-${process.getuid?.() ?? "user"}`);
+			const ownDirectories = () =>
+				fs
+					.readdirSync(guardDir, { withFileTypes: true })
+					.filter(entry => entry.isDirectory() && entry.name !== "windows")
+					.map(entry => entry.name);
+			writeFiles(tmp.path(), {
+				"killed.test.ts": `test("is killed", () => {
+	fs.writeFileSync(path.join(os.tmpdir(), "sentinel"), "x");
+	process.kill(process.pid, "SIGKILL");
+});
+`,
+				"later.test.ts": `test("runs after it", () => {});\n`,
+			});
+			await runBunTest(tmp.path(), ["--isolate", "./killed.test.ts"]);
+			const left = ownDirectories();
+			expect(left).toHaveLength(1);
+			expect(fs.readFileSync(path.join(guardDir, left[0]!, "sentinel"), "utf8")).toBe("x");
+			const later = await runBunTest(tmp.path(), ["--isolate", "./later.test.ts"]);
+			expect({ exitCode: later.exitCode, left: ownDirectories() }).toEqual({ exitCode: 0, left: [] });
+		},
+		60_000,
+	);
+
+	it("lists a directory once when two real paths name it, by device and inode", () => {
+		using tmp = TempDir.createSync("@omp-temp-guard-");
+		const [a, b, c] = ["a", "b", "c"].map(name => {
+			fs.mkdirSync(path.join(tmp.path(), name));
+			return fs.realpathSync(path.join(tmp.path(), name));
+		});
+		// A bind mount gives one directory two real paths, as /tmp and the pod's TMPDIR are on some machines; a
+		// test cannot make one, so an identity gives `a` and `b` the same device and inode.
+		const identity = (dir: string) => ({ dev: 7n, ino: dir === c ? 2n : 1n });
+		expect(distinctDirectories([a!, b!, c!], identity)).toEqual([a, c]);
+		// Control: by their own device and inode they are three directories, and a missing one is left out.
+		expect(distinctDirectories([a!, b!, c!, path.join(tmp.path(), "missing")])).toEqual([a, b, c]);
+	});
+});
