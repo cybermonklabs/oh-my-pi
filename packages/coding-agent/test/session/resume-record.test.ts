@@ -530,6 +530,7 @@ describe("compaction resume records", () => {
 
 	it("holds every id before the cut in a set well under the cap for 50,000 entries", () => {
 		const session = SessionManager.inMemory();
+		session.resumeRecordMaxSpanEntries = Number.POSITIVE_INFINITY;
 		session.appendModelChange("anthropic/claude-sonnet-4-5");
 		for (let index = 1; index < 50_000; index++) session.appendMessage(user(`message ${index}`, NOW + index));
 		const kept = session.appendMessage(user("kept", NOW + 50_000));
@@ -571,6 +572,7 @@ describe("compaction resume records", () => {
 	it("writes a record without its id set at 140,000 entries, naming the id set, and the next has none either", () => {
 		const warn = vi.spyOn(logger, "warn");
 		const session = SessionManager.inMemory();
+		session.resumeRecordMaxSpanEntries = Number.POSITIVE_INFINITY;
 		session.appendModelChange("anthropic/claude-sonnet-4-5");
 		for (let index = 1; index < 140_000; index++) session.appendMessage(user(`m${index}`, NOW + index));
 		const kept = session.appendMessage(user("kept", NOW + 140_000));
