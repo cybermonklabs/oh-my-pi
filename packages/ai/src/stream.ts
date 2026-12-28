@@ -1470,10 +1470,11 @@ function streamSimpleRequest<TApi extends Api>(
 						bufferedEvents.push(event);
 						continue;
 					}
+					// An error event never carries a dispatch hold's refusal: the dispatch chokepoint fails the stream
+					// with it instead (`withProviderInFlightLimit`), and the catch below reads it.
 					if (
 						!emittedReplayUnsafeEvent &&
 						event.type === "error" &&
-						!AIError.isDispatchRefusal(event.error) &&
 						isRetryableUpstreamError(
 							model,
 							event.error,

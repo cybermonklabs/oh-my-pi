@@ -1038,8 +1038,7 @@ const streamOpenAIResponsesOnce = (
 				} catch (error) {
 					const upgrade = error instanceof ResponsesWebSocketTransportError ? error : undefined;
 					try {
-						// A dispatch hold's refusal sent nothing, and no other transport sends it.
-						if (refusedDispatch(error) || !isPreSendTransportFallback(error, requestSignal)) {
+						if (!isPreSendTransportFallback(error, requestSignal)) {
 							if (upgrade?.status !== undefined && !requestSignal.aborted) {
 								throw new AIError.ProviderHttpError(upgrade.message, upgrade.status, {
 									headers: upgrade.headers,
@@ -1597,7 +1596,6 @@ const streamOpenAIResponsesOnce = (
 						!useWebSocket &&
 						!sawReplayUnsafeOutput &&
 						!requestSignal.aborted &&
-						!refusedDispatch(streamFailure) &&
 						!abortTracker.wasCallerAbort() &&
 						transientStreamRetryAttempt < OPENAI_RESPONSES_MAX_TRANSIENT_STREAM_RETRIES &&
 						!(options?.retryRateLimits === false && AIError.status(streamFailure) === 429) &&
