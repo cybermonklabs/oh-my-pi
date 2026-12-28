@@ -44,7 +44,7 @@ import type {
 	OwnerConversationBinding,
 	PublishSettledOptions,
 } from "../../async/job-manager";
-import { reportUndeliveredOwnerResult } from "../../async/job-manager";
+import { DELIVERY_REFUSED, reportUndeliveredOwnerResult } from "../../async/job-manager";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { JobTextSource, JobWidgetInputs, JobWidgetRegistry } from "../../job-widgets/types";
 import type { RemoteObject } from "../rpc";
@@ -436,6 +436,15 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 		return this.#remote.callSync("isJobResultConsumed", jobId);
 	}
 
+	/** Asked on main, which holds the row: a report a worker's sink sent records its delivery there. */
+	consumeReportedResult(ref: AsyncJobRegistrationRef): boolean {
+		return this.#remote.callSync("consumeReportedResult", ref);
+	}
+
+	isJobResultReported(jobId: string): boolean {
+		return this.#remote.callSync("isJobResultReported", jobId);
+	}
+
 	cancelAll(filter?: AsyncJobFilter, reason?: unknown): void {
 		this.#remote.callSync("cancelAll", filter, toWireReason(reason));
 	}
@@ -467,15 +476,16 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 				const row = job ? this.#row(job) : undefined;
 				// The instance check runs here, on the sink's own thread, where its conversation is known: a job
 				// bound to an owner instance goes to that instance only (`sinkTakesJob` in the job manager). A result
-				// it refuses goes to the owner's name by IRC, marked, as the job manager does with one it refuses.
+				// it refuses goes to the owner's name by IRC, marked, as the job manager does with one it refuses; main
+				// does not count it delivered, and the report consumes it on main's row once it is delivered.
 				const sinkInstance = options?.instanceId;
 				if (row?.ownerInstanceId !== undefined && sinkInstance && sinkInstance() !== row.ownerInstanceId) {
 					logger.warn("Async job delivery refused: the owner's name holds another session instance", {
 						jobId,
 						ownerId,
 					});
-					reportUndeliveredOwnerResult({ ...row, ownerId: row.ownerId ?? ownerId }, text);
-					return;
+					reportUndeliveredOwnerResult({ ...row, ownerId: row.ownerId ?? ownerId }, text, this);
+					return DELIVERY_REFUSED;
 				}
 				return sink(jobId, text, row);
 			}),

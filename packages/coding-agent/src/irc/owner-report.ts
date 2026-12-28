@@ -1,8 +1,9 @@
 /**
  * A report for an agent's owner when the owner conversation it answers cannot be confirmed: the one that asked
- * has ended, or no record named one. The report goes by IRC to the owner's name, with no `toInstance`, so the
- * conversation that holds the name now receives it, marked as a report for another conversation and naming that
- * conversation when it is known. It never arrives there as a task result of that conversation.
+ * has ended, or no record named one. The report goes by IRC to the conversation that holds the owner's name now,
+ * marked as a report for another conversation and naming that conversation when it is known. It never arrives
+ * there as a task result of that conversation. When the conversation that holds the name is the one that asked (a
+ * `/new` that rolled back), the report says so instead: it is that conversation's report, sent as a message.
  *
  * An owner name no record holds gets nothing by IRC: the bus refuses a send to an unknown name at once
  * (`Unknown agent`), so the report never waits for whoever registers the name next. A session that holds the name
@@ -12,7 +13,8 @@
 
 import { logger } from "@oh-my-pi/pi-utils";
 import type { IrcSessionName } from "@oh-my-pi/pi-tui/tools/irc";
-import { AgentRegistry } from "../registry/agent-registry";
+import { AgentRegistry, refInstanceId } from "../registry/agent-registry";
+import { addressedRecord } from "../registry/persisted-agents";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 import { IrcBus, type IrcSend, isInstanceChangedRefusal } from "./bus";
 
@@ -62,14 +64,24 @@ function describeConversation(conversation: OwnerConversation): string {
 }
 
 /**
- * The body of an unconfirmed owner report: the mark, naming the conversation the report answers when it is known,
- * then the report as a task result would have carried it.
+ * The body of an owner report sent by IRC. To the conversation the report answers (`toAsker`: that conversation
+ * holds the owner's name again, as after a `/new` that rolled back), it says the report is this conversation's,
+ * sent as a message because it could not be delivered there as a task result. To any other conversation of the
+ * owner's name it carries the mark: a report for another conversation, named when it is known, and not a task
+ * result of the one that reads it. Then the report as a task result would have carried it.
  */
 export function unconfirmedOwnerReportBody(
 	agentId: string,
 	report: string,
 	conversation: OwnerConversation | undefined,
+	toAsker = false,
 ): string {
+	if (conversation && toAsker) {
+		return (
+			`Report from ${agentId} for this conversation (${describeConversation(conversation)}), sent as a message ` +
+			`because it could not be delivered here as a task result.\n\n${report}`
+		);
+	}
 	const mark = conversation
 		? `Report from ${agentId} for your conversation ${describeConversation(conversation)}, which no longer holds ` +
 			"your name, so it could not be delivered there."
@@ -84,23 +96,38 @@ export interface UnconfirmedOwnerReportOptions {
 	sequence?: number;
 	/** Session-instance id of the reporting agent's conversation: the sender. */
 	fromInstance?: string;
+	/**
+	 * Asked before each send of {@link sendUnconfirmedOwnerReport}: false once the report's result reached the owner
+	 * another way (a `wait` took it from the job that carries it), and nothing more is sent. Absent: always owed.
+	 */
+	owed?: () => boolean;
+	/** Called once the report is delivered: the job that carries its result records that the owner has it. */
+	onDelivered?: () => void;
 }
 
 /**
- * The IRC send of an unconfirmed owner report. It asks nothing (`wakeRelay`), so the owner's turn does not answer
- * it back, and it carries no `toInstance`: the conversation it is for could not be confirmed.
+ * The IRC send of an owner report. It asks nothing (`wakeRelay`), so the owner's turn does not answer it back.
+ * `holder` is the session instance that holds the owner's name as the report is sent (undefined: none is known).
+ * When the holder is the conversation the report is for, the report says it is that conversation's and is
+ * addressed to it (`toInstance`): a holder that changed conversation meanwhile refuses it, and
+ * {@link sendUnconfirmedOwnerReport} sends it again, so those words never reach another conversation. Any other
+ * report carries the mark and no `toInstance`: it goes to whoever holds the owner's name.
  */
 export function unconfirmedOwnerReport(
 	agentId: string,
 	ownerId: string,
 	report: string,
 	options: UnconfirmedOwnerReportOptions = {},
+	holder?: string,
 ): IrcSend {
+	const conversation = options.conversation;
+	const toAsker = conversation !== undefined && holder === conversation.instanceId;
 	return {
 		from: agentId,
 		to: ownerId,
-		body: unconfirmedOwnerReportBody(agentId, report, options.conversation),
+		body: unconfirmedOwnerReportBody(agentId, report, conversation, toAsker),
 		wakeRelay: true,
+		...(toAsker && conversation ? { toInstance: conversation.instanceId } : {}),
 		...(options.replyTo !== undefined ? { replyTo: options.replyTo } : {}),
 		...(options.sequence !== undefined ? { sequence: options.sequence } : {}),
 		...(options.fromInstance !== undefined ? { fromInstance: options.fromInstance } : {}),
@@ -115,21 +142,31 @@ export function unconfirmedOwnerReport(
 const REFUSED_REPORT_RESENDS = 8;
 
 /**
- * Sends {@link unconfirmedOwnerReport}. A refusal by the session that holds the owner's name delivered and kept
- * nothing (it was changing conversation): the report is sent again once that change ends, to the conversation that
- * holds the name then. Any other failed send is logged: the report has no other route.
+ * Sends {@link unconfirmedOwnerReport} to the conversation that holds the owner's name, in words true for it. A
+ * refusal by the session that holds the name delivered and kept nothing (it was changing conversation): the report
+ * is sent again once that change ends, to the conversation that holds the name then, unless its result reached the
+ * owner another way meanwhile (`owed`). A delivered report is recorded (`onDelivered`), so the job that carries its
+ * result never hands it over a second time. Any other failed send is logged: the report has no other route.
  */
 export async function sendUnconfirmedOwnerReport(
 	agentId: string,
 	ownerId: string,
 	report: string,
-	options?: UnconfirmedOwnerReportOptions,
+	options: UnconfirmedOwnerReportOptions = {},
 ): Promise<void> {
-	const send = unconfirmedOwnerReport(agentId, ownerId, report, options);
 	try {
 		for (let resends = 0; ; resends++) {
-			const receipt = await IrcBus.global().send(send);
-			if (receipt.outcome !== "failed") return;
+			if (!stillOwed(agentId, ownerId, options)) return;
+			// The instance a send to the name is addressed to now, read as the bus reads it (`IrcBus.send`).
+			const holder =
+				options.conversation !== undefined
+					? refInstanceId(addressedRecord(AgentRegistry.global(), ownerId))
+					: undefined;
+			const receipt = await IrcBus.global().send(unconfirmedOwnerReport(agentId, ownerId, report, options, holder));
+			if (receipt.outcome !== "failed") {
+				recordDelivery(agentId, ownerId, options);
+				return;
+			}
 			if (resends >= REFUSED_REPORT_RESENDS || !isInstanceChangedRefusal(receipt)) {
 				logger.warn("Unconfirmed owner report not delivered", {
 					from: agentId,
@@ -143,6 +180,33 @@ export async function sendUnconfirmedOwnerReport(
 		}
 	} catch (error) {
 		logger.warn("Unconfirmed owner report send threw", {
+			from: agentId,
+			to: ownerId,
+			error: error instanceof Error ? error.message : String(error),
+		});
+	}
+}
+
+/** Whether the report is still owed (`options.owed`); a check that throws counts as owed: it has no other route. */
+function stillOwed(agentId: string, ownerId: string, options: UnconfirmedOwnerReportOptions): boolean {
+	try {
+		return options.owed?.() ?? true;
+	} catch (error) {
+		logger.warn("Unconfirmed owner report could not check its job", {
+			from: agentId,
+			to: ownerId,
+			error: error instanceof Error ? error.message : String(error),
+		});
+		return true;
+	}
+}
+
+/** Calls `options.onDelivered`; a failure is logged, as the report itself was delivered. */
+function recordDelivery(agentId: string, ownerId: string, options: UnconfirmedOwnerReportOptions): void {
+	try {
+		options.onDelivered?.();
+	} catch (error) {
+		logger.warn("Delivered owner report could not be recorded on its job", {
 			from: agentId,
 			to: ownerId,
 			error: error instanceof Error ? error.message : String(error),
