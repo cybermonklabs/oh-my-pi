@@ -355,6 +355,8 @@ Final stored summary is merged as:
 
 Oversized local-summary input is folded through budgeted conversation windows, carrying each summary into the next update. Provider context-overflow rejections halve and re-plan the rejected window down to a minimum input budget; other failures surface normally.
 
+An answer that ends without text is a failed request, not an empty summary. The history and turn-prefix requests, the custom remote endpoint and the branch summary take it for a transient failure: it gets the same new tries and next models, and when no answer has text, the compaction fails and the conversation stays as it was. A summary that an extension returns from `session_before_compact` is stored as it is, also when it is empty.
+
 Prompt selection:
 
 - first compaction: `compaction-summary.md`

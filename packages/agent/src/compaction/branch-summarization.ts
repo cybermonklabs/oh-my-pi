@@ -381,7 +381,13 @@ export async function generateBranchSummary(
 			model,
 			{ systemPrompt: [SUMMARIZATION_SYSTEM_PROMPT], messages: summarizationMessages },
 			{ apiKey, signal, maxTokens: 2048, metadata },
-			{ telemetry: options.telemetry, oneshotKind: "branch_summary", completeImpl: options.completeImpl, retry: {} },
+			{
+				telemetry: options.telemetry,
+				oneshotKind: "branch_summary",
+				completeImpl: options.completeImpl,
+				retry: {},
+				requireText: true,
+			},
 		);
 	} catch (error) {
 		if (signal.aborted) return { aborted: true };
