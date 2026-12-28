@@ -817,7 +817,8 @@ export class IrcBus implements IrcBusApi {
 			this.#heldOrder.set(message, ++this.#heldSeq);
 			const kept = await this.#keepHeld(to, held, message);
 			if (kept === true) return { to, outcome: "held", heldUntil: held.retryAtMs };
-			// The transcript did not take it: nothing holds it, and the send fails.
+			// The transcript did not take it, or the recipient started another conversation before it took the write:
+			// nothing holds it, and the send fails.
 			if (kept !== false) return { to, outcome: "failed", error: kept.error };
 			held = this.#held.get(to);
 		}
@@ -833,8 +834,9 @@ export class IrcBus implements IrcBusApi {
 	 * Adds `message`, a send to `to` while the bus holds `held` for it, to `held` once the recipient's transcript has
 	 * it on disk ({@link AgentSessionHandle.holdIrcMessages}; a parked recipient is revived for the write, and parks
 	 * again): a process exit or kill then keeps it, and the next process reads it. True when it is held; false when no
-	 * session of the same conversation took the write, or `held` was claimed or dropped meanwhile; the write's error
-	 * when the transcript failed to keep it.
+	 * session of the same conversation took the write, or `held` was claimed or dropped meanwhile; the error the
+	 * sender reads when the transcript failed to keep it, or when the session refused the write because it runs
+	 * another conversation than the one checked here (a `/new` while the write was on its way to the session's thread).
 	 */
 	async #keepHeld(to: string, held: HeldDelivery, message: IrcMessage): Promise<boolean | { error: string }> {
 		let session: AgentSessionHandle | undefined;
@@ -854,7 +856,13 @@ export class IrcBus implements IrcBusApi {
 		}
 		if (!isHeldInstance(this.#registry.get(to), held.instance)) return false;
 		try {
-			await session.holdIrcMessages([message]);
+			// The session takes the write only while it runs the conversation checked above, checked on its own thread:
+			// a `/new` while the write was on its way there leaves the new conversation without the message.
+			if ((await session.holdIrcMessages([message], held.instance.conversation)) === "refused") {
+				return {
+					error: `"${to}" started another conversation before it kept the message, so nothing was delivered. Send it again to reach the conversation it runs now.`,
+				};
+			}
 		} catch (error) {
 			logger.warn("IrcBus: a held message's transcript write failed", { id: message.id, error: String(error) });
 			return { error: `The recipient's transcript could not keep the message: ${String(error)}` };

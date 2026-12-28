@@ -1003,13 +1003,15 @@ describe("a finished subagent whose wake turn its route stops", () => {
 		let olderWriting = false;
 		let newerWritten = false;
 		const hold = live.holdIrcMessages.bind(live);
-		vi.spyOn(live, "holdIrcMessages").mockImplementation(async messages => {
+		vi.spyOn(live, "holdIrcMessages").mockImplementation(async (...args) => {
+			const [messages] = args;
 			if (messages.some(message => message.body === older)) {
 				olderWriting = true;
 				await finishOlderWrite.promise;
 			}
-			await hold(messages);
+			const kept = await hold(...args);
 			if (messages.some(message => message.body === newer)) newerWritten = true;
+			return kept;
 		});
 		const delivered = vi.spyOn(live, "deliverIrcMessage");
 		const first = bus.send({ from: PEER_ID, to: AGENT_ID, body: older });
@@ -2039,4 +2041,45 @@ describe("a finished subagent whose wake turn its route stops", () => {
 		expect([tried, took(), told()]).toEqual([true, false, true]);
 		expect(bus.hasPendingDeliveries(AGENT_ID)).toBe(false);
 	});
+
+	for (const transition of ["keep", "new"] as const) {
+		it(`refuses a fresh send whose held write reaches the session after /new (${transition})`, async () => {
+			// If this regresses, a send the bus checked against the old conversation lands in the new one's transcript, and
+			// its sender reads `held`. A recipient in a worker thread has this window: the write crosses threads.
+			const { live, sessionManager } = await strand({ journal: true, cooldownMs: LONG_COOLDOWN_MS });
+			expect(await handedBack()).toBe(true);
+			const originalId = sessionManager.getSessionId();
+			const writeStarted = Promise.withResolvers<void>();
+			const resume = Promise.withResolvers<void>();
+			const hold = live.holdIrcMessages.bind(live);
+			vi.spyOn(live, "holdIrcMessages").mockImplementation(async (...args) => {
+				if (args[0].some(message => message.body === THIRD)) {
+					writeStarted.resolve();
+					await resume.promise;
+				}
+				return hold(...args);
+			});
+			const pending = bus.send({ from: PEER_ID, to: AGENT_ID, body: THIRD });
+			try {
+				await writeStarted.promise;
+				if (transition === "new") {
+					expect(await live.newSession()).toBe(true);
+					expect(sessionManager.getSessionId()).not.toBe(originalId);
+				}
+			} finally {
+				resume.resolve();
+			}
+			const receipt = await pending;
+			await live.waitForIdle();
+			const reread = (await reopen(sessionManager)).buildSessionContext().messages;
+			const report = JSON.stringify({ receipt, conversation: sessionManager.getSessionId() === originalId });
+			// The conversation the name runs now, read as the next process reads it: only the one the send was checked
+			// against keeps it.
+			expect(mentions(modelView(reread, "another process") ?? [], THIRD), report).toBe(
+				transition === "keep" ? 1 : 0,
+			);
+			expect(receipt.outcome, report).toBe(transition === "keep" ? "held" : "failed");
+			if (transition === "new") expect(receipt.error, report).toContain("started another conversation");
+		});
+	}
 });

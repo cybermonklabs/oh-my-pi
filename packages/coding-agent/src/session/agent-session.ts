@@ -2784,17 +2784,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Records `messages`, which the IRC bus holds for this subagent while its route stop lasts, in its transcript
 	 * without a turn, with a hold record after them ({@link heldRecord}), and returns once the transcript has them on
 	 * disk: the bus reports a message held only then, so a process exit or kill keeps it, and the next process's turn
-	 * reads it. Rejects when the session is disposed.
+	 * reads it. Rejects when the session is disposed. `conversation`: the session id the bus checked before it sent the
+	 * write here. When this session runs another conversation by now (a `/new` while the write was on its way to this
+	 * session's thread), it records nothing and answers `refused`: that conversation never gets the message.
 	 */
-	async holdIrcMessages(messages: readonly IrcMessage[]): Promise<void> {
-		if (messages.length === 0) return;
+	async holdIrcMessages(messages: readonly IrcMessage[], conversation?: string): Promise<"held" | "refused"> {
+		if (messages.length === 0) return "held";
 		if (!this.#unsubscribeAgent) throw new Error(RECORDS_LEFT_WITH_SESSION);
+		if (conversation !== undefined && this.sessionManager.getSessionId() !== conversation) return "refused";
 		const ids = messages.map(message => message.id);
 		await this.#recordWithoutTurn([
 			...messages.map(heldIncomingRecord),
 			heldRecord(ids, IrcBus.global().heldEpoch()),
 		]);
 		await this.#durableTranscript();
+		return "held";
 	}
 
 	/**

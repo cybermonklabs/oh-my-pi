@@ -1036,8 +1036,8 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#command("deliverIrcMessage", msg);
 	}
 
-	holdIrcMessages(messages: readonly IrcMessage[]): Promise<void> {
-		return this.#command("holdIrcMessages", [...messages]);
+	holdIrcMessages(messages: readonly IrcMessage[], conversation?: string): Promise<"held" | "refused"> {
+		return this.#command("holdIrcMessages", [...messages], conversation);
 	}
 
 	waitForIrcReplies(): Promise<void> {
