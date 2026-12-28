@@ -5197,13 +5197,18 @@ export class SessionManager {
 	 *   adoption, which then returns why, before anything of it applies.
 	 * - the reconcile read of a journal this session left (`fork`) gives the
 	 *   file's copy's fields to the entry this manager holds
-	 *   ({@link #takeRewrittenEntries}), unless this manager changed that entry in
-	 *   place itself and has not published it yet ({@link #localEntryChanges}),
-	 *   where its own copy is the newer one. That journal is not the one this
-	 *   session writes, so its size and frontier stay out of this manager's. A
-	 *   body taken in is taken before the prune and patch records apply, and
-	 *   every such record this journal holds applies after it, so a result a
-	 *   prune blanked and a field a patch set stay blanked and set.
+	 *   ({@link #takeRewrittenEntries}), its type too, unless this manager changed
+	 *   that entry in place itself and has not published it yet
+	 *   ({@link #localEntryChanges}), where its own copy is the newer one. That
+	 *   journal is not the one this session writes, so its size and frontier stay
+	 *   out of this manager's. A body taken in is taken before the prune and patch
+	 *   records apply, and every such record this journal holds applies after it,
+	 *   so a result a prune blanked and a field a patch set stay blanked and set.
+	 *
+	 * Either way an entry taken in again reaches what a rebuilt one reaches: the
+	 * labels, the title fold, the revisions a cache of the entries keys on, and
+	 * {@link onForeignEntryPatches}, so the live messages, and the next request,
+	 * carry the journal's version.
 	 */
 	#adoptForeignEntries(found: ForeignEntries, diskSize: number, historyLoaded = false): Error | undefined {
 		const tracksJournal = found.kind !== "fork";
@@ -5251,12 +5256,13 @@ export class SessionManager {
 		}
 		// The reconcile's copies of entries both hold that another writer rewrote: their fields go on this manager's,
 		// before any record applies over them.
-		const rewritten = found.kind === "fork" ? this.#takeRewrittenEntries(found.edited, targets) : 0;
+		const rewritten =
+			found.kind === "fork" ? this.#takeRewrittenEntries(found.edited, targets, before) : new Set<string>();
 		// A cold target is made whole without reading its images and goes back to the store with the new values. A
 		// record the journal already holds applies after the body it describes, this manager's own records included:
 		// the prune that blanked a tool result another writer then rewrote still blanks it.
-		const pruned = applyToolResultPrunes(rewritten > 0 ? this.#entries : kept, targets);
-		const patched = applyEntryPatches(rewritten > 0 ? this.#entries : kept, targets);
+		const pruned = applyToolResultPrunes(rewritten.size > 0 ? this.#entries : kept, targets);
+		const patched = applyEntryPatches(rewritten.size > 0 ? this.#entries : kept, targets);
 		if (found.kind === "appended" && found.extendsFrontier && patched) {
 			this.#trimUnwrittenPatches(kept, this.#entries.slice(found.at + kept.length));
 		}
@@ -5272,6 +5278,9 @@ export class SessionManager {
 			found.kind === "journal" && rewrites ? this.#rebuildForeignRewrites(found.whole, rewrites, before) : undefined;
 		const rebuiltIds = rebuilt?.ids;
 		const taken = rebuiltIds?.size ?? 0;
+		// An entry taken field by field keeps its object, id and parent, so the index still holds it where it was: the
+		// labels are set again below (a reconcile read always carries the file's `order`), and the reducers follow the
+		// revisions.
 		if (taken > 0) {
 			this.#index.detachBranchView();
 			this.#reindexEntries();
@@ -5292,16 +5301,19 @@ export class SessionManager {
 			tracksJournal && found.extendsFrontier && durable && kept.length === found.foreign.length
 				? durableFrontier(this.#entriesGeneration, found.shared + kept.length, diskSize)
 				: undefined;
-		const rewrittenTitles = this.#entries.filter(entry => rebuiltIds?.has(entry.id) && isTitleRecord(entry));
+		// A title record another writer rewrote in place is one the fold reads anew, rebuilt or taken field by field.
+		const rewrittenTitles = this.#entries.filter(
+			entry => (rebuiltIds?.has(entry.id) || rewritten.has(entry.id)) && isTitleRecord(entry),
+		);
 		this.#takeStandingTitle([...kept, ...rewrittenTitles], titlesBefore);
 		const dropped = historyLoaded ? this.#dropResumeRecords(() => true) : (rebuilt?.droppedResume ?? false);
-		if (taken > 0 || dropped) {
+		if (taken > 0 || rewritten.size > 0 || dropped) {
 			this.#loadRevision++;
 			this.#readRevision++;
 		}
-		if (pruned || patched || taken > 0 || rewritten > 0 || dropped || found.whole?.removed.length) {
+		if (pruned || patched || taken > 0 || rewritten.size > 0 || dropped || found.whole?.removed.length) {
 			this.#bodyRevision++;
-			this.#notifyForeignEntryPatches(kept, before, rebuiltIds);
+			this.#notifyForeignEntryPatches(kept, before, [...(rebuiltIds ?? []), ...rewritten]);
 		}
 		if (kept.length > 0)
 			logger.warn("Kept session entries another writer added", {
@@ -5503,8 +5515,11 @@ export class SessionManager {
 			if (this.#released) return;
 			this.#rewriteRequired = true;
 			// While an entry is missing from storage a whole rewrite would only fail again: the write that retries it does.
+			// A whole take-in's complete read of the journal proves none is missing, though it leaves no append frontier.
 			// A whole rewrite gives the file a slot; the body that lands settles the title it holds (#recordPublish).
-			if (!this.#hasUnsavedEntries()) await this.#rewriteAtomically();
+			if (!this.#hasUnsavedEntries() || this.#takenInSize(this.#sessionFile) !== undefined) {
+				await this.#rewriteAtomically();
+			}
 			return;
 		}
 		const epoch = this.#diskEpoch;
@@ -5521,14 +5536,7 @@ export class SessionManager {
 					return "stored";
 				}
 				const durable = this.#durable;
-				const read = this.#loadedEntries;
-				const readSize =
-					read?.file === sessionFile &&
-					read.generation === this.#entriesGeneration &&
-					read.count === this.#entries.length &&
-					read.size === this.#expectedDiskSize
-						? read.size
-						: undefined;
+				const readSize = this.#takenInSize(sessionFile);
 				if (!slotAheadOfRecord && readSize === undefined && this.#hasUnsavedEntries()) return "unsaved";
 				const expectedSize = durable?.generation === this.#entriesGeneration ? durable.issuedSize : readSize;
 				if (expectedSize === undefined) return "refused";
@@ -5575,6 +5583,21 @@ export class SessionManager {
 			this.#rewriteRequired = true;
 			await this.#rewriteAtomically();
 		}
+	}
+
+	/**
+	 * The size of `sessionFile` as the last load or whole take-in read it ({@link #loadedEntries}), while that read
+	 * still counts every entry this manager holds and the size this manager expects: storage then holds each entry,
+	 * whatever append frontier the take-in left. `undefined` otherwise.
+	 */
+	#takenInSize(sessionFile: string): number | undefined {
+		const read = this.#loadedEntries;
+		return read?.file === sessionFile &&
+			read.generation === this.#entriesGeneration &&
+			read.count === this.#entries.length &&
+			read.size === this.#expectedDiskSize
+			? read.size
+			: undefined;
 	}
 
 	/**
@@ -5638,34 +5661,40 @@ export class SessionManager {
 
 	/**
 	 * Set on each entry this manager holds the fields of the journal's own copy of it, which another writer rewrote
-	 * in place (an elide pass over a note, a prune folded inline): that copy is the durable one, and this manager's
-	 * is stale, so a republish or a move would otherwise write the stale values back. Each entry keeps its object,
-	 * which the index and the live messages hold, and keeps its place in the tree (`id`, `parentId`): a writer that
-	 * re-parented an entry is not followed. A cold entry is made whole first, as a patch record's target is.
-	 * Returns how many entries took the journal's fields.
+	 * in place (an elide pass over a note, a prune folded inline, a note retired into another type under its id):
+	 * that copy is the durable one, and this manager's is stale, so a republish or a move would otherwise write the
+	 * stale values back. Each entry keeps its object, which the index and the live messages hold, and keeps its place
+	 * in the tree (`id`, `parentId`): a writer that re-parented an entry is not followed. A cold entry is made whole
+	 * first, as a patch record's target is. Each entry's copy from before the take goes to `before` where a
+	 * subscriber of {@link onForeignEntryPatches} needs one ({@link #rememberForeignPatchTargets}). Returns the ids
+	 * of the entries that took the journal's fields.
 	 */
-	#takeRewrittenEntries(edited: readonly SessionEntry[] | undefined, targets: EntryPatchTargets): number {
-		let taken = 0;
+	#takeRewrittenEntries(
+		edited: readonly SessionEntry[] | undefined,
+		targets: EntryPatchTargets,
+		before: Map<string, ForeignPatchedEntryBefore>,
+	): Set<string> {
+		const ids = new Set<string>();
 		for (const stored of edited ?? []) {
 			// This manager changed this entry in place and has not published it: its copy is newer than the
 			// journal's, so taking the journal's would undo that change (an elide pass that removed a secret).
 			if (this.#localEntryChanges.has(stored.id)) continue;
 			const target = targets.get(stored.id) ?? this.#index.get(stored.id);
-			if (!target || target.type !== stored.type) continue;
+			if (!target) continue;
+			this.#rememberForeignPatchTargets([stored.id], targets, before);
 			takeStoredEntryFields(target, stored);
 			this.#storedLines.delete(stored.id);
 			this.#lineMaskEpochs.delete(target);
 			this.#untrustedEntries.add(target);
-			taken++;
+			ids.add(stored.id);
 		}
-		if (taken > 0) {
-			this.#loadRevision++;
+		if (ids.size > 0) {
 			logger.warn("Took in the session journal's own copy of entries another writer rewrote", {
 				sessionFile: this.#sessionFile,
-				entries: taken,
+				entries: ids.size,
 			});
 		}
-		return taken;
+		return ids;
 	}
 
 	/**
@@ -8829,12 +8858,10 @@ export class SessionManager {
 			this.#noteHeaderChangeOwed();
 		}
 		// While an entry is missing from storage (a fresh open's first write can still be in flight) nothing of the
-		// title waits for storage: the rewrite that stores the entries carries the slot, and the body that lands settles
-		// the title it holds (#recordPublish). A drop the session file waits on holds the title itself.
-		if (this.#hasUnsavedEntries() && !this.#pendingDropOfSessionFile()) {
-			this.#rewriteRequired = true;
-			return;
-		}
+		// title waits for storage: the title stays owed (#owesTitle), and the next flush or the close stores it once the
+		// entries are in (#storeOwedTitle). It asks for no whole rewrite: that would keep a failure latched after the
+		// write that stores the entries. A drop the session file waits on holds the title itself.
+		if (this.#hasUnsavedEntries() && !this.#pendingDropOfSessionFile()) return;
 		await this.#storeOwedTitle(false);
 	}
 
@@ -12621,8 +12648,9 @@ export class SessionManager {
 						const pass = knownPass(stored);
 						if (pass) {
 							if (landed(pass)) return true;
-							// Its own older bytes: what this manager now records as stored is the publish's fence.
-							expectedSize = stored.kind === "absent" ? null : this.#expectedDiskSize;
+							// Its own older bytes: what this manager now records as stored is the publish's fence. A known
+							// pass is a present read (passStoredAs), so no absent path reaches here.
+							expectedSize = this.#expectedDiskSize;
 						} else {
 							expectedSize = ownPrefixSize(stored);
 							if (expectedSize === undefined) {
@@ -13176,9 +13204,8 @@ export class SessionManager {
 	/**
 	 * Record that the header or the title slot a body carries has changed and no body published since — but only
 	 * while the first publish of a path this session started fresh at is itself owed, which is the window where a
-	 * change is acknowledged and nothing else will write it ({@link #queuedHeaderRewrite}). Outside that window a
-	 * session writes its header as it always has: an ordinary title change marks `#rewriteRequired` and waits for
-	 * the next write, and its close publishes nothing extra.
+	 * change is acknowledged and nothing else will write it ({@link #queuedHeaderRewrite}). Outside that window an
+	 * ordinary title change stays owed until a flush or the close stores it ({@link #storeOwedTitle}).
 	 */
 	#noteHeaderChangeOwed(): void {
 		if (this.#owesFirstFreshPublish()) this.#headerRevision++;
