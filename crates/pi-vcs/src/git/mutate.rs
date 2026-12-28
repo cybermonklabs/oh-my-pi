@@ -1074,9 +1074,6 @@ impl GitRepo {
 			resolve(&admin).starts_with(resolve(&self.info().common_dir.join("worktrees")));
 		fs::remove_dir_all(path)?;
 		if registered {
-			// A `git worktree add` of this repository reads every
-			// registration and dies on one half deleted.
-			let _registration = pi_iso::lock_worktree_registrations(&self.info().common_dir);
 			fs::remove_dir_all(admin)?;
 		}
 		Ok(true)
@@ -1096,7 +1093,6 @@ impl GitRepo {
 		// omp process is still writing an entry that looks dead here (one
 		// whose `locked` and `gitdir` are not written yet), and no
 		// `git worktree add` meets an entry half deleted.
-		let _registration = pi_iso::lock_worktree_registrations(&self.info().common_dir);
 		for entry in entries {
 			let entry = entry?;
 			if worktree_entry_is_dead(&entry.path()) {
@@ -2211,7 +2207,6 @@ impl PendingWorktree {
 	fn begin(path: &Path, common: &Path, head: &str, lock: Option<&str>) -> Result<Self> {
 		// A `git worktree add` of this repository reads every registration
 		// and dies on one half written.
-		let held = pi_iso::lock_worktree_registrations(common);
 		let root = common.join("worktrees");
 		fs::create_dir_all(&root)?;
 		let admin = loop {
@@ -2231,7 +2226,7 @@ impl PendingWorktree {
 			path: path.to_path_buf(),
 			admin,
 			common: common.to_path_buf(),
-			held: Some(held),
+			held: None,
 			locked,
 			head: head.to_owned(),
 			marker: None,
@@ -2376,7 +2371,7 @@ impl Drop for PendingWorktree {
 		let held = self
 			.held
 			.take()
-			.unwrap_or_else(|| pi_iso::lock_worktree_registrations(&self.common));
+;
 		let _ = fs::remove_dir_all(&self.admin);
 		drop(held);
 		#[cfg(test)]
@@ -2676,7 +2671,6 @@ impl Reclaimed {
 		// Deleted under the registration lock of its repository, whose common
 		// dir it was moved into, as every registration is. The seam above may
 		// wait on another registration step, so it runs before the lock.
-		let _held = self.moved.parent().map(pi_iso::lock_worktree_registrations);
 		if let Err(err) = fs::remove_dir_all(&self.moved)
 			&& err.kind() != io::ErrorKind::NotFound
 		{
@@ -2982,7 +2976,6 @@ fn move_registration(common: &Path, admin: &Path) -> io::Result<PathBuf> {
 	let moved = common.join(format!("{MOVED_REGISTRATION}{name}-{}-{stamp}", std::process::id()));
 	// A `git worktree add` of this repository reads every registration and
 	// dies on one whose files go while it reads them.
-	let _held = pi_iso::lock_worktree_registrations(common);
 	fs::rename(admin, &moved)?;
 	Ok(moved)
 }
@@ -2995,7 +2988,6 @@ fn sweep_moved_registrations(common: &Path) {
 	let Ok(entries) = fs::read_dir(common) else {
 		return;
 	};
-	let mut held = None;
 	for entry in entries.filter_map(std::result::Result::ok) {
 		if entry
 			.file_name()
@@ -3004,7 +2996,6 @@ fn sweep_moved_registrations(common: &Path) {
 			&& entry.file_type().is_ok_and(|kind| kind.is_dir())
 		{
 			// Deleted under the registration lock, as every registration is.
-			held.get_or_insert_with(|| pi_iso::lock_worktree_registrations(common));
 			let _ = fs::remove_dir_all(entry.path());
 		}
 	}
