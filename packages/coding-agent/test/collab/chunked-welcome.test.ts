@@ -135,9 +135,12 @@ function makeFailingGuestContext(failure: Error): InteractiveModeContext {
 	} as unknown as InteractiveModeContext;
 	return ctx;
 }
+type TransitionReporting = { onFailureAfterCommit?: (message: string) => void };
+
 function makeCancelledSwitchGuestContext(
-	switchSession: (path: string, options?: { onFailureAfterCommit?: (message: string) => void }) => Promise<boolean>,
+	switchSession: (path: string, options?: TransitionReporting) => Promise<boolean>,
 	events: string[],
+	newSession: (options?: TransitionReporting) => Promise<boolean | undefined> = () => Promise.resolve(undefined),
 ): InteractiveModeContext {
 	const ctx = {
 		settings: Settings.isolated(),
@@ -148,7 +151,7 @@ function makeCancelledSwitchGuestContext(
 		},
 		session: {
 			switchSession,
-			newSession: () => Promise.resolve(),
+			newSession,
 			messages: [],
 			agent: {
 				state: { model: undefined },
@@ -371,5 +374,24 @@ describe("collab chunked welcome (#3144)", () => {
 		} finally {
 			await guest.leave("test cleanup").catch(() => {});
 		}
+	});
+	it("shows a failure after the local session's /new committed once the new session is rendered", async () => {
+		const events: string[] = [];
+		const failure =
+			"Started new session local, but finishing the new session failed: injected failure after the commit";
+		const newSession = async (options?: TransitionReporting) => {
+			events.push("local-new");
+			options?.onFailureAfterCommit?.(failure);
+			return true;
+		};
+		// A guest that joined from an unsaved session goes back to a new local session when it leaves.
+		const guest = new CollabGuestLink(makeCancelledSwitchGuestContext(async () => true, events, newSession));
+		await guest.join(host.link);
+		events.length = 0;
+
+		await guest.leave("test done");
+
+		const shown = events.filter(event => event === "local-new" || event === "render" || event.startsWith("error:"));
+		expect(shown).toEqual(["local-new", "render", `error:${failure}`]);
 	});
 });
