@@ -15,8 +15,18 @@
  *
  * {@link runBoundedProbe} spawns with stdin/stdout/stderr detached, enforces a
  * wall-clock timeout, and honors an optional AbortSignal so a turn abort tears
+<<<<<<< HEAD
  * the probe down instead of leaking the subprocess. It runs as a tool process:
  * on Linux, its OOM adjustment is set before the interpreter's first instruction.
+||||||| parent of f48f910bb6 (tool processes start at nice 19 beside their OOM adjustment (INFRA-9191))
+ * the probe down instead of leaking the subprocess. The probe is a tool
+ * process: on Linux it runs with the OOM adjustment of tool processes from
+ * its first instruction (`ptree.spawnToolProcess`).
+=======
+ * the probe down instead of leaking the subprocess. The probe is a tool
+ * process: on Linux it runs with the OOM adjustment and the nice value of
+ * tool processes from its first instruction (`ptree.spawnToolProcess`).
+>>>>>>> f48f910bb6 (tool processes start at nice 19 beside their OOM adjustment (INFRA-9191))
  */
 
 import { Process } from "@oh-my-pi/pi-natives";

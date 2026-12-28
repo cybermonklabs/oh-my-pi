@@ -493,7 +493,14 @@ export class PythonKernel extends BaseKernel {
 		);
 		let proc: Subprocess<"pipe", "pipe", "pipe">;
 		try {
+<<<<<<< HEAD
 			// Set the adjustment before Python's startup hooks, not just before the runner's first statement.
+||||||| parent of f48f910bb6 (tool processes start at nice 19 beside their OOM adjustment (INFRA-9191))
+			// A tool process, from Python's startup on: its `sitecustomize` and what it starts run with the adjustment.
+=======
+			// A tool process, from Python's startup on: its `sitecustomize` and what it starts run with the OOM
+			// adjustment and the nice value of tool processes.
+>>>>>>> f48f910bb6 (tool processes start at nice 19 beside their OOM adjustment (INFRA-9191))
 			proc = await ptree.spawnToolProcess(
 				[runtime.pythonPath, "-u", scriptPath],
 				{

@@ -748,6 +748,7 @@ async function executeUserShellPty(run: {
 	dump: (notice?: string) => Promise<OutputSummary & { images?: ImageContent[] }>;
 }): Promise<BashResult> {
 	const session = new PtySession();
+<<<<<<< HEAD
 	const newlines = new StreamNewlineNormalizer();
 	// Nothing plays terminal behind this PTY, so a probing program (gh, termenv)
 	// waits out its reply timeout (#10214). Answer its queries from the output.
@@ -755,7 +756,17 @@ async function executeUserShellPty(run: {
 	// so that one query stays unanswered on Windows.
 	const responder = new TerminalQueryResponder({ hostCursorHandshake: process.platform === "win32" });
 	// The user's rc files run first; the command and its children are tool processes.
+||||||| parent of f48f910bb6 (tool processes start at nice 19 beside their OOM adjustment (INFRA-9191))
+	// A tool process: the command first sets the shell's OOM adjustment, which what it starts inherits.
+	// The user's rc files run before it, and processes they start keep this process's value.
+=======
+	// A tool process. The spawn starts the shell at nice 19 (`toolNice`), before the user's rc files, and what it
+	// starts inherits that. The command first sets the shell's OOM adjustment, which what it starts inherits: the
+	// PTY spawn has no hook before the exec for that per-process value, so the rc files run before it, and
+	// processes they start keep this process's OOM adjustment.
+>>>>>>> f48f910bb6 (tool processes start at nice 19 beside their OOM adjustment (INFRA-9191))
 	const command = toolShellScript(run.command, shellBasename(run.shell).includes("fish") ? "fish" : "posix");
+<<<<<<< HEAD
 	// Count the PTY run through native settlement. startArgv can also throw before returning a promise.
 	const ptyRunEnded = beginSessionRun();
 	let result: PtyRunResult;
@@ -780,6 +791,62 @@ async function executeUserShellPty(run: {
 					} catch {
 						// The command exited between its output and the reply.
 					}
+||||||| parent of f48f910bb6 (tool processes start at nice 19 beside their OOM adjustment (INFRA-9191))
+	const result = await session.startArgv(
+		{
+			application: run.shell,
+			args: [...ensureInteractiveShellArgs(run.shell, run.args), command],
+			cwd: run.cwd,
+			env: run.env,
+			timeoutMs: run.timeoutMs,
+			signal: run.signal,
+			cols: run.pty.cols,
+			rows: run.pty.rows,
+		},
+		(err, chunk) => {
+			if (err || !chunk) return;
+			run.pty.onChunk(chunk);
+			// Preserve raw bytes for the terminal display, but extract graphics
+			// before the transcript sink sanitizes or truncates the clean text.
+			const clean = run.graphics.push(chunk);
+			if (clean) run.sink.push(clean.replace(/\r\n?/gu, "\n"));
+		},
+		err => {
+			if (err) return;
+			run.pty.onStdin?.(data => {
+				try {
+					session.write(data);
+				} catch {
+					// The command exited between the keystroke and the write.
+=======
+	const result = await session.startArgv(
+		{
+			application: run.shell,
+			args: [...ensureInteractiveShellArgs(run.shell, run.args), command],
+			cwd: run.cwd,
+			env: run.env,
+			timeoutMs: run.timeoutMs,
+			signal: run.signal,
+			cols: run.pty.cols,
+			rows: run.pty.rows,
+			toolNice: true,
+		},
+		(err, chunk) => {
+			if (err || !chunk) return;
+			run.pty.onChunk(chunk);
+			// Preserve raw bytes for the terminal display, but extract graphics
+			// before the transcript sink sanitizes or truncates the clean text.
+			const clean = run.graphics.push(chunk);
+			if (clean) run.sink.push(clean.replace(/\r\n?/gu, "\n"));
+		},
+		err => {
+			if (err) return;
+			run.pty.onStdin?.(data => {
+				try {
+					session.write(data);
+				} catch {
+					// The command exited between the keystroke and the write.
+>>>>>>> f48f910bb6 (tool processes start at nice 19 beside their OOM adjustment (INFRA-9191))
 				}
 				run.pty.onChunk(chunk);
 				// Preserve raw bytes for the terminal display, but extract graphics

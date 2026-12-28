@@ -594,6 +594,79 @@ fn redirected_spawn_sets_tool_oom_score() {
 	);
 }
 
+/// The nice value of each thread of this process: field 19 of its `stat`,
+/// counted after the name, which closes at the last `)`. A thread that
+/// ended while it was read is left out.
+#[cfg(target_os = "linux")]
+fn thread_nices() -> Vec<i32> {
+	let mut nices = Vec::new();
+	for task in std::fs::read_dir("/proc/self/task").unwrap() {
+		let Ok(stat) = std::fs::read_to_string(task.unwrap().path().join("stat")) else {
+			continue;
+		};
+		let after_name = &stat[stat.rfind(')').unwrap() + 1..];
+		// Field 3 is the first after the name.
+		let nice = after_name.split_whitespace().nth(19 - 3).unwrap();
+		nices.push(nice.parse().unwrap());
+	}
+	assert!(!nices.is_empty(), "no thread of this process was read");
+	nices
+}
+
+/// Test `name`'s check that a spawn (with `redirs`) gives the program and
+/// its child the nice value of tool processes, and leaves each of the
+/// host's threads, the launcher's included, at its own.
+#[cfg(target_os = "linux")]
+fn check_tool_nice(name: &str, redirs: Option<ChildRedirs>) {
+	// SAFETY: no pointers.
+	let before = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+	if before == omp_builtins::TOOL_NICE {
+		// A nice value cannot be lowered back without privilege.
+		eprintln!(
+			"skipping {name}: this process runs at nice {before} already (a tool process started \
+			 it), so a child reading {before} would not show that its spawn set it"
+		);
+		return;
+	}
+	let env = EnvView::default();
+	let a = sh("read -r stat < /proc/self/stat; set -- $stat; printf '%s\\n' \"${19}\"; \
+	            /usr/bin/cut -d' ' -f19 /proc/self/stat; :");
+	let s = spawner(Sessions::Detach, Duration::from_secs(2));
+	let out = MemFile::default();
+	let mut sp = spec(&a, &env, NEW);
+	sp.stdio = [StdioSpec::Null, out.boxed(), StdioSpec::Null];
+	sp.redirs = redirs;
+	let mut p = s.spawn(sp).unwrap();
+	assert_eq!(wait(&mut p), ExitStatus::Exited(0));
+	assert_eq!(String::from_utf8_lossy(&out.captured()), "19\n19\n");
+	let nices = thread_nices();
+	assert!(nices.iter().all(|&nice| nice == before), "host threads' nice {nices:?}, was {before}");
+}
+
+/// Failure mode: a program the shell starts, its child included, runs at
+/// Oh My Pi's nice value, so its threads take CPU from Oh My Pi's own and
+/// stall them; or the spawn lowers the priority of one of Oh My Pi's own
+/// threads.
+#[cfg(target_os = "linux")]
+#[test]
+fn ordinary_spawn_sets_tool_nice() {
+	check_tool_nice("ordinary_spawn_sets_tool_nice", None);
+}
+
+/// Failure mode: as for [`ordinary_spawn_sets_tool_nice`], for a program
+/// whose redirections its child installs (the fork path).
+#[cfg(target_os = "linux")]
+#[test]
+fn redirected_spawn_sets_tool_nice() {
+	check_tool_nice(
+		"redirected_spawn_sets_tool_nice",
+		Some(ChildRedirs {
+			list:      vec![ChildRedir::Close { fd: 9 }],
+			exec_diag: BString::from("test: /bin/sh: "),
+		}),
+	);
+}
+
 /// Failure mode: a program under a low open-files limit (`ulimit -n 3`)
 /// starts without the OOM adjustment of tool processes: its child set the
 /// limit before it opened `/proc/self/oom_score_adj`, and the open failed.

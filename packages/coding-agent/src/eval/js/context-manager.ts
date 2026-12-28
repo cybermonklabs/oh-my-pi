@@ -1102,6 +1102,13 @@ function spawnJsWorker(sessionId?: string): JsEvalWorkerHandle {
 			error: error instanceof Error ? error.message : String(error),
 		});
 	}
+	// The Worker runs in this process, so what its cells start keeps this process's OOM adjustment and nice
+	// value. Its thread is not set to nice 19: Linux keeps a nice value per thread, and a thread starts with its
+	// creator's, so the niced thread passes 19 to the shared pools it grows. With Bun 1.4.5, a Worker that set its
+	// thread to 19 and spawned one process left 7 threads of JSC's `HeapHelper` pool at 19 after it ended; the
+	// main thread's garbage collection uses that pool too. Setting each child after its spawn would need a
+	// wrapper around every spawn function of the Worker's realm, could not reach the synchronous ones, and would
+	// serve only this path, taken when this process cannot spawn its own binary.
 	return workerFactories.spawnWorker();
 }
 
@@ -1139,8 +1146,20 @@ function spawnBunWorker(): JsEvalWorkerHandle {
 
 function spawnJsProcess(sessionId?: string): JsEvalWorkerHandle {
 	const spawned = createWorkerSubprocess<WorkerOutbound>({
+<<<<<<< HEAD
 		spawnCommand: resolveWorkerSpawnCmd(JS_EVAL_PROCESS_ARG, { sameBuild: true }),
 		env: jsKernelEnv(workerEnvFromParent()),
+||||||| parent of f48f910bb6 (tool processes start at nice 19 beside their OOM adjustment (INFRA-9191))
+		// A tool process, as the Python kernel is: its entry (`cli.ts`) sets its OOM adjustment first,
+		// and every process its cells start inherits it.
+		spawnCommand: resolveWorkerSpawnCmd(JS_EVAL_PROCESS_ARG),
+		env: workerEnvFromParent(),
+=======
+		// A tool process, as the Python kernel is: its entry (`cli.ts`) sets its OOM adjustment and its
+		// threads' nice value first, and every process its cells start inherits them.
+		spawnCommand: resolveWorkerSpawnCmd(JS_EVAL_PROCESS_ARG),
+		env: workerEnvFromParent(),
+>>>>>>> f48f910bb6 (tool processes start at nice 19 beside their OOM adjustment (INFRA-9191))
 		exitLabel: "JS eval worker",
 		detached: shouldDetachKernel(process.platform),
 		reportCleanExit: true,

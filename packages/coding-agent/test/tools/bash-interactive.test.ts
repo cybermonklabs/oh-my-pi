@@ -1,5 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
+<<<<<<< HEAD
+||||||| parent of f48f910bb6 (tool processes start at nice 19 beside their OOM adjustment (INFRA-9191))
+import * as path from "node:path";
+=======
+import * as os from "node:os";
+import * as path from "node:path";
+>>>>>>> f48f910bb6 (tool processes start at nice 19 beside their OOM adjustment (INFRA-9191))
 import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { shellProcessCommand } from "@oh-my-pi/pi-coding-agent/exec/shell-process";
@@ -15,9 +22,12 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { extensionTheme } from "../../src/ui/extensions/render-output";
 import { keyEvent } from "../helpers/input-harness";
 import {
+	BELOW_TOOL_NICE,
 	BELOW_TOOL_SCORE,
 	BELOW_TOOL_SCORE_TIMEOUT_MS,
 	belowToolScore,
+	SHELL_AND_CHILD_NICE,
+	threadNices,
 } from "../../../utils/test/helpers/tool-process";
 
 type InteractiveUi = Pick<NonNullable<AgentToolContext["ui"]>, "custom">;
@@ -164,21 +174,68 @@ describe("runInteractiveBashPty", () => {
 		BELOW_TOOL_SCORE_TIMEOUT_MS,
 	);
 
+<<<<<<< HEAD
 	/** Start the executable `body` on the same PTY path as a shell process. */
 	async function runInShell(body: string): Promise<{ shell: string; outcome: string }> {
 		const shell = tempDir.join("bash");
+||||||| parent of f48f910bb6 (tool processes start at nice 19 beside their OOM adjustment (INFRA-9191))
+	/** `true` as a pty call of a shell whose file is `body`; that file and the call's outcome. */
+	async function runInShell(body: string): Promise<{ shell: string; outcome: string }> {
+		const shell = path.join(tempDir.path(), "bash");
+=======
+	/** `command` as a pty call of a shell whose file is `body`; that file, the call's outcome, and its output. */
+	async function runInShell(
+		body: string,
+		command = "true",
+	): Promise<{ shell: string; outcome: string; output: string }> {
+		const shell = path.join(tempDir.path(), "bash");
+>>>>>>> f48f910bb6 (tool processes start at nice 19 beside their OOM adjustment (INFRA-9191))
 		fs.writeFileSync(shell, body, { mode: 0o700 });
 		const result = await runInteractiveBashPty(headlessUi(), {
+<<<<<<< HEAD
 			command: "true",
 			application: shell,
 			args: ["-lc", "true"],
+||||||| parent of f48f910bb6 (tool processes start at nice 19 beside their OOM adjustment (INFRA-9191))
+			command: "true",
+=======
+			command,
+>>>>>>> f48f910bb6 (tool processes start at nice 19 beside their OOM adjustment (INFRA-9191))
 			cwd: tempDir.path(),
 			timeoutMs: 15_000,
 			env: { PATH: Bun.env.PATH ?? "", HOME: tempDir.path() },
 		});
-		return { shell, outcome: result.exitCode === undefined ? result.output.trim() : `ran: ${result.exitCode}` };
+		const outcome = result.exitCode === undefined ? result.output.trim() : `ran: ${result.exitCode}`;
+		return { shell, outcome, output: result.output };
 	}
 
+<<<<<<< HEAD
+||||||| parent of f48f910bb6 (tool processes start at nice 19 beside their OOM adjustment (INFRA-9191))
+	// Failure mode: a shell that cannot start (a script whose `#!` interpreter is missing, a file without
+	// `#!` that the kernel cannot load) is reported as a command that ran and exited 127, or runs as shell
+	// code. The pty call must report what the PTY spawner reports for the shell itself.
+=======
+	// Failure mode: the shell a pty call starts, a child it starts before it reaches the command (as its login files
+	// do), or the command's child runs at Oh My Pi's nice value, so their threads take CPU from Oh My Pi's own; or
+	// the spawn changes the nice value of a thread of Oh My Pi. The shell's file starts that child first.
+	it.skipIf(ptyUnavailable || !BELOW_TOOL_NICE)(
+		"starts the shell, a child of its startup, and the command's child at nice 19, not the host",
+		async () => {
+			const before = os.getPriority();
+			const { outcome, output } = await runInShell(
+				"#!/bin/sh\n/usr/bin/cut -d' ' -f19 /proc/self/stat\nexec /bin/sh -c \"$2\"\n",
+				SHELL_AND_CHILD_NICE,
+			);
+			expect(threadNices().filter(nice => nice !== before)).toEqual([]);
+			expect(outcome).toBe("ran: 0");
+			expect(output.trim()).toBe("19\n19\n19");
+		},
+	);
+
+	// Failure mode: a shell that cannot start (a script whose `#!` interpreter is missing, a file without
+	// `#!` that the kernel cannot load) is reported as a command that ran and exited 127, or runs as shell
+	// code. The pty call must report what the PTY spawner reports for the shell itself.
+>>>>>>> f48f910bb6 (tool processes start at nice 19 beside their OOM adjustment (INFRA-9191))
 	it.skipIf(ptyUnavailable || process.platform !== "linux")(
 		"reports a shell that cannot exec as its spawn does",
 		async () => {

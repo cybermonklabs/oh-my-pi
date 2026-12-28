@@ -8,6 +8,7 @@
 - Added `GlobMatch.symlink`, set when the listing shows a symbolic link at the match (reported as `Symlink`, or as its target under a `File` or `Dir` filter); pass it to `readFileBeneath()` as `followSymlink`, which then follows that listed link wherever it points when the file is read, inside the walked directory or out of it
 - Added `renameNoReplace(source, destination)` for atomic file/directory moves that refuse occupied names, also available on the lazy `@oh-my-pi/pi-natives/fs-publication` subpath. Results distinguish moved, occupied and unsupported Linux rename flags, with filesystem details for the unsupported case; permission and cross-device failures still reject.
 - Compiled binaries can embed an x86-64-v3 addon (`pi_natives.<tag>-modern.node`, `embeddedAddonFiles({ modern: true })`) beside the x86-64-v2 one; the loader picks it on Linux when `/proc/cpuinfo` lists `avx2`, falls back to the x86-64-v2 addon when it fails to load, and takes `PI_NATIVE_VARIANT=modern|baseline` as an override. A worker thread started after its starting thread chose a variant takes that variant, also when given an environment of its own. Workspace loads and npm leaves keep their one addon.
+- Added `toolNice` to the options of `PtySession.startArgv`: on Linux the executable starts at nice 19 from its first instruction, so what it runs before any code of the caller's (a shell's rc files) runs at nice 19 too; the process that loads the addon keeps its priority
 
 ### Changed
 

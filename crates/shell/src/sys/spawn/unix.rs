@@ -5,13 +5,16 @@
 //! spawning thread (whose own signal mask never changes), that, on data
 //! prepared before the clone, places itself, takes a foreground job's
 //! terminal, sets the umask and cwd, installs the fds, sets every signal's
-//! disposition, empties its signal mask, sets its OOM adjustment and the
-//! resource limits, and execs the program. The clone copies none of the
-//! host's memory, and the kernel lets a vfork child set its own OOM
-//! adjustment without changing the host's. The adjustment, 1000, has the
+//! disposition, empties its signal mask, sets its OOM adjustment, its nice
+//! value and the resource limits, and execs the program. The clone copies
+//! none of the host's memory, and the kernel lets a vfork child set its own
+//! OOM adjustment without changing the host's. The adjustment, 1000, has the
 //! kernel kill the external and what it starts before the host when it
 //! picks one process to kill for lack of memory; it does not spare the host
-//! when a cgroup is killed as a whole (`memory.oom.group=1`).
+//! when a cgroup is killed as a whole (`memory.oom.group=1`). The nice
+//! value, 19, has the host's threads run first where the external's and
+//! theirs want the same CPU; the external still gets every CPU the host
+//! leaves.
 //!
 //! On macOS, `posix_spawn` whenever it can express the spec: placement via
 //! `POSIX_SPAWN_SETSID`/`SETPGROUP`, stdio and extra fds via `adddup2`, cwd
@@ -24,13 +27,14 @@
 //! async-signal-safe `pre_exec` hook (umask, extra fds, dispositions,
 //! `setsid`), the only path on other Unix systems.
 //! Linux spawns that track file changes also keep this fork path, with the
-//! OOM adjustment set before the filter's existing listener handshake.
+//! OOM adjustment and the nice value set before the filter's existing
+//! listener handshake.
 //!
 //! A spec with redirections for the process to apply
 //! ([`SpawnSpec::redirs`]) takes a bare `fork`: the other paths wait for the
 //! exec, and an open in the child may wait for a FIFO's other end, which
 //! only the child may do (`fork_redirs`). On Linux that child sets its OOM
-//! adjustment too.
+//! adjustment and its nice value too.
 //!
 //! **glibc's own signals**, 32 and 33, reach every external as bash's fork
 //! and exec leaves them: ignored when the process ignores them, else at
@@ -1781,7 +1785,10 @@ fn fork_exec(
 			// of the `Exec` whose `Send`/`Sync` covers the pointers.
 			let exec = &exec;
 			#[cfg(target_os = "linux")]
-			omp_builtins::prefer_oom_kill();
+			{
+				omp_builtins::prefer_oom_kill();
+				omp_builtins::lower_tool_priority();
+			}
 			let rest = || {
 				libc::umask(mask);
 				for &(target, src) in &extra {
@@ -2283,10 +2290,13 @@ fn fork_redirs(
 	if pid == 0 {
 		// SAFETY: as above (the forked child).
 		unsafe {
-			// A fork child has memory of its own: this changes only its own
-			// adjustment.
+			// A fork child has memory of its own and one thread, the one that
+			// execs: these change only its own values.
 			#[cfg(target_os = "linux")]
-			omp_builtins::prefer_oom_kill();
+			{
+				omp_builtins::prefer_oom_kill();
+				omp_builtins::lower_tool_priority();
+			}
 			match place {
 				Place::Session => {
 					libc::setsid();

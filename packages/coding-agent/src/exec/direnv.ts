@@ -169,6 +169,7 @@ function sameEnv(previous: Record<string, string>, current: Record<string, strin
 	return true;
 }
 
+<<<<<<< HEAD
 async function configWatches(env: Record<string, string>): Promise<DirenvWatch[]> {
 	const conf = env.DIRENV_CONFIG || path.join(env.XDG_CONFIG_HOME || path.join(env.HOME, ".config"), "direnv");
 	const libDir = path.join(conf, "lib");
@@ -184,6 +185,61 @@ async function configWatches(env: Record<string, string>): Promise<DirenvWatch[]
 	const libs = await fs.readdir(libDir).catch(err => {
 		if (isEnoent(err) || (err as NodeJS.ErrnoException).code === "ENOTDIR") return [];
 		throw err;
+||||||| parent of f48f910bb6 (tool processes start at nice 19 beside their OOM adjustment (INFRA-9191))
+async function runDirenv(
+	bin: string,
+	args: string[],
+	cwd: string,
+	timeoutMs: number,
+	env: Record<string, string>,
+	signal?: AbortSignal,
+): Promise<{ exitCode: number | null; stdout: string; stderr: string }> {
+	// Bail on the caller's cancellation as well as the per-invocation cap so a
+	// cold `.envrc` load can't outlive an aborted / short-timeout bash call.
+	const abortSignal = signal
+		? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
+		: AbortSignal.timeout(timeoutMs);
+	// `exec` drains stdout AND stderr concurrently: a cold `use devenv`/Nix load
+	// emits enough diagnostics to fill the stderr pipe and block the child
+	// forever if only stdout is read (it would then wait out `timeoutMs`).
+	// A cancelled or timed-out run reports a null exit code.
+	const { exitCode, stdout, stderr } = await ptree.exec([bin, ...args], {
+		cwd,
+		env,
+		signal: abortSignal,
+		allowAbort: true,
+		allowNonZero: true,
+		stderr: "full",
+		// A tool process: direnv, and the `.envrc` shell it runs, get OOM adjustment 1000.
+		toolOomScore: true,
+=======
+async function runDirenv(
+	bin: string,
+	args: string[],
+	cwd: string,
+	timeoutMs: number,
+	env: Record<string, string>,
+	signal?: AbortSignal,
+): Promise<{ exitCode: number | null; stdout: string; stderr: string }> {
+	// Bail on the caller's cancellation as well as the per-invocation cap so a
+	// cold `.envrc` load can't outlive an aborted / short-timeout bash call.
+	const abortSignal = signal
+		? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
+		: AbortSignal.timeout(timeoutMs);
+	// `exec` drains stdout AND stderr concurrently: a cold `use devenv`/Nix load
+	// emits enough diagnostics to fill the stderr pipe and block the child
+	// forever if only stdout is read (it would then wait out `timeoutMs`).
+	// A cancelled or timed-out run reports a null exit code.
+	const { exitCode, stdout, stderr } = await ptree.exec([bin, ...args], {
+		cwd,
+		env,
+		signal: abortSignal,
+		allowAbort: true,
+		allowNonZero: true,
+		stderr: "full",
+		// A tool process: direnv, and the `.envrc` shell it runs, get OOM adjustment 1000 and nice value 19.
+		toolOomScore: true,
+>>>>>>> f48f910bb6 (tool processes start at nice 19 beside their OOM adjustment (INFRA-9191))
 	});
 	for (const lib of libs) if (lib.endsWith(".sh")) watchedPaths.push(path.join(libDir, lib));
 	return [libWatch, ...(await Promise.all(watchedPaths.map(statWatch)))];

@@ -146,7 +146,97 @@ export async function runInteractiveBashPty(
 							// ignore
 						}
 					},
+<<<<<<< HEAD
 					onResize: (cols, rows) => session.resize(cols, rows),
+||||||| parent of f48f910bb6 (tool processes start at nice 19 beside their OOM adjustment (INFRA-9191))
+					() => {
+						try {
+							session.kill();
+						} catch {
+							// ignore
+						}
+					},
+				);
+				const run = {
+					cwd: options.cwd,
+					timeoutMs: options.timeoutMs,
+					// A real TERM so editors, pagers, and TUIs behave like a normal
+					// terminal; direnv's values win over everything.
+					env: { ...interactiveShellEnv, TERM: "xterm-256color", ...options.env },
+					signal: options.signal,
+					cols,
+					rows,
+				};
+				const onChunk = (err: Error | null, chunk: string) => {
+					if (finished || err || !chunk) return;
+					component.appendOutput(chunk);
+					const clean = graphics.push(chunk);
+					if (clean) sink.push(clean.replace(/\r\n?/gu, "\n"));
+					tui.requestRender();
+				};
+				// `start` runs `shell -lc command`, or the flag cmd or PowerShell takes. Any
+				// other shell gets its `-lc` here, with a command that on Linux first sets the
+				// shell's `oom_score_adj` to 1000, which what it starts inherits (a tool process).
+				// The login files run before it, and processes they start keep this process's value.
+				let started: Promise<PtyRunResult>;
+				if (isCmdShell(resolvedShell) || isPowerShell(resolvedShell)) {
+					started = session.start({ ...run, command: options.command, shell: resolvedShell }, onChunk);
+				} else {
+					const shellName = resolvedShell.replace(/\\/g, "/").split("/").pop()?.toLowerCase() ?? "";
+					const command = toolShellScript(options.command, shellName.includes("fish") ? "fish" : "posix");
+					started = session.startArgv({ ...run, application: resolvedShell, args: ["-lc", command] }, onChunk);
+				}
+				void started.then(finalize).catch(error => {
+					sink.push(`PTY error: ${error instanceof Error ? error.message : String(error)}\n`);
+					finalize({ exitCode: undefined, cancelled: false, timedOut: false });
+=======
+					() => {
+						try {
+							session.kill();
+						} catch {
+							// ignore
+						}
+					},
+				);
+				const run = {
+					cwd: options.cwd,
+					timeoutMs: options.timeoutMs,
+					// A real TERM so editors, pagers, and TUIs behave like a normal
+					// terminal; direnv's values win over everything.
+					env: { ...interactiveShellEnv, TERM: "xterm-256color", ...options.env },
+					signal: options.signal,
+					cols,
+					rows,
+				};
+				const onChunk = (err: Error | null, chunk: string) => {
+					if (finished || err || !chunk) return;
+					component.appendOutput(chunk);
+					const clean = graphics.push(chunk);
+					if (clean) sink.push(clean.replace(/\r\n?/gu, "\n"));
+					tui.requestRender();
+				};
+				// `start` runs `shell -lc command`, or the flag cmd or PowerShell takes. Any
+				// other shell is a tool process: its spawn starts it at nice 19 (`toolNice`),
+				// before the login files, and it gets its `-lc` here, with a command that on
+				// Linux first sets the shell's `oom_score_adj` to 1000. What the shell starts
+				// inherits both. The PTY spawn has no hook before the exec for that
+				// per-process value, so the login files run before it, and processes they
+				// start keep this process's OOM adjustment.
+				let started: Promise<PtyRunResult>;
+				if (isCmdShell(resolvedShell) || isPowerShell(resolvedShell)) {
+					started = session.start({ ...run, command: options.command, shell: resolvedShell }, onChunk);
+				} else {
+					const shellName = resolvedShell.replace(/\\/g, "/").split("/").pop()?.toLowerCase() ?? "";
+					const command = toolShellScript(options.command, shellName.includes("fish") ? "fish" : "posix");
+					started = session.startArgv(
+						{ ...run, application: resolvedShell, args: ["-lc", command], toolNice: true },
+						onChunk,
+					);
+				}
+				void started.then(finalize).catch(error => {
+					sink.push(`PTY error: ${error instanceof Error ? error.message : String(error)}\n`);
+					finalize({ exitCode: undefined, cancelled: false, timedOut: false });
+>>>>>>> f48f910bb6 (tool processes start at nice 19 beside their OOM adjustment (INFRA-9191))
 				});
 				const stopFitting = createRoot(dispose => {
 					effect(() => {

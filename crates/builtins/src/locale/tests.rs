@@ -2502,3 +2502,33 @@ fn the_utility_and_its_child_get_the_tool_oom_score() {
 		"{answer:?}"
 	);
 }
+
+/// Failure mode: the locale utility, a process a command starts, runs at
+/// the host's nice value, so its threads take CPU from the host's own; or
+/// the child's call lowers the priority of one of the host's threads. The
+/// stand-in answers its own nice value and its child's as the codeset.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_utility_and_its_child_get_the_tool_nice() {
+	use std::os::unix::fs::PermissionsExt as _;
+
+	let Some(before) = crate::host::below_tool_nice("the_utility_and_its_child_get_the_tool_nice") else {
+		return;
+	};
+	let dir = tempfile::tempdir().unwrap();
+	let program = dir.path().join("nice-locale");
+	fs::write(
+		&program,
+		"#!/bin/sh\nread -r stat < /proc/self/stat\nset -- $stat\nprintf '%s-%s\\n' \"${19}\" \"$(/usr/bin/cut \
+		 -d' ' -f19 /proc/self/stat)\"\n",
+	)
+	.unwrap();
+	fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+	let answer = ask(&program);
+	let nices = crate::host::thread_nices();
+	assert!(nices.iter().all(|&nice| nice == before), "host threads' nice {nices:?}, was {before}");
+	assert!(
+		matches!(&answer, crate::locale::Codeset::Loaded(codeset) if codeset == "19-19"),
+		"{answer:?}"
+	);
+}

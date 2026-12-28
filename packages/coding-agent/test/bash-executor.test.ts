@@ -30,8 +30,29 @@ import { encodeTerminalImage } from "@oh-my-pi/pi-coding-agent/utils/terminal-gr
 import type { Shell, ShellRunResult } from "@oh-my-pi/pi-natives";
 import * as piNatives from "@oh-my-pi/pi-natives";
 import { $which, removeSyncWithRetries, withTimeout } from "@oh-my-pi/pi-utils";
+<<<<<<< HEAD
 import { BELOW_TOOL_SCORE, BELOW_TOOL_SCORE_TIMEOUT_MS, belowToolScore } from "../../utils/test/helpers/tool-process";
 import { isShellTrace } from "@oh-my-pi/pi-wire";
+||||||| parent of f48f910bb6 (tool processes start at nice 19 beside their OOM adjustment (INFRA-9191))
+import { isShellTrace } from "@oh-my-pi/pi-wire";
+import { BELOW_TOOL_SCORE, BELOW_TOOL_SCORE_TIMEOUT_MS, belowToolScore } from "../../utils/test/helpers/tool-process";
+
+import { cfgBashDirenvLoadTimeoutMs, cfgShellPath } from "@oh-my-pi/pi-coding-agent/exec/settings";
+import { withoutAmbientShellPrefix } from "./helpers/ambient-shell-prefix";
+=======
+import { isShellTrace } from "@oh-my-pi/pi-wire";
+import {
+	BELOW_TOOL_NICE,
+	BELOW_TOOL_SCORE,
+	BELOW_TOOL_SCORE_TIMEOUT_MS,
+	belowToolScore,
+	SHELL_AND_CHILD_NICE,
+	threadNices,
+} from "../../utils/test/helpers/tool-process";
+
+import { cfgBashDirenvLoadTimeoutMs, cfgShellPath } from "@oh-my-pi/pi-coding-agent/exec/settings";
+import { withoutAmbientShellPrefix } from "./helpers/ambient-shell-prefix";
+>>>>>>> f48f910bb6 (tool processes start at nice 19 beside their OOM adjustment (INFRA-9191))
 import { createProductionChildEnv } from "../../../scripts/test-env";
 
 import { withoutAmbientShellPrefix } from "./helpers/ambient-shell-prefix";
@@ -260,6 +281,25 @@ describe("executeBash", () => {
 			});
 		},
 		BELOW_TOOL_SCORE_TIMEOUT_MS,
+	);
+
+	// Failure mode: the PTY user shell of a `!` command, a child it starts before it reaches the command (as an rc
+	// file does), or the command's child runs at Oh My Pi's nice value, so their threads take CPU from Oh My Pi's
+	// own; or the spawn changes the nice value of a thread of Oh My Pi. The shell's file starts that child first.
+	it.skipIf(!BELOW_TOOL_NICE || Bun.env.PI_NO_PTY === "1")(
+		"starts the PTY user shell, a child of its startup, and the command's child at nice 19, not the host",
+		async () => {
+			const before = os.getPriority();
+			const { run } = await runInPtyUserShell(
+				"#!/bin/sh\n/usr/bin/cut -d' ' -f19 /proc/self/stat\nexec /bin/sh -c \"$3\"\n",
+				`[ -t 1 ] || exit 1; ${SHELL_AND_CHILD_NICE}`,
+			);
+			const result = await run;
+			expect(threadNices().filter(nice => nice !== before)).toEqual([]);
+			expect(result.exitCode).toBe(0);
+			expect(result.output.trim()).toBe("19\n19\n19");
+		},
+		PTY_DEADLINE_MS + PTY_GRACE_MS + 5_000,
 	);
 
 	// Failure mode: a user shell that cannot start (a script whose `#!` interpreter is missing) is reported as a
@@ -724,6 +764,7 @@ describe("executeBash", () => {
 		// Redirected so the job does not hold the output pipe open.
 		const result = await run(`${shellQuote(sleepBin)} 30 >/dev/null 2>&1 & echo $!`, { sessionKey });
 		const pid = Number.parseInt(result.output.trim(), 10);
+<<<<<<< HEAD
 		try {
 			expect(pid).toBeGreaterThan(0);
 			expect(isAlive(pid)).toBe(true);
@@ -731,6 +772,21 @@ describe("executeBash", () => {
 			killPid(pid);
 			releaseShellSessions(sessionKey);
 		}
+||||||| parent of f48f910bb6 (tool processes start at nice 19 beside their OOM adjustment (INFRA-9191))
+		expect(Number.isInteger(pid)).toBe(true);
+		expect(pid).toBeGreaterThan(0);
+		expect(() => process.kill(pid, 0)).not.toThrow();
+		expect(() => process.kill(pid, "SIGKILL")).not.toThrow();
+=======
+		expect(Number.isInteger(pid)).toBe(true);
+		expect(pid).toBeGreaterThan(0);
+		expect(() => process.kill(pid, 0)).not.toThrow();
+		expect(() => process.kill(pid, "SIGKILL")).not.toThrow();
+		// The shell reports the killed job when it reaps it, at a later command of this session. A job runs at nice 19,
+		// so on a busy CPU its exit can come after the next test's command has ended: wait for it here, so that report
+		// lands in this call's output and in no later test's.
+		await executeBash(`wait ${pid}`, { cwd: tempDir, timeout: 5000 });
+>>>>>>> f48f910bb6 (tool processes start at nice 19 beside their OOM adjustment (INFRA-9191))
 	});
 
 	itUnix("does not arm a deadline when timeout is zero", async () => {

@@ -36,12 +36,51 @@ frames (a `view` pretty-prints text the cell already printed).
 
 from __future__ import annotations
 
+<<<<<<< HEAD
 # A tool process: the host's launcher sets this before Python's own startup
 # (`site`, `sitecustomize`). Set it here too, best effort, where that launcher
 # could not run. Children inherit it; the host keeps its own adjustment.
+||||||| parent of f48f910bb6 (tool processes start at nice 19 beside their OOM adjustment (INFRA-9191))
+# A tool process: the host starts this interpreter through its tool process
+# launcher (`ptree.spawnToolProcess`), which sets its OOM adjustment to 1000
+# before Python's own startup (`site`, `sitecustomize`) runs, so the kernel
+# prefers to kill it, and what its cells start, over the host when it picks
+# one process to kill for lack of memory. Set it here too (Linux, best
+# effort) for a start where the launcher could not run.
+=======
+# A tool process: the host starts this interpreter through its tool process
+# launcher (`ptree.spawnToolProcess`), which sets its OOM adjustment to 1000
+# and its nice value to 19 before Python's own startup (`site`,
+# `sitecustomize`) runs, so the kernel prefers to kill it, and what its cells
+# start, over the host when it picks one process to kill for lack of memory,
+# and runs the host's threads first where its threads and the host's want the
+# same CPU. Set them here too (Linux, best effort) for a start where the
+# launcher could not run. Linux sets a nice value per thread, and a thread
+# starts with its creator's, so each thread listed in `/proc/self/task` is
+# set, and the list is read again until it names no thread not yet set (a
+# thread that one not yet set started meanwhile has that one's value).
+>>>>>>> f48f910bb6 (tool processes start at nice 19 beside their OOM adjustment (INFRA-9191))
 try:
     with open("/proc/self/oom_score_adj", "w") as _oom_score_adj:
         _oom_score_adj.write("1000")
+except OSError:
+    pass
+try:
+    import os as _os
+
+    _tasks_set: set[str] = set()
+    while True:
+        _tasks_fresh = [
+            _task for _task in _os.listdir("/proc/self/task") if _task not in _tasks_set
+        ]
+        if not _tasks_fresh:
+            break
+        for _task in _tasks_fresh:
+            _tasks_set.add(_task)
+            try:
+                _os.setpriority(_os.PRIO_PROCESS, int(_task), 19)
+            except OSError:
+                pass
 except OSError:
     pass
 

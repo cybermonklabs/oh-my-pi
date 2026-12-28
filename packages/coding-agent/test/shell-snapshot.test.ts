@@ -4,9 +4,22 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { getOrCreateSnapshot } from "@oh-my-pi/pi-coding-agent/utils/shell-snapshot";
+<<<<<<< HEAD
 import { procmgr, TempDir } from "@oh-my-pi/pi-utils";
 import { BELOW_TOOL_SCORE, BELOW_TOOL_SCORE_TIMEOUT_MS, belowToolScore } from "../../utils/test/helpers/tool-process";
 import fnEnvHelper from "../src/utils/shell-snapshot-fn-env.sh" with { type: "text" };
+||||||| parent of f48f910bb6 (tool processes start at nice 19 beside their OOM adjustment (INFRA-9191))
+import fnEnvHelper from "../src/utils/shell-snapshot-fn-env.sh" with { type: "text" };
+import { BELOW_TOOL_SCORE, BELOW_TOOL_SCORE_TIMEOUT_MS, belowToolScore } from "../../utils/test/helpers/tool-process";
+=======
+import fnEnvHelper from "../src/utils/shell-snapshot-fn-env.sh" with { type: "text" };
+import {
+	BELOW_TOOL_NICE,
+	BELOW_TOOL_SCORE,
+	BELOW_TOOL_SCORE_TIMEOUT_MS,
+	belowToolScore,
+} from "../../utils/test/helpers/tool-process";
+>>>>>>> f48f910bb6 (tool processes start at nice 19 beside their OOM adjustment (INFRA-9191))
 
 // macOS ships bash at `/bin/bash`, not `/usr/bin/bash`; resolve a real bash as
 // `bash-executor.test.ts` does. Likewise `echo` (the stand-in for the mise binary a
@@ -286,6 +299,272 @@ describe("getOrCreateSnapshot", () => {
 	it.skipIf(posixBash)(
 		"shares one in-flight creation across concurrent callers (no orphaned snapshot files)",
 		async () => {
+<<<<<<< HEAD
+||||||| parent of f48f910bb6 (tool processes start at nice 19 beside their OOM adjustment (INFRA-9191))
+			await belowToolScore(import.meta.path, RC_SCORE, async before => {
+				using home = TempDir.createSync("@omp-snap-oom-");
+				await fs.writeFile(
+					home.join(".bashrc"),
+					[
+						"read -r score < /proc/self/oom_score_adj",
+						'alias omp_shell_score="echo $score"',
+						'alias omp_child_score="echo $(/bin/cat /proc/self/oom_score_adj)"',
+						"",
+					].join("\n"),
+				);
+				const shellLink = home.join("bash-omp-oom");
+				await fs.symlink(REAL_BASH, shellLink);
+				let snapshotPath: string | null = null;
+				try {
+					snapshotPath = await getOrCreateSnapshot(shellLink, { ...process.env, HOME: home.path() });
+					expect(await Bun.file("/proc/self/oom_score_adj").text()).toBe(before);
+					expect(snapshotPath).not.toBeNull();
+					const content = await fs.readFile(snapshotPath!, "utf8");
+					// bash on Ubuntu 24.04 lists `alias -- name='…'`; older versions leave out the `--`.
+					expect(content).toMatch(/^alias (-- )?omp_shell_score='echo 1000'$/m);
+					expect(content).toMatch(/^alias (-- )?omp_child_score='echo 1000'$/m);
+				} finally {
+					if (snapshotPath) await fs.rm(snapshotPath, { force: true });
+				}
+			});
+		},
+		BELOW_TOOL_SCORE_TIMEOUT_MS,
+	);
+	it("cleans up the empty snapshot file when the shell exits with a non-zero code", async () => {
+		const testRoot = await fs.mkdtemp(path.join(os.tmpdir(), "omp-snap-fail-"));
+		const originalTmpDir = process.env.TMPDIR;
+		process.env.TMPDIR = testRoot;
+		try {
+			const fakeShell = path.join(testRoot, "fail-shell.sh");
+			await fs.writeFile(fakeShell, `#!/bin/sh\nexit 1\n`);
+			await fs.chmod(fakeShell, 0o755);
+
+			const env = { ...process.env, HOME: testRoot };
+			const snapshotDir = snapshotDirIn(testRoot);
+
+			const snapshotPath = await getOrCreateSnapshot(fakeShell, env);
+			expect(snapshotPath).toBeNull();
+
+			// Verify that no snapshot files were left behind in the isolated tmpdir
+			if (existsSync(snapshotDir)) {
+				const files = await fs.readdir(snapshotDir);
+				expect(files).toEqual([]);
+			}
+		} finally {
+			if (originalTmpDir === undefined) delete process.env.TMPDIR;
+			else process.env.TMPDIR = originalTmpDir;
+			await fs.rm(testRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("cleans up the empty snapshot file when the shell fails to spawn", async () => {
+		const testRoot = await fs.mkdtemp(path.join(os.tmpdir(), "omp-snap-spawn-fail-"));
+		const originalTmpDir = process.env.TMPDIR;
+		process.env.TMPDIR = testRoot;
+		try {
+			const fakeShell = path.join(testRoot, "does-not-exist-shell");
+
+			const env = { ...process.env, HOME: testRoot };
+			const snapshotDir = snapshotDirIn(testRoot);
+
+			const snapshotPath = await getOrCreateSnapshot(fakeShell, env);
+			expect(snapshotPath).toBeNull();
+
+			if (existsSync(snapshotDir)) {
+				const files = await fs.readdir(snapshotDir);
+				expect(files).toEqual([]);
+			}
+		} finally {
+			if (originalTmpDir === undefined) delete process.env.TMPDIR;
+			else process.env.TMPDIR = originalTmpDir;
+			await fs.rm(testRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("cleans up the empty snapshot file when the shell execution times out", async () => {
+		const testRoot = await fs.mkdtemp(path.join(os.tmpdir(), "omp-snap-timeout-"));
+		const originalTmpDir = process.env.TMPDIR;
+		process.env.TMPDIR = testRoot;
+		try {
+			const fakeShell = path.join(testRoot, "timeout-shell.sh");
+			// A short injected deadline exercises Bun's real process timeout without
+			// making the suite wait out the two-second production startup budget.
+			await fs.writeFile(fakeShell, `#!/bin/sh\nsleep 1\n`);
+			await fs.chmod(fakeShell, 0o755);
+
+			const env = { ...process.env, HOME: testRoot };
+			const snapshotDir = snapshotDirIn(testRoot);
+
+			const snapshotPath = await getOrCreateSnapshot(fakeShell, env, 25);
+			expect(snapshotPath).toBeNull();
+
+			if (existsSync(snapshotDir)) {
+				const files = await fs.readdir(snapshotDir);
+				expect(files).toEqual([]);
+			}
+		} finally {
+			if (originalTmpDir === undefined) delete process.env.TMPDIR;
+			else process.env.TMPDIR = originalTmpDir;
+			await fs.rm(testRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("shares one in-flight creation across concurrent callers (no orphaned snapshot files)", async () => {
+		const realBash = REAL_BASH;
+		if (process.platform === "win32" || !existsSync(realBash)) return;
+		const testRoot = await fs.mkdtemp(path.join(os.tmpdir(), "omp-snap-inflight-"));
+		const originalTmpDir = process.env.TMPDIR;
+		process.env.TMPDIR = testRoot;
+		try {
+=======
+			await belowToolScore(import.meta.path, RC_SCORE, async before => {
+				using home = TempDir.createSync("@omp-snap-oom-");
+				await fs.writeFile(
+					home.join(".bashrc"),
+					[
+						"read -r score < /proc/self/oom_score_adj",
+						'alias omp_shell_score="echo $score"',
+						'alias omp_child_score="echo $(/bin/cat /proc/self/oom_score_adj)"',
+						"",
+					].join("\n"),
+				);
+				const shellLink = home.join("bash-omp-oom");
+				await fs.symlink(REAL_BASH, shellLink);
+				let snapshotPath: string | null = null;
+				try {
+					snapshotPath = await getOrCreateSnapshot(shellLink, { ...process.env, HOME: home.path() });
+					expect(await Bun.file("/proc/self/oom_score_adj").text()).toBe(before);
+					expect(snapshotPath).not.toBeNull();
+					const content = await fs.readFile(snapshotPath!, "utf8");
+					// bash on Ubuntu 24.04 lists `alias -- name='…'`; older versions leave out the `--`.
+					expect(content).toMatch(/^alias (-- )?omp_shell_score='echo 1000'$/m);
+					expect(content).toMatch(/^alias (-- )?omp_child_score='echo 1000'$/m);
+				} finally {
+					if (snapshotPath) await fs.rm(snapshotPath, { force: true });
+				}
+			});
+		},
+		BELOW_TOOL_SCORE_TIMEOUT_MS,
+	);
+	// Failure mode: the shell that sources the user's rc files for the snapshot, or what they start, runs at nice 19:
+	// Oh My Pi waits for that shell under a 2 s deadline, and beside busy CPUs it misses it and drops the user's
+	// aliases and functions.
+	it.skipIf(!BELOW_TOOL_NICE || !existsSync(REAL_BASH))(
+		"runs the rc files in a shell and child at this process's nice value",
+		async () => {
+			const before = os.getPriority();
+			using home = TempDir.createSync("@omp-snap-nice-");
+			await fs.writeFile(
+				home.join(".bashrc"),
+				[
+					"read -r stat < /proc/self/stat; set -- $stat; shift 18",
+					'alias omp_shell_nice="echo $1"',
+					"alias omp_child_nice=\"echo $(/usr/bin/cut -d' ' -f19 /proc/self/stat)\"",
+					"",
+				].join("\n"),
+			);
+			const shellLink = home.join("bash-omp-nice");
+			await fs.symlink(REAL_BASH, shellLink);
+			let snapshotPath: string | null = null;
+			try {
+				snapshotPath = await getOrCreateSnapshot(shellLink, { ...process.env, HOME: home.path() });
+				expect(snapshotPath).not.toBeNull();
+				const content = await fs.readFile(snapshotPath!, "utf8");
+				// bash on Ubuntu 24.04 lists `alias -- name='…'`; older versions leave out the `--`.
+				expect(content).toMatch(new RegExp(`^alias (-- )?omp_shell_nice='echo ${before}'$`, "m"));
+				expect(content).toMatch(new RegExp(`^alias (-- )?omp_child_nice='echo ${before}'$`, "m"));
+			} finally {
+				if (snapshotPath) await fs.rm(snapshotPath, { force: true });
+			}
+		},
+	);
+	it("cleans up the empty snapshot file when the shell exits with a non-zero code", async () => {
+		const testRoot = await fs.mkdtemp(path.join(os.tmpdir(), "omp-snap-fail-"));
+		const originalTmpDir = process.env.TMPDIR;
+		process.env.TMPDIR = testRoot;
+		try {
+			const fakeShell = path.join(testRoot, "fail-shell.sh");
+			await fs.writeFile(fakeShell, `#!/bin/sh\nexit 1\n`);
+			await fs.chmod(fakeShell, 0o755);
+
+			const env = { ...process.env, HOME: testRoot };
+			const snapshotDir = snapshotDirIn(testRoot);
+
+			const snapshotPath = await getOrCreateSnapshot(fakeShell, env);
+			expect(snapshotPath).toBeNull();
+
+			// Verify that no snapshot files were left behind in the isolated tmpdir
+			if (existsSync(snapshotDir)) {
+				const files = await fs.readdir(snapshotDir);
+				expect(files).toEqual([]);
+			}
+		} finally {
+			if (originalTmpDir === undefined) delete process.env.TMPDIR;
+			else process.env.TMPDIR = originalTmpDir;
+			await fs.rm(testRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("cleans up the empty snapshot file when the shell fails to spawn", async () => {
+		const testRoot = await fs.mkdtemp(path.join(os.tmpdir(), "omp-snap-spawn-fail-"));
+		const originalTmpDir = process.env.TMPDIR;
+		process.env.TMPDIR = testRoot;
+		try {
+			const fakeShell = path.join(testRoot, "does-not-exist-shell");
+
+			const env = { ...process.env, HOME: testRoot };
+			const snapshotDir = snapshotDirIn(testRoot);
+
+			const snapshotPath = await getOrCreateSnapshot(fakeShell, env);
+			expect(snapshotPath).toBeNull();
+
+			if (existsSync(snapshotDir)) {
+				const files = await fs.readdir(snapshotDir);
+				expect(files).toEqual([]);
+			}
+		} finally {
+			if (originalTmpDir === undefined) delete process.env.TMPDIR;
+			else process.env.TMPDIR = originalTmpDir;
+			await fs.rm(testRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("cleans up the empty snapshot file when the shell execution times out", async () => {
+		const testRoot = await fs.mkdtemp(path.join(os.tmpdir(), "omp-snap-timeout-"));
+		const originalTmpDir = process.env.TMPDIR;
+		process.env.TMPDIR = testRoot;
+		try {
+			const fakeShell = path.join(testRoot, "timeout-shell.sh");
+			// A short injected deadline exercises Bun's real process timeout without
+			// making the suite wait out the two-second production startup budget.
+			await fs.writeFile(fakeShell, `#!/bin/sh\nsleep 1\n`);
+			await fs.chmod(fakeShell, 0o755);
+
+			const env = { ...process.env, HOME: testRoot };
+			const snapshotDir = snapshotDirIn(testRoot);
+
+			const snapshotPath = await getOrCreateSnapshot(fakeShell, env, 25);
+			expect(snapshotPath).toBeNull();
+
+			if (existsSync(snapshotDir)) {
+				const files = await fs.readdir(snapshotDir);
+				expect(files).toEqual([]);
+			}
+		} finally {
+			if (originalTmpDir === undefined) delete process.env.TMPDIR;
+			else process.env.TMPDIR = originalTmpDir;
+			await fs.rm(testRoot, { recursive: true, force: true });
+		}
+	});
+
+	it("shares one in-flight creation across concurrent callers (no orphaned snapshot files)", async () => {
+		const realBash = REAL_BASH;
+		if (process.platform === "win32" || !existsSync(realBash)) return;
+		const testRoot = await fs.mkdtemp(path.join(os.tmpdir(), "omp-snap-inflight-"));
+		const originalTmpDir = process.env.TMPDIR;
+		process.env.TMPDIR = testRoot;
+		try {
+>>>>>>> f48f910bb6 (tool processes start at nice 19 beside their OOM adjustment (INFRA-9191))
 			const shellLink = path.join(testRoot, "bash-omp-inflight");
 			await fs.symlink(REAL_BASH, shellLink);
 			const [first, second] = await Promise.all([

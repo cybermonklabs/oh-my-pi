@@ -296,7 +296,17 @@ async function createSnapshot(
 				spawnEnv[key] = value;
 			}
 		}
+<<<<<<< HEAD
 		// The script sets the shell's own adjustment before sourcing the user's rc files.
+||||||| parent of f48f910bb6 (tool processes start at nice 19 beside their OOM adjustment (INFRA-9191))
+		// The user's shell runs their rc files for the bash tool: a tool process, whose script first sets
+		// its OOM adjustment.
+=======
+		// The user's shell runs their rc files for the bash tool: OOM adjustment 1000, set first by its script, but
+		// Oh My Pi's nice value, the release owner's one exception to nice 19 beside OOM 1000. Oh My Pi waits on it
+		// at startup and drops the snapshot past `timeoutMs`: on one CPU beside a busy loop, a 50 ms rc file took
+		// 192-260 ms at Oh My Pi's nice value, and 2.07-2.13 s with no snapshot at nice 19.
+>>>>>>> f48f910bb6 (tool processes start at nice 19 beside their OOM adjustment (INFRA-9191))
 		const child = Bun.spawn([shell, "-c", toolShellScript(script)], {
 			cwd: getSafeProjectCwd(),
 			env: spawnEnv,

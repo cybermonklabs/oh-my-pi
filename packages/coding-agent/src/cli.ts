@@ -28,6 +28,7 @@ import {
 	VERSION,
 } from "@oh-my-pi/pi-utils/dirs";
 
+<<<<<<< HEAD
 import { materializeDatalessFiles } from "@oh-my-pi/pi-utils/dataless-files";
 import { adoptJitDump } from "@oh-my-pi/pi-utils/jit-dump";
 import { setToolOomScore } from "@oh-my-pi/pi-utils/oom-score";
@@ -38,6 +39,13 @@ import {
 	isWorkerHostSelector,
 	SHELL_PROCESS_SELECTOR,
 } from "@oh-my-pi/pi-utils/worker-host";
+||||||| parent of f48f910bb6 (tool processes start at nice 19 beside their OOM adjustment (INFRA-9191))
+import { setToolOomScore } from "@oh-my-pi/pi-utils/oom-score";
+import { declareWorkerHostEntry, installWorkerInbox, isWorkerHostSelector } from "@oh-my-pi/pi-utils/worker-host";
+=======
+import { setToolNice, setToolOomScore } from "@oh-my-pi/pi-utils/oom-score";
+import { declareWorkerHostEntry, installWorkerInbox, isWorkerHostSelector } from "@oh-my-pi/pi-utils/worker-host";
+>>>>>>> f48f910bb6 (tool processes start at nice 19 beside their OOM adjustment (INFRA-9191))
 import { installSqliteLockShim } from "@oh-my-pi/pi-natives/sqlite-locks";
 import { commands, resolveCliArgv } from "./cli-commands";
 import type * as LaunchArgs from "./cli/args";
@@ -279,8 +287,21 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
 		return true;
 	}
 	if (arg === JS_EVAL_PROCESS_ARG) {
+<<<<<<< HEAD
 		// A tool process: its cells and their children inherit the adjustment.
 		setToolOomScore();
+||||||| parent of f48f910bb6 (tool processes start at nice 19 beside their OOM adjustment (INFRA-9191))
+		// A tool process (`spawnJsProcess`): what its cells start inherits the OOM adjustment.
+		setToolOomScore();
+=======
+		// A tool process (`spawnJsProcess`): what its cells start inherits the OOM adjustment and the nice value,
+		// set on each of its threads here. Only where this module is the process's entry, on its main thread:
+		// a program that imports `runCli` and passes it this selector (an SDK embedding, a test) keeps its own.
+		if (isProcessEntry && Bun.isMainThread) {
+			setToolOomScore();
+			setToolNice();
+		}
+>>>>>>> f48f910bb6 (tool processes start at nice 19 beside their OOM adjustment (INFRA-9191))
 		// This selector is the synchronous bootstrap boundary: keep the evaluator
 		// runtime and postmortem/inspector graph out of ordinary startup without
 		// putting an await ahead of the subprocess message handler.

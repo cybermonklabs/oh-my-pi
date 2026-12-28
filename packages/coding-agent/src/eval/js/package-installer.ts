@@ -154,7 +154,13 @@ export async function installJsPackages(options: InstallJsPackagesOptions): Prom
 					signal: options.signal,
 					allowNonZero: true,
 					stderr: "full",
+<<<<<<< HEAD
 					// The installer and what it starts are tool processes.
+||||||| parent of f48f910bb6 (tool processes start at nice 19 beside their OOM adjustment (INFRA-9191))
+					// A tool process: the installer and what it starts run with OOM adjustment 1000.
+=======
+					// A tool process: the installer and what it starts run with OOM adjustment 1000 and nice value 19.
+>>>>>>> f48f910bb6 (tool processes start at nice 19 beside their OOM adjustment (INFRA-9191))
 					toolOomScore: true,
 				})
 				.catch((error: unknown) => {
