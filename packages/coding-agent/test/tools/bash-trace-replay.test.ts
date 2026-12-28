@@ -5,7 +5,8 @@
  * file storage and on `session.storage: sql` (SQLite always, PostgreSQL when `OMP_TEST_SQL_POSTGRES_URL` names a
  * throwaway database), and for a session `omp gc --archive` moved to the cold archive. When the artifact is gone the
  * replay keeps the preview and says the rest is missing. A replay started while the whole history loads holds where it
- * started and plays on from there once the history arrives, however long the read takes.
+ * started and plays on from there once the history arrives, however long the read takes. Closing the inspector with
+ * no replay position drops the whole history again; with one, the card keeps it.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
@@ -23,7 +24,8 @@ import type { SqlSessionStorageAdapter } from "@oh-my-pi/pi-coding-agent/session
 import { readArtifactText } from "@oh-my-pi/pi-coding-agent/spotlight/sink";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
-import { ToolExecutionComponent } from "@oh-my-pi/pi-tui/chat/tool-execution";
+import type { Component } from "@oh-my-pi/pi-tui";
+import { ToolExecutionComponent, type ToolExecutionUi } from "@oh-my-pi/pi-tui/chat/tool-execution";
 import type { DescribeContext, NativeNode } from "@oh-my-pi/pi-tui/native/node";
 import { getThemeByName, setThemeInstance } from "@oh-my-pi/pi-tui/theme";
 import { getSessionsDir, TempDir } from "@oh-my-pi/pi-utils";
@@ -418,13 +420,14 @@ function replayClock(): { set(ms: number): void; tick(ms: number): void } {
 function card(
 	details: Written["details"],
 	readArtifact: (url: string) => Promise<string | null>,
+	ui: ToolExecutionUi = { requestRender() {}, requestComponentRender() {}, resetDisplay() {} },
 ): ToolExecutionComponent {
 	const component = new ToolExecutionComponent(
 		"bash",
 		{ command: COMMAND },
 		{ useBuiltInRenderer: true, showImages: false, readArtifact },
 		undefined,
-		{ requestRender() {}, requestComponentRender() {}, resetDisplay() {} },
+		ui,
 	);
 	component.updateResult({ content: [{ type: "text", text: "lines" }], details }, false);
 	return component;
@@ -616,6 +619,88 @@ describe("a long bash run's card loading its whole history", () => {
 				expect(playing.timeline.cursor).toBe(middle.cursor);
 			} finally {
 				replay.dispose();
+			}
+		},
+		TIMEOUT_MS,
+	);
+
+	/** A card that can open its inspector, the artifact read through the session; `read` awaits the latest read. */
+	function inspectable(): { card: ToolExecutionComponent; inspector(): Component; read(): Promise<unknown> } {
+		let inspector: Component | undefined;
+		let pending: Promise<string | null> | undefined;
+		const shown = card(
+			details,
+			url => {
+				pending = readArtifactText(manager, url);
+				return pending;
+			},
+			{
+				requestRender() {},
+				requestComponentRender() {},
+				resetDisplay() {},
+				setFocus() {},
+				showOverlay(component) {
+					inspector = component;
+					return { hide() {}, setHidden() {}, isHidden: () => false };
+				},
+			},
+		);
+		return {
+			card: shown,
+			inspector: () => {
+				if (!inspector) throw new Error("Expected the inspector to be open");
+				return inspector;
+			},
+			read: async () => await pending,
+		};
+	}
+
+	it(
+		"drops the whole history when the inspector closes with no replay position",
+		async () => {
+			const { card: shown, inspector, read } = inspectable();
+			try {
+				expect(presentation(shown).timeline.length).toBe(preview.length);
+				shown.openShellVisualizer();
+				await read();
+				// The inspector shows the whole history it loaded.
+				expect(presentation(shown).timeline.length).toBe(whole.history?.length ?? 0);
+				inspector().handleInput?.("q");
+				const closed = presentation(shown);
+				expect(closed.timeline.length).toBe(preview.length);
+				expect(closed.timeline.cursor).toBe(preview.length);
+				// Opened again, it loads the whole history again.
+				shown.openShellVisualizer();
+				await read();
+				expect(presentation(shown).timeline.length).toBe(whole.history?.length ?? 0);
+				inspector().handleInput?.("q");
+				expect(presentation(shown).timeline.length).toBe(preview.length);
+			} finally {
+				shown.dispose();
+			}
+		},
+		TIMEOUT_MS,
+	);
+
+	it(
+		"keeps the whole history and the replay position when the inspector closes after a seek",
+		async () => {
+			const { card: shown, inspector, read } = inspectable();
+			try {
+				shown.openShellVisualizer();
+				await read();
+				const early = firstOutputCursor(whole);
+				shown.shellVizAction(`seek:${early}`);
+				inspector().handleInput?.("q");
+				const closed = presentation(shown);
+				expect(closed.timeline.length).toBe(whole.history?.length ?? 0);
+				expect(closed.timeline.cursor).toBe(early);
+				expect(closed.output).toContain(`${FIRST}${FILLER}\n`);
+				// Going live afterwards drops it.
+				shown.shellVizAction("live");
+				expect(presentation(shown).timeline.length).toBe(preview.length);
+			} finally {
+				shown.dispose();
 			}
 		},
 		TIMEOUT_MS,

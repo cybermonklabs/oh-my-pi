@@ -711,7 +711,8 @@ export class ToolExecutionComponent extends Container {
 	/**
 	 * Load, once per stored trace, the whole snapshot it keeps the newest history of (`details.traceArtifact`), so a
 	 * replay runs over all of it. Read only when a replay starts or the inspector opens: the result keeps the preview
-	 * for the conversation's life, the whole snapshot only this card holds, until the replay goes live again.
+	 * for the conversation's life, the whole snapshot only this card holds, until the replay goes live again or the
+	 * inspector closes with no replay position.
 	 */
 	#loadShellHistory(): void {
 		const url = this.#shellTraceArtifact;
@@ -895,6 +896,9 @@ export class ToolExecutionComponent extends Container {
 				this.#stopShellReplay();
 				this.#shellInspector?.hide();
 				this.#shellInspector = undefined;
+				// With no replay position the card shows the run's end, as it did from the preview before the inspector
+				// opened: drop the whole history the inspector loaded. With one, the card shows that record of it: keep it.
+				if (this.#shellPreferences.cursor === undefined) this.#releaseShellHistory();
 				this.#shellChanged();
 			},
 			requestRender: () => this.#ui.requestRender(),
