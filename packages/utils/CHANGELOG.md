@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added `TOOL_NICE` and `setToolNice(pid?)` to `@oh-my-pi/pi-utils/oom-score`, and the Linux tool processes that `ptree.spawnToolProcess` and `exec`'s `toolOomScore` start now run at nice 19
 - Added `startBackgroundSqliteSteps`, which runs background work on a SQLite store in steps that never wait on another connection's lock: a read with no write lock decides whether work remains, each step takes the write lock without waiting and tries again a second later while another connection holds a lock, and a failure other than a busy store is logged once and stops the work. Known limit: the steps run on the event loop, and their commits can stall it, mostly in WAL checkpoints, about 3 s at worst on a heavily loaded host
 - Added `writeIfUnlocked`, which runs a write transaction only if it can take the write lock at once and does nothing while another connection holds a lock or when the store cannot be written, for work a later open can do instead, such as making an index that only speeds reads
 - Added `createIndexesIfUnlocked`, which makes the named indexes a store lacks in one `writeIfUnlocked` transaction, finding each by its name, so a store that holds them all takes no lock

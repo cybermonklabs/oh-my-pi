@@ -30,7 +30,14 @@ import { encodeTerminalImage } from "@oh-my-pi/pi-coding-agent/utils/terminal-gr
 import type { Shell, ShellRunResult } from "@oh-my-pi/pi-natives";
 import * as piNatives from "@oh-my-pi/pi-natives";
 import { $which, removeSyncWithRetries, withTimeout } from "@oh-my-pi/pi-utils";
-import { BELOW_TOOL_SCORE, BELOW_TOOL_SCORE_TIMEOUT_MS, belowToolScore } from "../../utils/test/helpers/tool-process";
+import {
+	BELOW_TOOL_NICE,
+	BELOW_TOOL_SCORE,
+	BELOW_TOOL_SCORE_TIMEOUT_MS,
+	belowToolScore,
+	SHELL_AND_CHILD_NICE,
+	threadNices,
+} from "../../utils/test/helpers/tool-process";
 import { isShellTrace } from "@oh-my-pi/pi-wire";
 import { createProductionChildEnv } from "../../../scripts/test-env";
 
@@ -260,6 +267,25 @@ describe("executeBash", () => {
 			});
 		},
 		BELOW_TOOL_SCORE_TIMEOUT_MS,
+	);
+
+	// Failure mode: the PTY user shell of a `!` command, a child it starts before it reaches the command (as an rc
+	// file does), or the command's child runs at Oh My Pi's nice value, so their threads take CPU from Oh My Pi's
+	// own; or the spawn changes the nice value of a thread of Oh My Pi. The shell's file starts that child first.
+	it.skipIf(!BELOW_TOOL_NICE || Bun.env.PI_NO_PTY === "1")(
+		"starts the PTY user shell, a child of its startup, and the command's child at nice 19, not the host",
+		async () => {
+			const before = os.getPriority();
+			const { run } = await runInPtyUserShell(
+				"#!/bin/sh\n/usr/bin/cut -d' ' -f19 /proc/self/stat\nexec /bin/sh -c \"$3\"\n",
+				`[ -t 1 ] || exit 1; ${SHELL_AND_CHILD_NICE}`,
+			);
+			const result = await run;
+			expect(threadNices().filter(nice => nice !== before)).toEqual([]);
+			expect(result.exitCode).toBe(0);
+			expect(result.output.trim()).toBe("19\n19\n19");
+		},
+		PTY_DEADLINE_MS + PTY_GRACE_MS + 5_000,
 	);
 
 	// Failure mode: a user shell that cannot start (a script whose `#!` interpreter is missing) is reported as a

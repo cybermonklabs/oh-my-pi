@@ -38,6 +38,8 @@ pub(super) fn spawn(slave: OwnedFd, spawn: &Spawn<'_>) -> io::Result<Child> {
 		command.current_dir(dir);
 	}
 	let mut seal = Seal::new();
+	#[cfg(target_os = "linux")]
+	let tool_nice = spawn.tool_nice;
 	// SAFETY: the hook runs in the forked child after std attached the slave
 	// as fds 0-2, and makes only async-signal-safe system calls on memory
 	// reserved before the fork.
@@ -60,6 +62,11 @@ pub(super) fn spawn(slave: OwnedFd, spawn: &Spawn<'_>) -> io::Result<Child> {
 				return Err(io::Error::last_os_error());
 			}
 			seal.apply();
+			// The forked child's one thread is the one that execs.
+			#[cfg(target_os = "linux")]
+			if tool_nice {
+				omp_builtins::lower_tool_priority();
+			}
 			Ok(())
 		});
 	}

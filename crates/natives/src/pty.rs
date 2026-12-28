@@ -99,6 +99,11 @@ pub struct PtyArgvStartOptions<'env> {
 	pub cols:        Option<u16>,
 	/// PTY row count.
 	pub rows:        Option<u16>,
+	/// Linux: start the executable at the nice value of tool processes, 19,
+	/// from its first instruction, so what it runs before any code of the
+	/// caller's (a shell's rc files) inherits it too; this process's threads
+	/// keep theirs. Ignored elsewhere.
+	pub tool_nice:   Option<bool>,
 }
 
 /// Result of a PTY command run.
@@ -120,21 +125,25 @@ enum PtyCommand {
 
 /// A program to start on a fresh PTY.
 struct Spawn<'a> {
-	program: &'a str,
-	args:    &'a [String],
+	program:   &'a str,
+	args:      &'a [String],
 	/// Its working directory; none, or one that is not a directory, falls
 	/// back to the home directory.
-	cwd:     Option<&'a Path>,
-	env:     &'a env::Env,
+	cwd:       Option<&'a Path>,
+	env:       &'a env::Env,
+	/// Start it at the nice value of tool processes ([`PtyArgvStartOptions`]).
+	#[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "only Linux sets it"))]
+	tool_nice: bool,
 }
 
 #[derive(Clone)]
 struct PtyRunConfig {
-	command: PtyCommand,
-	cwd:     Option<String>,
-	env:     Option<HashMap<String, String>>,
-	cols:    u16,
-	rows:    u16,
+	command:   PtyCommand,
+	cwd:       Option<String>,
+	env:       Option<HashMap<String, String>>,
+	cols:      u16,
+	rows:      u16,
+	tool_nice: bool,
 }
 
 enum ReaderEvent {
@@ -321,11 +330,12 @@ impl PtySession {
 	) -> Result<PromiseRaw<'env, PtyRunResult>> {
 		let dimensions = PtyDimensions::new(options.cols.unwrap_or(120), options.rows.unwrap_or(40));
 		let run_config = PtyRunConfig {
-			command: PtyCommand::Shell { command: options.command, shell: options.shell },
-			cwd:     options.cwd,
-			env:     options.env,
-			cols:    dimensions.cols,
-			rows:    dimensions.rows,
+			command:   PtyCommand::Shell { command: options.command, shell: options.shell },
+			cwd:       options.cwd,
+			env:       options.env,
+			cols:      dimensions.cols,
+			rows:      dimensions.rows,
+			tool_nice: false,
 		};
 		let handles = Arc::clone(&self.handles);
 		self.launch(env, "pty.start", options.timeout_ms, options.signal, move |tx, rx, ct| {
@@ -347,11 +357,15 @@ impl PtySession {
 	) -> Result<PromiseRaw<'env, PtyRunResult>> {
 		let dimensions = PtyDimensions::new(options.cols.unwrap_or(120), options.rows.unwrap_or(40));
 		let run_config = PtyRunConfig {
-			command: PtyCommand::Argv { application: options.application, args: options.args },
-			cwd:     options.cwd,
-			env:     options.env,
-			cols:    dimensions.cols,
-			rows:    dimensions.rows,
+			command:   PtyCommand::Argv {
+				application: options.application,
+				args:        options.args,
+			},
+			cwd:       options.cwd,
+			env:       options.env,
+			cols:      dimensions.cols,
+			rows:      dimensions.rows,
+			tool_nice: options.tool_nice.unwrap_or(false),
 		};
 		let handles = Arc::clone(&self.handles);
 		self.launch(env, "pty.start", options.timeout_ms, options.signal, move |tx, rx, ct| {
@@ -1108,10 +1122,11 @@ fn run_pty_sync(
 		env.set(key, value);
 	}
 	let spawn = Spawn {
-		program: &program,
-		args:    &args,
-		cwd:     config.cwd.as_deref().map(Path::new),
-		env:     &env,
+		program:   &program,
+		args:      &args,
+		cwd:       config.cwd.as_deref().map(Path::new),
+		env:       &env,
+		tool_nice: config.tool_nice,
 	};
 	ct.heartbeat()
 		.map_err(|err| Error::from_reason(format!("PTY setup cancelled before openpty: {err}")))?;
