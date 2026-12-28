@@ -3657,12 +3657,14 @@ function wakeSources(records: AgentMessage[], selfId: string): WakeSource[] {
 	return sources;
 }
 
-/** A record's `fromSession` when it has the shape a send stamps ({@link IrcSessionName}). */
+/** A record's `fromSession` when it has the shape a send stamps ({@link IrcSessionName}), its entry included. */
 function ircSessionName(value: unknown): IrcSessionName | undefined {
 	if (!isRecord(value) || typeof value.sessionId !== "string" || !value.sessionId) return undefined;
-	return typeof value.title === "string" && value.title
-		? { sessionId: value.sessionId, title: value.title }
-		: { sessionId: value.sessionId };
+	return {
+		sessionId: value.sessionId,
+		...(typeof value.title === "string" && value.title ? { title: value.title } : {}),
+		...(typeof value.entryId === "string" && value.entryId ? { entryId: value.entryId } : {}),
+	};
 }
 
 /**
@@ -3797,6 +3799,12 @@ function joinReasons(reasons: ReadonlyArray<string | undefined>): string {
 	].join("\n");
 }
 
+/** `text` closed as a sentence: a reason that already ends one (a route stop's does) gets no second period. */
+function asSentence(text: string): string {
+	const trimmed = text.trimEnd();
+	return /[.!?]$/.test(trimmed) ? trimmed : `${trimmed}.`;
+}
+
 /**
  * Body for a wake-turn relay, distinguishing the terminal outcomes a waiter
  * would otherwise see as the same generic "stopped without replying" note:
@@ -3834,7 +3842,7 @@ export function buildWakeRelayBody(args: {
 			: undefined;
 
 	const headline = args.error
-		? `Wake turn failed: ${args.error}.`
+		? `Wake turn failed: ${asSentence(args.error)}`
 		: args.aborted
 			? `Wake turn was cancelled${args.abortReason?.trim() ? `: ${args.abortReason.trim()}` : ""}.`
 			: undefined;
@@ -3979,6 +3987,8 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			| {
 					ownerId: string;
 					ownerInstanceId: string;
+					/** The entry the bound conversation asked at ({@link OwnerConversation.entryId}), when named. */
+					entryId: string | undefined;
 					/** The job's registration, which a rebind names; unset when the manager did not read it back. */
 					ref: AsyncJobRegistrationRef | undefined;
 					outcome: PromiseWithResolvers<AsyncJobRunResult>;
@@ -3999,8 +4009,15 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			const current = refInstanceId(holder);
 			const asker = current === undefined ? undefined : askers.get(current);
 			if (current === undefined || !asker) return undefined;
-			// What the asker's capture did not name, the holder's session names, read while it runs that instance.
-			const ownerConversation = asker.sessionId ? asker : (conversationOf(holder.session, current) ?? asker);
+			// A leaf move to before the message that started the asking turn removes the asker: that conversation's
+			// branch no longer holds the ask, so the report is not its own. (A session homed on another thread checks
+			// it where its delivery sink runs.)
+			if (asker.entryId !== undefined && holder.session?.holdsEntry?.(asker.entryId) === false) return undefined;
+			// What the asker's capture did not name, the holder's session names, read while it runs that instance; the
+			// entry stays the asker's own, never the one the holder is at now: it names where the ask was made.
+			if (asker.sessionId) return { ownerInstanceId: current, ownerConversation: asker };
+			const { entryId: _now, ...named } = conversationOf(holder.session, current) ?? asker;
+			const ownerConversation = asker.entryId === undefined ? named : { ...named, entryId: asker.entryId };
 			return { ownerInstanceId: current, ownerConversation };
 		};
 		const registerWakeJob = (): void => {
@@ -4040,6 +4057,7 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 				wakeJob = {
 					ownerId,
 					ownerInstanceId,
+					entryId: ownerConversation?.entryId,
 					ref: registration === undefined ? undefined : { id: jobId, registration },
 					outcome,
 				};
@@ -4052,18 +4070,23 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 		};
 		// A job bound before another asker took the owner's name goes to that asker, which holds the name now
 		// (`ownerBinding` binds only a conversation that asked): the report is for the asker that holds the name when
-		// the turn settles. Its row and its queued deliveries are rebound where the manager keeps them (on main for a
-		// worker), so the conversation bound before, or none, never takes it. With no asker under the name, the job
-		// keeps its binding: a conversation that asked is never unbound for one that did not.
+		// the turn settles. So does one bound before the same conversation asked again from another entry: the
+		// report answers the newest ask. Its row and its queued deliveries are rebound where the manager keeps them
+		// (on main for a worker), so the conversation bound before, or none, never takes it. With no asker under the
+		// name, the job keeps its binding: a conversation that asked is never unbound for one that did not.
 		const rebindWakeJob = (): void => {
 			const manager = session.asyncJobManager;
 			if (!wakeJob?.ref || !manager) return;
 			const binding = ownerBinding();
 			if (!binding || binding.ownerInstanceId === NO_OWNER_CONVERSATION) return;
-			if (binding.ownerInstanceId === wakeJob.ownerInstanceId) return;
+			const entryId = binding.ownerConversation?.entryId;
+			if (binding.ownerInstanceId === wakeJob.ownerInstanceId && entryId === wakeJob.entryId) return;
 			try {
 				const rebound = manager.rebindOwnerConversation(wakeJob.ref, binding);
-				if (rebound) wakeJob.ownerInstanceId = binding.ownerInstanceId;
+				if (rebound) {
+					wakeJob.ownerInstanceId = binding.ownerInstanceId;
+					wakeJob.entryId = entryId;
+				}
 			} catch (error) {
 				logger.warn("IRC wake-turn job rebind failed", {
 					id,

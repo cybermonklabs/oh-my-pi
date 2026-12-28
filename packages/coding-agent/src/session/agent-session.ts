@@ -590,7 +590,7 @@ import {
 	SessionAdvisors,
 	type SessionAdvisorsHost,
 } from "./session-advisors";
-import type { SessionContext, TranscriptSessionContextOptions } from "./session-context";
+import type { SessionContext, TranscriptEntry, TranscriptSessionContextOptions } from "./session-context";
 import {
 	buildSessionContext,
 	getRestorableSessionModels,
@@ -633,6 +633,7 @@ import type {
 	SessionEntry,
 } from "./session-entries";
 import { SessionHandoff, type SessionHandoffHost } from "./session-handoff";
+import { SessionHistoryNotLoadedError } from "./session-history-error";
 import {
 	COMPACTION_CHECK_NONE,
 	createCodexCompactionContext as createMaintenanceCodexCompactionContext,
@@ -837,6 +838,15 @@ const FORK_TRAILING_RECORD_TYPES: Partial<Record<SessionEntry["type"], true>> = 
 	title_change: true,
 	credential_pin: true,
 };
+/**
+ * Whether `entry` started a turn: a user's request, which `/tree` rewinds past, or another message a run took as its
+ * input (`startedTurn`), such as a peer's message that woke the session.
+ */
+function startsTurn(entry: TranscriptEntry): boolean {
+	if (isUserRequestEntry(entry)) return true;
+	const message = transcriptEntryMessage(entry);
+	return message?.role === "custom" && message.startedTurn === true;
+}
 /**
  * A requested session transition. Once it runs it owns its session until its commit or rollback, with its cleanup,
  * has settled.
@@ -1864,6 +1874,43 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	get instanceId(): string {
 		return this.#instanceId;
+	}
+	/** See {@link AgentSessionHandle.instanceChanging}: a transition's {@link #beginInstanceChange} is still open. */
+	get instanceChanging(): boolean {
+		return this.#instanceChanges.size > 0;
+	}
+	/**
+	 * Whether the conversation this session runs still holds the turn that asked at entry `entryId`: the leaf an ask
+	 * of this conversation was read at (`OwnerConversation.entryId`). It does while the message that started that turn
+	 * (its prompt, or the message a run took as its input) is on the branch, or copied onto it: a leaf move that keeps
+	 * it keeps the ask, also one back to within the turn. A leaf move to before it leaves the turn, and the ask made
+	 * in it: a report bound to that ask is then not this conversation's (`sinkTakesJob` in the job manager), and goes
+	 * to the session's name by IRC, marked. An entry it cannot place (one before the newest compaction's cut while
+	 * that history is unread, or one this session does not hold) counts as held: a leaf move to before the cut reads
+	 * that history first, and the instance binding alone decides the rest.
+	 */
+	holdsEntry(entryId: string): boolean {
+		const manager = this.sessionManager;
+		const branch = new Set<string>();
+		for (const entry of manager.getLoadedBranch()) {
+			branch.add(entry.id);
+			if (entry.copyOf !== undefined) branch.add(entry.copyOf);
+		}
+		// From the asking entry back to its turn's first message, or to where the branch forks from that turn.
+		for (let id: string | null = entryId; id !== null;) {
+			if (branch.has(id)) return true;
+			let entry: SessionEntry | undefined;
+			try {
+				entry = manager.getEntry(id);
+			} catch (error) {
+				if (error instanceof SessionHistoryNotLoadedError) return true;
+				throw error;
+			}
+			if (!entry) return true;
+			if (isTranscriptEntry(entry) && startsTurn(entry)) return false;
+			id = entry.parentId;
+		}
+		return false;
 	}
 	readonly agent: Agent;
 	readonly sessionManager: SessionManager;
@@ -5054,11 +5101,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#asyncJobManager && this.#agentId) {
 			const manager = this.#asyncJobManager;
 			// The sink names this session's current conversation: a job result bound to another one (a wake answer
-			// for a conversation this session has left) is not handed to it.
+			// for a conversation this session has left), or to an ask of a turn a leaf move left off its branch, is
+			// not handed to it.
 			this.#unregisterAsyncDeliverySink = manager.registerDeliverySink(
 				this.#agentId,
 				(jobId, text, job) => this.#inLogContext(() => this.#deliverAsyncJobResult(manager, jobId, text, job)),
-				{ instanceId: () => this.#instanceId },
+				{ instanceId: () => this.#instanceId, holdsEntry: entryId => this.holdsEntry(entryId) },
 			);
 			if (this.#agentKind === "main") {
 				const checkDeferredEnd = () => this.#inLogContext(() => this.#maybeFinishDeferredAgentEnd());
@@ -5066,10 +5114,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#unsubscribeAsyncDeliverySettled = manager.onDeliverySettled(checkDeferredEnd);
 			}
 			this.yieldQueue.register<AsyncResultEntry>("async-result", {
-				isStale: entry =>
-					entry.epoch !== this.#asyncDeliveryEpoch ||
-					manager.isDeliverySuppressed(entry.jobId) ||
-					manager.isRegistrationRetired(entry.job?.registration),
+				// A result queued before a leaf move left the turn that asked for it is not injected: its delivery
+				// fails, and the retry the manager makes finds the conversation refuses it and reports it marked.
+				isStale: entry => {
+					const askedAt = entry.job?.ownerConversation?.entryId;
+					return (
+						entry.epoch !== this.#asyncDeliveryEpoch ||
+						manager.isDeliverySuppressed(entry.jobId) ||
+						manager.isRegistrationRetired(entry.job?.registration) ||
+						(askedAt !== undefined && !this.holdsEntry(askedAt))
+					);
+				},
 				build: buildAsyncResultBatchMessage,
 			});
 		}
@@ -24482,6 +24537,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.sessionManager.getSessionId() !== sessionId || this.sessionManager.getLeafId() !== leafId) {
 			throw new Error("Cannot branch /btw: session changed since /btw started");
 		}
+		// A promoted /btw is a branch: its commit clears the queues and cancels the jobs of the conversation left, so
+		// the copy is another conversation, as in {@link #branchIntoNewSession}. From here until the commit the session
+		// refuses IRC messages, and the copy gets its own id; a branch that does not commit keeps the original (an
+		// exception before the commit rolls the change back on disposal).
+		using instanceChange = this.#beginInstanceChange();
 
 		// The promoted question gets a prompt's image handling, description included.
 		const promotedImages = await this.#normalizeImagesForModel(images);
@@ -24581,7 +24641,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				bashSettled = true;
 				throw error;
 			}
-			// Committed: the effects that belong to the copy alone.
+			// Committed: the effects that belong to the copy alone. The copy holds its own id from here.
+			instanceChange.commit();
 			this.#bash.finishSessionTransition(bashTransition, true);
 			bashSettled = true;
 			this.#recordActivation();

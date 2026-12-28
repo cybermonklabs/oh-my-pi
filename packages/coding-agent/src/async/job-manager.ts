@@ -249,13 +249,33 @@ export interface AsyncJobProcess {
 	readonly streams?: PipeStreams;
 }
 
+/**
+ * What a delivery sink returns when it did not take the result and sent it on by a route that records its own
+ * handover: a worker's sink that refuses a result bound to another conversation sends the marked owner report
+ * ({@link reportUndeliveredOwnerResult}), whose delivery consumes the result. The job manager then neither consumes
+ * the result for that delivery nor tries it again.
+ */
+export const DELIVERY_REFUSED = "refused";
+
+/** What a delivery sink returns: nothing once it took the result, or {@link DELIVERY_REFUSED}. */
+export type AsyncJobDeliveryOutcome = void | typeof DELIVERY_REFUSED;
+
 /** Delivery callback for a settled job's result text. */
-export type AsyncJobDeliverySink = (jobId: string, text: string, job?: AsyncJob) => void | Promise<void>;
+export type AsyncJobDeliverySink = (
+	jobId: string,
+	text: string,
+	job?: AsyncJob,
+) => AsyncJobDeliveryOutcome | Promise<AsyncJobDeliveryOutcome>;
 
 /** How a delivery sink names the conversation it delivers into; see {@link AsyncJobManagerApi.registerDeliverySink}. */
 export interface DeliverySinkOptions {
 	/** The session-instance id of the conversation the sink delivers into now (read at each delivery). */
 	instanceId?: () => string | undefined;
+	/**
+	 * Whether that conversation still holds the turn that asked at entry `entryId` ({@link OwnerConversation.entryId}):
+	 * false once a leaf move left that turn off its branch, and its asker with it. Read at each delivery.
+	 */
+	holdsEntry?: (entryId: string) => boolean;
 }
 
 /** Options of an already-settled job's delivery (`publishCompleted`). */
@@ -285,15 +305,19 @@ export interface OwnerConversationBinding {
 export const NO_OWNER_CONVERSATION = "no-owner-conversation";
 
 /**
- * Whether a sink that delivers into instance `sinkInstance` may take `job`: a job bound to an owner instance
- * goes to that instance only. A sink that names no instance takes it (its own side checks, if any).
+ * Whether a sink that delivers into the conversation `sink` names may take `job`: a job bound to an owner instance
+ * goes to that instance only, and, when its binding names the entry the conversation asked at, only while that
+ * conversation still holds the turn that asked there. A sink that names no instance takes it (its own side checks,
+ * if any).
  */
 export function sinkTakesJob(
-	job: Pick<AsyncJob, "ownerInstanceId"> | undefined,
-	sinkInstance: (() => string | undefined) | undefined,
+	job: Pick<AsyncJob, "ownerInstanceId" | "ownerConversation"> | undefined,
+	sink: DeliverySinkOptions | undefined,
 ): boolean {
-	if (job?.ownerInstanceId === undefined || sinkInstance === undefined) return true;
-	return sinkInstance() === job.ownerInstanceId;
+	if (job?.ownerInstanceId === undefined || sink?.instanceId === undefined) return true;
+	if (sink.instanceId() !== job.ownerInstanceId) return false;
+	const entryId = job.ownerConversation?.entryId;
+	return entryId === undefined || sink.holdsEntry?.(entryId) !== false;
 }
 
 /**
@@ -302,18 +326,30 @@ export function sinkTakesJob(
  * staying only on the job row. An unbound result keeps the row alone, as before. A report the owner's session
  * refuses while it changes conversation goes again once that change ends (`sendUnconfirmedOwnerReport`); one that
  * still fails (the name is gone) is logged, and the job row keeps the result.
+ *
+ * The owner gets the result once: a delivered report consumes it on the row of the job's registration in `manager`
+ * ({@link AsyncJobManagerApi.consumeReportedResult}), so a later `wait` or kill snapshot does not hand it over
+ * again, and a report whose result a snapshot already handed over is not sent (again). A row with no registration
+ * cannot be told apart from a later job's under its id, so its report records nothing.
  */
 export function reportUndeliveredOwnerResult(
-	job: Pick<AsyncJob, "ownerId" | "ownerInstanceId" | "ownerConversation" | "agentId">,
+	job: Pick<AsyncJob, "id" | "ownerId" | "ownerInstanceId" | "ownerConversation" | "agentId"> & {
+		registration?: string | undefined;
+	},
 	text: string,
+	manager: Pick<AsyncJobManagerApi, "getJob" | "isJobResultConsumed" | "consumeReportedResult">,
 ): void {
 	if (job.ownerInstanceId === undefined || job.ownerId === undefined || job.agentId === undefined) return;
-	void sendUnconfirmedOwnerReport(
-		job.agentId,
-		job.ownerId,
-		text,
-		job.ownerConversation ? { conversation: job.ownerConversation } : {},
-	);
+	const { id, registration } = job;
+	void sendUnconfirmedOwnerReport(job.agentId, job.ownerId, text, {
+		...(job.ownerConversation ? { conversation: job.ownerConversation } : {}),
+		...(registration !== undefined
+			? {
+					owed: () => manager.getJob(id)?.registration !== registration || !manager.isJobResultConsumed(id),
+					onDelivered: () => void manager.consumeReportedResult({ id, registration }),
+				}
+			: {}),
+	});
 }
 
 export interface AsyncJobManagerOptions {
@@ -527,8 +563,17 @@ export interface AsyncJobManagerApi {
 	acknowledgeDeliveries(jobIds: string[]): number;
 	/** Mark settled job results as recovered by a foreground snapshot. */
 	consumeJobResults(jobIds: string[]): number;
-	/** True once a result was auto-delivered or recovered by a foreground snapshot. */
+	/** True once a result was auto-delivered, recovered by a foreground snapshot, or reported by message. */
 	isJobResultConsumed(jobId: string): boolean;
+	/**
+	 * Record that a marked owner report (`sendUnconfirmedOwnerReport`) carried the result of `ref`'s registration to
+	 * its owner by message: the result is consumed, as a delivery consumes it, so no later snapshot (`wait`, a kill)
+	 * hands it over again, and such a snapshot says where it went. False, changing nothing, when the row under the id
+	 * is no longer that registration's, or its result was consumed already.
+	 */
+	consumeReportedResult(ref: AsyncJobRegistrationRef): boolean;
+	/** True once a marked owner report carried this job's result to its owner ({@link consumeReportedResult}). */
+	isJobResultReported(jobId: string): boolean;
 	/** Cancel running jobs (scoped by `filter`), aborting each with `reason`. */
 	cancelAll(filter?: AsyncJobFilter, reason?: unknown): void;
 	/**
@@ -614,6 +659,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	readonly #supersededDeliveries = new Set<string>();
 	readonly #watchedJobs = new Set<string>();
 	readonly #consumedJobResults = new Set<string>();
+	/** Consumed results a marked owner report carried to the owner by message ({@link consumeReportedResult}). */
+	readonly #reportedJobResults = new Set<string>();
 	readonly #evictionTimers = new Map<string, NodeJS.Timeout>();
 	readonly #releasedForegroundJobs = new Set<string>();
 	/** Who hears that a released foreground job's row was discarded; dropped with the row or its promotion. */
@@ -626,8 +673,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	readonly #retiredRegistrations = new Set<string>();
 	#nextAutoId = 1;
 	readonly #deliverySinks = new Map<string, AsyncJobDeliverySink>();
-	/** The instance each sink delivers into, for sinks registered with one ({@link DeliverySinkOptions.instanceId}). */
-	readonly #sinkInstances = new WeakMap<AsyncJobDeliverySink, () => string | undefined>();
+	/** The conversation each sink delivers into, for sinks registered naming one ({@link DeliverySinkOptions}). */
+	readonly #sinkConversations = new WeakMap<AsyncJobDeliverySink, DeliverySinkOptions>();
 	readonly #messageOwners = new WeakMap<AsyncJob, readonly MessageDeliveryOwner[]>();
 	readonly #onJobComplete: AsyncJobManagerOptions["onJobComplete"];
 	readonly #maxRunningJobsOption: AsyncJobManagerOptions["maxRunningJobs"];
@@ -1073,9 +1120,20 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		return consumed;
 	}
 
-	/** True once a result was auto-delivered or recovered by a foreground snapshot. */
+	/** True once a result was auto-delivered, recovered by a foreground snapshot, or reported by message. */
 	isJobResultConsumed(jobId: string): boolean {
 		return this.#consumedJobResults.has(jobId);
+	}
+
+	consumeReportedResult(ref: AsyncJobRegistrationRef): boolean {
+		if (this.#jobs.get(ref.id)?.registration !== ref.registration) return false;
+		if (!this.#consumeJobResult(ref.id)) return false;
+		this.#reportedJobResults.add(ref.id);
+		return true;
+	}
+
+	isJobResultReported(jobId: string): boolean {
+		return this.#reportedJobResults.has(jobId);
 	}
 
 	/**
@@ -1235,7 +1293,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 */
 	registerDeliverySink(ownerId: string, sink: AsyncJobDeliverySink, options?: DeliverySinkOptions): () => void {
 		this.#deliverySinks.set(ownerId, sink);
-		if (options?.instanceId) this.#sinkInstances.set(sink, options.instanceId);
+		if (options?.instanceId) this.#sinkConversations.set(sink, options);
 		return () => {
 			if (this.#deliverySinks.get(ownerId) === sink) this.#deliverySinks.delete(ownerId);
 		};
@@ -1414,6 +1472,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		this.#supersededDeliveries.clear();
 		this.#watchedJobs.clear();
 		this.#consumedJobResults.clear();
+		this.#reportedJobResults.clear();
 		this.#releasedForegroundJobs.clear();
 		this.#deliverySinks.clear();
 		this.widgets?.dispose();
@@ -1471,6 +1530,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		this.#suppressedDeliveries.delete(id);
 		this.#supersededDeliveries.delete(id);
 		this.#consumedJobResults.delete(id);
+		this.#reportedJobResults.delete(id);
 		this.#releasedForegroundJobs.delete(id);
 		return id;
 	}
@@ -1599,6 +1659,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		this.#supersededDeliveries.delete(jobId);
 		this.#watchedJobs.delete(jobId);
 		this.#consumedJobResults.delete(jobId);
+		this.#reportedJobResults.delete(jobId);
 		const job = this.#jobs.get(jobId);
 		if (job) {
 			this.#runRetainedArtifactsCleanup(job);
@@ -1881,15 +1942,20 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		}
 		// The owner instance the delivery carries from its queueing: also after the job row was evicted, and
 		// also for the live message owner this call just re-picked.
-		if (sink && !sinkTakesJob(delivery, this.#sinkInstances.get(sink))) {
-			// The owner's name now belongs to another conversation than the one this result is for: it is not
-			// handed to that one. The job row keeps the result until retention eviction, and the owner's name gets
-			// it by IRC, marked as a report for the conversation it was bound to.
-			logger.warn("Async job delivery refused: the owner's name holds another session instance", {
+		if (sink && !sinkTakesJob(delivery, this.#sinkConversations.get(sink))) {
+			// The owner's name now belongs to another conversation than the one this result is for, or that
+			// conversation's branch no longer holds the turn that asked: it is not handed to that one. The job row
+			// keeps the result until retention eviction, and the owner's name gets it by IRC, marked as a report for
+			// the conversation it was bound to.
+			logger.warn("Async job delivery refused: the owner's name holds another conversation", {
 				jobId: delivery.jobId,
 				ownerId: delivery.ownerId,
 			});
-			reportUndeliveredOwnerResult({ ...delivery, agentId: delivery.jobSnapshot.agentId }, delivery.text);
+			reportUndeliveredOwnerResult(
+				{ ...delivery, id: delivery.jobId, agentId: delivery.jobSnapshot.agentId },
+				delivery.text,
+				this,
+			);
 			delivery.promise = Promise.resolve();
 			this.#notifyDeliverySettled(delivery);
 			return delivery.promise;
@@ -1905,7 +1971,11 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				jobId: delivery.jobId,
 				ownerId: delivery.ownerId,
 			});
-			reportUndeliveredOwnerResult({ ...delivery, agentId: delivery.jobSnapshot.agentId }, delivery.text);
+			reportUndeliveredOwnerResult(
+				{ ...delivery, id: delivery.jobId, agentId: delivery.jobSnapshot.agentId },
+				delivery.text,
+				this,
+			);
 			delivery.promise = Promise.resolve();
 			this.#notifyDeliverySettled(delivery);
 			return delivery.promise;
@@ -1917,12 +1987,13 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			// registration's: once retention or a retirement evicted it, a later job may hold the id.
 			try {
 				// The row of this result, or its snapshot once that row is gone: never a later job's row.
-				await sink(
+				const outcome = await sink(
 					delivery.jobId,
 					delivery.text,
 					this.#deliveryRow(delivery) ?? this.#reconstructEvictedJob(delivery),
 				);
-				delivered = true;
+				// A sink that refused the result sent it on by a route that consumes it once that route delivers it.
+				delivered = outcome !== DELIVERY_REFUSED;
 				// A foreground snapshot may have consumed this result while the
 				// sink receipt was parked. The receipt has now settled, so the
 				// suppression tombstone no longer needs the full retention window.

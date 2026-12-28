@@ -667,7 +667,8 @@ const isAgentSource: Check = value => value === "bundled" || value === "user" ||
 const isEvalLanguage: Check = value => value === "python" || value === "js";
 const isBooleanOrString: Check = value => typeof value === "boolean" || typeof value === "string";
 const isOwnerConversation: Check = value =>
-	isRecord(value) && hasShape(value, { instanceId: isString }, { sessionId: isString, title: isString });
+	isRecord(value) &&
+	hasShape(value, { instanceId: isString }, { sessionId: isString, title: isString, entryId: isString });
 
 /** Whether every listed member of `record` is present and passes its check (`optional` ones may be absent). */
 function hasShape(

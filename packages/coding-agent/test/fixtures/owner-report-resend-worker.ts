@@ -1,7 +1,8 @@
 /**
- * Subagent worker entry for the owner-report resend rows across threads: the real link wiring of
- * `subagent-worker-entry` with the identity, agents and async job services, plus a probe service that holds a
- * `/new` of a real `AgentSession` homed here and sends a marked owner report from here.
+ * Subagent worker entry for the owner-report rows across threads: the real link wiring of `subagent-worker-entry`
+ * with the identity, agents and async job services, plus a probe service that holds a `/new` of a real
+ * `AgentSession` homed here, prompts it and moves its leaf back, sends a marked owner report from here, and reads an
+ * owner conversation from here.
  */
 import { MessagePort, parentPort } from "node:worker_threads";
 import { Agent } from "@oh-my-pi/pi-agent-core";
@@ -9,7 +10,7 @@ import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
-import { sendUnconfirmedOwnerReport } from "../../src/irc/owner-report";
+import { conversationOf, type OwnerConversation, sendUnconfirmedOwnerReport } from "../../src/irc/owner-report";
 import { AgentRegistry } from "../../src/registry/agent-registry";
 import { AgentSession } from "../../src/session/agent-session";
 import { AuthStorage } from "../../src/session/auth-storage";
@@ -33,8 +34,20 @@ export interface ResendProbe {
 	holdNew(id: string): Promise<void>;
 	/** Let the held `/new` of `id` go on; resolves with what it returned. */
 	releaseNew(id: string): Promise<boolean>;
-	/** Send a marked owner report from this thread; resolves once its sends are over. */
-	report(from: string, to: string, body: string): Promise<void>;
+	/**
+	 * Send a marked owner report from this thread, for the owner conversation `conversation` when given; resolves once
+	 * its sends are over.
+	 */
+	report(from: string, to: string, body: string, conversation?: OwnerConversation): Promise<void>;
+	/** Prompt the session `id` with `text`; resolves once the turn it started ended. */
+	prompt(id: string, text: string): Promise<void>;
+	/**
+	 * Move the leaf of the session `id` back to before its prompt `text` (`navigateTree` onto that prompt); resolves
+	 * with whether the move was cancelled.
+	 */
+	moveBefore(id: string, text: string): Promise<boolean>;
+	/** Once the session `id` is idle: the bodies of the IRC relay messages it holds that carry `marker`. */
+	reportBodies(id: string, marker: string): Promise<string[]>;
 	/**
 	 * Once the session `id` is idle: how many of its messages hold `marker` as a marked owner report, and how many
 	 * hold it otherwise.
@@ -42,6 +55,10 @@ export interface ResendProbe {
 	seen(id: string, marker: string, mark: string): Promise<{ marked: number; unmarked: number }>;
 	/** Dispose the session `id`. */
 	disposeLocal(id: string): Promise<void>;
+	/** The owner conversation `conversationOf` reads now, here, from this thread's registry handle of `id`. */
+	conversationOf(id: string): Promise<OwnerConversation | undefined>;
+	/** The owner conversation `conversationOf` reads now from the session `id` homed here: where it would ask. */
+	localConversation(id: string): Promise<OwnerConversation | undefined>;
 }
 
 /** Test-only boot globals of the probe service. */
@@ -124,7 +141,31 @@ const probe: ResendProbe = {
 		held.go.resolve();
 		return held.newing;
 	},
-	report: (from, to, body) => sendUnconfirmedOwnerReport(from, to, body),
+	report: (from, to, body, conversation) =>
+		sendUnconfirmedOwnerReport(from, to, body, conversation ? { conversation } : {}),
+	prompt: async (id, text) => {
+		const { session } = local(id);
+		await session.prompt(text);
+		await session.waitForIdle();
+	},
+	moveBefore: async (id, text) => {
+		const { session } = local(id);
+		const entry = session.getUserMessagesForBranching().find(message => message.text === text);
+		if (!entry) throw new Error(`no prompt "${text}" in ${id}`);
+		return (await session.navigateTree(entry.entryId, { origin: "outside" })).cancelled;
+	},
+	reportBodies: async (id, marker) => {
+		const { session } = local(id);
+		await session.waitForIdle();
+		const bodies: string[] = [];
+		for (const message of session.agent.state.messages) {
+			if (message.role !== "custom" || !message.details || typeof message.details !== "object") continue;
+			const body = Reflect.get(message.details, "message");
+			if (Reflect.get(message.details, "wakeRelay") !== true || typeof body !== "string") continue;
+			if (body.includes(marker)) bodies.push(body);
+		}
+		return bodies;
+	},
 	seen: async (id, marker, mark) => {
 		const { session } = local(id);
 		await session.waitForIdle();
@@ -150,6 +191,8 @@ const probe: ResendProbe = {
 		await entry.held?.newing.catch(() => false);
 		await entry.session.dispose();
 	},
+	conversationOf: async id => conversationOf(AgentRegistry.global().get(id)?.session),
+	localConversation: async id => conversationOf(local(id).session),
 };
 
 function isProbeGlobals(value: unknown): value is ResendProbeGlobals {
@@ -205,6 +248,8 @@ port.on("message", (message: unknown) => {
 			{
 				name: `${message.threadId}↔main`,
 				sync: { port: message.replyPort, counter: new Int32Array(message.counter) },
+				// A sync call to main after the row ended fails within this bound instead of the default 120 s.
+				syncTimeoutMs: 10_000,
 			},
 		);
 		for (const service of services) service.installWorker?.(link);

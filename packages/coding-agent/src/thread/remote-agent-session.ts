@@ -156,6 +156,7 @@ export function emptyMirrorState(): SessionMirrorState {
 		thinkingLevel: undefined,
 		sessionFile: undefined,
 		instanceId: undefined,
+		instanceChanging: false,
 		sessionId: "",
 		cwd: "",
 		artifactsDir: null,
@@ -554,6 +555,10 @@ export class RemoteAgentSession implements AgentViewSession {
 
 	get instanceId(): string | undefined {
 		return this.#state.instanceId;
+	}
+
+	get instanceChanging(): boolean {
+		return this.#state.instanceChanging;
 	}
 
 	get model(): Model | undefined {
@@ -1052,6 +1057,15 @@ export class RemoteAgentSession implements AgentViewSession {
 	waitForIrcReplies(): Promise<void> {
 		if (this.#closed !== undefined) return Promise.resolve();
 		return this.#command("waitForIrcReplies");
+	}
+
+	/**
+	 * One call to the session's thread (see `AgentSessionHandle.readHoldsEntry`). A session that is already gone
+	 * cannot place the entry, which counts as held, as `AgentSession.holdsEntry` counts one it cannot place.
+	 */
+	readHoldsEntry(entryId: string): Promise<boolean> {
+		if (this.#closed !== undefined) return Promise.resolve(true);
+		return this.#command("holdsEntry", entryId);
 	}
 
 	prompt(text: string, options?: PromptOptions): Promise<boolean> {

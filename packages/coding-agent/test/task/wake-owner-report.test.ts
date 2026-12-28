@@ -154,7 +154,11 @@ it.each(["mid-turn", "before-wake"] as const)(
 		const first = parentSession(manager);
 		await first.sessionManager.setSessionName("Owner planning", "user");
 		const asked = sessionNameOf(first);
-		expect(asked).toEqual({ sessionId: first.sessionManager.getSessionId(), title: "Owner planning" });
+		expect(asked).toEqual({
+			sessionId: first.sessionManager.getSessionId(),
+			title: "Owner planning",
+			entryId: first.sessionManager.getLeafId() ?? undefined,
+		});
 		const { live, ready, go } = heldChild(manager);
 		const toParent = sendsOf(child, parent);
 		let second: AgentSession | undefined;
@@ -564,8 +568,6 @@ const MANAGER_FILE_CHANGES: Record<string, string | undefined> = {
 const KEEPS_THE_CONVERSATION: Record<string, string> = {
 	"session/agent-session.ts #fork fork":
 		"a whole-session fork copies every entry, and the conversation goes on in the copy",
-	"session/agent-session.ts #branchFromBtw createBranchedSession":
-		"a /btw branch starts at the session's leaf, which it requires unchanged: the copy holds the whole conversation, which goes on in it with the /btw exchange",
 	"slash-commands/builtin-session.ts dropSession":
 		"/session delete ends the file, not the conversation: the session goes on in memory as the same instance",
 	"task/executor.ts dropSession":
@@ -646,6 +648,7 @@ it("gives a new instance to each change to another conversation's file unless it
 			"#switchSession setSessionFile",
 			"#branchIntoNewSession createBranchedSession",
 			"#branchIntoNewSession newSession",
+			"#branchFromBtw createBranchedSession",
 		]),
 	);
 });

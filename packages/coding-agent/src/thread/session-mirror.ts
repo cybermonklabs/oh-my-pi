@@ -83,6 +83,8 @@ export interface SessionMirrorState {
 	sessionFile: string | undefined;
 	/** Session-instance id of the conversation the session runs (`AgentSessionHandle.instanceId`). */
 	instanceId: string | undefined;
+	/** Whether a transition to another conversation is still open (`AgentSessionHandle.instanceChanging`). */
+	instanceChanging: boolean;
 	sessionId: string;
 	cwd: string;
 	artifactsDir: string | null;
@@ -296,6 +298,8 @@ export type SessionHostProtocol = {
 	dispose: RpcMethod<[options?: AgentSessionDisposeOptions], SessionFinalUsage | undefined>;
 	deliverIrcMessage: RpcMethod<[msg: IrcMessage], IrcSessionDelivery>;
 	waitForIrcAdmission: RpcMethod<[], void>;
+	/** `AgentSession.holdsEntry` on the session this thread hosts. */
+	holdsEntry: RpcMethod<[entryId: string], boolean>;
 	waitForIrcReplies: RpcMethod<[], void>;
 	setWorkPoolYieldItems: RpcMethod<[items: readonly WorkPoolYieldItem[]], void>;
 	emitIrcRelayObservation: RpcMethod<[record: CustomMessage], void>;
@@ -396,6 +400,8 @@ export type SessionBridgeProtocol = {
 	dispose: RpcMethod<[session: AgentSessionHandle, options?: AgentSessionDisposeOptions], void>;
 	deliverIrcMessage: RpcMethod<[session: AgentSessionHandle, msg: IrcMessage], IrcSessionDelivery>;
 	waitForIrcAdmission: RpcMethod<[session: AgentSessionHandle], void>;
+	/** `AgentSessionHandle.holdsEntry` on a session main holds; one without the check counts the entry held. */
+	holdsEntry: RpcMethod<[session: AgentSessionHandle, entryId: string], boolean>;
 	waitForIrcReplies: RpcMethod<[session: AgentSessionHandle], void>;
 	setWorkPoolYieldItems: RpcMethod<[session: AgentSessionHandle, items: readonly WorkPoolYieldItem[]], void>;
 	emitIrcRelayObservation: RpcMethod<[session: AgentSessionHandle, record: CustomMessage], void>;
@@ -422,6 +428,7 @@ export const SESSION_STATE_READERS: {
 	thinkingLevel: session => session.thinkingLevel,
 	sessionFile: session => session.sessionFile,
 	instanceId: session => session.instanceId,
+	instanceChanging: session => session.instanceChanging === true,
 	sessionId: session => session.sessionManager.getSessionId(),
 	cwd: session => session.sessionManager.getCwd(),
 	artifactsDir: session => session.sessionManager.getArtifactsDir(),
