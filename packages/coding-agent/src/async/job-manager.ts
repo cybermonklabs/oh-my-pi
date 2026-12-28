@@ -998,18 +998,30 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		return removed;
 	}
 
+	/**
+	 * Record that the caller took these jobs' results (a wait or a consume). Drops their queued deliveries, and
+	 * marks each of their attempts now in flight as acknowledged: a sink that refuses one hands it to no other owner.
+	 */
 	acknowledgeDeliveries(jobIds: string[]): number {
 		const uniqueJobIds = Array.from(new Set(jobIds.map(id => id.trim()).filter(id => id.length > 0)));
-		if (uniqueJobIds.length === 0) return 0;
-
 		for (const jobId of uniqueJobIds) {
-			this.#suppressedDeliveries.add(jobId);
 			const job = this.#jobs.get(jobId);
 			for (const attempt of this.#inFlightDeliveries) {
 				if (job ? this.#isDeliveryOf(attempt, job) : attempt.jobId === jobId)
 					this.#acknowledgedAttempts.add(attempt);
 			}
 		}
+		return this.#suppressDeliveries(uniqueJobIds);
+	}
+
+	/**
+	 * Suppress `jobIds` and drop their queued deliveries, without acknowledging an attempt in flight. Eviction
+	 * takes this step alone: it is no acknowledgement, so a notice nobody took still goes on along its route when
+	 * a sink refuses it after the eviction.
+	 */
+	#suppressDeliveries(jobIds: readonly string[]): number {
+		if (jobIds.length === 0) return 0;
+		for (const jobId of jobIds) this.#suppressedDeliveries.add(jobId);
 
 		const before = this.#deliveries.length;
 		this.#deliveries.splice(
@@ -1199,12 +1211,16 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 * A delivery whose sink call is already in flight (or drained onto a caller's
 	 * yield queue) is guarded by the owner's delivery generation, not the per-id
 	 * suppression marker — that marker is cleared when the id is reused.
+	 *
+	 * Eviction is no acknowledgement: it marks no attempt in flight, so a notice
+	 * nobody took that a sink refuses after the eviction still goes on along its
+	 * route ({@link acknowledgeDeliveries}, `#refuseDelivery`).
 	 */
 	evictCompletedJobs(filter?: AsyncJobFilter): number {
 		let evicted = 0;
 		for (const job of this.#filterJobs(this.#jobs.values(), filter)) {
 			if (job.status !== "completed" && job.status !== "failed") continue;
-			this.acknowledgeDeliveries([job.id]);
+			this.#suppressDeliveries([job.id]);
 			if (this.#evictJob(job.id)) evicted += 1;
 		}
 		return evicted;

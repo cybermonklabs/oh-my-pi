@@ -2998,7 +2998,18 @@ describe("a failure notice its sender already acknowledged goes to no other owne
 		}, 30_000);
 	}
 
-	for (const mode of ["open", "consumed", "retired", "consumed-evict", "consumed-dispose"] as const) {
+	// The `open` modes acknowledge nothing: eviction and dispose suppress the id but are no acknowledgement, so the
+	// parent still takes the notice once when the sender's rows go while the worker's refusal is in flight.
+	const modes = [
+		"open",
+		"open-evict",
+		"open-dispose",
+		"consumed",
+		"retired",
+		"consumed-evict",
+		"consumed-dispose",
+	] as const;
+	for (const mode of modes) {
 		it(`a message job acknowledged while the worker's refusal is in flight: ${mode}`, async () => {
 			const { manager, worker, planner, notices } = await senderOnMainNameOnWorker();
 			const entered = Promise.withResolvers<void>();
@@ -3044,8 +3055,8 @@ describe("a failure notice its sender already acknowledged goes to no other owne
 			const consumed = mode.startsWith("consumed") ? manager.consumeJobResults([id]) : 0;
 			const acknowledged = { consumed, suppressed: manager.isDeliverySuppressed(id) };
 			if (mode === "retired") manager.retireRegistrations(manager.getOwnedRegistrations("Planner"), "Planner");
-			if (mode === "consumed-evict") expect(manager.evictCompletedJobs({ ownerId: "Planner" })).toBe(1);
-			if (mode === "consumed-dispose") await planner.dispose();
+			if (mode.endsWith("-evict")) expect(manager.evictCompletedJobs({ ownerId: "Planner" })).toBe(1);
+			if (mode.endsWith("-dispose")) await planner.dispose();
 			release.resolve();
 			expect(await manager.drainDeliveries({ timeoutMs: 3_000 })).toBe(true);
 			const log = await worker.peerNoticeSinkLog();
@@ -3060,7 +3071,7 @@ describe("a failure notice its sender already acknowledged goes to no other owne
 				acknowledged: mode.startsWith("consumed")
 					? { consumed: 1, suppressed: true }
 					: { consumed: 0, suppressed: false },
-				notices: mode === "open" ? [[true, "Scout refused delivery", true]] : [],
+				notices: mode.startsWith("open") ? [[true, "Scout refused delivery", true]] : [],
 			});
 		}, 30_000);
 	}
