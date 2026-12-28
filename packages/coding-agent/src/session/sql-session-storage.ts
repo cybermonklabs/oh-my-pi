@@ -3559,6 +3559,12 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 			await (path === undefined ? this.#backend.releasesSettled() : this.#backend.releasesSettledFor(path));
 		}
 	}
+
+	/** Also the claim releases of `files` in flight, so that a closed session's lease is gone. */
+	protected override _openWork(files: readonly string[]): Promise<void>[] {
+		const releases = files.map(file => this.#backend.releaseInFlight(file)).filter(release => release !== undefined);
+		return [...super._openWork(files), ...releases];
+	}
 }
 
 /**
@@ -4591,18 +4597,24 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	}
 
 	/**
-	 * Resolve once every claim release in flight that fences `path` has finished: one that named it, and the release
-	 * of the lease that fences it by its key alone, as #fencesOf finds it (a subagent transcript under the session's
-	 * artifacts directory). Another lease's release is not waited for.
+	 * Resolve once every claim release in flight that fences `path` has finished ({@link releaseInFlight}). Another
+	 * lease's release is not waited for.
 	 */
 	async releasesSettledFor(path: string): Promise<void> {
 		for (;;) {
-			const leaseId = this.#leasedPaths.get(path)?.sessionId ?? sessionLeaseId(path);
-			const release =
-				this.#releasesByPath.get(path) ?? (leaseId === undefined ? undefined : this.#releases.get(leaseId));
+			const release = this.releaseInFlight(path);
 			if (!release) return;
 			await release;
 		}
+	}
+
+	/**
+	 * A claim release in flight that fences `path`: one that named it, or the release of the lease that fences it by
+	 * its key alone, as #fencesOf finds it (a subagent transcript under the session's artifacts directory).
+	 */
+	releaseInFlight(path: string): Promise<void> | undefined {
+		const leaseId = this.#leasedPaths.get(path)?.sessionId ?? sessionLeaseId(path);
+		return this.#releasesByPath.get(path) ?? (leaseId === undefined ? undefined : this.#releases.get(leaseId));
 	}
 
 	/** Whether this store's claim on the lease `leaseId` (see {@link sessionLeaseId}) is lost to another holder. */
