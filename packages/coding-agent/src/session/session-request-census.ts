@@ -389,6 +389,11 @@ export const NO_CONVERSATION_REQUESTS = {
 		reason:
 			"the web search query (Chat Completions API): the tool call's own argument, written by the model in a turn whose model call carried the ticket",
 	},
+	"web-search-perplexity-ask": {
+		file: "packages/coding-agent/src/web/search/providers/perplexity.ts",
+		reason:
+			"the web search query (perplexity.ai ask endpoint: cookies, OAuth or anonymous): the tool call's own argument, written by the model in a turn whose model call carried the ticket",
+	},
 	"web-search-xai": {
 		file: "packages/coding-agent/src/web/search/providers/xai.ts",
 		reason:

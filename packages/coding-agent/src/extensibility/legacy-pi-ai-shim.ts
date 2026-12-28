@@ -19,17 +19,15 @@
  * `types.ts` via the `export *` below — pi-ai still exports both as types,
  * only the runtime `Type` builder and `StringEnum()` helper were removed.
  */
-import {
-	type Api,
-	type AssistantMessage,
-	type AssistantMessageEventStream,
-	type Context,
-	type Model,
-	type SimpleStreamOptions,
-	streamSimple,
+import type {
+	Api,
+	AssistantMessage,
+	AssistantMessageEventStream,
+	Context,
+	Model,
+	SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai";
-import { guardModelCall } from "@oh-my-pi/pi-ai/model-call-guard";
-import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/register-builtins";
+import type { AnthropicOptions } from "@oh-my-pi/pi-ai/providers/anthropic";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { clampThinkingLevelForModel, getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import {
@@ -39,7 +37,11 @@ import {
 	getBundledProviders,
 	modelsAreEqual,
 } from "@oh-my-pi/pi-catalog/models";
+import { legacyPiAiSends, noConversation, sendAnthropicStream, sendStream } from "../session/provider-send";
 import { type TSchema, Type } from "./legacy-typebox";
+
+/** The ticket of a legacy extension's own requests: what it passes, no conversation text of the session. */
+const TICKET = noConversation("legacy-pi-ai");
 
 export interface StringEnumOptions<T extends string> {
 	description?: string;
@@ -138,6 +140,75 @@ export function isRetryableAssistantError(message: AssistantMessage): boolean {
 
 export * from "@oh-my-pi/pi-ai";
 /**
+ * pi-ai's root send functions, each sending with the legacy extension ticket through the send point
+ * (`legacyPiAiSends` in `session/provider-send.ts`). These local exports shadow the same names of the `export *`
+ * above, so no request a legacy extension makes through the pi-ai root skips the ticket's check.
+ */
+const {
+	NativeJudge,
+	chatTextBackend,
+	complete,
+	completeSimple,
+	createNativeJudge,
+	downloadOpenRouterVideo,
+	downloadVideo,
+	embed,
+	embedOpenAI,
+	generateAntigravityImage,
+	generateFactoryDroidImage,
+	generateGoogleImage,
+	generateHostedImage,
+	generateImage,
+	generateOpenAIImage,
+	generateOpenRouterImage,
+	pollOpenRouterVideo,
+	pollVideo,
+	postSpeechRequest,
+	rerank,
+	rerankOpenRouter,
+	stream,
+	streamSimple,
+	submitOpenRouterVideo,
+	submitVideo,
+	synthesizeOpenAiSpeech,
+	synthesizeSpeech,
+	synthesizeXaiSpeech,
+	transcribeAudio,
+	transcribeOpenAI,
+} = legacyPiAiSends(TICKET);
+export {
+	NativeJudge,
+	chatTextBackend,
+	complete,
+	completeSimple,
+	createNativeJudge,
+	downloadOpenRouterVideo,
+	downloadVideo,
+	embed,
+	embedOpenAI,
+	generateAntigravityImage,
+	generateFactoryDroidImage,
+	generateGoogleImage,
+	generateHostedImage,
+	generateImage,
+	generateOpenAIImage,
+	generateOpenRouterImage,
+	pollOpenRouterVideo,
+	pollVideo,
+	postSpeechRequest,
+	rerank,
+	rerankOpenRouter,
+	stream,
+	streamSimple,
+	submitOpenRouterVideo,
+	submitVideo,
+	synthesizeOpenAiSpeech,
+	synthesizeSpeech,
+	synthesizeXaiSpeech,
+	transcribeAudio,
+	transcribeOpenAI,
+};
+/**
  * Compatibility re-exports for catalog symbols that pi-ai historically exposed
  * from its own barrel prior to the `refactor(catalog)!: split model catalog
  * from pi-ai` change. Legacy extensions still import these from the pi-ai
@@ -152,10 +223,11 @@ export const getModels = getBundledModels;
 
 const ANTHROPIC_MESSAGES_API = {
 	// Loads the Anthropic transport on first invocation, not extension setup; passes the process's
-	// model-call guard as `streamSimple` does.
-	stream: (...args: Parameters<typeof streamAnthropic>) => guardModelCall(args[0], () => streamAnthropic(...args)),
+	// model-call guard and the legacy extension ticket's check, as `streamSimple` does.
+	stream: (model: Model<"anthropic-messages">, context: Context, options?: AnthropicOptions) =>
+		sendAnthropicStream(model, context, options, TICKET),
 	streamSimple: (model: Model<"anthropic-messages">, context: Context, options?: SimpleStreamOptions) =>
-		streamSimple(model, context, options),
+		sendStream(model, context, options, TICKET),
 };
 
 /**
@@ -181,7 +253,7 @@ export function streamSimpleOpenAIResponses(
 	context: Context,
 	options?: SimpleStreamOptions,
 ): AssistantMessageEventStream {
-	return streamSimple(model, context, options);
+	return sendStream(model, context, options, TICKET);
 }
 /**
  * Compatibility re-exports for runtime helpers that upstream

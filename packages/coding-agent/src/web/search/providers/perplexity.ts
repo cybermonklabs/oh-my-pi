@@ -17,12 +17,15 @@ import {
 	type Usage,
 	withOAuthAccess,
 } from "@oh-my-pi/pi-ai";
-import { guardModelCall } from "@oh-my-pi/pi-ai/model-call-guard";
-import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
-import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { Model, ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { $env, asRecord, readSseJson, tryParseJson } from "@oh-my-pi/pi-utils";
+import {
+	noConversation,
+	sendOpenAICompletionsStream,
+	sendOpenAIResponsesStream,
+	ticketedFetch,
+} from "../../../session/provider-send";
 import type { PerplexityRequest, PerplexitySearchResult } from "../../../web/search/types";
 import type { SearchCitation, SearchResponse, SearchSource } from "../types";
 import { SearchProviderError } from "../../../web/search/types";
@@ -39,6 +42,12 @@ import {
 import { classifyProviderHttpError, withHardTimeout } from "./utils";
 
 const PERPLEXITY_OAUTH_ASK_URL = "https://www.perplexity.ai/rest/sse/perplexity_ask";
+
+/** The API-key search request's tickets (Responses, Chat Completions): each carries the query, no conversation text. */
+const RESPONSES_TICKET = noConversation("web-search-perplexity-responses");
+const COMPLETIONS_TICKET = noConversation("web-search-perplexity-completions");
+/** The ask endpoint's search request ticket (cookies, OAuth, anonymous): it carries the query, no conversation text. */
+const ASK_TICKET = noConversation("web-search-perplexity-ask");
 
 const DEFAULT_MAX_TOKENS = 8192;
 const DEFAULT_TEMPERATURE = 0.2;
@@ -501,13 +510,15 @@ async function callPerplexityApi(
 		collectPerplexityMetadata(metadata, event.data);
 	};
 
-	// Direct provider calls (Perplexity's own wire options) pass the process's model-call guard here,
-	// as `stream`/`streamSimple` callers do there.
+	// Direct provider calls (Perplexity's own wire options) go through the send point, which passes the process's
+	// model-call guard and checks the request's ticket inside the `/pause` gate, as `stream`/`streamSimple` callers do.
 	let events: AssistantMessageEventStream;
 	if (config.useResponses) {
 		const model = buildPerplexityResponsesModel(request);
-		events = guardModelCall(model, () =>
-			streamOpenAIResponses(model, context, {
+		events = sendOpenAIResponsesStream(
+			model,
+			context,
+			{
 				apiKey: config.apiKey,
 				maxTokens: request.max_tokens ?? undefined,
 				temperature: request.temperature ?? undefined,
@@ -515,12 +526,15 @@ async function callPerplexityApi(
 				fetch: fetchImpl,
 				extraBody: buildPerplexityExtraBody(request),
 				onSseEvent,
-			}),
+			},
+			RESPONSES_TICKET,
 		);
 	} else {
 		const model = buildPerplexityCompletionsModel(request);
-		events = guardModelCall(model, () =>
-			streamOpenAICompletions(model, context, {
+		events = sendOpenAICompletionsStream(
+			model,
+			context,
+			{
 				apiKey: config.apiKey,
 				maxTokens: request.max_tokens ?? undefined,
 				temperature: request.temperature ?? undefined,
@@ -528,7 +542,8 @@ async function callPerplexityApi(
 				fetch: fetchImpl,
 				onPayload: payload => applyPerplexityExtraBody(payload, request),
 				onSseEvent,
-			}),
+			},
+			COMPLETIONS_TICKET,
 		);
 	}
 	const message = await drainAssistantStream(events);
@@ -741,12 +756,15 @@ async function callPerplexityAsk(
 	// HTTP response (#5315). Retry the transport exactly once; once we hold an
 	// HTTP response (handled below) the outcome — including non-2xx — is final and
 	// never retried, so a real 401/429 is never papered over by a second attempt.
+	// Each attempt goes out through the send point's fetch, which waits out `/pause` and checks the ticket in the step
+	// that sends.
+	const askFetch = ticketedFetch(ASK_TICKET, params.fetch);
 	let response: Response;
 	try {
-		response = await (params.fetch ?? fetch)(PERPLEXITY_OAUTH_ASK_URL, requestInit);
+		response = await askFetch(PERPLEXITY_OAUTH_ASK_URL, requestInit);
 	} catch (error) {
 		if (params.signal?.aborted) throw error;
-		response = await (params.fetch ?? fetch)(PERPLEXITY_OAUTH_ASK_URL, requestInit);
+		response = await askFetch(PERPLEXITY_OAUTH_ASK_URL, requestInit);
 	}
 
 	if (!response.ok) {
