@@ -440,6 +440,32 @@ export function tryWithGates<T>(targets: readonly GateTarget[], commit: (gates: 
 	return outcome.ran ? outcome.value : outcome.refusal;
 }
 
+/** Block this thread briefly: a module step that may run inside a caller's synchronous code never awaits. */
+export function pauseSync(ms: number): void {
+	Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/**
+ * `tryWithGates` for a short synchronous module step (a stage allocation): contention is retried synchronously, at
+ * most `attempts` times `delayMs` apart, then `busy`.
+ */
+export function tryWithGatesSync<T>(
+	targets: readonly GateTarget[],
+	commit: (gates: GateToken) => T,
+	attempts = 250,
+	delayMs = 2,
+): T | NsRefusal {
+	let last: NsRefusal | undefined;
+	for (let attempt = 0; attempt < attempts; attempt++) {
+		if (attempt > 0) pauseSync(delayMs);
+		const outcome = gateOutcome(targets, commit);
+		if (outcome.ran) return outcome.value;
+		if (outcome.refusal.kind !== "busy") return outcome.refusal;
+		last = outcome.refusal;
+	}
+	return last!;
+}
+
 /**
  * `tryWithGates`, retried outside the gate while the gate is busy, at most `attempts` times (default 250) with
  * `delayMs` between them (default 2), then the last `busy`. A refusal from `commit` itself is returned as is, never

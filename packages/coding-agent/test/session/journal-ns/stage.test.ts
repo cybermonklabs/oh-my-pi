@@ -1,0 +1,245 @@
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import {
+	createStage,
+	isRefusal,
+	JournalNsUsageError,
+	NS_DIR,
+	type NsRefusal,
+	proofOfBytes,
+	reapAbandonedStages,
+	releaseStage,
+	resolveDirectory,
+	resolveFamily,
+	type SealedStage,
+	type StageHandle,
+	sealStage,
+	sealStageSync,
+} from "../../../src/session/journal-ns";
+import { __setJournalNsHooksForTests } from "../../../src/session/journal-ns/hooks";
+import { stagePathOf } from "../../../src/session/journal-ns/stage";
+import { spawnNsChild, type TmpDomain, tmpDomain } from "../../helpers/journal-ns";
+
+function stageIn(dir: string): StageHandle {
+	const stage = createStage({ dir });
+	if (isRefusal(stage)) throw new Error(`no stage in ${dir}: ${JSON.stringify(stage)}`);
+	return stage;
+}
+
+function sealed(result: SealedStage | NsRefusal): SealedStage {
+	if (isRefusal(result)) throw new Error(`not sealed: ${JSON.stringify(result)}`);
+	return result;
+}
+
+function modeOf(file: string): number {
+	return fs.statSync(file).mode & 0o777;
+}
+
+/** Bytes that span several proof blocks. */
+function body(length: number): Uint8Array {
+	const bytes = new Uint8Array(length);
+	for (let index = 0; index < length; index++) bytes[index] = (index * 31 + 7) % 251;
+	return bytes;
+}
+
+/** A child that creates a stage in `dir`, prints its path and keeps it until a stdin line arrives. */
+const HOLD_STAGE = (dir: string) => `
+const stage = nsStage.createStage({ dir: ${JSON.stringify(dir)} });
+if (ns.isRefusal(stage)) { say(stage); process.exit(1); }
+fs.writeSync(stage.fd, "partial bytes");
+say(nsStage.stagePathOf(stage));
+await waitLine();
+nsStage.releaseStage(stage);`;
+
+describe("journal-ns private stages", () => {
+	let scratch: TmpDomain;
+
+	beforeEach(() => {
+		scratch = tmpDomain();
+	});
+
+	afterEach(() => {
+		__setJournalNsHooksForTests(undefined);
+		scratch.remove();
+	});
+
+	it("a stage is private, exclusive and never a writer target", () => {
+		const stage = stageIn(scratch.dir);
+		const file = stagePathOf(stage);
+		const stageRoot = path.join(scratch.dir, NS_DIR, "stage");
+		expect(path.dirname(path.dirname(file))).toBe(stageRoot);
+		expect(modeOf(path.dirname(file))).toBe(0o700);
+		expect(modeOf(file)).toBe(0o600);
+		// Neither the stage file nor its private directory resolves as a mutable family or container.
+		expect(resolveFamily(file, "mutate")).toEqual({ kind: "protected", path: file, entry: "ns-metadata" });
+		expect(resolveDirectory(path.dirname(file), "mutate")).toEqual({
+			kind: "protected",
+			path: path.dirname(file),
+			entry: "ns-metadata",
+		});
+		// A second stage gets its own private directory; the destination directory lists no stage name.
+		const other = stageIn(scratch.dir);
+		expect(path.dirname(stagePathOf(other))).not.toBe(path.dirname(file));
+		expect(fs.readdirSync(scratch.dir)).toEqual([NS_DIR]);
+		releaseStage(stage);
+		releaseStage(other);
+		expect(fs.readdirSync(stageRoot)).toEqual([]);
+	});
+
+	it("a stage collision never opens or removes the occupied name", () => {
+		const journal = path.join(scratch.dir, "live.jsonl");
+		fs.writeFileSync(journal, '{"type":"session","id":"live"}\n');
+		const before = fs.readFileSync(journal);
+		const stageRoot = path.join(scratch.dir, NS_DIR, "stage");
+		// The owner record's name, and then the private directory's name, already hold a link to the live journal.
+		const ownerName = path.join(stageRoot, "taken-owner.owner");
+		fs.linkSync(journal, ownerName);
+		const dirName = path.join(stageRoot, "taken-dir");
+		fs.mkdirSync(dirName);
+		fs.linkSync(journal, path.join(dirName, "data"));
+		const opened: { file: string; exclusive: boolean }[] = [];
+		const openSync = fs.openSync;
+		const spy = spyOn(fs, "openSync").mockImplementation(((file: fs.PathLike, ...rest: unknown[]) => {
+			const flags = rest[0];
+			const exclusive = typeof flags === "number" && (flags & fs.constants.O_EXCL) !== 0;
+			opened.push({ file: String(file), exclusive });
+			return Reflect.apply(openSync, fs, [file, ...rest]);
+		}) as typeof fs.openSync);
+		try {
+			__setJournalNsHooksForTests({ stageId: () => "taken-owner" });
+			expect(createStage({ dir: scratch.dir })).toEqual({ kind: "occupied", path: ownerName });
+			__setJournalNsHooksForTests({ stageId: () => "taken-dir" });
+			expect(createStage({ dir: scratch.dir })).toEqual({ kind: "occupied", path: dirName });
+		} finally {
+			spy.mockRestore();
+		}
+		// The only open of an occupied name was the exclusive creation that failed.
+		const occupied = [ownerName, path.join(dirName, "data"), journal];
+		expect(opened.filter(entry => occupied.includes(entry.file) && !entry.exclusive)).toEqual([]);
+		expect(fs.readFileSync(journal)).toEqual(before);
+		expect(fs.statSync(journal).nlink).toBe(3);
+		expect(fs.existsSync(ownerName)).toBe(true);
+		expect(fs.existsSync(path.join(dirName, "data"))).toBe(true);
+		// The owner record the second attempt created exclusively was its own, and it is gone.
+		expect(fs.existsSync(path.join(stageRoot, "taken-dir.owner"))).toBe(false);
+	});
+
+	it("releaseStage takes the handle, not a path", () => {
+		const stage = stageIn(scratch.dir);
+		const file = stagePathOf(stage);
+		expect(() => releaseStage(file as never)).toThrow(JournalNsUsageError);
+		expect(() => releaseStage({ ...stage })).toThrow(JournalNsUsageError);
+		expect(fs.existsSync(file)).toBe(true);
+		releaseStage(stage);
+		expect(fs.existsSync(path.dirname(file))).toBe(false);
+		expect(fs.existsSync(`${path.dirname(file)}.owner`)).toBe(false);
+		releaseStage(stage);
+	});
+
+	it("a killed owner's stage is reaped and a live owner's stage is kept", async () => {
+		const killed = spawnNsChild(HOLD_STAGE(scratch.dir));
+		const alive = spawnNsChild(HOLD_STAGE(scratch.dir));
+		const killedStage = (await killed.next()) as string;
+		const aliveStage = (await alive.next()) as string;
+		await killed.kill();
+		const report = await reapAbandonedStages(scratch.dir);
+		expect(report).toEqual({
+			reaped: [path.dirname(killedStage)],
+			kept: [{ path: path.dirname(aliveStage), reason: "its owner is alive" }],
+		});
+		expect(fs.existsSync(path.dirname(killedStage))).toBe(false);
+		expect(fs.existsSync(`${path.dirname(killedStage)}.owner`)).toBe(false);
+		expect(fs.readFileSync(aliveStage, "utf8")).toBe("partial bytes");
+		alive.send("release");
+		expect(await alive.finish()).toBe(0);
+	});
+
+	it("an old stage with an unknown owner is kept", async () => {
+		const stage = stageIn(scratch.dir);
+		const file = stagePathOf(stage);
+		const stageDir = path.dirname(file);
+		fs.unlinkSync(`${stageDir}.owner`);
+		const old = new Date(Date.now() - 365 * 24 * 3600 * 1000);
+		fs.utimesSync(file, old, old);
+		fs.utimesSync(stageDir, old, old);
+		const report = await reapAbandonedStages(scratch.dir);
+		expect(report).toEqual({
+			reaped: [],
+			kept: [{ path: stageDir, reason: "unknown owner: its owner lease record is missing" }],
+		});
+		expect(fs.existsSync(file)).toBe(true);
+		releaseStage(stage);
+	});
+
+	it("mkdir uses the requested mode and no chmod follows", () => {
+		const previous = process.umask(0o022);
+		const chmodSync = spyOn(fs, "chmodSync");
+		const chmod = spyOn(fs, "chmod");
+		const chmodAsync = spyOn(fs.promises, "chmod");
+		try {
+			const stage = stageIn(scratch.dir);
+			expect(modeOf(path.dirname(stagePathOf(stage)))).toBe(0o700);
+			expect(chmodSync).not.toHaveBeenCalled();
+			expect(chmod).not.toHaveBeenCalled();
+			expect(chmodAsync).not.toHaveBeenCalled();
+			releaseStage(stage);
+		} finally {
+			process.umask(previous);
+			chmodSync.mockRestore();
+			chmod.mockRestore();
+			chmodAsync.mockRestore();
+		}
+	});
+
+	it("sealStageSync returns the same proof as sealStage for the same bytes", async () => {
+		const bytes = body(200_000);
+		const viaAsync = stageIn(scratch.dir);
+		const viaSync = stageIn(scratch.dir);
+		fs.writeSync(viaAsync.fd, bytes);
+		fs.writeSync(viaSync.fd, bytes);
+		const asyncSeal = sealed(await sealStage(viaAsync));
+		const syncSeal = sealed(sealStageSync(viaSync));
+		expect(syncSeal.proof).toEqual(asyncSeal.proof);
+		expect(syncSeal.proof).toEqual(proofOfBytes(bytes));
+		expect(modeOf(stagePathOf(syncSeal))).toBe(0o400);
+		expect(modeOf(stagePathOf(asyncSeal))).toBe(0o400);
+		releaseStage(viaAsync);
+		releaseStage(viaSync);
+	});
+
+	it("sealStageSync reads its proof from the descriptor", () => {
+		const stage = stageIn(scratch.dir);
+		const head = Buffer.from('{"type":"session","id":"s"}\n');
+		fs.writeSync(stage.fd, head);
+		// Bytes another descriptor of the same stage file wrote after the caller's buffer are in the proof.
+		const tail = Buffer.from('{"type":"message"}\n');
+		const second = fs.openSync(stagePathOf(stage), "r+");
+		fs.writeSync(second, tail, 0, tail.length, head.length);
+		fs.closeSync(second);
+		const result = sealed(sealStageSync(stage));
+		expect(result.proof).toEqual(proofOfBytes(Buffer.concat([head, tail])));
+		releaseStage(stage);
+	});
+
+	it("sealStageSync never awaits", () => {
+		const stage = stageIn(scratch.dir);
+		fs.writeSync(stage.fd, body(300_000));
+		let turned = false;
+		// The timer is due before sealing starts (the spin below holds the thread past it): it can fire only if the
+		// event loop turns, so it stays unfired exactly when sealing completes inside this one synchronous call.
+		setTimeout(() => {
+			turned = true;
+		}, 0);
+		const spinUntil = Bun.nanoseconds() + 20_000_000;
+		while (Bun.nanoseconds() < spinUntil) {
+			// Spin barrier: block the event loop.
+		}
+		const result = sealStageSync(stage);
+		expect(turned).toBe(false);
+		expect(result).not.toBeInstanceOf(Promise);
+		expect(sealed(result).proof.length).toBe(300_000);
+		expect(modeOf(stagePathOf(stage))).toBe(0o400);
+		releaseStage(stage);
+	});
+});

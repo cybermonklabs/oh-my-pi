@@ -24,3 +24,12 @@ export {
 	probeSessionId,
 	reserveSessionId,
 } from "./reservation";
+export {
+	createStage,
+	reapAbandonedStages,
+	releaseStage,
+	type SealedStage,
+	type StageHandle,
+	sealStage,
+	sealStageSync,
+} from "./stage";

@@ -127,7 +127,10 @@ import * as nsNative from ${JSON.stringify(path.join(MODULE_DIR, "native.ts"))};
 import * as nsReservation from ${JSON.stringify(path.join(MODULE_DIR, "reservation.ts"))};
 import * as nsSlots from ${JSON.stringify(path.join(MODULE_DIR, "slots.ts"))};
 import * as nsAnchor from ${JSON.stringify(path.join(MODULE_DIR, "anchor.ts"))};
+import * as nsStage from ${JSON.stringify(path.join(MODULE_DIR, "stage.ts"))};
+import * as nsHooks from ${JSON.stringify(path.join(MODULE_DIR, "hooks.ts"))};
 void fs; void path; void ns; void nsDomain; void nsGates; void nsNative; void nsReservation; void nsSlots; void nsAnchor;
+void nsStage; void nsHooks;
 /** One JSON line on stdout. */
 const say = (value: unknown) => process.stdout.write(JSON.stringify(value) + "\\n");
 const stdinLines = (async function* () {
@@ -170,8 +173,8 @@ function writeChildScript(body: string): string {
 /**
  * Run `body` in a second process to completion and return the JSON values it printed with `say`. Synchronous, so a
  * gate body of this process can hold its gate while the child runs. The body sees `ns` (the public module),
- * `nsDomain`, `nsGates`, `nsNative`, `nsReservation`, `nsSlots`, `nsAnchor`, `fs`, `path`, `say`, `waitLine`
- * and `holdUntilFile`. An `env` value of `undefined` removes that variable from the child's environment.
+ * `nsDomain`, `nsGates`, `nsNative`, `nsReservation`, `nsSlots`, `nsAnchor`, `nsStage`, `nsHooks`, `fs`, `path`,
+ * `say`, `waitLine` and `holdUntilFile`. An `env` value of `undefined` removes that variable from the child's environment.
  */
 export function runNsChildSync(body: string, env: Record<string, string | undefined> = {}): unknown[] {
 	const file = writeChildScript(body);
@@ -202,7 +205,8 @@ export interface NsChild {
 	send(line: string): void;
 	/** Close stdin and wait for the exit code. */
 	finish(): Promise<number>;
-	kill(): void;
+	/** SIGKILL the child and wait until it is gone (its locks are released). */
+	kill(): Promise<number | null>;
 }
 
 export function spawnNsChild(body: string, env: Record<string, string | undefined> = {}): NsChild {
@@ -243,9 +247,11 @@ export function spawnNsChild(body: string, env: Record<string, string | undefine
 			cleanup();
 			return code;
 		},
-		kill() {
+		async kill() {
 			child.kill("SIGKILL");
+			await child.exited;
 			cleanup();
+			return child.exitCode;
 		},
 	};
 }

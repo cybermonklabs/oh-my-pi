@@ -31,6 +31,7 @@ import {
 	verifyLeaseRecord,
 } from "./domain";
 import { errorCode, ioRefusal, isRefusal, JournalNsUsageError, type NsRefusal } from "./errors";
+import { pauseSync } from "./gates";
 import { type FileIdentity, journalNsNative, type NsDirectoryHandle, type NsLeaseHandle } from "./native";
 
 export interface IdReservation {
@@ -68,11 +69,6 @@ function anchorLog(anchor: ReservationAnchor, identity: FileIdentity, registry: 
 	};
 }
 
-/** Block this thread briefly: a gate body never awaits, so neither does a caller that may run inside one. */
-function pause(ms: number): void {
-	Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-}
-
 /**
  * Run `body` under the anchor's own directory gate, whose route must still reach the directory the handle opened.
  * Contention is retried briefly, then `busy`.
@@ -89,7 +85,7 @@ function withAnchorGate<T>(anchor: ReservationAnchor, body: (identity: FileIdent
 	try {
 		let acquired = false;
 		for (let attempt = 0; attempt < ANCHOR_GATE_ATTEMPTS && !acquired; attempt++) {
-			if (attempt > 0) pause(ANCHOR_GATE_DELAY_MS);
+			if (attempt > 0) pauseSync(ANCHOR_GATE_DELAY_MS);
 			try {
 				acquired = handle.tryLockGate();
 			} catch (error) {

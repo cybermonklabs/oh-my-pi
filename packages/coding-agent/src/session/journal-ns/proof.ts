@@ -22,7 +22,7 @@ export const PROOF_BLOCK_BYTES = 65_536;
 const CHAIN_START = new Uint8Array(32);
 
 /** Hashes complete blocks into a chain and keeps the bytes after the last complete block. */
-class ProofBuilder {
+export class ProofBuilder {
 	#chain: Uint8Array;
 	#length: number;
 	readonly #pending = new Uint8Array(PROOF_BLOCK_BYTES);
@@ -46,6 +46,11 @@ class ProofBuilder {
 			}
 		}
 		this.#length += bytes.length;
+	}
+
+	/** A builder for a stream that starts empty. */
+	static start(): ProofBuilder {
+		return new ProofBuilder(CHAIN_START, 0);
 	}
 
 	finish(): ByteProof {
@@ -83,7 +88,8 @@ export function extendProof(prev: ByteProof, prevTailBytes: Uint8Array, appended
 	return builder.finish();
 }
 
-function readAt(fd: number, buffer: Uint8Array, length: number, position: number): Promise<number> {
+/** One positioned read, as a promise. */
+export function readAt(fd: number, buffer: Uint8Array, length: number, position: number): Promise<number> {
 	const { promise, resolve, reject } = Promise.withResolvers<number>();
 	fs.read(fd, buffer, 0, length, position, (error, bytesRead) => (error ? reject(error) : resolve(bytesRead)));
 	return promise;
@@ -102,6 +108,25 @@ export async function proofOfFile(fd: number, length: number): Promise<ByteProof
 		const got = await readAt(fd, buffer, want, position);
 		if (got === 0) {
 			throw Object.assign(new Error(`proofOfFile: the file ends at ${position} of ${length} bytes`), {
+				code: "ESHORTREAD",
+			});
+		}
+		builder.push(buffer.subarray(0, got));
+		position += got;
+	}
+	return builder.finish();
+}
+
+/** {@link proofOfFile} with synchronous positioned reads, for synchronous callers outside the gate. */
+export function proofOfFileSync(fd: number, length: number): ByteProof {
+	const builder = new ProofBuilder(CHAIN_START, 0);
+	const buffer = new Uint8Array(PROOF_BLOCK_BYTES);
+	let position = 0;
+	while (position < length) {
+		const want = Math.min(PROOF_BLOCK_BYTES, length - position);
+		const got = fs.readSync(fd, buffer, 0, want, position);
+		if (got === 0) {
+			throw Object.assign(new Error(`proofOfFileSync: the file ends at ${position} of ${length} bytes`), {
 				code: "ESHORTREAD",
 			});
 		}
