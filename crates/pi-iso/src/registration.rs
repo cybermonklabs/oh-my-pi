@@ -99,9 +99,11 @@ static RELEASED: Condvar = Condvar::new();
 static TOLD_FALLBACK: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
 /// Half-written registrations whose being left alone has been told.
 static TOLD_UNCLAIMED: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
-/// When a holder of this process last looked over the registrations of each
-/// common dir for half-written ones that no intent names.
-static LOOKED_UNCLAIMED: LazyLock<Mutex<HashMap<PathBuf, Instant>>> = LazyLock::new(Mutex::default);
+/// When a holder of this process next looks over the registrations of each
+/// common dir for half-written ones that no intent names: one
+/// [`UNCLAIMED_LOOK_INTERVAL`] after the last look.
+static UNCLAIMED_LOOK_DUE: LazyLock<Mutex<HashMap<PathBuf, Instant>>> =
+	LazyLock::new(Mutex::default);
 /// When this process started, as [`process_start`] reads it.
 static OWN_START: LazyLock<Option<u64>> = LazyLock::new(|| process_start(std::process::id()));
 
@@ -574,17 +576,14 @@ fn tell_unclaimed_registrations(common_dir: &Path) {
 		return;
 	}
 	{
-		let mut looked = LOOKED_UNCLAIMED
+		let mut due = UNCLAIMED_LOOK_DUE
 			.lock()
 			.unwrap_or_else(PoisonError::into_inner);
 		let now = Instant::now();
-		if looked
-			.get(common_dir)
-			.is_some_and(|at| now.duration_since(*at) < UNCLAIMED_LOOK_INTERVAL)
-		{
+		if due.get(common_dir).is_some_and(|at| now < *at) {
 			return;
 		}
-		looked.insert(common_dir.to_path_buf(), now);
+		due.insert(common_dir.to_path_buf(), now + UNCLAIMED_LOOK_INTERVAL);
 	}
 	let Ok(entries) = fs::read_dir(common_dir.join("worktrees")) else {
 		return;
@@ -1285,21 +1284,24 @@ mod tests {
 		let dir = scratch("look-again");
 		let (looked, first) = noticed(Arc::default(), || lock_worktree_registrations(&dir).map(drop));
 		let second = half_written(&dir, "second");
-		// As if the interval had passed since that look.
-		let past = Instant::now()
-			.checked_sub(UNCLAIMED_LOOK_INTERVAL)
-			.expect("a clock that runs longer than the interval");
-		LOOKED_UNCLAIMED
+		// As if the interval had passed since that look: the next look is due
+		// now.
+		UNCLAIMED_LOOK_DUE
 			.lock()
 			.unwrap()
-			.insert(fs::canonicalize(&dir).unwrap(), past);
+			.insert(fs::canonicalize(&dir).unwrap(), Instant::now());
 		let (again, notices) =
 			noticed(Arc::default(), || lock_worktree_registrations(&dir).map(drop));
 		assert!(looked.is_ok() && again.is_ok(), "{looked:?} {again:?}");
 		assert!(first.is_empty(), "{first:?}");
 		assert_eq!(notices.len(), 1, "{notices:?}");
+		// The lock names the registration under the common dir's canonical
+		// path, which can be spelled otherwise than the temp dir is:
+		// `\\?\C:\Users\runneradmin\...` for `C:\Users\RUNNER~1\...` on Windows,
+		// `/private/var/...` for `/var/...` on macOS.
+		let second = fs::canonicalize(second).unwrap();
 		assert!(
-			notices[0].contains(&format!("{}", second.display())),
+			notices[0].contains(&second.display().to_string()),
 			"{notices:?} names no {}",
 			second.display()
 		);
