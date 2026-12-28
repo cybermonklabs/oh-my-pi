@@ -6,6 +6,7 @@ import { WINDOW_ENTRY_PATCH_HOOKS } from "../../session/entry-patches";
 import type { FileEntry, SessionMessageEntry } from "../../session/session-entries";
 import { parseSessionEntries } from "../../session/session-loader";
 import { defaultSessionStorage, readSessionLinesFrom, type SessionStorage } from "../../session/session-storage";
+import type { SessionStorageReads } from "../../session/writer-lease";
 import { type AgentProgress } from "@oh-my-pi/pi-tui/tools/task";
 import {
 	type SubagentEventPayload,
@@ -84,7 +85,7 @@ function addPruned(set: Set<string>, value: string, maxSize: number): void {
 export async function readRpcSubagentTranscript(
 	sessionFile: string,
 	fromByte = 0,
-	storage: SessionStorage = defaultSessionStorage(),
+	storage: SessionStorageReads = defaultSessionStorage(),
 ): Promise<RpcSubagentMessagesResult> {
 	let startByte = Number.isFinite(fromByte) ? Math.max(0, Math.trunc(fromByte)) : 0;
 	let text: string;

@@ -8,6 +8,7 @@ import type {
 } from "../../src/session/indexed-session-storage";
 import type { SessionManager } from "../../src/session/session-manager";
 import type { SessionStorage } from "../../src/session/session-storage";
+import type { SessionStorageReads } from "../../src/session/writer-lease";
 
 export interface ResumeHostEvent {
 	event:
@@ -54,7 +55,7 @@ interface LoadScope {
 	held: boolean;
 }
 interface ReadScope {
-	storage: SessionStorage;
+	storage: SessionStorageReads;
 	file: string;
 	operation: Operation;
 	load?: LoadScope;
@@ -64,8 +65,8 @@ interface ReadScope {
 
 const loads = new AsyncLocalStorage<LoadScope>();
 const reads = new AsyncLocalStorage<ReadScope>();
-const managers = new WeakMap<SessionStorage, Map<string, WeakRef<SessionManager>>>();
-const pending = new WeakMap<SessionStorage, Map<string, Details[]>>();
+const managers = new WeakMap<SessionStorageReads, Map<string, WeakRef<SessionManager>>>();
+const pending = new WeakMap<SessionStorageReads, Map<string, Details[]>>();
 const installedManagers = new WeakMap<typeof SessionManager, () => void>();
 const installedStorage = new WeakMap<object, () => void>();
 const wrappedReads = new WeakSet<Function>();
@@ -157,7 +158,7 @@ export function bindResumeHostManager(manager: SessionManager, requestedFile?: s
 
 export function resumeHostOpen<T extends SessionManager>(
 	file: string,
-	storage: SessionStorage,
+	storage: SessionStorageReads,
 	open: () => Promise<T>,
 ): Promise<T> {
 	if (!enabled()) return open();
@@ -168,7 +169,7 @@ export function resumeHostOpen<T extends SessionManager>(
 	});
 }
 
-function startRead(storage: SessionStorage, file: string, operation: Operation, offset?: number): ReadScope {
+function startRead(storage: SessionStorageReads, file: string, operation: Operation, offset?: number): ReadScope {
 	const load = loads.getStore();
 	// Non-persisting clones have no public sessionFile; their real first prefix read supplies its source path.
 	if (load && load.file === undefined) load.file = file;
@@ -302,7 +303,7 @@ async function* observedChunks(
 }
 
 /** Wrap actual public storage calls, retaining their receiver, values, failures and lazy iterator close. */
-export function instrumentResumeHostStorage(storage: SessionStorage): () => void {
+export function instrumentResumeHostStorage(storage: SessionStorageReads): () => void {
 	if (!enabled()) return () => {};
 	const prior = installedStorage.get(storage);
 	if (prior) return prior;

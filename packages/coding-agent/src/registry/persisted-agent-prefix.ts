@@ -1,8 +1,9 @@
 import { readSessionTextFrom, SessionReadConflictError, type SessionStorage } from "../session/session-storage";
+import type { SessionStorageReads } from "../session/writer-lease";
 
 /** Feed one record at a time so the parser cannot run ahead of the visitor. */
 export async function* metadataPrefixChunks(
-	storage: SessionStorage,
+	storage: SessionStorageReads,
 	sessionFile: string,
 	maxBytes: number,
 ): AsyncGenerator<Uint8Array> {
@@ -27,7 +28,7 @@ export async function* metadataPrefixChunks(
  * the read fails, and the caller reads again.
  */
 export async function* metadataWindowChunks(
-	storage: SessionStorage,
+	storage: SessionStorageReads,
 	sessionFile: string,
 	windowBytes: number,
 ): AsyncGenerator<Uint8Array> {

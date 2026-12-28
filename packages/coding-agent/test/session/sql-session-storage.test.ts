@@ -11,7 +11,6 @@ import { describe, expect, it } from "bun:test";
 import { listAllSessions } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { SessionReadConflictError, SessionWriteConflictError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
-import { copyTranscriptTree } from "@oh-my-pi/pi-coding-agent/session/session-transcript-tree";
 import { pgOpening } from "@oh-my-pi/pi-coding-agent/session/sql-session-postgres-settings";
 import {
 	SqlSessionStorage,
@@ -21,6 +20,7 @@ import {
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
 import { readStoredParts, readStoredSession, readStoredSessions } from "../helpers/sql-session-storage";
+import { copyTreeUnderLease } from "./tree-under-lease";
 
 const MiB = 1024 * 1024;
 
@@ -687,7 +687,7 @@ describe("SqlSessionStorage (SQLite backend)", () => {
 		for (const line of lines) await writer.append(line);
 		await writer.close();
 
-		expect(await copyTranscriptTree(storage, "/sessions/p/source", "/sessions/p/copy")).toEqual([{ from, to }]);
+		expect(await copyTreeUnderLease(storage, "/sessions/p/source", "/sessions/p/copy")).toEqual([{ from, to }]);
 		const body = lines.join("");
 		expect(await readStoredSession(client, "omp_session_files", to)).toBe(body);
 		// Each append stores one part.

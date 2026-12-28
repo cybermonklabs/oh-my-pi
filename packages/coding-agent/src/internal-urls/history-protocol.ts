@@ -48,6 +48,7 @@ import {
 	type TranscriptDirectorySnapshot,
 	transcriptStorageKey,
 } from "../session/session-storage";
+import type { SessionStorageReads } from "../session/writer-lease";
 import type { SessionEntry } from "../session/session-entries";
 import historyPromptDoc from "../prompts/internal-urls/history.md" with { type: "text" };
 import { artifactsDirsFromRegistry, sessionFilesFromDisk } from "./registry-helpers";
@@ -66,10 +67,10 @@ import type {
  * so a short reuse window replaces a full rescan on every key; a storage's
  * ids never answer for another storage's caller.
  */
-const completionDiskIds = new WeakMap<SessionStorage, LRUCache<string, Promise<string[]>>>();
+const completionDiskIds = new WeakMap<SessionStorageReads, LRUCache<string, Promise<string[]>>>();
 
 /** The completion id cache for `storage`, created on first use. */
-function completionCacheFor(storage: SessionStorage): LRUCache<string, Promise<string[]>> {
+function completionCacheFor(storage: SessionStorageReads): LRUCache<string, Promise<string[]>> {
 	let cache = completionDiskIds.get(storage);
 	if (!cache) {
 		cache = new LRUCache<string, Promise<string[]>>({ max: 8, ttl: 2000 });
@@ -79,7 +80,7 @@ function completionCacheFor(storage: SessionStorage): LRUCache<string, Promise<s
 }
 
 function diskIdsForCompletion(
-	storage: SessionStorage,
+	storage: SessionStorageReads,
 	preferredArtifactDir?: string,
 	onlyPreferred = false,
 ): Promise<string[]> {
@@ -110,7 +111,7 @@ const callerDiskByRegistry = new WeakMap<AgentRegistryApi, LRUCache<string, Call
 async function callerDiskFiles(
 	registry: AgentRegistryApi,
 	artifactDir: string,
-	storage: SessionStorage,
+	storage: SessionStorageReads,
 ): Promise<Map<string, string>> {
 	const storageKey = transcriptStorageKey(storage);
 	const entry = callerDiskByRegistry.get(registry)?.get(artifactDir);
@@ -141,7 +142,7 @@ interface HistoryScope {
 	/** Restrict fallback scans to the caller's artifact tree. */
 	onlyPreferred?: boolean;
 	/** Storage holding the caller's transcript tree ({@link ResolveContext.storage}). */
-	storage: SessionStorage;
+	storage: SessionStorageReads;
 }
 
 interface DiskTranscript {
@@ -590,7 +591,11 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		};
 	}
 
-	async #renderDiskTranscript(url: string, match: DiskTranscript, storage: SessionStorage): Promise<InternalResource> {
+	async #renderDiskTranscript(
+		url: string,
+		match: DiskTranscript,
+		storage: SessionStorageReads,
+	): Promise<InternalResource> {
 		const messages = await loadSessionMessagesReadOnly(match.file, storage);
 		const content = formatSessionHistoryMarkdown(messages, { title: `${match.id} (on disk)` });
 		return {
@@ -606,7 +611,7 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 	/** On-disk `<id>.jsonl` for `agentId`: exact id wins, else the last case-insensitive match. */
 	async #findOnDisk(
 		agentId: string,
-		storage: SessionStorage,
+		storage: SessionStorageReads,
 		preferredArtifactDir?: string,
 		onlyPreferred = false,
 	): Promise<DiskTranscript | undefined> {

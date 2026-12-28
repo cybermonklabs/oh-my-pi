@@ -1220,10 +1220,15 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			 */
 			async function setUp(
 				db: LeaseDb,
-				options: { replace: boolean; onReplaced?: (replacementId: string, file: string) => Promise<void> },
+				options: {
+					replace: boolean;
+					onReplaced?: (replacementId: string, file: string) => Promise<void>;
+					/** The replacement's claim is taken over by another holder before the store returns it. */
+					loseReplacement?: boolean;
+				},
 			) {
-				const { replace, onReplaced } = options;
-				const base = await db.open({ lease: STILL });
+				const { replace, onReplaced, loseReplacement } = options;
+				const base = await db.open({ lease: loseReplacement ? HEARTBEAT : STILL });
 				const probedId = Bun.randomUUIDv7();
 				const replacementId = Bun.randomUUIDv7();
 				const file = path.join(db.dir.path(), "sessions", "-project-", "shared.jsonl");
@@ -1253,6 +1258,12 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 								await writer.drain();
 								await target.refresh({ paths: [file] });
 								await onReplaced?.(replacementId, file);
+							}
+							if (loseReplacement && release && sessionId === replacementId && sessionPath === file) {
+								await db.sql(`UPDATE ${db.leaseTable} SET holder = 'review-successor' WHERE session_id = @1`, [
+									replacementId,
+								]);
+								await until(() => target.sessionClaimLost?.(replacementId) === true, 10_000);
 							}
 							return release;
 						};
@@ -1335,6 +1346,27 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 						leaseRows: (await db.leases(fx.probedId)).length,
 					}).toEqual({ id: fx.probedId, held: true, asked: 1, leaseRows: 1 });
 					await fx.manager.close();
+				}, 60_000);
+
+				it(`refuses a replacement whose claim the store lost before adoption, ${how}: keeps the session it had with its claim`, async () => {
+					// If this regresses, a claim of the replacement that another holder took over while the store
+					// answered it lets the switch through: the manager adopts a session it holds no lease of and gives
+					// up the session it had.
+					await using db = await openLeaseDb(adapter, url ?? "");
+					const fx = await setUp(db, { replace: true, loseReplacement: true });
+					try {
+						const outcome = await switchTo(fx.manager, fx.file).then(
+							() => "adopted",
+							() => "refused",
+						);
+						expect({
+							outcome,
+							id: fx.manager.getSessionId(),
+							leftHeld: fx.manager.holdsRequestCaptureLease(fx.left.id),
+						}).toEqual({ outcome: "refused", id: fx.left.id, leftHeld: true });
+					} finally {
+						await fx.manager.close();
+					}
 				}, 60_000);
 
 				it(`adopts a free replacement under the claim it took on the replacement's own id, asked once, ${how}`, async () => {

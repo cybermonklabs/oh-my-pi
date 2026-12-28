@@ -26,8 +26,32 @@
 		"typescript/no-non-null-assertion": "off",
 		"typescript/no-this-alias": "off",
 		"eslint/no-unmodified-loop-condition": "off",
-		"eslint/no-unused-expressions": "off"
+		"eslint/no-unused-expressions": "off",
+		"eslint/no-restricted-imports": [
+			"error",
+			{
+				"patterns": [
+					{
+						"group": [
+							"**/journal-raw-writes",
+							"**/journal-raw-writes.ts",
+							"./journal-raw-writes",
+							"./journal-raw-writes.ts"
+						],
+						"message": "The raw session journal writes are private to src/session/writer-lease.ts: write a journal through its journalWrite() under a WriterLease."
+					}
+				]
+			}
+		]
 	},
+	"overrides": [
+		{
+			"files": ["**/src/session/writer-lease.ts"],
+			"rules": {
+				"eslint/no-restricted-imports": "off"
+			}
+		}
+	],
 	"ignorePatterns": [
 		"**/vendor/**",
 		"**/node_modules/**",

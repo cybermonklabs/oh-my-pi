@@ -41,6 +41,7 @@ import {
 	setDefaultSessionStorage,
 	storeUnavailable,
 } from "./session-storage";
+import type { SessionStorageReads } from "./writer-lease";
 import { eexist, enoent, enotdir } from "./session-storage-errors";
 import { localBlob, SESSION_LEASE_HEARTBEAT_MS, SqlSessionStorage } from "./sql-session-storage";
 import { cfgSessionSqlDsnFile, cfgSessionStorage } from "./storage-settings";
@@ -188,6 +189,8 @@ const OPTIONAL_STORAGE_METHODS = {
 	claimSession: true,
 	acquireSessionClaim: true,
 	sessionClaimLost: true,
+	sessionClaimAnswered: true,
+	confirmSessionClaim: true,
 	sessionClaimHolder: true,
 	retargetWriterClaim: true,
 	releaseHeldClaims: true,
@@ -410,7 +413,7 @@ export class SessionStorageUnsupportedError extends Error {
  * `session.storage: sql` a session is a row; a feature built on the files
  * would otherwise see none of them and report or act on a wrong picture.
  */
-export function assertSessionsOnDisk(storage: SessionStorage, feature: string, reason: string): void {
+export function assertSessionsOnDisk(storage: SessionStorageReads, feature: string, reason: string): void {
 	if (storage instanceof FileSessionStorage) return;
 	throw new SessionStorageUnsupportedError(
 		`${feature} is unavailable with ${SESSION_STORAGE_SETTING}: sql: ${reason}`,

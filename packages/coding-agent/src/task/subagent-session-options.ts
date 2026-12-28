@@ -32,6 +32,7 @@ import { cfgWorkspaceAdditionalDirectories } from "../session/context-settings";
 import type { SessionEntry } from "../session/session-entries";
 import type { SessionManager } from "../session/session-manager";
 import type { SessionStorage } from "../session/session-storage";
+import type { SessionStoreInput } from "../session/writer-lease";
 import type { EventBus } from "../utils/event-bus";
 import {
 	attachIrcWakeTurnMonitor,
@@ -340,7 +341,7 @@ export interface SubagentBuildInput {
 	live: SubagentLiveInputs;
 	sessionManager: SessionManager;
 	/** The transcript store used to resolve the root for the parked count. Live peer rows use registry visibility. */
-	storage: SessionStorage | undefined;
+	storage: SessionStoreInput | undefined;
 	model: SubagentBuildModel;
 	/** The model `spec.prewalk.target` names; without it the build arms no prewalk. */
 	prewalkTarget?: Model;
@@ -368,7 +369,7 @@ type SubagentBaseOptions = Omit<
 interface SubagentBuildProgress {
 	/** The session it built, from `createAgentSession` on: the holder of the journal's claim once it exists. */
 	session?: AgentSession;
-	/** The undo {@link SessionManager.claimForWriting} returned for a revive: gives the claim back and clears the
+	/** The undo {@link SessionManager.startAgentLoop} returned for a revive: gives the claim back and clears the
 	 * writer flag, so a bare `close()` (which does not seal) does not leave the manager vouching for the journal. */
 	releaseClaim?: () => void;
 	/** Set when the build returns that session to its caller, which from then owns the claim. */
@@ -463,14 +464,14 @@ async function buildSubagentSessionSteps(
 			// cannot be taken is refused now, with nothing written, instead of the rewrite finding the session owned
 			// elsewhere, diverting it to a sibling journal, and the build starting the agent under a new id while the
 			// journal the revive abandoned stays open for a second process. `createAgentSession` adopts this claim
-			// (its own `claimForWriting` is then a no-op), and `buildSubagentSession` gives it back for a build that
+			// (its own agent-loop start is then a no-op), and `buildSubagentSession` gives it back for a build that
 			// fails at any step from here on.
 			//
-			// The claim is first taken as an open's is (`claimOpenedSession`), which waits for the store's answer: a
-			// SQL store's claim statement runs in the background of a plain claim, so only the answer shows a statement
-			// that failed (a read-only database, a lease row the database refuses), and that claim holds no lease.
-			await sessionManager.claimOpenedSession();
-			progress.releaseClaim = sessionManager.claimForWriting();
+			// The revive's loop starts under the journal's writer lease, which only a claim the store confirmed gives
+			// (`confirmWriterLease`, which claims as an open does and waits for the store's answer): a SQL store's
+			// claim statement runs in the background of a plain claim, so only the answer shows a statement that
+			// failed (a read-only database, a lease row the database refuses), and that claim gives no lease.
+			progress.releaseClaim = sessionManager.startAgentLoop(await sessionManager.confirmWriterLease());
 		}
 		// A revive of a record that holds a spawn spec (the warm revive too) writes its file header's workspace roots
 		// once, before the build, as the roots the build uses: the policy's (at a cold revive, the live parent's, or the
@@ -1021,7 +1022,7 @@ function pruneIrcRenders(ircRenders: Map<string, IrcPeerRosterData>, held: reado
 async function resolveSubagentIrcRoot(
 	inputs: SubagentPromptInputs,
 	sessionManager: SessionManager,
-	storage: SessionStorage | undefined,
+	storage: SessionStoreInput | undefined,
 ): Promise<void> {
 	if (!inputs.ircEnabled) return;
 	const registry = AgentRegistry.global();

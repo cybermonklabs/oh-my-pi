@@ -151,44 +151,6 @@ export function writeFileAtomicallySync(filePath: string, content: string, mode:
 }
 
 /**
- * Move a live file across devices without exposing a partial destination.
- * The source remains authoritative while the copy is staged. Publication and
- * source removal are synchronous so in-process writers cannot land between them.
- */
-export async function moveFileAcrossDevices(source: string, destination: string): Promise<void> {
-	const staging = `${destination}.${process.pid}.${crypto.randomUUID()}.move`;
-	try {
-		for (;;) {
-			const before = fs.statSync(source, { bigint: true });
-			await fs.promises.copyFile(source, staging);
-			const after = fs.statSync(source, { bigint: true });
-			if (before.ino !== after.ino || before.size !== after.size || before.mtimeNs !== after.mtimeNs) continue;
-			// Flush the completed copy before making it discoverable. Neither the
-			// temporary copy nor an existing destination is ever a live write target.
-			const fd = fs.openSync(staging, "r+");
-			try {
-				fs.fsyncSync(fd);
-			} finally {
-				fs.closeSync(fd);
-			}
-			fs.linkSync(staging, destination);
-			try {
-				fs.unlinkSync(source);
-			} catch (error) {
-				fs.unlinkSync(destination);
-				throw error;
-			}
-			return;
-		}
-	} finally {
-		await fs.promises.unlink(staging).catch(error => {
-			if (!isEnoent(error))
-				logger.warn("Failed to remove staged move copy", { staging, error: toError(error).message });
-		});
-	}
-}
-
-/**
  * Move a finished file across devices, replacing a same-named destination. The copy is staged beside the destination
  * and published in one rename, so a failure before publication leaves the destination as it was. Once published, a
  * source that cannot be removed is logged rather than failing the move.

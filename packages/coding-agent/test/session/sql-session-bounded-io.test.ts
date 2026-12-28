@@ -27,7 +27,6 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { FileSessionStorage, SessionWriteConflictError } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import * as sessionStorageConfig from "@oh-my-pi/pi-coding-agent/session/session-storage-config";
 import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
-import { copyTranscriptTree } from "@oh-my-pi/pi-coding-agent/session/session-transcript-tree";
 import {
 	SqlSessionStorage,
 	type SqlSessionStorageAdapter,
@@ -38,6 +37,7 @@ import { getBlobsDir, TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
 import { Longest, recordClient, recordStorage } from "../helpers/longest-value";
 import { dropSessionStoreTables, readOnlyDefault, readStoredSession } from "../helpers/sql-session-storage";
+import { copyTreeUnderLease } from "./tree-under-lease";
 
 type SqlClient = InstanceType<typeof SQL>;
 
@@ -332,7 +332,7 @@ for (const { adapter, url } of BACKENDS) {
 				const longest = new Longest();
 				const storage = recordStorage(await db.open(recordClient(db.client, longest)), longest);
 				const copyDir = "/sessions/p/long-copy";
-				const copied = await copyTranscriptTree(storage, artifactsDir, copyDir);
+				const copied = await copyTreeUnderLease(storage, artifactsDir, copyDir);
 				expectBounded(longest);
 				const copy = `${copyDir}/Child.jsonl`;
 				expect(copied).toEqual([{ from: readPath, to: copy }]);

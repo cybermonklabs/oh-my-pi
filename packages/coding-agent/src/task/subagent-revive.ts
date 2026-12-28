@@ -27,6 +27,7 @@ import { maskStoredData } from "../session/session-entry-mask";
 import { sessionFactsReducer } from "../session/open-facts";
 import { extractSessionInit, type PersistedSessionInit, SessionManager } from "../session/session-manager";
 import type { SessionStorage } from "../session/session-storage";
+import type { SessionStoreInput } from "../session/writer-lease";
 import type { PerCallModelGrants } from "./model-approval";
 import { type SpawnSpecSettings, spawnSpecSettings, type SubagentSpawnSpec } from "./spawn-spec";
 import {
@@ -107,7 +108,7 @@ export interface WarmReviveCache {
  */
 export interface WarmReviveState {
 	/** Store the transcript lives in; the revive reopens it there. */
-	readonly storage: SessionStorage;
+	readonly storage: SessionStoreInput;
 	/**
 	 * The spawner's live inputs a revive takes as they are, one frozen object that every parked child of one parent
 	 * taking the same inputs shares ({@link sharedLiveInputsOf}). It holds no per-call worker's approval, which each
@@ -206,7 +207,7 @@ function sharedLiveInputsOf(live: WarmReviveState["live"]): WarmReviveState["liv
 export function warmReviveState(
 	spec: SubagentSpawnSpec,
 	sessionManager: SessionManager,
-	storage: SessionStorage,
+	storage: SessionStoreInput,
 	live: SubagentLiveInputs,
 	perCallGrants: PerCallModelGrants | undefined,
 	cache: WarmReviveCache,
@@ -273,7 +274,7 @@ export function trackWarmReviveCache(
 export async function reopenParkedSubagent(
 	id: string,
 	sessionFile: string,
-	storage: SessionStorage | undefined,
+	storage: SessionStoreInput | undefined,
 ): Promise<SessionManager> {
 	const reopened = await SessionManager.open(sessionFile, undefined, storage, {
 		suppressBreadcrumb: true,

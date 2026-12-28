@@ -59,6 +59,7 @@ import {
 	SESSION_HEADER_READ_LIMIT,
 	type SessionStorage,
 } from "./session-storage";
+import type { SessionStorageReads } from "./writer-lease";
 import { enotdir } from "./session-storage-errors";
 import {
 	overlayTitleSlotContent,
@@ -175,7 +176,7 @@ export interface VisitEntriesFromFileStreamOptions {
 	 * read whole and fed through the same parser. Defaults to the configured
 	 * storage, which is what a resumed session's own transcripts live in.
 	 */
-	storage?: SessionStorage;
+	storage?: SessionStorageReads;
 	/**
 	 * The transcript's bytes, read instead of `filePath`: a decompressed archive, or a storage's chunked read, such
 	 * as a stored read ({@link SessionStorage.readChunks} with the `"stored"` view) whose start record gives the title.
@@ -193,7 +194,7 @@ export interface LoadSessionOptions {
 	 */
 	digest?: boolean;
 	/** Storage holding the transcript; defaults to the configured storage. */
-	storage?: SessionStorage;
+	storage?: SessionStorageReads;
 	/**
 	 * Read the transcript's bytes afresh by its key, with reads that bring the storage's view of the path up to date
 	 * from the same read (`readTextRefreshing`, `readChunksRefreshing`): only for a storage that
@@ -206,7 +207,7 @@ export interface LoadSessionOptions {
  * Whether `storage` reads a path afresh with its bytes, bringing its view of the path up to date from the same read
  * ({@link LoadSessionOptions.refresh}): a key-indexed store whose reads give the size and time with the bytes.
  */
-export function readsRefreshing(storage: SessionStorage): boolean {
+export function readsRefreshing(storage: SessionStorageReads): boolean {
 	return storage.readTextRefreshing !== undefined && storage.readChunksRefreshing !== undefined;
 }
 
@@ -326,7 +327,7 @@ export const HEADER_INCOMPLETE = Symbol("header-incomplete");
  */
 export async function readSessionHeaderId(
 	filePath: string,
-	storage: SessionStorage = defaultSessionStorage(),
+	storage: SessionStorageReads = defaultSessionStorage(),
 ): Promise<string | undefined> {
 	try {
 		if (!(storage instanceof FileSessionStorage)) {
@@ -419,7 +420,7 @@ export const SESSION_TAIL_WINDOW_GROWTH = 4;
  * memory storage), the path is no archived `.jsonl.gz` copy, and the first suffix window starts no earlier than half
  * the session.
  */
-export function canReadSessionTail(storage: SessionStorage, filePath: string, size: number): boolean {
+export function canReadSessionTail(storage: SessionStorageReads, filePath: string, size: number): boolean {
 	return (
 		storage.readChunks !== undefined &&
 		storage.readBytesRange !== undefined &&
@@ -446,7 +447,7 @@ export type MarkedRecords = "streamed" | "skipped";
  * load reads. Its suffix windows cannot tell where the full load's inputs start, so they count every marked line
  * malformed ({@link visitSessionSuffix}) and the session is read whole.
  */
-export function fullLoadMarkedRecords(storage: SessionStorage, filePath: string, size: number): MarkedRecords {
+export function fullLoadMarkedRecords(storage: SessionStorageReads, filePath: string, size: number): MarkedRecords {
 	return shouldStreamEntries(storage, filePath, size) ? "streamed" : "skipped";
 }
 
@@ -475,7 +476,7 @@ export interface SessionHead {
  */
 export async function readSessionHead(
 	filePath: string,
-	storage: SessionStorage,
+	storage: SessionStorageReads,
 	size: number,
 ): Promise<SessionHead | undefined> {
 	const [prefix, , title] = await readAdoptionSlices(storage, filePath, SESSION_HEADER_PROBE_BYTES, 0, size);
@@ -547,7 +548,7 @@ export interface SessionSuffixVisit {
  */
 export async function visitSessionSuffix(
 	filePath: string,
-	storage: SessionStorage,
+	storage: SessionStorageReads,
 	from: number,
 	visit: (entry: FileEntry, offset: number) => void,
 ): Promise<SessionSuffixVisit> {
@@ -606,7 +607,7 @@ export async function visitSessionSuffix(
  * because the display prefix cannot distinguish a BOM before that line from no BOM.
  */
 export async function readAdoptionSlices(
-	storage: SessionStorage,
+	storage: SessionStorageReads,
 	filePath: string,
 	prefixBytes: number,
 	suffixBytes: number,
@@ -646,7 +647,7 @@ export interface SessionHeaderAdoption {
  */
 export async function sessionHeaderAdoption(
 	filePath: string,
-	storage: SessionStorage,
+	storage: SessionStorageReads,
 	size: number,
 	head: string,
 	headBytes: number,
@@ -670,7 +671,7 @@ export async function sessionHeaderAdoption(
 /** The header {@link sessionHeaderAdoption} adopts, without its title slot. */
 export async function adoptedSessionHeader(
 	filePath: string,
-	storage: SessionStorage,
+	storage: SessionStorageReads,
 	size: number,
 	head: string,
 	headBytes: number,
@@ -692,7 +693,7 @@ export async function adoptedSessionHeader(
 function firstLoadedRecord(
 	head: string,
 	streamed: boolean,
-	storage: SessionStorage,
+	storage: SessionStorageReads,
 	final: boolean,
 ): { entry: FileEntry | typeof HEADER_INCOMPLETE; titleSlot: SessionTitleUpdate | undefined } {
 	if (!streamed) {
@@ -718,7 +719,10 @@ function firstLoadedRecord(
  * it has `readChunks`, and otherwise its whole text as one chunk.
  * A missing transcript raises ENOENT.
  */
-export async function* transcriptByteChunks(filePath: string, storage: SessionStorage): AsyncGenerator<Uint8Array> {
+export async function* transcriptByteChunks(
+	filePath: string,
+	storage: SessionStorageReads,
+): AsyncGenerator<Uint8Array> {
 	if (storage.readChunks) {
 		yield* storage.readChunks(filePath);
 		return;
@@ -740,7 +744,7 @@ export async function* transcriptByteChunks(filePath: string, storage: SessionSt
  */
 export async function* storedTranscriptChunks(
 	filePath: string,
-	storage: SessionStorage,
+	storage: SessionStorageReads,
 	maxBytes?: number,
 ): AsyncGenerator<SessionStorageChunk> {
 	if (storage.readChunks) {
@@ -1230,7 +1234,7 @@ export function parseSessionEntries(content: string): FileEntry[] {
  * The streaming path reads raw bytes straight off the file, so an archived
  * (gzipped) transcript always takes the whole-text path, which inflates it.
  */
-function shouldStreamEntries(storage: SessionStorage, filePath: string, size: number): boolean {
+function shouldStreamEntries(storage: SessionStorageReads, filePath: string, size: number): boolean {
 	return storage.readChunks !== undefined && size >= STREAM_LOAD_THRESHOLD_BYTES && !isArchivedSessionPath(filePath);
 }
 
@@ -1240,7 +1244,7 @@ function shouldStreamEntries(storage: SessionStorage, filePath: string, size: nu
  * {@link SessionStorage.isLoaded} before the synchronous stat, so a path the store has not loaded gets no
  * synchronous call, which the store would refuse with `SessionIndexScopeError`. Any other error is thrown.
  */
-function refreshingViewSize(storage: SessionStorage, filePath: string): number | undefined {
+function refreshingViewSize(storage: SessionStorageReads, filePath: string): number | undefined {
 	if (storage.isLoaded?.(filePath) === false) return undefined;
 	try {
 		return storage.statSync(filePath).size;
@@ -1266,12 +1270,12 @@ function refreshingViewSize(storage: SessionStorage, filePath: string): number |
  * is hashed again from its start through {@link retryRacedRead}, never as one
  * whole-text read.
  */
-export async function sessionContentDigest(filePath: string, storage: SessionStorage): Promise<string> {
+export async function sessionContentDigest(filePath: string, storage: SessionStorageReads): Promise<string> {
 	return retryRacedRead(() => hashTranscriptPass(filePath, storage));
 }
 
 /** One read of {@link sessionContentDigest}, from the transcript's start. */
-async function hashTranscriptPass(filePath: string, storage: SessionStorage): Promise<string> {
+async function hashTranscriptPass(filePath: string, storage: SessionStorageReads): Promise<string> {
 	const hasher = new Bun.CryptoHasher(SNAPSHOT_DIGEST_ALGORITHM);
 	if (isArchivedSessionPath(filePath)) {
 		// An archived (gzipped) transcript loads through `readText`, which inflates it.
@@ -1357,12 +1361,12 @@ export class SessionSnapshotHasher {
  * is read again from its start through {@link retryRacedRead}, never as one
  * whole-text read.
  */
-export async function sessionSnapshotFingerprint(filePath: string, storage: SessionStorage): Promise<string> {
+export async function sessionSnapshotFingerprint(filePath: string, storage: SessionStorageReads): Promise<string> {
 	return retryRacedRead(() => fingerprintTranscriptPass(filePath, storage));
 }
 
 /** One read of {@link sessionSnapshotFingerprint}, from the transcript's start. */
-async function fingerprintTranscriptPass(filePath: string, storage: SessionStorage): Promise<string> {
+async function fingerprintTranscriptPass(filePath: string, storage: SessionStorageReads): Promise<string> {
 	if (isArchivedSessionPath(filePath)) {
 		// An archived (gzipped) transcript loads through `readText`, which inflates it; it keeps no title beside it.
 		const hex = await hashTranscriptPass(filePath, storage);
@@ -1402,7 +1406,7 @@ function loadSessionText(
 
 async function loadWithKnownSize(
 	filePath: string,
-	storage: SessionStorage,
+	storage: SessionStorageReads,
 	size: number,
 	options?: LoadSessionOptions,
 ): Promise<{ loaded: SessionLoadResult; sourceSize: number }> {
@@ -1467,7 +1471,7 @@ export async function hasFileAsPathComponent(filePath: string): Promise<boolean>
  */
 export async function loadSessionFile(
 	filePath: string,
-	storage: SessionStorage = defaultSessionStorage(),
+	storage: SessionStorageReads = defaultSessionStorage(),
 	options: LoadSessionOptions = {},
 ): Promise<SessionLoadResult> {
 	try {
@@ -1492,7 +1496,11 @@ export async function loadSessionFile(
  * through a regular file; restore ENOTDIR so that path error is never masked
  * as a missing session.
  */
-async function restorePathComponentError(caught: unknown, filePath: string, storage: SessionStorage): Promise<unknown> {
+async function restorePathComponentError(
+	caught: unknown,
+	filePath: string,
+	storage: SessionStorageReads,
+): Promise<unknown> {
 	return isEnoent(caught) &&
 		process.platform === "win32" &&
 		storage instanceof FileSessionStorage &&
@@ -1519,7 +1527,7 @@ export interface SessionFileVisit {
 async function missingSessionVisit(
 	caught: unknown,
 	filePath: string,
-	storage: SessionStorage,
+	storage: SessionStorageReads,
 	options: LoadSessionOptions,
 ): Promise<SessionFileVisit> {
 	const err = await restorePathComponentError(caught, filePath, storage);
@@ -1555,7 +1563,7 @@ export function visitLoadedSession(
  */
 export async function visitSessionFile(
 	filePath: string,
-	storage: SessionStorage,
+	storage: SessionStorageReads,
 	visit: (entry: FileEntry) => void | boolean,
 	options: LoadSessionOptions = {},
 ): Promise<SessionFileVisit> {
@@ -1668,7 +1676,7 @@ export async function visitSessionFile(
  */
 export async function probeSessionFile(
 	filePath: string,
-	storage: SessionStorage,
+	storage: SessionStorageReads,
 	options: LoadSessionOptions & { tail?: boolean } = {},
 ): Promise<SessionHeaderAdoption & { loaded: SessionLoadResult | undefined; head?: SessionHead }> {
 	let streamed = false;
@@ -1756,7 +1764,7 @@ export async function probeSessionFile(
  */
 export async function loadEntriesFromFile(
 	filePath: string,
-	storage: SessionStorage = defaultSessionStorage(),
+	storage: SessionStorageReads = defaultSessionStorage(),
 	options?: { throwIfMissing?: boolean },
 ): Promise<FileEntry[]> {
 	return (await loadSessionFile(filePath, storage, options)).entries;
@@ -1769,7 +1777,7 @@ export async function loadEntriesFromFile(
 export async function visitEntriesFromFile(
 	filePath: string,
 	visit: (entry: FileEntry) => void | boolean,
-	storage: SessionStorage = defaultSessionStorage(),
+	storage: SessionStorageReads = defaultSessionStorage(),
 ): Promise<void> {
 	await visitSessionFile(filePath, storage, visit, { throwIfMissing: true });
 }
@@ -2209,7 +2217,7 @@ export function resolveBlobRefsInEntriesSync(
  */
 export async function loadSessionMessagesReadOnly(
 	filePath: string,
-	storage: SessionStorage = defaultSessionStorage(),
+	storage: SessionStorageReads = defaultSessionStorage(),
 ): Promise<AgentMessage[]> {
 	const entries = await loadEntriesFromFile(filePath, storage);
 	if (entries.length === 0) return [];

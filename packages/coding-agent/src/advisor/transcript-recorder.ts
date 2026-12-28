@@ -6,6 +6,7 @@ import type { StoreMaskingBinding } from "../secrets/session-store-mask";
 import { visitEntriesFromFileStream } from "../session/session-loader";
 import { SessionManager } from "../session/session-manager";
 import { defaultSessionStorage, retryRacedRead, type SessionStorage } from "../session/session-storage";
+import type { SessionStorageReads, SessionStoreInput } from "../session/writer-lease";
 import { fingerprintMessage } from "./message-fingerprint";
 
 /**
@@ -59,7 +60,7 @@ export interface LoadAdvisorTranscriptCostsOptions {
 	 * {@link AdvisorTranscriptRecorder}s write them. Omitted: the default
 	 * session storage.
 	 */
-	storage?: SessionStorage;
+	storage?: SessionStorageReads;
 	/**
 	 * `false`: list the transcripts from the storage's index as it stands, loading the
 	 * session's own subdirectory only when the storage has not loaded it. Default `true`:
@@ -243,7 +244,7 @@ export class AdvisorTranscriptRecorder {
 	/** Target file {@link #replayWindow} belongs to; a switch starts a fresh window. */
 	#windowFile: string | undefined;
 	/** Storage the transcript is written to; `undefined` opens it in the default session storage. */
-	readonly #storage: SessionStorage | undefined;
+	readonly #storage: SessionStoreInput | undefined;
 	/** Store masking binding every transcript manager the recorder opens is bound with ({@link setStoreMasking}). */
 	#storeMasking: StoreMaskingBinding | undefined;
 
@@ -262,7 +263,7 @@ export class AdvisorTranscriptRecorder {
 		private readonly resolveCwd: () => string,
 		filename: string = ADVISOR_TRANSCRIPT_FILENAME,
 		after?: Promise<unknown>,
-		storage?: SessionStorage,
+		storage?: SessionStoreInput,
 	) {
 		this.#filename = filename;
 		this.#storage = storage;

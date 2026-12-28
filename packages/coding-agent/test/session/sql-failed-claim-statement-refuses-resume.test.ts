@@ -36,7 +36,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
 import { type FaultKind, faultyDatabase } from "./sql-failed-claim-statement-fixture";
 import { transcript, until } from "./sql-session-lease-fixture";
@@ -234,13 +234,20 @@ for (const { kind, url } of SERVERS) {
 			}).toEqual({ error: undefined, shown: [], adopted: true, leaseRows: 1 });
 		});
 
-		/** The stored session as an SDK caller opens it before it starts an agent loop: `SessionManager.open`. */
-		async function opened(fx: Awaited<ReturnType<typeof setUp>>): Promise<SessionManager> {
+		/**
+		 * The stored session as an SDK caller opens it before it starts an agent loop: `SessionManager.open`. With
+		 * `closeChecked`, the case closes it itself and checks what the close said; the cleanup only makes sure it is
+		 * closed.
+		 */
+		async function opened(
+			fx: Awaited<ReturnType<typeof setUp>>,
+			{ closeChecked = false }: { closeChecked?: boolean } = {},
+		): Promise<SessionManager> {
 			const manager = await SessionManager.open(fx.file, fx.sessionsDir, fx.storage, {
 				suppressBreadcrumb: true,
 				throwIfMissing: true,
 			});
-			cleanups.push(() => manager.close());
+			cleanups.push(() => (closeChecked ? manager.close().catch(() => undefined) : manager.close()));
 			return manager;
 		}
 
@@ -290,6 +297,37 @@ for (const { kind, url } of SERVERS) {
 			});
 		});
 
+		it("SDK createAgentSession after an earlier optimistic claim the server rejected: refused, no lease row, nothing written", async () => {
+			// If this regresses, the start takes a claim taken before it (claimForWriting, whose statement ran in the
+			// background and failed) as confirmed: the agent loop starts on the resumed session with no lease row.
+			const fx = await setUp(true);
+			const manager = await opened(fx);
+			const debug = vi.spyOn(logger, "debug").mockImplementation(() => {});
+			const undo = manager.claimForWriting();
+			try {
+				await until(
+					() => debug.mock.calls.some(([message]) => message === "SqlSessionStorage could not claim a session"),
+					10_000,
+				);
+				expect(await fx.db.leaseRows(fx.id)).toBe(0);
+				const outcome = await startAgent(fx, manager).then(
+					() => "started",
+					(error: unknown) => (error instanceof Error ? error.name : String(error)),
+				);
+				expect({
+					outcome,
+					leaseRows: await fx.db.leaseRows(fx.id),
+					journalUnchanged: (await fx.db.read(fx.file)) === fx.body,
+				}).toEqual({
+					outcome: "SessionLeaseUnavailableError",
+					leaseRows: 0,
+					journalUnchanged: true,
+				});
+			} finally {
+				undo();
+			}
+		});
+
 		it("control: SDK createAgentSession on the same server without the fault starts the session under one lease row, and its write lands", async () => {
 			const fx = await setUp(false);
 			const manager = await opened(fx);
@@ -301,6 +339,73 @@ for (const { kind, url } of SERVERS) {
 				leaseRows: await fx.db.leaseRows(fx.id),
 				saved: (await fx.db.read(fx.file))?.includes("an SDK resume's write"),
 			}).toEqual({ id: fx.id, leaseRows: 1, saved: true });
+		});
+
+		/** A program's own write to the opened session before it starts the agent loop: what the append returned. */
+		function preWrite(manager: SessionManager): string {
+			try {
+				manager.appendMessage({ role: "user", content: "program wrote before the agent", timestamp: Date.now() });
+				return "ok";
+			} catch (caught) {
+				return caught instanceof Error ? caught.name : String(caught);
+			}
+		}
+
+		it("SDK createAgentSession after a program's write to the opened session: no session adopted without a lease row", async () => {
+			// If this regresses, the program's append takes the claim with the store's synchronous claim, whose
+			// statement fails in the background, and the start takes that claim as held: the agent loop runs on the
+			// resumed session with no lease row. The safe outcomes are a refused start, or a start on a sibling under
+			// a lease of its own; the journal itself is never written, by the close that follows either. The program's
+			// entry then belongs to the sibling: on MySQL, whose fault refuses only the resumed session's lease row,
+			// the close saves it there; on PostgreSQL, whose fault refuses every write, it lands nowhere, and the close
+			// says so instead of settling as if it were saved.
+			const fx = await setUp(true);
+			const manager = await opened(fx, { closeChecked: true });
+			const pre = preWrite(manager);
+			await Bun.sleep(300);
+			let adopted: string | undefined;
+			let error: unknown;
+			try {
+				adopted = (await startAgent(fx, manager)).sessionId;
+			} catch (caught) {
+				error = caught;
+			}
+			await Bun.sleep(500);
+			await fx.storage.drain().catch(() => undefined);
+			const leaseRows = await fx.db.leaseRows(fx.id);
+			const closed = await manager.close().then(
+				() => "saved",
+				(caught: unknown) => (caught instanceof Error ? "refused" : String(caught)),
+			);
+			expect({
+				pre,
+				adoptedWithoutLease: adopted === fx.id && leaseRows === 0,
+				refusedOrElsewhere:
+					error instanceof SessionLeaseUnavailableError || (adopted !== undefined && adopted !== fx.id),
+				unchanged: (await fx.db.read(fx.file)) === fx.body,
+				closed,
+			}).toEqual({
+				pre: "ok",
+				adoptedWithoutLease: false,
+				refusedOrElsewhere: true,
+				unchanged: true,
+				closed: kind === "postgres" ? "refused" : "saved",
+			});
+		});
+
+		it("control: SDK createAgentSession after a program's write on the same server without the fault adopts the session under one lease row", async () => {
+			const fx = await setUp(false);
+			const manager = await opened(fx);
+			const pre = preWrite(manager);
+			const session = await startAgent(fx, manager);
+			await until(async () => (await fx.db.leaseRows(fx.id)) === 1, 5_000).catch(() => undefined);
+			await manager.flush();
+			expect({
+				pre,
+				adopted: session.sessionId === fx.id,
+				leaseRows: await fx.db.leaseRows(fx.id),
+				saved: (await fx.db.read(fx.file))?.includes("program wrote before the agent"),
+			}).toEqual({ pre: "ok", adopted: true, leaseRows: 1, saved: true });
 		});
 
 		it("SDK createAgentSession that fails after it took the claim gives that claim back: no lease row stays", async () => {

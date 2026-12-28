@@ -38,6 +38,7 @@ import { type AgentRef, AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-r
 import { plainTurnAbortReason } from "../session/exit-diagnostics";
 import { SessionManager, SessionPersistenceIndeterminateError } from "../session/session-manager";
 import { defaultSessionStorage, type SessionStorage, sessionTreeStorage } from "../session/session-storage";
+import type { SessionStoreInput } from "../session/writer-lease";
 import { getBundledAgent } from "../task/agents";
 import { type ExecutorOptions, runSubagentFollowUpTurn, runSubprocess } from "../task/executor";
 import { generateTaskName, sanitizeAgentId } from "../task/name-generator";
@@ -147,7 +148,7 @@ interface VibeRecord {
 	parentSessionFile: string | null;
 	childSessionFile?: string;
 	/** Storage {@link childSessionFile} lives in: the parent session's (see {@link sessionTreeStorage}). */
-	childStorage: SessionStorage;
+	childStorage: SessionStoreInput;
 	agent: AgentDefinition;
 	modelOverride?: string | string[];
 	/** Pre-expansion role alias behind {@link modelOverride}, when the worker agent named one. */
@@ -601,7 +602,7 @@ export class VibeSessionRegistry {
 	async #resolvePersistedChild(
 		parentSessionFile: string,
 		spawn: VibeSpawnLifecycleEvent,
-		storage: SessionStorage,
+		storage: SessionStoreInput,
 		options?: { requireAgentMatch?: boolean },
 	): Promise<string | undefined> {
 		if (options?.requireAgentMatch !== false && spawn.agent !== VIBE_CLI_AGENT[spawn.cli]) return undefined;
@@ -664,7 +665,7 @@ export class VibeSessionRegistry {
 		id: string,
 		ownerId: string,
 		childSessionFile: string,
-		childStorage: SessionStorage,
+		childStorage: SessionStoreInput,
 		expected?: AgentRef | null,
 		teardownDeadline?: number,
 	): Promise<void> {

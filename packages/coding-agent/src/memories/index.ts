@@ -46,6 +46,7 @@ import {
 	type SessionStorage,
 	type SessionStorageStat,
 } from "../session/session-storage";
+import type { SessionStorageReads } from "../session/writer-lease";
 import {
 	claimStage1Jobs,
 	clearMemoryData as clearMemoryDataInDb,
@@ -754,7 +755,7 @@ export async function collectThreads(
 }
 
 async function readSessionIdentity(
-	storage: SessionStorage,
+	storage: SessionStorageReads,
 	fullPath: string,
 	stat: SessionStorageStat,
 ): Promise<ThreadIdentity> {
@@ -963,7 +964,7 @@ async function rolloutPatchRecords(
  */
 async function* hashedRolloutRead(
 	rolloutPath: string,
-	storage: SessionStorage,
+	storage: SessionStorageReads,
 	read: Bun.CryptoHasher,
 	sameAs?: string,
 ): AsyncGenerator<Uint8Array> {
@@ -1069,7 +1070,7 @@ async function stage1Items(
 export async function buildStage1RolloutItems(
 	rolloutPath: string,
 	tokenLimit: number,
-	storage: SessionStorage = defaultSessionStorage(),
+	storage: SessionStorageReads = defaultSessionStorage(),
 ): Promise<string> {
 	// Opening throws for a missing rollout, matching the previous whole-file read failure.
 	if (!(storage instanceof FileSessionStorage)) {
@@ -1115,7 +1116,7 @@ async function runStage1Job(options: {
 	/** This startup's lifetime: ends a `/pause` hold when the session goes away. */
 	signal: AbortSignal;
 	/** Storage the claimed rollout is read from: the session's. */
-	storage: SessionStorage;
+	storage: SessionStorageReads;
 }): Promise<
 	| {
 			kind: "output";

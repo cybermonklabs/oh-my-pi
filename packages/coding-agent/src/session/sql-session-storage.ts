@@ -49,6 +49,7 @@ import {
 	storedSessionHeader,
 	storedSessionId,
 	tryAcquireSessionLease,
+	unleasedClaimError,
 } from "./session-storage";
 import { eexist, enoent } from "./session-storage-errors";
 import type { SessionTitleUpdate } from "./session-title-slot";
@@ -3391,6 +3392,10 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 	readonly acquireSessionClaim: SessionStorage["acquireSessionClaim"];
 	/** {@link SessionStorage.sessionClaimLost}, set as {@link claimSession} is. */
 	readonly sessionClaimLost: SessionStorage["sessionClaimLost"];
+	/** {@link SessionStorage.sessionClaimAnswered}, set as {@link claimSession} is. */
+	readonly sessionClaimAnswered: SessionStorage["sessionClaimAnswered"];
+	/** {@link SessionStorage.confirmSessionClaim}, set as {@link claimSession} is. */
+	readonly confirmSessionClaim: SessionStorage["confirmSessionClaim"];
 	/** {@link SessionStorage.sessionClaimHolder}, set as {@link claimSession} is. */
 	readonly sessionClaimHolder: SessionStorage["sessionClaimHolder"];
 	/** {@link SessionStorage.retargetWriterClaim}, set as {@link claimSession} is. */
@@ -3462,6 +3467,20 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 			return claimRelease(acquired.claim, sessionId, release);
 		};
 		this.sessionClaimLost = sessionId => backend.claimLost(sessionId);
+		this.sessionClaimAnswered = (sessionId, file) => backend.claimAnswered(sessionId, file);
+		// Confirming a claim waits for its statement, running it again when an earlier one failed. One that fails
+		// rather than answers holds no lease row, as `acquireSessionClaim`'s does: its release is marked unleased.
+		this.confirmSessionClaim = async (sessionId, file, release) => {
+			let held: boolean;
+			try {
+				held = await backend.confirmClaim(sessionId, file);
+			} catch (err) {
+				logger.debug("SqlSessionStorage could not claim a session", { sessionId, error: toError(err).message });
+				markUnleasedClaim(release, sessionId, err);
+				throw unleasedClaimError(release) ?? err;
+			}
+			if (!held) throw new SessionLeaseLostError(file, sessionId);
+		};
 		this.sessionClaimHolder = sessionId => backend.claimHolder(sessionId);
 		this.retargetWriterClaim = (sessionId, file) => {
 			const slot = writers.get(sessionId);
@@ -4575,6 +4594,24 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	/** Resolve once every claim release in flight has finished. */
 	async releasesSettled(): Promise<void> {
 		while (this.#releases.size > 0) await Promise.allSettled(this.#releases.values());
+	}
+
+	/**
+	 * Whether this store's claim of `sessionId` at `file` has answered: `false` while its claim statement runs or
+	 * after one failed (the next confirmation or write runs it again), and when this store holds no claim of it.
+	 */
+	claimAnswered(sessionId: string, file: string): boolean {
+		const claim = this.#leases.get(sessionLeaseId(file) ?? sessionId);
+		return claim !== undefined && claim.state !== "pending";
+	}
+
+	/**
+	 * Wait for the answer to this store's claim of `sessionId` at `file`: whether it holds, `false` when this store
+	 * holds no claim of it. A statement that fails rejects with its failure.
+	 */
+	confirmClaim(sessionId: string, file: string): Promise<boolean> {
+		const claim = this.#leases.get(sessionLeaseId(file) ?? sessionId);
+		return claim ? this.#ensureClaimed(claim) : Promise.resolve(false);
 	}
 
 	/** Whether this store's claim on the lease `leaseId` (see {@link sessionLeaseId}) is lost to another holder. */

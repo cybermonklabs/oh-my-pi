@@ -19,6 +19,7 @@ import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session
 import { type AgentHubRemote, AgentHubOverlayComponent } from "@oh-my-pi/pi-tui/overlays/agent-hub";
 import { SessionObserverRegistry } from "@oh-my-pi/pi-tui/overlays/session-observer-registry";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { leaseOn } from "./session/tree-under-lease";
 
 describe("Agent Hub session scope", () => {
 	let dir: string;
@@ -102,8 +103,11 @@ describe("Agent Hub session scope", () => {
 			});
 			const files = ["OldParked.jsonl", "OldParked/OldIdle.jsonl", "OldAborted.jsonl"];
 			for (const file of files) await store.writeText(path.join(dir, "old", file), header(`old-${file}`));
-			if (options.old === "copied") await copySessionArtifacts(oldRoot, newRoot, storage);
-			else for (const file of files) await store.writeText(path.join(dir, "new", file), header(`new-${file}`));
+			if (options.old === "copied") {
+				const { lease, sessionId, release } = await leaseOn(store, newRoot);
+				await copySessionArtifacts(oldRoot, newRoot, lease, sessionId);
+				release();
+			} else for (const file of files) await store.writeText(path.join(dir, "new", file), header(`new-${file}`));
 		}
 		const hub = new AgentHubOverlayComponent({
 			...createAgentHubRuntime({

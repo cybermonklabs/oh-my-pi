@@ -10,6 +10,7 @@ import { listSessionsReadOnly, readSessionIds, sessionFilesForIdPrefix } from ".
 import { sessionDirForCwd } from "../session/session-paths";
 import { resolveSessionLeafId, type SessionEntry } from "../session/session-entries";
 import { defaultSessionStorage, type SessionStorage } from "../session/session-storage";
+import type { SessionStoreInput, SessionStorageReads } from "../session/writer-lease";
 import { SessionManager, type PersistedSessionInit } from "../session/session-manager";
 import { loadSessionFile } from "../session/session-loader";
 import type { ModelRegistry } from "../config/model-registry";
@@ -86,7 +87,7 @@ function savedModelSelectors(entries: SessionEntry[]): string[] {
 	return getRestorableSessionModels(context.models, lastModelChangeRole);
 }
 
-async function validateSourceFile(file: string, storage: SessionStorage): Promise<ResolvedSeanceSource> {
+async function validateSourceFile(file: string, storage: SessionStorageReads): Promise<ResolvedSeanceSource> {
 	let loaded;
 	try {
 		loaded = await loadSessionFile(file, storage, { throwIfMissing: true });
@@ -115,7 +116,7 @@ export async function resolveSeanceSource(
 		sessionDirHint?: string;
 		artifactsDirHint?: string;
 		includeGlobal?: boolean;
-		storage?: SessionStorage;
+		storage?: SessionStorageReads;
 	},
 ): Promise<ResolvedSeanceSource> {
 	const source = selector.trim();
@@ -225,7 +226,7 @@ export function validateSeanceParams(context: {
 export async function prepareSeance(context: {
 	session: ToolSession;
 	/** Storage the consult fork is written to; the source is resolved and read there too. */
-	storage: SessionStorage;
+	storage: SessionStoreInput;
 	invocationKind: "task" | "eval";
 	agent: AgentDefinition;
 	sourceSession?: string;

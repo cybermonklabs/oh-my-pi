@@ -12,6 +12,7 @@ import { APP_NAME, getLogPath, getLogsDir, getReportsDir, isEnoent, localDay, lo
 import { writeArchive } from "@oh-my-pi/pi-utils/ar";
 import { readSessionHeaderId, transcriptByteChunks } from "../session/session-loader";
 import { defaultSessionStorage, retryRacedRead, type SessionStorage } from "../session/session-storage";
+import type { SessionStorageReads } from "../session/writer-lease";
 import { listTranscriptTree } from "../session/session-transcript-tree";
 import { collectSubSessions } from "../session/sub-sessions";
 import type { CpuProfile, MemoryStats } from "./profiler";
@@ -51,7 +52,7 @@ export interface ReportBundleOptions {
 	 * Storage {@link sessionFile} and its subagent transcripts live in: the
 	 * session's. Omitted: the default session storage.
 	 */
-	storage?: SessionStorage;
+	storage?: SessionStorageReads;
 	/** Settings to include */
 	settings?: Record<string, unknown>;
 	/** CPU profile (for performance reports) */
@@ -209,7 +210,7 @@ export async function createReportBundle(options: ReportBundleOptions): Promise<
  * back the whole transcript as one string. A full rewrite between two chunks
  * reads it again from its start, as often as {@link retryRacedRead} allows.
  */
-async function readTranscript(storage: SessionStorage, transcript: string): Promise<Uint8Array | undefined> {
+async function readTranscript(storage: SessionStorageReads, transcript: string): Promise<Uint8Array | undefined> {
 	try {
 		return await retryRacedRead(async () => {
 			const chunks: Uint8Array[] = [];
@@ -264,7 +265,7 @@ export async function getLogText(): Promise<string> {
  * Ids of the session and its subagents, found the way `/export` finds subagent
  * transcripts, so other JSONL artifacts never pull in an unrelated session.
  */
-async function collectSessionIds(sessionFile: string | undefined, storage: SessionStorage): Promise<Set<string>> {
+async function collectSessionIds(sessionFile: string | undefined, storage: SessionStorageReads): Promise<Set<string>> {
 	const ids = new Set<string>();
 	if (!sessionFile) return ids;
 	const ownId = await readSessionHeaderId(sessionFile, storage).catch(() => undefined);
