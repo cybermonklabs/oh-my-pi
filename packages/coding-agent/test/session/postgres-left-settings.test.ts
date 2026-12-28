@@ -1574,7 +1574,8 @@ describe("SQL session store under a session setting another client left on Postg
 							{
 								operation: "updateSessionTitle",
 								sqlstate: "42501",
-								message: closed[0]?.closeError?.message,
+								// The store's warning names the client's codes, never its text, as the direct leg's rows say.
+								message: `SQL client error ERR_POSTGRES_SERVER_ERROR ${closed[0]?.closeError?.errno}`,
 								attempt: 1,
 							},
 						]);
