@@ -596,7 +596,7 @@ mod linux_spawn {
 		let plan = unsafe { &*arg.cast::<Plan>() };
 		// SAFETY: the vfork child of `clone_child`, which blocked every signal.
 		let errno = unsafe { run(plan) };
-		plan.errno.store(errno, Ordering::Relaxed);
+		let _ = errno;
 		// SAFETY: ends the child without running any code of this process's.
 		unsafe { libc::_exit(127) }
 	}
