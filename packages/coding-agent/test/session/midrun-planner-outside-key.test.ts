@@ -96,11 +96,12 @@ describe("mid-run compaction's planner beside an outside reply with the run repl
 	/**
 	 * Runs one prompt: R calls the tool, its tool result comes back, and the planner runs at that turn's end. The store
 	 * refuses R's first write, and the tool result's first write when `refuseToolResult` is set. With `outsideReply`, O
-	 * (R's key, other content) is emitted from outside the runs and written before the planner runs. Returns what the
-	 * row reads: the turn's entries on the branch in order, the writes the store refused, and whether the mid-run
-	 * compaction ran.
+	 * (R's key, other content) is emitted from outside the runs and written before the planner runs; with
+	 * `rebuildIndex`, a custom entry after it moves the leaf, so the planner builds its key index again from the branch.
+	 * Returns what the row reads: the turn's entries on the branch in order, the writes the store refused, and whether
+	 * the mid-run compaction ran.
 	 */
-	async function runTurn(options: { outsideReply: boolean; refuseToolResult: boolean }) {
+	async function runTurn(options: { outsideReply: boolean; refuseToolResult: boolean; rebuildIndex?: boolean }) {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("Expected claude-sonnet-4-5 model to exist");
 		const settings = Settings.isolated({
@@ -233,6 +234,9 @@ describe("mid-run compaction's planner beside an outside reply with the run repl
 								};
 								session.agent.emitExternalEvent({ type: "message_end", message: outside });
 								await session.settleInFlightMessagePersistence();
+								// An entry the session's own message writes do not make (a custom entry) moves the leaf, so the
+								// planner's key index is built again from the branch, with O on it.
+								if (options.rebuildIndex) session.sessionManager.appendCustomEntry("index-rebuild", { n: 1 });
 							}
 						}
 						return hook(messages, signal, context);
@@ -314,6 +318,26 @@ describe("mid-run compaction's planner beside an outside reply with the run repl
 			refused: ["assistant"],
 			compacted: false,
 			turn: ["tool result"],
+		});
+	}, 20_000);
+
+	it("writes the run's reply before its tool result when the key index is built again after the outside reply", async () => {
+		expect(await runTurn({ outsideReply: true, refuseToolResult: true, rebuildIndex: true })).toEqual({
+			prompt: "settled",
+			resultWriteSeen: true,
+			refused: ["assistant", "toolResult"],
+			compacted: true,
+			turn: ["outside reply", "run reply", "tool result"],
+		});
+	}, 20_000);
+
+	it("refuses to compact a stored result without its reply when the key index is built again after the outside reply", async () => {
+		expect(await runTurn({ outsideReply: true, refuseToolResult: false, rebuildIndex: true })).toEqual({
+			prompt: "settled",
+			resultWriteSeen: true,
+			refused: ["assistant"],
+			compacted: false,
+			turn: ["tool result", "outside reply"],
 		});
 	}, 20_000);
 });
