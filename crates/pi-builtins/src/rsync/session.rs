@@ -927,8 +927,9 @@ fn filter_config(io: &HostIo, opts: &Options, am_sender: bool, am_server: bool, 
 	let read_file: FileReader = Arc::new(move |p: &[u8]| {
 		let path = paths.resolve(bytes_os_lossy(p));
 		let mut f = paths::open_operator_file(&fs, &path, insecure)?;
+		// A filter file is input held: past the limit it fails.
 		let mut buf = Vec::new();
-		f.read_to_end(&mut buf)?;
+		crate::held::read_to_end(&mut f, &mut buf)?;
 		Ok(buf)
 	});
 	FilterConfig {
@@ -959,13 +960,14 @@ fn client_filters(io: &HostIo, opts: &Options, argv: &[OsString], cfg: FilterCon
 	let files = move |p: &Path| -> io::Result<Vec<u8>> {
 		let mut buf = Vec::new();
 		if p.as_os_str() == "-" {
-			stdin.clone().read_to_end(&mut buf)?;
+			// The rules are input held: past the limit the read fails.
+			crate::held::read_to_end(&mut stdin.clone(), &mut buf)?;
 			return Ok(buf);
 		}
 		// --include-from/--exclude-from files are not confined by --confine-root
 		// (rsync 3.5.1 reads one outside DIR).
 		let path = paths.resolve(p);
-		paths::open_operator_file(&fs, &path, insecure)?.read_to_end(&mut buf)?;
+		crate::held::read_to_end(&mut paths::open_operator_file(&fs, &path, insecure)?, &mut buf)?;
 		Ok(buf)
 	};
 	let split = if opts.delete_excluded {
@@ -2924,4 +2926,5 @@ fn forward_files_from(
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
 mod tests;

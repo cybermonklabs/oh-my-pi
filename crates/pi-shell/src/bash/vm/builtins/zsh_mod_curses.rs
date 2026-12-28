@@ -1560,6 +1560,7 @@ mod tests {
 					resumed:     0,
 					arith_at:    None,
 					discard:     false,
+					resume:      None,
 				};
 				let mut c = Curses::new(BString::from("xterm"), 24, 80);
 				c.pending = b"abc".to_vec();

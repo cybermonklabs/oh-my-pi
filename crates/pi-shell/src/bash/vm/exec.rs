@@ -4199,7 +4199,11 @@ pub fn settle_sub(
 		sc.sub = Some(pending);
 		return None;
 	}
-	let (out, status, value) = match pending {
+	// A capture whose writer passed the limit of held input holds nothing:
+	// the substitution fails (bash grows its buffer until the process runs
+	// out of memory).
+	let mut passed = false;
+	let (out, mut status, value) = match pending {
 		PendingSub::Fork { vpid, capture } => {
 			let Some(status) = k.proc_collect(cx.store, vpid) else {
 				sc.sub = Some(PendingSub::Fork { vpid, capture });
@@ -4209,11 +4213,15 @@ pub fn settle_sub(
 			// while it read, or once the read was over, as for a job.
 			super::end_held_sigint(k, vp, true);
 			super::end_held_sigint(k, vp, false);
+			passed = capture.passed_limit();
 			// zsh's `readoutput` trims the output itself; `=(…)` keeps it.
 			(capture.take(), status, vp.mode.dialect() == Dialect::Zsh)
 		},
 		// `${| ;}` left its `REPLY` in the capture (`pass_reply`).
-		PendingSub::NoFork { capture, value } => (capture.take(), vp.status, value),
+		PendingSub::NoFork { capture, value } => {
+			passed = capture.passed_limit();
+			(capture.take(), vp.status, value)
+		},
 		// A zsh hook call: its status is logged, the caller's `$?` is back.
 		PendingSub::Here { status } => (Vec::new(), std::mem::replace(&mut vp.status, status), true),
 		// A math function's value goes with its status.
@@ -4224,6 +4232,15 @@ pub fn settle_sub(
 		},
 	};
 	let mut out = out;
+	if passed {
+		let line = line_of(vp, 0);
+		k.diag(cx, vp, line, Diag::Usage {
+			msg: format!("command substitution: {}", pi_builtins::held::TooLong::MAX).into(),
+		});
+		if status == 0 {
+			status = 1;
+		}
+	}
 	// zsh keeps NUL bytes (metafied in the word).
 	if out.contains(&0) && vp.mode.dialect() != Dialect::Zsh {
 		out.retain(|&c| c != 0);

@@ -1275,6 +1275,7 @@ fn format_ps_elapsed(duration: Duration) -> String {
 }
 
 #[cfg(target_os = "linux")]
+#[expect(clippy::disallowed_methods, reason = "reads a file the kernel writes in /proc or /sys (a few lines), no command input")]
 fn ps_total_memory_bytes() -> Option<u64> {
 	let value = fs::read_to_string("/proc/meminfo")
 		.ok()?

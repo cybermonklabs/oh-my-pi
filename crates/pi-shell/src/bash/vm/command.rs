@@ -499,7 +499,7 @@ pub fn exec(
 				}
 				if op.flags & ir::Op::CAT != 0 && st(vp).argv.is_empty() {
 					// `$(< file)`: the file is the substitution's output.
-					if let Some(flow) = cat_stdin(k, vp, cx, line) {
+					if let Some(flow) = cat_stdin(k, vp, cx) {
 						return flow;
 					}
 					continue;
@@ -1478,10 +1478,10 @@ fn expand(
 /// shell's fd 1 is not used. A read error is no failure, as in bash's
 /// `read_comsub`: `$(< dir)` is empty with status 0 and no message. (bash
 /// keeps what it read before an error; the engine's read answers nothing
-/// then.) Input past [`probe::INPUT_MAX`] is that error too, with a
-/// message: bash would grow its buffer until the process runs out of
-/// memory.
-fn cat_stdin(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, line: u32) -> Option<Flow> {
+/// then.) Input past [`probe::INPUT_MAX`] fails the substitution, as a
+/// writer past it does ([`crate::bash::mem::Capture`]): bash would grow its
+/// buffer until the process runs out of memory.
+fn cat_stdin(k: &Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) -> Option<Flow> {
 	let req = Probe::Read { path: BString::from("/dev/stdin") };
 	let mut sc = exec::take_scratch(vp);
 	let answer = match probe::cached(&sc, &req) {
@@ -1491,17 +1491,19 @@ fn cat_stdin(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, line: u32) -> Opti
 	vp.frames.last_mut().expect("frame").scratch = Some(sc);
 	let text = match answer {
 		Err(key) => return Some(Flow::Block(key)),
-		Ok(ProbeResult::Bytes(Ok(text))) => text,
-		Ok(ProbeResult::Bytes(Err(e))) if e == probe::too_long() => {
-			let msg = format!("command substitution: {e}");
-			k.diag(cx, vp, line, Diag::Usage { msg: msg.into() });
-			BString::default()
-		},
-		Ok(_) => BString::default(),
+		Ok(ProbeResult::Bytes(Ok(text))) => Some(text),
+		// Past the limit the substitution fails, as when its writer passes
+		// it ([`exec::settle_sub`]).
+		Ok(ProbeResult::Bytes(Err(e))) if e == probe::too_long() => None,
+		Ok(_) => Some(BString::default()),
 	};
 	let frame = vp.frames.last_mut().expect("frame");
 	if let FrameKind::Cat { capture } = &frame.kind {
-		capture.append(&text);
+		match text {
+			// A write past the limit is the substitution's failure.
+			Some(text) => drop(capture.append(&text)),
+			None => capture.pass_limit(),
+		}
 	}
 	st(vp).stage = Stage::Finish;
 	None
@@ -3329,6 +3331,7 @@ fn interpreter_path_too_long(path: &[u8], cwd: &[u8]) -> bool {
 		return false;
 	};
 	let mut head = Vec::with_capacity(256);
+	#[expect(clippy::disallowed_methods, reason = "take(256) bounds it: the first bytes of a script, for its #! line")]
 	if file.take(256).read_to_end(&mut head).is_err() {
 		return false;
 	}
@@ -4655,19 +4658,37 @@ fn run_builtin(
 			return Some(flow);
 		}
 		let log = std::mem::take(&mut sc.logs[Slot::Builtin as usize]);
-		let (res, log) = {
+		// The progress the builtin's last run left: this run continues from
+		// it ([`builtins::Resume`]).
+		let resume = sc
+			.io
+			.as_deref_mut()
+			.and_then(|io| io.read.as_deref_mut())
+			.and_then(|r| r.resume.take());
+		let (res, log, resume) = {
 			let e = sc.exec.as_ref().expect("exec");
 			let mut ctx = Ctx::new(k, cx, vp, sc.probes(), line, name);
 			ctx.log = log;
 			ctx.compound.clone_from(&e.compound);
 			ctx.arrayref.clone_from(&e.arrayref);
 			ctx.resumed = e.resumed;
+			ctx.resume = resume;
 			let r = builtins::run(id, &mut ctx, &e.argv);
 			// Not through `command`.
 			let fatal = ctx.usage_error && !e.via_command;
 			let log = std::mem::take(&mut ctx.log);
-			(r.map(|o| (o, ctx.chunks, fatal)), log)
+			let resume = ctx.resume.take();
+			(r.map(|o| (o, ctx.chunks, fatal)), log, resume)
 		};
+		// A run that stopped for its next part leaves its progress for the
+		// next run; the answers of the parts it holds are not kept twice.
+		if res.is_err()
+			&& let Some(resume) = resume
+		{
+			let io = sc.io();
+			io.probes.retain(|(q, _)| !resume.consumed(q));
+			io.read().resume = Some(resume);
+		}
 		// The slot still holds the empty `Vec` `take` left there (the
 		// builtin has only `sc.probes()`): no drop of that placeholder.
 		let placeholder = std::mem::replace(&mut sc.logs[Slot::Builtin as usize], log);
@@ -4679,6 +4700,9 @@ fn run_builtin(
 				return settle_builtin(k, vp, cx, line, id, sc, outcome, chunks, fatal);
 			},
 			Err(Need::Probe(p)) => {
+				// Each part's probe paces the op before every read: the
+				// deadline, the cancel and the turn, counted over all parts
+				// ([`probe::pace`]); no builtin looks at them itself.
 				let r = probe::perform_mut(k, cx, vp, &mut sc, &p);
 				vp.frames.last_mut().expect("frame").scratch = Some(sc);
 				if let Err(key) = r {

@@ -147,6 +147,7 @@ fn memory_hint(available: u128) -> usize {
 	clamp_hint(quarter).min(usize::try_from(quarter).unwrap_or(usize::MAX))
 }
 
+#[expect(clippy::disallowed_methods, reason = "reads a file the kernel writes in /proc or /sys (a few lines), no command input")]
 fn system_available_memory() -> Option<u128> {
 	#[cfg(target_os = "linux")]
 	if let Some(bytes) =
@@ -186,6 +187,7 @@ fn meminfo_available_bytes(meminfo: &str) -> Option<u128> {
 /// whole machine, so in a container or a systemd scope with a lower limit a
 /// buffer sized from it gets the process killed.
 #[cfg(target_os = "linux")]
+#[expect(clippy::disallowed_methods, reason = "reads a file the kernel writes in /proc or /sys (a few lines), no command input")]
 fn linux_cgroup_memory_headroom() -> Option<u128> {
 	let membership = std::fs::read_to_string("/proc/self/cgroup").ok()?;
 	cgroup_memory_headroom(&membership, Path::new("/sys/fs/cgroup"))
@@ -248,6 +250,7 @@ const CGROUP_V1: MemoryFiles = MemoryFiles {
 /// Walks from `dir` up to `top`, returning the smallest headroom that any
 /// level with a numeric limit allows.
 #[cfg(any(target_os = "linux", test))]
+#[expect(clippy::disallowed_methods, reason = "reads a file the kernel writes in /proc or /sys (a few lines), no command input")]
 fn headroom_along(dir: &Path, top: &Path, files: &MemoryFiles) -> Option<u128> {
 	let read = |dir: &Path, name: &str| -> Option<u128> {
 		std::fs::read_to_string(dir.join(name)).ok()?.trim().parse().ok()
@@ -495,7 +498,10 @@ pub fn check(fs: &BlockingFs, path: &OsStr, settings: &GlobalSettings) -> SortRe
 	let file = open(fs, path)?;
 	let (recycled_sender, recycled_receiver) = flume::bounded(2);
 	let (loaded_sender, loaded_receiver) = flume::bounded(2);
-	thread::spawn({
+	// Its error (a read error, a line past the held-input limit) ends the
+	// chunks early, which would pass for the end of an input in order: it is
+	// reported once the chunks stop.
+	let reading = thread::spawn({
 		let settings = settings.clone();
 		move || reader(file, &recycled_receiver, &loaded_sender, &settings)
 	});
@@ -557,7 +563,11 @@ pub fn check(fs: &BlockingFs, path: &OsStr, settings: &GlobalSettings) -> SortRe
 	if settings.cancel.load(AtomicOrdering::Relaxed) {
 		return Err(SortError::Cancelled);
 	}
-	Ok(())
+	// The chunks stopped, so the reader has returned or is returning.
+	match reading.join() {
+		Ok(read) => read,
+		Err(panic) => std::panic::resume_unwind(panic),
+	}
 }
 
 /// The function running on the reader thread.
@@ -880,6 +890,7 @@ pub fn read<T: Read>(
 		start_offset,
 		separator,
 		&settings.cancel,
+		settings.input_max,
 	)?;
 	// The bytes read past this chunk's end wait for the next one, in a copy
 	// of exactly their size: the reader holds it while the chunk is sorted.
@@ -1054,8 +1065,11 @@ struct Fill {
 /// * `start_offset`: The amount of bytes at the start of `buffer` that were
 ///   carried over from the previous read and should not be overwritten.
 /// * `separator`: The byte that separates lines.
-/// * `cancel`: Once set, reading stops and nothing is returned: a line with
-///   no end, such as `/dev/zero` without `-z`, grows the buffer forever.
+/// * `cancel`: Once set, reading stops and nothing is returned.
+/// * `max_line`: The most bytes the buffer holds for its line not ended yet
+///   (input held, [`crate::held::input_max`]): a line with no end, such as
+///   `/dev/zero` without `-z`, fails with [`crate::held::TooLong`] once
+///   past it instead of growing the buffer forever.
 #[allow(clippy::too_many_arguments)]
 fn read_to_buffer<T: Read>(
 	file: &mut T,
@@ -1065,9 +1079,12 @@ fn read_to_buffer<T: Read>(
 	start_offset: usize,
 	separator: u8,
 	cancel: &std::sync::atomic::AtomicBool,
+	max_line: usize,
 ) -> SortResult<Fill> {
 	let mut filled = start_offset;
 	let mut separators = memchr_iter(separator, &buffer[..filled]).count();
+	// Where the line not ended yet starts.
+	let mut line_start = memrchr(separator, &buffer[..filled]).map_or(0, |end| end + 1);
 	// Lines carried over past the previous chunk's budget can pass this one's.
 	if let Some(fill) = cut_at_budget(buffer, 0, filled, 0, separators, separator, budget) {
 		return Ok(fill);
@@ -1103,14 +1120,7 @@ fn read_to_buffer<T: Read>(
 			step
 		};
 		if buffer.len() == filled {
-			// Doubling, so a large budget is not zero-filled ahead of a small
-			// input; growth within `want` keeps the chunk within its budget.
-			// `Vec`'s own growth would reserve twice the capacity, which the
-			// budget, counted on the length, does not allow for, so the room
-			// is reserved exactly.
-			let grown = filled + want.min(filled.max(ALLOC_CHUNK_SIZE));
-			buffer.reserve_exact(grown - buffer.len());
-			buffer.resize(grown, 0);
+			grow_for_read(buffer, filled, want, room > 0, line_start.saturating_add(max_line).saturating_add(1));
 		}
 		let end = buffer.len().min(filled + want);
 		match file.read(&mut buffer[filled..end]) {
@@ -1122,6 +1132,7 @@ fn read_to_buffer<T: Read>(
 					filled += 1;
 					separators += 1;
 				}
+				line_start = filled;
 				if let Some(next_file) = next_files.next() {
 					*file = next_file?;
 				} else {
@@ -1131,6 +1142,12 @@ fn read_to_buffer<T: Read>(
 			Ok(n) => {
 				let start = filled;
 				filled += n;
+				if let Some(end) = memrchr(separator, &buffer[start..filled]) {
+					line_start = start + end + 1;
+				}
+				if filled - line_start > max_line {
+					return Err(SortError::message(crate::held::TooLong { limit: max_line }.to_string()));
+				}
 				let added = memchr_iter(separator, &buffer[start..filled]).count();
 				if let Some(fill) = cut_at_budget(buffer, start, filled, separators, added, separator, budget) {
 					return Ok(fill);
@@ -1143,6 +1160,35 @@ fn read_to_buffer<T: Read>(
 			Err(e) => return Err(SortError::message(e.to_string())),
 		}
 	}
+}
+
+/// Make `buffer` (all of it filled) one read longer: by `want`, at most
+/// [`ALLOC_CHUNK_SIZE`], so only the bytes the next read takes are
+/// zero-filled, never a budget's worth ahead of a short input.
+///
+/// The capacity grows geometrically, so a long line costs a few copies of
+/// the buffer, not one per read: one per read, on an allocator that moves a
+/// large block to grow it (Windows), copies the line thousands of times with
+/// both blocks live. It never passes `line_cap`, the end of the line not
+/// ended yet plus the one byte that shows it is too long (input held,
+/// [`crate::held::input_max`]); a doubling that would stop just short of it
+/// goes to it at once, as a last copy of a few bytes would hold the old and
+/// the new block together. Within the budget (`within_budget`: the chunk has
+/// room) it never passes `filled + want` either: the budget counts the
+/// length, and `Vec`'s own growth would reserve twice the capacity.
+fn grow_for_read(buffer: &mut Vec<u8>, filled: usize, want: usize, within_budget: bool, line_cap: usize) {
+	let len = (filled + want.min(ALLOC_CHUNK_SIZE)).min(line_cap).max(filled + 1);
+	if len > buffer.capacity() {
+		let mut cap = len.max(buffer.capacity().saturating_mul(2)).min(line_cap);
+		if line_cap - cap < cap / 2 {
+			cap = line_cap;
+		}
+		if within_budget {
+			cap = cap.min(filled.saturating_add(want));
+		}
+		buffer.reserve_exact(cap.max(len) - buffer.len());
+	}
+	buffer.resize(len, 0);
 }
 
 /// Where a chunk of `buffer[..filled]` ends to stay within `budget`, if the
@@ -1413,12 +1459,43 @@ mod tests {
 			0,
 			b'\n',
 			&settings.cancel,
+			settings.input_max,
 		)
 		.expect("read");
 		assert!(fill.more, "the input is larger than one chunk");
 		assert!(fill.complete > BUDGET / 4, "a chunk of only {} bytes", fill.complete);
 		let held = buffer.capacity();
 		assert!(held <= BUDGET, "the buffer holds {held} bytes for a budget of {BUDGET}");
+	}
+
+	// Failure mode: a line longer than the chunk's budget grew the buffer by
+	// one read (64 KiB) at a time, each growth a reallocation: on Windows,
+	// which moves a large block to grow it, `cat xs | sort` of a 384 MiB line
+	// took 88 s and peaked at 497 MiB, old and new block live together. And
+	// within the budget the buffer was zero-filled a doubling ahead of data.
+	#[test]
+	fn a_long_line_grows_the_buffer_geometrically_up_to_its_cap() {
+		const LINE_CAP: usize = (4 << 20) + 1;
+		for within_budget in [false, true] {
+			let mut buffer = Vec::new();
+			let mut grows = 0;
+			let mut capacity = 0;
+			while buffer.len() < LINE_CAP {
+				let filled = buffer.len();
+				let want = if within_budget { LINE_CAP } else { ALLOC_CHUNK_SIZE };
+				super::grow_for_read(&mut buffer, filled, want, within_budget, LINE_CAP);
+				assert!(buffer.len() - filled <= ALLOC_CHUNK_SIZE, "zero-filled {} bytes ahead", buffer.len() - filled);
+				if buffer.capacity() != capacity {
+					grows += 1;
+					capacity = buffer.capacity();
+				}
+				assert!(capacity <= LINE_CAP, "capacity {capacity} past the line's cap {LINE_CAP}");
+			}
+			// 64 KiB doubled to 2 MiB, then the cap at once: 4 MiB would stop
+			// one byte short of it.
+			assert_eq!(grows, 7, "within budget: {within_budget}");
+			assert_eq!(capacity, LINE_CAP);
+		}
 	}
 
 	// Failure mode: a chunk that recycled a large buffer read up to 64 KiB
@@ -2005,6 +2082,7 @@ fn write_lines<T: Write>(lines: &[Line], writer: &mut T, separator: u8) {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
 mod tests {
 	use std::io::{Cursor, Read};
 
@@ -2063,7 +2141,7 @@ mod wasi {
 //! WASI single-threaded sort: read all input into memory, sort, and output.
 //! Threads are not available on WASI, so we bypass the chunked/threaded path.
 
-use std::{cmp::Ordering, io::Read};
+use std::cmp::Ordering;
 
 use itertools::Itertools;
 
@@ -2085,12 +2163,11 @@ pub fn ext_sort(
 ) -> SortResult<()> {
 	let separator = settings.line_ending.into();
 	// Read all input into memory at once. Unlike the threaded path which uses
-	// chunked buffered reads, WASI has no threads so we accept the memory cost.
-	// Note: there is no size limit here — WASI targets are expected to handle
-	// moderately sized inputs; very large files may cause OOM.
+	// chunked buffered reads, WASI has no threads so we accept the memory cost,
+	// up to the limit on input held.
 	let mut input = Vec::new();
 	for file in files {
-		file?.read_to_end(&mut input)?;
+		crate::held::read_to_end(&mut file?, &mut input)?;
 	}
 	if input.is_empty() {
 		return Ok(());
@@ -3470,7 +3547,7 @@ use std::{
 	ffi::{OsStr, OsString},
 	fmt::NumBuffer,
 	hash::{Hash, Hasher},
-	io::{BufRead, BufReader, BufWriter, Read, Write},
+	io::{BufWriter, Read, Write},
 	num::IntErrorKind,
 	ops::Range,
 	path::{Path, PathBuf},
@@ -3506,6 +3583,7 @@ use uucore::{
 };
 
 use crate::{
+	held,
 	host::{Host, Utility, format_usage, rayon_global_pool_available},
 	locale::{collation_locale_failed, numeric_symbols, shell_collator, shell_locale},
 	sort::{
@@ -3846,6 +3924,10 @@ pub struct GlobalSettings {
 	parallelism:             Parallelism,
 	precomputed:             Precomputed,
 	cancel:                  Arc<AtomicBool>,
+	/// The most bytes a chunk's buffer may hold for its line not ended yet
+	/// ([`held::input_max`], taken on the thread that parses the command
+	/// line: chunks are read on others).
+	input_max:               usize,
 }
 
 /// The pool `sort_by` runs on.
@@ -4053,6 +4135,7 @@ impl Default for GlobalSettings {
 			parallelism:             Parallelism::Global,
 			cancel:                  Arc::new(AtomicBool::new(false)),
 			precomputed:             Precomputed::default(),
+			input_max:               held::input_max(),
 		}
 	}
 }
@@ -5732,22 +5815,32 @@ fn uu_sort(host: &mut Host, matches: &ArgMatches, legacy_warnings: &[LegacyKeyWa
 
 		let mut files = Vec::new();
 
+		// The list and the names taken from it are input held: past the limit
+		// the read fails as any read of the list does.
+		let limit = held::input_max();
+		let mut bytes = Vec::new();
 		// sort errors with "cannot open: [...]" instead of "cannot read: [...]" here
-		let reader: Box<dyn Read + Send> = if files0_arg == OsStr::new(STDIN_FILE) {
-			let mut bytes = Vec::new();
-			host.stdin
-				.read_to_end(&mut bytes)
+		if files0_arg == OsStr::new(STDIN_FILE) {
+			held::read_to_end(&mut host.stdin, &mut bytes)
 				.map_err(|error| SortError::ReadFailed { path: PathBuf::from(STDIN_FILE), error })?;
-			Box::new(std::io::Cursor::new(bytes))
 		} else {
-			open_with_open_failed_error(&fs, &files0_from)?
-		};
-		let buf_reader = BufReader::new(reader);
-		for (line_num, line_res) in buf_reader.split(b'\0').enumerate() {
-			let line =
-				line_res.map_err(|error| SortError::ReadFailed { path: files0_from.clone(), error })?;
+			let mut reader = open_with_open_failed_error(&fs, &files0_from)?;
+			held::read_to_end(&mut reader, &mut bytes)
+				.map_err(|error| SortError::ReadFailed { path: files0_from.clone(), error })?;
+		}
+		// Names end at each NUL; a final NUL ends the last name, as
+		// `BufRead::split` reads them.
+		let names = bytes.strip_suffix(b"\0").unwrap_or(&bytes);
+		let names = (!bytes.is_empty()).then(|| names.split(|byte| *byte == 0)).into_iter().flatten();
+		let mut held_bytes = bytes.len();
+		for (line_num, line) in names.enumerate() {
+			held_bytes += line.len() + size_of::<OsString>();
+			held::check_limit(held_bytes, limit).map_err(|error| SortError::ReadFailed {
+				path: files0_from.clone(),
+				error: error.into(),
+			})?;
 			let f =
-				std::str::from_utf8(&line).expect("Could not parse string from zero terminated input.");
+				std::str::from_utf8(line).expect("Could not parse string from zero terminated input.");
 			match f {
 				STDIN_FILE => {
 					return Err(SortError::MinusInStdIn.into());
@@ -6939,6 +7032,7 @@ fn format_error_message(error: &ParseSizeError, s: &str, option: &str) -> String
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
 mod tests {
 
 	use super::*;
@@ -7440,5 +7534,35 @@ mod tests {
 		let (code, capture) = run_util::<Sort>(&["-o", "-t=", "in"], "", dir.path());
 		assert_eq!(code, 0, "{}", capture.err());
 		assert_eq!(std::fs::read_to_string(dir.path().join("-t=")).expect("output"), "c\nd\n");
+	}
+
+
+	/// Contract: a chunk holds at most one line past the limit's worth of an
+	/// unended line: past it sort fails with the named error; lines within it
+	/// sort however much input there is. `--files0-from` holds its list the
+	/// same way. The status is GNU sort's for a failed read, also under `-c`,
+	/// 2: GNU coreutils 9.5 src/sort.c:126 `SORT_FAILURE = 2`; :1802-1803
+	/// `fillbuf` calls `sort_die (_("read failed"), file)`, which is
+	/// `error (SORT_FAILURE, ...)` (:403-405); under `-c` that read is in
+	/// `check` (:2965), before `exit (... SORT_OUT_OF_ORDER)` (:4861); a
+	/// buffer it cannot grow is `xalloc_die`, which exits with SORT_FAILURE
+	/// after :4351 `initialize_exit_failure (SORT_FAILURE)`; `--files0-from`:
+	/// :4731-4732 `error (SORT_FAILURE, 0, _("cannot read file names from %s")`.
+	#[test]
+	fn held_input_past_the_limit_fails_with_the_named_error() {
+		let _limit = crate::held::TestLimit::set(64);
+		for args in [&[][..], &["-m", "-"], &["-c"]] {
+			let (code, capture) = run_util::<Sort>(args, &"x".repeat(100), "/");
+			assert_eq!(code, 2, "{args:?}: {}", capture.err());
+			assert!(capture.err().contains("input longer than 64 bytes"), "{args:?}: {}", capture.err());
+		}
+		let input: String = (0..50).rev().map(|i| format!("line{i:02}\n")).collect();
+		let (code, capture) = run_util::<Sort>(&[], &input, "/");
+		assert_eq!((code, capture.err().as_str()), (0, ""));
+		assert!(capture.out().starts_with("line00\nline01\n") && capture.out().ends_with("line49\n"));
+		let list = "a\0".repeat(40);
+		let (code, capture) = run_util::<Sort>(&["--files0-from=-"], &list, "/");
+		assert_eq!(code, 2, "{}", capture.err());
+		assert!(capture.err().contains("cannot read: -: input longer than 64 bytes"), "{}", capture.err());
 	}
 }

@@ -32,7 +32,7 @@ use super::{
 	CallOutcome, Cx, Kernel, Shell, host_stdio,
 	proc::{
 		Atom, Awaited, ExecState, Frame, FrameKind, JobState, Live, LoopRec, PendingSub,
-		PendingWrite, Probe, ProbeResult, RedirProgress, Run, Saved, Saves, Scratch, ScratchIo,
+		PendingWrite, Probe, ProbeResult, ReadProgress, RedirProgress, Run, Saved, Saves, Scratch, ScratchIo,
 		ScratchZsh, ScriptKind, Stage, Target, Vproc,
 	},
 	state::{self, Root, Scope},
@@ -425,6 +425,10 @@ struct ScratchImage {
 	/// (a probe that restarts an fs operation clears them itself).
 	probing:      Option<Probe>,
 	input:        Vec<u8>,
+	/// The progress a builtin that reads in parts left for its next run
+	/// ([`super::builtins::Resume`]): a restored `read` continues from it.
+	#[serde(default)]
+	resume:       Option<super::builtins::Resume>,
 	saved:        Vec<SavedImage>,
 	/// A bash `( … )`'s own `{var}` redirections made so far
 	/// ([`ScratchIo::var_fds`]).
@@ -529,7 +533,8 @@ fn scratch_image(
 			.map_or_default(|z| z.more.clone()),
 		probes: sc.probes().to_vec(),
 		probing: sc.probing().cloned(),
-		input: io.map_or_default(|io| io.input.clone()),
+		input: io.and_then(|io| io.read.as_deref()).map_or_default(|r| r.input.to_vec()),
+		resume: io.and_then(|io| io.read.as_deref()).and_then(|r| r.resume.clone()),
 		saved: saved_image(io.map_or_default(|io| io.saved.as_slice()), fds),
 		var_fds: io.and_then(|io| io.var_fds.as_deref().cloned()),
 		children: sc.children.clone(),
@@ -1175,6 +1180,7 @@ impl Shell {
 							&& img.probes.is_empty()
 							&& img.probing.is_none()
 							&& img.input.is_empty()
+							&& img.resume.is_none()
 							&& saved.is_empty()
 							&& img.var_fds.is_none()
 						{
@@ -1190,7 +1196,14 @@ impl Shell {
 								probes: img.probes,
 								probing: img.probing,
 								search: None,
-								input: img.input,
+								read: (!img.input.is_empty() || img.resume.is_some()).then(|| {
+									Box::new(ReadProgress {
+										// An image holds at most the limit (a probe drops what passed it).
+										input: pi_builtins::held::Held::from_vec(img.input).unwrap_or_default(),
+										resume: img.resume,
+										..ReadProgress::default()
+									})
+								}),
 								walk: None,
 								zsh: (!img.redir_more.is_empty()).then(|| {
 									Box::new(ScratchZsh { more: img.redir_more, ..ScratchZsh::default() })

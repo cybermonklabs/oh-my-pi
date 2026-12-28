@@ -2687,8 +2687,10 @@ pub struct ScratchIo {
 	/// PATH search of the probe in flight (boxed: the size guard below,
 	/// and few ops search).
 	pub search:  Option<Box<PathSearch>>,
-	/// Bytes read so far by an `Input`/`Read` probe.
-	pub input:   Vec<u8>,
+	/// What an op that reads input keeps from turn to turn and from part
+	/// to part ([`ReadProgress`]), created on first use ([`Self::read()`]).
+	/// Boxed: the size guard below, and most ops read nothing.
+	pub read:    Option<Box<ReadProgress>>,
 	/// The pathname-expansion walk of the `Glob` probe in flight.
 	pub walk:    Option<Box<super::glob::Walk>>,
 	/// The zsh part ([`ScratchZsh`]), created by zsh code on first use
@@ -2711,13 +2713,15 @@ pub struct ScratchIo {
 impl ScratchIo {
 	/// Clear for the next op, keeping the vectors' allocations.
 	fn clear(&mut self) {
-		let Self { redir, saved, probes, probing, search, input, walk, zsh, var_fds, child } = self;
+		let Self { redir, saved, probes, probing, search, read, walk, zsh, var_fds, child } = self;
 		*redir = RedirProgress::default();
 		saved.clear();
 		probes.clear();
 		*probing = None;
 		*search = None;
-		input.clear();
+		if let Some(r) = read {
+			**r = ReadProgress::default();
+		}
 		*walk = None;
 		if let Some(z) = zsh {
 			z.clear();
@@ -2730,6 +2734,34 @@ impl ScratchIo {
 	pub fn zsh(&mut self) -> &mut ScratchZsh {
 		self.zsh.get_or_insert_with(Box::default)
 	}
+
+	/// The op's read progress, created on first use.
+	pub fn read(&mut self) -> &mut ReadProgress {
+		self.read.get_or_insert_with(Box::default)
+	}
+}
+
+/// What an op that reads input keeps from turn to turn and from part to
+/// part ([`ScratchIo::read`]): the input of the probe in flight, the
+/// counters and the deadline of [`super::probe::pace`], and the builtin's own
+/// progress, from which its next run continues.
+#[derive(Default)]
+pub struct ReadProgress {
+	/// Bytes read so far by an `Input`/`Read` probe, bounded
+	/// ([`pi_builtins::held`]).
+	pub input:      pi_builtins::held::Held,
+	/// Delimiters among `input` (a probe of several lines: `mapfile`), so a
+	/// turn never counts them again.
+	pub seen:       usize,
+	/// Reads of the op's turn, over all its parts.
+	pub turn_reads: u32,
+	/// Bytes of the op's turn, over all its parts.
+	pub turn_bytes: usize,
+	/// The deadline of bash's `read -t` passed ([`super::probe::pace`]).
+	pub expired:    bool,
+	/// The progress a builtin that reads in parts left for its next run
+	/// ([`super::builtins::Resume`]).
+	pub(crate) resume: Option<super::builtins::Resume>,
 }
 
 /// The I/O progress only zsh code keeps ([`ScratchIo::zsh`]).

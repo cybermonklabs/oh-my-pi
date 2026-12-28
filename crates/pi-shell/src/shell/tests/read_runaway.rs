@@ -8,34 +8,47 @@
 //! check a timer, so a bound inside that runtime could not fire: the
 //! test's own thread holds it. A run past the bound keeps its thread; the
 //! test fails and its process (one per test under nextest) ends it.
+//!
+//! The helpers here serve the other `read_runaway_*` modules too: reads of
+//! many parts (`read_runaway_parts`), input held in full
+//! (`read_runaway_held`) and the reviewers' rows (`read_runaway_review`).
+
+#![allow(
+	clippy::disallowed_methods,
+	reason = "test fixtures and /proc reads, not command input the shell holds"
+)]
 
 use std::time::Instant;
 
 use super::*;
-#[cfg(unix)]
 use crate::cancel::AbortReason;
 
-/// The longest a run here may take. Each ends within a few seconds.
-const BOUND: Duration = Duration::from_secs(60);
+/// The longest a run here may take. Each ends within a few seconds; one
+/// that streams 512 MiB through a pipeline of in-process utilities takes
+/// tens of seconds on a slow runner.
+pub(super) const BOUND: Duration = Duration::from_secs(120);
 
 /// The most input one probe holds (`probe::INPUT_MAX`).
-const INPUT_MAX: usize = 256 << 20;
+pub(super) const INPUT_MAX: usize = 256 << 20;
 
 /// What the shell prints for input past [`INPUT_MAX`].
-const TOO_LONG: &str = "input longer than 268435456 bytes";
+pub(super) const TOO_LONG: &str = "input longer than 268435456 bytes";
 
 /// What a bounded run gave: its result, its output (stdout and stderr) and
 /// how long it took.
-#[cfg_attr(not(unix), allow(dead_code, reason = "the rows that read these are unix only"))]
-struct Ran {
-	result:  ShellExecuteResult,
-	output:  String,
-	elapsed: Duration,
+pub(super) struct Ran {
+	pub(super) result:  ShellExecuteResult,
+	pub(super) output:  String,
+	pub(super) elapsed: Duration,
 }
 
 /// Run `command` in `cwd`, stopped by `cancel`, and wait for it at most
 /// [`BOUND`]. Panics when the run did not end by then.
-fn run_bounded(command: &str, cwd: Option<&std::path::Path>, cancel: CancelToken) -> Ran {
+pub(super) fn run_bounded(
+	command: &str,
+	cwd: Option<&std::path::Path>,
+	cancel: CancelToken,
+) -> Ran {
 	let _guard = shell_test_lock().blocking_lock();
 	let (tx, rx) = std::sync::mpsc::channel();
 	let command = command.to_owned();
@@ -69,8 +82,7 @@ fn run_bounded(command: &str, cwd: Option<&std::path::Path>, cancel: CancelToken
 
 /// A token aborted `delay` from now, as the bash tool's cancel aborts a
 /// run.
-#[cfg(unix)]
-fn aborted_after(delay: Duration) -> CancelToken {
+pub(super) fn aborted_after(delay: Duration) -> CancelToken {
 	let mut token = CancelToken::default();
 	let abort = token.emplace_abort_token();
 	std::thread::spawn(move || {
@@ -108,6 +120,9 @@ fn read_t_ends_at_its_deadline_on_an_always_ready_fd() {
 		None,
 		CancelToken::default(),
 	);
+	// 142 = 128 + SIGALRM (14 on Linux and macOS): bash 5.3
+	// builtins/read.def:552 "retval = 128+SIGALRM;"; bash.1, read: "the exit
+	// status is greater than 128".
 	assert_eq!(ran.output, "status=142 x=[]\n");
 	assert!(ran.elapsed >= Duration::from_secs(1), "ended before its deadline: {:?}", ran.elapsed);
 }
@@ -122,12 +137,14 @@ fn read_t_in_a_loop_ends_each_time() {
 		None,
 		CancelToken::default(),
 	);
+	// 142: bash 5.3 builtins/read.def:552 "retval = 128+SIGALRM;" (SIGALRM is
+	// 14).
 	assert_eq!(ran.output, "timed out 142\ntimed out 142\n");
 }
 
 /// The CPU time this process used, user and system.
 #[cfg(unix)]
-fn cpu_time() -> Duration {
+pub(super) fn cpu_time() -> Duration {
 	// SAFETY: an all-zero `rusage` is a valid value of the plain C struct.
 	let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
 	// SAFETY: `usage` is a valid, writable `rusage` for the call.
@@ -140,10 +157,34 @@ fn cpu_time() -> Duration {
 	time(usage.ru_utime) + time(usage.ru_stime)
 }
 
+/// The CPU time this process used, kernel and user.
+#[cfg(windows)]
+pub(super) fn cpu_time() -> Duration {
+	use windows_sys::Win32::{
+		Foundation::FILETIME,
+		System::Threading::{GetCurrentProcess, GetProcessTimes},
+	};
+	let empty = || FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+	let (mut created, mut exited, mut kernel, mut user) = (empty(), empty(), empty(), empty());
+	// SAFETY: the pseudo handle of this process, and four writable FILETIMEs.
+	let ok = unsafe {
+		GetProcessTimes(
+			GetCurrentProcess(),
+			&raw mut created,
+			&raw mut exited,
+			&raw mut kernel,
+			&raw mut user,
+		)
+	};
+	assert_ne!(ok, 0, "UNKNOWN: GetProcessTimes failed");
+	let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+	// FILETIME counts 100 ns.
+	Duration::from_nanos((ticks(kernel) + ticks(user)) * 100)
+}
+
 /// The process is idle after `command` reported: a read that goes on keeps
 /// a worker thread busy, as in the incident.
-#[cfg(unix)]
-fn assert_idle(command: &str) {
+pub(super) fn assert_idle(command: &str) {
 	let before = cpu_time();
 	std::thread::sleep(Duration::from_secs(2));
 	let used = cpu_time().saturating_sub(before);
@@ -153,16 +194,33 @@ fn assert_idle(command: &str) {
 	);
 }
 
+/// `text` cut to its first and last 300 characters: a run's output can
+/// hold millions of `select` menus.
+pub(super) fn shown(text: &str) -> String {
+	let chars: Vec<char> = text.chars().collect();
+	if chars.len() <= 600 {
+		return format!("{text:?}");
+	}
+	let head: String = chars[..300].iter().collect();
+	let tail: String = chars[chars.len() - 300..].iter().collect();
+	format!("{head:?} … ({} characters) … {tail:?}", chars.len())
+}
+
 /// The cancelled run `ran` of `command` stopped: the script went no
 /// further, and the process is idle once the run reported. A cancelled
 /// run reports after `CANCEL_RUN_GRACE` even when its command never
 /// stops (the run's task is dropped).
-#[cfg(unix)]
-fn assert_stopped(ran: &Ran, command: &str) {
+pub(super) fn assert_stopped(ran: &Ran, command: &str) {
+	eprintln!(
+		"{command}: reported after {:?}, {} bytes of output, {:?}",
+		ran.elapsed,
+		ran.output.len(),
+		ran.result
+	);
 	assert!(
 		!ran.output.contains("after"),
-		"{command}: the script ran on: {:?} {:?}",
-		ran.output,
+		"{command}: the script ran on: {} {:?}",
+		shown(&ran.output),
 		ran.result
 	);
 	assert_idle(command);
@@ -228,6 +286,8 @@ fn timeout_ends_cat_and_head_of_an_always_ready_file() {
 		"PATH=/definitely-missing timeout 1 head -c -1 /dev/zero > /dev/null; echo \"status=$?\"",
 	] {
 		let ran = run_bounded(command, None, CancelToken::default());
+		// 124: GNU coreutils manual, "timeout invocation": "124 if command times
+		// out, and --preserve-status is not specified".
 		assert!(ran.output.ends_with("status=124\n"), "{command}: {:?}", ran.output);
 		assert_idle(command);
 	}
@@ -249,38 +309,21 @@ fn read_drops_nuls() {
 /// Defect 3: a run of NULs holds one byte. 512 MiB of NULs (a sparse file)
 /// read as one line take no memory and no limit: status 1 (no newline),
 /// an empty line, no message. Before, every NUL was kept until the line
-/// ended: the peak resident set grew by more than the file.
-#[cfg(target_os = "linux")]
+/// ended: the peak resident set grew by more than the file. On every
+/// platform (the peak working set on Windows).
 #[test]
 fn nuls_read_as_one_line_hold_no_memory() {
+	use super::read_runaway_kit::{run_measured, zeros};
 	let dir = tempfile::tempdir().expect("temp dir");
-	let file = fs::File::create(dir.path().join("zeros")).expect("create zeros");
-	file.set_len(2 * INPUT_MAX as u64).expect("size zeros");
-	drop(file);
-	let peak = || -> usize {
-		let status = fs::read_to_string("/proc/self/status").expect("read /proc/self/status");
-		let line = status
-			.lines()
-			.find(|line| line.starts_with("VmHWM:"))
-			.expect("UNKNOWN: /proc/self/status has no VmHWM line");
-		line["VmHWM:".len()..]
-			.trim()
-			.trim_end_matches(" kB")
-			.parse::<usize>()
-			.expect("VmHWM in kB")
-			* 1024
-	};
-	// Reset the peak to the current resident set (`clear_refs` 5).
-	fs::write("/proc/self/clear_refs", "5").expect("UNKNOWN: cannot reset the peak resident set");
-	let before = peak();
-	let ran = run_bounded(
-		"read x < zeros; echo \"status=$? x=[$x]\"",
-		Some(dir.path()),
-		CancelToken::default(),
-	);
-	let grew = peak().saturating_sub(before);
-	assert_eq!(ran.output, "status=1 x=[]\n");
-	assert!(grew < 128 << 20, "the peak resident set grew by {} MiB", grew >> 20);
+	zeros(dir.path(), "zeros", 2 * INPUT_MAX);
+	let measured =
+		run_measured("read x < zeros; echo \"status=$? x=[$x]\"", Some(dir.path()), 640 << 20);
+	assert!(!measured.watched, "cancelled by the watchdog");
+	// 1 at end of file: bash 5.3 builtins/read.def:947 "retval = eof ?
+	// EXECUTION_FAILURE : EXECUTION_SUCCESS;", shell.h:52 "#define
+	// EXECUTION_FAILURE 1".
+	assert_eq!(measured.ran.output, "status=1 x=[]\n");
+	assert!(measured.grew < 128 << 20, "the peak resident set grew by {} MiB", measured.grew_mib());
 }
 
 /// Defect 3: a line past [`INPUT_MAX`] fails with bash's read error
@@ -299,10 +342,13 @@ fn read_of_a_line_past_the_limit_fails() {
 		"{:?}",
 		ran.output
 	);
+	// 1 on a read error: bash 5.3 builtins/read.def:909-913 (builtin_error "read
+	// error", then EXECUTION_FAILURE), shell.h:52 "#define EXECUTION_FAILURE 1".
 	assert!(ran.output.ends_with("status=1 len=0\n"), "{:?}", ran.output);
 }
 
-/// The probe limit holds for `mapfile`, `$(< file)` and `.` too.
+/// The probe limit holds for `mapfile`, `$(< file)` and `.` too. `$(< file)`
+/// past the limit is empty with a non-zero status (before, status 0).
 #[test]
 fn whole_input_reads_past_the_limit_fail() {
 	let dir = big_file();
@@ -314,11 +360,35 @@ fn whole_input_reads_past_the_limit_fail() {
 	);
 	let out = &ran.output;
 	assert!(out.contains(&format!("mapfile: read error: 0: {TOO_LONG}")), "{out:?}");
+	// 1: the contract's status for mapfile's read error, as at c4b40f06. Bash's
+	// own mapfile (builtins/mapfile.def:187-219) stops at a failed zgetline and
+	// returns EXECUTION_SUCCESS; 1 is EXECUTION_FAILURE (shell.h:52), as
+	// read.def:913 returns.
 	assert!(out.contains("mapfile=1 n=0\n"), "{out:?}");
 	assert!(out.contains(&format!("command substitution: {TOO_LONG}")), "{out:?}");
-	assert!(out.contains("comsub=0 len=0\n"), "{out:?}");
+	assert!(out.contains(" len=0\n"), "{out:?}");
+	// Non-zero only: the contract asks a non-zero status here, not a value.
+	assert!(
+		number_after(out, "comsub=").is_some_and(|status| status != 0),
+		"the substitution's status is 0: {out:?}"
+	);
 	assert!(out.contains(&format!("big: {TOO_LONG}")), "{out:?}");
+	// 1: bash 5.3 builtins/evalfile.c:173-176 (a failed read goes to
+	// file_error_and_exit) and :129 (with FEVAL_BUILTIN, set by source_file, it
+	// returns EXECUTION_FAILURE, 1 in shell.h:52); source.def:36 "fails if
+	// FILENAME cannot be read".
 	assert!(out.contains("source=1\n"), "{out:?}");
+}
+
+/// The number printed after the last `key` in `text` (`status=` and the
+/// like); `None` when there is none.
+pub(super) fn number_after(text: &str, key: &str) -> Option<i64> {
+	let at = text.rfind(key)? + key.len();
+	let digits: String = text[at..]
+		.chars()
+		.take_while(|c| c.is_ascii_digit() || *c == '-')
+		.collect();
+	digits.parse().ok()
 }
 
 /// `mapfile` of input that never ends reaches the limit and fails, in
@@ -337,5 +407,8 @@ fn mapfile_of_an_endless_fd_fails_at_the_limit() {
 		"{:?}",
 		ran.output
 	);
+	// 1: the contract's status for mapfile's read error (see
+	// `whole_input_reads_past_the_limit_fail`; bash's own mapfile.def:219
+	// returns 0).
 	assert!(ran.output.ends_with("status=1 n=0\n"), "{:?}", ran.output);
 }

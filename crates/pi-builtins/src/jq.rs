@@ -510,7 +510,7 @@ def tonumber: tonumber_;
 		let counts_lines = core::cell::Cell::new(code.contains("input_line_number"));
 		let read = |import: load::Import<&str, PathBuf>| -> Result<File<String, PathBuf>, String> {
 			let path = find_import(fs, &import, paths, "jq")?;
-			let code = fs.read_to_string(&path).map_err(|e| e.to_string())?;
+			let code = crate::held::read_file_to_string(fs, &path).map_err(|e| e.to_string())?;
 			counts_lines.update(|v| v || code.contains("input_line_number"));
 			Ok(File { code, path })
 		};
@@ -869,31 +869,32 @@ mod read {
 		rc::Rc,
 	};
 
-	use jaq_json::read::{parse_many, read_many};
+	use jaq_json::read::read_many;
 	use pi_vfs::BlockingFs;
 	use self_cell::self_cell;
 
 	use super::{Cli, Val};
 
-	/// Read a whole file through the injected filesystem into owned bytes.
+	/// Read a whole file through the injected filesystem into owned bytes:
+	/// input held, so past the limit the read fails.
 	///
 	/// Never memory-mapped: jq runs inside the host process, where a concurrent
 	/// truncation of a mapped file would SIGBUS the whole host.
 	pub fn load_file(fs: &BlockingFs, path: &Path) -> io::Result<Vec<u8>> {
-		let mut bytes = Vec::new();
-		fs.open(path)?.read_to_end(&mut bytes)?;
-		Ok(bytes)
+		crate::held::read_file(fs, path)
 	}
 
-	pub fn invalid_data(e: impl std::error::Error + Send + Sync + 'static) -> std::io::Error {
-		io::Error::new(io::ErrorKind::InvalidData, e)
-	}
-
+	/// All values of the JSON file at `path`, as one array: its text and the
+	/// values parsed from it are held together ([`Bounded`]).
 	pub fn json_array(fs: &BlockingFs, path: &Path) -> io::Result<Val> {
-		parse_many(json_bytes(&load_file(fs, path)?)).map(|r| r.map_err(invalid_data)).collect()
+		let bytes = load_file(fs, path)?;
+		let read = Bounded::new(&bytes[..], Rc::new(Cell::new(0)), bytes.len(), true);
+		read_many(json_reader(read)?).collect()
 	}
 
-	/// Ignore one UTF-8 BOM at the start of each JSON input, never within a value.
+	/// Ignore one UTF-8 BOM at the start of each JSON input, never within a
+	/// value: what [`json_reader`] reads.
+	#[cfg(test)]
 	fn json_bytes(bytes: &[u8]) -> &[u8] {
 		bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes)
 	}
@@ -955,17 +956,128 @@ mod read {
 			return Box::new(core::iter::once_with(move || {
 				enter();
 				let mut buf = Vec::new();
-				read.read_to_end(&mut buf)?;
+				crate::held::read_to_end(&mut read, &mut buf)?;
 				pos.lines.set(memchr::memchr_iter(b'\n', &buf).count());
 				Ok(Val::utf8_str(buf))
 			}));
 		}
 		let (raw, lines) = (cli.raw_input, Rc::clone(&pos.lines));
+		// The memory one value takes (all values, slurped) is input held.
+		let taken = Rc::new(Cell::new(0));
+		let read = Bounded::new(read, Rc::clone(&taken), 0, !raw);
+		let slurp = cli.slurp;
 		let stream = core::iter::once_with(move || {
 			enter();
 			values(raw, read, lines, count_lines)
 		});
-		collect_if(cli.slurp, stream.flatten())
+		let stream = stream.flatten().inspect(move |value| {
+			if !slurp && value.is_ok() {
+				taken.set(0);
+			}
+		});
+		collect_if(cli.slurp, stream)
+	}
+
+	/// What a parsed value holds for each value and member beside the bytes
+	/// of its text: its `Val`, its slot in the array or object holding it
+	/// (`Vec` growth, a map entry and its index) and the container's own
+	/// allocation, estimated.
+	const NODE_BYTES: usize = 64;
+
+	/// What a string holds beside its bytes: its shared allocation's counts
+	/// and header, estimated.
+	const STRING_BYTES: usize = 32;
+
+	/// Where a scan of JSON text is: inside a string, after a backslash.
+	#[derive(Clone, Copy, Default)]
+	struct Scan {
+		in_string: bool,
+		escaped:   bool,
+	}
+
+	impl Scan {
+		/// The memory the values parsed from `text`, the next bytes of the
+		/// input, take: every byte of a string, key, number or literal,
+		/// [`STRING_BYTES`] for each string and [`NODE_BYTES`] for each
+		/// array, object, element and member (each `[`, `{`, `,` and `:`).
+		/// White space takes none.
+		fn cost(&mut self, text: &[u8]) -> usize {
+			let mut cost = 0usize;
+			for &byte in text {
+				if self.in_string {
+					if self.escaped {
+						self.escaped = false;
+						cost += 1;
+					} else if byte == b'\\' {
+						self.escaped = true;
+					} else if byte == b'"' {
+						self.in_string = false;
+					} else {
+						cost += 1;
+					}
+				} else {
+					cost = cost.saturating_add(match byte {
+						b'"' => {
+							self.in_string = true;
+							STRING_BYTES
+						},
+						b'[' | b'{' | b',' | b':' => NODE_BYTES,
+						b' ' | b'\t' | b'\n' | b'\r' => 0,
+						_ => 1,
+					});
+				}
+			}
+			cost
+		}
+	}
+
+	/// A reader that fails once the input it has handed out since `taken`
+	/// was last reset (the input of one value, or of all values slurped)
+	/// would take more than [`crate::held::input_max`] bytes in memory beside
+	/// the `beside` bytes held with it (a file operand's text).
+	///
+	/// JSON input is counted as the values parsed from it take memory
+	/// ([`Scan::cost`]), not by its length: `[[],[],...]` takes far more as
+	/// values than as text. Raw input (`-R`) is counted by its bytes.
+	struct Bounded<R> {
+		read:   R,
+		taken:  Rc<Cell<usize>>,
+		beside: usize,
+		limit:  usize,
+		json:   Option<Scan>,
+	}
+
+	impl<R> Bounded<R> {
+		fn new(read: R, taken: Rc<Cell<usize>>, beside: usize, json: bool) -> Self {
+			let json = json.then(Scan::default);
+			Self { read, taken, beside, limit: crate::held::input_max(), json }
+		}
+	}
+
+	impl<R: BufRead> Read for Bounded<R> {
+		fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+			let available = self.fill_buf()?;
+			let n = available.len().min(buf.len());
+			buf[..n].copy_from_slice(&available[..n]);
+			self.consume(n);
+			Ok(n)
+		}
+	}
+
+	impl<R: BufRead> BufRead for Bounded<R> {
+		fn fill_buf(&mut self) -> io::Result<&[u8]> {
+			crate::held::check_limit(self.taken.get().saturating_add(self.beside), self.limit)?;
+			self.read.fill_buf()
+		}
+
+		fn consume(&mut self, n: usize) {
+			let cost = match (&mut self.json, self.read.fill_buf()) {
+				(Some(scan), Ok(text)) => scan.cost(&text[..n.min(text.len())]),
+				_ => n,
+			};
+			self.taken.update(|taken| taken.saturating_add(cost));
+			self.read.consume(n);
+		}
 	}
 
 	/// Input values read from the file operands, which jq treats as one stream:
@@ -980,26 +1092,35 @@ mod read {
 	) -> Vals<'a> {
 		if cli.raw_input && cli.slurp {
 			return Box::new(core::iter::once_with(move || {
+				// All files are held at once: past the limit the slurp fails.
 				let mut all = Vec::new();
 				for (name, bytes) in files {
 					pos.enter(name);
-					all.extend_from_slice(&bytes);
+					crate::held::append_within(&mut all, &bytes, crate::held::input_max())?;
 					pos.lines.set(memchr::memchr_iter(b'\n', &bytes).count());
 				}
 				Ok(Val::utf8_str(all))
 			}));
 		}
 		let raw = cli.raw_input;
+		// The memory one value takes (all values of all files, slurped) is
+		// input held, beside the text of the file it is read from.
+		let taken = Rc::new(Cell::new(0));
+		let reset = Rc::clone(&taken);
+		let slurp = cli.slurp;
 		let stream = files.flat_map(move |(name, bytes)| {
 			pos.enter(name);
 			let lines = Rc::clone(&pos.lines);
-			FileVals::new(bytes, |bytes| {
-				if raw || count_lines {
-					values(raw, &bytes[..], lines, count_lines)
-				} else {
-					Box::new(parse_many(json_bytes(bytes)).map(|r| r.map_err(invalid_data)))
-				}
+			let taken = Rc::clone(&taken);
+			FileVals::new(bytes, move |bytes| {
+				let read = Bounded::new(&bytes[..], taken, bytes.len(), !raw);
+				values(raw, read, lines, count_lines)
 			})
+		});
+		let stream = stream.inspect(move |value| {
+			if !slurp && value.is_ok() {
+				reset.set(0);
+			}
 		});
 		collect_if(cli.slurp, stream)
 	}
@@ -1052,8 +1173,9 @@ mod read {
 		type Item = io::Result<Val>;
 
 		fn next(&mut self) -> Option<Self::Item> {
+			// One line is input held: past the limit the read fails.
 			let mut line = Vec::new();
-			match self.read.read_until(b'\n', &mut line) {
+			match crate::held::read_until(&mut self.read, b'\n', &mut line) {
 				Ok(0) => None,
 				Ok(_) => {
 					if line.pop_if(|byte| *byte == b'\n').is_some() {
@@ -1092,7 +1214,8 @@ mod read {
 			if self.pos == self.line.len() {
 				self.line.clear();
 				self.pos = 0;
-				self.read.read_until(b'\n', &mut self.line)?;
+				// One line is input held: past the limit the read fails.
+				crate::held::read_until(&mut self.read, b'\n', &mut self.line)?;
 				if self.line.last() == Some(&b'\n') {
 					self.lines.update(|v| v + 1);
 				}
@@ -1119,6 +1242,7 @@ mod read {
 	}
 
 	#[cfg(test)]
+	#[allow(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
 	mod tests {
 		use std::io::{BufReader, Cursor, Read};
 
@@ -1554,7 +1678,7 @@ fn real_main(
 		None => filter::Program::default(),
 		Some(filter) => {
 			let (path, code) = match filter {
-				cli::Filter::FromFile(path) => (path.into(), fs.read_to_string(path)?),
+				cli::Filter::FromFile(path) => (path.into(), crate::held::read_file_to_string(&fs, path)?),
 				cli::Filter::Inline(filter) => ("<inline>".into(), filter.clone()),
 			};
 			filter::parse_compile(&fs, &path, &code, &vars, &cli.library_path)
@@ -1675,7 +1799,7 @@ fn binds(cli: &Cli, fs: &BlockingFs, env: &Val) -> Result<Vec<(String, Val)>, Er
 		Ok((k.to_owned(), jaq_json::read::parse_single(s.as_bytes()).map_err(err)?))
 	});
 	let rawfile = cli.rawfile.iter().map(|(k, path)| {
-		let s = fs.read_to_string(Path::new(path))
+		let s = crate::held::read_file_to_string(fs, Path::new(path))
 			.map_err(|e| Error::Io(Some(format!("{path:?}")), e));
 		Ok((k.to_owned(), Val::from(s?)))
 	});
@@ -1817,7 +1941,9 @@ fn run_tests(
 	stdout: &mut dyn Write,
 	stderr: &mut dyn Write,
 ) -> i32 {
-	let tests = parse_tests(read.lines().map_while(Result::ok));
+	// Each line is input held: one past the limit ends the tests, as a read
+	// error does.
+	let tests = parse_tests(crate::held::lines(read).map_while(Result::ok));
 
 	let (mut passed, mut total) = (0, 0);
 	for test in tests {
@@ -1844,6 +1970,7 @@ fn run_tests(
 
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
 mod tests {
 	use std::{
 		collections::HashMap,
@@ -1890,6 +2017,41 @@ mod tests {
 	fn run_jq(args: &[&str], stdin: &str) -> (i32, String, String) {
 		let (code, capture) = run_util::<Jq>(args, stdin, ".");
 		(code, capture.out(), capture.err())
+	}
+
+	/// Contract: jq bounds the memory of each parsed input value, estimated
+	/// per node (a fixed cost for each value and member, and the bytes of its
+	/// strings, keys and numbers), not the length of its text: an input whose
+	/// value takes more than the limit fails with the named error and a
+	/// non-zero status, also when its text is far shorter, from standard
+	/// input, a file operand or `--slurpfile`. A small value passes, and so
+	/// does a stream of small values longer than the limit. The status is
+	/// jq's for an input it cannot read, 2 (`JQ_ERROR_SYSTEM`, jq 1.7.1
+	/// src/main.c:173): src/util.c:306-307 `if (ferror(state->current_input))`
+	/// / `state->failures++`, then src/main.c:761-762 `ret = JQ_ERROR_SYSTEM`;
+	/// `--slurpfile`: src/main.c:549-553 `Bad JSON in --%s` / `ret =
+	/// JQ_ERROR_SYSTEM`; docs/content/manual/manual.yml:287-289 "exits with 2
+	/// if there was any usage problem or system error".
+	#[test]
+	fn a_value_past_the_limit_fails_with_the_named_error() {
+		let _limit = crate::held::TestLimit::set(4096);
+		// 151 bytes of text; about 6.4 KB as values.
+		let nested = format!("[{}[]]", "[],".repeat(49));
+		let dir = tempfile::tempdir().unwrap();
+		std::fs::write(dir.path().join("in.json"), &nested).unwrap();
+		for (args, stdin) in [
+			(&["-c", "length"][..], nested.as_str()),
+			(&["-c", "length", "in.json"], ""),
+			(&["-n", "-c", "--slurpfile", "v", "in.json", "$v|length"], ""),
+		] {
+			let (code, out, err) = run_jq_in(dir.path().into(), HashMap::new(), args, stdin);
+			assert_eq!((code, out.as_str()), (2, ""), "{args:?}: {err}");
+			assert!(err.contains("input longer than 4096 bytes"), "{args:?}: {err}");
+		}
+		let (code, out, err) = run_jq(&["-c", "length"], "[[],[]]");
+		assert_eq!((code, out.as_str(), err.as_str()), (0, "2\n", ""));
+		let (code, out, err) = run_jq(&["-c", "length"], &"[[],[]]\n".repeat(200));
+		assert_eq!((code, out, err), (0, "2\n".repeat(200), String::new()));
 	}
 
 	/// Records every write it receives, and fails each one when `fail` is set.

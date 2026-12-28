@@ -1006,4 +1006,5 @@ fn device_size(file: &mut pi_vfs::File) -> u64 {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
 mod tests;

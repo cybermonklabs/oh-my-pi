@@ -29,7 +29,7 @@
 
 use std::{
 	collections::HashSet,
-	io::{self, Read, Write},
+	io::{self, Write},
 	path::Path,
 	sync::{Arc, atomic::Ordering},
 };
@@ -867,14 +867,16 @@ fn merge_reader<'a>(
 			Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
 			Err(err) => return Err(err),
 		};
+		// A per-directory filter file is input held: past the limit it fails.
 		let mut data = Vec::new();
-		file.read_to_end(&mut data)?;
+		crate::held::read_to_end(&mut file, &mut data)?;
 		Ok(Some(data))
 	}
 }
 
 /// Fixtures shared by the deletion and backup tests.
 #[cfg(all(test, unix))]
+#[allow(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
 pub(crate) mod test_support {
 	use std::{
 		fs,

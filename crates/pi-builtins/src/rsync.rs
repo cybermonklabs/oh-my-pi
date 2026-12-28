@@ -39,6 +39,7 @@ mod batch;
 mod checksum;
 mod chmod;
 #[cfg(test)]
+#[allow(clippy::disallowed_methods, reason = "test code reads its own fixtures and child output, no command input")]
 mod conformance;
 mod consts;
 mod cstr;

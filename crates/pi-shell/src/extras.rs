@@ -43,6 +43,11 @@
 //! (`while read -r f; do wc -l "$f"; done` keeps its lines) and output arrives
 //! in the pipe as it is written. A closed engine fd is [`Fd::Closed`].
 
+#![deny(
+	clippy::disallowed_methods,
+	reason = "input this code holds goes through pi_builtins::held, the one bounded buffer (clippy.toml)"
+)]
+
 use std::{
 	fmt, io,
 	io::SeekFrom,

@@ -260,6 +260,32 @@ pub struct Ctx<'a, 'c> {
 	/// The replay log entry of the argument whose arithmetic
 	/// [`Self::arith_argument`] replays, until [`Self::arith_end`].
 	pub arith_at:    Option<usize>,
+	/// The progress the run before left ([`Resume`]), and the progress this
+	/// run leaves when it asks for its next part.
+	pub(crate) resume: Option<Resume>,
+}
+
+/// The progress a builtin that reads in parts (each part a probe answered
+/// between two of its runs) leaves for its next run, which continues from
+/// it: no part is read or fed twice, and the answers of the parts it holds
+/// are dropped ([`Resume::consumed`]).
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) enum Resume {
+	/// bash's `read`: the line so far.
+	Read(io::ReadResume),
+	/// zsh's `read`: the bytes so far.
+	ZshRead(zsh_vars::ZshReadResume),
+}
+
+impl Resume {
+	/// Whether the answer of `p` is a part this progress already holds.
+	pub(crate) const fn consumed(&self, p: &Probe) -> bool {
+		let (fd, part, bash) = match self {
+			Self::Read(r) => (r.fd, r.part, true),
+			Self::ZshRead(z) => (z.fd, z.part, false),
+		};
+		matches!(p, Probe::Input { fd: f, part: q, bash_read, .. } if *f == fd && *q < part && *bash_read == bash)
+	}
 }
 
 impl<'a, 'c> Ctx<'a, 'c> {
@@ -288,6 +314,27 @@ impl<'a, 'c> Ctx<'a, 'c> {
 			arrayref: Vec::new(),
 			resumed: 0,
 			arith_at: None,
+			resume: None,
+		}
+	}
+
+	/// The answer to `p`, or a request for it, as [`Self::probe`], without a
+	/// copy: a part of a read holds up to the limit of held input.
+	pub fn probe_ref(&self, p: &Probe) -> Result<&'a ProbeResult, Need> {
+		let probes: &'a [(Probe, ProbeResult)] = self.probes;
+		let at = self.probe_at.get();
+		if let Some((q, r)) = probes.get(at)
+			&& q == p
+		{
+			self.probe_at.set(at + 1);
+			return Ok(r);
+		}
+		match probes.iter().rposition(|(q, _)| q == p) {
+			Some(i) => {
+				self.probe_at.set(i + 1);
+				Ok(&probes[i].1)
+			},
+			None => Err(Need::Probe(p.clone())),
 		}
 	}
 
