@@ -307,8 +307,15 @@ async function retryInventory(): Promise<void> {
 	}
 }
 
+/** A followed client a close ended counts nothing: a daemon reached another way must be followed again. */
+function followingLiveClient(): boolean {
+	return watchedClient !== undefined && (watchedClient as { connected?: boolean }).connected !== false;
+}
+
 /** The watch of the daemon's runtime directory while no daemon answers, and its pending probe. */
 let daemonDirWatch: FSWatcher | undefined;
+/** The directory {@link daemonDirWatch} watches: the runtime directory can move with `OMP_DAEMON_DIR`. */
+let watchedDaemonDir: string | undefined;
 let daemonAppearProbe: NodeJS.Timeout | undefined;
 /** Wait after a change in the runtime directory before probing: a starting daemon binds, then listens. */
 const DAEMON_APPEAR_PROBE_MS = 25;
@@ -320,10 +327,14 @@ const DAEMON_APPEAR_PROBE_MS = 25;
  * followed through the shared-client observer.
  */
 function watchForDaemon(): void {
-	if (daemonDirWatch || watchedClient || process.platform === "win32") return;
+	if (followingLiveClient() || process.platform === "win32") return;
+	const dir = daemonDir();
+	if (daemonDirWatch && watchedDaemonDir === dir) return;
+	stopWatchingForDaemon();
 	try {
 		if (daemonTcpAddress()) return;
-		daemonDirWatch = watchFs(daemonDir(), { persistent: false }, () => scheduleDaemonAppearProbe());
+		daemonDirWatch = watchFs(dir, { persistent: false }, () => scheduleDaemonAppearProbe());
+		watchedDaemonDir = dir;
 	} catch {
 		// No runtime directory yet, or a malformed TCP address: nothing to watch.
 		return;
@@ -336,6 +347,7 @@ function watchForDaemon(): void {
 function stopWatchingForDaemon(): void {
 	daemonDirWatch?.close();
 	daemonDirWatch = undefined;
+	watchedDaemonDir = undefined;
 	clearTimeout(daemonAppearProbe);
 	daemonAppearProbe = undefined;
 }
@@ -352,7 +364,7 @@ function scheduleDaemonAppearProbe(): void {
 /** Probe after a change in the runtime directory; a probe that finds none waits for the next change. */
 async function probeAppearedDaemon(): Promise<void> {
 	if (!daemonDirWatch) return;
-	if (watchedClient) {
+	if (followingLiveClient()) {
 		stopWatchingForDaemon();
 		return;
 	}
@@ -379,7 +391,7 @@ async function probeAppearedDaemon(): Promise<void> {
  * reads busy until the daemon answers or is found absent.
  */
 export function seedServiceBoard(): void {
-	if (boardSeeding || watchedClient) return;
+	if (boardSeeding || followingLiveClient()) return;
 	boardSeeding = true;
 	boardListings++;
 	void (async () => {

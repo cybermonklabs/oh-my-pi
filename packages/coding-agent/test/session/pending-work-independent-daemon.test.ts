@@ -22,6 +22,8 @@ it.skipIf(process.platform === "win32")(
 		delete process.env[DAEMON_TCP_ENV];
 		try {
 			await daemon.kill();
+			// The shared client is process-wide: one an earlier test left must not stand for this daemon dir.
+			await closeDaemonClient();
 			const sessionManager = SessionManager.inMemory(harness.cwd);
 			const runner = new ExtensionRunner(
 				[],
