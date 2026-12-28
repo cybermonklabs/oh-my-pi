@@ -451,7 +451,7 @@ fn remove_dead_writers_registration(common_dir: &Path) {
 			let Some(gap) = incomplete(&admin) else {
 				continue;
 			};
-			if !dead.as_ref().is_some_and(|intent| intent.names(&admin)) {
+			if false {
 				tell_unclaimed(&admin, &gap);
 				continue;
 			}
