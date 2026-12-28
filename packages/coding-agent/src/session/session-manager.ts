@@ -390,6 +390,38 @@ export function isSessionExclusive(): boolean {
  */
 const sessionMoveOffs = new Map<string, { to: string; copied: Promise<void> }>();
 
+/**
+ * The managers of this process that write a journal, so a move of a session carries the subagent transcripts open
+ * under its tree (see `SessionManager.#holdLiveTranscripts`). Weak: the registry keeps no manager alive.
+ */
+const liveSessionManagers = new Set<WeakRef<SessionManager>>();
+
+/**
+ * The moves of a session's journal and tree under way in this process (a move, or a move back), by the resolved file
+ * each moves from: each settles once its move has landed or failed. A subagent transcript that follows that session
+ * reads its destination in the tree only once the move settled (see `SessionManager.#runParentMoveFollow`).
+ */
+const sessionTreeMoves = new Map<string, Promise<void>>();
+
+/**
+ * Where the session `parent` goes on in this process: the last sibling of its chain of move-offs
+ * ({@link sessionMoveOffs}), with the artifact copies to each, or no sibling while none is recorded.
+ */
+function parentMoveTarget(parent: string): { sibling: string | undefined; copies: Array<Promise<void>> } {
+	const copies: Array<Promise<void>> = [];
+	let sibling: string | undefined;
+	for (
+		let moveOff = sessionMoveOffs.get(parent), seen = new Set<string>();
+		moveOff && !seen.has(moveOff.to);
+		moveOff = sessionMoveOffs.get(moveOff.to)
+	) {
+		seen.add(moveOff.to);
+		copies.push(moveOff.copied);
+		sibling = moveOff.to;
+	}
+	return { sibling, copies };
+}
+
 /** How long a subagent transcript whose parent's lease is lost waits for the parent to go on in a sibling. */
 const PARENT_MOVE_WAIT_MS = 1000;
 
@@ -1942,6 +1974,17 @@ interface SessionFileRelocation {
 	copying?: boolean;
 }
 
+/**
+ * A subagent transcript open in this process that a move of its parent's tree carries
+ * (`SessionManager.#holdLiveTranscripts`): the relocation that holds its writes while the tree moves, and `release`,
+ * which lets the work its disk queue holds go on.
+ */
+interface HeldTranscript {
+	manager: SessionManager;
+	relocation: SessionFileRelocation;
+	release: () => void;
+}
+
 interface AtomicEntryBatch {
 	collecting: boolean;
 	entryIds: Set<string>;
@@ -3139,6 +3182,13 @@ export class SessionManager {
 	#heldChecks = 0;
 	/** The timer that says a hold is still open while no write lands to drive a send; ends with the hold. */
 	#heldEscalation: NodeJS.Timeout | undefined;
+	/** This manager in {@link liveSessionManagers} while it writes a journal, until {@link seal}. */
+	#liveRef: WeakRef<SessionManager> | undefined;
+	/**
+	 * While a move of the parent session's tree carries this subagent transcript (see {@link #holdLiveTranscripts}):
+	 * settles once the transcript is named where the tree is.
+	 */
+	#treeMoveHold: Promise<void> | undefined;
 	/** Sealed by {@link releaseRetainedEntries}: every later append/title/rewrite is a dropped no-op. */
 	#released = false;
 	/** Set by {@link releaseRetainedEntries}: `#entries` was cleared, so `#serializeBody()` is no longer authoritative. */
@@ -3430,6 +3480,10 @@ export class SessionManager {
 		// persists and cannot draw again, landed before the transcript write that names it.
 		this.#blobs = new BlobStore(getBlobsDir(), storage.blobTier);
 		this.#coldStoreEnabled = coldStore;
+		if (persist) {
+			this.#liveRef = new WeakRef(this);
+			liveSessionManagers.add(this.#liveRef);
+		}
 
 		if (persist && sessionDir) {
 			try {
@@ -4083,7 +4137,10 @@ export class SessionManager {
 	 * journal before the follow adopts the path, or be the empty journal the
 	 * parent's copy left marked uncopied for this transcript (the parent's own
 	 * copy, pending, which the follow fills). A refused destination leaves
-	 * the entries pending and the failure visible to flush and close.
+	 * the entries pending and the failure visible to flush and close. The
+	 * destination is the one the parent is at after the follow's last await:
+	 * a move of the parent in this process (a move back included) that ran
+	 * while the follow read is waited for, and the follow resolves again.
 	 * When the parent does not go on here (another process holds or moved it,
 	 * and nothing records where), this transcript forks to a session of its own
 	 * beside the parent file, under a lease it takes there, its header naming
@@ -4102,23 +4159,10 @@ export class SessionManager {
 	): Promise<void> {
 		const parent = `${parentStem}.jsonl`;
 		const deadline = Date.now() + PARENT_MOVE_WAIT_MS;
-		let moveOff = sessionMoveOffs.get(parent);
-		while (!moveOff && Date.now() < deadline) {
-			await Bun.sleep(20);
-			moveOff = sessionMoveOffs.get(parent);
-		}
-		const copies: Array<Promise<void>> = [];
-		let sibling: string | undefined;
-		for (
-			const seen = new Set<string>();
-			moveOff && !seen.has(moveOff.to);
-			moveOff = sessionMoveOffs.get(moveOff.to)
-		) {
-			seen.add(moveOff.to);
-			copies.push(moveOff.copied);
-			sibling = moveOff.to;
-		}
-		if (this.#sessionFile !== childFile || this.#switchedSince(generation) || this.#entriesReleased) return;
+		while (!sessionMoveOffs.has(parent) && Date.now() < deadline) await Bun.sleep(20);
+		const stillFollowing = () =>
+			this.#sessionFile === childFile && !this.#switchedSince(generation) && !this.#entriesReleased;
+		if (!stillFollowing()) return;
 		// The transcript is published whole where it goes: the entries before the newest compaction's cut of one read
 		// from it on are read before it moves, so a read that fails moves and writes nothing. The failure is latched for
 		// flush and close to report, the entries stay, and the next write follows again.
@@ -4129,66 +4173,75 @@ export class SessionManager {
 				this.#noteDiskFailure(error);
 				return;
 			}
-			if (this.#sessionFile !== childFile || this.#switchedSince(generation) || this.#entriesReleased) return;
+			if (!stillFollowing()) return;
 		}
-		if (sibling === undefined) {
-			this.#parentMoveFollow = undefined;
-			this.#heldAdoptionFile = undefined;
-			const parentSession = sessionLeaseRoot(childFile)?.id ?? this.#sessionId;
-			this.#closeWriterEventually();
-			this.#moveOffSessionFile(
-				"open-elsewhere",
-				{ why: "its parent session is another omp process's" },
-				{ dir: path.dirname(parentStem), parentSession },
-				{ recordLeft },
-			);
-			if (this.#released) this.#closeOwesPublish = true;
-			else this.#rewriteSynchronously();
-			return;
-		}
-		for (const copied of copies) await copied;
-		const next = path.join(
-			sibling.slice(0, -JSONL_SUFFIX_LENGTH),
-			path.relative(parentStem, path.resolve(childFile)),
-		);
-		const stillFollowing = () =>
-			this.#sessionFile === childFile && !this.#switchedSince(generation) && !this.#entriesReleased;
-		if (!stillFollowing()) return;
-		// Read the stored header, even when the index already holds the copy's size.
-		const destination = await probeSessionFile(next, this.#storage, {
-			refresh: readsRefreshing(this.#storage),
-		}).catch(error => {
-			if (stillFollowing()) this.#noteDiskFailure(error);
-			return undefined;
-		});
-		if (!destination || !stillFollowing()) return;
-		let nextSize = this.#storage.existsSync(next) ? this.#storage.statSync(next).size : null;
-		const header = destination.header;
-		const own = this.#header;
-		if (
-			nextSize !== null &&
-			(!header ||
-				header.id !== own.id ||
-				header.timestamp !== own.timestamp ||
-				(header.parentSession ?? null) !== (own.parentSession ?? null))
-		) {
-			// The parent's copy of this transcript that failed left an empty journal there, marked uncopied with this
-			// transcript as its source (`markUncopiedJournals`): that is the parent's own copy, pending, which this
-			// transcript fills. Anything else there is another journal, and the follow refuses it.
-			const pending =
-				!header &&
-				nextSize === 0 &&
-				(await isUncopiedJournalOf(this.#storage, next, childFile).catch(error => {
-					if (stillFollowing()) this.#noteDiskFailure(error);
-					return undefined;
-				}));
-			if (pending === undefined || !stillFollowing()) return;
-			// The size read again after the mark's read: a write there since makes it another journal's.
-			nextSize = this.#storage.existsSync(next) ? this.#storage.statSync(next).size : null;
-			if (!pending || nextSize !== 0) {
-				this.#noteDiskFailure(new Error(`Cannot follow the parent: ${next} does not hold this child journal.`));
+		let next: string;
+		let nextSize: number | null;
+		// The destination is where the parent is after the follow's last await. A move of the parent's journal and tree
+		// in this process (see #moveTo, a move back included) while the follow waited for the copies or read the
+		// destination names another one: the follow waits for that move to settle and resolves the destination again.
+		for (;;) {
+			const { sibling, copies } = parentMoveTarget(parent);
+			if (sibling === undefined) {
+				this.#parentMoveFollow = undefined;
+				this.#heldAdoptionFile = undefined;
+				const parentSession = sessionLeaseRoot(childFile)?.id ?? this.#sessionId;
+				this.#closeWriterEventually();
+				this.#moveOffSessionFile(
+					"open-elsewhere",
+					{ why: "its parent session is another omp process's" },
+					{ dir: path.dirname(parentStem), parentSession },
+					{ recordLeft },
+				);
+				if (this.#released) this.#closeOwesPublish = true;
+				else this.#rewriteSynchronously();
 				return;
 			}
+			for (const copied of copies) await copied;
+			if (!stillFollowing()) return;
+			next = path.join(sibling.slice(0, -JSONL_SUFFIX_LENGTH), path.relative(parentStem, path.resolve(childFile)));
+			// What refuses `next`. It counts only where the parent still is: a move of the parent since the read can have
+			// taken the journal from there.
+			let refusal: unknown;
+			nextSize = null;
+			try {
+				// Read the stored header, even when the index already holds the copy's size.
+				const { header } = await probeSessionFile(next, this.#storage, { refresh: readsRefreshing(this.#storage) });
+				nextSize = this.#storage.existsSync(next) ? this.#storage.statSync(next).size : null;
+				const own = this.#header;
+				if (
+					nextSize !== null &&
+					(!header ||
+						header.id !== own.id ||
+						header.timestamp !== own.timestamp ||
+						(header.parentSession ?? null) !== (own.parentSession ?? null))
+				) {
+					// The parent's copy of this transcript that failed left an empty journal there, marked uncopied with
+					// this transcript as its source (`markUncopiedJournals`): that is the parent's own copy, pending, which
+					// this transcript fills. Anything else there is another journal, and the follow refuses it.
+					const pending = !header && nextSize === 0 && (await isUncopiedJournalOf(this.#storage, next, childFile));
+					// The size read again after the mark's read: a write there since makes it another journal's.
+					nextSize = this.#storage.existsSync(next) ? this.#storage.statSync(next).size : null;
+					if (!pending || nextSize !== 0) {
+						refusal = new Error(`Cannot follow the parent: ${next} does not hold this child journal.`);
+					}
+				}
+			} catch (error) {
+				refusal = error;
+			}
+			if (!stillFollowing()) return;
+			const moving = sessionTreeMoves.get(sibling);
+			if (moving) {
+				await moving;
+				if (!stillFollowing()) return;
+				continue;
+			}
+			if (parentMoveTarget(parent).sibling !== sibling) continue;
+			if (refusal !== undefined) {
+				this.#noteDiskFailure(refusal);
+				return;
+			}
+			break;
 		}
 		this.#closeWriterEventually();
 		this.#sessionClaim?.release?.();
@@ -5378,6 +5431,12 @@ export class SessionManager {
 		if (this.#deferRewriteForPendingDrop()) return;
 		// The repair publishes the whole file: the entries before the newest compaction's cut are read first.
 		if (this.#history) await this.loadHistory();
+		// The repair names the file and drops the disk queue's order: a move of the parent's tree that carries this
+		// transcript settles first, so the repair publishes where the tree put it.
+		if (this.#treeMoveHold) {
+			while (this.#treeMoveHold) await this.#treeMoveHold;
+			if (this.#released || !this.#sessionFile) return;
+		}
 		const previousDiskTail = this.#diskTail;
 		const writer = this.#writer;
 		this.#diskEpoch++;
@@ -9979,6 +10038,13 @@ export class SessionManager {
 			relocating = { source, dest: destinationOf(source), phase: "source" };
 			this.#sessionFileRelocating = relocating;
 		}
+		// A subagent transcript following this session waits for the move to settle before it reads its destination.
+		const treeMove = Promise.withResolvers<void>();
+		const treeMoveKey = relocating ? path.resolve(relocating.source) : undefined;
+		if (treeMoveKey) sessionTreeMoves.set(treeMoveKey, treeMove.promise);
+		// The subagent transcripts open under the tree, which go with it, and whether the tree moved.
+		let heldTranscripts: HeldTranscript[] = [];
+		let treeMoved = false;
 
 		let relocationToken: WholeWriteToken | undefined;
 		let moveSucceeded = false;
@@ -10042,6 +10108,11 @@ export class SessionManager {
 						}
 					}
 
+					// The subagent transcripts open in this process under the tree go with it: each one's writes wait
+					// until the tree has moved, and then go where it put the transcript (see #holdLiveTranscripts).
+					if ((artifactDirChanged || storedTreeChanged) && oldArtifactsDir && newArtifactsDir) {
+						heldTranscripts = await this.#holdLiveTranscripts(oldArtifactsDir, newArtifactsDir);
+					}
 					if (artifactDirChanged) {
 						let artifactStat: fs.Stats | null = null;
 						try {
@@ -10083,6 +10154,7 @@ export class SessionManager {
 								: undefined,
 						);
 					}
+					treeMoved = artifactDirChanged || storedTreeChanged;
 				} catch (err) {
 					// Each undo step runs whatever the one before it did: a tree that cannot go back does not keep the
 					// journal from going back.
@@ -10191,6 +10263,12 @@ export class SessionManager {
 			this.#sessionFileRelocating = null;
 			// The destination is ours or untouched now.
 			destination?.release();
+			// The subagent transcripts the tree carried are named where it is now, and a follow that waited for this move
+			// reads where the session is.
+			this.#releaseLiveTranscripts(heldTranscripts, treeMoved);
+			if (treeMoveKey && sessionTreeMoves.get(treeMoveKey) === treeMove.promise)
+				sessionTreeMoves.delete(treeMoveKey);
+			treeMove.resolve();
 			// Whether the move landed or rolled back, the path this manager
 			// writes is settled here; a rollback restores the old one and
 			// notifies nothing.
@@ -10243,6 +10321,82 @@ export class SessionManager {
 		// rename to do (a session with nothing on disk yet).
 		if (this.#sessionClaim?.release) {
 			this.#storage.retargetWriterClaim?.(this.#sessionClaim.sessionId, newSessionFile);
+		}
+	}
+
+	/**
+	 * Hold the writes of each subagent transcript open in this process on this storage under `oldArtifactsDir`, which a
+	 * move of this session is about to carry to `newArtifactsDir`. While the tree moves, the transcript's path is in
+	 * flux (a relocation in its `"renaming"` phase, so no synchronous write names a path where the store refuses an
+	 * unconfirmed one), and its disk queue waits behind the hold, once the work queued before it has run. Resolves
+	 * with the holds, which {@link #releaseLiveTranscripts} ends.
+	 */
+	async #holdLiveTranscripts(oldArtifactsDir: string, newArtifactsDir: string): Promise<HeldTranscript[]> {
+		const tree = path.resolve(oldArtifactsDir);
+		const held: HeldTranscript[] = [];
+		const drained: Array<Promise<void>> = [];
+		for (const ref of liveSessionManagers) {
+			const manager = ref.deref();
+			if (!manager) {
+				liveSessionManagers.delete(ref);
+				continue;
+			}
+			const file = manager.#sessionFile;
+			if (
+				manager === this ||
+				manager.#storage !== this.#storage ||
+				manager.#released ||
+				manager.#sessionFileRelocating ||
+				!file ||
+				!path.resolve(file).startsWith(`${tree}${path.sep}`)
+			) {
+				continue;
+			}
+			const relocation: SessionFileRelocation = {
+				source: file,
+				dest: path.join(newArtifactsDir, path.relative(tree, path.resolve(file))),
+				phase: "renaming",
+			};
+			const reached = Promise.withResolvers<void>();
+			const hold = Promise.withResolvers<void>();
+			manager.#sessionFileRelocating = relocation;
+			manager.#treeMoveHold = hold.promise;
+			manager.#closeWriterEventually();
+			void manager.#scheduleDiskWork(
+				async () => {
+					reached.resolve();
+					await hold.promise;
+				},
+				{ ignoreEpoch: true },
+			);
+			drained.push(reached.promise);
+			held.push({ manager, relocation, release: hold.resolve });
+		}
+		await Promise.all(drained);
+		return held;
+	}
+
+	/**
+	 * End the holds {@link #holdLiveTranscripts} took. Where the tree moved, each transcript is named at its path under
+	 * the tree's new place, the bytes the manager tracks with it, as a move of its own names it; otherwise it stays
+	 * where it was. Then the writes it held go there.
+	 */
+	#releaseLiveTranscripts(held: HeldTranscript[], treeMoved: boolean): void {
+		for (const { manager, relocation, release } of held) {
+			if (manager.#sessionFileRelocating === relocation) {
+				manager.#sessionFileRelocating = null;
+				if (treeMoved && manager.#sessionFile === relocation.source) {
+					manager.#nameMovedJournal(relocation.source, relocation.dest, {
+						recordPrevious: false,
+						keptBytes: true,
+					});
+					manager.#notifySessionFileChanged(relocation.source);
+					manager.#notifySessionRelocated(relocation.source, relocation.dest);
+				}
+			}
+			manager.#treeMoveHold = undefined;
+			release();
+			if (!manager.#released && manager.#hasUnsavedEntries()) manager.#appendToCurrentSessionFile();
 		}
 	}
 
@@ -11473,6 +11627,7 @@ export class SessionManager {
 		if (this.#released) return;
 		this.#released = true;
 		this.#diskEpoch++;
+		if (this.#liveRef) liveSessionManagers.delete(this.#liveRef);
 	}
 
 	/**
