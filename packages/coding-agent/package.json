@@ -36,6 +36,7 @@
 		"!src/export/html/template.css",
 		"!src/export/html/template.js",
 		"!src/export/html/share-loader.js",
+		"!src/session/sql-store-fault.image",
 		"dist/cli.js",
 		"dist/tool-views.js",
 		"dist/docs-index.generated.txt",
@@ -607,6 +608,7 @@
 		"@opentelemetry/sdk-metrics": "catalog:",
 		"@opentelemetry/sdk-trace": "catalog:",
 		"axe-core": "4.14.1",
+		"postgres": "catalog:",
 		"puppeteer-core": "catalog:",
 		"yaml": "catalog:"
 	},

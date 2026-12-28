@@ -23,7 +23,7 @@ import {
 	type SqlSessionStorageTransaction,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { SQL } from "bun";
-import { dropSessionStoreTables } from "../helpers/sql-session-storage";
+import { dropSessionStoreTables, openTestStoreClient } from "../helpers/sql-session-storage";
 import {
 	type GatedClient,
 	gatedClient,
@@ -797,7 +797,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				await storage.writeText(file, transcript(ID, "before"));
 				await storage.drain();
 
-				// This pauses the transaction after UPDATE, before Bun.SQL can send COMMIT. Real timers are necessary:
+				// This pauses the transaction after UPDATE and before COMMIT. Real timers are necessary:
 				// PostgreSQL's server-side idle-in-transaction clock and the fence's lock timeout are the behavior under test.
 				gate.close();
 				await gate.paused();
@@ -918,7 +918,8 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				const proxy = TcpProxy.for(url ?? "");
 				const wire = proxy.recordPostgres();
 				try {
-					await using db = await openLeaseDb(adapter, proxy.urlFor(url ?? ""));
+					// The recorder reads the statements only in clear (see TcpProxy.clearUrlFor).
+					await using db = await openLeaseDb(adapter, proxy.clearUrlFor(url ?? ""));
 					// The conditional parameters this server has, read as the store's probe reads them.
 					const placeholders = PG_CONDITIONAL_PARAMETERS.map((_name, index) => `@${index + 1}`).join(", ");
 					const rows = await db.sql(`SELECT name FROM pg_catalog.pg_settings WHERE name IN (${placeholders})`, [
@@ -929,7 +930,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 						`^UPDATE (?:"[^"]+"\\.)?${db.leaseTable} SET heartbeat_at = .* RETURNING session_id$`,
 					);
 					const lease = { expiryMs: 20_000, heartbeatMs: 500 };
-					const storage = await db.open({ dsn: proxy.urlFor(url ?? ""), lease });
+					const storage = await db.open({ dsn: proxy.clearUrlFor(url ?? ""), lease });
 					const file = sessionFile(db);
 					const release = await storage.acquireSessionClaim?.(ID, file);
 					await storage.writeText(file, transcript(ID, "before"));
@@ -980,7 +981,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				await using db = await openLeaseDb(adapter, url ?? "");
 				const lease = { expiryMs: 20_000, heartbeatMs: 300 };
 				// One connection, so the session-level setting below is the one every statement meets.
-				const single = new SQL(db.dsn, { max: 1 });
+				const single = openTestStoreClient(db.dsn, { max: 1 });
 				let refusedStatements = 0;
 				const observe = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
 					async unsafe(query, values) {
@@ -994,7 +995,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				});
 				const observed: SqlSessionStorageClient = {
 					options: single.options,
-					unsafe: observe(single as unknown as SqlSessionStorageTransaction).unsafe,
+					unsafe: observe(single).unsafe,
 					transaction: callback => single.transaction(transaction => callback(observe(transaction))),
 					end: () => single.end(),
 					...reserveWrapped(single, observe),
@@ -1034,12 +1035,12 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				await using db = await openLeaseDb(adapter, url ?? "");
 				// One connection whose own lock_timeout is 1 s, as an SDK caller may set it: a start parameter, the value
 				// each store transaction's opening keeps (`SET LOCAL lock_timeout TO DEFAULT`).
-				const single = new SQL(db.dsn, { max: 1, connection: { lock_timeout: "1s" } });
+				const single = openTestStoreClient(db.dsn, { max: 1, connection: { lock_timeout: "1s" } });
 				const storage = await db.open({
 					lease: STILL,
 					wrap: client => {
 						void client.end?.();
-						return single as unknown as SqlSessionStorageClient;
+						return single;
 					},
 				});
 				const file = sessionFile(db);
@@ -1133,7 +1134,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			await db.open();
 			await db.sql(`DROP TABLE ${db.leaseTable}`);
-			const client = new SQL(db.dsn);
+			const client = openTestStoreClient(db.dsn);
 			try {
 				const options = { client, table: db.table, leaseTable: db.leaseTable, createTable: false };
 				const error = await rejection(SqlSessionStorage.create({ ...options, claims: true }));
@@ -1144,7 +1145,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			}
 		});
 
-		it("gives up a release the database cannot finish within 2 s, and leaves the lease to expire", async () => {
+		it("gives up a release the database cannot finish within 2 s, leaves the lease to expire, and lists the release as not confirmed", async () => {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			const storage = await db.open({ lease: STILL });
 			const file = sessionFile(db);
@@ -1168,7 +1169,227 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			});
 			// The delete the database could not run was rolled back; the unrefreshed row expires on its own.
 			expect((await db.leases(ID)).map(lease => lease.pid)).toEqual([process.pid]);
+			// The store says so, with a time no earlier than the row's own expiry.
+			const row = await storage.readLease(ID);
+			const [report, ...more] = storage.unconfirmedReleases();
+			expect({
+				more,
+				sessionId: report?.sessionId,
+				notBeforeTheRow: Number(row?.expiry) <= (report?.expiresBy ?? 0),
+			}).toEqual({ more: [], sessionId: ID, notBeforeTheRow: true });
+			// The database refuses the delete at its own bound; on a loaded machine the store may stop waiting first.
+			if (report?.reason === "error") expect(report.error).toBeString();
+			else expect(report?.reason).toBe("timeout");
+			// Claimed again by the store, the row is the new claim's, and no release of it waits to be confirmed.
+			const again = await storage.acquireSessionClaim?.(ID, file);
+			expect({ claimed: typeof again, listed: storage.unconfirmedReleases() }).toEqual({
+				claimed: "function",
+				listed: [],
+			});
+			again?.();
+			await storage.drain();
 		}, 30_000);
+
+		it("lists a release whose delete is held past the release's bound as not confirmed until the delete lands; one whose delete lands in time lists nothing", async () => {
+			await using db = await openLeaseDb(adapter, url ?? "");
+			let gate: GatedClient | undefined;
+			const releaseDelete = new RegExp(`^DELETE FROM (?:"[^"]+"\\.)?${db.leaseTable} WHERE session_id = `);
+			const storage = await db.open({
+				lease: STILL,
+				wrap: client => {
+					gate = gatedClient(client, releaseDelete, "before");
+					return gate.client;
+				},
+			});
+			if (!gate) throw new Error("the store's client was not gated");
+			// Control: a release whose delete lands in time is confirmed.
+			const landing = await storage.acquireSessionClaim?.(OTHER_ID, sessionFile(db, OTHER_ID));
+			expect(landing).toBeFunction();
+			landing?.();
+			await storage.drain();
+			expect({ listed: storage.unconfirmedReleases(), rows: await db.leases(OTHER_ID) }).toEqual({
+				listed: [],
+				rows: [],
+			});
+
+			const file = sessionFile(db);
+			const release = await storage.acquireSessionClaim?.(ID, file);
+			expect(release).toBeFunction();
+			await storage.writeText(file, transcript(ID, "owner"));
+			await storage.drain();
+			gate.close();
+			try {
+				const releasedAt = Date.now();
+				release?.();
+				await storage.drain();
+				const drainedAt = Date.now();
+				// The release's delete waits at the gate, not yet sent.
+				await gate.paused();
+				const row = await storage.readLease(ID);
+				const [report, ...more] = storage.unconfirmedReleases();
+				const expiresBy = report?.expiresBy ?? 0;
+				expect({
+					more,
+					sessionId: report?.sessionId,
+					reason: report?.reason,
+					notBeforeTheRow: Number(row?.expiry) <= expiresBy,
+					// Counted from when the store stopped waiting: after the release began, by the time the drain answered.
+					fromTheGiveUp: releasedAt + STILL.expiryMs < expiresBy && expiresBy <= drainedAt + STILL.expiryMs + 1,
+				}).toEqual({ more: [], sessionId: ID, reason: "timeout", notBeforeTheRow: true, fromTheGiveUp: true });
+
+				// The held delete lands: the release is confirmed then, and the row is gone.
+				gate.open();
+				await until(() => storage.unconfirmedReleases().length === 0, 10_000, { what: "the held delete to land" });
+				expect(await db.leases(ID)).toEqual([]);
+			} finally {
+				// A failed check lets the held delete go too, so the tables can be dropped.
+				gate.open();
+			}
+		}, 30_000);
+
+		it.skipIf(adapter !== "postgres")(
+			"keeps a claim the store takes again while the delete of a release that stopped waiting is still out: the claim waits for that delete, which then cannot remove it",
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				let gate: GatedClient | undefined;
+				const releaseDelete = new RegExp(`^DELETE FROM (?:"[^"]+"\\.)?${db.leaseTable} WHERE session_id = `);
+				const storage = await db.open({
+					lease: STILL,
+					wrap: client => {
+						gate = gatedClient(client, releaseDelete, "before");
+						return gate.client;
+					},
+				});
+				if (!gate) throw new Error("the store's client was not gated");
+				const file = sessionFile(db);
+				const release = await storage.acquireSessionClaim?.(ID, file);
+				expect(release).toBeFunction();
+				await storage.writeText(file, transcript(ID, "owner"));
+				await storage.drain();
+				gate.close();
+				try {
+					release?.();
+					await storage.drain();
+					// The release's delete waits at the gate, not yet sent, and the release stopped waiting for it.
+					await gate.paused();
+					expect(storage.unconfirmedReleases().map(report => report.reason)).toEqual(["timeout"]);
+					// Age the row the release left, so a claim statement that takes it shows as a fresh heartbeat.
+					await db.ageLease(ID, 60_000);
+					const claiming = storage.acquireSessionClaim?.(ID, file);
+					// Before the fix the claim took the row at once, the delete still out. The bound is how long the test
+					// looks for that; the claim that waits for the delete takes nothing in it.
+					const tookRowFirst = await until(
+						async () => ((await db.leases(ID))[0]?.ageMs ?? Number.POSITIVE_INFINITY) < 30_000,
+						5000,
+						{
+							what: "the claim statement to take the row",
+						},
+					).then(
+						() => true,
+						() => false,
+					);
+					const listedWhileOut = storage.unconfirmedReleases().map(report => report.sessionId);
+
+					// The delete lands; the claim goes on after it.
+					gate.open();
+					const again = await claiming;
+					const outcome = await storage
+						.writeText(file, transcript(ID, "after the claim was taken again"))
+						.then(() => storage.drain())
+						.then(
+							() => "written",
+							(err: unknown) => String(err),
+						);
+					expect({
+						tookRowFirst,
+						listedWhileOut,
+						claimed: typeof again,
+						outcome,
+						rows: (await db.leases(ID)).map(row => row.pid),
+						listed: storage.unconfirmedReleases(),
+						lost: storage.sessionClaimLost?.(ID),
+					}).toEqual({
+						tookRowFirst: false,
+						listedWhileOut: [ID],
+						claimed: "function",
+						outcome: "written",
+						rows: [process.pid],
+						listed: [],
+						lost: false,
+					});
+					expect((await db.row(file))?.content).toBe(transcript(ID, "after the claim was taken again"));
+					again?.();
+					await storage.drain();
+				} finally {
+					// A failed check lets the held delete go too, so the tables can be dropped.
+					gate.open();
+				}
+			},
+			30_000,
+		);
+
+		it.skipIf(adapter !== "postgres")(
+			"counts a release's listed expiry from a heartbeat sent before the release that refreshes the row after the release stopped waiting",
+			async () => {
+				await using db = await openLeaseDb(adapter, url ?? "");
+				let beatGate: GatedClient | undefined;
+				let deleteGate: GatedClient | undefined;
+				// The heartbeat's own bounds come after its opening and before its update: held there, it has refreshed nothing.
+				const beatBounds = /^SET LOCAL lock_timeout = \d+; SET LOCAL idle_in_transaction_session_timeout = \d+$/;
+				const releaseDelete = new RegExp(`^DELETE FROM (?:"[^"]+"\\.)?${db.leaseTable} WHERE session_id = `);
+				const lease = { expiryMs: STILL.expiryMs, heartbeatMs: SHORT.heartbeatMs };
+				const storage = await db.open({
+					lease,
+					wrap: client => {
+						beatGate = gatedClient(client, beatBounds, "before");
+						deleteGate = gatedClient(beatGate.client, releaseDelete, "before");
+						return deleteGate.client;
+					},
+				});
+				if (!beatGate || !deleteGate) throw new Error("the store's client was not gated");
+				const file = sessionFile(db);
+				const release = await storage.acquireSessionClaim?.(ID, file);
+				expect(release).toBeFunction();
+				await storage.writeText(file, transcript(ID, "owner"));
+				await storage.drain();
+				// A heartbeat that names the claim waits before it refreshes the row.
+				beatGate.close();
+				try {
+					await beatGate.paused();
+					deleteGate.close();
+					release?.();
+					await storage.drain();
+					await deleteGate.paused();
+					const before = await storage.readLease(ID);
+					expect(storage.unconfirmedReleases().map(report => report.reason)).toEqual(["timeout"]);
+
+					// The heartbeat goes on and refreshes the row the release left.
+					beatGate.open();
+					await until(async () => Number((await storage.readLease(ID))?.expiry) > Number(before?.expiry), 10_000, {
+						what: "the held heartbeat to refresh the released row",
+					});
+					const refreshed = await storage.readLease(ID);
+					await until(
+						() => (storage.unconfirmedReleases()[0]?.expiresBy ?? 0) >= Number(refreshed?.expiry),
+						5000,
+						{
+							what: "the listed release to count from the heartbeat's answer",
+						},
+					);
+
+					deleteGate.open();
+					await until(() => storage.unconfirmedReleases().length === 0, 10_000, {
+						what: "the held delete to land",
+					});
+					expect(await db.leases(ID)).toEqual([]);
+				} finally {
+					// A failed check lets the held statements go too, so the tables can be dropped.
+					beatGate.open();
+					deleteGate.open();
+				}
+			},
+			30_000,
+		);
 
 		it(
 			"lets a released row whose delete gave up expire while the store holds another session, so another store claims it",
@@ -1518,6 +1739,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
 				const role = `lease_agent_${process.pid}`;
+				const password = Bun.randomUUIDv7();
 				const parts = `${db.table}_parts`;
 				const blobs = `${db.table}_blobs`;
 				const refs = `${db.table}_refs`;
@@ -1535,7 +1757,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					`CREATE TABLE ${db.leaseTable} (session_id TEXT PRIMARY KEY, holder TEXT NOT NULL, host TEXT NOT NULL, ` +
 						"pid BIGINT NOT NULL, acquired_at BIGINT NOT NULL, heartbeat_at BIGINT NOT NULL)",
 					`CREATE INDEX ${db.leaseTable}_holder ON ${db.leaseTable} (holder)`,
-					`CREATE ROLE ${role} LOGIN`,
+					`CREATE ROLE ${role} LOGIN PASSWORD '${password}'`,
 					`GRANT USAGE, CREATE ON SCHEMA public TO ${role}`,
 					`GRANT SELECT, INSERT, UPDATE, DELETE ON ${db.table}, ${parts}, ${blobs}, ${refs}, ${db.leaseTable} TO ${role}`,
 				]) {
@@ -1543,7 +1765,8 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				}
 				const agentUrl = new URL(db.dsn);
 				agentUrl.username = role;
-				const client = new SQL(agentUrl.toString());
+				agentUrl.password = password;
+				const client = openTestStoreClient(agentUrl.toString());
 				try {
 					const storage = await SqlSessionStorage.create({
 						client,

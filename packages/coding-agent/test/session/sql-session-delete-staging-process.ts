@@ -10,7 +10,7 @@
  */
 import { SqlSessionStorage } from "../../src/session/sql-session-storage";
 import type { SqlSessionStorageClient, SqlSessionStorageTransaction } from "../../src/session/sql-session-storage";
-import { SQL } from "bun";
+import { openTestStoreClient } from "../helpers/sql-session-storage";
 import { reserveWrapped } from "./sql-session-lease-fixture";
 
 interface Config {
@@ -25,7 +25,7 @@ interface Config {
 
 const config = JSON.parse(process.argv[2] ?? "{}") as Config;
 const STAGING = "#staging-";
-const client = new SQL(config.dsn);
+const client = openTestStoreClient(config.dsn, { durable: true });
 const forever = new Promise<never>(() => {});
 
 /**

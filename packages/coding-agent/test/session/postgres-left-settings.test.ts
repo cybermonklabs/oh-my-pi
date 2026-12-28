@@ -9,9 +9,10 @@
  * - `OMP_TEST_SQL_POSTGRES_URL`: the store's server. PostgreSQL directly, as a
  *   login without superuser (the direct leg), or PgBouncer 1.25.2 in
  *   transaction mode with one server connection (the pooled leg). The leg is
- *   read, not set: `inet_server_port()` read through this URL is another port
- *   than the URL's own behind a pooler. Unset, only the server-log rule's rows
- *   run and every database test is skipped.
+ *   read, not set: behind a pooler the process the login names (BackendKeyData)
+ *   is not the backend `pg_backend_pid()` names (`reachesPostgresDirectly`).
+ *   Unset, only the server-log rule's rows run and every database test is
+ *   skipped.
  * - `OMP_TEST_SQL_POSTGRES_ADMIN_URL`: the same database on PostgreSQL
  *   directly, as a superuser. It makes the test's roles and database and reads
  *   what the store wrote. The file's first test fails when it is unset.
@@ -19,8 +20,10 @@
  *   the same database with four server connections. The file's first test
  *   fails in the pooled leg when it is unset.
  *
- * Every local connection must be trusted: the test logs in as its own roles
- * and to its own database with the store's URL, user or database replaced.
+ * The test logs in as a role it makes, with a password it sets, and to a
+ * database it makes, with the store's URL's user and password or database
+ * replaced: the server must accept that role's password, or trust the
+ * connection.
  * The direct leg's last test reads the server log (`log/server.log` in the
  * data directory, written with `log_statement = 'all'`,
  * `log_parameter_max_length = 0` and
@@ -52,6 +55,7 @@ import { postgresWriteIdleCapMs, SqlSessionStorage } from "@oh-my-pi/pi-coding-a
 import { getAgentDir, getBlobsDir, logger, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { type ReservedSQL, SQL } from "bun";
 import {
+	backendPid,
 	checkServerLog,
 	LEFT_MARKER,
 	type LeftClient,
@@ -176,7 +180,7 @@ async function readServer(url: string): Promise<Server> {
 	// A server that never answers holds the file's load 5 s at most, as the transaction test's own read.
 	const sql = new SQL(url, { max: 1, connectionTimeout: 5 });
 	try {
-		const direct = await reachesPostgresDirectly(sql, url);
+		const direct = await reachesPostgresDirectly(url);
 		const [where] = (await sql.unsafe("SELECT session_user::text AS login")) as Rows;
 		const settings = (await sql.unsafe(
 			"SELECT name, context, 'lz4' = ANY(enumvals) AS lz4 FROM pg_catalog.pg_settings",
@@ -233,6 +237,8 @@ const CASES = buildCases();
 const SUFFIX = `${process.pid.toString(36)}${Date.now().toString(36)}`;
 const NORIGHTS_ROLE = `omp_left_${SUFFIX}_norights`;
 const READ_ONLY_LOGIN = `omp_left_${SUFFIX}_ro`;
+/** The read-only login's password: a server that asks the store's login for a password asks this login for one. */
+const READ_ONLY_PASSWORD = crypto.randomUUID().replaceAll("-", "");
 const READ_ONLY_DATABASE = `omp_left_${SUFFIX}_ro`;
 
 /** What the leg made with the admin URL, or why it could not; a case that needs one fails with that reason. */
@@ -812,7 +818,14 @@ async function runOperations(harness: LeftClient, tables: CaseTables): Promise<O
 				if (typeof release !== "function") throw new Error("left-setting: no claim to release");
 				release();
 				await store().drain();
-				check((await leaseRows(ids.claimed)).length === 0, "the lease row is still there");
+				const unconfirmed = store()
+					.unconfirmedReleases()
+					.filter(report => report.sessionId === ids.claimed);
+				check(unconfirmed.length === 0, `the store did not confirm the release: ${JSON.stringify(unconfirmed)}`);
+				check(
+					(await leaseRows(ids.claimed)).length === 0,
+					"the store confirmed the release, but the lease row is still there",
+				);
 				model.leases.delete(ids.claimed);
 			},
 		],
@@ -1014,7 +1027,17 @@ async function runCase(spec: CaseSpec): Promise<void> {
 		} else {
 			const second = await secondClientRead(setting.value, seen).catch(() => undefined);
 			verdict.pidAfter = second?.pid ?? 0;
-			verdict.pid = before.value === primed.value && second?.pid === before.pid ? "pass" : "fail";
+			verdict.leftValue = after?.value ?? "";
+			// The value on the pool's one backend after the store ran is read before the after-case read sends
+			// `setting.again`: a store that changed the setting there fails as in the direct leg, not only one that
+			// lost the backend. `before` and `second` read around the store through another client of the pool.
+			verdict.pid =
+				after !== undefined &&
+				after.value === primed.value &&
+				before.value === primed.value &&
+				second?.pid === before.pid
+					? "pass"
+					: "fail";
 		}
 	} catch (err) {
 		failure ??= { operation: stage, error: err };
@@ -1200,7 +1223,7 @@ describe("SQL session store under a session setting another client left on Postg
 			// The two read-only cases log in with every right the store's login has, so only the read-only default
 			// can stop the store's write: without the store's refusal its tables would land.
 			await make("read-only login", async () => {
-				await db.unsafe(`CREATE ROLE ${identifier(READ_ONLY_LOGIN)} LOGIN`);
+				await db.unsafe(`CREATE ROLE ${identifier(READ_ONLY_LOGIN)} LOGIN PASSWORD '${READ_ONLY_PASSWORD}'`);
 				// It inherits every right of the store's login, so it may create the store's tables where that login
 				// may: in a database that login owns, through pg_database_owner, which owns `public`.
 				await db.unsafe(`GRANT ${identifier(server.login)} TO ${identifier(READ_ONLY_LOGIN)} WITH INHERIT TRUE`);
@@ -1380,7 +1403,7 @@ describe("SQL session store under a session setting another client left on Postg
 						store =>
 							withUrl(store, parsed => {
 								parsed.username = encodeURIComponent(login);
-								parsed.password = "";
+								parsed.password = READ_ONLY_PASSWORD;
 							}),
 						undefined,
 					);
@@ -1783,6 +1806,72 @@ describe("SQL session store under a session setting another client left on Postg
 			const verdict = checkServerLog(log, pids, openings, FIXTURE_MARKER);
 			expect(verdict.flagged).toEqual([]);
 			expect(verdict.counts).toEqual([{ pid: 46, lines: 3, messages: 2 }]);
+		});
+
+		test("does not count the test's own canceled message against the store; a store statement's error stays flagged", async () => {
+			const { log, openings } = await load();
+			const at = "2026-11-20 03:36:19.300 UTC pid=46 app=postgres.js code=";
+			const canceled = `${at}57014 ERROR:  canceling statement due to statement timeout`;
+			const own = [
+				`${at}00000 LOG:  statement: ${FIXTURE_MARKER} SELECT pg_catalog.pg_backend_pid() AS pid`,
+				canceled,
+				`${at}57014 STATEMENT:  ${FIXTURE_MARKER} SELECT pg_catalog.pg_backend_pid() AS pid`,
+			];
+			const ownVerdict = checkServerLog(
+				afterOpening(log, own),
+				storePids("statement_timeout"),
+				openings,
+				FIXTURE_MARKER,
+			);
+			expect(ownVerdict.flagged).toEqual([]);
+			expect(ownVerdict.counts).toEqual([]);
+			expect(ownVerdict.errors.map(line => line.pid)).toEqual([64]);
+			// Control: the same cancel of a statement that is not the test's own is the store backend's error.
+			const foreignStatement = `${at}57014 STATEMENT:  SELECT pg_catalog.pg_backend_pid() AS pid`;
+			const foreign = checkServerLog(
+				afterOpening(log, [canceled, foreignStatement]),
+				storePids("statement_timeout"),
+				openings,
+				FIXTURE_MARKER,
+			);
+			expect(foreign.flagged.map(line => line.line)).toEqual([canceled, foreignStatement]);
+			expect(foreign.errors.map(line => line.pid)).toEqual([46, 64]);
+		});
+
+		test("sends the test's own pid read again only when the server canceled it (57014); any other error surfaces at once", async () => {
+			/** A connection whose pid reads fail with `errnos`, one each, in order, and then answer a pid. */
+			const failing = (errnos: readonly string[]) => {
+				let sent = 0;
+				const connection = {
+					async unsafe(query: string) {
+						expect(query).toBe(`${LEFT_MARKER} SELECT pg_catalog.pg_backend_pid() AS pid`);
+						const errno = errnos[sent++];
+						if (errno !== undefined) {
+							throw Object.assign(new Error(`the read failed with ${errno}`), {
+								errno,
+								code: "ERR_POSTGRES_SERVER_ERROR",
+							});
+						}
+						return [{ pid: 4242 }];
+					},
+				} as unknown as Parameters<typeof backendPid>[0];
+				return { connection, sent: () => sent };
+			};
+			const outcome = async (errnos: readonly string[]) => {
+				const read = failing(errnos);
+				const answer = await backendPid(read.connection).then(String, (err: unknown) => leftError(err).errno);
+				return { answer, sent: read.sent() };
+			};
+			expect({
+				refused: await outcome(["42501"]),
+				// Controls: a canceled read is sent again, and a third cancel surfaces.
+				canceled: await outcome(["57014", "57014"]),
+				canceledEachTime: await outcome(["57014", "57014", "57014"]),
+			}).toEqual({
+				refused: { answer: "42501", sent: 1 },
+				canceled: { answer: "4242", sent: 3 },
+				canceledEachTime: { answer: "57014", sent: 3 },
+			});
 		});
 
 		test("accepts a parse tree line only on a backend of a debug print case", async () => {

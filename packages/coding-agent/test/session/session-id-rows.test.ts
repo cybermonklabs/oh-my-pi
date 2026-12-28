@@ -20,7 +20,7 @@ import {
 	type SqlSessionStorageTransaction,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import type { MySqlTestIsolation } from "../helpers/sql-session-storage";
+import { type MySqlTestIsolation, openTestStoreClient } from "../helpers/sql-session-storage";
 import { useAgentDir } from "../helpers/settings-test-state";
 import { SQL } from "bun";
 import { openLeaseDb, reserveWrapped } from "./sql-session-lease-fixture";
@@ -752,11 +752,14 @@ describe("session id rows", () => {
 			await db.sql(`DROP TABLE ${ids}`);
 			const admin = new SQL(POSTGRES_ADMIN_URL ?? "");
 			const role = `id_rows_agent_${process.pid}`;
+			// A server that checks passwords (scram-sha-256) refuses a login without one (28P01).
+			const password = crypto.randomUUID();
 			const tables = [db.table, `${db.table}_parts`, `${db.table}_blobs`, `${db.table}_refs`, db.leaseTable];
-			await admin.unsafe(`CREATE ROLE ${role} LOGIN`);
+			await admin.unsafe(`CREATE ROLE ${role} LOGIN PASSWORD '${password}'`);
 			const url = new URL(db.dsn);
 			url.username = role;
-			const client = new SQL(url.toString());
+			url.password = password;
+			const client = openTestStoreClient(url.toString());
 			const sent: string[] = [];
 			try {
 				await admin.unsafe(`GRANT SELECT, INSERT, UPDATE, DELETE ON ${tables.join(", ")} TO ${role}`);

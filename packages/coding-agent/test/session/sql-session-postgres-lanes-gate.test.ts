@@ -11,6 +11,7 @@ import {
 	type PgLaneConnection,
 	pgLaneGate,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-postgres-lanes";
+import { PostgresStoreClient } from "@oh-my-pi/pi-coding-agent/session/sql-postgres-client";
 import { type PgOperation, pgTransactionLane } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 
 interface Fake extends PgLaneConnection<string> {
@@ -216,6 +217,20 @@ describe("PgLaneGate", () => {
 			expect(pgLaneGate({ options: { adapter: "postgres", max } })).toBeUndefined();
 		}
 		expect(() => new PgLaneGate(0)).toThrow(RangeError);
+	});
+
+	it("gives the store's PostgreSQL client, PostgresStoreClient, a gate the size of its pool", async () => {
+		// No connection is opened: postgres.js connects on the first query.
+		const client = new PostgresStoreClient("postgres://omp:pw@127.0.0.1:1/omp?sslmode=disable", {
+			max: 2,
+			idleTimeoutSeconds: 20,
+		});
+		try {
+			expect(client.options).toEqual({ adapter: "postgres", max: 2 });
+			expect(pgLaneGate(client)?.slots).toBe(2);
+		} finally {
+			await client.end();
+		}
 	});
 });
 

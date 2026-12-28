@@ -28,6 +28,8 @@ import {
 	type MySqlTestIsolation,
 	mysqlTestClient,
 	openTestSqlClient,
+	openTestStoreClient,
+	type TestStoreClient,
 } from "../helpers/sql-session-storage";
 
 type SqlClient = InstanceType<typeof SQL>;
@@ -93,7 +95,7 @@ export const DB_NOW: Record<SqlSessionStorageAdapter, string> = {
 let sequence = 0;
 
 /** The SQL clients these fixtures opened and have not ended yet. */
-const liveClients = new Set<SqlClient>();
+const liveClients = new Set<TestStoreClient>();
 
 /**
  * How many SQL clients these fixtures opened and have not ended yet. A setup that fails part way, and every fixture's
@@ -103,14 +105,14 @@ export function liveLeaseClients(): number {
 	return liveClients.size;
 }
 
-/** A client of `dsn` these fixtures track; `durable` keeps SQLite's default (FULL), see {@link openLeaseDb}. */
+/** An inspection client whose lifetime the fixture tracks. */
 function leaseClient(dsn: string, durable = false): SqlClient {
 	const client = durable ? new SQL(dsn) : openTestSqlClient(dsn);
 	liveClients.add(client);
 	return client;
 }
 
-async function endLeaseClient(client: SqlClient): Promise<void> {
+async function endLeaseClient(client: TestStoreClient): Promise<void> {
 	await client.end();
 	liveClients.delete(client);
 }
@@ -184,9 +186,8 @@ export interface LeaseDb extends AsyncDisposable {
 }
 
 /**
- * A throwaway database for `adapter` (a SQLite file in a new directory; `url` elsewhere). Its clients open through
- * {@link openTestSqlClient}, so SQLite commits without fsync; `durable` keeps SQLite's default (FULL), for a test of
- * durability or of recovery after a crash, a kill or the end of a process.
+ * A throwaway database for `adapter` (a SQLite file in a new directory, `url` elsewhere).
+ * `durable` keeps SQLite's default (FULL) for tests of recovery across process exit.
  */
 export async function openLeaseDb(
 	adapter: SqlSessionStorageAdapter,
@@ -202,7 +203,7 @@ export async function openLeaseDb(
 	acquired.defer(() => endLeaseClient(admin));
 	// Another process may hold the SQLite write lock for a moment.
 	if (adapter === "sqlite") await admin.unsafe("PRAGMA busy_timeout = 5000");
-	const stores: Array<{ storage: SqlSessionStorage; client: SqlClient }> = [];
+	const stores: Array<{ storage: SqlSessionStorage; client: TestStoreClient }> = [];
 	const [version] =
 		adapter === "mysql" ? ((await admin.unsafe("SELECT VERSION() AS version")) as Array<{ version: string }>) : [];
 	const server: LeaseServer = /mariadb/i.test(version?.version ?? "") ? "mariadb" : adapter;
@@ -225,7 +226,8 @@ export async function openLeaseDb(
 		sql,
 		async open(options = {}) {
 			const { dsn: storeDsn, wrap, load, ...storeOptions } = options;
-			const client = leaseClient(storeDsn ?? dsn, durable);
+			const client = openTestStoreClient(storeDsn ?? dsn, { durable });
+			liveClients.add(client);
 			let storage: SqlSessionStorage;
 			try {
 				const configured = mysqlTestClient(client, isolation);
@@ -452,7 +454,8 @@ export async function cliSession(dir: TempDir, dsn: string, id: string, options:
 	{
 		// The client ends whether or not the write lands; a failed end never hides the write's own error.
 		await using writing = new AsyncDisposableStack();
-		const client = leaseClient(dsn);
+		const client = openTestStoreClient(dsn);
+		liveClients.add(client);
 		writing.defer(() => endLeaseClient(client));
 		const store = await SqlSessionStorage.create({ client, claims: false });
 		await store.writeText(file, transcript(id, "before", cwd));
@@ -802,8 +805,27 @@ export class TcpProxy {
 	urlFor(url: string): string {
 		const parsed = new URL(url);
 		parsed.searchParams.delete("host");
-		parsed.hostname = "127.0.0.1";
+		const directTls = parsed.searchParams.get("sslnegotiation") === "direct";
+		parsed.hostname = directTls ? "localhost" : "127.0.0.1";
 		parsed.port = String(this.#server.port);
+		return parsed.toString();
+	}
+
+	/**
+	 * `url` through this proxy without TLS, for a connection whose statements
+	 * {@link recordPostgres} must read: the recorder parses the bytes the client
+	 * sends, which TLS hides, whether it starts with a ClientHello
+	 * (`sslnegotiation=direct`) or with an SSLRequest the server accepts. The
+	 * URL's TLS parameters are dropped and `sslmode=disable` set, so the server
+	 * must accept the URL's login without TLS from this host.
+	 */
+	clearUrlFor(url: string): string {
+		const parsed = new URL(this.urlFor(url));
+		for (const key of ["sslmode", "sslnegotiation", "sslrootcert", "sslcert", "sslkey"]) {
+			parsed.searchParams.delete(key);
+		}
+		parsed.searchParams.set("sslmode", "disable");
+		parsed.hostname = "127.0.0.1";
 		return parsed.toString();
 	}
 
@@ -911,7 +933,7 @@ export interface LeaseProcessConfig {
 	 * gets one that answers nothing.
 	 */
 	holderLookupMs?: number;
-	/** Open the store's client with `new SQL`, keeping SQLite's default (FULL), as `openLeaseDb`'s `durable` does. */
+	/** Keep SQLite's default (FULL), as `openLeaseDb`'s `durable` does. */
 	durable?: boolean;
 	/** Child-local killed-holder transition: keep the caller's wait, then age by `ms` after its real wait callback. */
 	ageLeaseOnWait?: { adapter: "postgres" | "mysql"; ms: number };

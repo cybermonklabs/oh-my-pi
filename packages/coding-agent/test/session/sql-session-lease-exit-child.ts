@@ -12,9 +12,9 @@
  */
 import * as path from "node:path";
 import { postmortem } from "@oh-my-pi/pi-utils";
-import { SQL } from "bun";
 import { SessionManager } from "../../src/session/session-manager";
 import { SqlSessionStorage } from "../../src/session/sql-session-storage";
+import { openTestStoreClient } from "../helpers/sql-session-storage";
 
 postmortem.installProcessHandlers();
 const { dsn, table, leaseTable, sessionId, file, peer, shared, stopOn } = JSON.parse(process.argv[2] ?? "{}") as {
@@ -29,7 +29,7 @@ const { dsn, table, leaseTable, sessionId, file, peer, shared, stopOn } = JSON.p
 };
 if (peer === "long") postmortem.register("peer-long", () => Bun.sleep(11_000), { deadlineMs: 20_000 });
 if (peer === "hung") postmortem.register("peer-hung", () => new Promise<void>(() => {}));
-const client = new SQL(dsn);
+const client = openTestStoreClient(dsn, { durable: true });
 const storage = await SqlSessionStorage.create({ client, table, leaseTable, claims: true });
 const release = await storage.acquireSessionClaim?.(sessionId, file);
 if (!release) throw new Error("the claim was refused");

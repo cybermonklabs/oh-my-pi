@@ -30,7 +30,7 @@ async function unfitFor(url: string): Promise<string | undefined> {
 	// A server that never answers holds the file's load 5 s at most, as the transaction test's own read.
 	const sql = new SQL(url, { max: 1, connectionTimeout: 5 });
 	try {
-		const direct = await reachesPostgresDirectly(sql, url);
+		const direct = await reachesPostgresDirectly(url);
 		const [row] = (await sql.unsafe(
 			"SELECT pg_catalog.current_setting('server_version_num')::int AS version",
 		)) as Array<{

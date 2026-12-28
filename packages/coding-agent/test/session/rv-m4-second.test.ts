@@ -10,7 +10,7 @@ import * as path from "node:path";
 import { storedSessionId } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
-import { SQL } from "bun";
+import { openTestStoreClient } from "../helpers/sql-session-storage";
 import { type LeaseDb, openLeaseDb, rejection, STILL, transcript, until } from "./sql-session-lease-fixture";
 
 const URL_ENV = process.env.OMP_TEST_SQL_POSTGRES_URL;
@@ -82,7 +82,7 @@ async function fenceWaiter(db: LeaseDb): Promise<number> {
  * the session's path (no row yet) before it opens the writer: a store loads no row when it opens.
  */
 async function claimedStore(db: LeaseDb, n: number, text: string) {
-	const client = new SQL(db.dsn, { max: 1, idleTimeout: 0 });
+	const client = openTestStoreClient(db.dsn, { max: 1, idleTimeout: 0 });
 	const storage = await SqlSessionStorage.create({
 		client,
 		table: db.table,

@@ -30,13 +30,10 @@ import {
 	type SqlSessionStorageClient,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { getConfigRootDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
-import { SQL } from "bun";
 import { Longest, recordClient, recordStorage } from "../helpers/longest-value";
 import { raceAfterFirstChunk } from "./chunked-read-race";
-import { dropSessionStoreTables, openTestSqlClient } from "../helpers/sql-session-storage";
+import { dropSessionStoreTables, openTestStoreClient, type TestStoreClient } from "../helpers/sql-session-storage";
 import { reserveWrapped } from "./sql-session-lease-fixture";
-
-type SqlClient = InstanceType<typeof SQL>;
 
 const MiB = 1024 * 1024;
 /** No value handed to or returned by the storage, and no query's returned values together, may reach past this. */
@@ -180,10 +177,10 @@ let tableSeq = 0;
 /** One backend's database: a fresh table name, and the cleanup that drops it. */
 class Db {
 	readonly table = `omp_read_consistency_${process.pid}_${Date.now().toString(36)}_${tableSeq++}`;
-	readonly client: SqlClient;
+	readonly client: TestStoreClient;
 	readonly #url: string;
 	readonly #dir: TempDir | undefined;
-	readonly #others: SqlClient[] = [];
+	readonly #others: TestStoreClient[] = [];
 
 	constructor(
 		readonly adapter: SqlSessionStorageAdapter,
@@ -195,7 +192,7 @@ class Db {
 		} else {
 			this.#url = url;
 		}
-		this.client = openTestSqlClient(this.#url);
+		this.client = openTestStoreClient(this.#url);
 	}
 
 	open(client: SqlSessionStorageClient = this.client): Promise<SqlSessionStorage> {
@@ -209,7 +206,7 @@ class Db {
 	 * statements as another process's do.
 	 */
 	openElsewhere(): Promise<SqlSessionStorage> {
-		const client = openTestSqlClient(this.#url);
+		const client = openTestStoreClient(this.#url);
 		this.#others.push(client);
 		return this.open({
 			options: { adapter: this.adapter },
