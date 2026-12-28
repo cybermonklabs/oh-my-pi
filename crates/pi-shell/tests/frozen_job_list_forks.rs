@@ -1419,26 +1419,41 @@ fn break_out_of_a_lastpipe_stage_ends_its_job() {
 	]);
 }
 
-/// A job this shell's `kill` ended before obash spawned its program stays
-/// unreaped for bash until the next foreground command reaps it, also when
-/// one ran before the `kill` (obash takes that only from a flag it sets
-/// again at the kill): the plain `wait` then finds no job running, and
-/// `jobs` reports the job killed. bash 5.3.20's output, measured.
+/// A job this shell's `kill` ended, once `kill -0` finds each of its
+/// processes gone, is reaped for bash: the foreground command and the plain
+/// `wait` after it find no job running and report none, and `jobs` reports
+/// the job killed. bash's `SIGCHLD` handler reaps a child as soon as its
+/// exit is there (`waitchld`), and nothing orders that exit before the next
+/// command, so each row waits for the fact: `kill -0 PID` answers until
+/// bash reaped that process, and the pipeline row names both of its
+/// processes (its first writes its pid; its last reads nothing, so it ends
+/// by the signal alone). In obash that `kill -0` is itself the reap: `kill`
+/// clears the job's unreaped mark when it finds the job gone. So these rows
+/// check bash's output once the processes are gone, not the reap a
+/// foreground command does after `kill` held its signal for a job with no
+/// pid yet; the test kit's `kill` suite checks that
+/// (`a_held_kill_is_reaped_by_the_next_foreground_external`). bash 5.3.20's
+/// output, measured 100 of 100 runs through `-c` and from a script file on
+/// 2026-12-16; the same day, without the `kill -0` wait, bash gave this
+/// output for `( sleep 30 )` in 97 and 94 of 100 runs and for
+/// `sleep 30 | cat` in 92 and 91 of 100.
 #[test]
-fn a_kill_after_a_foreground_command_is_reaped_by_the_next() {
+fn a_killed_job_once_gone_is_left_for_jobs() {
 	assert_both(&[
 		Both {
 			name:   "subshell",
-			script: r#"/bin/true; ( sleep 30 ) & kill -KILL %1; /bin/true; wait; echo "w=$?"; jobs; echo end"#,
+			script: r#"/bin/true; ( sleep 30 ) & kill -KILL %1; while kill -0 $! 2>/dev/null; do :; done; /bin/true; wait; echo "w=$?"; jobs; echo end"#,
 			out:    "w=0\n[1]+  Killed                     ( sleep 30 )\nend\n",
 			file:   "w=0\n[1]+  Killed                     ( sleep 30 )\nend\n",
 			err:    "",
 		},
 		Both {
 			name:   "pipeline",
-			script: r#"/bin/true; sleep 30 | cat & kill -KILL %1; /bin/true; wait; echo "w=$?"; jobs; echo end"#,
-			out:    "w=0\n[1]+  Killed                     sleep 30 | cat\nend\n",
-			file:   "w=0\n[1]+  Killed                     sleep 30 | cat\nend\n",
+			script: r#"/bin/true; sh -c 'echo $$ >p; exec sleep 30' | sleep 30 & until [ -s p ]; do :; done; read -r p <p; kill -KILL %1; while kill -0 $p 2>/dev/null || kill -0 $! 2>/dev/null; do :; done; /bin/true; wait; echo "w=$?"; jobs; echo end"#,
+			out:    "w=0\n[1]+  Killed                     sh -c 'echo $$ >p; exec sleep 30' | sleep \
+			         30\nend\n",
+			file:   "w=0\n[1]+  Killed                     sh -c 'echo $$ >p; exec sleep 30' | sleep \
+			         30\nend\n",
 			err:    "",
 		},
 	]);
