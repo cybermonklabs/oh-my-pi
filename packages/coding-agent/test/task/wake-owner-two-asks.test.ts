@@ -386,3 +386,64 @@ it("keeps a settled report the asking conversation's while its branch holds any 
 		await manager.dispose({ timeoutMs: 1_000 });
 	}
 }, 20_000);
+
+/**
+ * An ask that named no entry is on every branch of its conversation: after two later asks with entries, a leaf move
+ * back past both leaves the job that conversation's, and the report is its task result, once. The binding then names
+ * no entry (neither `entryId` nor `askedAt`).
+ */
+it("keeps an instance-stamped ask without an entry after both later named asks leave the branch", async () => {
+	const manager = new AsyncJobManager({});
+	const main = await parentSession(manager, "this thread");
+	const original = main.instanceId;
+	const reports = reportsToParent();
+	const { live, one, two } = twiceHeldChild(manager);
+	const acceptedEntries = new Set<string>();
+	live.subscribe(event => {
+		if (event.type !== "message_end" || !live.isParentIrcSteer(event.message)) return;
+		const entryId = live.parentIrcSteerSession(event.message)?.entryId;
+		if (entryId) acceptedEntries.add(entryId);
+	});
+	try {
+		// The conversation's first ask names its instance and no entry, as a send made before its first turn does.
+		const entryless = await IrcBus.global().send({
+			from: parent,
+			to: child,
+			fromInstance: original,
+			body: "first, from the conversation without a leaf",
+		});
+		expect(entryless.outcome).toBe("woken");
+		await withTimeout(one.ready.promise, 3_000, "the entryless ask did not start the real child");
+		expect(manager.getJob(child)?.ownerConversation?.instanceId).toBe(original);
+		expect(manager.getJob(child)?.ownerConversation?.entryId).toBeUndefined();
+		await promptAndSettle(main, firstPrompt);
+		const first = await askFrom(main, "an ask with the first leaf");
+		expect(first.outcome).toBe("injected");
+		one.go.resolve();
+		await withTimeout(two.ready.promise, 3_000, "the real child never reached the next step");
+		expect(acceptedEntries.has(first.entryId)).toBe(true);
+		await promptAndSettle(main, secondPrompt);
+		const second = await askFrom(main, "an ask with the second leaf");
+		expect(second.outcome).toBe("injected");
+		expect(first.entryId).not.toBe(second.entryId);
+		expect((await main.navigateTree(promptEntry(main, firstPrompt), { origin: "outside" })).cancelled).toBe(false);
+		await promptAndSettle(main, laterPrompt);
+		expect(main.instanceId).toBe(original);
+		expect(main.holdsEntry(first.entryId)).toBe(false);
+		expect(main.holdsEntry(second.entryId)).toBe(false);
+		two.go.resolve();
+		await settle(live, manager, main, reports);
+		expect(acceptedEntries).toEqual(new Set([first.entryId, second.entryId]));
+		const binding = manager.getJob(child)?.ownerConversation;
+		const state = {
+			seen: seenBy(main),
+			bindingNamesAnEntry: binding?.entryId !== undefined || binding?.askedAt !== undefined,
+		};
+		console.log(`entryless ask: ${JSON.stringify({ ...state, binding, holder: manager.resultClaimHolder(child) })}`);
+		expect(state).toEqual({ seen: { marked: 0, unmarked: 1 }, bindingNamesAnEntry: false });
+	} finally {
+		one.go.resolve();
+		two.go.resolve();
+		await manager.dispose({ timeoutMs: 1_000 });
+	}
+}, 20_000);

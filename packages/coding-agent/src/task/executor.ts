@@ -4081,19 +4081,20 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			if (current === undefined || !asker) return undefined;
 			// Every entry that conversation asked at, when it asked from more than one: the job stays its while its
 			// branch holds any of them (`holdsAnAsk`), so a leaf move after the turn settled that leaves the newest ask
-			// but keeps an older one does not take the report from it.
-			const entries = new Set(askers.get(current)?.flatMap(ask => (ask.entryId === undefined ? [] : [ask.entryId])));
-			const asks = entries.size > 1 ? { askedAt: [...entries] } : {};
+			// but keeps an older one does not take the report from it. An ask that named no entry is on every branch of
+			// its conversation: with one, the job stays that conversation's wherever its leaf moves, so the binding
+			// names no entry at all (neither `entryId` nor `askedAt`), and `holdsAnAsk` holds.
+			const own = askers.get(current) ?? [];
+			const askedNowhere = own.some(ask => ask.entryId === undefined);
+			const entries = new Set(own.flatMap(ask => (ask.entryId === undefined ? [] : [ask.entryId])));
+			const asks = !askedNowhere && entries.size > 1 ? { askedAt: [...entries] } : {};
 			// What the asker's capture did not name, the holder's session names, read while it runs that instance; the
 			// entry stays the asker's own, never the one the holder is at now: it names where the ask was made.
-			if (asker.sessionId) return { ownerInstanceId: current, ownerConversation: { ...asker, ...asks } };
+			const { entryId: askedEntry, ...asked } = asker;
+			const entry = askedNowhere || askedEntry === undefined ? {} : { entryId: askedEntry };
+			if (asker.sessionId) return { ownerInstanceId: current, ownerConversation: { ...asked, ...entry, ...asks } };
 			const { entryId: _now, ...named } = conversationOf(holder.session, current) ?? asker;
-			const ownerConversation = {
-				...named,
-				...(asker.entryId === undefined ? {} : { entryId: asker.entryId }),
-				...asks,
-			};
-			return { ownerInstanceId: current, ownerConversation };
+			return { ownerInstanceId: current, ownerConversation: { ...named, ...entry, ...asks } };
 		};
 		const registerWakeJob = (): void => {
 			if (wakeJob) return;
