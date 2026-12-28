@@ -996,7 +996,15 @@ export function heldProviderId(
  * Model registry - loads and manages models, resolves API keys via AuthStorage.
  */
 export class ModelRegistry {
-	#models: Model<Api>[] = [];
+	#catalog: Model<Api>[] = [];
+	get #models(): Model<Api>[] {
+		return this.#catalog;
+	}
+	/** Drops the snapshots filtered from the replaced catalog too, which would keep its models until the next read. */
+	set #models(models: Model<Api>[]) {
+		this.#catalog = models;
+		this.#availableSnapshots.clear();
+	}
 	#unprojectedModels: Model<Api>[] = [];
 	/**
 	 * Full-snapshot input to `#projectBaseModels`: resolved built-in, cached, and
@@ -1010,9 +1018,6 @@ export class ModelRegistry {
 	#snapshotCompositions = 0;
 	// Sliced work must restart when a reload, registration or landing changes the inputs it read.
 	#compositionEpoch = 0;
-	// Moves wherever the provider lookup slices (`#providerLookupSnapshots`) are dropped: the inputs of a
-	// lazy composition changed, so a getAvailable snapshot taken from one is stale too.
-	#lookupGeneration = 0;
 	/**
 	 * Last {@link getAvailable} result per kind: the key of the inputs it was
 	 * filtered from ({@link #availableSnapshotKey}) and a private copy of its
@@ -2559,7 +2564,7 @@ export class ModelRegistry {
 		this.#hasFullSnapshot = false;
 		this.#internedStaticModels.clear();
 		this.#providerLookupSnapshots.clear();
-		this.#lookupGeneration++;
+		this.#availableSnapshots.clear();
 	}
 
 	#resetStaticComposition(): void {
@@ -2608,7 +2613,7 @@ export class ModelRegistry {
 			}
 		}
 		this.#providerLookupSnapshots.delete(providerName);
-		this.#lookupGeneration++;
+		this.#availableSnapshots.clear();
 	}
 
 	/** A modifier runs only for a provider holding OAuth credentials; without one it cannot touch the catalog. */
@@ -6858,16 +6863,17 @@ export class ModelRegistry {
 	/**
 	 * Everything {@link getAvailableForProviders} reads for the known providers,
 	 * by identity or value, one entry per input in a fixed order: whether the
-	 * catalog is composed and its snapshot; the composition epoch and the
-	 * lookup slices' generation, which reloads, registrations and landings
-	 * move; the rows a lazy composition reads; each known provider's
-	 * availability; and for each provider override what its endpoint roster and
-	 * API scope read (`#endpointRoster`, `#createAvailabilityFilter`), under the
-	 * same conditions: whether it lists at a gateway, and then whether a runtime
-	 * key is in use for it, only for a provider that takes its roster from its
-	 * endpoint (on a worker, each answer is a call to the owner). Building it
-	 * costs one availability check per known provider, not a pass over the
-	 * catalog.
+	 * catalog is composed and its snapshot; the composition epoch, which
+	 * reloads, registrations and landings move; the rows a lazy composition
+	 * reads; each known provider's availability; and for each provider override
+	 * what its endpoint roster and API scope read (`#endpointRoster`,
+	 * `#createAvailabilityFilter`), under the same conditions: whether it lists
+	 * at a gateway, and then whether a runtime key is in use for it, only for a
+	 * provider that takes its roster from its endpoint (on a worker, each answer
+	 * is a call to the owner). A replaced catalog and a dropped lookup slice
+	 * drop the snapshots outright, so none keeps replaced models alive.
+	 * Building it costs one availability check per known provider, not a pass
+	 * over the catalog.
 	 */
 	#availableSnapshotKey(): unknown[] {
 		const isProviderAvailable = this.#createProviderAvailabilityCheck();
@@ -6875,7 +6881,6 @@ export class ModelRegistry {
 			this.#hasFullSnapshot,
 			this.#models,
 			this.#compositionEpoch,
-			this.#lookupGeneration,
 			this.#startupCatalog,
 			this.#customModelOverlays,
 			this.#runtimeModelOverlays,
@@ -7963,7 +7968,7 @@ export class ModelRegistry {
 				// provider slice; an ordinary overlay only invalidates its provider.
 				if (config.oauth?.modifyModels) {
 					this.#providerLookupSnapshots.clear();
-					this.#lookupGeneration++;
+					this.#availableSnapshots.clear();
 					this.#internedStaticModels.clear();
 				} else {
 					this.#invalidateProviderModelCache(providerName);

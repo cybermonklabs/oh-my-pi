@@ -3512,11 +3512,12 @@ export class TurnRecovery {
 		const configured = (model: Model): boolean => checked(() => registry.hasConfiguredAuth(model));
 		const fallback = cfgRetryModelFallback.get(this.#host.settings) && !this.#host.modelFallbackDisabled?.();
 		let catalogRead = false;
+		// The snapshot is held weakly: a cached walk must not keep a replaced catalog alive. A collected one fails.
 		const readCatalog = (): void => {
 			if (!fallback || catalogRead) return;
 			catalogRead = true;
-			const snapshot = registry.getAvailable();
-			checks.push([() => registry.getAvailable() === snapshot, true]);
+			const snapshot = new WeakRef(registry.getAvailable());
+			checks.push([() => registry.getAvailable() === snapshot.deref(), true]);
 			const storage = () => this.#host.settings.getStorage();
 			const order = storage()?.getModelUsageOrder()?.slice() ?? [];
 			checks.push([() => sameEntries(storage()?.getModelUsageOrder() ?? [], order), true]);

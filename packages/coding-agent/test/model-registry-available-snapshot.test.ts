@@ -18,6 +18,7 @@ import { cfgDisabledProviders } from "@oh-my-pi/pi-coding-agent/config/model-set
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { COLLECT_DEADLINE_MS, collected } from "./helpers/gc";
 
 const definition = {
 	name: "Fixture",
@@ -217,6 +218,20 @@ describe("ModelRegistry.getAvailable snapshot", () => {
 		const reordered = registry.getAvailable();
 		reordered.reverse();
 		if (reordered.length > 1) expect(registry.getAvailable()).not.toBe(reordered);
+	});
+
+	// If this regresses, a replaced catalog (a parked subagent's replaced model with it) stays until the next read.
+	test("keeps no snapshot of a replaced catalog", async () => {
+		const { registry } = await setup();
+		const replaced = (() => new WeakRef<object>(registry.getAvailable()))();
+		registry.registerProvider("snapshot-b", {
+			api: "openai-completions",
+			baseUrl: "https://b.example.invalid/v1",
+			apiKey: "key-b",
+			models: [{ ...definition, id: "beta" }],
+		});
+		expect(await collected(replaced, COLLECT_DEADLINE_MS)).toBe(true);
+		expect(ids(registry.getAvailable())).toEqual(["snapshot-a/alpha", "snapshot-b/beta"]);
 	});
 
 	test("an availability read composes no catalog, so a modifier registered later reprojects at login", async () => {
