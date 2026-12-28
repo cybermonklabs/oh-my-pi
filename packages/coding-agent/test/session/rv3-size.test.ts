@@ -387,6 +387,8 @@ describe("the record's growth with the entries before its cut and with its windo
 		const manager = SessionManager.create(dir.path(), dir.path(), new FileSessionStorage(), {
 			suppressBreadcrumb: true,
 		});
+		// The growth is measured on records built from entry 0, past the span limit.
+		manager.resumeRecordMaxSpanEntries = Number.POSITIVE_INFINITY;
 		try {
 			manager.appendModelChange("anthropic/claude-opus-4-5");
 			await manager.ensureOnDisk();

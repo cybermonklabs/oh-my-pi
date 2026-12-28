@@ -383,6 +383,8 @@ describe("older bodies kept compressed in memory when no store file can be used"
 		});
 		try {
 			manager.setStoreMasking({ enabled: () => true, agentDir });
+			// The walk reads more than two runs: a span past the span limit.
+			manager.resumeRecordMaxSpanEntries = Number.POSITIVE_INFINITY;
 			expect(manager.coldStoreStats().storeInMemory).toBe(true);
 			const decompress = Bun.zstdDecompressSync;
 			let decompressions = 0;

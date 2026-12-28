@@ -189,6 +189,7 @@ function builtAnew(session: SessionManager, compaction: CompactionEntry, now?: n
 		compaction,
 		copy: clone,
 		now,
+		maxSpanEntries: Number.POSITIVE_INFINITY,
 	});
 }
 /** The token totals of the usage window over `path` (`SessionStatsTracker.getTokenTotals` with no agent messages). */
@@ -628,6 +629,7 @@ describe("P-L near the cap", () => {
 			copy: clone,
 			held: id => s.getEntry(id),
 			now: NOW,
+			maxSpanEntries: Number.POSITIVE_INFINITY,
 		});
 		if (!record) throw new Error(`compaction ${compaction.id} has no record to measure`);
 		return record;
@@ -644,6 +646,7 @@ describe("P-L near the cap", () => {
 		const ids = spyOn(crypto, "randomUUID").mockImplementation(() => fixedUuid(next++));
 		try {
 			const s = SessionManager.inMemory();
+			s.resumeRecordMaxSpanEntries = Number.POSITIVE_INFINITY;
 			s.appendModelChange("anthropic/claude-sonnet-4-5");
 			for (let n = 0; n < 3000; n++)
 				s.appendCustomEntry("tool_execution_start", { toolCallId: `c${n}`, toolName: "bash" });

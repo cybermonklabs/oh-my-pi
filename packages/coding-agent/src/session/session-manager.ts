@@ -2460,6 +2460,8 @@ export class SessionManager {
 	#suppressBreadcrumb = false;
 	/** `secrets.maskSessionStore` and agent dir of the session this manager writes for ({@link setStoreMasking}). */
 	#storeMasking: StoreMaskingBinding | undefined;
+	/** @internal Overrides the span limit of this manager's resume records (`maxSpanEntries`); for tests. */
+	resumeRecordMaxSpanEntries: number | undefined;
 	/**
 	 * Shared provenance cell for the current journal; shared with snapshots and handover clones, preserved
 	 * across moves, rollbacks, same-journal reloads, and reclaims, and replaced for a new or unrelated journal.
@@ -10952,10 +10954,11 @@ export class SessionManager {
 	/**
 	 * The resume record of `compaction`, about to be appended at the leaf ({@link buildResumeRecord}), for the session
 	 * the header names: each entry it copies as this manager writes the entry's line, with its patches. Undefined
-	 * where this manager no longer holds its entries, and where building it fails (the record passes its size cap, an
-	 * entry's line cannot be written, an extension's carry rule throws): the compaction is then written without a
-	 * record, with a warning naming the cause, and a resume reads the whole session. A partial manager composes the
-	 * previous reducer states with the intervening entries; no synthetic pre-cut core entries are reconstructed.
+	 * where this manager no longer holds its entries, and where building it fails (its span passes its entry limit, the
+	 * record passes its size cap, an entry's line cannot be written, an extension's carry rule throws): the compaction is
+	 * then written without a record, with a warning naming the cause, and a resume reads the whole session. A partial
+	 * manager composes the previous reducer states with the intervening entries; no synthetic pre-cut core entries are
+	 * reconstructed.
 	 */
 	#resumeRecordFor(compaction: CompactionEntry): ResumeRecord | undefined {
 		if (this.#released || this.#entriesReleased) return undefined;
@@ -10973,6 +10976,7 @@ export class SessionManager {
 			holdsEveryEntry: this.#history === undefined,
 			maskChanged: (entry, source) =>
 				this.#recordSourceMaskChanged(entry, source === "copy", mask, epoch, compaction.id),
+			maxSpanEntries: this.resumeRecordMaxSpanEntries,
 			baseProvenanceInvalid: base => {
 				if (!this.#journalProvenanceInvalid() && !this.#entryProvenanceInvalid(base)) return false;
 				if (this.#history) return this.#omitRestoredProvenance(compaction.id);
