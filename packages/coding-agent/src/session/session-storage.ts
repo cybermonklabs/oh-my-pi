@@ -2810,7 +2810,8 @@ export function transcriptStorageKey(storage: SessionStorage): object {
 
 /**
  * What a claim of the publish lockfile found: the claim taken, another
- * holder, or a directory that refuses to create the lockfile.
+ * holder, or a directory that refuses to create the lockfile or to remove a
+ * dead holder's.
  */
 type PublishLockClaim = "claimed" | "held" | "refused";
 
@@ -2869,11 +2870,11 @@ export class FileSessionStorage implements SessionStorage {
 	 * the cross-process publish lock for `fpath`. The OS gate is acquired
 	 * first and released last, so the lockfile claim below only ever runs
 	 * while this process provably owns the name. Where the directory refuses
-	 * to create the lockfile (a read-only directory, see
-	 * {@link #acquirePublishLock}), `task` runs under the gate alone: a task
-	 * that writes inside an existing file (a writer's open, a title write)
-	 * still lands, and one that changes the directory (an unlink, a rename)
-	 * fails with its own error.
+	 * to create the lockfile, or to remove a dead holder's (a read-only
+	 * directory, see {@link #acquirePublishLock}), `task` runs under the gate
+	 * alone: a task that writes inside an existing file (a writer's open, a
+	 * title write) still lands, and one that changes the directory (an
+	 * unlink, a rename) fails with its own error.
 	 */
 	#withPublishLock<T>(fpath: string, task: () => T): T {
 		const lockPath = this.#publishLockPath(fpath);
@@ -2998,10 +2999,11 @@ export class FileSessionStorage implements SessionStorage {
 	/**
 	 * Claim the lockfile at `lockPath`, waiting out its holder for the bounded
 	 * wait. Returns false, holding nothing, where the directory refuses to
-	 * create it (`EACCES`: a read-only directory). A previous binary's
-	 * publisher, which takes only the lockfile, cannot take it there either,
-	 * and one that holds it already makes the claim meet `EEXIST`, which is
-	 * waited out as before.
+	 * create it, or to remove a dead holder's lockfile (`EACCES`: a read-only
+	 * directory). A previous binary's publisher, which takes only the
+	 * lockfile, cannot take it there either, and one that holds it already
+	 * makes the claim meet `EEXIST` and a live pid, which is waited out as
+	 * before.
 	 */
 	#acquirePublishLock(fpath: string, lockPath: string): boolean {
 		const deadline = Date.now() + SESSION_PUBLISH_LOCK_WAIT_MS;
@@ -3017,8 +3019,10 @@ export class FileSessionStorage implements SessionStorage {
 
 	#createPublishLock(lockPath: string): PublishLockClaim {
 		const claim = this.#tryCreatePublishLock(lockPath);
-		if (claim !== "held" || !this.#stealStalePublishLock(lockPath)) return claim;
-		return this.#tryCreatePublishLock(lockPath);
+		if (claim !== "held") return claim;
+		const stolen = this.#stealStalePublishLock(lockPath);
+		if (stolen === "refused") return "refused";
+		return stolen ? this.#tryCreatePublishLock(lockPath) : "held";
 	}
 
 	/**
@@ -3084,9 +3088,11 @@ export class FileSessionStorage implements SessionStorage {
 	/**
 	 * Remove the lock only when its holder is verifiably dead. Returns whether
 	 * the caller should retry acquisition: true when the lock vanished (ours
-	 * to take) or was stolen, false when a live holder owns it.
+	 * to take) or was stolen, false when a live holder owns it, and "refused"
+	 * when the holder is dead but the directory refuses the unlink (`EACCES`:
+	 * a read-only directory).
 	 */
-	#stealStalePublishLock(lockPath: string): boolean {
+	#stealStalePublishLock(lockPath: string): boolean | "refused" {
 		let content: string;
 		try {
 			content = fs.readFileSync(lockPath, "utf8");
@@ -3114,6 +3120,7 @@ export class FileSessionStorage implements SessionStorage {
 			fs.unlinkSync(lockPath);
 			return true;
 		} catch (err) {
+			if (hasFsCode(err, "EACCES")) return "refused";
 			return !!isEnoent(err);
 		}
 	}

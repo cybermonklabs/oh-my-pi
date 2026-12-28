@@ -23,12 +23,14 @@ import {
 	FileSessionStorage,
 	MemorySessionStorage,
 	SESSION_HEADER_PREFIX_BYTES,
+	SessionLockError,
 	type SessionStorageWriteOptions,
 	type SessionStorageWriter,
 	SessionWriteConflictError,
 	type WriteTextAtomicOptions,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { SessionTitleUpdate } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
+import { FileLock } from "@oh-my-pi/pi-natives";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 /**
@@ -1365,6 +1367,91 @@ describe("a dropped session file", () => {
 		expect(reopened.getSessionName()).toBe("named during the delete");
 		expect(userTurnsOf(reopened.getBranch())).toEqual(["edited during the delete", "during the delete"]);
 	});
+});
+
+// A read-only directory refuses to create the publish lockfile and to remove one left behind, so a write
+// there runs under the OS lock alone. Root ignores directory modes and Windows has none, so the directory
+// could refuse neither there.
+describe("a publish lockfile in a read-only session directory", () => {
+	/**
+	 * The journal of {@link fileSession}, its manager closed, with the paths of its publish lockfile and of the
+	 * OS lock's file. The first write left the OS lock's file beside the journal, as every write does; the OS
+	 * lock could not create it once the directory is read-only.
+	 */
+	async function closedFileSession(): Promise<{
+		sessionDir: string;
+		sessionFile: string;
+		lockPath: string;
+		gatePath: string;
+	}> {
+		const { manager, sessionDir, sessionFile } = await fileSession();
+		await manager.close();
+		const lockPath = path.join(sessionDir, `.${path.basename(sessionFile)}.lock`);
+		return { sessionDir, sessionFile, lockPath, gatePath: `${lockPath}.os` };
+	}
+
+	/** Open a new writer on `sessionFile`, append `line` through it and close it. */
+	async function appendThroughNewWriter(sessionFile: string, line: string): Promise<void> {
+		const writer = new FileSessionStorage().openWriter(sessionFile);
+		await writer.append(line);
+		await writer.close();
+	}
+
+	it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+		"still refuses a writer's open while another writer holds the OS lock",
+		async () => {
+			const { sessionDir, sessionFile, gatePath } = await closedFileSession();
+			const line = `${JSON.stringify({ type: "probe", id: "a0000001", parentId: null })}\n`;
+			const held = FileLock.tryAcquire(gatePath);
+			expect(held.acquired).toBe(true);
+			fs.chmodSync(sessionDir, 0o555);
+			try {
+				// The open alone: an append takes the OS lock on its own path, so it is refused even where
+				// an open that skipped the lock was not.
+				expect(() => new FileSessionStorage().openWriter(sessionFile)).toThrow(SessionLockError);
+				held.release();
+				await appendThroughNewWriter(sessionFile, line);
+			} finally {
+				held.release();
+				fs.chmodSync(sessionDir, 0o755);
+			}
+			expect(fs.readFileSync(sessionFile, "utf8").endsWith(line)).toBe(true);
+		},
+	);
+
+	it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+		"lets a writer open and append past the lockfile of a writer that died",
+		async () => {
+			const { sessionDir, sessionFile, lockPath } = await closedFileSession();
+			const line = `${JSON.stringify({ type: "probe", id: "b0000001", parentId: null })}\n`;
+			// 2^30 is above any real PID maximum. A writer that died holding the lockfile, or whose release met the
+			// read-only directory, leaves it behind.
+			fs.writeFileSync(lockPath, `${2 ** 30}:${Date.now()}\n`);
+			fs.chmodSync(sessionDir, 0o555);
+			try {
+				await appendThroughNewWriter(sessionFile, line);
+			} finally {
+				fs.chmodSync(sessionDir, 0o755);
+			}
+			expect(fs.readFileSync(sessionFile, "utf8").endsWith(line)).toBe(true);
+		},
+	);
+
+	it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+		"still refuses a writer's open while a live writer holds the lockfile",
+		async () => {
+			const { sessionDir, sessionFile, lockPath } = await closedFileSession();
+			const bytesBefore = fs.readFileSync(sessionFile);
+			fs.writeFileSync(lockPath, `${process.pid}:${Date.now()}\n`);
+			fs.chmodSync(sessionDir, 0o555);
+			try {
+				expect(() => new FileSessionStorage().openWriter(sessionFile)).toThrow(SessionLockError);
+			} finally {
+				fs.chmodSync(sessionDir, 0o755);
+			}
+			expect(fs.readFileSync(sessionFile).equals(bytesBefore)).toBe(true);
+		},
+	);
 });
 
 describe("a dropped session file on memory and indexed storage (C8)", () => {
