@@ -3,21 +3,26 @@
 //
 // Each `.setRouteHook(` call gives an agent a route hook, so its runs can serve a route other than the requested
 // model; each `.setBeforeModelCall(` and `.addBeforeModelCall(` call writes an `AgentBeforeModelCall` gate, and each
-// `.beforeModelCall(` call reads one. A call counts in any of these forms: `x.name(`, `x?.name(`, `x["name"](`, and
-// through `x.name.call(`, `x.name.apply(` or `x.name.bind(` (a bound method counts where it is bound, whether it is
-// called there, `x.name.bind(y)(...)`, or later). The census below lists, per file of `packages/<name>/src`, how
-// many of each it holds, with how the return to the requested model reaches that agent; a file it does not list
-// holds none. A new route-hook agent, gate writer or gate reader fails lint until its file is in the census with its
-// return gate (or a reason it has none). The session's agent must also keep the return gate itself: one of its
-// `this.agent.addBeforeModelCall(` gates, its callback written in place, returns the stop that
-// `this.#returnToRequestedModel(` gives it: as the callback's expression body, as the value of a `return`, or as a
-// variable bound to the call and then returned (each optionally through `await`). A gate that calls it and drops
-// the stop lets the run go on on the route it was asked to leave.
+// `.beforeModelCall(` call reads one. A call counts in any of these forms: `x.name(`, `x?.name(`, `x["name"](`,
+// ``x[`name`](``, with the callee wrapped in `(x.name)`, `x.name!`, `x.name as T`, `x.name satisfies T` or a comma
+// expression `(0, x.name)`, and through `x.name.call(`, `x.name.apply(` or `x.name.bind(` (a bound method counts
+// where it is bound, whether it is called there, `x.name.bind(y)(...)`, or later). The census below lists, per file
+// of `packages/<name>/src`, how many of each it holds, with how the return to the requested model reaches that
+// agent; a file it does not list holds none. A new route-hook agent, gate writer or gate reader fails lint until its
+// file is in the census with its return gate (or a reason it has none).
+//
+// The session's agent must also keep the return gate itself: one `.addBeforeModelCall(` gate added to `this.agent`
+// (the receiver it is called on, or the `this` given to `.call`, `.apply` or `.bind`; a comma expression drops it),
+// with its callback written in place, returns the stop that `this.#returnToRequestedModel(` gives it: as the
+// callback's expression body, as the value of a `return`, or as a `const` the callback declares with that call
+// and assigns nothing else, returned after it (each optionally through `await`). A gate that calls it and drops the
+// stop lets the run go on on the route it was asked to leave.
 //
 // What it cannot see: a method held in a variable or a destructured binding (`const { setRouteHook } = agent`), a
 // method passed as a value (`Reflect.apply(agent.setRouteHook, ...)`), and a computed key that is not a string
-// literal (`agent[name](`). A return gate whose callback is not written in place (a method or a variable given to
-// `addBeforeModelCall`) is not read, so the rule reports that the session has none.
+// (`agent[name](`). A return gate whose callback is not written in place (a method or a variable given to
+// `addBeforeModelCall`) is not read, so the rule reports that the session has none. Nor does it read the condition a
+// stop is returned under: `if (!stop) return stop;` returns it only when there is none to return, and passes.
 //
 // How the gates compose (the host gate, then each added gate, each given the call's model and turn-boundary flag)
 // is behaviour, held by packages/agent/test/agent-loop.test.ts; this rule holds the sites.
@@ -47,40 +52,85 @@ const RETURN_GATE_FILE = "packages/coding-agent/src/session/agent-session.ts";
 const KINDS = new Set(["setRouteHook", "setBeforeModelCall", "addBeforeModelCall", "beforeModelCall"]);
 /** The methods that call a function on behalf of its caller: `f.call(`, `f.apply(`, `f.bind(`. */
 const INDIRECT = new Set(["call", "apply", "bind"]);
-const FUNCTIONS = new Set(["ArrowFunctionExpression", "FunctionExpression", "FunctionDeclaration"]);
+/** The callbacks a gate's callback can be when written in place. */
+const CALLBACKS = new Set(["ArrowFunctionExpression", "FunctionExpression"]);
+/** The wrappers that leave a value as it is: `(x)`, `x as T`, `x!`, `x satisfies T`, `x?.y`. */
+const WRAPPERS = new Set([
+	"ParenthesizedExpression",
+	"TSAsExpression",
+	"TSNonNullExpression",
+	"TSSatisfiesExpression",
+	"ChainExpression",
+]);
 
-/** The name a member expression reads, `x.name`, `x?.name` or `x["name"]`; a private name is none. */
+/** An expression without its wrappers. */
+function unwrap(node) {
+	while (WRAPPERS.has(node?.type)) node = node.expression;
+	return node;
+}
+
+/** The value an expression hands on: through the wrappers and `await x`. */
+function handedOn(node) {
+	while (node?.type === "AwaitExpression" || WRAPPERS.has(node?.type)) {
+		node = node.type === "AwaitExpression" ? node.argument : node.expression;
+	}
+	return node;
+}
+
+/**
+ * A call's callee without its wrappers and the comma expressions around it; `method` is false once a comma
+ * expression drops the receiver (`(0, x.name)(...)` calls `x.name` with no `this`).
+ */
+function calleeOf(call) {
+	let callee = call.callee;
+	let method = true;
+	while (WRAPPERS.has(callee?.type) || callee?.type === "SequenceExpression") {
+		if (callee.type === "SequenceExpression") method = false;
+		callee = callee.type === "SequenceExpression" ? callee.expressions.at(-1) : callee.expression;
+	}
+	return { callee, method };
+}
+
+/** The name a member expression reads, `x.name`, `x?.name`, `x["name"]` or ``x[`name`]``; a private name is none. */
 function memberName(member) {
 	if (member?.type !== "MemberExpression") return undefined;
 	const key = member.property;
-	if (!member.computed && key.type === "Identifier") return key.name;
-	if (member.computed && key.type === "Literal" && typeof key.value === "string") return key.value;
+	if (!member.computed) return key.type === "Identifier" ? key.name : undefined;
+	if (key.type === "Literal" && typeof key.value === "string") return key.value;
+	if (key.type === "TemplateLiteral" && key.expressions.length === 0) return key.quasis[0].value.cooked ?? undefined;
 	return undefined;
 }
 
-/** The census kind a call reaches: `x.kind(`, or `x.kind.call(`, `x.kind.apply(`, `x.kind.bind(`. */
-function calledKind(node) {
-	const name = memberName(node.callee);
-	if (KINDS.has(name)) return name;
-	if (INDIRECT.has(name) && KINDS.has(memberName(node.callee.object))) return memberName(node.callee.object);
-	return undefined;
+/**
+ * A census call in any of its forms, as `{ kind, receiver, args }`: the method it reaches, the `this` it runs on
+ * (undefined when none is given), and the arguments the method gets. `x.kind(a)`; `x.kind.call(r, a)`;
+ * `x.kind.apply(r, [a])` (no arguments are read from an array not written in place); `x.kind.bind(r, a)`, with the
+ * arguments of a call made on the spot, `x.kind.bind(r)(a)`.
+ */
+function censusCall(node) {
+	const { callee, method } = calleeOf(node);
+	const name = memberName(callee);
+	if (KINDS.has(name)) return { kind: name, receiver: method ? callee.object : undefined, args: node.arguments };
+	const kind = memberName(unwrap(callee?.object));
+	if (!INDIRECT.has(name) || !KINDS.has(kind)) return undefined;
+	const [receiver, ...rest] = node.arguments;
+	if (name === "call") return { kind, receiver, args: rest };
+	if (name === "apply") return { kind, receiver, args: unwrap(rest[0])?.elements ?? [] };
+	let outer = node.parent;
+	while (WRAPPERS.has(outer?.type)) outer = outer.parent;
+	const now = outer?.type === "CallExpression" && calleeOf(outer).callee === node ? outer.arguments : [];
+	return { kind, receiver, args: [...rest, ...now] };
 }
 
-/** `this.agent.addBeforeModelCall(...)` */
-function isSessionGateWrite(node) {
-	const object = node.callee.object;
-	return (
-		object.type === "MemberExpression" &&
-		object.object.type === "ThisExpression" &&
-		!object.computed &&
-		object.property.type === "Identifier" &&
-		object.property.name === "agent"
-	);
+/** `this.agent` */
+function isThisAgent(node) {
+	node = unwrap(node);
+	return node?.type === "MemberExpression" && node.object.type === "ThisExpression" && memberName(node) === "agent";
 }
 
 /** `this.#returnToRequestedModel(...)` */
 function isReturnCall(node) {
-	const callee = node?.type === "CallExpression" ? node.callee : undefined;
+	const callee = node?.type === "CallExpression" ? unwrap(node.callee) : undefined;
 	return (
 		callee?.type === "MemberExpression" &&
 		callee.object.type === "ThisExpression" &&
@@ -89,16 +139,7 @@ function isReturnCall(node) {
 	);
 }
 
-/** The wrappers that leave a value as it is: `(x)`, `x as T`, `x!`, `x satisfies T`. */
-const WRAPPERS = new Set(["ParenthesizedExpression", "TSAsExpression", "TSNonNullExpression", "TSSatisfiesExpression"]);
-
-/** The value an expression hands on: through `(x)`, `x as T`, `x!`, `x satisfies T` and `await x`. */
-function handedOn(node) {
-	while (node?.type === "AwaitExpression" || WRAPPERS.has(node?.type)) {
-		node = node.type === "AwaitExpression" ? node.argument : node.expression;
-	}
-	return node;
-}
+const span = node => node.range ?? [node.start, node.end];
 
 export default {
 	meta: {
@@ -113,7 +154,7 @@ export default {
 			more: "`.{{kind}}(` call {{index}} in this file; the model-route census lists {{expected}}. Add it to the census in scripts/oxlint/rules/model-route-census.mjs with how the return to the requested model reaches it, or why it needs none.",
 			fewer: "{{found}} `.{{kind}}(` call(s) in this file; the model-route census lists {{expected}}. Update the census in scripts/oxlint/rules/model-route-census.mjs to the sites this file holds.",
 			noReturnGate:
-				"The session's agent has no return to the requested model: none of its `this.agent.addBeforeModelCall(` gates returns the stop `this.#returnToRequestedModel(` gives it. Return that stop from the gate's callback (its expression body, a `return` of the call, or a `return` of the variable that holds it); a gate that only calls it lets the run go on on the route it was asked to leave.",
+				"The session's agent has no return to the requested model: none of its `this.agent.addBeforeModelCall(` gates returns the stop `this.#returnToRequestedModel(` gives it. Return that stop from the gate's callback (its expression body, a `return` of the call, or a `return` of a `const` the callback declares with it and never assigns again); a gate that only calls it lets the run go on on the route it was asked to leave.",
 		},
 		schema: [],
 	},
@@ -122,15 +163,34 @@ export default {
 		const expected = CENSUS[file] ?? {};
 		/** @type {Map<string, unknown[]>} each kind's call nodes, in source order */
 		const sites = new Map();
-		/** the session's gate writes being read, innermost last: { node, callback, bound } */
-		const openGates = [];
+		/** the callbacks, written in place, of the gates added to `this.agent` */
+		const gates = new Set();
+		/** each `return` with a value, and the function it returns from */
+		const returns = [];
 		/** the functions being read, innermost last */
 		const functions = [];
 		let returnGate = false;
-		/** The open gate whose callback is the function being read: a `return` there is the gate's own. */
-		const gateOfThisFunction = () => openGates.find(gate => gate.callback === functions.at(-1));
 		const enterFunction = node => functions.push(node);
 		const leaveFunction = () => functions.pop();
+
+		/**
+		 * Whether `identifier`, returned by `ret` from the gate callback `callback`, is the stop: a `const` the callback
+		 * declares before `ret`, initialized with the return call, that nothing assigns again.
+		 */
+		const isBoundStop = (identifier, ret, callback) => {
+			let variable;
+			for (let scope = context.sourceCode.getScope(identifier); scope && !variable; scope = scope.upper) {
+				variable = scope.set.get(identifier.name);
+			}
+			const def = variable?.defs.length === 1 ? variable.defs[0] : undefined;
+			const declaration = def?.parent ?? def?.node.parent;
+			if (def?.type !== "Variable" || def.node.id !== def.name || declaration?.kind !== "const") return false;
+			if (!isReturnCall(handedOn(def.node.init))) return false;
+			if (variable.references.some(reference => reference.isWrite() && !reference.init)) return false;
+			const [start, end] = span(def.node);
+			return span(callback)[0] <= start && end <= span(callback)[1] && end <= span(ret)[0];
+		};
+
 		return {
 			ArrowFunctionExpression: enterFunction,
 			"ArrowFunctionExpression:exit": leaveFunction,
@@ -139,34 +199,28 @@ export default {
 			FunctionDeclaration: enterFunction,
 			"FunctionDeclaration:exit": leaveFunction,
 			CallExpression(node) {
-				const kind = calledKind(node);
-				if (kind === undefined) return;
-				if (!sites.has(kind)) sites.set(kind, []);
-				sites.get(kind).push(node);
-				if (kind !== "addBeforeModelCall" || memberName(node.callee) !== kind || !isSessionGateWrite(node)) return;
-				const callback = node.arguments[0];
-				openGates.push({ node, callback, bound: new Set() });
+				const call = censusCall(node);
+				if (call === undefined) return;
+				if (!sites.has(call.kind)) sites.set(call.kind, []);
+				sites.get(call.kind).push(node);
+				if (call.kind !== "addBeforeModelCall" || !isThisAgent(call.receiver)) return;
+				const callback = unwrap(call.args[0]);
+				if (!CALLBACKS.has(callback?.type)) return;
+				gates.add(callback);
 				// An expression body is the callback's value.
-				const body = FUNCTIONS.has(callback?.type) ? callback.body : undefined;
-				if (body && body.type !== "BlockStatement" && isReturnCall(handedOn(body))) {
-					returnGate = true;
-				}
-			},
-			"CallExpression:exit"(node) {
-				if (openGates.at(-1)?.node === node) openGates.pop();
-			},
-			VariableDeclarator(node) {
-				const gate = gateOfThisFunction();
-				if (gate && node.id.type === "Identifier" && isReturnCall(handedOn(node.init))) gate.bound.add(node.id.name);
+				if (callback.body.type !== "BlockStatement" && isReturnCall(handedOn(callback.body))) returnGate = true;
 			},
 			ReturnStatement(node) {
-				const gate = gateOfThisFunction();
-				const value = handedOn(node.argument);
-				if (gate && (isReturnCall(value) || (value?.type === "Identifier" && gate.bound.has(value.name)))) {
-					returnGate = true;
-				}
+				if (node.argument) returns.push({ node, from: functions.at(-1) });
 			},
 			"Program:exit"() {
+				for (const { node, from } of returns) {
+					if (!gates.has(from)) continue;
+					const value = handedOn(node.argument);
+					if (isReturnCall(value) || (value?.type === "Identifier" && isBoundStop(value, node, from))) {
+						returnGate = true;
+					}
+				}
 				for (const kind of KINDS) {
 					const nodes = sites.get(kind) ?? [];
 					const want = expected[kind] ?? 0;
