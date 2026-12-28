@@ -264,6 +264,11 @@ export const NO_CONVERSATION_REQUESTS = {
 		file: "packages/coding-agent/src/judgment/standalone.ts",
 		reason: "a judgment of a command-line tool (`omp find`, `omp stats`) outside any session",
 	},
+	"codex-prewarm": {
+		file: "packages/coding-agent/src/sdk.ts",
+		reason:
+			"the Codex Responses WebSocket opened when a session is created, before its first turn: a connection and its session id, no message of the conversation",
+	},
 } as const satisfies Record<string, { file: `packages/coding-agent/src/${string}.ts`; reason: string }>;
 
 /** A request of {@link NO_CONVERSATION_REQUESTS}, by key. */

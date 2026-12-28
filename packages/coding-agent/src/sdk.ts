@@ -288,7 +288,7 @@ import { pendingRequestCaptures, ProviderRequestCaptureTurn } from "./session/pr
 import { StaleRequestError } from "./session/session-request-census";
 import { anthropicSlowModeHasNoSiblingHeadroom } from "./session/anthropic-slow-mode";
 import { CacheWarmer } from "./session/cache-warmer";
-import { carrySendTicket, type SessionSend } from "./session/provider-send";
+import { carrySendTicket, noConversation, type SessionSend, sendCodexPrewarm } from "./session/provider-send";
 import { createSettingsAwareStreamFn, promptCacheModelKey, resolveKimiApiFormat } from "./session/settings-stream-fn";
 import { SnapcompactInlineTransformer } from "./session/snapcompact-inline";
 import { createSnapcompactSavingsRecorder } from "./session/snapcompact-savings-journal";
@@ -6441,17 +6441,22 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 								await resolveApiKeyOnce(await options.getApiKey(codexModel))
 							: await modelRegistry.getApiKey(codexModel, providerSessionId);
 						if (!codexPrewarmApiKey) return;
-						// Load the transport only for an actual Codex prewarm, not unrelated session setup.
-						const { prewarmOpenAICodexResponses } =
-							await import("@oh-my-pi/pi-ai/providers/openai-codex-responses");
-						await logger.time("prewarmOpenAICodexResponses", prewarmOpenAICodexResponses, codexModel, {
-							apiKey: codexPrewarmApiKey,
-							sessionId: providerSessionId,
-							preferWebsockets: session.preferWebsockets,
-							providerSessionState: session.providerSessionState,
-							serviceTier: session.effectiveServiceTier(codexModel),
-							beforeDispatch: codexPrewarmHold,
-						});
+						// The send point loads the transport only for an actual Codex prewarm; the prewarm opens a
+						// connection and carries no conversation text (`NO_CONVERSATION_REQUESTS["codex-prewarm"]`).
+						await logger.time(
+							"prewarmOpenAICodexResponses",
+							sendCodexPrewarm,
+							codexModel,
+							{
+								apiKey: codexPrewarmApiKey,
+								sessionId: providerSessionId,
+								preferWebsockets: session.preferWebsockets,
+								providerSessionState: session.providerSessionState,
+								serviceTier: session.effectiveServiceTier(codexModel),
+								beforeDispatch: codexPrewarmHold,
+							},
+							noConversation("codex-prewarm"),
+						);
 					} catch (error) {
 						const errorMessage = error instanceof Error ? error.message : String(error);
 						logger.debug("Codex websocket prewarm failed", {
