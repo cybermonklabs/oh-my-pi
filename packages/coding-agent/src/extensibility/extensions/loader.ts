@@ -43,7 +43,7 @@ import { InternalUrlRouter } from "../../internal-urls/router";
 import { EventBus } from "../../utils/event-bus";
 import * as TypeBox from "../legacy-typebox";
 import { resolveExtensionDirectory } from "./directory-resolution";
-import { installLegacyPiSpecifierShim, loadLegacyPiModuleWithSource } from "../plugins/legacy-pi-compat";
+import { installLegacyPiSpecifierShim, reloadLegacyPiModule } from "../plugins/legacy-pi-compat";
 import { getEnabledPlugins, resolvePluginExtensionPaths } from "../plugins/loader";
 
 import { resolvePath, withHostGuard } from "../utils";
@@ -597,7 +597,7 @@ export async function importExtensionModule(
 	const { path: extensionPath, scope } = toExtensionPathEntry(input);
 	const resolvedPath = resolvePath(extensionPath, cwd);
 	try {
-		const { module, entrySource } = await withHostGuard(() => loadLegacyPiModuleWithSource(resolvedPath));
+		const { module, entryBytes } = await withHostGuard(() => reloadLegacyPiModule(resolvedPath));
 		const factory = getExtensionFactory(module as LoadedExtensionModule);
 
 		if (typeof factory !== "function") {
@@ -610,10 +610,12 @@ export async function importExtensionModule(
 			};
 		}
 
-		// Hash the source the import read, not a second read of the file: prepared factories keep this value, so
-		// rebinding cannot name bytes that changed on disk after the code was loaded. Inline factories have no file.
+		// The hash covers exactly the entry's bytes: the ones this load read once and ran, whatever another load of the
+		// same file or an edit did meanwhile, so rebinding a prepared factory cannot name other bytes. It does not cover
+		// imported modules: a change there needs the registration's `version` raised (docs/session.md). Inline factories
+		// have no file.
 		const moduleHash =
-			entrySource === undefined ? undefined : new Bun.CryptoHasher("sha256").update(entrySource).digest("hex");
+			entryBytes === undefined ? undefined : new Bun.CryptoHasher("sha256").update(entryBytes).digest("hex");
 		return { path: extensionPath, scope, factory, resolvedPath, moduleHash, error: null };
 	} catch (err) {
 		const message = err instanceof Error ? err.message : String(err);

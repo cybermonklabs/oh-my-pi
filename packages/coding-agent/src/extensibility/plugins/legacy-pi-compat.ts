@@ -1632,6 +1632,19 @@ class ExtensionGraphSources {
 		return source;
 	}
 
+	/**
+	 * Read `modulePath`'s bytes once. Its source for this walk is their decoding, which equals what {@link read} would
+	 * return; a failed read fails both.
+	 */
+	readBytes(modulePath: string): Promise<Uint8Array> {
+		const bytes = Bun.file(modulePath).bytes();
+		this.#sources.set(
+			modulePath,
+			bytes.then(value => new TextDecoder().decode(value)),
+		);
+		return bytes;
+	}
+
 	analyze(modulePath: string): Promise<ExtensionSourceAnalysis> {
 		let analysis = this.#analyses.get(modulePath);
 		if (!analysis) {
@@ -2072,16 +2085,26 @@ const extensionGraphCacheBustResolvedImportModules = new Map<string, Set<string>
 const commonJsFallbackModulePaths = new Map<string, string>();
 const extensionSynchronousSpecifierTargets = new Map<string, Map<string, string>>();
 const synchronousModuleSources = new Map<string, string>();
-// The ESM/TS sources each reloading load's graph walk read, by the load's
-// `?mtime=` tag and module path. Every async hook serves a tagged import from
-// here, whichever load installed it, so a module that an earlier load or
+// The ESM/TS dependency sources each reloading load's graph walk read, by the
+// load's `?mtime=` tag and module path. Every async hook serves a tagged import
+// from here, whichever load installed it, so a module that an earlier load or
 // another extension's graph already hooked is still read from disk once per
-// load, and the entry runs from the source its module hash names. A load
-// drops its tag once its import settles.
+// load. A load drops its tag once its import settles.
 const taggedLoadSources = new Map<string, Map<string, string>>();
+// The entry each reloading load imports, by the load's `?mtime=` tag: see
+// {@link TaggedEntry}.
+const taggedEntries = new Map<string, TaggedEntry>();
 const commonJsGraphModulePaths = new Set<string>();
 const COMMONJS_REQUIRE_GLOBAL = "__ompLegacyPiRequireGraphModule";
-const commonJsModuleDefinitions = new Map<string, { source: string; filename: string; dirname: string }>();
+
+/** A graph-owned CommonJS module's executable source, run as if it were file `filename`. */
+interface GraphCommonJsDefinition {
+	readonly source: string;
+	readonly filename: string;
+	readonly dirname: string;
+}
+
+const commonJsModuleDefinitions = new Map<string, GraphCommonJsDefinition>();
 const commonJsModuleCache = new Map<
 	string,
 	{
@@ -2140,7 +2163,14 @@ function evaluateGraphCommonJs(modulePath: string): unknown {
 	if (!definition) {
 		throw new Error(`Missing graph-owned CommonJS definition: ${modulePath}`);
 	}
+	return executeGraphCommonJs(modulePath, definition);
+}
 
+/**
+ * Run `definition` as a new module for `modulePath`, cached under that path so cycles and later `require()` calls
+ * reach the same `module.exports`.
+ */
+function executeGraphCommonJs(modulePath: string, definition: GraphCommonJsDefinition): unknown {
 	const nativeRequire = createRequire(definition.filename);
 	const module = {
 		exports: {},
@@ -2187,6 +2217,80 @@ function evaluateGraphCommonJs(modulePath: string): unknown {
 		commonJsModuleCache.delete(modulePath);
 		throw error;
 	}
+}
+
+/** The namespace Bun's object loader exposes for a CommonJS `module.exports`: `default` plus its own string keys. */
+function graphCommonJsNamespace(moduleExports: unknown): Record<string, unknown> {
+	const moduleNamespace: Record<string, unknown> = Object.create(null);
+	moduleNamespace.default = moduleExports;
+	if ((typeof moduleExports === "object" && moduleExports !== null) || typeof moduleExports === "function") {
+		for (const key of Object.getOwnPropertyNames(moduleExports)) {
+			if (key !== "default") {
+				moduleNamespace[key] = Reflect.get(moduleExports, key);
+			}
+		}
+	}
+	return moduleNamespace;
+}
+
+/** How a load's walk prepared its entry: source to rewrite, source already rewritten, or a CommonJS definition. */
+type TaggedEntryForm =
+	| { readonly kind: "esm"; readonly source: string }
+	| { readonly kind: "synchronous"; readonly source: string }
+	| { readonly kind: "commonjs"; readonly definition: GraphCommonJsDefinition };
+
+/**
+ * The entry module one reloading load imports, as that load's own walk read and prepared it, under the load's
+ * `?mtime=` tag. Every graph hook serves that tagged path from here before it consults path-wide state or the disk,
+ * whichever load installed the hook and whatever kind of module the hook was installed for. Overlapping loads of one
+ * entry, and a hook an older graph left on the path, therefore cannot run other bytes than its `bytes`: the module
+ * hash names exactly the entry code that ran.
+ */
+class TaggedEntry {
+	readonly path: string;
+	/** The entry's bytes as the walk read them, once; the form below is derived from them. */
+	readonly bytes: Uint8Array;
+	readonly #form: TaggedEntryForm;
+	#served = false;
+
+	constructor(entryPath: string, bytes: Uint8Array, form: TaggedEntryForm) {
+		this.path = entryPath;
+		this.bytes = bytes;
+		this.#form = form;
+	}
+
+	/** Whether a hook loaded the entry from this record. */
+	get served(): boolean {
+		return this.#served;
+	}
+
+	serve(tag: string): Bun.OnLoadResult | Promise<Bun.OnLoadResult> {
+		this.#served = true;
+		const form = this.#form;
+		switch (form.kind) {
+			case "commonjs":
+				return {
+					exports: graphCommonJsNamespace(executeGraphCommonJs(this.path, form.definition)),
+					loader: "object",
+				};
+			case "synchronous":
+				return { contents: form.source, loader: getLoader(this.path) };
+			case "esm":
+				return rewriteLegacyExtensionSource(form.source, this.path, tag, tag).then(contents => ({
+					contents,
+					loader: getLoader(this.path),
+				}));
+		}
+	}
+}
+
+/** The load result for hook request `requestPath` when it names a reloading load's entry; otherwise `undefined`. */
+function serveTaggedEntry(requestPath: string): Bun.OnLoadResult | Promise<Bun.OnLoadResult> {
+	const queryIndex = requestPath.indexOf("?mtime=");
+	if (queryIndex < 0) return undefined;
+	const tag = requestPath.slice(queryIndex + "?mtime=".length);
+	const entry = taggedEntries.get(tag);
+	return entry?.path === requestPath.slice(0, queryIndex) ? entry.serve(tag) : undefined;
 }
 
 /**
@@ -2236,8 +2340,8 @@ async function realpathOrSelfUncached(p: string): Promise<string> {
 
 interface ExtensionModuleGraph {
 	readonly modules: Map<string, string>;
-	/** The entry's source as the walk read it, before any rewrite; `undefined` when the walk could not read it. */
-	readonly entrySource: string | undefined;
+	/** The entry's bytes, read once; `modules` holds its source from them. `undefined` when the walk could not read it. */
+	readonly entryBytes: Uint8Array | undefined;
 	readonly cacheBustResolvedImportModules: Set<string>;
 	readonly commonJsPaths: Set<string>;
 	readonly synchronousSourcePaths: Set<string>;
@@ -2261,6 +2365,12 @@ async function collectExtensionModules(entryRealPath: string): Promise<Extension
 	const queuedModuleKinds = new Map<string, ExtensionModuleKind>([[entryRealPath, "esm"]]);
 	const queuedEsmBranchPaths = new Set<string>();
 	const sources = new ExtensionGraphSources();
+	let entryBytes: Uint8Array | undefined;
+	try {
+		entryBytes = await sources.readBytes(entryRealPath);
+	} catch {
+		// The walk below skips an entry it cannot read, as it skips any module.
+	}
 	const queue: Array<{
 		file: string;
 		cacheBustResolvedImports: boolean;
@@ -2457,7 +2567,6 @@ async function collectExtensionModules(entryRealPath: string): Promise<Extension
 			}
 		}
 	}
-	const entrySource = modules.get(entryRealPath);
 	for (const [modulePath, source] of modules) {
 		if (commonJsPaths.has(modulePath)) {
 			modules.set(
@@ -2473,7 +2582,7 @@ async function collectExtensionModules(entryRealPath: string): Promise<Extension
 	}
 	return {
 		modules,
-		entrySource,
+		entryBytes: modules.has(entryRealPath) ? entryBytes : undefined,
 		commonJsPaths,
 		synchronousSourcePaths,
 		cacheBustResolvedImportModules: new Set(
@@ -2493,12 +2602,8 @@ export async function __collectLegacyPiExtensionSourcesForTests(
 	return graph.modules;
 }
 
-/**
- * Register executable source with the shared CommonJS evaluator, which gives
- * ESM imports and sibling `require()` calls the same `module.exports` value and
- * cycle-aware cache.
- */
-function prepareGraphCommonJsDefinition(modulePath: string, source: string, targetPath = modulePath): void {
+/** The executable definition of CommonJS `source`, run as if it were file `targetPath`. */
+function graphCommonJsDefinition(source: string, targetPath: string): GraphCommonJsDefinition {
 	let commonJsSource = source;
 	if (commonJsSource.startsWith("#!")) {
 		const firstLineEnd = commonJsSource.indexOf("\n");
@@ -2508,11 +2613,16 @@ function prepareGraphCommonJsDefinition(modulePath: string, source: string, targ
 	const executableSource = targetPath.endsWith(".cts")
 		? commonJsTypeScriptTranspiler.transformSync(commonJsSource)
 		: commonJsSource;
-	commonJsModuleDefinitions.set(modulePath, {
-		source: executableSource,
-		filename: targetPath,
-		dirname: path.dirname(targetPath),
-	});
+	return { source: executableSource, filename: targetPath, dirname: path.dirname(targetPath) };
+}
+
+/**
+ * Register executable source with the shared CommonJS evaluator, which gives
+ * ESM imports and sibling `require()` calls the same `module.exports` value and
+ * cycle-aware cache.
+ */
+function prepareGraphCommonJsDefinition(modulePath: string, source: string, targetPath = modulePath): void {
+	commonJsModuleDefinitions.set(modulePath, graphCommonJsDefinition(source, targetPath));
 	commonJsModuleCache.delete(modulePath);
 }
 
@@ -2564,6 +2674,8 @@ async function installExtensionGraphHook(
 			name: `omp:legacy-pi-ext:${hookId}`,
 			setup(build) {
 				build.onLoad({ filter, namespace: "file" }, args => {
+					const entry = serveTaggedEntry(args.path);
+					if (entry !== undefined) return entry;
 					const queryIndex = args.path.indexOf("?mtime=");
 					const sourcePath = queryIndex >= 0 ? args.path.slice(0, queryIndex) : args.path;
 					const mtimeTag = queryIndex >= 0 ? args.path.slice(queryIndex + "?mtime=".length) : null;
@@ -2607,22 +2719,11 @@ async function installExtensionGraphHook(
 			name: `omp:legacy-pi-ext:${hookId}`,
 			setup(build) {
 				build.onLoad({ filter, namespace: "file" }, args => {
+					const entry = serveTaggedEntry(args.path);
+					if (entry !== undefined) return entry;
 					const queryIndex = args.path.indexOf("?mtime=");
 					const sourcePath = queryIndex >= 0 ? args.path.slice(0, queryIndex) : args.path;
-					const moduleExports = evaluateGraphCommonJs(sourcePath);
-					const moduleNamespace: Record<string, unknown> = Object.create(null);
-					moduleNamespace.default = moduleExports;
-					if (
-						(typeof moduleExports === "object" && moduleExports !== null) ||
-						typeof moduleExports === "function"
-					) {
-						for (const key of Object.getOwnPropertyNames(moduleExports)) {
-							if (key !== "default") {
-								moduleNamespace[key] = Reflect.get(moduleExports, key);
-							}
-						}
-					}
-					return { exports: moduleNamespace, loader: "object" };
+					return { exports: graphCommonJsNamespace(evaluateGraphCommonJs(sourcePath)), loader: "object" };
 				});
 			},
 		});
@@ -2636,6 +2737,8 @@ async function installExtensionGraphHook(
 			name: `omp:legacy-pi-ext:${hookId}`,
 			setup(build) {
 				build.onLoad({ filter, namespace: "file" }, args => {
+					const entry = serveTaggedEntry(args.path);
+					if (entry !== undefined) return entry;
 					const queryIndex = args.path.indexOf("?mtime=");
 					const sourcePath = queryIndex >= 0 ? args.path.slice(0, queryIndex) : args.path;
 					const source = synchronousModuleSources.get(sourcePath);
@@ -2656,19 +2759,21 @@ async function installExtensionGraphHook(
  * the current graph and registers hooks for paths not covered by earlier loads.
  *
  * When `loadTag` names a reloading load (its `?mtime=` tag), the walk's ESM/TS
- * sources are kept under that tag for every async hook to serve, including
- * hooks earlier loads installed.
+ * dependency sources are kept under that tag for every async hook to serve,
+ * including hooks earlier loads installed, and the entry is kept as a
+ * {@link TaggedEntry} that every graph hook serves.
  *
- * Returns the entry's source as this walk read it, and a `clear()` that drops
- * cached sources the initial load did not consume.
+ * Returns that entry (none without a tag, or when the walk could not read the
+ * entry), and a `clear()` that drops cached sources the initial load did not
+ * consume.
  */
 async function ensureExtensionGraphHook(
 	entryRealPath: string,
 	loadTag: string | null,
-): Promise<{ entrySource: string | undefined; clear(): void }> {
+): Promise<{ entry: TaggedEntry | undefined; clear(): void }> {
 	const {
 		modules: currentModules,
-		entrySource,
+		entryBytes,
 		commonJsPaths,
 		cacheBustResolvedImportModules: discoveredCacheBustModules,
 		synchronousSourcePaths,
@@ -2681,6 +2786,9 @@ async function ensureExtensionGraphHook(
 	for (const modulePath of discoveredCacheBustModules) {
 		cacheBustResolvedImportModules.add(modulePath);
 	}
+	// The form this load serves its entry in, decided from this walk alone: a
+	// path-wide map can hold another load's form by the time the import runs.
+	let entrySynchronousSource: string | undefined;
 	for (const [modulePath, source] of currentModules) {
 		if (commonJsPaths.has(modulePath)) {
 			await prepareGraphCommonJsModule(modulePath, source);
@@ -2692,8 +2800,24 @@ async function ensureExtensionGraphHook(
 			// hooks installed while it was synchronous still serve it from this
 			// map — keep the pre-rewritten bytes fresh instead of serving the
 			// stale snapshot from the walk that flagged it.
-			synchronousModuleSources.set(modulePath, await rewriteLegacyExtensionSource(source, modulePath));
+			const rewritten = await rewriteLegacyExtensionSource(source, modulePath);
+			synchronousModuleSources.set(modulePath, rewritten);
+			if (modulePath === entryRealPath) entrySynchronousSource = rewritten;
 		}
+	}
+	const entrySource = currentModules.get(entryRealPath);
+	let entry: TaggedEntry | undefined;
+	if (loadTag !== null && entryBytes !== undefined && entrySource !== undefined) {
+		// The entry runs its own bytes: no dependency substitution (such as
+		// linkedom's canvas fallback) applies to it.
+		const form: TaggedEntryForm = commonJsPaths.has(entryRealPath)
+			? { kind: "commonjs", definition: graphCommonJsDefinition(entrySource, entryRealPath) }
+			: synchronousSourcePaths.has(entryRealPath)
+				? { kind: "synchronous", source: entrySource }
+				: entrySynchronousSource !== undefined
+					? { kind: "synchronous", source: entrySynchronousSource }
+					: { kind: "esm", source: entrySource };
+		entry = new TaggedEntry(entryRealPath, entryBytes, form);
 	}
 	let hookedModules = extensionGraphHookModules.get(entryRealPath);
 	if (!hookedModules) {
@@ -2717,7 +2841,7 @@ async function ensureExtensionGraphHook(
 	}
 	const loadSources = new Map<string, string>();
 	for (const [modulePath, source] of currentModules) {
-		if (!commonJsPaths.has(modulePath) && !synchronousSourcePaths.has(modulePath)) {
+		if (modulePath !== entryRealPath && !commonJsPaths.has(modulePath) && !synchronousSourcePaths.has(modulePath)) {
 			loadSources.set(modulePath, source);
 		}
 	}
@@ -2735,11 +2859,17 @@ async function ensureExtensionGraphHook(
 			hookedModules.add(modulePath);
 		}
 	}
-	if (loadTag !== null) taggedLoadSources.set(loadTag, loadSources);
+	if (loadTag !== null) {
+		taggedLoadSources.set(loadTag, loadSources);
+		if (entry) taggedEntries.set(loadTag, entry);
+	}
 	return {
-		entrySource,
+		entry,
 		clear() {
-			if (loadTag !== null) taggedLoadSources.delete(loadTag);
+			if (loadTag !== null) {
+				taggedLoadSources.delete(loadTag);
+				taggedEntries.delete(loadTag);
+			}
 			asyncModules.clear();
 			for (const modulePath of commonJsPaths) {
 				commonJsModuleDefinitions.delete(modulePath);
@@ -2759,32 +2889,58 @@ async function ensureExtensionGraphHook(
  * rewrite ESM/TS sources and expose evaluated CommonJS namespaces directly.
  *
  * Each call re-evaluates the module graph so an edited extension is picked up
- * (`reload`, the default). With `reload: false` the entry and its relative
- * imports keep their plain paths, so Bun evaluates them once per process and
- * every importer shares them, as a native `import()` would.
+ * (`reload`, the default, through {@link reloadLegacyPiModule}). With
+ * `reload: false` the entry and its relative imports keep their plain paths, so
+ * Bun evaluates them once per process and every importer shares them, as a
+ * native `import()` would.
  */
 export async function loadLegacyPiModule(resolvedPath: string, options: { reload?: boolean } = {}): Promise<unknown> {
-	return (await loadLegacyPiModuleWithSource(resolvedPath, options)).module;
+	if (options.reload !== false) return (await reloadLegacyPiModule(resolvedPath)).module;
+	const entryRealPath = await resolveLegacyPiEntry(resolvedPath);
+	const graph = await ensureExtensionGraphHook(entryRealPath, null);
+	try {
+		return await import(legacyPiEntrySpecifier(entryRealPath));
+	} finally {
+		graph.clear();
+	}
 }
 
-/** A loaded legacy Pi module, with the entry source its load read. */
-export interface LoadedLegacyPiModule {
+/** A reloaded legacy Pi module, with the entry bytes it ran. */
+export interface ReloadedLegacyPiModule {
 	readonly module: unknown;
 	/**
-	 * The entry's source as this load's graph walk read it, before any rewrite; `undefined` when it could not read it.
-	 * With `reload` (the default) the entry runs from this source, not from a later read of the file.
+	 * The entry's bytes as this load read them, once. The entry ran from exactly these bytes, whatever other load or
+	 * edit happened meanwhile. `undefined` when the load could not read the entry from disk (a compiled-in module).
 	 */
-	readonly entrySource: string | undefined;
+	readonly entryBytes: Uint8Array | undefined;
 }
 
 /**
- * {@link loadLegacyPiModule}, also returning the entry source the load read, so a caller that needs the entry's
- * content (to hash it) does not read the file a second time.
+ * Re-evaluate a legacy Pi extension module (see {@link loadLegacyPiModule}) and return the entry bytes it ran, so a
+ * caller can hash exactly the entry code that ran without reading the file a second time.
+ *
+ * @throws When the entry was not loaded from the bytes this load read, which no graph hook should allow.
  */
-export async function loadLegacyPiModuleWithSource(
-	resolvedPath: string,
-	options: { reload?: boolean } = {},
-): Promise<LoadedLegacyPiModule> {
+export async function reloadLegacyPiModule(resolvedPath: string): Promise<ReloadedLegacyPiModule> {
+	const entryRealPath = await resolveLegacyPiEntry(resolvedPath);
+	const loadTag = nextLegacyPiLoadTag();
+	const graph = await ensureExtensionGraphHook(entryRealPath, loadTag);
+	try {
+		const module: unknown = await import(`${legacyPiEntrySpecifier(entryRealPath)}?mtime=${loadTag}`);
+		if (graph.entry && !graph.entry.served) {
+			throw new Error(`Extension entry ${entryRealPath} did not load from the bytes this load read`);
+		}
+		return { module, entryBytes: graph.entry?.bytes };
+	} finally {
+		// Drop whatever the initial import didn't consume: graph modules only
+		// reached by lazy dynamic imports must be read from disk at their actual
+		// import time, not served from this load-time snapshot.
+		graph.clear();
+	}
+}
+
+/** The real path of entry `resolvedPath`, once it is known Bun can import it and the host overrides are ready. */
+async function resolveLegacyPiEntry(resolvedPath: string): Promise<string> {
 	// Bun reports the realpath of a loaded module to `onLoad` and exposes it as
 	// `import.meta.url`. Resolve symlinks here too (macOS `/var`→`/private/var`,
 	// `bun link`/pnpm installs) so the rewrite filter matches the path Bun
@@ -2793,24 +2949,18 @@ export async function loadLegacyPiModuleWithSource(
 	// The entry is imported by its real path, so that is the one Bun must read.
 	if (!isBundledVirtualSpecifier(entryRealPath)) await assertBunCanImport(entryRealPath);
 	await ensureLegacyPiOverridesReady();
-	const loadTag = options.reload === false ? null : nextLegacyPiLoadTag();
-	const graph = await ensureExtensionGraphHook(entryRealPath, loadTag);
-	try {
-		// Dynamic import is required: legacy extension entry paths are user/plugin supplied at runtime.
-		// Use the raw filesystem path so Bun keys the `?mtime` suffix as part of
-		// the module identity (on Windows too); Bun ignores query strings on
-		// `file://` specifiers, which would serve stale edited source.
-		const entrySpecifier = isBundledVirtualSpecifier(entryRealPath)
-			? toImportSpecifier(entryRealPath)
-			: stripWindowsExtendedLengthPathPrefix(entryRealPath);
-		const module: unknown = await import(loadTag === null ? entrySpecifier : `${entrySpecifier}?mtime=${loadTag}`);
-		return { module, entrySource: graph.entrySource };
-	} finally {
-		// Drop whatever the initial import didn't consume: graph modules only
-		// reached by lazy dynamic imports must be read from disk at their actual
-		// import time, not served from this load-time snapshot.
-		graph.clear();
-	}
+	return entryRealPath;
+}
+
+/**
+ * The specifier that imports entry `entryRealPath`. Dynamic import is required: legacy extension entry paths are
+ * user/plugin supplied at runtime. The raw filesystem path makes Bun key a `?mtime` suffix as part of the module
+ * identity (on Windows too); Bun ignores query strings on `file://` specifiers, which would serve stale edited source.
+ */
+function legacyPiEntrySpecifier(entryRealPath: string): string {
+	return isBundledVirtualSpecifier(entryRealPath)
+		? toImportSpecifier(entryRealPath)
+		: stripWindowsExtendedLengthPathPrefix(entryRealPath);
 }
 
 function getLoader(path: string): "js" | "jsx" | "ts" | "tsx" {
