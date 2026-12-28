@@ -5,6 +5,7 @@
  * (or sandboxes where subprocess spawning is restricted) does not fail.
  */
 import { afterEach, describe, expect, it } from "bun:test";
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import {
@@ -128,8 +129,28 @@ async function survivors(pids: number[]): Promise<number[]> {
 	return pids.filter(isRunning);
 }
 
-/** Running and not a zombie: a killed process may wait a moment for its reaper. */
+/**
+ * Running and not a zombie: a killed process may wait a moment for its reaper. On Linux the state
+ * comes from `/proc/<pid>/stat`, where `ps` reads it, so a host without procps can run the file;
+ * elsewhere `ps` answers.
+ */
 function isRunning(pid: number): boolean {
+	if (process.platform === "linux") {
+		let stat: string;
+		try {
+			stat = fsSync.readFileSync(`/proc/${pid}/stat`, "utf8");
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException).code === "ENOENT") return false;
+			throw err;
+		}
+		// `<pid> (<comm>) <state> ...`: the command name may hold spaces and parentheses, so the
+		// state is the field after the last `)`.
+		const state = stat
+			.slice(stat.lastIndexOf(")") + 1)
+			.trim()
+			.charAt(0);
+		return state !== "" && state !== "Z" && state !== "X";
+	}
 	const ps = Bun.spawnSync(["ps", "-o", "stat=", "-p", String(pid)], { stdout: "pipe", stderr: "ignore" });
 	const state = ps.stdout.toString().trim();
 	return state !== "" && !state.startsWith("Z");
