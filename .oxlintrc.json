@@ -35,6 +35,7 @@
 			"rules": {
 				"omp/instance-change-ends-jobs": "error",
 				"omp/instance-change-file-moves": "error",
+				"omp/job-result-claim": "error",
 				"omp/leaf-move-census": "error",
 				"omp/model-route-census": "error",
 				"omp/owner-report-publish-sites": "error",
