@@ -319,6 +319,48 @@ export type AgentRouteChange = (change: {
 export type AgentRunRoute = { history?: AgentMessage[] } | { wait: number } | { blocked: AgentRouteStop };
 
 /**
+ * What a session route hook's preparation answers ({@link AgentSessionRouteHook.prepare}):
+ * - `route`: a candidate the host prepared with nothing visible changed (the route, its effort, the history rebuilt
+ *   for it and its fit); `token` is the host's own record of it, opaque to the agent, which hands it back to
+ *   {@link AgentSessionRouteHook.commit} unread.
+ * - `wait`, `blocked`: as an {@link AgentRouteChoice} answers them; no commit follows.
+ */
+export type AgentRoutePreparation =
+	| { readonly kind: "route"; readonly token: unknown }
+	| { wait: number }
+	| { blocked: AgentRouteStop };
+
+/**
+ * What a session route hook's commit answers ({@link AgentSessionRouteHook.commit}):
+ * - `installed`: the commit installed `model` (route, effort and the history rebuilt for it, all at once); every
+ *   request of the run goes to `model`, and the run goes on from `history`.
+ * - `kept`: the route serving stays the run's; the commit may have changed only its effort and reasoning flag.
+ * - `retry`: what the preparation was computed from changed before the commit; the agent prepares again.
+ * - `blocked`: the candidate cannot serve (a route whose history does not fit); the run ends as a `blocked`
+ *   preparation ends it.
+ */
+export type AgentRouteCommit =
+	| { readonly kind: "installed"; readonly model: Model; readonly history: AgentMessage[] }
+	| { readonly kind: "kept" }
+	| { readonly kind: "retry" }
+	| { readonly blocked: AgentRouteStop };
+
+/**
+ * The route hook of an agent whose host owns the commit of its selections ({@link Agent.setSessionRouteHook}). Asked
+ * once per run before its first request, as an {@link AgentRouteHook} is, in two steps: `prepare` (async) reads and
+ * builds the candidate and changes nothing any reader can see; it may throw, which ends the run with an assistant
+ * error and no route stop. `commit` (sync) validates the preparation and installs every prepared value that differs
+ * from the installed one. On this path the agent writes no route and no effort itself.
+ */
+export interface AgentSessionRouteHook {
+	prepare(request: AgentRouteRequest): Promise<AgentRoutePreparation>;
+	commit(
+		prepared: Extract<AgentRoutePreparation, { kind: "route" }>,
+		run: { readonly model: Model; readonly signal: AbortSignal },
+	): AgentRouteCommit;
+}
+
+/**
  * A soft tool requirement: the host wants `toolName` called before the loop
  * runs other tools or yields, but WITHOUT paying the forced-`toolChoice` cost
  * up front (changing `tool_choice` invalidates the provider message cache).

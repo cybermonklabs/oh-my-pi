@@ -86,6 +86,7 @@ import type {
 	AgentRouteStop,
 	AgentRunObserver,
 	AgentRunRoute,
+	AgentSessionRouteHook,
 	AgentState,
 	AgentTool,
 	AgentToolContext,
@@ -539,13 +540,28 @@ interface StagedQueuedMessage {
 
 /**
  * A run in flight. `model` is its route: the model the run started on, then the one its route hook installs
- * ({@link Agent.#chooseRunRoute}), then only a refit of that route ({@link Agent.refitModel}); every request of the run
- * goes to it, whatever {@link Agent.setModel} writes meanwhile. `endsAfterTurn`: the host ended the run at the turn
- * that just ended ({@link Agent.endRunAfterTurn}).
+ * ({@link Agent.#chooseRunRoute}) or its session route hook's commit installs ({@link Agent.#chooseSessionRunRoute}),
+ * then only a refit of that route ({@link Agent.refitModel}); every request of the run goes to it, whatever
+ * {@link Agent.setModel} writes meanwhile. `endsAfterTurn`: the host ended the run at the turn that just ended
+ * ({@link Agent.endRunAfterTurn}).
  */
 interface AgentRunState {
 	model: Model;
 	endsAfterTurn: boolean;
+}
+
+/**
+ * A route an agent prepared without installing it ({@link Agent.prepareModel}): `requested` through the agent's model
+ * resolver once (`resolved`), and the tokenizer that counts for `resolved`, built while the agent still held its own
+ * model. Only its `owner` installs it ({@link Agent.installPrepared}), and only while the resolver it was prepared
+ * with is still the agent's (`resolverRevision`, {@link Agent.modelResolverRevision}).
+ */
+export interface PreparedModel {
+	readonly owner: Agent;
+	readonly requested: Model;
+	readonly resolved: Model;
+	readonly tokenizer: Tokenizer;
+	readonly resolverRevision: number;
 }
 
 /** The upstream routing a model's requests carry (OpenRouter's, Vercel AI Gateway's), part of its route. */
@@ -686,6 +702,8 @@ export class Agent {
 	#metadata?: Record<string, unknown>;
 	#metadataResolver?: (provider: string) => Record<string, unknown> | undefined;
 	#modelResolver?: (model: Model) => Model;
+	/** Moved by each {@link setModelResolver}: a route prepared before it was resolved by another resolver. */
+	#resolverRevision = 0;
 	#providerSessionState?: Map<string, ProviderSessionState>;
 	#thinkingBudgets?: ThinkingBudgets;
 	#temperature?: number;
@@ -756,6 +774,8 @@ export class Agent {
 	#additionalBeforeModelCalls = new Set<AgentBeforeModelCall>();
 	#routeHook?: AgentRouteHook;
 	#onRouteChange?: AgentRouteChange;
+	/** The host's two-step route hook ({@link setSessionRouteHook}); while set, it alone chooses each run's route. */
+	#sessionRouteHook?: AgentSessionRouteHook;
 	/** The stop the last run ended with when its route hook let no request go out (`agent_end.stop`). */
 	#lastRunStop?: AgentRouteStop;
 	/** Model requests this agent's loops have made ({@link modelRequests}). */
@@ -1436,11 +1456,20 @@ export class Agent {
 	 * same-pricing model switches.
 	 */
 	#syncTokenizer(model: Model | null | undefined): void {
+		this.#tokenizer = this.#tokenizerFor(model);
+	}
+
+	/**
+	 * The tokenizer that counts for `model` with this agent's native-history replay state and the host's image
+	 * placeholder for it ({@link imagePlaceholderFor}, which gets `model` as its argument): the current one when it
+	 * counts alike, else a new one. Writes nothing.
+	 */
+	#tokenizerFor(model: Model | null | undefined): Tokenizer {
 		const options = {
 			nativeHistoryReplay: openAIResponsesReplaysNativeHistory(model, this.#providerSessionState),
 			imagePlaceholder: model ? this.imagePlaceholderFor(model) : undefined,
 		};
-		if (!this.#tokenizer.countsAlike(model, options)) this.#tokenizer = new Tokenizer(model, options);
+		return this.#tokenizer.countsAlike(model, options) ? this.#tokenizer : new Tokenizer(model, options);
 	}
 
 	get appendOnlyContext(): AppendOnlyContextManager | undefined {
@@ -2189,11 +2218,31 @@ export class Agent {
 
 	/**
 	 * Install or replace the hook that chooses the route serving each run ({@link AgentRouteHook}), and the host's
-	 * step that follows a route change ({@link AgentRouteChange}); `undefined` removes both. Sampled when a run starts.
+	 * step that follows a route change ({@link AgentRouteChange}); on this plain path the agent installs the chosen
+	 * route and effort itself before that step. `undefined` removes both, and the session route hook too
+	 * ({@link setSessionRouteHook}): a host's dispose clears every route hook with it. Sampled when a run starts.
+	 *
+	 * Throws when this agent has a session route hook: a plain hook beside it would install routes around the commit
+	 * its host owns.
 	 */
 	setRouteHook(hook: AgentRouteHook | undefined, onRouteChange?: AgentRouteChange): void {
+		if (hook !== undefined && this.#sessionRouteHook) {
+			throw new Error(
+				"This agent has a session route hook; a plain route hook would install routes around its commit",
+			);
+		}
 		this.#routeHook = hook;
 		this.#onRouteChange = hook ? onRouteChange : undefined;
+		if (hook === undefined) this.#sessionRouteHook = undefined;
+	}
+
+	/**
+	 * Install, replace or (`undefined`) remove the route hook of a host that commits its own selections
+	 * ({@link AgentSessionRouteHook}). While it is set it alone chooses each run's route, and the agent writes no route
+	 * and no effort itself: the hook's commit installs them. Sampled when a run starts.
+	 */
+	setSessionRouteHook(hook: AgentSessionRouteHook | undefined): void {
+		this.#sessionRouteHook = hook;
 	}
 
 	/**
@@ -2302,6 +2351,39 @@ export class Agent {
 		if (resumedTail && !unpairedToolCallTail(this.#state.messages)) this.#state.messages.push(resumedTail);
 		if (stop) return { blocked: stop };
 		return { history: this.#state.messages.slice() };
+	}
+
+	/**
+	 * The run's route through a session route hook ({@link setSessionRouteHook}): the host prepares a candidate
+	 * (async, nothing visible changed; a throw ends the run with an assistant error and no route stop), then commits it
+	 * (sync). The agent writes no route and no effort itself here: the commit installs route, effort and history
+	 * together, or keeps the route (with only a new effort when it changed one), or asks for another preparation when
+	 * what the candidate was built from moved. A `wait` or `blocked` preparation is the run's answer as it is, and no
+	 * commit follows it.
+	 *
+	 * A resumed tail of unpaired tool calls goes back at the end of an installed route's history, as on the plain path
+	 * ({@link #chooseRunRoute}).
+	 */
+	async #chooseSessionRunRoute(
+		hook: AgentSessionRouteHook,
+		run: AgentRunState,
+		signal: AbortSignal,
+	): Promise<AgentRunRoute> {
+		for (;;) {
+			const prepared = await hook.prepare({ model: run.model, signal });
+			if (!("kind" in prepared)) return prepared;
+			if (signal.aborted) return {};
+			const resumedTail = unpairedToolCallTail(this.#state.messages);
+			const commit = hook.commit(prepared, { model: run.model, signal });
+			if ("blocked" in commit) return commit;
+			if (commit.kind === "retry") continue;
+			if (commit.kind === "kept") return {};
+			run.model = commit.model;
+			if (!resumedTail) return { history: commit.history };
+			if (!unpairedToolCallTail(this.#state.messages)) this.#state.messages.push(resumedTail);
+			if (unpairedToolCallTail(commit.history)) return { history: commit.history };
+			return { history: [...commit.history, resumedTail] };
+		}
 	}
 
 	/**
@@ -2432,6 +2514,43 @@ export class Agent {
 	}
 
 	/**
+	 * Prepares `route` without installing it ({@link PreparedModel}): the model resolver once (none when
+	 * `options.resolved` marks a model the caller already resolved), and the tokenizer for the resolved model, whose
+	 * image placeholder the host's callback answers with that model as its argument while the agent still holds its
+	 * own. Writes nothing; a throw (the resolver's, the callback's) leaves the agent as it was.
+	 */
+	prepareModel(route: Model, options?: { resolved?: boolean }): PreparedModel {
+		const resolved = options?.resolved ? route : this.resolveModel(route);
+		return {
+			owner: this,
+			requested: route,
+			resolved,
+			tokenizer: this.#tokenizerFor(resolved),
+			resolverRevision: this.#resolverRevision,
+		};
+	}
+
+	/**
+	 * Installs a route this agent prepared ({@link prepareModel}) as two plain assignments, the model and its
+	 * tokenizer: no resolver and no host callback runs, so nothing observes the agent between them. Throws, and
+	 * installs nothing, when another agent prepared it or the model resolver changed since
+	 * ({@link modelResolverRevision}).
+	 */
+	installPrepared(prepared: PreparedModel): void {
+		if (prepared.owner !== this) throw new Error("This prepared model belongs to another agent");
+		if (prepared.resolverRevision !== this.#resolverRevision) {
+			throw new Error("The model resolver changed after this model was prepared; prepare it again");
+		}
+		this.#state.model = prepared.resolved;
+		this.#tokenizer = prepared.tokenizer;
+	}
+
+	/** Moves at each {@link setModelResolver}; a route prepared at another revision is not installed. */
+	get modelResolverRevision(): number {
+		return this.#resolverRevision;
+	}
+
+	/**
 	 * The model the agent adopts for `model` ({@link setModel}, {@link refitModel}): `model` through the model resolver
 	 * when one is set ({@link setModelResolver}), which may put it on another route. A host that compares the route
 	 * serving with a model it asks for compares this.
@@ -2482,6 +2601,7 @@ export class Agent {
 	 */
 	setModelResolver(resolver: ((model: Model) => Model) | undefined): void {
 		this.#modelResolver = resolver;
+		this.#resolverRevision++;
 		if (resolver && this.#state.model) this.refitModel(this.#state.model);
 	}
 
@@ -3588,9 +3708,17 @@ export class Agent {
 
 		const reasoning = this.#state.thinkingLevel;
 		const routeHook = this.#routeHook;
+		const sessionRouteHook = this.#sessionRouteHook;
 		// The run's route: the model it starts on until its hook installs another; no other write reaches its requests.
 		const run: AgentRunState = { model, endsAfterTurn: false };
 		this.#run = run;
+		// The run's route question: the session route hook's prepare and commit when the host set one, else the plain
+		// route hook's choice, which the agent installs itself.
+		const chooseRunRoute = sessionRouteHook
+			? (signal: AbortSignal) => this.#chooseSessionRunRoute(sessionRouteHook, run, signal)
+			: routeHook
+				? (signal: AbortSignal) => this.#chooseRunRoute(routeHook, run, signal)
+				: undefined;
 
 		// The run's one copy of the messages. A route the run's hook installs replaces it with the history rebuilt for
 		// that route before the loop records anything (`#chooseRunRoute`).
@@ -3796,9 +3924,9 @@ export class Agent {
 							return undefined;
 						}
 					: undefined,
-			chooseRoute: routeHook
+			chooseRoute: chooseRunRoute
 				? async signal => {
-						const route = await this.#chooseRunRoute(routeHook, run, signal ?? loopSignal);
+						const route = await chooseRunRoute(signal ?? loopSignal);
 						if ("history" in route && route.history) {
 							// The run started with the old route's request options: every option that follows the
 							// model is read again, from the state the host's switch left ({@link #modelRunOptions}).
