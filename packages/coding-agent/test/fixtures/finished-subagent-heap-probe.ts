@@ -13,6 +13,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { executeSend } from "@oh-my-pi/pi-coding-agent/irc/messaging";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
@@ -30,10 +31,18 @@ const spawns = spawnArg !== "0";
  * (default) finish and park; `live` finish and stay idle, never parked (the test then passes the default idle TTL,
  * which outlasts it); `reads` finish and park, then the parent reads `history://<id>` and `agent://<id>` of each;
  * `messages` finish and park, then the parent messages each (`write agent://<id>`), which revives it for one more
- * turn, and it parks again.
+ * turn, and it parks again; `cooldown` finish and park, then, while the model cools past `retry.maxDelayMs` (as a
+ * rate limit cools it), each gets a message (its wake turn ends on a route stop, no request sent) and a second one
+ * after that stop; the cooldown then ends, and the reading waits out {@link COOLDOWN_SETTLE_MS} for them to park.
  */
 const scenario = Bun.env.OMP_TEST_FINISHED_SUBAGENT_SCENARIO ?? "parked";
-if (!["parked", "live", "reads", "messages"].includes(scenario)) throw new Error(`unknown scenario: ${scenario}`);
+if (!["parked", "live", "reads", "messages", "cooldown"].includes(scenario)) {
+	throw new Error(`unknown scenario: ${scenario}`);
+}
+/** How long the model cools in `cooldown`: past the 1 s `retry.maxDelayMs` that scenario sets. */
+const COOLDOWN_MS = 10_000;
+/** How long after the cooldown ends `cooldown` waits for its subagents to park: many idle TTLs. */
+const COOLDOWN_SETTLE_MS = 20_000;
 if (
 	!root ||
 	!modelsPath ||
@@ -75,6 +84,8 @@ interface HeapReading {
 	jobRows: number;
 	/** The smallest transcript file of the subagents so far: what each one's conversation weighs on disk. */
 	minSubagentTranscriptBytes: number;
+	/** Subagents not parked at the reading (all parked except in `live`, or when something kept one live). */
+	unparked: number;
 }
 
 const cwd = path.join(root, "home", "work");
@@ -97,6 +108,7 @@ const settings = Settings.isolated({
 	"todo.reminders": false,
 	"advisor.enabled": false,
 	"marketplace.autoUpdate": "off",
+	...(scenario === "cooldown" ? { "retry.maxDelayMs": 1_000 } : {}),
 	modelRoles: { default: "stub/stub-model" },
 });
 const { session } = await createAgentSession({
@@ -249,6 +261,7 @@ async function settledHeap(subagents: number): Promise<HeapReading> {
 		liveSubagentSessions: liveSubagentSessions(),
 		jobRows: jobs.getAllJobs().length,
 		minSubagentTranscriptBytes: await minTranscriptBytes(),
+		unparked: subagentRefs().filter(ref => ref.status !== "parked").length,
 	};
 }
 
@@ -270,6 +283,27 @@ for (const [batch, size] of batches.entries()) {
 		await waitForBatch(started);
 		await session.waitForIdle();
 		for (const id of ids) visited.add(id);
+	}
+	if (spawns && scenario === "cooldown") {
+		const ids = subagentRefs()
+			.map(ref => ref.id)
+			.filter(id => !visited.has(id));
+		const deps = { registry: AgentRegistry.global(), senderId: session.getAgentId() ?? "main" };
+		const send = (message: string) =>
+			Promise.all(ids.map(to => executeSend(deps, { to, message }).then(result => result.isError && result)));
+		const cooledUntil = Date.now() + COOLDOWN_MS;
+		modelRegistry.suppressSelector("stub/stub-model", cooledUntil, "probe: a rate limit");
+		const first = await send("A first message, while the model cools.");
+		await waitForRevival(ids);
+		// Every wake turn has ended on its route stop once each subagent is idle again.
+		const deadline = Date.now() + BATCH_DEADLINE_MS;
+		while (!subagentRefs().every(ref => ref.status !== "running") && Date.now() < deadline) await Bun.sleep(20);
+		const second = await send("A second message, after the route stop.");
+		const failed = [...first, ...second].filter(Boolean);
+		if (failed.length > 0) throw new Error(`messages failed: ${JSON.stringify(failed).slice(0, 2_000)}`);
+		await Bun.sleep(Math.max(0, cooledUntil - Date.now()) + COOLDOWN_SETTLE_MS);
+		for (const id of ids) visited.add(id);
+		observeLiveSessions();
 	}
 	await waitForJobEviction();
 	readings.push(await settledHeap(started));
