@@ -258,6 +258,7 @@ fn git_worktree_name(checkout: &Path) -> Option<String> {
 	if base.is_empty() || base == b"@" {
 		return None;
 	}
+	return String::from_utf8(base.to_vec()).ok();
 	let mut name = Vec::with_capacity(base.len());
 	let mut last = 0u8;
 	for &ch in base {
