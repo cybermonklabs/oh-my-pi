@@ -17,8 +17,9 @@ import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test
 import * as path from "node:path";
 // The SDK first, as the session runtime loads it.
 import "@oh-my-pi/pi-coding-agent/sdk";
-import { Agent, type StreamFn } from "@oh-my-pi/pi-agent-core";
+import { Agent } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
+import * as ai from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
 import { __resetProxyCache } from "@oh-my-pi/pi-ai/utils/proxy";
@@ -37,6 +38,7 @@ import type {
 } from "@oh-my-pi/pi-coding-agent/session/session-request-census";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { atTheWire } from "../helpers/send-ticket";
 import { streamedAnswer } from "../helpers/anthropic-gateway";
 import { asGlobalFetch } from "../helpers/fetch-mock";
 import { A_LATER, A_ROOT, A_WHOLE, C_TEXT, marksIn, outcomeOf } from "../helpers/transition-journals";
@@ -333,15 +335,19 @@ describe("the session's requests outside its main loop and side stream show the 
 			using tempDir = TempDir.createSync("@omp-census-side-advisor-");
 			const admitted = await watchCensus();
 			const reviews: Array<{ marks: string[]; admitted: string | undefined }> = [];
-			const advisor = createMockModel({ handler: () => ({ content: [], stopReason: "stop" }) });
-			const advisorStreamFn: StreamFn = (model, context, options) => {
-				reviews.push({ marks: marksIn(context.messages), admitted: admitted.at(-1) });
-				return advisor.stream(model, context, options);
-			};
+			// The advisor's provider sits under the session's send point, where a transport does: it records a review
+			// when the request goes out, after the send point checked its ticket.
+			const advisor = createMockModel({
+				handler: context => {
+					reviews.push({ marks: marksIn(context.messages), admitted: admitted.at(-1) });
+					return { content: [], stopReason: "stop" };
+				},
+			});
+			spyOn(ai, "streamSimple").mockImplementation(atTheWire(advisor));
 			const { session } = await openSession(tempDir, A_WHOLE, {
 				settings: { "compaction.enabled": false, "advisor.enabled": true, "advisor.syncBacklog": "1" },
 				roles: { advisor: "anthropic/claude-sonnet-4-5" },
-				config: { advisorTools: [], advisorStreamFn },
+				config: { advisorTools: [] },
 			});
 			await moveToRootBranch(session, fault);
 
@@ -449,9 +455,11 @@ describe("the session's requests outside its main loop and side stream show the 
 				sent: [],
 			});
 		} else {
+			// The provider-native request goes out through the summary's `completeImpl`: the send point checks the
+			// compaction's own `remote-compaction` hold first, then the request's `compaction-summary` ticket.
 			expect({ outcome, sent }).toMatchObject({
 				outcome: expect.stringContaining("captured"),
-				sent: [{ marks: [A_ROOT, C_TEXT], admitted: "remote-compaction" }],
+				sent: [{ marks: [A_ROOT, C_TEXT], admitted: "compaction-summary" }],
 			});
 		}
 	});

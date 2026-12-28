@@ -17,6 +17,7 @@ import * as path from "node:path";
 // The SDK first, as the session runtime loads it.
 import "@oh-my-pi/pi-coding-agent/sdk";
 import { Agent } from "@oh-my-pi/pi-agent-core";
+import * as ai from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -30,8 +31,10 @@ import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionAdvisors } from "@oh-my-pi/pi-coding-agent/session/session-advisors";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type * as Census from "@oh-my-pi/pi-coding-agent/session/session-request-census";
+import * as providerSend from "@oh-my-pi/pi-coding-agent/session/provider-send";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { atTheWire } from "../helpers/send-ticket";
 import {
 	A_LATER,
 	A_ROOT,
@@ -268,7 +271,8 @@ describe("every provider request is built from the journal or refused", () => {
 
 	/**
 	 * A session on journal A with A's root turn, a second kept turn and A's later turn (a handoff needs two messages on
-	 * the landed branch), whose main and side requests go to mock providers.
+	 * the landed branch), whose main and side requests go to mock providers. The side provider sits under the session's
+	 * send point, where a transport does: it reads the request's hold in the step that sends.
 	 */
 	async function runSide(tempDir: TempDir) {
 		const a = await writeJournal(tempDir.join("a"), tempDir.path(), [A_ROOT, KEPT_TURN, A_LATER]);
@@ -281,6 +285,7 @@ describe("every provider request is built from the journal or refused", () => {
 		if (!model) throw new Error("Expected the bundled claude-sonnet-4-5 model");
 		const main = provider();
 		const side = provider(HANDOFF_DOCUMENT);
+		spyOn(ai, "streamSimple").mockImplementation(atTheWire(side));
 		const session = new AgentSession({
 			agent: new Agent({
 				getApiKey: () => "test-key",
@@ -289,7 +294,6 @@ describe("every provider request is built from the journal or refused", () => {
 				streamFn: main.stream,
 			}),
 			sessionManager,
-			sideStreamFn: side.stream,
 			// A handoff keeps the newest turn and hands off the one before it.
 			settings: Settings.isolated({
 				"compaction.enabled": true,
@@ -457,7 +461,9 @@ describe("every provider request is built from the journal or refused", () => {
 	// builder ran while the switch held B's messages, here from the host's switch reconciler. The rollback that follows
 	// (the advisor ledger's hand-over fails inside the publish, before the commit) must mark the found history stale
 	// again: the next prompt then rebuilds it from A's journal. The control, a session that was not stale, keeps its
-	// whole live history through the same rollback.
+	// whole live history through the same rollback. Round 9: the request builder issues nothing while the switch holds
+	// B staged and unpublished, so the side request is refused before its context is built, nothing rebuilds the found
+	// history mid-switch, and its mark stays through the rollback.
 	it.each([true, false])(
 		"a switch to B that rolls back after a side request rebuilt the history mid-switch keeps the found history's mark, stale: %p",
 		async stale => {
@@ -513,6 +519,7 @@ describe("every provider request is built from the journal or refused", () => {
 				gateReached,
 				matchesMidSwitch,
 				sideSent: sideOutcome?.startsWith("ran:"),
+				sideRefusedStaged: sideOutcome?.includes("has staged a conversation it has not published yet"),
 				afterRollback,
 				sent,
 				requests: requests.length,
@@ -521,9 +528,10 @@ describe("every provider request is built from the journal or refused", () => {
 			}).toEqual({
 				setup: stale ? STALE_SETUP : undefined,
 				switched: "failed: forced switch failure",
-				gateReached: true,
-				matchesMidSwitch: true,
+				gateReached: false,
+				matchesMidSwitch: !stale,
 				sideSent: false,
+				sideRefusedStaged: true,
 				afterRollback: { file: true, matches: !stale },
 				sent: "ran: true",
 				requests: 1,
@@ -549,9 +557,9 @@ describe("every provider request is built from the journal or refused", () => {
 			}
 		});
 
-		// A side request whose builder ran before a transition committed and failed its install: what the builder
-		// handed out is behind the journal now, and the census refuses its ticket before anything is sent. The control
-		// moves without the fault, and the request goes out.
+		// A side request whose builder ran before a transition committed: what the builder handed out is the
+		// conversation the move left. Round 9: the send point refuses its ticket whether the move's install failed or
+		// not (the control), nothing of it is sent, and the side turn's one rebuild sends the journal's branch.
 		it.each([true, false])(
 			"refuses a side request whose ticket was issued before a later stale mark, stale: %p",
 			async stale => {
@@ -572,17 +580,16 @@ describe("every provider request is built from the journal or refused", () => {
 
 				expect({
 					setup,
-					refused: outcome.startsWith(`failed: ${STALE_REFUSAL}`) && outcome.includes(INSTALL_FAILURE),
-					sent: side.calls.length,
-				}).toEqual(
-					stale ? { setup: STALE_SETUP, refused: true, sent: 0 } : { setup: CLEAN_SETUP, refused: false, sent: 1 },
-				);
+					ran: outcome.startsWith("ran:"),
+					sent: side.calls.map(call => marksIn(call.context.messages)),
+				}).toEqual({ setup: stale ? STALE_SETUP : CLEAN_SETUP, ran: true, sent: [[A_ROOT]] });
 			},
 		);
 
 		// A run's model calls cannot bypass the builder: the session's before-model-call admission is the builder's
-		// `model-call` entry and issues the ticket the provider-call guard takes. The nearest bypass is a side path that
-		// reaches the session's side stream without its ticket: planted here by making `carryRequestTicket` drop it.
+		// `model-call` entry and issues the ticket its call carries to the send point. The nearest bypass is a side path
+		// whose request reaches the send point without its ticket: planted here by making `carrySendTicket` drop it.
+		// Round 9 moved the check from the side stream's entry to the send point, so the refusal names the request there.
 		it.each([true, false])(
 			"refuses a side request that reaches the side stream without its ticket, planted: %p",
 			async planted => {
@@ -590,7 +597,7 @@ describe("every provider request is built from the journal or refused", () => {
 				const census = (await import(CENSUS_MODULE)) as typeof Census;
 				const { session, side } = await runSide(tempDir);
 				const plant = planted
-					? spyOn(census, "carryRequestTicket").mockImplementation(options => ({ ...options }) as never)
+					? spyOn(providerSend, "carrySendTicket").mockImplementation(options => ({ ...options }))
 					: undefined;
 
 				const error = await session.runEphemeralTurn({ promptText: "A side question" }).then(
@@ -604,7 +611,7 @@ describe("every provider request is built from the journal or refused", () => {
 					namesTheSideRequest:
 						error instanceof Error &&
 						error.message.startsWith(
-							"A side request reached the provider without a ticket from the session's request builder",
+							"A request to anthropic/claude-sonnet-4-5 reached the session's stream without a ticket",
 						),
 					sent: side.calls.length,
 				}).toEqual(

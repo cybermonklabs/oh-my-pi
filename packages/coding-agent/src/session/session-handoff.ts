@@ -1,7 +1,7 @@
 /** Handoff document generation. Committing the document as a compaction entry is owned by SessionMaintenance. */
 
 import * as path from "node:path";
-import { type Agent, type AgentMessage, resolveTelemetry, type StreamFn } from "@oh-my-pi/pi-agent-core";
+import { type Agent, type AgentMessage, resolveTelemetry } from "@oh-my-pi/pi-agent-core";
 import { generateHandoffFromContext, renderHandoffPrompt } from "@oh-my-pi/pi-agent-core/compaction";
 import type { Message, Model, ServiceTier, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import { logger, Snowflake } from "@oh-my-pi/pi-utils";
@@ -10,8 +10,8 @@ import type { Settings } from "../config/settings";
 import { obfuscateProviderContext } from "../secrets/message-transform";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import type { HandoffResult, SessionHandoffOptions } from "./agent-session-types";
+import type { SessionSend } from "./provider-send";
 import type { SessionManager } from "./session-manager";
-import { carryRequestTicket, type SessionRequestTicket } from "./session-request-census";
 
 import { cfgCompactionHandoffSaveToDisk } from "./context-settings";
 
@@ -42,14 +42,14 @@ export interface SessionHandoffHost {
 	sessionManager: SessionManager;
 	settings: Settings;
 	modelRegistry: ModelRegistry;
-	/** The session's side stream; a request on it carries the ticket {@link requestConversation} issued. */
-	sideStreamFn: StreamFn;
 	/**
-	 * The conversation the handoff sends, from the session's request builder: the live history while it holds what
-	 * the journal holds, rebuilt from the journal after a failed install; it throws, and nothing is sent, when it
-	 * cannot be rebuilt or a run streams on it.
+	 * Build the handoff request from the conversation the session publishes and send it with `send`
+	 * (`AgentSession.sendFromCommitted`): the live history while it holds what the journal holds, rebuilt from the
+	 * journal after a failed install; it throws, and nothing is sent, when it cannot be rebuilt or a run streams on it.
+	 * A transition that commits before the request leaves refuses it at the send point, and it is built once more; a
+	 * second refusal rejects with its cause.
 	 */
-	requestConversation(): { readonly messages: readonly AgentMessage[]; readonly ticket: SessionRequestTicket };
+	sendFromCommitted<T>(send: (request: SessionSend) => Promise<T>): Promise<T>;
 	/**
 	 * The route a side request of the session's conversation goes to: the router's choice from the session's
 	 * requested model (not the route that served the last run), made before the request is built (it waits within
@@ -156,56 +156,56 @@ export class SessionHandoff {
 			// mirror exactly what the live turn populated the cache under.
 			const handoffPromptCacheKey = this.#host.getPromptCacheKeyForModel(model) ?? this.#host.agent.sessionId;
 			const handoffPromptText = renderHandoffPrompt(this.#host.obfuscateTextForProvider(customInstructions));
-			const conversation = this.#host.requestConversation();
-			const history = conversation.messages;
-			const handoffSnapshot: AgentMessage[] = [
-				...history,
-				...this.#host.missingInstructionSectionNotices(history),
-				{
-					role: "user",
-					content: [{ type: "text", text: handoffPromptText }],
-					attribution: "agent",
-					timestamp: Date.now(),
-				},
-			];
-			const handoffLlmMessages = await this.#host.convertMessagesToLlm(handoffSnapshot, handoffSignal, model);
-			// The system prompt the agent holds, a per-turn `before_agent_start` override included: the one the
-			// live turn sent, so the request reads the turn's cached system prompt and conversation; built for the
-			// route chosen above.
-			const handoffContext = await this.#host.agent.buildSideRequestContext(handoffLlmMessages, { model });
-			const handoffStreamOptions = this.#host.prepareSimpleStreamOptions(
-				{
-					apiKey: this.#host.modelRegistry.resolver(model, cacheSessionId),
-					sessionId: `${cacheSessionId}:side:${Snowflake.next()}`,
-					promptCacheKey: handoffPromptCacheKey,
-					preferWebsockets: false,
-					serviceTier: this.#host.effectiveServiceTier(model),
-					hideThinkingSummary: this.#host.agent.hideThinkingSummary,
-					// The live turn's thinking settings: providers key the cached conversation on them (Anthropic's
-					// thinking parameters, OpenAI's `reasoning.effort`). The side stream adds the main loop's budgets.
-					reasoning: this.#host.agent.state.thinkingLevel,
-					disableReasoning: this.#host.agent.state.disableReasoning,
-					initiatorOverride: "agent",
-					signal: handoffSignal,
-				},
-				model.provider,
-			);
-			const rawHandoffText = await generateHandoffFromContext(
-				obfuscateProviderContext(this.#host.obfuscator(), handoffContext),
-				model,
-				{
-					streamOptions: handoffStreamOptions,
-					completeImpl: async (requestModel, requestContext, requestOptions) => {
-						const stream = await this.#host.sideStreamFn(
-							requestModel,
-							requestContext,
-							carryRequestTicket(requestOptions, conversation.ticket),
-						);
-						return stream.result();
+			// The document is built from the conversation the session publishes and sent with its ticket: a transition
+			// that commits before the request leaves refuses it, it is built once more, and a second refusal fails the
+			// handoff with its cause.
+			const rawHandoffText = await this.#host.sendFromCommitted(async request => {
+				const history = request.messages;
+				const handoffSnapshot: AgentMessage[] = [
+					...history,
+					...this.#host.missingInstructionSectionNotices(history),
+					{
+						role: "user",
+						content: [{ type: "text", text: handoffPromptText }],
+						attribution: "agent",
+						timestamp: Date.now(),
 					},
-					telemetry: resolveTelemetry(this.#host.agent.telemetry, this.#host.sessionId()),
-				},
-			);
+				];
+				const handoffLlmMessages = await this.#host.convertMessagesToLlm(handoffSnapshot, handoffSignal, model);
+				// The system prompt the agent holds, a per-turn `before_agent_start` override included: the one the
+				// live turn sent, so the request reads the turn's cached system prompt and conversation; built for the
+				// route chosen above.
+				const handoffContext = await this.#host.agent.buildSideRequestContext(handoffLlmMessages, {
+					model,
+					ticket: request.ticket,
+				});
+				const handoffStreamOptions = this.#host.prepareSimpleStreamOptions(
+					{
+						apiKey: this.#host.modelRegistry.resolver(model, cacheSessionId),
+						sessionId: `${cacheSessionId}:side:${Snowflake.next()}`,
+						promptCacheKey: handoffPromptCacheKey,
+						preferWebsockets: false,
+						serviceTier: this.#host.effectiveServiceTier(model),
+						hideThinkingSummary: this.#host.agent.hideThinkingSummary,
+						// The live turn's thinking settings: providers key the cached conversation on them (Anthropic's
+						// thinking parameters, OpenAI's `reasoning.effort`). The side stream adds the main loop's budgets.
+						reasoning: this.#host.agent.state.thinkingLevel,
+						disableReasoning: this.#host.agent.state.disableReasoning,
+						initiatorOverride: "agent",
+						signal: handoffSignal,
+					},
+					model.provider,
+				);
+				return generateHandoffFromContext(
+					obfuscateProviderContext(this.#host.obfuscator(), handoffContext),
+					model,
+					{
+						streamOptions: handoffStreamOptions,
+						completeImpl: request.completeImpl,
+						telemetry: resolveTelemetry(this.#host.agent.telemetry, this.#host.sessionId()),
+					},
+				);
+			});
 			const handoffText = this.#host.deobfuscateFromProvider(rawHandoffText);
 
 			throwIfHandoffAborted(handoffSignal);

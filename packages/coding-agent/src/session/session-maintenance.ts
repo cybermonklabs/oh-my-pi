@@ -5,7 +5,6 @@ import {
 	type Agent,
 	type AgentMessage,
 	type AgentTurnEndContext,
-	agentPauseGate,
 	type MessageCountOptions,
 	type QueuedDeliveryHold,
 	resolveTelemetry,
@@ -153,6 +152,7 @@ import {
 } from "./messages";
 import { promptCacheEntryLapsed } from "./prompt-cache-entry";
 import type { ObservedPromptCacheEntry } from "./prompt-cache-status";
+import { carrySendTicket, sendHold } from "./provider-send";
 import { isTerminalTextAssistantAnswer } from "./queued-messages";
 import {
 	resolveCompactionConfiguredTarget,
@@ -171,12 +171,7 @@ import {
 import { type CompactionEntry, entriesAfterLatestReset, type SessionEntry } from "./session-entries";
 import { SessionHistoryNotLoadedError } from "./session-history-error";
 import type { SessionContextBuildOptions, SessionManager } from "./session-manager";
-import {
-	carryRequestTicket,
-	censusDispatchHold,
-	type SessionRequestPath,
-	type SessionRequestTicket,
-} from "./session-request-census";
+import type { SessionRequestPath, SessionRequestTicket } from "./session-request-census";
 import type { ContextAnswer, ContextAnswerReader } from "./session-stats";
 import { resolveKimiApiFormat } from "./settings-stream-fn";
 import type { ShakeMode, ShakeResult } from "./shake-types";
@@ -657,12 +652,10 @@ export interface SessionMaintenanceHost {
 	settings: Settings;
 	modelRegistry: ModelRegistry;
 	extensionRunner: ExtensionRunner | undefined;
-	/** The session's side stream; a request on it carries a ticket from {@link requestTicket}. */
+	/** The session's side stream; a request on it carries a ticket from {@link requestTicket} ({@link carrySendTicket}). */
 	sideStreamFn: StreamFn;
 	/** A ticket from the session's request builder for one request of `path` (`session-request-census.ts`). */
 	requestTicket(path: SessionRequestPath): SessionRequestTicket;
-	/** The session's census at a provider call that shows `ticket` (`session-request-census.ts`): throws before it is sent. */
-	admitProviderCall(ticket: unknown, call: string): void;
 	/**
 	 * The route the next summary request goes to, chosen before it is built: one choice of the router over every
 	 * model of `models` and its chain, in order, passing over the routes of `tried` (each a {@link servingRouteKey})
@@ -1090,7 +1083,7 @@ export class SessionMaintenance {
 	 */
 	readonly #completeOnSideStream: NonNullable<SummaryOptions["completeImpl"]> = async (model, context, options) => {
 		const ticket = this.#host.requestTicket("compaction-summary");
-		const stream = await this.#host.sideStreamFn(model, context, carryRequestTicket(options, ticket));
+		const stream = await this.#host.sideStreamFn(model, context, carrySendTicket(options, ticket));
 		return stream.result();
 	};
 
@@ -1104,32 +1097,24 @@ export class SessionMaintenance {
 
 	/**
 	 * The hold on every request a compaction sends, its own remote and provider-native requests included, which fetch on
-	 * their own and never reach the side stream: `/pause`, the census of the request builder's `remote-compaction`
-	 * ticket in the step that sends (taken when the first request goes out; the compaction is built from the branch's
-	 * entries), and for a remote compaction the system-prompt check.
+	 * their own and never reach the side stream: `/pause`, the request builder's `remote-compaction` ticket, checked by
+	 * the send point as the last step before each request leaves (the compaction is built from the branch's entries as
+	 * they were when it started: a transition committed since refuses it), and for a remote compaction the system-prompt
+	 * check.
 	 */
 	#compactionDispatchHold(
 		signal: AbortSignal,
 		settings: EngineCompactionSettings,
 	): NonNullable<SummaryOptions["beforeDispatch"]> {
-		let ticket: SessionRequestTicket | undefined;
-		const admit = (): void => {
-			ticket ??= this.#host.requestTicket("remote-compaction");
-			this.#host.admitProviderCall(ticket, "A compaction's own request");
-		};
-		if (settings.remoteEnabled === false) return agentPauseGate.dispatchHold(signal, censusDispatchHold(admit));
+		const ticket = this.#host.requestTicket("remote-compaction");
+		if (settings.remoteEnabled === false) return sendHold(ticket, signal);
 		// A speculative or paused send can outlive the policy it was prepared under.
-		const check = () => {
-			admit();
-			return this.#requiresVisibleCompaction()
+		const check = () =>
+			this.#requiresVisibleCompaction()
 				? Promise.reject(new Error("Remote compaction cannot replay history across a system prompt replacement."))
 				: undefined;
-		};
-		const isClosed = (): boolean => {
-			admit();
-			return this.#requiresVisibleCompaction();
-		};
-		return agentPauseGate.dispatchHold(signal, Object.assign(check, { isClosed }));
+		const isClosed = (): boolean => this.#requiresVisibleCompaction();
+		return sendHold(ticket, signal, Object.assign(check, { isClosed }));
 	}
 
 	/**

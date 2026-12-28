@@ -20,12 +20,18 @@ import {
 	type Api,
 	type AssistantMessage,
 	type Context,
+	chatTextBackend,
 	completeSimple,
+	createNativeJudge,
 	type DispatchHold,
+	type JudgeOptions,
 	type Model,
+	type NativeJudge,
 	type SimpleStreamOptions,
 	streamSimple,
+	type TextBackend,
 } from "@oh-my-pi/pi-ai";
+import type { prewarmOpenAICodexResponses } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import {
 	NO_CONVERSATION_REQUESTS,
@@ -52,7 +58,7 @@ export type SendTicket = SessionRequestTicket | NoConversationTicket;
 export type CompleteImpl = <TApi extends Api>(
 	model: Model<TApi>,
 	context: Context,
-	options: SimpleStreamOptions,
+	options?: SimpleStreamOptions & { onAttempt?: (message: AssistantMessage) => void },
 ) => Promise<AssistantMessage>;
 
 /**
@@ -323,6 +329,69 @@ export function ticketedStreamFn(ticket: SendTicket): StreamFn {
 /** A completion transport that sends every request with `ticket` ({@link sendComplete}). */
 export function ticketedCompleteImpl(ticket: SendTicket): CompleteImpl {
 	return (model, context, options) => sendComplete(model, context, options, ticket);
+}
+
+/** A judgment call's `options` with `ticket` checked as the last step before each of its requests leaves. */
+function withTicketHold<Options extends JudgeOptions>(ticket: SendTicket, options: Options | undefined): Options {
+	return { ...options, beforeDispatch: sendHold(ticket, options?.signal, options?.beforeDispatch) } as Options;
+}
+
+/** The members of a native judge (`createNativeJudge`) the judge role chain reads. */
+export type TicketedNativeJudge = Pick<
+	NativeJudge,
+	"label" | "supportsImages" | "api" | "provider" | "model" | "effectiveImageDetail" | "judge"
+>;
+
+/**
+ * A native judge of `model` (`createNativeJudge`) whose every request carries `ticket` to the send point: each call's
+ * options get the ticket's hold ({@link sendHold}), after the caller's own hold.
+ */
+export function nativeJudgeTransport(
+	model: Model,
+	connection: Parameters<typeof createNativeJudge>[1],
+	ticket: SendTicket,
+): TicketedNativeJudge {
+	const judge = createNativeJudge(model, connection);
+	return {
+		label: judge.label,
+		...(judge.supportsImages === undefined ? {} : { supportsImages: judge.supportsImages }),
+		api: judge.api,
+		provider: judge.provider,
+		model: judge.model,
+		effectiveImageDetail: detail => judge.effectiveImageDetail(detail),
+		judge: (request, options) => judge.judge(request, withTicketHold(ticket, options)),
+	};
+}
+
+/**
+ * A prompted judgment backend of `model` (`chatTextBackend`) whose every completion carries `ticket` to the send
+ * point, after the caller's own hold.
+ */
+export function chatJudgeTransport(
+	model: Model,
+	options: Parameters<typeof chatTextBackend>[1],
+	ticket: SendTicket,
+): TextBackend {
+	const backend = chatTextBackend(model, options);
+	return { ...backend, complete: (prompt, judge) => backend.complete(prompt, withTicketHold(ticket, judge)) };
+}
+
+/**
+ * Open a Codex Responses connection ahead of the first request, checking `ticket` before each request the prewarm
+ * sends, after `options.beforeDispatch` answers ({@link sendHold}).
+ */
+export async function sendCodexPrewarm(
+	model: Parameters<typeof prewarmOpenAICodexResponses>[0],
+	options: NonNullable<Parameters<typeof prewarmOpenAICodexResponses>[1]>,
+	ticket: SendTicket,
+): Promise<void> {
+	// Not a static import: pi-ai loads each provider's transport on first use (`register-builtins.ts`), and a static
+	// import here would load Codex's on every session start.
+	const { prewarmOpenAICodexResponses } = await import("@oh-my-pi/pi-ai/providers/openai-codex-responses");
+	await prewarmOpenAICodexResponses(model, {
+		...options,
+		beforeDispatch: sendHold(ticket, options.signal, options.beforeDispatch),
+	});
 }
 
 /** The key of a ticket carried in a stream's options through wrappers built once per session; never sent. */

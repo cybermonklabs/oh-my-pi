@@ -76,8 +76,11 @@ export interface DescribeAttachedImagesDeps {
 	activeModelString?: string;
 	telemetryConfig?: AgentTelemetryConfig;
 	sessionId?: string;
-	/** Test seam: overrides the underlying completeSimple call. */
-	completeImpl?: typeof completeSimple;
+	/**
+	 * The completion the description goes out on: the send point's, with the request's ticket bound in
+	 * (`ticketedCompleteImpl` in `session/provider-send.ts`).
+	 */
+	completeImpl: typeof completeSimple;
 	/** The session tree's cost gate: at the cap images are not described, and each description's cost is added. */
 	costGate?: CostGateApi;
 }

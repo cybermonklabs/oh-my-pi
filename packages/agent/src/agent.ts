@@ -81,7 +81,6 @@ import type {
 	AgentInputPreparation,
 	AgentLoopConfig,
 	AgentMessage,
-	AgentProviderCallGuard,
 	AgentRouteChange,
 	AgentRouteHook,
 	AgentRouteStop,
@@ -755,7 +754,6 @@ export class Agent {
 	#capturePreparedModelCall?: (draft: PreparedModelCall) => (() => void) | undefined;
 	#beforeModelCall?: AgentBeforeModelCall;
 	#additionalBeforeModelCalls = new Set<AgentBeforeModelCall>();
-	#providerCallGuard?: AgentProviderCallGuard;
 	#routeHook?: AgentRouteHook;
 	#onRouteChange?: AgentRouteChange;
 	/** The stop the last run ended with when its route hook let no request go out (`agent_end.stop`). */
@@ -1505,7 +1503,8 @@ export class Agent {
 		{
 			model = this.#state.model,
 			systemPrompt = this.#state.systemPrompt,
-		}: { model?: Model; systemPrompt?: string[] } = {},
+			ticket,
+		}: { model?: Model; systemPrompt?: string[]; ticket?: object } = {},
 	): Promise<Context> {
 		if (!model) throw new Error("No active model on agent");
 		const tools = this.normalizeNativeTools(model);
@@ -1515,7 +1514,11 @@ export class Agent {
 		// transform too, so a request-size clamp in it measures them.
 		context = this.#sentToolDefinitions.withInactiveTools(context);
 		if (this.#transformProviderContext) {
-			context = await this.#transformProviderContext(context, model, SIDE_REQUEST);
+			context = await this.#transformProviderContext(
+				context,
+				model,
+				ticket ? { ...SIDE_REQUEST, ticket } : SIDE_REQUEST,
+			);
 		}
 		context = this.#sentToolDefinitions.withInactiveTools(context);
 		const sent = this.encodeDialectHistory(context.messages, model);
@@ -2181,19 +2184,6 @@ export class Agent {
 		this.#additionalBeforeModelCalls.add(fn);
 		return () => {
 			this.#additionalBeforeModelCalls.delete(fn);
-		};
-	}
-
-	/**
-	 * Install the check each provider call of this agent's runs passes right before the run's stream function
-	 * ({@link AgentProviderCallGuard}); `undefined` removes it. It is read at each call, so a change reaches the calls
-	 * of a run in flight, also when {@link streamFn} is replaced. Returns a function that removes this guard while it
-	 * is still the one installed.
-	 */
-	setProviderCallGuard(guard: AgentProviderCallGuard | undefined): () => void {
-		this.#providerCallGuard = guard;
-		return () => {
-			if (this.#providerCallGuard === guard) this.#providerCallGuard = undefined;
 		};
 	}
 
@@ -3986,17 +3976,11 @@ export class Agent {
 			options?.dequeued?.onClaimed?.();
 			// A request a superseded run left unanswered is not this run's.
 			this.#unansweredRequest = undefined;
-			// Every provider call of the run passes the host's guard first ({@link setProviderCallGuard}), whichever
-			// stream function the run took.
 			const streamFn = this.streamFn;
-			const guardedStreamFn: StreamFn = (model, llmContext, streamOptions) => {
-				this.#providerCallGuard?.(model, llmContext, streamOptions);
-				return streamFn(model, llmContext, streamOptions);
-			};
 			const stream = executingRun.run({ agent: this, ordinal: runOrdinal }, () =>
 				messages
-					? agentLoop(messages, context, config, loopSignal, guardedStreamFn)
-					: agentLoopContinue(context, config, loopSignal, guardedStreamFn),
+					? agentLoop(messages, context, config, loopSignal, streamFn)
+					: agentLoopContinue(context, config, loopSignal, streamFn),
 			);
 
 			for await (let event of stream) {

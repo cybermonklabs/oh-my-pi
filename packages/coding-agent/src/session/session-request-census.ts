@@ -1,19 +1,32 @@
 /**
  * The census of the requests an {@link AgentSession} sends to a provider.
  *
- * Every request takes what it sends from the session's request builder (`AgentSession.#requestConversation`), the
- * one reader of the session's stale mark: after a committed transition (`/tree`, a checkpoint rewind, a handoff)
- * failed to install its context, the live history lacks what the journal holds, and the builder rebuilds it from the
- * journal or refuses with the cause. The builder issues a ticket for each request it lets through. Every provider call
- * the session makes passes one check of its ticket ({@link SessionRequestCensus.admit}): the main loop's calls through
- * the agent's provider-call guard, the side requests through the session's side stream, the advisors' requests
- * through the advisor stream, the prompt-cache warmer's replays through the guard the session installs on the warmer,
- * and the requests whose transport the session does not own (judgments, title requests, remote compactions) through a
- * dispatch hold the transport reads in the step that sends. A call without a ticket the builder issued is a path that
- * built its own request: it is refused before anything is sent, in production as in tests
- * ({@link SessionRequestCensusError}).
+ * Every request takes what it sends from the session's request builder (`AgentSession.#requestConversation`), which
+ * binds it to the conversation the session publishes: the builder issues a ticket for each request it lets through,
+ * and the ticket records the session's stale marks, its count of committed transitions, and the leaf and branch
+ * selection it was built from ({@link SessionRequestBinding}). After a committed transition (`/tree`, a checkpoint
+ * rewind, a switch, a handoff) failed to install its context, the live history lacks what the journal holds, and the
+ * builder rebuilds it from the journal or refuses with the cause; while a switch target is staged and unpublished it
+ * issues no ticket.
+ *
+ * Every provider call of the session goes out through one send point (`provider-send.ts`), which takes the ticket as
+ * a required parameter and checks it as the last step before the request leaves: a dispatch hold inside the `/pause`
+ * gate that the transport reads in the step that sends, after every payload hook. The main loop's calls carry their
+ * run's `model-call` ticket, the side requests, the advisors' requests and the prompt-cache warmer's replays carry
+ * theirs through the session's stream wrappers, and the requests whose transport the session does not own
+ * (judgments, titles, compactions' own requests) pass the ticket's hold. A ticket that no longer binds the
+ * conversation, because a transition committed after it was issued, is refused ({@link StaleRequestError}): nothing is
+ * sent, and the caller builds once more from the committed conversation. A call without a ticket the builder issued
+ * is a path that built its own request: it is refused before anything is sent, in production as in tests
+ * ({@link SessionRequestCensusError}). A request that carries no conversation text names itself in
+ * {@link NO_CONVERSATION_REQUESTS} instead.
+ *
+ * Where the probe is read: a built-in transport reads it in the step that puts the request on the wire. A custom API
+ * an extension registers runs code this module cannot see into, so unless it opts in (`readsDispatchHoldAtWire`,
+ * and then it reads the probe at its own wire) the probe is read synchronously as the last step this code controls:
+ * right before the request goes to the extension's stream function, after the `/pause` hold, after every payload hook
+ * this code runs and after every await. A refused request never reaches the extension's function.
  */
-import type { DispatchHold } from "@oh-my-pi/pi-ai";
 
 /**
  * What a path's request is built from, and so what the builder does while the session is stale:
@@ -28,41 +41,106 @@ import type { DispatchHold } from "@oh-my-pi/pi-ai";
  */
 export type SessionRequestSource = "turn" | "run" | "side" | "journal";
 
-/** Every path by which a session sends a provider request, by name, with what its request is built from. */
+/**
+ * Every path by which a session sends a provider request, by name: what its request is built from (`source`), what it
+ * sends, and where a stale refusal of its send reaches the user (`refused`): after a refusal a caller builds once more
+ * from the committed conversation, and a second refusal goes to that surface.
+ */
 export const SESSION_REQUEST_PATHS = {
-	prompt: { source: "turn", sends: "a prompt's run: the live history" },
-	continuation: { source: "turn", sends: "a continuation's run (`Agent.continue`): the live history" },
-	"irc-wake": { source: "turn", sends: "an IRC wake's run: the live history" },
-	"idle-delivery": { source: "turn", sends: "the run an idle yield-queue delivery starts: the live history" },
-	"custom-message": { source: "turn", sends: "the run a custom message with `triggerTurn` starts: the live history" },
-	resume: { source: "turn", sends: "a resume's runs: the live history, read before the resume" },
-	"model-call": { source: "run", sends: "each model call of a run: the history the run took at its start" },
+	prompt: {
+		source: "turn",
+		sends: "a prompt's run: the live history",
+		refused: "the builder's refusal rejects the run's start with the cause; nothing is sent",
+	},
+	continuation: {
+		source: "turn",
+		sends: "a continuation's run (`Agent.continue`): the live history",
+		refused: "the builder's refusal rejects the run's start with the cause; nothing is sent",
+	},
+	"irc-wake": {
+		source: "turn",
+		sends: "an IRC wake's run: the live history",
+		refused: "the builder's refusal rejects the run's start with the cause; nothing is sent",
+	},
+	"idle-delivery": {
+		source: "turn",
+		sends: "the run an idle yield-queue delivery starts: the live history",
+		refused: "the builder's refusal rejects the run's start with the cause; nothing is sent",
+	},
+	"custom-message": {
+		source: "turn",
+		sends: "the run a custom message with `triggerTurn` starts: the live history",
+		refused: "the builder's refusal rejects the run's start with the cause; nothing is sent",
+	},
+	resume: {
+		source: "turn",
+		sends: "a resume's runs: the live history, read before the resume",
+		refused: "the builder's refusal rejects the run's start with the cause; nothing is sent",
+	},
+	"model-call": {
+		source: "run",
+		sends: "each model call of a run: the history the run took at its start",
+		refused: "the turn ends with the refusal as its error, cause included; the next prompt rebuilds the history",
+	},
 	"cache-warm": {
 		source: "run",
 		sends: "a prompt-cache warm replay of the main loop's latest request: the history that request sent",
+		refused: "the replay is dropped, and the warmer stops for this arm",
 	},
 	advisor: {
 		source: "run",
 		sends: "an advisor's request: the primary history its reviews captured at the primary's turn boundaries",
+		refused:
+			"the review fails with the cause on the advisor's status; the advisor's next read at a primary turn boundary is the rebuild",
 	},
-	ephemeral: { source: "side", sends: "a side turn (`/btw`, `/omfg`, a composer prediction): the live history" },
-	handoff: { source: "side", sends: "a handoff document request: the live history" },
+	"ttsr-judgment": {
+		source: "run",
+		sends: "a TTSR rule judgment of a run's latest output",
+		refused: "the rule check is skipped with a log line: a rule check is not output the user asked for",
+	},
+	ephemeral: {
+		source: "side",
+		sends: "a side turn (`/btw`, `/omfg`, a composer prediction): the live history",
+		refused: "built once more from the committed conversation; a second refusal is the side turn's error",
+	},
+	handoff: {
+		source: "side",
+		sends: "a handoff document request: the live history",
+		refused: "built once more from the committed conversation; a second refusal is the handoff's error",
+	},
 	"prewalk-classifier": {
 		source: "side",
 		sends: "the auto-prewalk classifier's judgment: the live history's latest request and reply",
+		refused:
+			"built once more from the committed conversation; a second refusal rejects the judgment, which the prewalk takes as no judgment",
 	},
-	"title-drift": { source: "side", sends: "the title-drift judgment: the live history's latest turns" },
+	"title-drift": {
+		source: "side",
+		sends: "the title-drift judgment: the live history's latest turns",
+		refused: "built once more from the committed conversation; a second refusal drops the check with a log line",
+	},
 	"replan-title": {
 		source: "side",
 		sends: "a title request from the conversation (`/rename`, a deferred or refreshed title): the live history",
+		refused:
+			"built once more from the committed conversation; a second refusal: `/rename` reports the cause, a deferred or refreshed title is dropped with a log line",
 	},
-	"compaction-summary": { source: "journal", sends: "a compaction's summary request: the branch's entries" },
+	"compaction-summary": {
+		source: "journal",
+		sends: "a compaction's summary request: the branch's entries",
+		refused: "the compaction fails with the cause, as any failed compaction does",
+	},
 	"remote-compaction": {
 		source: "journal",
 		sends: "every request a compaction puts on the wire itself (remote, provider-native): the branch's entries",
+		refused: "the compaction fails with the cause, as any failed compaction does",
 	},
-	"branch-summary": { source: "journal", sends: "a `/tree` branch summary request: the left branch's entries" },
-} as const satisfies Record<string, { source: SessionRequestSource; sends: string }>;
+	"branch-summary": {
+		source: "journal",
+		sends: "a `/tree` branch summary request: the left branch's entries",
+		refused: "the `/tree` move fails with the cause before it commits",
+	},
+} as const satisfies Record<string, { source: SessionRequestSource; sends: string; refused: string }>;
 
 /** A path by which a session sends a provider request ({@link SESSION_REQUEST_PATHS}). */
 export type SessionRequestPath = keyof typeof SESSION_REQUEST_PATHS;
@@ -136,6 +214,32 @@ export const NO_CONVERSATION_REQUESTS = {
 		reason:
 			"a vision model's description of images for a text-only route: the images and the fixed description instructions, no message text",
 	},
+	"auto-thinking": {
+		file: "packages/coding-agent/src/session/model-controls.ts",
+		reason:
+			"the prompt the user is sending, judged for its thinking effort before it joins the conversation, and the judgment's questions; no history",
+	},
+	"table-chart": {
+		file: "packages/coding-agent/src/session/agent-session.ts",
+		reason: "one table of a rendered assistant reply, judged for the chart that draws it; no history",
+	},
+	"stats-frustration": {
+		file: "packages/coding-agent/src/slash-commands/builtin-session.ts",
+		reason:
+			"the stats dashboard's judgments of stored sessions' user messages, read from their journals on disk; no live session's request",
+	},
+	find: {
+		file: "packages/coding-agent/src/tools/jfind/index.ts",
+		reason: "the passages a search found and the query they are judged against; no conversation",
+	},
+	"eval-judgment": {
+		file: "packages/coding-agent/src/eval/judgment-bridge.ts",
+		reason: "an eval cell's own judgment state and questions; no conversation",
+	},
+	"standalone-judge": {
+		file: "packages/coding-agent/src/judgment/standalone.ts",
+		reason: "a judgment of a command-line tool (`omp find`, `omp stats`) outside any session",
+	},
 } as const satisfies Record<string, { file: `packages/coding-agent/src/${string}.ts`; reason: string }>;
 
 /** A request of {@link NO_CONVERSATION_REQUESTS}, by key. */
@@ -144,26 +248,6 @@ export type NoConversationRequest = keyof typeof NO_CONVERSATION_REQUESTS;
 /** A provider call of the session that carries no ticket its request builder issued. */
 export class SessionRequestCensusError extends Error {
 	override readonly name = "SessionRequestCensusError";
-}
-
-/** The key of the ticket in a side request's stream options; never sent, the side stream takes it off. */
-const REQUEST_TICKET = Symbol("session-request-ticket");
-
-/** `options` carrying `ticket`, for the session's side stream ({@link takeRequestTicket}). */
-export function carryRequestTicket<Options extends object>(
-	options: Options | undefined,
-	ticket: SessionRequestTicket,
-): Options {
-	return { ...(options as Options), [REQUEST_TICKET]: ticket };
-}
-
-/** The ticket `options` carry ({@link carryRequestTicket}), and the options without it. */
-export function takeRequestTicket<Options extends object>(
-	options: Options | undefined,
-): { ticket: unknown; options: Options | undefined } {
-	if (!options || !(REQUEST_TICKET in options)) return { ticket: undefined, options };
-	const { [REQUEST_TICKET]: ticket, ...rest } = options as Options & { [REQUEST_TICKET]: unknown };
-	return { ticket, options: rest as Options };
 }
 
 /** The tickets one session's request builder issued, and the check each provider call of the session passes. */
@@ -196,19 +280,4 @@ export class SessionRequestCensus {
 				`it sends what the journal holds. Known request paths: ${Object.keys(SESSION_REQUEST_PATHS).join(", ")}.`,
 		);
 	}
-}
-
-/**
- * The census check `admit` of one request, as a dispatch hold for a transport the session does not own (a judgment, a
- * title request, a compaction's own requests): the transport runs it when it asks the hold, and again at the hold's
- * probe ({@link DispatchHold.isClosed}), which it reads in the synchronous step that sends. A check that throws fails
- * the attempt with nothing sent. The probe reads open whenever the check passes; a pause gate composes around it.
- */
-export function censusDispatchHold(admit: () => void): DispatchHold {
-	const hold: DispatchHold = () => admit();
-	hold.isClosed = () => {
-		admit();
-		return false;
-	};
-	return hold;
 }

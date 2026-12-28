@@ -287,6 +287,7 @@ import {
 import { pendingRequestCaptures, ProviderRequestCaptureTurn } from "./session/provider-request-capture";
 import { anthropicSlowModeHasNoSiblingHeadroom } from "./session/anthropic-slow-mode";
 import { CacheWarmer } from "./session/cache-warmer";
+import { carrySendTicket } from "./session/provider-send";
 import { createSettingsAwareStreamFn, promptCacheModelKey, resolveKimiApiFormat } from "./session/settings-stream-fn";
 import { SnapcompactInlineTransformer } from "./session/snapcompact-inline";
 import { createSnapcompactSavingsRecorder } from "./session/snapcompact-savings-journal";
@@ -5518,7 +5519,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					...(fallbackCreditRedemption !== undefined ? { fallbackCreditRedemption } : {}),
 				};
 				if (capture) beforeDispatch.onWireRequest = capture.observe;
-				const stream = primaryStreamFn(streamModel, context, wireOptions);
+				// The call goes out with the ticket its run's admission took from the request builder (`model-call`):
+				// the send point checks it as the last step before the request leaves, after the payload hooks and the
+				// loop's hold, and a call no admission saw is refused before anything is sent.
+				const stream = primaryStreamFn(
+					streamModel,
+					context,
+					carrySendTicket(wireOptions, session.takeModelCallTicket()),
+				);
 				// A request that waited for a provider slot is checked again when it goes out.
 				if (stream instanceof Promise) {
 					stream.catch(error => {

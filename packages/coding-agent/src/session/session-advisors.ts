@@ -1,7 +1,6 @@
 import { scheduler } from "node:timers/promises";
 import {
 	Agent,
-	agentPauseGate,
 	type AgentMessage,
 	type AgentRouteChoice,
 	type AgentRouteRequest,
@@ -39,7 +38,7 @@ import type {
 	ServiceTier,
 	SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai";
-import { isUsageLimitOutcome, resolveModelServiceTier, streamSimple } from "@oh-my-pi/pi-ai";
+import { isUsageLimitOutcome, resolveModelServiceTier } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { supportsRateLimitRetryControl } from "@oh-my-pi/pi-ai/utils/rate-limit-retry";
@@ -130,7 +129,8 @@ import type { CompactionEntry, SessionEntry } from "./session-entries";
 import { formatSessionHistoryMarkdown } from "./session-history-format";
 import type { SessionManager } from "./session-manager";
 import { buildSessionMetadata } from "./session-metadata";
-import { censusDispatchHold, type SessionRequestTicket } from "./session-request-census";
+import { carriedTicketStreamFn, carrySendTicket, sendHold, ticketedCompleteImpl } from "./provider-send";
+import { SessionRequestCensusError, type SessionRequestTicket } from "./session-request-census";
 import type { YieldQueue } from "./yield-queue";
 
 import {
@@ -593,12 +593,11 @@ export interface SessionAdvisorsHost {
 	/** Whether the owning session is the top-level main session or a spawned subagent (`"main"` when omitted). */
 	agentKind?(): "main" | "sub";
 	/**
-	 * The session's request builder for the primary history the advisors read now (`advisor`): the ticket their
-	 * requests show the census. Throws while the history lacks a committed transition (`session-request-census.ts`).
+	 * The session's request builder for the primary history the advisors read now (`advisor`): the ticket every
+	 * advisor request carries to the send point until the next read. Throws while the history lacks a committed
+	 * transition (`session-request-census.ts`).
 	 */
 	requestTicket(): SessionRequestTicket;
-	/** The session's census at one of the advisors' provider calls: throws before anything is sent. */
-	admitProviderCall(ticket: unknown, call: string): void;
 }
 
 /**
@@ -812,8 +811,10 @@ export class SessionAdvisors {
 
 	/**
 	 * Read the primary history the advisors review through the session's request builder: its ticket is what every
-	 * advisor request shows the census until the next read. False, and no ticket, when the builder refused: the history
-	 * lacks a committed transition, and the advisors' requests are refused until a read after a rebuild.
+	 * advisor request carries to the send point until the next read. False, and no ticket, when the builder refused:
+	 * the history lacks a committed transition, and the advisors' requests are refused until a read after a rebuild.
+	 * A transition that commits after a read makes the send point refuse the requests built from it: an advisor reviews
+	 * the primary's turns at their boundaries, so it is not rebuilt; the next boundary reads again.
 	 */
 	#takeRequestTicket(): boolean {
 		try {
@@ -826,6 +827,17 @@ export class SessionAdvisors {
 			});
 			return false;
 		}
+	}
+
+	/** The ticket every advisor request carries ({@link #takeRequestTicket}); a refused read leaves none, and the request is refused. */
+	#advisorTicket(): SessionRequestTicket {
+		const ticket = this.#requestTicket;
+		if (!ticket) {
+			throw new SessionRequestCensusError(
+				"An advisor's request has no ticket: the request builder refused the primary history the advisors read last, so nothing is sent until a read after a rebuild.",
+			);
+		}
+		return ticket;
 	}
 
 	/** Rebuilds live advisors when role assignments alter their resolved runtime inputs. */
@@ -1532,7 +1544,7 @@ export class SessionAdvisors {
 				// Work a frame starts is the advisor's, never the primary's call of the same id.
 				getExecutionOwner: () => advisorAgent,
 			});
-			const baseAdvisorStreamFn = this.#advisorStreamFn ?? streamSimple;
+			const baseAdvisorStreamFn = this.#advisorStreamFn ?? carriedTicketStreamFn;
 			const advisorStreamFn: StreamFn = async (requestModel, context, streamOptions) => {
 				// A rate limit on a model with a usable next chain entry fast-fails
 				// after one request; recovery then judges the 429 by its class and
@@ -1547,12 +1559,18 @@ export class SessionAdvisors {
 					supportsRateLimitRetryControl(requestModel) &&
 					(await this.#advisorHasUsableRouteNow(advisorRef, requestModel, streamOptions?.signal));
 				advisorRef.rateLimitFastFailed = takeRateLimit ? route : undefined;
-				// Read per request so transport setting changes reach existing advisors.
-				const options = {
-					...streamOptions,
-					preferWebsockets: streamOptions?.preferWebsockets ?? this.#host.preferWebsockets(requestModel),
-					...(takeRateLimit ? { retryRateLimits: false } : {}),
-				};
+				// Read per request so transport setting changes reach existing advisors. The request carries the
+				// ticket of the primary history the advisors read last to the send point, which checks it as the last
+				// step before it leaves; a read the builder refused leaves none, and nothing is sent.
+				const ticket = this.#advisorTicket();
+				const options = carrySendTicket(
+					{
+						...streamOptions,
+						preferWebsockets: streamOptions?.preferWebsockets ?? this.#host.preferWebsockets(requestModel),
+						...(takeRateLimit ? { retryRateLimits: false } : {}),
+					},
+					ticket,
+				);
 				if (requestModel.api === "openai-codex-responses") {
 					return baseAdvisorStreamFn(requestModel, context, {
 						...options,
@@ -1825,10 +1843,6 @@ export class SessionAdvisors {
 			advisorAgent.setRouteHook(
 				request => this.#chooseAdvisorRoute(advisorRef, request),
 				change => this.#installAdvisorRoute(advisorRef, change),
-			);
-			// The census at each advisor provider call: it shows the ticket of the history the advisors read last.
-			advisorAgent.setProviderCallGuard(() =>
-				this.#host.admitProviderCall(this.#requestTicket, "An advisor's request"),
 			);
 			this.#refreshAdvisorProviderIdentity(advisorRef);
 			this.#attachAdvisorRecorderFeed(advisorRef);
@@ -2942,6 +2956,9 @@ export class SessionAdvisors {
 				? buildSessionMetadata(advisorProviderSessionId, candidate.provider, this.#host.modelRegistry.authStorage)
 				: undefined;
 			try {
+				// Every request the pass sends carries the advisors' ticket to the send point: its summaries through
+				// `completeImpl`, a provider-native compaction's own requests through `beforeDispatch`.
+				const ticket = this.#advisorTicket();
 				compactResult = await compact(
 					candidatePreparation,
 					candidate,
@@ -2964,14 +2981,10 @@ export class SessionAdvisors {
 						preferWebsockets: this.#host.preferWebsockets(candidate),
 						codexAccessPrograms: cfgProvidersOpenaiCodexDaybreak.get(this.#host.settings),
 						codexCompaction,
+						completeImpl: ticketedCompleteImpl(ticket),
 						// The advisor's loop holds its own turns at `/pause`, but this
 						// one-shot bypasses it: hold every request the pass sends.
-						beforeDispatch: agentPauseGate.dispatchHold(
-							signal,
-							censusDispatchHold(() =>
-								this.#host.admitProviderCall(this.#requestTicket, "An advisor's compaction request"),
-							),
-						),
+						beforeDispatch: sendHold(ticket, signal),
 					},
 				);
 				break;
