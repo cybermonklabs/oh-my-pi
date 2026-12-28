@@ -1,0 +1,83 @@
+name: line tester
+
+# Scratch branch infra-8609/line-tester only. INFRA-8609: independent runs of the repairs on the branches
+# infra-8609/lost-pieces and infra-8609/waiting-ports before they go into the release line. No row here gates anything.
+# Each push runs what the push before it could not show.
+on:
+  push:
+    branches: [infra-8609/line-tester]
+
+permissions:
+  contents: read
+  actions: read
+
+cache-mode: none
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  SC: ${{ github.workspace }}/sc
+  SC_TREE: ${{ github.workspace }}/tree
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  probe:
+    name: ${{ matrix.probe }} (${{ matrix.variant }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { probe: browser, variant: owner, commit: 8938a50b2cf5d3c20b851f7d82375b1cf44215ae, cases: "port_of_another,port_shared_harmlessly" }
+          - { probe: browser, variant: port, commit: 4eec05b8aec54f9bbc93bf5db3300e3c76dfb069, cases: "port_of_another,port_shared_harmlessly" }
+          - { probe: browser, variant: published, commit: 4eec05b8aec54f9bbc93bf5db3300e3c76dfb069, cases: "port_of_another,port_shared_harmlessly" }
+          - { probe: handoff, variant: before, commit: 61f9906b8466b0a2b4f2a157df8269f9b1e753a5, cases: "" }
+          - { probe: handoff, variant: first, commit: b73b2c0c5b61e8644bf1080da40d311caf98c239, cases: "" }
+          - { probe: handoff, variant: published, commit: 61f9906b8466b0a2b4f2a157df8269f9b1e753a5, cases: "" }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      LT_VARIANT: ${{ matrix.variant }}
+      LT_CASES: ${{ matrix.cases }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tool
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tree
+          ref: ${{ matrix.commit }}
+          persist-credentials: false
+      # The addon that a run of sami-checks.yml built: no commit under test changes the addon's code.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sc-natives
+          run-id: "52408205399"
+          github-token: ${{ github.token }}
+          path: ${{ github.workspace }}/tree/packages/natives/native
+      - name: bun, packages, omp
+        run: bash tool/.github/line-tester/setup.sh
+      - name: A second account and the browsers
+        if: matrix.probe == 'browser'
+        run: |
+          bash tool/.github/sami-checks/bun.sh chrome
+          PUPPETEER_EXECUTABLE_PATH=$(sed -n 's/^PUPPETEER_EXECUTABLE_PATH=//p' "$GITHUB_ENV" | tail -n 1) bash tool/.github/line-tester/setup-browsers.sh
+      - name: Terminals and an editor
+        if: matrix.probe == 'handoff'
+        run: |
+          sudo apt-get update -q > /dev/null
+          sudo apt-get install -y -q tmux xterm xdotool vim imagemagick fonts-dejavu-core xvfb > "$RUNNER_TEMP/apt.log" 2>&1 || { tail -n 20 "$RUNNER_TEMP/apt.log"; exit 1; }
+          sudo install -d -o "$(id -un)" /srv/lt4
+          Xvfb :99 -ac -screen 0 1280x900x24 -nolisten tcp > "$RUNNER_TEMP/xvfb.log" 2>&1 &
+          sleep 2
+          tmux -V; vim --version | head -n 1; xterm -version
+      - name: Probe
+        run: python3 -I tool/.github/line-tester/${{ matrix.probe == 'browser' && 'probe3.py' || 'probe4.py' }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: lt-${{ matrix.probe }}-${{ matrix.variant }}
+          path: ${{ github.workspace }}/sc/res/
+          retention-days: 30
