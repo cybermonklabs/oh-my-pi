@@ -8,11 +8,12 @@
 //! time bound, so the caller can also watch the child's exit and give up on
 //! pipes another process keeps open.
 //!
-//! A call starts no thread. rcopy used to start one helper thread per pipe for
-//! every `git` call. In glibc each new thread may get its own malloc arena,
-//! and an arena keeps the memory its thread used once the thread is gone:
-//! `malloc_trim` does not shrink the top of a non-main arena. A process that
-//! started many isolated runs kept that memory.
+//! A call starts no thread. rcopy, and pi-vcs's synchronous git runner, used
+//! to start one helper thread per pipe for every `git` call. In glibc each new
+//! thread may get its own malloc arena, and an arena keeps the memory its
+//! thread used once the thread is gone: `malloc_trim` does not shrink the top
+//! of a non-main arena. A process that started many isolated runs kept that
+//! memory.
 
 use std::{
 	io,
@@ -51,17 +52,36 @@ impl ChildIo {
 	/// Takes `child`'s piped stdout and stderr, and its stdin when `stdin` is
 	/// given (the child's stdin must then be piped).
 	pub fn attach(child: &mut Spawned, stdin: Option<Arc<Vec<u8>>>) -> io::Result<Self> {
-		let stdout = sys::Reader::new(child.stdout.take().map(Pipe::from))?;
-		let stderr = sys::Reader::new(child.stderr.take().map(Pipe::from))?;
-		let stdin = match (stdin, child.stdin.take()) {
+		Self::new(child.stdout.take(), child.stderr.take(), child.stdin.take(), stdin, usize::MAX)
+	}
+
+	/// Takes a child's stdout and stderr pipes, and its stdin pipe when `stdin`
+	/// is given (a stdin pipe without bytes is closed). Of each output it keeps
+	/// the first `limit` bytes and reads the rest to its end, so the child never
+	/// waits on a full pipe ([`truncated`](Self::truncated)).
+	pub fn new(
+		stdout: Option<ChildStdout>,
+		stderr: Option<ChildStderr>,
+		stdin_pipe: Option<ChildStdin>,
+		stdin: Option<Arc<Vec<u8>>>,
+		limit: usize,
+	) -> io::Result<Self> {
+		let stdout = sys::Reader::new(stdout.map(Pipe::from), limit)?;
+		let stderr = sys::Reader::new(stderr.map(Pipe::from), limit)?;
+		let stdin = match (stdin, stdin_pipe) {
 			(Some(bytes), Some(pipe)) => Some(sys::Writer::new(Pipe::from(pipe), bytes)?),
 			_ => None,
 		};
 		Ok(Self { stdout, stderr, stdin })
 	}
 
-	/// Moves what the pipes have ready, waiting up to `timeout` for one of them
-	/// when none is ready. Sleeps `timeout` once every pipe is finished.
+	/// Moves what the pipes have ready, for at most `timeout`: waits up to
+	/// `timeout` for one of them when none is ready, then reads and writes until
+	/// none is ready or `timeout` has passed. A pipe that never runs dry (a
+	/// process that keeps writing to it) is read until `timeout`, not until it
+	/// would block. Returns at once when this call finished the last open pipe;
+	/// sleeps `timeout` when every pipe was finished before it, so a caller that
+	/// reads a child's exit status between calls does not spin.
 	///
 	/// # Errors
 	/// When the wait itself fails. A read or write that fails finishes its pipe
@@ -78,6 +98,12 @@ impl ChildIo {
 			&& self.stdin.as_ref().is_none_or(sys::Writer::is_finished)
 	}
 
+	/// Whether stdout and stderr gave more than the limit [`new`](Self::new)
+	/// keeps.
+	pub const fn truncated(&self) -> (bool, bool) {
+		(self.stdout.kept.truncated, self.stderr.kept.truncated)
+	}
+
 	/// What was read from stdout and stderr, and how stdin went. Closes every
 	/// pipe still open.
 	pub fn finish(self) -> (Vec<u8>, Vec<u8>, Stdin) {
@@ -88,6 +114,30 @@ impl ChildIo {
 
 /// One of a child's pipes, as the platform's I/O takes it.
 struct Pipe(sys::Raw);
+
+/// The bytes an output pipe gave, the first `limit` of them; the rest is read
+/// and dropped.
+struct Kept {
+	bytes:     Vec<u8>,
+	limit:     usize,
+	truncated: bool,
+}
+
+impl Kept {
+	const fn new(limit: usize) -> Self {
+		Self { bytes: Vec::new(), limit, truncated: false }
+	}
+
+	fn push(&mut self, chunk: &[u8]) {
+		let room = self.limit - self.bytes.len();
+		if chunk.len() <= room {
+			self.bytes.extend_from_slice(chunk);
+		} else {
+			self.bytes.extend_from_slice(&chunk[..room]);
+			self.truncated = true;
+		}
+	}
+}
 
 impl From<ChildStdout> for Pipe {
 	fn from(pipe: ChildStdout) -> Self {
@@ -115,10 +165,10 @@ mod sys {
 		os::fd::{AsRawFd, OwnedFd, RawFd},
 		sync::Arc,
 		thread,
-		time::Duration,
+		time::{Duration, Instant},
 	};
 
-	use super::{Pipe, READ_CHUNK, Stdin, WRITE_CHUNK};
+	use super::{Kept, Pipe, READ_CHUNK, Stdin, WRITE_CHUNK};
 
 	pub type Raw = OwnedFd;
 
@@ -141,21 +191,22 @@ mod sys {
 	/// One output pipe and the bytes read from it. The pipe goes at its end
 	/// (or at a read error).
 	pub struct Reader {
-		pipe:  Option<File>,
-		bytes: Vec<u8>,
+		pipe:            Option<File>,
+		pub(super) kept: Kept,
 	}
 
 	impl Reader {
-		pub fn new(pipe: Option<Pipe>) -> io::Result<Self> {
+		pub fn new(pipe: Option<Pipe>, limit: usize) -> io::Result<Self> {
 			let pipe = pipe.map(|Pipe(fd)| File::from(fd));
 			if let Some(file) = &pipe {
 				set_nonblocking(file.as_raw_fd())?;
 			}
-			Ok(Self { pipe, bytes: Vec::new() })
+			Ok(Self { pipe, kept: Kept::new(limit) })
 		}
 
-		/// Reads until the pipe has nothing more ready.
-		fn read_ready(&mut self) {
+		/// Reads until the pipe has nothing more ready, or until `until` when it
+		/// never runs dry.
+		fn read_ready(&mut self, until: Instant) {
 			let Some(pipe) = self.pipe.as_mut() else {
 				return;
 			};
@@ -163,7 +214,14 @@ mod sys {
 			loop {
 				match pipe.read(&mut buf) {
 					Ok(0) => break,
-					Ok(n) => self.bytes.extend_from_slice(&buf[..n]),
+					Ok(n) => {
+						self.kept.push(&buf[..n]);
+						// A process that keeps writing keeps the pipe ready: the
+						// caller's bound must not wait for it to block.
+						if Instant::now() >= until {
+							return;
+						}
+					},
 					Err(err) if err.kind() == io::ErrorKind::Interrupted => {},
 					Err(err) if err.kind() == io::ErrorKind::WouldBlock => return,
 					Err(_) => break,
@@ -177,7 +235,7 @@ mod sys {
 		}
 
 		pub fn into_bytes(self) -> Vec<u8> {
-			self.bytes
+			self.kept.bytes
 		}
 
 		fn poll_entry(&self) -> Option<libc::pollfd> {
@@ -250,6 +308,10 @@ mod sys {
 		mut stdin: Option<&mut Writer>,
 		timeout: Duration,
 	) -> io::Result<()> {
+		let until = Instant::now() + timeout;
+		let open = !stdout.is_finished()
+			|| !stderr.is_finished()
+			|| stdin.as_deref().is_some_and(|writer| !writer.is_finished());
 		if let Some(writer) = stdin.as_deref_mut() {
 			// A child may read its stdin before it writes anything: start the
 			// writing before the first wait.
@@ -260,7 +322,9 @@ mod sys {
 			[stdout.poll_entry(), stderr.poll_entry(), stdin.as_deref().and_then(Writer::poll_entry)]
 				.map(|entry| entry.unwrap_or(libc::pollfd { fd: -1, events: 0, revents: 0 }));
 		if fds.iter().all(|entry| entry.fd < 0) {
-			thread::sleep(timeout);
+			if !open {
+				thread::sleep(timeout);
+			}
 			return Ok(());
 		}
 		// Rounded up: a wait under a millisecond would spin.
@@ -274,8 +338,8 @@ mod sys {
 			}
 		}
 		// Every open pipe is tried: one that is not ready answers `WouldBlock`.
-		stdout.read_ready();
-		stderr.read_ready();
+		stdout.read_ready(until);
+		stderr.read_ready(until);
 		if let Some(writer) = stdin {
 			writer.write_ready();
 		}
@@ -291,7 +355,7 @@ mod sys {
 		ptr,
 		sync::Arc,
 		thread,
-		time::Duration,
+		time::{Duration, Instant},
 	};
 
 	use windows_sys::Win32::{
@@ -306,7 +370,7 @@ mod sys {
 		},
 	};
 
-	use super::{Pipe, READ_CHUNK, Stdin, WRITE_CHUNK};
+	use super::{Kept, Pipe, READ_CHUNK, Stdin, WRITE_CHUNK};
 
 	pub type Raw = OwnedHandle;
 
@@ -461,18 +525,19 @@ mod sys {
 
 	/// One output pipe and the bytes read from it.
 	pub struct Reader {
-		op:    Option<Op>,
-		bytes: Vec<u8>,
+		op:              Option<Op>,
+		pub(super) kept: Kept,
 	}
 
 	impl Reader {
-		pub fn new(pipe: Option<Pipe>) -> io::Result<Self> {
-			Ok(Self { op: pipe.map(Op::new).transpose()?, bytes: Vec::new() })
+		pub fn new(pipe: Option<Pipe>, limit: usize) -> io::Result<Self> {
+			Ok(Self { op: pipe.map(Op::new).transpose()?, kept: Kept::new(limit) })
 		}
 
 		/// Takes every read that is done and starts the next, until one is in
-		/// flight or the pipe ended.
-		fn advance(&mut self) {
+		/// flight or the pipe ended; or until `until`, with no read in flight,
+		/// when the pipe never runs dry.
+		fn advance(&mut self, until: Instant) {
 			let Some(op) = self.op.as_mut() else {
 				return;
 			};
@@ -485,7 +550,14 @@ mod sys {
 				match done {
 					None => return,
 					Some(Done::Moved(0) | Done::Broken | Done::Failed(_)) => break,
-					Some(Done::Moved(n)) => self.bytes.extend_from_slice(&op.buf[..n]),
+					Some(Done::Moved(n)) => {
+						self.kept.push(&op.buf[..n]);
+						// A process that keeps writing completes every read at once:
+						// the caller's bound must not wait for one to stay in flight.
+						if Instant::now() >= until {
+							return;
+						}
+					},
 				}
 			}
 			self.op = None;
@@ -496,7 +568,7 @@ mod sys {
 		}
 
 		pub fn into_bytes(self) -> Vec<u8> {
-			self.bytes
+			self.kept.bytes
 		}
 	}
 
@@ -565,14 +637,23 @@ mod sys {
 		mut stdin: Option<&mut Writer>,
 		timeout: Duration,
 	) -> io::Result<()> {
+		let until = Instant::now() + timeout;
+		let open = !stdout.is_finished()
+			|| !stderr.is_finished()
+			|| stdin.as_deref().is_some_and(|writer| !writer.is_finished());
 		let advance = |stdout: &mut Reader, stderr: &mut Reader, stdin: Option<&mut Writer>| {
-			stdout.advance();
-			stderr.advance();
+			stdout.advance(until);
+			stderr.advance(until);
 			if let Some(writer) = stdin {
 				writer.advance();
 			}
 		};
 		advance(stdout, stderr, stdin.as_deref_mut());
+		if Instant::now() >= until {
+			// A pipe that never ran dry took the whole bound (its reader may have
+			// no read in flight to wait on).
+			return Ok(());
+		}
 		let mut events: [HANDLE; 3] = [ptr::null_mut(); 3];
 		let mut count = 0;
 		for event in [
@@ -590,12 +671,17 @@ mod sys {
 			count += 1;
 		}
 		if count == 0 {
-			// Every pipe is finished: `advance` leaves each one in flight or done.
-			thread::sleep(timeout);
+			// Every pipe is finished: `advance` leaves each one in flight or done
+			// before `until`. When this call finished the last one, the caller
+			// reads the pipes' end now, not after `timeout`.
+			if !open {
+				thread::sleep(timeout);
+			}
 			return Ok(());
 		}
 		// Rounded up: a wait under a millisecond would spin.
-		let millis = timeout
+		let millis = until
+			.saturating_duration_since(Instant::now())
 			.as_micros()
 			.div_ceil(1000)
 			.min(u128::from(u32::MAX - 1)) as u32;
