@@ -153,6 +153,13 @@ describe("FileSessionStorage.writeTextAtomic commitGuard cleanup", () => {
 		return names.filter(name => name.endsWith(".tmp"));
 	}
 
+	// FileSessionStorage's publish lock for `target`: `.<name>.lock` beside it, present only while a
+	// publication holds it. The OS gate's `.lock.os` sidecar stays on disk and is a different file. If
+	// the lock's name changes, the guards below never see it held and the rows fail.
+	function publishLockPath(target: string): string {
+		return path.join(path.dirname(target), `.${path.basename(target)}.lock`);
+	}
+
 	it("discards the staged temp when commitGuard rejects on the direct rename path", async () => {
 		const storage = new FileSessionStorage();
 		const target = path.join(sessionDir, "session.jsonl");
@@ -176,15 +183,20 @@ describe("FileSessionStorage.writeTextAtomic commitGuard cleanup", () => {
 		const seeded = await fsp.stat(existing, { bigint: true });
 
 		// Another writer publishes after the early check and before this one takes the lock. The guard
-		// reads that phase: it passes while the target's publish lock (`.<name>.lock` beside it) is free
-		// and refuses while it is held, so only the check under the lock, right before the size check
-		// and rename, can stop the write.
+		// reads that phase: it passes while the target's publish lock is free and refuses while it is
+		// held. A refusal counts only for a target whose guard already passed with the lock free, so the
+		// row needs both checks: the early one lets the write through and only the one under the lock
+		// stops it.
+		const passedBeforeLock = new Set<string>();
 		const refusedUnderLock = new Set<string>();
 		const guardFor = (target: string) => () => {
 			const name = path.basename(target);
-			const locked = fs.existsSync(path.join(path.dirname(target), `.${name}.lock`));
-			if (locked) refusedUnderLock.add(name);
-			return !locked;
+			if (!fs.existsSync(publishLockPath(target))) {
+				passedBeforeLock.add(name);
+				return true;
+			}
+			if (passedBeforeLock.has(name)) refusedUnderLock.add(name);
+			return false;
 		};
 		await storage.writeTextAtomic(existing, "next\n", { commitGuard: guardFor(existing) });
 		await storage.writeTextAtomic(absent, "next\n", { commitGuard: guardFor(absent) });
@@ -194,7 +206,56 @@ describe("FileSessionStorage.writeTextAtomic commitGuard cleanup", () => {
 		expect(await fsp.readFile(existing, "utf8")).toBe("seed\n");
 		expect((await fsp.stat(existing, { bigint: true })).ino).toBe(seeded.ino);
 		expect(await Bun.file(absent).exists()).toBe(false);
+		expect([...passedBeforeLock].sort()).toEqual(["absent.jsonl", "session.jsonl"]);
 		expect([...refusedUnderLock].sort()).toEqual(["absent.jsonl", "session.jsonl"]);
+	});
+
+	it("publishes under the same lock hold in which commitGuard last passed", async () => {
+		// The lock must be held from the last check through publication. Each time the guard passes under
+		// the lock it appends a marker to the publish lock file. That file is created for one hold and
+		// removed when the hold ends, so a rename that finds the latest marker in it runs in the same hold
+		// as the last check. A rename under a later hold finds a new lock file without the marker.
+		const markers = new Map<string, string>();
+		const renames: string[] = [];
+		class HoldCheckingStorage extends FileSessionStorage {
+			override renameSync(source: string, targetPath: string): void {
+				if (source.endsWith(".tmp")) {
+					const name = path.basename(targetPath);
+					const marker = markers.get(name);
+					const lock = publishLockPath(targetPath);
+					const lockText = fs.existsSync(lock) ? fs.readFileSync(lock, "utf8") : "";
+					const held = marker !== undefined && lockText.includes(marker);
+					renames.push(`${name}: ${held ? "same hold as the last check" : "no marker from the last check"}`);
+				}
+				super.renameSync(source, targetPath);
+			}
+		}
+		const storage = new HoldCheckingStorage();
+		const existing = path.join(sessionDir, "session.jsonl");
+		const absent = path.join(sessionDir, "absent.jsonl");
+		await fsp.writeFile(existing, "seed\n");
+
+		let checks = 0;
+		const guardFor = (target: string) => () => {
+			const lock = publishLockPath(target);
+			if (fs.existsSync(lock)) {
+				checks += 1;
+				const marker = `commitGuard passed under this hold (check ${checks})`;
+				fs.appendFileSync(lock, `${marker}\n`);
+				markers.set(path.basename(target), marker);
+			}
+			return true;
+		};
+		await storage.writeTextAtomic(existing, "next\n", { commitGuard: guardFor(existing) });
+		await storage.writeTextAtomic(absent, "next\n", { commitGuard: guardFor(absent) });
+
+		expect(renames).toEqual([
+			"session.jsonl: same hold as the last check",
+			"absent.jsonl: same hold as the last check",
+		]);
+		expect(await fsp.readFile(existing, "utf8")).toBe("next\n");
+		expect(await fsp.readFile(absent, "utf8")).toBe("next\n");
+		expect(await listTempFiles()).toEqual([]);
 	});
 
 	it("discards the staged temp when the EPERM move-aside fallback's commitGuard rejects", async () => {
