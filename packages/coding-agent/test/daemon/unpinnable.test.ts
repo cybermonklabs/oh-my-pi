@@ -4,12 +4,14 @@
 import { describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import * as natives from "@oh-my-pi/pi-natives";
 import { Process } from "@oh-my-pi/pi-natives";
+import { withTimeout } from "@oh-my-pi/pi-utils";
 import { daemonDbPath } from "../../src/daemon/paths";
 import { GLOBAL_SCOPE, type UnitSnapshot } from "../../src/daemon/protocol";
 import { DaemonStore, readStoredUnits, type StoredUnit } from "../../src/daemon/store";
 import { type UnitConnection, UnitTable } from "../../src/daemon/units";
-import { IsolatedDaemon } from "../fixtures/daemon-harness";
+import { IsolatedDaemon, marklessPin } from "../fixtures/daemon-harness";
 
 const KEY = "unpinnable";
 const REF = { kind: "proc", scope: GLOBAL_SCOPE, key: KEY };
@@ -212,7 +214,7 @@ async function withMarklessUnit(
 		pid: number,
 		mark: string | null | undefined,
 		dbPath: string,
-		failing: { now: boolean; onFailure?: () => void },
+		failing: { now: boolean; onFailure?: () => void; beforeReap?: (pid: number) => Promise<void> },
 	) => Promise<void>,
 ): Promise<void> {
 	const isolated = await IsolatedDaemon.create();
@@ -220,13 +222,27 @@ async function withMarklessUnit(
 	await fs.mkdir(projectDir);
 	const dbPath = daemonDbPath();
 	const realFromPid = Process.fromPid.bind(Process);
-	const failing: { now: boolean; onFailure?: () => void } = { now: true };
+	// While `failing.now`, every pin but the test's own fails (as with no descriptor left); a pipe unit,
+	// which the daemon kills when it cannot pin it at spawn, is pinned there without a readable mark.
+	const failing: {
+		now: boolean;
+		markless: boolean;
+		onFailure?: () => void;
+		beforeReap?: (pid: number) => Promise<void>;
+	} = { now: true, markless: !detached };
 	const spy = spyOn(Process, "fromPid").mockImplementation(candidate => {
-		if (failing.now && candidate !== process.pid) {
-			failing.onFailure?.();
-			return null;
-		}
-		return realFromPid(candidate);
+		if (!failing.now || candidate === process.pid) return realFromPid(candidate);
+		failing.onFailure?.();
+		const real = failing.markless ? realFromPid(candidate) : null;
+		return real && marklessPin(real);
+	});
+	// A killed leader's reap lags its exit, as on a busy host: a unit that reads exited before the
+	// reap leaves its leader's PID still taking signals.
+	const realReap = natives.reapChild;
+	const reapSpy = spyOn(natives, "reapChild").mockImplementation(async pid => {
+		if (failing.beforeReap) await failing.beforeReap(pid);
+		else await Bun.sleep(50);
+		return realReap(pid);
 	});
 	const store = DaemonStore.open(dbPath);
 	const table = await startTable(store);
@@ -257,12 +273,14 @@ async function withMarklessUnit(
 		failing.now = true;
 		expect(persistedMark(dbPath)).toBeNull();
 		failing.now = false;
+		failing.markless = false;
 		await body(table, store, pid, realFromPid(pid)?.startMark, dbPath, failing);
 		const stopped = await table.stop({ op: "stop", unit: REF, timeoutMs: 2_000 });
 		expect(["exited", "failed"]).toContain(stopped.unit.state);
 		await untilNotRunning(pid);
 	} finally {
 		spy.mockRestore();
+		reapSpy.mockRestore();
 		await table.shutdown();
 		store.close();
 		await isolated.dispose();
@@ -376,10 +394,9 @@ async function withRecoveredOrphan(
 	}
 }
 
-const REAPED: { state: UnitSnapshot["state"]; pid: number | undefined; exitReason: string | undefined } = {
+const REAPED: { state: UnitSnapshot["state"]; pid: number | undefined } = {
 	state: "exited",
 	pid: undefined,
-	exitReason: "daemon exited",
 };
 
 describe("daemon unit table with a non-detached orphan it cannot pin", () => {
@@ -392,7 +409,7 @@ describe("daemon unit table with a non-detached orphan it cannot pin", () => {
 				expect(orphan.exitCode).toBeNull();
 				harness.pinnable.now = true;
 				const reaped = await waitForExit(harness.table);
-				expect({ state: reaped.state, pid: reaped.pids.at(0), exitReason: reaped.exitReason }).toEqual(REAPED);
+				expect({ state: reaped.state, pid: reaped.pids.at(0) }).toEqual(REAPED);
 				await orphan.exited;
 				if (process.platform === "win32") expect(signalReaches(orphan.pid)).toBe(false);
 				else expect(orphan.signalCode).toBe("SIGTERM");
@@ -416,7 +433,7 @@ describe("daemon unit table with a non-detached orphan it cannot pin", () => {
 				orphan.kill("SIGKILL");
 				await orphan.exited;
 				const reaped = await waitForExit(harness.table);
-				expect({ state: reaped.state, pid: reaped.pids.at(0), exitReason: reaped.exitReason }).toEqual(REAPED);
+				expect({ state: reaped.state, pid: reaped.pids.at(0) }).toEqual(REAPED);
 			},
 		);
 	}, 20_000);
@@ -434,7 +451,7 @@ describe("daemon unit table with a non-detached orphan it cannot pin", () => {
 					const reaped = await snapshotOf(harness.table);
 					outcomes.push({
 						pinnableAtRecovery,
-						record: { state: reaped.state, pid: reaped.pids[0], exitReason: reaped.exitReason },
+						record: { state: reaped.state, pid: reaped.pids[0] },
 						alive: signalReaches(orphan.pid),
 					});
 				},
@@ -480,7 +497,10 @@ it("can stop a restarted unit after an earlier unpinned stop ended by the child'
 		process.kill(pid, "SIGTERM");
 		await waitForExit(table);
 
+		// The restart's spawn pins (an unpinned pipe spawn is killed); only its stop cannot pin.
+		failing.now = false;
 		const restarted = await table.restart({ op: "restart", unit: REF });
+		failing.now = true;
 		const nextPid = restarted.unit.pids[0];
 		if (nextPid === undefined) throw new Error("restarted unit has no pid");
 		expect(signalReaches(nextPid)).toBe(true);
@@ -492,6 +512,54 @@ it("can stop a restarted unit after an earlier unpinned stop ended by the child'
 		expect(signalReaches(nextPid)).toBe(false);
 	});
 }, 20_000);
+
+it.skipIf(process.platform !== "linux")(
+	"keeps the initiating stop and its stored row stopping until the pipe leader is reaped",
+	async () => {
+		await withMarklessUnit(false, async (table, store, pid, _mark, _dbPath, failing) => {
+			const reapEntered = Promise.withResolvers<void>();
+			const allowReap = Promise.withResolvers<void>();
+			const stopPublished = Promise.withResolvers<void>();
+			const save = store.saveUnit.bind(store);
+			const writes = spyOn(store, "saveUnit").mockImplementation(row => {
+				save(row);
+				if (row.key === KEY && row.snapshot.state === "stopping") stopPublished.resolve();
+			});
+			failing.beforeReap = async candidate => {
+				if (candidate !== pid) return;
+				reapEntered.resolve();
+				await allowReap.promise;
+			};
+			failing.now = true;
+			const stopping = table.stop({ op: "stop", unit: REF, timeoutMs: 0 });
+			try {
+				await withTimeout(stopPublished.promise, 5_000, "the stop never reached SQLite");
+				failing.now = false;
+				await withTimeout(reapEntered.promise, 5_000, "the pipe leader never reached native reap");
+				const result = await stopping;
+				const stat = await fs.readFile(`/proc/${pid}/stat`, "utf8");
+				expect(stat[stat.lastIndexOf(")") + 2]).toBe("Z");
+				expect(signalReaches(pid)).toBe(true);
+				expect({
+					stopped: result.unit,
+					stored: store.loadUnits().find(row => row.key === KEY)?.snapshot,
+				}).toMatchObject({
+					stopped: { state: "stopping", pids: [pid] },
+					stored: { state: "stopping", pids: [pid] },
+				});
+			} finally {
+				writes.mockRestore();
+				failing.now = false;
+				failing.beforeReap = undefined;
+				allowReap.resolve();
+				await stopping;
+			}
+			expect(await waitForExit(table)).toMatchObject({ state: "exited", pids: [] });
+			expect(signalReaches(pid)).toBe(false);
+		});
+	},
+	20_000,
+);
 
 it("refuses to restart a live unpinnable generation and completes its pending stop after pin recovery", async () => {
 	await withMarklessUnit(false, async (table, _store, pid, _mark, _dbPath, failing) => {

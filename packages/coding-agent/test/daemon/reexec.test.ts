@@ -6,19 +6,25 @@
 // `daemonBuildId()`, so the newer/older clients here speak the documented wire protocol directly
 // (hello line, then `{ id, op }` requests) with a chosen build string and this checkout's entry as
 // `exe`, which is exactly what a newer install's client sends.
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { Database } from "bun:sqlite";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
-import { IpcConnection } from "@oh-my-pi/pi-natives";
+import { IpcConnection, Process, ProcessStatus } from "@oh-my-pi/pi-natives";
 import { closeDaemonClient, daemonClient, probeDaemon } from "../../src/daemon/client";
-import { daemonEndpoint, daemonTokenPath, unitLogDir } from "../../src/daemon/paths";
+import { readDaemonLedger } from "../../src/daemon/ledger";
+import { daemonDbPath, daemonEndpoint, daemonTokenPath, unitLogDir } from "../../src/daemon/paths";
 import {
 	DAEMON_PROTOCOL_VERSION,
 	type DaemonClient,
 	type DaemonHello,
 	GLOBAL_SCOPE,
+	projectScope,
 	type UnitSnapshot,
 } from "../../src/daemon/protocol";
+import { readStoredUnits } from "../../src/daemon/store";
 import { openDaemonTouch } from "../../src/daemon/touch-client";
 import { resolveCliEntryCmd } from "../../src/subprocess/worker-client";
 import { IsolatedDaemon, isAlive, waitFor } from "../fixtures/daemon-harness";
@@ -131,6 +137,226 @@ async function waitForLog(client: DaemonClient, id: string, needle: string): Pro
 async function byId(client: DaemonClient, id: string): Promise<UnitSnapshot> {
 	return (await client.request({ op: "describe", unit: id })).unit;
 }
+
+function procStat(pid: number) {
+	try {
+		const data = fsSync.readFileSync(`/proc/${pid}/stat`, "utf8");
+		const fields = data.slice(data.lastIndexOf(")") + 2).split(" ");
+		return { state: fields[0], parent: Number(fields[1]), group: Number(fields[2]), start: fields[19] };
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+	}
+}
+
+for (const scenario of [
+	"without upgrading",
+	"after a wire upgrade",
+	"with an unreadable census",
+	"without its fd record",
+	"without its fd record or start mark",
+	"without its fd record or start mark during stop",
+] as const) {
+	it.skipIf(process.platform !== "linux")(
+		`exec-surviving pipe leader: ${scenario}`,
+		async () => {
+			const refuseFds = scenario.startsWith("without its fd record");
+			const markless = scenario.startsWith("without its fd record or start mark");
+			let active = await daemonClient();
+			const daemon = active.welcome.daemon;
+			harness.track(daemon.pid);
+			const { unit } = await active.request({
+				op: "open",
+				kind: "proc",
+				scope: projectScope(harness.dir),
+				key: "pipe-reap",
+				proc: {
+					application: "/bin/sh",
+					args: ["-c", 'sleep 90 & echo "$!" > worker; while [ ! -f leave ]; do sleep 0.04; done'],
+					env: { PATH: "/usr/bin:/bin" },
+					cwd: harness.dir,
+					pty: false,
+				},
+				policy: { hold: "persist", survive: "exec" },
+				lease: false,
+			});
+			const leader = unit.pids[0]!;
+			harness.track(leader);
+			const worker = await waitFor(async () => {
+				const file = await fs
+					.readFile(path.join(harness.dir, "worker"), "utf8")
+					.catch((error: NodeJS.ErrnoException) => {
+						if (error.code !== "ENOENT") throw error;
+					});
+				return Number(file) || undefined;
+			}, "worker PID");
+			harness.track(worker);
+			const workerRef = Process.fromPid(worker);
+			try {
+				const identity = procStat(worker);
+				expect(identity?.group).toBe(leader);
+				expect(workerRef?.status()).toBe(ProcessStatus.Running);
+				await Bun.write(path.join(harness.dir, "leave"), "");
+				const held = await waitFor(() => {
+					const stat = procStat(leader);
+					return stat?.state === "Z" ? stat : undefined;
+				}, "unreaped pipe leader");
+				expect(held.parent).toBe(daemon.pid);
+				expect(readDaemonLedger()).toEqual({ readable: true, liveProjectUnits: 1 });
+				if (refuseFds) {
+					using db = new Database(daemonDbPath());
+					db.run(`CREATE TRIGGER refuse_pipe_fds BEFORE INSERT ON units
+					WHEN NEW.key = 'pipe-reap' AND NEW.child_fds IS NOT NULL
+					BEGIN SELECT RAISE(ABORT, 'test refused fd publication'); END`);
+					if (markless) {
+						db.run("UPDATE units SET snapshot = json_remove(snapshot, '$.processStart') WHERE id = ?", [unit.id]);
+					}
+					if (scenario === "without its fd record or start mark") {
+						db.run(`CREATE TRIGGER omit_inherited_starts BEFORE INSERT ON meta
+							WHEN NEW.key = 'inherited_pipe_starts' AND NEW.value <> '[]'
+							BEGIN SELECT RAISE(IGNORE); END`);
+					}
+				}
+				if (scenario !== "without upgrading") {
+					active = await upgradeToNewer();
+					expect(active.welcome.daemon.pid).toBe(daemon.pid);
+					expect(active.welcome.daemon.startedAt).not.toBe(daemon.startedAt);
+				}
+				if (scenario === "with an unreadable census" || refuseFds) {
+					const exit = await active.request({ op: "wait", unit: unit.id, for: "exit", timeoutMs: 450 });
+					expect(exit).toMatchObject({
+						matched: false,
+						unit: { state: "running", pids: [leader] },
+					});
+					expect(procStat(leader)).toEqual(held);
+					expect(procStat(worker)).toMatchObject({ group: leader, start: identity?.start });
+					expect(workerRef!.status()).toBe(ProcessStatus.Running);
+					if (markless) {
+						const inherited = readStoredUnits(daemonDbPath()).find(row => row.id === unit.id);
+						expect(inherited?.pid).toBe(leader);
+						expect(inherited?.pidStartedAt).toBeGreaterThan(0);
+						expect(inherited?.snapshot.processStart).toBeUndefined();
+						expect(inherited?.childFds).toBeUndefined();
+						expect(readDaemonLedger()).toMatchObject({ readable: false, reason: expect.stringMatching(/\S/) });
+					} else {
+						expect(readDaemonLedger()).toEqual({ readable: true, liveProjectUnits: 1 });
+					}
+					const readDir = fsSync.readdirSync;
+					const fault = spyOn(fsSync, "readdirSync").mockImplementation(((...args: [string]) => {
+						if (args[0] === "/proc")
+							throw Object.assign(new Error("test could not enumerate /proc"), { code: "EMFILE" });
+						return readDir(...args);
+					}) as typeof fsSync.readdirSync);
+					try {
+						expect(readDaemonLedger()).toMatchObject({ readable: false, reason: expect.any(String) });
+					} finally {
+						fault.mockRestore();
+					}
+					if (scenario === "with an unreadable census") return;
+				}
+				expect(workerRef!.status()).toBe(ProcessStatus.Running);
+				expect(procStat(worker)).toMatchObject({ group: leader, start: identity?.start });
+				if (scenario === "without its fd record or start mark during stop") {
+					await active.request({ op: "stop", unit: unit.id, timeoutMs: 3_000 });
+				} else {
+					expect(workerRef!.signal(os.constants.signals.SIGKILL)).toBe(true);
+				}
+				expect(await workerRef!.waitForExit({ timeoutMs: 5_000 })).toBe(true);
+				const waited = await active.request({ op: "wait", unit: unit.id, for: "exit", timeoutMs: 3_000 });
+				const stored = readStoredUnits(daemonDbPath()).find(row => row.id === unit.id);
+				expect({
+					wire: waited.unit.state,
+					stored: stored?.snapshot.state,
+					matched: waited.matched,
+					leader: procStat(leader),
+				}).toEqual({
+					wire: "exited",
+					stored: "exited",
+					matched: true,
+					leader: undefined,
+				});
+				expect(stored?.snapshot.pids).toEqual([]);
+				if (refuseFds) expect(stored?.childFds).toBeUndefined();
+				else expect(stored?.snapshot.exitCode).toBe(0);
+				expect(readDaemonLedger()).toEqual({ readable: true, liveProjectUnits: 0 });
+			} finally {
+				if (workerRef?.status() === ProcessStatus.Running) workerRef.signal(os.constants.signals.SIGKILL);
+				active.close();
+			}
+		},
+		60_000,
+	);
+}
+
+it.skipIf(process.platform !== "linux")(
+	"stopping a stale markless pipe leaves a different child with the recycled PID running",
+	async () => {
+		let active = await daemonClient();
+		const daemon = active.welcome.daemon;
+		harness.track(daemon.pid);
+		const launch = async (key: string) => {
+			const { unit } = await active.request({
+				op: "open",
+				kind: "proc",
+				scope: projectScope(harness.dir),
+				key,
+				proc: { application: "/bin/sleep", args: ["90"], env: {}, cwd: harness.dir, pty: false },
+				policy: { hold: "persist", survive: "exec" },
+				lease: false,
+			});
+			harness.track(...unit.pids);
+			return unit;
+		};
+		try {
+			using db = new Database(daemonDbPath());
+			const stale = await launch("stale-pipe");
+			const oldPid = stale.pids[0]!;
+			const old = procStat(oldPid)!;
+			db.run(`CREATE TRIGGER refuse_terminal BEFORE INSERT ON units
+				WHEN NEW.key = 'stale-pipe' AND NEW.pid IS NULL
+				BEGIN SELECT RAISE(ABORT, 'test refused terminal publication'); END`);
+			expect(Process.fromPid(oldPid)?.signal(os.constants.signals.SIGKILL)).toBe(true);
+			const exited = await active.request({ op: "wait", unit: stale.id, for: "exit", timeoutMs: 5_000 });
+			expect(exited.matched).toBe(true);
+			expect(procStat(oldPid)).toBeUndefined();
+			expect(readStoredUnits(daemonDbPath()).find(row => row.id === stale.id)).toMatchObject({
+				pid: oldPid,
+				snapshot: { state: "running" },
+			});
+
+			const replacement = await launch("replacement-pipe");
+			const pid = replacement.pids[0]!;
+			const child = Process.fromPid(pid)!;
+			const identity = procStat(pid)!;
+			expect(identity).toMatchObject({ parent: daemon.pid, group: pid });
+			expect(identity.start).not.toBe(old.start);
+			// Model the kernel reassigning the number before the stale row's clock window expires.
+			db.run(
+				`UPDATE units SET pid=?, pid_started_at=?,
+					snapshot=json_set(json_remove(snapshot, '$.processStart'), '$.pids', json_array(?)) WHERE id=?`,
+				[pid, child.startTime()! - 1, pid, stale.id],
+			);
+			active = await upgradeToNewer();
+			expect(active.welcome.daemon.pid).toBe(daemon.pid);
+			expect(active.welcome.daemon.startedAt).not.toBe(daemon.startedAt);
+			expect(await byId(active, stale.id)).toMatchObject({ state: "running", pids: [pid] });
+			db.run("DROP TRIGGER refuse_terminal");
+
+			await active.request({ op: "stop", unit: stale.id, timeoutMs: 350 });
+			expect(child.status()).toBe(ProcessStatus.Running);
+			expect(procStat(pid)).toMatchObject({ start: identity.start, group: pid, parent: daemon.pid });
+			expect(readDaemonLedger()).toMatchObject({ readable: false, reason: expect.stringMatching(/\S/) });
+
+			await active.request({ op: "stop", unit: replacement.id, timeoutMs: 3_000 });
+			const settled = await active.request({ op: "wait", unit: stale.id, for: "exit", timeoutMs: 3_000 });
+			expect(settled).toMatchObject({ matched: true, unit: { state: "exited" } });
+			expect(procStat(pid)).toBeUndefined();
+			expect(readDaemonLedger()).toEqual({ readable: true, liveProjectUnits: 0 });
+		} finally {
+			active.close();
+		}
+	},
+	60_000,
+);
 
 /** Counter values of the `tick:N` lines in `text`, in log order. */
 function ticks(text: string): number[] {

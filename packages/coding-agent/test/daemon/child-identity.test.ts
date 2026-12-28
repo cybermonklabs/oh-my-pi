@@ -1,4 +1,5 @@
 import { expect, it, spyOn } from "bun:test";
+import * as os from "node:os";
 import * as natives from "@oh-my-pi/pi-natives";
 import * as children from "../../src/daemon/children";
 import type { ManagedChild } from "../../src/daemon/module";
@@ -6,7 +7,7 @@ import { daemonDbPath } from "../../src/daemon/paths";
 import { GLOBAL_SCOPE } from "../../src/daemon/protocol";
 import { DaemonStore } from "../../src/daemon/store";
 import { UnitTable } from "../../src/daemon/units";
-import { IsolatedDaemon } from "../fixtures/daemon-harness";
+import { IsolatedDaemon, marklessPin } from "../fixtures/daemon-harness";
 
 it("never adopts a reused pid while its reaped pipe child's output is still draining", async () => {
 	const isolated = await IsolatedDaemon.create();
@@ -34,16 +35,27 @@ it("never adopts a reused pid while its reaped pipe child's output is still drai
 		});
 	});
 	const realSpawn = children.spawnManagedChild;
+	let spawning = false;
 	const spawnSpy = spyOn(children, "spawnManagedChild").mockImplementation(spec => {
-		const child = realSpawn(spec);
-		spawned.child = child;
-		return child;
+		spawning = true;
+		try {
+			const child = realSpawn(spec);
+			spawned.child = child;
+			return child;
+		} finally {
+			spawning = false;
+		}
 	});
 	const realFromPid = natives.Process.fromPid.bind(natives.Process);
 	const pinSpy = spyOn(natives.Process, "fromPid").mockImplementation(pid => {
 		if (pid === process.pid || pid === neighbor.pid) return realFromPid(pid);
-		// No mark at spawn. After reaping, the old number names another live child
-		// of this same daemon; no real kernel PID recycling is needed for the test.
+		// The spawn pins the child without a mark (an unpinned pipe child is killed at spawn); later
+		// lookups find nothing. After reaping, the old number names another live child of this same
+		// daemon; no real kernel PID recycling is needed for the test.
+		if (spawning) {
+			const real = realFromPid(pid);
+			return real && marklessPin(real);
+		}
 		return recycled ? realFromPid(neighbor.pid) : null;
 	});
 	const reaped = Promise.withResolvers<void>();
@@ -124,32 +136,46 @@ it("never adopts a reused pid while its reaped pipe child's output is still drai
 	}
 }, 30_000);
 
-it("can still kill a live managed child after its native wait fails", async () => {
-	const realReap = natives.reapChild;
-	const reapSpy = spyOn(natives, "reapChild").mockRejectedValue(new Error("wait failed"));
-	const child = children.spawnManagedChild({
-		application: process.execPath,
-		args: ["-e", 'Bun.serve({ port: 0, fetch() { return new Response("ok"); } });'],
-		env: {},
-		cwd: process.cwd(),
-	});
-	const pinned = natives.Process.fromPid(child.pid);
-	try {
-		if (!pinned) throw new Error("the child could not be pinned");
-		// The rejected native wait's continuation was queued before this one.
-		await Promise.resolve();
-		expect(child.running).toBe(false);
-		expect(pinned.status()).toBe(natives.ProcessStatus.Running);
-		child.kill("SIGKILL");
-		expect(await pinned.waitForExit()).toBe(true);
-		await child.exited;
-	} finally {
-		reapSpy.mockRestore();
-		if (pinned) pinned.signal(9);
-		else process.kill(child.pid, "SIGKILL");
-		await realReap(child.pid);
-	}
-}, 30_000);
+it.skipIf(process.platform === "win32")(
+	"can still kill a live managed child after its exit wait fails",
+	async () => {
+		const failedWait = Promise.withResolvers<boolean>();
+		const waitSpy = spyOn(natives.Process.prototype, "waitForExit").mockReturnValue(failedWait.promise);
+		const realReap = natives.reapChild;
+		const reapAsked = Promise.withResolvers<void>();
+		const reapSpy = spyOn(natives, "reapChild").mockImplementation(pid => {
+			reapAsked.resolve();
+			return realReap(pid);
+		});
+		const child = children.spawnManagedChild({
+			application: process.execPath,
+			args: ["-e", 'Bun.serve({ port: 0, fetch() { return new Response("ok"); } });'],
+			env: {},
+			cwd: process.cwd(),
+		});
+		const observer = natives.Process.fromPid(child.pid);
+		try {
+			if (!observer) throw new Error("the child could not be pinned");
+			failedWait.reject(new Error("wait failed"));
+			// The failed wait leaves the live leader to a plain reap, after which its number is not signalled.
+			await reapAsked.promise;
+			const runningAtKill = observer.status();
+			child.kill("SIGKILL");
+			// No event marks a kill that never arrives: the bound turns it into a failed assertion and lets cleanup run.
+			const outcome = await Promise.race([child.exited, Bun.sleep(5_000).then(() => "still running")]);
+			expect({ runningAtKill, outcome }).toEqual({
+				runningAtKill: natives.ProcessStatus.Running,
+				outcome: { exitCode: undefined, signal: os.constants.signals.SIGKILL },
+			});
+		} finally {
+			waitSpy.mockRestore();
+			reapSpy.mockRestore();
+			observer?.signal(os.constants.signals.SIGKILL);
+			await child.exited;
+		}
+	},
+	30_000,
+);
 
 it.skipIf(process.platform === "win32")(
 	"adopts inherited pipes from a pre-start-mark daemon",

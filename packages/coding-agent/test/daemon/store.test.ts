@@ -103,7 +103,7 @@ describe.skipIf(process.platform === "win32")("daemon store", () => {
 
 		const next = await d.spawn();
 		const sessionAfter = await next.describe("session-svc");
-		expect(sessionAfter).toMatchObject({ state: "exited", exitReason: "daemon exited", pids: [] });
+		expect(sessionAfter).toMatchObject({ state: "exited", pids: [] });
 		await until(() => (pidAlive(session.unit.pids[0]) ? undefined : true), "orphaned pipe unit to be killed");
 
 		const detachedAfter = await next.describe("detached-svc");

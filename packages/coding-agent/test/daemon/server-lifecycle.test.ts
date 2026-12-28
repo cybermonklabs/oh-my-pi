@@ -8,6 +8,7 @@ import * as path from "node:path";
 import { FileLock, IpcServer, Process, TouchBroker } from "@oh-my-pi/pi-natives";
 import * as utils from "@oh-my-pi/pi-utils";
 import { logger, postmortem, TempDir } from "@oh-my-pi/pi-utils";
+import * as daemonChildren from "../../src/daemon/children";
 import { isSameProcess, processStartTime } from "../../src/daemon/children";
 import { daemonDbPath, daemonEndpoint, daemonTouchEndpoint } from "../../src/daemon/paths";
 import {
@@ -212,6 +213,19 @@ describe.skipIf(process.platform === "win32")("daemon startup and shutdown bound
 	}, 15_000);
 
 	it("closes listeners, settles run and releases the lock even when one unit's stop rejects", async () => {
+		// The holds taken on each pipe leader, so the fake stop below can release the one its stop takes.
+		const holds = new Map<number, Array<() => void>>();
+		const spawn = daemonChildren.spawnManagedChild;
+		vi.spyOn(daemonChildren, "spawnManagedChild").mockImplementation((spec, options) => {
+			const child = spawn(spec, options);
+			const hold = child.hold.bind(child);
+			child.hold = () => {
+				const release = hold();
+				if (release) holds.set(child.pid, [...(holds.get(child.pid) ?? []), release]);
+				return release;
+			};
+			return child;
+		});
 		const run = start();
 		const connection = await connect();
 		const failed = await connection.openProc("stop-refused", shProc("exec sleep 60", temp.path()), {
@@ -230,7 +244,9 @@ describe.skipIf(process.platform === "win32")("daemon startup and shutdown bound
 				const terminate = processRef.terminate.bind(processRef);
 				vi.spyOn(processRef, "terminate").mockImplementation(async (...args) => {
 					await terminate(...args);
-					// Keep the real exit callback inside the daemon's lifetime even when stop reports a failure.
+					// The stop holds the pipe leader unreaped while it terminates it. Release that hold, so the
+					// real exit callback runs inside the daemon's lifetime even when stop reports a failure.
+					for (const release of holds.get(pid) ?? []) release();
 					await until(() => {
 						const unit = readStoredUnits(daemonDbPath()).find(unit => unit.id === failed.unit.id);
 						return unit?.snapshot.state === "exited" ? true : undefined;
@@ -352,7 +368,6 @@ describe.skipIf(process.platform === "win32")("daemon startup and shutdown bound
 		expect(readStoredUnits(daemonDbPath()).find(unit => unit.key === reaped)?.snapshot).toMatchObject({
 			state: "exited",
 			pids: [],
-			exitReason: "daemon exited",
 		});
 		expect(new Map(statesAtRelease).get(reaped)).toBe("exited");
 		expect(new Map(statesAtRelease).get(untouched)).toBe("running");

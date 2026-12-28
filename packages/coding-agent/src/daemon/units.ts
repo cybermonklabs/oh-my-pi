@@ -12,7 +12,7 @@ import * as path from "node:path";
 import { killProcessFamily, Process, type PtyRunResult, PtySession, processOutputFiles } from "@oh-my-pi/pi-natives";
 import { truncateHead, truncateHeadBytes, truncateTail, truncateTailBytes } from "../tools/streaming-output";
 import type { DaemonReadySpec } from "./daemon-types";
-import { errorMessage, isEnoent, logger, withTimeout } from "@oh-my-pi/pi-utils";
+import { errorMessage, isEnoent, isRecord, logger, withTimeout } from "@oh-my-pi/pi-utils";
 import { TerminalQueryResponder } from "@oh-my-pi/pi-utils/vterm";
 import { compileNotifyPattern, type NotifyBatch, OutputNotifier } from "../async/notify";
 import { hostHasInheritableConsole } from "../eval/py/spawn-options";
@@ -20,7 +20,19 @@ import { TextTap } from "../job-widgets/text-tap";
 import { resolveDaemonSpawnOptions } from "../launch/spawn-options";
 import { TerminalLines } from "../launch/terminal-lines";
 import { TerminalReplay, type TerminalReplayRead } from "../launch/terminal-output";
-import { adoptChild, isSameProcess, processStartTime, spawnManagedChild } from "./children";
+import {
+	adoptChild,
+	isRecordedPipe,
+	isSameProcess,
+	killHeldGroup,
+	type LaunchedChild,
+	managedProcessLiveness,
+	processStartTime,
+	reapInheritedPipe,
+	type RecoveredPipeTarget,
+	spawnManagedChild,
+	UnpinnedSpawnError,
+} from "./children";
 import type { DaemonModule, ManagedChild, ModuleClient, ModuleContext, ModuleTunnel, ModuleUnit } from "./module";
 import { moduleStateDir, unitLogDir } from "./paths";
 import {
@@ -70,6 +82,7 @@ const PERSIST_RETRY_MAX_MS = 5_000;
 const BUSY_RECHECK_MS = 1_000;
 /** Store meta key: fds the previous image kept across its re-exec, claimed by restored units or closed. */
 const INHERITED_FDS_META = "inherited_fds";
+const INHERITED_PIPE_STARTS_META = "inherited_pipe_starts";
 const LOG_FILE = "output.log";
 const PREVIOUS_LOG_FILE = "output.previous.log";
 const SERVICE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$/;
@@ -110,17 +123,27 @@ export interface UnitTableOptions {
 
 type Op<O extends DaemonOp["op"]> = Extract<DaemonOp, { op: O }>;
 
+/** The process a launch started, as its spawn path names it. */
+interface LaunchLeader {
+	pid: number;
+	/** A pipe launch's child, its leader held unreaped until the launch is recorded. */
+	child?: LaunchedChild;
+	/** Stop the leader through its spawn path's own handle. */
+	kill(): void;
+}
+
 interface ProcRuntime {
 	/** Bumped on every launch; callbacks of an older launch are ignored. */
 	launch: number;
 	log?: UnitLog;
-	child?: ManagedChild;
+	child?: LaunchedChild;
 	pty?: PtySession;
 	/** Detached launch of this daemon image; absent for a re-adopted one. */
 	detached?: { exited: boolean; child: Bun.Subprocess };
 	stopRequested: boolean;
 	/** Why the pending stop was requested; becomes `exitReason` when the process exits without its own error. */
 	stopReason?: string;
+	pidPublicationFailure?: { reason: string; terminated: Promise<boolean> };
 	logReady: boolean;
 	portReady: boolean;
 	/** This launch's output so far, line by line as a terminal leaves each one. */
@@ -133,7 +156,7 @@ interface ProcRuntime {
 	consecutiveFailures: number;
 	/** This generation's launch on the monotonic clock; absent after recovery. */
 	launchedAt?: number;
-	/** A stop that could not pin its target, retried without ever signalling a bare pid. */
+	/** A stop whose identity or group cleanup still needs verification. */
 	pendingKill?: PendingKill;
 	terminalSettled?: Promise<void>;
 	/** Serializes detached log reads so no byte is tracked twice. */
@@ -142,13 +165,20 @@ interface ProcRuntime {
 }
 
 interface PendingKill {
-	target: { pid: number; processStart?: string };
+	target: RecoveredPipeTarget;
 	launch: number;
 	gracefulMs: number;
 	timeoutMs: number;
+	group?: { child: LaunchedChild; release: () => void };
 	/** A previous daemon's non-surviving generation must be reaped, not restarted. */
-	reap?: { completion: boolean };
+	reap?: { completion: boolean; pipe: boolean };
 	attempt?: Promise<boolean>;
+}
+
+interface InheritedPipeStart {
+	pid: number;
+	generation: string;
+	startTick: string;
 }
 
 interface ModuleRuntime {
@@ -516,14 +546,24 @@ function pinDaemon(target: { pid?: number; processStart?: string }): DaemonPin {
 	}
 }
 
+/** Kill a PTY session's process; a session whose run has ended refuses, and has nothing left to kill. */
+function killPty(session: PtySession): void {
+	try {
+		session.kill();
+	} catch (error) {
+		logger.debug("PTY session already ended", { error: errorMessage(error) });
+	}
+}
+
 /** A refusal, or a termination that reports the root still running, fails the stop. */
 async function terminateDaemonTree(
 	target: Process,
 	gracefulMs: number,
 	timeoutMs: number,
 	name: string,
+	group = true,
 ): Promise<void> {
-	const exited = await target.terminate({ group: true, gracefulMs, timeoutMs });
+	const exited = await target.terminate({ group, gracefulMs, timeoutMs });
 	if (!exited || target.status() === "running") throw new Error(`Unit ${name} did not stop`);
 }
 
@@ -575,6 +615,8 @@ export class UnitTable {
 	readonly #moduleChildren = new Set<ManagedChild>();
 	/** Fds the previous image kept across the re-exec that no unit has claimed yet. */
 	readonly #inheritedFds = new Set<number>();
+	readonly #recoveringPipes = new Set<number>();
+	#restoring = true;
 	#holdIdleUntil = 0;
 	#shuttingDown = false;
 
@@ -616,17 +658,20 @@ export class UnitTable {
 			setTimeout(() => this.#onLivenessChange(), this.#leaseGraceMs + 50);
 			for (const fd of this.#readInheritedFds()) this.#inheritedFds.add(fd);
 		}
+		const pipeStarts = this.#resumed ? this.#readInheritedPipeStarts() : new Map<string, InheritedPipeStart>();
 		this.#store.setMeta(INHERITED_FDS_META, "[]");
+		this.#store.setMeta(INHERITED_PIPE_STARTS_META, "[]");
 		for (const stored of this.#store.loadUnits()) {
 			if (signal?.aborted) break;
 			try {
-				await this.#restore(stored);
+				await this.#restore(stored, pipeStarts.get(stored.id));
 			} catch (error) {
 				logger.warn("Failed to restore daemon unit", { id: stored.id, error: errorMessage(error) });
 				this.#store.deleteUnit(stored.id);
 			}
 		}
 		this.#closeUnclaimedFds();
+		this.#restoring = false;
 		for (const entry of this.#units.values()) this.#evaluateIdle(entry);
 	}
 
@@ -637,6 +682,33 @@ export class UnitTable {
 		} catch {
 			return [];
 		}
+	}
+
+	#readInheritedPipeStarts(): Map<string, InheritedPipeStart> {
+		const starts = new Map<string, InheritedPipeStart>();
+		try {
+			const value: unknown = JSON.parse(this.#store.getMeta(INHERITED_PIPE_STARTS_META) ?? "[]");
+			if (!Array.isArray(value)) return starts;
+			for (const entry of value) {
+				if (!Array.isArray(entry)) continue;
+				const [id, start] = entry;
+				if (
+					typeof id === "string" &&
+					isRecord(start) &&
+					typeof start.pid === "number" &&
+					Number.isSafeInteger(start.pid) &&
+					start.pid > 1 &&
+					typeof start.generation === "string" &&
+					typeof start.startTick === "string" &&
+					/^\d+$/.test(start.startTick)
+				) {
+					starts.set(id, { pid: start.pid, generation: start.generation, startTick: start.startTick });
+				}
+			}
+		} catch {
+			// An unreadable handoff cannot identify a live process.
+		}
+		return starts;
 	}
 
 	/** Close fds the previous image kept for units that did not come back. */
@@ -1256,9 +1328,16 @@ export class UnitTable {
 	 */
 	reexecFds(): number[] {
 		const keep = new Set<number>();
+		const pipeStarts = new Map<string, InheritedPipeStart>();
 		for (const entry of this.#units.values()) {
 			const runtime = entry.procRuntime;
 			if (!runtime || isTerminal(entry.snapshot.state) || entry.snapshot.policy.survive !== "exec") continue;
+			const inherited = runtime.pendingKill?.target;
+			const pid = runtime.child?.pid ?? inherited?.pid;
+			const startTick = runtime.child ? runtime.child.inheritedStartTick() : inherited?.startTick;
+			if (pid !== undefined && startTick !== undefined) {
+				pipeStarts.set(entry.snapshot.id, { pid, generation: entry.snapshot.generation, startTick });
+			}
 			if (runtime.child) {
 				const state = runtime.child.state();
 				entry.childFds = { kind: "pipe", stdin: state.stdin, stdout: state.stdout, stderr: state.stderr };
@@ -1278,12 +1357,15 @@ export class UnitTable {
 		}
 		const fds = Array.from(keep);
 		this.#store.setMeta(INHERITED_FDS_META, JSON.stringify(fds));
+		// A refused unit write must not remove the successor's proof of which pipe it inherited.
+		this.#store.setMeta(INHERITED_PIPE_STARTS_META, JSON.stringify([...pipeStarts]));
 		return fds;
 	}
 
 	/** The exec failed: undo {@link prepareReexec} for what survived it and keep serving. */
 	async abortReexec(): Promise<void> {
 		this.#store.setMeta(INHERITED_FDS_META, "[]");
+		this.#store.setMeta(INHERITED_PIPE_STARTS_META, "[]");
 		this.#shuttingDown = false;
 		await this.#initModules();
 		for (const entry of this.#units.values()) {
@@ -1953,6 +2035,7 @@ export class UnitTable {
 		const launch = runtime.launch;
 		runtime.stopRequested = false;
 		runtime.stopReason = undefined;
+		runtime.pidPublicationFailure = undefined;
 		runtime.terminalSettled = undefined;
 		const snapshot = entry.snapshot;
 		snapshot.generation = crypto.randomUUID();
@@ -1978,14 +2061,22 @@ export class UnitTable {
 		syncReadyPending(entry);
 		runtime.notify?.notifier.stop();
 		runtime.notify = this.#armNotify(entry);
-		this.#transition(entry);
+		// A daemon crash after spawn but before recording the PID can leave an unidentified child.
+		try {
+			this.#transition(entry, "required");
+		} catch (error) {
+			const message = `Cannot record launch of unit ${snapshot.key}: ${errorMessage(error)}`;
+			await this.#settleProc(entry, launch, undefined, message, "no-restart");
+			throw new Error(message, { cause: error });
+		}
 		try {
 			if (snapshot.policy.survive === "detached") await this.#launchDetached(entry, launch);
 			else if (proc.pty) await this.#launchPty(entry, launch);
-			else this.#launchPipe(entry, launch);
+			else await this.#launchPipe(entry, launch);
 			if (proc.ready?.port !== undefined) void this.#pollPort(entry, launch, proc.ready);
 			this.#markReady(entry);
 		} catch (error) {
+			if (runtime.pidPublicationFailure) throw error;
 			const message = errorMessage(error);
 			runtime.log?.append(`Service launch failed: ${message}\n`);
 			await this.#settleProc(entry, launch, undefined, message);
@@ -1994,11 +2085,59 @@ export class UnitTable {
 		this.#onLivenessChange();
 	}
 
-	#setPid(entry: UnitEntry, pid: number): void {
+	/** Keep a refused PID write counted until cleanup proves the launch stopped. */
+	async #setPid(entry: UnitEntry, launch: number, leader: LaunchLeader): Promise<void> {
+		const { pid, child } = leader;
+		// A pipe child was pinned before anything could reap it; a PTY or detached one only now.
+		const target = child ? child.pin : (Process.fromPid(pid) ?? undefined);
 		entry.snapshot.pids = [pid];
-		entry.snapshot.processStart = Process.fromPid(pid)?.startMark ?? undefined;
-		entry.pidStartedAt = processStartTime(pid);
-		this.#transition(entry);
+		entry.snapshot.processStart = target?.startMark ?? undefined;
+		entry.pidStartedAt = target?.startTime() ?? undefined;
+		try {
+			this.#transition(entry, "required");
+		} catch (error) {
+			entry.snapshot.pids = [];
+			entry.snapshot.processStart = undefined;
+			entry.pidStartedAt = undefined;
+			const runtime = entry.procRuntime!;
+			const reason = `Cannot record PID of unit ${entry.snapshot.key}: ${errorMessage(error)}`;
+			const terminated = this.#stopUnrecorded(entry.snapshot.key, leader).then(
+				() => true,
+				cause => {
+					logger.warn("A unit whose PID write failed stays counted: its process group is not proven gone", {
+						pid,
+						error: errorMessage(cause),
+					});
+					return false;
+				},
+			);
+			runtime.pidPublicationFailure = { reason, terminated };
+			await this.#settleProc(entry, launch);
+			await runtime.terminalSettled;
+			throw new Error(reason, { cause: error });
+		}
+		child?.releaseLaunch();
+	}
+
+	/**
+	 * Only a held leader lets this path prove group cleanup. Native pseudoterminal and
+	 * detached handles do not give this code such a hold, so those rows stay counted.
+	 */
+	async #stopUnrecorded(name: string, leader: LaunchLeader): Promise<void> {
+		const child = leader.child;
+		if (!child?.pin) {
+			leader.kill();
+			throw new Error("the launch keeps no hold on its leader's process group");
+		}
+		try {
+			// The pinned tree may have joined a different group. The launch hold only
+			// keeps the original group number safe to signal.
+			if (child.pin.status() === "running") await terminateDaemonTree(child.pin, -1, 2_000, name, false);
+			await killHeldGroup(child.pid, 2_000, name);
+		} finally {
+			child.releaseLaunch();
+		}
+		await child.exited;
 	}
 
 	#trackPidStart(entry: UnitEntry): void {
@@ -2068,10 +2207,11 @@ export class UnitTable {
 			() => started.resolve(undefined),
 		);
 		const pid = await started.promise;
-		if (pid !== undefined && launch === runtime.launch) this.#setPid(entry, pid);
+		if (pid !== undefined && launch === runtime.launch)
+			await this.#setPid(entry, launch, { pid, kill: () => killPty(session) });
 	}
 
-	#wirePipeChild(entry: UnitEntry, launch: number, child: ManagedChild): void {
+	#wirePipeChild(entry: UnitEntry, launch: number, child: LaunchedChild): void {
 		const runtime = entry.procRuntime!;
 		runtime.child = child;
 		const stdoutDecoder = new TextDecoder();
@@ -2094,11 +2234,30 @@ export class UnitTable {
 		);
 	}
 
-	#launchPipe(entry: UnitEntry, launch: number): void {
+	async #launchPipe(entry: UnitEntry, launch: number): Promise<void> {
 		const proc = entry.proc!;
-		const child = spawnManagedChild({ application: proc.application, args: proc.args, env: proc.env, cwd: proc.cwd });
-		this.#wirePipeChild(entry, launch, child);
-		this.#setPid(entry, child.pid);
+		let child: LaunchedChild;
+		try {
+			child = spawnManagedChild(
+				{ application: proc.application, args: proc.args, env: proc.env, cwd: proc.cwd },
+				{ holdLaunch: true, trackGroup: true },
+			);
+		} catch (error) {
+			if (error instanceof UnpinnedSpawnError) {
+				const runtime = entry.procRuntime!;
+				const failure = { reason: error.message, terminated: error.cleanup };
+				runtime.pidPublicationFailure = failure;
+				if ((await error.cleanup) && runtime.pidPublicationFailure === failure)
+					runtime.pidPublicationFailure = undefined;
+			}
+			throw error;
+		}
+		try {
+			this.#wirePipeChild(entry, launch, child);
+			await this.#setPid(entry, launch, { pid: child.pid, child, kill: () => child.kill("SIGKILL") });
+		} finally {
+			child.releaseLaunch();
+		}
 	}
 
 	async #launchDetached(entry: UnitEntry, launch: number): Promise<void> {
@@ -2120,7 +2279,6 @@ export class UnitTable {
 			child.unref();
 			const state = { exited: false, child };
 			runtime.detached = state;
-			this.#setPid(entry, child.pid);
 			void child.exited.then(
 				exitCode => {
 					state.exited = true;
@@ -2128,6 +2286,7 @@ export class UnitTable {
 				},
 				error => this.#settleProc(entry, launch, undefined, errorMessage(error)),
 			);
+			await this.#setPid(entry, launch, { pid: child.pid, kill: () => child.kill("SIGKILL") });
 		} finally {
 			await output.close();
 		}
@@ -2356,39 +2515,97 @@ export class UnitTable {
 		this.#persist(entry);
 	}
 
-	#retryPendingKill(entry: UnitEntry, pending: PendingKill): Promise<boolean> {
+	async #retryPendingKill(entry: UnitEntry, pending: PendingKill, reportError = false): Promise<boolean> {
 		pending.attempt ??= this.#attemptPendingKill(entry, pending).finally(() => {
 			pending.attempt = undefined;
 		});
-		return pending.attempt;
+		try {
+			return await pending.attempt;
+		} catch (error) {
+			if (reportError) throw error;
+			logger.warn("Daemon kill refused; it stays pending", {
+				name: entry.snapshot.key,
+				error: errorMessage(error),
+			});
+			return true;
+		}
 	}
 
 	async #attemptPendingKill(entry: UnitEntry, pending: PendingKill): Promise<boolean> {
 		const runtime = entry.procRuntime!;
 		if (pending.launch !== runtime.launch || entry.removedByDetach) {
+			pending.group?.release();
 			if (runtime.pendingKill === pending) runtime.pendingKill = undefined;
 			return false;
 		}
+		const inheritedPipe = this.#resumed && pending.reap?.pipe === true;
+		const inheritedStop =
+			inheritedPipe && entry.snapshot.state === "stopping"
+				? { gracefulMs: pending.gracefulMs, timeoutMs: pending.timeoutMs, name: entry.snapshot.key }
+				: undefined;
 		const pin = pinDaemon(pending.target);
-		if (pin.kind === "unpinned") return true;
+		if (
+			pin.kind !== "pinned" &&
+			(pending.group ? pending.group.child.running : pin.kind === "unpinned" && !inheritedStop)
+		)
+			return true;
 		if (pin.kind === "pinned") {
-			try {
-				if (entry.snapshot.adopted) await terminateAdopted(pin.process, pending.gracefulMs, entry.snapshot.key);
-				else await terminateDaemonTree(pin.process, pending.gracefulMs, pending.timeoutMs, entry.snapshot.key);
-			} catch (error) {
-				logger.warn("Daemon kill refused; it stays pending", {
-					name: entry.snapshot.key,
-					error: errorMessage(error),
-				});
-				return true;
-			}
+			if (entry.snapshot.adopted) await terminateAdopted(pin.process, pending.gracefulMs, entry.snapshot.key);
+			else
+				await terminateDaemonTree(
+					pin.process,
+					pending.gracefulMs,
+					pending.timeoutMs,
+					entry.snapshot.key,
+					pending.group === undefined && !pending.reap?.pipe,
+				);
 			if (pin.process.status() === "running") return true;
+		}
+		if (pending.group) {
+			await killHeldGroup(pending.group.child.pid, pending.timeoutMs, entry.snapshot.key);
+			pending.group.release();
+		}
+		if (
+			pending.reap?.pipe &&
+			// Keep a recovered pipe open until the group drains and any inherited wait is collected.
+			managedProcessLiveness(pending.target.pid, entry.pidStartedAt, pending.target.processStart, {
+				requireReap: this.#resumed,
+			}) !== "gone" &&
+			(!inheritedPipe || !(await this.#recoverPipe(entry, pending.target, inheritedStop)))
+		) {
+			return true;
 		}
 		if (pending.launch !== runtime.launch || runtime.pendingKill !== pending) return false;
 		runtime.pendingKill = undefined;
 		if (pending.reap) this.#reapRecovered(entry, pending.reap.completion);
-		else await this.#settleProc(entry, runtime.launch);
+		else if (runtime.child?.pid !== pending.target.pid) await this.#settleProc(entry, runtime.launch);
 		return true;
+	}
+
+	async #recoverPipe(
+		entry: UnitEntry,
+		target: RecoveredPipeTarget,
+		stop?: { gracefulMs: number; timeoutMs: number; name: string },
+	): Promise<boolean> {
+		const { pid } = target;
+		if (this.#recoveringPipes.has(pid)) return false;
+		// An inherited pipe and any adopted handle must never compete for the same wait.
+		const allowUnmarkedReap =
+			target.processStart === undefined &&
+			target.startTick === undefined &&
+			!this.#restoring &&
+			![...this.#moduleChildren].some(child => child.pid === pid) &&
+			![...this.#units.values()].some(other => {
+				if (other === entry || other.snapshot.pids[0] !== pid) return false;
+				const runtime = other.procRuntime;
+				return runtime?.child || runtime?.pty || runtime?.detached || runtime?.pendingKill?.target.startTick;
+			});
+		this.#recoveringPipes.add(pid);
+		try {
+			return await reapInheritedPipe(target, allowUnmarkedReap, stop);
+		} finally {
+			this.#recoveringPipes.delete(pid);
+		}
 	}
 
 	#reapRecovered(entry: UnitEntry, completion: boolean): void {
@@ -2435,7 +2652,7 @@ export class UnitTable {
 
 	#markReady(entry: UnitEntry): void {
 		const runtime = entry.procRuntime!;
-		if (!entry.proc?.ready || entry.snapshot.state !== "starting") return;
+		if (runtime.pidPublicationFailure || !entry.proc?.ready || entry.snapshot.state !== "starting") return;
 		if (!runtime.logReady || !runtime.portReady) return;
 		entry.snapshot.state = "ready";
 		entry.snapshot.readyAt = Date.now();
@@ -2443,10 +2660,18 @@ export class UnitTable {
 		this.#evaluateIdle(entry);
 	}
 
-	async #settleProc(entry: UnitEntry, launch: number, exitCode?: number, error?: string): Promise<void> {
+	async #settleProc(
+		entry: UnitEntry,
+		launch: number,
+		exitCode?: number,
+		error?: string,
+		recovery: "restart-if-configured" | "no-restart" = "restart-if-configured",
+	): Promise<void> {
 		const runtime = entry.procRuntime!;
 		// `restarting` is settled: re-settling would double-count restarts and orphan the timer.
 		if (launch !== runtime.launch || isSettled(entry.snapshot.state)) return;
+		const pidFailure = runtime.pidPublicationFailure;
+		if (pidFailure && !(await pidFailure.terminated)) return;
 		await this.#readDetachedOutput(entry, launch);
 		if (launch !== runtime.launch || isSettled(entry.snapshot.state)) return;
 		// The last matches, the unterminated line included, go out ahead of the exit notice.
@@ -2462,17 +2687,19 @@ export class UnitTable {
 		snapshot.processStart = undefined;
 		snapshot.exitedAt = Date.now();
 		snapshot.exitCode = exitCode;
-		snapshot.exitReason = error ?? (runtime.stopRequested ? runtime.stopReason : undefined);
+		const failureReason = pidFailure?.reason ?? error;
+		snapshot.exitReason = failureReason ?? (runtime.stopRequested ? runtime.stopReason : undefined);
 		snapshot.readyPending = undefined;
 		snapshot.idleAt = undefined;
 		entry.pidStartedAt = undefined;
 		entry.childFds = undefined;
 		clearTimeout(entry.idleTimer);
 		entry.idleTimer = undefined;
-		const failed = error !== undefined || (exitCode !== undefined && exitCode !== 0);
+		const failed = failureReason !== undefined || (exitCode !== undefined && exitCode !== 0);
 		const restart = snapshot.policy.restart;
-		const shouldRestart = !runtime.stopRequested && (restart === "always" || (restart === "on-failure" && failed));
-		if (shouldRestart && !this.#shuttingDown) {
+		const shouldRestart =
+			!pidFailure && !runtime.stopRequested && (restart === "always" || (restart === "on-failure" && failed));
+		if (shouldRestart && recovery === "restart-if-configured" && !this.#shuttingDown) {
 			const uptime =
 				runtime.launchedAt === undefined ? Date.now() - snapshot.startedAt : performance.now() - runtime.launchedAt;
 			runtime.consecutiveFailures = uptime >= RESTART_STABLE_MS ? 0 : runtime.consecutiveFailures + 1;
@@ -2496,7 +2723,7 @@ export class UnitTable {
 			}, delay);
 			return;
 		}
-		snapshot.state = failed && !runtime.stopRequested ? "failed" : "exited";
+		snapshot.state = failed && (pidFailure || !runtime.stopRequested) ? "failed" : "exited";
 		for (const tunnel of entry.tunnels) tunnel.close();
 		runtime.terminalSettled = this.#publishTerminal(entry);
 		await runtime.terminalSettled;
@@ -2604,33 +2831,50 @@ export class UnitTable {
 		entry.snapshot.state = "stopping";
 		this.#transition(entry);
 		const pid = entry.snapshot.pids[0];
-		const pin = pinDaemon({ pid, processStart: entry.snapshot.processStart });
-		if (pin.kind === "pinned") {
-			if (entry.snapshot.adopted) await terminateAdopted(pin.process, timeoutMs, entry.snapshot.key);
-			else await terminateDaemonTree(pin.process, timeoutMs, timeoutMs + 1_000, entry.snapshot.key);
-		} else if (runtime.pty) {
-			runtime.pty.kill();
-		} else if (pin.kind === "unpinned" && pid !== undefined) {
-			runtime.pendingKill ??= {
-				target: { pid, processStart: entry.snapshot.processStart },
-				launch: runtime.launch,
-				gracefulMs: timeoutMs,
-				timeoutMs: timeoutMs + 1_000,
-			};
+		const child = runtime.child;
+		if (!runtime.pendingKill && child && child.pid === pid) {
+			const release = child.hold();
+			if (release) {
+				runtime.pendingKill = {
+					target: { pid, processStart: entry.snapshot.processStart },
+					launch: runtime.launch,
+					gracefulMs: timeoutMs,
+					timeoutMs: timeoutMs + 1_000,
+					group: { child, release },
+				};
+			}
+		}
+		if (runtime.pendingKill) {
 			this.#monitorProc(entry, runtime.launch);
-		} else if (pin.kind === "gone" && !runtime.child && !runtime.detached) {
-			// No handle of this image reports the exit: the pid is proven gone.
-			await this.#settleProc(entry, runtime.launch);
+			await this.#retryPendingKill(entry, runtime.pendingKill, true);
+		} else {
+			const pin = pinDaemon({ pid, processStart: entry.snapshot.processStart });
+			if (pin.kind === "pinned") {
+				if (entry.snapshot.adopted) await terminateAdopted(pin.process, timeoutMs, entry.snapshot.key);
+				else await terminateDaemonTree(pin.process, timeoutMs, timeoutMs + 1_000, entry.snapshot.key);
+			} else if (runtime.pty) {
+				killPty(runtime.pty);
+			} else if (pin.kind === "unpinned" && pid !== undefined) {
+				runtime.pendingKill = {
+					target: { pid, processStart: entry.snapshot.processStart },
+					launch: runtime.launch,
+					gracefulMs: timeoutMs,
+					timeoutMs: timeoutMs + 1_000,
+				};
+				this.#monitorProc(entry, runtime.launch);
+			} else if (pin.kind === "gone" && !runtime.child && !runtime.detached) {
+				// No handle of this image reports the exit: the pid is proven gone.
+				await this.#settleProc(entry, runtime.launch);
+			}
 		}
 		const settled = await this.#waitFor(entry, () => isTerminal(entry.snapshot.state), timeoutMs + 1_000);
-		if (!settled && runtime.pty) runtime.pty.kill();
-		// A timed-out stop is not evidence that the process exited: an unpinned
-		// one stays stopping until a monitor refresh pins it. Only a pid proven
-		// gone settles here.
+		if (!settled && runtime.pty) killPty(runtime.pty);
+		// A stop deadline cannot take over settlement from the local child's reap handler.
 		if (
 			!settled &&
 			!isTerminal(entry.snapshot.state) &&
 			!runtime.pendingKill &&
+			!runtime.child &&
 			pinDaemon({ pid: entry.snapshot.pids[0], processStart: entry.snapshot.processStart }).kind === "gone"
 		) {
 			await this.#settleProc(entry, runtime.launch);
@@ -2684,7 +2928,7 @@ export class UnitTable {
 
 	// ── restore ────────────────────────────────────────────────────────────
 
-	async #restore(stored: StoredUnit): Promise<void> {
+	async #restore(stored: StoredUnit, inherited?: InheritedPipeStart): Promise<void> {
 		const entry = this.#newEntry({
 			id: stored.id,
 			kind: stored.kind,
@@ -2784,8 +3028,24 @@ export class UnitTable {
 		const sameExecProcess =
 			pin.kind === "pinned" ||
 			(entry.snapshot.processStart === undefined && pid !== undefined && isSameProcess(pid, stored.pidStartedAt));
-		if (alive && sameExecProcess && pid !== undefined && survive === "exec" && this.#resumed && stored.childFds) {
-			if (await this.#adoptExec(entry, stored.childFds, pid)) return;
+		const fds = stored.childFds;
+		if (
+			wasLive &&
+			pid !== undefined &&
+			survive === "exec" &&
+			this.#resumed &&
+			fds &&
+			(fds.kind === "pipe" || (alive && sameExecProcess))
+		) {
+			runtime.stopRequested = stored.snapshot.state === "stopping";
+			if (await this.#adoptExec(entry, fds, pid)) {
+				if (runtime.stopRequested) {
+					await this.#stopEntry(entry, 500, "daemon exited").catch(error =>
+						logger.warn("Inherited pipe stop remains pending", { id: stored.id, error: errorMessage(error) }),
+					);
+				}
+				return;
+			}
 		}
 		if (survive === "exec" && this.#resumed && stored.snapshot.state === "restarting") {
 			// prepareReexec held this pending restart across the exec.
@@ -2795,13 +3055,21 @@ export class UnitTable {
 			);
 			return;
 		}
-		if (wasLive && pid !== undefined && pin.kind !== "gone") {
+		const pipe = isRecordedPipe(stored);
+		if (wasLive && pid !== undefined && (pin.kind !== "gone" || pipe)) {
 			runtime.pendingKill = {
-				target: { pid, processStart: entry.snapshot.processStart },
+				target: {
+					pid,
+					processStart: entry.snapshot.processStart,
+					startTick:
+						pipe && inherited?.pid === pid && inherited.generation === stored.snapshot.generation
+							? inherited.startTick
+							: undefined,
+				},
 				launch: runtime.launch,
 				gracefulMs: 500,
 				timeoutMs: 2_000,
-				reap: { completion: stored.snapshot.state !== "stopping" },
+				reap: { completion: stored.snapshot.state !== "stopping", pipe },
 			};
 			await this.#retryPendingKill(entry, runtime.pendingKill);
 			if (!isTerminal(entry.snapshot.state)) this.#monitorProc(entry, runtime.launch);
@@ -2823,14 +3091,17 @@ export class UnitTable {
 		try {
 			runtime.log = await UnitLog.resume(unitLogDir(entry.snapshot.id));
 			if (fds.kind === "pipe") {
-				const child = adoptChild({
-					pid,
-					startedAt: entry.pidStartedAt ?? processStartTime(pid) ?? Date.now(),
-					processStart: entry.snapshot.processStart,
-					stdin: fds.stdin,
-					stdout: fds.stdout,
-					stderr: fds.stderr,
-				});
+				const child = adoptChild(
+					{
+						pid,
+						startedAt: entry.pidStartedAt ?? entry.snapshot.startedAt,
+						processStart: entry.snapshot.processStart,
+						stdin: fds.stdin,
+						stdout: fds.stdout,
+						stderr: fds.stderr,
+					},
+					true,
+				);
 				if (!child) {
 					await runtime.log.close();
 					runtime.log = undefined;
@@ -2994,8 +3265,8 @@ export class UnitTable {
 	}
 
 	/** A state transition: persist, publish to the board, wake waiters. */
-	#transition(entry: UnitEntry): void {
-		this.#persist(entry);
+	#transition(entry: UnitEntry, write: "best-effort" | "required" = "best-effort"): void {
+		this.#persist(entry, write);
 		this.#emit(entry);
 		this.#wake(entry);
 	}
@@ -3011,8 +3282,11 @@ export class UnitTable {
 		}
 	}
 
-	#persist(entry: UnitEntry): void {
-		if (entry.externalConnection !== undefined || this.#units.get(entry.snapshot.id) !== entry) return;
+	#persist(entry: UnitEntry, write: "best-effort" | "required" = "best-effort"): void {
+		if (entry.externalConnection !== undefined || this.#units.get(entry.snapshot.id) !== entry) {
+			if (write === "required") throw new Error(`Unit ${entry.snapshot.key} is no longer registered`);
+			return;
+		}
 		const snapshot = entry.snapshot;
 		clearTimeout(entry.persistFailure?.timer);
 		try {
@@ -3049,6 +3323,7 @@ export class UnitTable {
 			entry.persistFailure = { failures, timer };
 			if (failures === 1)
 				logger.warn("Failed to persist daemon unit", { id: snapshot.id, error: errorMessage(error) });
+			if (write === "required") throw error;
 		}
 	}
 }

@@ -57,6 +57,17 @@ export function isAlive(pid: number): boolean {
 	}
 }
 
+/** `real`, with a start mark that cannot be read (`null`, as with the boot id unreadable). */
+export function marklessPin(real: Process): Process {
+	return new Proxy(real, {
+		get(target, key) {
+			if (key === "startMark") return null;
+			const value = Reflect.get(target, key, target);
+			return typeof value === "function" ? value.bind(target) : value;
+		},
+	});
+}
+
 /**
  * The daemon processes this process started, directly or through a process it started that still
  * runs. A daemon a client spawns is a child of the client's process: on Linux and macOS the client

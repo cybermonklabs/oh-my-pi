@@ -4,13 +4,12 @@
 import { describe, expect, it, spyOn } from "bun:test";
 import { Process } from "@oh-my-pi/pi-natives";
 import * as children from "../../src/daemon/children";
-import type { ManagedChild } from "../../src/daemon/module";
 import { probeDaemon } from "../../src/daemon/client";
 import { daemonDbPath } from "../../src/daemon/paths";
 import type { DaemonClient, UnitPolicy, UnitSnapshot } from "../../src/daemon/protocol";
 import { startDaemonFromEnvironment } from "../../src/daemon/server";
 import { DaemonStore, readStoredUnits, type StoredUnit } from "../../src/daemon/store";
-import { IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
+import { IsolatedDaemon, marklessPin, waitFor } from "../fixtures/daemon-harness";
 
 const NAME = "unpinnable";
 
@@ -61,13 +60,7 @@ function spyOnPin(pid: () => number | undefined) {
 		const real = realFromPid(candidate);
 		if (!real || !pinnable.markless) return real;
 		pinnable.failures++;
-		return new Proxy(real, {
-			get(target, key) {
-				if (key === "startMark") return null;
-				const value = Reflect.get(target, key, target);
-				return typeof value === "function" ? value.bind(target) : value;
-			},
-		});
+		return marklessPin(real);
 	});
 	return { pinnable, spy };
 }
@@ -207,9 +200,12 @@ describe("daemon with a detached service it cannot pin", () => {
 });
 
 /**
- * Starts a long-lived Bun service (detached or pipe) under a fresh daemon while every pin fails (as with
- * no descriptor left), so its record has no mark; then pins work again, and `body` runs with the
- * service's pid, its real mark, and a store-write switch. The service is stopped afterwards.
+ * Starts a long-lived Bun service (detached or pipe) under a fresh daemon while no start mark can be
+ * read, so its record has no mark: every pin fails (as with no descriptor left) for a detached
+ * service; a pipe service, which the daemon kills when it cannot pin it at spawn, is pinned without a
+ * readable mark. Then pins work again, and `body` runs with the service's pid, its real mark, and a
+ * store-write switch. While `failing.now`, every pin but the test's own fails. The service is stopped
+ * afterwards.
  */
 async function withMarklessDaemon(
 	detached: boolean,
@@ -223,15 +219,13 @@ async function withMarklessDaemon(
 ): Promise<void> {
 	const isolated = await IsolatedDaemon.create();
 	const previousTitle = process.title;
-	// Every pin fails while `failing.now` (as with no descriptor left) except the test's own.
 	const realFromPid = Process.fromPid.bind(Process);
-	const failing: { now: boolean; onFailure?: () => void } = { now: true };
+	const failing: { now: boolean; markless: boolean; onFailure?: () => void } = { now: true, markless: !detached };
 	const pinSpy = spyOn(Process, "fromPid").mockImplementation(candidate => {
-		if (failing.now && candidate !== process.pid) {
-			failing.onFailure?.();
-			return null;
-		}
-		return realFromPid(candidate);
+		if (!failing.now || candidate === process.pid) return realFromPid(candidate);
+		failing.onFailure?.();
+		const real = failing.markless ? realFromPid(candidate) : null;
+		return real && marklessPin(real);
 	});
 	const io = { writable: true };
 	const realSave = DaemonStore.prototype.saveUnit;
@@ -261,6 +255,7 @@ async function withMarklessDaemon(
 		if (pid === undefined) throw new Error("the service has no pid");
 		expect(started.unit.processStart).toBeUndefined();
 		failing.now = false;
+		failing.markless = false;
 		await body(active.client, pid, realFromPid(pid)?.startMark, io, failing);
 		// And the service stops through its pin.
 		const stopped = await active.client.request({ op: "stop", unit: NAME, timeoutMs: 2_000 });
@@ -394,10 +389,9 @@ async function withRecoveredOrphan(
 }
 
 /** The snapshot of a reaped recovered record. */
-const REAPED: { state: UnitSnapshot["state"]; pid: number | undefined; exitReason: string | undefined } = {
+const REAPED: { state: UnitSnapshot["state"]; pid: number | undefined } = {
 	state: "exited",
 	pid: undefined,
-	exitReason: "daemon exited",
 };
 
 describe("daemon with a non-detached service of a previous daemon it cannot pin", () => {
@@ -413,7 +407,7 @@ describe("daemon with a non-detached service of a previous daemon it cannot pin"
 				// Once a refresh pins it, it is killed through the pin, and the record is reaped.
 				daemon.pinnable.now = true;
 				const reaped = await waitForExit(daemon.client);
-				expect({ state: reaped.state, pid: reaped.pids.at(0), exitReason: reaped.exitReason }).toEqual(REAPED);
+				expect({ state: reaped.state, pid: reaped.pids.at(0) }).toEqual(REAPED);
 				await orphan.exited;
 				if (process.platform === "win32") expect(signalReaches(orphan.pid)).toBe(false);
 				else expect(orphan.signalCode).toBe("SIGTERM");
@@ -445,7 +439,7 @@ describe("daemon with a non-detached service of a previous daemon it cannot pin"
 				orphan.kill("SIGKILL");
 				await orphan.exited;
 				const reaped = await waitForExit(daemon.client);
-				expect({ state: reaped.state, pid: reaped.pids.at(0), exitReason: reaped.exitReason }).toEqual(REAPED);
+				expect({ state: reaped.state, pid: reaped.pids.at(0) }).toEqual(REAPED);
 			},
 		);
 	}, 20_000);
@@ -468,7 +462,7 @@ describe("daemon with a non-detached service of a previous daemon it cannot pin"
 					// no longer reach it.
 					outcomes.push({
 						pinnableAtRecovery,
-						record: { state: reaped.state, pid: reaped.pids[0], exitReason: reaped.exitReason },
+						record: { state: reaped.state, pid: reaped.pids[0] },
 						alive: signalReaches(orphan.pid),
 					});
 				},
@@ -508,9 +502,9 @@ it("recovers its own pipe child's missing mark while an exit wait is pending wit
 
 it("retries an unpinned stop after the previous unpinned launch exited and was restarted", async () => {
 	const realSpawn = children.spawnManagedChild;
-	let child: ManagedChild | undefined;
-	const spawnSpy = spyOn(children, "spawnManagedChild").mockImplementation(spec => {
-		child = realSpawn(spec);
+	let child: children.LaunchedChild | undefined;
+	const spawnSpy = spyOn(children, "spawnManagedChild").mockImplementation((spec, options) => {
+		child = realSpawn(spec, options);
 		return child;
 	});
 	try {
@@ -523,7 +517,10 @@ it("retries an unpinned stop after the previous unpinned launch exited and was r
 				expect(child.write("exit\n")).toBe(true);
 				expect((await waitForExit(client)).state).toBe("exited");
 
+				// The restart's spawn pins (an unpinned pipe spawn is killed); only its stop cannot pin.
+				failing.now = false;
 				const restarted = await client.request({ op: "restart", unit: NAME });
+				failing.now = true;
 				const nextPid = restarted.unit.pids[0];
 				if (nextPid === undefined) throw new Error("the restarted service has no pid");
 				expect(restarted.unit.generation).not.toBe(firstStop.unit.generation);
