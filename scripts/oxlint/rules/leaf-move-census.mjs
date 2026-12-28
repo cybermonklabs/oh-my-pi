@@ -1,0 +1,243 @@
+// omp/leaf-move-census: the census of the members that move a session's active leaf through its session manager.
+//
+// A leaf move gets no instance change: the owner rule reads the branch instead. An owner's report names the entry
+// its ask was made at, and `AgentSession.holdsEntry` drops an asker whose turn a move cut, when the report is bound
+// (`ownerBinding` in task/executor.ts) and when it is delivered (`sinkTakesJob`). Each mover is classified so a new
+// one is read against that check:
+//
+// - apply: the move can cut an asking prompt, and the check at bind and delivery covers it;
+// - keep: the move cannot cut an asking prompt, and why;
+// - delegates: the member moves no leaf itself and hands listed movers on (its `calls` still name them).
+//
+// A leaf move is a call, on a receiver named `…sessionManager` or `…manager`/`…Manager` (one named otherwise is
+// not seen), of one of LEAF_MOVES, or of `appendMessageToBranch` with `preserveActiveLeaf: false` (or options it
+// cannot read). In `AgentSession` (session/agent-session.ts) and `TurnRecovery` (session/turn-recovery.ts) each
+// member that makes one is in LEAF_MOVERS. Anywhere else in packages/coding-agent/src (outside session-manager.ts,
+// which implements the moves) a leaf move is reported: the commands, modes and controllers move the leaf through
+// AgentSession (`session.branch`, `navigateTree`, `fork`), a rolled-back move restores through the session
+// manager's own `rollbackMove`, and the bash runner appends to the branch a command started on without moving the
+// active leaf. A listed member that no longer moves the leaf, or a delegate that no longer makes a call it names,
+// is reported too.
+import {
+	calledName,
+	calleePath,
+	classMemberTracker,
+	keyName,
+	mergeVisitors,
+	receiverName,
+	unwrap,
+} from "../lib/class-members.mjs";
+import { repoPath } from "../repo-path.mjs";
+
+const SCOPE = "packages/coding-agent/src/";
+const MANAGER_FILE = "packages/coding-agent/src/session/session-manager.ts";
+const RULE_FILE = "scripts/oxlint/rules/leaf-move-census.mjs";
+
+/**
+ * The session manager's calls that move the active leaf, or rewrite which entries the branch holds:
+ * `branch`, `resetLeaf` and `branchWithSummary` set the leaf; `discardEntryDurably` branches past an entry;
+ * `restoreState` puts back a snapshot's leaf; `appendEntryCopies` re-adds entries a move left off the branch;
+ * `createBranchedSession` and `fork` go on in a copy in another file. (`appendMessageToBranch` is read apart: it
+ * moves the leaf only with `preserveActiveLeaf: false`.)
+ */
+const LEAF_MOVES = new Set([
+	"branch",
+	"resetLeaf",
+	"branchWithSummary",
+	"discardEntryDurably",
+	"restoreState",
+	"appendEntryCopies",
+	"createBranchedSession",
+	"fork",
+]);
+
+const NEVER_CUTS_AN_ASK = "it drops only the newest reply or tool batch of the current turn, and the prompt stays";
+
+/** Per class and file: each member that moves the active leaf, with its class and why. */
+const LEAF_MOVERS = {
+	AgentSession: {
+		file: "packages/coding-agent/src/session/agent-session.ts",
+		members: {
+			"#navigateTreeInScope": {
+				class: "apply",
+				why:
+					"/tree, and its extension, ACP and RPC callers through navigateTree; an `ask` re-answer lands inside " +
+					"the same turn, so it keeps that turn's asker",
+			},
+			"#applyRewind": {
+				class: "apply",
+				why:
+					"a rewind to the checkpoint or the root keeps an ask made in the checkpoint's own turn and cuts one " +
+					"from a later turn; copied sibling calls keep their asks through `copyOf`",
+			},
+			"#branchIntoNewSession": {
+				class: "keep",
+				why:
+					"branch and fork(entryId) go on in another session file with a new instance: the instance rule " +
+					"decides",
+			},
+			"#branchFromBtw": {
+				class: "keep",
+				why: "/btw branches at the current leaf into another session file with a new instance",
+			},
+			"#fork": {
+				class: "keep",
+				why: "a whole-session fork copies every entry, so each asking entry stays on the branch by id or `copyOf`",
+			},
+			"#persistRebuiltEvalStateContext": {
+				class: "keep",
+				why:
+					"moves only forward, to an eval-state snapshot that is a child of the current leaf " +
+					"(replaceMessagesFromSessionContext, restoreInterruptedTurn)",
+			},
+			"#holdConversation": {
+				class: "keep",
+				why: "rolls a failed or refused transition back to the leaf and conversation it started from",
+			},
+			"#createCommandContext": {
+				class: "delegates",
+				calls: ["this.branch", "this.navigateTree"],
+				why: "the extension command context's branch and navigateTree follow AgentSession.branch and navigateTree",
+			},
+			constructor: {
+				class: "delegates",
+				calls: [
+					"this.#recovery.discardAssistantTurn",
+					"this.#recovery.dropPersistedAssistantTurn",
+					"this.#recovery.dropPersistedAssistantTurnDurably",
+				],
+				why: "the agent's hosts into TurnRecovery follow its movers below",
+			},
+		},
+	},
+	TurnRecovery: {
+		file: "packages/coding-agent/src/session/turn-recovery.ts",
+		members: {
+			"#branchPastAssistantTurn": { class: "apply", why: NEVER_CUTS_AN_ASK },
+			"#discardAssistantTurn": { class: "apply", why: NEVER_CUTS_AN_ASK },
+			"#restoreFailedAssistantTurn": { class: "apply", why: NEVER_CUTS_AN_ASK },
+			"#dropRefusedTurn": { class: "apply", why: NEVER_CUTS_AN_ASK },
+			"#stripForToolReplay": { class: "apply", why: NEVER_CUTS_AN_ASK },
+			dropPersistedAssistantTurnDurably: { class: "apply", why: NEVER_CUTS_AN_ASK },
+			"#discardAcceptedTerminalEmptyStop": {
+				class: "apply",
+				why: "it can also remove the turn's custom prompt, but that turn made no tool call, so it holds no ask",
+			},
+		},
+	},
+};
+
+const MANAGER_RECEIVER = /(?:sessionManager|[mM]anager)$/;
+
+/** Whether an `appendMessageToBranch` call's options (its third argument) select the new entry as the leaf. */
+function selectsNewLeaf(call) {
+	const options = call.arguments[2];
+	if (options === undefined) return false;
+	const object = unwrap(options);
+	if (object?.type !== "ObjectExpression") return true;
+	let selects = false;
+	for (const property of object.properties) {
+		if (property.type !== "Property") {
+			selects = true;
+			continue;
+		}
+		if (keyName(property.key, property.computed) !== "preserveActiveLeaf") continue;
+		const value = unwrap(property.value);
+		selects = !(value?.type === "Literal" && value.value === true);
+	}
+	return selects;
+}
+
+/** The leaf move `call` makes through a session manager, by name; undefined when it makes none. */
+function leafMove(call) {
+	const name = calledName(call.callee);
+	if (name === undefined) return undefined;
+	if (!LEAF_MOVES.has(name) && !(name === "appendMessageToBranch" && selectsNewLeaf(call))) return undefined;
+	const receiver = receiverName(call.callee);
+	return receiver !== undefined && MANAGER_RECEIVER.test(receiver) ? name : undefined;
+}
+
+export default {
+	meta: {
+		type: "problem",
+		docs: {
+			description:
+				"Every member that moves a session's active leaf through its session manager is in the leaf-move " +
+				"census, classified apply, keep or delegates.",
+		},
+		messages: {
+			noClass:
+				"No class {{className}} in this file: omp/leaf-move-census cannot read its leaf moves. Point the " +
+				"rule at the class that holds them.",
+			unlisted:
+				"{{className}}.{{member}} moves the active leaf (`.{{move}}(` through the session manager) and is not " +
+				`in the leaf-move census. Add it to LEAF_MOVERS in ${RULE_FILE} as apply (the owner report's asker ` +
+				"check at bind and delivery covers the move) or keep (why the move cannot cut an asking prompt); " +
+				"delegates is only for a member that moves no leaf itself and hands listed movers on.",
+			delegateMoves:
+				"{{className}}.{{member}} is in the leaf-move census as delegates but moves the active leaf itself " +
+				`(\`.{{move}}(\`). Classify it apply or keep in ${RULE_FILE}.`,
+			staleMover:
+				"The leaf-move census lists {{className}}.{{member}}, which {{why}}. Update LEAF_MOVERS in " +
+				`${RULE_FILE}.`,
+			outside:
+				"`.{{move}}(` moves the active leaf through the session manager outside the AgentSession and " +
+				"TurnRecovery members the leaf-move census reads. Move the leaf through an AgentSession member, and " +
+				`add that member to LEAF_MOVERS in ${RULE_FILE} as apply or keep.`,
+		},
+		schema: [],
+	},
+	create(context) {
+		const file = repoPath(context);
+		if (!file.startsWith(SCOPE) || file === MANAGER_FILE) return {};
+		const classNames = Object.keys(LEAF_MOVERS).filter(className => LEAF_MOVERS[className].file === file);
+		const tracker = classMemberTracker(classNames);
+		return mergeVisitors(classNames.length > 0 ? tracker.visitors : {}, {
+			CallExpression(node) {
+				let member;
+				for (const className of classNames) member ??= tracker.current(className);
+				if (member) {
+					const path = calleePath(node.callee);
+					if (path !== undefined) (member.facts.paths ??= new Set()).add(path);
+				}
+				const move = leafMove(node);
+				if (move === undefined) return;
+				if (member) member.facts.move ??= { node, move };
+				else context.report({ node, messageId: "outside", data: { move } });
+			},
+			"Program:exit"() {
+				for (const className of classNames) {
+					if (!tracker.found(className)) {
+						context.report({ loc: { line: 1, column: 0 }, messageId: "noClass", data: { className } });
+						continue;
+					}
+					const listed = LEAF_MOVERS[className].members;
+					const records = tracker.members(className);
+					for (const record of records.values()) {
+						const found = record.facts.move;
+						if (!found) continue;
+						const entry = listed[record.key];
+						const data = { className, member: record.key, move: found.move };
+						if (!entry) context.report({ node: found.node, messageId: "unlisted", data });
+						else if (entry.class === "delegates") {
+							context.report({ node: found.node, messageId: "delegateMoves", data });
+						}
+					}
+					for (const [key, entry] of Object.entries(listed)) {
+						const record = records.get(key);
+						let why;
+						if (!record) why = "is no member of the class";
+						else if (entry.class !== "delegates" && !record.facts.move) why = "no longer moves the active leaf";
+						else if (entry.class === "delegates") {
+							const missing = entry.calls.filter(call => !record.facts.paths?.has(call));
+							if (missing.length > 0) why = `as a delegate no longer calls ${missing.join(", ")}`;
+						}
+						if (why === undefined) continue;
+						const at = record?.node.key ?? record?.node ?? tracker.classNode(className).id;
+						context.report({ node: at, messageId: "staleMover", data: { className, member: key, why } });
+					}
+				}
+			},
+		});
+	},
+};
