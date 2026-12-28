@@ -4,7 +4,8 @@
  * queue, so when one of them is the first use it must wait for the open, which
  * makes the tables, instead of running against a schema that is not there yet;
  * and on a server that refuses the connection, it must fail with the open's
- * refusal, worded as the refusal at start-up. Each case on a live server uses
+ * refusal, worded as the refusal at start-up: a blob's rejection is the store's
+ * own sentence, with that refusal as its cause. Each case on a live server uses
  * tables of its own name, so the open always finds none.
  */
 
@@ -148,7 +149,11 @@ describe("SqlSessionStorage resolved for first use on a MySQL server that refuse
 		sql.blobTier.store(hash, data, "image/png");
 		const error = await rejection(blobLanding(sql.blobTier).land([hash]));
 
-		expect(error.message).toContain(opening);
+		// The open's refusal holds the driver's words, so the store keeps it out of its own message and puts
+		// it in the rejection's cause.
+		expect(error.message).toContain(`session image ${hash} did not reach `);
+		expect(error.message).not.toContain(opening);
+		expect(error.cause instanceof Error ? error.cause.message : String(error.cause)).toContain(opening);
 		const failed = warn.mock.calls.filter(([message]) => message === BLOB_FAILED);
 		expect(failed.length).toBeGreaterThan(0);
 		for (const [, context] of failed) {
