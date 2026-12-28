@@ -16,6 +16,7 @@
 
 use std::{
 	io,
+	path::{Path, PathBuf},
 	process::{Child, Command},
 };
 
@@ -47,6 +48,23 @@ pub fn clear_local_git_env(cmd: &mut Command) {
 	for name in LOCAL_GIT_ENV {
 		cmd.env_remove(name);
 	}
+}
+
+/// `path` as Git reads it: without the `\\?\` prefix of a Windows canonical
+/// path (`\\?\C:\x` is `C:\x`, `\\?\UNC\host\share` is `\\host\share`),
+/// which Git for Windows does not open as a repository (`fatal: not a git
+/// repository`). Elsewhere `path` as it is.
+pub(crate) fn git_spelling(path: &Path) -> PathBuf {
+	#[cfg(windows)]
+	if let Some(text) = path.to_str() {
+		if let Some(share) = text.strip_prefix(r"\\?\UNC\") {
+			return PathBuf::from(format!(r"\\{share}"));
+		}
+		if let Some(rest) = text.strip_prefix(r"\\?\") {
+			return PathBuf::from(rest);
+		}
+	}
+	path.to_path_buf()
 }
 
 /// Spawn `cmd` so that its process dies with this one, however this one ends

@@ -56,7 +56,12 @@ impl IsolationBackend for RcopyBackend {
 	}
 
 	fn start(&self, lower: &Path, merged: &Path) -> IsoResult<()> {
-		let lower = tree::canonical_existing_dir(lower, "rcopy source", IsoError::other)?;
+		// Spelled without a Windows `\\?\` prefix: every git call below names it.
+		let lower = crate::git_process::git_spelling(&tree::canonical_existing_dir(
+			lower,
+			"rcopy source",
+			IsoError::other,
+		)?);
 		let merged = std::path::absolute(merged).unwrap_or_else(|_| merged.to_path_buf());
 		tree::prepare_destination(&merged, "rcopy", tree::remove_existing)?;
 		if is_git_worktree(&lower) {
@@ -334,13 +339,14 @@ fn run_git_spawned(
 	stdin: Option<Arc<Vec<u8>>>,
 	spawn: fn(&mut Command) -> io::Result<Child>,
 ) -> IsoResult<Output> {
+	let repo = crate::git_process::git_spelling(repo);
 	let mut git_dir = OsString::from("--git-dir=");
 	git_dir.push(repo.join(".git"));
 	let mut work_tree = OsString::from("--work-tree=");
-	work_tree.push(repo);
+	work_tree.push(&repo);
 	let mut named = vec![git_dir, work_tree];
 	named.extend(args.iter().map(|arg| arg.as_ref().to_owned()));
-	run_program(Path::new("git"), repo, &named, stdin, GIT_LIMITS, spawn)
+	run_program(Path::new("git"), &repo, &named, stdin, GIT_LIMITS, spawn)
 }
 
 /// Run `<program> -C <cwd> <args>` (git, or a stand-in for it), feeding
