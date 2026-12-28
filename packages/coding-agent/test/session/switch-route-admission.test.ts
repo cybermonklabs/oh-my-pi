@@ -7,12 +7,15 @@
  * its routes from the moment the switch holds its transcript and reach the registry every session shares only at the
  * commit. A run's route hook reads the history its fit checks need. A switch that rolls back, and a rebuild of the
  * context while a switch adopts its model, leave no stale record of which model the installed context was read for.
+ * Every selection is one commit: an older selection that resumes after a newer one writes no model, record, role
+ * setting or effort over it, and a switch's own model and effort yield to a selection made while it runs, whose record
+ * goes to the journal the session holds once the switch settles.
  * The newest compaction is OpenAI-native: gpt-5.4 replays it, claude-sonnet-4-5 reads the older one, before the cut.
  */
 import { expect, it, spyOn } from "bun:test";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { canReplayRemoteCompaction } from "@oh-my-pi/pi-agent-core/compaction";
-import type { Model } from "@oh-my-pi/pi-ai";
+import { Effort, type Model } from "@oh-my-pi/pi-ai";
 import { assertModelCallAllowed, runInModelCallScope } from "@oh-my-pi/pi-ai/model-call-guard";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -111,6 +114,8 @@ interface Row {
 	plain?: true;
 	/** Side requests (side turns, summaries) reach a test transport that records each model here and fails. */
 	sideSends?: string[];
+	/** The effort the target records last. */
+	thinking?: Effort;
 }
 
 interface Case {
@@ -140,6 +145,7 @@ async function withSwitch(dir: TempDir, row: Row, run: (data: Case) => Promise<v
 			suppressBreadcrumb: true,
 		});
 		writer.appendModelChange(row.saved);
+		if (row.thinking) writer.appendThinkingLevelChange(row.thinking, row.thinking);
 		if (row.cooled)
 			writer.appendCustomEntry("model-cooldown", { route: row.cooled, untilMs: until, cause: "fixture" });
 		await writer.close();
@@ -250,11 +256,11 @@ function coolGptAtRead(
 ): { cooled: () => boolean; reads: () => number; restore: () => void } {
 	const suppression = registry.selectorSuppression.bind(registry);
 	let reads = 0;
-	const spy = spyOn(registry, "selectorSuppression").mockImplementation((selector, records) => {
-		if (armed() && selector.startsWith(gpt) && new Error().stack?.includes("likelyRoute") && ++reads === at) {
+	const spy = spyOn(registry, "selectorSuppression").mockImplementation((...args) => {
+		if (armed() && args[0].startsWith(gpt) && new Error().stack?.includes("likelyRoute") && ++reads === at) {
 			queueMicrotask(() => registry.suppressSelector(gpt, until, "a sibling's cooldown"));
 		}
-		return suppression(selector, records);
+		return suppression(...args);
 	});
 	return { cooled: () => reads >= at, reads: () => reads, restore: () => spy.mockRestore() };
 }
@@ -768,7 +774,7 @@ it("a switch whose model adoption fails leaves the next selection comparing with
 		const suppression = registry.selectorSuppression.bind(registry);
 		let failed = false;
 		// The adoption's pick of the route fails once the switch installed the target's context.
-		const failing = spyOn(registry, "selectorSuppression").mockImplementation((selector, records) => {
+		const failing = spyOn(registry, "selectorSuppression").mockImplementation((...args) => {
 			if (
 				!failed &&
 				JSON.stringify(live.agent.state.messages).includes(PLAIN_TEXT) &&
@@ -777,7 +783,7 @@ it("a switch whose model adoption fails leaves the next selection comparing with
 				failed = true;
 				throw new Error("the adoption's route pick failed");
 			}
-			return suppression(selector, records);
+			return suppression(...args);
 		});
 		try {
 			await expect(live.switchSession(target)).rejects.toThrow("the adoption's route pick failed");
@@ -834,3 +840,407 @@ it("a rebuild of the context while a switch adopts its model is compared as the 
 		}
 	});
 }, 180_000);
+
+// The cooldown lands in a microtask queued at the Nth read of gpt-5.4's cooldown by a likely-route pick once counting
+// starts (for the adoption, once the target's context is installed; for the selection, from its start), N = 1..6. A
+// pass: the switch or selection succeeds, and the context in the agent is the serving route's (the older summary
+// exactly when claude-sonnet-4-5 serves).
+function coolGptAtNthRead(
+	registry: ModelRegistry,
+	until: number,
+	counting: () => boolean,
+	n: number,
+): { cooled: () => boolean; restore: () => void } {
+	const suppression = registry.selectorSuppression.bind(registry);
+	let seen = 0;
+	let cooled = false;
+	const spy = spyOn(registry, "selectorSuppression").mockImplementation((...args) => {
+		if (counting() && !cooled && args[0].startsWith(gpt) && new Error().stack?.includes("likelyRoute")) {
+			seen++;
+			if (seen === n) {
+				cooled = true;
+				queueMicrotask(() => registry.suppressSelector(gpt, until, "a sibling's cooldown"));
+			}
+		}
+		return suppression(...args);
+	});
+	return { cooled: () => cooled, restore: () => spy.mockRestore() };
+}
+
+/** Whether the serving route is served with its own context: the older summary exactly when claude-sonnet-4-5 serves. */
+function servedWithItsContext(live: AgentSession): boolean {
+	const { model, olderSummary } = servingState(live);
+	return (model === CLAUDE.id && olderSummary) || (model === GPT.id && !olderSummary);
+}
+
+// If this regresses, a cooldown that lands after the last history check of an adoption or a selection makes it serve a
+// route whose history nobody read, or a route over another route's context.
+for (const n of [1, 2, 3, 4, 5, 6] as const) {
+	it(`a switch's adoption serves its route with its context: cooldown at the target's read ${n}`, async () => {
+		using dir = TempDir.createSync("@switch-route-admission-nth-adopt-");
+		await withSwitch(dir, { saved: gpt, chain: true }, async ({ file, live, registry, until }) => {
+			const during = coolGptAtNthRead(registry, until, () => holdsTarget(live), n);
+			try {
+				const switched = await live.switchSession(file).catch((error: unknown) => String(error));
+				expect({ switched, served: servedWithItsContext(live) }).toEqual({ switched: true, served: true });
+			} finally {
+				during.restore();
+			}
+		});
+	}, 180_000);
+
+	it(`a selection serves its route with its context: cooldown at its read ${n}`, async () => {
+		using dir = TempDir.createSync("@switch-route-admission-nth-select-");
+		await withSwitch(dir, { saved: gpt, chain: true, departing: GPT }, async ({ file, live, registry, until }) => {
+			expect(await live.switchSession(file)).toBe(true);
+			expect(live.sessionManager.isHistoryLoaded()).toBe(false);
+			let counting = true;
+			const during = coolGptAtNthRead(registry, until, () => counting, n);
+			try {
+				const outcome = await live.setModel(GPT).catch((error: unknown) => String(error));
+				counting = false;
+				expect({ outcome, served: servedWithItsContext(live) }).toEqual({
+					outcome: { switched: true },
+					served: true,
+				});
+			} finally {
+				during.restore();
+			}
+		});
+	}, 180_000);
+}
+
+/** Holds the first call of `SessionMaintenance#renderArchiveForModel` from now: a selection reaches it once published. */
+function holdArchiveView(): { entered: Promise<void>; release: () => void; restore: () => void } {
+	const render = SessionMaintenance.prototype.renderArchiveForModel;
+	const point = gate();
+	let armed = true;
+	const spy = spyOn(SessionMaintenance.prototype, "renderArchiveForModel").mockImplementation(
+		async function (this: SessionMaintenance, activeMessages, isCurrent) {
+			if (armed) {
+				armed = false;
+				await point.pause();
+			}
+			return render.call(this, activeMessages, isCurrent);
+		},
+	);
+	return { entered: point.entered, release: point.release, restore: () => spy.mockRestore() };
+}
+
+/**
+ * What the session holds of its selection: the requested model, the model the target records last, the effort, and
+ * whether the saved default role names claude-sonnet-4-5.
+ */
+async function selectionState(file: string, dir: TempDir, live: AgentSession) {
+	return {
+		live: live.requestedModel?.id,
+		saved: await savedModel(file, dir, live),
+		effort: live.configuredThinkingLevel(),
+		claudeIsDefault: live.settings.getModelRole("default")?.startsWith(claude) === true,
+	};
+}
+
+/** The newer selection of each row below: claude-sonnet-4-5 saved as the default, then `low` effort. */
+async function selectNewer(live: AgentSession): Promise<void> {
+	expect(await live.setModel(CLAUDE, "default", { persist: true })).toEqual({ switched: true });
+	live.setThinkingLevel(Effort.Low);
+}
+
+const NEWER = { live: CLAUDE.id, saved: claude, effort: Effort.Low, claudeIsDefault: true };
+
+/** Each source of a selection, paused once it published, and the older choice it makes. */
+const PUBLISHED_SOURCES: Array<[string, (live: AgentSession) => Promise<unknown>]> = [
+	["a person's saved choice", live => live.setModel(GPT, "default", { persist: true })],
+	["the scoped cycle", live => live.cycleModel()],
+	[
+		"a role choice or plan approval",
+		live =>
+			live.applyRoleModel({ role: "plan", model: OPUS, thinkingLevel: Effort.High, explicitThinkingLevel: true }),
+	],
+	["a temporary choice (a plan transition, a prewalk)", live => live.setModelTemporary(OPUS, Effort.High)],
+];
+
+// If this regresses, an older selection writes its role setting, its effort or its record after a newer selection
+// published: the selection's writes are not one step with its model.
+for (const [source, older] of PUBLISHED_SOURCES) {
+	it(`an older selection by ${source} that resumes after a newer one writes nothing over it`, async () => {
+		using dir = TempDir.createSync("@switch-route-admission-older-published-");
+		await withSwitch(dir, { plain: true, saved: gpt }, async ({ file, live }) => {
+			expect(await live.switchSession(file)).toBe(true);
+			live.setScopedModels([{ model: GPT }, { model: OPUS, thinkingLevel: Effort.High }]);
+			live.setThinkingLevel(Effort.Low);
+			const hold = holdArchiveView();
+			const selecting = older(live);
+			try {
+				await reached(hold.entered, selecting, "the older selection's view rebuild");
+				await selectNewer(live);
+				hold.release();
+				await selecting;
+				expect(await selectionState(file, dir, live)).toEqual(NEWER);
+			} finally {
+				hold.release();
+				await selecting.catch(() => {});
+				hold.restore();
+			}
+		});
+	}, 45_000);
+}
+
+// If this regresses, a cycle decided from the model or roles current before a newer selection published still publishes
+// when it resumes: it did not capture the revision with what it read.
+for (const source of ["the available cycle", "the role cycle"] as const) {
+	it(`an older selection by ${source}, paused before it publishes, yields to a newer one`, async () => {
+		using dir = TempDir.createSync("@switch-route-admission-older-unpublished-");
+		await withSwitch(dir, { plain: true, saved: gpt }, async ({ file, live, registry }) => {
+			expect(await live.switchSession(file)).toBe(true);
+			live.setScopedModels([]);
+			live.settings.setModelRole("plan", opus);
+			live.setThinkingLevel(Effort.Low);
+			const point = gate();
+			let armed = true;
+			const getApiKey = registry.getApiKey.bind(registry);
+			const metadata = registry.refreshSelectedModelMetadata.bind(registry);
+			const hold =
+				source === "the available cycle"
+					? spyOn(registry, "getApiKey").mockImplementation(async (...args) => {
+							if (armed) {
+								armed = false;
+								await point.pause();
+							}
+							return getApiKey(...args);
+						})
+					: spyOn(registry, "refreshSelectedModelMetadata").mockImplementation(async model => {
+							if (armed && model.id === OPUS.id) {
+								armed = false;
+								await point.pause();
+							}
+							return metadata(model);
+						});
+			const selecting =
+				source === "the available cycle" ? live.cycleModel() : live.cycleRoleModels(["default", "plan"]);
+			try {
+				await reached(point.entered, selecting, "the cycle's await");
+				await selectNewer(live);
+				point.release();
+				expect(await selecting).toBeUndefined();
+				expect(await selectionState(file, dir, live)).toEqual(NEWER);
+			} finally {
+				point.release();
+				await selecting.catch(() => {});
+				hold.mockRestore();
+			}
+		});
+	}, 45_000);
+}
+
+// If this regresses, a guarded selection (a preparation's undo) that turns stale while it reads metadata or history
+// still publishes over the newer selection.
+for (const stage of ["metadata", "history"] as const) {
+	it(`a guarded selection that turns stale during its ${stage} read writes nothing`, async () => {
+		using dir = TempDir.createSync("@switch-route-admission-guarded-");
+		await withSwitch(dir, { saved: gpt, departing: GPT }, async ({ file, live, registry }) => {
+			expect(await live.switchSession(file)).toBe(true);
+			expect(live.sessionManager.isHistoryLoaded()).toBe(false);
+			let current = true;
+			const point = gate();
+			let armed = true;
+			const metadata = registry.refreshSelectedModelMetadata.bind(registry);
+			const manager = live.sessionManager;
+			const withHistory = manager.withHistory.bind(manager);
+			const hold =
+				stage === "metadata"
+					? spyOn(registry, "refreshSelectedModelMetadata").mockImplementation(async model => {
+							const value = await metadata(model);
+							if (armed) {
+								armed = false;
+								await point.pause();
+							}
+							return value;
+						})
+					: spyOn(manager, "withHistory").mockImplementation((async (read: () => unknown) => {
+							const value = await withHistory(read);
+							if (armed) {
+								armed = false;
+								await point.pause();
+							}
+							return value;
+						}) as never);
+			const older = live.setModel(CLAUDE, "default", { isCurrent: () => current });
+			try {
+				await reached(point.entered, older, `the ${stage} read`);
+				current = false;
+				expect(await live.setModel(OPUS)).toEqual({ switched: true });
+				point.release();
+				expect({
+					outcome: await older,
+					live: live.requestedModel?.id,
+					saved: await savedModel(file, dir, live),
+				}).toEqual({ outcome: { switched: false }, live: OPUS.id, saved: opus });
+			} finally {
+				point.release();
+				await older.catch(() => {});
+				hold.mockRestore();
+			}
+		});
+	}, 45_000);
+}
+
+// If this regresses, a switch reads the revision after the await that read the target's selectors, so a selection that
+// published while that read awaited counts as older, and the switch adopts the target's model over it.
+it("a switch captures the selection revision in the same step as the target's selectors", async () => {
+	using dir = TempDir.createSync("@switch-route-admission-revision-read-");
+	await withSwitch(dir, { plain: true, saved: gpt }, async ({ file, live, registry }) => {
+		const manager = live.sessionManager;
+		const read = manager.getSessionModels.bind(manager);
+		const refresh = registry.refreshSelectedModelMetadata.bind(registry);
+		const metadata = Promise.withResolvers<Model>();
+		const entered = Promise.withResolvers<void>();
+		const holdMetadata = spyOn(registry, "refreshSelectedModelMetadata").mockImplementation(model => {
+			if (model.id !== CLAUDE.id) return refresh(model);
+			entered.resolve();
+			return metadata.promise;
+		});
+		let observed = false;
+		const targetRead = spyOn(manager, "getSessionModels").mockImplementation(() => {
+			const models = read();
+			if (!observed && manager.getSessionFile() === file && models.default === gpt) {
+				observed = true;
+				metadata.resolve(CLAUDE);
+			}
+			return models;
+		});
+		const selecting = live.setModel(CLAUDE);
+		try {
+			await reached(entered.promise, selecting, "the selection's metadata read");
+			expect(await live.switchSession(file)).toBe(true);
+			expect(await selecting).toEqual({ switched: true });
+			expect(observed).toBe(true);
+			expect({ live: live.requestedModel?.id, saved: await savedModel(file, dir, live) }).toEqual({
+				live: CLAUDE.id,
+				saved: claude,
+			});
+		} finally {
+			metadata.resolve(CLAUDE);
+			await selecting.catch(() => {});
+			targetRead.mockRestore();
+			holdMetadata.mockRestore();
+		}
+	});
+}, 45_000);
+
+// If this regresses, the switch adopts its target's model over a selection that published after the switch began
+// and before it read the target's selectors, while that selection's record lands in the target's journal after it.
+it("a switch yields to a selection that publishes before it reads the target's selectors", async () => {
+	using dir = TempDir.createSync("@switch-route-admission-before-read-");
+	await withSwitch(dir, { plain: true, saved: gpt }, async ({ file, live }) => {
+		const manager = live.sessionManager;
+		const admit = manager.admitHistory.bind(manager);
+		let selecting: Promise<unknown> | undefined;
+		const hold = holdArchiveView();
+		const admitTarget = spyOn(manager, "admitHistory").mockImplementation(async () => {
+			await admit();
+			if (!selecting && manager.getSessionFile() === file) {
+				// Published once the switch holds the target and before it reads the target's selectors.
+				const selection = live.setModel(OPUS);
+				selecting = selection;
+				await reached(hold.entered, selection, "the selection's view rebuild");
+			}
+		});
+		try {
+			expect(await live.switchSession(file)).toBe(true);
+			expect(selecting).toBeDefined();
+			hold.release();
+			await selecting;
+			expect({ live: live.requestedModel?.id, saved: await savedModel(file, dir, live) }).toEqual({
+				live: OPUS.id,
+				saved: opus,
+			});
+		} finally {
+			hold.release();
+			await selecting?.catch(() => {});
+			hold.restore();
+			admitTarget.mockRestore();
+		}
+	});
+}, 45_000);
+
+// If this regresses, the switch restores the effort its target records over an effort chosen while it ran.
+it("a switch keeps an effort chosen while it runs over the effort its target records", async () => {
+	using dir = TempDir.createSync("@switch-route-admission-switch-effort-");
+	await withSwitch(dir, { plain: true, saved: gpt, thinking: Effort.High }, async ({ file, departingFile, live }) => {
+		// The control: with no choice made while it runs, the switch restores the target's `high`.
+		expect(await live.switchSession(file)).toBe(true);
+		expect(live.configuredThinkingLevel()).toBe(Effort.High);
+		expect(await live.switchSession(departingFile)).toBe(true);
+		const manager = live.sessionManager;
+		const read = manager.getSessionModels.bind(manager);
+		let chosen = false;
+		const targetRead = spyOn(manager, "getSessionModels").mockImplementation(() => {
+			if (!chosen && manager.getSessionFile() === file) {
+				chosen = true;
+				live.setThinkingLevel(Effort.Low);
+			}
+			return read();
+		});
+		try {
+			expect(await live.switchSession(file)).toBe(true);
+			expect(chosen).toBe(true);
+			expect({ live: live.requestedModel?.id, effort: live.configuredThinkingLevel() }).toEqual({
+				live: GPT.id,
+				effort: Effort.Low,
+			});
+		} finally {
+			targetRead.mockRestore();
+		}
+	});
+}, 45_000);
+
+// If this regresses, a selection that publishes while a switch runs writes its record into the target's journal before
+// the switch commits, so a switch that rolls back changes that journal; or the rollback drops the selection.
+it("a selection made while a switch runs records into the journal the session stays on when the switch rolls back", async () => {
+	using dir = TempDir.createSync("@switch-route-admission-window-");
+	await withSwitch(dir, { plain: true, saved: "openai/no-such-model" }, async ({ file, departingFile, live }) => {
+		const before = await Bun.file(file).text();
+		// The control: the switch rolls back (the target's model cannot be restored) and leaves the target as it was.
+		await expect(live.switchSession(file)).rejects.toThrow("Could not restore model");
+		expect(await Bun.file(file).text()).toBe(before);
+		expect(live.requestedModel?.id).toBe(CLAUDE.id);
+		const manager = live.sessionManager;
+		const read = manager.getSessionModels.bind(manager);
+		const withHistory = manager.withHistory.bind(manager);
+		let selectorsRead = false;
+		let selecting: Promise<unknown> | undefined;
+		const hold = holdArchiveView();
+		const targetRead = spyOn(manager, "getSessionModels").mockImplementation(() => {
+			if (manager.getSessionFile() === file) selectorsRead = true;
+			return read();
+		});
+		const afterRead = spyOn(manager, "withHistory").mockImplementation((async (readHistory: () => unknown) => {
+			const value = await withHistory(readHistory);
+			if (selectorsRead && !selecting) {
+				// Published while the switch holds the target: the selection reaches its view rebuild.
+				const selection = live.setModel(OPUS);
+				selecting = selection;
+				await reached(hold.entered, selection, "the selection's view rebuild");
+			}
+			return value;
+		}) as never);
+		try {
+			await expect(live.switchSession(file)).rejects.toThrow("Could not restore model");
+			expect(selecting).toBeDefined();
+			hold.release();
+			await selecting;
+			expect({
+				target: (await Bun.file(file).text()) === before,
+				live: live.requestedModel?.id,
+				stayedOn: await savedModel(departingFile, dir, live),
+			}).toEqual({ target: true, live: OPUS.id, stayedOn: opus });
+		} finally {
+			hold.release();
+			await selecting?.catch(() => {});
+			hold.restore();
+			afterRead.mockRestore();
+			targetRead.mockRestore();
+		}
+	});
+}, 45_000);

@@ -67,8 +67,12 @@ export function createSetupHost(ctx: InteractiveModeContext): SetupHost {
 		refreshModels: () => ctx.session.modelRegistry.refresh("online-if-uncached"),
 		selectModel: async (model, selector) => {
 			const projectScope = cfgModelRoleStorage.get(ctx.settings) === "project";
-			await ctx.session.setModel(model, "default", { selector, persist: !projectScope });
-			if (projectScope) ctx.settings.setProjectModelRole("default", selector);
+			// The project role belongs to this selection: it is written in the step that publishes it.
+			await ctx.session.setModel(model, "default", {
+				selector,
+				persist: !projectScope,
+				publish: projectScope ? () => ctx.settings.setProjectModelRole("default", selector) : undefined,
+			});
 			await ctx.settings.flush();
 		},
 		refreshProvider: async provider => {

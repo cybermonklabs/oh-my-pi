@@ -29,7 +29,6 @@ import { classifyDifficulty } from "../auto-thinking/classifier";
 import type { ModelRegistry } from "../config/model-registry";
 import {
 	filterAvailableModelsByEnabledPatterns,
-	formatModelStringWithRouting,
 	getModelMatchPreferences,
 	type ResolvedModelRoleValue,
 	resolveModelRoleValue,
@@ -178,6 +177,15 @@ export interface ThinkingStateSnapshot {
 	autoBaseLevelReleased: boolean;
 }
 
+/** The whole thinking state a switch or a withdrawal restores ({@link ModelControls.captureThinkingSnapshot}). */
+export interface ThinkingSnapshot {
+	level: ThinkingLevel | undefined;
+	auto: boolean;
+	resolved: Effort | undefined;
+	baseLevel: Effort | undefined;
+	baseLevelReleased: boolean;
+}
+
 /** Capabilities borrowed from the owning AgentSession. */
 export interface ModelControlsHost {
 	agent: Agent;
@@ -200,17 +208,20 @@ export interface ModelControlsHost {
 	 * step that main requests wait for: one sent between the two would go out on the new model with the old prompt.
 	 */
 	trackModelSwitch<T>(modelSwitch: () => Promise<T>): Promise<T>;
+	/** The revision of the latest published model selection: each publish moves it. */
+	selectionRevision(): number;
 	/**
-	 * Writes the requested model and serves it. `record` writes the choice to the transcript in the step that publishes
-	 * it, and only when the choice is made: a choice that publishes later records later.
+	 * The session's one commit of a model selection ({@link ModelSelectionCommit}). It reads the history the served
+	 * route and the installed context need first. Then, in one synchronous step, it checks that the selection is still
+	 * current and writes the requested model, the route that serves it, and everything `commit.publish` writes. It
+	 * returns the selection's revision, or undefined when the selection was no longer current and wrote nothing.
 	 */
-	setModelWithProviderSessionReset(
-		model: Model,
-		selection?: "explicit" | "automatic",
-		onModelSelected?: () => void,
-		isCurrent?: () => boolean,
-		record?: () => void,
-	): Promise<void>;
+	commitModelSelection(commit: ModelSelectionCommit): Promise<number | undefined>;
+	/**
+	 * Writes a selection's transcript record. While a switch holds another transcript, the record waits until the
+	 * switch settles and goes to the journal the session holds then.
+	 */
+	recordSelection(write: () => void, kind: "model" | "effort"): void;
 	/**
 	 * Applies the session's effort to the agent at the effort the serving route runs at under it (the requested
 	 * model's route at `level`, a fallback route at its chain entry's effort, else `level` fitted to it).
@@ -221,6 +232,35 @@ export interface ModelControlsHost {
 	emit(event: AgentSessionEvent): void;
 	emitSessionEvent(event: AgentSessionEvent): Promise<void>;
 	emitNotice(level: "info" | "warning" | "error", message: string, source?: string): void;
+}
+
+/**
+ * One model selection, as {@link ModelControlsHost.commitModelSelection} publishes it. Everything the selection writes
+ * (the requested model, its route, its transcript record, the role setting and global default it persists, its effort)
+ * is written in one synchronous step, and only while the selection is still current. So an older selection never
+ * writes over a newer one, whatever each awaits.
+ */
+export interface ModelSelectionCommit {
+	model: Model;
+	/** A person's or an extension's choice ends a prewalk handoff; an automatic one (prewalk, recovery) does not. */
+	selection?: "explicit" | "automatic";
+	/**
+	 * The selection revision ({@link ModelControlsHost.selectionRevision}) read in the same step as what the selection
+	 * was decided from: the model a cycle steps from, the roles a role cycle reads, the target selectors a switch reads,
+	 * the moment an automatic choice was made. The commit publishes only while no other selection has published since.
+	 * Undefined for a choice decided from nothing the session holds (a model that a person or an extension names): it
+	 * is current until it publishes, and the later publish is the later choice.
+	 */
+	basis?: number;
+	/** The caller's own currency, asked after every await and again in the publish step. */
+	isCurrent?: () => boolean;
+	/** Runs once the requested model is written, before any `model_changed` subscriber hears of it. */
+	onModelSelected?: () => void;
+	/**
+	 * The rest of the selection, written in the publish step after the model: its transcript record (through
+	 * {@link ModelControlsHost.recordSelection}), the role setting and global default it persists, and its effort.
+	 */
+	publish?: () => void;
 }
 
 /** An input's effort, selected against the model and effort selection current at preparation. */
@@ -361,13 +401,7 @@ export class ModelControls {
 	}
 
 	/** Captures an exact thinking snapshot before a session switch so rollback restores it whole. */
-	captureThinkingSnapshot(): {
-		level: ThinkingLevel | undefined;
-		auto: boolean;
-		resolved: Effort | undefined;
-		baseLevel: Effort | undefined;
-		baseLevelReleased: boolean;
-	} {
+	captureThinkingSnapshot(): ThinkingSnapshot {
 		return {
 			level: this.#thinkingLevel,
 			auto: this.#autoThinking,
@@ -378,13 +412,7 @@ export class ModelControls {
 	}
 
 	/** Restores an exact thinking snapshot after a failed session switch. */
-	restoreThinkingSnapshot(snapshot: {
-		level: ThinkingLevel | undefined;
-		auto: boolean;
-		resolved: Effort | undefined;
-		baseLevel: Effort | undefined;
-		baseLevelReleased: boolean;
-	}): void {
+	restoreThinkingSnapshot(snapshot: ThinkingSnapshot): void {
 		this.#thinkingSelection++;
 		this.#thinkingLevel = snapshot.level;
 		this.#autoThinking = snapshot.auto;
@@ -411,8 +439,11 @@ export class ModelControls {
 	}
 
 	/**
-	 * `isCurrent`, when given, is asked right after the model's metadata loads: a `false` answer writes nothing and
-	 * returns `{ switched: false }`.
+	 * Selects `model` for `role` through the session's one commit ({@link ModelControlsHost.commitModelSelection}). The
+	 * transcript record, the role setting `persist` writes, the model's effort, and the caller's own `effort` and
+	 * `publish` are written in the step that publishes the model, and only while the selection is current. `basis` is
+	 * the selection revision the caller decided at (a role cycle's read). `isCurrent` is asked after every await.
+	 * Returns `{ switched: false }` when the selection was no longer current and wrote nothing.
 	 */
 	async setModel(
 		model: Model,
@@ -422,6 +453,13 @@ export class ModelControls {
 			thinkingLevel?: ThinkingLevel;
 			persist?: boolean;
 			isCurrent?: () => boolean;
+			basis?: number;
+			/** The effort the caller chooses with the model, applied after the model's own. */
+			effort?: ConfiguredThinkingLevel;
+			/** Whether `effort` also becomes the global default effort. */
+			persistEffort?: boolean;
+			/** The caller's own writes that belong to this selection, such as a project role setting. */
+			publish?: () => void;
 		},
 	): Promise<{ switched: boolean }> {
 		const previousEditMode = this.#host.resolveActiveEditMode();
@@ -433,34 +471,58 @@ export class ModelControls {
 		if (options?.isCurrent?.() === false) return { switched: false };
 
 		// A person's choice writes the requested model; it clears no cooldown, which other sessions share.
-		await this.#host.trackModelSwitch(async () => {
-			// The route the requests went to (the agent's model), not the requested model `#model` names.
-			const previousModel = this.#host.agent.state.model;
-			// Recorded in the step that publishes it: an older choice still awaiting records nothing after this one.
-			await this.#host.setModelWithProviderSessionReset(targetModel, undefined, undefined, undefined, () =>
-				this.#host.sessionManager.appendModelChange(`${targetModel.provider}/${targetModel.id}`, role),
-			);
-			if (options?.persist) {
-				this.#host.settings.setModelRole(
-					role,
-					formatRoleModelValue(
-						this.#host.settings,
-						this.#host.modelRegistry,
-						role,
-						targetModel,
-						options.selector,
-						options.thinkingLevel,
-					),
-				);
-			}
-			this.#host.settings.getStorage()?.recordModelUsage(`${targetModel.provider}/${targetModel.id}`);
+		const switched = await this.#host.trackModelSwitch(() =>
+			this.#commitAndSync(previousEditMode, {
+				model: targetModel,
+				basis: options?.basis,
+				isCurrent: options?.isCurrent,
+				publish: () => {
+					this.#recordModel(targetModel, role);
+					if (options?.persist) {
+						this.#host.settings.setModelRole(
+							role,
+							formatRoleModelValue(
+								this.#host.settings,
+								this.#host.modelRegistry,
+								role,
+								targetModel,
+								options.selector,
+								options.thinkingLevel,
+							),
+						);
+					}
+					this.#host.settings.getStorage()?.recordModelUsage(`${targetModel.provider}/${targetModel.id}`);
+					// Re-apply thinking for the newly selected model. Prefer the model's
+					// configured defaultLevel; otherwise preserve the current level (or auto).
+					this.#reapplyThinkingLevel(targetModel.thinking?.defaultLevel);
+					if (options?.effort !== undefined) this.setThinkingLevel(options.effort, options.persistEffort);
+					options?.publish?.();
+				},
+			}),
+		);
+		return { switched };
+	}
 
-			// Re-apply thinking for the newly selected model. Prefer the model's
-			// configured defaultLevel; otherwise preserve the current level (or auto).
-			this.#reapplyThinkingLevel(targetModel.thinking?.defaultLevel);
-			await this.#host.syncAfterModelChange(previousEditMode, previousModel);
-		});
-		return { switched: true };
+	/**
+	 * Commits `commit`. While it stays the latest selection, this then rebuilds the model-dependent view from the route
+	 * that the requests went to before it. Returns true when the selection was made.
+	 */
+	async #commitAndSync(previousEditMode: EditModeSetting, commit: ModelSelectionCommit): Promise<boolean> {
+		// The route the requests went to (the agent's model), not the requested model `#model` names.
+		const previousModel = this.#host.agent.state.model;
+		const revision = await this.#host.commitModelSelection(commit);
+		if (revision === undefined) return false;
+		const latest = () => this.#host.selectionRevision() === revision && commit.isCurrent?.() !== false;
+		if (latest()) await this.#host.syncAfterModelChange(previousEditMode, previousModel, { isCurrent: latest });
+		return true;
+	}
+
+	/** The transcript record of a model selection, written with it ({@link ModelControlsHost.recordSelection}). */
+	#recordModel(model: Model, role?: string): void {
+		this.#host.recordSelection(
+			() => this.#host.sessionManager.appendModelChange(`${model.provider}/${model.id}`, role),
+			"model",
+		);
 	}
 
 	/**
@@ -476,9 +538,18 @@ export class ModelControls {
 		options?: { ephemeral?: boolean; prewalk?: boolean },
 		selection: "explicit" | "automatic" = "explicit",
 	): Promise<void> {
+		// An automatic choice (prewalk, a recovery, a context promotion) is decided now: it yields to a selection that
+		// publishes before it does.
+		const basis = selection === "automatic" ? this.#host.selectionRevision() : undefined;
 		const previousEditMode = this.#host.resolveActiveEditMode();
 		const targetModel = await this.prepareTemporaryModel(model);
-		await this.setPreparedTemporaryModel(targetModel, thinkingLevel, options, selection, previousEditMode);
+		await this.setPreparedTemporaryModel(
+			targetModel,
+			thinkingLevel,
+			{ ...options, basis },
+			selection,
+			previousEditMode,
+		);
 	}
 
 	/** Use the same auth availability and metadata preparation before committing a temporary choice. */
@@ -499,49 +570,43 @@ export class ModelControls {
 			selectionIsCurrent?: () => boolean;
 			onModelSelected?: () => void;
 			onModelRecorded?: () => void;
+			/** The selection revision the choice was decided at ({@link ModelSelectionCommit.basis}). */
+			basis?: number;
 		},
 		selection: "explicit" | "automatic" = "explicit",
 		previousEditMode = this.#host.resolveActiveEditMode(),
 	): Promise<void> {
-		await this.#host.trackModelSwitch(async () => {
-			// The route the requests went to (the agent's model), not the requested model `#model` names.
-			const previousModel = this.#host.agent.state.model;
-			const isCurrent = options?.selectionIsCurrent;
-			let recorded = false;
-			// Recorded in the step that publishes it, with `onModelRecorded`: a withdrawal that undoes this choice then
-			// records the model it restores after it.
-			await this.#host.setModelWithProviderSessionReset(
-				targetModel,
+		await this.#host.trackModelSwitch(() =>
+			this.#commitAndSync(previousEditMode, {
+				model: targetModel,
 				selection,
-				options?.onModelSelected,
-				isCurrent,
-				() => {
-					this.#host.sessionManager.appendModelChange(
-						`${targetModel.provider}/${targetModel.id}`,
+				basis: options?.basis,
+				isCurrent: options?.selectionIsCurrent,
+				onModelSelected: options?.onModelSelected,
+				publish: () => {
+					// Recorded with `onModelRecorded`: a withdrawal that undoes this choice then records the model it
+					// restores after it.
+					this.#recordModel(
+						targetModel,
 						options?.prewalk
 							? PREWALK_MODEL_CHANGE_ROLE
 							: options?.ephemeral
 								? EPHEMERAL_MODEL_CHANGE_ROLE
 								: "temporary",
 					);
-					recorded = true;
 					options?.onModelRecorded?.();
+					this.#host.settings.getStorage()?.recordModelUsage(`${targetModel.provider}/${targetModel.id}`);
+					// Apply explicit thinking level if given; otherwise prefer the model's
+					// configured defaultLevel; otherwise re-clamp the current level (or auto).
+					if (thinkingLevel !== undefined) {
+						this.setThinkingLevel(thinkingLevel);
+					} else {
+						this.#reapplyThinkingLevel(targetModel.thinking?.defaultLevel);
+					}
+					if (options?.restore) this.restoreThinkingLevel(thinkingLevel);
 				},
-			);
-			if (!recorded || isCurrent?.() === false) return;
-			this.#host.settings.getStorage()?.recordModelUsage(`${targetModel.provider}/${targetModel.id}`);
-
-			// Apply explicit thinking level if given; otherwise prefer the model's
-			// configured defaultLevel; otherwise re-clamp the current level (or auto).
-			if (thinkingLevel !== undefined) {
-				this.setThinkingLevel(thinkingLevel);
-			} else {
-				this.#reapplyThinkingLevel(targetModel.thinking?.defaultLevel);
-			}
-			if (isCurrent?.() === false) return;
-			await this.#host.syncAfterModelChange(previousEditMode, previousModel, isCurrent && { isCurrent });
-			if (options?.restore && isCurrent?.() !== false) this.restoreThinkingLevel(thinkingLevel);
-		});
+			}),
+		);
 	}
 
 	/**
@@ -584,10 +649,19 @@ export class ModelControls {
 	 * settings. Shared with role cycling and the plan-approval model slider.
 	 */
 	async applyRoleModel(entry: ResolvedRoleModel): Promise<void> {
-		await this.setModel(entry.model, entry.role);
-		if (entry.explicitThinkingLevel && entry.thinkingLevel !== undefined) {
-			this.setThinkingLevel(entry.thinkingLevel);
-		}
+		await this.#applyRoleModel(entry);
+	}
+
+	/**
+	 * {@link applyRoleModel}, with the role's explicit effort written in the step that publishes the model. `basis` is
+	 * the selection revision a role cycle read the roles at. Returns whether the selection was made.
+	 */
+	async #applyRoleModel(entry: ResolvedRoleModel, basis?: number): Promise<boolean> {
+		const { switched } = await this.setModel(entry.model, entry.role, {
+			basis,
+			effort: entry.explicitThinkingLevel ? entry.thinkingLevel : undefined,
+		});
+		return switched;
 	}
 
 	/**
@@ -600,13 +674,15 @@ export class ModelControls {
 		roleOrder: readonly string[],
 		direction: "forward" | "backward" = "forward",
 	): Promise<RoleModelCycleResult | undefined> {
+		// The cycle steps from the roles and the model current now: it yields to a selection that publishes first.
+		const basis = this.#host.selectionRevision();
 		const cycle = this.getRoleModelCycle(roleOrder);
 		if (!cycle || cycle.models.length <= 1) return undefined;
 
 		const step = direction === "backward" ? -1 : 1;
 		const next = cycle.models[(cycle.currentIndex + step + cycle.models.length) % cycle.models.length];
 
-		await this.applyRoleModel(next);
+		if (!(await this.#applyRoleModel(next, basis))) return undefined;
 
 		return { model: next.model, thinkingLevel: this.thinkingLevel, role: next.role };
 	}
@@ -638,6 +714,8 @@ export class ModelControls {
 		const scopedModels = await this.#getScopedModelsWithApiKey();
 		if (scopedModels.length <= 1) return undefined;
 
+		// The cycle steps from the model current now: it yields to a selection that publishes before it does.
+		const basis = this.#host.selectionRevision();
 		const currentModel = this.#model;
 		let currentIndex = scopedModels.findIndex(sm => modelsAreEqual(sm.model, currentModel));
 
@@ -646,19 +724,19 @@ export class ModelControls {
 		const nextIndex = direction === "forward" ? (currentIndex + 1) % len : (currentIndex - 1 + len) % len;
 		const next = scopedModels[nextIndex];
 
-		// Apply model
-		await this.#host.trackModelSwitch(async () => {
-			// The route the requests went to (the agent's model), not the requested model `#model` names.
-			const previousModel = this.#host.agent.state.model;
-			await this.#host.setModelWithProviderSessionReset(next.model, undefined, undefined, undefined, () =>
-				this.#host.sessionManager.appendModelChange(`${next.model.provider}/${next.model.id}`),
-			);
-			this.#host.settings.getStorage()?.recordModelUsage(`${next.model.provider}/${next.model.id}`);
-
-			// Apply the scoped model's configured thinking level, preserving auto.
-			this.setThinkingLevel(this.#autoThinking ? AUTO_THINKING : next.thinkingLevel);
-			await this.#host.syncAfterModelChange(previousEditMode, previousModel);
-		});
+		const switched = await this.#host.trackModelSwitch(() =>
+			this.#commitAndSync(previousEditMode, {
+				model: next.model,
+				basis,
+				publish: () => {
+					this.#recordModel(next.model);
+					this.#host.settings.getStorage()?.recordModelUsage(`${next.model.provider}/${next.model.id}`);
+					// Apply the scoped model's configured thinking level, preserving auto.
+					this.setThinkingLevel(this.#autoThinking ? AUTO_THINKING : next.thinkingLevel);
+				},
+			}),
+		);
+		if (!switched) return undefined;
 
 		return { model: next.model, thinkingLevel: this.thinkingLevel, isScoped: true };
 	}
@@ -668,6 +746,8 @@ export class ModelControls {
 		const availableModels = this.#host.modelRegistry.getAvailable();
 		if (availableModels.length <= 1) return undefined;
 
+		// The cycle steps from the model current now: it yields to a selection that publishes before it does.
+		const basis = this.#host.selectionRevision();
 		const currentModel = this.#model;
 		let currentIndex = availableModels.findIndex(m => modelsAreEqual(m, currentModel));
 
@@ -681,17 +761,19 @@ export class ModelControls {
 			throw new Error(`No API key for ${nextModel.provider}/${nextModel.id}`);
 		}
 
-		await this.#host.trackModelSwitch(async () => {
-			// The route the requests went to (the agent's model), not the requested model `#model` names.
-			const previousModel = this.#host.agent.state.model;
-			await this.#host.setModelWithProviderSessionReset(nextModel, undefined, undefined, undefined, () =>
-				this.#host.sessionManager.appendModelChange(`${nextModel.provider}/${nextModel.id}`),
-			);
-			this.#host.settings.getStorage()?.recordModelUsage(`${nextModel.provider}/${nextModel.id}`);
-			// Re-apply the current thinking level (or auto) for the newly selected model
-			this.#reapplyThinkingLevel();
-			await this.#host.syncAfterModelChange(previousEditMode, previousModel);
-		});
+		const switched = await this.#host.trackModelSwitch(() =>
+			this.#commitAndSync(previousEditMode, {
+				model: nextModel,
+				basis,
+				publish: () => {
+					this.#recordModel(nextModel);
+					this.#host.settings.getStorage()?.recordModelUsage(`${nextModel.provider}/${nextModel.id}`);
+					// Re-apply the current thinking level (or auto) for the newly selected model
+					this.#reapplyThinkingLevel();
+				},
+			}),
+		);
+		if (!switched) return undefined;
 
 		return { model: nextModel, thinkingLevel: this.thinkingLevel, isScoped: false };
 	}
@@ -749,7 +831,10 @@ export class ModelControls {
 			}
 			const isChanging = !wasAuto || previousLevel !== provisional;
 			if (isChanging) {
-				this.#host.sessionManager.appendThinkingLevelChange(provisional, AUTO_THINKING);
+				this.#host.recordSelection(
+					() => this.#host.sessionManager.appendThinkingLevelChange(provisional, AUTO_THINKING),
+					"effort",
+				);
 				this.#host.emit({ type: "thinking_level_changed", thinkingLevel: provisional, configured: AUTO_THINKING });
 			}
 			return;
@@ -772,7 +857,10 @@ export class ModelControls {
 
 		if (isChanging) {
 			this.#host.clearInheritedProviderPromptCacheKey();
-			this.#host.sessionManager.appendThinkingLevelChange(effectiveLevel, effectiveLevel);
+			this.#host.recordSelection(
+				() => this.#host.sessionManager.appendThinkingLevelChange(effectiveLevel, effectiveLevel),
+				"effort",
+			);
 			if (persist && effectiveLevel !== undefined && effectiveLevel !== ThinkingLevel.Off) {
 				cfgDefaultThinkingLevel.set(this.#host.settings, effectiveLevel);
 			}
@@ -1030,7 +1118,10 @@ export class ModelControls {
 		this.#host.applyThinkingLevel(thinkingLevel);
 		if (changed) {
 			const configured: ConfiguredThinkingLevel | undefined = snapshot.autoThinking ? AUTO_THINKING : thinkingLevel;
-			this.#host.sessionManager.appendThinkingLevelChange(thinkingLevel, configured);
+			this.#host.recordSelection(
+				() => this.#host.sessionManager.appendThinkingLevelChange(thinkingLevel, configured),
+				"effort",
+			);
 			this.#host.emit({
 				type: "thinking_level_changed",
 				thinkingLevel,

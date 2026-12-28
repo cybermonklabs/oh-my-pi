@@ -1006,23 +1006,28 @@ export class SelectorController {
 									cfgDefaultThinkingLevel.set(this.ctx.settings, AUTO_THINKING);
 								}
 							} else {
+								// The project role and the effort belong to this selection: they are written in the step that
+								// publishes it, so an older choice that resumes later writes none of them.
 								const { switched } = await this.ctx.session.setModel(model, role, {
 									selector,
 									thinkingLevel: isAuto ? ThinkingLevel.Inherit : concreteThinking,
 									persist: targetScope === "global",
+									effort: isAuto
+										? AUTO_THINKING
+										: concreteThinking && concreteThinking !== ThinkingLevel.Inherit
+											? concreteThinking
+											: undefined,
+									persistEffort: isAuto,
+									publish:
+										targetScope === "project"
+											? () =>
+													this.ctx.settings.setProjectModelRole(
+														"default",
+														formatModelSelectorValue(selectorValue, concreteThinking),
+													)
+											: undefined,
 								});
 								if (!switched) return false;
-								if (targetScope === "project") {
-									this.ctx.settings.setProjectModelRole(
-										"default",
-										formatModelSelectorValue(selectorValue, concreteThinking),
-									);
-								}
-								if (isAuto) {
-									this.ctx.session.setThinkingLevel(AUTO_THINKING, true);
-								} else if (concreteThinking && concreteThinking !== ThinkingLevel.Inherit) {
-									this.ctx.session.setThinkingLevel(concreteThinking);
-								}
 								this.ctx.statusLine.invalidate();
 								this.ctx.updateEditorBorderColor();
 							}
@@ -1108,18 +1113,20 @@ export class SelectorController {
 										}
 									}
 									const effectiveIsAuto = isAuto || isAutoFromDefault;
+									// The effort belongs to this selection: it is written in the step that publishes it.
 									const { switched } = await this.ctx.session.setModel(fallbackModel, "default", {
 										persist: false,
 										thinkingLevel: effectiveIsAuto
 											? ThinkingLevel.Inherit
 											: (concreteThinking ?? ThinkingLevel.Inherit),
+										effort: effectiveIsAuto
+											? AUTO_THINKING
+											: concreteThinking && concreteThinking !== ThinkingLevel.Inherit
+												? concreteThinking
+												: undefined,
+										persistEffort: effectiveIsAuto,
 									});
 									if (!switched) return;
-									if (effectiveIsAuto) {
-										this.ctx.session.setThinkingLevel(AUTO_THINKING, true);
-									} else if (concreteThinking && concreteThinking !== ThinkingLevel.Inherit) {
-										this.ctx.session.setThinkingLevel(concreteThinking);
-									}
 									this.ctx.statusLine.invalidate();
 									this.ctx.updateEditorBorderColor();
 									this.ctx.showStatus(`Default model: ${fallbackModel.provider}/${fallbackModel.id}`);
