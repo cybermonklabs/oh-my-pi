@@ -18,7 +18,7 @@ import { SessionHistoryNotLoadedError } from "@oh-my-pi/pi-coding-agent/session/
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { logger, type TempDir } from "@oh-my-pi/pi-utils";
-import { SQL } from "bun";
+import { openTestStoreClient } from "./helpers/sql-session-storage";
 import {
 	APPEND_DOC_ID_RE,
 	APPEND_MARKER,
@@ -3219,7 +3219,7 @@ interface SqlStopRun extends Lifecycle {
 async function sqlStoreStop(backend: SqlBackend, config: Partial<HindsightConfig> = {}): Promise<SqlStopRun> {
 	const dir = tempDir();
 	const table = `omp_retain_stop_${process.pid}_${Math.floor(Math.random() * 1e9)}`;
-	const connect = () => new SQL(backend.url ?? `sqlite://${dir.join("sessions.db")}`);
+	const connect = () => openTestStoreClient(backend.url ?? `sqlite://${dir.join("sessions.db")}`, { durable: true });
 	const sessionDir = dir.join("sessions");
 	const bank = new FakeBank();
 	try {
@@ -3284,7 +3284,8 @@ describe("Hindsight retain position in the SQL session store", () => {
 		it.skipIf(!backend.enabled)(`round-trips the marker through ${backend.name}`, async () => {
 			const dir = tempDir();
 			const table = `omp_retain_pos_${process.pid}_${Math.floor(Math.random() * 1e9)}`;
-			const connect = () => new SQL(backend.url ?? `sqlite://${dir.join("sessions.db")}`);
+			const connect = () =>
+				openTestStoreClient(backend.url ?? `sqlite://${dir.join("sessions.db")}`, { durable: true });
 			const sessionDir = dir.join("sessions");
 			const bank = new FakeBank();
 			const drop = async () => {

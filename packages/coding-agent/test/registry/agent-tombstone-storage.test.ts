@@ -45,6 +45,7 @@ import { VIBE_LIFECYCLE_CUSTOM_TYPE, VIBE_LIFECYCLE_VERSION } from "@oh-my-pi/pi
 import { VIBE_CLI_AGENT, type VibeParentSession, VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
+import { openTestStoreClient } from "../helpers/sql-session-storage";
 import { cliDatabase, LEASE_BACKENDS } from "../session/sql-session-lease-fixture";
 
 describe("agent kill tombstone storage", () => {
@@ -73,7 +74,7 @@ describe("agent kill tombstone storage", () => {
 			cleanups.push(() => client.end());
 			return SqlSessionStorage.create({ client });
 		}
-		const client = new SQL(serverDatabases.get(backend)!.dsn);
+		const client = openTestStoreClient(serverDatabases.get(backend)!.dsn);
 		cleanups.push(() => client.end());
 		// The server's block made the tables.
 		const storage = await SqlSessionStorage.create({ client, createTable: false });
@@ -277,7 +278,12 @@ describe("agent kill tombstone storage", () => {
 				beforeAll(async () => {
 					const database = await cliDatabase(backend.adapter, backend.url ?? "");
 					serverDatabases.set(backend, database);
-					await (await SqlSessionStorage.create({ client: database.sql })).drain();
+					const client = openTestStoreClient(database.dsn);
+					try {
+						await (await SqlSessionStorage.create({ client })).drain();
+					} finally {
+						await client.end();
+					}
 				}, 30_000);
 				afterAll(async () => {
 					await serverDatabases.get(backend)?.[Symbol.asyncDispose]();

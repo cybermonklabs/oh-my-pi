@@ -34,6 +34,7 @@ import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session
 import { getAgentDir, getBlobsDir, logger, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
 import { type CountingProxy, type StatementRecord, startCountingProxy } from "../helpers/postgres-counting-proxy";
+import { openTestStoreClient } from "../helpers/sql-session-storage";
 import {
 	type LeaseDb,
 	openLeaseDb,
@@ -99,9 +100,9 @@ async function openRig(
 	const target = new URL(url);
 	const proxy = await startCountingProxy({ upstreamHost: target.hostname, upstreamPort: Number(target.port || 5432) });
 	const proxiedUrl = new URL(url);
-	proxiedUrl.hostname = proxy.host;
+	proxiedUrl.hostname = target.hostname === "localhost" ? target.hostname : proxy.host;
 	proxiedUrl.port = String(proxy.port);
-	const client = new SQL(proxiedUrl.href, { max: 1, idleTimeout: 0, connection: options.connection });
+	const client = openTestStoreClient(proxiedUrl.href, { max: 1, idleTimeout: 0, connection: options.connection });
 	const claims = options.claims ?? true;
 	const storage = await SqlSessionStorage.create({
 		client,
@@ -308,7 +309,7 @@ async function droppingProxy(url: string): Promise<DroppingProxy> {
 	await listening.promise;
 	const address = server.address();
 	const proxied = new URL(url);
-	proxied.hostname = "127.0.0.1";
+	proxied.hostname = target.hostname === "localhost" ? target.hostname : "127.0.0.1";
 	proxied.port = String(typeof address === "object" && address !== null ? address.port : 0);
 	return {
 		url: proxied.href,
@@ -765,7 +766,7 @@ describe.skipIf(!URL_ENV)("SqlSessionStorage on PostgreSQL appends in three roun
 			await using rig = await openRig(url, { claims: false });
 			const { writer, stored } = await warmWriter(rig);
 			await writer.close();
-			const readOnly = new SQL(rig.proxied, {
+			const readOnly = openTestStoreClient(rig.proxied, {
 				max: 1,
 				idleTimeout: 0,
 				connection: { default_transaction_read_only: "on" },
@@ -799,7 +800,7 @@ describe.skipIf(!URL_ENV)("SqlSessionStorage on PostgreSQL appends in three roun
 			await using rig = await openRig(url, { claims: false });
 			const { writer, stored } = await warmWriter(rig);
 			await writer.close();
-			const readOnly = new SQL(rig.proxied, {
+			const readOnly = openTestStoreClient(rig.proxied, {
 				max: 1,
 				idleTimeout: 0,
 				connection: { default_transaction_read_only: "on", exit_on_error: "on" },
@@ -853,7 +854,7 @@ describe.skipIf(!URL_ENV)("SqlSessionStorage on PostgreSQL appends in three roun
 				"SELECT pg_catalog.pg_advisory_lock(7302512, pg_catalog.hashtext(pg_catalog.textcat($1::text, $2::text)))",
 				[leaseKey, ID],
 			);
-			const readOnly = new SQL(rig.proxied, {
+			const readOnly = openTestStoreClient(rig.proxied, {
 				max: 1,
 				idleTimeout: 0,
 				connection: { default_transaction_read_only: "on" },
@@ -1271,7 +1272,7 @@ describe.skipIf(!URL_ENV)("SqlSessionStorage on PostgreSQL appends in three roun
 			const measured = await rig.measure(() => writer.append(line(1)));
 			expectThreeRoundTrips(measured, rig.db.table, true);
 			await writer.close();
-			const readOnly = new SQL(rig.proxied, {
+			const readOnly = openTestStoreClient(rig.proxied, {
 				max: 1,
 				idleTimeout: 0,
 				connection: { default_transaction_read_only: "on" },

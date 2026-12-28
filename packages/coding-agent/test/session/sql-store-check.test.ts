@@ -1,0 +1,493 @@
+/**
+ * `omp session store-check --json --session <id>` against a real PostgreSQL
+ * (`OMP_TEST_SQL_POSTGRES_URL`): it reports a held lease (`row`), a session
+ * with none (`none`) and a login the server refuses (`refused`), and writes
+ * nothing; the expiry it prints is the moment the store's own takeover
+ * statement first takes the lease. Each case runs the CLI as a process, in a
+ * database of its own under the store's default table names.
+ */
+import { afterAll, beforeAll, describe, expect, it, setDefaultTimeout } from "bun:test";
+import * as path from "node:path";
+import { PostgresStoreClient } from "@oh-my-pi/pi-coding-agent/session/sql-postgres-client";
+import {
+	SESSION_LEASE_EXPIRY_MS,
+	SESSION_LEASE_HEARTBEAT_MS,
+	type SqlSessionStorageClient,
+	SqlSessionStorage,
+} from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { type Socket, SQL } from "bun";
+import { reserveWrapped, STILL, transcript } from "./sql-session-lease-fixture";
+
+// Each case runs the CLI as a process, which loads the whole program: seconds, not milliseconds.
+setDefaultTimeout(60_000);
+
+const PG_URL = process.env.OMP_TEST_SQL_POSTGRES_URL;
+const cliEntry = path.resolve(import.meta.dir, "../../src/cli.ts");
+/** The keys INFRA-9380's actor PID 1 decodes, each exactly once (INFRA-9495 plan task `fd-omp-direct-tls`). */
+const REPORT_KEYS = ["detail", "driver", "driverVersion", "lease", "read", "runtime", "runtimeVersion", "tls"];
+const HELD = "01a1f700-0000-7000-8000-0000000c0001";
+const FRESH = "01a1f700-0000-7000-8000-0000000c0002";
+const CLAIMED_BY_CONTROL = "01a1f700-0000-7000-8000-0000000c0003";
+
+interface Report {
+	driver: string;
+	driverVersion: string;
+	runtime: string;
+	runtimeVersion: string;
+	tls: string;
+	read: string;
+	lease: { holder: string; expiry: string } | null;
+	detail: string;
+}
+
+/** Run the CLI's store-check on `dsn`; fails unless it exits 0 having printed exactly one JSON line. */
+async function storeCheck(dir: TempDir, dsn: string, sessionId: string): Promise<Report> {
+	const dsnFile = dir.join(`dsn-${Bun.randomUUIDv7()}`);
+	await Bun.write(dsnFile, `${dsn}\n`);
+	const home = dir.join("home");
+	const proc = Bun.spawn([process.execPath, cliEntry, "session", "store-check", "--json", "--session", sessionId], {
+		cwd: dir.path(),
+		env: {
+			PATH: Bun.env.PATH,
+			HOME: home,
+			TMPDIR: Bun.env.TMPDIR,
+			NO_COLOR: "1",
+			PI_TEST_RUNTIME: "1",
+			OMP_SESSION_STORAGE: "sql",
+			OMP_SESSION_SQL_DSN_FILE: dsnFile,
+		},
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	const [stdout, stderr, exitCode] = await Promise.all([
+		new Response(proc.stdout).text(),
+		new Response(proc.stderr).text(),
+		proc.exited,
+	]);
+	expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: expect.any(String) });
+	const lines = stdout.split("\n").filter(line => line.length > 0);
+	expect(lines).toHaveLength(1);
+	const line = lines[0] ?? "";
+	// Each key once in the text itself: JSON.parse would keep only the last of a repeated key.
+	for (const key of REPORT_KEYS) expect(line.split(`"${key}":`)).toHaveLength(2);
+	const report = JSON.parse(line) as Report;
+	expect(Object.keys(report).sort()).toEqual(REPORT_KEYS);
+	expect(line).not.toContain(dsn);
+	return report;
+}
+
+/** Every row of every table in the database's `public` schema, as text, by table. */
+async function allRows(admin: SQL): Promise<Record<string, string[]>> {
+	const tables = (await admin.unsafe(
+		"SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE' ORDER BY 1",
+	)) as Array<{ table_name: string }>;
+	const rows: Record<string, string[]> = {};
+	for (const { table_name } of tables) {
+		const quoted = `"public"."${table_name.replaceAll('"', '""')}"`;
+		rows[table_name] = (
+			(await admin.unsafe(`SELECT t::text AS row FROM ${quoted} t ORDER BY 1`)) as Array<{ row: string }>
+		).map(row => row.row);
+	}
+	return rows;
+}
+
+/** The store's claim statement as `client`'s store sends it, recorded from a claim of `sessionId` it is refused. */
+async function claimStatement(
+	dsn: string,
+	sessionId: string,
+	lease: { expiryMs: number; heartbeatMs: number },
+): Promise<{ query: string; values: unknown[] }> {
+	const inner = new PostgresStoreClient(dsn, { max: 2, idleTimeoutSeconds: 20 });
+	const sent: Array<{ query: string; values: unknown[] }> = [];
+	const client: SqlSessionStorageClient = {
+		options: inner.options,
+		unsafe: (query, values) => inner.unsafe(query, values),
+		transaction: callback => inner.transaction(callback),
+		...reserveWrapped(inner, connection => ({
+			unsafe: (query, values) => {
+				sent.push({ query, values: values ?? [] });
+				return connection.unsafe(query, values);
+			},
+		})),
+	};
+	try {
+		const store = await SqlSessionStorage.create({ client, claims: true, lease });
+		const release = await store.acquireSessionClaim?.(
+			sessionId,
+			`/claimer/2026-11-17T00-00-00-000Z_${sessionId}.jsonl`,
+			{
+				waitMs: 0,
+			},
+		);
+		expect(release ?? null).toBeNull();
+		await store.drain();
+	} finally {
+		await inner.end();
+	}
+	const claims = sent.filter(
+		statement =>
+			/^INSERT INTO \S+ \(session_id, holder,/.test(statement.query) &&
+			/ ON CONFLICT \(session_id\) DO UPDATE /.test(statement.query),
+	);
+	expect(claims.length).toBeGreaterThan(0);
+	return claims[0]!;
+}
+
+/**
+ * Whether `claim` takes the lease at database-clock millisecond `ms - 1` and at `ms`: the statement runs with its
+ * clock read pinned to that millisecond, in a transaction that is rolled back.
+ */
+async function takenAround(dsn: string, claim: { query: string; values: unknown[] }, ms: bigint) {
+	const clockReads = claim.query.split("clock_timestamp()").length - 1;
+	// A statement that no longer reads clock_timestamp() would run on the real clock: stop rather than pass by luck.
+	expect(clockReads).toBeGreaterThan(0);
+	const at = (when: bigint) =>
+		claim.query.replaceAll("clock_timestamp()", `(TIMESTAMPTZ 'epoch' + ${when} * INTERVAL '1 millisecond')`);
+	const client = new PostgresStoreClient(dsn, { max: 1, idleTimeoutSeconds: 1 });
+	const rolledBack = new Error("roll back");
+	const taken: boolean[] = [];
+	try {
+		await client.transaction(async transaction => {
+			for (const when of [ms - 1n, ms]) taken.push((await transaction.unsafe(at(when), claim.values)).length > 0);
+			throw rolledBack;
+		});
+	} catch (err) {
+		if (err !== rolledBack) throw err;
+	} finally {
+		await client.end();
+	}
+	return { beforeExpiry: taken[0], atExpiry: taken[1] };
+}
+
+/** A database of its own on `serverUrl`'s server, whose store (default table names) holds {@link HELD} as `holder`. */
+interface HeldLease {
+	dsn: string;
+	/** A client of the test's own: reads and cleans rows, never the store's. */
+	admin: SQL;
+	holder: string;
+	end(): Promise<void>;
+}
+
+async function heldLeaseDatabase(serverUrl: string): Promise<HeldLease> {
+	const name = `omp_store_check_${process.pid}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+	const server = new SQL(serverUrl);
+	await server.unsafe(`CREATE DATABASE ${name}`);
+	const url = new URL(serverUrl);
+	url.pathname = `/${name}`;
+	const dsn = url.toString();
+	const admin = new SQL(dsn);
+	const holder = Bun.randomUUIDv7().replaceAll("-", "").slice(0, 32);
+	// The holder makes the tables and holds HELD. Its heartbeat waits minutes, so no row moves while a case reads.
+	const holderClient = new PostgresStoreClient(dsn, { max: 2, idleTimeoutSeconds: 20 });
+	const end = async () => {
+		await holderClient.end().catch(() => undefined);
+		await admin.end().catch(() => undefined);
+		await server.unsafe(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`).catch(() => undefined);
+		await server.end().catch(() => undefined);
+	};
+	try {
+		const store = await SqlSessionStorage.create({ client: holderClient, claims: true, holder, lease: STILL });
+		const file = `/sessions/2026-11-17T00-00-00-000Z_${HELD}.jsonl`;
+		await store.writeText(file, transcript(HELD, "held"));
+		expect(await store.acquireSessionClaim?.(HELD, file, { waitMs: 5000 })).toBeInstanceOf(Function);
+		await store.drain();
+	} catch (error) {
+		await end();
+		throw error;
+	}
+	return { dsn, admin, holder, end };
+}
+
+describe.skipIf(!PG_URL)("omp session store-check on PostgreSQL", () => {
+	let dir: TempDir;
+	let held: HeldLease;
+	let admin: SQL;
+	let dsn: string;
+	let holder: string;
+
+	beforeAll(async () => {
+		dir = TempDir.createSync("@omp-store-check-");
+		held = await heldLeaseDatabase(PG_URL!);
+		({ admin, dsn, holder } = held);
+	});
+
+	afterAll(async () => {
+		await held?.end();
+		dir?.removeSync();
+	});
+
+	it("reads a held lease as the row stores it, and writes nothing", async () => {
+		const before = await allRows(admin);
+		// The comparison below would pass on an empty database; the holder's row must be among the rows read.
+		expect(
+			Object.values(before)
+				.flat()
+				.some(row => row.includes(holder)),
+		).toBe(true);
+		const report = await storeCheck(dir, dsn, HELD);
+		const after = await allRows(admin);
+		const [row] = (await admin.unsafe(
+			"SELECT holder, heartbeat_at::text AS heartbeat FROM omp_session_leases WHERE session_id = $1",
+			[HELD],
+		)) as Array<{ holder: string; heartbeat: string }>;
+		expect({
+			read: report.read,
+			holder: report.lease?.holder,
+			expiry: /^\d+$/.test(report.lease?.expiry ?? ""),
+		}).toEqual({
+			read: "row",
+			holder: row?.holder,
+			expiry: true,
+		});
+		expect(report.driver).toBe("postgres.js");
+		expect(report.runtime).toBe("bun");
+		expect(report.runtimeVersion).toBe(Bun.version);
+		expect(after).toEqual(before);
+	});
+
+	it("reports none for a session with no lease row, and writes nothing", async () => {
+		const before = await allRows(admin);
+		const report = await storeCheck(dir, dsn, FRESH);
+		expect({ read: report.read, lease: report.lease }).toEqual({ read: "none", lease: null });
+		expect(await allRows(admin)).toEqual(before);
+	});
+
+	it("reports refused for a login the server refuses", async () => {
+		const wrong = new URL(dsn);
+		// A trust login takes any password, so the login itself is one the server does not have.
+		wrong.username = "omp_store_check_no_such_login";
+		wrong.password = "wrong-password";
+		const report = await storeCheck(dir, wrong.toString(), HELD);
+		expect({ read: report.read, lease: report.lease }).toEqual({ read: "refused", lease: null });
+		expect(report.detail).toMatch(/\(ERR_POSTGRES_SERVER_ERROR 28(000|P01)\)$/);
+		if (new URL(dsn).password) {
+			const wrongPassword = new URL(dsn);
+			wrongPassword.password = "wrong-password";
+			const refused = await storeCheck(dir, wrongPassword.toString(), HELD);
+			expect({ read: refused.read, detail: refused.detail }).toEqual({
+				read: "refused",
+				detail: expect.stringMatching(/\(ERR_POSTGRES_SERVER_ERROR 28P01\)$/),
+			});
+		}
+	});
+
+	it("control: a check that opens the store as the CLI does, claiming the session it reads, fails the no-write test", async () => {
+		const before = await allRows(admin);
+		const client = new PostgresStoreClient(dsn, { max: 2, idleTimeoutSeconds: 20 });
+		try {
+			const store = await SqlSessionStorage.create({ client, claims: true });
+			await store.acquireSessionClaim?.(
+				CLAIMED_BY_CONTROL,
+				`/control/2026-11-17T00-00-00-000Z_${CLAIMED_BY_CONTROL}.jsonl`,
+				{
+					waitMs: 5000,
+				},
+			);
+			expect(await store.readLease(CLAIMED_BY_CONTROL)).toBeDefined();
+			await store.drain();
+		} finally {
+			await client.end();
+		}
+		expect(await allRows(admin)).not.toEqual(before);
+		await admin.unsafe("DELETE FROM omp_session_leases WHERE session_id = $1", [CLAIMED_BY_CONTROL]);
+	});
+
+	it("prints the expiry at which the store's takeover first takes the lease", async () => {
+		const report = await storeCheck(dir, dsn, HELD);
+		const expiry = BigInt(report.lease?.expiry ?? "0");
+		const claim = await claimStatement(dsn, HELD, {
+			expiryMs: SESSION_LEASE_EXPIRY_MS,
+			heartbeatMs: SESSION_LEASE_HEARTBEAT_MS,
+		});
+		expect(await takenAround(dsn, claim, expiry)).toEqual({ beforeExpiry: false, atExpiry: true });
+		// The holder's row is as it was: every replay was rolled back.
+		expect(report.lease?.holder).toBe(holder);
+		expect((await storeCheck(dir, dsn, HELD)).lease).toEqual(report.lease);
+	});
+
+	it("control: a takeover with another expiry window does not take the lease at the printed expiry", async () => {
+		const report = await storeCheck(dir, dsn, HELD);
+		const expiry = BigInt(report.lease?.expiry ?? "0");
+		const other = await claimStatement(dsn, HELD, {
+			expiryMs: SESSION_LEASE_EXPIRY_MS + 1,
+			heartbeatMs: SESSION_LEASE_HEARTBEAT_MS,
+		});
+		expect(await takenAround(dsn, other, expiry)).not.toEqual({ beforeExpiry: false, atExpiry: true });
+	});
+});
+
+/**
+ * A PostgreSQL server that refuses TLS-direct but takes TLS by SSLRequest (before 17, TLS on), the database
+ * `OMP_TEST_SQL_POSTGRES_URL`'s login may make one in. Its cases go through {@link openingProxy}.
+ */
+const NO_DIRECT_URL = process.env.OMP_TEST_SQL_POSTGRES_NO_DIRECT_TLS_URL;
+const SSL_REQUEST = Buffer.from([0, 0, 0, 8, 4, 0xd2, 0x16, 0x2f]);
+/** A TLS handshake record, the first byte of a ClientHello. */
+const TLS_HANDSHAKE = 0x16;
+
+type Opening = "direct" | "sslrequest" | "none";
+
+interface ProxyPair {
+	upstream?: Promise<Socket<undefined>>;
+	opening?: { first: Buffer; answer?: number };
+}
+
+/**
+ * A TCP proxy to `target` that keeps how each connection opened, as the bytes on the wire show it: the
+ * client's first bytes and, after an SSLRequest, the answer. With `refuseTls` it answers an SSLRequest `N`
+ * itself, as a server without TLS does, and forwards what follows.
+ */
+function openingProxy(target: { hostname: string; port: number }, { refuseTls = false } = {}) {
+	const openings: Array<{ first: Buffer; answer?: number }> = [];
+	const listener = Bun.listen<ProxyPair>({
+		hostname: "127.0.0.1",
+		port: 0,
+		socket: {
+			open(client) {
+				client.data = {};
+			},
+			async data(client, chunk) {
+				const pair = client.data;
+				if (!pair.opening) {
+					pair.opening = { first: Buffer.from(chunk) };
+					openings.push(pair.opening);
+					if (refuseTls && pair.opening.first.equals(SSL_REQUEST)) {
+						pair.opening.answer = 0x4e;
+						client.write(Buffer.from("N"));
+						return;
+					}
+				}
+				const opening = pair.opening;
+				pair.upstream ??= Bun.connect({
+					...target,
+					socket: {
+						data(_upstream, answer) {
+							if (opening.answer === undefined && opening.first.equals(SSL_REQUEST)) opening.answer = answer[0];
+							client.write(answer);
+						},
+						close() {
+							client.end();
+						},
+						error() {
+							client.end();
+						},
+					},
+				});
+				(await pair.upstream).write(chunk);
+			},
+			async close(client) {
+				(await client.data.upstream)?.end();
+			},
+			error() {},
+		},
+	});
+	/** How the connections opened, in order. */
+	const seen = (): Opening[] =>
+		openings.map(({ first, answer }) =>
+			first[0] === TLS_HANDSHAKE ? "direct" : first.equals(SSL_REQUEST) && answer === 0x53 ? "sslrequest" : "none",
+		);
+	return { port: listener.port, seen, stop: () => listener.stop(true) };
+}
+
+/** The connection string `dsn` through `port` on 127.0.0.1, its TLS parameters replaced by `params`. */
+function through(dsn: string, port: number, params: Record<string, string>): string {
+	const url = new URL(dsn);
+	url.hostname = "127.0.0.1";
+	url.port = String(port);
+	for (const key of ["sslmode", "sslnegotiation", "sslrootcert", "sslcert", "sslkey"]) url.searchParams.delete(key);
+	for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
+	return url.toString();
+}
+
+/** What a check that reports the negotiation it asked for, not the one that happened, would print. */
+function askedFor(dsn: string): Opening {
+	const params = new URL(dsn).searchParams;
+	if (params.get("sslnegotiation") === "direct") return "direct";
+	return params.get("sslmode") === "disable" ? "none" : "sslrequest";
+}
+
+/** The ruling for a server that refuses TLS-direct: never `direct` with `row`. */
+function neverDirectWithRow(report: { tls: string; read: string }): void {
+	expect({ tls: report.tls, read: report.read }).not.toEqual({ tls: "direct", read: "row" });
+}
+
+describe.skipIf(!NO_DIRECT_URL)("omp session store-check against a server that refuses TLS-direct", () => {
+	let dir: TempDir;
+	let held: HeldLease;
+	let target: { hostname: string; port: number };
+
+	beforeAll(async () => {
+		dir = TempDir.createSync("@omp-store-check-tls-");
+		held = await heldLeaseDatabase(NO_DIRECT_URL!);
+		const url = new URL(NO_DIRECT_URL!);
+		target = { hostname: url.hostname, port: Number(url.port || 5432) };
+	});
+
+	afterAll(async () => {
+		await held?.end();
+		dir?.removeSync();
+	});
+
+	it("asked for TLS-direct: reports the ClientHello it sent and the refusal, never direct with row", async () => {
+		const proxy = openingProxy(target);
+		try {
+			const report = await storeCheck(
+				dir,
+				through(held.dsn, proxy.port, { sslmode: "require", sslnegotiation: "direct" }),
+				HELD,
+			);
+			expect(proxy.seen().length).toBeGreaterThan(0);
+			expect(new Set(proxy.seen())).toEqual(new Set([report.tls as Opening]));
+			neverDirectWithRow(report);
+			expect(report.read).toBe("refused");
+		} finally {
+			proxy.stop();
+		}
+	});
+
+	it("reports the negotiation on the wire: SSLRequest, and none when the server declines TLS", async () => {
+		const cases = [
+			{ params: { sslmode: "require" }, refuseTls: false },
+			{ params: { sslmode: "prefer" }, refuseTls: true },
+		];
+		const results: Array<{ report: Opening; wire: Opening[]; read: string; asked: Opening }> = [];
+		for (const { params, refuseTls } of cases) {
+			const proxy = openingProxy(target, { refuseTls });
+			try {
+				const dsn = through(held.dsn, proxy.port, params);
+				const report = await storeCheck(dir, dsn, HELD);
+				results.push({
+					report: report.tls as Opening,
+					wire: [...new Set(proxy.seen())],
+					read: report.read,
+					asked: askedFor(dsn),
+				});
+			} finally {
+				proxy.stop();
+			}
+		}
+		expect(results.map(({ report, wire, read }) => ({ report, wire, read }))).toEqual([
+			{ report: "sslrequest", wire: ["sslrequest"], read: "row" },
+			{ report: "none", wire: ["none"], read: "row" },
+		]);
+		// Control: a check that printed what it asked for would fail the comparison with the wire.
+		const declined = results[1]!;
+		expect(() => expect(declined.asked).toBe(declined.wire[0]!)).toThrow();
+	});
+
+	it("control: the old client ignores TLS-direct, and a check that reports what it asked for prints direct with row", async () => {
+		const proxy = openingProxy(target);
+		const dsn = through(held.dsn, proxy.port, { sslmode: "require", sslnegotiation: "direct" });
+		const client = new SQL(dsn);
+		try {
+			const store = await SqlSessionStorage.create({ client, claims: false, createTable: false });
+			const read = (await store.readLease(HELD)) ? "row" : "none";
+			expect({ wire: [...new Set(proxy.seen())], read }).toEqual({ wire: ["sslrequest"], read: "row" });
+			expect(() => neverDirectWithRow({ tls: askedFor(dsn), read })).toThrow();
+		} finally {
+			await client.end();
+			proxy.stop();
+		}
+	});
+});

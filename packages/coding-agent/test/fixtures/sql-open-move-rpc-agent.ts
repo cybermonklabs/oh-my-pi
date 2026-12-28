@@ -10,7 +10,7 @@ import { pendingArtifactCopyInto } from "@oh-my-pi/pi-coding-agent/session/artif
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
-import { SQL } from "bun";
+import { openTestStoreClient } from "../helpers/sql-session-storage";
 
 // The move's copy must land before constructing the session, so only the host's first read can discover its spend.
 // The test supplies both roots to keep storage out of an inherited cwd.
@@ -26,7 +26,7 @@ const authStorage = await AuthStorage.create(path.join(config.root, "auth.db"));
 authStorage.keys.setRuntime("anthropic", "test-key");
 const modelRegistry = new ModelRegistry(authStorage, path.join(config.root, "models.yml"));
 const storage = await SqlSessionStorage.create({
-	client: new SQL(config.dsn),
+	client: openTestStoreClient(config.dsn),
 	table: config.table,
 	leaseTable: config.leaseTable,
 	claims: true,

@@ -15,7 +15,7 @@ import { SESSION_EXIT_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/exit
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
-import { dropSessionStoreTables } from "../helpers/sql-session-storage";
+import { dropSessionStoreTables, openTestStoreClient } from "../helpers/sql-session-storage";
 
 const HOST = path.join(import.meta.dir, "../fixtures/session-exit-signal-host.ts");
 const POSTGRES_URL = process.env.OMP_TEST_SQL_POSTGRES_URL;
@@ -254,7 +254,7 @@ describe.skipIf(!POSTGRES_URL)("SIGTERM on SQL storage on PostgreSQL", () => {
 
 	/** Create the store's tables in `name`, as a host's store would. */
 	async function createStore(name: string): Promise<void> {
-		const client = new SQL(url);
+		const client = openTestStoreClient(url);
 		try {
 			await SqlSessionStorage.create({ client, table: name });
 		} finally {
@@ -267,7 +267,7 @@ describe.skipIf(!POSTGRES_URL)("SIGTERM on SQL storage on PostgreSQL", () => {
 	 * opens: this one loads the file's own (none, for a file the host never wrote) before it asks for it.
 	 */
 	async function storedTranscript(name: string, sessionFile: string): Promise<string> {
-		const client = new SQL(url);
+		const client = openTestStoreClient(url);
 		try {
 			const storage = await SqlSessionStorage.create({ client, table: name });
 			await storage.load({ paths: [sessionFile] });

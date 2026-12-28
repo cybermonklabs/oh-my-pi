@@ -43,6 +43,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { openTestStoreClient } from "../helpers/sql-session-storage";
 import { cliDatabase } from "../session/sql-session-lease-fixture";
 
 type StorageKind = "file" | "sqlite" | "postgres" | "mysql" | "redis" | "redis-indexed";
@@ -103,8 +104,10 @@ async function openStorage(kind: StorageKind): Promise<SessionStorage> {
 	} else {
 		const db = await cliDatabase(kind, (kind === "postgres" ? POSTGRES_URL : MYSQL_URL)!);
 		cleanups.push(async () => await db[Symbol.asyncDispose]());
+		const client = openTestStoreClient(db.dsn);
+		cleanups.push(() => client.end());
 		open = async () => {
-			const storage = await SqlSessionStorage.create({ client: db.sql });
+			const storage = await SqlSessionStorage.create({ client });
 			cleanups.push(() => storage.drain());
 			return storage;
 		};

@@ -22,7 +22,12 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { SQL } from "bun";
 import { createAssistantMessage as assistant } from "../helpers/agent-session-setup";
-import { HeldSqlClient, readStoredSession } from "../helpers/sql-session-storage";
+import {
+	HeldSqlClient,
+	openTestStoreClient,
+	readStoredSession,
+	type TestStoreClient,
+} from "../helpers/sql-session-storage";
 
 /** A store with every row loaded: a store loads none when it opens, and session managers write synchronously. */
 async function createLoaded(options: Parameters<typeof SqlSessionStorage.create>[0]): Promise<SqlSessionStorage> {
@@ -43,9 +48,9 @@ class RecordingSqlClient implements SqlSessionStorageClient {
 	readonly statements: string[] = [];
 	readonly replaceStarted = Promise.withResolvers<void>();
 	readonly allowReplace = Promise.withResolvers<void>();
-	readonly #client: InstanceType<typeof SQL>;
+	readonly #client: TestStoreClient;
 
-	constructor(client: InstanceType<typeof SQL>) {
+	constructor(client: TestStoreClient) {
 		this.#client = client;
 		this.options = client.options;
 	}
@@ -345,7 +350,7 @@ const WAITING_ENTRY = "entry recorded during the rewrite";
 
 /** A session of two stored turns whose SQL statements go through a {@link RecordingSqlClient}. */
 async function openHeldSession(adapter: SqlSessionStorageAdapter, url: string) {
-	const raw = new SQL(url);
+	const raw = openTestStoreClient(url, { durable: true });
 	const table = `omp_rewrite_${Bun.randomUUIDv7().replaceAll("-", "").slice(-12)}`;
 	const client = new RecordingSqlClient(raw);
 	const tableSql = adapter === "postgres" ? `"public".${table}` : table;

@@ -23,7 +23,6 @@ import { Database } from "bun:sqlite";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { SQL } from "bun";
 import * as path from "node:path";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
@@ -32,6 +31,7 @@ import { AuthStorage, SqliteAuthCredentialStore } from "../../src/session/auth-s
 import { convertToLlm } from "../../src/session/messages";
 import { SessionManager } from "../../src/session/session-manager";
 import { SqlSessionStorage } from "../../src/session/sql-session-storage";
+import { openTestStoreClient } from "../helpers/sql-session-storage";
 
 export interface SessionProcessConfig {
 	dsn: string;
@@ -75,7 +75,7 @@ if (import.meta.main) {
 	};
 
 	// The pool the CLI gives its store (`session-storage-config.ts`).
-	const client = new SQL(config.dsn, { max: 2 });
+	const client = openTestStoreClient(config.dsn, { max: 2 });
 	const { table, leaseTable, cwd, sessionDir } = config;
 	const storage = await SqlSessionStorage.create({ client, table, leaseTable, claims: true });
 	await storage.refresh();

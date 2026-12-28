@@ -20,7 +20,7 @@ import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { useAgentDir } from "./helpers/settings-test-state";
 import { getHistoryDbPath } from "@oh-my-pi/pi-utils/dirs";
-import { openTestSqlClient } from "./helpers/sql-session-storage";
+import { openTestStoreClient } from "./helpers/sql-session-storage";
 import { cliDatabase, LEASE_BACKENDS } from "./session/sql-session-lease-fixture";
 
 const CLI_ENTRY = path.join(import.meta.dir, "..", "src", "cli.ts");
@@ -193,7 +193,7 @@ describe("omp render keeps the rendered session's history", () => {
 					if (backend) {
 						await Bun.write(dsnFile, `${database}\n`);
 						env.OMP_SESSION_SQL_DSN_FILE = dsnFile;
-						const client = openTestSqlClient(database);
+						const client = openTestStoreClient(database);
 						try {
 							const storage = await SqlSessionStorage.create({ client });
 							await storage.writeText(sessionPath, content);
@@ -224,7 +224,7 @@ describe("omp render keeps the rendered session's history", () => {
 					expect(historyRows(agentDir, id)).toEqual({ history: 1, titles: 1 });
 					if (backend) {
 						// The working copy was a row too; only the session itself is left.
-						const client = openTestSqlClient(database);
+						const client = openTestStoreClient(database);
 						try {
 							const storage = await SqlSessionStorage.create({ client });
 							// A store loads no row when it opens: every row, to see that only the session is left.

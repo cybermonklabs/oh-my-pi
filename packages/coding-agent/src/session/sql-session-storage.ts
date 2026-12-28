@@ -189,6 +189,13 @@ export interface SqlSessionStorageOptions {
 	 */
 	maxBlobBytes?: number;
 	/**
+	 * This store's lease holder token: 32 lower-case hex digits
+	 * ({@link isLeaseHolder}); any other value refuses the store. Default: 128
+	 * random bits, made once per store. Set it when whoever starts the process
+	 * must know the holder its lease rows name.
+	 */
+	holder?: string;
+	/**
 	 * Claim the sessions this process writes (`claimSession`,
 	 * `acquireSessionClaim`, `sessionClaimLost`), so a second live process
 	 * that opens one moves to a sibling instead of writing the same journal.
@@ -922,6 +929,16 @@ interface LeaseQueries {
 	/** The holder of `@sid`'s lease and whether its heartbeat expired. */
 	probe: Statement;
 	/**
+	 * `@sid`'s lease row read for a report (`SqlSessionStorage.readLease`): its
+	 * `holder` as stored, and `expiry`, the first database-clock millisecond at
+	 * which the takeover's expiry test (`claim`'s, `lockRow`'s) finds its
+	 * heartbeat expired. That test is strict: a heartbeat expires once it is
+	 * more than the expiry window behind the clock, so at heartbeat + window + 1.
+	 * A heartbeat more than one window ahead of the clock is expired already,
+	 * and its expiry is the clock's reading.
+	 */
+	read: Statement;
+	/**
 	 * The sweep of expired leases' marker row `@sid` ({@link LEASE_SWEEP_MARKER}), taken for `@holder`:
 	 * on PostgreSQL inserted, or taken over only when its heartbeat is over {@link LEASE_SWEEP_INTERVAL_MS}
 	 * old (or that far ahead of the database clock), returning a row when this store won the sweep; on
@@ -1337,6 +1354,19 @@ const PG_SESSION_LOCK_CLASS = 0x6f6d70;
 /** A store's lease holder token, as `SqlSessionStorageBackend` makes it: 128 random bits in lower-case hex. */
 const HOLDER_RE = /^[0-9a-f]{32}$/;
 
+/** Whether `value` has the form of a store's lease holder token (32 lower-case hex digits). */
+export function isLeaseHolder(value: string): boolean {
+	return HOLDER_RE.test(value);
+}
+
+/** A session's lease row as {@link SqlSessionStorage.readLease} reads it. */
+export interface SqlSessionLease {
+	/** The holder token the row names. */
+	holder: string;
+	/** The first database-clock millisecond since the epoch at which another store may take the lease over, as decimal digits. */
+	expiry: string;
+}
+
 /**
  * Another transaction held the lock a statement waited for past its bound:
  * PostgreSQL `lock_not_available` (SQLSTATE 55P03), MySQL and MariaDB
@@ -1478,7 +1508,7 @@ const BLOB_READ_BYTES = 16 * 1024 * 1024;
 const BLOB_WRITE_ATTEMPTS = 3;
 /** Wait before the second try of a blob write, doubled before each later one. */
 const BLOB_RETRY_MS = 250;
-/** Largest blob the table takes on PostgreSQL and SQLite (both bound one value near 1 GB). */
+/** Largest blob the table takes on SQLite (it bounds one value near 1 GB). */
 const MAX_BLOB_BYTES = 512 * 1024 * 1024;
 /**
  * Smallest row limit for a blob: two part keys. A parted blob's row lists 64 hex digits a part, so under this a
@@ -1486,6 +1516,15 @@ const MAX_BLOB_BYTES = 512 * 1024 * 1024;
  * give the list back as the blob.
  */
 const MIN_BLOB_BYTES = 128;
+/**
+ * Largest blob one PostgreSQL row takes. The store's PostgreSQL client
+ * (postgres.js) binds and reads `bytea` as hex text, two bytes on the wire
+ * per byte stored, and PostgreSQL bounds one value near 1 GB: half of
+ * {@link MAX_BLOB_BYTES} keeps the hex value where a binary 512 MiB one was,
+ * in the server's bound and in the client's memory. A larger blob is stored
+ * as parts (see {@link BLOB_PARTS_PATH}).
+ */
+const PG_MAX_BLOB_BYTES = 256 * 1024 * 1024;
 /** Room in a MySQL packet for the insert's statement and its other values, beside the blob. */
 const MYSQL_PACKET_HEADROOM = 1024 * 1024;
 /**
@@ -1720,6 +1759,7 @@ type PgOperation =
 	| "heartbeat"
 	| "release"
 	| "claimHolder"
+	| "readLease"
 	| "leaseSweep"
 	| "blob.insert"
 	| "blob.sizes"
@@ -3270,6 +3310,12 @@ function buildLeaseQueries(
 			`SELECT host, pid, CASE WHEN ${stale("heartbeat_at")} THEN 1 ELSE 0 END AS stale ` +
 				`FROM ${leases} WHERE session_id = @sid`,
 		),
+		// `stale`'s first disjunct holds once the clock passes heartbeat + window; its second already holds for a
+		// heartbeat ahead of `future`, which is tested first so the sum never meets a heartbeat near bigint's maximum.
+		read: sql(
+			`SELECT holder, CASE WHEN heartbeat_at > ${future} THEN ${now} ` +
+				`ELSE heartbeat_at + ${Math.trunc(expiryMs) + 1} END AS expiry FROM ${leases} WHERE session_id = @sid`,
+		),
 		sweepMarker: mysql
 			? sql(
 					`SELECT CASE WHEN ${sweepDue("heartbeat_at")} THEN 1 ELSE 0 END AS due FROM ${leases} ` +
@@ -3700,6 +3746,19 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 	 */
 	sweepExpiredLeases(): Promise<string[] | undefined> {
 		return this.#backend.sweepExpiredLeases();
+	}
+
+	/**
+	 * `sessionId`'s lease row as stored, `undefined` when there is none: read
+	 * alone, on PostgreSQL in a `READ ONLY` transaction, and never claimed,
+	 * refreshed or written. `holder` is the row's, `expiry` the first
+	 * database-clock millisecond at which another store may take the lease
+	 * over, as the database computes it with this store's expiry window (see
+	 * `LeaseQueries.read`), in the decimal digits it returned. Rejects with
+	 * the driver's error, and on SQLite, which keeps no lease rows.
+	 */
+	readLease(sessionId: string): Promise<SqlSessionLease | undefined> {
+		return this.#backend.readLease(sessionId);
 	}
 
 	/**
@@ -4140,8 +4199,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	readonly #sqliteFile: string | undefined;
 	readonly #expiryMs: number;
 	readonly #heartbeatMs: number;
-	/** This store's lease holder token: 128 random bits, made once per store, never the host or the pid. */
-	readonly #holder = randomBytes(16).toString("hex");
+	/** This store's lease holder token: the `holder` option, else 128 random bits, made once per store; never the host or the pid. */
+	readonly #holder: string;
 	/** The sessions this store claimed, by session id. */
 	readonly #leases = new Map<string, LeaseClaim>();
 	/**
@@ -4239,6 +4298,10 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				`SqlSessionStorage: maxBlobBytes must be an integer of at least ${MIN_BLOB_BYTES} (got ${String(maxBlobBytes)})`,
 			);
 		}
+		if (options.holder !== undefined && !isLeaseHolder(options.holder)) {
+			throw new Error("SqlSessionStorage: holder must be 32 lower-case hexadecimal digits");
+		}
+		this.#holder = options.holder ?? randomBytes(16).toString("hex");
 		this.#table = table;
 		this.#leaseTable = leaseTable;
 		this.#expiryMs = lease.expiryMs;
@@ -4745,6 +4808,19 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 			logger.debug("SqlSessionStorage could not read a session lease", { sessionId, error: toError(err).message });
 			return undefined;
 		}
+	}
+
+	/** See {@link SqlSessionStorage.readLease}. */
+	async readLease(sessionId: string): Promise<SqlSessionLease | undefined> {
+		const lease = this.#q.lease;
+		if (!lease) throw new Error("SqlSessionStorage: a SQLite store keeps no lease rows to read");
+		const opening = this.#pendingOpen();
+		if (opening) await opening;
+		const [row] = (await this.#readOne("readLease", lease.read, { sid: sessionId })) as Array<{
+			holder: string;
+			expiry: number | bigint | string;
+		}>;
+		return row ? { holder: row.holder, expiry: String(row.expiry) } : undefined;
 	}
 
 	/** Take the SQLite OS lock of `sessionId`, or share this process's; `null` while another process holds it. */
@@ -7656,7 +7732,7 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	 * refusal at start-up, before this sends anything.
 	 */
 	maxBlobBytes(): Promise<number> {
-		const bound = Math.min(this.#maxRowBlobBytes, MAX_BLOB_BYTES);
+		const bound = Math.min(this.#maxRowBlobBytes, this.#adapter === "postgres" ? PG_MAX_BLOB_BYTES : MAX_BLOB_BYTES);
 		const query = this.#q.maxPacket;
 		if (!query) return Promise.resolve(bound);
 		const opening = this.#pendingOpen();

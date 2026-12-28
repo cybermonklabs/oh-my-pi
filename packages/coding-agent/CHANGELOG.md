@@ -6,6 +6,7 @@ The fork's earlier release notes are archived in [packages/coding-agent/CHANGELO
 
 ### Breaking Changes
 
+- SQL session storage opens a PostgreSQL connection string (`postgres://`, `postgresql://`) with postgres.js 4.4.0 instead of `Bun.SQL`, so `sslnegotiation=direct` and `sslrootcert` in the string now take effect; a string with no scheme that `Bun.SQL` opened as PostgreSQL (`host:5432/db`) is refused. On PostgreSQL one blob row holds at most 256 MiB, as postgres.js sends `bytea` as hex text; a larger blob is stored in parts.
 - Extension delete brokers need `checkLocks` on every platform to remove paths the agent cannot inspect. On Linux, write brokers also need `checkLocks` for those paths.
 - Removed built-in historical-session consultation (`seance`, `sourceSession` and `/seance`), including source-artifact lookups. Saved transcripts and artifacts remain readable, but archived consults cannot be revived.
 - Rust SDK: `SessionTree::tree` is a `DeepJson<Vec<Map<String, Value>>>`, which derefs to the list of roots and drops a tree of any depth without overflowing the stack; take the list out with `into_inner()` and drop it with `drop_deep`
@@ -44,6 +45,7 @@ The fork's earlier release notes are archived in [packages/coding-agent/CHANGELO
 
 ### Added
 
+- `omp session store-check --json --session <id>` reports what the configured PostgreSQL session store reached (`driver`, `driverVersion`, `runtime`, `runtimeVersion`, `tls` as measured on the socket, `read`, `lease`, `detail`) and that session's lease row, writing nothing. `SqlSessionStorage.readLease(sessionId)` reads a lease row's holder and expiry; `SqlSessionStorage`'s `holder` option and `OMP_SESSION_SQL_LEASE_HOLDER` set the holder a store claims sessions as.
 - A built-in `anthropic`, `openai` or `google` provider whose `baseUrl` is a LiteLLM model gateway can set `gateway: litellm` in models.yml: it then offers the chat models the gateway lists for it, read from each entry's own `mode` and asked for with the entry's configured `apiKey`, and keeps that list in a cache row of its own (docs/models.md, "A built-in provider at a LiteLLM gateway").
 - Added `tui.scrollbackRows` (default 10000), the rows of scrollback your terminal keeps: a long inline session drops from memory the transcript blocks whose every row is past that much scrollback above the screen, and a resize or theme redraw writes only the rest; older rows stay in the terminal's scrollback until it drops them. `/debug` transcript dumps say how many blocks left. `0` keeps every block, as before.
 - A release build can name itself: `OMP_BUILD_VERSION` (a leading `v` dropped) is compiled into the binary, and `omp --version` prints it, e.g. `omp/18.18.6-sami.20261215-204018`. Without it, `--version` prints the package version as before; the running environment cannot change a compiled binary's value.

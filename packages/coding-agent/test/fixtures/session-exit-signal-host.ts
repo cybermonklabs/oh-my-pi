@@ -41,7 +41,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import type { SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { logger, postmortem } from "@oh-my-pi/pi-utils";
-import { SQL } from "bun";
+import { openTestStoreClient } from "../helpers/sql-session-storage";
 
 postmortem.installProcessHandlers();
 
@@ -158,7 +158,7 @@ if (mode === "queued") {
 } else {
 	const [url, table] = rest;
 	if (!url || !table) throw new Error("postgres: expected <url> <table>");
-	storage = await SqlSessionStorage.create({ client: new SQL(url), table, createTable: !pending });
+	storage = await SqlSessionStorage.create({ client: openTestStoreClient(url), table, createTable: !pending });
 }
 
 const model = getBundledModel("anthropic", "claude-sonnet-4-5");

@@ -54,6 +54,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
+import { openTestStoreClient, type TestStoreClient } from "../helpers/sql-session-storage";
 import { reachesPostgresDirectly } from "./postgres-left-settings-harness";
 import { type LeaseDb, openLeaseDb, rejection, until } from "./sql-session-lease-fixture";
 
@@ -2483,7 +2484,10 @@ interface Reservation {
 }
 
 /** `client` for a store, recording in `reservations` each connection the store reserves, in order. */
-function countingReservations(client: SQL): { client: SqlSessionStorageClient; reservations: Reservation[] } {
+function countingReservations(client: TestStoreClient): {
+	client: SqlSessionStorageClient;
+	reservations: Reservation[];
+} {
 	const reservations: Reservation[] = [];
 	return {
 		reservations,
@@ -2499,7 +2503,7 @@ function countingReservations(client: SQL): { client: SqlSessionStorageClient; r
 					unsafe: (query, values) => connection.unsafe(query, values),
 					release() {
 						reservation.releases++;
-						connection.release();
+						return connection.release();
 					},
 					close() {
 						reservation.closes++;
@@ -2584,7 +2588,7 @@ const skipServerCases = !storeServer || unfit !== undefined;
 interface LeftTimeout {
 	readonly db: LeaseDb;
 	/** The store's client: its one connection holds the left value. */
-	readonly client: SQL;
+	readonly client: TestStoreClient;
 	readonly storage: SqlSessionStorage;
 	/** Each connection the store reserved, in order. */
 	readonly reservations: readonly Reservation[];
@@ -2610,13 +2614,13 @@ async function withLeftTimeout(
 	await using db = await openLeaseDb("postgres", storeUrl);
 	// The admin URL's login, else the store's own: a login may alter its own defaults.
 	const admin = new SQL(ADMIN_URL ?? storeUrl, { max: 2 });
-	let client: SQL | undefined;
+	let client: TestStoreClient | undefined;
 	let storage: SqlSessionStorage | undefined;
 	const held: Array<Promise<void>> = [];
 	try {
 		await admin.unsafe(`ALTER ROLE ${target} SET transaction_timeout = '${loginDefault}'`);
 		// One connection, opened after that, so the store reserves the one this client leaves its setting on.
-		client = new SQL(storeUrl, { max: 1 });
+		client = openTestStoreClient(storeUrl, { max: 1 });
 		const [fresh] = (await client.unsafe("SHOW transaction_timeout")) as Array<Record<string, unknown>>;
 		expect(fresh?.transaction_timeout).toBe(loginDefault);
 		await client.unsafe(`SET transaction_timeout = '${left}'`);
@@ -2651,7 +2655,7 @@ async function withLeftTimeout(
 		} finally {
 			for (const lock of held) await lock.catch(() => undefined);
 			await storage?.drain().catch(() => undefined);
-			await client?.close();
+			await client?.end();
 			await admin.close();
 		}
 	}

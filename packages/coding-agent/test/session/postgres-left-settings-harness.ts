@@ -22,10 +22,12 @@
 import { PG_APPLICATION_NAME } from "@oh-my-pi/pi-coding-agent/session/sql-session-postgres-settings";
 import type {
 	SqlSessionStorageClient,
+	SqlSessionStorageReservedConnection,
 	SqlSessionStorageResult,
 	SqlSessionStorageTransaction,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
-import { type ReservedSQL, SQL, type TransactionSQL } from "bun";
+import type { SQL } from "bun";
+import { openTestStoreClient } from "../helpers/sql-session-storage";
 
 /** The comment that begins every message the test itself sends on a connection the store gets. */
 export const LEFT_MARKER = "/* omp-left-setting-test */";
@@ -180,7 +182,7 @@ function connectionClosed(err: unknown): boolean {
 
 type Rows = Array<Record<string, unknown>>;
 
-async function backendPid(connection: ReservedSQL): Promise<number> {
+async function backendPid(connection: SqlSessionStorageTransaction): Promise<number> {
 	const [row] = (await connection.unsafe(`${LEFT_MARKER} SELECT pg_catalog.pg_backend_pid() AS pid`)) as Rows;
 	return Number(row?.pid);
 }
@@ -191,7 +193,11 @@ async function backendPid(connection: ReservedSQL): Promise<number> {
  * that takes effect from the next transaction (`SET SESSION
  * CHARACTERISTICS`) shows there.
  */
-async function leave(connection: ReservedSQL, setting: LeftSetting, statement: string): Promise<LeftRead> {
+async function leave(
+	connection: SqlSessionStorageTransaction,
+	setting: LeftSetting,
+	statement: string,
+): Promise<LeftRead> {
 	const results = (await connection.unsafe(
 		`${LEFT_MARKER} BEGIN; SELECT pg_catalog.pg_backend_pid() AS pid, ${setting.value} AS value; ${statement}; ` +
 			`COMMIT; SELECT ${setting.value} AS value`,
@@ -203,7 +209,7 @@ async function leave(connection: ReservedSQL, setting: LeftSetting, statement: s
 
 /** A client of `options.url` for the store; see the module comment. */
 export function leftClient(options: LeftClientOptions): LeftClient {
-	const sql = new SQL(options.url, { max: options.max });
+	const sql = openTestStoreClient(options.url, { max: options.max });
 	const record: LeftRecord = {
 		entry: options.entry,
 		pids: [],
@@ -222,7 +228,7 @@ export function leftClient(options: LeftClientOptions): LeftClient {
 	};
 
 	/** A reserved connection whose backend carries the left setting, and that backend's pid. */
-	const take = async (): Promise<{ connection: ReservedSQL; pid: number }> => {
+	const take = async (): Promise<{ connection: SqlSessionStorageReservedConnection; pid: number }> => {
 		for (let attempt = 1; ; attempt++) {
 			const connection = await sql.reserve();
 			try {
@@ -254,7 +260,7 @@ export function leftClient(options: LeftClientOptions): LeftClient {
 
 	/** Send one message of the store's on `executor` and record it. */
 	const send = async (
-		executor: ReservedSQL | TransactionSQL,
+		executor: SqlSessionStorageTransaction,
 		pid: number,
 		via: LeftMessage["via"],
 		query: string,
@@ -281,21 +287,20 @@ export function leftClient(options: LeftClientOptions): LeftClient {
 		}
 	};
 
-	// Bun's `begin` sends a bare BEGIN, and COMMIT or ROLLBACK at the end; they are recorded as the store's messages.
 	const transaction = async (
 		callback: (transaction: SqlSessionStorageTransaction) => Promise<void>,
 	): Promise<void> => {
 		const { connection, pid } = await take();
 		let begun = false;
 		try {
-			await connection.begin(async tx => {
-				begun = true;
-				record.messages.push({ pid, via: "transaction", sql: "BEGIN" });
-				await callback({ unsafe: (query, values) => send(tx, pid, "transaction", query, values) });
-			});
-			record.messages.push({ pid, via: "transaction", sql: "COMMIT" });
+			await send(connection, pid, "transaction", "BEGIN", undefined);
+			begun = true;
+			await callback({ unsafe: (query, values) => send(connection, pid, "transaction", query, values) });
+			await send(connection, pid, "transaction", "COMMIT", undefined);
 		} catch (err) {
-			if (begun && !connectionClosed(err)) record.messages.push({ pid, via: "transaction", sql: "ROLLBACK" });
+			if (begun && !connectionClosed(err)) {
+				await send(connection, pid, "transaction", "ROLLBACK", undefined).catch(() => undefined);
+			}
 			throw err;
 		} finally {
 			connection.release();
@@ -335,7 +340,7 @@ export function leftClient(options: LeftClientOptions): LeftClient {
 		options: sql.options,
 		unsafe,
 		transaction,
-		end: () => sql.close(),
+		end: () => sql.end(),
 		...(options.reserve === false ? {} : { reserve }),
 	};
 
@@ -373,7 +378,7 @@ export function leftClient(options: LeftClientOptions): LeftClient {
 			await connection.close();
 		},
 		async end() {
-			await sql.close({ timeout: 0 });
+			await sql.end();
 		},
 	};
 }

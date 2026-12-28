@@ -40,10 +40,9 @@ import { storedPromptSummaryOf } from "@oh-my-pi/pi-coding-agent/session/stored-
 import * as promptBuilder from "@oh-my-pi/pi-coding-agent/system-prompt";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import type { ContextUsage } from "@oh-my-pi/pi-coding-agent/modes/view-model/status-line/types";
-import { SQL } from "bun";
 import { answer, withoutCacheControl } from "../helpers/anthropic-gateway";
 import { byteSize } from "../helpers/longest-value";
-import { dropSessionStoreTables, openTestSqlClient } from "../helpers/sql-session-storage";
+import { dropSessionStoreTables, openTestStoreClient, type TestStoreClient } from "../helpers/sql-session-storage";
 import { type FullHistoryReadChecks, watchFullHistoryReads } from "./reducer-readers";
 import {
 	damageOlderLines,
@@ -329,17 +328,13 @@ let tableSeq = 0;
 /** One backend's store: a fresh table, the counter on its client, and the cleanup that drops the tables. */
 class Db {
 	readonly table = `omp_m6_reads_${process.pid}_${Date.now().toString(36)}_${tableSeq++}`;
-	readonly client: InstanceType<typeof SQL>;
+	readonly client: TestStoreClient;
 	readonly counter = new Counter();
 	readonly #dir: TempDir | undefined;
 
 	constructor(adapter: SqlSessionStorageAdapter, url: string) {
-		if (adapter === "sqlite") {
-			this.#dir = TempDir.createSync("@omp-m6-reads-sqlite-");
-			this.client = openTestSqlClient(`sqlite:${this.#dir.join("sessions.sqlite")}`);
-		} else {
-			this.client = new SQL(url);
-		}
+		if (adapter === "sqlite") this.#dir = TempDir.createSync("@omp-m6-reads-sqlite-");
+		this.client = openTestStoreClient(this.#dir ? `sqlite:${this.#dir.join("sessions.sqlite")}` : url);
 	}
 
 	open(): Promise<SqlSessionStorage> {
@@ -1050,7 +1045,7 @@ let markSeq = 0;
  */
 async function reviewStore(adapter: SqlSessionStorageAdapter, url: string, root: string) {
 	const table = `omp_m6_marks_${process.pid}_${markSeq++}`;
-	const client = openTestSqlClient(adapter === "sqlite" ? `sqlite:${root}/db-${table}.sqlite` : url);
+	const client = openTestStoreClient(adapter === "sqlite" ? `sqlite:${root}/db-${table}.sqlite` : url);
 	const wrapped = new Counter().wrap(client);
 	const open = () => SqlSessionStorage.create({ client: wrapped, table });
 	const holder = await open();

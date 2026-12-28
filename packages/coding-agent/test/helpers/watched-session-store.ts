@@ -13,7 +13,7 @@ import {
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { RedisClient } from "bun";
 import { Longest, recordMethod } from "./longest-value";
-import { dropSessionStoreTables, openTestSqlClient } from "./sql-session-storage";
+import { dropSessionStoreTables, openTestStoreClient } from "./sql-session-storage";
 
 /** The interface methods of a backend that {@link BackendWatch} wraps, where the backend has them. */
 const BACKEND_METHODS = [
@@ -154,7 +154,7 @@ export async function openStore(kind: StoreKind, url: string, watch: BackendWatc
 		};
 	}
 	const dir = kind === "sqlite" ? TempDir.createSync("@omp-watched-store-db-") : undefined;
-	const client = openTestSqlClient(dir ? `sqlite:${dir.join("sessions.sqlite")}` : url);
+	const client = openTestStoreClient(dir ? `sqlite:${dir.join("sessions.sqlite")}` : url);
 	const leaseTable = `${name}_leases`;
 	const storage = await openWatched(
 		SqlSessionStorage,

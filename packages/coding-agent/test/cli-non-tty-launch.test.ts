@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { SqlSessionStorage } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { SQL } from "bun";
+import { openTestStoreClient } from "./helpers/sql-session-storage";
 
 // Launch-mode selection without a terminal on stdin (scripts, CI, `</dev/null`).
 // Before: a bare or prompt-carrying launch chose interactive mode, booted the TUI
@@ -401,7 +402,7 @@ describe.skipIf(!POSTGRES_URL)("--no-session under session.storage: sql on Postg
 		const dsnFile = tempDir.join("dsn");
 		await Bun.write(dsnFile, `${url}\n`);
 		// The store's tables exist, as they do in every deployment, so the lock has something to hold.
-		const setup = new SQL(url);
+		const setup = openTestStoreClient(url);
 		const made = await SqlSessionStorage.create({ client: setup });
 		await made.drain();
 		await setup.end();

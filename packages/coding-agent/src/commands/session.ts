@@ -7,17 +7,23 @@
  * `omp session moved <session> --to <label>` marks the copy left behind stale
  * so resuming it forks instead of continuing it, and
  * `omp session lease --json -- <id>...` reports which sessions a running omp owns
- * without taking their ownership leases.
+ * without taking their ownership leases, and `omp session store-check --json
+ * --session <id>` reports what the configured PostgreSQL session store reached
+ * and that session's lease row, writing nothing.
  */
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { Args, CliUsageError, Command, Flags } from "@oh-my-pi/pi-utils/cli";
 import { sessionHelp as commandHelp } from "../cli/command-help";
 import { installSessionStorageForCommand, resolveSessionFileArg } from "../cli/session-arg";
+import { Settings } from "../config/settings";
 import { SessionMoveRefusedError } from "../session/session-manager";
 import { defaultSessionStorage, probeSessionLeases } from "../session/session-storage";
 import {
 	assertSessionsOnDisk,
+	checkSessionStore,
 	NO_SESSION_LEASE_REASON,
+	type SessionStoreCheck,
+	SessionStorageConfigError,
 	SessionStorageUnsupportedError,
 } from "../session/session-storage-config";
 import {
@@ -28,14 +34,16 @@ import {
 	type UnpackMode,
 } from "../session/session-transfer";
 
-const ACTIONS = ["pack", "unpack", "moved", "lease"] as const;
+const ACTIONS = ["pack", "unpack", "moved", "lease", "store-check"] as const;
 type SessionAction = (typeof ACTIONS)[number];
+type DiskAction = Exclude<SessionAction, "store-check">;
 
 const USAGE: Record<SessionAction, string> = {
 	pack: "omp session pack <session> <out.tar>",
 	unpack: "omp session unpack <archive.tar> --cwd <dir>",
 	moved: "omp session moved <session> --to <label>",
 	lease: "omp session lease [--json] -- <session-id>...",
+	"store-check": "omp session store-check --json --session <session-id>",
 };
 
 const UNPACK_NOTE: Record<UnpackMode, string> = {
@@ -51,7 +59,7 @@ const UNPACK_NOTE: Record<UnpackMode, string> = {
  * lease a probe reads, so each refuses rather than act on files that are not
  * the session.
  */
-const DISK_ONLY_REASONS: Record<SessionAction, string> = {
+const DISK_ONLY_REASONS: Record<DiskAction, string> = {
 	pack: "it archives a session file and its artifact directory from disk, and this store keeps the transcripts as database rows",
 	unpack: "it places a session file and its artifact directory on disk, where this store would never read them",
 	moved: "it marks the session file on disk as moved away, and this store keeps the session as a database row",
@@ -82,7 +90,7 @@ export default class Session extends Command {
 
 	static args = {
 		action: Args.string({
-			description: "pack, unpack, moved, or lease",
+			description: "pack, unpack, moved, lease, or store-check",
 			required: true,
 			options: ACTIONS,
 		}),
@@ -99,7 +107,10 @@ export default class Session extends Command {
 	static flags = {
 		cwd: Flags.string({ description: "Directory the session continues in on this machine (unpack)" }),
 		to: Flags.string({ description: "Where the session went, e.g. a machine name (moved)" }),
-		json: Flags.boolean({ description: "Print {held, unknown} session id lists as JSON (lease)" }),
+		json: Flags.boolean({
+			description: "Print JSON: {held, unknown} session id lists (lease); the report (store-check)",
+		}),
+		session: Flags.string({ description: "Session id whose lease row to read (store-check)" }),
 	};
 
 	static examples = [
@@ -107,6 +118,7 @@ export default class Session extends Command {
 		"# Unpack it on another machine; prints the session file path\n  omp session unpack /tmp/session.tar --cwd ~/src/project",
 		"# Mark the local copy stale; resuming it later forks it\n  omp session moved <file>.jsonl --to cloud",
 		"# List which of these sessions a running omp owns, without taking ownership (`--` keeps ids starting with `-` from parsing as options)\n  omp session lease --json -- <id> <id>",
+		"# Report what the configured PostgreSQL session store reached and the session's lease row, writing nothing\n  omp session store-check --json --session <id>",
 	];
 
 	async run(): Promise<void> {
@@ -114,6 +126,12 @@ export default class Session extends Command {
 		const action = args.action ?? "";
 		if (!isSessionAction(action)) throw new CliUsageError(`Unknown action: ${action}`);
 		const usage = USAGE[action];
+		if (action === "store-check") {
+			await this.#storeCheck(flags, argv, usage);
+			return;
+		}
+		if (flags.session !== undefined)
+			throw new CliUsageError(`--session only applies to store-check. Usage: ${usage}`);
 		if (!(await installSessionStorageForCommand())) return;
 		try {
 			assertSessionsOnDisk(defaultSessionStorage(), `omp session ${action}`, DISK_ONLY_REASONS[action]);
@@ -179,6 +197,38 @@ export default class Session extends Command {
 			}
 			throw error;
 		}
+	}
+
+	/**
+	 * `store-check`: opens no store the way other actions do (that opening claims sessions and makes tables), only
+	 * {@link checkSessionStore}'s; prints its report as one JSON line and exits 0 once printed.
+	 */
+	async #storeCheck(
+		flags: { cwd?: string; to?: string; json?: boolean; session?: string },
+		argv: string[],
+		usage: string,
+	): Promise<void> {
+		if (flags.cwd !== undefined || flags.to !== undefined) {
+			throw new CliUsageError(`--cwd and --to do not apply to store-check. Usage: ${usage}`);
+		}
+		if (argv.length > 1) throw new CliUsageError(`Unexpected argument "${argv.at(-1)}". Usage: ${usage}`);
+		if (flags.json !== true) throw new CliUsageError(`store-check prints JSON only: pass --json. Usage: ${usage}`);
+		const sessionId = flags.session?.trim();
+		if (!sessionId) throw new CliUsageError(`Missing --session <session-id>. Usage: ${usage}`);
+		let report: SessionStoreCheck;
+		try {
+			report = await checkSessionStore({
+				settings: await Settings.loadReadOnly({ cwd: process.cwd() }),
+				env: process.env,
+				sessionId,
+			});
+		} catch (error) {
+			if (!(error instanceof SessionStorageConfigError)) throw error;
+			process.stderr.write(`${chalk.red(`error: ${error.message}`)}\n`);
+			process.exitCode = 1;
+			return;
+		}
+		process.stdout.write(`${JSON.stringify(report)}\n`);
 	}
 
 	/** A session path or id resolved to a file, with lookup failures reported as transfer errors. */

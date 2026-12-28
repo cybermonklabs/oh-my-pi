@@ -23,7 +23,7 @@ import {
 	type SqlSessionStorageTransaction,
 } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { SQL } from "bun";
-import { dropSessionStoreTables } from "../helpers/sql-session-storage";
+import { dropSessionStoreTables, openTestStoreClient } from "../helpers/sql-session-storage";
 import {
 	type GatedClient,
 	gatedClient,
@@ -797,7 +797,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				await storage.writeText(file, transcript(ID, "before"));
 				await storage.drain();
 
-				// This pauses the transaction after UPDATE, before Bun.SQL can send COMMIT. Real timers are necessary:
+				// This pauses the transaction after UPDATE and before COMMIT. Real timers are necessary:
 				// PostgreSQL's server-side idle-in-transaction clock and the fence's lock timeout are the behavior under test.
 				gate.close();
 				await gate.paused();
@@ -980,7 +980,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				await using db = await openLeaseDb(adapter, url ?? "");
 				const lease = { expiryMs: 20_000, heartbeatMs: 300 };
 				// One connection, so the session-level setting below is the one every statement meets.
-				const single = new SQL(db.dsn, { max: 1 });
+				const single = openTestStoreClient(db.dsn, { max: 1 });
 				let refusedStatements = 0;
 				const observe = (executor: SqlSessionStorageTransaction): SqlSessionStorageTransaction => ({
 					async unsafe(query, values) {
@@ -994,7 +994,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				});
 				const observed: SqlSessionStorageClient = {
 					options: single.options,
-					unsafe: observe(single as unknown as SqlSessionStorageTransaction).unsafe,
+					unsafe: observe(single).unsafe,
 					transaction: callback => single.transaction(transaction => callback(observe(transaction))),
 					end: () => single.end(),
 					...reserveWrapped(single, observe),
@@ -1034,12 +1034,12 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				await using db = await openLeaseDb(adapter, url ?? "");
 				// One connection whose own lock_timeout is 1 s, as an SDK caller may set it: a start parameter, the value
 				// each store transaction's opening keeps (`SET LOCAL lock_timeout TO DEFAULT`).
-				const single = new SQL(db.dsn, { max: 1, connection: { lock_timeout: "1s" } });
+				const single = openTestStoreClient(db.dsn, { max: 1, connection: { lock_timeout: "1s" } });
 				const storage = await db.open({
 					lease: STILL,
 					wrap: client => {
 						void client.end?.();
-						return single as unknown as SqlSessionStorageClient;
+						return single;
 					},
 				});
 				const file = sessionFile(db);
@@ -1133,7 +1133,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			await using db = await openLeaseDb(adapter, url ?? "");
 			await db.open();
 			await db.sql(`DROP TABLE ${db.leaseTable}`);
-			const client = new SQL(db.dsn);
+			const client = openTestStoreClient(db.dsn);
 			try {
 				const options = { client, table: db.table, leaseTable: db.leaseTable, createTable: false };
 				const error = await rejection(SqlSessionStorage.create({ ...options, claims: true }));
@@ -1518,6 +1518,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 			async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
 				const role = `lease_agent_${process.pid}`;
+				const password = Bun.randomUUIDv7();
 				const parts = `${db.table}_parts`;
 				const blobs = `${db.table}_blobs`;
 				const refs = `${db.table}_refs`;
@@ -1535,7 +1536,7 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 					`CREATE TABLE ${db.leaseTable} (session_id TEXT PRIMARY KEY, holder TEXT NOT NULL, host TEXT NOT NULL, ` +
 						"pid BIGINT NOT NULL, acquired_at BIGINT NOT NULL, heartbeat_at BIGINT NOT NULL)",
 					`CREATE INDEX ${db.leaseTable}_holder ON ${db.leaseTable} (holder)`,
-					`CREATE ROLE ${role} LOGIN`,
+					`CREATE ROLE ${role} LOGIN PASSWORD '${password}'`,
 					`GRANT USAGE, CREATE ON SCHEMA public TO ${role}`,
 					`GRANT SELECT, INSERT, UPDATE, DELETE ON ${db.table}, ${parts}, ${blobs}, ${refs}, ${db.leaseTable} TO ${role}`,
 				]) {
@@ -1543,7 +1544,8 @@ for (const { adapter, url } of ROW_LEASE_BACKENDS) {
 				}
 				const agentUrl = new URL(db.dsn);
 				agentUrl.username = role;
-				const client = new SQL(agentUrl.toString());
+				agentUrl.password = password;
+				const client = openTestStoreClient(agentUrl.toString());
 				try {
 					const storage = await SqlSessionStorage.create({
 						client,

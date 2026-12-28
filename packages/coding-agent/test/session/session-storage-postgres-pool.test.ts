@@ -41,10 +41,6 @@ async function connectionPids(monitor: SQL, applicationName: string): Promise<nu
 	return rows.map(row => Number(row.pid));
 }
 
-/**
- * Polls wall-clock time because Bun.SQL owns this real PostgreSQL client's idle
- * reaper; fake Bun timers cannot advance it.
- */
 async function waitForConnectionCount(monitor: SQL, applicationName: string, expected: number): Promise<void> {
 	const deadline = Date.now() + IDLE_WAIT_TIMEOUT_MS;
 	while (Date.now() < deadline) {
@@ -113,8 +109,9 @@ describe.skipIf(!POSTGRES_DSN || POSTGRES_TRANSACTION_POOLER)("SQL session stora
 				)) ?? undefined;
 			expect(release).toBeFunction();
 
-			const warmPids = new Set(await connectionPids(monitor, applicationName));
-			expect(warmPids.size).toBe(POOL_MAX);
+			// The pool opens on demand, so the sequential start and claim need only one backend.
+			const warmPids = await connectionPids(monitor, applicationName);
+			expect(warmPids).toHaveLength(1);
 			const heartbeat = async () => {
 				const rows = await monitor.unsafe<{ heartbeat_at: string | bigint }[]>(
 					"SELECT heartbeat_at FROM public.omp_session_leases WHERE session_id = $1",
@@ -134,10 +131,7 @@ describe.skipIf(!POSTGRES_DSN || POSTGRES_TRANSACTION_POOLER)("SQL session stora
 					SESSION_LEASE_HEARTBEAT_MS + 5_000,
 					{ what: `PostgreSQL lease heartbeat ${beat}`, pollMs: 100 },
 				);
-				const currentPids = await connectionPids(monitor, applicationName);
-				expect(currentPids).not.toHaveLength(0);
-				// The spare may expire, but a heartbeat must not open a new connection.
-				expect(currentPids.filter(pid => !warmPids.has(pid))).toEqual([]);
+				expect(await connectionPids(monitor, applicationName)).toEqual(warmPids);
 			}
 			release?.();
 			release = undefined;

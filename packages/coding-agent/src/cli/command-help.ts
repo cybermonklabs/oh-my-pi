@@ -160,7 +160,7 @@ export const secretsHelp = {
 
 export const sessionHelp = {
 	description:
-		"Hand a session to another machine (pack, unpack, moved) or check which sessions a running omp owns (lease)",
+		"Hand a session to another machine (pack, unpack, moved), check which sessions a running omp owns (lease), or report what the PostgreSQL session store reached (store-check)",
 } satisfies CommandMetadata;
 
 export const shareHelp = {

@@ -13,7 +13,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { RedisClient } from "bun";
 import { byteSize, Longest, recordClient } from "./longest-value";
 import { cleanupRedisPrefix } from "./redis-session-fixture";
-import { dropSessionStoreTables, openTestSqlClient } from "./sql-session-storage";
+import { dropSessionStoreTables, openTestStoreClient } from "./sql-session-storage";
 
 export interface ReadCounts {
 	calls: number;
@@ -219,7 +219,7 @@ export async function memoryWindowStore(
 	}
 	const dir = kind === "sqlite" ? TempDir.createSync("@omp-memory-window-sqlite-") : undefined;
 	if (!dir && !url) throw new Error(`A disposable ${kind === "mysql" ? "MySQL" : "PostgreSQL"} URL is required`);
-	const client = openTestSqlClient(dir ? `sqlite:${dir.join("sessions.sqlite")}` : url!);
+	const client = openTestStoreClient(dir ? `sqlite:${dir.join("sessions.sqlite")}` : url!);
 	// Only the rows' values: a result array also carries its command tag ("SELECT"), which is no returned payload.
 	const wrapped = recordClient(client, new Longest(), undefined, (query, rows) =>
 		counter.record([...rows], query.includes("range_bytes")),
