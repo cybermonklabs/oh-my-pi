@@ -378,15 +378,7 @@ fn snapshot_store_matches_snapshot_contract_cases() {
 	);
 	let snapshot = relocating.by_hash(&destination, &moved).expect("relocated");
 	assert_eq!(&*snapshot.text, "A\n");
-	assert_eq!(
-		snapshot
-			.seen_lines
-			.expect("seen")
-			.iter()
-			.copied()
-			.collect::<Vec<_>>(),
-		vec![1]
-	);
+	assert_eq!(known_seen_lines(&relocating, &destination, &snapshot.text), vec![1]);
 
 	let shared = EditStore::new();
 	let shared_text = "shared\n";
@@ -422,16 +414,20 @@ fn snapshot_store_matches_snapshot_contract_cases() {
 		collide_b
 	);
 	collisions.record(&path, collide_a, Some(&[2]));
-	let seen = collisions
-		.by_content(&path, collide_a)
-		.expect("repeated collision")
-		.seen_lines
-		.expect("seen lines");
+	let seen = known_seen_lines(&collisions, &path, collide_a);
 	assert_eq!(
-		seen.iter().copied().collect::<Vec<_>>(),
+		seen,
 		vec![1, 2],
 		"still fuses identical repeated reads of one colliding text onto one snapshot"
 	);
+}
+
+/// The displayed lines the store's classifier reports for a retained text.
+fn known_seen_lines(store: &EditStore, path: &omp_edit::Location, text: &str) -> Vec<u32> {
+	match store.provenance(omp_edit::store::Subject::Text(path, text)) {
+		omp_edit::store::Provenance::Known(Some(seen)) => seen.iter().copied().collect(),
+		other => panic!("expected recorded displayed lines, got {other:?}"),
+	}
 }
 
 #[test]

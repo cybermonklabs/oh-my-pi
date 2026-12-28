@@ -435,10 +435,15 @@ impl EditStore {
 	/// provenance was recorded.
 	#[napi]
 	pub fn seen_lines(&self, absolute_path: String, hash: String) -> Option<Vec<u32>> {
-		self
+		let key = store_key(&absolute_path);
+		let snapshot = self.inner.by_hash(&key, &hash)?;
+		match self
 			.inner
-			.by_hash(&store_key(&absolute_path), &hash)
-			.and_then(|s| s.seen_lines.map(|set| set.iter().copied().collect()))
+			.provenance(store::Subject::Text(&key, &snapshot.text))
+		{
+			store::Provenance::Known(seen) => seen.map(|set| set.iter().copied().collect()),
+			store::Provenance::Dropped | store::Provenance::Unknown => None,
+		}
 	}
 
 	#[napi]

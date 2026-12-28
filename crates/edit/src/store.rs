@@ -49,10 +49,17 @@ pub const DEFAULT_MAX_VERSIONS_PER_PATH: usize = 4;
 /// the stale-tag reply instead of the unknown-tag one. Evicting the path
 /// forgets them with its versions.
 const MAX_ISSUED_TAGS_PER_PATH: usize = 64;
-/// Global ceiling on retained snapshot allocations, measured in estimated
-/// bytes. Hash-map buckets, allocator rounding, and caller-held snapshots are
-/// outside this budget.
-pub const DEFAULT_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+/// Ceiling on one store's retained snapshot allocations, in estimated bytes.
+///
+/// Hash-map buckets, allocator rounding, and caller-held snapshots are
+/// outside this budget. It is paid per live store, and one process holds
+/// many: an omp session can hold one for its own prompt mentions, one for its
+/// tools and one for each advisor, and a lead and each of its subagents hold
+/// their own. Past it the least recently used paths are evicted, and the tag
+/// of each evicted version joins the store's dropped tags: an edit that a
+/// dropped tag touches is refused until a re-read
+/// ([`Provenance::Dropped`]).
+pub const DEFAULT_MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 /// Files larger than this are never snapshotted from disk: they get a tag
 /// (up to [`MAX_TAGGED_FILE_BYTES`]) but no retained text.
 pub const MAX_SNAPSHOT_FILE_BYTES: u64 = 4 * 1024 * 1024;
@@ -64,6 +71,9 @@ pub const NOOP_HARD_LIMIT: u32 = 3;
 /// Displayed-line ranges kept, across all evicted versions, so a version
 /// recorded again after eviction regains what the session displayed of it.
 const MAX_RETIRED_RANGES: usize = 64 * 1024;
+/// Words of the set of dropped tags, one bit for each of the 65,536 tags:
+/// 8 KiB a store, allocated at the first eviction.
+const DROPPED_TAG_WORDS: usize = (u16::MAX as usize + 1) / 64;
 /// Added plus removed lines past which a version change stops aligning the two
 /// texts to carry seen lines (a formatter pass, a wholesale rewrite); only the
 /// unchanged leading lines, and trailing ones when the line count holds, carry.
@@ -71,18 +81,81 @@ const MAX_RETIRED_RANGES: usize = 64 * 1024;
 const CARRY_MAX_EDITS: usize = 1024;
 
 /// One full-file version observed at a point in time.
+///
+/// Its displayed lines are private: outside this module a check reads them
+/// only through [`EditStore::provenance`]. Neither a field read nor a pattern
+/// compiles there:
+///
+/// ```compile_fail
+/// fn shown(snapshot: &omp_edit::store::Snapshot) -> bool {
+/// 	snapshot.seen_lines.is_some()
+/// }
+/// ```
+///
+/// ```compile_fail
+/// fn shown(snapshot: omp_edit::store::Snapshot) -> bool {
+/// 	let omp_edit::store::Snapshot { seen_lines, .. } = snapshot;
+/// 	seen_lines.is_some()
+/// }
+/// ```
+///
+/// The same shapes compile for a public field:
+///
+/// ```
+/// fn tagged(snapshot: omp_edit::store::Snapshot) -> bool {
+/// 	let omp_edit::store::Snapshot { hash, .. } = &snapshot;
+/// 	!hash.is_empty() && !snapshot.hash.is_empty()
+/// }
+/// ```
 #[derive(Debug, Clone)]
 pub struct Snapshot {
 	/// Canonical location this version belongs to.
-	pub path:       Location,
+	pub path:   Location,
 	/// Full LF-normalized, BOM-stripped text.
-	pub text:       Arc<str>,
+	pub text:   Arc<str>,
 	/// Four-character content tag.
-	pub hash:       String,
+	pub hash:   String,
 	/// Lines displayed from this version, when provenance was recorded. Shared
 	/// so lookups hand out snapshots without copying a set that holds one entry
-	/// per displayed line.
-	pub seen_lines: Option<Arc<BTreeSet<u32>>>,
+	/// per displayed line. Private: a check reads them through
+	/// [`EditStore::provenance`], which also answers for versions that went.
+	seen_lines: Option<Arc<BTreeSet<u32>>>,
+}
+
+/// What a store can say of the reads behind a text or a tag at a path:
+/// [`EditStore::provenance`]'s answer.
+///
+/// Every check that reads what a read displayed, or decides which file or
+/// which version a tag belongs to, takes this one answer: which lines an edit
+/// may anchor on, which lines a new version keeps from its parent, a reveal,
+/// a read's rows, the wrong-file check, and a missing path's rebind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Provenance {
+	/// A retained version: the one with exactly the text, or the newest with
+	/// the tag. Its displayed lines: `None` when no provenance was recorded
+	/// (an edit may anchor anywhere), an empty set for content the session
+	/// wrote, else the lines displayed.
+	Known(Option<Arc<BTreeSet<u32>>>),
+	/// Not known, and a version under the tag was evicted. Which version, and
+	/// so which file and lines, the tag was issued for is lost: every edit,
+	/// append, rebind or reveal it touches is refused until a re-read.
+	Dropped,
+	/// Not known, and no version under the tag was evicted: as after a
+	/// restart, which lines were displayed is unknown.
+	Unknown,
+}
+
+/// What [`EditStore::provenance`] classifies.
+#[derive(Debug, Clone, Copy)]
+pub enum Subject<'a> {
+	/// A text at a path; known when a retained version holds exactly it.
+	Text(&'a Location, &'a str),
+	/// A tag at a path; known when a retained version there holds it.
+	Tag(&'a Location, &'a str),
+	/// A tag at no path in particular, for a rebind that must know every file
+	/// the tag was issued for: never known, dropped once any version under it
+	/// was evicted.
+	TagAnywhere(&'a str),
 }
 
 /// Clipboard registers threaded through one patch application.
@@ -252,6 +325,12 @@ struct StoreState {
 	histories:       HashMap<Location, PathHistory>,
 	retired:         VecDeque<RetiredProvenance>,
 	retired_ranges:  usize,
+	/// One bit a tag: set when a version under the tag is evicted (by the
+	/// byte ceiling, the path limit, the per-path version limit, or a move
+	/// that leaves it no slot), and only [`EditStore::clear`] or the store's
+	/// end empties it. Empty until the first eviction, then
+	/// [`DROPPED_TAG_WORDS`] words. Read by [`classify`] alone.
+	dropped_tags:    Vec<u64>,
 	clipboard:       Clipboard,
 	noop:            HashMap<Location, (u64, u32)>,
 	clock:           u64,
@@ -270,6 +349,7 @@ impl Default for StoreState {
 			histories:       HashMap::new(),
 			retired:         VecDeque::new(),
 			retired_ranges:  0,
+			dropped_tags:    Vec::new(),
 			clipboard:       Clipboard::default(),
 			noop:            HashMap::new(),
 			clock:           0,
@@ -348,7 +428,8 @@ impl EditStore {
 	/// their number and content, and restrict the new version the edit's
 	/// response rows then join. With no retained version of `before` (or an
 	/// unrestricted one) the edit could anchor anywhere, so every such line
-	/// carries.
+	/// carries, unless a version under its tag was evicted
+	/// ([`Provenance::Dropped`]): then none carries.
 	pub fn record_edit(&self, path: &Location, before: &str, after: &str) -> String {
 		self.record_version(path, after, None, Some(before))
 	}
@@ -374,6 +455,7 @@ impl EditStore {
 		let max_versions = state.max_versions;
 		let restored = take_retired(&mut state, path, text);
 		let mut previous_bytes = 0;
+		let mut evicted = Vec::new();
 		let entry = state.histories.entry(path.to_owned());
 		let path_bytes = entry.key().capacity();
 		let history = entry
@@ -399,7 +481,14 @@ impl EditStore {
 				},
 				carried:  Vec::new(),
 			});
-			history.versions.truncate(max_versions);
+			// The versions past the limit go, and their tags with them.
+			let kept = max_versions.min(history.versions.len());
+			evicted.extend(
+				history
+					.versions
+					.drain(kept..)
+					.map(|version| version.snapshot.hash),
+			);
 			history.versions.first_mut()
 		} else {
 			None
@@ -415,35 +504,32 @@ impl EditStore {
 		}
 		let current_bytes = history.retained_bytes(path_bytes);
 		state.retained_bytes = state.retained_bytes - previous_bytes + current_bytes;
+		drop_tags(&mut state, evicted.iter().map(String::as_str));
 		evict(&mut state);
 		hash
 	}
 
 	/// Lines of the parent version (`parent`, else the current version) that
 	/// `text` keeps at the same number with the same content, filtered by what
-	/// the parent displayed.
+	/// the parent displayed ([`Provenance`]).
 	fn carried_from_parent(&self, path: &Location, text: &str, parent: Option<&str>) -> Vec<u32> {
-		let (head, parent_seen) = {
+		let (head, parent_provenance) = {
 			let state = self.inner.lock();
 			// A closed store keeps nothing: skip the diff.
 			if state.closed {
 				return Vec::new();
 			}
-			let versions = state
-				.histories
-				.get(path)
-				.map_or(&[][..], |history| history.versions.as_slice());
 			match parent {
-				Some(before) => (
-					None,
-					versions
-						.iter()
-						.find(|version| &*version.snapshot.text == before)
-						.and_then(|version| version.snapshot.seen_lines.clone()),
-				),
-				None => match versions.first() {
+				Some(before) => (None, provenance(&state, Subject::Text(path, before))),
+				None => match state
+					.histories
+					.get(path)
+					.and_then(|history| history.versions.first())
+				{
 					Some(version) => {
-						(Some(version.snapshot.text.clone()), version.snapshot.seen_lines.clone())
+						let head = version.snapshot.text.clone();
+						let found = provenance(&state, Subject::Text(path, &head));
+						(Some(head), found)
 					},
 					None => return Vec::new(),
 				},
@@ -455,7 +541,14 @@ impl EditStore {
 		if parent == text {
 			return Vec::new();
 		}
-		carried_seen_lines(parent, text, parent_seen.as_deref())
+		match parent_provenance {
+			Provenance::Known(seen) => carried_seen_lines(parent, text, seen.as_deref()),
+			// Only an edit's parent can be dropped (the current version is
+			// retained). None of its lines carries, and line 0, which no edit
+			// anchors, keeps the new version restricted until rows join it.
+			Provenance::Dropped => vec![0],
+			Provenance::Unknown => carried_seen_lines(parent, text, None),
+		}
 	}
 
 	/// Read, normalize, and record a file if it is readable and at most 4 MiB.
@@ -512,24 +605,57 @@ impl EditStore {
 		Some((self.record(&key, &normalized, seen_lines), version))
 	}
 
-	/// Union displayed lines into the most recent version matching a tag.
+	/// Union displayed lines into the most recent version matching a tag. A
+	/// read's rows that arrive after its own version was evicted join nothing:
+	/// the tag is dropped, and an edit under it waits for a re-read.
 	pub fn record_seen_lines(&self, path: &Location, hash: &str, lines: &[u32]) {
+		self.merge_seen_into(Subject::Tag(path, hash), lines);
+	}
+
+	/// Union revealed lines into the retained version of exactly `text` at
+	/// `path` (the version a reveal showed them from), so the edit the reveal
+	/// answers goes through when it is sent again.
+	pub fn record_seen_lines_of(&self, path: &Location, text: &str, lines: &[u32]) {
+		self.merge_seen_into(Subject::Text(path, text), lines);
+	}
+
+	/// Union `lines` into the retained version [`classify`] finds for
+	/// `subject`; nothing when it finds none.
+	fn merge_seen_into(&self, subject: Subject<'_>, lines: &[u32]) {
+		let (Subject::Text(path, _) | Subject::Tag(path, _)) = subject else {
+			return;
+		};
 		let mut state = self.inner.lock();
 		if state.closed {
 			return;
 		}
 		touch(&mut state, path);
-		if let Some(version) = state
+		let Found::Retained(_, index) = classify(&state, subject) else {
+			return;
+		};
+		let Some(version) = state
 			.histories
 			.get_mut(path)
-			.and_then(|h| h.versions.iter_mut().find(|v| v.snapshot.hash == hash))
-		{
-			let previous_bytes = version.retained_bytes();
-			merge_seen(version, Some(lines));
-			let current_bytes = version.retained_bytes();
-			state.retained_bytes = state.retained_bytes - previous_bytes + current_bytes;
-			evict(&mut state);
+			.and_then(|history| history.versions.get_mut(index))
+		else {
+			return;
+		};
+		let previous_bytes = version.retained_bytes();
+		merge_seen(version, Some(lines));
+		let current_bytes = version.retained_bytes();
+		state.retained_bytes = state.retained_bytes - previous_bytes + current_bytes;
+		evict(&mut state);
+	}
+
+	/// What the session's reads displayed of `subject` ([`Provenance`]): the
+	/// one route by which a check reads displayed lines or learns whether a
+	/// tag's version went. Refreshes path recency like [`Self::by_content`].
+	pub fn provenance(&self, subject: Subject<'_>) -> Provenance {
+		let mut state = self.inner.lock();
+		if let Subject::Text(path, _) | Subject::Tag(path, _) = subject {
+			touch(&mut state, path);
 		}
+		provenance(&state, subject)
 	}
 
 	/// Return the current version and refresh path recency.
@@ -677,9 +803,28 @@ impl EditStore {
 		} else {
 			Vec::new()
 		};
-		let mut hashes = BTreeSet::new();
-		merged.retain(|version| hashes.insert(version.snapshot.hash.clone()));
-		merged.truncate(max_versions);
+		// A version the move leaves no slot for, or another text under a tag
+		// the merged history already holds, goes, and its tag is dropped.
+		let mut evicted = Vec::new();
+		let mut kept_texts: HashMap<String, Arc<str>> = HashMap::new();
+		merged.retain(|version| {
+			let snapshot = &version.snapshot;
+			match kept_texts.get(&snapshot.hash) {
+				None => {
+					kept_texts.insert(snapshot.hash.clone(), snapshot.text.clone());
+					true
+				},
+				Some(kept) => {
+					if *kept != snapshot.text {
+						evicted.push(snapshot.hash.clone());
+					}
+					false
+				},
+			}
+		});
+		let kept = max_versions.min(merged.len());
+		evicted.extend(merged.drain(kept..).map(|version| version.snapshot.hash));
+		drop_tags(&mut state, evicted.iter().map(String::as_str));
 		// `extend` can leave room for both histories; keep only the slots a path
 		// may use.
 		merged.shrink_to(max_versions);
@@ -876,8 +1021,16 @@ fn evict(state: &mut StoreState) {
 	}
 }
 
-/// Keep what the session displayed of each version of an evicted history.
+/// Keep what the session displayed of each version of an evicted history,
+/// for a later record of exactly its text, and drop each version's tag.
 fn retire(state: &mut StoreState, path: &Location, history: &PathHistory) {
+	drop_tags(
+		state,
+		history
+			.versions
+			.iter()
+			.map(|version| version.snapshot.hash.as_str()),
+	);
 	for version in &history.versions {
 		let Some(seen) = version
 			.snapshot
@@ -932,6 +1085,89 @@ fn take_retired(state: &mut StoreState, path: &Location, text: &str) -> Option<V
 			.flat_map(|(start, end)| start..=end)
 			.collect(),
 	)
+}
+
+/// Note the tags of evicted versions in the dropped set.
+fn drop_tags<'a>(state: &mut StoreState, hashes: impl IntoIterator<Item = &'a str>) {
+	for tag in hashes.into_iter().filter_map(tag_bits) {
+		if state.dropped_tags.is_empty() {
+			state.dropped_tags = vec![0; DROPPED_TAG_WORDS];
+		}
+		state.dropped_tags[usize::from(tag) / 64] |= 1 << (tag % 64);
+	}
+}
+
+/// Where [`classify`] found a subject.
+enum Found<'a> {
+	/// The retained version at this index of the path's history.
+	Retained(&'a Location, usize),
+	/// No retained version, and a version under the tag was evicted.
+	Dropped,
+	/// No retained version, and no version under the tag was evicted.
+	Unknown,
+}
+
+/// The classifier behind [`Provenance`]: the retained version of a text (the
+/// one with exactly that text) or of a tag (the newest under it) at a path;
+/// else [`Found::Dropped`] when the tag is in the dropped set, else
+/// [`Found::Unknown`]. It alone reads the dropped set, and it alone matches
+/// a version to a text or a tag for a check.
+fn classify<'a>(state: &StoreState, subject: Subject<'a>) -> Found<'a> {
+	let versions = |path: &Location| {
+		state
+			.histories
+			.get(path)
+			.map_or(&[][..], |history| history.versions.as_slice())
+	};
+	let hash;
+	let tag = match subject {
+		Subject::Text(path, text) => {
+			if let Some(index) = versions(path)
+				.iter()
+				.position(|version| &*version.snapshot.text == text)
+			{
+				return Found::Retained(path, index);
+			}
+			hash = file_hash(text);
+			hash.as_str()
+		},
+		Subject::Tag(path, tag) => {
+			if let Some(index) = versions(path)
+				.iter()
+				.position(|version| version.snapshot.hash == tag)
+			{
+				return Found::Retained(path, index);
+			}
+			tag
+		},
+		Subject::TagAnywhere(tag) => tag,
+	};
+	let dropped = tag_bits(tag).is_some_and(|tag| {
+		state
+			.dropped_tags
+			.get(usize::from(tag) / 64)
+			.is_some_and(|word| word & (1 << (tag % 64)) != 0)
+	});
+	if dropped {
+		Found::Dropped
+	} else {
+		Found::Unknown
+	}
+}
+
+/// [`classify`]'s answer for `subject`, with the displayed lines of the
+/// retained version it found.
+fn provenance(state: &StoreState, subject: Subject<'_>) -> Provenance {
+	match classify(state, subject) {
+		Found::Retained(path, index) => Provenance::Known(
+			state.histories[path].versions[index]
+				.snapshot
+				.seen_lines
+				.clone(),
+		),
+		Found::Dropped => Provenance::Dropped,
+		Found::Unknown => Provenance::Unknown,
+	}
 }
 
 #[cfg(test)]
@@ -1564,5 +1800,369 @@ mod tests {
 				.unwrap();
 			assert_eq!(&*head.text, snapshot, "{name}");
 		}
+	}
+
+	/// Two texts with the same tag.
+	fn same_tag_pair() -> (String, String) {
+		let first = "line 0\n".to_owned();
+		let tag = file_hash(&first);
+		let second = (1..10_000_000_u32)
+			.map(|n| format!("line {n}\n"))
+			.find(|text| file_hash(text) == tag)
+			.expect("a same-tag text");
+		(first, second)
+	}
+
+	fn of(store: &EditStore, path: &Location, text: &str) -> Provenance {
+		store.provenance(Subject::Text(path, text))
+	}
+
+	fn seen(lines: &[u32]) -> Provenance {
+		Provenance::Known(Some(Arc::new(lines.iter().copied().collect())))
+	}
+
+	/// Every way a version leaves the store other than an explicit removal
+	/// drops its tag: the byte ceiling, the path limit, the per-path version
+	/// limit, and a move that leaves it no slot or merges another text under
+	/// its tag. A retained text stays known.
+	#[test]
+	fn every_eviction_drops_the_tag_of_each_version_it_removes() {
+		let (a, b) = (disk("/tmp/a.ts"), disk("/tmp/b.ts"));
+		// The byte ceiling: seventeen 1 MiB versions evict the first path.
+		let store = EditStore::new();
+		store.record(&a, "first\n", Some(&[1]));
+		let megabyte = format!("{}\n", "x".repeat(1024 * 1024 - 1));
+		for index in 0..17 {
+			store.record(&disk(format!("/tmp/filler-{index}")), &megabyte, None);
+		}
+		assert!(store.head(&a).is_none());
+		assert_eq!(of(&store, &a, "first\n"), Provenance::Dropped);
+		// The path limit.
+		let store = EditStore::with_limits(1, 4, usize::MAX);
+		store.record(&a, "first\n", Some(&[1]));
+		store.record(&b, "second\n", Some(&[1]));
+		assert_eq!(of(&store, &a, "first\n"), Provenance::Dropped);
+		assert_eq!(of(&store, &b, "second\n"), seen(&[1]));
+		// The per-path version limit.
+		let store = EditStore::with_limits(10, 1, usize::MAX);
+		store.record(&a, "one\n", Some(&[1]));
+		store.record(&a, "two\n", Some(&[1]));
+		assert_eq!(of(&store, &a, "one\n"), Provenance::Dropped);
+		assert_eq!(of(&store, &a, "two\n"), seen(&[1]));
+		// A move with no slot left for the destination's version.
+		let store = EditStore::with_limits(10, 1, usize::MAX);
+		store.record(&a, "source\n", Some(&[1]));
+		store.record(&b, "destination\n", Some(&[1]));
+		store.relocate(&a, &b);
+		assert_eq!(of(&store, &b, "destination\n"), Provenance::Dropped);
+		assert_eq!(of(&store, &b, "source\n"), seen(&[1]));
+		// A move that merges another text under the same tag.
+		let (first, second) = same_tag_pair();
+		let store = EditStore::with_limits(10, 4, usize::MAX);
+		store.record(&a, &first, Some(&[1]));
+		store.record(&b, &second, Some(&[2]));
+		store.relocate(&a, &b);
+		assert_eq!(of(&store, &b, &second), Provenance::Dropped);
+		assert_eq!(of(&store, &b, &first), seen(&[1]));
+	}
+
+	/// An explicit removal (a deleted file, an auto-repair) and a move that
+	/// merges the same text drop no tag; `clear` empties the set.
+	#[test]
+	fn removals_drop_no_tag_and_clear_empties_the_set() {
+		let (a, b) = (disk("/tmp/a.ts"), disk("/tmp/b.ts"));
+		let store = EditStore::with_limits(10, 4, usize::MAX);
+		let gone = store.record(&a, "gone\n", Some(&[1]));
+		store.invalidate(&a);
+		assert_eq!(store.provenance(Subject::TagAnywhere(&gone)), Provenance::Unknown);
+		let same = store.record(&a, "same\n", Some(&[1]));
+		store.record(&b, "same\n", Some(&[1]));
+		store.relocate(&a, &b);
+		assert_eq!(store.provenance(Subject::TagAnywhere(&same)), Provenance::Unknown);
+		let store = EditStore::with_limits(10, 1, usize::MAX);
+		let first = store.record(&a, "one\n", None);
+		store.record(&a, "two\n", None);
+		assert_eq!(store.provenance(Subject::TagAnywhere(&first)), Provenance::Dropped);
+		store.clear();
+		assert_eq!(store.provenance(Subject::TagAnywhere(&first)), Provenance::Unknown);
+		assert!(store.inner.lock().dropped_tags.is_empty());
+	}
+
+	/// A retained text is known whatever its tag's other texts did, and an
+	/// evicted text stays dropped while another text holds its tag.
+	#[test]
+	fn a_retained_text_is_known_beside_an_evicted_text_under_its_tag() {
+		let a = disk("/tmp/a.ts");
+		let (first, second) = same_tag_pair();
+		let store = EditStore::with_limits(10, 2, usize::MAX);
+		let tag = store.record(&a, &first, Some(&[1]));
+		store.record(&a, "other\n", Some(&[1]));
+		store.record(&a, &second, Some(&[2]));
+		assert_eq!(of(&store, &a, &first), Provenance::Dropped);
+		assert_eq!(of(&store, &a, &second), seen(&[2]));
+		assert_eq!(store.provenance(Subject::Tag(&a, &tag)), seen(&[2]));
+		assert_eq!(store.provenance(Subject::TagAnywhere(&tag)), Provenance::Dropped);
+		// A re-read retains the text again, with the lines it showed.
+		store.record(&a, &first, Some(&[1]));
+		assert!(matches!(of(&store, &a, &first), Provenance::Known(Some(seen)) if seen.contains(&1)));
+	}
+
+	/// A reveal joins the version it showed, not another text under its tag;
+	/// a read's rows that arrive after its version was evicted join nothing.
+	#[test]
+	fn reveals_and_rows_join_only_the_retained_version_they_name() {
+		let a = disk("/tmp/a.ts");
+		let (first, second) = same_tag_pair();
+		let store = EditStore::with_limits(10, 4, usize::MAX);
+		store.record(&a, &first, Some(&[1]));
+		store.record(&a, &second, Some(&[2]));
+		store.record_seen_lines_of(&a, &first, &[5]);
+		assert_eq!(of(&store, &a, &first), seen(&[1, 5]));
+		assert_eq!(of(&store, &a, &second), seen(&[2]));
+		let store = EditStore::with_limits(1, 4, usize::MAX);
+		let tag = store.record(&a, &first, None);
+		store.record(&disk("/tmp/b.ts"), "b\n", None);
+		store.record_seen_lines(&a, &tag, &[3]);
+		assert_eq!(of(&store, &a, &first), Provenance::Dropped);
+		store.record(&a, &first, Some(&[1]));
+		assert_eq!(of(&store, &a, &first), seen(&[1]));
+	}
+
+	/// An edit made from a text whose version was evicted carries none of its
+	/// lines (line 0 keeps the new version restricted); one made from a text
+	/// the store never held carries every unchanged line, as on a restart.
+	#[test]
+	fn an_edit_from_an_evicted_text_carries_none_of_its_lines() {
+		let a = disk("/tmp/a.ts");
+		let before = "one\ntwo\nthree\n";
+		let after = "one\ntwo\nthree\nfour\n";
+		let store = EditStore::with_limits(10, 1, usize::MAX);
+		store.record(&a, before, None);
+		store.record(&a, "x\n", None);
+		store.record_edit(&a, before, after);
+		assert_eq!(of(&store, &a, after), seen(&[0]));
+		let fresh = EditStore::new();
+		fresh.record_edit(&a, before, after);
+		assert_eq!(of(&fresh, &a, after), seen(&[1, 2, 3]));
+	}
+
+	/// The set is 8 KiB, allocated at the first eviction.
+	#[test]
+	fn the_dropped_set_is_8_kib_from_the_first_eviction() {
+		let store = EditStore::with_limits(1, 4, usize::MAX);
+		store.record(&disk("/tmp/a.ts"), "a\n", None);
+		assert_eq!(store.inner.lock().dropped_tags.capacity(), 0);
+		store.record(&disk("/tmp/b.ts"), "b\n", None);
+		store.record(&disk("/tmp/c.ts"), "c\n", None);
+		let state = store.inner.lock();
+		assert_eq!(state.dropped_tags.len() * size_of::<u64>(), 8 * 1024);
+		assert_eq!(state.dropped_tags.capacity(), state.dropped_tags.len());
+	}
+
+	/// The last byte of the string, char literal or line comment that starts
+	/// at `at`, or `None` when none does.
+	fn literal_end(bytes: &[u8], at: usize) -> Option<usize> {
+		let ident = |at: usize| bytes[at].is_ascii_alphanumeric() || bytes[at] == b'_';
+		let raw_prefix =
+			at == 0 || !ident(at - 1) || (bytes[at - 1] == b'b' && (at < 2 || !ident(at - 2)));
+		match bytes[at] {
+			b'r' if raw_prefix && matches!(bytes[at + 1], b'"' | b'#') => {
+				let hashes = bytes[at + 1..]
+					.iter()
+					.take_while(|&&byte| byte == b'#')
+					.count();
+				let open = at + 1 + hashes;
+				if bytes[open] != b'"' {
+					return None;
+				}
+				let close = [&b"\""[..], &vec![b'#'; hashes]].concat();
+				let found = bytes[open + 1..]
+					.windows(close.len())
+					.position(|window| window == close)?;
+				Some(open + found + close.len())
+			},
+			b'"' => {
+				let mut end = at + 1;
+				while bytes[end] != b'"' {
+					end += if bytes[end] == b'\\' { 2 } else { 1 };
+				}
+				Some(end)
+			},
+			b'\'' if bytes[at + 1] == b'\\' => {
+				let mut end = at + 3;
+				while bytes[end] != b'\'' {
+					end += 1;
+				}
+				Some(end)
+			},
+			b'\'' if bytes[at + 2] == b'\'' => Some(at + 2),
+			b'/' if bytes[at + 1] == b'/' => {
+				Some(at + bytes[at..].iter().position(|&byte| byte == b'\n')?)
+			},
+			_ => None,
+		}
+	}
+
+	/// The `}` that closes the `{` at `open`.
+	fn matching_brace(bytes: &[u8], open: usize) -> usize {
+		let (mut at, mut depth) = (open, 0);
+		loop {
+			if let Some(end) = literal_end(bytes, at) {
+				at = end + 1;
+				continue;
+			}
+			match bytes[at] {
+				b'{' => depth += 1,
+				b'}' => {
+					depth -= 1;
+					if depth == 0 {
+						return at;
+					}
+				},
+				_ => {},
+			}
+			at += 1;
+		}
+	}
+
+	/// Where the item starting at `at` ends (its `;` or its closing brace) and
+	/// where its body opens, if it has one.
+	fn item_extent(bytes: &[u8], mut at: usize) -> (usize, Option<usize>) {
+		let mut depth = 0_i32;
+		loop {
+			if let Some(end) = literal_end(bytes, at) {
+				at = end + 1;
+				continue;
+			}
+			match bytes[at] {
+				b'(' | b'[' => depth += 1,
+				b')' | b']' => depth -= 1,
+				b';' if depth <= 0 => return (at, None),
+				b'{' if depth <= 0 => return (matching_brace(bytes, at), Some(at)),
+				_ => {},
+			}
+			at += 1;
+		}
+	}
+
+	/// Each production function of `source` with its body. An item under
+	/// `#[cfg(test)]` (a test module, a test helper) is skipped.
+	fn function_bodies(source: &str) -> Vec<(String, String)> {
+		const PREFIXES: [&str; 10] = [
+			"fn ",
+			"pub fn ",
+			"pub(crate) fn ",
+			"pub(super) fn ",
+			"const fn ",
+			"pub const fn ",
+			"pub(crate) const fn ",
+			"async fn ",
+			"pub async fn ",
+			"pub(crate) async fn ",
+		];
+		let bytes = source.as_bytes();
+		let mut functions = Vec::new();
+		let (mut start, mut skip_to, mut test_item) = (0, 0, false);
+		for line in source.split_inclusive('\n') {
+			let line_start = start;
+			start += line.len();
+			let trimmed = line.trim_start();
+			if line_start < skip_to {
+				continue;
+			}
+			if trimmed.starts_with("#[cfg(test)]") {
+				test_item = true;
+				continue;
+			}
+			if trimmed.starts_with("#[") || trimmed.starts_with("//") || trimmed.trim().is_empty() {
+				continue;
+			}
+			let at = line_start + line.len() - trimmed.len();
+			if std::mem::take(&mut test_item) {
+				skip_to = item_extent(bytes, at).0 + 1;
+				continue;
+			}
+			let Some(after) = PREFIXES
+				.iter()
+				.find_map(|prefix| trimmed.strip_prefix(prefix))
+			else {
+				continue;
+			};
+			let name: String = after
+				.chars()
+				.take_while(|c| c.is_alphanumeric() || *c == '_')
+				.collect();
+			if let (close, Some(open)) = item_extent(bytes, at) {
+				functions.push((name, source[open..=close].to_owned()));
+			}
+		}
+		functions
+	}
+
+	/// Whether `body` names the identifier `ident` in any form (a field read,
+	/// a pattern, a struct literal, a local), other than as a call.
+	fn mentions(body: &str, ident: &str) -> bool {
+		let word = |c: char| c.is_alphanumeric() || c == '_';
+		body.match_indices(ident).any(|(at, _)| {
+			!body[..at].chars().next_back().is_some_and(word)
+				&& !body[at + ident.len()..]
+					.chars()
+					.next()
+					.is_some_and(|next| word(next) || next == '(')
+		})
+	}
+
+	/// The second guard beside the private field (the compile-fail examples
+	/// on [`Snapshot`]): inside this module, which the field's privacy does
+	/// not cover, every production function that names the displayed lines
+	/// or the dropped set is listed. A new one fails this test until it goes
+	/// through [`classify`], or is added here and reviewed.
+	#[test]
+	fn every_reader_of_displayed_lines_or_dropped_tags_is_listed() {
+		let names = |names: &[&str]| {
+			names
+				.iter()
+				.map(|name| (*name).to_owned())
+				.collect::<BTreeSet<_>>()
+		};
+		let functions = function_bodies(include_str!("store.rs"));
+		// The scan sees the functions it must: an empty scan would pass.
+		for name in ["classify", "provenance", "carried_from_parent", "merge_seen", "default"] {
+			assert!(functions.iter().any(|(found, _)| found == name), "{name} not found");
+		}
+		let readers = |ident: &str| {
+			functions
+				.iter()
+				.filter(|(_, body)| mentions(body, ident))
+				.map(|(name, _)| name.clone())
+				.collect::<BTreeSet<_>>()
+		};
+		// The dropped set: read by the classifier alone; set by evictions.
+		assert_eq!(readers("dropped_tags"), names(&["classify", "default", "drop_tags"]));
+		// The classifier answers through `provenance` and the merge of a reveal
+		// or a read's rows.
+		let callers = functions
+			.iter()
+			.filter(|(_, body)| body.contains("classify("))
+			.map(|(name, _)| name.clone())
+			.collect::<BTreeSet<_>>();
+		assert_eq!(callers, names(&["merge_seen_into", "provenance"]));
+		// Displayed lines: answered by `provenance`; recorded, merged, carried,
+		// counted and kept past eviction by the rest. `record`, `record_file`
+		// and `record_file_versioned` pass a read's lines in.
+		assert_eq!(
+			readers("seen_lines"),
+			names(&[
+				"carry_into",
+				"merge_seen",
+				"provenance",
+				"record",
+				"record_file",
+				"record_file_versioned",
+				"record_version",
+				"retained_bytes",
+				"retire",
+			])
+		);
 	}
 }

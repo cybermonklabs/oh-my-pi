@@ -315,6 +315,22 @@ pub fn tag_from_other_file_error(
 	)
 }
 
+/// Rejection for an edit that a dropped tag touches.
+///
+/// The store evicted a version under the tag, so which file and which lines
+/// the read that issued it showed are lost; the edit waits for a re-read.
+pub fn evicted_tag_error(authored: &str, tag: &str) -> EditError {
+	EditError::rejected(
+		Rejection::StaleTag,
+		format!(
+			"Edit rejected for {authored}: this session's store evicted a snapshot under hash \
+			 #{tag}, so which file and which lines the read behind that hash showed cannot be \
+			 checked. Nothing was applied. Re-read the file with `read` and put the edit under the \
+			 tag that read returns."
+		),
+	)
+}
+
 /// Construct a tag rejection from mismatch details.
 pub fn mismatch_error(details: &MismatchDetails) -> EditError {
 	let reason = if details.hash_recognized {

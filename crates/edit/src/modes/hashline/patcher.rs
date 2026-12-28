@@ -18,8 +18,8 @@ use super::{
 		wide_unseen_lines_message,
 	},
 	mismatch::{
-		MismatchDetails, format_header_only_message, mismatch_context_lines, mismatch_error,
-		tag_from_other_file_error, tag_path_missing_error,
+		MismatchDetails, evicted_tag_error, format_header_only_message, mismatch_context_lines,
+		mismatch_error, tag_from_other_file_error, tag_path_missing_error,
 	},
 	parser::ParseFailure,
 	recovery::{RecoveryArgs, Relocation, current_line_map, relocate_lines, try_recover},
@@ -30,7 +30,7 @@ use crate::{
 	engine::{FileOp as EngineFileOp, HeaderKind, Location, Resolved, StagedFile},
 	error::{EditError, Rejection},
 	files::FileSource,
-	store::{Clipboard, EditStore, Snapshot, file_hash, payload_hash},
+	store::{Clipboard, EditStore, Provenance, Subject, file_hash, payload_hash},
 };
 
 const SEEN_LINE_REVEAL_CAP: usize = 40;
@@ -167,8 +167,12 @@ pub(crate) fn mismatch(
 	// pasted from that file, and the other-file reply names it. Both checks run
 	// before the reply records the current version: issuing its tag can evict
 	// the oldest tag the path remembers, which may be the one this edit names.
-	let hash_recognized =
-		previous.is_some() || (tag_origin_paths.is_empty() && store.issued_hash(canonical, expected));
+	// A tag whose version the store evicted was issued too, even once its path
+	// went with it.
+	let hash_recognized = previous.is_some()
+		|| (tag_origin_paths.is_empty()
+			&& (store.issued_hash(canonical, expected)
+				|| store.provenance(Subject::TagAnywhere(expected)) == Provenance::Dropped));
 	// The reply hands back the current tag and prints the rows around each
 	// anchor in full, so those rows count as seen for a resend under it, minus
 	// the withheld authored numbers: a shift of one or two keeps them inside
@@ -314,12 +318,18 @@ struct VersionMap {
 }
 
 /// Snapshot histories newest-first into reusable shift mappings, skipping
-/// versions that displayed nothing.
-fn version_maps(versions: &[Snapshot], current_text: &str) -> Vec<VersionMap> {
-	versions
+/// versions that displayed nothing. Each version's displayed lines come from
+/// [`EditStore::provenance`].
+fn version_maps(store: &EditStore, canonical: &Location, current_text: &str) -> Vec<VersionMap> {
+	store
+		.versions(canonical)
 		.iter()
 		.filter_map(|version| {
-			let seen = version.seen_lines.clone()?;
+			let Provenance::Known(Some(seen)) =
+				store.provenance(Subject::Text(canonical, &version.text))
+			else {
+				return None;
+			};
 			if seen.is_empty() {
 				return None;
 			}
@@ -450,7 +460,7 @@ fn rescue_shifted_anchors(
 ) -> Result<Vec<u32>, EditError> {
 	let pending: BTreeSet<u32> = unseen.iter().copied().collect();
 	let current_lines: Vec<&str> = current_text.split('\n').collect();
-	let maps = version_maps(&store.versions(canonical), current_text);
+	let maps = version_maps(store, canonical, current_text);
 	let mut rescued = Vec::new();
 	for group in replace_groups(section)? {
 		let group_unseen: Vec<u32> = group
@@ -529,26 +539,30 @@ fn assert_seen_lines(
 	current: Option<&str>,
 	max_columns: usize,
 ) -> Result<(), EditError> {
-	let Some(snapshot) = store.by_content(canonical, text) else {
-		// No retained read (restart, store eviction): the tag still matches the
-		// file, but which rows were displayed whole is unknown. Lines within
-		// every display cap were shown whole wherever they were shown; a longer
-		// one may have been cut, and replacing it from a cut view drops its tail.
-		let wide = possibly_cut_anchors(section, blocks, text, max_columns)?;
-		if wide.is_empty() {
-			return Ok(());
-		}
-		return Err(EditError::rejected(
-			Rejection::UnseenLines,
-			unverified_wide_lines_message(section.path.as_str(), &wide),
-		));
+	let seen = match store.provenance(Subject::Text(canonical, text)) {
+		Provenance::Known(Some(seen)) if !seen.is_empty() => seen,
+		// Unrestricted: no displayed lines recorded, or content the session
+		// wrote.
+		Provenance::Known(_) => return Ok(()),
+		// A version under the tag was evicted, so which version its read
+		// showed is lost.
+		Provenance::Dropped => return Err(evicted_tag_error(&section.path, expected)),
+		Provenance::Unknown => {
+			// No retained read (restart, store eviction): the tag still matches
+			// the file, but which rows were displayed whole is unknown. Lines
+			// within every display cap were shown whole wherever they were
+			// shown; a longer one may have been cut, and replacing it from a cut
+			// view drops its tail.
+			let wide = possibly_cut_anchors(section, blocks, text, max_columns)?;
+			if wide.is_empty() {
+				return Ok(());
+			}
+			return Err(EditError::rejected(
+				Rejection::UnseenLines,
+				unverified_wide_lines_message(section.path.as_str(), &wide),
+			));
+		},
 	};
-	let Some(seen) = snapshot.seen_lines else {
-		return Ok(());
-	};
-	if seen.is_empty() {
-		return Ok(());
-	}
 	let guarded = guarded_lines(section, blocks)?;
 	let mut unseen = guarded
 		.iter()
@@ -570,7 +584,7 @@ fn assert_seen_lines(
 			return Ok(());
 		}
 	}
-	let source = snapshot.text.split('\n').collect::<Vec<_>>();
+	let source = text.split('\n').collect::<Vec<_>>();
 	let mut revealed = Vec::new();
 	// Some display cut a line the reply cannot reveal whole: a plain re-read
 	// cuts it again, so the reply asks for `:raw`.
@@ -613,9 +627,11 @@ fn assert_seen_lines(
 		));
 	}
 	if !truncated {
-		store.record_seen_lines(
+		// Into the version the lines were revealed from: another version under
+		// the same tag showed other content at those numbers.
+		store.record_seen_lines_of(
 			canonical,
-			expected,
+			text,
 			&revealed.iter().map(|item| item.line).collect::<Vec<_>>(),
 		);
 	}
@@ -690,10 +706,11 @@ fn record_reply_provenance(
 	text: &str,
 	displayed: impl FnOnce() -> Vec<u32>,
 ) -> String {
-	let restricted = store
-		.by_content(canonical, text)
-		.is_none_or(|snapshot| snapshot.seen_lines.is_some_and(|seen| !seen.is_empty()));
-	if !restricted {
+	let unrestricted = match store.provenance(Subject::Text(canonical, text)) {
+		Provenance::Known(seen) => seen.is_none_or(|seen| seen.is_empty()),
+		Provenance::Dropped | Provenance::Unknown => false,
+	};
+	if unrestricted {
 		return store.record(canonical, text, None);
 	}
 	let mut lines = displayed();
@@ -727,6 +744,25 @@ pub(crate) fn apply_with_recovery(
 				expected,
 				&origins,
 			));
+		}
+	}
+	// A tag whose version the store evicted can belong to any version or file
+	// that held it ([`Provenance::Dropped`]), so nothing it touches may write:
+	// neither the tag the edit names nor the live file's own tag may be
+	// dropped. When the file still matches the tag, the edit waits for a
+	// re-read. When it changed, the stale-tag reply hands back the current tag
+	// and records the rows it prints, as a read would; without this, a head or
+	// tail append would go through on a file no retained read showed.
+	if !expected.is_empty() {
+		let live = store.provenance(Subject::Text(canonical, normalized));
+		if live_matches {
+			if live == Provenance::Dropped {
+				return Err(evicted_tag_error(&section.path, expected));
+			}
+		} else if live == Provenance::Dropped
+			|| store.provenance(Subject::Tag(canonical, expected)) == Provenance::Dropped
+		{
+			return Err(mismatch(section, canonical, normalized, expected, store));
 		}
 	}
 	let stored = store.by_hash(canonical, expected);
@@ -875,6 +911,12 @@ pub(crate) fn recover_target(
 	let [path] = candidates.as_slice() else {
 		return Ok(None);
 	};
+	// The candidates are the retained versions under the tag. Once a version
+	// under it was evicted, another file of the same name may have held it,
+	// so this one cannot be called unique.
+	if store.provenance(Subject::TagAnywhere(tag)) == Provenance::Dropped {
+		return Err(evicted_tag_error(&section.path, tag));
+	}
 	let display = path.to_string_lossy().into_owned();
 	if !files.policy().allow_tag_path_recovery(&section.path, path) {
 		return Err(tag_path_missing_error(&section.path, &display, tag));
@@ -1204,9 +1246,11 @@ mod lifecycle {
 	}
 
 	struct Lifecycle {
-		dir:    TempDir,
-		policy: PathPolicy,
-		store:  EditStore,
+		dir:                TempDir,
+		policy:             PathPolicy,
+		store:              EditStore,
+		/// `edit.enforceSeenLines`: the displayed-line guard.
+		enforce_seen_lines: bool,
 	}
 
 	impl Lifecycle {
@@ -1227,7 +1271,7 @@ mod lifecycle {
 				plan_active:          false,
 				block_auto_generated: false,
 			};
-			Self { dir, policy, store: EditStore::new() }
+			Self { dir, policy, store: EditStore::new(), enforce_seen_lines: true }
 		}
 
 		fn canonical(&self, file: &str) -> PathBuf {
@@ -1262,14 +1306,14 @@ mod lifecycle {
 			self.store = EditStore::new();
 		}
 
-		async fn edit(&self, patch: &str) -> Result<(), String> {
+		fn session(&self, patch: &str) -> Session {
 			let mut session = Session::new(
 				SessionConfig {
 					mode:               EditMode::Hashline,
 					policy:             self.policy.clone(),
 					allow_fuzzy:        false,
 					fuzzy_threshold:    0.0,
-					enforce_seen_lines: true,
+					enforce_seen_lines: self.enforce_seen_lines,
 					max_columns:        MAX_COLUMNS,
 					raw_input:          true,
 				},
@@ -1278,15 +1322,269 @@ mod lifecycle {
 			session.push(patch);
 			session.finish();
 			session
+		}
+
+		async fn edit(&self, patch: &str) -> Result<(), String> {
+			self
+				.session(patch)
 				.apply(ApplyRequest::default(), &DiskWriter)
 				.await
 				.map(|_| ())
 				.map_err(|err| err.to_string())
 		}
+
+		/// The kind and text of the refusal `patch` meets; panics when it
+		/// applies.
+		async fn refusal(&self, patch: &str) -> (&'static str, String) {
+			let error = self
+				.session(patch)
+				.apply(ApplyRequest::default(), &DiskWriter)
+				.await
+				.map(|_| ())
+				.expect_err("the edit must be refused");
+			(error.kind(), error.to_string())
+		}
 	}
 
 	fn all_seen(lines: usize) -> Vec<u32> {
 		(1..=lines as u32).collect()
+	}
+
+	/// The text of the refusal of an edit that an evicted tag touches.
+	const EVICTED: &str = "store evicted a snapshot under hash";
+
+	/// Reads enough other paths that the path limit evicts every file read
+	/// before them.
+	fn evict_by_paths(ctx: &Lifecycle, round: &str) {
+		for index in 0..crate::store::DEFAULT_MAX_PATHS {
+			let path = Location::Disk(ctx.dir.path().join(format!("{round}-{index}.txt")));
+			ctx.store.record(&path, &format!("{round} {index}\n"), None);
+		}
+	}
+
+	/// Reads seventeen 1 MiB files: past the 16 MiB ceiling, which evicts
+	/// every file read before them.
+	fn evict_by_bytes(ctx: &Lifecycle) {
+		let megabyte = format!("{}\n", "x".repeat(1024 * 1024 - 1));
+		for index in 0..17 {
+			let path = Location::Disk(ctx.dir.path().join(format!("filler-{index}.txt")));
+			ctx.store.record(&path, &megabyte, None);
+		}
+	}
+
+	/// A text that differs from `original` (line 1 of a [`Lifecycle`] file)
+	/// and has its tag.
+	fn same_tag_twin(original: &str) -> String {
+		let tag = crate::store::file_hash(original);
+		(0..10_000_000_u32)
+			.map(|n| original.replacen("let v0001 = 1;", &format!("let v0001 = {n}; // twin"), 1))
+			.find(|text| crate::store::file_hash(text) == tag)
+			.expect("a same-tag text")
+	}
+
+	/// Round 10 finding 1: after the ceiling evicts a read, its tag does not
+	/// write a file the session never read whose other text has the same tag.
+	/// Before the eviction the other-file reply names the file read.
+	#[tokio::test]
+	async fn an_evicted_tag_does_not_write_an_unread_file_under_the_same_tag() {
+		let ctx = Lifecycle::new("source.ts", 30);
+		let tag = ctx.read("source.ts", &[1]);
+		let other = same_tag_twin(&ctx.text("source.ts"));
+		ctx.write_text("target.ts", &other);
+		let patch = format!("[target.ts#{tag}]\nPUT 16.=16:\n+let unread = 16;\n");
+		assert_eq!(ctx.refusal(&patch).await.0, "other_file_tag");
+		evict_by_bytes(&ctx);
+		let (kind, message) = ctx.refusal(&patch).await;
+		assert_eq!(kind, "stale_tag");
+		assert!(message.contains(EVICTED), "{message}");
+		assert_eq!(ctx.text("target.ts"), other);
+	}
+
+	/// Round 8 finding 2: seventeen 1 MiB reads evict a read, and its tag
+	/// does not write an identical file the session never read.
+	#[tokio::test]
+	async fn an_evicted_tag_does_not_write_an_unread_identical_copy() {
+		let ctx = Lifecycle::new("root.ts", 30);
+		let tag = ctx.read("root.ts", &all_seen(30));
+		let original = ctx.text("root.ts");
+		ctx.write_text("copy.ts", &original);
+		evict_by_bytes(&ctx);
+		let (kind, message) = ctx
+			.refusal(&format!("[copy.ts#{tag}]\nPUT 16.=16:\n+let copy = 16;\n"))
+			.await;
+		assert_eq!(kind, "stale_tag");
+		assert!(message.contains(EVICTED), "{message}");
+		assert_eq!(ctx.text("copy.ts"), original);
+	}
+
+	/// An edit under an evicted tag of a file that still matches it is
+	/// refused, even on a line its read displayed; a re-read retains the file
+	/// again, and the edit goes through under the tag it returns.
+	#[tokio::test]
+	async fn an_edit_under_an_evicted_tag_goes_through_after_a_re_read() {
+		let file = "kept.ts";
+		let ctx = Lifecycle::new(file, 30);
+		let shown = (18..=22).collect::<Vec<_>>();
+		let tag = ctx.read(file, &shown);
+		evict_by_paths(&ctx, "fill");
+		let patch = format!("[{file}#{tag}]\nPUT 20.=20:\n+let v0020 = 2020;\n");
+		let (kind, message) = ctx.refusal(&patch).await;
+		assert_eq!(kind, "stale_tag");
+		assert!(message.contains(EVICTED), "{message}");
+		assert!(!ctx.text(file).contains("2020"));
+		assert_eq!(ctx.read(file, &shown), tag);
+		ctx.edit(&patch).await.unwrap();
+		assert!(ctx.text(file).contains("let v0020 = 2020;"));
+	}
+
+	/// Round 9 finding 1: a retained version of another text with the same
+	/// tag does not answer for an evicted text. With the evicted text back on
+	/// disk, an edit under the tag is refused, not checked against the other
+	/// text's reads.
+	#[tokio::test]
+	async fn a_same_tag_text_does_not_answer_for_an_evicted_one() {
+		let file = "twin.ts";
+		let ctx = Lifecycle::new(file, 30);
+		let original = ctx.text(file);
+		let tag = ctx.read(file, &[30]);
+		ctx.write_text(file, &same_tag_twin(&original));
+		assert_eq!(ctx.read(file, &all_seen(30)), tag);
+		// Three more versions push the first past its path's four.
+		for n in 0..3 {
+			ctx.write_text(file, &format!("{original}// version {n}\n"));
+			ctx.read(file, &[1]);
+		}
+		ctx.write_text(file, &original);
+		let (kind, message) = ctx
+			.refusal(&format!("[{file}#{tag}]\nPUT 16.=16:\n+let unseen = 16;\n"))
+			.await;
+		assert_eq!(kind, "stale_tag");
+		assert!(message.contains(EVICTED), "{message}");
+		assert_eq!(ctx.text(file), original);
+	}
+
+	/// Round 9 finding 2: a stale append is refused when it names an evicted
+	/// tag, and when the file it would change is a text whose version the
+	/// store evicted. Neither writes.
+	#[tokio::test]
+	async fn a_stale_append_that_an_evicted_tag_touches_is_refused() {
+		let file = "append.ts";
+		let ctx = Lifecycle::new(file, 30);
+		let original = ctx.text(file);
+		let evicted = ctx.read(file, &[30]);
+		let mut newest = String::new();
+		for n in 0..4 {
+			ctx.write_text(file, &format!("{original}// version {n}\n"));
+			newest = ctx.read(file, &[1]);
+		}
+		// Another text on disk, under the evicted tag.
+		let changed = format!("{original}// changed\n");
+		ctx.write_text(file, &changed);
+		let (kind, _) = ctx
+			.refusal(&format!("[{file}#{evicted}]\nPUT >$:\n+// appended\n"))
+			.await;
+		assert_eq!(kind, "stale_tag");
+		assert_eq!(ctx.text(file), changed);
+		// Back to the evicted text, under the newest retained version's tag.
+		ctx.write_text(file, &original);
+		let (kind, _) = ctx
+			.refusal(&format!("[{file}#{newest}]\nPUT >$:\n+// appended\n"))
+			.await;
+		assert_eq!(kind, "stale_tag");
+		assert_eq!(ctx.text(file), original);
+	}
+
+	/// Round 10 finding 2: rows of a read that arrive after the ceiling
+	/// evicted its version join no other version under the tag, so an edit
+	/// under it neither reveals a line nor writes one.
+	#[tokio::test]
+	async fn rows_after_eviction_give_an_evicted_tag_no_line() {
+		let file = "target.ts";
+		let ctx = Lifecycle::new(file, 30);
+		let original = ctx.text(file);
+		let path = Location::Disk(ctx.canonical(file));
+		let tag = ctx.read(file, &[1]);
+		let twin = same_tag_twin(&original);
+		ctx.write_text(file, &twin);
+		// The second read's snapshot, whose rows come later.
+		assert_eq!(ctx.store.record(&path, &twin, None), tag);
+		evict_by_bytes(&ctx);
+		ctx.write_text(file, &original);
+		let row = |line: u32| format!("[{file}#{tag}]\nPUT {line}.={line}:\n+let row = {line};\n");
+		assert!(ctx.edit(&row(12)).await.is_err());
+		ctx.store.record_seen_lines(&path, &tag, &[16]);
+		let (kind, message) = ctx.refusal(&row(16)).await;
+		assert_eq!(kind, "stale_tag");
+		assert!(message.contains(EVICTED), "{message}");
+		assert_eq!(ctx.text(file), original);
+	}
+
+	/// Round 10 finding 3: a missing path rebinds to the one retained file of
+	/// its name under the tag only while no version under the tag was
+	/// evicted. The evicted one may have been another file of that name.
+	#[tokio::test]
+	async fn a_missing_path_does_not_rebind_once_a_version_under_its_tag_was_evicted() {
+		for (first_read, evict, rebinds) in
+			[(false, false, true), (true, false, false), (true, true, false)]
+		{
+			let mut ctx = Lifecycle::new("unused.ts", 1);
+			let second = ctx.dir.path().join("second");
+			std::fs::create_dir_all(ctx.dir.path().join("first")).unwrap();
+			std::fs::create_dir_all(&second).unwrap();
+			ctx.policy.plan_writable_roots = vec![second.clone()];
+			ctx.write_text("first/choice.txt", "original\n");
+			ctx.write_text("second/choice.txt", "original\n");
+			// Both files hold the same text, so both reads issue the same tag.
+			if first_read {
+				ctx.read("first/choice.txt", &[1]);
+			}
+			if evict {
+				evict_by_bytes(&ctx);
+			}
+			let tag = ctx.read("second/choice.txt", &[1]);
+			let result = ctx
+				.edit(&format!("[missing/choice.txt#{tag}]\nPUT 1.=1:\n+replacement\n"))
+				.await;
+			let written = ctx.text("second/choice.txt") != "original\n";
+			assert_eq!(written, rebinds, "first read {first_read}, evicted {evict}: {result:?}");
+			assert_eq!(result.is_ok(), rebinds, "first read {first_read}, evicted {evict}");
+			if evict {
+				assert!(result.unwrap_err().contains(EVICTED));
+			}
+			assert_eq!(ctx.text("first/choice.txt"), "original\n");
+		}
+	}
+
+	/// Round 8 finding 1: the fourth read of a file of about 4 MiB takes the
+	/// path over the ceiling, which evicts every version, the new one too,
+	/// before the read's rows join. An edit under the new tag is refused, not
+	/// checked as after a restart; three versions stay under the ceiling.
+	#[tokio::test]
+	async fn the_fourth_4_mib_version_leaves_its_tag_refused() {
+		use std::fmt::Write as _;
+		let file = "large.ts";
+		let ctx = Lifecycle::new(file, 1);
+		let path = Location::Disk(ctx.canonical(file));
+		// 180,000 lines of 25 bytes: 4.3 MiB a version.
+		let mut base = String::new();
+		for i in 1..=180_000 {
+			writeln!(base, "let v{i:07} = {i:08};").unwrap();
+		}
+		let mut tag = String::new();
+		for n in 0..4 {
+			ctx.write_text(file, &format!("{base}// version {n}\n"));
+			// As the read tool records: the version, then the rows it showed.
+			tag = ctx.store.record(&path, &ctx.text(file), None);
+			ctx.store.record_seen_lines(&path, &tag, &[30]);
+			assert_eq!(ctx.store.head(&path).is_some(), n < 3, "version {n}");
+		}
+		let written = ctx.text(file);
+		let (kind, message) = ctx
+			.refusal(&format!("[{file}#{tag}]\nPUT 16.=16:\n+let row = 16;\n"))
+			.await;
+		assert_eq!(kind, "stale_tag");
+		assert!(message.contains(EVICTED), "{message}");
+		assert_eq!(ctx.text(file), written);
 	}
 
 	/// Full read, two inserted lines above, then a replace at the shifted
@@ -2088,5 +2386,50 @@ mod lifecycle {
 			.await
 			.unwrap();
 		assert_eq!(ctx.text("carry.ts").lines().count(), 16);
+	}
+
+	/// With the displayed-line guard off (`edit.enforceSeenLines`), an evicted
+	/// tag still writes no file: neither an unread identical copy nor the file
+	/// its read showed, until a re-read.
+	#[tokio::test]
+	async fn with_the_displayed_line_guard_off_an_evicted_tag_still_writes_nothing() {
+		let mut ctx = Lifecycle::new("root.ts", 30);
+		ctx.enforce_seen_lines = false;
+		let tag = ctx.read("root.ts", &[1]);
+		let original = ctx.text("root.ts");
+		ctx.write_text("copy.ts", &original);
+		evict_by_bytes(&ctx);
+		for file in ["copy.ts", "root.ts"] {
+			let (kind, message) = ctx
+				.refusal(&format!("[{file}#{tag}]\nPUT 16.=16:\n+let unseen = 16;\n"))
+				.await;
+			assert_eq!(kind, "stale_tag", "{file}");
+			assert!(message.contains(EVICTED), "{message}");
+			assert_eq!(ctx.text(file), original, "{file}");
+		}
+		assert_eq!(ctx.read("root.ts", &[1]), tag);
+		ctx.edit(&format!("[root.ts#{tag}]\nPUT 16.=16:\n+let unseen = 16;\n"))
+			.await
+			.unwrap();
+		assert_eq!(ctx.text("copy.ts"), original);
+	}
+
+	/// An edit under a tag whose whole path the ceiling evicted, of a file that
+	/// changed since, gets the stale-tag reply (the tag was issued here), not
+	/// the unknown-tag one, and writes nothing.
+	#[tokio::test]
+	async fn an_evicted_paths_tag_on_a_changed_file_gets_the_stale_tag_reply() {
+		let file = "changed.ts";
+		let ctx = Lifecycle::new(file, 30);
+		let tag = ctx.read(file, &all_seen(30));
+		evict_by_bytes(&ctx);
+		let changed = format!("// one\n// two\n{}", ctx.text(file));
+		ctx.write_text(file, &changed);
+		let (kind, message) = ctx
+			.refusal(&format!("[{file}#{tag}]\nPUT 2.=2:\n+let v0002 = 22;\n"))
+			.await;
+		assert_eq!(kind, "stale_tag");
+		assert!(message.contains("file changed between read and edit"), "{message}");
+		assert_eq!(ctx.text(file), changed);
 	}
 }

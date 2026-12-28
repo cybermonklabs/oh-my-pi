@@ -145,7 +145,7 @@ describe("sdk edit-store session reset", () => {
 	}, 30_000);
 
 	it("dispose clears and closes a session's edit stores", async () => {
-		// Regression: a parked subagent's disposed session kept its edit stores full (up to 64 MiB of native snapshots
+		// Regression: a parked subagent's disposed session kept its edit stores full (up to 16 MiB of native snapshots
 		// each) and a tool call in flight at dispose filled them again. The read tool snapshots into the tool session's
 		// store, and so do `@file` mentions in an sdk-built session; one built without a tool session keeps mentions in
 		// its own. Each store either holds a snapshot at dispose, or no call made it yet, and then the store a late

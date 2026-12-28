@@ -11313,7 +11313,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Native stores are released even when a failed transcript close keeps the conversation available. */
 	#releaseEditSnapshots(): void {
-		// Native snapshots (up to 64 MiB per store) behind a small JS wrapper that
+		// Native snapshots (up to 16 MiB per store) behind a small JS wrapper that
 		// never pressures a collection into freeing them; nothing reads them after dispose.
 		// Closed, and created closed when no call made one yet, so a call still in
 		// flight records nothing.
