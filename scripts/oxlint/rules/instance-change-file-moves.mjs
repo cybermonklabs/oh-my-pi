@@ -285,9 +285,6 @@ export default {
 				else classify(node, entry, entry);
 			},
 			"Program:exit"() {
-				for (const { node, entry, member } of sessionCalls) {
-					if (!member.facts.begins) classify(node, entry, `${member.key} ${entry}`);
-				}
 				for (const site of Object.keys(keeps)) {
 					if (!kept.has(site)) {
 						context.report({ loc: { line: 1, column: 0 }, messageId: "staleKeep", data: { site } });
