@@ -6,6 +6,7 @@ import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
+import { addFileWriteFallback } from "@oh-my-pi/pi-coding-agent/tools/file-write-fallback";
 import {
 	listTables,
 	parseSqlitePathCandidates,
@@ -15,8 +16,24 @@ import {
 	renderTableList,
 } from "@oh-my-pi/pi-coding-agent/tools/sqlite-reader";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
+import { HeldFileKind, heldFileKind } from "@oh-my-pi/pi-natives";
 import { installSqliteLockShim } from "@oh-my-pi/pi-natives/sqlite-locks";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
+import { observeLinuxRecordLocks } from "../fixtures/linux-record-locks";
+
+async function checkAsFileOwner(file: string): Promise<boolean> {
+	await fs.chmod(file, 0o600);
+	try {
+		assertNotHeldOpen(file);
+		return true;
+	} catch (error) {
+		if (typeof error === "object" && error && "code" in error && error.code === "EBUSY") return false;
+		throw error;
+	} finally {
+		await fs.chmod(file, 0);
+	}
+}
 
 function createSession(cwd: string, overrides: Partial<ToolSession> = {}): ToolSession {
 	return {
@@ -235,24 +252,12 @@ describe("SQLite tool support", () => {
 				held.run("PRAGMA journal_mode = WAL");
 				held.run("CREATE TABLE entries (id INTEGER PRIMARY KEY, value TEXT NOT NULL)");
 				held.prepare("INSERT INTO entries (value) VALUES (?)").run("live");
-				// The locks held through this process's own descriptors of the database and its `-shm`.
-				// Each fd's fdinfo lists them in one read. /proc/locks does not: the kernel builds it a
-				// page per read and walks its global lock list again for each page, so while other
-				// processes take and drop locks (a parallel test run) it skips or repeats entries.
-				const ownLocks = async () => {
-					const files = new Set(await Promise.all([dbPath, `${dbPath}-shm`].map(file => fs.realpath(file))));
-					let count = 0;
-					for (const fd of await fs.readdir("/proc/self/fd")) {
-						const target = await fs.readlink(`/proc/self/fd/${fd}`).catch(() => "");
-						if (!files.has(target)) continue;
-						const info = await fs.readFile(`/proc/self/fdinfo/${fd}`, "utf8");
-						count += info.split("\n").filter(line => line.startsWith("lock:")).length;
-					}
-					return count;
-				};
+				const ownLocks = async () => (await observeLinuxRecordLocks(dbPath, `${dbPath}-shm`)).length;
 				expect(await ownLocks()).toBe(2);
 				expect(await read(dbPath)).toContain("entries (1 rows)");
-				// A raw read of the live `-shm` opens and closes it through Bun.
+				// An extra ordinary descriptor must not make a post-shim read unsafe.
+				await using extra = await fs.open(`${dbPath}-shm`, "r");
+				expect((await extra.stat()).isFile()).toBe(true);
 				await read(`${dbPath}-shm:raw`);
 				expect(await ownLocks()).toBe(2);
 				const shmSize = (await fs.stat(`${dbPath}-shm`)).size;
@@ -261,6 +266,127 @@ describe("SQLite tool support", () => {
 				expect(await ownLocks()).toBe(2);
 			} finally {
 				held.close();
+			}
+		},
+	);
+
+	for (const family of ["posix", "ofd"] as const) {
+		it.skipIf(process.platform !== "linux")(`refuses raw overwrites of a peer's ${family} SQLite files`, async () => {
+			const dbPath = path.join(tmpDir, `peer-${family}.db`);
+			const paths = [dbPath, `${dbPath}-shm`];
+			const holder = Bun.spawn(
+				[process.execPath, path.join(import.meta.dir, "../fixtures/sqlite-peer-holder.ts"), dbPath, family],
+				{ stdin: "pipe", stdout: "pipe", stderr: "inherit" },
+			);
+			const reader = holder.stdout.getReader();
+			try {
+				let ready = "";
+				while (!ready.includes("\n")) {
+					const chunk = await reader.read();
+					if (chunk.done) throw new Error("SQLite lock holder exited before acquiring its locks");
+					ready += new TextDecoder().decode(chunk.value);
+				}
+				expect(ready).toBe("ready\n");
+				const locks = await observeLinuxRecordLocks(...paths);
+				expect(locks.map(lock => lock.file)).toEqual(paths);
+				for (const file of paths) {
+					const original = await fs.readFile(file);
+					await expect(
+						writeTool.execute(`peer-${family}`, { path: file, content: "overwritten" }),
+					).rejects.toThrow("held open by a SQLite connection");
+					expect(await fs.readFile(file)).toEqual(original);
+					expect(await observeLinuxRecordLocks(...paths)).toEqual(locks);
+					// An inode-matching path descriptor does not support GETLK.
+					const oPath = await fs.open(file, 0o10000000);
+					try {
+						await expect(
+							writeTool.execute(`peer-${family}-path`, { path: file, content: "overwritten" }),
+						).rejects.toThrow("held open by a SQLite connection");
+					} finally {
+						await oPath.close();
+					}
+					expect(await fs.readFile(file)).toEqual(original);
+
+					// A write-only file must still be probed without truncation.
+					await fs.chmod(file, 0o200);
+					try {
+						await expect(
+							writeTool.execute(`peer-${family}-write-only`, { path: file, content: "overwritten" }),
+						).rejects.toThrow("EBUSY");
+					} finally {
+						await fs.chmod(file, 0o600);
+					}
+					expect(await fs.readFile(file)).toEqual(original);
+					expect(await observeLinuxRecordLocks(...paths)).toEqual(locks);
+					if (process.getuid?.() !== 0) {
+						await fs.chmod(file, 0);
+						let wrote = false;
+						const unchecked = addFileWriteFallback(async () => {
+							wrote = true;
+							return true;
+						});
+						try {
+							await expect(
+								writeTool.execute(`peer-${family}-unchecked`, { path: file, content: "overwritten" }),
+							).rejects.toThrow("Cannot check locks: permission denied");
+							expect(wrote).toBe(false);
+						} finally {
+							unchecked();
+						}
+						const checked = addFileWriteFallback(async () => {
+							wrote = true;
+							return true;
+						}, checkAsFileOwner);
+						try {
+							await expect(
+								writeTool.execute(`peer-${family}-checked`, { path: file, content: "overwritten" }),
+							).rejects.toThrow("is held open by a file lock");
+							expect(wrote).toBe(false);
+						} finally {
+							checked();
+							await fs.chmod(file, 0o600);
+						}
+						expect(await fs.readFile(file)).toEqual(original);
+						expect(await observeLinuxRecordLocks(...paths)).toEqual(locks);
+					}
+				}
+			} finally {
+				reader.releaseLock();
+				if (holder.exitCode === null) holder.stdin.end();
+				await holder.exited;
+			}
+		});
+	}
+
+	it.skipIf(process.platform !== "linux" || process.getuid?.() === 0)(
+		"uses an opted-in privileged writer for an unlocked target the core cannot inspect",
+		async () => {
+			const file = path.join(tmpDir, "checked-unlocked.txt");
+			await fs.writeFile(file, "original", { mode: 0 });
+			const calls: string[] = [];
+			const unbind = addFileWriteFallback(
+				async req => {
+					calls.push("write");
+					await fs.chmod(req.dst, 0o600);
+					await fs.writeFile(req.dst, req.content);
+					return true;
+				},
+				async dst => {
+					calls.push("check");
+					return checkAsFileOwner(dst);
+				},
+			);
+			try {
+				// This type assertion also checks the generated root binding, not
+				// only the hand-written sqlite-locks subpath declaration.
+				const denied: ReturnType<typeof heldFileKind> = HeldFileKind.ProbeDenied;
+				expect(heldFileKind(file)).toBe(denied);
+				await writeTool.execute("checked-ordinary", { path: file, content: "replacement" });
+				expect(calls).toEqual(["check", "write"]);
+				expect(await fs.readFile(file, "utf8")).toBe("replacement");
+			} finally {
+				unbind();
+				await fs.chmod(file, 0o600);
 			}
 		},
 	);

@@ -2,6 +2,7 @@ import type { Dirent } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isEexist, isEnoent, logger } from "@oh-my-pi/pi-utils";
+import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
 import { formatPathRelativeToCwd } from "../tools/path-utils";
 import { ToolError, throwIfAborted } from "../tools/tool-errors";
 import type {
@@ -163,9 +164,32 @@ export function flattenWorkspaceTextEdits(edit: WorkspaceEdit): Map<string, Text
  * Edits are applied in reverse order (bottom-to-top) to preserve line/character indices.
  */
 export async function applyTextEdits(filePath: string, edits: TextEdit[]): Promise<void> {
+	assertNotHeldOpen(filePath);
 	const content = await readTextFromDisk(filePath);
 	const result = applyTextEditsToString(content, edits);
+	assertNotHeldOpen(filePath);
 	await Bun.write(filePath, result);
+}
+
+/** Moving or removing a directory also changes the names of its files. */
+async function assertTreeNotHeldOpen(filePath: string): Promise<void> {
+	let stat;
+	try {
+		stat = await fs.lstat(filePath);
+	} catch (error) {
+		if (isEnoent(error)) return;
+		throw error;
+	}
+	if (!stat.isDirectory()) {
+		assertNotHeldOpen(filePath);
+		return;
+	}
+	for await (const entry of await fs.opendir(filePath)) {
+		if (entry.isSymbolicLink()) continue;
+		const child = path.join(filePath, entry.name);
+		if (entry.isFile()) assertNotHeldOpen(child);
+		else await assertTreeNotHeldOpen(child);
+	}
 }
 
 /** A reference file and the text edits a rename computed for it. */
@@ -191,16 +215,26 @@ export async function applyEditsThenRename(
 	source: string,
 	dest: string,
 ): Promise<void> {
+	assertNotHeldOpen(source);
+	assertNotHeldOpen(dest);
 	const backups: Array<{ filePath: string; original: string }> = [];
 	for (const { filePath, edits } of references) {
+		assertNotHeldOpen(filePath);
 		backups.push({ filePath, original: await readTextFromDisk(filePath) });
 		await applyTextEdits(filePath, edits);
 	}
 	try {
 		await fs.mkdir(path.dirname(dest), { recursive: true });
+		await assertTreeNotHeldOpen(source);
+		await assertTreeNotHeldOpen(dest);
 		await fs.rename(source, dest);
 	} catch (err) {
-		await Promise.all(backups.map(({ filePath, original }) => Bun.write(filePath, original)));
+		await Promise.all(
+			backups.map(async ({ filePath, original }) => {
+				assertNotHeldOpen(filePath);
+				await Bun.write(filePath, original);
+			}),
+		);
 		throw err;
 	}
 }
@@ -344,8 +378,8 @@ async function isSameDirectory(absolute: string, id: DirectoryId | undefined): P
 }
 
 /**
- * List the paths under the directory `root`, relative to it, before a recursive delete of it, so
- * the paths it removed can be named if it fails partway. The listing only names. The delete itself
+ * List and check the paths under `root` before a recursive delete, so no held file is removed
+ * and the paths removed can be named if the delete fails partway. The delete itself
  * is Bun's recursive `rm`, which opens each directory from its parent's handle with `O_NOFOLLOW`
  * and removes each entry with `unlinkat` on that handle (Bun 1.4.4, read with strace), so on Linux
  * a directory swapped for a link while it runs is removed as the link and not read. It stops at
@@ -392,7 +426,10 @@ async function listTree(root: string, signal: AbortSignal | undefined): Promise<
 		let entries: Dirent[];
 		try {
 			const before = await fs.lstat(absolute, { bigint: true });
-			if (!before.isDirectory()) continue;
+			if (!before.isDirectory()) {
+				if (!before.isSymbolicLink()) assertNotHeldOpen(absolute);
+				continue;
+			}
 			ids.set(relative, { dev: before.dev, ino: before.ino });
 			entries = await fs.readdir(absolute, { withFileTypes: true });
 			const parent = parentOf(relative);
@@ -409,6 +446,7 @@ async function listTree(root: string, signal: AbortSignal | undefined): Promise<
 			const directory = entry.isDirectory() || isUntyped(entry);
 			listed.push({ relative: child, directory });
 			if (directory) directories.push(child);
+			else if (!entry.isSymbolicLink()) assertNotHeldOpen(path.join(root, child));
 		}
 	}
 	throwIfAborted(signal);
@@ -507,6 +545,7 @@ export async function applyWorkspaceEdit(
 				await fs.mkdir(path.dirname(filePath), { recursive: true });
 				try {
 					if (op.options?.overwrite) {
+						assertNotHeldOpen(filePath);
 						await Bun.write(filePath, "");
 					} else {
 						const handle = await fs.open(filePath, "wx");
@@ -541,9 +580,11 @@ export async function applyWorkspaceEdit(
 						// source, so let fs.rename change the case in place instead.
 						const sourceStat = await fs.lstat(oldPath);
 						if (sourceStat.dev !== targetStat.dev || sourceStat.ino !== targetStat.ino) {
+							assertNotHeldOpen(oldPath);
 							const holdDir = await fs.mkdtemp(path.join(path.dirname(newPath), ".omp-displaced-"));
 							const holdFile = path.join(holdDir, path.basename(newPath));
 							try {
+								await assertTreeNotHeldOpen(newPath);
 								await fs.rename(newPath, holdFile);
 							} catch (error) {
 								await fs.rm(holdDir, { recursive: true, force: true }).catch(() => {});
@@ -555,20 +596,31 @@ export async function applyWorkspaceEdit(
 						if (!isEnoent(error)) throw error;
 					}
 					try {
+						await assertTreeNotHeldOpen(oldPath);
+						await assertTreeNotHeldOpen(newPath);
 						await fs.rename(oldPath, newPath);
 					} catch (error) {
 						if (displaced) {
 							try {
+								await assertTreeNotHeldOpen(newPath);
 								await fs.rename(displaced.file, newPath);
-							} catch {
-								// Restoration failed: the destination really is gone, so
-								// report it to reconciliation as an executed delete.
-								record(
-									{ kind: "delete", uri: op.newUri },
-									`Deleted ${formatPathRelativeToCwd(newPath, cwd)} (a rename onto it failed)`,
-								);
+								await fs.rm(displaced.dir, { recursive: true, force: true }).catch(() => {});
+							} catch (restoreError) {
+								// The path may have been reopened since displacement. Keep the
+								// original intact if it cannot be placed back.
+								logger.warn("LSP rename: could not restore displaced destination", {
+									recoveryPath: displaced.file,
+									error: String(restoreError),
+								});
+								await fs.lstat(newPath).catch(error => {
+									if (isEnoent(error)) {
+										record(
+											{ kind: "delete", uri: op.newUri },
+											`Deleted ${formatPathRelativeToCwd(newPath, cwd)} (a rename onto it failed)`,
+										);
+									}
+								});
 							}
-							await fs.rm(displaced.dir, { recursive: true, force: true }).catch(() => {});
 						}
 						throw error;
 					}
@@ -596,6 +648,7 @@ export async function applyWorkspaceEdit(
 				try {
 					const stat = await fs.lstat(filePath);
 					found = true;
+					if (!stat.isDirectory() || !op.options?.recursive) assertNotHeldOpen(filePath);
 					if (stat.isDirectory() && !op.options?.recursive) {
 						await fs.rmdir(filePath);
 					} else {

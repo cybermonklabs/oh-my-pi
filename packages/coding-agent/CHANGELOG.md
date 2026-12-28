@@ -6,6 +6,7 @@ The fork's earlier release notes are archived in [packages/coding-agent/CHANGELO
 
 ### Breaking Changes
 
+- On Linux, an extension write broker needs `checkLocks` to write to paths the agent cannot inspect.
 - Removed built-in historical-session consultation (`seance`, `sourceSession` and `/seance`), including source-artifact lookups. Saved transcripts and artifacts remain readable, but archived consults cannot be revived.
 - Rust SDK: `SessionTree::tree` is a `DeepJson<Vec<Map<String, Value>>>`, which derefs to the list of roots and drops a tree of any depth without overflowing the stack; take the list out with `into_inner()` and drop it with `drop_deep`
 - `SqlSessionStorage` with `createTable: false` (`OMP_SESSION_SQL_CREATE_TABLE=0`) refuses to start until `<table>_blobs` and `<table>_refs` exist; docs/session.md gives their DDL for each dialect. Start-up on every engine refuses a blob or reference table without its primary key, on PostgreSQL and MySQL one the store's login cannot write, and on PostgreSQL a reference table without an index led by `sha256` (`<table>_rhash`).
@@ -303,6 +304,7 @@ The fork's earlier release notes are archived in [packages/coding-agent/CHANGELO
 - `/clear` and `/new` refuse run starters while resetting the conversation. Prompts are reported as dropped, and `!` or `$` commands wait for cancellable admission. Records received after the reset point are saved before display, successor live command output survives display replacement once, and outgoing output stays out. Reset display stays cleared with full-history display enabled; a later reload still recovers history. A failed `/new` clears outgoing queued inputs at the reset point and retires plan approval when the session header changes. Closing the session during the reset still saves the records it accepted.
 - Cache warming now refreshes a prompt cache that lives 100 seconds or less when its refresh timer fires a few seconds late, and no longer sends and pays for a refresh that waited for a provider slot until too little of the cache's lifetime was left.
 - Built-in provider model lists send the headers configured for their endpoint, so a gateway can return the list for the selected account. Headers and credentials do not follow redirects to another origin.
+- Embedded shell file mutations, file edits, and browser outputs refuse to overwrite, rename, or remove live SQLite stores.
 - Shared Chromium now stops shortly after its last browser consumer releases it, including failed attaches and cancelled opens, without closing browsers still held by another client.
 - An open tab keeps shared Chromium running after the connection omp used to open it drops, even when another tab is opened and closed afterward.
 - Importing memory-recall helpers no longer fails during session-module initialization.

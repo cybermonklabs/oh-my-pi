@@ -27,6 +27,7 @@
 import * as path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { logger, postmortem, toError } from "@oh-my-pi/pi-utils";
+import { requireSqliteLocksForDsn, SqliteLockProtectionError } from "@oh-my-pi/pi-utils/sqlite-database";
 import { SQL } from "bun";
 import { Settings } from "../config/settings";
 import { IndexedSessionStorage } from "./indexed-session-storage";
@@ -334,8 +335,10 @@ export async function resolveSessionStorage({
 
 	let client: SQL;
 	try {
+		requireSqliteLocksForDsn(dsn);
 		client = new SQL(dsn, { max: SESSION_SQL_POOL_MAX, idleTimeout: SESSION_SQL_POOL_IDLE_TIMEOUT_SECONDS });
-	} catch {
+	} catch (err) {
+		if (err instanceof SqliteLockProtectionError) throw openFailure(source, dsnFile, err);
 		throw new SessionStorageConfigError(
 			`${source} names ${dsnFile}, but its contents are not a connection URL the database driver accepts`,
 		);
