@@ -255,6 +255,9 @@ describe.skipIf(!MYSQL)("MySQL: a held client error decides as the bare one did"
 		query.trim().endsWith("FOR UPDATE NOWAIT") && !/^SELECT CASE\b/.test(query);
 	/** MariaDB sends a claim's insert under this bound of its lock wait; MySQL sends the insert bare. */
 	const mariadbBound = String.raw`(?:SET STATEMENT innodb_lock_wait_timeout = \d+ FOR )?`;
+	/** The claim's insert into `db`'s lease table as the store sends it: that table's exact name, then its column list. */
+	const claimInsert = (db: LeaseDb): RegExp =>
+		new RegExp(`^${mariadbBound}INSERT INTO ${db.leaseTable.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&")} \\(`);
 	const claimRefusals = [
 		[
 			"its NOWAIT lock read refused (errno 3572)",
@@ -263,7 +266,7 @@ describe.skipIf(!MYSQL)("MySQL: a held client error decides as the bare one did"
 		],
 		[
 			"its insert meeting another claim's row (errno 1062)",
-			(db: LeaseDb) => new RegExp(`^${mariadbBound}INSERT INTO \\S*\\b${db.leaseTable}\\b`),
+			claimInsert,
 			{ code: "ERR_MYSQL_SERVER_ERROR", errno: 1062, sqlState: "23000" },
 		],
 	] as const;
@@ -284,6 +287,42 @@ describe.skipIf(!MYSQL)("MySQL: a held client error decides as the bare one did"
 			});
 		}
 	}
+
+	// The matcher names the lease table exactly: a table whose name only begins with it is another table.
+	it("leaves alone an insert into a table whose name only begins with the lease table's", async () => {
+		await using db = await open();
+		const sibling = `${db.leaseTable}$other`;
+		await db.sql(`CREATE TABLE \`${sibling}\` (n INT NOT NULL)`);
+		const [, , collision] = claimRefusals[1];
+		const injections: Injection[] = [{ at: claimInsert(db), error: () => plain(collision, "refused"), left: 1 }];
+		const seen: Seen = { armed: false, statements: [], transactions: 0, closed: 0 };
+		const driver = new SQL(db.dsn);
+		try {
+			const bound = db.server === "mariadb" ? "SET STATEMENT innodb_lock_wait_timeout = 1 FOR " : "";
+			const wrapped = injecting(driver, injections, seen);
+			// The other table spelled both ways: quoted, and bare (`$` is a letter of a bare MySQL name).
+			const inserts = [
+				await whileArmed(seen, () => wrapped.unsafe(`${bound}INSERT INTO \`${sibling}\` (n) VALUES (7)`)),
+				await whileArmed(seen, () => wrapped.unsafe(`${bound}INSERT INTO ${sibling} (n) VALUES (8)`)),
+			];
+			const [stored] = await db.sql(`SELECT COUNT(*) AS n FROM \`${sibling}\``);
+			const left = injections[0]?.left;
+			const claimed = await injected(db, injections, { claims: true });
+			const claim = await whileArmed(claimed.seen, async () => {
+				await claimed.storage.acquireSessionClaim?.(ID, sessionFile(db));
+			});
+			expect({
+				sibling: { inserts, rows: Number(stored?.n), injectionLeft: left },
+				claim: { outcome: claim, injectionLeft: injections[0]?.left, leases: (await db.leases(ID)).length },
+			}).toEqual({
+				sibling: { inserts: ["done", "done"], rows: 2, injectionLeft: 1 },
+				claim: { outcome: "done", injectionLeft: 0, leases: 1 },
+			});
+		} finally {
+			await driver.end();
+			await db.sql(`DROP TABLE \`${sibling}\``);
+		}
+	});
 
 	// isPrimaryKeyViolation: a rename whose UPDATE meets a destination row another client made runs again.
 	for (const [shape, make] of SHAPES) {
