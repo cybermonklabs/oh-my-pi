@@ -389,16 +389,24 @@ function endsOnContinueReminder(messages: readonly AgentMessage[]): boolean {
 	return false;
 }
 
-function syntheticToolResultTailStart(messages: readonly AgentMessage[]): number {
-	let index = conversationEnd(messages);
-	while (index > 0 && isSyntheticToolResultMessage(messages[index - 1])) {
-		index--;
-	}
-	return index;
+/**
+ * The end of the runs' conversation in `messages`: {@link conversationEnd}, before the replies from outside the runs
+ * that trail it ({@link isReplyOutsideRuns}). They are no part of the run's turn before them: a retry keeps them.
+ */
+function runConversationEnd(messages: readonly AgentMessage[]): number {
+	let end = conversationEnd(messages);
+	while (end > 0 && isReplyOutsideRuns(messages[end - 1]!)) end--;
+	return end;
 }
 
+/**
+ * The end of the run's failed or aborted turn that ends `messages` (its synthetic tool results after it), before the
+ * replies from outside the runs after it ({@link runConversationEnd}); undefined when no such turn ends them. A reply
+ * from outside the runs is never the turn a retry asks again, as the automatic retry finds the run's turn behind it.
+ */
 function retryableAssistantTurnEnd(messages: readonly AgentMessage[]): number | undefined {
-	const turnEnd = syntheticToolResultTailStart(messages);
+	let turnEnd = runConversationEnd(messages);
+	while (turnEnd > 0 && isSyntheticToolResultMessage(messages[turnEnd - 1])) turnEnd--;
 	const message = messages[turnEnd - 1];
 	if (message?.role !== "assistant") return undefined;
 	if (message.stopReason !== "error" && message.stopReason !== "aborted") return undefined;
@@ -6422,11 +6430,15 @@ export class TurnRecovery {
 			if (decision.selected) this.#appendRetryReplacedEntry(decision.selected);
 			// Remove the failed/aborted assistant message plus its synthetic tool
 			// results (same as auto-retry does before re-attempting), keeping the
-			// trailing context deliveries the continuation is sent with.
-			this.#host.agent.replaceMessages([
-				...messages.slice(0, decision.turnEnd - 1),
-				...messages.slice(conversationEnd(messages)),
-			]);
+			// replies from outside the runs after them, the turns it carries (on the
+			// message before it) and the trailing context deliveries the
+			// continuation is sent with.
+			this.#host.agent.replaceMessages(
+				withoutTurnAt(
+					[...messages.slice(0, decision.turnEnd), ...messages.slice(runConversationEnd(messages))],
+					decision.turnEnd - 1,
+				),
+			);
 		} else if (decision.selected) {
 			this.#appendRetryReplacedEntry(decision.selected);
 			const stripped = this.#removeSelectedLeftOutTurn(messages, decision.selected);
@@ -6457,6 +6469,9 @@ export class TurnRecovery {
 			source: "manual-retry",
 			delayMs: 1,
 			generation: this.#host.promptGeneration(),
+			// As the automatic retry does: the replies from outside the runs after the turn it asks again stay in the
+			// live context and go out in none of its requests.
+			requestHistory: withoutTrailingRepliesOutsideRuns,
 		});
 
 		return true;
