@@ -1254,16 +1254,16 @@ describe("ModelRegistry runtime discovery", () => {
 			wire: "openai/gpt-6-luna-decisions",
 		},
 		{
-			// The judge is listed bare and its target only under the prefix. The endpoint's list is the
-			// roster, so the listed judge keeps its authored target, as an alias listed without its
-			// target does.
+			// The judge is listed bare and its target only under the prefix, which is a row of its own.
+			// The endpoint's list is the roster, so the listed judge is sent under its own listed id, as
+			// an alias listed without its target is.
 			listing: "OpenAI's decisions judge bare, its target only under the provider's prefix",
 			provider: "openai",
 			runner: "gpt-6-luna-decisions",
 			id: "gpt-6-luna-decisions",
 			api: "openai-decisions",
 			listed: ["gpt-6-luna-decisions", "openai/gpt-6-luna"],
-			wire: "gpt-6-luna",
+			wire: "gpt-6-luna-decisions",
 		},
 	])(
 		"keeps an authored runner apart from a chat listing, $listing, and sends it as the gateway lists it",

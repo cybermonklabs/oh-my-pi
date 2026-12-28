@@ -818,9 +818,9 @@ provider's discovery reads models.dev and keeps its id where it does not. An eff
 alias's target goes out only under the exact id the endpoint lists; an effort whose variant the
 endpoint does not list is not offered, and an alias whose target it does not list is not offered.
 When that list is the provider's roster ([A built-in provider at another
-endpoint](#a-built-in-provider-at-another-endpoint)), an alias it lists without its target is offered
-and sent under its authored target (`gpt-5.6-sol-pro` sends `gpt-5.6-sol`): a gateway can serve a
-target it does not list.
+endpoint](#a-built-in-provider-at-another-endpoint)), an alias it lists without its target is the
+endpoint's own model: it is offered and sent under the id it was listed by (`gpt-5.6-sol-pro`),
+never under the unlisted target.
 A proxy can serve an authored seed such as the Decisions judge by listing its request target
 (`gpt-6-luna` or `openai/gpt-6-luna`), without listing the local selector `gpt-6-luna-decisions`.
 If the URL override applies only to a particular API, only seeds using that API need a proxy
