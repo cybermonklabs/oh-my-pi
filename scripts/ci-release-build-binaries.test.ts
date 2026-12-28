@@ -359,17 +359,60 @@ function plistOf(...lines: string[]): Uint8Array {
 /** The checked-in plist's bytes. */
 const CHECKED_IN = path.join(repoRoot, "scripts/macos-entitlements.plist");
 
+/**
+ * The entitlements a release binary is signed with, each granted: the JIT and its unsigned executable memory, Apple
+ * Events for Xcode MCP automation, and libraries signed by others.
+ */
+const RELEASE_ENTITLEMENTS = [
+	"com.apple.security.automation.apple-events",
+	"com.apple.security.cs.allow-jit",
+	"com.apple.security.cs.allow-unsigned-executable-memory",
+	"com.apple.security.cs.disable-library-validation",
+];
+
+/** Each key of `entitlements` with its value, sorted by key: a set, so that a key added or lost shows. */
+function granted(entitlements: Map<string, Entitlement>): Array<[string, Entitlement]> {
+	return [...entitlements].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
 describe("macOS release binary entitlements", () => {
 	const KEY = "com.apple.security.automation.apple-events";
 	const KEY_LINE = `\t<key>${KEY}</key>`;
 
-	it("allows Xcode MCP automation through Apple Events, in the canonical form", async () => {
+	it("grants exactly the release entitlements, Xcode MCP automation through Apple Events among them, in the canonical form", async () => {
 		const bytes = await Bun.file(CHECKED_IN).bytes();
-		const entitlements = readEntitlements(bytes);
 
-		expect(entitlements.get(KEY)).toBe(true);
-		expect([...entitlements.values()].every(value => value === true)).toBe(true);
+		expect(granted(readEntitlements(bytes))).toEqual(RELEASE_ENTITLEMENTS.map(key => [key, true]));
 	});
+
+	// Each plist is canonical, so it is read; its set of entitlements is not the release's.
+	for (const [what, lines] of [
+		[
+			"a fifth entitlement, granted",
+			[...RELEASE_ENTITLEMENTS, "com.apple.security.get-task-allow"].flatMap(key => [
+				`\t<key>${key}</key>`,
+				"\t<true/>",
+			]),
+		],
+		["one of the four left out", RELEASE_ENTITLEMENTS.slice(1).flatMap(key => [`\t<key>${key}</key>`, "\t<true/>"])],
+		[
+			"one of the four set false",
+			RELEASE_ENTITLEMENTS.flatMap(key => [`\t<key>${key}</key>`, key === KEY ? "\t<false/>" : "\t<true/>"]),
+		],
+		[
+			"one of the four given a string",
+			RELEASE_ENTITLEMENTS.flatMap(key => [
+				`\t<key>${key}</key>`,
+				key === KEY ? "\t<string>true</string>" : "\t<true/>",
+			]),
+		],
+	] as const) {
+		it(`finds a plist that grants other than the release entitlements: ${what}`, () => {
+			const entitlements = granted(readEntitlements(plistOf(...lines)));
+
+			expect(entitlements).not.toEqual(RELEASE_ENTITLEMENTS.map(key => [key, true]));
+		});
+	}
 
 	it("reads each value the canonical form writes: true, false, a string, arrays of strings", () => {
 		const plist = plistOf(
