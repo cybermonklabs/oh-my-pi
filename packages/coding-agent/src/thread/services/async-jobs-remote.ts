@@ -27,6 +27,7 @@ import type { JobWidgetView } from "@oh-my-pi/pi-tui/tools/job-widget";
 import type {
 	AsyncJob,
 	AsyncJobBackgroundOptions,
+	AsyncJobCancelFilter,
 	AsyncJobDeliverySink,
 	AsyncJobDeliveryState,
 	AsyncJobDetails,
@@ -376,7 +377,7 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 		return id;
 	}
 
-	cancel(id: string, filter?: AsyncJobFilter, reason?: unknown): boolean {
+	cancel(id: string, filter?: AsyncJobCancelFilter, reason?: unknown): boolean {
 		return this.#remote.callSync("cancel", id, filter, toWireReason(reason));
 	}
 

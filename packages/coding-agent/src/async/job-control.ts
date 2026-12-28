@@ -19,6 +19,7 @@ import {
 	type ResultViewer,
 } from "./job-manager";
 
+import { type AgentRef, refInstanceId } from "../registry/agent-registry";
 import { renderStructuredJson, structuredStatusLabel, taskAgentHandles } from "../session/async-job-delivery";
 import { plainTurnAbortReason } from "../session/exit-diagnostics";
 import { USER_INTERRUPT_LABEL } from "../session/messages";
@@ -666,13 +667,82 @@ export function buildJobResult(
 	};
 }
 
+/**
+ * What a kill acts on under one id, captured as it starts, before anything it awaits. A job is identified by its
+ * registration; an agent by its record's session instance. A job that registers under the id later is this target
+ * only when it runs the agent selected here (its `agentId` is the id, and the id's record still names the session
+ * instance selected here); any other registration under the id is not, whatever conversation it is bound to.
+ */
+export interface KillTarget {
+	/** The registration of the job the id held as the kill started; undefined when it held no job then. */
+	readonly registration: string | undefined;
+	/** The session instance of the agent record the id held as the kill started; undefined when it held none. */
+	readonly agentInstance: string | undefined;
+}
+
+/**
+ * What a kill acts on, captured as it starts, before anything it awaits: the caller's conversation and the
+ * {@link KillTarget} under each id it names. A conversation change, or a job or agent that takes a named id while the
+ * kill waits (a `proc://<id>/kill` awaits the daemon broker first, and each agent abort is awaited), is not what the
+ * kill selected.
+ */
+export interface KillSelection {
+	/** The caller's session instance as the kill started ({@link callerConversation}). */
+	instanceId: string | undefined;
+	/** The target under each named id as the kill started. */
+	targets: ReadonlyMap<string, KillTarget>;
+}
+
+/** The {@link KillTarget} under `id` now. */
+function killTargetOf(session: ToolSession, manager: AsyncJobManagerApi | undefined, id: string): KillTarget {
+	const agent = session.agentRegistry?.get(id);
+	return { registration: manager?.getJob(id)?.registration, agentInstance: agent ? refInstanceId(agent) : undefined };
+}
+
+/** The {@link KillSelection} of a kill of `ids` that starts now. */
+export function selectKill(
+	session: ToolSession,
+	manager: AsyncJobManagerApi | undefined,
+	ids: readonly string[],
+): KillSelection {
+	return {
+		instanceId: callerConversation(session).instanceId,
+		targets: new Map(ids.map(id => [id, killTargetOf(session, manager, id)])),
+	};
+}
+
+/** The agent record under `id` now when it is the one `target` selected: the same session instance. */
+function selectedAgent(session: ToolSession, id: string, target: KillTarget): AgentRef | undefined {
+	if (target.agentInstance === undefined) return undefined;
+	const ref = session.agentRegistry?.get(id);
+	return ref && refInstanceId(ref) === target.agentInstance ? ref : undefined;
+}
+
+/**
+ * The job row under `id` now when it is the one `target` selected: the selected registration, or, for an agent the
+ * kill selected with no job, a job of that agent's selected session instance (its own wake turn registering meanwhile).
+ */
+function selectedJob(
+	session: ToolSession,
+	manager: AsyncJobManagerApi,
+	id: string,
+	target: KillTarget,
+): AsyncJob | undefined {
+	const row = manager.getJob(id);
+	if (!row) return undefined;
+	if (target.registration !== undefined) return row.registration === target.registration ? row : undefined;
+	if (row.agentId !== id || !selectedAgent(session, id, target)) return undefined;
+	if (row.agentInstanceId !== undefined && row.agentInstanceId !== target.agentInstance) return undefined;
+	return row;
+}
+
 /** `cancel`: kill the named jobs; returns immediately with outcomes + snapshots. */
 export async function executeCancel(
 	session: ToolSession,
 	manager: AsyncJobManagerApi,
 	ownerId: string | undefined,
 	ids: string[],
-	options: { startedAtMs?: number; settledAtEntry?: ReadonlySet<string> } = {},
+	options: { startedAtMs?: number; settledAtEntry?: ReadonlySet<string>; selection?: KillSelection } = {},
 ): Promise<AgentToolResult<CoordinationDetails>> {
 	// Same rule as `wait`: a job that settled after this call began is one this
 	// call is handing over, not a lost completion push (#16052). The caller may
@@ -680,15 +750,27 @@ export async function executeCancel(
 	// first, so stamping here would miss a job that settled during that await.
 	const callStartedAt = options.startedAtMs ?? Date.now();
 	const settledAtEntry = options.settledAtEntry ?? settledJobIds(manager, ownerId);
-	const callerInstance = callerConversation(session).instanceId;
+	// The kill acts on what it selected as it started, whatever it awaited since (the caller's own selection when it
+	// awaited before this call), also across the awaits between the ids below. Every step after an await reaches a
+	// job or an agent only through its target, never by the bare id.
+	const callerInstance = options.selection?.instanceId ?? callerConversation(session).instanceId;
+	const targets = new Map(
+		ids.map(id => [id, options.selection?.targets.get(id) ?? killTargetOf(session, manager, id)] as const),
+	);
 	const cancelOutcomes: CancelOutcome[] = [];
-	for (const id of ids) {
-		const existing = manager.getJob(id);
+	for (const [id, target] of targets) {
+		const existing = selectedJob(session, manager, id, target);
+		if (!existing && manager.getJob(id)) {
+			// Another job took the id after the kill selected it (the selected one settled and was evicted, or a
+			// `/new` retired it): neither that job nor the agent behind it is the one the kill named.
+			cancelOutcomes.push({ id, status: "refused", message: replacedKill(id) });
+			continue;
+		}
 		if (!existing || existing.ownerId !== ownerId) {
 			// No job by this id (or it belongs to another agent): a budget-aborted
 			// keep-alive subagent lives on as a jobless registration long after its
-			// job row is reaped, so let cancel reach the agent registration too.
-			cancelOutcomes.push(await cancelAgentRegistration(session, ownerId, id));
+			// job row is reaped, so let cancel reach the agent registration too, when it is the one selected.
+			cancelOutcomes.push(await cancelSelectedAgent(session, ownerId, id, target, existing));
 			continue;
 		}
 		// A kill acts only on the jobs of the caller's own conversation. A job bound to another session instance of
@@ -707,7 +789,7 @@ export async function executeCancel(
 			// The agent registration behind it (job id == agent id for task
 			// spawns) can outlive the row as an idle/parked zombie — try the
 			// registration kill before reporting the row as already done.
-			const regOutcome = await cancelAgentRegistration(session, ownerId, id);
+			const regOutcome = await cancelSelectedAgent(session, ownerId, id, target, existing);
 			cancelOutcomes.push(
 				regOutcome.status === "cancelled"
 					? regOutcome
@@ -719,15 +801,27 @@ export async function executeCancel(
 			);
 			continue;
 		}
-		// The owner's cancel stops the job's run: a subagent of the job reads its kind from the reason.
-		const cancelled = manager.cancel(id, { ownerId }, plainTurnAbortReason("stop"));
+		// The owner's cancel stops the job's run: a subagent of the job reads its kind from the reason. `existing` is
+		// the selected row; the manager checks that the row under the id is still its registration in the step that
+		// cancels, which for a worker's manager is on main: a job that took the id meanwhile is not cancelled.
+		const cancelled = manager.cancel(
+			id,
+			{ ownerId, registration: existing.registration },
+			plainTurnAbortReason("stop"),
+		);
 		cancelOutcomes.push(
 			cancelled
 				? { id, status: "cancelled", message: `Cancelled background job ${id}.` }
 				: { id, status: "already_completed", message: `Background job ${id} is already completed.` },
 		);
 	}
-	return buildJobResult(session, manager, "cancel", visibleJobs(manager, ids, ownerId), cancelOutcomes, [], {
+	// The snapshot shows and claims only the rows the kill selected: a later job under a named id is not its result.
+	const selectedRows: AsyncJob[] = [];
+	for (const [id, target] of targets) {
+		const row = selectedJob(session, manager, id, target);
+		if (row && row.ownerId === ownerId) selectedRows.push(row);
+	}
+	return buildJobResult(session, manager, "cancel", selectedRows, cancelOutcomes, [], {
 		startedAtMs: callStartedAt,
 		settledAtEntry,
 	});
@@ -743,6 +837,38 @@ function refusedKill(row: Pick<AsyncJob, "id" | "ownerInstanceId" | "ownerConver
 	return `Did not cancel background job ${row.id}: it is bound to another conversation under your name (instance ${row.ownerInstanceId}${session}), and a kill acts only on this conversation's jobs.`;
 }
 
+/** Why a kill left the job under `id` alone: another job took the id after the kill selected it. */
+function replacedKill(id: string): string {
+	return `Did not cancel background job ${id}: another job took that id after this kill started, and a kill acts only on the job it selected.`;
+}
+
+/** A kill target that selected nothing: neither a job nor an agent held the id as the kill started. */
+export const NO_TARGET: KillTarget = { registration: undefined, agentInstance: undefined };
+
+/**
+ * The agent kill ({@link cancelAgentRegistration}) of a kill's `target` under `id`, on the record the kill selected
+ * only. `selectedRow` is the selected job's row while it is still registered. When everything the kill selected is
+ * gone, it had already finished: an agent or a job registered under the id since is left alone.
+ */
+export async function cancelSelectedAgent(
+	session: ToolSession,
+	ownerId: string | undefined,
+	id: string,
+	target: KillTarget,
+	selectedRow?: AsyncJob,
+): Promise<CancelOutcome> {
+	const agent = selectedAgent(session, id, target);
+	if (agent) return cancelAgentRegistration(session, ownerId, id, agent);
+	if (selectedRow || (target.registration === undefined && target.agentInstance === undefined)) {
+		return { id, status: "not_found", message: `Background job not found: ${id}` };
+	}
+	return {
+		id,
+		status: "already_completed",
+		message: `Background job ${id} had already finished; nothing registered under that id since this kill started is touched.`,
+	};
+}
+
 /**
  * Kill a non-job-backed agent registration named by `id`: abort any in-flight
  * turn, then release it from the lifecycle (dispose session + unregister). This
@@ -751,15 +877,19 @@ function refusedKill(row: Pick<AsyncJob, "id" | "ownerInstanceId" | "ownerConver
  * of a broker restart (issue #6315). Scoped to the caller's own descendants so
  * cross-agent kills stay impossible; an unowned caller (no owner id) reaches
  * only parentless subs. Never touches Main, the caller, or advisor transcripts.
+ * It acts on the record `expected` (by default the one under `id` as it starts), never on a record that takes the
+ * id while it awaits the abort.
  */
 export async function cancelAgentRegistration(
 	session: ToolSession,
 	ownerId: string | undefined,
 	id: string,
+	expected?: AgentRef,
 ): Promise<CancelOutcome> {
 	const registry = session.agentRegistry;
 	const ref = registry?.get(id);
-	if (ref?.kind !== "sub") {
+	// `expected` is the record minted with its generation: a copy read on another thread is another object.
+	if (ref?.kind !== "sub" || (expected !== undefined && ref.generation !== expected.generation)) {
 		return { id, status: "not_found", message: `Background job not found: ${id}` };
 	}
 	if (id === ownerId) {
@@ -773,12 +903,13 @@ export async function cancelAgentRegistration(
 		if (ref.status === "running" && ref.session) {
 			await ref.session.abort({ reason: USER_INTERRUPT_LABEL });
 		}
-		// A kill: the agent's own jobs stop with it, so their subagents end and `--restore` leaves them.
+		// A kill: the agent's own jobs stop with it, so their subagents end and `--restore` leaves them. Only the
+		// record read above is released: one that took the id while the abort was awaited is not this kill's.
 		if (lifecycle) {
-			await lifecycle.release(id, undefined, { dispose: { ownedJobsEnd: "stop" } });
+			await lifecycle.release(id, ref, { dispose: { ownedJobsEnd: "stop" } });
 		} else {
 			await ref.session?.dispose({ ownedJobsEnd: "stop" });
-			registry?.unregister(id);
+			registry?.unregister(id, ref);
 		}
 	} catch (error) {
 		return {

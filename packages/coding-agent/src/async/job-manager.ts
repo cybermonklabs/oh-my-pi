@@ -600,6 +600,15 @@ export interface AsyncJobFilter {
 	ownerId: string | undefined;
 }
 
+/**
+ * The filter of {@link AsyncJobManagerApi.cancel}: {@link AsyncJobFilter}, and with `registration`, the job the caller
+ * selected. The cancel then acts only while the row under the id is that registration, read in the same step as the
+ * cancel, so a later job that took the id meanwhile is not touched.
+ */
+export interface AsyncJobCancelFilter extends AsyncJobFilter {
+	registration?: string;
+}
+
 /** One job registration: the id it runs under and its own identity ({@link AsyncJob.registration}). */
 export interface AsyncJobRegistrationRef {
 	id: string;
@@ -677,9 +686,9 @@ export interface AsyncJobManagerApi {
 	): string;
 	/**
 	 * Cancel one running job, aborting it with `reason`; a filter whose owner does not
-	 * match reads as not-found.
+	 * match, or whose `registration` is not the row's, reads as not-found.
 	 */
-	cancel(id: string, filter?: AsyncJobFilter, reason?: unknown): boolean;
+	cancel(id: string, filter?: AsyncJobCancelFilter, reason?: unknown): boolean;
 	getJob(id: string): AsyncJob | undefined;
 	/** Running background jobs; foreground-backed jobs stay hidden until promoted. */
 	getRunningJobs(filter?: AsyncJobFilter): AsyncJob[];
@@ -1117,12 +1126,15 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 * Cancel a single job by id, aborting it with `reason` (the platform's own
 	 * abort reason without one). When a filter is given and its owner does not
 	 * match the job's owner, the call is treated as not-found (returns false)
-	 * so cross-agent cancellation is rejected at the manager level.
+	 * so cross-agent cancellation is rejected at the manager level. A filter's
+	 * `registration` is checked here too, in the same step as the abort: a row
+	 * of another registration under the id is not the job the caller selected.
 	 */
-	cancel(id: string, filter?: AsyncJobFilter, reason?: unknown): boolean {
+	cancel(id: string, filter?: AsyncJobCancelFilter, reason?: unknown): boolean {
 		const job = this.#jobs.get(id);
 		if (!job) return false;
 		if (filter && job.ownerId !== filter.ownerId) return false;
+		if (filter?.registration !== undefined && job.registration !== filter.registration) return false;
 		if (job.status !== "running") return false;
 		job.status = "cancelled";
 		job.abortController.abort(reason);

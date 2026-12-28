@@ -11,6 +11,8 @@ import {
 import { Settings } from "../../src/config/settings";
 import { runEvalWait } from "../../src/eval/handle-bridge";
 import type { JsStatusEvent } from "../../src/eval/js/shared/types";
+import { parseInternalUrl } from "../../src/internal-urls/parse";
+import { ProcProtocolHandler } from "../../src/internal-urls/proc-protocol";
 import { TextTap } from "../../src/job-widgets/text-tap";
 import type { ArtifactManagerApi } from "../../src/session/artifacts";
 import { CostCapError, type CostGateApi } from "../../src/session/cost-gate";
@@ -188,6 +190,19 @@ function registerJob(jobs: AsyncJobManagerApi, ownerId: string, options: JobOpti
 
 const probe: RuntimeProbe = async (op, ...args) => {
 	switch (op) {
+		case "procKill": {
+			// `proc://<id>/kill` as agent `args[1]` of this worker writes it, through the worker's manager of `args[0]`.
+			const session: ToolSession = {
+				cwd: process.cwd(),
+				hasUI: false,
+				settings: Settings.isolated({ "launch.enabled": false }),
+				getSessionFile: () => null,
+				getSessionSpawns: () => null,
+				getAgentId: () => String(args[1]),
+				asyncJobManager: manager(args[0]),
+			};
+			return new ProcProtocolHandler().write(parseInternalUrl(`proc://${String(args[2])}/kill`), "", { session });
+		}
 		case "noop":
 			return true;
 		case "register":
