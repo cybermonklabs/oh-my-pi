@@ -213,6 +213,10 @@ export class PeerAgentSession implements AgentSessionHandle {
 		return mainBridge().remote.call("deliverIrcMessage", this, msg);
 	}
 
+	holdIrcMessages(messages: readonly IrcMessage[]): Promise<void> {
+		return mainBridge().remote.call("holdIrcMessages", this, [...messages]);
+	}
+
 	waitForIrcReplies(): Promise<void> {
 		return mainBridge().remote.call("waitForIrcReplies", this);
 	}

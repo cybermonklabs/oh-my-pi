@@ -78,17 +78,20 @@ function incomingMessage(record: AgentMessage, to: string): IrcMessage | undefin
 const IRC_HELD_TYPE = "irc:held";
 
 /**
- * The record a hand-back to the bus leaves in the transcript after the messages it held: their ids and the process's
- * `IrcBusApi.heldEpoch`. The model never reads it ({@link ircRecordsForModel}); its text is for any reader that is
- * not the model's request (a summary, a side request).
+ * The record a hand-back to the bus leaves in the transcript after the messages it handed back: their ids and the
+ * process's `IrcBusApi.heldEpoch`. With `dropped`, the bus holds none of them and tells each sender it is dropped (a
+ * stop that names no end), so no process ever gives them to the model again. The model never reads this record
+ * ({@link ircRecordsForModel}); its text is for any reader that is not the model's request (a summary, a side request).
  */
-export function heldRecord(ids: readonly string[], heldEpoch: string): CustomMessage {
+export function heldRecord(ids: readonly string[], heldEpoch: string, dropped = false): CustomMessage {
 	return {
 		role: "custom",
 		customType: IRC_HELD_TYPE,
-		content: `IRC messages ${ids.join(", ")} went back to the IRC bus, which delivers them again or tells their senders.`,
+		content: dropped
+			? `IRC messages ${ids.join(", ")} are dropped: this agent's model route stopped and names no end, and their senders were told.`
+			: `IRC messages ${ids.join(", ")} went back to the IRC bus, which delivers them again or tells their senders.`,
 		display: false,
-		details: { ids: [...ids], heldEpoch },
+		details: dropped ? { ids: [...ids], heldEpoch, dropped: true } : { ids: [...ids], heldEpoch },
 		attribution: "agent",
 		timestamp: Date.now(),
 	};
@@ -96,11 +99,11 @@ export function heldRecord(ids: readonly string[], heldEpoch: string): CustomMes
 
 /**
  * `messages` as the model reads them: one copy of each IRC message. A hand-back record ({@link heldRecord}) never
- * goes. While the process that wrote one runs (its `heldEpoch` is `epoch`), no `irc:incoming` record before it of a
- * message it names goes either: the bus delivers that message again as a record of its own, or tells its sender it
- * cannot be answered. Of the records of one message that remain, only the last goes (a route-stopped run's input,
- * delivered again). The transcript keeps every record; in a new process the epoch differs, so the next turn reads a
- * message the bus held when the old process ended.
+ * goes. No `irc:incoming` record before it of a message it names goes either, when it says the message is dropped,
+ * or while the process that wrote it runs (its `heldEpoch` is `epoch`): the bus delivers that message again as a
+ * record of its own, or tells its sender. Of the records of one message that remain, only the last goes (a
+ * route-stopped run's input, delivered again). The transcript keeps every record; in a new process the epoch differs,
+ * so the next turn reads a message the bus held when the old process ended.
  */
 export function ircRecordsForModel(messages: AgentMessage[], epoch: string): AgentMessage[] {
 	const held = new Set<unknown>();
@@ -110,7 +113,8 @@ export function ircRecordsForModel(messages: AgentMessage[], epoch: string): Age
 		const message = messages[index]!;
 		if (message.role === "custom" && message.customType === IRC_HELD_TYPE) {
 			const details = isRecord(message.details) ? message.details : {};
-			if (details.heldEpoch === epoch && Array.isArray(details.ids)) for (const id of details.ids) held.add(id);
+			const hides = details.dropped === true || details.heldEpoch === epoch;
+			if (hides && Array.isArray(details.ids)) for (const id of details.ids) held.add(id);
 			continue;
 		}
 		const id = ircRecordDetails(message)?.id;
@@ -121,6 +125,37 @@ export function ircRecordsForModel(messages: AgentMessage[], epoch: string): Age
 		kept.push(message);
 	}
 	return kept.length === messages.length ? messages : kept.reverse();
+}
+
+/**
+ * The `irc:incoming` record of `msg` as a subagent's transcript keeps a message the bus holds for it: one an idle
+ * delivery would build ({@link IrcBridge.deliver}), for the turn of a later process that reads it.
+ */
+export function heldIncomingRecord(msg: IrcMessage): CustomMessage {
+	return {
+		role: "custom",
+		customType: "irc:incoming",
+		content: prompt.render(ircIncomingTemplate, {
+			from: msg.from,
+			message: escapeHarnessTags(msg.body),
+			replyTo: msg.replyTo ?? "",
+			progress: msg.progress === true,
+			interrupting: false,
+			relayOnStop: false,
+		}),
+		display: true,
+		details: {
+			id: msg.id,
+			from: msg.from,
+			message: msg.body,
+			...(msg.replyTo ? { replyTo: msg.replyTo } : {}),
+			...(msg.wakeRelay ? { wakeRelay: true } : {}),
+			...(msg.broadcast ? { broadcast: true } : {}),
+			...(msg.progress ? { progress: true } : {}),
+		},
+		attribution: "agent",
+		timestamp: msg.ts,
+	};
 }
 
 /** Owns incoming IRC queues and the session's non-interrupting aside queue. */
@@ -304,12 +339,21 @@ export class IrcBridge {
 	}
 
 	/**
-	 * Keeps the IRC records among `input`, what a subagent's run that its route stop ended recorded in the transcript
-	 * and answered none of (its waking message, a peer interrupt it took), for {@link takeHandBack} to give back first.
-	 * A run that starts passes `[]`: its context holds them.
+	 * Keeps the IRC records among `input`, what a subagent's run recorded in the transcript and answered none of (its
+	 * waking message, a peer interrupt it took), for {@link takeHandBack} to give back first. Each run of a turn adds
+	 * to what the runs before it kept: a retry run after a failed request has the earlier run's input in its context
+	 * only, so a stop that ends the retry leaves all of it unanswered. {@link answeredRunInput} empties the list.
 	 */
 	keepStoppedRunInput(input: readonly AgentMessage[]): void {
-		this.#stoppedRunInput = input.filter(record => record.role === "custom" && record.customType === "irc:incoming");
+		for (const record of input) {
+			if (record.role !== "custom" || record.customType !== "irc:incoming") continue;
+			if (!this.#stoppedRunInput.includes(record)) this.#stoppedRunInput.push(record);
+		}
+	}
+
+	/** A run answered: its context held what {@link keepStoppedRunInput} kept, so nothing of it goes back to the bus. */
+	answeredRunInput(): void {
+		this.#stoppedRunInput = [];
 	}
 
 	/**

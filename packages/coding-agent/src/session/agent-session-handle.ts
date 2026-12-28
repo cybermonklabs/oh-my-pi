@@ -149,6 +149,8 @@ export interface AgentSessionHandle {
 	deliverIrcMessage(msg: IrcMessage): Promise<"injected" | "woken">;
 	/** Wait for any in-flight IRC wake-turn relays. */
 	waitForIrcReplies(): Promise<void>;
+	/** Record IRC messages the bus holds for this subagent in its transcript, on disk before this resolves. */
+	holdIrcMessages(messages: readonly IrcMessage[]): Promise<void>;
 	/** Send a prompt (or steer/follow up while streaming, per `options.streamingBehavior`). */
 	prompt(text: string, options?: PromptOptions): Promise<boolean>;
 	/** Queue a steering message for the next step boundary. */

@@ -23,14 +23,20 @@ const later = () => Date.now() + 60 * 60_000;
 /** What a fake session does with a delivery after recording it: block on it, or fail it. */
 type DeliveryHook = (msg: IrcMessage) => void | Promise<void>;
 
-/** A recipient session that records each message delivered to it, then runs `hook`. */
-function fakeSession(delivered: IrcMessage[], hook?: DeliveryHook): AgentSession {
+/**
+ * A recipient session that records each message delivered to it, then runs `hook`, and each message the bus has it
+ * keep in its transcript while the bus holds it into `kept`.
+ */
+function fakeSession(delivered: IrcMessage[], hook?: DeliveryHook, kept: IrcMessage[] = []): AgentSession {
 	return {
 		isStreaming: false,
 		deliverIrcMessage: async (msg: IrcMessage) => {
 			delivered.push(msg);
 			await hook?.(msg);
 			return "woken";
+		},
+		holdIrcMessages: async (messages: readonly IrcMessage[]) => {
+			kept.push(...messages);
 		},
 		emitIrcRelayObservation: () => {},
 		dispose: async () => {},
@@ -67,17 +73,28 @@ describe("IRC bus: messages a subagent's route stop left unanswered", () => {
 	/** What reached each recipient, by agent id, across its revivals. */
 	let delivered: Map<string, IrcMessage[]>;
 	let revivals: Map<string, number>;
+	/** What each recipient's transcript was given to keep while the bus holds it, by agent id. */
+	let transcripts: Map<string, IrcMessage[]>;
 
 	/** Registers `id` under `parentId`, adopted with a reviver, finished and parked. */
 	async function parkedSubagent(id: string, parentId: string, sessionFile?: string): Promise<void> {
 		const received: IrcMessage[] = [];
+		const kept: IrcMessage[] = [];
 		delivered.set(id, received);
-		registry.register({ id, displayName: id, kind: "sub", parentId, session: fakeSession(received), sessionFile });
+		transcripts.set(id, kept);
+		registry.register({
+			id,
+			displayName: id,
+			kind: "sub",
+			parentId,
+			session: fakeSession(received, undefined, kept),
+			sessionFile,
+		});
 		AgentLifecycleManager.global().adopt(id, {
 			idleTtlMs: 0,
 			revive: async () => {
 				revivals.set(id, (revivals.get(id) ?? 0) + 1);
-				return fakeSession(received);
+				return fakeSession(received, undefined, kept);
 			},
 		});
 		registry.setStatus(id, "idle");
@@ -113,6 +130,7 @@ describe("IRC bus: messages a subagent's route stop left unanswered", () => {
 		bus = IrcBus.global() as IrcBus;
 		delivered = new Map();
 		revivals = new Map();
+		transcripts = new Map();
 		registry.register({ id: "0-Main", displayName: "main", kind: "main", session: fakeSession([]) });
 		liveSubagent("0-Peer");
 		await parkedSubagent("0-Sub", "0-Main");
@@ -335,7 +353,7 @@ describe("IRC bus: messages a subagent's route stop left unanswered", () => {
 
 		expect(replacement).toEqual([]);
 		expect(notices("0-Live")).toMatchObject([{ replyTo: "m2" }]);
-		expect(notices("0-Live")[0]?.body).toContain("now runs another agent session");
+		expect(notices("0-Live")[0]?.body).toContain("now runs another conversation");
 	});
 
 	it("drops what the earlier conversation left held when the new conversation's stop hands back its own", async () => {
@@ -352,7 +370,7 @@ describe("IRC bus: messages a subagent's route stop left unanswered", () => {
 
 		expect(replacement.map(msg => msg.id)).toEqual(["m3"]);
 		expect(notices("0-Live")).toMatchObject([{ replyTo: "m2" }]);
-		expect(notices("0-Live")[0]?.body).toContain("now runs another agent session");
+		expect(notices("0-Live")[0]?.body).toContain("now runs another conversation");
 	});
 
 	it("tells the sender at once when another agent registers under the name while messages are held", async () => {
@@ -365,7 +383,7 @@ describe("IRC bus: messages a subagent's route stop left unanswered", () => {
 		expect(bus.hasPendingDeliveries("0-Live")).toBe(false);
 		await waitFor("the notice", () => notices("0-Live").length > 0);
 		expect(notices("0-Live")).toMatchObject([{ replyTo: "m2" }]);
-		expect(notices("0-Live")[0]?.body).toContain("now runs another agent session");
+		expect(notices("0-Live")[0]?.body).toContain("now runs another conversation");
 		bus.deliverHeld("0-Live");
 		await settle();
 		expect(replacement).toEqual([]);
@@ -413,7 +431,7 @@ describe("IRC bus: messages a subagent's route stop left unanswered", () => {
 	});
 
 	it("holds a fresh send to a parked subagent behind its held messages, and says so", async () => {
-		// If this regresses, a fresh send revives the subagent ahead of the messages held before it, which then
+		// If this regresses, a fresh send reaches the subagent ahead of the messages held before it, which then
 		// arrive out of order, or the sender is told it was delivered while it waits for the stop's end.
 		const end = later();
 		bus.holdUndelivered("0-Sub", [message("old", "0-Sub"), message("middle", "0-Sub")], {
@@ -425,7 +443,9 @@ describe("IRC bus: messages a subagent's route stop left unanswered", () => {
 
 		expect(receipt).toEqual({ to: "0-Sub", outcome: "held", heldUntil: end });
 		expect(ids("0-Sub")).toEqual([]);
-		expect(revivals.get("0-Sub")).toBeUndefined();
+		// Revived only for its transcript to keep the send before the receipt says held: nothing was delivered to it.
+		expect(revivals.get("0-Sub")).toBe(1);
+		expect((transcripts.get("0-Sub") ?? []).map(msg => msg.body)).toEqual(["peer question new"]);
 		bus.deliverHeld("0-Sub");
 		await waitFor("the held messages' delivery", () => !bus.hasPendingDeliveries("0-Sub"));
 		expect((delivered.get("0-Sub") ?? []).map(msg => msg.body)).toEqual([
@@ -555,5 +575,58 @@ describe("IRC bus: messages a subagent's route stop left unanswered", () => {
 		]);
 		// Asked before the window the caller reads: not this run's question.
 		expect(bus.unansweredSends("0-Peer", question.ts + 1)).toEqual([]);
+	});
+	it("keeps the last question outstanding while its replay is inside revival", async () => {
+		// If this regresses, the sender's `wait` returns at once while the recipient revives to answer: the question is
+		// in no held batch and the marks forgot it when the recipient parked.
+		const gate = Promise.withResolvers<void>();
+		const started = Promise.withResolvers<void>();
+		const original = liveSubagent("0-Replay");
+		expect((await bus.send({ from: "0-Peer", to: "0-Replay", body: "question" })).outcome).toBe("woken");
+		const [question] = original;
+		if (!question) throw new Error("missing initial delivery");
+		await bus.send({ from: "0-Replay", to: "0-Peer", body: "route stop", wakeRelay: true });
+		expect(bus.unansweredSends("0-Peer", 0)).toHaveLength(0);
+		AgentLifecycleManager.global().adopt("0-Replay", {
+			idleTtlMs: 0,
+			revive: async () => {
+				started.resolve();
+				await gate.promise;
+				return fakeSession(original);
+			},
+		});
+		registry.setStatus("0-Replay", "idle");
+		await AgentLifecycleManager.global().park("0-Replay");
+		bus.holdUndelivered("0-Replay", [question], { retryAtMs: later(), reason: STOP });
+		expect(bus.unansweredSends("0-Peer", 0)).toMatchObject([{ to: "0-Replay" }]);
+		bus.deliverHeld("0-Replay");
+		await started.promise;
+		const midway = bus.unansweredSends("0-Peer", 0);
+		gate.resolve();
+		await waitFor("replay complete", () => !bus.hasPendingDeliveries("0-Replay"));
+		expect(original.map(msg => msg.id)).toEqual([question.id, question.id]);
+		expect(midway).toMatchObject([{ to: "0-Replay" }]);
+	});
+
+	it("does not put a failed replay into the replacement's inbox", async () => {
+		// If this regresses, a message held for the old conversation reaches the agent now registered under its name.
+		const entered = Promise.withResolvers<void>();
+		const fail = Promise.withResolvers<void>();
+		liveSubagent("0-Switch", async () => {
+			entered.resolve();
+			await fail.promise;
+			throw new Error("old conversation shut down before accepting");
+		});
+		bus.holdUndelivered("0-Switch", [message("from-old", "0-Switch")], { retryAtMs: later(), reason: STOP });
+		bus.deliverHeld("0-Switch");
+		await entered.promise;
+		registry.unregister("0-Switch");
+		const replacement = liveSubagent("0-Switch");
+		fail.resolve();
+		await waitFor("failed replay notice", () => notices("0-Switch").some(note => note.replyTo === "from-old"));
+		const before = bus.unreadCount("0-Switch");
+		const pickedUp = bus.take("0-Switch");
+		expect(replacement).toHaveLength(0);
+		expect({ before, pickedUp }).toEqual({ before: 0, pickedUp: undefined });
 	});
 });

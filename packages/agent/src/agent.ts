@@ -1332,6 +1332,17 @@ export class Agent {
 	set maxRetryDelayMs(value: number | undefined) {
 		this.#maxRetryDelayMs = value;
 	}
+	/** The transform each request's context passes through ({@link AgentOptions.transformContext}). */
+	get transformContext(): ((messages: AgentMessage[], signal?: AbortSignal) => Promise<AgentMessage[]>) | undefined {
+		return this.#transformContext;
+	}
+
+	set transformContext(
+		value: ((messages: AgentMessage[], signal?: AbortSignal) => Promise<AgentMessage[]>) | undefined,
+	) {
+		this.#transformContext = value;
+	}
+
 	get state(): AgentState {
 		return this.#state;
 	}

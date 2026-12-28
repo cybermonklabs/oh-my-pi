@@ -30,6 +30,8 @@ import {
 	clockAt,
 	lastRouteStopOf,
 	OK,
+	OPUS_ROUTE,
+	OVERLOADED,
 	type RouteRequest,
 	type RowSession,
 	reopen,
@@ -141,11 +143,6 @@ describe("a finished subagent whose wake turn its route stops", () => {
 		AgentRegistry.resetGlobalForTests();
 	});
 
-	/**
-	 * The subagent, idle and registered under its parent, its route cooling for `cooldownMs` (`untimed`: no route
-	 * serving it and none cooling); the peer's message `first` wakes a turn, `during` runs at that turn's start, while
-	 * it streams, and this returns once the turn ended on its route stop.
-	 */
 	/** A file-backed transcript holding the subagent's finished task run, as a task's subagent has on disk. */
 	function finishedTaskJournal(): SessionManager {
 		const dir = path.join(rows.dir, `journal-${Bun.randomUUIDv7()}`);
@@ -172,6 +169,11 @@ describe("a finished subagent whose wake turn its route stops", () => {
 		return sessionManager;
 	}
 
+	/**
+	 * The subagent, idle and registered under its parent, its route cooling for `cooldownMs` (`untimed`: no route
+	 * serving it and none cooling); the peer's message `first` wakes a turn, `during` runs at that turn's start, while
+	 * it streams, and this returns once the turn ended on its route stop.
+	 */
 	async function strand(
 		options: {
 			cooldownMs?: number;
@@ -439,4 +441,239 @@ describe("a finished subagent whose wake turn its route stops", () => {
 		expect(mentions(live.agent.state.messages, SECOND)).toBe(2);
 		expect(mentions(live.agent.state.messages, THIRD)).toBe(1);
 	});
+
+	it("keeps a held message with its actual conversation when its journal moves", async () => {
+		// If this regresses, a `/move` while the bus holds the message leaves it with no conversation to deliver to:
+		// the identity the bus checks is the journal's path, which the move changed.
+		const { live, requests, sessionManager, cooldownEnd } = await strand({ journal: true, cooldownMs: 3_000 });
+		expect(await handedBack()).toBe(true);
+		const originalFile = sessionManager.getSessionFile();
+		const originalId = sessionManager.getSessionId();
+		const moved = path.join(rows.dir, "moved-work");
+		fs.mkdirSync(moved, { recursive: true });
+		await live.moveSession(moved, moved);
+		const pathAfter = sessionManager.getSessionFile();
+		expect(pathAfter).toBeDefined();
+		expect(pathAfter).not.toBe(originalFile);
+		expect(sessionManager.getSessionId()).toBe(originalId);
+		expect(AgentRegistry.global().get(AGENT_ID)?.sessionFile).toBe(pathAfter!);
+		expect(Date.now()).toBeLessThan(cooldownEnd);
+		expect(await waitFor(() => !bus.hasPendingDeliveries(AGENT_ID), 8_000)).toBe(true);
+		// The held message's own turn runs first, in the moved conversation.
+		await live.waitForIdle();
+		await live.prompt(THIRD);
+		await live.waitForIdle();
+		expect(answers(requests, THIRD)).toBe(1);
+		expect(
+			answers(requests, FIRST),
+			JSON.stringify({ originalFile, pathAfter, requests: requests.map(requestText) }),
+		).toBe(1);
+	});
+
+	for (const transition of ["keep", "new"] as const) {
+		it(`keeps held messages out of a different in-memory conversation (${transition})`, async () => {
+			// If this regresses, `/new` under the same registration answers the old conversation's held message.
+			const { live, requests, sessionManager, cooldownEnd } = await strand({ cooldownMs: 3_000 });
+			expect(await handedBack()).toBe(true);
+			const registry = AgentRegistry.global();
+			const generation = registry.get(AGENT_ID)?.generation;
+			const originalId = sessionManager.getSessionId();
+			expect(registry.get(AGENT_ID)?.sessionFile).toBeNull();
+			if (transition === "new") {
+				expect(await live.newSession()).toBe(true);
+				expect(sessionManager.getSessionId()).not.toBe(originalId);
+				expect(registry.get(AGENT_ID)?.generation).toBe(generation);
+				expect(registry.get(AGENT_ID)?.sessionFile).toBeNull();
+			}
+			expect(Date.now()).toBeLessThan(cooldownEnd);
+			expect(await waitFor(() => !bus.hasPendingDeliveries(AGENT_ID), 8_000)).toBe(true);
+			await live.waitForIdle();
+			await live.prompt(THIRD);
+			await live.waitForIdle();
+			expect(answers(requests, THIRD)).toBe(1);
+			expect(
+				answers(requests, FIRST),
+				JSON.stringify({ originalId, finalId: sessionManager.getSessionId(), requests: requests.map(requestText) }),
+			).toBe(transition === "keep" ? 1 : 0);
+		});
+	}
+
+	for (const creation of ["sdk", "raw"] as const) {
+		it(`answers the queued peer message once (${creation})`, async () => {
+			// If this regresses, a session built with the raw constructor reads a held message both in its transcript and
+			// in its delivery: only the SDK applied the filter that hides the stopped turn's record.
+			const registry = AgentRegistry.global();
+			registry.register({ id: PARENT_ID, displayName: "Main", kind: "main", session: null, status: "parked" });
+			registry.register({
+				id: PEER_ID,
+				displayName: "Peer",
+				kind: "sub",
+				parentId: PARENT_ID,
+				session: null,
+				status: "parked",
+			});
+			const settings = { "retry.maxDelayMs": 50 };
+			const slowResponse = () => ({ ...OK, delayMs: 100 });
+			const { live, requests } =
+				creation === "sdk"
+					? await rows.start(
+							{ model: rows.sol, agentId: AGENT_ID, parentAgentId: PARENT_ID, taskDepth: 1 },
+							settings,
+							slowResponse,
+						)
+					: rows.session({
+							model: rows.sol,
+							answer: slowResponse,
+							extra: { agentId: AGENT_ID, agentKind: "sub" },
+							settings,
+						});
+			if (creation === "raw")
+				registry.register({ id: AGENT_ID, displayName: "Sub", kind: "sub", parentId: PARENT_ID, session: live });
+			registry.setStatus(AGENT_ID, "idle");
+			const end = Date.now() + LONG_COOLDOWN_MS;
+			rows.registry.suppressSelector(SOL_ROUTE, end, "error: 429 rate limited");
+			let queued: Promise<unknown> | undefined;
+			const unsub = live.agent.subscribe(event => {
+				if (event.type !== "agent_start" || queued) return;
+				queued = live.deliverIrcMessage(ircMessage("queued-id", SECOND));
+			});
+			expect(await live.deliverIrcMessage(ircMessage("waking-id", FIRST))).toBe("woken");
+			expect(await waitFor(() => lastRouteStopOf(live)?.code === "model_cooldown", 5_000)).toBe(true);
+			await live.waitForIdle();
+			unsub();
+			expect(await queued).toBe("injected");
+			expect(await handedBack()).toBe(true);
+			const original = live.deliverIrcMessage.bind(live);
+			vi.spyOn(live, "deliverIrcMessage").mockImplementation(async message => {
+				if (message.id === "queued-id") {
+					if (!(await waitFor(() => requests.length === 1, 5_000)))
+						throw new Error("first replay did not reach the model");
+				}
+				return original(message);
+			});
+			clockAt(end + 1);
+			bus.deliverHeld(AGENT_ID);
+			expect(await waitFor(() => !bus.hasPendingDeliveries(AGENT_ID), 5_000)).toBe(true);
+			await live.waitForIdle();
+			expect(answers(requests, FIRST)).toBe(1);
+			expect(
+				answers(requests, SECOND),
+				JSON.stringify(
+					requests.map(request => ({
+						first: mentions(newInput(request), FIRST),
+						second: mentions(newInput(request), SECOND),
+					})),
+				),
+			).toBe(1);
+		});
+	}
+
+	it("keeps a fresh send the bus answered `held` in the transcript through the session's end", async () => {
+		// If this regresses, the bus reports `held` for a message only its memory has: a process exit loses it.
+		const { live, sessionManager } = await strand({
+			journal: true,
+			cooldownMs: LONG_COOLDOWN_MS,
+			during: live => live.deliverIrcMessage(ircMessage("m2", SECOND)),
+		});
+		expect(await handedBack()).toBe(true);
+		const receipt = await bus.send({ from: PEER_ID, to: AGENT_ID, body: THIRD });
+		expect(receipt.outcome).toBe("held");
+		// The process ends: an exit disposes the session, and the bus, which keeps memory only, goes with it.
+		const file = sessionManager.getSessionFile();
+		if (!file) throw new Error("Expected a session file");
+		await live.dispose();
+		IrcBus.resetGlobalForTests();
+		const text = fs.readFileSync(file, "utf8");
+		const count = (needle: string) => text.split(needle).length - 1;
+		expect(
+			[FIRST, SECOND, THIRD].map(count).every(n => n > 0),
+			JSON.stringify([FIRST, SECOND, THIRD].map(count)),
+		).toBe(true);
+	});
+
+	it("answers the held messages once each after a move, with no notice to the sender", async () => {
+		// If this regresses, a `/move` while the bus holds the messages drops them and tells the peer so.
+		const sends = vi.spyOn(bus, "send");
+		const { live, requests, cooldownEnd } = await strand({
+			journal: true,
+			cooldownMs: 3_000,
+			during: live => live.deliverIrcMessage(ircMessage("m2", SECOND)),
+		});
+		expect(await handedBack()).toBe(true);
+		const fileBefore = AgentRegistry.global().get(AGENT_ID)?.sessionFile ?? null;
+		const target = path.join(rows.dir, `moved-${Bun.randomUUIDv7()}`);
+		fs.mkdirSync(target, { recursive: true });
+		await live.moveSession(target, target);
+		const fileAfter = AgentRegistry.global().get(AGENT_ID)?.sessionFile ?? null;
+		expect(fileAfter !== null && fileAfter !== fileBefore).toBe(true);
+		expect(await answered(requests, cooldownEnd, [FIRST, SECOND])).toBe(true);
+		await live.waitForIdle();
+		const toPeer = sends.mock.calls
+			.map(([message]) => message)
+			.filter(message => message.from === AGENT_ID && message.to === PEER_ID)
+			.map(message => message.body.slice(0, 200));
+		expect([answers(requests, FIRST), answers(requests, SECOND)]).toEqual([1, 1]);
+		expect(toPeer).toEqual([]);
+	});
+
+	/**
+	 * The subagent whose Sol route fails its first request with `overloaded` (`failFirst`) or serves it, and whose
+	 * fallback, Opus, cools for {@link COOLDOWN_MS}; Sol itself cools for a minute unless it fails first. The peer's
+	 * message wakes a turn; this returns once the turn ended on its route stop.
+	 */
+	async function strandOnFallback(failFirst: boolean) {
+		const registry = AgentRegistry.global();
+		registry.register({ id: PARENT_ID, displayName: "main", kind: "main", session: null, status: "parked" });
+		registry.register({
+			id: PEER_ID,
+			displayName: "peer",
+			kind: "sub",
+			parentId: PARENT_ID,
+			session: null,
+			status: "parked",
+		});
+		const { live, requests } = await rows.start(
+			{
+				model: rows.sol,
+				agentId: AGENT_ID,
+				parentAgentId: PARENT_ID,
+				taskDepth: 1,
+				sessionManager: finishedTaskJournal(),
+			},
+			{
+				"retry.maxDelayMs": 50,
+				"retry.maxRetries": 0,
+				"retry.modelFallback": true,
+				"retry.fallbackChains": { [SOL_ROUTE]: [OPUS_ROUTE] },
+			},
+			(model, attempt) => (failFirst && model.identity.class === "openai" && attempt === 1 ? OVERLOADED : OK),
+		);
+		registry.setStatus(AGENT_ID, "idle");
+		const opusEnd = Date.now() + COOLDOWN_MS;
+		if (!failFirst) {
+			rows.registry.suppressSelector(SOL_ROUTE, Date.now() + 60_000, "error: 503 Service Unavailable");
+		}
+		rows.registry.suppressSelector(OPUS_ROUTE, opusEnd, "error: 503 Service Unavailable");
+		expect(await live.deliverIrcMessage(ircMessage("m1", FIRST))).toBe("woken");
+		expect(await waitFor(() => lastRouteStopOf(live) !== undefined, 10_000)).toBe(true);
+		await live.waitForIdle();
+		expect(lastRouteStopOf(live)?.code).toBe("model_cooldown");
+		return { live, requests, opusEnd };
+	}
+
+	for (const failFirst of [false, true]) {
+		const turn = failFirst ? "a retry run after a failed request" : "a turn";
+		it(`hands back the waking message when ${turn} stops on its route, answered after the cooldown`, async () => {
+			// If this regresses, a retry run's stop hands back only that run's input: the waking message the failed run
+			// took is in neither the transcript's answers nor the bus.
+			const { live, requests, opusEnd } = await strandOnFallback(failFirst);
+			expect(requests.map(request => request.route)).toEqual(failFirst ? [SOL_ROUTE] : []);
+			expect(await handedBack()).toBe(true);
+			const before = requests.length;
+			const afterStop = () => requests.slice(before).filter(request => mentions(newInput(request), FIRST) > 0);
+			expect(await waitFor(() => afterStop().length > 0, opusEnd - Date.now() + ANSWER_WAIT_MS)).toBe(true);
+			await live.waitForIdle();
+			expect(afterStop().map(request => request.at >= opusEnd)).toEqual([true]);
+		});
+	}
 });

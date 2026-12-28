@@ -488,6 +488,7 @@ import { IdleMaintenance, type IdleMaintenanceOptions } from "./idle-maintenance
 import {
 	commitRecordReceipts,
 	discardRecordReceipts,
+	heldIncomingRecord,
 	heldRecord,
 	IrcBridge,
 	type IrcBridgeHost,
@@ -2624,12 +2625,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * After a route stop, hands the IRC messages the stopped run recorded and answered none of, and those still queued
 	 * here, back to the bus with the stop ({@link IrcBus.holdUndelivered}). A `model_cooldown` names its end
 	 * (`retryAtMs`): the bus delivers them again, in order, once that end passes, or once a run of this agent finds a
-	 * route; another stop names none, and the bus tells each sender at once that this agent cannot answer. Either way
-	 * this session owes them no turn ({@link ircWakesPending}), so the lifecycle parks it instead of holding its
-	 * conversation live, and a revive answers them. The turn a message delivered again starts holds the stopped run's
-	 * other input (a parent's steer, a queued steer or follow-up) in its context, and answers it too. Only a
-	 * subagent's: the main session never parks, and its records wait for the next prompt. Under a wake hold the hold's
-	 * release resumes them first.
+	 * route. Another stop names none: the transcript marks them dropped, so no process gives them to the model again,
+	 * and the bus tells each sender at once that they are dropped. Either way this session owes them no turn
+	 * ({@link ircWakesPending}), so the lifecycle parks it instead of holding its conversation live, and a revive
+	 * answers them. The turn a message delivered again starts holds the stopped run's other input (a parent's steer, a
+	 * queued steer or follow-up) in its context, and answers it too. Only a subagent's: the main session never parks,
+	 * and its records wait for the next prompt. Under a wake hold the hold's release resumes them first.
 	 */
 	#returnStrandedIrcToBus(): void {
 		const agentId = this.#agentId;
@@ -2639,21 +2640,47 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (AgentRegistry.global().get(agentId) === undefined) return;
 		const bus = IrcBus.global();
 		const { messages, unrecorded } = this.#irc.takeHandBack(agentId);
-		// What is still queued goes into the transcript first, without a turn, as a dispose records it: the bus holds
-		// messages in memory only, so the transcript keeps them across a process exit, and an extension aside has no
-		// sender to deliver it again. The hold record after them names what the bus holds, with this process's epoch:
-		// while the process runs, the model reads none of their records before it, only the bus's delivery
-		// (ircRecordsForModel). It is in the transcript, so a revive in this process reads it too.
+		const retryAtMs = stop.code === "model_cooldown" ? stop.retryAtMs : undefined;
+		// What is still queued goes into the transcript first, without a turn, as a dispose records it, and the bus
+		// takes the messages only once the transcript has them on disk: the bus holds messages in memory only, so the
+		// transcript keeps them across a process exit or kill, and an extension aside has no sender to deliver it
+		// again. The hold record after them names what the bus holds, with this process's epoch: while the process
+		// runs, the model reads none of their records before it, only the bus's delivery (ircRecordsForModel). A stop
+		// with no end marks them dropped instead, as their senders are told.
 		const heldIds = messages.map(message => message.id);
-		const records = heldIds.length > 0 ? [...unrecorded, heldRecord(heldIds, bus.heldEpoch())] : unrecorded;
+		const records =
+			heldIds.length > 0
+				? [...unrecorded, heldRecord(heldIds, bus.heldEpoch(), retryAtMs === undefined)]
+				: unrecorded;
 		this.#recordWithoutTurn(records);
-		if (messages.length > 0) {
-			bus.holdUndelivered(agentId, messages, {
-				retryAtMs: stop.code === "model_cooldown" ? stop.retryAtMs : undefined,
-				reason: stop.reason,
-			});
-		}
 		this.#notifyIrcWakeHolds();
+		if (messages.length === 0) return;
+		void this.#durableTranscript()
+			.catch(error => logger.warn("IRC hand-back: the transcript write failed", { agentId, error: String(error) }))
+			.then(() => bus.holdUndelivered(agentId, messages, { retryAtMs, reason: stop.reason }));
+	}
+
+	/**
+	 * Returns once every record this session gave its transcript so far is written, and the transcript's pending writes
+	 * are flushed: on disk, or in the session store.
+	 */
+	async #durableTranscript(): Promise<void> {
+		await this.#messageEndPersistenceTail;
+		await this.sessionManager.flush();
+	}
+
+	/**
+	 * Records `messages`, which the IRC bus holds for this subagent while its route stop lasts, in its transcript
+	 * without a turn, with a hold record after them ({@link heldRecord}), and returns once the transcript has them on
+	 * disk: the bus reports a message held only then, so a process exit or kill keeps it, and the next process's turn
+	 * reads it. Rejects when the session is disposed.
+	 */
+	async holdIrcMessages(messages: readonly IrcMessage[]): Promise<void> {
+		if (messages.length === 0) return;
+		if (!this.#unsubscribeAgent) throw new Error(RECORDS_LEFT_WITH_SESSION);
+		const ids = messages.map(message => message.id);
+		this.#recordWithoutTurn([...messages.map(heldIncomingRecord), heldRecord(ids, IrcBus.global().heldEpoch())]);
+		await this.#durableTranscript();
 	}
 
 	/**
@@ -3913,7 +3940,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.agent.serviceTierResolver = model => this.#models.effectiveServiceTier(model);
 		this.#titleSystemPrompt = config.titleSystemPrompt;
 		this.#autoTitle = config.autoTitle === true;
-		this.#transformContext = config.transformContext ?? (messages => messages);
+		// One copy of each IRC message goes to the model however the session was built (through the SDK or not): its
+		// agent's request context and every side request's pass through the same filter first (#ircRecordsForModel).
+		const transformContext = config.transformContext;
+		this.#transformContext = (messages, signal) => {
+			const sent = this.#ircRecordsForModel(messages);
+			return transformContext ? transformContext(sent, signal) : sent;
+		};
+		const requestContext = this.agent.transformContext;
+		this.agent.transformContext = async (messages, signal) => {
+			const sent = this.#ircRecordsForModel(messages);
+			return requestContext ? await requestContext(sent, signal) : sent;
+		};
 		const sideStreamFn = config.sideStreamFn ?? streamSimple;
 		// Compaction summaries, handoff documents, branch summaries and side
 		// turns all reach a provider through this one function, outside any
@@ -6458,16 +6496,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (event.type === "agent_start") {
 			this.#runCount++;
 			this.#routeStopped = false;
-			// The run's context holds what a stopped run before it recorded: it answers that input.
-			this.#irc.keepStoppedRunInput([]);
 		} else if (event.type === "agent_end") {
 			this.#routeStopped = event.stop !== undefined;
+			const lastAnswer = event.messages.findLast(message => message.role === "assistant");
+			const answered =
+				event.stop === undefined &&
+				lastAnswer?.role === "assistant" &&
+				lastAnswer.stopReason !== "error" &&
+				lastAnswer.stopReason !== "aborted";
+			if (this.#agentKind === "sub") {
+				// A run that answered had in its context what the runs before it took. One that failed or that its route
+				// stopped answered none of its input: a retry run's context holds that input only, so a subagent keeps it
+				// across the turn's runs and hands it back to the bus, with what is still queued, once a stop settles
+				// (#returnStrandedIrcToBus).
+				if (answered) this.#irc.answeredRunInput();
+				else this.#irc.keepStoppedRunInput(event.messages);
+			}
 			if (event.stop) {
 				this.#lastRouteStop = event.stop;
 				this.#lastRouteStopRun = this.#runCount;
-				// The run recorded its input and answered none of it: a subagent hands the IRC messages among it back to
-				// the bus, with what is still queued, once it settles (#returnStrandedIrcToBus).
-				if (this.#agentKind === "sub") this.#irc.keepStoppedRunInput(event.messages);
 			} else if (
 				this.#agentId !== undefined &&
 				this.#agentKind === "sub" &&
@@ -12008,16 +12055,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 	}
 
+	/** `messages` with one copy of each IRC message, as the model reads them ({@link ircRecordsForModel}). */
+	#ircRecordsForModel(messages: AgentMessage[]): AgentMessage[] {
+		return ircRecordsForModel(messages, IrcBus.global().heldEpoch());
+	}
+
 	/**
 	 * `messages` as a request's context sends them, before the extensions' `context` hooks read it: without the
 	 * instruction-section notices of a restored transcript prompt the session released
-	 * ({@link SessionTools.withoutReleasedSectionNotices}), and with one copy of each IRC message
-	 * ({@link ircRecordsForModel}).
+	 * ({@link SessionTools.withoutReleasedSectionNotices}). The session's own filter has already left one copy of each
+	 * IRC message ({@link ircRecordsForModel}).
 	 */
 	withoutReleasedSectionNotices(messages: AgentMessage[]): AgentMessage[] {
-		const filtered = this.#tools.withoutReleasedSectionNotices(
-			ircRecordsForModel(messages, IrcBus.global().heldEpoch()),
-		);
+		const filtered = this.#tools.withoutReleasedSectionNotices(messages);
 		const model = this.model;
 		return model && isAppendOnlyModel(model) ? this.#appendOnlyResponses.filter(filtered, model) : filtered;
 	}

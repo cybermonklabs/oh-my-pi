@@ -137,10 +137,35 @@ export interface HeldStop {
 	reason: string;
 }
 
-/** The registry instance of a recipient that held messages are bound to (see {@link isHeldInstance}). */
+/** The conversation of a recipient that held messages are bound to (see {@link isHeldInstance}). */
 interface HeldInstance {
+	/** The session id of its conversation: a move of the transcript keeps it, `/new` makes another. */
+	conversation: string | undefined;
+	/** Its transcript where last seen, which a recipient with no live session is matched by. */
+	sessionFile: string | null;
+	/** Its registration, which a recipient with neither is matched by. */
+	generation: number;
+}
+
+/** What {@link isHeldInstance} reads of a registry ref. */
+interface HeldRef {
 	generation: number;
 	sessionFile: string | null;
+	session: AgentSessionHandle | null;
+}
+
+/** The session id of the conversation `ref`'s live session runs; undefined without one. */
+function conversationOf(ref: HeldRef): string | undefined {
+	try {
+		return ref.session?.sessionManager.getSessionId();
+	} catch {
+		return undefined;
+	}
+}
+
+/** The conversation `ref` runs now, for messages held for it. */
+function heldInstanceOf(ref: HeldRef): HeldInstance {
+	return { conversation: conversationOf(ref), sessionFile: ref.sessionFile, generation: ref.generation };
 }
 
 /** Messages a recipient took and handed back undelivered (see {@link IrcBusApi.holdUndelivered}). */
@@ -157,15 +182,25 @@ interface HeldDelivery {
 }
 
 /**
- * Whether `ref` is the recipient instance `instance` that held messages are bound to: the same journal, or, for a
- * recipient with none, the same registration. A parent's reopen registers a child again from its journal, so the
- * child is the same agent; a conversation attached on another journal, or another agent registered under the
- * name, is not.
+ * Whether `ref` runs the conversation `instance` that held messages are bound to. A live session is that conversation
+ * when its session id is: a move of its transcript keeps the id, `/new` or another conversation attached under the name
+ * has another. A match then records where the transcript is now and the registration, so the recipient is still found
+ * once it parks. A recipient with no live session is matched by that transcript (a parent's reopen registers a child
+ * again from it), or by its registration when it has none.
  */
-function isHeldInstance(ref: HeldInstance | undefined, instance: HeldInstance): boolean {
+function isHeldInstance(ref: HeldRef | undefined, instance: HeldInstance): boolean {
 	if (!ref) return false;
-	if (instance.sessionFile !== null) return ref.sessionFile === instance.sessionFile;
-	return ref.generation === instance.generation;
+	const conversation = conversationOf(ref);
+	if (conversation !== undefined && instance.conversation !== undefined) {
+		if (conversation !== instance.conversation) return false;
+		instance.sessionFile = ref.sessionFile;
+		instance.generation = ref.generation;
+		return true;
+	}
+	const same =
+		instance.sessionFile !== null ? ref.sessionFile === instance.sessionFile : ref.generation === instance.generation;
+	if (same && conversation !== undefined) instance.conversation = conversation;
+	return same;
 }
 
 /** Why the bus drops a held message, which its sender's notice says. */
@@ -184,19 +219,22 @@ type HeldDrop =
 function heldNotice(message: IrcMessage, drop: HeldDrop, reason: string): string {
 	const to = `\`${message.to}\``;
 	const head = `Automatic notice about your message ${message.id} to ${to}:`;
+	// The message stays in the transcript of the conversation that took it, hidden from its model while this process
+	// runs (the bus was to deliver it again): only a reopen of that conversation by a later process reads it.
+	const later = `It stays in that conversation's transcript: if a later omp process reopens it, it reads the message then.`;
 	switch (drop.kind) {
 		case "untimed":
-			return `${head} ${to} cannot answer it. Its model route stopped and names no time it ends: ${reason} The message is dropped. Send it again once that is fixed, or ask another agent.`;
+			return `${head} ${to} cannot answer it. Its model route stopped and names no time it ends: ${reason} The message is dropped: ${to} never reads it again. Send it again once that is fixed, or ask another agent.`;
 		case "killed":
-			return `${head} ${to} was killed before it answered (its model route had stopped: ${reason}). The message was not delivered again. Ask another agent.`;
+			return `${head} ${to} was killed before it answered (its model route had stopped: ${reason}). The bus does not deliver it again. ${later} Ask another agent.`;
 		case "closed":
-			return `${head} ${to} was closed before it answered (its model route had stopped: ${reason}). The message was not delivered again. If ${to} is reopened in this process, the message is delivered to it then. Otherwise send it again or ask another agent.`;
+			return `${head} ${to} was closed before it answered (its model route had stopped: ${reason}). If ${to} is reopened, it gets the message then. Otherwise send it again or ask another agent.`;
 		case "gone":
-			return `${head} ${to} is not registered any more, so it cannot answer (its model route had stopped: ${reason}). The message is dropped. Ask another agent.`;
+			return `${head} ${to} is not registered any more, so it cannot answer (its model route had stopped: ${reason}). The bus does not deliver it again. ${later} Ask another agent.`;
 		case "replaced":
-			return `${head} the name ${to} now runs another agent session, so the message was not delivered to it. Send it again to reach the agent that has the name now.`;
+			return `${head} the name ${to} now runs another conversation, so the message was not delivered to it. ${later} Send it again to reach the agent that has the name now.`;
 		case "failed":
-			return `${head} it could not be delivered again after ${to}'s model route stop ended: ${drop.error} Send it again.`;
+			return `${head} it could not be delivered again after ${to}'s model route stop ended: ${drop.error} ${later} Send it again.`;
 	}
 }
 
@@ -335,6 +373,8 @@ export class IrcBus implements IrcBusApi {
 	readonly #held = new Map<string, HeldDelivery>();
 	/** Claimed held batches still going out, by recipient, oldest first (see {@link deliverHeld}). */
 	readonly #replays = new Map<string, HeldDelivery[]>();
+	/** Held messages going out again now, each out of its batch ({@link #redeliver}). */
+	readonly #redelivering = new Set<IrcMessage>();
 	/** Each recipient's lane: its claimed held batches, and fresh sends queued behind them, go out in order. */
 	readonly #heldTails = new Map<string, Promise<void>>();
 	/**
@@ -378,6 +418,7 @@ export class IrcBus implements IrcBusApi {
 			// goes out, which leaves no mark of the agent that is gone.
 			if (event.type === "removed") this.#orphanHeld(event.ref.id);
 			else if (event.type === "registered") this.#followRegistration(event.ref.id);
+			else if (event.type === "metadata_changed") this.#followConversation(event.ref.id);
 			else if (event.type === "status_changed" && event.ref.status === "aborted") {
 				this.#dropHeld(event.ref.id, { kind: "killed" });
 			}
@@ -555,7 +596,7 @@ export class IrcBus implements IrcBusApi {
 	 * Holds `messages` for `to` (registered as `ref`) until `retryAtMs`, after what is held for it already, once per
 	 * message id: one held or claimed and not sent yet is not taken again. The newest stop says when.
 	 */
-	#hold(to: string, ref: HeldInstance, messages: readonly IrcMessage[], retryAtMs: number, reason: string): void {
+	#hold(to: string, ref: HeldRef, messages: readonly IrcMessage[], retryAtMs: number, reason: string): void {
 		let held = this.#held.get(to);
 		// Held for an earlier conversation of the name (one attached on another journal): those senders are told.
 		if (held && !isHeldInstance(ref, held.instance)) {
@@ -574,8 +615,7 @@ export class IrcBus implements IrcBusApi {
 		}
 		if (!held) {
 			if (fresh.length === 0) return;
-			const instance = { generation: ref.generation, sessionFile: ref.sessionFile };
-			held = { instance, messages: [], retryAtMs, reason, timer: undefined };
+			held = { instance: heldInstanceOf(ref), messages: [], retryAtMs, reason, timer: undefined };
 			this.#held.set(to, held);
 		}
 		held.messages.push(...fresh);
@@ -628,9 +668,10 @@ export class IrcBus implements IrcBusApi {
 
 	/**
 	 * {@link #deliver} for a send, after what the bus holds for its recipient, which was sent earlier. A recipient that
-	 * is not running gets the send held with those, and the receipt says `held`; one that runs (it found a route) gets
-	 * them claimed now and the send after them, as does one whose held messages are going out already. Messages held
-	 * for an instance the name no longer runs are dropped first, and their senders told.
+	 * is not running gets the send held with those once its transcript has it on disk ({@link #keepHeld}), and the
+	 * receipt says `held`; one that runs (it found a route) gets them claimed now and the send after them, as does one
+	 * whose held messages are going out already, or whose transcript could not take the send. Messages held for a
+	 * conversation the name no longer runs are dropped first, and their senders told.
 	 */
 	async #deliverAfterHeld(
 		message: IrcMessage,
@@ -645,8 +686,8 @@ export class IrcBus implements IrcBusApi {
 			held = undefined;
 		}
 		if (held && ref?.status !== "running") {
-			held.messages.push(message);
-			return { to, outcome: "held", heldUntil: held.retryAtMs };
+			if (await this.#keepHeld(to, held, message)) return { to, outcome: "held", heldUntil: held.retryAtMs };
+			held = this.#held.get(to);
 		}
 		if (!held && !this.#heldTails.has(to)) return this.#deliver(message, flight, orderedSignal);
 		if (held) this.deliverHeld(to);
@@ -654,6 +695,31 @@ export class IrcBus implements IrcBusApi {
 		const receipt = await inOrder(this.#heldTails, to, () => this.#deliver(message, flight, orderedSignal));
 		// A parked recipient that the held messages ahead of this one revived took it live: it was revived for it too.
 		return parked && receipt.outcome !== "failed" ? { ...receipt, outcome: "revived" } : receipt;
+	}
+
+	/**
+	 * Adds `message`, a send to `to` while the bus holds `held` for it, to `held` once the recipient's transcript has
+	 * it on disk ({@link AgentSessionHandle.holdIrcMessages}; a parked recipient is revived for the write, and parks
+	 * again): a process exit or kill then keeps it, and the next process reads it. True when it is held; false when no
+	 * session of the same conversation took the write, or `held` was claimed or dropped meanwhile.
+	 */
+	async #keepHeld(to: string, held: HeldDelivery, message: IrcMessage): Promise<boolean> {
+		try {
+			let session = this.#registry.get(to)?.session ?? undefined;
+			if (!session) {
+				const target = await this.#lifecycle().ensureLiveTarget(to);
+				if (target.agentId !== to) return false;
+				session = target.session;
+			}
+			if (!isHeldInstance(this.#registry.get(to), held.instance)) return false;
+			await session.holdIrcMessages([message]);
+		} catch (error) {
+			logger.warn("IrcBus: a held message's transcript write failed", { id: message.id, error: String(error) });
+			return false;
+		}
+		if (this.#held.get(to) !== held) return false;
+		held.messages.push(message);
+		return true;
 	}
 
 	/**
@@ -672,11 +738,20 @@ export class IrcBus implements IrcBusApi {
 
 	/**
 	 * {@link unansweredSends}' rows, with the questions `from` sent at or after `sinceTs` that the bus holds for their
-	 * recipients or is sending them again ({@link holdUndelivered}): the recipient's row says when its stop ends
+	 * recipients, has claimed to send again, or is sending again now ({@link holdUndelivered}); a held or claimed one's
+	 * row says when its stop ends
 	 * (`heldUntil`), also when the marks say answered (a stopped run's relay is no answer) or forgot the question (the
 	 * recipient parked). A relay, a progress note or a broadcast leg asks nothing.
 	 */
 	#withHeldQuestions(from: string, sinceTs: number, unanswered: UnansweredSend[]): UnansweredSend[] {
+		// One going out again (its recipient reviving) is a plain open question: the marks forgot it when it parked.
+		for (const message of this.#redelivering) {
+			if (message.from !== from || message.ts < sinceTs) continue;
+			if (message.wakeRelay || message.progress || message.broadcast) continue;
+			const row = unanswered.find(other => other.to === message.to);
+			if (row) row.sentAt = Math.max(row.sentAt, message.ts);
+			else unanswered.push({ to: message.to, sentAt: message.ts, promised: false });
+		}
 		const claimed = [...this.#replays].flatMap(([to, batches]) => batches.map(batch => [to, batch] as const));
 		for (const [to, batch] of [...this.#held, ...claimed]) {
 			for (const message of batch.messages) {
@@ -755,6 +830,19 @@ export class IrcBus implements IrcBusApi {
 	}
 
 	/**
+	 * While `to` runs a live session, records where its conversation's transcript is now in what is held or claimed
+	 * for it ({@link isHeldInstance}), so a move found here still matches once it parks. A session of another
+	 * conversation changes nothing here; the next delivery drops what is held, and tells the senders.
+	 */
+	#followConversation(to: string): void {
+		const ref = this.#registry.get(to);
+		if (!ref?.session) return;
+		for (const batch of [this.#held.get(to), ...(this.#replays.get(to) ?? [])]) {
+			if (batch) isHeldInstance(ref, batch.instance);
+		}
+	}
+
+	/**
 	 * Tells `message`'s sender that the bus dropped it ({@link heldNotice}), as an answer from its recipient:
 	 * `wakeRelay`, so it draws no automatic reply and asks nothing. None for a message that asked nothing (a relay, a
 	 * progress note, a broadcast leg), and none to a sender that is gone or killed, which a notice must not reopen.
@@ -777,18 +865,22 @@ export class IrcBus implements IrcBusApi {
 
 	/**
 	 * Delivers a held message again, as {@link send} delivers it, and records its marks again: forgetting the parked
-	 * recipient dropped them, so the question is open until the recipient answers. A failed delivery tells the sender.
+	 * recipient dropped them, so the question is open until the recipient answers. A failed delivery tells the sender,
+	 * and never leaves the message in a mailbox.
 	 */
 	async #redeliver(message: IrcMessage, reason: string): Promise<void> {
 		const flight: InFlightSend = { from: message.from, to: message.to, fromForgotten: false, toForgotten: false };
 		this.#inFlight.add(flight);
+		this.#redelivering.add(message);
 		let receipt: IrcDeliveryReceipt;
 		try {
-			receipt = await this.#deliver(message, flight);
+			// A failed hand-off buffers nothing: the mailbox is the name's, and the name may run another conversation now.
+			receipt = await this.#deliver(message, flight, undefined, false);
 		} catch (error) {
 			receipt = { to: message.to, outcome: "failed", error: error instanceof Error ? error.message : String(error) };
 		} finally {
 			this.#inFlight.delete(flight);
+			this.#redelivering.delete(message);
 		}
 		if (receipt.outcome === "failed") {
 			this.#notifySender(message, { kind: "failed", error: receipt.error ?? "The delivery failed." }, reason);
@@ -974,6 +1066,7 @@ export class IrcBus implements IrcBusApi {
 		incoming: IrcMessage,
 		flight: InFlightSend,
 		orderedSignal?: AbortSignal,
+		mailbox = true,
 	): Promise<IrcDeliveryReceipt> {
 		orderedSignal?.throwIfAborted();
 		let message = incoming;
@@ -1037,18 +1130,24 @@ export class IrcBus implements IrcBusApi {
 			}
 		}
 
-		if (!orderedSignal) return this.#handOff(message, flight, revived, live);
+		if (!orderedSignal) return this.#handOff(message, flight, revived, live, mailbox);
 		return inOrder(this.#deliveryTails, JSON.stringify([message.from, message.to]), () => {
 			orderedSignal.throwIfAborted();
-			return this.#handOff(message, flight, revived, live);
+			return this.#handOff(message, flight, revived, live, mailbox);
 		});
 	}
 
+	/**
+	 * Hands `message` to a waiting `wait` of its recipient, or to its session (`live`, else the registry's). When the
+	 * session refuses it and `mailbox` allows, it is buffered for that recipient to take later, only while the name
+	 * still runs the same session: another conversation under the name never gets it.
+	 */
 	async #handOff(
 		message: IrcMessage,
 		flight: InFlightSend,
 		revived: boolean,
-		live?: AgentSessionHandle,
+		live: AgentSessionHandle | undefined,
+		mailbox: boolean,
 	): Promise<IrcDeliveryReceipt> {
 		// A pending `wait` from the recipient consumes the message directly —
 		// it is returned from their irc tool call and never hits the inbox or
@@ -1075,7 +1174,9 @@ export class IrcBus implements IrcBusApi {
 			// pick it up. The receipt stays "failed" — the recipient has not
 			// seen it. A recipient forgotten during this delivery and not live
 			// again keeps no mailbox (see forgetAgent), so nothing is buffered.
-			if (!flight.toForgotten || isLive(this.#registry.get(message.to))) this.#enqueue(message);
+			const current = this.#registry.get(message.to);
+			const sameSession = current?.session === session;
+			if (mailbox && sameSession && (!flight.toForgotten || isLive(current))) this.#enqueue(message);
 			return {
 				to: message.to,
 				outcome: "failed",
