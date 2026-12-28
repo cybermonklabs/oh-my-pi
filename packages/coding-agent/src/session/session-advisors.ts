@@ -112,6 +112,7 @@ import {
 	automaticThinkingLevel,
 } from "../thinking/levels";
 import type { AgentSessionEvent } from "./agent-session-events";
+import { type ActorWorkReading, earlierWake } from "./actor-work";
 import type { ClientBridge } from "./client-bridge";
 import { resolveCompactionMethodOrder, resolveMethodSettings } from "./compaction-methods";
 import {
@@ -391,6 +392,8 @@ interface ActiveAdvisor {
 	 * over them until the batch ends (served or failed), so a batch whose routes keep failing ends.
 	 */
 	heldRoutes: Set<string>;
+	/** When a quota-paused advisor's armed recheck of its credential blocks fires (epoch ms). */
+	quotaRecheckAt?: number;
 	/** Why the hook passed over the routes before the one it chose: the route change's reason. */
 	routePassReason: string | undefined;
 	/** The effort the route a hook switched away from ran at: the route change names it (`from`). */
@@ -1075,6 +1078,20 @@ export class SessionAdvisors {
 	/** Waits for all advisor-card persistence handlers currently in flight. */
 	async waitForPendingCardEvents(): Promise<void> {
 		await Promise.allSettled(this.#pendingAdvisorCardEvents);
+	}
+
+	/**
+	 * Busy while an advisor's review runs or waits to retry, and while a card it delivered is persisted; wakes when a
+	 * quota-paused advisor next rechecks its credentials.
+	 */
+	actorWork(): ActorWorkReading {
+		let wakeAt: number | undefined;
+		for (const advisor of this.#advisors) wakeAt = earlierWake(wakeAt, advisor.quotaRecheckAt);
+		return {
+			busy: this.#pendingAdvisorCardEvents.size > 0 || this.#advisors.some(advisor => advisor.runtime.draining),
+			backgroundJobs: 0,
+			wakeAt,
+		};
 	}
 
 	// Advisor runtime lifecycle
@@ -2730,6 +2747,7 @@ export class SessionAdvisors {
 			queued = false;
 			if (stopped) return;
 			clearTimeout(timer);
+			advisor.quotaRecheckAt = undefined;
 			try {
 				const current = auth.limits.credentialBlocks(provider, sessionId, modelId);
 				const now = Date.now();
@@ -2753,7 +2771,9 @@ export class SessionAdvisors {
 				}
 				previous = new Map(current.map(block => [block.credentialId, block]));
 				if (Number.isFinite(nextDeadline)) {
-					timer = setTimeout(check, Math.min(MAX_ADVISOR_QUOTA_TIMER_MS, Math.max(1, nextDeadline - now))).unref();
+					const delayMs = Math.min(MAX_ADVISOR_QUOTA_TIMER_MS, Math.max(1, nextDeadline - now));
+					timer = setTimeout(check, delayMs).unref();
+					advisor.quotaRecheckAt = now + delayMs;
 				}
 			} catch (err) {
 				logger.debug("advisor credential recovery check failed", { err: String(err) });
@@ -2772,6 +2792,7 @@ export class SessionAdvisors {
 			stopped = true;
 			unsubscribe();
 			clearTimeout(timer);
+			advisor.quotaRecheckAt = undefined;
 		};
 	}
 

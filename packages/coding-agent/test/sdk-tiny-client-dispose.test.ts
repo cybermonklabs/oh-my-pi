@@ -147,6 +147,7 @@ function connectDaemonWorker<Request, Response>(worker: {
 		},
 		release: async () => {},
 		onReconnect: () => () => {},
+		onUnit: () => () => {},
 	};
 	vi.spyOn(daemonClients, "daemonClient").mockResolvedValue(client as unknown as DaemonClient);
 }

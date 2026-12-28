@@ -81,7 +81,13 @@ function parkDeliveries(manager: AsyncJobManager) {
 }
 
 function mockBroker(request: (operation: unknown, signal?: AbortSignal) => Promise<unknown>) {
-	const broker = { request, onCompletion: () => () => {}, onNotify: () => () => {}, onReconnect: () => () => {} };
+	const broker = {
+		request,
+		onCompletion: () => () => {},
+		onNotify: () => () => {},
+		onReconnect: () => () => {},
+		onUnit: () => () => {},
+	};
 	vi.spyOn(daemonClient, "daemonClient").mockResolvedValue(broker as unknown as DaemonClient);
 }
 
