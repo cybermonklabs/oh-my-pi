@@ -5,10 +5,11 @@
  * (`fatal: failed to read .git/worktrees/m/commondir: Success`), and the subagent whose add died never started.
  *
  * The `git` first on the probe process's PATH stands in for that race: a `worktree add` that starts while another is
- * still running fails as git does, and an add stays running until another add has failed (or for a hold), so two adds
- * that may overlap do overlap.
+ * still running (in any process) fails as git does, and an add stays running until another add has failed (or for a
+ * hold), so two adds that may overlap do overlap.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -36,6 +37,13 @@ fi
 exec "$PROBE_REAL_GIT" "$@"
 `;
 
+/** A repository with one commit, the stand-in `git`, and the environment that puts it first on the PATH. */
+interface ProbeRepo {
+	repo: string;
+	state: string;
+	env: Record<string, string | undefined>;
+}
+
 let root: string;
 
 beforeEach(async () => {
@@ -46,7 +54,7 @@ afterEach(async () => {
 	await fs.rm(root, { recursive: true, force: true });
 });
 
-async function runProbe(scenario: "adds" | "detach"): Promise<Record<string, unknown>> {
+async function makeRepo(): Promise<ProbeRepo> {
 	const realGit = Bun.which("git");
 	if (!realGit) throw new Error("git is not on PATH");
 	const repo = path.join(root, "repo");
@@ -69,18 +77,26 @@ async function runProbe(scenario: "adds" | "detach"): Promise<Record<string, unk
 	);
 	expect(commit.exitCode, commit.stderr.toString()).toBe(0);
 	await fs.writeFile(path.join(bin, "git"), FAKE_GIT, { mode: 0o755 });
+	const env = {
+		...process.env,
+		PATH: `${bin}${path.delimiter}${process.env.PATH ?? ""}`,
+		PROBE_REAL_GIT: realGit,
+		PROBE_STATE: state,
+	};
+	return { repo, state, env };
+}
 
-	const child = Bun.spawn([process.execPath, PROBE, scenario, repo, path.join(root, "iso"), state], {
-		cwd: path.join(import.meta.dir, "../../../.."),
-		env: {
-			...process.env,
-			PATH: `${bin}${path.delimiter}${process.env.PATH ?? ""}`,
-			PROBE_REAL_GIT: realGit,
-			PROBE_STATE: state,
+/** Runs the probe's `scenario` (with `extra` arguments) in a child process and returns the JSON line it printed. */
+async function runProbe(probe: ProbeRepo, scenario: string, ...extra: string[]): Promise<Record<string, unknown>> {
+	const child = Bun.spawn(
+		[process.execPath, PROBE, scenario, probe.repo, path.join(root, "iso"), probe.state, ...extra],
+		{
+			cwd: path.join(import.meta.dir, "../../../.."),
+			env: probe.env,
+			stdout: "pipe",
+			stderr: "pipe",
 		},
-		stdout: "pipe",
-		stderr: "pipe",
-	});
+	);
 	const [stdout, stderr, exitCode] = await Promise.all([
 		new Response(child.stdout).text(),
 		new Response(child.stderr).text(),
@@ -92,10 +108,27 @@ async function runProbe(scenario: "adds" | "detach"): Promise<Record<string, unk
 
 describe.skipIf(process.platform === "win32")("worktree registrations of isolated runs in one repository", () => {
 	it("register one at a time, so isolated starts that begin together all start", async () => {
-		expect(await runProbe("adds")).toEqual({ results: ["ok", "ok"] });
+		expect(await runProbe(await makeRepo(), "adds")).toEqual({ results: ["ok", "ok"] });
 	}, 60_000);
 
 	it("are not deleted while another isolated start is registering its own", async () => {
-		expect(await runProbe("detach")).toEqual({ first: "ok", detach: "ok", addDoneAtDetach: true, second: "ok" });
+		expect(await runProbe(await makeRepo(), "detach")).toEqual({
+			first: "ok",
+			detach: "ok",
+			addDoneAtDetach: true,
+			second: "ok",
+		});
+	}, 60_000);
+
+	it("register one at a time across omp processes, so starts in separate processes all start", async () => {
+		const probe = await makeRepo();
+		const starts = ["a", "b"].map(name => runProbe(probe, "one", name));
+		// Each child has loaded the natives when it writes `ready-<name>`; `go` then starts both starts at once. The
+		// children are other processes, so the files are polled: there is no event in this process to await.
+		const ready = ["a", "b"].map(name => path.join(probe.state, `ready-${name}`));
+		const deadline = Date.now() + 30_000;
+		while (!ready.every(file => existsSync(file)) && Date.now() < deadline) await Bun.sleep(10);
+		await fs.writeFile(path.join(probe.state, "go"), "");
+		expect(await Promise.all(starts)).toEqual([{ result: "ok" }, { result: "ok" }]);
 	}, 60_000);
 });
