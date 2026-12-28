@@ -270,6 +270,15 @@ export interface PublishSettledOptions {
 }
 
 /**
+ * The owner conversation a job's result is for ({@link AsyncJob.ownerInstanceId}, {@link AsyncJob.ownerConversation}),
+ * as {@link AsyncJobManagerApi.rebindOwnerConversation} sets it.
+ */
+export interface OwnerConversationBinding {
+	ownerInstanceId: string;
+	ownerConversation?: OwnerConversation;
+}
+
+/**
  * The {@link AsyncJob.ownerInstanceId} of a job whose owner had no conversation when the job was bound (its name
  * held no record): only a sink that names no conversation takes it, never a session that takes the name later.
  */
@@ -550,6 +559,14 @@ export interface AsyncJobManagerApi {
 	 * a job bound to another owner instance ({@link AsyncJob.ownerInstanceId}) is not handed to it.
 	 */
 	registerDeliverySink(ownerId: string, sink: AsyncJobDeliverySink, options?: DeliverySinkOptions): () => void;
+	/**
+	 * Bind the job registration `ref` names to another conversation of its owner: its row, and each delivery of it
+	 * (a queued retry included, also after its row was evicted). For a conversation that asked for the job's result
+	 * after the job was bound to another one, or to none, and holds the owner's name now (a wake turn's consumed
+	 * parent steer, `task/executor.ts`). An attempt already handed to a sink keeps that sink. False when no row or
+	 * delivery of that registration is left.
+	 */
+	rebindOwnerConversation(ref: AsyncJobRegistrationRef, binding: OwnerConversationBinding): boolean;
 	/** Wait until every job owned by `ownerId` settled; false when `timeoutMs` elapses first. */
 	waitForOwnerJobs(ownerId: string, options?: { timeoutMs?: number; excludeSuppressed?: boolean }): Promise<boolean>;
 	/** Cancel every job owned by `ownerId`, aborting each with `reason`, then wait until `deadlineAt`. */
@@ -1220,6 +1237,32 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		return () => {
 			if (this.#deliverySinks.get(ownerId) === sink) this.#deliverySinks.delete(ownerId);
 		};
+	}
+
+	/**
+	 * Bind the registration `ref` names to the owner conversation `binding` names: its row, and each of its
+	 * deliveries, whose own binding each attempt checks (`sinkTakesJob`), a retry after the row's eviction included.
+	 * An attempt already handed to a sink keeps that sink; a retry of it takes the new binding. See
+	 * {@link AsyncJobManagerApi.rebindOwnerConversation}.
+	 */
+	rebindOwnerConversation(ref: AsyncJobRegistrationRef, binding: OwnerConversationBinding): boolean {
+		const bind = (target: { ownerInstanceId?: string; ownerConversation?: OwnerConversation }): void => {
+			target.ownerInstanceId = binding.ownerInstanceId;
+			if (binding.ownerConversation) target.ownerConversation = binding.ownerConversation;
+			else delete target.ownerConversation;
+		};
+		let bound = false;
+		const job = this.#jobs.get(ref.id);
+		if (job && job.registration === ref.registration) {
+			bind(job);
+			bound = true;
+		}
+		for (const delivery of [...this.#deliveries, ...this.#inFlightDeliveries]) {
+			if (delivery.jobId !== ref.id || delivery.registration !== ref.registration) continue;
+			bind(delivery);
+			bound = true;
+		}
+		return bound;
 	}
 
 	/**

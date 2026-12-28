@@ -41,6 +41,7 @@ import type {
 	AsyncJobRunResult,
 	AsyncJobType,
 	DeliverySinkOptions,
+	OwnerConversationBinding,
 	PublishSettledOptions,
 } from "../../async/job-manager";
 import { reportUndeliveredOwnerResult } from "../../async/job-manager";
@@ -479,6 +480,14 @@ export class RemoteAsyncJobManager implements AsyncJobManagerApi {
 				return sink(jobId, text, row);
 			}),
 		);
+	}
+
+	/**
+	 * On main, which holds the job's row and deliveries; a delivery's instance check here (above) reads the row main
+	 * hands over, so it follows the binding too.
+	 */
+	rebindOwnerConversation(ref: AsyncJobRegistrationRef, binding: OwnerConversationBinding): boolean {
+		return this.#remote.callSync("rebindOwnerConversation", ref, binding);
 	}
 
 	waitForOwnerJobs(ownerId: string, options?: { timeoutMs?: number; excludeSuppressed?: boolean }): Promise<boolean> {

@@ -28,6 +28,7 @@ import {
 	type AsyncJobRegistrationRef,
 	type AsyncJobRunResult,
 	type AsyncJobType,
+	type OwnerConversationBinding,
 	type PublishSettledOptions,
 } from "../../async/job-manager";
 import type { JobWidgetBrief } from "../../job-widgets/types";
@@ -171,6 +172,8 @@ export type AsyncJobManagerProtocol = {
 	evictCompletedJobs: RpcMethod<[filter: AsyncJobFilter | undefined], number>;
 	waitForAll: RpcMethod<[], void>;
 	registerDeliverySink: RpcMethod<[ownerId: string, sink: WireDeliverySink], WireUnsubscribe>;
+	/** Synchronous on main: a worker's wake turn rebinds its job before its turn goes on. */
+	rebindOwnerConversation: RpcMethod<[ref: AsyncJobRegistrationRef, binding: OwnerConversationBinding], boolean>;
 	waitForOwnerJobs: RpcMethod<
 		[ownerId: string, options: { timeoutMs?: number; excludeSuppressed?: boolean } | undefined],
 		boolean

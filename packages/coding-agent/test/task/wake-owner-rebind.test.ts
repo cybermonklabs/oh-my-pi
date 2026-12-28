@@ -1,0 +1,460 @@
+/**
+ * The two-asker decision of a wake turn's owner rule: when two conversations of the owner asked for a turn's report,
+ * it goes to the one that holds the owner's name as the turn settles. A later asker's consumed steer rebinds a job
+ * bound to an earlier asker, or to none, to itself, where the job manager keeps the job: in this thread, or on main
+ * for a subagent worker's manager, its queued deliveries included. The rebound job never goes to a conversation that
+ * did not ask, and the conversation it was bound to before does not take it.
+ *
+ * When no record holds the owner's name, the bus refuses the marked report (`Unknown agent`), and the result stays
+ * readable: a later conversation under the owner's name reads the job at `proc://<child>`, and the child's
+ * transcript keeps it at `history://<child>`.
+ */
+import { afterEach, expect, it, vi } from "bun:test";
+import { MessageChannel } from "node:worker_threads";
+import { type } from "@oh-my-pi/omptype";
+import type { AgentTool } from "@oh-my-pi/pi-agent-core";
+import type { MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import {
+	type AsyncJobDeliverySink,
+	AsyncJobManager,
+	type AsyncJobManagerApi,
+	NO_OWNER_CONVERSATION,
+} from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
+import { IrcBus, type IrcSend } from "@oh-my-pi/pi-coding-agent/irc/bus";
+import { sessionNameOf } from "@oh-my-pi/pi-coding-agent/irc/owner-report";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { attachIrcWakeTurnMonitor } from "@oh-my-pi/pi-coding-agent/task/executor";
+import type { WorkerThreadLink } from "@oh-my-pi/pi-coding-agent/thread/protocol";
+import { type RpcFrame, RpcLink } from "@oh-my-pi/pi-coding-agent/thread/rpc";
+import { asyncJobsThreadService } from "@oh-my-pi/pi-coding-agent/thread/services/async-jobs";
+import { RemoteAsyncJobManager } from "@oh-my-pi/pi-coding-agent/thread/services/async-jobs-remote";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import type { IrcDeliveryReceipt } from "@oh-my-pi/pi-tui/tools/irc";
+import { withTimeout } from "@oh-my-pi/pi-utils";
+import type { JobManagerHostApi } from "../fixtures/remote-job-manager-host";
+import { useRouteRows } from "../helpers/model-route-rows";
+
+const rows = useRouteRows({ name: "wake-owner-rebind" });
+const parent = "WakeParent";
+const child = "WakeChild";
+const marker = "REPORT-FOR-THE-ASKING-CONVERSATION-7641";
+const unconfirmed = "It is not a task result of this conversation.";
+
+afterEach(() => {
+	vi.restoreAllMocks();
+	IrcBus.resetGlobalForTests();
+	AgentRegistry.resetGlobalForTests();
+});
+
+type ManagerKind = "local" | "remote";
+
+/**
+ * Main's job manager in a worker (`test/fixtures/remote-job-manager-host.ts`), reached from this thread as a
+ * subagent worker reaches it: a `RemoteAsyncJobManager` over `callSync`. The worker stops after the row's sessions
+ * are disposed.
+ */
+async function remoteJobManager(): Promise<AsyncJobManagerApi> {
+	const worker = new Worker(new URL("../fixtures/remote-job-manager-host.ts", import.meta.url).href, {
+		type: "module",
+	});
+	const channel = new MessageChannel();
+	rows.onCleanup(() => {
+		channel.port1.close();
+		worker.terminate();
+	});
+	const counter = new SharedArrayBuffer(4);
+	const ready = Promise.withResolvers<void>();
+	const onReady = (event: MessageEvent): void => {
+		if (!event.data?.ready) return;
+		worker.removeEventListener("message", onReady);
+		ready.resolve();
+	};
+	worker.addEventListener("message", onReady);
+	worker.postMessage({ channel: channel.port2, counter }, [channel.port2]);
+	await withTimeout(ready.promise, 10_000, "The job manager worker did not start");
+	const link = new RpcLink<Record<string, never>, JobManagerHostApi>(
+		{
+			send: frame => worker.postMessage(frame),
+			listen: handler => {
+				const listener = (event: MessageEvent<RpcFrame>): void => handler(event.data);
+				worker.addEventListener("message", listener);
+				return () => worker.removeEventListener("message", listener);
+			},
+		},
+		{ name: "remote-job-manager-client", sync: { port: channel.port1, counter: new Int32Array(counter) } },
+	);
+	asyncJobsThreadService.installWorker?.(link as unknown as WorkerThreadLink);
+	const manager = await withTimeout(link.call("manager"), 3_000, "The job manager worker did not answer");
+	expect(manager).toBeInstanceOf(RemoteAsyncJobManager);
+	return manager;
+}
+
+/** A job manager of `kind`, and its end: a local one is disposed, a remote one ends with its worker. */
+async function jobManager(kind: ManagerKind): Promise<{ manager: AsyncJobManagerApi; end: () => Promise<void> }> {
+	if (kind === "remote") return { manager: await remoteJobManager(), end: async () => {} };
+	const manager = new AsyncJobManager({});
+	const end = async (): Promise<void> => {
+		await manager.dispose({ timeoutMs: 1_000 });
+	};
+	return { manager, end };
+}
+
+/**
+ * A parent conversation that takes the owner's name from the conversation that held it: a main session whose
+ * delivery sink takes its own instance only.
+ */
+function nameHolder(manager: AsyncJobManagerApi): AgentSession {
+	const { live } = rows.session({
+		model: rows.sol,
+		extra: { agentId: parent, agentKind: "main", asyncJobManager: manager },
+		answer: () => ({ content: ["parent acknowledges"] }),
+	});
+	AgentRegistry.global().register({ id: parent, kind: "main", displayName: parent, status: "idle", session: live });
+	return live;
+}
+
+/** A {@link nameHolder} titled `title`, which a marked report names. */
+async function parentSession(manager: AsyncJobManagerApi, title: string): Promise<AgentSession> {
+	const live = nameHolder(manager);
+	await live.sessionManager.setSessionName(title, "user");
+	return live;
+}
+
+function holdStep() {
+	const ready = Promise.withResolvers<void>();
+	const go = Promise.withResolvers<void>();
+	const step: AgentTool = {
+		name: "hold_step",
+		label: "hold",
+		description: "hold until released",
+		parameters: type({}),
+		execute: async () => {
+			ready.resolve();
+			await go.promise;
+			return { content: [{ type: "text", text: "done" }] };
+		},
+	};
+	return { ready, go, step };
+}
+
+/**
+ * A kept-alive child of `parent` whose first wake request holds in a tool call, then answers with the marker. `reply`
+ * runs as each later request is made: after the steers the held call let in have entered the turn.
+ */
+function heldChild(manager: AsyncJobManagerApi, options: { reply?: (call: number) => void } = {}) {
+	const held = holdStep();
+	let calls = 0;
+	const { live } = rows.session({
+		model: rows.sol,
+		tools: [held.step],
+		extra: { agentId: child, agentKind: "sub", asyncJobManager: manager },
+		answer: (): MockResponse => {
+			const call = ++calls;
+			if (call === 1) return { content: [{ type: "toolCall", name: held.step.name, arguments: {} }] };
+			options.reply?.(call);
+			return { content: [marker] };
+		},
+	});
+	AgentRegistry.global().register({
+		id: child,
+		displayName: child,
+		kind: "sub",
+		parentId: parent,
+		session: live,
+		status: "idle",
+	});
+	attachIrcWakeTurnMonitor(live, {
+		id: child,
+		agent: { name: "task", description: "test", systemPrompt: "test", source: "bundled" },
+		structured: false,
+		storeMaskCwd: rows.dir,
+	});
+	return { live, ...held };
+}
+
+interface Seen {
+	/** Records that hold the marker as a marked report: a direct IRC message that says it is no task result here. */
+	marked: string[];
+	/** Every other message that holds the marker: a job result, or an unmarked message. */
+	unmarked: number;
+}
+
+function seenBy(live: AgentSession): Seen {
+	const seen: Seen = { marked: [], unmarked: 0 };
+	for (const message of live.agent.state.messages) {
+		const text = JSON.stringify(message);
+		if (!text.includes(marker)) continue;
+		const details =
+			message.role === "custom" && message.details && typeof message.details === "object"
+				? message.details
+				: undefined;
+		const body = details ? Reflect.get(details, "message") : undefined;
+		if (typeof body === "string" && Reflect.get(details!, "wakeRelay") === true && body.includes(unconfirmed)) {
+			seen.marked.push(body);
+		} else {
+			seen.unmarked++;
+		}
+	}
+	return seen;
+}
+
+/** The sends of `from` to `to` as they enter the bus, each with the receipt the bus gave it. */
+function sendsOf(from: string, to: string): Array<{ msg: IrcSend; receipt: Promise<IrcDeliveryReceipt> }> {
+	const sends: Array<{ msg: IrcSend; receipt: Promise<IrcDeliveryReceipt> }> = [];
+	const bus = IrcBus.global();
+	const send = bus.send.bind(bus);
+	vi.spyOn(bus, "send").mockImplementation((msg, signal) => {
+		const receipt = send(msg, signal);
+		if (msg.from === from && msg.to === to) sends.push({ msg, receipt });
+		return receipt;
+	});
+	return sends;
+}
+
+async function settle(live: AgentSession, manager: AsyncJobManagerApi, ...owners: AgentSession[]): Promise<void> {
+	await withTimeout(live.waitForIdle(), 5_000, "the child did not finish");
+	await withTimeout(live.waitForIrcReplies(), 5_000, "the child's relay did not settle");
+	await manager.waitForAll();
+	await manager.drainDeliveries({ filter: { ownerId: parent } });
+	for (const owner of owners) await withTimeout(owner.waitForIdle(), 5_000, "a parent did not finish");
+}
+
+/** A wake from `asker`, stamped with its conversation as its send captures it. */
+function askFrom(asker: AgentSession, body: string) {
+	return IrcBus.global().send({
+		from: parent,
+		to: child,
+		body,
+		fromInstance: asker.instanceId,
+		fromSession: sessionNameOf(asker),
+	});
+}
+
+/**
+ * The reader's round-5 repro: the first conversation's stamped wake bound the job (or no record held the owner's
+ * name, and the job is bound to none); a second conversation takes the name and asks, and its steer is consumed.
+ * The report goes to the second, as its task result, never as a marked report to the name.
+ */
+it.each([
+	["local", "asker"],
+	["local", "none"],
+	["remote", "asker"],
+	["remote", "none"],
+] as const)("the asker holding the owner's name takes the wake job: %s manager, bound to %s", async (kind, bound) => {
+	const { manager, end } = await jobManager(kind);
+	const first = await parentSession(manager, "first owner");
+	const { live, ready, go } = heldChild(manager);
+	const toParent = sendsOf(child, parent);
+	try {
+		if (bound === "none") expect(AgentRegistry.global().unregister(parent)).toBe(true);
+		expect((await askFrom(first, "initial work")).outcome).toBe("woken");
+		await withTimeout(ready.promise, 3_000, "the wake did not start");
+		const boundTo = bound === "asker" ? first.instanceId : NO_OWNER_CONVERSATION;
+		expect(manager.getJob(child)?.ownerInstanceId).toBe(boundTo);
+		const second = await parentSession(manager, "second owner");
+		expect((await askFrom(second, "send me your report")).outcome).toBe("injected");
+		go.resolve();
+		await settle(live, manager, first, second);
+		const job = manager.getJob(child);
+		expect(job?.ownerInstanceId).toBe(second.instanceId);
+		expect(job?.status).toBe("completed");
+		expect(job?.resultText).toContain(marker);
+		expect(seenBy(second)).toEqual({ marked: [], unmarked: 1 });
+		expect(seenBy(first)).toEqual({ marked: [], unmarked: 0 });
+		expect(toParent).toHaveLength(0);
+	} finally {
+		go.resolve();
+		await end();
+	}
+});
+
+/**
+ * After the second conversation's steer rebound the job, a third that never asked takes the owner's name before the
+ * turn settles: the job stays the second's, the third's sink refuses it, and the name gets one marked report naming
+ * the second conversation, never the first one the job was bound to before.
+ */
+it.each(["local", "remote"] as const)(
+	"a rebound wake job goes to no conversation that did not ask: %s manager",
+	async kind => {
+		const { manager, end } = await jobManager(kind);
+		const first = await parentSession(manager, "first owner");
+		// The third conversation takes the name as the child's last request is made: after the steer entered the
+		// turn, before the turn settles.
+		const third = Promise.withResolvers<AgentSession>();
+		const { live, ready, go } = heldChild(manager, {
+			reply: call => {
+				if (call === 2) third.resolve(nameHolder(manager));
+			},
+		});
+		const toParent = sendsOf(child, parent);
+		try {
+			expect((await askFrom(first, "initial work")).outcome).toBe("woken");
+			await withTimeout(ready.promise, 3_000, "the wake did not start");
+			const second = await parentSession(manager, "second owner");
+			expect((await askFrom(second, "send me your report")).outcome).toBe("injected");
+			go.resolve();
+			await withTimeout(live.waitForIdle(), 5_000, "the child did not finish");
+			const after = await withTimeout(third.promise, 1_000, "No third conversation took the owner's name");
+			await settle(live, manager, first, second, after);
+			const job = manager.getJob(child);
+			expect(job?.ownerInstanceId).toBe(second.instanceId);
+			expect(job?.status).toBe("completed");
+			const atThird = seenBy(after);
+			expect(atThird.unmarked).toBe(0);
+			expect(atThird.marked).toHaveLength(1);
+			expect(atThird.marked[0]).toContain(`session ${second.sessionManager.getSessionId()} ("second owner")`);
+			expect(atThird.marked[0]).not.toContain("first owner");
+			expect(seenBy(first)).toEqual({ marked: [], unmarked: 0 });
+			expect(seenBy(second)).toEqual({ marked: [], unmarked: 0 });
+			expect(toParent).toHaveLength(1);
+			expect(toParent[0]!.msg.toInstance).toBeUndefined();
+		} finally {
+			go.resolve();
+			await end();
+		}
+	},
+);
+
+/**
+ * A job whose delivery already waits for a retry, bound to the first conversation, is rebound to the second: the
+ * retry goes to the second's sink, and the first's sink, still registered under the owner's name, refuses it and
+ * the name gets the marked report naming the second.
+ */
+it.each([
+	["local", "new"],
+	["local", "old"],
+	["remote", "new"],
+	["remote", "old"],
+] as const)("a rebind moves a queued delivery to the asking conversation: %s manager, %s sink", async (kind, sink) => {
+	const { manager, end } = await jobManager(kind);
+	const toParent = sendsOf(child, parent);
+	const result = Promise.withResolvers<string>();
+	const attempts: string[] = [];
+	const sinkOf =
+		(name: string): AsyncJobDeliverySink =>
+		(_jobId, text) => {
+			attempts.push(`${name}: ${text}`);
+			if (attempts.length > 1) return;
+			// The first conversation's sink takes the first attempt and fails: the delivery waits for a retry.
+			throw new Error("the first conversation's sink failed");
+		};
+	try {
+		manager.registerDeliverySink(parent, sinkOf("first"), { instanceId: () => "first-conversation" });
+		const jobId = manager.register("task", child, async () => ({ text: await result.promise }), {
+			id: child,
+			agentId: child,
+			ownerId: parent,
+			ownerInstanceId: "first-conversation",
+			ownerConversation: { instanceId: "first-conversation", sessionId: "first-session", title: "first owner" },
+		});
+		const registration = manager.getJob(jobId)?.registration;
+		expect(registration).toBeString();
+		const settled = Promise.withResolvers<void>();
+		const stopListening = manager.onDeliverySettled(() => settled.resolve());
+		result.resolve(marker);
+		await withTimeout(settled.promise, 5_000, "the first attempt did not settle");
+		stopListening();
+		expect(attempts).toEqual([`first: ${marker}`]);
+		// The control: the delivery waits in the queue, bound to the first conversation.
+		expect(manager.getDeliveryState({ ownerId: parent }).queued).toBe(1);
+		expect(
+			manager.rebindOwnerConversation(
+				{ id: jobId, registration: registration! },
+				{
+					ownerInstanceId: "second-conversation",
+					ownerConversation: {
+						instanceId: "second-conversation",
+						sessionId: "second-session",
+						title: "second owner",
+					},
+				},
+			),
+		).toBe(true);
+		expect(manager.getJob(jobId)?.ownerInstanceId).toBe("second-conversation");
+		if (sink === "new") {
+			manager.registerDeliverySink(parent, sinkOf("second"), { instanceId: () => "second-conversation" });
+		}
+		expect(await manager.drainDeliveries({ timeoutMs: 10_000, filter: { ownerId: parent } })).toBe(true);
+		await Promise.all(toParent.map(send => send.receipt));
+		if (sink === "new") {
+			expect(attempts).toEqual([`first: ${marker}`, `second: ${marker}`]);
+			expect(toParent).toHaveLength(0);
+		} else {
+			expect(attempts).toEqual([`first: ${marker}`]);
+			expect(toParent).toHaveLength(1);
+			expect(toParent[0]!.msg.body).toContain(`session second-session ("second owner")`);
+			expect(toParent[0]!.msg.body).toContain(unconfirmed);
+			expect(toParent[0]!.msg.body).toContain(marker);
+		}
+	} finally {
+		result.resolve(marker);
+		await end();
+	}
+});
+
+/**
+ * What a tool call of a conversation under the owner's name reads internal URLs with; no service broker, so
+ * `proc://` lists jobs and agents only.
+ */
+function ownerToolSession(live: AgentSession, manager: AsyncJobManagerApi): ToolSession {
+	return {
+		cwd: rows.dir,
+		hasUI: false,
+		taskDepth: 0,
+		settings: Settings.isolated({ "launch.enabled": false }),
+		getAgentId: () => parent,
+		getAgentSession: () => live,
+		getSessionFile: () => null,
+		asyncJobManager: manager,
+	} as unknown as ToolSession;
+}
+
+/**
+ * No record holds the owner's name: the job is bound to none, the asking conversation's sink refuses it, and the
+ * marked report to the name fails at once (`Unknown agent`). That is no drop: the job row keeps the result, which a
+ * later conversation under the owner's name reads at `proc://<child>`, and the child's transcript keeps it at
+ * `history://<child>`. Each read has a control that misses.
+ */
+it("keeps a report the owner's empty name refused readable by a later conversation of the owner", async () => {
+	const manager = new AsyncJobManager({});
+	const first = await parentSession(manager, "first owner");
+	const { live, ready, go } = heldChild(manager);
+	const toParent = sendsOf(child, parent);
+	try {
+		expect(AgentRegistry.global().unregister(parent)).toBe(true);
+		expect((await askFrom(first, "initial work")).outcome).toBe("woken");
+		await withTimeout(ready.promise, 3_000, "the wake did not start");
+		expect(manager.getJob(child)?.ownerInstanceId).toBe(NO_OWNER_CONVERSATION);
+		go.resolve();
+		await settle(live, manager, first);
+		expect(toParent).toHaveLength(1);
+		const refused = await toParent[0]!.receipt;
+		expect(refused.outcome).toBe("failed");
+		expect(refused.error).toContain(`Unknown agent "${parent}"`);
+		expect(seenBy(first)).toEqual({ marked: [], unmarked: 0 });
+		const job = manager.getJob(child);
+		expect(job?.status).toBe("completed");
+		expect(job?.resultText).toContain(marker);
+
+		const later = await parentSession(manager, "later owner");
+		const router = InternalUrlRouter.instance();
+		const session = ownerToolSession(later, manager);
+		const read = await router.resolve(`proc://${child}`, { session });
+		expect(read.content).toContain(`${child} [task] — completed`);
+		expect(read.content).toContain(marker);
+		await expect(router.resolve("proc://NoSuchJob", { session })).rejects.toThrow(
+			"Background job or service not found",
+		);
+		const transcript = await router.resolve(`history://${child}`);
+		expect(transcript.content).toContain(marker);
+		await expect(router.resolve("history://NoSuchAgent")).rejects.toThrow("Unknown agent");
+		// Reading delivers nothing: the later conversation got no result and no report.
+		expect(seenBy(later)).toEqual({ marked: [], unmarked: 0 });
+	} finally {
+		go.resolve();
+		await manager.dispose({ timeoutMs: 1_000 });
+	}
+});
