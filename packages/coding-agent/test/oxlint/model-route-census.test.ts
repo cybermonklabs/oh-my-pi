@@ -2,9 +2,10 @@
  * omp/model-route-census (scripts/oxlint/rules/model-route-census.mjs): every route-hook agent and every writer
  * and reader of `AgentBeforeModelCall` in `packages/<name>/src` is in the census, and the session's agent keeps
  * its return to the requested model. Real oxlint over scripts/oxlint/fixtures/model-route-census: each site
- * planted in `bad` is found at its line; each tree whose return gate does not return the stop it gets, or is added
- * to another agent, is found; and `good` and the trees that hold the census's sites with the gate in one of its
- * accepted forms (beside the methods' definitions and the agent's private gate composition) are clean.
+ * planted in `bad` is found at its line; each tree whose return gate does not return the stop it gets, is added
+ * to another agent or is bound and never called, is found; a `return` in a `finally` block of the gate's callback
+ * is found at its line; and `good` and the trees that hold the census's sites with the gate in one of its accepted
+ * forms (beside the methods' definitions and the agent's private gate composition) are clean.
  */
 import { describe, expect, it } from "bun:test";
 import { lintFixture } from "./oxlint";
@@ -29,7 +30,7 @@ describe("omp/model-route-census", () => {
 			// The advisor adds a gate.
 			"omp/model-route-census packages/coding-agent/src/session/session-advisors.ts:8",
 			// Route hooks through an optional member, a computed one, `.call`, `.apply` and `.bind`, a callee wrapped in
-			// `!`, `as T` and a comma expression, and a template key.
+			// `!`, `as T` and a comma expression, a template key, and `.call` and `.bind` after a comma expression.
 			"omp/model-route-census packages/tui/src/planted-member-forms.ts:6",
 			"omp/model-route-census packages/tui/src/planted-member-forms.ts:7",
 			"omp/model-route-census packages/tui/src/planted-member-forms.ts:8",
@@ -39,6 +40,8 @@ describe("omp/model-route-census", () => {
 			"omp/model-route-census packages/tui/src/planted-member-forms.ts:12",
 			"omp/model-route-census packages/tui/src/planted-member-forms.ts:13",
 			"omp/model-route-census packages/tui/src/planted-member-forms.ts:14",
+			"omp/model-route-census packages/tui/src/planted-member-forms.ts:15",
+			"omp/model-route-census packages/tui/src/planted-member-forms.ts:16",
 		]);
 	});
 
@@ -50,6 +53,7 @@ describe("omp/model-route-census", () => {
 		["stop-const-reassigned", "binds the stop with `const`, assigns it again and returns it"],
 		["stop-shadowed", "binds the stop, then returns another binding of the same name"],
 		["gate-other-receiver", "is added through `.call` to another agent"],
+		["gate-bind-uncalled", "is bound through `.bind` and handed on uncalled, so it is never added"],
 	]) {
 		it(`finds a session whose return gate ${how} (${tree})`, async () => {
 			const findings = await lintFixture("model-route-census", tree);
@@ -63,9 +67,29 @@ describe("omp/model-route-census", () => {
 		});
 	}
 
+	it("finds a `return` in a `finally` block of the return gate's callback, which replaces the stop (finally-return)", async () => {
+		const findings = await lintFixture("model-route-census", "finally-return");
+
+		expect(
+			findings.map(({ rule, file, line, message }) => `${rule} ${file}:${line} ${message.split(":")[0]}`),
+		).toEqual([
+			"omp/model-route-census packages/coding-agent/src/session/agent-session.ts:18 A `return` inside a `finally` block of a `this.agent.addBeforeModelCall(` gate's callback",
+		]);
+	});
+
 	// The gate's accepted forms: its expression body (`good`), a `return await` of the call, a `const` bound to it,
-	// and the gate added through `.call`, `.apply` and `.bind` with the session's agent as `this`.
-	for (const tree of ["good", "stop-returned", "stop-bound", "gate-call", "gate-apply", "gate-bind"]) {
+	// the gate added through `.call`, `.apply` and `.bind` (called on the spot) with the session's agent as `this`, and
+	// `finally` blocks that hold no `return` of a gate's callback: a function's own inside the gate's, a gate added in
+	// another function's `finally` block, and a method that is no gate.
+	for (const tree of [
+		"good",
+		"stop-returned",
+		"stop-bound",
+		"gate-call",
+		"gate-apply",
+		"gate-bind",
+		"finally-nested",
+	]) {
 		it(`passes ${tree}, a tree that holds exactly the census's sites`, async () => {
 			expect(await lintFixture("model-route-census", tree)).toEqual([]);
 		});
