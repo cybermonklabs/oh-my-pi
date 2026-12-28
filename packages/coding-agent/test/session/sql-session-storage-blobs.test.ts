@@ -941,10 +941,9 @@ describe("session blobs in the SQL session storage", () => {
 			});
 
 			// A lock timeout rolls the whole transaction back on MySQL and MariaDB with
-			// `innodb_rollback_on_timeout`, so the delete's own statements may be gone with it: swallowing one
-			// would report a delete that did not happen. Thrown instead, the store runs the delete again, and the
-			// session row and the delete's answer agree whichever way it ends.
-			it("runs a delete again, never swallowing, when its record met a lock timeout", async () => {
+			// `innodb_rollback_on_timeout`. The record runs in a transaction of its own once the delete has
+			// committed, so the timeout takes the record alone: the delete says it happened, as it did.
+			it("reports a delete that committed, and keeps its blobs, when its record met a lock timeout", async () => {
 				await using db = await openLeaseDb(adapter, url ?? "");
 				const file = await writeImageSession(db, await db.open(), [IMAGE_BYTES]);
 				const queries: string[] = [];
@@ -959,13 +958,9 @@ describe("session blobs in the SQL session storage", () => {
 					() => true,
 					() => false,
 				);
-				// Thrown, not swallowed: the delete says it did not happen, and the session row is still there.
-				expect(deleted).toBe(false);
-				expect((await db.paths()).includes(file)).toBe(!deleted);
-				// The record was tried once and is paused now, so the delete that follows carries none and commits.
-				expect(queries.filter(query => KEPT_INSERT.test(query))).toHaveLength(1);
-				if (!deleted) await storage.unlink(file);
+				expect(deleted).toBe(true);
 				expect(await db.paths()).not.toContain(file);
+				// The record was tried once, and is paused now.
 				expect(queries.filter(query => KEPT_INSERT.test(query))).toHaveLength(1);
 				expect(await blobHashes(db)).toEqual([IMAGE_HASH]);
 				expect(await keptHashes(db)).toEqual([]);
