@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { dlopen, FFIType } from "bun:ffi";
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -8,9 +10,11 @@ import {
 	type IpcListenOptions,
 	IpcServer,
 	ipcEndpoint,
+	ipcRemoveBindLock,
 } from "../native/index.js";
 
 const isWindows = process.platform === "win32";
+const isLinux = process.platform === "linux";
 const cleanups: (() => Promise<void> | void)[] = [];
 
 afterEach(async () => {
@@ -111,6 +115,52 @@ async function staleSocket(endpoint: string): Promise<void> {
 	expect((await fs.lstat(endpoint)).isSocket()).toBe(true);
 }
 
+/** flock(2) from the C library, so a case can hold a bind lock the way a binder does. */
+function libcFlock(): (fd: number, operation: number) => number {
+	for (const name of ["libc.so.6", "libc.so", "/usr/lib/libSystem.B.dylib"]) {
+		try {
+			const libc = dlopen(name, { flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 } });
+			return (fd, operation) => libc.symbols.flock(fd, operation);
+		} catch {}
+	}
+	throw new Error("no C library with flock");
+}
+const LOCK_EX = 2;
+
+/** How many of this process's descriptors name `file` (Linux /proc). */
+function descriptorsNaming(file: string): number {
+	let count = 0;
+	for (const fd of fsSync.readdirSync("/proc/self/fd")) {
+		try {
+			if (fsSync.readlinkSync(`/proc/self/fd/${fd}`) === file) count++;
+		} catch {}
+	}
+	return count;
+}
+
+/**
+ * Bind `endpoint` in a child process and wait at most `ms` for it to settle. A bind that does not settle is
+ * killed; the result then has `settled: false`. Real time is the subject: a bind that loops has no other sign.
+ */
+async function bindInChild(endpoint: string, ms = 10_000) {
+	const nativeModule = path.join(import.meta.dir, "../native/index.js");
+	const script = `
+		const { IpcServer } = require(${JSON.stringify(nativeModule)});
+		IpcServer.listen(${JSON.stringify(endpoint)}, { framing: "lines" }, () => {}).then(
+			async server => { console.log(JSON.stringify({ listening: true })); await server.close(); },
+			error => console.log(JSON.stringify({ code: error.code, message: error.message })),
+		);
+	`;
+	const child = Bun.spawn([process.execPath, "-e", script], { stdout: "pipe", stderr: "pipe" });
+	const settled = await Promise.race([child.exited.then(() => true), Bun.sleep(ms).then(() => false)]);
+	if (!settled) {
+		child.kill("SIGKILL");
+		await child.exited;
+	}
+	const out = (await new Response(child.stdout).text()).trim();
+	return { settled, outcome: out ? (JSON.parse(out) as { listening?: true; code?: string; message?: string }) : null };
+}
+
 describe("native IPC", () => {
 	test("lines echo round-trip", async () => {
 		const endpoint = await endpointIn();
@@ -197,6 +247,212 @@ describe("native IPC", () => {
 		const error = await rejection(IpcServer.listen(endpoint, { framing: "lines" }, () => {}));
 		expect(error.code).toBe("EADDRINUSE");
 	});
+
+	// Two binders of one path lock `<path>.bind.lock` while they bind; the file lasts only for the bind. A path too
+	// long for sun_path is relocated into /tmp/omp-<euid>, which every process shares, so a lock left there stays.
+	test.skipIf(isWindows)("a bind leaves no lock file, when it listens and when it rejects", async () => {
+		const near = await endpointIn();
+		const relocated = ipcEndpoint(await tempDir(), `ep-${"x".repeat(120)}`);
+		expect(relocated.startsWith(`/tmp/omp-${process.geteuid?.()}/`)).toBe(true);
+		for (const endpoint of [near, relocated]) {
+			await listen(endpoint, { framing: "lines" }, () => {});
+			expect(await Bun.file(`${endpoint}.bind.lock`).exists()).toBe(false);
+			const error = await rejection(IpcServer.listen(endpoint, { framing: "lines" }, () => {}));
+			expect(error.code).toBe("EADDRINUSE");
+			expect(await Bun.file(`${endpoint}.bind.lock`).exists()).toBe(false);
+		}
+	});
+
+	test.skipIf(isWindows)(
+		"of two binds on one path at once, one listens and the other rejects EADDRINUSE",
+		async () => {
+			const endpoint = await endpointIn();
+			const results = await Promise.allSettled([
+				IpcServer.listen(endpoint, { framing: "lines" }, () => {}),
+				IpcServer.listen(endpoint, { framing: "lines" }, () => {}),
+			]);
+			for (const result of results) {
+				if (result.status === "fulfilled") cleanups.push(() => result.value.close());
+			}
+			expect(results.filter(result => result.status === "fulfilled")).toHaveLength(1);
+			const rejected = results.find(result => result.status === "rejected");
+			expect((rejected?.reason as { code?: string } | undefined)?.code).toBe("EADDRINUSE");
+			expect(await Bun.file(`${endpoint}.bind.lock`).exists()).toBe(false);
+		},
+	);
+
+	// A binder that waited for the lock and got it on a file the path no longer names must not bind: the path's
+	// new file belongs to another binder, which may hold its lock. Linux: the case reads /proc to see the binder
+	// open the first file.
+	test.skipIf(!isLinux)(
+		"a waiter whose lock file was removed and replaced does not bind while the replacement is held",
+		async () => {
+			const flock = libcFlock();
+			const endpoint = await endpointIn();
+			const lockPath = `${endpoint}.bind.lock`;
+			const first = fsSync.openSync(lockPath, fsSync.constants.O_RDWR | fsSync.constants.O_CREAT, 0o600);
+			expect(flock(first, LOCK_EX)).toBe(0);
+			let settled: string | undefined;
+			const pending = IpcServer.listen(endpoint, { framing: "lines" }, () => {}).then(
+				server => {
+					settled = "listening";
+					cleanups.push(() => server.close());
+				},
+				(error: Error & { code?: string }) => {
+					settled = `rejected ${error.code}`;
+				},
+			);
+			const deadline = Date.now() + 5_000;
+			while (descriptorsNaming(lockPath) < 2) {
+				if (Date.now() > deadline) throw new Error("the binder never opened the lock file");
+				await Bun.sleep(5);
+			}
+			const beforeRelease = settled;
+			// The first holder lets go as a listener does: the file goes, then the lock. Another binder has made
+			// the path's new file and holds its lock.
+			fsSync.unlinkSync(lockPath);
+			const replacement = fsSync.openSync(
+				lockPath,
+				fsSync.constants.O_RDWR | fsSync.constants.O_CREAT | fsSync.constants.O_EXCL,
+				0o600,
+			);
+			expect(flock(replacement, LOCK_EX)).toBe(0);
+			fsSync.closeSync(first);
+			// Real time: nothing signals a bind that wrongly goes ahead, so the case gives it time to.
+			await Bun.sleep(750);
+			const whileReplacementHeld = settled;
+			const replacementLeft = fsSync.existsSync(lockPath);
+			fsSync.rmSync(lockPath, { force: true });
+			fsSync.closeSync(replacement);
+			await pending;
+			expect({
+				beforeRelease,
+				whileReplacementHeld,
+				replacementLeft,
+				after: settled,
+				lockLeft: fsSync.existsSync(lockPath),
+			}).toEqual({
+				beforeRelease: undefined,
+				whileReplacementHeld: undefined,
+				replacementLeft: true,
+				after: "listening",
+				lockLeft: false,
+			});
+		},
+		30_000,
+	);
+
+	// The lock file is opened without following a symbolic link: a link there fails the bind at once, naming the
+	// path, and the link and what it names stay as they are.
+	test.skipIf(isWindows)(
+		"a bind whose lock path is a symbolic link to a file fails and leaves both",
+		async () => {
+			const dir = await tempDir();
+			const endpoint = ipcEndpoint(dir, "linked");
+			const lockPath = `${endpoint}.bind.lock`;
+			const target = path.join(dir, "real.lock");
+			await fs.writeFile(target, "kept");
+			await fs.symlink(target, lockPath);
+			const result = await bindInChild(endpoint);
+			expect(result.settled).toBe(true);
+			expect(result.outcome?.code).toBe("ELOOP");
+			expect(result.outcome?.message).toContain(lockPath);
+			expect((await fs.lstat(lockPath)).isSymbolicLink()).toBe(true);
+			expect(await fs.readFile(target, "utf8")).toBe("kept");
+			expect(await fs.exists(endpoint)).toBe(false);
+		},
+		30_000,
+	);
+
+	test.skipIf(isWindows)(
+		"a bind whose lock path is a dangling symbolic link fails and makes nothing",
+		async () => {
+			const dir = await tempDir();
+			const endpoint = ipcEndpoint(dir, "dangling");
+			const lockPath = `${endpoint}.bind.lock`;
+			const target = path.join(dir, "missing.lock");
+			await fs.symlink(target, lockPath);
+			const result = await bindInChild(endpoint);
+			expect(result.settled).toBe(true);
+			expect(result.outcome?.code).toBe("ELOOP");
+			expect(result.outcome?.message).toContain(lockPath);
+			expect((await fs.lstat(lockPath)).isSymbolicLink()).toBe(true);
+			expect(await fs.exists(target)).toBe(false);
+			expect(await fs.exists(endpoint)).toBe(false);
+		},
+		30_000,
+	);
+
+	test.skipIf(isWindows)("ipcRemoveBindLock removes a lock file a listener left, and makes none", async () => {
+		const endpoint = await endpointIn();
+		const lockPath = `${endpoint}.bind.lock`;
+		await fs.writeFile(lockPath, "");
+		expect(await ipcRemoveBindLock(endpoint)).toBe(true);
+		expect(await fs.exists(lockPath)).toBe(false);
+		expect(await ipcRemoveBindLock(endpoint)).toBe(false);
+		expect(await fs.exists(lockPath)).toBe(false);
+	});
+
+	// A cleanup that waited for the lock would stall its caller (a Collab listing) for as long as a live process
+	// holds it, so a held lock rejects at once with EBUSY and the file stays for a later cleanup.
+	test.skipIf(isWindows)(
+		"ipcRemoveBindLock leaves a lock file another holder has locked, and does not wait",
+		async () => {
+			const endpoint = await endpointIn();
+			const lockPath = `${endpoint}.bind.lock`;
+			const flock = libcFlock();
+			// Another open file description's lock conflicts as another process's would.
+			const held = fsSync.openSync(lockPath, fsSync.constants.O_RDWR | fsSync.constants.O_CREAT, 0o600);
+			let whileHeld: unknown;
+			let existedWhileHeld = false;
+			let pending: Promise<unknown> = Promise.resolve();
+			try {
+				expect(flock(held, LOCK_EX)).toBe(0);
+				pending = ipcRemoveBindLock(endpoint).then(
+					removed => ({ removed }),
+					(error: Error & { code?: string }) => ({ code: error.code }),
+				);
+				// A bound, not a wait: a removal that waits for the lock is still pending after it,
+				// and settles only once the holder lets go below.
+				whileHeld = await Promise.race([pending, Bun.sleep(2_000).then(() => "still waiting after 2 s")]);
+				existedWhileHeld = fsSync.existsSync(lockPath);
+			} finally {
+				fsSync.closeSync(held);
+			}
+			await pending;
+			expect({ whileHeld, existedWhileHeld, removed: await ipcRemoveBindLock(endpoint) }).toEqual({
+				whileHeld: { code: "EBUSY" },
+				existedWhileHeld: true,
+				removed: true,
+			});
+			expect(fsSync.existsSync(lockPath)).toBe(false);
+		},
+	);
+
+	// Root may unlink in a directory without write permission, so the case runs as another user only.
+	test.skipIf(isWindows || process.geteuid?.() === 0)(
+		"ipcRemoveBindLock rejects, and does not report a removal, when the lock file stays",
+		async () => {
+			const dir = await tempDir();
+			const endpoint = path.join(dir, "stays.sock");
+			const lockPath = `${endpoint}.bind.lock`;
+			await fs.writeFile(lockPath, "left");
+			await fs.chmod(dir, 0o500);
+			let outcome: unknown;
+			try {
+				outcome = await ipcRemoveBindLock(endpoint).then(
+					removed => ({ removed }),
+					(error: Error & { code?: string }) => ({ code: error.code }),
+				);
+			} finally {
+				await fs.chmod(dir, 0o700);
+			}
+			expect({ outcome, left: await fs.readFile(lockPath, "utf8") }).toEqual({
+				outcome: { code: "EACCES" },
+				left: "left",
+			});
+		},
+	);
 
 	test.skipIf(isWindows)("a stale socket file is taken over", async () => {
 		const endpoint = await endpointIn();
