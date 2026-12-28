@@ -2037,6 +2037,8 @@ interface ForeignEntries {
 	/** How many of this manager's entries, in order from the first, the file holds before them. */
 	shared: number;
 	extendsFrontier: boolean;
+	/** For a copy that only appends ({@link SessionManager.#appendsOnly}): the ids of its entries the file holds. */
+	held?: ReadonlySet<string>;
 }
 
 /**
@@ -2764,6 +2766,12 @@ export class SessionManager {
 	 * landed. {@link close} publishes the transcript once its drain settles.
 	 */
 	#closeOwesPublish = false;
+	/**
+	 * This manager is the copy its journal was handed to while the host left ({@link cloneCurrentSession}), for the output
+	 * of a command still running. A stored entry is the host's: it can come back and change one, or mask it by the
+	 * secrets of a project this copy is not in, and a change it owed when it left stays its own to write.
+	 */
+	#handedCopy = false;
 	/** Lazy gate crossed (ensureOnDisk / loaded file): every entry must persist from now on. */
 	#forceFileCreation = false;
 	/**
@@ -3745,6 +3753,11 @@ export class SessionManager {
 	#owesMoveOff(): boolean {
 		const owed = this.#moveOffOwed;
 		return owed !== undefined && owed.file === this.#sessionFile && owed.sessionId === this.#sessionId;
+	}
+
+	/** Whether this is a copy that writes nothing but the entries its session's file lacks, after them (`#handedCopy`). */
+	#appendsOnly(): boolean {
+		return this.#handedCopy && !this.#rewriteRequired && !this.#owesMoveOff() && !this.#sessionOwnedElsewhere();
 	}
 
 	/**
@@ -4778,7 +4791,8 @@ export class SessionManager {
 				}
 				const entry = raw as SessionEntry;
 				if (!this.#index.has(entry.id)) {
-					foreign.push(entry);
+					// Of a session read from its newest compaction's cut on, those before the first one it holds are its own.
+					if (!this.#history || shared.size > 0) foreign.push(entry);
 					return true;
 				}
 				shared.add(entry.id);
@@ -4812,7 +4826,13 @@ export class SessionManager {
 					shared.size >= durable.confirmed;
 				let at = this.#entries.length;
 				while (at > 0 && !shared.has(this.#entries[at - 1]!.id)) at--;
-				return { foreign, at, shared: shared.size, extendsFrontier };
+				return {
+					foreign,
+					at,
+					shared: shared.size,
+					extendsFrontier,
+					held: this.#appendsOnly() ? shared : undefined,
+				};
 			},
 		};
 	}
@@ -4826,7 +4846,8 @@ export class SessionManager {
 	 * rewrite republishes them with the rest. `holds` gives, from whether it extended, the wanted revision the file
 	 * carries ({@link #adopt}). A `tool_result_prune` record among them blanks the tool results it names, and an
 	 * `entry_patch` record sets its fields on the entries it names, as a load does: the rewrite writes those effects
-	 * inline and the patch record empty.
+	 * inline and the patch record empty. The entries a copy that only appends holds and the file
+	 * lacks (`held`) go last: they follow as an append, whatever else the host changed.
 	 */
 	#adoptForeignEntries(
 		found: ForeignEntries,
@@ -4835,6 +4856,9 @@ export class SessionManager {
 	): void {
 		const leaf = this.#index.leafId();
 		const durable = this.#durable;
+		const { held } = found;
+		const from = durable?.generation === this.#entriesGeneration ? durable.confirmed : 0;
+		const lacking = held && this.#entries.slice(from).filter(entry => !held.has(entry.id));
 		const kept: SessionEntry[] = [];
 		for (const entry of found.foreign) {
 			// A recovery that raced this one may already have kept it.
@@ -4847,9 +4871,16 @@ export class SessionManager {
 			kept.push(entry);
 		}
 		this.#index.setLeaf(leaf);
-		this.#entries = [...this.#entries.slice(0, found.at), ...kept, ...this.#entries.slice(found.at)];
+		if (lacking) {
+			const last = new Set(lacking);
+			this.#entries = [...this.#entries.filter(entry => !last.has(entry)), ...kept, ...lacking];
+			// No record built on this copy's lines vouches for the file's.
+			this.#provenanceInvalid = true;
+		} else {
+			this.#entries = [...this.#entries.slice(0, found.at), ...kept, ...this.#entries.slice(found.at)];
+		}
 		const extended = found.extendsFrontier && durable !== undefined && kept.length === found.foreign.length;
-		const adopted = this.#adoptMeasured(file, holds(extended));
+		const adopted = this.#adoptMeasured(file, lacking ? this.#wantedRevision : holds(extended));
 		// A cold target is made whole without reading its images, and goes back to the store with the values
 		// the records set, as `updateEntryBody` does; one that stays whole gets its images, as whole entries hold them.
 		const hydrated: SessionEntry[] = [];
@@ -4865,8 +4896,12 @@ export class SessionManager {
 			this.#noteEntriesChanged("another writer's patch or prune");
 		}
 		this.#durable =
-			adopted && extended && file.size !== null
-				? durableFrontier(this.#entriesGeneration, found.shared + kept.length, file.size)
+			adopted && (lacking || extended) && file.size !== null
+				? durableFrontier(
+						this.#entriesGeneration,
+						lacking ? this.#entries.length - lacking.length : found.shared + kept.length,
+						file.size,
+					)
 				: undefined;
 		if (kept.length > 0)
 			logger.warn("Kept session entries another writer added", {
@@ -5148,7 +5183,7 @@ export class SessionManager {
 		}
 		// The scan tells this manager's entries from another writer's: the ones before the newest compaction's cut
 		// are read first, or all of them would read as the other writer's.
-		if (this.#history) await this.loadHistory();
+		if (this.#history && !this.#appendsOnly()) await this.loadHistory();
 		const epoch = this.#diskEpoch;
 		let scan = this.#foreignEntryScan();
 		let witness = readWitness(this.#storage, contested);
@@ -5247,7 +5282,7 @@ export class SessionManager {
 		if (!this.#recoversQueuedConflicts() || !(error instanceof SessionWriteConflictError)) return false;
 		if (sessionFile !== this.#sessionFile || !this.#conflictedSessionFile(error, true)) return false;
 		this.#takenOverConflicts.add(error);
-		this.#oweRewrite();
+		if (!this.#appendsOnly()) this.#oweRewrite();
 		this.#unreadFile = sessionFile;
 		this.#unansweredRewrite = undefined;
 		if (this.#queuedConflictRecovery) return true;
@@ -5270,6 +5305,11 @@ export class SessionManager {
 				if (!retryPath) {
 					this.#takenOverConflicts.delete(error);
 					this.#noteDiskFailure(error, wait);
+					return;
+				}
+				if (this.#appendsOnly()) {
+					// A close appends what is missing once this recovery ended.
+					if (!this.#released && !this.#expiredSince(baseline)) await this.#appendToCurrentSessionFile(true);
 					return;
 				}
 				this.#oweRewrite();
@@ -5669,14 +5709,27 @@ export class SessionManager {
 		commitGuard?: () => boolean,
 		budget: RecoveryBudget = { spent: 0 },
 	): Promise<void> {
-		if (this.#history) await this.loadHistory();
+		if (this.#history && !this.#appendsOnly()) await this.loadHistory();
 		// A subagent transcript whose parent's lease it cannot hold publishes under the parent's sibling.
 		if (sessionFile === this.#sessionFile && this.#holdForParentMove()) {
 			throw new SessionLeaseLostError(sessionFile, this.#leaseId());
 		}
+		let target = sessionFile;
+		if (this.#appendsOnly()) {
+			const read = await this.#readSessionFileBack(sessionFile, budget);
+			if (!read) throw operationError;
+			if (this.#appendsOnly()) {
+				this.#healMissingEntries(true);
+				await this.#closeWriterHandle();
+				await this.#storage.drain(sessionFile);
+				await Promise.all(this.#pendingAppendConfirmations);
+				if (this.#hasUnsavedEntries()) throw operationError;
+				return;
+			}
+			target = read;
+		}
 		// The fence refuses before a move changes the id and the file.
 		this.#assertHistoryLoaded("write the session file whole");
-		let target = sessionFile;
 		if (sessionFile === this.#sessionFile && this.#sessionOwnedElsewhere()) {
 			const sibling = this.#moveOffSessionFile("open-elsewhere");
 			// A session that stops instead publishes nothing more, at its old path least of all.
@@ -6811,7 +6864,7 @@ export class SessionManager {
 		if (this.#holdForParentMove()) return;
 		// Older entries to read, or a file to read back, before anything is written.
 		if (
-			(this.#history || this.#unreadFile === targetPath) &&
+			(this.#history || this.#unreadFile === targetPath || this.#appendsOnly()) &&
 			!(isSessionExclusive() && this.#sessionOwnedElsewhere())
 		) {
 			this.#rewriteWithHistory(baseline, issuer);
@@ -7068,7 +7121,7 @@ export class SessionManager {
 		}
 		// The body is the whole file: the entries before the newest compaction's cut of a session read from it on are
 		// read first, or the body's serialization refuses (SessionHistoryNotLoadedError).
-		if (this.#history) await this.loadHistory();
+		if (this.#history && !this.#appendsOnly()) await this.loadHistory();
 		// A publish now would state the size the recovery is reading again.
 		if (!queuedRecovery && this.#queuedConflictRecovery) await this.#queuedConflictRecovery;
 		this.#rejectExpiredLockWait(baseline);
@@ -7170,20 +7223,26 @@ export class SessionManager {
 				}
 				if (this.#expiredSince(baseline)) return "expired";
 				if (this.#holdForParentMove()) return "skipped";
+				const appendsOnly = this.#appendsOnly();
 				// The fence refuses before a move off another writer's file changes the id and the file.
-				this.#assertHistoryLoaded("write the session file whole");
+				if (!appendsOnly) this.#assertHistoryLoaded("write the session file whole");
 				if (this.#sessionOwnedElsewhere() && !this.#moveOffSessionFile("open-elsewhere")) return "skipped";
 				const sessionFile = this.#sessionFile;
 				if (!sessionFile) return "skipped";
 				if (this.#diskEpoch !== epoch) return "skipped";
-				const unread = this.#unreadFile === sessionFile;
+				const unread = appendsOnly || this.#unreadFile === sessionFile;
 				const replaced = reconciling && !unread ? this.#replacedSinceExpected(sessionFile) : undefined;
 				reconciling = false;
 				if (unread || replaced) {
 					const held = this.#entries.length;
 					const retryPath = replaced
 						? await this.#recoverFromWriteConflict(replaced, budget, queuedRecovery, false, reconcileAt)
-						: await this.#readSessionFileBack(sessionFile, { spent: 0 }, false, reconcileAt);
+						: await this.#readSessionFileBack(
+								sessionFile,
+								appendsOnly ? budget : { spent: 0 },
+								false,
+								reconcileAt,
+							);
 					// Kept only while the file read holds this manager's entries in order and nothing is owed against it,
 					// a title or history change made while the rewrite waited included.
 					if (retryPath === sessionFile && !this.#rewriteRequired && this.#frontierMatchingSessionFile()) {
@@ -7192,6 +7251,9 @@ export class SessionManager {
 						return "reconciled";
 					}
 					if (retryPath) {
+						// The host wrote again after each read: the next append or the close reads once more.
+						if (this.#appendsOnly() && budget.spent >= MAX_WRITE_CONFLICT_RECOVERIES)
+							throw new SessionWriteConflictError(sessionFile, this.#durable?.confirmedSize ?? null, null);
 						this.#atomicRewriteDirty = true;
 						continue;
 					}
@@ -8526,11 +8588,12 @@ export class SessionManager {
 		const persist = options?.persist ?? this.#persist;
 		const clone = new SessionManager(this.#cwd, this.#sessionDir, persist, this.#storage, this.#coldStoreEnabled);
 		clone.#storeMasking = this.#storeMasking;
+		clone.#handedCopy = persist;
 		clone.#suppressBreadcrumb = true;
 		// The clone is another writer of the journal: it starts from the file this manager expects there, which storage
 		// measured, as one it observed, never as a write of its own.
 		const handed = persist ? this.#expected.at(this.#sessionFile) : undefined;
-		clone.#restoreState(this.#captureState(), handed && { file: handed, whole: !this.#rewriteRequired }, false);
+		clone.#restoreState(this.#captureState(), handed && { file: handed, whole: true }, false);
 		if (!persist) {
 			clone.#sessionFile = undefined;
 			clone.#oversizedLines = new Set();
