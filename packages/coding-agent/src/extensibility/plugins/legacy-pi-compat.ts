@@ -1706,11 +1706,23 @@ async function isGraphOwnedCommonJsModule(
 	sourceType?: "script" | "module",
 	inheritedKind?: ExtensionModuleKind,
 ): Promise<boolean> {
-	const extension = path.extname(modulePath).toLowerCase();
-	if (modulePath === entryRealPath && extension !== ".cjs" && extension !== ".cts") {
-		return false;
-	}
+	if (modulePath === entryRealPath) return isCommonJsEntry(sources, entryRealPath);
 	return isCommonJsModulePath(sources, modulePath, sourceType, inheritedKind);
+}
+
+/**
+ * Whether extension entry `entryRealPath` runs as CommonJS. A `.cjs` or `.cts` entry does. A `.js` or `.jsx` entry
+ * does only when its own source is unambiguously CommonJS, as Bun runs such a file: a script (no `import` or `export`)
+ * that uses `require`, `exports` or `module.exports`, in a package not declared `"type": "module"`. Any other entry,
+ * one in a package declared `"type": "commonjs"` included, runs as an ES module: no importer gives an entry its kind.
+ */
+async function isCommonJsEntry(sources: ExtensionGraphSources, entryRealPath: string): Promise<boolean> {
+	const extension = path.extname(entryRealPath).toLowerCase();
+	if (extension === ".cjs" || extension === ".cts") return true;
+	if (extension !== ".js" && extension !== ".jsx") return false;
+	if (!(await sources.analyze(entryRealPath)).hasCommonJsSyntax) return false;
+	const packageRoot = await findPackageRoot(entryRealPath);
+	return (packageRoot ? await readPackageManifest(packageRoot) : null)?.type !== "module";
 }
 
 async function resolveNodePackageExport(

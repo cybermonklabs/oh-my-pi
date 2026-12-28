@@ -6,7 +6,10 @@ import {
 	importExtensionModule,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import type { PreparedExtension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
-import { __resetLegacyPiResolutionCache } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/legacy-pi-compat";
+import {
+	__resetLegacyPiResolutionCache,
+	loadLegacyPiModule,
+} from "@oh-my-pi/pi-coding-agent/extensibility/plugins/legacy-pi-compat";
 import { buildResumeRecordCandidate, readResumeRecord } from "@oh-my-pi/pi-coding-agent/session/resume-record";
 import type { CompactionEntry, SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -475,6 +478,55 @@ it("loads .ts, .cjs and .js extensions cold, again and in overlapping parallel l
 	for (const entry of files) await loadAll([entry]);
 	for (const entry of files) await loadAll([entry]);
 	await loadAll([...files, ...files, ...files]);
+});
+
+// Bun runs a `.js` or `.jsx` file whose source is a script using `module.exports` as CommonJS when its package declares
+// no type. Such an extension must load, whatever loaded before it.
+for (const extension of [".js", ".jsx"]) {
+	it(`loads a CommonJS ${extension} extension in a package with no type cold, after an edit and after another extension's graph hooked it`, async () => {
+		using root = TempDir.createSync("@reducer-commonjs-js-");
+		await Bun.write(root.join("package.json"), JSON.stringify({ name: "commonjs-js" }));
+		const file = root.join(`extension${extension}`);
+		const id = `fixture.commonjs-js.${file}`;
+		const source = (label: string) =>
+			`module.exports = function (api) {\n\tapi.registerSessionReducer(${labelReducerSource(id, label)});\n};\n`;
+		const loadAs = async (label: string) => {
+			await Bun.write(file, source(label));
+			expect(await bindForHash(root, await importExtensionModule(file, root.path()))).toBe(sha256(source(label)));
+			expect(decodeReducerState(foldSessionReducers([], new Set(), 0), id)).toBe(label);
+		};
+
+		await loadAs("cold");
+		await loadAs("edited");
+		// The other extension reaches the file only through an import it never runs.
+		await Bun.write(
+			root.join("importer.ts"),
+			`export const later = () => import("./extension${extension}");\nexport default () => {};\n`,
+		);
+		expect((await importExtensionModule(root.join("importer.ts"), root.path())).error).toBeNull();
+		await loadAs("hooked");
+	});
+}
+
+it("runs a .js extension with ES module syntax as an ES module, also in a commonjs-typed package and when it calls require()", async () => {
+	using root = TempDir.createSync("@reducer-esm-js-");
+	await Bun.write(root.join("typed", "package.json"), JSON.stringify({ name: "typed-commonjs", type: "commonjs" }));
+	await Bun.write(root.join("mixed", "package.json"), JSON.stringify({ name: "mixed-syntax" }));
+	// An ES module has no `module` binding; a CommonJS module has its own.
+	const entries = [
+		{ file: root.join("typed", "extension.js"), source: "export default function (api) { void api; }\n" },
+		{
+			file: root.join("mixed", "extension.js"),
+			source: 'const os = require("node:os");\nexport default function (api) { void os, api; }\n',
+		},
+	].map(({ file, source }) => ({ file, source: `${source}export const moduleBinding = typeof module;\n` }));
+	for (const { file, source } of entries) {
+		await Bun.write(file, source);
+		const prepared = await importExtensionModule(file, root.path());
+		expect(prepared.error).toBeNull();
+		expect(prepared.moduleHash).toBe(sha256(source));
+		expect(Reflect.get(Object(await loadLegacyPiModule(file)), "moduleBinding")).toBe("undefined");
+	}
 });
 
 // A hook another plugin registered first serves the entry in place of the extension graph's hooks, so the code that
