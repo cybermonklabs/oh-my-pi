@@ -1163,11 +1163,13 @@ export class RpcLink<Local extends RpcApi, Remote extends RpcApi> {
 		return this.#adopt(id, () => controller.signal, controller);
 	}
 
+	/**
+	 * Every export of a promise, also a second one of the same promise, gets its own id and its own settle frame: the
+	 * importer keeps one settler per id, so a shared id would leave all but the last import pending, and an export made
+	 * after the settle frame was sent would never settle.
+	 */
 	#exportPromise(promise: Promise<unknown>): Tagged {
-		const known = readTag(promise, this.#exportKey);
-		if (known !== undefined) return { [TAG]: "p", id: known };
 		const id = this.#nextId++;
-		Reflect.set(promise, this.#exportKey, id);
 		const settle = (ok: boolean, value: unknown): void => {
 			if (this.#closed !== undefined) return;
 			try {

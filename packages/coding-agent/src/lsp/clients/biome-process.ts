@@ -168,9 +168,19 @@ export const BIOME_EXIT_UNOBSERVABLE = "Biome diagnostics incomplete: native pro
  */
 export type BiomeRunState = "running" | "pending" | "unobservable";
 
+/**
+ * A run as it crosses a thread link from the thread that owns it: its pid, where it stood then, and its outcome, which
+ * settles on the receiving thread when it settles on the owner's.
+ */
+export interface BiomeRunReport {
+	readonly pid: number;
+	readonly state: BiomeRunState;
+	readonly outcome: Promise<"exited" | "unobservable">;
+}
+
 /** A native Biome run, from the spawn of its process tree until that tree's exit is confirmed. */
 export class BiomeNativeRun {
-	#state: BiomeRunState = "running";
+	#state: BiomeRunState;
 	/** Resolves once the tree's exit is confirmed, and never when it cannot be. */
 	readonly exited: Promise<void>;
 
@@ -178,11 +188,30 @@ export class BiomeNativeRun {
 		readonly pid: number,
 		/** The tree's confirmed exit, or the finding that it cannot be observed. */
 		readonly outcome: Promise<"exited" | "unobservable">,
+		state: BiomeRunState = "running",
 	) {
+		this.#state = state;
 		this.exited = outcome.then(result => (result === "exited" ? undefined : new Promise<never>(() => {})));
 		void outcome.then(result => {
-			if (result === "unobservable") this.#mark("unobservable");
+			if (result === "unobservable" && this.#state !== "unobservable") this.#mark("unobservable");
 		});
+	}
+
+	/**
+	 * The run of another thread that `report` describes, for a client here that waits on it: its exit is confirmed
+	 * when the owning thread confirms it, and a link to that thread that closes first leaves it unobservable.
+	 */
+	static mirror(report: BiomeRunReport): BiomeNativeRun {
+		return new BiomeNativeRun(
+			report.pid,
+			report.outcome.catch(() => "unobservable" as const),
+			report.state,
+		);
+	}
+
+	/** This run as it crosses a thread link; {@link mirror} rebuilds it on the other side. */
+	report(): BiomeRunReport {
+		return { pid: this.pid, state: this.#state, outcome: this.outcome };
 	}
 
 	get state(): BiomeRunState {
@@ -243,16 +272,39 @@ export class BiomeRunOwner {
 	}
 }
 
-/** A run whose caller stopped waiting before its tree's exit was confirmed; the run's owner keeps it until then. */
+/**
+ * A run whose caller stopped waiting before its tree's exit was confirmed; the run's owner keeps it until then.
+ * `message`, when given, is the failure the caller got where the run is owned, for a thread that mirrors the run.
+ */
 export class BiomeCleanupError extends Error {
-	constructor(readonly run: BiomeNativeRun) {
+	constructor(
+		readonly run: BiomeNativeRun,
+		message?: string,
+	) {
 		super(
-			run.state === "unobservable"
-				? BIOME_EXIT_UNOBSERVABLE
-				: "Biome diagnostics incomplete: native process tree cleanup is still pending",
+			message ??
+				(run.state === "unobservable"
+					? BIOME_EXIT_UNOBSERVABLE
+					: "Biome diagnostics incomplete: native process tree cleanup is still pending"),
 		);
 	}
 }
+
+/**
+ * A request that stopped waiting while the native run it shared with other requests went on for them: `run` is that
+ * run, which its starting client's owner keeps until its tree's exit is confirmed.
+ */
+export class BiomeLeftRunError extends Error {
+	constructor(
+		message: string,
+		readonly run: BiomeNativeRun,
+	) {
+		super(message);
+	}
+}
+
+/** What takes each native run {@link runBiome} starts, at its spawn. */
+export type BiomeRunSink = Pick<BiomeRunOwner, "add">;
 
 /** A Biome run's report; `exceeded` names the bound that ended the run, whose output is then dropped. */
 export interface BiomeRunResult extends ptree.ExecResult {
@@ -271,7 +323,7 @@ export async function runBiome(
 	command: string,
 	signal: AbortSignal | undefined,
 	limits: LinterCliLimits,
-	owner: BiomeRunOwner,
+	owner: BiomeRunSink,
 	input?: string,
 ): Promise<BiomeRunResult> {
 	signal?.throwIfAborted();
