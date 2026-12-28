@@ -4,7 +4,10 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { createGunzip, gzipSync } from "node:zlib";
 import {
+	admitProducer,
+	beginTreeOperation,
 	type BindingReceipt,
+	classifySlotScope,
 	createInitializedDirectory,
 	createStage,
 	type FamilyRef,
@@ -23,6 +26,7 @@ import {
 	resolveBinding,
 	type SealedStage,
 	sealStage,
+	treeStoreFor,
 	tryWithGates,
 	type Unknown,
 	updateBindingDecision,
@@ -33,7 +37,7 @@ import { domainUnderGate } from "../../../src/session/journal-ns/gates";
 import { __setJournalNsHooksForTests } from "../../../src/session/journal-ns/hooks";
 import { __setJournalNsNativeForTests, defaultJournalNsNative } from "../../../src/session/journal-ns/native";
 import { stagePathOf } from "../../../src/session/journal-ns/stage";
-import { SESSION_HEADER_PREFIX_BYTES } from "../../../src/session/session-storage";
+import { FileSessionStorage, SESSION_HEADER_PREFIX_BYTES } from "../../../src/session/session-storage";
 import { serializeTitleSlot } from "../../../src/session/session-title-slot";
 import {
 	allocationLines,
@@ -968,17 +972,35 @@ describe("journal-ns archive members", () => {
 		readonly memberFamily: FamilyRef;
 	}
 
-	/** A live root with one live child, the root's archive, and the family of the child's archive copy. */
+	/**
+	 * A live root with one live child (a managed child, published under its admission into the root's tree), the
+	 * root's archive, and the family of the child's archive copy.
+	 */
 	async function tree(): Promise<Tree> {
 		const rootId = randomUUID();
 		const childId = randomUUID();
 		const rootFile = path.join(scratch.dir, "tree.jsonl");
 		const rootBytes = sessionHeader(rootId) + message(1);
-		publishJournal(rootFile, rootId, rootBytes);
+		const rootIncarnation = publishJournal(rootFile, rootId, rootBytes).incarnation!;
 		const liveArtifacts = createInitializedDirectory(path.join(scratch.dir, "tree"), "sessions");
 		if (isRefusal(liveArtifacts)) throw new Error(JSON.stringify(liveArtifacts));
+		const store = treeStoreFor(new FileSessionStorage());
+		if (isRefusal(store)) throw new Error(JSON.stringify(store));
+		const begun = await beginTreeOperation(store, {
+			rootKey: rootFile,
+			rootIncarnation,
+			operationId: "tree",
+			kind: "carry",
+			scopes: [],
+		});
+		if (!("record" in begun)) throw new Error(JSON.stringify(begun));
+		const kidFile = path.join(scratch.dir, "tree", "kid.jsonl");
+		const scope = classifySlotScope(mutableFamily(kidFile));
+		if (isRefusal(scope) || scope.kind !== "managed-child") throw new Error(JSON.stringify(scope));
+		const admission = await admitProducer(scope, { producerId: "kid" });
+		if (admission.kind !== "admitted") throw new Error(JSON.stringify(admission));
 		const childBytes = sessionHeader(childId) + message(2);
-		publishJournal(path.join(scratch.dir, "tree", "kid.jsonl"), childId, childBytes);
+		publishJournal(kidFile, childId, childBytes, admission.capability);
 		const root = await boundReceipt(rootFile);
 		const child = await boundReceipt(path.join(scratch.dir, "tree", "kid.jsonl"));
 		const destinationFamily = mutableFamily(path.join(archive, "tree.jsonl.gz"));

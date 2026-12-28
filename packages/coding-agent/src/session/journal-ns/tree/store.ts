@@ -1,0 +1,356 @@
+/**
+ * The tree store interface (build plan D.11): one adapter per store kind behind an opaque `TreeStore` handle, and
+ * the checks every adapter shares (the L1 capability rule, the revision rule). Every mutating adapter call is one
+ * guarded commit: file under the gates of every directory it names, memory in one synchronous update, SQL in one
+ * transaction, Redis in one script.
+ */
+import { randomBytes } from "node:crypto";
+import { isRefusal, type NsRefusal, type Unknown } from "../errors";
+import type { ByteProof } from "../proof";
+import type {
+	CapabilityState,
+	MutationReceipt,
+	ProducerCapability,
+	ProducerRecord,
+	RetainedRef,
+	ScopeChainEntry,
+	StoreNamespace,
+	TreeRecord,
+	TreeStore,
+} from "./types";
+
+/** How often a discovery or a lost revision race is retried before the answer is `busy` (D.6, Redis). */
+export const TREE_REPEATS = 3;
+
+/** One compare-and-replace of a tree record: `expected` 0 means absent; `next` null deletes the record. */
+export interface TreeWrite {
+	readonly rootKey: string;
+	readonly expected: number;
+	readonly next: TreeRecord | null;
+}
+
+/** A capability state written into a child slot in the same commit as the tree records. */
+export interface CapabilityWrite {
+	readonly childKey: string;
+	readonly next: CapabilityState;
+}
+
+/** One guarded commit across tree records and child capability states. */
+export interface TreeChange {
+	readonly operationId: string;
+	readonly trees: readonly TreeWrite[];
+	/** Records that must still be at `expected` (0: absent) and are not written. */
+	readonly checks?: readonly { readonly rootKey: string; readonly expected: number }[];
+	readonly capabilities?: readonly CapabilityWrite[];
+}
+
+/** The records a commit reads under its own guard, for a check that must be repeated inside it (L1). */
+export interface TreeView {
+	tree(rootKey: string): TreeRecord | undefined;
+	capability(childKey: string): CapabilityState | undefined;
+}
+
+export interface StoredBody {
+	readonly bytes: Uint8Array;
+	readonly incarnation: string;
+}
+
+export interface MemberListing {
+	readonly members: readonly {
+		readonly key: string;
+		readonly form: "live" | "archive";
+		readonly sessionId?: string;
+	}[];
+	readonly unreadable: readonly string[];
+}
+
+export interface ReceiptState {
+	readonly settled?: MutationReceipt;
+	readonly pending?: string;
+}
+
+/** A body commit with its L1 check (a managed child) and an optional tree write, all in one guarded commit. */
+export interface MutationInput {
+	readonly key: string;
+	readonly bytes: Uint8Array;
+	/** "create": the key must be absent (a first publication); "append": append, creating the key when absent. */
+	readonly mode: "append" | "create";
+	/** The enclosing scopes of the key; empty for a standalone key. */
+	readonly chain: readonly ScopeChainEntry[];
+	readonly capability?: ProducerCapability;
+	/** A tree write committed with the body (a placement paying its obligation). */
+	readonly tree?: TreeWrite;
+}
+
+export interface TreeAdapter {
+	readonly namespace: StoreNamespace;
+	/** The exact key the store compares: keyed stores keep the spelling; file follows the physical route. */
+	canonicalKey(key: string): string | NsRefusal;
+	/** The authoritative record, after any pending intent that names it is resolved. */
+	readTree(rootKey: string): Promise<TreeRecord | undefined | NsRefusal | Unknown>;
+	commit(change: TreeChange): Promise<"committed" | NsRefusal | Unknown>;
+	/**
+	 * The enclosing scopes of `key`, innermost first; empty for a standalone key. Synchronous: file reads the physical
+	 * layout, memory its map, keyed stores their synchronous local key index (a candidate list, never authority).
+	 */
+	chainOf(key: string): readonly ScopeChainEntry[] | NsRefusal | Unknown;
+	/** The incarnation of the journal at `key` a new record names (a root not yet published has its own). */
+	incarnationOf(key: string): Promise<string | NsRefusal | Unknown>;
+	readCapability(childKey: string): Promise<CapabilityState | undefined | NsRefusal | Unknown>;
+	readBody(key: string): Promise<StoredBody | undefined | NsRefusal | Unknown>;
+	listMembers(request: {
+		readonly prefixes: readonly string[];
+		readonly exactKeys: readonly string[];
+		readonly dirs: readonly string[];
+	}): Promise<MemberListing | NsRefusal | Unknown>;
+	putRetained(input: {
+		readonly originKey: string;
+		readonly incarnation: string;
+		readonly recordBoundary: number;
+		readonly bytes: Uint8Array;
+		readonly proof: ByteProof;
+	}): Promise<RetainedRef | NsRefusal | Unknown>;
+	/** The retained bytes; their proof must still be the reference's. */
+	readRetained(ref: RetainedRef): Promise<Uint8Array | NsRefusal | Unknown>;
+	/** Add `holder` to the object's references; the object must exist, sealed, with the reference's proof. */
+	addRef(ref: RetainedRef, holder: string): Promise<"added" | NsRefusal | Unknown>;
+	removeRef(ref: RetainedRef, holder: string): Promise<"removed" | NsRefusal | Unknown>;
+	/** Remove an object no reference names; a referenced object refuses. */
+	retireRetained(ref: RetainedRef): Promise<"retired" | NsRefusal | Unknown>;
+	commitMutation(input: MutationInput): Promise<MutationReceipt | NsRefusal | Unknown>;
+	readReceipt(key: string): Promise<ReceiptState | undefined | NsRefusal | Unknown>;
+}
+
+const adapters = new WeakMap<TreeStore, TreeAdapter>();
+
+/** A new opaque handle on `adapter`. */
+export function storeOf(adapter: TreeAdapter): TreeStore {
+	const store: TreeStore = Object.freeze({ namespace: adapter.namespace });
+	adapters.set(store, adapter);
+	return store;
+}
+
+/** The adapter behind a handle; a handle the module did not issue is unsupported. */
+export function adapterOf(store: TreeStore): TreeAdapter | NsRefusal {
+	return adapters.get(store) ?? { kind: "unsupported", path: "", reason: "the tree store handle is not the module's" };
+}
+
+/** Tests only: a fault an adapter reports for one read or write instead of doing it (a failed store call). */
+export interface TreeStoreFault {
+	read?(namespace: StoreNamespace, what: string): boolean;
+	write?(namespace: StoreNamespace, what: string): boolean;
+}
+
+let fault: TreeStoreFault = {};
+
+export function treeStoreFault(): TreeStoreFault {
+	return fault;
+}
+
+/** Tests only: replace the store fault seam; `undefined` removes it. */
+export function __setTreeStoreFaultForTests(next: TreeStoreFault | undefined): void {
+	fault = next ?? {};
+}
+
+export function newTreeId(): string {
+	return randomBytes(16).toString("hex");
+}
+
+export function unknown(reason: string, scope?: string): Unknown {
+	return scope === undefined ? { kind: "unknown", reason } : { kind: "unknown", reason, scope };
+}
+
+export function isUnknown(value: unknown): value is Unknown {
+	return typeof value === "object" && value !== null && "kind" in value && value.kind === "unknown";
+}
+
+export function isProblem(value: unknown): value is NsRefusal | Unknown {
+	return isRefusal(value) || isUnknown(value);
+}
+
+/** The conflict a commit returns when a record moved since it was read. */
+export function staleRevision(rootKey: string, expected: number, found: number): NsRefusal {
+	return {
+		kind: "changed",
+		path: rootKey,
+		reason: `stale-revision: the tree record is at revision ${found}, not ${expected}`,
+	};
+}
+
+/** The revision a commit compares: 0 for an absent record. */
+export function revisionOf(record: TreeRecord | undefined): number {
+	return record?.revision ?? 0;
+}
+
+/** The epoch admission currently opens: the last epoch of the current root key. */
+export function currentEpoch(record: TreeRecord): { readonly epoch: number; readonly state: "open" | "sealed" } {
+	const epochs = record.epochs.filter(entry => entry.rootKey === record.root.key);
+	const last = epochs[epochs.length - 1] ?? record.epochs[record.epochs.length - 1];
+	return last ? { epoch: last.epoch, state: last.state } : { epoch: 0, state: "sealed" };
+}
+
+export function epochState(record: TreeRecord, epoch: number): "open" | "sealed" | undefined {
+	return record.epochs.find(entry => entry.epoch === epoch)?.state;
+}
+
+/** A fresh record for `rootKey`: one open epoch, no debt. */
+export function freshRecord(rootKey: string, incarnation: string, treeId = newTreeId()): TreeRecord {
+	return {
+		format: "omp-tree/1",
+		treeId,
+		revision: 1,
+		root: { key: rootKey, incarnation, bindingRevision: 1 },
+		redirects: [],
+		legacy: { state: "none", causes: [] },
+		epochs: [{ epoch: 1, state: "open", rootKey }],
+		scopes: [],
+		producers: [],
+		obligations: [],
+		operations: [],
+	};
+}
+
+/** `record` changed by `patch`, at the next revision. */
+export function nextRecord(record: TreeRecord, patch: Partial<Omit<TreeRecord, "format" | "revision">>): TreeRecord {
+	return { ...record, ...patch, revision: record.revision + 1 };
+}
+
+const LIVE_PRODUCER: Record<string, true> = { admitted: true, rebinding: true, rebound: true };
+
+/** A producer entry that still holds or prepares a capability. */
+export function isLiveProducer(producer: ProducerRecord): boolean {
+	return Object.hasOwn(LIVE_PRODUCER, producer.state);
+}
+
+type AdmissionReason = Extract<NsRefusal, { readonly kind: "not-admitted" }>["reason"];
+
+export function notAdmitted(path: string, reason: AdmissionReason): NsRefusal {
+	return { kind: "not-admitted", path, reason };
+}
+
+/** The records of a chain as one commit reads them, innermost first. */
+export interface ChainRecord {
+	readonly rootKey: string;
+	readonly record: TreeRecord | undefined;
+}
+
+/**
+ * The L1 rule (D.6 "The capability is a value, never proof by itself"), on records read inside the commit that
+ * publishes, binds or writes: the capability's scopes name the chain's roots and trees in order, and every scope's
+ * record holds a live producer entry with this producer and capability for this exact child key in an open epoch.
+ * A capability whose scopes share no root or tree with the chain belongs to another tree (`other-scope`); one that
+ * shares some but not all moved with its chain (`changed`). A `rebinding` entry admits only the publication of the
+ * move that prepared it (`rebindOperationId`).
+ */
+export function capabilityRefusal(
+	path: string,
+	childKey: string,
+	chain: readonly ChainRecord[],
+	capability: ProducerCapability | undefined,
+	options: { readonly rebindOperationId?: string } = {},
+): NsRefusal | undefined {
+	if (chain.length === 0) return undefined;
+	if (!capability) return notAdmitted(path, "missing");
+	const scopes = capability.scopes;
+	const matches =
+		scopes.length === chain.length &&
+		scopes.every(
+			(scope, index) => scope.rootKey === chain[index]!.rootKey && scope.treeId === chain[index]!.record?.treeId,
+		);
+	if (!matches) {
+		const treeIds = new Set(chain.flatMap(entry => (entry.record ? [entry.record.treeId] : [])));
+		const rootKeys = new Set(chain.map(entry => entry.rootKey));
+		const related = scopes.some(scope => treeIds.has(scope.treeId) || rootKeys.has(scope.rootKey));
+		if (related) return { kind: "changed", path, reason: "the scope chain changed since the admission" };
+		return notAdmitted(path, chain.some(entry => entry.record === undefined) ? "missing" : "other-scope");
+	}
+	if (capability.childKey !== childKey) return notAdmitted(path, "other-slot");
+	for (const { record } of chain) {
+		const entry = record!.producers.find(
+			producer =>
+				producer.producerId === capability.producerId &&
+				producer.capabilityId === capability.capabilityId &&
+				producer.childKey === childKey,
+		);
+		if (!entry) return notAdmitted(path, "missing");
+		switch (entry.state) {
+			case "revoked":
+			case "cancelled":
+				return notAdmitted(path, "revoked");
+			case "settled":
+				return notAdmitted(path, "settled");
+			case "rebinding":
+				if (options.rebindOperationId === undefined || entry.operationId !== options.rebindOperationId) {
+					return notAdmitted(path, "prepared");
+				}
+				break;
+			default:
+				break;
+		}
+		if (epochState(record!, entry.epoch) !== "open") return notAdmitted(path, "sealed-epoch");
+	}
+	return undefined;
+}
+
+const CAPABILITY_STATES: Record<CapabilityState["state"], true> = {
+	admitted: true,
+	rebinding: true,
+	rebound: true,
+	settled: true,
+	cancelled: true,
+	revoked: true,
+	"sealed-epoch": true,
+};
+
+export function isCapabilityState(value: unknown): value is CapabilityState {
+	if (typeof value !== "object" || value === null) return false;
+	if (!("producerId" in value) || !("capabilityId" in value) || !("state" in value)) return false;
+	if (typeof value.producerId !== "string" || typeof value.capabilityId !== "string") return false;
+	if (typeof value.state !== "string" || !Object.hasOwn(CAPABILITY_STATES, value.state)) return false;
+	return !("operationId" in value) || value.operationId === undefined || typeof value.operationId === "string";
+}
+
+/** The refusal a child slot's own capability state gives a write (the append path's L1.4 check). */
+export function capabilityStateRefusal(path: string, state: CapabilityState | undefined): NsRefusal | undefined {
+	switch (state?.state) {
+		case undefined:
+		case "admitted":
+		case "rebound":
+			return undefined;
+		case "rebinding":
+			return notAdmitted(path, "prepared");
+		case "settled":
+			return notAdmitted(path, "settled");
+		case "sealed-epoch":
+			return notAdmitted(path, "sealed-epoch");
+		default:
+			return notAdmitted(path, "revoked");
+	}
+}
+
+/** The capability a set of chain records holds for `producerId` at `childKey`, if every scope holds it live. */
+export function capabilityFromRecords(
+	childKey: string,
+	chain: readonly ChainRecord[],
+	producerId: string,
+): ProducerCapability | undefined {
+	let capabilityId: string | undefined;
+	const scopes = [];
+	for (const { rootKey, record } of chain) {
+		if (!record) return undefined;
+		const entry = record.producers.find(
+			producer => producer.producerId === producerId && producer.childKey === childKey && isLiveProducer(producer),
+		);
+		if (!entry || (capabilityId !== undefined && entry.capabilityId !== capabilityId)) return undefined;
+		capabilityId = entry.capabilityId;
+		scopes.push({ treeId: record.treeId, rootKey, epoch: entry.epoch, revision: record.revision });
+	}
+	if (capabilityId === undefined) return undefined;
+	return { __brand: "ProducerCapability", producerId, capabilityId, childKey, scopes };
+}
+
+/** Byte offset just past the last complete record (newline-terminated line) of `bytes`. */
+export function recordBoundaryOf(bytes: Uint8Array): number {
+	const last = bytes.lastIndexOf(0x0a);
+	return last < 0 ? 0 : last + 1;
+}

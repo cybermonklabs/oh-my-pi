@@ -25,6 +25,16 @@ import { holdsReservation, type IdReservation } from "./reservation";
 import { retireMovedSource } from "./retire";
 import { acquireSlotLease, type SlotLease } from "./slots";
 import { createStage, releaseStage, type SealedStage, sealStage } from "./stage";
+import { admissionTargets, coveredAdmissionCheck, fileTreeStore, physicalKey } from "./tree/file-store";
+import {
+	abandonProducerRebind,
+	activateProducerRebind,
+	classifySlotScope,
+	prepareProducerRebind,
+	resolveTreeBinding,
+	retargetTree,
+} from "./tree/ops";
+import { isProblem, notAdmitted } from "./tree/store";
 import type { ProducerCapability } from "./tree/types";
 import {
 	bindPublished,
@@ -95,6 +105,7 @@ function prepareUnderGate(
 	state: WriterState,
 	destination: FamilyRef,
 	moveId: string,
+	producerId: string | undefined,
 ): { readonly lease: SlotLease } | NsRefusal {
 	const checked = revalidateWrite(gates, state);
 	if (isRefusal(checked)) return checked;
@@ -130,6 +141,7 @@ function prepareUnderGate(
 			version: checked.record.version!,
 		},
 		destination: { path: destination.path, slotKey: destination.slotKey },
+		...(producerId ? { producerId } : {}),
 	};
 	const recorded = writeDecision(
 		checked.domain,
@@ -248,6 +260,7 @@ function commitUnderGate(
 	sealed: SealedStage,
 	lease: SlotLease,
 	hooks: MoveHooks,
+	admission: { readonly capability?: ProducerCapability; readonly rebindOperationId?: string },
 ): Committed {
 	const cancel = (refusal: NsRefusal): Committed => {
 		cancelUnderGate(gates, state, destination, moveId);
@@ -264,7 +277,15 @@ function commitUnderGate(
 		return cancel(changed(source.path, "outdated-stage: the source advanced after its stage was sealed"));
 	}
 	if (!lease.held) return cancel(changed(destination.path, "the destination lease is not held"));
-	const published = publishMoveStage(gates, destination, sealed, { operationId: moveId, sessionId: state.sessionId });
+	// L1 at the destination, in the publishing commit (D.9): the destination admission, or this move's own prepared
+	// rebind; a standalone destination needs neither.
+	const admitted = coveredAdmissionCheck(gates, destination, admission.capability, admission.rebindOperationId);
+	if (isRefusal(admitted)) return cancel(admitted);
+	const published = publishMoveStage(gates, destination, sealed, {
+		operationId: moveId,
+		sessionId: state.sessionId,
+		...(admitted.capability ? { capability: admitted.capability } : {}),
+	});
 	if (isRefusal(published)) return cancel(published);
 	hooks.afterPublish?.();
 	const found = lstatOf(destination.path);
@@ -379,13 +400,6 @@ export async function moveOwnedNoReplace(request: MoveRequest): Promise<MoveSett
 	const sourceReceipt = state.receipt;
 	const refused = (refusal: NsRefusal | Unknown): MoveSettlement =>
 		settle("refused", writer, { sourceReceipt: state.receipt, diagnostics: [describe(refusal)] });
-	if (request.destinationAdmission || request.rebindAtCommit) {
-		return refused({
-			kind: "unsupported",
-			path: request.destination,
-			reason: "destinationAdmission and rebindAtCommit are validated by the tree ledger (C10)",
-		});
-	}
 	if (!holdsReservation(request.reservation, state.sessionId)) {
 		return refused(changed(source.path, `the reservation for ${state.sessionId} is not held`));
 	}
@@ -398,16 +412,41 @@ export async function moveOwnedNoReplace(request: MoveRequest): Promise<MoveSett
 		return refused(changed(destination.path, "a move needs another slot than its source"));
 	}
 	if (state.snapshots > 0) return refused({ kind: "busy", path: source.path });
-	const targets = [...routeTargets(state.route), destination];
-	const prepared = await withGatesRetrying(targets, gates => prepareUnderGate(gates, state, destination, moveId));
+	// L1 (D.9): a managed-child destination needs `destinationAdmission` or this move's prepared rebind.
+	const scope = classifySlotScope(destination);
+	if (isProblem(scope)) return refused(scope);
+	const { destinationAdmission, rebindAtCommit } = request;
+	if (scope.kind === "managed-child" && !destinationAdmission && !rebindAtCommit) {
+		return refused(notAdmitted(destination.path, "missing"));
+	}
+	if (rebindAtCommit && (scope.kind !== "managed-child" || rebindAtCommit.childKey !== physicalKey(source.path))) {
+		return refused(
+			changed(source.path, "rebindAtCommit names the source's capability and a managed-child destination"),
+		);
+	}
+	const scopes = admissionTargets(destination);
+	if (isProblem(scopes)) return refused(scopes);
+	const targets = [...routeTargets(state.route), destination, ...scopes];
+	const producerId = (rebindAtCommit ?? destinationAdmission)?.producerId;
+	const prepared = await withGatesRetrying(targets, gates =>
+		prepareUnderGate(gates, state, destination, moveId, producerId),
+	);
 	if (isRefusal(prepared) || "kind" in prepared) return refused(prepared);
 	const { lease } = prepared;
+	let rebinding: ProducerCapability | undefined;
 	const abandon = async (refusal: NsRefusal | Unknown, stage?: SealedStage): Promise<MoveSettlement> => {
 		await withGatesRetrying(targets, gates => cancelUnderGate(gates, state, destination, moveId));
+		// A refusal before destination-active cancels the prepared rebind: the source capability stays admitted.
+		if (rebinding) await abandonProducerRebind(rebinding, moveId);
 		if (stage) releaseStage(stage);
 		lease.release();
 		return refused(refusal);
 	};
+	if (rebindAtCommit && scope.kind === "managed-child") {
+		const preparation = await prepareProducerRebind(rebindAtCommit, scope, moveId);
+		if (isProblem(preparation)) return abandon(preparation);
+		rebinding = preparation.capability;
+	}
 	try {
 		await request.drainAtSource();
 	} catch (error) {
@@ -424,10 +463,18 @@ export async function moveOwnedNoReplace(request: MoveRequest): Promise<MoveSett
 	if (isRefusal(staged)) return abandon(staged);
 	const sealed: SealedStage = staged;
 	hooks.afterStage?.();
+	const admission = rebinding
+		? { capability: rebinding, rebindOperationId: moveId }
+		: destinationAdmission
+			? { capability: destinationAdmission }
+			: {};
 	const committed = await withGatesRetrying(targets, gates =>
-		commitUnderGate(gates, writer, state, destination, moveId, sealed, lease, hooks),
+		commitUnderGate(gates, writer, state, destination, moveId, sealed, lease, hooks, admission),
 	);
 	if (isRefusal(committed) || committed.kind === "unknown") return abandon(committed, sealed);
+	if (rebinding && (committed.kind === "refused" || committed.kind === "published-read-only")) {
+		await abandonProducerRebind(rebinding, moveId);
+	}
 	switch (committed.kind) {
 		case "refused":
 			releaseStage(sealed);
@@ -451,13 +498,39 @@ export async function moveOwnedNoReplace(request: MoveRequest): Promise<MoveSett
 				retained: [source.path, destination.path],
 				diagnostics: [describe(committed.refusal)],
 			});
-		case "moved":
+		case "moved": {
 			releaseStage(sealed);
+			const diagnostics = [...committed.diagnostics];
+			// destination-active activates the destination entries and revokes the source capability together.
+			if (rebinding) {
+				const activated = await activateProducerRebind(rebinding, moveId);
+				if (isProblem(activated))
+					diagnostics.push(`the prepared rebind was not activated (${describe(activated)})`);
+			}
+			const followed = await followTree(source, destination, committed.writer.receipt.incarnation, moveId);
+			if (followed) diagnostics.push(followed);
 			return settle(committed.sourceRetained ? "moved-source-retained" : "moved", committed.writer, {
 				sourceReceipt,
 				destinationReceipt: committed.receipt,
 				retained: committed.sourceRetained ? [source.path] : [],
-				diagnostics: committed.diagnostics,
+				diagnostics,
 			});
+		}
 	}
+}
+
+/** L "Follow": a moved root's file tree record moves to the destination root key in one commit; a diagnostic if not. */
+async function followTree(
+	source: FamilyRef,
+	destination: FamilyRef,
+	incarnation: string,
+	moveId: string,
+): Promise<string | undefined> {
+	const binding = await resolveTreeBinding(fileTreeStore(), source.path);
+	if ("kind" in binding) {
+		if (binding.kind === "no-record") return undefined;
+		return `the tree record was not read (${describe(binding)})`;
+	}
+	const followed = await retargetTree(binding, { rootKey: destination.path, incarnation, moveId });
+	return isProblem(followed) ? `the tree record did not follow the move (${describe(followed)})` : undefined;
 }

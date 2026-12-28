@@ -306,7 +306,7 @@ function retireState(
 	const { family } = state.route;
 	const refuse = (result: NsRefusal) => ({ unlinked: false, result });
 	if (state.snapshots > 0) return refuse({ kind: "busy", path: family.path });
-	const checked = revalidateWrite(gates, state);
+	const checked = revalidateWrite(gates, state, "retire");
 	if (isRefusal(checked)) return refuse(checked);
 	const { domain, slot, record, evidence } = checked;
 	const refused = reasonProblem(gates, family, record, state.identity, reason);
@@ -419,7 +419,7 @@ export function removeLifecycleMark(
 	if (mark.stem !== family.stem || !sameIdentity(mark.dirIdentity, family.dirIdentity)) {
 		return changed(mark.path, `the mark does not name ${family.path}`);
 	}
-	const checked = revalidateWrite(gates, state);
+	const checked = revalidateWrite(gates, state, "retire");
 	if (isRefusal(checked)) return checked;
 	const found = journalNsNative().identity(mark.path, false);
 	if (!found) return { kind: "absent" };

@@ -38,6 +38,7 @@ import {
 	slotKeyFor,
 } from "./names";
 import { type FileIdentity, journalNsNative, type NsDirectoryHandle } from "./native";
+import { resolvePendingIntent } from "./tree/file-store";
 
 export interface FamilyRef {
 	readonly __brand: "FamilyRef";
@@ -527,6 +528,12 @@ export function tryWithGatesSync<T>(
 	return last!;
 }
 
+/** The `pending-tree-intent` refusal an attempt ended with, before `commit` ran or returned by it. */
+function pendingIntentOf<T>(outcome: GateOutcome<T>): Extract<NsRefusal, { kind: "pending-tree-intent" }> | undefined {
+	const refusal = outcome.ran ? outcome.value : outcome.refusal;
+	return isRefusal(refusal) && refusal.kind === "pending-tree-intent" ? refusal : undefined;
+}
+
 /**
  * Part D D.3: run `commit` under the native gate of the physical directory `dir` alone, in any domain state (ready,
  * initializing, uninitialized, or under no domain): generic output (O) may target any directory. Only ordinary output
@@ -590,9 +597,9 @@ export function tryWithDirectoryGate<T>(
 
 /**
  * `tryWithGates`, retried outside the gate while the gate is busy, at most `attempts` times (default 250) with
- * `delayMs` between them (default 2), then the last `busy`. A refusal from `commit` itself is returned as is, never
- * retried. A `pending-tree-intent` refusal is returned until tree intent resolution (`resolveTreeIntents`) joins this
- * loop.
+ * `delayMs` between them (default 2), then the last `busy`. Each attempt is `withGatesResolving`'s step: a
+ * `pending-tree-intent` refusal (before `commit` or from it) is resolved outside every gate (`resolveTreeIntents`)
+ * before the next attempt, never returned while attempts remain. Any other refusal from `commit` is returned as is.
  */
 export async function withGatesRetrying<T>(
 	targets: readonly GateTarget[],
@@ -605,6 +612,14 @@ export async function withGatesRetrying<T>(
 	for (let attempt = 0; attempt < attempts; attempt++) {
 		if (attempt > 0) await Bun.sleep(delayMs);
 		const outcome = gateOutcome(targets, commit);
+		const pending = pendingIntentOf(outcome);
+		if (pending) {
+			const resolved = resolvePendingIntent(pending, targets);
+			if (resolved === "resolved") last = pending;
+			else if (isRefusal(resolved) && resolved.kind === "busy") last = resolved;
+			else return resolved;
+			continue;
+		}
 		if (outcome.ran) return outcome.value;
 		if (outcome.refusal.kind !== "busy") return outcome.refusal;
 		last = outcome.refusal;

@@ -4,9 +4,11 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { gzipSync } from "node:zlib";
 import {
+	admitProducer,
 	appendOwned,
 	type BindingReceipt,
 	bindWriter,
+	classifySlotScope,
 	createInitializedDirectory,
 	createStage,
 	type DirectoryRef,
@@ -16,6 +18,7 @@ import {
 	isRefusal,
 	JournalNsUsageError,
 	type NsRefusal,
+	type ProducerCapability,
 	type PublishReceipt,
 	publishAbsent,
 	recoverPublishReceipt,
@@ -77,6 +80,15 @@ function directory(dir: string): DirectoryRef {
 	return ref;
 }
 
+/** A journal a row published: its session, name, family and (a managed child) its producer's capability. */
+interface Live {
+	readonly sessionId: string;
+	readonly file: string;
+	readonly initial: string;
+	readonly family: FamilyRef;
+	readonly admission?: ProducerCapability;
+}
+
 describe("journal-ns retirement", () => {
 	let scratch: TmpDomain;
 	let never: string;
@@ -93,17 +105,24 @@ describe("journal-ns retirement", () => {
 		scratch.remove();
 	});
 
-	function live(file: string, text?: string) {
+	function live(file: string, text?: string, admission?: ProducerCapability): Live {
 		const sessionId = randomUUID();
 		const initial = text ?? sessionHeader(sessionId) + message(1);
-		publishJournal(file, sessionId, initial);
-		return { sessionId, file, initial, family: mutableFamily(file) };
+		publishJournal(file, sessionId, initial, admission);
+		return { sessionId, file, initial, family: mutableFamily(file), admission };
 	}
 
-	async function bound(file: string, sessionId: string, mode: "owner" | "maintenance"): Promise<WriterBinding> {
+	async function bound(
+		file: string,
+		sessionId: string,
+		mode: "owner" | "maintenance",
+		admission?: ProducerCapability,
+	): Promise<WriterBinding> {
 		const reservation = reserved(sessionId);
 		cleanups.push(() => reservation.release());
-		const writer = ok(await bindWriter({ path: file, sessionId, reservation, mode }));
+		const writer = ok(
+			await bindWriter({ path: file, sessionId, reservation, mode, ...(admission ? { admission } : {}) }),
+		);
 		cleanups.push(() => releaseWriter(writer));
 		return writer;
 	}
@@ -311,12 +330,23 @@ say(ns.tryWithGates([fam], gates => ns.retireOwned(gates, writer, { kind: "delet
 			return resolution.receipt;
 		}
 
-		/** A live root `tree.jsonl` with children `names` in its artifact directory. */
-		function tree(names: readonly string[]) {
+		/**
+		 * A live root `tree.jsonl` with children `names` in its artifact directory, each a managed child published (and
+		 * later bound) with its own producer's capability (D.6).
+		 */
+		async function tree(names: readonly string[]) {
 			const root = live(path.join(scratch.dir, "tree.jsonl"));
 			const artifacts = createInitializedDirectory(path.join(scratch.dir, "tree"), "sessions");
 			if (isRefusal(artifacts)) throw new Error(JSON.stringify(artifacts));
-			const children = names.map(name => live(path.join(scratch.dir, "tree", name)));
+			const children: Live[] = [];
+			for (const name of names) {
+				const file = path.join(scratch.dir, "tree", name);
+				const scope = classifySlotScope(mutableFamily(file));
+				if (isRefusal(scope) || scope.kind !== "managed-child") throw new Error(JSON.stringify(scope));
+				const admitted = await admitProducer(scope, { producerId: `p-${name}` });
+				if (admitted.kind !== "admitted") throw new Error(JSON.stringify(admitted));
+				children.push(live(file, undefined, admitted.capability));
+			}
 			return { root, children };
 		}
 
@@ -389,7 +419,7 @@ say(ns.tryWithGates([fam], gates => ns.retireOwned(gates, writer, { kind: "delet
 		}
 
 		it("a root retires only with an archive-member receipt for every live child journal in its artifact directory", async () => {
-			const { root, children } = tree(["kid.jsonl", "kid2.jsonl"]);
+			const { root, children } = await tree(["kid.jsonl", "kid2.jsonl"]);
 			const archived = await archiveRoot(root.file, archive);
 			const first = await archiveChild(children[0]!.file, archived);
 			const check = unchanged(root.file);
@@ -408,10 +438,10 @@ say(ns.tryWithGates([fam], gates => ns.retireOwned(gates, writer, { kind: "delet
 		});
 
 		it("a child that advanced after its archive copy refuses the root's retirement", async () => {
-			const { root, children } = tree(["kid.jsonl"]);
+			const { root, children } = await tree(["kid.jsonl"]);
 			const archived = await archiveRoot(root.file, archive);
 			const copy = await archiveChild(children[0]!.file, archived);
-			const owner = await bound(children[0]!.file, children[0]!.sessionId, "owner");
+			const owner = await bound(children[0]!.file, children[0]!.sessionId, "owner", children[0]!.admission);
 			ok(appendOwned(owner, Buffer.from(message(2))));
 			releaseWriter(owner);
 			const check = unchanged(root.file);
@@ -422,11 +452,11 @@ say(ns.tryWithGates([fam], gates => ns.retireOwned(gates, writer, { kind: "delet
 		});
 
 		it("a child retired on an earlier attempt counts only through its RetireRecord's archive copy", async () => {
-			const { root, children } = tree(["kid.jsonl"]);
+			const { root, children } = await tree(["kid.jsonl"]);
 			const kid = children[0]!;
 			const archived = await archiveRoot(root.file, archive);
 			const copy = await archiveChild(kid.file, archived);
-			const childWriter = await bound(kid.file, kid.sessionId, "maintenance");
+			const childWriter = await bound(kid.file, kid.sessionId, "maintenance", kid.admission);
 			const childGates = [mutableFamily(kid.file), mutableFamily(copy.path)];
 			ok(
 				tryWithGates(childGates, gates =>
@@ -459,11 +489,11 @@ say(ns.tryWithGates([fam], gates => ns.retireOwned(gates, writer, { kind: "delet
 		});
 
 		it("a fresh-process retry that omits an already-retired child's receipt leaves the root live", async () => {
-			const { root, children } = tree(["kid.jsonl"]);
+			const { root, children } = await tree(["kid.jsonl"]);
 			const kid = children[0]!;
 			const archived = await archiveRoot(root.file, archive);
 			const copy = await archiveChild(kid.file, archived);
-			const childWriter = await bound(kid.file, kid.sessionId, "maintenance");
+			const childWriter = await bound(kid.file, kid.sessionId, "maintenance", kid.admission);
 			ok(
 				tryWithGates([mutableFamily(kid.file), mutableFamily(copy.path)], gates =>
 					retireOwned(gates, childWriter, { kind: "archive", archive: copy, children: [] }),
@@ -478,7 +508,7 @@ say(ns.tryWithGates([fam], gates => ns.retireOwned(gates, writer, { kind: "delet
 		});
 
 		it("the root archive's recorded source must be the root's current version", async () => {
-			const { root } = tree([]);
+			const { root } = await tree([]);
 			const archived = await archiveRoot(root.file, archive);
 			const owner = await bound(root.file, root.sessionId, "owner");
 			ok(appendOwned(owner, Buffer.from(message(2))));
@@ -489,7 +519,7 @@ say(ns.tryWithGates([fam], gates => ns.retireOwned(gates, writer, { kind: "delet
 		});
 
 		it("a live child with no allocation record keeps the root live", async () => {
-			const { root } = tree([]);
+			const { root } = await tree([]);
 			const archived = await archiveRoot(root.file, archive);
 			const raw = path.join(scratch.dir, "tree", "raw.jsonl");
 			fs.writeFileSync(raw, sessionHeader(randomUUID()));
@@ -501,7 +531,7 @@ say(ns.tryWithGates([fam], gates => ns.retireOwned(gates, writer, { kind: "delet
 		});
 
 		it("a child receipt whose archive copy was replaced refuses changed", async () => {
-			const { root, children } = tree(["kid.jsonl"]);
+			const { root, children } = await tree(["kid.jsonl"]);
 			const archived = await archiveRoot(root.file, archive);
 			const copy = await archiveChild(children[0]!.file, archived);
 			fs.writeFileSync(`${copy.path}.tmp`, fs.readFileSync(copy.path));
@@ -514,7 +544,7 @@ say(ns.tryWithGates([fam], gates => ns.retireOwned(gates, writer, { kind: "delet
 		});
 
 		it("a child copy published under another archive's artifact directory does not count", async () => {
-			const { root, children } = tree(["kid.jsonl"]);
+			const { root, children } = await tree(["kid.jsonl"]);
 			const other = scratch.domain("other-archive", "archive").dir;
 			const archived = await archiveRoot(root.file, archive);
 			const elsewhere = await archiveRoot(root.file, other);

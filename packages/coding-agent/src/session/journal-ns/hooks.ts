@@ -37,6 +37,13 @@ export interface JournalNsHooks {
 	retireUnlink?(path: string): void;
 	/** Before a link publication removes the stage's private link; a test throws to refuse the cleanup. */
 	stageLinkUnlink?(path: string): void;
+	/**
+	 * A step of the tree ledger: the multi-scope commit's writes on file (`intent-copy`, `intent-copies`,
+	 * `intent-marks`, `intent-commit`, `intent-update`, `intent-cleanup`), and the points between a check and its
+	 * guarded commit or between two commits (`placement-gates`, before a placement takes its gates;
+	 * `admission-checked`; `placement-published`).
+	 */
+	treeStep?(step: string, detail: string): void;
 }
 
 let current: JournalNsHooks = {};

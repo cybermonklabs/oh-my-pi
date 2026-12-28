@@ -18,6 +18,8 @@ import { errorCode, ioRefusal, isRefusal, type NsRefusal } from "./errors";
 import { nsPath } from "./names";
 import type { FileIdentity } from "./native";
 import type { ByteProof } from "./proof";
+import { isCapabilityState } from "./tree/store";
+import type { CapabilityState } from "./tree/types";
 
 export const DECISION_FORMAT = "omp-ns-decision/1";
 
@@ -128,6 +130,11 @@ export interface MoveRecord {
 	};
 	readonly destination: { readonly path: string; readonly slotKey: string };
 	readonly retained?: boolean;
+	/**
+	 * The producer ID of the destination's admission (`destinationAdmission`, or the prepared rebind of
+	 * `rebindAtCommit`, whose entries name this move's operation ID): recovery re-admits with it.
+	 */
+	readonly producerId?: string;
 }
 
 const MOVE_PHASES: Record<MoveRecord["phase"], true> = {
@@ -181,6 +188,8 @@ export interface DecisionBody {
 	readonly pendingTreeIntent?: SlotMark;
 	/** A move's record on its source or destination slot (written only by the move module). */
 	readonly move?: MoveRecord;
+	/** L1: the state of the producer capability this child slot was published or bound under (tree ledger). */
+	readonly capability?: CapabilityState;
 }
 
 export interface DecisionRecord extends DecisionBody {
@@ -347,6 +356,7 @@ function isMove(value: unknown): value is MoveRecord {
 	if (!fields.every(field => typeof field === "string")) return false;
 	if (!isObject(destination) || !("path" in destination) || !("slotKey" in destination)) return false;
 	if (typeof destination.path !== "string" || typeof destination.slotKey !== "string") return false;
+	if (!absentOr(value, "producerId", field => typeof field === "string")) return false;
 	return absentOr(value, "retained", field => typeof field === "boolean");
 }
 
@@ -362,6 +372,7 @@ export function bodyProblem(body: DecisionBody): string | undefined {
 	if (body.move !== undefined && !isMove(body.move)) return "the move record is malformed";
 	if (body.write !== undefined && !isWriteIntent(body.write)) return "the write intent is malformed";
 	if (body.write !== undefined && body.disposition !== "active") return "only an active record holds a write intent";
+	if (body.capability !== undefined && !isCapabilityState(body.capability)) return "the capability state is malformed";
 	if (body.sessionId !== undefined && typeof body.sessionId !== "string") return "the session ID is malformed";
 	if (body.incarnation !== undefined && typeof body.incarnation !== "string") return "the incarnation is malformed";
 	const installed = body.disposition === "active" || body.disposition === "read-only";

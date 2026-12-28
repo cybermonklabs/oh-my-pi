@@ -53,6 +53,8 @@ import { type ByteProof, extendProof, PROOF_BLOCK_BYTES, ProofBuilder, proofOfFi
 import { holdsReservation, type IdReservation } from "./reservation";
 import { acquireSlotLease, type SlotLease } from "./slots";
 import { checkSealedStage, type SealedStage } from "./stage";
+import { admissionTargets, coveredAdmissionCheck, resolvePendingIntent } from "./tree/file-store";
+import { capabilityStateRefusal, isUnknown } from "./tree/store";
 import type { MutationReceipt, ProducerCapability } from "./tree/types";
 
 export interface WriterBinding {
@@ -374,6 +376,8 @@ interface PreparedState {
 	readonly mode: "owner" | "maintenance";
 	readonly sessionId: string;
 	readonly pin: BindPin;
+	/** The L1 admission receipt a managed child's binding presents (`acquirePreparedBinding`). */
+	admission?: ProducerCapability;
 	used: boolean;
 	released: boolean;
 }
@@ -498,6 +502,10 @@ function acquireUnderGate(gates: GateToken, state: PreparedState): WriterBinding
 	if (pending) return refuse(pending);
 	const moved = preparedMoved(state, found.record);
 	if (moved) return refuse(moved);
+	// L1 at bind (D.6): a managed child's capability against every scope record of the re-derived chain, and the
+	// capability state the slot's record keeps, inside this commit.
+	const admitted = bindAdmission(gates, family, state.admission, found.record);
+	if (admitted) return refuse(admitted);
 	const fd = pinWritable(family.path, pin.identity);
 	if (isRefusal(fd)) return refuse(fd);
 	const claimed = claimSession(state.sessionId, family);
@@ -519,10 +527,38 @@ function acquireUnderGate(gates: GateToken, state: PreparedState): WriterBinding
 }
 
 /**
+ * The L1 check of a binding under `gates` (D.6): `fileAdmissionCheck` on the physical route (a standalone slot needs
+ * nothing; a managed child needs `admission`, current in every scope record, which the gates must cover), then the
+ * capability state the slot's decision record keeps for that capability (revoked, settled or prepared refuses).
+ */
+function bindAdmission(
+	gates: GateToken,
+	family: FamilyRef,
+	admission: ProducerCapability | undefined,
+	record: DecisionRecord,
+): NsRefusal | undefined {
+	const checked = coveredAdmissionCheck(gates, family, admission);
+	if (isRefusal(checked)) return checked;
+	const held = record.capability;
+	if (checked.capability && held && held.capabilityId === admission?.capabilityId) {
+		return capabilityStateRefusal(family.path, held);
+	}
+	return undefined;
+}
+
+/** The gates a binding of `route` takes: its route, and every enclosing scope directory of a managed child. */
+function bindTargets(route: WriterRoute): GateTarget[] | NsRefusal {
+	const scopes = admissionTargets(route.family);
+	if (isUnknown(scopes)) return unknownAsRecovery(scopes, route.family.path);
+	if (isRefusal(scopes)) return scopes;
+	return [...routeTargets(route), ...scopes];
+}
+
+/**
  * Synchronous second half: requires `reservation` held for the prepared session ID, takes the slot's long lease
  * without waiting (`busy` otherwise) and, under the gate, revalidates the prepared record, installation, version,
  * name and pinned file; a change is `changed` (`decision-moved` or `pending-intent`) and the lease is released. A
- * preparation is single use. The L1 admission check (`admission`) belongs to the tree ledger.
+ * managed child needs `admission`, checked in the same commit (L1). A preparation is single use.
  */
 export function acquirePreparedBinding(
 	prepared: PreparedBinding,
@@ -536,7 +572,10 @@ export function acquirePreparedBinding(
 		if (!holdsReservation(input.reservation, state.sessionId)) {
 			return changed(state.route.family.path, `the reservation for ${state.sessionId} is not held`);
 		}
-		return tryWithGatesSync(routeTargets(state.route), gates => acquireUnderGate(gates, state));
+		const targets = bindTargets(state.route);
+		if (isRefusal(targets)) return targets;
+		if (input.admission) state.admission = input.admission;
+		return tryWithGatesSync(targets, gates => acquireUnderGate(gates, state));
 	} finally {
 		closePrepared(state);
 	}
@@ -602,9 +641,15 @@ export interface CheckedWrite {
 /**
  * Under the route's gates, before any write: the alias route, the decision record (no mark, no pending write, the
  * binding's incarnation, installation and confirmed version) and the name's file (the pinned one); then the pinned
- * file's length must be the confirmed length, else a write outside the protocol is `needs-recovery`.
+ * file's length must be the confirmed length, else a write outside the protocol is `needs-recovery`. A write (not a
+ * retirement) also reads the capability state the record keeps (L1.4): a revoked, settled, prepared or sealed-out
+ * capability fails the write.
  */
-export function revalidateWrite(gates: GateToken, state: WriterState): CheckedWrite | NsRefusal {
+export function revalidateWrite(
+	gates: GateToken,
+	state: WriterState,
+	purpose: "write" | "retire" = "write",
+): CheckedWrite | NsRefusal {
 	const { family } = state.route;
 	const alias = checkAlias(state.route);
 	if (alias) return alias;
@@ -618,6 +663,9 @@ export function revalidateWrite(gates: GateToken, state: WriterState): CheckedWr
 	if (mark) return { kind: "pending-tree-intent", path: family.path, operationId: mark.operationId, dirs: mark.dirs };
 	if (record.write) return needsRecovery(family.path, `a ${record.write.kind} is pending at this slot`, evidence);
 	if (record.disposition !== "active") return changed(family.path, `the slot is ${record.disposition}`);
+	const capability =
+		purpose === "write" && record.capability ? capabilityStateRefusal(family.path, record.capability) : undefined;
+	if (capability) return capability;
 	const receipt = state.receipt;
 	const current =
 		record.incarnation === receipt.incarnation &&
@@ -838,7 +886,21 @@ export function appendOwned(writer: WriterBinding, bytes: Uint8Array): MutationR
 	if (bytes.length === 0) throw usage("an append needs bytes");
 	const state = liveWriterState(writer);
 	if (isRefusal(state)) return state;
-	return underRouteGates(state, gates => appendUnderGate(gates, state, bytes));
+	return resolvingOnce(state, () => underRouteGates(state, gates => appendUnderGate(gates, state, bytes)));
+}
+
+/**
+ * A direct child write resolves pending authority first (design L1.4, Part D "A direct child write"): on a marked
+ * record it releases its gates, resolves the intent outside every gate and runs once more from the start. A write
+ * inside a caller's commit never resolves (that commit's `withGatesResolving` does).
+ */
+function resolvingOnce<T>(state: WriterState, run: () => T | NsRefusal): T | NsRefusal {
+	const first = run();
+	if (!isRefusal(first) || first.kind !== "pending-tree-intent" || ambientGateToken()) return first;
+	const resolved = resolvePendingIntent(first, routeTargets(state.route));
+	if (isUnknown(resolved)) return unknownAsRecovery(resolved, state.route.family.path);
+	if (resolved !== "resolved") return resolved;
+	return run();
 }
 
 /** Whether `bytes` is one whole title slot line (`parseTitleSlotLine`, newline last). */
@@ -976,7 +1038,7 @@ export function updateTitleOwned(
 		return needsRecovery(file, "the journal's bytes are not its confirmed version", [file]);
 	}
 	const plain = { offset: edit.offset, bytes: edit.bytes };
-	return underRouteGates(state, gates => titleUnderGate(gates, state, plain, proofs));
+	return resolvingOnce(state, () => underRouteGates(state, gates => titleUnderGate(gates, state, plain, proofs)));
 }
 
 /**
