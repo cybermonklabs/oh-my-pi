@@ -18,6 +18,13 @@
                            OUT/verdicts.tsv and OUT/tests.tsv; exit 1 unless the run passed.
                            Each build and leg reads its folder NAME-a<attempt> for the attempt
                            its job last ran in (on a re-run, from PC_ATTEMPTS_DIR)
+  pc.py pick-archive ARCHIVES STEM TREE
+                           the archive a test leg of TREE runs: of the folders STEM-a<attempt>
+                           under ARCHIVES (every attempt's pc-archive of the leg's build), the
+                           newest attempt whose build succeeded for TREE, never the highest
+                           artifact id; moves its contents to $PC/archive. When none did, writes
+                           $PC/results/meta.env with a note that names the build and each
+                           attempt seen (PC_PLATFORM, PC_BUILD, PC_WHO, PC_LEG), and exits 1
   pc.py test-features CRATE...
                            `CRATE/test-support` a line for each CRATE that declares that
                            feature, from `cargo metadata --no-deps` on stdin: the features its
@@ -46,6 +53,7 @@ import json
 import os
 import random
 import re
+import shutil
 import string
 import sys
 import tempfile
@@ -322,6 +330,67 @@ def verdict(d):
     print(line)
     for (binary, name), t in sorted(tests.items()):
         print(f"  {binary} {name} {t['verdict']} {t['passed']}/{t['of']}")
+
+
+# ---------------------------------------------------------------- the archive a leg runs
+
+
+def archive_refusal(c, tree):
+    """Why attempt record c cannot serve a test leg of `tree`, or "" when it can. c: {attempt,
+    id, exit, plant_exit, archives}: the build record's fields and the archive files it holds."""
+    if c.get("exit") is None:
+        return "no build record"
+    if c["exit"] != "0":
+        return f"build exit={c['exit']}"
+    if tree == "plant" and c.get("plant_exit", "") not in ("", "0"):
+        return f"plant_exit={c['plant_exit']}"
+    if f"{tree}.tar.zst" not in c["archives"]:
+        return f"no {tree}.tar.zst"
+    return ""
+
+
+def pick_archive(candidates, tree):
+    """The candidate a test leg of `tree` runs, or None: the newest attempt whose build succeeded
+    for that tree. Never the highest artifact id, which is what a download by name returns: ids
+    do not follow attempts (run 52275580885: attempt 2's archive has id 18046686611, attempt 3's
+    18046559006)."""
+    return max((c for c in candidates if not archive_refusal(c, tree)), key=lambda c: c["attempt"], default=None)
+
+
+def choose_archive(root, stem, tree, dest, meta_path, fields):
+    """Moves the contents of the folder <stem>-a<attempt> under root that pick_archive chooses
+    into dest, and returns 0. When no attempt qualifies, writes meta_path with `fields` (platform,
+    tree, who, leg) and a note that names the build and why each attempt seen was refused, and
+    returns 1. A leg cannot see artifact ids, so each candidate's id is None."""
+    root = Path(root)
+    candidates = []
+    for d in sorted(root.glob(f"{stem}-a*")) if root.is_dir() else []:
+        m = re.fullmatch(re.escape(stem) + r"-a([1-9][0-9]*)", d.name)
+        if not (m and d.is_dir()):
+            continue
+        kv = read_kv(d / "build.env")
+        candidates.append({"attempt": int(m.group(1)), "id": None, "dir": d, "exit": kv.get("exit"),
+                           "plant_exit": kv.get("plant_exit", ""),
+                           "archives": {f.name for f in d.glob("*.tar.zst") if f.is_file() and f.stat().st_size > 0}})
+    candidates.sort(key=lambda c: c["attempt"])
+    seen = ", ".join(f"a{c['attempt']}: {archive_refusal(c, tree) or 'usable'}" for c in candidates)
+    seen = seen or f"none: no {stem}-a<attempt> folder was downloaded"
+    chosen = pick_archive(candidates, tree)
+    if chosen is None:
+        note = (f"no archive of {tree} from a build that succeeded: build {fields['build']} on "
+                f"{fields['platform']}, attempts seen [{seen}]")
+        meta_path = Path(meta_path)
+        meta_path.parent.mkdir(parents=True, exist_ok=True)
+        meta_path.write_text("".join(f"{k}={fields[k]}\n" for k in ("platform", "tree", "who", "leg")) + f"note={note}\n",
+                             encoding="utf-8")
+        print(f"::error::{note}")
+        return 1
+    dest = Path(dest)
+    dest.mkdir(parents=True, exist_ok=True)
+    for f in chosen["dir"].iterdir():
+        shutil.move(str(f), str(dest / f.name))
+    print(f"ARCHIVE {tree}: attempt {chosen['attempt']} of {stem} (attempts seen [{seen}])")
+    return 0
 
 
 # ---------------------------------------------------------------- report
@@ -963,9 +1032,104 @@ def attempts_selftest():
     return bad
 
 
+def archive_selftest():
+    """The archive control: a leg runs the newest attempt whose build succeeded for its tree,
+    never the highest artifact id (what download-artifact returns for one name), and a leg with
+    no such attempt writes a note that names the build and the report reads it."""
+    def rec(attempt, id_, exit_="0", plant_exit="0", archives=("head.tar.zst", "plant.tar.zst")):
+        return {"attempt": attempt, "id": id_, "exit": exit_, "plant_exit": plant_exit, "archives": set(archives)}
+
+    def picked(candidates, tree):
+        c = pick_archive(candidates, tree)
+        return "none" if c is None else f"attempt {c['attempt']}"
+
+    failed = {"exit_": "101", "plant_exit": "not built: the head did not build", "archives": ()}
+    no_plant = {"plant_exit": "101", "archives": ("head.tar.zst",)}
+    rows = [
+        # Run 52275580885: attempt 2's archive has id 18046686611, attempt 3's 18046559006.
+        ("an older attempt's archive with the higher id beside a newer good one: the newer", "attempt 3",
+         lambda: picked([rec(2, 18046686611), rec(3, 18046559006)], "head")),
+        ("the newest attempt's build failed: the older good one", "attempt 1",
+         lambda: picked([rec(1, 10), rec(2, 20, **failed)], "head")),
+        ("no attempt's build succeeded: none", "none",
+         lambda: picked([rec(1, 10, **failed), rec(2, 20, **failed)], "head")),
+        ("a plant leg skips an attempt whose plant build failed", "attempt 1",
+         lambda: picked([rec(1, 10), rec(2, 20, **no_plant)], "plant")),
+        ("  the head leg of the same attempts takes it", "attempt 2",
+         lambda: picked([rec(1, 10), rec(2, 20, **no_plant)], "head")),
+    ]
+    bad = 0
+    with tempfile.TemporaryDirectory() as tmp:
+        runs = iter(range(1000))
+
+        def choose(tree, attempts):
+            """choose_archive over fresh folders. attempts: {n: (build.env text or None, archive files)}."""
+            d = Path(tmp) / f"run{next(runs)}"
+            (d / "archives").mkdir(parents=True)
+            for n, (record, files) in attempts.items():
+                a = d / "archives" / f"pc-archive-macos-head-a{n}"
+                a.mkdir()
+                if record is not None:
+                    (a / "build.env").write_text(record, encoding="utf-8")
+                for name in files:
+                    (a / name).write_text(f"attempt {n}", encoding="utf-8")
+            fields = {"platform": "macos", "build": "head", "tree": tree, "who": "user", "leg": "1"}
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = choose_archive(d / "archives", "pc-archive-macos-head", tree, d / "archive",
+                                    d / "results" / "meta.env", fields)
+            f = d / "archive" / f"{tree}.tar.zst"
+            return rc, f.read_text(encoding="utf-8") if f.is_file() else "no archive", d
+
+        three = {9: ("exit=0\nplant_exit=0\n", ["head.tar.zst", "plant.tar.zst"]),
+                 10: ("exit=0\nplant_exit=does not apply\n", ["head.tar.zst"]),
+                 11: ("exit=101\nplant_exit=not built: the head did not build\n", [])}
+        late = {n: three[n] for n in (10, 11)}
+
+        def refused(tree, attempts):
+            rc, _, d = choose(tree, attempts)
+            meta = read_kv(d / "results" / "meta.env")
+            return f"rc {rc}, " + " ".join(f"{k}={meta.get(k)}" for k in ("platform", "tree", "who", "leg")) + f", {meta.get('note')}"
+
+        def reported(tree, attempts):
+            _, _, d = choose(tree, attempts)
+            return leg_results(d / "results", 0, 1)[4]
+
+        rows += [
+            ("folders: the head leg takes attempt 10, not 9 (attempts compare as numbers)", "rc 0, attempt 10",
+             lambda: "rc {}, {}".format(*choose("head", three)[:2])),
+            ("folders: the plant leg skips attempt 10's failed plant build", "rc 0, attempt 9",
+             lambda: "rc {}, {}".format(*choose("plant", three)[:2])),
+            ("folders: no attempt built the plant: meta.env names the leg, the build and each attempt",
+             "rc 1, platform=macos tree=plant who=user leg=1, no archive of plant from a build that succeeded: build head "
+             "on macos, attempts seen [a10: plant_exit=does not apply, a11: build exit=101]",
+             lambda: refused("plant", late)),
+            ("folders: nothing downloaded reads as such, not as a refusal",
+             "rc 1, platform=macos tree=head who=user leg=1, no archive of head from a build that succeeded: build head on "
+             "macos, attempts seen [none: no pc-archive-macos-head-a<attempt> folder was downloaded]",
+             lambda: refused("head", {})),
+            ("folders: a folder without a build record is refused", "rc 1, platform=macos tree=head who=user leg=1, "
+             "no archive of head from a build that succeeded: build head on macos, attempts seen [a1: no build record]",
+             lambda: refused("head", {1: (None, ["head.tar.zst"])})),
+            ("the report reads that leg's note", "no archive of plant from a build that succeeded: build head on macos",
+             lambda: reported("plant", late)),
+        ]
+        for name, want, fn in rows:
+            try:
+                got = fn()
+            except Exception as err:  # a crash is a mismatch, and the other rows still run
+                got = f"raised {type(err).__name__}: {err}"
+            if got.startswith(want):
+                print(f"OK       {name}: {got[:160]}")
+            else:
+                print(f"MISMATCH {name}: want {want!r}, got {got!r}")
+                bad = 1
+    return bad
+
+
 def selftest():
     bad = classifier_selftest()
     bad = attempts_selftest() or bad
+    bad = archive_selftest() or bad
     problems = scan_selftest()
     for p in problems:
         print(f"MISMATCH scan control: {p}")
@@ -999,6 +1163,12 @@ def main(argv):
         return 0
     if cmd == "report" and len(argv) == 5:
         return report(argv[2], argv[3], argv[4])
+    if cmd == "pick-archive" and len(argv) == 5:
+        env = os.environ
+        pc = Path(env["PC"])
+        return choose_archive(argv[2], argv[3], argv[4], pc / "archive", pc / "results" / "meta.env",
+                              {"platform": env["PC_PLATFORM"], "build": env["PC_BUILD"], "tree": argv[4],
+                               "who": env["PC_WHO"], "leg": env["PC_LEG"]})
     if cmd == "test-features" and len(argv) > 2:
         test_features(argv[2:])
         return 0

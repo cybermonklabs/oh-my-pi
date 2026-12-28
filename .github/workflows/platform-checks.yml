@@ -30,10 +30,13 @@
 # (summary.md, verdicts.tsv, tests.tsv), pc-results-<platform>-<tree>-<user>-<leg>-a<attempt>
 # (nextest's list, JUnit report and log) and pc-build-<platform>-<tree>-a<attempt> (build log
 # and record). Each is uploaded only after the scan step finds no private key, token shape or
-# value of this run's own token in it. pc-archive-* holds the built tests for the test legs and
-# expires after a day. A re-run of failed jobs keeps the older attempts' artifacts; the report
-# of a re-run reads, for each build and leg, the attempt that job last ran in (from the run's job
-# list), and a job with no artifact from that attempt reads UNKNOWN.
+# value of this run's own token in it. pc-archive-<platform>-<tree>-a<attempt> holds the built
+# tests and a copy of the build record for the test legs, and expires after a day. A re-run of
+# failed jobs keeps the older attempts' artifacts; the report of a re-run reads, for each build
+# and leg, the attempt that job last ran in (from the run's job list), and a job with no
+# artifact from that attempt reads UNKNOWN. Each test leg runs the archive of the newest attempt
+# whose build succeeded for its tree (never the highest artifact id: ids do not follow the
+# attempts); a leg with none reads UNKNOWN and names the build.
 #
 # How it is fast. Each tree (head, base, head plus the plant) is built once per platform by
 # `cargo nextest archive`; the test legs (user, root, repeats) run that archive and build
