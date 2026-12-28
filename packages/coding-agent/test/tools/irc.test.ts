@@ -174,12 +174,14 @@ describe("IRC", () => {
 		it("send revives a killed recipient from its transcript", async () => {
 			const sub = makeFakeSession();
 			sub.setOutcome("woken");
+			// The revive removes `<sessionFile>.tombstone` and reads the transcript's header: both in a dir of the case's own.
+			using tmp = TempDir.createSync("@omp-irc-revive-");
 			registry.register({
 				id: "0-Killed",
 				displayName: "task",
 				kind: "sub",
 				session: null,
-				sessionFile: "/tmp/0-Killed.jsonl",
+				sessionFile: tmp.join("0-Killed.jsonl"),
 				status: "aborted",
 			});
 			AgentLifecycleManager.global().setPersistedSubagentReviverFactory(
@@ -321,12 +323,14 @@ describe("IRC", () => {
 			} as unknown as AgentSession;
 			const revived = makeFakeSession();
 			revived.setOutcome("woken");
+			// After the park detaches, the revive reads the transcript's header: a dir of the case's own.
+			using tmp = TempDir.createSync("@omp-irc-park-");
 			registry.register({
 				id: "0-Parking",
 				displayName: "task",
 				kind: "sub",
 				session: oldSession,
-				sessionFile: "/tmp/0-Parking.jsonl",
+				sessionFile: tmp.join("0-Parking.jsonl"),
 				status: "idle",
 			});
 			let reviverRuns = 0;
@@ -382,12 +386,13 @@ describe("IRC", () => {
 			} as unknown as AgentSession;
 			const revived = makeFakeSession();
 			revived.setOutcome("injected");
+			using tmp = TempDir.createSync("@omp-irc-park-");
 			registry.register({
 				id: "0-Parking",
 				displayName: "task",
 				kind: "sub",
 				session: oldSession,
-				sessionFile: "/tmp/0-Parking.jsonl",
+				sessionFile: tmp.join("0-Parking.jsonl"),
 				status: "idle",
 			});
 			let reviverRuns = 0;

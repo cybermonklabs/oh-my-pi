@@ -8,6 +8,7 @@
  * are stubbed. One host/relay boots once and is reused; guest frames ride the
  * in-memory transport, so the suite stays fast and time-independent.
  */
+import * as fs from "node:fs";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import { importRoomKey } from "@oh-my-pi/pi-coding-agent/collab/crypto";
 import { CollabHost } from "@oh-my-pi/pi-coding-agent/collab/host";
@@ -15,7 +16,9 @@ import { COLLAB_PROTO, type CollabFrame, parseCollabLink } from "@oh-my-pi/pi-co
 import { CollabSocket } from "@oh-my-pi/pi-coding-agent/collab/relay-client";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { getAgentTombstonePath } from "@oh-my-pi/pi-coding-agent/registry/agent-tombstone";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -373,6 +376,11 @@ describe("collab read-only links", () => {
 		const welcome = await guest.nextFrame();
 		if (welcome.t !== "welcome") throw new Error(`expected welcome, got ${welcome.t}`);
 
+		// The kill writes its tombstone beside the transcript. A transcript path in the shared temp directory
+		// would leave that file there for every other process, and a tombstone another process left at that
+		// path would stand in for this kill's: the transcript is in a directory of this case's own.
+		await using dir = await TempDir.create("@pi-collab-killed-sub-");
+		const sessionFile = dir.join("Remote-Killed-Sub.jsonl");
 		const id = "Remote-Killed-Sub";
 		const registry = AgentRegistry.global();
 		let aborts = 0;
@@ -387,7 +395,7 @@ describe("collab read-only links", () => {
 			displayName: "remote kill",
 			kind: "sub",
 			session,
-			sessionFile: "/tmp/Remote-Killed-Sub.jsonl",
+			sessionFile,
 			status: "running",
 		});
 		const killed = Promise.withResolvers<void>();
@@ -397,8 +405,11 @@ describe("collab read-only links", () => {
 		try {
 			guest.socket.send({ t: "agent-cmd", cmd: "kill", agentId: id });
 			await killed.promise;
+			// The status changes before the kill writes its tombstone; the directory goes only after that write.
+			await AgentLifecycleManager.global().whenReleased(id);
 			expect(aborts).toBe(1);
 			expect(registry.get(id)).toMatchObject({ status: "aborted", session: null });
+			expect(fs.existsSync(getAgentTombstonePath(sessionFile))).toBe(true);
 		} finally {
 			unsubscribe();
 			registry.unregister(id, ref);

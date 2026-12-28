@@ -14,8 +14,6 @@
  *    runtime for internal callers.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import * as os from "node:os";
-import * as path from "node:path";
 import { Agent, type AgentTool, type AgentToolResult, validateAgentToolArguments } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
@@ -30,7 +28,7 @@ import { type AgentDefinition, getTaskSchema } from "@oh-my-pi/pi-coding-agent/t
 import { loadBundledAgents } from "@oh-my-pi/pi-coding-agent/task/agents";
 import type { SingleResult, TaskParams } from "@oh-my-pi/pi-tui/tools/task";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
 
 import { cfgTaskDisabledAgents, cfgTaskEnableEffort, cfgTaskStructured } from "@oh-my-pi/pi-coding-agent/task/settings";
 
@@ -1179,7 +1177,8 @@ describe("batch model placement", () => {
 	it("dispatches an item whose blank `task` sits beside a real `taskFile`", async () => {
 		mockDiscovery();
 		const run = vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(makeResult("Pong"));
-		const taskFile = path.join(os.tmpdir(), "omp-task-blank-task-probe", "work.md");
+		using tmp = TempDir.createSync("@omp-task-blank-task-probe-");
+		const taskFile = tmp.join("work.md");
 		await Bun.write(taskFile, "Reply with the single word PONG.\n");
 		const tool = await TaskTool.create(
 			createSession({

@@ -1,4 +1,4 @@
-import { beforeAll, describe, expect, it, spyOn } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -25,6 +25,16 @@ import { cfgExtendedContext } from "@oh-my-pi/pi-coding-agent/session/context-se
 import { cfgMemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/settings";
 import { cfgWorktreeCleanSource } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { type BeginFakeManualPass, fakeManualPasses } from "./helpers/fake-manual-pass";
+
+// Commands read `<cwd>/.omp/mcp.json` and start the servers it names, so the project cwd sits in a
+// directory of this file's own: at a fixed name under the shared /tmp another process could plant one.
+// The project directory itself is never created, as `/tmp/project` was not.
+const scratch = TempDir.createSync("@omp-acp-builtins-");
+const PROJECT_CWD = scratch.join("project");
+
+afterAll(() => {
+	scratch.removeSync();
+});
 
 interface FakeAcpBuiltinSession {
 	fastMode: boolean;
@@ -200,7 +210,7 @@ function createRuntime() {
 	const typedSession = session as unknown as AgentSession & FakeAcpBuiltinSession;
 	const fakeSessionManager = {
 		_sessionFile: undefined as string | undefined,
-		_cwd: "/tmp/project",
+		_cwd: PROJECT_CWD,
 		_entries: [] as { type: string }[],
 		_customEntries: [] as Array<{ customType: string; data: unknown }>,
 		_movedTo: undefined as string | undefined,
@@ -270,7 +280,7 @@ function createRuntime() {
 			session: typedSession,
 			sessionManager: fakeSessionManager as unknown as SessionManager,
 			settings,
-			cwd: "/tmp/project",
+			cwd: PROJECT_CWD,
 			output: (text: string) => {
 				output.push(text);
 			},
@@ -1616,7 +1626,7 @@ describe("wave 4 commands", () => {
 describe("wave 5 — adapters and polish", () => {
 	// /mcp add — verify parsing and output message
 	it("/mcp add foo --url https://example.com --token X --scope project: outputs success or propagates write error", async () => {
-		// Uses project scope so it writes to /tmp/project/.omp/mcp.json which test infra controls.
+		// Uses project scope so it writes to <PROJECT_CWD>/.omp/mcp.json which test infra controls.
 		// We verify the command either reports success or a meaningful error (not a parse error).
 		const mcpModule = await import("@oh-my-pi/pi-coding-agent/mcp/config-writer");
 		const spy = spyOn(mcpModule, "addMCPServer").mockResolvedValue(undefined);
@@ -1648,7 +1658,7 @@ describe("wave 5 — adapters and polish", () => {
 	// /mcp test — spy on connectToServer
 	it("/mcp test bogus: returns error when server not found in config", async () => {
 		const { output, runtime } = createRuntime();
-		// No servers in /tmp/project config — server not found
+		// No servers in the PROJECT_CWD config — server not found
 		const result = await executeAcpBuiltinSlashCommand("/mcp test bogus", runtime);
 		expect(result).toEqual({ consumed: true, failed: true });
 		expect(output[0]).toContain("not found");
