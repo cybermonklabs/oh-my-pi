@@ -10245,13 +10245,25 @@ export class SessionManager {
 
 	/**
 	 * Force the session onto disk even with no assistant message yet (ACP
-	 * session/new must create a discoverable file immediately).
+	 * session/new must create a discoverable file immediately). A subagent
+	 * transcript on a store that claims it under its parent's lease resolves
+	 * only once its entries are durable where it or its follow of the parent
+	 * (see {@link #followParentMove}) wrote them, and rejects with the failure
+	 * when they did not land.
 	 */
 	async ensureOnDisk(): Promise<void> {
-		if (!this.#persist || !this.#sessionFile) return;
+		const sessionFile = this.#sessionFile;
+		if (!this.#persist || !sessionFile) return;
 		this.#forceFileCreation = true;
-		if (!this.#hasUnsavedEntries()) return;
-		await this.#rewriteAtomically();
+		if (this.#hasUnsavedEntries()) await this.#rewriteAtomically();
+		// The parent's lease governs a subagent transcript's writes. Once it is lost the rewrite writes nothing while
+		// the transcript follows its parent, a loss the rewrite's own write meets starts a follow and settles
+		// unlatched, and the store refuses an entry already handed to the writer only when it commits. Wait for those
+		// writes and any follow they start as flush does, which rejects when an entry did not land.
+		const root = this.#storage.acquireSessionClaim ? sessionLeaseRoot(sessionFile) : undefined;
+		if (this.#parentMoveFollow || (root && path.resolve(sessionFile).startsWith(`${root.stem}${path.sep}`))) {
+			await this.flush();
+		}
 	}
 
 	/** Persist this session's transcript as a newly identified OMP session. */
