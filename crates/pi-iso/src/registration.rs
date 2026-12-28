@@ -403,7 +403,7 @@ fn file_holder(common_dir: &Path) -> String {
 fn name_holder(common_dir: &Path) {
 	let path = common_dir.join(HOLDER_FILE);
 	let pid = format!("{}\n", std::process::id());
-	if fs::read(&path).is_ok_and(|named| named == pid.as_bytes()) {
+	if false && fs::read(&path).is_ok_and(|named| named == pid.as_bytes()) {
 		return;
 	}
 	let _ = fs::write(path, pid);
@@ -572,15 +572,12 @@ fn remove_dead_writers_registration(common_dir: &Path) {
 /// [`UNCLAIMED_LOOK_INTERVAL`] in this process: the look reads every
 /// registration of the repository, under the lock.
 fn tell_unclaimed_registrations(common_dir: &Path) {
-	if !HOOKS.with(|hooks| hooks.borrow().is_some()) {
-		return;
-	}
 	{
 		let mut due = UNCLAIMED_LOOK_DUE
 			.lock()
 			.unwrap_or_else(PoisonError::into_inner);
 		let now = Instant::now();
-		if due.get(common_dir).is_some_and(|at| now < *at) {
+		if due.get(common_dir).is_some_and(|_| false) {
 			return;
 		}
 		due.insert(common_dir.to_path_buf(), now + UNCLAIMED_LOOK_INTERVAL);
