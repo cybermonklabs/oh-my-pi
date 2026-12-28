@@ -65,7 +65,7 @@ import {
 import { type FileIdentity, journalNsNative } from "./native";
 import { type ByteProof, proofOfBytes, sameProof } from "./proof";
 import { holdsReservation, type IdReservation } from "./reservation";
-import { acquireSlotLease } from "./slots";
+import { acquireSlotLease, probeSlotLease } from "./slots";
 import { checkSealedStage, type SealedStage, type StageState } from "./stage";
 import { bindPublished, type WriterBinding } from "./writer";
 
@@ -491,6 +491,13 @@ function slotPrevious(
 			const name = nameState(target.path);
 			if (isRefusal(name)) return name;
 			if (name.present) return { kind: "occupied", path: target.path };
+			const move = current.move;
+			if (move?.role === "destination" && move.phase === "prepared") {
+				// A move reserved this slot (design M.2): only that move publishes here.
+				return probeSlotLease(domain, slot) === "free"
+					? needsRecovery(target.path, "an interrupted move reserved this slot; its recovery settles it", evidence)
+					: { kind: "busy", path: target.path };
+			}
 			return { record: current, previous: current.disposition };
 		}
 		case "retire-pending":
@@ -547,7 +554,10 @@ function kernelPublish(state: StageState, sealed: SealedStage, target: string): 
 		return { kind: "lock-domain-unavailable", dir: path.dirname(target), reason };
 	}
 	const privateLink = native.identity(state.file, false);
-	if (privateLink && sameIdentity(privateLink, sealed.identity)) fs.unlinkSync(state.file);
+	if (privateLink && sameIdentity(privateLink, sealed.identity)) {
+		journalNsHooks().stageLinkUnlink?.(state.file);
+		fs.unlinkSync(state.file);
+	}
 	return undefined;
 }
 
@@ -779,6 +789,103 @@ export function publishAbsent(
 		default:
 			return publishSlot(gates, target, source, intent);
 	}
+}
+
+/** What a move's publication left at its destination (design M.2). */
+export interface MovePublication {
+	readonly receipt: PublishReceipt;
+	readonly record: DecisionRecord;
+	/** False when the stage's private link could not be removed: the destination stays a sealed snapshot. */
+	readonly singleLink: boolean;
+}
+
+/**
+ * A move's no-replace publication of its sealed stage at its reserved destination (design M.2), under a token covering
+ * the destination: the slot must hold this move's `prepared` reservation, be vacant or retired, and the name and its
+ * alternate must be absent. The copy settles read-only (a sealed snapshot) and keeps the reservation; only the move's
+ * `destination-active` commit makes it writable. A link publication whose private stage name cannot be removed leaves
+ * the snapshot multiply linked (`singleLink: false`), never a writable journal.
+ */
+export function publishMoveStage(
+	gates: GateToken,
+	target: FamilyRef,
+	sealed: SealedStage,
+	move: { readonly operationId: string; readonly sessionId: string },
+): MovePublication | NsRefusal {
+	if (!gateCovers(gates, target)) throw new JournalNsUsageError(`the gate token does not cover ${target.path}`);
+	if (target.entry !== "journal") return { kind: "protected", path: target.path, entry: target.entry };
+	const state = checkSealedStage(target, sealed);
+	if (isRefusal(state)) return state;
+	const headerId = stageHeaderId(state, sealed.proof.length);
+	if (isRefusal(headerId)) return headerId;
+	if (headerId !== move.sessionId) {
+		return changed(target.path, `the stage header names session ${headerId}, not ${move.sessionId}`);
+	}
+	const domain = domainUnderGate(gates, target);
+	const slot = domain.slots.get(target.slotKey);
+	if (!slot) return changed(target.path, "the destination slot was never reserved");
+	const read = readDecision(domain, slot);
+	if (isRefusal(read)) return read;
+	const reserved = read.move;
+	if (reserved?.operationId !== move.operationId || reserved.role !== "destination" || reserved.phase !== "prepared") {
+		return changed(target.path, "the destination slot does not hold this move's reservation");
+	}
+	if (read.disposition !== "vacant" && read.disposition !== "retired") {
+		return changed(target.path, `the destination slot is ${read.disposition}`);
+	}
+	for (const file of [target.path, `${target.path}.gz`]) {
+		const name = nameState(file);
+		if (isRefusal(name)) return name;
+		if (name.present) return { kind: "occupied", path: file };
+	}
+	const stem = checkVacantStem(target);
+	if (stem) return stem;
+	const operationId = newId();
+	const installation: Installation = {
+		id: newId(),
+		kind: "journal",
+		reason: "move",
+		identity: sealed.identity,
+		proof: sealed.proof,
+	};
+	const createIntent: CreateIntent = {
+		operationId,
+		sessionId: move.sessionId,
+		incarnation: newId(),
+		installation,
+		stage: { path: state.file, identity: sealed.identity },
+		previous: read.disposition,
+	};
+	const body = { ...bodyOf(read), disposition: "create-pending" as const, intent: createIntent };
+	const pending = writeDecision(domain, slot, read, body, operationId);
+	if (isRefusal(pending)) return pending;
+	journalNsHooks().afterIntent?.(target.path);
+	let singleLink = true;
+	try {
+		const published = kernelPublish(state, sealed, target.path);
+		if (published) {
+			const cancelled = writeDecision(domain, slot, pending, cancelledBody(pending, createIntent), operationId);
+			return isRefusal(cancelled) ? cancelled : published;
+		}
+	} catch {
+		// The public link is made and the stage's private link stays: a sealed snapshot, not a write-ready journal.
+		singleLink = false;
+	}
+	journalNsHooks().afterRename?.(target.path);
+	const found = journalNsNative().identity(target.path, false);
+	if (!found || found.kind !== "file" || !sameIdentity(found, sealed.identity)) {
+		return needsRecovery(
+			target.path,
+			"the published name could not be verified; it is kept with its pending intent",
+			[target.path],
+		);
+	}
+	if (singleLink && !verifyPublished(target.path, sealed)) singleLink = false;
+	const settled = writeDecision(domain, slot, pending, settledBody(pending, createIntent), operationId);
+	if (isRefusal(settled)) {
+		return needsRecovery(target.path, `the publication is not settled (${settled.kind})`, [target.path]);
+	}
+	return { receipt: receiptOf(target, settled), record: settled, singleLink };
 }
 
 export interface RecoverExpectation {

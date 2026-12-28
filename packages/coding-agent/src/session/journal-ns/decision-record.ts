@@ -107,6 +107,35 @@ export interface SlotMark {
 	readonly dirs: readonly string[];
 }
 
+/**
+ * A move's protected record (design M.2-3), on both slots: the source's record is the move's commit point, and the
+ * destination's is the reservation that points to it. `prepared`: the move is reserved and may publish its sealed
+ * snapshot; `source-active`: the attempt ended with the source authoritative (a destination snapshot stays read-only);
+ * `destination-active`: authority moved to the destination incarnation. `retained`: the source name was kept as a
+ * read-only snapshot after authority moved.
+ */
+export interface MoveRecord {
+	readonly operationId: string;
+	readonly role: "source" | "destination";
+	readonly phase: "prepared" | "source-active" | "destination-active";
+	readonly sessionId: string;
+	readonly source: {
+		readonly path: string;
+		readonly slotKey: string;
+		readonly incarnation: string;
+		readonly installation: string;
+		readonly version: ByteProof;
+	};
+	readonly destination: { readonly path: string; readonly slotKey: string };
+	readonly retained?: boolean;
+}
+
+const MOVE_PHASES: Record<MoveRecord["phase"], true> = {
+	prepared: true,
+	"source-active": true,
+	"destination-active": true,
+};
+
 /** The changed extent of an in-place write and the SHA-256 (hex) of its intended bytes. */
 export interface WriteExtent {
 	readonly offset: number;
@@ -150,6 +179,8 @@ export interface DecisionBody {
 	/** A pending append, title edit or replacement of the active installation. */
 	readonly write?: WriteIntent;
 	readonly pendingTreeIntent?: SlotMark;
+	/** A move's record on its source or destination slot (written only by the move module). */
+	readonly move?: MoveRecord;
 }
 
 export interface DecisionRecord extends DecisionBody {
@@ -303,6 +334,22 @@ function isRecovery(value: unknown): value is RecoveryRecord {
 	return typeof backup.path === "string" && isIdentity(backup.identity) && isProof(backup.proof);
 }
 
+function isMove(value: unknown): value is MoveRecord {
+	if (!isObject(value) || !("operationId" in value) || !("role" in value) || !("phase" in value)) return false;
+	if (!("sessionId" in value) || !("source" in value) || !("destination" in value)) return false;
+	if (typeof value.operationId !== "string" || typeof value.sessionId !== "string") return false;
+	if (value.role !== "source" && value.role !== "destination") return false;
+	if (typeof value.phase !== "string" || !Object.hasOwn(MOVE_PHASES, value.phase)) return false;
+	const { source, destination } = value;
+	if (!isObject(source) || !("path" in source) || !("slotKey" in source) || !("version" in source)) return false;
+	if (!("incarnation" in source) || !("installation" in source) || !isProof(source.version)) return false;
+	const fields = [source.path, source.slotKey, source.incarnation, source.installation];
+	if (!fields.every(field => typeof field === "string")) return false;
+	if (!isObject(destination) || !("path" in destination) || !("slotKey" in destination)) return false;
+	if (typeof destination.path !== "string" || typeof destination.slotKey !== "string") return false;
+	return absentOr(value, "retained", field => typeof field === "boolean");
+}
+
 /** What is wrong with a decision body, if anything: each disposition carries exactly the evidence it needs. */
 export function bodyProblem(body: DecisionBody): string | undefined {
 	if (!Object.hasOwn(DISPOSITIONS, body.disposition)) return "the disposition is unknown";
@@ -312,6 +359,7 @@ export function bodyProblem(body: DecisionBody): string | undefined {
 	if (body.retired !== undefined && !isRetired(body.retired)) return "the retirement is malformed";
 	if (body.recovery !== undefined && !isRecovery(body.recovery)) return "the recovery record is malformed";
 	if (body.pendingTreeIntent !== undefined && !isMark(body.pendingTreeIntent)) return "the tree mark is malformed";
+	if (body.move !== undefined && !isMove(body.move)) return "the move record is malformed";
 	if (body.write !== undefined && !isWriteIntent(body.write)) return "the write intent is malformed";
 	if (body.write !== undefined && body.disposition !== "active") return "only an active record holds a write intent";
 	if (body.sessionId !== undefined && typeof body.sessionId !== "string") return "the session ID is malformed";

@@ -26,6 +26,7 @@ export {
 export { type InitReport, initializeExistingDirectory, registerFirstInstallation } from "./init";
 export { type LiveEntry, probeLiveEntries } from "./live";
 export { checkLocalRootUnit, copyLocalRootUnit } from "./local-root";
+export { type MoveHooks, type MoveSettlement, moveOwnedNoReplace } from "./move";
 export {
 	type ClassifiedEntry,
 	classifyEntry,
@@ -51,6 +52,7 @@ export {
 	probeSessionId,
 	reserveSessionId,
 } from "./reservation";
+export { type DeleteSelection, type RetireReason, removeLifecycleMark, retireOwned, selectForDelete } from "./retire";
 export {
 	createStage,
 	reapAbandonedStages,

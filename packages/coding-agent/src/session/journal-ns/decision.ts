@@ -20,10 +20,11 @@ import {
 } from "./decision-record";
 import { identityOfStat, O_NOFOLLOW, type SlotRecord, sameIdentity } from "./domain";
 import { ioRefusal, isRefusal, JournalNsUsageError, type NsRefusal, type Unknown } from "./errors";
-import { domainUnderGate, type FamilyRef, type GateToken, gateCovers, withGatesRetrying } from "./gates";
+import { domainUnderGate, type FamilyRef, type GateToken, gateCovers, resolveFamily, withGatesRetrying } from "./gates";
 import { journalNsHooks } from "./hooks";
 import type { FileIdentity } from "./native";
 import { type ByteProof, proofOfFile, sameProof } from "./proof";
+import { probeSlotLease } from "./slots";
 
 export interface BindingReceipt {
 	readonly __brand: "BindingReceipt";
@@ -100,13 +101,18 @@ export function bindingReceiptOf(family: FamilyRef, record: DecisionRecord): Bin
 
 /**
  * The body a settled create intent leaves: its installation in its incarnation; the intent, a settled backup recovery
- * and the previous incarnation's retirement cleared.
+ * and the previous incarnation's retirement cleared. A move's sealed snapshot settles read-only: only the move's
+ * `destination-active` commit makes it the writable binding (design M.2).
  */
 export function settledBody(record: DecisionRecord, intent: CreateIntent): DecisionBody {
-	const { intent: _intent, recovery: _recovery, retired: _retired, ...rest } = bodyOf(record);
+	const { intent: _intent, recovery: _recovery, retired: _retired, move, ...rest } = bodyOf(record);
+	const moved = intent.installation.reason === "move";
+	const writable = intent.installation.kind === "journal" && !moved;
 	return {
 		...rest,
-		disposition: intent.installation.kind === "journal" ? "active" : "read-only",
+		// A move record belongs to the incarnation it moved: only the move's own snapshot keeps its reservation.
+		...(moved && move ? { move } : {}),
+		disposition: writable ? "active" : "read-only",
 		sessionId: intent.sessionId,
 		incarnation: intent.incarnation,
 		installation: intent.installation,
@@ -327,6 +333,15 @@ function settledResolution(
 	const name = nameState(family.path);
 	if (isRefusal(name)) return name;
 	const evidence = [family.path, decisionPath(dir, slot)];
+	const move = record.move;
+	const installed = record.disposition === "active" || record.disposition === "read-only";
+	const ownIncarnation = move?.source.incarnation === record.incarnation;
+	if (installed && ownIncarnation && move?.role === "source" && move.phase === "destination-active") {
+		// The committed move made the destination authoritative: the source name is a read-only snapshot (design M.3).
+		if (name.present && sameIdentity(name.identity, record.installation!.identity)) {
+			return { kind: "read-only", why: "source-retained", path: family.path };
+		}
+	}
 	switch (record.disposition) {
 		case "vacant":
 		case "retired": {
@@ -360,7 +375,119 @@ function settledResolution(
 	}
 }
 
-type LookupStep = { readonly kind: "done"; readonly resolution: BindingResolution } | PinnedCandidate;
+/** The gates a pending retirement's evidence needs beyond the slot's own. */
+interface Widen {
+	readonly kind: "widen";
+	readonly targets: readonly FamilyRef[];
+}
+
+/**
+ * W2.3 under the gate: the recorded file still at the name means the unlink did not take effect, so the intent is
+ * cancelled by revision check and the previous disposition kept; an absent name with its evidence still holding
+ * finalizes `retired` without another unlink; anything else is `needs-recovery` and nothing changes.
+ */
+function stepPendingRetire(
+	gates: GateToken,
+	family: FamilyRef,
+	slot: SlotRecord,
+	record: DecisionRecord,
+): BindingResolution | Widen {
+	const domain = domainUnderGate(gates, family);
+	const evidence = [family.path, decisionPath(domain.dir, slot)];
+	const retired = record.retired;
+	const installed = record.installation;
+	if (!retired || !installed) return needsRecovery(family.path, "a pending retirement names no retirement", evidence);
+	const name = nameState(family.path);
+	if (isRefusal(name)) return name;
+	if (name.present) {
+		if (!name.regular || !sameIdentity(name.identity, installed.identity)) {
+			return needsRecovery(family.path, "another file holds the name of a pending retirement", evidence);
+		}
+		const body = { ...bodyOf(record), disposition: "active" as const, retired: undefined };
+		const cancelled = writeDecision(domain, slot, record, body, retired.operationId);
+		return isRefusal(cancelled) ? cancelled : settledResolution(family, cancelled, slot, domain.dir);
+	}
+	const move = record.move;
+	if (retired.reason === "move-cleanup" && !(move?.role === "source" && move.phase === "destination-active")) {
+		return needsRecovery(family.path, "a pending move cleanup names no committed move", evidence);
+	}
+	if (retired.reason === "archive") {
+		const copy = retired.archive;
+		const archive = copy ? resolveFamily(copy.path, "mutate") : undefined;
+		if (!copy || !archive || isRefusal(archive)) {
+			return needsRecovery(family.path, "the archive copy of a pending retirement cannot be resolved", evidence);
+		}
+		if (!gateCovers(gates, archive)) return { kind: "widen", targets: [archive] };
+		const found = decisionUnderGate(gates, archive);
+		const kept = found === undefined || isRefusal(found) ? undefined : found.record.installation;
+		const at = nameState(copy.path);
+		const holds =
+			kept !== undefined &&
+			kept.id === copy.installation &&
+			!isRefusal(at) &&
+			at.present &&
+			sameIdentity(at.identity, kept.identity);
+		if (!holds) {
+			return needsRecovery(family.path, "the archive copy that justified the retirement no longer holds", evidence);
+		}
+	}
+	const settled = writeDecision(
+		domain,
+		slot,
+		record,
+		{ ...bodyOf(record), disposition: "retired" },
+		retired.operationId,
+	);
+	return isRefusal(settled) ? settled : settledResolution(family, settled, slot, domain.dir);
+}
+
+/**
+ * A move's record on a destination slot (design M.3 recovery). A reservation whose move never published (vacant or
+ * retired, the name absent) and whose slot lease is free is cleared; a held lease is the live move (`busy`). A sealed
+ * snapshot of a move whose source record committed `destination-active` (the source record is the commit point) is
+ * rolled forward to the active destination binding, under the source's gate too. `undefined`: nothing to resolve.
+ */
+function stepMoveDestination(
+	gates: GateToken,
+	family: FamilyRef,
+	slot: SlotRecord,
+	record: DecisionRecord,
+): BindingResolution | Widen | undefined {
+	const move = record.move;
+	if (move?.role !== "destination" || move.phase !== "prepared") return undefined;
+	const domain = domainUnderGate(gates, family);
+	if (record.disposition === "vacant" || record.disposition === "retired") {
+		const name = nameState(family.path);
+		if (isRefusal(name)) return name;
+		if (name.present) return undefined;
+		if (probeSlotLease(domain, slot) !== "free") return { kind: "busy", path: family.path };
+		const { move: _move, ...rest } = bodyOf(record);
+		const cleared = writeDecision(domain, slot, record, rest, move.operationId);
+		return isRefusal(cleared) ? cleared : settledResolution(family, cleared, slot, domain.dir);
+	}
+	if (record.disposition !== "read-only") return undefined;
+	const source = resolveFamily(move.source.path, "mutate");
+	if (isRefusal(source)) return undefined;
+	if (!gateCovers(gates, source)) return { kind: "widen", targets: [source] };
+	const found = decisionUnderGate(gates, source);
+	const committed =
+		found !== undefined &&
+		!isRefusal(found) &&
+		found.record.move?.operationId === move.operationId &&
+		found.record.move.role === "source" &&
+		found.record.move.phase === "destination-active";
+	if (!committed) return undefined;
+	if (probeSlotLease(domain, slot) !== "free") return { kind: "busy", path: family.path };
+	const body = {
+		...bodyOf(record),
+		disposition: "active" as const,
+		move: { ...move, phase: "destination-active" as const },
+	};
+	const rolled = writeDecision(domain, slot, record, body, move.operationId);
+	return isRefusal(rolled) ? rolled : settledResolution(family, rolled, slot, domain.dir);
+}
+
+type LookupStep = { readonly kind: "done"; readonly resolution: BindingResolution } | Widen | PinnedCandidate;
 
 function lookupUnderGate(gates: GateToken, family: FamilyRef): LookupStep {
 	const done = (resolution: BindingResolution): LookupStep => ({ kind: "done", resolution });
@@ -378,7 +505,15 @@ function lookupUnderGate(gates: GateToken, family: FamilyRef): LookupStep {
 		const pinned = stepPendingWrite(gates, family, slot, record);
 		return isRefusal(pinned) ? done(pinned) : pinned;
 	}
-	if (record.disposition !== "create-pending") return done(settledResolution(family, record, slot, dir));
+	if (record.disposition === "retire-pending") {
+		const step = stepPendingRetire(gates, family, slot, record);
+		return !isRefusal(step) && step.kind === "widen" ? step : done(step);
+	}
+	if (record.disposition !== "create-pending") {
+		const moved = stepMoveDestination(gates, family, slot, record);
+		if (moved !== undefined && !isRefusal(moved) && moved.kind === "widen") return moved;
+		return done(moved ?? settledResolution(family, record, slot, dir));
+	}
 	const step = stepPendingCreate(gates, family, slot, record);
 	if (isRefusal(step)) return done(step);
 	if (step.kind === "pinned") return step;
@@ -394,11 +529,21 @@ export function unknownAsRecovery(value: Unknown, file: string): NsRefusal {
  * Authoritative restart lookup (W1.5). Resolves a pending create first: an absent name cancels it; the intent's exact
  * file has its proof streamed outside the gate and settles when the digest matches; any other file is reported
  * `needs-recovery` and left untouched. A pending write (append, title edit, replacement) settles when the file holds
- * its successor's exact bytes and is cancelled when it holds its predecessor's. A pending retirement is reported until
- * the retirement module resolves it.
+ * its successor's exact bytes and is cancelled when it holds its predecessor's. A pending retirement (W2.3) is cancelled
+ * while its exact file is still at the name and finalized when the name is absent and its evidence holds (an archive
+ * retirement's copy is checked under its own gate too).
  */
 export async function resolveBinding(family: FamilyRef): Promise<BindingResolution> {
-	const step = await withGatesRetrying([family], gates => lookupUnderGate(gates, family));
+	let step = await withGatesRetrying([family], gates => lookupUnderGate(gates, family));
+	if (!isRefusal(step) && step.kind === "widen") {
+		const targets = [family, ...step.targets];
+		step = await withGatesRetrying(targets, gates => lookupUnderGate(gates, family));
+		if (!isRefusal(step) && step.kind === "widen") {
+			return needsRecovery(family.path, "the evidence of a pending retirement moved while it was checked", [
+				family.path,
+			]);
+		}
+	}
 	if (isRefusal(step)) return step;
 	if (step.kind === "unknown") return unknownAsRecovery(step, family.path);
 	if (step.kind === "done") return step.resolution;
@@ -430,6 +575,8 @@ function successorBody(next: unknown, current: DecisionRecord): DecisionBody | s
 	}
 	// A tree mark is written and cleared only by the tree intent writer: an update keeps the current one.
 	if (current.pendingTreeIntent) body.pendingTreeIntent = current.pendingTreeIntent;
+	// A move record is written and cleared only by the move module: an update keeps the current one.
+	if (current.move) body.move = current.move;
 	const candidate = body as unknown as DecisionBody;
 	return bodyProblem(candidate) ?? candidate;
 }

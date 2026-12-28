@@ -1,0 +1,463 @@
+/**
+ * Move, module half (design M, Part D D.9): a writer moves only to a write-ready binding. The move reserves the
+ * destination slot and its lease, records itself on both slots (the source record is the commit point, the
+ * destination record its reservation), lets the owner drain at the source, copies the exact source version into an
+ * independent sealed stage outside the gates, publishes that stage no-replace under both gates as a read-only snapshot,
+ * verifies a single-link regular destination and its held lease, commits `destination-active`, retires the source
+ * through W2 (`move-cleanup`) and binds the destination. It never links or renames the writable source.
+ */
+import * as fs from "node:fs";
+import { type BindingReceipt, bindingReceiptOf, decisionUnderGate, nameState } from "./decision";
+import {
+	bodyOf,
+	type DecisionBody,
+	type DecisionRecord,
+	type MoveRecord,
+	newId,
+	writeDecision,
+} from "./decision-record";
+import { identityOfStat, sameIdentity } from "./domain";
+import { ioRefusal, isRefusal, JournalNsUsageError, type NsRefusal, type Unknown } from "./errors";
+import { domainUnderGate, type FamilyRef, type GateToken, resolveFamily, withGatesRetrying } from "./gates";
+import { PROOF_BLOCK_BYTES, readAt, sameProof } from "./proof";
+import { type PublishReceipt, publishMoveStage } from "./publish";
+import { holdsReservation, type IdReservation } from "./reservation";
+import { retireMovedSource } from "./retire";
+import { acquireSlotLease, type SlotLease } from "./slots";
+import { createStage, releaseStage, type SealedStage, sealStage } from "./stage";
+import type { ProducerCapability } from "./tree/types";
+import {
+	bindPublished,
+	liveWriterState,
+	revalidateWrite,
+	revokeMovedWriter,
+	routeTargets,
+	type WriterBinding,
+	type WriterState,
+} from "./writer";
+
+export interface MoveHooks {
+	afterStage?(): void;
+	afterPublish?(): void;
+	beforeActivate?(): void;
+	afterActivate?(): void;
+	beforeSourceRetire?(): void;
+}
+
+export interface MoveSettlement {
+	readonly disposition: "refused" | "published-read-only" | "moved" | "moved-source-retained" | "needs-recovery";
+	/** The last committed writable binding. */
+	readonly binding: WriterBinding | "unresolved";
+	readonly moveId: string;
+	readonly sourceReceipt?: BindingReceipt;
+	readonly destinationReceipt?: PublishReceipt;
+	readonly retained: readonly string[];
+	readonly diagnostics: readonly string[];
+}
+
+export interface MoveRequest {
+	readonly writer: WriterBinding;
+	readonly destination: string;
+	readonly reservation: IdReservation;
+	/** The destination's L1 admission receipt (a managed-child destination); validated by the tree ledger (C10). */
+	readonly destinationAdmission?: ProducerCapability;
+	/** C10's authorized relocation of a live producer; prepared and committed by the tree ledger (C10). */
+	readonly rebindAtCommit?: ProducerCapability;
+	/** Called after the move is recorded, before staging: the manager drains its queue at the source there. */
+	readonly drainAtSource: () => Promise<void>;
+	readonly hooks?: MoveHooks;
+}
+
+function changed(file: string, reason: string): NsRefusal {
+	return { kind: "changed", path: file, reason };
+}
+
+function describe(refusal: NsRefusal | Unknown): string {
+	const reason = "reason" in refusal ? `: ${refusal.reason}` : "";
+	const at = "path" in refusal ? ` at ${refusal.path}` : "";
+	return `${refusal.kind}${at}${reason}`;
+}
+
+/** The writer's receipt follows a record the move rewrote (same incarnation, a later revision). */
+function refreshReceipt(state: WriterState, record: DecisionRecord): void {
+	if (record.disposition === "active" && record.incarnation === state.receipt.incarnation) {
+		state.receipt = bindingReceiptOf(state.route.family, record);
+	}
+}
+
+/**
+ * Under both gates: the source binding still holds its version, the destination name and its alternate are absent,
+ * the destination lease is taken (its slot allocated if never allocated) at a vacant or retired slot, then the move
+ * record is written on the source and the reservation on the destination.
+ */
+function prepareUnderGate(
+	gates: GateToken,
+	state: WriterState,
+	destination: FamilyRef,
+	moveId: string,
+): { readonly lease: SlotLease } | NsRefusal {
+	const checked = revalidateWrite(gates, state);
+	if (isRefusal(checked)) return checked;
+	for (const file of [destination.path, `${destination.path}.gz`]) {
+		const name = nameState(file);
+		if (isRefusal(name)) return name;
+		if (name.present) return { kind: "occupied", path: file };
+	}
+	const lease = acquireSlotLease(gates, destination);
+	if (isRefusal(lease)) return lease;
+	const refuse = (refusal: NsRefusal): NsRefusal => {
+		lease.release();
+		return refusal;
+	};
+	const found = decisionUnderGate(gates, destination);
+	if (found === undefined) return refuse(changed(destination.path, "the destination slot was not allocated"));
+	if (isRefusal(found)) return refuse(found);
+	const target = found.record;
+	if (target.disposition !== "vacant" && target.disposition !== "retired") {
+		return refuse(changed(destination.path, `the destination slot is ${target.disposition}`));
+	}
+	const source = state.route.family;
+	const record: MoveRecord = {
+		operationId: moveId,
+		role: "source",
+		phase: "prepared",
+		sessionId: state.sessionId,
+		source: {
+			path: source.path,
+			slotKey: source.slotKey,
+			incarnation: checked.record.incarnation!,
+			installation: checked.record.installation!.id,
+			version: checked.record.version!,
+		},
+		destination: { path: destination.path, slotKey: destination.slotKey },
+	};
+	const recorded = writeDecision(
+		checked.domain,
+		checked.slot,
+		checked.record,
+		{ ...bodyOf(checked.record), move: record },
+		moveId,
+	);
+	if (isRefusal(recorded)) return refuse(recorded);
+	refreshReceipt(state, recorded);
+	const reserved = writeDecision(
+		domainUnderGate(gates, destination),
+		found.slot,
+		target,
+		{ ...bodyOf(target), move: { ...record, role: "destination" } },
+		moveId,
+	);
+	if (isRefusal(reserved)) return refuse(reserved);
+	return { lease };
+}
+
+/** Copy the source's bytes `[0, length)` through its pinned descriptor into a stage beside the destination, sealed. */
+async function stageCopy(state: WriterState, destination: FamilyRef): Promise<SealedStage | NsRefusal> {
+	const version = state.receipt.version;
+	const stage = createStage(destination);
+	if (isRefusal(stage)) return stage;
+	let sealed: SealedStage | NsRefusal;
+	try {
+		const buffer = new Uint8Array(PROOF_BLOCK_BYTES);
+		for (let position = 0; position < version.length;) {
+			const fd = state.fd;
+			if (fd === undefined) {
+				releaseStage(stage);
+				return changed(state.route.family.path, "the source binding ended while it was staged");
+			}
+			const got = await readAt(fd, buffer, Math.min(buffer.length, version.length - position), position);
+			if (got === 0) break;
+			let written = 0;
+			while (written < got) written += fs.writeSync(stage.fd, buffer, written, got - written, position + written);
+			position += got;
+		}
+		sealed = await sealStage(stage);
+	} catch (error) {
+		releaseStage(stage);
+		return ioRefusal(destination.path, error);
+	}
+	if (isRefusal(sealed)) {
+		releaseStage(stage);
+		return sealed;
+	}
+	if (!sameProof(sealed.proof, version)) {
+		releaseStage(sealed);
+		return changed(state.route.family.path, "outdated-stage: the source bytes changed while they were staged");
+	}
+	return sealed;
+}
+
+/**
+ * Under both gates: end the attempt with the source authoritative. A reservation whose move never published is
+ * cleared; a published snapshot keeps the record at `source-active` (it is never adopted); the source record loses it.
+ */
+function cancelUnderGate(gates: GateToken, state: WriterState, destination: FamilyRef, moveId: string): void {
+	for (const family of [destination, state.route.family]) {
+		const found = decisionUnderGate(gates, family);
+		if (found === undefined || isRefusal(found)) continue;
+		const { move, ...rest } = bodyOf(found.record);
+		if (move?.operationId !== moveId) continue;
+		const { disposition } = found.record;
+		let body: DecisionBody;
+		if (family !== destination || disposition === "vacant" || disposition === "retired") body = rest;
+		else if (disposition === "read-only") body = { ...rest, move: { ...move, phase: "source-active" } };
+		else continue;
+		const written = writeDecision(domainUnderGate(gates, family), found.slot, found.record, body, moveId);
+		if (!isRefusal(written) && family !== destination) refreshReceipt(state, written);
+	}
+}
+
+/** The commit's outcome (kinds distinct from every `NsRefusal` kind). */
+type Committed =
+	| { readonly kind: "refused"; readonly refusal: NsRefusal }
+	| {
+			readonly kind: "published-read-only";
+			readonly receipt: PublishReceipt;
+			readonly privateLinkKept: boolean;
+			readonly diagnostics: string[];
+	  }
+	| {
+			readonly kind: "moved";
+			readonly writer: WriterBinding;
+			readonly receipt: PublishReceipt;
+			readonly sourceRetained: boolean;
+			readonly diagnostics: string[];
+	  }
+	| { readonly kind: "unresolved"; readonly refusal: NsRefusal; readonly receipt: PublishReceipt };
+
+/** Mark both records `source-active`: the published snapshot stays read-only and the source stays writable. */
+function finishSourceActive(gates: GateToken, state: WriterState, destination: FamilyRef, moveId: string): void {
+	for (const family of [destination, state.route.family]) {
+		const found = decisionUnderGate(gates, family);
+		if (found === undefined || isRefusal(found)) continue;
+		const move = found.record.move;
+		if (move?.operationId !== moveId) continue;
+		const body = { ...bodyOf(found.record), move: { ...move, phase: "source-active" as const } };
+		const written = writeDecision(domainUnderGate(gates, family), found.slot, found.record, body, moveId);
+		if (!isRefusal(written) && family !== destination) refreshReceipt(state, written);
+	}
+}
+
+/** The final commit under both gates (design M.2-3). */
+function commitUnderGate(
+	gates: GateToken,
+	writer: WriterBinding,
+	state: WriterState,
+	destination: FamilyRef,
+	moveId: string,
+	sealed: SealedStage,
+	lease: SlotLease,
+	hooks: MoveHooks,
+): Committed {
+	const cancel = (refusal: NsRefusal): Committed => {
+		cancelUnderGate(gates, state, destination, moveId);
+		return { kind: "refused", refusal };
+	};
+	const source = state.route.family;
+	const checked = revalidateWrite(gates, state);
+	if (isRefusal(checked)) return cancel(checked);
+	const move = checked.record.move;
+	if (move?.operationId !== moveId || move.role !== "source" || move.phase !== "prepared") {
+		return cancel(changed(source.path, "the move record on the source changed"));
+	}
+	if (!sameProof(checked.record.version!, sealed.proof)) {
+		return cancel(changed(source.path, "outdated-stage: the source advanced after its stage was sealed"));
+	}
+	if (!lease.held) return cancel(changed(destination.path, "the destination lease is not held"));
+	const published = publishMoveStage(gates, destination, sealed, { operationId: moveId, sessionId: state.sessionId });
+	if (isRefusal(published)) return cancel(published);
+	hooks.afterPublish?.();
+	const found = lstatOf(destination.path);
+	const regular =
+		found !== undefined &&
+		found.isFile() &&
+		found.nlink === 1n &&
+		sameIdentity(identityOfStat(found), sealed.identity);
+	if (!published.singleLink || !regular || !lease.held) {
+		finishSourceActive(gates, state, destination, moveId);
+		const why = published.singleLink
+			? "the destination is not a single-link regular file with its lease held"
+			: "the stage's private link could not be removed: the destination is a sealed snapshot";
+		return {
+			kind: "published-read-only",
+			receipt: published.receipt,
+			privateLinkKept: !published.singleLink,
+			diagnostics: [why],
+		};
+	}
+	hooks.beforeActivate?.();
+	// destination-active: the source record first (the move's commit point), then the destination's.
+	const committed = writeDecision(
+		checked.domain,
+		checked.slot,
+		checked.record,
+		{ ...bodyOf(checked.record), move: { ...move, phase: "destination-active" } },
+		moveId,
+	);
+	if (isRefusal(committed)) {
+		finishSourceActive(gates, state, destination, moveId);
+		return {
+			kind: "published-read-only",
+			receipt: published.receipt,
+			privateLinkKept: false,
+			diagnostics: [`destination-active was not committed (${describe(committed)})`],
+		};
+	}
+	const destinationDomain = domainUnderGate(gates, destination);
+	const destinationSlot = destinationDomain.slots.get(destination.slotKey)!;
+	const snapshot = published.record;
+	const activated = writeDecision(
+		destinationDomain,
+		destinationSlot,
+		snapshot,
+		{ ...bodyOf(snapshot), disposition: "active", move: { ...snapshot.move!, phase: "destination-active" } },
+		moveId,
+	);
+	if (isRefusal(activated)) {
+		// Authority moved with the source record; the destination record is rolled forward by its recovery.
+		revokeMovedWriter(writer);
+		lease.release();
+		return { kind: "unresolved", refusal: activated, receipt: published.receipt };
+	}
+	hooks.afterActivate?.();
+	const diagnostics: string[] = [];
+	hooks.beforeSourceRetire?.();
+	const retired = retireMovedSource(gates, state, bindingReceiptOf(destination, activated));
+	let sourceRetained = false;
+	if (isRefusal(retired)) {
+		// The old name stays as this move's read-only snapshot: record that before its lease is released.
+		sourceRetained = true;
+		diagnostics.push(`the source was not retired (${describe(retired)})`);
+		const kept = decisionUnderGate(gates, source);
+		if (kept !== undefined && !isRefusal(kept) && kept.record.move?.operationId === moveId) {
+			const body = {
+				...bodyOf(kept.record),
+				disposition: kept.record.disposition === "active" ? ("read-only" as const) : kept.record.disposition,
+				move: { ...kept.record.move, retained: true },
+			};
+			writeDecision(domainUnderGate(gates, source), kept.slot, kept.record, body, moveId);
+		}
+	}
+	revokeMovedWriter(writer);
+	const bound = bindPublished(gates, destination, lease, activated);
+	if (isRefusal(bound)) {
+		lease.release();
+		return { kind: "unresolved", refusal: bound, receipt: published.receipt };
+	}
+	return { kind: "moved", writer: bound, receipt: published.receipt, sourceRetained, diagnostics };
+}
+
+/** The destination name's `lstat`, for the single-link check after publication. */
+function lstatOf(file: string): fs.BigIntStats | undefined {
+	try {
+		return fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Reserves the destination slot and lease, records the move (source directory) and destination reservation, lets the
+ * owner drain at the source, stages the exact source version outside the gates, publishes the stage no-replace under
+ * both gates, verifies a single-link regular destination and its lease, commits destination-active, retires the
+ * source through W2 and binds the destination. Never links or renames the writable source. The ID reservation is the
+ * caller's and is held throughout.
+ */
+export async function moveOwnedNoReplace(request: MoveRequest): Promise<MoveSettlement> {
+	const { writer } = request;
+	const hooks = request.hooks ?? {};
+	const moveId = newId();
+	const state = liveWriterState(writer);
+	const settle = (
+		disposition: MoveSettlement["disposition"],
+		binding: WriterBinding | "unresolved",
+		more: Partial<MoveSettlement> = {},
+	): MoveSettlement => ({ disposition, binding, moveId, retained: [], diagnostics: [], ...more });
+	if (isRefusal(state)) return settle("refused", "unresolved", { diagnostics: [describe(state)] });
+	if (writer.mode !== "owner") throw new JournalNsUsageError("a move takes the owner's binding");
+	const source = state.route.family;
+	const sourceReceipt = state.receipt;
+	const refused = (refusal: NsRefusal | Unknown): MoveSettlement =>
+		settle("refused", writer, { sourceReceipt: state.receipt, diagnostics: [describe(refusal)] });
+	if (request.destinationAdmission || request.rebindAtCommit) {
+		return refused({
+			kind: "unsupported",
+			path: request.destination,
+			reason: "destinationAdmission and rebindAtCommit are validated by the tree ledger (C10)",
+		});
+	}
+	if (!holdsReservation(request.reservation, state.sessionId)) {
+		return refused(changed(source.path, `the reservation for ${state.sessionId} is not held`));
+	}
+	const destination = resolveFamily(request.destination, "mutate");
+	if (isRefusal(destination)) return refused(destination);
+	if (destination.entry !== "journal") {
+		return refused({ kind: "protected", path: destination.path, entry: destination.entry });
+	}
+	if (sameIdentity(destination.dirIdentity, source.dirIdentity) && destination.slotKey === source.slotKey) {
+		return refused(changed(destination.path, "a move needs another slot than its source"));
+	}
+	if (state.snapshots > 0) return refused({ kind: "busy", path: source.path });
+	const targets = [...routeTargets(state.route), destination];
+	const prepared = await withGatesRetrying(targets, gates => prepareUnderGate(gates, state, destination, moveId));
+	if (isRefusal(prepared) || "kind" in prepared) return refused(prepared);
+	const { lease } = prepared;
+	const abandon = async (refusal: NsRefusal | Unknown, stage?: SealedStage): Promise<MoveSettlement> => {
+		await withGatesRetrying(targets, gates => cancelUnderGate(gates, state, destination, moveId));
+		if (stage) releaseStage(stage);
+		lease.release();
+		return refused(refusal);
+	};
+	try {
+		await request.drainAtSource();
+	} catch (error) {
+		return abandon(ioRefusal(source.path, error));
+	}
+	// Staging fences title edits and replacement on this binding (as a snapshot does); appends go on at the source.
+	state.snapshots++;
+	let staged: SealedStage | NsRefusal;
+	try {
+		staged = await stageCopy(state, destination);
+	} finally {
+		state.snapshots--;
+	}
+	if (isRefusal(staged)) return abandon(staged);
+	const sealed: SealedStage = staged;
+	hooks.afterStage?.();
+	const committed = await withGatesRetrying(targets, gates =>
+		commitUnderGate(gates, writer, state, destination, moveId, sealed, lease, hooks),
+	);
+	if (isRefusal(committed) || committed.kind === "unknown") return abandon(committed, sealed);
+	switch (committed.kind) {
+		case "refused":
+			releaseStage(sealed);
+			lease.release();
+			return refused(committed.refusal);
+		case "published-read-only":
+			// A refused private-link cleanup keeps the stage's reservation, so stage GC never reclaims that link.
+			if (!committed.privateLinkKept) releaseStage(sealed);
+			lease.release();
+			return settle("published-read-only", writer, {
+				sourceReceipt: state.receipt,
+				destinationReceipt: committed.receipt,
+				retained: [destination.path],
+				diagnostics: committed.diagnostics,
+			});
+		case "unresolved":
+			releaseStage(sealed);
+			return settle("needs-recovery", "unresolved", {
+				sourceReceipt,
+				destinationReceipt: committed.receipt,
+				retained: [source.path, destination.path],
+				diagnostics: [describe(committed.refusal)],
+			});
+		case "moved":
+			releaseStage(sealed);
+			return settle(committed.sourceRetained ? "moved-source-retained" : "moved", committed.writer, {
+				sourceReceipt,
+				destinationReceipt: committed.receipt,
+				retained: committed.sourceRetained ? [source.path] : [],
+				diagnostics: committed.diagnostics,
+			});
+	}
+}

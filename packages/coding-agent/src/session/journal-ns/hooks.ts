@@ -29,6 +29,14 @@ export interface JournalNsHooks {
 	journalWrite?(fd: number, bytes: Uint8Array, offset: number, length: number, position: number): number;
 	/** After a read-only snapshot streamed its proof, before the version is checked again under the gate. */
 	afterSnapshotRead?(path: string): void;
+	/** After a retirement's `retire-pending` record is committed, before the name is unlinked. */
+	afterRetireIntent?(path: string): void;
+	/** After a retirement unlinked the name, before `retired` is committed. */
+	afterRetireUnlink?(path: string): void;
+	/** Before a retirement unlinks the name; a test throws (an errno error) to deny the unlink. */
+	retireUnlink?(path: string): void;
+	/** Before a link publication removes the stage's private link; a test throws to refuse the cleanup. */
+	stageLinkUnlink?(path: string): void;
 }
 
 let current: JournalNsHooks = {};

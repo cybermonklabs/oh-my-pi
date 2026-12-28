@@ -16,6 +16,7 @@ import {
 	initializeExistingDirectory,
 	isRefusal,
 	JournalNsUsageError,
+	moveOwnedNoReplace,
 	type NsRefusal,
 	type OfflineMigration,
 	prepareWriterBinding,
@@ -524,7 +525,7 @@ ns.tryWithGates([fam], gates => ns.replaceOwned(gates, writer, sealed, writer.re
 			}
 		});
 
-		it("an old descriptor after replace or handover cannot gain the successor's authority", async () => {
+		it("an old descriptor after replace, move or handover cannot gain the successor's authority", async () => {
 			const { file, sessionId, initial, family } = live("old.jsonl");
 			const first = await bound(file, sessionId);
 			const second = ok(handOverWriter(first));
@@ -545,6 +546,29 @@ ns.tryWithGates([fam], gates => ns.replaceOwned(gates, writer, sealed, writer.re
 			expect(appendOwned(first, bytes(message(5)))).toMatchObject({ kind: "changed" });
 			ok(appendOwned(second, bytes(message(6))));
 			expect(fs.readFileSync(file, "utf8")).toBe(successor + message(6));
+			// A move: the moved binding is revoked, and a raw descriptor of the source reaches only the retired file.
+			const sourceFd = fs.openSync(file, "r+");
+			const destination = path.join(scratch.domain("moved").dir, "old.jsonl");
+			const reservation = reserved(sessionId);
+			cleanups.push(() => reservation.release());
+			const settled = await moveOwnedNoReplace({
+				writer: second,
+				destination,
+				reservation,
+				drainAtSource: async () => {},
+			});
+			expect(settled.disposition).toBe("moved");
+			const third = settled.binding as WriterBinding;
+			cleanups.push(() => releaseWriter(third));
+			expect(second.state).toBe("revoked");
+			expect(third.generation).toBeGreaterThan(second.generation);
+			fs.writeSync(sourceFd, message(7), Buffer.byteLength(successor + message(6)));
+			fs.closeSync(sourceFd);
+			expect(appendOwned(second, bytes(message(8)))).toMatchObject({ kind: "changed" });
+			expect(appendOwned(first, bytes(message(8)))).toMatchObject({ kind: "changed" });
+			ok(appendOwned(third, bytes(message(9))));
+			expect(fs.readFileSync(destination, "utf8")).toBe(successor + message(6) + message(9));
+			expect(fs.existsSync(file)).toBe(false);
 		});
 
 		it("snapshot fences title and replace but not append", async () => {
