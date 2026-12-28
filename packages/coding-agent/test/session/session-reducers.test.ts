@@ -484,7 +484,9 @@ it("bounds snapshot validation across readers and rechecks changed bytes, valida
 		expect(read().credentialPins.get("provider")?.hash).toBe("prefix-pin");
 		expect(validations, "rebinding the same declaration must revalidate its state").toBe(1);
 	} finally {
-		limit = 10;
+		// A registration cannot be removed, so this reducer also validates the records of every test file run after
+		// this one in the process: a limit would refuse those of sessions with more messages.
+		limit = Number.MAX_SAFE_INTEGER;
 		witness.validate = validate;
 		registerSessionReducer(witness, options);
 	}
