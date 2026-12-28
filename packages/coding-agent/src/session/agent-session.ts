@@ -10432,7 +10432,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.agent.setAppendOnlyContext(undefined);
 		this.rawSseDebugBuffer.clear();
 		if (!options.keepTranscript) this.sessionManager.releaseRetainedEntries();
-		this.#maintenance.clearPrefixToolCalls();
+		this.#maintenance.clearConversationCaches();
 		// The newest request's arm holds a copy of the messages; the warmer let go of its own at dispose's cancel.
 		this.#lastRequestArm = undefined;
 	}
@@ -10571,7 +10571,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// newSession()).
 		this.#clearCheckpointRuntimeState();
 		this.#clearSessionScopedToolState();
-		this.#maintenance.clearPrefixToolCalls();
+		this.#maintenance.clearConversationCaches();
 
 		// Rotate provider-side session state so a provider that keeps conversation
 		// history server-side starts a brand-new exchange rather than resuming the
@@ -11734,7 +11734,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Compact the active session history. */
 	async compact(customInstructions?: string, options?: CompactOptions): Promise<CompactionResult> {
 		return this.#inLogContext(async () => {
-			await this.applyPendingPrompt("stored prompt compact");
+			// With no prompt to apply, the pass claims the session before this call returns, as handoff does.
+			if (this.#tools.hasPendingPromptApply) await this.applyPendingPrompt("stored prompt compact");
 			return this.#maintenance.compact(customInstructions, options);
 		});
 	}
@@ -18248,7 +18249,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			} finally {
 				// The manager drops the old entries before it writes the new journal, so release
 				// what the cache indexed from them even when that write fails.
-				this.#maintenance.clearPrefixToolCalls();
+				this.#maintenance.clearConversationCaches();
 				this.#bash.finishSessionTransition(bashTransition, sessionTransitioned);
 			}
 
@@ -18915,7 +18916,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	async handoff(customInstructions?: string, options?: SessionHandoffOptions): Promise<HandoffResult | undefined> {
 		return this.#inLogContext(async () => {
-			await this.applyPendingPrompt("stored prompt handoff");
+			// With no prompt to apply, the handoff claims the session before this call returns: a prompt sent
+			// next waits for its compaction instead of starting on the history the handoff replaces.
+			if (this.#tools.hasPendingPromptApply) await this.applyPendingPrompt("stored prompt handoff");
 			return this.#maintenance.handoff(customInstructions, options);
 		});
 	}
@@ -20667,7 +20670,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// The switch has committed: a rolled-back one must not write the target's journal.
 			this.#persistRebuiltEvalStateContext(this.agent.state.messages);
 			// Even a reload of the same file loaded new entries in place of the ones the cache indexed.
-			this.#maintenance.clearPrefixToolCalls();
+			this.#maintenance.clearConversationCaches();
 			if (switchingToDifferentSession || didReloadConversationChange) {
 				this.#clearSessionScopedToolState();
 			}
@@ -21040,7 +21043,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			} finally {
 				// Both manager calls replace the old entries before they write the new journal, so
 				// release what the cache indexed from them even when that write fails.
-				this.#maintenance.clearPrefixToolCalls();
+				this.#maintenance.clearConversationCaches();
 				this.#bash.finishSessionTransition(bashTransition, sessionTransitioned);
 			}
 			// As on a switch: the outgoing session's background jobs share this agent id, so their
@@ -21192,7 +21195,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			} finally {
 				// The manager replaces the old entries before it writes the new journal, so release
 				// what the cache indexed from them even when that write fails.
-				this.#maintenance.clearPrefixToolCalls();
+				this.#maintenance.clearConversationCaches();
 				this.#bash.finishSessionTransition(bashTransition, sessionTransitioned);
 			}
 			// As in {@link #branchIntoNewSession}: cancelled once the new session exists. Before the

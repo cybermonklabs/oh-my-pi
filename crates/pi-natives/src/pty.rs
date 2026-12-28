@@ -22,7 +22,7 @@ use napi::{
 use napi_derive::napi;
 use parking_lot::Mutex;
 use pi_shell::output_decode::OutputDecoder;
-use portable_pty::{CommandBuilder, ExitStatus, PtySize, native_pty_system};
+use portable_pty::{Child, CommandBuilder, ExitStatus, PtySize, SlavePty, native_pty_system};
 
 use crate::{
 	js::into_string,
@@ -92,6 +92,11 @@ pub struct PtyArgvStartOptions<'env> {
 	pub cols:        Option<u16>,
 	/// PTY row count.
 	pub rows:        Option<u16>,
+	/// Linux: start the executable at the nice value of tool processes, 19,
+	/// from its first instruction, so what it runs before any code of the
+	/// caller's (a shell's rc files) inherits it too; this process's threads
+	/// keep theirs. Ignored elsewhere.
+	pub tool_nice:   Option<bool>,
 }
 
 /// Result of a PTY command run.
@@ -113,11 +118,12 @@ enum PtyCommand {
 
 #[derive(Clone)]
 struct PtyRunConfig {
-	command: PtyCommand,
-	cwd:     Option<String>,
-	env:     Option<HashMap<String, String>>,
-	cols:    u16,
-	rows:    u16,
+	command:   PtyCommand,
+	cwd:       Option<String>,
+	env:       Option<HashMap<String, String>>,
+	cols:      u16,
+	rows:      u16,
+	tool_nice: bool,
 }
 
 enum ReaderEvent {
@@ -212,11 +218,12 @@ impl PtySession {
 	) -> Result<PromiseRaw<'env, PtyRunResult>> {
 		let dimensions = PtyDimensions::new(options.cols.unwrap_or(120), options.rows.unwrap_or(40));
 		let run_config = PtyRunConfig {
-			command: PtyCommand::Shell { command: options.command, shell: options.shell },
-			cwd:     options.cwd,
-			env:     options.env,
-			cols:    dimensions.cols,
-			rows:    dimensions.rows,
+			command:   PtyCommand::Shell { command: options.command, shell: options.shell },
+			cwd:       options.cwd,
+			env:       options.env,
+			cols:      dimensions.cols,
+			rows:      dimensions.rows,
+			tool_nice: false,
 		};
 		self.start_config(env, run_config, options.timeout_ms, options.signal, on_chunk, on_start)
 	}
@@ -235,11 +242,15 @@ impl PtySession {
 	) -> Result<PromiseRaw<'env, PtyRunResult>> {
 		let dimensions = PtyDimensions::new(options.cols.unwrap_or(120), options.rows.unwrap_or(40));
 		let run_config = PtyRunConfig {
-			command: PtyCommand::Argv { application: options.application, args: options.args },
-			cwd:     options.cwd,
-			env:     options.env,
-			cols:    dimensions.cols,
-			rows:    dimensions.rows,
+			command:   PtyCommand::Argv {
+				application: options.application,
+				args:        options.args,
+			},
+			cwd:       options.cwd,
+			env:       options.env,
+			cols:      dimensions.cols,
+			rows:      dimensions.rows,
+			tool_nice: options.tool_nice.unwrap_or(false),
 		};
 		self.start_config(env, run_config, options.timeout_ms, options.signal, on_chunk, on_start)
 	}
@@ -313,6 +324,40 @@ impl PtySession {
 			.send(message)
 			.map_err(|_| Error::from_reason("PTY session is no longer available"))
 	}
+}
+
+/// Spawn `cmd` on `slave`, then close this process's copy of the slave.
+///
+/// A tool command (`tool_nice`, Linux) is spawned from a thread of its own
+/// that first sets its own nice value to [`pi_builtins::TOOL_NICE`]: Linux
+/// keeps a nice value per thread, and a forked child starts with the value of
+/// the thread that forked it. The child so runs at 19 from its first
+/// instruction, before a shell's rc files, and no thread of this process
+/// changes but that one, which ends with the spawn. Where `pi-shell` spawns,
+/// its child sets the value before its exec; portable-pty gives no hook into
+/// its child before the exec. Nor can the spawn run on the calling thread: it
+/// belongs to the blocking pool, which runs later work of this process, and a
+/// thread cannot take its priority back without privilege.
+fn spawn_pty_child(
+	slave: Box<dyn SlavePty + Send>,
+	cmd: CommandBuilder,
+	tool_nice: bool,
+) -> anyhow::Result<Box<dyn Child + Send + Sync>> {
+	#[cfg(target_os = "linux")]
+	if tool_nice {
+		return std::thread::Builder::new()
+			.name("pty-tool-spawn".to_owned())
+			.spawn(move || {
+				// SAFETY: one raw system call on this thread, which only spawns.
+				unsafe { pi_builtins::lower_tool_priority() };
+				slave.spawn_command(cmd)
+			})?
+			.join()
+			.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+	}
+	#[cfg(not(target_os = "linux"))]
+	let _ = tool_nice;
+	slave.spawn_command(cmd)
 }
 
 fn run_pty_sync(
@@ -403,11 +448,8 @@ fn run_pty_sync(
 	ct.heartbeat()
 		.map_err(|err| Error::from_reason(format!("PTY setup cancelled before spawn: {err}")))?;
 
-	let mut child = pair
-		.slave
-		.spawn_command(cmd)
+	let mut child = spawn_pty_child(pair.slave, cmd, config.tool_nice)
 		.map_err(|err| Error::from_reason(format!("Failed to spawn PTY command: {err}")))?;
-	drop(pair.slave);
 	let child_process_id = child.process_id();
 	let child_pid = child_process_id.and_then(|value| i32::try_from(value).ok());
 	if let Some(callback) = on_start.as_ref() {

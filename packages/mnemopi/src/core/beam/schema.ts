@@ -314,19 +314,25 @@ export function initBeam(db: Database): void {
 			INSERT INTO fts_episodes(fts_episodes, rowid, content) VALUES ('delete', old.rowid, old.content);
 			INSERT INTO fts_episodes(rowid, content) VALUES (new.rowid, new.content);
 		END`,
-		"DROP TRIGGER IF EXISTS wm_ai",
-		`CREATE TRIGGER IF NOT EXISTS wm_ai AFTER INSERT ON working_memory BEGIN
-			INSERT INTO fts_working(id, content) VALUES (new.id, COALESCE(new.embed_text, new.content));
-		END`,
 		`CREATE TRIGGER IF NOT EXISTS wm_ad AFTER DELETE ON working_memory BEGIN
 			DELETE FROM fts_working WHERE id = old.id;
 		END`,
-		"DROP TRIGGER IF EXISTS wm_au",
-		`CREATE TRIGGER IF NOT EXISTS wm_au AFTER UPDATE OF content, embed_text ON working_memory BEGIN
+	]);
+	replaceTrigger(
+		db,
+		"wm_ai",
+		`CREATE TRIGGER wm_ai AFTER INSERT ON working_memory BEGIN
+			INSERT INTO fts_working(id, content) VALUES (new.id, COALESCE(new.embed_text, new.content));
+		END`,
+	);
+	replaceTrigger(
+		db,
+		"wm_au",
+		`CREATE TRIGGER wm_au AFTER UPDATE OF content, embed_text ON working_memory BEGIN
 			DELETE FROM fts_working WHERE id = old.id;
 			INSERT INTO fts_working(id, content) VALUES (new.id, COALESCE(new.embed_text, new.content));
 		END`,
-	]);
+	);
 
 	// One row per (episodic summary, entry of its comma-separated `summary_of`), so a memory finds
 	// its summaries through an index instead of a search inside every `summary_of`. Empty entries are
@@ -666,4 +672,43 @@ export function initBeam(db: Database): void {
 		"CREATE INDEX IF NOT EXISTS idx_triples_object ON triples(object)",
 		"CREATE INDEX IF NOT EXISTS idx_triples_valid_from ON triples(valid_from)",
 	]);
+}
+
+/**
+ * Installs trigger `name` from `sql` (`CREATE TRIGGER name ...`, without `IF NOT EXISTS`), replacing an
+ * older definition. SQLite stores that exact text, so a current trigger is only read: an unconditional
+ * `DROP TRIGGER` + `CREATE` takes the write lock on every open. A bank that the previous version made
+ * reads as current, since SQLite stores `CREATE TRIGGER IF NOT EXISTS` without the `IF NOT EXISTS`.
+ * An outdated trigger is replaced in one transaction that reads it again under the write lock: a peer
+ * that replaced it first leaves nothing to do, and a failure after the drop rolls back to the old
+ * trigger, so no memory goes unindexed. On its own it takes the lock with `BEGIN IMMEDIATE`; inside a
+ * caller's transaction it runs in a savepoint, so a failure there also leaves the old trigger, even if
+ * the caller catches the error and commits.
+ */
+function replaceTrigger(db: Database, name: string, sql: string): void {
+	const stored = (): string | undefined =>
+		db.query<{ sql: string }, [string]>("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?").get(name)
+			?.sql;
+	if (stored() === sql) return;
+	const nested = db.inTransaction;
+	db.run(nested ? "SAVEPOINT mnemopi_replace_trigger" : "BEGIN IMMEDIATE");
+	try {
+		const current = stored();
+		if (current !== sql) {
+			if (current !== undefined) db.run(`DROP TRIGGER ${name}`);
+			db.run(sql);
+		}
+		db.run(nested ? "RELEASE mnemopi_replace_trigger" : "COMMIT");
+	} catch (error) {
+		// Some errors (SQLITE_FULL, SQLITE_IOERR, ...) already rolled the whole transaction back.
+		if (db.inTransaction) {
+			if (nested) {
+				db.run("ROLLBACK TO mnemopi_replace_trigger");
+				db.run("RELEASE mnemopi_replace_trigger");
+			} else {
+				db.run("ROLLBACK");
+			}
+		}
+		throw error;
+	}
 }

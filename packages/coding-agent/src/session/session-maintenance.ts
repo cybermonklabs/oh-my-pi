@@ -11,6 +11,8 @@ import {
 	type StreamFn,
 	type ThinkingLevel,
 	Tokenizer,
+	type TokenizerOptions,
+	tokenizerCountingKey,
 } from "@oh-my-pi/pi-agent-core";
 import {
 	AGGRESSIVE_SHAKE_CONFIG,
@@ -41,6 +43,7 @@ import {
 	prepareCompaction,
 	promptBudgetTokens,
 	RESCUE_SHAKE_CONFIG,
+	remoteCompactionBindsReaders,
 	remoteCompactionPolicyModel,
 	remotePreserveReusable,
 	resolveBudgetReserveTokens,
@@ -829,9 +832,21 @@ export class SessionMaintenance {
 	 * rewrite, as every persisted prune makes, bumps that revision, and the next
 	 * pass's first miss indexes the prefix again. It holds one boundary's calls: a
 	 * new compaction, branch, or root replaces them, and
-	 * {@link clearPrefixToolCalls} drops them when the conversation ends.
+	 * {@link clearConversationCaches} drops them when the conversation ends.
 	 */
 	readonly #prefixToolCalls = new PrefixToolCallCache(() => this.#host.sessionManager.bodyRevision);
+	/**
+	 * The tokenizers {@link contextFitsModel} counts candidate models with when they count unlike the active
+	 * model's. A Tokenizer keeps its per-message counts, so each is kept from one fit check to the next: each model
+	 * call asks whether a rate limit has another route, which judges every fallback candidate's fit, and a new
+	 * Tokenizer per check counted the whole history again each time. They are kept per message array of the agent
+	 * they counted, so a new array (`replaceMessages`, whose dropped messages the agent's own tokenizer forgets)
+	 * lets go of all of them, as does {@link clearConversationCaches} (the agent empties its array in place for
+	 * another conversation), and per {@link Tokenizer.countingKey}, so a model whose counting inputs change gets
+	 * another. An owner's in-place rewrite of a message still recounts (`invalidateMessageCache` bumps the version
+	 * every Tokenizer reads).
+	 */
+	#candidateTokenizers = new WeakMap<readonly AgentMessage[], Map<string, Tokenizer>>();
 	readonly #host: SessionMaintenanceHost;
 	/**
 	 * Each summarization request a compaction sends, manual or automatic, goes out on the session's side stream, as
@@ -889,9 +904,12 @@ export class SessionMaintenance {
 			if (local.length !== methods.length && !local.includes("soft")) local.push("soft");
 			return { ...settings, methodOrder: local, remoteEnabled: false, remoteEndpoint: undefined };
 		}
+		// Only a compactor whose native payload binds its readers (the OpenAI Responses lanes) needs the routes: any
+		// other leaves a summary every route reads, and the route walk resolves the whole fallback chain.
 		if (
 			!model ||
 			!methods.includes("remote") ||
+			!remoteCompactionBindsReaders(model) ||
 			(this.#host.routeReaders?.() ?? []).every(reader => canReplayRemoteCompactionFrom(model, reader))
 		) {
 			return settings;
@@ -919,6 +937,26 @@ export class SessionMaintenance {
 
 	get #tokenizer() {
 		return this.#host.agent.tokenizer;
+	}
+
+	/** The tokenizer that counts `model`'s requests with `options`, of `countingKey`, over `history`. */
+	#candidateTokenizer(
+		countingKey: string,
+		model: Model,
+		options: TokenizerOptions,
+		history: readonly AgentMessage[],
+	): Tokenizer {
+		let byKey = this.#candidateTokenizers.get(history);
+		if (!byKey) {
+			byKey = new Map();
+			this.#candidateTokenizers.set(history, byKey);
+		}
+		let tokenizer = byKey.get(countingKey);
+		if (!tokenizer) {
+			tokenizer = new Tokenizer(model, options);
+			byKey.set(countingKey, tokenizer);
+		}
+		return tokenizer;
 	}
 
 	/** Frame budget, blob resolution, reading model and journal that rebuild a branch's context as the live session
@@ -977,15 +1015,17 @@ export class SessionMaintenance {
 
 	/**
 	 * Drops the tool calls cached from the outgoing conversation's summarized-away
-	 * history. The session calls this when another conversation replaces it
-	 * (`/new`, `/clear`, a resume or reload, a branch), as soon as the old entries
-	 * are gone even when the new journal then fails to save, and when it releases
-	 * its memory on dispose, so the cache keeps none of the entries it let go of.
-	 * After `/clear` the passes read only the entries after its boundary, so they
-	 * cannot index the cleared history again.
+	 * history, and the candidate tokenizers that counted it ({@link #candidateTokenizers}:
+	 * `/clear` and `/new` empty the agent's message array in place). The session calls
+	 * this when another conversation replaces it (`/new`, `/clear`, a resume or reload,
+	 * a branch), as soon as the old entries are gone even when the new journal then
+	 * fails to save, and when it releases its memory on dispose, so the caches keep
+	 * none of the entries they let go of. After `/clear` the passes read only the
+	 * entries after its boundary, so they cannot index the cleared history again.
 	 */
-	clearPrefixToolCalls(): void {
+	clearConversationCaches(): void {
 		this.#prefixToolCalls.clear();
+		this.#candidateTokenizers = new WeakMap();
 	}
 
 	/** Whether compaction or a manual handoff is active. */
@@ -4960,9 +5000,13 @@ export class SessionMaintenance {
 			nativeHistoryReplay: openAIResponsesReplaysNativeHistory(model, this.#host.providerSessionState),
 			imagePlaceholder: this.#host.agent.imagePlaceholderFor(model),
 		};
-		const tokenizer = this.#tokenizer.countsAlike(model, tokenizerOptions)
-			? this.#tokenizer
-			: new Tokenizer(model, tokenizerOptions);
+		const countingKey = tokenizerCountingKey(model, tokenizerOptions);
+		// A history rebuilt for another compaction boundary below holds copies, each counted once while it lives,
+		// and the messages it keeps, whose counts the candidate's tokenizer shares with the live history.
+		const tokenizer =
+			countingKey === this.#tokenizer.countingKey
+				? this.#tokenizer
+				: this.#candidateTokenizer(countingKey, model, tokenizerOptions, messages);
 		if (!this.#host.sessionManager.isHistoryLoaded()) {
 			this.#host.sessionManager.readReducer(modelContextReducer, { model });
 		}

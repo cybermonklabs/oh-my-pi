@@ -238,7 +238,7 @@ async function runDirenv(
 		allowAbort: true,
 		allowNonZero: true,
 		stderr: "full",
-		// A tool process: direnv, and the `.envrc` shell it runs, get OOM adjustment 1000.
+		// A tool process: direnv, and the `.envrc` shell it runs, get OOM adjustment 1000 and nice value 19.
 		toolOomScore: true,
 	});
 	return { exitCode, stdout, stderr };

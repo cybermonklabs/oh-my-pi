@@ -123,16 +123,22 @@ export async function runInteractiveBashPty(
 					tui.requestRender();
 				};
 				// `start` runs `shell -lc command`, or the flag cmd or PowerShell takes. Any
-				// other shell gets its `-lc` here, with a command that on Linux first sets the
-				// shell's `oom_score_adj` to 1000, which what it starts inherits (a tool process).
-				// The login files run before it, and processes they start keep this process's value.
+				// other shell is a tool process: its spawn starts it at nice 19 (`toolNice`),
+				// before the login files, and it gets its `-lc` here, with a command that on
+				// Linux first sets the shell's `oom_score_adj` to 1000. What the shell starts
+				// inherits both. The PTY spawn has no hook before the exec for that
+				// per-process value, so the login files run before it, and processes they
+				// start keep this process's OOM adjustment.
 				let started: Promise<PtyRunResult>;
 				if (isCmdShell(resolvedShell) || isPowerShell(resolvedShell)) {
 					started = session.start({ ...run, command: options.command, shell: resolvedShell }, onChunk);
 				} else {
 					const shellName = resolvedShell.replace(/\\/g, "/").split("/").pop()?.toLowerCase() ?? "";
 					const command = toolShellScript(options.command, shellName.includes("fish") ? "fish" : "posix");
-					started = session.startArgv({ ...run, application: resolvedShell, args: ["-lc", command] }, onChunk);
+					started = session.startArgv(
+						{ ...run, application: resolvedShell, args: ["-lc", command], toolNice: true },
+						onChunk,
+					);
 				}
 				void started.then(finalize).catch(error => {
 					sink.push(`PTY error: ${error instanceof Error ? error.message : String(error)}\n`);
