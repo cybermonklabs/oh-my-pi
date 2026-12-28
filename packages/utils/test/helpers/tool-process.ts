@@ -6,10 +6,54 @@
  * of this build runs (a bash tool command) starts at 1000 already, so a child that reads 1000 shows that its spawn
  * set it only where its host holds less. The host is a `bun test` process of its own for the one test
  * ({@link belowToolScore}): the value of the test runner itself never changes.
+ *
+ * The same holds for their nice value, 19, except that a process cannot lower its nice value back without
+ * privilege: the tests of it skip where this process runs at 19 already ({@link BELOW_TOOL_NICE}).
  */
 import { expect } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import { TOOL_NICE } from "@oh-my-pi/pi-utils/oom-score";
 
 const SCORE = "/proc/self/oom_score_adj";
+
+/**
+ * Whether this process runs below the nice value of tool processes (Linux). Not in a test that a tool process of
+ * this build runs (a bash tool command): it starts at {@link TOOL_NICE} already, a child reading that value would not
+ * show that its own spawn set it, and the value cannot go back down. The tests of the nice value skip there.
+ */
+export const BELOW_TOOL_NICE = process.platform === "linux" && os.getPriority() < TOOL_NICE;
+
+/**
+ * A `sh -c` script printing the nice value of the shell, then that of a child it starts: field 19 of each one's
+ * `/proc/self/stat` (their names, `sh` and `cut`, hold no space).
+ */
+export const SHELL_AND_CHILD_NICE =
+	"read -r stat < /proc/self/stat; set -- $stat; shift 18; printf '%s\\n' \"$1\"; /usr/bin/cut -d' ' -f19 /proc/self/stat";
+
+/**
+ * The nice value of each thread of process `pid` (Linux), this one by default: field 19 of its `stat`, counted
+ * after the name, which closes at the last `)`. A thread that ended while it was read is left out.
+ */
+export function threadNices(pid: number | "self" = "self"): number[] {
+	const nices: number[] = [];
+	for (const task of fs.readdirSync(`/proc/${pid}/task`)) {
+		let stat: string;
+		try {
+			stat = fs.readFileSync(`/proc/${pid}/task/${task}/stat`, "utf8");
+		} catch {
+			continue;
+		}
+		const afterName = stat
+			.slice(stat.lastIndexOf(")") + 1)
+			.trim()
+			.split(" ");
+		// Field 3 is the first after the name.
+		nices.push(Number(afterName[19 - 3]));
+	}
+	if (nices.length === 0) throw new Error(`no thread of process ${pid} was read`);
+	return nices;
+}
 
 /** Set in the test process {@link belowToolScore} starts: the name of the test it runs there. */
 const ALONE = "OMP_TEST_BELOW_TOOL_SCORE";

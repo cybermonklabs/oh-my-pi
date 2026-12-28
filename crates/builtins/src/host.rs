@@ -2804,7 +2804,8 @@ pub(crate) enum ToolEnv {
 /// on Linux: 1000, the kernel's maximum, so the kernel kills it, and what it
 /// starts, before the host when it picks one process to kill for lack of
 /// memory; a cgroup killed as a whole (`memory.oom.group=1`) takes the host
-/// too. Elsewhere `command` is left as it is.
+/// too. It gets the nice value of tool processes too, [`TOOL_NICE`], which
+/// what it starts inherits. Elsewhere `command` is left as it is.
 ///
 /// Call it once the program, its arguments, its `argv[0]` (`arg0`, else the
 /// program) and its environment (`env`) are final: the child execs exactly
@@ -2923,16 +2924,21 @@ impl ToolExec {
 		Some(Self { files, _strings: strings, argv, envp })
 	}
 
-	/// Sets the OOM adjustment, then execs each file in turn; returns the
-	/// error of the exec as `execvp` reports it: the first that is not a
-	/// miss, else `EACCES` if a file was refused, else the last miss.
+	/// Sets the OOM adjustment and the nice value, then execs each file in
+	/// turn; returns the error of the exec as `execvp` reports it: the first
+	/// that is not a miss, else `EACCES` if a file was refused, else the last
+	/// miss.
 	///
 	/// # Safety
 	///
-	/// Only in a forked child before it execs ([`prefer_oom_kill`]).
+	/// Only in a forked child before it execs ([`prefer_oom_kill`],
+	/// [`lower_tool_priority`]).
 	unsafe fn run(&self) -> io::Error {
 		// SAFETY: the caller's contract.
-		unsafe { prefer_oom_kill() };
+		unsafe {
+			prefer_oom_kill();
+			lower_tool_priority();
+		}
 		let mut refused = false;
 		let mut last = libc::ENOENT;
 		for file in &self.files {
@@ -2956,7 +2962,7 @@ impl ToolExec {
 /// process to kill for lack of memory. Best effort: a refused write leaves
 /// the value as it was. Makes only raw system calls: no allocation, no
 /// lock, no cancellation point, so a vfork child sharing the host's memory
-/// may call it too.
+/// may call it too; and it leaves `errno` as it was (`keeping_errno`).
 ///
 /// # Safety
 ///
@@ -2968,17 +2974,69 @@ pub unsafe fn prefer_oom_kill() {
 	const VALUE: &[u8] = b"1000";
 	// SAFETY: a static C path and buffer; the fd is checked and closed.
 	unsafe {
-		let fd = libc::syscall(
-			libc::SYS_openat,
-			libc::AT_FDCWD,
-			c"/proc/self/oom_score_adj".as_ptr(),
-			libc::O_WRONLY | libc::O_CLOEXEC,
-		);
-		if fd >= 0 {
-			libc::syscall(libc::SYS_write, fd, VALUE.as_ptr(), VALUE.len());
-			libc::syscall(libc::SYS_close, fd);
-		}
+		keeping_errno(|| {
+			let fd = libc::syscall(
+				libc::SYS_openat,
+				libc::AT_FDCWD,
+				c"/proc/self/oom_score_adj".as_ptr(),
+				libc::O_WRONLY | libc::O_CLOEXEC,
+			);
+			if fd >= 0 {
+				libc::syscall(libc::SYS_write, fd, VALUE.as_ptr(), VALUE.len());
+				libc::syscall(libc::SYS_close, fd);
+			}
+		});
 	}
+}
+
+/// The nice value of tool processes on Linux: 19, the kernel's lowest
+/// priority. Where a tool's threads and the host's want the same CPU, the
+/// host's run first; the tool still gets every CPU the host leaves. Like
+/// the OOM adjustment, a constant.
+#[cfg(target_os = "linux")]
+pub const TOOL_NICE: libc::c_int = 19;
+
+/// Set the nice value of the calling thread to [`TOOL_NICE`]; what it
+/// starts, and the program it execs, inherit it. Best effort: a refused
+/// call (a syscall filter, a security module; a rise needs no privilege)
+/// leaves the value as it was. One raw system call: no allocation, no
+/// lock, no cancellation point, so a vfork child sharing the host's memory
+/// may call it too; and it leaves `errno` as it was (`keeping_errno`).
+///
+/// # Safety
+///
+/// Only in a child before it execs. With `who` 0 the kernel changes the
+/// calling thread alone, which in the host is one of the host's own
+/// threads: it would run behind the tools, and the threads it starts after.
+#[cfg(target_os = "linux")]
+pub unsafe fn lower_tool_priority() {
+	// SAFETY: integer arguments only; a refusal changes nothing.
+	unsafe {
+		keeping_errno(|| {
+			libc::syscall(libc::SYS_setpriority, libc::PRIO_PROCESS, 0, TOOL_NICE);
+		});
+	}
+}
+
+/// Run `calls`, then put the calling thread's `errno` back as it was. libc's
+/// `syscall` writes `errno` when a call fails, and a vfork child has the
+/// memory and the thread-local storage of the thread that cloned it: the
+/// failure of a best-effort call there would land in that thread's `errno`,
+/// which reads it as its own. Two plain memory accesses: no allocation, no
+/// lock.
+///
+/// # Safety
+///
+/// As `calls`.
+#[cfg(target_os = "linux")]
+unsafe fn keeping_errno(calls: impl FnOnce()) {
+	// SAFETY: libc's errno location of the calling thread, always valid.
+	let errno = unsafe { libc::__errno_location() };
+	// SAFETY: as above.
+	let saved = unsafe { *errno };
+	calls();
+	// SAFETY: as above.
+	unsafe { *errno = saved };
 }
 
 /// Set in the process [`alone`] starts.
@@ -3150,13 +3208,51 @@ fn lowered_score(score: &std::path::Path) -> Result<String, String> {
 	Ok(baseline)
 }
 
+/// This thread's nice value; `None`, saying test `name` skips, where it is
+/// [`TOOL_NICE`] already: a test that a tool process of this build runs (a
+/// bash tool command) starts there, a child reading [`TOOL_NICE`] would not
+/// show that its own spawn set it, and the value cannot go back down
+/// without privilege.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn below_tool_nice(name: &str) -> Option<libc::c_int> {
+	// SAFETY: no pointers.
+	let nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+	if nice == TOOL_NICE {
+		eprintln!(
+			"skipping {name}: this process runs at nice {nice} already, so a child reading {nice} \
+			 would not show that its spawn set it"
+		);
+		return None;
+	}
+	Some(nice)
+}
+
+/// The nice value of each thread of this process: field 19 of its `stat`,
+/// counted after the name, which closes at the last `)`. A thread that
+/// ended while it was read is left out.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn thread_nices() -> Vec<libc::c_int> {
+	let mut nices = Vec::new();
+	for task in std::fs::read_dir("/proc/self/task").unwrap() {
+		let Ok(stat) = std::fs::read_to_string(task.unwrap().path().join("stat")) else {
+			continue;
+		};
+		let after_name = &stat[stat.rfind(')').unwrap() + 1..];
+		// Field 3 is the first after the name.
+		let nice = after_name.split_whitespace().nth(19 - 3).unwrap();
+		nices.push(nice.parse().unwrap());
+	}
+	assert!(!nices.is_empty(), "no thread of this process was read");
+	nices
+}
+
 impl ChildEnv {
 	/// Builds a `Command` for `program` with the shell's working directory and
 	/// environment, stderr piped, and (unix) in a new session with no
 	/// controlling terminal, so a `/dev/tty` open fails instead of prompting.
 	/// Spawn it through [`tool_process`] (`ToolEnv::Cleared`) once its
 	/// arguments and environment are final, so the program gets the OOM
-	/// adjustment of tool processes on Linux.
+	/// adjustment and the nice value of tool processes on Linux.
 	///
 	/// Stdin and stdout are left untouched for the caller to wire; they default
 	/// to inherited, so a caller that leaves them alone MUST redirect them.
@@ -4720,6 +4816,118 @@ mod testing {
 		assert_eq!(std::fs::read_to_string(score).unwrap(), before);
 		assert!(output.status.success(), "{output:?}");
 		assert_eq!(output.stdout, b"1000\n1000\n");
+	}
+
+	/// Failure mode: a program a builtin starts, its child included, runs at
+	/// Oh My Pi's nice value, so its threads take CPU from Oh My Pi's own and
+	/// stall them; or the spawn lowers the priority of one of Oh My Pi's own
+	/// threads.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn child_env_sets_nice_without_changing_the_host() {
+		let Some(before) = super::below_tool_nice("child_env_sets_nice_without_changing_the_host") else {
+			return;
+		};
+		let (host, _) = Host::for_test("nice", "", "/");
+		let mut command = host.child_env().command("/bin/sh").unwrap();
+		command.args([
+			"-c",
+			"read -r stat < /proc/self/stat; set -- $stat; printf '%s\\n' \"${19}\"; \
+			 /usr/bin/cut -d' ' -f19 /proc/self/stat; :",
+		]);
+		let output = tool_output(&mut command).unwrap();
+		assert!(output.status.success(), "{output:?}");
+		assert_eq!(String::from_utf8_lossy(&output.stdout), "19\n19\n");
+		let nices = super::thread_nices();
+		assert!(nices.iter().all(|&nice| nice == before), "host threads' nice {nices:?}, was {before}");
+	}
+
+	/// Puts a seccomp filter on the calling thread, and on it alone (and on
+	/// the children it clones), that answers each call of `refusals` with
+	/// its errno and lets every other call through.
+	#[cfg(target_os = "linux")]
+	fn refuse_on_this_thread(refusals: &[(libc::c_long, libc::c_int)]) {
+		let statement =
+			|code: u32, k: u32| libc::sock_filter { code: u16::try_from(code).unwrap(), jt: 0, jf: 0, k };
+		let number = u32::try_from(std::mem::offset_of!(libc::seccomp_data, nr)).unwrap();
+		let mut program = vec![statement(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, number)];
+		for &(call, errno) in refusals {
+			// Equal: on to the answer; anything else: over it.
+			let equal = statement(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, u32::try_from(call).unwrap());
+			program.push(libc::sock_filter { jf: 1, ..equal });
+			let answer = libc::SECCOMP_RET_ERRNO | u32::try_from(errno).unwrap();
+			program.push(statement(libc::BPF_RET | libc::BPF_K, answer));
+		}
+		program.push(statement(libc::BPF_RET | libc::BPF_K, libc::SECCOMP_RET_ALLOW));
+		let filter =
+			libc::sock_fprog { len: u16::try_from(program.len()).unwrap(), filter: program.as_mut_ptr() };
+		let (on, none): (libc::c_ulong, libc::c_ulong) = (1, 0);
+		let mode = libc::c_ulong::from(libc::SECCOMP_MODE_FILTER);
+		// SAFETY: `prctl` reads these as `unsigned long`, and the kernel copies
+		// the program, which outlives the call.
+		unsafe {
+			let quiet = libc::prctl(libc::PR_SET_NO_NEW_PRIVS, on, none, none, none);
+			assert_eq!(quiet, 0, "{}", io::Error::last_os_error());
+			let filtered = libc::prctl(libc::PR_SET_SECCOMP, mode, &raw const filter, none, none);
+			assert_eq!(filtered, 0, "{}", io::Error::last_os_error());
+		}
+	}
+
+	/// Failure mode: a vfork child, which has the memory and the
+	/// thread-local `errno` of the thread that cloned it (pi-shell's spawn
+	/// child), sets its OOM adjustment and nice value where a syscall filter
+	/// refuses the calls, and a refusal's errno lands in that thread's
+	/// `errno`, which reads it as its own.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn refused_tool_values_leave_the_errno_of_the_thread_that_vforked() {
+		/// The child: both values, then a mark through the shared memory.
+		extern "C" fn child(ran: *mut libc::c_void) -> libc::c_int {
+			// SAFETY: a vfork child of the thread below, which blocked every
+			// signal; `ran` is that thread's `u32`, shared by `CLONE_VM`.
+			unsafe {
+				super::prefer_oom_kill();
+				super::lower_tool_priority();
+				*ran.cast::<u32>() = 1;
+				libc::syscall(libc::SYS_exit, 0);
+			}
+			0
+		}
+
+		// The filter is the new thread's alone: the rest of the test binary
+		// keeps its calls.
+		std::thread::spawn(|| {
+			refuse_on_this_thread(&[(libc::SYS_openat, libc::EACCES), (libc::SYS_setpriority, libc::EPERM)]);
+			// SAFETY: integer arguments; the filter refuses the call.
+			let refused =
+				unsafe { libc::syscall(libc::SYS_setpriority, libc::PRIO_PROCESS, 0, super::TOOL_NICE) };
+			let filtered = (refused, io::Error::last_os_error().raw_os_error());
+			assert_eq!(filtered, (-1, Some(libc::EPERM)), "the filter refuses setpriority");
+			let mut stack = vec![0u128; 4096];
+			let mut ran = 0u32;
+			let flags = libc::CLONE_VM | libc::CLONE_VFORK | libc::SIGCHLD;
+			let blocked = super::block_every_signal();
+			// SAFETY: libc's errno location of this thread, always valid.
+			let errno = unsafe { libc::__errno_location() };
+			// SAFETY: as above.
+			unsafe { *errno = libc::EINTR };
+			// SAFETY: the child runs on the top of `stack`, writes only `ran`
+			// and exits; `CLONE_VFORK` suspends this thread until it has.
+			let pid = unsafe {
+				libc::clone(child, stack.as_mut_ptr_range().end.cast(), flags, (&raw mut ran).cast())
+			};
+			// SAFETY: as above.
+			let after = unsafe { *errno };
+			assert!(pid > 0, "clone: {}", io::Error::from_raw_os_error(after));
+			// SAFETY: this thread's child; a null status discards it.
+			while unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) } < 0
+				&& io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+			{}
+			super::restore_signal_mask(blocked);
+			assert_eq!((ran, after), (1, libc::EINTR), "the child ran; this thread's errno");
+		})
+		.join()
+		.unwrap();
 	}
 
 	/// Failure mode: a tool program that cannot start (a script whose `#!`

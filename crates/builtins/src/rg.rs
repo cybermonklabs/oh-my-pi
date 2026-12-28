@@ -1417,7 +1417,7 @@ struct Decompressor {
 
 impl Decompressor {
 	/// Spawns `command` with piped output and, when `piped_stdin`, a piped stdin to feed.
-	/// On Linux the decompressor gets the OOM adjustment of tool processes.
+	/// On Linux the decompressor gets the OOM adjustment and the nice value of tool processes.
 	fn spawn(mut command: std::process::Command, piped_stdin: bool) -> io::Result<Self> {
 		crate::host::tool_process(&mut command, None, crate::host::ToolEnv::Inherited);
 		let mut command = tokio::process::Command::from(command);
