@@ -281,12 +281,20 @@ function subagentRefs(): AgentRef[] {
 		.filter(ref => ref.kind === "sub");
 }
 
+/**
+ * The extension files each observed subagent session loaded, by file name, one entry a session in the order they were
+ * observed. A factory that throws in a session leaves its extension out of that session's list.
+ */
+const subagentExtensions: string[][] = [];
+
 /** Observes each live subagent session not yet observed; kept out of the callers' frames. */
 function observeLiveSessions(): void {
 	for (const ref of subagentRefs()) {
 		if (!ref.session || seen.has(ref.session)) continue;
 		seen.add(ref.session);
 		observed.push(new WeakRef(ref.session));
+		const runner = (ref.session as unknown as AgentSession).extensionRunner;
+		subagentExtensions.push((runner?.getExtensionPaths() ?? []).map(file => path.basename(file)));
 	}
 }
 
@@ -618,5 +626,5 @@ await session.dispose();
 authStorage.close();
 
 process.stdout.write(
-	`${JSON.stringify({ batches, idleTtlMs, spawns, scenario, isolated, dirtyBytes, discovery, warmIntervalMs, reviveCycles: REVIVE_CYCLES, rootExtensions, readings, finalMarkers })}\n`,
+	`${JSON.stringify({ batches, idleTtlMs, spawns, scenario, isolated, dirtyBytes, discovery, warmIntervalMs, reviveCycles: REVIVE_CYCLES, rootExtensions, subagentExtensions, readings, finalMarkers })}\n`,
 );

@@ -822,12 +822,25 @@ describe.skipIf(!runsRows("extensions"))("extension modules of finished subagent
 				readings.map(reading => reading.unparked),
 				report,
 			).toEqual(readings.map(() => 0));
-			// The root loaded each extension the row put in the agent dir: one that failed to load measures nothing.
-			const { rootExtensions } = JSON.parse(output) as { rootExtensions: { loaded: string[]; failed: string[] } };
-			expect(rootExtensions, report).toEqual({
-				loaded: expect.arrayContaining([MARKER_FILE, ...EXTRA_EXTENSIONS.map(file => path.basename(file))]),
-				failed: [],
-			});
+			// The root loaded each extension the row put in the agent dir, and so did every subagent's session, each
+			// isolated one in its own checkout: one whose factory threw there measures nothing of it.
+			const named = [MARKER_FILE, ...EXTRA_EXTENSIONS.map(file => path.basename(file))];
+			const { rootExtensions, subagentExtensions } = JSON.parse(output) as {
+				rootExtensions: { loaded: string[]; failed: string[] };
+				subagentExtensions: string[][];
+			};
+			expect(rootExtensions, report).toEqual({ loaded: expect.arrayContaining(named), failed: [] });
+			if (subagentExtensions.length < total) {
+				throw new Error(
+					`UNKNOWN: the probe saw ${subagentExtensions.length} of ${total} subagent sessions\n${report}`,
+				);
+			}
+			expect(
+				subagentExtensions.flatMap((loaded, index) =>
+					named.filter(name => !loaded.includes(name)).map(name => `subagent session ${index}: no ${name}`),
+				),
+				report,
+			).toEqual([]);
 			// The instruments see the extension: the root loaded it, every subagent's session bound it, each isolated
 			// one in its own checkout, and the heap snapshot finds the markers the WeakRefs reach.
 			const markers = readings.map(reading => reading.marker);
