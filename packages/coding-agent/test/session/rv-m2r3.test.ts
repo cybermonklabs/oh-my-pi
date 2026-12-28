@@ -286,8 +286,10 @@ it.skipIf(!MY)(
 			let lockedRow = false;
 			let third: Promise<string> | undefined;
 			let thirdWaited = false;
-			// The delete's lock of the session rows (on MySQL and MariaDB with the primary key forced).
-			const sessionLock = new RegExp(`^SELECT path FROM ${db.table}(?: FORCE INDEX \\(PRIMARY\\))? WHERE path IN`);
+			// The delete's lock of the session rows (on MySQL and MariaDB with the primary key forced and `mtime_ms` read).
+			const sessionLock = new RegExp(
+				`^SELECT path(?:, mtime_ms)? FROM ${db.table}(?: FORCE INDEX \\(PRIMARY\\))? WHERE path IN`,
+			);
 			del.t.before(
 				q => {
 					if (new RegExp(`^SELECT path, session_id FROM \\S*${ids}\\b.*FOR UPDATE`).test(q)) lockedRow = true;
