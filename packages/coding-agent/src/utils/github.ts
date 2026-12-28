@@ -1,6 +1,6 @@
 import { $which, isRecord } from "@oh-my-pi/pi-utils";
 import { ToolError } from "../tools/tool-errors";
-import { FORGE_NON_INTERACTIVE_ENV, type ForgeCliResult, type ForgeCliSpec, runForgeCli } from "./forge-cli";
+import { type ForgeCliResult, type ForgeCliSpec, runForgeCli } from "./forge-cli";
 
 /** Options shaping `gh` failure messages and output handling. */
 export interface GhCommandOptions {
@@ -8,6 +8,8 @@ export interface GhCommandOptions {
 	repoProvided?: boolean;
 	/** Trim captured output (default true). */
 	trimOutput?: boolean;
+	/** Variables for this call only, over the process environment. */
+	env?: Record<string, string>;
 }
 
 /** Deadline for `gh` subprocesses spawned by the coding agent. */
@@ -17,7 +19,7 @@ const GH_SPEC: ForgeCliSpec = {
 	bin: "gh",
 	displayName: "GitHub CLI",
 	installMessage: "GitHub CLI (gh) is not installed. Install it from https://cli.github.com/.",
-	env: { ...FORGE_NON_INTERACTIVE_ENV, GH_PROMPT_DISABLED: "1" },
+	env: { GH_PROMPT_DISABLED: "1" },
 	timeoutMs: GH_COMMAND_TIMEOUT_MS,
 };
 
@@ -95,7 +97,7 @@ export const github = {
 
 	/** Run a raw `gh` CLI command. Does not throw on non-zero exit. */
 	run(cwd: string, args: string[], signal?: AbortSignal, options?: GhCommandOptions): Promise<ForgeCliResult> {
-		return runForgeCli(GH_SPEC, cwd, args, signal, options?.trimOutput !== false);
+		return runForgeCli(GH_SPEC, cwd, args, signal, options?.trimOutput !== false, options?.env);
 	},
 
 	/** Run `gh` and parse stdout as JSON. Throws on non-zero exit or invalid JSON. */

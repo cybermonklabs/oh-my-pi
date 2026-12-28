@@ -18,6 +18,7 @@ import {
 import { github } from "@oh-my-pi/pi-coding-agent/utils/github";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { $ } from "bun";
+import { prRevisionAnswer } from "../helpers/gh-pr-revision";
 import { toolSession } from "../helpers/ucodingagen7";
 
 const REPO = "owner/example";
@@ -92,18 +93,19 @@ afterEach(async () => {
 });
 
 describe("bash git push cache invalidation", () => {
-	it("drops the pushed repo's PR rows for every credential so the next diff read fetches the new head", async () => {
+	it("drops the pushed repo's PR views for every credential, and the next diff read shows the pushed head", async () => {
 		const text = vi.spyOn(github, "text").mockResolvedValue("diff --git a/old.ts b/old.ts\n");
-		vi.spyOn(github, "json").mockResolvedValue({
-			baseRefOid: "base-sha",
-			headRefOid: "head-sha",
-		} as never);
+		let head = "head-sha";
+		vi.spyOn(github, "json").mockImplementation(
+			async (_cwd, args) => prRevisionAnswer(args, "base-sha", head) as never,
+		);
 		await getOrFetchPrDiff({ cwd, repo: REPO, number: 7 });
 		seed(REPO, "other-credential");
 		putCached({ repo: REPO, kind: "issue", number: 7, includeComments: false, payload: {}, rendered: "issue" });
 		text.mockResolvedValue("diff --git a/added.ts b/added.ts\n");
 
 		await run("git push origin main 2>&1");
+		head = "pushed-sha";
 
 		expect(cached(REPO)).toBeUndefined();
 		expect(getCached(REPO, "pr", 7, false, "other-credential")).toBeNull();

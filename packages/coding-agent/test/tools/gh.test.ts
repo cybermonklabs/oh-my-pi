@@ -331,6 +331,21 @@ describe("getOrFetchPrDiff diff-too-large fallback", () => {
 		expect(argsOf(jsonSpy)).toContain("/repos/owner/repo/pulls/82");
 	});
 
+	it("rejects instead of passing off a partial diff when GitHub reports no file count", async () => {
+		mockHttp406();
+		// Without a count the cap check cannot run, and the files endpoint stops at its cap without an error.
+		const page = [
+			{ filename: "src/first.ts", status: "added", additions: 1, deletions: 0, patch: "@@ -0,0 +1 @@\n+a" },
+		];
+		const jsonSpy = vi
+			.spyOn(github, "json")
+			.mockResolvedValueOnce({} as never)
+			.mockResolvedValueOnce(page as never);
+
+		await expect(fetchDiff(83)).rejects.toThrow("did not report how many files");
+		expect(jsonSpy.mock.calls).toHaveLength(1);
+	});
+
 	it("propagates non-406 errors without hitting the files endpoint", async () => {
 		vi.spyOn(github, "text").mockRejectedValue(new Error("authentication required"));
 		const jsonSpy = vi.spyOn(github, "json");

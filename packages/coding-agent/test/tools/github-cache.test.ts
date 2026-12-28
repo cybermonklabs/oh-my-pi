@@ -27,6 +27,7 @@ import {
 import { ToolAbortError, throwIfAborted } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { github } from "@oh-my-pi/pi-coding-agent/utils/github";
 import { removeWithRetries, untilAborted } from "@oh-my-pi/pi-utils";
+import { prRevisionAnswer } from "../helpers/gh-pr-revision";
 
 const TEST_REPO = "owner/example";
 const TEST_AUTH_KEY = "test-auth";
@@ -100,6 +101,16 @@ const LEGACY_COLUMNS = `number INTEGER NOT NULL, include_comments INTEGER NOT NU
 	payload TEXT NOT NULL, rendered TEXT NOT NULL, source_url TEXT,
 	PRIMARY KEY (auth_key, repo, kind, number, include_comments)`;
 
+/** The schema version committed to the cache file, read over a connection of its own. */
+function userVersion(): number | undefined {
+	const db = new Database(process.env.OMP_GITHUB_CACHE_DB!, { readonly: true });
+	try {
+		return db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version;
+	} finally {
+		db.close();
+	}
+}
+
 describe("github-cache db layer", () => {
 	it("overwrites a row instead of creating duplicates, and keys rows by auth identity", () => {
 		put(issueKey(7), { rendered: "rendered-v1", fetchedAt: 1000 });
@@ -167,6 +178,57 @@ describe("github-cache db layer", () => {
 		expect(getCachedGeneration(TEST_REPO, "pr-diff", 321, false, 12345, TEST_AUTH_KEY)?.rendered).toBe(
 			"pinned-pr-diff",
 		);
+	});
+
+	it("keeps the schema version and the live rows of a newer omp", () => {
+		legacyDb(`
+			CREATE TABLE github_view_cache (
+				auth_key TEXT NOT NULL, repo TEXT NOT NULL,
+				kind TEXT NOT NULL CHECK (kind IN ('issue','pr','pr-diff','mr','mr-diff','gl-issue')),
+				${LEGACY_COLUMNS}
+			);
+			ALTER TABLE github_view_cache ADD COLUMN revision TEXT;
+			INSERT INTO github_view_cache VALUES (
+				'test-auth', 'owner/example', 'pr-diff', 321, 0, 12345, '{"files":[]}', 'newer-pr-diff', NULL, 'rev'
+			);
+			PRAGMA user_version = 7;
+		`);
+		expect(getCached(TEST_REPO, "pr-diff", 321, false, TEST_AUTH_KEY)?.rendered).toBe("newer-pr-diff");
+		expect(userVersion()).toBe(7);
+	});
+
+	it("does not lower a schema version another process writes while this one opens the cache", () => {
+		const dbPath = process.env.OMP_GITHUB_CACHE_DB!;
+		const query = Database.prototype.query;
+		let attempted = false;
+		let written = 0;
+		// Another process writes version 7 right after this one reads the version, before this one writes its own.
+		vi.spyOn(Database.prototype, "query").mockImplementation(function (this: Database, sql: string) {
+			const statement = query.call(this, sql);
+			if (attempted || sql !== "PRAGMA user_version") return statement;
+			attempted = true;
+			const get = statement.get.bind(statement);
+			return Object.assign(Object.create(statement), {
+				get: () => {
+					const row = get();
+					const other = new Database(dbPath);
+					try {
+						other.run("PRAGMA busy_timeout = 0");
+						other.run("PRAGMA user_version = 7");
+						written = 7;
+					} catch {
+						// Refused while the opener holds the write lock; a real process waits for its commit.
+					} finally {
+						other.close();
+					}
+					return row;
+				},
+			});
+		} as typeof query);
+
+		expect(openDb()).not.toBeNull();
+		expect(attempted).toBe(true);
+		expect(userVersion() ?? 0).toBeGreaterThanOrEqual(Math.max(written, 6));
 	});
 
 	it("preserves rows across openDb() and honors the configured hard TTL via per-lookup sweep", async () => {
@@ -871,20 +933,13 @@ describe("getOrFetchView (concurrent lookups)", () => {
 	});
 
 	it("a held warm diff result keeps its decoded copy across a collection", async () => {
-		putCached({
-			authKey: TEST_AUTH_KEY,
-			repo: TEST_REPO,
-			kind: "pr-diff",
-			number: 69,
-			includeComments: false,
-			payload: { unified: "", files: [] },
-			rendered: "stored diff",
-			fetchedAt: Date.now() - 60_000, // within the default soft TTL
-			revision: "base-a:head-a",
-		});
-		vi.spyOn(github, "json").mockResolvedValue({ baseRefOid: "base-a", headRefOid: "head-a" } as never);
-		vi.spyOn(github, "text").mockRejectedValue(new Error("a warm read must not run gh"));
+		vi.spyOn(github, "json").mockImplementation(
+			async (_cwd, args) => prRevisionAnswer(args, "base-a", "head-a") as never,
+		);
+		const text = vi.spyOn(github, "text").mockResolvedValue("stored diff");
 		const options = { cwd: "/tmp/test", repo: TEST_REPO, number: 69, cacheAuthKey: TEST_AUTH_KEY };
+		await getOrFetchPrDiff(options);
+		text.mockRejectedValue(new Error("a warm read must not run gh"));
 		const first = await getOrFetchPrDiff(options);
 		// As above: yield a task so the `WeakRef` no longer pins its target.
 		await Bun.sleep(0);

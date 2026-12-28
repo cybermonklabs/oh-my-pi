@@ -58,13 +58,13 @@ export interface ForgeCliSpec {
 	displayName: string;
 	/** Thrown as a `ToolError` when the binary is not on PATH. */
 	installMessage: string;
+	/** Overrides applied over the process environment as it is at each spawn. */
 	env: Record<string, string | undefined>;
 	timeoutMs: number;
 }
 
-/** Env shared by every forge CLI: disables git/ssh credential and editor prompts. */
-export const FORGE_NON_INTERACTIVE_ENV: Record<string, string | undefined> = {
-	...process.env,
+/** Overrides shared by every forge CLI: disable git/ssh credential and editor prompts. */
+const FORGE_NON_INTERACTIVE_OVERRIDES: Record<string, string | undefined> = {
 	GIT_ASKPASS: "true",
 	GIT_EDITOR: "true",
 	GIT_TERMINAL_PROMPT: "0",
@@ -111,6 +111,7 @@ export async function runForgeCli(
 	args: string[],
 	signal: AbortSignal | undefined,
 	trimOutput: boolean,
+	env?: Record<string, string>,
 ): Promise<ForgeCliResult> {
 	throwIfAborted(signal);
 	if (!$which(spec.bin)) throw new ToolError(spec.installMessage);
@@ -119,7 +120,8 @@ export async function runForgeCli(
 	try {
 		const child = Bun.spawn([spec.bin, ...args], {
 			cwd,
-			env: spec.env,
+			// Read at each spawn: session hooks set variables such as OMP_SESSION_ID and GH_CONFIG_DIR after this module loads.
+			env: { ...process.env, ...FORGE_NON_INTERACTIVE_OVERRIDES, ...spec.env, ...env },
 			stdin: "ignore",
 			stdout: "pipe",
 			stderr: "pipe",

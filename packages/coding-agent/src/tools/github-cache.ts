@@ -5,8 +5,9 @@
  *
  * Within soft TTL the row is returned (open issues/PRs use a shorter window); past it a
  * synchronous refresh falls back to the row on failure; past hard TTL is a miss. Diff rows
- * are reused only while their probed live revision matches. Generations pinned by `/review`
- * are insert-only and expire by the hard TTL counted from when they were retained.
+ * are reused only while their probed live revision matches, so invalidation leaves them in
+ * place. Generations pinned by `/review` are insert-only and expire by the hard TTL
+ * counted from when they were retained.
  *
  * Concurrent lookups of one row share one fetch. A caller's abort ends its own wait;
  * the fetch aborts when its last waiter leaves. Warm reads of an unchanged stored row
@@ -81,7 +82,8 @@ let openAttempted = false;
 
 /**
  * Bumped by every invalidation; a fetch started before a bump returns its result but
- * does not cache it, so a pre-mutation response cannot repopulate a dropped row.
+ * does not cache it, so a pre-mutation response cannot repopulate a dropped row. A diff
+ * bracketed by matching revision probes is the exception (see `fetchAndStore`).
  */
 let invalidationEpoch = 0;
 
@@ -110,62 +112,65 @@ export function openDb(): Database | null {
 		// Install the busy handler BEFORE any lock-taking statement. See #2421.
 		db.run("PRAGMA busy_timeout = 5000");
 		db.run("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
-		// Pre-v5 live rows used an obsolete kind constraint and are regenerable.
-		const userVersion = (db.query("PRAGMA user_version").get() as { user_version?: number } | undefined)
-			?.user_version;
-		if (userVersion !== undefined && userVersion < 5) {
-			db.run("DROP TABLE IF EXISTS github_view_cache");
-		}
-		db.run(`
-			CREATE TABLE IF NOT EXISTS github_view_cache (
-				auth_key        TEXT    NOT NULL,
-				repo             TEXT    NOT NULL,
-				kind             TEXT    NOT NULL CHECK (kind IN ('issue','pr','pr-diff','mr','mr-diff','gl-issue')),
-				number           INTEGER NOT NULL,
-				include_comments INTEGER NOT NULL,
-				fetched_at       INTEGER NOT NULL,
-				payload          TEXT    NOT NULL,
-				rendered         TEXT    NOT NULL,
-				source_url       TEXT,
-				revision         TEXT,
-				PRIMARY KEY (auth_key, repo, kind, number, include_comments)
-			);
-			CREATE TABLE IF NOT EXISTS github_view_cache_generation (
-				auth_key        TEXT    NOT NULL,
-				repo             TEXT    NOT NULL,
-				kind             TEXT    NOT NULL CHECK (kind IN ('issue','pr','pr-diff')),
-				number           INTEGER NOT NULL,
-				include_comments INTEGER NOT NULL,
-				fetched_at       INTEGER NOT NULL,
-				retained_at      INTEGER NOT NULL,
-				payload          TEXT    NOT NULL,
-				rendered         TEXT    NOT NULL,
-				source_url       TEXT,
-				PRIMARY KEY (auth_key, repo, kind, number, include_comments, fetched_at)
-			);
-			CREATE TABLE IF NOT EXISTS github_forge_index (
-				auth_key   TEXT    NOT NULL,
-				repo       TEXT    NOT NULL,
-				kind       TEXT    NOT NULL CHECK (kind IN ('pr','issue')),
-				number     INTEGER NOT NULL,
-				title      TEXT    NOT NULL,
-				state      TEXT    NOT NULL,
-				author     TEXT    NOT NULL,
-				updated_at TEXT    NOT NULL,
-				fetched_at INTEGER NOT NULL,
-				PRIMARY KEY (auth_key, repo, kind, number)
-			);
-			CREATE INDEX IF NOT EXISTS idx_github_view_cache_fetched ON github_view_cache(fetched_at);
-			CREATE INDEX IF NOT EXISTS idx_github_view_cache_generation_retained ON github_view_cache_generation(retained_at);
-			CREATE INDEX IF NOT EXISTS idx_github_forge_index_repo ON github_forge_index(auth_key, repo, fetched_at DESC);
-		`);
+		// One write transaction from reading the version to writing it, so another opener's
+		// newer version cannot land between the two and be lowered.
 		db.transaction(() => {
+			// Pre-v5 live rows used an obsolete kind constraint and are regenerable.
+			const userVersion = (db.query("PRAGMA user_version").get() as { user_version?: number } | undefined)
+				?.user_version;
+			if (userVersion !== undefined && userVersion < 5) {
+				db.run("DROP TABLE IF EXISTS github_view_cache");
+			}
+			db.run(`
+				CREATE TABLE IF NOT EXISTS github_view_cache (
+					auth_key        TEXT    NOT NULL,
+					repo             TEXT    NOT NULL,
+					kind             TEXT    NOT NULL CHECK (kind IN ('issue','pr','pr-diff','mr','mr-diff','gl-issue')),
+					number           INTEGER NOT NULL,
+					include_comments INTEGER NOT NULL,
+					fetched_at       INTEGER NOT NULL,
+					payload          TEXT    NOT NULL,
+					rendered         TEXT    NOT NULL,
+					source_url       TEXT,
+					revision         TEXT,
+					PRIMARY KEY (auth_key, repo, kind, number, include_comments)
+				);
+				CREATE TABLE IF NOT EXISTS github_view_cache_generation (
+					auth_key        TEXT    NOT NULL,
+					repo             TEXT    NOT NULL,
+					kind             TEXT    NOT NULL CHECK (kind IN ('issue','pr','pr-diff')),
+					number           INTEGER NOT NULL,
+					include_comments INTEGER NOT NULL,
+					fetched_at       INTEGER NOT NULL,
+					retained_at      INTEGER NOT NULL,
+					payload          TEXT    NOT NULL,
+					rendered         TEXT    NOT NULL,
+					source_url       TEXT,
+					PRIMARY KEY (auth_key, repo, kind, number, include_comments, fetched_at)
+				);
+				CREATE TABLE IF NOT EXISTS github_forge_index (
+					auth_key   TEXT    NOT NULL,
+					repo       TEXT    NOT NULL,
+					kind       TEXT    NOT NULL CHECK (kind IN ('pr','issue')),
+					number     INTEGER NOT NULL,
+					title      TEXT    NOT NULL,
+					state      TEXT    NOT NULL,
+					author     TEXT    NOT NULL,
+					updated_at TEXT    NOT NULL,
+					fetched_at INTEGER NOT NULL,
+					PRIMARY KEY (auth_key, repo, kind, number)
+				);
+				CREATE INDEX IF NOT EXISTS idx_github_view_cache_fetched ON github_view_cache(fetched_at);
+				CREATE INDEX IF NOT EXISTS idx_github_view_cache_generation_retained ON github_view_cache_generation(retained_at);
+				CREATE INDEX IF NOT EXISTS idx_github_forge_index_repo ON github_forge_index(auth_key, repo, fetched_at DESC);
+			`);
 			const viewColumns = db.query("PRAGMA table_info(github_view_cache)").all() as { name: string }[];
 			if (!viewColumns.some(column => column.name === "revision")) {
 				db.run("ALTER TABLE github_view_cache ADD COLUMN revision TEXT");
 			}
+			// A newer omp's version stays: lowering it would make that omp drop or migrate rows again.
+			if (userVersion === undefined || userVersion < 6) db.run("PRAGMA user_version = 6");
 		}).immediate();
-		db.run("PRAGMA user_version = 6");
 		protectDbFiles(dbPath);
 		cachedDb = db;
 		// No eviction on open: settings are not loaded yet, so only the default hard TTL
@@ -622,18 +627,29 @@ function invalidateRows(action: string, fn: (db: Database) => void): void {
 }
 
 /**
+ * Invalidation deletes only live rows without a revision. A row with one answers only a
+ * read whose live probe returns that revision, so a push or a mutation cannot make it
+ * wrong, and dropping it would make the next read fetch a large diff in full again.
+ */
+const UNCHECKED_ROW = "revision IS NULL";
+
+/**
  * Drop live rows and the autocomplete index entry for an issue/PR number across auth keys and kinds (narrowed to
  * `repo` when given), so a renamed or closed item never resurfaces with its old title or state.
  */
 export function invalidateAllForNumber(number: number, repo?: string): void {
 	invalidateRows("invalidateAllForNumber", db => {
 		if (repo === undefined) {
-			db.query("DELETE FROM github_view_cache WHERE number = ?").run(number);
+			db.query(`DELETE FROM github_view_cache WHERE number = ? AND ${UNCHECKED_ROW}`).run(number);
 			db.query("DELETE FROM github_forge_index WHERE number = ?").run(number);
 			return;
 		}
 		const [ghRepo, glRepo] = repoForms(repo);
-		db.query("DELETE FROM github_view_cache WHERE number = ? AND repo IN (?, ?)").run(number, ghRepo, glRepo);
+		db.query(`DELETE FROM github_view_cache WHERE number = ? AND repo IN (?, ?) AND ${UNCHECKED_ROW}`).run(
+			number,
+			ghRepo,
+			glRepo,
+		);
 		db.query("DELETE FROM github_forge_index WHERE number = ? AND repo = ?").run(number, ghRepo);
 	});
 }
@@ -649,12 +665,12 @@ export function clearAll(): void {
 export function invalidateAllForRepo(repo?: string): void {
 	invalidateRows("invalidateAllForRepo", db => {
 		if (repo === undefined) {
-			db.query("DELETE FROM github_view_cache").run();
+			db.query(`DELETE FROM github_view_cache WHERE ${UNCHECKED_ROW}`).run();
 			db.query("DELETE FROM github_forge_index").run();
 			return;
 		}
 		const [ghRepo, glRepo] = repoForms(repo);
-		db.query("DELETE FROM github_view_cache WHERE repo IN (?, ?)").run(ghRepo, glRepo);
+		db.query(`DELETE FROM github_view_cache WHERE repo IN (?, ?) AND ${UNCHECKED_ROW}`).run(ghRepo, glRepo);
 		db.query("DELETE FROM github_forge_index WHERE repo = ?").run(ghRepo);
 	});
 }
@@ -664,7 +680,7 @@ export function invalidatePullRequestsForRepo(repo: string): void {
 	invalidateRows("invalidatePullRequestsForRepo", db => {
 		const [ghRepo, glRepo] = repoForms(repo);
 		db.query(
-			"DELETE FROM github_view_cache WHERE (repo = ? AND kind IN ('pr', 'pr-diff')) OR (repo = ? AND kind IN ('mr', 'mr-diff'))",
+			`DELETE FROM github_view_cache WHERE ((repo = ? AND kind IN ('pr', 'pr-diff')) OR (repo = ? AND kind IN ('mr', 'mr-diff'))) AND ${UNCHECKED_ROW}`,
 		).run(ghRepo, glRepo);
 		db.query("DELETE FROM github_forge_index WHERE repo = ? AND kind = 'pr'").run(ghRepo);
 	});
@@ -693,8 +709,9 @@ export interface CacheLookupOptions<T> extends Omit<RowKeyInput, "authKey"> {
 	/** Fetches the live view using only the signal supplied by the lookup. */
 	fetchFresh: (signal?: AbortSignal) => Promise<FreshResult<T>>;
 	/**
-	 * Live key identifying both the base and head revisions of a diff. A call's own
-	 * probe gets `signal`; the probe that closes a shared fetch gets the shared signal.
+	 * Live key identifying both the base and head revisions of a diff, and the account
+	 * that reads it where the forge names one. A call's own probe gets `signal`; the probe
+	 * that closes a shared fetch gets the shared signal.
 	 */
 	fetchRevision?: (signal?: AbortSignal) => Promise<string | undefined>;
 	/** The caller's signal ends its own wait. A shared fetch aborts when its last waiter leaves. */
@@ -736,6 +753,18 @@ async function probeRevision<T>(options: CacheLookupOptions<T>, signal?: AbortSi
 	}
 }
 
+/** Whether any lookup wrote the row at or after `since`. */
+function storedSince(key: RowKeyInput, since: number): boolean {
+	return withDb("read", false, db => {
+		const row = db
+			.query<{ fetched_at: number }, [string, string, CacheKind, number, number]>(
+				`SELECT fetched_at FROM github_view_cache WHERE ${KEY_WHERE}`,
+			)
+			.get(...rowKey(key));
+		return row ? row.fetched_at >= since : false;
+	});
+}
+
 /** An aborted shared fetch stores nothing, even if the fetcher ignored its signal. */
 async function fetchAndStore<T>(
 	options: CacheLookupOptions<T>,
@@ -745,6 +774,7 @@ async function fetchAndStore<T>(
 	revision?: string,
 ): Promise<CacheLookupResult<T>> {
 	const epoch = invalidationEpoch;
+	const startedAt = Date.now();
 	const fresh = await options.fetchFresh(signal);
 	throwIfAborted(signal);
 	const fetchedAt = Date.now();
@@ -757,7 +787,12 @@ async function fetchAndStore<T>(
 		if (after === undefined) store = false;
 		else if (after !== revision) throw new Error("Diff revision changed while fetching; try again.");
 	}
-	if (store && epoch === invalidationEpoch) {
+	// An invalidation during the fetch keeps an unchecked result out of the cache. A
+	// bracketed diff names its own revision, so it is stored unless another lookup
+	// stored the row after this one started.
+	const unaffected =
+		epoch === invalidationEpoch || (revision !== undefined && !storedSince({ ...options, authKey }, startedAt));
+	if (store && unaffected) {
 		const { repo, kind, number, includeComments } = options;
 		const { payload, rendered, sourceUrl } = fresh;
 		putCached({ authKey, repo, kind, number, includeComments, payload, rendered, sourceUrl, fetchedAt, revision });

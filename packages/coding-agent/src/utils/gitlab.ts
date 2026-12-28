@@ -1,6 +1,6 @@
 import { $which } from "@oh-my-pi/pi-utils";
 import { ToolError } from "../tools/tool-errors";
-import { FORGE_NON_INTERACTIVE_ENV, type ForgeCliResult, type ForgeCliSpec, runForgeCli } from "./forge-cli";
+import { type ForgeCliResult, type ForgeCliSpec, runForgeCli } from "./forge-cli";
 
 /** Options shaping `glab` output handling. */
 export interface GlabCommandOptions {
@@ -12,7 +12,7 @@ const GLAB_SPEC: ForgeCliSpec = {
 	bin: "glab",
 	displayName: "GitLab CLI",
 	installMessage: "GitLab CLI (glab) is not installed. Install it from https://gitlab.com/gitlab-org/cli.",
-	env: { ...FORGE_NON_INTERACTIVE_ENV, GLAB_NO_PROMPT: "1", GLAB_CHECK_UPDATE: "false", NO_COLOR: "1" },
+	env: { GLAB_NO_PROMPT: "1", GLAB_CHECK_UPDATE: "false", NO_COLOR: "1" },
 	timeoutMs: 5 * 60 * 1000,
 };
 

@@ -386,9 +386,16 @@ export async function fetchPrDiffViaFilesApi(
 		signal,
 		{ repoProvided: true },
 	);
-	if ((pull.changed_files ?? 0) > PR_DIFF_FILES_MAX) {
+	const changedFiles = pull.changed_files;
+	// The files endpoint stops at the cap without an error, so an unknown count could pass off a partial diff as whole.
+	if (typeof changedFiles !== "number" || !Number.isSafeInteger(changedFiles) || changedFiles < 0) {
 		throw new ToolError(
-			`Pull request changes ${pull.changed_files} files, exceeding GitHub's ${PR_DIFF_FILES_MAX}-file limit for the per-file diff API.`,
+			`GitHub did not report how many files the pull request changes, so its diff cannot be checked against the ${PR_DIFF_FILES_MAX}-file limit of the per-file diff API.`,
+		);
+	}
+	if (changedFiles > PR_DIFF_FILES_MAX) {
+		throw new ToolError(
+			`Pull request changes ${changedFiles} files, exceeding GitHub's ${PR_DIFF_FILES_MAX}-file limit for the per-file diff API.`,
 		);
 	}
 
@@ -452,32 +459,64 @@ export async function fetchPrDiffFresh(
 	return { rendered: text, sourceUrl: undefined, payload: { unified: "", files: payload.files } };
 }
 
-interface GhPrRevision {
-	baseRefOid?: string;
-	headRefOid?: string;
+interface GhPrRevisionResponse {
+	data?: {
+		viewer?: { login?: unknown } | null;
+		repository?: { pullRequest?: { baseRefOid?: unknown; headRefOid?: unknown } | null } | null;
+	};
 }
 
+// GraphQL, because no REST response names the account it was served to: a wrapper
+// around gh can switch accounts without changing any credential omp can see.
+const PR_REVISION_QUERY =
+	"query($owner: String!, $name: String!, $number: Int!) { viewer { login } repository(owner: $owner, name: $name) { pullRequest(number: $number) { baseRefOid headRefOid } } }";
+
+const nonEmptyString = (value: unknown): value is string => typeof value === "string" && value.length > 0;
+
+/** The account gh reads as and the pull request's base and head commits, or undefined when any is unknown. */
 async function fetchPrRevision(
 	cwd: string,
 	repo: string,
 	number: number,
 	signal: AbortSignal | undefined,
 ): Promise<string | undefined> {
-	const args = ["pr", "view", String(number), "--json", "baseRefOid,headRefOid"];
-	appendRepoFlag(args, repo, String(number));
-	const revision = await github.json<GhPrRevision>(cwd, args, signal, { repoProvided: true });
-	const { baseRefOid, headRefOid } = revision;
-	if (typeof baseRefOid !== "string" || !baseRefOid || typeof headRefOid !== "string" || !headRefOid) {
-		return undefined;
-	}
-	return `${baseRefOid}:${headRefOid}`;
+	const ref = parseRepoRef(repo);
+	const [owner = "", name = ""] = ref.slug.split("/");
+	const response = await github.json<GhPrRevisionResponse>(
+		cwd,
+		[
+			"api",
+			"graphql",
+			...ghApiHostArgs(ref),
+			"-f",
+			`query=${PR_REVISION_QUERY}`,
+			"-f",
+			`owner=${owner}`,
+			"-f",
+			`name=${name}`,
+			"-F",
+			`number=${number}`,
+		],
+		signal,
+		// A GraphQL call names no repository in its path; GH_REPO names it for a gh that picks credentials by repository.
+		{ repoProvided: true, env: { GH_REPO: repo } },
+	);
+	const account = response.data?.viewer?.login;
+	const pull = response.data?.repository?.pullRequest;
+	const base = pull?.baseRefOid;
+	const head = pull?.headRefOid;
+	if (!nonEmptyString(account) || !nonEmptyString(base) || !nonEmptyString(head)) return undefined;
+	return JSON.stringify([account, base, head]);
 }
 
 /**
  * Cache-aware PR diff fetcher. Stores the full unified diff plus a parsed
  * file index in a single `pr-diff` cache row so the listing, full-diff, and
  * per-file slice variants of `pr://<n>/diff` share one `gh pr diff`
- * invocation.
+ * invocation. The row records the account gh reads as and the pull request's
+ * base and head commits; it answers a read only while the live probe returns
+ * the same three, so it outlives push and mutation invalidation, and a read
+ * after any of them moved runs `gh pr diff` again.
  */
 export async function getOrFetchPrDiff(options: PrDiffLookupOptions): Promise<ViewLookupResult<PrDiffPayload>> {
 	const authKey = options.cacheAuthKey === undefined ? (resolveGithubCacheAuthKey() ?? null) : options.cacheAuthKey;

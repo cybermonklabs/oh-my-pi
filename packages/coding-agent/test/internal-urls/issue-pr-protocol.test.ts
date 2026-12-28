@@ -8,12 +8,12 @@ import { parsePrUnifiedDiff, retainPrDiffGeneration } from "@oh-my-pi/pi-coding-
 import {
 	getCached,
 	getCachedGeneration,
-	putCached,
 	resetForTests as resetCacheForTests,
 	resolveGithubCacheAuthKey,
 } from "@oh-my-pi/pi-coding-agent/tools/github-cache";
 import { github } from "@oh-my-pi/pi-coding-agent/utils/github";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { prRevisionAnswer } from "../helpers/gh-pr-revision";
 import { resourceText } from "../helpers/resource-text";
 
 let tempDir: string;
@@ -317,7 +317,9 @@ describe("pr:// protocol handler", () => {
 
 	it("keeps the bare diff form out of the host-prefix branch", async () => {
 		const spy = vi.spyOn(github, "text").mockResolvedValue(makePrDiff([{ name: "a.ts", adds: 1, dels: 0 }]));
-		vi.spyOn(github, "json").mockResolvedValue({ baseRefOid: "base-a", headRefOid: "head-a" } as never);
+		vi.spyOn(github, "json").mockImplementation(
+			async (_cwd, args) => prRevisionAnswer(args, "base-a", "head-a") as never,
+		);
 
 		const router = InternalUrlRouter.instance();
 		const resource = await router.resolve("pr://owner/example/77/diff/1");
@@ -386,7 +388,9 @@ describe("pr://.../diff family", () => {
 
 	beforeEach(() => {
 		currentRevision = { baseRefOid: "base-a", headRefOid: "head-a" };
-		vi.spyOn(github, "json").mockImplementation(async () => ({ ...currentRevision }) as never);
+		vi.spyOn(github, "json").mockImplementation(
+			async (_cwd, args) => prRevisionAnswer(args, currentRevision.baseRefOid, currentRevision.headRefOid) as never,
+		);
 	});
 
 	it("pr://owner/repo/<n>/diff lists and serves full and per-file diffs from one cached fetch", async () => {
@@ -519,19 +523,11 @@ describe("pr://.../diff family", () => {
 	it("a resource resolved through the router keeps its decoded diff copy across a collection", async () => {
 		const authKey = resolveGithubCacheAuthKey();
 		expect(authKey).toBeDefined();
-		putCached({
-			authKey,
-			repo: "owner/example",
-			kind: "pr-diff",
-			number: 77,
-			includeComments: false,
-			payload: { unified: "", files: parsePrUnifiedDiff(diffText).files },
-			rendered: diffText,
-			fetchedAt: Date.now(),
-			revision: `${currentRevision.baseRefOid}:${currentRevision.headRefOid}`,
-		});
-		const textSpy = vi.spyOn(github, "text").mockRejectedValue(new Error("a warm read must not run gh"));
+		const textSpy = vi.spyOn(github, "text").mockResolvedValue(diffText);
 		const router = InternalUrlRouter.instance();
+		await router.resolve("pr://owner/example/77/diff/all");
+		textSpy.mockClear();
+		textSpy.mockRejectedValue(new Error("a warm read must not run gh"));
 
 		const resource = await router.resolve("pr://owner/example/77/diff/all");
 		// Keep only a `WeakRef` to the shared copy's payload: a strong reference would keep the copy alive itself.

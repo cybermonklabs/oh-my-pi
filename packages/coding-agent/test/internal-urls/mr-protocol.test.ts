@@ -4,7 +4,11 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { resetDefaultGitlabProjectMemoForTests } from "@oh-my-pi/pi-coding-agent/tools/glab-mr";
-import { resetForTests as resetCacheForTests } from "@oh-my-pi/pi-coding-agent/tools/github-cache";
+import {
+	invalidateAllForNumber,
+	invalidatePullRequestsForRepo,
+	resetForTests as resetCacheForTests,
+} from "@oh-my-pi/pi-coding-agent/tools/github-cache";
 import { formatGlabFailure, gitlab } from "@oh-my-pi/pi-coding-agent/utils/gitlab";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 
@@ -122,6 +126,48 @@ describe("mr:// diff family", () => {
 		expect(updated.content).toContain("src/current.ts");
 		expect(textSpy).toHaveBeenCalledTimes(2);
 	});
+
+	it.each([
+		{ name: "a push", invalidate: (project: string) => invalidatePullRequestsForRepo(project) },
+		{ name: "a merge request mutation", invalidate: (project: string) => invalidateAllForNumber(7, project) },
+	])(
+		"keeps an MR diff through $name while its refs stay, and fetches it again once they move",
+		async ({ invalidate }) => {
+			const project = "gitlab.example.com/acme/api";
+			let metadata = {
+				sha: "head-a",
+				diff_refs: { base_sha: "base-a", head_sha: "head-a", start_sha: "start-a" },
+			};
+			const jsonSpy = vi.spyOn(gitlab, "json").mockImplementation(async (_cwd, args) => {
+				if (args.join(" ") !== "api --hostname gitlab.example.com projects/acme%2Fapi/merge_requests/7") {
+					throw new Error(`Unexpected glab json call: ${args.join(" ")}`);
+				}
+				return metadata as never;
+			});
+			const textSpy = vi
+				.spyOn(gitlab, "text")
+				.mockResolvedValueOnce(diffText)
+				.mockResolvedValueOnce(updatedDiffText);
+			const router = InternalUrlRouter.instance();
+			const liveUrl = `mr://${project}/7/diff`;
+			await router.resolve(liveUrl);
+
+			invalidate(project);
+			const kept = await router.resolve(liveUrl);
+			expect(kept.content).toContain("src/one.ts");
+			expect(textSpy).toHaveBeenCalledTimes(1);
+			// Refs read before and after the first fetch, then once to check the kept diff.
+			expect(jsonSpy).toHaveBeenCalledTimes(3);
+
+			metadata = {
+				sha: "head-b",
+				diff_refs: { base_sha: "base-a", head_sha: "head-b", start_sha: "start-a" },
+			};
+			const moved = await router.resolve(liveUrl);
+			expect(moved.content).toContain("src/current.ts");
+			expect(textSpy).toHaveBeenCalledTimes(2);
+		},
+	);
 
 	it("resolves the short form against the project glab reports for the session cwd", async () => {
 		const jsonSpy = vi
