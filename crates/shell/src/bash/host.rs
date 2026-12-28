@@ -566,6 +566,14 @@ pub enum ChildRedir {
 		/// The whole message.
 		text: BString,
 	},
+	/// A host policy refused an open. Report it at its original position
+	/// in the child so earlier redirections still take effect in order.
+	Refused {
+		/// The operating system error number.
+		errno: i32,
+		/// What precedes the error's description.
+		diag:  BString,
+	},
 }
 
 /// Host lineage of a virtual process.

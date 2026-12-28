@@ -339,7 +339,7 @@ const fn may_look(left: usize) -> bool {
 /// and `/proc/version` repeats that release with no other mark of gVisor, so
 /// it adds nothing; uname needs no `/proc`. Older gVisor gives `4.4.0` and is
 /// not found: its read opens are not looked at, as before.
-fn on_gvisor() -> bool {
+pub fn on_gvisor() -> bool {
 	static ON_GVISOR: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
 		let mut name = std::mem::MaybeUninit::<libc::utsname>::uninit();
 		// SAFETY: uname fills the struct it is handed, which outlives the call.

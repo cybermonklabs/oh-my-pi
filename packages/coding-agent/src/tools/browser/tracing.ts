@@ -3,6 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 import { Snowflake } from "@oh-my-pi/pi-utils";
+import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
 import { ToolError } from "../tool-errors";
 import type { CDPSession, Page } from "puppeteer-core";
 import { resolveToCwd } from "../path-utils";
@@ -76,6 +77,7 @@ export class BrowserTracingController {
 		try {
 			const trace = await this.#page.tracing.stop();
 			if (!trace) throw new ToolError("Chromium tracing stopped without producing trace data");
+			assertNotHeldOpen(destination);
 			await Bun.write(destination, trace);
 			return destination;
 		} finally {
@@ -107,6 +109,7 @@ export class BrowserTracingController {
 		await fs.promises.mkdir(path.dirname(destination), { recursive: true });
 		try {
 			const { profile } = await session.send("Profiler.stop");
+			assertNotHeldOpen(destination);
 			await Bun.write(destination, JSON.stringify(profile));
 			return destination;
 		} finally {

@@ -5,9 +5,8 @@ let bindings;
 /**
  * Load the addon on first use, so importing this module (pi-utils' SQLite
  * helpers) costs nothing in processes that never open a database. An addon
- * built before these exports existed (a stale local build, or PR CI, which
- * tests against main's newest addon) yields `undefined`: the store still opens,
- * unprotected, and `ensureSqliteLockShim` reports it.
+ * that predates an export (including an older addon selected by PR CI) yields
+ * `undefined`. A Linux SQLite connection must not open without lock protection.
  */
 function native(symbolName) {
 	bindings ??= loadNative();
@@ -20,7 +19,20 @@ export function installSqliteLockShim() {
 	return native("installSqliteLockShim")?.() ?? false;
 }
 
+/** See `ensureSqliteOfdLocks` in `index.d.ts`; `false` from an older addon. */
+export function ensureSqliteOfdLocks() {
+	return native("ensureSqliteOfdLocks")?.() ?? false;
+}
+
 /** See `heldFileKind` in `index.d.ts`; `null` from an addon predating it. */
-export function heldFileKind(path) {
-	return native("heldFileKind")?.(path) ?? null;
+export function heldFileKind(path, rawRead) {
+	return native("heldFileKind")?.(path, rawRead) ?? null;
+}
+
+/** Older addons can still refuse mutations without naming the database. */
+export function heldFileMutation(path) {
+	const inspect = native("heldFileMutation");
+	if (inspect) return inspect(path) ?? null;
+	const kind = heldFileKind(path);
+	return kind ? { kind } : null;
 }
