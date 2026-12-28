@@ -112,3 +112,33 @@ describe.skipIf(!REDIS_URL)("a by-id open on a store that takes no ownership lea
 		expect(opened).toStartWith(`opened ${id} at `);
 	});
 });
+
+describe.skipIf(!REDIS_URL)("--allow-unleased-resume <id> on a store that takes no ownership lease", () => {
+	for (const spaced of [true, false]) {
+		const form = spaced ? "--allow-unleased-resume <id>" : "--allow-unleased-resume=<id>";
+		it(`${form} naming another session refuses the resume, and is no prompt`, async () => {
+			const { storage, cwd, sessionDir, id, file, before, settings } = await goneDirectorySession();
+			const other = Bun.randomUUIDv7();
+			const flag = spaced ? ["--allow-unleased-resume", other] : [`--allow-unleased-resume=${other}`];
+			const parsed = parseArgs(["--resume", file, "--session-dir", sessionDir, ...flag]);
+			const result = await outcome(createSessionManager(parsed, cwd, settings, async () => "keep"));
+
+			expect(result).toBe(refusal(id));
+			expect({ consent: parsed.allowUnleasedResume, messages: parsed.messages }).toEqual({
+				consent: other,
+				messages: [],
+			});
+			expect(await storage.readText(file)).toBe(before);
+		});
+	}
+
+	it("--allow-unleased-resume <id> naming the session the command resumes opens it", async () => {
+		// The control: the spaced id is the consent, so the refusal above is about which session it names.
+		const { cwd, sessionDir, id, file, settings } = await goneDirectorySession();
+		const parsed = parseArgs(["--resume", file, "--session-dir", sessionDir, "--allow-unleased-resume", id]);
+		const result = await outcome(createSessionManager(parsed, cwd, settings, async () => "keep"));
+
+		expect(result).toStartWith(`opened ${id} at `);
+		expect(parsed.messages).toEqual([]);
+	});
+});

@@ -1,11 +1,16 @@
 /**
  * `--allow-unleased-resume[=<id>]` names exactly one session. Bare, it covers the session this command line opens;
- * with an id, that session alone. An empty id names none, and two flags that name different ids name two: both are
- * usage errors. The same id twice is one session. Given bare and with an id, the id decides, in either order.
+ * with an id, that session alone. The id comes after `=`, or as the next argument when that argument is a whole
+ * session id: read the same either way, so a session id never becomes prompt text that leaves the consent bare, and
+ * a prompt after the bare flag stays the prompt. An empty id names none, and two flags that name different ids name
+ * two: both are usage errors. The same id twice is one session. Given bare and with an id, the id decides, in either
+ * order.
  */
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
+import { flagConsumesValue, restartArgv } from "@oh-my-pi/pi-coding-agent/cli/flag-tables";
+import { extractProfileFlags } from "@oh-my-pi/pi-coding-agent/cli/profile-bootstrap";
 import { CliUsageError } from "@oh-my-pi/pi-coding-agent/cli/usage-error";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
@@ -17,12 +22,67 @@ describe("--allow-unleased-resume names one session", () => {
 	it("binds the bare flag to the session the command opens, and an id to that session alone", () => {
 		expect(parseArgs(["--allow-unleased-resume"]).allowUnleasedResume).toBe(true);
 		expect(parseArgs([`--allow-unleased-resume=${A}`]).allowUnleasedResume).toBe(A);
-		// The id travels inline only: a token after the bare flag is the message, not an id.
-		const spaced = parseArgs(["--allow-unleased-resume", A]);
-		expect(spaced.allowUnleasedResume).toBe(true);
-		expect(spaced.messages).toEqual([A]);
 		// The control: without the flag there is no opt-in at all.
 		expect(parseArgs([]).allowUnleasedResume).toBeUndefined();
+	});
+
+	it("reads a session id after a space as the flag's value, as the = form reads it", () => {
+		const spaced = parseArgs(["--allow-unleased-resume", A]);
+		expect({ consent: spaced.allowUnleasedResume, messages: spaced.messages }).toEqual({ consent: A, messages: [] });
+		// Either case, as a whole id is taken: the value is the one the = form gives, not a lowercased copy.
+		const upper = A.toUpperCase();
+		expect(parseArgs(["--allow-unleased-resume", upper]).allowUnleasedResume).toBe(
+			parseArgs([`--allow-unleased-resume=${upper}`]).allowUnleasedResume,
+		);
+		// After the id, the next argument is the prompt again.
+		const thenPrompt = parseArgs(["--allow-unleased-resume", A, "fix the bug"]);
+		expect({ consent: thenPrompt.allowUnleasedResume, messages: thenPrompt.messages }).toEqual({
+			consent: A,
+			messages: ["fix the bug"],
+		});
+	});
+
+	it("leaves any other argument after the bare flag as the prompt", () => {
+		for (const next of ["fix the bug", "cafe", A.slice(0, 8), `${A}x`, "./session.jsonl"]) {
+			const parsed = parseArgs(["--allow-unleased-resume", next]);
+			expect({ consent: parsed.allowUnleasedResume, messages: parsed.messages }).toEqual({
+				consent: true,
+				messages: [next],
+			});
+		}
+		// A session id meant as the prompt goes after `--`.
+		const literal = parseArgs(["--allow-unleased-resume", "--", A]);
+		expect({ consent: literal.allowUnleasedResume, messages: literal.messages }).toEqual({
+			consent: true,
+			messages: [A],
+		});
+	});
+
+	it("counts a spaced id and an = id as the session they name", () => {
+		expect(() => parseArgs(["--allow-unleased-resume", A, `--allow-unleased-resume=${B}`])).toThrow(
+			`--allow-unleased-resume names more than one session (${A}, ${B})`,
+		);
+		expect(parseArgs(["--allow-unleased-resume", A, `--allow-unleased-resume=${A}`]).allowUnleasedResume).toBe(A);
+	});
+
+	it("keeps the same boundary where the argv is read before or after the parse", () => {
+		// The relaunch and subcommand readers take the spaced id with the flag, and nothing else.
+		expect(flagConsumesValue("--allow-unleased-resume", A)).toBe(true);
+		expect(flagConsumesValue("--allow-unleased-resume", "fix")).toBe(false);
+		expect(restartArgv(["--allow-unleased-resume", A, "--model", "m"], "/s.jsonl")).toEqual([
+			"--model",
+			"m",
+			"--restore",
+			"/s.jsonl",
+		]);
+		// A profile taken out from between the flag and an id must not make the id the flag's: it was the prompt.
+		const between = parseArgs(extractProfileFlags(["--allow-unleased-resume", "--profile", "work", A]).argv);
+		expect({ consent: between.allowUnleasedResume, messages: between.messages }).toEqual({
+			consent: true,
+			messages: [A],
+		});
+		const after = parseArgs(extractProfileFlags(["--allow-unleased-resume", A, "--profile", "work"]).argv);
+		expect({ consent: after.allowUnleasedResume, messages: after.messages }).toEqual({ consent: A, messages: [] });
 	});
 
 	it("refuses an empty id as a usage error", () => {
