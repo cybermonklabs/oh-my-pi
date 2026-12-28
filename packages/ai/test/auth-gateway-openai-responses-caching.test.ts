@@ -6,15 +6,19 @@
  * byte-identical across the two turns" and "did we surface
  * input_tokens_details.cached_tokens in the response usage block".
  *
- * Skips unless a local gateway is reachable at the default `127.0.0.1:4000`
- * (override via `OMP_E2E_GATEWAY_URL`) AND the bearer token file exists at
- * `~/.omp/auth-gateway.token`.
+ * Two legs run the same two turns. The local leg always runs: an in-process
+ * gateway in front of a fake Codex upstream that keeps a prompt cache per
+ * `prompt_cache_key` (`./helpers/caching-upstream.ts`). The live leg needs
+ * `E2E=1`, a gateway reachable at `127.0.0.1:4000` (override via
+ * `OMP_E2E_GATEWAY_URL`) and its bearer token at `~/.omp/auth-gateway.token`;
+ * without them it skips.
  *
- * To run: `bun --cwd packages/ai test test/auth-gateway-openai-responses-caching.test.ts`
+ * To run the live leg: `E2E=1 bun --cwd packages/ai test test/auth-gateway-openai-responses-caching.test.ts`
  * with the gateway live (`omp auth-gateway serve` or pm2).
  */
 import { describe, expect, it } from "bun:test";
 import { AUTH_GATEWAY_E2E_URL, checkAuthGatewayE2EAvailable } from "./helpers";
+import { LOCAL_CODEX_MODEL, startLocalCachingGateway } from "./helpers/caching-upstream";
 
 interface OpenAIResponsesUsage {
 	input_tokens: number;
@@ -65,8 +69,8 @@ interface ResponseInputMessage {
 	content: string | Array<{ type: string; text?: string }>;
 }
 
-async function callGateway(body: unknown, token: string): Promise<OpenAIResponse> {
-	const res = await fetch(`${AUTH_GATEWAY_E2E_URL}/v1/responses`, {
+async function callGateway(baseUrl: string, body: unknown, token: string): Promise<OpenAIResponse> {
+	const res = await fetch(`${baseUrl}/v1/responses`, {
 		method: "POST",
 		headers: {
 			"Content-Type": "application/json",
@@ -96,84 +100,92 @@ function extractAssistantText(res: OpenAIResponse): string {
 	return "";
 }
 
-describe.skipIf(!gateway.ok)("auth-gateway: openai-responses prompt caching e2e", () => {
-	if (!gateway.ok) {
-		console.warn(`[skip] openai-responses caching e2e: ${gateway.reason}`);
-		return;
-	}
-	const token = gateway.token;
-	if (!token) throw new Error("invariant: token must be present when gateway.ok is true");
+/** Turn 2 reads the instructions prefix turn 1 cached, under one `prompt_cache_key`, through the gateway at `baseUrl`. */
+async function expectInstructionsPrefixCached(baseUrl: string, token: string, model: string): Promise<void> {
+	// Per-run nonce ensures we always start with a cold cache. The bytes
+	// before the cacheable prefix boundary must be unique to this run;
+	// otherwise a previously-warm cache entry silently hits on turn 1
+	// and we lose the ability to assert "first turn cold, second turn warm".
+	const nonce = `${Date.now().toString(36)}-${crypto.randomUUID()}`;
+	// Prepend (not append) — OpenAI caches at prefix-tree granularity, so the
+	// first chunk must differ across runs to guarantee a cold start.
+	const instructionsWithNonce = `[run-nonce: ${nonce}]\n\n${INSTRUCTIONS}`;
+	// Stable per-run cache key. The ChatGPT-subscription Codex backend
+	// only coalesces prefixes across requests when an explicit
+	// `prompt_cache_key` is set — caching is opt-in there, unlike public
+	// OpenAI Responses which caches automatically. Reusing the same key
+	// across both turns is the contract that makes turn 2 hit.
+	const cacheKey = `omp-e2e-${nonce}`;
 
+	// ── Turn 1 ───────────────────────────────────────────────────────
+	const turn1Input: ResponseInputMessage[] = [{ role: "user", content: "Respond with the single word: alpha" }];
+	const turn1 = await callGateway(
+		baseUrl,
+		{
+			model,
+			max_output_tokens: 64,
+			instructions: instructionsWithNonce,
+			prompt_cache_key: cacheKey,
+			input: turn1Input,
+		},
+		token,
+	);
+
+	const turn1Text = extractAssistantText(turn1);
+
+	expect(turn1Text.length).toBeGreaterThan(0);
+
+	// First turn cannot hit the cache (nothing to read yet thanks to the nonce).
+	const turn1Cached = turn1.usage.input_tokens_details?.cached_tokens ?? 0;
+	expect(turn1Cached).toBe(0);
+	// Confirm the request actually crossed the 1024-token caching floor;
+	// otherwise OpenAI never registers a cache entry and turn 2 can't
+	// possibly read.
+	expect(turn1.usage.input_tokens).toBeGreaterThan(1024);
+
+	// ── Turn 2: append assistant + new user, re-send with same instructions ──
+	const turn2Input: ResponseInputMessage[] = [
+		...turn1Input,
+		{ role: "assistant", content: turn1Text },
+		{ role: "user", content: "Respond with the single word: beta" },
+	];
+	const turn2 = await callGateway(
+		baseUrl,
+		{
+			prompt_cache_key: cacheKey,
+			model,
+			max_output_tokens: 64,
+			instructions: instructionsWithNonce,
+			input: turn2Input,
+		},
+		token,
+	);
+
+	const turn2Text = extractAssistantText(turn2);
+	expect(turn2Text.length).toBeGreaterThan(0);
+
+	// Second turn MUST hit the cache populated by turn 1. If
+	// cached_tokens is 0, the gateway either mutated the prefix bytes
+	// between turns or failed to surface input_tokens_details from the
+	// upstream usage block.
+	const turn2Cached = turn2.usage.input_tokens_details?.cached_tokens ?? 0;
+	expect(turn2Cached).toBeGreaterThan(0);
+	// The cached prefix should cover at least the instructions block we
+	// established on turn 1 — sanity check that we're not catching a
+	// trivial 64-token overlap.
+	expect(turn2Cached).toBeGreaterThan(1024);
+}
+
+describe("auth-gateway: openai-responses prompt caching (local gateway, fake upstream)", () => {
 	it("automatically caches the instructions prefix across two turns", async () => {
-		// Per-run nonce ensures we always start with a cold cache. The bytes
-		// before the cacheable prefix boundary must be unique to this run;
-		// otherwise a previously-warm cache entry silently hits on turn 1
-		// and we lose the ability to assert "first turn cold, second turn warm".
-		const nonce = `${Date.now().toString(36)}-${crypto.randomUUID()}`;
-		// Prepend (not append) — OpenAI caches at prefix-tree granularity, so the
-		// first chunk must differ across runs to guarantee a cold start.
-		const instructionsWithNonce = `[run-nonce: ${nonce}]\n\n${INSTRUCTIONS}`;
-		// Stable per-run cache key. The ChatGPT-subscription Codex backend
-		// only coalesces prefixes across requests when an explicit
-		// `prompt_cache_key` is set — caching is opt-in there, unlike public
-		// OpenAI Responses which caches automatically. Reusing the same key
-		// across both turns is the contract that makes turn 2 hit.
-		const cacheKey = `omp-e2e-${nonce}`;
+		await using local = await startLocalCachingGateway();
+		await expectInstructionsPrefixCached(local.url, local.token, LOCAL_CODEX_MODEL);
+	}, 90_000);
+});
 
-		// ── Turn 1 ───────────────────────────────────────────────────────
-		const turn1Input: ResponseInputMessage[] = [{ role: "user", content: "Respond with the single word: alpha" }];
-		const turn1 = await callGateway(
-			{
-				model: MODEL,
-				max_output_tokens: 64,
-				instructions: instructionsWithNonce,
-				prompt_cache_key: cacheKey,
-				input: turn1Input,
-			},
-			token,
-		);
-
-		const turn1Text = extractAssistantText(turn1);
-
-		expect(turn1Text.length).toBeGreaterThan(0);
-
-		// First turn cannot hit the cache (nothing to read yet thanks to the nonce).
-		const turn1Cached = turn1.usage.input_tokens_details?.cached_tokens ?? 0;
-		expect(turn1Cached).toBe(0);
-		// Confirm the request actually crossed the 1024-token caching floor;
-		// otherwise OpenAI never registers a cache entry and turn 2 can't
-		// possibly read.
-		expect(turn1.usage.input_tokens).toBeGreaterThan(1024);
-
-		// ── Turn 2: append assistant + new user, re-send with same instructions ──
-		const turn2Input: ResponseInputMessage[] = [
-			...turn1Input,
-			{ role: "assistant", content: turn1Text },
-			{ role: "user", content: "Respond with the single word: beta" },
-		];
-		const turn2 = await callGateway(
-			{
-				prompt_cache_key: cacheKey,
-				model: MODEL,
-				max_output_tokens: 64,
-				instructions: instructionsWithNonce,
-				input: turn2Input,
-			},
-			token,
-		);
-
-		const turn2Text = extractAssistantText(turn2);
-		expect(turn2Text.length).toBeGreaterThan(0);
-
-		// Second turn MUST hit the cache populated by turn 1. If
-		// cached_tokens is 0, the gateway either mutated the prefix bytes
-		// between turns or failed to surface input_tokens_details from the
-		// upstream usage block.
-		const turn2Cached = turn2.usage.input_tokens_details?.cached_tokens ?? 0;
-		expect(turn2Cached).toBeGreaterThan(0);
-		// The cached prefix should cover at least the instructions block we
-		// established on turn 1 — sanity check that we're not catching a
-		// trivial 64-token overlap.
-		expect(turn2Cached).toBeGreaterThan(1024);
+describe.skipIf(!gateway.ok)("auth-gateway: openai-responses prompt caching e2e", () => {
+	it("automatically caches the instructions prefix across two turns", async () => {
+		if (!gateway.token) throw new Error("invariant: token must be present when gateway.ok is true");
+		await expectInstructionsPrefixCached(AUTH_GATEWAY_E2E_URL, gateway.token, MODEL);
 	}, 90_000);
 });
