@@ -2729,6 +2729,7 @@ async function runLoopBody(
 					}
 				}
 				// Every call of this reply has its result.
+				preparedDispatchByMessage.delete(message);
 				settleArgStreams();
 
 				// A tool hook may mark its completed result as terminal (e.g. subagent yield).
@@ -4112,7 +4113,8 @@ const dsmlLeakMessages = new WeakSet<AssistantMessage>();
  * `message_end`) so a `beforeToolCall` args revision is baked into the message
  * every consumer snapshots. `executeToolCalls` consumes them; a message that
  * bypassed the streamed path (e.g. Harmony-recovered) is prepared at dispatch
- * time instead.
+ * time instead. An entry lives only until its reply's calls are dispatched or
+ * skipped: the session keeps every message, so a kept entry stays with it.
  */
 const preparedDispatchByMessage = new WeakMap<AssistantMessage, Map<string, PreparedToolCall>>();
 
@@ -4557,10 +4559,12 @@ async function executeToolCalls(
 
 	// Streamed messages were prepared (validation + `beforeToolCall`) before
 	// `message_end`, so hook revisions are already part of the message; anything
-	// that bypassed the streamed path is prepared here instead.
+	// that bypassed the streamed path is prepared here instead. Taken once, as
+	// the speculation coordinator is below.
+	const streamedDispatch = preparedDispatchByMessage.get(assistantMessage);
+	preparedDispatchByMessage.delete(assistantMessage);
 	const preparedDispatch =
-		preparedDispatchByMessage.get(assistantMessage) ??
-		(await prepareToolCallDispatch(assistantMessage, currentContext, config, signal));
+		streamedDispatch ?? (await prepareToolCallDispatch(assistantMessage, currentContext, config, signal));
 	const speculationCoordinator = SpeculativeOperationCoordinator.take(assistantMessage);
 
 	const records = toolCalls.map(toolCall => {
