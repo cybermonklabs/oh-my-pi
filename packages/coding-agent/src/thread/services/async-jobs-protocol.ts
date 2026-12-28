@@ -21,6 +21,7 @@ import {
 	ASYNC_JOB_MANAGER_SHUTDOWN_REASON,
 	type AsyncJob,
 	type AsyncJobBackgroundOptions,
+	type AsyncJobDeliveryOutcome,
 	type AsyncJobDeliveryState,
 	type AsyncJobDetails,
 	type AsyncJobFilter,
@@ -136,8 +137,12 @@ export interface WireRunContext {
 /** A worker job body as main calls it. */
 export type WireJobRun = (ctx: WireRunContext) => Promise<string | AsyncJobRunResult>;
 
-/** A worker delivery sink as main calls it. */
-export type WireDeliverySink = (jobId: string, text: string, job?: AsyncJobWire) => void | Promise<void>;
+/** A worker delivery sink as main calls it; `DELIVERY_REFUSED` when it refused the result (see the job manager). */
+export type WireDeliverySink = (
+	jobId: string,
+	text: string,
+	job?: AsyncJobWire,
+) => AsyncJobDeliveryOutcome | Promise<AsyncJobDeliveryOutcome>;
 
 /** Remote-object protocol of kind {@link ASYNC_JOB_MANAGER_KIND}; sync methods are served synchronously on main. */
 export type AsyncJobManagerProtocol = {
@@ -168,6 +173,9 @@ export type AsyncJobManagerProtocol = {
 	acknowledgeDeliveries: RpcMethod<[jobIds: string[]], number>;
 	consumeJobResults: RpcMethod<[jobIds: string[]], number>;
 	isJobResultConsumed: RpcMethod<[jobId: string], boolean>;
+	/** Synchronous on main: a worker's marked owner report records its delivery as it is delivered. */
+	consumeReportedResult: RpcMethod<[ref: AsyncJobRegistrationRef], boolean>;
+	isJobResultReported: RpcMethod<[jobId: string], boolean>;
 	cancelAll: RpcMethod<[filter: AsyncJobFilter | undefined, reason: unknown], void>;
 	evictCompletedJobs: RpcMethod<[filter: AsyncJobFilter | undefined], number>;
 	waitForAll: RpcMethod<[], void>;

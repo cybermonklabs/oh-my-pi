@@ -308,6 +308,8 @@ function serveManager(threadId: ThreadId): RpcServe<AsyncJobManager, AsyncJobMan
 		acknowledgeDeliveries: (manager, jobIds) => manager.acknowledgeDeliveries(jobIds),
 		consumeJobResults: (manager, jobIds) => manager.consumeJobResults(jobIds),
 		isJobResultConsumed: (manager, jobId) => manager.isJobResultConsumed(jobId),
+		consumeReportedResult: (manager, ref) => manager.consumeReportedResult(ref),
+		isJobResultReported: (manager, jobId) => manager.isJobResultReported(jobId),
 		cancelAll: (manager, filter, reason) => manager.cancelAll(filter, fromWireReason(reason)),
 		evictCompletedJobs: (manager, filter) => manager.evictCompletedJobs(filter),
 		getOwnedRegistrations: (manager, ownerId) => manager.getOwnedRegistrations(ownerId),

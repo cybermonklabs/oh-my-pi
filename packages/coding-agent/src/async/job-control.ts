@@ -367,11 +367,13 @@ function describeDelivery(
 	job: JobSnapshot,
 	op: "wait" | "cancel" | "jobs",
 	options: JobResultOptions,
-	alreadyConsumed: boolean,
+	consumedBefore: "delivered" | "reported" | undefined,
 	deliverySuperseded: boolean,
 	watchedByWait: boolean,
 ): string {
-	if (alreadyConsumed) return "Delivery: already delivered or recovered.";
+	// A result a marked owner report carried (`reportUndeliveredOwnerResult`) is in the transcript as that message.
+	if (consumedBefore === "reported") return "Delivery: already reported to you by IRC message; not repeated here.";
+	if (consumedBefore === "delivered") return "Delivery: already delivered or recovered.";
 	if (options.settledAtEntry === undefined) {
 		if (watchedByWait) return "Delivery: delivered directly to wait.";
 	} else if (!options.settledAtEntry.has(job.id)) {
@@ -425,11 +427,17 @@ export function buildJobResult(
 					return row?.ownerInstanceId !== undefined && row.ownerInstanceId !== instanceId ? [row] : [];
 				});
 	const jobResults = snapshot.filter(job => !moved.some(row => row.id === job.id));
-	const alreadyConsumed = new Set(jobResults.filter(job => manager.isJobResultConsumed(job.id)).map(job => job.id));
+	// How each result reached its owner before this snapshot: delivered (or recovered), or reported by message.
+	const consumedBefore = new Map<string, "delivered" | "reported">();
+	for (const job of jobResults) {
+		if (manager.isJobResultConsumed(job.id)) {
+			consumedBefore.set(job.id, manager.isJobResultReported(job.id) ? "reported" : "delivered");
+		}
+	}
 	const watchedByWait = new Set(
 		op === "wait"
 			? jobResults
-					.filter(job => !alreadyConsumed.has(job.id) && manager.isDeliverySuppressed(job.id))
+					.filter(job => !consumedBefore.has(job.id) && manager.isDeliverySuppressed(job.id))
 					.map(job => job.id)
 			: [],
 	);
@@ -482,7 +490,7 @@ export function buildJobResult(
 						j,
 						op,
 						options,
-						alreadyConsumed.has(j.id),
+						consumedBefore.get(j.id),
 						deliverySuperseded.has(j.id),
 						watchedByWait.has(j.id),
 					),
