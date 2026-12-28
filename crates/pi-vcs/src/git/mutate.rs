@@ -1074,6 +1074,9 @@ impl GitRepo {
 			resolve(&admin).starts_with(resolve(&self.info().common_dir.join("worktrees")));
 		fs::remove_dir_all(path)?;
 		if registered {
+			// A `git worktree add` of this repository reads every
+			// registration and dies on one half deleted.
+			let _registration = pi_iso::lock_worktree_registrations(&self.info().common_dir);
 			fs::remove_dir_all(admin)?;
 		}
 		Ok(true)
@@ -1089,6 +1092,11 @@ impl GitRepo {
 		let Ok(entries) = fs::read_dir(&root) else {
 			return Ok(());
 		};
+		// Under the registration lock, no add of this process or another
+		// omp process is still writing an entry that looks dead here (one
+		// whose `locked` and `gitdir` are not written yet), and no
+		// `git worktree add` meets an entry half deleted.
+		let _registration = pi_iso::lock_worktree_registrations(&self.info().common_dir);
 		for entry in entries {
 			let entry = entry?;
 			if worktree_entry_is_dead(&entry.path()) {
@@ -2173,6 +2181,13 @@ const LOCK_WHILE_ADDING: &str = "initializing\n";
 struct PendingWorktree {
 	path:     PathBuf,
 	admin:    PathBuf,
+	/// The repository's common dir, whose registration lock
+	/// (`pi_iso::lock_worktree_registrations`) the registration's writes and
+	/// its removal hold.
+	common:   PathBuf,
+	/// That lock while [`Self::begin`] writes the registration, so a `Drop`
+	/// during those writes removes it under the lock already held.
+	held:     Option<pi_iso::RegistrationGuard>,
 	/// What `locked` holds while the add runs.
 	locked:   String,
 	/// What the registration's `HEAD` holds, without its final newline.
@@ -2194,6 +2209,9 @@ impl PendingWorktree {
 	/// `write_file` completes non-empty content that lacks a final newline
 	/// with one, and writes an empty reason as an empty file.
 	fn begin(path: &Path, common: &Path, head: &str, lock: Option<&str>) -> Result<Self> {
+		// A `git worktree add` of this repository reads every registration
+		// and dies on one half written.
+		let held = pi_iso::lock_worktree_registrations(common);
 		let root = common.join("worktrees");
 		fs::create_dir_all(&root)?;
 		let admin = loop {
@@ -2212,6 +2230,8 @@ impl PendingWorktree {
 		let mut pending = Self {
 			path: path.to_path_buf(),
 			admin,
+			common: common.to_path_buf(),
+			held: Some(held),
 			locked,
 			head: head.to_owned(),
 			marker: None,
@@ -2231,6 +2251,8 @@ impl PendingWorktree {
 		)?;
 		fs::write(pending.admin.join("commondir"), "../..\n")?;
 		fs::write(pending.admin.join("HEAD"), format!("{head}\n"))?;
+		// The registration is whole; the tree is not part of it.
+		pending.held = None;
 		pending.make_tree()?;
 		Ok(pending)
 	}
@@ -2348,7 +2370,15 @@ impl Drop for PendingWorktree {
 			let _ = fs::create_dir_all(&self.path);
 			let _ = restore_mode(&self.path, mode);
 		}
+		// Under the registration lock: the one `begin` still holds when it
+		// failed while writing the registration, else taken here. It goes
+		// before the seam, which may wait on another registration step.
+		let held = self
+			.held
+			.take()
+			.unwrap_or_else(|| pi_iso::lock_worktree_registrations(&self.common));
 		let _ = fs::remove_dir_all(&self.admin);
+		drop(held);
 		#[cfg(test)]
 		test_hooks::before_marker_release(&self.admin);
 		if let Some(marker) = self.marker.take() {
@@ -2643,6 +2673,10 @@ impl Reclaimed {
 		#[cfg(test)]
 		test_hooks::after_registration_moved(&self.moved);
 		let mut note = self.note;
+		// Deleted under the registration lock of its repository, whose common
+		// dir it was moved into, as every registration is. The seam above may
+		// wait on another registration step, so it runs before the lock.
+		let _held = self.moved.parent().map(pi_iso::lock_worktree_registrations);
 		if let Err(err) = fs::remove_dir_all(&self.moved)
 			&& err.kind() != io::ErrorKind::NotFound
 		{
@@ -2946,6 +2980,9 @@ fn move_registration(common: &Path, admin: &Path) -> io::Result<PathBuf> {
 		.duration_since(std::time::UNIX_EPOCH)
 		.map_or(0, |since| since.as_nanos());
 	let moved = common.join(format!("{MOVED_REGISTRATION}{name}-{}-{stamp}", std::process::id()));
+	// A `git worktree add` of this repository reads every registration and
+	// dies on one whose files go while it reads them.
+	let _held = pi_iso::lock_worktree_registrations(common);
 	fs::rename(admin, &moved)?;
 	Ok(moved)
 }
@@ -2958,6 +2995,7 @@ fn sweep_moved_registrations(common: &Path) {
 	let Ok(entries) = fs::read_dir(common) else {
 		return;
 	};
+	let mut held = None;
 	for entry in entries.filter_map(std::result::Result::ok) {
 		if entry
 			.file_name()
@@ -2965,6 +3003,8 @@ fn sweep_moved_registrations(common: &Path) {
 			.starts_with(MOVED_REGISTRATION)
 			&& entry.file_type().is_ok_and(|kind| kind.is_dir())
 		{
+			// Deleted under the registration lock, as every registration is.
+			held.get_or_insert_with(|| pi_iso::lock_worktree_registrations(common));
 			let _ = fs::remove_dir_all(entry.path());
 		}
 	}
@@ -4667,6 +4707,154 @@ mod tests {
 			vec![false],
 			"the marker was released while the registration was still there"
 		);
+	}
+
+	/// Runs `step` on another thread while this thread holds the registration
+	/// lock of `common` (`pi_iso::lock_worktree_registrations`), as the rcopy
+	/// isolation backend holds it around its `git worktree add`, and returns
+	/// whether `step` was still waiting half a second later, when the lock is
+	/// let go. A step that does not wait for the lock is done well within
+	/// that time.
+	fn waits_for_the_registration_lock(common: &Path, step: impl FnOnce() + Send + 'static) -> bool {
+		let held = pi_iso::lock_worktree_registrations(common);
+		let worker = std::thread::spawn(step);
+		std::thread::sleep(std::time::Duration::from_millis(500));
+		let waited = !worker.is_finished();
+		drop(held);
+		worker.join().unwrap();
+		waited
+	}
+
+	/// The number of registrations in `worktrees/` of `common`.
+	fn registrations(common: &Path) -> usize {
+		fs::read_dir(common.join("worktrees")).map_or(0, Iterator::count)
+	}
+
+	/// An add writes its registration under the registration lock: a
+	/// `git worktree add` of the repository reads every registration and dies
+	/// on one half written.
+	#[test]
+	fn an_add_writes_its_registration_under_the_registration_lock() {
+		let (_temp, repo) = fixture();
+		let trees = tempfile::tempdir().unwrap();
+		let head = git(repo.root(), &["rev-parse", "HEAD"]);
+		let common = repo.info().common_dir.clone();
+		let (tree, at) = (trees.path().join("wt"), common.clone());
+		let waited = waits_for_the_registration_lock(&common, move || {
+			let mut pending = PendingWorktree::begin(&tree, &at, &head, None).unwrap();
+			pending.finish(None);
+		});
+		assert!(waited, "the add wrote its registration while the lock was held");
+		assert_eq!(registrations(&common), 1);
+	}
+
+	/// A failed add removes its registration under the registration lock.
+	#[test]
+	fn a_failed_add_removes_its_registration_under_the_registration_lock() {
+		let (_temp, repo) = fixture();
+		let trees = tempfile::tempdir().unwrap();
+		let head = git(repo.root(), &["rev-parse", "HEAD"]);
+		let common = repo.info().common_dir.clone();
+		let pending = PendingWorktree::begin(&trees.path().join("wt"), &common, &head, None).unwrap();
+		let waited = waits_for_the_registration_lock(&common, move || drop(pending));
+		assert!(waited, "the failed add removed its registration while the lock was held");
+		assert_eq!(registrations(&common), 0);
+	}
+
+	/// `worktree_remove` deletes the registration under the registration lock.
+	#[test]
+	fn worktree_remove_deletes_the_registration_under_the_registration_lock() {
+		let (_temp, repo) = fixture();
+		let trees = tempfile::tempdir().unwrap();
+		let tree = trees.path().join("wt");
+		git(repo.root(), &["worktree", "add", "-q", "--detach", tree.to_str().unwrap(), "HEAD"]);
+		let common = repo.info().common_dir.clone();
+		let root = repo.root().to_path_buf();
+		let waited = waits_for_the_registration_lock(&common, move || {
+			assert!(
+				GitRepo::require(&root)
+					.unwrap()
+					.worktree_remove(&tree, true)
+					.unwrap()
+			);
+		});
+		assert!(waited, "worktree_remove deleted the registration while the lock was held");
+		assert_eq!(registrations(&common), 0);
+	}
+
+	/// `worktree_prune` deletes a dead registration under the registration
+	/// lock.
+	#[test]
+	fn worktree_prune_deletes_under_the_registration_lock() {
+		let (_temp, repo) = fixture();
+		let trees = tempfile::tempdir().unwrap();
+		let tree = trees.path().join("wt");
+		git(repo.root(), &["worktree", "add", "-q", "--detach", tree.to_str().unwrap(), "HEAD"]);
+		fs::remove_dir_all(&tree).unwrap();
+		let common = repo.info().common_dir.clone();
+		let root = repo.root().to_path_buf();
+		let waited = waits_for_the_registration_lock(&common, move || {
+			GitRepo::require(&root).unwrap().worktree_prune().unwrap();
+		});
+		assert!(waited, "worktree_prune deleted a registration while the lock was held");
+		assert_eq!(registrations(&common), 0);
+	}
+
+	/// A reclaim moves a dead add's registration out of `worktrees/` under the
+	/// registration lock.
+	#[cfg(unix)]
+	#[test]
+	fn a_reclaim_moves_the_registration_under_the_registration_lock() {
+		let (_temp, repo) = fixture();
+		let trees = tempfile::tempdir().unwrap();
+		let tree = trees.path().join("wt");
+		let admin = abandoned_add(&repo, &tree, None);
+		// A tree that is gone is reclaimed on every Unix, not only where an
+		// add marks its tree.
+		fs::remove_dir_all(&tree).unwrap();
+		let common = repo.info().common_dir.clone();
+		let (at, from) = (common.clone(), admin.clone());
+		let held = pi_iso::lock_worktree_registrations(&common);
+		let worker = std::thread::spawn(move || {
+			reclaim_abandoned_add(&at, &from, &tree).map_err(|err| err.to_string())
+		});
+		std::thread::sleep(std::time::Duration::from_millis(500));
+		let moved_while_held = !admin.exists();
+		drop(held);
+		let result = worker.join().unwrap();
+		assert!(result.as_ref().is_ok_and(Option::is_some), "{result:?}");
+		assert!(!moved_while_held, "the reclaim moved the registration while the lock was held");
+		assert!(!admin.exists());
+	}
+
+	/// The registration a reclaim moved out of git's view is deleted under
+	/// the registration lock.
+	#[test]
+	fn a_reclaim_deletes_the_moved_registration_under_the_registration_lock() {
+		let (_temp, repo) = fixture();
+		let common = repo.info().common_dir.clone();
+		let moved = common.join(format!("{MOVED_REGISTRATION}wt-1-2"));
+		fs::create_dir_all(moved.join("logs")).unwrap();
+		let gone = moved.clone();
+		let waited = waits_for_the_registration_lock(&common, move || {
+			let _ = Reclaimed { note: String::new(), moved: gone }.finish();
+		});
+		assert!(waited, "the reclaim deleted the moved registration while the lock was held");
+		assert!(!moved.exists());
+	}
+
+	/// The sweep of registrations earlier reclaims moved and did not delete
+	/// deletes them under the registration lock.
+	#[test]
+	fn the_sweep_deletes_moved_registrations_under_the_registration_lock() {
+		let (_temp, repo) = fixture();
+		let common = repo.info().common_dir.clone();
+		let moved = common.join(format!("{MOVED_REGISTRATION}wt-1-2"));
+		fs::create_dir_all(moved.join("logs")).unwrap();
+		let at = common.clone();
+		let waited = waits_for_the_registration_lock(&common, move || sweep_moved_registrations(&at));
+		assert!(waited, "the sweep deleted a moved registration while the lock was held");
+		assert!(!moved.exists());
 	}
 
 	/// git only warns when it cannot remove its lock at the end of an add;
