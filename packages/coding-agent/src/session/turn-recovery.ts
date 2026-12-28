@@ -4515,9 +4515,12 @@ export class TurnRecovery {
 	 * is worth retrying on the base id. Skips failures the base model shares:
 	 * context overflow (compaction's job), usage limits and auth errors (same
 	 * account/key), and turns that already emitted any replay-unsafe output.
-	 * Requires the base model to exist in the registry.
+	 * Requires the base model to exist in the registry. Never for a session held
+	 * to its own chain (`exclusiveRetryFallbackRole`): its list may not name the
+	 * base id, and when it does, the ordered chain walks to it.
 	 */
 	isFireworksFastFallbackEligible(message: AssistantMessage): boolean {
+		if (this.#exclusiveRetryFallbackRole !== undefined) return false;
 		const model = this.#activeFireworksFastModel();
 		if (!model) return false;
 		if (message.stopReason !== "error") return false;
