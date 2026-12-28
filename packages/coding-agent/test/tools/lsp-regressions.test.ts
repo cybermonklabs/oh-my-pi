@@ -17,6 +17,7 @@ import * as lspConfig from "@oh-my-pi/pi-coding-agent/lsp/config";
 import { configCache, getServersForFile, type LspConfig, loadConfig } from "@oh-my-pi/pi-coding-agent/lsp/config";
 import { waitForDiagnostics } from "@oh-my-pi/pi-coding-agent/lsp/diagnostics";
 import { BiomeClient } from "@oh-my-pi/pi-coding-agent/lsp/clients/biome-client";
+import { clearLinterClientCache } from "@oh-my-pi/pi-coding-agent/lsp/clients";
 import {
 	applyTextEditsToString,
 	applyWorkspaceEdit,
@@ -61,6 +62,7 @@ import type { BunFile, Subprocess } from "bun";
 import DEFAULTS from "../../src/lsp/defaults.json" with { type: "json" };
 import { ToolCall } from "../../src/ui/transcript/tool-block";
 import { toolCallText, toolText } from "../helpers/tool-text";
+import { answersBiomeVersion } from "../helpers/fake-biome";
 import { writeFakeExecutable } from "../helpers/fake-executable";
 import { getLanguageFromPath } from "@oh-my-pi/pi-coding-agent/utils/lang-from-path";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
@@ -1652,6 +1654,51 @@ setInterval(() => { if (held.length < 64) held.push(Buffer.alloc(8 * 1024 * 1024
 
 		expect(await runLsp({ action: "diagnostics", file: target, timeout: 8 })).toContain("stand-in diagnostic");
 	}, 30_000);
+
+	it.skipIf(process.platform === "win32")(
+		"a Biome format the write deadline cuts off leaves the write's content on disk and does not overwrite a later write",
+		async () => {
+			await Bun.write(path.join(cwd, "biome.json"), "{}\n");
+			const target = path.join(cwd, "target.json");
+			// Writes part of a result where Biome writes one (standard output for content it reads from standard input,
+			// the file it names otherwise), then hangs past the write's deadline and ignores SIGTERM.
+			const command = writeFakeExecutable(
+				cwd,
+				"biome-format-hang",
+				`${answersBiomeVersion()}process.on("SIGTERM", () => {});
+const args = process.argv.slice(2);
+if (args.some(arg => arg.startsWith("--stdin-file-path="))) process.stdout.write('{"formatter":true}\\n');
+else require("node:fs").writeFileSync(args.at(-1), '{"formatter":true}\\n');
+setInterval(() => {}, 60_000);
+`,
+			);
+			const biome: ServerConfig = {
+				command,
+				fileTypes: [".json"],
+				rootMarkers: [],
+				resolvedCommand: command,
+				isLinter: true,
+				createClient: BiomeClient.create,
+			};
+			vi.spyOn(lspConfig, "getServersForFile").mockReturnValue([["biome", biome]]);
+			try {
+				const first = await createLspWritethrough(cwd, { enableFormat: true, enableDiagnostics: false })(
+					target,
+					'{"first":true}\n',
+				);
+				const afterFirst = fs.readFileSync(target, "utf8");
+				fs.writeFileSync(target, '{"second":true}\n');
+				// Disposal joins the cut-off format, so whatever it would still write has landed once it returns.
+				await clearLinterClientCache(cwd);
+
+				expect(afterFirst).toBe(first.finalContent);
+				expect(fs.readFileSync(target, "utf8")).toBe('{"second":true}\n');
+			} finally {
+				await clearLinterClientCache(cwd);
+			}
+		},
+		40_000,
+	);
 
 	/** Workspace-symbol search over servers (keyed by name) that each throw or answer with symbols. */
 	function searchSymbols(answers: Record<string, Error | SymbolInformation[]>, query: string) {
