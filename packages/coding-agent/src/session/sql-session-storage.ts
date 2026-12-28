@@ -4202,6 +4202,8 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 	/**
 	 * {@link IndexedSessionStorage.drain}, then the blob writes queued so far,
 	 * then the claim releases in flight, so a closed session's lease is gone.
+	 * With `path`, only the releases of claims that fenced `path`: another
+	 * session's release, which more sessions closing can keep in flight, is not waited for.
 	 */
 	override async drain(path?: string): Promise<void> {
 		try {
@@ -4211,7 +4213,7 @@ export class SqlSessionStorage extends IndexedSessionStorage {
 			// stays queued, and the drain does not reject for it.
 			await this.#backend.blobs.land().catch(() => undefined);
 		} finally {
-			await this.#backend.releasesSettled();
+			await (path === undefined ? this.#backend.releasesSettled() : this.#backend.releasesSettledFor(path));
 		}
 	}
 }
@@ -4702,6 +4704,8 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	readonly #leasedPaths = new Map<string, LeaseClaim>();
 	/** Claim releases in flight, by session id; a new claim of the id waits for its release. */
 	readonly #releases = new Map<string, Promise<void>>();
+	/** {@link #releases} again, by each path the claim fenced when its release began ({@link releasesSettledFor}). */
+	readonly #releasesByPath = new Map<string, Promise<void>>();
 	/**
 	 * Cancels this store's exit release (see {@link #armExitRelease}): set while it holds a lease row, unset once it
 	 * holds none.
@@ -5201,9 +5205,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 				});
 			});
 		this.#releases.set(sessionId, released);
+		const fencedPaths = new Set([file, ...claim.paths.keys()]);
+		for (const fenced of fencedPaths) this.#releasesByPath.set(fenced, released);
 		void released.finally(() => {
 			if (pgRelease) this.#pgLeaseReleases.delete(pgRelease);
 			if (this.#releases.get(sessionId) === released) this.#releases.delete(sessionId);
+			for (const fenced of fencedPaths) {
+				if (this.#releasesByPath.get(fenced) === released) this.#releasesByPath.delete(fenced);
+			}
 			if (this.#leases.size === 0 && this.#releases.size === 0) {
 				this.#cancelExitRelease?.();
 				this.#cancelExitRelease = undefined;
@@ -5370,6 +5379,13 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 	/** Resolve once every claim release in flight has finished. */
 	async releasesSettled(): Promise<void> {
 		while (this.#releases.size > 0) await Promise.allSettled(this.#releases.values());
+	}
+
+	/** Resolve once every claim release in flight that fenced `path` has finished; another path's release is not waited for. */
+	async releasesSettledFor(path: string): Promise<void> {
+		for (let release = this.#releasesByPath.get(path); release; release = this.#releasesByPath.get(path)) {
+			await release;
+		}
 	}
 
 	/** Whether this store's claim on the lease `leaseId` (see {@link sessionLeaseId}) is lost to another holder. */
