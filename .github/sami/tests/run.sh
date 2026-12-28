@@ -453,9 +453,10 @@ own_default() {
 run() {
 	local name="$1" want="$2" msg="$3" entries="$4" body="$5"
 	if [ -n "$only" ] && ! [[ "$name" =~ $only ]]; then return 0; fi
-	# The XV* cases run the display step, which only the Linux job reaches: it
-	# reads /proc/<pid>/stat and uses GNU stat (-c), getfacl and setfacl.
-	if [[ "$name" == XV* ]] && [ "$os" != Linux ]; then
+	# The XV* cases are the Linux job's display step, which reads
+	# /proc/<pid>/stat and uses GNU stat (-c), getfacl and setfacl. Only XV6,
+	# XV11, XV11b and XV12 stop before it, in the lists every job reads.
+	if [ "$os" != Linux ] && [[ "$name" == XV* && "$name" != XV@(6|11|11b|12)-* ]]; then
 		skip=$((skip + 1))
 		printf 'SKIP %-44s the display step runs on Linux only; this is %s\n' "$name" "$os"
 		return 0
